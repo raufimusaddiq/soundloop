@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { BAND_EDGES_HZ, diff, fingerprint, inspect, verify } from "./perception.ts"
+import { BAND_EDGES_HZ, diff, fingerprint, fingerprintBars, inspect, verify } from "./perception.ts"
 
 const SR = 48000
 const opts = { sampleRate: SR }
@@ -80,7 +80,7 @@ test("silence yields unknowns, never passes", () => {
 
 test("impulse: true peak is an estimate near 0 dBTP, one onset near its time", () => {
   const r = inspect([IMPULSE], opts)
-  expect(r.levels.truePeakDbtp.kind).toBe("estimate")
+  expect(r.levels.truePeakDbtp.kind).toBe("measured")
   expect(r.levels.truePeakDbtp.value).toBeCloseTo(0, 0)
   expect(r.timing.onsetCount).toBe(1)
   expect(Math.abs(r.timing.onsetsMs[0] - 500)).toBeLessThan(40)
@@ -161,7 +161,7 @@ test("verify: pass, fail and unknown per limit", () => {
   expect(verify([TRAIN], { maxLufs: lu - 0.5 }, opts)[0].status).toBe("fail")
   expect(verify([TRAIN], { minDurationMs: 99999 }, opts)[0].status).toBe("fail")
   expect(verify([TRAIN], {})).toEqual([])
-  expect(verify([TRAIN], { maxTruePeakDbtp: 0 }, opts)[0].status).toBe("unknown") // estimate never verifies
+  expect(verify([TRAIN], { maxTruePeakDbtp: 1 }, opts)[0].status).toBe("pass") // measured true peak verifies
 })
 
 test("fingerprint: sections tile the signal, energy shares sum to 1", () => {
@@ -186,7 +186,7 @@ test("LUFS off 48 kHz is labelled estimate (K-weighting table is 48 kHz)", () =>
   const r = inspect([TONE_LONG], { sampleRate: 44100 })
   expect(r.levels.lufs.kind).toBe("estimate")
   expect(r.levels.lufs.reason).toBe("k_weighting_fixed_48k")
-  expect(verify([TONE_LONG], { maxLufs: 0 }, { sampleRate: 44100 })[0].status).toBe("unknown")
+  expect(verify([TONE_LONG], { maxLufs: 0 }, { sampleRate: 44100 })[0].status).toBe("pass") // estimate is still available
 })
 
 test("options, limits and samples are validated at the boundary", () => {
@@ -199,4 +199,206 @@ test("options, limits and samples are validated at the boundary", () => {
   expect(() => diff([TONE], [TONE], { match: "loud" as "none" })).toThrow("match")
   expect(() => verify([], { maxLufs: NaN }, opts)).toThrow("maxLufs")
   expect(() => fingerprint([], { sampleRate: 0 })).toThrow("sampleRate")
+})
+
+
+// ---- new perception checks ------------------------------------------------
+const sineBuf = (hz: number, amp: number, durS: number, phaseRad = 0, sr = SR): Float32Array => {
+  const x = new Float32Array(Math.round(sr * durS))
+  for (let i = 0; i < x.length; i++) x[i] = amp * Math.sin((2 * Math.PI * hz * i) / sr + phaseRad)
+  return x
+}
+const midiHz = (m: number): number => 440 * 2 ** ((m - 69) / 12)
+const chordTone = (notes: number[], durS = 0.8, sr = SR): Float32Array => {
+  const x = new Float32Array(Math.round(sr * durS))
+  for (let i = 0; i < x.length; i++) {
+    let v = 0
+    for (const m of notes) v += Math.sin((2 * Math.PI * midiHz(m) * i) / sr)
+    x[i] = v / notes.length
+  }
+  return x
+}
+
+test("true peak: 12 kHz sine phases are within 0.5 dB of 0 dBTP", () => {
+  for (const deg of [0, 30, 45, 77]) {
+    const r = inspect([sineBuf(12000, 1, 0.1, (deg * Math.PI) / 180)], opts)
+    expect(r.levels.truePeakDbtp.kind).toBe("measured")
+    expect(Math.abs(r.levels.truePeakDbtp.value!)).toBeLessThan(0.5)
+    expect(r.levels.truePeakDbtp.method).toContain("48-tap")
+  }
+})
+
+test("true peak: DC and low-frequency sine equal sample peak within 0.1 dB", () => {
+  const dc = inspect([new Float32Array(4800).fill(0.5)], opts)
+  expect(dc.levels.truePeakDbtp.value!).toBeCloseTo(20 * Math.log10(0.5), 1)
+  const low = inspect([sineBuf(100, 0.8, 0.1, 0.4)], opts)
+  let samplePeak = 0
+  const lx = sineBuf(100, 0.8, 0.1, 0.4)
+  for (const v of lx) samplePeak = Math.max(samplePeak, Math.abs(v))
+  expect(Math.abs(low.levels.truePeakDbtp.value! - 20 * Math.log10(samplePeak))).toBeLessThan(0.1)
+})
+
+test("chroma/key: triads and sevenths resolve to the right key with confidence", () => {
+  const ceg = inspect([chordTone([60, 64, 67])], opts).chroma.key
+  expect(ceg.kind).toBe("estimate")
+  expect(ceg.value).toBe("C major")
+  expect(ceg.confidence!).toBeGreaterThan(0.4)
+  expect(inspect([chordTone([57, 60, 64])], opts).chroma.key.value).toBe("A minor")
+  expect(inspect([chordTone([65, 68, 72])], opts).chroma.key.value).toBe("F minor")
+  expect(inspect([chordTone([65, 68, 72, 75])], opts).chroma.key.value).toBe("F minor")
+  expect(inspect([chordTone([60, 64, 67, 70])], opts).chroma.key.value).toBe("C major")
+})
+
+test("chroma/key: I-vi-IV-V progressions in A minor / C major and F minor", () => {
+  const seq = (chords: number[][]): Float32Array => cat(...chords.map((c) => chordTone(c, 0.5)))
+  expect(inspect([seq([[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]])], opts).chroma.key.value).toBe("A minor")
+  expect(inspect([seq([[60, 64, 67], [57, 60, 64], [53, 57, 60], [55, 59, 62]])], opts).chroma.key.value).toBe("C major")
+  expect(inspect([seq([[65, 68, 72], [61, 65, 68], [68, 72, 75], [63, 67, 70]])], opts).chroma.key.value).toBe("F minor")
+})
+
+test("chroma/key: noise has low confidence and returns unknown", () => {
+  const x = new Float32Array(SR)
+  let seed = 1
+  for (let i = 0; i < x.length; i++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff
+    x[i] = seed / 0x7fffffff - 0.5
+  }
+  const key = inspect([x], opts).chroma.key
+  expect(key.kind).toBe("unknown")
+  expect(key.reason).toBe("low_confidence")
+})
+
+test("tempo: bpmHint resolves the half/double ambiguity", () => {
+  expect(inspect([TRAIN], opts).tempo.value!).toBeCloseTo(120, 0)
+  const half = inspect([TRAIN], { ...opts, bpmHint: 60 }).tempo
+  expect(half.value!).toBeCloseTo(60, 0)
+  expect(half.method).toContain("bpmHint")
+})
+
+test("verify: unknown keys throw with the valid key list", () => {
+  expect(() => verify([TONE_LONG], { nope: 1 } as unknown as Parameters<typeof verify>[1], opts))
+    .toThrow(/Unknown limit key "nope".*Valid keys:.*minLufs.*maxTailMs/)
+})
+
+test("verify: every limit produces a distinct named verdict including passes", () => {
+  const vs = verify([TONE_LONG], {
+    minLufs: -10, maxLufs: 0, maxTruePeakDbtp: 1, maxSamplePeakDbfs: 1,
+    minDurationMs: 100, maxDurationMs: 1000, maxTailMs: 10,
+  }, opts)
+  expect(vs.map((v) => v.check)).toEqual([
+    "lufsMin", "lufsMax", "truePeakDbtp", "samplePeakDbfs", "durationMin", "durationMax", "tail",
+  ])
+  for (const v of vs) expect(["pass", "fail"]).toContain(v.status)
+  expect(vs.every((v) => v.status === "pass")).toBe(true)
+  const durations = verify([TONE_LONG], { maxDurationMs: 50 }, opts)
+  expect(durations).toEqual([expect.objectContaining({ check: "durationMax", status: "fail" })])
+})
+
+test("verify: lufsTolerance, sample peak, maxDurationMs and tail silence", () => {
+  const lu = inspect([TONE_LONG], opts).levels.lufs.value!
+  expect(verify([TONE_LONG], { maxLufs: lu - 0.3 }, opts)[0].status).toBe("fail")
+  expect(verify([TONE_LONG], { maxLufs: lu - 0.3, lufsTolerance: 0.5 }, opts)[0].status).toBe("pass")
+  expect(verify([TONE_LONG], { minLufs: lu + 0.3, lufsTolerance: 0.5 }, opts)[0].status).toBe("pass")
+  expect(verify([TONE_LONG], { maxSamplePeakDbfs: -1 }, opts)[0].status).toBe("fail")
+  const padded = cat(TONE, Z(960)) // 20 ms of digital silence
+  const tail = verify([padded], { maxTailMs: 25 }, opts)[0]
+  expect(tail.check).toBe("tail")
+  expect(tail.status).toBe("pass")
+  expect(tail.value!).toBeGreaterThan(15)
+  expect(tail.value!).toBeLessThan(25)
+  expect(verify([padded], { maxTailMs: 5 }, opts)[0].status).toBe("fail")
+  expect(verify([Z(4800)], { maxDurationMs: 1000 }, opts)[0].status).toBe("pass")
+  expect(verify([Z(4800)], { maxLufs: -20 }, opts)[0].status).toBe("unknown")
+})
+
+test("diff: positive alignment pads B and clamps to both arrays", () => {
+  const off = 480 // 10 ms at 48 kHz
+  const A = cat(Z(off), TONE_LONG) // A longer than B (B = TONE_LONG)
+  const d = diff([A], [TONE_LONG], { ...opts, alignMs: 10 })
+  expect(d.matched).toBe(true)
+  expect(d.applied.alignMs).toBe(10)
+  expect(Math.abs(d.delta.rmsDbfs!)).toBeLessThan(0.01)
+  expect(d.delta.lufs).toBeDefined()
+})
+
+test("diff: envelope diff is time-resolved and zeroed by loudness matching", () => {
+  const d0 = diff([TRAIN], [TRAIN2], opts)
+  expect(d0.envelope.windowMs).toBe(50)
+  expect(d0.envelope.frames.length).toBeGreaterThan(10)
+  expect(d0.envelope.maxAbsDiffDb!).toBeCloseTo(6.02, 1)
+  expect(d0.envelope.correlation!).toBeCloseTo(1, 2)
+  const dm = diff([TRAIN], [TRAIN2], { ...opts, match: "integrated-loudness" })
+  expect(dm.envelope.maxAbsDiffDb!).toBeLessThan(0.05)
+  expect(dm.envelope.correlation!).toBeCloseTo(1, 2)
+  // time-resolved: b quieter only in the second half
+  const half = TRAIN.length >> 1
+  const B = Float32Array.from(TRAIN, (v, i) => (i >= half ? v * 0.5 : v))
+  const dh = diff([TRAIN], [B], opts)
+  const active = dh.envelope.frames.filter((f) => f.diffDb !== null && f.aDbfs! > -80)
+  const firstActive = active[0]
+  const lastActive = active[active.length - 1]
+  expect(Math.abs(firstActive.fromMs < 1000 ? firstActive.diffDb! : 0)).toBeLessThan(0.2)
+  expect(lastActive.diffDb!).toBeLessThan(-5)
+})
+
+test("diff: pumping metric measures beat-rate gain modulation", () => {
+  const n = SR * 3
+  const a = new Float32Array(n), b = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    const v = 0.5 * Math.sin((2 * Math.PI * 200 * i) / SR)
+    a[i] = v
+    const beat = ((i / SR) * 2) % 1 // 2 Hz = 120 BPM
+    b[i] = v * (beat < 0.5 ? 1 : 0.5)
+  }
+  const none = diff([a], [b], opts)
+  expect(none.pumping).toBe(null)
+  const pumped = diff([a], [b], { ...opts, bpm: 120 })
+  expect(pumped.pumping!.depthDb!).toBeGreaterThan(3)
+  expect(pumped.pumping!.beatPeriodMs).toBe(500)
+  const flat = diff([a], [a], { ...opts, bpm: 120 })
+  expect(flat.pumping!.depthDb!).toBeLessThan(0.5)
+})
+
+test("band fractions keep the legacy array and add Hz-labelled bands", () => {
+  const r = inspect([TONE_LONG], opts)
+  expect(r.tone.bandFractions.length).toBe(BAND_EDGES_HZ.length + 1)
+  expect(r.tone.bands.length).toBe(r.tone.bandFractions.length)
+  expect(r.tone.bands[0]).toEqual({ loHz: 0, hiHz: 60, fraction: r.tone.bandFractions[0].value ?? null })
+  for (let i = 1; i < r.tone.bands.length; i++) {
+    expect(r.tone.bands[i].loHz).toBe(BAND_EDGES_HZ[i - 1])
+    expect(r.tone.bands[i].hiHz).toBe(i === BAND_EDGES_HZ.length ? SR / 2 : BAND_EDGES_HZ[i])
+  }
+  expect(r.tone.bands.reduce((a, b) => a + b.fraction!, 0)).toBeCloseTo(1, 2)
+  expect(inspect([Z(4800)], opts).tone.bands.every((b) => b.fraction === null)).toBe(true)
+})
+
+test("fingerprint bars: 4-bar breakdown is detected on the bar grid with per-bar features", () => {
+  const sr = 8000, bpm = 240, barN = sr // 4 beats at 240 BPM = 1 s = 1 bar
+  const n = 12 * barN
+  const x = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    const t = i / sr
+    const bar = Math.floor(i / barN)
+    const full = bar < 4 || bar >= 8
+    let v = 0.1 * Math.sin(2 * Math.PI * 500 * t)
+    if (full) v += 0.5 * Math.sin(2 * Math.PI * 100 * t)
+    x[i] = v
+  }
+  const grid = fingerprintBars([x], { sampleRate: sr, bpm, beatsPerBar: 4, barsPerSection: 4 })
+  expect(grid.bpm).toBe(240)
+  expect(grid.bars.length).toBe(12)
+  for (const b of grid.bars) {
+    expect(b.bands.length).toBe(BAND_EDGES_HZ.length + 1)
+    expect(b.bands[0].loHz).toBe(0)
+    expect(b.lufs === null || Number.isFinite(b.lufs)).toBe(true)
+    expect(b.fromMs < b.toMs).toBe(true)
+  }
+  expect(grid.sections.length).toBe(3)
+  expect(grid.sections.map((s) => s.toBar)).toEqual([4, 8, 12])
+  expect(grid.sections[1].fromBar).toBe(5)
+  expect(grid.sections[1].lufs!).toBeLessThan(grid.sections[0].lufs! - 5)
+  expect(grid.sections.reduce((a, s) => a + s.energyShare, 0)).toBeCloseTo(1, 2)
+  const viaFp = fingerprint([x], { sampleRate: sr, bpm, beatsPerBar: 4, barsPerSection: 4 })
+  expect(viaFp.map((s) => s.fromBar)).toEqual([1, 5, 9])
+  expect(() => fingerprintBars([x], { sampleRate: sr, bpm, barsPerSection: 0 })).toThrow("barsPerSection")
 })
