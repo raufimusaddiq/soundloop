@@ -58,6 +58,7 @@ class Biq {
     let b0 = 1, b1 = 0, b2 = 0
     if (type === "hp") { b0 = b2 = (1 + c) / 2; b1 = -(1 + c) }
     else if (type === "lp") { b0 = b2 = (1 - c) / 2; b1 = 1 - c }
+    else if (type === "bp") { b0 = al; b1 = 0; b2 = -al }
     else { b0 = 1 + al * A; b2 = 1 - al * A; b1 = -2 * c } // peaking bell
     const a0 = 1 + al
     this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
@@ -73,13 +74,20 @@ class Biq {
 class Comb {
   private buf: Float32Array
   private i = 0
-  private z = 0
-  constructor(public readonly len: number, public fb: number, public k: number) { this.buf = new Float32Array(len) }
+  private low = 0
+  len = 1
+  fb = 0
+  damp = 1
+  constructor(maxLen: number) { this.buf = new Float32Array(Math.max(2, maxLen)) }
+  setLen(len: number): void {
+    const n = Math.max(2, Math.min(this.buf.length, Math.round(len)))
+    if (n !== this.len) { this.len = n; this.i = 0; this.low = 0; this.buf.fill(0) }
+  }
   run(x: number): number {
-    const y = this.buf[this.i]
-    this.z += this.k * (y - this.z)
-    this.buf[this.i] = x + this.fb * this.z
-    this.i = (this.i + 1) % this.len
+    const y = this.buf[this.i]!
+    this.low += this.damp * (y - this.low)
+    this.buf[this.i] = x + this.fb * this.low
+    if (++this.i >= this.len) this.i = 0
     return y
   }
 }
@@ -87,24 +95,19 @@ class Comb {
 class Allpass {
   private buf: Float32Array
   private i = 0
-  constructor(private len: number, private g: number) { this.buf = new Float32Array(len) }
+  len = 1
+  g = 0.5
+  constructor(maxLen: number) { this.buf = new Float32Array(Math.max(2, maxLen)) }
+  setLen(len: number): void {
+    const n = Math.max(2, Math.min(this.buf.length, Math.round(len)))
+    if (n !== this.len) { this.len = n; this.i = 0; this.buf.fill(0) }
+  }
   run(x: number): number {
-    const d = this.buf[this.i]
+    const d = this.buf[this.i]!
     const out = d - this.g * x
     this.buf[this.i] = x + this.g * out
-    this.i = (this.i + 1) % this.buf.length
+    if (++this.i >= this.len) this.i = 0
     return out
-  }
-}
-
-class Ring {
-  private buf: Float32Array
-  private i = 0
-  constructor(len: number) { this.buf = new Float32Array(len + 1) }
-  write(x: number): number {
-    this.buf[this.i] = x
-    this.i = (this.i + 1) % this.buf.length
-    return this.buf[this.i]
   }
 }
 
@@ -146,7 +149,7 @@ class Compressor {
     else if (over > this.knee / 2) red = over * (1 - 1 / this.ratio)
     else if (over > -this.knee / 2) {
       const t = over + this.knee / 2
-      red = ((1 / this.ratio - 1) * t * t) / (2 * this.knee)
+      red = ((1 - 1 / this.ratio) * t * t) / (2 * this.knee)
     }
     this.gr = red
     return red
@@ -167,7 +170,7 @@ const gainDevice = (p: Params): Built => {
       for (let i = 0; i < l.length; i++) {
         let x = l[i]; let y = r[i]
         if (mono) { const m = (x + y) / 2; x = m; y = m }
-        else if (width !== 1) { const m = (x + y) / 2; const s = (x - y) * width; x = m + s; y = m - s }
+        else if (width !== 1) { const m = (x + y) / 2; const s = ((x - y) / 2) * width; x = m + s; y = m - s }
         if (invL) x = -x
         if (invR) y = -y
         x *= trim; y *= trim
@@ -270,40 +273,80 @@ const delayDevice = (p: Params, sr: number): Built => {
 }
 
 const reverbDevice = (p: Params, sr: number): Built => {
-  const mkComb = (base: number, sign: number): Comb =>
-    new Comb(Math.max(8, Math.round(base * sr * (1 + sign * 0.06 * num(p, "width", 1)))), 1, 1)
-  // room uses the first two combs per channel; plate adds a denser second pair.
-  const combsL = [mkComb(0.0297, 1), mkComb(0.0371, -1), mkComb(0.0413, 1), mkComb(0.0449, -1)]
-  const combsR = [mkComb(0.0437, 1), mkComb(0.0459, -1), mkComb(0.0491, 1), mkComb(0.0529, -1)]
-  const apsL = [new Allpass(4, 0.5), new Allpass(2, 0.5)]
-  const apsR = [new Allpass(5, 0.5), new Allpass(3, 0.5)]
+  // Freeverb/Schroeder-Moorer: 8 damped parallel combs + 4 series allpasses
+  // per channel, scaled from the 44.1 kHz tunings. Right channel uses a small
+  // delay offset (not an independent network) so mono stays correlated.
+  const COMB = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+  const AP = [556, 441, 341, 225] // 12.6, 10.0, 7.7, 5.1 ms at 44.1 kHz
+  const SPREAD = 23
+  const scaleMax = (sr / 44100) * 1.05
+  const maxComb = Math.ceil((COMB[COMB.length - 1]! + SPREAD) * scaleMax) + 4
+  const maxAp = Math.ceil(AP[0]! * scaleMax) + 4
+  const makeCombs = (): Comb[] => COMB.map(() => new Comb(maxComb))
+  const makeAps = (): Allpass[] => AP.map(() => new Allpass(maxAp))
+  const combsL = makeCombs(); const combsR = makeCombs()
+  const apsL = makeAps(); const apsR = makeAps()
   const cut = [new Biq("hp", 200, 0.707, 0, sr), new Biq("hp", 200, 0.707, 0, sr)]
-  let ringL = new Ring(0)
-  let ringR = new Ring(0)
-  let ringPre = -1
+  const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
+  const preL = new Float32Array(maxPre); const preR = new Float32Array(maxPre)
+  let preWp = 0
   return {
     id: "stock.reverb", type: "stock.reverb", params: p, latency: 0, // pre-delay and tail are musical
     process(l, r) {
-      const decay = Math.max(0.05, num(p, "decayS", 1.5))
-      const damping = clamp(num(p, "dampingDb", 6) / 24, 0, 1)
+      const decay = clamp(num(p, "decayS", 1.5), 0.05, 30)
+      const dampingDb = clamp(num(p, "dampingDb", 6), 0, 24)
+      const lowCut = clamp(num(p, "lowCutHz", 200), 20, 2000)
+      const width = clamp(num(p, "width", 1), 0, 2)
       const mix = clamp(num(p, "mix", 1), 0, 1)
-      const nCombs = str(p, "algorithm", "room") === "plate" ? 4 : 2
-      const pre = clamp(Math.round((num(p, "preDelayMs", 20) * sr) / 1000), 0, sr)
-      if (pre !== ringPre) { ringL = new Ring(pre); ringR = new Ring(pre); ringPre = pre }
-      for (const c of combsL) { c.fb = 10 ** ((-3 * (c.len / sr)) / decay); c.k = 1 - 0.9 * damping }
-      for (const c of combsR) { c.fb = 10 ** ((-3 * (c.len / sr)) / decay); c.k = 1 - 0.9 * damping }
-      cut[0].set("hp", num(p, "lowCutHz", 200), 0.707, 0, sr)
-      cut[1].set("hp", num(p, "lowCutHz", 200), 0.707, 0, sr)
+      const plate = str(p, "algorithm", "room") === "plate"
+      const scale = (sr / 44100) * (plate ? 0.82 : 1)
+      const pre = clamp(Math.round((num(p, "preDelayMs", 20) * sr) / 1000), 0, maxPre - 2)
+      // dampingDb -> high-frequency one-pole cutoff (more dB = darker)
+      const fc = clamp(20000 * 10 ** (-dampingDb / 20), 200, 20000)
+      const damp = dampingDb <= 0 ? 1 : clamp(1 - Math.exp((-2 * Math.PI * fc) / sr), 0.001, 1)
+      let energy = 0
+      for (let k = 0; k < COMB.length; k++) {
+        const lenL = Math.max(8, Math.round(COMB[k]! * scale))
+        const lenR = Math.max(8, Math.round((COMB[k]! + SPREAD) * scale))
+        const fbL = 10 ** ((-3 * (lenL / sr)) / decay)
+        const fbR = 10 ** ((-3 * (lenR / sr)) / decay)
+        const cL = combsL[k]!; const cR = combsR[k]!
+        cL.setLen(lenL); cL.fb = fbL; cL.damp = damp
+        cR.setLen(lenR); cR.fb = fbR; cR.damp = damp
+        energy += 1 / Math.max(1e-6, 1 - fbL * fbL)
+      }
+      for (let k = 0; k < AP.length; k++) {
+        const len = Math.max(4, Math.round(AP[k]! * scale))
+        apsL[k]!.setLen(len); apsL[k]!.g = 0.5
+        apsR[k]!.setLen(len); apsR[k]!.g = 0.5
+      }
+      // Keep a white-noise burst's wet energy near its dry energy (RT60 decay);
+      // 1.5 compensates the damping and low-cut bands removed from the tail.
+      const norm = 1.5 / Math.sqrt(Math.max(energy, 1e-9))
+      cut[0].set("hp", lowCut, 0.707, 0, sr)
+      cut[1].set("hp", lowCut, 0.707, 0, sr)
       for (let i = 0; i < l.length; i++) {
-        const xL = ringL.write(l[i])
-        const xR = ringR.write(r[i])
+        const dryL = l[i]!; const dryR = r[i]!
+        preL[preWp] = dryL; preR[preWp] = dryR
+        const rp = (preWp - pre + maxPre) % maxPre
+        const xL = preL[rp]!; const xR = preR[rp]!
+        preWp = (preWp + 1) % maxPre
         let wL = 0; let wR = 0
-        for (let k = 0; k < nCombs; k++) wL += combsL[k].run(xL)
-        for (let k = 0; k < nCombs; k++) wR += combsR[k].run(xR)
-        wL = cut[0].run(apsL[0].run(apsL[1].run(wL)))
-        wR = cut[1].run(apsR[0].run(apsR[1].run(wR)))
-        l[i] = l[i] * (1 - mix) + mix * wL
-        r[i] = r[i] * (1 - mix) + mix * wR
+        for (let k = 0; k < combsL.length; k++) { wL += combsL[k]!.run(xL); wR += combsR[k]!.run(xR) }
+        for (let k = 0; k < apsL.length; k++) { wL = apsL[k]!.run(wL); wR = apsR[k]!.run(wR) }
+        wL = cut[0].run(wL) * norm
+        wR = cut[1].run(wR) * norm
+        // Small cross-mix: the offset comb sets stay related rather than fully
+        // decorrelated (mono input wet L/R correlation lands in 0.2..0.8).
+        const blend = 0.18
+        const bL = wL * (1 - blend) + wR * blend
+        const bR = wR * (1 - blend) + wL * blend
+        wL = bL; wR = bR
+        // Live mid/side width (width 1 is identity).
+        const m = (wL + wR) / 2
+        const s = ((wL - wR) / 2) * width
+        l[i] = dryL * (1 - mix) + mix * (m + s)
+        r[i] = dryR * (1 - mix) + mix * (m - s)
       }
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 20) + num(p, "decayS", 1.5) * 1000 }),
@@ -357,40 +400,155 @@ const satDevice = (p: Params, sr: number): Built => {
   }
 }
 
+// 4x true-peak interpolation kernels: 6 fractional phases around a sample,
+// 8 samples each side of a Hann-windowed sinc (DC-normalised).
+const TP_H = 16
+const TP_PHASES = [-0.75, -0.5, -0.25, 0.25, 0.5, 0.75]
+const TP_KERNEL: Float64Array[] = TP_PHASES.map((phase) => {
+  const k = new Float64Array(2 * TP_H + 1)
+  for (let idx = 0; idx < k.length; idx++) {
+    const off = idx - TP_H
+    const u = phase - off
+    if (Math.abs(u) >= TP_H) continue
+    const sinc = Math.abs(u) < 1e-9 ? 1 : Math.sin(Math.PI * u) / (Math.PI * u)
+    k[idx] = sinc * (0.5 + 0.5 * Math.cos((Math.PI * u) / TP_H))
+  }
+  let sum = 0
+  for (const v of k) sum += v
+  if (Math.abs(sum) > 1e-9) for (let i = 0; i < k.length; i++) k[i]! /= sum
+  return k
+})
+
 const limiterDevice = (p: Params, sr: number): Built => {
   const maxLook = Math.round((10 * sr) / 1000) // schema bound: lookaheadMs <= 10
-  const size = maxLook + 2
-  const bufL = new Float32Array(size)
-  const bufR = new Float32Array(size)
-  let wp = 0
+  const size = maxLook + 2 * TP_H + 16
+  const ringL = new Float32Array(size)
+  const ringR = new Float32Array(size)
+  const req = new Float32Array(size) // required linear gain per sample
+  const dqIdx: number[] = []
+  const dqVal: number[] = []
+  let dqHead = 0
+  let nAbs = 0
   let gEnv = 1
   let gr = 0
+  const sampleAt = (ring: Float32Array, idx: number): number => {
+    if (idx < 0) return 0
+    return ring[((idx % size) + size) % size]!
+  }
+  const centeredPeak = (j: number): number => {
+    let pk = 0
+    for (let ch = 0; ch < 2; ch++) {
+      const ring = ch === 0 ? ringL : ringR
+      const v = Math.abs(sampleAt(ring, j))
+      if (v > pk) pk = v
+      for (let ph = 0; ph < TP_KERNEL.length; ph++) {
+        const ker = TP_KERNEL[ph]!
+        let sum = 0
+        for (let off = -TP_H; off <= TP_H; off++)
+          sum += sampleAt(ring, j + off) * ker[off + TP_H]!
+        const a = Math.abs(sum)
+        if (a > pk) pk = a
+      }
+    }
+    return pk
+  }
+  const cubicAt = (y0: number, y1: number, y2: number, y3: number, t: number): number => {
+    const t1 = t - 1; const t2 = t - 2; const t3 = t - 3
+    return -y0 * t1 * t2 * t3 / 6 + y1 * t * t2 * t3 / 2
+      - y2 * t * t1 * t3 / 2 + y3 * t * t1 * t2 / 6
+  }
+  const causalPeak = (n: number): number => {
+    let pk = 0
+    for (let ch = 0; ch < 2; ch++) {
+      const ring = ch === 0 ? ringL : ringR
+      const y0 = sampleAt(ring, n - 3); const y1 = sampleAt(ring, n - 2)
+      const y2 = sampleAt(ring, n - 1); const y3 = sampleAt(ring, n)
+      const v = Math.abs(y3); if (v > pk) pk = v
+      for (const u of [2.25, 2.5, 2.75]) {
+        const a = Math.abs(cubicAt(y0, y1, y2, y3, u))
+        if (a > pk) pk = a
+      }
+    }
+    return pk
+  }
+  const pushTarget = (idx: number, val: number): void => {
+    while (dqVal.length > dqHead && dqVal[dqVal.length - 1]! >= val) { dqVal.pop(); dqIdx.pop() }
+    dqIdx.push(idx); dqVal.push(val)
+  }
+  const trimDeque = (minIdx: number): void => {
+    while (dqIdx.length > dqHead && dqIdx[dqHead]! < minIdx) dqHead++
+    if (dqHead > 2048) { dqIdx.splice(0, dqHead); dqVal.splice(0, dqHead); dqHead = 0 }
+  }
   return {
     id: "stock.limiter", type: "stock.limiter", params: p,
     get latency(): number { return Math.round((clamp(num(p, "lookaheadMs", 4), 0, 10) * sr) / 1000) },
     process(l, r) {
       const inG = db(num(p, "inputGainDb", 0))
-      const ceiling = db(num(p, "ceilingDbtp", -1))
       const look = clamp(Math.round((num(p, "lookaheadMs", 4) * sr) / 1000), 0, maxLook)
-      const atkC = coef(0.5, sr) // schema dropped attackMs; fixed fast attack
+      // Margin covers gain-interpolation ripple; short lookahead relies on the
+      // current block's future samples and gets a little more headroom.
+      const ceiling = db(num(p, "ceilingDbtp", -1)) * (look >= TP_H ? 0.999 : 0.96)
       const relC = coef(num(p, "releaseMs", 100), sr)
-      for (let i = 0; i < l.length; i++) {
-        bufL[wp] = l[i] * inG
-        bufR[wp] = r[i] * inG
+      const lead = look >= TP_H ? Math.max(1, look - TP_H + 1) : Math.max(1, look + 1)
+      const atkC = look === 0 ? 1 : 1 - Math.exp(-12 / lead)
+      // For short lookahead, borrow future samples from the current block so
+      // the 4x peak estimate stays centred on the sample being limited.
+      const localPeak = (j: number, i: number): number => {
         let pk = 0
-        for (let k = 0; k <= look; k++) {
-          const j = (wp + size - k) % size
-          const a = Math.abs(bufL[j]); const b = Math.abs(bufR[j])
-          if (a > pk) pk = a
-          if (b > pk) pk = b
+        for (let ch = 0; ch < 2; ch++) {
+          const ring = ch === 0 ? ringL : ringR
+          const arr = ch === 0 ? l : r
+          const get = (idx: number): number => {
+            if (idx <= nAbs) return sampleAt(ring, idx)
+            const fi = i + (idx - nAbs)
+            return fi < arr.length ? arr[fi]! * inG : 0
+          }
+          const v = Math.abs(get(j)); if (v > pk) pk = v
+          for (let ph = 0; ph < TP_KERNEL.length; ph++) {
+            const ker = TP_KERNEL[ph]!
+            let sum = 0
+            for (let off = -TP_H; off <= TP_H; off++) sum += get(j + off) * ker[off + TP_H]!
+            const a = Math.abs(sum); if (a > pk) pk = a
+          }
         }
-        const target = pk > ceiling ? ceiling / pk : 1
-        gEnv += (target - gEnv) * (target < gEnv ? atkC : relC)
-        const q = (wp + size - look) % size
-        l[i] = bufL[q] * gEnv
-        r[i] = bufR[q] * gEnv
-        gr = Math.min(0, 20 * Math.log10(Math.max(gEnv, 1e-6)))
-        wp = (wp + 1) % size
+        return pk
+      }
+      for (let i = 0; i < l.length; i++) {
+        const xL = l[i]! * inG; const xR = r[i]! * inG
+        const slot = ((nAbs % size) + size) % size
+        ringL[slot] = xL; ringR[slot] = xR
+        if (look >= TP_H) {
+          const j = nAbs - TP_H
+          if (j >= 0) {
+            const pk = centeredPeak(j)
+            const target = pk > ceiling ? ceiling / pk : 1
+            req[((j % size) + size) % size] = target
+            pushTarget(j, target)
+            trimDeque(nAbs - look)
+          }
+        } else {
+          const future = i + TP_H < l.length
+          const pk = future ? localPeak(nAbs, i) : Math.max(localPeak(nAbs, i), causalPeak(nAbs))
+          const target = pk > ceiling ? ceiling / pk : 1
+          req[slot] = target
+          pushTarget(nAbs, target)
+          trimDeque(nAbs - look)
+        }
+        const active = dqVal.length > dqHead ? dqVal[dqHead]! : 1
+        if (active < gEnv) gEnv += (active - gEnv) * atkC
+        else if (active > gEnv) gEnv += (active - gEnv) * relC
+        const m = nAbs - look
+        if (m >= 0) {
+          const reqM = req[((m % size) + size) % size]!
+          const gain = Math.min(gEnv, reqM)
+          l[i] = sampleAt(ringL, m) * gain
+          r[i] = sampleAt(ringR, m) * gain
+          gr = Math.min(0, 20 * Math.log10(Math.max(gain, 1e-6)))
+        } else {
+          l[i] = 0; r[i] = 0
+          gr = 0
+        }
+        nAbs++
       }
     },
     telemetry: () => ({ gainReductionDb: gr, ceilingDbtp: num(p, "ceilingDbtp", -1) }),
@@ -399,74 +557,233 @@ const limiterDevice = (p: Params, sr: number): Built => {
 
 interface SynthVoice {
   start: number; age: number; life: number
-  dur: number; amp: number
+  dur: number; amp: number; velNorm: number
   f0: number; fg: number; tau: number
   aF: number; dF: number; sus: number; rF: number
-  ph: number; filt: Biq
+  fA: number; fD: number; fSus: number; fR: number
+  ph1: Float64Array; ph2: Float64Array; phSub: number
+  detune: Float64Array; panL: Float64Array; panR: Float64Array
+  lfoPhase: number; lfoHold: number; lfoSeed: number
+  filtL: Biq; filtR: Biq
 }
 
-const held = (age: number, v: SynthVoice): number => {
-  if (age < v.aF) return v.aF > 0 ? age / v.aF : 1
-  if (v.dF > 0 && age < v.aF + v.dF) return 1 - (1 - v.sus) * ((age - v.aF) / v.dF)
-  return v.sus
+const synthHeld = (age: number, aF: number, dF: number, sus: number): number => {
+  if (age < aF) return aF > 0 ? age / aF : 1
+  if (dF > 0 && age < aF + dF) return 1 - (1 - sus) * ((age - aF) / dF)
+  return sus
 }
 
-const synthEnv = (age: number, v: SynthVoice): number => {
-  if (age < v.dur) return held(age, v)
-  return v.rF > 0 ? held(v.dur, v) * clamp(1 - (age - v.dur) / v.rF, 0, 1) : 0
+const synthEnvAt = (age: number, dur: number, aF: number, dF: number, sus: number, rF: number): number => {
+  if (age < dur) return synthHeld(age, aF, dF, sus)
+  return rF > 0 ? synthHeld(dur, aF, dF, sus) * clamp(1 - (age - dur) / rF, 0, 1) : 0
 }
 
-const osc = (wave: string, ph: number): number => {
+const synthEnv = (age: number, v: SynthVoice): number =>
+  synthEnvAt(age, v.dur, v.aF, v.dF, v.sus, v.rF)
+
+const polyBlep = (t: number, dt: number): number => {
+  if (dt <= 0) return 0
+  if (t < dt) { const x = t / dt; return x + x - x * x - 1 }
+  if (t > 1 - dt) { const x = (t - 1) / dt; return x * x + x + x + 1 }
+  return 0
+}
+
+const osc = (wave: string, ph: number, dt: number, pw: number): number => {
   switch (wave) {
     case "sine": return Math.sin(2 * Math.PI * ph)
-    case "square": return ph < 0.5 ? 1 : -1
+    case "square": {
+      let y = ph < 0.5 ? 1 : -1
+      y += polyBlep(ph, dt)
+      const p2 = ph + 0.5 >= 1 ? ph - 0.5 : ph + 0.5
+      y -= polyBlep(p2, dt)
+      return y
+    }
+    case "pulse": {
+      const w = clamp(pw, 0.05, 0.95)
+      let y = ph < w ? 1 : -1
+      y += polyBlep(ph, dt)
+      const p2 = ph + (1 - w)
+      y -= polyBlep(p2 >= 1 ? p2 - 1 : p2, dt)
+      return y
+    }
     case "triangle": return 1 - 4 * Math.abs(Math.round(ph) - ph)
-    default: return 2 * ph - 1 // saw
+    default: return 2 * ph - 1 - polyBlep(ph, dt) // saw
+  }
+}
+
+const lfoValue = (shape: string, ph: number, hold: number): number => {
+  switch (shape) {
+    case "tri": return 1 - 4 * Math.abs(Math.round(ph) - ph)
+    case "square": return ph < 0.5 ? 1 : -1
+    case "s&h": return hold
+    default: return Math.sin(2 * Math.PI * ph)
   }
 }
 
 const synthDevice = (p: Params, sr: number): Built => {
   let voices: SynthVoice[] = []
   let lastHz = 0
+  let noiseSeed = 12345
+  const noise = (): number => {
+    noiseSeed = (Math.imul(noiseSeed, 1664525) + 1013904223) >>> 0
+    return noiseSeed / 2147483648 - 1
+  }
   return {
     id: "stock.synth", type: "stock.synth", params: p, latency: 0,
     process(l, r, ctx = {}) {
       const wave = str(p, "waveform", "sine")
       const cutoff = clamp(num(p, "cutoffHz", 4000), 20, sr * 0.49)
       const q = 0.707 + clamp(num(p, "resonance", 0.2), 0, 1.5)
+      const filterMode = str(p, "filterMode", "lp")
       const tau = (num(p, "glideMs", 0) / 1000) * sr
+      const osc2Wave = str(p, "osc2Wave", "off")
+      const osc2Detune = num(p, "osc2DetuneCents", 0)
+      const osc2Level = clamp(num(p, "osc2Level", 0), 0, 1)
+      const unison = clamp(Math.round(num(p, "unisonVoices", 1)), 1, 7)
+      const unisonDetune = num(p, "unisonDetuneCents", 12)
+      const unisonSpread = clamp(num(p, "unisonSpread", 0), 0, 1)
+      const subLevel = clamp(num(p, "subLevel", 0), 0, 1)
+      const noiseLevel = clamp(num(p, "noiseLevel", 0), 0, 1)
+      const pulseWidth = clamp(num(p, "pulseWidth", 0.5), 0.05, 0.95)
+      const filterEnvAmount = num(p, "filterEnvAmount", 0)
+      const lfoDest = str(p, "lfoDest", "off")
+      const lfoShape = str(p, "lfoShape", "sine")
+      const lfoAmount = num(p, "lfoAmount", 0)
+      const lfoRateParam = p.lfoRate
+      let lfoRate = 5
+      if (typeof lfoRateParam === "string") {
+        const ms = divisionMs(lfoRateParam, ctx.bpm ?? 120)
+        lfoRate = ms > 0 ? 1000 / ms : 5
+      } else if (typeof lfoRateParam === "number" && Number.isFinite(lfoRateParam)) lfoRate = lfoRateParam
+      const velCutoff = num(p, "velCutoff", 0)
+      const pitchEnvAmount = num(p, "pitchEnvAmount", 0)
+      const pitchEnvDecayF = Math.max(1, (num(p, "pitchEnvDecayMs", 100) * sr) / 1000)
+      const modulated = filterEnvAmount !== 0 || (lfoDest === "cutoff" && lfoAmount !== 0) || velCutoff !== 0
+      const osc2Ratio = 2 ** (osc2Detune / 1200)
       for (const ev of ctx.events ?? []) {
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         const dur = Math.max(0, Math.round(ev.durationFrames))
         const age = Math.max(0, -start) // note began in an earlier block: pre-roll it
         const f0 = noteHz(ev.pitch)
+        const velNorm = clamp(ev.velocity, 1, 127) / 127
+        const detune = new Float64Array(unison)
+        const panL = new Float64Array(unison)
+        const panR = new Float64Array(unison)
+        const ph1 = new Float64Array(unison)
+        const ph2 = new Float64Array(unison)
+        for (let u = 0; u < unison; u++) {
+          const pos = unison > 1 ? (u / (unison - 1)) * 2 - 1 : 0
+          detune[u] = unison > 1 ? 2 ** ((((u / (unison - 1)) - 0.5) * unisonDetune) / 1200) : 1
+          if (unisonSpread > 0 && unison > 1) {
+            const angle = ((pos * unisonSpread) + 1) * (Math.PI / 4)
+            panL[u] = Math.SQRT2 * Math.cos(angle)
+            panR[u] = Math.SQRT2 * Math.sin(angle)
+          } else {
+            panL[u] = 1; panR[u] = 1
+          }
+          ph1[u] = ((age * f0 * detune[u]!) / sr) % 1
+          ph2[u] = ((age * f0 * detune[u]! * osc2Ratio) / sr) % 1
+        }
+        const aF = Math.max(0, num(p, "attackS", 0.01) * sr)
+        const dF = Math.max(0, num(p, "decayS", 0.1) * sr)
+        const sus = clamp(num(p, "sustain", 0.7), 0, 1)
+        const rF = Math.max(0, num(p, "releaseS", 0.3) * sr)
+        const fA = Math.max(0, num(p, "filterAttackS", 0) * sr)
+        const fD = Math.max(0, num(p, "filterDecayS", 0.1) * sr)
+        const fSus = clamp(num(p, "filterSustain", 0), 0, 1)
+        const fR = Math.max(0, num(p, "filterReleaseS", 0.2) * sr)
         const v: SynthVoice = {
           start, age, life: 0,
-          dur, amp: (clamp(ev.velocity, 1, 127) / 127) ** 2,
+          dur, amp: velNorm ** 2, velNorm,
           f0, fg: tau >= 1 && lastHz > 0 ? lastHz : f0,
           tau: tau >= 1 ? tau : 0,
-          aF: Math.max(0, num(p, "attackS", 0.01) * sr),
-          dF: Math.max(0, num(p, "decayS", 0.1) * sr),
-          sus: clamp(num(p, "sustain", 0.7), 0, 1),
-          rF: Math.max(0, num(p, "releaseS", 0.3) * sr),
-          ph: ((age * f0) / sr) % 1,
-          filt: new Biq("lp", cutoff, q, 0, sr),
+          aF, dF, sus, rF, fA, fD, fSus, fR,
+          ph1, ph2, phSub: ((age * f0 * 0.5) / sr) % 1,
+          detune, panL, panR,
+          lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (start + 1)) >>> 0,
+          lfoHold: ((0x9e3779b9 ^ (start + 1)) >>> 0) / 2147483648 - 1,
+          filtL: new Biq(filterMode, cutoff, q, 0, sr),
+          filtR: new Biq(filterMode, cutoff, q, 0, sr),
         }
-        v.life = Math.max(1, v.dur + v.rF)
+        v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
         voices.push(v)
         lastHz = f0
       }
       const keep: SynthVoice[] = []
+      const unisonNorm = unison > 1 ? 1 / Math.sqrt(unison) : 1
       for (const v of voices) {
-        v.filt.set("lp", cutoff, q, 0, sr) // live cutoff/resonance automation
+        if (!modulated) {
+          v.filtL.set(filterMode, cutoff, q, 0, sr)
+          v.filtR.set(filterMode, cutoff, q, 0, sr)
+        }
         let age = v.age
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
           if (age >= v.life) break
-          const f = v.tau > 0 ? v.f0 + (v.fg - v.f0) * Math.exp(-age / v.tau) : v.f0
-          v.ph = (v.ph + f / sr) % 1
-          const s = v.filt.run(osc(wave, v.ph)) * synthEnv(age, v) * v.amp
-          l[i] += s; r[i] += s
+          let baseF = v.tau > 0 ? v.f0 + (v.fg - v.f0) * Math.exp(-age / v.tau) : v.f0
+          if (pitchEnvAmount !== 0) baseF *= 2 ** ((pitchEnvAmount * Math.exp(-age / pitchEnvDecayF)) / 12)
+          // LFO
+          let lfo = 0
+          if (lfoDest !== "off" && lfoAmount !== 0) {
+            v.lfoPhase += lfoRate / sr
+            if (v.lfoPhase >= 1) {
+              v.lfoPhase -= Math.floor(v.lfoPhase)
+              v.lfoSeed = (Math.imul(v.lfoSeed, 1664525) + 1013904223) >>> 0
+              v.lfoHold = v.lfoSeed / 2147483648 - 1
+            }
+            lfo = lfoValue(lfoShape, v.lfoPhase, v.lfoHold)
+          }
+          let pitchMul = 1
+          if (lfoDest === "pitch" && lfoAmount !== 0) pitchMul *= 2 ** ((lfo * lfoAmount) / 1200)
+          let ampMod = 1
+          if (lfoDest === "amp" && lfoAmount !== 0) {
+            const depth = clamp(lfoAmount / 1200, 0, 1)
+            ampMod = 1 - depth * (0.5 - 0.5 * lfo)
+          }
+          let pw = pulseWidth
+          if (lfoDest === "pulseWidth" && lfoAmount !== 0)
+            pw = clamp(pulseWidth + (lfoAmount / 1200) * lfo * 0.45, 0.05, 0.95)
+          // Filter
+          if (modulated) {
+            let cut = cutoff
+            if (velCutoff !== 0) cut *= 2 ** ((velCutoff * (v.velNorm - 1)) / 1200)
+            if (lfoDest === "cutoff" && lfoAmount !== 0) cut *= 2 ** ((lfo * lfoAmount) / 1200)
+            if (filterEnvAmount !== 0) {
+              const fenv = synthEnvAt(age, v.dur, v.fA, v.fD, v.fSus, v.fR)
+              cut += filterEnvAmount * fenv
+            }
+            cut = clamp(cut, 20, sr * 0.49)
+            v.filtL.set(filterMode, cut, q, 0, sr)
+            v.filtR.set(filterMode, cut, q, 0, sr)
+          }
+          let rawL = 0; let rawR = 0
+          const subInc = (baseF * 0.5 * pitchMul) / sr
+          v.phSub = (v.phSub + subInc) % 1
+          const subSig = subLevel !== 0 ? Math.sin(2 * Math.PI * v.phSub) * subLevel : 0
+          for (let u = 0; u < unison; u++) {
+            const freq = baseF * pitchMul * v.detune[u]!
+            const dt = clamp(freq / sr, 1e-9, 0.4999)
+            v.ph1[u] = (v.ph1[u]! + dt) % 1
+            let sig = osc(wave, v.ph1[u]!, dt, pw)
+            if (osc2Wave !== "off") {
+              const dt2 = clamp((freq * osc2Ratio) / sr, 1e-9, 0.4999)
+              v.ph2[u] = (v.ph2[u]! + dt2) % 1
+              sig += osc2Wave === "pulse" ? osc("pulse", v.ph2[u]!, dt2, pw) * osc2Level
+                : osc(osc2Wave, v.ph2[u]!, dt2, pw) * osc2Level
+            }
+            rawL += sig * v.panL[u]!
+            rawR += sig * v.panR[u]!
+          }
+          if (subLevel !== 0) { rawL += subSig; rawR += subSig }
+          if (noiseLevel !== 0) {
+            const n = noise() * noiseLevel
+            rawL += n; rawR += n
+          }
+          rawL *= unisonNorm; rawR *= unisonNorm
+          const fl = v.filtL.run(rawL); const fr = v.filtR.run(rawR)
+          const env = synthEnv(age, v) * v.amp * ampMod
+          l[i] += fl * env
+          r[i] += fr * env
         }
         v.age = age
         v.start = 0
@@ -478,7 +795,13 @@ const synthDevice = (p: Params, sr: number): Built => {
   }
 }
 
-interface DrumVoice { start: number; age: number; life: number; f0: number; amp: number; ph: number }
+interface DrumVoice {
+  start: number; age: number; life: number; f0: number; amp: number; ph: number
+  mode: string; phases: Float64Array | null; tone: Biq | null; velNorm: number
+}
+
+const DRUM_HAT_RATIOS = [2, 3.01, 4.17, 5.43, 6.79, 8.21]
+const DRUM_CLAP_BURSTS = [0, 0.009, 0.019, 0.030]
 
 const drumDevice = (p: Params, sr: number): Built => {
   let voices: DrumVoice[] = []
@@ -491,27 +814,75 @@ const drumDevice = (p: Params, sr: number): Built => {
     id: "stock.drum", type: "stock.drum", params: p, latency: 0,
     process(l, r, ctx = {}) {
       const pdF = Math.max(1, (num(p, "pitchDecayMs", 40) * sr) / 1000)
+      const bodyF = Math.max(1, (num(p, "bodyDecayMs", 80) * sr) / 1000)
       const ndF = Math.max(1, (num(p, "noiseDecayMs", 80) * sr) / 1000)
       const noiseAmt = clamp(num(p, "noise", 0.3), 0, 1)
-      const dec = Math.max(pdF, ndF)
+      const toneHz = clamp(num(p, "toneHz", 0), 0, 20000)
+      const velPitch = num(p, "velPitch", 0)
+      const velDecay = num(p, "velDecay", 0)
+      const dec = Math.max(pdF, bodyF, ndF)
       const life = Math.max(8, Math.ceil(3 * dec)) + 1
       for (const ev of ctx.events ?? []) {
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         const age = Math.max(0, -start)
-        const f0 = num(p, "pitchHz", 60) * 2 ** ((clamp(ev.pitch, 0, 127) - 36) / 12)
-        voices.push({ start, age, life, f0, amp: clamp(ev.velocity, 1, 127) / 127, ph: ((age * f0) / sr) % 1 })
+        const velNorm = clamp(ev.velocity, 1, 127) / 127
+        const mode = str(p, "mode", "kick")
+        let f0 = num(p, "pitchHz", 60) * 2 ** ((clamp(ev.pitch, 0, 127) - 36) / 12)
+        if (velPitch !== 0) f0 *= 2 ** ((velPitch * (velNorm - 1)) / 12)
+        const phases = mode === "hat" ? new Float64Array(DRUM_HAT_RATIOS.length) : null
+        if (phases) {
+          const base = f0 * 3
+          for (let k = 0; k < phases.length; k++)
+            phases[k] = ((age * base * DRUM_HAT_RATIOS[k]!) / sr) % 1
+        }
+        const tone = toneHz > 0 ? new Biq("bp", toneHz, 1.2, 0, sr) : null
+        voices.push({
+          start, age, life, f0, amp: velNorm, ph: ((age * f0) / sr) % 1,
+          mode, phases, tone, velNorm,
+        })
       }
       const keep: DrumVoice[] = []
+      const clapTau = Math.max(1, 0.008 * sr)
       for (const v of voices) {
         let age = v.age
+        const decayScale = velDecay !== 0 ? Math.max(0.05, 1 + velDecay * (v.velNorm - 1)) : 1
+        const bF = bodyF * decayScale
+        const nF = ndF * decayScale
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
           if (age >= v.life) break
-          // pitch sweeps 2x -> 1x over pitchDecayMs; body and noise decay exponentially
-          const f = v.f0 * (1 + Math.exp(-age / pdF))
-          v.ph = (v.ph + f / sr) % 1
-          const s = (Math.sin(2 * Math.PI * v.ph) * Math.exp((-3 * age) / dec)
-            + noiseAmt * noise() * Math.exp((-3 * age) / ndF)) * v.amp
+          const n = noise() // advance once per active sample (deterministic)
+          let s = 0
+          if (v.mode === "clap") {
+            let env = 0
+            for (let k = 0; k < DRUM_CLAP_BURSTS.length; k++) {
+              const t = DRUM_CLAP_BURSTS[k]! * sr
+              if (age >= t) env += (1 - k * 0.15) * Math.exp(-(age - t) / clapTau)
+            }
+            const fn = v.tone ? v.tone.run(n) : n
+            s = noiseAmt * fn * env
+          } else if (v.mode === "hat") {
+            const base = v.f0 * 3
+            let metal = 0
+            const phases = v.phases!
+            for (let k = 0; k < phases.length; k++) {
+              const ph = phases[k]! + (base * DRUM_HAT_RATIOS[k]!) / sr
+              phases[k] = ph >= 1 ? ph - Math.floor(ph) : ph
+              metal += phases[k]! < 0.5 ? 1 : -1
+            }
+            metal /= phases.length
+            const fn = v.tone ? v.tone.run(n) : n
+            s = (metal * 0.7 + noiseAmt * fn) * Math.exp((-3 * age) / nF)
+          } else {
+            const sweep = v.mode === "snare" ? 0.4 : v.mode === "tom" ? 0.5 : 1
+            const f = v.f0 * (1 + sweep * Math.exp(-age / pdF))
+            v.ph = (v.ph + f / sr) % 1
+            const bodyDecay = v.mode === "snare" ? bF * 0.6 : bF
+            const fn = v.tone ? v.tone.run(n) : n
+            s = Math.sin(2 * Math.PI * v.ph) * Math.exp((-3 * age) / bodyDecay)
+              + noiseAmt * fn * Math.exp((-3 * age) / nF)
+          }
+          s *= v.amp
           l[i] += s; r[i] += s
         }
         v.age = age
@@ -524,7 +895,11 @@ const drumDevice = (p: Params, sr: number): Built => {
   }
 }
 
-interface SamplerVoice { start: number; age: number; life: number; pos: number; speed: number; amp: number; aF: number; dur: number; rF: number }
+interface SamplerVoice {
+  start: number; age: number; life: number; pos: number; speed: number; amp: number
+  aF: number; dur: number; rF: number; dir: number; loop: boolean
+  loopStart: number; loopEnd: number; startFrame: number; endFrame: number; gain: number
+}
 
 const samplerDevice = (p: Params, sr: number): Built => {
   let voices: SamplerVoice[] = []
@@ -532,47 +907,98 @@ const samplerDevice = (p: Params, sr: number): Built => {
     id: "stock.sampler", type: "stock.sampler", params: p, latency: 0,
     process(l, r, ctx = {}) {
       const buf = ctx.sample?.[0]
+      const right = ctx.sample?.[1] ?? buf
       const tuningSt = num(p, "tuningSt", 0)
+      const rootPitch = clamp(num(p, "rootPitch", 60), 0, 127)
       const aF = Math.max(0, (num(p, "attackMs", 0) * sr) / 1000)
       const rF = Math.max(0, (num(p, "releaseMs", 200) * sr) / 1000)
       const group = num(p, "chokeGroup", 0)
+      const startMs = Math.max(0, num(p, "startMs", 0))
+      const endMs = Math.max(0, num(p, "endMs", 0))
+      const loop = bool(p, "loop", false)
+      const loopStartMs = Math.max(0, num(p, "loopStartMs", 0))
+      const reverse = bool(p, "reverse", false)
+      const gain = db(num(p, "gainDb", 0))
+      const curve = clamp(num(p, "velocityCurve", 1), 0.01, 8)
       const n0 = voices.length
+      let startFrame = 0
+      let endFrame = buf ? buf.length : 0
+      if (buf && buf.length > 0) {
+        startFrame = clamp(Math.round((startMs * sr) / 1000), 0, buf.length - 1)
+        endFrame = endMs > 0
+          ? clamp(Math.round((endMs * sr) / 1000), startFrame + 1, buf.length)
+          : buf.length
+      }
+      const loopEnd = endFrame
+      const loopStart = clamp(Math.round((loopStartMs * sr) / 1000), startFrame, Math.max(startFrame, loopEnd - 1))
       for (const ev of ctx.events ?? []) {
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         if (group > 0) for (const w of voices)
           w.life = Math.min(w.life, w.age + Math.max(0, start - w.start))
         const age = Math.max(0, -start)
-        const speed = 2 ** ((clamp(ev.pitch, 0, 127) - 60 + tuningSt) / 12)
-        const v: SamplerVoice = {
-          start, age, life: 0,
-          pos: age * speed, speed, amp: clamp(ev.velocity, 1, 127) / 127,
-          aF, dur: Math.max(0, Math.round(ev.durationFrames)), rF,
+        const speed = 2 ** ((clamp(ev.pitch, 0, 127) - rootPitch + tuningSt) / 12)
+        const vel = clamp(ev.velocity, 1, 127) / 127
+        const amp = curve === 1 ? vel : vel ** curve
+        const dir = reverse ? -1 : 1
+        const initial = dir < 0 ? endFrame - 1 : startFrame
+        let pos = initial + dir * age * speed
+        if (loop && loopEnd - loopStart > 1) {
+          const len = loopEnd - loopStart
+          pos = loopStart + (((pos - loopStart) % len) + len) % len
         }
-        const endLife = buf && buf.length > 1 ? (buf.length - 1) / Math.max(speed, 1e-6) : Infinity
-        v.life = Math.min(Math.max(1, v.dur + rF), endLife)
-        voices.push(v)
+        let life: number
+        if (buf && buf.length > 1 && loop && loopEnd - loopStart > 1) {
+          life = Math.max(1, Math.max(0, Math.round(ev.durationFrames)) + rF)
+        } else if (buf && buf.length > 1) {
+          const bound = dir < 0
+            ? Math.floor(Math.max(0, initial - startFrame) / Math.max(speed, 1e-6)) + 1
+            : (endFrame - 1 - startFrame) / Math.max(speed, 1e-6)
+          life = Math.min(Math.max(1, Math.max(0, Math.round(ev.durationFrames)) + rF), Math.max(1, bound))
+        } else {
+          life = 1
+        }
+        voices.push({
+          start, age, life, pos, speed, amp, aF,
+          dur: Math.max(0, Math.round(ev.durationFrames)), rF, dir, loop,
+          loopStart, loopEnd, startFrame, endFrame, gain,
+        })
       }
       if (!buf || buf.length === 0) {
-        for (let k = 0; k < n0; k++) voices[k].age += l.length // no sample this block: in-flight voices age
+        for (let k = 0; k < n0; k++) voices[k]!.age += l.length // no sample this block: in-flight voices age
         voices = voices.slice(0, n0).filter((v) => v.age < v.life)
         return
       }
+      const rbuf = right ?? buf
       const keep: SamplerVoice[] = []
       for (const v of voices) {
         let age = v.age
+        const len = v.loopEnd - v.loopStart
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
           if (age >= v.life) break
-          const idx = Math.floor(v.pos)
-          if (idx >= buf.length - 1) { v.life = age; break } // sample exhausted
+          if (v.loop && len > 1) {
+            if (v.pos < v.loopStart || v.pos >= v.loopEnd)
+              v.pos = v.loopStart + ((((v.pos - v.loopStart) % len) + len) % len)
+          }
+          let idx = Math.floor(v.pos)
+          if (!v.loop) {
+            if (v.dir > 0) {
+              if (idx >= v.endFrame - 1) { v.life = age; break } // sample exhausted
+            } else if (idx < v.startFrame) {
+              v.life = age; break
+            }
+          } else if (idx < 0 || idx >= buf.length - 1) {
+            idx = clamp(idx, 0, buf.length - 2)
+          }
+          if (idx < 0 || idx > buf.length - 1) break
+          const next = Math.min(buf.length - 1, idx + 1)
           const frac = v.pos - idx
-          const right = ctx.sample?.[1] ?? buf
           const attack = v.aF > 0 ? Math.min(1, Math.min(age, v.dur) / v.aF) : 1
           const release = age < v.dur ? 1 : v.rF > 0 ? 1 - (age - v.dur) / v.rF : 0
-          const gain = v.amp * attack * release
-          l[i] += (buf[idx] * (1 - frac) + buf[idx + 1] * frac) * gain
-          r[i] += (right[idx] * (1 - frac) + right[idx + 1] * frac) * gain
-          v.pos += v.speed
+          const g = v.gain !== 1 ? v.amp * attack * release * v.gain : v.amp * attack * release
+          l[i] += (buf[idx]! * (1 - frac) + buf[next]! * frac) * g
+          r[i] += (rbuf[idx]! * (1 - frac) + rbuf[next]! * frac) * g
+          v.pos += v.dir * v.speed
         }
         v.age = age
         v.start = 0
@@ -581,6 +1007,166 @@ const samplerDevice = (p: Params, sr: number): Built => {
       voices = keep
     },
     telemetry: () => ({ voices: voices.length }),
+  }
+}
+
+const gateDevice = (p: Params, sr: number): Built => {
+  let env = 0
+  let hold = 0
+  let gr = 0
+  return {
+    id: "stock.gate", type: "stock.gate", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const thr = num(p, "thresholdDbfs", -40)
+      const atkC = coef(num(p, "attackMs", 1), sr)
+      const relC = coef(num(p, "releaseMs", 100), sr)
+      const holdFrames = Math.max(0, Math.round((num(p, "holdMs", 50) * sr) / 1000))
+      const closed = db(clamp(num(p, "rangeDb", -80), -100, 0))
+      const keyL = ctx.sidechain?.[0] ?? l
+      const keyR = ctx.sidechain?.[1] ?? r
+      for (let i = 0; i < l.length; i++) {
+        const a = Math.max(Math.abs(keyL[i]!), Math.abs(keyR[i]!))
+        const detDb = 20 * Math.log10(Math.max(a, 1e-6))
+        let target: number
+        if (detDb >= thr) { hold = holdFrames; target = 1 }
+        else if (hold > 0) { hold--; target = 1 }
+        else target = 0
+        env += (target - env) * (target > env ? atkC : relC)
+        const g = closed + (1 - closed) * env
+        l[i] = l[i]! * g
+        r[i] = r[i]! * g
+        gr = Math.max(0, -20 * Math.log10(Math.max(g, 1e-6)))
+      }
+    },
+    telemetry: () => ({ gainReductionDb: gr }),
+  }
+}
+
+const chorusRead = (buf: Float32Array, pos: number): number => {
+  const size = buf.length
+  let q = pos % size
+  if (q < 0) q += size
+  const i0 = Math.floor(q)
+  const i1 = (i0 + 1) % size
+  const f = q - i0
+  return buf[i0]! * (1 - f) + buf[i1]! * f
+}
+
+const chorusDevice = (p: Params, sr: number): Built => {
+  const size = Math.ceil((42 * sr) / 1000) + 8 // 2 ms base + 2 * 20 ms max depth
+  const bufL = new Float32Array(size)
+  const bufR = new Float32Array(size)
+  let wp = 0
+  let ph = 0
+  return {
+    id: "stock.chorus", type: "stock.chorus", params: p, latency: 0,
+    process(l, r) {
+      const rate = clamp(num(p, "rateHz", 0.5), 0.05, 10)
+      const depth = clamp(num(p, "depthMs", 3), 0, 20)
+      const voices = clamp(Math.round(num(p, "voices", 2)), 1, 4)
+      const mix = clamp(num(p, "mix", 0.5), 0, 1)
+      const stereo = bool(p, "stereo", true)
+      const baseMs = 2 + depth
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        bufL[wp] = dryL; bufR[wp] = dryR
+        let wL = 0; let wR = 0
+        for (let v = 0; v < voices; v++) {
+          const off = v / voices
+          const phL = ph + off
+          const phR = ph + off + (stereo ? 0.25 : 0)
+          const dL = clamp((baseMs + depth * Math.sin(2 * Math.PI * phL)) * sr / 1000, 0.1, size - 2)
+          const dR = clamp((baseMs + depth * Math.sin(2 * Math.PI * phR)) * sr / 1000, 0.1, size - 2)
+          wL += chorusRead(bufL, wp - dL)
+          wR += chorusRead(bufR, wp - dR)
+        }
+        wL /= voices; wR /= voices
+        l[i] = dryL * (1 - mix) + wL * mix
+        r[i] = dryR * (1 - mix) + wR * mix
+        ph += rate / sr
+        if (ph >= 1) ph -= Math.floor(ph)
+        wp = (wp + 1) % size
+      }
+    },
+    telemetry: () => ({}),
+  }
+}
+
+const tapeDevice = (p: Params, sr: number): Built => {
+  const size = Math.ceil((32 * sr) / 1000) + 8 // 2 + 2 * (10 + 3) ms max
+  const bufL = new Float32Array(size)
+  const bufR = new Float32Array(size)
+  let wp = 0
+  let wowPh = 0
+  let flutPh = 0
+  let lpL = 0; let lpR = 0
+  let seedL = 0x1234567
+  let seedR = 0x89abcdef
+  const hiss = (seed: number): [number, number] => {
+    const s = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return [s, s / 2147483648 - 1]
+  }
+  return {
+    id: "stock.tape", type: "stock.tape", params: p, latency: 0,
+    process(l, r) {
+      const driveDb = clamp(num(p, "driveDb", 0), 0, 36)
+      const drive = db(driveDb)
+      const norm = Math.tanh(Math.min(drive, 4))
+      const wowDepth = clamp(num(p, "wowDepthMs", 0), 0, 10)
+      const wowRate = clamp(num(p, "wowRateHz", 0.5), 0.05, 10)
+      const flutDepth = clamp(num(p, "flutterDepthMs", 0), 0, 3)
+      const flutRate = clamp(num(p, "flutterRateHz", 8), 1, 20)
+      const hissLevel = clamp(num(p, "hissLevel", 0), 0, 1)
+      const toneHz = clamp(num(p, "toneHz", 20000), 500, 20000)
+      const tk = 1 - Math.exp((-2 * Math.PI * toneHz) / sr)
+      const baseMs = 2 + wowDepth + flutDepth
+      for (let i = 0; i < l.length; i++) {
+        let xL = l[i]!; let xR = r[i]!
+        if (driveDb > 0) {
+          xL = Math.tanh(xL * drive) / norm
+          xR = Math.tanh(xR * drive) / norm
+        }
+        bufL[wp] = xL; bufR[wp] = xR
+        const wow = Math.sin(2 * Math.PI * wowPh) * wowDepth
+        const flutter = Math.sin(2 * Math.PI * flutPh) * flutDepth
+        const delayL = clamp((baseMs + wow + flutter) * sr / 1000, 0.1, size - 2)
+        const delayR = clamp((baseMs + Math.sin(2 * Math.PI * (wowPh + 0.13)) * wowDepth
+          + Math.sin(2 * Math.PI * (flutPh + 0.17)) * flutDepth) * sr / 1000, 0.1, size - 2)
+        let yL = chorusRead(bufL, wp - delayL)
+        let yR = chorusRead(bufR, wp - delayR)
+        lpL += tk * (yL - lpL); lpR += tk * (yR - lpR)
+        const [sL, nL] = hiss(seedL); seedL = sL
+        const [sR, nR] = hiss(seedR); seedR = sR
+        l[i] = lpL + nL * hissLevel
+        r[i] = lpR + nR * hissLevel
+        wowPh += wowRate / sr; if (wowPh >= 1) wowPh -= Math.floor(wowPh)
+        flutPh += flutRate / sr; if (flutPh >= 1) flutPh -= Math.floor(flutPh)
+        wp = (wp + 1) % size
+      }
+    },
+    telemetry: () => ({}),
+  }
+}
+
+const bitcrusherDevice = (p: Params, sr: number): Built => {
+  void sr
+  let holdL = 0; let holdR = 0; let count = 0
+  return {
+    id: "stock.bitcrusher", type: "stock.bitcrusher", params: p, latency: 0,
+    process(l, r) {
+      const bits = clamp(Math.round(num(p, "bits", 8)), 1, 16)
+      const ds = clamp(Math.round(num(p, "downsample", 1)), 1, 64)
+      const mix = clamp(num(p, "mix", 1), 0, 1)
+      const levels = 2 ** (bits - 1)
+      const q = (x: number): number => Math.round(clamp(x, -1, 1) * levels) / levels
+      for (let i = 0; i < l.length; i++) {
+        if (count % ds === 0) { holdL = q(l[i]!); holdR = q(r[i]!) }
+        count++
+        l[i] = l[i]! * (1 - mix) + holdL * mix
+        r[i] = r[i]! * (1 - mix) + holdR * mix
+      }
+    },
+    telemetry: () => ({}),
   }
 }
 
@@ -595,6 +1181,10 @@ const BUILDERS: Record<string, (p: Params, sr: number) => Built> = {
   "stock.synth": synthDevice,
   "stock.drum": drumDevice,
   "stock.sampler": samplerDevice,
+  "stock.gate": gateDevice,
+  "stock.chorus": chorusDevice,
+  "stock.tape": tapeDevice,
+  "stock.bitcrusher": bitcrusherDevice,
 }
 
 function setSpecParam(spec: DeviceDescriptor, p: Params, name: string, value: number): void {
