@@ -74,6 +74,7 @@ function parseWav(b: Uint8Array): Parsed {
   while (o + 8 <= b.length) {
     const id = fourcc(b, o)
     const size = dv.getUint32(o + 4, true)!
+    if (o + 8 + size > b.length) throw Error(`Truncated ${id.trim()} chunk`)
     if (id === "fmt ") {
       if (size < 16) throw Error("Truncated fmt chunk")
       fmt = {
@@ -87,20 +88,25 @@ function parseWav(b: Uint8Array): Parsed {
   if (!fmt) throw Error("Missing fmt chunk")
   if (fmt.format !== 1 && fmt.format !== 3 && fmt.format !== 0xfffe)
     throw Error(`Unsupported WAV format code ${fmt.format}`)
+  if (fmt.channels < 1) throw Error("WAV channel count must be >= 1")
+  if (fmt.rate < 1) throw Error("WAV sample rate must be positive")
+  if (fmt.bits < 1) throw Error("WAV bit depth must be positive")
+  if (fmt.align !== (fmt.channels * fmt.bits) / 8) throw Error("WAV blockAlign mismatch")
   if (fmt.align <= 0 || data < fmt.align) throw Error("Bad WAV data chunk")
   return { format: "wav", frames: Math.floor(data / fmt.align), channels: fmt.channels, sampleRate: fmt.rate, bitDepth: fmt.bits }
 }
 
 function parseFlac(b: Uint8Array): Parsed {
   if (b.length < 42 || fourcc(b, 0) !== "fLaC") throw Error("Not a fLaC file")
-  if ((b[4]! & 0x80) !== 0 || (b[4]! & 0x7f) !== 0)
-    throw Error("STREAMINFO must be the first metadata block")
+  // Block header byte 4: bit 7 is last-metadata (valid on STREAMINFO), bits 6..0 type.
+  if ((b[4]! & 0x7f) !== 0) throw Error("STREAMINFO must be the first metadata block")
   if (((b[5]! << 16) | (b[6]! << 8) | b[7]!) !== 34) throw Error("Bad STREAMINFO length")
-  const sampleRate = (b[12]! << 12) | (b[13]! << 4) | (b[14]! >> 4)
-  const channels = ((b[14]! >> 1) & 7) + 1
-  const bitDepth = (((b[14]! & 1) << 4) | (b[15]! >> 4)) + 1
+  // Data starts at byte 8; sampleRate/channels/bps/totalSamples begin 10 bytes in (byte 18).
+  const sampleRate = (b[18]! << 12) | (b[19]! << 4) | (b[20]! >> 4)
+  const channels = ((b[20]! >> 1) & 7) + 1
+  const bitDepth = (((b[20]! & 1) << 4) | (b[21]! >> 4)) + 1
   const frames =
-    ((b[15]! & 0xf) * 2 ** 32) + b[16]! * 2 ** 24 + b[17]! * 2 ** 16 + b[18]! * 2 ** 8 + b[19]!
+    ((b[21]! & 0xf) * 2 ** 32) + b[22]! * 2 ** 24 + b[23]! * 2 ** 16 + b[24]! * 2 ** 8 + b[25]!
   if (sampleRate < 1 || sampleRate > 384_000) throw Error("Bad FLAC sample rate")
   return { format: "flac", frames, channels, sampleRate, bitDepth }
 }

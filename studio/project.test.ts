@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Project, ProjectError, type Entity } from "./project.ts"
+import { lockError, Project, ProjectError, type Entity } from "./project.ts"
 import type { Score } from "./types.ts"
 
 const score = (): Score => ({
@@ -187,4 +187,63 @@ test("revision ids guard paths and digests are checked on read", () => {
   const goodRev = readFileSync(revFile, "utf8")
   writeFileSync(revFile, `${goodRev.trimEnd()}\n`)
   expect(() => p.read(head)).toThrow(/digest/)
+})
+test("edit rejects overlapping notes at commit", () => {
+  const p = fresh()
+  const a = p.head()
+  const next = score()
+  next.tracks[0].clips.push({ pattern: "drop-bass", at: 100, repeats: 1, transpose: 0 })
+  expect(() => p.edit({ base: a, requestId: "overlap-01", replace: [{ kind: "track", ...next.tracks[0] }] }))
+    .toThrow('Overlapping pitch 41 on track "bass" at tick 100: pattern "drop-bass" note "root" and pattern "drop-bass" note "root"')
+  expect(p.head()).toBe(a)
+})
+
+const old = () => new Date(Date.now() - 3600_000)
+
+test("reclaims an empty stale lock", () => {
+  const p = fresh()
+  const lock = join(p.dir, ".lock")
+  writeFileSync(lock, "")
+  utimesSync(lock, old(), old())
+  const b = p.edit({ base: p.head(), requestId: "stale-empty", replace: [pattern(delayed(score()))] })
+  expect(p.head()).toBe(b)
+  expect(existsSync(lock)).toBe(false)
+})
+
+test("a live lock still blocks", () => {
+  const p = fresh()
+  const lock = join(p.dir, ".lock")
+  writeFileSync(lock, `${process.pid}-${Date.now()}-1`)
+  utimesSync(lock, old(), old())
+  try {
+    try {
+      p.edit({ base: p.head(), requestId: "live", replace: [] })
+      expect.unreachable()
+    } catch (e) {
+      expect(e).toBeInstanceOf(ProjectError)
+      expect((e as ProjectError).code).toBe("LOCKED")
+    }
+  } finally { unlinkSync(lock) }
+})
+
+test("non-EEXIST lock failures map to DISK_FULL or IO, never LOCKED", () => {
+  expect(lockError("/p", Object.assign(new Error("no space left"), { code: "ENOSPC" })).code).toBe("DISK_FULL")
+  expect(lockError("/p", Object.assign(new Error("disk quota"), { code: "EDQUOT" })).code).toBe("DISK_FULL")
+  const io = lockError("/p", Object.assign(new Error("permission denied"), { code: "EACCES" }))
+  expect(io.code).toBe("IO")
+  expect(io.message).toContain("permission denied")
+  if (process.getuid?.() === 0) return // root ignores directory permissions
+  const p = fresh()
+  chmodSync(p.dir, 0o555)
+  try {
+    try {
+      p.edit({ base: p.head(), requestId: "io", replace: [] })
+      expect.unreachable()
+    } catch (e) {
+      expect(e).toBeInstanceOf(ProjectError)
+      expect((e as ProjectError).code).toBe("IO")
+      expect((e as ProjectError).message).toContain("EACCES")
+      expect((e as ProjectError).message).not.toContain("locked")
+    }
+  } finally { chmodSync(p.dir, 0o755) }
 })
