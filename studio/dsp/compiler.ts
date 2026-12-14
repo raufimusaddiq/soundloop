@@ -1,0 +1,1603 @@
+// studio/dsp/compiler.ts — compile the restricted PsychoScript DSP subset to WebAssembly.
+// One language, two execution modes: the same patch runs in the confined interpreter
+// (slow reference, built-ins supplied as host globals) or compiled to sandboxed WASM.
+import { parseProgram } from "psychoscript"
+import { Asm, F64, I32, WasmBuilder, type FuncBody } from "./wasm.ts"
+
+export interface DslErrorInfo {
+  line: number
+  col: number
+  message: string
+  hint?: string
+}
+
+export class DslCompileError extends Error {
+  line: number
+  col: number
+  hint?: string
+  constructor(info: DslErrorInfo) {
+    super(`${info.line}:${info.col} ${info.message}${info.hint ? ` — ${info.hint}` : ""}`)
+    this.name = "DslCompileError"
+    this.line = info.line
+    this.col = info.col
+    this.hint = info.hint
+  }
+  info(): DslErrorInfo {
+    return { line: this.line, col: this.col, message: this.message, ...(this.hint ? { hint: this.hint } : {}) }
+  }
+}
+
+export interface DslParam {
+  name: string
+  min: number
+  max: number
+  default: number
+  unit: string
+}
+
+export interface DslDescription {
+  kind: "instrument" | "effect"
+  polyphony: number
+  params: DslParam[]
+  state: string[]
+  delays: Record<string, number>
+}
+
+export interface DslLayout {
+  memoryBytes: number
+  pages: number
+  maxBlock: number
+  maxEvents: number
+  eventsOffset: number
+  eventStride: number
+  srOffset: number
+  bpmOffset: number
+  eventCountOffset: number
+  maxEventsOffset: number
+  paramsOffset: number
+  paramOffsets: Record<string, number>
+  stateBase: number
+  voiceStride: number
+  polyphony: number
+  outL: number
+  outR: number
+  inL: number
+  inR: number
+  scL: number
+  scR: number
+  params: DslParam[]
+  state: { name: string; initial: number }[]
+  delays: { name: string; max: number; ptrRel: number; bufRel: number }[]
+  mode: "instrument" | "effect"
+}
+
+export interface CompiledDsl {
+  bytes: Uint8Array
+  layout: DslLayout
+  description: DslDescription
+}
+
+export type CompileResult = { ok: true; compiled: CompiledDsl } | { ok: false; error: DslErrorInfo }
+
+const align8 = (n: number): number => (n + 7) & ~7
+export const MAX_SOURCE_BYTES = 32 * 1024
+export const MAX_MEMORY_BYTES = 16 * 1024 * 1024
+export const MAX_VOICES = 32
+export const MAX_REPEAT = 64
+export const MAX_BLOCK = 1024
+export const MAX_EVENTS = 512
+export const EVENT_STRIDE = 32
+const HEADER = 64
+const EVENTS_OFFSET = HEADER
+const PARAMS_OFFSET = align8(EVENTS_OFFSET + MAX_EVENTS * EVENT_STRIDE)
+const MAX_OPS = 250_000
+
+const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
+const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "readDelay", "writeDelay"]
+const RESERVED_TOP = ["params", "state", "delays", "polyphony", "Math", "voice", "process"]
+const IMPORT_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow"]
+const impIndex: Record<string, number> = { sin: 0, cos: 1, tan: 2, tanh: 3, exp: 4, log: 5, pow: 6 }
+
+const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+function loc(node: any): { line: number; col: number } {
+  const s = node?.loc?.start
+  return s ? { line: s.line, col: s.column + 1 } : { line: 1, col: 1 }
+}
+
+function levenshtein(a: string, b: string): number {
+  const dp = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0]!
+    dp[0] = i
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j]!
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1))
+      prev = tmp
+    }
+  }
+  return dp[b.length]!
+}
+function closest(name: string, options: string[]): string | undefined {
+  let best: string | undefined
+  let bestD = Infinity
+  for (const o of options) {
+    const d = levenshtein(name.toLowerCase(), o.toLowerCase())
+    const limit = Math.max(1, Math.floor(Math.max(name.length, o.length) / 2))
+    if (d < bestD && d <= limit) { bestD = d; best = o }
+  }
+  return best
+}
+
+class Ctx {
+  asm: Asm
+  kind: "helper" | "voice" | "effect" = "helper"
+  scopes: Map<string, { idx: number; mutable: boolean }>[] = [new Map()]
+  special = { v: "", p: "", s: "", d: "", ctx: "", inL: "", inR: "" }
+  helperParams: string[] = []
+  i32Locals = new Set<number>()
+  cache = new Map<string, number>()
+  constructor(paramCount: number) { this.asm = new Asm(paramCount) }
+  push(): void { this.scopes.push(new Map()) }
+  pop(): void { this.scopes.pop() }
+  declare(name: string, idx: number, mutable: boolean): void {
+    const cur = this.scopes[this.scopes.length - 1]!
+    if (cur.has(name)) throw new Error(`duplicate local ${name}`)
+    cur.set(name, { idx, mutable })
+  }
+  lookup(name: string): { idx: number; mutable: boolean } | undefined {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      const hit = this.scopes[i]!.get(name)
+      if (hit) return hit
+    }
+    return undefined
+  }
+  allLocals(): string[] {
+    const out: string[] = []
+    for (const s of this.scopes) for (const k of s.keys()) out.push(k)
+    return out
+  }
+  /** Emit a value once into a local and reuse it (params/voice fields are immutable during a call). */
+  cached(key: string, emit: () => void): void {
+    const hit = this.cache.get(key)
+    if (hit !== undefined) { this.asm.localGet(hit); return }
+    emit()
+    const l = this.asm.newLocal(F64)
+    this.asm.localSet(l)
+    this.cache.set(key, l)
+    this.asm.localGet(l)
+  }
+}
+
+interface HelperInfo {
+  name: string
+  params: string[]
+  body: any
+  index: number
+}
+
+interface Config {
+  source: string
+  mode: "instrument" | "effect"
+  params: DslParam[]
+  state: { name: string; initial: number }[]
+  delays: { name: string; max: number }[]
+  polyphony: number
+  helpers: HelperInfo[]
+  modeFn: any // FunctionDeclaration node
+  modeParams: string[]
+}
+
+interface DelayLayout {
+  name: string
+  max: number
+  ptrRel: number
+  bufRel: number
+}
+
+export function dslError(err: unknown): DslErrorInfo {
+  if (err instanceof DslCompileError) return err.info()
+  const e = err as any
+  if (e && typeof e.line === "number") return { line: e.line, col: e.col ?? 1, message: e.message ?? String(e), ...(e.hint ? { hint: e.hint } : {}) }
+  return { line: 1, col: 1, message: err instanceof Error ? err.message : String(err) }
+}
+
+export function compileDsl(source: string): CompileResult {
+  try {
+    const compiled = new Compiler(source).compile()
+    return { ok: true, compiled }
+  } catch (err) {
+    return { ok: false, error: dslError(err) }
+  }
+}
+
+export function describeDsl(source: string): DslDescription {
+  const r = compileDsl(source)
+  if (!r.ok) throw new DslCompileError(r.error)
+  return r.compiled.description
+}
+
+class Compiler {
+  private src: string
+  private params: DslParam[] = []
+  private state: { name: string; initial: number }[] = []
+  private delays: { name: string; max: number }[] = []
+  private stateIdx = new Map<string, number>()
+  private paramIdx = new Map<string, number>()
+  private delayIdx = new Map<string, number>()
+  private delayLayout: DelayLayout[] = []
+  private polyphony = 8
+  private mode: "instrument" | "effect" = "instrument"
+  private modeFn: any
+  private modeParams: string[] = []
+  private helpers: HelperInfo[] = []
+  private helperMap = new Map<string, HelperInfo>()
+  private builder = new WasmBuilder()
+  private layout!: DslLayout
+  private regionOffsets = { noiseOff: 0, delaysStart: 0, regionSize: 0, voiceStride: 0 }
+  private compiledOps = 0
+
+  constructor(source: string) {
+    this.src = source
+  }
+
+  private fail(node: any, message: string, hint?: string): never {
+    const { line, col } = loc(node)
+    throw new DslCompileError({ line, col, message, ...(hint ? { hint } : {}) })
+  }
+
+  private bump(node: any): void {
+    if (++this.compiledOps > MAX_OPS)
+      this.fail(node, `DSP code expands past the ${MAX_OPS}-operation compile limit`, "reduce repeat/for counts or factor with a helper function")
+  }
+
+  compile(): CompiledDsl {
+    if (typeof this.src !== "string") throw new DslCompileError({ line: 1, col: 1, message: "DSP source must be a string" })
+    const byteLen = new TextEncoder().encode(this.src).length
+    if (byteLen > MAX_SOURCE_BYTES)
+      throw new DslCompileError({ line: 1, col: 1, message: `DSP source is ${byteLen} bytes, limit is ${MAX_SOURCE_BYTES} bytes`, hint: "keep patches under 32 KB" })
+    const parsed = parseProgram(this.src)
+    if (!parsed.ok) {
+      const err = parsed.error
+      const message = String(err.message ?? "syntax error").split("\n")[0]!.replace(/^SyntaxError:\s*/, "")
+      const line = err.location?.line ?? 1
+      const col = err.location?.column ?? 1
+      throw new DslCompileError({ line, col, message, hint: "check the syntax (PsychoScript JavaScript subset)" })
+    }
+    const program = parsed.program as any
+    this.readTopLevel(program)
+    this.computeLayout()
+    this.emitModule(program)
+    const bytes = this.builder.encode()
+    if (!WebAssembly.validate(bytes as any)) {
+      let why = "invalid"
+      try { new WebAssembly.Module(bytes as any) } catch (e) { why = String(e) }
+      throw new DslCompileError({ line: 1, col: 1, message: "internal error: generated WebAssembly failed validation", hint: why })
+    }
+    const description: DslDescription = {
+      kind: this.mode,
+      polyphony: this.polyphony,
+      params: this.params.map((p) => ({ ...p })),
+      state: this.state.map((s) => s.name),
+      delays: Object.fromEntries(this.delays.map((d) => [d.name, d.max])),
+    }
+    return { bytes, layout: this.layout, description }
+  }
+
+  // ---- top-level ----------------------------------------------------------
+
+  private constNum(node: any, what: string): number {
+    if (!node) this.fail(node, `expected ${what}`)
+    if (node.type === "Literal") {
+      if (typeof node.value !== "number" || !Number.isFinite(node.value))
+        this.fail(node, `${what} must be a finite number`)
+      return node.value
+    }
+    if (node.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+"))
+      return node.operator === "-" ? -this.constNum(node.argument, what) : this.constNum(node.argument, what)
+    if (node.type === "BinaryExpression") {
+      const a = this.constNum(node.left, what)
+      const b = this.constNum(node.right, what)
+      switch (node.operator) {
+        case "+": return a + b
+        case "-": return a - b
+        case "*": return a * b
+        case "/": return a / b
+        case "%": return a % b
+        case "**": return a ** b
+      }
+    }
+    if (node.type === "MemberExpression" && !node.computed && node.object?.type === "Identifier" && node.object.name === "Math" && node.property?.type === "Identifier") {
+      if (node.property.name === "PI") return Math.PI
+      if (node.property.name === "E") return Math.E
+    }
+    this.fail(node, `${what} must be a compile-time constant number`)
+  }
+
+  private staticIdent(node: any, what: string): string {
+    if (node?.type !== "Identifier") this.fail(node, `${what} must be an identifier`)
+    if (!IDENT.test(node.name)) this.fail(node, `invalid ${what} name "${node.name}"`)
+    return node.name
+  }
+
+  private objectEntries(node: any, what: string): { key: string; keyNode: any; value: any }[] {
+    if (node?.type !== "ObjectExpression") this.fail(node, `${what} must be an object literal`, `example: const ${what} = { ... }`)
+    const seen = new Set<string>()
+    const out: { key: string; keyNode: any; value: any }[] = []
+    for (const prop of node.properties) {
+      if (prop.type !== "Property" || prop.computed || prop.kind !== "init" || prop.method || prop.shorthand)
+        this.fail(prop, `${what} entries must be plain key: value pairs`)
+      const keyNode = prop.key
+      const key = keyNode.type === "Identifier" ? keyNode.name : keyNode.type === "Literal" && typeof keyNode.value === "string" ? keyNode.value : undefined
+      if (!key || !IDENT.test(key)) this.fail(keyNode, `invalid key in ${what}`, "use a valid identifier")
+      if (seen.has(key)) this.fail(keyNode, `duplicate key "${key}" in ${what}`, "each name must be unique")
+      seen.add(key)
+      out.push({ key, keyNode, value: prop.value })
+    }
+    return out
+  }
+
+  private readTopLevel(program: any): void {
+    let voiceNode: any
+    let processNode: any
+    const helperNodes: any[] = []
+    let sawParams = false
+    let sawState = false
+    let sawDelays = false
+    let sawPoly = false
+    const topNames = new Set<string>()
+    for (const st of program.body) {
+      if (st.type === "VariableDeclaration") {
+        if (st.kind !== "const")
+          this.fail(st, "top-level declarations must use const (params, state, delays, polyphony)", "only local variables inside functions may use let")
+        for (const d of st.declarations) {
+          if (d.id?.type !== "Identifier") this.fail(d, "top-level declaration must bind a name")
+          const name: string = d.id.name
+          if (topNames.has(name)) this.fail(d.id, `duplicate top-level declaration "${name}"`)
+          topNames.add(name)
+          if (!d.init) this.fail(d, `top-level const "${name}" needs a value`)
+          if (name === "params") {
+            if (sawParams) this.fail(d.id, "params declared twice")
+            sawParams = true
+            for (const e of this.objectEntries(d.init, "params")) {
+              if (this.paramIdx.has(e.key)) this.fail(e.keyNode, `duplicate param "${e.key}"`)
+              const fields = new Map(this.objectEntries(e.value, `params.${e.key}`).map((f) => [f.key, f]))
+              for (const k of fields.keys())
+                if (!["default", "min", "max", "unit"].includes(k))
+                  this.fail(fields.get(k)!.keyNode, `unknown param field "${k}"`, "allowed fields: default, min, max, unit")
+              const def = fields.has("default") ? this.constNum(fields.get("default")!.value, "param default") : undefined
+              const min = fields.has("min") ? this.constNum(fields.get("min")!.value, "param min") : undefined
+              const max = fields.has("max") ? this.constNum(fields.get("max")!.value, "param max") : undefined
+              if (def === undefined || min === undefined || max === undefined)
+                this.fail(e.value, `param "${e.key}" needs default, min and max`, `example: ${e.key}: { default: 0, min: 0, max: 1 }`)
+              if (!(min <= max)) this.fail(e.value, `param "${e.key}" min ${min} exceeds max ${max}`)
+              if (!(def >= min && def <= max)) this.fail(fields.get("default")!.value, `param "${e.key}" default ${def} is outside ${min}..${max}`, `set default within min..max`)
+              let unit = ""
+              if (fields.has("unit")) {
+                const u = fields.get("unit")!.value
+                if (u?.type !== "Literal" || typeof u.value !== "string") this.fail(u, `param "${e.key}" unit must be a string`)
+                unit = u.value
+              }
+              this.paramIdx.set(e.key, this.params.length)
+              this.params.push({ name: e.key, min, max, default: def, unit })
+            }
+          } else if (name === "state") {
+            if (sawState) this.fail(d.id, "state declared twice")
+            sawState = true
+            for (const e of this.objectEntries(d.init, "state")) {
+              if (this.stateIdx.has(e.key)) this.fail(e.keyNode, `duplicate state "${e.key}"`)
+              const init = this.constNum(e.value, `state.${e.key} initial value`)
+              if (!Number.isFinite(init)) this.fail(e.value, `state "${e.key}" initial value must be finite`)
+              this.stateIdx.set(e.key, this.state.length)
+              this.state.push({ name: e.key, initial: init })
+            }
+          } else if (name === "delays") {
+            if (sawDelays) this.fail(d.id, "delays declared twice")
+            sawDelays = true
+            for (const e of this.objectEntries(d.init, "delays")) {
+              if (this.delayIdx.has(e.key)) this.fail(e.keyNode, `duplicate delay "${e.key}"`)
+              const max = this.constNum(e.value, `delays.${e.key} max samples`)
+              if (!Number.isInteger(max) || max < 1) this.fail(e.value, `delay "${e.key}" max samples must be a positive integer`, "use maxSamples such as 48000")
+              if (max > 4_000_000) this.fail(e.value, `delay "${e.key}" max samples is too large`, "stay within the 16 MB DSP memory budget")
+              this.delayIdx.set(e.key, this.delays.length)
+              this.delays.push({ name: e.key, max })
+            }
+          } else if (name === "polyphony") {
+            if (sawPoly) this.fail(d.id, "polyphony declared twice")
+            sawPoly = true
+            const n = this.constNum(d.init, "polyphony")
+            if (!Number.isInteger(n) || n < 1 || n > MAX_VOICES)
+              this.fail(d.init, `polyphony must be an integer in 1..${MAX_VOICES}`, "compiled voices are capped at 32")
+            this.polyphony = n
+          } else {
+            this.fail(d.id, `unknown top-level const "${name}"`, "allowed: params, state, delays, polyphony; the DSP entry point is function voice or function process")
+          }
+        }
+      } else if (st.type === "FunctionDeclaration") {
+        if (st.async || st.generator) this.fail(st, "async/generator functions are not allowed in DSP code")
+        const name = this.staticIdent(st.id, "function name")
+        if (st.params.length > 8) this.fail(st, `helper "${name}" has too many parameters`, "helpers take at most 8 numeric arguments")
+        const pnames: string[] = []
+        for (const p of st.params) {
+          if (p.type !== "Identifier") this.fail(p, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
+          pnames.push(p.name)
+        }
+        if (name === "voice" || name === "process") {
+          const want = name === "voice" ? 4 : 6
+          if (st.params.length !== want)
+            this.fail(st, `${name} must take ${want} parameters`, name === "voice" ? "function voice(v, p, s, d)" : "function process(inL, inR, p, s, d, ctx)")
+          if (name === "voice") {
+            if (voiceNode) this.fail(st.id, "voice defined twice")
+            voiceNode = st
+          } else {
+            if (processNode) this.fail(st.id, "process defined twice")
+            processNode = st
+          }
+          this.modeParams = pnames
+        } else {
+          if (RESERVED_TOP.includes(name) || BUILTINS.includes(name) || MATH_FUNCS.includes(name))
+            this.fail(st.id, `"${name}" is reserved and cannot be a helper function`)
+          if (this.helperMap.has(name)) this.fail(st.id, `helper "${name}" is defined twice`)
+          const h: HelperInfo = { name, params: pnames, body: st.body, index: -1 }
+          this.helpers.push(h)
+          this.helperMap.set(name, h)
+          helperNodes.push(st)
+        }
+      } else {
+        this.fail(st, `unsupported top-level statement (${st.type})`, "top-level allows only const params/state/delays/polyphony and function declarations")
+      }
+    }
+    if (voiceNode && processNode) this.fail(processNode, "define either voice (instrument) or process (effect), not both")
+    if (!voiceNode && !processNode)
+      this.fail(program.body[program.body.length - 1] ?? program, "missing entry point", "define function voice(v, p, s, d) for an instrument or function process(inL, inR, p, s, d, ctx) for an effect")
+    this.mode = voiceNode ? "instrument" : "effect"
+    this.modeFn = voiceNode ?? processNode
+    // helper indices and names
+    for (let i = 0; i < this.helpers.length; i++) {
+      const h = this.helpers[i]!
+      h.index = 7 + i
+      if (new Set(h.params).size !== h.params.length) this.fail(helperNodes[i], `helper "${h.name}" has duplicate parameter names`)
+    }
+  }
+
+  private computeLayout(): void {
+    this.builder.importsCount = 0
+    for (const f of IMPORT_FUNCS) this.builder.addImport("env", f, f === "pow" ? [F64, F64] : [F64], [F64])
+    const paramsOffset = PARAMS_OFFSET
+    const eventsOffset = EVENTS_OFFSET
+    const stateBase = align8(PARAMS_OFFSET + this.params.length * 8)
+    const noiseOff = align8(this.state.length * 8)
+    const delaysStart = align8(noiseOff + 8)
+    let delayBytes = 0
+    this.delayLayout = this.delays.map((d) => {
+      const entry: DelayLayout = { ...d, ptrRel: delaysStart + delayBytes, bufRel: delaysStart + delayBytes + 8 }
+      delayBytes += 8 + d.max * 8
+      return entry
+    })
+    const regionSize = align8(delaysStart + delayBytes)
+    const voiceStride = this.mode === "instrument" ? align8(64 + regionSize) : 0
+    const stateEnd = stateBase + (this.mode === "instrument" ? this.polyphony * voiceStride : regionSize)
+    let cursor = align8(stateEnd)
+    const allocBuf = (): number => { const o = cursor; cursor += MAX_BLOCK * 8; return o }
+    let outL: number, outR: number, inL = 0, inR = 0, scL = 0, scR = 0
+    if (this.mode === "instrument") {
+      outL = allocBuf(); outR = allocBuf()
+    } else {
+      inL = allocBuf(); inR = allocBuf(); outL = allocBuf(); outR = allocBuf(); scL = allocBuf(); scR = allocBuf()
+    }
+    const memoryBytes = cursor
+    const pages = Math.max(1, Math.ceil(memoryBytes / 65536))
+    if (memoryBytes > MAX_MEMORY_BYTES || pages * 65536 > MAX_MEMORY_BYTES)
+      throw new DslCompileError({
+        line: 1, col: 1,
+        message: `DSP memory ${memoryBytes} bytes (${pages} pages) exceeds the 16 MB limit`,
+        hint: "reduce delay max samples, state, or polyphony",
+      })
+    this.regionOffsets = { noiseOff, delaysStart, regionSize, voiceStride }
+    this.builder.memoryPages = pages
+    this.builder.memoryMaxPages = pages
+    this.builder.memoryBytes = memoryBytes
+    const paramOffsets: Record<string, number> = {}
+    this.params.forEach((p, i) => { paramOffsets[p.name] = paramsOffset + i * 8 })
+    this.layout = {
+      memoryBytes,
+      pages,
+      maxBlock: MAX_BLOCK,
+      maxEvents: MAX_EVENTS,
+      eventsOffset,
+      eventStride: EVENT_STRIDE,
+      srOffset: 0,
+      bpmOffset: 8,
+      eventCountOffset: 16,
+      maxEventsOffset: 20,
+      paramsOffset,
+      paramOffsets,
+      stateBase,
+      voiceStride,
+      polyphony: this.polyphony,
+      outL,
+      outR,
+      inL,
+      inR,
+      scL,
+      scR,
+      params: this.params.map((p) => ({ ...p })),
+      state: this.state.map((s) => ({ ...s })),
+      delays: this.delayLayout.map((d) => ({ name: d.name, max: d.max, ptrRel: d.ptrRel, bufRel: d.bufRel })),
+      mode: this.mode,
+    }
+  }
+
+  // ---- module emission ----------------------------------------------------
+
+  private emitModule(program: any): void {
+    const b = this.builder
+    // helper signatures: (f64,...)->f64
+    const helperByName = this.helperMap
+    const helperIndex = (name: string): HelperInfo | undefined => helperByName.get(name)
+    // compile helpers
+    for (const h of this.helpers) {
+      const ctx = new Ctx(h.params.length)
+      ctx.kind = "helper"
+      ctx.helperParams = [...h.params]
+      h.params.forEach((p, i) => {
+        const idx = i
+        ctx.scopes[0]!.set(p, { idx, mutable: true })
+      })
+      this.compileBlock(ctx, h.body, false)
+      ctx.asm.f64Const(0) // fallback return
+      const typeIdx = b.typeIdx(Array(h.params.length).fill(F64), [F64])
+      const idx = b.addFunc(typeIdx, Array(h.params.length).fill(F64), ctx.asm)
+      if (idx !== h.index) throw new Error(`internal helper index mismatch ${idx} vs ${h.index}`)
+    }
+    const modeIndex = 7 + this.helpers.length
+    // mode function
+    if (this.mode === "instrument") {
+      const ctx = new Ctx(1)
+      ctx.kind = "voice"
+      const [v, p, s, d] = this.modeParams
+      ctx.special = { v: v!, p: p!, s: s!, d: d!, ctx: "", inL: "", inR: "" }
+      this.compileBlock(ctx, this.modeFn.body, false)
+      ctx.asm.f64Const(0) // fallback voice value
+      const typeIdx = b.typeIdx([I32], [F64])
+      const idx = b.addFunc(typeIdx, [I32], ctx.asm)
+      if (idx !== modeIndex) throw new Error("internal mode fn index mismatch")
+    } else {
+      const ctx = new Ctx(1)
+      ctx.kind = "effect"
+      const [inL, inR, p, s, d, cx] = this.modeParams
+      ctx.special = { v: "", p: p!, s: s!, d: d!, ctx: cx!, inL: inL!, inR: inR! }
+      this.compileBlock(ctx, this.modeFn.body, false)
+      // fallback: zero outputs
+      this.emitStoreOut(ctx, this.layout.outL, 0, () => ctx.asm.f64Const(0))
+      this.emitStoreOut(ctx, this.layout.outR, 0, () => ctx.asm.f64Const(0))
+      const typeIdx = b.typeIdx([I32], [])
+      const idx = b.addFunc(typeIdx, [I32], ctx.asm)
+      if (idx !== modeIndex) throw new Error("internal mode fn index mismatch")
+    }
+    // spawn + process
+    let spawnIndex = -1
+    if (this.mode === "instrument") {
+      spawnIndex = modeIndex + 1
+      const asm = this.emitSpawn()
+      const typeIdx = b.typeIdx([I32, I32], [])
+      const idx = b.addFunc(typeIdx, [I32, I32], asm)
+      if (idx !== spawnIndex) throw new Error("internal spawn index mismatch")
+    }
+    const processIndex = modeIndex + (this.mode === "instrument" ? 2 : 1)
+    const processAsm = this.mode === "instrument" ? this.emitInstrumentProcess(modeIndex, spawnIndex) : this.emitEffectProcess(modeIndex)
+    const pType = b.typeIdx([I32], [])
+    const pIdx = b.addFunc(pType, [I32], processAsm)
+    if (pIdx !== processIndex) throw new Error("internal process index mismatch")
+    // export memory + process
+    b.exports.push({ name: "memory", kind: "memory", index: 0 })
+    b.exports.push({ name: "process", kind: "func", index: pIdx })
+    // effect initial data (state vars + deterministic noise seed)
+    if (this.mode === "effect") {
+      const size = Math.max(8, this.regionOffsets.regionSize)
+      const bytes = new Uint8Array(size)
+      const dv = new DataView(bytes.buffer)
+      this.state.forEach((s, i) => dv.setFloat64(i * 8, s.initial, true))
+      dv.setInt32(this.regionOffsets.noiseOff, 12345, true)
+      b.data = { offset: this.layout.stateBase, bytes }
+    }
+  }
+
+  private emitStoreOut(ctx: Ctx, offset: number, idxLocal: number, value: () => void): void {
+    const asm = ctx.asm
+    const tmp = asm.newLocal(F64)
+    value()
+    asm.localSet(tmp)
+    asm.i32Const(offset)
+    asm.localAddr(idxLocal, 8)
+    asm.op(0x6a)
+    asm.localGet(tmp)
+    asm.storeF64(0)
+  }
+
+  private emitSpawn(): Asm {
+    const L = this.layout
+    const sr = this.regionOffsets
+    const asm = new Asm(2) // evPtr, curI
+    const v = asm.newLocal(I32), chosen = asm.newLocal(I32), oldest = asm.newLocal(I32)
+    const base = asm.newLocal(I32), j = asm.newLocal(I32), seed = asm.newLocal(I32)
+    const oldestAge = asm.newLocal(F64), tmpF = asm.newLocal(F64), ageF = asm.newLocal(F64), off = asm.newLocal(F64), srF = asm.newLocal(F64), arg = asm.newLocal(F64)
+    asm.i32Const(0); asm.localSet(v)
+    asm.i32Const(-1); asm.localSet(chosen)
+    asm.i32Const(0); asm.localSet(oldest)
+    asm.f64Const(-1); asm.localSet(oldestAge)
+    asm.block("scanDone"); asm.loop("scan")
+    asm.localGet(v); asm.i32Const(this.polyphony); asm.op(0x4e); asm.brIf("scanDone")
+    asm.localGet(v); asm.i32Const(sr.voiceStride); asm.op(0x6c); asm.i32Const(L.stateBase); asm.op(0x6a); asm.localSet(base)
+    asm.localGet(base); asm.loadI32(0); asm.op(0x45); asm.if()
+    asm.localGet(v); asm.localSet(chosen); asm.br("scanDone")
+    asm.end()
+    asm.localGet(base); asm.loadF64(8); asm.localSet(tmpF)
+    asm.localGet(tmpF); asm.localGet(oldestAge); asm.fcmp(">"); asm.if()
+    asm.localGet(tmpF); asm.localSet(oldestAge); asm.localGet(v); asm.localSet(oldest)
+    asm.end()
+    asm.localGet(v); asm.i32Const(1); asm.op(0x6a); asm.localSet(v); asm.br("scan")
+    asm.end(); asm.end()
+    asm.localGet(chosen); asm.i32Const(0); asm.op(0x48); asm.if()
+    asm.localGet(oldest); asm.localSet(chosen)
+    asm.end()
+    asm.localGet(chosen); asm.i32Const(sr.voiceStride); asm.op(0x6c); asm.i32Const(L.stateBase); asm.op(0x6a); asm.localSet(base)
+    // active = 1
+    asm.localGet(base); asm.i32Const(1); asm.storeI32(0)
+    // srF
+    asm.i32Const(0); asm.loadF64(0); asm.localSet(srF)
+    // offset = ev.offset
+    asm.localGet(0); asm.loadF64(0); asm.localSet(off)
+    // ageF = curI - off, clamp >= 0
+    asm.localGet(1); asm.i32ToF64(); asm.localGet(off); asm.sub(); asm.localSet(ageF)
+    asm.localGet(ageF); asm.f64Const(0); asm.fcmp("<"); asm.if()
+    asm.f64Const(0); asm.localSet(ageF)
+    asm.end()
+    asm.localGet(base); asm.localGet(ageF); asm.localGet(srF); asm.div(); asm.storeF64(8)
+    // dur = ev.dur / sr
+    asm.localGet(base); asm.localGet(0); asm.loadF64(24); asm.localGet(srF); asm.div(); asm.storeF64(16)
+    // freq = 440 * pow(2, (pitch-69)/12)
+    asm.localGet(0); asm.loadF64(8); asm.f64Const(69); asm.sub(); asm.f64Const(12); asm.div(); asm.localSet(arg)
+    asm.localGet(base); asm.f64Const(2); asm.localGet(arg); asm.call(impIndex.pow!); asm.f64Const(440); asm.mul(); asm.storeF64(24)
+    // vel = ev.vel / 127
+    asm.localGet(base); asm.localGet(0); asm.loadF64(16); asm.f64Const(127); asm.div(); asm.storeF64(32)
+    // rel = 2.0 default tail
+    asm.localGet(base); asm.f64Const(2); asm.storeF64(40)
+    // noise seed = (chosen+1) * 2654435761 (i32 wrap), in the voice state region
+    asm.localGet(base)
+    asm.localGet(chosen); asm.i32Const(1); asm.op(0x6a); asm.i32Const(2654435761 | 0); asm.op(0x6c); asm.localSet(seed); asm.localGet(seed)
+    asm.storeI32(64 + sr.noiseOff)
+    // state init
+    this.state.forEach((s, i) => {
+      asm.localGet(base); asm.f64Const(s.initial); asm.storeF64(64 + i * 8)
+    })
+    // clear delay pointers + buffers
+    for (const d of this.delayLayout) {
+      const regionBase = 64
+      asm.localGet(base); asm.i32Const(0); asm.storeI32(regionBase + d.ptrRel)
+      asm.i32Const(0); asm.localSet(j)
+      asm.block("clrDone"); asm.loop("clr")
+      asm.localGet(j); asm.i32Const(d.max); asm.op(0x4e); asm.brIf("clrDone")
+      asm.localGet(base); asm.i32Const(regionBase + d.bufRel); asm.op(0x6a); asm.localAddr(j, 8); asm.op(0x6a)
+      asm.f64Const(0); asm.storeF64(0)
+      asm.localGet(j); asm.i32Const(1); asm.op(0x6a); asm.localSet(j); asm.br("clr")
+      asm.end(); asm.end()
+    }
+    return asm
+  }
+
+  private emitInstrumentProcess(modeIndex: number, spawnIndex: number): Asm {
+    const L = this.layout
+    const asm = new Asm(1) // frames
+    const i = asm.newLocal(I32), v = asm.newLocal(I32), evIdx = asm.newLocal(I32), evCount = asm.newLocal(I32), evPtr = asm.newLocal(I32), vbase = asm.newLocal(I32)
+    const sum = asm.newLocal(F64), invSr = asm.newLocal(F64)
+    // invSr = 1 / sr
+    asm.f64Const(1); asm.i32Const(0); asm.loadF64(0); asm.div(); asm.localSet(invSr)
+    asm.i32Const(0); asm.loadI32(16); asm.localSet(evCount)
+    asm.i32Const(0); asm.localSet(evIdx)
+    asm.i32Const(0); asm.localSet(i)
+    asm.block("sampleDone"); asm.loop("sampleLoop")
+    asm.localGet(i); asm.localGet(0); asm.op(0x4e); asm.brIf("sampleDone")
+    // events due at this sample
+    asm.block("evDone"); asm.loop("evLoop")
+    asm.localGet(evIdx); asm.localGet(evCount); asm.op(0x4e); asm.brIf("evDone")
+    asm.localGet(evIdx); asm.i32Const(5); asm.op(0x74); asm.i32Const(L.eventsOffset); asm.op(0x6a); asm.localSet(evPtr)
+    asm.localGet(evPtr); asm.loadF64(0); asm.localGet(i); asm.i32ToF64(); asm.fcmp(">"); asm.brIf("evDone")
+    asm.localGet(evPtr); asm.localGet(i); asm.call(spawnIndex)
+    asm.localGet(evIdx); asm.i32Const(1); asm.op(0x6a); asm.localSet(evIdx); asm.br("evLoop")
+    asm.end(); asm.end()
+    asm.f64Const(0); asm.localSet(sum)
+    asm.i32Const(0); asm.localSet(v)
+    asm.block("voiceDone"); asm.loop("voiceLoop")
+    asm.localGet(v); asm.i32Const(this.polyphony); asm.op(0x4e); asm.brIf("voiceDone")
+    asm.localGet(v); asm.i32Const(L.voiceStride); asm.op(0x6c); asm.i32Const(L.stateBase); asm.op(0x6a); asm.localSet(vbase)
+    asm.localGet(vbase); asm.loadI32(0); asm.if()
+    // if age >= dur + rel deactivate
+    asm.localGet(vbase); asm.loadF64(8)
+    asm.localGet(vbase); asm.loadF64(16)
+    asm.localGet(vbase); asm.loadF64(40)
+    asm.add()
+    asm.fcmp(">=")
+    asm.if()
+    asm.localGet(vbase); asm.i32Const(0); asm.storeI32(0)
+    asm.else()
+    asm.localGet(sum); asm.localGet(vbase); asm.call(modeIndex); asm.add(); asm.localSet(sum)
+    asm.localGet(vbase); asm.localGet(vbase); asm.loadF64(8); asm.localGet(invSr); asm.add(); asm.storeF64(8)
+    asm.end()
+    asm.end()
+    asm.localGet(v); asm.i32Const(1); asm.op(0x6a); asm.localSet(v); asm.br("voiceLoop")
+    asm.end(); asm.end()
+    // mono out to both channels
+    asm.i32Const(L.outL); asm.localAddr(i, 8); asm.op(0x6a); asm.localGet(sum); asm.storeF64(0)
+    asm.i32Const(L.outR); asm.localAddr(i, 8); asm.op(0x6a); asm.localGet(sum); asm.storeF64(0)
+    asm.localGet(i); asm.i32Const(1); asm.op(0x6a); asm.localSet(i); asm.br("sampleLoop")
+    asm.end(); asm.end()
+    return asm
+  }
+
+  private emitEffectProcess(modeIndex: number): Asm {
+    const asm = new Asm(1) // frames
+    const i = asm.newLocal(I32)
+    asm.i32Const(0); asm.localSet(i)
+    asm.block("sampleDone"); asm.loop("sampleLoop")
+    asm.localGet(i); asm.localGet(0); asm.op(0x4e); asm.brIf("sampleDone")
+    asm.localGet(i); asm.call(modeIndex)
+    asm.localGet(i); asm.i32Const(1); asm.op(0x6a); asm.localSet(i); asm.br("sampleLoop")
+    asm.end(); asm.end()
+    return asm
+  }
+
+  // ---- statements ---------------------------------------------------------
+
+  private compileBlock(ctx: Ctx, node: any, scoped = true): void {
+    if (node?.type !== "BlockStatement") this.fail(node, "expected a block")
+    if (scoped) ctx.push()
+    for (const st of node.body) this.compileStmt(ctx, st)
+    if (scoped) ctx.pop()
+  }
+
+  private compileSubStatement(ctx: Ctx, node: any): void {
+    if (node.type === "BlockStatement") this.compileBlock(ctx, node, true)
+    else {
+      ctx.push()
+      this.compileStmt(ctx, node)
+      ctx.pop()
+    }
+  }
+
+  private compileStmt(ctx: Ctx, node: any): void {
+    if (!node) return
+    this.bump(node)
+    const asm = ctx.asm
+    switch (node.type) {
+      case "EmptyStatement":
+        return
+      case "VariableDeclaration":
+        return this.compileVarDecl(ctx, node)
+      case "BlockStatement":
+        return this.compileBlock(ctx, node, true)
+      case "ExpressionStatement": {
+        const e = node.expression
+        if (e.type === "AssignmentExpression") return this.compileAssignment(ctx, e, false)
+        if (e.type === "UpdateExpression") return this.compileUpdate(ctx, e, false)
+        if (e.type === "CallExpression") {
+          this.compileExpr(ctx, e)
+          asm.drop()
+          return
+        }
+        this.fail(e, `unsupported expression statement (${e.type})`, "statements may be assignments, ++/--, or built-in calls like writeDelay")
+      }
+      case "IfStatement":
+        return this.compileIf(ctx, node)
+      case "ForStatement":
+        return this.compileFor(ctx, node)
+      case "ReturnStatement":
+        return this.compileReturn(ctx, node)
+      case "FunctionDeclaration":
+        this.fail(node, "nested functions are not allowed in DSP code", "declare helpers at top level")
+      case "WhileStatement":
+      case "DoWhileStatement":
+        this.fail(node, "while loops are not allowed in DSP code", "use a fixed small for loop: for (let i = 0; i < N; i++) with N <= 64")
+      case "SwitchStatement":
+        this.fail(node, "switch is not allowed in DSP code", "use if / else if / else")
+      case "BreakStatement":
+      case "ContinueStatement":
+        this.fail(node, `${node.type === "BreakStatement" ? "break" : "continue"} is not allowed in DSP code`, "for loops are unrolled; write an if or a helper")
+      case "ThrowStatement":
+      case "TryStatement":
+        this.fail(node, "exceptions are not allowed in DSP code")
+      default:
+        this.fail(node, `unsupported statement (${node.type})`)
+    }
+  }
+
+  private compileVarDecl(ctx: Ctx, node: any): void {
+    if (node.kind !== "const" && node.kind !== "let")
+      this.fail(node, "only const and let declarations are allowed in DSP code")
+    for (const d of node.declarations) {
+      if (d.id?.type !== "Identifier") this.fail(d.id, "declaration must bind a plain identifier", "destructuring is not allowed")
+      const name: string = d.id.name
+      if (this.isSpecialName(ctx, name))
+        this.fail(d.id, `cannot redeclare DSP object name "${name}"`, "pick another local name")
+      if (!d.init) this.fail(d, `local "${name}" needs an initializer`, "const/let declarations require a value")
+      const cur = ctx.scopes[ctx.scopes.length - 1]!
+      if (cur.has(name)) this.fail(d.id, `duplicate local "${name}"`)
+      this.compileExpr(ctx, d.init)
+      const idx = ctx.asm.newLocal(F64)
+      ctx.asm.localSet(idx)
+      ctx.declare(name, idx, node.kind === "let")
+    }
+  }
+
+  private isSpecialName(ctx: Ctx, name: string): boolean {
+    const sp = ctx.special
+    return [sp.v, sp.p, sp.s, sp.d, sp.ctx, sp.inL, sp.inR].some((x) => x !== "" && x === name)
+  }
+
+  private emitApplyBinaryOp(ctx: Ctx, op: string, node: any): void {
+    const asm = ctx.asm
+    switch (op) {
+      case "+": asm.add(); return
+      case "-": asm.sub(); return
+      case "*": asm.mul(); return
+      case "/": asm.div(); return
+      case "%": asm.fmod(); return
+      case "**": asm.call(impIndex.pow!); return
+      default: this.fail(node, `unsupported compound assignment operator ${op}`)
+    }
+  }
+
+  private emitStateAddr(ctx: Ctx): void {
+    const asm = ctx.asm
+    if (ctx.kind === "voice") {
+      asm.localGet(0) // vbase
+      asm.i32Const(64)
+      asm.op(0x6a)
+    } else {
+      asm.i32Const(this.layout.stateBase)
+    }
+  }
+
+  private compileAssignment(ctx: Ctx, node: any, wantValue: boolean): void {
+    const asm = ctx.asm
+    const left = node.left
+    let op = node.operator
+    if (!["=", "+=", "-=", "*=", "/=", "%=", "**="].includes(op))
+      this.fail(node, `unsupported assignment operator ${op}`, "allowed: = += -= *= /= %= **=")
+    const baseOp = op === "=" ? "" : op.slice(0, -1)
+    if (left.type === "Identifier") {
+      const name: string = left.name
+      const local = ctx.lookup(name)
+      if (!local) {
+        if (this.isSpecialName(ctx, name))
+          this.fail(left, `cannot assign to "${name}"`, "parameters and voice/context fields are read-only; assign to state s.<name> or a local")
+        const hint = closest(name, ctx.allLocals()) ?? undefined
+        this.fail(left, `unknown variable "${name}"`, hint ? `did you mean "${hint}"? declare it with const/let` : "declare it with const/let first")
+      }
+      if (!local.mutable) this.fail(left, `cannot assign to const "${name}"`, "declare it with let")
+      if (ctx.i32Locals.has(local.idx)) this.fail(left, `for loop counter "${name}" cannot be assigned inside the loop body`)
+      if (op === "=") {
+        this.compileExpr(ctx, node.right)
+      } else {
+        asm.localGet(local.idx)
+        this.compileExpr(ctx, node.right)
+        this.emitApplyBinaryOp(ctx, baseOp, node)
+      }
+      if (wantValue) return
+      asm.localSet(local.idx)
+      return
+    }
+    if (left.type === "MemberExpression") {
+      const ref = this.memberInfo(ctx, left, true)
+      if (ref.kind === "state") {
+        if (op === "=") {
+          const tmp = asm.newLocal(F64)
+          this.compileExpr(ctx, node.right)
+          asm.localSet(tmp)
+          this.emitStateAddr(ctx)
+          asm.localGet(tmp)
+          asm.storeF64(ref.offset)
+          if (wantValue) asm.localGet(tmp)
+        } else {
+          this.emitStateAddr(ctx)
+          asm.loadF64(ref.offset)
+          this.compileExpr(ctx, node.right)
+          this.emitApplyBinaryOp(ctx, baseOp, node)
+          const tmp = asm.newLocal(F64)
+          asm.localSet(tmp)
+          this.emitStateAddr(ctx)
+          asm.localGet(tmp)
+          asm.storeF64(ref.offset)
+          if (wantValue) asm.localGet(tmp)
+        }
+        return
+      }
+      this.fail(left, "only state properties (s.<name>) and local variables are assignable", "parameters p.*, voice fields v.* and ctx.* are read-only")
+    }
+    this.fail(left, "unsupported assignment target", "assign to a local or s.<stateName>")
+  }
+
+  private compileUpdate(ctx: Ctx, node: any, wantValue: boolean): void {
+    if (node.argument.type === "Identifier") {
+      const local = ctx.lookup(node.argument.name)
+      if (!local) this.fail(node.argument, `unknown variable "${node.argument.name}"`, "declare it with const/let first")
+      if (!local.mutable) this.fail(node.argument, `cannot modify const "${node.argument.name}"`, "declare it with let")
+      if (ctx.i32Locals.has(local.idx)) this.fail(node.argument, "for loop counters cannot be modified inside the loop body")
+      const asm = ctx.asm
+      const delta = node.operator === "++" ? 1 : -1
+      if (!wantValue) {
+        asm.localGet(local.idx); asm.f64Const(delta); asm.add(); asm.localSet(local.idx)
+        return
+      }
+      const old = asm.newLocal(F64), neu = asm.newLocal(F64)
+      asm.localGet(local.idx); asm.localSet(old)
+      asm.localGet(old); asm.f64Const(delta); asm.add(); asm.localSet(neu)
+      asm.localGet(neu); asm.localSet(local.idx)
+      asm.localGet(node.prefix ? neu : old)
+      return
+    }
+    if (node.argument.type === "MemberExpression") {
+      const ref = this.memberInfo(ctx, node.argument, true)
+      if (ref.kind !== "state") this.fail(node.argument, "only state properties (s.<name>) can be incremented", "parameters are read-only")
+      const asm = ctx.asm
+      const delta = node.operator === "++" ? 1 : -1
+      const old = asm.newLocal(F64), neu = asm.newLocal(F64)
+      this.emitStateAddr(ctx); asm.loadF64(ref.offset); asm.localSet(old)
+      asm.localGet(old); asm.f64Const(delta); asm.add(); asm.localSet(neu)
+      this.emitStateAddr(ctx); asm.localGet(neu); asm.storeF64(ref.offset)
+      if (wantValue) asm.localGet(node.prefix ? neu : old)
+      return
+    }
+    this.fail(node, "unsupported ++/-- target")
+  }
+
+  private compileIf(ctx: Ctx, node: any): void {
+    const asm = ctx.asm
+    this.compileTruthy(ctx, node.test)
+    asm.if()
+    this.compileSubStatement(ctx, node.consequent)
+    if (node.alternate) {
+      asm.else()
+      this.compileSubStatement(ctx, node.alternate)
+    }
+    asm.end()
+  }
+
+  private compileFor(ctx: Ctx, node: any): void {
+    const asm = ctx.asm
+    if (node.init?.type !== "VariableDeclaration" || node.init.declarations.length !== 1)
+      this.fail(node, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64", "other loop counters are not supported")
+    const decl = node.init.declarations[0]
+    if (decl.id?.type !== "Identifier" || !decl.init)
+      this.fail(node.init, "for loop counter must be initialized with a number literal")
+    if (node.init.kind !== "let") this.fail(node.init, "for loop counter must be declared with let")
+    const name: string = decl.id.name
+    const start = this.constNum(decl.init, "for loop start")
+    if (!Number.isInteger(start)) this.fail(decl.init, "for loop start must be an integer")
+    if (node.test?.type !== "BinaryExpression" || (node.test.operator !== "<" && node.test.operator !== "<=") ||
+        node.test.left?.type !== "Identifier" || node.test.left.name !== name)
+      this.fail(node.test ?? node, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64")
+    const end = this.constNum(node.test.right, "for loop bound")
+    if (!Number.isInteger(end)) this.fail(node.test.right, "for loop bound must be a compile-time constant integer")
+    const upd = node.update
+    let updOk = false
+    if (upd?.type === "UpdateExpression" && upd.operator === "++" && upd.argument?.type === "Identifier" && upd.argument.name === name) updOk = true
+    if (upd?.type === "AssignmentExpression" && upd.operator === "+=" && upd.left?.type === "Identifier" && upd.left.name === name && this.constNum(upd.right, "for loop step") === 1) updOk = true
+    if (!updOk) this.fail(upd ?? node, "for loop update must be i++", "the loop counter must step by 1")
+    const count = (node.test.operator === "<" ? end - start : end - start + 1)
+    if (count < 0 || count > MAX_REPEAT)
+      this.fail(node, `for loop runs ${count} times, limit is ${MAX_REPEAT}`, "loops are unrolled at compile time; keep fixed loops <= 64 iterations")
+    ctx.push()
+    const idx = asm.newLocal(I32)
+    ctx.declare(name, idx, true) // stored as i32 local; compiler treats counters via special path
+    // loop counters are i32 locals; mark them via separate map trick: store type in local metadata not possible,
+    // so use a parallel map for i32 locals in Ctx
+    ctx.i32Locals.add(idx)
+    for (let k = 0; k < count; k++) {
+      asm.i32Const(start + k)
+      asm.localSet(idx)
+      this.compileSubStatement(ctx, node.body)
+    }
+    ctx.i32Locals.delete(idx)
+    ctx.pop()
+  }
+
+  private compileReturn(ctx: Ctx, node: any): void {
+    const asm = ctx.asm
+    if (ctx.kind === "helper" || ctx.kind === "voice") {
+      if (!node.argument) this.fail(node, "return needs a numeric expression")
+      this.compileExpr(ctx, node.argument)
+      asm.ret()
+      return
+    }
+    // effect: return [outL, outR]
+    const arg = node.argument
+    if (arg?.type !== "ArrayExpression" || arg.elements.length !== 2 || arg.elements.some((x: any) => !x))
+      this.fail(arg ?? node, "process must return [outL, outR]", "example: return [inL, inR]")
+    this.emitStoreOut(ctx, this.layout.outL, 0, () => this.compileExpr(ctx, arg.elements[0]))
+    this.emitStoreOut(ctx, this.layout.outR, 0, () => this.compileExpr(ctx, arg.elements[1]))
+    asm.ret()
+  }
+
+  // ---- expressions --------------------------------------------------------
+
+  private compileTruthy(ctx: Ctx, node: any): void {
+    this.compileExpr(ctx, node)
+    ctx.asm.f64Const(0)
+    ctx.asm.fcmp("!=")
+  }
+
+  private compileExpr(ctx: Ctx, node: any): void {
+    this.bump(node)
+    const asm = ctx.asm
+    switch (node?.type) {
+      case "Literal": {
+        if (typeof node.value === "number") {
+          if (!Number.isFinite(node.value)) this.fail(node, "numeric literal must be finite")
+          asm.f64Const(node.value)
+          return
+        }
+        if (typeof node.value === "boolean") { asm.f64Const(node.value ? 1 : 0); return }
+        if (typeof node.value === "string") this.fail(node, "strings are not allowed in DSP expressions", "strings are only for param unit metadata")
+        this.fail(node, `unsupported literal (${String(node.value)})`)
+      }
+      case "Identifier": {
+        const name: string = node.name
+        const local = ctx.lookup(name)
+        if (local) {
+          if (ctx.i32Locals.has(local.idx)) { asm.localGet(local.idx); asm.i32ToF64(); return }
+          asm.localGet(local.idx)
+          return
+        }
+        if (ctx.kind === "effect" && name === ctx.special.inL) {
+          ctx.cached("inL", () => { asm.i32Const(this.layout.inL); asm.localAddr(0, 8); asm.op(0x6a); asm.loadF64(0) }); return
+        }
+        if (ctx.kind === "effect" && name === ctx.special.inR) {
+          ctx.cached("inR", () => { asm.i32Const(this.layout.inR); asm.localAddr(0, 8); asm.op(0x6a); asm.loadF64(0) }); return
+        }
+        if (this.isSpecialName(ctx, name))
+          this.fail(node, `"${name}" is a DSP object, not a number`, "read properties such as v.freq, p.cutoff, s.phase, ctx.sr, or pass v to adsr(v, ...)")
+        if (name === "undefined" || name === "null")
+          this.fail(node, `"${name}" is not allowed in DSP code`, "use numbers; there are no objects or strings at runtime")
+        const opts = [...ctx.allLocals(), ...MATH_FUNCS, ...BUILTINS]
+        const hint = closest(name, opts)
+        this.fail(node, `unknown variable "${name}"`, hint ? `did you mean "${hint}"?` : "declare locals with const/let and access state via s.*, params via p.*")
+      }
+      case "UnaryExpression": {
+        if (node.operator === "-") { this.compileExpr(ctx, node.argument); asm.fneg(); return }
+        if (node.operator === "+") { this.compileExpr(ctx, node.argument); return }
+        if (node.operator === "!") {
+          this.compileExpr(ctx, node.argument); asm.f64Const(0); asm.fcmp("=="); asm.i32ToF64(); return
+        }
+        this.fail(node, `unsupported unary operator ${node.operator} in DSP code`)
+      }
+      case "BinaryExpression": {
+        const op: string = node.operator
+        if (["+", "-", "*", "/", "%", "**"].includes(op)) {
+          this.compileExpr(ctx, node.left)
+          this.compileExpr(ctx, node.right)
+          this.emitApplyBinaryOp(ctx, op, node)
+          return
+        }
+        if (["<", ">", "<=", ">=", "==", "===", "!=", "!=="].includes(op)) {
+          this.compileExpr(ctx, node.left)
+          this.compileExpr(ctx, node.right)
+          asm.fcmp(op === "===" ? "==" : op === "!==" ? "!=" : op)
+          asm.i32ToF64()
+          return
+        }
+        if (op === "in" || op === "instanceof")
+          this.fail(node, `operator "${op}" is not allowed in DSP code`)
+        this.fail(node, `unsupported operator ${op} in DSP code`)
+      }
+      case "LogicalExpression": {
+        const isAnd = node.operator === "&&"
+        this.compileTruthy(ctx, node.left)
+        asm.if(F64)
+        if (isAnd) { this.compileTruthy(ctx, node.right); asm.i32ToF64() } else asm.f64Const(1)
+        asm.else()
+        if (isAnd) asm.f64Const(0)
+        else { this.compileTruthy(ctx, node.right); asm.i32ToF64() }
+        asm.end()
+        return
+      }
+      case "ConditionalExpression": {
+        this.compileTruthy(ctx, node.test)
+        asm.if(F64)
+        this.compileExpr(ctx, node.consequent)
+        asm.else()
+        this.compileExpr(ctx, node.alternate)
+        asm.end()
+        return
+      }
+      case "MemberExpression":
+        return this.compileMemberExpr(ctx, node)
+      case "CallExpression":
+        return this.compileCall(ctx, node)
+      case "AssignmentExpression": {
+        // value-producing assignment (rare, e.g. inside ternary)
+        this.compileAssignment(ctx, node, true)
+        return
+      }
+      case "UpdateExpression":
+        return this.compileUpdate(ctx, node, true)
+      case "ArrayExpression":
+        this.fail(node, "arrays are not allowed in DSP expressions", "arrays are not allowed in DSP code except process returning [outL, outR]")
+      case "ObjectExpression":
+        this.fail(node, "objects cannot be created in DSP code", "no objects at runtime — declare params/state/delays at top level only")
+      case "ArrowFunctionExpression":
+      case "FunctionExpression":
+        this.fail(node, "closures are not allowed in DSP code", "closures are not allowed in DSP code — use a top-level helper function with numeric parameters")
+      case "TemplateLiteral":
+        this.fail(node, "template strings are not allowed in DSP code", "use numeric expressions only")
+      case "SequenceExpression":
+        this.fail(node, "comma expressions are not allowed in DSP code")
+      case "NewExpression":
+      case "ThisExpression":
+      case "ClassExpression":
+        this.fail(node, `${node.type} is not allowed in DSP code`)
+      default:
+        this.fail(node, `unsupported expression (${node?.type}) in DSP code`)
+    }
+  }
+
+  private memberInfo(ctx: Ctx, node: any, forWrite = false): { kind: "param" | "state" | "voice" | "ctx" | "delay" | "mathconst" | "none"; offset?: number; idx?: number; prop?: string } {
+    const sp = ctx.special
+    if (node.computed) this.fail(node, "computed property access is not allowed in DSP code", "use dot access like p.cutoff or s.phase")
+    if (node.object?.type !== "Identifier") this.fail(node, "unsupported property access in DSP code", "access fields on p (params), s (state), v (voice), d (delays), ctx (effect context) or Math")
+    const objName: string = node.object.name
+    const propNode = node.property
+    if (propNode?.type !== "Identifier") this.fail(propNode ?? node, "property name must be an identifier")
+    const prop: string = propNode.name
+    if (objName === "Math") {
+      if (prop === "PI" || prop === "E") return { kind: "mathconst", prop }
+      this.fail(propNode, `Math.${prop} must be called with arguments`, "e.g. Math.sin(x), Math.pow(x, y)")
+    }
+    if (ctx.kind === "voice" && objName === sp.v) {
+      if (["freq", "gate", "vel", "age", "sr", "bpm"].includes(prop)) return { kind: "voice", prop }
+      const hint = closest(prop, ["freq", "gate", "vel", "age", "sr", "bpm"])
+      this.fail(propNode, `unknown voice field v.${prop}`, hint ? `did you mean v.${hint}?` : "voice fields: freq, gate, vel, age, sr, bpm")
+    }
+    if (ctx.kind === "effect" && objName === sp.ctx) {
+      if (["sr", "bpm", "sidechainL", "sidechainR"].includes(prop)) return { kind: "ctx", prop }
+      const hint = closest(prop, ["sr", "bpm", "sidechainL", "sidechainR"])
+      this.fail(propNode, `unknown context field ctx.${prop}`, hint ? `did you mean ctx.${hint}?` : "ctx fields: sr, bpm, sidechainL, sidechainR")
+    }
+    if (sp.p && objName === sp.p) {
+      const idx = this.paramIdx.get(prop)
+      if (idx === undefined) {
+        const hint = closest(prop, this.params.map((p) => p.name))
+        this.fail(propNode, `unknown param "${prop}"`, hint ? `did you mean "${hint}"?` : "declare params in the top-level params object")
+      }
+      if (forWrite) this.fail(node, `cannot assign to param p.${prop}`, "parameters are read-only; use a state variable s.<name>")
+      return { kind: "param", offset: this.layout.paramsOffset + idx * 8, idx }
+    }
+    if (sp.s && objName === sp.s) {
+      const idx = this.stateIdx.get(prop)
+      if (idx === undefined) {
+        const hint = closest(prop, this.state.map((s) => s.name))
+        this.fail(propNode, `unknown state "${prop}"`, hint ? `did you mean "${hint}"?` : "declare state variables in the top-level state object")
+      }
+      return { kind: "state", offset: idx * 8, idx }
+    }
+    if (sp.d && objName === sp.d) {
+      const idx = this.delayIdx.get(prop)
+      if (idx === undefined) {
+        const hint = closest(prop, this.delays.map((d) => d.name))
+        this.fail(propNode, `unknown delay "${prop}"`, hint ? `did you mean "${hint}"?` : "declare delay lines in the top-level delays object")
+      }
+      return { kind: "delay", idx }
+    }
+    // local object access → no objects at runtime
+    if (ctx.lookup(objName)) this.fail(node, `cannot access properties of local "${objName}"`, "locals are numbers; objects are not allowed in DSP code")
+    if (["params", "state", "delays"].includes(objName))
+      this.fail(node, `top-level "${objName}" cannot be read inside DSP functions`, `use the function parameter ${objName === "params" ? "p" : objName === "state" ? "s" : "d"} instead`)
+    const opts = [sp.p, sp.s, sp.v, sp.d, sp.ctx].filter(Boolean) as string[]
+    const hint = closest(objName, opts)
+    this.fail(node, `unknown object "${objName}" in property access`, hint ? `did you mean "${hint}.${prop}"?` : "access fields on p, s, v, d, ctx or Math")
+  }
+
+  private compileMemberExpr(ctx: Ctx, node: any): void {
+    const asm = ctx.asm
+    const info = this.memberInfo(ctx, node)
+    if (info.kind === "mathconst") {
+      asm.f64Const(info.prop === "PI" ? Math.PI : Math.E)
+      return
+    }
+    if (info.kind === "param") {
+      ctx.cached(`p:${info.idx}`, () => {
+        asm.i32Const(info.offset!)
+        asm.loadF64(0)
+      })
+      return
+    }
+    if (info.kind === "state") {
+      this.emitStateAddr(ctx)
+      asm.loadF64(info.offset!)
+      return
+    }
+    if (info.kind === "delay") {
+      this.fail(node, "delay lines cannot be read as values", "use readDelay(d.name, samples) to read and writeDelay(d.name, x) to write")
+    }
+    if (info.kind === "voice") {
+      const prop = info.prop!
+      if (prop === "sr") {
+        ctx.cached("v:sr", () => { asm.i32Const(0); asm.loadF64(0) })
+        return
+      }
+      if (prop === "bpm") {
+        ctx.cached("v:bpm", () => { asm.i32Const(0); asm.loadF64(8) })
+        return
+      }
+      // voice fn parameter 0 is the slot base
+      if (prop === "gate") {
+        ctx.cached("v:gate", () => {
+          asm.localGet(0); asm.loadF64(8)
+          asm.localGet(0); asm.loadF64(16)
+          asm.fcmp("<")
+          asm.i32ToF64()
+        })
+        return
+      }
+      const off = prop === "age" ? 8 : prop === "freq" ? 24 : 32
+      const key = prop === "age" ? "v:age" : prop === "freq" ? "v:freq" : "v:vel"
+      ctx.cached(key, () => { asm.localGet(0); asm.loadF64(off) })
+      return
+    }
+    if (info.kind === "ctx") {
+      const prop = info.prop!
+      if (prop === "sr") {
+        ctx.cached("c:sr", () => { asm.i32Const(0); asm.loadF64(0) })
+        return
+      }
+      if (prop === "bpm") {
+        ctx.cached("c:bpm", () => { asm.i32Const(0); asm.loadF64(8) })
+        return
+      }
+      const offset = prop === "sidechainL" ? this.layout.scL : this.layout.scR
+      ctx.cached(`c:${prop}`, () => {
+        asm.i32Const(offset); asm.localAddr(0, 8); asm.op(0x6a); asm.loadF64(0)
+      })
+      return
+    }
+    this.fail(node, "unsupported property access")
+  }
+
+  private evalToLocal(ctx: Ctx, node: any): number {
+    this.compileExpr(ctx, node)
+    const l = ctx.asm.newLocal(F64)
+    ctx.asm.localSet(l)
+    return l
+  }
+
+  private compileCall(ctx: Ctx, node: any): void {
+    const asm = ctx.asm
+    const callee = node.callee
+    if (node.optional) this.fail(node, "optional calls are not allowed in DSP code")
+    if (node.arguments.some((a: any) => a.type === "SpreadElement"))
+      this.fail(node, "spread arguments are not allowed in DSP code")
+    if (callee.type === "MemberExpression") {
+      if (callee.object?.type === "Identifier" && callee.object.name === "Math" && !callee.computed && callee.property?.type === "Identifier")
+        return this.compileMathCall(ctx, callee.property.name, node.arguments, node)
+      if (callee.object?.type === "Identifier" && callee.object.name === "console")
+        this.fail(node, "console is not available in DSP code")
+      this.fail(node, "only Math.* and built-in DSP functions can be called with property syntax", "methods on objects are not available")
+    }
+    if (callee.type !== "Identifier")
+      this.fail(node, "closures are not allowed in DSP code", "closures are not allowed in DSP code — call Math.*, a built-in, or a top-level helper function")
+    const name: string = callee.name
+    const args: any[] = node.arguments
+    const arity = (n: number, sig: string): void => {
+      if (args.length !== n) this.fail(node, `${name}() expects ${n} argument${n === 1 ? "" : "s"}: ${sig}`)
+    }
+    switch (name) {
+      case "fract": {
+        arity(1, "fract(x)")
+        const x = this.evalToLocal(ctx, args[0])
+        asm.localGet(x); asm.localGet(x); asm.ffloor(); asm.sub()
+        return
+      }
+      case "clamp": {
+        arity(3, "clamp(x, lo, hi)")
+        const x = this.evalToLocal(ctx, args[0])
+        const lo = this.evalToLocal(ctx, args[1])
+        const hi = this.evalToLocal(ctx, args[2])
+        asm.localGet(x); asm.localGet(lo); asm.fmax(); asm.localGet(hi); asm.fmin()
+        return
+      }
+      case "saw":
+      case "square":
+      case "tri": {
+        arity(2, `${name}(phase, dt)`)
+        const p = this.evalToLocal(ctx, args[0])
+        const d = this.evalToLocal(ctx, args[1])
+        this.emitOsc(ctx, name, p, d)
+        return
+      }
+      case "noise": {
+        arity(0, "noise()")
+        if (ctx.kind === "helper")
+          this.fail(node, "noise() is only available in voice or process mode", "pass a noise sample as a helper argument instead")
+        const seed = asm.newLocal(I32)
+        this.emitStateAddr(ctx)
+        asm.loadI32(this.regionOffsets.noiseOff)
+        asm.localSet(seed)
+        asm.localGet(seed); asm.i32Const(1664525); asm.op(0x6c); asm.i32Const(1013904223); asm.op(0x6a); asm.localSet(seed)
+        this.emitStateAddr(ctx); asm.localGet(seed); asm.storeI32(this.regionOffsets.noiseOff)
+        asm.localGet(seed); asm.i32Const(1); asm.op(0x76); asm.i32ToF64(); asm.f64Const(2147483648); asm.div(); asm.f64Const(1); asm.sub()
+        return
+      }
+      case "adsr": {
+        arity(5, "adsr(v, attackS, decayS, sustain, releaseS) in voice mode")
+        if (ctx.kind !== "voice")
+          this.fail(node, "adsr() is only available in voice mode", "instrument patches use function voice(v, p, s, d)")
+        if (args[0]?.type !== "Identifier" || args[0].name !== ctx.special.v)
+          this.fail(args[0] ?? node, "adsr() first argument must be v", "usage: adsr(v, 0.005, 0.2, 0.6, 0.3)")
+        this.emitAdsr(ctx, node, args[1], args[2], args[3], args[4])
+        return
+      }
+      case "readDelay":
+      case "writeDelay": {
+        arity(2, `${name}(d.delayName, ${name === "readDelay" ? "samples" : "x"})`)
+        this.emitDelayCall(ctx, node, name, args[0], args[1])
+        return
+      }
+    }
+    const helper = this.helperMap.get(name)
+    if (helper) {
+      if (args.length !== helper.params.length)
+        this.fail(node, `${name}() expects ${helper.params.length} argument${helper.params.length === 1 ? "" : "s"}`, `${name}(${helper.params.join(", ")})`)
+      for (const a of args) this.compileExpr(ctx, a)
+      asm.call(helper.index)
+      return
+    }
+    if (MATH_FUNCS.includes(name) || BUILTINS.includes(name))
+      this.fail(node, `${name} is not callable as a plain global`, `use Math.${name}(...) for math functions or check its DSP built-in spelling`)
+    const opts = [...MATH_FUNCS, ...BUILTINS, ...this.helpers.map((h) => h.name)]
+    const hint = closest(name, opts)
+    this.fail(node, `unknown function "${name}"`, hint ? `did you mean "${hint}"?` : "use Math.*, a DSP built-in, or a top-level helper function")
+  }
+
+  private compileMathCall(ctx: Ctx, name: string, args: any[], node: any): void {
+    const asm = ctx.asm
+    const need = (n: number, sig: string): void => {
+      if (args.length !== n) this.fail(node, `Math.${name}() expects ${n} argument${n === 1 ? "" : "s"}: ${sig}`)
+    }
+    switch (name) {
+      case "sin": case "cos": case "tan": case "tanh": case "exp": case "log":
+        need(1, `Math.${name}(x)`)
+        this.compileExpr(ctx, args[0]); asm.call(impIndex[name]!)
+        return
+      case "pow":
+        need(2, "Math.pow(x, y)")
+        this.compileExpr(ctx, args[0]); this.compileExpr(ctx, args[1]); asm.call(impIndex.pow!)
+        return
+      case "sqrt":
+        need(1, "Math.sqrt(x)"); this.compileExpr(ctx, args[0]); asm.fsqrt(); return
+      case "abs":
+        need(1, "Math.abs(x)"); this.compileExpr(ctx, args[0]); asm.fabs(); return
+      case "floor":
+        need(1, "Math.floor(x)"); this.compileExpr(ctx, args[0]); asm.ffloor(); return
+      case "ceil":
+        need(1, "Math.ceil(x)"); this.compileExpr(ctx, args[0]); asm.fceil(); return
+      case "round":
+        need(1, "Math.round(x)"); this.compileExpr(ctx, args[0]); asm.f64Const(0.5); asm.add(); asm.ffloor(); return
+      case "min":
+      case "max": {
+        if (args.length < 1) this.fail(node, `Math.${name}() needs at least one argument`)
+        this.compileExpr(ctx, args[0])
+        for (let i = 1; i < args.length; i++) {
+          this.compileExpr(ctx, args[i])
+          if (name === "min") asm.fmin(); else asm.fmax()
+        }
+        return
+      }
+      default:
+        this.fail(node, `unsupported Math.${name} in DSP code`, `supported: ${MATH_FUNCS.join(", ")}`)
+    }
+  }
+
+  private emitPolyblep(ctx: Ctx, p: number, d: number): number {
+    const asm = ctx.asm
+    const res = asm.newLocal(F64), t = asm.newLocal(F64)
+    asm.f64Const(0); asm.localSet(res)
+    asm.localGet(d); asm.f64Const(0); asm.fcmp(">"); asm.if()
+    asm.localGet(p); asm.localGet(d); asm.fcmp("<"); asm.if()
+    asm.localGet(p); asm.localGet(d); asm.div(); asm.localSet(t)
+    // t*t - 2t - 1? standard: t+t - t*t - 1
+    asm.localGet(t); asm.f64Const(2); asm.mul(); asm.localGet(t); asm.localGet(t); asm.mul(); asm.sub(); asm.f64Const(1); asm.sub(); asm.localSet(res)
+    asm.else()
+    asm.localGet(p); asm.f64Const(1); asm.localGet(d); asm.sub(); asm.fcmp(">"); asm.if()
+    asm.localGet(p); asm.f64Const(1); asm.sub(); asm.localGet(d); asm.div(); asm.localSet(t)
+    // t*t + 2t + 1
+    asm.localGet(t); asm.localGet(t); asm.mul(); asm.localGet(t); asm.f64Const(2); asm.mul(); asm.add(); asm.f64Const(1); asm.add(); asm.localSet(res)
+    asm.end()
+    asm.end()
+    asm.end()
+    asm.localGet(res)
+    return res
+  }
+
+  private emitOsc(ctx: Ctx, kind: "saw" | "square" | "tri", p: number, d: number): void {
+    const asm = ctx.asm
+    if (kind === "saw") {
+      // 2p - 1 - polyblep(p, d)
+      asm.localGet(p); asm.f64Const(2); asm.mul(); asm.f64Const(1); asm.sub()
+      this.emitPolyblep(ctx, p, d)
+      asm.sub()
+      return
+    }
+    if (kind === "square") {
+      // naive square + pb(p) - pb(fract(p + 0.5))
+      asm.localGet(p); asm.f64Const(0.5); asm.fcmp("<")
+      asm.if(F64); asm.f64Const(1); asm.else(); asm.f64Const(-1); asm.end()
+      this.emitPolyblep(ctx, p, d)
+      asm.add()
+      const p2 = asm.newLocal(F64)
+      asm.localGet(p); asm.f64Const(0.5); asm.add(); asm.localGet(p); asm.f64Const(0.5); asm.add(); asm.ffloor(); asm.sub(); asm.localSet(p2)
+      this.emitPolyblep(ctx, p2, d)
+      asm.sub()
+      return
+    }
+    // triangle: 1 - 4*|fract(p + 0.25) - 0.5| (d accepted for uniform built-in signature)
+    const x = asm.newLocal(F64), p2 = asm.newLocal(F64)
+    asm.localGet(p); asm.f64Const(0.25); asm.add(); asm.localSet(x)
+    asm.localGet(x); asm.localGet(x); asm.ffloor(); asm.sub(); asm.localSet(p2)
+    asm.f64Const(1)
+    asm.localGet(p2); asm.f64Const(0.5); asm.sub(); asm.fabs(); asm.f64Const(4); asm.mul()
+    asm.sub()
+  }
+
+  private emitAdsr(ctx: Ctx, node: any, aNode: any, dNode: any, sNode: any, rNode: any): void {
+    const asm = ctx.asm
+    const a = this.evalToLocal(ctx, aNode)
+    const d = this.evalToLocal(ctx, dNode)
+    const sus = this.evalToLocal(ctx, sNode)
+    const r = this.evalToLocal(ctx, rNode)
+    // release time is tracked in the voice slot so the runtime knows the release tail
+    asm.localGet(0); asm.localGet(r); asm.storeF64(40)
+    const age = asm.newLocal(F64), dur = asm.newLocal(F64), val = asm.newLocal(F64), held = asm.newLocal(F64)
+    asm.localGet(0); asm.loadF64(8); asm.localSet(age)
+    asm.localGet(0); asm.loadF64(16); asm.localSet(dur)
+    // cache for later v.age / v.gate expressions in the same call
+    if (!ctx.cache.has("v:age")) ctx.cache.set("v:age", age)
+    if (!ctx.cache.has("v:dur")) ctx.cache.set("v:dur", dur)
+    asm.f64Const(0); asm.localSet(val)
+    // if (age < dur) { attack/decay/sustain } else { release }
+    asm.localGet(age); asm.localGet(dur); asm.fcmp("<"); asm.if()
+      // if age < a
+      asm.localGet(age); asm.localGet(a); asm.fcmp("<"); asm.if()
+        asm.localGet(a); asm.f64Const(0); asm.fcmp(">"); asm.if()
+          asm.localGet(age); asm.localGet(a); asm.div(); asm.localSet(val)
+        asm.else()
+          asm.f64Const(1); asm.localSet(val)
+        asm.end()
+      asm.else()
+        // if age < a + d
+        asm.localGet(age); asm.localGet(a); asm.localGet(d); asm.add(); asm.fcmp("<"); asm.if()
+          asm.localGet(d); asm.f64Const(0); asm.fcmp(">"); asm.if()
+            // 1 - (1 - s) * (age - a) / d
+            asm.f64Const(1)
+            asm.f64Const(1); asm.localGet(sus); asm.sub()
+            asm.localGet(age); asm.localGet(a); asm.sub()
+            asm.mul()
+            asm.localGet(d); asm.div()
+            asm.sub()
+            asm.localSet(val)
+          asm.else()
+            asm.localGet(sus); asm.localSet(val)
+          asm.end()
+        asm.else()
+          asm.localGet(sus); asm.localSet(val)
+        asm.end()
+      asm.end()
+    asm.else()
+      // held = envelope at gate-off time dur
+      asm.f64Const(0); asm.localSet(held)
+      asm.localGet(dur); asm.localGet(a); asm.fcmp("<"); asm.if()
+        asm.localGet(a); asm.f64Const(0); asm.fcmp(">"); asm.if()
+          asm.localGet(dur); asm.localGet(a); asm.div(); asm.localSet(held)
+        asm.else()
+          asm.f64Const(1); asm.localSet(held)
+        asm.end()
+      asm.else()
+        asm.localGet(dur); asm.localGet(a); asm.localGet(d); asm.add(); asm.fcmp("<"); asm.if()
+          asm.localGet(d); asm.f64Const(0); asm.fcmp(">"); asm.if()
+            asm.f64Const(1)
+            asm.f64Const(1); asm.localGet(sus); asm.sub()
+            asm.localGet(dur); asm.localGet(a); asm.sub()
+            asm.mul()
+            asm.localGet(d); asm.div()
+            asm.sub()
+            asm.localSet(held)
+          asm.else()
+            asm.localGet(sus); asm.localSet(held)
+          asm.end()
+        asm.else()
+          asm.localGet(sus); asm.localSet(held)
+        asm.end()
+      asm.end()
+      // if r > 0 && age < dur + r: val = held * (1 - (age - dur)/r)
+      asm.localGet(r); asm.f64Const(0); asm.fcmp(">"); asm.if()
+        asm.localGet(age); asm.localGet(dur); asm.localGet(r); asm.add(); asm.fcmp("<"); asm.if()
+          asm.localGet(held)
+          asm.f64Const(1)
+          asm.localGet(age); asm.localGet(dur); asm.sub()
+          asm.localGet(r); asm.div()
+          asm.sub()
+          asm.mul()
+          asm.localSet(val)
+        asm.end()
+      asm.end()
+    asm.end()
+    asm.localGet(val)
+  }
+
+  private delayInfo(ctx: Ctx, node: any): DelayLayout {
+    if (node?.type !== "MemberExpression" || node.computed || node.object?.type !== "Identifier" ||
+        node.property?.type !== "Identifier")
+      this.fail(node, "delay argument must be d.<delayName>", "example: readDelay(d.echo, 1200)")
+    if (node.object.name !== ctx.special.d)
+      this.fail(node, "delay argument must reference the d parameter", `example: readDelay(d.echo, 1200)`)
+    const idx = this.delayIdx.get(node.property.name)
+    if (idx === undefined) {
+      const hint = closest(node.property.name, this.delays.map((d) => d.name))
+      this.fail(node.property, `unknown delay "${node.property.name}"`, hint ? `did you mean "${hint}"?` : "declare it in the top-level delays object")
+    }
+    return this.delayLayout[idx]!
+  }
+
+  private emitDelayCall(ctx: Ctx, node: any, name: "readDelay" | "writeDelay", delayNode: any, argNode: any): void {
+    if (ctx.kind === "helper")
+      this.fail(node, `${name}() is only available in voice or process mode`, "pass delay lines through the function arguments")
+    const asm = ctx.asm
+    const info = this.delayInfo(ctx, delayNode)
+    if (name === "writeDelay") {
+      const x = this.evalToLocal(ctx, argNode)
+      const ptr = asm.newLocal(I32)
+      this.emitStateAddr(ctx); asm.loadI32(info.ptrRel); asm.localSet(ptr)
+      // base + bufRel + ptr*8 = x
+      this.emitStateAddr(ctx)
+      asm.i32Const(info.bufRel); asm.op(0x6a)
+      asm.localAddr(ptr, 8); asm.op(0x6a)
+      asm.localGet(x)
+      asm.storeF64(0)
+      // ptr = ptr + 1; if ptr >= max ptr = 0
+      asm.localGet(ptr); asm.i32Const(1); asm.op(0x6a); asm.localSet(ptr)
+      asm.localGet(ptr); asm.i32Const(info.max); asm.op(0x4e); asm.if()
+      asm.i32Const(0); asm.localSet(ptr)
+      asm.end()
+      this.emitStateAddr(ctx); asm.localGet(ptr); asm.storeI32(info.ptrRel)
+      asm.localGet(x)
+      return
+    }
+    // readDelay
+    const s = this.evalToLocal(ctx, argNode)
+    const ptr = asm.newLocal(I32)
+    const pos = asm.newLocal(F64), frac = asm.newLocal(F64)
+    const i0 = asm.newLocal(I32), i1 = asm.newLocal(I32)
+    const v0 = asm.newLocal(F64), v1 = asm.newLocal(F64)
+    this.emitStateAddr(ctx); asm.loadI32(info.ptrRel); asm.localSet(ptr)
+    // clamp samples to [0, max-1]
+    asm.localGet(s); asm.f64Const(info.max - 1); asm.fmin(); asm.f64Const(0); asm.fmax(); asm.localSet(s)
+    // pos = ptr - s; wrap pos -= max * floor(pos / max)
+    asm.localGet(ptr); asm.i32ToF64(); asm.localGet(s); asm.sub(); asm.localSet(pos)
+    asm.localGet(pos)
+    asm.localGet(pos); asm.f64Const(info.max); asm.div(); asm.ffloor(); asm.f64Const(info.max); asm.mul()
+    asm.sub(); asm.localSet(pos)
+    // i0 = trunc(pos), frac = pos - floor(pos)
+    asm.localGet(pos); asm.f64ToI32(); asm.localSet(i0)
+    asm.localGet(pos); asm.localGet(pos); asm.ffloor(); asm.sub(); asm.localSet(frac)
+    asm.localGet(i0); asm.i32Const(1); asm.op(0x6a); asm.localSet(i1)
+    asm.localGet(i1); asm.i32Const(info.max); asm.op(0x4e); asm.if()
+    asm.i32Const(0); asm.localSet(i1)
+    asm.end()
+    // load v0, v1
+    this.emitStateAddr(ctx); asm.i32Const(info.bufRel); asm.op(0x6a); asm.localAddr(i0, 8); asm.op(0x6a); asm.loadF64(0); asm.localSet(v0)
+    this.emitStateAddr(ctx); asm.i32Const(info.bufRel); asm.op(0x6a); asm.localAddr(i1, 8); asm.op(0x6a); asm.loadF64(0); asm.localSet(v1)
+    // v0*(1-frac) + v1*frac
+    asm.localGet(v0); asm.f64Const(1); asm.localGet(frac); asm.sub(); asm.mul()
+    asm.localGet(v1); asm.localGet(frac); asm.mul()
+    asm.add()
+  }
+}
