@@ -21,10 +21,10 @@ one channel per track (up to 16). Same-pitch overlaps on a track are rejected.
 ## Optional audio render demo
 
 ```sh
-make render
+bun run render
 ```
 
-Requires Bun 1.4+, FFmpeg and Make. Each run writes
+Requires Bun 1.4+ and FFmpeg. Each run writes
 three takes under `studio/out/<session>/`. The script measures the first mix,
 adjusts both buses for headroom in take 2, then restores the original in take 3
 and checks that the float mixes match byte for byte. Snapshots last one run.

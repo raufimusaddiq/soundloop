@@ -56,8 +56,8 @@ Do not claim first-of-kind status.
 
 ## Working proofs
 
-Run `make check` for score and MIDI tests without audio rendering. The
-separate `make render` demo uses PsychoScript for the score,
+Run `bun test` for score and MIDI tests without audio rendering. The
+separate `bun run render` demo uses PsychoScript for the score,
 render decisions, measurement-driven gain correction and rollback checks.
 Bun exposes bounded host calls. FFmpeg is the baseline renderer. This demo
 uses fixed stems and session-local snapshots. The earlier Python synth is

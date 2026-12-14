@@ -1,16 +1,23 @@
 import { Host, Runtime } from "psychoscript"
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs"
-import { resolve } from "node:path"
+import { basename, resolve } from "node:path"
 
-const [, , script, output, ...inputs] = Bun.argv
+function demoArgs() {
+  const out = resolve(import.meta.dir, "out")
+  mkdirSync(out, { recursive: true })
+  return [
+    resolve(import.meta.dir, "mix.js"),
+    resolve(out, crypto.randomUUID()),
+    ...["pulse", "air", "sub", "bells"].map(name => resolve(import.meta.dir, `${name}.wav`)),
+  ]
+}
+const args = Bun.argv.slice(2)
+const [script, output, ...inputs] = args.length === 1 && args[0] === "--demo" ? demoArgs() : args
 if (!inputs.length)
   throw Error("Usage: bun render.mjs score.js output-dir asset.wav ...")
 const assets = new Map(
   inputs.map((file) => [
-    file
-      .split("/")
-      .at(-1)
-      .replace(/\.wav$/i, ""),
+    basename(file).replace(/\.wav$/i, ""),
     resolve(file),
   ]),
 )
