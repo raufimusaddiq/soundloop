@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import {
   barToTick, chord, clonePattern, frameToTick,
-  humanize, scale, swing, tickToFrame,
+  humanize, MUSIC_HELP, note as musicNote, notePitch, scale, swing, tickToFrame,
 } from "./music.ts"
 import type { Note, Pattern } from "./types.ts"
 
@@ -86,4 +86,39 @@ test("rejects bad numbers and malformed tempo maps at the boundary", () => {
   expect(() => frameToTick(0, [{ atTick: 480, bpm: 120 }], 48000)).toThrow()
   expect(() => tickToFrame(0, [{ atTick: 3840, bpm: 120 }, { atTick: 0, bpm: 240 }], 48000)).toThrow()
   expect(() => barToTick(0)).toThrow()
+})
+test("note parses names and options; scale accepts MIDI and note names", () => {
+  expect(notePitch("C4")).toBe(60)
+  expect(notePitch("D3")).toBe(50)
+  expect(notePitch("F#3")).toBe(54)
+  expect(notePitch("Bb2")).toBe(46)
+  expect(musicNote("D3")).toEqual({ id: "n0", at: 0, duration: 960, pitch: 50, velocity: 100 })
+  expect(musicNote("D3", { duration: 480, velocity: 80 })).toMatchObject({ duration: 480, velocity: 80 })
+  expect(() => musicNote("H3")).toThrow()
+  expect(() => musicNote("C10")).toThrow()
+  expect(scale(53, "minor").map(n => n.pitch).slice(0, 7)).toEqual([53, 55, 56, 58, 60, 61, 63])
+  expect(scale("F3", "minor").map(n => n.pitch)).toEqual(scale(53, "minor").map(n => n.pitch))
+  expect(() => scale(127, "minor")).toThrow()
+})
+
+test("chord applies duration, octave, inversion and voicings without changing defaults", () => {
+  expect(chord("Fm7")).toEqual(chord("Fm7", { duration: 960, voicing: "close" }))
+  const long = chord("Cmaj7", { duration: 1920 })
+  expect(long.map(n => n.pitch)).toEqual([60, 64, 67, 71])
+  expect(long.every(n => n.duration === 1920)).toBe(true)
+  expect(chord("C", { inversion: 1 }).map(n => n.pitch)).toEqual([64, 67, 72])
+  expect(chord("C", { voicing: "open" }).map(n => n.pitch)).toEqual([60, 76, 67])
+  expect(chord("Cmaj7", { voicing: "drop2" }).map(n => n.pitch)).toEqual([55, 60, 64, 71])
+  expect(chord("C", { voicing: "spread" }).map(n => n.pitch)).toEqual([48, 64, 79])
+  expect(chord("C", { octave: 3 }).map(n => n.pitch)).toEqual([48, 52, 55])
+  for (const [sym, pitches] of [
+    ["Cadd9", [60, 64, 67, 74]], ["Cadd11", [60, 64, 67, 77]], ["C6/9", [60, 64, 67, 69, 74]],
+    ["C11", [60, 64, 67, 70, 74, 77]], ["C13", [60, 64, 67, 70, 74, 77, 81]],
+    ["C7sus4", [60, 65, 67, 70]], ["Cm11", [60, 63, 67, 70, 74, 77]],
+    ["Caug", [60, 64, 68]],
+  ] as [string, number[]][]) expect(chord(sym).map(n => n.pitch)).toEqual(pitches)
+  expect(() => chord("C", { voicing: "nope" as never })).toThrow()
+  expect(() => chord("C", { inversion: 3 })).toThrow()
+  expect(() => chord("C", { duration: 0 })).toThrow()
+  expect(MUSIC_HELP.map(h => h.name)).toContain("chord")
 })

@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test"
-import { dispatch, type McpTool } from "./mcp.ts"
+import { dispatch, MAX_LINE_BYTES, type McpTool } from "./mcp.ts"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 const tools: Record<string, McpTool> = {
   greet: { description: "greet someone", inputSchema: { type: "object", properties: { who: { type: "string" } } } },
@@ -97,4 +100,35 @@ test("empty lines produce no response", async () => {
 test("string ids round-trip", async () => {
   const r = res(await send({ jsonrpc: "2.0", id: "req-42", method: "ping" }))
   expect(r.id).toBe("req-42")
+})
+test("tools/call includes structuredContent matching object results", async () => {
+  const obj = res(await send({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "echo", arguments: { n: 2 } } }))
+  expect(obj.result.structuredContent).toEqual({ echoed: { n: 2 } })
+  const str = res(await send({ jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "greet", arguments: { who: "ada" } } }))
+  expect(str.result.structuredContent).toEqual({ result: "hello ada" })
+})
+
+test("oversized request lines are rejected with -32600", async () => {
+  expect(res(await send("x".repeat(MAX_LINE_BYTES + 1))).error?.code).toBe(-32600)
+})
+
+test("serve rejects an oversized stdin line and keeps handling later requests", async () => {
+  const root = mkdtempSync(join(tmpdir(), "soundloop-mcp-"))
+  try {
+    const proc = Bun.spawn(["bun", "studio/cli.ts", "mcp"], {
+      cwd: join(import.meta.dir, ".."), stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, SOUNDLOOP_HOME: root },
+    })
+    const sink = proc.stdin as unknown as { write(s: string): unknown; end(): unknown }
+    const ping = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+    sink.write("y".repeat(MAX_LINE_BYTES + 16) + "\n" + ping + "\n")
+    await sink.end()
+    const out = await new Response(proc.stdout).text()
+    expect(await proc.exited).toBe(0)
+    const lines = out.trim().split("\n").map(l => JSON.parse(l))
+    expect(lines[0].error?.code).toBe(-32600)
+    expect(lines[1]).toEqual({ jsonrpc: "2.0", id: 1, result: {} })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

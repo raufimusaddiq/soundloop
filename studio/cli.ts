@@ -3,11 +3,16 @@ import { Soundloop, tools } from "./host.ts"
 import { importAsset } from "./library.ts"
 import { monitor } from "./live.ts"
 import { serve } from "./mcp.ts"
+import { MUSIC_HELP } from "./music.ts"
 import { importProject } from "./session.ts"
+
+function usage(message: string): Error {
+  return Object.assign(new Error(message), { code: "USAGE" })
+}
 
 async function main() {
   const [, , command = "describe", arg, path, end] = Bun.argv
-  if (command === "describe") return { tools, local: [
+  if (command === "describe") return { tools, music: MUSIC_HELP, local: [
     "new <score.js>", "unpack <bundle.json>", "import <session> <audio-file>",
     "monitor <session> <fromBar> <untilBar>", "mcp",
   ] }
@@ -16,7 +21,17 @@ async function main() {
   const host = new Soundloop(root, registry ? await Bun.file(registry).json() : {})
   if (command === "mcp") return serve(tools, host.call.bind(host))
   // Only the local CLI accepts paths. MCP clients work with session and asset IDs.
-  if (command === "new") return host.call("create", { source: await Bun.file(arg).text() })
+  if (command === "new") {
+    if (!arg || arg === "-")
+      throw usage("Usage: soundloop new <score.js> (pass a PsychoScript score file path; stdin is not read)")
+    const file = Bun.file(arg)
+    if (!(await file.exists()) || !(await file.stat()).isFile())
+      throw usage(`Usage: soundloop new <score.js> (file not found: ${arg})`)
+    const source = await file.text()
+    if (!source.trim())
+      throw usage(`Usage: soundloop new <score.js> (file is empty: ${arg})`)
+    return host.call("create", { source })
+  }
   if (command === "unpack") {
     const session = `s-${crypto.randomUUID()}`
     const p = importProject(await Bun.file(arg).text(), join(root, "sessions", session))

@@ -21,13 +21,15 @@ masking; return before/after measurements and the changed IDs.
 4. Mono: fold down and inspect correlation and mid/side energy ratio; equal
    pan for mono sources, balance for stereo.
 5. Masking: level-matched A/B of the same range with and without the fix
-   (`audio.diff` aligned by beat or markers; raw levels preserved, matched
-   tonal deltas separate).
-6. Commit the edit as one change set against one base revision: replaces,
-   chains, sends, returns; reject external routing cycles; feedback below
-   unity for stock delay.
-7. Re-render the affected range and re-measure. Never reuse approximate
-   preview audio for delivery.
+   (`compare` with explicit `alignMs`; raw levels preserved, matched tonal
+   deltas separate).
+6. Commit the edit as one change set against one base revision with `edit` or
+   `script` (fields in `schema`): replaces, chains, sends, returns; reject
+   external routing cycles; feedback below unity for stock delay. `device {}`
+   lists stock device types; `device {type}` gives param names, ranges, units.
+7. Re-render the affected range with `bounce` (use `fromFrame`/`untilFrame`
+   or `maxSeconds` to bound it) and re-measure with `inspect`/`compare`.
+   Never reuse approximate preview audio for delivery.
 
 ## Stopping conditions
 

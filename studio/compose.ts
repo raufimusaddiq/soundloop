@@ -11,11 +11,18 @@ export async function script(source: string, score?: Score) {
     globals: () => ({
       score: score ?? null,
       music: {
-        chord: Host.fn(([name]) => music.chord(String(name))),
-        scale: Host.fn(([key, mode]) => music.scale(String(key), String(mode))),
+        chord: Host.fn(([name, options]) => music.chord(
+          String(name), (options ?? undefined) as music.ChordOptions | undefined)),
+        note: Host.fn(([name, options]) => music.note(
+          String(name), (options ?? undefined) as music.NoteOptions | undefined)),
+        scale: Host.fn(([key, mode]) => music.scale(
+          typeof key === "number" ? key : String(key), String(mode))),
         bar: Host.fn(([bar]) => music.barToTick(Number(bar))),
-        swing: Host.fn(([notes, amount]) => music.swing(notes as Parameters<typeof music.swing>[0], Number(amount))),
-        humanize: Host.fn(([notes, seed]) => music.humanize(notes as Parameters<typeof music.humanize>[0], Number(seed))),
+        swing: Host.fn(([notes, amount]) => music.swing(
+          notes as Parameters<typeof music.swing>[0], amount === undefined ? undefined : Number(amount))),
+        humanize: Host.fn(([notes, seed, bounds]) => music.humanize(
+          notes as Parameters<typeof music.humanize>[0], Number(seed),
+          (bounds ?? undefined) as Parameters<typeof music.humanize>[2])),
       },
     }),
   })

@@ -15,14 +15,21 @@ bun run soundloop list
 ```
 
 Use the returned session ID in place of `ID`. Commands take one JSON object;
-`describe` lists the inputs shared by the CLI and MCP. The host stores
-sessions under `.soundloop/` or `SOUNDLOOP_HOME`.
+`describe` lists the inputs shared by the CLI and MCP, the `music` helper
+signatures and the local-only CLI commands. `schema` returns JSON Schema for
+the full score and for `script`'s `{replace, remove, bpm}` return value;
+unknown fields are rejected. The host stores sessions under `.soundloop/` or
+`SOUNDLOOP_HOME`. `new` requires a PsychoScript file path (`new` with no path
+or a missing file exits non-zero with usage; it does not read stdin or create
+an empty session).
 
 ```sh
 bun run soundloop read '{"session":"ID"}'
 bun run soundloop snapshot '{"session":"ID","name":"A"}'
 bun run soundloop plan '{"session":"ID","tap":"premaster"}'
+bun run soundloop device '{}'
 bun run soundloop device '{"type":"stock.delay"}'
+bun run soundloop schema '{}'
 ```
 
 To create take B, use the current revision from `read` in place of `REV`.
@@ -44,12 +51,28 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
 - `pack` collects reachable score revisions and available assets. Reopen with
   `bun run soundloop unpack <bundle.json>`. `midi` exports an editable score.
 - `bun run soundloop import ID sample.wav` adds media by digest. Set a
-  `stock.sampler` device's `asset` to that digest. FLAC indexing is supported;
-  sampler playback currently requires WAV at the session rate (48 kHz).
+  `stock.sampler` device's `asset` to that digest. FLAC files can be indexed
+  into the sample library; sampler playback currently requires WAV at the
+  session rate (48 kHz).
+- `device {}` lists every stock device type with a summary and param names;
+  `device {"type":"stock.delay"}` returns ranges, defaults, units and meters.
+  Unknown types fail with `UNKNOWN_DEVICE`. External plugin hosting and
+  `plugins.*` operations are planned, not implemented.
 - `bounce` explicitly requests stock DSP output. Select a track, return,
-  `premaster` or `master` tap. Use `inspect`, `fingerprint`, `compare`,
-  `verify` or `sheet` on WAV IDs. True peak is an estimate; the stock
-  limiter does not certify a delivery ceiling. `plan` only computes metadata.
+  `premaster` or `master` tap. Optional `maxSeconds` caps render length
+  (default bound 600 s); the response reports `frames`, `durationMs`,
+  `tailFrames` and warns when the default tail extends more than 5 s past the
+  last bar. Failed exports clean up temp files and report `DISK_FULL` or `IO`
+  with the path. Use `inspect`, `fingerprint`, `compare`, `verify` or `sheet`
+  on WAV IDs; inspect/fingerprint/compare are cached per WAV digest in memory
+  and under the session's `exports/` directory. `verify` accepts `minLufs`,
+  `maxLufs`, `maxTruePeakDbtp`, `maxSamplePeakDbfs`, `minDurationMs`,
+  `maxDurationMs`, `maxTailMs`, `lufsTolerance`. True peak is an estimate;
+  the stock limiter does not certify a delivery ceiling. `plan` only computes
+  metadata.
+- The MCP server returns `structuredContent` alongside text content in
+  `tools/call` results and rejects request lines over 8 MiB with JSON-RPC
+  error `-32600`.
 - `monitor ID 9 17` is an opt-in Linux loop preview via `aplay`. It prepares
   committed revisions in advance, not a native low-latency audio callback.
   Neither playback nor DSP output has passed audio acceptance tests yet.
