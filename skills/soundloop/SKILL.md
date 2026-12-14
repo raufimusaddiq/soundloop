@@ -13,8 +13,12 @@ and asset IDs — no shell, no plugin loading.
 
 ## Facts first
 
-- Capabilities: run `bun run soundloop describe` (machine-readable). Operation
-  names and parameter schemas live in the runtime; never guess them.
+- Capabilities: run `bun run soundloop describe` (machine-readable): `tools`
+  (operation names + input schemas), `music` (helper signatures and return
+  shapes) and `local` CLI-only commands. Call `schema` for the exact score and
+  `script` return JSON Schema; unknown fields are rejected. `device {}` lists
+  stock device types, params and summaries; unknown types error with
+  `UNKNOWN_DEVICE`. Never guess names.
 - Checks: `bun run typecheck` and `bun test`. To skip even SVG generation,
   exclude `studio/visual.test.ts`. Never bounce or monitor without a request.
 - Musical time: bars start at 1; ranges exclude the end. Integer ticks, 960
@@ -52,7 +56,10 @@ Read only the relevant reference:
 | Inspect, snapshot and vary a patch | references/sound-design.md |
 | Check routing, kick/bass timing, gain, mono, masking | references/mix.md |
 | Master, verify targets on the export, deliver | references/master-and-deliver.md |
+| Give the track taste, a signature sound and voice-leading | references/taste-and-sound-identity.md |
 
 Acceptance bar: a fresh text-only agent with the brief, `describe` output and
 local assets delivers A/B audio, describes the edit and restores either
-version without reading source code or consulting an external model.
+version without reading source code or consulting an external model. The A/B
+must differ by deliberate musical choices, not just parameter noise: see
+references/taste-and-sound-identity.md.

@@ -94,16 +94,39 @@ const SCALES: Record<string, number[]> = {
   blues: [0, 3, 5, 6, 7, 10],
 }
 
-export function scale(tonic: string, quality: string): Note[] {
+const NOTE_NAME = /^([A-G])([#b]?)(-?\d+)$/
+
+/** MIDI pitch for a note name such as "C4" (60), "F#3" (54), "Bb2" (46). */
+export function notePitch(name: string): number {
+  const m = NOTE_NAME.exec(name.trim())
+  if (!m) throw Error(`Invalid note name: ${name}; expected e.g. C4, F#3 or Bb2`)
+  const pc = LETTER_PITCH[m[1]] + (m[2] === "#" ? 1 : m[2] === "b" ? -1 : 0)
+  const pitch = 12 * (Number(m[3]) + 1) + pc
+  if (!Number.isInteger(Number(m[3])) || pitch < 0 || pitch > 127)
+    throw Error(`Note name out of MIDI range 0..127: ${name}`)
+  return pitch
+}
+
+function resolveTonic(tonic: string | number): number {
+  if (typeof tonic === "number") return integer(tonic, 0, 127, "tonic")
+  if (typeof tonic !== "string") throw Error(`Invalid tonic: ${String(tonic)}`)
+  if (NOTE_NAME.test(tonic.trim())) return notePitch(tonic)
+  return rootPitch(tonic)
+}
+
+export function scale(tonic: string | number, quality: string): Note[] {
   const steps = SCALES[quality]
   if (!steps) throw Error(`Unknown scale: ${quality}`)
-  const root = rootPitch(tonic)
+  const root = resolveTonic(tonic)
   const notes: Note[] = []
   for (let i = 0; i < steps.length * 2 + 1; i++) {
     const octave = Math.floor(i / steps.length)
+    const pitch = root + steps[i % steps.length] + octave * 12
+    if (pitch < 0 || pitch > 127)
+      throw Error(`Scale starting at pitch ${root} exceeds MIDI range 0..127`)
     notes.push({
       id: `s${i}`, at: i * EIGHTH, duration: EIGHTH,
-      pitch: root + steps[i % steps.length] + octave * 12, velocity: 100,
+      pitch, velocity: 100,
     })
   }
   return notes
@@ -111,21 +134,59 @@ export function scale(tonic: string, quality: string): Note[] {
 
 const CHORDS: Record<string, number[]> = {
   "": [0, 4, 7], m: [0, 3, 7], dim: [0, 3, 6], dim7: [0, 3, 6, 9],
-  "7": [0, 4, 7, 10], maj7: [0, 4, 7, 11], "6": [0, 4, 7, 9],
-  m7: [0, 3, 7, 10], m7b5: [0, 3, 6, 10],
-  sus2: [0, 2, 7], sus4: [0, 5, 7],
+  aug: [0, 4, 8], "7": [0, 4, 7, 10], maj7: [0, 4, 7, 11], "6": [0, 4, 7, 9],
+  "6/9": [0, 4, 7, 9, 14], m7: [0, 3, 7, 10], m7b5: [0, 3, 6, 10],
+  sus2: [0, 2, 7], sus4: [0, 5, 7], "7sus4": [0, 5, 7, 10],
+  add9: [0, 4, 7, 14], add11: [0, 4, 7, 17],
   "9": [0, 4, 7, 10, 14], maj9: [0, 4, 7, 11, 14], m9: [0, 3, 7, 10, 14],
+  "11": [0, 4, 7, 10, 14, 17], m11: [0, 3, 7, 10, 14, 17],
+  "13": [0, 4, 7, 10, 14, 17, 21],
 }
 
-export function chord(symbol: string): Note[] {
+export interface NoteOptions { duration?: number; velocity?: number }
+
+export function note(name: string, options: NoteOptions = {}): Note {
+  const duration = integer(options.duration ?? PPQ, 1, MAX_TICK, "duration")
+  const velocity = integer(options.velocity ?? 100, 1, 127, "velocity")
+  return { id: "n0", at: 0, duration, pitch: notePitch(name), velocity }
+}
+
+export interface ChordOptions {
+  duration?: number
+  octave?: number
+  inversion?: number
+  voicing?: "close" | "open" | "drop2" | "spread"
+}
+
+export function chord(symbol: string, options: ChordOptions = {}): Note[] {
   const m = /^([A-G][#b]?)(.*)$/.exec(symbol)
   if (!m) throw Error(`Invalid chord: ${symbol}`)
   const tones = CHORDS[m[2]]
   if (!tones) throw Error(`Unknown chord quality: ${symbol}`)
-  const root = rootPitch(m[1])
-  return tones.map((offset, i) => ({
-    id: `c${i}`, at: 0, duration: PPQ,
-    pitch: root + offset, velocity: 100,
+  const duration = integer(options.duration ?? PPQ, 1, MAX_TICK, "duration")
+  const octave = options.octave === undefined ? 0 : integer(options.octave, -1, 9, "octave")
+  const root = rootPitch(m[1]) + (octave ? (octave - 4) * 12 : 0)
+  let pitches = tones.map((offset) => root + offset)
+  const voicing = options.voicing ?? "close"
+  if (voicing === "open") pitches = pitches.map((p, i) => (i % 2 === 1 ? p + 12 : p))
+  else if (voicing === "spread") pitches = pitches.map((p, i) =>
+    i === 0 ? p - 12 : i === pitches.length - 1 ? p + 12 : p)
+  else if (voicing === "drop2") {
+    const i = pitches.length - 2
+    if (i >= 0) pitches[i] -= 12
+    pitches.sort((a, b) => a - b)
+  } else if (voicing !== "close") throw Error(`Unknown voicing: ${String(voicing)}`)
+  if (options.inversion !== undefined) {
+    const inversion = integer(options.inversion, 0, pitches.length - 1, "inversion")
+    pitches.sort((a, b) => a - b)
+    for (let k = 0; k < inversion; k++) pitches[k] += 12
+    pitches.sort((a, b) => a - b)
+  }
+  for (const pitch of pitches)
+    if (pitch < 0 || pitch > 127)
+      throw Error(`Chord ${symbol} voicing out of MIDI range 0..127 (pitch ${pitch})`)
+  return pitches.map((pitch, i) => ({
+    id: `c${i}`, at: 0, duration, pitch, velocity: 100,
   }))
 }
 
@@ -166,3 +227,44 @@ export function humanize(
 export function clonePattern(pattern: Pattern, id = `${pattern.id}-copy`): Pattern {
   return { ...pattern, id, notes: pattern.notes.map(n => ({ ...n })) }
 }
+
+/** Signatures documented in `describe` and the skill references. */
+export const MUSIC_HELP = [
+  {
+    name: "chord",
+    signature: "music.chord(symbol, options?)",
+    options: '{duration?: ticks (default 960), octave?: MIDI octave (4=C4=60), inversion?: 0..tones-1, voicing?: "close"|"open" (raise alternate voices an octave)|"drop2" (lower second-highest an octave)|"spread" (root -12, top +12)}',
+    returns: "Note[] simultaneous at tick 0, ids c0.., velocity 100",
+    qualities: Object.keys(CHORDS).map(q => q || "major").join(", "),
+  },
+  {
+    name: "note",
+    signature: "music.note(name, options?)",
+    options: '{duration?: ticks (default 960), velocity?: 1..127 (default 100)}; name e.g. "C4" (60), "F#3" (54), "Bb2" (46)',
+    returns: 'single Note {id:"n0", at:0, duration, pitch, velocity}',
+  },
+  {
+    name: "scale",
+    signature: "music.scale(tonic, mode)",
+    options: 'tonic: pitch-class "F", note name "F3", or MIDI number 53; modes: ' + Object.keys(SCALES).join(", "),
+    returns: "Note[] 2 octaves + 1 on consecutive eighth notes (at = i*480, duration 480, velocity 100, ids s0..)",
+  },
+  {
+    name: "bar",
+    signature: "music.bar(bar)",
+    options: "1-based bar number, 4/4",
+    returns: "tick index (bar 1 = 0, 3840 ticks per bar)",
+  },
+  {
+    name: "swing",
+    signature: "music.swing(notes, ratio?)",
+    options: "ratio 0..0.5 (default 1/3); delays offbeat eighths by round(ratio*480) ticks",
+    returns: "new Note[]; input untouched",
+  },
+  {
+    name: "humanize",
+    signature: "music.humanize(notes, seed, bounds?)",
+    options: "seed integer 0..4294967295; bounds {atTicks?: 0..960 (default 12), velocity?: 0..126 (default 6)}",
+    returns: "new Note[] deterministic per seed; timing clamped >= 0, velocity clamped 1..127",
+  },
+]

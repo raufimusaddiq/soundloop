@@ -10,10 +10,12 @@ return a section map with evidence and honest unknowns.
 
 ## Tool calls
 
-1. Measure the reference: `audio.inspect` for level (LUFS/true peak), tone
-   (centroid, band splits at 60/250/2000/6000 Hz), timing (onset offsets vs
-   grid, autocorrelation tempo candidates including half/double time),
-   chroma and section boundaries via `audio.fingerprint`.
+1. Measure the reference (after importing it as an asset or bouncing a WAV
+   ID): `inspect` for level (LUFS/true peak), tone (centroid, band splits at
+   60/250/2000/6000 Hz), timing (onset offsets vs grid, autocorrelation tempo
+   candidates including half/double time) and chroma/key; `fingerprint` for
+   section boundaries; `compare` for level-matched A/B against a candidate.
+   Analysis results are cached by WAV digest (+ options).
 2. Separate facts: a scheduled note is a fact, a detected attack is a
    measurement, an inferred genre is an estimate. Keep `kind` fields distinct.
 3. Propose hypotheses as candidates, not answers:
@@ -24,7 +26,8 @@ return a section map with evidence and honest unknowns.
 4. Cross-check candidates against the reference per feature; report differences,
    not compliance. Overlap alone does not prove masking.
 5. Write the section map onto the arrangement: clip placements at bar
-   boundaries via `project.edit` against one base revision.
+   boundaries via `edit` or `script` against one base revision (call `schema`
+   for entity fields; unknown fields are rejected).
 
 ## Stopping conditions
 

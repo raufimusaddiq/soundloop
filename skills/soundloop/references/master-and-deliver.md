@@ -11,22 +11,32 @@ file, and package the handoff.
 
 ## Tool calls
 
-1. Snapshot the chosen revision before delivery; name it. Restore by creating
-   a new revision referencing the selected score — both branches survive.
-2. Render the full range from the pre-master tap; apply the master rack.
-   Export pre-master before the master rack; nonlinear master processing is
-   not applied per stem.
-3. Stems: include returns separately, render in full routing context, sum at
-   the pre-master tap; verify alignment against the pre-master sum.
-4. MIDI: export type-1 SMF at 960 PPQ with tempo/time signatures, named
-   tracks, expanded patterns, note timing and velocities; report unmapped
-   automation. Reimport and compare tempo events and note positions.
-5. Verify on the exported file, not the setting: `audio.verify` for each
-   requested limit (loudness, true peak after conversion, tail handling).
-   Flag truncated tails at the export cap.
-6. Pack the project: reachable revisions, permitted assets, hashes, plugin
-   requirements. Verify on import; report missing assets by hash; never
-   bundle plugin binaries implicitly.
+1. Snapshot the chosen revision before delivery with `snapshot`; name it.
+   Restore by creating a new revision referencing the selected snapshot —
+   both branches survive (`restore` takes the current `base`, `requestId` and
+   snapshot `name`).
+2. Render the full range (`bounce`) from the pre-master tap (`tap:
+   "premaster"`); apply the master rack (`tap: "master"`). Export pre-master
+   before the master rack; nonlinear master processing is not applied per
+   stem. `bounce` returns `frames`, `durationMs`, `tailFrames` and warns when
+   the default tail exceeds the last bar by > 5 s; cap long tails with
+   `maxSeconds` or `untilFrame`.
+3. Stems: include returns separately (`tap` a return id), render in full
+   routing context, sum at the pre-master tap; verify alignment against the
+   pre-master sum with `compare`.
+4. MIDI: `midi` exports type-1 SMF at 960 PPQ with tempo/time signatures,
+   named tracks, expanded patterns, note timing and velocities; report
+   unmapped automation. Reimport and compare tempo events and note positions.
+5. Verify on the exported file, not the setting: `verify` with the returned
+   WAV ID and `limits` (`minLufs`, `maxLufs`, `maxTruePeakDbtp`,
+   `maxSamplePeakDbfs`, `minDurationMs`, `maxDurationMs`, `maxTailMs`,
+   `lufsTolerance`) for each requested limit (loudness, true peak after
+   conversion, tail handling). Every checked limit reports pass/fail/unknown;
+   `unknown` is never a pass. Flag truncated tails at the export cap.
+6. `pack` the project: reachable revisions, permitted assets, hashes, plugin
+   requirements (plugins are planned; lock file packages via `ensure`).
+   Reopen with local `unpack <bundle.json>`; verify on import; report missing
+   assets by hash; never bundle plugin binaries implicitly.
 
 ## Stopping conditions
 

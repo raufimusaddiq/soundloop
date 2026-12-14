@@ -7,6 +7,7 @@ export type ToolCall = (name: string, args: Record<string, unknown>) => Promise<
 
 const PROTOCOL = "2025-06-18"
 const SERVER = { name: "soundloop", version: "0.1.0" }
+export const MAX_LINE_BYTES = 8 * 1024 * 1024
 
 interface RpcResponse { jsonrpc: "2.0"; id: string | number | null; result?: unknown; error?: { code: number; message: string } }
 
@@ -25,6 +26,8 @@ export async function dispatch(
   call: ToolCall,
 ): Promise<object | undefined> {
   if (!line.trim()) return undefined
+  if (Buffer.byteLength(line) > MAX_LINE_BYTES)
+    return fail(null, -32600, `Request line exceeds ${MAX_LINE_BYTES} bytes`)
   let msg: unknown
   try { msg = JSON.parse(line) } catch { return fail(null, -32700, "Parse error") }
   if (typeof msg !== "object" || msg === null || Array.isArray(msg))
@@ -52,7 +55,14 @@ export async function dispatch(
       if (!Object.hasOwn(tools, p.name)) return fail(id, -32602, `Unknown tool: ${p.name}`)
       try {
         const result = await call(p.name, (p.arguments ?? {}) as Record<string, unknown>)
-        return ok(id, { content: [{ type: "text", text: text(result) }] })
+        const structured = result !== undefined
+          ? (result !== null && typeof result === "object" && !Array.isArray(result)
+            ? result : { result })
+          : undefined
+        return ok(id, {
+          content: [{ type: "text", text: text(result) }],
+          ...(structured !== undefined ? { structuredContent: structured } : {}),
+        })
       } catch (e) {
         return ok(id, { content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }], isError: true })
       }
@@ -73,16 +83,27 @@ export async function serve(
     const r = await dispatch(line, tools, call)
     if (r !== undefined) process.stdout.write(JSON.stringify(r) + "\n")
   }
+  const tooLarge = () => {
+    process.stdout.write(JSON.stringify(fail(null, -32600, `Request line exceeds ${MAX_LINE_BYTES} bytes`)) + "\n")
+  }
   const decoder = new TextDecoder()
   let buf = ""
+  let overflow = false
   for await (const chunk of Bun.stdin.stream()) {
     buf += decoder.decode(chunk, { stream: true })
     let nl
     while ((nl = buf.indexOf("\n")) >= 0) {
-      await handle(buf.slice(0, nl))
+      const line = buf.slice(0, nl)
       buf = buf.slice(nl + 1)
+      if (overflow) { overflow = false; tooLarge(); continue }
+      if (Buffer.byteLength(line) > MAX_LINE_BYTES) { tooLarge(); continue }
+      await handle(line)
     }
+    // Discard the rest of an oversized line without buffering it until its newline.
+    if (overflow) buf = ""
+    else if (Buffer.byteLength(buf) > MAX_LINE_BYTES) { overflow = true; buf = "" }
   }
   buf += decoder.decode()
-  if (buf.trim()) await handle(buf)
+  if (overflow || Buffer.byteLength(buf) > MAX_LINE_BYTES) tooLarge()
+  else if (buf.trim()) await handle(buf)
 }
