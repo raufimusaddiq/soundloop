@@ -1,0 +1,230 @@
+# Soundloop improvement plan (audit + 6 agent field tests, 2026-12-15)
+
+Evidence base: one code audit, one trap-beat render (two takes) and five black-box producer runs
+(house, lo-fi, ambient, DnB, synthwave), all by `deepseek-v4.1-flash` agents without source
+access, plus host-side reproduction of the key claims. "✔ repro" = reproduced on the host;
+"✔ code" = confirmed by reading; "agent" = reported, not independently reproduced.
+
+What already works and must not regress: atomic revisions, snapshots, restore and `diff`
+(bit-identical restore re-render, ambient + synthwave); pack/unpack round trip to identical
+digest; sidechain routing; sends/returns; sample-accurate sampler round trip (lo-fi, corr
+0.999995); MIDI export (1064 notes, correct counts); MCP stdio (initialize, tools/list,
+tools/call); fast bounces (~10 s for 60 s audio); precise device range errors.
+
+---
+
+## Phase 0 — Correctness and trust (do first; small, high impact)
+
+| # | Fix | Evidence |
+|---|---|---|
+| 0.1 | **Stale lock.** `project.ts:346-365`: write token atomically (temp + link/rename), treat empty or unparseable `.lock` older than N s as stale, report real errno instead of `LOCKED`, add `unlock` op with diagnostics. | ✔ repro: 1 h old empty `.lock` blocks forever; DnB + house hit it after EDQUOT |
+| 0.2 | **Failed exports** leave 0-byte `.tmp` files: clean up on error, return a structured `DISK_FULL`. | agent (DnB, house) |
+| 0.3 | **Compressor soft knee** boosts instead of reducing (`devices.ts:147-149`). Fix sign. | ✔ repro: −20 dBFS in → −19.5 out, GR −0.5 |
+| 0.4 | **Limiter overshoot** with lookahead < ~4 ms (`devices.ts:375,388`): compute gain over the full lookahead window, force convergence within `look`; true-peak (4× oversampled) detector. | ✔ repro: ceiling −1 → −0.21 (0 ms), −0.89 (1 ms) |
+| 0.5 | **Drum body decay** tied to `noiseDecayMs` (`devices.ts:496,513`). Separate `bodyDecayMs`. | ✔ repro: noise=0, body at 200 ms −∞ vs −10.6 dB |
+| 0.6 | **Stereo width** formula (`devices.ts:170`) missing `/2`. | ✔ code |
+| 0.7 | **True-peak meter** misses inter-sample peaks (`perception.ts:151`): implement BS.1770 48-tap 4-phase polyphase; then let `verify` pass/fail TP with a stated margin. | ✔ repro: full-scale 12 kHz sine reads −3.01 dBTP; all 6 runs got `truePeakDbtp: unknown` forever |
+| 0.8 | **Chroma/key** wrong: 4096-pt FFT bins mapped by rounding put most bass energy on the wrong pitch class. Use a constant-Q or bin-weighted mapping above ~80 Hz, return `unknown` below confidence. | ✔ repro: C–E–G triad → "C minor" (peak on G); Fm7 → "C major" |
+| 0.9 | **FLAC STREAMINFO** offsets 6 bytes early and last-block flag rejected (`samples.ts:94-105`); fix fixture too. README claims FLAC works. | ✔ code |
+| 0.10 | **Overlapping notes/clips** accepted at commit, rejected only by `midi`. Run the same check in `validate`. | ✔ repro: `create` OK, `midi` → `Overlapping pitch 60 on Lead at tick 1920` |
+| 0.11 | **Reverb**: wet return is ~+9.5 dB hotter than dry input and fully decorrelated; allpass stages 2–5 samples; `width` baked at construction. Normalize wet gain, real diffusion (5–15 ms allpasses), automatable width, damping hi/lo. | ✔ repro: +9.5 dB (width 1), +9.3 dB (0.5); ambient corr −0.74 |
+| 0.12 | **Latency compensation** shifts a track's own clips when it also receives a send through a latent device (`mixer.ts:320-347`, `bounce.ts:431`). | audit probe, not re-run |
+| 0.13 | `compare` with positive `alignMs` truncates/overruns (`perception.ts:469-485`); rename matched deltas (`delta.lufs` is 0 by construction, confused 3 agents). | audit + 3 agents |
+| 0.14 | Small: registry prototype keys (`packages.ts:135`), WAV fmt fields unvalidated, MCP line-size cap, `restore`-to-head doc mismatch, saw/square aliasing (PolyBLEP), automation stepped per 256-frame block (per-sample interpolation). | audit |
+
+## Phase 1 — Agent ergonomics (every run lost time here)
+
+1. **`schema` op**: JSON Schema for the whole score (patterns, notes, clips, tracks, devices,
+   chains incl. `owner:"master"`, sends, returns, automation curves/units) and for `script`'s
+   return value (`{replace:[{kind,...}], remove, bpm}`). Reject unknown fields instead of silently
+   dropping them (`master:{…}`, `buses`, `track.sends`, `masterRack` all silently ignored).
+2. **Device catalog**: `device {}` lists every type with summary; unknown type is an error, not
+   `null` with exit 0 (all 5 agents guessed names: `stock.gate/filter/chorus/saturate/fm`).
+3. **`music` helper docs** in `describe` (`chord`, `scale`, `bar`, `swing`, `humanize`) with
+   signatures; add `chord` voicing/inversion/duration options and `add9/11/13/sus` qualities.
+4. **Strict `verify`**: reject unknown limit keys, document `minLufs/maxLufs/maxTruePeakDbtp/
+   minDurationMs`, implement `maxDurationMs` and `tail`, report every checked limit including
+   passes, distinct check names (`lufsMin`/`lufsMax`), tolerance option.
+5. **Error messages name the cause**: "note `a` in pattern `p` ends at 3880, past pattern length
+   3840" instead of `duration must be an integer in 1..96`; `repeats` errors with the clip ID.
+6. **Fix skill/reference drift**: references use `audio.inspect`, `project.edit`,
+   `devices.describe`, `plugins.list` — none exist. Generate op names from the runtime.
+7. **Measurement speed**: cache `inspect` per WAV digest; `compare` 62 s files took > 120 s.
+   Label `bandFractions` with Hz edges.
+8. **Analysis that serves arrangement**: bar-grid `fingerprint` (sections every N bars from
+   score tempo), per-section LUFS, tempo with half/double resolution using score BPM as prior,
+   time-resolved envelope diff in `compare` (needed to judge sidechain pumping).
+9. **Device telemetry in reports**: compressor/limiter gain reduction, clip flags per tap,
+   returned by `bounce` (meters already exist in `device` descriptors but are unreadable).
+10. MCP: return `structuredContent` alongside text. CLI: `new` with stdin should error, not
+    create an empty session. `bounce` honors a requested max duration (ambient: default tail made
+    68 s score render 84 s).
+
+## Phase 2 — Agent-built sound engines (creativity, not presets or samples)
+
+Goal: an agent designs an instrument from nothing, keeps it in the project, and reuses it.
+Measured constraint: PsychoScript runs a sine voice at 197 ms per audio second vs 6 ms
+native (~30×), so per-sample DSP cannot run in the interpreter for full renders.
+
+**2a. Patch graph device (`patch`) — main path.** A declarative, validated graph the host
+compiles to native block DSP:
+
+```js
+{ id: "reese", type: "patch", graph: {
+  nodes: [
+    { id: "o1", type: "osc", wave: "saw", detuneCents: -12 },
+    { id: "o2", type: "osc", wave: "saw", detuneCents: +12 },
+    { id: "sub", type: "osc", wave: "sine", octave: -1 },
+    { id: "mix", type: "mix", inputs: ["o1", "o2", "sub"], gains: [0.5, 0.5, 0.7] },
+    { id: "f", type: "filter", mode: "lp24", input: "mix", cutoffHz: 300, res: 0.4 },
+    { id: "fenv", type: "env", a: 0.002, d: 0.25, s: 0.2, r: 0.2 },
+    { id: "lfo", type: "lfo", shape: "sine", rate: "1/8", phase: 0 },
+    { id: "ws", type: "shaper", curve: "fold", input: "f", drive: 0.4 },
+    { id: "amp", type: "vca", input: "ws", env: "aenv" } ],
+  mod: [ { from: "fenv", to: "f.cutoffHz", amount: 2400 }, { from: "lfo", to: "o1.detuneCents", amount: 6 } ],
+  out: "amp", voices: 8, unison: { voices: 3, spread: 0.3 } } }
+```
+
+- Node vocabulary (v1): osc (sine/saw/square/tri/pulse+PWM, band-limited), wavetable (asset),
+  noise (white/pink, seeded), FM/PM operator, sync, filter (SVF lp/hp/bp/notch, ladder), env,
+  LFO (tempo-sync), shaper (tanh/fold/clip/bitcrush), delay line (comb/Karplus), sample-and-hold,
+  mix, VCA, pan. Covers Reese, FM bells, plucks, pads, metallic hats, claps, risers.
+- Every node parameter is a stable automatable ID (`f.cutoffHz`), discoverable via
+  `device {type:"patch", id}` with ranges, like external plugins.
+- Polyphony, voice stealing and portamento modes (legato/always) at patch level.
+- Budget: per-graph node limit and a CPU estimate in `plan`; deterministic (seeded noise).
+- Presets: `preset save/load` stores a patch as a content-addressed object reusable across
+  projects; the agent's own library grows instead of a fixed factory bank.
+
+**2b. Generated source material in PsychoScript.** `generate` op runs confined code that returns
+short buffers (≤ 10 s by default): wavetables, one-shots, impulse responses, noise beds,
+modulation curves. Saved as ordinary assets with provenance (`source: "generated", script hash`),
+then played by sampler/wavetable/convolution. Fits the measured interpreter speed.
+
+**2c. Custom DSP code as sandboxed WASM.** For processors the graph cannot express, agents
+write FAUST (or a small Soundloop DSL) compiled to WASM by the host; runs in a worker with fixed
+memory, no imports except math, per-block time limit, same port/parameter/latency/state contract
+as stock devices and plugins. FAUST license (GPL compiler, permissive generated code with
+exception) to be checked before shipping.
+
+**2d. Stock device gaps found by producers**: gate (with sidechain, for gated reverb), chorus/
+flanger/phaser, convolution reverb (IR asset), transient shaper, multiband compressor, de-esser,
+tape (wow/flutter/saturation/hiss), bitcrusher, utility ducker with depth. Drum voice upgrade:
+pitchHz up to 12 kHz, body vs noise decay, tone/BP filter on noise, clap (multi-burst) mode,
+metallic (6-square) hat mode, velocity→pitch/decay, choke groups. Sampler: root key, start/end,
+loop, reverse, gain, velocity curve; fix the ≈ −18 dB playback level (lo-fi, agent).
+
+**Creativity acceptance**: an agent starts from an empty graph, builds three timbres (bass,
+lead, percussion) without samples or presets, and the project manifest proves provenance (no
+imported assets, patch objects authored in this session). Rerender is bit-identical. A second
+agent reloads the saved presets into a new project and gets the same sound.
+
+**2e. Producer feedback: "they all sound the same" and "no taste".** Listening to the six renders,
+every genre used the same one-oscillator `stock.synth` and four-knob `stock.drum`, so timbres
+converge regardless of brief; decisions were driven by meters, not musical judgement.
+Improvements:
+
+- **Timbre range by construction**: 2a/2d above, plus a curated, editable *sound palette* per genre
+  (patch-graph presets: e.g. trap 808 with pitch-drop and distortion, house organ bass and
+  plucked stab, lo-fi detuned Rhodes-style FM keys with wow, ambient granular-style pad, DnB Reese
+  and Amen-style kit, synthwave PWM brass and gated snare). Presets are starting points the agent
+  must alter, not endpoints.
+- **Sameness detector**: `timbre` analysis returns a per-track timbre fingerprint (MFCC-like
+  spectral envelope, attack time, brightness, harmonicity, modulation depth). `palette` op compares
+  every track in the project and against the agent's previous projects and flags pairs that are
+  too similar (e.g. "keys and pad: distance 0.08 — near-identical"). Benchmark gate: the six briefs
+  must produce measurably distinct instrument fingerprints across genres.
+- **Taste as explicit, checkable craft** (skill references + `critique` op that produces a
+  checklist from the score, not opinions): genre-idiomatic sound choices, chord voicing and voice
+  leading (no root-position blocks only), velocity and timing variation (humanization), arrangement
+  contrast between sections (energy, density, register, timbre change every 4–8 bars), ear candy
+  and transitions (fills, risers, drops, reverse tails), frequency slotting per element, and a
+  "signature sound" requirement — at least one sound designed from scratch per track.
+- **A/B by taste, not proxies**: skill instructs agents to make two deliberately different
+  sound-design options, describe them in musical language, keep both, and justify the choice with
+  `palette`/`critique` evidence plus measured mix balance.
+- Acceptance: re-run the six briefs; producer listening review must no longer report "same
+  instrument"; `palette` distances between genres' lead/bass/drum fingerprints exceed a set
+  threshold; every project contains ≥ 1 from-scratch patch and passes the `critique` checklist.
+
+## Phase 3 — Mixing and mastering
+
+1. **Buses/groups** (`bus` entity: drums, music, FX) with full strip, sends from buses.
+2. **Automatable faders, pans, sends and return gains**, plus curves `linear | exp | log |
+   s-curve | hold` (ambient: `bad curve`, `device missing t`).
+3. **Loudness assist**: `master` op that measures and sets limiter drive to a target LUFS with
+   a TP ceiling in 2–3 passes, reporting GR and tonal shift (house needed +20.5 dB by trial;
+   DnB mapped drive→LUFS by hand).
+4. **Proper true-peak limiter** (oversampled detector) so `verify` can certify `≤ −1 dBTP`.
+5. **Mix overview** op: per-track/return/bus LUFS, peak, clip flag and GR in one call instead of
+   N tap bounces (every agent did this manually).
+6. Mid/side and per-band EQ, master trim separate from limiter input gain.
+
+## Phase 4 — VST3 / CLAP / LV2 plug-and-play for agents
+
+Principle (PLAN §2): agents see plugin **IDs and parameter IDs**, never paths or native
+loading. Plugins run out of process; a crash marks the device failed, never corrupts a revision.
+
+**Architecture**
+
+```mermaid
+flowchart LR
+  Agent -->|CLI/MCP| Host[Bun host]
+  Host --> Scan[scan worker]
+  Host --> Pool[plugin worker pool]
+  Pool -->|shared-memory audio blocks| Bounce[bounce graph]
+  Scan --> Inventory[(inventory.json: id, format, version, digest, ports, params, latency, headless)]
+```
+
+- **Engine choice (spike, 1 week)**: (a) UAPMD (already detected by `engine.ts`; hosts VST3/
+  LV2/CLAP on Linux, has MCP and `uapmd-apply`), or (b) a minimal native worker built on the
+  CLAP host API plus a VST3/LV2 wrapper (e.g. clap-wrapper / lilv), spoken to over a
+  shared-memory ring + JSON control pipe. Decide on: offline render determinism, param
+  enumeration, state save/restore, crash isolation, build/licence cost.
+- **Operations** (same in CLI and MCP):
+  - `plugins.scan` — background job; per-plugin timeout; blocklist crashing binaries; records
+    digest of the binary so a changed plugin invalidates caches.
+  - `plugins.list {query, format, kind: instrument|effect}` — paged inventory.
+  - `plugins.describe {id, query:"cutoff"}` — param IDs, labels, unit, range, default,
+    discrete choices, automatable flag; ports incl. sidechain; latency; tail.
+  - Use in score: `{ id: "serum1", type: "plugin", plugin: "clap:com.vendor.synth@1.4.2",
+    params: { "<paramId>": 0.42 }, state: "<object digest>" }`. Automation lanes bind to
+    `paramId`; values normalized unless the plugin supplies unit conversion.
+  - `plugins.state {session, device}` — capture state blob into the project (content-addressed).
+  - `freeze {session, track}` — render plugin output to an asset for exact recall/handoff when
+    a plugin is missing or nondeterministic; `thaw` restores live processing.
+- **Install**: registry entries for permissively licensed plugins (digest-pinned) through
+  existing `packages.ts`; project lock records `{plugin id, version, binary digest}`.
+  `ensure` reports missing plugins by ID and offers frozen audio instead of silent substitution.
+- **Safety**: worker per plugin instance (or per format) with rlimits, no network namespace when
+  available, killed on block timeout; PsychoScript never receives paths.
+- **Determinism check**: render each plugin device twice; if digests differ mark it
+  `nondeterministic` and require freeze for bit-exact handoff.
+
+**Acceptance (Linux first)**: with only `describe` and the skill, a fresh agent (1) scans,
+(2) finds a CLAP synth and an LV2 reverb, (3) inserts both, (4) automates a cutoff by
+parameter ID, (5) saves state, restarts, reopens and re-renders identical audio (or freezes),
+(6) kills the plugin worker mid-render and gets a clean `PLUGIN_CRASHED` naming the device,
+with the last revision intact, (7) packs the project and unpacks on a machine without the
+plugin and gets frozen audio plus a missing-plugin report. Test plugins: Surge XT (CLAP/VST3/LV2),
+Dexed, Dragonfly Reverb, LSP, x42 — on a CI image.
+
+## Phase 5 — Regression loop with agents
+
+Keep the six briefs as a benchmark. After each phase, rerun them with fresh agents (no source
+access) and track: failed commands, guessed names, time to first valid render, delivery checks
+that end `unknown`, and number of manual tap bounces. Phase 0–1 targets: zero `LOCKED` without
+a live writer, zero silently ignored keys, `verify` certifies TP, key estimate correct on the
+chord fixtures above.
+
+## Order and size
+
+| Phase | Size | Depends on |
+|---|---|---|
+| 0 Correctness | ~1–2 weeks | — |
+| 1 Ergonomics | ~1–2 weeks | 0.7 for verify |
+| 3.1–3.5 Mix/master | ~2 weeks | 0.4, 0.7 |
+| 2a Patch graph + 2d gaps | ~3–4 weeks | 1.1 schema |
+| 2b Generated assets | ~1 week | 2a (wavetable node) |
+| 4 Plugins | spike 1 week + 4–6 weeks | 1.1, 3.1, freeze |
+| 2c WASM DSP | ~3 weeks | 2a contract, licence check |
