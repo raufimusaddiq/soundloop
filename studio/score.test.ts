@@ -78,7 +78,7 @@ test("repeats errors name the track and clip", () => {
 
 test("rejects unknown score and entity fields and lists allowed keys", () => {
   expect(() => validateScore({ ...fixture(), master: {} })).toThrow(/unknown field "master" in score; allowed: .*version/)
-  expect(() => validateScore({ ...fixture(), buses: {} })).toThrow(/unknown field "buses" in score/)
+  expect(() => validateScore({ ...fixture(), buses: {} })).toThrow(/Expected buses array/)
   expect(() => validateScore({ ...fixture(), masterRack: {} })).toThrow(/unknown field "masterRack" in score/)
   const withSends = fixture()
   ;(withSends.tracks[0] as unknown as Record<string, unknown>).sends = []

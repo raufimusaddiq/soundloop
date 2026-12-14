@@ -325,6 +325,41 @@ function levelsOf(ch: Float32Array[], sr: number): Report["levels"] {
   }
 }
 
+/** Lightweight mix-tap measurements: no onset/tempo/structure work. */
+export interface TapMetrics {
+  lufs: Measure<number>
+  truePeakDbtp: Measure<number>
+  rmsDbfs: Measure<number>
+  crestDb: Measure<number>
+  samplePeakDbfs: number | null
+  clip: boolean
+  clipCount: number
+}
+export function tapMetrics(channels: Float32Array[], sampleRate = 48000): TapMetrics {
+  const sr = sampleRateOf({ sampleRate })
+  const ch = prep(channels)
+  const n = len(ch)
+  const levels = levelsOf(ch, sr)
+  let peak = 0, clipCount = 0
+  for (const c of ch) for (let i = 0; i < n; i++) {
+    const a = Math.abs(c[i])
+    if (a > peak) peak = a
+    if (a > 1) clipCount++
+  }
+  return {
+    ...levels,
+    samplePeakDbfs: peak > 0 ? r3(20 * Math.log10(peak)) : null,
+    clip: clipCount > 0,
+    clipCount,
+  }
+}
+
+/** Hann-4096/1024 power-weighted spectral centroid in Hz, or null on silence. */
+export function spectralCentroidHz(channels: Float32Array[], sampleRate = 48000): number | null {
+  const sr = sampleRateOf({ sampleRate })
+  return spectralMeasures(prep(channels), sr).centroidHz
+}
+
 function stereoOf(ch: Float32Array[]): Report["stereo"] {
   if (ch.length < 2) return { correlation: unk(ch.length ? "mono" : "no_channels"), midSideDb: unk(ch.length ? "mono" : "no_channels") }
   const [L, R] = ch
@@ -349,7 +384,7 @@ function stereoOf(ch: Float32Array[]): Report["stereo"] {
 // Per-frame spectral peaks above 60 Hz are mapped to pitch classes by
 // triangular weights over cents (<=100 cents from the nearest semitone),
 // weighted by a normalized log-ish magnitude so quiet notes count too.
-function addFrameChroma(power: Float64Array, sr: number, win: number, out: number[], noticeBass: (pc: number) => void): void {
+function addFrameChroma(power: Float64Array, sr: number, win: number, out: number[], noticeBass: (pc: number) => void, bassOut?: number[]): void {
   const half = power.length - 1
   const maxP = power.reduce((m, p) => (p > m ? p : m), 0)
   if (maxP <= 0) return
@@ -359,7 +394,7 @@ function addFrameChroma(power: Float64Array, sr: number, win: number, out: numbe
     const p = power[k]
     if (p <= 0 || p < maxP * 0.002 || p < power[k - 1] || p < power[k + 1]) continue
     const fr0 = (k * sr) / win
-    if (fr0 <= 60) continue
+    if (fr0 <= 30) continue
     const a = Math.log(Math.max(power[k - 1], 1e-30)), b = Math.log(p), cc = Math.log(Math.max(power[k + 1], 1e-30))
     const den = a - 2 * b + cc
     let delta = den !== 0 ? (0.5 * (a - cc)) / den : 0
@@ -369,16 +404,23 @@ function addFrameChroma(power: Float64Array, sr: number, win: number, out: numbe
     let pos = 12 * Math.log2(fr / 440)
     pos = ((pos % 12) + 12) % 12
     const lo = Math.floor(pos), frac = pos - lo, hi = (lo + 1) % 12
-    out[lo] += w * (1 - frac)
-    out[hi] += w * frac
-    if (fr < lowestFreq) { lowestFreq = fr; lowestPc = Math.round(pos) % 12 }
+    if (fr > 60) {
+      out[lo] += w * (1 - frac)
+      out[hi] += w * frac
+      if (fr < lowestFreq) { lowestFreq = fr; lowestPc = Math.round(pos) % 12 }
+    }
+    if (bassOut && fr > 30 && fr < 320) {
+      const bw = w
+      bassOut[lo] += bw * (1 - frac)
+      bassOut[hi] += bw * frac
+    }
   }
   if (lowestPc >= 0) noticeBass(lowestPc)
 }
 
 // Mean power spectrum + per-BLOCK_MS feature vectors (12 chroma + 5 band energies) for structure.
 function analyze(ch: Float32Array[], sr: number): {
-  power: Float64Array; blocks: Float64Array[]; framesPerBlock: number; chroma: number[]; bassPc: number | null
+  power: Float64Array; blocks: Float64Array[]; framesPerBlock: number; chroma: number[]; bassPc: number | null; bassChroma: number[]
 } {
   const half = TONE_WIN >> 1
   const power = new Float64Array(half + 1)
@@ -386,6 +428,7 @@ function analyze(ch: Float32Array[], sr: number): {
   const blocks: Float64Array[] = []
   const n = len(ch)
   const chroma = new Array(12).fill(0)
+  const bassChroma = new Array(12).fill(0)
   let bassPc: number | null = null
   if (n >= TONE_WIN) {
     let cur = new Float64Array(17), filled = 0
@@ -403,13 +446,13 @@ function analyze(ch: Float32Array[], sr: number): {
         const b = BAND_EDGES_HZ.findIndex((e) => fr < e)
         feat[12 + (b < 0 ? 4 : b)] += p
       }
-      addFrameChroma(framePower, sr, TONE_WIN, chroma, (pc) => { if (bassPc === null) bassPc = pc })
+      addFrameChroma(framePower, sr, TONE_WIN, chroma, (pc) => { if (bassPc === null) bassPc = pc }, bassChroma)
       for (let i = 0; i < 17; i++) cur[i] += feat[i]
       if (++filled === framesPerBlock) { blocks.push(cur); cur = new Float64Array(17); filled = 0 }
     }
     if (filled > 0) blocks.push(cur)
   }
-  return { power, blocks, framesPerBlock, chroma, bassPc }
+  return { power, blocks, framesPerBlock, chroma, bassPc, bassChroma }
 }
 
 function normalizeChroma(raw: number[]): number[] {
@@ -427,18 +470,23 @@ const pearson = (a: number[], b: number[]): number => {
   return va > 0 && vb > 0 ? num / Math.sqrt(va * vb) : 0
 }
 
-function keyOf(profile: number[], bassPc: number | null): Measure<string> {
+function keyOf(profile: number[], bassChroma: number[] | null, bassPc: number | null = null): Measure<string> {
   if (Math.max(...profile) === 0) return unk("silence")
+  const bassMax = bassChroma ? Math.max(...bassChroma) : 0
+  const bassNorm = bassChroma && bassMax > 0 ? bassChroma.map((v) => v / bassMax) : null
   let bestAdjusted = -Infinity, bestRaw = -2, bestName = "", rawBest = -2
   for (const [mode, tpl] of [["major", MAJOR], ["minor", MINOR]] as const) {
     for (let shift = 0; shift < 12; shift++) {
       const expected = tpl.map((_, i) => tpl[(i - shift + 12) % 12])
       const raw = pearson(profile, expected)
       if (raw > rawBest) rawBest = raw
-      // Small tonic prior from the first low spectral peak resolves the
-      // relative major/minor ambiguity on loop-based progressions.
-      const prior = bassPc !== null && shift === bassPc ? 0.08 : 0
-      const adjusted = raw + prior
+      // Tonic priors resolve the relative major/minor ambiguity on loop-based
+      // progressions: the opening low spectral peak and the low-register bass
+      // chroma (peaks below ~320 Hz) both favour the actual tonic over its
+      // relative major/minor.
+      const openPrior = bassPc !== null && shift === bassPc ? 0.12 : 0
+      const bassPrior = bassNorm ? 0.1 * bassNorm[shift]! : 0
+      const adjusted = raw + openPrior + bassPrior
       if (adjusted > bestAdjusted) {
         bestAdjusted = adjusted; bestRaw = raw; bestName = `${NAMES[shift]} ${mode}`
       }
@@ -456,7 +504,6 @@ function keyOf(profile: number[], bassPc: number | null): Measure<string> {
   }
   return { ...base, value: bestName }
 }
-
 function median(xs: number[]): number {
   const s = [...xs].sort((a, b) => a - b)
   return s[(s.length - 1) >> 1]
@@ -640,7 +687,7 @@ export function inspect(channels: Float32Array[], options: Options = {}): Report
   const n = len(ch)
   const sig = ch.map((c) => c.subarray(0, n))
   const durationMs = (n / sr) * 1000
-  const { power, blocks, framesPerBlock, chroma, bassPc } = analyze(sig, sr)
+  const { power, blocks, framesPerBlock, chroma, bassChroma, bassPc } = analyze(sig, sr)
   const profile = normalizeChroma(chroma).map(r3)
   const timing = timingOf(sig, sr, bpmHint)
   let num = 0, den = 0
@@ -667,7 +714,7 @@ export function inspect(channels: Float32Array[], options: Options = {}): Report
     tone: { centroidHz: centroid, bandFractions, bands },
     timing: { onsetsMs: timing.onsetsMs, onsetCount: timing.onsetCount },
     tempo: timing.tempo,
-    chroma: { profile, key: keyOf(profile, bassPc) },
+    chroma: { profile, key: keyOf(profile, bassChroma, bassPc) },
     structure: { sectionsMs: sectionsOf(blocks, framesPerBlock, sr, durationMs) },
     uncertainty: {
       onsetMs: r3((ON_HOP * 1000) / sr),
@@ -1305,8 +1352,9 @@ export function verify(channels: Float32Array[], limits: Limits, options: Option
 // report unknown instead of a partial-block value. True peak uses a
 // 48-tap 4-phase Kaiser-windowed-sinc interpolator (BS.1770-5 Annex 2-style,
 // measured). Chroma maps spectral peaks above 60 Hz with triangular cent
-// weights and picks keys by Krumhansl-Kessler correlation plus a small
-// first-bass tonic prior; low notes below ~2 FFT bins of the 4096 window can
+// weights and picks keys by Krumhansl-Kessler correlation plus opening-bass
+// and low-register (<320 Hz) bass-chroma tonic priors to break relative
+// major/minor ties; very low notes below ~2 FFT bins of the 4096 window can
 // still merge. Onset peak-picking uses a fixed median window and 50 ms
 // refractory period, misses onsets inside the first 1024 samples and can
 // false-positive on window fill-up ramps; structure boundaries in inspect are

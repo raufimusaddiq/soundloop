@@ -220,6 +220,16 @@ return {version:1,bpm:120,
     const c = await other.call("bounce", { session, maxSeconds: 4 }) as any
     expect(c.id).toBe(a.id)
 
+    // analysis ops render through the same plugin runtime as bounce
+    const graph = await host.call("graph", { session }) as any
+    expect(graph.nodes.find((n: any) => n.id === "master").latencyMs).toBeGreaterThan(0)
+    const mix = await host.call("mix", { session, untilFrame: 96000 }) as any
+    expect(mix.devices.gain.type).toBe("plugin")
+    expect(mix.nodes.find((n: any) => n.id === "bass").lufs).toBeLessThan(0)
+    const head = (await host.call("read", { session }) as any).revision
+    const mastered = await host.call("master", { session, base: head, requestId: "m1", targetLufs: -14 }) as any
+    expect(Math.abs(mastered.lufs - -14)).toBeLessThanOrEqual(0.3)
+
     await Bun.sleep(50)
     expect(clapChildCount()).toBe(0)
   })

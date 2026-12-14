@@ -5,29 +5,34 @@ import type { Score } from "./types.ts"
 // Cache a whole post-insert stream from frame zero. Never resume partway
 // through a stateful effect without its filter, voice and delay state.
 type Pair = [Float32Array, Float32Array]
+interface Entry { pair: Pair; telemetry?: Record<string, unknown> }
 export class StemCache {
-  private readonly entries = new Map<string, Pair>()
+  private readonly entries = new Map<string, Entry>()
   private bytes = 0
   constructor(readonly budget = 32 * 1024 ** 2) {}
 
   get(key: string) {
-    const value = this.entries.get(key)
-    if (value) {
+    const entry = this.entries.get(key)
+    if (entry) {
       this.entries.delete(key)
-      this.entries.set(key, value)
+      this.entries.set(key, entry)
     }
-    return value
+    return entry?.pair
   }
 
-  put(key: string, value: Pair) {
+  getTelemetry(key: string): Record<string, unknown> | undefined {
+    return this.entries.get(key)?.telemetry
+  }
+
+  put(key: string, value: Pair, telemetry?: Record<string, unknown>) {
     const size = value[0].byteLength * 2
     if (size > this.budget || this.entries.has(key)) return
-    for (const [old, pair] of this.entries) {
+    for (const [old, entry] of this.entries) {
       if (this.bytes + size <= this.budget) break
       this.entries.delete(old)
-      this.bytes -= pair[0].byteLength * 2
+      this.bytes -= entry.pair[0].byteLength * 2
     }
-    this.entries.set(key, value)
+    this.entries.set(key, { pair: value, ...(telemetry ? { telemetry } : {}) })
     this.bytes += size
   }
 }
@@ -47,6 +52,7 @@ export function stemKeys(score: Score, graph: CompiledGraph, rate: number, frame
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
       version: 1, node, rate, frames, bpm: score.bpm, inputs, clips, material,
+      targetAutomation: score.automation?.filter((l) => l.target !== undefined),
       assets: score.assets, packages: score.packages,
     })).digest("hex"))
   }

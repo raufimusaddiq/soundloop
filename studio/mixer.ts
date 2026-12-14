@@ -248,7 +248,7 @@ export interface GraphDevice {
   automation: NonNullable<Score["automation"]>
 }
 export interface GraphNode {
-  id: string; kind: "track" | "return" | "premaster" | "master"
+  id: string; kind: "track" | "bus" | "return" | "premaster" | "master"
   inserts: GraphDevice[]; output: string; gainDb: number; pan: number
   latencyMs: number // own insert latency, ms
   pathMs: number    // cumulative latency from source input to this output, ms
@@ -259,7 +259,7 @@ export interface GraphNode {
 }
 export interface GraphEdge {
   from: string; to: string; via: "output" | "send" | "sidechain"
-  tap?: "postFader" | "postInsert"; gainDb?: number; device?: string; active: boolean
+  tap?: "postFader" | "postInsert"; gainDb?: number; device?: string; sendId?: string; active: boolean
   alignmentMs: number // delay applied along this edge so paths merging at `to` align
 }
 export interface CompiledGraph {
@@ -276,13 +276,19 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
     if (chains.has(c.owner)) throw Error(`duplicate chain owner: ${c.owner}`)
     chains.set(c.owner, c)
   }
+  const busIds = new Set((score.buses ?? []).map((b) => b.id))
   const nodeIds = new Set([
-    ...tracks.keys(), ...(score.returns ?? []).map((r) => r.id), "premaster", "master",
+    ...tracks.keys(), ...busIds, ...(score.returns ?? []).map((r) => r.id), "premaster", "master",
   ])
   const need = (id: string | undefined, what: string): void => {
     if (id === undefined || !nodeIds.has(id)) throw Error(`${what}: missing node ${id}`)
   }
   for (const t of score.tracks) if (t.output !== undefined) need(t.output, `track ${t.id} output`)
+  for (const b of score.buses ?? []) {
+    need(b.output, `bus ${b.id} output`)
+    if (b.output !== "premaster" && !busIds.has(b.output))
+      throw Error(`bus ${b.id} output must be premaster or a bus: ${b.output}`)
+  }
   for (const r of score.returns ?? []) need(r.output, `return ${r.id} output`)
   for (const c of score.chains ?? []) {
     need(c.owner, `chain ${c.id} owner`)
@@ -334,8 +340,10 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   for (const t of score.tracks)
     add(t.id, "track", t.output ?? "premaster", t.gainDb ?? 0, t.pan ?? 0,
       !!(t.mute || (anySolo && !t.solo)))
+  for (const b of score.buses ?? [])
+    add(b.id, "bus", b.output, b.gainDb ?? 0, b.pan ?? 0, false)
   for (const r of score.returns ?? [])
-    add(r.id, "return", r.output, r.gainDb ?? 0, 0, false)
+    add(r.id, "return", r.output, r.gainDb ?? 0, r.pan ?? 0, false)
   add("premaster", "premaster", "master", 0, 0, false)
   add("master", "master", "export", 0, 0, false)
   const byId = new Map(nodes.map((n): [string, GraphNode] => [n.id, n]))
@@ -344,7 +352,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   for (const n of nodes)
     if (nodeIds.has(n.output)) edges.push({ from: n.id, to: n.output, via: "output", alignmentMs: 0, active: false })
   for (const s of score.sends ?? [])
-    edges.push({ from: s.from, to: s.to, via: "send", tap: s.tap, gainDb: s.gainDb, alignmentMs: 0, active: false })
+    edges.push({ from: s.from, to: s.to, via: "send", tap: s.tap, gainDb: s.gainDb, sendId: s.id, alignmentMs: 0, active: false })
   for (const d of score.devices ?? [])
     if (d.key) edges.push({ from: d.key.track, to: ownerOf(d.id)!, via: "sidechain", tap: d.key.tap, device: d.id, alignmentMs: 0, active: false })
 
@@ -452,6 +460,7 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
     }
   }
   dup(score.tracks.map((t) => t.id), "track")
+  dup((score.buses ?? []).map((b) => b.id), "bus")
   dup((score.returns ?? []).map((r) => r.id), "return")
   dup((score.devices ?? []).map((d) => d.id), "device")
   dup((score.sends ?? []).map((s) => s.id), "send")
@@ -467,6 +476,7 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
     else nodeKind.set(id, what)
   }
   for (const t of score.tracks) claimNode(t.id, "track")
+  for (const b of score.buses ?? []) claimNode(b.id, "bus")
   for (const r of score.returns ?? []) claimNode(r.id, "return")
   const nodeIds = new Set([...nodeKind.keys(), "premaster", "master"])
   const checkNode = (id: string | undefined, what: string): void => {
@@ -480,9 +490,18 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
     if (t.pan !== undefined && (!Number.isFinite(t.pan) || !(t.pan >= -1 && t.pan <= 1))) errors.push(`track ${t.id}: pan ${String(t.pan)} out of -1..1`)
     if ([t.mute, t.solo].some(v => v !== undefined && typeof v !== "boolean")) errors.push(`track ${t.id}: mute/solo must be boolean`)
   }
+  for (const b of score.buses ?? []) {
+    if (b.name !== undefined && (typeof b.name !== "string" || !b.name.trim())) errors.push(`bus ${b.id}: name must be a non-empty string`)
+    checkNode(b.output, `bus ${b.id} output`)
+    if (b.output !== "premaster" && !nodeKind.has(b.output)) errors.push(`bus ${b.id}: output must be premaster or a bus, got ${String(b.output)}`)
+    else if (b.output !== "premaster" && nodeKind.get(b.output) !== "bus") errors.push(`bus ${b.id}: output must be premaster or a bus, got ${String(b.output)}`)
+    if (b.gainDb !== undefined && !Number.isFinite(b.gainDb)) errors.push(`bus ${b.id}: gainDb ${String(b.gainDb)}`)
+    if (b.pan !== undefined && (!Number.isFinite(b.pan) || !(b.pan >= -1 && b.pan <= 1))) errors.push(`bus ${b.id}: pan ${String(b.pan)} out of -1..1`)
+  }
   for (const r of score.returns ?? []) {
     checkNode(r.output, `return ${r.id} output`)
     if (r.gainDb !== undefined && !Number.isFinite(r.gainDb)) errors.push(`return ${r.id}: gainDb ${String(r.gainDb)}`)
+    if (r.pan !== undefined && (!Number.isFinite(r.pan) || !(r.pan >= -1 && r.pan <= 1))) errors.push(`return ${r.id}: pan ${String(r.pan)} out of -1..1`)
   }
 
   const devices = new Map((score.devices ?? []).map((d): [string, Device] => [d.id, d]))
@@ -561,15 +580,70 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
     }
     checkKey(d, spec.sidechain)
   }
+  const CURVES = ["step", "linear", "exp", "log", "scurve", "hold"]
+  const checkPoints = (id: string, l: NonNullable<Score["automation"]>[number], lo: number, hi: number): void => {
+    let last = -1
+    for (const pt of l.points ?? []) {
+      if (!Number.isFinite(pt.tick) || !Number.isFinite(pt.value))
+        errors.push(`automation ${id}: non-finite point at ${String(pt.tick)}`)
+      else if (!Number.isInteger(pt.tick) || pt.tick <= last || pt.tick > 0x0fffffff)
+        errors.push(`automation ${id}: points not ascending at tick ${pt.tick}`)
+      last = pt.tick
+      if (Number.isFinite(pt.value) && (pt.value < lo || pt.value > hi))
+        errors.push(`automation ${id}: value ${pt.value} out of ${lo}..${hi}`)
+    }
+  }
   for (const l of score.automation ?? []) {
+    const curve = l.curve as string
+    if (!CURVES.includes(curve)) errors.push(`automation ${l.id}: bad curve`)
+    if (l.target !== undefined) {
+      if (l.device !== undefined || l.parameter !== undefined)
+        errors.push(`automation ${l.id}: use either device or target, not both`)
+      const t = l.target
+      if (t === null || typeof t !== "object") {
+        errors.push(`automation ${l.id}: bad target`)
+        continue
+      }
+      const rows: { id: string }[] | undefined =
+        t.kind === "track" ? score.tracks : t.kind === "bus" ? (score.buses ?? [])
+          : t.kind === "return" ? (score.returns ?? []) : t.kind === "send" ? (score.sends ?? []) : undefined
+      if (rows === undefined) {
+        errors.push(`automation ${l.id}: bad target kind ${String(t.kind)}`)
+        continue
+      }
+      if (!rows.some((r) => r.id === t.id)) {
+        errors.push(`automation ${l.id}: target ${t.kind} missing ${String(t.id)}`)
+        continue
+      }
+      if (t.parameter !== "gainDb" && t.parameter !== "pan") {
+        errors.push(`automation ${l.id}: unknown target parameter ${String(t.parameter)}`)
+        continue
+      }
+      if (t.kind === "send" && t.parameter === "pan") {
+        errors.push(`automation ${l.id}: send cannot automate pan`)
+        continue
+      }
+      const unit = t.parameter === "gainDb" ? "dB" : "pan"
+      if (l.unit !== "normalized" && l.unit !== unit)
+        errors.push(`automation ${l.id}: unit ${l.unit} != ${unit}`)
+      const lo = l.unit === "normalized" ? 0 : t.parameter === "gainDb" ? -96 : -1
+      const hi = l.unit === "normalized" ? 1 : t.parameter === "gainDb" ? 24 : 1
+      checkPoints(l.id, l, lo, hi)
+      continue
+    }
+    if (l.device === undefined) {
+      errors.push(`automation ${l.id}: missing device or target`)
+      continue
+    }
     const d = devices.get(l.device)
     if (!d) {
       errors.push(`automation ${l.id}: device missing ${l.device}`)
       continue
     }
-    const curve = l.curve as string
-    if (!["step", "linear", "exp", "log", "scurve", "hold"].includes(curve))
-      errors.push(`automation ${l.id}: bad curve`)
+    if (l.parameter === undefined) {
+      errors.push(`automation ${l.id}: missing parameter`)
+      continue
+    }
     let p: ParamSpec | undefined
     let stepOnly = false
     let lo = 0
@@ -583,10 +657,7 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
         errors.push(`automation ${l.id}: unit ${l.unit} != ${p.unit}`)
       if (l.unit !== "normalized") { lo = p.min; hi = p.max }
     } else if (d.type === "plugin") {
-      if (typeof l.parameter !== "string" || !l.parameter.trim()) {
-        errors.push(`automation ${l.id}: unknown parameter ${String(l.parameter)} on plugin`)
-        continue
-      }
+      if (!l.parameter.trim()) { errors.push(`automation ${l.id}: unknown parameter on plugin`); continue }
       if (l.unit !== "normalized" && l.unit !== "native")
         errors.push(`automation ${l.id}: unit must be "normalized" or "native", got ${JSON.stringify(l.unit)}`)
       if (l.unit === "native") { lo = -Infinity; hi = Infinity }
@@ -600,16 +671,7 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
       if (l.unit !== "normalized") { lo = p.min; hi = p.max }
     }
     if (stepOnly && curve !== "step") errors.push(`automation ${l.id}: requires step curve`)
-    let last = -1
-    for (const pt of l.points ?? []) {
-      if (!Number.isFinite(pt.tick) || !Number.isFinite(pt.value))
-        errors.push(`automation ${l.id}: non-finite point at ${String(pt.tick)}`)
-      else if (!Number.isInteger(pt.tick) || pt.tick <= last || pt.tick > 0x0fffffff)
-        errors.push(`automation ${l.id}: points not ascending at tick ${pt.tick}`)
-      last = pt.tick
-      if (Number.isFinite(pt.value) && (pt.value < lo || pt.value > hi))
-        errors.push(`automation ${l.id}: value ${pt.value} out of ${lo}..${hi}`)
-    }
+    checkPoints(l.id, l, lo, hi)
   }
   try { compileGraph(score) } catch (e) {
     errors.push(e instanceof Error ? e.message : String(e))

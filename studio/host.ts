@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { bounce, bouncePlan, type BounceOptions } from "./bounce.ts"
+import { bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
 import { compileDsl, describeDsl } from "./dsp/compiler.ts"
@@ -11,7 +11,7 @@ import { Jobs, invalidate } from "./jobs.ts"
 import { importAsset, library, samplerInputs } from "./library.ts"
 import type { McpTool } from "./mcp.ts"
 import { encodeMidi } from "./midi.ts"
-import { compileGraph, describe } from "./mixer.ts"
+import { compileGraph, describe, resolveParams } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
 import { buildPlugins, hasGcc } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
@@ -26,6 +26,9 @@ import { Sessions, exportProject } from "./session.ts"
 import { PPQ } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { contactSheet } from "./visual.ts"
+import { critiqueScore } from "./critique.ts"
+import { paletteReport, timbreFingerprint, type TimbreFingerprint } from "./timbre.ts"
+import type { Device, Score } from "./types.ts"
 
 type Args = Record<string, unknown>
 type Schema = Record<string, string>
@@ -50,7 +53,7 @@ function tool(description: string, fields: Schema = {}): McpTool {
 
 const MAX_TICK = 0x0fffffff
 const idString = { type: "string", minLength: 1, description: "non-empty unique id" }
-const nodeId = { type: "string", description: "track or return id, or \"premaster\" or \"master\"" }
+const nodeId = { type: "string", description: "track, bus or return id, or \"premaster\" or \"master\"" }
 const noteSchema = {
   type: "object", additionalProperties: false, required: ["id", "at", "duration", "pitch", "velocity"],
   properties: {
@@ -130,16 +133,36 @@ const sendSchema = {
 }
 const returnSchema = {
   type: "object", additionalProperties: false, required: ["id", "output"],
-  properties: { id: idString, output: nodeId, gainDb: { type: "number" } },
+  properties: { id: idString, output: nodeId, gainDb: { type: "number" }, pan: { type: "number", minimum: -1, maximum: 1 } },
 }
-const automationSchema = {
-  type: "object", additionalProperties: false, required: ["id", "device", "parameter", "unit", "curve", "points"],
+const busSchema = {
+  type: "object", additionalProperties: false, required: ["id", "output"],
   properties: {
     id: idString,
-    device: { type: "string", description: "device id" },
+    name: { type: "string", minLength: 1, maxLength: 256 },
+    output: { type: "string", description: "\"premaster\" or another bus id (cycles rejected)" },
+    gainDb: { type: "number" },
+    pan: { type: "number", minimum: -1, maximum: 1 },
+  },
+}
+const automationTargetSchema = {
+  type: "object", additionalProperties: false, required: ["kind", "id", "parameter"],
+  properties: {
+    kind: { type: "string", enum: ["track", "bus", "return", "send"] },
+    id: idString,
+    parameter: { type: "string", enum: ["gainDb", "pan"], description: "sends support gainDb only" },
+  },
+}
+const automationSchema = {
+  type: "object", additionalProperties: false, required: ["id", "unit", "curve", "points"],
+  anyOf: [{ required: ["device", "parameter"] }, { required: ["target"] }],
+  properties: {
+    id: idString,
+    device: { type: "string", description: "device id (device-parameter lane; mutually exclusive with target)" },
     parameter: { type: "string", description: "param name from device {type}" },
-    unit: { type: "string", description: "\"normalized\" (value 0..1) or the param's unit from device {type}" },
-    curve: { type: "string", enum: ["linear", "step", "exp", "log", "scurve", "hold"], description: "step is required for bool/choice params; exp/log/scurve/hold supported in render" },
+    target: automationTargetSchema,
+    unit: { type: "string", description: "\"normalized\" (0..1); \"dB\" for gainDb or \"pan\" (-1..1) for target lanes; the param's unit from device {type}; dsl params use their declared unit; plugin params \"normalized\" or \"native\"" },
+    curve: { type: "string", enum: ["linear", "step", "exp", "log", "scurve", "hold"], description: "step is required for bool/choice params" },
     points: {
       type: "array",
       items: {
@@ -193,6 +216,7 @@ export const SCORE_SCHEMA = {
     chains: { type: "array", maxItems: 1024, items: chainSchema },
     sends: { type: "array", maxItems: 1024, items: sendSchema },
     returns: { type: "array", maxItems: 1024, items: returnSchema },
+    buses: { type: "array", maxItems: 1024, items: busSchema },
     automation: { type: "array", maxItems: 1024, items: automationSchema },
     assets: { type: "array", maxItems: 1024, items: assetSchema },
     packages: { type: "array", maxItems: 1024, items: packageSchema },
@@ -312,6 +336,61 @@ const verifyTool: McpTool = {
   },
 }
 
+const mixTool: McpTool = {
+  description: "One-call mix overview: renders every track, bus and return tap; per-node LUFS, peak dBFS, true peak dBTP, crest, clip flag and per-device compressor/limiter/gate telemetry",
+  inputSchema: {
+    type: "object", additionalProperties: false,
+    properties: {
+      session: { type: "string" }, revision: { type: "string" },
+      fromFrame: { type: "integer", minimum: 0 }, untilFrame: { type: "integer", minimum: 0 },
+    },
+    required: ["session"],
+  },
+}
+const timbreTool: McpTool = {
+  description: "Per-track timbre fingerprint (MFCC-like, spectral envelope, attack/decay, harmonicity, noisiness, modulation) from post-fader track taps",
+  inputSchema: {
+    type: "object", additionalProperties: false,
+    properties: {
+      session: { type: "string" }, revision: { type: "string" },
+      tracks: { type: "array", items: { type: "string" }, description: "optional track ids; default all tracks" },
+    },
+    required: ["session"],
+  },
+}
+const paletteTool: McpTool = {
+  description: "Compare every pair of track timbre fingerprints in the session and optional other sessions; flags too-similar pairs",
+  inputSchema: {
+    type: "object", additionalProperties: false,
+    properties: {
+      session: { type: "string" }, revision: { type: "string" },
+      compareSessions: { type: "array", items: { type: "string" }, description: "other session ids to include" },
+    },
+    required: ["session"],
+  },
+}
+const critiqueTool: McpTool = {
+  description: "Craft checklist from score JSON (velocity, humanization, voicing, arrangement, register, transitions, repetition, signature sound) with stock-device defaults",
+  inputSchema: {
+    type: "object", additionalProperties: false,
+    properties: { session: { type: "string" }, revision: { type: "string" } },
+    required: ["session"],
+  },
+}
+const masterTool: McpTool = {
+  description: "Loudness assist: ensures the master chain ends with stock.limiter, iteratively solves limiter inputGainDb for targetLufs within ±0.3 LU, commits one revision and reports GR and premaster→master centroid shift",
+  inputSchema: {
+    type: "object", additionalProperties: false,
+    properties: {
+      session: { type: "string" }, base: { type: "string" }, requestId: { type: "string" },
+      targetLufs: { type: "number", description: "target integrated LUFS" },
+      ceilingDbtp: { type: "number", default: -1, description: "limiter ceiling dBTP (-12..0)" },
+      maxIterations: { type: "integer", minimum: 1, maximum: 12, default: 4 },
+    },
+    required: ["session", "base", "requestId", "targetLufs"],
+  },
+}
+
 export const tools: Record<string, McpTool> = {
   schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected"),
   create: tool("Create a session from PsychoScript returning a score, or start empty", { "source?": "string" }),
@@ -355,6 +434,11 @@ export const tools: Record<string, McpTool> = {
   "preset.save": tool("Save a device's type/params (plus dsl source or plugin state) as a named user preset", { ...session, device: "string", name: "string" }),
   "preset.list": tool("List user presets, optionally filtered by query", { "query?": "string" }),
   "preset.apply": tool("Apply a named user preset to an existing device ID", { ...change, device: "string", name: "string" }),
+  mix: mixTool,
+  timbre: timbreTool,
+  palette: paletteTool,
+  critique: critiqueTool,
+  master: masterTool,
 }
 
 function check(name: string, args: Args) {
@@ -580,6 +664,169 @@ export class Soundloop {
     return value
   }
 
+  private async trackFingerprints(
+    p: Project, revision: string, score: Score, trackIds?: string[],
+  ): Promise<{ id: string; fingerprint: TimbreFingerprint }[]> {
+    const byId = new Map(score.tracks.map((t) => [t.id, t]))
+    let ids: string[]
+    if (trackIds === undefined) ids = score.tracks.map((t) => t.id)
+    else {
+      ids = [...trackIds]
+      for (const id of ids)
+        if (!byId.has(id)) throw Error(`timbre: missing track ${id}`)
+    }
+    if (ids.length === 0) return []
+    const samples = samplerInputs(p, revision, 48000)
+    const rendered = await bounceDetailed(score, { samples, cache: this.stems, plugins: this.pluginRuntime(p) }, ids)
+    return ids.map((id) => ({
+      id,
+      fingerprint: timbreFingerprint(rendered.taps.get(id)!, rendered.plan.sampleRate),
+    }))
+  }
+
+  private async master(p: Project, a: Args): Promise<unknown> {
+    const base = a.base as string
+    const requestId = a.requestId as string
+    const targetLufs = a.targetLufs as number
+    if (!Number.isFinite(targetLufs)) throw Error(`master: targetLufs must be finite, got ${String(targetLufs)}`)
+    const ceilingDbtp = a.ceilingDbtp === undefined ? -1 : a.ceilingDbtp as number
+    if (!Number.isFinite(ceilingDbtp) || ceilingDbtp < -12 || ceilingDbtp > 0)
+      throw Error(`master: ceilingDbtp must be in -12..0, got ${String(ceilingDbtp)}`)
+    const maxIterations = a.maxIterations === undefined ? 4 : a.maxIterations as number
+    if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 12)
+      throw Error(`master: maxIterations must be an integer in 1..12, got ${String(maxIterations)}`)
+    const score = p.read(base)
+    const devices = score.devices ?? []
+    const chains = score.chains ?? []
+    const masterChain = chains.find((c) => c.owner === "master")
+    const usedDeviceIds = new Set(devices.map((d) => d.id))
+    const usedChainIds = new Set(chains.map((c) => c.id))
+    let limiter: Device | undefined
+    if (masterChain && masterChain.order.length > 0) {
+      const lastId = masterChain.order[masterChain.order.length - 1]
+      const last = devices.find((d) => d.id === lastId)
+      if (last?.type === "stock.limiter") limiter = last
+    }
+    let limiterId: string
+    if (limiter) limiterId = limiter.id
+    else {
+      limiterId = "master-limiter"
+      for (let i = 2; usedDeviceIds.has(limiterId); i++) limiterId = `master-limiter-${i}`
+    }
+    let chainId: string
+    let chainOrder: string[]
+    if (masterChain) {
+      chainId = masterChain.id
+      chainOrder = [...masterChain.order]
+      if (!limiter) chainOrder.push(limiterId)
+    } else {
+      chainId = "master-rack"
+      for (let i = 2; usedChainIds.has(chainId); i++) chainId = `master-rack-${i}`
+      chainOrder = [limiterId]
+    }
+    const chain = { id: chainId, owner: "master", order: chainOrder }
+    const initialParams = resolveParams("stock.limiter", limiter?.params ?? { ceilingDbtp: ceilingDbtp })
+    const initialGain = Math.max(-24, Math.min(24, typeof initialParams.inputGainDb === "number" ? initialParams.inputGainDb : 0))
+    const limiterAt = (gainDb: number): Device => ({
+      id: limiterId, type: "stock.limiter",
+      params: { ...(limiter?.params ?? {}), ceilingDbtp, inputGainDb: Math.round(gainDb * 1000) / 1000 },
+    })
+    const makeScore = (gainDb: number): Score => {
+      const nextDevices = [...devices]
+      const nextChains = [...chains]
+      const dev = limiterAt(gainDb)
+      const di = nextDevices.findIndex((d) => d.id === limiterId)
+      if (di >= 0) nextDevices[di] = dev
+      else nextDevices.push(dev)
+      const ci = nextChains.findIndex((c) => c.owner === "master")
+      if (ci >= 0) nextChains[ci] = chain
+      else nextChains.push(chain)
+      return { ...score, devices: nextDevices, chains: nextChains }
+    }
+    const samples = samplerInputs(p, base, 48000)
+    const measure = async (gainDb: number) => {
+      const rendered = await bounceDetailed(makeScore(gainDb), { samples, cache: this.stems, plugins: this.pluginRuntime(p) }, ["premaster"])
+      const metrics = perception.tapMetrics(rendered.taps.get("master")!, rendered.plan.sampleRate)
+      if (metrics.lufs.value === undefined)
+        throw Error(`master: cannot measure LUFS (${metrics.lufs.reason ?? "unknown"})`)
+      return { gain: gainDb, lufs: metrics.lufs.value, rendered, metrics }
+    }
+    const history: { gain: number; lufs: number }[] = []
+    let best: Awaited<ReturnType<typeof measure>> | undefined
+    let gain = initialGain
+    const toleranceLu = 0.3
+    for (let i = 0; i < maxIterations; i++) {
+      const measured = await measure(gain)
+      history.push({ gain, lufs: measured.lufs })
+      if (best === undefined || Math.abs(measured.lufs - targetLufs) < Math.abs(best.lufs - targetLufs))
+        best = measured
+      if (Math.abs(measured.lufs - targetLufs) <= toleranceLu) { best = measured; break }
+      if (i === maxIterations - 1) break
+      let next: number
+      if (history.length === 1) next = gain + (targetLufs - measured.lufs)
+      else {
+        const prev = history[history.length - 2]!
+        const slope = (measured.lufs - prev.lufs) / (gain - prev.gain)
+        next = Math.abs(slope) > 0.05 && Number.isFinite(slope)
+          ? gain + (targetLufs - measured.lufs) / slope
+          : gain + (targetLufs - measured.lufs)
+      }
+      next = Math.max(-24, Math.min(24, next))
+      if (!Number.isFinite(next) || Math.abs(next - gain) < 1e-4) break
+      gain = next
+    }
+    const final = best!
+    const finalGain = Math.round(final.gain * 1000) / 1000
+    const finalLimiter = limiterAt(finalGain)
+    const revision = p.edit({
+      base, requestId,
+      replace: [
+        { kind: "device", ...finalLimiter },
+        { kind: "chain", ...chain },
+      ] as EditInput["replace"],
+    })
+    const sr = final.rendered.plan.sampleRate
+    const finalMetrics = perception.tapMetrics(final.rendered.taps.get("master")!, sr)
+    const preCentroid = perception.spectralCentroidHz(final.rendered.taps.get("premaster")!, sr)
+    const postCentroid = perception.spectralCentroidHz(final.rendered.taps.get("master")!, sr)
+    const ratio = preCentroid !== null && postCentroid !== null && preCentroid > 0 ? postCentroid / preCentroid : null
+    const shiftHz = preCentroid !== null && postCentroid !== null ? +(postCentroid - preCentroid).toFixed(3) : null
+    const tonalWarning = ratio !== null && (ratio > 1.1 || ratio < 0.9)
+      ? `tonal change: master centroid ${postCentroid}Hz vs premaster ${preCentroid}Hz (${ratio.toFixed(2)}x)`
+      : null
+    const t = final.rendered.telemetry[limiterId]
+    const lufs = finalMetrics.lufs.value ?? null
+    const truePeakDbtp = finalMetrics.truePeakDbtp.value ?? null
+    return {
+      revision,
+      iterations: history.length,
+      converged: lufs !== null && Math.abs(lufs - targetLufs) <= toleranceLu,
+      targetLufs,
+      lufs,
+      truePeakDbtp,
+      finalLufs: lufs,
+      finalTruePeakDbtp: truePeakDbtp,
+      final: { lufs, truePeakDbtp, peakDbfs: finalMetrics.samplePeakDbfs, clip: finalMetrics.clip },
+      limiter: { id: limiterId, inputGainDb: finalGain, ceilingDbtp, sourceGainDb: initialGain },
+      gainReduction: {
+        maxDb: t?.max.gainReductionDb ?? null,
+        meanDb: t?.mean.gainReductionDb ?? null,
+        activeShare: t?.activeShare ?? null,
+        telemetry: t ?? null,
+      },
+      centroid: {
+        premasterHz: preCentroid, masterHz: postCentroid, shiftHz, ratio,
+        warning: tonalWarning,
+      },
+      centroidShift: {
+        premasterHz: preCentroid, masterHz: postCentroid, shiftHz, ratio,
+        warning: tonalWarning,
+      },
+      warning: tonalWarning,
+      history,
+    }
+  }
+
   async call(name: string, a: Args): Promise<unknown> {
     check(name, a)
     const id = a.session as string
@@ -749,10 +996,21 @@ export class Soundloop {
               })
             })
         }
-        const analyze = name === "inspect" ? perception.inspect : perception.fingerprint
-        return this.analysis(p, `${name}:${audioId}`, `${audioId}.${name}.json`, async () => {
+        const sessionScore = p.read(revision)
+        const bpm = sessionScore.bpm
+        if (name === "fingerprint") {
+          return this.analysis(p, `fingerprint:${audioId}:${bpm}`, `${audioId}.fingerprint.json`, async () => {
+            const { channels, sampleRate } = await audio(p, audioId)
+            const grid = perception.fingerprintBars(channels, { sampleRate, bpm, bpmHint: bpm })
+            return {
+              revision, bpm: grid.bpm, beatsPerBar: grid.beatsPerBar, barMs: grid.barMs,
+              bars: grid.bars, sections: grid.sections,
+            }
+          })
+        }
+        return this.analysis(p, `inspect:${audioId}:${bpm}`, `${audioId}.inspect.json`, async () => {
           const { channels, sampleRate } = await audio(p, audioId)
-          return analyze(channels, { sampleRate })
+          return perception.inspect(channels, { sampleRate, bpmHint: bpm })
         })
       }
       case "verify": case "sheet": {
@@ -787,10 +1045,83 @@ export class Soundloop {
         return perception.verify(channels, a.limits as perception.Limits, { sampleRate })
       }
     }
+    if (name === "mix") {
+      const score = p.read(revision)
+      const graph = compileGraph(score, { ...this.pluginRuntime(p), sampleRate: 48000 })
+      const ids = graph.nodes.filter((n) => n.kind === "track" || n.kind === "bus" || n.kind === "return").map((n) => n.id)
+      const options: BounceOptions = {
+        fromFrame: a.fromFrame as number | undefined,
+        untilFrame: a.untilFrame as number | undefined,
+      }
+      options.samples = samplerInputs(p, revision, 48000)
+      options.cache = this.stems
+      options.plugins = this.pluginRuntime(p)
+      const rendered = await bounceDetailed(score, options, ids)
+      const sr = rendered.plan.sampleRate
+      const nodeById = new Map(graph.nodes.map((n) => [n.id, n]))
+      const nodes = ids.map((id) => {
+        const channels = rendered.taps.get(id)!
+        const m = perception.tapMetrics(channels, sr)
+        const node = nodeById.get(id)!
+        const devices: Record<string, unknown> = {}
+        for (const gd of node.inserts) {
+          const t = rendered.telemetry[gd.id]
+          if (t !== undefined) devices[gd.id] = t
+        }
+        return {
+          id, kind: node.kind,
+          lufs: m.lufs.value ?? null,
+          peakDbfs: m.samplePeakDbfs,
+          truePeakDbtp: m.truePeakDbtp.value ?? null,
+          crestDb: m.crestDb.value ?? null,
+          rmsDbfs: m.rmsDbfs.value ?? null,
+          clip: m.clip, clipCount: m.clipCount,
+          devices,
+        }
+      })
+      return {
+        revision, sampleRate: sr, frames: rendered.plan.frames,
+        nodes, devices: rendered.telemetry,
+      }
+    }
+    if (name === "timbre") {
+      const score = p.read(revision)
+      const tracksArg = a.tracks as unknown
+      const ids = tracksArg === undefined ? undefined : tracksArg as string[]
+      const tracks = await this.trackFingerprints(p, revision, score, ids)
+      return { revision, tracks }
+    }
+    if (name === "palette") {
+      const score = p.read(revision)
+      const current = await this.trackFingerprints(p, revision, score)
+      const tracks: { id: string; fingerprint: TimbreFingerprint }[] = [...current]
+      const compare = (a.compareSessions as unknown[] | undefined) ?? []
+      for (const rawSid of compare) {
+        const sid = String(rawSid)
+        const otherProject = this.sessions.attach(sid)
+        const otherRev = otherProject.head()
+        const otherScore = otherProject.read(otherRev)
+        const fps = await this.trackFingerprints(otherProject, otherRev, otherScore)
+        for (const t of fps) tracks.push({ id: `${sid}:${t.id}`, fingerprint: t.fingerprint })
+      }
+      const report = paletteReport(tracks)
+      return { revision, ...report, tracks: tracks.map((t) => t.id) }
+    }
+    if (name === "critique") {
+      const score = p.read(revision)
+      const lookup = (type: string) => {
+        if (!describe(type)) return undefined
+        return resolveParams(type, {}) as Record<string, unknown>
+      }
+      return critiqueScore(score, lookup)
+    }
+    if (name === "master") {
+      return this.master(p, a)
+    }
     const score = p.read(revision)
     if (name === "ensure") return this.packages.ensure(score.packages ?? [])
     if (name === "read") return { revision, score }
-    if (name === "graph") return compileGraph(score)
+    if (name === "graph") return compileGraph(score, { ...this.pluginRuntime(p), sampleRate: 48000 })
     if (name === "midi") return { revision, ...publish(p, encodeMidi(score), "mid") }
     const options: BounceOptions = {
       tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,

@@ -116,9 +116,10 @@ test("inspect and compare cache results in memory and on disk", async () => {
     const other = new Soundloop(root)
     expect(await other.call("inspect", { session, audio: id })).toEqual(report)
     writeFileSync(join(exports, `${id}.wav`), bytes)
-    const fp = await host.call("fingerprint", { session, audio: id })
+    const fp = await host.call("fingerprint", { session, audio: id }) as any
     expect(existsSync(join(exports, `${id}.fingerprint.json`))).toBe(true)
-    expect(Array.isArray(fp)).toBe(true)
+    expect(Array.isArray(fp.bars)).toBe(true)
+    expect(Array.isArray(fp.sections)).toBe(true)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
