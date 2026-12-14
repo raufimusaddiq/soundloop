@@ -6,13 +6,13 @@ proposed architecture, related projects and first production milestone.
 ## Develop and export MIDI
 
 ```sh
-bun install --cwd studio --frozen-lockfile
-make check
-bun studio/compose.mjs studio/house.js house.mid
+bun install
+bun test
+bun run compose studio/house.js house.mid
 ```
 
-Bun 1.4+ runs the local tests and the PsychoScript score example. Neither
-requires an audio device, FFmpeg or audio rendering. Edit `studio/house.js`
+Run these commands from the repository root with Bun 1.4+. The tests and MIDI
+example run without an audio device, FFmpeg or audio rendering. Edit `studio/house.js`
 to change the kick and bass patterns. The host validates the score, expands
 clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
 The first slice uses constant integer BPM, 4/4, 960 ticks per quarter and
