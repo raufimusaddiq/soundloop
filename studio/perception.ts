@@ -2,7 +2,11 @@
 // channels. No audio I/O, no models, no generation. ponytail: single fixed
 // analysis grid; upgrade path is per-signal window settings when needed.
 
-export interface Options { sampleRate?: number }
+export interface Options {
+  sampleRate?: number
+  /** Prior BPM used to resolve half/double tempo ambiguity (and optional bar grid in fingerprint). */
+  bpmHint?: number
+}
 
 export interface Measure<T> {
   kind: "measured" | "estimate" | "unknown"
@@ -12,7 +16,15 @@ export interface Measure<T> {
   evidence?: number
   reason?: string
   score?: number // relative candidate score, never a probability
+  confidence?: number
   candidates?: { value: number; score: number }[]
+}
+
+export interface BandFraction {
+  loHz: number
+  hiHz: number
+  /** Energy share in this band; null when the signal is silent. */
+  fraction: number | null
 }
 
 export interface Report {
@@ -22,7 +34,7 @@ export interface Report {
   durationMs: number
   levels: { lufs: Measure<number>; truePeakDbtp: Measure<number>; rmsDbfs: Measure<number>; crestDb: Measure<number> }
   stereo: { correlation: Measure<number>; midSideDb: Measure<number> }
-  tone: { centroidHz: Measure<number>; bandFractions: Measure<number>[] }
+  tone: { centroidHz: Measure<number>; bandFractions: Measure<number>[]; bands: BandFraction[] }
   timing: { onsetsMs: number[]; onsetCount: number }
   tempo: Measure<number>
   chroma: { profile: number[]; key: Measure<string> }
@@ -32,9 +44,10 @@ export interface Report {
 
 export const TONE_WIN = 4096, TONE_HOP = 1024, ON_WIN = 1024, ON_HOP = 128, BLOCK_MS = 1000
 export const BAND_EDGES_HZ = [60, 250, 2000, 6000]
-const NAMES = ["A", "A#", "B", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#"] // pitch-class index 0 = A0 = 27.5 Hz
-const MAJOR = [6.35, 5.72, 3.55, 5.4, 3.88, 4.1, 5.5, 4.73, 5.0, 4.06, 4.47, 3.72]
-const MINOR = [6.33, 5.38, 4.09, 4.61, 4.79, 3.52, 4.06, 5.72, 4.82, 3.23, 4.49, 4.5]
+const NAMES = ["A", "A#", "B", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#"] // pitch-class index 0 = A
+// Krumhansl-Kessler key profiles, index 0 = tonic, chromatic ascending.
+const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 3.66, 5.19, 2.39, 3.66, 2.29, 2.88]
+const MINOR = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
 
 const r3 = (x: number): number => +x.toFixed(3)
 const unk = <T,>(reason: string): Measure<T> => ({ kind: "unknown", reason })
@@ -49,6 +62,14 @@ function sampleRateOf(options: Options): number {
   return sr
 }
 
+function bpmHintOf(options: Options): number | undefined {
+  const h = options?.bpmHint
+  if (h === undefined) return undefined
+  if (typeof h !== "number" || !Number.isFinite(h) || h <= 0)
+    throw new TypeError(`bpmHint must be a finite number > 0, got ${String(h)}`)
+  return h
+}
+
 function prep(channels: Float32Array[]): Float32Array[] {
   return channels.map((c, ci) => {
     if (!(c instanceof Float32Array)) throw new TypeError(`channels[${ci}] must be a Float32Array`)
@@ -57,45 +78,122 @@ function prep(channels: Float32Array[]): Float32Array[] {
   })
 }
 
-function fft(re: Float64Array, im: Float64Array): void {
+// ---- FFT (precomputed twiddles + bit reversal; real-input half-size) ------
+interface FftPlan { rev: Uint32Array; cos: Float64Array; sin: Float64Array }
+const fftPlans = new Map<number, FftPlan>()
+function fftPlan(n: number): FftPlan {
+  let p = fftPlans.get(n)
+  if (p) return p
+  const rev = new Uint32Array(n)
+  const bits = Math.round(Math.log2(n))
+  for (let i = 0; i < n; i++) {
+    let r = 0
+    for (let b = 0; b < bits; b++) r = (r << 1) | ((i >> b) & 1)
+    rev[i] = r
+  }
+  const half = n >> 1
+  const cos = new Float64Array(half), sin = new Float64Array(half)
+  for (let k = 0; k < half; k++) {
+    const ang = (-2 * Math.PI * k) / n
+    cos[k] = Math.cos(ang); sin[k] = Math.sin(ang)
+  }
+  p = { rev, cos, sin }
+  fftPlans.set(n, p)
+  return p
+}
+
+function fftInPlace(re: Float64Array, im: Float64Array, p: FftPlan): void {
   const n = re.length
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1
-    for (; j & bit; bit >>= 1) j ^= bit
-    j ^= bit
+  const rev = p.rev
+  for (let i = 0; i < n; i++) {
+    const j = rev[i]
     if (i < j) {
       const tr = re[i]; re[i] = re[j]; re[j] = tr
       const ti = im[i]; im[i] = im[j]; im[j] = ti
     }
   }
+  const cos = p.cos, sin = p.sin
   for (let size = 2; size <= n; size <<= 1) {
-    const half = size >> 1
+    const half = size >> 1, step = n / size
     for (let i = 0; i < n; i += size) {
-      for (let k = 0; k < half; k++) {
-        const ang = (-2 * Math.PI * k) / size
-        const wr = Math.cos(ang), wi = Math.sin(ang)
-        const ur = re[i + k], ui = im[i + k]
-        const xr = re[i + k + half] * wr - im[i + k + half] * wi
-        const xi = re[i + k + half] * wi + im[i + k + half] * wr
-        re[i + k] = ur + xr; im[i + k] = ui + xi
-        re[i + k + half] = ur - xr; im[i + k + half] = ui - xi
+      for (let k = 0, tw = 0; k < half; k++, tw += step) {
+        const wr = cos[tw], wi = sin[tw]
+        const a = i + k, b = a + half
+        const xr = re[b] * wr - im[b] * wi
+        const xi = re[b] * wi + im[b] * wr
+        const ur = re[a], ui = im[a]
+        re[a] = ur + xr; im[a] = ui + xi
+        re[b] = ur - xr; im[b] = ui - xi
       }
     }
   }
 }
 
-// Hann-windowed magnitude spectrum; channel powers summed before sqrt.
-function magnitudes(ch: Float32Array[], start: number, win: number): Float64Array {
+const hannCache = new Map<number, Float64Array>()
+function hann(win: number): Float64Array {
+  let w = hannCache.get(win)
+  if (!w) {
+    w = new Float64Array(win)
+    for (let i = 0; i < win; i++) w[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (win - 1))
+    hannCache.set(win, w)
+  }
+  return w
+}
+
+const scratchCache = new Map<number, { re: Float64Array; im: Float64Array }>()
+function scratchFor(n: number): { re: Float64Array; im: Float64Array } {
+  let s = scratchCache.get(n)
+  if (!s) { s = { re: new Float64Array(n), im: new Float64Array(n) }; scratchCache.set(n, s) }
+  return s
+}
+
+// Accumulate the summed power spectrum over channels at `start` into `out`
+// (length win/2 + 1). Real input is packed into one half-size complex FFT.
+function powerSpectrum(ch: Float32Array[], start: number, win: number, out: Float64Array): void {
+  out.fill(0)
+  if (ch.length === 0 || win < 8) return
+  const M = win >> 1
+  const planM = fftPlan(M), planN = fftPlan(win)
+  const w = hann(win)
+  const { re, im } = scratchFor(M)
+  const cosN = planN.cos, sinN = planN.sin
+  for (const c of ch) {
+    const full = start >= 0 && start + win <= c.length
+    if (full) {
+      for (let j = 0; j < M; j++) {
+        const i = start + 2 * j
+        re[j] = c[i] * w[2 * j]; im[j] = c[i + 1] * w[2 * j + 1]
+      }
+    } else {
+      for (let j = 0; j < M; j++) {
+        const i0 = start + 2 * j, i1 = i0 + 1
+        re[j] = (i0 >= 0 && i0 < c.length ? c[i0] : 0) * w[2 * j]
+        im[j] = (i1 >= 0 && i1 < c.length ? c[i1] : 0) * w[2 * j + 1]
+      }
+    }
+    fftInPlace(re, im, planM)
+    const dc = re[0] + im[0], nyq = re[0] - im[0]
+    out[0] += dc * dc
+    out[M] += nyq * nyq
+    for (let k = 1; k < M; k++) {
+      const k2 = M - k
+      const ar = re[k], ai = im[k], br = re[k2], bi = im[k2]
+      const er = 0.5 * (ar + br), ei = 0.5 * (ai - bi)
+      const or = 0.5 * (ai + bi), oi = -0.5 * (ar - br)
+      const wr = cosN[k], wi = sinN[k]
+      const xr = er + (or * wr - oi * wi)
+      const xi = ei + (or * wi + oi * wr)
+      out[k] += xr * xr + xi * xi
+    }
+  }
+}
+
+export function magnitudes(ch: Float32Array[], start: number, win: number): Float64Array {
   const half = win >> 1
   const out = new Float64Array(half + 1)
-  const re = new Float64Array(win), im = new Float64Array(win)
-  for (const c of ch) {
-    re.fill(0); im.fill(0)
-    for (let i = 0; i < win; i++) re[i] = (c[start + i] ?? 0) * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (win - 1)))
-    fft(re, im)
-    for (let k = 0; k <= half; k++) out[k] += re[k] * re[k] + im[k] * im[k]
-  }
-  return Float64Array.from(out, (p) => Math.sqrt(p))
+  powerSpectrum(ch, start, win, out)
+  for (let k = 0; k <= half; k++) out[k] = Math.sqrt(out[k])
+  return out
 }
 
 function biquad(x: ArrayLike<number>, b0: number, b1: number, b2: number, a1: number, a2: number): Float64Array {
@@ -144,28 +242,72 @@ function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
     : { kind: "estimate", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length, reason: "k_weighting_fixed_48k" }
 }
 
-// True peak: 4x zero-stuff plus Hann-windowed sinc interpolation. BS.1770-5
-// Annex 2 prescribes a 48-tap 4-phase interpolator (or "similar or superior");
-// this 7-tap kernel is a close but approximate reconstruction (images not
-// fully removed), so the result is an estimate and verify() never passes on it.
-function truePeakOf(ch: Float32Array[]): Measure<number> {
-  const kernel: number[] = []
-  for (let m = -3; m <= 3; m++) {
-    const t = m / 4
-    kernel.push((t === 0 ? 1 : Math.sin(Math.PI * t) / (Math.PI * t)) * (0.5 - 0.5 * Math.cos((Math.PI * (m + 3)) / 3)))
+// ---- True peak: BS.1770-5 Annex 2 style 4x oversampling -------------------
+// 48-tap FIR (12 taps per phase), Kaiser(beta=8)-windowed sinc designed once.
+// Phase 0 is the exact identity at integer samples; phases 1..3 interpolate
+// quarter-sample positions. Streaming in chunks, no 4*n buffer.
+const TP_PHASES: Float64Array[] = (() => {
+  const besselI0 = (x: number): number => {
+    let s = 1, t = 1
+    for (let k = 1; k < 25; k++) { t *= (x * x) / (4 * k * k); s += t }
+    return s
   }
+  const beta = 8, H = 24, i0b = besselI0(beta)
+  const phases = Array.from({ length: 4 }, () => new Float64Array(12))
+  for (let t = -24; t <= 23; t++) {
+    const p = ((t % 4) + 4) % 4
+    const q = t / 4
+    const sinc = q === 0 ? 1 : Math.sin(Math.PI * q) / (Math.PI * q)
+    const r = (t + 0.5) / H
+    const w = Math.abs(r) <= 1 ? besselI0(beta * Math.sqrt(1 - r * r)) / i0b : 0
+    const l = (t - p) / 4
+    phases[p][l + 6] = sinc * w
+  }
+  for (const a of phases) {
+    let s = 0
+    for (let j = 0; j < 12; j++) s += a[j]
+    for (let j = 0; j < 12; j++) a[j] /= s // exact unity DC gain per phase
+  }
+  return phases
+})()
+
+function truePeakOf(ch: Float32Array[]): Measure<number> {
+  const n = len(ch)
+  if (n === 0) return unk("no_samples")
   let peak = 0
-  for (const c of ch) {
-    const y = new Float64Array(4 * c.length)
-    for (let k = 0; k < c.length; k++)
-      for (let m = -3; m <= 3; m++) {
-        const j = 4 * k + m
-        if (j >= 0 && j < y.length) y[j] += c[k] * kernel[m + 3]
+  const p1 = TP_PHASES[1], p2 = TP_PHASES[2], p3 = TP_PHASES[3]
+  const CHUNK = 4096
+  for (let ci = 0; ci < ch.length; ci++) {
+    const c = ch[ci]
+    for (let i = 0; i < n; i++) {
+      const v = Math.abs(c[i])
+      if (v > peak) peak = v
+    }
+    for (let start = 0; start < n; start += CHUNK) {
+      const end = Math.min(n, start + CHUNK)
+      for (let i = start; i < end; i++) {
+        // edge-extend samples outside [0, n) to avoid step-ringing on the boundary
+        const edge = i < 6 || i + 5 >= n
+        let y1 = 0, y2 = 0, y3 = 0
+        for (let j = 0; j < 12; j++) {
+          const idx = i + j - 6
+          const x = edge ? c[idx < 0 ? 0 : idx >= n ? n - 1 : idx] : c[idx]
+          y1 += p1[j] * x; y2 += p2[j] * x; y3 += p3[j] * x
+        }
+        const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)
+        if (a1 > peak) peak = a1
+        if (a2 > peak) peak = a2
+        if (a3 > peak) peak = a3
       }
-    for (const v of y) peak = Math.max(peak, Math.abs(v))
+    }
   }
   return peak > 0
-    ? { kind: "estimate", value: r3(20 * Math.log10(peak)), unit: "dBTP", method: "BS.1770 4x 7-tap hann-sinc (approx)" }
+    ? {
+        kind: "measured",
+        value: r3(20 * Math.log10(peak)),
+        unit: "dBTP",
+        method: "BS.1770-4 Annex 2 4x oversampling, 48-tap polyphase FIR (12 taps/phase, Kaiser-windowed sinc)",
+      }
     : unk("silence")
 }
 
@@ -203,21 +345,57 @@ function stereoOf(ch: Float32Array[]): Report["stereo"] {
   return { correlation, midSideDb }
 }
 
+// ---- Chroma (spectral peaks, triangular pitch-class proximity) -----------
+// Per-frame spectral peaks above 60 Hz are mapped to pitch classes by
+// triangular weights over cents (<=100 cents from the nearest semitone),
+// weighted by a normalized log-ish magnitude so quiet notes count too.
+function addFrameChroma(power: Float64Array, sr: number, win: number, out: number[], noticeBass: (pc: number) => void): void {
+  const half = power.length - 1
+  const maxP = power.reduce((m, p) => (p > m ? p : m), 0)
+  if (maxP <= 0) return
+  const maxMag = Math.sqrt(maxP)
+  let lowestFreq = Infinity, lowestPc = -1
+  for (let k = 1; k < half; k++) {
+    const p = power[k]
+    if (p <= 0 || p < maxP * 0.002 || p < power[k - 1] || p < power[k + 1]) continue
+    const fr0 = (k * sr) / win
+    if (fr0 <= 60) continue
+    const a = Math.log(Math.max(power[k - 1], 1e-30)), b = Math.log(p), cc = Math.log(Math.max(power[k + 1], 1e-30))
+    const den = a - 2 * b + cc
+    let delta = den !== 0 ? (0.5 * (a - cc)) / den : 0
+    if (!Number.isFinite(delta) || Math.abs(delta) > 0.5) delta = 0
+    const fr = ((k + delta) * sr) / win
+    const w = Math.log1p((100 * Math.sqrt(p)) / maxMag)
+    let pos = 12 * Math.log2(fr / 440)
+    pos = ((pos % 12) + 12) % 12
+    const lo = Math.floor(pos), frac = pos - lo, hi = (lo + 1) % 12
+    out[lo] += w * (1 - frac)
+    out[hi] += w * frac
+    if (fr < lowestFreq) { lowestFreq = fr; lowestPc = Math.round(pos) % 12 }
+  }
+  if (lowestPc >= 0) noticeBass(lowestPc)
+}
+
 // Mean power spectrum + per-BLOCK_MS feature vectors (12 chroma + 5 band energies) for structure.
-function analyze(ch: Float32Array[], sr: number): { power: Float64Array; blocks: Float64Array[]; framesPerBlock: number } {
+function analyze(ch: Float32Array[], sr: number): {
+  power: Float64Array; blocks: Float64Array[]; framesPerBlock: number; chroma: number[]; bassPc: number | null
+} {
   const half = TONE_WIN >> 1
   const power = new Float64Array(half + 1)
   const framesPerBlock = Math.max(1, Math.round((BLOCK_MS * sr) / (1000 * TONE_HOP)))
   const blocks: Float64Array[] = []
   const n = len(ch)
+  const chroma = new Array(12).fill(0)
+  let bassPc: number | null = null
   if (n >= TONE_WIN) {
     let cur = new Float64Array(17), filled = 0
     const frames = Math.floor((n - TONE_WIN) / TONE_HOP) + 1
+    const framePower = new Float64Array(half + 1)
     for (let f = 0; f < frames; f++) {
-      const mag = magnitudes(ch, f * TONE_HOP, TONE_WIN)
+      powerSpectrum(ch, f * TONE_HOP, TONE_WIN, framePower)
       const feat = new Float64Array(17)
       for (let k = 0; k <= half; k++) {
-        const p = mag[k] * mag[k]
+        const p = framePower[k]
         power[k] += p
         const fr = (k * sr) / TONE_WIN
         if (fr < 20) continue
@@ -225,23 +403,18 @@ function analyze(ch: Float32Array[], sr: number): { power: Float64Array; blocks:
         const b = BAND_EDGES_HZ.findIndex((e) => fr < e)
         feat[12 + (b < 0 ? 4 : b)] += p
       }
+      addFrameChroma(framePower, sr, TONE_WIN, chroma, (pc) => { if (bassPc === null) bassPc = pc })
       for (let i = 0; i < 17; i++) cur[i] += feat[i]
       if (++filled === framesPerBlock) { blocks.push(cur); cur = new Float64Array(17); filled = 0 }
     }
     if (filled > 0) blocks.push(cur)
   }
-  return { power, blocks, framesPerBlock }
+  return { power, blocks, framesPerBlock, chroma, bassPc }
 }
 
-function chromaOf(power: Float64Array, sr: number): number[] {
-  const c = new Array(12).fill(0)
-  for (let k = 0; k < power.length; k++) {
-    const fr = (k * sr) / TONE_WIN
-    if (fr < 27.5 || power[k] <= 0) continue
-    c[(((Math.round(12 * Math.log2(fr / 27.5)) % 12) + 12) % 12)] += power[k]
-  }
-  const max = Math.max(...c)
-  return max > 0 ? c.map((v) => r3(v / max)) : c
+function normalizeChroma(raw: number[]): number[] {
+  const max = Math.max(...raw)
+  return max > 0 ? raw.map((v) => v / max) : raw.map(() => 0)
 }
 
 const pearson = (a: number[], b: number[]): number => {
@@ -254,19 +427,34 @@ const pearson = (a: number[], b: number[]): number => {
   return va > 0 && vb > 0 ? num / Math.sqrt(va * vb) : 0
 }
 
-function keyOf(profile: number[]): Measure<string> {
+function keyOf(profile: number[], bassPc: number | null): Measure<string> {
   if (Math.max(...profile) === 0) return unk("silence")
-  let best = { name: "", score: -2 }
-  for (const [mode, tpl] of [["major", MAJOR], ["minor", MINOR]] as const)
+  let bestAdjusted = -Infinity, bestRaw = -2, bestName = "", rawBest = -2
+  for (const [mode, tpl] of [["major", MAJOR], ["minor", MINOR]] as const) {
     for (let shift = 0; shift < 12; shift++) {
       const expected = tpl.map((_, i) => tpl[(i - shift + 12) % 12])
-      const score = pearson(profile, expected)
-      if (score > best.score) best = { name: `${NAMES[shift]} ${mode}`, score }
+      const raw = pearson(profile, expected)
+      if (raw > rawBest) rawBest = raw
+      // Small tonic prior from the first low spectral peak resolves the
+      // relative major/minor ambiguity on loop-based progressions.
+      const prior = bassPc !== null && shift === bassPc ? 0.08 : 0
+      const adjusted = raw + prior
+      if (adjusted > bestAdjusted) {
+        bestAdjusted = adjusted; bestRaw = raw; bestName = `${NAMES[shift]} ${mode}`
+      }
     }
-  const base = { method: "krumhansl-template", evidence: 24, score: r3(best.score) }
-  return best.score < 0.3
-    ? { kind: "estimate", value: best.name, ...base, reason: "weak_match" }
-    : { kind: "estimate", value: best.name, ...base }
+  }
+  const base = {
+    kind: "estimate" as const, method: "krumhansl-kk-profile+framewise-peaks",
+    evidence: 24, score: r3(bestRaw), confidence: r3(bestRaw),
+  }
+  if (rawBest < 0.4) {
+    return {
+      kind: "unknown", reason: "low_confidence",
+      method: base.method, evidence: 24, score: r3(rawBest), confidence: r3(rawBest),
+    }
+  }
+  return { ...base, value: bestName }
 }
 
 function median(xs: number[]): number {
@@ -274,20 +462,25 @@ function median(xs: number[]): number {
   return s[(s.length - 1) >> 1]
 }
 
-function timingOf(ch: Float32Array[], sr: number): { onsetsMs: number[]; onsetCount: number; tempo: Measure<number>; tempoUncBpm: number } {
+function timingOf(ch: Float32Array[], sr: number, bpmHint?: number): { onsetsMs: number[]; onsetCount: number; tempo: Measure<number>; tempoUncBpm: number } {
   const n = len(ch)
   if (n < ON_WIN) return { onsetsMs: [], onsetCount: 0, tempo: unk("too_short"), tempoUncBpm: 0 }
   const frames = Math.floor((n - ON_WIN) / ON_HOP) + 1
   const flux: number[] = []
+  const half = ON_WIN >> 1
+  const curPow = new Float64Array(half + 1)
+  const curMag = new Float64Array(half + 1)
   let prev: Float64Array | null = null
   for (let f = 0; f < frames; f++) {
-    const mag = magnitudes(ch, f * ON_HOP, ON_WIN)
+    powerSpectrum(ch, f * ON_HOP, ON_WIN, curPow)
+    for (let k = 0; k <= half; k++) curMag[k] = Math.sqrt(curPow[k])
     if (prev) {
       let s = 0
-      for (let k = 0; k < mag.length; k++) s += Math.max(0, mag[k] - prev[k])
+      for (let k = 0; k <= half; k++) s += Math.max(0, curMag[k] - prev[k])
       flux.push(s)
     }
-    prev = mag
+    if (!prev) prev = new Float64Array(half + 1)
+    prev.set(curMag)
   }
   if (flux.length < 2) return { onsetsMs: [], onsetCount: 0, tempo: unk("insufficient_onsets"), tempoUncBpm: 0 }
   const minGap = Math.max(1, Math.round((0.05 * sr) / ON_HOP))
@@ -315,22 +508,60 @@ function timingOf(ch: Float32Array[], sr: number): { onsetsMs: number[]; onsetCo
     const r = ac(lag)
     if (r > bestR) { bestR = r; bestLag = lag }
   }
-  // Octave ambiguity: a spike train correlates ~as well at double lag.
-  // Prefer the faster grid when the half-lag is within 10% of the best.
-  const half = bestLag >> 1
-  if (half >= minLag && ac(half) >= 0.9 * bestR) bestLag = half
+  const bpmAt = (lag: number): number => (60 * sr) / (ON_HOP * lag)
+  const addAround = (map: Map<number, number>, lag: number): void => {
+    if (lag < minLag || lag > maxLag) return
+    let b = lag, bs = ac(lag)
+    for (const d of [-1, 1]) {
+      if (lag + d >= minLag && lag + d <= maxLag) {
+        const s = ac(lag + d)
+        if (s > bs) { bs = s; b = lag + d }
+      }
+    }
+    map.set(b, bs)
+  }
+  const found = new Map<number, number>()
+  addAround(found, bestLag)
+  addAround(found, bestLag >> 1)
+  addAround(found, bestLag * 2)
+  if (bpmHint !== undefined) {
+    for (const mult of [0.5, 1, 2]) addAround(found, Math.round((60 * sr) / (ON_HOP * bpmHint * mult)))
+  } else {
+    // Octave ambiguity: a spike train correlates ~as well at double lag.
+    // Prefer the faster grid when the half-lag is within 10% of the best.
+    const half = bestLag >> 1
+    if (half >= minLag && ac(half) >= 0.9 * bestR) bestLag = half
+  }
   if (onsetsMs.length < 4) return { onsetsMs, onsetCount: onsetsMs.length, tempo: unk("insufficient_onsets"), tempoUncBpm: 0 }
   if (bestLag < 0 || bestR < 0.1) return { onsetsMs, onsetCount: onsetsMs.length, tempo: unk("ambiguous_evidence"), tempoUncBpm: 0 }
-  const bpmAt = (lag: number): number => (60 * sr) / (ON_HOP * lag)
-  const bpm = bpmAt(bestLag)
+  let chosenLag = bestLag
+  if (bpmHint !== undefined) {
+    const opts = [...found.entries()].map(([lag, score]) => ({ lag, score, bpm: bpmAt(lag) }))
+    const maxScore = Math.max(...opts.map((o) => o.score))
+    const viable = opts.filter((o) => o.score >= Math.max(0.5 * maxScore, 0.45))
+    const ranked = (viable.length ? viable : opts).sort((a, b) =>
+      Math.abs(Math.log2(a.bpm / bpmHint)) - Math.abs(Math.log2(b.bpm / bpmHint)) || b.score - a.score)
+    if (ranked.length) chosenLag = ranked[0].lag
+  } else {
+    chosenLag = bestLag
+  }
+  const bpm = bpmAt(chosenLag)
   const candidates: { value: number; score: number }[] = []
   for (const mult of [2, 1, 0.5]) {
-    const lag = Math.round(bestLag * mult)
+    const lag = Math.round(chosenLag * mult)
     if (lag >= minLag && lag <= maxLag) candidates.push({ value: r3(bpmAt(lag)), score: r3(ac(lag)) })
   }
   candidates.sort((a, b) => b.score - a.score)
   const tempoUncBpm = r3((bpm * bpm * ON_HOP) / (60 * sr)) // ±1 lag-frame quantisation
-  return { onsetsMs, onsetCount: onsetsMs.length, tempo: { kind: "estimate", value: r3(bpm), unit: "BPM", method: "flux-autocorrelation", evidence: onsetsMs.length, score: r3(bestR), candidates }, tempoUncBpm }
+  return {
+    onsetsMs, onsetCount: onsetsMs.length,
+    tempo: {
+      kind: "estimate", value: r3(bpm), unit: "BPM",
+      method: bpmHint !== undefined ? "flux-autocorrelation with bpmHint prior" : "flux-autocorrelation",
+      evidence: onsetsMs.length, score: r3(bestR), candidates,
+    },
+    tempoUncBpm,
+  }
 }
 
 function sectionsOf(blocks: Float64Array[], framesPerBlock: number, sr: number, durationMs: number): [number, number][] {
@@ -358,26 +589,74 @@ function sectionsOf(blocks: Float64Array[], framesPerBlock: number, sr: number, 
   return ts.slice(0, -1).map((t, i) => [t, ts[i + 1]] as [number, number])
 }
 
+// Spectral measures without onset/tempo/structure work (used by inspect and diff).
+function spectralMeasures(ch: Float32Array[], sr: number): {
+  power: Float64Array; centroidHz: number | null; bandFracs: (number | null)[]
+} {
+  const half = TONE_WIN >> 1
+  const power = new Float64Array(half + 1)
+  const n = len(ch)
+  if (n >= TONE_WIN) {
+    const frames = Math.floor((n - TONE_WIN) / TONE_HOP) + 1
+    const fp = new Float64Array(half + 1)
+    for (let f = 0; f < frames; f++) {
+      powerSpectrum(ch, f * TONE_HOP, TONE_WIN, fp)
+      for (let k = 0; k <= half; k++) power[k] += fp[k]
+    }
+  }
+  let num = 0, den = 0
+  const bandSums = new Float64Array(BAND_EDGES_HZ.length + 1)
+  for (let k = 0; k <= half; k++) {
+    const p = power[k]
+    if (p <= 0) continue
+    const fr = (k * sr) / TONE_WIN
+    num += fr * p; den += p
+    const b = BAND_EDGES_HZ.findIndex((e) => fr < e)
+    bandSums[b < 0 ? BAND_EDGES_HZ.length : b] += p
+  }
+  const centroidHz = den > 0 ? r3(num / den) : null
+  const bandFracs = den > 0 ? Array.from(bandSums, (s) => r3(s / den)) : Array.from(bandSums, () => null)
+  return { power, centroidHz, bandFracs }
+}
+
+function bandMeasures(sr: number, bandFracs: (number | null)[]): Measure<number>[] {
+  return bandFracs.map((f) => f === null
+    ? unk<number>("silence")
+    : { kind: "measured" as const, value: f, unit: "fraction", method: "band energy share" })
+}
+
+function bandLabels(sr: number, bandFracs: (number | null)[]): BandFraction[] {
+  return bandFracs.map((fraction, b) => ({
+    loHz: b === 0 ? 0 : BAND_EDGES_HZ[b - 1],
+    hiHz: b === BAND_EDGES_HZ.length ? sr / 2 : BAND_EDGES_HZ[b],
+    fraction,
+  }))
+}
+
 export function inspect(channels: Float32Array[], options: Options = {}): Report {
   const sr = sampleRateOf(options)
+  const bpmHint = bpmHintOf(options)
   const ch = prep(channels)
   const n = len(ch)
   const sig = ch.map((c) => c.subarray(0, n))
   const durationMs = (n / sr) * 1000
-  const { power, blocks, framesPerBlock } = analyze(sig, sr)
-  const profile = chromaOf(power, sr)
-  const timing = timingOf(sig, sr)
+  const { power, blocks, framesPerBlock, chroma, bassPc } = analyze(sig, sr)
+  const profile = normalizeChroma(chroma).map(r3)
+  const timing = timingOf(sig, sr, bpmHint)
   let num = 0, den = 0
   for (let k = 0; k < power.length; k++) { const p = power[k]; num += ((k * sr) / TONE_WIN) * p; den += p }
   const centroid: Measure<number> = den > 0 ? { kind: "measured", value: r3(num / den), unit: "Hz", method: "hann-4096/1024 power centroid" } : unk("silence")
-  const bandFractions: Measure<number>[] = []
-  for (let b = 0; b <= BAND_EDGES_HZ.length; b++) {
-    const lo = b === 0 ? 0 : BAND_EDGES_HZ[b - 1]
-    const hi = b === BAND_EDGES_HZ.length ? sr / 2 : BAND_EDGES_HZ[b]
-    let s = 0
-    for (let k = 0; k < power.length; k++) { const fr = (k * sr) / TONE_WIN; if (fr >= lo && fr < hi) s += power[k] }
-    bandFractions.push(den > 0 ? { kind: "measured", value: r3(s / den), unit: "fraction", method: "band energy share" } : unk("silence"))
+  const bandFracs: (number | null)[] = []
+  const bandSums = new Float64Array(BAND_EDGES_HZ.length + 1)
+  for (let k = 0; k < power.length; k++) {
+    if (power[k] <= 0) continue
+    const fr = (k * sr) / TONE_WIN
+    const b = BAND_EDGES_HZ.findIndex((e) => fr < e)
+    bandSums[b < 0 ? BAND_EDGES_HZ.length : b] += power[k]
   }
+  for (const s of bandSums) bandFracs.push(den > 0 ? r3(s / den) : null)
+  const bandFractions = bandMeasures(sr, bandFracs)
+  const bands = bandLabels(sr, bandFracs)
   return {
     analyzer: "dsp-v2",
     sampleRate: sr,
@@ -385,10 +664,10 @@ export function inspect(channels: Float32Array[], options: Options = {}): Report
     durationMs: r3(durationMs),
     levels: levelsOf(sig, sr),
     stereo: stereoOf(sig),
-    tone: { centroidHz: centroid, bandFractions },
+    tone: { centroidHz: centroid, bandFractions, bands },
     timing: { onsetsMs: timing.onsetsMs, onsetCount: timing.onsetCount },
     tempo: timing.tempo,
-    chroma: { profile, key: keyOf(profile) },
+    chroma: { profile, key: keyOf(profile, bassPc) },
     structure: { sectionsMs: sectionsOf(blocks, framesPerBlock, sr, durationMs) },
     uncertainty: {
       onsetMs: r3((ON_HOP * 1000) / sr),
@@ -409,12 +688,57 @@ export function spectrumColumns(channels: Float32Array[]) {
   })
 }
 
-export interface FingerprintSection { fromMs: number; toMs: number; rmsDbfs: number | null; centroidHz: number | null; energyShare: number }
+// ---- Fingerprint / bar-grid structure ------------------------------------
+export interface FingerprintOptions extends Options {
+  /** Tempo in BPM. If omitted, estimated from onsets (fallback: non-bar sections). */
+  bpm?: number
+  beatsPerBar?: number
+  /** Minimum bars between detected section boundaries (default 4). */
+  barsPerSection?: number
+}
 
-export function fingerprint(channels: Float32Array[], options: Options = {}): FingerprintSection[] {
-  const sr = sampleRateOf(options)
-  const ch = prep(channels)
-  const n = len(ch)
+export interface FingerprintSection {
+  fromMs: number
+  toMs: number
+  rmsDbfs: number | null
+  centroidHz: number | null
+  energyShare: number
+  /** Integrated BS.1770 gated loudness over the section, or null if unavailable. */
+  lufs: number | null
+  /** Band energy shares (Hz-labelled) for the section. */
+  bands?: BandFraction[]
+  /** 1-based bar range when bar-grid analysis ran. */
+  fromBar?: number
+  toBar?: number
+}
+
+export interface BarFeature {
+  bar: number // 1-based
+  fromMs: number
+  toMs: number
+  rmsDbfs: number | null
+  /** Per-bar K-weighted loudness (ungated, BS.1770 scale; "LUFS-ish"). */
+  lufs: number | null
+  centroidHz: number | null
+  energyShare: number
+  bands: BandFraction[]
+}
+
+export interface BarGridFingerprint {
+  bpm: number | null
+  beatsPerBar: number
+  barMs: number
+  bars: BarFeature[]
+  sections: FingerprintSection[]
+}
+
+function sectionLufs(ch: Float32Array[], from: number, to: number, sr: number): number | null {
+  const slice = ch.map((c) => c.subarray(from, to))
+  const m = lufsOf(slice, sr)
+  return m.value ?? null
+}
+
+function fallbackFingerprint(ch: Float32Array[], sr: number, n: number): FingerprintSection[] {
   const r = inspect(ch, { sampleRate: sr })
   let total = 0
   for (const c of ch) for (let i = 0; i < n; i++) total += c[i] * c[i]
@@ -432,28 +756,381 @@ export function fingerprint(channels: Float32Array[], options: Options = {}): Fi
       rmsDbfs: cnt && acc > 0 ? r3(10 * Math.log10(acc / cnt)) : null,
       centroidHz: den > 0 ? r3(num / den) : null,
       energyShare: total > 0 ? r3(acc / total) : 0,
+      lufs: sectionLufs(ch, from, to, sr),
     }
   })
 }
 
+/** Bar-grid analysis: per-bar RMS / K-weighted loudness / centroid / band shares,
+ *  with section boundaries from novelty on bar features. */
+export function fingerprintBars(channels: Float32Array[], options: FingerprintOptions = {}): BarGridFingerprint {
+  const sr = sampleRateOf(options)
+  const bpmHint = bpmHintOf(options)
+  const beatsPerBar = options.beatsPerBar ?? 4
+  if (typeof beatsPerBar !== "number" || !Number.isFinite(beatsPerBar) || beatsPerBar <= 0)
+    throw new TypeError(`beatsPerBar must be a finite number > 0, got ${String(beatsPerBar)}`)
+  const barsPerSection = options.barsPerSection ?? 4
+  if (!Number.isInteger(barsPerSection) || barsPerSection < 1)
+    throw new TypeError(`barsPerSection must be an integer >= 1, got ${String(options.barsPerSection)}`)
+  const ch = prep(channels)
+  const n = len(ch)
+  if (options.bpm !== undefined && (typeof options.bpm !== "number" || !Number.isFinite(options.bpm) || options.bpm <= 0))
+    throw new TypeError(`bpm must be a finite number > 0, got ${String(options.bpm)}`)
+  let bpm = options.bpm
+  if (bpm === undefined) {
+    const t = timingOf(ch, sr, bpmHint)
+    if (t.tempo.kind !== "unknown" && t.tempo.value !== undefined) bpm = t.tempo.value
+  }
+  // Fallback without a tempo estimate: old structure-based sections, no bars.
+  if (bpm === undefined) {
+    const sections = fallbackFingerprint(ch, sr, n)
+    return { bpm: null, beatsPerBar, barMs: 0, bars: [], sections }
+  }
+  const barMs = (60000 / bpm) * beatsPerBar
+  const barSamples = Math.max(1, Math.round((barMs * sr) / 1000))
+  const barCount = Math.max(1, Math.ceil(n / barSamples))
+  const durationMs = (n / sr) * 1000
+
+  // K-weighted channels once for per-bar loudness-ish and per-section LUFS slices.
+  const kWeighted = ch.length <= 2
+    ? ch.map((c) => biquad(biquad(c, 1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585), 1, -2, 1, -1.99004745483398, 0.99007225036621))
+    : null
+
+  const barEnergy = new Float64Array(barCount)
+  const barSamplesN = new Float64Array(barCount)
+  const barKEnergy = kWeighted ? new Float64Array(barCount) : null
+  const barPower = new Float64Array(barCount) // total spectral power
+  const barCentNum = new Float64Array(barCount)
+  const barBandPower = Array.from({ length: barCount }, () => new Float64Array(BAND_EDGES_HZ.length + 1))
+  const barChroma = Array.from({ length: barCount }, () => new Array(12).fill(0))
+
+  for (let ci = 0; ci < ch.length; ci++) {
+    const c = ch[ci]
+    const kw = kWeighted?.[ci]
+    for (let b = 0; b < barCount; b++) {
+      const from = b * barSamples, to = Math.min(n, (b + 1) * barSamples)
+      if (from >= n) break
+      let acc = 0, kacc = 0
+      for (let i = from; i < to; i++) {
+        const v = c[i]
+        acc += v * v
+        if (kw) kacc += kw[i] * kw[i]
+      }
+      barEnergy[b] += acc
+      barSamplesN[b] += to - from
+      if (barKEnergy) barKEnergy[b] += kacc
+    }
+  }
+  let totalEnergy = 0
+  for (let b = 0; b < barCount; b++) totalEnergy += barEnergy[b]
+
+  // STFT frames contribute spectral features to the bar containing their centre.
+  const half = TONE_WIN >> 1
+  if (n >= TONE_WIN) {
+    const frames = Math.floor((n - TONE_WIN) / TONE_HOP) + 1
+    const fp = new Float64Array(half + 1)
+    for (let f = 0; f < frames; f++) {
+      const s = f * TONE_HOP
+      const center = s + (TONE_WIN >> 1)
+      const b = Math.min(barCount - 1, Math.floor(center / barSamples))
+      powerSpectrum(ch, s, TONE_WIN, fp)
+      const bandP = barBandPower[b]
+      for (let k = 0; k <= half; k++) {
+        const p = fp[k]
+        if (p <= 0) continue
+        const fr = (k * sr) / TONE_WIN
+        barPower[b] += p
+        barCentNum[b] += fr * p
+        const bi = BAND_EDGES_HZ.findIndex((e) => fr < e)
+        bandP[bi < 0 ? BAND_EDGES_HZ.length : bi] += p
+      }
+      addFrameChroma(fp, sr, TONE_WIN, barChroma[b], () => {})
+    }
+  }
+
+  const bars: BarFeature[] = []
+  let lufsOffset = 0
+  if (kWeighted) {
+    const zAbs = 10 ** ((-70 + 0.691) / 10) // per-bar loudness uses the BS.1770 absolute floor
+    lufsOffset = zAbs
+  }
+  for (let b = 0; b < barCount; b++) {
+    const fromMs = b * barMs
+    const toMs = Math.min(durationMs, (b + 1) * barMs)
+    const cnt = barSamplesN[b]
+    const rmsDbfs = cnt > 0 && barEnergy[b] > 0 ? r3(10 * Math.log10(barEnergy[b] / cnt)) : null
+    let lufs: number | null = null
+    if (barKEnergy && cnt > 0) {
+      const meanP = barKEnergy[b] / cnt
+      if (meanP > 0 && meanP >= lufsOffset) lufs = r3(toL(meanP))
+    }
+    const centroidHz = barPower[b] > 0 ? r3(barCentNum[b] / barPower[b]) : null
+    const bandSums = barBandPower[b]
+    let bs = 0
+    for (let i = 0; i < bandSums.length; i++) bs += bandSums[i]
+    const bands: BandFraction[] = Array.from(bandSums, (s, i) => ({
+      loHz: i === 0 ? 0 : BAND_EDGES_HZ[i - 1],
+      hiHz: i === BAND_EDGES_HZ.length ? sr / 2 : BAND_EDGES_HZ[i],
+      fraction: bs > 0 ? r3(s / bs) : null,
+    }))
+    bars.push({
+      bar: b + 1,
+      fromMs: r3(fromMs),
+      toMs: r3(toMs),
+      rmsDbfs,
+      lufs,
+      centroidHz,
+      energyShare: totalEnergy > 0 ? r3(barEnergy[b] / totalEnergy) : 0,
+      bands,
+    })
+  }
+
+  // Novelty on bar features: weighted band shares + chroma + loudness.
+  const feats: number[][] = bars.map((bar, b) => {
+    const bands = bar.bands.map((x) => (x.fraction ?? 0) * 2)
+    const chv = normalizeChroma(barChroma[b]).map((v) => v * 0.5)
+    const loud = bar.rmsDbfs === null ? 0 : Math.max(0, Math.min(1, (bar.rmsDbfs + 60) / 60)) * 0.5
+    return [...bands, ...chv, loud]
+  })
+  const novelty = new Array(barCount).fill(0)
+  for (let i = 1; i < barCount; i++) {
+    let d = 0
+    for (let j = 0; j < feats[i].length; j++) { const x = feats[i][j] - feats[i - 1][j]; d += x * x }
+    novelty[i] = Math.sqrt(d)
+  }
+  const nz = novelty.slice(1)
+  const meanNz = nz.reduce((a, b) => a + b, 0) / Math.max(1, nz.length)
+  const varNz = nz.reduce((a, b) => a + (b - meanNz) ** 2, 0) / Math.max(1, nz.length)
+  const threshold = Math.max(0.25, meanNz + 1.5 * Math.sqrt(varNz))
+  const bounds: number[] = [] // 0-based bar starts
+  for (let i = 1; i < barCount; i++) {
+    if (novelty[i] < threshold) continue
+    if (bounds.length && i - bounds[bounds.length - 1] < barsPerSection) continue
+    // keep only strongest in a local peak if two adjacent bars jump
+    if (i + 1 < barCount && novelty[i + 1] > novelty[i]) continue
+    bounds.push(i)
+  }
+  // Merge boundaries closer than barsPerSection to the end (prefer earlier boundary).
+  const starts = [0, ...bounds]
+  const sections: FingerprintSection[] = []
+  for (let s = 0; s < starts.length; s++) {
+    const barFrom = starts[s]
+    const barTo = s + 1 < starts.length ? starts[s + 1] : barCount // exclusive
+    const fromMs = barFrom * barMs
+    const toMs = Math.min(durationMs, barTo * barMs)
+    const fromS = Math.max(0, Math.floor((fromMs * sr) / 1000))
+    const toS = Math.min(n, Math.ceil((toMs * sr) / 1000))
+    let acc = 0, cnt = 0, p = 0, cn = 0
+    const bandAcc = new Float64Array(BAND_EDGES_HZ.length + 1)
+    for (let b = barFrom; b < barTo; b++) {
+      acc += barEnergy[b]
+      cnt += barSamplesN[b]
+      p += barPower[b]
+      cn += barCentNum[b]
+      for (let j = 0; j < bandAcc.length; j++) bandAcc[j] += barBandPower[b][j]
+    }
+    let bs = 0
+    for (let i = 0; i < bandAcc.length; i++) bs += bandAcc[i]
+    sections.push({
+      fromMs: r3(fromMs),
+      toMs: r3(toMs),
+      rmsDbfs: cnt > 0 && acc > 0 ? r3(10 * Math.log10(acc / cnt)) : null,
+      centroidHz: p > 0 ? r3(cn / p) : null,
+      energyShare: totalEnergy > 0 ? r3(acc / totalEnergy) : 0,
+      lufs: sectionLufs(ch, fromS, toS, sr),
+      bands: Array.from(bandAcc, (v, i) => ({
+        loHz: i === 0 ? 0 : BAND_EDGES_HZ[i - 1],
+        hiHz: i === BAND_EDGES_HZ.length ? sr / 2 : BAND_EDGES_HZ[i],
+        fraction: bs > 0 ? r3(v / bs) : null,
+      })),
+      fromBar: barFrom + 1,
+      toBar: barTo,
+    })
+  }
+  return { bpm: r3(bpm), beatsPerBar, barMs: r3(barMs), bars, sections }
+}
+
+export type FingerprintSections = FingerprintSection[] & {
+  /** Per-bar features when a bar grid was available; also on the array for convenience. */
+  bars?: BarFeature[]
+  bpm?: number | null
+  beatsPerBar?: number
+  barMs?: number
+}
+
+export function fingerprint(channels: Float32Array[], options: FingerprintOptions = {}): FingerprintSections {
+  const grid = fingerprintBars(channels, options)
+  const out = grid.sections as FingerprintSections
+  if (grid.bars.length) {
+    out.bars = grid.bars
+    out.bpm = grid.bpm
+    out.beatsPerBar = grid.beatsPerBar
+    out.barMs = grid.barMs
+  }
+  return out
+}
+
+// ---- Diff / compare ------------------------------------------------------
 export interface DiffOptions extends Options {
   /** "integrated-loudness" scales b to a's integrated loudness (RMS fallback)
    *  before deltas; raw levels are still reported. PLAN §5: match. */
   match?: "none" | "integrated-loudness"
   /** Explicit alignment marker: shifts b by this many ms (positive = b starts later). */
   alignMs?: number
+  /** Optional tempo for the pumping metric (periodic gain modulation at the beat rate). */
+  bpm?: number
+  /** Envelope RMS window in ms (default 50). */
+  envelopeWindowMs?: number
+}
+
+export interface EnvelopeFrame {
+  fromMs: number
+  toMs: number
+  aDbfs: number | null
+  bDbfs: number | null
+  /** b - a in dB over the frame, null when either frame is silent. */
+  diffDb: number | null
+}
+
+export interface EnvelopeDiff {
+  windowMs: number
+  frames: EnvelopeFrame[]
+  /** Largest absolute per-frame dB difference where both sides are non-silent. */
+  maxAbsDiffDb: number | null
+  /** Pearson correlation of linear frame RMS between matched a and b. */
+  correlation: number | null
+}
+
+export interface PumpingMetric {
+  bpm: number
+  beatPeriodMs: number
+  /** Peak-to-trough depth in dB of the envelope at the beat-rate sinusoid; null if unavailable. */
+  depthDb: number | null
+  method: string
+  reason?: string
 }
 
 export interface Diff {
   durationMs: [number, number]
   raw: { lufs: [number | null, number | null]; truePeakDbtp: [number | null, number | null]; rmsDbfs: [number | null, number | null]; centroidHz: [number | null, number | null] }
   /** Deltas of the matched (aligned + gain-adjusted) b against a over their
-   *  shared overlapping span; raw values stay whole-signal. */
+   *  shared overlapping span; raw values stay whole-signal. With
+   *  match:"integrated-loudness", delta.lufs is ~0 by construction (like all
+   *  level deltas); use envelope/pumping to judge dynamics/sidechain. */
   delta: { lufs?: number; truePeakDbtp?: number; rmsDbfs?: number; centroidHz?: number; bandFractions?: number[] }
+  /** true: delta refers to the aligned/matched pair over the overlap, not raw whole files. */
+  matched: true
+  /** Time-resolved RMS envelope diff (default 50 ms frames) over the matched overlap. */
+  envelope: EnvelopeDiff
+  /** Beat-rate gain-modulation depth of matched b (only when options.bpm is given). */
+  pumping: PumpingMetric | null
   onsetCount: [number, number]
   /** What was applied to b before delta; gainDb null = match requested but not applied. */
   applied: { gainDb: number | null; alignMs: number }
   unknown: string[]
+}
+
+interface CoreMeasures {
+  lufs: Measure<number>
+  truePeakDbtp: Measure<number>
+  rmsDbfs: Measure<number>
+  centroidHz: Measure<number>
+  bandFracs: (number | null)[]
+  onsetCount: number
+}
+
+function coreMeasures(ch: Float32Array[], sr: number, withOnsets: boolean): CoreMeasures {
+  const n = len(ch)
+  let acc = 0, cnt = 0
+  for (const c of ch) for (let i = 0; i < n; i++) { const v = c[i]; acc += v * v; cnt++ }
+  let peak = 0
+  for (const c of ch) for (let i = 0; i < n; i++) { const v = Math.abs(c[i]); if (v > peak) peak = v }
+  const rmsDbfs: Measure<number> = cnt && acc > 0
+    ? { kind: "measured", value: r3(10 * Math.log10(acc / cnt)), unit: "dBFS", method: "whole-signal RMS" }
+    : unk("silence")
+  const spec = spectralMeasures(ch, sr)
+  const centroidHz: Measure<number> = spec.centroidHz !== null
+    ? { kind: "measured", value: spec.centroidHz, unit: "Hz", method: "hann-4096/1024 power centroid" }
+    : unk("silence")
+  let onsetCount = 0
+  if (withOnsets) onsetCount = timingOf(ch, sr).onsetCount
+  void peak
+  return {
+    lufs: lufsOf(ch, sr),
+    truePeakDbtp: truePeakOf(ch),
+    rmsDbfs,
+    centroidHz,
+    bandFracs: spec.bandFracs,
+    onsetCount,
+  }
+}
+
+function envelopeOf(a: Float32Array[], b: Float32Array[], sr: number, windowMs: number, gainFactor: number, span: number): EnvelopeDiff {
+  const winS = Math.max(1, Math.round((windowMs * sr) / 1000))
+  const frames: EnvelopeFrame[] = []
+  const aRms: number[] = [], bRms: number[] = []
+  const g2 = gainFactor * gainFactor
+  const n = span
+  for (let s = 0; s < n; s += winS) {
+    const e = Math.min(n, s + winS)
+    let sa = 0, sb = 0, cnt = 0
+    for (let ci = 0; ci < a.length; ci++) {
+      const ca = a[ci], cb = b[ci]
+      for (let i = s; i < e; i++) {
+        const va = ca[i], vb = cb[i]
+        sa += va * va; sb += vb * vb; cnt++
+      }
+    }
+    const ma = cnt ? sa / cnt : 0, mb = cnt ? (sb / cnt) * g2 : 0
+    const aDbfs = ma > 0 ? 10 * Math.log10(ma) : null
+    const bDbfs = mb > 0 ? 10 * Math.log10(mb) : null
+    frames.push({
+      fromMs: r3((s * 1000) / sr),
+      toMs: r3((e * 1000) / sr),
+      aDbfs: aDbfs === null ? null : r3(aDbfs),
+      bDbfs: bDbfs === null ? null : r3(bDbfs),
+      diffDb: aDbfs !== null && bDbfs !== null ? r3(bDbfs - aDbfs) : null,
+    })
+    if (ma > 0 && mb > 0) { aRms.push(Math.sqrt(ma)); bRms.push(Math.sqrt(mb)) }
+  }
+  let maxAbs = 0, any = false
+  for (const f of frames) if (f.diffDb !== null) { any = true; maxAbs = Math.max(maxAbs, Math.abs(f.diffDb)) }
+  let correlation: number | null = null
+  if (aRms.length >= 2) {
+    const mean = (xs: number[]): number => xs.reduce((x, y) => x + y, 0) / xs.length
+    const ma = mean(aRms), mb = mean(bRms)
+    let num = 0, va = 0, vb = 0
+    for (let i = 0; i < aRms.length; i++) {
+      const x = aRms[i] - ma, y = bRms[i] - mb
+      num += x * y; va += x * x; vb += y * y
+    }
+    if (va > 0 && vb > 0) correlation = r3(num / Math.sqrt(va * vb))
+    else if (va === 0 && vb === 0) correlation = 1
+  }
+  return { windowMs, frames, maxAbsDiffDb: any ? r3(maxAbs) : null, correlation }
+}
+
+function pumpingOf(frames: EnvelopeFrame[], bpm: number): PumpingMetric {
+  const beatPeriodMs = 60000 / bpm
+  const pts: { t: number; y: number }[] = []
+  let tSum = 0
+  for (const f of frames) {
+    if (f.bDbfs === null) continue
+    const t = ((f.fromMs + f.toMs) / 2) / 1000
+    pts.push({ t, y: f.bDbfs })
+  }
+  if (pts.length < 4) return { bpm, beatPeriodMs: r3(beatPeriodMs), depthDb: null, method: "envelope beat-rate sinusoid fit", reason: "insufficient_envelope" }
+  const w = (2 * Math.PI * bpm) / 60
+  const meanY = pts.reduce((a, p) => a + p.y, 0) / pts.length
+  let c = 0, s = 0
+  for (const p of pts) {
+    c += (p.y - meanY) * Math.cos(w * p.t)
+    s += (p.y - meanY) * Math.sin(w * p.t)
+  }
+  c = (2 * c) / pts.length
+  s = (2 * s) / pts.length
+  const amp = Math.hypot(c, s)
+  return { bpm, beatPeriodMs: r3(beatPeriodMs), depthDb: r3(2 * amp), method: "envelope beat-rate sinusoid fit (peak-to-trough dB)" }
 }
 
 export function diff(a: Float32Array[], b: Float32Array[], options: DiffOptions = {}): Diff {
@@ -462,94 +1139,162 @@ export function diff(a: Float32Array[], b: Float32Array[], options: DiffOptions 
   if (match !== "none" && match !== "integrated-loudness") throw new TypeError(`match must be "none" or "integrated-loudness", got ${String(options.match)}`)
   const alignMs = options.alignMs ?? 0
   if (!Number.isFinite(alignMs)) throw new TypeError(`alignMs must be a finite number, got ${String(options.alignMs)}`)
+  const bpm = options.bpm
+  if (bpm !== undefined && (typeof bpm !== "number" || !Number.isFinite(bpm) || bpm <= 0))
+    throw new TypeError(`bpm must be a finite number > 0, got ${String(bpm)}`)
+  const windowMs = options.envelopeWindowMs ?? 50
+  if (typeof windowMs !== "number" || !Number.isFinite(windowMs) || windowMs <= 0)
+    throw new TypeError(`envelopeWindowMs must be a finite number > 0, got ${String(options.envelopeWindowMs)}`)
   const A = prep(a), B0 = prep(b)
-  const ra = inspect(A, { sampleRate: sr })
-  const rbRaw = inspect(B0, { sampleRate: sr })
-  // Alignment: shift b by alignMs (integer samples), zero-filling the vacated edge.
-  let B = B0
+  const lenA = len(A), lenB = len(B0)
+  const durA = (lenA / sr) * 1000, durB = (lenB / sr) * 1000
+  const rawA = coreMeasures(A, sr, true)
+  const rawB = coreMeasures(B0, sr, true)
+
+  // Aligned b lives at sample i = B0[i - off]; overlap clamped to both arrays.
   const off = Math.round((alignMs * sr) / 1000)
-  if (off !== 0) {
-    const n = len(B)
-    B = B.map((c) => {
-      const out = new Float32Array(n)
-      for (let i = 0; i < n; i++) { const j = i - off; if (j >= 0 && j < c.length) out[i] = c[j] }
-      return out
-    })
-  }
-  // Deltas compare on the shared span only: a occupies [0, lenA), aligned b
-  // occupies [off, off + lenB); outside that overlap one side has no counterpart.
-  const lo = Math.max(0, off), hi = Math.min(len(A), off + len(B))
-  const AO = A.map((c) => c.subarray(lo, hi))
-  let BO = B.map((c) => c.subarray(lo, hi))
-  const oa = inspect(AO, { sampleRate: sr })
-  let rb = inspect(BO, { sampleRate: sr })
-  // Level matching: one global gain on b over the shared span (integrated
-  // loudness first, RMS fallback).
+  const lo = Math.max(0, off), hi = Math.min(lenA, off + lenB)
+  const span = Math.max(0, hi - lo)
+
+  let oa: CoreMeasures | null = null, ob: CoreMeasures | null = null
+  let AO: Float32Array[] | null = null, BO: Float32Array[] | null = null
   let gainDb: number | null = null
-  if (match === "integrated-loudness") {
-    const la = oa.levels.lufs.value, lb = rb.levels.lufs.value
-    const ua = oa.levels.rmsDbfs.value, ub = rb.levels.rmsDbfs.value
-    const dB = la !== undefined && lb !== undefined ? la - lb : ua !== undefined && ub !== undefined ? ua - ub : undefined
-    if (dB !== undefined) {
-      gainDb = r3(dB)
-      BO = BO.map((c) => Float32Array.from(c, (v) => v * 10 ** (dB / 20)))
-      rb = inspect(BO, { sampleRate: sr })
+  if (span > 0) {
+    AO = A.map((c) => c.subarray(lo, hi))
+    BO = B0.map((c) => c.subarray(lo - off, hi - off))
+    const aWhole = lo === 0 && hi === lenA && span === lenA
+    const bWhole = lo === off && hi === off + lenB && span === lenB
+    oa = aWhole ? rawA : coreMeasures(AO, sr, false)
+    ob = bWhole ? rawB : coreMeasures(BO, sr, false)
+    if (match === "integrated-loudness") {
+      const la = oa.lufs.value, lb = ob.lufs.value
+      const ua = oa.rmsDbfs.value, ub = ob.rmsDbfs.value
+      const dB = la !== undefined && lb !== undefined ? la - lb : ua !== undefined && ub !== undefined ? ua - ub : undefined
+      if (dB !== undefined) gainDb = r3(dB)
     }
   }
-  // Estimates compare in diff too; verify() stays the measured-only gate.
+  const gainFactor = gainDb !== null ? 10 ** (gainDb / 20) : 1
   const raw = (m: Measure<number>): number | null => m.value ?? null
-  const dl = (x: number | null, y: number | null): number | undefined => (x !== null && y !== null ? r3(y - x) : undefined)
+  const dl = (x: number | null, y: number | null, addDb = 0): number | undefined =>
+    x !== null && y !== null ? r3(y + addDb - x) : undefined
   const unknown: string[] = []
   const note = (name: string, ok: boolean): void => { if (!ok) unknown.push(name) }
   const has = (m: Measure<number>): boolean => m.value !== undefined
-  note("lufs", has(oa.levels.lufs) && has(rb.levels.lufs))
-  note("truePeakDbtp", has(oa.levels.truePeakDbtp) && has(rb.levels.truePeakDbtp))
-  note("rmsDbfs", has(oa.levels.rmsDbfs) && has(rb.levels.rmsDbfs))
-  note("centroidHz", has(oa.tone.centroidHz) && has(rb.tone.centroidHz))
-  const bandDelta = oa.tone.bandFractions.every(has) && rb.tone.bandFractions.every(has)
-    ? rb.tone.bandFractions.map((m, i) => r3((m.value ?? 0) - (oa.tone.bandFractions[i].value ?? 0)))
-    : undefined
-  if (!bandDelta) unknown.push("bandFractions")
+  let delta: Diff["delta"] = {}
+  let envelope: EnvelopeDiff = { windowMs, frames: [], maxAbsDiffDb: null, correlation: null }
+  let pumping: PumpingMetric | null = null
+  if (oa && ob && AO && BO) {
+    note("lufs", has(oa.lufs) && has(ob.lufs))
+    note("truePeakDbtp", has(oa.truePeakDbtp) && has(ob.truePeakDbtp))
+    note("rmsDbfs", has(oa.rmsDbfs) && has(ob.rmsDbfs))
+    note("centroidHz", has(oa.centroidHz) && has(ob.centroidHz))
+    const bandDelta = oa.bandFracs.every((x) => x !== null) && ob.bandFracs.every((x) => x !== null)
+      ? ob.bandFracs.map((m, i) => r3(((m ?? 0) + 0) - (oa!.bandFracs[i] ?? 0)))
+      : undefined
+    if (!bandDelta) unknown.push("bandFractions")
+    delta = {
+      lufs: dl(raw(oa.lufs), raw(ob.lufs), gainDb ?? 0),
+      truePeakDbtp: dl(raw(oa.truePeakDbtp), raw(ob.truePeakDbtp), gainDb ?? 0),
+      rmsDbfs: dl(raw(oa.rmsDbfs), raw(ob.rmsDbfs), gainDb ?? 0),
+      centroidHz: dl(raw(oa.centroidHz), raw(ob.centroidHz)),
+      bandFractions: bandDelta,
+    }
+    envelope = envelopeOf(AO, BO, sr, windowMs, gainFactor, span)
+    if (bpm !== undefined) pumping = pumpingOf(envelope.frames, bpm)
+  } else {
+    for (const k of ["lufs", "truePeakDbtp", "rmsDbfs", "centroidHz", "bandFractions"]) unknown.push(k)
+    if (bpm !== undefined) pumping = pumpingOf([], bpm)
+  }
   if (match === "integrated-loudness" && gainDb === null) unknown.push("match")
   return {
-    durationMs: [ra.durationMs, rbRaw.durationMs],
+    durationMs: [r3(durA), r3(durB)],
     raw: {
-      lufs: [raw(ra.levels.lufs), raw(rbRaw.levels.lufs)],
-      truePeakDbtp: [raw(ra.levels.truePeakDbtp), raw(rbRaw.levels.truePeakDbtp)],
-      rmsDbfs: [raw(ra.levels.rmsDbfs), raw(rbRaw.levels.rmsDbfs)],
-      centroidHz: [raw(ra.tone.centroidHz), raw(rbRaw.tone.centroidHz)],
+      lufs: [raw(rawA.lufs), raw(rawB.lufs)],
+      truePeakDbtp: [raw(rawA.truePeakDbtp), raw(rawB.truePeakDbtp)],
+      rmsDbfs: [raw(rawA.rmsDbfs), raw(rawB.rmsDbfs)],
+      centroidHz: [raw(rawA.centroidHz), raw(rawB.centroidHz)],
     },
-    delta: {
-      lufs: dl(raw(oa.levels.lufs), raw(rb.levels.lufs)),
-      truePeakDbtp: dl(raw(oa.levels.truePeakDbtp), raw(rb.levels.truePeakDbtp)),
-      rmsDbfs: dl(raw(oa.levels.rmsDbfs), raw(rb.levels.rmsDbfs)),
-      centroidHz: dl(raw(oa.tone.centroidHz), raw(rb.tone.centroidHz)),
-      bandFractions: bandDelta,
-    },
-    onsetCount: [ra.timing.onsetCount, rbRaw.timing.onsetCount],
+    delta,
+    matched: true,
+    envelope,
+    pumping,
+    onsetCount: [rawA.onsetCount, rawB.onsetCount],
     applied: { gainDb, alignMs },
     unknown,
   }
 }
 
-export interface Limits { maxLufs?: number; minLufs?: number; maxTruePeakDbtp?: number; minDurationMs?: number }
-export interface Verdict { check: string; status: "pass" | "fail" | "unknown"; value?: number; limit?: number }
+// ---- Verify --------------------------------------------------------------
+export interface Limits {
+  maxLufs?: number
+  minLufs?: number
+  maxTruePeakDbtp?: number
+  maxSamplePeakDbfs?: number
+  minDurationMs?: number
+  maxDurationMs?: number
+  maxTailMs?: number
+  /** Tolerance in LU applied to minLufs/maxLufs (default 0). */
+  lufsTolerance?: number
+}
+export interface Verdict { check: string; status: "pass" | "fail" | "unknown"; value?: number; limit?: number; unit?: string; reason?: string }
+
+const LIMIT_KEYS = ["minLufs", "maxLufs", "maxTruePeakDbtp", "maxSamplePeakDbfs", "minDurationMs", "maxDurationMs", "maxTailMs", "lufsTolerance"] as const
+const TAIL_THRESHOLD = 10 ** (-60 / 20) // -60 dBFS
 
 export function verify(channels: Float32Array[], limits: Limits, options: Options = {}): Verdict[] {
   const sr = sampleRateOf(options)
+  if (!limits || typeof limits !== "object" || Array.isArray(limits))
+    throw new TypeError(`limits must be an object with keys: ${LIMIT_KEYS.join(", ")}`)
+  for (const key of Object.keys(limits)) {
+    if (!(LIMIT_KEYS as readonly string[]).includes(key))
+      throw new TypeError(`Unknown limit key "${key}". Valid keys: ${LIMIT_KEYS.join(", ")}`)
+  }
   for (const [name, v] of Object.entries(limits)) {
-    if (v !== undefined && !Number.isFinite(v)) throw new TypeError(`limits.${name} must be a finite number, got ${String(v)}`)
+    if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v)))
+      throw new TypeError(`limits.${name} must be a finite number, got ${String(v)}`)
   }
-  const r = inspect(channels, { sampleRate: sr })
+  if (limits.lufsTolerance !== undefined && limits.lufsTolerance < 0)
+    throw new TypeError(`limits.lufsTolerance must be >= 0, got ${String(limits.lufsTolerance)}`)
+  const tol = limits.lufsTolerance ?? 0
+  const ch = prep(channels)
+  const r = inspect(ch, { sampleRate: sr })
+  const n = len(ch)
+  const durationMs = r3((n / sr) * 1000)
+
+  // Sample peak (dBFS) and trailing silence below -60 dBFS.
+  let peak = 0, lastAbove = -1
+  for (const c of ch) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.abs(c[i])
+      if (a > peak) peak = a
+      if (a > TAIL_THRESHOLD) lastAbove = i
+    }
+  }
+  const samplePeak: Measure<number> = peak > 0
+    ? { kind: "measured", value: r3(20 * Math.log10(peak)), unit: "dBFS", method: "max abs sample" }
+    : unk("silence")
+  const tailMs = r3((lastAbove < 0 ? n : n - (lastAbove + 1)) / sr * 1000)
+
   const out: Verdict[] = []
-  const check = (name: string, m: Measure<number>, limit: number | undefined, ok: (v: number) => boolean): void => {
-    if (limit === undefined) return
-    out.push({ check: name, status: m.kind === "measured" && m.value !== undefined ? (ok(m.value) ? "pass" : "fail") : "unknown", value: m.value, limit })
+  const add = (check: string, m: Measure<number>, limit: number, ok: (v: number) => boolean, unit?: string): void => {
+    const status: Verdict["status"] = m.value !== undefined ? (ok(m.value) ? "pass" : "fail") : "unknown"
+    out.push({
+      check, status, value: m.value, limit,
+      ...(unit ? { unit } : {}),
+      ...(m.value === undefined ? { reason: m.reason } : {}),
+    })
   }
-  check("lufs", r.levels.lufs, limits.maxLufs, (v) => v <= limits.maxLufs!)
-  check("lufs", r.levels.lufs, limits.minLufs, (v) => v >= limits.minLufs!)
-  check("truePeakDbtp", r.levels.truePeakDbtp, limits.maxTruePeakDbtp, (v) => v <= limits.maxTruePeakDbtp!)
-  check("durationMs", { kind: "measured", value: r.durationMs }, limits.minDurationMs, (v) => v >= limits.minDurationMs!)
+  if (limits.minLufs !== undefined) add("lufsMin", r.levels.lufs, limits.minLufs, (v) => v >= limits.minLufs! - tol, "LUFS")
+  if (limits.maxLufs !== undefined) add("lufsMax", r.levels.lufs, limits.maxLufs, (v) => v <= limits.maxLufs! + tol, "LUFS")
+  if (limits.maxTruePeakDbtp !== undefined) add("truePeakDbtp", r.levels.truePeakDbtp, limits.maxTruePeakDbtp, (v) => v <= limits.maxTruePeakDbtp!, "dBTP")
+  if (limits.maxSamplePeakDbfs !== undefined) add("samplePeakDbfs", samplePeak, limits.maxSamplePeakDbfs, (v) => v <= limits.maxSamplePeakDbfs!, "dBFS")
+  const duration: Measure<number> = { kind: "measured", value: durationMs, unit: "ms", method: "samples / sampleRate" }
+  if (limits.minDurationMs !== undefined) add("durationMin", duration, limits.minDurationMs, (v) => v >= limits.minDurationMs!, "ms")
+  if (limits.maxDurationMs !== undefined) add("durationMax", duration, limits.maxDurationMs, (v) => v <= limits.maxDurationMs!, "ms")
+  if (limits.maxTailMs !== undefined) {
+    const tail: Measure<number> = { kind: "measured", value: tailMs, unit: "ms", method: "trailing samples below -60 dBFS" }
+    add("tail", tail, limits.maxTailMs, (v) => v <= limits.maxTailMs!, "ms")
+  }
   return out
 }
 
@@ -557,13 +1302,16 @@ export function verify(channels: Float32Array[], limits: Limits, options: Option
 // fixes it there), so off-48 kHz LUFS is labelled an estimate; at 48 kHz the
 // gate follows BS.1770-4 (400 ms blocks, 75 % overlap, relative gate applied
 // to absolute-gate survivors only), but clips shorter than one full block
-// report unknown instead of a partial-block value; true peak is a 7-tap
-// hann-sinc approximation of the Annex 2 48-tap interpolator, so it is an
-// estimate and verify() never passes on it; onset peak-picking uses a fixed
-// median window and 50 ms refractory period, misses onsets inside the first
-// 1024 samples and can false-positive on window fill-up ramps; structure
-// boundaries are heuristic novelty peaks (no beat sync yet); diff aligns by a
-// single explicit offset (no beat or passage search), measures deltas only on
-// the shared overlapping span of the two signals, and level-matches by one
-// global gain (no per-passage matching); ragged channels truncate to the
-// shortest; no PCM-digest cache yet.
+// report unknown instead of a partial-block value. True peak uses a
+// 48-tap 4-phase Kaiser-windowed-sinc interpolator (BS.1770-5 Annex 2-style,
+// measured). Chroma maps spectral peaks above 60 Hz with triangular cent
+// weights and picks keys by Krumhansl-Kessler correlation plus a small
+// first-bass tonic prior; low notes below ~2 FFT bins of the 4096 window can
+// still merge. Onset peak-picking uses a fixed median window and 50 ms
+// refractory period, misses onsets inside the first 1024 samples and can
+// false-positive on window fill-up ramps; structure boundaries in inspect are
+// heuristic novelty peaks (fingerprintBars adds a beat-synced bar grid); diff
+// aligns by a single explicit offset (no beat or passage search), measures
+// deltas only on the shared overlapping span of the two signals, and
+// level-matches by one global gain (no per-passage matching); ragged channels
+// truncate to the shortest; no PCM-digest cache yet.
