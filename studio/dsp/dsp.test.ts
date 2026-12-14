@@ -139,7 +139,7 @@ describe("SLDSP language = PsychoScript DSP subset", () => {
       const dev = createDslDevice({ source: src }, SR)
       const L = new Float32Array(4 * SR)
       const R = new Float32Array(4 * SR)
-      dev.process(L, R, { events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: SR }] })
+      dev.process(L, R, { events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: 3 * SR }] })
       let peak = 0
       for (let i = 0; i < L.length; i++) peak = Math.max(peak, Math.abs(L[i]!), Math.abs(R[i]!))
       const dbPeak = db(peak)
