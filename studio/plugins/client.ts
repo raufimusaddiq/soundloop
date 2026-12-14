@@ -212,7 +212,7 @@ export class PluginWorker {
       Atomics.store(this.bridge.ctrl, C_REQ_LEN, bytes.length)
       Atomics.store(this.bridge.ctrl, C_STATUS, 1)
       Atomics.notify(this.bridge.ctrl, C_STATUS, 1)
-      Atomics.wait(this.bridge.ctrl, C_STATUS, 1, 150)
+      Atomics.wait(this.bridge.ctrl, C_STATUS, 1, 1000)
       Atomics.store(this.bridge.ctrl, C_STATUS, 0)
     } catch { /* ignore */ }
     try { void this.worker.terminate() } catch { /* ignore */ }

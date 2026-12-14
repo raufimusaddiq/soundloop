@@ -1,6 +1,9 @@
 // studio/mixer.ts — §7 mixer and §2 graph compilation. Pure data; no audio.
 // premaster and master are implicit nodes; master rack = chain owner "master".
 import type { Device, Params, Score, Track } from "./types.ts"
+import { compileDsl, describeDsl } from "./dsp/compiler.ts"
+import { validatePluginDevice } from "./plugins/score.ts"
+import type { PluginRuntimeOptions } from "./plugins/resolve.ts"
 
 // ---- stock rack (§7) -----------------------------------------------------
 
@@ -103,6 +106,52 @@ export function describe(id: string): DeviceDescriptor | undefined {
   return Object.hasOwn(STOCK, id) ? STOCK[id] : undefined
 }
 
+/** Param specs for a device definition (stock, dsl, or plugin when inventory is supplied). */
+export function dslParamSpecs(source: string): ParamSpec[] | undefined {
+  try {
+    return describeDsl(source).params.map((p): ParamSpec => ({
+      name: p.name, unit: p.unit ?? "", min: p.min, max: p.max, def: p.default, auto: true,
+    }))
+  } catch { return undefined }
+}
+
+export function deviceKind(d: Device, plugins?: PluginRuntimeOptions): "effect" | "instrument" | undefined {
+  if (d.type === "dsl") {
+    try { return describeDsl(d.source ?? "").kind } catch { return undefined }
+  }
+  if (d.type === "plugin") {
+    const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
+    if (entry?.kind === "instrument") return "instrument"
+    if (entry?.kind === "effect") return "effect"
+    return undefined
+  }
+  return describe(d.type)?.kind
+}
+
+export function deviceDescriptor(d: Device, plugins?: PluginRuntimeOptions): DeviceDescriptor | undefined {
+  const stock = describe(d.type)
+  if (stock) return stock
+  if (d.type === "dsl") {
+    let desc
+    try { desc = describeDsl(d.source ?? "") } catch { return undefined }
+    return {
+      id: d.type, kind: desc.kind, channels: 2, latencyMs: 0, tailMs: 0,
+      sidechain: desc.kind === "effect", meters: [],
+      params: dslParamSpecs(d.source ?? "") ?? [],
+    }
+  }
+  if (d.type === "plugin") {
+    const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
+    if (!entry) return undefined
+    return {
+      id: d.type, kind: entry.kind === "instrument" ? "instrument" : "effect",
+      channels: 2, latencyMs: ((entry.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000),
+      tailMs: 0, sidechain: false, meters: [], params: [],
+    }
+  }
+  return undefined
+}
+
 // Delay time as a note division: "1/8" eighth, "1/8." dotted, "1/8t" triplet.
 export function divisionMs(division: string, bpm: number): number {
   const m = /^(\d+)\/(\d+)(\.?)(t?)$/.exec(division.trim())
@@ -159,8 +208,13 @@ const num = (v: number | string | boolean | undefined, def: number): number =>
 
 // Reported processing latency per instance. Delay echoes and reverb tails are
 // musical, not latency; only limiter lookahead compensates.
-function latencyOf(d: Device): number {
-  return d.type === "stock.limiter" ? num(d.params.lookaheadMs, 4) : 0
+function latencyOf(d: Device, plugins?: PluginRuntimeOptions): number {
+  if (d.type === "stock.limiter") return num(d.params.lookaheadMs, 4)
+  if (d.type === "plugin") {
+    const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
+    return ((entry?.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000)
+  }
+  return 0
 }
 
 function tailOf(d: Device, bpm: number): number {
@@ -188,6 +242,7 @@ function tailOf(d: Device, bpm: number): number {
 
 export interface GraphDevice {
   id: string; type: string; params: Params
+  asset?: string; source?: string; plugin?: string; version?: string; state?: string
   latencyMs: number; tailMs: number
   key?: Device["key"]
   automation: NonNullable<Score["automation"]>
@@ -213,7 +268,7 @@ export interface CompiledGraph {
   order: string[]
 }
 
-export function compileGraph(score: Score): CompiledGraph {
+export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): CompiledGraph {
   const tracks = new Map(score.tracks.map((t): [string, Track] => [t.id, t]))
   const devices = new Map((score.devices ?? []).map((d): [string, Device] => [d.id, d]))
   const chains = new Map<string, NonNullable<Score["chains"]>[number]>()
@@ -254,7 +309,12 @@ export function compileGraph(score: Score): CompiledGraph {
       const d = devices.get(id)!
       return {
         id, type: d.type, params: d.params,
-        latencyMs: latencyOf(d), tailMs: tailOf(d, score.bpm),
+        ...(d.asset !== undefined ? { asset: d.asset } : {}),
+        ...(d.source !== undefined ? { source: d.source } : {}),
+        ...(d.plugin !== undefined ? { plugin: d.plugin } : {}),
+        ...(d.version !== undefined ? { version: d.version } : {}),
+        ...(d.state !== undefined ? { state: d.state } : {}),
+        latencyMs: latencyOf(d, plugins), tailMs: tailOf(d, score.bpm),
         key: d.key,
         automation: (score.automation ?? []).filter((l) => l.device === id),
       }
@@ -382,7 +442,7 @@ export function compileGraph(score: Score): CompiledGraph {
 
 // ---- validation ------------------------------------------------------------
 
-export function validateMix(score: Score): string[] {
+export function validateMix(score: Score, plugins?: PluginRuntimeOptions): string[] {
   const errors: string[] = []
   const dup = (ids: string[], what: string): void => {
     const seen = new Set<string>()
@@ -434,7 +494,7 @@ export function validateMix(score: Score): string[] {
     const seen = new Set<string>()
     for (const id of c.order) {
       const device = devices.get(id)
-      if (device && describe(device.type)?.kind === "instrument" && (seen.size || !score.tracks.some(t => t.id === c.owner)))
+      if (device && deviceKind(device, plugins) === "instrument" && (seen.size || !score.tracks.some(t => t.id === c.owner)))
         errors.push(`chain ${c.id}: an instrument must be the first insert on a track`)
       if (!devices.has(id)) errors.push(`chain ${c.id}: missing device ${id}`)
       if (seen.has(id)) errors.push(`chain ${c.id}: duplicate device ${id}`)
@@ -452,7 +512,39 @@ export function validateMix(score: Score): string[] {
   }
 
   const trackIds = new Set(score.tracks.map((t) => t.id))
+  const checkKey = (d: Device, allowKey: boolean): void => {
+    if (!d.key) return
+    if (!allowKey) errors.push(`device ${d.id}: unsupported sidechain`)
+    if (!trackIds.has(d.key.track)) errors.push(`device ${d.id}: key track missing ${d.key.track}`)
+    if (d.key.tap !== "postInsert" && d.key.tap !== "postFader")
+      errors.push(`device ${d.id}: bad key tap ${String(d.key.tap)}`)
+  }
   for (const d of score.devices ?? []) {
+    if (d.type === "dsl") {
+      if (typeof d.source !== "string" || !d.source.trim()) {
+        errors.push(`device ${d.id}: dsl source must be a non-empty string`)
+        continue
+      }
+      const compiled = compileDsl(d.source)
+      if (!compiled.ok) {
+        const e = compiled.error
+        errors.push(`device ${d.id}: dsl compile error at ${e.line}:${e.col}: ${e.message}${e.hint ? ` (hint: ${e.hint})` : ""}`)
+        continue
+      }
+      const desc = describeDsl(d.source)
+      for (const [name, value] of Object.entries(d.params ?? {})) {
+        const p = desc.params.find((x) => x.name === name)
+        if (!p) { errors.push(`device ${d.id}: unknown param ${name}`); continue }
+        if (typeof value !== "number" || !Number.isFinite(value) || value < p.min || value > p.max)
+          errors.push(`device ${d.id}: ${name} ${String(value)} out of ${p.min}..${p.max}`)
+      }
+      checkKey(d, desc.kind === "effect")
+      continue
+    }
+    if (d.type === "plugin") {
+      errors.push(...validatePluginDevice(d))
+      continue
+    }
     const spec = describe(d.type)
     if (!spec) {
       errors.push(`device ${d.id}: unknown type ${d.type}`)
@@ -467,10 +559,7 @@ export function validateMix(score: Score): string[] {
       const msg = paramError(p, value, score.bpm)
       if (msg) errors.push(`device ${d.id}: ${msg}`)
     }
-    if (d.key && !spec.sidechain) errors.push(`device ${d.id}: unsupported sidechain`)
-    if (d.key && !trackIds.has(d.key.track)) errors.push(`device ${d.id}: key track missing ${d.key.track}`)
-    if (d.key && d.key.tap !== "postInsert" && d.key.tap !== "postFader")
-      errors.push(`device ${d.id}: bad key tap ${String(d.key.tap)}`)
+    checkKey(d, spec.sidechain)
   }
   for (const l of score.automation ?? []) {
     const d = devices.get(l.device)
@@ -478,18 +567,39 @@ export function validateMix(score: Score): string[] {
       errors.push(`automation ${l.id}: device missing ${l.device}`)
       continue
     }
-    const p = describe(d.type)?.params.find((x) => x.name === l.parameter)
-    if (!p) {
-      errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.type}`)
-      continue
-    }
-    if (l.unit !== "normalized" && l.unit !== p.unit)
-      errors.push(`automation ${l.id}: unit ${l.unit} != ${p.unit}`)
-    if (l.parameter === "lookaheadMs") errors.push(`automation ${l.id}: cannot change processing latency`)
     const curve = l.curve as string
     if (!["step", "linear", "exp", "log", "scurve", "hold"].includes(curve))
       errors.push(`automation ${l.id}: bad curve`)
-    if (p.auto === "step" && curve !== "step") errors.push(`automation ${l.id}: requires step curve`)
+    let p: ParamSpec | undefined
+    let stepOnly = false
+    let lo = 0
+    let hi = 1
+    if (d.type === "dsl") {
+      const specs = dslParamSpecs(d.source ?? "")
+      if (specs === undefined) continue // compile error already reported
+      p = specs.find((x) => x.name === l.parameter)
+      if (!p) { errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.type}`); continue }
+      if (l.unit !== "normalized" && l.unit !== p.unit)
+        errors.push(`automation ${l.id}: unit ${l.unit} != ${p.unit}`)
+      if (l.unit !== "normalized") { lo = p.min; hi = p.max }
+    } else if (d.type === "plugin") {
+      if (typeof l.parameter !== "string" || !l.parameter.trim()) {
+        errors.push(`automation ${l.id}: unknown parameter ${String(l.parameter)} on plugin`)
+        continue
+      }
+      if (l.unit !== "normalized" && l.unit !== "native")
+        errors.push(`automation ${l.id}: unit must be "normalized" or "native", got ${JSON.stringify(l.unit)}`)
+      if (l.unit === "native") { lo = -Infinity; hi = Infinity }
+    } else {
+      p = describe(d.type)?.params.find((x) => x.name === l.parameter)
+      if (!p) { errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.type}`); continue }
+      if (l.unit !== "normalized" && l.unit !== p.unit)
+        errors.push(`automation ${l.id}: unit ${l.unit} != ${p.unit}`)
+      if (l.parameter === "lookaheadMs") errors.push(`automation ${l.id}: cannot change processing latency`)
+      stepOnly = p.auto === "step"
+      if (l.unit !== "normalized") { lo = p.min; hi = p.max }
+    }
+    if (stepOnly && curve !== "step") errors.push(`automation ${l.id}: requires step curve`)
     let last = -1
     for (const pt of l.points ?? []) {
       if (!Number.isFinite(pt.tick) || !Number.isFinite(pt.value))
@@ -497,8 +607,6 @@ export function validateMix(score: Score): string[] {
       else if (!Number.isInteger(pt.tick) || pt.tick <= last || pt.tick > 0x0fffffff)
         errors.push(`automation ${l.id}: points not ascending at tick ${pt.tick}`)
       last = pt.tick
-      const lo = l.unit === "normalized" ? 0 : p.min
-      const hi = l.unit === "normalized" ? 1 : p.max
       if (Number.isFinite(pt.value) && (pt.value < lo || pt.value > hi))
         errors.push(`automation ${l.id}: value ${pt.value} out of ${lo}..${hi}`)
     }

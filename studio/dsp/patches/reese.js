@@ -2,6 +2,7 @@
 // Character: wide, growling, grainy low end with a slow beat/drift; dark and aggressive.
 // Suits: drum & bass, jungle, dubstep, dark techno, sci-fi soundtracks.
 const params = {
+  outputGain: { default: 0.676, min: 0, max: 4, unit: "x" },
   detune: { default: 0.014, min: 0,    max: 0.06, unit: "ratio" },
   cutoff: { default: 360,   min: 40,   max: 4000, unit: "Hz" },
   drive:  { default: 1.4,   min: 0,    max: 4,    unit: "x" },
@@ -22,5 +23,5 @@ function voice(v, p, s, d) {
   const a = 1 - Math.exp(-2 * Math.PI * p.cutoff / v.sr)
   s.lp1 = s.lp1 + a * (mix - s.lp1)
   s.lp2 = s.lp2 + a * (s.lp1 - s.lp2)
-  return Math.tanh(s.lp2 * p.drive) * adsr(v, 0.004, 0.2, 0.85, 0.18) * v.vel
+  return Math.tanh(s.lp2 * p.drive) * adsr(v, 0.004, 0.2, 0.85, 0.18) * v.vel * p.outputGain
 }

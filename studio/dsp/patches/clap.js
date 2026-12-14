@@ -2,6 +2,7 @@
 // Character: three quick noisy slaps followed by a diffuse hand-clap tail; bright, snappy, slightly trashy.
 // Suits: house, techno, breakbeat, garage, lo-fi.
 const params = {
+  outputGain: { default: 1.95, min: 0, max: 4, unit: "x" },
   cutoff: { default: 1300, min: 300, max: 5000, unit: "Hz" },
   decay:  { default: 0.16, min: 0.03, max: 0.8, unit: "s" },
   spread: { default: 0.011, min: 0.004, max: 0.03, unit: "s" },
@@ -21,5 +22,5 @@ function voice(v, p, s, d) {
   s.lp = s.lp + f * s.bp
   const hp = input - s.lp - q * s.bp
   s.bp = s.bp + f * hp
-  return (s.bp + input * 0.15) * adsr(v, 0.0005, 0.02, 0.9, 0.12) * v.vel * 0.8
+  return (s.bp + input * 0.15) * adsr(v, 0.0005, 0.02, 0.9, 0.12) * v.vel * 0.8 * p.outputGain
 }

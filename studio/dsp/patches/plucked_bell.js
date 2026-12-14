@@ -2,6 +2,7 @@
 // Character: glassy, crystalline, clangorous metallic chime with a bright strike and long ringing overtones.
 // Suits: ambient, trance leads, fantasy/cinematic cues, trap bells, house organ stabs.
 const params = {
+  outputGain: { default: 0.692, min: 0, max: 4, unit: "x" },
   decay:  { default: 1.4,  min: 0.15, max: 6,  unit: "s" },
   bright: { default: 1.0,  min: 0.1,  max: 2.5, unit: "x" },
   inharm: { default: 0.12, min: 0,    max: 0.5, unit: "ratio" },
@@ -26,5 +27,5 @@ function voice(v, p, s, d) {
     + Math.sin(2 * Math.PI * s.p3) * d3 * 0.22 * p.bright
     + Math.sin(2 * Math.PI * s.p4) * d4 * 0.14 * p.bright
   const strike = noise() * Math.exp(-v.age * 180) * p.strike * 0.4
-  return (x + strike) * adsr(v, 0.0015, 0.05, 0.9, 0.5) * v.vel * 0.45
+  return (x + strike) * adsr(v, 0.0015, 0.05, 0.9, 0.5) * v.vel * 0.45 * p.outputGain
 }

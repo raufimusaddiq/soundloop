@@ -8,9 +8,9 @@ const KEYS = {
   score: ["version", "bpm", "patterns", "tracks", "devices", "chains", "sends", "returns", "automation", "assets", "packages"],
   pattern: ["id", "length", "notes"],
   note: ["id", "at", "duration", "pitch", "velocity"],
-  track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo"],
+  track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
-  device: ["id", "type", "asset", "params", "key"],
+  device: ["id", "type", "asset", "source", "plugin", "version", "state", "params", "key"],
   "device.key": ["track", "tap"],
   chain: ["id", "owner", "order"],
   send: ["id", "from", "to", "tap", "gainDb"],
@@ -113,9 +113,13 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
       if (key === "chains" && !Array.isArray(entity.order)) throw Error("Expected insert order")
       if (key === "automation" && !Array.isArray(entity.points)) throw Error("Expected automation points")
       if (key === "devices") {
-        asRecord(entity.params, "params")
+        if (entity.params === undefined) {
+          if (entity.type !== "dsl" && entity.type !== "plugin") throw Error("Expected params object")
+        } else asRecord(entity.params, "params")
         if (typeof entity.type !== "string") throw Error("Expected device type")
         if (entity.asset !== undefined && typeof entity.asset !== "string") throw Error("Expected asset ID")
+        for (const k of ["source", "plugin", "version", "state"] as const)
+          if (entity[k] !== undefined && typeof entity[k] !== "string") throw Error(`Expected device ${k} string`)
       }
       if (key === "packages" && (typeof entity.version !== "string" || typeof entity.hash !== "string"
         || !/^sha256-[0-9a-f]{64}$/.test(entity.hash))) throw Error("Invalid package lock")

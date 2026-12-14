@@ -39,6 +39,9 @@ test("describe includes music helper signatures and the schema/verify inputs", a
     expect(d.music.map((x: { name: string }) => x.name)).toEqual(["chord", "note", "scale", "bar", "swing", "humanize"])
     expect(d.tools.schema).toBeDefined()
     expect(Object.keys(d.tools.verify.inputSchema.properties.limits.properties)).toContain("maxTailMs")
+    for (const op of ["dsl", "patches", "patch", "generate", "plugins.scan", "plugins.list", "plugins.describe",
+      "plugins.state", "freeze", "thaw", "preset.save", "preset.list", "preset.apply"])
+      expect(d.tools[op]).toBeDefined()
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

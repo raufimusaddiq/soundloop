@@ -3,8 +3,10 @@
 // with device state kept across blocks. The render always starts at frame 0 so
 // taps and sub-range outputs carry history; the output window is
 // [fromFrame, untilFrame). No files, no playback: returns a planar Float32 pair.
-import { createDevice, type Device, type DeviceContext, type DeviceEvent } from "./devices.ts"
-import { compileGraph, describe, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
+import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent } from "./devices.ts"
+import { compileGraph, describe, deviceDescriptor, deviceKind, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
+import { requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+import type { PluginDevice } from "./plugins/client.ts"
 import { expandScore, tickToFrame, type ExpandedNote } from "./score.ts"
 import type { Score, Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
@@ -28,6 +30,14 @@ export interface BounceOptions {
   signal?: AbortSignal
   cache?: StemCache
   samples?: Map<string, [Float32Array, Float32Array]> // sampler PCM by track id, then device id
+  plugins?: PluginRuntimeOptions // inventory/host/objects for plugin devices (from host)
+}
+
+function checkPlugins(score: Score, plugins?: PluginRuntimeOptions): void {
+  for (const d of score.devices ?? []) {
+    if (d.type !== "plugin") continue
+    requirePluginEntry(d.id, d.plugin ?? "", plugins?.inventory)
+  }
 }
 
 // ---- pure plan (unit-tested without rendering) ----------------------------
@@ -87,9 +97,11 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   if (!Number.isInteger(sampleRate) || sampleRate < 1 || sampleRate > 384000)
     throw new RangeError(`sampleRate must be an integer in 1..384000, got ${String(sampleRate)}`)
   const expanded = expandScore(score) // validates notation
-  const errors = validateMix(score)
+  const pluginOpts = options.plugins ? { ...options.plugins, sampleRate } : undefined
+  const errors = validateMix(score, pluginOpts)
   if (errors.length) throw new Error(errors.join("; "))
-  const graph = compileGraph(score)
+  checkPlugins(score, pluginOpts)
+  const graph = compileGraph(score, pluginOpts)
   const tap = options.tap ?? "master"
   if (!graph.nodes.some((n) => n.id === tap)) throw new Error(`tap: missing node ${tap}`)
   const nodeById = new Map(graph.nodes.map((n): [string, GraphNode] => [n.id, n]))
@@ -102,7 +114,7 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
     const node = nodeById.get(et.id)!
     for (const n of et.notes) scoreEnd = Math.max(scoreEnd, tickToFrame(n.at + n.duration, score.bpm, sampleRate))
     const track = trackById.get(et.id)!
-    const chainInst = chainInstrument(track, score)
+    const chainInst = chainInstrument(track, score, pluginOpts)
     const instrument = chainInst ?? (et.notes.length ? defaultInstrument(et.id) : null)
     if (chainInst === null && instrument !== null) implicitTail.set(et.id, instrument === "stock.drum" ? 240 : 300)
     tracks.push({ id: et.id, name: track.name, instrument, noteCount: et.notes.length, silent: node.silent, live: node.live })
@@ -178,12 +190,12 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   }
 }
 
-function chainInstrument(track: Track, score: Score): string | null {
+function chainInstrument(track: Track, score: Score, plugins?: PluginRuntimeOptions): string | null {
   const chain = score.chains?.find((c) => c.owner === track.id)
   if (chain === undefined) return null
   for (const id of chain.order) {
     const d = score.devices?.find((x) => x.id === id)
-    if (d !== undefined && describe(d.type)?.kind === "instrument") return d.type
+    if (d !== undefined && deviceKind(d, plugins) === "instrument") return d.type
   }
   return null
 }
@@ -291,10 +303,15 @@ function evalLane(ls: LaneState, frame: number): number | undefined {
 
 function mapLaneValue(ls: LaneState, value: number): number {
   const { lane, spec } = ls
-  if (lane.unit !== "normalized") return value
-  if (spec.unit.includes("|") && spec.min === 0 && spec.max === 0)
-    return Math.round(value * (spec.unit.split("|").length - 1)) // enum → choice index
-  return spec.min + value * (spec.max - spec.min)
+  const enumParam = spec.unit.includes("|") && spec.min === 0 && spec.max === 0
+  if (lane.unit !== "normalized") {
+    if (spec.auto === "step" && spec.unit !== "bool" && !enumParam) return Math.round(value)
+    return value
+  }
+  if (enumParam) return Math.round(value * (spec.unit.split("|").length - 1)) // enum → choice index
+  let v = spec.min + value * (spec.max - spec.min)
+  if (spec.auto === "step" && spec.unit !== "bool") v = Math.round(v)
+  return v
 }
 
 /** Notes starting in this block, emitted once; devices keep the voices alive. */
@@ -323,12 +340,17 @@ function resolveSample(
   return undefined
 }
 
+function disposeDevice(dev: Device | undefined): void {
+  try { dev?.dispose?.() } catch { /* best-effort cleanup */ }
+}
+
 function buildStates(
   graph: CompiledGraph,
   score: Score,
   sr: number,
   bpm: number,
   samples?: Map<string, [Float32Array, Float32Array]>,
+  plugins?: PluginRuntimeOptions,
 ): Map<string, NodeState> {
   const notesByTrack = new Map(expandScore(score).map((et): [string, ExpandedNote[]] => [et.id, et.notes]))
   const sideByNode = new Map<string, GraphEdge[]>()
@@ -340,6 +362,7 @@ function buildStates(
     }
 
   const states = new Map<string, NodeState>()
+  try {
   for (const node of graph.nodes) {
     // A node's own clips must arrive at the same time as latent inputs from
     // upstream sends/returns; delay them by the upstream path latency instead
@@ -350,7 +373,7 @@ function buildStates(
       return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
     })
     const hasNotes = notes.length > 0
-    const chainInst = node.inserts.find((gd) => describe(gd.type)?.kind === "instrument")
+    const chainInst = node.inserts.find((gd) => deviceKind(gd, plugins) === "instrument")
     // A soloed-out track still feeds its sidechain key: its local notes render
     // into a detector-only buffer instead of the audible one. Without a key
     // consumer the notes are dropped entirely.
@@ -360,39 +383,60 @@ function buildStates(
     const pipeline: PipelineEntry[] = []
     // Note tracks without a chain instrument get the default instrument as source.
     if (runsSource && chainInst === undefined) {
-      pipeline.push({ dev: createDevice(defaultInstrument(node.id), {}, sr), isSource: true, detOnly: detSrc, lanes: [] })
+      pipeline.push({ dev: createScoreDevice({ id: node.id, type: defaultInstrument(node.id), params: {} }, sr, plugins), isSource: true, detOnly: detSrc, lanes: [] })
     }
     const sideEdges = sideByNode.get(node.id) ?? []
     const gdIds: string[] = []
     for (const gd of node.inserts) {
       gdIds.push(gd.id)
-      const spec = describe(gd.type)
-      if (spec === undefined) throw new Error(`unknown device type: ${gd.type}`)
-      const lanes: LaneState[] = gd.automation.map((lane): LaneState => {
-        const p = spec.params.find((x) => x.name === lane.parameter)
-        if (p === undefined) throw new Error(`automation ${lane.id}: unknown parameter ${lane.parameter} on ${gd.type}`)
-        return { lane, spec: p, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
-      })
-      let sidechain: SidechainState | undefined
-      if (gd.key !== undefined) {
-        const e = sideEdges.find((x) => x.device === gd.id)
-        const delayFrames = e !== undefined ? msToFrames(e.alignmentMs, sr) : 0
-        sidechain = {
-          keyNode: gd.key.track,
-          tap: gd.key.tap,
-          active: e?.active ?? false,
-          delay: e !== undefined && delayFrames > 0 ? new StereoDelay(delayFrames) : null,
+      const dev = createScoreDevice(gd, sr, plugins)
+      try {
+        const kind = deviceKind(gd, plugins)
+        let specs: ParamSpec[]
+        if (gd.type === "plugin") {
+          const pdev = dev as PluginDevice
+          specs = pdev.describeParams().map((p): ParamSpec => ({
+            name: p.id, unit: "", min: p.min, max: p.max, def: p.default,
+            auto: p.automatable ? (p.stepped ? "step" : true) : false,
+          }))
+        } else {
+          const spec = deviceDescriptor({ ...gd }, plugins)
+          if (spec === undefined) throw new Error(`unknown device type: ${gd.type}`)
+          specs = spec.params
         }
+        const lanes: LaneState[] = gd.automation.map((lane): LaneState => {
+          const p = specs.find((x) => x.name === lane.parameter)
+          if (p === undefined) throw new Error(`automation ${lane.id}: unknown parameter ${lane.parameter} on ${gd.type}`)
+          return { lane, spec: p, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
+        })
+        let sidechain: SidechainState | undefined
+        if (gd.key !== undefined) {
+          const e = sideEdges.find((x) => x.device === gd.id)
+          const delayFrames = e !== undefined ? msToFrames(e.alignmentMs, sr) : 0
+          sidechain = {
+            keyNode: gd.key.track,
+            tap: gd.key.tap,
+            active: e?.active ?? false,
+            delay: e !== undefined && delayFrames > 0 ? new StereoDelay(delayFrames) : null,
+          }
+        }
+        const isSrc = hasNotes && gd === chainInst && runsSource
+        let detectorEffect: Device | undefined
+        if (detSrc && kind === "effect") {
+          detectorEffect = createScoreDevice(gd, sr, plugins)
+        }
+        pipeline.push({
+          dev,
+          isSource: isSrc,
+          detOnly: isSrc && node.silent,
+          detectorEffect,
+          lanes,
+          sidechain,
+        })
+      } catch (e) {
+        disposeDevice(dev)
+        throw e
       }
-      const isSrc = hasNotes && gd === chainInst && runsSource
-      pipeline.push({
-        dev: createDevice(gd.type, gd.params, sr),
-        isSource: isSrc,
-        detOnly: isSrc && node.silent,
-        detectorEffect: detSrc && spec.kind === "effect" ? createDevice(gd.type, gd.params, sr) : undefined,
-        lanes,
-        sidechain,
-      })
     }
 
     const inEdges = graph.edges.filter((e) => e.to === node.id && e.via !== "sidechain")
@@ -423,6 +467,13 @@ function buildStates(
       faderR: fader * pr,
     })
   }
+  } catch (e) {
+    for (const st of states.values()) for (const pe of st.pipeline) {
+      disposeDevice(pe.dev)
+      disposeDevice(pe.detectorEffect)
+    }
+    throw e
+  }
   return states
 }
 
@@ -431,8 +482,9 @@ export async function bounce(score: Score, options: BounceOptions = {}): Promise
   const plan = bouncePlan(score, options)
   const sr = plan.sampleRate
   const bpm = score.bpm
-  const graph = compileGraph(score)
-  const states = buildStates(graph, score, sr, bpm, options.samples)
+  const pluginOpts = options.plugins ? { ...options.plugins, sampleRate: sr } : undefined
+  const graph = compileGraph(score, pluginOpts)
+  const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts)
   const outL = new Float32Array(plan.frames)
   const outR = new Float32Array(plan.frames)
   const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
@@ -452,6 +504,7 @@ export async function bounce(score: Score, options: BounceOptions = {}): Promise
       budget -= end * 8
     }
   }
+  try {
   for (let blockStart = 0, bi = 0; blockStart < end; blockStart += BLOCK_FRAMES, bi++) {
     options.signal?.throwIfAborted()
     if (bi > 0 && bi % YIELD_BLOCKS === 0) await yieldToHost()
@@ -574,4 +627,10 @@ export async function bounce(score: Score, options: BounceOptions = {}): Promise
   }
   for (const [id, pair] of pending) cache!.put(keys.get(id)!, pair)
   return [outL, outR]
+  } finally {
+    for (const st of states.values()) for (const pe of st.pipeline) {
+      disposeDevice(pe.dev)
+      disposeDevice(pe.detectorEffect)
+    }
+  }
 }

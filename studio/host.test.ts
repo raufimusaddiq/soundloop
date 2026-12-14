@@ -60,7 +60,7 @@ test("schema op exposes score and script JSON Schema with unknown fields disallo
   expect(schema.description).toContain("Unknown fields are rejected")
   expect(schema.score.properties).toHaveProperty("chains")
   expect(schema.score.properties.chains.items.properties.owner.description).toContain("master")
-  expect(schema.score.properties.automation.items.properties.curve.enum).toEqual(["linear", "step"])
+  expect(schema.score.properties.automation.items.properties.curve.enum).toEqual(["linear", "step", "exp", "log", "scurve", "hold"])
   expect(schema.score.properties.patterns.items.properties.notes.items.properties.pitch.maximum).toBe(127)
   expect(schema.score.additionalProperties).toBe(false)
   expect(schema.script.properties.replace.items.anyOf.map((x: any) => x.properties.kind.const))
