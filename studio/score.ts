@@ -5,7 +5,7 @@ const MAX_TICK = 0x0fffffff
 const MAX_NOTES = 100_000
 
 const KEYS = {
-  score: ["version", "bpm", "patterns", "tracks", "devices", "chains", "sends", "returns", "automation", "assets", "packages"],
+  score: ["version", "bpm", "patterns", "tracks", "devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"],
   pattern: ["id", "length", "notes"],
   note: ["id", "at", "duration", "pitch", "velocity"],
   track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo"],
@@ -14,8 +14,10 @@ const KEYS = {
   "device.key": ["track", "tap"],
   chain: ["id", "owner", "order"],
   send: ["id", "from", "to", "tap", "gainDb"],
-  return: ["id", "output", "gainDb"],
-  automation: ["id", "device", "parameter", "unit", "curve", "points"],
+  return: ["id", "output", "gainDb", "pan"],
+  bus: ["id", "name", "output", "gainDb", "pan"],
+  automation: ["id", "device", "parameter", "target", "unit", "curve", "points"],
+  "automation.target": ["kind", "id", "parameter"],
   point: ["tick", "value"],
   asset: ["id", "hash", "meta"],
   package: ["id", "version", "hash"],
@@ -81,9 +83,11 @@ export function checkKnownKeys(score: unknown): void {
   for (const c of objects(s.chains)) checkKeys(c, KEYS.chain, label("chain", c))
   for (const r of objects(s.sends)) checkKeys(r, KEYS.send, label("send", r))
   for (const r of objects(s.returns)) checkKeys(r, KEYS.return, label("return", r))
+  for (const b of objects(s.buses)) checkKeys(b, KEYS.bus, label("bus", b))
   for (const a of objects(s.automation)) {
     const where = label("automation", a)
     checkKeys(a, KEYS.automation, where)
+    if (a.target !== undefined) checkKeys(a.target, KEYS["automation.target"], `target in ${where}`)
     for (const pt of objects(a.points)) checkKeys(pt, KEYS.point, `point in ${where}`)
   }
   for (const a of objects(s.assets)) checkKeys(a, KEYS.asset, label("asset", a))
@@ -105,7 +109,7 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
   const patterns = indexed(s.patterns, "pattern")
   const tracks = indexed(s.tracks, "track")
   integer(tracks.size, 1, 16, "track count")
-  for (const key of ["devices","chains","sends","returns","automation","assets","packages"]) {
+  for (const key of ["devices","chains","sends","returns","buses","automation","assets","packages"]) {
     if (s[key] === undefined) continue
     const rows = indexed(s[key], key)
     integer(rows.size, 0, 1024, `${key} count`)

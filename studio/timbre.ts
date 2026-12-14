@@ -32,6 +32,9 @@ export interface TimbreFingerprint {
   brightness: number
   /** Peak-to-trough dB of active RMS envelope (tremolo / pumping / transient). */
   modulationDepth: number
+  /** Pitch-translation-invariant spectral envelope shape: magnitudes of the
+   *  low cepstral DFT coefficients of the log-frequency band energy. */
+  spectralEnvelope: number[]
 }
 
 export interface PaletteTrack { id: string; fingerprint: TimbreFingerprint }
@@ -155,6 +158,7 @@ export function timbreFingerprint(channels: Float32Array[], sampleRate: number, 
     fundamentalHz: 0,
     centroidHz: 0, rolloffHz: 0, flatness: 0, attackMs: 0, decayMs: 0,
     harmonicity: 0, brightness: 0, modulationDepth: 0,
+    spectralEnvelope: new Array(12).fill(0),
   }
   if (n === 0) return empty
 
@@ -209,6 +213,59 @@ export function timbreFingerprint(channels: Float32Array[], sampleRate: number, 
   }
   const mean = sums.map((v) => v / active.length)
   const std = sums2.map((v, k) => Math.sqrt(Math.max(0, v / active.length - mean[k] * mean[k])))
+
+  // Pitch-shift-invariant spectral envelope shape: log-frequency band energy
+  // resampled onto a geometric grid, smoothed, mean-removed, then the DFT
+  // magnitudes of its cepstral coefficients. A pitch shift is a translation in
+  // log frequency, which leaves those magnitudes nearly unchanged.
+  const spectralEnvelope = (() => {
+    const halfBins = win >> 1
+    const avg = new Float64Array(halfBins + 1)
+    for (const f of active) for (let k = 0; k <= halfBins; k++) avg[k] += f.power[k]
+    const bands = 48
+    const fHi = Math.min(16000, sr / 2)
+    const fLo = Math.min(40, fHi * 0.5)
+    const logLo = Math.log2(Math.max(1, fLo)), logHi = Math.log2(Math.max(fLo * 1.01, fHi))
+    const bandE = new Float64Array(bands)
+    for (let k = 1; k <= halfBins; k++) {
+      const fr = (k * sr) / win
+      if (fr < fLo || fr > fHi) continue
+      const pos = ((Math.log2(fr) - logLo) / (logHi - logLo)) * (bands - 1)
+      const i0 = Math.floor(pos), i1 = Math.min(bands - 1, i0 + 1), frac = pos - i0
+      bandE[i0] += avg[k] * (1 - frac)
+      bandE[i1] += avg[k] * frac
+    }
+    let maxE = 0
+    for (const e of bandE) if (e > maxE) maxE = e
+    if (maxE <= 0) return new Array(12).fill(0)
+    const sm = new Float64Array(bands)
+    for (let i = 0; i < bands; i++) {
+      let sum = 0, count = 0
+      for (let d = -2; d <= 2; d++) {
+        const j = i + d
+        if (j < 0 || j >= bands) continue
+        sum += bandE[j]; count++
+      }
+      sm[i] = sum / count
+    }
+    const logE = new Float64Array(bands)
+    for (let i = 0; i < bands; i++) logE[i] = Math.log(Math.max(sm[i], maxE * 1e-5))
+    let meanE = 0
+    for (const x of logE) meanE += x
+    meanE /= bands
+    for (let i = 0; i < bands; i++) logE[i] -= meanE
+    const out: number[] = []
+    for (let k = 1; k <= 12; k++) {
+      let re = 0, im = 0
+      for (let i = 0; i < bands; i++) {
+        const ang = (2 * Math.PI * k * i) / bands
+        re += logE[i] * Math.cos(ang)
+        im += logE[i] * Math.sin(ang)
+      }
+      out.push(r3(Math.hypot(re, im) / bands))
+    }
+    return out
+  })()
 
   // Average spectral descriptors over active frames.
   const half = win >> 1
@@ -287,43 +344,50 @@ export function timbreFingerprint(channels: Float32Array[], sampleRate: number, 
     harmonicity: r3(harmonicity),
     brightness: r3(brightness),
     modulationDepth: r3(modulationDepth),
+    spectralEnvelope,
   }
 }
 
 const clamp01 = (x: number): number => Math.max(0, Math.min(1, x))
 
-/** Normalized timbre distance 0..1 (0 = identical fingerprints). Level and
- *  mild pitch shifts stay close; spectral/tonal/transient changes separate. */
+/** Normalized timbre distance 0..1 (0 = identical fingerprints). Features are
+ *  standardized to comparable scales, then weighted: spectral envelope shape,
+ *  harmonicity, noisiness (spectral flatness), modulation, attack and decay.
+ *  Level and pitch shifts stay close; instrument/timbre changes separate. */
 export function timbreDistance(a: TimbreFingerprint, b: TimbreFingerprint): number {
-  const diffs: { d: number; w: number }[] = []
-  let mfccMean = 0, mfccStd = 0
-  for (let k = 1; k < 13; k++) {
-    const dm = (a.mfcc.mean[k] ?? 0) - (b.mfcc.mean[k] ?? 0)
-    const ds = (a.mfcc.std[k] ?? 0) - (b.mfcc.std[k] ?? 0)
-    mfccMean += dm * dm; mfccStd += ds * ds
+  // Envelope shape: weighted RMS over the 12 cepstral magnitudes (lower
+  // coefficients carry broad shape and are weighted more).
+  const ea = a.spectralEnvelope ?? [], eb = b.spectralEnvelope ?? []
+  let envNum = 0, envDen = 0
+  const count = Math.max(ea.length, eb.length, 12)
+  for (let k = 0; k < count; k++) {
+    const w = 1 / (1 + 0.15 * k)
+    const d = (ea[k] ?? 0) - (eb[k] ?? 0)
+    envNum += w * d * d
+    envDen += w
   }
-  diffs.push({ d: clamp01(Math.sqrt(mfccMean / 12) / 6), w: 0.35 })
-  diffs.push({ d: clamp01(Math.sqrt(mfccStd / 12) / 6), w: 0.08 })
-  const fa = a.fundamentalHz > 0 ? a.fundamentalHz : 1
-  const fb = b.fundamentalHz > 0 ? b.fundamentalHz : 1
-  const cRatioA = (a.centroidHz + 1) / fa, cRatioB = (b.centroidHz + 1) / fb
-  const rRatioA = (a.rolloffHz + 1) / fa, rRatioB = (b.rolloffHz + 1) / fb
-  diffs.push({ d: clamp01(Math.abs(Math.log2(cRatioA / cRatioB)) / 3), w: 0.10 })
-  diffs.push({ d: clamp01(Math.abs(Math.log2(rRatioA / rRatioB)) / 3), w: 0.06 })
-  diffs.push({ d: clamp01(Math.abs(a.flatness - b.flatness)), w: 0.13 })
-  diffs.push({ d: clamp01(Math.abs(a.harmonicity - b.harmonicity)), w: 0.13 })
-  diffs.push({ d: clamp01(Math.abs(a.brightness - b.brightness)), w: 0.06 })
-  diffs.push({ d: clamp01(Math.abs(Math.log((a.attackMs + 10) / (b.attackMs + 10))) / 3), w: 0.03 })
-  diffs.push({ d: clamp01(Math.abs(Math.log((a.decayMs + 10) / (b.decayMs + 10))) / 4), w: 0.03 })
-  diffs.push({ d: clamp01(Math.abs(a.modulationDepth - b.modulationDepth) / 30), w: 0.03 })
+  const envelope = envDen > 0 ? Math.sqrt(envNum / envDen) : 0
+  const attack = Math.abs(Math.log((a.attackMs + 10) / (b.attackMs + 10))) / 2
+  const decay = Math.abs(Math.log((a.decayMs + 10) / (b.decayMs + 10))) / 2
+  const harmonicity = Math.abs(a.harmonicity - b.harmonicity)
+  const noisiness = Math.abs(a.flatness - b.flatness) * 2
+  const modulation = Math.abs(a.modulationDepth - b.modulationDepth) / 30
+  const diffs: { d: number; w: number }[] = [
+    { d: envelope, w: 0.293 },
+    { d: harmonicity, w: 0.508 },
+    { d: noisiness, w: 0.095 },
+    { d: modulation, w: 0.446 },
+    { d: attack, w: 0.02 },
+    { d: decay, w: 0.033 },
+  ]
   let wsum = 0, acc = 0
   for (const { d, w } of diffs) { acc += w * d * d; wsum += w }
-  return r3(clamp01(Math.sqrt(acc / wsum)))
+  return r3(clamp01(2 * Math.sqrt(acc / wsum)))
 }
 
 /** Compare every pair of tracks; closest pairs first; flag pairs below threshold. */
 export function paletteReport(tracks: PaletteTrack[], options: PaletteOptions = {}): PaletteReport {
-  const threshold = options.threshold ?? 0.25
+  const threshold = options.threshold ?? 0.21
   if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold < 0)
     throw new TypeError(`threshold must be a finite number >= 0, got ${String(options.threshold)}`)
   const pairs: PalettePair[] = []

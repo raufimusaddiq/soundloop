@@ -25,6 +25,27 @@ export interface Device {
   params: Params
   key?: { track: string; tap: "postInsert" | "postFader" }
 }
+export interface Bus {
+  id: string
+  name?: string
+  output: string
+  gainDb?: number
+  pan?: number
+}
+export interface AutomationTarget {
+  kind: "track" | "bus" | "return" | "send"
+  id: string
+  parameter: "gainDb" | "pan"
+}
+export interface AutomationLane {
+  id: string
+  device?: string
+  parameter?: string
+  target?: AutomationTarget
+  unit: string
+  curve: "linear" | "step" | "exp" | "log" | "scurve" | "hold"
+  points: { tick: number; value: number }[]
+}
 export interface Score {
   version: 1
   bpm: number
@@ -32,9 +53,10 @@ export interface Score {
   patterns: Pattern[]
   devices?: Device[]
   chains?: { id: string; owner: string; order: string[] }[]
-  returns?: { id: string; output: string; gainDb?: number }[]
+  returns?: { id: string; output: string; gainDb?: number; pan?: number }[]
+  buses?: Bus[]
   sends?: { id: string; from: string; to: string; tap: "postFader" | "postInsert"; gainDb: number }[]
-  automation?: { id: string; device: string; parameter: string; unit: string; curve: "linear" | "step"; points: {tick: number; value: number}[] }[]
+  automation?: AutomationLane[]
   assets?: { id: string; hash: string; meta?: Record<string, unknown> }[]
   packages?: { id: string; version: string; hash: string }[]
 }
