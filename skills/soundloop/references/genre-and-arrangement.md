@@ -29,6 +29,25 @@ return a section map with evidence and honest unknowns.
    boundaries via `edit` or `script` against one base revision (call `schema`
    for entity fields; unknown fields are rejected).
 
+## Palette-first section planning
+
+Before arranging, pick the genre's palette in `studio/palettes/<genre>.js` (see
+`studio/palettes/README.md`) and read its `feel`, `identity` and `avoid` lists. Use the
+palette's role variants as hypotheses for the section map, then apply the contrast recipe
+and humanization amounts in `references/taste-and-sound-identity.md`:
+
+- A 12-bar seed: A (sparse/verse, 4 bars) → B (full/hook, 4 bars, fill at bar 8) → C
+  (breakdown or build, 4 bars, fill/transition at bar 12).
+- Map each 4-bar block to concrete parts, energy 1–5 and one changed element per boundary
+  (added/removed part, pattern variation, filter/automation move, voicing/key change).
+- Reserve transitions on the last bar before a boundary: snare/hat roll, `noise_riser`,
+  `reverse_swell`, delay/reverb throw, or filter sweep (`exp`/`scurve` automation).
+- Keep section plans honest: if the pattern/device/automation data is identical between
+  two blocks, they are the same section — change something audible.
+
+Reference implementations: `studio/examples/<genre>.js` (stock-only, validates now) and
+`studio/examples/<genre>.dsl.js` (same arrangement with one embedded DSL patch device).
+
 ## Stopping conditions
 
 - Section map covers every requested section with cues and uncertainties →
