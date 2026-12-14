@@ -1,6 +1,6 @@
 // Portable project store (PLAN §3): content-addressed objects, immutable
 // revisions, atomic manifest under a single-writer lock, request idempotence.
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { validateMix } from "./mixer.ts"
 import { validateScore } from "./score.ts"
@@ -343,25 +343,30 @@ export class Project {
   }
 
   // Never steal a live writer's lock just because the commit is slow.
+  // Token is written to a temp file then hard-linked into place so `.lock`
+  // never exists empty; an empty/unparseable lock older than 5 s is stale.
   private lock(): () => void {
     const file = join(this.dir, ".lock")
-    const held = statSync(file, { throwIfNoEntry: false })
-    if (held && Date.now() - held.mtimeMs > 5_000) {
-      const owner = readFileSync(file, "utf8")
-      const pid = Number(owner.split("-")[0])
-      if (Number.isSafeInteger(pid) && pid > 0) {
-        try { process.kill(pid, 0) } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ESRCH" && readFileSync(file, "utf8") === owner)
-            unlinkSync(file)
+    const token = `${process.pid}-${Date.now()}-${++lockSeq}`
+    const tmp = join(this.dir, `.lock.${token}.tmp`)
+    let fd: number
+    try { fd = openSync(tmp, "wx") } catch (error) { throw lockError(this.dir, error) }
+    try {
+      try { writeSync(fd, token) } catch (error) { throw lockError(this.dir, error) } finally { closeSync(fd) }
+      let reclaimed = false
+      for (;;) {
+        try {
+          linkSync(tmp, file)
+          break
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code !== "EEXIST") throw lockError(this.dir, error)
+          if (!reclaimed && this.reclaimStale(file)) { reclaimed = true; continue }
+          throw new ProjectError("LOCKED", `project ${this.dir} is locked`)
         }
       }
-    }
-    const token = `${process.pid}-${Date.now()}-${++lockSeq}`
-    try {
-      const fd = openSync(file, "wx")
-      try { writeSync(fd, token) } finally { closeSync(fd) }
-    } catch {
-      throw new ProjectError("LOCKED", `project ${this.dir} is locked`)
+    } finally {
+      try { unlinkSync(tmp) } catch { /* temp already gone */ }
     }
     let released = false
     return () => {
@@ -375,4 +380,28 @@ export class Project {
       }
     }
   }
+
+  private reclaimStale(file: string): boolean {
+    const held = statSync(file, { throwIfNoEntry: false })
+    if (!held || Date.now() - held.mtimeMs <= 5_000) return false
+    let owner: string
+    try { owner = readFileSync(file, "utf8") } catch { return false }
+    const pid = Number(owner.split("-")[0])
+    if (Number.isSafeInteger(pid) && pid > 0) {
+      try { process.kill(pid, 0); return false } catch (error) { // live writer blocks
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false
+      }
+    }
+    try {
+      if (readFileSync(file, "utf8") !== owner) return false // replaced meanwhile
+      unlinkSync(file)
+      return true
+    } catch { return false }
+  }
+}
+
+export function lockError(dir: string, error: unknown): ProjectError {
+  const err = error as NodeJS.ErrnoException
+  const code = err?.code === "ENOSPC" || err?.code === "EDQUOT" ? "DISK_FULL" : "IO"
+  return new ProjectError(code, `project ${dir}: ${err?.message ?? String(error)}`)
 }

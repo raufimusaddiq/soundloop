@@ -28,22 +28,25 @@ function wav(frames: number, channels = 1, sampleRate = 48000, bits = 16): Uint8
   return b
 }
 
-function flac(frames: number, channels = 2, sampleRate = 44100, bits = 16): Uint8Array {
+function flac(frames: number, channels = 2, sampleRate = 44100, bits = 16, last = true): Uint8Array {
   const b = new Uint8Array(42)
   b.set([0x66, 0x4c, 0x61, 0x43], 0) // fLaC
+  b[4] = last ? 0x80 : 0 // last-metadata flag | STREAMINFO type 0
   b[5] = 0
   b[6] = 0
   b[7] = 34 // STREAMINFO, 34 bytes
+  b[8] = 0x10 // min block size 4096
   b[10] = 0x10 // max block size 4096
+  // STREAMINFO data byte 10 = file byte 18: sampleRate(20) channels-1(3) bps-1(5) totalSamples(36)
   const sr = sampleRate, ch = channels - 1, bps = bits - 1
-  b[12] = sr >> 12
-  b[13] = (sr >> 4) & 0xff
-  b[14] = ((sr & 0xf) << 4) | ((ch & 7) << 1) | (bps >> 4)
-  b[15] = ((bps & 0xf) << 4) | ((frames / 2 ** 32) & 0xf)
-  b[16] = (frames >>> 24) & 0xff
-  b[17] = (frames >>> 16) & 0xff
-  b[18] = (frames >>> 8) & 0xff
-  b[19] = frames & 0xff
+  b[18] = sr >> 12
+  b[19] = (sr >> 4) & 0xff
+  b[20] = ((sr & 0xf) << 4) | ((ch & 7) << 1) | (bps >> 4)
+  b[21] = ((bps & 0xf) << 4) | (Math.floor(frames / 2 ** 32) & 0xf)
+  b[22] = Math.floor(frames / 2 ** 24) & 0xff
+  b[23] = Math.floor(frames / 2 ** 16) & 0xff
+  b[24] = Math.floor(frames / 2 ** 8) & 0xff
+  b[25] = frames & 0xff
   return b
 }
 
@@ -71,6 +74,32 @@ test("imports hand-written FLAC header", () => {
   expect(rec.channels).toBe(2)
   expect(rec.sampleRate).toBe(44100)
   expect(rec.bitDepth).toBe(16)
+})
+
+test("parses a correctly encoded STREAMINFO with the last-block flag set", () => {
+  const bytes = flac(44100, 2, 44100, 16, true)
+  expect(bytes[4]).toBe(0x80)
+  const rec = new Samples().import(bytes)
+  expect(rec.format).toBe("flac")
+  expect(rec.frames).toBe(44100)
+  expect(rec.channels).toBe(2)
+  expect(rec.sampleRate).toBe(44100)
+  expect(rec.bitDepth).toBe(16)
+})
+
+test("rejects malformed WAV metadata and chunks past the buffer", () => {
+  const s = new Samples()
+  const mutate = (edit: (dv: DataView) => void) => {
+    const b = wav(100)
+    edit(new DataView(b.buffer))
+    return s.import(b)
+  }
+  expect(() => mutate((dv) => dv.setUint16(22, 0, true))).toThrow(/channel/)
+  expect(() => mutate((dv) => dv.setUint32(24, 0, true))).toThrow(/sample rate/)
+  expect(() => mutate((dv) => dv.setUint16(34, 0, true))).toThrow(/bit depth/)
+  expect(() => mutate((dv) => dv.setUint16(32, 4, true))).toThrow(/blockAlign/)
+  expect(() => mutate((dv) => dv.setUint32(16, 9999, true))).toThrow(/Truncated/)
+  expect(() => mutate((dv) => dv.setUint32(40, 9999, true))).toThrow(/Truncated/)
 })
 
 test("rejects non-audio and truncated media", () => {

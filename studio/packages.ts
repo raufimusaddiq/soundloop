@@ -132,7 +132,8 @@ export class Packages {
   /** Resolve a registry entry to a pinned, platform-compatible, checked version. */
   #resolve(id: string, version?: string): PackageVersion {
     if (!ID.test(id)) throw Error(`unsafe package ID: ${JSON.stringify(id)}`)
-    const pool = (this.#registry[id] ?? []).filter(v => v.platform === "any" || v.platform === this.#platform)
+    const entry = Object.hasOwn(this.#registry, id) ? this.#registry[id]! : []
+    const pool = entry.filter(v => v.platform === "any" || v.platform === this.#platform)
     if (!pool.length) throw Error(`no ${this.#platform} build for ${id}`)
     const v = version === undefined ? pool[pool.length - 1] : pool.find(x => x.version === version)
     if (!v) throw Error(`unknown version ${JSON.stringify(version)} for ${id}`)

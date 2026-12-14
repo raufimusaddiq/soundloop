@@ -37,6 +37,60 @@ test("reject invalid references, pitches and expansion before allocating events"
   }
 })
 
+test("rejects same-pitch overlaps across clips with both pattern and note IDs", () => {
+  const score = fixture()
+  score.patterns = [
+    { id: "p", length: 3840, notes: [{ id: "a", at: 0, duration: 3840, pitch: 60, velocity: 100 }] },
+    { id: "q", length: 3840, notes: [{ id: "b", at: 0, duration: 600, pitch: 60, velocity: 100 }] },
+  ]
+  score.tracks[0].clips = [
+    { pattern: "p", at: 0, repeats: 1, transpose: 0 },
+    { pattern: "q", at: 1920, repeats: 1, transpose: 0 },
+  ]
+  expect(() => validateScore(score)).toThrow(
+    'Overlapping pitch 60 on track "bass" at tick 1920: pattern "p" note "a" and pattern "q" note "b"',
+  )
+})
+
+test("note bounds errors name the pattern and note", () => {
+  const score = fixture()
+  score.patterns[0].length = 3840
+  const note = score.patterns[0].notes[0]
+  note.id = "a"
+  note.at = 3744
+  note.duration = 136
+  expect(() => validateScore(score)).toThrow('pattern "p" note "a": ends at 3880, past pattern length 3840')
+  note.at = 3840
+  note.duration = 10
+  expect(() => validateScore(score)).toThrow('pattern "p" note "a": starts at 3840, past pattern length 3840')
+})
+
+test("repeats errors name the track and clip", () => {
+  const score = fixture()
+  score.tracks[0].id = "lead"
+  score.tracks[0].clips = [
+    { pattern: "p", at: 0, repeats: 1, transpose: 0 },
+    { pattern: "p", at: 100000, repeats: 1, transpose: 0 },
+    { pattern: "p", at: 200000, repeats: 0, transpose: 0 },
+  ]
+  expect(() => validateScore(score)).toThrow('track "lead" clip 2: repeats must be an integer >= 1')
+})
+
+test("rejects unknown score and entity fields and lists allowed keys", () => {
+  expect(() => validateScore({ ...fixture(), master: {} })).toThrow(/unknown field "master" in score; allowed: .*version/)
+  expect(() => validateScore({ ...fixture(), buses: {} })).toThrow(/unknown field "buses" in score/)
+  expect(() => validateScore({ ...fixture(), masterRack: {} })).toThrow(/unknown field "masterRack" in score/)
+  const withSends = fixture()
+  ;(withSends.tracks[0] as unknown as Record<string, unknown>).sends = []
+  expect(() => validateScore(withSends)).toThrow(
+    /unknown field "sends" in track "bass"; allowed: id, name, clips, output, gainDb, pan, mute, solo/,
+  )
+  const withNote = fixture()
+  ;(withNote.patterns[0].notes[0] as unknown as Record<string, unknown>).pitchClass = 3
+  expect(() => validateScore(withNote)).toThrow(/unknown field "pitchClass" in pattern "p" note "answer"/)
+  expect(() => validateScore(fixture())).not.toThrow()
+})
+
 test("MIDI uses multi-byte deltas and releases a pitch before retriggering it", () => {
   const bytes = encodeMidi(fixture())
   expect(bytes.subarray(-22).toString("hex")).toBe(

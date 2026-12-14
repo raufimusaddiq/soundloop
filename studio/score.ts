@@ -4,6 +4,23 @@ export const PPQ = 960
 const MAX_TICK = 0x0fffffff
 const MAX_NOTES = 100_000
 
+const KEYS = {
+  score: ["version", "bpm", "patterns", "tracks", "devices", "chains", "sends", "returns", "automation", "assets", "packages"],
+  pattern: ["id", "length", "notes"],
+  note: ["id", "at", "duration", "pitch", "velocity"],
+  track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo"],
+  clip: ["pattern", "at", "repeats", "transpose"],
+  device: ["id", "type", "asset", "params", "key"],
+  "device.key": ["track", "tap"],
+  chain: ["id", "owner", "order"],
+  send: ["id", "from", "to", "tap", "gainDb"],
+  return: ["id", "output", "gainDb"],
+  automation: ["id", "device", "parameter", "unit", "curve", "points"],
+  point: ["tick", "value"],
+  asset: ["id", "hash", "meta"],
+  package: ["id", "version", "hash"],
+} as const
+
 function integer(value: unknown, min: number, max: number, label: string): void {
   if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max)
     throw Error(`${label} must be an integer in ${min}..${max}`)
@@ -28,6 +45,51 @@ function indexed(items: unknown, label: string): Map<string, Record<string, unkn
   return index
 }
 
+const objects = (value: unknown): Record<string, unknown>[] =>
+  Array.isArray(value)
+    ? value.filter((x): x is Record<string, unknown> =>
+        typeof x === "object" && x !== null && !Array.isArray(x))
+    : []
+const label = (kind: string, row: Record<string, unknown>): string =>
+  typeof row.id === "string" && row.id ? `${kind} ${JSON.stringify(row.id)}` : kind
+
+function checkKeys(value: unknown, allowed: readonly string[], where: string): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return
+  for (const key of Object.keys(value))
+    if (!allowed.includes(key))
+      throw Error(`unknown field ${JSON.stringify(key)} in ${where}; allowed: ${allowed.join(", ")}`)
+}
+
+export function checkKnownKeys(score: unknown): void {
+  const s = asRecord(score, "score")
+  checkKeys(s, KEYS.score, "score")
+  for (const p of objects(s.patterns)) {
+    const where = label("pattern", p)
+    checkKeys(p, KEYS.pattern, where)
+    for (const n of objects(p.notes)) checkKeys(n, KEYS.note, `${where} ${label("note", n)}`)
+  }
+  for (const t of objects(s.tracks)) {
+    const where = label("track", t)
+    checkKeys(t, KEYS.track, where)
+    objects(t.clips).forEach((c, i) => checkKeys(c, KEYS.clip, `${where} clip ${i}`))
+  }
+  for (const d of objects(s.devices)) {
+    const where = label("device", d)
+    checkKeys(d, KEYS.device, where)
+    checkKeys(d.key, KEYS["device.key"], `key of ${where}`)
+  }
+  for (const c of objects(s.chains)) checkKeys(c, KEYS.chain, label("chain", c))
+  for (const r of objects(s.sends)) checkKeys(r, KEYS.send, label("send", r))
+  for (const r of objects(s.returns)) checkKeys(r, KEYS.return, label("return", r))
+  for (const a of objects(s.automation)) {
+    const where = label("automation", a)
+    checkKeys(a, KEYS.automation, where)
+    for (const pt of objects(a.points)) checkKeys(pt, KEYS.point, `point in ${where}`)
+  }
+  for (const a of objects(s.assets)) checkKeys(a, KEYS.asset, label("asset", a))
+  for (const p of objects(s.packages)) checkKeys(p, KEYS.package, label("package", p))
+}
+
 export function tickToFrame(tick: number, bpm: number, sampleRate: number): number {
   integer(tick, 0, MAX_TICK, "tick")
   integer(bpm, 30, 300, "bpm")
@@ -37,6 +99,7 @@ export function tickToFrame(tick: number, bpm: number, sampleRate: number): numb
 
 function inspect(score: unknown): Map<string, Record<string, unknown>> {
   const s = asRecord(score, "score")
+  checkKnownKeys(s)
   if (s.version !== 1) throw Error("Expected score version 1")
   integer(s.bpm, 30, 300, "bpm")
   const patterns = indexed(s.patterns, "pattern")
@@ -59,14 +122,22 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
     }
   }
   for (const p of patterns.values()) {
-    integer(p.length, 1, MAX_TICK, "pattern length")
+    const where = label("pattern", p)
+    integer(p.length, 1, MAX_TICK, `${where} length`)
     indexed(p.notes, "note")
     const pattern = p as unknown as Pattern
     for (const n of pattern.notes) {
-      integer(n.at, 0, pattern.length - 1, "note start")
-      integer(n.duration, 1, pattern.length - n.at, "duration")
-      integer(n.pitch, 0, 127, "pitch")
-      integer(n.velocity, 1, 127, "velocity")
+      const at = `${where} ${label("note", n as unknown as Record<string, unknown>)}`
+      if (typeof n.at !== "number" || !Number.isInteger(n.at) || n.at < 0)
+        throw Error(`${at}: note start must be an integer >= 0`)
+      if (n.at >= pattern.length)
+        throw Error(`${at}: starts at ${n.at}, past pattern length ${pattern.length}`)
+      if (typeof n.duration !== "number" || !Number.isInteger(n.duration) || n.duration < 1)
+        throw Error(`${at}: duration must be an integer >= 1`)
+      if (n.at + n.duration > pattern.length)
+        throw Error(`${at}: ends at ${n.at + n.duration}, past pattern length ${pattern.length}`)
+      integer(n.pitch, 0, 127, `${at}: pitch`)
+      integer(n.velocity, 1, 127, `${at}: velocity`)
     }
   }
   let count = 0
@@ -75,20 +146,45 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
     if (typeof track.name !== "string" || !track.name.trim() || track.name.length > 256)
       throw Error(`Invalid name for ${track.id}`)
     if (!Array.isArray(track.clips)) throw Error(`Expected clips for ${track.id}`)
-    for (const clip of track.clips) {
+    const expanded: { at: number; end: number; pitch: number; pattern: string; note: string }[] = []
+    for (let i = 0; i < track.clips.length; i++) {
+      const clip = track.clips[i]!
+      const where = `track ${JSON.stringify(track.id)} clip ${i}`
       const row = typeof clip.pattern === "string" ? patterns.get(clip.pattern) : undefined
       if (!row) throw Error(`Missing pattern: ${clip.pattern}`)
       const pattern = row as unknown as Pattern
-      integer(clip.at, 0, MAX_TICK, "clip start")
+      integer(clip.at, 0, MAX_TICK, `${where}: clip start`)
       const at = clip.at as number
       const repeats = clip.repeats as number
       const transpose = clip.transpose as number
-      integer(repeats, 1, Math.floor((MAX_TICK - at) / pattern.length), "repeats")
-      integer(transpose, -127, 127, "transpose")
+      if (typeof repeats !== "number" || !Number.isInteger(repeats) || repeats < 1)
+        throw Error(`${where}: repeats must be an integer >= 1`)
+      const maxRepeats = Math.floor((MAX_TICK - at) / pattern.length)
+      if (repeats > maxRepeats)
+        throw Error(`${where}: ends at ${at + repeats * pattern.length}, past max tick ${MAX_TICK}`)
+      integer(transpose, -127, 127, `${where}: transpose`)
       count += repeats * pattern.notes.length
       if (count > MAX_NOTES) throw Error("Expanded note limit exceeded")
       for (const n of pattern.notes)
-        integer(n.pitch + transpose, 0, 127, "transposed pitch")
+        integer(n.pitch + transpose, 0, 127, `${where}: transposed pitch`)
+      for (let r = 0; r < repeats; r++) {
+        const start = at + r * pattern.length
+        for (const n of pattern.notes)
+          expanded.push({
+            at: start + n.at, end: start + n.at + n.duration, pitch: n.pitch + transpose,
+            pattern: pattern.id, note: n.id,
+          })
+      }
+    }
+    expanded.sort((a, b) => a.at - b.at)
+    const ends = new Map<number, { end: number; pattern: string; note: string }>()
+    for (const n of expanded) {
+      const prev = ends.get(n.pitch)
+      if (prev && n.at < prev.end)
+        throw Error(`Overlapping pitch ${n.pitch} on track ${JSON.stringify(track.id)} at tick ${n.at}: ` +
+          `pattern ${JSON.stringify(prev.pattern)} note ${JSON.stringify(prev.note)} and ` +
+          `pattern ${JSON.stringify(n.pattern)} note ${JSON.stringify(n.note)}`)
+      ends.set(n.pitch, { end: n.end, pattern: n.pattern, note: n.note })
     }
   }
   return patterns

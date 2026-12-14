@@ -221,6 +221,14 @@ describe("Packages", () => {
     expect(await readdir(join(cache, ".staging"))).toEqual([]) // every stage and temp link was consumed
   })
 
+  test("registry prototype keys are not packages", async () => {
+    const p = new Packages({ cacheDir: await freshCache(), registry: synthRegistry(), platform: "linux" })
+    await expect(p.install("constructor", "1")).rejects.toThrow("no linux build for constructor")
+    expect(await p.ensure([{ id: "constructor", version: "1" }])).toEqual({
+      ok: false, missing: [{ id: "constructor", version: "1" }],
+    })
+  })
+
   test("activation refuses to delete an existing directory", async () => {
     const cache = await freshCache()
     const dir = join(cache, "house-synth", "1.0.0")
