@@ -2,6 +2,7 @@
 // Character: warm, slightly glassy Rhodes-style keys with a short bright "tine" bark on hard hits.
 // Suits: lo-fi hip-hop, neo-soul, jazz chords, ambient keys, bedroom pop.
 const params = {
+  outputGain: { default: 1.109, min: 0, max: 4, unit: "x" },
   index:  { default: 3.2,  min: 0,    max: 12, unit: "x" },
   decay:  { default: 1.8,  min: 0.1,  max: 8,  unit: "s" },
   tine:   { default: 0.35, min: 0,    max: 1 },
@@ -20,5 +21,5 @@ function voice(v, p, s, d) {
   const tine = saw(s.tine, dt * 14.0) * decayEnv * decayEnv * decayEnv * p.tine
   const wet = (mod + tine) * 1.3
   const soft = (wet / (1 + Math.abs(wet))) * 1.25
-  return soft * env * v.vel * 0.75
+  return soft * env * v.vel * 0.75 * p.outputGain
 }

@@ -2,6 +2,7 @@
 // Character: huge, lush, slowly shimmering wall of saws, soft attack and long release; airy and emotional.
 // Suits: trance, synthwave, cinematic pads, progressive house, ambient.
 const params = {
+  outputGain: { default: 1.135, min: 0, max: 4, unit: "x" },
   detune:  { default: 0.016, min: 0,   max: 0.05, unit: "ratio" },
   cutoff:  { default: 2200,  min: 100, max: 9000, unit: "Hz" },
   attack:  { default: 0.25,  min: 0,   max: 2,    unit: "s" },
@@ -25,5 +26,5 @@ function voice(v, p, s, d) {
   const x = saw(s.a, d0) + saw(s.b, d1) + saw(s.c, d2) + saw(s.d, d3) + saw(s.e, d4)
   const a = 1 - Math.exp(-2 * Math.PI * p.cutoff / v.sr)
   s.lp1 = s.lp1 + a * (x * 0.24 - s.lp1)
-  return s.lp1 * adsr(v, p.attack, 0.6, 0.8, p.release) * v.vel * 0.55
+  return s.lp1 * adsr(v, p.attack, 0.6, 0.8, p.release) * v.vel * 0.55 * p.outputGain
 }

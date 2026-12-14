@@ -2,6 +2,7 @@
 // Character: tight, bright, ringing metal cluster with a short decay; "tss"/"chk" with a robotic shimmer.
 // Suits: techno, electro, trap hi-hat rolls, DnB, industrial.
 const params = {
+  outputGain: { default: 1.445, min: 0, max: 4, unit: "x" },
   decay:    { default: 0.055, min: 0.01, max: 0.4, unit: "s" },
   cutoff:   { default: 7200,  min: 1500, max: 14000, unit: "Hz" },
   metal:    { default: 0.65,  min: 0,    max: 1 },
@@ -25,5 +26,5 @@ function voice(v, p, s, d) {
   s.lp = s.lp + f * s.bp
   const hp = input - s.lp - q * s.bp
   s.bp = s.bp + f * hp
-  return (s.bp + s.lp * 0.35) * Math.exp(-v.age / p.decay) * adsr(v, 0.0005, 0.02, 0.7, 0.08) * v.vel * 0.55
+  return (s.bp + s.lp * 0.35) * Math.exp(-v.age / p.decay) * adsr(v, 0.0005, 0.02, 0.7, 0.08) * v.vel * 0.55 * p.outputGain
 }

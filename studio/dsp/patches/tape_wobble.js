@@ -2,6 +2,7 @@
 // Character: woozy, worn cassette warble with softened highs and a dusty noise floor; lo-fi and nostalgic.
 // Suits: lo-fi hip-hop, chillwave, vaporwave, vintage soul, tape-saturated ambient.
 const params = {
+  outputGain: { default: 1, min: 0, max: 4, unit: "x" },
   wow:     { default: 1.0,  min: 0, max: 4,   unit: "x" },
   flutter: { default: 0.6,  min: 0, max: 4,   unit: "x" },
   drive:   { default: 1.3,  min: 0.2, max: 4, unit: "x" },
@@ -24,5 +25,5 @@ function process(inL, inR, p, s, d, ctx) {
   s.lpR = s.lpR + 0.35 * (oldR - s.lpR)
   const wetL = Math.tanh((oldL * 0.75 + s.lpL * 0.5) * p.drive) + hissL
   const wetR = Math.tanh((oldR * 0.75 + s.lpR * 0.5) * p.drive) + hissR
-  return [inL * (1 - p.mix) + wetL * p.mix, inR * (1 - p.mix) + wetR * p.mix]
+  return [(inL * (1 - p.mix) + wetL * p.mix) * p.outputGain, (inR * (1 - p.mix) + wetR * p.mix) * p.outputGain]
 }

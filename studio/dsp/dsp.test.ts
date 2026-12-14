@@ -130,6 +130,24 @@ describe("SLDSP language = PsychoScript DSP subset", () => {
       expect(names).toContain(required)
   })
 
+  test("instrument patch single-note peaks at velocity 100 are normalized to [-9, -3] dBFS", () => {
+    const db = (x: number): number => 20 * Math.log10(Math.max(x, 1e-12))
+    for (const file of patchFiles) {
+      const src = patchSource(file)
+      const desc = describeDsl(src)
+      if (desc.kind !== "instrument") continue
+      const dev = createDslDevice({ source: src }, SR)
+      const L = new Float32Array(4 * SR)
+      const R = new Float32Array(4 * SR)
+      dev.process(L, R, { events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: SR }] })
+      let peak = 0
+      for (let i = 0; i < L.length; i++) peak = Math.max(peak, Math.abs(L[i]!), Math.abs(R[i]!))
+      const dbPeak = db(peak)
+      expect(dbPeak, `${file} peak ${dbPeak.toFixed(2)} dBFS`).toBeGreaterThanOrEqual(-9)
+      expect(dbPeak, `${file} peak ${dbPeak.toFixed(2)} dBFS`).toBeLessThanOrEqual(-3)
+    }
+  })
+
   test("sandbox: module imports only math functions and instantiates with only them", () => {
     const src = patchSource("fm_ep.js")
     const r = compileDsl(src)

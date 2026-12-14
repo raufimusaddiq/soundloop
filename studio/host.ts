@@ -3,16 +3,27 @@ import { join } from "node:path"
 import { bounce, bouncePlan, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
+import { compileDsl, describeDsl } from "./dsp/compiler.ts"
+import { generateAsset } from "./dsp/generate.ts"
+import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
 import { Jobs, invalidate } from "./jobs.ts"
-import { library, samplerInputs } from "./library.ts"
+import { importAsset, library, samplerInputs } from "./library.ts"
 import type { McpTool } from "./mcp.ts"
 import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
+import { buildPlugins, hasGcc } from "./plugins/build.ts"
+import { createPluginDevice } from "./plugins/client.ts"
+import { describePlugin } from "./plugins/describe.ts"
+import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
+import { inventoryForHome, loadInventorySafe, readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+import { listPlugins, scanPlugins, type Inventory, type PluginInventoryEntry } from "./plugins/scan.ts"
+import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { canonical, type EditInput, type Project } from "./project.ts"
 import { Sessions, exportProject } from "./session.ts"
+import { PPQ } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { contactSheet } from "./visual.ts"
 
@@ -26,7 +37,8 @@ const change = { ...session, base: "string", requestId: "string" }
 
 function tool(description: string, fields: Schema = {}): McpTool {
   const properties = Object.fromEntries(Object.entries(fields).map(([k, type]) =>
-    [k.replace(/\?$/, ""), type === "array" ? { type, items: { type: "object" } } : { type }]))
+    [k.replace(/\?$/, ""), type === "array" ? { type, items: { type: "object" } }
+      : type === "strings" ? { type: "array", items: { type: "string" } } : { type }]))
   const required = Object.keys(fields).filter(k => !k.endsWith("?"))
   return { description, inputSchema: { type: "object", properties, required, additionalProperties: false } }
 }
@@ -77,16 +89,21 @@ const trackSchema = {
     pan: { type: "number", minimum: -1, maximum: 1 },
     mute: { type: "boolean" },
     solo: { type: "boolean" },
+    frozen: { type: "object", description: "frozen track record written by freeze and consumed by thaw" },
   },
 }
 const deviceSchema = {
-  type: "object", additionalProperties: false, required: ["id", "type", "params"],
+  type: "object", additionalProperties: false, required: ["id", "type"],
   properties: {
     id: idString,
-    type: { type: "string", description: "stock device type; call device {} for the catalog" },
+    type: { type: "string", description: "stock device type, \"dsl\" PsychoScript DSP patch, or \"plugin\" CLAP device; call device {} for the catalog" },
     asset: { type: "string", description: "asset id/hash for stock.sampler" },
+    source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source)" },
+    plugin: { type: "string", description: "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)" },
+    version: { type: "string", description: "optional plugin version recorded with the device" },
+    state: { type: "string", pattern: "^[a-f0-9]{64}$", description: "optional sha256 digest of a plugin state object in the project object store" },
     params: {
-      type: "object", description: "device-specific params; call device {type} for names, units and ranges",
+      type: "object", description: "device-specific params; dsl params come from dsl {source}, plugin params are param ID strings from plugins.describe",
       additionalProperties: { anyOf: [{ type: "number" }, { type: "string" }, { type: "boolean" }] },
     },
     key: {
@@ -122,7 +139,7 @@ const automationSchema = {
     device: { type: "string", description: "device id" },
     parameter: { type: "string", description: "param name from device {type}" },
     unit: { type: "string", description: "\"normalized\" (value 0..1) or the param's unit from device {type}" },
-    curve: { type: "string", enum: ["linear", "step"], description: "step is required for bool/choice params" },
+    curve: { type: "string", enum: ["linear", "step", "exp", "log", "scurve", "hold"], description: "step is required for bool/choice params; exp/log/scurve/hold supported in render" },
     points: {
       type: "array",
       items: {
@@ -145,6 +162,9 @@ const assetSchema = {
       properties: {
         source: { type: "string" }, tags: { type: "array", items: { type: "string" } },
         bpm: { type: "number" }, key: { type: "string" }, role: { type: "string" },
+        engine: { type: "string" }, sourceDigest: { type: "string" }, kind: { type: "string" },
+        sampleRate: { type: "number" }, channels: { type: "number" }, frames: { type: "number" },
+        wavetable: { type: "object" },
         features: {
           type: "object", additionalProperties: false,
           properties: { attackMs: { type: "number" }, centroidHz: { type: "number" }, decayMs: { type: "number" } },
@@ -248,7 +268,7 @@ const DEVICE_SUMMARIES: Record<string, string> = {
 }
 
 export function deviceCatalog() {
-  return STOCK_CANDIDATES.flatMap((type) => {
+  const catalog: { type: string; kind: string; summary: string; params: string[] }[] = STOCK_CANDIDATES.flatMap((type) => {
     const d = describe(type)
     if (!d) return []
     return [{
@@ -257,6 +277,17 @@ export function deviceCatalog() {
       params: d.params.map((p) => p.name),
     }]
   })
+  catalog.push({
+    type: "dsl", kind: "instrument|effect",
+    summary: "PsychoScript DSP patch compiled to sandboxed WASM; function voice = instrument, function process = effect (see dsl op)",
+    params: [],
+  })
+  catalog.push({
+    type: "plugin", kind: "instrument|effect",
+    summary: "out-of-process CLAP plugin device; params are param IDs from plugins.describe",
+    params: [],
+  })
+  return catalog
 }
 
 const LIMIT_KEYS = [
@@ -310,6 +341,20 @@ export const tools: Record<string, McpTool> = {
   fingerprint: tool("Analyze sections of WAV by SHA-256", input),
   verify: verifyTool,
   compare: tool("Compare two WAV IDs at matched loudness", { ...input, other: "string", "alignMs?": "number" }),
+  // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
+  dsl: tool("Compile-check PsychoScript DSP source and return kind, polyphony, params (or structured error with line/col/hint)", { source: "string" }),
+  patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
+  patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
+  generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
+  "plugins.scan": tool("Scan CLAP plugin directories into the host inventory (paths stay host-side)", { "dirs?": "strings" }),
+  "plugins.list": tool("List scanned plugins by query, format or kind, paged", { "query?": "string", "kind?": "string", "format?": "string", "offset?": "integer", "limit?": "integer" }),
+  "plugins.describe": tool("Describe a plugin's parameters by plugin ID; query filters param id/name/module", { id: "string", "query?": "string", "offset?": "integer", "limit?": "integer" }),
+  "plugins.state": tool("Instantiate a plugin device from the score and capture its state into the project object store (returns sha256 digest)", { ...session, device: "string" }),
+  freeze: tool("Render a track tap through its chain to an asset, replace the track with a stock.sampler playing it, and keep the original chain in track.frozen", { ...change, track: "string" }),
+  thaw: tool("Restore a frozen track's original clips, chain and device wiring", { ...change, track: "string" }),
+  "preset.save": tool("Save a device's type/params (plus dsl source or plugin state) as a named user preset", { ...session, device: "string", name: "string" }),
+  "preset.list": tool("List user presets, optionally filtered by query", { "query?": "string" }),
+  "preset.apply": tool("Apply a named user preset to an existing device ID", { ...change, device: "string", name: "string" }),
 }
 
 function check(name: string, args: Args) {
@@ -383,9 +428,135 @@ export class Soundloop {
   private readonly stems = new StemCache()
   private readonly analyses = new Map<string, unknown>()
 
+  readonly root: string
+  private readonly pluginInventoryPath: string
+  private readonly pluginBuildDir: string
+  private readonly pluginHostPath: string
+  private readonly presetsDir: string
+
   constructor(root: string, registry: Registry = {}) {
+    this.root = root
+    const pcfg = inventoryForHome(root)
+    this.pluginInventoryPath = pcfg.inventoryPath
+    this.pluginBuildDir = pcfg.buildDir
+    this.pluginHostPath = pcfg.hostPath
+    this.presetsDir = join(root, "presets")
     this.sessions = new Sessions(join(root, "sessions"))
     this.packages = new Packages({ cacheDir: join(root, "packages"), registry })
+  }
+
+  private pluginRuntime(p?: Project): PluginRuntimeOptions {
+    return {
+      inventory: loadInventorySafe(this.pluginInventoryPath),
+      hostPath: this.pluginHostPath,
+      objectsDir: p ? join(p.dir, "objects") : undefined,
+    }
+  }
+
+  private pluginInventory(): Inventory {
+    if (!existsSync(this.pluginInventoryPath))
+      throw new Error(`no plugin inventory at ${this.pluginInventoryPath}; run plugins.scan first`)
+    return loadInventorySafe(this.pluginInventoryPath)
+  }
+
+  private async freezeTrack(p: Project, a: Args): Promise<unknown> {
+    const trackId = a.track as string
+    const base = a.base as string
+    const requestId = a.requestId as string
+    const score = p.read(base)
+    const track = score.tracks.find((t) => t.id === trackId)
+    if (!track) throw Error(`no track ${trackId}`)
+    if (track.frozen) throw Error(`track ${trackId} is already frozen; thaw it first`)
+    const sr = 48000
+    const options: BounceOptions = {
+      tap: trackId, plugins: this.pluginRuntime(p), samples: samplerInputs(p, base, sr),
+    }
+    bouncePlan(score, options)
+    const channels = await bounce(score, { ...options, cache: this.stems })
+    const wav = encodeWav(channels, sr, "float32")
+    const assetHash = digest(wav)
+    const assetsDir = join(p.dir, "assets")
+    mkdirSync(assetsDir, { recursive: true })
+    const assetFile = join(assetsDir, assetHash)
+    if (existsSync(assetFile)) {
+      if (!readFileSync(assetFile).equals(Buffer.from(wav))) throw Error(`asset ${assetHash} exists with different bytes`)
+    } else {
+      const tmp = `${assetFile}.${crypto.randomUUID()}.tmp`
+      writeFileSync(tmp, wav, { flag: "wx" })
+      renameSync(tmp, assetFile)
+    }
+    const frames = channels[0].length
+    const ticks = Math.max(1, Math.ceil((frames * PPQ * score.bpm) / (60 * sr)))
+    if (ticks > 0x0fffffff) throw Error(`frozen track ${trackId} is too long for one pattern (${ticks} ticks)`)
+    let patternId = `frozen-${trackId}`
+    while (score.patterns.some((x) => x.id === patternId)) patternId += "-x"
+    let samplerId = `frozen-${trackId}`
+    while ((score.devices ?? []).some((d) => d.id === samplerId)) samplerId += "-x"
+    const existingChain = score.chains?.find((c) => c.owner === trackId)
+    let createdChain: string | undefined
+    if (!existingChain) {
+      createdChain = `frozen-chain-${trackId}`
+      while (score.chains?.some((c) => c.id === createdChain)) createdChain += "-x"
+    }
+    const chain = existingChain
+      ? { id: existingChain.id, owner: trackId, order: [samplerId] }
+      : { id: createdChain!, owner: trackId, order: [samplerId] }
+    const frozen = {
+      chain: existingChain ? { id: existingChain.id, owner: existingChain.owner, order: [...existingChain.order] } : null,
+      ...(createdChain ? { createdChain } : {}),
+      sampler: samplerId,
+      asset: assetHash,
+      pattern: patternId,
+      clips: structuredClone(track.clips),
+      ...(track.gainDb !== undefined ? { gainDb: track.gainDb } : {}),
+      ...(track.pan !== undefined ? { pan: track.pan } : {}),
+    }
+    const newTrack = {
+      ...track,
+      clips: [{ pattern: patternId, at: 0, repeats: 1, transpose: 0 }],
+      gainDb: 0, pan: 0, frozen,
+    }
+    const revision = p.edit({
+      base, requestId,
+      replace: [
+        { kind: "asset", id: assetHash, hash: assetHash, meta: { source: "freeze", role: "frozen", tags: ["frozen"] } },
+        { kind: "pattern", id: patternId, length: ticks, notes: [{ id: "frozen-note", at: 0, duration: ticks, pitch: 60, velocity: 127 }] },
+        { kind: "device", id: samplerId, type: "stock.sampler", asset: assetHash, params: { rootPitch: 60, attackMs: 0, releaseMs: 0, loop: false, gainDb: 0, velocityCurve: 1 } },
+        { kind: "chain", ...chain },
+        { kind: "track", ...newTrack },
+      ],
+    })
+    return { revision, track: trackId, asset: assetHash, sampler: samplerId, pattern: patternId }
+  }
+
+  private thawTrack(p: Project, a: Args): unknown {
+    const trackId = a.track as string
+    const base = a.base as string
+    const requestId = a.requestId as string
+    const score = p.read(base)
+    const track = score.tracks.find((t) => t.id === trackId)
+    if (!track) throw Error(`no track ${trackId}`)
+    const frozen = track.frozen
+    if (!frozen) throw Error(`track ${trackId} is not frozen`)
+    const restored: Record<string, unknown> = {
+      ...track,
+      clips: structuredClone(frozen.clips),
+    }
+    delete restored.frozen
+    delete restored.gainDb
+    delete restored.pan
+    if (frozen.gainDb !== undefined) restored.gainDb = frozen.gainDb
+    if (frozen.pan !== undefined) restored.pan = frozen.pan
+    const replace: Record<string, unknown>[] = [{ kind: "track", ...restored }]
+    if (frozen.chain) replace.push({ kind: "chain", ...frozen.chain })
+    const remove = [
+      { kind: "device", id: frozen.sampler },
+      { kind: "pattern", id: frozen.pattern },
+      { kind: "asset", id: frozen.asset },
+      ...(!frozen.chain && frozen.createdChain ? [{ kind: "chain", id: frozen.createdChain }] : []),
+    ]
+    const revision = p.edit({ base, requestId, replace: replace as never[], remove: remove as never[] })
+    return { revision, track: trackId, restored: true }
   }
 
   private async analysis<T>(p: Project, key: string, file: string, compute: () => T | Promise<T>): Promise<T> {
@@ -428,6 +599,10 @@ export class Soundloop {
       }
       case "device": {
         if (a.type === undefined) return deviceCatalog()
+        if (a.type === "dsl" || a.type === "plugin") {
+          const entry = deviceCatalog().find((d) => d.type === a.type)!
+          return { id: a.type, kind: "instrument|effect", channels: 2, latencyMs: 0, tailMs: 0, sidechain: a.type === "dsl", meters: [], params: [], summary: entry.summary }
+        }
         const desc = describe(a.type as string)
         if (!desc) {
           const valid = deviceCatalog().map((d) => d.type)
@@ -441,12 +616,106 @@ export class Soundloop {
       case "engine": return detectTools()
       case "packages": return this.packages.search((a.query as string) ?? "")
       case "install": return this.packages.install(a.id as string, a.version as string)
+      case "dsl": {
+        const source = a.source as string
+        const compiled = compileDsl(source)
+        if (!compiled.ok) return { ok: false, error: compiled.error }
+        const desc = describeDsl(source)
+        return { ok: true, ...desc }
+      }
+      case "patches": return listPatches(a.query as string | undefined)
+      case "patch": return getPatch(a.name as string)
+      case "plugins.scan": {
+        if (!existsSync(this.pluginHostPath)) {
+          if (!hasGcc()) throw new Error(`plugin host ${this.pluginHostPath} not built and gcc is not available`)
+          buildPlugins({ cacheDir: this.pluginBuildDir })
+        }
+        const dirs = a.dirs as string[] | undefined
+        if (dirs !== undefined && (!Array.isArray(dirs) || dirs.some((x) => typeof x !== "string")))
+          throw Error("dirs must be an array of directory paths")
+        const inv = await scanPlugins({
+          hostPath: this.pluginHostPath,
+          ...(dirs !== undefined ? { clapDirs: dirs, vst3Dirs: [], lv2Dirs: [] } : {}),
+          inventoryPath: this.pluginInventoryPath,
+          timeoutMs: 4000,
+        })
+        const strip = ({ path: _path, ...rest }: PluginInventoryEntry) => rest
+        return {
+          updatedAt: inv.updatedAt,
+          total: inv.plugins.length,
+          plugins: inv.plugins.map(strip),
+          blocklist: inv.blocklist.map(({ path: _path, ...rest }) => rest),
+        }
+      }
+      case "plugins.list": {
+        const inv = this.pluginInventory()
+        const page = listPlugins(inv, {
+          query: a.query as string | undefined, kind: a.kind as string | undefined,
+          format: a.format as string | undefined,
+          offset: a.offset as number | undefined, limit: a.limit as number | undefined,
+        })
+        return { ...page, plugins: page.plugins.map(({ path: _path, ...rest }) => rest) }
+      }
+      case "plugins.describe": {
+        const inv = this.pluginInventory()
+        const res = describePlugin(a.id as string, {
+          inventory: inv, hostPath: this.pluginHostPath,
+          query: a.query as string | undefined,
+          offset: a.offset as number | undefined, limit: a.limit as number | undefined,
+        })
+        const { path: _path, ...rest } = res
+        return rest
+      }
+      case "preset.list": return listPresets(this.presetsDir, a.query as string | undefined)
     }
     const p = this.sessions.attach(id)
     const revision = (a.revision as string) ?? p.head()
     const base = a.base as string
     const requestId = a.requestId as string
     switch (name) {
+      case "generate": {
+        const kind = a.kind as string
+        if (kind !== "oneshot" && kind !== "wavetable" && kind !== "ir")
+          throw Error(`kind must be "oneshot", "wavetable" or "ir", got ${JSON.stringify(a.kind)}`)
+        const seconds = a.seconds as number | undefined
+        if (seconds !== undefined && (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0))
+          throw Error(`seconds must be a finite number > 0, got ${String(a.seconds)}`)
+        const { wav, meta } = await generateAsset(a.source as string, { kind, sampleRate: 48000, lengthS: seconds })
+        const provenance = { ...meta, source: "generated", role: kind, tags: ["generated", kind] }
+        const revision = importAsset(p, wav, provenance as never, base, requestId)
+        return { revision, asset: digest(wav), digest: digest(wav), meta: provenance }
+      }
+      case "plugins.state": {
+        const deviceId = a.device as string
+        const score = p.read(p.head())
+        const device = (score.devices ?? []).find((d) => d.id === deviceId)
+        if (!device) throw Error(`no device ${deviceId}`)
+        if (device.type !== "plugin") throw Error(`device ${deviceId} is not a plugin device`)
+        const runtime = this.pluginRuntime(p)
+        const entry = requirePluginEntry(device.id, device.plugin ?? "", runtime.inventory)
+        const params: Record<string, number> = {}
+        for (const [k, v] of Object.entries(device.params ?? {})) {
+          if (typeof v !== "number" || !Number.isFinite(v)) throw Error(`device ${deviceId}: param ${k} must be finite`)
+          params[k] = v
+        }
+        const initState = device.state !== undefined ? readStateObjectSync(runtime.objectsDir, device.state) : undefined
+        const dev = createPluginDevice(entry, params, 48000, {
+          deviceId: device.id, hostPath: runtime.hostPath, state: initState,
+        })
+        let cap
+        try { cap = captureState(dev) } finally { dev.dispose() }
+        const hash = await storeStateObject(join(p.dir, "objects"), cap)
+        return { device: deviceId, plugin: device.plugin, digest: hash, bytes: cap.bytes }
+      }
+      case "freeze": return this.freezeTrack(p, a)
+      case "thaw": return this.thawTrack(p, a)
+      case "preset.save": {
+        const rec = savePreset(p, this.presetsDir, a.device as string, a.name as string)
+        return { name: rec.name, digest: rec.digest, type: rec.device.type, device: a.device as string }
+      }
+      case "preset.apply": return applyPreset(p, this.presetsDir, {
+        base, requestId, device: a.device as string, name: a.name as string,
+      })
       case "snapshot": return { revision: p.snapshot(a.name as string) }
       case "restore": return { revision: p.restore(a.name as string, base, requestId) }
       case "edit":
@@ -523,7 +792,10 @@ export class Soundloop {
     if (name === "read") return { revision, score }
     if (name === "graph") return compileGraph(score)
     if (name === "midi") return { revision, ...publish(p, encodeMidi(score), "mid") }
-    const options = { tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number }
+    const options: BounceOptions = {
+      tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,
+      plugins: this.pluginRuntime(p),
+    }
     if (name === "plan") return { revision, ...bouncePlan(score, options) }
     if (name !== "bounce") throw Error(`Unknown command ${name}`)
     const format = a.format ?? "float32"

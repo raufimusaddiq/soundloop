@@ -2,6 +2,7 @@
 // Character: big 80s snare/room wash cut off by a hard rhythmic gate; punchy, explosive, retro-pop.
 // Suits: synthwave, 80s pop, new wave, stadium rock, retro electro.
 const params = {
+  outputGain: { default: 1, min: 0, max: 4, unit: "x" },
   gate:     { default: 0.18, min: 0.02, max: 1.5, unit: "s" },
   feedback: { default: 0.68, min: 0.2,  max: 0.92 },
   tone:     { default: 0.35, min: 0.02, max: 1 },
@@ -28,5 +29,5 @@ function process(inL, inR, p, s, d, ctx) {
   s.open = s.open + 0.02 * (target - s.open)
   const wetL = s.lpL * s.open
   const wetR = s.lpR * s.open
-  return [inL * (1 - p.mix) + wetL * p.mix, inR * (1 - p.mix) + wetR * p.mix]
+  return [(inL * (1 - p.mix) + wetL * p.mix) * p.outputGain, (inR * (1 - p.mix) + wetR * p.mix) * p.outputGain]
 }

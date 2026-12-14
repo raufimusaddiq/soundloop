@@ -2,6 +2,7 @@
 // Character: floating, cloudy, tape-like shimmer with shifting micro-pitches and long breathing swells.
 // Suits: ambient, downtempo, film score, IDM, dub techno.
 const params = {
+  outputGain: { default: 2.291, min: 0, max: 4, unit: "x" },
   size:  { default: 0.55, min: 0,   max: 1,    unit: "" },
   drift: { default: 0.4,  min: 0,   max: 1,    unit: "" },
   tone:  { default: 1400, min: 200, max: 6000, unit: "Hz" },
@@ -24,5 +25,5 @@ function voice(v, p, s, d) {
   const wet = previous * p.mix + src * (1 - p.mix)
   const a = 1 - Math.exp(-2 * Math.PI * p.tone / v.sr)
   s.lp = s.lp + a * (wet - s.lp)
-  return s.lp * adsr(v, 0.28, 0.5, 0.8, 1.3) * v.vel * 0.6
+  return s.lp * adsr(v, 0.28, 0.5, 0.8, 1.3) * v.vel * 0.6 * p.outputGain
 }

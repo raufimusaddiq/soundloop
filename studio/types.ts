@@ -16,12 +16,27 @@ export interface Track {
   pan?: number
   mute?: boolean
   solo?: boolean
+  frozen?: FrozenTrack
 }
 export type Params = Record<string, number | string | boolean>
+export interface FrozenTrack {
+  chain: { id: string; owner: string; order: string[] } | null
+  createdChain?: string
+  sampler: string
+  asset: string
+  pattern: string
+  clips: Clip[]
+  gainDb?: number
+  pan?: number
+}
 export interface Device {
   id: string
   type: string
   asset?: string
+  source?: string
+  plugin?: string
+  version?: string
+  state?: string
   params: Params
   key?: { track: string; tap: "postInsert" | "postFader" }
 }
@@ -34,7 +49,7 @@ export interface Score {
   chains?: { id: string; owner: string; order: string[] }[]
   returns?: { id: string; output: string; gainDb?: number }[]
   sends?: { id: string; from: string; to: string; tap: "postFader" | "postInsert"; gainDb: number }[]
-  automation?: { id: string; device: string; parameter: string; unit: string; curve: "linear" | "step"; points: {tick: number; value: number}[] }[]
+  automation?: { id: string; device: string; parameter: string; unit: string; curve: "linear" | "step" | "exp" | "log" | "scurve" | "hold"; points: {tick: number; value: number}[] }[]
   assets?: { id: string; hash: string; meta?: Record<string, unknown> }[]
   packages?: { id: string; version: string; hash: string }[]
 }

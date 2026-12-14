@@ -2,8 +2,19 @@
 // Param names, ranges and defaults come from the mixer stock schema
 // (resolveParams/describe/divisionMs); DSP reads them live so setParam
 // automates without resetting filter/buffer/voice state.
-import type { Params } from "./types.ts"
+import type { Device as ScoreDevice, Params } from "./types.ts"
 import { describe, divisionMs, resolveParams, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
+import { createDslDevice } from "./dsp/device.ts"
+import { createPluginDevice } from "./plugins/client.ts"
+import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+
+export interface DeviceBuildOptions {
+  id?: string
+  source?: string
+  plugin?: string
+  state?: string
+  plugins?: PluginRuntimeOptions
+}
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
 export interface DeviceEvent { offset: number; pitch: number; velocity: number; durationFrames: number }
@@ -21,6 +32,7 @@ export interface Device {
   setParam(name: string, value: number): void
   process(left: Float32Array, right: Float32Array, context?: DeviceContext): void // in-place
   telemetry(): Record<string, number>
+  dispose?(): void
 }
 type Built = Omit<Device, "setParam">
 
@@ -953,7 +965,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
         } else if (buf && buf.length > 1) {
           const bound = dir < 0
             ? Math.floor(Math.max(0, initial - startFrame) / Math.max(speed, 1e-6)) + 1
-            : (endFrame - 1 - startFrame) / Math.max(speed, 1e-6)
+            : (endFrame - startFrame) / Math.max(speed, 1e-6)
           life = Math.min(Math.max(1, Math.max(0, Math.round(ev.durationFrames)) + rF), Math.max(1, bound))
         } else {
           life = 1
@@ -983,7 +995,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
           let idx = Math.floor(v.pos)
           if (!v.loop) {
             if (v.dir > 0) {
-              if (idx >= v.endFrame - 1) { v.life = age; break } // sample exhausted
+              if (idx >= v.endFrame) { v.life = age; break } // sample exhausted
             } else if (idx < v.startFrame) {
               v.life = age; break
             }
@@ -1203,15 +1215,51 @@ function setSpecParam(spec: DeviceDescriptor, p: Params, name: string, value: nu
  * setParam validates against the schema and mutates the live params object
  * without rebuilding DSP state.
  */
-export function createDevice(type: string, params: Params, sampleRate: number): Device {
+export function createDevice(type: string, params: Params, sampleRate: number, options: DeviceBuildOptions = {}): Device {
+  if (!(sampleRate > 0)) throw new Error(`invalid sample rate: ${sampleRate}`)
+  if (type === "dsl") {
+    if (typeof options.source !== "string" || !options.source.trim())
+      throw new Error(`device ${options.id ?? "dsl"}: dsl source must be a non-empty string`)
+    const numeric: Record<string, number> = {}
+    for (const [k, v] of Object.entries(params ?? {})) {
+      if (typeof v !== "number" || !Number.isFinite(v))
+        throw new Error(`device ${options.id ?? "dsl"}: ${k} must be a finite number`)
+      numeric[k] = v
+    }
+    return createDslDevice({ source: options.source, params: numeric, id: options.id ?? "dsl" }, sampleRate)
+  }
+  if (type === "plugin") {
+    if (typeof options.plugin !== "string" || !options.plugin.trim())
+      throw new Error(`device ${options.id ?? "plugin"}: plugin id is required`)
+    const deviceId = options.id ?? options.plugin
+    const entry = requirePluginEntry(deviceId, options.plugin, options.plugins?.inventory)
+    const numeric: Record<string, number> = {}
+    for (const [k, v] of Object.entries(params ?? {})) {
+      if (typeof v !== "number" || !Number.isFinite(v))
+        throw new Error(`device ${deviceId}: param ${k} must be a finite number`)
+      numeric[k] = v
+    }
+    const state = options.state !== undefined
+      ? readStateObjectSync(options.plugins?.objectsDir, options.state)
+      : undefined
+    return createPluginDevice(entry, numeric, sampleRate, {
+      deviceId, hostPath: options.plugins?.hostPath, state,
+    })
+  }
   const build = BUILDERS[type]
   if (!build) throw new Error(`unknown device type: ${type}`)
-  if (!(sampleRate > 0)) throw new Error(`invalid sample rate: ${sampleRate}`)
   const spec = describe(type)
   if (!spec) throw new Error(`unknown device type: ${type}`)
   const p = resolveParams(type, params)
   const dev = build(p, sampleRate)
   return Object.assign(dev, {
     setParam(name: string, value: number): void { setSpecParam(spec, p, name, value) },
+  })
+}
+
+/** Build any score device (stock, dsl or plugin) for bounce. */
+export function createScoreDevice(def: ScoreDevice, sampleRate: number, plugins?: PluginRuntimeOptions): Device {
+  return createDevice(def.type, def.params, sampleRate, {
+    id: def.id, source: def.source, plugin: def.plugin, state: def.state, plugins,
   })
 }

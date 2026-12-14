@@ -168,6 +168,22 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
   if (op === "process" && (!Number.isInteger(frames) || frames < 1 || frames > MAX_BLOCK_FRAMES))
     return { ok: false, json: { ok: false, code: "BAD_REQUEST", error: `invalid frames ${frames}` } }
 
+  if (op === "quit") {
+    // Graceful shutdown: deliver quit to the CLAP host, then reap the child
+    // before replying so terminating this worker cannot leave a zombie.
+    try {
+      if (child && !childExited) {
+        writeAll(enc.encode(reqText + "\n"))
+        const exit = child.exited
+        await withTimeout(exit, 500).catch(async () => {
+          killChild()
+          await exit.catch(() => {})
+        })
+      }
+    } catch { killChild() }
+    return { ok: true, json: { ok: true } }
+  }
+
   const run = async (): Promise<{ ok: boolean; json: unknown }> => {
     const line = enc.encode(reqText + "\n")
     writeAll(line)
