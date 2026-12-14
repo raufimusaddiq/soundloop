@@ -1,0 +1,173 @@
+import { Host, Runtime } from "psychoscript"
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { resolve } from "node:path"
+
+const [, , script, output, ...inputs] = Bun.argv
+if (!inputs.length)
+  throw Error("Usage: bun render.mjs score.js output-dir asset.wav ...")
+const assets = new Map(
+  inputs.map((file) => [
+    file
+      .split("/")
+      .at(-1)
+      .replace(/\.wav$/i, ""),
+    resolve(file),
+  ]),
+)
+if (assets.size !== inputs.length) throw Error("Duplicate asset names")
+const source = await Bun.file(script).text()
+mkdirSync(output)
+console.log("Session:", resolve(output))
+const snapshots = new Map()
+let takes = 0
+const vm = Runtime.make({
+  limits: { timeoutMs: 60000, maxOutputBytes: 64000 },
+  globals: () => ({
+    snapshot: Host.fn(([score]) => {
+      if (snapshots.size >= 8) throw Error("Snapshot limit reached")
+      const id = snapshots.size + 1
+      snapshots.set(id, structuredClone(score))
+      return id
+    }),
+    restore: Host.fn(([id]) => {
+      if (!snapshots.has(id)) throw Error("Unknown snapshot")
+      return structuredClone(snapshots.get(id))
+    }),
+    bounce: Host.fn(([score]) => {
+      if (++takes > 6) throw Error("Render limit reached")
+      return render(score, resolve(output, `take${takes}`))
+    }),
+    sameMix: Host.fn(([a, b]) => {
+      const audio = (id) =>
+        readFileSync(resolve(output, `take${num(id, 1, takes)}`, "mix.wav"))
+      return audio(a).equals(audio(b))
+    }),
+  }),
+})
+const result = await vm.execute(source)
+if (!result.ok) throw Error(JSON.stringify(result.error))
+if (!takes) render(result.value, resolve(output, "take1"))
+else console.log(result.value)
+function fields(obj, keys) {
+  if (Object.keys(obj).sort().join(" ") !== keys)
+    throw Error(`Expected fields: ${keys}`)
+}
+function num(value, min, max) {
+  if (!Number.isFinite(value) || value < min || value > max)
+    throw Error(`Expected ${min}..${max}`)
+  return value
+}
+function render(score, output) {
+  fields(score, "buses master tracks")
+  const { tracks, buses, master } = score
+  fields(buses, "drums music")
+  fields(master, "ceiling lufs")
+  const target = num(master.lufs, -30, -10)
+  const ceiling = num(master.ceiling, -6, -0.5)
+  if (!Array.isArray(tracks) || tracks.length > 32)
+    throw Error("Expected up to 32 tracks")
+  const graph = [],
+    args = []
+  const groups = { drums: [], music: [] }
+  for (const [i, t] of tracks.entries()) {
+    fields(t, "asset bus db eq hp pan")
+    if (
+      !assets.has(t.asset) ||
+      !Object.hasOwn(groups, t.bus) ||
+      typeof t.bus !== "string"
+    )
+      throw Error("Unknown asset or bus")
+    args.push("-i", assets.get(t.asset))
+    const pan = num(t.pan, -1, 1)
+    const filters = [
+      "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
+      `highpass=f=${num(t.hp, 10, 12000)}`,
+      `equalizer=f=${num(t.eq[0], 20, 20000)}:t=q:w=1:g=${num(t.eq[1], -15, 15)}`,
+      `pan=stereo|c0=${Math.sqrt(1 - pan)}*c0|c1=${Math.sqrt(1 + pan)}*c1`,
+      `volume=${num(t.db, -90, 12)}dB`,
+    ]
+    graph.push(`[${i}:a]${filters.join(",")}[t${i}]`)
+    groups[t.bus].push(`[t${i}]`)
+  }
+  for (const [bus, labels] of Object.entries(groups)) {
+    if (!labels.length) throw Error(`Missing ${bus} tracks`)
+    graph.push(
+      `${labels.join("")}amix=inputs=${labels.length}:normalize=0,volume=${num(buses[bus], -90, 12)}dB[${bus}]`,
+    )
+  }
+  graph.push(
+    "[drums]acompressor=threshold=0.3:ratio=2:attack=20:release=120[d]",
+    "[d][music]amix=inputs=2:normalize=0[mix]",
+  )
+  mkdirSync(output)
+  const file = (name) => resolve(output, name)
+  const save = (name, data) => writeFileSync(file(name), data)
+  save("source.js", source)
+  save("score.json", JSON.stringify(score, null, 2))
+  save("graph.txt", graph.join(";\n"))
+  function ff(...args) {
+    const p = Bun.spawnSync({
+      cmd: ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-n", ...args],
+      timeout: 120000,
+      stderr: "pipe",
+    })
+    const log = p.stderr.toString()
+    if (!p.success) throw Error(log || `FFmpeg exited with ${p.exitCode}`)
+    return log
+  }
+  const mix = file("mix.wav"),
+    wav = file("master.wav")
+  ff(
+    ...args,
+    "-filter_complex",
+    graph.join(";"),
+    "-map",
+    "[mix]",
+    "-c:a",
+    "pcm_f32le",
+    mix,
+  )
+  // Reserve 0.3 dB for resampling. Verify again after conversion to delivery PCM.
+  const norm = `loudnorm=I=${target}:TP=${ceiling - 0.3}:LRA=11:print_format=json`
+  function stats(log) {
+    const data = JSON.parse(
+      log.slice(log.lastIndexOf("{"), log.lastIndexOf("}") + 1),
+    )
+    if (
+      ![
+        data.input_i,
+        data.input_tp,
+        data.input_lra,
+        data.input_thresh,
+        data.target_offset,
+      ].every((v) => Number.isFinite(Number(v)))
+    )
+      throw Error("Unmeasurable audio")
+    return data
+  }
+  const measure = (path) =>
+    stats(ff("-i", path, "-af", norm, "-f", "null", "-"))
+  const before = measure(mix)
+  const pass =
+    `${norm}:measured_I=${before.input_i}:measured_TP=${before.input_tp}` +
+    `:measured_LRA=${before.input_lra}:measured_thresh=${before.input_thresh}:offset=${before.target_offset}:linear=true`
+  const second = stats(
+    ff("-i", mix, "-af", pass, "-ar", "48000", "-c:a", "pcm_s24le", wav),
+  )
+  const after = measure(wav)
+  const passed =
+    Math.abs(Number(after.input_i) - target) <= 0.5 &&
+    Number(after.input_tp) <= ceiling
+  const report = {
+    target,
+    ceiling,
+    mode: second.normalization_type,
+    passed,
+    before: { lufs: +before.input_i, dBTP: +before.input_tp },
+    after: { lufs: +after.input_i, dBTP: +after.input_tp },
+  }
+  save("report.json", JSON.stringify(report, null, 2))
+  console.log(report)
+  if (!passed) process.exitCode = 2
+  return report
+}

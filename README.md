@@ -1,0 +1,77 @@
+# Soundloop
+
+An agent-native audio workstation experiment. See [PLAN.md](PLAN.md) for the
+proposed architecture, related projects and first production milestone.
+
+## Develop and export MIDI
+
+```sh
+bun install --cwd studio --frozen-lockfile
+make check
+bun studio/compose.mjs studio/house.js house.mid
+```
+
+Bun 1.4+ runs the local tests and the PsychoScript score example. Neither
+requires an audio device, FFmpeg or audio rendering. Edit `studio/house.js`
+to change the kick and bass patterns. The host validates the score, expands
+clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
+The first slice uses constant integer BPM, 4/4, 960 ticks per quarter and
+one channel per track (up to 16). Same-pitch overlaps on a track are rejected.
+
+## Optional audio render demo
+
+```sh
+make render
+```
+
+Requires Bun 1.4+, FFmpeg and Make. Each run writes
+three takes under `studio/out/<session>/`. The script measures the first mix,
+adjusts both buses for headroom in take 2, then restores the original in take 3
+and checks that the float mixes match byte for byte. Snapshots last one run.
+
+## PsychoScript mixing and mastering
+
+`studio/mix.js` runs in PsychoScript and calls `snapshot`, `bounce`, `restore`
+and `sameMix`. The Bun host
+resolves four supplied WAVs, builds track filters and two buses, renders a
+float mix, then applies two-pass loudness normalization. It remeasures the
+48 kHz, 24-bit stereo export. Exit code 2 means the delivery check failed.
+Inspect `studio/out/<session>/take1/{master.wav,report.json,graph.txt}`.
+To try a variation, edit the script and run with a new directory name:
+
+```sh
+cd studio
+bun render.mjs mix.js take2 pulse.wav air.wav sub.wav bells.wav
+```
+
+## Archived synth experiment (optional, separate from Soundloop)
+
+The following commands describe the earlier experiment only.
+
+Local prototype for a coding agent. Requires Python 3.10+, NumPy and ffmpeg on PATH.
+Run `python3 example.py` in this directory for a render → measure → edit → render
+loop targeting −2 dBFS sample peak, followed by a snapshot restore check.
+
+```sh
+python3 loop.py song load demo.json
+python3 loop.py song snapshot take1
+python3 loop.py song edit '{"tracks":{"bells":{"gain_db":-15}},"gain_db":-5}'
+python3 loop.py song render take2
+python3 loop.py song restore take1
+```
+
+Use a new render name each time. Inspect `renders/SESSION/NAME/` for WAV,
+spectrogram, score and report. Peak and RMS are measured before hard clipping
+and 16-bit conversion; null means silence. They do not measure perceived quality.
+Track peaks exclude master gain.
+
+Keep `python3 loop.py serve` running for warm requests over stdin/stdout.
+Send one JSON array per line, e.g. `["song","edit",{"bpm":105}]`.
+Responses are JSON objects; check `error` before continuing. Sessions and
+immutable named snapshots persist in `soundloop.sqlite` in the working directory.
+Use trusted local clients only: `load` reads local files.
+
+Notes are `[startBeat, lengthBeats, midiPitch, velocity0to1]`. The end of
+the score cuts tails. Voices: keys, bass, kick, hat (unpitched). Edits merge
+objects, replace arrays and delete keys with null. Invalid edits roll back.
+This is a small mono synth, not a plugin host or a perceptual listening model.
