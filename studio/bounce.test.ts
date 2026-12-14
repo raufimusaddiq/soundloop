@@ -1,7 +1,7 @@
 // studio/bounce.test.ts — pure timeline/plan metadata only. bounce() and the
 // renderer are never invoked here; no audio, no files.
 import { expect, test } from "bun:test"
-import { BLOCK_FRAMES, bouncePlan, defaultInstrument, noteFrames } from "./bounce.ts"
+import { BLOCK_FRAMES, bounce, bouncePlan, defaultInstrument, noteFrames } from "./bounce.ts"
 import type { Score } from "./types.ts"
 
 const clip = (pattern: string, at = 0, repeats = 1) => ({ pattern, at, repeats, transpose: 0 })
@@ -171,4 +171,75 @@ test("implicit drum tails pad the default end", () => {
   const plan = bouncePlan(s)
   expect(plan.tailFrames).toBe(11520) // three 80 ms drum decay constants
   expect(plan.untilFrame).toBe(plan.scoreEndFrame + 11520)
+})
+
+test("a track's own clips align with latent incoming sends instead of shifting its tap", async () => {
+  const make = (look: number): Score => ({
+    version: 1, bpm: 120,
+    patterns: [
+      { id: "pa", length: 960, notes: [{ id: "n", at: 0, duration: 4, pitch: 69, velocity: 100 }] },
+      { id: "pb", length: 960, notes: [{ id: "m", at: 0, duration: 4, pitch: 57, velocity: 100 }] },
+    ],
+    tracks: [
+      { id: "A", name: "A", clips: [clip("pa")] },
+      { id: "B", name: "B", clips: [clip("pb")] },
+    ],
+    devices: [{ id: "lim", type: "stock.limiter", params: { lookaheadMs: look, ceilingDbtp: 0, releaseMs: 50 } }],
+    chains: [{ id: "c", owner: "A", order: ["lim"] }],
+    sends: [{ id: "s", from: "A", to: "B", tap: "postFader", gainDb: -6 }],
+    returns: [],
+  })
+  const s0 = make(0); const s4 = make(4)
+  const p0 = bouncePlan(s0, { tap: "B", untilFrame: 400 })
+  const p4 = bouncePlan(s4, { tap: "B", untilFrame: 400 })
+  expect(p0.latencyFrames).toBe(0)
+  expect(p4.latencyFrames).toBe(192)
+  const [l0] = await bounce(s0, { tap: "B", untilFrame: 400 })
+  const [l4] = await bounce(s4, { tap: "B", untilFrame: 400 })
+  expect(l0.findIndex((x) => Math.abs(x) > 1e-7)).toBe(l4.findIndex((x) => Math.abs(x) > 1e-7))
+  for (let i = 0; i < l0.length; i++) expect(l4[i]).toBeCloseTo(l0[i]!, 6)
+})
+
+test("bounce automation resolves 16-frame sub-blocks and all curve shapes deterministically", async () => {
+  const db = (d: number): number => 10 ** (d / 20)
+  const sample = new Float32Array(400).fill(1)
+  const render = async (curve: string): Promise<Float32Array> => {
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: [{ id: "p", length: 960, notes: [{ id: "n", at: 0, duration: 960, pitch: 60, velocity: 127 }] }],
+      tracks: [{ id: "t", name: "T", clips: [clip("p")] }],
+      devices: [
+        { id: "s", type: "stock.sampler", params: { attackMs: 0, releaseMs: 0 } },
+        { id: "g", type: "stock.gain", params: {} },
+      ],
+      chains: [{ id: "c", owner: "t", order: ["s", "g"] }],
+      automation: [{
+        id: "a", device: "g", parameter: "trimDb", unit: "dB",
+        curve: curve as unknown as "linear",
+        points: [{ tick: 0, value: -24 }, { tick: 4, value: 0 }],
+      }],
+    }
+    const [l] = await bounce(score, { untilFrame: 112, samples: new Map([["t", [sample, sample]]]) })
+    return l
+  }
+  const linear = await render("linear")
+  expect(linear[0]).toBeCloseTo(db(-24), 5)
+  expect(linear[15]).toBeCloseTo(linear[0]!, 6)
+  expect(linear[16]).toBeCloseTo(db(-24 + 24 * 16 / 100), 4)
+  expect(linear[32]).toBeCloseTo(db(-24 + 24 * 32 / 100), 4)
+  expect(linear[96]).toBeCloseTo(db(-24 + 24 * 96 / 100), 4)
+  const hold = await render("hold")
+  for (const i of [0, 16, 48, 95]) expect(hold[i]).toBeCloseTo(db(-24), 5)
+  const exp = await render("exp")
+  const log = await render("log")
+  const scurve = await render("scurve")
+  const t = 0.32
+  const expU = (Math.exp(4 * t) - 1) / (Math.exp(4) - 1)
+  const logU = Math.log1p(15 * t) / Math.log(16)
+  const scU = t * t * (3 - 2 * t)
+  expect(exp[32]).toBeCloseTo(db(-24 + 24 * expU), 3)
+  expect(log[32]).toBeCloseTo(db(-24 + 24 * logU), 3)
+  expect(scurve[32]).toBeCloseTo(db(-24 + 24 * scU), 3)
+  const again = await render("linear")
+  expect(Array.from(again)).toEqual(Array.from(linear))
 })

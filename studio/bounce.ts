@@ -274,11 +274,16 @@ function evalLane(ls: LaneState, frame: number): number | undefined {
   if (frame >= frames[frames.length - 1]) return pts[pts.length - 1].value // hold last
   for (let k = 0; k + 1 < frames.length; k++) {
     if (frame < frames[k + 1]) {
-      if (lane.curve === "step") return pts[k].value
+      const curve = lane.curve as string
+      if (curve === "step" || curve === "hold") return pts[k].value
       const fa = frames[k]
       const fb = frames[k + 1]
       const t = fb > fa ? (frame - fa) / (fb - fa) : 1
-      return pts[k].value + (pts[k + 1].value - pts[k].value) * t
+      let u = t
+      if (curve === "scurve") u = t * t * (3 - 2 * t)
+      else if (curve === "exp") u = (Math.exp(4 * t) - 1) / (Math.exp(4) - 1)
+      else if (curve === "log") u = Math.log1p(15 * t) / Math.log(16)
+      return pts[k].value + (pts[k + 1].value - pts[k].value) * u
     }
   }
   return pts[pts.length - 1].value
@@ -336,9 +341,13 @@ function buildStates(
 
   const states = new Map<string, NodeState>()
   for (const node of graph.nodes) {
+    // A node's own clips must arrive at the same time as latent inputs from
+    // upstream sends/returns; delay them by the upstream path latency instead
+    // of shifting only the emitted tap.
+    const sourceDelay = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
     const notes: ScheduledNote[] = (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
       const { startFrame, durationFrames } = noteFrames(n, bpm, sr)
-      return { start: startFrame, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
+      return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
     })
     const hasNotes = notes.length > 0
     const chainInst = node.inserts.find((gd) => describe(gd.type)?.kind === "instrument")
@@ -482,54 +491,65 @@ export async function bounce(score: Score, options: BounceOptions = {}): Promise
         st.detL.set(L)
         st.detR.set(R)
       }
-      for (const pe of st.pipeline) {
-        for (const ls of pe.lanes) {
-          const v = evalLane(ls, blockStart)
-          if (v !== undefined) {
-            pe.dev.setParam(ls.lane.parameter, mapLaneValue(ls, v))
-            pe.detectorEffect?.setParam(ls.lane.parameter, mapLaneValue(ls, v))
+      // Automation is evaluated every 16 frames for continuous curves so
+      // ramps resolve inside one 256-frame render block.
+      const hasLanes = st.pipeline.some((pe) => pe.lanes.length > 0)
+      const chunkSize = hasLanes ? 16 : n
+      for (let off = 0; off < n; off += chunkSize) {
+        const cn = Math.min(chunkSize, n - off)
+        const chunkStart = blockStart + off
+        for (const pe of st.pipeline) {
+          for (const ls of pe.lanes) {
+            const v = evalLane(ls, chunkStart)
+            if (v !== undefined) {
+              const mapped = mapLaneValue(ls, v)
+              pe.dev.setParam(ls.lane.parameter, mapped)
+              pe.detectorEffect?.setParam(ls.lane.parameter, mapped)
+            }
           }
-        }
-        const ctx: DeviceContext = { bpm, sample: st.sample }
-        if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
-        const sc = pe.sidechain
-        if (sc !== undefined) {
-          if (!sc.active) {
-            ctx.sidechain = [ZERO, ZERO] // inactive configured key: silence, not self-detection
-          } else {
-            const key = states.get(sc.keyNode)!
-            // A hidden key uses a separate insert chain to keep its detector
-            // signal out of the audible mix.
-            let kL: Float32Array
-            let kR: Float32Array
-            if (key.detSrc) {
-              kL = key.detL
-              kR = key.detR
-              if (sc.tap === "postFader") {
-                for (let i = 0; i < n; i++) {
-                  st.scL[i] = kL[i] * key.faderL
-                  st.scR[i] = kR[i] * key.faderR
+          const ctx: DeviceContext = { bpm, sample: st.sample }
+          if (pe.isSource) ctx.events = collectEvents(st, chunkStart, cn)
+          const sc = pe.sidechain
+          if (sc !== undefined) {
+            if (!sc.active) {
+              ctx.sidechain = [ZERO, ZERO] // inactive configured key: silence, not self-detection
+            } else {
+              const key = states.get(sc.keyNode)!
+              // A hidden key uses a separate insert chain to keep its detector
+              // signal out of the audible mix.
+              let kL: Float32Array
+              let kR: Float32Array
+              let local = false
+              if (key.detSrc) {
+                local = true
+                for (let i = 0; i < cn; i++) {
+                  st.scL[i] = key.detL[off + i]! * (sc.tap === "postFader" ? key.faderL : 1)
+                  st.scR[i] = key.detR[off + i]! * (sc.tap === "postFader" ? key.faderR : 1)
                 }
                 kL = st.scL
                 kR = st.scR
+              } else {
+                const srcL = sc.tap === "postInsert" ? key.bufL : key.postL
+                const srcR = sc.tap === "postInsert" ? key.bufR : key.postR
+                kL = srcL.subarray(off, off + cn)
+                kR = srcR.subarray(off, off + cn)
               }
-            } else {
-              kL = sc.tap === "postInsert" ? key.bufL : key.postL
-              kR = sc.tap === "postInsert" ? key.bufR : key.postR
+              if (sc.delay !== null) {
+                for (let i = 0; i < cn; i++) {
+                  sc.delay.push(kL[i]!, kR[i]!)
+                  st.scL[i] = sc.delay.outL
+                  st.scR[i] = sc.delay.outR
+                }
+                ctx.sidechain = [st.scL.subarray(0, cn), st.scR.subarray(0, cn)]
+              } else if (local) {
+                ctx.sidechain = [st.scL.subarray(0, cn), st.scR.subarray(0, cn)]
+              } else ctx.sidechain = [kL, kR]
             }
-            if (sc.delay !== null) {
-              for (let i = 0; i < n; i++) {
-                sc.delay.push(kL[i], kR[i])
-                st.scL[i] = sc.delay.outL
-                st.scR[i] = sc.delay.outR
-              }
-              ctx.sidechain = [st.scL, st.scR]
-            } else ctx.sidechain = [kL, kR]
           }
+          const detector = pe.detOnly ? pe.dev : pe.detectorEffect
+          detector?.process(st.detL.subarray(off, off + cn), st.detR.subarray(off, off + cn), ctx)
+          if (!pe.detOnly) pe.dev.process(L.subarray(off, off + cn), R.subarray(off, off + cn), ctx)
         }
-        const detector = pe.detOnly ? pe.dev : pe.detectorEffect
-        detector?.process(st.detL.subarray(0, n), st.detR.subarray(0, n), ctx)
-        if (!pe.detOnly) pe.dev.process(L, R, ctx)
       }
       const target = pending.get(id)
       if (target) {

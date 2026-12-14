@@ -57,15 +57,46 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("lookaheadMs", "ms", 0, 10, 4), P("releaseMs", "ms", 10, 1000, 100)],
     { meters: ["reduction", "truePeak"] }),
   "stock.synth": dev("stock.synth", "instrument", 2,
-    [S("waveform", ["sine", "saw", "square", "triangle"]), P("cutoffHz", "Hz", 20, 20000, 4000),
-      P("resonance", "", 0, 1.5, 0.2), P("attackS", "s", 0, 5, 0.01), P("decayS", "s", 0, 5, 0.1),
-      P("sustain", "", 0, 1, 0.7), P("releaseS", "s", 0, 10, 0.3), P("glideMs", "ms", 0, 500, 0)]),
+    [S("waveform", ["sine", "saw", "square", "triangle", "pulse"]), P("cutoffHz", "Hz", 20, 20000, 4000),
+      P("resonance", "", 0, 1.5, 0.2), S("filterMode", ["lp", "hp", "bp"]),
+      P("attackS", "s", 0, 5, 0.01), P("decayS", "s", 0, 5, 0.1),
+      P("sustain", "", 0, 1, 0.7), P("releaseS", "s", 0, 10, 0.3), P("glideMs", "ms", 0, 500, 0),
+      S("osc2Wave", ["off", "sine", "saw", "square", "triangle", "pulse"]),
+      P("osc2DetuneCents", "cents", -2400, 2400, 0), P("osc2Level", "", 0, 1, 0),
+      P("unisonVoices", "", 1, 7, 1), P("unisonDetuneCents", "cents", 0, 100, 12),
+      P("unisonSpread", "", 0, 1, 0), P("subLevel", "", 0, 1, 0), P("noiseLevel", "", 0, 1, 0),
+      P("pulseWidth", "", 0.05, 0.95, 0.5),
+      P("filterEnvAmount", "Hz", -8000, 16000, 0), P("filterAttackS", "s", 0, 5, 0),
+      P("filterDecayS", "s", 0, 5, 0.1), P("filterSustain", "", 0, 1, 0),
+      P("filterReleaseS", "s", 0, 10, 0.2),
+      P("lfoRate", "Hz|division", 0.05, 40, 5), S("lfoShape", ["sine", "tri", "square", "s&h"]),
+      S("lfoDest", ["off", "pitch", "cutoff", "amp", "pulseWidth"]), P("lfoAmount", "cents", 0, 4800, 0),
+      P("velCutoff", "cents", 0, 4800, 0),
+      P("pitchEnvAmount", "st", -48, 48, 0), P("pitchEnvDecayMs", "ms", 1, 2000, 100)]),
   "stock.drum": dev("stock.drum", "instrument", 1,
-    [P("pitchHz", "Hz", 20, 2000, 60), P("pitchDecayMs", "ms", 0, 500, 40),
-      P("noise", "", 0, 1, 0.3), P("noiseDecayMs", "ms", 0, 500, 80)]),
+    [P("pitchHz", "Hz", 20, 12000, 60), P("pitchDecayMs", "ms", 0, 500, 40),
+      P("bodyDecayMs", "ms", 0, 2000, 80), P("noise", "", 0, 1, 0.3), P("noiseDecayMs", "ms", 0, 500, 80),
+      P("toneHz", "Hz", 0, 20000, 0), S("mode", ["kick", "snare", "clap", "hat", "tom"]),
+      P("velPitch", "st", 0, 24, 0), P("velDecay", "", 0, 1, 0)]),
   "stock.sampler": dev("stock.sampler", "instrument", 1,
-    [P("tuningSt", "st", -24, 24, 0), P("attackMs", "ms", 0, 1000, 0),
-      P("releaseMs", "ms", 0, 10000, 200), P("chokeGroup", "", 0, 127, 0)]),
+    [P("tuningSt", "st", -24, 24, 0), P("rootPitch", "note", 0, 127, 60), P("attackMs", "ms", 0, 1000, 0),
+      P("releaseMs", "ms", 0, 10000, 200), P("chokeGroup", "", 0, 127, 0),
+      P("startMs", "ms", 0, 600000, 0), P("endMs", "ms", 0, 600000, 0), B("loop"),
+      P("loopStartMs", "ms", 0, 600000, 0), B("reverse"), P("gainDb", "dB", -24, 24, 0),
+      P("velocityCurve", "", 0.1, 4, 1)]),
+  "stock.gate": dev("stock.gate", "effect", 2,
+    [P("thresholdDbfs", "dBFS", -60, 0, -40), P("attackMs", "ms", 0, 200, 1), P("holdMs", "ms", 0, 1000, 50),
+      P("releaseMs", "ms", 1, 2000, 100), P("rangeDb", "dB", -100, 0, -80)],
+    { sidechain: true, meters: ["gainReduction"] }),
+  "stock.chorus": dev("stock.chorus", "effect", 2,
+    [P("rateHz", "Hz", 0.05, 10, 0.5), P("depthMs", "ms", 0, 20, 3), P("voices", "", 1, 4, 2),
+      P("mix", "", 0, 1, 0.5), B("stereo", true)]),
+  "stock.tape": dev("stock.tape", "effect", 2,
+    [P("driveDb", "dB", 0, 36, 0), P("wowDepthMs", "ms", 0, 10, 0), P("wowRateHz", "Hz", 0.05, 10, 0.5),
+      P("flutterDepthMs", "ms", 0, 3, 0), P("flutterRateHz", "Hz", 1, 20, 8), P("hissLevel", "", 0, 1, 0),
+      P("toneHz", "Hz", 500, 20000, 20000)]),
+  "stock.bitcrusher": dev("stock.bitcrusher", "effect", 2,
+    [P("bits", "bits", 1, 16, 8), P("downsample", "x", 1, 64, 1), P("mix", "", 0, 1, 1)]),
 }
 
 export function describe(id: string): DeviceDescriptor | undefined {
@@ -91,7 +122,7 @@ function paramError(p: ParamSpec, value: number | string | boolean | undefined, 
     const ok = typeof value === "string" && p.unit.split("|").includes(value)
     return ok ? undefined : `${p.name} ${String(value)} not in ${p.unit}`
   }
-  if (p.unit === "ms|division" && typeof value === "string") {
+  if (p.unit.endsWith("|division") && typeof value === "string") {
     try { divisionMs(value, bpm) } catch { return `bad division ${value}` }
     return undefined
   }
@@ -145,7 +176,7 @@ function tailOf(d: Device, bpm: number): number {
     case "stock.synth":
       return num(p.releaseS, 0.3) * 1000
     case "stock.drum":
-      return 3 * Math.max(num(p.pitchDecayMs, 40), num(p.noiseDecayMs, 80))
+      return 3 * Math.max(num(p.pitchDecayMs, 40), num(p.bodyDecayMs, 80), num(p.noiseDecayMs, 80))
     case "stock.sampler":
       return num(p.releaseMs, 200)
     default:
@@ -455,8 +486,10 @@ export function validateMix(score: Score): string[] {
     if (l.unit !== "normalized" && l.unit !== p.unit)
       errors.push(`automation ${l.id}: unit ${l.unit} != ${p.unit}`)
     if (l.parameter === "lookaheadMs") errors.push(`automation ${l.id}: cannot change processing latency`)
-    if (l.curve !== "step" && l.curve !== "linear") errors.push(`automation ${l.id}: bad curve`)
-    if (p.auto === "step" && l.curve !== "step") errors.push(`automation ${l.id}: requires step curve`)
+    const curve = l.curve as string
+    if (!["step", "linear", "exp", "log", "scurve", "hold"].includes(curve))
+      errors.push(`automation ${l.id}: bad curve`)
+    if (p.auto === "step" && curve !== "step") errors.push(`automation ${l.id}: requires step curve`)
     let last = -1
     for (const pt of l.points ?? []) {
       if (!Number.isFinite(pt.tick) || !Number.isFinite(pt.value))

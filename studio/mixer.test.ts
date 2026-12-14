@@ -317,3 +317,44 @@ test("sidechain edge aligns the key to the owner's main input and exposes its ta
   expect(node(g, "owner").pathMs).toBe(4)
   expect(validateMix(s)).toEqual([])
 })
+test("new stock devices and expanded params describe and resolve", () => {
+  for (const id of ["stock.gate", "stock.chorus", "stock.tape", "stock.bitcrusher"]) {
+    expect(describe(id)).toBeDefined()
+    const r = resolveParams(id, {})
+    const spec = describe(id)!
+    expect(Object.keys(r).sort()).toEqual(spec.params.map((p) => p.name).sort())
+  }
+  expect(describe("stock.gate")!.sidechain).toBe(true)
+  expect(describe("stock.drum")!.params.find((p) => p.name === "bodyDecayMs")!.def).toBe(80)
+  expect(describe("stock.drum")!.params.find((p) => p.name === "pitchHz")!.max).toBe(12000)
+  expect(describe("stock.drum")!.params.find((p) => p.name === "mode")!.unit).toBe("kick|snare|clap|hat|tom")
+  expect(describe("stock.sampler")!.params.find((p) => p.name === "rootPitch")!.def).toBe(60)
+  expect(describe("stock.synth")!.params.find((p) => p.name === "unisonVoices")!.def).toBe(1)
+  expect(resolveParams("stock.synth", { lfoRate: "1/8" }).lfoRate).toBe("1/8")
+  expect(resolveParams("stock.synth", { lfoRate: "8th" }).lfoRate).toBe(5)
+  expect(validateMix(base())).toEqual([])
+  const s = base()
+  s.devices!.push({ id: "gate", type: "stock.gate", params: { thresholdDbfs: -30, rangeDb: -40 }, key: { track: "kick", tap: "postInsert" } })
+  s.chains!.push({ id: "gate-chain", owner: "lead", order: ["gate"] })
+  s.automation!.push({ id: "gate-hold", device: "gate", parameter: "holdMs", unit: "ms", curve: "linear", points: [{ tick: 0, value: 50 }] })
+  expect(validateMix(s)).toEqual([])
+})
+
+test("automation validates linear/exp/log/scurve/hold curves", () => {
+  for (const curve of ["linear", "exp", "log", "scurve", "hold", "step"]) {
+    const s = base()
+    ;(s.automation![0] as { curve: string }).curve = curve
+    expect(validateMix(s)).toEqual([])
+  }
+  const bad = base()
+  ;(bad.automation![0] as { curve: string }).curve = "bogus"
+  expect(validateMix(bad).some((e) => e.includes("bad curve"))).toBe(true)
+  // Step params still require the step curve.
+  const step = base()
+  step.devices!.push({ id: "g", type: "stock.gain", params: {} })
+  step.chains!.push({ id: "c-g", owner: "lead", order: ["g"] })
+  step.automation!.push({ id: "a-mono", device: "g", parameter: "mono", unit: "bool", curve: "linear", points: [{ tick: 0, value: 1 }] })
+  expect(validateMix(step).some((e) => e.includes("requires step curve"))).toBe(true)
+  ;(step.automation!.at(-1) as { curve: string }).curve = "step"
+  expect(validateMix(step)).toEqual([])
+})
