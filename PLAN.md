@@ -56,7 +56,11 @@ Do not claim first-of-kind status.
 
 ## Working proofs
 
-Run `bun test` for score and MIDI tests without audio rendering. The
+Implementation uses strict TypeScript on Bun. `bun run soundloop describe`
+lists the currently connected operations; the signatures below are design
+targets. See README for native integration and verification limits.
+
+Run `bun test` for the local suite without audio playback or bouncing. The
 separate `bun run render` demo uses PsychoScript for the score,
 render decisions, measurement-driven gain correction and rollback checks.
 Bun exposes bounded host calls. FFmpeg is the baseline renderer. This demo

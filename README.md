@@ -1,7 +1,64 @@
 # Soundloop
 
-An agent-native audio workstation experiment. See [PLAN.md](PLAN.md) for the
-proposed architecture, related projects and first production milestone.
+An agent-native audio workstation in TypeScript. Bun hosts confined
+PsychoScript scores, local projects, a CLI and a stdio MCP server.
+[PLAN.md](PLAN.md) covers the architecture and remaining acceptance checks.
+
+## Start a project without rendering
+
+```sh
+bun install
+bun run typecheck
+bun run soundloop describe
+bun run soundloop new studio/drop.js
+bun run soundloop list
+```
+
+Use the returned session ID in place of `ID`. Commands take one JSON object;
+`describe` lists the inputs shared by the CLI and MCP. The host stores
+sessions under `.soundloop/` or `SOUNDLOOP_HOME`.
+
+```sh
+bun run soundloop read '{"session":"ID"}'
+bun run soundloop snapshot '{"session":"ID","name":"A"}'
+bun run soundloop plan '{"session":"ID","tap":"premaster"}'
+bun run soundloop device '{"type":"stock.delay"}'
+```
+
+To create take B, use the current revision from `read` in place of `REV`.
+The `script` tool passes an isolated score copy and `music` helpers to
+PsychoScript. Only the returned changes are committed, in one transaction.
+
+```sh
+bun run soundloop script '{"session":"ID","base":"REV","requestId":"delay-01","source":"const p=score.patterns.find(p=>p.id===\"drop-bass\"); p.notes[1].at+=240; return {replace:[{kind:\"pattern\",...p}]}"}'
+bun run soundloop diff '{"session":"ID","before":"REV","after":"NEW_REV"}'
+```
+
+For MCP, start `bun studio/cli.ts mcp` from this directory. `create` takes
+PsychoScript source directly. Local-only commands `new`, `import`, `unpack`
+and `monitor` accept paths or device controls outside the MCP interface.
+See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
+
+## Capabilities and limits
+
+- `pack` collects reachable score revisions and available assets. Reopen with
+  `bun run soundloop unpack <bundle.json>`. `midi` exports an editable score.
+- `bun run soundloop import ID sample.wav` adds media by digest. Set a
+  `stock.sampler` device's `asset` to that digest. FLAC indexing is supported;
+  sampler playback currently requires WAV at the session rate (48 kHz).
+- `bounce` explicitly requests stock DSP output. Select a track, return,
+  `premaster` or `master` tap. Use `inspect`, `fingerprint`, `compare`,
+  `verify` or `sheet` on WAV IDs. True peak is an estimate; the stock
+  limiter does not certify a delivery ceiling. `plan` only computes metadata.
+- `monitor ID 9 17` is an opt-in Linux loop preview via `aplay`. It prepares
+  committed revisions in advance, not a native low-latency audio callback.
+  Neither playback nor DSP output has passed audio acceptance tests yet.
+- `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog (see
+  `studio/packages.ts`). Installation caches digest-checked artifacts, not
+  arbitrary executable code. There is no hosted catalog bundled here.
+- `engine` reports UAPMD binaries on PATH. The adapter targets existing UAPMD
+  projects. Full native sequencing, external plugin hosting, live transport
+  and cross-platform device integration are pending.
 
 ## Develop and export MIDI
 
@@ -41,7 +98,7 @@ To try a variation, edit the script and run with a new directory name:
 
 ```sh
 cd studio
-bun render.mjs mix.js take2 pulse.wav air.wav sub.wav bells.wav
+bun render.ts mix.js take2 pulse.wav air.wav sub.wav bells.wav
 ```
 
 ## Archived synth experiment (optional, separate from Soundloop)

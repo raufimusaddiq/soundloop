@@ -1,0 +1,44 @@
+# Mix
+
+Check routing, kick/bass timing, gain structure, mono compatibility and
+masking; return before/after measurements and the changed IDs.
+
+## Inputs
+
+- Score with tracks, buses, sends, returns and sidechain keys.
+- The problem to solve (muddiness, level, mono fold-down, ducking).
+
+## Tool calls
+
+1. Read routing first: input → trim → ordered inserts → fader → pan → bus.
+   Pre-fader sends tap after inserts; post-fader follows level and pan; mute
+   silences both. Solo must preserve necessary keys, buses and returns.
+2. Timing: compare kick and bass energy around attacks (aligned stems).
+   Overlap alone does not prove masking; check whether ducking is triggered
+   by the sidechain key, not by level alone.
+3. Gain: trim/fader per track; meter input, post-insert, post-fader and
+   master separately. Sum in floating point, no automatic normalization.
+4. Mono: fold down and inspect correlation and mid/side energy ratio; equal
+   pan for mono sources, balance for stereo.
+5. Masking: level-matched A/B of the same range with and without the fix
+   (`audio.diff` aligned by beat or markers; raw levels preserved, matched
+   tonal deltas separate).
+6. Commit the edit as one change set against one base revision: replaces,
+   chains, sends, returns; reject external routing cycles; feedback below
+   unity for stock delay.
+7. Re-render the affected range and re-measure. Never reuse approximate
+   preview audio for delivery.
+
+## Stopping conditions
+
+- Requested check passes (masking resolved, mono-safe, levels within target)
+  → stop; do not optimize a proxy metric further.
+- Missing device, port or capability → report the gap with IDs.
+- Two mixes meet the technical brief but differ in taste → preserve both.
+
+## Outputs
+
+- Changed IDs: effects, chains, sends, returns, automation lanes.
+- Before/after measurements per requested feature (LUFS, true peak,
+  correlation, band energy, gain reduction where exposed).
+- Which tap was measured; no inference of internal plugin state from master.

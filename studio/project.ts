@@ -1,0 +1,378 @@
+// Portable project store (PLAN §3): content-addressed objects, immutable
+// revisions, atomic manifest under a single-writer lock, request idempotence.
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { validateMix } from "./mixer.ts"
+import { validateScore } from "./score.ts"
+import type { Device, Pattern, Score, Track } from "./types.ts"
+
+type Named = { id: string }
+
+export type Entity =
+  | ({ kind: "pattern" } & Pattern)
+  | ({ kind: "track" } & Track)
+  | ({ kind: "device" } & Device)
+  | ({ kind: "chain" } & NonNullable<Score["chains"]>[number])
+  | ({ kind: "send" } & NonNullable<Score["sends"]>[number])
+  | ({ kind: "return" } & NonNullable<Score["returns"]>[number])
+  | ({ kind: "automation" } & NonNullable<Score["automation"]>[number])
+  | ({ kind: "asset" } & NonNullable<Score["assets"]>[number])
+  | ({ kind: "package" } & NonNullable<Score["packages"]>[number])
+export type EntityKind = Entity["kind"]
+
+export interface Removal {
+  kind: EntityKind
+  id: string
+}
+export interface EditInput {
+  base: string
+  requestId: string
+  replace?: Entity[]
+  remove?: Removal[]
+  bpm?: number
+}
+
+export interface Change {
+  kind: string
+  id: string
+  path: string
+  op: "add" | "remove" | "change"
+  from?: unknown
+  to?: unknown
+}
+
+export class ProjectError extends Error {
+  constructor(readonly code: string, message: string, readonly head?: string) {
+    super(message)
+  }
+}
+
+const FIELD: Record<EntityKind, keyof Score> = {
+  pattern: "patterns", track: "tracks", device: "devices", chain: "chains",
+  send: "sends", "return": "returns", automation: "automation", asset: "assets", package: "packages",
+}
+
+// RFC 8785-shaped canonical JSON: sorted object keys, ES number serialization.
+function sortDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortDeep)
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = Object.create(null)
+    for (const key of Object.keys(value).sort()) out[key] = sortDeep((value as Record<string, unknown>)[key])
+    return out
+  }
+  return value
+}
+export const canonical = (value: unknown): string => JSON.stringify(sortDeep(value))
+const sha256 = (text: string): string => new Bun.CryptoHasher("sha256").update(text).digest("hex")
+
+// Durable CAS write: skip identical content, else fsync tmp, atomic rename,
+// then fsync the containing directory so the rename itself survives a crash.
+function save(file: string, content: string): void {
+  if (existsSync(file) && readFileSync(file, "utf8") === content) return
+  const dir = dirname(file)
+  mkdirSync(dir, { recursive: true })
+  const tmp = `${file}.tmp`
+  const fd = openSync(tmp, "w")
+  try {
+    writeSync(fd, content)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tmp, file)
+  const dfd = openSync(dir, "r")
+  try {
+    fsyncSync(dfd)
+  } finally {
+    closeSync(dfd)
+  }
+}
+
+interface Manifest {
+  format: 1
+  head: string
+  snapshots: Record<string, string>
+  requests: Record<string, { hash: string; revision: string }>
+}
+
+function getRows(score: Score, kind: EntityKind): Named[] {
+  return (score[FIELD[asKind(kind)]] as Named[] | undefined) ?? []
+}
+export function validate(score: Score): void {
+  validateScore(score)
+  for (const asset of score.assets ?? []) {
+    if (typeof asset.hash !== "string" || !HEX64.test(asset.hash))
+      throw Error("Invalid asset digest")
+  }
+  const errors = validateMix(score)
+  if (errors.length) throw Error(errors.join("; "))
+}
+
+const HEX64 = /^[0-9a-f]{64}$/
+let lockSeq = 0
+
+// Trust-boundary validation. FIELD is a plain record, so prototype members
+// ("constructor", "toString") must not pass for entity kinds.
+function asKind(value: unknown): EntityKind {
+  if (typeof value === "string" && Object.hasOwn(FIELD, value)) return value as EntityKind
+  throw new ProjectError("BAD_KIND", `unknown entity kind: ${String(value)}`)
+}
+function asId(value: unknown, what: string): string {
+  if (typeof value === "string" && value.trim()) return value
+  throw new ProjectError("BAD_ID", `invalid ${what} id: ${String(value)}`)
+}
+function asName(value: string, what: string): string {
+  if (typeof value === "string" && value.trim()) return value
+  throw new ProjectError("BAD_NAME", `invalid ${what} name: ${String(value)}`)
+}
+
+function setRows(score: Score, kind: EntityKind, rows: Named[]): void {
+  ;(score as unknown as Record<string, Named[]>)[FIELD[asKind(kind)]] = rows
+}
+function applyEntity(score: Score, e: Entity): Score {
+  const { kind, ...entity } = e
+  // Copy-on-write: getRows validates the kind; never mutate the array the
+  // previous score shares, and clone the entity so callers cannot reach in.
+  const rows = [...getRows(score, kind)]
+  const id = asId(entity.id, kind)
+  const copy = structuredClone(entity)
+  const at = rows.findIndex((r) => r.id === id)
+  if (at >= 0) rows[at] = copy
+  else rows.push(copy)
+  const draft: Score = { ...score }
+  setRows(draft, kind, rows)
+  return draft
+}
+
+const isNamed = (v: unknown): v is Named =>
+  typeof v === "object" && v !== null && typeof (v as Named).id === "string"
+const sub = (path: string, key: string): string => (path ? `${path}.${key}` : key)
+
+function walk(out: Change[], kind: string, id: string, path: string, a: unknown, b: unknown): void {
+  if (canonical(a) === canonical(b)) return
+  const bothArrays = Array.isArray(a) && Array.isArray(b)
+  if (bothArrays && a.every(isNamed) && b.every(isNamed)) {
+    const ma = new Map((a as Named[]).map((x) => [x.id, x] as const))
+    const mb = new Set((b as Named[]).map((x) => x.id))
+    for (const x of b as Named[]) walk(out, kind, id, sub(path, x.id), ma.get(x.id), x)
+    for (const x of a as Named[]) if (!mb.has(x.id)) walk(out, kind, id, sub(path, x.id), x, undefined)
+    return
+  }
+  if (bothArrays) {
+    for (let i = 0; i < Math.max(a.length, b.length); i++) walk(out, kind, id, sub(path, String(i)), a[i], b[i])
+    return
+  }
+  if (typeof a === "object" && a !== null && typeof b === "object" && b !== null) {
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)]))
+      walk(out, kind, id, sub(path, k), (a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])
+    return
+  }
+  out.push({ kind, id, path, op: "change", from: a, to: b })
+}
+
+export class Project {
+  private constructor(readonly dir: string) {}
+
+  static create(dir: string, score: Score): Project {
+    mkdirSync(dir, { recursive: true })
+    if (existsSync(join(dir, "project.json")))
+      throw new ProjectError("EXISTS", `project already exists at ${dir}`)
+    validate(score)
+    const project = new Project(dir)
+    const unlock = project.lock()
+    try {
+      // Recheck under the lock: another writer may have created it since the
+      // fast check above.
+      if (existsSync(join(dir, "project.json")))
+        throw new ProjectError("EXISTS", `project already exists at ${dir}`)
+      const head = project.putScore(score, null)
+      project.saveManifest({ format: 1, head, snapshots: {}, requests: {} })
+    } finally {
+      unlock()
+    }
+    return project
+  }
+
+  static open(dir: string): Project {
+    const project = new Project(dir)
+    project.manifest() // throws NO_PROJECT / FORMAT if not openable
+    return project
+  }
+
+  head(): string {
+    return this.manifest().head
+  }
+
+  read(revision = this.head()): Score {
+    if (!HEX64.test(revision)) throw new ProjectError("BAD_REVISION", `revision ${revision} is not a digest`)
+    const file = join(this.dir, "revisions", `${revision}.json`)
+    if (!existsSync(file)) throw new ProjectError("UNKNOWN_REVISION", `no revision ${revision}`)
+    const text = readFileSync(file, "utf8")
+    if (sha256(text) !== revision)
+      throw new ProjectError("CORRUPT", `revision ${revision} does not match its digest`)
+    const rev = JSON.parse(text) as { parent: string | null; score: string }
+    if (rev.parent !== null && !(typeof rev.parent === "string" && HEX64.test(rev.parent)))
+      throw new ProjectError("CORRUPT", `revision ${revision} has a bad parent`)
+    if (typeof rev.score !== "string" || !HEX64.test(rev.score))
+      throw new ProjectError("CORRUPT", `revision ${revision} has a bad score digest`)
+    const objFile = join(this.dir, "objects", rev.score)
+    if (!existsSync(objFile)) throw new ProjectError("CORRUPT", `missing object ${rev.score}`)
+    const objText = readFileSync(objFile, "utf8")
+    if (sha256(objText) !== rev.score)
+      throw new ProjectError("CORRUPT", `object ${rev.score} does not match its digest`)
+    return JSON.parse(objText) as Score
+  }
+
+  edit(input: EditInput): string {
+    const { base, requestId, replace, remove, bpm } = input
+    return this.commit(base, requestId, { base, replace, remove, bpm }, (score) => {
+      let next = score
+      for (const rem of remove ?? []) {
+        const kind = asKind(rem.kind)
+        const id = asId(rem.id, kind)
+        const rows = getRows(next, kind)
+        const kept = rows.filter((r) => r.id !== id)
+        if (kept.length === rows.length) throw new ProjectError("NO_ENTITY", `no ${kind} ${id}`)
+        const draft: Score = { ...next }
+        setRows(draft, kind, kept)
+        next = draft
+      }
+      for (const e of replace ?? []) next = applyEntity(next, e)
+      if (bpm !== undefined) next = { ...next, bpm }
+      validate(next)
+      return next
+    })
+  }
+
+  snapshot(name: string): string {
+    asName(name, "snapshot")
+    const unlock = this.lock()
+    try {
+      const m = this.manifest()
+      m.snapshots[name] = m.head
+      this.saveManifest(m)
+      return m.head
+    } finally {
+      unlock()
+    }
+  }
+
+  restore(name: string, base: string, requestId: string): string {
+    asName(name, "snapshot")
+    return this.commit(base, requestId, { base, snapshot: name }, () => {
+      const snap = this.manifest().snapshots[name]
+      if (typeof snap !== "string") throw new ProjectError("UNKNOWN_SNAPSHOT", `no snapshot ${name}`)
+      return this.read(snap)
+    })
+  }
+
+  diff(a: string, b: string): Change[] {
+    const A = this.read(a)
+    const B = this.read(b)
+    const out: Change[] = []
+    if (A.bpm !== B.bpm) out.push({ kind: "score", id: "", path: "bpm", op: "change", from: A.bpm, to: B.bpm })
+    for (const kind of Object.keys(FIELD) as EntityKind[]) {
+      const ma = new Map(getRows(A, kind).map((r) => [r.id, r] as const))
+      const mb = new Map(getRows(B, kind).map((r) => [r.id, r] as const))
+      for (const [id, ea] of ma) if (!mb.has(id)) out.push({ kind, id, path: "", op: "remove", from: ea })
+      for (const [id, eb] of mb) {
+        const ea = ma.get(id)
+        if (!ea) out.push({ kind, id, path: "", op: "add", to: eb })
+        else walk(out, kind, id, "", ea, eb)
+      }
+    }
+    return out
+  }
+
+  // Write object then revision (content-addressed), then the manifest.
+  private putScore(score: Score, parent: string | null): string {
+    const canonicalScore = canonical(score)
+    const objectHash = sha256(canonicalScore)
+    save(join(this.dir, "objects", objectHash), canonicalScore)
+    const revision = canonical({ parent, score: objectHash })
+    const id = sha256(revision)
+    save(join(this.dir, "revisions", `${id}.json`), revision)
+    return id
+  }
+
+  private commit(base: string, requestId: string, payload: unknown, mutate: (score: Score) => Score): string {
+    if (!requestId.trim()) throw new ProjectError("BAD_REQUEST_ID", "requestId must be non-empty")
+    const unlock = this.lock()
+    try {
+      const m = this.manifest()
+      const hash = sha256(canonical(payload))
+      const seen = m.requests[requestId]
+      if (seen) {
+        if (seen.hash !== hash)
+          throw new ProjectError("CONFLICT", `requestId ${requestId} was used with a different payload`, m.head)
+        return seen.revision
+      }
+      if (base !== m.head) throw new ProjectError("STALE_REVISION", `base ${base} is not head ${m.head}`, m.head)
+      const current = this.read(base)
+      const next = mutate(current)
+      if (canonical(next) === canonical(current)) {
+        m.requests[requestId] = { hash, revision: base }
+        this.saveManifest(m)
+        return base
+      }
+      const revision = this.putScore(next, base)
+      m.head = revision
+      m.requests[requestId] = { hash, revision }
+      this.saveManifest(m)
+      return revision
+    } finally {
+      unlock()
+    }
+  }
+
+  private manifest(): Manifest {
+    const file = join(this.dir, "project.json")
+    if (!existsSync(file)) throw new ProjectError("NO_PROJECT", `no project at ${this.dir}`)
+    const m = JSON.parse(readFileSync(file, "utf8")) as Manifest
+    if (m.format !== 1) throw new ProjectError("FORMAT", `unsupported format ${m.format}`)
+    if (!HEX64.test(m.head)) throw new ProjectError("CORRUPT", `manifest head ${m.head} is not a digest`)
+    // Null-prototype records: "constructor"/"__proto__" become ordinary keys
+    // and lookups cannot see inherited members.
+    const bare = <T>(rec: Record<string, T> | undefined): Record<string, T> =>
+      Object.assign(Object.create(null) as Record<string, T>, rec ?? {})
+    return { ...m, snapshots: bare(m.snapshots), requests: bare(m.requests) }
+  }
+
+  private saveManifest(m: Manifest): void {
+    save(join(this.dir, "project.json"), JSON.stringify(m, null, 2))
+  }
+
+  // Never steal a live writer's lock just because the commit is slow.
+  private lock(): () => void {
+    const file = join(this.dir, ".lock")
+    const held = statSync(file, { throwIfNoEntry: false })
+    if (held && Date.now() - held.mtimeMs > 5_000) {
+      const owner = readFileSync(file, "utf8")
+      const pid = Number(owner.split("-")[0])
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        try { process.kill(pid, 0) } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH" && readFileSync(file, "utf8") === owner)
+            unlinkSync(file)
+        }
+      }
+    }
+    const token = `${process.pid}-${Date.now()}-${++lockSeq}`
+    try {
+      const fd = openSync(file, "wx")
+      try { writeSync(fd, token) } finally { closeSync(fd) }
+    } catch {
+      throw new ProjectError("LOCKED", `project ${this.dir} is locked`)
+    }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      try {
+        // Unlink only our own lock: a stale reclaimer may have replaced it.
+        if (readFileSync(file, "utf8") === token) unlinkSync(file)
+      } catch {
+        /* lock file already gone */
+      }
+    }
+  }
+}

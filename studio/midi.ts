@@ -1,12 +1,13 @@
-import { expandScore, PPQ } from "./score.mjs"
+import { expandScore, PPQ } from "./score.ts"
+import type { Score } from "./types.ts"
 
-function vlq(value) {
+function vlq(value: number): number[] {
   const bytes = [value & 127]
   while ((value >>>= 7)) bytes.unshift(128 | (value & 127))
   return bytes
 }
 
-function chunk(tag, bytes) {
+function chunk(tag: string, bytes: number[]): Buffer {
   const data = Buffer.alloc(8 + bytes.length)
   data.write(tag, 0, "ascii")
   data.writeUInt32BE(bytes.length, 4)
@@ -14,14 +15,15 @@ function chunk(tag, bytes) {
   return data
 }
 
-function midiTrack({ name, notes }, channel) {
+function midiTrack({ name, notes }: { name: string; notes: { at: number; pitch: number; duration: number; velocity: number }[] }, channel: number): Buffer {
   const label = Buffer.from(name)
   const data = [0, 0xff, 3, ...vlq(label.length), ...label]
-  const events = []
-  const ends = new Map()
+  const events: [number, number, number, number][] = []
+  const ends = new Map<number, number>()
   for (const { at, pitch, duration, velocity } of notes) {
     // Note-off events cannot address individual overlapping voices in MIDI 1.
-    if (at < ends.get(pitch))
+    const end = ends.get(pitch)
+    if (end !== undefined && at < end)
       throw Error(`Overlapping pitch ${pitch} on ${name} at tick ${at}`)
     ends.set(pitch, at + duration)
     events.push([at, 0x90 | channel, pitch, velocity],
@@ -37,9 +39,10 @@ function midiTrack({ name, notes }, channel) {
   return chunk("MTrk", data)
 }
 
-export function encodeMidi(score) {
+export function encodeMidi(score: unknown): Buffer {
   const tracks = expandScore(score)
-  const tempo = Math.round(60_000_000 / score.bpm)
+  const bpm = (score as Score).bpm
+  const tempo = Math.round(60_000_000 / bpm)
   const header = chunk("MThd", [0, 1, 0, tracks.length + 1, PPQ >> 8, PPQ & 255])
   const conductor = chunk("MTrk", [
     0, 0xff, 0x51, 3, tempo >> 16, (tempo >> 8) & 255, tempo & 255,

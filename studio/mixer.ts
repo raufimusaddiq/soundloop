@@ -1,0 +1,477 @@
+// studio/mixer.ts — §7 mixer and §2 graph compilation. Pure data; no audio.
+// premaster and master are implicit nodes; master rack = chain owner "master".
+import type { Device, Params, Score, Track } from "./types.ts"
+
+// ---- stock rack (§7) -----------------------------------------------------
+
+export interface ParamSpec { name: string; unit: string; min: number; max: number; def: number; auto: boolean | "step" }
+export interface DeviceDescriptor {
+  id: string; kind: "effect" | "instrument"; channels: 1 | 2
+  latencyMs: number; tailMs: number; sidechain: boolean
+  meters: string[]; params: ParamSpec[]
+}
+
+const P = (name: string, unit: string, min: number, max: number, def: number): ParamSpec =>
+  ({ name, unit, min, max, def, auto: true })
+const B = (name: string, def = false): ParamSpec =>
+  ({ name, unit: "bool", min: 0, max: 1, def: def ? 1 : 0, auto: "step" })
+const S = (name: string, choices: string[]): ParamSpec =>
+  ({ name, unit: choices.join("|"), min: 0, max: 0, def: 0, auto: "step" })
+
+const dev = (
+  id: string,
+  kind: "effect" | "instrument",
+  channels: 1 | 2,
+  params: ParamSpec[],
+  extra: Partial<DeviceDescriptor> = {},
+): DeviceDescriptor =>
+  ({ id, kind, channels, latencyMs: 0, tailMs: 0, sidechain: false, meters: [], params, ...extra })
+
+const STOCK: Record<string, DeviceDescriptor> = {
+  "stock.gain": dev("stock.gain", "effect", 2,
+    [P("trimDb", "dB", -24, 24, 0), P("width", "x", 0, 2, 1), B("mono"), B("invertL"), B("invertR")],
+    { meters: ["peak", "correlation"] }),
+  "stock.eq": dev("stock.eq", "effect", 2,
+    [P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 20, 20000, 20000),
+      P("bellGainDb", "dB", -24, 24, 0), P("bellHz", "Hz", 20, 20000, 1000), P("bellQ", "", 0.1, 10, 1)]),
+  "stock.compressor": dev("stock.compressor", "effect", 2,
+    [P("thresholdDbfs", "dBFS", -60, 0, -18), P("ratio", "x", 1, 20, 4), P("kneeDb", "dB", 0, 24, 0),
+      P("attackMs", "ms", 0, 200, 10), P("releaseMs", "ms", 1, 2000, 120), P("makeupDb", "dB", -24, 24, 0),
+      P("detectorHpHz", "Hz", 0, 2000, 0), P("mix", "", 0, 1, 1)],
+    { sidechain: true, meters: ["gainReduction"] }),
+  "stock.delay": dev("stock.delay", "effect", 2,
+    [P("time", "ms|division", 0, 2000, 250), P("feedback", "x", 0, 0.95, 0.3), B("pingPong"),
+      P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 200, 20000, 20000), P("mix", "", 0, 1, 1)],
+    { meters: ["echoSpacing"] }),
+  "stock.reverb": dev("stock.reverb", "effect", 2,
+    [S("algorithm", ["room", "plate"]), P("preDelayMs", "ms", 0, 500, 20), P("decayS", "s", 0.05, 30, 1.5),
+      P("dampingDb", "dB", 0, 24, 6), P("lowCutHz", "Hz", 20, 2000, 200), P("width", "x", 0, 2, 1),
+      P("mix", "", 0, 1, 1)],
+    { meters: ["tailLength"] }),
+  "stock.saturation": dev("stock.saturation", "effect", 2,
+    [S("mode", ["soft", "hard"]), P("driveDb", "dB", -12, 24, 6), P("toneHz", "Hz", 100, 20000, 5000),
+      B("oversample"), P("outputDb", "dB", -24, 24, 0), P("mix", "", 0, 1, 1)],
+    { meters: ["harmonics"] }),
+  "stock.limiter": dev("stock.limiter", "effect", 2,
+    [P("inputGainDb", "dB", -24, 24, 0), P("ceilingDbtp", "dBTP", -12, 0, -1),
+      P("lookaheadMs", "ms", 0, 10, 4), P("releaseMs", "ms", 10, 1000, 100)],
+    { meters: ["reduction", "truePeak"] }),
+  "stock.synth": dev("stock.synth", "instrument", 2,
+    [S("waveform", ["sine", "saw", "square", "triangle"]), P("cutoffHz", "Hz", 20, 20000, 4000),
+      P("resonance", "", 0, 1.5, 0.2), P("attackS", "s", 0, 5, 0.01), P("decayS", "s", 0, 5, 0.1),
+      P("sustain", "", 0, 1, 0.7), P("releaseS", "s", 0, 10, 0.3), P("glideMs", "ms", 0, 500, 0)]),
+  "stock.drum": dev("stock.drum", "instrument", 1,
+    [P("pitchHz", "Hz", 20, 2000, 60), P("pitchDecayMs", "ms", 0, 500, 40),
+      P("noise", "", 0, 1, 0.3), P("noiseDecayMs", "ms", 0, 500, 80)]),
+  "stock.sampler": dev("stock.sampler", "instrument", 1,
+    [P("tuningSt", "st", -24, 24, 0), P("attackMs", "ms", 0, 1000, 0),
+      P("releaseMs", "ms", 0, 10000, 200), P("chokeGroup", "", 0, 127, 0)]),
+}
+
+export function describe(id: string): DeviceDescriptor | undefined {
+  return Object.hasOwn(STOCK, id) ? STOCK[id] : undefined
+}
+
+// Delay time as a note division: "1/8" eighth, "1/8." dotted, "1/8t" triplet.
+export function divisionMs(division: string, bpm: number): number {
+  const m = /^(\d+)\/(\d+)(\.?)(t?)$/.exec(division.trim())
+  if (!m || !Number.isSafeInteger(+m[1]) || !Number.isSafeInteger(+m[2]) ||
+      !+m[1] || !+m[2] || +m[1] > +m[2] || (m[3] && m[4])) throw Error(`bad division: ${division}`)
+  if (!(bpm > 0)) throw Error(`bad bpm for division: ${bpm}`)
+  const base = (60000 / bpm) * (4 * Number(m[1])) / Number(m[2])
+  return base * (m[3] ? 1.5 : 1) * (m[4] ? 2 / 3 : 1)
+}
+
+/** Error text for one param value against its spec; undefined when usable. */
+function paramError(p: ParamSpec, value: number | string | boolean | undefined, bpm: number): string | undefined {
+  if (value === undefined) return undefined
+  if (p.unit === "bool")
+    return typeof value === "boolean" ? undefined : `${p.name} ${String(value)} is not bool`
+  if (p.auto === "step" && p.unit !== "bool") {
+    const ok = typeof value === "string" && p.unit.split("|").includes(value)
+    return ok ? undefined : `${p.name} ${String(value)} not in ${p.unit}`
+  }
+  if (p.unit === "ms|division" && typeof value === "string") {
+    try { divisionMs(value, bpm) } catch { return `bad division ${value}` }
+    return undefined
+  }
+  return typeof value === "number" && Number.isFinite(value) && value >= p.min && value <= p.max
+    ? undefined
+    : `${p.name} ${String(value)} out of ${p.min}..${p.max}`
+}
+
+/** Spec default: bool → boolean, choice → its name, number → number. */
+function defaultOf(p: ParamSpec): number | string | boolean {
+  if (p.unit === "bool") return p.def !== 0
+  if (p.auto === "step" && p.unit !== "bool") return p.unit.split("|")[p.def]
+  return p.def
+}
+
+/** Fully populate one device's params: missing or invalid values fall back to the
+ *  schema default. Delay `time` stays an ms number or a division string ("1/8.").
+ *  Unknown keys pass through; unknown type throws like createDevice. */
+export function resolveParams(type: string, params: Params): Params {
+  const spec = describe(type)
+  if (!spec) throw Error(`unknown device type: ${type}`)
+  const out: Params = { ...params }
+  for (const p of spec.params) {
+    const v = params[p.name]
+    // Division check is format-only: bpm is not available here and only scales
+    // the result; validateMix reports bpm errors.
+    out[p.name] = v !== undefined && paramError(p, v, 120) === undefined ? v : defaultOf(p)
+  }
+  return out
+}
+
+const num = (v: number | string | boolean | undefined, def: number): number =>
+  typeof v === "number" && Number.isFinite(v) ? v : def
+
+// Reported processing latency per instance. Delay echoes and reverb tails are
+// musical, not latency; only limiter lookahead compensates.
+function latencyOf(d: Device): number {
+  return d.type === "stock.limiter" ? num(d.params.lookaheadMs, 4) : 0
+}
+
+function tailOf(d: Device, bpm: number): number {
+  const p = d.params
+  switch (d.type) {
+    case "stock.reverb":
+      return num(p.preDelayMs, 20) + num(p.decayS, 1.5) * 1000
+    case "stock.delay": {
+      const feedback = num(p.feedback, 0.3)
+      const echoes = feedback > 0 ? Math.ceil(Math.log(0.001) / Math.log(feedback)) : 1
+      return Math.min(10000, typeof p.time === "string" ? divisionMs(p.time, bpm) : num(p.time, 250)) * echoes
+    }
+    case "stock.synth":
+      return num(p.releaseS, 0.3) * 1000
+    case "stock.drum":
+      return 3 * Math.max(num(p.pitchDecayMs, 40), num(p.noiseDecayMs, 80))
+    case "stock.sampler":
+      return num(p.releaseMs, 200)
+    default:
+      return 0
+  }
+}
+
+// ---- graph (§2, §6) -------------------------------------------------------
+
+export interface GraphDevice {
+  id: string; type: string; params: Params
+  latencyMs: number; tailMs: number
+  key?: Device["key"]
+  automation: NonNullable<Score["automation"]>
+}
+export interface GraphNode {
+  id: string; kind: "track" | "return" | "premaster" | "master"
+  inserts: GraphDevice[]; output: string; gainDb: number; pan: number
+  latencyMs: number // own insert latency, ms
+  pathMs: number    // cumulative latency from source input to this output, ms
+  alignmentMs: number // delay to apply so paths merging at this output align
+  tailMs: number
+  silent: boolean   // own clips silenced by mute or solo-out
+  live: boolean     // node carries signal from an audible source
+}
+export interface GraphEdge {
+  from: string; to: string; via: "output" | "send" | "sidechain"
+  tap?: "postFader" | "postInsert"; gainDb?: number; device?: string; active: boolean
+  alignmentMs: number // delay applied along this edge so paths merging at `to` align
+}
+export interface CompiledGraph {
+  nodes: GraphNode[]; edges: GraphEdge[]
+  /** evaluation order, sources first; premaster before master, master last */
+  order: string[]
+}
+
+export function compileGraph(score: Score): CompiledGraph {
+  const tracks = new Map(score.tracks.map((t): [string, Track] => [t.id, t]))
+  const devices = new Map((score.devices ?? []).map((d): [string, Device] => [d.id, d]))
+  const chains = new Map<string, NonNullable<Score["chains"]>[number]>()
+  for (const c of score.chains ?? []) {
+    if (chains.has(c.owner)) throw Error(`duplicate chain owner: ${c.owner}`)
+    chains.set(c.owner, c)
+  }
+  const nodeIds = new Set([
+    ...tracks.keys(), ...(score.returns ?? []).map((r) => r.id), "premaster", "master",
+  ])
+  const need = (id: string | undefined, what: string): void => {
+    if (id === undefined || !nodeIds.has(id)) throw Error(`${what}: missing node ${id}`)
+  }
+  for (const t of score.tracks) if (t.output !== undefined) need(t.output, `track ${t.id} output`)
+  for (const r of score.returns ?? []) need(r.output, `return ${r.id} output`)
+  for (const c of score.chains ?? []) {
+    need(c.owner, `chain ${c.id} owner`)
+    for (const id of c.order)
+      if (!devices.has(id)) throw Error(`chain ${c.id}: missing device ${id}`)
+  }
+  for (const s of score.sends ?? []) {
+    need(s.from, `send ${s.id} from`)
+    need(s.to, `send ${s.id} to`)
+    if (s.from === s.to) throw Error(`send ${s.id}: self-loop`)
+  }
+  const ownerOf = (deviceId: string): string | undefined => {
+    for (const c of chains.values()) if (c.order.includes(deviceId)) return c.owner
+    return undefined
+  }
+  for (const d of score.devices ?? []) {
+    if (d.key && !ownerOf(d.id)) throw Error(`keyed device ${d.id} is not in any chain`)
+    if (d.key && !tracks.has(d.key.track)) throw Error(`device ${d.id}: key track missing ${d.key.track}`)
+  }
+  const anySolo = score.tracks.some((t) => t.solo)
+
+  const insertsFor = (owner: string): GraphDevice[] =>
+    (chains.get(owner)?.order ?? []).map((id): GraphDevice => {
+      const d = devices.get(id)!
+      return {
+        id, type: d.type, params: d.params,
+        latencyMs: latencyOf(d), tailMs: tailOf(d, score.bpm),
+        key: d.key,
+        automation: (score.automation ?? []).filter((l) => l.device === id),
+      }
+    })
+
+  const nodes: GraphNode[] = []
+  const add = (id: string, kind: GraphNode["kind"], output: string, gainDb: number, pan: number, silent: boolean): void => {
+    const inserts = insertsFor(id)
+    nodes.push({
+      id, kind, inserts, output, gainDb, pan,
+      latencyMs: inserts.reduce((s, d) => s + d.latencyMs, 0),
+      pathMs: 0, alignmentMs: 0,
+      tailMs: inserts.reduce((m, d) => m + d.tailMs, 0),
+      silent, live: false,
+    })
+  }
+  for (const t of score.tracks)
+    add(t.id, "track", t.output ?? "premaster", t.gainDb ?? 0, t.pan ?? 0,
+      !!(t.mute || (anySolo && !t.solo)))
+  for (const r of score.returns ?? [])
+    add(r.id, "return", r.output, r.gainDb ?? 0, 0, false)
+  add("premaster", "premaster", "master", 0, 0, false)
+  add("master", "master", "export", 0, 0, false)
+  const byId = new Map(nodes.map((n): [string, GraphNode] => [n.id, n]))
+
+  const edges: GraphEdge[] = []
+  for (const n of nodes)
+    if (nodeIds.has(n.output)) edges.push({ from: n.id, to: n.output, via: "output", alignmentMs: 0, active: false })
+  for (const s of score.sends ?? [])
+    edges.push({ from: s.from, to: s.to, via: "send", tap: s.tap, gainDb: s.gainDb, alignmentMs: 0, active: false })
+  for (const d of score.devices ?? [])
+    if (d.key) edges.push({ from: d.key.track, to: ownerOf(d.id)!, via: "sidechain", tap: d.key.tap, device: d.id, alignmentMs: 0, active: false })
+
+  // Topological order with cycle rejection; sidechains are dependencies too.
+  const out = new Map<string, GraphEdge[]>()
+  const ins = new Map<string, GraphEdge[]>()
+  for (const e of edges) {
+    const a = out.get(e.from); if (a) a.push(e); else out.set(e.from, [e])
+    const b = ins.get(e.to); if (b) b.push(e); else ins.set(e.to, [e])
+  }
+  const state = new Map<string, number>()
+  const path: string[] = []
+  const order: string[] = []
+  const visit = (id: string): void => {
+    const s = state.get(id) ?? 0
+    if (s === 1) throw Error(`routing cycle: ${[...path.slice(path.indexOf(id)), id].join(" → ")}`)
+    if (s === 2) return
+    state.set(id, 1)
+    path.push(id)
+    for (const e of out.get(id) ?? []) visit(e.to)
+    path.pop()
+    state.set(id, 2)
+    order.push(id)
+  }
+  for (const n of nodes) visit(n.id)
+  order.reverse() // dependencies first
+
+  // Liveness. A track's own clips are audible only when not mute and not
+  // soloed-out; sends and bus outputs carry any live source. Mute kills a
+  // track's output and both send taps. Solo preserves the buses, returns and
+  // sidechain keys an audible track needs, so they stay live for audition.
+  for (const id of order) {
+    const n = byId.get(id)!
+    if (n.kind === "premaster" || n.kind === "master") {
+      n.live = true
+      for (const e of ins.get(id) ?? []) {
+        if (e.via !== "sidechain" && byId.get(e.from)!.live) e.active = true
+      }
+      continue
+    }
+    const t = n.kind === "track" ? tracks.get(n.id)! : undefined
+    const passes = !t?.mute
+    let live = !!t && !n.silent && t.clips.length > 0
+    for (const e of ins.get(id) ?? []) {
+      if (e.via === "sidechain") continue
+      const m = byId.get(e.from)!
+      if (!m.live || !passes) continue
+      live = true
+      e.active = true
+    }
+    n.live = live
+  }
+  // Sidechain feeds a detector, never a second audible copy: the key stays
+  // routed while its owner is live, even if the key track is soloed out.
+  // Signal, not audibility: an empty key carries nothing to detect.
+  for (const e of edges) {
+    if (e.via !== "sidechain") continue
+    const kt = tracks.get(e.from)!
+    e.active = !kt.mute && kt.clips.length > 0 && byId.get(e.to)!.live
+  }
+
+  // Latency alignment: cumulative path latency per node, then delay each
+  // contributor so paths merging at one output are time-aligned.
+  for (const id of order) {
+    const n = byId.get(id)!
+    let up = 0
+    for (const e of ins.get(id) ?? []) {
+      if (e.via === "sidechain") continue
+      up = Math.max(up, byId.get(e.from)!.pathMs)
+    }
+    n.pathMs = up + n.latencyMs
+  }
+  const groups = new Map<string, GraphNode[]>()
+  for (const n of nodes) {
+    const g = groups.get(n.output)
+    if (g) g.push(n)
+    else groups.set(n.output, [n])
+  }
+  for (const g of groups.values()) {
+    const slowest = Math.max(...g.map((n) => n.pathMs))
+    for (const n of g) n.alignmentMs = slowest - n.pathMs
+  }
+
+  // Per-edge delay: each edge is delayed so all paths merging at its target
+  // arrive together. Sidechain keys align to the owner's main input so the
+  // detector hears the key exactly when the main signal does; clamped at 0.
+  for (const e of edges) {
+    const main = (ins.get(e.to) ?? []).filter((x) => x.via !== "sidechain")
+    const slowest = main.length ? Math.max(...main.map((x) => byId.get(x.from)!.pathMs)) : 0
+    e.alignmentMs = Math.max(0, slowest - byId.get(e.from)!.pathMs)
+  }
+
+  return { nodes, edges, order }
+}
+
+// ---- validation ------------------------------------------------------------
+
+export function validateMix(score: Score): string[] {
+  const errors: string[] = []
+  const dup = (ids: string[], what: string): void => {
+    const seen = new Set<string>()
+    for (const id of ids) {
+      if (seen.has(id)) errors.push(`duplicate ${what} id: ${id}`)
+      seen.add(id)
+    }
+  }
+  dup(score.tracks.map((t) => t.id), "track")
+  dup((score.returns ?? []).map((r) => r.id), "return")
+  dup((score.devices ?? []).map((d) => d.id), "device")
+  dup((score.sends ?? []).map((s) => s.id), "send")
+  dup((score.chains ?? []).map((c) => c.id), "chain")
+  dup((score.automation ?? []).map((a) => a.id), "automation")
+
+  // Node namespace: tracks and returns share ids, and "premaster"/"master"
+  // are reserved. Cross-collection collisions and reserved reuse are errors.
+  const nodeKind = new Map<string, string>()
+  const claimNode = (id: string, what: string): void => {
+    if (id === "premaster" || id === "master") errors.push(`${what} ${id} is reserved`)
+    else if (nodeKind.has(id)) errors.push(`duplicate node id: ${id} (${nodeKind.get(id)} and ${what})`)
+    else nodeKind.set(id, what)
+  }
+  for (const t of score.tracks) claimNode(t.id, "track")
+  for (const r of score.returns ?? []) claimNode(r.id, "return")
+  const nodeIds = new Set([...nodeKind.keys(), "premaster", "master"])
+  const checkNode = (id: string | undefined, what: string): void => {
+    if (id === undefined || !nodeIds.has(id)) errors.push(`${what}: missing node ${id}`)
+  }
+  if (!Number.isFinite(score.bpm) || score.bpm <= 0)
+    errors.push(`score bpm ${String(score.bpm)} must be a positive number`)
+  for (const t of score.tracks) {
+    if (t.output !== undefined) checkNode(t.output, `track ${t.id} output`)
+    if (t.gainDb !== undefined && !Number.isFinite(t.gainDb)) errors.push(`track ${t.id}: gainDb ${String(t.gainDb)}`)
+    if (t.pan !== undefined && (!Number.isFinite(t.pan) || !(t.pan >= -1 && t.pan <= 1))) errors.push(`track ${t.id}: pan ${String(t.pan)} out of -1..1`)
+    if ([t.mute, t.solo].some(v => v !== undefined && typeof v !== "boolean")) errors.push(`track ${t.id}: mute/solo must be boolean`)
+  }
+  for (const r of score.returns ?? []) {
+    checkNode(r.output, `return ${r.id} output`)
+    if (r.gainDb !== undefined && !Number.isFinite(r.gainDb)) errors.push(`return ${r.id}: gainDb ${String(r.gainDb)}`)
+  }
+
+  const devices = new Map((score.devices ?? []).map((d): [string, Device] => [d.id, d]))
+  const chainOf = new Map<string, number>()
+  for (const c of score.chains ?? []) {
+    checkNode(c.owner, `chain ${c.id} owner`)
+    if ((score.chains ?? []).filter((x) => x.owner === c.owner).length > 1)
+      errors.push(`chain ${c.id}: owner ${c.owner} has multiple chains`)
+    const seen = new Set<string>()
+    for (const id of c.order) {
+      const device = devices.get(id)
+      if (device && describe(device.type)?.kind === "instrument" && (seen.size || !score.tracks.some(t => t.id === c.owner)))
+        errors.push(`chain ${c.id}: an instrument must be the first insert on a track`)
+      if (!devices.has(id)) errors.push(`chain ${c.id}: missing device ${id}`)
+      if (seen.has(id)) errors.push(`chain ${c.id}: duplicate device ${id}`)
+      seen.add(id)
+      chainOf.set(id, (chainOf.get(id) ?? 0) + 1)
+    }
+  }
+  for (const [id, n] of chainOf) if (n > 1) errors.push(`device ${id} is in ${n} chains`)
+  for (const s of score.sends ?? []) {
+    checkNode(s.from, `send ${s.id} from`)
+    checkNode(s.to, `send ${s.id} to`)
+    if (s.from === s.to) errors.push(`send ${s.id}: self-loop`)
+    if (s.tap !== "postFader" && s.tap !== "postInsert") errors.push(`send ${s.id}: bad tap ${String(s.tap)}`)
+    if (!Number.isFinite(s.gainDb)) errors.push(`send ${s.id}: gainDb ${String(s.gainDb)}`)
+  }
+
+  const trackIds = new Set(score.tracks.map((t) => t.id))
+  for (const d of score.devices ?? []) {
+    const spec = describe(d.type)
+    if (!spec) {
+      errors.push(`device ${d.id}: unknown type ${d.type}`)
+      continue
+    }
+    for (const [name, value] of Object.entries(d.params ?? {})) {
+      const p = spec.params.find((x) => x.name === name)
+      if (!p) {
+        errors.push(`device ${d.id}: unknown param ${name}`)
+        continue
+      }
+      const msg = paramError(p, value, score.bpm)
+      if (msg) errors.push(`device ${d.id}: ${msg}`)
+    }
+    if (d.key && !spec.sidechain) errors.push(`device ${d.id}: unsupported sidechain`)
+    if (d.key && !trackIds.has(d.key.track)) errors.push(`device ${d.id}: key track missing ${d.key.track}`)
+    if (d.key && d.key.tap !== "postInsert" && d.key.tap !== "postFader")
+      errors.push(`device ${d.id}: bad key tap ${String(d.key.tap)}`)
+  }
+  for (const l of score.automation ?? []) {
+    const d = devices.get(l.device)
+    if (!d) {
+      errors.push(`automation ${l.id}: device missing ${l.device}`)
+      continue
+    }
+    const p = describe(d.type)?.params.find((x) => x.name === l.parameter)
+    if (!p) {
+      errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.type}`)
+      continue
+    }
+    if (l.unit !== "normalized" && l.unit !== p.unit)
+      errors.push(`automation ${l.id}: unit ${l.unit} != ${p.unit}`)
+    if (l.parameter === "lookaheadMs") errors.push(`automation ${l.id}: cannot change processing latency`)
+    if (l.curve !== "step" && l.curve !== "linear") errors.push(`automation ${l.id}: bad curve`)
+    if (p.auto === "step" && l.curve !== "step") errors.push(`automation ${l.id}: requires step curve`)
+    let last = -1
+    for (const pt of l.points ?? []) {
+      if (!Number.isFinite(pt.tick) || !Number.isFinite(pt.value))
+        errors.push(`automation ${l.id}: non-finite point at ${String(pt.tick)}`)
+      else if (!Number.isInteger(pt.tick) || pt.tick <= last || pt.tick > 0x0fffffff)
+        errors.push(`automation ${l.id}: points not ascending at tick ${pt.tick}`)
+      last = pt.tick
+      const lo = l.unit === "normalized" ? 0 : p.min
+      const hi = l.unit === "normalized" ? 1 : p.max
+      if (Number.isFinite(pt.value) && (pt.value < lo || pt.value > hi))
+        errors.push(`automation ${l.id}: value ${pt.value} out of ${lo}..${hi}`)
+    }
+  }
+  try { compileGraph(score) } catch (e) {
+    errors.push(e instanceof Error ? e.message : String(e))
+  }
+  return errors
+}

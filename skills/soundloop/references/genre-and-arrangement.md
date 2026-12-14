@@ -1,0 +1,43 @@
+# Genre and arrangement
+
+Map a brief or reference to rhythm, instrumentation and phrase hypotheses;
+return a section map with evidence and honest unknowns.
+
+## Inputs
+
+- Brief and/or reference track (metadata-free references are allowed).
+- Current score and any prior renders to measure.
+
+## Tool calls
+
+1. Measure the reference: `audio.inspect` for level (LUFS/true peak), tone
+   (centroid, band splits at 60/250/2000/6000 Hz), timing (onset offsets vs
+   grid, autocorrelation tempo candidates including half/double time),
+   chroma and section boundaries via `audio.fingerprint`.
+2. Separate facts: a scheduled note is a fact, a detected attack is a
+   measurement, an inferred genre is an estimate. Keep `kind` fields distinct.
+3. Propose hypotheses as candidates, not answers:
+   - Rhythm: kick placement, offbeat hats, syncopation, tempo range.
+   - Instrumentation: roles per stem; do not attribute instruments in a mix
+     without stems.
+   - Phrasing: bar-length sections (intro/build/drop/outro), boundaries.
+4. Cross-check candidates against the reference per feature; report differences,
+   not compliance. Overlap alone does not prove masking.
+5. Write the section map onto the arrangement: clip placements at bar
+   boundaries via `project.edit` against one base revision.
+
+## Stopping conditions
+
+- Section map covers every requested section with cues and uncertainties →
+  done.
+- Evidence is ambiguous (short windows, silence) → return `unknown` with the
+  reason; never present an estimate as a pass.
+- Two interpretations both plausible (e.g. half-time vs double-time) → keep
+  both with their measurements.
+
+## Outputs
+
+- Section map: bar ranges, intended content, supporting cues per section.
+- Uncertainty list: which features are measured vs estimated vs unknown, and
+  why.
+- Reference-comparison table (per-feature deltas), not a single score.

@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test"
-import { expandScore, tickToFrame, validateScore } from "./score.mjs"
-import { encodeMidi } from "./midi.mjs"
-import { compose } from "./compose.mjs"
+import { expandScore, tickToFrame, validateScore } from "./score.ts"
+import { encodeMidi } from "./midi.ts"
+import { compose } from "./compose.ts"
+import type { Score } from "./types.ts"
 
-function fixture() {
+function fixture(): Score {
   return {
     version: 1, bpm: 128,
     patterns: [{ id: "p", length: 960, notes: [
