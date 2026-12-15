@@ -22,9 +22,17 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
   Process audio is a length-prefixed binary frame on the same pipes:
   `[u32 LE byteLen][n float32 L][n float32 R]` (byteLen = n*8).
 - Main <-> worker transport is a fixed SharedArrayBuffer (`protocol.ts`):
-  16-word control block, matched request/response JSON regions, 4 KiB error
-  area, and 4096-frame stereo audio (L/R fixed strides). Bounded, reused, no
-  per-block allocation on the transport path.
+  16-word control block, one sequentially-reused request/response JSON region
+  (~5.66 MiB, enough for a 4 MiB state payload in base64), and 4096-frame stereo
+  audio (L/R fixed strides). Bounded, reused, no per-block allocation on the
+  transport path. Request and response share the region because the main thread
+  blocks until it reads the response and the worker decodes the request before
+  writing the response. Keeping the SAB (~5.7 MiB total) below Bun/JSC's large
+  shared-array threshold avoids worker event-loop wake stalls under CPU load
+  (the old ~11.3 MiB two-region SAB intermittently stalled timers/stdio for
+  seconds; splitting into two 5.7 MiB SABs still stalled, total size matters).
+  Control words carry per-block send timestamp, child pid, and worker phase
+  timestamps for timeout/crash diagnostics.
 - The worker owns the host child via Node child_process streams (not Bun
   ReadableStream pipes, which can stall a read while the main thread is in
   `Atomics.wait`). One child-exit subscription per child; every exit path
@@ -39,12 +47,22 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
   **~70 µs per 256-frame block** (48 kHz, stereo; includes both SAB copies,
   worker roundtrip and plugin DSP for the test plugins). `bounce.ts` can call
   `device.process(L, R, ctx)` unchanged; no `await` hook is needed.
-- Each call has a block timeout (`timeoutMs`, default 2000 ms; configurable on
-  `createPluginDevice`/`PluginWorker`). A timed-out child is SIGKILLed and
-  `PluginError { code: "PLUGIN_TIMEOUT" }` is thrown. A dead child raises
-  `PLUGIN_CRASHED`. Under this host's `apport` core-dump handler a SIGSEGV
-  child is reaped after ~1.1 s; keep `timeoutMs` above that for crash tests
-  (default 2000 ms works), or lower it deliberately to get a timeout.
+- Timeout budgets are separate: startup/activation (`spawn`, `init`,
+  `activate`) use `startupTimeoutMs` (default 30000 ms, generous for
+  fork/exec/dlopen/init under load), while per-block/control calls use
+  `timeoutMs` (default 2000 ms). Both deadlines are measured from request send
+  (`C_SENT_AT`); the worker subtracts elapsed send-to-dequeue time from its
+  timer. A timed-out child is SIGKILLed and `PluginError { code:
+  "PLUGIN_TIMEOUT" }` is thrown. A crash is only reported as `PLUGIN_CRASHED`
+  when the child exit/signal was observed; pipe/protocol errors with a live
+  child are `PLUGIN_PROTOCOL_ERROR`. Every `PLUGIN_CRASHED`/`PLUGIN_TIMEOUT`
+  message includes observed evidence: child exit code/signal or `child still
+  alive (pid N)` (plus `, killed` when killed), bridge status value, and
+  elapsed ms per phase (`phase=...`, `elapsedMs=...`, `phase writeMs=...`,
+  `phase awaitMs=...` / worker phase timestamps). Under this host's `apport`
+  core-dump handler a SIGSEGV child is reaped after ~1.1 s; keep `timeoutMs`
+  above that for crash tests (default 2000 ms works), or lower it deliberately
+  to get a timeout.
 
 ### Hosted CLAP surface
 
@@ -80,6 +98,7 @@ license included at `vendor/clap/LICENSE`.
 | `host/protocol-test.c` | sanitizer-backed protocol tests for `make sanitize` |
 | `test-plugins/testsynth.c` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
 | `test-plugins/testgain.c` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
+| `test-plugins/manyparams.c` | `soundloop.manyparams` passthrough effect with 70 params (Unpaged metadata test) |
 | `test-plugins/crash.c` | `soundloop.crash` passthrough; param crash(1)=1 segfaults, hang(2)=1 spins forever |
 | `test-plugins/scancrash.c` | `soundloop.scancrash` segfaults during `init` for blocklist tests |
 | `test-plugins/badlayout.c` | `soundloop.badlayout.*` unsupported port layouts (2 inputs, 6 channels) |
@@ -87,11 +106,11 @@ license included at `vendor/clap/LICENSE`.
 | `test-plugins/badversion.c` | incompatible CLAP version and aborting deinit/init |
 | `Makefile` | manual gcc build; `make sanitize` builds/runs protocol tests with `-fsanitize=address,undefined` |
 | `build.ts` | `buildPlugins({cacheDir})` compiles with gcc argv arrays into `.soundloop/plugins-build` by default; digest of sources+headers skips rebuilds; returns `{dir, host, plugins, skipped, digest}` |
-| `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; blocklists crashes/hangs/timeouts; marks unsupported port layouts `status:"unsupported"` with reason (`unsupportedPortLayout(ports)`); adds VST3/LV2 `status:"unsupported"` entries naming missing toolchain/library; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
-| `client.ts` | `PluginWorker`, `PluginError`, `createPluginDevice`; synchronous `Device`-shaped plugin device |
+| `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; canonicalizes (realpath) every directory/binary and rejects escapes/`..` (blocklist with sanitized reason); marks unsupported port layouts `status:"unsupported"`; adds VST3/LV2 unsupported entries; exports `assertTrustedBinary(path, roots)`; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
+| `client.ts` | `PluginWorker`, `PluginError`, `createPluginDevice`; synchronous `Device`-shaped plugin device; verifies trusted roots + actual binary digest before every open; `verifyBinary()` on device |
 | `protocol.ts` | SAB layout, bridge limits and shared metadata types |
 | `worker.ts` | worker-thread bridge owning one `clap-host` child |
-| `describe.ts` | `describePlugin(id, {query, offset, limit, inventory?, hostPath?})` paged parameter description |
+| `describe.ts` | `describePlugin(id, {query, offset, limit, inventory?, hostPath?, pinnedDigest?, trustedRoots?, deviceId?})` paged parameter description; `describePluginAll(...)` internal unpaged metadata API (all params, each with `readonly` and `writable`) |
 | `state.ts` | `captureState`, `restoreState`, `stateHash`, `storeStateObject`, `readStateObject` (sha256 content-addressed) |
 | `freeze.ts` | `renderPlugin`, `renderPluginChain`, `stereoDigest`, `checkDeterminism` |
 | `score.ts` | score-side plugin device contract validator + automation helpers |
@@ -110,6 +129,7 @@ const inv = await scanPlugins({                     // writes .soundloop/plugins
   hostPath: defaultHostPath(),                     // optional
   extraDirs: [],                                   // extra CLAP dirs (also ~/.clap, /usr/lib/clap,
                                                    // /usr/local/lib/clap, $CLAP_PATH)
+  trustedRoots: [],                                // optional extra constraint; default = search dirs
   timeoutMs: 2000,
 })
 const page = listPlugins(inv, { query: "synth", format: "clap", kind: "instrument", offset: 0, limit: 50 })
@@ -144,6 +164,62 @@ const d = describePlugin("clap:soundloop.testsynth", {
 Query is a case-insensitive substring over `id`, `name`, `module`. Unsupported
 entries throw `PluginError` with `code: "UNSUPPORTED"`; unknown ids throw
 `"NOT_FOUND"`. Parameter IDs are always the stable CLAP id as a string.
+Every param includes `readonly: boolean` and `writable: boolean` (`!readonly`).
+
+Internal unpaged metadata API (use this for validation/automation, not the
+50-item paged `describePlugin`):
+
+```ts
+import { describePluginAll } from "./plugins/describe.ts"
+const meta = describePluginAll("clap:soundloop.manyparams", { inventory: inv, hostPath, trustedRoots })
+// meta.params: ALL params (no 50-item cap), each {id, name, module, min, max,
+//   default, current, stepped, automatable, hidden, readonly, writable, choices}
+```
+
+`describePluginAll(idOrEntry, opts: DescribeOptions = {})` returns the same
+`DescribeResult` shape with `total = params.length`, `offset = 0`,
+`limit = params.length`; `query`/`offset`/`limit` are ignored.
+
+### Trusted roots & binary pinning
+
+```ts
+import { assertTrustedBinary } from "./plugins/scan.ts"
+import { resolveVerified, openPinned, hashBinaryFile, requirePluginEntry } from "./plugins/resolve.ts"
+
+const canonicalPath: string = assertTrustedBinary(binaryPath, trustedRoots)
+// throws PluginError { code: "PLUGIN_UNTRUSTED" } for '..', symlink escapes,
+// missing binary, or empty roots; reason text never contains filesystem paths.
+
+// Single verified native-open entry point (openPinned is an alias):
+const verified = resolveVerified(entryOrPluginId, {
+  inventory,                    // optional
+  pinnedDigest: device.binaryDigest, // optional score pin (64-hex sha256)
+  deviceId: device.id,          // mismatch diagnostics
+  trustedRoots,                 // optional; default = [dirname(entry.path)]
+})
+// verified = { entry, id: "clap:<id>", pluginId, path (canonical), binaryDigest (actual sha256), deviceId }
+// throws PLUGIN_MISMATCH with .device/.plugin/.expected/.actual and message
+// containing all four when actual bytes differ from the inventory digest or pin.
+```
+
+`resolveVerified` canonicalizes/contains the path via `assertTrustedBinary`,
+hashes the actual file bytes with `hashBinaryFile` (sha256 cached by canonical
+path + size + mtimeNs + inode; any change re-hashes), then compares against the
+pinned digest AND the inventory digest before any native open. `requirePluginEntry`
+keeps its metadata/pin signature but does not touch the file. `createPluginDevice`
+and `describePlugin`/`describePluginAll` call `resolveVerified` internally;
+`PluginWorker.open` applies `assertTrustedBinary` immediately before sending
+`init` and the worker repeats the check before forwarding `init` to the child.
+All accept `trustedRoots?: string[]` (when omitted, the binary's containing
+directory is the root, which still rejects `..` and symlink escapes).
+
+- `createPluginDevice(entry, params, sampleRate, { deviceId?, hostPath?, timeoutMs?,
+  startupTimeoutMs?, maxBlockFrames?, state?, inventory?, pinnedDigest?,
+  trustedRoots? })` — callers with score pins must pass `pinnedDigest` (or use
+  `resolveVerified`/`openPinned` first). Exposes `binaryPath`, `binaryDigest`,
+  and `verifyBinary()`; `captureState`/`restoreState` call `verifyBinary()`
+  before native state calls and also accept an optional `StateVerifyOptions`
+  (`{ entry?, inventory?, pinnedDigest?, deviceId?, trustedRoots? }`).
 
 ### Device
 
@@ -188,10 +264,15 @@ Score stores `state: "<sha256>"`; resolve the blob through the project object
 store, then `restoreState(dev, blobBase64)` or `restoreState(dev, cap)`.
 
 Presets (`savePreset`) copy plugin state bytes into `device.stateBlob` (base64)
-alongside the `state` digest; `applyPreset` verifies `sha256(decoded bytes) ===
-state`, atomically writes the object into the target project's `objects/`
-before committing the edit, and rejects missing/corrupt bytes. Temp files are
-removed in `finally` on every failure path (no empty temp files).
+alongside the `state` digest and preserve/validate `binaryDigest`; `listPresets`
+skips records with invalid `binaryDigest` and `loadPreset` rejects them.
+`applyPreset(project, dir, input, opts?: { inventory?, inventoryPath?,
+trustedRoots? })` verifies `sha256(decoded bytes) === state`, checks the preset
+`binaryDigest` against the target device pin and (when inventory is available)
+against the actual binary via `resolveVerified` (mismatch -> `PLUGIN_MISMATCH`),
+writes the object into the target project's `objects/` before committing the
+edit, and rejects missing/corrupt bytes. Temp files are removed in `finally` on
+every failure path (no empty temp files).
 
 ### Freeze / determinism
 
@@ -236,6 +317,17 @@ if (validatePluginDevice(dev).length) throw new Error(...)
 `validatePluginDevice(dev)` returns `string[]` (empty = valid); it rejects
 unknown fields, bad plugin id format, non-finite/non-number params, malformed
 state hashes, missing id/type/plugin.
+
+## New APIs host/mixer owners must call (G-H3/G-H4/G-H7/G-M2)
+
+- `assertTrustedBinary(path: string, roots: string[]): string` — from `scan.ts`.
+- `resolveVerified(ref: PluginEntryInput | string, opts?: ResolveVerifiedOptions): VerifiedPlugin` and alias `openPinned(...)` — from `resolve.ts`; `ResolveVerifiedOptions = { inventory?: Inventory; pinnedDigest?: string; deviceId?: string; trustedRoots?: string[] }`.
+- `hashBinaryFile(path: string): string` — from `resolve.ts`.
+- `describePluginAll(idOrEntry, opts?: DescribeOptions): DescribeResult` — from `describe.ts`; returns all params incl. `readonly`/`writable`.
+- `captureState(device, opts?: StateVerifyOptions)` / `restoreState(device, state, opts?: StateVerifyOptions)` — from `state.ts`; `StateVerifyOptions` adds `entry?` to `ResolveVerifiedOptions`.
+- `applyPreset(project, dir, input, opts?: ApplyPresetOptions)` — from `presets.ts`; `ApplyPresetOptions = { inventory?: Inventory; inventoryPath?: string; trustedRoots?: string[] }`.
+- `PluginDeviceOptions` adds `inventory?`, `pinnedDigest?`, `trustedRoots?`, `startupTimeoutMs?`; `PluginWorkerOptions` adds `trustedRoots?`, `startupTimeoutMs?`; `PluginRuntimeOptions` adds `trustedRoots?`.
+- Host/Mixer must pass score `binaryDigest` as `pinnedDigest` (or call `resolveVerified`/`openPinned` with `inventory` + `trustedRoots`) and use `describePluginAll` for full param validation/readonly enforcement instead of paged `describePlugin`.
 
 ## What the integrator must change (not touched here)
 

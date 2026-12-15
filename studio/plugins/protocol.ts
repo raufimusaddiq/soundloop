@@ -16,8 +16,13 @@ export const ERR_MAX = 4096
 export const MAX_BLOCK_FRAMES = 4096
 
 export const OFFSET_REQ = CTRL_BYTES
-export const OFFSET_RESP = OFFSET_REQ + REQ_MAX
-export const OFFSET_ERR = OFFSET_RESP + RESP_MAX
+// Request and response share one sequentially-reused region: the main thread
+// blocks until the response is read, and the worker decodes the request before
+// writing the response. Keeping the total SAB ~5.7 MiB (instead of two 5.7 MiB
+// regions) stays below Bun/JSC's large-SAB threshold, where worker event-loop
+// wakeups stall under load while still carrying the full 4 MiB state.
+export const OFFSET_RESP = OFFSET_REQ
+export const OFFSET_ERR = (OFFSET_REQ + Math.max(REQ_MAX, RESP_MAX) + 7) & ~7
 export const OFFSET_AUDIO = (OFFSET_ERR + ERR_MAX + 7) & ~7
 export const SAB_BYTES = OFFSET_AUDIO + MAX_BLOCK_FRAMES * 2 * 4
 
@@ -25,6 +30,12 @@ export const SAB_BYTES = OFFSET_AUDIO + MAX_BLOCK_FRAMES * 2 * 4
 export const C_STATUS = 0 // 0 idle, 1 request ready, 2 ok response, 3 error response
 export const C_REQ_LEN = 2
 export const C_RESP_LEN = 3
+export const C_SENT_AT = 4 // low 32 bits of Date.now() at request send (per-block deadline origin)
+export const C_CHILD_PID = 5 // live clap-host child pid, 0 when none
+export const C_PHASE = 6 // worker phase code (0 idle, 1 spawn, 2 wait-request, 3 write, 4 await-host, 5 parse, 6 respond)
+export const C_PHASE_AT = 7 // low 32 bits of Date.now() when C_PHASE last changed
+export const C_PHASE_AT_BASE = 8 // per-phase first-entry timestamps at words 8..15 (phase 0..7)
+export const DEFAULT_STARTUP_TIMEOUT_MS = 30000 // generous child spawn/dlopen/init/activate budget
 
 export interface Bridge {
   sab: SharedArrayBuffer
@@ -64,7 +75,46 @@ export interface PluginParamInfo {
   automatable: boolean
   hidden?: boolean
   readonly?: boolean
+  writable?: boolean
   choices?: string[] | null
+}
+
+export type PluginErrorCode =
+  | "PLUGIN_CRASHED"
+  | "PLUGIN_TIMEOUT"
+  | "PLUGIN_UNTRUSTED"
+  | "PLUGIN_MISMATCH"
+  | "PLUGIN_MISSING"
+  | "UNSUPPORTED"
+  | "NOT_FOUND"
+  | "BAD_REQUEST"
+  | "LOAD_FAILED"
+  | "STATE_FAILED"
+  | "NOT_LOADED"
+  | "NOT_ACTIVE"
+  | "ACTIVATE_FAILED"
+  | "PROCESS_FAILED"
+  | (string & {})
+
+export class PluginError extends Error {
+  code: PluginErrorCode
+  device?: string
+  plugin?: string
+  expected?: string
+  actual?: string | null
+  constructor(
+    code: PluginErrorCode,
+    message: string,
+    info: { device?: string; plugin?: string; expected?: string; actual?: string | null } = {},
+  ) {
+    super(message)
+    this.name = "PluginError"
+    this.code = code
+    this.device = info.device
+    this.plugin = info.plugin
+    this.expected = info.expected
+    this.actual = info.actual
+  }
 }
 
 export interface PluginPortInfo {

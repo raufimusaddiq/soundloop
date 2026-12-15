@@ -4,6 +4,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from "node:path"
 import { canonical, type EditInput, type Project } from "../project.ts"
 import type { Device } from "../types.ts"
+import { PluginError } from "./protocol.ts"
+import { defaultInventoryPath, readInventory, type Inventory } from "./scan.ts"
+import { resolveVerified } from "./resolve.ts"
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const SHA256_RE = /^[0-9a-f]{64}$/
@@ -18,6 +21,7 @@ export interface PresetDevice {
   version?: string
   state?: string
   stateBlob?: string   // base64 native plugin state bytes, verified against state
+  binaryDigest?: string // sha256 pin of the plugin binary
 }
 
 export interface PresetRecord {
@@ -51,6 +55,11 @@ function extractDevice(project: Project, d: Device): PresetDevice {
   if (d.type === "plugin") {
     out.plugin = d.plugin
     if (d.version !== undefined) out.version = d.version
+    if (d.binaryDigest !== undefined) {
+      if (typeof d.binaryDigest !== "string" || !SHA256_RE.test(d.binaryDigest))
+        throw new Error(`device ${d.id}: invalid plugin binaryDigest ${JSON.stringify(d.binaryDigest)}`)
+      out.binaryDigest = d.binaryDigest
+    }
     if (d.state !== undefined) {
       if (typeof d.state !== "string" || !SHA256_RE.test(d.state))
         throw new Error(`device ${d.id}: invalid plugin state digest ${JSON.stringify(d.state)}`)
@@ -100,6 +109,8 @@ export function listPresets(dir: string, query?: string): PresetRecord[] {
       const rec = JSON.parse(readFileSync(join(dir, file), "utf8")) as PresetRecord
       if (rec?.format !== 1 || typeof rec.name !== "string" || !rec.device) continue
       if (!NAME_RE.test(rec.name)) continue
+      if (rec.device.binaryDigest !== undefined &&
+          (typeof rec.device.binaryDigest !== "string" || !SHA256_RE.test(rec.device.binaryDigest))) continue
       if (q && !`${rec.name} ${rec.device.type} ${rec.device.plugin ?? ""}`.toLowerCase().includes(q)) continue
       out.push(rec)
     } catch { /* ignore unreadable/corrupt preset files in listing */ }
@@ -113,6 +124,9 @@ export function loadPreset(dir: string, name: string): PresetRecord {
   const rec = JSON.parse(readFileSync(file, "utf8")) as PresetRecord
   if (rec?.format !== 1 || !rec.device || rec.name !== name)
     throw new Error(`invalid preset file for ${JSON.stringify(name)}`)
+  if (rec.device.binaryDigest !== undefined &&
+      (typeof rec.device.binaryDigest !== "string" || !SHA256_RE.test(rec.device.binaryDigest)))
+    throw new Error(`invalid preset file for ${JSON.stringify(name)}: invalid binaryDigest`)
   return rec
 }
 
@@ -150,15 +164,69 @@ function verifyAndStorePresetState(project: Project, name: string, device: Prese
   writeStateObjectSync(projectObjectsDir(project), device.state, raw)
 }
 
+export interface ApplyPresetOptions {
+  inventory?: Inventory
+  inventoryPath?: string
+  trustedRoots?: string[]
+}
+
+function verifyPresetBinaryPin(
+  existing: Device,
+  rec: PresetRecord,
+  opts: ApplyPresetOptions,
+): void {
+  const pin = rec.device.binaryDigest
+  if (pin === undefined) return
+  if (typeof pin !== "string" || !SHA256_RE.test(pin))
+    throw new PluginError("PLUGIN_MISMATCH", `preset ${JSON.stringify(rec.name)}: invalid binaryDigest ${JSON.stringify(pin)}`, {
+      plugin: rec.device.plugin, expected: String(pin), actual: null,
+    })
+  const existingPin = (existing as Device & { binaryDigest?: string }).binaryDigest
+  if (existingPin !== undefined && existingPin !== pin) {
+    const plugin = rec.device.plugin ?? existing.plugin
+    throw new PluginError(
+      "PLUGIN_MISMATCH",
+      `[device ${existing.id}, plugin ${plugin}] plugin binary mismatch: expected ${pin}, actual ${existingPin}`,
+      { device: existing.id, plugin, expected: pin, actual: existingPin },
+    )
+  }
+  let inv = opts.inventory
+  if (!inv) {
+    try {
+      const invPath = opts.inventoryPath ?? defaultInventoryPath()
+      if (existsSync(invPath)) inv = readInventory(invPath)
+    } catch { /* no inventory available */ }
+  }
+  const pluginId = rec.device.plugin
+  if (!pluginId) return
+  if (inv) {
+    const entry = inv.plugins.find((p) => p.id === pluginId)
+    if (entry) {
+      resolveVerified(entry, {
+        inventory: inv,
+        pinnedDigest: pin,
+        deviceId: existing.id,
+        trustedRoots: opts.trustedRoots,
+      })
+      return
+    }
+  }
+  // Without an inventory entry we cannot hash the actual binary. If the target
+  // device already pins a different binary we rejected above; otherwise keep
+  // the pin in the score so later load-time verification still enforces it.
+}
+
 export function applyPreset(
   project: Project,
   dir: string,
   input: { base: string; requestId: string; device: string; name: string },
+  opts: ApplyPresetOptions = {},
 ): { revision: string; name: string; digest: string; device: string } {
   const rec = loadPreset(dir, input.name)
   const score = project.read(input.base)
   const existing = (score.devices ?? []).find((d) => d.id === input.device)
   if (!existing) throw new Error(`no device ${input.device}`)
+  verifyPresetBinaryPin(existing, rec, opts)
   verifyAndStorePresetState(project, rec.name, rec.device)
   const merged: Device = {
     id: existing.id,
@@ -167,6 +235,7 @@ export function applyPreset(
     ...(rec.device.source !== undefined ? { source: rec.device.source } : {}),
     ...(rec.device.plugin !== undefined ? { plugin: rec.device.plugin } : {}),
     ...(rec.device.version !== undefined ? { version: rec.device.version } : {}),
+    ...(rec.device.binaryDigest !== undefined ? { binaryDigest: rec.device.binaryDigest } : {}),
     ...(rec.device.state !== undefined ? { state: rec.device.state } : {}),
     ...(existing.key ? { key: existing.key } : {}),
   }

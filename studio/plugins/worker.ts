@@ -2,9 +2,11 @@
 // Serves synchronous requests from the main thread through a SharedArrayBuffer
 // bridge (Atomics.wait/notify), so Device.process can stay synchronous.
 import { workerData } from "node:worker_threads"
-import { spawn, type ChildProcess } from "node:child_process"
+import { dirname } from "node:path"
+import { assertTrustedBinary } from "./scan.ts"
 import {
-  C_REQ_LEN, C_RESP_LEN, C_STATUS,
+  C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
+  DEFAULT_STARTUP_TIMEOUT_MS,
   MAX_BLOCK_FRAMES, RESP_MAX, REQ_MAX,
   OFFSET_REQ, OFFSET_RESP, OFFSET_AUDIO,
 } from "./protocol.ts"
@@ -13,6 +15,8 @@ interface WorkerData {
   sab: SharedArrayBuffer
   hostPath: string
   timeoutMs: number
+  startupTimeoutMs?: number
+  trustedRoots?: string[]
 }
 
 const wd = workerData as WorkerData
@@ -27,30 +31,37 @@ const audioRBytes = new Uint8Array(sab, OFFSET_AUDIO + MAX_BLOCK_FRAMES * 4, MAX
 const dec = new TextDecoder()
 const enc = new TextEncoder()
 
-// Node child_process streams (event-driven Readable) are used instead of Bun's
-// ReadableStream pipe: in a worker thread the latter can hang a read while the
-// main thread is blocked in Atomics.wait.
+// Async line reader over Bun's ReadableStream pipe. A background pump keeps
+// reading independent of the worker's outer Atomics.wait idle loop.
 class LineReader {
+  private reader: ReadableStreamDefaultReader<Uint8Array>
   private chunks: Uint8Array[] = []
   private len = 0
   private ended = false
   private waiters: (() => void)[] = []
-  constructor(stream: NodeJS.ReadableStream) {
-    stream.on("data", (chunk: Uint8Array | string) => {
-      const bytes = typeof chunk === "string" ? enc.encode(chunk) : new Uint8Array(chunk)
-      this.chunks.push(bytes)
-      this.len += bytes.length
-      const wake = this.waiters.splice(0)
-      for (const w of wake) w()
-    })
-    const end = () => {
-      this.ended = true
-      const wake = this.waiters.splice(0)
-      for (const w of wake) w()
-    }
-    stream.on("end", end)
-    stream.on("close", end)
-    stream.on("error", end)
+  constructor(stream: ReadableStream<Uint8Array>) {
+    this.reader = stream.getReader()
+    void this.pump()
+  }
+  private end(): void {
+    if (this.ended) return
+    this.ended = true
+    const wake = this.waiters.splice(0)
+    for (const w of wake) w()
+  }
+  private async pump(): Promise<void> {
+    try {
+      for (;;) {
+        const r = await this.reader.read()
+        if (r.done || !r.value) break
+        if (r.value.length === 0) continue
+        this.chunks.push(r.value)
+        this.len += r.value.length
+        const wake = this.waiters.splice(0)
+        for (const w of wake) w()
+      }
+    } catch { /* treated as EOF */ }
+    this.end()
   }
   private async waitMore(): Promise<void> {
     if (this.ended) throw new Error("EOF")
@@ -107,7 +118,9 @@ class LineReader {
   }
 }
 
-let child: ChildProcess | null = null
+type HostChild = Bun.Subprocess<"pipe", "pipe", "pipe">
+
+let child: HostChild | null = null
 let reader: LineReader | null = null
 let stderrTail = ""
 let dead: { code: string; message: string } | null = null
@@ -120,41 +133,69 @@ let childExitError: Error | null = null
 const exitWaiters = new Set<(err: Error) => void>()
 let childExitDone: Promise<void> = Promise.resolve()
 let resolveChildExit: (() => void) | null = null
+let lastChildPid = 0
+
+function setPhase(n: number): void { Atomics.store(ctrl, C_PHASE, n); Atomics.store(ctrl, C_PHASE_AT, Date.now() | 0); Atomics.store(ctrl, C_PHASE_AT_BASE + (n & 7), Date.now() | 0) }
+function setChildPid(pid: number): void { lastChildPid = pid; Atomics.store(ctrl, C_CHILD_PID, pid) }
+
+/** Observed child process evidence for crash/timeout diagnostics. */
+function childEvidence(): string {
+  if (childExited || child?.exitCode != null || child?.signalCode != null) {
+    const code = child?.exitCode != null ? String(child.exitCode) : "null"
+    const sig = child?.signalCode ? String(child.signalCode) : ""
+    return childExitInfo || `child exited code=${code}${sig ? ` signal=${sig}` : ""}`
+  }
+  if (child?.pid) return `child still alive (pid ${child.pid})`
+  return lastChildPid ? `child pid=${lastChildPid} not observed running` : "child not started"
+}
+
+let stderrDone: Promise<void> = Promise.resolve()
+
+function pumpStderr(c: HostChild): void {
+  stderrDone = (async () => {
+    try {
+      const r = c.stderr.getReader()
+      const d = new TextDecoder()
+      for (;;) {
+        const part = await r.read()
+        if (part.done || !part.value) break
+        stderrTail = (stderrTail + d.decode(part.value, { stream: true })).slice(-2048)
+      }
+    } catch { /* ignore stderr read errors */ }
+  })()
+}
+
+function handleChildExit(c: HostChild, code: number | null, signal: string | number | null): void {
+  childExited = true
+  const sig = signal === null || signal === undefined ? "" : String(signal)
+  childExitInfo = `host exited code=${sig ? "null" : code ?? "null"}${sig ? ` signal=${sig}` : ""}`
+  if (lastChildPid === c.pid) Atomics.store(ctrl, C_CHILD_PID, 0)
+  const err = new Error(`HOST_EXIT:${sig ? "null" : code ?? "null"}:${sig}`)
+  childExitError = err
+  for (const notify of exitWaiters) notify(err)
+  exitWaiters.clear()
+  resolveChildExit?.()
+  resolveChildExit = null
+}
 
 function spawnHost(): void {
   childExitError = null
   let doneResolve: () => void = () => {}
   childExitDone = new Promise<void>((resolve) => { doneResolve = resolve })
   resolveChildExit = doneResolve
+  setPhase(1)
   try {
-    const c = spawn(wd.hostPath, [], { stdio: ["pipe", "pipe", "pipe"] })
+    const c = Bun.spawn([wd.hostPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as HostChild
     child = c
     childExited = false
     childExitInfo = ""
     stderrTail = ""
-    reader = new LineReader(c.stdout as NodeJS.ReadableStream)
-    c.stderr?.on("data", (chunk: Uint8Array | string) => {
-      stderrTail = (stderrTail + (typeof chunk === "string" ? chunk : dec.decode(chunk))).slice(-2048)
-    })
-    c.once("exit", (code, signal) => {
-      childExited = true
-      childExitInfo = `host exited code=${code ?? "null"}${signal ? ` signal=${signal}` : ""}`
-      const err = new Error(`HOST_EXIT:${code ?? "null"}:${signal ?? ""}`)
-      childExitError = err
-      for (const notify of exitWaiters) notify(err)
-      exitWaiters.clear()
-      resolveChildExit?.()
-      resolveChildExit = null
-    })
-    c.once("error", (err) => {
-      childExited = true
-      const wrapped = new Error(`SPAWN:${err.message}`)
-      childExitError = wrapped
-      for (const notify of exitWaiters) notify(wrapped)
-      exitWaiters.clear()
-      resolveChildExit?.()
-      resolveChildExit = null
-    })
+    if (c.pid) setChildPid(c.pid)
+    reader = new LineReader(c.stdout)
+    pumpStderr(c)
+    c.exited.then((code) => handleChildExit(c, code, c.signalCode ?? null))
+      .catch(() => handleChildExit(c, null, null))
+    setPhase(0)
   } catch (e) {
     child = null
     reader = null
@@ -162,19 +203,28 @@ function spawnHost(): void {
     exitWaiters.clear()
     resolveChildExit?.()
     resolveChildExit = null
-    dead = { code: "PLUGIN_CRASHED", message: `failed to spawn host: ${String(e)}` }
+    dead = {
+      code: "PLUGIN_CRASHED",
+      message: `failed to spawn host: ${String(e)} (phase=spawn; child not started; bridge status=1; elapsedMs=0)`,
+    }
   }
 }
 
-function writeAll(data: Uint8Array): void {
+async function writeAll(data: Uint8Array): Promise<void> {
   if (!child || !child.stdin) throw new Error("no child")
-  child.stdin.write(data)
+  const w = child.stdin.write(data)
+  if (w && typeof (w as Promise<number>).then === "function") await (w as unknown as Promise<number>)
+}
+
+async function flushChild(): Promise<void> {
+  if (!child || !child.stdin) throw new Error("no child")
+  const f = child.stdin.flush()
+  if (f && typeof (f as Promise<number>).then === "function") await (f as unknown as Promise<number>)
 }
 
 function killChildSync(): void {
   try {
-    if (child && !childExited && child.exitCode == null && child.signalCode == null)
-      child.kill("SIGKILL")
+    if (child && !childExited && child.exitCode == null && child.signalCode == null) child.kill()
   } catch { /* already gone */ }
 }
 
@@ -182,12 +232,14 @@ async function killAndReap(): Promise<void> {
   const c = child
   if (!c) return
   killChildSync()
-  await childExitDone
+  try { await withTimeout(childExitDone, 1000) } catch { /* killed but not reaped in time */ }
   childExited = true
 }
 
 // Best effort if the worker itself is torn down while a child is alive.
 process.on("exit", () => { killChildSync() })
+process.on("uncaughtException", () => { killChildSync(); process.exit(1) })
+process.on("unhandledRejection", () => { /* reported through request paths */ })
 
 const TIMEOUT_MARK = "__TIMEOUT__"
 
@@ -214,10 +266,14 @@ async function shutdownChild(): Promise<void> {
   const c = child
   if (!c) return
   if (!childExited) {
-    try { writeAll(enc.encode(JSON.stringify({ op: "quit" }) + "\n")) } catch { /* ignore */ }
+    try {
+      await writeAll(enc.encode(JSON.stringify({ op: "quit" }) + "\n"))
+      await flushChild()
+    } catch { /* ignore */ }
     await withTimeout(childExitDone, 500).catch(() => {})
   }
   await killAndReap()
+  Atomics.store(ctrl, C_CHILD_PID, 0)
   childExitError = null
   exitWaiters.clear()
   child = null
@@ -248,28 +304,60 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
     await shutdownChild()
     return { ok: true, json: { ok: true } }
   }
+  if (op === "init") {
+    const pluginPath = reqObj.path
+    if (typeof pluginPath !== "string" || pluginPath.length === 0)
+      return { ok: false, json: { ok: false, code: "BAD_REQUEST", error: "missing path" } }
+    try {
+      const roots = wd.trustedRoots !== undefined ? wd.trustedRoots : [dirname(pluginPath)]
+      assertTrustedBinary(pluginPath, roots)
+    } catch (e) {
+      const code = e && typeof e === "object" && "code" in e ? String((e as { code?: unknown }).code) : "PLUGIN_UNTRUSTED"
+      const message = e instanceof Error ? e.message : String(e)
+      return { ok: false, json: { ok: false, code, error: message } }
+    }
+  }
   const early = deadResult()
   if (early) return early
-  if (!child || !reader) { spawnHost() }
+  if (!child || !reader) spawnHost()
   const after = deadResult()
   if (after) return after
   const frames = op === "process" ? Number(reqObj.frames ?? 0) : 0
   if (op === "process" && (!Number.isInteger(frames) || frames < 1 || frames > MAX_BLOCK_FRAMES))
     return { ok: false, json: { ok: false, code: "BAD_REQUEST", error: `invalid frames ${frames}` } }
 
+  setPhase(3)
+  const reqStartMs = Date.now()
+  const sentLo = Atomics.load(ctrl, C_SENT_AT) >>> 0
+  const sinceSend = sentLo === 0 ? 0 : (((reqStartMs >>> 0) - sentLo) >>> 0)
+  const baseTimeout = (op === "init" || op === "activate")
+    ? (wd.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS)
+    : wd.timeoutMs
+  const requestTimeoutMs = Math.max(1, baseTimeout - Math.min(sinceSend, baseTimeout - 1))
+  let phase = "write"
+  let writeMs = 0
+  let waitStart = reqStartMs
+
   const run = async (): Promise<{ ok: boolean; json: unknown }> => {
-    const line = enc.encode(reqText + "\n")
-    writeAll(line)
+    const writeStart = Date.now()
+    await writeAll(enc.encode(reqText + "\n"))
     if (op === "process") {
       const len = frames * 8
       const hdr = new Uint8Array(4)
       new DataView(hdr.buffer).setUint32(0, len, true)
-      writeAll(hdr)
+      await writeAll(hdr)
       const chBytes = frames * 4
-      writeAll(audioLBytes.subarray(0, chBytes))
-      writeAll(audioRBytes.subarray(0, chBytes))
+      await writeAll(audioLBytes.subarray(0, chBytes))
+      await writeAll(audioRBytes.subarray(0, chBytes))
     }
+    await flushChild()
+    writeMs = Date.now() - writeStart
+    phase = "await-host"
+    setPhase(4)
+    waitStart = Date.now()
     const respLine = await reader!.readLine(RESP_MAX)
+    phase = "parse-response"
+    setPhase(5)
     let parsed: Record<string, unknown>
     try { parsed = JSON.parse(respLine) as Record<string, unknown> } catch {
       throw new Error("PROTOCOL:invalid host response")
@@ -291,19 +379,30 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
   const exitWait = waitForExit()
   try {
     if (!child) throw new Error("no child")
-    // Race against this request's waiter; the child exit handler itself is
-    // subscribed once in spawnHost.
-    return await withTimeout(Promise.race([run(), exitWait.promise]), wd.timeoutMs)
+    return await withTimeout(Promise.race([run(), exitWait.promise]), requestTimeoutMs)
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
+    const nowMs = Date.now()
+    const totalMs = Math.max(0, nowMs - reqStartMs)
+    const waitMs = phase === "await-host" ? Math.max(0, nowMs - waitStart) : 0
+    const observedBefore = childEvidence()
     if (msg === TIMEOUT_MARK) {
       killChildSync()
       await killAndReap()
-      dead = { code: "PLUGIN_TIMEOUT", message: `plugin did not respond within ${wd.timeoutMs}ms` }
-      return { ok: false, json: { ok: false, code: "PLUGIN_TIMEOUT", error: dead.message } }
+      const detail = `plugin did not respond within ${requestTimeoutMs}ms (phase=${phase}; ${observedBefore}, killed; bridge status=1; elapsedMs=${totalMs}; phase writeMs=${writeMs}; phase awaitMs=${waitMs})`
+      dead = { code: "PLUGIN_TIMEOUT", message: detail }
+      return { ok: false, json: { ok: false, code: "PLUGIN_TIMEOUT", error: detail } }
     }
+    // If a pipe error raced ahead of the child's exit event, give the exit
+    // event a brief moment so crashes are backed by observed code/signal.
+    if (!childExited && child?.exitCode == null && child?.signalCode == null) {
+      await withTimeout(childExitDone, 250).catch(() => {})
+    }
+    const exited = childExited || child?.exitCode != null || child?.signalCode != null
+    const evidence = childEvidence()
+    if (!exited) killChildSync()
     await killAndReap()
-    let detail = childExitInfo || "host pipe closed"
+    let detail: string
     if (msg.startsWith("HOST_EXIT:")) {
       const [, code, sig] = msg.split(":")
       detail = `host exited code=${code}${sig ? ` signal=${sig}` : ""}`
@@ -311,12 +410,17 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
       detail = msg.slice("PROTOCOL:".length)
     } else if (msg.startsWith("SPAWN:")) {
       detail = `failed to spawn host: ${msg.slice("SPAWN:".length)}`
-    } else if (msg !== "EOF" && msg !== "no child") {
+    } else if (msg === "EOF" || msg === "no child") {
+      detail = exited ? evidence : "host pipe closed while child still alive"
+    } else {
       detail = msg
     }
+    await withTimeout(stderrDone, 100).catch(() => {})
     if (stderrTail) detail += `: ${sanitizePaths(stderrTail.trim())}`
-    dead = { code: "PLUGIN_CRASHED", message: detail }
-    return { ok: false, json: { ok: false, code: "PLUGIN_CRASHED", error: detail } }
+    const code = exited || msg.startsWith("SPAWN:") || msg.startsWith("HOST_EXIT:") ? "PLUGIN_CRASHED" : "PLUGIN_PROTOCOL_ERROR"
+    const finalDetail = `${detail} (phase=${phase}; ${exited ? evidence : `${evidence}, killed`}; bridge status=1; elapsedMs=${totalMs}; phase writeMs=${writeMs}; phase awaitMs=${waitMs})`
+    dead = { code, message: finalDetail }
+    return { ok: false, json: { ok: false, code, error: finalDetail } }
   } finally {
     exitWait.cancel()
   }
@@ -333,7 +437,9 @@ async function main(): Promise<void> {
       // Stale response status (2/3): wait for main to acknowledge with 0.
       Atomics.wait(ctrl, C_STATUS, s, 1000)
     }
+    setPhase(2)
     const res = await handleOnce()
+    setPhase(6)
     const text = JSON.stringify(res.json)
     const bytes = enc.encode(text)
     if (bytes.length > RESP_MAX) {

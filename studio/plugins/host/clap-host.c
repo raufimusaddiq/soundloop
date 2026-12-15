@@ -23,6 +23,7 @@
 #define MAX_EVENTS 4096
 #define MAX_PENDING_OFFS 4096
 #define MAX_FRAMES_CAP 65536
+#define MAX_NOTE_DURATION_SECONDS 600.0
 #define ARENA_SIZE (512u * 1024u)
 #define MAX_DEPTH 16
 
@@ -1048,9 +1049,14 @@ static int op_process(const JVal *req) {
         if (!is_off) {
           double dur = jnum(e, "durationFrames", -1);
           if (dur >= 0) {
-            if (dur > (double)MAX_FRAMES_CAP) dur = (double)MAX_FRAMES_CAP;
+            /* Bound note duration by render time (sample-rate scaled), never by
+             * the block size cap: notes of many seconds must not be truncated. */
+            double max_dur = (H.sample_rate > 0 ? H.sample_rate : 48000.0) * MAX_NOTE_DURATION_SECONDS;
+            if (!isfinite(dur) || dur > max_dur) {
+              write_err("BAD_REQUEST", "note duration exceeds render limit");
+              return 0;
+            }
             double abs = (double)block_start + off + dur;
-            if (abs > (double)(INT64_C(1) << 50)) abs = (double)block_start + off + frames; /* bounded */
             int64_t abs_time = (int64_t)llround(abs);
             if (abs_time < block_end) {
               /* Same-block note-off: emit it in this event list, not next block. */
