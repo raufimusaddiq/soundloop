@@ -254,12 +254,19 @@ test("F21: edited stock synth passes; stock at defaults fails", () => {
   expect(defaults.evidence).toContain("plain")
 })
 
-test("F21: plugin needs saved state or params", () => {
+test("F21/G-M5: plugin needs saved state or non-default params; unknown defaults report unknown", () => {
+  const defaults = { pluginDefaults: () => ({ cutoff: 0.5 }) }
   const plain = sig(oneTrack({
     devices: [{ id: "plug", type: "plugin", plugin: "clap:com.vendor.fx", params: {} }],
     chains: [{ id: "fx", owner: "lead", order: ["plug"] }],
-  }))
+  }), defaults)
   expect(plain.status).toBe("fail")
+  const explicitDefault = sig(oneTrack({
+    devices: [{ id: "plug", type: "plugin", plugin: "clap:com.vendor.fx", params: { cutoff: 0.5 } }],
+    chains: [{ id: "fx", owner: "lead", order: ["plug"] }],
+  }), defaults)
+  expect(explicitDefault.status).toBe("fail")
+  expect(explicitDefault.evidence).toContain("defaults")
   const state = sig(oneTrack({
     devices: [{ id: "plug", type: "plugin", plugin: "clap:com.vendor.fx", params: {}, state: "sha256-abcd" }],
     chains: [{ id: "fx", owner: "lead", order: ["plug"] }],
@@ -269,9 +276,15 @@ test("F21: plugin needs saved state or params", () => {
   const param = sig(oneTrack({
     devices: [{ id: "plug", type: "plugin", plugin: "clap:com.vendor.fx", params: { cutoff: 0.7 } }],
     chains: [{ id: "fx", owner: "lead", order: ["plug"] }],
-  }))
+  }), defaults)
   expect(param.status).toBe("pass")
   expect(param.evidence).toContain("cutoff")
+  const unknown = sig(oneTrack({
+    devices: [{ id: "plug", type: "plugin", plugin: "clap:com.vendor.fx", params: { cutoff: 0.7 } }],
+    chains: [{ id: "fx", owner: "lead", order: ["plug"] }],
+  }))
+  expect(unknown.status).toBe("unknown")
+  expect(unknown.evidence).toContain("defaults unavailable")
 })
 
 test("muted tracks do not satisfy variety, register, voicing or contrast checks", () => {

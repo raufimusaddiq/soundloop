@@ -138,8 +138,9 @@ test("failed exports remove temp files and return structured IO error with path"
     mkdirSync(target) // rename file onto a directory fails
     const err = await host.call("midi", { session }).catch(e => e) as any
     expect(err.code).toBe("IO")
-    expect(err.path).toBe(target)
-    expect(err.message).toContain(target)
+    expect(err.path).toBeUndefined()
+    expect(err.message).not.toContain(root)
+    expect(err.message).not.toContain(target)
     expect(readdirSync(exports).some(f => f.endsWith(".tmp"))).toBe(false)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -164,7 +165,8 @@ test("bounce maxSeconds caps length and reports durationMs/tailFrames/warning", 
     expect(out.durationMs).toBe(200)
     expect(out.tailFrames).toBeGreaterThan(9600)
     expect(out.warning).toBeUndefined()
-    expect(existsSync(out.path)).toBe(true)
+    expect(out.name).toBe(`exports/${out.id}.wav`)
+    expect(existsSync(join(root, "sessions", session, out.name))).toBe(true)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

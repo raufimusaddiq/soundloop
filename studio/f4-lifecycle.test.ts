@@ -262,7 +262,8 @@ describe("F4 render lifecycle", () => {
       }) as any
       const original = await hostA.call("bounce", { session: created.session, revision: edited.revision, maxSeconds: 1 }) as any
       const packed = await hostA.call("pack", { session: created.session }) as any
-      const bundle = JSON.parse(readFileSync(packed.path, "utf8")) as any
+      const packedPath = join(srcRoot, "sessions", created.session, packed.name)
+      const bundle = JSON.parse(readFileSync(packedPath, "utf8")) as any
       expect(bundle.blobs[state.digest]).toBeTruthy()
       expect(sha256(Buffer.from(bundle.blobs[state.digest], "base64"))).toBe(state.digest)
 
@@ -271,7 +272,7 @@ describe("F4 render lifecycle", () => {
       expect(() => importProject(JSON.stringify(bad), join(dstRoot, "bad"))).toThrow(/blob .* does not match/)
 
       // Fresh home unpack via CLI.
-      const cli = Bun.spawn(["bun", "studio/cli.ts", "unpack", packed.path], {
+      const cli = Bun.spawn(["bun", "studio/cli.ts", "unpack", packedPath], {
         cwd: join(import.meta.dir, ".."),
         env: { ...process.env, SOUNDLOOP_HOME: dstRoot },
         stdout: "pipe", stderr: "pipe",

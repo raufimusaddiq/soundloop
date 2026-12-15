@@ -24,6 +24,7 @@ export async function dispatch(
   line: string,
   tools: Record<string, McpTool>,
   call: ToolCall,
+  sanitize?: (text: string) => string,
 ): Promise<object | undefined> {
   if (!line.trim()) return undefined
   if (Buffer.byteLength(line) > MAX_LINE_BYTES)
@@ -54,7 +55,21 @@ export async function dispatch(
         return fail(id, -32602, "Invalid params: arguments must be an object")
       if (!Object.hasOwn(tools, p.name)) return fail(id, -32602, `Unknown tool: ${p.name}`)
       try {
-        const result = await call(p.name, (p.arguments ?? {}) as Record<string, unknown>)
+        const raw = await call(p.name, (p.arguments ?? {}) as Record<string, unknown>)
+        // Explicit MCP projection: sanitize every public string before it leaves
+        // the server, including structuredContent and error text.
+        const scrub = (v: unknown): unknown => {
+          if (!sanitize) return v
+          if (typeof v === "string") return sanitize(v)
+          if (Array.isArray(v)) return v.map(scrub)
+          if (v !== null && typeof v === "object") {
+            const out: Record<string, unknown> = {}
+            for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = scrub(x)
+            return out
+          }
+          return v
+        }
+        const result = scrub(raw)
         const structured = result !== undefined
           ? (result !== null && typeof result === "object" && !Array.isArray(result)
             ? result : { result })
@@ -64,7 +79,8 @@ export async function dispatch(
           ...(structured !== undefined ? { structuredContent: structured } : {}),
         })
       } catch (e) {
-        return ok(id, { content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }], isError: true })
+        const message = e instanceof Error ? e.message : String(e)
+        return ok(id, { content: [{ type: "text", text: sanitize ? sanitize(message) : message }], isError: true })
       }
     }
     default:
@@ -76,11 +92,12 @@ export async function dispatch(
 export async function serve(
   tools: Record<string, McpTool>,
   call: ToolCall,
+  sanitize?: (text: string) => string,
 ): Promise<void> {
   // ponytail: sequential handling; fine for one piped client. Parallelise only
   // if a client pipelines requests.
   const handle = async (line: string) => {
-    const r = await dispatch(line, tools, call)
+    const r = await dispatch(line, tools, call, sanitize)
     if (r !== undefined) process.stdout.write(JSON.stringify(r) + "\n")
   }
   const tooLarge = () => {

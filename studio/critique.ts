@@ -33,7 +33,7 @@ const CHARACTER_PARAMS = new Set([
   "bits", "downsample", "reverse", "stereo",
 ])
 const MEANINGFUL_PARAM_CHANGES = 3
-export type CritiqueStatus = "pass" | "warn" | "fail"
+export type CritiqueStatus = "pass" | "warn" | "fail" | "unknown"
 export interface CritiqueCheck {
   id: string
   status: CritiqueStatus
@@ -604,6 +604,7 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
     } else {
       const authored: string[] = []
       const details: string[] = []
+      const unknown: string[] = []
       for (const d of devices) {
         if (!audibleDevices.has(d.id)) {
           const why = options.audibleDevices
@@ -640,16 +641,20 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
         }
         if (d.type === "plugin") {
           const state = typeof d.state === "string" && d.state.length > 0
-          const defaults = options.pluginDefaults?.(d.plugin ?? "")
-          const diff = defaults ? diffParams(params, defaults) : { changed: Object.keys(params).sort(), character: [] as string[] }
-          const paramsAuthored = diff.changed.length > 0
           if (state) {
-            authored.push(`${d.id}(plugin ${d.plugin ?? "?"}: saved state${diff.changed.length ? `; ${formatDiff(diff, params)}` : ""})`)
-          } else if (paramsAuthored) {
-            authored.push(`${d.id}(plugin ${d.plugin ?? "?"}: ${defaults ? formatDiff(diff, params) : `${diff.changed.length} params: ${diff.changed.join(", ")}`})`)
-          } else {
-            details.push(`${d.id}(plugin ${d.plugin ?? "?"}): defaults, no saved state`)
+            authored.push(`${d.id}(plugin ${d.plugin ?? "?"}: saved state)`)
+            continue
           }
+          const defaults = options.pluginDefaults?.(d.plugin ?? "")
+          if (defaults === undefined) {
+            unknown.push(`${d.id}(plugin ${d.plugin ?? "?"}): defaults unavailable; authorship unknown`)
+            continue
+          }
+          const diff = diffParams(params, defaults)
+          if (diff.changed.length > 0)
+            authored.push(`${d.id}(plugin ${d.plugin ?? "?"}: ${formatDiff(diff, params)})`)
+          else
+            details.push(`${d.id}(plugin ${d.plugin ?? "?"}): defaults, no saved state`)
           continue
         }
         const def = defaultsLookup?.(d.type)
@@ -661,11 +666,18 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
         if (isMeaningful(diff)) authored.push(`${d.id}(${d.type}: ${formatDiff(diff, params)})`)
         else details.push(`${d.id}(${d.type}): ${diff.changed.length ? `${diff.changed.length} changed, below threshold` : "at defaults"}`)
       }
+      const unknownNote = unknown.length ? ` | unknown: ${unknown.join("; ")}` : ""
       if (authored.length) {
         checks.push({
           id: "signatureSound", status: "pass",
-          evidence: `audible authored sounds: ${authored.join("; ")}${details.length ? ` | not counted: ${details.join("; ")}` : ""}`,
+          evidence: `audible authored sounds: ${authored.join("; ")}${details.length ? ` | not counted: ${details.join("; ")}` : ""}${unknownNote}`,
           suggestion: "Keep at least one from-scratch signature sound per track and reuse it as a motif across the project; make sure the device sits in an audible chain.",
+        })
+      } else if (unknown.length) {
+        checks.push({
+          id: "signatureSound", status: "unknown",
+          evidence: `cannot establish plugin defaults: ${unknown.join("; ")}${details.length ? ` | not counted: ${details.join("; ")}` : ""}`,
+          suggestion: "Scan/describe the installed plugins so param defaults are known, or save plugin state / supply verified defaults before re-running critique.",
         })
       } else {
         checks.push({
