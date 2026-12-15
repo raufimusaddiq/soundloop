@@ -54,6 +54,8 @@ export function stemKeys(
   rate: number,
   frames: number,
   plugins?: PluginRuntimeOptions,
+  meterFrom = 0,
+  meterUntil = frames,
 ) {
   const keys = new Map<string, string>()
   // A hidden key can have a second detector-only signal; don't cache solo bounces.
@@ -81,7 +83,7 @@ export function stemKeys(
       })
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
-      version: 1, node, rate, frames, bpm: score.bpm, inputs, clips, material,
+      version: 1, node, rate, frames, meterFrom, meterUntil, bpm: score.bpm, inputs, clips, material,
       targetAutomation: score.automation?.filter((l) => l.target !== undefined),
       assets: score.assets, packages: score.packages, pluginBinaries,
     })).digest("hex"))

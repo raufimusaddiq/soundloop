@@ -18,6 +18,12 @@ masking; return before/after measurements and the changed IDs.
    by the sidechain key, not by level alone.
 3. Gain: trim/fader per track; meter input, post-insert, post-fader and
    master separately. Sum in floating point, no automatic normalization.
+   Track gain automation is absolute. `mix` meters the requested range;
+   detector activity can persist through a rest if the sidechain is active.
+   Inspect quiet passages in `sheet` for persistent broadband noise.
+   `stock.tape.hissLevel` adds white noise after the tone filter, even on
+   silence. Check automation as well as the base value; 0.025 is about
+   −37 dBFS RMS. Set both to zero to isolate its contribution.
 4. Mono: fold down and inspect correlation and mid/side energy ratio; equal
    pan for mono sources, balance for stereo.
 5. Masking: level-matched A/B of the same range with and without the fix

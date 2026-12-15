@@ -306,7 +306,7 @@ const DEVICE_SUMMARIES: Record<string, string> = {
   "stock.gate": "noise gate / chopper",
   "stock.filter": "standalone resonant filter",
   "stock.chorus": "chorus / ensemble modulation",
-  "stock.tape": "tape saturation, wow/flutter and tone",
+  "stock.tape": "tape saturation, wow/flutter, tone and optional continuous white hiss (off by default)",
   "stock.bitcrusher": "bit-depth and sample-rate reduction",
   "stock.flanger": "modulated comb flanger",
   "stock.phaser": "all-pass phaser",
@@ -363,7 +363,7 @@ const verifyTool: McpTool = {
 }
 
 const mixTool: McpTool = {
-  description: "One-call mix overview: renders every track, bus and return tap; per-node LUFS, peak dBFS, true peak dBTP, crest, clip flag and per-device compressor/limiter/gate telemetry",
+  description: "Mix overview: per-node LUFS, peak dBFS, true peak dBTP, crest, clip flag and stock dynamics meters for the requested frame range. Sidechain reduction measures the detector, even during rests.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: {
@@ -396,7 +396,7 @@ const paletteTool: McpTool = {
   },
 }
 const critiqueTool: McpTool = {
-  description: "Craft checklist from score JSON (velocity, humanization, voicing, arrangement, register, transitions, repetition, signature sound) with stock-device defaults",
+  description: "The same craft checklist as preflight.checks (velocity, humanization, voicing, arrangement, register, transitions, repetition, signature sound). Use preflight with source for a brief-specific rubric.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: { session: { type: "string" }, revision: { type: "string" },
@@ -431,7 +431,7 @@ export const tools: Record<string, McpTool> = {
   list: tool("List persisted session IDs"),
   close: tool("Release a warm session. The project stays on disk and remains in list.", session),
   read: tool("Inspect the head, a revision or a named snapshot without restoring it", { ...revision, "snapshot?": "string" }),
-  edit: tool("Apply entity replacements/removals and tempo in one commit", {
+  edit: tool("Apply entity replacements/removals and tempo in one commit. Track gainDb automation sets absolute gain, not an offset. Boolean parameters require true/false.", {
     ...change, "replace?": "array", "remove?": "array", "bpm?": "integer",
   }),
   script: tool("PsychoScript receives score and music; return {replace, remove, bpm} to commit", { ...change, source: "string" }),
@@ -448,7 +448,7 @@ export const tools: Record<string, McpTool> = {
   packages: tool("Search host registry", { "query?": "string" }),
   install: tool("Install a pinned artifact from the host registry", { id: "string", version: "string" }),
   ensure: tool("Install locked project packages and report missing live plugin dependencies separately from frozen-track dependencies", revision),
-  preflight: tool("Score first, without rendering or editing. Optionally supply fromBar, untilBar (exclusive), againstBar for a section comparison. Optional PsychoScript source returns your own assessment using score, music, review.checks and review.arrangement.", {
+  preflight: tool("Score first, without rendering or editing. Optional PsychoScript source returns your own assessment using score, music and review.checks. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar.", {
     ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "integers",
   }),
   arrangement: tool("Before rendering, compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Bars start at 1.", { ...bars, againstBar: "integer" }),
@@ -465,7 +465,7 @@ export const tools: Record<string, McpTool> = {
   verify: verifyTool,
   compare: tool("Compare two WAV IDs at matched loudness", { ...input, other: "string", "alignMs?": "number" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
-  dsl: tool("Compile-check numeric PsychoScript DSP. voice(v,p,s,d) returns mono; v.freq, v.vel, v.age (seconds), v.sr, v.gate, v.bpm. Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, noise(), fract, clamp, adsr(v,a,d,s,r).", { source: "string" }),
+  dsl: tool("Compile-check numeric PsychoScript DSP. voice(v,p,s,d) returns mono; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.sr, v.gate, v.bpm. Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, noise(), fract, clamp, adsr(v,a,d,s,r).", { source: "string" }),
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
@@ -1374,7 +1374,8 @@ export class Soundloop {
               ...(typeof value === "string" ? { choices: spec.unit.split("|") } : {}) }
           }
           return { ...spec, type: spec.unit.endsWith("|division") ? "number|string" : "number", default: value,
-            ...(spec.name === "fadeDb" ? { description: "Static dB attenuation; automate 0 to -96 for a fade-out." } : {}) }
+            ...(spec.name === "fadeDb" ? { description: "Static dB attenuation; automate 0 to -96 for a fade-out." } : {}),
+            ...(spec.name === "hissLevel" ? { description: "Linear peak amplitude of continuous white noise added after tone filtering, even in silence. 0 = off; 0.001 ≈ -65 dBFS RMS, 0.025 ≈ -37 dBFS RMS." } : {}) }
         }) }
       }
       case "engine": {
@@ -1859,6 +1860,7 @@ export class Soundloop {
       next: !full ? "sheet" : !checked ? "Run preflight, then bounce again before delivery" : "review",
       durationMs: Math.round((plan.frames / plan.sampleRate) * 1000),
       tailFrames: plan.tailFrames,
+      tailNote: "Estimated release/effect allowance after the last scheduled note. frames already includes any rendered tail; untilFrame sets an explicit end.",
       ...(warning ? { warning } : {}),
       ...(report.warnings.length ? { warnings: report.warnings } : {}),
       ...wav,

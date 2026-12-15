@@ -689,6 +689,7 @@ function processWithParamEvents(
     let next = n
     if (k < paramEvents.length) next = Math.min(n, Math.max(pos + 1, paramEvents[k]!.offset))
     const sub: DeviceContext = { ...ctx }
+    if (ctx.meter) sub.meter = { from: ctx.meter.from - pos, until: ctx.meter.until - pos, values: ctx.meter.values }
     if (ctx.sidechain !== undefined) {
       sub.sidechain = [
         ctx.sidechain[0].subarray(pos, Math.min(next, ctx.sidechain[0].length)),
@@ -1023,7 +1024,7 @@ function prepareRender(
   const plan: BouncePlan = { ...basePlan, latencyFrames: tapLatency.get(primary)! }
   const firstByTap = new Map(tapIds.map((id): [string, number] => [id, plan.fromFrame + tapLatency.get(id)!]))
   const end = plan.untilFrame + maxLatency
-  const keys = options.cache ? stemKeys(score, graph, sr, end, pluginOpts) : new Map<string, string>()
+  const keys = options.cache ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame) : new Map<string, string>()
   const memory = planMemory(
     graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics,
   )
@@ -1047,6 +1048,16 @@ export type TapBlockConsumer = (
   channels: [Float32Array, Float32Array],
   offset: number,
 ) => void
+
+function checkOutput(node: string, device: string, start: number, n: number, left: Float32Array, right: Float32Array) {
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(left[i]) || !Number.isFinite(right[i])) {
+      const channel = !Number.isFinite(left[i]) ? "left" : "right"
+      throw Object.assign(Error(`Non-finite ${channel} sample at frame ${start + i} on node ${node}, device ${device}`),
+        { code: "NON_FINITE_AUDIO" })
+    }
+  }
+}
 
 async function runRender(
   prep: RenderPrep,
@@ -1076,8 +1087,8 @@ async function runRender(
     const tapSet = new Set(tapIds)
     const telemetryAcc = new Map<string, TelemetryAcc>()
     const nodeTelemetryAcc = new Map<string, Map<string, TelemetryAcc>>()
-    const sampleTelemetry = (nodeId: string, id: string, dev: Device): void => {
-      const t = dev.telemetry()
+    const sampleTelemetry = (nodeId: string, id: string, dev: Device, values: Record<string, number>): void => {
+      const t = { ...dev.telemetry(), ...values }
       let acc = telemetryAcc.get(id)
       if (!acc) {
         acc = newTelemetryAcc(dev.type)
@@ -1246,17 +1257,20 @@ async function runRender(
                 } else ctx.sidechain = [kL, kR]
               }
             }
+            // Run the entire prefix to preserve DSP state, but meter only
+            // the requested, latency-aligned output of each insert.
+            const process = (dev: Device, left: Float32Array, right: Float32Array) => {
+              const offset = pe.laneOffsetFrames + dev.latency - blockStart
+              const from = Math.max(0, plan.fromFrame + offset)
+              const until = Math.min(n, plan.untilFrame + offset)
+              ctx.meter = !pe.isSource && !pe.detOnly && from < until ? { from, until, values: {} } : undefined
+              processWithParamEvents(dev, left, right, ctx, paramEvents)
+              checkOutput(id, pe.deviceId, blockStart, n, left, right)
+              if (ctx.meter) sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values)
+            }
             const detector = pe.detOnly ? pe.dev : pe.detectorEffect
-            if (detector !== undefined) {
-              processWithParamEvents(
-                detector, st.detL.subarray(0, n), st.detR.subarray(0, n), ctx, paramEvents,
-              )
-            }
-            if (!pe.detOnly) {
-              processWithParamEvents(
-                pe.dev, L.subarray(0, n), R.subarray(0, n), ctx, paramEvents,
-              )
-            }
+            if (detector !== undefined) process(detector, st.detL.subarray(0, n), st.detR.subarray(0, n))
+            if (!pe.detOnly) process(pe.dev, L, R)
           }
         }
         if (st.nodeLanes.length > 0) {
@@ -1276,12 +1290,8 @@ async function runRender(
             st.postR[i] = R[i]! * fr
           }
         }
+        checkOutput(id, "fader", blockStart, n, st.postL, st.postR)
         if (!cached) {
-          for (const pe of st.pipeline) {
-            if (pe.isSource || pe.detOnly) continue
-            sampleTelemetry(id, pe.deviceId, pe.dev)
-            if (pe.detectorEffect) sampleTelemetry(id, pe.deviceId, pe.detectorEffect)
-          }
           const target = pending.get(id)
           if (target) {
             target[0].set(L, blockStart)
@@ -1326,7 +1336,7 @@ export interface TapAnalysis {
 
 /** Single-pass streaming render: all requested taps are delivered blockwise to
  *  `consumer`; views are released after the callback returns and no per-tap
- *  output arrays are retained. Telemetry covers the one full graph pass.
+ *  output arrays are retained. Telemetry excludes pre-roll blocks.
  *  Unlike bounceDetailed, this path does not apply the finished-window residual
  *  limiter-ceiling correction (it cannot revise already-streamed blocks). */
 export async function analyzeTaps(

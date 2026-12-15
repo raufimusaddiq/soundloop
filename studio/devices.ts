@@ -24,6 +24,8 @@ export interface DeviceEvent { offset: number; pitch: number; velocity: number; 
 /** Timed parameter change; `offset` is frames from block start (applied before that sample). */
 export interface ParamEvent { offset: number; parameter: string; value: number }
 export interface DeviceContext {
+  // A render block can straddle either edge of a requested meter window.
+  meter?: { from: number; until: number; values: Record<string, number> }
   sidechain?: [Float32Array, Float32Array]
   events?: DeviceEvent[]
   paramEvents?: ParamEvent[]                   // per-sample automation within one process block
@@ -178,7 +180,7 @@ const gainDevice = (p: Params): Built => {
   let peak = 0
   return {
     id: "stock.gain", type: "stock.gain", params: p, latency: 0,
-    process(l, r) {
+    process(l, r, { meter } = {}) {
       const trimDb = num(p, "trimDb", 0) + num(p, "fadeDb", 0)
       const trim = db(trimDb)
       const width = num(p, "width", 1)
@@ -195,6 +197,8 @@ const gainDevice = (p: Params): Built => {
         l[i] = x; r[i] = y
         const a = Math.max(Math.abs(x), Math.abs(y))
         if (a > peak) peak = a
+        if (meter && i >= meter.from && i < meter.until)
+          meter.values.peak = Math.max(meter.values.peak ?? 0, a)
       }
     },
     telemetry: () => ({ gainDb: num(p, "trimDb", 0) + num(p, "fadeDb", 0), peak }),
@@ -242,6 +246,11 @@ const compDevice = (p: Params, sr: number): Built => {
       const keyR = ctx.sidechain?.[1] ?? r
       for (let i = 0; i < l.length; i++) {
         const red = comp.step(key[i], keyR[i])
+        const meter = ctx.meter
+        if (meter && i >= meter.from && i < meter.until) {
+          meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, red)
+          meter.values.detectorDb = Math.max(meter.values.detectorDb ?? -Infinity, comp.detDb)
+        }
         const g = db(-red) * makeup
         l[i] += (l[i] * g - l[i]) * mix
         r[i] += (r[i] * g - r[i]) * mix
@@ -521,7 +530,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
   return {
     id: "stock.limiter", type: "stock.limiter", params: p,
     get latency(): number { return Math.round((clamp(num(p, "lookaheadMs", 4), 0, 10) * sr) / 1000) },
-    process(l, r) {
+    process(l, r, { meter } = {}) {
       const inG = db(num(p, "inputGainDb", 0))
       const look = clamp(Math.round((num(p, "lookaheadMs", 4) * sr) / 1000), 0, maxLook)
       // lookaheadMs 0 is a causal sample-peak limiter only (documented limit:
@@ -566,7 +575,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
             l[i] = sampleAt(ringL, m) * gEnv
             r[i] = sampleAt(ringR, m) * gEnv
             const red = gEnv < 0.999999 ? Math.max(0, -20 * Math.log10(Math.max(gEnv, 1e-6))) : 0
-            if (red > blockGr) blockGr = red
+            if (red > blockGr && (!meter || (i >= meter.from && i < meter.until))) blockGr = red
           } else {
             l[i] = 0; r[i] = 0
           }
@@ -580,11 +589,13 @@ const limiterDevice = (p: Params, sr: number): Built => {
           l[i] = xL * gEnv
           r[i] = xR * gEnv
           const red = gEnv < 0.999999 ? Math.max(0, -20 * Math.log10(Math.max(gEnv, 1e-6))) : 0
-          if (red > blockGr) blockGr = red
+          if (red > blockGr && (!meter || (i >= meter.from && i < meter.until))) blockGr = red
         }
         nAbs++
       }
       gr = blockGr
+      if (meter) meter.values.gainReductionDb = meter.values.peakGainReductionDb =
+        Math.max(meter.values.gainReductionDb ?? 0, gr)
       if (blockGr > grPeak) grPeak = blockGr
     },
     telemetry: () => ({ gainReductionDb: gr, peakGainReductionDb: grPeak, ceilingDbtp: num(p, "ceilingDbtp", -1) }),
@@ -1100,9 +1111,11 @@ const gateDevice = (p: Params, sr: number): Built => {
         l[i] = l[i]! * g
         r[i] = r[i]! * g
         const red = Math.max(0, -20 * Math.log10(Math.max(g, 1e-6)))
-        if (red > blockGr) blockGr = red
+        if (red > blockGr && (!ctx.meter || (i >= ctx.meter.from && i < ctx.meter.until))) blockGr = red
       }
       gr = blockGr
+      if (ctx.meter) ctx.meter.values.gainReductionDb = ctx.meter.values.peakGainReductionDb =
+        Math.max(ctx.meter.values.gainReductionDb ?? 0, gr)
       if (blockGr > grPeak) grPeak = blockGr
     },
     telemetry: () => ({ gainReductionDb: gr, peakGainReductionDb: grPeak }),
@@ -1113,6 +1126,8 @@ const chorusRead = (buf: Float32Array, pos: number): number => {
   const size = buf.length
   let q = pos % size
   if (q < 0) q += size
+  // Adding size to a tiny negative remainder can round up to size itself.
+  if (q === size) q = 0
   const i0 = Math.floor(q)
   const i1 = (i0 + 1) % size
   const f = q - i0

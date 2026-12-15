@@ -25,6 +25,7 @@ const local = [
 const help = `soundloop <command> [JSON | @file.json | - | --file file.json | --stdin]
 Use soundloop help <command> for a schema; describe lists all schemas.
 Production: new → ${stages.map(s => s.tool).join(" → ")}. Run status to resume.
+new always starts a separate session. Use script or edit to revise an existing one.
 Review includes sheet (waveform + spectrogram). Use --stdout for PNG.
 Local commands:
   ${local.join("\n  ")}
