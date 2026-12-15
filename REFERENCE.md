@@ -440,7 +440,7 @@ converted to the session rate with the windowed-sinc SRC used by the sampler).
   `formantPreserve` default true); `poly` (phase vocoder sharing one phase
   rotation across channels, so the stereo image survives; `formantPreserve`
   default false). `targetTicks` makes the clip exactly that long under the
-  tempo map; stretch ratios are limited to 0.1..10, `pitchSt` to ±24.
+  tempo map; stretch ratios are limited to 0.1..10, `pitchSt` to Â±24.
 - The warp engine is `studio/warp.ts`: pure TypeScript, deterministic,
   content-addressed result cache keyed on asset, source range, mode, ratio,
   pitch, formant flag and sample rate. It is **not** Signalsmith Stretch (no
@@ -454,6 +454,27 @@ converted to the session rate with the windowed-sinc SRC used by the sampler).
   reports `audioClips`/`audioAssets` per track.
 - Limits: a muted or soloed-out track drops its audio (no detector-only copy for
   sidechain keys); the rendered clip layer is held in memory per track.
+
+## Wavetables, reference/vocal metrics, CLAP multi-out
+
+- DSL v3 wavetables: a `dsl` source declares `const tables = { wt: ... }` and
+  reads them with `readTable(t, phase)` or `readTable2D(t, morph, phase)`
+  (identical in WASM and the interpreter). Bind each name per device with
+  `tables: { wt: "builtin:analog_morph" | "<sha256>" | [samples] }`. Built-in
+  banks: `analog_morph`, `vocal_formant`, `glass_bell`. `library.tableInputs`
+  resolves bindings; patch `morph_wavetable` is a worked example. Limits: 1024
+  frames per table, 8192 inline samples, tables share the DSP memory budget.
+- `reference {audio, reference}` (or `compare` with `mode: "reference"`) reports
+  tonal balance, PLR/LRA, per-band stereo width and loudness arc of a mix
+  against a reference render. `vocal {audio, bed?}` reports a YIN pitch
+  contour, sibilance (`sibilanceThresholdDb`) and vocal-to-bed intelligibility.
+  Both take mono or stereo audio at one sample rate; they are relative cues,
+  not target curves or perceived-quality scores. `critique` also checks section
+  roles (`critiqueSectionRoles`).
+- CLAP multi-out and sidechain: a plugin hosts main and sidechain inputs and
+  1..8 stereo output buses. Bus 1..7 is a bounce tap `aux:<deviceId>#<bus>`
+  (that node's plugin renders live, not from the stem cache). Plugin state
+  transfers through a binary temp file up to 64 MiB.
 
 ## Develop and export MIDI
 
