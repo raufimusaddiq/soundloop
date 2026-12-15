@@ -52,7 +52,19 @@ export interface Device {
   state?: string
   binaryDigest?: string
   params: Params
-  key?: { track: string; tap: "postInsert" | "postFader" }
+  key?: DeviceKey
+}
+export type DeviceKey =
+  | { track: string; tap: "postInsert" | "postFader" }
+  | { bus: string; tap: "postInsert" | "postFader" }
+  | { return: string; tap: "postInsert" | "postFader" }
+export interface TempoPoint { atTick: number; bpm: number; curve?: "step" | "linear" }
+export interface MeterPoint { atTick: number; numerator: number; denominator: number }
+export type SectionRole = "intro" | "verse" | "prechorus" | "chorus" | "drop" | "bridge" | "breakdown" | "outro" | "interlude"
+export interface ScoreSection { id?: string; name?: string; role: SectionRole; startBar: number; energyTarget?: number }
+/** Node id a sidechain key taps. */
+export function keyNodeId(key: DeviceKey): string {
+  return "track" in key ? key.track : "bus" in key ? key.bus : key.return
 }
 export interface Bus {
   id: string
@@ -85,6 +97,9 @@ export interface AutomationLane {
 export interface Score {
   version: 1
   bpm: number
+  tempoMap?: TempoPoint[]
+  meterMap?: MeterPoint[]
+  sections?: ScoreSection[]
   tracks: Track[]
   patterns: Pattern[]
   devices?: Device[]

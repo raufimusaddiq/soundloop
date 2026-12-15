@@ -1,4 +1,4 @@
-import { expandScore, PPQ } from "./score.ts"
+import { expandScore, meterSegments, PPQ, scoreTickToSeconds, tempoSegments } from "./score.ts"
 import type { Score } from "./types.ts"
 
 function vlq(value: number): number[] {
@@ -21,7 +21,6 @@ function midiTrack({ name, notes }: { name: string; notes: { at: number; pitch: 
   const events: [number, number, number, number][] = []
   const ends = new Map<number, number>()
   for (const { at, pitch, duration, velocity } of notes) {
-    // Note-off events cannot address individual overlapping voices in MIDI 1.
     const end = ends.get(pitch)
     if (end !== undefined && at < end)
       throw Error(`Overlapping pitch ${pitch} on ${name} at tick ${at}`)
@@ -39,15 +38,32 @@ function midiTrack({ name, notes }: { name: string; notes: { at: number; pitch: 
   return chunk("MTrk", data)
 }
 
+/** MIDI time-signature encoding: numerator, denominator as log2, clocks/click. */
+function timeSig(numerator: number, denominator: number): number[] {
+  const log2 = Math.round(Math.log2(denominator))
+  return [numerator & 255, log2, 24, 8]
+}
+
 export function encodeMidi(score: unknown): Buffer {
+  const s = score as Score
   const tracks = expandScore(score)
-  const bpm = (score as Score).bpm
-  const tempo = Math.round(60_000_000 / bpm)
+  const tempos = tempoSegments(s)
+  const meters = meterSegments(s)
   const header = chunk("MThd", [0, 1, 0, tracks.length + 1, PPQ >> 8, PPQ & 255])
-  const conductor = chunk("MTrk", [
-    0, 0xff, 0x51, 3, tempo >> 16, (tempo >> 8) & 255, tempo & 255,
-    0, 0xff, 0x58, 4, 4, 2, 24, 8,
-    0, 0xff, 0x2f, 0,
-  ])
-  return Buffer.concat([header, conductor, ...tracks.map(midiTrack)])
+  const conductor: number[] = []
+  const events: { tick: number; bytes: number[]; order: number }[] = []
+  for (const p of tempos) {
+    const tempo = Math.round(60_000_000 / p.bpm)
+    events.push({ tick: p.atTick, order: 0, bytes: [0xff, 0x51, 3, (tempo >> 16) & 255, (tempo >> 8) & 255, tempo & 255] })
+  }
+  for (const m of meters)
+    events.push({ tick: m.atTick, order: 1, bytes: [0xff, 0x58, 4, ...timeSig(m.numerator, m.denominator)] })
+  events.sort((a, b) => a.tick - b.tick || a.order - b.order)
+  let last = 0
+  for (const e of events) {
+    conductor.push(...vlq(e.tick - last), ...e.bytes)
+    last = e.tick
+  }
+  conductor.push(0, 0xff, 0x2f, 0)
+  return Buffer.concat([header, chunk("MTrk", conductor), ...tracks.map((t, i) => midiTrack(t, i % 16))])
 }

@@ -1,4 +1,5 @@
-import { sectionStarts } from "./score.ts"
+import { sectionBarsOf, sectionStarts } from "./score.ts"
+import type { ScoreSection } from "./types.ts"
 
 // Model-free perception (PLAN.md §5): pure DSP measurements over Float32Array
 // channels. No audio I/O, no models, no generation. ponytail: single fixed
@@ -748,6 +749,10 @@ export function spectrumColumns(channels: Float32Array[]) {
 // ---- Fingerprint / bar-grid structure ------------------------------------
 export interface FingerprintOptions extends Options {
   sectionBars?: number[]
+  /** Authored score sections (role/energyTarget) propagated into section analysis. */
+  sections?: ScoreSection[]
+  /** Score meterMap entry at the start (numerator beats of `denominator`). */
+  meter?: { numerator: number; denominator: number }
   /** Tempo in BPM. If omitted, estimated from onsets (fallback: non-bar sections). */
   bpm?: number
   beatsPerBar?: number
@@ -768,6 +773,11 @@ export interface FingerprintSection {
   /** 1-based bar range when bar-grid analysis ran. */
   fromBar?: number
   toBar?: number
+  /** Authored section role/name when `sections` was supplied. */
+  role?: string
+  name?: string
+  id?: string
+  energyTarget?: number
 }
 
 export interface BarFeature {
@@ -824,7 +834,7 @@ function fallbackFingerprint(ch: Float32Array[], sr: number, n: number): Fingerp
 export function fingerprintBars(channels: Float32Array[], options: FingerprintOptions = {}): BarGridFingerprint {
   const sr = sampleRateOf(options)
   const bpmHint = bpmHintOf(options)
-  const beatsPerBar = options.beatsPerBar ?? 4
+  const beatsPerBar = options.beatsPerBar ?? (options.meter ? (options.meter.numerator * 4) / options.meter.denominator : 4)
   if (typeof beatsPerBar !== "number" || !Number.isFinite(beatsPerBar) || beatsPerBar <= 0)
     throw new TypeError(`beatsPerBar must be a finite number > 0, got ${String(beatsPerBar)}`)
   const barsPerSection = options.barsPerSection ?? 4
@@ -969,8 +979,9 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     bounds.push(i)
   }
   // Merge boundaries closer than barsPerSection to the end (prefer earlier boundary).
-  const starts = options.sectionBars
-    ? sectionStarts(options.sectionBars, barCount).map(b => b - 1)
+  const authoredBars = options.sectionBars ?? sectionBarsOf({ sections: options.sections })
+  const starts = authoredBars.length
+    ? sectionStarts(authoredBars, barCount).map(b => b - 1)
     : [0, ...bounds]
   const sections: FingerprintSection[] = []
   for (let s = 0; s < starts.length; s++) {
@@ -991,6 +1002,7 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     }
     let bs = 0
     for (let i = 0; i < bandAcc.length; i++) bs += bandAcc[i]
+    const sec = options.sections?.find(x => x.startBar === barFrom + 1)
     sections.push({
       fromMs: r3(fromMs),
       toMs: r3(toMs),
@@ -1005,6 +1017,8 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
       })),
       fromBar: barFrom + 1,
       toBar: barTo,
+      ...(sec ? { role: sec.role, ...(sec.name ? { name: sec.name } : {}), ...(sec.id ? { id: sec.id } : {}),
+        ...(sec.energyTarget !== undefined ? { energyTarget: sec.energyTarget } : {}) } : {}),
     })
   }
   return { bpm: r3(bpm), beatsPerBar, barMs: r3(barMs), bars, sections }

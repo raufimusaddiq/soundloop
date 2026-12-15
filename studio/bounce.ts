@@ -23,8 +23,8 @@ import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } fr
 import type { PluginDevice } from "./plugins/client.ts"
 import { SAB_BYTES } from "./plugins/protocol.ts"
 import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type Measure, type TapMetrics } from "./perception.ts"
-import { expandScore, tickToFrame, type ExpandedNote } from "./score.ts"
-import type { Score, Track } from "./types.ts"
+import { bpmAtTick, expandScore, scoreTickToFrame, tickToFrame, type ExpandedNote } from "./score.ts"
+import { keyNodeId, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 
 export const BLOCK_FRAMES = 256
@@ -83,14 +83,16 @@ export function defaultInstrument(id: string): "stock.drum" | "stock.synth" {
   return /kick/i.test(id) ? "stock.drum" : "stock.synth"
 }
 
-/** Note → frames. Start and end convert separately; duration is the difference. */
+/** Note → frames. Start and end convert separately; duration is the difference.
+ *  `bpm` may be a constant or a `{bpm, tempoMap}` score (tempoMap wins). */
 export function noteFrames(
   note: Pick<ExpandedNote, "at" | "duration">,
-  bpm: number,
+  bpm: number | Pick<Score, "bpm" | "tempoMap">,
   sampleRate: number,
 ): { startFrame: number; durationFrames: number } {
-  const startFrame = tickToFrame(note.at, bpm, sampleRate)
-  return { startFrame, durationFrames: tickToFrame(note.at + note.duration, bpm, sampleRate) - startFrame }
+  const to = (t: number) => typeof bpm === "number" ? tickToFrame(t, bpm, sampleRate) : scoreTickToFrame(t, bpm, sampleRate)
+  const startFrame = to(note.at)
+  return { startFrame, durationFrames: to(note.at + note.duration) - startFrame }
 }
 
 export interface PlanTrack {
@@ -170,7 +172,7 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
       for (const n of et.notes) endTick = Math.max(endTick, n.at + n.duration)
     }
     endTicks.set(track.id, endTick)
-    scoreEnd = Math.max(scoreEnd, tickToFrame(endTick, score.bpm, sampleRate))
+    scoreEnd = Math.max(scoreEnd, scoreTickToFrame(endTick, score, sampleRate))
     const chainInst = chainInstrument(track, score, pluginOpts)
     const instrument = chainInst ?? (et.notes.length ? defaultInstrument(et.id) : null)
     if (chainInst === null && instrument !== null) implicitTail.set(et.id, instrument === "stock.drum" ? 240 : 300)
@@ -289,7 +291,8 @@ interface LaneState {
   spec: ParamSpec
   frames: number[]
 }
-function targetLanes(score: Score, bpm: number, sr: number, kind: string, id: string): LaneState[] {
+const laneFrames = (score: Score, pts: Lane["points"], sr: number) => pts.map((pt) => scoreTickToFrame(pt.tick, score, sr))
+function targetLanes(score: Score, _bpm: number, sr: number, kind: string, id: string): LaneState[] {
   const out: LaneState[] = []
   for (const lane of score.automation ?? []) {
     const t = lane.target
@@ -299,16 +302,16 @@ function targetLanes(score: Score, bpm: number, sr: number, kind: string, id: st
       name: t.parameter, unit: isGain ? "dB" : "pan",
       min: isGain ? -96 : -1, max: isGain ? 24 : 1, def: 0, auto: true,
     }
-    out.push({ lane, spec, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) })
+    out.push({ lane, spec, frames: laneFrames(score, lane.points, sr) })
   }
   return out
 }
-function sendLaneMap(score: Score, bpm: number, sr: number): Map<string, LaneState[]> {
+function sendLaneMap(score: Score, _bpm: number, sr: number): Map<string, LaneState[]> {
   const byId = new Map<string, ReturnType<typeof targetLanes>>()
   for (const lane of score.automation ?? []) {
     if (lane.target?.kind !== "send" || lane.target.parameter !== "gainDb") continue
     const spec: ParamSpec = { name: "gainDb", unit: "dB", min: -96, max: 24, def: 0, auto: true }
-    const ls: LaneState = { lane, spec, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
+    const ls: LaneState = { lane, spec, frames: laneFrames(score, lane.points, sr) }
     const a = byId.get(lane.target.id)
     if (a) a.push(ls)
     else byId.set(lane.target.id, [ls])
@@ -462,7 +465,7 @@ function buildStates(
     const sourceDelay = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
     const pathFrames = msToFrames(node.pathMs, sr)
     const notes: ScheduledNote[] = (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
-      const { startFrame, durationFrames } = noteFrames(n, bpm, sr)
+      const { startFrame, durationFrames } = noteFrames(n, score, sr)
       return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
     })
     const hasNotes = notes.length > 0
@@ -510,14 +513,14 @@ function buildStates(
       const lanes: LaneState[] = gd.automation.map((lane): LaneState => {
         const p = specs.find((x) => x.name === lane.parameter)
         if (p === undefined || lane.parameter === undefined) throw new Error(`automation ${lane.id}: unknown parameter ${lane.parameter} on ${gd.type}`)
-        return { lane, spec: p, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
+        return { lane, spec: p, frames: laneFrames(score, lane.points, sr) }
       })
       let sidechain: SidechainState | undefined
       if (gd.key !== undefined) {
         const e = sideEdges.find((x) => x.device === gd.id)
         const delayFrames = e !== undefined ? msToFrames(e.alignmentMs, sr) : 0
         sidechain = {
-          keyNode: gd.key.track,
+          keyNode: keyNodeId(gd.key),
           tap: gd.key.tap,
           active: e?.active ?? false,
           delay: e !== undefined && delayFrames > 0 ? new StereoDelay(delayFrames) : null,

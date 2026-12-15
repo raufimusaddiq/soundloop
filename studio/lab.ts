@@ -1,6 +1,7 @@
 import { assertMultiPassDeterministic, bounce, type BounceOptions } from "./bounce.ts"
 import { describeDsl } from "./dsp/compiler.ts"
-import { barRange } from "./listening.ts"
+import { barRange, barStartTick } from "./listening.ts"
+import { scoreTickToFrame } from "./score.ts"
 import { deviceKind, validateMixReport } from "./mixer.ts"
 import { inspect, truePeakAmplitude } from "./perception.ts"
 import { PPQ, validateScore } from "./score.ts"
@@ -95,7 +96,7 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
 export async function contribution(score: Score, options: BounceOptions, fromBar: number, untilBar: number,
   node?: string, effect?: string) {
   if (!!node === !!effect) throw Error("Supply exactly one node ID or effect device ID")
-  const range = barRange(score.bpm, sr, fromBar, untilBar)
+  const range = barRange(score, sr, fromBar, untilBar)
   const frames = range.untilFrame - range.fromFrame
   if (frames > 8 * sr) throw Error("Select at most 8 seconds for contribution")
   const opts = { ...options, ...range, sampleRate: sr }
