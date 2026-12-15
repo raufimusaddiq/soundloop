@@ -50,7 +50,12 @@ const STOCK: Record<string, DeviceDescriptor> = {
         P(`band${i + 1}Q`, "", 0.1, 10, 0.707),
         S(`band${i + 1}Slope`, ["12", "24"]),
         S(`band${i + 1}Channel`, ["stereo", "mid", "side"]),
-      ]).flat()]),
+        // Dynamic mode: dynRangeDb > 0 pulls the band down by up to that many dB once its detector exceeds the threshold.
+        P(`band${i + 1}DynThresholdDb`, "dBFS", -80, 0, -30), P(`band${i + 1}DynRangeDb`, "dB", 0, 24, 0),
+        P(`band${i + 1}DynAttackMs`, "ms", 0.1, 500, 10), P(`band${i + 1}DynReleaseMs`, "ms", 1, 5000, 120),
+        B(`band${i + 1}DynSidechain`),
+      ]).flat()],
+    { sidechain: true }),
   "stock.convolver": dev("stock.convolver", "effect", 2,
     [S("preset", ["studio_room", "warm_plate", "concert_hall", "tight_chamber"]),
       P("preDelayMs", "ms", 0, 500, 10), P("decayTrimS", "x", 0.1, 4, 1),
@@ -69,11 +74,16 @@ const STOCK: Record<string, DeviceDescriptor> = {
   "stock.reverb": dev("stock.reverb", "effect", 2,
     [S("algorithm", ["room", "plate"]), P("preDelayMs", "ms", 0, 500, 20), P("decayS", "s", 0.05, 30, 1.5),
       P("dampingDb", "dB", 0, 24, 6), P("lowCutHz", "Hz", 20, 2000, 200), P("width", "x", 0, 2, 1),
-      P("mix", "", 0, 1, 1)],
+      P("mix", "", 0, 1, 1),
+      // FDN v2: room scale, delay-line modulation, early-reflection level.
+      P("roomSize", "x", 0.5, 2, 1), P("modRateHz", "Hz", 0.05, 5, 0.6), P("modDepthMs", "ms", 0, 5, 0.4),
+      P("erMix", "", 0, 1, 0.3)],
     { meters: ["tailLength"] }),
   "stock.saturation": dev("stock.saturation", "effect", 2,
-    [S("mode", ["soft", "hard"]), P("driveDb", "dB", -12, 24, 6), P("toneHz", "Hz", 100, 20000, 5000),
-      B("oversample"), P("outputDb", "dB", -24, 24, 0), P("mix", "", 0, 1, 1)],
+    [S("mode", ["soft", "hard", "tape", "tube", "softClip", "hardClip"]), P("driveDb", "dB", -12, 24, 6),
+      P("toneHz", "Hz", 100, 20000, 5000),
+      P("oversample", "x", 1, 4, 1), // quantised to 1 | 2 | 4 (linear-phase half-band FIR, reports latency)
+      P("outputDb", "dB", -24, 24, 0), P("mix", "", 0, 1, 1)],
     { meters: ["harmonics"] }),
   "stock.limiter": dev("stock.limiter", "effect", 2,
     [P("inputGainDb", "dB", -24, 24, 0), P("ceilingDbtp", "dBTP", -12, 0, -1),
@@ -133,6 +143,24 @@ const STOCK: Record<string, DeviceDescriptor> = {
     [P("rateHz", "Hz", 0.05, 10, 0.5), P("depth", "", 0, 1, 0.5), P("centerHz", "Hz", 20, 20000, 800),
       P("feedback", "", 0, 0.95, 0.4), S("stages", ["4", "6", "8"]), P("stereoPhase", "", 0, 1, 0.25),
       P("mix", "", 0, 1, 0.5)]),
+  "stock.multiband": dev("stock.multiband", "effect", 2,
+    [S("bands", ["3", "4"]), P("lowHz", "Hz", 20, 2000, 150), P("midHz", "Hz", 100, 8000, 1000),
+      P("highHz", "Hz", 500, 20000, 5000), P("mix", "", 0, 1, 1),
+      ...Array.from({ length: 4 }, (_, i): ParamSpec[] => [
+        P(`band${i + 1}ThresholdDb`, "dBFS", -60, 0, -24), P(`band${i + 1}Ratio`, "x", 1, 20, 2),
+        P(`band${i + 1}AttackMs`, "ms", 0, 200, 20), P(`band${i + 1}ReleaseMs`, "ms", 1, 2000, 150),
+        P(`band${i + 1}MakeupDb`, "dB", -24, 24, 0), B(`band${i + 1}Bypass`),
+      ]).flat()],
+    { meters: ["gainReduction"] }),
+  "stock.deesser": dev("stock.deesser", "effect", 2,
+    [S("mode", ["split", "wide"]), P("freqHz", "Hz", 3000, 12000, 6500), P("bandwidthQ", "", 0.3, 10, 2),
+      P("thresholdDb", "dBFS", -60, 0, -30), P("ratio", "x", 1, 20, 4), P("maxReductionDb", "dB", 0, 24, 12),
+      P("attackMs", "ms", 0.05, 50, 0.5), P("releaseMs", "ms", 1, 500, 40), B("listen")],
+    { meters: ["gainReduction"] }),
+  "stock.transient": dev("stock.transient", "effect", 2,
+    [P("attackDb", "dB", -12, 12, 0), P("sustainDb", "dB", -12, 12, 0), P("attackMs", "ms", 0.5, 50, 10),
+      P("releaseMs", "ms", 10, 1000, 150), P("outputGainDb", "dB", -24, 24, 0), P("mix", "", 0, 1, 1)],
+    { meters: ["gainReduction"] }),
 }
 
 /** Every stock device type, in catalog order (host catalog + mixer + builders parity). */
@@ -248,6 +276,13 @@ export function resolveParams(type: string, params: Params): Params {
 const num = (v: number | string | boolean | undefined, def: number): number =>
   typeof v === "number" && Number.isFinite(v) ? v : def
 
+/** stock.saturation oversample factor: the schema number quantised to 1 | 2 | 4. */
+export const satOversample = (v: unknown): 1 | 2 | 4 =>
+  typeof v !== "number" || !(v >= 1.5) ? 1 : v < 3 ? 2 : 4
+/** Half-band FIR half-length M (taps 2M+1). Latency in frames: 2x = M, 4x = 1.5 M (linear phase). */
+export const SAT_HALFBAND_M = 24
+export const satLatencyFrames = (os: 1 | 2 | 4): number => (os === 1 ? 0 : os === 2 ? SAT_HALFBAND_M : SAT_HALFBAND_M * 1.5)
+
 // Reported processing latency per instance. Delay echoes and reverb tails are
 // musical, not latency; only limiter lookahead compensates.
 function latencyOf(d: Device, plugins?: PluginRuntimeOptions): number {
@@ -255,6 +290,8 @@ function latencyOf(d: Device, plugins?: PluginRuntimeOptions): number {
     const sr = plugins?.sampleRate ?? 48000
     return Math.round(num(d.params.lookaheadMs, 4) * sr / 1000) * 1000 / sr
   }
+  if (d.type === "stock.saturation")
+    return satLatencyFrames(satOversample(d.params.oversample)) * 1000 / (plugins?.sampleRate ?? 48000)
   if (d.type === "plugin") {
     const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
     return ((entry?.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000)
