@@ -333,8 +333,8 @@ function process(inL, inR, p, s, d, ctx) {
 // ---- 1. catalog parity -------------------------------------------------------
 
 describe("P0-2 stock catalog parity", () => {
-  test("18 stock devices: catalog, describe, build, finite process, integrity", () => {
-    expect(STOCK_TYPES).toHaveLength(18)
+  test("21 stock devices: catalog, describe, build, finite process, integrity", () => {
+    expect(STOCK_TYPES).toHaveLength(21)
     const catalogTypes = deviceCatalog().map(d => d.type)
     for (const t of STOCK_TYPES) {
       expect(catalogTypes).toContain(t)

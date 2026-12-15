@@ -16,7 +16,7 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { createDevice, createScoreDevice, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
+import { createDevice, createScoreDevice, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -869,13 +869,8 @@ function stockEffectBytes(
   switch (type) {
     case "stock.delay":
       return delayAllocationBytes(delayMaxMs(params, bpm, automation), sr)
-    case "stock.reverb": {
-      const scaleMax = (sr / 44100) * 1.05
-      const maxComb = Math.ceil((1617 + 23) * scaleMax) + 4
-      const maxAp = Math.ceil(556 * scaleMax) + 4
-      const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
-      return (16 * maxComb + 8 * maxAp + 2 * maxPre) * 4
-    }
+    case "stock.reverb":
+      return reverbAllocationBytes(sr)
     case "stock.chorus":
       return 2 * (Math.ceil((42 * sr) / 1000) + 8) * 4
     case "stock.tape":

@@ -335,12 +335,12 @@ export const SCRIPT_SCHEMA = {
 // mixer.ts owns the stock registry; the catalog follows describe() exactly.
 const DEVICE_SUMMARIES: Record<string, string> = {
   "stock.gain": "trim, fadeDb attenuation (automate it for a fade), stereo width, mono fold and polarity",
-  "stock.eq": "8-band parametric EQ with M/S routing; legacy hp/lp/bell params still work",
+  "stock.eq": "8-band parametric EQ with M/S routing and per-band dynamic (optionally sidechain-keyed) gain; legacy hp/lp/bell params still work",
   "stock.convolver": "partitioned FFT impulse-response reverb (built-in presets or WAV IR asset)",
   "stock.compressor": "soft-knee compressor with sidechain key and mix",
   "stock.delay": "tempo-sync delay with feedback, ping-pong and tone filters",
-  "stock.reverb": "room or plate reverb with pre-delay, damping and width",
-  "stock.saturation": "soft/hard waveshaper with drive, tone and oversampling",
+  "stock.reverb": "modulated 8x8 Hadamard FDN reverb (room/plate) with early reflections, pre-delay, damping and width",
+  "stock.saturation": "tape/tube/soft/hard waveshaper with drive, tone, DC blocking and 1x/2x/4x half-band oversampling",
   "stock.limiter": "true-peak-aware lookahead limiter with ceiling",
   "stock.synth": "monophonic subtractive synth voice (waveform, filter, ADSR, glide)",
   "stock.drum": "pitched-noise drum voice (pitch/noise decays)",
@@ -352,6 +352,9 @@ const DEVICE_SUMMARIES: Record<string, string> = {
   "stock.bitcrusher": "bit-depth and sample-rate reduction",
   "stock.flanger": "modulated comb flanger",
   "stock.phaser": "all-pass phaser",
+  "stock.multiband": "3/4-band Linkwitz-Riley LR4 multiband compressor with per-band dynamics and parallel mix",
+  "stock.deesser": "split-band or wideband sibilance reducer with listen mode",
+  "stock.transient": "dual-envelope transient shaper (attack/sustain gain)",
 }
 
 export function deviceCatalog() {

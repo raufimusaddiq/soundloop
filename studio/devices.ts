@@ -3,7 +3,7 @@
 // (resolveParams/describe/divisionMs); DSP reads them live so setParam
 // automates without resetting filter/buffer/voice state.
 import type { Device as ScoreDevice, Params } from "./types.ts"
-import { describe, divisionMs, resolveParams, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
+import { describe, divisionMs, resolveParams, satLatencyFrames, satOversample, SAT_HALFBAND_M, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
 import { createDslDevice, resolveDeviceSource } from "./dsp/device.ts"
 import { normalizeNewlines } from "./dsp/compiler.ts"
 import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
@@ -262,6 +262,11 @@ const eqDevice = (p: Params, sr: number): Built => {
   const lp = [[new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)],
               [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]]
   const bell = [new Biq("bell", 1000, 1, 0, sr), new Biq("bell", 1000, 1, 0, sr)]
+  // Dynamic bands: a band-pass detector (own input, or the sidechain key) pulls the band gain down by <= range dB.
+  const det = Array.from({ length: 8 }, () => [new Biq("bp", 1000, 1, 0, sr), new Biq("bp", 1000, 1, 0, sr)])
+  const dEnv = new Float64Array(8); const dRed = new Float64Array(8); const dApplied = new Float64Array(8).fill(NaN)
+  const dKey: string[] = Array(8).fill("")
+  let tick = 0
   let lastKey = ""
   const refresh = (): void => {
     // Dirty-check: trig recompute skipped when the resolved band tuple is unchanged.
@@ -271,10 +276,11 @@ const eqDevice = (p: Params, sr: number): Built => {
       num(p, "midHz", 1000), num(p, "midQ", 1), num(p, "midGainDb", 0),
       ...Array.from({ length: 8 }, (_, i) => [str(p, `band${i + 1}Type`, "off"), num(p, `band${i + 1}Hz`, 1000),
         num(p, `band${i + 1}GainDb`, 0), num(p, `band${i + 1}Q`, 0.707), str(p, `band${i + 1}Slope`, "12"),
-        str(p, `band${i + 1}Channel`, "stereo")].join(",")).join(";"),
+        str(p, `band${i + 1}Channel`, "stereo"), num(p, `band${i + 1}DynRangeDb`, 0)].join(",")).join(";"),
     ].join("|")
     if (key === lastKey) return
     lastKey = key
+    dApplied.fill(NaN)
     const hpHz = num(p, "hpHz", 20); const lpHz = num(p, "lpHz", 20000)
     const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
     // mid* aliases the legacy bell when its gain is non-zero; bell* otherwise.
@@ -305,7 +311,7 @@ const eqDevice = (p: Params, sr: number): Built => {
   refresh()
   return {
     id: "stock.eq", type: "stock.eq", params: p, latency: 0,
-    process(l, r) {
+    process(l, r, ctx = {}) {
       refresh()
       const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
       const active: { i: number; type: string; channel: string; cascade: boolean }[] = []
@@ -315,11 +321,41 @@ const eqDevice = (p: Params, sr: number): Built => {
         active.push({ i, type, channel: str(p, `band${i + 1}Channel`, "stereo"),
           cascade: type === "tilt" || ((type === "hp" || type === "lp") && str(p, `band${i + 1}Slope`, "12") === "24") })
       }
+      const dyn: { i: number; thr: number; range: number; atk: number; rel: number; sc: boolean }[] = []
+      for (const b of active) {
+        if (b.type === "off" || b.type === "hp" || b.type === "lp" || b.type === "notch") continue
+        const n = `band${b.i + 1}`, range = num(p, `${n}DynRangeDb`, 0)
+        if (range <= 0) continue
+        const hz = num(p, `${n}Hz`, 1000), q = num(p, `${n}Q`, 0.707)
+        const k = `${hz}|${q}`
+        if (k !== dKey[b.i]) { dKey[b.i] = k; det[b.i]![0]!.set("bp", hz, Math.max(q, 0.5), 0, sr); det[b.i]![1]!.set("bp", hz, Math.max(q, 0.5), 0, sr) }
+        dyn.push({ i: b.i, thr: num(p, `${n}DynThresholdDb`, -30), range,
+          atk: coef(num(p, `${n}DynAttackMs`, 10), sr), rel: coef(num(p, `${n}DynReleaseMs`, 120), sr),
+          sc: bool(p, `${n}DynSidechain`, false) && ctx.sidechain !== undefined })
+      }
       const runBand = (i: number, cascade: boolean, slot: number, v: number): number => {
         const s0 = bandBiquads[i][0][slot]!
         return cascade ? bandBiquads[i][1][slot]!.run(s0.run(v)) : s0.run(v)
       }
       for (let i = 0; i < l.length; i++) {
+        for (const d of dyn) {
+          const kL = d.sc ? ctx.sidechain![0][i]! : l[i]!, kR = d.sc ? ctx.sidechain![1][i]! : r[i]!
+          const a = Math.max(Math.abs(det[d.i]![0]!.run(kL)), Math.abs(det[d.i]![1]!.run(kR)))
+          dEnv[d.i] += (a - dEnv[d.i]!) * (a > dEnv[d.i]! ? d.atk : d.rel)
+          dRed[d.i] = clamp(20 * Math.log10(Math.max(dEnv[d.i]!, 1e-6)) - d.thr, 0, d.range)
+        }
+        // coefficients retune on a fixed 8-sample grid (independent of block splits)
+        if ((tick++ & 7) === 0) for (const d of dyn) {
+          if (Math.abs(dRed[d.i]! - dApplied[d.i]!) < 0.02) continue
+          dApplied[d.i] = dRed[d.i]!
+          const n = `band${d.i + 1}`, type = str(p, `${n}Type`, "off"), hz = num(p, `${n}Hz`, 1000),
+            q = num(p, `${n}Q`, 0.707), gain = num(p, `${n}GainDb`, 0) - dRed[d.i]!
+          for (let slot = 0; slot < 2; slot++) {
+            const s0 = bandBiquads[d.i]![0]![slot]!
+            if (type === "tilt") { s0.set("lowShelf", hz, q, -gain / 2, sr); bandBiquads[d.i]![1]![slot]!.set("highShelf", hz, q, gain / 2, sr) }
+            else s0.set(type, hz, q, gain, sr)
+          }
+        }
         let x = hp[0][0].run(l[i]!); let y = hp[0][1].run(r[i]!)
         if (hp24) { x = hp[1][0].run(x); y = hp[1][1].run(y) }
         x = bell[0].run(x); y = bell[1].run(y)
@@ -337,7 +373,7 @@ const eqDevice = (p: Params, sr: number): Built => {
         l[i] = x; r[i] = y
       }
     },
-    telemetry: () => ({}),
+    telemetry: () => ({ dynReductionDb: Math.max(...dRed) }),
   }
 }
 
@@ -468,26 +504,49 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
   }
 }
 
+// FDN reverb v2: 8x8 orthonormal Hadamard feedback matrix over mutually prime, roomSize-scaled delay
+// lines. Each line is read through a slowly sinusoid-modulated tap (chorus-free: depth is a fraction of a
+// millisecond) and damped by an in-loop one-pole whose DC gain sets the exact RT60. A stereo
+// early-reflection tap bank (damped + DC-blocked) is summed with the late field.
+const FDN_MS = [31.7, 37.3, 41.9, 47.3, 53.9, 61.1, 67.7, 73.9] // base line lengths at roomSize 1, "room"
+const ER_MS_L = [3.7, 8.9, 13.3, 19.1, 24.7, 31.3, 38.9, 47.9]
+const ER_MS_R = [5.3, 10.7, 15.9, 21.7, 28.1, 35.3, 43.1, 52.7]
+const ER_GAIN = [0.9, -0.8, 0.7, 0.62, -0.55, 0.48, -0.42, -0.36]
+const FDN_IN_M = [1, -1, 1, 1, -1, 1, -1, -1] // orthogonal Hadamard-row injection / readout signs
+const FDN_IN_S = [1, 1, -1, -1, -1, 1, 1, -1]
+const FDN_OUT_L = [1, 1, -1, -1, 1, 1, -1, -1]
+const FDN_OUT_R = [1, -1, -1, 1, 1, -1, -1, 1]
+const FDN_SIZE = (sr: number): number => Math.ceil(0.16 * sr) + 16 // 2x room * 73.9 ms + bump + 5 ms mod
+const REV_RING = (sr: number): number => Math.round(0.62 * sr) + 4 // 500 ms pre-delay + 2x room ER
+/** Heap bytes for one stock.reverb instance (bounce memory estimate). */
+export const reverbAllocationBytes = (sr: number): number => 8 * FDN_SIZE(sr) * 8 + 2 * REV_RING(sr) * 4
+
+const nextPrime = (n: number, used: Set<number>): number => {
+  for (let c = Math.max(3, Math.round(n)); ; c++) {
+    if (used.has(c)) continue
+    let ok = true
+    for (let d = 2; d * d <= c; d++) if (c % d === 0) { ok = false; break }
+    if (ok) { used.add(c); return c }
+  }
+}
+
 const reverbDevice = (p: Params, sr: number): Built => {
-  // Freeverb/Schroeder-Moorer: 8 damped parallel combs + 4 series allpasses
-  // per channel, scaled from the 44.1 kHz tunings. Right channel uses a small
-  // delay offset (not an independent network) so mono stays correlated.
-  const COMB = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
-  const AP = [556, 441, 341, 225] // 12.6, 10.0, 7.7, 5.1 ms at 44.1 kHz
-  const SPREAD = 23
-  const scaleMax = (sr / 44100) * 1.05
-  const maxComb = Math.ceil((COMB[COMB.length - 1]! + SPREAD) * scaleMax) + 4
-  const maxAp = Math.ceil(AP[0]! * scaleMax) + 4
-  const makeCombs = (): Comb[] => COMB.map(() => new Comb(maxComb))
-  const makeAps = (): Allpass[] => AP.map(() => new Allpass(maxAp))
-  const combsL = makeCombs(); const combsR = makeCombs()
-  const apsL = makeAps(); const apsR = makeAps()
+  const N = FDN_SIZE(sr)
+  const lines = Array.from({ length: 8 }, () => new Float64Array(N))
+  const lp = new Float64Array(8) // in-loop damping state
+  const phase = Float64Array.from({ length: 8 }, (_, k) => k / 8)
+  const lenF = new Float64Array(8) // base delay per line (samples)
+  const gain = new Float64Array(8) // per-pass feedback gain for the requested RT60
+  const v = new Float64Array(8)
+  const d = new Float64Array(8)
+  let wp = 0
   const cut = [new Biq("hp", 200, 0.707, 0, sr), new Biq("hp", 200, 0.707, 0, sr)]
-  const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
-  const preL = new Float32Array(maxPre); const preR = new Float32Array(maxPre)
-  let preWp = 0
-  let revKey = ""
-  let revNorm = 1
+  const R = REV_RING(sr)
+  const ringL = new Float32Array(R); const ringR = new Float32Array(R)
+  let rp = 0
+  const erLp = [0, 0]; const dcX = [0, 0]; const dcY = [0, 0]
+  const erTapL = new Int32Array(8); const erTapR = new Int32Array(8)
+  let revKey = ""; let erKey = ""; let wetNorm = 1
   return {
     id: "stock.reverb", type: "stock.reverb", params: p, latency: 0, // pre-delay and tail are musical
     process(l, r) {
@@ -497,108 +556,200 @@ const reverbDevice = (p: Params, sr: number): Built => {
       const width = clamp(num(p, "width", 1), 0, 2)
       const mix = clamp(num(p, "mix", 1), 0, 1)
       const plate = str(p, "algorithm", "room") === "plate"
-      const scale = (sr / 44100) * (plate ? 0.82 : 1)
-      const pre = clamp(Math.round((num(p, "preDelayMs", 20) * sr) / 1000), 0, maxPre - 2)
+      const room = clamp(num(p, "roomSize", 1), 0.5, 2)
+      const modInc = clamp(num(p, "modRateHz", 0.6), 0.05, 5) / sr
+      const modDepth = (clamp(num(p, "modDepthMs", 0.4), 0, 5) * sr) / 1000
+      const erMix = clamp(num(p, "erMix", 0.3), 0, 1)
+      const pre = clamp(Math.round((num(p, "preDelayMs", 20) * sr) / 1000), 0, Math.round(0.5 * sr))
       // dampingDb -> high-frequency one-pole cutoff (more dB = darker)
       const fc = clamp(20000 * 10 ** (-dampingDb / 20), 200, 20000)
       const damp = dampingDb <= 0 ? 1 : clamp(1 - Math.exp((-2 * Math.PI * fc) / sr), 0.001, 1)
-      const key = `${decay}|${damp}|${lowCut}|${plate ? 1 : 0}`
+      const key = `${decay}|${damp}|${lowCut}|${plate ? 1 : 0}|${room}`
       if (key !== revKey) {
         revKey = key
-        let energy = 0
-        for (let k = 0; k < COMB.length; k++) {
-          const lenL = Math.max(8, Math.round(COMB[k]! * scale))
-          const lenR = Math.max(8, Math.round((COMB[k]! + SPREAD) * scale))
-          const fbL = 10 ** ((-3 * (lenL / sr)) / decay)
-          const fbR = 10 ** ((-3 * (lenR / sr)) / decay)
-          const cL = combsL[k]!; const cR = combsR[k]!
-          cL.setLen(lenL); cL.fb = fbL; cL.damp = damp
-          cR.setLen(lenR); cR.fb = fbR; cR.damp = damp
-          energy += 1 / Math.max(1e-6, 1 - fbL * fbL)
+        const used = new Set<number>()
+        let g2 = 0; let gRef = 0
+        for (let k = 0; k < 8; k++) {
+          lenF[k] = nextPrime((FDN_MS[k]! * sr * room * (plate ? 0.75 : 1)) / 1000, used)
+          gain[k] = 10 ** ((-3 * (lenF[k]! / sr)) / decay)
+          g2 += 1 - gain[k]! ** 2; gRef += 1 - (10 ** ((-3 * (lenF[k]! / sr)) / 1.5)) ** 2
         }
-        for (let k = 0; k < AP.length; k++) {
-          const len = Math.max(4, Math.round(AP[k]! * scale))
-          apsL[k]!.setLen(len); apsL[k]!.g = 0.5
-          apsR[k]!.setLen(len); apsR[k]!.g = 0.5
-        }
-        // Keep a white-noise burst's wet energy near its dry energy (RT60 decay);
-        // 1.5 compensates the damping and low-cut bands removed from the tail.
-        revNorm = 1.5 / Math.sqrt(Math.max(energy, 1e-9))
+        wetNorm = Math.sqrt(g2 / gRef) // steady-state loudness matches the 1.5 s default at any decay
         cut[0].set("hp", lowCut, 0.707, 0, sr)
         cut[1].set("hp", lowCut, 0.707, 0, sr)
       }
-      const norm = revNorm
+      const ekey = `${room}|${sr}`
+      if (ekey !== erKey) {
+        erKey = ekey
+        for (let j = 0; j < 8; j++) {
+          erTapL[j] = Math.round((ER_MS_L[j]! * sr * room) / 1000)
+          erTapR[j] = Math.round((ER_MS_R[j]! * sr * room) / 1000)
+        }
+      }
       for (let i = 0; i < l.length; i++) {
         const dryL = l[i]!; const dryR = r[i]!
-        preL[preWp] = dryL; preR[preWp] = dryR
-        const rp = (preWp - pre + maxPre) % maxPre
-        const xL = preL[rp]!; const xR = preR[rp]!
-        preWp = (preWp + 1) % maxPre
+        ringL[rp] = dryL; ringR[rp] = dryR
+        const at = (back: number): number => { const q = rp - back; return q < 0 ? q + R : q }
+        const xL = ringL[at(pre)]!; const xR = ringR[at(pre)]!
+        // early reflections: taps measured from the pre-delayed input, then damped + DC-blocked
+        let eL = 0; let eR = 0
+        for (let j = 0; j < 8; j++) {
+          eL += ER_GAIN[j]! * ringL[at(pre + erTapL[j]!)]!
+          eR += ER_GAIN[j]! * ringR[at(pre + erTapR[j]!)]!
+        }
+        rp = rp + 1 >= R ? 0 : rp + 1
+        erLp[0] += damp * (eL * 0.35 - erLp[0]!); erLp[1] += damp * (eR * 0.35 - erLp[1]!)
+        const dL = erLp[0]! - dcX[0]! + 0.995 * dcY[0]!; dcX[0] = erLp[0]!; dcY[0] = dL
+        const dR = erLp[1]! - dcX[1]! + 0.995 * dcY[1]!; dcX[1] = erLp[1]!; dcY[1] = dR
+        // late field: modulated reads, damped feedback, orthonormal Hadamard mix, stereo injection
+        const mid = (xL + xR) * 0.5; const side = (xL - xR) * 0.5
         let wL = 0; let wR = 0
-        for (let k = 0; k < combsL.length; k++) { wL += combsL[k]!.run(xL); wR += combsR[k]!.run(xR) }
-        for (let k = 0; k < apsL.length; k++) { wL = apsL[k]!.run(wL); wR = apsR[k]!.run(wR) }
-        wL = cut[0].run(wL) * norm
-        wR = cut[1].run(wR) * norm
-        // Small cross-mix: the offset comb sets stay related rather than fully
-        // decorrelated (mono input wet L/R correlation lands in 0.2..0.8).
+        for (let k = 0; k < 8; k++) {
+          phase[k] = (phase[k]! + modInc * (0.83 + 0.093 * k)) % 1
+          let rd = wp - (lenF[k]! + modDepth * Math.sin(2 * Math.PI * phase[k]!))
+          if (rd < 0) rd += N
+          const i0 = Math.floor(rd); const fr = rd - i0
+          const buf = lines[k]!
+          // Catmull-Rom cubic: far less in-loop HF loss than linear, so RT60 stays on target while modulated
+          const ym = buf[i0 === 0 ? N - 1 : i0 - 1]!; const y0 = buf[i0]!
+          const y1 = buf[i0 + 1 >= N ? i0 + 1 - N : i0 + 1]!; const y2 = buf[i0 + 2 >= N ? i0 + 2 - N : i0 + 2]!
+          const s = y0 + fr * (0.5 * (y1 - ym) + fr * (ym - 2.5 * y0 + 2 * y1 - 0.5 * y2 + fr * (0.5 * (y2 - ym) + 1.5 * (y0 - y1))))
+          v[k] = s
+          wL += FDN_OUT_L[k]! * s; wR += FDN_OUT_R[k]! * s
+          lp[k] += damp * (s - lp[k]!)
+          d[k] = gain[k]! * lp[k]!
+        }
+        // fast Walsh-Hadamard, orthonormal (1/sqrt 8)
+        for (let h = 1; h < 8; h <<= 1)
+          for (let a = 0; a < 8; a += h << 1)
+            for (let b = a; b < a + h; b++) { const x0 = d[b]!, x1 = d[b + h]!; d[b] = x0 + x1; d[b + h] = x0 - x1 }
+        for (let k = 0; k < 8; k++)
+          lines[k]![wp] = d[k]! * 0.35355339 + 0.5 * (mid * FDN_IN_M[k]! + side * FDN_IN_S[k]!)
+        wp = wp + 1 >= N ? 0 : wp + 1
+        wL = (wL * 0.7071 + erMix * dL) * wetNorm; wR = (wR * 0.7071 + erMix * dR) * wetNorm
+        wL = cut[0].run(wL)
+        wR = cut[1].run(wR)
+        // Small cross-mix keeps the L/R wet pair partially correlated for mono input.
         const blend = 0.18
         const bL = wL * (1 - blend) + wR * blend
         const bR = wR * (1 - blend) + wL * blend
-        wL = bL; wR = bR
-        // Live mid/side width (width 1 is identity).
-        const m = (wL + wR) / 2
-        const s = ((wL - wR) / 2) * width
-        l[i] = dryL * (1 - mix) + mix * (m + s)
-        r[i] = dryR * (1 - mix) + mix * (m - s)
+        const m = (bL + bR) / 2
+        const sd = ((bL - bR) / 2) * width
+        l[i] = dryL * (1 - mix) + mix * (m + sd)
+        r[i] = dryR * (1 - mix) + mix * (m - sd)
       }
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 20) + num(p, "decayS", 1.5) * 1000 }),
   }
 }
 
+// Linear-phase half-band FIR (Kaiser, odd taps + 0.5 centre, unity DC gain) shared by every 2x stage.
+const HB_M = SAT_HALFBAND_M
+const HB_C = ((): Float64Array => {
+  const i0 = (x: number): number => { let s = 1, t = 1; for (let k = 1; k < 40; k++) { t *= (x / (2 * k)) ** 2; s += t } return s }
+  const beta = 7
+  const c = new Float64Array(HB_M / 2)
+  let sum = 0
+  for (let j = 0; j < c.length; j++) {
+    const n = 2 * j + 1
+    c[j] = ((n % 4 === 1 ? 1 : -1) / (Math.PI * n)) * (i0(beta * Math.sqrt(1 - (n / HB_M) ** 2)) / i0(beta))
+    sum += c[j]!
+  }
+  for (let j = 0; j < c.length; j++) c[j] *= 0.25 / sum // 0.5 + 2*sum(c) = 1
+  return c
+})()
+/** 1 sample in -> 2 out (gain 2 folded in); delay HB_M/2 input samples. */
+class HbUp {
+  private h = new Float64Array(64); private w = 0
+  push(x: number, out: Float64Array, o: number): void {
+    this.w = (this.w + 1) & 63; this.h[this.w] = x
+    const g = (k: number): number => this.h[(this.w - k) & 63]!
+    const half = HB_M / 2
+    let acc = 0
+    for (let j = 0; j < half; j++) acc += HB_C[j]! * (g(half + j) + g(half - j - 1))
+    out[o] = g(half); out[o + 1] = 2 * acc
+  }
+}
+/** 2 samples in (time order) -> 1 out; delay HB_M input samples. */
+class HbDown {
+  private h = new Float64Array(128); private w = 0
+  push(a: number, b: number): number {
+    this.w = (this.w + 1) & 127; this.h[this.w] = a
+    this.w = (this.w + 1) & 127; this.h[this.w] = b
+    const g = (k: number): number => this.h[(this.w - k) & 127]!
+    let acc = 0
+    for (let j = 0; j < HB_M / 2; j++) acc += HB_C[j]! * (g(HB_M + 2 + 2 * j) + g(HB_M - 2 * j))
+    return 0.5 * g(HB_M + 1) + acc
+  }
+}
+
+const SAT_CURVES: Record<string, (x: number) => number> = {
+  soft: Math.tanh,
+  hard: (x) => clamp(x, -1, 1),
+  hardClip: (x) => clamp(x, -1, 1),
+  softClip: (x) => { const c = clamp(x, -1.5, 1.5); return c - (4 / 27) * c * c * c }, // cubic, flat at +-1.5
+  tape: (x) => (2 / Math.PI) * Math.atan((Math.PI / 2) * x),
+  tube: (x) => Math.tanh(x + 0.25) - Math.tanh(0.25), // asymmetric: even harmonics + DC (blocked below)
+}
+
 const satDevice = (p: Params, sr: number): Built => {
-  let hL = 0; let hR = 0
-  let lpToneL = 0; let lpToneR = 0
+  const latency = satLatencyFrames(satOversample(p.oversample)) // fixed at build; mismatch only if automated across factors
+  const dcR = 1 - (2 * Math.PI * 20) / sr
+  const tone = [0, 0]; const dcx = [0, 0]; const dcy = [0, 0]
+  const dry: Float64Array[] = [new Float64Array(64), new Float64Array(64)]
+  const wet: Float64Array[] = [new Float64Array(64), new Float64Array(64)]
+  let w = 0
+  const up2 = [new HbUp(), new HbUp()], dn2 = [new HbDown(), new HbDown()]
+  const upA = [new HbUp(), new HbUp()], upB = [new HbUp(), new HbUp()]
+  const dnA = [new HbDown(), new HbDown()], dnB = [new HbDown(), new HbDown()]
+  const a = new Float64Array(2), b = new Float64Array(2)
   return {
-    id: "stock.saturation", type: "stock.saturation", params: p, latency: 0, // 2x oversample is instantaneous
+    id: "stock.saturation", type: "stock.saturation", params: p, latency,
     process(l, r) {
       const drive = db(clamp(num(p, "driveDb", 6), -12, 24))
       const outG = db(num(p, "outputDb", 0))
       const mix = clamp(num(p, "mix", 1), 0, 1)
-      const os = bool(p, "oversample", false)
+      const os = satOversample(p.oversample)
+      const extra = Math.max(0, latency - satLatencyFrames(os))
       const toneG = 0.4 // fixed-amount tilt; the schema has no tone amount
       const toneHz = clamp(num(p, "toneHz", 5000), 100, sr * 0.49)
       const tk = 1 - Math.exp((-2 * Math.PI * toneHz) / sr)
-      const soft = str(p, "mode", "soft") !== "hard"
-      const norm = Math.tanh(Math.min(drive, 4))
-      const shape = (v: number): number => {
-        const x = v * drive
-        return soft ? Math.tanh(x) / norm : clamp(x, -1, 1)
-      }
+      const curve = SAT_CURVES[str(p, "mode", "soft")] ?? SAT_CURVES.soft!
+      const dl = Math.min(drive, 4)
+      const norm = Math.max(Math.abs(curve(dl)), Math.abs(curve(-dl))) || 1 // auto output compensation
+      const shape = (x: number): number => curve(x * drive) / norm
+      const chans = [l, r]
       for (let i = 0; i < l.length; i++) {
-        const x0L = l[i]; const x0R = r[i]
-        let sL: number; let sR: number
-        if (os) {
-          // 2x oversample: half-sample hold up, shape, average down
-          const u1L = (x0L + hL) / 2; const u1R = (x0R + hR) / 2
-          hL = x0L; hR = x0R
-          sL = (shape(x0L) + shape(u1L)) / 2
-          sR = (shape(x0R) + shape(u1R)) / 2
-        } else {
-          sL = shape(x0L); sR = shape(x0R)
+        w = (w + 1) & 63
+        for (let c = 0; c < 2; c++) {
+          const x = chans[c]![i]!
+          dry[c]![w] = x
+          let s: number
+          if (os === 1) s = shape(x)
+          else if (os === 2) {
+            up2[c]!.push(x, a, 0)
+            s = dn2[c]!.push(shape(a[0]!), shape(a[1]!))
+          } else {
+            upA[c]!.push(x, a, 0)
+            upB[c]!.push(a[0]!, b, 0); const z0 = dnB[c]!.push(shape(b[0]!), shape(b[1]!))
+            upB[c]!.push(a[1]!, b, 0); const z1 = dnB[c]!.push(shape(b[0]!), shape(b[1]!))
+            s = dnA[c]!.push(z0, z1)
+          }
+          // DC blocker: asymmetric curves (tube) must not leave a rail
+          const y = s - dcx[c]! + dcR * dcy[c]!; dcx[c] = s; dcy[c] = y
+          tone[c] += tk * (y - tone[c]!)
+          wet[c]![w] = y + toneG * (y - tone[c]!)
+          const wv = wet[c]![(w - extra) & 63]!
+          const dv = dry[c]![(w - latency) & 63]!
+          chans[c]![i] = (dv + (wv - dv) * mix) * outG
         }
-        lpToneL += tk * (sL - lpToneL)
-        lpToneR += tk * (sR - lpToneR)
-        const tL = sL + toneG * (sL - lpToneL)
-        const tR = sR + toneG * (sR - lpToneR)
-        l[i] = (l[i] + (tL - l[i]) * mix) * outG
-        r[i] = (r[i] + (tR - r[i]) * mix) * outG
       }
     },
     telemetry: () => ({
       driveDb: num(p, "driveDb", 6),
       mode: str(p, "mode", "soft") === "hard" ? 1 : 0,
-      oversample: bool(p, "oversample", false) ? 1 : 0,
+      oversample: satOversample(p.oversample),
+      latencyFrames: latency,
     }),
   }
 }
@@ -1885,6 +2036,155 @@ const phaserDevice = (p: Params, sr: number): Built => {
   }
 }
 
+// ---- pro mixing dynamics ----------------------------------------------------
+
+/** Linkwitz-Riley 4th order (two cascaded 12 dB Butterworth stages) low/high pair for one channel. */
+class Lr4 {
+  private lo = [new Biq("lp", 1000, Math.SQRT1_2, 0, 48000), new Biq("lp", 1000, Math.SQRT1_2, 0, 48000)]
+  private hi = [new Biq("hp", 1000, Math.SQRT1_2, 0, 48000), new Biq("hp", 1000, Math.SQRT1_2, 0, 48000)]
+  set(hz: number, sr: number): void {
+    for (const f of this.lo) f.set("lp", hz, Math.SQRT1_2, 0, sr)
+    for (const f of this.hi) f.set("hp", hz, Math.SQRT1_2, 0, sr)
+  }
+  low(x: number): number { return this.lo[1]!.run(this.lo[0]!.run(x)) }
+  high(x: number): number { return this.hi[1]!.run(this.hi[0]!.run(x)) }
+  /** low + high of the same input: LR4 sums to an all-pass (flat magnitude). */
+  allpass(x: number): number { return this.low(x) + this.high(x) }
+}
+
+const multibandDevice = (p: Params, sr: number): Built => {
+  // Serial split: band i = LP_i(HP_{i-1}...HP_0 x); lower bands then run through the all-pass of every later
+  // crossover so the unity-gain sum is magnitude-flat (phase-coherent) like a single LR4 pair.
+  const xo = [0, 1].map(() => [0, 1, 2].map(() => new Lr4()))
+  const ap = [0, 1].map(() => [0, 1, 2].map(() => [0, 1, 2].map(() => new Lr4())))
+  const bandP: Params[] = [0, 1, 2, 3].map(() => ({}))
+  const comps = bandP.map((bp) => new Compressor(bp, sr))
+  const red = [0, 0, 0, 0]
+  const band = new Float64Array(8)
+  let fKey = ""; let cKey = ""
+  return {
+    id: "stock.multiband", type: "stock.multiband", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const nb = str(p, "bands", "3") === "4" ? 4 : 3
+      const xs = nb === 4 ? [num(p, "lowHz", 150), num(p, "midHz", 1000), num(p, "highHz", 5000)]
+        : [num(p, "lowHz", 150), num(p, "highHz", 5000)]
+      for (let j = 0; j < xs.length; j++) xs[j] = clamp(xs[j]!, j ? xs[j - 1]! * 1.2 : 20, sr * 0.45)
+      const fk = `${nb}|${xs.join(",")}`
+      if (fk !== fKey) {
+        fKey = fk
+        for (let c = 0; c < 2; c++) for (let j = 0; j < xs.length; j++) {
+          xo[c]![j]!.set(xs[j]!, sr)
+          for (let i = 0; i < j; i++) ap[c]![i]![j]!.set(xs[j]!, sr)
+        }
+      }
+      const mix = clamp(num(p, "mix", 1), 0, 1)
+      const gain = [1, 1, 1, 1]; const live = [false, false, false, false]
+      const ck: string[] = []
+      for (let i = 0; i < nb; i++) {
+        const n = `band${i + 1}`
+        bandP[i]!.thresholdDbfs = num(p, `${n}ThresholdDb`, -24)
+        bandP[i]!.ratio = num(p, `${n}Ratio`, 2)
+        bandP[i]!.attackMs = num(p, `${n}AttackMs`, 20)
+        bandP[i]!.releaseMs = num(p, `${n}ReleaseMs`, 150)
+        ck.push(`${bandP[i]!.thresholdDbfs}|${bandP[i]!.ratio}|${bandP[i]!.attackMs}|${bandP[i]!.releaseMs}`)
+        live[i] = !bool(p, `${n}Bypass`, false)
+      }
+      const key = `${ck.join(";")}|${sr}`
+      if (key !== cKey) { cKey = key; for (let i = 0; i < nb; i++) comps[i]!.refresh(bandP[i]!, sr) }
+      const makeup = Array.from({ length: nb }, (_, i) => db(num(p, `band${i + 1}MakeupDb`, 0)))
+      let worst = 0
+      for (let s = 0; s < l.length; s++) {
+        for (let c = 0; c < 2; c++) {
+          let rest = c ? r[s]! : l[s]!
+          for (let i = 0; i < nb; i++) {
+            let y: number
+            if (i < nb - 1) { y = xo[c]![i]!.low(rest); rest = xo[c]![i]!.high(rest) } else y = rest
+            for (let j = i + 1; j < nb - 1; j++) y = ap[c]![i]![j]!.allpass(y)
+            band[c * 4 + i] = y
+          }
+        }
+        let outL = 0; let outR = 0
+        for (let i = 0; i < nb; i++) {
+          const bl = band[i]!; const br = band[4 + i]!
+          if (live[i]) { red[i] = comps[i]!.step(bl, br); gain[i] = db(-red[i]!) * makeup[i]! } else { red[i] = 0; gain[i] = 1 }
+          const g = 1 - mix + mix * gain[i]!
+          outL += bl * g; outR += br * g
+          if (red[i]! > worst) worst = red[i]!
+        }
+        l[s] = outL; r[s] = outR
+        const meter = ctx.meter
+        if (meter && s >= meter.from && s < meter.until)
+          meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, worst)
+        worst = 0
+      }
+    },
+    telemetry: () => ({ gainReductionDb: Math.max(...red), band1Db: red[0]!, band2Db: red[1]!, band3Db: red[2]!, band4Db: red[3]! }),
+  }
+}
+
+const deesserDevice = (p: Params, sr: number): Built => {
+  const bp = [new Biq("bp", 6500, 2, 0, sr), new Biq("bp", 6500, 2, 0, sr)]
+  let env = 0; let gr = 0; let fKey = ""
+  return {
+    id: "stock.deesser", type: "stock.deesser", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const fk = `${num(p, "freqHz", 6500)}|${num(p, "bandwidthQ", 2)}`
+      if (fk !== fKey) {
+        fKey = fk
+        const hz = clamp(num(p, "freqHz", 6500), 3000, sr * 0.45); const q = clamp(num(p, "bandwidthQ", 2), 0.3, 10)
+        bp[0].set("bp", hz, q, 0, sr); bp[1].set("bp", hz, q, 0, sr)
+      }
+      const thr = num(p, "thresholdDb", -30); const ratio = Math.max(1, num(p, "ratio", 4))
+      const maxRed = clamp(num(p, "maxReductionDb", 12), 0, 24)
+      const atk = coef(num(p, "attackMs", 0.5), sr); const rel = coef(num(p, "releaseMs", 40), sr)
+      const listen = bool(p, "listen", false); const wide = str(p, "mode", "split") === "wide"
+      for (let i = 0; i < l.length; i++) {
+        const bl = bp[0].run(l[i]!); const br = bp[1].run(r[i]!)
+        const a = Math.max(Math.abs(bl), Math.abs(br))
+        env += (a - env) * (a > env ? atk : rel)
+        const over = 20 * Math.log10(Math.max(env, 1e-6)) - thr
+        gr = over > 0 ? Math.min(maxRed, over * (1 - 1 / ratio)) : 0
+        const g = db(-gr)
+        if (listen) { l[i] = bl; r[i] = br }
+        else if (wide) { l[i] *= g; r[i] *= g }
+        else { l[i] += (g - 1) * bl; r[i] += (g - 1) * br } // only the sibilant band is turned down
+        const meter = ctx.meter
+        if (meter && i >= meter.from && i < meter.until) meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, gr)
+      }
+    },
+    telemetry: () => ({ gainReductionDb: gr }),
+  }
+}
+
+const transientDevice = (p: Params, sr: number): Built => {
+  // Dual envelope: fast vs slow follower. Their dB gap (>0 = onset) blends attackDb / sustainDb.
+  let eF = 0; let eS = 0; let g = 1; let gDb = 0
+  return {
+    id: "stock.transient", type: "stock.transient", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const aMs = num(p, "attackMs", 10); const rMs = num(p, "releaseMs", 150)
+      const fa = coef(Math.max(0.02, aMs / 10), sr); const fr = coef(Math.max(0.2, rMs / 10), sr)
+      const sa = coef(aMs, sr); const sr_ = coef(rMs, sr); const sm = coef(0.5, sr)
+      const atkDb = num(p, "attackDb", 0); const susDb = num(p, "sustainDb", 0)
+      const out = db(num(p, "outputGainDb", 0)); const mix = clamp(num(p, "mix", 1), 0, 1)
+      for (let i = 0; i < l.length; i++) {
+        const a = Math.max(Math.abs(l[i]!), Math.abs(r[i]!))
+        eF += (a - eF) * (a > eF ? fa : fr)
+        eS += (a - eS) * (a > eS ? sa : sr_)
+        const d = 20 * Math.log10(Math.max(eF, 1e-5) / Math.max(eS, 1e-5))
+        const wa = clamp((d - 1.5) / 4.5, 0, 1)
+        gDb = wa * atkDb + (1 - wa) * susDb
+        g += (db(gDb) - g) * sm
+        const k = (1 - mix + mix * g) * out
+        l[i] *= k; r[i] *= k
+        const meter = ctx.meter
+        if (meter && i >= meter.from && i < meter.until) meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, -gDb)
+      }
+    },
+    telemetry: () => ({ gainDb: gDb }),
+  }
+}
+
 const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOptions) => Built> = {
   "stock.gain": p => gainDevice(p),
   "stock.eq": eqDevice,
@@ -1904,6 +2204,9 @@ const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOpti
   "stock.bitcrusher": bitcrusherDevice,
   "stock.flanger": flangerDevice,
   "stock.phaser": phaserDevice,
+  "stock.multiband": multibandDevice,
+  "stock.deesser": deesserDevice,
+  "stock.transient": transientDevice,
 }
 
 function setSpecParam(spec: DeviceDescriptor, p: Params, name: string, value: number): void {
