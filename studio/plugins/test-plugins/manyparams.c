@@ -1,4 +1,7 @@
-/* manyparams.c — passthrough CLAP effect with 70 parameters (tests unpaged metadata). */
+/* manyparams.c — passthrough CLAP effect with 70 parameters (tests unpaged metadata).
+ * Param 70 (readonly, default 0) is a check-mode switch: at >= 0.5 the plugin
+ * stops being passthrough and renders the automation it receives, so tests can
+ * observe event offsets, values and notes in the audio itself. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,9 +11,14 @@
 
 #define PLUGIN_ID "soundloop.manyparams"
 #define PARAM_COUNT 70u
+#define CHECK_PARAM_IDX 69u   /* param id 70: check-mode switch */
+#define GAIN_PARAM_ID 1u      /* check-mode gain driver (0..100 native) */
+#define NOTE_LEVEL 0.01       /* output added per active note in check mode */
 
 typedef struct Many {
   double values[PARAM_COUNT];
+  double active[128];         /* per-key active-note count, check mode */
+  double note_sum;            /* sum of active[] */
 } Many;
 
 static const clap_plugin_descriptor_t desc = {
@@ -26,8 +34,13 @@ static const clap_plugin_descriptor_t desc = {
   .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY, NULL },
 };
 
-static double default_of(uint32_t idx) { return (double)idx; }
-static void reset_values(Many *m) { for (uint32_t i = 0; i < PARAM_COUNT; i++) m->values[i] = default_of(i); }
+/* Param 70 defaults to 0 (check mode off) so untouched callers stay passthrough. */
+static double default_of(uint32_t idx) { return idx == CHECK_PARAM_IDX ? 0 : (double)idx; }
+static void reset_values(Many *m) {
+  for (uint32_t i = 0; i < PARAM_COUNT; i++) m->values[i] = default_of(i);
+  memset(m->active, 0, sizeof(m->active));
+  m->note_sum = 0;
+}
 
 static bool CLAP_ABI p_init(const clap_plugin_t *plugin) { (void)plugin; return true; }
 static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); }
@@ -41,12 +54,55 @@ static bool CLAP_ABI p_start_processing(const clap_plugin_t *plugin) { (void)plu
 static void CLAP_ABI p_stop_processing(const clap_plugin_t *plugin) { (void)plugin; }
 static void CLAP_ABI p_reset(const clap_plugin_t *plugin) { reset_values(plugin->plugin_data); }
 
+/* Check mode: render what the input timeline carries.
+ * - Param 1 gain: out = in * (value / 100), value taken from the PARAM_VALUE
+ *   event at or before each sample (before the first event, the flushed value).
+ * - Notes: each NOTE_ON adds NOTE_LEVEL from its offset until the matching
+ *   NOTE_OFF (per-key levels persist across blocks).
+ * Events arrive sorted by (time, type), so one walk serves all samples. */
+static clap_process_status CLAP_ABI process_checked(Many *m, const clap_process_t *proc) {
+  uint32_t n = proc->frames_count;
+  const clap_input_events_t *in = proc->in_events;
+  uint32_t nev = in ? in->size(in) : 0;
+  uint32_t ev = 0;
+  uint32_t in_ch = proc->audio_inputs[0].channel_count;
+  uint32_t out_ch = proc->audio_outputs[0].channel_count;
+  double gain = m->values[GAIN_PARAM_ID - 1u];
+  for (uint32_t t = 0; t < n; t++) {
+    while (ev < nev) {
+      const clap_event_header_t *h = in->get(in, ev);
+      if (!h || h->time > t) break;
+      if (h->space_id == CLAP_CORE_EVENT_SPACE_ID) {
+        if (h->type == CLAP_EVENT_PARAM_VALUE) {
+          const clap_event_param_value_t *pe = (const clap_event_param_value_t *)h;
+          if (pe->param_id == GAIN_PARAM_ID) gain = pe->value;
+        } else if (h->type == CLAP_EVENT_NOTE_ON || h->type == CLAP_EVENT_NOTE_OFF) {
+          const clap_event_note_t *ne = (const clap_event_note_t *)h;
+          if (ne->key >= 0 && ne->key < 128) {
+            int delta = (h->type == CLAP_EVENT_NOTE_ON) ? 1 : -1;
+            m->active[ne->key] += delta;
+            m->note_sum += delta;
+          }
+        }
+      }
+      ev++;
+    }
+    for (uint32_t c = 0; c < out_ch; c++) {
+      const float *src = proc->audio_inputs[0].data32[c < in_ch ? c : 0];
+      proc->audio_outputs[0].data32[c][t] =
+        (float)(src[t] * (gain / 100.0) + NOTE_LEVEL * m->note_sum);
+    }
+  }
+  return CLAP_PROCESS_CONTINUE;
+}
+
 static clap_process_status CLAP_ABI p_process(const clap_plugin_t *plugin, const clap_process_t *proc) {
-  (void)plugin;
+  Many *m = (Many *)plugin->plugin_data;
   uint32_t n = proc->frames_count;
   if (proc->audio_inputs_count < 1 || proc->audio_outputs_count < 1 ||
       !proc->audio_inputs[0].data32 || !proc->audio_outputs[0].data32)
     return CLAP_PROCESS_ERROR;
+  if (m->values[CHECK_PARAM_IDX] >= 0.5) return process_checked(m, proc);
   for (uint32_t c = 0; c < proc->audio_outputs[0].channel_count; c++) {
     const float *in = proc->audio_inputs[0].data32[c < proc->audio_inputs[0].channel_count ? c : 0];
     float *out = proc->audio_outputs[0].data32[c];
@@ -89,8 +145,13 @@ static bool CLAP_ABI params_info(const clap_plugin_t *plugin, uint32_t idx, clap
   if (idx == PARAM_COUNT - 1) info->flags |= CLAP_PARAM_IS_READONLY;
   snprintf(info->name, sizeof(info->name), "Param %u", idx + 1u);
   snprintf(info->module, sizeof(info->module), "%s", idx < 35u ? "Bank A" : "Bank B");
-  info->min_value = 0;
-  info->max_value = 100;
+  if (idx == CHECK_PARAM_IDX) {
+    info->min_value = 0;
+    info->max_value = 1;
+  } else {
+    info->min_value = 0;
+    info->max_value = 100;
+  }
   info->default_value = default_of(idx);
   return true;
 }

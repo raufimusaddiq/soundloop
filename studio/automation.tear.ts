@@ -288,7 +288,12 @@ const scenarios = host<Record<string, never>, Act, Reply>({
 })
 
 type DenseAction = { lanes: number; hits: number }
-const dense = host<Record<string, never>, DenseAction, { diff: number; blocks: number; limit: string }>({
+const DENSE_NOTE_LEVEL = 0.01
+
+const dense = host<Record<string, never>, DenseAction, {
+  diff: number; checkDiff: number; checkMoved: number; nonFinite: number
+  blocks: number; limit: string
+}>({
   open: () => ({}),
   act(_, { lanes, hits }) {
     const device = pluginDevice("modulated", "clap:soundloop.manyparams", pluginOptions())
@@ -298,20 +303,57 @@ const dense = host<Record<string, never>, DenseAction, { diff: number; blocks: n
       const original = [left.slice(), right.slice()]
       const ids = Array.from({ length: 69 }, (_, i) => i + 1).filter(i => i !== 3 && i % 10 !== 0)
       const paramEvents = ids.slice(0, lanes).flatMap(id => Array.from({ length: 256 }, (_, offset) => ({
-        offset, parameter: String(id), value: offset * 100 / 255,
+        offset, parameter: String(id), value: (offset * 100 + id) / 256,
       })))
       const events = Array.from({ length: hits }, (_, i) => ({
         offset: i * 13 % 256, pitch: 36 + i % 60, velocity: 100, durationFrames: 32,
       }))
-      device.process(left, right, { paramEvents, events })
+      // Phase 1: check mode on. The plugin must render the automation on the
+      // plugin input timeline; a dense storm also splits into sub-block
+      // requests, so boundaries are exercised on every generated case.
+      device.setParam("70", 1)
+      const checked = [left.slice(), right.slice()]
+      device.process(checked[0]!, checked[1]!, { paramEvents, events })
       const blocks = device.telemetry().blocks
+      // Phase 2: default passthrough preserved for callers.
+      device.setParam("70", 0)
+      device.process(left, right, { paramEvents, events })
       let limit = ""
       try {
         device.process(left, right, { events: Array(1100).fill({ ...events[0], offset: 0 }) })
       } catch (err) { limit = (err as {code: string}).code }
+      // Expected output derived from the same event data, never from the
+      // plugin: gain = last param-"1" event value at or before each sample
+      // (flushed default 0 before the first event), each note adds
+      // DENSE_NOTE_LEVEL from its offset until min(on + duration, block end).
+      const gain = new Float64Array(256).fill(NaN)
+      for (const e of paramEvents) if (e.parameter === "1") gain[e.offset] = e.value
+      let prev = 0
+      for (let t = 0; t < 256; t++) {
+        if (Number.isNaN(gain[t]!)) gain[t] = prev
+        else prev = gain[t]!
+      }
+      let checkDiff = 0
+      let checkMoved = 0
+      let nonFinite = 0
+      for (let ch = 0; ch < 2; ch++) {
+        const inp = original[ch]!
+        const out = checked[ch]!
+        for (let t = 0; t < 256; t++) {
+          let active = 0
+          for (const e of events) {
+            const end = Math.min(e.offset + e.durationFrames, 256)
+            if (e.offset <= t && t < end) active++
+          }
+          const expected = inp[t]! * (gain[t]! / 100) + DENSE_NOTE_LEVEL * active
+          if (!Number.isFinite(out[t]!)) nonFinite++
+          checkDiff = Math.max(checkDiff, Math.abs(out[t]! - expected))
+          checkMoved = Math.max(checkMoved, Math.abs(expected - inp[t]!))
+        }
+      }
       const diff = Math.max(...[left, right].map((ch, i) => ch.reduce((delta, value, j) =>
         Math.max(delta, Math.abs(value - original[i][j])), 0)))
-      return { diff, blocks, limit }
+      return { diff, checkDiff, checkMoved, nonFinite, blocks, limit }
     } finally { device.dispose?.() }
   },
 })
@@ -321,9 +363,13 @@ export const denseAutomation = test<DenseAction, undefined, { dense: typeof dens
   choices: () => [generated<DenseAction>("ramp", g.object({ lanes: g.int(7, 61), hits: g.int(1, 100) }))],
   act(w, a) { w.hosts.dense.send(a) },
   reply(_w, _sent, result) {
-    const { diff, blocks, limit } = result as { diff: number; blocks: number; limit: string }
+    const { diff, checkDiff, checkMoved, nonFinite, blocks, limit } =
+      result as { diff: number; checkDiff: number; checkMoved: number; nonFinite: number; blocks: number; limit: string }
     assert(diff === 0, "dense-audio-preserved")
-    assert(blocks > 0 && blocks <= 20, "bounded-dense-blocks", `processed ${blocks} blocks`)
+    assert(nonFinite === 0, "dense-check-finite")
+    assert(checkDiff < 1e-5, "dense-check-matches-timeline", `checkDiff ${checkDiff}`)
+    assert(checkMoved > 0.5, "dense-check-moved-audio", `checkMoved ${checkMoved}`)
+    assert(blocks >= 2 && blocks <= 20, "bounded-dense-blocks", `processed ${blocks} blocks`)
     assert(limit === "PLUGIN_EVENT_LIMIT", "single-frame-overflow-rejected", limit)
   },
 })
