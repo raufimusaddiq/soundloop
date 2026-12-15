@@ -2,7 +2,7 @@
 // Character: warm, round nylon pluck with a woody top-plate bloom; CC11 swells, pitch bend and detune retune the string, CC64 lets notes ring.
 // Suits: bossa nova, flamenco-pop, singer-songwriter, lo-fi guitar loops, film underscore.
 const params = {
-  outputGain: { default: 0.345, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 0.315, min: 0, max: 4, unit: "x" },
   brightness: { default: 0.45, min: 0, max: 1 },
   pickPosition: { default: 0.18, min: 0.05, max: 0.5 },
   sustainS: { default: 2.2, min: 0.2, max: 8, unit: "s" },
