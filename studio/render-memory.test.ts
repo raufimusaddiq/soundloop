@@ -10,21 +10,20 @@ import { getPatch } from "./dsp/patches.ts"
 import { tapMetrics } from "./perception.ts"
 import { SAB_BYTES } from "./plugins/protocol.ts"
 import { StemCache } from "./cache.ts"
-import type { Inventory } from "./plugins/scan.ts"
+import { hashBinaryFile } from "./plugins/resolve.ts"
+import { buildPlugins, hasGcc } from "./plugins/build.ts"
 import type { Score } from "./types.ts"
 
 const clip = (pattern: string, at = 0, repeats = 1) => ({ pattern, at, repeats, transpose: 0 })
 const notePattern = { id: "p", length: 3840, notes: [{ id: "n", at: 0, duration: 240, pitch: 60, velocity: 100 }] }
 
-function fakeInventory(): Inventory {
-  return {
-    version: 1, updatedAt: new Date(0).toISOString(), blocklist: [],
-    plugins: [{
-      id: "clap:fake.gain", format: "clap", status: "ok", name: "FakeGain", vendor: "", version: "1",
-      path: "/nonexistent/fake-gain.clap", kind: "effect", headless: true,
-      binaryDigest: "a".repeat(64), latency: 0,
-    }],
-  }
+function testRuntime() {
+  const built = buildPlugins()
+  const path = built.plugins.testgain
+  const binaryDigest = hashBinaryFile(path)
+  const entry = { id: "clap:soundloop.testgain", format: "clap", status: "ok", name: "Gain", vendor: "", version: "1",
+    path, kind: "effect", headless: true, binaryDigest, latency: 64 } as const
+  return { hostPath: built.host, inventory: { version: 1 as const, updatedAt: "", plugins: [entry], blocklist: [] } }
 }
 
 function multiTrackScore(n: number, withNotes: boolean): Score {
@@ -38,7 +37,7 @@ function multiTrackScore(n: number, withNotes: boolean): Score {
 }
 
 describe("G5 render memory", () => {
-  test("planner includes dsl memory, plugin SAB, stock effect buffers and cache residency", () => {
+  test.skipIf(!hasGcc())("planner includes dsl memory, plugin SAB, stock effect buffers and cache residency", () => {
     const src = getPatch("bitcrush").source
     const score: Score = {
       version: 1, bpm: 120, patterns: [notePattern],
@@ -47,12 +46,11 @@ describe("G5 render memory", () => {
         { id: "bc", type: "dsl", source: src, params: {} },
         { id: "dly", type: "stock.delay", params: { time: "1/4", feedback: 0.3 } },
         { id: "rev", type: "stock.reverb", params: { decayS: 1.5 } },
-        { id: "gain", type: "plugin", plugin: "clap:fake.gain", params: {} },
+        { id: "gain", type: "plugin", plugin: "clap:soundloop.testgain", params: {} },
       ],
       chains: [{ id: "c", owner: "lead", order: ["bc", "dly", "rev", "gain"] }],
     }
-    const inv = fakeInventory()
-    const options = { untilFrame: 4800, plugins: { inventory: inv, hostPath: "/nonexistent/host" } }
+    const options = { untilFrame: 4800, plugins: testRuntime() }
     const mem = planRenderMemory(score, options)
     expect(mem.dslBytes).toBeGreaterThan(0)
     expect(mem.pluginBytes).toBe(SAB_BYTES)
@@ -238,17 +236,18 @@ console.log(JSON.stringify({ before, after, delta: after - before }))
     }
   })
 
-  test("analyzeEachTap rejects plugins marked nondeterministic for multi-pass", async () => {
-    const inv = fakeInventory()
+  test.skipIf(!hasGcc())("analyzeEachTap rejects plugins marked nondeterministic for multi-pass", async () => {
+    const plugins = testRuntime()
+    const inv = plugins.inventory
     ;(inv.plugins[0] as unknown as Record<string, unknown>).nondeterministic = true
     const score: Score = {
       version: 1, bpm: 120, patterns: [notePattern],
       tracks: [{ id: "lead", name: "Lead", clips: [clip("p")] }],
-      devices: [{ id: "gain", type: "plugin", plugin: "clap:fake.gain", params: {} }],
+      devices: [{ id: "gain", type: "plugin", plugin: "clap:soundloop.testgain", params: {} }],
       chains: [{ id: "c", owner: "lead", order: ["gain"] }],
     }
     const err = await analyzeEachTap(score, {
-      untilFrame: 480, plugins: { inventory: inv, hostPath: "/nonexistent/host" },
+      untilFrame: 480, plugins,
     }, ["lead"]).catch((e) => e) as Error & { code?: string }
     expect(err.code).toBe("NONDETERMINISTIC_MULTIPASS")
   })

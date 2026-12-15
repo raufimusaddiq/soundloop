@@ -3,9 +3,8 @@
 import type { Device, Params, Score, Track } from "./types.ts"
 import { compileDsl, describeDsl } from "./dsp/compiler.ts"
 import { validatePluginDevice } from "./plugins/score.ts"
-import { requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
-import { describePlugin } from "./plugins/describe.ts"
-import type { PluginDeviceEntry } from "./plugins/client.ts"
+import { resolveVerified, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+import { describePluginAll } from "./plugins/describe.ts"
 import type { PluginParamInfo } from "./plugins/protocol.ts"
 
 // ---- stock rack (§7) -----------------------------------------------------
@@ -245,7 +244,7 @@ function tailOf(d: Device, bpm: number): number {
 
 export interface GraphDevice {
   id: string; type: string; params: Params
-  asset?: string; source?: string; plugin?: string; version?: string; state?: string
+  asset?: string; source?: string; plugin?: string; version?: string; state?: string; binaryDigest?: string
   latencyMs: number; tailMs: number
   key?: Device["key"]
   automation: NonNullable<Score["automation"]>
@@ -321,6 +320,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
         ...(d.asset !== undefined ? { asset: d.asset } : {}),
         ...(d.source !== undefined ? { source: d.source } : {}),
         ...(d.plugin !== undefined ? { plugin: d.plugin } : {}),
+        ...(d.binaryDigest !== undefined ? { binaryDigest: d.binaryDigest } : {}),
         ...(d.version !== undefined ? { version: d.version } : {}),
         ...(d.state !== undefined ? { state: d.state } : {}),
         latencyMs: latencyOf(d, plugins), tailMs: tailOf(d, score.bpm),
@@ -455,30 +455,6 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
 
 const pluginMetaCache = new Map<string, PluginParamInfo[]>()
 
-// TODO(G2): switch to describePluginAll once the unpaged, pin-verified metadata
-// API lands in studio/plugins/**. Until then page describePlugin over every
-// page and fail closed on an incomplete result instead of caching a partial list.
-export function describePluginAll(
-  entry: PluginDeviceEntry,
-  plugins: PluginRuntimeOptions | undefined,
-): PluginParamInfo[] {
-  const all: PluginParamInfo[] = []
-  const limit = 500
-  let offset = 0
-  for (;;) {
-    const page = describePlugin(entry, {
-      hostPath: plugins?.hostPath, sampleRate: plugins?.sampleRate,
-      inventory: plugins?.inventory, offset, limit,
-    })
-    all.push(...page.params)
-    offset += page.params.length
-    if (offset >= page.total) break
-    if (page.params.length === 0)
-      throw new Error(`incomplete plugin metadata: got ${all.length} of ${page.total} params`)
-  }
-  return all
-}
-
 /** Scanned/live plugin parameter metadata, or undefined + explicit warning when unresolved. */
 function pluginMetadata(
   d: Device,
@@ -499,32 +475,17 @@ function pluginMetadata(
     warnings.push(`${label}: plugin ${d.plugin} unresolved; parameter constraints not verified`)
     return undefined
   }
-  // G-H4: validate the pinned binary identity before any native open.
-  // TODO(G2): requirePluginEntry will hash the actual binary (resolveVerified).
-  try {
-    requirePluginEntry(d.id, d.plugin ?? "", plugins?.inventory, d.binaryDigest)
-  } catch (e) {
-    if ((e as { code?: string }).code === "PLUGIN_MISMATCH") throw e
-    warnings.push(`${label}: plugin ${d.plugin} unresolved; parameter constraints not verified`)
-    return undefined
-  }
   if (entry.format !== "clap" || !entry.path) {
     warnings.push(`${label}: plugin ${d.plugin} has no live metadata; parameter constraints not verified`)
     return undefined
   }
-  const key = `${plugins?.hostPath ?? ""}|${plugins?.sampleRate ?? ""}|${entry.id}|${entry.binaryDigest ?? ""}|${entry.path}`
+  const opts = { ...plugins, deviceId: d.id, pinnedDigest: d.binaryDigest }
+  const verified = resolveVerified(entry, opts)
+  const key = `${plugins?.hostPath ?? ""}|${plugins?.sampleRate ?? ""}|${entry.id}|${verified.binaryDigest}|${verified.path}`
   let meta = pluginMetaCache.get(key)
   if (meta === undefined) {
-    try {
-      meta = describePluginAll(entry, plugins)
-    } catch {
-      meta = undefined
-    }
-    if (meta !== undefined) pluginMetaCache.set(key, meta)
-  }
-  if (!meta) {
-    warnings.push(`${label}: plugin ${d.plugin} metadata unavailable; parameter constraints not verified`)
-    return undefined
+    meta = describePluginAll(verified.entry, opts).params
+    pluginMetaCache.set(key, meta)
   }
   return meta
 }

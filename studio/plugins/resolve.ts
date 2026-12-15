@@ -49,7 +49,7 @@ const digestCache = new Map<string, CachedDigest>()
 export function hashBinaryFile(path: string): string {
   const real = realpathSync(path)
   const st = statSync(real, { bigint: true })
-  const key = `${st.size}\0${st.mtimeNs}\0${st.ino}`
+  const key = `${st.dev}\0${st.size}\0${st.mtimeNs}\0${st.ctimeNs}\0${st.ino}`
   const cached = digestCache.get(real)
   if (cached && cached.key === key) return cached.digest
   const digest = createHash("sha256").update(readFileSync(real)).digest("hex")
@@ -181,7 +181,7 @@ export function resolveVerified(
   }
   let canonical: string
   try {
-    canonical = assertTrustedBinary(path, opts.trustedRoots !== undefined ? opts.trustedRoots : [dirname(path)])
+    canonical = assertTrustedBinary(path, opts.trustedRoots ?? inv?.trustedRoots ?? [dirname(path)])
   } catch (e) {
     if (e instanceof PluginError) {
       throw new PluginError(

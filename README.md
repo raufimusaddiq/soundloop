@@ -58,7 +58,7 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
   `device {"type":"stock.delay"}` returns ranges, defaults, units and meters.
   Unknown types fail with `UNKNOWN_DEVICE`.
 - Plugin hosting is CLAP-only. VST3 and LV2 are detected and reported
-  `UNSUPPORTED` until a C++ toolchain (VST3 SDK) / `lilv` is available.
+  `UNSUPPORTED`; installing a compiler or `lilv` alone does not enable processing.
   `plugins.scan` roots are configured by the host, e.g.
   `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command (not path
   arguments from agent tools); agents see plugin IDs, never paths.
@@ -78,13 +78,15 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
   `premaster` or `master` tap. Optional `maxSeconds` caps render length
   (default bound 600 s); the response reports `frames`, `durationMs`,
   `tailFrames` and warns when the default tail extends more than 5 s past the
-  last bar. Failed exports clean up temp files and report `DISK_FULL` or `IO`
-  with the path. Use `inspect`, `fingerprint`, `compare`, `verify` or `sheet`
+  last bar. `bounce`, `midi`, `sheet` and `pack` return an artifact `id` and a
+  session-relative `name`. Resolve a local path with
+  `bun run soundloop artifact-path ID ARTIFACT_ID`. Use `inspect`, `fingerprint`, `compare`, `verify` or `sheet`
   on WAV IDs; inspect/fingerprint/compare are cached per WAV digest in memory
   and under the session's `exports/` directory. `verify` accepts `minLufs`,
   `maxLufs`, `maxTruePeakDbtp`, `maxSamplePeakDbfs`, `minDurationMs`,
-  `maxDurationMs`, `maxTailMs`, `lufsTolerance`. True peak is an estimate;
-  the stock limiter does not certify a delivery ceiling. `plan` only computes
+  `maxDurationMs`, `maxTailMs`, `lufsTolerance`. Check the exported WAV with
+  `verify` for true peak. At zero lookahead the stock limiter controls sample
+  peaks only. `plan` only computes
   metadata.
 - The MCP server returns `structuredContent` alongside text content in
   `tools/call` results and rejects request lines over 8 MiB with JSON-RPC

@@ -97,6 +97,12 @@ describe("G3 host contracts", () => {
       const [pathOut, , pathCode] = await Promise.all([new Response(pathProc.stdout).text(), new Response(pathProc.stderr).text(), pathProc.exited])
       expect(pathCode).toBe(0)
       expect(JSON.parse(pathOut)).toBe(join(root, "sessions", session, cliBounce.name))
+      const pack = await host.call("pack", { session }) as { id: string; name: string }
+      const bundle = Bun.spawnSync(["bun", "studio/cli.ts", "artifact-path", session, pack.id], {
+        cwd: join(import.meta.dir, ".."), env: { ...process.env, SOUNDLOOP_HOME: root },
+      })
+      expect(bundle.exitCode).toBe(0)
+      expect(JSON.parse(bundle.stdout.toString())).toBe(join(root, "sessions", session, pack.name))
     } finally { rmSync(base, { recursive: true, force: true }) }
   })
 
@@ -197,6 +203,15 @@ describe("G3 host contracts", () => {
       appendFileSync(clapPath, Buffer.from([0, 0, 0, 0]))
       const newDigest = sha256(readFileSync(clapPath))
       expect(newDigest).not.toBe(oldDigest)
+      // A stale inventory and a warm metadata cache must not hide changed bytes.
+      const stale = await host.call("ensure", { session: created.session }) as any
+      expect(stale.ok).toBe(false)
+      expect(stale.mismatched[0].actual).toBe(newDigest)
+      for (const op of ["plan", "bounce", "plugins.state"]) {
+        const args = op === "plugins.state" ? { session: created.session, device: "trim" } : { session: created.session }
+        const err = await host.call(op, args).catch(e => e) as any
+        expect(err.code).toBe("PLUGIN_MISMATCH")
+      }
       const rescan = await host.scanPluginsLocal([clapDir]) as any
       expect(rescan.plugins.find((p: any) => p.id === "clap:soundloop.testgain")).toBeTruthy()
 

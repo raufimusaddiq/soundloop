@@ -199,7 +199,10 @@ describe("F4 render lifecycle", () => {
     expect(single.batches.length).toBe(1)
     expect(single.batchBytes[0]!).toBeLessThanOrEqual(single.budgetBytes)
 
-    // One tap that cannot fit even alone reports a clear budget error.
+  })
+
+  test.skipIf(noGcc)("F14: alignment delay alone can exceed the render budget", () => {
+    const clip = { pattern: "p", at: 0, repeats: 1, transpose: 0 }
     const slow = {
       version: 1, bpm: 120,
       patterns: [{ id: "p", length: 3840, notes: [{ id: "n", at: 0, duration: 240, pitch: 60, velocity: 100 }] }],
@@ -207,19 +210,18 @@ describe("F4 render lifecycle", () => {
         { id: "a", name: "A", clips: [clip], output: "premaster" },
         { id: "b", name: "B", clips: [clip], output: "premaster" },
       ],
-      devices: [{ id: "slow", type: "plugin", plugin: "clap:fake.slow", params: {} }],
+      devices: [{ id: "slow", type: "plugin", plugin: "clap:soundloop.testgain", params: {} }],
       chains: [{ id: "c", owner: "a", order: ["slow"] }],
     }
     const fakeInv: Inventory = {
-      version: 1, updatedAt: new Date(0).toISOString(), blocklist: [],
+      ...inventory,
       plugins: [{
-        id: "clap:fake.slow", format: "clap", status: "ok", name: "Slow", vendor: "", version: "1",
-        path: "/nonexistent/slow.clap", kind: "effect", headless: true, binaryDigest: "a".repeat(64),
+        ...inventory.plugins.find(p => p.id === "clap:soundloop.testgain")!,
         latency: 70_000_000,
       }],
     }
     expect(() => planRenderMemory(slow as Score, {
-      untilFrame: 480, plugins: { inventory: fakeInv, hostPath: "/nonexistent/host" },
+      untilFrame: 480, plugins: { inventory: fakeInv, hostPath: built.host },
     })).toThrow(/memory budget exceeded/)
   })
 

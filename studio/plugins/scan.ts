@@ -39,6 +39,7 @@ export interface BlocklistEntry {
 
 export interface Inventory {
   version: 1
+  trustedRoots?: string[]
   updatedAt: string
   plugins: PluginInventoryEntry[]
   blocklist: BlocklistEntry[]
@@ -552,6 +553,7 @@ export async function scanPlugins(opts: ScanOptions = {}): Promise<Inventory> {
 
   const inventory: Inventory = {
     version: 1,
+    trustedRoots: allowedRoots,
     updatedAt: new Date().toISOString(),
     plugins: [...plugins.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
     blocklist: blocklist.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),

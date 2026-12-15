@@ -12,13 +12,13 @@ import { Jobs, invalidate } from "./jobs.ts"
 import { importAsset, library, samplerInputs } from "./library.ts"
 import type { McpTool } from "./mcp.ts"
 import { encodeMidi } from "./midi.ts"
-import { compileGraph, describe, describePluginAll, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
+import { compileGraph, describe, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
 import { buildPlugins, hasGcc } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
-import { describePlugin } from "./plugins/describe.ts"
+import { describePlugin, describePluginAll } from "./plugins/describe.ts"
 import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
-import { inventoryForHome, loadInventorySafe, readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+import { inventoryForHome, loadInventorySafe, readStateObjectSync, resolveVerified, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { listPlugins, scanPlugins as scanHostPlugins, type Inventory, type PluginInventoryEntry } from "./plugins/scan.ts"
 import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
@@ -679,8 +679,10 @@ export class Soundloop {
   }
 
   private pluginRuntime(p?: Project): PluginRuntimeOptions {
+    const inventory = loadInventorySafe(this.pluginInventoryPath)
     return {
-      inventory: loadInventorySafe(this.pluginInventoryPath),
+      inventory,
+      trustedRoots: this.pluginRoots.length ? this.pluginRoots : inventory.trustedRoots,
       hostPath: this.pluginHostPath,
       objectsDir: p ? join(p.dir, "objects") : undefined,
     }
@@ -911,28 +913,25 @@ export class Soundloop {
 
   private async ensure(score: Score) {
     const pkg = await this.packages.ensure(score.packages ?? [])
-    const inventory = loadInventorySafe(this.pluginInventoryPath)
+    const runtime = this.pluginRuntime()
     const devices = new Map((score.devices ?? []).map((d) => [d.id, d]))
     const liveIds = new Set<string>()
     for (const c of score.chains ?? []) for (const id of c.order) liveIds.add(id)
-    const available = (plugin: string | undefined): boolean =>
-      plugin !== undefined && inventory.plugins.some((p) => p.id === plugin && p.status === "ok")
+    const verify = (d: Device) => resolveVerified(d.plugin ?? "", {
+      ...runtime, deviceId: d.id, pinnedDigest: d.binaryDigest,
+    })
     const missingPlugins: { id: string; plugin: string; device: string; kind: "plugin" }[] = []
     const mismatched: { device: string; plugin: string; expected: string; actual: string | null }[] = []
     for (const id of liveIds) {
       const d = devices.get(id)
       if (d?.type !== "plugin") continue
-      const entry = inventory.plugins.find((p) => p.id === d.plugin && p.status === "ok")
-      if (!entry) {
-        missingPlugins.push({ id: d.plugin ?? "", plugin: d.plugin ?? "", device: d.id, kind: "plugin" })
-        continue
-      }
-      // TODO(G2): switch to resolveVerified/resolveVerified pin check so the
-      // actual binary is hashed, not only the inventory record's digest.
-      if (d.binaryDigest !== undefined) {
-        const actual = entry.binaryDigest ?? null
-        if (actual !== d.binaryDigest)
-          mismatched.push({ device: d.id, plugin: d.plugin ?? "", expected: d.binaryDigest, actual })
+      try { verify(d) } catch (error) {
+        const e = error as { code?: string; expected?: string; actual?: string }
+        if (e.code === "PLUGIN_MISMATCH" && e.expected)
+          mismatched.push({ device: d.id, plugin: d.plugin ?? "", expected: e.expected, actual: e.actual ?? null })
+        else if (e.code === "PLUGIN_MISSING" || e.code === "UNSUPPORTED")
+          missingPlugins.push({ id: d.plugin ?? "", plugin: d.plugin ?? "", device: d.id, kind: "plugin" })
+        else throw error
       }
     }
     const frozenDependencies: { device: string; plugin: string; track: string; available: boolean }[] = []
@@ -940,9 +939,9 @@ export class Soundloop {
       for (const id of t.frozen?.chain?.order ?? []) {
         const d = devices.get(id)
         if (d?.type !== "plugin") continue
-        frozenDependencies.push({
-          device: d.id, plugin: d.plugin ?? "", track: t.id, available: available(d.plugin),
-        })
+        let available = false
+        try { verify(d); available = true } catch { /* thaw requires this dependency */ }
+        frozenDependencies.push({ device: d.id, plugin: d.plugin ?? "", track: t.id, available })
       }
     }
     return {
@@ -1267,7 +1266,7 @@ export class Soundloop {
       case "plugins.describe": {
         const inv = this.pluginInventory()
         const res = describePlugin(a.id as string, {
-          inventory: inv, hostPath: this.pluginHostPath,
+          inventory: inv, hostPath: this.pluginHostPath, trustedRoots: this.pluginRoots.length ? this.pluginRoots : inv.trustedRoots,
           query: a.query as string | undefined,
           offset: a.offset as number | undefined, limit: a.limit as number | undefined,
         })
@@ -1300,8 +1299,8 @@ export class Soundloop {
         if (!device) throw Error(`no device ${deviceId}`)
         if (device.type !== "plugin") throw Error(`device ${deviceId} is not a plugin device`)
         const runtime = this.pluginRuntime(p)
-        // TODO(G2): switch to resolveVerified + openPinned so the actual binary hash is verified before open.
-        const entry = requirePluginEntry(device.id, device.plugin ?? "", runtime.inventory, device.binaryDigest)
+        const opts = { ...runtime, deviceId, pinnedDigest: device.binaryDigest }
+        const { entry } = resolveVerified(device.plugin ?? "", opts)
         const params: Record<string, number> = {}
         for (const [k, v] of Object.entries(device.params ?? {})) {
           if (typeof v !== "number" || !Number.isFinite(v)) throw Error(`device ${deviceId}: param ${k} must be finite`)
@@ -1309,7 +1308,7 @@ export class Soundloop {
         }
         const initState = device.state !== undefined ? readStateObjectSync(runtime.objectsDir, device.state) : undefined
         const dev = createPluginDevice(entry, params, 48000, {
-          deviceId: device.id, hostPath: runtime.hostPath, state: initState,
+          ...opts, state: initState,
         })
         let cap
         try { cap = captureState(dev) } finally { dev.dispose() }
@@ -1324,7 +1323,7 @@ export class Soundloop {
       }
       case "preset.apply": return applyPreset(p, this.presetsDir, {
         base, requestId, device: a.device as string, name: a.name as string,
-      })
+      }, this.pluginRuntime(p))
       case "snapshot": return { revision: p.snapshot(a.name as string) }
       case "restore": return { revision: p.restore(a.name as string, base, requestId) }
       case "edit":
@@ -1490,11 +1489,8 @@ export class Soundloop {
         try {
           const device = (score.devices ?? []).find((d) => d.type === "plugin" && d.plugin === pluginId)
           if (device) {
-            // Pin/availability check happens before opening the native plugin.
-            // TODO(G2): switch to openPinned/resolveVerified once available.
-            const entry = requirePluginEntry(device.id, pluginId, runtime.inventory, device.binaryDigest)
-            const meta = describePluginAll(entry, runtime)
-            defs = Object.fromEntries(meta.map((m) => [m.id, m.default]))
+            const meta = describePluginAll(pluginId, { ...runtime, deviceId: device.id, pinnedDigest: device.binaryDigest })
+            defs = Object.fromEntries(meta.params.map((m) => [m.id, m.default]))
           }
         } catch { defs = undefined }
         defaultsCache.set(pluginId, defs)

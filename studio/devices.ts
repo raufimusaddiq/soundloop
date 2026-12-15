@@ -10,6 +10,7 @@ import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 
 export interface DeviceBuildOptions {
+  binaryDigest?: string
   id?: string
   source?: string
   plugin?: string
@@ -1228,7 +1229,7 @@ export function createDevice(type: string, params: Params, sampleRate: number, o
     if (typeof options.plugin !== "string" || !options.plugin.trim())
       throw new Error(`device ${options.id ?? "plugin"}: plugin id is required`)
     const deviceId = options.id ?? options.plugin
-    const entry = requirePluginEntry(deviceId, options.plugin, options.plugins?.inventory)
+    const entry = requirePluginEntry(deviceId, options.plugin, options.plugins?.inventory, options.binaryDigest)
     const numeric: Record<string, number> = {}
     for (const [k, v] of Object.entries(params ?? {})) {
       if (typeof v !== "number" || !Number.isFinite(v))
@@ -1240,6 +1241,7 @@ export function createDevice(type: string, params: Params, sampleRate: number, o
       : undefined
     return createPluginDevice(entry, numeric, sampleRate, {
       deviceId, hostPath: options.plugins?.hostPath, state,
+      inventory: options.plugins?.inventory, trustedRoots: options.plugins?.trustedRoots, pinnedDigest: options.binaryDigest,
     })
   }
   const build = BUILDERS[type]
@@ -1256,6 +1258,6 @@ export function createDevice(type: string, params: Params, sampleRate: number, o
 /** Build any score device (stock, dsl or plugin) for bounce. */
 export function createScoreDevice(def: ScoreDevice, sampleRate: number, plugins?: PluginRuntimeOptions): Device {
   return createDevice(def.type, def.params, sampleRate, {
-    id: def.id, source: def.source, plugin: def.plugin, state: def.state, plugins,
+    id: def.id, source: def.source, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
   })
 }
