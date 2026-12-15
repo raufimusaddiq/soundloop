@@ -16,9 +16,21 @@ export const stages = [
   { tool: "deliver", purpose: "Check readiness and return the existing master by ID" },
 ]
 
+// A creative loop distinct from the four mandatory evidence markers.
+export const productionLoop = [
+  { topic: "brief", tools: ["guide", "schema"] },
+  { topic: "synthesis", tools: ["lab", "dsl", "probe"] },
+  { topic: "performance", tools: ["create", "script", "edit"] },
+  { topic: "layering", tools: ["layers", "preflight"] },
+  { topic: "spatial", tools: ["bounce", "sheet", "contribution"] },
+  { topic: "mixing", tools: ["mix", "timbre", "palette", "masking", "phase", "translation"] },
+  { topic: "evaluation", tools: ["review", "audition", "compare"], revise: "Return to the cause before mastering." },
+  { topic: "delivery", tools: ["master", "preflight", "bounce", "review", "verify", "deliver"] },
+]
+
 type Master = { audio: string; frames: number; format: string; afterPreflight: boolean }
 type Verification = { limits: Limits; verdicts: Verdict[] }
-type Review = { sheet: string; png: string; warnings: string[]; railWindows?: number }
+type Review = { sheet: string; png: string; warnings: string[]; railWindows?: number; findingIds?: string[]; rubricRun?: boolean }
 type Evidence = {
   preflight: { blocked: boolean }
   latest: { audio: string }
@@ -111,6 +123,8 @@ export class Progress {
     const next = preflight?.blocked ? "preflight" : review?.railWindows ? "review" : missing[0] ?? (blockers.length ? "verify" : "deliver")
     return { revision: this.revision, audio: audio ?? null, completed: [...completed], missing, blockers, next,
       ready: !missing.length && !blockers.length, review, verify,
+      readinessScope: "Technical checks only. Findings and custom review assessments are advisory.",
+      creative: { rubricRun: review?.rubricRun ?? false, listening: "unknown", approval: "not assessed" },
       listening: "Audio and images supplied by tools do not establish that anyone listened." }
   }
 }

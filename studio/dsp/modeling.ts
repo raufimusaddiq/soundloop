@@ -3,6 +3,28 @@ import { parseProgram } from "psychoscript"
 // Pure building blocks are ordinary PsychoScript. Link only referenced
 // functions; the compiler counts their expanded work exactly like user code.
 const library = `
+function contactForce(compression,speed,stiffness,loss) {
+  const x=Math.max(0,compression)
+  return Math.max(0,stiffness)*x*Math.sqrt(x)*Math.max(0,1+Math.max(0,loss)*speed)
+}
+function frictionMemory(previous,slipSpeed,travel,sr) {
+  const target=slipSpeed<0?-1:1
+  const retained=Math.exp(-Math.abs(slipSpeed)/(Math.max(0.00000001,travel)*sr))
+  return target+(clamp(previous,-1,1)-target)*retained
+}
+function bridgeVelocity(inA,inB,impedanceA,impedanceB) {
+  const a=Math.max(0.000001,impedanceA)
+  const b=Math.max(0.000001,impedanceB)
+  return 2*(a*inA+b*inB)/(a+b)
+}
+function disperse(input,previousInput,previousOutput,coefficient) {
+  const k=clamp(coefficient,-0.999,0.999)
+  return previousInput+k*(input-previousOutput)
+}
+function stiffPartial(hz,partial,stiffness) {
+  const b=Math.max(0,stiffness)
+  return hz*partial*Math.sqrt((1+b*partial*partial)/(1+b))
+}
 function tune(hz,cents) { return hz*Math.pow(2,cents/1200) }
 function bowForce(relativeSpeed,pressure,grip) {
   const u=relativeSpeed*Math.max(0,grip)
@@ -35,12 +57,19 @@ export const modelHelpers = new Map<string, any>(
 
 export const modeling = {
   excitation: {
+    "contactForce(compression,speed,stiffness,loss)": "Non-adhesive Hertz contact with velocity loss. Positive speed closes the gap. Apply equal and opposite forces to striker and surface.",
+    "frictionMemory(previous,slipSpeed,travel,sr)": "Signed friction state -1..1 with hysteresis. Store result per contact. Travel in slip distance units sets reversal lag. Multiply by normal load and friction coefficient.",
+    "whiteNoise()": "Deterministic centered white noise in [-1,1). Legacy noise() stays in [-1,0) for render compatibility.",
     "bowForce(relativeSpeed,pressure,grip)": "Nonlinear stick/slip friction. Subtract returning string velocity from bow speed.",
     "reedFlow(delta,opening,stiffness)": "Signed pressure flow through a closing reed. delta = breath minus bore pressure.",
     "lipFlow(delta,aperture)": "Signed pressure flow with externally driven lip opening 0..1.",
   },
   resonance: {
-    "resonate(d.mode,input,hz,decayS)": "One damped rotating mode, decay to -60 dB. Dedicated delay of size 3. Sum independent modes for body resonances.",
+    "coupledBody(d.pair,drive,sourceHz,sourceDecayS,bodyHz,bodyDecayS,couplingHz,material)": "Two-way energy exchange. Returns body output; readDelay(d.pair,3) immediately after gives the source. Dedicated line size 5, one call per sample. Decays are T60. Signed coupling in cycles/s, 0 isolates. Material -1..1 softens/hardens with amplitude, 0 linear.",
+    "bridgeVelocity(inA,inB,impedanceA,impedanceB)": "Two-port velocity-wave junction. Positive relative impedances. Outgoing waves are result minus each respective incoming wave. Include delays on both feedback paths.",
+    "resonate(d.mode,input,hz,decayS)": "One rotating mode, unit sine impulse envelope decaying to -60 dB. Not gain normalized: sustained resonant drive accumulates. Probe before summing. Dedicated delay size 3.",
+    "stiffPartial(hz,partial,stiffness)": "Stretch a positive harmonic index with a nonnegative string stiffness coefficient; preserves partial 1. Keep modes below Nyquist.",
+    "disperse(input,previousInput,previousOutput,coefficient)": "First-order allpass for frequency-dependent delay. Store both histories per path. Retune loop length after insertion.",
     "waveguide(d.line,input,hz,feedback,damping)": "Fractional round-trip delay with signed reflection (-0.99999..0.99999) and high-frequency loss (0..1). Returns the new traveling signal. Allocate at least ceil(sr/minHz)+2.",
   },
   expression: {

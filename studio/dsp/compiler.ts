@@ -146,7 +146,7 @@ const PINK_SCALE = 0.25
 
 const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
 const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "expAdsr", "pinkNoise", "readDelay", "writeDelay"]
-const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36], ["svf", 64], ["ladder", 80], ["pinkNoise", 48], ["expAdsr", 40]])
+const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36], ["coupledBody", 360], ["svf", 64], ["ladder", 80], ["pinkNoise", 48], ["expAdsr", 40]])
 const VOICE_FIELDS = ["freq", "gate", "vel", "age", "duration", "releaseAge", "voiceId", "sr", "bpm"]
 const RESERVED_TOP = ["params", "state", "delays", "polyphony", "Math", "voice", "process"]
 const IMPORT_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow"]
@@ -1746,17 +1746,20 @@ class Compiler {
         this.emitOsc(ctx, name, p, d)
         return
       }
+      case "whiteNoise":
       case "noise": {
-        arity(0, "noise()")
+        if (name === "whiteNoise" && this.helperMap.has(name)) break
+        arity(0, `${name}()`)
         if (ctx.kind === "helper")
-          this.fail(node, "noise() is only available in voice or process mode", "pass a noise sample as a helper argument instead")
+          this.fail(node, `${name}() is only available in voice or process mode`, "pass a noise sample as a helper argument instead")
         const seed = asm.newLocal(I32)
         this.emitStateAddr(ctx)
         asm.loadI32(this.regionOffsets.noiseOff)
         asm.localSet(seed)
         asm.localGet(seed); asm.i32Const(1664525); asm.op(0x6c); asm.i32Const(1013904223); asm.op(0x6a); asm.localSet(seed)
         this.emitStateAddr(ctx); asm.localGet(seed); asm.storeI32(this.regionOffsets.noiseOff)
-        asm.localGet(seed); asm.i32Const(1); asm.op(0x76); asm.i32ToF64(); asm.f64Const(2147483648); asm.div(); asm.f64Const(1); asm.sub()
+        asm.localGet(seed); asm.i32Const(1); asm.op(0x76); asm.i32ToF64()
+        asm.f64Const(name === "whiteNoise" ? 1073741824 : 2147483648); asm.div(); asm.f64Const(1); asm.sub()
         return
       }
       case "adsr": {
@@ -1800,7 +1803,7 @@ class Compiler {
       return
     }
     if (MODEL_OPS.has(name)) {
-      arity(name === "reflect" ? 3 : name === "resonate" ? 4 : 5, `see lab for ${name} parameters`)
+      arity(name === "coupledBody" ? 8 : name === "reflect" ? 3 : name === "resonate" ? 4 : 5, `see lab for ${name} parameters`)
       return this.emitModel(ctx, node, name)
     }
     if (MATH_FUNCS.includes(name) || BUILTINS.includes(name))
@@ -2062,7 +2065,7 @@ class Compiler {
     if (name === "ladder") return this.emitLadder(ctx, node)
     const asm = ctx.asm
     const line = this.delayInfo(ctx, node.arguments[0])
-    const min = name === "waveguide" ? 4 : name === "reflect" ? 2 : 3
+    const min = name === "coupledBody" ? 5 : name === "waveguide" ? 4 : name === "reflect" ? 2 : 3
     if (line.max < min) this.fail(node, `${name} needs a delay line of at least ${min} samples`)
     const save = () => { const i = asm.newLocal(F64); asm.localSet(i); return i }
     const sr = () => { asm.i32Const(0); asm.loadF64(0) }
@@ -2098,23 +2101,59 @@ class Compiler {
       this.writeLine(ctx, line, next); asm.localGet(next)
       return
     }
-    // Complex pole: contract then rotate a 2D state. Unlike a retuned
-    // direct-form biquad this stays contractive under rapid pitch modulation.
-    asm.f64Const(2); this.readLine(ctx, line, save()); const x = save()
-    asm.f64Const(1); this.readLine(ctx, line, save()); const y = save()
-    asm.localGet(hz); sr(); asm.div(); bound(0, 0.49999); asm.f64Const(2 * Math.PI); asm.mul()
-    const angle = save()
-    asm.localGet(angle); asm.call(impIndex.sin!); const sin = save()
-    asm.localGet(angle); asm.call(impIndex.cos!); const cos = save()
-    asm.f64Const(-Math.log(1000)); asm.localGet(factor); bound(0.000001, 120); sr(); asm.mul(); asm.div()
-    asm.call(impIndex.exp!); const radius = save()
-    asm.localGet(x); asm.localGet(cos); asm.mul(); asm.localGet(y); asm.localGet(sin); asm.mul(); asm.sub()
-    asm.localGet(radius); asm.mul(); asm.localGet(input); asm.add()
-    this.writeLine(ctx, line, save())
-    asm.localGet(x); asm.localGet(sin); asm.mul(); asm.localGet(y); asm.localGet(cos); asm.mul(); asm.add()
-    asm.localGet(radius); asm.mul()
-    const next = save()
-    this.writeLine(ctx, line, next); asm.localGet(next)
+    const history = (back: number) => {
+      asm.f64Const(back); this.readLine(ctx, line, save()); return save()
+    }
+    const rotation = (cycles: number) => {
+      asm.localGet(cycles); asm.f64Const(2 * Math.PI); asm.mul()
+      const angle = save()
+      asm.localGet(angle); asm.call(impIndex.sin!); const sin = save()
+      asm.localGet(angle); asm.call(impIndex.cos!); const cos = save()
+      return (x: number, y: number, radius?: number, drive?: number) => {
+        asm.localGet(x); asm.localGet(cos); asm.mul(); asm.localGet(y); asm.localGet(sin); asm.mul(); asm.sub()
+        if (radius !== undefined) { asm.localGet(radius); asm.mul() }
+        if (drive !== undefined) { asm.localGet(drive); asm.add() }
+        const real = save()
+        asm.localGet(x); asm.localGet(sin); asm.mul(); asm.localGet(y); asm.localGet(cos); asm.mul(); asm.add()
+        if (radius !== undefined) { asm.localGet(radius); asm.mul() }
+        return [real, save()]
+      }
+    }
+    // A damped rotation stays contractive even when frequency varies.
+    // The material coefficient bends frequency with stored energy E:
+    // f_eff = f * (1 + material * E/(1+E)), without injecting energy.
+    const pole = (back: number, frequency: number, decay: number, drive?: number, material?: number) => {
+      const x = history(back), y = history(back - 1)
+      asm.localGet(frequency); sr(); asm.div()
+      if (material !== undefined) {
+        asm.f64Const(1); asm.localGet(material); bound(-1, 1)
+        asm.f64Const(1); asm.f64Const(1); asm.f64Const(1)
+        asm.localGet(x); asm.localGet(x); asm.mul(); asm.add()
+        asm.localGet(y); asm.localGet(y); asm.mul(); asm.add()
+        asm.div(); asm.sub(); asm.mul(); asm.add(); asm.mul()
+      }
+      bound(0, 0.49999)
+      const rotate = rotation(save())
+      asm.f64Const(-Math.log(1000)); asm.localGet(decay); bound(0.000001, 120); sr(); asm.mul(); asm.div()
+      asm.call(impIndex.exp!)
+      return rotate(x, y, save(), drive)
+    }
+    if (name === "coupledBody") {
+      const [drive, sourceHz, sourceDecay, bodyHz, bodyDecay, couplingHz, material] = args
+      const [ax, ay] = pole(4, sourceHz, sourceDecay, drive, material)
+      const [bx, by] = pole(2, bodyHz, bodyDecay, undefined, material)
+      // Exchange both quadratures through the same orthogonal junction.
+      // The body feeds the source back, not just a parallel wet output.
+      asm.localGet(couplingHz); sr(); asm.div(); bound(-0.25, 0.25)
+      const exchange = rotation(save())
+      const [x1, x2] = exchange(ax, bx), [y1, y2] = exchange(ay, by)
+      for (const state of [x1, y1, x2, y2]) this.writeLine(ctx, line, state)
+      asm.localGet(y2)
+      return
+    }
+    const [x, y] = pole(2, hz, factor, input)
+    this.writeLine(ctx, line, x); this.writeLine(ctx, line, y)
+    asm.localGet(y)
   }
 
   /** svf(d.line, input, hz, res, mode) — trapezoidal zero-delay-feedback SVF.

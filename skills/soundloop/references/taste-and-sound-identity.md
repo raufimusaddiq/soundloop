@@ -45,8 +45,10 @@ brief.
 
 ## 3. Avoid convergence
 
-- Run `timbre` and `palette` on your tracks. A "too similar" flag between two roles means
-  they compete; change one's synthesis, register or envelope, not just its volume.
+- Run `timbre` and `palette` on your tracks. A "too similar" flag is a hypothesis.
+  Use `intentionalPairs:[{a,b}]` for deliberate doublings. Inspect `layers.density`
+  and the actual phrase: shared attacks may reinforce a line or hide a second one.
+  Test one part with `contribution` before changing synthesis, register or envelope.
 - Compare against your previous projects with `palette {compareSessions}`. If your bass,
   lead or drums are close to a previous project's, redesign them.
 - Default parameter values are a starting point for measurement, never a delivered sound.
@@ -57,9 +59,10 @@ brief.
 
 ## 4. Harmony and melody
 
-- **Register slots:** sub < 90 Hz (mono); bass 90–250 Hz; low-mid chords 250–600 Hz;
-  lead/mid 600–2000 Hz; presence 2–6 kHz; air > 6 kHz. Two parts share a slot only if they
-  alternate in time or layer on purpose.
+- **Register:** follow the intended line through the texture. Compare octave
+  occupancy, sustained overlaps and contrasting motion in `layers`. A written
+  pitch and the spectral footprint of the instrument are different things.
+  Check audibility in the actual passage rather than assigning fixed frequency slots.
 - **Voicing:** `music.chord(symbol, { octave, inversion, voicing })` with `close`, `open`,
   `drop2` or `spread`. Prefer inversions that keep common tones and move the top line by
   step over root-position blocks that jump. Don't double the bass root in several octaves.

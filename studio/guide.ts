@@ -1,0 +1,110 @@
+// These instructions ship with the executable. They require no model,
+// filesystem access, reference audio or genre-specific defaults.
+export const topics = {
+  brief: {
+    question: "What should the listener notice, and when?",
+    actions: [
+      "Name the foreground, support, space and intentional absences in each passage. Specify duration, delivery limits and playback context separately.",
+      "Choose one contrast to test and mark its sectionBars. Write a preflight rubric in PsychoScript against score and review.layers.",
+    ],
+    evidence: "A testable intent and a transition to revisit after rendering.",
+    tools: ["workflow", "schema", "preflight"],
+  },
+  synthesis: {
+    question: "Does the instrument keep its identity across its intended range?",
+    actions: [
+      "Separate excitation, resonance and radiation. With probe, compare isolated notes at different pitches and velocities. Leave gaps for release.",
+      "Test coupledBody with coupling zero and then enabled. Compare source and body decay. Vary drive separately to hear or measure material-dependent pitch shifts.",
+      "Compare fundamental and upper partial energy early and late. A peak moving with pitch suggests a harmonic; a fixed peak suggests a body mode. Confirm with an impulse before changing damping.",
+      "Vary one control at a time. Inspect DC and peak before preview gain. Use whiteNoise() for centered excitation; legacy noise() is negative-only.",
+    ],
+    evidence: "probe.harmonics, probe.integrity and timbre.tracks. Unknown pitch is not a failed instrument.",
+    tools: ["lab", "dsl", "probe", "timbre"],
+  },
+  performance: {
+    question: "Do the attacks, sustains and releases support the phrase?",
+    actions: [
+      "Write the phrase contour first. Contrast held and separated notes with gate duration, attack, timbre and release, not just gain.",
+      "For a section, use music.players with independent timing, tuning and placement. Use music.modulate for gestures; gainDb lanes are absolute.",
+      "Compare repeated entrances and releases in context. Keep deliberate unisons and silences.",
+    ],
+    evidence: "Check per-note early/late spectra, velocity response and attack alignment against the intended articulation.",
+    tools: ["probe", "layers", "transients", "audition"],
+  },
+  layering: {
+    question: "Which parts add a new line, color, pulse or depth?",
+    actions: [
+      "Compare register, matching attacks, direction and sustained overlap in layers. Shared code does not prove identical sound.",
+      "Check palette against the written roles. For intentional doubling, test blend. For independent voices, try changing register, articulation or rhythm before adding another layer.",
+      "Measure the busiest passage and a sparse one. Use contribution to test the master with and without the part.",
+    ],
+    evidence: "Compare layers.pairs, mix.bandLeaders and contribution.bands. A strong solo signal may be masked in context.",
+    tools: ["layers", "palette", "mix", "masking", "contribution"],
+  },
+  spatial: {
+    question: "Can the foreground, room and distant layers be distinguished?",
+    actions: [
+      "Set direct versus reflected level and arrival time separately. Test early paths with reflect and an impulse; use a wet return for the tail.",
+      "Compare first arrival, C80 early/late balance and center time in probe.impulseResponse. On a mix use contribution.depth and hearing.spatial instead of guessing source distance.",
+      "Check the return in a sparse gap and under the full mix. Remove the return node for A/B; bypassing a wet insert may expose dry audio.",
+      "Compare stereo and mono. High correlation can be intentional; investigate cancellation before increasing width.",
+    ],
+    evidence: "Return level, residual by frequency, mono change and tail decay. No fixed stereo target.",
+    tools: ["probe", "contribution", "translation", "phase"],
+  },
+  mixing: {
+    question: "What competes with the foreground in the same place and time?",
+    actions: [
+      "Inspect mix over the specific passage. Band leaders show strong taps, not additive shares of the master. Check overlapping tracks with masking.",
+      "Compare aMaskedByB against bMaskedByA. For simultaneous risk test register or balance; for forward-only risk test spacing and decay. Listen to the same window when possible.",
+      "For a narrow peak compare nearby notes, then adjust excitation or resonance upstream. Check tuning, phase and timing before applying broad EQ.",
+      "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first.",
+    ],
+    evidence: "Level, overlapping bands, signed master changes, transients and translation. Do not equalize to a prescribed spectrum.",
+    tools: ["mix", "masking", "phase", "transients", "contribution", "master"],
+  },
+  evaluation: {
+    question: "What changed at the listener's output, and does it serve the brief?",
+    actions: [
+      "Read review.findings in order. Inspect the named time windows, the log spectrogram or numeric band timeline, and the waveform envelope.",
+      "If audio input is available, audition the passage. Otherwise use measured evidence, mark listening unknown and leave subjective judgments open.",
+      "Compare at matched loudness, revise one cause, repeat on the new revision. Record intentional tradeoffs. Verify the final file against delivery limits.",
+    ],
+    evidence: "Technical readiness and a separate creative assessment. A receipt cannot certify taste or listening.",
+    tools: ["review", "audition", "compare", "verify", "status", "deliver"],
+  },
+  delivery: {
+    question: "Is this exact file technically ready, and what remains a listening judgment?",
+    actions: [
+      "Master only when the mix serves the brief. If the revision changes, preflight and render the whole final master again.",
+      "Review the returned WAV ID. Verify the agreed peak ceiling, duration, loudness and ending. Inspect unknown limits, don't silently relax them.",
+      "Use status and deliver with the same ID. Report the file, intentional tradeoffs and whether anyone heard it.",
+    ],
+    evidence: "deliver.ready covers the engineering checks only. creative.listening is unknown unless a listener independently confirms it.",
+    tools: ["master", "preflight", "bounce", "review", "verify", "status", "deliver"],
+  },
+  metrics: {
+    question: "What do the numbers mean?",
+    actions: [
+      "dBFS is relative to digital full scale. RMS measures signal energy; dBTP estimates intersample peaks. LUFS approximates perceived loudness with weighting and gating.",
+      "A band share is a fraction of spectral power, not perceived loudness. Centroid is the power-weighted center of frequency. A spectral peak need not be the fundamental.",
+      "hearing.timbre uses compressed auditory-band excitation. Compare center and spread on the ERB scale; motion measures change of shape rather than gain.",
+      "Correlation near +1 means similar channel waveforms, near -1 suggests mono cancellation. Compare mono level and the actual arrangement.",
+      "In contribution, fullMinusWithoutDb is signed. Negative means less energy with the part present. A large difference signal can also come from downstream dynamics or phase changes.",
+      "Null means insufficient evidence or a zero-power dB ratio. Never treat missing measurements as success.",
+    ],
+    evidence: "Inspect the method, units, measurement window and source revision before comparing values.",
+    tools: ["inspect", "fingerprint", "contribution", "compare"],
+  },
+}
+
+export function guide(topic?: string) {
+  if (topic === undefined) return {
+    topics: Object.entries(topics).map(([topic, t]) => ({ topic, question: t.question, tools: t.tools })),
+    use: "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results.",
+    capabilities: { text: "Measurements, time windows, rules and next tools", image: "sheet or review PNG",
+      audio: "audition, probe and contribution WAV", requiresAI: false },
+  }
+  if (!Object.hasOwn(topics, topic)) throw Error(`Choose a guide topic: ${Object.keys(topics).join(", ")}`)
+  return { topic, ...topics[topic as keyof typeof topics] }
+}

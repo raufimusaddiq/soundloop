@@ -66,10 +66,12 @@ export async function dispatch(
         return fail(id, -32602, "Invalid params: arguments must be an object")
       if (!Object.hasOwn(tools, p.name)) return fail(id, -32602, `Unknown tool: ${p.name}`)
       try {
-        const raw = await call(p.name, (p.arguments ?? {}) as Record<string, unknown>)
-        // Soundloop.call already redacts the whole tree once (cached roots).
-        // `sanitize` is kept for direct dispatch() callers/tests that pass a
-        // raw tool function; serve() no longer double-sanitizes.
+        const args = (p.arguments ?? {}) as Record<string, unknown>
+        const raw = await call(p.name, args)
+        // Explicit MCP projection: sanitize every public string before it leaves
+        // the server, including structuredContent and error text.
+        // Soundloop.call already redacts the whole tree once (cached roots);
+        // `sanitize` here covers direct dispatch() callers/tests with raw tools.
         const scrub = (v: unknown): unknown => {
           if (!sanitize) return v
           if (typeof v === "string") return sanitize(v)
@@ -87,7 +89,7 @@ export async function dispatch(
             ? result : { result })
           : undefined
         return ok(id, {
-          content: [{ type: "text", text: text(result) }, ...(raw instanceof AudioPreview
+          content: [{ type: "text", text: text(result) }, ...(args.textOnly === true ? [] : raw instanceof AudioPreview
             ? [{ type: "audio", mimeType: "audio/wav", data: Buffer.from(raw.wav).toString("base64") }]
             : raw instanceof ImagePreview
               ? [{ type: "image", mimeType: "image/png", data: Buffer.from(raw.png).toString("base64") }] : [])],

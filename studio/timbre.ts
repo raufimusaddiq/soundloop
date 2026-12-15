@@ -2,6 +2,7 @@
 // Float32Array channels. Features are independent of absolute level; MFCC
 // c0 is kept for reference but excluded from timbreDistance.
 import { magnitudes } from "./perception.ts"
+import { spectralPeaks } from "./spectral.ts"
 
 export interface TimbreOptions {
   /** STFT window in samples (default 2048). */
@@ -13,6 +14,7 @@ export interface TimbreOptions {
 }
 
 export interface TimbreFingerprint {
+  peaks: ReturnType<typeof spectralPeaks>
   /** 13 MFCC means (k=0..12) across non-silent frames. */
   mfcc: { mean: number[]; std: number[] }
   /** Estimated fundamental frequency (used to make spectral features pitch-relative). */
@@ -28,7 +30,7 @@ export interface TimbreFingerprint {
   decayMs: number
   /** 0..1 peak normalized waveform autocorrelation (tonal/harmonic vs noisy). */
   harmonicity: number
-  /** 0..1 share of spectral energy above 2 kHz. */
+  /** 0..1 share of spectral energy above four times the analysis reference. */
   brightness: number
   /** Peak-to-trough dB of active RMS envelope (tremolo / pumping / transient). */
   modulationDepth: number
@@ -159,6 +161,7 @@ export function timbreFingerprint(channels: Float32Array[], sampleRate: number, 
   const hop = Math.max(1, options.hopSize ?? Math.floor(win / 4))
   const silentFloor = options.silentFloor ?? 1e-4
   const empty: TimbreFingerprint = {
+    peaks: [],
     mfcc: { mean: new Array(13).fill(0), std: new Array(13).fill(0) },
     fundamentalHz: 0,
     centroidHz: 0, rolloffHz: 0, flatness: 0, attackMs: 0, decayMs: 0,
@@ -348,6 +351,7 @@ export function timbreFingerprint(channels: Float32Array[], sampleRate: number, 
   }
 
   return {
+    peaks: spectralPeaks(avgPower, sr),
     mfcc: { mean: mean.map(r3), std: std.map(r3) },
     fundamentalHz: r3(f0),
     centroidHz: r3(centroidHz),

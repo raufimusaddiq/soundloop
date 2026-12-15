@@ -2,11 +2,10 @@
 // one SVG string. Pure function of numeric analysis data; no render call.
 // Views without data are skipped.
 
-import { join } from "node:path"
 import type { Note } from "./types.ts"
 import { initWasm, Resvg } from "@resvg/resvg-wasm"
 import wasm from "@resvg/resvg-wasm/index_bg.wasm" with { type: "file" }
-import { spectrumColumns, type FingerprintSection } from "./perception.ts"
+import { logSpectrum, type FingerprintSection } from "./perception.ts"
 
 export interface ContactSheetData {
   title?: string
@@ -14,8 +13,8 @@ export interface ContactSheetData {
   range: { from: number; to: number }
   /** Min/max envelope over range; sample i spans (i/(n-1)) of the range. Values in [-1, 1]. */
   waveform?: { min: number[]; max: number[] }
-  /** Spectrogram: one magnitude-per-bin column per frame column, values >= 0. Bin 0 = lowest. */
-  spectrogram?: { columns: number[][] }
+  /** Magnitudes, or relative dB when a log axis is provided. Bin 0 = lowest. */
+  spectrogram?: { columns: number[][]; axis?: ReturnType<typeof logSpectrum>["axis"] }
   /** Stereo samples over range; drawn as a Lissajous scope. */
   scope?: { left: number[]; right: number[] }
   /** Score notes; at/duration already in frames on the shared range. */
@@ -113,6 +112,8 @@ function panelWaveform(d: ContactSheetData): string {
 
 function panelSpectrogram(d: ContactSheetData): string {
   const cols = d.spectrogram!.columns
+  const axis = d.spectrogram!.axis
+  if (axis) return logPanel(cols, axis)
   const bins = cols[0].length
   const maxMag = Math.max(...cols.flat(), 0) || 1
   const colW = PLOT_W / cols.length
@@ -127,6 +128,57 @@ function panelSpectrogram(d: ContactSheetData): string {
     })
   })
   return out
+}
+
+// Small vector glyphs keep internally generated plots labelled even in a
+// confined CLI with no system fonts. Each hex digit is a row of four pixels.
+const glyphs: Record<string, string> = {
+  "0":"6999996","1":"2622227","2":"691248f","3":"e11611e","4":"1359f11","5":"f88e11e",
+  "6":"688e996","7":"f112244","8":"6996996","9":"6997116",".":"0000002","-":"000f000","/":"0112248",
+  A:"699f999",B:"e99e99e",C:"7888887",D:"e99999e",E:"f88e88f",F:"f88e888",G:"788b997",H:"999f999",
+  I:"7222227",J:"7111196",K:"99aca99",L:"888888f",M:"9ff9999",N:"9ddb999",O:"6999996",P:"e99e888",
+  Q:"69999b7",R:"e99ea99",S:"788611e",T:"7222222",U:"9999996",V:"9999966",W:"9999ff9",X:"9966699",
+  Y:"9996222",Z:"f11248f",
+}
+function label(x: number, y: number, text: string, color = "#253647") {
+  let path = ""
+  for (const letter of text.toUpperCase()) {
+    const rows = glyphs[letter]
+    if (rows) for (let i = 0; i < 7; i++) for (let j = 0; j < 4; j++)
+      if (parseInt(rows[i], 16) & (8 >> j)) path += `M${Math.round(x) + j} ${Math.round(y) + i}h1v1h-1Z`
+    x += 6
+  }
+  return `<path aria-label="${esc(text).replaceAll('"', "&quot;")}" fill="${color}" d="${path}"/>`
+}
+
+const LOG_H = 208
+function logPanel(cols: number[][], axis: ReturnType<typeof logSpectrum>["axis"]) {
+  const colors = ["#10192e","#182c50","#244575","#23668c","#228995","#37ac9d","#83d1a0","#dfdb73","#ffae4c","#fff8cf"]
+  const paths = colors.map(() => "")
+  const { rows, highHz, lowHz, floorDb, durationMs } = axis
+  cols.forEach((col, i) => col.forEach((value, j) => {
+    const color = Math.round((1 - value / floorDb) * (colors.length - 1))
+    if (color > 0) paths[color] += `M${i} ${rows - j - 1}h1v1h-1Z`
+  }))
+  let out = `<rect x="${PLOT_X}" y="${PLOT_Y}" width="${PLOT_W}" height="${LOG_H}" fill="${colors[0]}"/>`
+  out += `<g shape-rendering="crispEdges" transform="translate(${PLOT_X} ${PLOT_Y}) scale(${PLOT_W / cols.length} ${LOG_H / rows})">`
+  for (let i = 1; i < paths.length; i++) if (paths[i]) out += `<path fill="${colors[i]}" d="${paths[i]}"/>`
+  out += "</g>"
+  for (const f of [30, 60, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]) {
+    if (f < lowHz || f > highHz) continue
+    const y = PLOT_Y + LOG_H * Math.log(highHz / f) / Math.log(highHz / lowHz)
+    out += `<path d="M${PLOT_X} ${y}h${PLOT_W}" stroke="white" opacity=".18"/>`
+    out += `<rect x="${PLOT_X}" y="${y - 5}" width="30" height="11" fill="#10192e"/>`
+    out += label(PLOT_X + 3, y - 3, f >= 1000 ? `${f / 1000}K` : `${f}`, "#ffffff")
+  }
+  for (let i = 0; i <= 8; i++) {
+    const x = PLOT_X + PLOT_W * i / 8
+    const sec = `${+(durationMs * i / 8000).toFixed(2)}S`
+    out += label(Math.min(PLOT_X + PLOT_W - sec.length * 6, x), PLOT_Y + LOG_H + 4, sec)
+  }
+  out += label(494, 7, `${floorDb} DB`)
+  colors.forEach((color, i) => { out += `<rect x="${538 + i * 14}" y="6" width="14" height="9" fill="${color}"/>` })
+  return out + label(684, 7, "0 DB")
 }
 
 function panelScope(d: ContactSheetData): string {
@@ -160,7 +212,9 @@ function panelSections(d: ContactSheetData): string {
     const w = Math.max(0, xf(d.range, s.end) - x)
     const op = (0.15 + 0.6 * (s.energy / maxE)).toFixed(2)
     out += `<rect x="${x.toFixed(1)}" y="${PLOT_Y}" width="${w.toFixed(1)}" height="${PLOT_H}" fill="#4a7" opacity="${op}"/>`
-    out += `<text x="${(x + 2).toFixed(1)}" y="${PLOT_Y + 10}" fill="#333">${esc(s.label)}</text>`
+    if (d.spectrogram?.axis) {
+      if (w > s.label.length * 6 + 3) out += label(x + 2, PLOT_Y + 4, s.label)
+    } else out += `<text x="${(x + 2).toFixed(1)}" y="${PLOT_Y + 10}" fill="#333">${esc(s.label)}</text>`
   }
   return out
 }
@@ -170,47 +224,30 @@ export function contactSheet(data: ContactSheetData): string {
   validate(data)
   const panels: { label: string; body: string }[] = []
   if (data.waveform) panels.push({ label: "Waveform", body: panelWaveform(data) })
-  if (data.spectrogram) panels.push({ label: "Spectrogram", body: panelSpectrogram(data) })
+  const log = data.spectrogram?.axis
+  if (data.spectrogram) panels.push({ label: log ? "Spectrogram / log Hz / relative peak" : "Spectrogram", body: panelSpectrogram(data) })
   if (data.scope) panels.push({ label: "Scope", body: panelScope(data) })
   if (data.notes?.length) panels.push({ label: "Piano roll", body: panelNotes(data) })
   if (data.sections?.length) panels.push({ label: "Sections", body: panelSections(data) })
-  const height = (data.title ? 24 : 0) + PAD + panels.length * H
+  const extra = log ? LOG_H - PLOT_H + 12 : 0
+  const height = (data.title ? 24 : 0) + PAD + panels.length * H + extra
   let y = PAD
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${height}" font-family="monospace" font-size="11">`
   if (data.title) {
-    svg += `<text x="${PAD}" y="${y + 12}">${esc(data.title)}</text>`
+    svg += log ? label(PAD, y + 5, data.title) : `<text x="${PAD}" y="${y + 12}">${esc(data.title)}</text>`
     y += 24
   }
   for (const p of panels) {
     svg += `<g transform="translate(0 ${y})">`
-    svg += `<text x="${PAD}" y="14" fill="#666">${esc(p.label)}</text>`
+    svg += log ? label(PAD, 7, p.label) : `<text x="${PAD}" y="14" fill="#666">${esc(p.label)}</text>`
     svg += `<rect x="${PLOT_X}" y="${PLOT_Y}" width="${PLOT_W}" height="${PLOT_H}" fill="#f5f5f5"/>`
     svg += p.body + `</g>`
-    y += H
+    y += H + (p.label.startsWith("Spectrogram") ? extra : 0)
   }
   return svg + "</svg>"
 }
 
-interface LoadedFont { fontBuffers: Uint8Array[]; monospaceFamily: string }
-let renderer: Promise<LoadedFont> | undefined
-async function loadRenderer(): Promise<LoadedFont> {
-  await initWasm(Bun.file(wasm).arrayBuffer())
-  const candidates: [string, string][] = [
-    ["/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", "Liberation Mono"],
-    ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "DejaVu Sans Mono"],
-    ["/System/Library/Fonts/Monaco.ttf", "Monaco"],
-    ...(process.env.WINDIR ? [
-      [join(process.env.WINDIR, "Fonts", "consola.ttf"), "Consolas"] as [string, string],
-      [join(process.env.WINDIR, "Fonts", "lucon.ttf"), "Lucida Console"] as [string, string],
-      [join(process.env.WINDIR, "Fonts", "cour.ttf"), "Courier New"] as [string, string],
-    ] : []),
-    ["C:/Windows/Fonts/consola.ttf", "Consolas"],
-  ]
-  for (const [path, family] of candidates) {
-    try { return { fontBuffers: [await Bun.file(path).bytes()], monospaceFamily: family } } catch { /* optional in a confined binary */ }
-  }
-  return { fontBuffers: [], monospaceFamily: "Liberation Mono" }
-}
+let renderer: Promise<void> | undefined
 
 // Only rasterize the internally generated, dimension-bounded contact sheet.
 export async function renderSheet(channels: Float32Array[], sampleRate: number, sections: FingerprintSection[]) {
@@ -239,23 +276,24 @@ export async function renderSheet(channels: Float32Array[], sampleRate: number, 
       energy = count = peak = 0
     }
   }
+  const spectrogram = logSpectrum(channels, sampleRate)
   const svg = contactSheet({
     title: `${(frames / sampleRate).toFixed(3)} s  /  ${sampleRate} Hz  /  ${right ? "stereo" : "mono"}`,
     range: { from: 0, to: frames }, waveform: { min, max },
     scope: right ? scope : undefined,
-    spectrogram: { columns: spectrumColumns(channels) },
+    spectrogram,
     sections: sections.map((s, i) => ({
       label: s.fromBar ? `B${s.fromBar}` : `S${i + 1}`, start: s.fromMs * sampleRate / 1000,
       end: s.toMs * sampleRate / 1000, energy: s.energyShare,
     })),
   })
-  const { fontBuffers, monospaceFamily } = await (renderer ??= loadRenderer())
-  const resvg = new Resvg(svg, { background: "white", font: { fontBuffers, monospaceFamily },
+  await (renderer ??= initWasm(Bun.file(wasm).arrayBuffer()))
+  const resvg = new Resvg(svg, { background: "white",
     fitTo: { mode: "zoom", value: 2 } })
   try {
     const image = resvg.render()
     try {
-      return { svg, png: image.asPng(), waveform: { frames, sampleRate, unit: "linear amplitude",
+      return { svg, png: image.asPng(), spectrogram: spectrogram.axis, waveform: { frames, sampleRate, unit: "linear amplitude",
         binMs: frames * 1000 / sampleRate / peaks.length, peaks, rms } }
     } finally { image.free() }
   } finally { resvg.free() }

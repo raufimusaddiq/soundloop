@@ -13,7 +13,9 @@ and asset IDs — no shell, no plugin loading.
 
 ## Facts first
 
-- Start with `workflow` and use `status {session}` when resuming a project.
+- Start with `guide` for production decisions and `workflow` for the evidence
+  loop. Use `status {session}` when resuming a project. `guide metrics`
+  explains quantities, signs and missing measurements.
   `lab` lists modeling primitives and performance controls. Test a custom
   source, stock chain or scanned CLAP device with `probe` before committing.
   Compare written parts in `layers`, then use `contribution` to audition a
@@ -49,6 +51,10 @@ and asset IDs — no shell, no plugin loading.
 ## Working loop
 
 1. Inspect before editing: head revision, inventory, previous renders.
+   State the intended foreground, contrasts, space and constraints in the
+   brief. Test featured sounds across register and velocity with `probe`
+   before arranging. Listen for or measure differences between attack,
+   sustain and release. Choose a change to test rather than a target score.
 2. One decision per change set: stage all edits against the same base,
    commit once. Stale or failed edits leave the project untouched.
 3. **Score first.** Before the first bounce, run `preflight` with a read-only
@@ -58,11 +64,16 @@ and asset IDs — no shell, no plugin loading.
 4. After each authorized preview, inspect `sheet` (included in `review`).
    Open the PNG or use the numeric peak/RMS bins. Look for level plateaus,
    gaps, missing attacks and unexpected tails; check the spectrogram against
-   the intended register changes. Don't claim visual review from an ID.
+   the intended register changes. Text-only MCP clients can request
+   `textOnly:true` and inspect `sheet.spectrogram.timeline`. Don't claim
+   visual or auditory review from IDs or measurements.
 5. Test the intended entrance on a short preview: `impact`, `transients`,
    `masking`, `translation`, then `audition` where audio input is supported.
    A loudness pass does not demonstrate musical impact.
-6. Current CLI and MCP operations wait for completion. Verify the artifact ID
+6. Read `review.findings`. Follow `nextTools` to isolate the cause, then
+   change one thing and compare the same window. Keep intentional deviations
+   and explain why. `review.source` can evaluate the brief against the
+   measurements without blocking technical delivery. Verify the artifact ID
    before using a result. Never promote a partial render.
 7. Missing capability: report the gap (IDs and versions) instead of silently
    substituting.

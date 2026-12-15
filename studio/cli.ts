@@ -6,6 +6,7 @@ import { monitor } from "./live.ts"
 import { AudioPreview, ImagePreview, serve } from "./mcp.ts"
 import { stages } from "./workflow.ts"
 import { MUSIC_HELP } from "./music.ts"
+import { guide } from "./guide.ts"
 import { importProject } from "./session.ts"
 import { decodeWav } from "./wav.ts"
 import { diff, inspect, verify } from "./perception.ts"
@@ -15,6 +16,7 @@ function usage(message: string): Error {
 }
 
 const local = [
+  "guide [topic]",
   "new <score.js|->", "unpack <bundle.json>", "import <session> <audio-file>",
   "monitor <session> <fromBar> <untilBar>", "scan-plugins <dir...>",
   "artifact-path <session> <artifact-id> [--raw]", "mcp",
@@ -25,6 +27,7 @@ const local = [
 ]
 const help = `soundloop <command> [JSON | @file.json | - | --file file.json | --stdin]
 Use soundloop help <command> for a schema; describe lists all schemas.
+Start with guide for production decisions. Use guide synthesis, guide layering or guide evaluation.
 Instrument design: lab → dsl → probe. Check layering with layers and A/B the mix with contribution.
 Production: new → ${stages.map(s => s.tool).join(" → ")}. Run status to resume.
 new always starts a separate session. Use script or edit to revise an existing one.
@@ -106,7 +109,8 @@ async function main() {
     console.log(`soundloop ${usageLine}`)
     return
   }
-  if (command === "describe") return { workflow: stages, tools, music: MUSIC_HELP, local }
+  if (command === "guide" && arg && /^[a-z]+$/i.test(arg)) return guide(arg)
+  if (command === "describe") return { guide: guide(), workflow: stages, tools, music: MUSIC_HELP, local }
   // File analysis is local-only and deliberately doesn't open a project.
   if (command === "inspect-file" || command === "verify-file" || command === "compare-files") {
     if (!arg || (command !== "inspect-file" && !path))

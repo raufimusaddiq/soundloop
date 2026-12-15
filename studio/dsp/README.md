@@ -67,6 +67,44 @@ helper functions.
 the same bounded Wasm patch as your own helpers. They don't load samples
 or choose a tuning, ensemble size, envelope or arrangement for you.
 
+### Coupled modes and material contact
+
+`coupledBody(d.pair,drive,sourceHz,sourceDecayS,bodyHz,bodyDecayS,couplingHz,material)`
+advances two damped modes. It returns the body displacement; immediately
+afterwards `readDelay(d.pair,3)` gives the source displacement. Allocate
+five slots per pair. Call once per sample, driving with zero during free decay.
+
+```js
+const delays = { pair: 5 }
+function process(l,r,p,s,d,ctx) {
+  const body = coupledBody(d.pair,l,440,0.4,443,0.8,6,0.04)
+  const source = readDelay(d.pair,3)
+  return [source,body]
+}
+```
+
+`probe` this effect with its default impulse. The left channel is the source
+and the right is the body for inspection. With coupling zero the right
+channel is silent. Each sample rotates and attenuates both modes, drives the
+source, then exchanges energy through a lossless rotation of both quadratures.
+For equal frequencies, equal decay and zero material shift, the first full
+transfer takes about `1/(4*abs(couplingHz))` seconds. Decay times are T60.
+`material` in −1..1 softens or hardens each mode by multiplying its frequency
+by `1 + material*E/(1+E)` for normalized squared state magnitude `E`.
+Drive level matters. This is a reduced modal model, not measured material data.
+
+- `contactForce(compression,speed,stiffness,loss)` uses a unilateral Hertz
+  power law with velocity-dependent damping. Positive speed closes the gap.
+  Integrate the force with opposite signs on the two interacting masses.
+- `frictionMemory(previous,slipSpeed,travel,sr)` evolves a signed friction
+  state with finite reversal travel. Store the output in `s` and scale by
+  load. Use consistent slip distance and speed units.
+- `bridgeVelocity(inA,inB,impedanceA,impedanceB)` joins two velocity-wave
+  paths. Use positive impedances; subtract each incoming wave from the shared
+  junction velocity to obtain its outgoing wave. Delay both feedback paths.
+
+### Excitation, propagation and space
+
 - `bowForce(relativeSpeed, pressure, grip)` gives signed friction that rises
   then falls with slip speed. `reedFlow(delta, opening, stiffness)` and
   `lipFlow(delta, aperture)` use a signed square-root pressure relation.
@@ -85,6 +123,12 @@ or choose a tuning, ensemble size, envelope or arrangement for you.
   delay. Sum scaled modes to model a resonating body. Keep headroom when
   driving modes continuously. Call each mode and guide once per sample,
   including during release; pass zero to let an impulse ring.
+- `stiffPartial(hz,partial,stiffness)` computes the frequency of an
+  inharmonic string mode while anchoring the first partial. Use positive
+  indices and omit modes at or above Nyquist. `disperse(input,previousInput,
+  previousOutput,coefficient)` is an allpass with coefficient clamped to
+  ±0.999. Store both histories in `s`. It changes phase delay, so check
+  tuning when feeding it back into a guide.
 - `reflect(d.line, meters, coefficient)` reads a path at 343 m/s, attenuated
   by `coefficient/max(1,meters)`. Delay clamps to `[1,size-1]` samples.
   Sum paths with equal-power `panL(position)` and `panR(position)` at
@@ -136,8 +180,10 @@ or functions.
   - `saw(phase, dt)`, `square(phase, dt)` — PolyBLEP band-limited, phase in cycles, `dt = freq/sr`
   - `tri(phase, dt)` — triangle with uniform signature (`dt` accepted, shape is derivative-
     discontinuous so not PolyBLEP-corrected)
-  - `noise()` — deterministic LCG white noise in [-1, 1); per-voice seed in instrument mode,
-    shared seed in effect mode
+  - `whiteNoise()` — centered deterministic LCG noise in [-1, 1); per-voice
+    seed in instrument mode, shared seed in effect mode. Legacy `noise()`
+    stays in [-1, 0) for reproducible saved scores. Use `whiteNoise()` for
+    new designs; remove any manual centering when migrating an existing patch.
   - `pinkNoise()` — Kellet-refined pink noise (six one-pole bands + delayed term) from the
     shared noise LCG; per-voice state in instrument mode, shared in effect mode
   - `adsr(v, a, d, s, r)` — voice mode only; seconds; uses the voice gate/age; also tells the
@@ -160,7 +206,7 @@ or functions.
   `ctx.sr/bpm/sidechainL/sidechainR` in effect mode. No other property access.
 - **Helpers**: top-level `function name(a, b, ...) { ... return expr }` with numeric parameters
   and return value, compiled as Wasm functions. Helpers cannot touch `p/s/v/d/ctx` or the
-  stateful built-ins (`noise`, `adsr`, delay I/O); pass values in as arguments. Helpers may
+  stateful built-ins (`whiteNoise`, `noise`, `adsr`, delay I/O); pass values in as arguments. Helpers may
   call other helpers, but recursion (direct or mutual cycles) is rejected at compile time
   with line:col + hint.
 - **Voice semantics**: `freq` Hz from MIDI note, `gate` 1 while `age < duration`, `vel` 0..1

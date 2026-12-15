@@ -1,6 +1,7 @@
 // Bar-aligned production checks. Score positions are facts; levels are
 // measurements. Coincident notes and spectral overlap do not prove audibility.
 import { magnitudes } from "./perception.ts"
+import { EarBank, Masker, MaskingEvidence } from "./hearing.ts"
 import { barAtTick, barStartTick, bpmAtTick, expandScore, PPQ, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
 import type { Score } from "./types.ts"
 
@@ -279,6 +280,9 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
   const devices = new Map(score.devices?.map(d => [d.id, d]))
   const chains = new Map(score.chains?.map(c => [c.owner, c.order]))
   const frozen: string[] = []
+  const boundaries: [number, number][] = []
+  const registers = new Map<number, number>()
+  let lastTick = start
   const parts = expandScore(score).flatMap(({ id, notes }, i) => {
     const track = score.tracks[i]
     if (track.mute || (solo && !track.solo) || (tracks && !tracks.includes(id))) return []
@@ -288,6 +292,11 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     const attacks: { at: number; pitch: number }[] = []
     let low = 127, high = 0, minVelocity = 127, maxVelocity = 0
     for (const n of events) {
+      const on = Math.max(start, n.at), off = Math.min(end, n.at + n.duration)
+      boundaries.push([on, 1], [off, -1])
+      lastTick = Math.max(lastTick, off)
+      const octave = Math.floor(n.pitch / 12)
+      registers.set(octave, (registers.get(octave) ?? 0) + off - on)
       low = Math.min(low, n.pitch); high = Math.max(high, n.pitch)
       minVelocity = Math.min(minVelocity, n.velocity); maxVelocity = Math.max(maxVelocity, n.velocity)
       if (n.at < start) continue
@@ -329,25 +338,44 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
       sharedSemitones: Math.max(0, Math.min(a.row.high, b.row.high) - Math.max(a.row.low, b.row.low) + 1) })
   }
   pairs.sort((a, b) => Number(b.commonSource) - Number(a.commonSource) || b.sharedAttackFraction - a.sharedAttackFraction)
+  // Off before on: adjacent notes at a boundary never count as a chord.
+  boundaries.sort(([a, x], [b, y]) => a - b || x - y)
+  let voices = 0, peakNotes = 0, peakAtTick: number | null = null, prior = start, occupied = 0, simultaneous = 0
+  for (const [tick, change] of boundaries) {
+    if (voices > 0) occupied += tick - prior
+    if (voices > 1) simultaneous += tick - prior
+    voices += change
+    if (voices > peakNotes) { peakNotes = voices; peakAtTick = tick }
+    prior = tick
+  }
+  const span = (Number.isFinite(end) ? end : lastTick) - start
+  const density = { peakNotes, peakAtTick, occupiedTicks: occupied, simultaneousTicks: simultaneous,
+    meanNotes: span > 0 ? round([...registers.values()].reduce((a, b) => a + b, 0) / span) : null,
+    registers: [...registers].sort(([a], [b]) => a - b).map(([octave, noteTicks]) =>
+      ({ lowMidi: octave * 12, highMidi: Math.min(127, octave * 12 + 11), noteTicks })) }
   return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen, sectionRole: section?.role ?? null,
+    density,
     parts: selected.map(p => p.row), pairs: pairs.slice(0, 128), truncated: parts.length > 128 || pairs.length > 128,
-    method: "Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
+    method: "Density counts written gates, excluding release and frozen audio, to untilBar or last note. Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
 }
 
 // Compare time-coincident energy, rather than comparing whole-song spectra.
 // The overlap coefficient sums the smaller normalized power at each FFT bin.
 export function masking(taps: Map<string, [Float32Array, Float32Array]>, ids: string[], sr: number) {
   const win = 2048, hop = win / 2
+  const ear = new EarBank(sr, win)
+  const maskers = ids.map(() => new Masker(ear, hop * 1000 / sr))
   const edges = [...[0, 120, 500, 2500, 6000].filter(hz => hz < sr / 2), sr / 2]
   const inputs = ids.map(id => taps.get(id)!)
   const count = inputs[0][0].length
   const pairs = ids.flatMap((a, i) => ids.slice(i + 1).map((b, k) => ({
     a, b, i, j: i + 1 + k, together: 0, overlap: 0,
+    aByB: new MaskingEvidence(), bByA: new MaskingEvidence(),
     bands: edges.slice(1).map(() => ({ powerA: 0, powerB: 0, shared: 0 })),
   })))
   const band = Uint8Array.from({ length: win / 2 + 1 }, (_, bin) =>
     edges.slice(1, -1).filter(hz => bin * sr / win >= hz).length)
-  for (let start = 0; start < count; start += hop) {
+  for (let start = -hop; start < count; start += hop) {
     const spectra = inputs.map(ch => {
       const power = magnitudes(ch, start, win)
       let total = 0
@@ -358,7 +386,14 @@ export function masking(taps: Map<string, [Float32Array, Float32Array]>, ids: st
       // Ignore tails below -60 dBFS (stereo, one-sided Hann-window power).
       return total > 1e-6 * win * win * 0.375 ? { power, total } : null
     })
+    const auditory = spectra.map((s, i) => maskers[i].advance(s?.power ?? null))
+    const centerMs = (start + hop) * 1000 / sr
     for (const pair of pairs) {
+      if (start + hop < count) {
+        pair.aByB.add(auditory[pair.i].target, auditory[pair.j], ear, centerMs)
+        pair.bByA.add(auditory[pair.j].target, auditory[pair.i], ear, centerMs)
+      }
+      if (start < 0) continue
       const x = spectra[pair.i], y = spectra[pair.j]
       if (!x || !y) continue
       const weight = Math.min(hop, count - start)
@@ -374,15 +409,19 @@ export function masking(taps: Map<string, [Float32Array, Float32Array]>, ids: st
       pair.overlap += overlap * weight
     }
   }
-  const results = pairs.map(({ a, b, together, overlap, bands }) => {
+  const results = pairs.map(({ a, b, together, overlap, bands, aByB, bByA }) => {
     const similarity = together ? round(overlap / together) : null
     const index = bands.reduce((best, s, i) => s.shared > bands[best].shared ? i : best, 0)
     const strongest = bands[index]
     const sharedBandHz = strongest.shared > 0 ? [edges[index], edges[index + 1]] : null
     const bMinusADb = sharedBandHz ? db(strongest.powerB / strongest.powerA) : null
+    const aMaskedByB = aByB.report(), bMaskedByA = bByA.report()
+    const risk = Math.max(aMaskedByB.atRiskShare ?? 0, bMaskedByA.atRiskShare ?? 0)
     return { a, b, simultaneousMs: round(together * 1000 / sr), similarity, sharedBandHz, bMinusADb,
-      flag: similarity !== null && similarity >= 0.35 ? "Check separation by ear" : null }
+      aMaskedByB, bMaskedByA,
+      flag: risk >= 0.25 ? "Check the more exposed part with contribution" :
+        similarity !== null && similarity >= 0.35 ? "Check separation by ear" : null }
   })
   return { kind: "estimate", pairs: results.sort((x, y) => (y.similarity ?? -1) - (x.similarity ?? -1)),
-    method: "Post-fader track taps. Mean normalized spectral overlap (0–1) in shared active windows; B minus A in strongest shared band. Not proof of masking." }
+    method: "Post-fader taps. Similarity is normalized spectral overlap. Directional risk is target power below a relative threshold in ERB bands: -6 dB at the masker, -10 dB/ERB upward, -20 downward. Forward trace falls 12 dB per 50 ms; time is relative to the selection. No prior history outside selection, spatial unmasking or SPL calibration. Not proof of inaudibility." }
 }

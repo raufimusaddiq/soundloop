@@ -32,8 +32,10 @@ const production = host<Rig, Act, Reply, null>({
       app.audio = (await sl.call("bounce", { session }) as { id: string }).id
     } else if (a.op === "review") {
       const rpc = await dispatch(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-        params: { name: "review", arguments: { session, audio: app.audio } } }), tools, sl.call.bind(sl)) as {
+        params: { name: "review", arguments: { session, audio: app.audio,
+          source: "return {pass:false, bins:review.sheet.spectrogram.timeline.length}" } } }), tools, sl.call.bind(sl)) as {
           result: { content: { type: string; data: string }[]; structuredContent: {
+            assessment: { pass: boolean; bins: number }
             sheet: { waveform: { peaks: number[] }; png: { id: string } }
           } }
         }
@@ -41,6 +43,8 @@ const production = host<Rig, Act, Reply, null>({
       assert(!!image, "review-sends-image")
       const bytes = Buffer.from(image!.data, "base64")
       const { sheet } = rpc.result.structuredContent
+      const { assessment } = rpc.result.structuredContent
+      assert(assessment.pass === false && assessment.bins > 0, "text-evidence-reaches-advisory-rubric")
       assert(bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a", "inline-png")
       assert(new Bun.CryptoHasher("sha256").update(bytes).digest("hex") === sheet.png.id, "same-image-as-cli")
       assert(sheet.waveform.peaks.some(x => x > 0.05) && sheet.waveform.peaks.length <= 64, "right-channel-envelope")
