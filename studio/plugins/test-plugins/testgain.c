@@ -10,9 +10,12 @@
 #define PLUGIN_ID "soundloop.testgain"
 #define DELAY 64
 #define PARAM_GAIN 1u
+#define PARAM_PAD 2u
+#define MAX_PAD 1048576u
 
 typedef struct Gain {
   double gain_db;
+  uint32_t pad;
   float bufL[DELAY];
   float bufR[DELAY];
   uint32_t pos;
@@ -38,6 +41,7 @@ static void apply_event(Gain *g, const clap_event_header_t *h) {
   if (h->type == CLAP_EVENT_PARAM_VALUE) {
     const clap_event_param_value_t *e = (const clap_event_param_value_t *)h;
     if (e->param_id == PARAM_GAIN) g->gain_db = clampd(e->value, -60, 24);
+    else if (e->param_id == PARAM_PAD) g->pad = (uint32_t)clampd(e->value, 0, (double)MAX_PAD);
   }
 }
 
@@ -108,6 +112,7 @@ static const clap_plugin_t *CLAP_ABI factory_create(const clap_plugin_factory_t 
   Gain *g = calloc(1, sizeof(Gain));
   if (!g) return NULL;
   g->gain_db = 0;
+  g->pad = 0;
   const clap_plugin_t *p = malloc(sizeof(clap_plugin_t));
   if (!p) { free(g); return NULL; }
   *(clap_plugin_t *)p = plugin_vtable;
@@ -115,23 +120,31 @@ static const clap_plugin_t *CLAP_ABI factory_create(const clap_plugin_factory_t 
   return p;
 }
 
-static uint32_t CLAP_ABI params_count(const clap_plugin_t *plugin) { (void)plugin; return 1; }
+static uint32_t CLAP_ABI params_count(const clap_plugin_t *plugin) { (void)plugin; return 2; }
 static bool CLAP_ABI params_info(const clap_plugin_t *plugin, uint32_t idx, clap_param_info_t *info) {
   (void)plugin;
-  if (idx != 0) return false;
+  if (idx > 1) return false;
   memset(info, 0, sizeof(*info));
-  info->id = PARAM_GAIN;
-  info->flags = CLAP_PARAM_IS_AUTOMATABLE;
-  strcpy(info->name, "Gain");
-  strcpy(info->module, "Output");
-  info->min_value = -60; info->max_value = 24; info->default_value = 0;
+  if (idx == 0) {
+    info->id = PARAM_GAIN;
+    info->flags = CLAP_PARAM_IS_AUTOMATABLE;
+    strcpy(info->name, "Gain");
+    strcpy(info->module, "Output");
+    info->min_value = -60; info->max_value = 24; info->default_value = 0;
+  } else {
+    info->id = PARAM_PAD;
+    info->flags = CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_STEPPED;
+    strcpy(info->name, "State Padding");
+    strcpy(info->module, "State");
+    info->min_value = 0; info->max_value = (double)MAX_PAD; info->default_value = 0;
+  }
   return true;
 }
 static bool CLAP_ABI params_get(const clap_plugin_t *plugin, clap_id id, double *out) {
   Gain *g = plugin->plugin_data;
-  if (id != PARAM_GAIN) return false;
-  *out = g->gain_db;
-  return true;
+  if (id == PARAM_GAIN) { *out = g->gain_db; return true; }
+  if (id == PARAM_PAD) { *out = (double)g->pad; return true; }
+  return false;
 }
 static bool CLAP_ABI params_text(const clap_plugin_t *plugin, clap_id id, double v, char *buf, uint32_t cap) {
   (void)plugin; (void)id;
@@ -159,15 +172,35 @@ static void CLAP_ABI params_flush(const clap_plugin_t *plugin, const clap_input_
 
 static bool state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream) {
   Gain *g = plugin->plugin_data;
-  struct { uint32_t magic; uint32_t version; double gain_db; } blob = { 0x534c474e, 1, g->gain_db };
-  return stream->write(stream, &blob, sizeof(blob)) == (int64_t)sizeof(blob);
+  struct { uint32_t magic; uint32_t version; double gain_db; uint32_t pad_len; } blob = {
+    0x534c474e, 1, g->gain_db, g->pad
+  };
+  if (stream->write(stream, &blob, sizeof(blob)) != (int64_t)sizeof(blob)) return false;
+  uint32_t left = g->pad;
+  uint8_t chunk[4096];
+  uint32_t pos = 0;
+  while (left > 0) {
+    uint32_t n = left > sizeof(chunk) ? (uint32_t)sizeof(chunk) : left;
+    for (uint32_t i = 0; i < n; i++) chunk[i] = (uint8_t)((pos + i) & 0xFF);
+    if (stream->write(stream, chunk, n) != (int64_t)n) return false;
+    left -= n; pos += n;
+  }
+  return true;
 }
 static bool state_load(const clap_plugin_t *plugin, const clap_istream_t *stream) {
   Gain *g = plugin->plugin_data;
-  struct { uint32_t magic; uint32_t version; double gain_db; } blob;
+  struct { uint32_t magic; uint32_t version; double gain_db; uint32_t pad_len; } blob;
   if (stream->read(stream, &blob, sizeof(blob)) != (int64_t)sizeof(blob)) return false;
-  if (blob.magic != 0x534c474e || blob.version != 1) return false;
+  if (blob.magic != 0x534c474e || blob.version != 1 || blob.pad_len > MAX_PAD) return false;
+  uint8_t chunk[4096];
+  uint32_t left = blob.pad_len;
+  while (left > 0) {
+    uint32_t n = left > sizeof(chunk) ? (uint32_t)sizeof(chunk) : left;
+    if (stream->read(stream, chunk, n) != (int64_t)n) return false;
+    left -= n;
+  }
   g->gain_db = clampd(blob.gain_db, -60, 24);
+  g->pad = blob.pad_len;
   return true;
 }
 

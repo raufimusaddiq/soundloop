@@ -4,8 +4,14 @@
 
 export const CTRL_WORDS = 16
 export const CTRL_BYTES = CTRL_WORDS * 4
-export const REQ_MAX = 64 * 1024
-export const RESP_MAX = 1024 * 1024
+// One bounded state transport end to end: native MAX_STATE = 4 MiB raw,
+// base64 carries it in a JSON control line; request/response/line buffers share
+// that bound (same formula as host/clap-host.c MAX_LINE).
+export const STATE_MAX_BYTES = 4 * 1024 * 1024
+export const STATE_B64_MAX = 4 * Math.ceil(STATE_MAX_BYTES / 3)
+export const TRANSPORT_MAX = STATE_B64_MAX + 64 * 1024
+export const REQ_MAX = TRANSPORT_MAX
+export const RESP_MAX = TRANSPORT_MAX
 export const ERR_MAX = 4096
 export const MAX_BLOCK_FRAMES = 4096
 

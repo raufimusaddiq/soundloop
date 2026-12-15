@@ -1,11 +1,14 @@
 // studio/plugins/presets.ts — content-addressed user preset library on disk.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { createHash, randomUUID } from "node:crypto"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { canonical, type EditInput, type Project } from "../project.ts"
 import type { Device } from "../types.ts"
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-const sha256 = (text: string): string => new Bun.CryptoHasher("sha256").update(text).digest("hex")
+const SHA256_RE = /^[0-9a-f]{64}$/
+const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex")
+const sha256Bytes = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
 
 export interface PresetDevice {
   type: string
@@ -14,6 +17,7 @@ export interface PresetDevice {
   plugin?: string
   version?: string
   state?: string
+  stateBlob?: string   // base64 native plugin state bytes, verified against state
 }
 
 export interface PresetRecord {
@@ -33,7 +37,12 @@ function fileFor(dir: string, name: string): string {
   return join(dir, `${name}.json`)
 }
 
-function extractDevice(d: Device): PresetDevice {
+/** The project cache stores its content-addressed objects under <project>/objects. */
+function projectObjectsDir(project: Project): string {
+  return join((project as unknown as { dir: string }).dir, "objects")
+}
+
+function extractDevice(project: Project, d: Device): PresetDevice {
   const out: PresetDevice = { type: d.type, params: structuredClone(d.params ?? {}) }
   if (d.type === "dsl") {
     if (typeof d.source !== "string") throw new Error(`device ${d.id}: dsl source missing`)
@@ -42,7 +51,21 @@ function extractDevice(d: Device): PresetDevice {
   if (d.type === "plugin") {
     out.plugin = d.plugin
     if (d.version !== undefined) out.version = d.version
-    if (d.state !== undefined) out.state = d.state
+    if (d.state !== undefined) {
+      if (typeof d.state !== "string" || !SHA256_RE.test(d.state))
+        throw new Error(`device ${d.id}: invalid plugin state digest ${JSON.stringify(d.state)}`)
+      const file = join(projectObjectsDir(project), d.state)
+      let raw: Buffer
+      try { raw = readFileSync(file) } catch {
+        throw new Error(`device ${d.id}: plugin state object ${d.state} is missing`)
+      }
+      if (raw.length === 0) throw new Error(`device ${d.id}: plugin state object ${d.state} is empty`)
+      if (sha256Bytes(raw) !== d.state)
+        throw new Error(`device ${d.id}: plugin state object ${d.state} is corrupted`)
+      out.state = d.state
+      // Carry the actual bytes so the preset can be applied in a fresh project.
+      out.stateBlob = raw.toString("base64")
+    }
   }
   return out
 }
@@ -52,7 +75,7 @@ export function savePreset(project: Project, dir: string, deviceId: string, name
   const score = project.read()
   const device = (score.devices ?? []).find((d) => d.id === deviceId)
   if (!device) throw new Error(`no device ${deviceId}`)
-  const payload = extractDevice(device)
+  const payload = extractDevice(project, device)
   const digest = sha256(canonical(payload))
   const record: PresetRecord = { format: 1, name, digest, device: payload }
   mkdirSync(dir, { recursive: true })
@@ -61,9 +84,9 @@ export function savePreset(project: Project, dir: string, deviceId: string, name
   try {
     writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n")
     renameSync(tmp, file)
-  } catch (e) {
-    try { if (existsSync(tmp)) writeFileSync(tmp, "") } catch {}
-    throw e
+  } finally {
+    // Always remove a leftover temp: never leave an empty/partial temp file.
+    rmSync(tmp, { force: true })
   }
   return record
 }
@@ -93,6 +116,40 @@ export function loadPreset(dir: string, name: string): PresetRecord {
   return rec
 }
 
+function writeStateObjectSync(objectsDir: string, hash: string, raw: Buffer): void {
+  mkdirSync(objectsDir, { recursive: true })
+  const target = join(objectsDir, hash)
+  if (existsSync(target)) {
+    const existing = readFileSync(target)
+    if (sha256Bytes(existing) === hash) return
+    throw new Error(`state object ${hash} exists but is corrupted`)
+  }
+  const tmp = join(objectsDir, `.state-${process.pid}-${randomUUID()}.tmp`)
+  try {
+    writeFileSync(tmp, raw)
+    renameSync(tmp, target)
+  } finally {
+    rmSync(tmp, { force: true })
+  }
+}
+
+function verifyAndStorePresetState(project: Project, name: string, device: PresetDevice): void {
+  if (device.state === undefined) {
+    if (device.stateBlob !== undefined) throw new Error(`preset ${JSON.stringify(name)}: state bytes without a state digest`)
+    return
+  }
+  if (typeof device.state !== "string" || !SHA256_RE.test(device.state))
+    throw new Error(`preset ${JSON.stringify(name)}: invalid state digest`)
+  if (typeof device.stateBlob !== "string" || device.stateBlob.length === 0)
+    throw new Error(`preset ${JSON.stringify(name)}: missing plugin state bytes for ${device.state}`)
+  const raw = Buffer.from(device.stateBlob, "base64")
+  if (raw.length === 0) throw new Error(`preset ${JSON.stringify(name)}: empty plugin state bytes`)
+  const actual = sha256Bytes(raw)
+  if (actual !== device.state)
+    throw new Error(`preset ${JSON.stringify(name)}: state hash mismatch (expected ${device.state}, got ${actual})`)
+  writeStateObjectSync(projectObjectsDir(project), device.state, raw)
+}
+
 export function applyPreset(
   project: Project,
   dir: string,
@@ -102,6 +159,7 @@ export function applyPreset(
   const score = project.read(input.base)
   const existing = (score.devices ?? []).find((d) => d.id === input.device)
   if (!existing) throw new Error(`no device ${input.device}`)
+  verifyAndStorePresetState(project, rec.name, rec.device)
   const merged: Device = {
     id: existing.id,
     type: rec.device.type,
