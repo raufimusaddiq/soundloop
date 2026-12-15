@@ -31,6 +31,8 @@ export interface FrozenTrack {
   bakedAutomation?: AutomationLane[]
   incomingSends?: Send[]
   assetsExisted?: boolean
+  devicesExisted?: boolean
+  chainsExisted?: boolean
 }
 export interface Device {
   id: string

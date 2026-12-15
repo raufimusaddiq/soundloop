@@ -22,7 +22,7 @@ import { inventoryForHome, loadInventorySafe, readStateObjectSync, requirePlugin
 import { listPlugins, scanPlugins as scanHostPlugins, type Inventory, type PluginInventoryEntry } from "./plugins/scan.ts"
 import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
-import { canonical, type EditInput, type Project } from "./project.ts"
+import { canonical, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportProject } from "./session.ts"
 import { PPQ } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
@@ -648,6 +648,9 @@ async function audio(p: Project, id: string) {
   return decodeWav(bytes)
 }
 
+let freezeIoHook: ((tmp: string, dest: string) => void) | undefined
+export function setFreezeIoHookForTests(hook: typeof freezeIoHook): void { freezeIoHook = hook }
+
 export class Soundloop {
   readonly sessions: Sessions
   readonly packages: Packages
@@ -767,9 +770,11 @@ export class Soundloop {
     // direct outputs with no insert effects stay routed and are excluded from
     // the capture, so they are added once after thaw/freeze; incoming sends are
     // baked and removed while frozen.
+    const otherSolo = score.tracks.some((t) => t.id !== trackId && t.solo)
     const renderScore: Score = {
       ...score,
-      tracks: score.tracks.map((t) => t.id === trackId ? { ...t, gainDb: 0, pan: 0 }
+      tracks: score.tracks.map((t) => t.id === trackId
+        ? { ...t, gainDb: 0, pan: 0, mute: false, solo: !!(t.solo || otherSolo) }
         : redirectedTrack.has(t.id) ? { ...t, output: "premaster" } : t),
       buses: score.buses?.map((b) => redirectedBus.has(b.id) ? { ...b, output: "premaster" } : b),
       returns: score.returns?.map((r) => redirectedReturn.has(r.id) ? { ...r, output: "premaster" } : r),
@@ -783,13 +788,16 @@ export class Soundloop {
     const assetsDir = join(p.dir, "assets")
     mkdirSync(assetsDir, { recursive: true })
     const assetFile = join(assetsDir, assetHash)
+    let wroteAsset = false
     if (existsSync(assetFile)) {
       if (!readFileSync(assetFile).equals(Buffer.from(wav))) throw Error(`asset ${assetHash} exists with different bytes`)
     } else {
       const tmp = `${assetFile}.${crypto.randomUUID()}.tmp`
       try {
         writeFileSync(tmp, wav, { flag: "wx" })
+        freezeIoHook?.(tmp, assetFile)
         renameSync(tmp, assetFile)
+        wroteAsset = true
       } finally {
         try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
       }
@@ -828,6 +836,8 @@ export class Soundloop {
       ...(bakedAutomation.length ? { bakedAutomation } : {}),
       ...(incomingSends.length ? { incomingSends } : {}),
       assetsExisted: score.assets !== undefined,
+      devicesExisted: score.devices !== undefined,
+      chainsExisted: score.chains !== undefined,
     }
     const newTrack = {
       ...track,
@@ -838,17 +848,23 @@ export class Soundloop {
       ...bakedAutomation.map((l) => ({ kind: "automation" as const, id: l.id })),
       ...incomingSends.map((s) => ({ kind: "send" as const, id: s.id })),
     ]
-    const revision = p.edit({
-      base, requestId,
-      replace: [
-        { kind: "asset", id: assetHash, hash: assetHash, meta: { source: "freeze", role: "frozen", tags: ["frozen"] } },
-        { kind: "pattern", id: patternId, length: ticks, notes: [{ id: "frozen-note", at: 0, duration: ticks, pitch: 60, velocity: 127 }] },
-        { kind: "device", id: samplerId, type: "stock.sampler", asset: assetHash, params: { rootPitch: 60, attackMs: 0, releaseMs: 0, loop: false, gainDb: 0, velocityCurve: 1 } },
-        { kind: "chain", ...chain },
-        { kind: "track", ...newTrack },
-      ],
-      ...(remove.length ? { remove } : {}),
-    })
+    let revision: string
+    try {
+      revision = p.edit({
+        base, requestId,
+        replace: [
+          { kind: "asset", id: assetHash, hash: assetHash, meta: { source: "freeze", role: "frozen", tags: ["frozen"] } },
+          { kind: "pattern", id: patternId, length: ticks, notes: [{ id: "frozen-note", at: 0, duration: ticks, pitch: 60, velocity: 127 }] },
+          { kind: "device", id: samplerId, type: "stock.sampler", asset: assetHash, params: { rootPitch: 60, attackMs: 0, releaseMs: 0, loop: false, gainDb: 0, velocityCurve: 1 } },
+          { kind: "chain", ...chain },
+          { kind: "track", ...newTrack },
+        ],
+        ...(remove.length ? { remove } : {}),
+      })
+    } catch (error) {
+      if (wroteAsset) try { unlinkSync(assetFile) } catch {}
+      throw error
+    }
     return { revision, track: trackId, asset: assetHash, sampler: samplerId, pattern: patternId }
   }
 
@@ -882,7 +898,14 @@ export class Soundloop {
       ...(!assetStillReferenced ? [{ kind: "asset", id: frozen.asset }] : []),
       ...(!frozen.chain && frozen.createdChain ? [{ kind: "chain", id: frozen.createdChain }] : []),
     ]
-    const revision = p.edit({ base, requestId, replace: replace as never[], remove: remove as never[] })
+    const unset: UnsetKey[] = []
+    if (frozen.assetsExisted === false) unset.push("assets")
+    if (frozen.devicesExisted === false) unset.push("devices")
+    if (frozen.chainsExisted === false) unset.push("chains")
+    const revision = p.edit({
+      base, requestId, replace: replace as never[], remove: remove as never[],
+      ...(unset.length ? { unset } : {}),
+    })
     return { revision, track: trackId, restored: true }
   }
 

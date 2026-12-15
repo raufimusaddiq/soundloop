@@ -289,6 +289,7 @@ interface PipelineEntry {
   detOnly: boolean // renders into the detector buffer, not the audible one
   detectorEffect?: Device
   lanes: LaneState[]
+  laneOffsetFrames: number
   sidechain?: SidechainState
 }
 interface ScheduledNote {
@@ -308,6 +309,7 @@ interface NodeState {
   detSrc: boolean // exposes detL/detR as its sidechain key signal
   notes: ScheduledNote[]
   notePtr: number
+  pathFrames: number
   sample: [Float32Array, Float32Array] | undefined
   bufL: Float32Array
   bufR: Float32Array // working buffer; post-insert signal after the pipeline
@@ -419,6 +421,7 @@ function buildStates(
     // upstream sends/returns; delay them by the upstream path latency instead
     // of shifting only the emitted tap.
     const sourceDelay = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
+    const pathFrames = msToFrames(node.pathMs, sr)
     const notes: ScheduledNote[] = (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
       const { startFrame, durationFrames } = noteFrames(n, bpm, sr)
       return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
@@ -432,11 +435,16 @@ function buildStates(
     const runsSource = hasNotes && (!node.silent || feedsKey)
     const detSrc = hasNotes && node.silent && feedsKey
     const pipeline: PipelineEntry[] = []
+    const upstreamFrames = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
+    let insertLatencyMs = 0
     // Note tracks without a chain instrument get the default instrument as source.
     if (runsSource && chainInst === undefined) {
       const defaultDev = createScoreDevice({ id: node.id, type: defaultInstrument(node.id), params: {} }, sr, plugins)
       register(defaultDev)
-      pipeline.push({ dev: defaultDev, deviceId: `${node.id}:default`, isSource: true, detOnly: detSrc, lanes: [] })
+      pipeline.push({
+        dev: defaultDev, deviceId: `${node.id}:default`, isSource: true, detOnly: detSrc, lanes: [],
+        laneOffsetFrames: upstreamFrames,
+      })
     }
     const sideEdges = sideByNode.get(node.id) ?? []
     const gdIds: string[] = []
@@ -486,8 +494,10 @@ function buildStates(
         detOnly: isSrc && node.silent,
         detectorEffect,
         lanes,
+        laneOffsetFrames: msToFrames(node.pathMs - node.latencyMs + insertLatencyMs, sr),
         sidechain,
       })
+      insertLatencyMs += gd.latencyMs
     }
 
     const inEdges = graph.edges.filter((e) => e.to === node.id && e.via !== "sidechain")
@@ -516,6 +526,7 @@ function buildStates(
       detSrc,
       notes,
       notePtr: 0,
+      pathFrames,
       sample: resolveSample(node.id, gdIds, samples),
       bufL: new Float32Array(BLOCK_FRAMES),
       bufR: new Float32Array(BLOCK_FRAMES),
@@ -869,8 +880,9 @@ async function renderBatch(
               let gainDb = e.gainDb ?? 0
               const lanes = st.sendLanes.get(e)
               if (lanes) {
+                const sendFrame = chunkStart - states.get(e.from)!.pathFrames
                 for (const ls of lanes) {
-                  const v = evalLane(ls, chunkStart)
+                  const v = evalLane(ls, sendFrame)
                   if (v !== undefined) gainDb = mapLaneValue(ls, v)
                 }
               }
@@ -896,8 +908,9 @@ async function renderBatch(
               }
             }
             for (const pe of st.pipeline) {
+              const deviceFrame = chunkStart - pe.laneOffsetFrames
               for (const ls of pe.lanes) {
-                const v = evalLane(ls, chunkStart)
+                const v = evalLane(ls, deviceFrame)
                 if (v !== undefined) {
                   const mapped = mapLaneValue(ls, v)
                   if (ls.lane.parameter !== undefined) {
@@ -921,7 +934,7 @@ async function renderBatch(
                   let local = false
                   if (key.detSrc) {
                     local = true
-                    const [kfL, kfR] = sc.tap === "postFader" ? nodeFaderAt(key, chunkStart) : [1, 1]
+                    const [kfL, kfR] = sc.tap === "postFader" ? nodeFaderAt(key, chunkStart - key.pathFrames) : [1, 1]
                     for (let i = 0; i < cn; i++) {
                       st.scL[i] = key.detL[off + i]! * kfL
                       st.scR[i] = key.detR[off + i]! * kfR
@@ -951,7 +964,7 @@ async function renderBatch(
               if (!pe.detOnly) pe.dev.process(L.subarray(off, off + cn), R.subarray(off, off + cn), ctx)
             }
           }
-          const [fl, fr] = nodeFaderAt(st, chunkStart)
+          const [fl, fr] = nodeFaderAt(st, chunkStart - st.pathFrames)
           st.faderL = fl
           st.faderR = fr
           for (let i = 0; i < cn; i++) {
