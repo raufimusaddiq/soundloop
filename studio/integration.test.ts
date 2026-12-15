@@ -61,7 +61,7 @@ test("dsl device validation happens at commit with device id + line:col + hint; 
     const plan = await host.call("plan", { session: created.session }) as any
     expect(plan.tracks[0].instrument).toBe("dsl")
     const out = await host.call("bounce", { session: created.session, maxSeconds: 1 }) as any
-    const wav = decodeWav(readFileSync(out.path))
+    const wav = decodeWav(readFileSync(join(root, "sessions", created.session, out.name)))
     let peak = 0
     for (const x of wav.channels[0]!) peak = Math.max(peak, Math.abs(x))
     expect(peak).toBeGreaterThan(0.001)
@@ -215,7 +215,7 @@ return {version:1,bpm:120,
     const b = await host.call("bounce", { session, maxSeconds: 4 }) as any
     expect(a.id).toMatch(/^[0-9a-f]{64}$/)
     expect(a.id).toBe(b.id)
-    const wav = decodeWav(readFileSync(a.path))
+    const wav = decodeWav(readFileSync(join(root, "sessions", session, a.name)))
     expect(wav.sampleRate).toBe(48000)
     let peak = 0
     for (const ch of wav.channels) for (const x of ch) peak = Math.max(peak, Math.abs(x))
@@ -311,16 +311,14 @@ return {version:1,bpm:120,
       tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
       devices:[{id:"trim",type:"plugin",plugin:"clap:soundloop.testgain",params:{"1":100}}],
       chains:[{id:"cg",owner:"lead",order:["trim"]}]}`
-    const a = await host.call("create", { source: badParam }) as any
-    await expect(host.call("plan", { session: a.session })).rejects.toThrow(/out of -60\.\.24/)
+    await expect(host.call("create", { source: badParam })).rejects.toThrow(/device trim: 1 100 out of -60\.\.24/)
     const badAuto = `return {version:1,bpm:120,
       patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:960,pitch:60,velocity:100}]}],
       tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
       devices:[{id:"trim",type:"plugin",plugin:"clap:soundloop.testgain",params:{"1":-6}}],
       chains:[{id:"cg",owner:"lead",order:["trim"]}],
       automation:[{id:"l",device:"trim",parameter:"nope",unit:"native",curve:"linear",points:[{tick:0,value:0}]}]}`
-    const b = await host.call("create", { source: badAuto }) as any
-    await expect(host.call("plan", { session: b.session })).rejects.toThrow(/unknown parameter nope/)
+    await expect(host.call("create", { source: badAuto })).rejects.toThrow(/unknown parameter nope/)
     const goodAuto = `return {version:1,bpm:120,
       patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:960,pitch:60,velocity:100}]}],
       tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],

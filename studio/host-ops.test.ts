@@ -87,8 +87,8 @@ test("F10: freeze captures pre-fader post-insert; fader/pan automation and post-
     if (original.id === frozenBounce.id) {
       expect(frozenBounce.id).toBe(original.id)
     } else {
-      const a = decodeWav(readFileSync(original.path))
-      const b = decodeWav(readFileSync(frozenBounce.path))
+      const a = decodeWav(readFileSync(join(root, "sessions", session, original.name)))
+      const b = decodeWav(readFileSync(join(root, "sessions", session, frozenBounce.name)))
       let maxDiff = 0
       for (let ch = 0; ch < 2; ch++)
         for (let i = 0; i < a.channels[ch]!.length; i++)

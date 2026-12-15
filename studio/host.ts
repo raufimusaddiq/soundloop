@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { basename, join, resolve } from "node:path"
 import { bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
@@ -11,7 +12,7 @@ import { Jobs, invalidate } from "./jobs.ts"
 import { importAsset, library, samplerInputs } from "./library.ts"
 import type { McpTool } from "./mcp.ts"
 import { encodeMidi } from "./midi.ts"
-import { compileGraph, describe, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
+import { compileGraph, describe, describePluginAll, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
 import { buildPlugins, hasGcc } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
@@ -470,31 +471,131 @@ function check(name: string, args: Args) {
   }
 }
 
-// Agent-facing plugin output must never leak host paths: collapse absolute
-// paths to their basename and strip path-bearing error fields.
-// Match absolute paths only at a token boundary (so https:// and lv2 URIs survive).
-const PATH_TOKEN = /(^|[\s"'`(=:])(\/(?!\/)[A-Za-z0-9._@+~-]+(?:\/[A-Za-z0-9._@+~-]+)*)/g
-export function sanitizePluginText(text: string): string {
-  return text.replace(PATH_TOKEN, (_match, lead: string, path: string) => lead + basename(path))
+// Public responses never carry absolute host paths. Build replacements from
+// the known roots (longest first) so roots containing spaces are handled
+// literally; no path-shaped regex is used for redaction.
+function safeRealpath(p: string): string {
+  try { return realpathSync(p) } catch { return p }
 }
-function sanitizePluginError(error: unknown): Error {
-  const src = error instanceof Error ? error : new Error(String(error))
-  const message = sanitizePluginText(src.message)
-  const meta = src as unknown as Record<string, unknown>
-  const out = Object.assign(new Error(message), {
-    name: src.name,
-    ...(typeof meta.code === "string" ? { code: meta.code } : {}),
-    ...(typeof meta.device === "string" ? { device: meta.device } : {}),
-    ...(typeof meta.plugin === "string" ? { plugin: meta.plugin } : {}),
-  })
-  if (src.stack) out.stack = src.stack.replace(src.message, message)
+function rootReplacements(root?: string): [string, string][] {
+  const map = new Map<string, string>()
+  const add = (p: string | undefined, label: string) => {
+    if (!p) return
+    const abs = resolve(p)
+    for (const v of [abs, safeRealpath(abs)]) {
+      if (!v || v === "/" || v.length < 2) continue
+      if (!map.has(v)) map.set(v, label)
+    }
+  }
+  add(root, "<home>")
+  add(process.env.SOUNDLOOP_HOME, "<home>")
+  add(process.cwd(), "<repo>")
+  add(resolve(import.meta.dir, ".."), "<repo>")
+  add(tmpdir(), "<tmp>")
+  return [...map.entries()].sort((a, b) => b[0].length - a[0].length)
+}
+export function sanitizeText(text: string, roots: [string, string][]): string {
+  let out = text
+  for (const [root, label] of roots) if (out.includes(root)) out = out.replaceAll(root, label)
   return out
 }
-function sanitizePluginRecord<T extends Record<string, unknown>>(row: T): T {
+export function sanitizePluginText(text: string): string {
+  return sanitizeText(text, rootReplacements())
+}
+
+const PUBLIC_ERROR_MESSAGES: Record<string, string> = {
+  PLUGIN_MISSING: "plugin is not available in the inventory; scan or install it, or use frozen audio",
+  PLUGIN_MISMATCH: "plugin binary does not match the pinned digest",
+  PLUGIN_CRASHED: "plugin crashed",
+  PLUGIN_TIMEOUT: "plugin timed out",
+  UNSUPPORTED: "plugin is not supported",
+  NOT_FOUND: "not found",
+  BAD_REQUEST: "invalid request",
+  LOAD_FAILED: "plugin failed to load",
+  STATE_FAILED: "plugin state failed",
+  NOT_LOADED: "plugin not loaded",
+  NOT_ACTIVE: "plugin not active",
+  ACTIVATE_FAILED: "plugin failed to activate",
+  PROCESS_FAILED: "plugin failed while processing",
+  IO: "I/O error",
+  DISK_FULL: "disk full",
+}
+
+function projectError(error: unknown, roots: [string, string][]): Error {
+  const src = error instanceof Error ? error : new Error(String(error))
+  const meta = src as unknown as Record<string, unknown>
+  const code = typeof meta.code === "string" ? meta.code : undefined
+  const device = typeof meta.device === "string" ? meta.device : undefined
+  const plugin = typeof meta.plugin === "string" ? meta.plugin : undefined
+  const mapped = code !== undefined ? PUBLIC_ERROR_MESSAGES[code] : undefined
+  let message: string
+  if (mapped !== undefined) {
+    let body = mapped
+    if (code === "PLUGIN_MISMATCH" && typeof meta.expected === "string") {
+      const actual = typeof meta.actual === "string" ? meta.actual : "unknown"
+      body = `plugin binary mismatch: expected ${meta.expected}, actual ${actual}`
+    }
+    const tag = [device ? `device ${device}` : "", plugin ? `plugin ${plugin}` : ""].filter(Boolean).join(", ")
+    message = tag ? `[${tag}] ${body}` : body
+  } else {
+    message = sanitizeText(src.message, roots)
+  }
+  const out = Object.assign(new Error(message), {
+    name: src.name,
+    ...(code !== undefined ? { code } : {}),
+    ...(device !== undefined ? { device } : {}),
+    ...(plugin !== undefined ? { plugin } : {}),
+    ...(typeof meta.expected === "string" ? { expected: meta.expected } : {}),
+    ...(typeof meta.actual === "string" || meta.actual === null ? { actual: meta.actual } : {}),
+    ...(typeof meta.head === "string" ? { head: meta.head } : {}),
+  })
+  if (src.stack) out.stack = sanitizeText(src.stack, roots)
+  return out
+}
+function sanitizeValue(value: unknown, roots: [string, string][]): unknown {
+  if (typeof value === "string") return sanitizeText(value, roots)
+  if (Array.isArray(value)) return value.map((v) => sanitizeValue(v, roots))
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>))
+      out[k] = sanitizeValue(v, roots)
+    return out
+  }
+  return value
+}
+function sanitizePluginRecord<T extends Record<string, unknown>>(row: T, roots: [string, string][]): T {
   const out: Record<string, unknown> = { ...row }
-  if (typeof out.reason === "string") out.reason = sanitizePluginText(out.reason)
+  if (typeof out.reason === "string") out.reason = sanitizeText(out.reason, roots)
   if (typeof out.path === "string") out.path = basename(out.path)
   return out as T
+}
+
+const ENTITY_FIELD: Record<string, string> = {
+  pattern: "patterns", track: "tracks", device: "devices", chain: "chains",
+  send: "sends", "return": "returns", automation: "automation", asset: "assets", package: "packages",
+}
+function previewEdit(score: Score, edit: EditInput): Score {
+  let next = score
+  for (const rem of edit.remove ?? []) {
+    const field = ENTITY_FIELD[rem.kind]
+    if (!field) continue
+    const rows = ((next as unknown as Record<string, { id: string }[]>)[field]) ?? []
+    const kept = rows.filter((r) => r.id !== rem.id)
+    if (kept.length !== rows.length) next = { ...next, [field]: kept } as Score
+  }
+  for (const raw of edit.replace ?? []) {
+    const { kind, ...entity } = raw as unknown as { kind: string } & Record<string, unknown>
+    const field = ENTITY_FIELD[kind]
+    if (!field) continue
+    const rows = [...((((next as unknown as Record<string, { id: string }[]>)[field]) ?? []))]
+    const copy = structuredClone(entity) as { id: string }
+    const at = rows.findIndex((r) => r.id === copy.id)
+    if (at >= 0) rows[at] = copy
+    else rows.push(copy)
+    next = { ...next, [field]: rows } as Score
+  }
+  if (edit.bpm !== undefined) next = { ...next, bpm: edit.bpm }
+  return next
 }
 
 const digest = (bytes: Uint8Array | string) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
@@ -502,6 +603,7 @@ function publish(p: Project, bytes: Uint8Array, extension: string) {
   const id = digest(bytes)
   const dir = join(p.dir, "exports")
   const path = join(dir, `${id}.${extension}`)
+  const name = `exports/${id}.${extension}`
   const tmp = `${path}.${crypto.randomUUID()}.tmp`
   try {
     mkdirSync(dir, { recursive: true })
@@ -510,11 +612,11 @@ function publish(p: Project, bytes: Uint8Array, extension: string) {
   } catch (e) {
     const cause = e as NodeJS.ErrnoException
     const code = cause.code === "ENOSPC" || cause.code === "EDQUOT" ? "DISK_FULL" : "IO"
-    throw Object.assign(new Error(`${code} writing ${path}: ${cause.message}`), { code, path, cause })
+    throw Object.assign(new Error(`${code} writing ${name}: ${cause.message}`), { code, path, cause })
   } finally {
     try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
   }
-  return { id, path }
+  return { id, name }
 }
 
 /** Resolve bounce options incl. maxSeconds cap and the long-default-tail warning. */
@@ -611,18 +713,19 @@ export class Soundloop {
         inventoryPath: this.pluginInventoryPath,
         timeoutMs: 4000,
       })
+      const redactions = rootReplacements(this.root)
       const strip = (entry: PluginInventoryEntry) => {
         const { path: _path, ...rest } = entry
-        return sanitizePluginRecord(rest)
+        return sanitizePluginRecord(rest, redactions)
       }
       return {
         updatedAt: inv.updatedAt,
         total: inv.plugins.length,
         plugins: inv.plugins.map(strip),
-        blocklist: inv.blocklist.map(({ path: _path, ...rest }) => sanitizePluginRecord(rest)),
+        blocklist: inv.blocklist.map(({ path: _path, ...rest }) => sanitizePluginRecord(rest, redactions)),
       }
     } catch (error) {
-      throw sanitizePluginError(error)
+      throw projectError(error, rootReplacements(this.root))
     }
   }
 
@@ -792,10 +895,22 @@ export class Soundloop {
     const available = (plugin: string | undefined): boolean =>
       plugin !== undefined && inventory.plugins.some((p) => p.id === plugin && p.status === "ok")
     const missingPlugins: { id: string; plugin: string; device: string; kind: "plugin" }[] = []
+    const mismatched: { device: string; plugin: string; expected: string; actual: string | null }[] = []
     for (const id of liveIds) {
       const d = devices.get(id)
-      if (d?.type !== "plugin" || available(d.plugin)) continue
-      missingPlugins.push({ id: d.plugin ?? "", plugin: d.plugin ?? "", device: d.id, kind: "plugin" })
+      if (d?.type !== "plugin") continue
+      const entry = inventory.plugins.find((p) => p.id === d.plugin && p.status === "ok")
+      if (!entry) {
+        missingPlugins.push({ id: d.plugin ?? "", plugin: d.plugin ?? "", device: d.id, kind: "plugin" })
+        continue
+      }
+      // TODO(G2): switch to resolveVerified/resolveVerified pin check so the
+      // actual binary is hashed, not only the inventory record's digest.
+      if (d.binaryDigest !== undefined) {
+        const actual = entry.binaryDigest ?? null
+        if (actual !== d.binaryDigest)
+          mismatched.push({ device: d.id, plugin: d.plugin ?? "", expected: d.binaryDigest, actual })
+      }
     }
     const frozenDependencies: { device: string; plugin: string; track: string; available: boolean }[] = []
     for (const t of score.tracks) {
@@ -809,8 +924,9 @@ export class Soundloop {
     }
     return {
       ...pkg,
-      ok: pkg.ok && missingPlugins.length === 0,
+      ok: pkg.ok && missingPlugins.length === 0 && mismatched.length === 0,
       missing: [...pkg.missing, ...missingPlugins],
+      mismatched,
       frozenDependencies,
     }
   }
@@ -1040,14 +1156,25 @@ export class Soundloop {
     }
   }
 
+  redact(text: string): string {
+    return sanitizeText(text, rootReplacements(this.root))
+  }
+
   async call(name: string, a: Args): Promise<unknown> {
+    const roots = rootReplacements(this.root)
     try {
-      return await this.callInner(name, a)
+      const result = await this.callInner(name, a)
+      return sanitizeValue(result, roots)
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (name.startsWith("plugins.") || /plugin/i.test(message)) throw sanitizePluginError(error)
-      throw error
+      throw projectError(error, roots)
     }
+  }
+
+  /** Validate live plugin metadata (incl. binary pins) before a host commit.
+   *  Skipped when no inventory is installed; unresolved live plugins are warnings. */
+  private commitPluginReport(score: Score): { errors: string[]; warnings: string[] } {
+    if (!existsSync(this.pluginInventoryPath)) return { errors: [], warnings: [] }
+    return validateMixReport(score, this.pluginRuntime())
   }
 
   private async callInner(name: string, a: Args): Promise<unknown> {
@@ -1058,8 +1185,13 @@ export class Soundloop {
         const score = a.source === undefined
           ? { version: 1 as const, bpm: 128, tracks: [{ id: "main", name: "Main", clips: [] }], patterns: [] }
           : await readScore(a.source as string)
+        const report = this.commitPluginReport(score)
+        if (report.errors.length) throw Error(report.errors.join("; "))
         const session = this.sessions.create(score)
-        return { session, revision: this.sessions.attach(session).head() }
+        return {
+          session, revision: this.sessions.attach(session).head(),
+          ...(report.warnings.length ? { warnings: report.warnings } : {}),
+        }
       }
       case "list": return this.sessions.list()
       case "close": this.sessions.close(id); return { closed: id }
@@ -1106,7 +1238,8 @@ export class Soundloop {
           format: a.format as string | undefined,
           offset: a.offset as number | undefined, limit: a.limit as number | undefined,
         })
-        return { ...page, plugins: page.plugins.map(({ path: _path, ...rest }) => sanitizePluginRecord(rest)) }
+        const roots = rootReplacements(this.root)
+        return { ...page, plugins: page.plugins.map(({ path: _path, ...rest }) => sanitizePluginRecord(rest, roots)) }
       }
       case "plugins.describe": {
         const inv = this.pluginInventory()
@@ -1116,7 +1249,7 @@ export class Soundloop {
           offset: a.offset as number | undefined, limit: a.limit as number | undefined,
         })
         const { path: _path, ...rest } = res
-        return sanitizePluginRecord(rest)
+        return sanitizePluginRecord(rest, rootReplacements(this.root))
       }
       case "preset.list": return listPresets(this.presetsDir, a.query as string | undefined)
     }
@@ -1144,7 +1277,8 @@ export class Soundloop {
         if (!device) throw Error(`no device ${deviceId}`)
         if (device.type !== "plugin") throw Error(`device ${deviceId} is not a plugin device`)
         const runtime = this.pluginRuntime(p)
-        const entry = requirePluginEntry(device.id, device.plugin ?? "", runtime.inventory)
+        // TODO(G2): switch to resolveVerified + openPinned so the actual binary hash is verified before open.
+        const entry = requirePluginEntry(device.id, device.plugin ?? "", runtime.inventory, device.binaryDigest)
         const params: Record<string, number> = {}
         for (const [k, v] of Object.entries(device.params ?? {})) {
           if (typeof v !== "number" || !Number.isFinite(v)) throw Error(`device ${deviceId}: param ${k} must be finite`)
@@ -1176,7 +1310,11 @@ export class Soundloop {
         if (!op || typeof op !== "object" || Array.isArray(op)) throw Error("Expected edit object")
         const edit = { ...op, session: id, base, requestId }
         check("edit", edit)
-        return { revision: p.edit(edit as EditInput) }
+        const candidate = previewEdit(p.read(base), edit as EditInput)
+        const report = this.commitPluginReport(candidate)
+        if (report.errors.length) throw Error(report.errors.join("; "))
+        const revision = p.edit(edit as EditInput)
+        return { revision, ...(report.warnings.length ? { warnings: report.warnings } : {}) }
       }
       case "diff": {
         const before = a.before as string, after = a.after as string
@@ -1320,7 +1458,25 @@ export class Soundloop {
         if (!describe(type)) return undefined
         return resolveParams(type, {}) as Record<string, unknown>
       }
-      return critiqueScore(score, lookup)
+      const runtime = this.pluginRuntime(p)
+      const defaultsCache = new Map<string, Record<string, unknown> | undefined>()
+      const pluginDefaults = (pluginId: string): Record<string, unknown> | undefined => {
+        if (defaultsCache.has(pluginId)) return defaultsCache.get(pluginId)
+        let defs: Record<string, unknown> | undefined
+        try {
+          const device = (score.devices ?? []).find((d) => d.type === "plugin" && d.plugin === pluginId)
+          if (device) {
+            // Pin/availability check happens before opening the native plugin.
+            // TODO(G2): switch to openPinned/resolveVerified once available.
+            const entry = requirePluginEntry(device.id, pluginId, runtime.inventory, device.binaryDigest)
+            const meta = describePluginAll(entry, runtime)
+            defs = Object.fromEntries(meta.map((m) => [m.id, m.default]))
+          }
+        } catch { defs = undefined }
+        defaultsCache.set(pluginId, defs)
+        return defs
+      }
+      return critiqueScore(score, lookup, { pluginDefaults })
     }
     if (name === "master") {
       return this.master(p, a)

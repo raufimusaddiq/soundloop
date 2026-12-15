@@ -3,8 +3,9 @@
 import type { Device, Params, Score, Track } from "./types.ts"
 import { compileDsl, describeDsl } from "./dsp/compiler.ts"
 import { validatePluginDevice } from "./plugins/score.ts"
-import type { PluginRuntimeOptions } from "./plugins/resolve.ts"
+import { requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { describePlugin } from "./plugins/describe.ts"
+import type { PluginDeviceEntry } from "./plugins/client.ts"
 import type { PluginParamInfo } from "./plugins/protocol.ts"
 
 // ---- stock rack (§7) -----------------------------------------------------
@@ -452,7 +453,31 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
 
 // ---- validation ------------------------------------------------------------
 
-const pluginMetaCache = new Map<string, PluginParamInfo[] | null>()
+const pluginMetaCache = new Map<string, PluginParamInfo[]>()
+
+// TODO(G2): switch to describePluginAll once the unpaged, pin-verified metadata
+// API lands in studio/plugins/**. Until then page describePlugin over every
+// page and fail closed on an incomplete result instead of caching a partial list.
+export function describePluginAll(
+  entry: PluginDeviceEntry,
+  plugins: PluginRuntimeOptions | undefined,
+): PluginParamInfo[] {
+  const all: PluginParamInfo[] = []
+  const limit = 500
+  let offset = 0
+  for (;;) {
+    const page = describePlugin(entry, {
+      hostPath: plugins?.hostPath, sampleRate: plugins?.sampleRate,
+      inventory: plugins?.inventory, offset, limit,
+    })
+    all.push(...page.params)
+    offset += page.params.length
+    if (offset >= page.total) break
+    if (page.params.length === 0)
+      throw new Error(`incomplete plugin metadata: got ${all.length} of ${page.total} params`)
+  }
+  return all
+}
 
 /** Scanned/live plugin parameter metadata, or undefined + explicit warning when unresolved. */
 function pluginMetadata(
@@ -460,9 +485,26 @@ function pluginMetadata(
   plugins: PluginRuntimeOptions | undefined,
   warnings: string[],
   label: string,
+  frozenIds: Set<string>,
 ): PluginParamInfo[] | undefined {
   const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
+  if (frozenIds.has(d.id)) {
+    if (!entry || entry.status !== "ok")
+      warnings.push(`${label}: plugin ${d.plugin} unresolved; frozen dependency parameter constraints not verified`)
+    else
+      warnings.push(`${label}: plugin ${d.plugin} is a frozen dependency; live parameter constraints skipped`)
+    return undefined
+  }
   if (!entry || entry.status !== "ok") {
+    warnings.push(`${label}: plugin ${d.plugin} unresolved; parameter constraints not verified`)
+    return undefined
+  }
+  // G-H4: validate the pinned binary identity before any native open.
+  // TODO(G2): requirePluginEntry will hash the actual binary (resolveVerified).
+  try {
+    requirePluginEntry(d.id, d.plugin ?? "", plugins?.inventory, d.binaryDigest)
+  } catch (e) {
+    if ((e as { code?: string }).code === "PLUGIN_MISMATCH") throw e
     warnings.push(`${label}: plugin ${d.plugin} unresolved; parameter constraints not verified`)
     return undefined
   }
@@ -470,17 +512,15 @@ function pluginMetadata(
     warnings.push(`${label}: plugin ${d.plugin} has no live metadata; parameter constraints not verified`)
     return undefined
   }
-  const key = `${plugins?.hostPath ?? ""}|${entry.id}|${entry.binaryDigest ?? ""}|${entry.path}`
+  const key = `${plugins?.hostPath ?? ""}|${plugins?.sampleRate ?? ""}|${entry.id}|${entry.binaryDigest ?? ""}|${entry.path}`
   let meta = pluginMetaCache.get(key)
   if (meta === undefined) {
     try {
-      meta = describePlugin(entry, {
-        hostPath: plugins?.hostPath, sampleRate: plugins?.sampleRate, inventory: plugins?.inventory,
-      }).params
+      meta = describePluginAll(entry, plugins)
     } catch {
-      meta = null
+      meta = undefined
     }
-    pluginMetaCache.set(key, meta)
+    if (meta !== undefined) pluginMetaCache.set(key, meta)
   }
   if (!meta) {
     warnings.push(`${label}: plugin ${d.plugin} metadata unavailable; parameter constraints not verified`)
@@ -548,6 +588,8 @@ export function validateMixReport(
   }
 
   const devices = new Map((score.devices ?? []).map((d): [string, Device] => [d.id, d]))
+  const frozenIds = new Set<string>()
+  for (const t of score.tracks) for (const id of t.frozen?.chain?.order ?? []) frozenIds.add(id)
   const chainOf = new Map<string, number>()
   for (const c of score.chains ?? []) {
     checkNode(c.owner, `chain ${c.id} owner`)
@@ -605,12 +647,13 @@ export function validateMixReport(
     }
     if (d.type === "plugin") {
       errors.push(...validatePluginDevice(d))
-      const meta = pluginMetadata(d, plugins, warnings, `device ${d.id}`)
+      const meta = pluginMetadata(d, plugins, warnings, `device ${d.id}`, frozenIds)
       if (meta) {
         for (const [name, value] of Object.entries(d.params ?? {})) {
-          if (typeof value !== "number" || !Number.isFinite(value)) continue
           const p = meta.find((x) => x.id === name)
           if (!p) { errors.push(`device ${d.id}: unknown param ${name} on ${d.plugin}`); continue }
+          if (p.readonly) { errors.push(`device ${d.id}: param ${name} is readonly`); continue }
+          if (typeof value !== "number" || !Number.isFinite(value)) continue
           if (value < p.min || value > p.max)
             errors.push(`device ${d.id}: ${name} ${String(value)} out of ${p.min}..${p.max}`)
           else if (p.stepped && !Number.isInteger(value))
@@ -715,13 +758,20 @@ export function validateMixReport(
       if (!l.parameter.trim()) { errors.push(`automation ${l.id}: unknown parameter on plugin`); continue }
       if (l.unit !== "normalized" && l.unit !== "native")
         errors.push(`automation ${l.id}: unit must be "normalized" or "native", got ${JSON.stringify(l.unit)}`)
-      const meta = pluginMetadata(d, plugins, warnings, `automation ${l.id}`)
+      const meta = pluginMetadata(d, plugins, warnings, `automation ${l.id}`, frozenIds)
       if (meta) {
         const spec = meta.find((x) => x.id === l.parameter)
         if (!spec) { errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.plugin}`); continue }
+        if (spec.readonly)
+          errors.push(`automation ${l.id}: parameter ${l.parameter} is readonly`)
         if (!spec.automatable)
           errors.push(`automation ${l.id}: parameter ${l.parameter} is not automatable`)
-        if (spec.stepped) stepOnly = true
+        if (spec.stepped) {
+          stepOnly = true
+          if (l.unit === "native") for (const pt of l.points ?? [])
+            if (Number.isFinite(pt.value) && !Number.isInteger(pt.value))
+              errors.push(`automation ${l.id}: ${l.parameter} ${String(pt.value)} must be an integer step`)
+        }
         if (l.unit === "native") { lo = spec.min; hi = spec.max }
       } else if (l.unit === "native") { lo = -Infinity; hi = Infinity }
     } else {
