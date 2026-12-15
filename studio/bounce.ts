@@ -22,7 +22,7 @@ import { compileDsl } from "./dsp/compiler.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { SAB_BYTES } from "./plugins/protocol.ts"
-import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type Measure, type TapMetrics } from "./perception.ts"
+import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type Measure, type TapMetrics } from "./perception.ts"
 import { expandScore, tickToFrame, type ExpandedNote } from "./score.ts"
 import type { Score, Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
@@ -1171,33 +1171,10 @@ function retainedLimiterCeilingDb(prep: RenderPrep, id: string): number | undefi
     : -1
 }
 
-/** Zero-padded 4x true peak of a finished tap window, matching perception.tapMetrics. */
-function retainedWindowTruePeak([left, right]: [Float32Array, Float32Array]): number {
-  let peak = 0
-  const half = TRUE_PEAK_TAPS >> 1
-  const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
-  for (const ch of [left, right]) {
-    const n = ch.length
-    for (let i = 0; i < n; i++) {
-      const v = Math.abs(ch[i]!)
-      if (v > peak) peak = v
-    }
-    for (let i = 0; i < n; i++) {
-      let y1 = 0, y2 = 0, y3 = 0
-      for (let j = 0; j < TRUE_PEAK_TAPS; j++) {
-        const idx = i + j - half
-        const x = idx < 0 || idx >= n ? 0 : ch[idx]!
-        y1 += p1[j]! * x
-        y2 += p2[j]! * x
-        y3 += p3[j]! * x
-      }
-      const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)
-      if (a1 > peak) peak = a1
-      if (a2 > peak) peak = a2
-      if (a3 > peak) peak = a3
-    }
-  }
-  return peak
+function windowGain(peak: number, ceilingDb?: number): number {
+  return ceilingDb !== undefined && peak > db(ceilingDb)
+    ? db(ceilingDb - 0.001) / peak // headroom for Float32 rounding
+    : 1
 }
 
 /** The master limiter sees source audio past untilFrame, while delivery meters
@@ -1212,19 +1189,9 @@ function enforceRetainedLimiterCeiling(
     if (ceilingDb === undefined) continue
     const channels = retained.get(id)
     if (!channels || channels[0].length === 0) continue
-    const limit = db(ceilingDb)
-    const target = db(ceilingDb - 0.001) // small margin for Float32 rounding / meter rounding
-    let peak = retainedWindowTruePeak(channels)
-    if (!(peak > limit)) continue
-    for (let pass = 0; pass < 3 && peak > limit; pass++) {
-      const gain = target / peak
-      const [l, r] = channels
-      for (let i = 0; i < l.length; i++) {
-        l[i] = l[i]! * gain
-        r[i] = r[i]! * gain
-      }
-      peak = retainedWindowTruePeak(channels)
-    }
+    const gain = windowGain(truePeakAmplitude(channels), ceilingDb)
+    if (gain === 1) continue
+    for (const ch of channels) for (let i = 0; i < ch.length; i++) ch[i] *= gain
   }
 }
 
@@ -1395,13 +1362,23 @@ export class TapMetricsAccumulator {
     }
   }
 
-  finish(): TapMetrics {
+  finish(ceilingDb?: number): TapMetrics {
     if (this.finished) return this.finished
     const sr = this.sampleRate
     const n = this.channels[0]?.count ?? 0
     const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
     for (const s of this.channels) {
       for (let i = Math.max(0, n - 5); i < n; i++) this.truePeakAt(s, i, n, p1, p2, p3)
+    }
+    // A common window trim scales energy quadratically. Apply it before the
+    // absolute LUFS gate, without retaining or re-rendering the PCM.
+    const gain = windowGain(this.truePeak, ceilingDb)
+    if (gain !== 1) {
+      this.truePeak *= gain
+      this.samplePeak *= gain
+      this.sumSquares *= gain * gain
+      for (let i = 0; i < this.powers.length; i++) this.powers[i] *= gain * gain
+      this.clipCount = 0 // limiter ceilings are <= 0 dBTP
     }
     let lufs: Measure<number>
     if (n === 0) lufs = kUnknown("no_samples")
@@ -1458,14 +1435,7 @@ export interface TapMetricsAnalysis extends TapAnalysis {
   taps: Record<string, TapMetrics>
 }
 
-/** Single-pass streaming mix analysis: per-tap metrics + telemetry, retaining
- *  no per-tap output arrays. Host `mix` should switch here.
- *  Integrator note: for a tap whose final insert is a live stock.limiter with
- *  lookahead >= 1 frame, streaming metrics see the pre-correction window
- *  (zero-padded true peak may exceed the ceiling at truncated boundaries).
- *  To match bounceDetailed's delivered ceiling, retain that tap's window or
- *  render it with bounceDetailed and apply the finalized-window residual gain
- *  before measuring; do not scale unrelated taps. */
+/** Single-pass streaming mix analysis with the same window trim as bounceDetailed. */
 export async function analyzeTapMetrics(
   score: Score,
   options: BounceOptions = {},
@@ -1473,7 +1443,9 @@ export async function analyzeTapMetrics(
 ): Promise<TapMetricsAnalysis> {
   const sr = options.sampleRate ?? DEFAULT_SAMPLE_RATE
   const accumulators = new Map<string, TapMetricsAccumulator>()
-  const analysis = await analyzeTaps(score, options, taps, (tap, channels) => {
+  options.signal?.throwIfAborted()
+  const prep = prepareRender(score, options, taps, false)
+  const telemetry = await runRender(prep, (tap, channels) => {
     let acc = accumulators.get(tap)
     if (!acc) {
       acc = new TapMetricsAccumulator(sr)
@@ -1482,15 +1454,15 @@ export async function analyzeTapMetrics(
     acc.push(channels)
   })
   const metrics: Record<string, TapMetrics> = {}
-  for (const id of analysis.memory.tapIds) {
+  for (const id of prep.tapIds) {
     let acc = accumulators.get(id)
     if (!acc) {
-      acc = new TapMetricsAccumulator(analysis.plan.sampleRate)
+      acc = new TapMetricsAccumulator(sr)
       accumulators.set(id, acc)
     }
-    metrics[id] = acc.finish()
+    metrics[id] = acc.finish(retainedLimiterCeilingDb(prep, id))
   }
-  return { ...analysis, taps: metrics }
+  return { plan: prep.plan, memory: prep.memory, telemetry, taps: metrics }
 }
 
 function assertNoNondeterministicPlugins(graph: CompiledGraph, plugins: PluginRuntimeOptions | undefined): void {

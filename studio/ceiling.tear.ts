@@ -1,5 +1,5 @@
 import { assert, choice, g, generated, host, test, type Choice } from "@anomaly/tear/mbt"
-import { bounceDetailed } from "./bounce.ts"
+import { analyzeTapMetrics, bounceDetailed } from "./bounce.ts"
 import { tapMetrics } from "./perception.ts"
 import type { Score } from "./types.ts"
 
@@ -17,6 +17,7 @@ type Act = {
 }
 
 interface Result {
+  streamedPeak: number | null
   lookaheadMs: number
   fromFrame: number
   untilFrame: number
@@ -73,14 +74,18 @@ const rig = host<App, Act, Result, Result | null>({
     const untilFrame = a.fromFrame + a.frames
     const lookFrames = Math.round((a.lookaheadMs * SR) / 1000)
     const sampleFrames = untilFrame + lookFrames + 512
-    const rendered = await bounceDetailed(score(a.lookaheadMs, a.gainDb), {
+    const song = score(a.lookaheadMs, a.gainDb)
+    const options = {
       sampleRate: SR,
       samples: pcm(a.frequency, 0.25 + a.phaseQ * 0.25, sampleFrames),
       fromFrame: a.fromFrame,
       untilFrame,
-    })
+    }
+    const rendered = await bounceDetailed(song, options)
+    const streamed = await analyzeTapMetrics(song, options)
     const metrics = tapMetrics(rendered.channels, SR)
     const result: Result = {
+      streamedPeak: streamed.taps.master.truePeakDbtp.value ?? null,
       lookaheadMs: a.lookaheadMs,
       fromFrame: a.fromFrame,
       untilFrame,
@@ -122,6 +127,8 @@ export default test<Act, undefined, { rig: typeof rig }>({
   check(w) {
     const s = w.snapshots.rig
     if (s === null) return
+    assert(s.streamedPeak !== null && s.truePeakDbtp !== null && Math.abs(s.streamedPeak - s.truePeakDbtp) < 0.0011,
+      "streaming-matches-export", `${s.streamedPeak} vs ${s.truePeakDbtp} dBTP`)
     if (s.lookaheadMs >= 1) {
       assert(
         s.truePeakDbtp !== null && s.truePeakDbtp <= CEILING_DBTP + 1e-9,

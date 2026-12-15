@@ -274,9 +274,8 @@ export const TRUE_PEAK_PHASES: readonly Float64Array[] = (() => {
   return phases
 })()
 
-function truePeakOf(ch: Float32Array[]): Measure<number> {
+export function truePeakAmplitude(ch: Float32Array[]): number {
   const n = len(ch)
-  if (n === 0) return unk("no_samples")
   let peak = 0
   const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
   const CHUNK = 4096
@@ -304,6 +303,12 @@ function truePeakOf(ch: Float32Array[]): Measure<number> {
       }
     }
   }
+  return peak
+}
+
+function truePeakOf(ch: Float32Array[]): Measure<number> {
+  if (len(ch) === 0) return unk("no_samples")
+  const peak = truePeakAmplitude(ch)
   return peak > 0
     ? {
         kind: "measured",
