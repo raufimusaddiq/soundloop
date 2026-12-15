@@ -34,8 +34,14 @@ export function inventoryForHome(root: string): { inventoryPath: string; buildDi
   }
 }
 
-/** Resolve and validate a plugin inventory entry; never substitutes another plugin. */
-export function requirePluginEntry(deviceId: string, pluginId: string, inventory?: Inventory): PluginInventoryEntry {
+/** Resolve and validate a plugin inventory entry; never substitutes another plugin.
+ *  When the device pins `binaryDigest`, the inventory entry must match it. */
+export function requirePluginEntry(
+  deviceId: string,
+  pluginId: string,
+  inventory?: Inventory,
+  pinnedDigest?: string,
+): PluginInventoryEntry {
   const inv = inventory ?? emptyInventory()
   const entry = inv.plugins.find((p) => p.id === pluginId)
   if (!entry) {
@@ -52,7 +58,31 @@ export function requirePluginEntry(deviceId: string, pluginId: string, inventory
       { device: deviceId, plugin: pluginId },
     )
   }
+  if (pinnedDigest !== undefined) {
+    const actual = entry.binaryDigest ?? null
+    if (!/^[0-9a-f]{64}$/.test(pinnedDigest) || actual !== pinnedDigest) {
+      const err = new PluginError(
+        "PLUGIN_MISMATCH",
+        `[device ${deviceId}, plugin ${pluginId}] plugin binary mismatch: expected ${pinnedDigest}, actual ${actual ?? "unknown"}`,
+        { device: deviceId, plugin: pluginId },
+      ) as PluginError & { expected?: string; actual?: string | null }
+      err.expected = pinnedDigest
+      err.actual = actual
+      throw err
+    }
+  }
   return entry
+}
+
+export interface PluginDeviceRef {
+  id: string
+  plugin?: string
+  binaryDigest?: string
+}
+
+/** Resolve the inventory entry for a score device, honoring its pinned binary digest. */
+export function requirePluginDevice(device: PluginDeviceRef, inventory?: Inventory): PluginInventoryEntry {
+  return requirePluginEntry(device.id, device.plugin ?? "", inventory, device.binaryDigest)
 }
 
 /** Synchronous content-addressed state read for device construction in bounce. */

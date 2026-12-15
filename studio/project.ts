@@ -1,5 +1,6 @@
 // Portable project store (PLAN §3): content-addressed objects, immutable
 // revisions, atomic manifest under a single-writer lock, request idempotence.
+import { dlopen } from "bun:ffi"
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { validateMix } from "./mixer.ts"
@@ -110,6 +111,20 @@ export function validate(score: Score): void {
 
 const HEX64 = /^[0-9a-f]{64}$/
 let lockSeq = 0
+
+// Serialize lock-file mutations (acquire, stale reclaim, release) with an OS
+// advisory lock on the project directory inode. The OS releases it on crash,
+// so concurrent stale-lock reclaimers can never unlink each other's lock.
+const LOCK_EX = 2
+const LOCK_UN = 8
+const flock = (() => {
+  try {
+    const lib = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6"
+    return dlopen(lib, { flock: { args: ["i32", "i32"], returns: "i32" } }).symbols.flock
+  } catch {
+    return null
+  }
+})()
 
 // Trust-boundary validation. FIELD is a plain record, so prototype members
 // ("constructor", "toString") must not pass for entity kinds.
@@ -342,9 +357,26 @@ export class Project {
     save(join(this.dir, "project.json"), JSON.stringify(m, null, 2))
   }
 
+  private withGuard<T>(fn: () => T): T {
+    let fd: number
+    try { fd = openSync(this.dir, "r") } catch (error) { throw lockError(this.dir, error) }
+    try {
+      if (flock !== null) {
+        for (let tries = 0; flock(fd, LOCK_EX) !== 0; tries++) {
+          if (tries >= 100) throw lockError(this.dir, new Error("flock failed"))
+        }
+      }
+      return fn()
+    } finally {
+      if (flock !== null) try { flock(fd, LOCK_UN) } catch { /* ignore */ }
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+
   // Never steal a live writer's lock just because the commit is slow.
   // Token is written to a temp file then hard-linked into place so `.lock`
   // never exists empty; an empty/unparseable lock older than 5 s is stale.
+  // All `.lock` mutations happen under the OS directory guard.
   private lock(): () => void {
     const file = join(this.dir, ".lock")
     const token = `${process.pid}-${Date.now()}-${++lockSeq}`
@@ -353,18 +385,20 @@ export class Project {
     try { fd = openSync(tmp, "wx") } catch (error) { throw lockError(this.dir, error) }
     try {
       try { writeSync(fd, token) } catch (error) { throw lockError(this.dir, error) } finally { closeSync(fd) }
-      let reclaimed = false
-      for (;;) {
-        try {
-          linkSync(tmp, file)
-          break
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code
-          if (code !== "EEXIST") throw lockError(this.dir, error)
-          if (!reclaimed && this.reclaimStale(file)) { reclaimed = true; continue }
-          throw new ProjectError("LOCKED", `project ${this.dir} is locked`)
+      this.withGuard(() => {
+        let reclaimed = false
+        for (;;) {
+          try {
+            linkSync(tmp, file)
+            break
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code
+            if (code !== "EEXIST") throw lockError(this.dir, error)
+            if (!reclaimed && this.reclaimStale(file)) { reclaimed = true; continue }
+            throw new ProjectError("LOCKED", `project ${this.dir} is locked`)
+          }
         }
-      }
+      })
     } finally {
       try { unlinkSync(tmp) } catch { /* temp already gone */ }
     }
@@ -373,8 +407,10 @@ export class Project {
       if (released) return
       released = true
       try {
-        // Unlink only our own lock: a stale reclaimer may have replaced it.
-        if (readFileSync(file, "utf8") === token) unlinkSync(file)
+        this.withGuard(() => {
+          // Unlink only our own lock: a stale reclaimer may have replaced it.
+          if (readFileSync(file, "utf8") === token) unlinkSync(file)
+        })
       } catch {
         /* lock file already gone */
       }

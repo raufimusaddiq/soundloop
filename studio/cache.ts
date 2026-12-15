@@ -1,5 +1,6 @@
 import type { CompiledGraph } from "./mixer.ts"
 import { canonical } from "./project.ts"
+import { requirePluginDevice, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { Score } from "./types.ts"
 
 // Cache a whole post-insert stream from frame zero. Never resume partway
@@ -20,6 +21,11 @@ export class StemCache {
     return entry?.pair
   }
 
+  /** Non-mutating lookup for render memory planning. */
+  peek(key: string) {
+    return this.entries.get(key)?.pair
+  }
+
   getTelemetry(key: string): Record<string, unknown> | undefined {
     return this.entries.get(key)?.telemetry
   }
@@ -37,11 +43,18 @@ export class StemCache {
   }
 }
 
-export function stemKeys(score: Score, graph: CompiledGraph, rate: number, frames: number) {
+export function stemKeys(
+  score: Score,
+  graph: CompiledGraph,
+  rate: number,
+  frames: number,
+  plugins?: PluginRuntimeOptions,
+) {
   const keys = new Map<string, string>()
   // A hidden key can have a second detector-only signal; don't cache solo bounces.
   if (score.tracks.some(t => t.solo)) return keys
   const patterns = new Map(score.patterns.map(p => [p.id, p]))
+  const devices = new Map((score.devices ?? []).map(d => [d.id, d]))
   for (const id of graph.order) {
     const node = graph.nodes.find(n => n.id === id)!
     const track = score.tracks.find(t => t.id === id)
@@ -49,11 +62,23 @@ export function stemKeys(score: Score, graph: CompiledGraph, rate: number, frame
       .map(edge => [edge, keys.get(edge.from)])
     const clips = track?.clips
     const material = [...new Set(clips?.map(c => c.pattern))].map(key => patterns.get(key))
+    // Runtime identity of every plugin on this node's path (upstream identity
+    // is already folded into input keys above); a rebuilt binary misses cache.
+    const pluginBinaries = node.inserts
+      .filter(gd => gd.type === "plugin")
+      .map(gd => {
+        const orig = devices.get(gd.id)
+        const entry = requirePluginDevice(
+          { id: gd.id, plugin: gd.plugin, binaryDigest: (orig as { binaryDigest?: string } | undefined)?.binaryDigest },
+          plugins?.inventory,
+        )
+        return [gd.id, entry.binaryDigest ?? null, entry.version]
+      })
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
       version: 1, node, rate, frames, bpm: score.bpm, inputs, clips, material,
       targetAutomation: score.automation?.filter((l) => l.target !== undefined),
-      assets: score.assets, packages: score.packages,
+      assets: score.assets, packages: score.packages, pluginBinaries,
     })).digest("hex"))
   }
   return keys
