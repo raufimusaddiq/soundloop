@@ -61,3 +61,16 @@ test("deliver readiness: partial bounce is distinguished from a missing bounce",
     expect(after.bounceNote).toMatch(/partial bounce.*untilFrame ended before/)
   } finally { rmSync(root, { recursive: true, force: true }) }
 }, 120000)
+
+test("dawproject: audio-only tracks (audioClips, no MIDI clips) export without crashing and are reported", async () => {
+  const { buildDawproject } = await import("./dawproject.ts")
+  const { validateScore } = await import("./score.ts")
+  const score = validateScore({
+    version: 1, bpm: 100, patterns: [],
+    tracks: [{ id: "vox", name: "Vox", clips: [], audioClips: [{ id: "c1", asset: "a".repeat(64), anchor: { tick: 0 } }] }],
+  })
+  const { summary, archive } = buildDawproject(score)
+  expect(summary.audioClipTracks).toEqual(["vox"])
+  expect(summary.clips).toBe(0)
+  expect(archive.length).toBeGreaterThan(0)
+})

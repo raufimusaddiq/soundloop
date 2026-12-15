@@ -153,6 +153,8 @@ export interface DawprojectSummary {
   meterPoints: number
   stems: number
   skippedLanes: string[]
+  /** Tracks with audioClips: regions (warp, fades, comping) have no portable form here and are not exported as clips; their audio is in the stems when includeStems is set. */
+  audioClipTracks: string[]
 }
 export interface DawprojectResult { archive: Uint8Array; summary: DawprojectSummary }
 
@@ -345,6 +347,7 @@ export function buildDawproject(score: Score, opts: DawprojectOptions = {}): Daw
   return { archive, summary: {
     bytes: archive.length, entries: files.map((f) => f.name), tracks: nodes.length + 1 + stems.length, clips: clipCount, notes: noteCount,
     markers: markers.length, automationLanes: laneCount, tempoPoints: tempos.length, meterPoints: meters.length, stems: stems.length, skippedLanes: skipped,
+    audioClipTracks: score.tracks.filter((t) => t.audioClips?.length).map((t) => t.id),
   } }
 }
 
