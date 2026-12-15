@@ -30,6 +30,11 @@ export class StemCache {
     return this.entries.get(key)?.telemetry
   }
 
+  /** Bytes currently resident in the cache (render memory planning). */
+  get residentBytes(): number {
+    return this.bytes
+  }
+
   put(key: string, value: Pair, telemetry?: Record<string, unknown>) {
     const size = value[0].byteLength * 2
     if (size > this.budget || this.entries.has(key)) return
