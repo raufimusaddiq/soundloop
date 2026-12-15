@@ -71,8 +71,8 @@ export default test<Act, undefined, { app: typeof app }>({
     const a = sent.action
     const r = raw as Reply
     if (a.target === "heavy" && a.frames === 16 && a.events === 16) {
-      assert(!r.ok, "reject-over-budget-short-chunk",
-        `heavy 16 frames/16 events was accepted (expected > ${50_000} ops/sample rejection)`)
+      assert(!r.ok && r.error?.includes("chunk work") === true, "reject-over-budget-short-chunk",
+        `expected a work-budget rejection, got ${r.error ?? "success"}`)
     } else if (a.target === "heavy" && a.frames === 16 && a.events === 0) {
       assert(r.ok, "allow-short-final-block", `heavy short block failed: ${r.error}`)
     } else if (a.target === "heavy" && a.frames === 1024 && a.events === 16) {
