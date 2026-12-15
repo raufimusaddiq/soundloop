@@ -13,7 +13,7 @@ import { generateAsset } from "./dsp/generate.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
 import { Jobs, invalidate } from "./jobs.ts"
-import { convolverInputs, importAsset, instrumentInputs, library, samplerInputs } from "./library.ts"
+import { convolverInputs, importAsset, instrumentInputs, library, samplerInputs, tableInputs } from "./library.ts"
 import { AudioPreview, ImagePreview, type McpTool } from "./mcp.ts"
 import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
@@ -128,6 +128,14 @@ const trackSchema = {
     frozen: { type: "object", description: "frozen track record written by freeze and consumed by thaw" },
   },
 }
+const tablesSchema = {
+  type: "object", maxProperties: 16, description: "dsl const-tables bindings by table name: builtin:<analog_morph|vocal_formant|glass_bell>, an imported WAV/FLAC asset sha256 (optionally asset:-prefixed), a literal sample array (up to 8192), or { ref | data, frames } (frames = wavetable frame count)",
+  additionalProperties: { anyOf: [
+    { type: "string" },
+    { type: "array", items: { type: "number" }, maxItems: 8192 },
+    { type: "object", additionalProperties: false, properties: { ref: { type: "string" }, data: { type: "array", items: { type: "number" }, maxItems: 8192 }, frames: { type: "integer", minimum: 1, maximum: 1024 } } },
+  ] },
+}
 const deviceSchema = {
   type: "object", additionalProperties: false, required: ["id", "type"],
   description: "type \"dsl\" requires source or patch; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); type \"stock.multisampler\" needs exactly one of preset, pack, sfz or asset (an SFZ text asset); stock devices require params.",
@@ -149,6 +157,7 @@ const deviceSchema = {
     version: { type: "string", description: "optional plugin version recorded with the device" },
     state: { type: "string", pattern: "^[a-f0-9]{64}$", description: "optional sha256 digest of a plugin state object in the project object store" },
     binaryDigest: { type: "string", pattern: "^[a-f0-9]{64}$", description: "optional sha256 hex digest pinning the plugin binary (record from plugins.list/plugins.describe)" },
+    tables: tablesSchema,
     params: {
       type: "object", description: "device-specific params; dsl params come from dsl {source}, plugin params are param ID strings from plugins.describe",
       additionalProperties: { anyOf: [{ type: "number" }, { type: "string" }, { type: "boolean" }] },
@@ -499,7 +508,7 @@ export const tools: Record<string, McpTool> = {
   probe: {
     description: "Read-only device test at session tempo. PsychoScript source + params or ordered stock/DSL/CLAP chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC.",
     inputSchema: { type: "object", additionalProperties: false, required: ["session"], properties: {
-      session: idString, revision: idString, source: { type: "string" }, params: deviceSchema.properties.params, textOnly: { type: "boolean" },
+      session: idString, revision: idString, source: { type: "string" }, params: deviceSchema.properties.params, tables: tablesSchema, textOnly: { type: "boolean" },
       seconds: { type: "number", minimum: 0.05, maximum: 8 },
       chain: { type: "array", items: deviceSchema, maxItems: 16 },
       notes: { type: "array", items: noteSchema, minItems: 1, maxItems: 128 },
@@ -555,7 +564,7 @@ export const tools: Record<string, McpTool> = {
   verify: verifyTool,
   compare: tool("Compare two WAV IDs at matched loudness. a/b alias audio/other. summaryOnly omits envelope frames.", { ...input, "a?": "string", "b?": "string", "other?": "string", "alignMs?": "number", "summaryOnly?": "boolean" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
-  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
+  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
@@ -962,6 +971,12 @@ export class Soundloop {
     return out
   }
 
+  /** Decoded wavetables for a probe's source and chain devices (assets come from the project at `revision`). */
+  private probeTables(p: Project, revision: string, probe: Probe) {
+    const devices: Device[] = [...(probe.source !== undefined ? [{ id: "probe-source", type: "dsl", source: probe.source, params: {}, ...(probe.tables ? { tables: probe.tables } : {}) }] : []), ...(probe.chain ?? [])]
+    return tableInputs(p, revision, devices)
+  }
+
   private pluginRuntime(p?: Project): PluginRuntimeOptions {
     const inventory = loadInventorySafe(this.pluginInventoryPath)
     return {
@@ -1043,7 +1058,7 @@ export class Soundloop {
     const redirectedReturn = new Set(incomingReturns.map((r) => r.id))
     const sr = 48000
     const options: BounceOptions = {
-      tap: trackId, plugins: this.pluginRuntime(p), samples: samplerInputs(p, base, sr), instruments: this.instruments(p, base, sr),
+      tap: trackId, plugins: this.pluginRuntime(p), samples: samplerInputs(p, base, sr), instruments: this.instruments(p, base, sr), tables: tableInputs(p, base),
     }
     // Freeze at the pre-fader post-insert tap: neutralize this track's static
     // fader/pan and target automation during the capture, so they stay in the
@@ -1287,7 +1302,7 @@ export class Soundloop {
     const samples = samplerInputs(p, revision, 48000)
     // One tap at a time: each track's audio is fingerprinted, then released.
     const fingerprints = new Map<string, TimbreFingerprint>()
-    await analyzeEachTap(score, { samples, instruments: this.instruments(p, revision, 48000), cache: this.stems, plugins: this.pluginRuntime(p) }, ids,
+    await analyzeEachTap(score, { samples, instruments: this.instruments(p, revision, 48000), tables: tableInputs(p, revision), cache: this.stems, plugins: this.pluginRuntime(p) }, ids,
       (id, channels, plan) => {
         fingerprints.set(id, timbreFingerprint(channels, plan.sampleRate))
         if (analyzeNotes) cues.set(id, hearing(channels, plan.sampleRate))
@@ -1364,7 +1379,7 @@ export class Soundloop {
     const irAssets = convolverInputs(p, base, 48000)
     // One premaster capture; every loudness iteration runs masterFinish on the cached buffer.
     const capScore = makeScore(initialGain)
-    const cached = await bouncePremaster(capScore, { samples, irAssets, instruments: this.instruments(p, base, 48000), cache: this.stems, plugins: runtime })
+    const cached = await bouncePremaster(capScore, { samples, irAssets, instruments: this.instruments(p, base, 48000), tables: tableInputs(p, base), cache: this.stems, plugins: runtime })
     if (!cached) throw Error("master: no premaster to cache (master rack empty)")
     const sr = cached.plan.sampleRate
     const lookaheadMs = typeof initialParams.lookaheadMs === "number" ? initialParams.lookaheadMs : 4
@@ -1662,8 +1677,8 @@ export class Soundloop {
         const score = p.read(revision)
         const plugins = this.pluginRuntime(p)
         const result = name === "probe"
-          ? await probe(score.bpm, a as Probe, { plugins, instruments: this.probeInstruments(p, revision, a as Probe) })
-          : await contribution(score, { plugins, samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000) },
+          ? await probe(score.bpm, a as Probe, { plugins, instruments: this.probeInstruments(p, revision, a as Probe), tables: this.probeTables(p, revision, a as Probe) })
+          : await contribution(score, { plugins, samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000), tables: tableInputs(p, revision) },
             a.fromBar as number, a.untilBar as number, a.node as string | undefined, a.effect as string | undefined)
         const { wav, gainDb } = preview(result.channels)
         const artifact = publish(p, wav, "wav")
@@ -1921,7 +1936,7 @@ export class Soundloop {
       const at = listening.barRange(score, sr, bar, bar + 1).fromFrame
       const fromFrame = Math.max(0, at - 0.3 * sr)
       const result = await bounceDetailed(score, { fromFrame, untilFrame: at + 0.1 * sr, tap: ids[0],
-        plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, sr), instruments: this.instruments(p, revision, sr) }, ids)
+        plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, sr), instruments: this.instruments(p, revision, sr), tables: tableInputs(p, revision) }, ids)
       progress.record("phase", true)
       return { revision, bar, a: ids[0], b: ids[1],
         ...listening.phase(result.taps.get(ids[0])!, result.taps.get(ids[1])!, sr, at - fromFrame) }
@@ -1935,7 +1950,7 @@ export class Soundloop {
       const range = listening.barRange(score, 48000, a.fromBar as number, a.untilBar as number)
       if (range.untilFrame - range.fromFrame > 16 * 48000) throw Error("Select at most 16 seconds for masking")
       const result = await bounceDetailed(score, { ...range, tap: ids[0], plugins: this.pluginRuntime(p),
-        samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000) }, ids)
+        samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000), tables: tableInputs(p, revision) }, ids)
       const pairs = listening.masking(result.taps, ids, result.plan.sampleRate)
       progress.record("masking", true)
       return { revision, ...range, ...pairs }
@@ -1994,6 +2009,7 @@ export class Soundloop {
       options.samples = samplerInputs(p, revision, 48000)
       options.irAssets = convolverInputs(p, revision, 48000)
       options.instruments = this.instruments(p, revision, 48000)
+      options.tables = tableInputs(p, revision)
       options.cache = this.stems
       options.plugins = this.pluginRuntime(p)
       // Single streaming pass: per-node metrics accumulate blockwise and no
@@ -2155,7 +2171,7 @@ export class Soundloop {
       const samples = samplerInputs(p, revision, plan.sampleRate)
       const irAssets = convolverInputs(p, revision, plan.sampleRate)
       const instruments = this.instruments(p, revision, plan.sampleRate)
-      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, samples, irAssets, instruments, cache: this.stems })
+      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, samples, irAssets, instruments, tables: tableInputs(p, revision), cache: this.stems })
       return encodeWav(channels, plan.sampleRate, format)
     } })
     const artifact = await job.done

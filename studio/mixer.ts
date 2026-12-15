@@ -5,6 +5,7 @@ import { CONTROL_SPEC, isTrackControl } from "./score.ts"
 import type { Device, Params, Score, Track } from "./types.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
+import { parseTableRef } from "./dsp/tables.ts"
 import { validatePluginDevice } from "./plugins/score.ts"
 import { resolveVerified, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { describePluginAll } from "./plugins/describe.ts"
@@ -337,7 +338,7 @@ function tailOf(d: Device, bpm: number): number {
 
 export interface GraphDevice {
   id: string; type: string; params: Params
-  asset?: string; source?: string; patch?: string; preset?: string; pack?: string; sfz?: string; plugin?: string; version?: string; state?: string; binaryDigest?: string
+  asset?: string; source?: string; patch?: string; preset?: string; pack?: string; sfz?: string; tables?: Device["tables"]; plugin?: string; version?: string; state?: string; binaryDigest?: string
   latencyMs: number; tailMs: number
   key?: Device["key"]
   automation: NonNullable<Score["automation"]>
@@ -417,6 +418,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
         ...(d.preset !== undefined ? { preset: d.preset } : {}),
         ...(d.pack !== undefined ? { pack: d.pack } : {}),
         ...(d.sfz !== undefined ? { sfz: d.sfz } : {}),
+        ...(d.tables !== undefined ? { tables: d.tables } : {}),
         ...(d.plugin !== undefined ? { plugin: d.plugin } : {}),
         ...(d.binaryDigest !== undefined ? { binaryDigest: d.binaryDigest } : {}),
         ...(d.version !== undefined ? { version: d.version } : {}),
@@ -723,6 +725,14 @@ export function validateMixReport(
         continue
       }
       const desc = compiled.compiled.description
+      const declared = compiled.compiled.layout.tables
+      for (const [name, b] of Object.entries(d.tables ?? {})) {
+        const ref = typeof b === "string" ? b : Array.isArray(b) ? undefined : b.ref
+        if (!declared.some((t) => t.name === name)) errors.push(`device ${d.id}: unknown table ${name}`)
+        else if (ref !== undefined && !parseTableRef(ref)) errors.push(`device ${d.id}: table ${name} ref ${JSON.stringify(ref)} must be builtin:<name>, asset:<sha256> or a sha256`)
+      }
+      for (const t of declared)
+        if (t.kind === "slot" && !Object.hasOwn(d.tables ?? {}, t.name)) errors.push(`device ${d.id}: table ${t.name} is not bound; set device tables: { ${t.name}: "<sha256>" | "builtin:<name>" }`)
       for (const [name, value] of Object.entries(d.params ?? {})) {
         const p = desc.params.find((x) => x.name === name)
         if (!p) { errors.push(`device ${d.id}: unknown param ${name}`); continue }

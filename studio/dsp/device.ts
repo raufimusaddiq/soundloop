@@ -17,6 +17,7 @@ import {
   type DslParam,
 } from "./compiler.ts"
 import { tryGetPatchSource } from "./patches.ts"
+import { materializeTables, type ResolvedTable, type TableBinding, type TableShape } from "./tables.ts"
 
 export interface DslDeviceOptions {
   source: string
@@ -24,6 +25,9 @@ export interface DslDeviceOptions {
   id?: string
   /** Optional per-call wall-time budget in ms; exceeding increments telemetry.budgetExceeded. */
   blockBudgetMs?: number
+  /** Bind `const tables` names: "builtin:<name>", a decoded { data, frames }, a literal sample array, or an
+   *  asset ref the caller has already resolved to data. A binding replaces the declaration in the source. */
+  tables?: Record<string, TableBinding>
 }
 
 export interface DslDevice extends Device {
@@ -95,12 +99,32 @@ export function resolveDeviceSource(source?: string, patch?: string): string | u
   return source === undefined ? undefined : resolvePatchSource(source)
 }
 
+/** Compile with exact table dimensions. Sample data is resolved here and returned beside the (shared, cached)
+ *  module; it is never part of the cache key. Throws for an unbound or invalid table. */
+export function compileWithTables(
+  source: string, bindings?: Record<string, TableBinding>, loadAsset?: (hash: string) => ArrayLike<number>,
+): { compiled: CompiledDsl; tables: Record<string, ResolvedTable> } {
+  const base = compileDsl(source)
+  if (!base.ok) throw new DslCompileError(base.error)
+  const decls = base.compiled.layout.tables
+  if (!decls.length && !bindings) return { compiled: base.compiled, tables: {} }
+  const tables = materializeTables(decls, bindings, loadAsset)
+  // Declared sizes of built-in/literal tables are already exact; only report real differences.
+  const sizes: Record<string, TableShape> = {}
+  for (const d of decls) {
+    const t = tables[d.name]!
+    if (!d.resolved || d.length !== t.data.length || d.frames !== t.frames) sizes[d.name] = { length: t.data.length, frames: t.frames }
+  }
+  if (!Object.keys(sizes).length) return { compiled: base.compiled, tables }
+  const sized = compileDsl(source, sizes)
+  if (!sized.ok) throw new DslCompileError(sized.error)
+  return { compiled: sized.compiled, tables }
+}
+
 export function createDslDevice(options: DslDeviceOptions, sampleRate: number): DslDevice {
   if (!(sampleRate > 0)) throw new Error(`invalid sample rate: ${sampleRate}`)
   options = { ...options, source: resolvePatchSource(options.source) }
-  const r = compileDsl(options.source)
-  if (!r.ok) throw new DslCompileError(r.error)
-  const compiled = r.compiled
+  const { compiled, tables } = compileWithTables(options.source, options.tables)
   const L = compiled.layout
   const mode = L.mode
   const inst = makeInstance(compiled)
@@ -110,6 +134,11 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
   const dv = new DataView(buf)
   const f64 = new Float64Array(buf)
   const i32 = new Int32Array(buf)
+  for (const t of L.tables) {
+    const data = tables[t.name]!.data
+    const at = t.offset >> 3
+    for (let i = 0; i < data.length; i++) f64[at + i] = data[i]!
+  }
   const params = resolveValues(compiled, options.params)
   const pSpecs = new Map<string, DslParam>(L.params.map((p) => [p.name, p]))
   const id = options.id ?? "dsl"

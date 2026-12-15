@@ -54,6 +54,8 @@ export function integrity(channels: Float32Array[], sampleRate: number) {
 export interface Probe {
   source?: string
   params?: Params
+  /** const-tables bindings for `source` ("builtin:<name>", asset sha256, literal samples); chain devices carry their own. */
+  tables?: Device["tables"]
   chain?: Device[]
   notes?: Note[]
   seconds?: number
@@ -81,6 +83,7 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
   const source = rawSource === undefined ? undefined : normalizeNewlines(rawSource)
   if (!Number.isFinite(seconds) || seconds < 0.05 || seconds > 8) throw Error("Probe duration must be 0.05..8 seconds")
   if (params && !source) throw Error("params requires source; chain devices have their own params")
+  if (request.tables && !source) throw Error("tables requires source; chain devices have their own tables")
   if (!chain.length && !source) throw Error("Supply PsychoScript source or an ordered device chain")
   if (chain.length > 16) throw Error("At most 16 chain devices")
   for (const d of chain) {
@@ -90,7 +93,7 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
   const devices = [...chain]
   if (source !== undefined) {
     describeDsl(source)
-    devices.unshift({ id: "probe-source", type: "dsl", source, params: params ?? {} })
+    devices.unshift({ id: "probe-source", type: "dsl", source, params: params ?? {}, ...(request.tables ? { tables: request.tables } : {}) })
   }
   const impulse = deviceKind(devices[0], options.plugins) === "effect"
   if (impulse) {

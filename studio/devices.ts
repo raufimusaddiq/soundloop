@@ -5,6 +5,7 @@
 import type { Device as ScoreDevice, Params } from "./types.ts"
 import { describe, divisionMs, resolveParams, satLatencyFrames, satOversample, SAT_HALFBAND_M, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
 import { createDslDevice, resolveDeviceSource } from "./dsp/device.ts"
+import type { TableBinding } from "./dsp/tables.ts"
 import { normalizeNewlines } from "./dsp/compiler.ts"
 import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
 import { createPluginDevice } from "./plugins/client.ts"
@@ -33,6 +34,7 @@ export interface DeviceBuildOptions {
   pack?: string // stock.multisampler pack id (needs `instrument`)
   sfzAsset?: string // stock.multisampler SFZ asset hash (needs `instrument`)
   chokeBus?: ChokeBus // cross-device off_by planning for one render
+  tables?: Record<string, TableBinding> // dsl: const-tables bindings (asset data already decoded by the host)
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
@@ -2572,7 +2574,7 @@ export function createDevice(type: string, params: Params, sampleRate: number, o
         throw new Error(`device ${options.id ?? "dsl"}: ${k} must be a finite number`)
       numeric[k] = v
     }
-    return createDslDevice({ source: options.source!, params: numeric, id: options.id ?? "dsl" }, sampleRate)
+    return createDslDevice({ source: options.source!, params: numeric, id: options.id ?? "dsl", tables: options.tables }, sampleRate)
   }
   if (type === "plugin") {
     if (typeof options.plugin !== "string" || !options.plugin.trim())
@@ -2609,10 +2611,10 @@ export function createScoreDevice(
   def: ScoreDevice,
   sampleRate: number,
   plugins?: PluginRuntimeOptions,
-  options: Pick<DeviceBuildOptions, "maxDelayMs" | "projectDir" | "irChannels" | "instrument" | "chokeBus"> = {},
+  options: Pick<DeviceBuildOptions, "maxDelayMs" | "projectDir" | "irChannels" | "instrument" | "chokeBus" | "tables"> = {},
 ): Device {
   return createDevice(def.type, def.params, sampleRate, {
-    instrument: options.instrument, chokeBus: options.chokeBus,
+    instrument: options.instrument, chokeBus: options.chokeBus, tables: options.tables ?? def.tables,
     preset: def.preset, sfz: def.sfz, pack: def.pack, sfzAsset: def.type === "stock.multisampler" ? def.asset : undefined,
     id: def.id, source: def.source, patch: def.patch, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
     maxDelayMs: options.maxDelayMs,

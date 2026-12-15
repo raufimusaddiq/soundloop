@@ -74,6 +74,8 @@ export interface Device {
   preset?: string
   pack?: string
   sfz?: string
+  /** dsl: bind `const tables` names — "builtin:<name>", an asset sha256 (optionally "asset:"-prefixed), a sample array, or { ref, frames }. */
+  tables?: Record<string, string | number[] | { ref?: string; data?: number[]; frames?: number }>
   plugin?: string
   version?: string
   state?: string
