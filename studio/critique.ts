@@ -1,7 +1,7 @@
 // Craft checklist computed purely from score JSON (PLAN §2e). No audio, no
 // imports from mixer.ts: device schema defaults are injected by the caller.
 import type { Note, Pattern, Score } from "./types.ts"
-import { barAtTick, barStartTick, normalizeSectionBars, sectionAtBar, sectionStarts } from "./score.ts"
+import { barAtTick, barStartTick, isQuietSection, normalizeSectionBars, sectionAtBar, sectionStarts } from "./score.ts"
 import { describeDsl } from "./dsp/compiler.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 
@@ -46,7 +46,6 @@ export interface CritiqueCheck {
 
 const PPQ = 960
 const BAR = 4 * PPQ
-const QUIET_ROLES = new Set(["intro", "breakdown", "outro", "interlude"])
 
 interface Ev {
   track: string
@@ -249,7 +248,7 @@ function evaluateTransitions(
   const starts = normalized ? normalized.slice(1).map((s) => s.bar)
     : authored?.length ? authored.slice(1)
     : Array.from({ length: Math.max(0, Math.floor((totalBars - 1) / 4)) }, (_, i) => 5 + i * 4)
-  const quietStarts = new Set((normalized ?? []).filter((s) => s.role === "breakdown" || s.role === "outro" || s.role === "intro").map((s) => s.bar))
+  const quietStarts = new Set((normalized ?? []).filter((s) => s.role === "breakdown" || s.role === "outro" || s.role === "intro" || s.role === "bridge" || s.role === "interlude").map((s) => s.bar))
   const bars = new Map<number, Map<string, Set<number>>>()
   for (const e of evs) {
     const bar = score ? barAtTick(e.at, score) : Math.floor(e.at / BAR) + 1
@@ -275,9 +274,8 @@ function evaluateTransitions(
       cues.push("onset gap")
     if ([...(next?.keys() ?? [])].some(id => !last?.has(id))) cues.push("entry")
     if ([...(last?.keys() ?? [])].some(id => !next?.has(id))) cues.push("exit")
-    const role = score ? sectionAtBar(score, start)?.role : undefined
     if (cues.length) marked.push(`${start}: ${cues.join("+")}`)
-    else if ((role && QUIET_ROLES.has(role)) || quietStarts.has(start)) quietSuppressed.push(start)
+    else if ((score && isQuietSection(score, start)) || quietStarts.has(start)) quietSuppressed.push(start)
     else unmarked.push(start)
   }
   const basis = provided || score?.sections?.length ? "authored sections" : "estimated four-bar phrases"
@@ -285,7 +283,7 @@ function evaluateTransitions(
     evidence: `${marked.length}/${starts.length} ${basis} with onset cues` +
       (marked.length ? ` (${marked.slice(0, 24).join("; ")})` : "") +
       (unmarked.length ? `; no cue at bars ${unmarked.slice(0, 24).join(", ")}` : "") +
-      (quietSuppressed.length ? `; quiet-role sections (intro/breakdown/outro/interlude) not penalized at bars ${quietSuppressed.slice(0, 24).join(", ")}` : ""),
+      (quietSuppressed.length ? `; quiet-role sections (intro/breakdown/outro/interlude/bridge, expectLift:false, or lower energyTarget) not penalized at bars ${quietSuppressed.slice(0, 24).join(", ")}` : ""),
     suggestion: "Check these entrances with impact or audition. Onset gaps are not proof of silence. Supply sectionBars to follow the intended form." }
 }
 

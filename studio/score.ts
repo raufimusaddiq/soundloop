@@ -39,7 +39,7 @@ const KEYS = {
   score: ["version", "bpm", "tempoMap", "meterMap", "sections", "patterns", "tracks", "devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"],
   tempoPoint: ["atTick", "bpm", "curve"],
   meterPoint: ["atTick", "numerator", "denominator"],
-  section: ["id", "name", "role", "startBar", "energyTarget"],
+  section: ["id", "name", "role", "startBar", "energyTarget", "expectLift"],
   pattern: ["id", "length", "notes"],
   note: ["id", "at", "duration", "pitch", "velocity"],
   track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "frozen"],
@@ -285,6 +285,20 @@ export function barAtTick(tick: number, score: MeterLike): number {
   }
 }
 
+/** Bar-start frames (bar 1 first) under the score's tempoMap + meterMap, up to
+ *  and including the first start at/after `totalFrames`. Undefined when the
+ *  score is plain constant-tempo 4/4 (callers keep the cheap constant grid). */
+export function scoreBarStartFrames(score: Pick<Score, "bpm" | "tempoMap" | "meterMap">, sampleRate: number, totalFrames: number): number[] | undefined {
+  if (!score.tempoMap?.length && !score.meterMap?.length) return undefined
+  const out: number[] = []
+  let tick = 0
+  do {
+    out.push(scoreTickToFrame(tick, score, sampleRate))
+    tick += meterTicksPerBar(meterAtTick(tick, score))
+  } while (out[out.length - 1]! < totalFrames && out.length < 4096)
+  return out
+}
+
 export function scoreBarToFrame(bar: number, score: Score, sampleRate: number): number {
   return scoreTickToFrame(barStartTick(bar, score), score, sampleRate)
 }
@@ -301,6 +315,17 @@ export function sectionAtBar(score: SectionLike, bar: number): ScoreSection | un
     found = s
   }
   return found
+}
+
+const QUIET_SECTION_ROLES = new Set(["intro", "breakdown", "outro", "interlude", "bridge"])
+/** True when a section at `bar` is an intentional pullback: quiet role, expectLift:false,
+ *  or an energyTarget below the preceding section's. Lift/attack warnings do not apply. */
+export function isQuietSection(score: SectionLike, bar: number): boolean {
+  const sec = sectionAtBar(score, bar)
+  if (!sec) return false
+  if (QUIET_SECTION_ROLES.has(sec.role) || sec.expectLift === false) return true
+  const prev = (score.sections ?? []).filter(s => s.startBar < sec.startBar).at(-1)
+  return sec.energyTarget !== undefined && prev?.energyTarget !== undefined && sec.energyTarget < prev.energyTarget
 }
 
 export function sectionAtTick(score: SectionLike, tick: number): ScoreSection | undefined {
@@ -353,6 +378,7 @@ function validateTempoMeterSections(s: Record<string, unknown>): void {
       last = p.startBar as number
       if (p.energyTarget !== undefined && (typeof p.energyTarget !== "number" || !Number.isFinite(p.energyTarget) || p.energyTarget < 0 || p.energyTarget > 1))
         throw Error("section energyTarget must be a number in 0..1")
+      if (p.expectLift !== undefined && typeof p.expectLift !== "boolean") throw Error("section expectLift must be a boolean")
       for (const k of ["id", "name"] as const) {
         if (p[k] !== undefined && (typeof p[k] !== "string" || !(p[k] as string).trim() || (p[k] as string).length > 256))
           throw Error(`section ${k} must be a non-empty string up to 256 chars`)

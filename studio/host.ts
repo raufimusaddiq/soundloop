@@ -29,7 +29,7 @@ import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { canonical, FIELD, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportProject } from "./session.ts"
-import { expandScore, meterAtTick, normalizeSectionBars, PPQ, scoreTickToFrame, sectionBarsOf } from "./score.ts"
+import { expandScore, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreTickToFrame, sectionBarsOf } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages, productionLoop } from "./workflow.ts"
@@ -277,6 +277,7 @@ export const SCORE_SCHEMA = {
           role: { type: "string", enum: ["intro", "verse", "prechorus", "chorus", "drop", "bridge", "breakdown", "outro", "interlude"] },
           startBar: { type: "integer", minimum: 1, maximum: MAX_TICK, description: "1-based; first section should start at 1" },
           energyTarget: { type: "number", minimum: 0, maximum: 1 },
+          expectLift: { type: "boolean", description: "false marks an intentional pre-drop pullback: no lift/attack-lift warnings" },
         },
       },
     },
@@ -1328,7 +1329,7 @@ export class Soundloop {
         throw Error(`master: cannot measure LUFS (${metrics.lufs.reason ?? "unknown"})`)
       // ponytail: retained-window ceiling trim matches bounceDetailed's enforceRetainedLimiterCeiling for master tap
       const rendered = {
-        taps: new Map<string, [Float32Array, Float32Array]>([["master", done.channels], ["premaster", cached.channels]]),
+        taps: new Map<string, [Float32Array, Float32Array]>([["master", done.channels], ["premaster", cached.premaster]]),
         plan: cached.plan,
         telemetry: {} as Record<string, { type: string; blocks: number; activeBlocks: number; activeShare: number; max: Record<string, number>; mean: Record<string, number> }>,
       }
@@ -1424,7 +1425,7 @@ export class Soundloop {
         { kind: "chain", ...chain },
       ] as EditInput["replace"],
     })
-    const preCentroid = perception.spectralCentroidHz(final.rendered.taps.get("premaster")!, sr)
+    const preCentroid = perception.spectralCentroidHz(cached.premaster, sr)
     const postCentroid = perception.spectralCentroidHz(final.rendered.taps.get("master")!, sr)
     const ratio = preCentroid !== null && postCentroid !== null && preCentroid > 0 ? postCentroid / preCentroid : null
     const shiftHz = preCentroid !== null && postCentroid !== null ? +(postCentroid - preCentroid).toFixed(3) : null
@@ -1772,7 +1773,8 @@ export class Soundloop {
           const result = await this.analysis(p, `fingerprint:${key}`, `${key}.fingerprint.json`, async () => {
             const { channels, sampleRate } = await audio(p, audioId)
             const grid = perception.fingerprintBars(channels, { sampleRate, bpm, bpmHint: bpm, sectionBars,
-              sections: sessionScore.sections, meter: meterAtTick(0, sessionScore) })
+              sections: sessionScore.sections, meter: meterAtTick(0, sessionScore),
+              barStartFrames: scoreBarStartFrames(sessionScore, sampleRate, channels[0].length) })
             return {
               revision, bpm: grid.bpm, beatsPerBar: grid.beatsPerBar, barMs: grid.barMs,
               bars: grid.bars, sections: grid.sections, boundaries: sectionBars ? "provided" : "estimated",
@@ -1809,7 +1811,8 @@ export class Soundloop {
         const roles = sectionBarsRaw ? normalizeSectionBars(sectionBarsRaw, 4096) : undefined
         const roleByBar = new Map((roles ?? []).map((s) => [s.bar, s.role]))
         const grid = perception.fingerprintBars(channels, { sampleRate, bpm, sectionBars,
-          sections: reviewScore.sections, meter: meterAtTick(0, reviewScore) })
+          sections: reviewScore.sections, meter: meterAtTick(0, reviewScore),
+          barStartFrames: scoreBarStartFrames(reviewScore, sampleRate, channels[0].length) })
         const { svg, png, waveform, spectrogram } = await renderSheet(channels, sampleRate, grid.sections)
         const vector = publish(p, Buffer.from(svg), "svg")
         const image = publish(p, png, "png")
@@ -1831,7 +1834,7 @@ export class Soundloop {
         ).map(bar => {
           const baselineBars = Math.min(3, bar - 1)
           const role = roleByBar.get(bar)
-          const quietRole = role === "breakdown" || role === "outro" || role === "intro"
+          const quietRole = role === "breakdown" || role === "outro" || role === "intro" || role === "bridge" || role === "interlude"
           const r = listening.impact(channels, sampleRate, reviewScore, bar, "original", 0, baselineBars, quietRole)
           for (const warning of r.warnings) warnings.push(`Bar ${bar}${role ? ` (${role})` : ""}: ${warning}`)
           return { bar, ...(role ? { role } : {}), baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,

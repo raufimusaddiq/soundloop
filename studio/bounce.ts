@@ -1389,17 +1389,26 @@ export async function bounce(score: Score, options: BounceOptions = {}): Promise
 }
 
 /**
- * One premaster capture for cached mastering: the mix *before* the master
- * rack, time-aligned exactly as `premaster` taps are in bounceDetailed
- * (latency-trimmed window, history pre-roll preserved). Returns null when
- * the score has no master rack inserts to bypass (nothing to cache).
+ * One capture for cached mastering: the signal entering the master's final
+ * `stock.limiter` (what `masterFinish` replays), time-aligned exactly as
+ * `premaster` taps are in bounceDetailed. Every master insert before that
+ * limiter (EQ, tape, compressor, ...) is rendered once here; only the limiter
+ * stage is iterated. `premaster` is the true pre-rack mix (for tonal checks).
+ * Returns null when the score has no master rack inserts (nothing to cache).
  */
-export async function bouncePremaster(score: Score, options: BounceOptions = {}): Promise<{ channels: [Float32Array, Float32Array]; plan: BouncePlan; telemetry: Record<string, DeviceTelemetry> } | null> {
-  const hasMasterInserts = (score.chains ?? []).some((c) => c.owner === "master" && c.order.some((id) => (score.devices ?? []).some((d) => d.id === id)))
-  if (!hasMasterInserts) return null
-  // ponytail: premaster tap on the unmodified score == premaster cache (master rack downstream only)
-  const rendered = await bounceDetailed(score, { ...options, tap: "master" }, ["premaster"])
-  return { channels: rendered.taps.get("premaster")!, plan: rendered.plan, telemetry: rendered.telemetry }
+export async function bouncePremaster(score: Score, options: BounceOptions = {}): Promise<{ channels: [Float32Array, Float32Array]; premaster: [Float32Array, Float32Array]; plan: BouncePlan; telemetry: Record<string, DeviceTelemetry> } | null> {
+  const devices = score.devices ?? []
+  const chain = (score.chains ?? []).find((c) => c.owner === "master")
+  const order = (chain?.order ?? []).filter((id) => devices.some((d) => d.id === id))
+  if (!chain || order.length === 0) return null
+  const lastId = chain.order[chain.order.length - 1]
+  const finalLimiter = devices.find((d) => d.id === lastId)?.type === "stock.limiter"
+  // Strip only the trailing limiter; devices before it are part of the cached signal.
+  const pre = finalLimiter ? chain.order.slice(0, -1) : chain.order
+  const stripped: Score = { ...score, chains: (score.chains ?? []).map((c) => c === chain ? { ...c, order: pre } : c) }
+  const rendered = await bounceDetailed(stripped, { ...options, tap: "master" }, ["master", "premaster"])
+  const premaster = rendered.taps.get("premaster")!
+  return { channels: rendered.taps.get("master")!, premaster, plan: rendered.plan, telemetry: rendered.telemetry }
 }
 
 // ---- cached-premster finishing stage: soft clip + true-peak limiter --------

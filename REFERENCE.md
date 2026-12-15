@@ -136,6 +136,11 @@ editable performances. Assign the returned patterns and pan positions to
 tracks and wire `cents` to `tune()` in the voice. `music.modulate(base, routes)`
 combines signed control curves into linear automation points. `lab` lists
 the exact arguments. No sample assets are required.
+`music.barTick(bar, score)` is the meterMap-aware `music.bar`: with a 4/4 -> 3/4 -> 4/4
+`meterMap` it returns the true tick of any bar (`music.bar` stays 4/4 only).
+Sections accept `expectLift: false` (or a lower `energyTarget` than the previous
+section, or role `bridge`) to mark an intentional pullback; `impact`, `review`
+and `critique` then skip lift/attack-lift warnings there.
 
 ```sh
 soundloop layers '{"session":"ID","fromBar":1,"untilBar":3}'

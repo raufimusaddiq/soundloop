@@ -819,6 +819,9 @@ export interface FingerprintOptions extends Options {
   beatsPerBar?: number
   /** Minimum bars between detected section boundaries (default 4). */
   barsPerSection?: number
+  /** Explicit bar-start frames (ascending, [0]=0) from the score's tempoMap + meterMap;
+   *  replaces the constant-bpm grid so sections land on the real audio timeline. */
+  barStartFrames?: number[]
 }
 
 export interface FingerprintSection {
@@ -917,7 +920,19 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
   }
   const barMs = (60000 / bpm) * beatsPerBar
   const barSamples = Math.max(1, Math.round((barMs * sr) / 1000))
-  const barCount = Math.max(1, Math.ceil(n / barSamples))
+  const grid = options.barStartFrames
+  if (grid && (!grid.length || grid[0] !== 0 || grid.some((f, i) => !Number.isFinite(f) || (i > 0 && f <= grid[i - 1]!))))
+    throw new TypeError("barStartFrames must be strictly ascending finite frames starting at 0")
+  // start sample of 0-based bar b (grid may end early: bars past it repeat the last bar length)
+  const startAt = (b: number): number => {
+    if (!grid) return b * barSamples
+    if (b < grid.length) return grid[b]!
+    const last = grid.length > 1 ? grid[grid.length - 1]! - grid[grid.length - 2]! : barSamples
+    return grid[grid.length - 1]! + (b - grid.length + 1) * last
+  }
+  const startMsAt = (b: number): number => grid ? (startAt(b) * 1000) / sr : b * barMs
+  let barCount = Math.max(1, Math.ceil(n / barSamples))
+  if (grid) { barCount = 1; while (startAt(barCount) < n) barCount++ }
   const durationMs = (n / sr) * 1000
 
   // K-weighted channels once for per-bar loudness-ish and per-section LUFS slices.
@@ -937,7 +952,7 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     const c = ch[ci]
     const kw = kWeighted?.[ci]
     for (let b = 0; b < barCount; b++) {
-      const from = b * barSamples, to = Math.min(n, (b + 1) * barSamples)
+      const from = startAt(b), to = Math.min(n, startAt(b + 1))
       if (from >= n) break
       let acc = 0, kacc = 0
       for (let i = from; i < to; i++) {
@@ -962,7 +977,8 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     for (let f = 0; f < frames; f++) {
       const s = f * TONE_HOP
       const center = s + (TONE_WIN >> 1)
-      const b = Math.min(barCount - 1, Math.floor(center / barSamples))
+      let b = grid ? 0 : Math.min(barCount - 1, Math.floor(center / barSamples))
+      if (grid) while (b + 1 < barCount && startAt(b + 1) <= center) b++
       powerSpectrum(ch, s, TONE_WIN, fp)
       const bandP = barBandPower[b]
       for (let k = 0; k <= half; k++) {
@@ -984,8 +1000,8 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     lufsOffset = zAbs
   }
   for (let b = 0; b < barCount; b++) {
-    const fromMs = b * barMs
-    const toMs = Math.min(durationMs, (b + 1) * barMs)
+    const fromMs = startMsAt(b)
+    const toMs = Math.min(durationMs, startMsAt(b + 1))
     const cnt = barSamplesN[b]
     const rmsDbfs = cnt > 0 && barEnergy[b] > 0 ? r3(10 * Math.log10(barEnergy[b] / cnt)) : null
     let lufs: number | null = null
@@ -1049,8 +1065,8 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
   for (let s = 0; s < starts.length; s++) {
     const barFrom = starts[s]
     const barTo = s + 1 < starts.length ? starts[s + 1] : barCount // exclusive
-    const fromMs = barFrom * barMs
-    const toMs = Math.min(durationMs, barTo * barMs)
+    const fromMs = startMsAt(barFrom)
+    const toMs = Math.min(durationMs, startMsAt(barTo))
     const fromS = Math.max(0, Math.floor((fromMs * sr) / 1000))
     const toS = Math.min(n, Math.ceil((toMs * sr) / 1000))
     let acc = 0, cnt = 0, p = 0, cn = 0

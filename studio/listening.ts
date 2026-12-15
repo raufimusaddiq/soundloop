@@ -2,7 +2,7 @@
 // measurements. Coincident notes and spectral overlap do not prove audibility.
 import { magnitudes } from "./perception.ts"
 import { EarBank, Masker, MaskingEvidence } from "./hearing.ts"
-import { barAtTick, barStartTick, bpmAtTick, expandScore, PPQ, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
+import { barAtTick, barStartTick, bpmAtTick, expandScore, isQuietSection, PPQ, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
 import type { Score } from "./types.ts"
 
 const BAR = 4 * PPQ
@@ -143,7 +143,7 @@ export function impact(ch: Float32Array[], sr: number, bpm: number | TempoScore,
   if (bars.full.deltaDb !== null && bars.full.deltaDb <= 0) warnings.push("Destination bar is no louder than the preceding bar")
   if (downbeat.full.deltaDb !== null && downbeat.full.deltaDb <= 0) warnings.push("No full-band attack lift at the downbeat")
   if (downbeat.low.deltaDb !== null && downbeat.low.deltaDb <= 0) warnings.push("No bass attack lift; check the buildup and tails")
-  const quietRole = quietSection || section?.role === "intro" || section?.role === "breakdown" || section?.role === "outro" || section?.role === "interlude"
+  const quietRole = quietSection || isQuietSection(s, bar)
   const filteredWarnings = quietRole ? warnings.filter(w => !w.includes("no louder") && !w.includes("attack lift")) : warnings
   return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat, sectionRole: section?.role ?? null,
     baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, warnings: filteredWarnings }

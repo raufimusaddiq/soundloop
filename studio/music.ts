@@ -1,7 +1,8 @@
 // PLAN.md §1 composition utilities: pure, deterministic, no I/O.
 // Note material is editable; conversions round to the nearest sample once
 // at the boundary (never accumulate rounded beat lengths).
-import type { Note, Pattern } from "./types.ts"
+import { barStartTick } from "./score.ts"
+import type { MeterPoint, Note, Pattern } from "./types.ts"
 
 export const PPQ = 960 // ticks per quarter; C4 = 60; bars start at 1
 
@@ -69,6 +70,12 @@ export function barToTick(bar: number, beatsPerBar = 4): number {
   integer(bar, 1, MAX_TICK, "bar")
   integer(beatsPerBar, 1, 64, "beatsPerBar")
   return (bar - 1) * beatsPerBar * PPQ
+}
+
+/** Meter-aware bar start tick: `src` is a score (its meterMap) or a meterMap array;
+ *  omitted/empty = 4/4 (same as barToTick). */
+export function barTick(bar: number, src?: { meterMap?: MeterPoint[] } | MeterPoint[] | null): number {
+  return barStartTick(bar, { meterMap: Array.isArray(src) ? src : src?.meterMap })
 }
 
 const LETTER_PITCH: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }
@@ -383,6 +390,12 @@ export const MUSIC_HELP = [
     signature: "music.bar(bar)",
     options: "1-based bar number, 4/4",
     returns: "tick index (bar 1 = 0, 3840 ticks per bar)",
+  },
+  {
+    name: "barTick",
+    signature: "music.barTick(bar, scoreOrMeterMap?)",
+    options: "1-based bar; pass `score` (or its meterMap) so 3/4, 6/8 etc. bars are counted at their real length",
+    returns: "tick index of the bar start; equals music.bar(bar) when the meter is 4/4",
   },
   {
     name: "swing",

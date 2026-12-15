@@ -36,6 +36,8 @@ two-bar preview.
      notes (i*480 ticks); tonic accepts pitch class "F", note name "F3" or
      MIDI number 53.
    - `music.bar(bar)` → tick (bar 1 = 0, 3840 ticks/bar).
+   - `music.barTick(bar, score)` → tick honoring `meterMap` (4/4 → 3/4 → 4/4);
+     same as `music.bar` when the meter is 4/4.
    - `music.swing(notes, ratio?)` delays offbeat eighths (ratio 0..0.5,
      default 1/3).
    - `music.humanize(notes, seed, {atTicks?, velocity?}?)` deterministic

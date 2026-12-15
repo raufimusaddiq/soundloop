@@ -63,7 +63,7 @@ export type DeviceKey =
 export interface TempoPoint { atTick: number; bpm: number; curve?: "step" | "linear" }
 export interface MeterPoint { atTick: number; numerator: number; denominator: number }
 export type SectionRole = "intro" | "verse" | "prechorus" | "chorus" | "drop" | "bridge" | "breakdown" | "outro" | "interlude"
-export interface ScoreSection { id?: string; name?: string; role: SectionRole; startBar: number; energyTarget?: number }
+export interface ScoreSection { id?: string; name?: string; role: SectionRole; startBar: number; energyTarget?: number; /** false: intentional pullback, skip lift/attack warnings */ expectLift?: boolean }
 /** Node id a sidechain key taps. */
 export function keyNodeId(key: DeviceKey): string {
   return "track" in key ? key.track : "bus" in key ? key.bus : key.return

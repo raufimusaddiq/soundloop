@@ -25,6 +25,7 @@ export async function script(source: string, score?: Score, review?: object) {
         scale: Host.fn(([key, mode]) => music.scale(
           typeof key === "number" ? key : String(key), String(mode))),
         bar: Host.fn(([bar]) => music.barToTick(Number(bar))),
+        barTick: Host.fn(([bar, src]) => music.barTick(Number(bar), (src ?? undefined) as Parameters<typeof music.barTick>[1])),
         swing: Host.fn(([notes, amount, options]) => music.swing(
           notes as Parameters<typeof music.swing>[0], amount === undefined ? undefined : Number(amount),
           (options ?? undefined) as Parameters<typeof music.swing>[2])),
