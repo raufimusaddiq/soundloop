@@ -73,6 +73,8 @@ export const modeling = {
     "waveguide(d.line,input,hz,feedback,damping)": "Fractional round-trip delay with signed reflection (-0.99999..0.99999) and high-frequency loss (0..1). Returns the new traveling signal. Allocate at least ceil(sr/minHz)+2.",
   },
   expression: {
+    "note.bendCents, note.expression": "Independent {from,to,ticks,at?} ramps relative to each onset. v.freq includes bend, v.pitch stays at the written MIDI pitch after transpose. v.expression scales the returned voice automatically.",
+    "s.bank[i]": "Declare const state={bank:[0,0,0]}; each fixed array contains 1..256 finite numbers. Integer indices only, checked before every access. Per-voice or per-effect history.",
     "tune(hz,cents)": "Continuous pitch offset. Combine player tuning, vibrato and gesture in cents.",
     "slew(previous,target,riseS,fallS,sr)": "Asymmetric one-pole smoothing. Assign the result back to a state field.",
     "dcBlock(input,previousInput,previousOutput,hz,sr)": "High-pass DC rejection. Store current input and output for the next frame, independently per channel.",

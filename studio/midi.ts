@@ -1,3 +1,5 @@
+import { MIDI_MAX_TRACKS } from "./capacity.ts"
+import { recoverable } from "./errors.ts"
 import { expandScore, PPQ } from "./score.ts"
 import type { Score } from "./types.ts"
 
@@ -41,6 +43,13 @@ function midiTrack({ name, notes }: { name: string; notes: { at: number; pitch: 
 
 export function encodeMidi(score: unknown): Buffer {
   const tracks = expandScore(score)
+  if (tracks.length > MIDI_MAX_TRACKS)
+    throw recoverable("MIDI_TRACK_LIMIT", `MIDI export supports at most ${MIDI_MAX_TRACKS} tracks (one channel each); the score has ${tracks.length}`, {
+      expected: { tracks: `1–${MIDI_MAX_TRACKS}` }, actual: tracks.length,
+      suggestions: ["Export a copy of the score with at most 16 tracks (merge or drop parts), or bounce audio stems instead."],
+    })
+  if (tracks.some(track => track.notes.some(n => n.bendCents || n.expression)))
+    throw Error("MIDI 1 export cannot preserve independent note ramps; bounce WAV or export a score copy without bendCents/expression")
   const bpm = (score as Score).bpm
   const tempo = Math.round(60_000_000 / bpm)
   const header = chunk("MThd", [0, 1, 0, tracks.length + 1, PPQ >> 8, PPQ & 255])

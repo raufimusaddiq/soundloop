@@ -27,10 +27,31 @@ export const topics = {
     actions: [
       "Write the phrase contour first. Contrast held and separated notes with gate duration, attack, timbre and release, not just gain.",
       "For a section, use music.players with independent timing, tuning and placement. Use music.modulate for gestures; gainDb lanes are absolute.",
+      "For an independent scoop on one note use bendCents:{from:-200,to:0,ticks:120}; expression:{from:0.5,to:1,ticks:240} swells only that voice. Integrate v.freq into phase when pitch changes.",
       "Compare repeated entrances and releases in context. Keep deliberate unisons and silences.",
     ],
     evidence: "Check per-note early/late spectra, velocity response and attack alignment against the intended articulation.",
     tools: ["probe", "layers", "transients", "audition"],
+  },
+  drums: {
+    question: "How hard is each hit driving the bus?",
+    actions: [
+      "Probe stock.drum with MIDI pitch 36 and the intended velocity. At full velocity pitchHz is the base; each octave doubles it. The initial sweep can be higher.",
+      "Hit amplitude scales by velocity/127. velPitch and velDecay also change pitch and duration. Body, noise and overlapping voices add; there is no automatic peak normalization.",
+      "Compare hit, bus and master in mix. Lower track gain or insert stock.gain before saturation if stacked peaks drive the limiter. Check attacks and bass interaction at the same bar.",
+    ],
+    evidence: "Use help probe, help phase and help transients for JSON examples. Phase renders two track IDs directly; transients reads the mix WAV at a track's scheduled attacks.",
+    tools: ["device", "probe", "mix", "phase", "transients", "master"],
+  },
+  vocals: {
+    question: "Where can a voice fit without sacrificing the arrangement?",
+    actions: [
+      "Run vocalSpace on an instrumental WAV over the verse and hook. Set lowHz/highHz to suit the voice. Compare absolute center level as well as the share of energy in the center.",
+      "For actual vocal masking supply a separate aligned vocalAudio WAV ID at intended mix gain. Without it the result measures occupancy, not intelligibility.",
+      "Inspect mix and audibility for the busiest windows. Compare a changed voicing, timing, placement or send before applying broad EQ.",
+    ],
+    evidence: "Use the same bar range and playback level. vocalSpace timestamps are relative to that selection. Null indicates missing signal or no isolated vocal.",
+    tools: ["vocalSpace", "mix", "audibility", "contribution", "audition"],
   },
   layering: {
     question: "Which parts add a new line, color, pulse or depth?",
@@ -47,11 +68,11 @@ export const topics = {
     actions: [
       "Set direct versus reflected level and arrival time separately. Test early paths with reflect and an impulse; use a wet return for the tail.",
       "Compare first arrival, C80 early/late balance and center time in probe.impulseResponse. On a mix use contribution.depth and hearing.spatial instead of guessing source distance.",
-      "Check the return in a sparse gap and under the full mix. Remove the return node for A/B; bypassing a wet insert may expose dry audio.",
+      "Check return audibility in a sparse gap and under the full mix. Remove the return node for A/B; bypassing a wet insert may expose dry audio. stock.delay.time accepts milliseconds or divisions such as 1/8, 1/8. or 3/16.",
       "Compare stereo and mono. High correlation can be intentional; investigate cancellation before increasing width.",
     ],
     evidence: "Return level, residual by frequency, mono change and tail decay. No fixed stereo target.",
-    tools: ["probe", "contribution", "translation", "phase"],
+    tools: ["probe", "audibility", "contribution", "translation", "phase"],
   },
   mixing: {
     question: "What competes with the foreground in the same place and time?",

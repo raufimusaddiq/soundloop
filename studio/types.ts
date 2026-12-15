@@ -1,9 +1,13 @@
+/** One linear gesture relative to a note's onset. Endpoints hold outside the ramp. */
+export interface NoteRamp { from: number; to: number; ticks: number; at?: number }
 export interface Note {
   id: string
   at: number
   duration: number
   pitch: number
   velocity: number
+  bendCents?: NoteRamp
+  expression?: NoteRamp
 }
 export interface Pattern { id: string; length: number; notes: Note[] }
 export interface Clip { pattern: string; at: number; repeats: number; transpose: number }

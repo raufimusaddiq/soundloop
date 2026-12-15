@@ -49,6 +49,53 @@ sizes are compile-time numeric constants. Top-level allows only `const params`, 
 `const delays`, `const polyphony`, `function voice` **or** `function process`, plus small pure
 helper functions.
 
+## Independent note gestures and DSP arrays
+
+Use per-note ramps instead of a shared pitch lane when notes overlap. For
+example, this score note slides into A4 over 120 ticks, then eases down to
+half amplitude starting 480 ticks into the note:
+
+```json
+{"id":"scoop","at":0,"pitch":69,"velocity":100,"duration":960,
+ "bendCents":{"from":-400,"to":0,"ticks":120},
+ "expression":{"from":1,"to":0.5,"at":480,"ticks":240}}
+```
+
+`at` on a ramp is relative to the note (default 0), `ticks` is positive.
+The endpoints hold before and after the linear ramp, including through
+release. Bend in cents (−4800…4800) affects `v.freq`; `v.pitch` stays at the
+scheduled MIDI pitch. Expression (0…1) multiplies the voice output **once**
+automatically. Use `v.expression` to drive tone as well, or `v.bendCents`
+to control additional modulation. Integrate instantaneous frequency into
+phase instead of multiplying a changing frequency by `v.age`.
+
+Stock synth, sampler and pitched drum components also follow bends;
+noise-only claps have no pitch to change. All stock voices follow expression.
+Plugin instruments and MIDI 1 export reject independent ramps rather than
+silently dropping them. Save the score with `pack` for editable playback.
+
+Fixed numeric arrays in `state` support oscillator banks and per-mode
+filter histories without allocating in the sample loop:
+
+```js
+const state = { phase: [0,0,0], ratios: [1,2,3.02] }
+function voice(v,p,s,d) {
+  let x = 0
+  for (let i=0; i<3; i++) {
+    s.phase[i] = fract(s.phase[i] + v.freq*s.ratios[i]/v.sr)
+    x += Math.sin(2*Math.PI*s.phase[i])/(i+1)
+  }
+  return 0.25*x*v.vel*adsr(v,0.005,0.2,0.5,0.25)
+}
+```
+
+Use 1…256 finite initial values per array. Indices must be integers from
+0 to length−1. Invalid literal indices fail compilation; invalid dynamic
+indices stop processing with `DSP_ARRAY_INDEX`. Reads, writes, compound
+assignments and increments support indexing. Arrays reset on each voice
+allocation; effects retain one bank per instance. `dsl` returns `stateArrays`
+with lengths. Array memory and indexing count toward the existing limits.
+
 ## Modeling and space
 
 `lab` lists signatures and units. The building blocks below run inside
@@ -144,7 +191,7 @@ functions with the same name.
 
 ## Allowed subset
 
-Values are f64 numbers. No runtime objects, arrays, strings, booleans-as-values beyond 1/0,
+Values are f64 numbers. No dynamic objects, dynamic arrays, strings, booleans-as-values beyond 1/0,
 or functions.
 
 - **Literals**: numeric literals; `true`/`false` become 1/0. Strings are only allowed in
@@ -180,7 +227,7 @@ or functions.
     `readDelay` reads at `writePointer - samples` and `writeDelay` stores at the pointer then
     advances it; `writeDelay` returns `x`
 - **Objects**: `p.<param>` (read-only), `s.<state>` (read/write), `d.<delay>` only as the
-  first argument to delay or physical modeling functions, `v.freq/pitch/gate/vel/age/duration/releaseAge/sr/bpm` in voice mode,
+  first argument to delay or physical modeling functions, `v.freq/pitch/bendCents/expression/gate/vel/age/duration/releaseAge/sr/bpm` in voice mode,
   `ctx.sr/bpm/sidechainL/sidechainR` in effect mode. No other property access.
 - **Helpers**: top-level `function name(a, b, ...) { ... return expr }` with numeric parameters
   and return value, compiled as Wasm functions. Helpers cannot touch `p/s/v/d/ctx` or the
@@ -193,7 +240,7 @@ or functions.
   in seconds, `releaseAge` seconds since gate-off (zero while held), `sr` sample rate, `bpm` context
   tempo. Voice slots allocate the first free slot or steal the oldest active voice.
 - **Rejected with line:col + hint**: closures/arrows, nested functions, while/do/switch/try,
-  arrays/objects at runtime, strings, optional/spread calls, unknown identifiers/functions/
+  dynamic arrays/objects at runtime, strings, optional/spread calls, unknown identifiers/functions/
   params/state/delays, wrong arity, mode mismatches, non-constant loop bounds, recursive or
   cyclic helper calls, expanded per-sample work over budget, source > 32 KB, memory > 16 MB,
   polyphony > 32.

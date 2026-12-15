@@ -1,7 +1,9 @@
-import type { Pattern, Score, Track } from "./types.ts"
+import type { Note, Pattern, Score, Track } from "./types.ts"
 import { closest, MAX_LISTED, recoverable } from "./errors.ts"
 
 export const PPQ = 960
+/** Audio track capacity per score. Downstream per-track work (render state, streaming meters, masking pairs) is budgeted against this. */
+export const MAX_TRACKS = 64
 
 /** Authored section starts are 1-based; the last section runs to the end. */
 export function sectionStarts(bars: number[], totalBars: number): number[] {
@@ -16,7 +18,7 @@ const MAX_NOTES = 100_000
 const KEYS = {
   score: ["version", "bpm", "patterns", "tracks", "devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"],
   pattern: ["id", "length", "notes"],
-  note: ["id", "at", "duration", "pitch", "velocity"],
+  note: ["id", "at", "duration", "pitch", "velocity", "bendCents", "expression"],
   track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
   device: ["id", "type", "asset", "source", "plugin", "version", "state", "binaryDigest", "params", "key"],
@@ -122,7 +124,7 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
   integer(s.bpm, 30, 300, "bpm")
   const patterns = indexed(s.patterns, "pattern")
   const tracks = indexed(s.tracks, "track")
-  integer(tracks.size, 1, 16, "track count")
+  integer(tracks.size, 1, MAX_TRACKS, "track count")
   for (const key of ["devices","chains","sends","returns","buses","automation","assets","packages"]) {
     if (s[key] === undefined) continue
     const rows = indexed(s[key], key)
@@ -168,6 +170,19 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
           suggestions: [`Set duration to ${pattern.length - n.at} or less, or lengthen pattern ${JSON.stringify(pattern.id)} to ${n.at + n.duration}.`] })
       integer(n.pitch, 0, 127, `${at}: pitch`)
       integer(n.velocity, 1, 127, `${at}: velocity`)
+      for (const key of ["bendCents", "expression"] as const) {
+        const ramp = n[key]
+        if (ramp === undefined) continue
+        const field = `${at}: ${key}`
+        asRecord(ramp, field)
+        checkKeys(ramp, ["from", "to", "at", "ticks"], field)
+        integer(ramp.at === undefined ? 0 : ramp.at, 0, MAX_TICK, `${field}.at`)
+        integer(ramp.ticks, 1, MAX_TICK - (ramp.at ?? 0), `${field}.ticks`)
+        const [lo, hi] = key === "bendCents" ? [-4800, 4800] : [0, 1]
+        for (const v of [ramp.from, ramp.to]) if (!Number.isFinite(v) || v < lo || v > hi)
+          throw recoverable("NOTE_RANGE", `${field} endpoints must be within ${lo}..${hi}`, {
+            entity, expected: { from: [lo, hi], to: [lo, hi] }, actual: v })
+      }
     }
   }
   let count = 0
@@ -279,7 +294,7 @@ export function validateScore(score: unknown): Score {
   return score as Score
 }
 
-export interface ExpandedNote { at: number; duration: number; pitch: number; velocity: number }
+export type ExpandedNote = Omit<Note, "id">
 export interface ExpandedTrack { id: string; name: string; notes: ExpandedNote[] }
 
 export function expandScore(score: unknown): ExpandedTrack[] {
@@ -294,7 +309,8 @@ export function expandScore(score: unknown): ExpandedTrack[] {
         const start = clip.at + i * p.length
         for (const n of p.notes)
           notes.push({ at: start + n.at, duration: n.duration,
-            pitch: n.pitch + clip.transpose, velocity: n.velocity })
+            pitch: n.pitch + clip.transpose, velocity: n.velocity,
+            ...(n.bendCents && { bendCents: n.bendCents }), ...(n.expression && { expression: n.expression }) })
       }
     }
     return { id, name, notes: notes.sort((a, b) => a.at - b.at) }

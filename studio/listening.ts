@@ -2,7 +2,7 @@
 // measurements. Coincident notes and spectral overlap do not prove audibility.
 import { magnitudes } from "./perception.ts"
 import { EarBank, Masker, MaskingEvidence } from "./hearing.ts"
-import { expandScore, PPQ, tickToFrame } from "./score.ts"
+import { expandScore, MAX_TRACKS, PPQ, tickToFrame } from "./score.ts"
 import type { Score } from "./types.ts"
 import { closest, recoverable } from "./errors.ts"
 import { disclose, INTENT_HELP, judge, parseIntent, rulesFor, warningText, type Intent, type RuleEvidence, type RuleId } from "./rules.ts"
@@ -306,7 +306,9 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
     const phrase = (bar: number) => {
       const lo = (bar - 1) * BAR, hi = lo + length * BAR
       return track.notes.filter(n => n.at < hi && n.at + n.duration > lo)
-        .map(n => [n.at - lo, n.duration, n.pitch, n.velocity])
+        .map(n => [n.at - lo, n.duration, n.pitch, n.velocity,
+          n.bendCents?.from, n.bendCents?.to, n.bendCents?.at ?? 0, n.bendCents?.ticks,
+          n.expression?.from, n.expression?.to, n.expression?.at ?? 0, n.expression?.ticks] as const)
     }
     const a = phrase(againstBar), b = phrase(fromBar)
     if (!a.length && !b.length) return []
@@ -325,7 +327,7 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
     warning: repeated && resolved !== "sustain"
       ? "All active parts repeat their notes. Check whether automation or sound design supplies the contrast." : null,
     ...(resolved ? { intent: resolved, ...(repeated && resolved === "sustain" ? { note: "Repetition matches intent sustain." } : {}) } : {}),
-    method: "Expanded score: relative timing, duration, pitch and velocity. Excludes muted and solo-excluded tracks; frozen audio is unknown." }
+    method: "Expanded score: relative timing, duration, pitch, velocity and note ramps. Excludes muted and solo-excluded tracks; frozen audio is unknown." }
 }
 
 /** Describe written parts rather than inferring performers from track names.
@@ -333,8 +335,8 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
 export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: string[]) {
   if (untilBar !== undefined) barRange(score.bpm, 48000, fromBar, untilBar)
   if (!Number.isSafeInteger(fromBar) || fromBar < 1) throw Error("fromBar must be a positive integer")
-  if (tracks && (!tracks.length || tracks.length > 32 || new Set(tracks).size !== tracks.length ||
-    !tracks.every(id => score.tracks.some(t => t.id === id)))) throw Error("Choose 1..32 distinct track IDs")
+  if (tracks && (!tracks.length || tracks.length > MAX_TRACKS || new Set(tracks).size !== tracks.length ||
+    !tracks.every(id => score.tracks.some(t => t.id === id)))) throw Error(`Choose 1..${MAX_TRACKS} distinct track IDs`)
   const start = (fromBar - 1) * BAR, end = untilBar === undefined ? Infinity : (untilBar - 1) * BAR
   const solo = score.tracks.some(t => t.solo)
   const tolerance = Math.round(0.035 * PPQ * score.bpm / 60)
@@ -372,7 +374,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     return [{ attacks, source, row }]
   })
   const pairs = []
-  const selected = parts.slice(0, 32)
+  const selected = parts
   for (const [i, a] of selected.entries()) for (const b of selected.slice(i + 1)) {
     let j = 0, matched = 0, unison = 0, parallel = 0, contrary = 0, stationary = 0
     let prevA = -1, prevB = -1
@@ -415,7 +417,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
       ({ lowMidi: octave * 12, highMidi: Math.min(127, octave * 12 + 11), noteTicks })) }
   return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen,
     density,
-    parts: selected.map(p => p.row), pairs: pairs.slice(0, 32), truncated: parts.length > 32 || pairs.length > 32,
+    parts: selected.map(p => p.row), pairs: pairs.slice(0, 32), truncated: pairs.length > 32,
     method: "Density counts written gates, excluding release and frozen audio, to untilBar or last note. Matched attacks compare top notes within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition." }
 }
 

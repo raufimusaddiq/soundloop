@@ -160,6 +160,42 @@ the power of the difference signal separately. A negative change is possible
 through cancellation or downstream processing. A null dB ratio means the
 numerator or denominator had no energy.
 
+## Per-note expression, audibility and vocal space
+
+`soundloop guide performance` explains per-note `bendCents` and `expression`.
+Use the [gesture and fixed-array examples](studio/dsp/README.md#independent-note-gestures-and-dsp-arrays)
+with `probe` or your own score. `guide drums` explains how MIDI pitch,
+velocity, noise and stacked hits affect `stock.drum`. `help phase`, `help
+transients`, `help probe` and `help vocalSpace` include JSON examples in
+`inputSchema.examples`, also available through MCP `tools/list`.
+
+```sh
+soundloop audibility '{"session":"ID","node":"hall","fromBar":3,"untilBar":5}'
+soundloop audibility '{"session":"ID","effect":"echo","fromBar":3,"untilBar":5,"profile":"phone"}'
+soundloop vocalSpace '{"session":"ID","audio":"INSTRUMENTAL_ID","fromBar":3,"untilBar":11}'
+soundloop vocalSpace '{"session":"ID","audio":"INSTRUMENTAL_ID","vocalAudio":"VOCAL_ID","fromBar":3,"untilBar":11,"lowHz":300,"highHz":5000}'
+```
+
+**Audibility** renders the full and bypassed master over up to 8 seconds.
+`node` removes outgoing audio from a track, bus or return; `effect` bypasses
+one insert. Choose exactly one. `audibility` returns numbers only;
+`contribution` includes the same estimates and a playable A/B. `profile`
+applies to the estimate, not the A/B WAV. The residual includes downstream
+processing. A tiny change can come from a quiet source, a gap in its part
+or routing. Compare `relativeToRestDb`, `atRiskShare` and `exposedWindowShare`
+before changing gain. The masking model compares channels independently;
+test mono if separation relies on panning. Results are hypotheses, not proof.
+
+**Vocal space** reads a mono/stereo instrumental WAV, up to 32 seconds per
+selection. The default 250–4000 Hz region is adjustable. Compare `centerDbfs`
+and `centerShareOfBand` across 250 ms windows, relative to the selection.
+The center is the mid signal, so even a hard-panned sound contributes.
+Use `audioStartBar` when frame zero of the file is an excerpt. Optionally
+provide a different, time-aligned isolated vocal WAV at the same sample rate
+and intended mix level. `vocalAgainstBed` estimates full-band masking of its
+center channel. Without a vocal this field is null; no intelligibility or
+genre score is assigned.
+
 ## Perceptual analysis
 
 `probe`, `timbre.tracks[]` and `review` include `hearing`. For a short
@@ -264,7 +300,10 @@ soundloop fingerprint '{"session":"ID","audio":"WAV","sectionBars":[1,5,13,17,29
 soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"profile":"phone"}' --play
 ```
 
-`phase` and `masking` render aligned track taps. The other audio checks read
+`phase` and `masking` render aligned track taps. `masking` compares 2–16
+tracks per call; with more than 16 tracks and no `tracks` argument it uses the
+tracks sounding in the range when that is 2–16 (reported in `selection`),
+otherwise it fails with `TOO_MANY_TRACKS` and guidance. The other audio checks read
 an existing WAV. For `critique`, `preflight` and `fingerprint`, supply
 `sectionBars` starting with 1 for the intended form rather than estimated
 boundaries. `impact.baseline.full.barLiftDb` excludes the quiet gap at the
@@ -285,8 +324,10 @@ soundloop compare-files take-a.wav take-b.wav
 `channels`, `sampleRate`, `blockAlign`, exact `frames`, `dataBytes`,
 unrounded `durationMs` and whether the header is `extensible`. Files with
 duplicate `fmt `/`data` chunks, a mismatched block alignment or a partial
-final frame are rejected. Cached `inspect` reports are versioned, so older
-cache entries without `file` are recomputed.
+final frame are rejected. Cached `inspect` and `compare` reports are
+versioned (v3 follows the true-peak meter version), so older cache entries,
+including those without `file` or measured with the 12-tap true-peak meter,
+are recomputed.
 
 [How to interpret these checks](skills/soundloop/references/score-first.md).
 
@@ -451,7 +492,9 @@ Edit `studio/house.js`
 to change the kick and bass patterns. The host validates the score, expands
 clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
 The first slice uses constant integer BPM, 4/4, 960 ticks per quarter and
-one channel per track (up to 16). Same-pitch overlaps on a track are rejected.
+one channel per track. MIDI export is limited to 16 tracks (`MIDI_TRACK_LIMIT`
+names the count; channels never wrap); scores themselves hold up to 64 tracks.
+Same-pitch overlaps on a track are rejected.
 
 ## Optional audio render demo
 
@@ -510,3 +553,55 @@ Notes are `[startBeat, lengthBeats, midiPitch, velocity0to1]`. The end of
 the score cuts tails. Voices: keys, bass, kick, hat (unpitched). Edits merge
 objects, replace arrays and delete keys with null. Invalid edits roll back.
 This is a small mono synth, not a plugin host or a perceptual listening model.
+
+## True peak, 64 tracks and per-window dynamics
+
+**True peak.** Every dBTP number (`inspect`, `inspect-file`, `verify`,
+`compare`, `tapMetrics`, streaming `mix` taps, the stock limiter's detector and
+the final `bounce` ceiling trim) now comes from one 4x polyphase meter
+(`TRUE_PEAK_PHASES`, `TruePeakMeter` in `studio/perception.ts`): 128-tap
+Kaiser(β=8) windowed sinc, 32 taps per phase, silence-padded at the end. The
+earlier 12-tap meter rolled off near Nyquist and read dense masters about 1.4 dB
+low (`Falling-Lights.wav` −1.03 dBTP). Calibration, all 48 kHz:
+
+| File | Sample peak | New meter | FFmpeg `ebur128=peak=true` | 16x 64-tap reference |
+| --- | --- | --- | --- | --- |
+| Falling-Lights | −1.03 dBFS | +0.46 dBTP | +0.4 | +0.98 |
+| Glasshouse-Sermon | −1.03 dBFS | −0.81 dBTP | −0.8 | −0.78 |
+
+The meter agrees with FFmpeg within 0.1 dB on both files. The
+high-resolution reference is higher on Falling-Lights because that render has
+energy right at Nyquist, which any 4x BS.1770 meter, including FFmpeg's,
+band-limits. On band-limited material the meter stays within 0.05 dB above and
+0.25 dB below the reference in the tested cases. Results are chunk-size invariant and bit-identical
+between whole-buffer and streaming use (`studio/truepeak.property.test.ts`).
+At 48 kHz, limiter lookahead of 1 ms or more observes the whole 32-sample support.
+`status` requires a new `verify` when a true-peak check used the old meter. Re-run
+`master` or `bounce` on renders made before this change: the limiter now sees
+the higher peaks and may reduce gain more. Opt-in calibration against FFmpeg:
+`SOUNDLOOP_FFMPEG=/path/to/ffmpeg bun test studio/truepeak.property.test.ts`.
+
+**Track capacity.** A score holds 1–64 tracks (`MAX_TRACKS` in
+`studio/score.ts`, the `tracks` schema `maxItems`, validation message
+`track count must be an integer in 1..64`). Render state, delay lines and the
+streaming meters scale with node count inside the existing render memory budget
+(`planRenderMemory` still rejects over-budget requests). Limits that stay lower
+are explicit: `masking` 2–16 tracks (pairwise), `midi` 16 tracks, `layers`
+`tracks` filter 64. Neither tool truncates silently.
+
+**Per-window dynamics.** `mix` returns `dynamics` and `master` returns
+`gainReduction.dynamics` when a compressor or limiter reduced gain by 0.1 dB or
+more. The selection is cut into at most 64 windows of at least 100 ms. Rows are
+`[startMs, grDb, atMs, triggerMs]` (`fields`): the strongest reduction in the
+window, the output moment that carried it and the input moment that demanded it,
+both aligned to the score timeline and relative to the selection start, so a
+4 ms limiter lookahead does not displace the reduction from its peak. Limiter
+triggers are the true-peak centre that last pulled the gain down; compressor
+triggers are the loudest detector sample in the same 256-frame block. `key` names
+a sidechain source. `devices` lists the 12 strongest devices (≤24 rows each,
+`truncated` when cut); `clusters` merges adjacent active windows on `premaster`
+and `master` into peak clusters, strongest first. The final window can be
+shorter than 100 ms. Per-device `max`, `mean` and `activeShare` are still
+block statistics, not averages of window peaks. Windows are stored with
+cached stems, so cache hits, streaming `mix` and full renders report identical
+values; a few hundred bytes per device are counted in `dynamicsBytes`.

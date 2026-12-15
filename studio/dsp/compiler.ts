@@ -43,6 +43,7 @@ export interface DslDescription {
   polyphony: number
   params: DslParam[]
   state: string[]
+  stateArrays: Record<string, number>
   delays: Record<string, number>
 }
 
@@ -102,7 +103,9 @@ export const MAX_VOICES = 32
 export const MAX_REPEAT = 64
 export const MAX_BLOCK = 1024
 export const MAX_EVENTS = 512
-export const EVENT_STRIDE = 32
+// Four event scalars followed by two [from, delta, startFrame, inverseFrames] ramps.
+export const EVENT_STRIDE = 96
+const BEND = 80, EXPRESSION = 112, VOICE_HEADER = 144
 const HEADER = 64
 const EVENTS_OFFSET = HEADER
 const PARAMS_OFFSET = align8(EVENTS_OFFSET + MAX_EVENTS * EVENT_STRIDE)
@@ -113,10 +116,10 @@ const MAX_OPS = 250_000
 export const MAX_SAMPLE_OPS = 50_000
 // Fixed overhead model for the generated process() wrapper and voice spawn/init.
 // Counted in the same abstract "operations" as staticWork() (AST nodes/unrolled body ops).
-const VOICE_FRAME_OPS = 8 // per voice per sample: slot addrs, active/age checks, age update, sum
+const VOICE_FRAME_OPS = 48 // includes independent bend and expression interpolation
 const EVENT_FRAME_OPS = 8 // per sample: event-due loop check
 const EFFECT_FRAME_OPS = 8 // per sample: process() call + loop + input/output moves
-const SPAWN_BASE_OPS = 32 // voice scan setup + header fields (freq/dur/vel/rel/seed)
+const SPAWN_BASE_OPS = 56 // voice scan setup + header fields and ramp copies
 const SPAWN_SCAN_PER_VOICE_OPS = 6 // free/oldest slot scan per polyphony slot
 const SPAWN_STATE_OP = 2 // state init store per state variable
 const SPAWN_DELAY_SETUP_OPS = 4 // delay ptr reset + clear-loop scaffolding
@@ -126,7 +129,7 @@ const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "a
 const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "readDelay", "writeDelay"]
 const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36], ["coupledBody", 360]])
 // v.pitch is the scheduled MIDI note number (after clip transpose), not Hz.
-const VOICE_FIELDS = ["freq", "pitch", "gate", "vel", "age", "duration", "releaseAge", "sr", "bpm"]
+const VOICE_FIELDS = ["freq", "pitch", "bendCents", "expression", "gate", "vel", "age", "duration", "releaseAge", "sr", "bpm"]
 const RESERVED_TOP = ["params", "state", "delays", "polyphony", "Math", "voice", "process"]
 const IMPORT_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow"]
 const impIndex: Record<string, number> = { sin: 0, cos: 1, tan: 2, tanh: 3, exp: 4, log: 5, pow: 6 }
@@ -266,6 +269,7 @@ class Compiler {
   private state: { name: string; initial: number }[] = []
   private delays: { name: string; max: number }[] = []
   private stateIdx = new Map<string, number>()
+  private arrays = new Map<string, { offset: number; length: number }>()
   private paramIdx = new Map<string, number>()
   private delayIdx = new Map<string, number>()
   private delayLayout: DelayLayout[] = []
@@ -325,7 +329,8 @@ class Compiler {
       kind: this.mode,
       polyphony: this.polyphony,
       params: this.params.map((p) => ({ ...p })),
-      state: this.state.map((s) => s.name),
+      state: [...this.stateIdx.keys()],
+      stateArrays: Object.fromEntries([...this.arrays].map(([name, a]) => [name, a.length])),
       delays: Object.fromEntries(this.delays.map((d) => [d.name, d.max])),
     }
     return { bytes, layout: this.layout, description, work: this.work }
@@ -433,6 +438,19 @@ class Compiler {
             sawState = true
             for (const e of this.objectEntries(d.init, "state")) {
               if (this.stateIdx.has(e.key)) this.fail(e.keyNode, `duplicate state "${e.key}"`)
+              if (e.value.type === "ArrayExpression") {
+                const elements = e.value.elements
+                if (!elements.length || elements.length > 256)
+                  this.fail(e.value, `state.${e.key} needs 1..256 finite numeric entries`)
+                this.arrays.set(e.key, { offset: this.state.length * 8, length: elements.length })
+                for (const [i, item] of elements.entries()) {
+                  const name = `${e.key}[${i}]`
+                  const initial = this.constNum(item, name)
+                  if (!Number.isFinite(initial)) this.fail(e.value, `state.${name} must be finite`)
+                  this.state.push({ name, initial })
+                }
+                continue
+              }
               const init = this.constNum(e.value, `state.${e.key} initial value`)
               if (!Number.isFinite(init)) this.fail(e.value, `state "${e.key}" initial value must be finite`)
               this.stateIdx.set(e.key, this.state.length)
@@ -678,7 +696,7 @@ class Compiler {
         return n
       }
       case "MemberExpression":
-        return 1
+        return node.computed ? 16 + this.staticWork(node.property, memo, visiting) : 1
       case "Identifier":
       case "Literal":
       case "ThisExpression":
@@ -754,7 +772,7 @@ class Compiler {
       return { ...d, ptrRel, bufRel }
     })
     const regionSize = aligned(add(delaysStart, delayBytes))
-    const voiceStride = this.mode === "instrument" ? aligned(add(64, regionSize)) : 0
+    const voiceStride = this.mode === "instrument" ? aligned(add(VOICE_HEADER, regionSize)) : 0
     const stateEnd = add(stateBase, this.mode === "instrument" ? mul(this.polyphony, voiceStride) : regionSize)
     let cursor = aligned(stateEnd)
     const allocBuf = (): number => { const o = cursor; cursor = budget(add(cursor, MAX_BLOCK * 8)); return o }
@@ -944,6 +962,10 @@ class Compiler {
     asm.localGet(base); asm.f64Const(2); asm.localGet(arg); asm.call(impIndex.pow!); asm.f64Const(440); asm.mul(); asm.storeF64(24)
     // pitch = ev.pitch (MIDI note number, unused header slot 48)
     asm.localGet(base); asm.localGet(0); asm.loadF64(8); asm.storeF64(48)
+    asm.localGet(base); asm.localGet(base); asm.loadF64(24); asm.storeF64(72) // unbent Hz
+    for (let i = 0; i < 64; i += 8) {
+      asm.localGet(base); asm.localGet(0); asm.loadF64(32 + i); asm.storeF64(BEND + i)
+    }
     // vel = ev.vel / 127
     asm.localGet(base); asm.localGet(0); asm.loadF64(16); asm.f64Const(127); asm.div(); asm.storeF64(32)
     // rel = 2.0 default tail
@@ -951,14 +973,14 @@ class Compiler {
     // noise seed = (chosen+1) * 2654435761 (i32 wrap), in the voice state region
     asm.localGet(base)
     asm.localGet(chosen); asm.i32Const(1); asm.op(0x6a); asm.i32Const(2654435761 | 0); asm.op(0x6c); asm.localSet(seed); asm.localGet(seed)
-    asm.storeI32(64 + sr.noiseOff)
+    asm.storeI32(VOICE_HEADER + sr.noiseOff)
     // state init
     this.state.forEach((s, i) => {
-      asm.localGet(base); asm.f64Const(s.initial); asm.storeF64(64 + i * 8)
+      asm.localGet(base); asm.f64Const(s.initial); asm.storeF64(VOICE_HEADER + i * 8)
     })
     // clear delay pointers + buffers
     for (const d of this.delayLayout) {
-      const regionBase = 64
+      const regionBase = VOICE_HEADER
       asm.localGet(base); asm.i32Const(0); asm.storeI32(regionBase + d.ptrRel)
       asm.i32Const(0); asm.localSet(j)
       asm.block("clrDone"); asm.loop("clr")
@@ -986,7 +1008,7 @@ class Compiler {
     // events due at this sample
     asm.block("evDone"); asm.loop("evLoop")
     asm.localGet(evIdx); asm.localGet(evCount); asm.op(0x4e); asm.brIf("evDone")
-    asm.localGet(evIdx); asm.i32Const(5); asm.op(0x74); asm.i32Const(L.eventsOffset); asm.op(0x6a); asm.localSet(evPtr)
+    asm.localAddr(evIdx, L.eventStride); asm.i32Const(L.eventsOffset); asm.op(0x6a); asm.localSet(evPtr)
     asm.localGet(evPtr); asm.loadF64(0); asm.localGet(i); asm.i32ToF64(); asm.fcmp(">"); asm.brIf("evDone")
     asm.localGet(evPtr); asm.localGet(i); asm.call(spawnIndex)
     asm.localGet(evIdx); asm.i32Const(1); asm.op(0x6a); asm.localSet(evIdx); asm.br("evLoop")
@@ -1006,7 +1028,26 @@ class Compiler {
     asm.if()
     asm.localGet(vbase); asm.i32Const(0); asm.storeI32(0)
     asm.else()
-    asm.localGet(sum); asm.localGet(vbase); asm.call(modeIndex); asm.add(); asm.localSet(sum)
+    // Ramps belong to this voice through release, independently of later events.
+    const ramp = (offset: number, dest: number) => {
+      asm.localGet(vbase)
+      asm.localGet(vbase); asm.loadF64(8); asm.i32Const(0); asm.loadF64(0); asm.mul()
+      asm.localGet(vbase); asm.loadF64(offset + 16); asm.sub()
+      asm.localGet(vbase); asm.loadF64(offset + 24); asm.mul()
+      asm.f64Const(0); asm.fmax(); asm.f64Const(1); asm.fmin()
+      asm.localGet(vbase); asm.loadF64(offset + 8); asm.mul()
+      asm.localGet(vbase); asm.loadF64(offset); asm.add(); asm.storeF64(dest)
+    }
+    ramp(BEND, 56)
+    ramp(EXPRESSION, 64)
+    asm.localGet(vbase); asm.localGet(vbase); asm.loadF64(72)
+    asm.localGet(vbase); asm.loadF64(56); asm.f64Const(0); asm.fcmp("!=")
+    asm.if(F64)
+    asm.f64Const(2); asm.localGet(vbase); asm.loadF64(56); asm.f64Const(1200); asm.div(); asm.call(impIndex.pow!)
+    asm.else(); asm.f64Const(1); asm.end()
+    asm.mul(); asm.storeF64(24)
+    asm.localGet(sum); asm.localGet(vbase); asm.call(modeIndex)
+    asm.localGet(vbase); asm.loadF64(64); asm.mul(); asm.add(); asm.localSet(sum)
     asm.localGet(vbase); asm.localGet(vbase); asm.loadF64(8); asm.localGet(invSr); asm.add(); asm.storeF64(8)
     asm.end()
     asm.end()
@@ -1132,15 +1173,16 @@ class Compiler {
     }
   }
 
-  private emitStateAddr(ctx: Ctx): void {
+  private emitStateAddr(ctx: Ctx, index?: number): void {
     const asm = ctx.asm
     if (ctx.kind === "voice") {
       asm.localGet(0) // vbase
-      asm.i32Const(64)
+      asm.i32Const(VOICE_HEADER)
       asm.op(0x6a)
     } else {
       asm.i32Const(this.layout.stateBase)
     }
+    if (index !== undefined) { asm.localAddr(index, 8); asm.op(0x6a) }
   }
 
   private compileAssignment(ctx: Ctx, node: any, wantValue: boolean): void {
@@ -1179,18 +1221,18 @@ class Compiler {
           const tmp = asm.newLocal(F64)
           this.compileExpr(ctx, node.right)
           asm.localSet(tmp)
-          this.emitStateAddr(ctx)
+          this.emitStateAddr(ctx, ref.index)
           asm.localGet(tmp)
           asm.storeF64(ref.offset)
           if (wantValue) asm.localGet(tmp)
         } else {
-          this.emitStateAddr(ctx)
+          this.emitStateAddr(ctx, ref.index)
           asm.loadF64(ref.offset)
           this.compileExpr(ctx, node.right)
           this.emitApplyBinaryOp(ctx, baseOp, node)
           const tmp = asm.newLocal(F64)
           asm.localSet(tmp)
-          this.emitStateAddr(ctx)
+          this.emitStateAddr(ctx, ref.index)
           asm.localGet(tmp)
           asm.storeF64(ref.offset)
           if (wantValue) asm.localGet(tmp)
@@ -1227,9 +1269,9 @@ class Compiler {
       const asm = ctx.asm
       const delta = node.operator === "++" ? 1 : -1
       const old = asm.newLocal(F64), neu = asm.newLocal(F64)
-      this.emitStateAddr(ctx); asm.loadF64(ref.offset); asm.localSet(old)
+      this.emitStateAddr(ctx, ref.index); asm.loadF64(ref.offset); asm.localSet(old)
       asm.localGet(old); asm.f64Const(delta); asm.add(); asm.localSet(neu)
-      this.emitStateAddr(ctx); asm.localGet(neu); asm.storeF64(ref.offset)
+      this.emitStateAddr(ctx, ref.index); asm.localGet(neu); asm.storeF64(ref.offset)
       if (wantValue) asm.localGet(node.prefix ? neu : old)
       return
     }
@@ -1406,8 +1448,30 @@ class Compiler {
     }
   }
 
-  private memberInfo(ctx: Ctx, node: any, forWrite = false): { kind: "param" | "state" | "voice" | "ctx" | "delay" | "mathconst" | "none"; offset?: number; idx?: number; prop?: string } {
+  private memberInfo(ctx: Ctx, node: any, forWrite = false): { kind: "param" | "state" | "voice" | "ctx" | "delay" | "mathconst" | "none"; offset?: number; idx?: number; index?: number; prop?: string } {
     const sp = ctx.special
+    const obj = node.object
+    if (sp.s && obj?.type === "MemberExpression" && !obj.computed && obj.object?.name === sp.s) {
+      const name = obj.property.name
+      const array = this.arrays.get(name)
+      if (!array || !node.computed) this.fail(node, `expected indexed state array s.${name}[i]`)
+      if (node.property.type === "Literal") {
+        const i = node.property.value
+        if (!Number.isInteger(i) || i < 0 || i >= array.length)
+          this.fail(node, `s.${name} index must be an integer in 0..${array.length - 1}`)
+        return { kind: "state", offset: array.offset + i * 8 }
+      }
+      // Evaluate once, even for compound writes. Reject non-integers,
+      // infinities and NaN before forming an address in shared Wasm memory.
+      const asm = ctx.asm
+      const x = this.evalToLocal(ctx, node.property)
+      const index = asm.newLocal(I32)
+      asm.localGet(x); asm.f64ToI32(); asm.localTee(index)
+      asm.i32Const(array.length); asm.op(0x4f) // i32.ge_u (also rejects negative)
+      asm.localGet(index); asm.i32ToF64(); asm.localGet(x); asm.fcmp("!=")
+      asm.op(0x72); asm.if(); asm.op(0x00); asm.end()
+      return { kind: "state", offset: array.offset, index }
+    }
     if (node.computed) this.fail(node, "computed property access is not allowed in DSP code", "use dot access like p.cutoff or s.phase")
     if (node.object?.type !== "Identifier") this.fail(node, "unsupported property access in DSP code", "access fields on p (params), s (state), v (voice), d (delays), ctx (effect context) or Math")
     const objName: string = node.object.name
@@ -1438,6 +1502,7 @@ class Compiler {
       return { kind: "param", offset: this.layout.paramsOffset + idx * 8, idx }
     }
     if (sp.s && objName === sp.s) {
+      if (this.arrays.has(prop)) this.fail(node, `use s.${prop}[i] to access a numeric entry`)
       const idx = this.stateIdx.get(prop)
       if (idx === undefined) {
         const hint = closest(prop, this.state.map((s) => s.name))
@@ -1479,6 +1544,9 @@ class Compiler {
     if (key === "v:sr") { asm.i32Const(0); asm.loadF64(0); return }
     if (key === "v:bpm") { asm.i32Const(0); asm.loadF64(8); return }
     if (key === "v:duration") { asm.localGet(0); asm.loadF64(16); return }
+    if (key === "v:bendCents" || key === "v:expression") {
+      asm.localGet(0); asm.loadF64(key === "v:bendCents" ? 56 : 64); return
+    }
     if (key === "v:releaseAge") {
       asm.localGet(0); asm.loadF64(8); asm.localGet(0); asm.loadF64(16)
       asm.sub(); asm.f64Const(0); asm.fmax()
@@ -1519,6 +1587,7 @@ class Compiler {
         return
       }
       if (node.type === "MemberExpression") {
+        if (node.computed) walk(node.property)
         if (!node.computed && node.object?.type === "Identifier" && node.property?.type === "Identifier") {
           const obj = node.object.name
           const prop = node.property.name
@@ -1568,7 +1637,7 @@ class Compiler {
       return
     }
     if (info.kind === "state") {
-      this.emitStateAddr(ctx)
+      this.emitStateAddr(ctx, info.index)
       asm.loadF64(info.offset!)
       return
     }

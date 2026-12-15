@@ -143,12 +143,14 @@ const CHORDS: Record<string, number[]> = {
   "13": [0, 4, 7, 10, 14, 17, 21],
 }
 
-export interface NoteOptions { duration?: number; velocity?: number }
+export type NoteOptions = Partial<Pick<Note, "duration" | "velocity" | "bendCents" | "expression">>
 
 export function note(name: string, options: NoteOptions = {}): Note {
   const duration = integer(options.duration ?? PPQ, 1, MAX_TICK, "duration")
   const velocity = integer(options.velocity ?? 100, 1, 127, "velocity")
-  return { id: "n0", at: 0, duration, pitch: notePitch(name), velocity }
+  return { id: "n0", at: 0, duration, pitch: notePitch(name), velocity,
+    ...(options.bendCents !== undefined && { bendCents: options.bendCents }),
+    ...(options.expression !== undefined && { expression: options.expression }) }
 }
 
 export interface ChordOptions {
@@ -349,8 +351,8 @@ export const MUSIC_HELP = [
   {
     name: "note",
     signature: "music.note(name, options?)",
-    options: '{duration?: ticks (default 960), velocity?: 1..127 (default 100)}; name e.g. "C4" (60), "F#3" (54), "Bb2" (46)',
-    returns: 'single Note {id:"n0", at:0, duration, pitch, velocity}',
+    options: '{duration?: ticks (default 960), velocity?: 1..127 (default 100), bendCents?, expression?}; each ramp {from,to,at?:0,ticks}. Name e.g. "C4" (60), "F#3" (54), "Bb2" (46)',
+    returns: 'single Note {id:"n0", at:0, duration, pitch, velocity} with any supplied note ramps',
   },
   {
     name: "scale",

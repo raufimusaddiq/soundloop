@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { Project } from "./project.ts"
-import type { Limits, Verdict } from "./perception.ts"
+import { TRUE_PEAK_VERSION, type Limits, type Verdict } from "./perception.ts"
 
 const reviewChecks = ["sheet", "inspect", "fingerprint", "translation", "critique"]
 export const stages = [
@@ -11,7 +11,7 @@ export const stages = [
   { tool: "bounce", purpose: "Render the full master from frame zero after preflight", optional: ["plan", "mix"] },
   { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together",
     includes: reviewChecks,
-    optional: ["impact", "transients", "phase", "masking", "contribution", "audition", "compare"] },
+    optional: ["impact", "transients", "phase", "masking", "audibility", "vocalSpace", "contribution", "audition", "compare"] },
   { tool: "verify", purpose: "Check the reviewed WAV against delivery limits including a peak ceiling" },
   { tool: "deliver", purpose: "Check readiness and return the existing master by ID" },
 ]
@@ -23,13 +23,13 @@ export const productionLoop = [
   { topic: "performance", tools: ["create", "script", "edit"] },
   { topic: "layering", tools: ["layers", "preflight"] },
   { topic: "spatial", tools: ["bounce", "sheet", "contribution"] },
-  { topic: "mixing", tools: ["mix", "timbre", "palette", "masking", "phase", "translation"] },
+  { topic: "mixing", tools: ["mix", "timbre", "palette", "masking", "phase", "audibility", "vocalSpace", "translation"] },
   { topic: "evaluation", tools: ["review", "audition", "compare"], revise: "Return to the cause before mastering." },
   { topic: "delivery", tools: ["master", "preflight", "bounce", "review", "verify", "deliver"] },
 ]
 
 type Master = { audio: string; frames: number; format: string; afterPreflight: boolean }
-type Verification = { limits: Limits; verdicts: Verdict[] }
+type Verification = { limits: Limits; verdicts: Verdict[]; truePeakVersion: number }
 type Review = { sheet: string; png: string; warnings: string[]; railWindows?: number; findingIds?: string[]; rubricRun?: boolean }
 type Evidence = {
   preflight: { blocked: boolean }
@@ -53,6 +53,8 @@ type Evidence = {
   plan: boolean
   layers: boolean
   contribution: boolean
+  audibility: boolean
+  vocalSpace: boolean
 }
 
 export class Progress {
@@ -93,7 +95,9 @@ export class Progress {
     const preflight = this.read("preflight")
     const master = audio ? this.read("bounce", audio) : undefined
     const review = audio ? this.read("review", audio) : undefined
-    const verify = audio ? this.read("verify", audio) : undefined
+    const saved = audio ? this.read("verify", audio) : undefined
+    const stalePeak = saved?.limits.maxTruePeakDbtp !== undefined && saved.truePeakVersion !== TRUE_PEAK_VERSION
+    const verify = stalePeak ? undefined : saved
     const missing: string[] = [], blockers: string[] = []
     if (!preflight) missing.push("preflight")
     if (preflight?.blocked) blockers.push("Preflight rubric rejected the score")
@@ -101,18 +105,19 @@ export class Progress {
     if (!review || !existsSync(join(this.project.dir, "exports", `${review.png}.png`))) missing.push("review")
     if (review?.railWindows) blockers.push("Sustained DC rail in master; inspect review.integrity and repair the source")
     if (!verify) missing.push("verify")
+    if (stalePeak) blockers.push("True-peak meter changed. Run verify again on the exact WAV.")
     if (verify) {
       if (!verify.verdicts.some(v => v.check === "truePeakDbtp" || v.check === "samplePeakDbfs"))
         blockers.push("Verify with maxTruePeakDbtp or maxSamplePeakDbfs")
       for (const v of verify.verdicts) if (v.status !== "pass") blockers.push(`${v.check}: ${v.status}`)
     }
     const completed = new Set<string>()
-    for (const k of ["plan", "arrangement", "critique", "mix", "masking", "phase", "layers", "contribution"] as const)
+    for (const k of ["plan", "arrangement", "critique", "mix", "masking", "phase", "layers", "contribution", "audibility"] as const)
       if (this.read(k)) completed.add(k)
     if (preflight) completed.add("preflight")
     if (!missing.includes("bounce")) completed.add("bounce")
     if (audio) {
-      for (const k of ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare"] as const)
+      for (const k of ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocalSpace"] as const)
         if (this.read(k, audio)) completed.add(k)
     }
     if (!missing.includes("review")) {

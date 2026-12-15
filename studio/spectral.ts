@@ -119,7 +119,7 @@ function partials(ch: Float32Array[], sr: number, start: number, win: number, hz
   }
   const f = energy[0] ?? 0
   const overtones = energy.slice(1).reduce((sum, p) => sum + p, 0)
-  return { atMs: Math.round(start * 1000 / sr), windowMs: Math.round(win * 1000 / sr),
+  return { atMs: Math.round(start * 1000 / sr), windowMs: Math.round(win * 1000 / sr), expectedHz: round(hz),
     fundamentalShare: total ? round(f / total) : null,
     upperPartialShare: total ? round(overtones / total) : null,
     harmonicDbRelativeToFundamental: total && f / total >= 0.01 ? energy.map(e => ratioDb(e, f)) : null,
@@ -138,16 +138,26 @@ export function harmonicProfile(ch: Float32Array[], sr: number, bpm: number, not
     const start = tickToFrame(n.at, bpm, sr)
     const end = Math.min(ch[0].length, tickToFrame(endTick, bpm, sr))
     const hz = 440 * 2 ** ((n.pitch - 69) / 12)
-    const win = 2 ** Math.ceil(Math.log2(Math.max(1024, 6 * sr / hz, Math.min(4096, (end - start) / 2))))
-    if (win > 16384 || win > end - start || hz >= sr / 2) { short++; continue }
+    const range = n.bendCents ? [n.bendCents.from, n.bendCents.to] : [0]
+    const minHz = hz * 2 ** (Math.min(...range) / 1200)
+    const maxHz = hz * 2 ** (Math.max(...range) / 1200)
+    const win = 2 ** Math.ceil(Math.log2(Math.max(1024, 6 * sr / minHz, Math.min(4096, (end - start) / 2))))
+    if (win > 16384 || win > end - start || maxHz >= sr / 2) { short++; continue }
     candidates.push({ n, hz, start, end, win })
   }
   const count = Math.min(limit, candidates.length)
   const observations = Array.from({ length: count }, (_, i) => {
     const { n, hz, start, end, win } = candidates[Math.round(i * (candidates.length - 1) / Math.max(1, count - 1))]
+    const at = (frame: number) => {
+      const bend = n.bendCents
+      if (!bend) return partials(ch, sr, frame, win, hz)
+      const first = tickToFrame(bend.at ?? 0, bpm, sr)
+      const last = tickToFrame((bend.at ?? 0) + bend.ticks, bpm, sr)
+      const t = Math.min(1, Math.max(0, (frame + win / 2 - start - first) / Math.max(1, last - first)))
+      return partials(ch, sr, frame, win, hz * 2 ** ((bend.from + t * (bend.to - bend.from)) / 1200))
+    }
     return { pitch: n.pitch, velocity: n.velocity, expectedHz: round(hz),
-      early: partials(ch, sr, start, win, hz),
-      late: end - start >= 2 * win ? partials(ch, sr, end - win, win, hz) : null }
+      early: at(start), late: end - start >= 2 * win ? at(end - win) : null }
   })
   const recurring: { hz: number; pitches: number[] }[] = []
   const peaks = observations.flatMap(o => (o.late ?? o.early).peaks.map(p => ({ hz: p.hz, pitch: o.pitch })))
@@ -159,5 +169,5 @@ export function harmonicProfile(ch: Float32Array[], sr: number, bpm: number, not
   }
   return { observations, overlapping, short, eligible: candidates.length, recurringPeaks: recurring,
     interpretation: "Peaks shared across pitches may be body modes or common harmonics. Confirm with an impulse. Compare velocity and early/late energy before changing excitation.",
-    method: "Hann windows within isolated written gates, relative to MIDI pitch (A4=440). H1..12 are energy near multiples, not inferred instrument identity. Tails, bends, noise and inharmonic modes can overlap. Null means insufficient evidence." }
+    method: "Hann windows within isolated gates; MIDI pitch (A4=440) adjusted for bendCents at each window center. H1..12 are energy near multiples. Tails, fast bends, noise and inharmonic modes can overlap. Null means insufficient evidence." }
 }

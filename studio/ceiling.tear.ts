@@ -1,6 +1,6 @@
 import { assert, choice, g, generated, host, test, type Choice } from "@anomaly/tear/mbt"
 import { analyzeTapMetrics, analyzeTaps, bounceDetailed } from "./bounce.ts"
-import { tapMetrics, truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type TapMetrics } from "./perception.ts"
+import { tapMetrics, truePeakAmplitude, TRUE_PEAK_BEHIND, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type TapMetrics } from "./perception.ts"
 import type { Score } from "./types.ts"
 
 const SR = 48000
@@ -143,7 +143,7 @@ function interiorPeakAmplitude(channels: [Float32Array, Float32Array], margin: n
       if (sample > peak) peak = sample
       let y1 = 0, y2 = 0, y3 = 0
       for (let j = 0; j < TRUE_PEAK_TAPS; j++) {
-        const idx = i + j - 6
+        const idx = i + j - TRUE_PEAK_BEHIND
         const x = idx < 0 || idx >= n ? 0 : c[idx]!
         y1 += p1[j]! * x; y2 += p2[j]! * x; y3 += p3[j]! * x
       }

@@ -22,11 +22,12 @@ import { compileDsl } from "./dsp/compiler.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { SAB_BYTES } from "./plugins/protocol.ts"
-import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
+import { truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
 import { expandScore, tickToFrame, type ExpandedNote } from "./score.ts"
 import type { Score, Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import { BandMeter } from "./spectral.ts"
+import { DynamicsWindows, dynamicsPlan, type DynamicsTelemetry } from "./dynamics.ts"
 
 export const BLOCK_FRAMES = 256
 const DEFAULT_SAMPLE_RATE = 48000
@@ -332,7 +333,7 @@ interface PipelineEntry {
   laneOffsetFrames: number
   sidechain?: SidechainState
 }
-interface ScheduledNote {
+interface ScheduledNote extends Pick<DeviceEvent, "bendCents" | "expression"> {
   start: number
   dur: number
   pitch: number
@@ -412,7 +413,8 @@ function collectEvents(st: NodeState, blockStart: number, n: number): DeviceEven
   while (st.notePtr < st.notes.length && st.notes[st.notePtr].start < blockStart + n) {
     const note = st.notes[st.notePtr++]
     if (note.start >= blockStart)
-      events.push({ offset: note.start - blockStart, pitch: note.pitch, velocity: note.velocity, durationFrames: note.dur })
+      events.push({ offset: note.start - blockStart, pitch: note.pitch, velocity: note.velocity, durationFrames: note.dur,
+        bendCents: note.bendCents, expression: note.expression })
   }
   return events
 }
@@ -464,10 +466,19 @@ function buildStates(
     const pathFrames = msToFrames(node.pathMs, sr)
     const notes: ScheduledNote[] = (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
       const { startFrame, durationFrames } = noteFrames(n, bpm, sr)
-      return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
+      const ramp = (r: ExpandedNote["expression"]) => {
+        if (!r) return
+        const at = r.at ?? 0
+        const start = tickToFrame(at, bpm, sr)
+        return { from: r.from, to: r.to, start, frames: Math.max(1, tickToFrame(at + r.ticks, bpm, sr) - start) }
+      }
+      return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity,
+        bendCents: ramp(n.bendCents), expression: ramp(n.expression) }
     })
     const hasNotes = notes.length > 0
     const chainInst = node.inserts.find((gd) => deviceKind(gd, plugins) === "instrument")
+    if (chainInst?.type === "plugin" && notes.some(n => n.bendCents || n.expression))
+      throw Error(`Track ${node.id}: plugin instruments do not support per-note ramps. Use a DSP or stock instrument.`)
     // A soloed-out track still feeds its sidechain key: its local notes render
     // into a detector-only buffer instead of the audible one. Without a key
     // consumer the notes are dropped entirely.
@@ -593,6 +604,8 @@ export interface DeviceTelemetry {
   activeShare: number
   max: Record<string, number>
   mean: Record<string, number>
+  /** Per-window gain reduction for compressors/limiters (latency-aligned, bounded); see dynamics.ts. */
+  windows?: DynamicsTelemetry
 }
 export interface BounceDetailed {
   channels: [Float32Array, Float32Array]
@@ -691,7 +704,11 @@ function processWithParamEvents(
     let next = n
     if (k < paramEvents.length) next = Math.min(n, Math.max(pos + 1, paramEvents[k]!.offset))
     const sub: DeviceContext = { ...ctx }
-    if (ctx.meter) sub.meter = { from: ctx.meter.from - pos, until: ctx.meter.until - pos, values: ctx.meter.values }
+    const record = ctx.meter?.reduction
+    if (ctx.meter) sub.meter = {
+      from: ctx.meter.from - pos, until: ctx.meter.until - pos, values: ctx.meter.values,
+      reduction: record && ((db, frame, trigger) => record(db, frame + pos, trigger + pos)),
+    }
     if (ctx.sidechain !== undefined) {
       sub.sidechain = [
         ctx.sidechain[0].subarray(pos, Math.min(next, ctx.sidechain[0].length)),
@@ -732,6 +749,7 @@ export interface RenderMemoryPlan {
   pluginBytes: number
   effectBytes: number
   deviceBytes: number
+  dynamicsBytes: number
   fixedBytes: number
   totalBytes: number
   peakBytes: number
@@ -933,13 +951,16 @@ function planMemory(
   const sampleBytes = estimateSampleBytes(samples)
   const streamBytes = streamMetrics ? estimateTapMetricsBytes(tapIds.length, plan.sampleRate, plan.frames) : 0
   const devices = estimateDeviceMemory(graph, plan.sampleRate, plan.bpm, plugins)
-  const fixedBytes = cacheResidentBytes + cachePendingBytes + delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes
+  // Per-window dynamics telemetry: a few bytes per window for every compressor/limiter insert.
+  const dynamicsDevices = graph.nodes.reduce((n, node) => n + node.inserts.filter(gd => gd.type === "stock.compressor" || gd.type === "stock.limiter").length, 0)
+  const dynamicsBytes = dynamicsDevices * DynamicsWindows.bytes(dynamicsPlan(plan.frames, plan.sampleRate))
+  const fixedBytes = cacheResidentBytes + cachePendingBytes + delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes + dynamicsBytes
   const tapBytes = tapIds.length * perTapBytes
   const totalBytes = fixedBytes + (retainTaps ? tapBytes : 0)
   const breakdown =
     `output ${perTapBytes}, cache resident ${cacheResidentBytes} + pending ${cachePendingBytes}, ` +
     `delay lines ${delayBytes}, state ${stateBytes}, samples ${sampleBytes}, streaming ${streamBytes}, ` +
-    `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}`
+    `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}, dynamics windows ${dynamicsBytes}`
   if (tapIds.length > 0 && fixedBytes > MAX_OUTPUT_BYTES) {
     throw renderMemoryError(
       `render memory budget exceeded: fixed render memory ${fixedBytes} bytes (${breakdown}) > ${MAX_OUTPUT_BYTES} bytes`,
@@ -980,6 +1001,7 @@ function planMemory(
     pluginBytes: devices.pluginBytes,
     effectBytes: devices.effectBytes,
     deviceBytes: devices.deviceBytes,
+    dynamicsBytes,
     fixedBytes,
     totalBytes,
     peakBytes: batchBytes.length ? Math.max(...batchBytes) : fixedBytes,
@@ -1089,6 +1111,9 @@ async function runRender(
     }
     const tapSet = new Set(tapIds)
     const telemetryAcc = new Map<string, TelemetryAcc>()
+    const dynamicsPlanned = dynamicsPlan(plan.frames, sr)
+    const dynamicsById = new Map<string, DynamicsWindows>()
+    const cachedWindows = new Map<string, DynamicsTelemetry>()
     const nodeTelemetryAcc = new Map<string, Map<string, TelemetryAcc>>()
     const sampleTelemetry = (nodeId: string, id: string, dev: Device, values: Record<string, number>): void => {
       const t = { ...dev.telemetry(), ...values }
@@ -1107,7 +1132,8 @@ async function runRender(
       accumulateTelemetry(acc, t)
       accumulateTelemetry(nAcc, t)
     }
-    const finishTelemetry = (acc: TelemetryAcc): DeviceTelemetry => {
+    const finishTelemetry = (acc: TelemetryAcc, deviceId: string): DeviceTelemetry => {
+      const windows = dynamicsById.get(deviceId)?.toJSON() ?? cachedWindows.get(deviceId)
       const mean: Record<string, number> = {}
       for (const [k, sum] of Object.entries(acc.sum))
         mean[k] = Math.round((sum / Math.max(1, acc.blocks)) * 1000) / 1000
@@ -1115,6 +1141,7 @@ async function runRender(
         type: acc.type, blocks: acc.blocks, activeBlocks: acc.activeBlocks,
         activeShare: acc.blocks > 0 ? Math.round((acc.activeBlocks / acc.blocks) * 1000) / 1000 : 0,
         max: acc.max, mean,
+        ...(windows ? { windows } : {}),
       }
     }
     // Merge cached per-stem telemetry when a node render is skipped.
@@ -1131,6 +1158,7 @@ async function runRender(
           }
           acc.blocks += tel.blocks
           acc.activeBlocks += tel.activeBlocks
+          if (tel.windows) cachedWindows.set(devId, tel.windows)
           for (const [k, v] of Object.entries(tel.max))
             if (typeof v === "number" && Number.isFinite(v))
               acc.max[k] = acc.max[k] === undefined ? v : Math.max(acc.max[k]!, v)
@@ -1262,18 +1290,32 @@ async function runRender(
             }
             // Run the entire prefix to preserve DSP state, but meter only
             // the requested, latency-aligned output of each insert.
-            const process = (dev: Device, left: Float32Array, right: Float32Array) => {
+            const process = (dev: Device, left: Float32Array, right: Float32Array, audible = false) => {
               const offset = pe.laneOffsetFrames + dev.latency - blockStart
               const from = Math.max(0, plan.fromFrame + offset)
               const until = Math.min(n, plan.untilFrame + offset)
               ctx.meter = !pe.isSource && !pe.detOnly && from < until ? { from, until, values: {} } : undefined
+              if (ctx.meter && audible && (dev.type === "stock.compressor" || dev.type === "stock.limiter")) {
+                // One block can cover two windows, including a partial final
+                // window. Bin each reduction before discarding weaker events.
+                let windows = dynamicsById.get(pe.deviceId)
+                ctx.meter.reduction = (db, frame, trigger) => {
+                  if (!windows) {
+                    windows = new DynamicsWindows(dynamicsPlanned, pe.sidechain?.active ? pe.sidechain.keyNode : undefined)
+                    dynamicsById.set(pe.deviceId, windows)
+                  }
+                  windows.record(db, frame - offset - plan.fromFrame, blockStart + trigger - pe.laneOffsetFrames - plan.fromFrame)
+                }
+              }
               processWithParamEvents(dev, left, right, ctx, paramEvents)
               checkOutput(id, pe.deviceId, blockStart, n, left, right)
-              if (ctx.meter) sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values)
+              if (ctx.meter) {
+                sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values)
+              }
             }
             const detector = pe.detOnly ? pe.dev : pe.detectorEffect
             if (detector !== undefined) process(detector, st.detL.subarray(0, n), st.detR.subarray(0, n))
-            if (!pe.detOnly) process(pe.dev, L, R)
+            if (!pe.detOnly) process(pe.dev, L, R, true)
           }
         }
         if (st.nodeLanes.length > 0) {
@@ -1319,12 +1361,12 @@ async function runRender(
       const nMap = nodeTelemetryAcc.get(id)
       if (cache && nMap) {
         const local: Record<string, DeviceTelemetry> = {}
-        for (const [devId, acc] of nMap) local[devId] = finishTelemetry(acc)
+        for (const [devId, acc] of nMap) local[devId] = finishTelemetry(acc, devId)
         cache.put(key, pair, local)
       } else cache?.put(key, pair)
     }
     const telemetry: Record<string, DeviceTelemetry> = {}
-    for (const [id, acc] of telemetryAcc) telemetry[id] = finishTelemetry(acc)
+    for (const [id, acc] of telemetryAcc) telemetry[id] = finishTelemetry(acc, id)
     return telemetry
   } finally {
     for (const dev of disposables) disposeDevice(dev)
@@ -1458,7 +1500,7 @@ class BiquadStream {
 }
 
 interface ChannelMetricsState {
-  readonly samples: Float32Array // last 12 input samples for true-peak FIR
+  readonly tp: TruePeakMeter // shared 4x true-peak detector (retains TRUE_PEAK_TAPS-1 samples)
   count: number
   readonly shelf: BiquadStream
   readonly hp: BiquadStream
@@ -1492,7 +1534,7 @@ export class TapMetricsAccumulator {
     let s = this.channels[ci]
     if (!s) {
       s = {
-        samples: new Float32Array(TRUE_PEAK_TAPS),
+        tp: new TruePeakMeter(),
         count: 0,
         shelf: new BiquadStream(1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585),
         hp: new BiquadStream(1, -2, 1, -1.99004745483398, 0.99007225036621),
@@ -1504,27 +1546,10 @@ export class TapMetricsAccumulator {
     return s
   }
 
-  private truePeakAt(s: ChannelMetricsState, i: number, n: number, p1: Float64Array, p2: Float64Array, p3: Float64Array): void {
-    const taps = TRUE_PEAK_TAPS
-    const ring = s.samples
-    let y1 = 0, y2 = 0, y3 = 0
-    for (let j = 0; j < taps; j++) {
-      const idx = i + j - 6
-      // Zero-pad outside [0, n) exactly like perception's delivery meter.
-      const x = idx < 0 || idx >= n ? 0 : ring[((idx % taps) + taps) % taps]!
-      y1 += p1[j]! * x; y2 += p2[j]! * x; y3 += p3[j]! * x
-    }
-    const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)
-    if (a1 > this.truePeak) this.truePeak = a1
-    if (a2 > this.truePeak) this.truePeak = a2
-    if (a3 > this.truePeak) this.truePeak = a3
-  }
-
   /** Append one channel block. All channels must receive equal frame counts. */
   push(channels: Float32Array[]): void {
     if (this.finished) throw new Error("tap metrics accumulator already finished")
     if (!Array.isArray(channels) || channels.length === 0) return
-    const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
     const frames = channels[0]!.length
     const states: ChannelMetricsState[] = []
     for (let ci = 0; ci < channels.length; ci++) {
@@ -1535,6 +1560,7 @@ export class TapMetricsAccumulator {
       if (s.count !== (states[0]?.count ?? s.count)) throw new TypeError("channels must receive equal frame counts")
       states.push(s)
     }
+    for (let ci = 0; ci < channels.length; ci++) states[ci]!.tp.push(channels[ci]!)
     const block = this.lufsBlock
     const hop = this.lufsHop
     const baseCount = states[0]!.count
@@ -1547,13 +1573,9 @@ export class TapMetricsAccumulator {
         // sample peak / RMS / clip (same order as perception tapMetrics)
         const ax = Math.abs(x)
         if (ax > this.samplePeak) this.samplePeak = ax
-        if (ax > this.truePeak) this.truePeak = ax
         if (ax > 1) this.clipCount++
         this.sumSquares += x * x
         this.sampleCount++
-        // true peak streaming: keep the 12-sample window, evaluate centre k-5
-        s.samples[k % TRUE_PEAK_TAPS] = x
-        if (k >= 5) this.truePeakAt(s, k - 5, k + 1, p1, p2, p3)
         // BS.1770 K-weighting + 400 ms/100 ms sliding block power
         const y = s.hp.run(s.shelf.run(x))
         const sq = y * y
@@ -1574,10 +1596,7 @@ export class TapMetricsAccumulator {
     if (this.finished) return this.finished
     const sr = this.sampleRate
     const n = this.channels[0]?.count ?? 0
-    const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
-    for (const s of this.channels) {
-      for (let i = Math.max(0, n - 5); i < n; i++) this.truePeakAt(s, i, n, p1, p2, p3)
-    }
+    for (const s of this.channels) this.truePeak = Math.max(this.truePeak, s.tp.finish())
     // A common window trim scales energy quadratically. Apply it before the
     // absolute LUFS gate, without retaining or re-rendering the PCM.
     const gain = windowGain(this.truePeak, ceilingDb)
@@ -1612,7 +1631,7 @@ export class TapMetricsAccumulator {
       : this.truePeak > 0
         ? {
             kind: "measured", value: r3(20 * Math.log10(this.truePeak)), unit: "dBTP",
-            method: "BS.1770-4 Annex 2 4x oversampling, 48-tap polyphase FIR (12 taps/phase, Kaiser-windowed sinc)",
+            method: TRUE_PEAK_METHOD,
           }
         : kUnknown("silence")
     const rmsDbfs = this.sampleCount && this.sumSquares > 0 ? r3(10 * Math.log10(this.sumSquares / this.sampleCount)) : undefined

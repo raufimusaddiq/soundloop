@@ -20,6 +20,10 @@ and asset IDs — no shell, no plugin loading.
   source, stock chain or scanned CLAP device with `probe` before committing.
   Compare written parts in `layers`, then use `contribution` to audition a
   track, return or insert in the context of the full mix.
+  Use `audibility` for numeric evidence of a buried part or return and
+  `vocalSpace` to compare central occupancy in verses and hooks. See
+  `guide vocals` and `guide drums`. `help phase` and `help transients`
+  include concrete request examples.
   Capabilities: run `bun run soundloop describe` (machine-readable): `tools`
   (operation names + input schemas), `music` (helper signatures and return
   shapes) and `local` CLI-only commands. Call `schema` for the exact score and

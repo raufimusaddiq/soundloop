@@ -1,6 +1,6 @@
 // studio/dsp/device.ts — runtime wrapper: compiled DSP WASM as a stock Device.
 // Sandbox: memory is fixed and only Math functions are imported. Output is deterministic.
-import type { Device, DeviceContext, ParamEvent } from "../devices.ts"
+import type { Device, DeviceContext, DeviceEvent, FrameRamp, ParamEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
   compileDsl,
@@ -79,10 +79,25 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
   const mode = L.mode
   const inst = makeInstance(compiled)
   const memory = inst.exports.memory as WebAssembly.Memory
-  const processFn = inst.exports.process as (frames: number) => void
+  const run = inst.exports.process as (frames: number) => void
+  const processFn = (frames: number) => {
+    try { run(frames) }
+    catch (error) {
+      if (error instanceof WebAssembly.RuntimeError && Object.keys(compiled.description.stateArrays).length)
+        throw Object.assign(Error(`DSP state array index out of bounds on ${options.id ?? "dsl"}; use integers from zero to length-1`),
+          { code: "DSP_ARRAY_INDEX", cause: error })
+      throw error
+    }
+  }
   const buf = memory.buffer
   const dv = new DataView(buf)
   const f64 = new Float64Array(buf)
+  const writeRamp = (base: number, ramp: FrameRamp | undefined, fallback: number) => {
+    f64[base] = ramp?.from ?? fallback
+    f64[base + 1] = ramp ? ramp.to - ramp.from : 0
+    f64[base + 2] = ramp?.start ?? 0
+    f64[base + 3] = ramp ? 1 / Math.max(1, ramp.frames) : 0
+  }
   const i32 = new Int32Array(buf)
   const params = resolveValues(compiled, options.params)
   const pSpecs = new Map<string, DslParam>(L.params.map((p) => [p.name, p]))
@@ -195,7 +210,7 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
         const chunks: {
           start: number
           len: number
-          events: { offset: number; pitch: number; velocity: number; durationFrames: number }[]
+          events: DeviceEvent[]
         }[] = []
         for (let start = 0; start < n; start += blockFrames) {
           const len = Math.min(blockFrames, n - start)
@@ -249,6 +264,8 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
               f64[base + 1] = ev.pitch
               f64[base + 2] = ev.velocity
               f64[base + 3] = ev.durationFrames
+              writeRamp(base + 4, ev.bendCents, 0)
+              writeRamp(base + 8, ev.expression, 1)
             }
             processFn(segLen)
             for (let i = 0; i < segLen; i++) {
