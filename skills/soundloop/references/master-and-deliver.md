@@ -20,10 +20,16 @@ file, and package the handoff.
    before the master rack; nonlinear master processing is not applied per
    stem. `bounce` returns `frames`, `durationMs`, `tailFrames` and warns when
    the default tail exceeds the last bar by > 5 s; cap long tails with
-   `maxSeconds` or `untilFrame`.
+   `maxSeconds` or `untilFrame`. If `master` reports
+   `NONDETERMINISTIC_MULTIPASS`, freeze the affected tracks first, including
+   keyed compression. Scanning alone does not certify determinism. For a
+   plugin on a bus or master, use a single attempt (`maxIterations: 1`)
+   and check `committed` before proceeding.
 3. Stems: include returns separately (`tap` a return id), render in full
    routing context, sum at the pre-master tap; verify alignment against the
-   pre-master sum with `compare`.
+   pre-master sum with `compare`. Use the same `untilFrame` across all
+   exports. A final lookahead limiter can trim the entire master window to
+   meet its ceiling at the cut; this gain is not applied to the stems.
 4. MIDI: `midi` exports type-1 SMF at 960 PPQ with tempo/time signatures,
    named tracks, expanded patterns, note timing and velocities; report
    unmapped automation. Reimport and compare tempo events and note positions.

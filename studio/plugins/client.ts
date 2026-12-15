@@ -467,12 +467,12 @@ export function createPluginDevice(
         if (frames === 0) return
         if (!Number.isInteger(frames) || frames > maxFrames)
           throw new PluginError("BAD_REQUEST", `[device ${deviceId}] block ${frames} exceeds max ${maxFrames}`, errInfo)
-        const events: Record<string, unknown>[] = []
+        const events: { offset: number; pitch: number; velocity: number; durationFrames: number }[] = []
         const evs: DeviceEvent[] | undefined = context?.events
         if (evs && evs.length) {
           for (const ev of evs) {
             events.push({
-              offset: Math.max(0, Math.round(ev.offset)),
+              offset: Math.min(frames - 1, Math.max(0, Math.round(ev.offset))),
               pitch: Math.round(ev.pitch),
               velocity: Math.round(ev.velocity),
               durationFrames: Math.max(0, Math.round(ev.durationFrames)),
@@ -494,16 +494,53 @@ export function createPluginDevice(
               throw new PluginError("BAD_REQUEST", `[device ${deviceId}] ${ev.parameter} offset must be finite`, errInfo)
             const value = Math.min(spec.max, Math.max(spec.min, ev.value))
             const offset = Math.min(frames - 1, Math.max(0, Math.round(ev.offset)))
-            p[ev.parameter] = value
-            spec.current = value
             timedParamEvents.push({ id: Number(ev.parameter), value, offset })
           }
           timedParamEvents.sort((a, b) => a.offset - b.offset)
         }
-        worker.process(left, right, frames, events, paramEvents, timedParamEvents)
+        // A note consumes five JSON arena nodes, a timed value four. At
+        // most 1024 records fit with headroom in the 512 KiB native arena.
+        // Cut only between frames, keeping every event at its exact sample.
+        const maxRecords = 1024
+        const ends: number[] = []
+        if (events.length + paramEvents.length + timedParamEvents.length > maxRecords) {
+          const counts = new Uint32Array(frames)
+          counts[0] = paramEvents.length
+          for (const e of events) counts[e.offset]++
+          for (const e of timedParamEvents) counts[e.offset]++
+          let used = 0
+          for (let i = 0; i < frames; i++) {
+            if (counts[i] > maxRecords)
+              throw new PluginError("PLUGIN_EVENT_LIMIT",
+                `[device ${deviceId}] ${counts[i]} events at frame ${i} exceed ${maxRecords}`, errInfo)
+            if (used + counts[i] > maxRecords) { ends.push(i); used = 0 }
+            used += counts[i]
+          }
+          events.sort((a, b) => a.offset - b.offset)
+        }
+        if (!ends.length) {
+          worker.process(left, right, frames, events, paramEvents, timedParamEvents)
+        } else {
+          let start = 0, note = 0, param = 0
+          for (const end of [...ends, frames]) {
+            const ns = note, ps = param
+            while (note < events.length && events[note].offset < end) note++
+            while (param < timedParamEvents.length && timedParamEvents[param].offset < end) param++
+            const relative = <T extends { offset: number }>(e: T) => ({ ...e, offset: e.offset - start })
+            worker.process(left.subarray(start, end), right.subarray(start, end), end - start,
+              events.slice(ns, note).map(relative), start === 0 ? paramEvents : [],
+              timedParamEvents.slice(ps, param).map(relative))
+            start = end
+          }
+        }
+        for (const ev of timedParamEvents) {
+          const name = String(ev.id)
+          p[name] = ev.value
+          byId.get(name)!.current = ev.value
+        }
         pending.clear()
         stats.frames += frames
-        stats.blocks += 1
+        stats.blocks += ends.length + 1
       },
       telemetry(): Record<string, number> {
         return {

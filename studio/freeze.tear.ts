@@ -114,13 +114,17 @@ async function openProject(opts: ProjectOptions) {
       kind: "device", id, type: "stock.synth",
       params: { waveform: "sine", attackS: 0, decayS: 0, sustain: 1, releaseS: 0 },
     })
-    const leadChain = ["synth", ...(opts.plugin ? ["plug"] : []), "lim", "fx"]
+    const leadChain = ["synth", ...(opts.plugin ? ["plug", "duck"] : []), "lim", "fx"]
     const replace: unknown[] = [
       pattern("p", 60),
       pattern("pp", 55),
       synth("synth"),
       ...(opts.plugin
-        ? [{ kind: "device", id: "plug", type: "plugin", plugin: "clap:soundloop.testgain", params: {} }]
+        ? [
+            { kind: "device", id: "plug", type: "plugin", plugin: "clap:soundloop.testgain", params: {} },
+            { kind: "device", id: "duck", type: "stock.compressor", key: { track: "pad", tap: "postInsert" },
+              params: { thresholdDbfs: -36, ratio: 8, attackMs: 0 } },
+          ]
         : []),
       { kind: "device", id: "lim", type: "stock.limiter", params: { lookaheadMs: opts.lookaheadMs, inputGainDb: 0, ceilingDbtp: 0, releaseMs: 100 } },
       { kind: "device", id: "fx", type: "stock.gain", params: { trimDb: 0 } },

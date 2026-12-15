@@ -15,6 +15,22 @@ tools/call); fast bounces (~10 s for 60 s audio); precise device range errors.
 
 ## Final gate review outcome
 
+**Claude Opus gate 5 (`40b1ed1`): PASS WITH CONDITIONS.** Opus verified the
+Gate 4 corrections. The following changes were made *after* that review:
+
+- `clap-dense-automation` reproduced `BAD_REQUEST: invalid JSON` at seven
+  simultaneous ramps. The pinned replay now processes two requests with
+  identical PCM and checks `PLUGIN_EVENT_LIMIT` on a single-frame overflow.
+  Opus's original one-second probe also rendered 6, 7, 8, 16 and 32 lanes.
+- A keyed compressor inside a frozen chain no longer contributes a live
+  sidechain edge. The original ducked bass probe measured zero difference on
+  the overlapping range after freeze and thaw. Default lengths still differed
+  (90,011 vs 90,503 frames); use an explicit common `untilFrame`.
+- The agent guide documents multi-pass eligibility, single-pass mastering,
+  and delivery trim. A CLAP automation check compares the gain ramp against
+  the plugin input timeline to within 1e-6, including its 64-frame latency.
+  Tiny windows remain subject to the DSP work limit.
+
 **Claude Opus gate 4 (`1a4e3f7`): FAIL.** Follow-up evidence on `improvements`:
 
 | Finding | Check |

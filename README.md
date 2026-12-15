@@ -66,6 +66,12 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
   captures state, `freeze`/`thaw` render and restore a track through its chain,
   and `preset.save` / `preset.list` / `preset.apply` save and reuse device
   presets.
+- Multi-pass `master` and multi-tap `timbre` require deterministic plugins.
+  Scanning alone does not establish determinism. On `NONDETERMINISTIC_MULTIPASS`,
+  freeze affected instrument tracks first (including any keyed compression),
+  or use `master` with `maxIterations: 1` for a single measurement attempt.
+  `thaw` restores live processing. For equal-length exports before and after
+  freeze, specify the same `untilFrame` because estimated tails can change.
 - Custom sound and analysis: `dsl` compile-checks PsychoScript DSP source,
   `patches`/`patch` list and return reference DSP patches, and `generate` runs
   confined generator code into a WAV asset. `mix`, `timbre`, `palette`,
@@ -86,7 +92,9 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
   `maxLufs`, `maxTruePeakDbtp`, `maxSamplePeakDbfs`, `minDurationMs`,
   `maxDurationMs`, `maxTailMs`, `lufsTolerance`. Check the exported WAV with
   `verify` for true peak. At zero lookahead the stock limiter controls sample
-  peaks only. `plan` only computes
+  peaks only. A final lookahead limiter on `master` can trim the entire export
+  to catch peaks at the cut. The trim depends on the window and is not applied
+  to stems. Compare summed float stems to `premaster`. `plan` only computes
   metadata.
 - The MCP server returns `structuredContent` alongside text content in
   `tools/call` results and rejects request lines over 8 MiB with JSON-RPC

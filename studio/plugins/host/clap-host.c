@@ -20,8 +20,10 @@
 #define MAX_STATE (4u * 1024u * 1024u)
 #define MAX_STATE_B64 (4u * ((MAX_STATE + 2u) / 3u))
 #define MAX_LINE (MAX_STATE_B64 + 64u * 1024u)
-#define MAX_EVENTS 4096
 #define MAX_PENDING_OFFS 4096
+/* Reserve room for all pending offs plus on/off pairs for a full request. */
+#define MAX_REQUEST_EVENTS 1024
+#define MAX_EVENTS (MAX_PENDING_OFFS + 2 * MAX_REQUEST_EVENTS)
 #define MAX_FRAMES_CAP 65536
 #define MAX_NOTE_DURATION_SECONDS 600.0
 #define ARENA_SIZE (512u * 1024u)
@@ -933,10 +935,6 @@ static int apply_param(clap_id id, double value) {
 }
 
 static void queue_off(int64_t time, int16_t key, double velocity, int32_t note_id) {
-  if (H.noffs >= MAX_PENDING_OFFS) {
-    memmove(&H.offs[0], &H.offs[1], sizeof(PendingOff) * (MAX_PENDING_OFFS - 1));
-    H.noffs = MAX_PENDING_OFFS - 1;
-  }
   H.offs[H.noffs].time = time;
   H.offs[H.noffs].key = key;
   H.offs[H.noffs].velocity = velocity;
@@ -973,6 +971,13 @@ static int op_process(const JVal *req) {
 
   /* pending param changes in request */
   JVal *params = jget(req, "params");
+  JVal *evs = jget(req, "events");
+  JVal *param_events = jget(req, "paramEvents");
+  int incoming = (evs ? evs->n : 0) + (params ? params->n : 0) + (param_events ? param_events->n : 0);
+  if (incoming > MAX_REQUEST_EVENTS) {
+    write_err("PLUGIN_EVENT_LIMIT", "too many input events in process request");
+    return 0;
+  }
   if (params && params->type == J_ARR) {
     for (int i = 0; i < params->n; i++) {
       JVal *p = params->items[i];
@@ -1012,7 +1017,6 @@ static int op_process(const JVal *req) {
   }
   H.noffs = keep;
 
-  JVal *evs = jget(req, "events");
   if (evs && evs->type == J_ARR) {
     for (int i = 0; i < evs->n; i++) {
       JVal *e = evs->items[i];
@@ -1076,6 +1080,10 @@ static int op_process(const JVal *req) {
                 offev->note.velocity = 0.0;
               }
             } else {
+              if (H.noffs >= MAX_PENDING_OFFS) {
+                write_err("PLUGIN_EVENT_LIMIT", "too many outstanding note-offs");
+                return 0;
+              }
               queue_off(abs_time, (int16_t)key, 0.0, ev->note.note_id);
             }
           }
@@ -1083,7 +1091,6 @@ static int op_process(const JVal *req) {
       }
     }
   }
-  JVal *param_events = jget(req, "paramEvents");
   if (param_events && param_events->type == J_ARR) {
     for (int i = 0; i < param_events->n; i++) {
       JVal *p = param_events->items[i];

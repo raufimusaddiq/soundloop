@@ -113,6 +113,7 @@ function pluginOptions(): PluginRuntimeOptions {
       plugins: [
         entry("clap:soundloop.testgain", "Test Gain", "effect", 64, built.plugins.testgain),
         entry("clap:soundloop.testsynth", "Test Synth", "instrument", 0, built.plugins.testsynth),
+        entry("clap:soundloop.manyparams", "Many Params", "effect", 0, built.plugins.manyparams),
       ],
     },
   }
@@ -263,6 +264,13 @@ const scenarios = host<Record<string, never>, Act, Reply>({
       const untilFrame = 768 + a.offset
       const auto = await bounceDetailed(score(true), { plugins: options, untilFrame })
       const flat = await bounceDetailed(score(false), { plugins: options, untilFrame })
+      // Testgain applies its gain after a 64-frame delay. The host sends
+      // input-timeline events, then removes the delay from the exported PCM.
+      for (let i = 0; i < untilFrame; i++) {
+        const expected = flat.channels[0][i] * 10 ** ((-12 * (i + 64) / 12000) / 20)
+        if (Math.abs(auto.channels[0][i] - expected) > 1e-6)
+          throw Error(`gain ramp mismatch at compensated frame ${i}`)
+      }
       const cmp = compareChannels(auto.channels, flat.channels)
       const blocks = auto.telemetry.fx?.max.blocks ?? -1
       const expectedBlocks = Math.ceil((untilFrame + auto.plan.latencyFrames) / 256)
@@ -276,6 +284,47 @@ const scenarios = host<Record<string, never>, Act, Reply>({
     } catch (e) {
       return { op: a.op, ok: false, error: String((e as Error)?.message ?? e) }
     }
+  },
+})
+
+type DenseAction = { lanes: number; hits: number }
+const dense = host<Record<string, never>, DenseAction, { diff: number; blocks: number; limit: string }>({
+  open: () => ({}),
+  act(_, { lanes, hits }) {
+    const device = pluginDevice("modulated", "clap:soundloop.manyparams", pluginOptions())
+    try {
+      const left = Float32Array.from({ length: 256 }, (_, i) => (i - 128) / 128)
+      const right = left.slice().reverse()
+      const original = [left.slice(), right.slice()]
+      const ids = Array.from({ length: 69 }, (_, i) => i + 1).filter(i => i !== 3 && i % 10 !== 0)
+      const paramEvents = ids.slice(0, lanes).flatMap(id => Array.from({ length: 256 }, (_, offset) => ({
+        offset, parameter: String(id), value: offset * 100 / 255,
+      })))
+      const events = Array.from({ length: hits }, (_, i) => ({
+        offset: i * 13 % 256, pitch: 36 + i % 60, velocity: 100, durationFrames: 32,
+      }))
+      device.process(left, right, { paramEvents, events })
+      const blocks = device.telemetry().blocks
+      let limit = ""
+      try {
+        device.process(left, right, { events: Array(1100).fill({ ...events[0], offset: 0 }) })
+      } catch (err) { limit = (err as {code: string}).code }
+      const diff = Math.max(...[left, right].map((ch, i) => ch.reduce((delta, value, j) =>
+        Math.max(delta, Math.abs(value - original[i][j])), 0)))
+      return { diff, blocks, limit }
+    } finally { device.dispose?.() }
+  },
+})
+
+export const denseAutomation = test<DenseAction, undefined, { dense: typeof dense }>({
+  id: "clap-dense-automation", maxSteps: 1, hosts: { dense },
+  choices: () => [generated<DenseAction>("ramp", g.object({ lanes: g.int(7, 61), hits: g.int(1, 100) }))],
+  act(w, a) { w.hosts.dense.send(a) },
+  reply(_w, _sent, result) {
+    const { diff, blocks, limit } = result as { diff: number; blocks: number; limit: string }
+    assert(diff === 0, "dense-audio-preserved")
+    assert(blocks > 0 && blocks <= 20, "bounded-dense-blocks", `processed ${blocks} blocks`)
+    assert(limit === "PLUGIN_EVENT_LIMIT", "single-frame-overflow-rejected", limit)
   },
 })
 

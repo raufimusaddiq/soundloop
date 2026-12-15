@@ -309,8 +309,9 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
     for (const c of chains.values()) if (c.order.includes(deviceId)) return c.owner
     return undefined
   }
+  const baked = new Set(score.tracks.flatMap(t => t.frozen?.chain?.order ?? []))
   for (const d of score.devices ?? []) {
-    if (d.key && !ownerOf(d.id)) throw Error(`keyed device ${d.id} is not in any chain`)
+    if (d.key && !ownerOf(d.id) && !baked.has(d.id)) throw Error(`keyed device ${d.id} is not in any chain`)
     if (d.key && !tracks.has(d.key.track)) throw Error(`device ${d.id}: key track missing ${d.key.track}`)
   }
   const anySolo = score.tracks.some((t) => t.solo)
@@ -359,8 +360,11 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
     if (nodeIds.has(n.output)) edges.push({ from: n.id, to: n.output, via: "output", alignmentMs: 0, active: false })
   for (const s of score.sends ?? [])
     edges.push({ from: s.from, to: s.to, via: "send", tap: s.tap, gainDb: s.gainDb, sendId: s.id, alignmentMs: 0, active: false })
-  for (const d of score.devices ?? [])
-    if (d.key) edges.push({ from: d.key.track, to: ownerOf(d.id)!, via: "sidechain", tap: d.key.tap, device: d.id, alignmentMs: 0, active: false })
+  for (const d of score.devices ?? []) {
+    if (!d.key) continue
+    const to = ownerOf(d.id)
+    if (to) edges.push({ from: d.key.track, to, via: "sidechain", tap: d.key.tap, device: d.id, alignmentMs: 0, active: false })
+  }
 
   // Topological order with cycle rejection; sidechains are dependencies too.
   const out = new Map<string, GraphEdge[]>()

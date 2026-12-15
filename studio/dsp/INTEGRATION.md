@@ -22,7 +22,9 @@ which structurally implements the stock `Device` interface from `studio/devices.
   Splits arbitrary block sizes into ≤1024-frame chunks internally.
   - `context.paramEvents` carries `{offset, parameter, value}` changes in
     sample order. The device checks each chunk's total work **before** splitting
-    it for parameter changes. Excess work raises `DSP_WORK_LIMIT`.
+    it for parameter changes. Excess work raises `DSP_WORK_LIMIT`. Extremely
+    short windows (e.g. a one-frame chord onset) can lack enough budget to
+    initialize delay lines. Render a larger window and trim it afterwards.
   - Instrument mode (`function voice`): consumes `context.events` (`offset`, `pitch`,
     `velocity`, `durationFrames` as `DeviceEvent`), allocates/steals voices (oldest), gates
     off after `durationFrames`, runs release tail; **adds** mono output to L and R.
