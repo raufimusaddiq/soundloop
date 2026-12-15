@@ -59,9 +59,13 @@ or functions.
   with initializers (no destructuring).
 - **Statements**: assignment `=` `+=` `-=` `*=` `/=` `%=` `**=` to locals or state `s.name`;
   `++`/`--`; `if` / `else if` / `else`; blocks; `return`; fixed loops
-  `for (let i = 0; i < N; i++)` where `N` is a compile-time integer constant and the loop runs
-  at most 64 times (loops are unrolled; no `break`/`continue`; the counter is read-only inside
-  the body).
+  `for (let i = start; i < N; i++)` (end can also be `<= N`) where start and N are compile-time
+  integer constants and the loop runs at most 64 times. The update may be any equivalent
+  unit-step spelling: `i++`, `++i`, `i += 1`, `i = i + 1`, or `i = 1 + i`. One normalization
+  function validates every loop, computes its iteration count, and produces the loop object
+  consumed by both work accounting and codegen; any other form (`i--`, `i += 2`, non-constant
+  bounds, etc.) is rejected. Loops are unrolled; no `break`/`continue`; the counter is read-only
+  inside the body.
 - **Expressions**: `+ - * / % **`, `< <= > >= == === != !==`, `&& || !`, ternary `c ? a : b`,
   `Math.sin cos tan tanh exp log pow sqrt abs min max floor ceil round`, `Math.PI`, `Math.E`.
   Logical/relational operators yield 1/0. `%` is truncating remainder like JS.
@@ -107,16 +111,28 @@ or functions.
 - polyphony 1..32
 - fixed loop iterations ≤ 64 unreleased (unrolled)
 - total compiled statement/expression operations ≤ 250 000
-- static expanded work ≤ 50 000 operations per output sample. Helpers are expanded at every
-  call site, unrolled loop bodies are multiplied by their iteration count, and instrument
-  mode is multiplied by polyphony. With no recursion and no runtime-variable loops, this is
-  the enforcement of bounded execution: any accepted patch terminates in a statically known
-  worst-case number of operations per sample (and per ≤1024-frame block). `blockBudgetMs` in
-  `device.ts` remains observation-only telemetry for wall-clock spikes; it cannot interrupt
-  synchronous WASM. No interruptible fuel counter is generated because user code has no
-  unbounded runtime loops, and a synchronous host cannot safely interrupt WASM mid-call
-  without an import/shared-memory channel; the static bound is stronger and cheaper. A
-  worst-case patch is bounded by `MAX_SAMPLE_OPS * 1024` operations per process call.
+- static expanded work ≤ 50 000 operations per output sample. The static bound is the
+  enforcement of bounded execution: synchronous WASM cannot be pre-empted mid-call, so
+  `blockBudgetMs` and `cpuRatio` in `device.ts` are observation-only telemetry and cannot
+  interrupt a running call. Exactly what is counted (same abstract operation units as the AST
+  estimator):
+  - **Mode function**: the expanded AST work of `voice()` or `process()`. Helper calls are
+    expanded at every call site; unrolled loop bodies are multiplied by their iteration count
+    (from the single shared loop normalizer, so validators and codegen cannot disagree).
+  - **Instrument mode**: voice body work × polyphony; per-sample wrapper overhead (the
+    per-voice active/age/update loop × polyphony plus the event-due scan); and voice
+    spawn/initialization work per spawn — free/oldest voice slot scan, header fields, `state`
+    initialization stores, and clearing every delay buffer (one store per cleared sample plus
+    fixed loop setup). Spawn work is charged at worst-case `MAX_EVENTS` spawns per
+    `MAX_BLOCK`-frame chunk, i.e. `ceil(spawnOps × MAX_EVENTS / MAX_BLOCK)` per output sample.
+  - **Effect mode**: `process()` body work counted once per output sample, plus fixed
+    per-sample wrapper overhead.
+  With no recursion and no runtime-variable loops, any accepted patch therefore terminates
+  in a statically known worst-case number of operations per ≤1024-frame process call: at most
+  `MAX_SAMPLE_OPS * MAX_BLOCK`. `blockBudgetMs` in `device.ts` remains observation-only
+  telemetry for wall-clock spikes. No interruptible fuel counter is generated because user
+  code has no unbounded runtime loops, and a synchronous host cannot safely interrupt WASM
+  mid-call without an import/shared-memory channel; the static bound is stronger and cheaper.
 
 ## Compiler pipeline
 
