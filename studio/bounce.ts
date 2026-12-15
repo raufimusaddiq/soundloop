@@ -1617,7 +1617,10 @@ function pluginDeterminism(entry: unknown): "deterministic" | "nondeterministic"
   return "unknown"
 }
 
-function assertMultiPassPluginsDeterministic(graph: CompiledGraph, plugins: PluginRuntimeOptions | undefined): void {
+export function assertMultiPassPluginsDeterministic(
+  graph: CompiledGraph,
+  plugins: PluginRuntimeOptions | undefined,
+): void {
   for (const node of graph.nodes) for (const gd of node.inserts) {
     if (gd.type !== "plugin") continue
     const entry = plugins?.inventory?.plugins.find((p) => p.id === gd.plugin)
@@ -1627,10 +1630,21 @@ function assertMultiPassPluginsDeterministic(graph: CompiledGraph, plugins: Plug
       ? "is marked nondeterministic"
       : "is not positively established deterministic"
     throw Object.assign(
-      new Error(`multi-pass tap analysis rejected: plugin ${gd.plugin ?? "?"} (device ${gd.id}) ${reason}`),
+      new Error(
+        `multi-pass render rejected: live plugin ${gd.plugin ?? "?"} (device ${gd.id}) ${reason}; ` +
+        `freeze the track first to render frozen audio, or use a single-pass render`,
+      ),
       { code: "NONDETERMINISTIC_MULTIPASS" },
     )
   }
+}
+
+/** Preflight for any operation that renders the live graph more than once.
+ *  Only live chain inserts are checked: detached frozen dependencies stay allowed. */
+export function assertMultiPassDeterministic(score: Score, options: BounceOptions = {}): void {
+  const sampleRate = options.sampleRate ?? DEFAULT_SAMPLE_RATE
+  const pluginOpts = options.plugins ? { ...options.plugins, sampleRate } : undefined
+  assertMultiPassPluginsDeterministic(compileGraph(score, pluginOpts), pluginOpts)
 }
 
 /** Whole-signal per-tap helper for consumers that cannot stream (timbre

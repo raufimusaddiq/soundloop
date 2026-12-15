@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join, resolve } from "node:path"
-import { analyzeEachTap, analyzeTapMetrics, bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
+import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
 import { compileDsl, describeDsl } from "./dsp/compiler.ts"
@@ -856,21 +856,6 @@ export class Soundloop {
     const channels = await bounce(renderScore, { ...options, cache: this.stems })
     const wav = encodeWav(channels, sr, "float32")
     const assetHash = digest(wav)
-    const assetsDir = join(p.dir, "assets")
-    mkdirSync(assetsDir, { recursive: true })
-    const assetFile = join(assetsDir, assetHash)
-    if (existsSync(assetFile)) {
-      if (!readFileSync(assetFile).equals(Buffer.from(wav))) throw Error(`asset ${assetHash} exists with different bytes`)
-    } else {
-      const tmp = `${assetFile}.${crypto.randomUUID()}.tmp`
-      try {
-        writeFileSync(tmp, wav, { flag: "wx" })
-        freezeIoHook?.(tmp, assetFile)
-        renameSync(tmp, assetFile)
-      } finally {
-        try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
-      }
-    }
     const frames = channels[0].length
     const ticks = Math.max(1, Math.ceil((frames * PPQ * score.bpm) / (60 * sr)))
     if (ticks > 0x0fffffff) throw Error(`frozen track ${trackId} is too long for one pattern (${ticks} ticks)`)
@@ -936,9 +921,9 @@ export class Soundloop {
       ...bakedAutomation.map((l) => ({ kind: "automation" as const, id: l.id })),
       ...incomingSends.map((s) => ({ kind: "send" as const, id: s.id })),
     ]
-    // Content-addressed assets are immutable and may be shared with a concurrent
-    // commit; if the edit rolls back, leave the published asset for GC.
-    const revision = p.edit({
+    // Asset publication and revision commit share one project lock/transaction:
+    // stale/conflicted/failed freezes never publish orphaned audio.
+    const revision = p.editWithAssets({
       base, requestId,
       replace: [
         { kind: "asset", id: assetHash, hash: assetHash, meta: { source: "freeze", role: "frozen", tags: ["frozen"] } },
@@ -948,7 +933,7 @@ export class Soundloop {
         { kind: "track", ...newTrack },
       ],
       ...(remove.length ? { remove } : {}),
-    })
+    }, [{ hash: assetHash, bytes: wav }], freezeIoHook ? { onPublish: freezeIoHook } : {})
     return { revision, track: trackId, asset: assetHash, sampler: samplerId, pattern: patternId }
   }
 
@@ -1150,9 +1135,12 @@ export class Soundloop {
       else nextChains.push(chain)
       return { ...score, devices: nextDevices, chains: nextChains }
     }
+    const runtime = this.pluginRuntime(p)
+    if (maxIterations > 1)
+      assertMultiPassDeterministic(makeScore(initialGain), { plugins: runtime })
     const samples = samplerInputs(p, base, 48000)
     const measure = async (gainDb: number) => {
-      const rendered = await bounceDetailed(makeScore(gainDb), { samples, cache: this.stems, plugins: this.pluginRuntime(p) }, ["premaster"])
+      const rendered = await bounceDetailed(makeScore(gainDb), { samples, cache: this.stems, plugins: runtime }, ["premaster"])
       const metrics = perception.tapMetrics(rendered.taps.get("master")!, rendered.plan.sampleRate)
       if (metrics.lufs.value === undefined)
         throw Error(`master: cannot measure LUFS (${metrics.lufs.reason ?? "unknown"})`)

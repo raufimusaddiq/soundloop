@@ -1,7 +1,7 @@
 // Portable project store (PLAN §3): content-addressed objects, immutable
 // revisions, atomic manifest under a single-writer lock, request idempotence.
 import { dlopen } from "bun:ffi"
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs"
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { validateMix } from "./mixer.ts"
 import { validateScore } from "./score.ts"
@@ -194,6 +194,119 @@ function walk(out: Change[], kind: string, id: string, path: string, a: unknown,
   out.push({ kind, id, path, op: "change", from: a, to: b })
 }
 
+export interface AssetInput {
+  hash: string
+  bytes: Uint8Array
+}
+
+export interface AssetPublishOptions {
+  /** Test seam called after the temp asset is written and before publication. */
+  onPublish?: (tmp: string, dest: string) => void
+}
+
+function sha256Bytes(bytes: Uint8Array): string {
+  return new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
+}
+
+// Content-addressed asset publication: hard-link from an exclusive temp file so
+// an existing immutable asset is never overwritten and a concurrent publisher
+// with the same bytes is recognized as sharing the file.
+function publishAsset(dir: string, asset: AssetInput, onPublish?: (tmp: string, dest: string) => void): boolean {
+  const { hash, bytes } = asset
+  if (!HEX64.test(hash)) throw new ProjectError("BAD_ASSET", `invalid asset digest ${hash}`)
+  if (sha256Bytes(bytes) !== hash) throw new ProjectError("BAD_ASSET", `asset ${hash} bytes do not match digest`)
+  const file = join(dir, "assets", hash)
+  if (existsSync(file)) {
+    if (!readFileSync(file).equals(Buffer.from(bytes)))
+      throw new ProjectError("CORRUPT", `asset ${hash} exists with different bytes`)
+    return false
+  }
+  mkdirSync(join(dir, "assets"), { recursive: true })
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`
+  try {
+    writeFileSync(tmp, bytes, { flag: "wx" })
+    onPublish?.(tmp, file)
+    try {
+      linkSync(tmp, file)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if (!readFileSync(file).equals(Buffer.from(bytes)))
+        throw new ProjectError("CORRUPT", `asset ${hash} exists with different bytes`)
+      return false
+    }
+    return true
+  } finally {
+    try { if (existsSync(tmp)) unlinkSync(tmp) } catch { /* already gone */ }
+  }
+}
+
+// Conservative: if any revision/object is unreadable, keep the bytes.
+function assetReferencedByAnyRevision(dir: string, hash: string): boolean {
+  try {
+    const revisionDir = join(dir, "revisions")
+    if (!existsSync(revisionDir)) return false
+    for (const name of readdirSync(revisionDir)) {
+      if (!name.endsWith(".json")) continue
+      let rev: { score?: unknown }
+      try { rev = JSON.parse(readFileSync(join(revisionDir, name), "utf8")) as { score?: unknown } }
+      catch { return true }
+      if (typeof rev?.score !== "string") return true
+      const objectFile = join(dir, "objects", rev.score)
+      if (!existsSync(objectFile)) return true
+      if (readFileSync(objectFile, "utf8").includes(hash)) return true
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+function cleanupPublishedAssets(dir: string, hashes: string[]): void {
+  for (const hash of new Set(hashes)) {
+    if (assetReferencedByAnyRevision(dir, hash)) continue
+    try { unlinkSync(join(dir, "assets", hash)) } catch { /* already gone */ }
+  }
+}
+
+function applyEdit(score: Score, input: EditInput): Score {
+  const { replace, remove, bpm, unset, order } = input
+  let next = score
+  for (const rem of remove ?? []) {
+    const kind = asKind(rem.kind)
+    const id = asId(rem.id, kind)
+    const rows = getRows(next, kind)
+    const kept = rows.filter((r) => r.id !== id)
+    if (kept.length === rows.length) throw new ProjectError("NO_ENTITY", `no ${kind} ${id}`)
+    const draft: Score = { ...next }
+    setRows(draft, kind, kept)
+    next = draft
+  }
+  for (const e of replace ?? []) next = applyEntity(next, e)
+  if (bpm !== undefined) next = { ...next, bpm }
+  for (const key of unset ?? []) {
+    const rows = next[key]
+    if (Array.isArray(rows) && rows.length === 0) {
+      const draft: Score = { ...next }
+      delete draft[key]
+      next = draft
+    }
+  }
+  for (const [rawKind, ids] of Object.entries(order ?? {})) {
+    const kind = asKind(rawKind)
+    const rows = getRows(next, kind)
+    if (!Array.isArray(ids) || ids.length !== rows.length)
+      throw new ProjectError("BAD_ORDER", `order for ${kind} must list all ${rows.length} ids`)
+    const byId = new Map(rows.map((r) => [r.id, r] as const))
+    if (new Set(ids).size !== ids.length || ids.some((id) => !byId.has(id)))
+      throw new ProjectError("BAD_ORDER", `order for ${kind} must contain each current id once`)
+    const draft: Score = { ...next }
+    setRows(draft, kind, ids.map((id) => byId.get(id)!))
+    next = draft
+  }
+  validate(next)
+  return next
+}
+
 export class Project {
   private constructor(readonly dir: string) {}
 
@@ -249,43 +362,18 @@ export class Project {
 
   edit(input: EditInput): string {
     const { base, requestId, replace, remove, bpm, unset, order } = input
-    return this.commit(base, requestId, { base, replace, remove, bpm, unset, order }, (score) => {
-      let next = score
-      for (const rem of remove ?? []) {
-        const kind = asKind(rem.kind)
-        const id = asId(rem.id, kind)
-        const rows = getRows(next, kind)
-        const kept = rows.filter((r) => r.id !== id)
-        if (kept.length === rows.length) throw new ProjectError("NO_ENTITY", `no ${kind} ${id}`)
-        const draft: Score = { ...next }
-        setRows(draft, kind, kept)
-        next = draft
-      }
-      for (const e of replace ?? []) next = applyEntity(next, e)
-      if (bpm !== undefined) next = { ...next, bpm }
-      for (const key of unset ?? []) {
-        const rows = next[key]
-        if (Array.isArray(rows) && rows.length === 0) {
-          const draft: Score = { ...next }
-          delete draft[key]
-          next = draft
-        }
-      }
-      for (const [rawKind, ids] of Object.entries(order ?? {})) {
-        const kind = asKind(rawKind)
-        const rows = getRows(next, kind)
-        if (!Array.isArray(ids) || ids.length !== rows.length)
-          throw new ProjectError("BAD_ORDER", `order for ${kind} must list all ${rows.length} ids`)
-        const byId = new Map(rows.map((r) => [r.id, r] as const))
-        if (new Set(ids).size !== ids.length || ids.some((id) => !byId.has(id)))
-          throw new ProjectError("BAD_ORDER", `order for ${kind} must contain each current id once`)
-        const draft: Score = { ...next }
-        setRows(draft, kind, ids.map((id) => byId.get(id)!))
-        next = draft
-      }
-      validate(next)
-      return next
-    })
+    return this.commit(base, requestId, { base, replace, remove, bpm, unset, order }, (score) => applyEdit(score, input))
+  }
+
+  /** Edit plus content-addressed asset publication under one lock. A failed or
+   *  stale edit publishes nothing; any newly published unreferenced asset is
+   *  withdrawn without touching bytes reachable from any revision. */
+  editWithAssets(input: EditInput, assets: AssetInput[], options: AssetPublishOptions = {}): string {
+    const { base, requestId, replace, remove, bpm, unset, order } = input
+    return this.commit(
+      base, requestId, { base, replace, remove, bpm, unset, order },
+      (score) => applyEdit(score, input), assets, options,
+    )
   }
 
   snapshot(name: string): string {
@@ -339,9 +427,20 @@ export class Project {
     return id
   }
 
-  private commit(base: string, requestId: string, payload: unknown, mutate: (score: Score) => Score): string {
+  private commit(
+    base: string,
+    requestId: string,
+    payload: unknown,
+    mutate: (score: Score) => Score,
+    assets: AssetInput[] = [],
+    options: AssetPublishOptions = {},
+  ): string {
     if (!requestId.trim()) throw new ProjectError("BAD_REQUEST_ID", "requestId must be non-empty")
     const unlock = this.lock()
+    const published: string[] = []
+    let createdRevision: string | undefined
+    let createdObject: string | undefined
+    let pendingRevision: string | undefined
     try {
       const m = this.manifest()
       const hash = sha256(canonical(payload))
@@ -359,11 +458,40 @@ export class Project {
         this.saveManifest(m)
         return base
       }
-      const revision = this.putScore(next, base)
+      for (const asset of assets)
+        if (publishAsset(this.dir, asset, options.onPublish)) published.push(asset.hash)
+      const canonicalScore = canonical(next)
+      const objectHash = sha256(canonicalScore)
+      const objectFile = join(this.dir, "objects", objectHash)
+      const objectExisted = existsSync(objectFile)
+      const revisionText = canonical({ parent: base, score: objectHash })
+      const revision = sha256(revisionText)
+      const revisionFile = join(this.dir, "revisions", `${revision}.json`)
+      const revisionExisted = existsSync(revisionFile)
+      save(objectFile, canonicalScore)
+      if (!objectExisted) createdObject = objectFile
+      save(revisionFile, revisionText)
+      if (!revisionExisted) createdRevision = revisionFile
+      pendingRevision = revision
       m.head = revision
       m.requests[requestId] = { hash, revision }
       this.saveManifest(m)
+      createdRevision = undefined
+      createdObject = undefined
+      pendingRevision = undefined
       return revision
+    } catch (error) {
+      // A manifest write may have landed before a later sync/report error: if
+      // the new head is durable, keep its revision/object/asset reachable.
+      let landed = false
+      if (pendingRevision) {
+        try { landed = this.manifest().head === pendingRevision } catch { landed = false }
+      }
+      if (landed) return pendingRevision!
+      if (createdRevision) try { unlinkSync(createdRevision) } catch { /* already gone */ }
+      if (createdObject) try { unlinkSync(createdObject) } catch { /* already gone */ }
+      cleanupPublishedAssets(this.dir, published)
+      throw error
     } finally {
       unlock()
     }
