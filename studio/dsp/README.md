@@ -35,6 +35,7 @@ function voice(v, p, s, d) {             // v gets freq, gate, vel, age, sr, bpm
 
 Effect (stereo processor):
 ```js
+const delays = { line: 48001 }
 function process(inL, inR, p, s, d, ctx) {
   const oldL = readDelay(d.line, 4800)   // called before write: read 4800 frames back
   writeDelay(d.line, inL)
@@ -47,6 +48,55 @@ finite numeric constants and `min <= default <= max`. State initial values and d
 sizes are compile-time numeric constants. Top-level allows only `const params`, `const state`,
 `const delays`, `const polyphony`, `function voice` **or** `function process`, plus small pure
 helper functions.
+
+## Modeling and space
+
+`lab` lists signatures and units. The building blocks below run inside
+the same bounded Wasm patch as your own helpers. They don't load samples
+or choose a tuning, ensemble size, envelope or arrangement for you.
+
+- `bowForce(relativeSpeed, pressure, grip)` gives signed friction that rises
+  then falls with slip speed. `reedFlow(delta, opening, stiffness)` and
+  `lipFlow(delta, aperture)` use a signed square-root pressure relation.
+  The reed closes as positive pressure increases; the lip opening is an
+  external control. These are excitation curves, not full instruments.
+  Model feedback by subtracting the previous returning wave before excitation.
+- `waveguide(d.line, input, hz, feedback, damping)` writes and returns the
+  input plus a delayed reflection. The round trip is `sr/hz` samples
+  (clamped to `[2,size-2]`), with linear interpolation and a symmetric
+  three-tap loss filter. Use `ceil(sr/minHz)+2` samples or more. Feedback
+  is signed, limited to ±0.99999; damping 0..1. Negative reflection inverts
+  the wave on every trip, doubling the period of a repeating impulse.
+- `resonate(d.mode, input, hz, decayS)` rotates a damped pair of coordinates.
+  An impulse of 1 yields `sin(2π hz t) × 0.001^(t/decayS)` for constant
+  parameters. Decay caps at 120 s. Each mode needs a dedicated three-slot
+  delay. Sum scaled modes to model a resonating body. Keep headroom when
+  driving modes continuously. Call each mode and guide once per sample,
+  including during release; pass zero to let an impulse ring.
+- `reflect(d.line, meters, coefficient)` reads a path at 343 m/s, attenuated
+  by `coefficient/max(1,meters)`. Delay clamps to `[1,size-1]` samples.
+  Sum paths with equal-power `panL(position)` and `panR(position)` at
+  positions −1..1. Call `writeDelay` **once after all reads**, not per path.
+- `tune(hz,cents)` applies a pitch ratio. `slew(previous,target,riseS,fallS,sr)`
+  smooths a gesture with separate rising and falling time constants. Store the
+  result in `s`. `dcBlock(input,previousInput,previousOutput,hz,sr)` rejects
+  DC from asymmetric excitation. Store both input and output after each call.
+  Each channel needs its own history.
+
+For example, test a reflection path independently of the instrument:
+
+```js
+const delays = { path: 4800 }
+function process(l,r,p,s,d,ctx) {
+  const x = reflect(d.path, 6.86, 0.7)
+  writeDelay(d.path, (l+r)*0.5)
+  return [x*panL(-0.4), x*panR(-0.4)]
+}
+```
+
+At 48 kHz the reflection arrives after 960 frames. Test with `probe` before
+placing it on a return. Existing user helpers take precedence over modeling
+functions with the same name.
 
 ## Allowed subset
 
@@ -83,7 +133,7 @@ or functions.
     `readDelay` reads at `writePointer - samples` and `writeDelay` stores at the pointer then
     advances it; `writeDelay` returns `x`
 - **Objects**: `p.<param>` (read-only), `s.<state>` (read/write), `d.<delay>` only as the
-  first argument to `readDelay`/`writeDelay`, `v.freq/gate/vel/age/sr/bpm` in voice mode,
+  first argument to delay or physical modeling functions, `v.freq/gate/vel/age/duration/releaseAge/sr/bpm` in voice mode,
   `ctx.sr/bpm/sidechainL/sidechainR` in effect mode. No other property access.
 - **Helpers**: top-level `function name(a, b, ...) { ... return expr }` with numeric parameters
   and return value, compiled as Wasm functions. Helpers cannot touch `p/s/v/d/ctx` or the
@@ -91,7 +141,8 @@ or functions.
   call other helpers, but recursion (direct or mutual cycles) is rejected at compile time
   with line:col + hint.
 - **Voice semantics**: `freq` Hz from MIDI note, `gate` 1 while `age < duration`, `vel` 0..1
-  (event velocity / 127), `age` in seconds since note start, `sr` sample rate, `bpm` context
+  (event velocity / 127), `age` in seconds since note start, `duration` scheduled gate length
+  in seconds, `releaseAge` seconds since gate-off (zero while held), `sr` sample rate, `bpm` context
   tempo. Voice slots allocate the first free slot or steal the oldest active voice.
 - **Rejected with line:col + hint**: closures/arrows, nested functions, while/do/switch/try,
   arrays/objects at runtime, strings, optional/spread calls, unknown identifiers/functions/

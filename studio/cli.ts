@@ -19,11 +19,13 @@ const local = [
   "monitor <session> <fromBar> <untilBar>", "scan-plugins <dir...>",
   "artifact-path <session> <artifact-id> [--raw]", "mcp",
   "sheet <json> [--stdout]", "review <json> [--stdout]",
+  "probe <json> [--play|--stdout]", "contribution <json> [--play|--stdout]",
   "inspect-file <file.wav>", "verify-file <file.wav> <limits-json>",
   "compare-files <a.wav> <b.wav>", "audition <json> [--play|--stdout]",
 ]
 const help = `soundloop <command> [JSON | @file.json | - | --file file.json | --stdin]
 Use soundloop help <command> for a schema; describe lists all schemas.
+Instrument design: lab → dsl → probe. Check layering with layers and A/B the mix with contribution.
 Production: new → ${stages.map(s => s.tool).join(" → ")}. Run status to resume.
 new always starts a separate session. Use script or edit to revise an existing one.
 Review includes sheet (waveform + spectrogram). Use --stdout for PNG.
@@ -173,7 +175,7 @@ async function main() {
   }
   const args = await jsonInput(arg, path)
   const mode = arg === "--file" ? end : path
-  if (mode && !(command === "audition" && ["--play", "--stdout"].includes(mode))
+  if (mode && !(["audition", "probe", "contribution"].includes(command) && ["--play", "--stdout"].includes(mode))
     && !(["sheet", "review"].includes(command) && mode === "--stdout"))
     throw usage(`Unexpected argument ${mode}`)
   const result = await host.call(command, args)

@@ -1,6 +1,6 @@
 // studio/plugins/scan.ts — inventory scan over CLAP directories (worker per
 // binary with timeout), plus VST3/LV2 format adapters that report UNSUPPORTED
-// with the missing toolchain/library named. Writes inventory.json atomically.
+// without loading the bundles. Writes inventory.json atomically.
 import { createHash, randomUUID } from "node:crypto"
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
@@ -112,21 +112,24 @@ export function defaultClapDirs(): string[] {
   return dirs
 }
 export function defaultVst3Dirs(): string[] {
+  let dirs: string[]
   if (process.platform === "win32") {
     const common = process.env.COMMONPROGRAMFILES || "C:\\Program Files\\Common Files"
     const localAppData = process.env.LOCALAPPDATA
-    return [
+    dirs = [
       join(common, "VST3"),
       ...(localAppData ? [join(localAppData, "Programs", "Common", "VST3")] : []),
     ]
-  }
-  if (process.platform === "darwin") {
-    return [
+  } else if (process.platform === "darwin") {
+    dirs = [
       join(homedir(), "Library", "Audio", "Plug-Ins", "VST3"),
       "/Library/Audio/Plug-Ins/VST3",
     ]
+  } else {
+    dirs = [join(homedir(), ".vst3"), "/usr/lib/vst3", "/usr/local/lib/vst3"]
   }
-  return [join(homedir(), ".vst3"), "/usr/lib/vst3", "/usr/local/lib/vst3"]
+  dirs.push(...splitEnvPaths(process.env.VST3_PATH))
+  return dirs
 }
 export function defaultLv2Dirs(): string[] {
   let dirs: string[]
@@ -266,21 +269,35 @@ function findClapFiles(
 }
 
 /** Find VST3 bundles (dirs/files ending .vst3) under a search dir. */
-function findBundles(dir: string, ext: string, out: string[], seen: Set<string>, depth = 0): void {
+function findBundles(dir: string, ext: string, out: string[], seen: Set<string>, roots: string[] = [], depth = 0): void {
   if (depth > 5) return
   let entries: string[]
   try { entries = readdirSync(dir).sort() } catch { return }
   for (const name of entries) {
     const p = join(dir, name)
     let st
-    try { st = statSync(p) } catch { continue }
+    try { st = lstatSync(p) } catch { continue }
+    if (st.isSymbolicLink()) {
+      let real: string
+      try { real = realpathSync(p) } catch { continue }
+      if (!roots.some((root) => withinRoot(real, root))) continue
+      let rst
+      try { rst = statSync(real) } catch { continue }
+      if (hasExt(name, ext) && !seen.has(real)) { seen.add(real); out.push(real) }
+      continue // never follow directory symlinks (mirror findClapFiles)
+    }
+    if (!st.isDirectory() && !st.isFile()) continue
     if (hasExt(name, ext)) {
       const abs = resolve(p)
       if (!seen.has(abs)) { seen.add(abs); out.push(abs) }
-      if (st.isDirectory()) continue // don't descend into a bundle
       continue
     }
-    if (st.isDirectory()) findBundles(p, ext, out, seen, depth + 1)
+    if (st.isDirectory()) {
+      let realDir: string
+      try { realDir = realpathSync(p) } catch { continue }
+      if (!roots.some((root) => withinRoot(realDir, root))) continue
+      findBundles(realDir, ext, out, seen, roots, depth + 1)
+    }
   }
 }
 
@@ -533,7 +550,7 @@ function unsupportedVst3(bundle: string): PluginInventoryEntry {
     path: bundle,
     kind: "unknown",
     headless: false,
-    reason: "VST3 (C++) host not compiled: missing C++ toolchain (g++/cmake) and VST3 SDK on this machine",
+    reason: "VST3 (C++) host not compiled: this build supports discovery only",
   }
 }
 
@@ -551,7 +568,7 @@ function unsupportedLv2(bundle: string): PluginInventoryEntry {
     path: bundle,
     kind: "unknown",
     headless: false,
-    reason: "LV2 host not built: missing lilv library (lilv/lilv.h, -llilv) and LV2 headers on this machine",
+    reason: "LV2 host not built: this build supports discovery only",
   }
 }
 
@@ -604,7 +621,8 @@ export async function scanPlugins(opts: ScanOptions = {}): Promise<Inventory> {
 
   const vst3Seen = new Set<string>()
   const vst3: string[] = []
-  for (const d of vst3Dirs) findBundles(d, ".vst3", vst3, vst3Seen)
+  const bundleRoots = canonicalRootsOf([...vst3Dirs, ...lv2Dirs])
+  for (const d of vst3Dirs) findBundles(d, ".vst3", vst3, vst3Seen, bundleRoots)
   for (const b of vst3.sort()) {
     const e = unsupportedVst3(b)
     plugins.set(e.id, e)
@@ -612,9 +630,12 @@ export async function scanPlugins(opts: ScanOptions = {}): Promise<Inventory> {
 
   const lv2Seen = new Set<string>()
   const lv2: string[] = []
-  for (const d of lv2Dirs) findBundles(d, ".lv2", lv2, lv2Seen)
+  for (const d of lv2Dirs) findBundles(d, ".lv2", lv2, lv2Seen, bundleRoots)
   for (const b of lv2.sort()) {
-    if (!existsSync(join(b, "manifest.ttl"))) continue
+    try {
+      const manifest = lstatSync(join(b, "manifest.ttl"))
+      if (!manifest.isFile() || manifest.size > 256 * 1024) continue
+    } catch { continue }
     const e = unsupportedLv2(b)
     plugins.set(e.id, e)
   }

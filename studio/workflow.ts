@@ -7,18 +7,18 @@ import type { Limits, Verdict } from "./perception.ts"
 
 const reviewChecks = ["sheet", "inspect", "fingerprint", "translation", "critique"]
 export const stages = [
-  { tool: "preflight", purpose: "Check the written score and brief before rendering", optional: ["arrangement", "critique"] },
+  { tool: "preflight", purpose: "Check the written score, layers and brief before rendering", optional: ["lab", "probe", "layers", "arrangement", "critique"] },
   { tool: "bounce", purpose: "Render the full master from frame zero after preflight", optional: ["plan", "mix"] },
   { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together. sectionBars entries may be {bar, role} (breakdown/outro/intro/drop/bridge/chorus); quiet roles suppress lift warnings. compare accepts a/b aliases and summaryOnly.",
     includes: reviewChecks,
-    optional: ["impact", "transients", "phase", "masking", "audition", "compare"] },
+    optional: ["impact", "transients", "phase", "masking", "contribution", "audition", "compare"] },
   { tool: "verify", purpose: "Check the reviewed WAV against delivery limits including a peak ceiling" },
   { tool: "deliver", purpose: "Check readiness and return the existing master by ID" },
 ]
 
 type Master = { audio: string; frames: number; format: string; afterPreflight: boolean }
 type Verification = { limits: Limits; verdicts: Verdict[] }
-type Review = { sheet: string; png: string; warnings: string[] }
+type Review = { sheet: string; png: string; warnings: string[]; railWindows?: number }
 type Evidence = {
   preflight: { blocked: boolean }
   latest: { audio: string }
@@ -39,6 +39,8 @@ type Evidence = {
   phase: boolean
   masking: boolean
   plan: boolean
+  layers: boolean
+  contribution: boolean
 }
 
 export class Progress {
@@ -85,6 +87,7 @@ export class Progress {
     if (preflight?.blocked) blockers.push("Preflight rubric rejected the score")
     if (!master?.afterPreflight || !existsSync(join(this.project.dir, "exports", `${audio}.wav`))) missing.push("bounce")
     if (!review || !existsSync(join(this.project.dir, "exports", `${review.png}.png`))) missing.push("review")
+    if (review?.railWindows) blockers.push("Sustained DC rail in master; inspect review.integrity and repair the source")
     if (!verify) missing.push("verify")
     if (verify) {
       if (!verify.verdicts.some(v => v.check === "truePeakDbtp" || v.check === "samplePeakDbfs"))
@@ -92,7 +95,7 @@ export class Progress {
       for (const v of verify.verdicts) if (v.status !== "pass") blockers.push(`${v.check}: ${v.status}`)
     }
     const completed = new Set<string>()
-    for (const k of ["plan", "arrangement", "critique", "mix", "masking", "phase"] as const)
+    for (const k of ["plan", "arrangement", "critique", "mix", "masking", "phase", "layers", "contribution"] as const)
       if (this.read(k)) completed.add(k)
     if (preflight) completed.add("preflight")
     if (!missing.includes("bounce")) completed.add("bounce")
@@ -105,7 +108,7 @@ export class Progress {
       completed.add("review")
     }
     if (verify) completed.add("verify")
-    const next = preflight?.blocked ? "preflight" : missing[0] ?? (blockers.length ? "verify" : "deliver")
+    const next = preflight?.blocked ? "preflight" : review?.railWindows ? "review" : missing[0] ?? (blockers.length ? "verify" : "deliver")
     return { revision: this.revision, audio: audio ?? null, completed: [...completed], missing, blockers, next,
       ready: !missing.length && !blockers.length, review, verify,
       listening: "Audio and images supplied by tools do not establish that anyone listened." }

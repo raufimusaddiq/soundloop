@@ -248,8 +248,117 @@ export function clonePattern(pattern: Pattern, id = `${pattern.id}-copy`): Patte
   return { ...pattern, id, notes: pattern.notes.map(n => ({ ...n })) }
 }
 
+interface PlayerOptions {
+  count: number
+  atTicks?: number
+  velocity?: number
+  durationTicks?: number
+  cents?: number
+  width?: number
+}
+
+/** Split a written part into editable performances. Keep every attack,
+ * including adjacent repetitions of the same pitch, inside the pattern. */
+export function players(part: Pattern, seed: number, options: PlayerOptions) {
+  const count = integer(options?.count, 1, 32, "count")
+  const length = integer(part?.length, 1, MAX_TICK, "pattern length")
+  if (!part.id || typeof part.id !== "string" || !Array.isArray(part.notes) || part.notes.length * count > 8192)
+    throw Error("players requires a named pattern and at most 8192 output notes")
+  const timing = integer(options.atTicks ?? 0, 0, PPQ, "atTicks")
+  const velocity = integer(options.velocity ?? 0, 0, 126, "velocity")
+  const duration = integer(options.durationTicks ?? 0, 0, PPQ, "durationTicks")
+  const cents = options.cents ?? 0, width = options.width ?? 0
+  if (!Number.isFinite(cents) || cents < 0 || cents > 100 || !Number.isFinite(width) || width < 0 || width > 1)
+    throw Error("players requires cents in 0..100 and width in 0..1")
+  integer(seed, 0, 0xffffffff, "seed")
+  const ids = new Set<string>()
+  const ends = new Map<number, number>()
+  const notes = [...part.notes].sort((a, b) => a.at - b.at)
+  for (const n of notes) {
+    integer(n.pitch, 0, 127, "pitch")
+    integer(n.velocity, 1, 127, "velocity")
+    integer(n.at, ends.get(n.pitch) ?? 0, length - 1, "non-overlapping note start")
+    integer(n.duration, 1, length - n.at, "duration")
+    if (!n.id || typeof n.id !== "string" || ids.has(n.id)) throw Error("players needs unique note IDs")
+    ids.add(n.id)
+    ends.set(n.pitch, n.at + n.duration)
+  }
+  return Array.from({ length: count }, (_, index) => {
+    const rand = mulberry32(seed + Math.imul(index, 0x9e3779b9))
+    const vary = (bound: number) => Math.round((rand() * 2 - 1) * bound)
+    const tuning = (rand() * 2 - 1) * cents
+    const played = notes.map(n => ({
+      ...n, at: Math.max(0, Math.min(length - 1, n.at + vary(timing))),
+      duration: Math.max(1, n.duration + vary(duration)),
+      velocity: Math.max(1, Math.min(127, n.velocity + vary(velocity))),
+    }))
+    const next = new Map<number, number>()
+    for (let i = played.length - 1; i >= 0; i--) {
+      const n = played[i]
+      const end = next.get(n.pitch) ?? length
+      // Make room for the next same-pitch attack. The forward pass
+      // resolves any cluster pushed across the start of the pattern.
+      n.at = Math.min(n.at, end - 1)
+      next.set(n.pitch, n.at)
+    }
+    const previous = new Map<number, Note>()
+    for (const n of played) {
+      const prev = previous.get(n.pitch)
+      n.at = Math.max(n.at, prev ? prev.at + 1 : 0)
+      if (prev) prev.duration = Math.min(prev.duration, n.at - prev.at)
+      n.duration = Math.min(n.duration, length - n.at)
+      previous.set(n.pitch, n)
+    }
+    return {
+      pattern: { id: `${part.id}-${index + 1}`, length, notes: played.sort((a, b) => a.at - b.at) },
+      pan: count === 1 ? 0 : width * (2 * index / (count - 1) - 1), cents: tuning,
+    }
+  })
+}
+
+type Point = { tick: number; value: number }
+/** Sum piecewise linear modulation sources at their union of breakpoints. */
+export function modulate(base: number, routes: { depth: number; points: Point[] }[]) {
+  if (!Number.isFinite(base) || !Array.isArray(routes) || !routes.length || routes.length > 32)
+    throw Error("modulate requires a finite base and 1..32 routes")
+  const ticks = new Set<number>()
+  for (const route of routes) {
+    if (!Number.isFinite(route.depth) || !Array.isArray(route.points) || !route.points.length || route.points.length > 4096)
+      throw Error("Each route needs a finite depth and 1..4096 points")
+    let last = -1
+    for (const p of route.points) {
+      last = integer(p.tick, last + 1, MAX_TICK, "increasing tick")
+      if (!Number.isFinite(p.value)) throw Error("Expected finite modulation value")
+      ticks.add(last)
+      if (ticks.size > 4096) throw Error("At most 4096 distinct modulation ticks")
+    }
+  }
+  const cursors = routes.map(() => 0)
+  return [...ticks].sort((a, b) => a - b).map(tick => {
+    let value = base
+    routes.forEach(({ depth, points }, i) => {
+      while (points[cursors[i] + 1]?.tick <= tick) cursors[i]++
+      const a = points[cursors[i]], b = points[cursors[i] + 1]
+      const u = b ? Math.max(0, (tick - a.tick) / (b.tick - a.tick)) : 0
+      value += depth * (b ? a.value + u * (b.value - a.value) : a.value)
+    })
+    if (!Number.isFinite(value)) throw Error(`Modulation overflow at tick ${tick}`)
+    return { tick, value }
+  })
+}
+
 /** Signatures documented in `describe` and the skill references. */
 export const MUSIC_HELP = [
+  {
+    name: "players", signature: "music.players(pattern, seed, options)",
+    options: "count 1..32; optional atTicks, durationTicks, velocity, cents (max detune), width (0..1). Spreads default to 0.",
+    returns: "{pattern,pan,cents}[]; place each pattern on its own track, set track.pan and pass cents to a DSP param used in tune(v.freq,p.cents).",
+  },
+  {
+    name: "modulate", signature: "music.modulate(base, routes)",
+    options: "1..32 {depth,points:[{tick,value}]} routes. Endpoints held. Depth is signed, in destination units.",
+    returns: "Linear automation points for base + sum(depth × source). Check destination limits.",
+  },
   {
     name: "chord",
     signature: "music.chord(symbol, options?)",

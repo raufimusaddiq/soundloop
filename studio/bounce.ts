@@ -44,6 +44,7 @@ export interface BounceOptions {
   fromFrame?: number // output window start; the render still starts at 0 (history)
   untilFrame?: number // output window end, exclusive; default last note end + tails
   tap?: string // node id to capture; default "master"
+  omitAudioFrom?: string // diagnostic A/B: silence outgoing audio, preserve key routing
   signal?: AbortSignal
   cache?: StemCache
   samples?: Map<string, [Float32Array, Float32Array]> // sampler PCM by track id, then device id
@@ -1033,7 +1034,8 @@ function prepareRender(
   const plan: BouncePlan = { ...basePlan, latencyFrames: tapLatency.get(primary)! }
   const firstByTap = new Map(tapIds.map((id): [string, number] => [id, plan.fromFrame + tapLatency.get(id)!]))
   const end = plan.untilFrame + maxLatency
-  const keys = options.cache ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame) : new Map<string, string>()
+  const keys = options.cache && options.omitAudioFrom === undefined
+    ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame) : new Map<string, string>()
   const memory = planMemory(
     graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics,
   )
@@ -1173,7 +1175,7 @@ async function runRender(
         // device never subdivides every other device in the chain.
         if (!cached) {
           for (const e of st.inEdges) {
-            if (!e.active) continue
+            if (!e.active || e.from === options.omitAudioFrom) continue
             const src = states.get(e.from)!
             const srcL = e.tap === "postInsert" ? src.bufL : src.postL
             const srcR = e.tap === "postInsert" ? src.bufR : src.postR

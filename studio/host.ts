@@ -5,7 +5,10 @@ import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
+import { modeling } from "./dsp/modeling.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
+import { contribution, integrity, preview, probe, type Probe } from "./lab.ts"
+import { MUSIC_HELP } from "./music.ts"
 import { generateAsset } from "./dsp/generate.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
@@ -424,6 +427,22 @@ const masterTool: McpTool = {
 }
 
 export const tools: Record<string, McpTool> = {
+  lab: tool("Instrument lab: physical modeling, expression, spatial DSP, scoring helpers, plugin availability and audition tools."),
+  probe: {
+    description: "Read-only device test at session tempo. Optional PsychoScript source + params before an ordered chain of stock, DSL or scanned CLAP devices. Supply score notes in ticks or use A4; effects alone receive an impulse. Returns audio and meters.",
+    inputSchema: { type: "object", additionalProperties: false, required: ["session"], properties: {
+      session: idString, revision: idString, source: { type: "string" }, params: deviceSchema.properties.params,
+      seconds: { type: "number", minimum: 0.05, maximum: 8 },
+      chain: { type: "array", items: deviceSchema, maxItems: 16 },
+      notes: { type: "array", items: noteSchema, minItems: 1, maxItems: 128 },
+    } },
+  },
+  layers: tool("Written register, shared DSP, pan, onset alignment and melodic motion. Optional [fromBar,untilBar) and up to 32 tracks.", {
+    ...revision, "fromBar?": "integer", "untilBar?": "integer", "tracks?": "strings",
+  }),
+  contribution: tool("Hear A/B and measure master difference with and without one node (track, bus or return ID) or insert effect (device ID). Choose at most 8 seconds. Deterministic plugins only.", {
+    ...bars, "node?": "string", "effect?": "string",
+  }),
   workflow: tool("Start here: ordered production stages, required checks and optional diagnostics"),
   status: tool("Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.", { ...session, "audio?": "string" }),
   review: tool("After bounce: waveform, PNG spectrogram, level and stereo measurements, playback simulation, section dynamics and score critique. Optional sectionBars starts with 1.", { ...input, "sectionBars?": "array" }),
@@ -667,10 +686,10 @@ function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanR
     return { code: "UNSUPPORTED_LAYOUT", message: safeLayoutReason(text) ?? "unsupported audio port layout" }
   }
   if (text.startsWith("VST3 (C++) host not compiled:")) {
-    return { code: "UNSUPPORTED_FORMAT", message: "VST3 hosting is not available: missing C++ toolchain (g++/cmake) and VST3 SDK" }
+    return { code: "UNSUPPORTED_FORMAT", message: "VST3 discovery only. This build processes CLAP plugins." }
   }
   if (text.startsWith("LV2 host not built:")) {
-    return { code: "UNSUPPORTED_FORMAT", message: "LV2 hosting is not available: missing lilv library and LV2 headers" }
+    return { code: "UNSUPPORTED_FORMAT", message: "LV2 discovery only. This build processes CLAP plugins." }
   }
   switch (text) {
     case "plugin binary is a broken symlink":
@@ -890,7 +909,7 @@ export class Soundloop {
         : this.pluginRoots.length > 0 ? this.pluginRoots : undefined
       const inv = await scanHostPlugins({
         hostPath: this.pluginHostPath,
-        ...(roots !== undefined ? { clapDirs: roots, vst3Dirs: [], lv2Dirs: [] } : {}),
+        ...(roots !== undefined ? { clapDirs: roots, vst3Dirs: roots, lv2Dirs: roots } : {}),
         inventoryPath: this.pluginInventoryPath,
         timeoutMs: 4000,
       })
@@ -1399,6 +1418,15 @@ export class Soundloop {
     check(name, a)
     const id = a.session as string
     switch (name) {
+      case "lab": {
+        const entries = this.pluginRuntime().inventory?.plugins ?? []
+        return { modeling, music: MUSIC_HELP, devices: deviceCatalog().map(d => d.type),
+          plugins: { host: "CLAP", detectionOnly: ["VST3", "LV2"], scanned: existsSync(this.pluginInventoryPath),
+            nativeHostInstalled: existsSync(this.pluginHostPath),
+            supportedEntries: entries.filter(entry => entry.format === "clap" && entry.status === "ok").length,
+            inventoryEntries: entries.length, tools: ["plugins.scan", "plugins.list", "plugins.describe", "plugins.state", "freeze", "thaw"] },
+          next: ["dsl", "probe", "script", "layers", "mix", "contribution", "review"] }
+      }
       case "workflow": return { stages, scope: "New revisions start fresh. Audio evidence is tied to the exact WAV ID. Use status after edits or mastering." }
       case "create": {
         const score = a.source === undefined
@@ -1497,6 +1525,24 @@ export class Soundloop {
     const base = a.base as string
     const requestId = a.requestId as string
     switch (name) {
+      case "probe": case "contribution": {
+        const score = p.read(revision)
+        const plugins = this.pluginRuntime(p)
+        const result = name === "probe"
+          ? await probe(score.bpm, a as Probe, { plugins })
+          : await contribution(score, { plugins, samples: samplerInputs(p, revision, 48000) },
+            a.fromBar as number, a.untilBar as number, a.node as string | undefined, a.effect as string | undefined)
+        const { wav, gainDb } = preview(result.channels)
+        const artifact = publish(p, wav, "wav")
+        if (name === "contribution") progress.record("contribution", true)
+        return new AudioPreview({ revision, ...artifact, ...result.metadata, sampleRate: 48000, gainDb,
+          durationMs: result.channels[0].length / 48 }, wav)
+      }
+      case "layers": {
+        const result = listening.layers(p.read(revision), a.fromBar as number | undefined, a.untilBar as number | undefined, a.tracks as string[] | undefined)
+        progress.record("layers", true)
+        return { revision, ...result }
+      }
       case "status": return progress.status(a.audio as string | undefined)
       case "deliver": {
         const audioId = a.audio as string
@@ -1505,6 +1551,9 @@ export class Soundloop {
         const master = progress.read("bounce", audioId)!
         const { channels, sampleRate } = await audio(p, audioId)
         const verdicts = perception.verify(channels, status.verify!.limits, { sampleRate })
+        const signal = integrity(channels, sampleRate)
+        if (signal.railWindows)
+          return { ...status, ready: false, blockers: signal.warnings, next: "review", integrity: signal }
         if (p.head() !== revision) throw Object.assign(Error("Session changed during delivery"), { code: "STALE_REVISION" })
         if (!verdicts.some(v => v.check === "truePeakDbtp" || v.check === "samplePeakDbfs") || verdicts.some(v => v.status !== "pass"))
           return { ...status, ready: false, blockers: ["Verification failed on recheck"], next: "verify", verdicts }
@@ -1683,6 +1732,8 @@ export class Soundloop {
         const checks = await this.callInner("critique", { session: id, revision,
           ...(sectionBarsRaw ? { sectionBars: sectionBarsRaw } : {}) }) as ReturnType<typeof critiqueScore>
         const warnings = checks.filter(c => c.status !== "pass").map(c => `${c.id}: ${c.evidence}`)
+        const signal = integrity(channels, sampleRate)
+        warnings.push(...signal.warnings)
         for (const profile of translation.profiles)
           if (profile.warning) warnings.push(`${profile.name}: ${profile.warning}`)
         const sectionNums = (roles ?? []).map((s) => s.bar)
@@ -1697,12 +1748,12 @@ export class Soundloop {
           return { bar, ...(role ? { role } : {}), baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,
             bassLiftDb: r.baseline.low.barLiftDb, warnings: r.warnings }
         })
-        progress.record("review", { sheet: vector.id, png: image.id, warnings }, audioId)
+        progress.record("review", { sheet: vector.id, png: image.id, warnings, railWindows: signal.railWindows }, audioId)
         return new ImagePreview({
           revision, audio: audioId, sheet, levels: report.levels, tone: report.tone, stereo: report.stereo,
           tempo: report.tempo, key: report.chroma.key, onsetCount: report.timing.onsetCount,
           boundaries: sectionBars ? "provided" : "estimated", sections: grid.sections,
-          impacts, translation, checks, warnings, next: progress.status(audioId).next,
+          impacts, translation, checks, integrity: signal, warnings, next: progress.status(audioId).next,
         }, png)
       }
     }
@@ -1774,14 +1825,11 @@ export class Soundloop {
       if (untilFrame - fromFrame > sampleRate * 12) throw Error("Select at most 12 seconds for audition")
       const { signal, offset } = listening.listenWindow(channels, sampleRate, fromFrame, untilFrame, profile)
       const clip = signal.map(c => c.slice(offset))
-      const peak = perception.truePeakAmplitude(clip)
-      const gain = peak > 0.99 ? 0.99 / peak : 1
-      if (gain < 1) for (const c of clip) for (let i = 0; i < c.length; i++) c[i] *= gain
-      const wav = encodeWav(clip, sampleRate, "pcm24")
+      const { wav, gainDb } = preview(clip, sampleRate)
       const clipArtifact = publish(p, wav, "wav")
       progress.record("audition", true, audioId)
       return new AudioPreview({ ...meta, ...clipArtifact, profile, fromFrame, untilFrame,
-        gainDb: 20 * Math.log10(gain), durationMs: (untilFrame - fromFrame) * 1000 / sampleRate }, wav)
+        gainDb, durationMs: (untilFrame - fromFrame) * 1000 / sampleRate }, wav)
     }
     if (name === "mix") {
       const score = p.read(revision)
@@ -1877,11 +1925,13 @@ export class Soundloop {
       if (compare && (a.fromBar === undefined || a.untilBar === undefined || a.againstBar === undefined))
         throw Error("Section comparison requires fromBar, untilBar and againstBar together")
       const arrangement = compare ? listening.arrangement(score, a.fromBar as number, a.untilBar as number, a.againstBar as number) : null
-      const review = { checks, arrangement }
+      const layers = listening.layers(score, a.fromBar as number | undefined, a.untilBar as number | undefined)
+      const review = { checks, arrangement, layers }
       const assessment = a.source === undefined ? undefined : await script(a.source as string, structuredClone(score), structuredClone(review))
       const rubric = assessment as { ok?: boolean; pass?: boolean } | null | undefined
       const blocked = assessment === false || rubric?.ok === false || rubric?.pass === false
       progress.record("preflight", { blocked })
+      progress.record("layers", true)
       if (arrangement) progress.record("arrangement", true)
       return { revision, bpm: score.bpm, ...review, assessment,
         blocked, next: blocked ? "Revise the score and rerun preflight." : "Bounce the master, then run review for the waveform, spectrogram and musical checks." }

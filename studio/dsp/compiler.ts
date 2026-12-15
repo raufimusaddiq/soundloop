@@ -2,6 +2,7 @@
 // One language, two execution modes: the same patch runs in the confined interpreter
 // (slow reference, built-ins supplied as host globals) or compiled to sandboxed WASM.
 import { parseProgram } from "psychoscript"
+import { modelHelpers } from "./modeling.ts"
 import { Asm, F64, I32, WasmBuilder, type FuncBody } from "./wasm.ts"
 
 export interface DslErrorInfo {
@@ -135,6 +136,8 @@ const SPAWN_DELAY_CLEAR_OP = 1 // one store per cleared delay sample
 
 const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
 const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "readDelay", "writeDelay"]
+const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36]])
+const VOICE_FIELDS = ["freq", "gate", "vel", "age", "duration", "releaseAge", "sr", "bpm"]
 const RESERVED_TOP = ["params", "state", "delays", "polyphony", "Math", "voice", "process"]
 const IMPORT_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow"]
 const impIndex: Record<string, number> = { sin: 0, cos: 1, tan: 2, tanh: 3, exp: 4, log: 5, pow: 6 }
@@ -520,6 +523,21 @@ class Compiler {
       this.fail(program.body[program.body.length - 1] ?? program, "missing entry point", "define function voice(v, p, s, d) for an instrument or function process(inL, inR, p, s, d, ctx) for an effect")
     this.mode = voiceNode ? "instrument" : "effect"
     this.modeFn = voiceNode ?? processNode
+    // Existing user-defined helpers take precedence over the new library.
+    const link = (node: any): void => {
+      if (node.type === "CallExpression" && node.callee.type === "Identifier") {
+        const name = node.callee.name
+        const fn = modelHelpers.get(name)
+        if (fn && !this.helperMap.has(name)) {
+          const h = { name, params: fn.params.map((p: any) => p.name), body: fn.body, index: -1 }
+          this.helpers.push(h)
+          this.helperMap.set(name, h)
+          helperNodes.push(fn)
+        }
+      }
+      this.forEachChild(node, link)
+    }
+    link(program)
     // helper indices and names
     for (let i = 0; i < this.helpers.length; i++) {
       const h = this.helpers[i]!
@@ -663,6 +681,7 @@ class Compiler {
         let n = 1
         if (node.callee?.type === "Identifier") {
           const h = this.helperMap.get(node.callee.name)
+          if (!h) n += MODEL_OPS.get(node.callee.name) ?? 0
           if (h) {
             let cost = memo.get(h.name)
             if (cost === undefined) {
@@ -1420,9 +1439,9 @@ class Compiler {
       this.fail(propNode, `Math.${prop} must be called with arguments`, "e.g. Math.sin(x), Math.pow(x, y)")
     }
     if (ctx.kind === "voice" && objName === sp.v) {
-      if (["freq", "gate", "vel", "age", "sr", "bpm"].includes(prop)) return { kind: "voice", prop }
-      const hint = closest(prop, ["freq", "gate", "vel", "age", "sr", "bpm"])
-      this.fail(propNode, `unknown voice field v.${prop}`, hint ? `did you mean v.${hint}?` : "voice fields: freq, gate, vel, age, sr, bpm")
+      if (VOICE_FIELDS.includes(prop)) return { kind: "voice", prop }
+      const hint = closest(prop, VOICE_FIELDS)
+      this.fail(propNode, `unknown voice field v.${prop}`, hint ? `did you mean v.${hint}?` : `voice fields: ${VOICE_FIELDS.join(", ")}`)
     }
     if (ctx.kind === "effect" && objName === sp.ctx) {
       if (["sr", "bpm", "sidechainL", "sidechainR"].includes(prop)) return { kind: "ctx", prop }
@@ -1479,6 +1498,12 @@ class Compiler {
     }
     if (key === "v:sr") { asm.i32Const(0); asm.loadF64(0); return }
     if (key === "v:bpm") { asm.i32Const(0); asm.loadF64(8); return }
+    if (key === "v:duration") { asm.localGet(0); asm.loadF64(16); return }
+    if (key === "v:releaseAge") {
+      asm.localGet(0); asm.loadF64(8); asm.localGet(0); asm.loadF64(16)
+      asm.sub(); asm.f64Const(0); asm.fmax()
+      return
+    }
     if (key === "v:gate") {
       asm.localGet(0); asm.loadF64(8)
       asm.localGet(0); asm.loadF64(16)
@@ -1521,7 +1546,7 @@ class Compiler {
             const idx = this.paramIdx.get(prop)
             if (idx !== undefined) out.add(`p:${idx}`)
           } else if (ctx.kind === "voice" && obj === sp.v) {
-            if (["freq", "gate", "vel", "age", "sr", "bpm"].includes(prop)) out.add(`v:${prop}`)
+            if (VOICE_FIELDS.includes(prop)) out.add(`v:${prop}`)
           } else if (ctx.kind === "effect" && obj === sp.ctx) {
             if (["sr", "bpm", "sidechainL", "sidechainR"].includes(prop)) out.add(`c:${prop}`)
           }
@@ -1671,9 +1696,13 @@ class Compiler {
       asm.call(helper.index)
       return
     }
+    if (MODEL_OPS.has(name)) {
+      arity(name === "reflect" ? 3 : name === "resonate" ? 4 : 5, `see lab for ${name} parameters`)
+      return this.emitModel(ctx, node, name)
+    }
     if (MATH_FUNCS.includes(name) || BUILTINS.includes(name))
       this.fail(node, `${name} is not callable as a plain global`, `use Math.${name}(...) for math functions or check its DSP built-in spelling`)
-    const opts = [...MATH_FUNCS, ...BUILTINS, ...this.helpers.map((h) => h.name)]
+    const opts = [...MATH_FUNCS, ...BUILTINS, ...modelHelpers.keys(), ...MODEL_OPS.keys(), ...this.helpers.map((h) => h.name)]
     const hint = closest(name, opts)
     this.fail(node, `unknown function "${name}"`, hint ? `did you mean "${hint}"?` : "use Math.*, a DSP built-in, or a top-level helper function")
   }
@@ -1867,29 +1896,32 @@ class Compiler {
   private emitDelayCall(ctx: Ctx, node: any, name: "readDelay" | "writeDelay", delayNode: any, argNode: any): void {
     if (ctx.kind === "helper")
       this.fail(node, `${name}() is only available in voice or process mode`, "pass delay lines through the function arguments")
-    const asm = ctx.asm
     const info = this.delayInfo(ctx, delayNode)
+    const arg = this.evalToLocal(ctx, argNode)
     if (name === "writeDelay") {
-      const x = this.evalToLocal(ctx, argNode)
-      const ptr = asm.newLocal(I32)
-      this.emitStateAddr(ctx); asm.loadI32(info.ptrRel); asm.localSet(ptr)
-      // base + bufRel + ptr*8 = x
-      this.emitStateAddr(ctx)
-      asm.i32Const(info.bufRel); asm.op(0x6a)
-      asm.localAddr(ptr, 8); asm.op(0x6a)
-      asm.localGet(x)
-      asm.storeF64(0)
-      // ptr = ptr + 1; if ptr >= max ptr = 0
-      asm.localGet(ptr); asm.i32Const(1); asm.op(0x6a); asm.localSet(ptr)
-      asm.localGet(ptr); asm.i32Const(info.max); asm.op(0x4e); asm.if()
-      asm.i32Const(0); asm.localSet(ptr)
-      asm.end()
-      this.emitStateAddr(ctx); asm.localGet(ptr); asm.storeI32(info.ptrRel)
-      asm.localGet(x)
-      return
-    }
-    // readDelay
-    const s = this.evalToLocal(ctx, argNode)
+      this.writeLine(ctx, info, arg)
+      ctx.asm.localGet(arg)
+    } else this.readLine(ctx, info, arg)
+  }
+
+  private writeLine(ctx: Ctx, info: DelayLayout, x: number): void {
+    const asm = ctx.asm
+    const ptr = asm.newLocal(I32)
+    this.emitStateAddr(ctx); asm.loadI32(info.ptrRel); asm.localSet(ptr)
+    this.emitStateAddr(ctx)
+    asm.i32Const(info.bufRel); asm.op(0x6a)
+    asm.localAddr(ptr, 8); asm.op(0x6a)
+    asm.localGet(x)
+    asm.storeF64(0)
+    asm.localGet(ptr); asm.i32Const(1); asm.op(0x6a); asm.localSet(ptr)
+    asm.localGet(ptr); asm.i32Const(info.max); asm.op(0x4e); asm.if()
+    asm.i32Const(0); asm.localSet(ptr)
+    asm.end()
+    this.emitStateAddr(ctx); asm.localGet(ptr); asm.storeI32(info.ptrRel)
+  }
+
+  private readLine(ctx: Ctx, info: DelayLayout, s: number): void {
+    const asm = ctx.asm
     const ptr = asm.newLocal(I32)
     const pos = asm.newLocal(F64), frac = asm.newLocal(F64)
     const i0 = asm.newLocal(I32), i1 = asm.newLocal(I32)
@@ -1902,6 +1934,9 @@ class Compiler {
     asm.localGet(pos)
     asm.localGet(pos); asm.f64Const(info.max); asm.div(); asm.ffloor(); asm.f64Const(info.max); asm.mul()
     asm.sub(); asm.localSet(pos)
+    // A tiny negative position can round to exactly max when wrapped.
+    asm.localGet(pos); asm.f64Const(info.max); asm.fcmp(">="); asm.if()
+    asm.f64Const(0); asm.localSet(pos); asm.end()
     // i0 = trunc(pos), frac = pos - floor(pos)
     asm.localGet(pos); asm.f64ToI32(); asm.localSet(i0)
     asm.localGet(pos); asm.localGet(pos); asm.ffloor(); asm.sub(); asm.localSet(frac)
@@ -1916,5 +1951,64 @@ class Compiler {
     asm.localGet(v0); asm.f64Const(1); asm.localGet(frac); asm.sub(); asm.mul()
     asm.localGet(v1); asm.localGet(frac); asm.mul()
     asm.add()
+  }
+
+  private emitModel(ctx: Ctx, node: any, name: string): void {
+    if (ctx.kind === "helper") this.fail(node, `${name} requires voice or process state`)
+    const asm = ctx.asm
+    const line = this.delayInfo(ctx, node.arguments[0])
+    const min = name === "waveguide" ? 4 : name === "reflect" ? 2 : 3
+    if (line.max < min) this.fail(node, `${name} needs a delay line of at least ${min} samples`)
+    const save = () => { const i = asm.newLocal(F64); asm.localSet(i); return i }
+    const sr = () => { asm.i32Const(0); asm.loadF64(0) }
+    const bound = (lo: number, hi: number) => {
+      asm.f64Const(lo); asm.fmax(); asm.f64Const(hi); asm.fmin()
+    }
+    // Evaluate each input once, including stateful expressions like noise().
+    const args = node.arguments.slice(1).map((a: any) => this.evalToLocal(ctx, a))
+    if (name === "reflect") {
+      const [meters, coefficient] = args
+      asm.localGet(meters); sr(); asm.mul(); asm.f64Const(343); asm.div(); asm.f64Const(1); asm.fmax()
+      this.readLine(ctx, line, save())
+      asm.localGet(coefficient); asm.mul(); asm.localGet(meters); asm.f64Const(1); asm.fmax(); asm.div()
+      return
+    }
+    const [input, hz, factor, damping] = args
+    if (name === "waveguide") {
+      sr(); asm.localGet(hz); asm.f64Const(0.001); asm.fmax(); asm.div()
+      bound(2, line.max - 2)
+      const period = save()
+      // Symmetric three-tap loss filter keeps the round-trip delay unchanged.
+      const tap = (offset: number) => {
+        asm.localGet(period); asm.f64Const(offset); asm.add()
+        this.readLine(ctx, line, save())
+      }
+      tap(0)
+      const center = save()
+      tap(-1); tap(1); asm.add(); asm.f64Const(0.5); asm.mul()
+      asm.localGet(center); asm.sub(); asm.localGet(damping); bound(0, 1)
+      asm.f64Const(0.5); asm.mul(); asm.mul(); asm.localGet(center); asm.add()
+      asm.localGet(factor); bound(-0.99999, 0.99999); asm.mul(); asm.localGet(input); asm.add()
+      const next = save()
+      this.writeLine(ctx, line, next); asm.localGet(next)
+      return
+    }
+    // Complex pole: contract then rotate a 2D state. Unlike a retuned
+    // direct-form biquad this stays contractive under rapid pitch modulation.
+    asm.f64Const(2); this.readLine(ctx, line, save()); const x = save()
+    asm.f64Const(1); this.readLine(ctx, line, save()); const y = save()
+    asm.localGet(hz); sr(); asm.div(); bound(0, 0.49999); asm.f64Const(2 * Math.PI); asm.mul()
+    const angle = save()
+    asm.localGet(angle); asm.call(impIndex.sin!); const sin = save()
+    asm.localGet(angle); asm.call(impIndex.cos!); const cos = save()
+    asm.f64Const(-Math.log(1000)); asm.localGet(factor); bound(0.000001, 120); sr(); asm.mul(); asm.div()
+    asm.call(impIndex.exp!); const radius = save()
+    asm.localGet(x); asm.localGet(cos); asm.mul(); asm.localGet(y); asm.localGet(sin); asm.mul(); asm.sub()
+    asm.localGet(radius); asm.mul(); asm.localGet(input); asm.add()
+    this.writeLine(ctx, line, save())
+    asm.localGet(x); asm.localGet(sin); asm.mul(); asm.localGet(y); asm.localGet(cos); asm.mul(); asm.add()
+    asm.localGet(radius); asm.mul()
+    const next = save()
+    this.writeLine(ctx, line, next); asm.localGet(next)
   }
 }
