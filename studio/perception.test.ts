@@ -229,7 +229,14 @@ test("true peak: 12 kHz sine phases are within 0.5 dB of 0 dBTP", () => {
 })
 
 test("true peak: DC and low-frequency sine equal sample peak within 0.1 dB", () => {
-  const dc = inspect([new Float32Array(4800).fill(0.5)], opts)
+  // Smooth raised-cosine edges keep the finite fixture from being an abrupt
+  // step: the meter zero-pads outside the buffer (matching the limiter).
+  const dcBuf = new Float32Array(4800)
+  for (let i = 0; i < dcBuf.length; i++) {
+    const edge = Math.min(i, dcBuf.length - 1 - i)
+    dcBuf[i] = 0.5 * (edge >= 48 ? 1 : 0.5 - 0.5 * Math.cos((Math.PI * edge) / 48))
+  }
+  const dc = inspect([dcBuf], opts)
   expect(dc.levels.truePeakDbtp.value!).toBeCloseTo(20 * Math.log10(0.5), 1)
   const low = inspect([sineBuf(100, 0.8, 0.1, 0.4)], opts)
   let samplePeak = 0

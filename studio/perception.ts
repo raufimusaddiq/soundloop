@@ -289,12 +289,12 @@ function truePeakOf(ch: Float32Array[]): Measure<number> {
     for (let start = 0; start < n; start += CHUNK) {
       const end = Math.min(n, start + CHUNK)
       for (let i = start; i < end; i++) {
-        // edge-extend samples outside [0, n) to avoid step-ringing on the boundary
-        const edge = i < 6 || i + 5 >= n
+        // Zero-pad outside [0, n), matching the limiter detector and what a
+        // downstream decoder sees after the exported last sample.
         let y1 = 0, y2 = 0, y3 = 0
         for (let j = 0; j < 12; j++) {
           const idx = i + j - 6
-          const x = edge ? c[idx < 0 ? 0 : idx >= n ? n - 1 : idx] : c[idx]
+          const x = idx < 0 || idx >= n ? 0 : c[idx]
           y1 += p1[j] * x; y2 += p2[j] * x; y3 += p3[j] * x
         }
         const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)
