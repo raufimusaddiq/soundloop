@@ -233,7 +233,7 @@ function biquad(x: ArrayLike<number>, b0: number, b1: number, b2: number, a1: nu
 
 const toL = (z: number): number => -0.691 + 10 * Math.log10(Math.max(z, 1e-30))
 
-function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
+export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
   if (ch.length > 2) return unk("channel_layout_required")
   const n = len(ch)
   if (n === 0) return unk("no_samples")

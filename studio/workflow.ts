@@ -45,6 +45,7 @@ type Evidence = {
   transients: boolean
   audition: boolean
   compare: boolean
+  vocal: boolean
   arrangement: boolean
   critique: boolean
   mix: boolean
@@ -112,7 +113,7 @@ export class Progress {
     if (preflight) completed.add("preflight")
     if (!missing.includes("bounce")) completed.add("bounce")
     if (audio) {
-      for (const k of ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare"] as const)
+      for (const k of ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocal"] as const)
         if (this.read(k, audio)) completed.add(k)
     }
     if (!missing.includes("review")) {
