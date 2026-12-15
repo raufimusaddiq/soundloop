@@ -136,6 +136,10 @@ editable performances. Assign the returned patterns and pan positions to
 tracks and wire `cents` to `tune()` in the voice. `music.modulate(base, routes)`
 combines signed control curves into linear automation points. `lab` lists
 the exact arguments. No sample assets are required.
+`music.groove(notes, template, amount)` applies a timing/velocity feel
+(`GROOVE_TEMPLATES`), `music.strum(chord)` rolls chord tones low->high or
+high->low, `music.voiceLead(chords)` picks the smoothest voicing per chord, and
+`music.phrase(notes)` shapes a line (dynamic arc, accents, closing breath).
 `music.barTick(bar, score)` is the meterMap-aware `music.bar`: with a 4/4 -> 3/4 -> 4/4
 `meterMap` it returns the true tick of any bar (`music.bar` stays 4/4 only).
 Sections accept `expectLift: false` (or a lower `energyTarget` than the previous
@@ -337,12 +341,35 @@ soundloop compare-files take-a.wav take-b.wav
   `premaster` once and reuses it across iterations. All of
   `tempoMap`/`meterMap`/`sections` are honored by bar- and tick-based
   analysis (review, critique, preflight, layers), and scores support up to
-  128 tracks. There are 18 stock device types (`device {}` lists them),
+  128 tracks. There are 22 stock device types (`device {}` lists them),
   including `stock.filter`, `stock.flanger`, `stock.phaser` and
   `stock.convolver`; `stock.synth` v2 adds `filter`/`flanger`/`phaser`
   sections. Voice-mode DSP supports stereo `voice()` (`[outL,outR]`),
   `v.voiceId`, `whiteNoise()`, `pinkNoise()`, `expAdsr()`, `svf()` and
   `ladder()`; see the [DSP primitives](studio/dsp/README.md).
+- P1 devices: `stock.multiband` (3/4-band Linkwitz-Riley compressor),
+  `stock.deesser`, `stock.transient` (attack/sustain shaper) and
+  `stock.multisampler` (below). `stock.reverb` is an 8x8 modulated FDN with an
+  early-reflection bank, `stock.eq` bands can be dynamic (`bandNDynRangeDb`,
+  optional sidechain key), and `stock.saturation` has `tube`/`softClip`/
+  `hardClip` modes and `oversample` 1|2|4 (linear-phase, reports latency;
+  legacy `true`/`false` = 2/1).
+- Expressive notes: `Note` accepts `articulation`, `legato`, `detuneCents`,
+  `pan` (-1..1) and `expression` (`bend` semitones, `pressure`, `brightness`
+  breakpoints). Track automation lanes `cc1`, `cc11`, `cc64` and `pitchBend`
+  become MIDI CC / pitch-bend events (also in `midi` export, CLAP and
+  `stock.synth`); a `cc64` lane (or `allowOverlap`) permits same-pitch overlap.
+  Patches `bowed_string`, `nylon_guitar` and `blown_flute` are calibrated stereo
+  physical models (~-20 LUFS at velocity 100).
+- `stock.multisampler` plays SFZ v1/v2 instruments (`preset` `stock.keys` /
+  `stock.kit`, inline `sfz`, a locked `pack`, or an `sfz` asset; WAV and FLAC,
+  rate-converted). It honors `detuneCents`/`pan`/`expression.bend`,
+  `pitchBend`, CC11 (gain) and CC64 (sustain pedal holds released voices);
+  `articulation` selects a keyswitch by `sw_label` name or note name.
+  Audio packs (`instrument-pack`, `ir-pack`, `sample-pack`) may use CC0-1.0,
+  CC-BY-4.0, CC-BY-3.0 or Unlicense; code packages stay permissive-code only.
+  CC-BY packs must record `attribution`, which `deliver` and `pack` carry into
+  the attribution list.
 - `edit` and `script` accept `kind: "bus"`. A single `replace` array can
   reference tracks, buses, patterns and devices defined later in that array.
   The complete transaction must validate before the revision advances.
