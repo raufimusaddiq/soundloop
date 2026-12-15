@@ -60,6 +60,15 @@ Implementation uses strict TypeScript on Bun. `bun run soundloop describe`
 lists the currently connected operations; the signatures below are design
 targets. See README for native integration and verification limits.
 
+**Delivery status:** plugin hosting is delivered CLAP-only; VST3/LV2 detection
+reports `UNSUPPORTED` until a C++ toolchain / `lilv` is available. Custom DSP
+is delivered via `dsl` (in-process WASM) with the `patches` reference library,
+not the declarative `patch` graph or FAUST front-end below. `bus` entities work
+in full scores but are not `edit`/`script` entity kinds yet. Genre palettes and
+template songs were removed at the producer's request; the taste guide is
+principles-only. See `IMPROVEMENTS.md` Status for done/partial/deferred items
+and the pending six-brief rerun + producer listening review.
+
 Run `bun test` for the local suite without audio playback or bouncing. The
 separate `bun run render` demo uses PsychoScript for the score,
 render decisions, measurement-driven gain correction and rollback checks.
@@ -233,7 +242,7 @@ in another project. Keep parameters discoverable just like external devices.
 
 **Plugin path.** Start with an installed instrument and the host's inventory. Never guess a
 plugin's parameter names. `plugins.list` reports format, version, ports and
-headless capability. `devices.describe({id, query:"cutoff"})` returns matching
+headless capability. `plugins.describe({id, query:"cutoff"})` returns matching
 native parameter IDs, labels, unit, range, default, current value, discrete
 choices and automation support. Page large lists. For example, after discovery:
 
@@ -254,10 +263,12 @@ const lane = {
   sidechain ports. Test kick → bass compressor routing. Preview changes solo
   and in context, loudness-matched. Store preset state as a versioned blob;
   loading a preset leaves project automation intact.
-- Scan installed VST3, CLAP and LV2 candidates in a worker. The host installs
-  pinned, digest-verified packages from a registry. PsychoScript gets
-  IDs, not native loading or shell access. Custom FAUST/WASM processors come
-  later, using the same port, parameter, state and latency contract.
+- Scan installed CLAP candidates in a worker (VST3/LV2 are detected and
+  reported `UNSUPPORTED` until a C++ toolchain / `lilv` is available). The
+  host installs pinned, digest-verified packages from a registry.
+  PsychoScript gets IDs, not native loading or shell access. Custom
+  PsychoScript DSP (`dsl`) exists now; FAUST/worker-isolated WASM processors
+  come later, using the same port, parameter, state and latency contract.
 
 **Check:** after restart, recall the patch and sweep. An absent parameter,
 unsupported format or crashed scan must identify the affected device without
@@ -474,13 +485,13 @@ order deliberately; inspect the previous chain before doing so.
 await project.edit({
   base: await project.head(), requestId: "drop-mix-01",
   replace: [
-    { kind: "effect", id: "grit", type: "stock.saturation",
+    { kind: "device", id: "grit", type: "stock.saturation",
       params: { mode: "soft", driveDb: 5, outputDb: -3, mix: 0.35 } },
-    { kind: "effect", id: "duck", type: "stock.compressor",
+    { kind: "device", id: "duck", type: "stock.compressor",
       key: { track: "kick", tap: "postInsert" },
       params: { thresholdDbfs: -18, ratio: 4, attackMs: 2, releaseMs: 120 } },
     { kind: "chain", id: "bass-inserts", owner: "bass", order: ["grit", "duck"] },
-    { kind: "effect", id: "echo", type: "stock.delay",
+    { kind: "device", id: "echo", type: "stock.delay",
       params: { time: { division: "1/8." }, feedback: 0.28, mix: 1 } },
     { kind: "return", id: "echo-bus", output: "premaster" },
     { kind: "chain", id: "echo-inserts", owner: "echo-bus", order: ["echo"] },

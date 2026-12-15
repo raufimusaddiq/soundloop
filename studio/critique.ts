@@ -1,12 +1,38 @@
 // Craft checklist computed purely from score JSON (PLAN §2e). No audio, no
 // imports from mixer.ts: device schema defaults are injected by the caller.
 import type { Note, Pattern, Score } from "./types.ts"
+import { describeDsl } from "./dsp/compiler.ts"
+import { getPatch, listPatches } from "./dsp/patches.ts"
 
 export type DefaultsLookup = (deviceType: string) => Record<string, unknown> | undefined
 export interface CritiqueOptions {
   /** Identical 4-bar blocks repeated more than this are flagged (default 4). */
   maxRepeats?: number
+  /**
+   * Override the track ids considered audible. Default: computed from the
+   * score (not muted/soloed-out, has clips with notes, reaches master).
+   */
+  audibleTracks?: Set<string>
+  /**
+   * Override the device ids considered audible. Default: devices in chains
+   * owned by an audible track/bus/return/premaster/master node.
+   */
+  audibleDevices?: Set<string>
+  /** Optional plugin param defaults by plugin id (e.g. from plugins.describe). */
+  pluginDefaults?: (pluginId: string) => Record<string, unknown> | undefined
 }
+
+// Param names that change synthesis/processing character rather than just
+// level or timing: a change to any of these counts as authoring a sound even
+// when fewer than three params changed.
+const CHARACTER_PARAMS = new Set([
+  "waveform", "filterMode", "lfoDest", "lfoShape", "algorithm", "mode",
+  "osc2Wave", "osc2Level", "osc2DetuneCents", "unisonVoices", "unisonDetuneCents",
+  "unisonSpread", "subLevel", "noiseLevel", "noise", "filterEnvAmount",
+  "lfoAmount", "pitchEnvAmount", "pitchDrop", "morph", "drive", "driveDb",
+  "bits", "downsample", "reverse", "stereo",
+])
+const MEANINGFUL_PARAM_CHANGES = 3
 export type CritiqueStatus = "pass" | "warn" | "fail"
 export interface CritiqueCheck {
   id: string
@@ -30,11 +56,12 @@ interface Ev {
 
 const mod12 = (p: number): number => ((p % 12) + 12) % 12
 
-function expandEvents(score: Score, cap = 200000): Ev[] {
+function expandEvents(score: Score, audibleTracks: Set<string>, cap = 200000): Ev[] {
   const patterns = new Map<string, Pattern>()
   for (const p of score.patterns ?? []) patterns.set(p.id, p)
   const evs: Ev[] = []
   for (const t of score.tracks ?? []) {
+    if (!audibleTracks.has(t.id)) continue
     for (const clip of t.clips ?? []) {
       const pat = patterns.get(clip.pattern)
       if (!pat) continue
@@ -54,6 +81,141 @@ function expandEvents(score: Score, cap = 200000): Ev[] {
     }
   }
   return evs
+}
+
+interface Audibility {
+  tracks: Set<string>
+  devices: Set<string>
+  deviceReason: Map<string, string>
+}
+
+/** Score-only reachability: live sources (unmuted/solo-visible tracks with
+ *  note clips) propagated through track/bus/return outputs and sends, keeping
+ *  only nodes with a forward path to master. */
+function analyseAudibility(score: Score): Audibility {
+  const tracks = new Map(score.tracks.map((t) => [t.id, t]))
+  const patterns = new Map((score.patterns ?? []).map((p) => [p.id, p]))
+  const nodeIds = new Set<string>(["premaster", "master", ...tracks.keys()])
+  for (const b of score.buses ?? []) nodeIds.add(b.id)
+  for (const r of score.returns ?? []) nodeIds.add(r.id)
+
+  const outEdges = new Map<string, string[]>()
+  const inEdges = new Map<string, string[]>()
+  const addEdge = (from: string, to: string): void => {
+    if (!nodeIds.has(from) || !nodeIds.has(to) || from === to) return
+    const outs = outEdges.get(from)
+    if (outs) { if (!outs.includes(to)) outs.push(to) } else outEdges.set(from, [to])
+    const ins = inEdges.get(to)
+    if (ins) { if (!ins.includes(from)) ins.push(from) } else inEdges.set(to, [from])
+  }
+  for (const t of score.tracks) addEdge(t.id, t.output ?? "premaster")
+  for (const b of score.buses ?? []) addEdge(b.id, b.output)
+  for (const r of score.returns ?? []) addEdge(r.id, r.output)
+  addEdge("premaster", "master")
+  for (const s of score.sends ?? []) addEdge(s.from, s.to)
+
+  const hasNotes = (trackId: string): boolean => {
+    const t = tracks.get(trackId)
+    if (!t) return false
+    return (t.clips ?? []).some((c) =>
+      (c.repeats ?? 0) > 0 && (patterns.get(c.pattern)?.notes?.length ?? 0) > 0)
+  }
+  const anySolo = score.tracks.some((t) => t.solo)
+  const trackSilentReason = (trackId: string): string | undefined => {
+    const t = tracks.get(trackId)
+    if (!t) return "missing"
+    if (t.mute) return "track muted"
+    if (anySolo && !t.solo) return "track soloed out"
+    if (!hasNotes(trackId)) return "track has no notes"
+    return undefined
+  }
+
+  const live = new Set<string>()
+  const queue: string[] = []
+  for (const t of score.tracks) {
+    if (trackSilentReason(t.id)) continue
+    live.add(t.id)
+    queue.push(t.id)
+  }
+  for (let i = 0; i < queue.length; i++) {
+    for (const to of outEdges.get(queue[i]!) ?? []) {
+      if (live.has(to)) continue
+      // A track target is only live if its own strip is not muted/soloed-out.
+      if (tracks.has(to) && (tracks.get(to)!.mute || (anySolo && !tracks.get(to)!.solo))) continue
+      live.add(to)
+      queue.push(to)
+    }
+  }
+  const reachesMaster = new Set<string>(["master"])
+  const rq: string[] = ["master"]
+  for (let i = 0; i < rq.length; i++) {
+    for (const from of inEdges.get(rq[i]!) ?? []) {
+      if (reachesMaster.has(from)) continue
+      reachesMaster.add(from)
+      rq.push(from)
+    }
+  }
+  const audibleTracks = new Set<string>()
+  for (const id of tracks.keys()) if (live.has(id) && reachesMaster.has(id)) audibleTracks.add(id)
+
+  const ownerOf = new Map<string, string>()
+  for (const c of score.chains ?? [])
+    for (const id of c.order ?? []) if (!ownerOf.has(id)) ownerOf.set(id, c.owner)
+
+  const devices = new Set<string>()
+  const deviceReason = new Map<string, string>()
+  for (const d of score.devices ?? []) {
+    const owner = ownerOf.get(d.id)
+    if (owner === undefined) { deviceReason.set(d.id, "not in any chain"); continue }
+    if (!nodeIds.has(owner)) { deviceReason.set(d.id, `chain owner ${owner} does not exist`); continue }
+    if (!live.has(owner)) {
+      const why = tracks.has(owner) ? trackSilentReason(owner) : undefined
+      deviceReason.set(d.id, why ?? `owner ${owner} receives no audible signal`)
+      continue
+    }
+    if (!reachesMaster.has(owner)) { deviceReason.set(d.id, `owner ${owner} is not routed to master`); continue }
+    devices.add(d.id)
+    deviceReason.set(d.id, `audible via ${owner}`)
+  }
+  return { tracks: audibleTracks, devices, deviceReason }
+}
+
+interface ParamDiff {
+  changed: string[]
+  character: string[]
+}
+
+function diffParams(params: Record<string, unknown> | undefined, defaults: Record<string, unknown>): ParamDiff {
+  const changed: string[] = []
+  const character: string[] = []
+  for (const [k, v] of Object.entries(params ?? {})) {
+    if (Object.hasOwn(defaults, k) && defaults[k] === v) continue
+    changed.push(k)
+    if (CHARACTER_PARAMS.has(k)) character.push(k)
+  }
+  changed.sort()
+  character.sort()
+  return { changed, character }
+}
+
+let patchSourceCache: Map<string, string> | undefined
+function libraryPatchSource(source: string): { name: string; source: string } | undefined {
+  if (patchSourceCache === undefined) {
+    patchSourceCache = new Map()
+    for (const p of listPatches()) patchSourceCache.set(getPatch(p.name).source, p.name)
+  }
+  const name = patchSourceCache.get(source)
+  return name ? { name, source } : undefined
+}
+
+function formatDiff(diff: ParamDiff, params: Record<string, unknown> | undefined): string {
+  const parts = diff.changed.map((k) => `${k}=${JSON.stringify(params?.[k])}`)
+  if (parts.length === 0) return "no param changes"
+  return `${diff.changed.length} changed: ${parts.join(", ")}${diff.character.length ? ` (character: ${diff.character.join(", ")})` : ""}`
+}
+
+function isMeaningful(diff: ParamDiff): boolean {
+  return diff.changed.length >= MEANINGFUL_PARAM_CHANGES || diff.character.length > 0
 }
 
 function isRootPositionBlockTriad(notes: Note[]): boolean {
@@ -160,13 +322,21 @@ function evaluateTransitions(score: Score, evs: Ev[]): { status: CritiqueStatus;
  * @param defaultsLookup optional `(deviceType) => schema default params`; pass
  *   `(t) => Object.fromEntries((describe(t)?.params ?? []).map(p => [p.name, p.def]))`
  *   in the host to enable the signature-sound check without importing mixer.ts.
- * @param options optional thresholds
+ * @param options optional thresholds and audibility overrides. By default
+ *   audibility is derived from the score (unmuted/solo-visible tracks with
+ *   note clips routed to master through outputs, buses, returns and sends).
+ *   host.ts may pass `audibleTracks` / `audibleDevices` computed from the
+ *   compiled graph, and `pluginDefaults` from the plugin inventory/describe
+ *   metadata so plugin params can be compared to their defaults.
  */
 export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, options: CritiqueOptions = {}): CritiqueCheck[] {
   const maxRepeats = options.maxRepeats ?? 4
   if (!Number.isInteger(maxRepeats) || maxRepeats < 1)
     throw new TypeError(`maxRepeats must be an integer >= 1, got ${String(options.maxRepeats)}`)
-  const evs = expandEvents(score)
+  const audibility = analyseAudibility(score)
+  const audibleTracks = options.audibleTracks ?? audibility.tracks
+  const audibleDevices = options.audibleDevices ?? audibility.devices
+  const evs = expandEvents(score, audibleTracks)
   const checks: CritiqueCheck[] = []
 
   // 1. Velocity variation per track.
@@ -237,10 +407,16 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
     }
   }
 
-  // 3. Chord voicing.
+  // 3. Chord voicing (patterns used by audible tracks only).
   {
+    const audiblePatterns = new Set<string>()
+    for (const t of score.tracks ?? []) {
+      if (!audibleTracks.has(t.id)) continue
+      for (const c of t.clips ?? []) audiblePatterns.add(c.pattern)
+    }
     let chords = 0, bad = 0, inversions = 0, extensions = 0, spread = 0
     for (const p of score.patterns ?? []) {
+      if (!audiblePatterns.has(p.id)) continue
       const byAt = new Map<number, Note[]>()
       for (const n of p.notes ?? []) {
         let a = byAt.get(n.at)
@@ -415,7 +591,9 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
     }
   }
 
-  // 8. Signature sound (params substantially different from schema defaults).
+  // 8. Signature sound: an audible device whose sound is actually authored
+  // (stock params meaningfully changed, non-library or retuned dsl, or a
+  // plugin with non-default params / saved state).
   {
     const devices = score.devices ?? []
     if (!devices.length) {
@@ -423,43 +601,77 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
         id: "signatureSound", status: "fail", evidence: "no devices defined",
         suggestion: "Design at least one signature instrument or effect instead of relying on bare composition.",
       })
-    } else if (!defaultsLookup) {
-      // Without a defaults lookup we cannot judge stock params; params are still
-      // evidence of intent if any device carries non-trivial values.
-      const shaped = devices.filter((d) => Object.keys(d.params ?? {}).length >= 2)
-      checks.push({
-        id: "signatureSound", status: shaped.length ? "warn" : "fail",
-        evidence: `no defaults lookup supplied; ${shaped.length}/${devices.length} device(s) carry 2+ params`,
-        suggestion: "Pass the device-schema defaults lookup so stock presets can be distinguished from custom-designed sounds; meanwhile design at least one sound from scratch.",
-      })
     } else {
+      const authored: string[] = []
       const details: string[] = []
-      const substantial: string[] = []
       for (const d of devices) {
-        const def = defaultsLookup(d.type)
-        if (!def) {
-          substantial.push(`${d.id}(${d.type}: custom)`)
-          details.push(`${d.id}: custom type`)
+        if (!audibleDevices.has(d.id)) {
+          const why = options.audibleDevices
+            ? "not in an audible chain"
+            : audibility.deviceReason.get(d.id) ?? "not in an audible chain"
+          details.push(`${d.id}(${d.type}): ${why}`)
           continue
         }
-        let diff = 0
-        for (const [k, v] of Object.entries(d.params ?? {})) {
-          if (!(k in def) || def[k] !== v) diff++
+        const params = d.params ?? {}
+        if (d.type === "dsl") {
+          const source = d.source ?? ""
+          const patch = libraryPatchSource(source)
+          if (!patch) {
+            let kind: string | undefined
+            try { kind = describeDsl(source).kind } catch { /* invalid source */ }
+            if (!kind) {
+              details.push(`${d.id}(dsl): invalid or uncompilable source`)
+              continue
+            }
+            const diff = diffParams(params, {})
+            authored.push(`${d.id}(dsl custom ${kind} source${diff.changed.length ? `; ${formatDiff(diff, params)}` : ""})`)
+            details.push(`${d.id}: custom dsl source authored`)
+          } else {
+            let defaults: Record<string, unknown> = {}
+            try {
+              const specs = describeDsl(patch.source).params
+              defaults = Object.fromEntries(specs.map((p) => [p.name, p.default]))
+            } catch { /* unreachable for a library patch */ }
+            const diff = diffParams(params, defaults)
+            if (isMeaningful(diff)) authored.push(`${d.id}(dsl library patch ${patch.name}: ${formatDiff(diff, params)})`)
+            else details.push(`${d.id}(dsl): library patch ${patch.name} at defaults`)
+          }
+          continue
         }
-        details.push(`${d.id}: ${diff} changed`)
-        if (diff >= 2) substantial.push(`${d.id}(${diff} params)`)
+        if (d.type === "plugin") {
+          const state = typeof d.state === "string" && d.state.length > 0
+          const defaults = options.pluginDefaults?.(d.plugin ?? "")
+          const diff = defaults ? diffParams(params, defaults) : { changed: Object.keys(params).sort(), character: [] as string[] }
+          const paramsAuthored = diff.changed.length > 0
+          if (state) {
+            authored.push(`${d.id}(plugin ${d.plugin ?? "?"}: saved state${diff.changed.length ? `; ${formatDiff(diff, params)}` : ""})`)
+          } else if (paramsAuthored) {
+            authored.push(`${d.id}(plugin ${d.plugin ?? "?"}: ${defaults ? formatDiff(diff, params) : `${diff.changed.length} params: ${diff.changed.join(", ")}`})`)
+          } else {
+            details.push(`${d.id}(plugin ${d.plugin ?? "?"}): defaults, no saved state`)
+          }
+          continue
+        }
+        const def = defaultsLookup?.(d.type)
+        if (!def) {
+          details.push(`${d.id}(${d.type}): ${defaultsLookup ? "unknown stock type" : "no defaults lookup"}`)
+          continue
+        }
+        const diff = diffParams(params, def)
+        if (isMeaningful(diff)) authored.push(`${d.id}(${d.type}: ${formatDiff(diff, params)})`)
+        else details.push(`${d.id}(${d.type}): ${diff.changed.length ? `${diff.changed.length} changed, below threshold` : "at defaults"}`)
       }
-      if (substantial.length) {
+      if (authored.length) {
         checks.push({
           id: "signatureSound", status: "pass",
-          evidence: `designed sounds: ${substantial.join(", ")} (${details.join("; ")})`,
-          suggestion: "Keep at least one from-scratch signature sound per track and reuse it as a motif across the project.",
+          evidence: `audible authored sounds: ${authored.join("; ")}${details.length ? ` | not counted: ${details.join("; ")}` : ""}`,
+          suggestion: "Keep at least one from-scratch signature sound per track and reuse it as a motif across the project; make sure the device sits in an audible chain.",
         })
       } else {
         checks.push({
           id: "signatureSound", status: "fail",
-          evidence: `no device departs substantially from stock defaults (${details.join("; ")})`,
-          suggestion: "Pick one sound and redesign it: detune two oscillators, drive the filter, shape the envelope or add saturation so the track has a signature texture.",
+          evidence: `no audible authored device (${details.join("; ")})`,
+          suggestion: "Put a redesigned device in a chain on an audible, routed track: change 3+ params or a character param (waveform, mode, osc2, unison, filter env), write custom dsl or edit a library patch, or give a plugin non-default params/saved state.",
         })
       }
     }

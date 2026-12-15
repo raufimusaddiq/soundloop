@@ -50,8 +50,10 @@ brief.
 - Compare against your previous projects with `palette {compareSessions}`. If your bass,
   lead or drums are close to a previous project's, redesign them.
 - Default parameter values are a starting point for measurement, never a delivered sound.
-  `critique` reports whether the project has a signature sound; check the defaults
-  yourself, since it can't judge whether a changed sound is audible or distinctive.
+  `critique` checks that a signature device sits in an audible chain and departs
+  meaningfully from defaults (3+ params or a character param, non-library or retuned
+  dsl source, plugin params/state); it still cannot judge taste or whether the sound
+  is distinctive. Check the result on `timbre`/`palette` and by listening.
 
 ## 4. Harmony and melody
 

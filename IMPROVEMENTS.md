@@ -13,6 +13,80 @@ tools/call); fast bounces (~10 s for 60 s audio); precise device range errors.
 
 ---
 
+## Final gate review outcome
+
+**First gate review: GATE FAIL.** Findings F1–F22 and the fixing workstreams:
+
+| Workstream | Findings fixed |
+|---|---|
+| F1 dsp | F2, F3, F6 |
+| F2 plugins | F9, F12, F16, F17, F18, F11-presets, F22-presets |
+| F3 host | F1, F4, F10, F19, F22-freeze, F7/F8-master |
+| F4 render | F5, F13, F14, F15, F11-pack, F8-telemetry |
+| F5 devices | F7, F8-limiter, F20 |
+| F6 critique/docs | F21, docs scope alignment |
+
+Review findings are F1 (plugin scan paths/leaks), F2 (WASM budget/cycles), F3 (memory
+arithmetic), F4 (freeze/plugin-free recall), F5 (plugin worker cleanup), F6 (branch-unsafe
+DSP caching), F7 (limiter true peak), F8 (limiter telemetry sign), F9 (CLAP short-note
+offs), F10 (freeze double automation), F11 (portable plugin state in pack/presets),
+F12 (state transport/precedence), F13 (binary identity pinning/cache keys), F14 (render
+memory budget), F15 (stale-lock race), F16 (multichannel plugin layouts), F17 (C JSON
+parser cleanup/init tracking), F18 (plugin worker exit handling), F19 (schema vs
+validation disagreement), F20 (sampler loop attack), F21 (critique signature-sound gate),
+F22 (preset/freeze temp cleanup and asset refs). Gate conditions also require the
+six-brief rerun with fresh agents plus producer listening review, docs aligned with
+delivered scope, and wall-clock benchmarks kept separate from correctness tests.
+
+## Status
+
+**Done (delivered in this repo):**
+- Score/revision core: create/read/edit/script/snapshot/restore/diff, strict schema and
+  unknown-field rejection, device catalog, `music` helpers, pack/unpack, MIDI, strict
+  `verify`, cached analysis, structured MCP responses.
+- Stock DSP devices (synth, drum, sampler, gain/EQ/compressor/delay/reverb/saturation/
+  limiter/gate/filter/chorus/tape/bitcrusher/flanger/phaser), buses/sends/returns,
+  strip and device automation curves, `mix`/`timbre`/`palette`/`critique`/`master`.
+- `dsl` PsychoScript DSP compilation to in-process WASM, `patches`/`patch` reference
+  library, `generate` assets, `freeze`/`thaw`, `preset.save`/`preset.list`/`preset.apply`.
+- CLAP-only plugin hosting surface (`plugins.scan`/`plugins.list`/`plugins.describe`/
+  `plugins.state`, out-of-process CLAP worker, blocklist, state capture); VST3/LV2
+  detection reports `UNSUPPORTED`.
+- Skills/reference docs aligned to delivered scope; taste guide is principles-only
+  (genre palettes and template songs removed at the producer's request).
+- F6 workstream: F21 signature-sound check now requires an audible chain and authored
+  changes vs defaults; other critique checks ignore muted/unrouted tracks; docs scope
+  alignment.
+
+**Partially done / pending other workstreams or integration:**
+- Review open items F1–F22: mapped to the six workstreams above; F6 is delivered, the
+  rest must be merged and re-verified together before the gate can pass.
+- Custom DSP (`dsl`) is in-process WASM, not worker-isolated; FAUST front-end and
+  per-block deadline enforcement remain open (F2/F3 workstream).
+- Plugin hosting is CLAP-only; VST3/LV2 are detection + `UNSUPPORTED` adapters until a
+  C++ toolchain (g++/cmake + VST3 SDK) / `lilv` is available.
+- Buses work in full scores and automation targets, but `bus` is not an `edit`/`script`
+  entity kind yet.
+- Freeze/thaw, presets, plugin state pack/import, limiter true-peak/telemetry and
+  render memory budget exist but have open review fixes (F4, F7, F8, F10, F11, F14, F22).
+- Monitoring is an opt-in Linux `aplay` preview; native low-latency callback and live
+  transport are not delivered. Package registry is a host-managed local catalog
+  (`SOUNDLOOP_REGISTRY`), with no hosted catalog bundled.
+- **Pending acceptance:** rerun the six briefs with fresh agents and run the producer
+  listening review (the first round's sound-sameness/taste feedback motivated Phase 2e).
+  Wall-clock benchmarks must stay separate from correctness tests.
+
+**Deferred:**
+- VST3/LV2 hosting (requires C++ toolchain / lilv), FAUST compiler, worker-sandboxed
+  WASM with wall-clock limits, hosted plugin package catalog, convolution reverb,
+  transient shaper, multiband compressor, de-esser, UAPMD native sequencing/engine
+  integration, Windows/macOS builds, live transport/native playback.
+- Per-genre sound palettes, template songs and example scores: removed at the
+  producer's request (agents copied them and converged); not planned to return. The
+  `patches` library remains technique references only.
+
+---
+
 ## Phase 0 — Correctness and trust (do first; small, high impact)
 
 | # | Fix | Evidence |

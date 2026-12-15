@@ -25,8 +25,12 @@ masking; return before/after measurements and the changed IDs.
    deltas separate).
 6. Commit the edit as one change set against one base revision with `edit` or
    `script` (fields in `schema`): replaces, chains, sends, returns; reject
-   external routing cycles; feedback below unity for stock delay. `device {}`
-   lists stock device types; `device {type}` gives param names, ranges, units.
+   external routing cycles; feedback below unity for stock delay. Buses are
+   supported in full scores only, not as `edit`/`script` entity kinds yet.
+   `device {}` lists stock device types; `device {type}` gives param
+   names, ranges, units. `mix` gives per-node loudness, peak, clip flag and
+   dynamics telemetry in one call; `master {targetLufs}` assists the master
+   chain.
 7. Re-render the affected range with `bounce` (use `fromFrame`/`untilFrame`
    or `maxSeconds` to bound it) and re-measure with `inspect`/`compare`.
    Never reuse approximate preview audio for delivery.

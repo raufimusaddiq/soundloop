@@ -34,9 +34,11 @@ file, and package the handoff.
    conversion, tail handling). Every checked limit reports pass/fail/unknown;
    `unknown` is never a pass. Flag truncated tails at the export cap.
 6. `pack` the project: reachable revisions, permitted assets, hashes, plugin
-   requirements (plugins are planned; lock file packages via `ensure`).
-   Reopen with local `unpack <bundle.json>`; verify on import; report missing
-   assets by hash; never bundle plugin binaries implicitly.
+   requirements (plugin hosting is CLAP-only; VST3/LV2 are reported
+   `UNSUPPORTED`; lock file packages via `ensure`; use `freeze`/`thaw` for
+   plugin-free recall). Reopen with local `unpack <bundle.json>`; verify on
+   import; report missing assets by hash; never bundle plugin binaries
+   implicitly.
 
 ## Stopping conditions
 

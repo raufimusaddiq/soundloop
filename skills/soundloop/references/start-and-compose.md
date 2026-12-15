@@ -16,7 +16,11 @@ two-bar preview.
    `revision` for head; it returns `{revision, score}`).
 2. Check inventory with `packages`; install pinned artifacts with `install`,
    then lock them with `ensure` (offline afterwards; report gaps, do not guess).
-   Plugins are planned, not available: use stock devices from `device`.
+   Plugin hosting is CLAP-only (VST3/LV2 report `UNSUPPORTED`); `plugins.list`/
+   `plugins.describe` query the host-configured scan inventory (roots come from
+   host config such as `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins`
+   command, never path arguments). Otherwise use stock devices from `device`
+   or custom `dsl` sources checked with `dsl`.
 3. Set tempo and meter on the score. Bars start at 1; 960 ticks per quarter;
    ranges exclude the end.
 4. Draft a motif as a pattern: notes with `id`, `at` (ticks, pattern-relative),

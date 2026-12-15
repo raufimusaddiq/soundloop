@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { critiqueScore, type CritiqueCheck, type DefaultsLookup } from "./critique.ts"
+import { getPatch } from "./dsp/patches.ts"
 import type { Note, Score } from "./types.ts"
 
 const BAR = 3840
@@ -157,6 +158,7 @@ test("crafted fixture passes every check", () => {
     devices: [
       { id: "sig", type: "stock.synth", params: { waveform: "saw", cutoffHz: 900, resonance: 0.8, releaseS: 1.2 } },
     ],
+    chains: [{ id: "sigFX", owner: "keys", order: ["sig"] }],
   }
   const checks = critiqueScore(full, lookup)
   for (const c of checks) {
@@ -170,4 +172,127 @@ test("signature check without defaults lookup does not falsely pass stock device
   const c = critiqueScore(score).find((x) => x.id === "signatureSound")!
   expect(["warn", "fail"]).toContain(c.status)
   expect(() => critiqueScore(score, lookup, { maxRepeats: 0 })).toThrow("maxRepeats")
+})
+
+const oneTrack = (extra: Partial<Score> = {}): Score => ({
+  version: 1, bpm: 120,
+  patterns: [{ id: "p", length: BAR, notes: [note("n0", 0, 60, 100), note("n1", 960, 64, 90)] }],
+  tracks: [{ id: "lead", name: "Lead", clips: [clip("p", 0, 1)] }],
+  ...extra,
+})
+const sig = (score: Score, options = {}) =>
+  critiqueScore(score, lookup, options).find((x) => x.id === "signatureSound")!
+
+// F21 regressions: these passed before the fix because any non-stock type or
+// any chain device counted as a signature sound.
+test("F21: unconnected custom dsl device fails signature check", () => {
+  const c = sig(oneTrack({ devices: [{ id: "custom", type: "dsl", source: getPatch("808").source, params: {} }] }))
+  expect(c.status).toBe("fail")
+  expect(c.evidence).toContain("custom")
+  expect(c.evidence).toContain("not in any chain")
+})
+
+test("F21: device on a muted track fails signature check", () => {
+  const c = sig(oneTrack({
+    tracks: [{ id: "lead", name: "Lead", clips: [clip("p", 0, 1)], mute: true }],
+    devices: [{ id: "sig", type: "stock.synth", params: { waveform: "saw", cutoffHz: 900, resonance: 0.8, releaseS: 1.2 } }],
+    chains: [{ id: "fx", owner: "lead", order: ["sig"] }],
+  }))
+  expect(c.status).toBe("fail")
+  expect(c.evidence).toContain("sig")
+  expect(c.evidence).toContain("track muted")
+})
+
+test("F21: return chain with no audible send fails signature check", () => {
+  const c = sig(oneTrack({
+    returns: [{ id: "space", output: "premaster" }],
+    devices: [{ id: "verb", type: "stock.reverb", params: { algorithm: "plate", decayS: 4, dampingDb: 10 } }],
+    chains: [{ id: "fx", owner: "space", order: ["verb"] }],
+  }))
+  expect(c.status).toBe("fail")
+  expect(c.evidence).toContain("verb")
+})
+
+test("F21: library dsl patch at defaults fails; edited patch or custom source passes", () => {
+  const patch = getPatch("808").source
+  const base = oneTrack({
+    devices: [{ id: "bass808", type: "dsl", source: patch, params: {} }],
+    chains: [{ id: "fx", owner: "lead", order: ["bass808"] }],
+  })
+  const atDefaults = sig(base)
+  expect(["warn", "fail"]).toContain(atDefaults.status)
+  expect(atDefaults.evidence).toContain("808")
+  expect(atDefaults.evidence).toContain("at defaults")
+
+  const edited = structuredClone(base)
+  edited.devices![0]!.params = { pitchDrop: 3.5, decay: 0.9, drive: 4 }
+  const passed = sig(edited)
+  expect(passed.status).toBe("pass")
+  expect(passed.evidence).toContain("bass808")
+  expect(passed.evidence).toContain("pitchDrop")
+
+  const custom = structuredClone(base)
+  custom.devices![0]!.source = patch + "\n// retuned envelope\n"
+  expect(sig(custom).status).toBe("pass")
+})
+
+test("F21: edited stock synth passes; stock at defaults fails", () => {
+  const edited = sig(oneTrack({
+    devices: [{ id: "sig", type: "stock.synth", params: { waveform: "saw", cutoffHz: 900, resonance: 0.8 } }],
+    chains: [{ id: "fx", owner: "lead", order: ["sig"] }],
+  }))
+  expect(edited.status).toBe("pass")
+  expect(edited.evidence).toContain("sig")
+  expect(edited.evidence).toContain("waveform")
+  expect(edited.evidence).toContain("cutoffHz")
+
+  const defaults = sig(oneTrack({
+    devices: [{ id: "plain", type: "stock.synth", params: {} }],
+    chains: [{ id: "fx", owner: "lead", order: ["plain"] }],
+  }))
+  expect(defaults.status).toBe("fail")
+  expect(defaults.evidence).toContain("plain")
+})
+
+test("F21: plugin needs saved state or params", () => {
+  const plain = sig(oneTrack({
+    devices: [{ id: "plug", type: "plugin", plugin: "clap:com.vendor.fx", params: {} }],
+    chains: [{ id: "fx", owner: "lead", order: ["plug"] }],
+  }))
+  expect(plain.status).toBe("fail")
+  const state = sig(oneTrack({
+    devices: [{ id: "plug", type: "plugin", plugin: "clap:com.vendor.fx", params: {}, state: "sha256-abcd" }],
+    chains: [{ id: "fx", owner: "lead", order: ["plug"] }],
+  }))
+  expect(state.status).toBe("pass")
+  expect(state.evidence).toContain("saved state")
+  const param = sig(oneTrack({
+    devices: [{ id: "plug", type: "plugin", plugin: "clap:com.vendor.fx", params: { cutoff: 0.7 } }],
+    chains: [{ id: "fx", owner: "lead", order: ["plug"] }],
+  }))
+  expect(param.status).toBe("pass")
+  expect(param.evidence).toContain("cutoff")
+})
+
+test("muted tracks do not satisfy variety, register, voicing or contrast checks", () => {
+  const audible: Score = {
+    version: 1, bpm: 120,
+    patterns: [{ id: "flat", length: BAR, notes: [0, 960, 1920, 2880].map((at, i) => note(`n${i}`, at, 60, 100)) }],
+    tracks: [{ id: "lead", name: "Lead", clips: [clip("flat", 0, 8)] }],
+  }
+  const withMuted = structuredClone(audible)
+  withMuted.patterns.push(
+    { id: "muted-varied", length: BAR, notes: [note("bass", 0, 36, 120), note("air", 480, 84, 60)] },
+    { id: "muted-chord", length: BAR, notes: chord("c", [60, 64, 67]) },
+  )
+  withMuted.tracks.push({ id: "hidden", name: "Hidden", mute: true, clips: [clip("muted-varied", 0, 4), clip("muted-chord", BAR * 4, 4)] })
+  const base = byId(critiqueScore(audible, lookup))
+  const muted = byId(critiqueScore(withMuted, lookup))
+  for (const id of ["velocityVariation", "chordVoicing", "arrangementContrast", "registerSpread"]) {
+    expect(muted[id].status).toBe(base[id].status)
+  }
+  expect(muted.velocityVariation.status).toBe("fail")
+  expect(muted.registerSpread.status).toBe("fail")
+  expect(muted.arrangementContrast.status).toBe("fail")
+  expect(muted.chordVoicing.evidence).toContain("no stacked chord events")
 })
