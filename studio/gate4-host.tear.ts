@@ -1,14 +1,16 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt"
 import { Soundloop } from "./host.ts"
+import { buildPlugins } from "./plugins/build.ts"
+import { hashBinaryFile } from "./plugins/resolve.ts"
 
-const BASE_SCORE = (length: number, clipTranspose: number) => ({
+const BASE_SCORE = (length: number, id = "p") => ({
   kind: "pattern" as const,
-  id: "p",
+  id,
   length,
-  notes: [{ id: "n1", at: 0, duration: length, pitch: 60, velocity: 100 }],
+  notes: [{ id: `n-${id}`, at: 0, duration: length, pitch: 60, velocity: 100 }],
 })
 
 function synth(id: string) {
@@ -18,19 +20,79 @@ function synth(id: string) {
   }
 }
 
-function inventory(root: string, pluginId: string, features: string[]) {
+// Real CLAP fixture (same build path as freeze.tear.ts): the inventory entry
+// carries a real binary but no determinism certification — scanning alone does
+// not establish determinism, which is exactly the guard master must enforce.
+let builtPlugins: ReturnType<typeof buildPlugins> | undefined
+function ensurePluginBuild(): ReturnType<typeof buildPlugins> {
+  if (!builtPlugins) {
+    const cacheDir = mkdtempSync(join(tmpdir(), "soundloop-gate4-plugins-"))
+    process.once("exit", () => rmSync(cacheDir, { recursive: true, force: true }))
+    builtPlugins = buildPlugins({ cacheDir })
+  }
+  return builtPlugins
+}
+
+function installTestGain(root: string): void {
+  const built = ensurePluginBuild()
   mkdirSync(join(root, "plugins"), { recursive: true })
+  symlinkSync(built.dir, join(root, "plugins-build"))
+  const path = built.plugins.testgain
   writeFileSync(join(root, "plugins", "inventory.json"), JSON.stringify({
-    version: 1,
-    updatedAt: "1970-01-01T00:00:00.000Z",
-    trustedRoots: [root],
-    blocklist: [],
+    version: 1, updatedAt: "", blocklist: [], trustedRoots: [built.dir],
     plugins: [{
-      id: pluginId, format: "clap", status: "ok", name: "Unknown Fixture",
-      vendor: "Fixture", version: "1", path: join(root, "missing.clap"),
-      kind: "effect", headless: true, features,
+      id: "clap:soundloop.testgain", format: "clap", status: "ok",
+      name: "Test Gain", vendor: "Soundloop", version: "1", path,
+      kind: "effect", headless: true, latency: 64, features: [],
+      binaryDigest: hashBinaryFile(path),
     }],
-  }, null, 2))
+  }))
+}
+
+// Ducked-chain fixture: synth -> real testgain -> keyed compressor ducked by
+// the pad track. One bar long so master's iterative renders stay tiny.
+// Measured at unity gain through this chain: master-tap LUFS -4.921,
+// true peak -3.792 (deterministic DSP, stable across runs).
+function duckedEntities(): unknown[] {
+  return [
+    BASE_SCORE(960),
+    { kind: "pattern", id: "pp", length: 960, notes: [{ id: "n-pp", at: 0, duration: 960, pitch: 55, velocity: 100 }] },
+    synth("synth"),
+    synth("pad-synth"),
+    { kind: "device", id: "fx", type: "plugin", plugin: "clap:soundloop.testgain", params: {} },
+    { kind: "device", id: "duck", type: "stock.compressor", key: { track: "pad", tap: "postInsert" }, params: { thresholdDbfs: -36, ratio: 8, attackMs: 0 } },
+    { kind: "track", id: "main", name: "Main", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] },
+    { kind: "track", id: "pad", name: "Pad", clips: [{ pattern: "pp", at: 0, repeats: 1, transpose: 7 }] },
+    { kind: "chain", id: "c-main", owner: "main", order: ["synth", "fx", "duck"] },
+    { kind: "chain", id: "c-pad", owner: "pad", order: ["pad-synth"] },
+  ]
+}
+
+async function openDuckedProject(root: string): Promise<FreezeApp> {
+  installTestGain(root)
+  const sl = new Soundloop(root)
+  const created = await sl.call("create", {}) as { session: string; revision: string }
+  const setup = await sl.call("edit", {
+    session: created.session, base: created.revision, requestId: "setup",
+    remove: [{ kind: "track", id: "main" }],
+    replace: duckedEntities(),
+  }) as { revision: string }
+  return { root, host: sl, session: created.session, initialHead: setup.revision }
+}
+
+function duckedHost() {
+  return host<FreezeApp, MasterAct, MasterReply, MasterSnap>({
+    async open() {
+      const root = mkdtempSync(join(tmpdir(), "soundloop-gate4-master-live-"))
+      try { return await openDuckedProject(root) } catch (e) {
+        rmSync(root, { recursive: true, force: true })
+        throw e
+      }
+    },
+    act: masterAct,
+    observe: masterObserve,
+    close: masterClose,
+  })
 }
 
 // ---- 1. freeze publication race: failed/stale freezes must not orphan WAVs ----
@@ -64,7 +126,7 @@ const freezeModel = host<FreezeApp, FreezeAct, FreezeReply, FreezeSnap>({
         session: created.session, base: created.revision, requestId: "setup",
         remove: [{ kind: "track", id: "main" }],
         replace: [
-          BASE_SCORE(4, 0),
+          BASE_SCORE(4),
           synth("synth-a"),
           synth("synth-b"),
           { kind: "track", id: "a", name: "A", gainDb: -3, clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] },
@@ -156,7 +218,7 @@ export const freezeRace = test<FreezeAct, FreezeState, { project: typeof freezeM
   },
 })
 
-// ---- 2. master with unknown live plugin + detached frozen dependency recall ----
+// ---- 2. master + live unknown plugin: guard, single pass, frozen recall ----
 
 type MasterAct =
   | { op: "master"; base: string; requestId: string; maxIterations: number; targetLufs: number; ceilingDbtp: number }
@@ -167,74 +229,54 @@ type MasterReply =
 interface MasterSnap { head: string; score: any; frozenAssetPresent: boolean; missingAssets: string[] }
 interface MasterState { seq: number }
 
-const unknownModel = host<FreezeApp, MasterAct, MasterReply, MasterSnap>({
-  async open() {
-    const root = mkdtempSync(join(tmpdir(), "soundloop-gate4-master-live-"))
-    try {
-      const sl = new Soundloop(root)
-      const created = await sl.call("create", {}) as { session: string; revision: string }
-      const setup = await sl.call("edit", {
-        session: created.session, base: created.revision, requestId: "setup",
-        remove: [{ kind: "track", id: "main" }],
-        replace: [
-          BASE_SCORE(960, 0),
-          synth("synth"),
-          { kind: "device", id: "fx", type: "plugin", plugin: "clap:fake.live", params: {} },
-          { kind: "track", id: "main", name: "Main", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] },
-          { kind: "chain", id: "c-main", owner: "main", order: ["synth", "fx"] },
-        ],
-      }) as { revision: string }
-      inventory(root, "clap:fake.live", [])
-      return { root, host: sl, session: created.session, initialHead: setup.revision }
-    } catch (e) {
-      rmSync(root, { recursive: true, force: true })
-      throw e
-    }
-  },
-  async act(app, a) {
-    try {
-      if (a.op === "bounce") {
-        const result = await app.host.call("bounce", {
-          session: app.session, tap: "main", maxSeconds: 0.01,
-        })
-        return { ok: true, action: a, result }
-      }
-      const result = await app.host.call("master", {
-        session: app.session, base: a.base, requestId: a.requestId,
-        maxIterations: a.maxIterations, targetLufs: a.targetLufs, ceilingDbtp: a.ceilingDbtp,
+async function masterAct(app: FreezeApp, a: MasterAct): Promise<MasterReply> {
+  try {
+    if (a.op === "bounce") {
+      const result = await app.host.call("bounce", {
+        session: app.session, tap: "main", maxSeconds: 0.01,
       })
       return { ok: true, action: a, result }
-    } catch (e) {
-      const err = e as { code?: string; message?: string }
-      return {
-        ok: false, action: a, error: String(err.message ?? e), code: err.code ?? null,
-        head: app.host.sessions.attach(app.session).head(),
-      }
     }
-  },
-  async observe(app) {
-    const project = app.host.sessions.attach(app.session)
-    const head = project.head()
-    const score = project.read(head)
-    const assetsDir = join(project.dir, "assets")
-    const frozen = (score.tracks as any[]).find((t) => t.id === "main")?.frozen
-    const missingAssets = (score.assets ?? [])
-      .filter((a: any) => !existsSync(join(assetsDir, a.hash)))
-      .map((a: any) => a.hash)
+    const result = await app.host.call("master", {
+      session: app.session, base: a.base, requestId: a.requestId,
+      maxIterations: a.maxIterations, targetLufs: a.targetLufs, ceilingDbtp: a.ceilingDbtp,
+    })
+    return { ok: true, action: a, result }
+  } catch (e) {
+    const err = e as { code?: string; message?: string }
     return {
-      head, score, missingAssets,
-      frozenAssetPresent: frozen ? existsSync(join(assetsDir, frozen.asset)) : true,
+      ok: false, action: a, error: String(err.message ?? e), code: err.code ?? null,
+      head: app.host.sessions.attach(app.session).head(),
     }
-  },
-  close(app) {
-    rmSync(app.root, { recursive: true, force: true })
-  },
-})
+  }
+}
 
-export const masterUnknownPlugin = test<MasterAct, MasterState, { project: typeof unknownModel }>({
+async function masterObserve(app: FreezeApp): Promise<MasterSnap> {
+  const project = app.host.sessions.attach(app.session)
+  const head = project.head()
+  const score = project.read(head)
+  const assetsDir = join(project.dir, "assets")
+  const frozen = (score.tracks as any[]).find((t) => t.id === "main")?.frozen
+  const missingAssets = (score.assets ?? [])
+    .filter((a: any) => !existsSync(join(assetsDir, a.hash)))
+    .map((a: any) => a.hash)
+  return {
+    head, score, missingAssets,
+    frozenAssetPresent: frozen ? existsSync(join(assetsDir, frozen.asset)) : true,
+  }
+}
+
+function masterClose(app: FreezeApp): void {
+  rmSync(app.root, { recursive: true, force: true })
+}
+
+// Guard on the real CLAP inside the ducked chain: every live plugin lacks a
+// determinism certification, so every multi-pass master must be rejected
+// before any render, and nothing may commit.
+export const masterUnknownPlugin = test<MasterAct, MasterState, { project: ReturnType<typeof duckedHost> }>({
   id: "gate4-master-unknown-plugin",
   maxSteps: 3,
-  hosts: { project: unknownModel },
+  hosts: { project: duckedHost() },
   state: () => ({ seq: 0 }),
   choices(w): Choice<MasterAct>[] {
     const base = w.snapshots.project.head
@@ -263,86 +305,119 @@ export const masterUnknownPlugin = test<MasterAct, MasterState, { project: typeo
   },
 })
 
-// Frozen recall needs its own project setup (freeze then attach a detached unknown plugin).
-const frozenModel = host<FreezeApp, MasterAct, MasterReply, MasterSnap>({
-  async open() {
-    const root = mkdtempSync(join(tmpdir(), "soundloop-gate4-master-frozen-"))
-    try {
-      const sl = new Soundloop(root)
-      const created = await sl.call("create", {}) as { session: string; revision: string }
-      const setup = await sl.call("edit", {
-        session: created.session, base: created.revision, requestId: "setup",
-        remove: [{ kind: "track", id: "main" }],
-        replace: [
-          BASE_SCORE(1920, 0),
-          synth("synth"),
-          { kind: "track", id: "main", name: "Main", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] },
-          { kind: "chain", id: "c-main", owner: "main", order: ["synth"] },
-        ],
-      }) as { revision: string }
-      const frozen = await sl.call("freeze", {
-        session: created.session, base: setup.revision, requestId: "freeze", track: "main",
-      }) as { revision: string; asset: string }
-      const score = sl.sessions.attach(created.session).read(frozen.revision)
-      const track = structuredClone(score.tracks.find((t) => t.id === "main")!)
-      track.frozen!.chain!.order.push("oldplug")
-      const detached = { kind: "device" as const, id: "oldplug", type: "plugin", plugin: "clap:fake.detached", params: {} }
-      const detachedRev = await sl.call("edit", {
-        session: created.session, base: frozen.revision, requestId: "detach",
-        replace: [{ kind: "track", ...track }, detached],
-      }) as { revision: string }
-      inventory(root, "clap:fake.detached", [])
-      return { root, host: sl, session: created.session, initialHead: detachedRev.revision }
-    } catch (e) {
-      rmSync(root, { recursive: true, force: true })
-      throw e
+// Single pass on real PCM: maxIterations 1 skips the determinism guard, so
+// the live testgain renders exactly once. Target -5 LUFS sits within the
+// fixture's ±0.3 LU of its measured -4.921 LUFS at unity gain and must
+// converge and commit; -14 cannot be reached by one measurement and must
+// report MASTER_NOT_COMPLIANT with the single-pass workaround hint.
+export const masterSinglePass = test<MasterAct, MasterState, { project: ReturnType<typeof duckedHost> }>({
+  id: "gate4-master-single-pass-live-plugin",
+  maxSteps: 3,
+  hosts: { project: duckedHost() },
+  state: () => ({ seq: 0 }),
+  choices(w): Choice<MasterAct>[] {
+    const base = w.snapshots.project.head
+    return [
+      choice<MasterAct>({ op: "master", base, requestId: "", maxIterations: 1, targetLufs: -5, ceilingDbtp: -1 }, 1),
+      choice<MasterAct>({ op: "master", base, requestId: "", maxIterations: 1, targetLufs: -14, ceilingDbtp: -1 }, 1),
+    ]
+  },
+  act(w, a) {
+    w.hosts.project.send({ ...a, requestId: `s-${w.step}-${w.state.seq++}` })
+  },
+  reply(_w, sent, raw) {
+    const r = raw as MasterReply
+    assert(r.ok, "single-pass-no-throw",
+      `master threw on live plugin with maxIterations 1: ${r.ok ? "" : `${r.code} ${r.error}`}`)
+    if (!r.ok) return
+    const res = r.result as any
+    const target = (sent.action as Extract<MasterAct, { op: "master" }>).targetLufs
+    if (target === -5) {
+      assert(res.ok === true && res.committed === true, "single-pass-converges",
+        JSON.stringify(res).slice(0, 200))
+      assert(Math.abs(res.lufs - -5) <= 0.3, "single-pass-lufs-in-tolerance", `lufs=${res.lufs}`)
+      assert(res.truePeakDbtp <= -1 + 1e-9, "single-pass-under-ceiling", `tp=${res.truePeakDbtp}`)
+      assert(res.iterations === 1, "single-pass-one-render", `iterations=${res.iterations}`)
+    } else {
+      assert(res.ok === false && res.committed === false, "single-pass-noncompliant",
+        JSON.stringify(res).slice(0, 200))
+      assert(res.code === "MASTER_NOT_COMPLIANT", "single-pass-code", `code=${res.code}`)
+      assert(/maxIterations/i.test(res.message), "single-pass-hint-workaround", `message=${res.message}`)
     }
   },
-  async act(app, a) {
-    try {
-      if (a.op === "bounce") {
-        const result = await app.host.call("bounce", {
-          session: app.session, tap: "main", maxSeconds: 0.01,
-        })
-        return { ok: true, action: a, result }
-      }
-      const result = await app.host.call("master", {
-        session: app.session, base: a.base, requestId: a.requestId,
-        maxIterations: a.maxIterations, targetLufs: a.targetLufs, ceilingDbtp: a.ceilingDbtp,
-      })
-      return { ok: true, action: a, result }
-    } catch (e) {
-      const err = e as { code?: string; message?: string }
-      return {
-        ok: false, action: a, error: String(err.message ?? e), code: err.code ?? null,
-        head: app.host.sessions.attach(app.session).head(),
-      }
+  check(w) {
+    const snap = w.snapshots.project as MasterSnap
+    expect(snap.missingAssets, "single-pass-assets-present").toEqual([])
+    const masterChain = (snap.score.chains ?? []).find((c: any) => c.owner === "master")
+    if (masterChain) {
+      const lastId = masterChain.order[masterChain.order.length - 1]
+      const last = (snap.score.devices ?? []).find((d: any) => d.id === lastId)
+      assert(last?.type === "stock.limiter", "single-pass-commits-limiter",
+        `committed master chain does not end in a limiter: ${JSON.stringify(last)}`)
     }
-  },
-  observe: unknownModel.observe as any,
-  close(app) {
-    rmSync(app.root, { recursive: true, force: true })
   },
 })
 
-export const masterFrozenRecallModel = test<MasterAct, MasterState, { project: typeof frozenModel }>({
+// Frozen recall: freeze the ducked chain (real CLAP + keyed compression, the
+// shape 989d015 fixed), then detach a second real plugin device that exists
+// only inside track.frozen. Multi-pass master must succeed — the detached
+// dependency is not a live graph insert — and recall must stay intact.
+function frozenDuckHost() {
+  return host<FreezeApp, MasterAct, MasterReply, MasterSnap>({
+    async open() {
+      const root = mkdtempSync(join(tmpdir(), "soundloop-gate4-master-frozen-"))
+      try {
+        const app = await openDuckedProject(root)
+        const sl = app.host
+        const frozen = await sl.call("freeze", {
+          session: app.session, base: app.initialHead, requestId: "freeze", track: "main",
+        }) as { revision: string }
+        const score = sl.sessions.attach(app.session).read(frozen.revision)
+        const track = structuredClone(score.tracks.find((t) => t.id === "main")!)
+        track.frozen!.chain!.order.push("oldplug")
+        const detached = { kind: "device" as const, id: "oldplug", type: "plugin", plugin: "clap:soundloop.testgain", params: {} }
+        const detachedRev = await sl.call("edit", {
+          session: app.session, base: frozen.revision, requestId: "detach",
+          replace: [{ kind: "track", ...track }, detached],
+        }) as { revision: string }
+        return { ...app, initialHead: detachedRev.revision }
+      } catch (e) {
+        rmSync(root, { recursive: true, force: true })
+        throw e
+      }
+    },
+    act: masterAct,
+    observe: masterObserve,
+    close: masterClose,
+  })
+}
+
+export const masterFrozenRecallModel = test<MasterAct, MasterState, { project: ReturnType<typeof frozenDuckHost> }>({
   id: "gate4-master-frozen-recall-detached",
   maxSteps: 2,
-  hosts: { project: frozenModel },
+  hosts: { project: frozenDuckHost() },
   state: () => ({ seq: 0 }),
   choices(w): Choice<MasterAct>[] {
     const base = w.snapshots.project.head
     return [
       choice<MasterAct>({ op: "bounce", base, requestId: "" }, 1),
-      choice<MasterAct>({ op: "master", base, requestId: "", maxIterations: 2, targetLufs: -18, ceilingDbtp: -1 }, 2),
+      choice<MasterAct>({ op: "master", base, requestId: "", maxIterations: 4, targetLufs: -14, ceilingDbtp: -1 }, 2),
     ]
   },
   act(w, a) {
     w.hosts.project.send({ ...a, requestId: `f-${w.step}-${w.state.seq++}` })
   },
-  reply(_w, _sent, raw) {
+  reply(_w, sent, raw) {
     const r = raw as MasterReply
     assert(r.ok, "master-frozen-detached-allowed", `failed: ${r.ok ? "" : `${r.code} ${r.error}`}`)
+    if (!r.ok) return
+    if ((sent.action as MasterAct).op === "master") {
+      const res = r.result as any
+      assert(res.ok === true && res.committed === true, "master-frozen-converges",
+        JSON.stringify(res).slice(0, 200))
+      assert(Math.abs(res.lufs - -14) <= 0.3, "master-frozen-lufs-in-tolerance", `lufs=${res.lufs}`)
+      assert(res.truePeakDbtp <= -1 + 1e-9, "master-frozen-under-ceiling", `tp=${res.truePeakDbtp}`)
+    }
   },
   check(w) {
     const snap = w.snapshots.project as MasterSnap
@@ -351,5 +426,12 @@ export const masterFrozenRecallModel = test<MasterAct, MasterState, { project: t
     const track = (snap.score.tracks as any[]).find((t) => t.id === "main")
     assert(track?.frozen && (snap.score.devices ?? []).some((d: any) => d.id === track.frozen.sampler && d.asset === track.frozen.asset),
       "master-frozen-detached-recall-intact", "frozen sampler/asset wiring changed")
+    const masterChain = (snap.score.chains ?? []).find((c: any) => c.owner === "master")
+    if (masterChain) {
+      const lastId = masterChain.order[masterChain.order.length - 1]
+      const last = (snap.score.devices ?? []).find((d: any) => d.id === lastId)
+      assert(last?.type === "stock.limiter", "master-frozen-commits-limiter",
+        `committed master chain does not end in a limiter: ${JSON.stringify(last)}`)
+    }
   },
 })

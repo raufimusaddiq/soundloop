@@ -393,14 +393,17 @@ const critiqueTool: McpTool = {
   },
 }
 const masterTool: McpTool = {
-  description: "Loudness assist: ensures the master chain ends with stock.limiter, iteratively solves limiter inputGainDb for targetLufs within ±0.3 LU, commits one revision and reports GR and premaster→master centroid shift",
+  description: "Loudness assist: ensures the master chain ends with stock.limiter, solves limiter inputGainDb over multiple measurement passes for targetLufs within ±0.3 LU, commits one revision and reports GR and premaster→master centroid shift. Multi-pass renders require every live plugin to be certified deterministic — scanning alone does not certify. On NONDETERMINISTIC_MULTIPASS, freeze the affected tracks (including keyed compression) or retry with maxIterations: 1 for a single measurement.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: {
       session: { type: "string" }, base: { type: "string" }, requestId: { type: "string" },
       targetLufs: { type: "number", description: "target integrated LUFS" },
       ceilingDbtp: { type: "number", default: -1, description: "limiter ceiling dBTP (-12..0)" },
-      maxIterations: { type: "integer", minimum: 1, maximum: 12, default: 4 },
+      maxIterations: {
+        type: "integer", minimum: 1, maximum: 12, default: 4,
+        description: "measurement passes; >1 (default) requires deterministic live plugins, 1 renders once and skips that guard",
+      },
     },
     required: ["session", "base", "requestId", "targetLufs"],
   },
@@ -1203,7 +1206,10 @@ export class Soundloop {
     }
     const limiterInfo = { id: limiterId, inputGainDb: finalGain, ceilingDbtp, sourceGainDb: initialGain }
     if (failures.length > 0) {
-      const message = `master: final render failed compliance: ${failures.join("; ")}`
+      const hint = maxIterations === 1
+        ? "; a single pass cannot iterate — retry with a larger maxIterations, freezing nondeterministic live-plugin tracks first"
+        : ""
+      const message = `master: final render failed compliance: ${failures.join("; ")}${hint}`
       return {
         ok: false, committed: false, code: "MASTER_NOT_COMPLIANT",
         error: message, message,
