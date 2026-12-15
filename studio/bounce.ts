@@ -16,7 +16,7 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
+import { createScoreDevice, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl } from "./dsp/compiler.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
@@ -1142,6 +1142,15 @@ async function runRender(
       options.signal?.throwIfAborted()
       if (bi > 0 && bi % YIELD_BLOCKS === 0) await yieldToHost()
       const n = Math.min(BLOCK_FRAMES, end - blockStart)
+      // Musical transport for the block (4/4 until scores carry a time
+      // signature); CLAP instruments read it from clap_event_transport.
+      const songPosBeats = (blockStart * bpm) / (60 * sr)
+      const barNumber = Math.floor(songPosBeats / 4)
+      const transport: BlockTransport = {
+        bpm, songPosBeats, songPosSeconds: blockStart / sr,
+        barStartBeats: barNumber * 4, barNumber,
+        tsigNum: 4, tsigDenom: 4, playing: true,
+      }
       for (const id of graph.order) {
         const st = states.get(id)!
         const L = st.bufL.subarray(0, n)
@@ -1209,7 +1218,7 @@ async function runRender(
           }
           for (const pe of st.pipeline) {
             const paramEvents = deviceParamEvents(pe, blockStart, n)
-            const ctx: DeviceContext = { bpm, sample: st.sample }
+            const ctx: DeviceContext = { bpm, sample: st.sample, transport }
             if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
             const sc = pe.sidechain
             if (sc !== undefined) {

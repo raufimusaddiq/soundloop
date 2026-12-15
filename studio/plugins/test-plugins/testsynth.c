@@ -21,10 +21,12 @@ typedef struct Voice {
   int32_t note_id;
   double vel;
   double phase;
+  double baseFreq;   // un-bent frequency; freq = baseFreq * 2^(bend/12)
   double freq;
   double env;
   double low;
   double band;
+  int pedalHeld;     // note-off arrived while sustain pedal was down
   uint64_t age;
 } Voice;
 
@@ -32,7 +34,13 @@ typedef struct Synth {
   const clap_plugin_t *plugin;
   clap_host_t *host;
   double cutoff, resonance, attack, release;
+  double expr;       // CC11 expression scale, 0..1 (1 when unset)
+  int pedal;         // CC64 sustain pedal state
+  double bendSemis;  // pitch bend in semitones, -12..12
   double sample_rate;
+  /* Last observed transport (state carries it out for verification). */
+  double lastTempo, lastSongPosBeats, lastSongPosSeconds, lastBarStart;
+  double lastBarNumber, lastTsigNum, lastTsigDenom;
   Voice voices[MAX_VOICES];
   uint64_t counter;
 } Synth;
@@ -80,10 +88,16 @@ static bool CLAP_ABI p_activate(const clap_plugin_t *plugin, double sr, uint32_t
 static void CLAP_ABI p_deactivate(const clap_plugin_t *plugin) { (void)plugin; }
 static bool CLAP_ABI p_start_processing(const clap_plugin_t *plugin) { (void)plugin; return true; }
 static void CLAP_ABI p_stop_processing(const clap_plugin_t *plugin) { (void)plugin; }
-static void CLAP_ABI p_reset(const clap_plugin_t *plugin) {
-  Synth *s = plugin->plugin_data;
+static void p_reset_fields(Synth *s) {
   for (int i = 0; i < MAX_VOICES; i++) s->voices[i].active = 0;
   s->counter = 0;
+  s->expr = 1.0;
+  s->pedal = 0;
+  s->bendSemis = 0;
+}
+
+static void CLAP_ABI p_reset(const clap_plugin_t *plugin) {
+  p_reset_fields(plugin->plugin_data);
 }
 
 static void handle_note_on(Synth *s, int key, double vel, int32_t note_id) {
@@ -98,15 +112,25 @@ static void handle_note_on(Synth *s, int key, double vel, int32_t note_id) {
   v->active = 1; v->gate = 1; v->key = key;
   v->note_id = note_id;
   v->vel = vel;
-  v->freq = 440.0 * pow(2.0, ((double)key - 69.0) / 12.0);
+  v->baseFreq = 440.0 * pow(2.0, ((double)key - 69.0) / 12.0);
+  v->freq = v->baseFreq * pow(2.0, s->bendSemis / 12.0);
   v->age = ++s->counter;
 }
 
 static void handle_note_off(Synth *s, int key, int32_t note_id) {
   for (int i = 0; i < MAX_VOICES; i++)
     if (s->voices[i].active && s->voices[i].gate && s->voices[i].key == key &&
-        (note_id < 0 || s->voices[i].note_id == note_id))
-      s->voices[i].gate = 0;
+        (note_id < 0 || s->voices[i].note_id == note_id)) {
+      if (s->pedal) s->voices[i].pedalHeld = 1; /* sustain: hold past note-off */
+      else s->voices[i].gate = 0;
+    }
+}
+
+static void set_bend(Synth *s, double semis) {
+  s->bendSemis = clampd(semis, -12, 12);
+  double factor = pow(2.0, s->bendSemis / 12.0);
+  for (int i = 0; i < MAX_VOICES; i++)
+    if (s->voices[i].active) s->voices[i].freq = s->voices[i].baseFreq * factor;
 }
 
 static void apply_event(Synth *s, const clap_event_header_t *h) {
@@ -120,6 +144,25 @@ static void apply_event(Synth *s, const clap_event_header_t *h) {
   } else if (h->type == CLAP_EVENT_PARAM_VALUE) {
     const clap_event_param_value_t *e = (const clap_event_param_value_t *)h;
     set_param_value(s, e->param_id, e->value);
+  } else if (h->type == CLAP_EVENT_MIDI) {
+    const clap_event_midi_t *e = (const clap_event_midi_t *)h;
+    uint8_t status = e->data[0] & 0xF0;
+    if (status == 0xB0 && e->data[1] == 64) {          /* sustain pedal */
+      s->pedal = e->data[2] >= 64;
+      if (!s->pedal)
+        for (int i = 0; i < MAX_VOICES; i++)
+          if (s->voices[i].active && s->voices[i].pedalHeld) {
+            s->voices[i].pedalHeld = 0;
+            s->voices[i].gate = 0;
+          }
+    } else if (status == 0xB0 && e->data[1] == 1) {    /* mod wheel -> cutoff */
+      set_param_value(s, PARAM_CUTOFF, 20.0 * pow(1000.0, e->data[2] / 127.0));
+    } else if (status == 0xB0 && e->data[1] == 11) {   /* expression */
+      s->expr = e->data[2] / 127.0;
+    } else if (status == 0xE0) {                       /* pitch bend */
+      int raw = (e->data[2] << 7) | e->data[1];
+      set_bend(s, (raw - 8192) * 12.0 / 8191.0);
+    }
   }
 }
 
@@ -129,6 +172,18 @@ static clap_process_status CLAP_ABI p_process(const clap_plugin_t *plugin, const
   if (proc->audio_outputs_count < 1 || !proc->audio_outputs[0].data32) return CLAP_PROCESS_ERROR;
   float *outL = proc->audio_outputs[0].data32[0];
   float *outR = proc->audio_outputs[0].channel_count > 1 ? proc->audio_outputs[0].data32[1] : outL;
+  const clap_event_transport_t *t = proc->transport;
+  if (t) {
+    if (t->flags & CLAP_TRANSPORT_HAS_TEMPO) s->lastTempo = t->tempo;
+    if (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE)
+      s->lastSongPosBeats = (double)t->song_pos_beats / (double)CLAP_BEATTIME_FACTOR;
+    if (t->flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
+      s->lastSongPosSeconds = (double)t->song_pos_seconds / (double)CLAP_SECTIME_FACTOR;
+    s->lastBarStart = (double)t->bar_start / (double)CLAP_BEATTIME_FACTOR;
+    s->lastBarNumber = t->bar_number;
+    s->lastTsigNum = t->tsig_num;
+    s->lastTsigDenom = t->tsig_denom;
+  }
   uint32_t nev = proc->in_events ? proc->in_events->size(proc->in_events) : 0;
   uint32_t ei = 0;
   double sr = s->sample_rate > 0 ? s->sample_rate : 48000;
@@ -161,7 +216,7 @@ static clap_process_status CLAP_ABI p_process(const clap_plugin_t *plugin, const
       double high = saw - v->low - q * v->band;
       v->band += f * high;
       v->low += f * v->band;
-      sum += v->low * v->env * v->vel;
+      sum += v->low * v->env * v->vel * s->expr;
     }
     float o = (float)(sum * 0.18);
     outL[i] = o;
@@ -196,6 +251,7 @@ static const clap_plugin_t *CLAP_ABI factory_create(const clap_plugin_factory_t 
   s->host = (clap_host_t *)host;
   s->plugin = &plugin_vtable;
   s->cutoff = 4000; s->resonance = 0.2; s->attack = 0.01; s->release = 0.2;
+  s->expr = 1.0;
   s->sample_rate = 48000;
   const clap_plugin_t *p = malloc(sizeof(clap_plugin_t));
   if (!p) { free(s); return NULL; }
@@ -264,24 +320,37 @@ static void CLAP_ABI params_flush(const clap_plugin_t *plugin, const clap_input_
   }
 }
 
-/* state: magic + version + 4 doubles */
+/* state: magic + version + 4 doubles; version 2 appends the last observed
+ * transport (tempo, beats, seconds, barStart, barNumber, tsigNum, tsigDenom). */
 static bool CLAP_ABI state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream) {
   Synth *s = plugin->plugin_data;
-  struct { uint32_t magic; uint32_t version; double vals[4]; } blob;
+  struct { uint32_t magic; uint32_t version; double vals[4]; double tr[7]; } blob;
   memset(&blob, 0, sizeof(blob));
-  blob.magic = 0x534c5453; blob.version = 1;
+  blob.magic = 0x534c5453; blob.version = 2;
   blob.vals[0] = s->cutoff; blob.vals[1] = s->resonance; blob.vals[2] = s->attack; blob.vals[3] = s->release;
+  blob.tr[0] = s->lastTempo; blob.tr[1] = s->lastSongPosBeats; blob.tr[2] = s->lastSongPosSeconds;
+  blob.tr[3] = s->lastBarStart; blob.tr[4] = s->lastBarNumber; blob.tr[5] = s->lastTsigNum;
+  blob.tr[6] = s->lastTsigDenom;
   return stream->write(stream, &blob, sizeof(blob)) == (int64_t)sizeof(blob);
 }
 static bool CLAP_ABI state_load(const clap_plugin_t *plugin, const clap_istream_t *stream) {
   Synth *s = plugin->plugin_data;
-  struct { uint32_t magic; uint32_t version; double vals[4]; } blob;
-  if (stream->read(stream, &blob, sizeof(blob)) != (int64_t)sizeof(blob)) return false;
-  if (blob.magic != 0x534c5453 || blob.version != 1) return false;
-  set_param_value(s, PARAM_CUTOFF, blob.vals[0]);
-  set_param_value(s, PARAM_RESONANCE, blob.vals[1]);
-  set_param_value(s, PARAM_ATTACK, blob.vals[2]);
-  set_param_value(s, PARAM_RELEASE, blob.vals[3]);
+  uint32_t magic = 0, version = 0;
+  if (stream->read(stream, &magic, 4) != 4 || stream->read(stream, &version, 4) != 4) return false;
+  if (magic != 0x534c5453) return false;
+  double vals[4];
+  if (stream->read(stream, vals, sizeof(vals)) != (int64_t)sizeof(vals)) return false;
+  set_param_value(s, PARAM_CUTOFF, vals[0]);
+  set_param_value(s, PARAM_RESONANCE, vals[1]);
+  set_param_value(s, PARAM_ATTACK, vals[2]);
+  set_param_value(s, PARAM_RELEASE, vals[3]);
+  if (version >= 2) {
+    double tr[7];
+    if (stream->read(stream, tr, sizeof(tr)) != (int64_t)sizeof(tr)) return false;
+    s->lastTempo = tr[0]; s->lastSongPosBeats = tr[1]; s->lastSongPosSeconds = tr[2];
+    s->lastBarStart = tr[3]; s->lastBarNumber = tr[4]; s->lastTsigNum = tr[5];
+    s->lastTsigDenom = tr[6];
+  }
   return true;
 }
 
@@ -316,11 +385,100 @@ static bool CLAP_ABI np_get(const clap_plugin_t *plugin, uint32_t idx, bool is_i
   return true;
 }
 
+/* presets: 3 deterministic in-binary presets, discovered via the CLAP preset
+ * discovery factory and loaded through CLAP_EXT_PRESET_LOAD. */
+#define N_PRESETS 3
+static const char *const preset_names[N_PRESETS] = { "Init", "Bright Lead", "Deep Bass" };
+static const char *const preset_keys[N_PRESETS] = { "init", "bright-lead", "deep-bass" };
+
+static bool CLAP_ABI preset_load_from_location(const clap_plugin_t *plugin, uint32_t kind,
+                                               const char *location, const char *load_key) {
+  (void)kind; (void)location;
+  Synth *s = plugin->plugin_data;
+  if (!load_key) return false;
+  if (strcmp(load_key, "init") == 0) {
+    s->cutoff = 4000; s->resonance = 0.2; s->attack = 0.01; s->release = 0.2;
+  } else if (strcmp(load_key, "bright-lead") == 0) {
+    s->cutoff = 8000; s->resonance = 0.5; s->attack = 0.005; s->release = 0.1;
+  } else if (strcmp(load_key, "deep-bass") == 0) {
+    s->cutoff = 300; s->resonance = 0.8; s->attack = 0.02; s->release = 0.5;
+  } else {
+    return false;
+  }
+  p_reset_fields(s);
+  return true;
+}
+
+static const clap_preset_discovery_provider_descriptor_t preset_provider_desc = {
+  .clap_version = CLAP_VERSION_INIT,
+  .id = "soundloop.testsynth.presets",
+  .name = "Soundloop Test Synth presets",
+  .vendor = "Soundloop",
+};
+
+static bool CLAP_ABI pd_init(const clap_preset_discovery_provider_t *provider) {
+  const clap_preset_discovery_indexer_t *ix =
+      (const clap_preset_discovery_indexer_t *)provider->provider_data;
+  if (!ix || !ix->declare_location) return false;
+  clap_preset_discovery_location_t loc;
+  memset(&loc, 0, sizeof(loc));
+  loc.flags = CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT;
+  loc.name = "Soundloop Test Synth presets";
+  loc.kind = CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN;
+  loc.location = NULL; /* presets live inside the plugin binary */
+  return ix->declare_location(ix, &loc);
+}
+static void CLAP_ABI pd_destroy(const clap_preset_discovery_provider_t *provider) {
+  free((void *)provider);
+}
+static bool CLAP_ABI pd_get_metadata(const clap_preset_discovery_provider_t *provider, uint32_t kind,
+                                     const char *location, const clap_preset_discovery_metadata_receiver_t *receiver) {
+  (void)provider; (void)location;
+  if (kind != CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN) return false;
+  for (int i = 0; i < N_PRESETS; i++) {
+    if (!receiver->begin_preset(receiver, preset_names[i], preset_keys[i])) return true;
+    receiver->set_flags(receiver, CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT);
+    receiver->add_feature(receiver, "synth");
+  }
+  return true;
+}
+static const void *CLAP_ABI pd_get_extension(const clap_preset_discovery_provider_t *provider, const char *id) {
+  (void)provider; (void)id;
+  return NULL;
+}
+
+static const clap_preset_discovery_provider_t *CLAP_ABI pd_create(
+    const clap_preset_discovery_factory_t *factory, const clap_preset_discovery_indexer_t *indexer,
+    const char *provider_id) {
+  (void)factory;
+  if (!provider_id || strcmp(provider_id, preset_provider_desc.id) != 0) return NULL;
+  clap_preset_discovery_provider_t *p = calloc(1, sizeof(*p));
+  if (!p) return NULL;
+  p->desc = &preset_provider_desc;
+  p->provider_data = (void *)indexer;
+  p->init = pd_init;
+  p->destroy = pd_destroy;
+  p->get_metadata = pd_get_metadata;
+  p->get_extension = pd_get_extension;
+  return p;
+}
+static uint32_t CLAP_ABI pd_count(const clap_preset_discovery_factory_t *factory) {
+  (void)factory;
+  return 1;
+}
+static const clap_preset_discovery_provider_descriptor_t *CLAP_ABI pd_get_descriptor(
+    const clap_preset_discovery_factory_t *factory, uint32_t i) {
+  (void)factory;
+  return i == 0 ? &preset_provider_desc : NULL;
+}
+static const clap_preset_discovery_factory_t preset_factory = { pd_count, pd_get_descriptor, pd_create };
+
 static const clap_plugin_params_t ext_params = { params_count, params_info, params_get, params_text, params_parse, params_flush };
 static const clap_plugin_state_t ext_state = { state_save, state_load };
 static const clap_plugin_latency_t ext_latency = { lat_get };
 static const clap_plugin_audio_ports_t ext_audio_ports = { ap_count, ap_get };
 static const clap_plugin_note_ports_t ext_note_ports = { np_count, np_get };
+static const clap_plugin_preset_load_t ext_preset_load = { preset_load_from_location };
 
 static const void *CLAP_ABI p_get_ext(const clap_plugin_t *plugin, const char *id) {
   (void)plugin;
@@ -329,6 +487,7 @@ static const void *CLAP_ABI p_get_ext(const clap_plugin_t *plugin, const char *i
   if (strcmp(id, CLAP_EXT_LATENCY) == 0) return &ext_latency;
   if (strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &ext_audio_ports;
   if (strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &ext_note_ports;
+  if (strcmp(id, CLAP_EXT_PRESET_LOAD) == 0) return &ext_preset_load;
   return NULL;
 }
 
@@ -338,6 +497,7 @@ static bool CLAP_ABI entry_init(const char *path) { (void)path; return true; }
 static void CLAP_ABI entry_deinit(void) {}
 static const void *CLAP_ABI entry_factory(const char *id) {
   if (strcmp(id, CLAP_PLUGIN_FACTORY_ID) == 0) return &factory;
+  if (strcmp(id, CLAP_PRESET_DISCOVERY_FACTORY_ID) == 0) return &preset_factory;
   return NULL;
 }
 

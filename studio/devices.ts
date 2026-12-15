@@ -20,9 +20,27 @@ export interface DeviceBuildOptions {
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
-export interface DeviceEvent { offset: number; pitch: number; velocity: number; durationFrames: number }
+export interface NoteEvent { offset: number; pitch: number; velocity: number; durationFrames: number }
+/** MIDI control change (e.g. CC1 mod wheel, CC11 expression, CC64 sustain). */
+export interface CcEvent { offset: number; cc: number; value: number }
+/** MIDI pitch bend in semitones, -12..12. */
+export interface PitchBendEvent { offset: number; pitchBend: number }
+export type DeviceEvent = NoteEvent | CcEvent | PitchBendEvent
+/** Type guard for note events (stock DSP and DSL voices are note-driven). */
+export const isNoteEvent = (ev: DeviceEvent): ev is NoteEvent => "pitch" in ev
 /** Timed parameter change; `offset` is frames from block start (applied before that sample). */
 export interface ParamEvent { offset: number; parameter: string; value: number }
+/** Musical transport block metadata: song position derived from the render timeline. */
+export interface BlockTransport {
+  bpm: number
+  songPosBeats: number
+  songPosSeconds: number
+  barStartBeats: number
+  barNumber: number
+  tsigNum: number
+  tsigDenom: number
+  playing: boolean
+}
 export interface DeviceContext {
   // A render block can straddle either edge of a requested meter window.
   meter?: { from: number; until: number; values: Record<string, number> }
@@ -30,6 +48,7 @@ export interface DeviceContext {
   events?: DeviceEvent[]
   paramEvents?: ParamEvent[]                   // per-sample automation within one process block
   bpm?: number                               // delay division sync; defaults 120
+  transport?: BlockTransport                  // musical transport for CLAP instruments
   sample?: [Float32Array, Float32Array]      // sampler source; L channel used
 }
 export interface Device {
@@ -708,6 +727,7 @@ const synthDevice = (p: Params, sr: number): Built => {
       const modulated = filterEnvAmount !== 0 || (lfoDest === "cutoff" && lfoAmount !== 0) || velCutoff !== 0
       const osc2Ratio = 2 ** (osc2Detune / 1200)
       for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         const dur = Math.max(0, Math.round(ev.durationFrames))
@@ -867,6 +887,7 @@ const drumDevice = (p: Params, sr: number): Built => {
       const dec = Math.max(pdF, bodyF, ndF)
       const life = Math.max(8, Math.ceil(3 * dec)) + 1
       for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         const age = Math.max(0, -start)
@@ -981,6 +1002,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
       const loopLen = loopEnd - loopStart
       const mod = (v: number, m: number): number => ((v % m) + m) % m
       for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         if (group > 0) for (const w of voices)

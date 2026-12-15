@@ -148,4 +148,14 @@ export interface PluginExtensions {
   notePorts: boolean
   tail?: boolean
   gui?: boolean
+  presetLoad?: boolean
+}
+
+/** One native CLAP preset from preset discovery; loaded via CLAP_EXT_PRESET_LOAD
+ *  `from_location(locationKind, location, loadKey)`. */
+export interface PluginPreset {
+  name: string
+  loadKey: string | null
+  flags?: number
+  plugin?: string | null
 }

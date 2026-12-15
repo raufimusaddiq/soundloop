@@ -201,6 +201,7 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
           const len = Math.min(blockFrames, n - start)
           const chunkEvents: typeof chunks[number]["events"] = []
           for (const ev of events) {
+            if (!("pitch" in ev)) continue // cc/pitchBend: CLAP concepts; DSL voices are note-driven
             const off = ev.offset
             const inChunk = off < 0 ? start === 0 : off >= start && off < start + len
             if (!inChunk) continue
