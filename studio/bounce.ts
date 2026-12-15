@@ -27,6 +27,7 @@ import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Mea
 import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote } from "./score.ts"
 import { keyNodeId, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
+import type { TableBinding } from "./dsp/tables.ts"
 import { BandMeter } from "./spectral.ts"
 import { multisamplerInstrument, planTriggers, type Instrument } from "./sfz.ts"
 
@@ -52,6 +53,7 @@ export interface BounceOptions {
   samples?: Map<string, [Float32Array, Float32Array]> // sampler PCM by track id, then device id
   irAssets?: Map<string, [Float32Array, Float32Array]> // stock.convolver IR PCM by device id
   instruments?: Map<string, Instrument> // stock.multisampler decoded packs/SFZ assets by device id (built-in presets and inline SFZ need none)
+  tables?: Map<string, Record<string, TableBinding>> // dsl wavetables by device id (library.tableInputs); built-in and literal tables need none
   plugins?: PluginRuntimeOptions // inventory/host/objects for plugin devices (from host)
 }
 
@@ -541,6 +543,7 @@ function buildStates(
   register: (dev: Device) => void,
   optionsIrAssets?: Map<string, [Float32Array, Float32Array]>,
   instruments?: Map<string, Instrument>,
+  tables?: Map<string, Record<string, TableBinding>>,
 ): Map<string, NodeState> {
   const notesByTrack = new Map(expandScore(score).map((et): [string, ExpandedNote[]] => [et.id, et.notes]))
   const sideByNode = new Map<string, GraphEdge[]>()
@@ -619,7 +622,7 @@ function buildStates(
         : undefined
       const irCh = gd.type === "stock.convolver" ? (optionsIrAssets?.get(gd.id)) : undefined
       const msOpts = gd.type === "stock.multisampler" ? { instrument: instrumentFor.get(gd.id) ?? instruments?.get(gd.id), chokeBus } : undefined
-      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts })
+      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts, tables: tables?.get(gd.id) })
       register(dev)
       const kind = deviceKind(gd, plugins)
       let specs: ParamSpec[]
@@ -653,7 +656,7 @@ function buildStates(
       const isSrc = hasNotes && gd === chainInst && runsSource
       let detectorEffect: Device | undefined
       if (detSrc && kind === "effect") {
-        detectorEffect = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh })
+        detectorEffect = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, tables: tables?.get(gd.id) })
         register(detectorEffect)
       }
       pipeline.push({
@@ -1203,7 +1206,7 @@ async function runRender(
   const register = (dev: Device): void => { disposables.push(dev) }
   try {
     options.signal?.throwIfAborted()
-    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments)
+    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments, options.tables)
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
     const hits = new Map<string, [Float32Array, Float32Array]>()

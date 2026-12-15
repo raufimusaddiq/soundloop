@@ -4,6 +4,7 @@
 import { parseProgram } from "psychoscript"
 import { modelHelpers } from "./modeling.ts"
 import { Asm, F64, I32, WasmBuilder, type FuncBody } from "./wasm.ts"
+import { BUILTIN_TABLES, MAX_INLINE_SAMPLES, MAX_TABLE_FRAMES, builtinShape, checkShape, parseTableRef, type BuiltinTable, type TableDecl, type TableShape } from "./tables.ts"
 
 export interface DslErrorInfo {
   line: number
@@ -46,6 +47,8 @@ export interface DslDescription {
   params: DslParam[]
   state: string[]
   delays: Record<string, number>
+  /** Declared `const tables` (absent when none). Size is final only when resolved; asset/slot tables report it once bound. */
+  tables?: { name: string; kind: TableDecl["kind"]; ref?: string; frames: number; length?: number }[]
 }
 
 export interface DslLayout {
@@ -73,6 +76,8 @@ export interface DslLayout {
   params: DslParam[]
   state: { name: string; initial: number }[]
   delays: { name: string; max: number; ptrRel: number; bufRel: number }[]
+  /** Read-only wavetable section: one entry per `const tables` name, f64 samples at `offset` (written by the device, never by compiled code). */
+  tables: (TableDecl & { offset: number })[]
   mode: "instrument" | "effect"
 }
 
@@ -153,10 +158,10 @@ const ENV_E4 = Math.exp(-ENV_K)
 const PINK_SCALE = 0.25
 
 const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
-const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "expAdsr", "pinkNoise", "readDelay", "writeDelay"]
-const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36], ["coupledBody", 360], ["svf", 64], ["ladder", 80], ["pinkNoise", 48], ["expAdsr", 40]])
+const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "expAdsr", "pinkNoise", "readDelay", "writeDelay", "readTable", "readTable2D"]
+const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36], ["coupledBody", 360], ["svf", 64], ["ladder", 80], ["pinkNoise", 48], ["expAdsr", 40], ["readTable", 124], ["readTable2D", 244]])
 const VOICE_FIELDS = ["freq", "gate", "vel", "age", "duration", "releaseAge", "voiceId", "sr", "bpm", "bend", "expr", "mod", "pressure", "bright", "sustain", "legato", "pan"]
-const RESERVED_TOP = ["params", "state", "delays", "polyphony", "Math", "voice", "process"]
+const RESERVED_TOP = ["params", "state", "delays", "tables", "polyphony", "Math", "voice", "process"]
 const IMPORT_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow"]
 const impIndex: Record<string, number> = { sin: 0, cos: 1, tan: 2, tanh: 3, exp: 4, log: 5, pow: 6 }
 
@@ -195,7 +200,7 @@ class Ctx {
   asm: Asm
   kind: "helper" | "voice" | "effect" = "helper"
   scopes: Map<string, { idx: number; mutable: boolean }>[] = [new Map()]
-  special = { v: "", p: "", s: "", d: "", ctx: "", inL: "", inR: "" }
+  special = { v: "", p: "", s: "", d: "", ctx: "", inL: "", inR: "", t: "" }
   helperParams: string[] = []
   i32Locals = new Set<number>()
   cache = new Map<string, number>()
@@ -279,18 +284,23 @@ export function dslError(err: unknown): DslErrorInfo {
 const compileCache = new Map<string, CompileResult>()
 const COMPILE_CACHE_MAX = 64
 
-export function compileDsl(source: string): CompileResult {
+/** `sizes` sets the dimensions of asset/slot tables (and overrides any other table) so the memory layout
+ *  is exact; sample data never enters the cache, only `name:length:frames`. Without it, unresolved
+ *  tables compile at a placeholder size — fine for describe/validate, rejected by createDslDevice. */
+export function compileDsl(source: string, sizes?: Record<string, TableShape>): CompileResult {
   if (typeof source !== "string") return { ok: false, error: { line: 1, col: 1, message: "DSP source must be a string" } }
   const src = normalizeNewlines(source)
-  const hit = compileCache.get(src)
-  if (hit) { compileCache.delete(src); compileCache.set(src, hit); return hit }
+  const names = sizes ? Object.keys(sizes).sort() : []
+  const key = names.length ? `${src} ${names.map((n) => `${n}:${sizes![n]!.length}:${sizes![n]!.frames}`).join(";")}` : src
+  const hit = compileCache.get(key)
+  if (hit) { compileCache.delete(key); compileCache.set(key, hit); return hit }
   let result: CompileResult
   try {
-    result = { ok: true, compiled: new Compiler(src).compile() }
+    result = { ok: true, compiled: new Compiler(src, sizes).compile() }
   } catch (err) {
     result = { ok: false, error: dslError(err) }
   }
-  compileCache.set(src, result)
+  compileCache.set(key, result)
   if (compileCache.size > COMPILE_CACHE_MAX) compileCache.delete(compileCache.keys().next().value!)
   return result
 }
@@ -324,9 +334,13 @@ class Compiler {
   private compiledOps = 0
   private normalizedLoops = new Map<any, NormalizedLoop>()
   private work!: DslWork
+  private tables: (TableDecl & { offset: number })[] = []
+  private tableIdx = new Map<string, number>()
+  private sizes: Record<string, TableShape> | undefined
 
-  constructor(source: string) {
+  constructor(source: string, sizes?: Record<string, TableShape>) {
     this.src = normalizeNewlines(source)
+    this.sizes = sizes
   }
 
   private fail(node: any, message: string, hint?: string): never {
@@ -354,6 +368,7 @@ class Compiler {
     }
     const program = parsed.program as any
     this.readTopLevel(program)
+    this.resolveTableShapes()
     // Stereo voice detection: any `return [a, b]` anywhere in the voice body
     // makes the whole instrument stereo; scalar returns in it stay dual-mono.
     if (this.mode === "instrument") {
@@ -389,6 +404,7 @@ class Compiler {
       params: this.params.map((p) => ({ ...p })),
       state: this.state.map((s) => s.name),
       delays: Object.fromEntries(this.delays.map((d) => [d.name, d.max])),
+      ...(this.tables.length ? { tables: this.tables.map((t) => ({ name: t.name, kind: t.kind, ...(t.ref ? { ref: t.ref } : {}), frames: t.frames, ...(t.resolved ? { length: t.length } : {}) })) } : {}),
     }
     return { bytes, layout: this.layout, description, work: this.work, module }
   }
@@ -446,6 +462,77 @@ class Compiler {
     return out
   }
 
+  /** One `tables.<name>` entry: "builtin:x" / "asset:<sha256>" string, a literal sample array, or
+   *  { builtin | asset | data, frames }. An entry with only frames is a slot the device binds. */
+  private readTable(e: { key: string; keyNode: any; value: any }): void {
+    const v = e.value
+    const decl: TableDecl & { offset: number } = { name: e.key, kind: "slot", frames: 1, length: 0, resolved: false, offset: 0 }
+    const refNode = (node: any, builtinOnly = false): void => {
+      if (node?.type !== "Literal" || typeof node.value !== "string")
+        this.fail(node ?? v, `table "${e.key}" reference must be a string`, 'e.g. "builtin:analog_morph" or "asset:<sha256>"')
+      const text: string = builtinOnly && !node.value.includes(":") ? `builtin:${node.value}` : node.value
+      const r = parseTableRef(text)
+      if (!r) this.fail(node, `table "${e.key}": ${JSON.stringify(node.value)} is not a table reference`,
+        `use "builtin:<${BUILTIN_TABLES.join("|")}>" or "asset:<64-hex sha256>"`)
+      decl.kind = r.kind
+      decl.ref = r.kind === "builtin" ? text : `asset:${r.hash}`
+      if (r.kind === "builtin") Object.assign(decl, builtinShape(r.name), { resolved: true })
+    }
+    const arrayNode = (node: any): void => {
+      if (node?.type !== "ArrayExpression") this.fail(node ?? v, `table "${e.key}" data must be an array of numbers`)
+      if (node.elements.length > MAX_INLINE_SAMPLES)
+        this.fail(node, `table "${e.key}" has ${node.elements.length} literal samples, limit is ${MAX_INLINE_SAMPLES}`, "use an asset or built-in table for larger data")
+      decl.kind = "inline"
+      decl.inline = node.elements.map((x: any) => this.constNum(x, `table "${e.key}" sample`))
+      decl.length = decl.inline!.length
+      decl.resolved = true
+    }
+    let framesNode: any
+    if (v.type === "Literal") refNode(v)
+    else if (v.type === "ArrayExpression") arrayNode(v)
+    else if (v.type === "ObjectExpression") {
+      const fields = new Map(this.objectEntries(v, `tables.${e.key}`).map((f) => [f.key, f]))
+      for (const [k, f] of fields)
+        if (!["asset", "builtin", "data", "frames"].includes(k))
+          this.fail(f.keyNode, `unknown table field "${k}"`, "allowed fields: asset, builtin, data, frames")
+      if (["asset", "builtin", "data"].filter((k) => fields.has(k)).length > 1)
+        this.fail(v, `table "${e.key}" takes one of asset, builtin or data`)
+      if (fields.has("asset")) refNode(fields.get("asset")!.value)
+      else if (fields.has("builtin")) refNode(fields.get("builtin")!.value, true)
+      else if (fields.has("data")) arrayNode(fields.get("data")!.value)
+      framesNode = fields.get("frames")?.value
+    } else this.fail(v, `table "${e.key}" must be a reference string, a number array or an object`, 'example: wt: "builtin:analog_morph"')
+    if (framesNode) {
+      const n = this.constNum(framesNode, `table "${e.key}" frames`)
+      if (!Number.isInteger(n) || n < 1 || n > MAX_TABLE_FRAMES)
+        this.fail(framesNode, `table "${e.key}" frames must be an integer in 1..${MAX_TABLE_FRAMES}`)
+      if (decl.kind === "builtin" && n !== decl.frames) this.fail(framesNode, `table "${e.key}" ${decl.ref} has ${decl.frames} frames, not ${n}`)
+      decl.frames = n
+    }
+    if (decl.kind === "inline") {
+      try { checkShape(e.key, decl.length, decl.frames) } catch (err) { this.fail(v, (err as Error).message.replace(/^dsl: /, "")) }
+    }
+    this.tableIdx.set(e.key, this.tables.length)
+    this.tables.push(decl)
+  }
+
+  /** Apply caller-supplied dimensions (asset/slot tables and overrides) or a placeholder, so layout is exact. */
+  private resolveTableShapes(): void {
+    const fail = (message: string): never => { throw new DslCompileError({ line: 1, col: 1, message }) }
+    for (const name of Object.keys(this.sizes ?? {}))
+      if (!this.tableIdx.has(name))
+        fail(`unknown table "${name}" (declared: ${this.tables.map((t) => t.name).join(", ") || "none"})`)
+    for (const t of this.tables) {
+      const given = this.sizes?.[t.name]
+      if (given) {
+        try { checkShape(t.name, given.length, given.frames) } catch (err) { fail((err as Error).message.replace(/^dsl: /, "")) }
+        t.length = given.length
+        t.frames = given.frames
+        t.resolved = true
+      } else if (!t.resolved) t.length = t.frames * 8 // placeholder until the device binds data
+    }
+  }
+
   private readTopLevel(program: any): void {
     let voiceNode: any
     let processNode: any
@@ -453,12 +540,13 @@ class Compiler {
     let sawParams = false
     let sawState = false
     let sawDelays = false
+    let sawTables = false
     let sawPoly = false
     const topNames = new Set<string>()
     for (const st of program.body) {
       if (st.type === "VariableDeclaration") {
         if (st.kind !== "const")
-          this.fail(st, "top-level declarations must use const (params, state, delays, polyphony)", "only local variables inside functions may use let")
+          this.fail(st, "top-level declarations must use const (params, state, delays, tables, polyphony)", "only local variables inside functions may use let")
         for (const d of st.declarations) {
           if (d.id?.type !== "Identifier") this.fail(d, "top-level declaration must bind a name")
           const name: string = d.id.name
@@ -513,6 +601,10 @@ class Compiler {
               this.delayIdx.set(e.key, this.delays.length)
               this.delays.push({ name: e.key, max })
             }
+          } else if (name === "tables") {
+            if (sawTables) this.fail(d.id, "tables declared twice")
+            sawTables = true
+            for (const e of this.objectEntries(d.init, "tables")) this.readTable(e)
           } else if (name === "polyphony") {
             if (sawPoly) this.fail(d.id, "polyphony declared twice")
             sawPoly = true
@@ -521,7 +613,7 @@ class Compiler {
               this.fail(d.init, `polyphony must be an integer in 1..${MAX_VOICES}`, "compiled voices are capped at 32")
             this.polyphony = n
           } else {
-            this.fail(d.id, `unknown top-level const "${name}"`, "allowed: params, state, delays, polyphony; the DSP entry point is function voice or function process")
+            this.fail(d.id, `unknown top-level const "${name}"`, "allowed: params, state, delays, tables, polyphony; the DSP entry point is function voice or function process")
           }
         }
       } else if (st.type === "FunctionDeclaration") {
@@ -535,8 +627,9 @@ class Compiler {
         }
         if (name === "voice" || name === "process") {
           const want = name === "voice" ? 4 : 6
-          if (st.params.length !== want)
-            this.fail(st, `${name} must take ${want} parameters`, name === "voice" ? "function voice(v, p, s, d)" : "function process(inL, inR, p, s, d, ctx)")
+          // an optional trailing parameter receives the declared wavetables (t.<name>)
+          if (st.params.length !== want && st.params.length !== want + 1)
+            this.fail(st, `${name} must take ${want} parameters`, name === "voice" ? "function voice(v, p, s, d) — add a fifth parameter t to read const tables" : "function process(inL, inR, p, s, d, ctx) — add a seventh parameter t to read const tables")
           if (name === "voice") {
             if (voiceNode) this.fail(st.id, "voice defined twice")
             voiceNode = st
@@ -555,7 +648,7 @@ class Compiler {
           helperNodes.push(st)
         }
       } else {
-        this.fail(st, `unsupported top-level statement (${st.type})`, "top-level allows only const params/state/delays/polyphony and function declarations")
+        this.fail(st, `unsupported top-level statement (${st.type})`, "top-level allows only const params/state/delays/tables/polyphony and function declarations")
       }
     }
     if (voiceNode && processNode) this.fail(processNode, "define either voice (instrument) or process (effect), not both")
@@ -786,7 +879,7 @@ class Compiler {
       throw new DslCompileError({
         line: 1, col: 1,
         message: `DSP memory layout (${bytes} bytes) exceeds the 16 MB limit`,
-        hint: "reduce delay max samples, state, or polyphony",
+        hint: "reduce delay max samples, state, polyphony, or wavetable size",
       })
     }
     const add = (a: number, b: number): number => {
@@ -828,13 +921,15 @@ class Compiler {
     } else {
       inL = allocBuf(); inR = allocBuf(); outL = allocBuf(); outR = allocBuf(); scL = allocBuf(); scR = allocBuf()
     }
+    // immutable wavetable section after the work buffers; compiled code only ever loads from it
+    for (const t of this.tables) { t.offset = cursor; cursor = budget(add(cursor, mul(t.length, 8))) }
     const memoryBytes = budget(cursor)
     const pages = Math.max(1, Math.ceil(memoryBytes / 65536))
     if (pages * 65536 > MAX_MEMORY_BYTES)
       throw new DslCompileError({
         line: 1, col: 1,
         message: `DSP memory ${memoryBytes} bytes (${pages} pages) exceeds the 16 MB limit`,
-        hint: "reduce delay max samples, state, or polyphony",
+        hint: "reduce delay max samples, state, polyphony, or wavetable size",
       })
     this.regionOffsets = { noiseOff, pinkOff, delaysStart, regionSize, voiceStride }
     this.builder.memoryPages = pages
@@ -867,6 +962,7 @@ class Compiler {
       params: this.params.map((p) => ({ ...p })),
       state: this.state.map((s) => ({ ...s })),
       delays: this.delayLayout.map((d) => ({ name: d.name, max: d.max, ptrRel: d.ptrRel, bufRel: d.bufRel })),
+      tables: this.tables.map((t) => ({ ...t })),
       mode: this.mode,
     }
   }
@@ -898,8 +994,8 @@ class Compiler {
     if (this.mode === "instrument") {
       const ctx = new Ctx(1)
       ctx.kind = "voice"
-      const [v, p, s, d] = this.modeParams
-      ctx.special = { v: v!, p: p!, s: s!, d: d!, ctx: "", inL: "", inR: "" }
+      const [v, p, s, d, t] = this.modeParams
+      ctx.special = { v: v!, p: p!, s: s!, d: d!, ctx: "", inL: "", inR: "", t: t ?? "" }
       this.hoistImmutable(ctx, this.modeFn.body)
       this.compileBlock(ctx, this.modeFn.body, false)
       if (this.stereoVoice) {
@@ -916,8 +1012,8 @@ class Compiler {
     } else {
       const ctx = new Ctx(1)
       ctx.kind = "effect"
-      const [inL, inR, p, s, d, cx] = this.modeParams
-      ctx.special = { v: "", p: p!, s: s!, d: d!, ctx: cx!, inL: inL!, inR: inR! }
+      const [inL, inR, p, s, d, cx, t] = this.modeParams
+      ctx.special = { v: "", p: p!, s: s!, d: d!, ctx: cx!, inL: inL!, inR: inR!, t: t ?? "" }
       this.hoistImmutable(ctx, this.modeFn.body)
       this.compileBlock(ctx, this.modeFn.body, false)
       // fallback: zero outputs
@@ -1289,7 +1385,7 @@ class Compiler {
 
   private isSpecialName(ctx: Ctx, name: string): boolean {
     const sp = ctx.special
-    return [sp.v, sp.p, sp.s, sp.d, sp.ctx, sp.inL, sp.inR].some((x) => x !== "" && x === name)
+    return [sp.v, sp.p, sp.s, sp.d, sp.ctx, sp.inL, sp.inR, sp.t].some((x) => x !== "" && x === name)
   }
 
   private emitApplyBinaryOp(ctx: Ctx, op: string, node: any): void {
@@ -1601,7 +1697,7 @@ class Compiler {
     }
   }
 
-  private memberInfo(ctx: Ctx, node: any, forWrite = false): { kind: "param" | "state" | "voice" | "ctx" | "delay" | "mathconst" | "none"; offset?: number; idx?: number; prop?: string } {
+  private memberInfo(ctx: Ctx, node: any, forWrite = false): { kind: "param" | "state" | "voice" | "ctx" | "delay" | "table" | "mathconst" | "none"; offset?: number; idx?: number; prop?: string } {
     const sp = ctx.special
     if (node.computed) this.fail(node, "computed property access is not allowed in DSP code", "use dot access like p.cutoff or s.phase")
     if (node.object?.type !== "Identifier") this.fail(node, "unsupported property access in DSP code", "access fields on p (params), s (state), v (voice), d (delays), ctx (effect context) or Math")
@@ -1640,6 +1736,15 @@ class Compiler {
       }
       return { kind: "state", offset: idx * 8, idx }
     }
+    if (sp.t && objName === sp.t) {
+      const idx = this.tableIdx.get(prop)
+      if (idx === undefined) {
+        const hint = closest(prop, this.tables.map((t) => t.name))
+        this.fail(propNode, `unknown table "${prop}"`, hint ? `did you mean "${hint}"?` : "declare wavetables in the top-level tables object")
+      }
+      if (forWrite) this.fail(node, `cannot assign to table t.${prop}`, "tables are read-only")
+      return { kind: "table", idx }
+    }
     if (sp.d && objName === sp.d) {
       const idx = this.delayIdx.get(prop)
       if (idx === undefined) {
@@ -1650,9 +1755,11 @@ class Compiler {
     }
     // local object access → no objects at runtime
     if (ctx.lookup(objName)) this.fail(node, `cannot access properties of local "${objName}"`, "locals are numbers; objects are not allowed in DSP code")
-    if (["params", "state", "delays"].includes(objName))
-      this.fail(node, `top-level "${objName}" cannot be read inside DSP functions`, `use the function parameter ${objName === "params" ? "p" : objName === "state" ? "s" : "d"} instead`)
-    const opts = [sp.p, sp.s, sp.v, sp.d, sp.ctx].filter(Boolean) as string[]
+    if (["params", "state", "delays", "tables"].includes(objName))
+      this.fail(node, `top-level "${objName}" cannot be read inside DSP functions`, objName === "tables"
+        ? "add t as the last parameter of voice/process and use readTable(t.name, phase)"
+        : `use the function parameter ${objName === "params" ? "p" : objName === "state" ? "s" : "d"} instead`)
+    const opts = [sp.p, sp.s, sp.v, sp.d, sp.ctx, sp.t].filter(Boolean) as string[]
     const hint = closest(objName, opts)
     this.fail(node, `unknown object "${objName}" in property access`, hint ? `did you mean "${hint}.${prop}"?` : "access fields on p, s, v, d, ctx or Math")
   }
@@ -1783,6 +1890,8 @@ class Compiler {
       asm.loadF64(info.offset!)
       return
     }
+    if (info.kind === "table")
+      this.fail(node, "tables cannot be read as values", "use readTable(t.name, phase) or readTable2D(t.name, morph, phase)")
     if (info.kind === "delay") {
       this.fail(node, "delay lines cannot be read as values", "use readDelay(d.name, samples) to read and writeDelay(d.name, x) to write")
     }
@@ -1891,6 +2000,12 @@ class Compiler {
         this.emitPinkNoise(ctx)
         return
       }
+      case "readTable":
+      case "readTable2D": {
+        arity(name === "readTable" ? 2 : 3, name === "readTable" ? "readTable(t.name, phase)" : "readTable2D(t.name, morph, phase)")
+        this.emitReadTable(ctx, node, name, args)
+        return
+      }
       case "readDelay":
       case "writeDelay": {
         arity(2, `${name}(d.delayName, ${name === "readDelay" ? "samples" : "x"})`)
@@ -1954,6 +2069,68 @@ class Compiler {
       default:
         this.fail(node, `unsupported Math.${name} in DSP code`, `supported: ${MATH_FUNCS.join(", ")}`)
     }
+  }
+
+  /** readTable / readTable2D: wrap phase, then 4-point Hermite per frame (+ linear frame blend). Mirrors tables.ts exactly. */
+  private emitReadTable(ctx: Ctx, node: any, name: "readTable" | "readTable2D", args: any[]): void {
+    const asm = ctx.asm
+    const is2D = name === "readTable2D"
+    if (ctx.kind === "helper")
+      this.fail(node, `${name}() is only available in voice or process mode`, "tables are reached through the t parameter; compute the phase in a helper and call readTable in voice/process")
+    const tNode = args[0]
+    if (tNode?.type !== "MemberExpression" || tNode.computed || tNode.object?.type !== "Identifier" || tNode.property?.type !== "Identifier")
+      this.fail(tNode ?? node, "table argument must be t.<tableName>", `example: ${name}(t.wt, ${is2D ? "morph, " : ""}phase)`)
+    if (!ctx.special.t)
+      this.fail(tNode, `${name}() needs the table parameter`, "add t as the last parameter: function voice(v, p, s, d, t) / function process(inL, inR, p, s, d, ctx, t)")
+    if (tNode.object.name !== ctx.special.t) this.fail(tNode, "table argument must reference the t parameter", `example: ${name}(t.wt, ${is2D ? "morph, " : ""}phase)`)
+    const tbl = this.tables[this.memberInfo(ctx, tNode).idx!]!
+    const F = tbl.frames, L = tbl.length / F
+    const morph = is2D ? this.evalToLocal(ctx, args[1]) : -1
+    const phase = this.evalToLocal(ctx, args[is2D ? 2 : 1])
+    const x = asm.newLocal(F64), pos = asm.newLocal(F64), fi = asm.newLocal(F64), f = asm.newLocal(F64)
+    const idx = asm.newLocal(I32), taps = [0, 1, 2, 3].map(() => asm.newLocal(I32)), y = [0, 1, 2, 3].map(() => asm.newLocal(F64))
+    // x = phase - floor(phase); NaN, +-Infinity and the rounded-up 1.0 read as 0
+    asm.localGet(phase); asm.localGet(phase); asm.ffloor(); asm.sub(); asm.localSet(x)
+    asm.localGet(x); asm.f64Const(0); asm.fcmp(">="); asm.localGet(x); asm.f64Const(1); asm.fcmp("<"); asm.op(0x71); asm.op(0x45)
+    asm.if(); asm.f64Const(0); asm.localSet(x); asm.end()
+    asm.localGet(x); asm.f64Const(L); asm.mul(); asm.localSet(pos)
+    asm.localGet(pos); asm.ffloor(); asm.f64Const(L - 1); asm.fmin(); asm.localSet(fi)
+    asm.localGet(pos); asm.localGet(fi); asm.sub(); asm.localSet(f)
+    asm.localGet(fi); asm.f64ToI32(); asm.localSet(idx)
+    // byte offsets of taps (i-1, i, i+1, i+2) mod L within a frame
+    ;[L - 1, 0, 1, 2].forEach((c, k) => {
+      asm.localGet(idx); asm.i32Const(c); asm.op(0x6a); asm.i32Const(L); asm.op(0x70); asm.i32Const(8); asm.op(0x6c); asm.localSet(taps[k]!)
+    })
+    const frame = (base: () => void): void => {
+      taps.forEach((tap, k) => { base(); asm.localGet(tap); asm.op(0x6a); asm.loadF64(0); asm.localSet(y[k]!) })
+      const get = (k: number): void => asm.localGet(y[k]!)
+      // c3 = 0.5*(y3-y0) + 1.5*(y1-y2); c2 = y0 - 2.5*y1 + 2*y2 - 0.5*y3; c1 = 0.5*(y2-y0)
+      asm.f64Const(0.5); get(3); get(0); asm.sub(); asm.mul(); asm.f64Const(1.5); get(1); get(2); asm.sub(); asm.mul(); asm.add()
+      asm.localGet(f); asm.mul()
+      get(0); asm.f64Const(2.5); get(1); asm.mul(); asm.sub(); asm.f64Const(2); get(2); asm.mul(); asm.add(); asm.f64Const(0.5); get(3); asm.mul(); asm.sub()
+      asm.add(); asm.localGet(f); asm.mul()
+      asm.f64Const(0.5); get(2); get(0); asm.sub(); asm.mul()
+      asm.add(); asm.localGet(f); asm.mul()
+      get(1); asm.add()
+    }
+    if (!is2D || F === 1) { frame(() => asm.i32Const(tbl.offset)); return }
+    // morph = morph >= 0 ? min(morph, 1) : 0 (NaN reads 0)
+    const m = asm.newLocal(F64), mp = asm.newLocal(F64), fa = asm.newLocal(F64), fb = asm.newLocal(F64)
+    const baseA = asm.newLocal(I32), baseB = asm.newLocal(I32), a = asm.newLocal(F64), b = asm.newLocal(F64)
+    asm.localGet(morph); asm.localSet(m)
+    asm.localGet(m); asm.f64Const(0); asm.fcmp(">="); asm.op(0x45)
+    asm.if(); asm.f64Const(0); asm.localSet(m)
+    asm.else(); asm.localGet(m); asm.f64Const(1); asm.fcmp(">"); asm.if(); asm.f64Const(1); asm.localSet(m); asm.end()
+    asm.end()
+    asm.localGet(m); asm.f64Const(F - 1); asm.mul(); asm.localSet(mp)
+    asm.localGet(mp); asm.ffloor(); asm.f64Const(F - 1); asm.fmin(); asm.localSet(fa)
+    asm.localGet(fa); asm.f64Const(1); asm.add(); asm.f64Const(F - 1); asm.fmin(); asm.localSet(fb)
+    for (const [fr, base] of [[fa, baseA], [fb, baseB]] as const) {
+      asm.i32Const(tbl.offset); asm.localGet(fr); asm.f64ToI32(); asm.i32Const(L * 8); asm.op(0x6c); asm.op(0x6a); asm.localSet(base)
+    }
+    frame(() => asm.localGet(baseA)); asm.localSet(a)
+    frame(() => asm.localGet(baseB)); asm.localSet(b)
+    asm.localGet(a); asm.localGet(b); asm.localGet(a); asm.sub(); asm.localGet(mp); asm.localGet(fa); asm.sub(); asm.mul(); asm.add()
   }
 
   private emitPolyblep(ctx: Ctx, p: number, d: number): number {

@@ -9,7 +9,11 @@ import { join } from "node:path"
 import type { Project } from "./project.ts"
 import { Samples, type SampleFeatures, type SampleMeta } from "./samples.ts"
 import { decodeWav } from "./wav.ts"
-import { decodePack, loadInstrument, parseSfz, type Instrument } from "./sfz.ts"
+import { decodeAudio, decodePack, loadInstrument, parseSfz, type Instrument } from "./sfz.ts"
+import { compileDsl } from "./dsp/compiler.ts"
+import { resolveDeviceSource } from "./dsp/device.ts"
+import { materializeTables, type ResolvedTable } from "./dsp/tables.ts"
+import type { Device } from "./types.ts"
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
 
@@ -138,6 +142,31 @@ export function instrumentInputs(project: Project, revision: string, rate: numbe
       }
       out.set(dev.id, loadInstrument({ name: asset.id, sfz: new TextDecoder().decode(assetBytes(project, asset.hash)), files }, rate))
     }
+  }
+  return out
+}
+
+/** Decoded wavetables for dsl devices that declare `const tables`: asset refs (`asset:<sha256>` in source or a
+ *  device `tables` binding) become channel 0 of the digest-verified WAV/FLAC at its native rate; built-ins
+ *  and literal arrays resolve too, so the result alone lets bounce/probe build the device. Keyed by device id.
+ *  Pass `devices` (e.g. a probe chain) to resolve those instead of the revision's. */
+export function tableInputs(project: Project, revision: string, devices?: readonly Device[]): Map<string, Record<string, ResolvedTable>> {
+  const score = project.read(revision)
+  const assets = score.assets ?? []
+  const loadAsset = (hash: string): Float32Array => {
+    const asset = assets.find((a) => a.hash === hash || a.id === hash)
+    if (!asset) throw Error(`Missing table asset ${hash}`)
+    return decodeAudio(assetBytes(project, asset.hash)).channels[0]!
+  }
+  const out = new Map<string, Record<string, ResolvedTable>>()
+  for (const dev of devices ?? score.devices ?? []) {
+    if (dev.type !== "dsl") continue
+    const source = resolveDeviceSource(dev.source, dev.patch)
+    if (source === undefined) continue
+    const r = compileDsl(source)
+    if (!r.ok || !r.compiled.layout.tables.length) continue // compile errors surface when the device is built
+    try { out.set(dev.id, materializeTables(r.compiled.layout.tables, dev.tables, loadAsset)) }
+    catch (e) { throw Error(`device ${dev.id}: ${e instanceof Error ? e.message.replace(/^dsl: /, "") : String(e)}`) }
   }
   return out
 }

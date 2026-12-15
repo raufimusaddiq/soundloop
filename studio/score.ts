@@ -45,7 +45,7 @@ const KEYS = {
   "note.expression": ["bend", "pressure", "brightness"],
   track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "allowOverlap", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
-  device: ["id", "type", "asset", "source", "patch", "preset", "pack", "sfz", "plugin", "version", "state", "binaryDigest", "params", "key"],
+  device: ["id", "type", "asset", "source", "patch", "preset", "pack", "sfz", "tables", "plugin", "version", "state", "binaryDigest", "params", "key"],
   "device.key": ["track", "bus", "return", "tap"],
   chain: ["id", "owner", "order"],
   send: ["id", "from", "to", "tap", "gainDb"],
@@ -454,6 +454,18 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
           if (entity[k] !== undefined && typeof entity[k] !== "string") throw Error(`Expected device ${k} string`)
         if (entity.binaryDigest !== undefined && !/^[0-9a-f]{64}$/.test(entity.binaryDigest as string))
           throw Error("Expected device binaryDigest sha256 hex")
+        if (entity.tables !== undefined) {
+          if (entity.type !== "dsl") throw Error("Device tables are only for type dsl")
+          const bound = asRecord(entity.tables, "tables")
+          for (const [name, b] of Object.entries(bound)) {
+            const spec = Array.isArray(b) ? { data: b } : typeof b === "string" ? { ref: b } : asRecord(b, `table ${name}`)
+            if (spec.ref !== undefined && typeof spec.ref !== "string") throw Error(`Expected table ${name} ref string`)
+            if (spec.frames !== undefined && !Number.isInteger(spec.frames)) throw Error(`Expected table ${name} frames integer`)
+            if (spec.data !== undefined && (!Array.isArray(spec.data) || spec.data.length > 8192 || spec.data.some(x => typeof x !== "number" || !Number.isFinite(x))))
+              throw Error(`Expected table ${name} data: up to 8192 finite numbers`)
+            if (spec.ref === undefined && spec.data === undefined) throw Error(`Table ${name} needs a ref or data`)
+          }
+        }
       }
       if (key === "packages" && (typeof entity.version !== "string" || typeof entity.hash !== "string"
         || !/^sha256-[0-9a-f]{64}$/.test(entity.hash))) throw Error("Invalid package lock")
