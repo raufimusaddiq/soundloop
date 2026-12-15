@@ -1,5 +1,7 @@
+import { MIDI_MAX_TRACKS } from "./capacity.ts"
+import { recoverable } from "./errors.ts"
 import { CONTROL_SPEC, controlValue, curveU, expandScore, isTrackControl, meterSegments, PPQ, tempoSegments, type ExpandedNote } from "./score.ts"
-import type { Score } from "./types.ts"
+import { isNoteRamp, type Score } from "./types.ts"
 
 function vlq(value: number): number[] {
   const bytes = [value & 127]
@@ -62,7 +64,8 @@ function controlEvents(trackId: string, lanes: Lane[], channel: number): Ev[] {
 /** Per-note bend (detuneCents + expression.bend) and pressure/brightness, reset to centre/zero at note end. */
 function noteExpressionEvents(n: ExpandedNote, channel: number): Ev[] {
   const out: Ev[] = []
-  const bends = n.expression?.bend ?? []
+  const curves = isNoteRamp(n.expression) ? undefined : n.expression
+  const bends = curves?.bend ?? []
   const base = (n.detuneCents ?? 0) / 100
   if (bends.length || base) {
     const at = (off: number): number => {
@@ -87,9 +90,9 @@ function noteExpressionEvents(n: ExpandedNote, channel: number): Ev[] {
     if (!pts?.length) return
     for (const p of pts) out.push([n.at + p.offsetTick, 0xb0 | channel, cc, Math.round(p.value * 127)])
   }
-  mono(n.expression?.brightness, 74)
-  if (n.expression?.pressure?.length)
-    for (const p of n.expression.pressure) out.push([n.at + p.offsetTick, 0xd0 | channel, Math.round(p.value * 127), 0])
+  mono(curves?.brightness, 74)
+  if (curves?.pressure?.length)
+    for (const p of curves.pressure) out.push([n.at + p.offsetTick, 0xd0 | channel, Math.round(p.value * 127), 0])
   return out
 }
 
@@ -133,6 +136,13 @@ function timeSig(numerator: number, denominator: number): number[] {
 export function encodeMidi(score: unknown): Buffer {
   const s = score as Score
   const tracks = expandScore(score)
+  if (tracks.length > MIDI_MAX_TRACKS)
+    throw recoverable("MIDI_TRACK_LIMIT", `MIDI export supports at most ${MIDI_MAX_TRACKS} tracks (one channel each); the score has ${tracks.length}`, {
+      expected: { tracks: `1–${MIDI_MAX_TRACKS}` }, actual: tracks.length,
+      suggestions: ["Export a copy of the score with at most 16 tracks (merge or drop parts), or bounce audio stems instead."],
+    })
+  if (tracks.some(track => track.notes.some(n => n.bendCents || isNoteRamp(n.expression))))
+    throw Error("MIDI 1 export cannot preserve independent note ramps; bounce WAV or export a score copy without bendCents/expression ramps")
   const tempos = tempoSegments(s)
   const meters = meterSegments(s)
   const header = chunk("MThd", [0, 1, 0, tracks.length + 1, PPQ >> 8, PPQ & 255])

@@ -44,6 +44,16 @@ level-matched previews.
 
 ## Building from primitives
 
+- For pitch movement confined to one voice, set the note's `bendCents`
+  to `{from:-200,to:0,ticks:120}` or another gesture. `v.freq` follows
+  the ramp; accumulate phase per sample. `expression` takes the same
+  shape with bounds 0…1 and already scales the output. Neither moves
+  another note's release. `const state={phase:[0,0,0]}` gives each
+  voice independent, fixed-size oscillator history (`s.phase[i]`).
+- For percussion, start with `guide drums` and `help probe`. Audition the
+  intended velocity, then check stacked hits on the bus. Use `guide vocals`
+  and `vocalSpace` before claiming a backing arrangement leaves room.
+
 - Use `guide synthesis` and `guide performance`. For a pitched source,
   test isolated notes at different velocities and pitches. Compare early
   and late energy near the first 12 written harmonics. A repeated peak

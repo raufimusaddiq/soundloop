@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, delimiter, join, resolve } from "node:path"
-import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterFinish, type BounceOptions } from "./bounce.ts"
+import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterFinish, type BounceOptions, type DeviceTelemetry } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
@@ -30,10 +30,12 @@ import { inventoryForHome, loadInventorySafe, readStateObjectSync, resolveVerifi
 import { listPlugins, scanPlugins as scanHostPlugins, type Inventory } from "./plugins/scan.ts"
 import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
+import { dynamicsReport, withoutWindows } from "./dynamics.ts"
+import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
 import { canonical, FIELD, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, type Stem } from "./dawproject.ts"
-import { expandScore, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreTickToFrame, sectionBarsOf } from "./score.ts"
+import { expandScore, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreTickToFrame, sectionBarsOf } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages, productionLoop } from "./workflow.ts"
@@ -43,7 +45,11 @@ import { compareReference } from "./reference.ts"
 import { analyzeVocal } from "./vocal.ts"
 import { harmonicProfile } from "./spectral.ts"
 import { hearing } from "./hearing.ts"
+import { vocalSpace } from "./space.ts"
 import { critiqueScore, critiqueSectionRoles } from "./critique.ts"
+import { masteringEvidence } from "./mastering.ts"
+import { closest, recoverable } from "./errors.ts"
+import { disclose, INTENT_ALIASES, INTENT_HELP, INTENTS, parseSectionIntents, rulesFor } from "./rules.ts"
 import { paletteReport, timbreFingerprint, type TimbreFingerprint } from "./timbre.ts"
 import { audioKey, renderAudioTrack } from "./audioclip.ts"
 import type { AudioClip, Device, FrozenTrack, Score } from "./types.ts"
@@ -58,6 +64,7 @@ const bars = { ...revision, fromBar: "integer", untilBar: "integer" }
 const audioBars = { ...bars, audio: "string", "audioStartBar?": "integer" }
 const playback = Object.keys(listening.profiles).join("|")
 const change = { ...session, base: "string", requestId: "string" }
+const INTENT_NAMES = [...INTENTS, ...Object.keys(INTENT_ALIASES)].join("|")
 
 function tool(description: string, fields: Schema = {}): McpTool {
   const properties = Object.fromEntries(Object.entries(fields).map(([k, type]) =>
@@ -83,6 +90,14 @@ const curveSchema = (key: string, lo: number, hi: number) => ({
     properties: { offsetTick: { type: "integer", minimum: 0 }, [key]: { type: "number", minimum: lo, maximum: hi } },
   },
 })
+const noteRamp = (description: string, minimum: number, maximum: number) => ({
+  type: "object", description, required: ["from", "to", "ticks"], additionalProperties: false,
+  properties: {
+    from: { type: "number", minimum, maximum }, to: { type: "number", minimum, maximum },
+    at: { type: "integer", minimum: 0, maximum: MAX_TICK, description: "Ticks after note onset; default zero" },
+    ticks: { type: "integer", minimum: 1, maximum: MAX_TICK, description: "Ramp length in ticks; endpoints hold" },
+  },
+})
 const noteSchema = {
   type: "object", additionalProperties: false, required: ["id", "at", "duration", "pitch", "velocity"],
   properties: {
@@ -95,9 +110,14 @@ const noteSchema = {
     legato: { type: "boolean", description: "glide into this note without a hard re-attack" },
     detuneCents: { type: "number", minimum: -1200, maximum: 1200, description: "micro-pitch offset in cents" },
     pan: { type: "number", minimum: -1, maximum: 1, description: "per-note stereo placement" },
+    bendCents: noteRamp("Linear per-voice pitch bend in cents for DSP and stock pitched sources", -4800, 4800),
     expression: {
-      type: "object", additionalProperties: false, description: "per-note curves (bend semitones, pressure, brightness)",
-      properties: { bend: curveSchema("semitones", -48, 48), pressure: curveSchema("value", 0, 1), brightness: curveSchema("value", 0, 1) },
+      description: "either per-note curves {bend semitones, pressure, brightness}, or a linear per-voice amplitude ramp {from,to,ticks,at?} (0..1, including release; applied automatically)",
+      anyOf: [
+        { type: "object", additionalProperties: false, description: "per-note curves (bend semitones, pressure, brightness)",
+          properties: { bend: curveSchema("semitones", -48, 48), pressure: curveSchema("value", 0, 1), brightness: curveSchema("value", 0, 1) } },
+        noteRamp("Linear per-voice amplitude multiplier including release; applied automatically", 0, 1),
+      ],
     },
   },
 }
@@ -354,7 +374,7 @@ export const SCORE_SCHEMA = {
       },
     },
     patterns: { type: "array", maxItems: 1024, items: patternSchema },
-    tracks: { type: "array", minItems: 1, maxItems: 128, items: trackSchema },
+    tracks: { type: "array", minItems: 1, maxItems: MAX_TRACKS, items: trackSchema },
     devices: { type: "array", maxItems: 1024, items: deviceSchema },
     chains: { type: "array", maxItems: 1024, items: chainSchema },
     sends: { type: "array", maxItems: 1024, items: sendSchema },
@@ -416,7 +436,7 @@ const DEVICE_SUMMARIES: Record<string, string> = {
   "stock.saturation": "tape/tube/soft/hard waveshaper with drive, tone, DC blocking and 1x/2x/4x half-band oversampling",
   "stock.limiter": "true-peak-aware lookahead limiter with ceiling",
   "stock.synth": "monophonic subtractive synth voice (waveform, filter, ADSR, glide)",
-  "stock.drum": "pitched-noise drum voice (pitch/noise decays)",
+  "stock.drum": "Pitched/noise percussion. MIDI 36 uses pitchHz at full velocity. Velocity scales hit amplitude; stacked hits add. See guide drums.",
   "stock.sampler": "sample player with tuning, attack/release and choke group",
   "stock.multisampler": "native SFZ v1/v2 multisampler: preset (stock.keys, stock.kit), locked pack, SFZ asset or inline sfz; velocity layers/crossfades, deterministic round-robin, keyswitches, release triggers, choke groups (across tracks too), WAV/FLAC at any rate, hermite or sinc interpolation",
   "stock.gate": "noise gate / chopper",
@@ -482,7 +502,7 @@ const verifyTool: McpTool = {
 }
 
 const mixTool: McpTool = {
-  description: "Measure levels, clipping, dynamics and band leaders by track in a frame range. Check simultaneous overlap with masking, then actual master change with contribution. Sidechains can act during rests.",
+  description: "Measure levels, clipping, dynamics and band leaders by track in a frame range. dynamics lists compressor/limiter gain reduction per bounded, latency-aligned window with trigger times and master peak clusters. Check simultaneous overlap with masking, then actual master change with contribution. Sidechains can act during rests.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: {
@@ -520,12 +540,13 @@ const critiqueTool: McpTool = {
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: { session: { type: "string" }, revision: { type: "string" },
-      sectionBars: { type: "array", items: { anyOf: [{ type: "integer", minimum: 1 }, { type: "object", properties: { bar: { type: "integer", minimum: 1 }, role: { type: "string" } }, required: ["bar"], additionalProperties: false }] }, description: "Ordered section starts including bar 1; entries may carry {bar, role} (breakdown/outro/intro/drop/bridge/chorus...)" } },
+      sectionBars: { type: "array", items: { anyOf: [{ type: "integer", minimum: 1 }, { type: "object", properties: { bar: { type: "integer", minimum: 1 }, role: { type: "string" } }, required: ["bar"], additionalProperties: false }] }, description: "Ordered section starts including bar 1; entries may carry {bar, role} (breakdown/outro/intro/drop/bridge/chorus...)" },
+      sectionIntents: { type: "object", additionalProperties: { type: "string" }, description: `Bar → intent (${INTENT_NAMES}), e.g. {"21":"breakdown"}` } },
     required: ["session"],
   },
 }
 const masterTool: McpTool = {
-  description: "Loudness assist: ensures the master chain ends with stock.limiter, solves limiter inputGainDb over multiple measurement passes for targetLufs within ±0.3 LU, commits one revision and reports GR and premaster→master centroid shift. Multi-pass renders require every live plugin to be certified deterministic — scanning alone does not certify. On NONDETERMINISTIC_MULTIPASS, freeze the affected tracks (including keyed compression) or retry with maxIterations: 1 for a single measurement.",
+  description: "Loudness assist: ensures the master chain ends with stock.limiter, solves limiter inputGainDb over multiple measurement passes for targetLufs within ±0.3 LU, commits one revision and reports GR (gainReduction.dynamics: per-window reduction, trigger times, peak clusters) and premaster→master centroid shift. mastering carries advisory evidence from the same render: alignment check, crest and transient loss, sustained limiting/compression, each with its rule threshold; warnings never block the commit. Multi-pass renders require every live plugin to be certified deterministic — scanning alone does not certify. On NONDETERMINISTIC_MULTIPASS, freeze the affected tracks (including keyed compression) or retry with maxIterations: 1 for a single measurement.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: {
@@ -541,8 +562,9 @@ const masterTool: McpTool = {
   },
 }
 
+const contributionArgs = { ...bars, "node?": "string", "effect?": "string", "profile?": "string" }
 export const tools: Record<string, McpTool> = {
-  guide: tool("Start here for production decisions. Topics: brief, synthesis, performance, layering, spatial, mixing, evaluation, delivery, metrics. Use textOnly:true on media tools to omit MCP attachments.", { "topic?": "string" }),
+  guide: tool("Start here for production decisions. Topics: brief, synthesis, performance, drums, vocals, layering, spatial, mixing, evaluation, delivery, metrics. Use textOnly:true on media tools to omit MCP attachments.", { "topic?": "string" }),
   lab: tool("Instrument lab: physical modeling, expression, spatial DSP, scoring helpers, plugin availability and audition tools."),
   probe: {
     description: "Read-only device test at session tempo. PsychoScript source + params or ordered stock/DSL/CLAP chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC.",
@@ -554,17 +576,22 @@ export const tools: Record<string, McpTool> = {
       packages: { type: "array", items: packageSchema, maxItems: 16, description: "lock entries for stock.multisampler chain devices that name a pack" },
     } },
   },
-  layers: tool("Written register, shared DSP, pan, onset alignment and melodic motion. Optional [fromBar,untilBar) and up to 128 tracks.", {
+  layers: tool(`Written register, shared DSP, pan, onset alignment and melodic motion. Optional [fromBar,untilBar) and up to ${MAX_TRACKS} tracks. Lists the top 128 matching pairs.`, {
     ...revision, "fromBar?": "integer", "untilBar?": "integer", "tracks?": "strings",
   }),
-  contribution: tool("A/B master, auditory timbre and stereo coherence with and without a node (track, bus or return ID) or insert effect (device ID). Use a return for depth cues. At most 8 seconds. Deterministic plugins only.", {
-    ...bars, "node?": "string", "effect?": "string", "textOnly?": "boolean",
+  contribution: tool("A/B the original master with and without one node or effect ID. Includes audibility; profile applies to that estimate only. Up to 8 seconds. Deterministic plugins only.", {
+    ...contributionArgs, "textOnly?": "boolean",
+  }),
+  audibility: tool(`Estimate when a track, bus, return (node) or insert (effect) changes the master above masking. Select one ID and up to 8 seconds in bars. No WAV needed. Profile: ${playback}.`, contributionArgs),
+  vocalSpace: tool("Measure center occupancy of an instrumental WAV in [fromBar,untilBar), up to 32 seconds. Band defaults to 250–4000 Hz. Optional vocalAudio is a separate aligned vocal WAV ID at its actual mix level.", {
+    ...audioBars, "lowHz?": "number", "highHz?": "number", "vocalAudio?": "string",
   }),
   workflow: tool("Start here: ordered production stages, required checks and optional diagnostics"),
   status: tool("Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.", { ...session, "audio?": "string" }),
-  review: tool("After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (setup roles judged on headroom and exit, chorus/drop on lift, prechorus/bridge on preparation). Optional sectionBars starts with 1. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.", { ...input, "sectionBars?": "array", "source?": "string", "textOnly?": "boolean", "reference?": "string", "vocal?": "string", "bed?": "string" }),
+  review: tool(`After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (setup roles judged on headroom and exit, chorus/drop on lift, prechorus/bridge on preparation). Optional sectionBars starts with 1. Optional sectionIntents maps a bar to ${INTENT_NAMES}, e.g. {"21":"breakdown"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.`, { ...input, "sectionBars?": "array", "sectionIntents?": "object", "source?": "string", "textOnly?": "boolean", "reference?": "string", "vocal?": "string", "bed?": "string" }),
   deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. includeDawproject also exports the revision as an open .dawproject. Does not score taste.", { ...input, "includeDawproject?": "boolean" }),
   dawproject: tool("Export the revision as an open-standard .dawproject (ZIP: metadata.xml, project.xml, optional audio stems). Tracks, buses/returns/master with gain, pan, sends and routing, tempo/meter automation, section markers, note clips with CC1/CC11/CC64/pitchBend lanes. includeStems adds aligned float32 per-track stems (post-fader; maxSeconds caps the length). Returns the artifact, size, counts and a decompress-and-parse verification.", { ...revision, "includeStems?": "boolean", "title?": "string", "artist?": "string", "maxSeconds?": "number" }),
+  rules: tool("Measurement rules: metric, comparison, threshold, unit, reason and next check, plus section intents. Optional tool filters include impact, master, translation, masking, audibility, contribution, vocalSpace and review.", { "tool?": "string" }),
   schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
   list: tool("List persisted session IDs"),
@@ -586,24 +613,24 @@ export const tools: Record<string, McpTool> = {
   device: tool("List stock device types and param names (no type), or describe one stock device's params/ranges", { "type?": "string" }),
   engine: tool("Check for installed UAPMD executables without launching them"),
   plan: tool("Calculate timing and routing without rendering", range),
-  midi: tool("Export a type-1 MIDI artifact", revision),
+  midi: tool("Export a type-1 MIDI artifact, up to 16 tracks. Use pack or bounce to preserve independent note ramps.", revision),
   pack: tool("Export project history and assets", session),
   samples: tool("Search imported samples by metadata", { ...revision, "query?": "object" }),
   packages: tool("Search host registry", { "query?": "string" }),
   install: tool("Install a pinned artifact from the host registry", { id: "string", version: "string" }),
   ensure: tool("Install locked project packages and report missing live plugin dependencies separately from frozen-track dependencies", revision),
-  preflight: tool("Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar.", {
-    ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "array",
+  preflight: tool(`Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar. Optional sectionIntents {"bar":"${INTENT_NAMES}"} informs transition and arrangement checks.`, {
+    ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "array", "sectionIntents?": "object",
   }),
-  arrangement: tool("Before rendering, compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Bars start at 1.", { ...bars, againstBar: "integer" }),
+  arrangement: tool("Compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Use intent sustain for deliberate continuation.", { ...bars, againstBar: "integer", "intent?": "string" }),
   bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. Next run review.", { ...range, "format?": "string", "maxSeconds?": "number" }),
-  impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. quietSection/role breakdown|outro|intro suppresses lift warnings. Profile: ${playback}.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer", "quietSection?": "boolean", "role?": "string" }),
-  transients: tool(`55 ms before vs 30 ms after track onsets. excludeEntry omits first bar, skipGaps omits hits after quiet gaps. Range <=32s. Profile: ${playback}.`, { ...audioBars, track: "string", "profile?": "string", "excludeEntry?": "boolean", "skipGaps?": "boolean", "summaryOnly?": "boolean" }),
-  phase: tool("Render two aligned track taps. Check sub-120 Hz cancellation and tail levels 100 ms before/after a downbeat.", { ...revision, a: "string", b: "string", bar: "integer" }),
-  masking: tool("Render 2–16 aligned track taps from the score (no WAV ID). Estimate directional simultaneous and forward masking in ERB bands. Inspect aMaskedByB and bMaskedByA. [fromBar,untilBar), up to 16 s.", { ...bars, "tracks?": "strings" }),
+  impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. quietSection/role breakdown|outro|intro suppresses lift warnings when no intent is given. Profile: ${playback}. Optional intent (${INTENT_NAMES}) evaluates the boundary against that expectation and reports suppressed rules; rules lists every metric, threshold and status.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer", "intent?": "string", "quietSection?": "boolean", "role?": "string" }),
+  transients: tool(`Supply a WAV ID (audio), a score track ID (track), fromBar and exclusive untilBar. Measures the mix 55 ms before vs 30 ms after track onsets. Set audioStartBar for excerpts. excludeEntry omits first bar, skipGaps omits hits after quiet gaps. Range <=32s. Profile: ${playback}.`, { ...audioBars, track: "string", "profile?": "string", "excludeEntry?": "boolean", "skipGaps?": "boolean", "summaryOnly?": "boolean" }),
+  phase: tool("Render two aligned tracks directly from the score. Pass track IDs a and b plus one 1-based bar (no WAV). Check sub-120 Hz cancellation and tails 100 ms before/after that downbeat.", { ...revision, a: "string", b: "string", bar: "integer" }),
+  masking: tool(`Render 2–${MASKING_MAX_TRACKS} aligned track taps from the score (no WAV ID). Estimate directional simultaneous and forward masking in ERB bands. Inspect aMaskedByB and bMaskedByA. [fromBar,untilBar), up to 16 s. Above ${MASKING_MAX_TRACKS} tracks the default selects written notes in range; name tracks explicitly to check tails or reduce a crowded selection.`, { ...bars, "tracks?": "strings" }),
   translation: tool("Measure unmatched RMS loss under mono and simulated speakers. Whole WAV by default, or [fromBar,untilBar).", { ...revision, audio: "string", "audioStartBar?": "integer", "fromBar?": "integer", "untilBar?": "integer" }),
   audition: tool(`Extract a listening clip from a timeline-aligned WAV, bars [fromBar,untilBar), up to 12 s. Returns levels, bands and WAV ID; MCP attaches audio unless textOnly. Profile: ${playback}.`, { ...audioBars, "profile?": "string", "textOnly?": "boolean" }),
-  inspect: tool("Analyze WAV artifact or asset by SHA-256", input),
+  inspect: tool("Analyze WAV artifact or asset by SHA-256. file reports header facts: encoding, format (e.g. pcm24, float32), bitDepth, channels, sampleRate, exact frames and durationMs.", input),
   sheet: tool("Waveform, log spectrogram, stereo scope and section energy. SVG/PNG IDs plus numeric band timeline and peak/RMS envelope. Also included in review.", { ...input, "textOnly?": "boolean" }),
   fingerprint: tool("Analyze a WAV. Optional sectionBars: ordered 1-based section starts including 1 (numbers or {bar,role}); otherwise inferred. summaryOnly omits per-bar detail.", { ...input, "sectionBars?": "array", "summaryOnly?": "boolean" }),
   verify: verifyTool,
@@ -611,7 +638,7 @@ export const tools: Record<string, McpTool> = {
   reference: tool("Match a mix to a reference WAV or imported asset (same session audio or library digest): 28-band 1/3-octave tilt at matched loudness with EQ hints, PLR/LRA, sub/low-mid/presence/air stereo width and mono-ness, loudness arc, ranked findings. summaryOnly omits per-band and arc series. A comparison, not a target.", { ...input, reference: "string", "summaryOnly?": "boolean" }),
   vocal: tool("Analyze a vocal stem WAV ID: pitch contour (voiced ratio, median F0, stability, drift, vibrato), sibilance events with a stock.deesser suggestion, and with optional bed (backing WAV ID) 1-5 kHz masking and carve suggestions. Relative cues.", { ...input, "bed?": "string", "sibilanceThresholdDb?": "number" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
-  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
+  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.pitch (scheduled MIDI note number, not Hz), v.bendCents (per-note bend ramp; already applied to v.freq), v.expression (per-note gain ramp; applied to the output automatically), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numbers or fixed numeric arrays: s.bank[i], 1..256 entries, integer indices), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
@@ -634,26 +661,69 @@ export const tools: Record<string, McpTool> = {
   master: masterTool,
 }
 
+// Shared examples appear in CLI help, describe and MCP tools/list.
+for (const [name, example] of Object.entries({
+  phase: { session: "ID", a: "kick", b: "sub", bar: 5 },
+  transients: { session: "ID", audio: "WAV_ID", track: "snare", fromBar: 5, untilBar: 7, summaryOnly: true },
+  audibility: { session: "ID", node: "hall", fromBar: 5, untilBar: 7, profile: "phone" },
+  contribution: { session: "ID", effect: "echo", fromBar: 5, untilBar: 7 },
+  vocalSpace: { session: "ID", audio: "WAV_ID", fromBar: 1, untilBar: 5, lowHz: 250, highHz: 4000 },
+  probe: { session: "ID", chain: [{ id: "drum", type: "stock.drum", params: { mode: "kick" } }],
+    notes: [{ id: "hit", pitch: 36, velocity: 100, at: 0, duration: 240 }] },
+})) tools[name].inputSchema.examples = [example]
+
+const typeOf = (v: unknown) => v === null ? "null" : Array.isArray(v) ? "array"
+  : typeof v === "number" && !Number.isSafeInteger(v) ? "number" : typeof v === "number" ? "integer" : typeof v
+
+function argumentShape(name: string) {
+  const schema = tools[name].inputSchema
+  const properties = schema.properties as Record<string, { type: string; description?: string }>
+  const required = schema.required as string[]
+  return { properties, required, optional: Object.keys(properties).filter(k => !required.includes(k)) }
+}
+
 function check(name: string, args: Args) {
-  if (!Object.hasOwn(tools, name)) throw Error(`Unknown command ${name}`)
-  if (!args || typeof args !== "object" || Array.isArray(args)) throw Error("Expected a JSON object")
+  if (!Object.hasOwn(tools, name)) {
+    const hint = closest(name, Object.keys(tools))
+    throw recoverable("UNKNOWN_COMMAND", `Unknown command ${name}`, {
+      entity: { kind: "command", id: name }, expected: "a session tool or local command (run help)",
+      suggestions: [hint ? `Did you mean ${hint}?` : "Run help (CLI) or tools/list (MCP) for tool names."] })
+  }
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    throw recoverable("BAD_ARGUMENTS", "Expected a JSON object", { expected: "JSON object", actual: typeOf(args) })
   // compare aliases: a->audio, b->other (both spellings keep working).
   if (name === "compare") {
     if (args.a !== undefined && args.audio === undefined) args.audio = args.a
     if (args.b !== undefined && args.other === undefined) args.other = args.b
     delete args.a; delete args.b
   }
-  const schema = tools[name].inputSchema
-  const properties = schema.properties as Record<string, { type: string }>
-  for (const key of schema.required as string[])
-    if (!Object.hasOwn(args, key)) throw Error(`Missing ${key}`)
+  const { properties, required, optional } = argumentShape(name)
+  const missing = required.filter(key => !Object.hasOwn(args, key))
+  if (missing.length)
+    throw recoverable("MISSING_ARGUMENT", `Missing ${missing[0]}`, {
+      entity: { kind: "argument", id: missing[0], tool: name }, entities: missing,
+      expected: Object.fromEntries(missing.map(k => [k, properties[k]?.type ?? "value"])),
+      suggestions: [`${name} requires ${required.join(", ")}${optional.length ? `; optional: ${optional.join(", ")}` : ""}. Run help ${name} for the schema.`] })
   for (const [k, v] of Object.entries(args)) {
     if (k === "audio" && (name === "masking" || name === "phase"))
-      throw Error(`${name} requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs.`)
+      throw recoverable("INVALID_ARGUMENT", `${name} requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs.`, {
+        entity: { kind: "argument", id: k, tool: name }, suggestions: ["Remove audio; pass tracks (masking) or a and b (phase)."] })
+    if (!Object.hasOwn(properties, k)) {
+      const hint = closest(k, Object.keys(properties))
+      throw recoverable("UNKNOWN_ARGUMENT", `Invalid argument ${k}`, {
+        entity: { kind: "argument", id: k, tool: name }, expected: Object.keys(properties),
+        suggestions: [hint ? `Rename ${k} to ${hint}.` : `Remove ${k}; ${name} accepts ${Object.keys(properties).join(", ") || "no arguments"}.`] })
+    }
     const t = properties[k]?.type
-    if (!Object.hasOwn(properties, k) || !(t === "integer" ? Number.isSafeInteger(v)
+    if (!(t === "integer" ? Number.isSafeInteger(v)
       : t === "array" ? Array.isArray(v) : v !== null && !Array.isArray(v) && typeof v === t))
-      throw Error(`Invalid argument ${k}: expected ${t ?? "unknown"}, got ${Array.isArray(v) ? "array" : v === null ? "null" : typeof v}`)
+      throw recoverable("INVALID_ARGUMENT", `Invalid argument ${k}`, {
+        entity: { kind: "argument", id: k, tool: name }, expected: t, actual: typeOf(v),
+        ...(properties[k]?.description ? { description: properties[k].description } : {}),
+        suggestions: [t === "integer" && typeof v === "string" && /^-?\d+$/.test(v) ? `Send ${k} as a number: ${v}, not "${v}".`
+          : t === "integer" && typeof v === "number" ? `Use a whole number for ${k}, e.g. ${Math.round(v)}.`
+          : t === "array" && typeof v === "string" ? `Wrap ${k} in an array: [${JSON.stringify(v)}].`
+          : `Send ${k} as ${t === "integer" ? "an integer" : `a ${t}`}.`] })
     if (name === "edit" && (k === "replace" || k === "remove") && Array.isArray(v)) {
       for (const [i, row] of v.entries()) {
         if (!row || typeof row.kind !== "string" || !Object.hasOwn(FIELD, row.kind)) {
@@ -773,6 +843,9 @@ function projectError(error: unknown, roots: [string, string][]): Error {
     ...(typeof meta.expected === "string" ? { expected: meta.expected } : {}),
     ...(typeof meta.actual === "string" || meta.actual === null ? { actual: meta.actual } : {}),
     ...(typeof meta.head === "string" ? { head: meta.head } : {}),
+    // Recovery details are public by design; scrub host roots like every other string.
+    ...(meta.details && typeof meta.details === "object" && !Array.isArray(meta.details)
+      ? { details: sanitizeValue(meta.details, roots) } : {}),
   })
   if (src.stack) out.stack = sanitizeText(src.stack, roots)
   return out
@@ -894,6 +967,9 @@ function previewEdit(score: Score, edit: EditInput): Score {
   return next
 }
 
+/** Bump when the shape of a cached inspect/compare report changes. v3: 128-tap true-peak meter (TRUE_PEAK_VERSION 2); the
+ *  meter version is folded in so any future meter change also invalidates cached reports. */
+export const INSPECT_VERSION = 1 + perception.TRUE_PEAK_VERSION
 const digest = (bytes: Uint8Array | string) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
 function publish(p: Project, bytes: Uint8Array, extension: string) {
   const id = digest(bytes)
@@ -934,14 +1010,31 @@ export function planBounce(score: Parameters<typeof bouncePlan>[0], options: Bou
   return { plan, warning }
 }
 
+const badAudio = (id: unknown, field = "audio") => recoverable("BAD_AUDIO_ID", "Expected audio digest", {
+  entity: { kind: "argument", id: field }, expected: "64-character lowercase sha256 hex of a WAV export or asset", actual: id,
+  suggestions: ["Use the id returned by bounce, audition or contribution (not a path or file name)."] })
+
 async function audio(p: Project, id: string) {
-  if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Expected audio digest")
+  if (!/^[a-f0-9]{64}$/.test(id)) throw badAudio(id)
   const wav = Bun.file(join(p.dir, "exports", `${id}.wav`))
   const file = await wav.exists() ? wav : Bun.file(join(p.dir, "assets", id))
   if (file.size > 128 * 1024 ** 2) throw Error("Analyze a shorter range (128 MiB limit)")
   const bytes = await file.bytes()
   if (digest(bytes) !== id) throw Error("Audio digest mismatch")
   return decodeWav(bytes)
+}
+
+function trackError(message: string, score: Score, ids: string[]) {
+  const known = score.tracks.map(t => t.id)
+  const sample = ids.slice(0, 20)
+  const unknown = sample.filter(id => !known.includes(id))
+  const dupes = sample.filter((id, i) => sample.indexOf(id) !== i)
+  return recoverable("BAD_TRACKS", message, {
+    entities: [...unknown.map(id => ({ kind: "track", id, problem: "unknown" })), ...dupes.map(id => ({ kind: "track", id, problem: "duplicate" }))],
+    expected: known.slice(0, 32), total: known.length,
+    suggestions: unknown.map(id => { const h = closest(id, known); return h ? `Use track ${h} instead of ${id}.` : `Track ${id} does not exist.` })
+      .concat(dupes.length ? ["List each track once."] : []).slice(0, 8),
+  })
 }
 
 let freezeIoHook: ((tmp: string, dest: string) => void) | undefined
@@ -1516,7 +1609,7 @@ export class Soundloop {
     const lookaheadMs = typeof initialParams.lookaheadMs === "number" ? initialParams.lookaheadMs : 4
     const releaseMs = typeof initialParams.releaseMs === "number" ? initialParams.releaseMs : 100
     const measure = async (gainDb: number) => {
-      const done = masterFinish(cached.channels, sr, { gainDb, ceilingDbtp, lookaheadMs, releaseMs })
+      const done = masterFinish(cached.channels, sr, { gainDb, ceilingDbtp, lookaheadMs, releaseMs, dynamics: true })
       const metrics = perception.tapMetrics(done.channels, sr)
       if (metrics.lufs.value === undefined)
         throw Error(`master: cannot measure LUFS (${metrics.lufs.reason ?? "unknown"})`)
@@ -1524,12 +1617,13 @@ export class Soundloop {
       const rendered = {
         taps: new Map<string, [Float32Array, Float32Array]>([["master", done.channels], ["premaster", cached.premaster]]),
         plan: cached.plan,
-        telemetry: {} as Record<string, { type: string; blocks: number; activeBlocks: number; activeShare: number; max: Record<string, number>; mean: Record<string, number> }>,
+        telemetry: {} as Record<string, DeviceTelemetry>,
       }
       rendered.telemetry[limiterId] = {
         type: "stock.limiter", blocks: 1, activeBlocks: done.maxGainReductionDb > 0.1 ? 1 : 0,
         activeShare: done.maxGainReductionDb > 0.1 ? 1 : 0,
         max: { gainReductionDb: done.maxGainReductionDb }, mean: { gainReductionDb: done.meanGainReductionDb },
+        ...(done.windows ? { windows: done.windows } : {}),
       }
       return {
         gain: gainDb, lufs: metrics.lufs.value,
@@ -1581,13 +1675,26 @@ export class Soundloop {
       failures.push(`true peak ${truePeakDbtp ?? "unmeasurable"} dBTP exceeds ceiling ${ceilingDbtp} dBTP`)
     const t = final.rendered.telemetry[limiterId]
     // Telemetry gainReductionDb is positive dB of reduction for every device.
+    const nodeOf = new Map<string, string>()
+    for (const c of [...chains.filter(c => c.owner === "premaster"), chain]) for (const id of c.order) nodeOf.set(id, c.owner)
+    const dynamics = dynamicsReport(Object.entries(final.rendered.telemetry).filter(([devId]) => nodeOf.has(devId))
+      .map(([devId, tel]) => ({ id: devId, node: nodeOf.get(devId), type: tel.type, windows: tel.windows })),
+      { focus: new Set(nodeOf.keys()) })
     const gainReduction = {
       maxDb: t?.max.gainReductionDb ?? null,
       meanDb: t?.mean.gainReductionDb ?? null,
       activeShare: t?.activeShare ?? null,
-      telemetry: t ?? null,
+      telemetry: t ? withoutWindows(t) : null,
+      ...(dynamics ? { dynamics } : {}),
     }
     const limiterInfo = { id: limiterId, inputGainDb: finalGain, ceilingDbtp, sourceGainDb: initialGain }
+    const preCentroid = perception.spectralCentroidHz(final.rendered.taps.get("premaster")!, sr)
+    const postCentroid = perception.spectralCentroidHz(final.rendered.taps.get("master")!, sr)
+    const ratio = preCentroid !== null && postCentroid !== null && preCentroid > 0 ? postCentroid / preCentroid : null
+    const masterDevices = [...chains.filter(c => c.owner === "premaster"), chain].flatMap(c => c.order)
+      .map(id => ({ id, type: id === limiterId ? "stock.limiter" : devices.find(d => d.id === id)?.type ?? "" }))
+    const mastering = masteringEvidence(final.rendered.taps.get("premaster")!, final.rendered.taps.get("master")!, sr,
+      limiterId, final.rendered.telemetry, masterDevices, ratio)
     if (failures.length > 0) {
       const hint = maxIterations === 1
         ? "; a single pass cannot iterate — retry with a larger maxIterations, freezing nondeterministic live-plugin tracks first"
@@ -1608,6 +1715,8 @@ export class Soundloop {
         limiter: limiterInfo,
         gainReduction,
         history,
+        mastering,
+        warnings: mastering.warnings,
       }
     }
     const finalLimiter = limiterAt(finalGain)
@@ -1618,11 +1727,8 @@ export class Soundloop {
         { kind: "chain", ...chain },
       ] as EditInput["replace"],
     })
-    const preCentroid = perception.spectralCentroidHz(cached.premaster, sr)
-    const postCentroid = perception.spectralCentroidHz(final.rendered.taps.get("master")!, sr)
-    const ratio = preCentroid !== null && postCentroid !== null && preCentroid > 0 ? postCentroid / preCentroid : null
     const shiftHz = preCentroid !== null && postCentroid !== null ? +(postCentroid - preCentroid).toFixed(3) : null
-    const tonalWarning = ratio !== null && (ratio > 1.1 || ratio < 0.9)
+    const tonalWarning = ratio !== null && mastering.evidence.some(e => e.rule === "master.tonalShift" && e.status === "warn")
       ? `tonal change: master centroid ${postCentroid}Hz vs premaster ${preCentroid}Hz (${ratio.toFixed(2)}x)`
       : null
     return {
@@ -1647,8 +1753,10 @@ export class Soundloop {
         premasterHz: preCentroid, masterHz: postCentroid, shiftHz, ratio,
         warning: tonalWarning,
       },
-      warning: tonalWarning,
+      warning: mastering.warnings[0] ?? tonalWarning,
       history,
+      mastering,
+      warnings: mastering.warnings,
     }
   }
 
@@ -1717,6 +1825,18 @@ export class Soundloop {
           ...(report.warnings.length ? { warnings: report.warnings } : {}),
         }
       }
+      case "rules": {
+        const filter = a.tool as string | undefined
+        const list = rulesFor(filter)
+        if (filter !== undefined && !list.length) {
+          const known = [...new Set(rulesFor().flatMap(r => r.tools))].sort()
+          throw recoverable("UNKNOWN_RULE_TOOL", `No rules for tool ${filter}`, { entity: { kind: "tool", id: filter },
+            expected: known, suggestions: [closest(filter, known) ? `Use tool ${closest(filter, known)}.` : "Omit tool for every rule."] })
+        }
+        return { rules: disclose(list), intents: { values: [...INTENTS], aliases: INTENT_ALIASES, expectations: INTENT_HELP },
+          comparisons: "A rule warns when measured value <comparison> threshold holds; |x| compares the magnitude. null threshold means the rule fires on missing signal.",
+          advisory: "Rules are engineering heuristics, not taste targets. A warning asks for a listen; it never rejects a render." }
+      }
       case "list": return this.sessions.list()
       case "close": this.sessions.close(id); this.purgeAnalysesForSession(id); await this.closeTransport(id); return { closed: id }
       case "transport.status": {
@@ -1776,13 +1896,13 @@ export class Soundloop {
         const desc = describe(a.type as string)
         if (!desc) {
           const valid = deviceCatalog().map((d) => d.type)
-          throw Object.assign(
-            new Error(`UNKNOWN_DEVICE: unknown device type ${String(a.type)}; valid types: ${valid.join(", ")}`),
-            { code: "UNKNOWN_DEVICE" },
-          )
+          const hint = closest(String(a.type), valid) ?? closest(`stock.${String(a.type)}`, valid)
+          throw recoverable("UNKNOWN_DEVICE", `UNKNOWN_DEVICE: unknown device type ${String(a.type)}; valid types: ${valid.join(", ")}`, {
+            entity: { kind: "device type", id: a.type }, expected: valid,
+            suggestions: [hint ? `Use ${hint}.` : "Run device with no type for the catalog."] })
         }
         const defaults = resolveParams(desc.id, {})
-        return { ...desc, params: desc.params.map(spec => {
+        return { ...desc, summary: DEVICE_SUMMARIES[desc.id], params: desc.params.map(spec => {
           const value = defaults[spec.name]
           if (typeof value === "string" || typeof value === "boolean") {
             const { min, max, ...rest } = spec
@@ -1790,6 +1910,7 @@ export class Soundloop {
               ...(typeof value === "string" ? { choices: spec.unit.split("|") } : {}) }
           }
           return { ...spec, type: spec.unit.endsWith("|division") ? "number|string" : "number", default: value,
+            ...(spec.unit.endsWith("|division") ? { description: "Number in the indicated unit, or a musical division such as 1/8, 1/8. (dotted), 1/8t (triplet) or 3/16." } : {}),
             ...(spec.name === "fadeDb" ? { description: "Static dB attenuation; automate 0 to -96 for a fade-out." } : {}),
             ...(spec.name === "hissLevel" ? { description: "Linear peak amplitude of continuous white noise added after tone filtering, even in silence. 0 = off; 0.001 ≈ -65 dBFS RMS, 0.025 ≈ -37 dBFS RMS." } : {}) }
         }) }
@@ -1860,16 +1981,24 @@ export class Soundloop {
     const base = a.base as string
     const requestId = a.requestId as string
     switch (name) {
-      case "probe": case "contribution": {
+      case "probe": case "contribution": case "audibility": {
         const score = p.read(revision)
         const plugins = this.pluginRuntime(p)
         const result = name === "probe"
           ? await probe(score.bpm, a as Probe, { plugins, instruments: this.probeInstruments(p, revision, a as Probe), tables: this.probeTables(p, revision, a as Probe) })
           : await contribution(score, { plugins, samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000), tables: tableInputs(p, revision) },
-            a.fromBar as number, a.untilBar as number, a.node as string | undefined, a.effect as string | undefined)
+            a.fromBar as number, a.untilBar as number, a.node as string | undefined, a.effect as string | undefined,
+            a.profile as string | undefined)
+        if (name === "audibility") {
+          progress.record("audibility", true)
+          return { revision, ...result.metadata }
+        }
         const { wav, gainDb } = preview(result.channels)
         const artifact = publish(p, wav, "wav")
-        if (name === "contribution") progress.record("contribution", true)
+        if (name === "contribution") {
+          progress.record("contribution", true)
+          progress.record("audibility", true)
+        }
         return new AudioPreview({ revision, ...artifact, ...result.metadata, sampleRate: 48000, gainDb,
           durationMs: result.channels[0].length / 48 }, wav)
       }
@@ -1999,15 +2128,15 @@ export class Soundloop {
       case "samples": return library(p, revision).filter(a.query ?? {})
       case "inspect": case "fingerprint": case "compare": {
         const audioId = a.audio as string
-        if (!/^[a-f0-9]{64}$/.test(audioId)) throw Error("Expected audio digest")
+        if (!/^[a-f0-9]{64}$/.test(audioId)) throw badAudio(audioId)
         if (name === "compare") {
           const otherId = a.other as string
-          if (!/^[a-f0-9]{64}$/.test(otherId)) throw Error("Expected audio digest")
+          if (!/^[a-f0-9]{64}$/.test(otherId)) throw badAudio(otherId, "other")
           if (a.mode === "reference") return this.referenceReport(p, revision, audioId, otherId, a.summaryOnly === true)
           if (a.mode !== undefined) throw Error("Unknown compare mode (expected reference)")
           const alignMs = a.alignMs as number | undefined
-          const compared = await this.analysis(p, `compare:${audioId}:${otherId}:${alignMs ?? ""}`,
-            `compare-${audioId}-${otherId}-${alignMs ?? "default"}.json`, async () => {
+          const compared = await this.analysis(p, `compare:v${INSPECT_VERSION}:${audioId}:${otherId}:${alignMs ?? ""}`,
+            `compare-v${INSPECT_VERSION}-${audioId}-${otherId}-${alignMs ?? "default"}.json`, async () => {
               const { channels, sampleRate } = await audio(p, audioId)
               const other = await audio(p, otherId)
               if (sampleRate !== other.sampleRate) throw Error("Comparison requires matching sample rates")
@@ -2043,10 +2172,12 @@ export class Soundloop {
           const { bars: _bars, ...summary } = result
           return summary
         }
-        const report = await this.analysis(p, `inspect:${audioId}:${bpm}`, `${audioId}.${bpm}.inspect.json`, async () => {
-          const { channels, sampleRate } = await audio(p, audioId)
-          return perception.inspect(channels, { sampleRate, bpmHint: bpm })
-        })
+        // v2 adds exact file metadata; the versioned key keeps older cached reports from answering.
+        const report = await this.analysis(p, `inspect:v${INSPECT_VERSION}:${audioId}:${bpm}`,
+          `${audioId}.${bpm}.inspect-v${INSPECT_VERSION}.json`, async () => {
+            const { channels, sampleRate, info } = await audio(p, audioId)
+            return { file: info, ...perception.inspect(channels, { sampleRate, bpmHint: bpm }) }
+          })
         progress.record("inspect", true, audioId)
         return report
       }
@@ -2065,7 +2196,7 @@ export class Soundloop {
         const { channels, sampleRate } = await audio(p, audioId)
         const limits = a.limits as perception.Limits
         const verdicts = perception.verify(channels, limits, { sampleRate })
-        progress.record("verify", { limits, verdicts }, audioId)
+        progress.record("verify", { limits, verdicts, truePeakVersion: perception.TRUE_PEAK_VERSION }, audioId)
         return verdicts
       }
       case "sheet": case "review": {
@@ -2073,6 +2204,7 @@ export class Soundloop {
         const { channels, sampleRate } = await audio(p, audioId)
         if (!channels[0].length || channels.length > 2) throw Error("Review requires nonempty mono or stereo audio")
         const reviewScore = p.read(revision)
+        const score = reviewScore
         const { bpm } = reviewScore
         const sectionBarsRaw = a.sectionBars as Array<number | { bar: number; role?: string }> | undefined
         const sectionBars = sectionBarsRaw ?? (reviewScore.sections?.length ? sectionBarsOf(reviewScore) : undefined)
@@ -2089,8 +2221,10 @@ export class Soundloop {
         if (name === "sheet") return new ImagePreview(sheet, png)
         const report = perception.inspect(channels, { sampleRate, bpmHint: bpm })
         const translation = listening.translation(channels, sampleRate, 0, channels[0].length)
+        const intents = parseSectionIntents(a.sectionIntents)
         const checks = await this.callInner("critique", { session: id, revision,
-          ...(sectionBarsRaw ? { sectionBars: sectionBarsRaw } : {}) }) as ReturnType<typeof critiqueScore>
+          ...(sectionBarsRaw ? { sectionBars: sectionBarsRaw } : {}),
+          ...(a.sectionIntents !== undefined ? { sectionIntents: a.sectionIntents } : {}) }) as ReturnType<typeof critiqueScore>
         checks.push(...critiqueSectionRoles(channels, sampleRate, grid.sections,
           { noLiftBars: new Set((reviewScore.sections ?? []).filter(s => s.expectLift === false).map(s => s.startBar)) }))
         const warnings = checks.filter(c => c.status !== "pass").map(c => `${c.id}: ${c.evidence}`)
@@ -2099,17 +2233,26 @@ export class Soundloop {
         for (const profile of translation.profiles)
           if (profile.warning) warnings.push(`${profile.name}: ${profile.warning}`)
         const sectionNums = (sectionBars ?? []).map(b => typeof b === "number" ? b : b.bar)
-        const impacts = sectionNums.slice(1).filter(bar =>
-          listening.barRange(reviewScore, sampleRate, bar, bar + 1).untilFrame <= channels[0].length
-        ).map(bar => {
+        const transitionBars = [...new Set([...sectionNums.slice(1), ...intents.keys()])].sort((x, y) => x - y)
+        const skippedIntents: number[] = []
+        const impacts = transitionBars.filter(bar => {
+          const fits = listening.barRange(reviewScore, sampleRate, bar, bar + 1).untilFrame <= channels[0].length
+          if (!fits && intents.has(bar)) skippedIntents.push(bar)
+          return fits
+        }).map(bar => {
           const baselineBars = Math.min(3, bar - 1)
           const role = roleByBar.get(bar)
+          const intent = intents.get(bar)
           const quietRole = role === "breakdown" || role === "outro" || role === "intro" || role === "bridge" || role === "interlude"
-          const r = listening.impact(channels, sampleRate, reviewScore, bar, "original", 0, baselineBars, quietRole)
+          const r = listening.impact(channels, sampleRate, reviewScore, bar, "original", 0, baselineBars, intent, quietRole)
           for (const warning of r.warnings) warnings.push(`Bar ${bar}${role ? ` (${role})` : ""}: ${warning}`)
           return { bar, ...(role ? { role } : {}), baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,
-            bassLiftDb: r.baseline.low.barLiftDb, warnings: r.warnings }
+            bassLiftDb: r.baseline.low.barLiftDb, maxBandChangeDb: r.maxBandChangeDb,
+            ...(intent ? { intent, expectation: r.expectation, suppressed: r.suppressed?.map(x => x.rule) } : {}),
+            warnings: r.warnings, rules: r.rules.filter(e => e.status !== "pass") }
         })
+        if (skippedIntents.length)
+          warnings.push(`sectionIntents bars ${skippedIntents.join(", ")} lie past the end of the WAV and were not measured`)
         let ranked = findings(report, signal, translation, grid.sections, checks)
         const reference = a.reference === undefined ? undefined : await this.referenceReport(p, revision, audioId, a.reference as string, true)
         const vocalStem = a.vocal === undefined ? undefined : await this.callInner("vocal", { session: id, audio: a.vocal, ...(a.bed === undefined ? {} : { bed: a.bed }) }) as ReturnType<typeof analyzeVocal>
@@ -2122,10 +2265,12 @@ export class Soundloop {
           hearing: hearing(channels, sampleRate),
           tempo: report.tempo, key: report.chroma.key, onsetCount: report.timing.onsetCount,
           boundaries: sectionBars ? "provided" : "estimated", sections: grid.sections,
-          impacts, translation, checks, integrity: signal, warnings,
+          ...(intents.size ? { sectionIntents: Object.fromEntries(intents) } : {}),
+          impacts, translation, checks, layers: listening.layers(reviewScore, undefined, undefined, undefined, this.assetInfo(p, revision)), integrity: signal, warnings,
           ...(reference ? { reference } : {}), ...(vocalStem ? { vocal: vocalStem } : {}),
+          rules: disclose(rulesFor("review")),
         }
-        const assessment = a.source === undefined ? undefined : await script(a.source as string, structuredClone(p.read(revision)), structuredClone(review))
+        const assessment = a.source === undefined ? undefined : await script(a.source as string, structuredClone(score), structuredClone(review))
         progress.record("review", { sheet: vector.id, png: image.id, warnings, railWindows: signal.railWindows,
           findingIds: ranked.map(f => f.id), rubricRun: a.source !== undefined }, audioId)
         return new ImagePreview({ ...review, assessment, next: progress.status(audioId).next,
@@ -2133,7 +2278,7 @@ export class Soundloop {
       }
     }
     if (name === "arrangement") {
-      const result = listening.arrangement(p.read(revision), a.fromBar as number, a.untilBar as number, a.againstBar as number)
+      const result = listening.arrangement(p.read(revision), a.fromBar as number, a.untilBar as number, a.againstBar as number, a.intent as string | undefined)
       progress.record("arrangement", true)
       return { revision, ...result }
     }
@@ -2141,7 +2286,7 @@ export class Soundloop {
       const score = p.read(revision)
       const ids = [a.a as string, a.b as string]
       if (ids[0] === ids[1] || !ids.every(id => score.tracks.some(t => t.id === id)))
-        throw Error("phase requires two distinct track IDs")
+        throw trackError("phase requires two distinct track IDs", score, ids)
       const bar = a.bar as number
       const sr = 48000
       const at = listening.barRange(score, sr, bar, bar + 1).fromFrame
@@ -2155,18 +2300,19 @@ export class Soundloop {
     if (name === "masking") {
       const score = p.read(revision)
       const all = score.tracks.map(t => t.id)
-      const ids = (a.tracks ?? all) as string[]
-      if (ids.length < 2 || ids.length > 16 || new Set(ids).size !== ids.length || !ids.every(i => all.includes(i)))
-        throw Error("masking requires 2–16 distinct track IDs")
       const range = listening.barRange(score, 48000, a.fromBar as number, a.untilBar as number)
       if (range.untilFrame - range.fromFrame > 16 * 48000) throw Error("Select at most 16 seconds for masking")
+      const chosen = a.tracks === undefined ? defaultMaskingTracks(score, range.fromFrame, range.untilFrame, 48000) : undefined
+      const ids = (chosen?.ids ?? a.tracks) as string[]
+      if (ids.length < 2 || ids.length > MASKING_MAX_TRACKS || new Set(ids).size !== ids.length || !ids.every(i => all.includes(i)))
+        throw trackError(`masking requires 2–${MASKING_MAX_TRACKS} distinct track IDs`, score, ids)
       const result = await bounceDetailed(score, { ...range, tap: ids[0], plugins: this.pluginRuntime(p),
         samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000), tables: tableInputs(p, revision) }, ids)
       const pairs = listening.masking(result.taps, ids, result.plan.sampleRate)
       progress.record("masking", true)
-      return { revision, ...range, ...pairs }
+      return { revision, ...range, ...(chosen && chosen.source !== "all" ? { selection: { source: chosen.source, tracks: ids, considered: chosen.considered } } : {}), ...pairs }
     }
-    if (name === "impact" || name === "transients" || name === "translation" || name === "audition") {
+    if (name === "impact" || name === "transients" || name === "translation" || name === "audition" || name === "vocalSpace") {
       const score = p.read(revision)
       const audioId = a.audio as string
       const { channels, sampleRate } = await audio(p, audioId)
@@ -2177,7 +2323,8 @@ export class Soundloop {
       if (name === "impact") {
         const role = a.role as string | undefined
         const quiet = a.quietSection === true || role === "breakdown" || role === "outro" || role === "intro"
-        const result = listening.impact(channels, sampleRate, score, a.bar as number, profile, origin, a.baselineBars as number | undefined, quiet)
+        const result = listening.impact(channels, sampleRate, score, a.bar as number, profile, origin, a.baselineBars as number | undefined,
+          a.intent as string | undefined, quiet)
         progress.record("impact", true, audioId)
         return { ...meta, ...(role ? { role } : {}), ...result }
       }
@@ -2192,6 +2339,23 @@ export class Soundloop {
       const { fromFrame, untilFrame } = name === "translation" && from === undefined && until === undefined
         ? { fromFrame: 0, untilFrame: channels[0].length }
         : listening.barRange(score, sampleRate, from, until, origin)
+      if (name === "vocalSpace") {
+        const select = (ch: Float32Array[]) => {
+          const { signal, offset } = listening.listenWindow(ch, sampleRate, fromFrame, untilFrame, "original")
+          return signal.map(c => c.subarray(offset))
+        }
+        const bed = select(channels)
+        let vocal: Float32Array[] | undefined
+        if (a.vocalAudio !== undefined) {
+          if (a.vocalAudio === audioId) throw Error("Use a separate isolated vocal WAV")
+          const stem = await audio(p, a.vocalAudio as string)
+          if (stem.sampleRate !== sampleRate) throw Error("Vocal and instrumental WAV sample rates must match")
+          vocal = select(stem.channels)
+        }
+        const result = vocalSpace(bed, sampleRate, a.lowHz as number | undefined, a.highHz as number | undefined, vocal)
+        progress.record("vocalSpace", true, audioId)
+        return { ...meta, vocalAudio: a.vocalAudio, fromFrame, untilFrame, ...result }
+      }
       if (name === "translation") {
         const result = listening.translation(channels, sampleRate, fromFrame, untilFrame)
         progress.record("translation", true, audioId)
@@ -2234,7 +2398,7 @@ export class Soundloop {
         const devices: Record<string, unknown> = {}
         for (const gd of node.inserts) {
           const t = rendered.telemetry[gd.id]
-          if (t !== undefined) devices[gd.id] = t
+          if (t !== undefined) devices[gd.id] = withoutWindows(t)
         }
         return {
           id, kind: node.kind,
@@ -2257,9 +2421,14 @@ export class Soundloop {
         }).sort((a, b) => b.rmsDbfs - a.rmsDbfs).slice(0, 3),
       }))
       progress.record("mix", true)
+      const nodeOf = new Map(graph.nodes.flatMap(n => n.inserts.map(gd => [gd.id, n.id] as const)))
+      const masterDevices = new Set(graph.nodes.filter(n => n.id === "master" || n.id === "premaster").flatMap(n => n.inserts.map(gd => gd.id)))
+      const dynamics = dynamicsReport(Object.entries(rendered.telemetry)
+        .map(([devId, t]) => ({ id: devId, node: nodeOf.get(devId), type: t.type, windows: t.windows })), { focus: masterDevices })
       return {
         revision, sampleRate: sr, frames: rendered.plan.frames,
-        nodes, bandLeaders, devices: rendered.telemetry,
+        nodes, bandLeaders, devices: Object.fromEntries(Object.entries(rendered.telemetry).map(([k, t]) => [k, withoutWindows(t)])),
+        ...(dynamics ? { dynamics } : {}),
         bandMethod: "Estimated post-fader band RMS from 4096-sample Hann power shares. Taps are not additive. Check overlap with masking and master impact with contribution.",
         ...(report.warnings.length ? { warnings: report.warnings } : {}),
       }
@@ -2323,13 +2492,16 @@ export class Soundloop {
         defaultsCache.set(pluginId, defs)
         return defs
       }
-      const checks = critiqueScore(score, lookup, { pluginDefaults, sectionBars: a.sectionBars as Array<number | { bar: number; role?: string }> | undefined })
+      const intents = parseSectionIntents(a.sectionIntents)
+      const checks = critiqueScore(score, lookup, { pluginDefaults, sectionBars: a.sectionBars as Array<number | { bar: number; role?: string }> | undefined,
+        ...(intents.size ? { sectionIntents: intents } : {}) })
       progress.record("critique", true)
       if (name === "critique") return checks
       const compare = [a.fromBar, a.untilBar, a.againstBar].some(x => x !== undefined)
       if (compare && (a.fromBar === undefined || a.untilBar === undefined || a.againstBar === undefined))
         throw Error("Section comparison requires fromBar, untilBar and againstBar together")
-      const arrangement = compare ? listening.arrangement(score, a.fromBar as number, a.untilBar as number, a.againstBar as number) : null
+      const arrangement = compare ? listening.arrangement(score, a.fromBar as number, a.untilBar as number, a.againstBar as number,
+        intents.get(a.fromBar as number)) : null
       const layers = listening.layers(score, a.fromBar as number | undefined, a.untilBar as number | undefined, undefined, this.assetInfo(p, revision))
       const review = { checks, arrangement, layers }
       const assessment = a.source === undefined ? undefined : await script(a.source as string, structuredClone(score), structuredClone(review))

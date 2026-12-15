@@ -26,11 +26,25 @@ on Windows). CLAP processing also requires the native `clap-host` executable
 (`clap-host.exe` on Windows) in `$SOUNDLOOP_HOME/plugins-build/`
 (default `.soundloop/plugins-build/`). `soundloop help` and `soundloop help <command>` list usage.
 
-`new score.js` and `new -` accept a PsychoScript program. JSON commands
-also accept `@request.json`, `--file request.json`, `-` or `--stdin`.
-Use those for large edits instead of putting the JSON on the command line.
-The request limit is 8 MiB; PsychoScript source and result are each limited
-to 2 MiB. Files are local CLI inputs only; MCP receives JSON, never paths.
+Shared CLI/MCP tools accept CLI requests as inline JSON,
+`@request.json`, `--file request.json`, `-` or `--stdin`. Use the file and
+stdin forms for large edits instead of putting JSON on the command line.
+`new` and `dsl` also take raw PsychoScript inline, as a file path, `@file`,
+`--file file` or stdin; JSON `{"source": ...}` works too. A few commands
+take one bare word: `device stock.eq`, `patch ks_pluck`, `patches pad`,
+`packages <query>`, `plugins.describe <id>`, `preset.list <query>`, and
+tools whose only required input is a session (`status ID`, `read ID`,
+`graph ID`, `critique ID`). The request limit is 8 MiB; PsychoScript source
+and result are each limited to 2 MiB. Files and bare words are local CLI
+conveniences only; MCP receives JSON objects, never paths.
+
+```sh
+bun run soundloop new --file studio/drop.js
+cat voice.js | bun run soundloop dsl --stdin
+bun run soundloop dsl voice.js
+bun run soundloop device stock.eq
+bun run soundloop edit @edit.json
+```
 
 On Windows PowerShell 5.1, inline JSON quoting mangles double quotes; prefer
 a file or stdin instead of command-line JSON (this applies to the single-quoted
@@ -170,6 +184,42 @@ the power of the difference signal separately. A negative change is possible
 through cancellation or downstream processing. A null dB ratio means the
 numerator or denominator had no energy.
 
+## Per-note expression, audibility and vocal space
+
+`soundloop guide performance` explains per-note `bendCents` and `expression`.
+Use the [gesture and fixed-array examples](studio/dsp/README.md#independent-note-gestures-and-dsp-arrays)
+with `probe` or your own score. `guide drums` explains how MIDI pitch,
+velocity, noise and stacked hits affect `stock.drum`. `help phase`, `help
+transients`, `help probe` and `help vocalSpace` include JSON examples in
+`inputSchema.examples`, also available through MCP `tools/list`.
+
+```sh
+soundloop audibility '{"session":"ID","node":"hall","fromBar":3,"untilBar":5}'
+soundloop audibility '{"session":"ID","effect":"echo","fromBar":3,"untilBar":5,"profile":"phone"}'
+soundloop vocalSpace '{"session":"ID","audio":"INSTRUMENTAL_ID","fromBar":3,"untilBar":11}'
+soundloop vocalSpace '{"session":"ID","audio":"INSTRUMENTAL_ID","vocalAudio":"VOCAL_ID","fromBar":3,"untilBar":11,"lowHz":300,"highHz":5000}'
+```
+
+**Audibility** renders the full and bypassed master over up to 8 seconds.
+`node` removes outgoing audio from a track, bus or return; `effect` bypasses
+one insert. Choose exactly one. `audibility` returns numbers only;
+`contribution` includes the same estimates and a playable A/B. `profile`
+applies to the estimate, not the A/B WAV. The residual includes downstream
+processing. A tiny change can come from a quiet source, a gap in its part
+or routing. Compare `relativeToRestDb`, `atRiskShare` and `exposedWindowShare`
+before changing gain. The masking model compares channels independently;
+test mono if separation relies on panning. Results are hypotheses, not proof.
+
+**Vocal space** reads a mono/stereo instrumental WAV, up to 32 seconds per
+selection. The default 250–4000 Hz region is adjustable. Compare `centerDbfs`
+and `centerShareOfBand` across 250 ms windows, relative to the selection.
+The center is the mid signal, so even a hard-panned sound contributes.
+Use `audioStartBar` when frame zero of the file is an excerpt. Optionally
+provide a different, time-aligned isolated vocal WAV at the same sample rate
+and intended mix level. `vocalAgainstBed` estimates full-band masking of its
+center channel. Without a vocal this field is null; no intelligibility or
+genre score is assigned.
+
 ## Perceptual analysis
 
 `probe`, `timbre.tracks[]` and `review` include `hearing`. For a short
@@ -274,7 +324,10 @@ soundloop fingerprint '{"session":"ID","audio":"WAV","sectionBars":[1,5,13,17,29
 soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"profile":"phone"}' --play
 ```
 
-`phase` and `masking` render aligned track taps. The other audio checks read
+`phase` and `masking` render aligned track taps. `masking` compares 2–16
+tracks per call; with more than 16 tracks and no `tracks` argument it uses the
+tracks sounding in the range when that is 2–16 (reported in `selection`),
+otherwise it fails with `TOO_MANY_TRACKS` and guidance. The other audio checks read
 an existing WAV. For `critique`, `preflight` and `fingerprint`, supply
 `sectionBars` starting with 1 for the intended form rather than estimated
 boundaries. Entries may be plain bar numbers or `{bar, role}` objects
@@ -295,7 +348,87 @@ soundloop verify-file master.wav '{"maxTruePeakDbtp":-1,"maxEndPeakDbfs":-70}'
 soundloop compare-files take-a.wav take-b.wav
 ```
 
+`inspect-file` and `inspect` report header facts in `file`: `encoding`
+(`pcm` or `float`), `format` (`pcm16`, `pcm24`, `float32`, ...), `bitDepth`,
+`channels`, `sampleRate`, `blockAlign`, exact `frames`, `dataBytes`,
+unrounded `durationMs` and whether the header is `extensible`. Files with
+duplicate `fmt `/`data` chunks, a mismatched block alignment or a partial
+final frame are rejected. Cached `inspect` and `compare` reports are
+versioned (v3 follows the true-peak meter version), so older cache entries,
+including those without `file` or measured with the 12-tap true-peak meter,
+are recomputed.
+
 [How to interpret these checks](skills/soundloop/references/score-first.md).
+
+## Rules, section intent and error recovery
+
+Every advisory warning from `impact`, `review`, `translation`, `masking`
+and `master` cites a shared rule: `metric`, `comparison`, `threshold`,
+`unit`, `reason` and a next `check`. `soundloop rules` lists them all;
+`rules master` or `rules '{"tool":"master"}'` filters by tool. Results carry the evaluated
+evidence (`impact.rules`, `translation.profiles[].evidence`,
+`masking.pairs[].evidence`, `master.mastering.evidence`) with the measured
+value and `status` `pass`, `warn` or `unknown` (null means unmeasurable, never
+success). Rules are engineering heuristics, not taste or genre targets.
+
+**Section intent.** Name what a boundary should do, and `impact` judges it
+against that purpose instead of assuming every section must get louder:
+
+| intent | expectation (vs active baseline) | warns when |
+|---|---|---|
+| (none) | legacy checks | gap, no lift, no attack lift, no bass attack lift |
+| `lift` | bar and attack louder | `barLiftDb <= 0` or `attackLiftDb <= 0` |
+| `contrast` | any band changes | largest band change `< 1.5 dB` in magnitude |
+| `reduction` / `breakdown` | quieter section | `barLiftDb > -1 dB` (silence passes) |
+| `sustain` | continuity | `|barLiftDb| >= 3 dB` |
+| `release` | energy eases or holds | `barLiftDb > 1.5 dB` |
+
+```sh
+soundloop impact '{"session":"ID","audio":"WAV","bar":21,"baselineBars":3,"intent":"breakdown"}'
+soundloop review '{"session":"ID","audio":"WAV","sectionBars":[1,9,21,29],"sectionIntents":{"21":"breakdown","29":"lift"}}'
+soundloop preflight '{"session":"ID","sectionBars":[1,9,21,29],"sectionIntents":{"21":"sustain"}}'
+```
+
+Rules that do not apply to the intent are listed in `suppressed`. In
+`preflight` and `critique`, a `sustain` bar without an onset cue counts as
+intended continuation, and `arrangement` accepts repeated parts for a
+sustained section. `review` measures every intent bar, even outside
+`sectionBars`, and warns when an intent bar lies past the WAV.
+
+**Mastering evidence.** `master.mastering` compares premaster and master from
+the final measurement render. `alignment` cross-correlates the mono sums
+within ±12 ms around the loudest premaster peak; the renderer
+latency-compensates both taps, so `lagFrames` should be 0, and any measured
+lag is used for the window comparison. `crest` reports whole-file peak-to-RMS
+before and after. `transients` measures the 8 most transient active 100 ms
+premaster windows and the same aligned windows in the master. Warnings
+cover limiter peak reduction above 6 dB, limiting in at least half the blocks
+with mean reduction of 2 dB or more, master-chain compression active half the
+time at 3 dB mean, crest loss of 3 dB or more, median transient loss of 2 dB
+or more and a centroid shift of 10% or more. They never block the commit.
+
+**Recoverable errors.** CLI failures print one JSON object on stderr; MCP
+returns the same object as `structuredContent.error` and as a second text
+item after the plain message:
+
+```json
+{"code":"OVERLAPPING_NOTES","message":"Overlapping pitch 60 on track \"lead\" at tick 480: ... (+3 more same-pitch overlaps; see overlaps)",
+ "overlaps":[{"track":"lead","pitch":60,"tick":480,"bar":1,"beat":1,"earlier":{"pattern":"p","note":"a","clip":0},"later":{"pattern":"p","note":"b","clip":1},"fix":"Shorten ..."}],
+ "total":4,"truncated":false,"suggestions":["Apply each fix in one edit; ..."]}
+```
+
+Common fields: `entity` or `entities` (the offending argument, note, clip,
+track, field or patch), `expected`, `actual`, `suggestions`, and `total` /
+`truncated` for bounded lists (at most 25 overlaps, 20 other entities).
+Codes include `MISSING_ARGUMENT`, `UNKNOWN_ARGUMENT`, `INVALID_ARGUMENT`,
+`BAD_JSON`, `UNKNOWN_COMMAND`, `UNKNOWN_FIELD`, `NOTE_RANGE`,
+`MISSING_PATTERN`, `OVERLAPPING_NOTES`, `INVALID_MIX`, `BAD_TRACKS`,
+`BAD_BAR_RANGE`, `BAD_PROFILE`, `BAD_AUDIO_ID`, `BAD_INTENT`,
+`UNKNOWN_DEVICE` and `UNKNOWN_PATCH`. Store errors keep their codes
+(`STALE_REVISION` adds `expected.base`; `CONFLICT`, `NO_ENTITY` and others
+add a correction). Messages keep their earlier wording. Edits are
+all-or-nothing: a rejected edit never moves the head. Host paths are
+replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 
 ## Capabilities and limits
 
@@ -501,7 +634,9 @@ Edit `studio/house.js`
 to change the kick and bass patterns. The host validates the score, expands
 clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
 The first slice uses constant integer BPM, 4/4, 960 ticks per quarter and
-one channel per track (up to 16). Same-pitch overlaps on a track are rejected.
+one channel per track. MIDI export is limited to 16 tracks (`MIDI_TRACK_LIMIT`
+names the count; channels never wrap); scores themselves hold up to 128 tracks.
+Same-pitch overlaps on a track are rejected.
 
 ## Export to a DAW (.dawproject) and compiled DSP kernels
 
@@ -585,3 +720,55 @@ This is a small mono synth, not a plugin host or a perceptual listening model.
 ## Native monitor (P3-A)
 
 `studio/audio/monitor-daemon.c` (vendored miniaudio 0.11.26, MIT-0/public domain) is a playback daemon: newline-JSON on stdin/stdout (`init load play pause seek loop swap gain mute status quit`; test aids `pump`, `stall`). Devices: `default` (WASAPI/CoreAudio/PipeWire-Pulse-ALSA), `null` (headless, real-time clocked; `--null` forces it), `offline` (deterministic, driven by `pump`). `studio/audio/build.ts` compiles it with the toolchain from `plugins/build.ts` (cl.exe/gcc/clang), cached by digest; `SOUNDLOOP_NATIVE_MONITOR=0` disables it. `NativeTransport` (studio/transport.ts) drives it: play/pause/seek/setLoop/hotSwapRevision (bar-quantized, click-free)/solo/mute/status; host tools `transport.status|play|seek|loop|swap`. `monitor` and `--play` use it and fall back to aplay/paplay/ffplay. Offline `bounce` never touches it.
+
+## True peak, 128 tracks and per-window dynamics
+
+**True peak.** Every dBTP number (`inspect`, `inspect-file`, `verify`,
+`compare`, `tapMetrics`, streaming `mix` taps, the stock limiter's detector and
+the final `bounce` ceiling trim) now comes from one 4x polyphase meter
+(`TRUE_PEAK_PHASES`, `TruePeakMeter` in `studio/perception.ts`): 128-tap
+Kaiser(β=8) windowed sinc, 32 taps per phase, silence-padded at the end. The
+earlier 12-tap meter rolled off near Nyquist and read dense masters about 1.4 dB
+low (`Falling-Lights.wav` −1.03 dBTP). Calibration, all 48 kHz:
+
+| File | Sample peak | New meter | FFmpeg `ebur128=peak=true` | 16x 64-tap reference |
+| --- | --- | --- | --- | --- |
+| Falling-Lights | −1.03 dBFS | +0.46 dBTP | +0.4 | +0.98 |
+| Glasshouse-Sermon | −1.03 dBFS | −0.81 dBTP | −0.8 | −0.78 |
+
+The meter agrees with FFmpeg within 0.1 dB on both files. The
+high-resolution reference is higher on Falling-Lights because that render has
+energy right at Nyquist, which any 4x BS.1770 meter, including FFmpeg's,
+band-limits. On band-limited material the meter stays within 0.05 dB above and
+0.25 dB below the reference in the tested cases. Results are chunk-size invariant and bit-identical
+between whole-buffer and streaming use (`studio/truepeak.property.test.ts`).
+At 48 kHz, limiter lookahead of 1 ms or more observes the whole 32-sample support.
+`status` requires a new `verify` when a true-peak check used the old meter. Re-run
+`master` or `bounce` on renders made before this change: the limiter now sees
+the higher peaks and may reduce gain more. Opt-in calibration against FFmpeg:
+`SOUNDLOOP_FFMPEG=/path/to/ffmpeg bun test studio/truepeak.property.test.ts`.
+
+**Track capacity.** A score holds 1–128 tracks (`MAX_TRACKS` in
+`studio/score.ts`, the `tracks` schema `maxItems`, validation message
+`track count must be an integer in 1..128`). Render state, delay lines and the
+streaming meters scale with node count inside the existing render memory budget
+(`planRenderMemory` still rejects over-budget requests; the cap was raised from the upstream 64 to 128 in this branch). Limits that stay lower
+are explicit: `masking` 2–16 tracks (pairwise), `midi` 16 tracks, `layers`
+`tracks` filter 128. Neither tool truncates silently.
+
+**Per-window dynamics.** `mix` returns `dynamics` and `master` returns
+`gainReduction.dynamics` when a compressor or limiter reduced gain by 0.1 dB or
+more. The selection is cut into at most 64 windows of at least 100 ms. Rows are
+`[startMs, grDb, atMs, triggerMs]` (`fields`): the strongest reduction in the
+window, the output moment that carried it and the input moment that demanded it,
+both aligned to the score timeline and relative to the selection start, so a
+4 ms limiter lookahead does not displace the reduction from its peak. Limiter
+triggers are the true-peak centre that last pulled the gain down; compressor
+triggers are the loudest detector sample in the same 256-frame block. `key` names
+a sidechain source. `devices` lists the 12 strongest devices (≤24 rows each,
+`truncated` when cut); `clusters` merges adjacent active windows on `premaster`
+and `master` into peak clusters, strongest first. The final window can be
+shorter than 100 ms. Per-device `max`, `mean` and `activeShare` are still
+block statistics, not averages of window peaks. Windows are stored with
+cached stems, so cache hits, streaming `mix` and full renders report identical
+values; a few hundred bytes per device are counted in `dynamicsBytes`.

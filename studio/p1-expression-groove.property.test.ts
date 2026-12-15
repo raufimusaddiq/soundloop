@@ -55,7 +55,7 @@ describe("expressive notes and sustain-aware validation", () => {
     })
     const [t] = expandScore(validateScore(score([rich])))
     expect(t!.notes[0]).toMatchObject({ articulation: "pizz", legato: true, detuneCents: -37.5, pan: -0.4 })
-    expect(t!.notes[0]!.expression!.bend![1]).toEqual({ offsetTick: 480, semitones: 2 })
+    expect((t!.notes[0]!.expression as { bend: unknown[] }).bend[1]).toEqual({ offsetTick: 480, semitones: 2 })
     // Backward compatible: a plain note expands to exactly the four legacy fields.
     const [plain] = expandScore(validateScore(score([note()])))
     expect(plain!.notes[0]).toEqual({ at: 0, duration: 480, pitch: 60, velocity: 100 })

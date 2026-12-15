@@ -1,6 +1,9 @@
-import { TRACK_CONTROLS, type AudioClip, type MeterPoint, type Note, type Pattern, type Score, type ScoreSection, type TempoPoint, type Track, type TrackControl } from "./types.ts"
+import { isNoteRamp, TRACK_CONTROLS, type AudioClip, type MeterPoint, type Note, type NoteRamp, type Pattern, type Score, type ScoreSection, type TempoPoint, type Track, type TrackControl } from "./types.ts"
+import { closest, MAX_LISTED, recoverable } from "./errors.ts"
 
 export const PPQ = 960
+/** Audio track capacity per score. Downstream per-track work (render state, streaming meters, masking pairs) is budgeted against this. */
+export const MAX_TRACKS = 128
 
 export type SectionRole = "intro" | "breakdown" | "outro" | "drop" | "bridge" | "chorus" | "verse" | "build"
 export type SectionBar = number | { bar: number; role?: string }
@@ -41,8 +44,9 @@ const KEYS = {
   meterPoint: ["atTick", "numerator", "denominator"],
   section: ["id", "name", "role", "startBar", "energyTarget", "expectLift"],
   pattern: ["id", "length", "notes", "allowOverlap"],
-  note: ["id", "at", "duration", "pitch", "velocity", "articulation", "legato", "detuneCents", "pan", "expression"],
+  note: ["id", "at", "duration", "pitch", "velocity", "articulation", "legato", "detuneCents", "pan", "bendCents", "expression"],
   "note.expression": ["bend", "pressure", "brightness"],
+  "note.ramp": ["from", "to", "at", "ticks"],
   track: ["id", "name", "clips", "audioClips", "output", "gainDb", "pan", "mute", "solo", "allowOverlap", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
   audioClip: ["id", "asset", "anchor", "sourceStartFrame", "sourceEndFrame", "gainDb", "fadeInFrames", "fadeOutFrames", "fadeCurve", "reverse", "warp", "lane", "muted"],
@@ -96,8 +100,13 @@ const label = (kind: string, row: Record<string, unknown>): string =>
 function checkKeys(value: unknown, allowed: readonly string[], where: string): void {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return
   for (const key of Object.keys(value))
-    if (!allowed.includes(key))
-      throw Error(`unknown field ${JSON.stringify(key)} in ${where}; allowed: ${allowed.join(", ")}`)
+    if (!allowed.includes(key)) {
+      const hint = closest(key, allowed)
+      throw recoverable("UNKNOWN_FIELD", `unknown field ${JSON.stringify(key)} in ${where}; allowed: ${allowed.join(", ")}`, {
+        entity: { kind: "field", id: key, in: where }, expected: [...allowed],
+        suggestions: [hint ? `Rename ${JSON.stringify(key)} to ${JSON.stringify(hint)}.` : `Remove ${JSON.stringify(key)}; run schema for the full score shape.`],
+      })
+    }
 }
 
 export function checkKnownKeys(score: unknown): void {
@@ -111,7 +120,7 @@ export function checkKnownKeys(score: unknown): void {
     checkKeys(p, KEYS.pattern, where)
     for (const n of objects(p.notes)) {
       checkKeys(n, KEYS.note, `${where} ${label("note", n)}`)
-      checkKeys(n.expression, KEYS["note.expression"], `expression of ${where} ${label("note", n)}`)
+      checkKeys(n.expression, isNoteRamp(n.expression) ? KEYS["note.ramp"] : KEYS["note.expression"], `expression of ${where} ${label("note", n)}`)
     }
   }
   for (const t of objects(s.tracks)) {
@@ -357,7 +366,7 @@ function checkExpressive(n: Note, at: string): void {
   if (n.legato !== undefined && typeof n.legato !== "boolean") throw Error(`${at}: legato must be a boolean`)
   if (n.detuneCents !== undefined) inRange(n.detuneCents, -1200, 1200, `${at}: detuneCents`)
   if (n.pan !== undefined) inRange(n.pan, -1, 1, `${at}: pan`)
-  if (n.expression === undefined) return
+  if (n.expression === undefined || isNoteRamp(n.expression)) return
   asRecord(n.expression, `${at}: expression`)
   for (const [key, lo, hi, field] of [["bend", -48, 48, "semitones"], ["pressure", 0, 1, "value"], ["brightness", 0, 1, "value"]] as const) {
     const pts = n.expression[key] as Record<string, number>[] | undefined
@@ -445,7 +454,7 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
   validateTempoMeterSections(s)
   const patterns = indexed(s.patterns, "pattern")
   const tracks = indexed(s.tracks, "track")
-  integer(tracks.size, 1, 128, "track count")
+  integer(tracks.size, 1, MAX_TRACKS, "track count")
   for (const key of ["devices","chains","sends","returns","buses","automation","assets","packages"]) {
     if (s[key] === undefined) continue
     const rows = indexed(s[key], key)
@@ -489,33 +498,61 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
       const at = `${where} ${label("note", n as unknown as Record<string, unknown>)}`
       if (typeof n.at !== "number" || !Number.isInteger(n.at) || n.at < 0)
         throw Error(`${at}: note start must be an integer >= 0`)
+      const entity = { kind: "note", id: n.id, pattern: pattern.id, at: n.at, duration: n.duration }
       if (n.at >= pattern.length)
-        throw Error(`${at}: starts at ${n.at}, past pattern length ${pattern.length}`)
+        throw recoverable("NOTE_RANGE", `${at}: starts at ${n.at}, past pattern length ${pattern.length}`, {
+          entity, expected: { at: `0..${pattern.length - 1}` },
+          suggestions: [`Move the note inside the pattern, or set pattern ${JSON.stringify(pattern.id)} length to at least ${n.at + 1}.`] })
       if (typeof n.duration !== "number" || !Number.isInteger(n.duration) || n.duration < 1)
-        throw Error(`${at}: duration must be an integer >= 1`)
+        throw recoverable("NOTE_RANGE", `${at}: duration must be an integer >= 1`, {
+          entity, expected: { duration: `1..${pattern.length - n.at}` } })
       if (n.at + n.duration > pattern.length)
-        throw Error(`${at}: ends at ${n.at + n.duration}, past pattern length ${pattern.length}`)
+        throw recoverable("NOTE_RANGE", `${at}: ends at ${n.at + n.duration}, past pattern length ${pattern.length}`, {
+          entity, expected: { duration: `1..${pattern.length - n.at}` },
+          suggestions: [`Set duration to ${pattern.length - n.at} or less, or lengthen pattern ${JSON.stringify(pattern.id)} to ${n.at + n.duration}.`] })
       integer(n.pitch, 0, 127, `${at}: pitch`)
       integer(n.velocity, 1, 127, `${at}: velocity`)
       checkExpressive(n, at)
+      for (const key of ["bendCents", "expression"] as const) {
+        const ramp = n[key] as NoteRamp | undefined
+        if (ramp === undefined || (key === "expression" && !isNoteRamp(ramp))) continue
+        const field = `${at}: ${key}`
+        asRecord(ramp, field)
+        checkKeys(ramp, KEYS["note.ramp"], field)
+        integer(ramp.at === undefined ? 0 : ramp.at, 0, MAX_TICK, `${field}.at`)
+        integer(ramp.ticks, 1, MAX_TICK - (ramp.at ?? 0), `${field}.ticks`)
+        const [lo, hi] = key === "bendCents" ? [-4800, 4800] : [0, 1]
+        for (const v of [ramp.from, ramp.to]) if (!Number.isFinite(v) || v < lo || v > hi)
+          throw recoverable("NOTE_RANGE", `${field} endpoints must be within ${lo}..${hi}`, {
+            entity, expected: { from: [lo, hi], to: [lo, hi] }, actual: v })
+      }
     }
     if (p.allowOverlap !== undefined && typeof p.allowOverlap !== "boolean")
       throw Error(`${where}: allowOverlap must be a boolean`)
   }
   let count = 0
+  const overlaps: Overlaps = { count: 0, listed: [], tracks: new Set() }
   for (const row of tracks.values()) {
     const track = row as unknown as Track
     checkAudioClips(track)
     if (typeof track.name !== "string" || !track.name.trim() || track.name.length > 256)
       throw Error(`Invalid name for ${track.id}`)
     if (!Array.isArray(track.clips)) throw Error(`Expected clips for ${track.id}`)
-    const expanded: { at: number; end: number; pitch: number; pattern: string; note: string; overlap: boolean }[] = []
+    const expanded: Expanded[] = []
     const layered = trackAllowsOverlap(track, s.automation as Score["automation"])
     for (let i = 0; i < track.clips.length; i++) {
       const clip = track.clips[i]!
       const where = `track ${JSON.stringify(track.id)} clip ${i}`
       const row = typeof clip.pattern === "string" ? patterns.get(clip.pattern) : undefined
-      if (!row) throw Error(`Missing pattern: ${clip.pattern}`)
+      if (!row) {
+        const ids = [...patterns.keys()]
+        const hint = typeof clip.pattern === "string" ? closest(clip.pattern, ids) : undefined
+        throw recoverable("MISSING_PATTERN", `Missing pattern: ${clip.pattern}`, {
+          entity: { kind: "clip", track: track.id, index: i, pattern: clip.pattern },
+          expected: ids.slice(0, MAX_LISTED), total: ids.length, truncated: ids.length > MAX_LISTED,
+          suggestions: [hint ? `Use pattern ${JSON.stringify(hint)}.` : "Add the pattern in the same edit (replace kind pattern) or point the clip at an existing pattern."],
+        })
+      }
       const pattern = row as unknown as Pattern
       integer(clip.at, 0, MAX_TICK, `${where}: clip start`)
       const at = clip.at as number
@@ -536,21 +573,13 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
         for (const n of pattern.notes)
           expanded.push({
             at: start + n.at, end: start + n.at + n.duration, pitch: n.pitch + transpose,
-            pattern: pattern.id, note: n.id, overlap: layered || pattern.allowOverlap === true,
+            pattern: pattern.id, note: n.id, clip: i, repeat: r, noteAt: n.at, overlap: layered || pattern.allowOverlap === true,
           })
       }
     }
-    expanded.sort((a, b) => a.at - b.at)
-    const ends = new Map<number, { end: number; pattern: string; note: string; overlap: boolean }>()
-    for (const n of expanded) {
-      const prev = ends.get(n.pitch)
-      if (prev && n.at < prev.end && !(n.overlap || prev.overlap))
-        throw Error(`Overlapping pitch ${n.pitch} on track ${JSON.stringify(track.id)} at tick ${n.at}: ` +
-          `pattern ${JSON.stringify(prev.pattern)} note ${JSON.stringify(prev.note)} and ` +
-          `pattern ${JSON.stringify(n.pattern)} note ${JSON.stringify(n.note)}`)
-      ends.set(n.pitch, { end: Math.max(n.end, prev?.end ?? 0), pattern: n.pattern, note: n.note, overlap: n.overlap })
-    }
+    collectOverlaps(track.id, expanded, overlaps)
   }
+  if (overlaps.count) throw overlapError(overlaps)
   return patterns
 }
 
@@ -594,13 +623,64 @@ function checkAudioClips(track: Track): void {
   }
 }
 
+interface Expanded { at: number; end: number; pitch: number; pattern: string; note: string; clip: number; repeat: number; noteAt: number; overlap: boolean }
+interface Overlaps { count: number; listed: Record<string, unknown>[]; tracks: Set<string>; first?: string }
+const MAX_OVERLAPS = 25
+
+const position = (tick: number) => ({ tick, bar: Math.floor(tick / (4 * PPQ)) + 1,
+  beat: Math.floor((tick % (4 * PPQ)) / PPQ) + 1, tickInBeat: tick % PPQ })
+
+/** Same-pitch overlaps on one track. Each note is compared with the sounding
+ *  note of that pitch that ends last, so every overlap is reported once. */
+function collectOverlaps(track: string, expanded: Expanded[], out: Overlaps): void {
+  expanded.sort((a, b) => a.at - b.at || a.clip - b.clip || a.noteAt - b.noteAt)
+  const sounding = new Map<number, Expanded>()
+  for (const n of expanded) {
+    const prev = sounding.get(n.pitch)
+    if (prev && n.at < prev.end && !(n.overlap || prev.overlap)) {
+      out.count++
+      out.tracks.add(track)
+      out.first ??= `Overlapping pitch ${n.pitch} on track ${JSON.stringify(track)} at tick ${n.at}: ` +
+        `pattern ${JSON.stringify(prev.pattern)} note ${JSON.stringify(prev.note)} and ` +
+        `pattern ${JSON.stringify(n.pattern)} note ${JSON.stringify(n.note)}`
+      if (out.listed.length < MAX_OVERLAPS) {
+        const room = n.at - prev.at
+        const sameNote = prev.pattern === n.pattern && prev.note === n.note
+        out.listed.push({
+          track, pitch: n.pitch, ...position(n.at), overlapTicks: Math.min(prev.end, n.end) - n.at,
+          earlier: { pattern: prev.pattern, note: prev.note, clip: prev.clip, repeat: prev.repeat, startTick: prev.at, endTick: prev.end },
+          later: { pattern: n.pattern, note: n.note, clip: n.clip, repeat: n.repeat, startTick: n.at, endTick: n.end },
+          fix: room > 0
+            ? sameNote
+              ? `Shorten pattern ${JSON.stringify(prev.pattern)} note ${JSON.stringify(prev.note)} to duration <= ${room} (it overlaps its own repeat), or move clip ${n.clip} later.`
+              : `Shorten pattern ${JSON.stringify(prev.pattern)} note ${JSON.stringify(prev.note)} to duration <= ${room}, or move pattern ${JSON.stringify(n.pattern)} note ${JSON.stringify(n.note)} to start at or after tick ${prev.end} on the timeline.`
+            : `Remove one of the notes starting together, or change one pitch.`,
+        })
+      }
+    }
+    if (!prev || n.end > prev.end) sounding.set(n.pitch, n)
+  }
+}
+
+function overlapError(o: Overlaps): Error {
+  const more = o.count > 1 ? ` (+${o.count - 1} more same-pitch overlap${o.count > 2 ? "s" : ""}; see overlaps)` : ""
+  return recoverable("OVERLAPPING_NOTES", `${o.first}${more}`, {
+    overlaps: o.listed, total: o.count, truncated: o.count > o.listed.length,
+    tracks: [...o.tracks].slice(0, MAX_LISTED),
+    expected: "no two notes of the same pitch sounding at once on one track (MIDI cannot address overlapping voices)",
+    suggestions: [
+      "Apply each fix in one edit; the commit is all-or-nothing, so the head did not move.",
+      "Shorten the earlier note so it ends at or before the next start of the same pitch.",
+      "For deliberate unisons or layered repeats, put the second part on its own track.",
+    ],
+  })
+}
 export function validateScore(score: unknown): Score {
   inspect(score)
   return score as Score
 }
 
-export type ExpandedNote = { at: number; duration: number; pitch: number; velocity: number } &
-  Partial<Pick<Note, "articulation" | "legato" | "detuneCents" | "pan" | "expression">>
+export type ExpandedNote = Omit<Note, "id">
 export interface ExpandedTrack { id: string; name: string; notes: ExpandedNote[]; allowOverlap: boolean }
 
 export function expandScore(score: unknown): ExpandedTrack[] {
@@ -630,6 +710,7 @@ const expressiveOf = (n: Note): Partial<Note> => {
   if (n.detuneCents) out.detuneCents = n.detuneCents
   if (n.pan) out.pan = n.pan
   if (n.expression) out.expression = n.expression
+  if (n.bendCents) out.bendCents = n.bendCents
   return out
 }
 

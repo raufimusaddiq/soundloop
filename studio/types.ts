@@ -1,3 +1,5 @@
+/** One linear gesture relative to a note's onset. Endpoints hold outside the ramp. */
+export interface NoteRamp { from: number; to: number; ticks: number; at?: number }
 /** Per-note expression curves; `offsetTick` is relative to the note start (0..duration). */
 export interface NoteExpression {
   /** Pitch bend in semitones (-48..48). */
@@ -7,12 +9,16 @@ export interface NoteExpression {
   /** Brightness (CC74-style), 0..1. */
   brightness?: { offsetTick: number; value: number }[]
 }
+/** `Note.expression` is either a NoteRamp (linear amplitude-gain ramp 0..1) or NoteExpression curves; a ramp has `from`/`to`/`ticks`. */
+export const isNoteRamp = (e: unknown): e is NoteRamp => typeof e === "object" && e !== null && ("from" in e || "to" in e || "ticks" in e)
 export interface Note {
   id: string
   at: number
   duration: number
   pitch: number
   velocity: number
+  /** Pitch-bend ramp in cents (-4800..4800), linear from `from` to `to` over `ticks` after `at`. */
+  bendCents?: NoteRamp
   /** Instrument articulation / SFZ keyswitch name (e.g. "pizz", "spiccato"). */
   articulation?: string
   /** Glide into this note without a hard re-attack. */
@@ -21,7 +27,7 @@ export interface Note {
   detuneCents?: number
   /** Per-note stereo placement, -1..1. */
   pan?: number
-  expression?: NoteExpression
+  expression?: NoteExpression | NoteRamp
 }
 /** `allowOverlap` permits same-pitch overlap (explicit polyphonic layering). */
 export interface Pattern { id: string; length: number; notes: Note[]; allowOverlap?: boolean }

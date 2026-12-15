@@ -11,6 +11,7 @@ import { bandDifference, harmonicProfile } from "./spectral.ts"
 import { timbreFingerprint } from "./timbre.ts"
 import { hearing, impulseResponse } from "./hearing.ts"
 import { multisamplerInstrument, replayTriggers } from "./sfz.ts"
+import { audibility } from "./space.ts"
 
 const sr = 48000
 const db = (amplitude: number) => amplitude > 0 ? +(20 * Math.log10(amplitude)).toFixed(2) : null
@@ -131,7 +132,7 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
 
 /** Measure the difference at the master, including downstream nonlinearities. */
 export async function contribution(score: Score, options: BounceOptions, fromBar: number, untilBar: number,
-  node?: string, effect?: string) {
+  node?: string, effect?: string, profile = "original") {
   if (!!node === !!effect) throw Error("Supply exactly one node ID or effect device ID")
   const range = barRange(score, sr, fromBar, untilBar)
   const frames = range.untilFrame - range.fromFrame
@@ -166,6 +167,7 @@ export async function contribution(score: Score, options: BounceOptions, fromBar
   const level = (energy: number) => db(Math.sqrt(energy / (2 * frames)))
   const isReturn = node && score.returns?.some(r => r.id === node)
   return { channels, metadata: { node, effect, ...range, fullRmsDbfs: level(power), withoutRmsDbfs: level(cutPower),
+    audibility: audibility(full, cut, sr, profile),
     hearing: { full: hearing(full, sr), without: hearing(cut, sr) },
     ...(isReturn ? { depth: { returnChangeVsRestDb: cutPower ? db(Math.sqrt(residual / cutPower)) : null,
       method: "Master difference relative to mix without this return. Compare with spatial coherence and timbre. Downstream processing is included; not an isolated direct/reverberant ratio." } } : {}),

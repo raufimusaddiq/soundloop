@@ -1,6 +1,6 @@
 // studio/dsp/device.ts — runtime wrapper: compiled DSP WASM as a stock Device.
 // Sandbox: memory is fixed and only Math functions are imported. Output is deterministic.
-import type { Device, DeviceContext, ParamEvent } from "../devices.ts"
+import type { Device, DeviceContext, DeviceEvent, FrameRamp, ParamEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
   compileDsl,
@@ -129,10 +129,25 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
   const mode = L.mode
   const inst = makeInstance(compiled)
   const memory = inst.exports.memory as WebAssembly.Memory
-  const processFn = inst.exports.process as (frames: number) => void
+  const run = inst.exports.process as (frames: number) => void
+  const processFn = (frames: number) => {
+    try { run(frames) }
+    catch (error) {
+      if (error instanceof WebAssembly.RuntimeError && Object.keys(compiled.description.stateArrays).length)
+        throw Object.assign(Error(`DSP state array index out of bounds on ${options.id ?? "dsl"}; use integers from zero to length-1`),
+          { code: "DSP_ARRAY_INDEX", cause: error })
+      throw error
+    }
+  }
   const buf = memory.buffer
   const dv = new DataView(buf)
   const f64 = new Float64Array(buf)
+  const writeRamp = (base: number, ramp: FrameRamp | undefined, fallback: number) => {
+    f64[base] = ramp?.from ?? fallback
+    f64[base + 1] = ramp ? ramp.to - ramp.from : 0
+    f64[base + 2] = ramp?.start ?? 0
+    f64[base + 3] = ramp ? 1 / Math.max(1, ramp.frames) : 0
+  }
   const i32 = new Int32Array(buf)
   for (const t of L.tables) {
     const data = tables[t.name]!.data
@@ -249,10 +264,10 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
         // whole real chunk before any WASM runs. Timed parameter changes subdivide
         // playback inside the chunk without weakening that per-call work bound.
         const events = context.events ?? []
-        // Wire record: kind 0 note (a=pitch, b=velocity, c=legato), 1 cc (a=cc, b=0..127), 2 bend (b=semitones),
+        // Wire record: kind 0 note (a=pitch, b=velocity, c=legato, plus bend/expression ramps), 1 cc (a=cc, b=0..127), 2 bend (b=semitones),
         // 3 expression (a=key, b=value, c=type). Control events share the sorted queue so a note's
         // tuning/pan lands right after its spawn.
-        interface Wire { offset: number; kind: number; a: number; b: number; dur: number; c: number }
+        interface Wire { offset: number; kind: number; a: number; b: number; dur: number; c: number; bendCents?: FrameRamp; expression?: FrameRamp }
         const chunks: { start: number; len: number; events: Wire[] }[] = []
         for (let start = 0; start < n; start += blockFrames) {
           const len = Math.min(blockFrames, n - start)
@@ -262,7 +277,7 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
             const inChunk = off < 0 ? start === 0 : off >= start && off < start + len
             if (!inChunk) continue
             const w: Wire = "pitch" in ev
-              ? { offset: off - start, kind: EVENT_KIND.note, a: ev.pitch, b: ev.velocity, dur: ev.durationFrames, c: ev.legato ? 1 : 0 }
+              ? { offset: off - start, kind: EVENT_KIND.note, a: ev.pitch, b: ev.velocity, dur: ev.durationFrames, c: ev.legato ? 1 : 0, bendCents: ev.bendCents, expression: ev.expression }
               : "cc" in ev
                 ? { offset: off - start, kind: EVENT_KIND.cc, a: ev.cc, b: ev.value, dur: 0, c: 0 }
                 : "pitchBend" in ev
@@ -315,6 +330,8 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
               f64[base + 3] = ev.dur
               f64[base + 4] = ev.kind
               f64[base + 5] = ev.c
+              writeRamp(base + 8, ev.bendCents, 0)
+              writeRamp(base + 12, ev.expression, 1)
             }
             processFn(segLen)
             for (let i = 0; i < segLen; i++) {

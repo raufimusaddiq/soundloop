@@ -11,6 +11,29 @@ export type WavFormat = "pcm24" | "float32"
 export interface Wav {
   channels: Float32Array[]
   sampleRate: number
+  /** Exact header facts. Present on every decode. */
+  info?: WavInfo
+}
+
+/** Header facts read from the file, not inferred from decoded floats. */
+export interface WavInfo {
+  container: "RIFF/WAVE"
+  /** "pcm" (integer, tag 1) or "float" (IEEE, tag 3). */
+  encoding: "pcm" | "float"
+  /** Common delivery name: pcm8, pcm16, pcm24, pcm32, float32 or float64. */
+  format: string
+  formatTag: number
+  extensible: boolean
+  bitDepth: number
+  channels: number
+  sampleRate: number
+  blockAlign: number
+  /** Exact sample frames = data bytes / blockAlign. */
+  frames: number
+  dataBytes: number
+  /** frames * 1000 / sampleRate, unrounded. */
+  durationMs: number
+  fileBytes: number
 }
 
 const fourcc = (b: Uint8Array, o: number) =>
@@ -29,13 +52,32 @@ function sample(dv: DataView, o: number, code: number, bits: number): number {
   }
 }
 
+/** Read and validate the header only. Same checks as decodeWav, no sample decoding. */
+export function wavInfo(bytes: Uint8Array): WavInfo {
+  return parse(bytes).info
+}
+
 export function decodeWav(bytes: Uint8Array): Wav {
+  const { info, dataOff } = parse(bytes)
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const { channels, frames, formatTag: code, bitDepth: bits } = info
+  const out: Float32Array[] = Array.from({ length: channels }, () => new Float32Array(frames))
+  let p = dataOff
+  for (let f = 0; f < frames; f++)
+    for (let c = 0; c < channels; c++) {
+      out[c]![f] = sample(dv, p, code, bits)
+      p += bits / 8
+    }
+  return { channels: out, sampleRate: info.sampleRate, info }
+}
+
+function parse(bytes: Uint8Array): { info: WavInfo; dataOff: number } {
   const b = bytes
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength)
   if (b.length < 44 || fourcc(b, 0) !== "RIFF" || fourcc(b, 8) !== "WAVE")
     throw Error("Not a RIFF/WAVE file")
   let o = 12
-  let fmt: { code: number; channels: number; rate: number; align: number; bits: number } | undefined
+  let fmt: { code: number; channels: number; rate: number; align: number; bits: number; extensible: boolean } | undefined
   let data = -1, dataOff = -1
   while (o + 8 <= b.length) {
     const id = fourcc(b, o)
@@ -43,8 +85,10 @@ export function decodeWav(bytes: Uint8Array): Wav {
     if (o + 8 + size > b.length) throw Error(`Truncated ${id.trim()} chunk`)
     if (id === "fmt ") {
       if (size < 16) throw Error("Truncated fmt chunk")
+      if (fmt) throw Error("Duplicate fmt chunk")
       let code = dv.getUint16(o + 8, true)!
-      if (code === 0xfffe) {
+      const extensible = code === 0xfffe
+      if (extensible) {
         // WAVE_FORMAT_EXTENSIBLE: the real tag lives in the SubFormat GUID.
         if (size < 40) throw Error("Truncated extensible fmt chunk")
         if (dv.getUint16(o + 24, true) < 22 ||
@@ -55,9 +99,10 @@ export function decodeWav(bytes: Uint8Array): Wav {
       fmt = {
         code, channels: dv.getUint16(o + 10, true)!,
         rate: dv.getUint32(o + 12, true)!, align: dv.getUint16(o + 20, true)!,
-        bits: dv.getUint16(o + 22, true)!,
+        bits: dv.getUint16(o + 22, true)!, extensible,
       }
     } else if (id === "data") {
+      if (data >= 0) throw Error("Duplicate data chunk")
       data = size
       dataOff = o + 8
     }
@@ -65,7 +110,7 @@ export function decodeWav(bytes: Uint8Array): Wav {
   }
   if (!fmt) throw Error("Missing fmt chunk")
   if (data < 0) throw Error("Missing data chunk")
-  const { code, channels, rate, align, bits } = fmt
+  const { code, channels, rate, align, bits, extensible } = fmt
   if (channels < 1) throw Error("WAV channel count must be >= 1")
   if (rate < 1) throw Error("WAV sample rate must be positive")
   if (code !== 1 && code !== 3) throw Error(`Unsupported WAV format code ${code}`)
@@ -76,14 +121,15 @@ export function decodeWav(bytes: Uint8Array): Wav {
   if (align !== (channels * bits) / 8) throw Error("WAV blockAlign mismatch")
   if (data % align !== 0) throw Error("WAV data chunk is not frame-aligned")
   const frames = data / align
-  const out: Float32Array[] = Array.from({ length: channels }, () => new Float32Array(frames))
-  let p = dataOff
-  for (let f = 0; f < frames; f++)
-    for (let c = 0; c < channels; c++) {
-      out[c]![f] = sample(dv, p, code, bits)
-      p += bits / 8
-    }
-  return { channels: out, sampleRate: rate }
+  const encoding = code === 1 ? "pcm" : "float"
+  return {
+    dataOff,
+    info: {
+      container: "RIFF/WAVE", encoding, format: `${encoding}${bits}`, formatTag: code, extensible,
+      bitDepth: bits, channels, sampleRate: rate, blockAlign: align, frames, dataBytes: data,
+      durationMs: frames * 1000 / rate, fileBytes: b.length,
+    },
+  }
 }
 
 export function encodeWav(channels: Float32Array[], sampleRate: number, format: WavFormat = "float32"): Uint8Array {

@@ -7,7 +7,7 @@ import { describe, divisionMs, resolveParams, satLatencyFrames, satOversample, S
 import { createDslDevice, resolveDeviceSource } from "./dsp/device.ts"
 import type { TableBinding } from "./dsp/tables.ts"
 import { normalizeNewlines } from "./dsp/compiler.ts"
-import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
+import { TRUE_PEAK_BEHIND, TRUE_PEAK_GAIN_BOUND, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { decodeWav } from "./wav.ts"
@@ -40,7 +40,10 @@ export interface DeviceBuildOptions {
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
-export interface NoteEvent { offset: number; pitch: number; velocity: number; durationFrames: number; legato?: boolean; articulation?: string }
+export interface FrameRamp { from: number; to: number; start: number; frames: number }
+/** Independent per-note gestures: bendCents (pitch, cents) and expression (output gain 0..1) ramps, in frames from the note start. */
+interface Gesture { bendCents?: FrameRamp; expression?: FrameRamp }
+export interface NoteEvent extends Gesture { offset: number; pitch: number; velocity: number; durationFrames: number; legato?: boolean; articulation?: string }
 /** Per-note expression addressed by key (the most recent sounding note of that pitch), like CLAP note expressions.
  *  tuning: semitones (incl. detune), pan: -1..1, pressure/brightness: 0..1. */
 export type NoteExpressionKind = "tuning" | "pan" | "pressure" | "brightness"
@@ -65,9 +68,17 @@ export interface BlockTransport {
   tsigDenom: number
   playing: boolean
 }
+function rampValue(ramp: FrameRamp, age: number) {
+  const t = Math.max(0, Math.min(1, (age - ramp.start) / ramp.frames))
+  return ramp.from + t * (ramp.to - ramp.from)
+}
+const tuning = (v: Gesture, age: number) => v.bendCents ? 2 ** (rampValue(v.bendCents, age) / 1200) : 1
+const expression = (v: Gesture, age: number) => v.expression ? rampValue(v.expression, age) : 1
+/** Block-relative output and triggering input indices; the trigger can predate the block. */
+export type MeterReduction = (db: number, frame: number, trigger: number) => void
 export interface DeviceContext {
   // A render block can straddle either edge of a requested meter window.
-  meter?: { from: number; until: number; values: Record<string, number> }
+  meter?: { from: number; until: number; values: Record<string, number>; reduction?: MeterReduction }
   sidechain?: [Float32Array, Float32Array]
   /** Extra output buffers by CLAP output bus index (>= 1); multi-out plugins fill them, other devices ignore them. */
   aux?: Map<number, [Float32Array, Float32Array]>
@@ -407,12 +418,19 @@ const compDevice = (p: Params, sr: number): Built => {
       const makeup = db(num(p, "makeupDb", 0))
       const key = ctx.sidechain?.[0] ?? l
       const keyR = ctx.sidechain?.[1] ?? r
+      let keyPeak = -1, keyAt = 0 // loudest detector sample so far in this block: what the reduction answers to
       for (let i = 0; i < l.length; i++) {
         const red = comp.step(key[i], keyR[i])
         const meter = ctx.meter
         if (meter && i >= meter.from && i < meter.until) {
           meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, red)
           meter.values.detectorDb = Math.max(meter.values.detectorDb ?? -Infinity, comp.detDb)
+          const rd = meter.reduction
+          if (rd) {
+            const a = Math.max(Math.abs(key[i]!), Math.abs(keyR[i]!))
+            if (a > keyPeak) { keyPeak = a; keyAt = i }
+            if (red > 0) rd(red, i, keyAt)
+          }
         }
         const g = db(-red) * makeup
         l[i] += (l[i] * g - l[i]) * mix
@@ -814,7 +832,7 @@ const satDevice = (p: Params, sr: number): Built => {
 
 const limiterDevice = (p: Params, sr: number): Built => {
   const maxLook = Math.round((10 * sr) / 1000) // schema bound: lookaheadMs <= 10
-  const half = TRUE_PEAK_TAPS >> 1 // 6 samples behind, 5 ahead
+  const half = TRUE_PEAK_BEHIND // 16 samples behind, 15 ahead
   const size = maxLook + 2 * TRUE_PEAK_TAPS + 16
   const ringL = new Float32Array(size)
   const ringR = new Float32Array(size)
@@ -825,6 +843,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
   let gEnv = 1
   let gr = 0 // last block peak reduction, positive dB
   let grPeak = 0 // device lifetime peak reduction, positive dB
+  let trigC = -1 // absolute input index of the meter centre that last pulled the envelope down
   const sampleAt = (ring: Float32Array, idx: number): number => {
     if (idx < 0) return 0
     let q = idx % size
@@ -832,18 +851,29 @@ const limiterDevice = (p: Params, sr: number): Built => {
     return ring[q]!
   }
   // Interpolated true-peak magnitude at integer meter centre i, using the exact
-  // polyphase kernels shared with perception's BS.1770 true-peak meter.
-  const centredPeak = (i: number): number => {
+  // polyphase kernels shared with perception's true-peak meter. Windows whose
+  // sample peak cannot reach `floor` after interpolation return their sample
+  // peak (callers only act on peaks above the ceiling), which is exact there.
+  const win = new Float64Array(TRUE_PEAK_TAPS)
+  const centredPeak = (i: number, floor: number): number => {
     let pk = 0
     for (let ch = 0; ch < 2; ch++) {
       const ring = ch === 0 ? ringL : ringR
-      const v = Math.abs(sampleAt(ring, i))
-      if (v > pk) pk = v
+      let wmax = 0
+      for (let j = 0; j < TRUE_PEAK_TAPS; j++) {
+        const idx = i + j - half
+        const v = idx < 0 ? 0 : ring[idx % size]!
+        win[j] = v
+        const a = v < 0 ? -v : v
+        if (a > wmax) wmax = a
+      }
+      const centre = Math.abs(win[half]!)
+      if (centre > pk) pk = centre
+      if (wmax * TRUE_PEAK_GAIN_BOUND <= floor) { if (wmax > pk) pk = wmax; continue }
       for (let ph = 1; ph < TRUE_PEAK_PHASES.length; ph++) {
         const ker = TRUE_PEAK_PHASES[ph]!
         let sum = 0
-        for (let j = 0; j < TRUE_PEAK_TAPS; j++)
-          sum += sampleAt(ring, i + j - half) * ker[j]!
+        for (let j = 0; j < TRUE_PEAK_TAPS; j++) sum += win[j]! * ker[j]!
         const a = Math.abs(sum)
         if (a > pk) pk = a
       }
@@ -866,29 +896,30 @@ const limiterDevice = (p: Params, sr: number): Built => {
       const look = clamp(Math.round((num(p, "lookaheadMs", 4) * sr) / 1000), 0, maxLook)
       // lookaheadMs 0 is a causal sample-peak limiter only (documented limit:
       // without future samples it cannot see inter-sample peaks). look >= 1 ms
-      // (>= 11 frames at 48 kHz) sees the full true-peak support ahead.
+      // (>= 48 frames at 48 kHz, more than the 31 the detector needs) sees the full true-peak support ahead.
       // 0.03 dB internal margin: per-sample gain application through the shared
-      // 48-tap interpolator leaves ~0.01 dB worst-case residual on boundary steps
+      // 128-tap interpolator leaves ~0.01 dB worst-case residual on boundary steps
       // (measured across the full frequency/drive/lookahead sweep). Target the
       // margin so exported true peak stays at or below the requested ceiling.
       const ceiling = db(num(p, "ceilingDbtp", -1) - 0.03)
       const relC = coef(num(p, "releaseMs", 100), sr)
-      // Detector centre m+6 needs input m+11 (48-tap support: 6 behind, 5
+      // Detector centre m+16 needs input m+31 (128-tap support: 16 behind, 15
       // ahead); a lookahead of at least TRUE_PEAK_TAPS-1 frames observes the
       // full inter-sample support for every exported sample. The attack
       // coefficient converges over that lead so trimmed-window gain is settled.
       const lead = look - (TRUE_PEAK_TAPS - 1)
       const atkC = look === 0 || lead <= 0 ? 1 : 1 - Math.exp(-8 / lead)
       let blockGr = 0
+      const base = nAbs
       for (let i = 0; i < l.length; i++) {
         const xL = l[i]! * inG; const xR = r[i]! * inG
         const slot = nAbs % size
         ringL[slot] = xL; ringR[slot] = xR
         if (look > 0) {
-          // Newly complete meter centre i = nAbs - 5 (samples i-6..i+5 known).
+          // Newly complete meter centre i = nAbs - 15 (samples i-16..i+15 known).
           const iNew = nAbs - (half - 1)
           if (iNew >= 0) {
-            const pk = centredPeak(iNew)
+            const pk = centredPeak(iNew, ceiling)
             const need = pk > ceiling ? ceiling / pk : 1
             pushTarget(iNew, need)
           }
@@ -897,7 +928,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
           // the deque spans the known lookahead window and holds the min.
           trimDeque(m - (half - 1))
           const active = dqVal.length > dqHead ? dqVal[dqHead]! : 1
-          if (active < gEnv) gEnv += (active - gEnv) * atkC
+          if (active < gEnv) { gEnv += (active - gEnv) * atkC; trigC = dqIdx[dqHead]! }
           else if (active > gEnv) gEnv += (active - gEnv) * relC
           if (gEnv < 0) gEnv = 0
           if (gEnv > 1) gEnv = 1
@@ -906,6 +937,8 @@ const limiterDevice = (p: Params, sr: number): Built => {
             r[i] = sampleAt(ringR, m) * gEnv
             const red = gEnv < 0.999999 ? Math.max(0, -20 * Math.log10(Math.max(gEnv, 1e-6))) : 0
             if (red > blockGr && (!meter || (i >= meter.from && i < meter.until))) blockGr = red
+            const rd = meter?.reduction
+            if (rd && red > 0 && i >= meter.from && i < meter.until) rd(red, i, trigC - base)
           } else {
             l[i] = 0; r[i] = 0
           }
@@ -920,6 +953,8 @@ const limiterDevice = (p: Params, sr: number): Built => {
           r[i] = xR * gEnv
           const red = gEnv < 0.999999 ? Math.max(0, -20 * Math.log10(Math.max(gEnv, 1e-6))) : 0
           if (red > blockGr && (!meter || (i >= meter.from && i < meter.until))) blockGr = red
+          const rd = meter?.reduction
+          if (rd && red > 0 && i >= meter.from && i < meter.until) rd(red, i, i)
         }
         nAbs++
       }
@@ -932,7 +967,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
   }
 }
 
-interface SynthVoice {
+interface SynthVoice extends Gesture {
   start: number; age: number; life: number
   dur: number; amp: number; velNorm: number
   f0: number; fg: number; tau: number
@@ -1152,6 +1187,7 @@ const synthDevice = (p: Params, sr: number): Built => {
         const velCut = velCutoff !== 0 ? clamp(cutoff * 2 ** ((velCutoff * (velNorm - 1)) / 1200), 20, sr * 0.49) : cutoff
         const glideTau = legatoFrom ? Math.max(tau, 0.03 * sr) : tau
         const v: SynthVoice = {
+          bendCents: ev.bendCents, expression: ev.expression,
           start, age, life: 0,
           dur, amp: velNorm ** 2, velNorm,
           f0, fg: glideTau >= 1 && lastHz > 0 ? lastHz : f0,
@@ -1204,6 +1240,7 @@ const synthDevice = (p: Params, sr: number): Built => {
           while (v.pi < v.pend.length && v.pend[v.pi]!.offset <= i) { const e = v.pend[v.pi++]!; applyVoiceExpr(v, e.expr, e.value) }
           if (age >= v.life) break
           let baseF = v.tau > 0 ? v.f0 + (v.fg - v.f0) * Math.exp(-age / v.tau) : v.f0
+          baseF *= tuning(v, age)
           if (pitchEnvAmount !== 0) baseF *= 2 ** ((pitchEnvAmount * Math.exp(-age / pitchEnvDecayF)) / 12)
           // LFO
           let lfo = 0
@@ -1281,7 +1318,7 @@ const synthDevice = (p: Params, sr: number): Built => {
             rawR = Math.tanh(rawR * filterDrive) / filterDriveNorm
           }
           const fl = v.filtL.run(rawL); const fr = v.filtR.run(rawR)
-          const env = synthEnv(age, v) * v.amp * ampMod * exprA[i]!
+          const env = synthEnv(age, v) * v.amp * ampMod * exprA[i]! * expression(v, age)
           l[i] += (lp24 ? v.filt2L.run(fl) : fl) * env * v.gl
           r[i] += (lp24 ? v.filt2R.run(fr) : fr) * env * v.gr
         }
@@ -1296,7 +1333,7 @@ const synthDevice = (p: Params, sr: number): Built => {
   }
 }
 
-interface DrumVoice {
+interface DrumVoice extends Gesture {
   start: number; age: number; life: number; f0: number; amp: number; ph: number
   mode: string; phases: Float64Array | null; tone: Biq | null; velNorm: number; noiseSeed: number
 }
@@ -1338,6 +1375,7 @@ const drumDevice = (p: Params, sr: number): Built => {
         const tone = toneHz > 0 ? new Biq("bp", toneHz, 1.2, 0, sr) : null
         voices.push({
           start, age, life, f0, amp: velNorm, ph: ((age * f0) / sr) % 1,
+          bendCents: ev.bendCents, expression: ev.expression,
           mode, phases, tone, velNorm, noiseSeed: nextSeed,
         })
         nextSeed = (nextSeed + 0x9e3779b9) >>> 0
@@ -1363,7 +1401,7 @@ const drumDevice = (p: Params, sr: number): Built => {
             const fn = v.tone ? v.tone.run(n) : n
             s = noiseAmt * fn * env
           } else if (v.mode === "hat") {
-            const base = v.f0 * 3
+            const base = v.f0 * 3 * tuning(v, age)
             let metal = 0
             const phases = v.phases!
             for (let k = 0; k < phases.length; k++) {
@@ -1376,14 +1414,14 @@ const drumDevice = (p: Params, sr: number): Built => {
             s = (metal * 0.7 + noiseAmt * fn) * Math.exp((-3 * age) / nF)
           } else {
             const sweep = v.mode === "snare" ? 0.4 : v.mode === "tom" ? 0.5 : 1
-            const f = v.f0 * (1 + sweep * Math.exp(-age / pdF))
+            const f = v.f0 * (1 + sweep * Math.exp(-age / pdF)) * tuning(v, age)
             v.ph = (v.ph + f / sr) % 1
             const bodyDecay = v.mode === "snare" ? bF * 0.6 : bF
             const fn = v.tone ? v.tone.run(n) : n
             s = Math.sin(2 * Math.PI * v.ph) * Math.exp((-3 * age) / bodyDecay)
               + noiseAmt * fn * Math.exp((-3 * age) / nF)
           }
-          s *= v.amp
+          s *= v.amp * expression(v, age)
           l[i] += s; r[i] += s
         }
         v.age = age
@@ -1396,7 +1434,7 @@ const drumDevice = (p: Params, sr: number): Built => {
   }
 }
 
-interface SamplerVoice {
+interface SamplerVoice extends Gesture {
   start: number; age: number; life: number; pos: number; speed: number; amp: number
   aF: number; dur: number; rF: number; dir: number; loop: boolean
   loopStart: number; loopEnd: number; startFrame: number; endFrame: number; gain: number
@@ -1465,7 +1503,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
           }
         }
         let life: number
-        if (buf && buf.length > 1 && loop && loopLen > 1) {
+        if (buf && buf.length > 1 && ((loop && loopLen > 1) || ev.bendCents)) {
           life = Math.max(1, Math.max(0, Math.round(ev.durationFrames)) + rF)
         } else if (buf && buf.length > 1) {
           const bound = dir < 0
@@ -1477,6 +1515,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
         }
         voices.push({
           start, age, life, pos, speed, amp, aF,
+          bendCents: ev.bendCents, expression: ev.expression,
           dur: Math.max(0, Math.round(ev.durationFrames)), rF, dir, loop,
           loopStart, loopEnd, startFrame, endFrame, gain, enteredLoop,
         })
@@ -1524,10 +1563,10 @@ const samplerDevice = (p: Params, sr: number): Built => {
           const frac = v.pos - idx
           const attack = v.aF > 0 ? Math.min(1, Math.min(age, v.dur) / v.aF) : 1
           const release = age < v.dur ? 1 : v.rF > 0 ? 1 - (age - v.dur) / v.rF : 0
-          const g = v.gain !== 1 ? v.amp * attack * release * v.gain : v.amp * attack * release
+          const g = v.amp * attack * release * v.gain * expression(v, age)
           l[i] += (buf[idx]! * (1 - frac) + buf[next]! * frac) * g
           r[i] += (rbuf[idx]! * (1 - frac) + rbuf[next]! * frac) * g
-          v.pos += v.dir * v.speed
+          v.pos += v.dir * v.speed * tuning(v, age)
         }
         v.age = age
         v.start = 0

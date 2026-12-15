@@ -73,12 +73,16 @@ export const modeling = {
     "waveguide(d.line,input,hz,feedback,damping)": "Fractional round-trip delay with signed reflection (-0.99999..0.99999) and high-frequency loss (0..1). Returns the new traveling signal. Allocate at least ceil(sr/minHz)+2.",
   },
   expression: {
+    "note.bendCents, note.expression": "Independent {from,to,ticks,at?} ramps relative to each onset. v.freq includes bend, v.pitch stays at the written MIDI pitch after transpose. v.expression scales the returned voice automatically.",
+    "s.bank[i]": "Declare const state={bank:[0,0,0]}; each fixed array contains 1..256 finite numbers. Integer indices only, checked before every access. Per-voice or per-effect history.",
     "tune(hz,cents)": "Continuous pitch offset. Combine player tuning, vibrato and gesture in cents.",
     "slew(previous,target,riseS,fallS,sr)": "Asymmetric one-pole smoothing. Assign the result back to a state field.",
     "dcBlock(input,previousInput,previousOutput,hz,sr)": "High-pass DC rejection. Store current input and output for the next frame, independently per channel.",
     "v.duration, v.releaseAge": "Scheduled note length and elapsed release in seconds; releaseAge is zero while held. Use v.gate for the transition.",
     "v.voiceId": "Deterministic integer slot index (0..polyphony-1) of this voice. Use it for per-voice pan, tremolo phase and subtle analog drift.",
     "expAdsr(v,a,d,sus,r)": "Analog exponential ADSR: normalized exponential rise/decay/release (charge-curve attack), clean tail cutoff. Voice mode; like adsr it also sets the voice release tail to r seconds.",
+    "v.pitch": "Scheduled MIDI note number (C4 = 60) after clip transpose, constant for the note. Not Hz: use v.freq for frequency. Key-tracking: (v.pitch - 60) / 12 octaves from middle C.",
+    "Math.sign(x)": "Returns -1 or 1 for nonzero numbers and preserves signed zero and NaN.",
   },
   filters: {
     "svf(d.line,input,hz,res,mode)": "Zero-delay-feedback state-variable filter (trapezoidal integrators, stable under fast modulation). mode 0=lp 1=hp 2=bp 3=notch; res 0..1 (1 self-oscillates). Dedicated delay of size >= 4.",

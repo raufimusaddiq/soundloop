@@ -131,7 +131,12 @@ export function validate(score: Score): void {
       throw Error("Invalid asset digest")
   }
   const errors = validateMix(score)
-  if (errors.length) throw Error(errors.join("; "))
+  if (errors.length) throw Object.assign(Error(errors.join("; ")), {
+    code: "INVALID_MIX",
+    details: { entities: errors.slice(0, 20), total: errors.length, truncated: errors.length > 20,
+      suggestions: ["Fix every listed problem in one edit; the commit is all-or-nothing and the head did not move.",
+        "Run device {type} for parameter ranges and graph for routing."] },
+  })
 }
 
 const HEX64 = /^[0-9a-f]{64}$/

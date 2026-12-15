@@ -8,6 +8,8 @@ import { getPatch, listPatches } from "./dsp/patches.ts"
 export type DefaultsLookup = (deviceType: string) => Record<string, unknown> | undefined
 export interface CritiqueOptions {
   sectionBars?: Array<number | { bar: number; role?: string }>
+  /** Optional bar → intent ("lift", "contrast", "reduction", "sustain", "release"). */
+  sectionIntents?: Map<number, string>
   /** Identical 4-bar blocks repeated more than this are flagged (default 4). */
   maxRepeats?: number
   /**
@@ -240,16 +242,19 @@ function isRootPositionBlockTriad(notes: Note[]): boolean {
 }
 
 function evaluateTransitions(
-  evs: Ev[], totalBars: number, provided?: Array<number | { bar: number; role?: string }>, score?: Score,
+  evs: Ev[], totalBars: number, provided?: Array<number | { bar: number; role?: string }>, score?: Score, intents?: Map<number, string>,
 ): CritiqueCheck {
   // A transient track entering for a single bar isn't a new section. Look at
   // rhythmic changes inside clips, independently of how a producer split them.
   const normalized = provided ? normalizeSectionBars(provided, totalBars) : undefined
   const authored = score?.sections?.map(s => s.startBar)
-  const starts = normalized ? normalized.slice(1).map((s) => s.bar)
+  const base = normalized ? normalized.slice(1).map((s) => s.bar)
     : authored?.length ? authored.slice(1)
     : Array.from({ length: Math.max(0, Math.floor((totalBars - 1) / 4)) }, (_, i) => 5 + i * 4)
+  // Intent bars are transitions too, even between estimated phrase starts.
+  const starts = [...new Set([...base, ...[...(intents?.keys() ?? [])].filter(b => b <= totalBars)])].sort((a, b) => a - b)
   const quietStarts = new Set((normalized ?? []).filter((s) => s.role === "breakdown" || s.role === "outro" || s.role === "intro" || s.role === "bridge" || s.role === "interlude").map((s) => s.bar))
+  const continued: number[] = []
   const bars = new Map<number, Map<string, Set<number>>>()
   for (const e of evs) {
     const bar = score ? barAtTick(e.at, score) : Math.floor(e.at / BAR) + 1
@@ -275,7 +280,10 @@ function evaluateTransitions(
       cues.push("onset gap")
     if ([...(next?.keys() ?? [])].some(id => !last?.has(id))) cues.push("entry")
     if ([...(last?.keys() ?? [])].some(id => !next?.has(id))) cues.push("exit")
-    if (cues.length) marked.push(`${start}: ${cues.join("+")}`)
+    const intent = intents?.get(start)
+    if (cues.length) marked.push(`${start}: ${cues.join("+")}${intent ? ` (${intent})` : ""}`)
+    // A sustained section is meant to continue without a cue.
+    else if (intent === "sustain") continued.push(start)
     else if ((score && isQuietSection(score, start)) || quietStarts.has(start)) quietSuppressed.push(start)
     else unmarked.push(start)
   }
@@ -283,6 +291,7 @@ function evaluateTransitions(
   return { id: "transitions", status: !starts.length ? "unknown" : unmarked.length ? "warn" : "pass",
     evidence: `${marked.length}/${starts.length} ${basis} with onset cues` +
       (marked.length ? ` (${marked.slice(0, 24).join("; ")})` : "") +
+      (continued.length ? `; intended continuation at bars ${continued.slice(0, 24).join(", ")}` : "") +
       (unmarked.length ? `; no cue at bars ${unmarked.slice(0, 24).join(", ")}` : "") +
       (quietSuppressed.length ? `; quiet-role sections (intro/breakdown/outro/interlude/bridge, expectLift:false, or lower energyTarget) not penalized at bars ${quietSuppressed.slice(0, 24).join(", ")}` : ""),
     suggestion: "Check these entrances with impact or audition. Onset gaps are not proof of silence. Supply sectionBars to follow the intended form." }
@@ -521,7 +530,7 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
 
   // 6. Transitions (fills / changes in the last bar of sections).
   {
-    checks.push(evaluateTransitions(evs, totalBars, options.sectionBars, score))
+    checks.push(evaluateTransitions(evs, totalBars, options.sectionBars, score, options.sectionIntents))
   }
 
   // 7. Repetition of identical 4-bar blocks.

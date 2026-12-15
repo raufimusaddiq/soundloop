@@ -60,6 +60,7 @@ Compile errors throw `DslCompileError` with `.line`, `.col`, `.message`, `.hint`
   polyphony: number,
   params: { name, min, max, default, unit }[],
   state: string[],
+  stateArrays: Record<string, number>, // name -> fixed number of slots
   delays: Record<string, number>
 }
 ```

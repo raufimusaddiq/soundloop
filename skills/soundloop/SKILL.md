@@ -20,6 +20,10 @@ and asset IDs — no shell, no plugin loading.
   source, stock chain or scanned CLAP device with `probe` before committing.
   Compare written parts in `layers`, then use `contribution` to audition a
   track, return or insert in the context of the full mix.
+  Use `audibility` for numeric evidence of a buried part or return and
+  `vocalSpace` to compare central occupancy in verses and hooks. See
+  `guide vocals` and `guide drums`. `help phase` and `help transients`
+  include concrete request examples.
   Capabilities: run `bun run soundloop describe` (machine-readable): `tools`
   (operation names + input schemas), `music` (helper signatures and return
   shapes) and `local` CLI-only commands. Call `schema` for the exact score and
@@ -35,8 +39,15 @@ and asset IDs — no shell, no plugin loading.
   Snapshot A before editing, name B after; restore creates a new revision.
   A stale base returns `STALE_REVISION`. Diffs show by ID, e.g.
   `drop-bass/answer: +240 ticks`.
+- Errors: CLI stderr and MCP `structuredContent.error` give `code`,
+  `message`, the offending `entity`/`entities`, `expected`, `actual` and
+  `suggestions`. `OVERLAPPING_NOTES` lists every same-pitch overlap (up to 25)
+  with track, pattern, note, clip, bar and a fix; correct them in one edit.
 - Measurements: keep project facts, measured features and estimates separate;
-  `unknown` is never a pass.
+  `unknown` is never a pass. Warnings cite shared rules (metric, threshold,
+  reason): run `rules`. Name section intent in `impact` or
+  `review.sectionIntents` so deliberate quiet or steady sections aren't
+  judged as failed lifts.
 - Delivered scope: plugin hosting is CLAP-only; VST3/LV2 are detected and
   reported `UNSUPPORTED`; these formats have no processing backend.
   `plugins.scan` roots are configured by the host (e.g.
@@ -45,7 +56,9 @@ and asset IDs — no shell, no plugin loading.
   `freeze`/`thaw`, `preset.save`/`preset.list`/`preset.apply`, `generate`,
   `dsl`, `patches`/`patch`, `mix`, `timbre`, `palette`, `critique` and `master`
   exist. Use `kind:"bus"` in `edit` or `script`. For large CLI requests use
-  `edit @request.json` or `edit -` with stdin. Genre palettes and template songs were removed; the
+  `edit @request.json`, `--file request.json` or `--stdin`; `new` and `dsl`
+  also take raw PsychoScript files, and `device stock.eq` / `patch <name>`
+  take a bare word (CLI only; MCP always takes JSON). Genre palettes and template songs were removed; the
   taste reference is principles-only.
 
 ## Working loop

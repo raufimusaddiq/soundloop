@@ -1,5 +1,6 @@
 // These instructions ship with the executable. They require no model,
 // filesystem access, reference audio or genre-specific defaults.
+import { closest, recoverable } from "./errors.ts"
 export const topics = {
   brief: {
     question: "What should the listener notice, and when?",
@@ -26,10 +27,31 @@ export const topics = {
     actions: [
       "Write the phrase contour first. Contrast held and separated notes with gate duration, attack, timbre and release, not just gain.",
       "For a section, use music.players with independent timing, tuning and placement. Use music.modulate for gestures; gainDb lanes are absolute.",
+      "For an independent scoop on one note use bendCents:{from:-200,to:0,ticks:120}; expression:{from:0.5,to:1,ticks:240} swells only that voice. Integrate v.freq into phase when pitch changes.",
       "Compare repeated entrances and releases in context. Keep deliberate unisons and silences.",
     ],
     evidence: "Check per-note early/late spectra, velocity response and attack alignment against the intended articulation.",
     tools: ["probe", "layers", "transients", "audition"],
+  },
+  drums: {
+    question: "How hard is each hit driving the bus?",
+    actions: [
+      "Probe stock.drum with MIDI pitch 36 and the intended velocity. At full velocity pitchHz is the base; each octave doubles it. The initial sweep can be higher.",
+      "Hit amplitude scales by velocity/127. velPitch and velDecay also change pitch and duration. Body, noise and overlapping voices add; there is no automatic peak normalization.",
+      "Compare hit, bus and master in mix. Lower track gain or insert stock.gain before saturation if stacked peaks drive the limiter. Check attacks and bass interaction at the same bar.",
+    ],
+    evidence: "Use help probe, help phase and help transients for JSON examples. Phase renders two track IDs directly; transients reads the mix WAV at a track's scheduled attacks.",
+    tools: ["device", "probe", "mix", "phase", "transients", "master"],
+  },
+  vocals: {
+    question: "Where can a voice fit without sacrificing the arrangement?",
+    actions: [
+      "Run vocalSpace on an instrumental WAV over the verse and hook. Set lowHz/highHz to suit the voice. Compare absolute center level as well as the share of energy in the center.",
+      "For actual vocal masking supply a separate aligned vocalAudio WAV ID at intended mix gain. Without it the result measures occupancy, not intelligibility.",
+      "Inspect mix and audibility for the busiest windows. Compare a changed voicing, timing, placement or send before applying broad EQ.",
+    ],
+    evidence: "Use the same bar range and playback level. vocalSpace timestamps are relative to that selection. Null indicates missing signal or no isolated vocal.",
+    tools: ["vocalSpace", "mix", "audibility", "contribution", "audition"],
   },
   layering: {
     question: "Which parts add a new line, color, pulse or depth?",
@@ -46,11 +68,11 @@ export const topics = {
     actions: [
       "Set direct versus reflected level and arrival time separately. Test early paths with reflect and an impulse; use a wet return for the tail.",
       "Compare first arrival, C80 early/late balance and center time in probe.impulseResponse. On a mix use contribution.depth and hearing.spatial instead of guessing source distance.",
-      "Check the return in a sparse gap and under the full mix. Remove the return node for A/B; bypassing a wet insert may expose dry audio.",
+      "Check return audibility in a sparse gap and under the full mix. Remove the return node for A/B; bypassing a wet insert may expose dry audio. stock.delay.time accepts milliseconds or divisions such as 1/8, 1/8. or 3/16.",
       "Compare stereo and mono. High correlation can be intentional; investigate cancellation before increasing width.",
     ],
     evidence: "Return level, residual by frequency, mono change and tail decay. No fixed stereo target.",
-    tools: ["probe", "contribution", "translation", "phase"],
+    tools: ["probe", "audibility", "contribution", "translation", "phase"],
   },
   mixing: {
     question: "What competes with the foreground in the same place and time?",
@@ -58,7 +80,7 @@ export const topics = {
       "Inspect mix over the specific passage. Band leaders show strong taps, not additive shares of the master. Check overlapping tracks with masking.",
       "Compare aMaskedByB against bMaskedByA. For simultaneous risk test register or balance; for forward-only risk test spacing and decay. Listen to the same window when possible.",
       "For a narrow peak compare nearby notes, then adjust excitation or resonance upstream. Check tuning, phase and timing before applying broad EQ.",
-      "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first.",
+      "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first. master.mastering reports crest and transient loss, sustained limiting and the premaster/master alignment it measured.",
     ],
     evidence: "Level, overlapping bands, signed master changes, transients and translation. Do not equalize to a prescribed spectrum.",
     tools: ["mix", "masking", "phase", "transients", "contribution", "master"],
@@ -92,9 +114,11 @@ export const topics = {
       "Correlation near +1 means similar channel waveforms, near -1 suggests mono cancellation. Compare mono level and the actual arrangement.",
       "In contribution, fullMinusWithoutDb is signed. Negative means less energy with the part present. A large difference signal can also come from downstream dynamics or phase changes.",
       "Null means insufficient evidence or a zero-power dB ratio. Never treat missing measurements as success.",
+      "Every advisory warning cites a rule: metric, comparison, threshold and unit. rules lists them all. A warning asks for a listen; disagree when the music intends it.",
+      "Name section intent (lift, contrast, reduction or breakdown, sustain, release) in impact or review.sectionIntents so deliberate quiet or steady sections are judged against their purpose.",
     ],
     evidence: "Inspect the method, units, measurement window and source revision before comparing values.",
-    tools: ["inspect", "fingerprint", "contribution", "compare"],
+    tools: ["inspect", "fingerprint", "contribution", "compare", "rules"],
   },
 }
 
@@ -105,6 +129,8 @@ export function guide(topic?: string) {
     capabilities: { text: "Measurements, time windows, rules and next tools", image: "sheet or review PNG",
       audio: "audition, probe and contribution WAV", requiresAI: false },
   }
-  if (!Object.hasOwn(topics, topic)) throw Error(`Choose a guide topic: ${Object.keys(topics).join(", ")}`)
+  if (!Object.hasOwn(topics, topic)) throw recoverable("UNKNOWN_TOPIC", `Choose a guide topic: ${Object.keys(topics).join(", ")}`, {
+    entity: { kind: "topic", id: topic }, expected: Object.keys(topics),
+    suggestions: [closest(topic, Object.keys(topics)) ? `Use guide ${closest(topic, Object.keys(topics))}.` : "Run guide with no topic."] })
   return { topic, ...topics[topic as keyof typeof topics] }
 }

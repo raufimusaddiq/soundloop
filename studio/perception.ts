@@ -269,66 +269,134 @@ export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
     : { kind: "estimate", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length, reason: "k_weighting_fixed_48k" }
 }
 
-// ---- True peak: BS.1770-5 Annex 2 style 4x oversampling -------------------
-// 48-tap FIR (12 taps per phase), Kaiser(beta=8)-windowed sinc designed once.
-// Phase 0 is the exact identity at integer samples; phases 1..3 interpolate
-// quarter-sample positions. Streaming in chunks, no 4*n buffer.
-// Shared with the limiter detector (devices.ts) so meter and limiter cannot
-// disagree about inter-sample peaks.
-export const TRUE_PEAK_TAPS = 12
+// ---- True peak: 4x oversampling (ITU-R BS.1770-5 Annex 2 structure) ---------
+// Phase 0 is the exact identity at integer samples; phases 1..3 interpolate the
+// quarter-sample points i-1/4, i-1/2, i-3/4 of the segment ending at meter
+// centre i from the 32 samples i-16..i+15. Kaiser(beta=8)-windowed sinc, 32 taps
+// per phase (128-tap prototype), unity DC gain per phase. The previous 12-tap
+// design rolled off near Nyquist and could under-read by >1 dB. See
+// truepeak.property.test.ts for reference and FFmpeg calibration checks.
+// Every consumer (inspect, verify, streaming tap meter, limiter detector and
+// the final bounce correction) shares these kernels and TruePeakMeter, so they
+// cannot disagree about inter-sample peaks. Bump TRUE_PEAK_VERSION whenever the
+// numbers can change: cached reports are keyed on it.
+export const TRUE_PEAK_VERSION = 2
+export const TRUE_PEAK_TAPS = 32
+export const TRUE_PEAK_BEHIND = TRUE_PEAK_TAPS >> 1 // samples behind a meter centre (16)
+export const TRUE_PEAK_AHEAD = TRUE_PEAK_BEHIND - 1 // samples ahead of a meter centre (15)
+export const TRUE_PEAK_METHOD =
+  "ITU-R BS.1770 4x oversampling, 128-tap polyphase FIR (32 taps/phase, Kaiser-windowed sinc beta 8), end padded with silence"
 export const TRUE_PEAK_PHASES: readonly Float64Array[] = (() => {
   const besselI0 = (x: number): number => {
     let s = 1, t = 1
-    for (let k = 1; k < 25; k++) { t *= (x * x) / (4 * k * k); s += t }
+    for (let k = 1; k < 60; k++) { t *= (x * x) / (4 * k * k); s += t }
     return s
   }
-  const beta = 8, H = 24, i0b = besselI0(beta)
-  const phases = Array.from({ length: 4 }, () => new Float64Array(TRUE_PEAK_TAPS))
-  for (let t = -24; t <= 23; t++) {
-    const p = ((t % 4) + 4) % 4
-    const q = t / 4
-    const sinc = q === 0 ? 1 : Math.sin(Math.PI * q) / (Math.PI * q)
-    const r = (t + 0.5) / H
-    const w = Math.abs(r) <= 1 ? besselI0(beta * Math.sqrt(1 - r * r)) / i0b : 0
-    const l = (t - p) / 4
-    phases[p][l + 6] = sinc * w
-  }
-  for (const a of phases) {
-    let s = 0
-    for (let j = 0; j < TRUE_PEAK_TAPS; j++) s += a[j]
-    for (let j = 0; j < TRUE_PEAK_TAPS; j++) a[j] /= s // exact unity DC gain per phase
-  }
-  return phases
+  const beta = 8, half = TRUE_PEAK_TAPS / 2, i0b = besselI0(beta)
+  return Array.from({ length: 4 }, (_, p) => {
+    const h = new Float64Array(TRUE_PEAK_TAPS)
+    let sum = 0
+    for (let j = 0; j < TRUE_PEAK_TAPS; j++) {
+      const d = -p / 4 - (j - TRUE_PEAK_BEHIND) // distance from the interpolated point, samples
+      const sinc = d === 0 ? 1 : Math.sin(Math.PI * d) / (Math.PI * d)
+      const r = d / half
+      h[j] = sinc * (Math.abs(r) <= 1 ? besselI0(beta * Math.sqrt(1 - r * r)) / i0b : 0)
+      sum += h[j]
+    }
+    for (let j = 0; j < TRUE_PEAK_TAPS; j++) h[j] /= sum
+    return h
+  })
 })()
+/** |interpolated| <= bound * max|window|: windows whose peak cannot beat the running maximum are skipped exactly. */
+export const TRUE_PEAK_GAIN_BOUND: number = 1e-9 + Math.max(
+  ...TRUE_PEAK_PHASES.map((h) => h.reduce((s, v) => s + Math.abs(v), 0)))
+
+// Shared scratch: push() is synchronous, so one buffer serves every meter.
+let tpScratch = new Float64Array(0)
+
+/** Streaming true-peak meter for one channel. Chunk-size invariant (bit-identical
+ *  to one big push), retains only TRUE_PEAK_TAPS-1 samples, and zero-pads the
+ *  signal end like a decoder would see it. */
+export class TruePeakMeter {
+  /** Largest sample or interpolated magnitude so far (linear). */
+  peak = 0
+  private count = 0
+  private next = 0 // next meter centre to evaluate
+  private readonly hist = new Float32Array(TRUE_PEAK_TAPS - 1)
+  private done = false
+
+  get frames(): number { return this.count }
+
+  push(x: Float32Array): void {
+    if (this.done) throw new Error("true peak meter already finished")
+    if (x.length) this.run(x, true)
+  }
+
+  /** Flush the trailing support with silence and return the linear true peak. */
+  finish(): number {
+    if (!this.done) {
+      if (this.count > 0) this.run(new Float32Array(TRUE_PEAK_AHEAD + 1), false)
+      this.done = true
+    }
+    return this.peak
+  }
+
+  private run(x: Float32Array, real: boolean): void {
+    const H = this.hist.length, n = x.length, T = TRUE_PEAK_TAPS
+    if (tpScratch.length < H + n) tpScratch = new Float64Array(Math.max(H + n, 2 * tpScratch.length))
+    const w = tpScratch
+    for (let j = 0; j < H; j++) w[j] = this.hist[j]!
+    let peak = this.peak
+    for (let j = 0; j < n; j++) {
+      const v = x[j]!
+      w[H + j] = v
+      if (real) { const a = v < 0 ? -v : v; if (a > peak) peak = a }
+    }
+    const base = this.count - H // absolute index of w[0]
+    const after = this.count + n
+    const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
+    const bound = TRUE_PEAK_GAIN_BOUND
+    let wmax = -1
+    for (let c = this.next; c <= after - 1 - TRUE_PEAK_AHEAD; c++) {
+      const o = c - TRUE_PEAK_BEHIND - base
+      if (wmax < 0) {
+        wmax = 0
+        for (let j = 0; j < T; j++) { const a = Math.abs(w[o + j]!); if (a > wmax) wmax = a }
+      } else {
+        const enter = Math.abs(w[o + T - 1]!)
+        if (enter >= wmax) wmax = enter
+        else if (Math.abs(w[o - 1]!) >= wmax) {
+          wmax = 0
+          for (let j = 0; j < T; j++) { const a = Math.abs(w[o + j]!); if (a > wmax) wmax = a }
+        }
+      }
+      if (wmax * bound <= peak) continue
+      let y1 = 0, y2 = 0, y3 = 0
+      for (let j = 0; j < T; j++) {
+        const v = w[o + j]!
+        y1 += p1[j]! * v; y2 += p2[j]! * v; y3 += p3[j]! * v
+      }
+      const a1 = y1 < 0 ? -y1 : y1, a2 = y2 < 0 ? -y2 : y2, a3 = y3 < 0 ? -y3 : y3
+      if (a1 > peak) peak = a1
+      if (a2 > peak) peak = a2
+      if (a3 > peak) peak = a3
+    }
+    this.next = Math.max(this.next, after - TRUE_PEAK_AHEAD)
+    this.peak = peak
+    if (real) this.count = after
+    for (let j = 0; j < H; j++) this.hist[j] = w[n + j]!
+  }
+}
 
 export function truePeakAmplitude(ch: Float32Array[]): number {
   const n = len(ch)
   let peak = 0
-  const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
-  const CHUNK = 4096
-  for (let ci = 0; ci < ch.length; ci++) {
-    const c = ch[ci]
-    for (let i = 0; i < n; i++) {
-      const v = Math.abs(c[i])
-      if (v > peak) peak = v
-    }
-    for (let start = 0; start < n; start += CHUNK) {
-      const end = Math.min(n, start + CHUNK)
-      for (let i = start; i < end; i++) {
-        // Zero-pad outside [0, n), matching the limiter detector and what a
-        // downstream decoder sees after the exported last sample.
-        let y1 = 0, y2 = 0, y3 = 0
-        for (let j = 0; j < 12; j++) {
-          const idx = i + j - 6
-          const x = idx < 0 || idx >= n ? 0 : c[idx]
-          y1 += p1[j] * x; y2 += p2[j] * x; y3 += p3[j] * x
-        }
-        const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)
-        if (a1 > peak) peak = a1
-        if (a2 > peak) peak = a2
-        if (a3 > peak) peak = a3
-      }
-    }
+  const CHUNK = 8192
+  for (const c of ch) {
+    const m = new TruePeakMeter()
+    for (let start = 0; start < n; start += CHUNK) m.push(c.subarray(start, Math.min(n, start + CHUNK)))
+    const p = m.finish()
+    if (p > peak) peak = p
   }
   return peak
 }
@@ -337,12 +405,7 @@ function truePeakOf(ch: Float32Array[]): Measure<number> {
   if (len(ch) === 0) return unk("no_samples")
   const peak = truePeakAmplitude(ch)
   return peak > 0
-    ? {
-        kind: "measured",
-        value: r3(20 * Math.log10(peak)),
-        unit: "dBTP",
-        method: "BS.1770-4 Annex 2 4x oversampling, 48-tap polyphase FIR (12 taps/phase, Kaiser-windowed sinc)",
-      }
+    ? { kind: "measured", value: r3(20 * Math.log10(peak)), unit: "dBTP", method: TRUE_PEAK_METHOD }
     : unk("silence")
 }
 
@@ -1472,8 +1535,8 @@ export function verify(channels: Float32Array[], limits: Limits, options: Option
 // gate follows BS.1770-4 (400 ms blocks, 75 % overlap, relative gate applied
 // to absolute-gate survivors only), but clips shorter than one full block
 // report unknown instead of a partial-block value. True peak uses a
-// 48-tap 4-phase Kaiser-windowed-sinc interpolator (BS.1770-5 Annex 2-style,
-// measured). Chroma maps spectral peaks above 60 Hz with triangular cent
+// 128-tap 4-phase Kaiser-windowed-sinc interpolator (see TRUE_PEAK_PHASES;
+// calibrated against FFmpeg ebur128 and a 16x reference). Chroma maps spectral peaks above 60 Hz with triangular cent
 // weights and picks keys by Krumhansl-Kessler correlation plus opening-bass
 // and low-register (<320 Hz) bass-chroma tonic priors to break relative
 // major/minor ties; very low notes below ~2 FFT bins of the 4096 window can

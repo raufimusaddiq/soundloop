@@ -2,9 +2,11 @@
 // measurements. Coincident notes and spectral overlap do not prove audibility.
 import { magnitudes } from "./perception.ts"
 import { EarBank, Masker, MaskingEvidence } from "./hearing.ts"
-import { barAtTick, barStartTick, bpmAtTick, expandScore, isQuietSection, PPQ, scoreFrameToTick, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
+import { barAtTick, barStartTick, bpmAtTick, expandScore, isQuietSection, MAX_TRACKS, PPQ, scoreFrameToTick, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
 import { clipSpan } from "./audioclip.ts"
-import type { Score } from "./types.ts"
+import { isNoteRamp, type Score } from "./types.ts"
+import { closest, recoverable } from "./errors.ts"
+import { disclose, INTENT_HELP, judge, parseIntent, rulesFor, warningText, type Intent, type RuleEvidence, type RuleId } from "./rules.ts"
 
 const BAR = 4 * PPQ
 const round = (x: number) => Math.round(x * 100) / 100
@@ -21,10 +23,13 @@ function asScore(bpm: number | TempoScore): TempoScore {
 
 export function barRange(bpm: number | TempoScore, sr: number, fromBar: number, untilBar: number, origin = 0) {
   if (!Number.isSafeInteger(fromBar) || !Number.isSafeInteger(untilBar) || fromBar < 1 || untilBar <= fromBar)
-    throw Error("Use 1-based bars with untilBar > fromBar (exclusive)")
+    throw recoverable("BAD_BAR_RANGE", "Use 1-based bars with untilBar > fromBar (exclusive)", {
+      entity: { kind: "bars", fromBar, untilBar }, expected: "integers with 1 <= fromBar < untilBar",
+      suggestions: [Number.isSafeInteger(fromBar) && fromBar >= 1 ? `For one bar use fromBar ${fromBar}, untilBar ${fromBar + 1}.` : "Bars start at 1."] })
   const s = asScore(bpm)
   const frame = (bar: number) => scoreTickToFrame(barStartTick(bar, s), s, sr) - origin
-  if (frame(fromBar) < 0) throw Error("Requested bars precede the start of the WAV")
+  if (frame(fromBar) < 0) throw recoverable("BAD_BAR_RANGE", "Requested bars precede the start of the WAV", {
+    entity: { kind: "bars", fromBar, untilBar }, suggestions: ["Check audioStartBar: it names the bar at frame 0 of this WAV."] })
   return { fromFrame: frame(fromBar), untilFrame: frame(untilBar) }
 }
 
@@ -64,11 +69,18 @@ export const profiles = {
 type Profile = keyof typeof profiles
 
 export function listenWindow(ch: Float32Array[], sr: number, fromFrame: number, untilFrame: number, profile: string) {
-  if (!Object.hasOwn(profiles, profile)) throw Error(`Expected profile: ${Object.keys(profiles).join(", ")}`)
+  if (!Object.hasOwn(profiles, profile)) {
+    const hint = closest(String(profile), Object.keys(profiles))
+    throw recoverable("BAD_PROFILE", `Expected profile: ${Object.keys(profiles).join(", ")}`, {
+      entity: { kind: "argument", id: "profile" }, expected: Object.keys(profiles), actual: profile,
+      suggestions: [hint ? `Use profile ${hint}.` : "Omit profile for original."] })
+  }
   if (ch.length < 1 || ch.length > 2 || sr < 8000 || sr > 192000)
     throw Error("Listening checks require mono or stereo at 8–192 kHz")
   if (fromFrame < 0 || untilFrame <= fromFrame || untilFrame > ch[0].length)
-    throw Error("Requested bars must fit the WAV; use a full, timeline-aligned bounce")
+    throw recoverable("BAD_BAR_RANGE", "Requested bars must fit the WAV; use a full, timeline-aligned bounce", {
+      expected: { untilFrame: `<= ${ch[0].length}` }, actual: { fromFrame, untilFrame },
+      suggestions: ["Choose earlier bars, set audioStartBar for an excerpt, or bounce the full master."] })
   if (untilFrame - fromFrame > sr * 32) throw Error("Select at most 32 seconds per check")
   const start = Math.max(0, fromFrame - Math.round(sr / 5))
   let signal = ch.map(c => c.subarray(start, untilFrame))
@@ -116,7 +128,27 @@ function gapStart(ch: Float32Array[], sr: number, lo: number, end: number, thres
   return end - i >= sr * 0.05 ? i : end
 }
 
-export function impact(ch: Float32Array[], sr: number, bpm: number | TempoScore, bar: number, profile = "original", origin = 0, baselineBars = 1, quietSection = false) {
+/** Legacy impact warnings (no intent). Text is stable; evidence comes from rules.ts. */
+const LEGACY_IMPACT: { rule: RuleId; text: (gapMs: number) => string; nullTriggers?: boolean }[] = [
+  { rule: "impact.gap", text: gapMs => `Downbeat follows a ${gapMs} ms gap. Judge sustained lift using baseline, not the raw downbeat delta.` },
+  { rule: "impact.noBaseline", text: () => "No active baseline. Include more build bars.", nullTriggers: true },
+  { rule: "impact.silentDestination", text: () => "Silent destination bar", nullTriggers: true },
+  { rule: "impact.noBarLift", text: () => "Destination bar is no louder than the preceding bar" },
+  { rule: "impact.noAttackLift", text: () => "No full-band attack lift at the downbeat" },
+  { rule: "impact.noBassAttackLift", text: () => "No bass attack lift; check the buildup and tails" },
+]
+/** Which rules each intent evaluates. Rules outside the list are reported as suppressed. */
+const INTENT_RULES: Record<Intent, RuleId[]> = {
+  lift: ["impact.gap", "impact.noBaseline", "impact.silentDestination", "impact.liftExpected", "impact.liftAttackExpected", "impact.noBassAttackLift"],
+  contrast: ["impact.gap", "impact.noBaseline", "impact.contrastExpected"],
+  reduction: ["impact.noBaseline", "impact.reductionExpected"],
+  sustain: ["impact.gap", "impact.noBaseline", "impact.silentDestination", "impact.sustainExpected"],
+  release: ["impact.noBaseline", "impact.releaseExpected"],
+}
+
+export function impact(ch: Float32Array[], sr: number, bpm: number | TempoScore, bar: number, profile = "original", origin = 0, baselineBars = 1,
+  intent?: string, quietSection = false) {
+  const resolved = intent === undefined ? undefined : parseIntent(intent)
   if (bar < 2) throw Error("impact requires bar >= 2 for a preceding bar")
   if (!Number.isSafeInteger(baselineBars) || baselineBars < 1) throw Error("baselineBars must be positive")
   const s = asScore(bpm)
@@ -137,17 +169,50 @@ export function impact(ch: Float32Array[], sr: number, bpm: number | TempoScore,
     return [name, { before, barLiftDb: delta(before, bars[name].after),
       attackLiftDb: delta(before, downbeat[name].after) }]
   }))
+  const changes = bandNames.map(name => baseline[name].barLiftDb).filter((d): d is number => d !== null)
+  const maxBandChangeDb = changes.length ? changes.reduce((m, d) => Math.abs(d) > Math.abs(m) ? d : m, 0) : null
+  // gapMs is 0 when no qualifying gap was found; the rule only measures a real gap.
+  const values: Record<RuleId, number | null> = {
+    "impact.gap": gapMs, "impact.noBaseline": baseline.full.before, "impact.silentDestination": bars.full.after,
+    "impact.noBarLift": bars.full.deltaDb, "impact.noAttackLift": downbeat.full.deltaDb,
+    "impact.noBassAttackLift": downbeat.low.deltaDb,
+    "impact.liftExpected": baseline.full.barLiftDb, "impact.liftAttackExpected": baseline.full.attackLiftDb,
+    "impact.contrastExpected": maxBandChangeDb, "impact.reductionExpected": baseline.full.barLiftDb,
+    "impact.sustainExpected": baseline.full.barLiftDb, "impact.releaseExpected": baseline.full.barLiftDb,
+  } as Record<RuleId, number | null>
+  const nullRule = (id: RuleId) => id === "impact.noBaseline" || id === "impact.silentDestination"
+  const evaluate = (id: RuleId) => {
+    const e = judge(id, values[id], nullRule(id))
+    // Silence rules only fire on null; a measured value always passes.
+    if (nullRule(id) && e.value !== null) return { ...e, status: "pass" as const }
+    // A silent destination is the strongest reduction or release.
+    if ((id === "impact.reductionExpected" || id === "impact.releaseExpected") &&
+      bars.full.after === null && baseline.full.before !== null)
+      return { ...e, status: "pass" as const, note: "destination bar is silent" }
+    return e
+  }
   const warnings: string[] = []
-  if (gapMs) warnings.push(`Downbeat follows a ${gapMs} ms gap. Judge sustained lift using baseline, not the raw downbeat delta.`)
-  if (baseline.full.before === null) warnings.push("No active baseline. Include more build bars.")
-  if (bars.full.after === null) warnings.push("Silent destination bar")
-  if (bars.full.deltaDb !== null && bars.full.deltaDb <= 0) warnings.push("Destination bar is no louder than the preceding bar")
-  if (downbeat.full.deltaDb !== null && downbeat.full.deltaDb <= 0) warnings.push("No full-band attack lift at the downbeat")
-  if (downbeat.low.deltaDb !== null && downbeat.low.deltaDb <= 0) warnings.push("No bass attack lift; check the buildup and tails")
-  const quietRole = quietSection || isQuietSection(s, bar)
-  const filteredWarnings = quietRole ? warnings.filter(w => !w.includes("no louder") && !w.includes("attack lift")) : warnings
+  let rules: RuleEvidence[]
+  let suppressed: { rule: RuleId; reason: string }[] = []
+  if (!resolved) {
+    rules = LEGACY_IMPACT.map(r => evaluate(r.rule))
+    rules.forEach((e, i) => { if (e.status === "warn") warnings.push(LEGACY_IMPACT[i]!.text(gapMs)) })
+  } else {
+    const ids = INTENT_RULES[resolved]
+    rules = ids.map(evaluate)
+    for (const e of rules) if (e.status === "warn")
+      warnings.push(e.rule === "impact.gap" ? LEGACY_IMPACT[0]!.text(gapMs) : warningText(e))
+    suppressed = LEGACY_IMPACT.filter(r => !ids.includes(r.rule)).map(r => ({ rule: r.rule,
+      reason: `Not evaluated for intent ${resolved}: ${INTENT_HELP[resolved]}` }))
+  }
+  // Quiet sections (breakdown/outro/intro/bridge, expectLift:false, lower energyTarget) are not penalized for a missing lift unless an intent was named.
+  const quietRole = !resolved && (quietSection || isQuietSection(s, bar))
+  const kept = quietRole ? warnings.filter(w => !w.includes("no louder") && !w.includes("attack lift")) : warnings
   return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat, sectionRole: section?.role ?? null,
-    baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, warnings: filteredWarnings }
+    baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, maxBandChangeDb, warnings: kept,
+    ...(resolved ? { intent: resolved, ...(intent !== resolved ? { intentAlias: intent } : {}),
+      expectation: INTENT_HELP[resolved], suppressed } : {}),
+    rules }
 }
 
 export function transients(score: Score, ch: Float32Array[], sr: number, track: string,
@@ -156,7 +221,12 @@ export function transients(score: Score, ch: Float32Array[], sr: number, track: 
   const { fromFrame, untilFrame } = barRange(score, sr, fromBar, untilBar, origin)
   const { signal, start } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
   const part = expandScore(score).find(t => t.id === track)
-  if (!part) throw Error(`Unknown track: ${track}`)
+  if (!part) {
+    const ids = score.tracks.map(t => t.id)
+    const hint = closest(track, ids)
+    throw recoverable("BAD_TRACKS", `Unknown track: ${track}`, { entity: { kind: "track", id: track },
+      expected: ids.slice(0, 32), suggestions: [hint ? `Use track ${hint}.` : "Pass a track id from read."] })
+  }
   if (score.tracks.find(t => t.id === track)?.frozen) throw Error("Use the pre-freeze revision for original note timings")
   const filtered = bands(signal, sr)
   const onsets = new Map<number, number>()
@@ -201,12 +271,16 @@ export function translation(ch: Float32Array[], sr: number, fromFrame: number, u
     }
     const level = db(sum / (untilFrame - fromFrame) / (spec.mono ? 1 : ch.length))
     const levelChangeDb = delta(original, level)
+    const cancelled = original !== null && level === null
+    const evidence = cancelled ? { ...judge("translation.cancelled", null, true) } : judge("translation.loss", levelChangeDb)
     return { name, ...spec, rmsDbfs: level, levelChangeDb,
-      warning: original !== null && level === null ? "Signal cancelled" :
-        levelChangeDb !== null && levelChangeDb < -6 ? (name === "mono"
-          ? "Large mono loss; check stereo cancellation" : "Large filtered loss; compare transients and bass harmonics on this profile") : null }
+      warning: cancelled ? "Signal cancelled" :
+        evidence.status === "warn" ? (name === "mono"
+          ? "Large mono loss; check stereo cancellation" : "Large filtered loss; compare transients and bass harmonics on this profile") : null,
+      evidence }
   })
-  return { fromFrame, untilFrame, profiles: results, method: "Unmatched RMS; approximate playback filters, not hardware measurements" }
+  return { fromFrame, untilFrame, profiles: results, method: "Unmatched RMS; approximate playback filters, not hardware measurements",
+    rules: disclose(rulesFor("translation")) }
 }
 
 /** Phase interaction in the actual aligned low-band PCM, not FFT similarity.
@@ -234,7 +308,7 @@ export function phase(a: Float32Array[], b: Float32Array[], sr: number, at: numb
     method: "Aligned post-fader taps. Negative interaction means destructive summation; cancellation flags >3 dB loss. Check before levels for tails. Null means insufficient signal/context or digital zero." }
 }
 
-export function arrangement(score: Score, fromBar: number, untilBar: number, againstBar: number) {
+export function arrangement(score: Score, fromBar: number, untilBar: number, againstBar: number, intent?: string) {
   const length = untilBar - fromBar
   if (length > 32) throw Error("Compare at most 32 bars")
   barRange(score, 48000, fromBar, untilBar)
@@ -248,7 +322,12 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
     const phrase = (bar: number) => {
       const lo = barStartTick(bar, score), hi = barStartTick(bar + length, score)
       return track.notes.filter(n => n.at < hi && n.at + n.duration > lo)
-        .map(n => [n.at - lo, n.duration, n.pitch, n.velocity])
+        .map(n => {
+          const gain = isNoteRamp(n.expression) ? n.expression : undefined
+          return [n.at - lo, n.duration, n.pitch, n.velocity,
+            n.bendCents?.from, n.bendCents?.to, n.bendCents?.at ?? 0, n.bendCents?.ticks,
+            gain?.from, gain?.to, gain?.at ?? 0, gain?.ticks] as const
+        })
     }
     const a = phrase(againstBar), b = phrase(fromBar)
     if (!a.length && !b.length) return []
@@ -260,10 +339,14 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
       firstInsert: first?.type ?? null, mode: first?.params?.mode ?? null,
       onDownbeat: b.some(n => n[0] === 0), firstOnsetTicks: b.find(n => n[0] >= 0)?.[0] ?? null }]
   })
+  const resolved = intent === undefined ? undefined : parseIntent(intent)
+  const repeated = rows.length > 0 && rows.every(r => r.change === "repeated")
   return { fromBar, untilBar, againstBar, length, tracks: rows,
-    warning: rows.length && rows.every(r => r.change === "repeated")
+    // Repetition is the expectation for a sustained section.
+    warning: repeated && resolved !== "sustain"
       ? "All active parts repeat their notes. Check whether automation or sound design supplies the contrast." : null,
-    method: "Expanded score: relative timing, duration, pitch and velocity. Excludes muted and solo-excluded tracks; frozen audio is unknown." }
+    ...(resolved ? { intent: resolved, ...(repeated && resolved === "sustain" ? { note: "Repetition matches intent sustain." } : {}) } : {}),
+    method: "Expanded score: relative timing, duration, pitch, velocity and note ramps. Excludes muted and solo-excluded tracks; frozen audio is unknown." }
 }
 
 /** Describe written parts rather than inferring performers from track names.
@@ -273,8 +356,8 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     assetInfo?: (asset: string) => { frames: number; sampleRate: number } | undefined) {
   if (untilBar !== undefined) barRange(score, 48000, fromBar, untilBar)
   if (!Number.isSafeInteger(fromBar) || fromBar < 1) throw Error("fromBar must be a positive integer")
-  if (tracks && (!tracks.length || tracks.length > 128 || new Set(tracks).size !== tracks.length ||
-    !tracks.every(id => score.tracks.some(t => t.id === id)))) throw Error("Choose 1..128 distinct track IDs")
+  if (tracks && (!tracks.length || tracks.length > MAX_TRACKS || new Set(tracks).size !== tracks.length ||
+    !tracks.every(id => score.tracks.some(t => t.id === id)))) throw Error(`Choose 1..${MAX_TRACKS} distinct track IDs`)
   const start = barStartTick(fromBar, score), end = untilBar === undefined ? Infinity : barStartTick(untilBar, score)
   const solo = score.tracks.some(t => t.solo)
   const tolerance = Math.max(1, Math.round(0.035 * PPQ * bpmAtTick(start, score) / 60))
@@ -338,7 +421,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     return [{ attacks, source: noteSource, row }]
   })
   const pairs = []
-  const selected = parts.slice(0, 128)
+  const selected = parts
   for (const [i, a] of selected.entries()) for (const b of selected.slice(i + 1)) {
     let j = 0, matched = 0, unison = 0, parallel = 0, contrary = 0, stationary = 0
     let prevA = -1, prevB = -1
@@ -382,7 +465,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
       ({ lowMidi: octave * 12, highMidi: Math.min(127, octave * 12 + 11), noteTicks })) }
   return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen, sectionRole: section?.role ?? null,
     density,
-    parts: selected.map(p => p.row), pairs: pairs.slice(0, 128), truncated: parts.length > 128 || pairs.length > 128,
+    parts: selected.map(p => p.row), pairs: pairs.slice(0, 128), truncated: pairs.length > 128,
     method: "Density counts written gates, excluding release and frozen audio; each unmuted AudioClip counts as one gate over its placed span (no register or attacks; a shared asset is a commonSource), to untilBar or last note. Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares the first source (DSP source, or multisampler pack/preset/asset/SFZ), not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
 }
 
@@ -443,12 +526,16 @@ export function masking(taps: Map<string, [Float32Array, Float32Array]>, ids: st
     const sharedBandHz = strongest.shared > 0 ? [edges[index], edges[index + 1]] : null
     const bMinusADb = sharedBandHz ? db(strongest.powerB / strongest.powerA) : null
     const aMaskedByB = aByB.report(), bMaskedByA = bByA.report()
-    const risk = Math.max(aMaskedByB.atRiskShare ?? 0, bMaskedByA.atRiskShare ?? 0)
+    const shares = [aMaskedByB.atRiskShare, bMaskedByA.atRiskShare].filter((x): x is number => typeof x === "number")
+    const directional = judge("masking.directional", shares.length ? Math.max(...shares) : null)
+    const overlapRule = judge("masking.similarity", similarity)
     return { a, b, simultaneousMs: round(together * 1000 / sr), similarity, sharedBandHz, bMinusADb,
       aMaskedByB, bMaskedByA,
-      flag: risk >= 0.25 ? "Check the more exposed part with contribution" :
-        similarity !== null && similarity >= 0.35 ? "Check separation by ear" : null }
+      flag: directional.status === "warn" ? "Check the more exposed part with contribution" :
+        overlapRule.status === "warn" ? "Check separation by ear" : null,
+      evidence: [directional, overlapRule] }
   })
   return { kind: "estimate", pairs: results.sort((x, y) => (y.similarity ?? -1) - (x.similarity ?? -1)),
+    rules: disclose(rulesFor("masking")),
     method: "Post-fader taps. Similarity is normalized spectral overlap. Directional risk is target power below a relative threshold in ERB bands: -6 dB at the masker, -10 dB/ERB upward, -20 downward. Forward trace falls 12 dB per 50 ms; time is relative to the selection. No prior history outside selection, spatial unmasking or SPL calibration. Not proof of inaudibility." }
 }

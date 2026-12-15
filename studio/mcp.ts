@@ -2,6 +2,8 @@
 // only — nothing is logged, stderr stays silent. dispatch() has no stdio of
 // its own so tests can drive it directly; serve() wires it to stdin/stdout.
 
+import { publicError } from "./errors.ts"
+
 export interface McpTool { description: string; inputSchema: Record<string, unknown> }
 export type ToolCall = (name: string, args: Record<string, unknown>) => Promise<unknown>
 
@@ -97,7 +99,20 @@ export async function dispatch(
         })
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e)
-        return ok(id, { content: [{ type: "text", text: sanitize ? sanitize(message) : message }], isError: true })
+        // First text item stays the plain message; structured recovery follows
+        // as a second text item and as structuredContent.error, scrubbed the same way.
+        const clean = (v: unknown): unknown => typeof v === "string" ? (sanitize ? sanitize(v) : v)
+          : Array.isArray(v) ? v.map(clean)
+          : v !== null && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, clean(x)])) : v
+        const error = clean(publicError(e)) as Record<string, unknown>
+        const extra = Object.keys(error).some(k => k !== "code" && k !== "message")
+          || error.code !== "ERROR"
+        return ok(id, {
+          content: [{ type: "text", text: sanitize ? sanitize(message) : message },
+            ...(extra ? [{ type: "text", text: JSON.stringify({ error }) }] : [])],
+          structuredContent: { error },
+          isError: true,
+        })
       }
     }
     default:

@@ -49,6 +49,18 @@ masking; return before/after measurements and the changed IDs.
    names, ranges, units. `mix` gives per-node loudness, peak, clip flag and
    dynamics telemetry in one call; `master {targetLufs}` assists the master
    chain.
+   `mix.dynamics` (and `master.gainReduction.dynamics`) shows where a
+   compressor or limiter reduced gain: rows `[startMs, grDb, atMs, triggerMs]`
+   in latency-aligned time from the selection start, plus peak `clusters`
+   on the master chain. Use `triggerMs` to find the part that demanded the
+   reduction (check it with `mix` on that range or `contribution`), then fix
+   the source or gain staging rather than raising the ceiling. A window list is
+   evidence of where, not proof of audibility.
+   True-peak figures use a 4x meter that matches FFmpeg `ebur128=peak=true`;
+   re-measure old renders, which the earlier meter under-read by up to ~1.4 dB.
+   Scores take up to 128 tracks; `masking` compares at most 16 per call (pass
+   `tracks`, or narrow the bars so the sounding set fits) and `midi` exports
+   at most 16.
 7. Re-render the affected range with `bounce` (use `fromFrame`/`untilFrame`
    or `maxSeconds` to bound it) and re-measure with `inspect`/`compare`.
    Never reuse approximate preview audio for delivery.
