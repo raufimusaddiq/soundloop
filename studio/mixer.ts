@@ -2,6 +2,7 @@
 // premaster and master are implicit nodes; master rack = chain owner "master".
 import { keyNodeId, type DeviceKey } from "./types.ts"
 import { CONTROL_SPEC, isTrackControl } from "./score.ts"
+const hasAudio = (t: { audioClips?: { muted?: boolean }[] }): boolean => t.audioClips?.some((c) => !c.muted) ?? false
 import type { Device, Params, Score, Track } from "./types.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -501,7 +502,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
     }
     const t = n.kind === "track" ? tracks.get(n.id)! : undefined
     const passes = !t?.mute
-    let live = !!t && !n.silent && t.clips.length > 0
+    let live = !!t && !n.silent && (t.clips.length > 0 || hasAudio(t))
     for (const e of ins.get(id) ?? []) {
       if (e.via === "sidechain") continue
       const m = byId.get(e.from)!
@@ -520,7 +521,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
     if (e.via !== "sidechain") continue
     const kt = tracks.get(e.from)
     e.active = kt !== undefined
-      ? !kt.mute && kt.clips.length > 0 && byId.get(e.to)!.live
+      ? !kt.mute && (kt.clips.length > 0 || hasAudio(kt)) && byId.get(e.to)!.live
       : byId.get(e.from)!.live && byId.get(e.to)!.live
   }
 

@@ -26,10 +26,43 @@ export interface Note {
 /** `allowOverlap` permits same-pitch overlap (explicit polyphonic layering). */
 export interface Pattern { id: string; length: number; notes: Note[]; allowOverlap?: boolean }
 export interface Clip { pattern: string; at: number; repeats: number; transpose: number }
+export type FadeCurve = "linear" | "equalPower" | "exp"
+export type WarpMode = "none" | "repitch" | "beats" | "vocal" | "poly"
+/** Timeline audio region. Content-addressed `asset` (WAV 8/16/24/32/float or FLAC) is converted to the session rate at render. */
+export interface AudioClip {
+  id: string
+  asset: string
+  /** `tick`: beat-locked, follows tempoMap/meterMap. `frame`: session-rate frame, survives tempo changes. */
+  anchor: { tick: number } | { frame: number }
+  /** Trim bounds in the asset's own (native-rate) frames; end exclusive. */
+  sourceStartFrame?: number
+  sourceEndFrame?: number
+  gainDb?: number
+  /** Fades, in session-rate output frames. */
+  fadeInFrames?: number
+  fadeOutFrames?: number
+  /** Curve of explicit fades and of automatic overlap crossfades (default equalPower). */
+  fadeCurve?: FadeCurve
+  reverse?: boolean
+  warp?: {
+    mode: WarpMode
+    /** Stretch the selection to exactly this many ticks (tempoMap-aware). */
+    targetTicks?: number
+    /** Semitones, -24..24. Not with mode "none"; with "repitch" only when targetTicks is absent. */
+    pitchSt?: number
+    /** Keep the spectral envelope when pitch-shifting (vocal defaults true, poly false; ignored by repitch/beats). */
+    formantPreserve?: boolean
+  }
+  /** Comping take lane, 0..255 (default 0). Higher lanes win over lower ones where takes overlap. */
+  lane?: number
+  muted?: boolean
+}
 export interface Track {
   id: string
   name: string
   clips: Clip[]
+  /** Audio regions; a track may carry MIDI `clips`, `audioClips` or both (audio-only tracks use `clips: []`). */
+  audioClips?: AudioClip[]
   output?: string
   gainDb?: number
   pan?: number
@@ -53,6 +86,7 @@ export interface FrozenTrack {
   endTick?: number
   bakedTailMs?: number
   clips: Clip[]
+  audioClips?: AudioClip[]
   gainDb?: number
   pan?: number
   bakedAutomation?: AutomationLane[]

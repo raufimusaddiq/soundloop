@@ -410,6 +410,51 @@ soundloop compare-files take-a.wav take-b.wav
   cross-platform device integration are pending; CLAP hosting is the
   delivered plugin path.
 
+## Audio clips, comping and warp
+
+A track may carry MIDI `clips`, `audioClips`, or both; an audio-only track
+(`clips: []`) needs no instrument. Audio renders ahead of the track's insert
+chain. `asset` is a sha256 asset id (WAV 8/16/24/32/float or FLAC, any rate;
+converted to the session rate with the windowed-sinc SRC used by the sampler).
+
+```json
+{ "id": "vox", "asset": "<sha256>", "anchor": { "tick": 3840 },
+  "sourceStartFrame": 0, "sourceEndFrame": 96000, "gainDb": -3,
+  "fadeInFrames": 240, "fadeOutFrames": 480, "fadeCurve": "equalPower",
+  "warp": { "mode": "vocal", "targetTicks": 3840, "pitchSt": -2 }, "lane": 1 }
+```
+
+- `anchor.tick` follows `tempoMap`/`meterMap`; `anchor.frame` is a session-rate
+  frame that survives tempo changes. `sourceStartFrame`/`sourceEndFrame` are
+  in the asset's native frames. Fades are in output frames; curves are
+  `linear`, `equalPower` (default) and `exp`.
+- Comping: unmuted takes on any lane sound. Where two takes overlap partially
+  they crossfade over the overlap (equal power by default). A take contained in
+  another wins if its `lane` is higher (ties: later in the array): the take
+  underneath ducks with a 10 ms crossfade at each edge. A contained take on a
+  lower lane is hidden. `muted: true` removes a take. Adjacent takes that do not
+  overlap are not crossfaded; overlap them or use fades.
+- `warp.mode`: `none`; `repitch` (varispeed, pitch follows the stretch, or
+  `pitchSt` without `targetTicks`); `beats` (onset-segmented WSOLA that keeps
+  attacks); `vocal` (phase vocoder, spectral envelope kept when pitch-shifting,
+  `formantPreserve` default true); `poly` (phase vocoder sharing one phase
+  rotation across channels, so the stereo image survives; `formantPreserve`
+  default false). `targetTicks` makes the clip exactly that long under the
+  tempo map; stretch ratios are limited to 0.1..10, `pitchSt` to ±24.
+- The warp engine is `studio/warp.ts`: pure TypeScript, deterministic,
+  content-addressed result cache keyed on asset, source range, mode, ratio,
+  pitch, formant flag and sample rate. It is **not** Signalsmith Stretch (no
+  upstream headers are vendored); `setWarpBackend` lets a native build replace
+  the kernels without touching callers.
+- `consolidate {track}` bounces the track's AudioClip layer (comp, crossfades,
+  warp, reverse, gain, fades) into one float32 WAV asset and replaces the clips
+  with a single frame-anchored clip. Inserts and fader stay. The baked clip no
+  longer follows tempo. `freeze`/`thaw` also handle audio tracks (MIDI tracks
+  go through `freeze`). `layers` counts each unmuted clip as one gate and
+  reports `audioClips`/`audioAssets` per track.
+- Limits: a muted or soloed-out track drops its audio (no detector-only copy for
+  sidechain keys); the rendered clip layer is held in memory per track.
+
 ## Develop and export MIDI
 
 ```sh

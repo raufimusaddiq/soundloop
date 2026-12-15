@@ -89,7 +89,7 @@ export function stemKeys(
       })
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
-      version: 1, node, choke, rate, frames, meterFrom, meterUntil, bpm: score.bpm, inputs, clips, material,
+      version: 1, node, choke, rate, frames, meterFrom, meterUntil, bpm: score.bpm, inputs, clips, audioClips: track?.audioClips, audioTempo: track?.audioClips?.length ? [score.tempoMap, score.meterMap] : undefined, material,
       targetAutomation: score.automation?.filter((l) => l.target !== undefined),
       assets: score.assets, packages: score.packages, pluginBinaries,
     })).digest("hex"))

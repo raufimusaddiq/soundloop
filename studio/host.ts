@@ -42,7 +42,8 @@ import { harmonicProfile } from "./spectral.ts"
 import { hearing } from "./hearing.ts"
 import { critiqueScore, critiqueSectionRoles } from "./critique.ts"
 import { paletteReport, timbreFingerprint, type TimbreFingerprint } from "./timbre.ts"
-import type { Device, FrozenTrack, Score } from "./types.ts"
+import { audioKey, renderAudioTrack } from "./audioclip.ts"
+import type { AudioClip, Device, FrozenTrack, Score } from "./types.ts"
 
 type Args = Record<string, unknown>
 type Schema = Record<string, string>
@@ -115,12 +116,45 @@ const clipSchema = {
     transpose: { type: "integer", minimum: -127, maximum: 127, description: "semitones added to every note pitch" },
   },
 }
+const audioClipSchema = {
+  type: "object", additionalProperties: false, required: ["id", "asset", "anchor"],
+  description: "timeline audio region; the track needs no instrument. Same-lane/overlapping takes crossfade; higher lane wins over a contained take; muted takes are skipped",
+  properties: {
+    id: idString,
+    asset: { type: "string", pattern: "^[a-f0-9]{64}$", description: "sha256 id of a WAV (8/16/24/32/float) or FLAC asset; converted to the session rate" },
+    anchor: {
+      type: "object", additionalProperties: false, minProperties: 1, maxProperties: 1,
+      description: "{tick} follows tempoMap/meterMap; {frame} is a session-rate frame that survives tempo changes",
+      properties: { tick: { type: "integer", minimum: 0, maximum: MAX_TICK }, frame: { type: "integer", minimum: 0 } },
+    },
+    sourceStartFrame: { type: "integer", minimum: 0, description: "trim start in the asset's native frames" },
+    sourceEndFrame: { type: "integer", minimum: 1, description: "trim end (exclusive) in the asset's native frames" },
+    gainDb: { type: "number", minimum: -120, maximum: 60 },
+    fadeInFrames: { type: "integer", minimum: 0 },
+    fadeOutFrames: { type: "integer", minimum: 0 },
+    fadeCurve: { enum: ["linear", "equalPower", "exp"], description: "explicit fades and overlap crossfades; default equalPower" },
+    reverse: { type: "boolean" },
+    warp: {
+      type: "object", additionalProperties: false, required: ["mode"],
+      description: "none | repitch (varispeed) | beats (transient preserving) | vocal (formant preserving) | poly (stereo-coherent phase vocoder)",
+      properties: {
+        mode: { enum: ["none", "repitch", "beats", "vocal", "poly"] },
+        targetTicks: { type: "integer", minimum: 1, maximum: MAX_TICK, description: "stretch the selection to exactly this many ticks (tempoMap aware)" },
+        pitchSt: { type: "number", minimum: -24, maximum: 24 },
+        formantPreserve: { type: "boolean", description: "vocal defaults true; poly false; ignored by repitch/beats" },
+      },
+    },
+    lane: { type: "integer", minimum: 0, maximum: 255, description: "comping take lane (default 0)" },
+    muted: { type: "boolean" },
+  },
+}
 const trackSchema = {
   type: "object", additionalProperties: false, required: ["id", "name", "clips"],
   properties: {
     id: idString,
     name: { type: "string", minLength: 1, maxLength: 256 },
     clips: { type: "array", items: clipSchema },
+    audioClips: { type: "array", maxItems: 10000, items: audioClipSchema },
     output: { ...nodeId, description: "output node; default premaster" },
     gainDb: { type: "number" },
     pan: { type: "number", minimum: -1, maximum: 1 },
@@ -579,6 +613,7 @@ export const tools: Record<string, McpTool> = {
   "plugins.presetLoad": tool("Load a native preset (loadKey from plugins.presets) into a fresh plugin instance and report the resulting params", { id: "string", loadKey: "string" }),
   "plugins.state": tool("Instantiate a plugin device from the score and capture its state into the project object store (returns sha256 digest)", { ...session, device: "string" }),
   freeze: tool("Render a track tap through its chain to an asset, replace the track with a stock.sampler playing it, and keep the original chain in track.frozen", { ...change, track: "string" }),
+  consolidate: tool("Bounce a track's AudioClip layer (comp lanes, crossfades, warp, reverse, gain, fades) into one content-addressed float32 WAV asset and replace its audioClips with a single frame-anchored clip. Inserts and fader are untouched; the baked clip no longer follows tempo. MIDI tracks: use freeze", { ...change, track: "string" }),
   thaw: tool("Restore a frozen track's original clips, chain and device wiring", { ...change, track: "string" }),
   "preset.save": tool("Save a device's type/params (plus dsl source or plugin state/binaryDigest) as a named user preset; plugin binaryDigest pins the exact binary", { ...session, device: "string", name: "string" }),
   "preset.list": tool("List user presets, optionally filtered by query", { "query?": "string" }),
@@ -957,6 +992,15 @@ export class Soundloop {
     this.packages = new Packages({ cacheDir: join(root, "packages"), registry })
   }
 
+  /** Native length/rate lookup for listening tools; undefined when the asset is not in the library. */
+  private assetInfo(p: Project, revision: string): (asset: string) => { frames: number; sampleRate: number } | undefined {
+    let lib: ReturnType<typeof library> | undefined
+    return (asset) => {
+      lib ??= library(p, revision)
+      return lib.has(asset) ? lib.get(asset) : undefined
+    }
+  }
+
   /** Decoded multisampler packs/SFZ assets for a revision; pack bytes are digest-verified against the project lock. */
   private instruments(p: Project, revision: string, rate: number) {
     return instrumentInputs(p, revision, rate, (lock) => this.packages.read(lock))
@@ -1131,6 +1175,7 @@ export class Soundloop {
       endTick,
       bakedTailMs,
       clips: structuredClone(track.clips),
+      ...(track.audioClips?.length ? { audioClips: structuredClone(track.audioClips) } : {}),
       ...(track.gainDb !== undefined ? { gainDb: track.gainDb } : {}),
       ...(track.pan !== undefined ? { pan: track.pan } : {}),
       ...(bakedAutomation.length
@@ -1143,8 +1188,9 @@ export class Soundloop {
       devicesExisted,
       chainsExisted,
     }
+    const { audioClips: _baked, ...unbaked } = track // the baked sampler already carries the audio layer
     const newTrack = {
-      ...track,
+      ...unbaked,
       clips: [{ pattern: patternId, at: 0, repeats: 1, transpose: 0 }],
       frozen,
     }
@@ -1168,6 +1214,32 @@ export class Soundloop {
     return { revision, track: trackId, asset: assetHash, sampler: samplerId, pattern: patternId }
   }
 
+  private async consolidateTrack(p: Project, a: Args): Promise<unknown> {
+    const trackId = a.track as string, base = a.base as string, requestId = a.requestId as string
+    const score = p.read(base)
+    const track = score.tracks.find((t) => t.id === trackId)
+    if (!track) throw Error(`no track ${trackId}`)
+    if (track.frozen) throw Error(`track ${trackId} is frozen; thaw it first`)
+    if (!track.audioClips?.some((c) => !c.muted))
+      throw Error(`consolidate: track ${trackId} has no sounding audio clips (MIDI tracks: use freeze)`)
+    const sr = 48000
+    const samples = samplerInputs(p, base, sr)
+    const layer = renderAudioTrack(score, track, sr, (asset) => samples.get(audioKey(asset)))!
+    const wav = encodeWav([layer.left, layer.right], sr, "float32")
+    const asset = digest(wav)
+    let clipId = `consolidated-${trackId}`
+    while (track.audioClips.some((c) => c.id === clipId)) clipId += "-x"
+    const clip: AudioClip = { id: clipId, asset, anchor: { frame: layer.start } }
+    const revision = p.editWithAssets({
+      base, requestId,
+      replace: [
+        { kind: "asset", id: asset, hash: asset, meta: { source: "consolidate", role: "consolidated", tags: ["consolidated"] } },
+        { kind: "track", ...track, audioClips: [clip] },
+      ],
+    }, [{ hash: asset, bytes: wav }])
+    return { revision, track: trackId, asset, clip: clipId, startFrame: layer.start, frames: layer.left.length, sampleRate: sr }
+  }
+
   private thawTrack(p: Project, a: Args): unknown {
     const trackId = a.track as string
     const base = a.base as string
@@ -1182,6 +1254,7 @@ export class Soundloop {
       clips: structuredClone(frozen.clips),
     }
     delete restored.frozen
+    if (frozen.audioClips) restored.audioClips = structuredClone(frozen.audioClips)
     delete restored.gainDb
     delete restored.pan
     if (frozen.gainDb !== undefined) restored.gainDb = frozen.gainDb
@@ -1709,7 +1782,7 @@ export class Soundloop {
           durationMs: result.channels[0].length / 48 }, wav)
       }
       case "layers": {
-        const result = listening.layers(p.read(revision), a.fromBar as number | undefined, a.untilBar as number | undefined, a.tracks as string[] | undefined)
+        const result = listening.layers(p.read(revision), a.fromBar as number | undefined, a.untilBar as number | undefined, a.tracks as string[] | undefined, this.assetInfo(p, revision))
         progress.record("layers", true)
         return { revision, ...result }
       }
@@ -1766,6 +1839,7 @@ export class Soundloop {
         return { device: deviceId, plugin: device.plugin, digest: hash, bytes: cap.bytes }
       }
       case "freeze": return this.freezeTrack(p, a)
+      case "consolidate": return this.consolidateTrack(p, a)
       case "thaw": return this.thawTrack(p, a)
       case "preset.save": {
         const runtime = this.pluginRuntime(p)
@@ -2162,7 +2236,7 @@ export class Soundloop {
       if (compare && (a.fromBar === undefined || a.untilBar === undefined || a.againstBar === undefined))
         throw Error("Section comparison requires fromBar, untilBar and againstBar together")
       const arrangement = compare ? listening.arrangement(score, a.fromBar as number, a.untilBar as number, a.againstBar as number) : null
-      const layers = listening.layers(score, a.fromBar as number | undefined, a.untilBar as number | undefined)
+      const layers = listening.layers(score, a.fromBar as number | undefined, a.untilBar as number | undefined, undefined, this.assetInfo(p, revision))
       const review = { checks, arrangement, layers }
       const assessment = a.source === undefined ? undefined : await script(a.source as string, structuredClone(score), structuredClone(review))
       const rubric = assessment as { ok?: boolean; pass?: boolean } | null | undefined
@@ -2195,8 +2269,11 @@ export class Soundloop {
       tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,
       plugins: this.pluginRuntime(p),
     }
+    // Audio clip extents come from the decoded assets, so planning needs them (only decoded when a track has audio clips).
+    const planOptions: BounceOptions = score.tracks.some((t) => t.audioClips?.length)
+      ? { ...options, samples: samplerInputs(p, revision, 48000) } : options
     if (name === "plan") {
-      const plan = bouncePlan(score, options)
+      const plan = bouncePlan(score, planOptions)
       const report = validateMixReport(score, options.plugins)
       progress.record("plan", true)
       return {
@@ -2207,7 +2284,7 @@ export class Soundloop {
     if (name !== "bounce") throw Error(`Unknown command ${name}`)
     const format = a.format ?? "float32"
     if (format !== "pcm24" && format !== "float32") throw Error("Expected pcm24 or float32")
-    const { plan, warning } = planBounce(score, options, a.maxSeconds as number | undefined)
+    const { plan, warning } = planBounce(score, planOptions, a.maxSeconds as number | undefined)
     const checked = progress.read("preflight")?.blocked === false
     const key = digest(canonical({ id, score, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {

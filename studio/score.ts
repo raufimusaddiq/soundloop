@@ -1,4 +1,4 @@
-import { TRACK_CONTROLS, type MeterPoint, type Note, type Pattern, type Score, type ScoreSection, type TempoPoint, type Track, type TrackControl } from "./types.ts"
+import { TRACK_CONTROLS, type AudioClip, type MeterPoint, type Note, type Pattern, type Score, type ScoreSection, type TempoPoint, type Track, type TrackControl } from "./types.ts"
 
 export const PPQ = 960
 
@@ -43,8 +43,11 @@ const KEYS = {
   pattern: ["id", "length", "notes", "allowOverlap"],
   note: ["id", "at", "duration", "pitch", "velocity", "articulation", "legato", "detuneCents", "pan", "expression"],
   "note.expression": ["bend", "pressure", "brightness"],
-  track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "allowOverlap", "frozen"],
+  track: ["id", "name", "clips", "audioClips", "output", "gainDb", "pan", "mute", "solo", "allowOverlap", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
+  audioClip: ["id", "asset", "anchor", "sourceStartFrame", "sourceEndFrame", "gainDb", "fadeInFrames", "fadeOutFrames", "fadeCurve", "reverse", "warp", "lane", "muted"],
+  "audioClip.anchor": ["tick", "frame"],
+  "audioClip.warp": ["mode", "targetTicks", "pitchSt", "formantPreserve"],
   device: ["id", "type", "asset", "source", "patch", "preset", "pack", "sfz", "tables", "plugin", "version", "state", "binaryDigest", "params", "key"],
   "device.key": ["track", "bus", "return", "tap"],
   chain: ["id", "owner", "order"],
@@ -115,6 +118,12 @@ export function checkKnownKeys(score: unknown): void {
     const where = label("track", t)
     checkKeys(t, KEYS.track, where)
     objects(t.clips).forEach((c, i) => checkKeys(c, KEYS.clip, `${where} clip ${i}`))
+    objects(t.audioClips).forEach((c, i) => {
+      const at = `${where} audioClip ${i}`
+      checkKeys(c, KEYS.audioClip, at)
+      checkKeys(c.anchor, KEYS["audioClip.anchor"], `anchor of ${at}`)
+      checkKeys(c.warp, KEYS["audioClip.warp"], `warp of ${at}`)
+    })
   }
   for (const d of objects(s.devices)) {
     const where = label("device", d)
@@ -496,6 +505,7 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
   let count = 0
   for (const row of tracks.values()) {
     const track = row as unknown as Track
+    checkAudioClips(track)
     if (typeof track.name !== "string" || !track.name.trim() || track.name.length > 256)
       throw Error(`Invalid name for ${track.id}`)
     if (!Array.isArray(track.clips)) throw Error(`Expected clips for ${track.id}`)
@@ -542,6 +552,46 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
     }
   }
   return patterns
+}
+
+const WARP_MODES = ["none", "repitch", "beats", "vocal", "poly"]
+function checkAudioClips(track: Track): void {
+  if (track.audioClips === undefined) return
+  if (!Array.isArray(track.audioClips) || track.audioClips.length > 10_000)
+    throw Error(`track ${JSON.stringify(track.id)}: audioClips must be an array of at most 10000 clips`)
+  const ids = new Set<string>()
+  for (const clip of track.audioClips) {
+    const c = asRecord(clip, "audio clip") as unknown as AudioClip
+    const where = `track ${JSON.stringify(track.id)} audio clip ${JSON.stringify(c.id)}`
+    if (typeof c.id !== "string" || !c.id.trim() || ids.has(c.id)) throw Error(`${where}: id must be a unique non-empty string`)
+    ids.add(c.id)
+    if (typeof c.asset !== "string" || !/^[a-f0-9]{64}$/.test(c.asset)) throw Error(`${where}: asset must be a sha256 hex digest`)
+    const anchor = asRecord(c.anchor, `${where} anchor`)
+    if ((anchor.tick === undefined) === (anchor.frame === undefined)) throw Error(`${where}: anchor needs exactly one of tick or frame`)
+    if (anchor.tick !== undefined) integer(anchor.tick, 0, MAX_TICK, `${where}: anchor.tick`)
+    else integer(anchor.frame, 0, Number.MAX_SAFE_INTEGER, `${where}: anchor.frame`)
+    if (c.sourceStartFrame !== undefined) integer(c.sourceStartFrame, 0, Number.MAX_SAFE_INTEGER, `${where}: sourceStartFrame`)
+    if (c.sourceEndFrame !== undefined) integer(c.sourceEndFrame, 1, Number.MAX_SAFE_INTEGER, `${where}: sourceEndFrame`)
+    if ((c.sourceEndFrame ?? Infinity) <= (c.sourceStartFrame ?? 0)) throw Error(`${where}: sourceEndFrame must be greater than sourceStartFrame`)
+    if (c.gainDb !== undefined && (typeof c.gainDb !== "number" || !Number.isFinite(c.gainDb) || c.gainDb < -120 || c.gainDb > 60))
+      throw Error(`${where}: gainDb must be a number in -120..60`)
+    if (c.fadeInFrames !== undefined) integer(c.fadeInFrames, 0, Number.MAX_SAFE_INTEGER, `${where}: fadeInFrames`)
+    if (c.fadeOutFrames !== undefined) integer(c.fadeOutFrames, 0, Number.MAX_SAFE_INTEGER, `${where}: fadeOutFrames`)
+    if (c.fadeCurve !== undefined && !["linear", "equalPower", "exp"].includes(c.fadeCurve)) throw Error(`${where}: fadeCurve must be linear, equalPower or exp`)
+    if (c.reverse !== undefined && typeof c.reverse !== "boolean") throw Error(`${where}: reverse must be a boolean`)
+    if (c.muted !== undefined && typeof c.muted !== "boolean") throw Error(`${where}: muted must be a boolean`)
+    if (c.lane !== undefined) integer(c.lane, 0, 255, `${where}: lane`)
+    const w = c.warp
+    if (w === undefined) continue
+    asRecord(w, `${where} warp`)
+    if (!WARP_MODES.includes(w.mode)) throw Error(`${where}: warp.mode must be one of ${WARP_MODES.join(", ")}`)
+    if (w.targetTicks !== undefined) integer(w.targetTicks, 1, MAX_TICK, `${where}: warp.targetTicks`)
+    if (w.pitchSt !== undefined && (typeof w.pitchSt !== "number" || !Number.isFinite(w.pitchSt) || Math.abs(w.pitchSt) > 24))
+      throw Error(`${where}: warp.pitchSt must be a number in -24..24`)
+    if (w.formantPreserve !== undefined && typeof w.formantPreserve !== "boolean") throw Error(`${where}: warp.formantPreserve must be a boolean`)
+    if (w.mode === "none" && (w.targetTicks !== undefined || (w.pitchSt ?? 0) !== 0)) throw Error(`${where}: warp.mode none cannot stretch or pitch-shift; use repitch, beats, vocal or poly`)
+    if (w.mode === "repitch" && w.targetTicks !== undefined && (w.pitchSt ?? 0) !== 0) throw Error(`${where}: repitch derives pitch from targetTicks; drop pitchSt or targetTicks`)
+  }
 }
 
 export function validateScore(score: unknown): Score {
