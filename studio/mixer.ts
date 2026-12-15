@@ -549,8 +549,10 @@ export function validateMixReport(
   }
 
   const devices = new Map((score.devices ?? []).map((d): [string, Device] => [d.id, d]))
+  const liveIds = new Set<string>()
+  for (const c of score.chains ?? []) for (const id of c.order) liveIds.add(id)
   const frozenIds = new Set<string>()
-  for (const t of score.tracks) for (const id of t.frozen?.chain?.order ?? []) frozenIds.add(id)
+  for (const t of score.tracks) for (const id of t.frozen?.chain?.order ?? []) if (!liveIds.has(id)) frozenIds.add(id)
   const chainOf = new Map<string, number>()
   for (const c of score.chains ?? []) {
     checkNode(c.owner, `chain ${c.id} owner`)

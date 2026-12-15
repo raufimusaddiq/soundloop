@@ -1392,12 +1392,44 @@ export class Soundloop {
       case "freeze": return this.freezeTrack(p, a)
       case "thaw": return this.thawTrack(p, a)
       case "preset.save": {
-        const rec = savePreset(p, this.presetsDir, a.device as string, a.name as string)
-        return { name: rec.name, digest: rec.digest, type: rec.device.type, device: a.device as string }
+        const runtime = this.pluginRuntime(p)
+        const offline = !existsSync(this.pluginInventoryPath)
+        let warnings: string[] = []
+        const rec = savePreset(p, this.presetsDir, a.device as string, a.name as string, {
+          validateScore: (score) => {
+            const report = validateMixReport(score, runtime)
+            if (report.errors.length) throw Error(report.errors.join("; "))
+            warnings = report.warnings
+          },
+        })
+        if (offline) warnings = [...warnings, "offline: no plugin inventory; plugin metadata not verified"]
+        return {
+          name: rec.name, digest: rec.digest, type: rec.device.type, device: a.device as string,
+          ...(offline ? { offline: true } : {}),
+          ...(warnings.length ? { warnings } : {}),
+        }
       }
-      case "preset.apply": return applyPreset(p, this.presetsDir, {
-        base, requestId, device: a.device as string, name: a.name as string,
-      }, this.pluginRuntime(p))
+      case "preset.apply": {
+        const runtime = this.pluginRuntime(p)
+        const offline = !existsSync(this.pluginInventoryPath)
+        let warnings: string[] = []
+        const result = applyPreset(p, this.presetsDir, {
+          base, requestId, device: a.device as string, name: a.name as string,
+        }, {
+          ...runtime,
+          validateCandidate: (candidate) => {
+            const report = validateMixReport(candidate, runtime)
+            if (report.errors.length) throw Error(report.errors.join("; "))
+            warnings = report.warnings
+          },
+        })
+        if (offline) warnings = [...warnings, "offline: no plugin inventory; plugin metadata not verified"]
+        return {
+          ...result,
+          ...(offline ? { offline: true } : {}),
+          ...(warnings.length ? { warnings } : {}),
+        }
+      }
       case "snapshot": return { revision: p.snapshot(a.name as string) }
       case "restore": return { revision: p.restore(a.name as string, base, requestId) }
       case "edit":
@@ -1578,7 +1610,17 @@ export class Soundloop {
     const score = p.read(revision)
     if (name === "ensure") return this.ensure(score)
     if (name === "read") return { revision, score }
-    if (name === "graph") return compileGraph(score, { ...this.pluginRuntime(p), sampleRate: 48000 })
+    if (name === "graph") {
+      const runtime = this.pluginRuntime(p)
+      const offline = !existsSync(this.pluginInventoryPath)
+      const report = validateMixReport(score, runtime)
+      if (report.errors.length) throw Error(report.errors.join("; "))
+      const graph = compileGraph(score, { ...runtime, sampleRate: 48000 })
+      const warnings = offline
+        ? [...report.warnings, "offline: no plugin inventory; plugin metadata not verified"]
+        : report.warnings
+      return { ...graph, ...(offline ? { offline: true } : {}), ...(warnings.length ? { warnings } : {}) }
+    }
     if (name === "midi") return { revision, ...publish(p, encodeMidi(score), "mid") }
     const options: BounceOptions = {
       tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,

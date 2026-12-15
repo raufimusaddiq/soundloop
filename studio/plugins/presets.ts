@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { canonical, type EditInput, type Project } from "../project.ts"
-import type { Device } from "../types.ts"
+import type { Device, Score } from "../types.ts"
 import { PluginError } from "./protocol.ts"
 import { defaultInventoryPath, readInventory, type Inventory } from "./scan.ts"
 import { resolveVerified } from "./resolve.ts"
@@ -79,11 +79,22 @@ function extractDevice(project: Project, d: Device): PresetDevice {
   return out
 }
 
-export function savePreset(project: Project, dir: string, deviceId: string, name: string): PresetRecord {
+export interface SavePresetOptions {
+  validateScore?: (score: Score) => void
+}
+
+export function savePreset(
+  project: Project,
+  dir: string,
+  deviceId: string,
+  name: string,
+  opts: SavePresetOptions = {},
+): PresetRecord {
   validPresetName(name)
   const score = project.read()
   const device = (score.devices ?? []).find((d) => d.id === deviceId)
   if (!device) throw new Error(`no device ${deviceId}`)
+  opts.validateScore?.(score)
   const payload = extractDevice(project, device)
   const digest = sha256(canonical(payload))
   const record: PresetRecord = { format: 1, name, digest, device: payload }
@@ -168,27 +179,42 @@ export interface ApplyPresetOptions {
   inventory?: Inventory
   inventoryPath?: string
   trustedRoots?: string[]
+  validateCandidate?: (score: Score) => void
 }
 
 function verifyPresetBinaryPin(
   existing: Device,
   rec: PresetRecord,
   opts: ApplyPresetOptions,
-): void {
+): string | undefined {
   const pin = rec.device.binaryDigest
-  if (pin === undefined) return
-  if (typeof pin !== "string" || !SHA256_RE.test(pin))
+  if (pin !== undefined && (typeof pin !== "string" || !SHA256_RE.test(pin)))
     throw new PluginError("PLUGIN_MISMATCH", `preset ${JSON.stringify(rec.name)}: invalid binaryDigest ${JSON.stringify(pin)}`, {
       plugin: rec.device.plugin, expected: String(pin), actual: null,
     })
-  const existingPin = (existing as Device & { binaryDigest?: string }).binaryDigest
-  if (existingPin !== undefined && existingPin !== pin) {
+  if (rec.device.type !== "plugin") return undefined
+  const pluginId = rec.device.plugin ?? existing.plugin
+  const existingPin = existing.type === "plugin" ? existing.binaryDigest : undefined
+  if (existingPin !== undefined && pin !== undefined && existingPin !== pin) {
     const plugin = rec.device.plugin ?? existing.plugin
     throw new PluginError(
       "PLUGIN_MISMATCH",
       `[device ${existing.id}, plugin ${plugin}] plugin binary mismatch: expected ${pin}, actual ${existingPin}`,
       { device: existing.id, plugin, expected: pin, actual: existingPin },
     )
+  }
+  let effectivePin = pin
+  if (pin === undefined && existingPin !== undefined) {
+    const samePlugin = rec.device.plugin === undefined || existing.plugin === undefined ||
+      rec.device.plugin === existing.plugin
+    if (!samePlugin) {
+      throw new PluginError(
+        "PLUGIN_MISMATCH",
+        `[device ${existing.id}, plugin ${rec.device.plugin}] preset changes plugin without a binaryDigest and would drop pin ${existingPin}`,
+        { device: existing.id, plugin: rec.device.plugin, expected: existingPin, actual: null },
+      )
+    }
+    effectivePin = existingPin
   }
   let inv = opts.inventory
   if (!inv) {
@@ -197,23 +223,23 @@ function verifyPresetBinaryPin(
       if (existsSync(invPath)) inv = readInventory(invPath)
     } catch { /* no inventory available */ }
   }
-  const pluginId = rec.device.plugin
-  if (!pluginId) return
+  if (!pluginId) return effectivePin
   if (inv) {
     const entry = inv.plugins.find((p) => p.id === pluginId)
     if (entry) {
       resolveVerified(entry, {
         inventory: inv,
-        pinnedDigest: pin,
+        pinnedDigest: effectivePin,
         deviceId: existing.id,
         trustedRoots: opts.trustedRoots,
       })
-      return
+      return effectivePin
     }
   }
   // Without an inventory entry we cannot hash the actual binary. If the target
-  // device already pins a different binary we rejected above; otherwise keep
-  // the pin in the score so later load-time verification still enforces it.
+  // device or preset pins a binary, keep that pin in the score so later
+  // load-time verification still enforces it.
+  return effectivePin
 }
 
 export function applyPreset(
@@ -226,8 +252,7 @@ export function applyPreset(
   const score = project.read(input.base)
   const existing = (score.devices ?? []).find((d) => d.id === input.device)
   if (!existing) throw new Error(`no device ${input.device}`)
-  verifyPresetBinaryPin(existing, rec, opts)
-  verifyAndStorePresetState(project, rec.name, rec.device)
+  const effectivePin = verifyPresetBinaryPin(existing, rec, opts)
   const merged: Device = {
     id: existing.id,
     type: rec.device.type,
@@ -235,10 +260,16 @@ export function applyPreset(
     ...(rec.device.source !== undefined ? { source: rec.device.source } : {}),
     ...(rec.device.plugin !== undefined ? { plugin: rec.device.plugin } : {}),
     ...(rec.device.version !== undefined ? { version: rec.device.version } : {}),
-    ...(rec.device.binaryDigest !== undefined ? { binaryDigest: rec.device.binaryDigest } : {}),
+    ...(effectivePin !== undefined ? { binaryDigest: effectivePin } : {}),
     ...(rec.device.state !== undefined ? { state: rec.device.state } : {}),
     ...(existing.key ? { key: existing.key } : {}),
   }
+  const candidate: Score = {
+    ...score,
+    devices: (score.devices ?? []).map((d) => (d.id === existing.id ? merged : d)),
+  }
+  opts.validateCandidate?.(candidate)
+  verifyAndStorePresetState(project, rec.name, rec.device)
   const revision = project.edit({
     base: input.base, requestId: input.requestId,
     replace: [{ kind: "device", ...merged }],
