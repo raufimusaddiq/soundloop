@@ -37,7 +37,7 @@ const maxDiff = (a: Float32Array, b: Float32Array): number => {
 
 describe("P1-C all stock devices", () => {
   test("21 stock types: catalog parity, finite, block-split invariant, integrity", () => {
-    expect(STOCK_TYPES).toHaveLength(21)
+    expect(STOCK_TYPES).toHaveLength(22)
     for (const t of ["stock.multiband", "stock.deesser", "stock.transient"]) expect(STOCK_TYPES).toContain(t)
     const catalog = deviceCatalog()
     for (const t of STOCK_TYPES) {

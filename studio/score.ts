@@ -44,7 +44,7 @@ const KEYS = {
   note: ["id", "at", "duration", "pitch", "velocity"],
   track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
-  device: ["id", "type", "asset", "source", "patch", "plugin", "version", "state", "binaryDigest", "params", "key"],
+  device: ["id", "type", "asset", "source", "patch", "preset", "pack", "sfz", "plugin", "version", "state", "binaryDigest", "params", "key"],
   "device.key": ["track", "bus", "return", "tap"],
   chain: ["id", "owner", "order"],
   send: ["id", "from", "to", "tap", "gainDb"],
@@ -413,7 +413,7 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
         } else asRecord(entity.params, "params")
         if (typeof entity.type !== "string") throw Error("Expected device type")
         if (entity.asset !== undefined && typeof entity.asset !== "string") throw Error("Expected asset ID")
-        for (const k of ["source", "patch", "plugin", "version", "state", "binaryDigest"] as const)
+        for (const k of ["source", "patch", "preset", "pack", "sfz", "plugin", "version", "state", "binaryDigest"] as const)
           if (entity[k] !== undefined && typeof entity[k] !== "string") throw Error(`Expected device ${k} string`)
         if (entity.binaryDigest !== undefined && !/^[0-9a-f]{64}$/.test(entity.binaryDigest as string))
           throw Error("Expected device binaryDigest sha256 hex")

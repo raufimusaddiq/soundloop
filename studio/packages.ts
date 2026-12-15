@@ -10,22 +10,29 @@
 // rename -> atomic pointer rename. Any failure before the pointer rename leaves
 // the previously activated version untouched.
 import { createHash, randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
 import { lstat, mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { basename, dirname, join, relative, resolve } from "node:path"
 
 export interface PackageVersion {
   version: string
   integrity: string        // "sha256-<64 hex>"
-  license: string          // permissive SPDX id
+  license: string          // SPDX id; code kinds permissive-code only, asset kinds also CC0/CC-BY/Unlicense
+  kind?: PackageKind       // default "code"
+  attribution?: string     // required for CC-BY-* asset packs ("Title by Author, license, URL")
   platform: string         // "linux" | "macos" | "windows" | "any"
   url: string              // https artifact URL
   summary?: string
 }
+export type PackageKind = "code" | "instrument-pack" | "ir-pack" | "sample-pack"
+export interface Attribution { id: string; version: string; kind: PackageKind; license: string; attribution: string }
 export type Registry = Record<string, PackageVersion[]>
 export interface RegistryEntry { id: string; versions: PackageVersion[] }
 export interface LockEntry { id: string; version: string; hash: string } // Score["packages"]
 export interface Installed extends LockEntry {
   license: string
+  kind: PackageKind
+  attribution?: string
   platform: string
   dir: string
   fromCache: boolean
@@ -34,7 +41,12 @@ export interface Installed extends LockEntry {
 const ID = /^[a-z0-9][a-z0-9._-]*$/                 // no slashes, dots or escapes
 const VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/
 const INTEGRITY = /^sha256-[0-9a-f]{64}$/
-const LICENSES = new Set(["MIT", "ISC", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"])
+// Code runs inside the host: permissive code licenses only. Audio assets are data, so
+// public-domain and attribution licenses are allowed there (CC-BY needs recorded attribution).
+const CODE_LICENSES = new Set(["MIT", "ISC", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"])
+const ASSET_LICENSES = new Set([...CODE_LICENSES, "CC0-1.0", "CC-BY-4.0", "CC-BY-3.0", "Unlicense"])
+const KINDS = new Set<PackageKind>(["code", "instrument-pack", "ir-pack", "sample-pack"])
+const needsAttribution = (license: string): boolean => license.startsWith("CC-BY-")
 const STAGING = ".staging"
 const OBJECTS = ".objects"
 const ARTIFACT = "artifact"
@@ -145,7 +157,12 @@ export class Packages {
     if (!v) throw Error(`unknown version ${JSON.stringify(version)} for ${id}`)
     if (!VERSION.test(v.version)) throw Error(`unsafe version string: ${v.version}`)
     if (!INTEGRITY.test(v.integrity)) throw Error(`bad integrity for ${id}@${v.version}`)
-    if (!LICENSES.has(v.license)) throw Error(`non-permissive license for ${id}: ${v.license}`)
+    const kind = v.kind ?? "code"
+    if (!KINDS.has(kind)) throw Error(`unknown package kind for ${id}: ${String(kind)}`)
+    if (!(kind === "code" ? CODE_LICENSES : ASSET_LICENSES).has(v.license))
+      throw Error(`${kind === "code" ? "non-permissive" : "unsupported asset"} license for ${id}: ${v.license}${kind === "code" ? " (code packages must be MIT/ISC/Apache-2.0/BSD)" : ""}`)
+    if (needsAttribution(v.license) && (typeof v.attribution !== "string" || !v.attribution.trim() || v.attribution.length > 1000))
+      throw Error(`${v.license} pack ${id} requires attribution metadata`)
     const url = new URL(v.url) // throws on garbage
     if (url.protocol !== "https:" || !url.hostname) throw Error(`non-https URL for ${id}`)
     return v
@@ -158,8 +175,34 @@ export class Packages {
       if (hex !== v.integrity.slice(7)) return null
       const bytes = await readFile(join(dir, ARTIFACT))
       if (createHash("sha256").update(bytes).digest("hex") !== hex) return null
-      return { id, version: v.version, hash: v.integrity, license: v.license, platform: v.platform, dir, fromCache: true }
+      return this.#installed(id, v, dir, true)
     } catch { return null }
+  }
+
+  #installed(id: string, v: PackageVersion, dir: string, fromCache: boolean): Installed {
+    return { id, version: v.version, hash: v.integrity, license: v.license, kind: v.kind ?? "code",
+      ...(v.attribution !== undefined ? { attribution: v.attribution } : {}), platform: v.platform, dir, fromCache }
+  }
+
+  /** Attribution notices owed for locked packs (CC-BY-*), in lock order. Unresolvable entries are skipped; `ensure` reports those. */
+  attributions(locks: readonly LockEntry[]): Attribution[] {
+    const out: Attribution[] = []
+    for (const k of locks) {
+      try {
+        const v = this.#resolve(k.id, k.version)
+        if (needsAttribution(v.license)) out.push({ id: k.id, version: v.version, kind: v.kind ?? "code", license: v.license, attribution: v.attribution! })
+      } catch { /* not in this registry */ }
+    }
+    return out
+  }
+
+  /** Verified artifact bytes of a locked package: the cache object must re-hash to the lock's pinned digest. */
+  read(lock: LockEntry): Uint8Array {
+    if (!ID.test(lock.id) || !VERSION.test(lock.version) || !INTEGRITY.test(lock.hash)) throw Error(`bad package lock ${lock.id}@${lock.version}`)
+    let bytes: Uint8Array
+    try { bytes = readFileSync(join(this.#cache, lock.id, lock.version, ARTIFACT)) } catch { throw Error(`package not installed: ${lock.id}@${lock.version}`) }
+    if (createHash("sha256").update(bytes).digest("hex") !== lock.hash.slice(7)) throw Error(`package ${lock.id}@${lock.version} does not match its pinned digest`)
+    return bytes
   }
 
   /** True iff an immutable object exists whose artifact re-hashes to hex. */
@@ -243,7 +286,7 @@ export class Packages {
     const hex = v.integrity.slice(7)
     if (await this.#objectOk(join(this.#cache, OBJECTS, hex), hex)) {
       await this.#activate(id, v, hex) // same bytes already cached: activate without downloading
-      return { id, version: v.version, hash: v.integrity, license: v.license, platform: v.platform, dir, fromCache: true }
+      return this.#installed(id, v, dir, true)
     }
     if (this.#offline) throw Error(`offline: not cached: ${id}@${v.version}`)
     const bytes = await this.#fetch(v.url)
@@ -251,7 +294,7 @@ export class Packages {
       throw Error(`digest mismatch for ${id}@${v.version}`)
     await this.#store(hex, bytes)
     await this.#activate(id, v, hex)
-    return { id, version: v.version, hash: v.integrity, license: v.license, platform: v.platform, dir, fromCache: false }
+    return this.#installed(id, v, dir, false)
   }
 
   /**

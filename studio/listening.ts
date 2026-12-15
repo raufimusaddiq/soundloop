@@ -305,9 +305,16 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
       else attacks.push({ at: n.at, pitch: n.pitch })
     }
     const first = devices.get(chains.get(id)?.[0] ?? "")
-    const source = first?.type === "dsl" ? first.source : undefined
+    const sampled = first?.type === "stock.multisampler"
+    const instrument = sampled ? (first.pack !== undefined ? { pack: first.pack } : first.preset !== undefined ? { preset: first.preset }
+      : first.asset !== undefined ? { asset: first.asset } : { sfz: "inline" }) : undefined
+    // Identity of the first sound source: DSP source text, or the multisampler's pack/preset/asset/inline SFZ.
+    const source = first?.type === "dsl" ? first.source
+      : sampled ? (first.pack !== undefined ? `pack:${first.pack}` : first.preset !== undefined ? `preset:${first.preset}`
+        : first.asset !== undefined ? `asset:${first.asset}` : first.sfz !== undefined ? `sfz:${first.sfz}` : undefined)
+      : undefined
     const row = { id, notes: events.length, attacks: attacks.length, low, high, minVelocity, maxVelocity,
-      pan: track.pan ?? 0, firstDevice: first?.plugin ?? first?.type ?? null }
+      pan: track.pan ?? 0, firstDevice: first?.plugin ?? first?.type ?? null, ...(instrument ? { instrument } : {}) }
     return [{ attacks, source, row }]
   })
   const pairs = []
@@ -356,7 +363,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
   return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen, sectionRole: section?.role ?? null,
     density,
     parts: selected.map(p => p.row), pairs: pairs.slice(0, 128), truncated: parts.length > 128 || pairs.length > 128,
-    method: "Density counts written gates, excluding release and frozen audio, to untilBar or last note. Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
+    method: "Density counts written gates, excluding release and frozen audio, to untilBar or last note. Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares the first source (DSP source, or multisampler pack/preset/asset/SFZ), not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
 }
 
 // Compare time-coincident energy, rather than comparing whole-song spectra.

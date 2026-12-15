@@ -13,12 +13,13 @@ import { generateAsset } from "./dsp/generate.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
 import { Jobs, invalidate } from "./jobs.ts"
-import { convolverInputs, importAsset, library, samplerInputs } from "./library.ts"
+import { convolverInputs, importAsset, instrumentInputs, library, samplerInputs } from "./library.ts"
 import { AudioPreview, ImagePreview, type McpTool } from "./mcp.ts"
 import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
+import { decodePack, loadInstrument, type Instrument } from "./sfz.ts"
 import { buildPlugins, hasCCompiler } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { describePlugin, describePluginAll, describePresets, loadPluginPreset } from "./plugins/describe.ts"
@@ -112,7 +113,7 @@ const trackSchema = {
 }
 const deviceSchema = {
   type: "object", additionalProperties: false, required: ["id", "type"],
-  description: "type \"dsl\" requires source or patch; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); stock devices require params.",
+  description: "type \"dsl\" requires source or patch; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); type \"stock.multisampler\" needs exactly one of preset, pack, sfz or asset (an SFZ text asset); stock devices require params.",
   allOf: [
     { if: { properties: { type: { const: "dsl" } }, required: ["type"] }, then: { anyOf: [{ required: ["source"] }, { required: ["patch"] }] } },
     { if: { properties: { type: { const: "plugin" } }, required: ["type"] }, then: { required: ["plugin"] } },
@@ -121,7 +122,10 @@ const deviceSchema = {
   properties: {
     id: idString,
     type: { type: "string", description: "stock device type, \"dsl\" PsychoScript DSP patch, or \"plugin\" CLAP device; call device {} for the catalog" },
-    asset: { type: "string", description: "asset id/hash for stock.sampler or stock.convolver IR" },
+    asset: { type: "string", description: "asset id/hash for stock.sampler, stock.convolver IR, or stock.multisampler SFZ text (import with meta.role \"sfz\")" },
+    preset: { type: "string", description: "stock.multisampler built-in preset: stock.keys (piano-like, keyswitches C0/C#0) or stock.kit (drums: kick 36, snare 38, closed hat 42 chokes open hat 46)" },
+    pack: { type: "string", description: "stock.multisampler: id of an installed instrument-pack that is locked in score.packages (SHA-256 pinned)" },
+    sfz: { type: "string", maxLength: 262144, description: "stock.multisampler: inline SFZ text; samples may be built-in gen/ names or project asset hashes" },
     source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in" },
     patch: { type: "string", description: "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source" },
     plugin: { type: "string", pattern: "^(clap|vst3|lv2):\\S+$", description: "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)" },
@@ -346,6 +350,7 @@ const DEVICE_SUMMARIES: Record<string, string> = {
   "stock.synth": "monophonic subtractive synth voice (waveform, filter, ADSR, glide)",
   "stock.drum": "pitched-noise drum voice (pitch/noise decays)",
   "stock.sampler": "sample player with tuning, attack/release and choke group",
+  "stock.multisampler": "native SFZ v1/v2 multisampler: preset (stock.keys, stock.kit), locked pack, SFZ asset or inline sfz; velocity layers/crossfades, deterministic round-robin, keyswitches, release triggers, choke groups (across tracks too), WAV/FLAC at any rate, hermite or sinc interpolation",
   "stock.gate": "noise gate / chopper",
   "stock.filter": "standalone resonant filter",
   "stock.chorus": "chorus / ensemble modulation",
@@ -478,6 +483,7 @@ export const tools: Record<string, McpTool> = {
       seconds: { type: "number", minimum: 0.05, maximum: 8 },
       chain: { type: "array", items: deviceSchema, maxItems: 16 },
       notes: { type: "array", items: noteSchema, minItems: 1, maxItems: 128 },
+      packages: { type: "array", items: packageSchema, maxItems: 16, description: "lock entries for stock.multisampler chain devices that name a pack" },
     } },
   },
   layers: tool("Written register, shared DSP, pan, onset alignment and melodic motion. Optional [fromBar,untilBar) and up to 128 tracks.", {
@@ -918,6 +924,24 @@ export class Soundloop {
     this.packages = new Packages({ cacheDir: join(root, "packages"), registry })
   }
 
+  /** Decoded multisampler packs/SFZ assets for a revision; pack bytes are digest-verified against the project lock. */
+  private instruments(p: Project, revision: string, rate: number) {
+    return instrumentInputs(p, revision, rate, (lock) => this.packages.read(lock))
+  }
+
+  /** Probe chains may name an installed, locked pack; resolve those against the request's own lock entries. */
+  private probeInstruments(p: Project, revision: string, probe: Probe) {
+    const packs = (probe.chain ?? []).filter((d) => d.type === "stock.multisampler" && d.pack !== undefined)
+    if (!packs.length) return undefined
+    const out = new Map<string, Instrument>()
+    for (const d of packs) {
+      const lock = (probe.packages ?? p.read(revision).packages ?? []).find((k) => k.id === d.pack)
+      if (!lock) throw Error(`probe: pack ${d.pack} is not locked (install it and pass packages, or lock it in the project)`)
+      out.set(d.id, loadInstrument({ ...decodePack(this.packages.read(lock)), name: d.pack! }, 48000))
+    }
+    return out
+  }
+
   private pluginRuntime(p?: Project): PluginRuntimeOptions {
     const inventory = loadInventorySafe(this.pluginInventoryPath)
     return {
@@ -999,7 +1023,7 @@ export class Soundloop {
     const redirectedReturn = new Set(incomingReturns.map((r) => r.id))
     const sr = 48000
     const options: BounceOptions = {
-      tap: trackId, plugins: this.pluginRuntime(p), samples: samplerInputs(p, base, sr),
+      tap: trackId, plugins: this.pluginRuntime(p), samples: samplerInputs(p, base, sr), instruments: this.instruments(p, base, sr),
     }
     // Freeze at the pre-fader post-insert tap: neutralize this track's static
     // fader/pan and target automation during the capture, so they stay in the
@@ -1243,7 +1267,7 @@ export class Soundloop {
     const samples = samplerInputs(p, revision, 48000)
     // One tap at a time: each track's audio is fingerprinted, then released.
     const fingerprints = new Map<string, TimbreFingerprint>()
-    await analyzeEachTap(score, { samples, cache: this.stems, plugins: this.pluginRuntime(p) }, ids,
+    await analyzeEachTap(score, { samples, instruments: this.instruments(p, revision, 48000), cache: this.stems, plugins: this.pluginRuntime(p) }, ids,
       (id, channels, plan) => {
         fingerprints.set(id, timbreFingerprint(channels, plan.sampleRate))
         if (analyzeNotes) cues.set(id, hearing(channels, plan.sampleRate))
@@ -1320,7 +1344,7 @@ export class Soundloop {
     const irAssets = convolverInputs(p, base, 48000)
     // One premaster capture; every loudness iteration runs masterFinish on the cached buffer.
     const capScore = makeScore(initialGain)
-    const cached = await bouncePremaster(capScore, { samples, irAssets, cache: this.stems, plugins: runtime })
+    const cached = await bouncePremaster(capScore, { samples, irAssets, instruments: this.instruments(p, base, 48000), cache: this.stems, plugins: runtime })
     if (!cached) throw Error("master: no premaster to cache (master rack empty)")
     const sr = cached.plan.sampleRate
     const lookaheadMs = typeof initialParams.lookaheadMs === "number" ? initialParams.lookaheadMs : 4
@@ -1618,8 +1642,8 @@ export class Soundloop {
         const score = p.read(revision)
         const plugins = this.pluginRuntime(p)
         const result = name === "probe"
-          ? await probe(score.bpm, a as Probe, { plugins })
-          : await contribution(score, { plugins, samples: samplerInputs(p, revision, 48000) },
+          ? await probe(score.bpm, a as Probe, { plugins, instruments: this.probeInstruments(p, revision, a as Probe) })
+          : await contribution(score, { plugins, samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000) },
             a.fromBar as number, a.untilBar as number, a.node as string | undefined, a.effect as string | undefined)
         const { wav, gainDb } = preview(result.channels)
         const artifact = publish(p, wav, "wav")
@@ -1646,7 +1670,8 @@ export class Soundloop {
         if (p.head() !== revision) throw Object.assign(Error("Session changed during delivery"), { code: "STALE_REVISION" })
         if (!verdicts.some(v => v.check === "truePeakDbtp" || v.check === "samplePeakDbfs") || verdicts.some(v => v.status !== "pass"))
           return { ...status, ready: false, blockers: ["Verification failed on recheck"], next: "verify", verdicts }
-        return { ...status, next: null, verdicts, artifact: { id: audioId, name: `exports/${audioId}.wav`, frames: master.frames, format: master.format } }
+        return { ...status, next: null, verdicts, attributions: this.packages.attributions(p.read(revision).packages ?? []),
+          artifact: { id: audioId, name: `exports/${audioId}.wav`, frames: master.frames, format: master.format } }
       }
       case "generate": {
         const kind = a.kind as string
@@ -1742,7 +1767,10 @@ export class Soundloop {
         const before = a.before as string, after = a.after as string
         return { changes: p.diff(before, after), affected: [...invalidate(p.read(before), p.read(after))] }
       }
-      case "pack": return publish(p, Buffer.from(exportProject(p)), "json")
+      case "pack": {
+        const attributions = this.packages.attributions(p.read(p.head()).packages ?? [])
+        return { ...publish(p, Buffer.from(exportProject(p, attributions)), "json"), attributions }
+      }
       case "samples": return library(p, revision).filter(a.query ?? {})
       case "inspect": case "fingerprint": case "compare": {
         const audioId = a.audio as string
@@ -1873,7 +1901,7 @@ export class Soundloop {
       const at = listening.barRange(score, sr, bar, bar + 1).fromFrame
       const fromFrame = Math.max(0, at - 0.3 * sr)
       const result = await bounceDetailed(score, { fromFrame, untilFrame: at + 0.1 * sr, tap: ids[0],
-        plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, sr) }, ids)
+        plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, sr), instruments: this.instruments(p, revision, sr) }, ids)
       progress.record("phase", true)
       return { revision, bar, a: ids[0], b: ids[1],
         ...listening.phase(result.taps.get(ids[0])!, result.taps.get(ids[1])!, sr, at - fromFrame) }
@@ -1887,7 +1915,7 @@ export class Soundloop {
       const range = listening.barRange(score, 48000, a.fromBar as number, a.untilBar as number)
       if (range.untilFrame - range.fromFrame > 16 * 48000) throw Error("Select at most 16 seconds for masking")
       const result = await bounceDetailed(score, { ...range, tap: ids[0], plugins: this.pluginRuntime(p),
-        samples: samplerInputs(p, revision, 48000) }, ids)
+        samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000) }, ids)
       const pairs = listening.masking(result.taps, ids, result.plan.sampleRate)
       progress.record("masking", true)
       return { revision, ...range, ...pairs }
@@ -1945,6 +1973,7 @@ export class Soundloop {
       }
       options.samples = samplerInputs(p, revision, 48000)
       options.irAssets = convolverInputs(p, revision, 48000)
+      options.instruments = this.instruments(p, revision, 48000)
       options.cache = this.stems
       options.plugins = this.pluginRuntime(p)
       // Single streaming pass: per-node metrics accumulate blockwise and no
@@ -2105,7 +2134,8 @@ export class Soundloop {
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
       const samples = samplerInputs(p, revision, plan.sampleRate)
       const irAssets = convolverInputs(p, revision, plan.sampleRate)
-      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, samples, irAssets, cache: this.stems })
+      const instruments = this.instruments(p, revision, plan.sampleRate)
+      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, samples, irAssets, instruments, cache: this.stems })
       return encodeWav(channels, plan.sampleRate, format)
     } })
     const artifact = await job.done

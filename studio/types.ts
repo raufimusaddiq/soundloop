@@ -49,6 +49,10 @@ export interface Device {
   source?: string
   /** Built-in patch name from studio/dsp/patches/ (e.g. "rhodes_tine"); alternative to inline source. */
   patch?: string
+  /** stock.multisampler: built-in preset name (e.g. "stock.keys"), installed pack id, or inline SFZ text. */
+  preset?: string
+  pack?: string
+  sfz?: string
   plugin?: string
   version?: string
   state?: string

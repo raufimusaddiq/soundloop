@@ -9,6 +9,7 @@ import {
 import { dirname, join } from "node:path"
 import { Project, canonical, validate } from "./project.ts"
 import type { Score } from "./types.ts"
+import type { Attribution } from "./packages.ts"
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 const HEX64 = /^[0-9a-f]{64}$/
@@ -125,6 +126,7 @@ export interface Bundle {
   objects: Record<string, string>   // score hash -> canonical score JSON
   blobs: Record<string, string>     // binary object hash -> base64 bytes (plugin state, metadata…)
   assets: Record<string, string>    // asset hash -> base64 bytes, when present on disk
+  attributions?: Attribution[]      // CC-BY pack notices owed by packages locked in the head score
 }
 
 function strings(value: unknown, label: string): Record<string, string> {
@@ -182,7 +184,7 @@ function referencedObjects(score: Score): { required: Set<string>; candidates: S
 /** Portable handoff: reachable revisions (head + snapshots, closed over
  *  parents), their score objects, and asset bytes found under dir/assets.
  *  Missing assets stay hash references for relinking. No audio is touched. */
-export function exportProject(project: Project): string {
+export function exportProject(project: Project, attributions: Attribution[] = []): string {
   const dir = project.dir
   const manifestFile = join(dir, "project.json")
   if (!existsSync(manifestFile)) throw Error(`no project at ${dir}`)
@@ -251,7 +253,7 @@ export function exportProject(project: Project): string {
     assets[h] = Buffer.from(bytes).toString("base64")
   }
 
-  const bundle: Bundle = { format: 1, head: m.head, snapshots: m.snapshots, revisions, objects, blobs, assets }
+  const bundle: Bundle = { format: 1, head: m.head, snapshots: m.snapshots, revisions, objects, blobs, assets, ...(attributions.length ? { attributions } : {}) }
   return canonical(bundle)
 }
 

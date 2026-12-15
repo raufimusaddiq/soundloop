@@ -10,6 +10,7 @@ import { encodeWav } from "./wav.ts"
 import { bandDifference, harmonicProfile } from "./spectral.ts"
 import { timbreFingerprint } from "./timbre.ts"
 import { hearing, impulseResponse } from "./hearing.ts"
+import { multisamplerInstrument, replayTriggers } from "./sfz.ts"
 
 const sr = 48000
 const db = (amplitude: number) => amplitude > 0 ? +(20 * Math.log10(amplitude)).toFixed(2) : null
@@ -56,7 +57,24 @@ export interface Probe {
   chain?: Device[]
   notes?: Note[]
   seconds?: number
+  /** Pack lock entries for stock.multisampler chain devices that name a pack (bytes come from options.instruments). */
+  packages?: Score["packages"]
 }
+
+/** Which regions each probe note fires (velocity layer, round-robin slot, keyswitch state, release triggers). Pure replay; no audio. */
+function multisamplerReport(devices: Device[], notes: Note[], bpm: number, options: BounceOptions) {
+  const d = devices.find(x => x.type === "stock.multisampler")
+  if (!d) return undefined
+  const inst = options.instruments?.get(d.id) ?? multisamplerInstrument({ id: d.id, preset: d.preset, sfz: d.sfz, pack: d.pack, asset: d.asset }, sr)
+  const secPerTick = 60 / (bpm * PPQ)
+  const ordered = [...notes].sort((a, b) => a.at - b.at)
+  const events = replayTriggers(inst.regions, ordered.map(n => ({ start: n.at, dur: n.duration, pitch: n.pitch, velocity: n.velocity })), 1 / secPerTick)
+  return { device: d.id, instrument: inst.name, regions: inst.regions.length, unsupportedOpcodes: inst.warnings,
+    triggers: events.map(e => ({ note: ordered[e.note]!.id, at: e.frame, on: e.on, pitch: e.pitch, velocity: e.velocity, keyswitch: e.swLast ?? null,
+      regions: e.hits.map(h => ({ sample: h.region.sample, velRange: [h.region.lovel, h.region.hivel], seqPosition: h.region.seqPosition,
+        seqLength: h.region.seqLength, trigger: h.region.trigger, gain: round3(h.gain) })) })) }
+}
+const round3 = (x: number) => Math.round(x * 1000) / 1000
 
 export async function probe(bpm: number, request: Probe, options: BounceOptions) {
   const { seconds = 2, source: rawSource, params, chain = [] } = request
@@ -87,9 +105,11 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
     version: 1, bpm, patterns: [{ id: "probe-pattern", length, notes }],
     tracks: [{ id: "probe-track", name: "Probe", clips: [{ pattern: "probe-pattern", at: 0, repeats: 1, transpose: 0 }] }],
     devices, chains: [{ id: "probe-chain", owner: "probe-track", order: devices.map(d => d.id) }],
+    ...(request.packages?.length ? { packages: request.packages } : {}),
   })
   const report = validateMixReport(score, options.plugins)
   if (report.errors.length) throw Error(report.errors.join("; "))
+  const sampled = multisamplerReport(devices, notes, bpm, options)
   const channels = await bounce(score, { ...options, sampleRate: sr, untilFrame: Math.round(seconds * sr) })
   const { levels, tone, stereo } = inspect(channels, { sampleRate: sr })
   const harmonics = impulse ? null : harmonicProfile(channels, sr, bpm, notes)
@@ -103,7 +123,7 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
   return { channels, metadata: { stimulus: impulse ? "impulse" : "notes", bpm, seconds, levels, tone, stereo,
     hearing: hearing(channels, sr), impulseResponse: impulse ? impulseResponse(channels, sr) : null,
     harmonics, peaks: timbreFingerprint(channels, sr).peaks,
-    integrity: signal, warnings, measurements: "Before preview gain", guide: "synthesis" } }
+    integrity: signal, ...(sampled ? { multisampler: sampled } : {}), warnings, measurements: "Before preview gain", guide: "synthesis" } }
 }
 
 /** Measure the difference at the master, including downstream nonlinearities. */
