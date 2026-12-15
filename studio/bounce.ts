@@ -131,7 +131,7 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   if (!Number.isInteger(sampleRate) || sampleRate < 1 || sampleRate > 384000)
     throw new RangeError(`sampleRate must be an integer in 1..384000, got ${String(sampleRate)}`)
   const expanded = expandScore(score) // validates notation
-  const pluginOpts = options.plugins ? { ...options.plugins, sampleRate } : undefined
+  const pluginOpts = { ...options.plugins, sampleRate }
   const errors = validateMix(score, pluginOpts)
   if (errors.length) throw new Error(errors.join("; "))
   checkPlugins(score, pluginOpts)
@@ -943,7 +943,7 @@ function prepareRender(
 ): RenderPrep {
   const basePlan = bouncePlan(score, options)
   const sr = basePlan.sampleRate
-  const pluginOpts = options.plugins ? { ...options.plugins, sampleRate: sr } : undefined
+  const pluginOpts = { ...options.plugins, sampleRate: sr }
   const graph = compileGraph(score, pluginOpts)
   const nodeById = new Map(graph.nodes.map((n): [string, GraphNode] => [n.id, n]))
   const primary = basePlan.tap
@@ -1643,7 +1643,7 @@ export async function analyzeEachTap(
   consumer: (tap: string, channels: [Float32Array, Float32Array], plan: BouncePlan) => void | Promise<void> = () => {},
 ): Promise<BouncePlan> {
   const base = bouncePlan(score, options)
-  const pluginOpts = options.plugins ? { ...options.plugins, sampleRate: base.sampleRate } : undefined
+  const pluginOpts = { ...options.plugins, sampleRate: base.sampleRate }
   const graph = compileGraph(score, pluginOpts)
   const distinctTaps = new Set(taps)
   if (distinctTaps.size > 1) assertMultiPassPluginsDeterministic(graph, pluginOpts)

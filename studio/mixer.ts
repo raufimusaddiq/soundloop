@@ -211,7 +211,10 @@ const num = (v: number | string | boolean | undefined, def: number): number =>
 // Reported processing latency per instance. Delay echoes and reverb tails are
 // musical, not latency; only limiter lookahead compensates.
 function latencyOf(d: Device, plugins?: PluginRuntimeOptions): number {
-  if (d.type === "stock.limiter") return num(d.params.lookaheadMs, 4)
+  if (d.type === "stock.limiter") {
+    const sr = plugins?.sampleRate ?? 48000
+    return Math.round(num(d.params.lookaheadMs, 4) * sr / 1000) * 1000 / sr
+  }
   if (d.type === "plugin") {
     const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
     return ((entry?.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000)
@@ -417,14 +420,26 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
     e.active = !kt.mute && kt.clips.length > 0 && byId.get(e.to)!.live
   }
 
-  // Latency alignment: cumulative path latency per node, then delay each
-  // contributor so paths merging at one output are time-aligned.
+  // Keys meet the main signal at their consuming insert, not the strip input.
+  const beforeInsert = new Map<string, number>()
+  for (const n of nodes) {
+    let delay = 0
+    for (const d of n.inserts) {
+      beforeInsert.set(d.id, delay)
+      delay += d.latencyMs
+    }
+  }
   for (const id of order) {
     const n = byId.get(id)!
     let up = 0
     for (const e of ins.get(id) ?? []) {
-      if (e.via === "sidechain") continue
-      up = Math.max(up, byId.get(e.from)!.pathMs)
+      if (e.via === "sidechain" && !e.active) continue
+      const lead = e.device ? beforeInsert.get(e.device)! : 0
+      up = Math.max(up, byId.get(e.from)!.pathMs - lead)
+    }
+    for (const e of ins.get(id) ?? []) {
+      const lead = e.device ? beforeInsert.get(e.device)! : 0
+      e.alignmentMs = Math.max(0, up + lead - byId.get(e.from)!.pathMs)
     }
     n.pathMs = up + n.latencyMs
   }
@@ -437,15 +452,6 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   for (const g of groups.values()) {
     const slowest = Math.max(...g.map((n) => n.pathMs))
     for (const n of g) n.alignmentMs = slowest - n.pathMs
-  }
-
-  // Per-edge delay: each edge is delayed so all paths merging at its target
-  // arrive together. Sidechain keys align to the owner's main input so the
-  // detector hears the key exactly when the main signal does; clamped at 0.
-  for (const e of edges) {
-    const main = (ins.get(e.to) ?? []).filter((x) => x.via !== "sidechain")
-    const slowest = main.length ? Math.max(...main.map((x) => byId.get(x.from)!.pathMs)) : 0
-    e.alignmentMs = Math.max(0, slowest - byId.get(e.from)!.pathMs)
   }
 
   return { nodes, edges, order }
