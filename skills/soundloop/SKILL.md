@@ -14,6 +14,10 @@ and asset IDs — no shell, no plugin loading.
 ## Facts first
 
 - Start with `workflow` and use `status {session}` when resuming a project.
+  `lab` lists modeling primitives and performance controls. Test a custom
+  source, stock chain or scanned CLAP device with `probe` before committing.
+  Compare written parts in `layers`, then use `contribution` to audition a
+  track, return or insert in the context of the full mix.
   Capabilities: run `bun run soundloop describe` (machine-readable): `tools`
   (operation names + input schemas), `music` (helper signatures and return
   shapes) and `local` CLI-only commands. Call `schema` for the exact score and
@@ -32,7 +36,7 @@ and asset IDs — no shell, no plugin loading.
 - Measurements: keep project facts, measured features and estimates separate;
   `unknown` is never a pass.
 - Delivered scope: plugin hosting is CLAP-only; VST3/LV2 are detected and
-  reported `UNSUPPORTED` until a C++ toolchain / `lilv` is available.
+  reported `UNSUPPORTED`; these formats have no processing backend.
   `plugins.scan` roots are configured by the host (e.g.
   `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command), never by
   agent path arguments; use `plugins.list`/`plugins.describe`/`plugins.state`.

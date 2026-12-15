@@ -13,6 +13,9 @@ export async function script(source: string, score?: Score, review?: object) {
       score: score ?? null,
       ...(review ? { review } : {}),
       music: {
+        players: Host.fn(([pattern, seed, options]) => music.players(
+          pattern as Parameters<typeof music.players>[0], Number(seed), options as Parameters<typeof music.players>[2])),
+        modulate: Host.fn(([base, routes]) => music.modulate(Number(base), routes as Parameters<typeof music.modulate>[1])),
         chord: Host.fn(([name, options]) => music.chord(
           String(name), (options ?? undefined) as music.ChordOptions | undefined)),
         note: Host.fn(([name, options]) => music.note(

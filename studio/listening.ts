@@ -250,6 +250,73 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
     method: "Expanded score: relative timing, duration, pitch and velocity. Excludes muted and solo-excluded tracks; frozen audio is unknown." }
 }
 
+/** Describe written parts rather than inferring performers from track names.
+ * One representative pitch per attack keeps chords from inflating synchrony. */
+export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: string[]) {
+  if (untilBar !== undefined) barRange(score.bpm, 48000, fromBar, untilBar)
+  if (!Number.isSafeInteger(fromBar) || fromBar < 1) throw Error("fromBar must be a positive integer")
+  if (tracks && (!tracks.length || tracks.length > 32 || new Set(tracks).size !== tracks.length ||
+    !tracks.every(id => score.tracks.some(t => t.id === id)))) throw Error("Choose 1..32 distinct track IDs")
+  const start = (fromBar - 1) * BAR, end = untilBar === undefined ? Infinity : (untilBar - 1) * BAR
+  const solo = score.tracks.some(t => t.solo)
+  const tolerance = Math.round(0.035 * PPQ * score.bpm / 60)
+  const devices = new Map(score.devices?.map(d => [d.id, d]))
+  const chains = new Map(score.chains?.map(c => [c.owner, c.order]))
+  const frozen: string[] = []
+  const parts = expandScore(score).flatMap(({ id, notes }, i) => {
+    const track = score.tracks[i]
+    if (track.mute || (solo && !track.solo) || (tracks && !tracks.includes(id))) return []
+    if (track.frozen) { frozen.push(id); return [] }
+    const events = notes.filter(n => n.at < end && n.at + n.duration > start)
+    if (!events.length) return []
+    const attacks: { at: number; pitch: number }[] = []
+    let low = 127, high = 0, minVelocity = 127, maxVelocity = 0
+    for (const n of events) {
+      low = Math.min(low, n.pitch); high = Math.max(high, n.pitch)
+      minVelocity = Math.min(minVelocity, n.velocity); maxVelocity = Math.max(maxVelocity, n.velocity)
+      if (n.at < start) continue
+      const last = attacks.at(-1)
+      if (last && n.at - last.at <= tolerance) last.pitch = Math.max(last.pitch, n.pitch)
+      else attacks.push({ at: n.at, pitch: n.pitch })
+    }
+    const first = devices.get(chains.get(id)?.[0] ?? "")
+    const source = first?.type === "dsl" ? first.source : undefined
+    const row = { id, notes: events.length, attacks: attacks.length, low, high, minVelocity, maxVelocity,
+      pan: track.pan ?? 0, firstDevice: first?.plugin ?? first?.type ?? null }
+    return [{ attacks, source, row }]
+  })
+  const pairs = []
+  const selected = parts.slice(0, 32)
+  for (const [i, a] of selected.entries()) for (const b of selected.slice(i + 1)) {
+    let j = 0, matched = 0, unison = 0, parallel = 0, contrary = 0, stationary = 0
+    let prevA = -1, prevB = -1
+    for (const x of a.attacks) {
+      while (j < b.attacks.length && b.attacks[j].at < x.at - tolerance) j++
+      const y = b.attacks[j]
+      if (!y || y.at > x.at + tolerance) continue
+      j++
+      if (matched) {
+        const movement = (x.pitch - prevA) * (y.pitch - prevB)
+        if (movement > 0) parallel++
+        else if (movement < 0) contrary++
+        else stationary++
+      }
+      if (x.pitch === y.pitch) unison++
+      prevA = x.pitch; prevB = y.pitch; matched++
+    }
+    const commonSource = !!a.source && a.source === b.source
+    if (!matched && !commonSource) continue
+    pairs.push({ a: a.row.id, b: b.row.id, commonSource, matched, unison,
+      sharedAttackFraction: round(2 * matched / Math.max(1, a.attacks.length + b.attacks.length)),
+      sameDirection: parallel, oppositeDirection: contrary, stationary,
+      sharedSemitones: Math.max(0, Math.min(a.row.high, b.row.high) - Math.max(a.row.low, b.row.low) + 1) })
+  }
+  pairs.sort((a, b) => Number(b.commonSource) - Number(a.commonSource) || b.sharedAttackFraction - a.sharedAttackFraction)
+  return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen,
+    parts: selected.map(p => p.row), pairs: pairs.slice(0, 32), truncated: parts.length > 32 || pairs.length > 32,
+    method: "Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition." }
+}
+
 // Compare time-coincident energy, rather than comparing whole-song spectra.
 // The overlap coefficient sums the smaller normalized power at each FFT bin.
 export function masking(taps: Map<string, [Float32Array, Float32Array]>, ids: string[], sr: number) {

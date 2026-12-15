@@ -42,7 +42,9 @@ export interface PluginOpenResult {
   minFrames: number
 }
 
-const WORKER_FILE = fileURLToPath(new URL("./worker.ts", import.meta.url))
+// Bun emits the secondary entry relative to the common studio/ root.
+const WORKER_FILE = fileURLToPath(new URL(
+  import.meta.url.includes("/$bunfs/") ? "./plugins/worker.js" : "./worker.ts", import.meta.url))
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
 

@@ -1,6 +1,6 @@
 // studio/plugins/scan.ts — inventory scan over CLAP directories (worker per
 // binary with timeout), plus VST3/LV2 format adapters that report UNSUPPORTED
-// with the missing toolchain/library named. Writes inventory.json atomically.
+// without loading the bundles. Writes inventory.json atomically.
 import { createHash, randomUUID } from "node:crypto"
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
@@ -91,7 +91,8 @@ export function defaultClapDirs(): string[] {
   return dirs
 }
 export function defaultVst3Dirs(): string[] {
-  return [join(homedir(), ".vst3"), "/usr/lib/vst3", "/usr/local/lib/vst3"]
+  return [join(homedir(), ".vst3"), "/usr/lib/vst3", "/usr/local/lib/vst3",
+    ...(process.env.VST3_PATH ?? "").split(":").filter(d => d.trim())]
 }
 export function defaultLv2Dirs(): string[] {
   const dirs = [join(homedir(), ".lv2"), "/usr/lib/lv2", "/usr/local/lib/lv2"]
@@ -220,11 +221,11 @@ function findBundles(dir: string, ext: string, out: string[], seen: Set<string>,
   for (const name of entries) {
     const p = join(dir, name)
     let st
-    try { st = statSync(p) } catch { continue }
+    try { st = lstatSync(p) } catch { continue }
+    if (!st.isDirectory() && !st.isFile()) continue
     if (name.endsWith(ext)) {
       const abs = resolve(p)
       if (!seen.has(abs)) { seen.add(abs); out.push(abs) }
-      if (st.isDirectory()) continue // don't descend into a bundle
       continue
     }
     if (st.isDirectory()) findBundles(p, ext, out, seen, depth + 1)
@@ -465,7 +466,7 @@ function unsupportedVst3(bundle: string): PluginInventoryEntry {
     path: bundle,
     kind: "unknown",
     headless: false,
-    reason: "VST3 (C++) host not compiled: missing C++ toolchain (g++/cmake) and VST3 SDK on this machine",
+    reason: "VST3 (C++) host not compiled: this build supports discovery only",
   }
 }
 
@@ -483,7 +484,7 @@ function unsupportedLv2(bundle: string): PluginInventoryEntry {
     path: bundle,
     kind: "unknown",
     headless: false,
-    reason: "LV2 host not built: missing lilv library (lilv/lilv.h, -llilv) and LV2 headers on this machine",
+    reason: "LV2 host not built: this build supports discovery only",
   }
 }
 
@@ -546,7 +547,10 @@ export async function scanPlugins(opts: ScanOptions = {}): Promise<Inventory> {
   const lv2: string[] = []
   for (const d of lv2Dirs) findBundles(d, ".lv2", lv2, lv2Seen)
   for (const b of lv2.sort()) {
-    if (!existsSync(join(b, "manifest.ttl"))) continue
+    try {
+      const manifest = lstatSync(join(b, "manifest.ttl"))
+      if (!manifest.isFile() || manifest.size > 256 * 1024) continue
+    } catch { continue }
     const e = unsupportedLv2(b)
     plugins.set(e.id, e)
   }

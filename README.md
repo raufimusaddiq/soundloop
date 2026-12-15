@@ -21,8 +21,9 @@ signatures and the local-only CLI commands. `schema` returns JSON Schema for
 the full score and for `script`'s `{replace, remove, bpm}` return value;
 unknown fields are rejected. The host stores sessions under `.soundloop/` or
 `SOUNDLOOP_HOME`. Run `bun run build:cli` for a standalone `artifacts/soundloop`
-with the DSP library embedded. The native CLAP worker still needs a separate
-host installation. `soundloop help` and `soundloop help <command>` list usage.
+with the DSP library and plugin bridge worker embedded. CLAP processing also
+requires the native `clap-host` executable in `$SOUNDLOOP_HOME/plugins-build/`
+(default `.soundloop/plugins-build/`). `soundloop help` and `soundloop help <command>` list usage.
 
 `new score.js` and `new -` accept a PsychoScript program. JSON commands
 also accept `@request.json`, `--file request.json`, `-` or `--stdin`.
@@ -53,6 +54,50 @@ For MCP, start `bun studio/cli.ts mcp` from this directory. `create` takes
 PsychoScript source directly. Local-only commands `new`, `import`, `unpack`
 and `monitor` accept paths or device controls outside the MCP interface.
 See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
+
+## Instrument lab
+
+Run `soundloop lab` for the PsychoScript modeling functions, score helpers
+and plugin capabilities. You can build an instrument from an excitation
+signal, a waveguide and resonant modes, or write a stereo processor with
+independent reflection paths. See [DSP primitives](studio/dsp/README.md#modeling-and-space).
+
+`probe` runs a short experiment through the production renderer without
+editing the score or designating a master. This example excites a single
+mode with an impulse and measures its decay:
+
+```sh
+soundloop probe '{"session":"ID","seconds":1,"source":"const delays={m:3}; function process(l,r,p,s,d,ctx){const y=resonate(d.m,l,440,0.6);return [y,y]}"}'
+```
+
+Append `--play` or `--stdout` for local audio. MCP sends a WAV inline.
+To test a voice, supply `function voice(v,p,s,d)` instead. The stimulus
+defaults to A4, held for half the probe. `notes` accepts score notes in ticks
+at the session tempo. Pass `params` to vary controls. `chain` accepts up to
+16 complete device objects in signal order after the optional source,
+including stock processors and scanned CLAP instruments and effects. Use
+`bounce` for project assets, keys, sends and automation.
+
+In a score script, `music.players(pattern, seed, options)` creates independent,
+editable performances. Assign the returned patterns and pan positions to
+tracks and wire `cents` to `tune()` in the voice. `music.modulate(base, routes)`
+combines signed control curves into linear automation points. `lab` lists
+the exact arguments. No sample assets are required.
+
+```sh
+soundloop layers '{"session":"ID","fromBar":1,"untilBar":3}'
+soundloop contribution '{"session":"ID","node":"hall","fromBar":1,"untilBar":3}' --play
+```
+
+`layers` also appears under `review.layers` in preflight scripts. It reports
+shared instrument code, register, coincident attacks and relative pitch motion.
+Use `mix` for individual levels and `contribution` for a controlled A/B at
+the master. The latter plays the full mix, a 250 ms gap, then the same
+passage with the named track, bus or return removed. To bypass a single
+insert instead, supply `effect` with its device ID in place of `node`.
+Bypassing a wet insert on a return can expose its dry input. Both passes
+use the same playback gain and require deterministic live plugins. A measured
+difference doesn't establish how noticeable the change is.
 
 ## From draft to checked master
 
@@ -91,6 +136,9 @@ A custom preflight returning `false`, `{ok:false}` or `{pass:false}` blocks
 delivery. Craft warnings are advisory; these checks don't establish listening
 or creative quality. Specify duration and loudness limits for your brief.
 You can still bounce a preview at any time.
+`review.integrity` reports channel DC means and up to 16 spans of nearly
+constant nonzero signal. `deliver` rechecks for stuck output in 100 ms
+windows, even on older verified files. A DC offset alone is advisory.
 
 ## Score first, then check a transition
 

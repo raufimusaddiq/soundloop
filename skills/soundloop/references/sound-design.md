@@ -13,7 +13,7 @@ level-matched previews.
 
 1. `device {}` lists all stock device types with one-line summaries and param
    names. Plugin hosting is CLAP-only: VST3/LV2 entries are detected and
-   reported `UNSUPPORTED` until a C++ toolchain / `lilv` is available.
+   reported `UNSUPPORTED` (no processing backend).
    `plugins.scan` roots come from host configuration (e.g.
    `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command), not path
    arguments; query plugins by ID with `plugins.list`/`plugins.describe`,
@@ -41,6 +41,25 @@ level-matched previews.
 6. Keep ordered insert chains and bus sends intact (`chains`/`sends` fields
    in `schema`); test sidechain routing when the patch feeds a compressor key
    (`key: {track, tap}` on the device). `edit`/`script` support `kind:"bus"`.
+
+## Building from primitives
+
+- Consult `lab` for excitation, resonance, waveguide, reflection and
+  expression functions. Use `probe {session,source,params,seconds,notes}`
+  with notes across the intended register and dynamics. Probe an effect
+  alone for an impulse response, or append `chain` device objects to hear
+  the interaction. Check `integrity`, tail length and headroom before
+  attaching devices to the score.
+- For multiple performers, `music.players(part,seed,{count,atTicks,
+  durationTicks,velocity,cents,width})` returns editable patterns plus
+  per-player pan and tuning. Connect cents to `tune(v.freq,p.cents)`.
+  Use `music.modulate(base,[{depth,points}])` to combine gestures into
+  a linear automation lane. Keep the choices specific to the performance.
+- Inspect `review.layers` in preflight for shared code, register overlap,
+  synchronized attacks and parallel motion. Decide whether doubling serves
+  the phrase. Compare `contribution` with `node` (track/bus/return) or
+  `effect` (insert ID) on the same bars. Check the difference by listening
+  where possible, not just from the level of the isolated stem.
 
 ## Stopping conditions
 
