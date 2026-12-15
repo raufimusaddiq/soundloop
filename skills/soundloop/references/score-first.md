@@ -26,6 +26,11 @@ part should feel like an entrance, decide what stops or recedes before it.
 }
 ```
 
+Pass `sectionBars` (ordered section starts including 1) to `preflight`,
+`critique` and `fingerprint` to use your own form. The checklist examines
+note activity inside long patterns. A missing cue is a prompt to listen,
+not a requirement to insert a fill.
+
 Check pitches, timing, gaps, sustains and velocity. Inspect the actual device
 chains. Does a long tail overlap the next attack? Is one slow sub voice being
 asked to supply both weight and punch? A single voice can work if its
@@ -48,11 +53,20 @@ and the whole first bar of the new section. Pass the same `revision` and
 - `impact`: for the first bar of the new section, inspect the preceding
   bar vs this bar and the last 55 ms vs the first 30 ms. Look at both
   full-band and bass deltas. If the build is louder and the attack dips,
-  try shortening a tail or leaving space before increasing level.
+  try shortening a tail or leaving space before increasing level. Use
+  `baselineBars` for the whole build. Compare `baseline.full.barLiftDb`
+  (excludes the trailing gap) with `downbeat.full.deltaDb` (includes it).
+  A large attack after silence alone doesn't imply a stronger hook.
 - `transients`: give a track ID and range. Compare the strongest intended
   hits against their immediate context in the **mix**. Other simultaneous
   sounds also contribute. Compare ghost notes separately using velocity.
-  Null deltas mean silence or insufficient context.
+  Null deltas mean silence or insufficient context. `excludeEntry` skips
+  the first bar; `skipGaps` skips hits after quiet lead-ins. `summaryOnly`
+  suppresses individual hits.
+- `phase {session,a,b,bar}`: compare low-band interaction for two track IDs
+  over 100 ms either side of the downbeat. Check `before` for an overlapping
+  tail and `onset` for destructive summation. The test measures aligned
+  post-fader signals, not the master.
 - `masking`: render a bounded range of selected track taps. Inspect the
   shared band, time together and level difference. A positive `bMinusADb`
   means B is stronger in that band. Test suspected masking by changing
@@ -62,7 +76,8 @@ and the whole first bar of the new section. Pass the same `revision` and
   These are simple filters, not measurements of a specific device.
 - `audition`: compare the original passage and a filtered one. MCP returns
   actual WAV audio for an audio-capable client/model, not a listening verdict.
-  On the CLI use `artifact-path` to open the generated clip. If audio input
+  On the CLI use `--play`, pipe `--stdout` to a WAV player, or use
+  `artifact-path` to open the generated clip. If audio input
   isn't available, say so and ask for a listening judgment. Do not claim
   a drop hits or a snare is audible from meter readings alone.
 

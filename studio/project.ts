@@ -16,6 +16,7 @@ export type Entity =
   | ({ kind: "chain" } & NonNullable<Score["chains"]>[number])
   | ({ kind: "send" } & NonNullable<Score["sends"]>[number])
   | ({ kind: "return" } & NonNullable<Score["returns"]>[number])
+  | ({ kind: "bus" } & NonNullable<Score["buses"]>[number])
   | ({ kind: "automation" } & NonNullable<Score["automation"]>[number])
   | ({ kind: "asset" } & NonNullable<Score["assets"]>[number])
   | ({ kind: "package" } & NonNullable<Score["packages"]>[number])
@@ -52,9 +53,9 @@ export class ProjectError extends Error {
   }
 }
 
-const FIELD: Record<EntityKind, keyof Score> = {
+export const FIELD: Record<EntityKind, keyof Score> = {
   pattern: "patterns", track: "tracks", device: "devices", chain: "chains",
-  send: "sends", "return": "returns", automation: "automation", asset: "assets", package: "packages",
+  send: "sends", "return": "returns", bus: "buses", automation: "automation", asset: "assets", package: "packages",
 }
 
 // RFC 8785-shaped canonical JSON: sorted object keys, ES number serialization.
@@ -338,6 +339,13 @@ export class Project {
 
   head(): string {
     return this.manifest().head
+  }
+
+  snapshotRevision(name: string): string {
+    const m = this.manifest()
+    const revision = m.snapshots[asName(name, "snapshot")]
+    if (typeof revision !== "string") throw new ProjectError("UNKNOWN_SNAPSHOT", `no snapshot ${name}`, m.head)
+    return revision
   }
 
   read(revision = this.head()): Score {

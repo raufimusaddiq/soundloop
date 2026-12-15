@@ -179,7 +179,7 @@ const gainDevice = (p: Params): Built => {
   return {
     id: "stock.gain", type: "stock.gain", params: p, latency: 0,
     process(l, r) {
-      const trimDb = num(p, "trimDb", 0)
+      const trimDb = num(p, "trimDb", 0) + num(p, "fadeDb", 0)
       const trim = db(trimDb)
       const width = num(p, "width", 1)
       const mono = bool(p, "mono", false)
@@ -197,7 +197,7 @@ const gainDevice = (p: Params): Built => {
         if (a > peak) peak = a
       }
     },
-    telemetry: () => ({ gainDb: num(p, "trimDb", 0), peak }),
+    telemetry: () => ({ gainDb: num(p, "trimDb", 0) + num(p, "fadeDb", 0), peak }),
   }
 }
 

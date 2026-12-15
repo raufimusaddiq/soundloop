@@ -19,13 +19,20 @@ Use the returned session ID in place of `ID`. Commands take one JSON object;
 signatures and the local-only CLI commands. `schema` returns JSON Schema for
 the full score and for `script`'s `{replace, remove, bpm}` return value;
 unknown fields are rejected. The host stores sessions under `.soundloop/` or
-`SOUNDLOOP_HOME`. `new` requires a PsychoScript file path (`new` with no path
-or a missing file exits non-zero with usage; it does not read stdin or create
-an empty session).
+`SOUNDLOOP_HOME`. Run `bun run build:cli` for a standalone `artifacts/soundloop`
+with the DSP library embedded. The native CLAP worker still needs a separate
+host installation. `soundloop help` and `soundloop help <command>` list usage.
+
+`new score.js` and `new -` accept a PsychoScript program. JSON commands
+also accept `@request.json`, `--file request.json`, `-` or `--stdin`.
+Use those for large edits instead of putting the JSON on the command line.
+The request limit is 8 MiB; PsychoScript source and result are each limited
+to 2 MiB. Files are local CLI inputs only; MCP receives JSON, never paths.
 
 ```sh
 bun run soundloop read '{"session":"ID"}'
 bun run soundloop snapshot '{"session":"ID","name":"A"}'
+bun run soundloop read '{"session":"ID","snapshot":"A"}'
 bun run soundloop plan '{"session":"ID","tap":"premaster"}'
 bun run soundloop device '{}'
 bun run soundloop device '{"type":"stock.delay"}'
@@ -62,17 +69,32 @@ track IDs and WAV digest. For a partial bounce, specify `audioStartBar` (the
 first bar of the WAV; default 1). Pin `revision` when checking a prior take.
 
 ```sh
-soundloop impact '{"session":"ID","audio":"WAV","bar":17}'
-soundloop transients '{"session":"ID","audio":"WAV","track":"snare","fromBar":17,"untilBar":19}'
+soundloop impact '{"session":"ID","audio":"WAV","bar":17,"baselineBars":3}'
+soundloop transients '{"session":"ID","audio":"WAV","track":"snare","fromBar":17,"untilBar":25,"excludeEntry":true,"skipGaps":true,"summaryOnly":true}'
+soundloop phase '{"session":"ID","a":"kick","b":"bass","bar":17}'
 soundloop masking '{"session":"ID","tracks":["snare","keys"],"fromBar":17,"untilBar":19}'
-soundloop translation '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18}'
-soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"profile":"phone"}'
+soundloop translation '{"session":"ID","audio":"WAV"}'
+soundloop fingerprint '{"session":"ID","audio":"WAV","sectionBars":[1,5,13,17,29],"summaryOnly":true}'
+soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"profile":"phone"}' --play
 ```
 
-`masking` renders the selected tracks together (16 seconds maximum); the
-other audio checks read an existing WAV. `audition` returns a clip ID
-and an MCP audio block (up to 12 seconds). An audio-capable client can
-listen to it. [How to interpret these checks](skills/soundloop/references/score-first.md).
+`phase` and `masking` render aligned track taps. The other audio checks read
+an existing WAV. For `critique`, `preflight` and `fingerprint`, supply
+`sectionBars` starting with 1 for the intended form rather than estimated
+boundaries. `impact.baseline.full.barLiftDb` excludes the quiet gap at the
+end of the build. `translation` defaults to the whole WAV.
+
+`audition` returns a clip ID and an MCP audio block (up to 12 seconds).
+Use `--play` with an installed player or `--stdout` to pipe WAV bytes.
+To analyze outside files without importing them or opening a project:
+
+```sh
+soundloop inspect-file master.wav
+soundloop verify-file master.wav '{"maxTruePeakDbtp":-1,"maxEndPeakDbfs":-70}'
+soundloop compare-files take-a.wav take-b.wav
+```
+
+[How to interpret these checks](skills/soundloop/references/score-first.md).
 
 ## Capabilities and limits
 
@@ -106,9 +128,10 @@ listen to it. [How to interpret these checks](skills/soundloop/references/score-
   confined generator code into a WAV asset. `mix`, `timbre`, `palette`,
   `critique` and `master` provide one-call mix analysis, timbre
   fingerprints/similarity, the craft checklist and loudness assist.
-- `bus` entities with sends and returns are supported in full scores, but
-  `bus` is not an `edit`/`script` entity kind yet; author or replace the full
-  score to change buses.
+- `edit` and `script` accept `kind: "bus"`. A single `replace` array can
+  reference tracks, buses, patterns and devices defined later in that array.
+  The complete transaction must validate before the revision advances.
+  `stock.gain.fadeDb` provides a separate −96…0 dB fade without changing trim.
 - `bounce` explicitly requests stock DSP output. Select a track, return,
   `premaster` or `master` tap. Optional `maxSeconds` caps render length
   (default bound 600 s); the response reports `frames`, `durationMs`,
@@ -119,7 +142,10 @@ listen to it. [How to interpret these checks](skills/soundloop/references/score-
   on WAV IDs; inspect/fingerprint/compare are cached per WAV digest in memory
   and under the session's `exports/` directory. `verify` accepts `minLufs`,
   `maxLufs`, `maxTruePeakDbtp`, `maxSamplePeakDbfs`, `minDurationMs`,
-  `maxDurationMs`, `maxTailMs`, `lufsTolerance`. Check the exported WAV with
+  `maxDurationMs`, `maxTrailingSilenceMs`, `maxEndPeakDbfs`, `lufsTolerance`.
+  `maxTailMs` is a compatibility alias for the maximum trailing time at or
+  below −60 dBFS across **all** channels. A zero limit forbids trailing silence;
+  use `maxEndPeakDbfs` for a quiet last 20 ms. Check the exported WAV with
   `verify` for true peak. At zero lookahead the stock limiter controls sample
   peaks only. A final lookahead limiter on `master` can trim the entire export
   to catch peaks at the cut. The trim depends on the window and is not applied

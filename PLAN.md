@@ -64,7 +64,7 @@ targets. See README for native integration and verification limits.
 reports `UNSUPPORTED` until a C++ toolchain / `lilv` is available. Custom DSP
 is delivered via `dsl` (in-process WASM) with the `patches` reference library,
 not the declarative `patch` graph or FAUST front-end below. `bus` entities work
-in full scores but are not `edit`/`script` entity kinds yet. Genre palettes and
+in full scores and in `edit`/`script` transactions. Genre palettes and
 template songs were removed at the producer's request; the taste guide is
 principles-only. See `IMPROVEMENTS.md` Status for done/partial/deferred items
 and the pending six-brief rerun + producer listening review.

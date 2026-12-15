@@ -34,7 +34,7 @@ const dev = (
 
 const STOCK: Record<string, DeviceDescriptor> = {
   "stock.gain": dev("stock.gain", "effect", 2,
-    [P("trimDb", "dB", -24, 24, 0), P("width", "x", 0, 2, 1), B("mono"), B("invertL"), B("invertR")],
+    [P("trimDb", "dB", -24, 24, 0), P("fadeDb", "dB", -96, 0, 0), P("width", "x", 0, 2, 1), B("mono"), B("invertL"), B("invertR")],
     { meters: ["peak", "correlation"] }),
   "stock.eq": dev("stock.eq", "effect", 2,
     [P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 20, 20000, 20000),

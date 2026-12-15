@@ -1,10 +1,8 @@
 // studio/dsp/patches.ts — read-only view of the built-in PsychoScript patch library.
-import { existsSync, readdirSync, readFileSync } from "node:fs"
-import { join } from "node:path"
+import { patchSources } from "./patches.macro.ts" with { type: "macro" }
 import { describeDsl } from "./compiler.ts"
 
-const PATCH_DIR = join(import.meta.dir, "patches")
-const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+const sources = patchSources()
 
 export interface PatchInfo {
   name: string
@@ -34,9 +32,7 @@ function metaFromSource(source: string): { description: string; character?: stri
 export function listPatches(query?: string): PatchInfo[] {
   const q = (query ?? "").trim().toLowerCase()
   const out: PatchInfo[] = []
-  for (const file of readdirSync(PATCH_DIR).filter((f) => f.endsWith(".js")).sort()) {
-    const name = file.replace(/\.js$/, "")
-    const source = readFileSync(join(PATCH_DIR, file), "utf8")
+  for (const [name, source] of Object.entries(sources)) {
     const meta = metaFromSource(source)
     const desc = describeDsl(source)
     const info: PatchInfo = {
@@ -51,11 +47,7 @@ export function listPatches(query?: string): PatchInfo[] {
 }
 
 export function getPatch(name: string): { name: string; source: string } {
-  if (!SAFE_NAME.test(name)) throw new Error(`invalid patch name: ${String(name)}`)
-  const file = join(PATCH_DIR, `${name}.js`)
-  if (!existsSync(file)) {
-    const names = listPatches().map((p) => p.name)
-    throw new Error(`unknown patch ${JSON.stringify(name)}; available: ${names.join(", ")}`)
-  }
-  return { name, source: readFileSync(file, "utf8") }
+  if (!Object.hasOwn(sources, name))
+    throw new Error(`unknown patch ${JSON.stringify(name)}; available: ${Object.keys(sources).join(", ")}`)
+  return { name, source: sources[name] }
 }

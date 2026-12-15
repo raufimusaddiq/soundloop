@@ -221,6 +221,7 @@ function dependents(score: Score): Edge {
   }
   const nodes = new Set<string>(["premaster", "master"])
   for (const t of score.tracks) nodes.add(t.id)
+  for (const b of score.buses ?? []) nodes.add(b.id)
   for (const r of score.returns ?? []) nodes.add(r.id)
   for (const t of score.tracks) add(t.id, t.output && nodes.has(t.output) ? t.output : "premaster")
   const owners = chainOwners(score)
@@ -232,6 +233,7 @@ function dependents(score: Score): Edge {
     }
   }
   for (const s of score.sends ?? []) add(s.from, s.to)
+  for (const b of score.buses ?? []) add(b.id, b.output)
   for (const r of score.returns ?? []) add(r.id, r.output && nodes.has(r.output) ? r.output : "premaster")
   add("premaster", "master")
   return edges
@@ -292,6 +294,11 @@ export function invalidate(before: Score, after: Score): Set<string> {
     if (nc) dirty.add(nc.owner)
   }
   diff(before.automation, after.automation, (o, n) => {
+    for (const [score, target] of [[before, o?.target], [after, n?.target]] as const) {
+      if (!target) continue
+      const id = target.kind === "send" ? score.sends?.find(s => s.id === target.id)?.to : target.id
+      if (id) dirty.add(id)
+    }
     // A retargeted lane moves owners: dirty the old AND the new device's owner.
     for (const dev of [o?.device, n?.device]) {
       const own = dev === undefined ? undefined : owners.get(dev)
@@ -304,6 +311,7 @@ export function invalidate(before: Score, after: Score): Set<string> {
     if (n) dirty.add(n.to)
   })
   diff(before.returns, after.returns, (o, n) => dirty.add((n ?? o)!.id))
+  diff(before.buses, after.buses, (o, n) => dirty.add((n ?? o)!.id))
 
   // Closure over edges of BOTH scores so removals propagate through old edges.
   const gBefore = dependents(before)

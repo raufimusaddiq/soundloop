@@ -5,9 +5,10 @@ import { encodeMidi } from "./midi.ts"
 import type { Score } from "./types.ts"
 
 export async function script(source: string, score?: Score, review?: object) {
-  if (typeof source !== "string" || source.length > 64000) throw Error("Expected up to 64k of PsychoScript")
+  const limit = 2 * 1024 * 1024
+  if (typeof source !== "string" || Buffer.byteLength(source) > limit) throw Error("Expected up to 2 MiB of PsychoScript")
   const vm = Runtime.make({
-    limits: { timeoutMs: 1000, maxOutputBytes: 64000 },
+    limits: { timeoutMs: 1000, maxOutputBytes: limit },
     globals: () => ({
       score: score ?? null,
       ...(review ? { review } : {}),

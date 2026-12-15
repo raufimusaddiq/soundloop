@@ -40,8 +40,7 @@ level-matched previews.
    missing capability (`device {}` shows which stock devices exist).
 6. Keep ordered insert chains and bus sends intact (`chains`/`sends` fields
    in `schema`); test sidechain routing when the patch feeds a compressor key
-   (`key: {track, tap}` on the device). `bus` entities are full-score only:
-   `edit`/`script` entity kinds do not include `bus` yet.
+   (`key: {track, tap}` on the device). `edit`/`script` support `kind:"bus"`.
 
 ## Stopping conditions
 

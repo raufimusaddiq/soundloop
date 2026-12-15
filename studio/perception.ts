@@ -1,3 +1,5 @@
+import { sectionStarts } from "./score.ts"
+
 // Model-free perception (PLAN.md §5): pure DSP measurements over Float32Array
 // channels. No audio I/O, no models, no generation. ponytail: single fixed
 // analysis grid; upgrade path is per-signal window settings when needed.
@@ -745,6 +747,7 @@ export function spectrumColumns(channels: Float32Array[]) {
 
 // ---- Fingerprint / bar-grid structure ------------------------------------
 export interface FingerprintOptions extends Options {
+  sectionBars?: number[]
   /** Tempo in BPM. If omitted, estimated from onsets (fallback: non-bar sections). */
   bpm?: number
   beatsPerBar?: number
@@ -966,7 +969,9 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     bounds.push(i)
   }
   // Merge boundaries closer than barsPerSection to the end (prefer earlier boundary).
-  const starts = [0, ...bounds]
+  const starts = options.sectionBars
+    ? sectionStarts(options.sectionBars, barCount).map(b => b - 1)
+    : [0, ...bounds]
   const sections: FingerprintSection[] = []
   for (let s = 0; s < starts.length; s++) {
     const barFrom = starts[s]
@@ -1288,12 +1293,14 @@ export interface Limits {
   minDurationMs?: number
   maxDurationMs?: number
   maxTailMs?: number
+  maxTrailingSilenceMs?: number
+  maxEndPeakDbfs?: number
   /** Tolerance in LU applied to minLufs/maxLufs (default 0). */
   lufsTolerance?: number
 }
 export interface Verdict { check: string; status: "pass" | "fail" | "unknown"; value?: number; limit?: number; unit?: string; reason?: string }
 
-const LIMIT_KEYS = ["minLufs", "maxLufs", "maxTruePeakDbtp", "maxSamplePeakDbfs", "minDurationMs", "maxDurationMs", "maxTailMs", "lufsTolerance"] as const
+const LIMIT_KEYS = ["minLufs", "maxLufs", "maxTruePeakDbtp", "maxSamplePeakDbfs", "minDurationMs", "maxDurationMs", "maxTailMs", "maxTrailingSilenceMs", "maxEndPeakDbfs", "lufsTolerance"] as const
 const TAIL_THRESHOLD = 10 ** (-60 / 20) // -60 dBFS
 
 export function verify(channels: Float32Array[], limits: Limits, options: Options = {}): Verdict[] {
@@ -1312,17 +1319,21 @@ export function verify(channels: Float32Array[], limits: Limits, options: Option
     throw new TypeError(`limits.lufsTolerance must be >= 0, got ${String(limits.lufsTolerance)}`)
   const tol = limits.lufsTolerance ?? 0
   const ch = prep(channels)
-  const r = inspect(ch, { sampleRate: sr })
+  if (limits.maxTailMs !== undefined && limits.maxTrailingSilenceMs !== undefined)
+    throw Error("Use only maxTrailingSilenceMs or its alias maxTailMs")
+  const levels = levelsOf(ch, sr)
   const n = len(ch)
   const durationMs = r3((n / sr) * 1000)
 
   // Sample peak (dBFS) and trailing silence below -60 dBFS.
-  let peak = 0, lastAbove = -1
+  let peak = 0, lastAbove = -1, endPeak = 0
+  const endStart = n - Math.max(1, Math.round(sr * 0.02))
   for (const c of ch) {
     for (let i = 0; i < n; i++) {
       const a = Math.abs(c[i])
       if (a > peak) peak = a
-      if (a > TAIL_THRESHOLD) lastAbove = i
+      if (a > TAIL_THRESHOLD && i > lastAbove) lastAbove = i
+      if (i >= endStart && a > endPeak) endPeak = a
     }
   }
   const samplePeak: Measure<number> = peak > 0
@@ -1339,16 +1350,26 @@ export function verify(channels: Float32Array[], limits: Limits, options: Option
       ...(m.value === undefined ? { reason: m.reason } : {}),
     })
   }
-  if (limits.minLufs !== undefined) add("lufsMin", r.levels.lufs, limits.minLufs, (v) => v >= limits.minLufs! - tol, "LUFS")
-  if (limits.maxLufs !== undefined) add("lufsMax", r.levels.lufs, limits.maxLufs, (v) => v <= limits.maxLufs! + tol, "LUFS")
-  if (limits.maxTruePeakDbtp !== undefined) add("truePeakDbtp", r.levels.truePeakDbtp, limits.maxTruePeakDbtp, (v) => v <= limits.maxTruePeakDbtp!, "dBTP")
+  if (limits.minLufs !== undefined) add("lufsMin", levels.lufs, limits.minLufs, (v) => v >= limits.minLufs! - tol, "LUFS")
+  if (limits.maxLufs !== undefined) add("lufsMax", levels.lufs, limits.maxLufs, (v) => v <= limits.maxLufs! + tol, "LUFS")
+  if (limits.maxTruePeakDbtp !== undefined) add("truePeakDbtp", levels.truePeakDbtp, limits.maxTruePeakDbtp, (v) => v <= limits.maxTruePeakDbtp!, "dBTP")
   if (limits.maxSamplePeakDbfs !== undefined) add("samplePeakDbfs", samplePeak, limits.maxSamplePeakDbfs, (v) => v <= limits.maxSamplePeakDbfs!, "dBFS")
   const duration: Measure<number> = { kind: "measured", value: durationMs, unit: "ms", method: "samples / sampleRate" }
   if (limits.minDurationMs !== undefined) add("durationMin", duration, limits.minDurationMs, (v) => v >= limits.minDurationMs!, "ms")
   if (limits.maxDurationMs !== undefined) add("durationMax", duration, limits.maxDurationMs, (v) => v <= limits.maxDurationMs!, "ms")
-  if (limits.maxTailMs !== undefined) {
-    const tail: Measure<number> = { kind: "measured", value: tailMs, unit: "ms", method: "trailing samples below -60 dBFS" }
-    add("tail", tail, limits.maxTailMs, (v) => v <= limits.maxTailMs!, "ms")
+  const maxSilence = limits.maxTrailingSilenceMs ?? limits.maxTailMs
+  if (maxSilence !== undefined) {
+    if (maxSilence < 0) throw Error("Maximum trailing silence must be non-negative")
+    out.push({ check: limits.maxTailMs !== undefined ? "tail" : "trailingSilenceMs",
+      status: tailMs <= maxSilence ? "pass" : "fail", value: tailMs, limit: maxSilence, unit: "ms",
+      reason: "Consecutive trailing time at or below -60 dBFS on all channels; zero limit forbids silence" })
+  }
+  if (limits.maxEndPeakDbfs !== undefined) {
+    const limit = limits.maxEndPeakDbfs
+    out.push({ check: "endPeakDbfs", unit: "dBFS", limit,
+      value: endPeak ? r3(20 * Math.log10(endPeak)) : undefined,
+      status: !n ? "unknown" : endPeak <= 10 ** (limit / 20) ? "pass" : "fail",
+      reason: !n ? "no_samples" : endPeak ? "Peak over final 20 ms" : "Final 20 ms are digitally silent" })
   }
   return out
 }

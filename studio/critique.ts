@@ -1,11 +1,13 @@
 // Craft checklist computed purely from score JSON (PLAN §2e). No audio, no
 // imports from mixer.ts: device schema defaults are injected by the caller.
 import type { Note, Pattern, Score } from "./types.ts"
+import { sectionStarts } from "./score.ts"
 import { describeDsl } from "./dsp/compiler.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 
 export type DefaultsLookup = (deviceType: string) => Record<string, unknown> | undefined
 export interface CritiqueOptions {
+  sectionBars?: number[]
   /** Identical 4-bar blocks repeated more than this are flagged (default 4). */
   maxRepeats?: number
   /**
@@ -236,84 +238,44 @@ function isRootPositionBlockTriad(notes: Note[]): boolean {
   return false
 }
 
-function evaluateTransitions(score: Score, evs: Ev[]): { status: CritiqueStatus; evidence: string } {
-  if (!evs.length) return { status: "fail", evidence: "no note events to transition between" }
-  const totalBars = Math.max(...evs.map((e) => Math.floor((e.at + Math.max(1, e.duration) - 1) / BAR) + 1))
-  const trackSet = new Map<number, Set<string>>()
+function evaluateTransitions(evs: Ev[], totalBars: number, provided?: number[]): CritiqueCheck {
+  // A transient track entering for a single bar isn't a new section. Look at
+  // rhythmic changes inside clips, independently of how a producer split them.
+  const starts = provided ? sectionStarts(provided, totalBars).slice(1)
+    : Array.from({ length: Math.max(0, Math.floor((totalBars - 1) / 4)) }, (_, i) => 5 + i * 4)
+  const bars = new Map<number, Map<string, Set<number>>>()
   for (const e of evs) {
-    const b0 = Math.floor(e.at / BAR) + 1
-    const b1 = Math.floor((e.at + Math.max(1, e.duration) - 1) / BAR) + 1
-    for (let b = b0; b <= b1; b++) {
-      let s = trackSet.get(b)
-      if (!s) { s = new Set(); trackSet.set(b, s) }
-      s.add(e.track)
+    const bar = Math.floor(e.at / BAR) + 1
+    if (!bars.has(bar)) bars.set(bar, new Map())
+    const parts = bars.get(bar)!
+    if (!parts.has(e.track)) parts.set(e.track, new Set())
+    // Ignore tiny humanization offsets and stacked notes on a chord attack.
+    parts.get(e.track)!.add(Math.round((e.at % BAR) / (PPQ / 8)))
+  }
+  const marked: string[] = [], unmarked: number[] = []
+  for (const start of starts) {
+    const prev = bars.get(start - 2), last = bars.get(start - 1), next = bars.get(start)
+    const cues: string[] = []
+    for (const [id, hits] of last ?? []) {
+      const prior = prev?.get(id)
+      if (hits.size >= (prior?.size ?? 0) + 2) { cues.push("fill"); break }
+      if (prior && [...hits].some(h => h >= 24 && !prior.has(h))) { cues.push("turnaround"); break }
     }
+    const endsEarly = (parts?: Map<string, Set<number>>) =>
+      !parts?.size || [...parts.values()].every(set => [...set].every(h => h < 28))
+    if (next?.size && endsEarly(last) && !endsEarly(prev))
+      cues.push("onset gap")
+    if ([...(next?.keys() ?? [])].some(id => !last?.has(id))) cues.push("entry")
+    if ([...(last?.keys() ?? [])].some(id => !next?.has(id))) cues.push("exit")
+    if (cues.length) marked.push(`${start}: ${cues.join("+")}`)
+    else unmarked.push(start)
   }
-  interface Run { start: number; end: number; key: string }
-  const runs: Run[] = []
-  for (let b = 1; b <= totalBars; b++) {
-    const key = [...(trackSet.get(b) ?? [])].sort().join(",")
-    const last = runs[runs.length - 1]
-    if (last && last.key === key) last.end = b
-    else runs.push({ start: b, end: b, key })
-  }
-  const barCount = new Map<number, number>()
-  for (const e of evs) {
-    const b = Math.floor(e.at / BAR) + 1
-    barCount.set(b, (barCount.get(b) ?? 0) + 1)
-  }
-  const patByTrackBar = new Map<string, Set<string>>()
-  for (const e of evs) {
-    const b = Math.floor(e.at / BAR) + 1
-    const key = `${e.track}:${b}`
-    let set = patByTrackBar.get(key)
-    if (!set) { set = new Set(); patByTrackBar.set(key, set) }
-    set.add(e.pattern)
-  }
-  let checked = 0, filled = 0
-  const fillBars: number[] = []
-  for (const run of runs) {
-    if (run.end - run.start + 1 < 2) continue
-    checked++
-    const lastBar = run.end
-    let avg = 0
-    for (let b = run.start; b < lastBar; b++) avg += barCount.get(b) ?? 0
-    avg /= Math.max(1, lastBar - run.start)
-    const lastCount = barCount.get(lastBar) ?? 0
-    const prevBar = lastBar - 1
-    const changedPattern = (() => {
-      const tracks = (trackSet.get(lastBar) ?? new Set<string>())
-      for (const tr of tracks) {
-        const lastPats = patByTrackBar.get(`${tr}:${lastBar}`)
-        if (!lastPats || lastPats.size !== 1) continue
-        const lastPat = [...lastPats][0]
-        const prevPats = new Set<string>()
-        for (let b = run.start; b < lastBar; b++) {
-          const ps = patByTrackBar.get(`${tr}:${b}`)
-          if (ps) for (const p of ps) prevPats.add(p)
-        }
-        // a rhythmic pattern switch counts when the track held one pattern
-        // before and introduces a new one in the final bar (not chord cycling)
-        if (prevPats.size === 1 && !prevPats.has(lastPat)) return true
-      }
-      return false
-    })()
-    if ((lastCount >= 1.25 * Math.max(1, avg) && lastCount > avg) || changedPattern) {
-      filled++
-      fillBars.push(lastBar)
-    }
-  }
-  if (checked === 0) return { status: "warn", evidence: "no multi-bar sections to judge transitions" }
-  if (filled === 0) {
-    return {
-      status: "fail",
-      evidence: `no fills or pattern changes in the last bar of ${checked} section(s) (bars ${runs.map((r) => r.end).join(", ")})`,
-    }
-  }
-  return {
-    status: filled === checked ? "pass" : "warn",
-    evidence: `${filled}/${checked} section ends have a fill or change (bars ${fillBars.join(", ")})`,
-  }
+  const basis = provided ? "authored sections" : "estimated four-bar phrases"
+  return { id: "transitions", status: !starts.length ? "unknown" : unmarked.length ? "warn" : "pass",
+    evidence: `${marked.length}/${starts.length} ${basis} with onset cues` +
+      (marked.length ? ` (${marked.slice(0, 24).join("; ")})` : "") +
+      (unmarked.length ? `; no cue at bars ${unmarked.slice(0, 24).join(", ")}` : ""),
+    suggestion: "Check these entrances with impact or audition. Onset gaps are not proof of silence. Supply sectionBars to follow the intended form." }
 }
 
 /**
@@ -540,13 +502,7 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
 
   // 6. Transitions (fills / changes in the last bar of sections).
   {
-    const t = evaluateTransitions(score, evs)
-    checks.push({
-      id: "transitions", status: t.status, evidence: t.evidence,
-      suggestion: t.status === "pass"
-        ? "Fills and turnarounds are marking the phrase boundaries; keep them varied so they do not become a cliché."
-        : "Add a drum fill, a reverse cymbal or a filter sweep in the last bar before each section change so the listener feels the turn coming.",
-    })
+    checks.push(evaluateTransitions(evs, totalBars, options.sectionBars))
   }
 
   // 7. Repetition of identical 4-bar blocks.
@@ -626,7 +582,6 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
             }
             const diff = diffParams(params, {})
             authored.push(`${d.id}(dsl custom ${kind} source${diff.changed.length ? `; ${formatDiff(diff, params)}` : ""})`)
-            details.push(`${d.id}: custom dsl source authored`)
           } else {
             let defaults: Record<string, unknown> = {}
             try {

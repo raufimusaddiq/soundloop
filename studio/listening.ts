@@ -91,25 +91,52 @@ function attack(ch: Bands, sr: number, at: number) {
   return compareWindows(ch, at - Math.round(0.055 * sr), at, at + Math.round(0.030 * sr))
 }
 
-export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number, profile = "original", origin = 0) {
+// Quiet runs at the end of a build can inflate the apparent attack by tens
+// of dB. Report them separately; don't remove ordinary rests inside phrases.
+function gapStart(ch: Float32Array[], sr: number, lo: number, end: number, threshold: number) {
+  const step = Math.max(1, Math.round(sr * 0.005))
+  let i = end
+  while (i > lo) {
+    const prev = Math.max(lo, i - step)
+    if ((rms(ch, prev, i) ?? -Infinity) >= threshold) break
+    i = prev
+  }
+  return end - i >= sr * 0.05 ? i : end
+}
+
+export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number, profile = "original", origin = 0, baselineBars = 1) {
   if (bar < 2) throw Error("impact requires bar >= 2 for a preceding bar")
-  const { fromFrame, untilFrame } = barRange(bpm, sr, bar - 1, bar + 1, origin)
+  if (!Number.isSafeInteger(baselineBars) || baselineBars < 1) throw Error("baselineBars must be positive")
+  const { fromFrame, untilFrame } = barRange(bpm, sr, bar - baselineBars, bar + 1, origin)
   const boundary = tickToFrame((bar - 1) * BAR, bpm, sr)
   const { signal, start, offset } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
   const split = boundary - origin - start
   const filtered = bands(signal, sr)
-  const bars = compareWindows(filtered, offset, split, untilFrame - start)
+  const previous = tickToFrame((bar - 2) * BAR, bpm, sr) - origin - start
+  const bars = compareWindows(filtered, previous, split, untilFrame - start)
   const downbeat = attack(filtered, sr, split)
+  const threshold = Math.max(-60, (rms(signal, offset, split) ?? -Infinity) - 20)
+  const activeEnd = gapStart(signal, sr, offset, split, threshold)
+  const gapMs = round((split - activeEnd) * 1000 / sr)
+  const baseline = Object.fromEntries(bandNames.map(name => {
+    const before = rms(filtered[name], offset, activeEnd)
+    return [name, { before, barLiftDb: delta(before, bars[name].after),
+      attackLiftDb: delta(before, downbeat[name].after) }]
+  }))
   const warnings: string[] = []
+  if (gapMs) warnings.push(`Downbeat follows a ${gapMs} ms gap. Judge sustained lift using baseline, not the raw downbeat delta.`)
+  if (baseline.full.before === null) warnings.push("No active baseline. Include more build bars.")
   if (bars.full.after === null) warnings.push("Silent destination bar")
   if (bars.full.deltaDb !== null && bars.full.deltaDb <= 0) warnings.push("Destination bar is no louder than the preceding bar")
   if (downbeat.full.deltaDb !== null && downbeat.full.deltaDb <= 0) warnings.push("No full-band attack lift at the downbeat")
   if (downbeat.low.deltaDb !== null && downbeat.low.deltaDb <= 0) warnings.push("No bass attack lift; check the buildup and tails")
-  return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat, warnings }
+  return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat,
+    baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, warnings }
 }
 
 export function transients(score: Score, ch: Float32Array[], sr: number, track: string,
-  fromBar: number, untilBar: number, profile = "original", origin = 0) {
+  fromBar: number, untilBar: number, profile = "original", origin = 0,
+  options: { excludeEntry?: boolean; skipGaps?: boolean; summaryOnly?: boolean } = {}) {
   const { fromFrame, untilFrame } = barRange(score.bpm, sr, fromBar, untilBar, origin)
   const { signal, start } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
   const part = expandScore(score).find(t => t.id === track)
@@ -117,15 +144,23 @@ export function transients(score: Score, ch: Float32Array[], sr: number, track: 
   if (score.tracks.find(t => t.id === track)?.frozen) throw Error("Use the pre-freeze revision for original note timings")
   const filtered = bands(signal, sr)
   const onsets = new Map<number, number>()
+  const threshold = Math.max(-60, (rms(signal, fromFrame - start) ?? -Infinity) - 20)
+  let skipped = 0
   for (const n of part.notes) {
     const frame = tickToFrame(n.at, score.bpm, sr) - origin
     if (frame >= fromFrame && frame < untilFrame) onsets.set(n.at, Math.max(n.velocity, onsets.get(n.at) ?? 0))
   }
-  if (onsets.size > 256) throw Error("Select a shorter range (maximum 256 onsets)")
-  const hits = Array.from(onsets, ([tick, velocity]) => {
+  if (onsets.size > (options.summaryOnly ? 2048 : 256)) throw Error("Select a shorter range or request summaryOnly")
+  const hits = Array.from(onsets).flatMap(([tick, velocity]) => {
     const frame = tickToFrame(tick, score.bpm, sr)
-    return { tick, velocity, bar: 1 + Math.floor(tick / BAR), atMs: round(frame * 1000 / sr),
-      attack: attack(filtered, sr, frame - origin - start) }
+    const bar = 1 + Math.floor(tick / BAR)
+    const measured = attack(filtered, sr, frame - origin - start)
+    const afterGap = measured.full.before !== null && measured.full.before < threshold
+    if ((options.excludeEntry && bar === fromBar) || (options.skipGaps && afterGap)) {
+      skipped++
+      return []
+    }
+    return [{ tick, velocity, bar, atMs: round(frame * 1000 / sr), afterGap, attack: measured }]
   })
   const summary = Object.fromEntries(bandNames.map(name => {
     const values = hits.map(h => h.attack[name].deltaDb).filter((d): d is number => d !== null).sort((a, b) => a - b)
@@ -133,21 +168,54 @@ export function transients(score: Score, ch: Float32Array[], sr: number, track: 
     return [name, { measured: values.length, noLift: values.filter(d => d <= 0).length,
       medianDb: values.length ? round((values[i] + values[values.length - 1 - i]) / 2) : null }]
   }))
-  return { track, profile, fromBar, untilBar, ...bandInfo, summary, hits,
+  return { track, profile, fromBar, untilBar, ...bandInfo, included: hits.length, skipped, summary,
+    ...(options.summaryOnly ? {} : { hits }),
     method: "WAV contrast at scheduled onsets, including other simultaneous sounds. Null means silence or incomplete context." }
 }
 
 export function translation(ch: Float32Array[], sr: number, fromFrame: number, untilFrame: number) {
   const original = rms(ch, fromFrame, untilFrame)
   const results = Object.entries(profiles).map(([name, spec]) => {
-    const { signal, offset } = listenWindow(ch, sr, fromFrame, untilFrame, name)
-    const level = rms(signal, offset)
+    let sum = 0
+    if (fromFrame >= untilFrame) throw Error("Expected a nonempty playback range")
+    for (let at = fromFrame; at < untilFrame; at += sr * 8) {
+      const end = Math.min(at + sr * 8, untilFrame)
+      const { signal, offset } = listenWindow(ch, sr, at, end, name)
+      for (const c of signal) for (let i = offset; i < c.length; i++) sum += c[i] * c[i]
+    }
+    const level = db(sum / (untilFrame - fromFrame) / (spec.mono ? 1 : ch.length))
     const levelChangeDb = delta(original, level)
     return { name, ...spec, rmsDbfs: level, levelChangeDb,
       warning: original !== null && level === null ? "Signal cancelled" :
-        levelChangeDb !== null && levelChangeDb < -6 ? "Large level loss; audition this profile" : null }
+        levelChangeDb !== null && levelChangeDb < -6 ? (name === "mono"
+          ? "Large mono loss; check stereo cancellation" : "Large filtered loss; compare transients and bass harmonics on this profile") : null }
   })
   return { fromFrame, untilFrame, profiles: results, method: "Unmatched RMS; approximate playback filters, not hardware measurements" }
+}
+
+/** Phase interaction in the actual aligned low-band PCM, not FFT similarity.
+ * Compare the summed signal to the sum of the individual powers. */
+export function phase(a: Float32Array[], b: Float32Array[], sr: number, at: number) {
+  const lowA = a.map(c => filter(c, sr, 120, false))
+  const lowB = b.map(c => filter(c, sr, 120, false))
+  function measure(start: number, end: number) {
+    if (start < 0 || end > a[0].length || end <= start) return null
+    let aa = 0, bb = 0, ab = 0, sum = 0
+    for (let c = 0; c < lowA.length; c++) for (let i = start; i < end; i++) {
+      const x = lowA[c][i], y = lowB[c][i]
+      aa += x*x; bb += y*y; ab += x*y; sum += (x+y)**2
+    }
+    const n = (end - start) * a.length
+    const both = aa / n > 1e-8 && bb / n > 1e-8
+    return { aDbfs: db(aa / n), bDbfs: db(bb / n), sumDbfs: db(sum / n),
+      correlation: both ? round(ab / Math.sqrt(aa * bb)) : null,
+      interactionDb: both ? db(sum / (aa + bb)) : null,
+      cancellation: both ? sum < 0.5 * (aa + bb) : null }
+  }
+  const before = measure(at - Math.round(0.1 * sr), at)
+  const onset = measure(at, at + Math.round(0.1 * sr))
+  return { before, onset, lowPassHz: 120, windowMs: 100,
+    method: "Aligned post-fader taps. Negative interaction means destructive summation; cancellation flags >3 dB loss. Check before levels for tails. Null means insufficient signal/context or digital zero." }
 }
 
 export function arrangement(score: Score, fromBar: number, untilBar: number, againstBar: number) {

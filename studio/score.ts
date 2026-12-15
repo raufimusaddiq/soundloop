@@ -1,6 +1,14 @@
 import type { Pattern, Score, Track } from "./types.ts"
 
 export const PPQ = 960
+
+/** Authored section starts are 1-based; the last section runs to the end. */
+export function sectionStarts(bars: number[], totalBars: number): number[] {
+  if (!Array.isArray(bars) || bars[0] !== 1 || bars.length > 1024 ||
+    bars.some((bar, i) => !Number.isSafeInteger(bar) || bar > totalBars || (i > 0 && bar <= bars[i - 1])))
+    throw Error(`sectionBars must start at 1 and increase through bar ${totalBars} (max 1024 starts)`)
+  return bars
+}
 const MAX_TICK = 0x0fffffff
 const MAX_NOTES = 100_000
 

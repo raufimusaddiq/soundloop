@@ -13,6 +13,27 @@ tools/call); fast bounces (~10 s for 60 s audio); precise device range errors.
 
 ---
 
+## Candy Reaper: producer and listening-tool feedback
+
+- The producer had to substitute stock devices to run standalone preflight.
+  DSP sources are now embedded at build time. The isolated binary loaded
+  all 22 patches and assessed a custom instrument without a patch directory.
+- Large requests can use stdin or `@file`. A 192,209-byte edit with forward
+  references and a bus committed once. A subsequent bus cycle left the head
+  unchanged. `read` accepts `snapshot` for non-mutating comparisons.
+- The producer and Opus both flagged quiet gaps and false section boundaries.
+  At bar 17, the attack rose 60.15 dB from the preceding 55 ms. Removing the
+  trailing 700 ms gap from the three-bar reference yielded only +0.30 dB of
+  sustained lift. The revised transition check uses note cues, and the shared
+  `sectionBars` input gives preflight and fingerprint the same section map.
+- `phase` measures low-frequency summation; `transients` can skip the first
+  bar and gaps; `translation` measures full songs. Read-only local WAV checks
+  don't touch sessions. `audition --stdout` was decoded as a 180,000-frame
+  mono phone excerpt. Local hardware playback still needs an installed player.
+- The tail limit measures trailing quiet time, not leftover sound. Candy
+  Reaper's last 20 ms are silent. Both channels now contribute to the last
+  audible sample; use `maxEndPeakDbfs` for an ending-level requirement.
+
 ## Final gate review outcome
 
 **Claude Opus Gate 6: engineering PASS at `9ffe138`.** Both Gate 5 conditions
@@ -150,8 +171,6 @@ delivered scope, and wall-clock benchmarks kept separate from correctness tests.
   per-block deadline enforcement remain open (F2/F3 workstream).
 - Plugin hosting is CLAP-only; VST3/LV2 are detection + `UNSUPPORTED` adapters until a
   C++ toolchain (g++/cmake + VST3 SDK) / `lilv` is available.
-- Buses work in full scores and automation targets, but `bus` is not an `edit`/`script`
-  entity kind yet.
 - Freeze/thaw, presets, plugin state pack/import, limiter true-peak/telemetry and
   render memory budget exist but have open review fixes (F4, F7, F8, F10, F11, F14, F22).
 - Monitoring is an opt-in Linux `aplay` preview; native low-latency callback and live

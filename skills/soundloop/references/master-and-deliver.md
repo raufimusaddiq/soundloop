@@ -35,7 +35,8 @@ file, and package the handoff.
    unmapped automation. Reimport and compare tempo events and note positions.
 5. Verify on the exported file, not the setting: `verify` with the returned
    WAV ID and `limits` (`minLufs`, `maxLufs`, `maxTruePeakDbtp`,
-   `maxSamplePeakDbfs`, `minDurationMs`, `maxDurationMs`, `maxTailMs`,
+   `maxSamplePeakDbfs`, `minDurationMs`, `maxDurationMs`, `maxEndPeakDbfs`,
+   `maxTrailingSilenceMs` (formerly `maxTailMs`, zero forbids silence),
    `lufsTolerance`) for each requested limit (loudness, true peak after
    conversion, tail handling). Every checked limit reports pass/fail/unknown;
    `unknown` is never a pass. Flag truncated tails at the export cap.

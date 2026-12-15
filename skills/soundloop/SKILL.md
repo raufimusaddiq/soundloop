@@ -37,8 +37,8 @@ and asset IDs — no shell, no plugin loading.
   agent path arguments; use `plugins.list`/`plugins.describe`/`plugins.state`.
   `freeze`/`thaw`, `preset.save`/`preset.list`/`preset.apply`, `generate`,
   `dsl`, `patches`/`patch`, `mix`, `timbre`, `palette`, `critique` and `master`
-  exist. `bus` is not an `edit`/`script` entity kind yet: buses can only be
-  changed in full scores. Genre palettes and template songs were removed; the
+  exist. Use `kind:"bus"` in `edit` or `script`. For large CLI requests use
+  `edit @request.json` or `edit -` with stdin. Genre palettes and template songs were removed; the
   taste reference is principles-only.
 
 ## Working loop

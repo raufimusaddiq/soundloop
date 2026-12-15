@@ -8,8 +8,9 @@ import { dispatch } from "./mcp.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 
 type Act = { op: "review" } | { op: "vary"; semitones: number } | { op: "audition" }
+  | { op: "route"; gainDb: number; cycle: boolean }
 type Rig = { root: string; host: Soundloop; session: string; audio: string; request: number }
-type Reply = { expected?: boolean; repeated?: boolean; clipOk?: boolean; noRender?: boolean }
+type Reply = { expected?: boolean; repeated?: boolean; clipOk?: boolean; noRender?: boolean; atomic?: boolean }
 
 const project = host<Rig, Act, Reply, string>({
   async open() {
@@ -29,6 +30,23 @@ const project = host<Rig, Act, Reply, string>({
     const { host, session, audio } = app
     const p = host.sessions.attach(session)
     const base = p.head()
+    if (a.op === "route") {
+      const track = p.read().tracks[0]
+      const bus = { kind: "bus", id: "group", output: a.cycle ? "group" : "premaster", gainDb: a.gainDb }
+      await host.call("snapshot", { session, name: "before" })
+      const args = { session, base, requestId: `route-${++app.request}` }
+      try {
+        const replace = [{ kind: "track", ...track, output: "group" }, bus]
+        if (track.output) await host.call("script", { ...args, source: `return ${JSON.stringify({ replace })}` })
+        else await host.call("edit", { ...args, replace })
+      } catch (error) {
+        if (!a.cycle || !String(error).includes("routing cycle")) throw error
+        return { atomic: p.head() === base }
+      }
+      const prior = await host.call("read", { session, snapshot: "before" }) as { revision: string }
+      return { atomic: !a.cycle && prior.revision === base && p.read().tracks[0].output === "group"
+        && p.read().buses?.[0].gainDb === a.gainDb }
+    }
     if (a.op === "vary") {
       const t = p.read().tracks[0]
       t.clips[1].transpose = a.semitones
@@ -68,6 +86,7 @@ export default test<Act, undefined, { project: typeof project }>({
     return [
       choice<Act>({ op: "review" }, 2),
       generated<Act>("vary", g.object({ op: g.constant("vary"), semitones: g.int(-2, 2) })),
+      generated<Act>("route", g.object({ op: g.constant("route"), gainDb: g.int(-12, 0), cycle: g.bool() })),
       choice<Act>({ op: "audition" }),
     ]
   },
@@ -79,5 +98,6 @@ export default test<Act, undefined, { project: typeof project }>({
       assert(r.expected === r.repeated, "expanded-notes-match-intent")
     }
     if (action.op === "audition") assert(r.clipOk === true, "mcp-audio-matches-selected-bar")
+    if (action.op === "route") assert(r.atomic === true, "bus-edit-and-snapshot-atomic")
   },
 })

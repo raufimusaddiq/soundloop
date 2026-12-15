@@ -3,21 +3,91 @@ import { join, resolve } from "node:path"
 import { Soundloop, tools } from "./host.ts"
 import { importAsset } from "./library.ts"
 import { monitor } from "./live.ts"
-import { serve } from "./mcp.ts"
+import { AudioPreview, serve } from "./mcp.ts"
 import { MUSIC_HELP } from "./music.ts"
 import { importProject } from "./session.ts"
+import { decodeWav } from "./wav.ts"
+import { diff, inspect, verify } from "./perception.ts"
 
 function usage(message: string): Error {
   return Object.assign(new Error(message), { code: "USAGE" })
 }
 
+const local = [
+  "new <score.js|->", "unpack <bundle.json>", "import <session> <audio-file>",
+  "monitor <session> <fromBar> <untilBar>", "scan-plugins <dir...>",
+  "artifact-path <session> <artifact-id>", "mcp",
+  "inspect-file <file.wav>", "verify-file <file.wav> <limits-json>",
+  "compare-files <a.wav> <b.wav>", "audition <json> [--play|--stdout]",
+]
+const help = `soundloop <command> [JSON | @file.json | - | --file file.json | --stdin]
+Use soundloop help <command> for a schema; describe lists all schemas.
+Score first: new → preflight → arrangement → bounce → impact → transients → audition → verify.
+Local commands:
+  ${local.join("\n  ")}
+Session tools:
+  ${Object.keys(tools).join(", ")}`
+
+async function inputText(file: string) {
+  const input = file === "-" ? Bun.stdin : Bun.file(file)
+  const max = 8 * 1024 * 1024
+  if (file !== "-" && input.size > max) throw usage("Input exceeds 8 MiB")
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for await (const chunk of input.stream()) {
+    size += chunk.byteLength
+    if (size > max) throw usage("Input exceeds 8 MiB")
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString("utf8")
+}
+
+async function jsonInput(arg?: string, file?: string) {
+  if (arg === undefined) return {}
+  if (arg === "--file" && !file) throw usage("Expected --file <request.json>")
+  const text = arg === "-" || arg === "--stdin" ? await inputText("-")
+    : arg === "--file" ? await inputText(file!) : arg.startsWith("@") ? await inputText(arg.slice(1)) : arg
+  if (!text.trim()) throw usage("Empty JSON request")
+  return JSON.parse(text)
+}
+
+async function externalWav(path: string) {
+  const file = Bun.file(path)
+  if (file.size > 128 * 1024 ** 2) throw Error("Analyze a shorter range (128 MiB limit)")
+  return decodeWav(await file.bytes())
+}
+
+async function play(path: string) {
+  const players = [["afplay"], ["aplay", "-q"], ["pw-play"], ["paplay"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]]
+  const player = players.find(([bin]) => Bun.which(bin))
+  if (!player) throw usage("No audio player found. Use audition <json> --stdout to pipe WAV data to a player.")
+  const proc = Bun.spawn([...player, path], { stdout: "ignore", stderr: "inherit" })
+  if (await proc.exited !== 0) throw Error(`${player[0]} playback failed`)
+}
+
 async function main() {
   const [, , command = "describe", arg, path, end] = Bun.argv
-  if (command === "describe") return { tools, music: MUSIC_HELP, local: [
-    "new <score.js>", "unpack <bundle.json>", "import <session> <audio-file>",
-    "monitor <session> <fromBar> <untilBar>", "scan-plugins <dir...>",
-    "artifact-path <session> <artifact-id>", "mcp",
-  ] }
+  if (["help", "--help", "-h"].includes(command) || arg === "--help") {
+    const name = arg === "--help" ? command : arg
+    if (!name) { console.log(help); return }
+    if (Object.hasOwn(tools, name)) return tools[name]
+    const usageLine = local.find(s => s.split(" ")[0] === name)
+    if (!usageLine) throw usage(`Unknown command ${name}. Run soundloop help`)
+    console.log(`soundloop ${usageLine}`)
+    return
+  }
+  if (command === "describe") return { tools, music: MUSIC_HELP, local }
+  // File analysis is local-only and deliberately doesn't open a project.
+  if (command === "inspect-file" || command === "verify-file" || command === "compare-files") {
+    if (!arg || (command !== "inspect-file" && !path))
+      throw usage(`Usage: soundloop ${local.find(s => s.startsWith(command))}`)
+    const { channels, sampleRate } = await externalWav(arg)
+    if (command === "inspect-file") return inspect(channels, { sampleRate })
+    if (command === "verify-file") return verify(channels, await jsonInput(path, end), { sampleRate })
+    const other = await externalWav(path)
+    if (other.sampleRate !== sampleRate) throw Error("Comparison requires matching sample rates")
+    return diff(channels, other.channels, { sampleRate, match: "integrated-loudness" })
+  }
   const root = resolve(process.env.SOUNDLOOP_HOME || ".soundloop")
   const registry = process.env.SOUNDLOOP_REGISTRY
   const host = new Soundloop(root, registry ? await Bun.file(registry).json() : {})
@@ -29,12 +99,11 @@ async function main() {
   }
   // Only the local CLI accepts paths. MCP clients work with session and asset IDs.
   if (command === "new") {
-    if (!arg || arg === "-")
-      throw usage("Usage: soundloop new <score.js> (pass a PsychoScript score file path; stdin is not read)")
+    if (!arg) throw usage("Usage: soundloop new <score.js|->")
     const file = Bun.file(arg)
-    if (!(await file.exists()) || !(await file.stat()).isFile())
+    if (arg !== "-" && (!(await file.exists()) || !(await file.stat()).isFile()))
       throw usage(`Usage: soundloop new <score.js> (file not found: ${arg})`)
-    const source = await file.text()
+    const source = await inputText(arg)
     if (!source.trim())
       throw usage(`Usage: soundloop new <score.js> (file is empty: ${arg})`)
     return host.call("create", { source })
@@ -72,7 +141,16 @@ async function main() {
     }
     return
   }
-  return host.call(command, JSON.parse(arg ?? "{}"))
+  const args = await jsonInput(arg, path)
+  const mode = arg === "--file" ? end : path
+  if (mode && (command !== "audition" || !["--play", "--stdout"].includes(mode)))
+    throw usage(`Unexpected argument ${mode}`)
+  const result = await host.call(command, args)
+  if (result instanceof AudioPreview && mode) {
+    if (mode === "--stdout") { await Bun.write(Bun.stdout, result.wav); return }
+    await play(join(host.sessions.attach(args.session).dir, String(result.metadata.name)))
+  }
+  return result
 }
 
 try {
