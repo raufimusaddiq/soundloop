@@ -243,7 +243,7 @@ describe("F4 render lifecycle", () => {
         mkdirSync(join(home, "claps"), { recursive: true })
         copyFileSync(built.plugins.testgain, join(home, "claps", "testgain.clap"))
         const h = new Soundloop(home)
-        await h.call("plugins.scan", { dirs: [join(home, "claps")] })
+        await h.scanPluginsLocal([join(home, "claps")]) // trusted local scan; MCP has no path arguments
         return h
       }
       const hostA = await setupHome(srcRoot)
