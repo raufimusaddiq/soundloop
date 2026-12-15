@@ -36,7 +36,7 @@ function ensurePluginBuild(): ReturnType<typeof buildPlugins> {
 function installTestGain(root: string): void {
   const built = ensurePluginBuild()
   mkdirSync(join(root, "plugins"), { recursive: true })
-  symlinkSync(built.dir, join(root, "plugins-build"))
+  symlinkSync(built.dir, join(root, "plugins-build"), process.platform === "win32" ? "junction" : undefined)
   const path = built.plugins.testgain
   writeFileSync(join(root, "plugins", "inventory.json"), JSON.stringify({
     version: 1, updatedAt: "", blocklist: [], trustedRoots: [built.dir],

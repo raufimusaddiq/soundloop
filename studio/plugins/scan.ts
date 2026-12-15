@@ -7,7 +7,7 @@ import {
   renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
-import { basename, dirname, extname, join, resolve } from "node:path"
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { PluginError, type PluginExtensions, type PluginInfo, type PluginParamInfo, type PluginPorts } from "./protocol.ts"
 import { defaultBuildDir, defaultHostPath } from "./build.ts"
 
@@ -84,27 +84,80 @@ export function defaultInventoryPath(): string {
 
 const sha256Hex = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
 
+function splitEnvPaths(value: string | undefined): string[] {
+  if (!value) return []
+  return value.split(delimiter).map((d) => d.trim()).filter(Boolean)
+}
+
 export function defaultClapDirs(): string[] {
-  const dirs = [join(homedir(), ".clap"), "/usr/lib/clap", "/usr/local/lib/clap"]
-  const env = process.env.CLAP_PATH
-  if (env) for (const d of env.split(":")) if (d.trim()) dirs.push(d.trim())
+  let dirs: string[]
+  if (process.platform === "win32") {
+    const common = process.env.COMMONPROGRAMFILES || "C:\\Program Files\\Common Files"
+    const localAppData = process.env.LOCALAPPDATA
+    dirs = [
+      join(common, "CLAP"),
+      ...(localAppData ? [join(localAppData, "Programs", "Common", "CLAP")] : []),
+      join(homedir(), ".clap"),
+    ]
+  } else if (process.platform === "darwin") {
+    dirs = [
+      join(homedir(), "Library", "Audio", "Plug-Ins", "CLAP"),
+      "/Library/Audio/Plug-Ins/CLAP",
+      join(homedir(), ".clap"),
+    ]
+  } else {
+    dirs = [join(homedir(), ".clap"), "/usr/lib/clap", "/usr/local/lib/clap"]
+  }
+  dirs.push(...splitEnvPaths(process.env.CLAP_PATH))
   return dirs
 }
 export function defaultVst3Dirs(): string[] {
+  if (process.platform === "win32") {
+    const common = process.env.COMMONPROGRAMFILES || "C:\\Program Files\\Common Files"
+    const localAppData = process.env.LOCALAPPDATA
+    return [
+      join(common, "VST3"),
+      ...(localAppData ? [join(localAppData, "Programs", "Common", "VST3")] : []),
+    ]
+  }
+  if (process.platform === "darwin") {
+    return [
+      join(homedir(), "Library", "Audio", "Plug-Ins", "VST3"),
+      "/Library/Audio/Plug-Ins/VST3",
+    ]
+  }
   return [join(homedir(), ".vst3"), "/usr/lib/vst3", "/usr/local/lib/vst3"]
 }
 export function defaultLv2Dirs(): string[] {
-  const dirs = [join(homedir(), ".lv2"), "/usr/lib/lv2", "/usr/local/lib/lv2"]
-  const env = process.env.LV2_PATH
-  if (env) for (const d of env.split(":")) if (d.trim()) dirs.push(d.trim())
+  let dirs: string[]
+  if (process.platform === "win32") {
+    const common = process.env.COMMONPROGRAMFILES || "C:\\Program Files\\Common Files"
+    const appData = process.env.APPDATA
+    dirs = [
+      ...(appData ? [join(appData, "LV2")] : []),
+      join(common, "LV2"),
+    ]
+  } else if (process.platform === "darwin") {
+    dirs = [
+      join(homedir(), "Library", "Audio", "Plug-Ins", "LV2"),
+      "/Library/Audio/Plug-Ins/LV2",
+    ]
+  } else {
+    dirs = [join(homedir(), ".lv2"), "/usr/lib/lv2", "/usr/local/lib/lv2"]
+  }
+  dirs.push(...splitEnvPaths(process.env.LV2_PATH))
   return dirs
 }
 
 const hasDotDot = (p: string): boolean => p.split(/[\\/]+/).some((seg) => seg === "..")
+const hasExt = (name: string, ext: string): boolean =>
+  process.platform === "win32" ? name.toLowerCase().endsWith(ext.toLowerCase()) : name.endsWith(ext)
 
 function withinRoot(canonicalPath: string, canonicalRoot: string): boolean {
-  if (canonicalRoot === "/") return canonicalPath.startsWith("/")
-  return canonicalPath === canonicalRoot || canonicalPath.startsWith(canonicalRoot + "/")
+  const p = process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath
+  const r = process.platform === "win32" ? canonicalRoot.toLowerCase() : canonicalRoot
+  const rel = relative(r, p)
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !isAbsolute(rel))
 }
 
 function untrustedError(message: string): PluginError {
@@ -174,17 +227,17 @@ function findClapFiles(
     if (lst.isSymbolicLink()) {
       let real: string
       try { real = realpathSync(p) } catch {
-        if (name.endsWith(".clap")) rejected.push({ path: p, reason: "plugin binary is a broken symlink" })
+        if (hasExt(name, ".clap")) rejected.push({ path: p, reason: "plugin binary is a broken symlink" })
         continue
       }
       if (!roots.some((root) => withinRoot(real, root))) {
-        if (name.endsWith(".clap")) rejected.push({ path: p, reason: "plugin binary escapes trusted plugin roots" })
+        if (hasExt(name, ".clap")) rejected.push({ path: p, reason: "plugin binary escapes trusted plugin roots" })
         continue
       }
       let st
       try { st = statSync(real) } catch { continue }
       if (st.isDirectory()) continue // never follow directory symlinks
-      if (st.isFile() && name.endsWith(".clap") && !seen.has(real)) {
+      if (st.isFile() && hasExt(name, ".clap") && !seen.has(real)) {
         seen.add(real)
         out.push(real)
       }
@@ -195,7 +248,7 @@ function findClapFiles(
       try { realDir = realpathSync(p) } catch { continue }
       if (!roots.some((root) => withinRoot(realDir, root))) continue
       findClapFiles(realDir, roots, out, seen, rejected, depth + 1)
-    } else if (lst.isFile() && name.endsWith(".clap")) {
+    } else if (lst.isFile() && hasExt(name, ".clap")) {
       let canonical: string
       try {
         canonical = assertTrustedBinary(p, roots)
@@ -221,7 +274,7 @@ function findBundles(dir: string, ext: string, out: string[], seen: Set<string>,
     const p = join(dir, name)
     let st
     try { st = statSync(p) } catch { continue }
-    if (name.endsWith(ext)) {
+    if (hasExt(name, ext)) {
       const abs = resolve(p)
       if (!seen.has(abs)) { seen.add(abs); out.push(abs) }
       if (st.isDirectory()) continue // don't descend into a bundle
@@ -267,7 +320,7 @@ class AsyncLines {
       if (idx >= 0) {
         const line = this.take(idx)
         this.take(1)
-        return dec.decode(line)
+        return dec.decode(line).replace(/\r$/, "")
       }
       if (this.len > limit) throw new Error("line too long")
       await this.fill()
@@ -284,9 +337,17 @@ class HostProbe {
     this.lines = new AsyncLines(this.proc.stdout as ReadableStream<Uint8Array>)
   }
   async send(obj: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
-    const sink = this.proc.stdin as unknown as { write(b: Uint8Array): number; flush?(): number | void }
-    sink.write(this.encoder.encode(JSON.stringify(obj) + "\n"))
-    if (sink.flush) sink.flush()
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null) throw new Error("EOF")
+    const sink = this.proc.stdin as unknown as {
+      write(b: Uint8Array): number | Promise<number>
+      flush?(): number | void | Promise<number | void>
+    }
+    const w = sink.write(this.encoder.encode(JSON.stringify(obj) + "\n"))
+    if (w && typeof (w as Promise<number>).then === "function") await w
+    if (sink.flush) {
+      const f = sink.flush()
+      if (f && typeof (f as Promise<number | void>).then === "function") await f
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -304,7 +365,9 @@ class HostProbe {
   }
   kill(): void { try { this.proc.kill("SIGKILL") } catch { /* ignore */ } }
   async close(): Promise<void> {
-    try { await this.send({ op: "quit" }, 300) } catch { /* ignore */ }
+    if (this.proc.exitCode === null && this.proc.signalCode === null) {
+      try { await this.send({ op: "quit" }, 300) } catch { /* ignore */ }
+    }
     this.kill()
     try { await Promise.race([this.proc.exited, new Promise((r) => setTimeout(r, 100))]) } catch { /* ignore */ }
   }

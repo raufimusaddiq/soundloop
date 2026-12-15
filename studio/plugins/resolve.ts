@@ -7,6 +7,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { createHash } from "node:crypto"
 import { PluginError } from "./protocol.ts"
+import { HOST_BINARY_NAME } from "./build.ts"
 import { assertTrustedBinary, readInventory, type Inventory, type PluginInventoryEntry } from "./scan.ts"
 
 export interface PluginRuntimeOptions {
@@ -34,7 +35,7 @@ export function inventoryForHome(root: string): { inventoryPath: string; buildDi
   return {
     inventoryPath: join(root, "plugins", "inventory.json"),
     buildDir,
-    hostPath: join(buildDir, "clap-host"),
+    hostPath: join(buildDir, HOST_BINARY_NAME),
   }
 }
 

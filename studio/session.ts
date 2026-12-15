@@ -4,7 +4,7 @@
 // No audio operations, no new dependencies.
 import {
   closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, renameSync, unlinkSync, writeSync,
+  readdirSync, renameSync, rmdirSync, rmSync, unlinkSync, writeSync,
 } from "node:fs"
 import { dirname, join } from "node:path"
 import { Project, canonical, validate } from "./project.ts"
@@ -317,15 +317,32 @@ export function importProject(text: string, dir: string): Project {
 
   // Stage beside the target, then rename into place: publication is atomic
   // and every failure above leaves dir untouched (no overwrite, no cleanup).
+  const existingEmptyDir = Boolean(st?.isDirectory())
   const stage = `${dir}.import-${crypto.randomUUID().slice(0, 8)}`
   mkdirSync(stage, { recursive: true })
-  for (const [h, objectText] of Object.entries(b.objects)) save(join(stage, "objects", h), objectText)
-  for (const [h, bytes] of blobs) saveBytes(join(stage, "objects", h), bytes)
-  for (const [id, recText] of Object.entries(b.revisions)) save(join(stage, "revisions", `${id}.json`), recText)
-  mkdirSync(join(stage, "assets"), { recursive: true })
-  for (const [h, bytes] of assets) saveBytes(join(stage, "assets", h), bytes)
-  save(join(stage, "project.json"),
-    JSON.stringify({ format: 1, head: b.head, snapshots: b.snapshots, requests: {} }, null, 2))
-  renameSync(stage, dir)
+  try {
+    for (const [h, objectText] of Object.entries(b.objects)) save(join(stage, "objects", h), objectText)
+    for (const [h, bytes] of blobs) saveBytes(join(stage, "objects", h), bytes)
+    for (const [id, recText] of Object.entries(b.revisions)) save(join(stage, "revisions", `${id}.json`), recText)
+    mkdirSync(join(stage, "assets"), { recursive: true })
+    for (const [h, bytes] of assets) saveBytes(join(stage, "assets", h), bytes)
+    save(join(stage, "project.json"),
+      JSON.stringify({ format: 1, head: b.head, snapshots: b.snapshots, requests: {} }, null, 2))
+    if (process.platform === "win32" && existingEmptyDir) {
+      // Windows MoveFileEx rejects renaming a directory onto an existing empty directory.
+      rmdirSync(dir)
+      try {
+        renameSync(stage, dir)
+      } catch (e) {
+        try { mkdirSync(dir) } catch { /* best effort restore */ }
+        throw e
+      }
+    } else {
+      renameSync(stage, dir)
+    }
+  } catch (e) {
+    rmSync(stage, { recursive: true, force: true })
+    throw e
+  }
   return Project.open(dir)
 }

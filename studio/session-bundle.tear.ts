@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
 import { Soundloop } from "./host.ts"
@@ -8,7 +9,7 @@ import { encodeWav } from "./wav.ts"
 import type { Score } from "./types.ts"
 
 const sha256 = (data: string | Uint8Array): string => createHash("sha256").update(data).digest("hex")
-const SCRATCH_ROOT = "/tmp/opencode"
+const SCRATCH_ROOT = tmpdir()
 mkdirSync(SCRATCH_ROOT, { recursive: true })
 
 type Act =

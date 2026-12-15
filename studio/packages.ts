@@ -10,8 +10,8 @@
 // rename -> atomic pointer rename. Any failure before the pointer rename leaves
 // the previously activated version untouched.
 import { createHash, randomUUID } from "node:crypto"
-import { mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
-import { basename, dirname, join, relative } from "node:path"
+import { lstat, mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { basename, dirname, join, relative, resolve } from "node:path"
 
 export interface PackageVersion {
   version: string
@@ -190,7 +190,31 @@ export class Packages {
     await mkdir(join(this.#cache, id), { recursive: true })
     await mkdir(join(this.#cache, STAGING), { recursive: true })
     const tmp = join(this.#cache, STAGING, `lnk-${randomUUID()}`)
-    await symlink(relative(dirname(ptr), join(this.#cache, OBJECTS, hex)), tmp)
+    const target = join(this.#cache, OBJECTS, hex)
+    if (process.platform === "win32") {
+      // Directory junctions work on Windows without Administrator/Developer Mode.
+      await symlink(resolve(target), tmp, "junction")
+      let backup: string | null = null
+      try {
+        try {
+          await lstat(ptr)
+          backup = join(this.#cache, STAGING, `old-${randomUUID()}`)
+          await rename(ptr, backup)
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e
+        }
+        await rename(tmp, ptr)
+      } catch (e) {
+        if (backup) {
+          try { await rename(backup, ptr) } catch { /* best effort restore */ }
+        }
+        await rm(tmp, { recursive: true, force: true })
+        throw e
+      }
+      if (backup) await rm(backup, { recursive: true, force: true })
+      return
+    }
+    await symlink(relative(dirname(ptr), target), tmp)
     try {
       await rename(tmp, ptr)
     } catch (e) {

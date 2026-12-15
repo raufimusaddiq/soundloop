@@ -1,8 +1,8 @@
 // Portable project store (PLAN §3): content-addressed objects, immutable
 // revisions, atomic manifest under a single-writer lock, request idempotence.
-import { dlopen } from "bun:ffi"
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { dlopen, FFIType, ptr, type Pointer } from "bun:ffi"
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
 import { validateMix } from "./mixer.ts"
 import { validateScore } from "./score.ts"
 import type { Device, Pattern, Score, Track } from "./types.ts"
@@ -72,25 +72,32 @@ export const canonical = (value: unknown): string => JSON.stringify(sortDeep(val
 const sha256 = (text: string): string => new Bun.CryptoHasher("sha256").update(text).digest("hex")
 
 // Durable CAS write: skip identical content, else fsync tmp, atomic rename,
-// then fsync the containing directory so the rename itself survives a crash.
+// then fsync the containing directory on POSIX so the rename survives a crash.
 function save(file: string, content: string): void {
   if (existsSync(file) && readFileSync(file, "utf8") === content) return
   const dir = dirname(file)
   mkdirSync(dir, { recursive: true })
-  const tmp = `${file}.tmp`
-  const fd = openSync(tmp, "w")
+  const tmp = `${file}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`
   try {
-    writeSync(fd, content)
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
+    const fd = openSync(tmp, "w")
+    try {
+      writeSync(fd, content)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    renameSync(tmp, file)
+  } catch (error) {
+    try { if (existsSync(tmp)) unlinkSync(tmp) } catch { /* already gone */ }
+    throw error
   }
-  renameSync(tmp, file)
-  const dfd = openSync(dir, "r")
-  try {
-    fsyncSync(dfd)
-  } finally {
-    closeSync(dfd)
+  if (process.platform !== "win32") {
+    const dfd = openSync(dir, "r")
+    try {
+      fsyncSync(dfd)
+    } finally {
+      closeSync(dfd)
+    }
   }
 }
 
@@ -118,12 +125,14 @@ const HEX64 = /^[0-9a-f]{64}$/
 let lockSeq = 0
 
 // Serialize lock-file mutations (acquire, stale reclaim, release) with an OS
-// advisory lock on the project directory inode. The OS releases it on crash,
-// so concurrent stale-lock reclaimers can never unlink each other's lock.
+// advisory lock: POSIX flock(2) on the project directory inode, or a Win32
+// kernel named mutex on Windows. The OS releases it on crash, so concurrent
+// stale-lock reclaimers can never unlink each other's lock.
 const LOCK_EX = 2
 const LOCK_UN = 8
 type FlockFn = (fd: number, operation: number) => number
 function loadFlock(): FlockFn | null {
+  if (process.platform === "win32") return null
   try {
     const lib = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6"
     return dlopen(lib, { flock: { args: ["i32", "i32"], returns: "i32" } }).symbols.flock
@@ -131,10 +140,35 @@ function loadFlock(): FlockFn | null {
     return null
   }
 }
+interface Win32MutexApi {
+  CreateMutexW(attrs: Pointer | null, initialOwner: number, name: Pointer): Pointer | null
+  WaitForSingleObject(handle: Pointer, ms: number): number
+  ReleaseMutex(handle: Pointer): number
+  CloseHandle(handle: Pointer): number
+}
+function loadWin32Mutex(): Win32MutexApi | null {
+  if (process.platform !== "win32") return null
+  try {
+    return dlopen("kernel32.dll", {
+      CreateMutexW: { args: [FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.ptr },
+      WaitForSingleObject: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
+      ReleaseMutex: { args: [FFIType.ptr], returns: FFIType.i32 },
+      CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
+    }).symbols as unknown as Win32MutexApi
+  } catch {
+    return null
+  }
+}
 let flock: FlockFn | null = loadFlock()
+let win32Mutex: Win32MutexApi | null = loadWin32Mutex()
+let guardOverride: FlockFn | null | undefined = undefined
+function hasOsGuard(): boolean {
+  if (guardOverride !== undefined) return guardOverride !== null
+  return process.platform === "win32" ? win32Mutex !== null : flock !== null
+}
 // Test seam for exercising the no-flock guard fallback.
-export function setFlockGuardForTests(guard: FlockFn | null): void { flock = guard }
-export function resetFlockGuardForTests(): void { flock = loadFlock() }
+export function setFlockGuardForTests(guard: FlockFn | null): void { guardOverride = guard; flock = guard }
+export function resetFlockGuardForTests(): void { guardOverride = undefined; flock = loadFlock(); win32Mutex = loadWin32Mutex() }
 
 // Trust-boundary validation. FIELD is a plain record, so prototype members
 // ("constructor", "toString") must not pass for entity kinds.
@@ -520,17 +554,46 @@ export class Project {
   }
 
   private withGuard<T>(fn: () => T): T {
+    if (process.platform === "win32") {
+      if (guardOverride !== undefined) {
+        if (guardOverride === null) return fn()
+        for (let tries = 0; guardOverride(0, LOCK_EX) !== 0; tries++) {
+          if (tries >= 100) throw lockError(this.dir, new Error("flock failed"))
+        }
+        try { return fn() } finally { try { guardOverride(0, LOCK_UN) } catch { /* ignore */ } }
+      }
+      if (win32Mutex === null) return fn()
+      let keyPath: string
+      try { keyPath = realpathSync(this.dir) } catch { keyPath = resolve(this.dir) }
+      const mutexName = `Local\\soundloop-lock-${sha256(keyPath.toLowerCase())}\0`
+      const nameBuf = Buffer.from(mutexName, "utf16le")
+      const handle = win32Mutex.CreateMutexW(null, 0, ptr(nameBuf))
+      if (!handle) throw lockError(this.dir, new Error("CreateMutexW failed"))
+      const wait = win32Mutex.WaitForSingleObject(handle, 0xffffffff)
+      // WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership.
+      if (wait !== 0 && wait !== 0x80) {
+        win32Mutex.CloseHandle(handle)
+        throw lockError(this.dir, new Error(`WaitForSingleObject failed (${wait})`))
+      }
+      try {
+        return fn()
+      } finally {
+        try { win32Mutex.ReleaseMutex(handle) } catch { /* ignore */ }
+        try { win32Mutex.CloseHandle(handle) } catch { /* ignore */ }
+      }
+    }
+    const activeFlock = guardOverride !== undefined ? guardOverride : flock
     let fd: number
     try { fd = openSync(this.dir, "r") } catch (error) { throw lockError(this.dir, error) }
     try {
-      if (flock !== null) {
-        for (let tries = 0; flock(fd, LOCK_EX) !== 0; tries++) {
+      if (activeFlock !== null) {
+        for (let tries = 0; activeFlock(fd, LOCK_EX) !== 0; tries++) {
           if (tries >= 100) throw lockError(this.dir, new Error("flock failed"))
         }
       }
       return fn()
     } finally {
-      if (flock !== null) try { flock(fd, LOCK_UN) } catch { /* ignore */ }
+      if (activeFlock !== null) try { activeFlock(fd, LOCK_UN) } catch { /* ignore */ }
       try { closeSync(fd) } catch { /* ignore */ }
     }
   }
@@ -590,7 +653,7 @@ export class Project {
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false
       }
     }
-    if (flock === null) {
+    if (!hasOsGuard()) {
       throw new ProjectError(
         "STALE_LOCK_MANUAL",
         `project ${this.dir} has a stale lock ${file} and the OS flock guard is unavailable; ` +

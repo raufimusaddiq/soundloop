@@ -1,11 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
-import { realpathSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
 import { buildPlugins, type TestPluginName } from "./plugins/build.ts"
 import { createPluginDevice, type PluginDevice } from "./plugins/client.ts"
 
-const BUILD_ROOT = "/tmp/opencode"
+const BUILD_ROOT = tmpdir()
 mkdirSync(BUILD_ROOT, { recursive: true })
 const SCRATCH = mkdtempSync(join(BUILD_ROOT, "tear-plugin-lifecycle-"))
 process.on("exit", () => rmSync(SCRATCH, { recursive: true, force: true }))

@@ -64,9 +64,33 @@ async function externalWav(path: string) {
 async function play(path: string) {
   const players = [["afplay"], ["aplay", "-q"], ["pw-play"], ["paplay"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]]
   const player = players.find(([bin]) => Bun.which(bin))
-  if (!player) throw usage("No audio player found. Use audition <json> --stdout to pipe WAV data to a player.")
-  const proc = Bun.spawn([...player, path], { stdout: "ignore", stderr: "inherit" })
-  if (await proc.exited !== 0) throw Error(`${player[0]} playback failed`)
+  if (player) {
+    const proc = Bun.spawn([...player, path], { stdout: "ignore", stderr: "inherit" })
+    if (await proc.exited !== 0) throw Error(`${player[0]} playback failed`)
+    return
+  }
+  if (process.platform === "win32") {
+    const ps = Bun.which("powershell") ?? Bun.which("pwsh")
+    if (ps) {
+      // Built-in Windows fallback via WPF MediaPlayer (supports 16/24-bit PCM WAV).
+      const script = [
+        "Add-Type -AssemblyName PresentationCore",
+        "$p = New-Object System.Windows.Media.MediaPlayer",
+        "$p.Open([Uri]::new((Resolve-Path -LiteralPath $env:SOUNDLOOP_PLAY_WAV).Path))",
+        "for ($i = 0; $i -lt 100 -and -not $p.NaturalDuration.HasTimeSpan; $i++) { Start-Sleep -Milliseconds 20 }",
+        "$ms = if ($p.NaturalDuration.HasTimeSpan) { [int][Math]::Ceiling($p.NaturalDuration.TimeSpan.TotalMilliseconds) } else { 0 }",
+        "$p.Play()",
+        "if ($ms -gt 0) { Start-Sleep -Milliseconds ($ms + 100) }",
+        "$p.Close()",
+      ].join("; ")
+      const proc = Bun.spawn([ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script], {
+        stdout: "ignore", stderr: "inherit", env: { ...process.env, SOUNDLOOP_PLAY_WAV: path },
+      })
+      if (await proc.exited !== 0) throw Error("Windows audio playback failed")
+      return
+    }
+  }
+  throw usage("No audio player found. Install ffplay or use audition <json> --stdout to pipe WAV data to a player.")
 }
 
 async function main() {

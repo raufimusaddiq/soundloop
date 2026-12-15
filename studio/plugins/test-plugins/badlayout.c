@@ -6,6 +6,8 @@
 
 #include "clap/clap.h"
 
+static const char *const badlayout_features[] = { CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL };
+
 static const clap_plugin_descriptor_t desc_extra = {
   .clap_version = CLAP_VERSION_INIT,
   .id = "soundloop.badlayout.extra",
@@ -14,7 +16,7 @@ static const clap_plugin_descriptor_t desc_extra = {
   .url = "", .manual_url = "", .support_url = "",
   .version = "1.0.0",
   .description = "Effect with two audio input ports",
-  .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL },
+  .features = badlayout_features,
 };
 
 static const clap_plugin_descriptor_t desc_channels = {
@@ -25,7 +27,7 @@ static const clap_plugin_descriptor_t desc_channels = {
   .url = "", .manual_url = "", .support_url = "",
   .version = "1.0.0",
   .description = "Effect with a 6-channel output port",
-  .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL },
+  .features = badlayout_features,
 };
 
 typedef struct Def { const clap_plugin_descriptor_t *desc; uint32_t inputs; uint32_t out_channels; } Def;

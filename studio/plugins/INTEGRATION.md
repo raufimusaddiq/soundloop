@@ -94,8 +94,8 @@ license included at `vendor/clap/LICENSE`.
 
 | File | Purpose |
 |---|---|
-| `host/clap-host.c` | C CLAP host worker (gcc, `-ldl -lpthread -lm`); bounded JSON parser, 4 MiB state, layout check |
-| `host/protocol-test.c` | sanitizer-backed protocol tests for `make sanitize` |
+| `host/clap-host.c` | C CLAP host worker (gcc/clang on POSIX; MSVC `cl.exe`/gcc/clang on Windows); bounded JSON parser, 4 MiB state, layout check, Win32 `LoadLibraryW` + binary stdio |
+| `host/protocol-test.c` | cross-platform protocol tests (`make sanitize` on POSIX; `buildProtocolTest()` on Windows/POSIX) |
 | `test-plugins/testsynth.c` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
 | `test-plugins/testgain.c` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
 | `test-plugins/manyparams.c` | `soundloop.manyparams` passthrough effect with 70 params (Unpaged metadata test); param 3 = check-mode switch (see below) |
@@ -105,7 +105,7 @@ license included at `vendor/clap/LICENSE`.
 | `test-plugins/badinit.c` | `entry_init` fails and `entry_deinit` aborts if wrongly called |
 | `test-plugins/badversion.c` | incompatible CLAP version and aborting deinit/init |
 | `Makefile` | manual gcc build; `make sanitize` builds/runs protocol tests with `-fsanitize=address,undefined` |
-| `build.ts` | `buildPlugins({cacheDir})` compiles with gcc argv arrays into `.soundloop/plugins-build` by default; digest of sources+headers skips rebuilds; returns `{dir, host, plugins, skipped, digest}` |
+| `build.ts` | `buildPlugins({cacheDir})` compiles `clap-host` (`clap-host.exe` on Windows) + test plugins using `gcc`/`clang` or auto-discovered MSVC `cl.exe` into `.soundloop/plugins-build` by default; digest of sources+headers+platform+compiler skips rebuilds; exports `hasCCompiler`, `detectCompiler`, `HOST_BINARY_NAME`, `buildProtocolTest` |
 | `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; canonicalizes (realpath) every directory/binary and rejects escapes/`..` (blocklist with sanitized reason); marks unsupported port layouts `status:"unsupported"`; adds VST3/LV2 unsupported entries; exports `assertTrustedBinary(path, roots)`; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
 | `client.ts` | `PluginWorker`, `PluginError`, `createPluginDevice`; synchronous `Device`-shaped plugin device; verifies trusted roots + actual binary digest before every open; `verifyBinary()` on device |
 | `protocol.ts` | SAB layout, bridge limits and shared metadata types |
@@ -120,14 +120,13 @@ license included at `vendor/clap/LICENSE`.
 ### Build & scan
 
 ```ts
-import { buildPlugins, hasGcc } from "./plugins/build.ts"
+import { buildPlugins, hasCCompiler } from "./plugins/build.ts"
 import { scanPlugins, readInventory, listPlugins } from "./plugins/scan.ts"
 
-if (hasGcc()) buildPlugins()                       // default .soundloop/plugins-build
+if (hasCCompiler()) buildPlugins()                 // default .soundloop/plugins-build
 const inv = await scanPlugins({                     // writes .soundloop/plugins/inventory.json atomically
-  hostPath: defaultHostPath(),                     // optional
-  extraDirs: [],                                   // extra CLAP dirs (also ~/.clap, /usr/lib/clap,
-                                                   // /usr/local/lib/clap, $CLAP_PATH)
+  hostPath: defaultHostPath(),                     // optional (clap-host / clap-host.exe)
+  extraDirs: [],                                   // extra CLAP dirs (OS defaults + CLAP_PATH split by path.delimiter)
   trustedRoots: [],                                // optional extra constraint; default = search dirs
   timeoutMs: 2000,
 })

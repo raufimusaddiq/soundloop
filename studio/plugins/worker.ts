@@ -102,7 +102,7 @@ class LineReader {
         if (idx > limit) throw new Error("line too long")
         const line = this.take(idx)
         this.take(1) // newline
-        return dec.decode(line)
+        return dec.decode(line).replace(/\r$/, "")
       }
       if (this.len > limit) throw new Error("line too long")
       await this.waitMore()
@@ -259,7 +259,9 @@ function deadResult(): { ok: boolean; json: unknown } | null {
 }
 
 function sanitizePaths(text: string): string {
-  return text.replace(/\/[^\s:'",;)\]]+/g, "<path>")
+  return text
+    .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\s'"`,;)\]]+/g, "<path>")
+    .replace(/\/[^\s:'",;)\]]+/g, "<path>")
 }
 
 async function shutdownChild(): Promise<void> {

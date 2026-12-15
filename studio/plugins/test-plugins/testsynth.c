@@ -37,6 +37,8 @@ typedef struct Synth {
   uint64_t counter;
 } Synth;
 
+static const char *const synth_features[] = { CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SYNTHESIZER, NULL };
+
 static const clap_plugin_descriptor_t desc = {
   .clap_version = CLAP_VERSION_INIT,
   .id = PLUGIN_ID,
@@ -47,7 +49,7 @@ static const clap_plugin_descriptor_t desc = {
   .support_url = "",
   .version = "1.0.0",
   .description = "Deterministic polyphonic saw + lowpass test instrument",
-  .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SYNTHESIZER, NULL },
+  .features = synth_features,
 };
 
 static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -170,7 +172,20 @@ static clap_process_status CLAP_ABI p_process(const clap_plugin_t *plugin, const
 
 static const void *CLAP_ABI p_get_ext(const clap_plugin_t *plugin, const char *id);
 
-static const clap_plugin_t plugin_vtable;
+static const clap_plugin_t plugin_vtable = {
+  .desc = &desc,
+  .plugin_data = NULL,
+  .init = p_init,
+  .destroy = p_destroy,
+  .activate = p_activate,
+  .deactivate = p_deactivate,
+  .start_processing = p_start_processing,
+  .stop_processing = p_stop_processing,
+  .reset = p_reset,
+  .process = p_process,
+  .get_extension = p_get_ext,
+  .on_main_thread = NULL,
+};
 
 static const clap_plugin_t *CLAP_ABI factory_create(const clap_plugin_factory_t *f, const clap_host_t *host,
                                                      const char *plugin_id) {
@@ -250,14 +265,15 @@ static void CLAP_ABI params_flush(const clap_plugin_t *plugin, const clap_input_
 }
 
 /* state: magic + version + 4 doubles */
-static bool state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream) {
+static bool CLAP_ABI state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream) {
   Synth *s = plugin->plugin_data;
   struct { uint32_t magic; uint32_t version; double vals[4]; } blob;
+  memset(&blob, 0, sizeof(blob));
   blob.magic = 0x534c5453; blob.version = 1;
   blob.vals[0] = s->cutoff; blob.vals[1] = s->resonance; blob.vals[2] = s->attack; blob.vals[3] = s->release;
   return stream->write(stream, &blob, sizeof(blob)) == (int64_t)sizeof(blob);
 }
-static bool state_load(const clap_plugin_t *plugin, const clap_istream_t *stream) {
+static bool CLAP_ABI state_load(const clap_plugin_t *plugin, const clap_istream_t *stream) {
   Synth *s = plugin->plugin_data;
   struct { uint32_t magic; uint32_t version; double vals[4]; } blob;
   if (stream->read(stream, &blob, sizeof(blob)) != (int64_t)sizeof(blob)) return false;
@@ -305,21 +321,6 @@ static const clap_plugin_state_t ext_state = { state_save, state_load };
 static const clap_plugin_latency_t ext_latency = { lat_get };
 static const clap_plugin_audio_ports_t ext_audio_ports = { ap_count, ap_get };
 static const clap_plugin_note_ports_t ext_note_ports = { np_count, np_get };
-
-static const clap_plugin_t plugin_vtable = {
-  .desc = &desc,
-  .plugin_data = NULL,
-  .init = p_init,
-  .destroy = p_destroy,
-  .activate = p_activate,
-  .deactivate = p_deactivate,
-  .start_processing = p_start_processing,
-  .stop_processing = p_stop_processing,
-  .reset = p_reset,
-  .process = p_process,
-  .get_extension = p_get_ext,
-  .on_main_thread = NULL,
-};
 
 static const void *CLAP_ABI p_get_ext(const clap_plugin_t *plugin, const char *id) {
   (void)plugin;

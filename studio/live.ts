@@ -1,7 +1,7 @@
-// studio/live.ts — opt-in Linux live preview: one aplay raw-PCM stream fed by
-// offline bounce() renders of a revision-pinned bar range. Interim loop
-// preview, not a native real-time callback. Updated loops are prepared while
-// the previous take continues to play.
+// studio/live.ts — opt-in live preview: one raw-PCM player stream (aplay/paplay
+// on Linux, ffplay cross-platform incl. Windows/macOS) fed by offline bounce()
+// renders of a revision-pinned bar range. Interim loop preview, not a native
+// real-time callback. Updated loops are prepared while the previous take plays.
 // No side effects on import; nothing spawns until monitor() runs.
 import { bounce } from "./bounce.ts"
 import { samplerInputs } from "./library.ts"
@@ -59,7 +59,7 @@ export async function monitor(project: Project, opts: { fromBar: number; untilBa
     ["paplay", "--raw", "--format=s16le", `--rate=${SAMPLE_RATE}`, "--channels=2"],
     ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", "-f", "s16le", "-ar", String(SAMPLE_RATE), "-ac", "2", "-"],
   ].find(([binary]) => Bun.which(binary))
-  if (!player) throw Error("No monitor player (aplay, paplay, ffplay). Pipe audition <json> --stdout to a WAV player instead.")
+  if (!player) throw Error("No monitor player (aplay, paplay, ffplay). Install ffplay or pipe audition <json> --stdout to a WAV player instead.")
 
   // Memory bound: bounce caps the range at 600 s (≈230 MB stereo Float32 per
   // loop); at most the current loop plus one prepared update are resident.

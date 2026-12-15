@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto"
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt"
 import { Soundloop } from "./host.ts"
-import { buildPlugins } from "./plugins/build.ts"
+import { buildPlugins, HOST_BINARY_NAME } from "./plugins/build.ts"
 
 type Act =
   | { op: "apply"; name: "unpinned" | "invalid"; requestId: string }
@@ -44,8 +45,9 @@ let buildRoot: string | undefined
 let buildPromise: Promise<{ host: string; plugin: string }> | undefined
 function built() {
   if (!buildPromise) {
-    mkdirSync("/tmp/opencode", { recursive: true })
-    buildRoot = mkdtempSync(join("/tmp/opencode", "tear-preset-build-"))
+    const scratchRoot = tmpdir()
+    mkdirSync(scratchRoot, { recursive: true })
+    buildRoot = mkdtempSync(join(scratchRoot, "tear-preset-build-"))
     const root = buildRoot
     process.once("exit", () => { try { rmSync(root, { recursive: true, force: true }) } catch {} })
     buildPromise = Promise.resolve(buildPlugins({ cacheDir: join(root, "build") })).then((r) => ({
@@ -59,17 +61,17 @@ function built() {
 const project = host<App, Act, Outcome, Snap>({
   async open() {
     const build = await built()
-    const root = mkdtempSync(join("/tmp/opencode", "tear-preset-"))
+    const root = mkdtempSync(join(tmpdir(), "tear-preset-"))
     const pluginsDir = join(root, "plugins")
     const buildDir = join(root, "plugins-build")
     const presetsDir = join(root, "presets")
     mkdirSync(pluginsDir, { recursive: true })
     mkdirSync(buildDir, { recursive: true })
     mkdirSync(presetsDir, { recursive: true })
-    const hostPath = join(buildDir, "clap-host")
+    const hostPath = join(buildDir, HOST_BINARY_NAME)
     const pluginPath = join(pluginsDir, "testsynth.clap")
     copyFileSync(build.host, hostPath)
-    chmodSync(hostPath, 0o755)
+    if (process.platform !== "win32") chmodSync(hostPath, 0o755)
     copyFileSync(build.plugin, pluginPath)
     const actualDigest = sha256(readFileSync(pluginPath))
     const inventory = {

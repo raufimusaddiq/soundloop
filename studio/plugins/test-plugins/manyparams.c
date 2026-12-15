@@ -21,6 +21,8 @@ typedef struct Many {
   double note_sum;            /* sum of active[] */
 } Many;
 
+static const char *const many_features[] = { CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY, NULL };
+
 static const clap_plugin_descriptor_t desc = {
   .clap_version = CLAP_VERSION_INIT,
   .id = PLUGIN_ID,
@@ -31,7 +33,7 @@ static const clap_plugin_descriptor_t desc = {
   .support_url = "",
   .version = "1.0.0",
   .description = "Passthrough effect with 70 parameters",
-  .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY, NULL },
+  .features = many_features,
 };
 
 /* Param 3 defaults to 0 (check mode off) so untouched callers stay passthrough. */
@@ -112,7 +114,21 @@ static clap_process_status CLAP_ABI p_process(const clap_plugin_t *plugin, const
 }
 
 static const void *CLAP_ABI p_get_ext(const clap_plugin_t *plugin, const char *id);
-static const clap_plugin_t plugin_vtable;
+
+static const clap_plugin_t plugin_vtable = {
+  .desc = &desc,
+  .plugin_data = NULL,
+  .init = p_init,
+  .destroy = p_destroy,
+  .activate = p_activate,
+  .deactivate = p_deactivate,
+  .start_processing = p_start_processing,
+  .stop_processing = p_stop_processing,
+  .reset = p_reset,
+  .process = p_process,
+  .get_extension = p_get_ext,
+  .on_main_thread = NULL,
+};
 
 static uint32_t CLAP_ABI factory_count(const clap_plugin_factory_t *f) { (void)f; return 1; }
 static const clap_plugin_descriptor_t *CLAP_ABI factory_desc(const clap_plugin_factory_t *f, uint32_t i) {
@@ -206,21 +222,6 @@ static bool CLAP_ABI ap_get(const clap_plugin_t *plugin, uint32_t idx, bool is_i
 static const clap_plugin_params_t ext_params = { params_count, params_info, params_get, params_text, params_parse, params_flush };
 static const clap_plugin_latency_t ext_latency = { lat_get };
 static const clap_plugin_audio_ports_t ext_audio_ports = { ap_count, ap_get };
-
-static const clap_plugin_t plugin_vtable = {
-  .desc = &desc,
-  .plugin_data = NULL,
-  .init = p_init,
-  .destroy = p_destroy,
-  .activate = p_activate,
-  .deactivate = p_deactivate,
-  .start_processing = p_start_processing,
-  .stop_processing = p_stop_processing,
-  .reset = p_reset,
-  .process = p_process,
-  .get_extension = p_get_ext,
-  .on_main_thread = NULL,
-};
 
 static const void *CLAP_ABI p_get_ext(const clap_plugin_t *plugin, const char *id) {
   (void)plugin;

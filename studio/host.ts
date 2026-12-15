@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, join, resolve } from "node:path"
+import { basename, delimiter, join, resolve } from "node:path"
 import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
@@ -15,7 +15,7 @@ import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
-import { buildPlugins, hasGcc } from "./plugins/build.ts"
+import { buildPlugins, hasCCompiler } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { describePlugin, describePluginAll } from "./plugins/describe.ts"
 import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
@@ -521,7 +521,11 @@ function rootReplacements(root?: string): [string, string][] {
   const add = (p: string | undefined, label: string) => {
     if (!p) return
     const abs = resolve(p)
-    for (const v of [abs, safeRealpath(abs)]) {
+    const variants = new Set<string>([abs, safeRealpath(abs)])
+    if (process.platform === "win32") {
+      for (const v of [...variants]) variants.add(v.replaceAll("\\", "/"))
+    }
+    for (const v of variants) {
       if (!v || v === "/" || v.length < 2) continue
       if (!map.has(v)) map.set(v, label)
     }
@@ -535,7 +539,21 @@ function rootReplacements(root?: string): [string, string][] {
 }
 export function sanitizeText(text: string, roots: [string, string][]): string {
   let out = text
-  for (const [root, label] of roots) if (out.includes(root)) out = out.replaceAll(root, label)
+  const ci = process.platform === "win32"
+  for (const [root, label] of roots) {
+    if (!ci) {
+      if (out.includes(root)) out = out.replaceAll(root, label)
+      continue
+    }
+    const needle = root.toLowerCase()
+    let lower = out.toLowerCase()
+    let idx = lower.indexOf(needle)
+    while (idx >= 0) {
+      out = out.slice(0, idx) + label + out.slice(idx + root.length)
+      lower = out.toLowerCase()
+      idx = lower.indexOf(needle, idx + label.length)
+    }
+  }
   return out
 }
 export function sanitizePluginText(text: string): string {
@@ -663,7 +681,7 @@ function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanR
   if (text === "scan crashed" || text.startsWith("scan crashed (")) {
     return { code: "SCAN_CRASHED", message: "plugin scan crashed" }
   }
-  if (text.startsWith("dlopen failed:") || text === "clap_entry.init failed" ||
+  if (text.startsWith("dlopen failed:") || text.startsWith("LoadLibrary failed:") || text === "clap_entry.init failed" ||
       text === "create_plugin failed" || text === "plugin init failed") {
     return { code: "LOAD_FAILED", message: "plugin failed to load" }
   }
@@ -780,7 +798,7 @@ export class Soundloop {
     this.pluginInventoryPath = pcfg.inventoryPath
     this.pluginBuildDir = pcfg.buildDir
     this.pluginHostPath = pcfg.hostPath
-    const envRoots = (process.env.SOUNDLOOP_PLUGIN_PATH ?? "").split(":").map((x) => x.trim()).filter(Boolean)
+    const envRoots = (process.env.SOUNDLOOP_PLUGIN_PATH ?? "").split(delimiter).map((x) => x.trim()).filter(Boolean)
     this.pluginRoots = envRoots.map((dir) => this.canonicalPluginRoot(dir))
     this.presetsDir = join(root, "presets")
     this.sessions = new Sessions(join(root, "sessions"))
@@ -816,7 +834,7 @@ export class Soundloop {
   async scanPluginsLocal(dirs?: string[]): Promise<unknown> {
     try {
       if (!existsSync(this.pluginHostPath)) {
-        if (!hasGcc()) throw new Error(`plugin host ${basename(this.pluginHostPath)} not built and gcc is not available`)
+        if (!hasCCompiler()) throw new Error(`plugin host ${basename(this.pluginHostPath)} not built and no C compiler is available`)
         buildPlugins({ cacheDir: this.pluginBuildDir })
       }
       const roots = dirs !== undefined ? dirs.map((d) => this.canonicalPluginRoot(d))

@@ -1,21 +1,43 @@
 /* protocol-test.c — drives clap-host over pipes with malformed JSON and bad
  * plugin entries; returns nonzero on crash, wrong replies, or sanitizer error. */
+#ifdef _WIN32
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #define _GNU_SOURCE
-#include <errno.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 static void append(char *buf, size_t cap, size_t *len, const char *s) {
   size_t n = strlen(s);
   if (*len + n >= cap) { fprintf(stderr, "input overflow\n"); exit(2); }
   memcpy(buf + *len, s, n);
   *len += n;
+}
+
+static void append_json_escaped(char *buf, size_t cap, size_t *len, const char *s) {
+  for (const char *p = s; *p; p++) {
+    if (*p == '\\' || *p == '"') {
+      char esc[3] = { '\\', *p, 0 };
+      append(buf, cap, len, esc);
+    } else {
+      char ch[2] = { *p, 0 };
+      append(buf, cap, len, ch);
+    }
+  }
 }
 
 int main(int argc, char **argv) {
@@ -36,19 +58,75 @@ int main(int argc, char **argv) {
   append(input, sizeof(input), &len, "{\"op\":\"x\",\"s\":\"\xff\xfe\"}\n");
   append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
   if (argc >= 3) {
-    char line[2048];
-    snprintf(line, sizeof(line), "{\"op\":\"init\",\"path\":\"%s\",\"plugin\":\"soundloop.badinit\"}\n", argv[2]);
-    append(input, sizeof(input), &len, line);
+    append(input, sizeof(input), &len, "{\"op\":\"init\",\"path\":\"");
+    append_json_escaped(input, sizeof(input), &len, argv[2]);
+    append(input, sizeof(input), &len, "\",\"plugin\":\"soundloop.badinit\"}\n");
     append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
   }
   if (argc >= 4) {
-    char line[2048];
-    snprintf(line, sizeof(line), "{\"op\":\"init\",\"path\":\"%s\",\"plugin\":\"soundloop.badversion\"}\n", argv[3]);
-    append(input, sizeof(input), &len, line);
+    append(input, sizeof(input), &len, "{\"op\":\"init\",\"path\":\"");
+    append_json_escaped(input, sizeof(input), &len, argv[3]);
+    append(input, sizeof(input), &len, "\",\"plugin\":\"soundloop.badversion\"}\n");
     append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
   }
   append(input, sizeof(input), &len, "{\"op\":\"quit\"}\n");
 
+  char out[32768];
+  size_t olen = 0;
+  int status = 0;
+  int ok = 0;
+#ifdef _WIN32
+  SECURITY_ATTRIBUTES sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+  if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0)) {
+    fprintf(stderr, "CreatePipe failed\n"); return 2;
+  }
+  SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  memset(&si, 0, sizeof(si));
+  memset(&pi, 0, sizeof(pi));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = in_r;
+  si.hStdOutput = out_w;
+  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  char cmd[4096];
+  snprintf(cmd, sizeof(cmd), "\"%s\"", argv[1]);
+  if (!CreateProcessA(argv[1], cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    fprintf(stderr, "CreateProcessA failed (%lu)\n", (unsigned long)GetLastError());
+    CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w);
+    return 2;
+  }
+  CloseHandle(in_r);
+  CloseHandle(out_w);
+  size_t off = 0;
+  while (off < len) {
+    DWORD w = 0;
+    if (!WriteFile(in_w, input + off, (DWORD)(len - off), &w, NULL) || w == 0) break;
+    off += (size_t)w;
+  }
+  CloseHandle(in_w);
+  for (;;) {
+    if (olen + 1 >= sizeof(out)) break;
+    DWORD r = 0;
+    if (!ReadFile(out_r, out + olen, (DWORD)(sizeof(out) - 1 - olen), &r, NULL) || r == 0) break;
+    olen += (size_t)r;
+  }
+  out[olen] = 0;
+  CloseHandle(out_r);
+  WaitForSingleObject(pi.hProcess, 10000);
+  DWORD exit_code = 1;
+  GetExitCodeProcess(pi.hProcess, &exit_code);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  status = (int)exit_code;
+  ok = (exit_code == 0);
+#else
   int sv[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 2; }
   if (!getenv("ASAN_OPTIONS")) setenv("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1", 1);
@@ -69,8 +147,6 @@ int main(int argc, char **argv) {
     off += (size_t)w;
   }
   shutdown(sv[0], SHUT_WR);
-  char out[32768];
-  size_t olen = 0;
   for (;;) {
     if (olen + 1 >= sizeof(out)) break;
     ssize_t r = read(sv[0], out + olen, sizeof(out) - 1 - olen);
@@ -79,9 +155,9 @@ int main(int argc, char **argv) {
   }
   out[olen] = 0;
   close(sv[0]);
-  int status = 0;
   waitpid(pid, &status, 0);
-  int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
   int bad_replies = 0, pongs = 0, load_failed = 0;
   for (char *line = strtok(out, "\n"); line; line = strtok(NULL, "\n")) {
     if (strstr(line, "\"code\":\"BAD_REQUEST\"")) bad_replies++;

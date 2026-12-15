@@ -21,8 +21,9 @@ signatures and the local-only CLI commands. `schema` returns JSON Schema for
 the full score and for `script`'s `{replace, remove, bpm}` return value;
 unknown fields are rejected. The host stores sessions under `.soundloop/` or
 `SOUNDLOOP_HOME`. Run `bun run build:cli` for a standalone `artifacts/soundloop`
-with the DSP library embedded. The native CLAP worker still needs a separate
-host installation. `soundloop help` and `soundloop help <command>` list usage.
+(`artifacts/soundloop.exe` on Windows) with the DSP library embedded. The native
+CLAP worker still needs a separate host installation. `soundloop help` and
+`soundloop help <command>` list usage.
 
 `new score.js` and `new -` accept a PsychoScript program. JSON commands
 also accept `@request.json`, `--file request.json`, `-` or `--stdin`.
@@ -194,7 +195,9 @@ soundloop compare-files take-a.wav take-b.wav
 - The MCP server returns `structuredContent` alongside text content in
   `tools/call` results and rejects request lines over 8 MiB with JSON-RPC
   error `-32600`.
-- `monitor ID 9 17` is an opt-in loop preview via `aplay`, `paplay` or `ffplay`. It prepares
+- `monitor ID 9 17` is an opt-in loop preview via `aplay`, `paplay` or `ffplay`
+  (use `ffplay` on Windows/macOS). `audition --play` also supports `afplay`,
+  `pw-play` and a built-in Windows PowerShell MediaPlayer fallback. It prepares
   committed revisions in advance, not a native low-latency audio callback.
   Neither playback nor DSP output has passed audio acceptance tests yet.
 - `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog (see
@@ -215,12 +218,16 @@ bun run compose studio/house.js house.mid
 ```
 
 Run these commands from the repository root with Bun 1.4+. The Tear models
-and MIDI example need no audio device or FFmpeg. The full suite uses Linux
-and GCC to build local CLAP fixtures. `bun run test:tear` runs Tear's
-properties through its Bun adapter, then discovers `*.tear.ts` models and runs
-100 trials each. `bun run test:tear:faults` separately checks worker isolation
-using deliberately crashing and hanging CLAP fixtures. For a model failure, run the printed
-replay command with `bunx tear` and append `--twice` to check reproducibility.
+and MIDI example need no audio device or FFmpeg. The full suite compiles the
+native CLAP host and local CLAP fixtures using GCC/Clang on Linux/macOS or
+Visual Studio C++ Build Tools (MSVC `cl.exe`, auto-detected via `vswhere`),
+MinGW GCC, or Clang on Windows. On Windows, separate multiple directories in
+`SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH` and `LV2_PATH` with `;` (instead of `:`).
+`bun run test:tear` runs Tear's properties through its Bun adapter, then
+discovers `*.tear.ts` models and runs 100 trials each. `bun run test:tear:faults`
+separately checks worker isolation using deliberately crashing and hanging CLAP
+fixtures. For a model failure, run the printed replay command with `bunx tear`
+and append `--twice` to check reproducibility.
 
 Edit `studio/house.js`
 to change the kick and bass patterns. The host validates the score, expands

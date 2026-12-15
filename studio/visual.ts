@@ -2,6 +2,7 @@
 // one SVG string. Pure function of numeric analysis data; no render call.
 // Views without data are skipped.
 
+import { join } from "node:path"
 import type { Note } from "./types.ts"
 import { initWasm, Resvg } from "@resvg/resvg-wasm"
 import wasm from "@resvg/resvg-wasm/index_bg.wasm" with { type: "file" }
@@ -189,15 +190,25 @@ export function contactSheet(data: ContactSheetData): string {
   return svg + "</svg>"
 }
 
-let renderer: Promise<Uint8Array[]> | undefined
-async function loadRenderer() {
+interface LoadedFont { fontBuffers: Uint8Array[]; monospaceFamily: string }
+let renderer: Promise<LoadedFont> | undefined
+async function loadRenderer(): Promise<LoadedFont> {
   await initWasm(Bun.file(wasm).arrayBuffer())
-  for (const path of ["/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/System/Library/Fonts/Monaco.ttf",
-    "C:/Windows/Fonts/consola.ttf"]) {
-    try { return [await Bun.file(path).bytes()] } catch { /* optional in a confined binary */ }
+  const candidates: [string, string][] = [
+    ["/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", "Liberation Mono"],
+    ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "DejaVu Sans Mono"],
+    ["/System/Library/Fonts/Monaco.ttf", "Monaco"],
+    ...(process.env.WINDIR ? [
+      [join(process.env.WINDIR, "Fonts", "consola.ttf"), "Consolas"] as [string, string],
+      [join(process.env.WINDIR, "Fonts", "lucon.ttf"), "Lucida Console"] as [string, string],
+      [join(process.env.WINDIR, "Fonts", "cour.ttf"), "Courier New"] as [string, string],
+    ] : []),
+    ["C:/Windows/Fonts/consola.ttf", "Consolas"],
+  ]
+  for (const [path, family] of candidates) {
+    try { return { fontBuffers: [await Bun.file(path).bytes()], monospaceFamily: family } } catch { /* optional in a confined binary */ }
   }
-  return []
+  return { fontBuffers: [], monospaceFamily: "Liberation Mono" }
 }
 
 // Only rasterize the internally generated, dimension-bounded contact sheet.
@@ -237,8 +248,8 @@ export async function renderSheet(channels: Float32Array[], sampleRate: number, 
       end: s.toMs * sampleRate / 1000, energy: s.energyShare,
     })),
   })
-  const fontBuffers = await (renderer ??= loadRenderer())
-  const resvg = new Resvg(svg, { background: "white", font: { fontBuffers, monospaceFamily: "Liberation Mono" },
+  const { fontBuffers, monospaceFamily } = await (renderer ??= loadRenderer())
+  const resvg = new Resvg(svg, { background: "white", font: { fontBuffers, monospaceFamily },
     fitTo: { mode: "zoom", value: 2 } })
   try {
     const image = resvg.render()

@@ -2,10 +2,27 @@
  * Protocol on stdin/stdout: newline-delimited JSON control messages; audio for
  * `process` is a length-prefixed binary frame (4-byte LE byte count, n LE
  * float32 L then n LE float32 R) directly before/after the JSON line.
- * Build: gcc -O2 -o clap-host clap-host.c -ldl -lpthread
+ * Build (POSIX):   gcc -O2 -o clap-host clap-host.c -ldl -lpthread -lm
+ * Build (Windows): cl /O2 /Ivendor/clap host/clap-host.c /Fe:clap-host.exe
  */
+#ifdef _WIN32
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <stddef.h>
+#ifdef _MSC_VER
+typedef ptrdiff_t ssize_t;
+#endif
+#else
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
@@ -14,6 +31,14 @@
 #include <string.h>
 
 #include "clap/clap.h"
+
+static char *xstrdup(const char *s) {
+  if (!s) return NULL;
+  size_t n = strlen(s) + 1;
+  char *p = malloc(n);
+  if (p) memcpy(p, s, n);
+  return p;
+}
 
 /* 4 MiB raw state limit end to end: base64 is 4*ceil(n/3) and the JSON
  * control line carries it plus a small header. */
@@ -498,7 +523,11 @@ static void close_binary(void) {
   if (H.dl) {
     if (H.inited && H.entry) H.entry->deinit();
     H.inited = 0;
+#ifdef _WIN32
+    FreeLibrary((HMODULE)H.dl);
+#else
     dlclose(H.dl);
+#endif
     H.dl = NULL;
   }
   H.entry = NULL; H.factory = NULL;
@@ -515,9 +544,38 @@ static void close_binary(void) {
 static int open_binary(const char *path, char *err, size_t errsz) {
   if (H.dl) return 0;
   if (!path || !*path) { snprintf(err, errsz, "missing path"); return -1; }
+#ifdef _WIN32
+  int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+  if (wlen <= 0) { snprintf(err, errsz, "LoadLibrary failed: invalid UTF-8 path"); return -1; }
+  wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+  if (!wpath) { snprintf(err, errsz, "LoadLibrary failed: out of memory"); return -1; }
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, wlen) <= 0) {
+    free(wpath);
+    snprintf(err, errsz, "LoadLibrary failed: path conversion failed");
+    return -1;
+  }
+  HMODULE mod = LoadLibraryW(wpath);
+  free(wpath);
+  if (!mod) {
+    DWORD gle = GetLastError();
+    char msg[192] = {0};
+    DWORD mlen = FormatMessageA(
+      FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+      NULL, gle, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+      msg, (DWORD)(sizeof(msg) - 1), NULL);
+    while (mlen > 0 && (msg[mlen - 1] == '\r' || msg[mlen - 1] == '\n' || msg[mlen - 1] == ' '))
+      msg[--mlen] = 0;
+    if (mlen > 0) snprintf(err, errsz, "LoadLibrary failed: %s (code %lu)", msg, (unsigned long)gle);
+    else snprintf(err, errsz, "LoadLibrary failed: code %lu", (unsigned long)gle);
+    return -1;
+  }
+  H.dl = (void *)mod;
+  const clap_plugin_entry_t *entry = (const clap_plugin_entry_t *)(void *)GetProcAddress(mod, "clap_entry");
+#else
   H.dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   if (!H.dl) { snprintf(err, errsz, "dlopen failed: %s", dlerror()); return -1; }
   const clap_plugin_entry_t *entry = (const clap_plugin_entry_t *)dlsym(H.dl, "clap_entry");
+#endif
   if (!entry) { snprintf(err, errsz, "missing clap_entry symbol"); close_binary(); return -1; }
   H.entry = entry;
   if (entry->clap_version.major != CLAP_VERSION_MAJOR) {
@@ -609,7 +667,7 @@ static void print_choices(clap_id id, double minv, double maxv) {
   for (long v = lo; v <= hi; v++) {
     char buf[128];
     if (v > lo) putchar(',');
-    if (H.params->value_to_text(H.plugin, id, (double)v, buf, sizeof(buf)))
+    if (H.params->value_to_text(H.plugin, id, (double)v, buf, (uint32_t)sizeof(buf)))
       print_json_str(buf);
     else
       printf("%ld", v);
@@ -762,7 +820,7 @@ static int op_list(const JVal *req) {
   char err[256] = {0};
   const char *path = jstr(req, "path");
   /* keep path copy because arena resets next message */
-  char *p = path ? strdup(path) : NULL;
+  char *p = path ? xstrdup(path) : NULL;
   if (!p) return 0;
   if (open_binary(p, err, sizeof(err)) != 0) { free(p); write_err("LOAD_FAILED", err); return 0; }
   free(p);
@@ -783,8 +841,8 @@ static int op_init(const JVal *req, char *plugin_id_out, size_t outsz) {
   char err[256] = {0};
   const char *path = jstr(req, "path");
   const char *pid = jstr(req, "plugin");
-  char *p = path ? strdup(path) : NULL;
-  char *idcopy = pid ? strdup(pid) : NULL;
+  char *p = path ? xstrdup(path) : NULL;
+  char *idcopy = pid ? xstrdup(pid) : NULL;
   if (!p) { write_err("BAD_REQUEST", "missing path"); return 0; }
   close_binary();
   if (open_binary(p, err, sizeof(err)) != 0) { free(p); free(idcopy); write_err("LOAD_FAILED", err); return 0; }
@@ -1071,7 +1129,7 @@ static int op_process(const JVal *req) {
                 offev->note.header.type = CLAP_EVENT_NOTE_OFF;
                 int64_t t = abs_time - block_start;
                 if (t < 0) t = 0;
-                if (t >= frames) t = frames - 1;
+                if (t >= (int64_t)frames) t = (int64_t)frames - 1;
                 offev->note.header.time = (uint32_t)t;
                 offev->note.note_id = ev->note.note_id;
                 offev->note.port_index = 0;
@@ -1139,8 +1197,8 @@ static int op_process(const JVal *req) {
   int in_mono = H.in_channels == 1;
   int out_mono = H.out_channels == 1;
   if (in_mono) {
-    /* duplicate right from left for mono input port */
-    H.inR = H.inR; /* keep buffer; mono uses only inL */
+    /* keep buffer; mono uses only inL */
+    (void)H.inR;
   }
   if (out_mono) {
     /* use outL only; outR zeroed below */
@@ -1335,11 +1393,20 @@ static ssize_t read_line(char **buf, size_t *cap) {
     if (!nb) return -1;
     *buf = nb; *cap = nc;
   }
+  if (n > 0 && (*buf)[n - 1] == '\r') n--;
   (*buf)[n] = 0;
   return (ssize_t)n;
 }
 
 int main(void) {
+#ifdef _WIN32
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#ifdef _MSC_VER
+  _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+  _setmode(_fileno(stdin), _O_BINARY);
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
   setvbuf(stdout, NULL, _IOFBF, 65536);
   init_host_struct();
   char *line = NULL;

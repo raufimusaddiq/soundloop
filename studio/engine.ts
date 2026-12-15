@@ -10,8 +10,9 @@
  * No audio here: processes are prepared and supervised, never rendered in-module.
  */
 
-/** Plugin formats UAPMD hosts on Linux (upstream README platform table). */
+/** Plugin formats UAPMD hosts per platform (upstream README platform table). */
 export const PLUGIN_FORMATS_LINUX = ["VST3", "LV2", "CLAP"] as const
+export const PLUGIN_FORMATS_WINDOWS = ["VST3", "CLAP"] as const
 
 export interface UapmdTools {
   /** Offline WAV renderer for *.uapmdz projects. */
@@ -119,8 +120,8 @@ export interface ApplyOutcome {
   seconds?: number         // rendered seconds from the Done line
 }
 
-const DONE = /Done\. Output written to: (.+) \(([\d.]+) s\)/
-const lastLine = (s: string): string => s.trim().split("\n").pop() ?? ""
+const DONE = /Done\. Output written to: (.+?) \(([\d.]+) s\)/
+const lastLine = (s: string): string => s.trim().split(/\r?\n/).pop()?.trim() ?? ""
 
 /** Classify a uapmd-apply result from its exit code and stderr contract. */
 export function classifyApply(r: CommandResult): ApplyOutcome {
