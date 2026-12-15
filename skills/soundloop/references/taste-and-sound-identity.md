@@ -111,8 +111,11 @@ brief.
 - [ ] No "too similar" pairs between roles, or against previous projects (`palette`).
 - [ ] Voicings and voice leading are deliberate; the melody has a motif, an answer and rests.
 - [ ] Velocity and timing vary where they should; the low end is tight.
-- [ ] Every section boundary changes something audible; at least one transition per
-      boundary.
+- [ ] `preflight` checked the intended changes before rendering. Compare
+      returns with `arrangement`; repetition may be intentional.
+- [ ] Check intended accents with `impact` and `transients`, investigate
+      competing parts with `masking`, then compare `translation` profiles.
+      `audition` provides actual audio. Report if nobody listened.
 - [ ] Mix: no clipping, controlled tails, mono low end (`mix`, `inspect`).
 - [ ] Delivery limits pass on the exported file (`verify`).
 

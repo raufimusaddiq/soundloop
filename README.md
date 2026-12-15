@@ -46,6 +46,34 @@ PsychoScript source directly. Local-only commands `new`, `import`, `unpack`
 and `monitor` accept paths or device controls outside the MCP interface.
 See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
 
+## Score first, then check a transition
+
+`preflight` runs the craft checklist and your own read-only PsychoScript on
+the score. `arrangement` compares two sections without touching audio. For
+example, check what changes at bar 17 compared with bar 5:
+
+```sh
+soundloop preflight '{"session":"ID","fromBar":17,"untilBar":21,"againstBar":5,"source":"return review.arrangement.tracks.filter(t=>t.onDownbeat).map(t=>t.name)"}'
+soundloop arrangement '{"session":"ID","fromBar":17,"untilBar":21,"againstBar":5}'
+```
+
+Here `soundloop` means `bun run soundloop`. Substitute your own bars, session,
+track IDs and WAV digest. For a partial bounce, specify `audioStartBar` (the
+first bar of the WAV; default 1). Pin `revision` when checking a prior take.
+
+```sh
+soundloop impact '{"session":"ID","audio":"WAV","bar":17}'
+soundloop transients '{"session":"ID","audio":"WAV","track":"snare","fromBar":17,"untilBar":19}'
+soundloop masking '{"session":"ID","tracks":["snare","keys"],"fromBar":17,"untilBar":19}'
+soundloop translation '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18}'
+soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"profile":"phone"}'
+```
+
+`masking` renders the selected tracks together (16 seconds maximum); the
+other audio checks read an existing WAV. `audition` returns a clip ID
+and an MCP audio block (up to 12 seconds). An audio-capable client can
+listen to it. [How to interpret these checks](skills/soundloop/references/score-first.md).
+
 ## Capabilities and limits
 
 - `pack` collects reachable score revisions and available assets. Reopen with
@@ -122,7 +150,7 @@ bun run compose studio/house.js house.mid
 
 Run these commands from the repository root with Bun 1.4+. The Tear models
 and MIDI example need no audio device or FFmpeg. The full suite uses Linux
-and GCC to build local CLAP fixtures. `bun run test:tear` runs Tear's compiler
+and GCC to build local CLAP fixtures. `bun run test:tear` runs Tear's
 properties through its Bun adapter, then discovers `*.tear.ts` models and runs
 100 trials each. `bun run test:tear:faults` separately checks worker isolation
 using deliberately crashing and hanging CLAP fixtures. For a model failure, run the printed

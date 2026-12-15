@@ -4,12 +4,13 @@ import { validateScore } from "./score.ts"
 import { encodeMidi } from "./midi.ts"
 import type { Score } from "./types.ts"
 
-export async function script(source: string, score?: Score) {
+export async function script(source: string, score?: Score, review?: object) {
   if (typeof source !== "string" || source.length > 64000) throw Error("Expected up to 64k of PsychoScript")
   const vm = Runtime.make({
     limits: { timeoutMs: 1000, maxOutputBytes: 64000 },
     globals: () => ({
       score: score ?? null,
+      ...(review ? { review } : {}),
       music: {
         chord: Host.fn(([name, options]) => music.chord(
           String(name), (options ?? undefined) as music.ChordOptions | undefined)),

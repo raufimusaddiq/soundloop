@@ -1,0 +1,70 @@
+# Score first, then listen
+
+Write down what the listener should notice, **before** choosing a loudness
+target. Identify the exact bars and which sounds carry the change. If a
+part should feel like an entrance, decide what stops or recedes before it.
+
+## Before audio
+
+1. Write the PsychoScript score and `create` the session. Use `read` for the
+   actual revision and IDs. List the role of each part, not just its name.
+2. Call `preflight`. Its optional `source` is a read-only PsychoScript
+   program. It sees `score`, `music`, `review.checks`, and, when all three
+   bar arguments are supplied, `review.arrangement`. It can return observations
+   or a brief-specific decision. It cannot apply edits. `arrangement` also
+   runs separately without rendering.
+3. For example, if the second hook should add a new layer and a distinct
+   attack on the downbeat, use the actual IDs and bars in place of these:
+
+```json
+{
+  "session": "ID",
+  "fromBar": 17,
+  "untilBar": 21,
+  "againstBar": 5,
+  "source": "const parts=review.arrangement.tracks; const added=parts.filter(t=>t.change==='entered'); const hit=parts.find(t=>t.track==='punch' && t.onDownbeat); return {added:added.map(t=>t.name), independentAttack:!!hit, reconsider:!hit || !added.length}"
+}
+```
+
+Check pitches, timing, gaps, sustains and velocity. Inspect the actual device
+chains. Does a long tail overlap the next attack? Is one slow sub voice being
+asked to supply both weight and punch? A single voice can work if its
+transient carries the rhythm. Do not impose a kit or a numeric grade on every
+brief. `repeated` compares written notes, not automation or effects; `varied`
+may reflect only a velocity change. Frozen audio is `unknown`.
+
+Resolve unintended issues with `edit`/`script` against the checked revision.
+Recheck it. Don't substitute extra notes for a deliberate change in texture.
+
+## Preview the critical moment
+
+Use a WAV of the checked revision, either from frame zero or from an exact
+bar boundary. For a preview starting at bar N set `audioStartBar: N` on
+each audio check. Bars are one-based; `untilBar` is exclusive. Use `plan`
+for timing and `bounce` for the authorized range. Keep the previous bar
+and the whole first bar of the new section. Pass the same `revision` and
+`audio` digest; the host cannot infer the musical origin of an arbitrary WAV.
+
+- `impact`: for the first bar of the new section, inspect the preceding
+  bar vs this bar and the last 55 ms vs the first 30 ms. Look at both
+  full-band and bass deltas. If the build is louder and the attack dips,
+  try shortening a tail or leaving space before increasing level.
+- `transients`: give a track ID and range. Compare the strongest intended
+  hits against their immediate context in the **mix**. Other simultaneous
+  sounds also contribute. Compare ghost notes separately using velocity.
+  Null deltas mean silence or insufficient context.
+- `masking`: render a bounded range of selected track taps. Inspect the
+  shared band, time together and level difference. A positive `bMinusADb`
+  means B is stronger in that band. Test suspected masking by changing
+  timing, register or gain and comparing matched alternatives.
+- `translation`: compare unnormalized levels in `original`, `mono`,
+  `phone`, `laptop` and `bassLight`. Try `impact` on the simulated profile.
+  These are simple filters, not measurements of a specific device.
+- `audition`: compare the original passage and a filtered one. MCP returns
+  actual WAV audio for an audio-capable client/model, not a listening verdict.
+  On the CLI use `artifact-path` to open the generated clip. If audio input
+  isn't available, say so and ask for a listening judgment. Do not claim
+  a drop hits or a snare is audible from meter readings alone.
+
+Only after the musical checks should `master` and `verify` decide technical
+delivery readiness. Preserve alternatives as revisions, not extra deliveries.

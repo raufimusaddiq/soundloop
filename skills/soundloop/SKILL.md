@@ -46,13 +46,20 @@ and asset IDs — no shell, no plugin loading.
 1. Inspect before editing: head revision, inventory, previous renders.
 2. One decision per change set: stage all edits against the same base,
    commit once. Stale or failed edits leave the project untouched.
-3. Default evidence: one baseline plus two candidate previews per decision.
+3. **Score first.** Before the first bounce, run `preflight` with a read-only
+   PsychoScript check for the brief. Compare intentional returns with
+   `arrangement`. Fix missing attacks, unintended repeats or competing roles
+   in the score first. See [score and listening checks](references/score-first.md).
+4. Default evidence: one baseline plus two candidate previews per decision.
    Stop sooner when the requested check passes.
-4. Current CLI and MCP operations wait for completion. Verify the artifact ID
+5. Test the intended entrance on a short preview: `impact`, `transients`,
+   `masking`, `translation`, then `audition` where audio input is supported.
+   A loudness pass does not demonstrate musical impact.
+6. Current CLI and MCP operations wait for completion. Verify the artifact ID
    before using a result. Never promote a partial render.
-5. Missing capability: report the gap (IDs and versions) instead of silently
+7. Missing capability: report the gap (IDs and versions) instead of silently
    substituting.
-6. Two options that meet the technical brief but differ in taste: preserve
+8. Two options that meet the technical brief but differ in taste: preserve
    both for audition rather than optimizing a proxy indefinitely.
 
 ## Playbooks
@@ -62,6 +69,7 @@ Read only the relevant reference:
 | Task | Reference |
 |---|---|
 | Start a project, set tempo, draft a motif | references/start-and-compose.md |
+| Check the written score, then test how a section lands | references/score-first.md |
 | Map a genre brief or reference to a section plan | references/genre-and-arrangement.md |
 | Inspect, snapshot and vary a patch | references/sound-design.md |
 | Check routing, kick/bass timing, gain, mono, masking | references/mix.md |

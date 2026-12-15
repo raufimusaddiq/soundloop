@@ -5,6 +5,12 @@
 export interface McpTool { description: string; inputSchema: Record<string, unknown> }
 export type ToolCall = (name: string, args: Record<string, unknown>) => Promise<unknown>
 
+/** CLI prints the artifact reference; audio-capable MCP clients also get the clip. */
+export class AudioPreview {
+  constructor(readonly metadata: Record<string, unknown>, readonly wav: Uint8Array) {}
+  toJSON() { return this.metadata }
+}
+
 const PROTOCOL = "2025-06-18"
 const SERVER = { name: "soundloop", version: "0.1.0" }
 export const MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -69,13 +75,14 @@ export async function dispatch(
           }
           return v
         }
-        const result = scrub(raw)
+        const result = scrub(raw instanceof AudioPreview ? raw.metadata : raw)
         const structured = result !== undefined
           ? (result !== null && typeof result === "object" && !Array.isArray(result)
             ? result : { result })
           : undefined
         return ok(id, {
-          content: [{ type: "text", text: text(result) }],
+          content: [{ type: "text", text: text(result) }, ...(raw instanceof AudioPreview
+            ? [{ type: "audio", mimeType: "audio/wav", data: Buffer.from(raw.wav).toString("base64") }] : [])],
           ...(structured !== undefined ? { structuredContent: structured } : {}),
         })
       } catch (e) {

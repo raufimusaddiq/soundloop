@@ -10,7 +10,8 @@ import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
 import { Jobs, invalidate } from "./jobs.ts"
 import { importAsset, library, samplerInputs } from "./library.ts"
-import type { McpTool } from "./mcp.ts"
+import { AudioPreview, type McpTool } from "./mcp.ts"
+import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
@@ -37,6 +38,9 @@ const session = { session: "string" }
 const revision = { ...session, "revision?": "string" }
 const range = { ...revision, "tap?": "string", "fromFrame?": "integer", "untilFrame?": "integer" }
 const input = { ...session, audio: "string" }
+const bars = { ...revision, fromBar: "integer", untilBar: "integer" }
+const audioBars = { ...bars, audio: "string", "audioStartBar?": "integer" }
+const playback = Object.keys(listening.profiles).join("|")
 const change = { ...session, base: "string", requestId: "string" }
 
 function tool(description: string, fields: Schema = {}): McpTool {
@@ -411,7 +415,7 @@ const masterTool: McpTool = {
 
 export const tools: Record<string, McpTool> = {
   schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
-  create: tool("Create a session from PsychoScript returning a score, or start empty", { "source?": "string" }),
+  create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
   list: tool("List persisted session IDs"),
   close: tool("Release a warm session without deleting its revisions", session),
   read: tool("Attach and inspect a score at a revision", revision),
@@ -432,7 +436,16 @@ export const tools: Record<string, McpTool> = {
   packages: tool("Search host registry", { "query?": "string" }),
   install: tool("Install a pinned artifact from the host registry", { id: "string", version: "string" }),
   ensure: tool("Install locked project packages and report missing live plugin dependencies separately from frozen-track dependencies", revision),
-  bounce: tool("Render a revision and tap to WAV. Default float32; optionally pcm24. maxSeconds caps render duration; default tail is 600s max", { ...range, "format?": "string", "maxSeconds?": "number" }),
+  preflight: tool("Score first, without rendering or editing. Optionally supply fromBar, untilBar (exclusive), againstBar for a section comparison. Optional PsychoScript source returns your own assessment using score, music, review.checks and review.arrangement.", {
+    ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer",
+  }),
+  arrangement: tool("Before rendering, compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Bars start at 1.", { ...bars, againstBar: "integer" }),
+  bounce: tool("Render a revision and tap to WAV. Run preflight and arrangement first. Default float32; optionally pcm24. maxSeconds caps duration (600s max).", { ...range, "format?": "string", "maxSeconds?": "number" }),
+  impact: tool(`Measure bar vs previous bar and downbeat attack on a WAV. bar >= 2. audioStartBar is the first score bar in a preview (default 1). Optional profile: ${playback}.`, { ...revision, audio: "string", bar: "integer", "profile?": "string", "audioStartBar?": "integer" }),
+  transients: tool(`Measure WAV contrast 55 ms before vs 30 ms after track onsets. Bars [fromBar,untilBar), up to 32 s. audioStartBar defaults to 1. Profile: ${playback}.`, { ...audioBars, track: "string", "profile?": "string" }),
+  masking: tool("Render 2–16 track taps together to estimate time-frequency competition in [fromBar,untilBar), up to 16 s. Defaults to all tracks.", { ...bars, "tracks?": "strings" }),
+  translation: tool("Measure unmatched RMS loss under mono and simulated speakers on a timeline-aligned WAV, bars [fromBar,untilBar), up to 32 s.", audioBars),
+  audition: tool(`Extract a listening clip from a timeline-aligned WAV, bars [fromBar,untilBar), up to 12 s. MCP includes audio; CLI returns WAV ID. Profile: ${playback}.`, { ...audioBars, "profile?": "string" }),
   inspect: tool("Analyze WAV artifact or asset by SHA-256", input),
   sheet: tool("Save a waveform, spectrum, stereo and energy SVG for a WAV ID", input),
   fingerprint: tool("Analyze sections of WAV by SHA-256", input),
@@ -1279,6 +1292,7 @@ export class Soundloop {
     const roots = rootReplacements(this.root)
     try {
       const result = await this.callInner(name, a)
+      if (result instanceof AudioPreview) return result
       return sanitizeValue(result, roots)
     } catch (error) {
       throw projectError(error, roots)
@@ -1305,6 +1319,7 @@ export class Soundloop {
         const session = this.sessions.create(score)
         return {
           session, revision: this.sessions.attach(session).head(),
+          ...(a.source !== undefined ? { next: "Run preflight with a PsychoScript check for the brief before bouncing." } : {}),
           ...(report.warnings.length ? { warnings: report.warnings } : {}),
         }
       }
@@ -1540,6 +1555,48 @@ export class Soundloop {
         return perception.verify(channels, a.limits as perception.Limits, { sampleRate })
       }
     }
+    if (name === "arrangement") {
+      return { revision, ...listening.arrangement(p.read(revision), a.fromBar as number,
+        a.untilBar as number, a.againstBar as number) }
+    }
+    if (name === "masking") {
+      const score = p.read(revision)
+      const all = score.tracks.map(t => t.id)
+      const ids = (a.tracks ?? all) as string[]
+      if (ids.length < 2 || ids.length > 16 || new Set(ids).size !== ids.length || !ids.every(i => all.includes(i)))
+        throw Error("masking requires 2–16 distinct track IDs")
+      const range = listening.barRange(score.bpm, 48000, a.fromBar as number, a.untilBar as number)
+      if (range.untilFrame - range.fromFrame > 16 * 48000) throw Error("Select at most 16 seconds for masking")
+      const result = await bounceDetailed(score, { ...range, tap: ids[0], plugins: this.pluginRuntime(p),
+        samples: samplerInputs(p, revision, 48000) }, ids)
+      return { revision, ...range, ...listening.masking(result.taps, ids, result.plan.sampleRate) }
+    }
+    if (name === "impact" || name === "transients" || name === "translation" || name === "audition") {
+      const score = p.read(revision)
+      const audioId = a.audio as string
+      const { channels, sampleRate } = await audio(p, audioId)
+      const profile = (a.profile ?? "original") as string
+      const audioStartBar = (a.audioStartBar ?? 1) as number
+      const origin = listening.barRange(score.bpm, sampleRate, audioStartBar, audioStartBar + 1).fromFrame
+      const meta = { revision, audio: audioId, bpm: score.bpm, sampleRate, audioStartBar }
+      if (name === "impact")
+        return { ...meta, ...listening.impact(channels, sampleRate, score.bpm, a.bar as number, profile, origin) }
+      const from = a.fromBar as number, until = a.untilBar as number
+      if (name === "transients")
+        return { ...meta, ...listening.transients(score, channels, sampleRate, a.track as string, from, until, profile, origin) }
+      const { fromFrame, untilFrame } = listening.barRange(score.bpm, sampleRate, from, until, origin)
+      if (name === "translation")
+        return { ...meta, ...listening.translation(channels, sampleRate, fromFrame, untilFrame) }
+      if (untilFrame - fromFrame > sampleRate * 12) throw Error("Select at most 12 seconds for audition")
+      const { signal, offset } = listening.listenWindow(channels, sampleRate, fromFrame, untilFrame, profile)
+      const clip = signal.map(c => c.slice(offset))
+      const peak = perception.truePeakAmplitude(clip)
+      const gain = peak > 0.99 ? 0.99 / peak : 1
+      if (gain < 1) for (const c of clip) for (let i = 0; i < c.length; i++) c[i] *= gain
+      const wav = encodeWav(clip, sampleRate, "pcm24")
+      return new AudioPreview({ ...meta, ...publish(p, wav, "wav"), profile, fromFrame, untilFrame,
+        gainDb: 20 * Math.log10(gain), durationMs: (untilFrame - fromFrame) * 1000 / sampleRate }, wav)
+    }
     if (name === "mix") {
       const score = p.read(revision)
       const graph = compileGraph(score, { ...this.pluginRuntime(p), sampleRate: 48000 })
@@ -1605,7 +1662,7 @@ export class Soundloop {
       const report = paletteReport(tracks)
       return { revision, ...report, tracks: tracks.map((t) => t.id) }
     }
-    if (name === "critique") {
+    if (name === "critique" || name === "preflight") {
       const score = p.read(revision)
       const lookup = (type: string) => {
         if (!describe(type)) return undefined
@@ -1626,7 +1683,16 @@ export class Soundloop {
         defaultsCache.set(pluginId, defs)
         return defs
       }
-      return critiqueScore(score, lookup, { pluginDefaults })
+      const checks = critiqueScore(score, lookup, { pluginDefaults })
+      if (name === "critique") return checks
+      const compare = [a.fromBar, a.untilBar, a.againstBar].some(x => x !== undefined)
+      if (compare && (a.fromBar === undefined || a.untilBar === undefined || a.againstBar === undefined))
+        throw Error("Section comparison requires fromBar, untilBar and againstBar together")
+      const arrangement = compare ? listening.arrangement(score, a.fromBar as number, a.untilBar as number, a.againstBar as number) : null
+      const review = { checks, arrangement }
+      const assessment = a.source === undefined ? undefined : await script(a.source as string, structuredClone(score), structuredClone(review))
+      return { revision, bpm: score.bpm, ...review, assessment,
+        next: "Resolve score issues first. Then check impact, transients, masking and translation, and audition a preview." }
     }
     if (name === "master") {
       return this.master(p, a)

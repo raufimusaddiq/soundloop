@@ -43,7 +43,10 @@ two-bar preview.
    Materialize once (rendering never randomizes).
 5. Place clips on tracks (pattern, tick, repeats, transpose). Edit with
    `edit` or `script` against one base revision; `diff` shows by ID.
-6. Render a two-bar preview from the new revision with `bounce` (e.g.
+6. Run `preflight` against this revision. Write the check in PsychoScript
+   from the brief, then fix the score or explain deliberate exceptions
+   ([score-first.md](score-first.md)).
+7. Render a two-bar preview from the new revision with `bounce` (e.g.
    `fromFrame`/`untilFrame` or `maxSeconds`); analyze it with `inspect`.
 
 ## Stopping conditions

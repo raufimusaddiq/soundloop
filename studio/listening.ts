@@ -1,0 +1,236 @@
+// Bar-aligned production checks. Score positions are facts; levels are
+// measurements. Coincident notes and spectral overlap do not prove audibility.
+import { magnitudes } from "./perception.ts"
+import { expandScore, PPQ, tickToFrame } from "./score.ts"
+import type { Score } from "./types.ts"
+
+const BAR = 4 * PPQ
+const round = (x: number) => Math.round(x * 100) / 100
+type Level = number | null
+const delta = (a: Level, b: Level) => a === null || b === null ? null : round(b - a)
+const db = (power: number): Level => power > 0 ? round(10 * Math.log10(power)) : null
+
+export function barRange(bpm: number, sr: number, fromBar: number, untilBar: number, origin = 0) {
+  if (!Number.isSafeInteger(fromBar) || !Number.isSafeInteger(untilBar) || fromBar < 1 || untilBar <= fromBar)
+    throw Error("Use 1-based bars with untilBar > fromBar (exclusive)")
+  const frame = (bar: number) => tickToFrame((bar - 1) * BAR, bpm, sr) - origin
+  if (frame(fromBar) < 0) throw Error("Requested bars precede the start of the WAV")
+  return { fromFrame: frame(fromBar), untilFrame: frame(untilBar) }
+}
+
+function rms(ch: Float32Array[], start = 0, end = ch[0].length): Level {
+  if (start < 0 || end > ch[0].length || end <= start) return null
+  let power = 0
+  for (const c of ch) for (let i = start; i < end; i++) power += c[i] * c[i]
+  return db(power / ((end - start) * ch.length))
+}
+
+// Two-pole Butterworth crossover; process the lead-in too, so a cut at a
+// downbeat doesn't start the filter from silence in the middle of a bass note.
+function filter(c: Float32Array, sr: number, hz: number, high: boolean) {
+  const w = 2 * Math.PI * hz / sr
+  const cos = Math.cos(w), alpha = Math.sin(w) / Math.SQRT2
+  const b = (1 + (high ? cos : -cos)) / (2 * (1 + alpha))
+  const a1 = -2 * cos / (1 + alpha), a2 = (1 - alpha) / (1 + alpha)
+  const out = new Float32Array(c.length)
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0
+  for (let i = 0; i < c.length; i++) {
+    const y = b * (c[i] + (high ? -2 : 2) * x1 + x2) - a1 * y1 - a2 * y2
+    x2 = x1; x1 = c[i]; y2 = y1; y1 = y
+    out[i] = y
+  }
+  return out
+}
+
+export const profiles = {
+  original: { mono: false, highPassHz: 0, lowPassHz: 0 },
+  mono: { mono: true, highPassHz: 0, lowPassHz: 0 },
+  phone: { mono: true, highPassHz: 250, lowPassHz: 8000 },
+  laptop: { mono: false, highPassHz: 150, lowPassHz: 12000 },
+  bassLight: { mono: false, highPassHz: 100, lowPassHz: 0 },
+}
+type Profile = keyof typeof profiles
+
+export function listenWindow(ch: Float32Array[], sr: number, fromFrame: number, untilFrame: number, profile: string) {
+  if (!Object.hasOwn(profiles, profile)) throw Error(`Expected profile: ${Object.keys(profiles).join(", ")}`)
+  if (ch.length < 1 || ch.length > 2 || sr < 8000 || sr > 192000)
+    throw Error("Listening checks require mono or stereo at 8–192 kHz")
+  if (fromFrame < 0 || untilFrame <= fromFrame || untilFrame > ch[0].length)
+    throw Error("Requested bars must fit the WAV; use a full, timeline-aligned bounce")
+  if (untilFrame - fromFrame > sr * 32) throw Error("Select at most 32 seconds per check")
+  const start = Math.max(0, fromFrame - Math.round(sr / 5))
+  let signal = ch.map(c => c.subarray(start, untilFrame))
+  const { mono, highPassHz, lowPassHz } = profiles[profile as Profile]
+  if (mono && ch.length === 2)
+    signal = [Float32Array.from(signal[0], (v, i) => (v + signal[1][i]) / 2)]
+  if (highPassHz) signal = signal.map(c => filter(c, sr, highPassHz, true))
+  if (lowPassHz && lowPassHz < sr / 2) signal = signal.map(c => filter(c, sr, lowPassHz, false))
+  return { signal, offset: fromFrame - start, start }
+}
+
+function bands(ch: Float32Array[], sr: number) {
+  return {
+    full: ch,
+    low: ch.map(c => filter(c, sr, 120, false)),
+    mid: ch.map(c => filter(filter(c, sr, 120, true), sr, 2500, false)),
+    high: ch.map(c => filter(c, sr, 2500, true)),
+  }
+}
+type Bands = ReturnType<typeof bands>
+const bandNames = ["full", "low", "mid", "high"] as const
+const bandInfo = { unit: "RMS dBFS", crossoverHz: [120, 2500], beforeMs: 55, attackMs: 30 }
+
+function compareWindows(ch: Bands, from: number, split: number, until: number) {
+  return Object.fromEntries(bandNames.map(name => {
+    const before = rms(ch[name], from, split), after = rms(ch[name], split, until)
+    return [name, { before, after, deltaDb: delta(before, after) }]
+  })) as Record<keyof Bands, { before: Level; after: Level; deltaDb: Level }>
+}
+
+function attack(ch: Bands, sr: number, at: number) {
+  return compareWindows(ch, at - Math.round(0.055 * sr), at, at + Math.round(0.030 * sr))
+}
+
+export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number, profile = "original", origin = 0) {
+  if (bar < 2) throw Error("impact requires bar >= 2 for a preceding bar")
+  const { fromFrame, untilFrame } = barRange(bpm, sr, bar - 1, bar + 1, origin)
+  const boundary = tickToFrame((bar - 1) * BAR, bpm, sr)
+  const { signal, start, offset } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
+  const split = boundary - origin - start
+  const filtered = bands(signal, sr)
+  const bars = compareWindows(filtered, offset, split, untilFrame - start)
+  const downbeat = attack(filtered, sr, split)
+  const warnings: string[] = []
+  if (bars.full.after === null) warnings.push("Silent destination bar")
+  if (bars.full.deltaDb !== null && bars.full.deltaDb <= 0) warnings.push("Destination bar is no louder than the preceding bar")
+  if (downbeat.full.deltaDb !== null && downbeat.full.deltaDb <= 0) warnings.push("No full-band attack lift at the downbeat")
+  if (downbeat.low.deltaDb !== null && downbeat.low.deltaDb <= 0) warnings.push("No bass attack lift; check the buildup and tails")
+  return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat, warnings }
+}
+
+export function transients(score: Score, ch: Float32Array[], sr: number, track: string,
+  fromBar: number, untilBar: number, profile = "original", origin = 0) {
+  const { fromFrame, untilFrame } = barRange(score.bpm, sr, fromBar, untilBar, origin)
+  const { signal, start } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
+  const part = expandScore(score).find(t => t.id === track)
+  if (!part) throw Error(`Unknown track: ${track}`)
+  if (score.tracks.find(t => t.id === track)?.frozen) throw Error("Use the pre-freeze revision for original note timings")
+  const filtered = bands(signal, sr)
+  const onsets = new Map<number, number>()
+  for (const n of part.notes) {
+    const frame = tickToFrame(n.at, score.bpm, sr) - origin
+    if (frame >= fromFrame && frame < untilFrame) onsets.set(n.at, Math.max(n.velocity, onsets.get(n.at) ?? 0))
+  }
+  if (onsets.size > 256) throw Error("Select a shorter range (maximum 256 onsets)")
+  const hits = Array.from(onsets, ([tick, velocity]) => {
+    const frame = tickToFrame(tick, score.bpm, sr)
+    return { tick, velocity, bar: 1 + Math.floor(tick / BAR), atMs: round(frame * 1000 / sr),
+      attack: attack(filtered, sr, frame - origin - start) }
+  })
+  const summary = Object.fromEntries(bandNames.map(name => {
+    const values = hits.map(h => h.attack[name].deltaDb).filter((d): d is number => d !== null).sort((a, b) => a - b)
+    const i = Math.floor(values.length / 2)
+    return [name, { measured: values.length, noLift: values.filter(d => d <= 0).length,
+      medianDb: values.length ? round((values[i] + values[values.length - 1 - i]) / 2) : null }]
+  }))
+  return { track, profile, fromBar, untilBar, ...bandInfo, summary, hits,
+    method: "WAV contrast at scheduled onsets, including other simultaneous sounds. Null means silence or incomplete context." }
+}
+
+export function translation(ch: Float32Array[], sr: number, fromFrame: number, untilFrame: number) {
+  const original = rms(ch, fromFrame, untilFrame)
+  const results = Object.entries(profiles).map(([name, spec]) => {
+    const { signal, offset } = listenWindow(ch, sr, fromFrame, untilFrame, name)
+    const level = rms(signal, offset)
+    const levelChangeDb = delta(original, level)
+    return { name, ...spec, rmsDbfs: level, levelChangeDb,
+      warning: original !== null && level === null ? "Signal cancelled" :
+        levelChangeDb !== null && levelChangeDb < -6 ? "Large level loss; audition this profile" : null }
+  })
+  return { fromFrame, untilFrame, profiles: results, method: "Unmatched RMS; approximate playback filters, not hardware measurements" }
+}
+
+export function arrangement(score: Score, fromBar: number, untilBar: number, againstBar: number) {
+  const length = untilBar - fromBar
+  if (length > 32) throw Error("Compare at most 32 bars")
+  barRange(score.bpm, 48000, fromBar, untilBar)
+  barRange(score.bpm, 48000, againstBar, againstBar + length)
+  if (fromBar === againstBar) throw Error("Compare two different section starts")
+  const tracks = expandScore(score)
+  const solo = score.tracks.some(t => t.solo)
+  const rows = tracks.flatMap((track, i) => {
+    const t = score.tracks[i]
+    if (t.mute || (solo && !t.solo)) return []
+    const phrase = (bar: number) => {
+      const lo = (bar - 1) * BAR, hi = lo + length * BAR
+      return track.notes.filter(n => n.at < hi && n.at + n.duration > lo)
+        .map(n => [n.at - lo, n.duration, n.pitch, n.velocity])
+    }
+    const a = phrase(againstBar), b = phrase(fromBar)
+    if (!a.length && !b.length) return []
+    const change = t.frozen ? "unknown" : !a.length ? "entered" : !b.length ? "left" :
+      a.length !== b.length ? "varied" : a.every((n, i) => n.every((v, j) => v === b[i][j])) ? "repeated" : "varied"
+    const chain = score.chains?.find(c => c.owner === t.id)
+    const first = score.devices?.find(d => d.id === chain?.order[0])
+    return [{ track: t.id, name: t.name, change, notesBefore: a.length, notesAfter: b.length,
+      firstInsert: first?.type ?? null, mode: first?.params?.mode ?? null,
+      onDownbeat: b.some(n => n[0] === 0), firstOnsetTicks: b.find(n => n[0] >= 0)?.[0] ?? null }]
+  })
+  return { fromBar, untilBar, againstBar, length, tracks: rows,
+    warning: rows.length && rows.every(r => r.change === "repeated")
+      ? "All active parts repeat their notes. Check whether automation or sound design supplies the contrast." : null,
+    method: "Expanded score: relative timing, duration, pitch and velocity. Excludes muted and solo-excluded tracks; frozen audio is unknown." }
+}
+
+// Compare time-coincident energy, rather than comparing whole-song spectra.
+// The overlap coefficient sums the smaller normalized power at each FFT bin.
+export function masking(taps: Map<string, [Float32Array, Float32Array]>, ids: string[], sr: number) {
+  const win = 2048, hop = win / 2
+  const edges = [...[0, 120, 500, 2500, 6000].filter(hz => hz < sr / 2), sr / 2]
+  const inputs = ids.map(id => taps.get(id)!)
+  const count = inputs[0][0].length
+  const pairs = ids.flatMap((a, i) => ids.slice(i + 1).map((b, k) => ({
+    a, b, i, j: i + 1 + k, together: 0, overlap: 0,
+    bands: edges.slice(1).map(() => ({ powerA: 0, powerB: 0, shared: 0 })),
+  })))
+  const band = Uint8Array.from({ length: win / 2 + 1 }, (_, bin) =>
+    edges.slice(1, -1).filter(hz => bin * sr / win >= hz).length)
+  for (let start = 0; start < count; start += hop) {
+    const spectra = inputs.map(ch => {
+      const power = magnitudes(ch, start, win)
+      let total = 0
+      for (let i = 0; i < power.length; i++) {
+        power[i] *= power[i]
+        total += power[i]
+      }
+      // Ignore tails below -60 dBFS (stereo, one-sided Hann-window power).
+      return total > 1e-6 * win * win * 0.375 ? { power, total } : null
+    })
+    for (const pair of pairs) {
+      const x = spectra[pair.i], y = spectra[pair.j]
+      if (!x || !y) continue
+      const weight = Math.min(hop, count - start)
+      pair.together += weight
+      let overlap = 0
+      for (let i = 0; i < x.power.length; i++) {
+        const a = x.power[i], b = y.power[i], bin = pair.bands[band[i]]
+        overlap += Math.min(a / x.total, b / y.total)
+        bin.powerA += a
+        bin.powerB += b
+        bin.shared += Math.min(a, b)
+      }
+      pair.overlap += overlap * weight
+    }
+  }
+  const results = pairs.map(({ a, b, together, overlap, bands }) => {
+    const similarity = together ? round(overlap / together) : null
+    const index = bands.reduce((best, s, i) => s.shared > bands[best].shared ? i : best, 0)
+    const strongest = bands[index]
+    const sharedBandHz = strongest.shared > 0 ? [edges[index], edges[index + 1]] : null
+    const bMinusADb = sharedBandHz ? db(strongest.powerB / strongest.powerA) : null
+    return { a, b, simultaneousMs: round(together * 1000 / sr), similarity, sharedBandHz, bMinusADb,
+      flag: similarity !== null && similarity >= 0.35 ? "Check separation by ear" : null }
+  })
+  return { kind: "estimate", pairs: results.sort((x, y) => (y.similarity ?? -1) - (x.similarity ?? -1)),
+    method: "Post-fader track taps. Mean normalized spectral overlap (0–1) in shared active windows; B minus A in strongest shared band. Not proof of masking." }
+}
