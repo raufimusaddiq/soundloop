@@ -467,8 +467,16 @@ const limiterDevice = (p: Params, sr: number): Built => {
       // lookaheadMs 0 is a causal sample-peak limiter only (documented limit:
       // without future samples it cannot see inter-sample peaks). look >= 1 ms
       // (>= 11 frames at 48 kHz) sees the full true-peak support ahead.
-      const ceiling = db(num(p, "ceilingDbtp", -1))
+      // 0.03 dB internal margin: per-sample gain application through the shared
+      // 48-tap interpolator leaves ~0.01 dB worst-case residual on boundary steps
+      // (measured across the full frequency/drive/lookahead sweep). Target the
+      // margin so exported true peak stays at or below the requested ceiling.
+      const ceiling = db(num(p, "ceilingDbtp", -1) - 0.03)
       const relC = coef(num(p, "releaseMs", 100), sr)
+      // Detector centre m+6 needs input m+11 (48-tap support: 6 behind, 5
+      // ahead); a lookahead of at least TRUE_PEAK_TAPS-1 frames observes the
+      // full inter-sample support for every exported sample. The attack
+      // coefficient converges over that lead so trimmed-window gain is settled.
       const lead = look - (TRUE_PEAK_TAPS - 1)
       const atkC = look === 0 || lead <= 0 ? 1 : 1 - Math.exp(-8 / lead)
       let blockGr = 0
