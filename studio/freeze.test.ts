@@ -62,7 +62,8 @@ async function bouncePcm(host: Soundloop, session: string, revision?: string, op
   const out = await host.call("bounce", {
     session, ...(revision ? { revision } : {}), untilFrame: 50400, ...opts,
   }) as any
-  const wav = decodeWav(readFileSync(out.path))
+  // MCP-safe results carry a session-relative name, not an absolute path
+  const wav = decodeWav(readFileSync(join(host.sessions.attach(session).dir, out.name)))
   return [wav.channels[0]!, wav.channels[1] ?? wav.channels[0]!] as [Float32Array, Float32Array]
 }
 
