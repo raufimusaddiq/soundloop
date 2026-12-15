@@ -4,7 +4,7 @@
 // No audio operations, no new dependencies.
 import {
   closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, renameSync, writeFileSync, writeSync,
+  readdirSync, renameSync, unlinkSync, writeSync,
 } from "node:fs"
 import { dirname, join } from "node:path"
 import { Project, canonical, validate } from "./project.ts"
@@ -18,16 +18,30 @@ const sha256 = (data: string | Uint8Array): string => new Bun.CryptoHasher("sha2
 // Durable CAS write: skip identical content, else fsync tmp then atomic rename.
 function save(file: string, content: string): void {
   if (existsSync(file) && readFileSync(file, "utf8") === content) return
-  mkdirSync(dirname(file), { recursive: true })
-  const tmp = `${file}.tmp`
-  const fd = openSync(tmp, "w")
-  try {
-    writeSync(fd, content)
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
+  saveBytes(file, Buffer.from(content))
+}
+
+function saveBytes(file: string, bytes: Uint8Array): void {
+  if (existsSync(file)) {
+    try {
+      if (readFileSync(file).equals(Buffer.from(bytes))) return
+    } catch { /* rewrite below */ }
   }
-  renameSync(tmp, file)
+  mkdirSync(dirname(file), { recursive: true })
+  const tmp = `${file}.${crypto.randomUUID().slice(0, 8)}.tmp`
+  try {
+    const fd = openSync(tmp, "w")
+    try {
+      writeSync(fd, bytes)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    renameSync(tmp, file)
+  } catch (e) {
+    try { unlinkSync(tmp) } catch { /* already renamed/gone */ }
+    throw e
+  }
 }
 
 export class SessionError extends Error {
@@ -102,6 +116,7 @@ export interface Bundle {
   snapshots: Record<string, string>
   revisions: Record<string, string> // revision id -> its canonical record text
   objects: Record<string, string>   // score hash -> canonical score JSON
+  blobs: Record<string, string>     // binary object hash -> base64 bytes (plugin state, metadata…)
   assets: Record<string, string>    // asset hash -> base64 bytes, when present on disk
 }
 
@@ -128,8 +143,33 @@ function parseBundle(text: string): Bundle {
     snapshots: strings(raw.snapshots, "snapshots"),
     revisions: strings(raw.revisions, "revisions"),
     objects: strings(raw.objects, "objects"),
+    blobs: strings(raw.blobs ?? {}, "blobs"),
     assets: strings(raw.assets, "assets"),
   }
+}
+
+/** Object-store digests referenced by a score. Plugin state digests are
+ *  required blobs; any other 64-hex string is probed as a blob if present. */
+function referencedObjects(score: Score): { required: Set<string>; candidates: Set<string> } {
+  const required = new Set<string>()
+  const candidates = new Set<string>()
+  for (const d of score.devices ?? []) {
+    if (d.state === undefined) continue
+    if (!HEX64.test(d.state)) throw Error(`device ${d.id} has a bad state digest`)
+    required.add(d.state)
+    candidates.add(d.state)
+  }
+  const walk = (value: unknown): void => {
+    if (typeof value === "string") {
+      if (HEX64.test(value)) candidates.add(value)
+    } else if (Array.isArray(value)) {
+      for (const item of value) walk(item)
+    } else if (value !== null && typeof value === "object") {
+      for (const item of Object.values(value as Record<string, unknown>)) walk(item)
+    }
+  }
+  walk(score)
+  return { required, candidates }
 }
 
 /** Portable handoff: reachable revisions (head + snapshots, closed over
@@ -145,6 +185,8 @@ export function exportProject(project: Project): string {
 
   const revisions: Record<string, string> = {}
   const objects: Record<string, string> = {}
+  const blobCandidates = new Set<string>()
+  const requiredBlobs = new Set<string>()
   const hashes = new Set<string>()
   const queue: string[] = [m.head, ...Object.values(m.snapshots)]
   const seen = new Set<string>()
@@ -173,8 +215,24 @@ export function exportProject(project: Project): string {
         if (!HEX64.test(a.hash)) throw Error(`asset hash ${a.hash} is not a digest`)
         hashes.add(a.hash)
       }
+      const refs = referencedObjects(score)
+      for (const h of refs.candidates) blobCandidates.add(h)
+      for (const h of refs.required) { blobCandidates.add(h); requiredBlobs.add(h) }
     }
     if (rec.parent !== null) queue.push(rec.parent)
+  }
+
+  const blobs: Record<string, string> = {}
+  for (const h of [...blobCandidates].sort()) {
+    if (Object.hasOwn(objects, h)) continue // score JSON object, not a blob
+    const file = join(dir, "objects", h)
+    if (!existsSync(file)) {
+      if (requiredBlobs.has(h)) throw Error(`missing object ${h}`)
+      continue
+    }
+    const bytes = readFileSync(file)
+    if (sha256(bytes) !== h) throw Error(`object ${h} does not match its bytes`)
+    blobs[h] = Buffer.from(bytes).toString("base64")
   }
 
   const assets: Record<string, string> = {}
@@ -186,7 +244,7 @@ export function exportProject(project: Project): string {
     assets[h] = Buffer.from(bytes).toString("base64")
   }
 
-  const bundle: Bundle = { format: 1, head: m.head, snapshots: m.snapshots, revisions, objects, assets }
+  const bundle: Bundle = { format: 1, head: m.head, snapshots: m.snapshots, revisions, objects, blobs, assets }
   return canonical(bundle)
 }
 
@@ -207,6 +265,8 @@ export function importProject(text: string, dir: string): Project {
     if (!HEX64.test(id)) throw Error(`bad revision id ${id}`)
   for (const h of Object.keys(b.objects))
     if (!HEX64.test(h)) throw Error(`bad object hash ${h}`)
+  for (const h of Object.keys(b.blobs))
+    if (!HEX64.test(h)) throw Error(`bad blob hash ${h}`)
   for (const h of Object.keys(b.assets))
     if (!HEX64.test(h)) throw Error(`bad asset hash ${h}`)
 
@@ -222,7 +282,20 @@ export function importProject(text: string, dir: string): Project {
   }
   for (const [h, objectText] of Object.entries(b.objects)) {
     if (sha256(objectText) !== h) throw Error(`object ${h} does not match its content`)
-    validate(JSON.parse(objectText) as Score) // notation + mix before publication
+    const score = JSON.parse(objectText) as Score
+    validate(score) // notation + mix before publication
+    for (const d of score.devices ?? []) if (d.state !== undefined) {
+      if (!HEX64.test(d.state)) throw Error(`device ${d.id} has a bad state digest`)
+      if (!Object.hasOwn(b.blobs, d.state)) throw Error(`object ${h} references missing blob ${d.state}`)
+    }
+  }
+
+  const blobs = new Map<string, Uint8Array>()
+  for (const [h, b64] of Object.entries(b.blobs)) {
+    if (Object.hasOwn(b.objects, h)) throw Error(`object ${h} is both score JSON and a blob`)
+    const bytes = Buffer.from(b64, "base64")
+    if (sha256(bytes) !== h) throw Error(`blob ${h} does not match its bytes`)
+    blobs.set(h, bytes)
   }
 
   if (!records.has(b.head)) throw Error(`head ${b.head} is not among the bundled revisions`)
@@ -247,9 +320,10 @@ export function importProject(text: string, dir: string): Project {
   const stage = `${dir}.import-${crypto.randomUUID().slice(0, 8)}`
   mkdirSync(stage, { recursive: true })
   for (const [h, objectText] of Object.entries(b.objects)) save(join(stage, "objects", h), objectText)
+  for (const [h, bytes] of blobs) saveBytes(join(stage, "objects", h), bytes)
   for (const [id, recText] of Object.entries(b.revisions)) save(join(stage, "revisions", `${id}.json`), recText)
   mkdirSync(join(stage, "assets"), { recursive: true })
-  for (const [h, bytes] of assets) writeFileSync(join(stage, "assets", h), bytes)
+  for (const [h, bytes] of assets) saveBytes(join(stage, "assets", h), bytes)
   save(join(stage, "project.json"),
     JSON.stringify({ format: 1, head: b.head, snapshots: b.snapshots, requests: {} }, null, 2))
   renameSync(stage, dir)

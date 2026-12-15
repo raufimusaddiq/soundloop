@@ -5,7 +5,7 @@
 // [fromFrame, untilFrame). No files, no playback: returns a planar Float32 pair.
 import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
-import { requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { expandScore, tickToFrame, type ExpandedNote } from "./score.ts"
 import type { Score, Track } from "./types.ts"
@@ -14,7 +14,7 @@ import { StemCache, stemKeys } from "./cache.ts"
 export const BLOCK_FRAMES = 256
 const DEFAULT_SAMPLE_RATE = 48000
 const MAX_SECONDS = 600 // ponytail: fixed wall bound on the render window
-const MAX_OUTPUT_BYTES = 512 * 1024 * 1024 // stereo float32 budget; checked before bounce() allocates
+const MAX_OUTPUT_BYTES = 512 * 1024 * 1024 // aggregate render memory budget (outputs + cache + delays)
 const YIELD_BLOCKS = 64 // yield to the host event loop every 64 blocks (~0.34 s of audio at 48 kHz)
 
 const db = (d: number): number => 10 ** (d / 20)
@@ -37,6 +37,20 @@ function checkPlugins(score: Score, plugins?: PluginRuntimeOptions): void {
   for (const d of score.devices ?? []) {
     if (d.type !== "plugin") continue
     requirePluginEntry(d.id, d.plugin ?? "", plugins?.inventory)
+  }
+}
+
+/** Verify pinned plugin binary digests for devices in the live graph only
+ *  (frozen tracks keep their original devices in score.devices but don't run). */
+function checkPluginPins(score: Score, graph: CompiledGraph, plugins?: PluginRuntimeOptions): void {
+  const byId = new Map((score.devices ?? []).map((d) => [d.id, d]))
+  for (const node of graph.nodes) for (const gd of node.inserts) {
+    if (gd.type !== "plugin") continue
+    const orig = byId.get(gd.id) as { id: string; plugin?: string; binaryDigest?: string } | undefined
+    requirePluginDevice(
+      { id: gd.id, plugin: gd.plugin, binaryDigest: orig?.binaryDigest },
+      plugins?.inventory,
+    )
   }
 }
 
@@ -102,6 +116,7 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   if (errors.length) throw new Error(errors.join("; "))
   checkPlugins(score, pluginOpts)
   const graph = compileGraph(score, pluginOpts)
+  checkPluginPins(score, graph, pluginOpts)
   const tap = options.tap ?? "master"
   if (!graph.nodes.some((n) => n.id === tap)) throw new Error(`tap: missing node ${tap}`)
   const nodeById = new Map(graph.nodes.map((n): [string, GraphNode] => [n.id, n]))
@@ -380,8 +395,9 @@ function buildStates(
   score: Score,
   sr: number,
   bpm: number,
-  samples?: Map<string, [Float32Array, Float32Array]>,
-  plugins?: PluginRuntimeOptions,
+  samples: Map<string, [Float32Array, Float32Array]> | undefined,
+  plugins: PluginRuntimeOptions | undefined,
+  register: (dev: Device) => void,
 ): Map<string, NodeState> {
   const notesByTrack = new Map(expandScore(score).map((et): [string, ExpandedNote[]] => [et.id, et.notes]))
   const sideByNode = new Map<string, GraphEdge[]>()
@@ -394,7 +410,6 @@ function buildStates(
 
   const sendLanesBySend = sendLaneMap(score, bpm, sr)
   const states = new Map<string, NodeState>()
-  try {
   for (const node of graph.nodes) {
     // A node's own clips must arrive at the same time as latent inputs from
     // upstream sends/returns; delay them by the upstream path latency instead
@@ -415,61 +430,60 @@ function buildStates(
     const pipeline: PipelineEntry[] = []
     // Note tracks without a chain instrument get the default instrument as source.
     if (runsSource && chainInst === undefined) {
-      pipeline.push({ dev: createScoreDevice({ id: node.id, type: defaultInstrument(node.id), params: {} }, sr, plugins), deviceId: `${node.id}:default`, isSource: true, detOnly: detSrc, lanes: [] })
+      const defaultDev = createScoreDevice({ id: node.id, type: defaultInstrument(node.id), params: {} }, sr, plugins)
+      register(defaultDev)
+      pipeline.push({ dev: defaultDev, deviceId: `${node.id}:default`, isSource: true, detOnly: detSrc, lanes: [] })
     }
     const sideEdges = sideByNode.get(node.id) ?? []
     const gdIds: string[] = []
     for (const gd of node.inserts) {
       gdIds.push(gd.id)
       const dev = createScoreDevice(gd, sr, plugins)
-      try {
-        const kind = deviceKind(gd, plugins)
-        let specs: ParamSpec[]
-        if (gd.type === "plugin") {
-          const pdev = dev as PluginDevice
-          specs = pdev.describeParams().map((p): ParamSpec => ({
-            name: p.id, unit: "", min: p.min, max: p.max, def: p.default,
-            auto: p.automatable ? (p.stepped ? "step" : true) : false,
-          }))
-        } else {
-          const spec = deviceDescriptor({ ...gd }, plugins)
-          if (spec === undefined) throw new Error(`unknown device type: ${gd.type}`)
-          specs = spec.params
-        }
-        const lanes: LaneState[] = gd.automation.map((lane): LaneState => {
-          const p = specs.find((x) => x.name === lane.parameter)
-          if (p === undefined || lane.parameter === undefined) throw new Error(`automation ${lane.id}: unknown parameter ${lane.parameter} on ${gd.type}`)
-          return { lane, spec: p, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
-        })
-        let sidechain: SidechainState | undefined
-        if (gd.key !== undefined) {
-          const e = sideEdges.find((x) => x.device === gd.id)
-          const delayFrames = e !== undefined ? msToFrames(e.alignmentMs, sr) : 0
-          sidechain = {
-            keyNode: gd.key.track,
-            tap: gd.key.tap,
-            active: e?.active ?? false,
-            delay: e !== undefined && delayFrames > 0 ? new StereoDelay(delayFrames) : null,
-          }
-        }
-        const isSrc = hasNotes && gd === chainInst && runsSource
-        let detectorEffect: Device | undefined
-        if (detSrc && kind === "effect") {
-          detectorEffect = createScoreDevice(gd, sr, plugins)
-        }
-        pipeline.push({
-          dev,
-          deviceId: gd.id,
-          isSource: isSrc,
-          detOnly: isSrc && node.silent,
-          detectorEffect,
-          lanes,
-          sidechain,
-        })
-      } catch (e) {
-        disposeDevice(dev)
-        throw e
+      register(dev)
+      const kind = deviceKind(gd, plugins)
+      let specs: ParamSpec[]
+      if (gd.type === "plugin") {
+        const pdev = dev as PluginDevice
+        specs = pdev.describeParams().map((p): ParamSpec => ({
+          name: p.id, unit: "", min: p.min, max: p.max, def: p.default,
+          auto: p.automatable ? (p.stepped ? "step" : true) : false,
+        }))
+      } else {
+        const spec = deviceDescriptor({ ...gd }, plugins)
+        if (spec === undefined) throw new Error(`unknown device type: ${gd.type}`)
+        specs = spec.params
       }
+      const lanes: LaneState[] = gd.automation.map((lane): LaneState => {
+        const p = specs.find((x) => x.name === lane.parameter)
+        if (p === undefined || lane.parameter === undefined) throw new Error(`automation ${lane.id}: unknown parameter ${lane.parameter} on ${gd.type}`)
+        return { lane, spec: p, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
+      })
+      let sidechain: SidechainState | undefined
+      if (gd.key !== undefined) {
+        const e = sideEdges.find((x) => x.device === gd.id)
+        const delayFrames = e !== undefined ? msToFrames(e.alignmentMs, sr) : 0
+        sidechain = {
+          keyNode: gd.key.track,
+          tap: gd.key.tap,
+          active: e?.active ?? false,
+          delay: e !== undefined && delayFrames > 0 ? new StereoDelay(delayFrames) : null,
+        }
+      }
+      const isSrc = hasNotes && gd === chainInst && runsSource
+      let detectorEffect: Device | undefined
+      if (detSrc && kind === "effect") {
+        detectorEffect = createScoreDevice(gd, sr, plugins)
+        register(detectorEffect)
+      }
+      pipeline.push({
+        dev,
+        deviceId: gd.id,
+        isSource: isSrc,
+        detOnly: isSrc && node.silent,
+        detectorEffect,
+        lanes,
+        sidechain,
+      })
     }
 
     const inEdges = graph.edges.filter((e) => e.to === node.id && e.via !== "sidechain")
@@ -511,13 +525,6 @@ function buildStates(
       faderR: fader * pr,
     })
   }
-  } catch (e) {
-    for (const st of states.values()) for (const pe of st.pipeline) {
-      disposeDevice(pe.dev)
-      disposeDevice(pe.detectorEffect)
-    }
-    throw e
-  }
   return states
 }
 
@@ -536,12 +543,30 @@ export interface BounceDetailed {
   plan: BouncePlan
 }
 
-interface TelemetryAcc {
+export interface TelemetryAcc {
   type: string
   blocks: number
   activeBlocks: number
   max: Record<string, number>
   sum: Record<string, number>
+}
+
+export function newTelemetryAcc(type: string): TelemetryAcc {
+  return { type, blocks: 0, activeBlocks: 0, max: {}, sum: {} }
+}
+
+/** Accumulate one block of device telemetry. Every numeric key gets its own
+ *  max/mean without assuming a sign; gainReductionDb is positive dB of
+ *  reduction, so a block is active when it exceeds 0.1 dB. */
+export function accumulateTelemetry(acc: TelemetryAcc, t: Record<string, unknown>): void {
+  acc.blocks++
+  for (const [k, v] of Object.entries(t)) {
+    if (typeof v !== "number" || !Number.isFinite(v)) continue
+    acc.max[k] = acc.max[k] === undefined ? v : Math.max(acc.max[k]!, v)
+    acc.sum[k] = (acc.sum[k] ?? 0) + v
+  }
+  const gr = t.gainReductionDb
+  if (typeof gr === "number" && Number.isFinite(gr) && gr > 0.1) acc.activeBlocks++
 }
 
 function nodeFaderAt(st: NodeState, frame: number): [number, number] {
@@ -560,15 +585,139 @@ function nodeFaderAt(st: NodeState, frame: number): [number, number] {
   return [f * pl, f * pr]
 }
 
-async function renderTaps(
-  score: Score,
-  options: BounceOptions,
-  extraTaps: string[] = [],
-): Promise<BounceDetailed> {
-  options.signal?.throwIfAborted()
+export interface RenderMemoryPlan {
+  budgetBytes: number
+  frames: number
+  end: number
+  tapIds: string[]
+  perTapBytes: number
+  tapBytes: number
+  cachePendingBytes: number
+  delayBytes: number
+  stateBytes: number
+  fixedBytes: number
+  totalBytes: number
+  peakBytes: number
+  batches: string[][]
+  batchBytes: number[]
+}
+
+function estimateDelayBytes(graph: CompiledGraph, sr: number): number {
+  const sideByNode = new Map<string, GraphEdge[]>()
+  for (const e of graph.edges)
+    if (e.via === "sidechain") {
+      const a = sideByNode.get(e.to)
+      if (a) a.push(e)
+      else sideByNode.set(e.to, [e])
+    }
+  let bytes = 0
+  for (const node of graph.nodes) {
+    for (const e of graph.edges) {
+      if (e.to !== node.id || e.via === "sidechain") continue
+      const d = msToFrames(e.alignmentMs, sr)
+      if (d > 0) bytes += d * 8
+    }
+    for (const gd of node.inserts) {
+      if (gd.key === undefined) continue
+      const e = (sideByNode.get(node.id) ?? []).find((x) => x.device === gd.id)
+      if (e === undefined) continue
+      const d = msToFrames(e.alignmentMs, sr)
+      if (d > 0) bytes += d * 8
+    }
+  }
+  return bytes
+}
+
+function estimateCachePendingBytes(
+  cache: StemCache | undefined,
+  keys: Map<string, string>,
+  end: number,
+): number {
+  if (!cache) return 0
+  let budget = cache.budget
+  let bytes = 0
+  for (const key of keys.values()) {
+    if (cache.peek(key)) continue
+    if (end * 8 <= budget) {
+      bytes += end * 8
+      budget -= end * 8
+    }
+  }
+  return bytes
+}
+
+function planMemory(
+  graph: CompiledGraph,
+  plan: BouncePlan,
+  tapIds: string[],
+  end: number,
+  keys: Map<string, string>,
+  cache: StemCache | undefined,
+): RenderMemoryPlan {
+  const perTapBytes = plan.frames * 8
+  const cachePendingBytes = estimateCachePendingBytes(cache, keys, end)
+  const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
+  const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
+  const fixedBytes = cachePendingBytes + delayBytes + stateBytes
+  const tapBytes = tapIds.length * perTapBytes
+  const totalBytes = fixedBytes + tapBytes
+  if (tapIds.length > 0 && fixedBytes + perTapBytes > MAX_OUTPUT_BYTES) {
+    throw new RangeError(
+      `render memory budget exceeded: even one tap (${tapIds[0]}) needs ${fixedBytes + perTapBytes} bytes ` +
+      `(output ${perTapBytes}, cache pending ${cachePendingBytes}, delay lines ${delayBytes}, state ${stateBytes}) ` +
+      `> ${MAX_OUTPUT_BYTES} bytes`,
+    )
+  }
+  const batches: string[][] = []
+  const batchBytes: number[] = []
+  if (tapIds.length > 0) {
+    const perBatch = perTapBytes > 0
+      ? Math.max(1, Math.floor((MAX_OUTPUT_BYTES - fixedBytes) / perTapBytes))
+      : tapIds.length
+    for (let i = 0; i < tapIds.length; i += perBatch) {
+      const batch = tapIds.slice(i, i + perBatch)
+      batches.push(batch)
+      batchBytes.push(fixedBytes + batch.length * perTapBytes)
+    }
+  }
+  return {
+    budgetBytes: MAX_OUTPUT_BYTES,
+    frames: plan.frames,
+    end,
+    tapIds,
+    perTapBytes,
+    tapBytes,
+    cachePendingBytes,
+    delayBytes,
+    stateBytes,
+    fixedBytes,
+    totalBytes,
+    peakBytes: batchBytes.length ? Math.max(...batchBytes) : fixedBytes,
+    batches,
+    batchBytes,
+  }
+}
+
+interface RenderPrep {
+  score: Score
+  options: BounceOptions
+  basePlan: BouncePlan
+  graph: CompiledGraph
+  nodeById: Map<string, GraphNode>
+  pluginOpts: PluginRuntimeOptions | undefined
+  tapIds: string[]
+  tapLatency: Map<string, number>
+  maxLatency: number
+  plan: BouncePlan
+  firstByTap: Map<string, number>
+  end: number
+  keys: Map<string, string>
+  memory: RenderMemoryPlan
+}
+
+function prepareRender(score: Score, options: BounceOptions, extraTaps: string[]): RenderPrep {
   const basePlan = bouncePlan(score, options)
   const sr = basePlan.sampleRate
-  const bpm = score.bpm
   const pluginOpts = options.plugins ? { ...options.plugins, sampleRate: sr } : undefined
   const graph = compileGraph(score, pluginOpts)
   const nodeById = new Map(graph.nodes.map((n): [string, GraphNode] => [n.id, n]))
@@ -577,264 +726,299 @@ async function renderTaps(
   for (const id of tapIds)
     if (!nodeById.has(id)) throw new Error(`tap: missing node ${id}`)
   const tapLatency = new Map(tapIds.map((id): [string, number] => [id, msToFrames(nodeById.get(id)!.pathMs, sr)]))
-  const maxLatency = Math.max(...tapIds.map((id) => tapLatency.get(id)!))
+  const maxLatency = tapIds.length ? Math.max(...tapIds.map((id) => tapLatency.get(id)!)) : 0
   const plan: BouncePlan = { ...basePlan, latencyFrames: tapLatency.get(primary)! }
   const firstByTap = new Map(tapIds.map((id): [string, number] => [id, plan.fromFrame + tapLatency.get(id)!]))
-  const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts)
-  const outL = new Map<string, Float32Array>()
-  const outR = new Map<string, Float32Array>()
-  for (const id of tapIds) {
-    outL.set(id, new Float32Array(plan.frames))
-    outR.set(id, new Float32Array(plan.frames))
-  }
-  const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
-
   const end = plan.untilFrame + maxLatency
-  const cache = options.cache
-  const keys = cache ? stemKeys(score, graph, sr, end) : new Map<string, string>()
-  const hits = new Map<string, [Float32Array, Float32Array]>()
-  const pending = new Map<string, [Float32Array, Float32Array]>()
-  let budget = cache?.budget ?? 0
-  for (const [id, key] of keys) {
-    const hit = cache!.get(key)
-    if (hit) hits.set(id, hit)
-    else if (end * 8 <= budget) {
-      pending.set(id, [new Float32Array(end), new Float32Array(end)])
-      budget -= end * 8
-    }
+  const keys = options.cache ? stemKeys(score, graph, sr, end, pluginOpts) : new Map<string, string>()
+  const memory = planMemory(graph, plan, tapIds, end, keys, options.cache)
+  return {
+    score, options, basePlan, graph, nodeById, pluginOpts, tapIds, tapLatency,
+    maxLatency, plan, firstByTap, end, keys, memory,
   }
-  const telemetryAcc = new Map<string, TelemetryAcc>()
-  const nodeTelemetryAcc = new Map<string, Map<string, TelemetryAcc>>()
-  const sampleTelemetry = (nodeId: string, id: string, dev: Device): void => {
-    const t = dev.telemetry()
-    let acc = telemetryAcc.get(id)
-    if (!acc) {
-      acc = { type: dev.type, blocks: 0, activeBlocks: 0, max: {}, sum: {} }
-      telemetryAcc.set(id, acc)
-    }
-    let nMap = nodeTelemetryAcc.get(nodeId)
-    if (!nMap) { nMap = new Map(); nodeTelemetryAcc.set(nodeId, nMap) }
-    let nAcc = nMap.get(id)
-    if (!nAcc) {
-      nAcc = { type: dev.type, blocks: 0, activeBlocks: 0, max: {}, sum: {} }
-      nMap.set(id, nAcc)
-    }
-    for (const target of [acc, nAcc]) {
-      target.blocks++
-      for (const [k, v] of Object.entries(t)) {
-        if (typeof v !== "number" || !Number.isFinite(v)) continue
-        target.max[k] = target.max[k] === undefined ? v : Math.max(target.max[k]!, v)
-        target.sum[k] = (target.sum[k] ?? 0) + v
-      }
-      if ((t.gainReductionDb ?? 0) > 0.1) target.activeBlocks++
-    }
-  }
-  const finishTelemetry = (acc: TelemetryAcc): DeviceTelemetry => {
-    const mean: Record<string, number> = {}
-    for (const [k, sum] of Object.entries(acc.sum))
-      mean[k] = Math.round((sum / Math.max(1, acc.blocks)) * 1000) / 1000
-    return {
-      type: acc.type, blocks: acc.blocks, activeBlocks: acc.activeBlocks,
-      activeShare: acc.blocks > 0 ? Math.round((acc.activeBlocks / acc.blocks) * 1000) / 1000 : 0,
-      max: acc.max, mean,
-    }
-  }
-  // Merge cached per-stem telemetry when a node render is skipped.
-  if (cache && keys.size > 0) {
-    for (const [nodeId, key] of keys) {
-      if (!hits.has(nodeId)) continue
-      const cachedTel = cache.getTelemetry(key) as Record<string, DeviceTelemetry> | undefined
-      if (!cachedTel) continue
-      for (const [devId, tel] of Object.entries(cachedTel)) {
-        let acc = telemetryAcc.get(devId)
-        if (!acc) {
-          acc = { type: tel.type, blocks: 0, activeBlocks: 0, max: {}, sum: {}, }
-          telemetryAcc.set(devId, acc)
-        }
-        acc.blocks += tel.blocks
-        acc.activeBlocks += tel.activeBlocks
-        for (const [k, v] of Object.entries(tel.max))
-          acc.max[k] = acc.max[k] === undefined ? v : Math.max(acc.max[k]!, v)
-        for (const [k, v] of Object.entries(tel.mean))
-          acc.sum[k] = (acc.sum[k] ?? 0) + v * tel.blocks
-      }
-    }
-  }
+}
 
+/** Planned render memory for the requested taps (no devices constructed). */
+export function planRenderMemory(
+  score: Score,
+  options: BounceOptions = {},
+  extraTaps: string[] = [],
+): RenderMemoryPlan {
+  return prepareRender(score, options, extraTaps).memory
+}
+
+async function renderBatch(
+  prep: RenderPrep,
+  batchTapIds: string[],
+): Promise<{ taps: Map<string, [Float32Array, Float32Array]>; telemetry: Record<string, DeviceTelemetry> }> {
+  const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap } = prep
+  const sr = basePlan.sampleRate
+  const bpm = score.bpm
+  const disposables: Device[] = []
+  const register = (dev: Device): void => { disposables.push(dev) }
   try {
-  for (let blockStart = 0, bi = 0; blockStart < end; blockStart += BLOCK_FRAMES, bi++) {
     options.signal?.throwIfAborted()
-    if (bi > 0 && bi % YIELD_BLOCKS === 0) await yieldToHost()
-    const n = Math.min(BLOCK_FRAMES, end - blockStart)
-    for (const id of graph.order) {
-      const st = states.get(id)!
-      const L = st.bufL.subarray(0, n)
-      const R = st.bufR.subarray(0, n)
-      const cached = hits.get(id)
-      if (cached) {
-        L.set(cached[0].subarray(blockStart, blockStart + n))
-        R.set(cached[1].subarray(blockStart, blockStart + n))
-      } else {
-        L.fill(0)
-        R.fill(0)
+    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register)
+    const outL = new Map<string, Float32Array>()
+    const outR = new Map<string, Float32Array>()
+    for (const id of batchTapIds) {
+      outL.set(id, new Float32Array(plan.frames))
+      outR.set(id, new Float32Array(plan.frames))
+    }
+    const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
+    const cache = options.cache
+    const hits = new Map<string, [Float32Array, Float32Array]>()
+    const pending = new Map<string, [Float32Array, Float32Array]>()
+    let budget = cache?.budget ?? 0
+    for (const [id, key] of keys) {
+      const hit = cache!.get(key)
+      if (hit) hits.set(id, hit)
+      else if (end * 8 <= budget) {
+        pending.set(id, [new Float32Array(end), new Float32Array(end)])
+        budget -= end * 8
       }
-      const hasLanes = st.pipeline.some((pe) => pe.lanes.length > 0)
-      const hasTargetLanes = st.nodeLanes.length > 0 || st.sendLanes.size > 0
-      // Automation is evaluated every 16 frames for continuous curves so
-      // ramps resolve inside one 256-frame render block.
-      const chunkSize = hasLanes || hasTargetLanes ? 16 : n
-      for (let off = 0; off < n; off += chunkSize) {
-        const cn = Math.min(chunkSize, n - off)
-        const chunkStart = blockStart + off
-        if (!cached) {
-          // Per-chunk summing: every active input edge, alignment-delayed and gained.
-          for (const e of st.inEdges) {
-            if (!e.active) continue
-            const src = states.get(e.from)!
-            const srcL = e.tap === "postInsert" ? src.bufL : src.postL
-            const srcR = e.tap === "postInsert" ? src.bufR : src.postR
-            let gainDb = e.gainDb ?? 0
-            const lanes = st.sendLanes.get(e)
-            if (lanes) {
-              for (const ls of lanes) {
+    }
+    const telemetryAcc = new Map<string, TelemetryAcc>()
+    const nodeTelemetryAcc = new Map<string, Map<string, TelemetryAcc>>()
+    const sampleTelemetry = (nodeId: string, id: string, dev: Device): void => {
+      const t = dev.telemetry()
+      let acc = telemetryAcc.get(id)
+      if (!acc) {
+        acc = newTelemetryAcc(dev.type)
+        telemetryAcc.set(id, acc)
+      }
+      let nMap = nodeTelemetryAcc.get(nodeId)
+      if (!nMap) { nMap = new Map(); nodeTelemetryAcc.set(nodeId, nMap) }
+      let nAcc = nMap.get(id)
+      if (!nAcc) {
+        nAcc = newTelemetryAcc(dev.type)
+        nMap.set(id, nAcc)
+      }
+      accumulateTelemetry(acc, t)
+      accumulateTelemetry(nAcc, t)
+    }
+    const finishTelemetry = (acc: TelemetryAcc): DeviceTelemetry => {
+      const mean: Record<string, number> = {}
+      for (const [k, sum] of Object.entries(acc.sum))
+        mean[k] = Math.round((sum / Math.max(1, acc.blocks)) * 1000) / 1000
+      return {
+        type: acc.type, blocks: acc.blocks, activeBlocks: acc.activeBlocks,
+        activeShare: acc.blocks > 0 ? Math.round((acc.activeBlocks / acc.blocks) * 1000) / 1000 : 0,
+        max: acc.max, mean,
+      }
+    }
+    // Merge cached per-stem telemetry when a node render is skipped.
+    if (cache && keys.size > 0) {
+      for (const [nodeId, key] of keys) {
+        if (!hits.has(nodeId)) continue
+        const cachedTel = cache.getTelemetry(key) as Record<string, DeviceTelemetry> | undefined
+        if (!cachedTel) continue
+        for (const [devId, tel] of Object.entries(cachedTel)) {
+          let acc = telemetryAcc.get(devId)
+          if (!acc) {
+            acc = newTelemetryAcc(tel.type)
+            telemetryAcc.set(devId, acc)
+          }
+          acc.blocks += tel.blocks
+          acc.activeBlocks += tel.activeBlocks
+          for (const [k, v] of Object.entries(tel.max))
+            if (typeof v === "number" && Number.isFinite(v))
+              acc.max[k] = acc.max[k] === undefined ? v : Math.max(acc.max[k]!, v)
+          for (const [k, v] of Object.entries(tel.mean))
+            if (typeof v === "number" && Number.isFinite(v))
+              acc.sum[k] = (acc.sum[k] ?? 0) + v * tel.blocks
+        }
+      }
+    }
+
+    for (let blockStart = 0, bi = 0; blockStart < end; blockStart += BLOCK_FRAMES, bi++) {
+      options.signal?.throwIfAborted()
+      if (bi > 0 && bi % YIELD_BLOCKS === 0) await yieldToHost()
+      const n = Math.min(BLOCK_FRAMES, end - blockStart)
+      for (const id of graph.order) {
+        const st = states.get(id)!
+        const L = st.bufL.subarray(0, n)
+        const R = st.bufR.subarray(0, n)
+        const cached = hits.get(id)
+        if (cached) {
+          L.set(cached[0].subarray(blockStart, blockStart + n))
+          R.set(cached[1].subarray(blockStart, blockStart + n))
+        } else {
+          L.fill(0)
+          R.fill(0)
+        }
+        const hasLanes = st.pipeline.some((pe) => pe.lanes.length > 0)
+        const hasTargetLanes = st.nodeLanes.length > 0 || st.sendLanes.size > 0
+        // Automation is evaluated every 16 frames for continuous curves so
+        // ramps resolve inside one 256-frame render block.
+        const chunkSize = hasLanes || hasTargetLanes ? 16 : n
+        for (let off = 0; off < n; off += chunkSize) {
+          const cn = Math.min(chunkSize, n - off)
+          const chunkStart = blockStart + off
+          if (!cached) {
+            // Per-chunk summing: every active input edge, alignment-delayed and gained.
+            for (const e of st.inEdges) {
+              if (!e.active) continue
+              const src = states.get(e.from)!
+              const srcL = e.tap === "postInsert" ? src.bufL : src.postL
+              const srcR = e.tap === "postInsert" ? src.bufR : src.postR
+              let gainDb = e.gainDb ?? 0
+              const lanes = st.sendLanes.get(e)
+              if (lanes) {
+                for (const ls of lanes) {
+                  const v = evalLane(ls, chunkStart)
+                  if (v !== undefined) gainDb = mapLaneValue(ls, v)
+                }
+              }
+              const gain = db(gainDb)
+              const delay = st.edgeDelays.get(e)
+              for (let i = 0; i < cn; i++) {
+                const bi0 = off + i
+                let x = srcL[bi0] * gain
+                let y = srcR[bi0] * gain
+                if (delay !== undefined) {
+                  delay.push(x, y)
+                  x = delay.outL
+                  y = delay.outR
+                }
+                L[bi0] += x
+                R[bi0] += y
+              }
+            }
+            if (st.detSrc) {
+              for (let i = 0; i < cn; i++) {
+                st.detL[off + i] = L[off + i]!
+                st.detR[off + i] = R[off + i]!
+              }
+            }
+            for (const pe of st.pipeline) {
+              for (const ls of pe.lanes) {
                 const v = evalLane(ls, chunkStart)
-                if (v !== undefined) gainDb = mapLaneValue(ls, v)
-              }
-            }
-            const gain = db(gainDb)
-            const delay = st.edgeDelays.get(e)
-            for (let i = 0; i < cn; i++) {
-              const bi0 = off + i
-              let x = srcL[bi0] * gain
-              let y = srcR[bi0] * gain
-              if (delay !== undefined) {
-                delay.push(x, y)
-                x = delay.outL
-                y = delay.outR
-              }
-              L[bi0] += x
-              R[bi0] += y
-            }
-          }
-          if (st.detSrc) {
-            for (let i = 0; i < cn; i++) {
-              st.detL[off + i] = L[off + i]!
-              st.detR[off + i] = R[off + i]!
-            }
-          }
-          for (const pe of st.pipeline) {
-            for (const ls of pe.lanes) {
-              const v = evalLane(ls, chunkStart)
-              if (v !== undefined) {
-                const mapped = mapLaneValue(ls, v)
-                if (ls.lane.parameter !== undefined) {
-                  pe.dev.setParam(ls.lane.parameter, mapped)
-                  pe.detectorEffect?.setParam(ls.lane.parameter, mapped)
+                if (v !== undefined) {
+                  const mapped = mapLaneValue(ls, v)
+                  if (ls.lane.parameter !== undefined) {
+                    pe.dev.setParam(ls.lane.parameter, mapped)
+                    pe.detectorEffect?.setParam(ls.lane.parameter, mapped)
+                  }
                 }
               }
-            }
-            const ctx: DeviceContext = { bpm, sample: st.sample }
-            if (pe.isSource) ctx.events = collectEvents(st, chunkStart, cn)
-            const sc = pe.sidechain
-            if (sc !== undefined) {
-              if (!sc.active) {
-                ctx.sidechain = [ZERO, ZERO] // inactive configured key: silence, not self-detection
-              } else {
-                const key = states.get(sc.keyNode)!
-                // A hidden key uses a separate insert chain to keep its detector
-                // signal out of the audible mix.
-                let kL: Float32Array
-                let kR: Float32Array
-                let local = false
-                if (key.detSrc) {
-                  local = true
-                  const [kfL, kfR] = sc.tap === "postFader" ? nodeFaderAt(key, chunkStart) : [1, 1]
-                  for (let i = 0; i < cn; i++) {
-                    st.scL[i] = key.detL[off + i]! * kfL
-                    st.scR[i] = key.detR[off + i]! * kfR
-                  }
-                  kL = st.scL
-                  kR = st.scR
+              const ctx: DeviceContext = { bpm, sample: st.sample }
+              if (pe.isSource) ctx.events = collectEvents(st, chunkStart, cn)
+              const sc = pe.sidechain
+              if (sc !== undefined) {
+                if (!sc.active) {
+                  ctx.sidechain = [ZERO, ZERO] // inactive configured key: silence, not self-detection
                 } else {
-                  const srcL = sc.tap === "postInsert" ? key.bufL : key.postL
-                  const srcR = sc.tap === "postInsert" ? key.bufR : key.postR
-                  kL = srcL.subarray(off, off + cn)
-                  kR = srcR.subarray(off, off + cn)
-                }
-                if (sc.delay !== null) {
-                  for (let i = 0; i < cn; i++) {
-                    sc.delay.push(kL[i]!, kR[i]!)
-                    st.scL[i] = sc.delay.outL
-                    st.scR[i] = sc.delay.outR
+                  const key = states.get(sc.keyNode)!
+                  // A hidden key uses a separate insert chain to keep its detector
+                  // signal out of the audible mix.
+                  let kL: Float32Array
+                  let kR: Float32Array
+                  let local = false
+                  if (key.detSrc) {
+                    local = true
+                    const [kfL, kfR] = sc.tap === "postFader" ? nodeFaderAt(key, chunkStart) : [1, 1]
+                    for (let i = 0; i < cn; i++) {
+                      st.scL[i] = key.detL[off + i]! * kfL
+                      st.scR[i] = key.detR[off + i]! * kfR
+                    }
+                    kL = st.scL
+                    kR = st.scR
+                  } else {
+                    const srcL = sc.tap === "postInsert" ? key.bufL : key.postL
+                    const srcR = sc.tap === "postInsert" ? key.bufR : key.postR
+                    kL = srcL.subarray(off, off + cn)
+                    kR = srcR.subarray(off, off + cn)
                   }
-                  ctx.sidechain = [st.scL.subarray(0, cn), st.scR.subarray(0, cn)]
-                } else if (local) {
-                  ctx.sidechain = [st.scL.subarray(0, cn), st.scR.subarray(0, cn)]
-                } else ctx.sidechain = [kL, kR]
+                  if (sc.delay !== null) {
+                    for (let i = 0; i < cn; i++) {
+                      sc.delay.push(kL[i]!, kR[i]!)
+                      st.scL[i] = sc.delay.outL
+                      st.scR[i] = sc.delay.outR
+                    }
+                    ctx.sidechain = [st.scL.subarray(0, cn), st.scR.subarray(0, cn)]
+                  } else if (local) {
+                    ctx.sidechain = [st.scL.subarray(0, cn), st.scR.subarray(0, cn)]
+                  } else ctx.sidechain = [kL, kR]
+                }
               }
+              const detector = pe.detOnly ? pe.dev : pe.detectorEffect
+              detector?.process(st.detL.subarray(off, off + cn), st.detR.subarray(off, off + cn), ctx)
+              if (!pe.detOnly) pe.dev.process(L.subarray(off, off + cn), R.subarray(off, off + cn), ctx)
             }
-            const detector = pe.detOnly ? pe.dev : pe.detectorEffect
-            detector?.process(st.detL.subarray(off, off + cn), st.detR.subarray(off, off + cn), ctx)
-            if (!pe.detOnly) pe.dev.process(L.subarray(off, off + cn), R.subarray(off, off + cn), ctx)
+          }
+          const [fl, fr] = nodeFaderAt(st, chunkStart)
+          st.faderL = fl
+          st.faderR = fr
+          for (let i = 0; i < cn; i++) {
+            const bi0 = off + i
+            st.postL[bi0] = L[bi0] * fl
+            st.postR[bi0] = R[bi0] * fr
           }
         }
-        const [fl, fr] = nodeFaderAt(st, chunkStart)
-        st.faderL = fl
-        st.faderR = fr
-        for (let i = 0; i < cn; i++) {
-          const bi0 = off + i
-          st.postL[bi0] = L[bi0] * fl
-          st.postR[bi0] = R[bi0] * fr
+        if (!cached) {
+          for (const pe of st.pipeline) {
+            if (pe.isSource || pe.detOnly) continue
+            sampleTelemetry(id, pe.deviceId, pe.dev)
+            if (pe.detectorEffect) sampleTelemetry(id, pe.deviceId, pe.detectorEffect)
+          }
+          const target = pending.get(id)
+          if (target) {
+            target[0].set(L, blockStart)
+            target[1].set(R, blockStart)
+          }
         }
-      }
-      if (!cached) {
-        for (const pe of st.pipeline) {
-          if (pe.isSource || pe.detOnly) continue
-          sampleTelemetry(id, pe.deviceId, pe.dev)
-          if (pe.detectorEffect) sampleTelemetry(id, pe.deviceId, pe.detectorEffect)
-        }
-        const target = pending.get(id)
-        if (target) {
-          target[0].set(L, blockStart)
-          target[1].set(R, blockStart)
-        }
-      }
-      for (const tap of tapIds) {
-        if (tap !== id) continue
-        const first = firstByTap.get(tap)!
-        const lo = Math.max(blockStart, first)
-        const hi = Math.min(blockStart + n, end)
-        const oL = outL.get(tap)!
-        const oR = outR.get(tap)!
-        for (let i = lo; i < hi; i++) {
-          const o = i - first
-          if (o < 0 || o >= plan.frames) continue
-          oL[o] = st.postL[i - blockStart]
-          oR[o] = st.postR[i - blockStart]
+        for (const tap of batchTapIds) {
+          if (tap !== id) continue
+          const first = firstByTap.get(tap)!
+          const lo = Math.max(blockStart, first)
+          const hi = Math.min(blockStart + n, end)
+          const oL = outL.get(tap)!
+          const oR = outR.get(tap)!
+          for (let i = lo; i < hi; i++) {
+            const o = i - first
+            if (o < 0 || o >= plan.frames) continue
+            oL[o] = st.postL[i - blockStart]
+            oR[o] = st.postR[i - blockStart]
+          }
         }
       }
     }
-  }
-  for (const [id, pair] of pending) {
-    const key = keys.get(id)!
-    const nMap = nodeTelemetryAcc.get(id)
-    if (cache && nMap) {
-      const local: Record<string, DeviceTelemetry> = {}
-      for (const [devId, acc] of nMap) local[devId] = finishTelemetry(acc)
-      cache.put(key, pair, local)
-    } else cache?.put(key, pair)
-  }
-  const taps = new Map<string, [Float32Array, Float32Array]>()
-  for (const id of tapIds) taps.set(id, [outL.get(id)!, outR.get(id)!])
-  const telemetry: Record<string, DeviceTelemetry> = {}
-  for (const [id, acc] of telemetryAcc) telemetry[id] = finishTelemetry(acc)
-  return { channels: taps.get(primary)!, taps, telemetry, plan }
+    for (const [id, pair] of pending) {
+      const key = keys.get(id)!
+      const nMap = nodeTelemetryAcc.get(id)
+      if (cache && nMap) {
+        const local: Record<string, DeviceTelemetry> = {}
+        for (const [devId, acc] of nMap) local[devId] = finishTelemetry(acc)
+        cache.put(key, pair, local)
+      } else cache?.put(key, pair)
+    }
+    const taps = new Map<string, [Float32Array, Float32Array]>()
+    for (const id of batchTapIds) taps.set(id, [outL.get(id)!, outR.get(id)!])
+    const telemetry: Record<string, DeviceTelemetry> = {}
+    for (const [id, acc] of telemetryAcc) telemetry[id] = finishTelemetry(acc)
+    return { taps, telemetry }
   } finally {
-    for (const st of states.values()) for (const pe of st.pipeline) {
-      disposeDevice(pe.dev)
-      disposeDevice(pe.detectorEffect)
-    }
+    for (const dev of disposables) disposeDevice(dev)
   }
+}
+
+async function renderTaps(
+  score: Score,
+  options: BounceOptions,
+  extraTaps: string[] = [],
+): Promise<BounceDetailed> {
+  options.signal?.throwIfAborted()
+  const prep = prepareRender(score, options, extraTaps)
+  const taps = new Map<string, [Float32Array, Float32Array]>()
+  let telemetry: Record<string, DeviceTelemetry> | undefined
+  for (const batch of prep.memory.batches) {
+    options.signal?.throwIfAborted()
+    const res = await renderBatch(prep, batch)
+    for (const [id, pair] of res.taps) taps.set(id, pair)
+    if (telemetry === undefined) telemetry = res.telemetry
+  }
+  return { channels: taps.get(prep.basePlan.tap)!, taps, telemetry: telemetry ?? {}, plan: prep.plan }
 }
 
 export async function bounce(score: Score, options: BounceOptions = {}): Promise<[Float32Array, Float32Array]> {
