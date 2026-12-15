@@ -25,11 +25,25 @@ with the DSP library and plugin bridge worker embedded. CLAP processing also
 requires the native `clap-host` executable in `$SOUNDLOOP_HOME/plugins-build/`
 (default `.soundloop/plugins-build/`). `soundloop help` and `soundloop help <command>` list usage.
 
-`new score.js` and `new -` accept a PsychoScript program. JSON commands
-also accept `@request.json`, `--file request.json`, `-` or `--stdin`.
-Use those for large edits instead of putting the JSON on the command line.
-The request limit is 8 MiB; PsychoScript source and result are each limited
-to 2 MiB. Files are local CLI inputs only; MCP receives JSON, never paths.
+Shared CLI/MCP tools accept CLI requests as inline JSON,
+`@request.json`, `--file request.json`, `-` or `--stdin`. Use the file and
+stdin forms for large edits instead of putting JSON on the command line.
+`new` and `dsl` also take raw PsychoScript inline, as a file path, `@file`,
+`--file file` or stdin; JSON `{"source": ...}` works too. A few commands
+take one bare word: `device stock.eq`, `patch ks_pluck`, `patches pad`,
+`packages <query>`, `plugins.describe <id>`, `preset.list <query>`, and
+tools whose only required input is a session (`status ID`, `read ID`,
+`graph ID`, `critique ID`). The request limit is 8 MiB; PsychoScript source
+and result are each limited to 2 MiB. Files and bare words are local CLI
+conveniences only; MCP receives JSON objects, never paths.
+
+```sh
+bun run soundloop new --file studio/drop.js
+cat voice.js | bun run soundloop dsl --stdin
+bun run soundloop dsl voice.js
+bun run soundloop device stock.eq
+bun run soundloop edit @edit.json
+```
 
 ```sh
 bun run soundloop read '{"session":"ID"}'
@@ -266,7 +280,85 @@ soundloop verify-file master.wav '{"maxTruePeakDbtp":-1,"maxEndPeakDbfs":-70}'
 soundloop compare-files take-a.wav take-b.wav
 ```
 
+`inspect-file` and `inspect` report header facts in `file`: `encoding`
+(`pcm` or `float`), `format` (`pcm16`, `pcm24`, `float32`, ...), `bitDepth`,
+`channels`, `sampleRate`, `blockAlign`, exact `frames`, `dataBytes`,
+unrounded `durationMs` and whether the header is `extensible`. Files with
+duplicate `fmt `/`data` chunks, a mismatched block alignment or a partial
+final frame are rejected. Cached `inspect` reports are versioned, so older
+cache entries without `file` are recomputed.
+
 [How to interpret these checks](skills/soundloop/references/score-first.md).
+
+## Rules, section intent and error recovery
+
+Every advisory warning from `impact`, `review`, `translation`, `masking`
+and `master` cites a shared rule: `metric`, `comparison`, `threshold`,
+`unit`, `reason` and a next `check`. `soundloop rules` lists them all;
+`rules master` or `rules '{"tool":"master"}'` filters by tool. Results carry the evaluated
+evidence (`impact.rules`, `translation.profiles[].evidence`,
+`masking.pairs[].evidence`, `master.mastering.evidence`) with the measured
+value and `status` `pass`, `warn` or `unknown` (null means unmeasurable, never
+success). Rules are engineering heuristics, not taste or genre targets.
+
+**Section intent.** Name what a boundary should do, and `impact` judges it
+against that purpose instead of assuming every section must get louder:
+
+| intent | expectation (vs active baseline) | warns when |
+|---|---|---|
+| (none) | legacy checks | gap, no lift, no attack lift, no bass attack lift |
+| `lift` | bar and attack louder | `barLiftDb <= 0` or `attackLiftDb <= 0` |
+| `contrast` | any band changes | largest band change `< 1.5 dB` in magnitude |
+| `reduction` / `breakdown` | quieter section | `barLiftDb > -1 dB` (silence passes) |
+| `sustain` | continuity | `|barLiftDb| >= 3 dB` |
+| `release` | energy eases or holds | `barLiftDb > 1.5 dB` |
+
+```sh
+soundloop impact '{"session":"ID","audio":"WAV","bar":21,"baselineBars":3,"intent":"breakdown"}'
+soundloop review '{"session":"ID","audio":"WAV","sectionBars":[1,9,21,29],"sectionIntents":{"21":"breakdown","29":"lift"}}'
+soundloop preflight '{"session":"ID","sectionBars":[1,9,21,29],"sectionIntents":{"21":"sustain"}}'
+```
+
+Rules that do not apply to the intent are listed in `suppressed`. In
+`preflight` and `critique`, a `sustain` bar without an onset cue counts as
+intended continuation, and `arrangement` accepts repeated parts for a
+sustained section. `review` measures every intent bar, even outside
+`sectionBars`, and warns when an intent bar lies past the WAV.
+
+**Mastering evidence.** `master.mastering` compares premaster and master from
+the final measurement render. `alignment` cross-correlates the mono sums
+within ±12 ms around the loudest premaster peak; the renderer
+latency-compensates both taps, so `lagFrames` should be 0, and any measured
+lag is used for the window comparison. `crest` reports whole-file peak-to-RMS
+before and after. `transients` measures the 8 most transient active 100 ms
+premaster windows and the same aligned windows in the master. Warnings
+cover limiter peak reduction above 6 dB, limiting in at least half the blocks
+with mean reduction of 2 dB or more, master-chain compression active half the
+time at 3 dB mean, crest loss of 3 dB or more, median transient loss of 2 dB
+or more and a centroid shift of 10% or more. They never block the commit.
+
+**Recoverable errors.** CLI failures print one JSON object on stderr; MCP
+returns the same object as `structuredContent.error` and as a second text
+item after the plain message:
+
+```json
+{"code":"OVERLAPPING_NOTES","message":"Overlapping pitch 60 on track \"lead\" at tick 480: ... (+3 more same-pitch overlaps; see overlaps)",
+ "overlaps":[{"track":"lead","pitch":60,"tick":480,"bar":1,"beat":1,"earlier":{"pattern":"p","note":"a","clip":0},"later":{"pattern":"p","note":"b","clip":1},"fix":"Shorten ..."}],
+ "total":4,"truncated":false,"suggestions":["Apply each fix in one edit; ..."]}
+```
+
+Common fields: `entity` or `entities` (the offending argument, note, clip,
+track, field or patch), `expected`, `actual`, `suggestions`, and `total` /
+`truncated` for bounded lists (at most 25 overlaps, 20 other entities).
+Codes include `MISSING_ARGUMENT`, `UNKNOWN_ARGUMENT`, `INVALID_ARGUMENT`,
+`BAD_JSON`, `UNKNOWN_COMMAND`, `UNKNOWN_FIELD`, `NOTE_RANGE`,
+`MISSING_PATTERN`, `OVERLAPPING_NOTES`, `INVALID_MIX`, `BAD_TRACKS`,
+`BAD_BAR_RANGE`, `BAD_PROFILE`, `BAD_AUDIO_ID`, `BAD_INTENT`,
+`UNKNOWN_DEVICE` and `UNKNOWN_PATCH`. Store errors keep their codes
+(`STALE_REVISION` adds `expected.base`; `CONFLICT`, `NO_ENTITY` and others
+add a correction). Messages keep their earlier wording. Edits are
+all-or-nothing: a rejected edit never moves the head. Host paths are
+replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 
 ## Capabilities and limits
 

@@ -77,6 +77,8 @@ export const modeling = {
     "slew(previous,target,riseS,fallS,sr)": "Asymmetric one-pole smoothing. Assign the result back to a state field.",
     "dcBlock(input,previousInput,previousOutput,hz,sr)": "High-pass DC rejection. Store current input and output for the next frame, independently per channel.",
     "v.duration, v.releaseAge": "Scheduled note length and elapsed release in seconds; releaseAge is zero while held. Use v.gate for the transition.",
+    "v.pitch": "Scheduled MIDI note number (C4 = 60) after clip transpose, constant for the note. Not Hz: use v.freq for frequency. Key-tracking: (v.pitch - 60) / 12 octaves from middle C.",
+    "Math.sign(x)": "Returns -1 or 1 for nonzero numbers and preserves signed zero and NaN.",
   },
   space: {
     "reflect(d.line,meters,coefficient)": "Read one path at 343 m/s with 1/max(1,meters) amplitude loss. Read all paths before one writeDelay per frame. Allocate ceil(sr*maxMeters/343)+1.",

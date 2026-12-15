@@ -5,6 +5,7 @@ import { impact, masking, phase, transients, translation } from "./listening.ts"
 import { verify } from "./perception.ts"
 import { critiqueScore } from "./critique.ts"
 import { tickToFrame } from "./score.ts"
+import { alignment, transientLoss } from "./mastering.ts"
 
 const sr = 8000
 const tone = (hz: number, n: number) => Float32Array.from({ length: n }, (_, i) => 0.5 * Math.sin(2 * Math.PI * hz * i / sr))
@@ -91,4 +92,63 @@ propTest("masking-needs-coincident-energy-and-matching-spectrum", property(
     expect(pair(x.map(v => v / 2)).bMinusADb).toBeCloseTo(-6.02, 1)
     expect(pair(tone(hz + 1000, x.length)).similarity!).toBeLessThan(0.05)
     expect(pair(new Float32Array(x.length)).similarity).toBeNull()
+  }))
+
+propTest("intent-judges-deliberate-changes-against-their-purpose", property(
+  gen.int({ min: 2, max: 18 }), gen.int({ min: 0, max: 1 }), (dropDb, sign) => {
+    // Three steady bars at 240 bpm, then the destination bar changes by ±dropDb.
+    const change = sign ? dropDb : -dropDb
+    const x = tone(1000, sr * 4)
+    for (let i = 3 * sr; i < x.length; i++) x[i] *= 10 ** (change / 20)
+    const legacy = impact([x], sr, 240, 4, "original", 0, 3)
+    const reduction = impact([x], sr, 240, 4, "original", 0, 3, "breakdown")
+    const lift = impact([x], sr, 240, 4, "original", 0, 3, "lift")
+    const sustain = impact([x], sr, 240, 4, "original", 0, 3, "sustain")
+    const status = (r: typeof legacy, rule: string) => r.rules.find(e => e.rule === rule)?.status
+    expect(reduction.intent).toBe("reduction")
+    expect(reduction.intentAlias).toBe("breakdown")
+    expect(status(reduction, "impact.reductionExpected")).toBe(change <= -1 ? "pass" : "warn")
+    expect(status(lift, "impact.liftExpected")).toBe(change > 0 ? "pass" : "warn")
+    expect(status(sustain, "impact.sustainExpected")).toBe(Math.abs(change) >= 3 ? "warn" : "pass")
+    // A deliberate quiet section is not told to be louder.
+    if (change < 0) {
+      expect(legacy.warnings).toContain("Destination bar is no louder than the preceding bar")
+      expect(reduction.warnings).toEqual([])
+      expect(reduction.suppressed?.map(s => s.rule)).toContain("impact.noBarLift")
+    }
+    for (const e of [...reduction.rules, ...lift.rules]) {
+      expect(typeof e.reason).toBe("string")
+      expect(e.metric.length).toBeGreaterThan(0)
+    }
+  }))
+
+propTest("mastering-alignment-finds-lag-and-limiting-loses-transients", { maxRuns: 20 }, property(
+  gen.int({ min: -400, max: 400 }), gen.int({ min: 2, max: 12 }), (lag, squash) => {
+    const rate = 48000, n = rate
+    // Sparse clicks over a quiet bed: strongly transient premaster.
+    const pre = Float32Array.from({ length: n }, (_, i) => 0.02 * Math.sin(i * 0.05) + (i % 4800 < 48 ? 0.8 * Math.sin(i * 0.9) : 0))
+    const shifted = Float32Array.from({ length: n }, (_, i) => pre[i - lag] ?? 0)
+    const a = alignment([pre, pre], [shifted, shifted], rate)
+    expect(a.lagFrames).toBe(lag)
+    expect(a.aligned).toBe(lag === 0)
+    const cap = 0.8 * 10 ** (-squash / 20)
+    const limited = pre.map(v => Math.max(-cap, Math.min(cap, v)))
+    const loss = transientLoss([pre, pre], [limited, limited], rate)
+    // Clipping lowers the peak by squash dB and the RMS slightly, so the crest loss lies in (0, squash].
+    expect(loss.medianLossDb!).toBeGreaterThan(squash / 4)
+    expect(loss.maxLossDb!).toBeLessThanOrEqual(squash + 0.01)
+    expect(transientLoss([pre, pre], [pre, pre], rate).medianLossDb).toBe(0)
+  }))
+
+propTest("sustain-intent-accepts-an-uncued-continuation", property(
+  gen.int({ min: 3, max: 16 }), bar => {
+    const notes = Array.from({ length: bar + 2 }, (_, i) => ({ id: `n${i}`, pitch: 40, at: i * 3840, duration: 80, velocity: 90 }))
+    const score = { version: 1 as const, bpm: 120, patterns: [{ id: "p", length: (bar + 2) * 3840, notes }],
+      tracks: [{ id: "a", name: "A", clips: [{ at: 0, pattern: "p", repeats: 1, transpose: 0 }] }] }
+    const transitions = (intents?: Map<number, string>) =>
+      critiqueScore(score, undefined, { sectionBars: [1, bar], sectionIntents: intents }).find(c => c.id === "transitions")!
+    expect(transitions().status).toBe("warn")
+    const sustained = transitions(new Map([[bar, "sustain"]]))
+    expect(sustained.status).toBe("pass")
+    expect(sustained.evidence).toContain(`intended continuation at bars ${bar}`)
   }))

@@ -29,7 +29,9 @@ part should feel like an entrance, decide what stops or recedes before it.
 Pass `sectionBars` (ordered section starts including 1) to `preflight`,
 `critique` and `fingerprint` to use your own form. The checklist examines
 note activity inside long patterns. A missing cue is a prompt to listen,
-not a requirement to insert a fill.
+not a requirement to insert a fill. Add `sectionIntents`, e.g.
+`{"21":"breakdown","29":"lift"}`, when a boundary should do something
+specific; a `sustain` bar without a cue then counts as intended continuation.
 
 Check pitches, timing, gaps, sustains and velocity. Inspect the actual device
 chains. Does a long tail overlap the next attack? Is one slow sub voice being
@@ -57,6 +59,10 @@ and the whole first bar of the new section. Pass the same `revision` and
   `baselineBars` for the whole build. Compare `baseline.full.barLiftDb`
   (excludes the trailing gap) with `downbeat.full.deltaDb` (includes it).
   A large attack after silence alone doesn't imply a stronger hook.
+  Pass `intent` (`lift`, `contrast`, `reduction`/`breakdown`, `sustain`,
+  `release`) to judge the bar against its purpose: a deliberate breakdown is
+  not told to be louder. `impact.rules` lists each metric, threshold and
+  status; `suppressed` names rules that don't apply. `rules` lists them all.
 - `transients`: give a track ID and range. Compare the strongest intended
   hits against their immediate context in the **mix**. Other simultaneous
   sounds also contribute. Compare ghost notes separately using velocity.

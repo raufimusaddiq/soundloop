@@ -1,5 +1,6 @@
 // These instructions ship with the executable. They require no model,
 // filesystem access, reference audio or genre-specific defaults.
+import { closest, recoverable } from "./errors.ts"
 export const topics = {
   brief: {
     question: "What should the listener notice, and when?",
@@ -58,7 +59,7 @@ export const topics = {
       "Inspect mix over the specific passage. Band leaders show strong taps, not additive shares of the master. Check overlapping tracks with masking.",
       "Compare aMaskedByB against bMaskedByA. For simultaneous risk test register or balance; for forward-only risk test spacing and decay. Listen to the same window when possible.",
       "For a narrow peak compare nearby notes, then adjust excitation or resonance upstream. Check tuning, phase and timing before applying broad EQ.",
-      "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first.",
+      "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first. master.mastering reports crest and transient loss, sustained limiting and the premaster/master alignment it measured.",
     ],
     evidence: "Level, overlapping bands, signed master changes, transients and translation. Do not equalize to a prescribed spectrum.",
     tools: ["mix", "masking", "phase", "transients", "contribution", "master"],
@@ -92,9 +93,11 @@ export const topics = {
       "Correlation near +1 means similar channel waveforms, near -1 suggests mono cancellation. Compare mono level and the actual arrangement.",
       "In contribution, fullMinusWithoutDb is signed. Negative means less energy with the part present. A large difference signal can also come from downstream dynamics or phase changes.",
       "Null means insufficient evidence or a zero-power dB ratio. Never treat missing measurements as success.",
+      "Every advisory warning cites a rule: metric, comparison, threshold and unit. rules lists them all. A warning asks for a listen; disagree when the music intends it.",
+      "Name section intent (lift, contrast, reduction or breakdown, sustain, release) in impact or review.sectionIntents so deliberate quiet or steady sections are judged against their purpose.",
     ],
     evidence: "Inspect the method, units, measurement window and source revision before comparing values.",
-    tools: ["inspect", "fingerprint", "contribution", "compare"],
+    tools: ["inspect", "fingerprint", "contribution", "compare", "rules"],
   },
 }
 
@@ -105,6 +108,8 @@ export function guide(topic?: string) {
     capabilities: { text: "Measurements, time windows, rules and next tools", image: "sheet or review PNG",
       audio: "audition, probe and contribution WAV", requiresAI: false },
   }
-  if (!Object.hasOwn(topics, topic)) throw Error(`Choose a guide topic: ${Object.keys(topics).join(", ")}`)
+  if (!Object.hasOwn(topics, topic)) throw recoverable("UNKNOWN_TOPIC", `Choose a guide topic: ${Object.keys(topics).join(", ")}`, {
+    entity: { kind: "topic", id: topic }, expected: Object.keys(topics),
+    suggestions: [closest(topic, Object.keys(topics)) ? `Use guide ${closest(topic, Object.keys(topics))}.` : "Run guide with no topic."] })
   return { topic, ...topics[topic as keyof typeof topics] }
 }

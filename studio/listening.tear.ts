@@ -8,9 +8,10 @@ import { dispatch } from "./mcp.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 
 type Act = { op: "review" } | { op: "vary"; semitones: number } | { op: "audition" }
-  | { op: "route"; gainDb: number; cycle: boolean }
+  | { op: "route"; gainDb: number; cycle: boolean } | { op: "intent"; intent: string }
 type Rig = { root: string; host: Soundloop; session: string; audio: string; request: number }
-type Reply = { expected?: boolean; repeated?: boolean; clipOk?: boolean; noRender?: boolean; atomic?: boolean }
+type Reply = { expected?: boolean; repeated?: boolean; clipOk?: boolean; noRender?: boolean; atomic?: boolean
+  intentOk?: boolean; detail?: string }
 
 const project = host<Rig, Act, Reply, string>({
   async open() {
@@ -46,6 +47,19 @@ const project = host<Rig, Act, Reply, string>({
       const prior = await host.call("read", { session, snapshot: "before" }) as { revision: string }
       return { atomic: !a.cycle && prior.revision === base && p.read().tracks[0].output === "group"
         && p.read().buses?.[0].gainDb === a.gainDb }
+    }
+    if (a.op === "intent") {
+      // Bar 2 of the fixture WAV is 6.02 dB louder than bar 1 and the WAV is not rewritten.
+      const before = p.head()
+      const r = await host.call("impact", { session, audio, bar: 2, intent: a.intent }) as {
+        intent: string; warnings: string[]; rules: { rule: string; status: string; threshold: number | null; condition?: string }[] }
+      const expectWarn: Record<string, string | null> = { lift: null, contrast: null, breakdown: "impact.reductionExpected",
+        reduction: "impact.reductionExpected", sustain: "impact.sustainExpected", release: "impact.releaseExpected" }
+      const want = expectWarn[a.intent]
+      const warned = r.rules.filter(e => e.status === "warn").map(e => e.rule)
+      const ok = (want === null ? warned.length === 0 && r.warnings.length === 0 : warned.includes(want) && r.warnings.length === warned.length)
+        && r.rules.every(e => Number.isFinite(e.threshold) || (e.threshold === null && e.condition === "no measurable signal")) && p.head() === before
+      return { intentOk: ok, detail: JSON.stringify({ intent: a.intent, warned, warnings: r.warnings }) }
     }
     if (a.op === "vary") {
       const t = p.read().tracks[0]
@@ -88,6 +102,8 @@ export default test<Act, undefined, { project: typeof project }>({
       generated<Act>("vary", g.object({ op: g.constant("vary"), semitones: g.int(-2, 2) })),
       generated<Act>("route", g.object({ op: g.constant("route"), gainDb: g.int(-12, 0), cycle: g.bool() })),
       choice<Act>({ op: "audition" }),
+      generated<Act>("intent", g.object({ op: g.constant("intent"),
+        intent: g.element(["lift", "contrast", "reduction", "breakdown", "sustain", "release"]) })),
     ]
   },
   act(w, a) { w.hosts.project.send(a) },
@@ -99,5 +115,6 @@ export default test<Act, undefined, { project: typeof project }>({
     }
     if (action.op === "audition") assert(r.clipOk === true, "mcp-audio-matches-selected-bar")
     if (action.op === "route") assert(r.atomic === true, "bus-edit-and-snapshot-atomic")
+    if (action.op === "intent") assert(r.intentOk === true, "intent-selects-rules-without-editing", r.detail)
   },
 })

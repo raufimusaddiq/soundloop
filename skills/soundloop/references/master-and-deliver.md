@@ -24,7 +24,11 @@ file, and package the handoff.
    `NONDETERMINISTIC_MULTIPASS`, freeze the affected tracks first, including
    keyed compression. Scanning alone does not certify determinism. For a
    plugin on a bus or master, use a single attempt (`maxIterations: 1`)
-   and check `committed` before proceeding.
+   and check `committed` before proceeding. Read `master.mastering`:
+   `alignment.lagFrames` should be 0; `crest`, `transients` and `evidence`
+   show peak and transient loss and sustained limiting with each rule's
+   threshold. These warnings are advisory: audition the listed windows and
+   decide whether the density serves the brief.
 3. Stems: include returns separately (`tap` a return id), render in full
    routing context, sum at the pre-master tap; verify alignment against the
    pre-master sum with `compare`. Use the same `untilFrame` across all

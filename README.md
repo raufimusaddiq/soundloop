@@ -54,4 +54,5 @@ or artifact ID, editable session and revision, and a short listening guide.
 
 - [CLI and MCP reference](REFERENCE.md) · [Production workflow](REFERENCE.md#from-draft-to-checked-master)
 - [Instrument modeling](studio/dsp/README.md#modeling-and-space) · [Perceptual analysis](REFERENCE.md#perceptual-analysis)
+- [Rules, section intent and error recovery](REFERENCE.md#rules-section-intent-and-error-recovery)
 - [Agent skill and playbooks](skills/soundloop/SKILL.md) · [Development and tests](REFERENCE.md#develop-and-export-midi)

@@ -10,6 +10,7 @@ import { guide } from "./guide.ts"
 import { importProject } from "./session.ts"
 import { decodeWav } from "./wav.ts"
 import { diff, inspect, verify } from "./perception.ts"
+import { closest, publicError } from "./errors.ts"
 
 function usage(message: string): Error {
   return Object.assign(new Error(message), { code: "USAGE" })
@@ -17,7 +18,7 @@ function usage(message: string): Error {
 
 const local = [
   "guide [topic]",
-  "new <score.js|->", "unpack <bundle.json>", "import <session> <audio-file>",
+  "new <score.js|@score.js|--file score.js|-|--stdin>", "unpack <bundle.json>", "import <session> <audio-file>",
   "monitor <session> <fromBar> <untilBar>", "scan-plugins <dir...>",
   "artifact-path <session> <artifact-id> [--raw]", "mcp",
   "sheet <json> [--stdout]", "review <json> [--stdout]",
@@ -25,7 +26,25 @@ const local = [
   "inspect-file <file.wav>", "verify-file <file.wav> <limits-json>",
   "compare-files <a.wav> <b.wav>", "audition <json> [--play|--stdout]",
 ]
-const help = `soundloop <command> [JSON | @file.json | - | --file file.json | --stdin]
+// CLI-only conveniences. MCP clients always send JSON arguments and never paths.
+/** Tools that accept one bare word instead of JSON, e.g. device stock.eq. */
+const BARE: Record<string, string> = {
+  device: "type", patch: "name", patches: "query", packages: "query", "plugins.describe": "id", "preset.list": "query",
+  guide: "topic", rules: "tool",
+}
+/** Tools whose request is PsychoScript source: raw source, a file or JSON {source}. */
+const SOURCE = new Set(["dsl", "create"])
+function bareField(command: string) {
+  if (Object.hasOwn(BARE, command)) return BARE[command]
+  if (!Object.hasOwn(tools, command)) return
+  const required = tools[command].inputSchema.required as string[]
+  return required.length === 1 && required[0] === "session" ? "session" : undefined
+}
+
+const help = `soundloop <command> [JSON | @file.json | --file file.json | - | --stdin | bare-word]
+All session tools take the same request forms: inline JSON, @file, --file file, - or --stdin.
+dsl and new also take raw PsychoScript (inline, file, @file, --file, stdin). One-word forms:
+device stock.eq, patch <name>, patches <query>, and session-only tools such as status <session>.
 Use soundloop help <command> for a schema; describe lists all schemas.
 Start with guide for production decisions. Use guide synthesis, guide layering or guide evaluation.
 Instrument design: lab → dsl → probe. Check layering with layers and A/B the mix with contribution.
@@ -51,13 +70,65 @@ async function inputText(file: string) {
   return Buffer.concat(chunks).toString("utf8")
 }
 
-async function jsonInput(arg?: string, file?: string) {
+async function isFile(path: string) {
+  try { return (await Bun.file(path).stat()).isFile() } catch { return false }
+}
+
+/** Read the request text and say where it came from. */
+async function requestText(arg: string, file?: string): Promise<{ text: string; from: "inline" | "file" | "stdin" }> {
+  if (arg === "--file") {
+    if (!file) throw usage("Expected --file <request.json>")
+    if (!(await isFile(file))) throw usageWith(`File not found: ${file}`, { entity: { kind: "file", id: file } })
+    return { text: await inputText(file), from: "file" }
+  }
+  if (arg === "-" || arg === "--stdin") return { text: await inputText("-"), from: "stdin" }
+  if (arg.startsWith("@")) {
+    if (!(await isFile(arg.slice(1)))) throw usageWith(`File not found: ${arg.slice(1)}`, { entity: { kind: "file", id: arg.slice(1) } })
+    return { text: await inputText(arg.slice(1)), from: "file" }
+  }
+  return { text: arg, from: "inline" }
+}
+
+function usageWith(message: string, details: Record<string, unknown>) {
+  return Object.assign(usage(message), { details })
+}
+
+function parseJson(text: string, command: string) {
+  try {
+    const value = JSON.parse(text)
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw SyntaxError("expected a JSON object")
+    return value
+  } catch (error) {
+    const field = bareField(command)
+    throw Object.assign(new Error(`Invalid JSON request for ${command}: ${(error as Error).message}`), {
+      code: "BAD_JSON",
+      details: { expected: "JSON object", actual: text.length > 80 ? `${text.slice(0, 77)}...` : text,
+        suggestions: [
+          `Quote the request: soundloop ${command} '{"key":"value"}', or use @request.json, --file request.json or --stdin.`,
+          ...(field ? [`${command} also accepts one bare ${field}: soundloop ${command} <${field}>.`] : []),
+          ...(SOURCE.has(command) ? [`${command} also accepts raw PsychoScript inline, from a file, @file, --file or stdin.`] : []),
+        ] },
+    })
+  }
+}
+
+/** Request object for a command. Accepts JSON, sources and bare words (CLI only). */
+async function jsonInput(arg?: string, file?: string, command = "") {
   if (arg === undefined) return {}
-  if (arg === "--file" && !file) throw usage("Expected --file <request.json>")
-  const text = arg === "-" || arg === "--stdin" ? await inputText("-")
-    : arg === "--file" ? await inputText(file!) : arg.startsWith("@") ? await inputText(arg.slice(1)) : arg
+  // dsl patch.js: a plain path is read only for source commands.
+  const plainPath = SOURCE.has(command) && !arg.startsWith("@") && !arg.startsWith("{") && !["-", "--stdin", "--file"].includes(arg)
+    && !arg.includes("\n") && await isFile(arg)
+  const { text, from } = plainPath ? { text: await inputText(arg), from: "file" as const } : await requestText(arg, file)
   if (!text.trim()) throw usage("Empty JSON request")
-  return JSON.parse(text)
+  const trimmed = text.trim()
+  if (trimmed.startsWith("{")) {
+    // A JSON object, or PsychoScript that happens to start with a brace.
+    try { return parseJson(trimmed, command) } catch (error) { if (!SOURCE.has(command)) throw error }
+  }
+  if (SOURCE.has(command)) return { source: text }
+  const field = bareField(command)
+  if (field && from === "inline" && /^[^\s{}\[\]"]+$/.test(trimmed)) return { [field]: trimmed }
+  return parseJson(trimmed, command)
 }
 
 async function externalWav(path: string) {
@@ -85,14 +156,13 @@ async function main() {
     console.log(`soundloop ${usageLine}`)
     return
   }
-  if (command === "guide" && arg && /^[a-z]+$/i.test(arg)) return guide(arg)
   if (command === "describe") return { guide: guide(), workflow: stages, tools, music: MUSIC_HELP, local }
   // File analysis is local-only and deliberately doesn't open a project.
   if (command === "inspect-file" || command === "verify-file" || command === "compare-files") {
     if (!arg || (command !== "inspect-file" && !path))
       throw usage(`Usage: soundloop ${local.find(s => s.startsWith(command))}`)
-    const { channels, sampleRate } = await externalWav(arg)
-    if (command === "inspect-file") return inspect(channels, { sampleRate })
+    const { channels, sampleRate, info } = await externalWav(arg)
+    if (command === "inspect-file") return { file: info, ...inspect(channels, { sampleRate }) }
     if (command === "verify-file") return verify(channels, await jsonInput(path, end), { sampleRate })
     const other = await externalWav(path)
     if (other.sampleRate !== sampleRate) throw Error("Comparison requires matching sample rates")
@@ -109,14 +179,10 @@ async function main() {
   }
   // Only the local CLI accepts paths. MCP clients work with session and asset IDs.
   if (command === "new") {
-    if (!arg) throw usage("Usage: soundloop new <score.js|->")
-    const file = Bun.file(arg)
-    if (arg !== "-" && (!(await file.exists()) || !(await file.stat()).isFile()))
-      throw usage(`Usage: soundloop new <score.js> (file not found: ${arg})`)
-    const source = await inputText(arg)
-    if (!source.trim())
-      throw usage(`Usage: soundloop new <score.js> (file is empty: ${arg})`)
-    return host.call("create", { source })
+    if (!arg || (arg === "--file" ? end : path)) throw usage(`Usage: soundloop ${local.find(s => s.startsWith("new "))}`)
+    const args = await jsonInput(arg, path, "create")
+    if (typeof args.source !== "string" || !args.source.trim()) throw usage("new requires PsychoScript source; use create for an empty session")
+    return host.call("create", args)
   }
   if (command === "unpack") {
     const session = `s-${crypto.randomUUID()}`
@@ -153,7 +219,13 @@ async function main() {
     }
     return
   }
-  const args = await jsonInput(arg, path)
+  if (!Object.hasOwn(tools, command)) {
+    const known = [...Object.keys(tools), ...local.map(l => l.split(" ")[0]!)]
+    const hint = closest(command, known)
+    throw Object.assign(usage(`Unknown command ${command}. Run soundloop help`), {
+      details: { entity: { kind: "command", id: command }, suggestions: [hint ? `Did you mean ${hint}?` : "Run soundloop help."] } })
+  }
+  const args = await jsonInput(arg, path, command)
   const mode = arg === "--file" ? end : path
   if (mode && !(["audition", "probe", "contribution"].includes(command) && ["--play", "--stdout"].includes(mode))
     && !(["sheet", "review"].includes(command) && mode === "--stdout"))
@@ -174,7 +246,7 @@ try {
   const result = await main()
   if (result !== undefined) console.log(JSON.stringify(result))
 } catch (error) {
-  const { code, message, head } = error as { code?: string; message: string; head?: string }
-  console.error(JSON.stringify({ code: code ?? "ERROR", message, head }))
+  // Same projection as MCP: code, message, head plus recovery details.
+  console.error(JSON.stringify(publicError(error)))
   process.exitCode = 1
 }

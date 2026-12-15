@@ -161,7 +161,8 @@ or functions.
   bounds, etc.) is rejected. Loops are unrolled; no `break`/`continue`; the counter is read-only
   inside the body.
 - **Expressions**: `+ - * / % **`, `< <= > >= == === != !==`, `&& || !`, ternary `c ? a : b`,
-  `Math.sin cos tan tanh exp log pow sqrt abs min max floor ceil round`, `Math.PI`, `Math.E`.
+  `Math.sin cos tan tanh exp log pow sqrt abs sign min max floor ceil round`, `Math.PI`, `Math.E`.
+  `Math.sign` returns −1 or 1 for nonzero numbers and preserves ±0 and NaN.
   Logical/relational operators yield 1/0. `%` is truncating remainder like JS.
 - **DSP built-ins**:
   - `fract(x)`, `clamp(x, lo, hi)`
@@ -179,14 +180,15 @@ or functions.
     `readDelay` reads at `writePointer - samples` and `writeDelay` stores at the pointer then
     advances it; `writeDelay` returns `x`
 - **Objects**: `p.<param>` (read-only), `s.<state>` (read/write), `d.<delay>` only as the
-  first argument to delay or physical modeling functions, `v.freq/gate/vel/age/duration/releaseAge/sr/bpm` in voice mode,
+  first argument to delay or physical modeling functions, `v.freq/pitch/gate/vel/age/duration/releaseAge/sr/bpm` in voice mode,
   `ctx.sr/bpm/sidechainL/sidechainR` in effect mode. No other property access.
 - **Helpers**: top-level `function name(a, b, ...) { ... return expr }` with numeric parameters
   and return value, compiled as Wasm functions. Helpers cannot touch `p/s/v/d/ctx` or the
   stateful built-ins (`whiteNoise`, `noise`, `adsr`, delay I/O); pass values in as arguments. Helpers may
   call other helpers, but recursion (direct or mutual cycles) is rejected at compile time
   with line:col + hint.
-- **Voice semantics**: `freq` Hz from MIDI note, `gate` 1 while `age < duration`, `vel` 0..1
+- **Voice semantics**: `freq` Hz from MIDI note, `pitch` the scheduled MIDI note number after clip
+  transpose (C4 = 60; not Hz, constant for the note, useful for key tracking), `gate` 1 while `age < duration`, `vel` 0..1
   (event velocity / 127), `age` in seconds since note start, `duration` scheduled gate length
   in seconds, `releaseAge` seconds since gate-off (zero while held), `sr` sample rate, `bpm` context
   tempo. Voice slots allocate the first free slot or steal the oldest active voice.

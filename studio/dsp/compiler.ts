@@ -122,10 +122,11 @@ const SPAWN_STATE_OP = 2 // state init store per state variable
 const SPAWN_DELAY_SETUP_OPS = 4 // delay ptr reset + clear-loop scaffolding
 const SPAWN_DELAY_CLEAR_OP = 1 // one store per cleared delay sample
 
-const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
+const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "sign", "min", "max", "floor", "ceil", "round"]
 const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "readDelay", "writeDelay"]
 const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36], ["coupledBody", 360]])
-const VOICE_FIELDS = ["freq", "gate", "vel", "age", "duration", "releaseAge", "sr", "bpm"]
+// v.pitch is the scheduled MIDI note number (after clip transpose), not Hz.
+const VOICE_FIELDS = ["freq", "pitch", "gate", "vel", "age", "duration", "releaseAge", "sr", "bpm"]
 const RESERVED_TOP = ["params", "state", "delays", "polyphony", "Math", "voice", "process"]
 const IMPORT_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow"]
 const impIndex: Record<string, number> = { sin: 0, cos: 1, tan: 2, tanh: 3, exp: 4, log: 5, pow: 6 }
@@ -941,6 +942,8 @@ class Compiler {
     // freq = 440 * pow(2, (pitch-69)/12)
     asm.localGet(0); asm.loadF64(8); asm.f64Const(69); asm.sub(); asm.f64Const(12); asm.div(); asm.localSet(arg)
     asm.localGet(base); asm.f64Const(2); asm.localGet(arg); asm.call(impIndex.pow!); asm.f64Const(440); asm.mul(); asm.storeF64(24)
+    // pitch = ev.pitch (MIDI note number, unused header slot 48)
+    asm.localGet(base); asm.localGet(0); asm.loadF64(8); asm.storeF64(48)
     // vel = ev.vel / 127
     asm.localGet(base); asm.localGet(0); asm.loadF64(16); asm.f64Const(127); asm.div(); asm.storeF64(32)
     // rel = 2.0 default tail
@@ -1488,8 +1491,8 @@ class Compiler {
       asm.i32ToF64()
       return
     }
-    if (key === "v:age" || key === "v:freq" || key === "v:vel") {
-      const off = key === "v:age" ? 8 : key === "v:freq" ? 24 : 32
+    if (key === "v:age" || key === "v:freq" || key === "v:vel" || key === "v:pitch") {
+      const off = key === "v:age" ? 8 : key === "v:freq" ? 24 : key === "v:pitch" ? 48 : 32
       asm.localGet(0); asm.loadF64(off)
       return
     }
@@ -1705,6 +1708,17 @@ class Compiler {
         need(1, "Math.sqrt(x)"); this.compileExpr(ctx, args[0]); asm.fsqrt(); return
       case "abs":
         need(1, "Math.abs(x)"); this.compileExpr(ctx, args[0]); asm.fabs(); return
+      case "sign": {
+        // Preserve signed zero and NaN. Evaluate stateful arguments once.
+        need(1, "Math.sign(x)")
+        const t = asm.newLocal(F64)
+        this.compileExpr(ctx, args[0]); asm.localSet(t)
+        asm.f64Const(1); asm.localGet(t); asm.op(0xa6) // f64.copysign
+        asm.localGet(t)
+        asm.localGet(t); asm.fabs(); asm.f64Const(0); asm.fcmp(">")
+        asm.op(0x1b) // select copysign(1,t) for nonzero numbers; otherwise t
+        return
+      }
       case "floor":
         need(1, "Math.floor(x)"); this.compileExpr(ctx, args[0]); asm.ffloor(); return
       case "ceil":
