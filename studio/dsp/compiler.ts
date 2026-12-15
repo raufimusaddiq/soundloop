@@ -15,15 +15,17 @@ export class DslCompileError extends Error {
   line: number
   col: number
   hint?: string
+  private detail: string
   constructor(info: DslErrorInfo) {
     super(`${info.line}:${info.col} ${info.message}${info.hint ? ` — ${info.hint}` : ""}`)
     this.name = "DslCompileError"
     this.line = info.line
     this.col = info.col
     this.hint = info.hint
+    this.detail = info.message
   }
   info(): DslErrorInfo {
-    return { line: this.line, col: this.col, message: this.message, ...(this.hint ? { hint: this.hint } : {}) }
+    return { line: this.line, col: this.col, message: this.detail, ...(this.hint ? { hint: this.hint } : {}) }
   }
 }
 
@@ -102,6 +104,16 @@ const MAX_OPS = 250_000
 // call sites (helpers are expanded recursively in the static estimate). Together with
 // fixed <=64 loops and the recursion rejection this bounds every process() call.
 export const MAX_SAMPLE_OPS = 50_000
+// Fixed overhead model for the generated process() wrapper and voice spawn/init.
+// Counted in the same abstract "operations" as staticWork() (AST nodes/unrolled body ops).
+const VOICE_FRAME_OPS = 8 // per voice per sample: slot addrs, active/age checks, age update, sum
+const EVENT_FRAME_OPS = 8 // per sample: event-due loop check
+const EFFECT_FRAME_OPS = 8 // per sample: process() call + loop + input/output moves
+const SPAWN_BASE_OPS = 32 // voice scan setup + header fields (freq/dur/vel/rel/seed)
+const SPAWN_SCAN_PER_VOICE_OPS = 6 // free/oldest slot scan per polyphony slot
+const SPAWN_STATE_OP = 2 // state init store per state variable
+const SPAWN_DELAY_SETUP_OPS = 4 // delay ptr reset + clear-loop scaffolding
+const SPAWN_DELAY_CLEAR_OP = 1 // one store per cleared delay sample
 
 const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
 const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "readDelay", "writeDelay"]
@@ -206,6 +218,16 @@ interface DelayLayout {
   bufRel: number
 }
 
+/** Normalized fixed loop shared by static work accounting and code generation. end is exclusive. */
+interface NormalizedLoop {
+  var: string
+  start: number
+  end: number
+  step: number
+}
+type NormalizeLoopResult = { ok: true; loop: NormalizedLoop } | { ok: false; error: DslErrorInfo }
+const loopIterations = (loop: NormalizedLoop): number => Math.max(0, Math.ceil((loop.end - loop.start) / loop.step))
+
 export function dslError(err: unknown): DslErrorInfo {
   if (err instanceof DslCompileError) return err.info()
   const e = err as any
@@ -247,6 +269,7 @@ class Compiler {
   private layout!: DslLayout
   private regionOffsets = { noiseOff: 0, delaysStart: 0, regionSize: 0, voiceStride: 0 }
   private compiledOps = 0
+  private normalizedLoops = new Map<any, NormalizedLoop>()
 
   constructor(source: string) {
     this.src = source
@@ -522,6 +545,77 @@ class Compiler {
     for (const h of this.helpers) if (!state.has(h.name)) visit(h.name)
   }
 
+  /**
+   * Single loop grammar for validation, work accounting and codegen. Accepts equivalent
+   * unit-step spellings (i++, ++i, i += 1, i = i + 1, i = 1 + i) and normalizes to
+   * { var, start, end, step } with an exclusive end. Anything else is a structured error.
+   */
+  private normalizeFor(node: any): NormalizeLoopResult {
+    try {
+      const init = node.init
+      const decl = init?.type === "VariableDeclaration" && init.declarations.length === 1 ? init.declarations[0] : undefined
+      if (!decl || decl.id?.type !== "Identifier" || !decl.init)
+        this.fail(node, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64", "loop counter must be a let identifier with a constant integer initializer")
+      if (init.kind !== "let") this.fail(init, "for loop counter must be declared with let")
+      const name: string = decl.id.name
+      const start = this.constNum(decl.init, "for loop start")
+      if (!Number.isSafeInteger(start)) this.fail(decl.init, "for loop start must be an integer")
+      const test = node.test
+      if (test?.type !== "BinaryExpression" || (test.operator !== "<" && test.operator !== "<=") ||
+          test.left?.type !== "Identifier" || test.left.name !== name)
+        this.fail(test ?? node, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64", "use for (let i = start; i < end; i++) (or ++i, i += 1, i = i + 1) with constant integer bounds")
+      const bound = this.constNum(test.right, "for loop bound")
+      if (!Number.isSafeInteger(bound)) this.fail(test.right, "for loop bound must be a compile-time constant integer")
+      const end = test.operator === "<" ? bound : bound + 1
+      if (!Number.isSafeInteger(end)) this.fail(test.right, "for loop bound overflows the safe integer range")
+      const upd = node.update
+      const sameVar = (n: any): boolean => n?.type === "Identifier" && n.name === name
+      let updOk = false
+      let badStep = false
+      if (upd?.type === "UpdateExpression" && upd.operator === "++" && sameVar(upd.argument)) {
+        updOk = true
+      } else if (upd?.type === "AssignmentExpression" && sameVar(upd.left)) {
+        if (upd.operator === "+=") {
+          if (this.constNum(upd.right, "for loop step") === 1) updOk = true
+          else badStep = true
+        } else if (upd.operator === "=" && upd.right?.type === "BinaryExpression" && upd.right.operator === "+") {
+          const rl = upd.right.left, rr = upd.right.right
+          if (sameVar(rl) && this.constNum(rr, "for loop step") === 1) updOk = true
+          else if (sameVar(rr) && this.constNum(rl, "for loop step") === 1) updOk = true
+          else badStep = true
+        }
+      }
+      if (!updOk)
+        this.fail(upd ?? node, badStep ? "for loop update must step the counter by 1" : "for loop update must increment the counter by 1 (i++, ++i, i += 1, i = i + 1)", "the loop counter must step by 1; loops are unrolled at compile time")
+      const count = end - start
+      if (!Number.isSafeInteger(count)) this.fail(node, "for loop iteration count overflows the safe integer range")
+      if (count < 0 || count > MAX_REPEAT)
+        this.fail(node, `for loop runs ${count} times, limit is ${MAX_REPEAT}`, "loops are unrolled at compile time; keep fixed loops <= 64 iterations")
+      return { ok: true, loop: { var: name, start, end, step: 1 } }
+    } catch (err) {
+      return { ok: false, error: dslError(err) }
+    }
+  }
+
+  /** Normalize every ForStatement up front so codegen consumes exactly what was validated/counted. */
+  private normalizeAllLoops(): void {
+    const walk = (node: any): void => {
+      if (!node || typeof node !== "object") return
+      if (Array.isArray(node)) {
+        for (const c of node) walk(c)
+        return
+      }
+      if (node.type === "ForStatement") {
+        const res = this.normalizeFor(node)
+        if (!res.ok) throw new DslCompileError(res.error)
+        this.normalizedLoops.set(node, res.loop)
+      }
+      this.forEachChild(node, walk)
+    }
+    for (const h of this.helpers) walk(h.body)
+    walk(this.modeFn.body)
+  }
+
   /** Conservative expanded operation count of an AST subtree with loops unrolled and helpers expanded. */
   private staticWork(node: any, memo: Map<string, number>, visiting = new Set<string>()): number {
     if (!node || typeof node !== "object") return 0
@@ -530,26 +624,10 @@ class Compiler {
     if (typeof node.type !== "string") return 0
     switch (node.type) {
       case "ForStatement": {
-        const init = node.init
-        const test = node.test
-        const decl = init?.type === "VariableDeclaration" && init.declarations.length === 1 ? init.declarations[0] : undefined
-        const okForm = decl?.id?.type === "Identifier" && decl.init && test?.type === "BinaryExpression" &&
-          (test.operator === "<" || test.operator === "<=") && test.left?.type === "Identifier" &&
-          test.left.name === decl.id.name && node.update?.type === "UpdateExpression" && node.update.operator === "++"
-        if (okForm) {
-          try {
-            const start = this.constNum(decl.init, "for loop start")
-            const end = this.constNum(test.right, "for loop bound")
-            if (Number.isInteger(start) && Number.isInteger(end)) {
-              const count = test.operator === "<" ? end - start : end - start + 1
-              if (count >= 0 && count <= MAX_REPEAT) {
-                // one op for the loop scaffolding + body per unrolled iteration
-                return 1 + count * this.staticWork(node.body, memo, visiting)
-              }
-            }
-          } catch { /* malformed loop: compiler reports it later */ }
-        }
-        break
+        const loop = this.normalizedLoops.get(node)
+        if (!loop) throw new Error("internal error: loop was not normalized before work accounting")
+        // one op for the loop scaffolding + body per unrolled iteration
+        return 1 + loopIterations(loop) * this.staticWork(node.body, memo, visiting)
       }
       case "CallExpression": {
         let n = 1
@@ -584,14 +662,34 @@ class Compiler {
     return n
   }
 
+  /** Worst-case spawn/init operations for one voice allocation event. */
+  private voiceSpawnOps(): number {
+    let ops = SPAWN_BASE_OPS + this.polyphony * SPAWN_SCAN_PER_VOICE_OPS + this.state.length * SPAWN_STATE_OP
+    for (const d of this.delays) ops += SPAWN_DELAY_SETUP_OPS + d.max * SPAWN_DELAY_CLEAR_OP
+    return ops
+  }
+
   private checkWorkBound(): void {
+    this.normalizeAllLoops()
     const memo = new Map<string, number>()
     const bodyOps = this.staticWork(this.modeFn.body, memo)
-    // Instrument mode runs voice() once per active voice (up to polyphony) per sample;
-    // effect mode runs process() once per sample. The process wrapper itself is O(voices).
-    const perSample = bodyOps * (this.mode === "instrument" ? this.polyphony : 1) + (this.mode === "instrument" ? this.polyphony * 8 + 16 : 8)
-    if (perSample > MAX_SAMPLE_OPS)
-      this.fail(this.modeFn, `DSP patch expands to ~${perSample} operations per sample (${this.polyphony} voice${this.mode === "instrument" ? "s" : ""}), limit is ${MAX_SAMPLE_OPS}`, "reduce helper calls, unrolled for loops, or polyphony")
+    let perSample: number
+    if (this.mode === "instrument") {
+      // Worst-case ≤MAX_BLOCK-frame chunk: per-sample voice bodies × polyphony, wrapper
+      // overhead per sample (per-voice loop × polyphony + event scan), and voice spawn/init
+      // (slot scan, state init, delay clearing) charged per spawn, amortized over MAX_BLOCK
+      // frames with at most MAX_EVENTS spawns per chunk.
+      const spawnOps = this.voiceSpawnOps()
+      const spawnPerSample = Math.ceil((spawnOps * MAX_EVENTS) / MAX_BLOCK)
+      perSample = bodyOps * this.polyphony + this.polyphony * VOICE_FRAME_OPS + EVENT_FRAME_OPS + spawnPerSample
+    } else {
+      // Effect mode runs process() once per output sample: body work + wrapper overhead.
+      perSample = bodyOps + EFFECT_FRAME_OPS
+    }
+    if (perSample > MAX_SAMPLE_OPS) {
+      const where = this.mode === "instrument" ? `${this.polyphony} voice${this.polyphony === 1 ? "" : "s"}` : "effect"
+      this.fail(this.modeFn, `DSP patch expands to ~${perSample} operations per sample (${where}), limit is ${MAX_SAMPLE_OPS}`, "reduce helper calls, unrolled for loops, polyphony, state, or delay max samples")
+    }
   }
 
   private computeLayout(): void {
@@ -1126,36 +1224,16 @@ class Compiler {
 
   private compileFor(ctx: Ctx, node: any): void {
     const asm = ctx.asm
-    if (node.init?.type !== "VariableDeclaration" || node.init.declarations.length !== 1)
-      this.fail(node, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64", "other loop counters are not supported")
-    const decl = node.init.declarations[0]
-    if (decl.id?.type !== "Identifier" || !decl.init)
-      this.fail(node.init, "for loop counter must be initialized with a number literal")
-    if (node.init.kind !== "let") this.fail(node.init, "for loop counter must be declared with let")
-    const name: string = decl.id.name
-    const start = this.constNum(decl.init, "for loop start")
-    if (!Number.isInteger(start)) this.fail(decl.init, "for loop start must be an integer")
-    if (node.test?.type !== "BinaryExpression" || (node.test.operator !== "<" && node.test.operator !== "<=") ||
-        node.test.left?.type !== "Identifier" || node.test.left.name !== name)
-      this.fail(node.test ?? node, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64")
-    const end = this.constNum(node.test.right, "for loop bound")
-    if (!Number.isInteger(end)) this.fail(node.test.right, "for loop bound must be a compile-time constant integer")
-    const upd = node.update
-    let updOk = false
-    if (upd?.type === "UpdateExpression" && upd.operator === "++" && upd.argument?.type === "Identifier" && upd.argument.name === name) updOk = true
-    if (upd?.type === "AssignmentExpression" && upd.operator === "+=" && upd.left?.type === "Identifier" && upd.left.name === name && this.constNum(upd.right, "for loop step") === 1) updOk = true
-    if (!updOk) this.fail(upd ?? node, "for loop update must be i++", "the loop counter must step by 1")
-    const count = (node.test.operator === "<" ? end - start : end - start + 1)
-    if (count < 0 || count > MAX_REPEAT)
-      this.fail(node, `for loop runs ${count} times, limit is ${MAX_REPEAT}`, "loops are unrolled at compile time; keep fixed loops <= 64 iterations")
+    // Codegen consumes only the normalized loop produced during validation/work accounting.
+    const loop = this.normalizedLoops.get(node)
+    if (!loop) this.fail(node, "internal error: for loop was not normalized before code generation")
+    const count = loopIterations(loop)
     ctx.push()
     const idx = asm.newLocal(I32)
-    ctx.declare(name, idx, true) // stored as i32 local; compiler treats counters via special path
-    // loop counters are i32 locals; mark them via separate map trick: store type in local metadata not possible,
-    // so use a parallel map for i32 locals in Ctx
+    ctx.declare(loop.var, idx, true)
     ctx.i32Locals.add(idx)
     for (let k = 0; k < count; k++) {
-      asm.i32Const(start + k)
+      asm.i32Const(loop.start + k * loop.step)
       asm.localSet(idx)
       this.compileSubStatement(ctx, node.body)
     }

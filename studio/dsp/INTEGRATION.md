@@ -31,6 +31,13 @@ which structurally implements the stock `Device` interface from `studio/devices.
   `blockBudgetMs` is observation-only telemetry: bounded execution is enforced at compile
   time by the static per-sample work bound, memory budget, and recursion rejection (see
   README Limits), since synchronous WASM cannot be interrupted by a wall-clock deadline.
+  The static bound counts expanded `voice()`/`process()` body work (helpers expanded,
+  unrolled loops multiplied), instrument wrapper overhead × polyphony plus event scan,
+  voice spawn/initialization work (slot scan, state init, delay clearing per spawn, charged
+  at `MAX_EVENTS` spawns per `MAX_BLOCK`-frame chunk), and the effect-mode per-sample
+  `process()` body. Loop validation and codegen share one loop normalizer (`i++`, `++i`,
+  `i += 1`, `i = i + 1`, `i = 1 + i`; everything else rejected), so every accepted loop is
+  accounted for.
 - Extras on `DslDevice`: `description` (kind/polyphony/params/state/delays), `memoryBytes`.
 
 Compile errors throw `DslCompileError` with `.line`, `.col`, `.message`, `.hint` and `.info()`.
@@ -105,8 +112,13 @@ the asset record (provenance shown in manifest/export). No asset store edits wer
 
 ## 3. Perf / tests
 
-`bun test studio/dsp/dsp.test.ts` covers compile errors/line:col, limits, sandbox imports,
-determinism, param changes, polyphony/stealing/release, delay fractional read/write, effect
-sidechain, interpreter-equivalence (<1e-6 for fm_ep/wavefold_bass/reese/plucked_bell),
-generate assets, spectral distinctness of all 10 instrument patches, and performance
-(`8-voice FM EP, 1 s at 48 kHz` measured ~35–40 ms on the dev machine; assert < 50 ms).
+`bun test studio/dsp/dsp.test.ts` covers compile errors/line:col, limits, loop-spelling
+equivalence, spawn/init work accounting, sandbox imports, determinism, param changes,
+polyphony/stealing/release, delay fractional read/write, effect sidechain,
+interpreter-equivalence (<1e-6 for fm_ep/wavefold_bass/reese/plucked_bell), generate assets,
+spectral distinctness of all 10 instrument patches, and FM EP 8-voice render correctness
+(renders, non-silent, deterministic — no wall-clock assertions).
+
+Wall-clock performance is an explicitly invoked benchmark, not part of the correctness
+suite: `bun run bench` runs `studio/dsp/bench.ts` (`8-voice FM EP, 1 s at 48 kHz`, best of 3,
+fails if ≥100 ms / <10× real time; ~35 ms on the dev machine).
