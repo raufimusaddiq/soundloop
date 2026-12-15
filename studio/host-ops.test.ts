@@ -168,10 +168,7 @@ test("F7: master verifies true-peak and LUFS compliance before commit; failure i
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-// TODO(F8): devices.ts limiter currently reports negative gainReductionDb and the
-// bounce accumulator counts only positive reduction, so activeShare is 0. Remove
-// the todo once the devices.ts agent lands the positive-dB convention.
-test.todo("F8: driven limiter reports positive gainReductionDb max and activeShare > 0", async () => {
+test("F8: driven limiter reports positive gainReductionDb max and activeShare > 0", async () => {
   const score: Score = {
     version: 1, bpm: 120,
     patterns: [{ id: "p", length: 960, notes: [{ id: "n", at: 0, duration: 480, pitch: 60, velocity: 127 }] }],
