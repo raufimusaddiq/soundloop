@@ -6,6 +6,8 @@ import { inspect, truePeakAmplitude } from "./perception.ts"
 import { PPQ, validateScore } from "./score.ts"
 import type { Device, Note, Params, Score } from "./types.ts"
 import { encodeWav } from "./wav.ts"
+import { bandDifference, harmonicProfile } from "./spectral.ts"
+import { timbreFingerprint } from "./timbre.ts"
 
 const sr = 48000
 const db = (amplitude: number) => amplitude > 0 ? +(20 * Math.log10(amplitude)).toFixed(2) : null
@@ -87,8 +89,17 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
   if (report.errors.length) throw Error(report.errors.join("; "))
   const channels = await bounce(score, { ...options, sampleRate: sr, untilFrame: Math.round(seconds * sr) })
   const { levels, tone, stereo } = inspect(channels, { sampleRate: sr })
+  const harmonics = impulse ? null : harmonicProfile(channels, sr, bpm, notes)
+  const signal = integrity(channels, sr)
+  const warnings = [...report.warnings, ...signal.warnings]
+  if (harmonics && !harmonics.observations.length)
+    warnings.push("No isolated notes long enough for partial analysis. Probe one sustained note at a time.")
+  if (harmonics?.observations.some(o => (o.early.fundamentalShare ?? 0) > 0.95))
+    warnings.push("Over 95% of an early window is near the written fundamental. If you need more texture, compare excitation and body levels before EQ.")
+  if ((levels.truePeakDbtp.value ?? -Infinity) > 0) warnings.push("Above full scale before playback trim. Check excitation, body-mode buildup and output gain.")
   return { channels, metadata: { stimulus: impulse ? "impulse" : "notes", bpm, seconds, levels, tone, stereo,
-    integrity: integrity(channels, sr), warnings: report.warnings, measurements: "Before preview gain" } }
+    harmonics, peaks: timbreFingerprint(channels, sr).peaks,
+    integrity: signal, warnings, measurements: "Before preview gain", guide: "synthesis" } }
 }
 
 /** Measure the difference at the master, including downstream nonlinearities. */
@@ -127,6 +138,7 @@ export async function contribution(score: Score, options: BounceOptions, fromBar
   })
   const level = (energy: number) => db(Math.sqrt(energy / (2 * frames)))
   return { channels, metadata: { node, effect, ...range, fullRmsDbfs: level(power), withoutRmsDbfs: level(cutPower),
+    bands: bandDifference(full, cut, sr),
     differenceRmsDbfs: level(residual), differenceVsFullDb: power ? db(Math.sqrt(residual / power)) : null,
     identical: residual === 0, secondStartsMs: (frames + gap) / sr * 1000,
     method: "A: full master. B: effect bypassed or outgoing node audio removed (sidechain keys retained). Shared gain. Difference includes downstream processing; it does not prove audibility." } }

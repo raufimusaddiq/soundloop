@@ -3,6 +3,14 @@ import { parseProgram } from "psychoscript"
 // Pure building blocks are ordinary PsychoScript. Link only referenced
 // functions; the compiler counts their expanded work exactly like user code.
 const library = `
+function disperse(input,previousInput,previousOutput,coefficient) {
+  const k=clamp(coefficient,-0.999,0.999)
+  return previousInput+k*(input-previousOutput)
+}
+function stiffPartial(hz,partial,stiffness) {
+  const b=Math.max(0,stiffness)
+  return hz*partial*Math.sqrt((1+b*partial*partial)/(1+b))
+}
 function tune(hz,cents) { return hz*Math.pow(2,cents/1200) }
 function bowForce(relativeSpeed,pressure,grip) {
   const u=relativeSpeed*Math.max(0,grip)
@@ -35,12 +43,15 @@ export const modelHelpers = new Map<string, any>(
 
 export const modeling = {
   excitation: {
+    "whiteNoise()": "Deterministic centered white noise in [-1,1). Legacy noise() stays in [-1,0) for render compatibility.",
     "bowForce(relativeSpeed,pressure,grip)": "Nonlinear stick/slip friction. Subtract returning string velocity from bow speed.",
     "reedFlow(delta,opening,stiffness)": "Signed pressure flow through a closing reed. delta = breath minus bore pressure.",
     "lipFlow(delta,aperture)": "Signed pressure flow with externally driven lip opening 0..1.",
   },
   resonance: {
-    "resonate(d.mode,input,hz,decayS)": "One damped rotating mode, decay to -60 dB. Dedicated delay of size 3. Sum independent modes for body resonances.",
+    "resonate(d.mode,input,hz,decayS)": "One rotating mode, unit sine impulse envelope decaying to -60 dB. Not gain normalized: sustained resonant drive accumulates. Probe before summing. Dedicated delay size 3.",
+    "stiffPartial(hz,partial,stiffness)": "Stretch a positive harmonic index with a nonnegative string stiffness coefficient; preserves partial 1. Keep modes below Nyquist.",
+    "disperse(input,previousInput,previousOutput,coefficient)": "First-order allpass for frequency-dependent delay. Store both histories per path. Retune loop length after insertion.",
     "waveguide(d.line,input,hz,feedback,damping)": "Fractional round-trip delay with signed reflection (-0.99999..0.99999) and high-frequency loss (0..1). Returns the new traveling signal. Allocate at least ceil(sr/minHz)+2.",
   },
   expression: {

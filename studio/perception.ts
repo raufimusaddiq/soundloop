@@ -734,15 +734,52 @@ export function inspect(channels: Float32Array[], options: Options = {}): Report
   }
 }
 
-/** Small windows for a contact sheet. Keep the number of columns independent of duration. */
-export function spectrumColumns(channels: Float32Array[]) {
-  const ch = prep(channels)
-  const count = Math.max(1, Math.min(160, Math.ceil(len(ch) / 1024)))
-  return Array.from({ length: count }, (_, i) => {
-    const start = Math.round(i * Math.max(0, len(ch) - 1024) / Math.max(1, count - 1))
-    const bins = magnitudes(ch, start, 1024)
-    return Array.from({ length: 64 }, (_, j) => Math.log1p(Math.max(...bins.subarray(j * 8, j * 8 + 8))))
+/** Pool overlapping FFTs across the entire timeline, not just a few
+ * isolated slices. Display dB relative to the strongest visible bin. */
+export function logSpectrum(channels: Float32Array[], sr: number) {
+  const ch = prep(channels), n = len(ch)
+  if (!n || !Number.isFinite(sr) || sr <= 0) throw Error("Expected nonempty audio and positive sample rate")
+  const win = sr >= 32000 ? 8192 : 4096, hop = win / 4
+  const count = Math.min(256, Math.ceil(n / hop)), rows = 112
+  const highHz = Math.min(sr / 2, 20000), lowHz = Math.min(20, highHz / 10)
+  const edges = Array.from({ length: rows + 1 }, (_, i) =>
+    Math.max(1, Math.round(lowHz * (highHz / lowHz) ** (i / rows) * win / sr)))
+  const columns = Array.from({ length: count }, () => Array<number>(rows).fill(0))
+  const bins = new Float64Array(win / 2 + 1)
+  let max = 0
+  for (let center = 0; center < n + hop / 2; center += hop) {
+    powerSpectrum(ch, center - win / 2, win, bins)
+    const column = columns[Math.min(count - 1, Math.floor(center * count / n))]
+    for (let j = 0; j < rows; j++) {
+      const last = Math.min(bins.length, Math.max(edges[j] + 1, edges[j + 1]))
+      for (let k = edges[j]; k < last; k++) if (bins[k] > column[j]) column[j] = bins[k]
+      max = Math.max(max, column[j])
+    }
+  }
+  const floorDb = -80
+  for (const column of columns) for (let j = 0; j < rows; j++)
+    column[j] = column[j] > 0 ? Math.max(floorDb, Math.round(10 * Math.log10(column[j] / max))) : floorDb
+  // A compact numeric projection of the same cells for text-only clients.
+  const bands = [lowHz, ...BAND_EDGES_HZ.filter(hz => lowHz < hz && hz < highHz), highHz]
+  const slices = Math.min(count, 16)
+  const timeline = Array.from({ length: slices }, (_, index) => {
+    const start = Math.floor(index * count / slices), end = Math.floor((index + 1) * count / slices)
+    const peakDb = bands.slice(1).map(() => floorDb)
+    for (let row = 0; row < rows; row++) {
+      const hz = lowHz * (highHz / lowHz) ** ((row + 0.5) / rows)
+      const band = bands.findIndex(edge => edge > hz) - 1
+      for (let i = start; i < end; i++) peakDb[band] = Math.max(peakDb[band], columns[i][row])
+    }
+    return { fromMs: r3(start * n * 1000 / (sr * count)), toMs: r3(end * n * 1000 / (sr * count)), peakDb }
   })
+  return { columns, axis: { lowHz, highHz, floorDb, rows, columns: count, binHz: r3(sr / win),
+    bandEdgesHz: bands, timeline, silent: max === 0,
+    durationMs: r3(n * 1000 / sr), method: "Log frequency, peak Hann power per cell, dB relative to peak visible bin. Not loudness." } }
+}
+
+export function spectrumColumns(channels: Float32Array[], sr = 48000) {
+  const { columns, axis } = logSpectrum(channels, sr)
+  return columns.map(col => col.map(db => 1 - db / axis.floorDb))
 }
 
 // ---- Fingerprint / bar-grid structure ------------------------------------

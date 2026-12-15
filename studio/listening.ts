@@ -263,6 +263,9 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
   const devices = new Map(score.devices?.map(d => [d.id, d]))
   const chains = new Map(score.chains?.map(c => [c.owner, c.order]))
   const frozen: string[] = []
+  const boundaries: [number, number][] = []
+  const registers = new Map<number, number>()
+  let lastTick = start
   const parts = expandScore(score).flatMap(({ id, notes }, i) => {
     const track = score.tracks[i]
     if (track.mute || (solo && !track.solo) || (tracks && !tracks.includes(id))) return []
@@ -272,6 +275,11 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     const attacks: { at: number; pitch: number }[] = []
     let low = 127, high = 0, minVelocity = 127, maxVelocity = 0
     for (const n of events) {
+      const on = Math.max(start, n.at), off = Math.min(end, n.at + n.duration)
+      boundaries.push([on, 1], [off, -1])
+      lastTick = Math.max(lastTick, off)
+      const octave = Math.floor(n.pitch / 12)
+      registers.set(octave, (registers.get(octave) ?? 0) + off - on)
       low = Math.min(low, n.pitch); high = Math.max(high, n.pitch)
       minVelocity = Math.min(minVelocity, n.velocity); maxVelocity = Math.max(maxVelocity, n.velocity)
       if (n.at < start) continue
@@ -312,9 +320,25 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
       sharedSemitones: Math.max(0, Math.min(a.row.high, b.row.high) - Math.max(a.row.low, b.row.low) + 1) })
   }
   pairs.sort((a, b) => Number(b.commonSource) - Number(a.commonSource) || b.sharedAttackFraction - a.sharedAttackFraction)
+  // Off before on: adjacent notes at a boundary never count as a chord.
+  boundaries.sort(([a, x], [b, y]) => a - b || x - y)
+  let voices = 0, peakNotes = 0, peakAtTick: number | null = null, prior = start, occupied = 0, simultaneous = 0
+  for (const [tick, change] of boundaries) {
+    if (voices > 0) occupied += tick - prior
+    if (voices > 1) simultaneous += tick - prior
+    voices += change
+    if (voices > peakNotes) { peakNotes = voices; peakAtTick = tick }
+    prior = tick
+  }
+  const span = (Number.isFinite(end) ? end : lastTick) - start
+  const density = { peakNotes, peakAtTick, occupiedTicks: occupied, simultaneousTicks: simultaneous,
+    meanNotes: span > 0 ? round([...registers.values()].reduce((a, b) => a + b, 0) / span) : null,
+    registers: [...registers].sort(([a], [b]) => a - b).map(([octave, noteTicks]) =>
+      ({ lowMidi: octave * 12, highMidi: Math.min(127, octave * 12 + 11), noteTicks })) }
   return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen,
+    density,
     parts: selected.map(p => p.row), pairs: pairs.slice(0, 32), truncated: parts.length > 32 || pairs.length > 32,
-    method: "Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition." }
+    method: "Density counts written gates, excluding release and frozen audio, to untilBar or last note. Matched attacks compare top notes within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition." }
 }
 
 // Compare time-coincident energy, rather than comparing whole-song spectra.

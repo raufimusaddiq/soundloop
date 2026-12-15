@@ -9,6 +9,7 @@ PsychoScript scores, local projects, a CLI and a stdio MCP server.
 ```sh
 bun install
 bun run typecheck
+bun run soundloop guide
 bun run soundloop workflow
 bun run soundloop describe
 bun run soundloop new studio/drop.js
@@ -55,6 +56,37 @@ PsychoScript source directly. Local-only commands `new`, `import`, `unpack`
 and `monitor` accept paths or device controls outside the MCP interface.
 See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
 
+## Production guidance for any client
+
+`guide` ships in the CLI and MCP server. No model, network, external skill,
+audio hardware or image decoder is required. `workflow.productionLoop` suggests
+where to revisit a decision; `workflow.stages` lists the delivery checks.
+
+```sh
+soundloop guide synthesis
+soundloop guide '{"topic":"layering"}'
+soundloop guide metrics
+soundloop review '{"session":"ID","audio":"WAV","textOnly":true,"source":"return review.findings.map(f=>f.id)"}'
+```
+
+Guide topics: `brief`, `synthesis`, `performance`, `layering`, `spatial`,
+`mixing`, `evaluation`, `delivery` and `metrics`. Each gives a question,
+actions, evidence to inspect and the next tools. MCP `textOnly:true` omits
+media attachments on `probe`, `sheet`, `review`, `audition` and
+`contribution`. Measurements and artifact IDs are unchanged. CLI JSON is
+already text-only. Audio-capable clients can use `audition` for the original
+or simulated playback profile; levels and bands refer to the clip before any
+preview attenuation.
+
+`review.findings` separates observation, numerical or score evidence,
+interpretation and next tools. It prioritizes stuck output, then issues to
+investigate and context. For example, a large low-band share suggests
+checking the strongest taps in `mix`, not a mandatory EQ curve. `review.source`
+is an optional, read-only PsychoScript rubric with `score`, `music` and
+`review` globals. Its result is advisory, distinct from a blocking
+`preflight.source` or failed delivery limit. `deliver.creative` makes the
+limits of a technical receipt explicit.
+
 ## Instrument lab
 
 Run `soundloop lab` for the PsychoScript modeling functions, score helpers
@@ -78,6 +110,15 @@ at the session tempo. Pass `params` to vary controls. `chain` accepts up to
 including stock processors and scanned CLAP instruments and effects. Use
 `bounce` for project assets, keys, sends and automation.
 
+`probe.harmonics` and `timbre.tracks[].harmonics` sample isolated written
+gates across the passage. Compare early/late partial energy, pitch, velocity
+and recurrent peaks. Reference pitch is MIDI A4=440, not detected pitch.
+Overlapping gates and notes too short for six cycles are excluded. A shared
+peak can be a body resonance, common harmonic or leftover tail. An impulse
+test can distinguish some of these cases. `palette.intentionalPairs` accepts
+`[{"a":"left","b":"right"}]` to keep deliberate doublings in the distance
+report without flagging them as redundant.
+
 In a score script, `music.players(pattern, seed, options)` creates independent,
 editable performances. Assign the returned patterns and pan positions to
 tracks and wire `cents` to `tune()` in the voice. `music.modulate(base, routes)`
@@ -99,6 +140,13 @@ Bypassing a wet insert on a return can expose its dry input. Both passes
 use the same playback gain and require deterministic live plugins. A measured
 difference doesn't establish how noticeable the change is.
 
+`layers.density` counts simultaneous written notes and note-ticks per
+register. `mix.bandLeaders` ranks post-fader tracks by estimated band RMS.
+`contribution.bands` reports the signed full-minus-without level change and
+the power of the difference signal separately. A negative change is possible
+through cancellation or downstream processing. A null dB ratio means the
+numerator or denominator had no energy.
+
 ## From draft to checked master
 
 `workflow` lists production stages. `status` reports completed and missing
@@ -118,6 +166,10 @@ bun run soundloop deliver '{"session":"ID","audio":"WAV"}'
 
 `review` includes a waveform, spectrogram, stereo scope, section energy,
 level and tone measurements, translation simulations and score critique.
+The spectrogram uses log-frequency rows, a relative −80…0 dB color scale,
+and overlapping windows over the whole WAV. `sheet.spectrogram.timeline`
+summarizes the same cells as time ranges and peak dB per adjacent pair of
+`bandEdgesHz`. These peaks are distinct from average band energy shares.
 Pass `sectionBars` to measure the build and entrance at each supplied boundary.
 Inspect the result before deciding whether to revise. `review` and `sheet`
 send an inline PNG to MCP clients. The CLI prints an SVG reference, a PNG

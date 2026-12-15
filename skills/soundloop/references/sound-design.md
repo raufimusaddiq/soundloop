@@ -44,6 +44,16 @@ level-matched previews.
 
 ## Building from primitives
 
+- Use `guide synthesis` and `guide performance`. For a pitched source,
+  test isolated notes at different velocities and pitches. Compare early
+  and late energy near the first 12 written harmonics. A repeated peak
+  across pitches can indicate a body mode, a shared harmonic or a lingering
+  tail. Probe the resonator alone with an impulse before changing damping.
+  Watch gain buildup when feeding sustained tones into narrow resonances.
+- Use `whiteNoise()` for centered excitation. `noise()` is a negative-only
+  legacy stream. Use `stiffPartial` for inharmonic mode spacing or `disperse`
+  for phase delay when the physical design calls for them.
+
 - Consult `lab` for excitation, resonance, waveguide, reflection and
   expression functions. Use `probe {session,source,params,seconds,notes}`
   with notes across the intended register and dynamics. Probe an effect

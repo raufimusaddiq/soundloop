@@ -1636,17 +1636,20 @@ class Compiler {
         this.emitOsc(ctx, name, p, d)
         return
       }
+      case "whiteNoise":
       case "noise": {
-        arity(0, "noise()")
+        if (name === "whiteNoise" && this.helperMap.has(name)) break
+        arity(0, `${name}()`)
         if (ctx.kind === "helper")
-          this.fail(node, "noise() is only available in voice or process mode", "pass a noise sample as a helper argument instead")
+          this.fail(node, `${name}() is only available in voice or process mode`, "pass a noise sample as a helper argument instead")
         const seed = asm.newLocal(I32)
         this.emitStateAddr(ctx)
         asm.loadI32(this.regionOffsets.noiseOff)
         asm.localSet(seed)
         asm.localGet(seed); asm.i32Const(1664525); asm.op(0x6c); asm.i32Const(1013904223); asm.op(0x6a); asm.localSet(seed)
         this.emitStateAddr(ctx); asm.localGet(seed); asm.storeI32(this.regionOffsets.noiseOff)
-        asm.localGet(seed); asm.i32Const(1); asm.op(0x76); asm.i32ToF64(); asm.f64Const(2147483648); asm.div(); asm.f64Const(1); asm.sub()
+        asm.localGet(seed); asm.i32Const(1); asm.op(0x76); asm.i32ToF64()
+        asm.f64Const(name === "whiteNoise" ? 1073741824 : 2147483648); asm.div(); asm.f64Const(1); asm.sub()
         return
       }
       case "adsr": {

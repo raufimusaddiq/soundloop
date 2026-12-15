@@ -22,10 +22,11 @@ import { compileDsl } from "./dsp/compiler.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { SAB_BYTES } from "./plugins/protocol.ts"
-import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type Measure, type TapMetrics } from "./perception.ts"
+import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
 import { expandScore, tickToFrame, type ExpandedNote } from "./score.ts"
 import type { Score, Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
+import { BandMeter } from "./spectral.ts"
 
 export const BLOCK_FRAMES = 256
 const DEFAULT_SAMPLE_RATE = 48000
@@ -798,13 +799,13 @@ function estimateSampleBytes(samples: Map<string, [Float32Array, Float32Array]> 
   return bytes
 }
 
-/** Per-tap TapMetricsAccumulator residency: two channel rings plus block powers. */
+/** Per-tap residency: two channel rings, FFT input windows and block powers. */
 function estimateTapMetricsBytes(tapCount: number, sr: number, frames: number): number {
   if (tapCount <= 0) return 0
   const lufsBlock = Math.max(1, Math.floor(0.4 * sr))
   const lufsHop = Math.max(1, Math.floor(lufsBlock / 4))
   const powers = frames >= lufsBlock ? Math.floor((frames - lufsBlock) / lufsHop) + 1 : 0
-  return tapCount * (2 * (TRUE_PEAK_TAPS * 4 + lufsBlock * 8) + powers * 8)
+  return tapCount * (2 * (TRUE_PEAK_TAPS * 4 + lufsBlock * 8 + TONE_WIN * 4) + powers * 8)
 }
 
 function delayTimeMs(value: unknown, bpm: number): number {
@@ -1640,6 +1641,7 @@ export function createTapMetricsAccumulator(sampleRate = 48000): TapMetricsAccum
 
 export interface TapMetricsAnalysis extends TapAnalysis {
   taps: Record<string, TapMetrics>
+  spectra: Map<string, ReturnType<BandMeter["finish"]>>
 }
 
 /** Single-pass streaming mix analysis with the same window trim as bounceDetailed. */
@@ -1650,6 +1652,7 @@ export async function analyzeTapMetrics(
 ): Promise<TapMetricsAnalysis> {
   const sr = options.sampleRate ?? DEFAULT_SAMPLE_RATE
   const accumulators = new Map<string, TapMetricsAccumulator>()
+  const meters = new Map<string, BandMeter>()
   options.signal?.throwIfAborted()
   const prep = prepareRender(score, options, taps, false, true)
   const telemetry = await runRender(prep, (tap, channels) => {
@@ -1657,8 +1660,10 @@ export async function analyzeTapMetrics(
     if (!acc) {
       acc = new TapMetricsAccumulator(sr)
       accumulators.set(tap, acc)
+      meters.set(tap, new BandMeter(sr))
     }
     acc.push(channels)
+    meters.get(tap)!.push(channels)
   })
   const metrics: Record<string, TapMetrics> = {}
   for (const id of prep.tapIds) {
@@ -1669,7 +1674,8 @@ export async function analyzeTapMetrics(
     }
     metrics[id] = acc.finish(retainedLimiterCeilingDb(prep, id))
   }
-  return { plan: prep.plan, memory: prep.memory, telemetry, taps: metrics }
+  const spectra = new Map([...meters].map(([id, meter]) => [id, meter.finish()]))
+  return { plan: prep.plan, memory: prep.memory, telemetry, taps: metrics, spectra }
 }
 
 function pluginDeterminism(entry: unknown): "deterministic" | "nondeterministic" | "unknown" {

@@ -29,6 +29,11 @@ masking; return before/after measurements and the changed IDs.
 5. Masking: level-matched A/B of the same range with and without the fix
    (`compare` with explicit `alignMs`; raw levels preserved, matched tonal
    deltas separate).
+   Use `mix.bandLeaders` to select candidate tracks. Compare simultaneous
+   overlap with `masking` before concluding they compete. Check the sign
+   of `contribution.bands[].fullMinusWithoutDb`: a negative value can be
+   cancellation or gain reduction. The difference signal includes downstream
+   processing. Never sum independent tap levels to predict a final mix.
 6. Commit the edit as one change set against one base revision with `edit` or
    `script` (fields in `schema`): replaces, chains, sends, returns; reject
    external routing cycles; feedback below unity for stock delay. Buses use
