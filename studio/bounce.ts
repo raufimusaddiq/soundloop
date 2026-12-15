@@ -1208,8 +1208,6 @@ class BiquadStream {
 interface ChannelMetricsState {
   readonly samples: Float32Array // last 12 input samples for true-peak FIR
   count: number
-  first: number
-  last: number
   readonly shelf: BiquadStream
   readonly hp: BiquadStream
   readonly ring: Float64Array
@@ -1243,7 +1241,7 @@ export class TapMetricsAccumulator {
     if (!s) {
       s = {
         samples: new Float32Array(TRUE_PEAK_TAPS),
-        count: 0, first: 0, last: 0,
+        count: 0,
         shelf: new BiquadStream(1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585),
         hp: new BiquadStream(1, -2, 1, -1.99004745483398, 0.99007225036621),
         ring: new Float64Array(this.lufsBlock),
@@ -1260,10 +1258,8 @@ export class TapMetricsAccumulator {
     let y1 = 0, y2 = 0, y3 = 0
     for (let j = 0; j < taps; j++) {
       const idx = i + j - 6
-      let x: number
-      if (idx < 0) x = s.first
-      else if (idx >= n) x = s.last
-      else x = ring[((idx % taps) + taps) % taps]!
+      // Zero-pad outside [0, n) exactly like perception's delivery meter.
+      const x = idx < 0 || idx >= n ? 0 : ring[((idx % taps) + taps) % taps]!
       y1 += p1[j]! * x; y2 += p2[j]! * x; y3 += p3[j]! * x
     }
     const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)
@@ -1305,8 +1301,6 @@ export class TapMetricsAccumulator {
         this.sampleCount++
         // true peak streaming: keep the 12-sample window, evaluate centre k-5
         s.samples[k % TRUE_PEAK_TAPS] = x
-        if (k === 0) s.first = x
-        s.last = x
         if (k >= 5) this.truePeakAt(s, k - 5, k + 1, p1, p2, p3)
         // BS.1770 K-weighting + 400 ms/100 ms sliding block power
         const y = s.hp.run(s.shelf.run(x))
