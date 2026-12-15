@@ -34,6 +34,13 @@ masking; return before/after measurements and the changed IDs.
    of `contribution.bands[].fullMinusWithoutDb`: a negative value can be
    cancellation or gain reduction. The difference signal includes downstream
    processing. Never sum independent tap levels to predict a final mix.
+   Read both directions in `masking`. A high `aMaskedByB` means A is the
+   part to check. Compare the strongest window with the score and test the
+   proposed change with `contribution`. Look at decay and spacing for
+   forward masking; for simultaneous risk try balance or register.
+   For room depth, compare `probe.impulseResponse` on the effect with
+   `contribution.depth` for its return. A wet-only impulse excludes the dry
+   source. Neither correlation nor a tail time proves perceived distance.
 6. Commit the edit as one change set against one base revision with `edit` or
    `script` (fields in `schema`): replaces, chains, sends, returns; reject
    external routing cycles; feedback below unity for stock delay. Buses use

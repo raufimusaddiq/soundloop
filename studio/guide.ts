@@ -14,6 +14,7 @@ export const topics = {
     question: "Does the instrument keep its identity across its intended range?",
     actions: [
       "Separate excitation, resonance and radiation. With probe, compare isolated notes at different pitches and velocities. Leave gaps for release.",
+      "Test coupledBody with coupling zero and then enabled. Compare source and body decay. Vary drive separately to hear or measure material-dependent pitch shifts.",
       "Compare fundamental and upper partial energy early and late. A peak moving with pitch suggests a harmonic; a fixed peak suggests a body mode. Confirm with an impulse before changing damping.",
       "Vary one control at a time. Inspect DC and peak before preview gain. Use whiteNoise() for centered excitation; legacy noise() is negative-only.",
     ],
@@ -44,6 +45,7 @@ export const topics = {
     question: "Can the foreground, room and distant layers be distinguished?",
     actions: [
       "Set direct versus reflected level and arrival time separately. Test early paths with reflect and an impulse; use a wet return for the tail.",
+      "Compare first arrival, C80 early/late balance and center time in probe.impulseResponse. On a mix use contribution.depth and hearing.spatial instead of guessing source distance.",
       "Check the return in a sparse gap and under the full mix. Remove the return node for A/B; bypassing a wet insert may expose dry audio.",
       "Compare stereo and mono. High correlation can be intentional; investigate cancellation before increasing width.",
     ],
@@ -54,6 +56,7 @@ export const topics = {
     question: "What competes with the foreground in the same place and time?",
     actions: [
       "Inspect mix over the specific passage. Band leaders show strong taps, not additive shares of the master. Check overlapping tracks with masking.",
+      "Compare aMaskedByB against bMaskedByA. For simultaneous risk test register or balance; for forward-only risk test spacing and decay. Listen to the same window when possible.",
       "For a narrow peak compare nearby notes, then adjust excitation or resonance upstream. Check tuning, phase and timing before applying broad EQ.",
       "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first.",
     ],
@@ -85,6 +88,7 @@ export const topics = {
     actions: [
       "dBFS is relative to digital full scale. RMS measures signal energy; dBTP estimates intersample peaks. LUFS approximates perceived loudness with weighting and gating.",
       "A band share is a fraction of spectral power, not perceived loudness. Centroid is the power-weighted center of frequency. A spectral peak need not be the fundamental.",
+      "hearing.timbre uses compressed auditory-band excitation. Compare center and spread on the ERB scale; motion measures change of shape rather than gain.",
       "Correlation near +1 means similar channel waveforms, near -1 suggests mono cancellation. Compare mono level and the actual arrangement.",
       "In contribution, fullMinusWithoutDb is signed. Negative means less energy with the part present. A large difference signal can also come from downstream dynamics or phase changes.",
       "Null means insufficient evidence or a zero-power dB ratio. Never treat missing measurements as success.",

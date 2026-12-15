@@ -53,6 +53,14 @@ level-matched previews.
 - Use `whiteNoise()` for centered excitation. `noise()` is a negative-only
   legacy stream. Use `stiffPartial` for inharmonic mode spacing or `disperse`
   for phase delay when the physical design calls for them.
+- To model interaction, compare `coupledBody` at zero and nonzero coupling.
+  Probe the source and body separately, then vary drive at fixed tuning.
+  Check that the intended energy transfer or pitch bend survives the mix.
+  `bridgeVelocity` joins two delayed wave paths; `contactForce` and
+  `frictionMemory` let the excitation respond to motion and load.
+- Compare `hearing.timbre` on the same passage across revisions. A larger
+  ERB spread indicates excitation across more auditory bands, while motion
+  describes how the normalized spectral shape changes. Neither is a target.
 
 - Consult `lab` for excitation, resonance, waveguide, reflection and
   expression functions. Use `probe {session,source,params,seconds,notes}`

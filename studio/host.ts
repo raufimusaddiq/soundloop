@@ -35,6 +35,7 @@ import { Progress, stages, productionLoop } from "./workflow.ts"
 import { guide } from "./guide.ts"
 import { findings } from "./findings.ts"
 import { harmonicProfile } from "./spectral.ts"
+import { hearing } from "./hearing.ts"
 import { critiqueScore } from "./critique.ts"
 import { paletteReport, timbreFingerprint, type TimbreFingerprint } from "./timbre.ts"
 import type { Device, FrozenTrack, Score } from "./types.ts"
@@ -380,7 +381,7 @@ const mixTool: McpTool = {
   },
 }
 const timbreTool: McpTool = {
-  description: "Post-fader peaks, spectral envelope, attack/decay and early/late partials for isolated score notes. Compare pitches and velocities. Use probe for overlapping parts.",
+  description: "Post-fader peaks, ERB timbre motion, stereo coherence, envelope and early/late partials for isolated score notes. Compare pitches and velocities. Use probe for overlapping parts.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: {
@@ -432,7 +433,7 @@ export const tools: Record<string, McpTool> = {
   guide: tool("Start here for production decisions. Topics: brief, synthesis, performance, layering, spatial, mixing, evaluation, delivery, metrics. Use textOnly:true on media tools to omit MCP attachments.", { "topic?": "string" }),
   lab: tool("Instrument lab: physical modeling, expression, spatial DSP, scoring helpers, plugin availability and audition tools."),
   probe: {
-    description: "Read-only device test at session tempo. PsychoScript source + params or ordered stock/DSL/CLAP chain. Compare isolated notes (ticks) or default A4; effects alone get an impulse. Returns audio, peaks, early/late partials and DC.",
+    description: "Read-only device test at session tempo. PsychoScript source + params or ordered stock/DSL/CLAP chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC.",
     inputSchema: { type: "object", additionalProperties: false, required: ["session"], properties: {
       session: idString, revision: idString, source: { type: "string" }, params: deviceSchema.properties.params, textOnly: { type: "boolean" },
       seconds: { type: "number", minimum: 0.05, maximum: 8 },
@@ -443,7 +444,7 @@ export const tools: Record<string, McpTool> = {
   layers: tool("Written register, shared DSP, pan, onset alignment and melodic motion. Optional [fromBar,untilBar) and up to 32 tracks.", {
     ...revision, "fromBar?": "integer", "untilBar?": "integer", "tracks?": "strings",
   }),
-  contribution: tool("Hear A/B and measure master difference with and without one node (track, bus or return ID) or insert effect (device ID). Choose at most 8 seconds. Deterministic plugins only.", {
+  contribution: tool("A/B master, auditory timbre and stereo coherence with and without a node (track, bus or return ID) or insert effect (device ID). Use a return for depth cues. At most 8 seconds. Deterministic plugins only.", {
     ...bars, "node?": "string", "effect?": "string", "textOnly?": "boolean",
   }),
   workflow: tool("Start here: ordered production stages, required checks and optional diagnostics"),
@@ -480,7 +481,7 @@ export const tools: Record<string, McpTool> = {
   impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. Profile: ${playback}.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer" }),
   transients: tool(`55 ms before vs 30 ms after track onsets. excludeEntry omits first bar, skipGaps omits hits after quiet gaps. Range <=32s. Profile: ${playback}.`, { ...audioBars, track: "string", "profile?": "string", "excludeEntry?": "boolean", "skipGaps?": "boolean", "summaryOnly?": "boolean" }),
   phase: tool("Render two aligned track taps. Check sub-120 Hz cancellation and tail levels 100 ms before/after a downbeat.", { ...revision, a: "string", b: "string", bar: "integer" }),
-  masking: tool("Render 2–16 aligned track taps directly from the score (no audio ID). Estimate competition in [fromBar,untilBar), up to 16 s. Defaults to all tracks.", { ...bars, "tracks?": "strings" }),
+  masking: tool("Render 2–16 aligned track taps from the score (no WAV ID). Estimate directional simultaneous and forward masking in ERB bands. Inspect aMaskedByB and bMaskedByA. [fromBar,untilBar), up to 16 s.", { ...bars, "tracks?": "strings" }),
   translation: tool("Measure unmatched RMS loss under mono and simulated speakers. Whole WAV by default, or [fromBar,untilBar).", { ...revision, audio: "string", "audioStartBar?": "integer", "fromBar?": "integer", "untilBar?": "integer" }),
   audition: tool(`Extract a listening clip from a timeline-aligned WAV, bars [fromBar,untilBar), up to 12 s. Returns levels, bands and WAV ID; MCP attaches audio unless textOnly. Profile: ${playback}.`, { ...audioBars, "profile?": "string", "textOnly?": "boolean" }),
   inspect: tool("Analyze WAV artifact or asset by SHA-256", input),
@@ -1131,16 +1132,18 @@ export class Soundloop {
     if (ids.length === 0) return []
     const notes = new Map(analyzeNotes ? expandScore(score).map(t => [t.id, t.notes] as const) : [])
     const profiles = new Map<string, ReturnType<typeof harmonicProfile>>()
+    const cues = new Map<string, ReturnType<typeof hearing>>()
     const samples = samplerInputs(p, revision, 48000)
     // One tap at a time: each track's audio is fingerprinted, then released.
     const fingerprints = new Map<string, TimbreFingerprint>()
     await analyzeEachTap(score, { samples, cache: this.stems, plugins: this.pluginRuntime(p) }, ids,
       (id, channels, plan) => {
         fingerprints.set(id, timbreFingerprint(channels, plan.sampleRate))
+        if (analyzeNotes) cues.set(id, hearing(channels, plan.sampleRate))
         if (analyzeNotes && !byId.get(id)?.frozen)
           profiles.set(id, harmonicProfile(channels, plan.sampleRate, score.bpm, notes.get(id)!, 4))
       })
-    return ids.map((id) => ({ id, fingerprint: fingerprints.get(id)!, harmonics: profiles.get(id) ?? null }))
+    return ids.map((id) => ({ id, fingerprint: fingerprints.get(id)!, harmonics: profiles.get(id) ?? null, hearing: cues.get(id) }))
   }
 
   private async master(p: Project, a: Args): Promise<unknown> {
@@ -1686,6 +1689,7 @@ export class Soundloop {
         const ranked = findings(report, signal, translation, grid.sections, checks)
         const review = {
           revision, audio: audioId, findings: ranked, sheet, levels: report.levels, tone: report.tone, stereo: report.stereo,
+          hearing: hearing(channels, sampleRate),
           tempo: report.tempo, key: report.chroma.key, onsetCount: report.timing.onsetCount,
           boundaries: sectionBars ? "provided" : "estimated", sections: grid.sections,
           impacts, translation, checks, integrity: signal, warnings,
@@ -1764,11 +1768,12 @@ export class Soundloop {
       const { signal, offset } = listening.listenWindow(channels, sampleRate, fromFrame, untilFrame, profile)
       const clip = signal.map(c => c.slice(offset))
       const { levels, tone, stereo } = perception.inspect(clip, { sampleRate })
+      const cues = hearing(clip, sampleRate)
       const { wav, gainDb } = preview(clip, sampleRate)
       const clipArtifact = publish(p, wav, "wav")
       progress.record("audition", true, audioId)
       return new AudioPreview({ ...meta, ...clipArtifact, profile, fromFrame, untilFrame,
-        gainDb, beforePreviewGain: { levels, bands: tone.bands, stereo },
+        gainDb, beforePreviewGain: { levels, bands: tone.bands, stereo, hearing: cues },
         durationMs: (untilFrame - fromFrame) * 1000 / sampleRate }, wav)
     }
     if (name === "mix") {

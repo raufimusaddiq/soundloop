@@ -55,6 +55,44 @@ helper functions.
 the same bounded Wasm patch as your own helpers. They don't load samples
 or choose a tuning, ensemble size, envelope or arrangement for you.
 
+### Coupled modes and material contact
+
+`coupledBody(d.pair,drive,sourceHz,sourceDecayS,bodyHz,bodyDecayS,couplingHz,material)`
+advances two damped modes. It returns the body displacement; immediately
+afterwards `readDelay(d.pair,3)` gives the source displacement. Allocate
+five slots per pair. Call once per sample, driving with zero during free decay.
+
+```js
+const delays = { pair: 5 }
+function process(l,r,p,s,d,ctx) {
+  const body = coupledBody(d.pair,l,440,0.4,443,0.8,6,0.04)
+  const source = readDelay(d.pair,3)
+  return [source,body]
+}
+```
+
+`probe` this effect with its default impulse. The left channel is the source
+and the right is the body for inspection. With coupling zero the right
+channel is silent. Each sample rotates and attenuates both modes, drives the
+source, then exchanges energy through a lossless rotation of both quadratures.
+For equal frequencies, equal decay and zero material shift, the first full
+transfer takes about `1/(4*abs(couplingHz))` seconds. Decay times are T60.
+`material` in −1..1 softens or hardens each mode by multiplying its frequency
+by `1 + material*E/(1+E)` for normalized squared state magnitude `E`.
+Drive level matters. This is a reduced modal model, not measured material data.
+
+- `contactForce(compression,speed,stiffness,loss)` uses a unilateral Hertz
+  power law with velocity-dependent damping. Positive speed closes the gap.
+  Integrate the force with opposite signs on the two interacting masses.
+- `frictionMemory(previous,slipSpeed,travel,sr)` evolves a signed friction
+  state with finite reversal travel. Store the output in `s` and scale by
+  load. Use consistent slip distance and speed units.
+- `bridgeVelocity(inA,inB,impedanceA,impedanceB)` joins two velocity-wave
+  paths. Use positive impedances; subtract each incoming wave from the shared
+  junction velocity to obtain its outgoing wave. Delay both feedback paths.
+
+### Excitation, propagation and space
+
 - `bowForce(relativeSpeed, pressure, grip)` gives signed friction that rises
   then falls with slip speed. `reedFlow(delta, opening, stiffness)` and
   `lipFlow(delta, aperture)` use a signed square-root pressure relation.

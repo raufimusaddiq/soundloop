@@ -8,6 +8,7 @@ import type { Device, Note, Params, Score } from "./types.ts"
 import { encodeWav } from "./wav.ts"
 import { bandDifference, harmonicProfile } from "./spectral.ts"
 import { timbreFingerprint } from "./timbre.ts"
+import { hearing, impulseResponse } from "./hearing.ts"
 
 const sr = 48000
 const db = (amplitude: number) => amplitude > 0 ? +(20 * Math.log10(amplitude)).toFixed(2) : null
@@ -98,6 +99,7 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
     warnings.push("Over 95% of an early window is near the written fundamental. If you need more texture, compare excitation and body levels before EQ.")
   if ((levels.truePeakDbtp.value ?? -Infinity) > 0) warnings.push("Above full scale before playback trim. Check excitation, body-mode buildup and output gain.")
   return { channels, metadata: { stimulus: impulse ? "impulse" : "notes", bpm, seconds, levels, tone, stereo,
+    hearing: hearing(channels, sr), impulseResponse: impulse ? impulseResponse(channels, sr) : null,
     harmonics, peaks: timbreFingerprint(channels, sr).peaks,
     integrity: signal, warnings, measurements: "Before preview gain", guide: "synthesis" } }
 }
@@ -137,7 +139,11 @@ export async function contribution(score: Score, options: BounceOptions, fromBar
     return ab
   })
   const level = (energy: number) => db(Math.sqrt(energy / (2 * frames)))
+  const isReturn = node && score.returns?.some(r => r.id === node)
   return { channels, metadata: { node, effect, ...range, fullRmsDbfs: level(power), withoutRmsDbfs: level(cutPower),
+    hearing: { full: hearing(full, sr), without: hearing(cut, sr) },
+    ...(isReturn ? { depth: { returnChangeVsRestDb: cutPower ? db(Math.sqrt(residual / cutPower)) : null,
+      method: "Master difference relative to mix without this return. Compare with spatial coherence and timbre. Downstream processing is included; not an isolated direct/reverberant ratio." } } : {}),
     bands: bandDifference(full, cut, sr),
     differenceRmsDbfs: level(residual), differenceVsFullDb: power ? db(Math.sqrt(residual / power)) : null,
     identical: residual === 0, secondStartsMs: (frames + gap) / sr * 1000,
