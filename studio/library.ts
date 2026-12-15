@@ -7,9 +7,11 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import type { Project } from "./project.ts"
+import type { Score } from "./types.ts"
 import { Samples, type SampleFeatures, type SampleMeta } from "./samples.ts"
 import { decodeWav } from "./wav.ts"
-import { decodePack, loadInstrument, parseSfz, type Instrument } from "./sfz.ts"
+import { decodeAudio, decodePack, loadInstrument, parseSfz, resample, type Instrument } from "./sfz.ts"
+import { audioKey, type AudioPcm } from "./audioclip.ts"
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
 
@@ -92,12 +94,29 @@ export function convolverInputs(project: Project, revision: string, rate: number
   return out
 }
 
+/** Decoded stereo PCM of every asset an AudioClip references, converted to the session rate (WAV 8/16/24/32/float or FLAC),
+ *  keyed `audio:<hash>`; `sourceRate` carries the asset's native rate for sourceStart/EndFrame trims. */
+function audioClipInputs(project: Project, score: Score, rate: number, out: Map<string, [Float32Array, Float32Array]>): void {
+  for (const track of score.tracks)
+    for (const clip of track.audioClips ?? []) {
+      if (out.has(audioKey(clip.asset))) continue
+      const asset = (score.assets ?? []).find((a) => a.hash === clip.asset || a.id === clip.asset)
+      if (asset === undefined) throw Error(`Missing audio asset ${clip.asset} for clip ${clip.id} on track ${track.id}`)
+      const wav = decodeAudio(assetBytes(project, asset.hash))
+      const left = resample(wav.channels[0]!, wav.sampleRate, rate)
+      const pcm: AudioPcm = [left, wav.channels[1] === undefined ? left : resample(wav.channels[1], wav.sampleRate, rate)]
+      pcm.sourceRate = wav.sampleRate
+      out.set(audioKey(clip.asset), pcm)
+    }
+}
+
 export function samplerInputs(project: Project, revision: string, rate: number): Map<string, [Float32Array, Float32Array]> {
   if (!Number.isInteger(rate) || rate < 1 || rate > 384_000)
     throw Error(`rate must be an integer 1..384000, got ${String(rate)}`)
   const score = project.read(revision)
   const assets = score.assets ?? []
   const out = new Map<string, [Float32Array, Float32Array]>()
+  audioClipInputs(project, score, rate, out)
   for (const dev of score.devices ?? []) {
     if (dev.type !== "stock.sampler") continue
     const asset = assets.find((a) => a.id === (dev.asset ?? dev.id))

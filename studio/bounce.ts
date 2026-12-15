@@ -27,6 +27,7 @@ import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Mea
 import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote } from "./score.ts"
 import { keyNodeId, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
+import { audioKey, audioTrackEnd, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
 import { BandMeter } from "./spectral.ts"
 import { multisamplerInstrument, planTriggers, type Instrument } from "./sfz.ts"
 
@@ -103,6 +104,7 @@ export function noteFrames(
 export interface PlanTrack {
   id: string
   name: string
+  audioClips: number // unmuted audio clips on this track
   instrument: string | null // chain instrument type or the default; null without notes
   noteCount: number
   silent: boolean
@@ -176,12 +178,14 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
     } else {
       for (const n of et.notes) endTick = Math.max(endTick, n.at + n.duration)
     }
+    const audioEnd = audioTrackEnd(score, track, sampleRate, (asset) => audioInfo(options.samples, asset, sampleRate, track.id))
+    if (audioEnd > 0) endTick = Math.max(endTick, scoreFrameToTick(audioEnd, score, sampleRate))
     endTicks.set(track.id, endTick)
-    scoreEnd = Math.max(scoreEnd, scoreTickToFrame(endTick, score, sampleRate))
+    scoreEnd = Math.max(scoreEnd, scoreTickToFrame(endTick, score, sampleRate), audioEnd)
     const chainInst = chainInstrument(track, score, pluginOpts)
     const instrument = chainInst ?? (et.notes.length ? defaultInstrument(et.id) : null)
     if (chainInst === null && instrument !== null) implicitTail.set(et.id, instrument === "stock.drum" ? 240 : 300)
-    tracks.push({ id: et.id, name: track.name, instrument, noteCount: et.notes.length, silent: node.silent, live: node.live })
+    tracks.push({ id: et.id, name: track.name, audioClips: track.audioClips?.filter((c) => !c.muted).length ?? 0, instrument, noteCount: et.notes.length, silent: node.silent, live: node.live })
   }
 
   // Propagate note ends and tail lengths independently in graph order.
@@ -253,6 +257,13 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
       active: e.active,
     })),
   }
+}
+
+/** Session-rate length and native rate of a clip's decoded asset; missing PCM is an error, not silence. */
+function audioInfo(samples: BounceOptions["samples"], asset: string, sr: number, track: string): { frames: number; rate: number } {
+  const pcm = samples?.get(audioKey(asset)) as AudioPcm | undefined
+  if (pcm === undefined) throw new Error(`Missing audio asset ${asset} on track ${track}`)
+  return { frames: pcm[0].length, rate: pcm.sourceRate ?? sr }
 }
 
 function chainInstrument(track: Track, score: Score, plugins?: PluginRuntimeOptions): string | null {
@@ -382,6 +393,7 @@ interface NodeState {
   sourceDelay: number
   pathFrames: number
   sample: [Float32Array, Float32Array] | undefined
+  audio: { start: number; left: Float32Array; right: Float32Array } | undefined // rendered AudioClip layer, delay-aligned
   bufL: Float32Array
   bufR: Float32Array // working buffer; post-insert signal after the pipeline
   postL: Float32Array
@@ -525,6 +537,14 @@ function resolveSample(
     if (s !== undefined) return s
   }
   return undefined
+}
+
+// shortcut: a soloed-out/muted track drops its audio layer (no detector-only copy for sidechain keys), unlike MIDI sources.
+function audioLayer(node: GraphNode, score: Score, sr: number, samples: BounceOptions["samples"], delay: number): NodeState["audio"] {
+  const track = node.kind === "track" && !node.silent ? score.tracks.find((t) => t.id === node.id) : undefined
+  if (track?.audioClips?.length === undefined) return undefined
+  const r = renderAudioTrack(score, track, sr, (asset) => samples?.get(audioKey(asset)) as AudioPcm | undefined)
+  return r && { start: r.start + delay, left: r.left, right: r.right }
 }
 
 function disposeDevice(dev: Device | undefined): void {
@@ -701,6 +721,7 @@ function buildStates(
       sourceDelay,
       pathFrames,
       sample: resolveSample(node.id, gdIds, samples),
+      audio: audioLayer(node, score, sr, samples, sourceDelay),
       bufL: new Float32Array(BLOCK_FRAMES),
       bufR: new Float32Array(BLOCK_FRAMES),
       postL: new Float32Array(BLOCK_FRAMES),
@@ -1347,6 +1368,13 @@ async function runRender(
                 L[i] += x
                 R[i] += y
               }
+            }
+          }
+          if (st.audio !== undefined) {
+            const a = st.audio, hi = Math.min(blockStart + n, a.start + a.left.length)
+            for (let f = Math.max(blockStart, a.start); f < hi; f++) {
+              L[f - blockStart] += a.left[f - a.start]!
+              R[f - blockStart] += a.right[f - a.start]!
             }
           }
           if (st.detSrc) {

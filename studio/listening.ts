@@ -2,7 +2,8 @@
 // measurements. Coincident notes and spectral overlap do not prove audibility.
 import { magnitudes } from "./perception.ts"
 import { EarBank, Masker, MaskingEvidence } from "./hearing.ts"
-import { barAtTick, barStartTick, bpmAtTick, expandScore, isQuietSection, PPQ, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
+import { barAtTick, barStartTick, bpmAtTick, expandScore, isQuietSection, PPQ, scoreFrameToTick, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
+import { clipSpan } from "./audioclip.ts"
 import type { Score } from "./types.ts"
 
 const BAR = 4 * PPQ
@@ -267,7 +268,9 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
 
 /** Describe written parts rather than inferring performers from track names.
  * One representative pitch per attack keeps chords from inflating synchrony. */
-export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: string[]) {
+export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: string[],
+    /** Native length/rate of an audio asset; without it a clip with no sourceEndFrame has unknown extent. */
+    assetInfo?: (asset: string) => { frames: number; sampleRate: number } | undefined) {
   if (untilBar !== undefined) barRange(score, 48000, fromBar, untilBar)
   if (!Number.isSafeInteger(fromBar) || fromBar < 1) throw Error("fromBar must be a positive integer")
   if (tracks && (!tracks.length || tracks.length > 128 || new Set(tracks).size !== tracks.length ||
@@ -288,7 +291,22 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     if (track.mute || (solo && !track.solo) || (tracks && !tracks.includes(id))) return []
     if (track.frozen) { frozen.push(id); return [] }
     const events = notes.filter(n => n.at < end && n.at + n.duration > start)
-    if (!events.length) return []
+    // Unmuted audio clips overlapping the window, as tick spans; extent unknown (no asset info) counts from its start.
+    const audio = (track.audioClips ?? []).filter(c => !c.muted).flatMap(c => {
+      const info = assetInfo?.(c.asset)
+      try {
+        const span = clipSpan(score, c, 48000, info && { frames: Math.round(info.frames * 48000 / info.sampleRate), rate: info.sampleRate })
+        return [{ clip: c, on: scoreFrameToTick(span.startFrame, score, 48000), off: scoreFrameToTick(span.startFrame + span.outFrames, score, 48000), known: true }]
+      } catch {
+        const on = "tick" in c.anchor ? c.anchor.tick : scoreFrameToTick(c.anchor.frame, score, 48000)
+        return [{ clip: c, on, off: on + 1, known: false }]
+      }
+    }).filter(a => a.on < end && a.off > start)
+    if (!events.length && !audio.length) return []
+    for (const a of audio) {
+      boundaries.push([Math.max(start, a.on), 1], [Math.min(end, a.off), -1])
+      lastTick = Math.max(lastTick, Math.min(end, a.off))
+    }
     const attacks: { at: number; pitch: number }[] = []
     let low = 127, high = 0, minVelocity = 127, maxVelocity = 0
     for (const n of events) {
@@ -313,9 +331,11 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
       : sampled ? (first.pack !== undefined ? `pack:${first.pack}` : first.preset !== undefined ? `preset:${first.preset}`
         : first.asset !== undefined ? `asset:${first.asset}` : first.sfz !== undefined ? `sfz:${first.sfz}` : undefined)
       : undefined
-    const row = { id, notes: events.length, attacks: attacks.length, low, high, minVelocity, maxVelocity,
-      pan: track.pan ?? 0, firstDevice: first?.plugin ?? first?.type ?? null, ...(instrument ? { instrument } : {}) }
-    return [{ attacks, source, row }]
+    const noteSource = source ?? (audio.length && !events.length ? `asset:${audio[0]!.clip.asset}` : undefined)
+    const row = { id, notes: events.length, attacks: attacks.length, low: events.length ? low : 0, high: events.length ? high : 0, minVelocity, maxVelocity,
+      pan: track.pan ?? 0, firstDevice: first?.plugin ?? first?.type ?? null, ...(instrument ? { instrument } : {}),
+      ...(audio.length ? { audioClips: audio.length, audioAssets: [...new Set(audio.map(a => a.clip.asset))], ...(audio.some(a => !a.known) ? { audioExtentUnknown: true } : {}) } : {}) }
+    return [{ attacks, source: noteSource, row }]
   })
   const pairs = []
   const selected = parts.slice(0, 128)
@@ -342,7 +362,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
       sharedAttackFraction: round(2 * matched / Math.max(1, a.attacks.length + b.attacks.length)),
       sameDirection: parallel, oppositeDirection: contrary, stationary,
       intentionalDoubling: doublingRole ? true : undefined,
-      sharedSemitones: Math.max(0, Math.min(a.row.high, b.row.high) - Math.max(a.row.low, b.row.low) + 1) })
+      sharedSemitones: a.row.notes && b.row.notes ? Math.max(0, Math.min(a.row.high, b.row.high) - Math.max(a.row.low, b.row.low) + 1) : 0 })
   }
   pairs.sort((a, b) => Number(b.commonSource) - Number(a.commonSource) || b.sharedAttackFraction - a.sharedAttackFraction)
   // Off before on: adjacent notes at a boundary never count as a chord.
@@ -363,7 +383,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
   return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen, sectionRole: section?.role ?? null,
     density,
     parts: selected.map(p => p.row), pairs: pairs.slice(0, 128), truncated: parts.length > 128 || pairs.length > 128,
-    method: "Density counts written gates, excluding release and frozen audio, to untilBar or last note. Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares the first source (DSP source, or multisampler pack/preset/asset/SFZ), not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
+    method: "Density counts written gates, excluding release and frozen audio; each unmuted AudioClip counts as one gate over its placed span (no register or attacks; a shared asset is a commonSource), to untilBar or last note. Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares the first source (DSP source, or multisampler pack/preset/asset/SFZ), not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
 }
 
 // Compare time-coincident energy, rather than comparing whole-song spectra.

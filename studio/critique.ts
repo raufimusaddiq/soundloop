@@ -119,6 +119,7 @@ function analyseAudibility(score: Score): Audibility {
   const hasNotes = (trackId: string): boolean => {
     const t = tracks.get(trackId)
     if (!t) return false
+    if (t.audioClips?.some((c) => !c.muted)) return true
     return (t.clips ?? []).some((c) =>
       (c.repeats ?? 0) > 0 && (patterns.get(c.pattern)?.notes?.length ?? 0) > 0)
   }
