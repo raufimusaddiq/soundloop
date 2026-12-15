@@ -124,11 +124,10 @@ every genre used the same one-oscillator `stock.synth` and four-knob `stock.drum
 converge regardless of brief; decisions were driven by meters, not musical judgement.
 Improvements:
 
-- **Timbre range by construction**: 2a/2d above, plus a curated, editable *sound palette* per genre
-  (patch-graph presets: e.g. trap 808 with pitch-drop and distortion, house organ bass and
-  plucked stab, lo-fi detuned Rhodes-style FM keys with wow, ambient granular-style pad, DnB Reese
-  and Amen-style kit, synthwave PWM brass and gated snare). Presets are starting points the agent
-  must alter, not endpoints.
+- **Timbre range by construction**: 2a/2d above. *Revised after review with the producer:* no
+  per-genre palettes or template songs (agents copied them and the drums converged); agents
+  design every sound from the brief using stock building blocks, the DSP patch library as
+  technique references, and their own DSP code.
 - **Sameness detector**: `timbre` analysis returns a per-track timbre fingerprint (MFCC-like
   spectral envelope, attack time, brightness, harmonicity, modulation depth). `palette` op compares
   every track in the project and against the agent's previous projects and flags pairs that are
@@ -144,8 +143,8 @@ Improvements:
   sound-design options, describe them in musical language, keep both, and justify the choice with
   `palette`/`critique` evidence plus measured mix balance.
 - Acceptance: re-run the six briefs; producer listening review must no longer report "same
-  instrument"; `palette` distances between genres' lead/bass/drum fingerprints exceed a set
-  threshold; every project contains ≥ 1 from-scratch patch and passes the `critique` checklist.
+  instrument"; `palette` distances between projects' lead/bass/drum fingerprints exceed a set
+  threshold; every project contains ≥ 1 sound designed for it and passes the `critique` checklist.
 
 ## Phase 3 — Mixing and mastering
 
