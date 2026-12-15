@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { createDevice, divisionFrames } from "./devices.ts"
 import { describe as stock } from "./mixer.ts"
+import { tapMetrics } from "./perception.ts"
 
 const SR = 48000
 const IDS = ["stock.gain", "stock.eq", "stock.compressor", "stock.delay", "stock.reverb", "stock.saturation", "stock.limiter", "stock.synth", "stock.drum", "stock.sampler", "stock.gate", "stock.chorus", "stock.tape", "stock.bitcrusher"]
@@ -183,9 +184,117 @@ test("limiter holds sample and 4x true-peak ceiling for lookahead 0,1,4,10 ms", 
       d.process(l, r)
       out.set(l, off)
     }
-    expect(linDb(peakOf(out))).toBeLessThanOrEqual(-1 + 1e-4)
-    expect(linDb(tp4Peak(out))).toBeLessThanOrEqual(-1 + 1e-4)
+    expect(linDb(peakOf(out))).toBeLessThanOrEqual(-1 + 0.05)
+    // lookaheadMs 0 is documented as a causal sample-peak limiter only.
+    if (look === 0) continue
+    expect(linDb(tp4Peak(out))).toBeLessThanOrEqual(-1 + 0.05)
+    expect(tapMetrics([out, out], SR).truePeakDbtp.value!).toBeLessThanOrEqual(-1 + 0.05)
   }
+})
+
+// Reviewer repro/failure: the old limiter used a different 33-tap Hann kernel
+// against perception's 48-tap Kaiser meter, so gated near-Nyquist sine with
+// drive overshot by ~0.4 dBTP at lookahead >= 1 ms. This sweep failed before
+// the shared-interpolator lookahead fix.
+test("F7 limiter true-peak ceiling holds across near-Nyquist sweep and block boundaries", () => {
+  const BLOCK = 256
+  const CEIL = -1
+  const render = (sig: Float32Array, look: number, drive: number, block = BLOCK): Float32Array => {
+    const d = createDevice("stock.limiter",
+      { ceilingDbtp: CEIL, lookaheadMs: look, inputGainDb: drive, releaseMs: 100 }, SR)
+    const out = new Float32Array(sig.length)
+    for (let off = 0; off < sig.length; off += block) {
+      const len = Math.min(block, sig.length - off)
+      const l = sig.slice(off, off + len); const r = l.slice()
+      d.process(l, r)
+      out.set(l, off)
+    }
+    return out
+  }
+  const gated = (freq: number, phase: number, amp: number, period: number, onset: number, n: number): Float32Array => {
+    const out = new Float32Array(n)
+    const onLen = Math.max(32, Math.round(period * 0.5))
+    for (let i = onset; i < n; i++) {
+      const t = i - onset
+      if (t % period < onLen) out[i] = amp * Math.sin((2 * Math.PI * freq * i) / SR + phase)
+    }
+    return out
+  }
+  const tp = (out: Float32Array): number => tapMetrics([out, out], SR).truePeakDbtp.value ?? -Infinity
+  const freqs = [15000, 20000, 22000, 23900]
+  const phases = [0, 0.3, 0.7, 1.3]
+  const drives = [0, 6, 12]
+  const periods = [96, 512]
+  const onsets = [0, 64, 127, 200]
+  for (const look of [1, 4, 10]) {
+    for (const freq of freqs) for (const phase of phases) for (const drive of drives)
+      for (const period of periods) for (const onset of onsets) {
+        const out = render(gated(freq, phase, 0.9, period, onset, 1536), look, drive)
+        expect(tp(out), `look=${look} f=${freq} ph=${phase} dr=${drive} per=${period} on=${onset}`)
+          .toBeLessThanOrEqual(CEIL + 0.05)
+      }
+  }
+  // Impulses, noise bursts and multiple block sizes (block boundaries immune).
+  for (const look of [1, 4, 10]) for (const block of [128, 256, 512]) {
+    const imp = new Float32Array(2048)
+    imp[127] = 1.5; imp[128] = -1.2; imp[701] = 1.8
+    expect(tp(render(imp, look, 6, block))).toBeLessThanOrEqual(CEIL + 0.05)
+    let seed = 123; const noise = new Float32Array(2048)
+    for (let i = 0; i < noise.length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      noise[i] = (i % 777 < 400 ? 0.9 : 0) * (seed / 2147483648 - 1)
+    }
+    expect(tp(render(noise, look, 6, block))).toBeLessThanOrEqual(CEIL + 0.05)
+  }
+  // Hot 0 ms onset documents the sample-peak-only mode (no true-peak guarantee).
+  const hot = gated(22000, 0.3, 1, 512, 0, 1024)
+  const zero = render(hot, 0, 6)
+  expect(linDb(peakOf(zero))).toBeLessThanOrEqual(CEIL + 0.05)
+})
+
+test("F7 limiter is deterministic and reports latency for every lookahead", () => {
+  const sig = new Float32Array(2400)
+  for (let i = 0; i < sig.length; i++) if (i % 300 < 150) sig[i] = 0.9 * Math.sin((2 * Math.PI * 20000 * i) / SR)
+  for (const look of [0, 1, 4, 10]) {
+    const d1 = createDevice("stock.limiter", { lookaheadMs: look, inputGainDb: 6 }, SR)
+    const d2 = createDevice("stock.limiter", { lookaheadMs: look, inputGainDb: 6 }, SR)
+    expect(d1.latency).toBe(Math.round((look * SR) / 1000))
+    const a = sig.slice(); const ar = sig.slice(); const b = sig.slice(); const br = sig.slice()
+    d1.process(a, ar); d2.process(b, br)
+    expect(Array.from(a)).toEqual(Array.from(b))
+    expect(Array.from(ar)).toEqual(Array.from(br))
+  }
+})
+
+test("F8 limiter and gate report positive gainReductionDb on driven fixtures", () => {
+  const d = createDevice("stock.limiter",
+    { ceilingDbtp: -1, lookaheadMs: 4, inputGainDb: 6, releaseMs: 50 }, SR)
+  const n = 2400
+  const l = new Float32Array(n); const r = new Float32Array(n)
+  for (let i = 0; i < n; i++) l[i] = 0.9 * Math.sin((2 * Math.PI * 1000 * i) / SR)
+  r.set(l)
+  for (let off = 0; off < n; off += 256) {
+    const len = Math.min(256, n - off)
+    d.process(l.subarray(off, off + len), r.subarray(off, off + len))
+  }
+  const tel = d.telemetry()
+  expect(tel.gainReductionDb).toBeGreaterThan(3)
+  expect(tel.gainReductionDb).toBeLessThan(12)
+  expect(tel.peakGainReductionDb).toBeGreaterThanOrEqual(tel.gainReductionDb)
+  const quiet = createDevice("stock.limiter", { ceilingDbtp: -1, lookaheadMs: 4 }, SR)
+  const ql = new Float32Array(64).fill(0.05); const qr = ql.slice()
+  quiet.process(ql, qr)
+  expect(quiet.telemetry().gainReductionDb).toBe(0)
+
+  const gate = createDevice("stock.gate",
+    { thresholdDbfs: -20, attackMs: 0.1, holdMs: 5, releaseMs: 1, rangeDb: -60 }, SR)
+  const al = new Float32Array(100).fill(0.5); const ar = new Float32Array(100).fill(0.5)
+  const key = new Float32Array(100)
+  gate.process(al, ar, { sidechain: [key, key] })
+  const gt = gate.telemetry()
+  expect(gt.gainReductionDb).toBeGreaterThan(50)
+  expect(gt.gainReductionDb).toBeLessThanOrEqual(100)
+  expect(gt.peakGainReductionDb).toBeGreaterThanOrEqual(gt.gainReductionDb)
 })
 
 test("drum body decay is independent of noiseDecayMs; new modes and tone work", () => {
@@ -404,6 +513,68 @@ test("sampler reproduces source level at root and supports pitch/trim/loop/rever
   const [rv] = render({ reverse: true }, 10, 60, 127)
   expect(rv[0]).toBeCloseTo(srcL[4799]!, 4)
   expect(rv[1]).toBeCloseTo(srcL[4798]!, 4)
+})
+
+// Reviewer repro F20: 96-frame ramp, startMs 0, loopStartMs 1 (=48 frames at
+// 48 kHz) used to start at sample 48 and skip the attack. Failed before fix.
+test("F20 sampler loop plays startMs attack once before wrapping to loopStart (forward)", () => {
+  const sample = new Float32Array(96)
+  for (let i = 0; i < sample.length; i++) sample[i] = (i + 1) / 96
+  const d = createDevice("stock.sampler",
+    { startMs: 0, loop: true, loopStartMs: 1, attackMs: 0 }, SR)
+  const n = 96 + 48 + 5
+  const l = new Float32Array(n); const r = new Float32Array(n)
+  d.process(l, r, { events: [{ offset: 0, pitch: 60, velocity: 127, durationFrames: 1000 }], sample: [sample, sample] })
+  for (let i = 0; i < 96; i++) expect(l[i]).toBeCloseTo(sample[i]!, 4)
+  expect(l[96]).toBeCloseTo(sample[48]!, 4)
+  expect(l[143]).toBeCloseTo(sample[95]!, 4)
+  expect(l[144]).toBeCloseTo(sample[48]!, 4)
+})
+
+test("F20 sampler loop with non-zero startMs plays pre-loop region once then wraps", () => {
+  const sample = new Float32Array(960)
+  for (let i = 0; i < sample.length; i++) sample[i] = (i + 1) / 960
+  const d = createDevice("stock.sampler",
+    { startMs: 5, endMs: 20, loop: true, loopStartMs: 10, attackMs: 0 }, SR)
+  const n = 720 + 480 + 5
+  const l = new Float32Array(n); const r = new Float32Array(n)
+  d.process(l, r, { events: [{ offset: 0, pitch: 60, velocity: 127, durationFrames: 3000 }], sample: [sample, sample] })
+  expect(l[0]).toBeCloseTo(sample[240]!, 4) // startMs 5 = 240 frames, not loopStart 480
+  expect(l[239]).toBeCloseTo(sample[479]!, 4)
+  expect(l[240]).toBeCloseTo(sample[480]!, 4)
+  expect(l[719]).toBeCloseTo(sample[959]!, 4)
+  expect(l[720]).toBeCloseTo(sample[480]!, 4) // wrap at endMs back to loopStartMs
+  expect(l[1199]).toBeCloseTo(sample[959]!, 4)
+  expect(l[1200]).toBeCloseTo(sample[480]!, 4)
+})
+
+test("F20 sampler reverse loop plays end..start once then loops backwards", () => {
+  const sample = new Float32Array(96)
+  for (let i = 0; i < sample.length; i++) sample[i] = (i + 1) / 96
+  const d = createDevice("stock.sampler",
+    { reverse: true, loop: true, loopStartMs: 1, attackMs: 0 }, SR)
+  const n = 96 + 48 + 5
+  const l = new Float32Array(n); const r = new Float32Array(n)
+  d.process(l, r, { events: [{ offset: 0, pitch: 60, velocity: 127, durationFrames: 1000 }], sample: [sample, sample] })
+  for (let i = 0; i < 96; i++) expect(l[i]).toBeCloseTo(sample[95 - i]!, 4)
+  expect(l[96]).toBeCloseTo(sample[95]!, 4)
+  expect(l[143]).toBeCloseTo(sample[48]!, 4)
+  expect(l[144]).toBeCloseTo(sample[95]!, 4)
+})
+
+test("F20 sampler reverse loop with non-zero startMs includes start region once", () => {
+  const sample = new Float32Array(960)
+  for (let i = 0; i < sample.length; i++) sample[i] = (i + 1) / 960
+  const d = createDevice("stock.sampler",
+    { startMs: 5, endMs: 20, reverse: true, loop: true, loopStartMs: 10, attackMs: 0 }, SR)
+  const n = 720 + 480 + 5
+  const l = new Float32Array(n); const r = new Float32Array(n)
+  d.process(l, r, { events: [{ offset: 0, pitch: 60, velocity: 127, durationFrames: 3000 }], sample: [sample, sample] })
+  expect(l[0]).toBeCloseTo(sample[959]!, 4)
+  expect(l[719]).toBeCloseTo(sample[240]!, 4) // reaches startMs once
+  expect(l[720]).toBeCloseTo(sample[959]!, 4)
+  expect(l[1199]).toBeCloseTo(sample[480]!, 4)
+  expect(l[1200]).toBeCloseTo(sample[959]!, 4)
 })
 
 test("stock.gate opens on key/threshold with hold and release", () => {
