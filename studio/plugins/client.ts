@@ -262,10 +262,11 @@ export class PluginWorker {
     frames: number,
     events: Record<string, unknown>[],
     params: { id: number; value: number }[],
+    paramEvents: { id: number; value: number; offset: number }[] = [],
   ): void {
     if (!Number.isInteger(frames) || frames < 1 || frames > MAX_BLOCK_FRAMES)
       this.fail("BAD_REQUEST", `frames must be 1..${MAX_BLOCK_FRAMES}`)
-    this.call("process", { frames, events, params }, { left, right, frames })
+    this.call("process", { frames, events, params, paramEvents }, { left, right, frames })
   }
 
   saveState(): string {
@@ -480,7 +481,26 @@ export function createPluginDevice(
         }
         const paramEvents: { id: number; value: number }[] = []
         for (const [id, value] of pending) paramEvents.push({ id, value })
-        worker.process(left, right, frames, events, paramEvents)
+        const timedParamEvents: { id: number; value: number; offset: number }[] = []
+        const ctxParamEvents = context?.paramEvents
+        if (ctxParamEvents && ctxParamEvents.length > 0) {
+          for (const ev of ctxParamEvents) {
+            const spec = byId.get(ev.parameter)
+            if (!spec)
+              throw new PluginError("NOT_FOUND", `[device ${deviceId}] unknown param ${ev.parameter}`, errInfo)
+            if (typeof ev.value !== "number" || !Number.isFinite(ev.value))
+              throw new PluginError("BAD_REQUEST", `[device ${deviceId}] ${ev.parameter} must be a finite number`, errInfo)
+            if (typeof ev.offset !== "number" || !Number.isFinite(ev.offset))
+              throw new PluginError("BAD_REQUEST", `[device ${deviceId}] ${ev.parameter} offset must be finite`, errInfo)
+            const value = Math.min(spec.max, Math.max(spec.min, ev.value))
+            const offset = Math.min(frames - 1, Math.max(0, Math.round(ev.offset)))
+            p[ev.parameter] = value
+            spec.current = value
+            timedParamEvents.push({ id: Number(ev.parameter), value, offset })
+          }
+          timedParamEvents.sort((a, b) => a.offset - b.offset)
+        }
+        worker.process(left, right, frames, events, paramEvents, timedParamEvents)
         pending.clear()
         stats.frames += frames
         stats.blocks += 1

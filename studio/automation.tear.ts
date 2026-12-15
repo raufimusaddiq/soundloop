@@ -1,0 +1,357 @@
+import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { bounceDetailed } from "./bounce.ts"
+import { createScoreDevice, type Device } from "./devices.ts"
+import { buildPlugins } from "./plugins/build.ts"
+import { hashBinaryFile, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+import type { Score } from "./types.ts"
+
+type Act =
+  | { op: "chord-cutoff-lane" }
+  | { op: "chord-eq-lane" }
+  | { op: "clap-timed-params" }
+  | { op: "sidechain-detector" }
+
+interface Reply {
+  op: Act["op"]
+  ok: boolean
+  error?: string
+  peak?: number
+  diff?: number
+  nonFinite?: number
+  offsetProof?: {
+    preDelay: number
+    before: number
+    atChange: number
+    after: number
+    expected: number
+    blocks: number
+  }
+  synthProof?: { preDiff: number; postDiff: number; peak: number }
+  bounceProof?: { blocks: number; expectedBlocks: number; diff: number; peak: number }
+  sidechainProof?: { duckDiff: number; thresholdDiff: number; keyPeak: number; finite: boolean }
+}
+
+const SHIMMER_PAD = readFileSync(join(import.meta.dir, "dsp", "patches", "shimmer_pad.js"), "utf8")
+const CHORD_FRAMES = 12000
+
+function chordScore(notes: number[], withEq: boolean, lane: boolean): Score {
+  const devices: NonNullable<Score["devices"]> = [
+    { id: "pad", type: "dsl", source: SHIMMER_PAD, params: { attack: 0.05, release: 0.2 } },
+  ]
+  const order = ["pad"]
+  if (withEq) {
+    devices.push({ id: "eq", type: "stock.eq", params: { lpHz: 20000 } })
+    order.push("eq")
+  }
+  const automation: NonNullable<Score["automation"]> = []
+  if (lane) {
+    automation.push(withEq
+      ? {
+          id: "lane", device: "eq", parameter: "lpHz", unit: "Hz", curve: "linear",
+          points: [{ tick: 0, value: 200 }, { tick: 480, value: 20000 }],
+        }
+      : {
+          id: "lane", device: "pad", parameter: "cutoff", unit: "Hz", curve: "linear",
+          points: [{ tick: 0, value: 400 }, { tick: 480, value: 6000 }],
+        })
+  }
+  return {
+    version: 1,
+    bpm: 120,
+    patterns: [{
+      id: "p", length: 480,
+      notes: notes.map((pitch, i) => ({ id: `n${i}`, at: 0, duration: 240, pitch, velocity: 100 })),
+    }],
+    tracks: [{
+      id: "lead", name: "Lead",
+      clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }],
+      gainDb: 0, pan: 0, mute: false,
+    }],
+    devices,
+    chains: [{ id: "c", owner: "lead", order }],
+    automation,
+  }
+}
+
+function compareChannels(
+  a: [Float32Array, Float32Array],
+  b: [Float32Array, Float32Array],
+): { peak: number; diff: number; nonFinite: number } {
+  let peak = 0
+  let diff = 0
+  let nonFinite = 0
+  for (let ch = 0; ch < 2; ch++) {
+    for (let i = 0; i < a[ch]!.length; i++) {
+      const x = a[ch]![i]!
+      const y = b[ch]![i]!
+      if (!Number.isFinite(x) || !Number.isFinite(y)) nonFinite++
+      peak = Math.max(peak, Math.abs(x))
+      diff = Math.max(diff, Math.abs(x - y))
+    }
+  }
+  return { peak, diff, nonFinite }
+}
+
+let built: ReturnType<typeof buildPlugins> | undefined
+function pluginOptions(): PluginRuntimeOptions {
+  if (!built) {
+    const cacheDir = mkdtempSync(join(tmpdir(), "soundloop-automation-"))
+    process.once("exit", () => rmSync(cacheDir, { recursive: true, force: true }))
+    built = buildPlugins({ cacheDir })
+  }
+  const entry = (id: string, plugin: string, kind: "instrument" | "effect", latency: number, path: string) => ({
+    id, format: "clap" as const, status: "ok" as const, name: plugin, vendor: "Soundloop", version: "1",
+    path, kind, headless: true, latency, features: [] as string[], binaryDigest: hashBinaryFile(path),
+  })
+  return {
+    hostPath: built.host,
+    inventory: {
+      version: 1, updatedAt: "", blocklist: [], trustedRoots: [built.dir],
+      plugins: [
+        entry("clap:soundloop.testgain", "Test Gain", "effect", 64, built.plugins.testgain),
+        entry("clap:soundloop.testsynth", "Test Synth", "instrument", 0, built.plugins.testsynth),
+      ],
+    },
+  }
+}
+
+const pluginDevice = (id: string, plugin: string, options: PluginRuntimeOptions): Device =>
+  createScoreDevice({ id, type: "plugin", plugin, params: {} }, 48000, options)
+
+const scenarios = host<Record<string, never>, Act, Reply>({
+  open: () => ({}),
+  async act(_app, a) {
+    try {
+      if (a.op === "chord-cutoff-lane" || a.op === "chord-eq-lane") {
+        const eq = a.op === "chord-eq-lane"
+        const notes = eq ? [60, 64, 67] : [60, 64]
+        const auto = await bounceDetailed(chordScore(notes, eq, true), { untilFrame: CHORD_FRAMES })
+        const flat = await bounceDetailed(chordScore(notes, eq, false), { untilFrame: CHORD_FRAMES })
+        return { op: a.op, ok: true, ...compareChannels(auto.channels, flat.channels) }
+      }
+      if (a.op === "sidechain-detector") {
+        const make = (keyOn: boolean, lane: boolean): Score => ({
+          version: 1,
+          bpm: 120,
+          patterns: [{ id: "p", length: 480, notes: [{ id: "n", at: 0, duration: 240, pitch: 60, velocity: 127 }] }],
+          tracks: [
+            {
+              id: "target", name: "Target",
+              clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 12 }],
+              gainDb: 0, pan: 0, mute: false, solo: true,
+            },
+            {
+              id: "key", name: "Key",
+              clips: keyOn ? [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] : [],
+              gainDb: 0, pan: 0, mute: false,
+            },
+          ],
+          devices: [
+            { id: "ts", type: "stock.synth", params: { waveform: "sine", attackS: 0.001, decayS: 0.1, sustain: 0.8, releaseS: 0.1 } },
+            {
+              id: "comp", type: "stock.compressor",
+              params: { thresholdDbfs: -20, ratio: 10, attackMs: 1, releaseMs: 50 },
+              key: { track: "key", tap: "postInsert" },
+            },
+            { id: "ks", type: "stock.synth", params: { waveform: "sine", attackS: 0.001, decayS: 0.1, sustain: 0.8, releaseS: 0.1 } },
+          ],
+          chains: [
+            { id: "ct", owner: "target", order: ["ts", "comp"] },
+            { id: "ck", owner: "key", order: ["ks"] },
+          ],
+          automation: lane
+            ? [{
+                id: "a", device: "comp", parameter: "thresholdDbfs", unit: "dBFS", curve: "linear",
+                points: [{ tick: 0, value: -20 }, { tick: 480, value: -6 }],
+              }]
+            : [],
+        })
+        const until = 12000
+        const keyed = await bounceDetailed(make(true, true), { untilFrame: until, tap: "target" })
+        const keyless = await bounceDetailed(make(false, true), { untilFrame: until, tap: "target" })
+        const flat = await bounceDetailed(make(true, false), { untilFrame: until, tap: "target" })
+        const keyOut = await bounceDetailed(make(true, true), { untilFrame: until, tap: "key" })
+        let keyPeak = 0
+        let finite = true
+        for (const ch of keyOut.channels) for (const v of ch) {
+          if (!Number.isFinite(v)) finite = false
+          keyPeak = Math.max(keyPeak, Math.abs(v))
+        }
+        const ducked = compareChannels(keyed.channels, keyless.channels)
+        const automated = compareChannels(keyed.channels, flat.channels)
+        return {
+          op: a.op,
+          ok: true,
+          peak: ducked.peak,
+          sidechainProof: { duckDiff: ducked.diff, thresholdDiff: automated.diff, keyPeak, finite },
+        }
+      }
+      const options = pluginOptions()
+      // Direct testgain fixture: 256-frame block, constant input, gain -6 dB at sample 100.
+      const gain = pluginDevice("fx", "clap:soundloop.testgain", options)
+      let offsetProof: Reply["offsetProof"]
+      try {
+        const L = new Float32Array(256).fill(1)
+        const R = new Float32Array(256).fill(1)
+        gain.process(L, R, {
+          paramEvents: [
+            { offset: 0, parameter: "1", value: 0 },
+            { offset: 100, parameter: "1", value: -6 },
+          ],
+        })
+        offsetProof = {
+          preDelay: L[63]!,
+          before: L[99]!,
+          atChange: L[100]!,
+          after: L[200]!,
+          expected: 10 ** (-6 / 20),
+          blocks: gain.telemetry().blocks ?? -1,
+        }
+      } finally {
+        gain.dispose?.()
+      }
+      // Direct testsynth fixture: a cutoff event at offset 128 must not alter samples before 128.
+      const synthOnce = (secondCutoff?: number): [Float32Array, Float32Array] => {
+        const dev = pluginDevice("syn", "clap:soundloop.testsynth", options)
+        try {
+          const L = new Float32Array(256)
+          const R = new Float32Array(256)
+          const paramEvents = [{ offset: 0, parameter: "1", value: 8000 }]
+          if (secondCutoff !== undefined) paramEvents.push({ offset: 128, parameter: "1", value: secondCutoff })
+          dev.process(L, R, {
+            events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: 256 }],
+            paramEvents,
+          })
+          return [L, R]
+        } finally {
+          dev.dispose?.()
+        }
+      }
+      const [synA] = synthOnce()
+      const [synB] = synthOnce(100)
+      let preDiff = 0
+      let postDiff = 0
+      let synthPeak = 0
+      for (let i = 0; i < 256; i++) {
+        const d = Math.abs(synA![i]! - synB![i]!)
+        if (i < 128) preDiff = Math.max(preDiff, d)
+        else postDiff = Math.max(postDiff, d)
+        synthPeak = Math.max(synthPeak, Math.abs(synB![i]!))
+      }
+      // Bounce fixture: automated plugin runs a whole block per graph block, not per sample.
+      const optionsBounce = pluginOptions()
+      const score = (lane: boolean): Score => ({
+        version: 1,
+        bpm: 120,
+        patterns: [{ id: "p", length: 480, notes: [{ id: "n", at: 0, duration: 240, pitch: 60, velocity: 100 }] }],
+        tracks: [{
+          id: "lead", name: "Lead",
+          clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }],
+          gainDb: 0, pan: 0, mute: false,
+        }],
+        devices: [{ id: "fx", type: "plugin", plugin: "clap:soundloop.testgain", params: {} }],
+        chains: [{ id: "c", owner: "lead", order: ["fx"] }],
+        automation: lane
+          ? [{
+              id: "lane", device: "fx", parameter: "1", unit: "native", curve: "linear",
+              points: [{ tick: 0, value: 0 }, { tick: 480, value: -12 }],
+            }]
+          : [],
+      })
+      const untilFrame = 1024
+      const auto = await bounceDetailed(score(true), { plugins: optionsBounce, untilFrame })
+      const flat = await bounceDetailed(score(false), { plugins: optionsBounce, untilFrame })
+      const cmp = compareChannels(auto.channels, flat.channels)
+      const blocks = auto.telemetry.fx?.max.blocks ?? -1
+      const expectedBlocks = Math.ceil((untilFrame + auto.plan.latencyFrames) / 256)
+      return {
+        op: a.op,
+        ok: true,
+        offsetProof,
+        synthProof: { preDiff, postDiff, peak: synthPeak },
+        bounceProof: { blocks, expectedBlocks, diff: cmp.diff, peak: cmp.peak },
+      }
+    } catch (e) {
+      return { op: a.op, ok: false, error: String((e as Error)?.message ?? e) }
+    }
+  },
+})
+
+const one = (a: Act): Choice<Act>[] => [choice<Act>(a)]
+const hosts = { scenarios }
+
+export default test<Act, undefined, typeof hosts>({
+  id: "automation-chord-cutoff-lane",
+  maxSteps: 1,
+  hosts,
+  choices: () => one({ op: "chord-cutoff-lane" }),
+  act(w, a) { w.hosts.scenarios.send(a) },
+  reply(_w, _sent, raw) {
+    const r = raw as Reply
+    assert(r.ok, "chord-cutoff-renders", `render failed: ${r.error}`)
+    assert(r.nonFinite === 0, "chord-cutoff-finite", `${r.nonFinite} non-finite samples`)
+    assert((r.peak ?? 0) > 0.01, "chord-cutoff-audible", `peak ${r.peak}`)
+    assert((r.diff ?? 0) > 0.01, "chord-cutoff-automation-changes-sound", `diff ${r.diff}`)
+  },
+})
+
+export const chordEq = test<Act, undefined, typeof hosts>({
+  id: "automation-chord-eq-lane",
+  maxSteps: 1,
+  hosts,
+  choices: () => one({ op: "chord-eq-lane" }),
+  act(w, a) { w.hosts.scenarios.send(a) },
+  reply(_w, _sent, raw) {
+    const r = raw as Reply
+    assert(r.ok, "chord-eq-renders", `render failed: ${r.error}`)
+    assert(r.nonFinite === 0, "chord-eq-finite", `${r.nonFinite} non-finite samples`)
+    assert((r.peak ?? 0) > 0.01, "chord-eq-audible", `peak ${r.peak}`)
+    assert((r.diff ?? 0) > 0.01, "chord-eq-automation-changes-sound", `diff ${r.diff}`)
+  },
+})
+
+export const clapTimed = test<Act, undefined, typeof hosts>({
+  id: "automation-clap-timed-params",
+  maxSteps: 1,
+  hosts,
+  choices: () => one({ op: "clap-timed-params" }),
+  act(w, a) { w.hosts.scenarios.send(a) },
+  reply(_w, _sent, raw) {
+    const r = raw as Reply
+    assert(r.ok, "clap-fixture-runs", `fixture failed: ${r.error}`)
+    const p = r.offsetProof!
+    assert(p.blocks === 1, "clap-one-ipc-block", `blocks ${p.blocks}`)
+    assert(p.preDelay === 0, "clap-latency-untouched", `preDelay ${p.preDelay}`)
+    assert(Math.abs(p.before - 1) < 1e-5, "clap-gain-before-event", `before ${p.before}`)
+    assert(Math.abs(p.atChange - p.expected) < 1e-5, "clap-gain-at-event-offset", `atChange ${p.atChange} expected ${p.expected}`)
+    assert(Math.abs(p.after - p.expected) < 1e-5, "clap-gain-after-event", `after ${p.after}`)
+    const s = r.synthProof!
+    assert(s.peak > 0.001, "testsynth-audible", `peak ${s.peak}`)
+    assert(s.preDiff === 0, "testsynth-before-offset-identical", `preDiff ${s.preDiff}`)
+    assert(s.postDiff > 1e-6, "testsynth-after-offset-changes", `postDiff ${s.postDiff}`)
+    const b = r.bounceProof!
+    assert(b.blocks === b.expectedBlocks, "clap-bounce-block-count", `blocks ${b.blocks} expected ${b.expectedBlocks}`)
+    assert(b.peak > 0.01, "clap-bounce-audible", `peak ${b.peak}`)
+    assert(b.diff > 0.001, "clap-bounce-automation-changes-sound", `diff ${b.diff}`)
+  },
+})
+
+export const sidechainDetector = test<Act, undefined, typeof hosts>({
+  id: "automation-sidechain-detector",
+  maxSteps: 1,
+  hosts,
+  choices: () => one({ op: "sidechain-detector" }),
+  act(w, a) { w.hosts.scenarios.send(a) },
+  reply(_w, _sent, raw) {
+    const r = raw as Reply
+    assert(r.ok, "sidechain-renders", `render failed: ${r.error}`)
+    const p = r.sidechainProof!
+    assert(p.finite, "sidechain-finite", "non-finite detector output")
+    assert(p.keyPeak === 0, "sidechain-detector-key-hidden", `key peak ${p.keyPeak}`)
+    assert(p.duckDiff > 0.1, "sidechain-detector-ducks", `duckDiff ${p.duckDiff}`)
+    assert(p.thresholdDiff > 0.01, "sidechain-threshold-automation-changes-sound", `thresholdDiff ${p.thresholdDiff}`)
+  },
+})

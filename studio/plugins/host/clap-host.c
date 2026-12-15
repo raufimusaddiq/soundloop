@@ -1083,6 +1083,38 @@ static int op_process(const JVal *req) {
       }
     }
   }
+  JVal *param_events = jget(req, "paramEvents");
+  if (param_events && param_events->type == J_ARR) {
+    for (int i = 0; i < param_events->n; i++) {
+      JVal *p = param_events->items[i];
+      if (!p || p->type != J_OBJ) continue;
+      double pid = jnum(p, "id", -1);
+      double val = jnum(p, "value", 0);
+      double off = jnum(p, "offset", 0);
+      if (pid < 0) continue;
+      if (!(off >= 0)) off = 0;
+      if (off >= (double)frames) off = (double)frames - 1.0;
+      uint32_t t = (uint32_t)llround(off);
+      if (t >= frames) t = frames - 1;
+      if (nev >= MAX_EVENTS) {
+        write_err("BAD_REQUEST", "too many events in block");
+        return 0;
+      }
+      union Ev *ev = &H.events[nev++];
+      memset(ev, 0, sizeof(*ev));
+      ev->param.header.size = sizeof(clap_event_param_value_t);
+      ev->param.header.time = t;
+      ev->param.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+      ev->param.header.type = CLAP_EVENT_PARAM_VALUE;
+      ev->param.param_id = (clap_id)pid;
+      ev->param.cookie = NULL;
+      ev->param.note_id = -1;
+      ev->param.port_index = -1;
+      ev->param.channel = -1;
+      ev->param.key = -1;
+      ev->param.value = val;
+    }
+  }
   if (nev > 1) qsort(H.events, nev, sizeof(union Ev), ev_cmp);
 
   EvList in;

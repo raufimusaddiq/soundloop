@@ -21,9 +21,12 @@ export interface DeviceBuildOptions {
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
 export interface DeviceEvent { offset: number; pitch: number; velocity: number; durationFrames: number }
+/** Timed parameter change; `offset` is frames from block start (applied before that sample). */
+export interface ParamEvent { offset: number; parameter: string; value: number }
 export interface DeviceContext {
   sidechain?: [Float32Array, Float32Array]
   events?: DeviceEvent[]
+  paramEvents?: ParamEvent[]                   // per-sample automation within one process block
   bpm?: number                               // delay division sync; defaults 120
   sample?: [Float32Array, Float32Array]      // sampler source; L channel used
 }

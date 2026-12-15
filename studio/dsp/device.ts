@@ -1,6 +1,6 @@
 // studio/dsp/device.ts — runtime wrapper: compiled DSP WASM as a stock Device.
 // Sandbox: memory is fixed and only Math functions are imported. Output is deterministic.
-import type { Device, DeviceContext } from "../devices.ts"
+import type { Device, DeviceContext, ParamEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
   compileDsl,
@@ -130,35 +130,67 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
       const n = left.length
       if (n === 0) return
       const t0 = performance.now()
-      writeParams()
       f64[L.bpmOffset >> 3] = typeof context.bpm === "number" && context.bpm > 0 ? context.bpm : 120
+      const timed: { offset: number; parameter: string; value: number }[] = []
+      const rawEvents: ParamEvent[] | undefined = context.paramEvents
+      if (rawEvents) {
+        for (let i = 0; i < rawEvents.length; i++) {
+          const ev = rawEvents[i]!
+          const s = pSpecs.get(ev.parameter)
+          if (!s) throw new Error(`dsl: unknown param ${ev.parameter}`)
+          if (typeof ev.value !== "number" || !Number.isFinite(ev.value))
+            throw new Error(`dsl: ${ev.parameter} must be a finite number`)
+          if (typeof ev.offset !== "number" || !Number.isFinite(ev.offset))
+            throw new Error(`dsl: ${ev.parameter} offset must be a finite number`)
+          const offset = Math.max(0, Math.floor(ev.offset))
+          if (offset >= n) continue
+          timed.push({ offset, parameter: ev.parameter, value: Math.min(s.max, Math.max(s.min, ev.value)) })
+        }
+        timed.sort((a, b) => a.offset - b.offset)
+      }
       const blockFrames = Math.min(L.maxBlock, MAX_BLOCK())
       let totalBlockPeak = 0
       if (mode === "effect") {
+        // Preflight the real caller block (maxBlock chunks) before touching WASM.
+        // Internal timed-automation segments do not re-run the work gate.
         for (let start = 0; start < n; start += blockFrames)
           checkChunkWork(compiled, Math.min(blockFrames, n - start), 0)
+        let ti = 0
         for (let start = 0; start < n; start += blockFrames) {
-          const len = Math.min(blockFrames, n - start)
-          // copy inputs and sidechain into fixed memory buffers
-          for (let i = 0; i < len; i++) {
-            f64[(L.inL >> 3) + i] = left[start + i]!
-            f64[(L.inR >> 3) + i] = right[start + i]!
-            f64[(L.scL >> 3) + i] = context.sidechain?.[0]?.[i] ?? 0
-            f64[(L.scR >> 3) + i] = context.sidechain?.[1]?.[i] ?? 0
-          }
-          i32[L.eventCountOffset >> 2] = 0
-          processFn(len)
-          for (let i = 0; i < len; i++) {
-            const l = f64[(L.outL >> 3) + i]!
-            const r = f64[(L.outR >> 3) + i]!
-            left[start + i] = l
-            right[start + i] = r
-            const a = Math.max(Math.abs(l), Math.abs(r))
-            if (a > totalBlockPeak) totalBlockPeak = a
+          const end = Math.min(n, start + blockFrames)
+          let pos = start
+          while (pos < end) {
+            while (ti < timed.length && timed[ti]!.offset <= pos) {
+              const ev = timed[ti++]!
+              params[ev.parameter] = ev.value
+            }
+            let next = end
+            if (ti < timed.length && timed[ti]!.offset < next) next = timed[ti]!.offset
+            writeParams()
+            const len = next - pos
+            for (let i = 0; i < len; i++) {
+              f64[(L.inL >> 3) + i] = left[pos + i]!
+              f64[(L.inR >> 3) + i] = right[pos + i]!
+              f64[(L.scL >> 3) + i] = context.sidechain?.[0]?.[pos + i] ?? 0
+              f64[(L.scR >> 3) + i] = context.sidechain?.[1]?.[pos + i] ?? 0
+            }
+            i32[L.eventCountOffset >> 2] = 0
+            processFn(len)
+            for (let i = 0; i < len; i++) {
+              const l = f64[(L.outL >> 3) + i]!
+              const r = f64[(L.outR >> 3) + i]!
+              left[pos + i] = l
+              right[pos + i] = r
+              const a = Math.max(Math.abs(l), Math.abs(r))
+              if (a > totalBlockPeak) totalBlockPeak = a
+            }
+            pos = next
           }
         }
       } else {
-        // instrument: split block, distribute/sort events and gate every chunk before WASM runs
+        // instrument: split into maxBlock chunks, distribute/sort events and gate the
+        // whole real chunk before any WASM runs. Timed parameter changes subdivide
+        // playback inside the chunk without weakening that per-call work bound.
         const events = context.events ?? []
         const chunks: {
           start: number
@@ -180,23 +212,53 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
           checkChunkWork(compiled, len, chunkEvents.length)
           chunks.push({ start, len, events: chunkEvents })
         }
-        for (const { start, len, events: chunkEvents } of chunks) {
-          i32[L.eventCountOffset >> 2] = chunkEvents.length
-          for (let j = 0; j < chunkEvents.length; j++) {
-            const ev = chunkEvents[j]!
-            const base = (L.eventsOffset + j * L.eventStride) >> 3
-            f64[base] = ev.offset
-            f64[base + 1] = ev.pitch
-            f64[base + 2] = ev.velocity
-            f64[base + 3] = ev.durationFrames
-          }
-          processFn(len)
-          for (let i = 0; i < len; i++) {
-            const s = f64[(L.outL >> 3) + i]!
-            left[start + i] = left[start + i]! + s
-            right[start + i] = right[start + i]! + s
-            const a = Math.abs(s)
-            if (a > totalBlockPeak) totalBlockPeak = a
+        let ti = 0
+        for (const { start, len: chunkLen, events: chunkEvents } of chunks) {
+          const end = start + chunkLen
+          let pos = start
+          let ep = 0
+          while (pos < end) {
+            while (ti < timed.length && timed[ti]!.offset <= pos) {
+              const ev = timed[ti++]!
+              params[ev.parameter] = ev.value
+            }
+            let next = end
+            if (ti < timed.length && timed[ti]!.offset < next) next = timed[ti]!.offset
+            writeParams()
+            const sub = pos - start
+            const segLen = next - pos
+            const segEvents: typeof chunkEvents = []
+            while (ep < chunkEvents.length) {
+              const ev = chunkEvents[ep]!
+              if (ev.offset < 0) {
+                if (pos === start) segEvents.push({ ...ev })
+                ep++
+                continue
+              }
+              const abs = start + ev.offset
+              if (abs >= next) break
+              ep++
+              if (abs < pos) continue
+              segEvents.push({ ...ev, offset: ev.offset - sub })
+            }
+            i32[L.eventCountOffset >> 2] = segEvents.length
+            for (let j = 0; j < segEvents.length; j++) {
+              const ev = segEvents[j]!
+              const base = (L.eventsOffset + j * L.eventStride) >> 3
+              f64[base] = ev.offset
+              f64[base + 1] = ev.pitch
+              f64[base + 2] = ev.velocity
+              f64[base + 3] = ev.durationFrames
+            }
+            processFn(segLen)
+            for (let i = 0; i < segLen; i++) {
+              const s = f64[(L.outL >> 3) + i]!
+              left[pos + i] = left[pos + i]! + s
+              right[pos + i] = right[pos + i]! + s
+              const a = Math.abs(s)
+              if (a > totalBlockPeak) totalBlockPeak = a
+            }
+            pos = next
           }
         }
       }

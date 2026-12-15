@@ -16,7 +16,7 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent } from "./devices.ts"
+import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl } from "./dsp/compiler.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
@@ -619,40 +619,75 @@ function nodeFaderAt(st: NodeState, frame: number): [number, number] {
   return [f * pl, f * pr]
 }
 
-/** Frames until any device parameter lane can change value. Continuous curves
- * split to one sample so arbitrary insert/path latency frames stay sample-exact;
- * step/hold/flat lanes split only at their compensated point boundaries. */
-function deviceLaneChunkLength(st: NodeState, chunkStart: number, remaining: number): number {
-  let len = remaining
-  for (const pe of st.pipeline) {
-    for (const ls of pe.lanes) {
-      const pts = ls.lane.points
-      const frames = ls.frames
-      if (pts.length === 0) continue
-      const offset = pe.laneOffsetFrames
-      const frame = chunkStart - offset
-      const first = frames[0]
-      if (frame < first) {
-        const delta = first + offset - chunkStart
-        if (delta > 0 && delta < len) len = delta
-        continue
+/** Timed per-sample parameter events for one device in this render block. */
+function deviceParamEvents(pe: PipelineEntry, blockStart: number, n: number): ParamEvent[] | undefined {
+  if (pe.lanes.length === 0) return undefined
+  const events: ParamEvent[] = []
+  for (const ls of pe.lanes) {
+    const parameter = ls.lane.parameter
+    if (parameter === undefined) continue
+    let prev: number | undefined
+    for (let i = 0; i < n; i++) {
+      const v = evalLane(ls, blockStart + i - pe.laneOffsetFrames)
+      if (v === undefined) { prev = undefined; continue }
+      const mapped = mapLaneValue(ls, v)
+      if (prev === undefined || mapped !== prev) {
+        events.push({ offset: i, parameter, value: mapped })
+        prev = mapped
       }
-      const last = frames[frames.length - 1]
-      if (frame >= last) continue
-      let k = 0
-      while (k + 1 < frames.length && frame >= frames[k + 1]) k++
-      if (k + 1 >= frames.length) continue
-      const curve = ls.lane.curve as string
-      if (curve !== "step" && curve !== "hold" && pts[k].value !== pts[k + 1].value) {
-        len = 1
-        break
-      }
-      const next = frames[k + 1] + offset - chunkStart
-      if (next > 0 && next < len) len = next
     }
-    if (len === 1) break
   }
-  return Math.max(1, len)
+  if (events.length > 1) events.sort((a, b) => a.offset - b.offset)
+  return events.length > 0 ? events : undefined
+}
+
+/** Stock devices read params at process() entry: split only that device at timed
+ *  parameter events and apply setParam before each segment. DSL/CLAP devices take
+ *  timed events directly so they still run in whole blocks. */
+function processWithParamEvents(
+  dev: Device,
+  left: Float32Array,
+  right: Float32Array,
+  ctx: DeviceContext,
+  paramEvents: ParamEvent[] | undefined,
+): void {
+  if (paramEvents === undefined || paramEvents.length === 0 || dev.type === "dsl" || dev.type === "plugin") {
+    if (paramEvents !== undefined && paramEvents.length > 0) ctx = { ...ctx, paramEvents }
+    dev.process(left, right, ctx)
+    return
+  }
+  const n = left.length
+  let pos = 0
+  let k = 0
+  while (pos < n) {
+    while (k < paramEvents.length && paramEvents[k]!.offset <= pos) {
+      const ev = paramEvents[k++]!
+      dev.setParam(ev.parameter, ev.value)
+    }
+    let next = n
+    if (k < paramEvents.length) next = Math.min(n, Math.max(pos + 1, paramEvents[k]!.offset))
+    const sub: DeviceContext = { ...ctx }
+    if (ctx.sidechain !== undefined) {
+      sub.sidechain = [
+        ctx.sidechain[0].subarray(pos, Math.min(next, ctx.sidechain[0].length)),
+        ctx.sidechain[1].subarray(pos, Math.min(next, ctx.sidechain[1].length)),
+      ]
+    }
+    if (ctx.events !== undefined && ctx.events.length > 0) {
+      const evs: DeviceEvent[] = []
+      for (const ev of ctx.events) {
+        if (ev.offset < 0) {
+          if (pos === 0) evs.push({ ...ev })
+        } else if (ev.offset >= pos && ev.offset < next) {
+          evs.push({ ...ev, offset: ev.offset - pos })
+        }
+      }
+      sub.events = evs
+    }
+    delete sub.paramEvents
+    dev.process(left.subarray(pos, next), right.subarray(pos, next), sub)
+    pos = next
+  }
 }
 
 export interface RenderMemoryPlan {
@@ -1086,148 +1121,138 @@ async function runRender(
           L.fill(0)
           R.fill(0)
         }
-        // Strip and send gain/pan are evaluated per sample; device lanes split
-        // at compensated boundaries so arbitrary latency frames never shift them.
-        for (let off = 0; off < n;) {
-          const chunkStart = blockStart + off
-          const cn = cached ? n - off : deviceLaneChunkLength(st, chunkStart, n - off)
-          if (!cached) {
-            // Active input edges, alignment-delayed and gained.
-            for (const e of st.inEdges) {
-              if (!e.active) continue
-              const src = states.get(e.from)!
-              const srcL = e.tap === "postInsert" ? src.bufL : src.postL
-              const srcR = e.tap === "postInsert" ? src.bufR : src.postR
-              const lanes = st.sendLanes.get(e)
-              const delay = st.edgeDelays.get(e)
-              const baseGainDb = e.gainDb ?? 0
-              if (lanes) {
-                for (let i = 0; i < cn; i++) {
-                  const bi0 = off + i
-                  const sendFrame = chunkStart + i - src.pathFrames
-                  let gainDb = baseGainDb
-                  for (const ls of lanes) {
-                    const v = evalLane(ls, sendFrame)
-                    if (v !== undefined) gainDb = mapLaneValue(ls, v)
-                  }
-                  const gain = db(gainDb)
-                  let x = srcL[bi0] * gain
-                  let y = srcR[bi0] * gain
-                  if (delay !== undefined) {
-                    delay.push(x, y)
-                    x = delay.outL
-                    y = delay.outR
-                  }
-                  L[bi0] += x
-                  R[bi0] += y
+        // Inputs, send gains and strip fader/pan are evaluated per sample.
+        // Pipeline devices run independently on the whole block (device lanes
+        // are passed as timed per-sample parameter events) so one automated
+        // device never subdivides every other device in the chain.
+        if (!cached) {
+          for (const e of st.inEdges) {
+            if (!e.active) continue
+            const src = states.get(e.from)!
+            const srcL = e.tap === "postInsert" ? src.bufL : src.postL
+            const srcR = e.tap === "postInsert" ? src.bufR : src.postR
+            const lanes = st.sendLanes.get(e)
+            const delay = st.edgeDelays.get(e)
+            const baseGainDb = e.gainDb ?? 0
+            if (lanes) {
+              for (let i = 0; i < n; i++) {
+                const sendFrame = blockStart + i - src.pathFrames
+                let gainDb = baseGainDb
+                for (const ls of lanes) {
+                  const v = evalLane(ls, sendFrame)
+                  if (v !== undefined) gainDb = mapLaneValue(ls, v)
                 }
-              } else {
-                const gain = db(baseGainDb)
-                for (let i = 0; i < cn; i++) {
-                  const bi0 = off + i
-                  let x = srcL[bi0] * gain
-                  let y = srcR[bi0] * gain
-                  if (delay !== undefined) {
-                    delay.push(x, y)
-                    x = delay.outL
-                    y = delay.outR
-                  }
-                  L[bi0] += x
-                  R[bi0] += y
+                const gain = db(gainDb)
+                let x = srcL[i] * gain
+                let y = srcR[i] * gain
+                if (delay !== undefined) {
+                  delay.push(x, y)
+                  x = delay.outL
+                  y = delay.outR
                 }
+                L[i] += x
+                R[i] += y
               }
-            }
-            if (st.detSrc) {
-              for (let i = 0; i < cn; i++) {
-                st.detL[off + i] = L[off + i]!
-                st.detR[off + i] = R[off + i]!
-              }
-            }
-            for (const pe of st.pipeline) {
-              const deviceFrame = chunkStart - pe.laneOffsetFrames
-              for (const ls of pe.lanes) {
-                const v = evalLane(ls, deviceFrame)
-                if (v !== undefined) {
-                  const mapped = mapLaneValue(ls, v)
-                  if (ls.lane.parameter !== undefined) {
-                    pe.dev.setParam(ls.lane.parameter, mapped)
-                    pe.detectorEffect?.setParam(ls.lane.parameter, mapped)
-                  }
+            } else {
+              const gain = db(baseGainDb)
+              for (let i = 0; i < n; i++) {
+                let x = srcL[i] * gain
+                let y = srcR[i] * gain
+                if (delay !== undefined) {
+                  delay.push(x, y)
+                  x = delay.outL
+                  y = delay.outR
                 }
+                L[i] += x
+                R[i] += y
               }
-              const ctx: DeviceContext = { bpm, sample: st.sample }
-              if (pe.isSource) ctx.events = collectEvents(st, chunkStart, cn)
-              const sc = pe.sidechain
-              if (sc !== undefined) {
-                if (!sc.active) {
-                  ctx.sidechain = [ZERO, ZERO] // inactive configured key: silence, not self-detection
-                } else {
-                  const key = states.get(sc.keyNode)!
-                  // A hidden key uses a separate insert chain to keep its detector
-                  // signal out of the audible mix.
-                  let kL: Float32Array
-                  let kR: Float32Array
-                  let local = false
-                  if (key.detSrc) {
-                    local = true
-                    if (sc.tap === "postFader" && key.nodeLanes.length > 0) {
-                      for (let i = 0; i < cn; i++) {
-                        const [kfL, kfR] = nodeFaderAt(key, chunkStart + i - key.pathFrames)
-                        st.scL[i] = key.detL[off + i]! * kfL
-                        st.scR[i] = key.detR[off + i]! * kfR
-                      }
-                    } else {
-                      const [kfL, kfR] = sc.tap === "postFader" ? nodeFaderAt(key, chunkStart - key.pathFrames) : [1, 1]
-                      for (let i = 0; i < cn; i++) {
-                        st.scL[i] = key.detL[off + i]! * kfL
-                        st.scR[i] = key.detR[off + i]! * kfR
-                      }
-                    }
-                    kL = st.scL
-                    kR = st.scR
-                  } else {
-                    const srcL = sc.tap === "postInsert" ? key.bufL : key.postL
-                    const srcR = sc.tap === "postInsert" ? key.bufR : key.postR
-                    kL = srcL.subarray(off, off + cn)
-                    kR = srcR.subarray(off, off + cn)
-                  }
-                  if (sc.delay !== null) {
-                    for (let i = 0; i < cn; i++) {
-                      sc.delay.push(kL[i]!, kR[i]!)
-                      st.scL[i] = sc.delay.outL
-                      st.scR[i] = sc.delay.outR
-                    }
-                    ctx.sidechain = [st.scL.subarray(0, cn), st.scR.subarray(0, cn)]
-                  } else if (local) {
-                    ctx.sidechain = [st.scL.subarray(0, cn), st.scR.subarray(0, cn)]
-                  } else ctx.sidechain = [kL, kR]
-                }
-              }
-              const detector = pe.detOnly ? pe.dev : pe.detectorEffect
-              detector?.process(st.detL.subarray(off, off + cn), st.detR.subarray(off, off + cn), ctx)
-              if (!pe.detOnly) pe.dev.process(L.subarray(off, off + cn), R.subarray(off, off + cn), ctx)
             }
           }
-          if (st.nodeLanes.length > 0) {
-            for (let i = 0; i < cn; i++) {
-              const bi0 = off + i
-              const [fl, fr] = nodeFaderAt(st, chunkStart + i - st.pathFrames)
-              st.postL[bi0] = L[bi0] * fl
-              st.postR[bi0] = R[bi0] * fr
-              st.faderL = fl
-              st.faderR = fr
+          if (st.detSrc) {
+            for (let i = 0; i < n; i++) {
+              st.detL[i] = L[i]!
+              st.detR[i] = R[i]!
             }
-          } else {
-            const [fl, fr] = nodeFaderAt(st, chunkStart - st.pathFrames)
+          }
+          for (const pe of st.pipeline) {
+            const paramEvents = deviceParamEvents(pe, blockStart, n)
+            const ctx: DeviceContext = { bpm, sample: st.sample }
+            if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
+            const sc = pe.sidechain
+            if (sc !== undefined) {
+              if (!sc.active) {
+                ctx.sidechain = [ZERO, ZERO] // inactive configured key: silence, not self-detection
+              } else {
+                const key = states.get(sc.keyNode)!
+                // A hidden key uses a separate insert chain to keep its detector
+                // signal out of the audible mix.
+                let kL: Float32Array
+                let kR: Float32Array
+                let local = false
+                if (key.detSrc) {
+                  local = true
+                  if (sc.tap === "postFader" && key.nodeLanes.length > 0) {
+                    for (let i = 0; i < n; i++) {
+                      const [kfL, kfR] = nodeFaderAt(key, blockStart + i - key.pathFrames)
+                      st.scL[i] = key.detL[i]! * kfL
+                      st.scR[i] = key.detR[i]! * kfR
+                    }
+                  } else {
+                    const [kfL, kfR] = sc.tap === "postFader" ? nodeFaderAt(key, blockStart - key.pathFrames) : [1, 1]
+                    for (let i = 0; i < n; i++) {
+                      st.scL[i] = key.detL[i]! * kfL
+                      st.scR[i] = key.detR[i]! * kfR
+                    }
+                  }
+                  kL = st.scL
+                  kR = st.scR
+                } else {
+                  const srcL = sc.tap === "postInsert" ? key.bufL : key.postL
+                  const srcR = sc.tap === "postInsert" ? key.bufR : key.postR
+                  kL = srcL.subarray(0, n)
+                  kR = srcR.subarray(0, n)
+                }
+                if (sc.delay !== null) {
+                  for (let i = 0; i < n; i++) {
+                    sc.delay.push(kL[i]!, kR[i]!)
+                    st.scL[i] = sc.delay.outL
+                    st.scR[i] = sc.delay.outR
+                  }
+                  ctx.sidechain = [st.scL.subarray(0, n), st.scR.subarray(0, n)]
+                } else if (local) {
+                  ctx.sidechain = [st.scL.subarray(0, n), st.scR.subarray(0, n)]
+                } else ctx.sidechain = [kL, kR]
+              }
+            }
+            const detector = pe.detOnly ? pe.dev : pe.detectorEffect
+            if (detector !== undefined) {
+              processWithParamEvents(
+                detector, st.detL.subarray(0, n), st.detR.subarray(0, n), ctx, paramEvents,
+              )
+            }
+            if (!pe.detOnly) {
+              processWithParamEvents(
+                pe.dev, L.subarray(0, n), R.subarray(0, n), ctx, paramEvents,
+              )
+            }
+          }
+        }
+        if (st.nodeLanes.length > 0) {
+          for (let i = 0; i < n; i++) {
+            const [fl, fr] = nodeFaderAt(st, blockStart + i - st.pathFrames)
+            st.postL[i] = L[i]! * fl
+            st.postR[i] = R[i]! * fr
             st.faderL = fl
             st.faderR = fr
-            for (let i = 0; i < cn; i++) {
-              const bi0 = off + i
-              st.postL[bi0] = L[bi0] * fl
-              st.postR[bi0] = R[bi0] * fr
-            }
           }
-          off += cn
+        } else {
+          const [fl, fr] = nodeFaderAt(st, blockStart - st.pathFrames)
+          st.faderL = fl
+          st.faderR = fr
+          for (let i = 0; i < n; i++) {
+            st.postL[i] = L[i]! * fl
+            st.postR[i] = R[i]! * fr
+          }
         }
         if (!cached) {
           for (const pe of st.pipeline) {
