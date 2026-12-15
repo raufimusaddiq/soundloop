@@ -466,7 +466,10 @@ function buildStates(
     const gdIds: string[] = []
     for (const gd of node.inserts) {
       gdIds.push(gd.id)
-      const dev = createScoreDevice(gd, sr, plugins)
+      const delayHint = gd.type === "stock.delay"
+        ? { maxDelayMs: delayMaxMs(gd.params, bpm, gd.automation) }
+        : undefined
+      const dev = createScoreDevice(gd, sr, plugins, delayHint)
       register(dev)
       const kind = deviceKind(gd, plugins)
       let specs: ParamSpec[]
@@ -500,7 +503,7 @@ function buildStates(
       const isSrc = hasNotes && gd === chainInst && runsSource
       let detectorEffect: Device | undefined
       if (detSrc && kind === "effect") {
-        detectorEffect = createScoreDevice(gd, sr, plugins)
+        detectorEffect = createScoreDevice(gd, sr, plugins, delayHint)
         register(detectorEffect)
       }
       pipeline.push({
@@ -758,6 +761,26 @@ function delayAllocationBytes(ms: number, sr: number): number {
   return 2 * (frames + 1) * 4
 }
 
+/** Highest delay time reachable from the initial param and any `time` automation. */
+function delayMaxMs(
+  params: Record<string, unknown>,
+  bpm: number,
+  automation: readonly Lane[] = [],
+): number {
+  const p = resolveParams("stock.delay", params as never)
+  const spec = describe("stock.delay")!.params.find((x) => x.name === "time")!
+  let maxMs = delayTimeMs(p.time, bpm)
+  for (const lane of automation) {
+    if (lane.parameter !== "time") continue
+    for (const pt of lane.points ?? []) {
+      if (!Number.isFinite(pt.value)) continue
+      const ms = mapLaneValue({ lane, spec, frames: [] }, pt.value)
+      if (ms > maxMs) maxMs = ms
+    }
+  }
+  return maxMs
+}
+
 function stockEffectBytes(
   type: string,
   params: Record<string, unknown>,
@@ -769,20 +792,8 @@ function stockEffectBytes(
     typeof params[k] === "number" && Number.isFinite(params[k]) ? params[k] as number : d
   const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
   switch (type) {
-    case "stock.delay": {
-      const p = resolveParams(type, params as never)
-      const spec = describe(type)!.params.find((x) => x.name === "time")!
-      let maxMs = delayTimeMs(p.time, bpm)
-      for (const lane of automation) {
-        if (lane.parameter !== "time") continue
-        for (const pt of lane.points ?? []) {
-          if (!Number.isFinite(pt.value)) continue
-          const ms = mapLaneValue({ lane, spec, frames: [] }, pt.value)
-          if (ms > maxMs) maxMs = ms
-        }
-      }
-      return delayAllocationBytes(maxMs, sr)
-    }
+    case "stock.delay":
+      return delayAllocationBytes(delayMaxMs(params, bpm, automation), sr)
     case "stock.reverb": {
       const scaleMax = (sr / 44100) * 1.05
       const maxComb = Math.ceil((1617 + 23) * scaleMax) + 4

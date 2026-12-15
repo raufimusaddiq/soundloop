@@ -16,6 +16,7 @@ export interface DeviceBuildOptions {
   plugin?: string
   state?: string
   plugins?: PluginRuntimeOptions
+  maxDelayMs?: number // stock.delay history capacity hint (max reachable time, including automation)
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
@@ -247,23 +248,46 @@ const compDevice = (p: Params, sr: number): Built => {
   }
 }
 
-const delayDevice = (p: Params, sr: number): Built => {
+const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   const MAXF = 10 * sr // allocation bound: echoes longer than 10 s clamp
-  let bufL = new Float32Array(0)
-  let bufR = new Float32Array(0)
+  const framesForMs = (ms: number): number => clamp(Math.round((ms * sr) / 1000), 1, MAXF)
+  const msOf = (t: unknown, bpm: number): number =>
+    typeof t === "string" ? divisionMs(t, bpm) : typeof t === "number" ? t : 250
+  const initialFrames = framesForMs(msOf(p.time, 120))
+  const hintMs = options.maxDelayMs
+  const maxFrames = typeof hintMs === "number" && Number.isFinite(hintMs) && hintMs > 0
+    ? Math.max(initialFrames, framesForMs(hintMs))
+    : initialFrames
+  let bufL = new Float32Array(maxFrames + 1)
+  let bufR = new Float32Array(maxFrames + 1)
   let wp = 0
   let echoMs = num(p, "time", 250)
+  let started = false
+  let currentDelay = initialFrames // exact integer when unchanged; fractional only while gliding
+  const smoothCoef = 1 - Math.exp(-1 / (0.005 * sr)) // ponytail: fixed 5 ms glide, enough to avoid clicks
   const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
   const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
+  const grow = (needFrames: number): void => {
+    const cap = bufL.length
+    const newCap = needFrames + 1
+    const nl = new Float32Array(newCap)
+    const nr = new Float32Array(newCap)
+    for (let d = 1; d <= cap; d++) {
+      const old = (wp - d + cap) % cap
+      nl[cap - d] = bufL[old]
+      nr[cap - d] = bufR[old]
+    }
+    bufL = nl; bufR = nr; wp = cap
+  }
   return {
     id: "stock.delay", type: "stock.delay", params: p, latency: 0, // echo is musical, not latency
     process(l, r, ctx = {}) {
-      const t = p.time
-      const ms = typeof t === "string" ? divisionMs(t, ctx.bpm ?? 120) : typeof t === "number" ? t : 250
+      const ms = msOf(p.time, ctx.bpm ?? 120)
       echoMs = ms
-      const frames = clamp(Math.round((ms * sr) / 1000), 1, MAXF)
-      const n = frames + 1
-      if (bufL.length !== n) { bufL = new Float32Array(n); bufR = new Float32Array(n); wp = 0 }
+      const target = framesForMs(ms)
+      if (target > bufL.length - 1) grow(target)
+      if (!started) { currentDelay = target; started = true }
+      const cap = bufL.length
       hp[0].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
       hp[1].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
       lp[0].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
@@ -271,15 +295,46 @@ const delayDevice = (p: Params, sr: number): Built => {
       const feedback = clamp(num(p, "feedback", 0.3), 0, 0.95)
       const pingpong = bool(p, "pingPong", false)
       const mix = clamp(num(p, "mix", 1), 0, 1)
+      if (currentDelay === target) {
+        let q = wp - target
+        if (q < 0) q += cap
+        for (let i = 0; i < l.length; i++) {
+          const dl = lp[0].run(hp[0].run(bufL[q]))
+          const dr = lp[1].run(hp[1].run(bufR[q]))
+          const x = l[i]!; const y = r[i]!
+          bufL[wp] = x + feedback * (pingpong ? dr : dl)
+          bufR[wp] = y + feedback * (pingpong ? dl : dr)
+          l[i] = x * (1 - mix) + mix * dl // wet-only at mix 1: no dry duplication on returns
+          r[i] = y * (1 - mix) + mix * dr
+          if (++q >= cap) q = 0
+          if (++wp >= cap) wp = 0
+        }
+        return
+      }
       for (let i = 0; i < l.length; i++) {
-        const q = (wp + n - frames) % n
-        const dl = lp[0].run(hp[0].run(bufL[q]))
-        const dr = lp[1].run(hp[1].run(bufR[q]))
-        bufL[wp] = l[i] + feedback * (pingpong ? dr : dl)
-        bufR[wp] = r[i] + feedback * (pingpong ? dl : dr)
-        l[i] = l[i] * (1 - mix) + mix * dl // wet-only at mix 1: no dry duplication on returns
-        r[i] = r[i] * (1 - mix) + mix * dr
-        wp = (wp + 1) % n
+        currentDelay += (target - currentDelay) * smoothCoef
+        if (Math.abs(target - currentDelay) < 1e-4) currentDelay = target
+        const d = currentDelay
+        const whole = Math.floor(d)
+        const frac = d - whole
+        let i0 = wp - whole
+        if (i0 < 0) i0 += cap
+        let dlRaw = bufL[i0]!
+        let drRaw = bufR[i0]!
+        if (frac > 0) {
+          let i1 = i0 - 1
+          if (i1 < 0) i1 += cap
+          dlRaw += (bufL[i1]! - dlRaw) * frac
+          drRaw += (bufR[i1]! - drRaw) * frac
+        }
+        const dl = lp[0].run(hp[0].run(dlRaw))
+        const dr = lp[1].run(hp[1].run(drRaw))
+        const x = l[i]!; const y = r[i]!
+        bufL[wp] = x + feedback * (pingpong ? dr : dl)
+        bufR[wp] = y + feedback * (pingpong ? dl : dr)
+        l[i] = x * (1 - mix) + mix * dl
+        r[i] = y * (1 - mix) + mix * dr
+        if (++wp >= cap) wp = 0
       }
     },
     telemetry: () => ({ echoMs }),
@@ -1178,7 +1233,7 @@ const bitcrusherDevice = (p: Params, sr: number): Built => {
   }
 }
 
-const BUILDERS: Record<string, (p: Params, sr: number) => Built> = {
+const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOptions) => Built> = {
   "stock.gain": p => gainDevice(p),
   "stock.eq": eqDevice,
   "stock.compressor": compDevice,
@@ -1248,15 +1303,21 @@ export function createDevice(type: string, params: Params, sampleRate: number, o
   const spec = describe(type)
   if (!spec) throw new Error(`unknown device type: ${type}`)
   const p = resolveParams(type, params)
-  const dev = build(p, sampleRate)
+  const dev = build(p, sampleRate, options)
   return Object.assign(dev, {
     setParam(name: string, value: number): void { setSpecParam(spec, p, name, value) },
   })
 }
 
 /** Build any score device (stock, dsl or plugin) for bounce. */
-export function createScoreDevice(def: ScoreDevice, sampleRate: number, plugins?: PluginRuntimeOptions): Device {
+export function createScoreDevice(
+  def: ScoreDevice,
+  sampleRate: number,
+  plugins?: PluginRuntimeOptions,
+  options: Pick<DeviceBuildOptions, "maxDelayMs"> = {},
+): Device {
   return createDevice(def.type, def.params, sampleRate, {
     id: def.id, source: def.source, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
+    maxDelayMs: options.maxDelayMs,
   })
 }
