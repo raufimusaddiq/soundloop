@@ -11,6 +11,7 @@ import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { decodeWav } from "./wav.ts"
 import { SfzTrigger, multisamplerInstrument, sincWeights, type Instrument, type LoadedRegion } from "./sfz.ts"
+import { Heap, Layout, FDN_GAIN, FDN_IN_M, FDN_IN_S, FDN_LEN, FDN_LP, FDN_OUT_L, FDN_OUT_R, FDN_PHASE, FDN_STATE_BYTES, MB_BAND, MB_RED, MB_STATE_BYTES, mbApId, mbBiq, ptr, type KernelMode } from "./dsp/kernels.ts"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -33,6 +34,7 @@ export interface DeviceBuildOptions {
   pack?: string // stock.multisampler pack id (needs `instrument`)
   sfzAsset?: string // stock.multisampler SFZ asset hash (needs `instrument`)
   chokeBus?: ChokeBus // cross-device off_by planning for one render
+  kernels?: KernelMode // stock.convolver / stock.reverb inner loops: compiled "wasm" (default) or pure-"ts" reference
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
@@ -140,6 +142,7 @@ class Biq {
     this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
     this.a1 = (-2 * c) / a0; this.a2 = (1 - al) / a0
   }
+  coeffs(): number[] { return [this.b0, this.b1, this.b2, this.a1, this.a2] }
   /** Copy coefficients from a twin retuned with identical params (synth L/R share). */
   copyCoeffsFrom(o: Biq): void { this.b0 = o.b0; this.b1 = o.b1; this.b2 = o.b2; this.a1 = o.a1; this.a2 = o.a2 }
   run(x: number): number {
@@ -523,14 +526,10 @@ const FDN_MS = [31.7, 37.3, 41.9, 47.3, 53.9, 61.1, 67.7, 73.9] // base line len
 const ER_MS_L = [3.7, 8.9, 13.3, 19.1, 24.7, 31.3, 38.9, 47.9]
 const ER_MS_R = [5.3, 10.7, 15.9, 21.7, 28.1, 35.3, 43.1, 52.7]
 const ER_GAIN = [0.9, -0.8, 0.7, 0.62, -0.55, 0.48, -0.42, -0.36]
-const FDN_IN_M = [1, -1, 1, 1, -1, 1, -1, -1] // orthogonal Hadamard-row injection / readout signs
-const FDN_IN_S = [1, 1, -1, -1, -1, 1, 1, -1]
-const FDN_OUT_L = [1, 1, -1, -1, 1, 1, -1, -1]
-const FDN_OUT_R = [1, -1, -1, 1, 1, -1, -1, 1]
 const FDN_SIZE = (sr: number): number => Math.ceil(0.16 * sr) + 16 // 2x room * 73.9 ms + bump + 5 ms mod
 const REV_RING = (sr: number): number => Math.round(0.62 * sr) + 4 // 500 ms pre-delay + 2x room ER
 /** Heap bytes for one stock.reverb instance (bounce memory estimate). */
-export const reverbAllocationBytes = (sr: number): number => 8 * FDN_SIZE(sr) * 8 + 2 * REV_RING(sr) * 4
+export const reverbAllocationBytes = (sr: number): number => 8 * FDN_SIZE(sr) * 8 + 2 * REV_RING(sr) * 4 + 4 * FDN_CH * 8 * 2 + 65536 // + FDN/ER scratch + wasm page rounding
 
 const nextPrime = (n: number, used: Set<number>): number => {
   for (let c = Math.max(3, Math.round(n)); ; c++) {
@@ -541,15 +540,73 @@ const nextPrime = (n: number, used: Set<number>): number => {
   }
 }
 
-const reverbDevice = (p: Params, sr: number): Built => {
+const FDN_CH = 512 // frames per FDN kernel call (scratch is fixed-size)
+/** 8-line FDN late field: delay lines, damping state and per-block I/O live in one Heap (wasm or reference TS). */
+class FdnCore {
+  readonly heap: Heap
+  private readonly lines: Float64Array[]
+  private readonly state: Float64Array
+  readonly phase: Float64Array; readonly lp: Float64Array; readonly lenF: Float64Array; readonly gain: Float64Array
+  readonly mid: Float64Array; readonly side: Float64Array; readonly outL: Float64Array; readonly outR: Float64Array
+  private readonly d = new Float64Array(8)
+  private readonly N: number
+  constructor(N: number, mode?: KernelMode) {
+    this.N = N
+    const lay = new Layout()
+    const oLines = lay.reserve(8 * N * 8), oState = lay.reserve(FDN_STATE_BYTES), oIo = lay.reserve(4 * FDN_CH * 8)
+    this.heap = new Heap(lay, mode)
+    this.lines = Array.from({ length: 8 }, (_, k) => this.heap.f64(oLines + k * N * 8, N))
+    this.state = this.heap.f64(oState, 32)
+    this.phase = this.state.subarray(FDN_PHASE / 8, FDN_PHASE / 8 + 8); this.lp = this.state.subarray(FDN_LP / 8, FDN_LP / 8 + 8)
+    this.lenF = this.state.subarray(FDN_LEN / 8, FDN_LEN / 8 + 8); this.gain = this.state.subarray(FDN_GAIN / 8, FDN_GAIN / 8 + 8)
+    for (let k = 0; k < 8; k++) this.phase[k] = k / 8
+    const io = (i: number): Float64Array => this.heap.f64(oIo + i * FDN_CH * 8, FDN_CH)
+    this.mid = io(0); this.side = io(1); this.outL = io(2); this.outR = io(3)
+    this.lineBase = ptr(this.lines[0]!)
+  }
+  private readonly lineBase: number
+  dispose(): void { this.heap.dispose() }
+  /** Run n <= FDN_CH samples from write position wp; returns the new write position. */
+  run(n: number, wp: number, damp: number, modInc: number, modDepth: number): number {
+    const k = this.heap.k
+    if (k) return k.fdn(this.lineBase, ptr(this.state), ptr(this.mid), ptr(this.side), ptr(this.outL), ptr(this.outR), n, wp, this.N, damp, modInc, modDepth)
+    // pure-TS reference (the original per-sample loop)
+    const { N, lines, phase, lp, lenF, gain, d } = this
+    for (let i = 0; i < n; i++) {
+      const mid = this.mid[i]!, side = this.side[i]!
+      let wL = 0, wR = 0
+      for (let j = 0; j < 8; j++) {
+        phase[j] = (phase[j]! + modInc * (0.83 + 0.093 * j)) % 1
+        let rd = wp - (lenF[j]! + modDepth * Math.sin(2 * Math.PI * phase[j]!))
+        if (rd < 0) rd += N
+        const i0 = Math.floor(rd); const fr = rd - i0
+        const buf = lines[j]!
+        // Catmull-Rom cubic: far less in-loop HF loss than linear, so RT60 stays on target while modulated
+        const ym = buf[i0 === 0 ? N - 1 : i0 - 1]!; const y0 = buf[i0]!
+        const y1 = buf[i0 + 1 >= N ? i0 + 1 - N : i0 + 1]!; const y2 = buf[i0 + 2 >= N ? i0 + 2 - N : i0 + 2]!
+        const sm = y0 + fr * (0.5 * (y1 - ym) + fr * (ym - 2.5 * y0 + 2 * y1 - 0.5 * y2 + fr * (0.5 * (y2 - ym) + 1.5 * (y0 - y1))))
+        wL += FDN_OUT_L[j]! * sm; wR += FDN_OUT_R[j]! * sm
+        lp[j] += damp * (sm - lp[j]!)
+        d[j] = gain[j]! * lp[j]!
+      }
+      // fast Walsh-Hadamard, orthonormal (1/sqrt 8)
+      for (let h = 1; h < 8; h <<= 1)
+        for (let a = 0; a < 8; a += h << 1)
+          for (let b = a; b < a + h; b++) { const x0 = d[b]!, x1 = d[b + h]!; d[b] = x0 + x1; d[b + h] = x0 - x1 }
+      for (let j = 0; j < 8; j++) lines[j]![wp] = d[j]! * 0.35355339 + 0.5 * (mid * FDN_IN_M[j]! + side * FDN_IN_S[j]!)
+      wp = wp + 1 >= N ? 0 : wp + 1
+      this.outL[i] = wL; this.outR[i] = wR
+    }
+    return wp
+  }
+}
+
+const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   const N = FDN_SIZE(sr)
-  const lines = Array.from({ length: 8 }, () => new Float64Array(N))
-  const lp = new Float64Array(8) // in-loop damping state
-  const phase = Float64Array.from({ length: 8 }, (_, k) => k / 8)
-  const lenF = new Float64Array(8) // base delay per line (samples)
-  const gain = new Float64Array(8) // per-pass feedback gain for the requested RT60
-  const v = new Float64Array(8)
-  const d = new Float64Array(8)
+  const core = new FdnCore(N, options.kernels)
+  const { phase: _phase, lp: _lp, lenF, gain, mid: midBuf, side: sideBuf, outL, outR } = core
+  void _phase; void _lp
+  const erDL = new Float64Array(FDN_CH), erDR = new Float64Array(FDN_CH)
   let wp = 0
   const cut = [new Biq("hp", 200, 0.707, 0, sr), new Biq("hp", 200, 0.707, 0, sr)]
   const R = REV_RING(sr)
@@ -597,60 +654,46 @@ const reverbDevice = (p: Params, sr: number): Built => {
           erTapR[j] = Math.round((ER_MS_R[j]! * sr * room) / 1000)
         }
       }
-      for (let i = 0; i < l.length; i++) {
-        const dryL = l[i]!; const dryR = r[i]!
-        ringL[rp] = dryL; ringR[rp] = dryR
-        const at = (back: number): number => { const q = rp - back; return q < 0 ? q + R : q }
-        const xL = ringL[at(pre)]!; const xR = ringR[at(pre)]!
-        // early reflections: taps measured from the pre-delayed input, then damped + DC-blocked
-        let eL = 0; let eR = 0
-        for (let j = 0; j < 8; j++) {
-          eL += ER_GAIN[j]! * ringL[at(pre + erTapL[j]!)]!
-          eR += ER_GAIN[j]! * ringR[at(pre + erTapR[j]!)]!
+      for (let o = 0; o < l.length; o += FDN_CH) {
+        const n = Math.min(FDN_CH, l.length - o)
+        // pass 1: pre-delayed input -> mid/side, early reflections (damped + DC-blocked)
+        for (let i = 0; i < n; i++) {
+          ringL[rp] = l[o + i]!; ringR[rp] = r[o + i]!
+          const at = (back: number): number => { const q = rp - back; return q < 0 ? q + R : q }
+          const xL = ringL[at(pre)]!; const xR = ringR[at(pre)]!
+          let eL = 0; let eR = 0
+          for (let j = 0; j < 8; j++) {
+            eL += ER_GAIN[j]! * ringL[at(pre + erTapL[j]!)]!
+            eR += ER_GAIN[j]! * ringR[at(pre + erTapR[j]!)]!
+          }
+          rp = rp + 1 >= R ? 0 : rp + 1
+          erLp[0] += damp * (eL * 0.35 - erLp[0]!); erLp[1] += damp * (eR * 0.35 - erLp[1]!)
+          const dL = erLp[0]! - dcX[0]! + 0.995 * dcY[0]!; dcX[0] = erLp[0]!; dcY[0] = dL
+          const dR = erLp[1]! - dcX[1]! + 0.995 * dcY[1]!; dcX[1] = erLp[1]!; dcY[1] = dR
+          erDL[i] = dL; erDR[i] = dR
+          midBuf[i] = (xL + xR) * 0.5; sideBuf[i] = (xL - xR) * 0.5
         }
-        rp = rp + 1 >= R ? 0 : rp + 1
-        erLp[0] += damp * (eL * 0.35 - erLp[0]!); erLp[1] += damp * (eR * 0.35 - erLp[1]!)
-        const dL = erLp[0]! - dcX[0]! + 0.995 * dcY[0]!; dcX[0] = erLp[0]!; dcY[0] = dL
-        const dR = erLp[1]! - dcX[1]! + 0.995 * dcY[1]!; dcX[1] = erLp[1]!; dcY[1] = dR
-        // late field: modulated reads, damped feedback, orthonormal Hadamard mix, stereo injection
-        const mid = (xL + xR) * 0.5; const side = (xL - xR) * 0.5
-        let wL = 0; let wR = 0
-        for (let k = 0; k < 8; k++) {
-          phase[k] = (phase[k]! + modInc * (0.83 + 0.093 * k)) % 1
-          let rd = wp - (lenF[k]! + modDepth * Math.sin(2 * Math.PI * phase[k]!))
-          if (rd < 0) rd += N
-          const i0 = Math.floor(rd); const fr = rd - i0
-          const buf = lines[k]!
-          // Catmull-Rom cubic: far less in-loop HF loss than linear, so RT60 stays on target while modulated
-          const ym = buf[i0 === 0 ? N - 1 : i0 - 1]!; const y0 = buf[i0]!
-          const y1 = buf[i0 + 1 >= N ? i0 + 1 - N : i0 + 1]!; const y2 = buf[i0 + 2 >= N ? i0 + 2 - N : i0 + 2]!
-          const s = y0 + fr * (0.5 * (y1 - ym) + fr * (ym - 2.5 * y0 + 2 * y1 - 0.5 * y2 + fr * (0.5 * (y2 - ym) + 1.5 * (y0 - y1))))
-          v[k] = s
-          wL += FDN_OUT_L[k]! * s; wR += FDN_OUT_R[k]! * s
-          lp[k] += damp * (s - lp[k]!)
-          d[k] = gain[k]! * lp[k]!
+        // pass 2: late field (modulated reads, damped feedback, orthonormal Hadamard mix, stereo injection)
+        wp = core.run(n, wp, damp, modInc, modDepth)
+        // pass 3: early/late blend, low cut, width, dry/wet
+        for (let i = 0; i < n; i++) {
+          const dryL = l[o + i]!; const dryR = r[o + i]!
+          let wL = (outL[i]! * 0.7071 + erMix * erDL[i]!) * wetNorm; let wR = (outR[i]! * 0.7071 + erMix * erDR[i]!) * wetNorm
+          wL = cut[0].run(wL)
+          wR = cut[1].run(wR)
+          // Small cross-mix keeps the L/R wet pair partially correlated for mono input.
+          const blend = 0.18
+          const bL = wL * (1 - blend) + wR * blend
+          const bR = wR * (1 - blend) + wL * blend
+          const m = (bL + bR) / 2
+          const sd = ((bL - bR) / 2) * width
+          l[o + i] = dryL * (1 - mix) + mix * (m + sd)
+          r[o + i] = dryR * (1 - mix) + mix * (m - sd)
         }
-        // fast Walsh-Hadamard, orthonormal (1/sqrt 8)
-        for (let h = 1; h < 8; h <<= 1)
-          for (let a = 0; a < 8; a += h << 1)
-            for (let b = a; b < a + h; b++) { const x0 = d[b]!, x1 = d[b + h]!; d[b] = x0 + x1; d[b + h] = x0 - x1 }
-        for (let k = 0; k < 8; k++)
-          lines[k]![wp] = d[k]! * 0.35355339 + 0.5 * (mid * FDN_IN_M[k]! + side * FDN_IN_S[k]!)
-        wp = wp + 1 >= N ? 0 : wp + 1
-        wL = (wL * 0.7071 + erMix * dL) * wetNorm; wR = (wR * 0.7071 + erMix * dR) * wetNorm
-        wL = cut[0].run(wL)
-        wR = cut[1].run(wR)
-        // Small cross-mix keeps the L/R wet pair partially correlated for mono input.
-        const blend = 0.18
-        const bL = wL * (1 - blend) + wR * blend
-        const bR = wR * (1 - blend) + wL * blend
-        const m = (bL + bR) / 2
-        const sd = ((bL - bR) / 2) * width
-        l[i] = dryL * (1 - mix) + mix * (m + sd)
-        r[i] = dryR * (1 - mix) + mix * (m - sd)
       }
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 20) + num(p, "decayS", 1.5) * 1000 }),
+    dispose: () => core.dispose(),
   }
 }
 
@@ -1794,43 +1837,75 @@ class PartitionedConvolver {
   readonly irFrames: number
   private readonly size = PART * 2
   private readonly plan = fft2Plan(this.size)
-  // H[partition][bin] complex spectra, per output channel (2) x input channel (2)
-  private readonly spec: Float64Array[] // [outCh][part*size + bin*2 + (0=re,1=im)]
+  // All spectral state lives in one Heap so the wasm kernels and the TS reference share the exact layout.
+  private readonly heap: Heap
+  // H[partition][bin] complex spectra, per output channel (2): [part*size + bin*2 + (0=re,1=im)]
+  private readonly spec: Float64Array[]
   private readonly inHist: Float64Array[] // per input channel ring of past spectra blocks
-  private readonly blockRe = new Float64Array(this.size)
-  private readonly blockIm = new Float64Array(this.size)
-  private readonly accRe = new Float64Array(this.size)
-  private readonly accIm = new Float64Array(this.size)
+  private readonly blockRe: Float64Array
+  private readonly blockIm: Float64Array
+  private readonly accRe: Float64Array
+  private readonly accIm: Float64Array
+  private readonly rev: Uint32Array
+  private readonly cos: Float64Array
+  private readonly sin: Float64Array
   private histPos = 0
   private histFilled = 0
   tailFrames = 0
 
-  constructor(irL: Float64Array | Float32Array, irR: Float64Array | Float32Array) {
+  constructor(irL: Float64Array | Float32Array, irR: Float64Array | Float32Array, mode?: KernelMode) {
     this.irFrames = Math.max(1, irL.length)
     this.nParts = Math.ceil(this.irFrames / PART)
     this.tailFrames = Math.max(0, (this.nParts - 1) * PART + PART)
-    this.spec = []
-    for (let out = 0; out < 2; out++) this.spec.push(new Float64Array(this.nParts * this.size * 2))
-    this.inHist = [new Float64Array(this.nParts * this.size * 2), new Float64Array(this.nParts * this.size * 2)]
-    const re = new Float64Array(this.size), im = new Float64Array(this.size)
-    const zeroIn = (out: number, src: Float64Array | Float32Array): void => {
-      // one input channel feeds both outputs identically (mono IR duplicated): handled by caller
-      void out; void src
-    }
-    void zeroIn
-    // spectrums: output L <- input L*IR-L + input R*IR-R cross terms omitted for mono: we convolve each input channel with its own IR channel
+    const sz = this.size, big = this.nParts * sz * 2
+    const lay = new Layout()
+    const oRev = lay.reserve(sz * 4), oCos = lay.reserve(sz * 4), oSin = lay.reserve(sz * 4)
+    const oBlk = lay.reserve(sz * 8 * 4), oSpec = lay.reserve(big * 8 * 2), oHist = lay.reserve(big * 8 * 2)
+    this.heap = new Heap(lay, mode)
+    const h = this.heap
+    this.rev = h.u32(oRev, sz); this.cos = h.f64(oCos, sz / 2); this.sin = h.f64(oSin, sz / 2)
+    this.rev.set(this.plan.rev); this.cos.set(this.plan.cos); this.sin.set(this.plan.sin)
+    this.blockRe = h.f64(oBlk, sz); this.blockIm = h.f64(oBlk + sz * 8, sz)
+    this.accRe = h.f64(oBlk + sz * 16, sz); this.accIm = h.f64(oBlk + sz * 24, sz)
+    this.spec = [h.f64(oSpec, big), h.f64(oSpec + big * 8, big)]
+    this.inHist = [h.f64(oHist, big), h.f64(oHist + big * 8, big)]
     this.fillSpectrum(0, irL)
     this.fillSpectrum(1, irR)
   }
+  dispose(): void { this.heap.dispose() }
+  /** In-place FFT of (re, im): wasm kernel, or the pure-TS reference with identical twiddles. */
+  private fft(re: Float64Array, im: Float64Array, inverse: boolean): void {
+    const k = this.heap.k
+    if (k) k.fft(ptr(re), ptr(im), ptr(this.rev), ptr(this.cos), ptr(this.sin), this.size, inverse ? 1 : 0)
+    else fft2(re, im, this.plan, inverse)
+  }
   private fillSpectrum(out: number, ir: Float64Array | Float32Array): void {
-    const re = new Float64Array(this.size), im = new Float64Array(this.size)
+    const re = this.blockRe, im = this.blockIm
     for (let part = 0; part < this.nParts; part++) {
       re.fill(0); im.fill(0)
       const start = part * PART
       for (let i = 0; i < PART && start + i < ir.length; i++) re[i] = ir[start + i]!
-      fft2(re, im, this.plan, false)
+      this.fft(re, im, false)
       const dst = this.spec[out]!
       for (let b = 0; b < this.size; b++) { dst[(part * this.size + b) * 2] = re[b]!; dst[(part * this.size + b) * 2 + 1] = im[b]! }
+    }
+  }
+  /** Spectral multiply-accumulate of the input-spectrum history against the IR partitions into accRe/accIm. */
+  private mac(out: number): void {
+    const k = this.heap.k
+    if (k) { k.mac(ptr(this.inHist[out]!), ptr(this.spec[out]!), ptr(this.accRe), ptr(this.accIm), this.size, this.nParts, this.histPos, this.histFilled); return }
+    this.accRe.fill(0); this.accIm.fill(0)
+    const hist = this.inHist[out]!
+    const sp = this.spec[out]!
+    for (let lag = 0; lag < this.histFilled; lag++) {
+      const hi = ((this.histPos - 1 - lag) % this.nParts + this.nParts) % this.nParts
+      const baseH = hi * this.size * 2, baseS = lag * this.size * 2
+      for (let b = 0; b < this.size; b++) {
+        const hr = hist[baseH + b * 2]!, hi2 = hist[baseH + b * 2 + 1]!
+        const sr2 = sp[baseS + b * 2]!, si2 = sp[baseS + b * 2 + 1]!
+        this.accRe[b] = this.accRe[b]! + (hr * sr2 - hi2 * si2)
+        this.accIm[b] = this.accIm[b]! + (hr * si2 + hi2 * sr2)
+      }
     }
   }
   /** Push one PART-frame block (inL/inR), return wet block into outL/outR (length PART). */
@@ -1840,35 +1915,20 @@ class PartitionedConvolver {
       const src = ch === 0 ? inL : inR
       const re = this.blockRe, im = this.blockIm
       re.fill(0); im.fill(0)
-      // previous block stored in hist tail
       const hist = this.inHist[ch]!
-      // prev block is the last PART samples kept in a small time buffer
       const prev = this.prevBlock(ch)
       for (let i = 0; i < PART; i++) re[i] = prev[i]!
       for (let i = 0; i < PART; i++) re[PART + i] = src[i]!
-      fft2(re, im, this.plan, false)
+      this.fft(re, im, false)
       const pos = this.histPos
       for (let b = 0; b < this.size; b++) { hist[(pos * this.size + b) * 2] = re[b]!; hist[(pos * this.size + b) * 2 + 1] = im[b]! }
       this.setPrevBlock(ch, src)
     }
     this.histPos = (this.histPos + 1) % this.nParts
     if (this.histFilled < this.nParts) this.histFilled++
-    for (let out = 0; out < 2; out++) {
-      const inCh = out // L->Lp, R->Rp (mono source duplicated by caller)
-      this.accRe.fill(0); this.accIm.fill(0)
-      const hist = this.inHist[inCh]!
-      const sp = this.spec[out]!
-      for (let lag = 0; lag < this.histFilled; lag++) {
-        const hi = ((this.histPos - 1 - lag) % this.nParts + this.nParts) % this.nParts
-        const baseH = hi * this.size * 2, baseS = lag * this.size * 2
-        for (let b = 0; b < this.size; b++) {
-          const hr = hist[baseH + b * 2]!, hi2 = hist[baseH + b * 2 + 1]!
-          const sr2 = sp[baseS + b * 2]!, si2 = sp[baseS + b * 2 + 1]!
-          this.accRe[b] = this.accRe[b]! + (hr * sr2 - hi2 * si2)
-          this.accIm[b] = this.accIm[b]! + (hr * si2 + hi2 * sr2)
-        }
-      }
-      fft2(this.accRe, this.accIm, this.plan, true)
+    for (let out = 0; out < 2; out++) { // L->Lp, R->Rp (mono source duplicated by caller)
+      this.mac(out)
+      this.fft(this.accRe, this.accIm, true)
       const dst = out === 0 ? outL : outR
       for (let i = 0; i < PART; i++) dst[i] = this.accRe[PART + i]!
     }
@@ -1908,7 +1968,7 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
     }
     irL = apply(irL as Float64Array); irR = apply(irR as Float64Array); irFrames = irL.length
   }
-  const conv = new PartitionedConvolver(irL, irR)
+  const conv = new PartitionedConvolver(irL, irR, options.kernels)
   const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
   const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
   const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
@@ -1960,6 +2020,7 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
       }
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + (PRESET_TAIL_MS[preset] ?? 1800) * trim, peak }),
+    dispose: () => conv.dispose(),
   }
 }
 
@@ -2123,6 +2184,7 @@ const phaserDevice = (p: Params, sr: number): Built => {
 class Lr4 {
   private lo = [new Biq("lp", 1000, Math.SQRT1_2, 0, 48000), new Biq("lp", 1000, Math.SQRT1_2, 0, 48000)]
   private hi = [new Biq("hp", 1000, Math.SQRT1_2, 0, 48000), new Biq("hp", 1000, Math.SQRT1_2, 0, 48000)]
+  coeffs(): { lo: number[]; hi: number[] } { return { lo: this.lo[0]!.coeffs(), hi: this.hi[0]!.coeffs() } }
   set(hz: number, sr: number): void {
     for (const f of this.lo) f.set("lp", hz, Math.SQRT1_2, 0, sr)
     for (const f of this.hi) f.set("hp", hz, Math.SQRT1_2, 0, sr)
@@ -2133,7 +2195,48 @@ class Lr4 {
   allpass(x: number): number { return this.low(x) + this.high(x) }
 }
 
-const multibandDevice = (p: Params, sr: number): Built => {
+const MB_CH = 512 // frames per multiband kernel call
+/** Wasm multiband: biquad/envelope state lives in a Heap; coefficients come from the same Biq.set design as the TS reference. */
+class MultibandCore {
+  private readonly heap: Heap
+  private readonly st: Float64Array
+  private readonly l: Float64Array; private readonly r: Float64Array; readonly worst: Float64Array
+  private readonly probe = new Lr4()
+  constructor(mode?: KernelMode) {
+    const lay = new Layout()
+    const oSt = lay.reserve(MB_STATE_BYTES), oIo = lay.reserve(3 * MB_CH * 8)
+    this.heap = new Heap(lay, mode)
+    this.st = this.heap.f64(oSt, MB_STATE_BYTES / 8)
+    this.l = this.heap.f64(oIo, MB_CH); this.r = this.heap.f64(oIo + MB_CH * 8, MB_CH); this.worst = this.heap.f64(oIo + 2 * MB_CH * 8, MB_CH)
+  }
+  get active(): boolean { return this.heap.k !== null }
+  dispose(): void { this.heap.dispose() }
+  /** Crossover j retuned (state kept): every Lr4 that uses it, on both channels. */
+  setCrossover(j: number, nxo: number, hz: number, sr: number): void {
+    this.probe.set(hz, sr)
+    const { lo, hi } = this.probe.coeffs()
+    const ids = [j, ...Array.from({ length: j }, (_, i) => mbApId(i, j))]
+    for (let c = 0; c < 2; c++) for (const id of ids) for (let part = 0; part < 4; part++)
+      this.st.set(part < 2 ? lo : hi, mbBiq(c, id, part))
+    void nxo
+  }
+  setBand(i: number, thr: number, ratio: number, atkC: number, relC: number, makeup: number, live: boolean): void {
+    const o = MB_BAND + i * 8
+    this.st[o] = thr; this.st[o + 1] = 1 - 1 / Math.max(1, ratio); this.st[o + 2] = atkC; this.st[o + 3] = relC
+    this.st[o + 5] = makeup; this.st[o + 6] = live ? 1 : 0
+    this.st[o + 7] = thr > -119 ? 10 ** (thr / 20) * 0.99 : 0 // skip log10/pow when safely below threshold
+  }
+  red(i: number): number { return this.st[MB_RED + i]! }
+  /** Process up to MB_CH frames in place; `worst` receives the per-sample max band reduction. */
+  run(nb: number, l: Float32Array, r: Float32Array, off: number, n: number, mix: number): void {
+    this.l.set(l.subarray(off, off + n)); this.r.set(r.subarray(off, off + n))
+    const k = this.heap.k!
+    ;(nb === 4 ? k.mb4 : k.mb3)(ptr(this.st), ptr(this.l), ptr(this.r), ptr(this.worst), n, mix)
+    for (let i = 0; i < n; i++) { l[off + i] = this.l[i]!; r[off + i] = this.r[i]! }
+  }
+}
+
+const multibandDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   // Serial split: band i = LP_i(HP_{i-1}...HP_0 x); lower bands then run through the all-pass of every later
   // crossover so the unity-gain sum is magnitude-flat (phase-coherent) like a single LR4 pair.
   const xo = [0, 1].map(() => [0, 1, 2].map(() => new Lr4()))
@@ -2143,6 +2246,7 @@ const multibandDevice = (p: Params, sr: number): Built => {
   const red = [0, 0, 0, 0]
   const band = new Float64Array(8)
   let fKey = ""; let cKey = ""
+  const mbCore = new MultibandCore(options.kernels)
   return {
     id: "stock.multiband", type: "stock.multiband", params: p, latency: 0,
     process(l, r, ctx = {}) {
@@ -2157,6 +2261,7 @@ const multibandDevice = (p: Params, sr: number): Built => {
           xo[c]![j]!.set(xs[j]!, sr)
           for (let i = 0; i < j; i++) ap[c]![i]![j]!.set(xs[j]!, sr)
         }
+        if (mbCore.active) for (let j = 0; j < xs.length; j++) mbCore.setCrossover(j, xs.length, xs[j]!, sr)
       }
       const mix = clamp(num(p, "mix", 1), 0, 1)
       const gain = [1, 1, 1, 1]; const live = [false, false, false, false]
@@ -2173,6 +2278,19 @@ const multibandDevice = (p: Params, sr: number): Built => {
       const key = `${ck.join(";")}|${sr}`
       if (key !== cKey) { cKey = key; for (let i = 0; i < nb; i++) comps[i]!.refresh(bandP[i]!, sr) }
       const makeup = Array.from({ length: nb }, (_, i) => db(num(p, `band${i + 1}MakeupDb`, 0)))
+      if (mbCore.active) {
+        for (let i = 0; i < nb; i++) mbCore.setBand(i, bandP[i]!.thresholdDbfs as number, bandP[i]!.ratio as number,
+          coef(bandP[i]!.attackMs as number, sr), coef(bandP[i]!.releaseMs as number, sr), makeup[i]!, live[i]!)
+        for (let o = 0; o < l.length; o += MB_CH) {
+          const n = Math.min(MB_CH, l.length - o)
+          mbCore.run(nb, l, r, o, n, mix)
+          const meter = ctx.meter
+          if (meter) for (let s = Math.max(o, meter.from); s < Math.min(o + n, meter.until); s++)
+            meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, mbCore.worst[s - o]!)
+        }
+        for (let i = 0; i < nb; i++) red[i] = mbCore.red(i)
+        return
+      }
       let worst = 0
       for (let s = 0; s < l.length; s++) {
         for (let c = 0; c < 2; c++) {
@@ -2200,6 +2318,7 @@ const multibandDevice = (p: Params, sr: number): Built => {
       }
     },
     telemetry: () => ({ gainReductionDb: Math.max(...red), band1Db: red[0]!, band2Db: red[1]!, band3Db: red[2]!, band4Db: red[3]! }),
+    dispose: () => mbCore.dispose(),
   }
 }
 

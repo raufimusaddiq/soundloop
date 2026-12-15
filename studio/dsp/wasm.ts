@@ -166,6 +166,8 @@ export class WasmBuilder {
   memoryPages = 1
   memoryMaxPages = 1
   memoryBytes = 0
+  /** When set, linear memory is imported (caller-owned, any size >= 1 page) instead of declared. */
+  importMemory: { module: string; name: string } | undefined
   data: { offset: number; bytes: Uint8Array } | undefined
 
   typeIdx(params: number[], results: number[]): number {
@@ -196,9 +198,10 @@ export class WasmBuilder {
     for (const ft of this.types) t.push(0x60, ...uleb(ft.params.length), ...ft.params, ...uleb(ft.results.length), ...ft.results)
     pushAll(out, section(1, t))
     // import
-    if (this.imports.length) {
-      const im: number[] = [...uleb(this.imports.length)]
+    if (this.imports.length || this.importMemory) {
+      const im: number[] = [...uleb(this.imports.length + (this.importMemory ? 1 : 0))]
       for (const i of this.imports) { pushAll(im, str(i.module)); pushAll(im, str(i.name)); im.push(0x00); pushAll(im, uleb(i.typeIdx)) }
+      if (this.importMemory) { pushAll(im, str(this.importMemory.module)); pushAll(im, str(this.importMemory.name)); im.push(0x02, 0x00, 1) }
       pushAll(out, section(2, im))
     }
     // function
@@ -206,7 +209,7 @@ export class WasmBuilder {
     for (const f of this.funcs) pushAll(fn, uleb(f.typeIdx))
     pushAll(out, section(3, fn))
     // memory (min + max)
-    pushAll(out, section(5, [1, 0x01, ...uleb(this.memoryPages), ...uleb(this.memoryMaxPages)]))
+    if (!this.importMemory) pushAll(out, section(5, [1, 0x01, ...uleb(this.memoryPages), ...uleb(this.memoryMaxPages)]))
     // export
     const ex: number[] = [...uleb(this.exports.length)]
     for (const e of this.exports) { pushAll(ex, str(e.name)); ex.push(e.kind === "func" ? 0x00 : 0x02); pushAll(ex, uleb(e.index)) }

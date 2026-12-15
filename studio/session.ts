@@ -10,6 +10,7 @@ import { dirname, join } from "node:path"
 import { Project, canonical, validate } from "./project.ts"
 import type { Score } from "./types.ts"
 import type { Attribution } from "./packages.ts"
+import { buildDawproject, verifyDawproject, type DawprojectOptions } from "./dawproject.ts"
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 const HEX64 = /^[0-9a-f]{64}$/
@@ -354,4 +355,14 @@ export function importProject(text: string, dir: string): Project {
     throw e
   }
   return Project.open(dir)
+}
+/** Open-standard .dawproject of one revision (head by default): the archive, its summary and a decompress-and-parse verification. */
+export function exportDawproject(project: Project, opts: DawprojectOptions & { attributions?: Attribution[] } = {}) {
+  const revision = opts.revision ?? project.head()
+  const notices = (opts.attributions ?? []).map((a) => a.attribution).filter(Boolean)
+  const { archive, summary } = buildDawproject(project.read(revision), {
+    ...opts, revision, title: opts.title ?? project.dir.split(/[\/]/).pop(),
+    comment: [opts.comment, ...notices].filter(Boolean).join("; ") || undefined,
+  })
+  return { revision, archive, summary, verification: verifyDawproject(archive) }
 }
