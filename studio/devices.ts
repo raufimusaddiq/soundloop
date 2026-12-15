@@ -774,7 +774,7 @@ const synthDevice = (p: Params, sr: number): Built => {
 
 interface DrumVoice {
   start: number; age: number; life: number; f0: number; amp: number; ph: number
-  mode: string; phases: Float64Array | null; tone: Biq | null; velNorm: number
+  mode: string; phases: Float64Array | null; tone: Biq | null; velNorm: number; noiseSeed: number
 }
 
 const DRUM_HAT_RATIOS = [2, 3.01, 4.17, 5.43, 6.79, 8.21]
@@ -782,11 +782,8 @@ const DRUM_CLAP_BURSTS = [0, 0.009, 0.019, 0.030]
 
 const drumDevice = (p: Params, sr: number): Built => {
   let voices: DrumVoice[] = []
-  let seedState = 7
-  const noise = (): number => {
-    seedState = (Math.imul(seedState, 1664525) + 1013904223) >>> 0
-    return seedState / 2147483648 - 1
-  }
+  // Seed by hit order, then advance independently of other voices' block sizes.
+  let nextSeed = 7
   return {
     id: "stock.drum", type: "stock.drum", params: p, latency: 0,
     process(l, r, ctx = {}) {
@@ -816,8 +813,9 @@ const drumDevice = (p: Params, sr: number): Built => {
         const tone = toneHz > 0 ? new Biq("bp", toneHz, 1.2, 0, sr) : null
         voices.push({
           start, age, life, f0, amp: velNorm, ph: ((age * f0) / sr) % 1,
-          mode, phases, tone, velNorm,
+          mode, phases, tone, velNorm, noiseSeed: nextSeed,
         })
+        nextSeed = (nextSeed + 0x9e3779b9) >>> 0
       }
       const keep: DrumVoice[] = []
       const clapTau = Math.max(1, 0.008 * sr)
@@ -828,7 +826,8 @@ const drumDevice = (p: Params, sr: number): Built => {
         const nF = ndF * decayScale
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
           if (age >= v.life) break
-          const n = noise() // advance once per active sample (deterministic)
+          v.noiseSeed = (Math.imul(v.noiseSeed, 1664525) + 1013904223) >>> 0
+          const n = v.noiseSeed / 2147483648 - 1
           let s = 0
           if (v.mode === "clap") {
             let env = 0
