@@ -2394,6 +2394,7 @@ export class Soundloop {
     const wav = publish(p, artifact.data, "wav")
     const full = plan.tap === "master" && !plan.fromFrame && plan.frames > 0 && plan.untilFrame >= plan.scoreEndFrame
     if (full) progress.master({ audio: wav.id, frames: plan.frames, format, afterPreflight: checked })
+    else if (plan.tap === "master" && !plan.fromFrame && plan.frames > 0) progress.record("partialBounce", { audio: wav.id, frames: plan.frames, scoreEndFrame: plan.scoreEndFrame })
     return {
       revision, job: job.id, frames: plan.frames,
       fullMaster: full,

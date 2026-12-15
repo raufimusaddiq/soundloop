@@ -15,12 +15,16 @@ const delays = { string: 2400, comb: 2400, haas: 64, bodyA: 5, bodyB: 5 }
 function voice(v, p, s, d) {
   const hz = tune(v.freq, v.bend * 100)
   const period = v.sr / hz
+  // Per-voice pick variation (deterministic by slot, so repeated plucks rotate through slots and differ):
+  // slightly different pluck position, nail brightness and attack snap, so exposed repeats sound hand-played.
+  const vx = ((v.voiceId * 7 + 3) % 8) / 3.5 - 1
+  const vy = ((v.voiceId * 5 + 1) % 7) / 3 - 1
   // Pluck: a few milliseconds of low-passed noise; legato (hammer-on) is a soft finger tap.
-  const burst = Math.exp(-v.age * 450) * (v.legato > 0.5 ? 0.35 : 1)
-  s.pickLp += (whiteNoise() - s.pickLp) * (0.25 + 0.7 * p.brightness)
+  const burst = Math.exp(-v.age * 450 * (1 + 0.18 * vy)) * (v.legato > 0.5 ? 0.35 : 1)
+  s.pickLp += (whiteNoise() - s.pickLp) * clamp(0.25 + 0.7 * p.brightness + 0.07 * vx, 0.05, 0.98)
   const raw = s.pickLp * burst * (0.35 + 0.65 * v.vel)
   // Pick position: subtract the burst delayed by pos * period (comb notch).
-  const delayed = readDelay(d.comb, period * p.pickPosition)
+  const delayed = readDelay(d.comb, period * clamp(p.pickPosition * (1 + 0.15 * vx), 0.05, 0.5))
   writeDelay(d.comb, raw)
   const exc = raw - delayed
   // Held notes (or the sustain pedal) ring; otherwise the finger damps the string on release.

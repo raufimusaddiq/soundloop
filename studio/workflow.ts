@@ -35,6 +35,7 @@ type Evidence = {
   preflight: { blocked: boolean }
   latest: { audio: string }
   bounce: Master
+  partialBounce: { audio: string; frames: number; scoreEndFrame: number }
   review: Review
   verify: Verification
   sheet: { png: string }
@@ -107,6 +108,11 @@ export class Progress {
         blockers.push("Verify with maxTruePeakDbtp or maxSamplePeakDbfs")
       for (const v of verify.verdicts) if (v.status !== "pass") blockers.push(`${v.check}: ${v.status}`)
     }
+    // A bounce that stopped (untilFrame/maxSeconds) before the score's end is recorded as partial, not as a master.
+    const partial = missing.includes("bounce") ? this.read("partialBounce") : undefined
+    const bounceNote = !missing.includes("bounce") ? undefined
+      : partial ? `Only a partial bounce exists (${partial.frames} of ${partial.scoreEndFrame} frames; untilFrame ended before the score's last bar). Bounce again without untilFrame, or past the end`
+      : "No bounce exists for this revision"
     const completed = new Set<string>()
     for (const k of ["plan", "arrangement", "critique", "mix", "masking", "phase", "layers", "contribution"] as const)
       if (this.read(k)) completed.add(k)
@@ -124,6 +130,7 @@ export class Progress {
     const next = preflight?.blocked ? "preflight" : review?.railWindows ? "review" : missing[0] ?? (blockers.length ? "verify" : "deliver")
     return { revision: this.revision, audio: audio ?? null, completed: [...completed], missing, blockers, next,
       ready: !missing.length && !blockers.length, review, verify,
+      ...(bounceNote ? { bounceNote } : {}),
       readinessScope: "Technical checks only. Findings and custom review assessments are advisory.",
       creative: { rubricRun: review?.rubricRun ?? false, listening: "unknown", approval: "not assessed" },
       listening: "Audio and images supplied by tools do not establish that anyone listened." }
