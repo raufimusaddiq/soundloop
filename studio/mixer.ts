@@ -240,6 +240,7 @@ export function divisionMs(division: string, bpm: number): number {
 /** Error text for one param value against its spec; undefined when usable. */
 function paramError(p: ParamSpec, value: number | string | boolean | undefined, bpm: number): string | undefined {
   if (value === undefined) return undefined
+  if (p.name === "oversample" && typeof value === "boolean") return undefined // legacy bool: true -> 2x, false -> 1x
   if (p.unit === "bool")
     return typeof value === "boolean" ? undefined : `${p.name} ${String(value)} is not bool`
   if (p.auto === "step" && p.unit !== "bool") {
@@ -281,9 +282,9 @@ export function resolveParams(type: string, params: Params): Params {
 const num = (v: number | string | boolean | undefined, def: number): number =>
   typeof v === "number" && Number.isFinite(v) ? v : def
 
-/** stock.saturation oversample factor: the schema number quantised to 1 | 2 | 4. */
+/** stock.saturation oversample factor: the schema number quantised to 1 | 2 | 4; legacy booleans: true -> 2, false -> 1. */
 export const satOversample = (v: unknown): 1 | 2 | 4 =>
-  typeof v !== "number" || !(v >= 1.5) ? 1 : v < 3 ? 2 : 4
+  v === true ? 2 : typeof v !== "number" || !(v >= 1.5) ? 1 : v < 3 ? 2 : 4
 /** Half-band FIR half-length M (taps 2M+1). Latency in frames: 2x = M, 4x = 1.5 M (linear phase). */
 export const SAT_HALFBAND_M = 24
 export const satLatencyFrames = (os: 1 | 2 | 4): number => (os === 1 ? 0 : os === 2 ? SAT_HALFBAND_M : SAT_HALFBAND_M * 1.5)

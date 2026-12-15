@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { createDevice, type DeviceEvent } from "./devices.ts"
 import { impulseResponse } from "./hearing.ts"
 import { integrity } from "./lab.ts"
-import { describe as describeStock, satLatencyFrames, satOversample, STOCK_TYPES } from "./mixer.ts"
+import { describe as describeStock, satLatencyFrames, satOversample, STOCK_TYPES, validateMix } from "./mixer.ts"
 import { deviceCatalog } from "./host.ts"
 
 const SR = 48000
@@ -36,7 +36,7 @@ const maxDiff = (a: Float32Array, b: Float32Array): number => {
 }
 
 describe("P1-C all stock devices", () => {
-  test("21 stock types: catalog parity, finite, block-split invariant, integrity", () => {
+  test("22 stock types: catalog parity, finite, block-split invariant, integrity", () => {
     expect(STOCK_TYPES).toHaveLength(22)
     for (const t of ["stock.multiband", "stock.deesser", "stock.transient"]) expect(STOCK_TYPES).toContain(t)
     const catalog = deviceCatalog()
@@ -297,6 +297,21 @@ describe("P1-C stock.saturation oversampling", () => {
     let hi = 0, lo = 0
     for (let i = 12000; i < l.length; i++) { hi = Math.max(hi, l[i]!); lo = Math.min(lo, l[i]!) }
     expect(Math.abs(hi + lo)).toBeGreaterThan(0.02)
+  })
+  test("legacy boolean oversample: true -> 2x, false -> 1x (validates and renders)", () => {
+    expect(satOversample(true)).toBe(2)
+    expect(satOversample(false)).toBe(1)
+    for (const v of [1, 2, 4]) expect(satOversample(v)).toBe(v)
+    const src = sine(440, 0.1, 4800)
+    for (const [legacy, n] of [[true, 2], [false, 1]] as const) {
+      const a = run("stock.saturation", { mode: "tape", driveDb: 6, oversample: legacy }, src)
+      const b = run("stock.saturation", { mode: "tape", driveDb: 6, oversample: n }, src)
+      expect(a.dev.latency).toBe(satLatencyFrames(n))
+      expect(maxDiff(a.l, b.l)).toBe(0)
+    }
+    const score = { version: 1, bpm: 120, sections: [], patterns: [], tracks: [{ id: "t", name: "t", clips: [], output: "master" }],
+      devices: [{ id: "s", type: "stock.saturation", params: { oversample: true } }], chains: [{ id: "c", owner: "t", order: ["s"] }] }
+    expect(validateMix(score as never).filter((e) => /oversample/.test(e))).toEqual([])
   })
   test("mix stays time-aligned through oversampler latency; block-split invariant", () => {
     const src = sine(440, 0.1, 9600)

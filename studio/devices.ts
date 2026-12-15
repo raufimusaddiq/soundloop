@@ -1938,11 +1938,6 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
         preWp = (preWp + 1) % maxPre
         xL = lp[0].run(hp[0].run(xL)); xR = lp[1].run(hp[1].run(xR))
         inL[fill] = xL; inR[fill] = xR; fill++
-        if (fill === PART) {
-          conv.processBlock(inL, inR, wetL, wetR)
-          fill = 0
-          inL.fill(0); inR.fill(0)
-        }
         const wp = wetPos % PART
         wetPos++
         let wL = wetL[wp]!, wR = wetR[wp]!
@@ -1954,6 +1949,14 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
         l[i] = oL; r[i] = oR
         const a = Math.max(Math.abs(oL), Math.abs(oR))
         if (a > peak) peak = a
+        // Swap the wet block only after this sample was read: every output sample then comes from the same
+        // (previous) block, a uniform PART-frame delay. Doing it before the read made each 512th sample come
+        // from the new block, a 93.75 Hz seam impulse train that read as broadband hiss.
+        if (fill === PART) {
+          conv.processBlock(inL, inR, wetL, wetR)
+          fill = 0
+          inL.fill(0); inR.fill(0)
+        }
       }
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + (PRESET_TAIL_MS[preset] ?? 1800) * trim, peak }),
