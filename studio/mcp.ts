@@ -67,8 +67,9 @@ export async function dispatch(
       if (!Object.hasOwn(tools, p.name)) return fail(id, -32602, `Unknown tool: ${p.name}`)
       try {
         const raw = await call(p.name, (p.arguments ?? {}) as Record<string, unknown>)
-        // Explicit MCP projection: sanitize every public string before it leaves
-        // the server, including structuredContent and error text.
+        // Soundloop.call already redacts the whole tree once (cached roots).
+        // `sanitize` is kept for direct dispatch() callers/tests that pass a
+        // raw tool function; serve() no longer double-sanitizes.
         const scrub = (v: unknown): unknown => {
           if (!sanitize) return v
           if (typeof v === "string") return sanitize(v)

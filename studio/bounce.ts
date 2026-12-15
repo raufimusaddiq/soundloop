@@ -18,7 +18,8 @@
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
 import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
-import { compileDsl } from "./dsp/compiler.ts"
+import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
+import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { SAB_BYTES } from "./plugins/protocol.ts"
@@ -31,7 +32,7 @@ export const BLOCK_FRAMES = 256
 const DEFAULT_SAMPLE_RATE = 48000
 const MAX_SECONDS = 600 // ponytail: fixed wall bound on the render window
 const MAX_OUTPUT_BYTES = 512 * 1024 * 1024 // aggregate render memory budget (outputs + cache + delays)
-const YIELD_BLOCKS = 64 // yield to the host event loop every 64 blocks (~0.34 s of audio at 48 kHz)
+const YIELD_MS = 16 // yield by wall time (~16 ms), not block count: Windows setTimeout(0) costs ~1.5 ms
 
 const db = (d: number): number => 10 ** (d / 20)
 const msToFrames = (ms: number, sr: number): number => Math.max(0, Math.round((ms * sr) / 1000))
@@ -287,6 +288,7 @@ interface LaneState {
   lane: Lane
   spec: ParamSpec
   frames: number[]
+  cursor: number
 }
 function targetLanes(score: Score, bpm: number, sr: number, kind: string, id: string): LaneState[] {
   const out: LaneState[] = []
@@ -298,7 +300,7 @@ function targetLanes(score: Score, bpm: number, sr: number, kind: string, id: st
       name: t.parameter, unit: isGain ? "dB" : "pan",
       min: isGain ? -96 : -1, max: isGain ? 24 : 1, def: 0, auto: true,
     }
-    out.push({ lane, spec, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) })
+    out.push({ lane, spec, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)), cursor: 0 })
   }
   return out
 }
@@ -307,7 +309,7 @@ function sendLaneMap(score: Score, bpm: number, sr: number): Map<string, LaneSta
   for (const lane of score.automation ?? []) {
     if (lane.target?.kind !== "send" || lane.target.parameter !== "gainDb") continue
     const spec: ParamSpec = { name: "gainDb", unit: "dB", min: -96, max: 24, def: 0, auto: true }
-    const ls: LaneState = { lane, spec, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
+    const ls: LaneState = { lane, spec, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)), cursor: 0 }
     const a = byId.get(lane.target.id)
     if (a) a.push(ls)
     else byId.set(lane.target.id, [ls])
@@ -367,28 +369,30 @@ function panGains(pan: number): [number, number] {
   return [Math.min(1, 1 - p), Math.min(1, 1 + p)]
 }
 
-/** Lane value at a frame. undefined = the patch holds (before the first point). */
+/** Lane value at a frame. undefined = the patch holds (before the first point).
+ *  Cursor advances monotonically in render order; backward probes resync. */
 function evalLane(ls: LaneState, frame: number): number | undefined {
   const { lane, frames } = ls
   const pts = lane.points
   if (pts.length === 0) return undefined
-  if (frame < frames[0]) return undefined
-  if (frame >= frames[frames.length - 1]) return pts[pts.length - 1].value // hold last
-  for (let k = 0; k + 1 < frames.length; k++) {
-    if (frame < frames[k + 1]) {
-      const curve = lane.curve as string
-      if (curve === "step" || curve === "hold") return pts[k].value
-      const fa = frames[k]
-      const fb = frames[k + 1]
-      const t = fb > fa ? (frame - fa) / (fb - fa) : 1
-      let u = t
-      if (curve === "scurve") u = t * t * (3 - 2 * t)
-      else if (curve === "exp") u = (Math.exp(4 * t) - 1) / (Math.exp(4) - 1)
-      else if (curve === "log") u = Math.log1p(15 * t) / Math.log(16)
-      return pts[k].value + (pts[k + 1].value - pts[k].value) * u
-    }
+  if (frame < frames[0]) { ls.cursor = 0; return undefined }
+  if (frame >= frames[frames.length - 1]) { ls.cursor = pts.length - 1; return pts[pts.length - 1].value }
+  let k = ls.cursor
+  if (k < 0 || k >= frames.length - 1 || frame < frames[k] || frame >= frames[k + 1]) {
+    k = 0
+    while (k + 1 < frames.length && frame >= frames[k + 1]) k++
   }
-  return pts[pts.length - 1].value
+  ls.cursor = k
+  const curve = lane.curve as string
+  if (curve === "step" || curve === "hold") return pts[k].value
+  const fa = frames[k]
+  const fb = frames[k + 1]
+  const t = fb > fa ? (frame - fa) / (fb - fa) : 1
+  let u = t
+  if (curve === "scurve") u = t * t * (3 - 2 * t)
+  else if (curve === "exp") u = (Math.exp(4 * t) - 1) / (Math.exp(4) - 1)
+  else if (curve === "log") u = Math.log1p(15 * t) / Math.log(16)
+  return pts[k].value + (pts[k + 1].value - pts[k].value) * u
 }
 
 function mapLaneValue(ls: LaneState, value: number): number {
@@ -509,7 +513,7 @@ function buildStates(
       const lanes: LaneState[] = gd.automation.map((lane): LaneState => {
         const p = specs.find((x) => x.name === lane.parameter)
         if (p === undefined || lane.parameter === undefined) throw new Error(`automation ${lane.id}: unknown parameter ${lane.parameter} on ${gd.type}`)
-        return { lane, spec: p, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
+        return { lane, spec: p, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)), cursor: 0 }
       })
       let sidechain: SidechainState | undefined
       if (gd.key !== undefined) {
@@ -641,8 +645,13 @@ function nodeFaderAt(st: NodeState, frame: number): [number, number] {
   return [f * pl, f * pr]
 }
 
-/** Timed per-sample parameter events for one device in this render block. */
-function deviceParamEvents(pe: PipelineEntry, blockStart: number, n: number): ParamEvent[] | undefined {
+/** Timed per-sample parameter events for one device in this render block.
+ *  Exact per-sample values are a Tear invariant (freeze recall <1e-6), so no
+ *  quantization here; the win comes from the evalLane cursor + dirty-checked
+ *  refresh() in stock devices (eq/delay/reverb/compressor). */
+function deviceParamEvents(
+  pe: PipelineEntry, blockStart: number, n: number,
+): ParamEvent[] | undefined {
   if (pe.lanes.length === 0) return undefined
   const events: ParamEvent[] = []
   for (const ls of pe.lanes) {
@@ -832,7 +841,7 @@ function delayMaxMs(
     if (lane.parameter !== "time") continue
     for (const pt of lane.points ?? []) {
       if (!Number.isFinite(pt.value)) continue
-      const ms = mapLaneValue({ lane, spec, frames: [] }, pt.value)
+      const ms = mapLaneValue({ lane, spec, frames: [], cursor: 0 }, pt.value)
       if (ms > maxMs) maxMs = ms
     }
   }
@@ -883,12 +892,12 @@ function estimateDeviceMemory(
   let pluginBytes = 0
   let effectBytes = 0
   const add = (
-    gd: { type: string; params: Record<string, unknown>; source?: string; automation?: readonly Lane[] },
+    gd: { type: string; params: Record<string, unknown>; source?: string; patch?: string; automation?: readonly Lane[] },
     factor: number,
   ): void => {
     if (gd.type === "dsl") {
       try {
-        const r = compileDsl(gd.source ?? "")
+        const r = compileDsl(normalizeNewlines(resolveDeviceSource(gd.source, gd.patch) ?? ""))
         if (r.ok) dslBytes += r.compiled.layout.pages * 65536 * factor
       } catch { /* validated elsewhere */ }
       return
@@ -1138,9 +1147,13 @@ async function runRender(
       }
     }
 
+    let lastYield = performance.now()
     for (let blockStart = 0, bi = 0; blockStart < end; blockStart += BLOCK_FRAMES, bi++) {
       options.signal?.throwIfAborted()
-      if (bi > 0 && bi % YIELD_BLOCKS === 0) await yieldToHost()
+      if (bi > 0) {
+        const now = performance.now()
+        if (now - lastYield >= YIELD_MS) { lastYield = now; await yieldToHost() }
+      }
       const n = Math.min(BLOCK_FRAMES, end - blockStart)
       for (const id of graph.order) {
         const st = states.get(id)!
@@ -1508,7 +1521,13 @@ export class TapMetricsAccumulator {
     for (let j = 0; j < taps; j++) {
       const idx = i + j - 6
       // Zero-pad outside [0, n) exactly like perception's delivery meter.
-      const x = idx < 0 || idx >= n ? 0 : ring[((idx % taps) + taps) % taps]!
+      // ponytail: taps=12, idx in [-6, n+6); branch-wrap beats double-modulo.
+      let x = 0
+      if (idx >= 0 && idx < n) {
+        let q = idx % taps
+        if (q < 0) q += taps
+        x = ring[q]!
+      }
       y1 += p1[j]! * x; y2 += p2[j]! * x; y3 += p3[j]! * x
     }
     const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)

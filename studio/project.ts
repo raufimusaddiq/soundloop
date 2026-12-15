@@ -108,6 +108,18 @@ interface Manifest {
   requests: Record<string, { hash: string; revision: string }>
 }
 
+// ponytail: rolling window of the most recent 1000 idempotence records keeps
+// project.json bounded; older requestIds simply re-execute (idempotent by
+// content hash + stale-revision guard). Raise only if retries older than
+// 1000 edits must replay.
+const MAX_REQUESTS = 1000
+function pruneRequests(m: Manifest): void {
+  const keys = Object.keys(m.requests)
+  if (keys.length <= MAX_REQUESTS) return
+  const keep = new Set(keys.slice(-MAX_REQUESTS))
+  for (const k of keys) if (!keep.has(k)) delete m.requests[k]
+}
+
 function getRows(score: Score, kind: EntityKind): Named[] {
   return (score[FIELD[asKind(kind)]] as Named[] | undefined) ?? []
 }
@@ -499,6 +511,7 @@ export class Project {
         if (publishAsset(this.dir, asset, options.onPublish)) published.push(asset.hash)
       if (canonical(next) === canonical(current)) {
         m.requests[requestId] = { hash, revision: base }
+        pruneRequests(m)
         this.saveManifest(m)
         return base
       }
@@ -515,6 +528,7 @@ export class Project {
       pendingRevision = revision
       m.head = revision
       m.requests[requestId] = { hash, revision }
+      pruneRequests(m)
       this.saveManifest(m)
       createdRevision = undefined
       pendingRevision = undefined

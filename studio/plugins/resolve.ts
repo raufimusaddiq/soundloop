@@ -52,9 +52,10 @@ export function hashBinaryFile(path: string): string {
   const st = statSync(real, { bigint: true })
   const key = `${st.dev}\0${st.size}\0${st.mtimeNs}\0${st.ctimeNs}\0${st.ino}`
   const cached = digestCache.get(real)
-  if (cached && cached.key === key) return cached.digest
+  if (cached && cached.key === key) { digestCache.delete(real); digestCache.set(real, cached); return cached.digest }
   const digest = createHash("sha256").update(readFileSync(real)).digest("hex")
   digestCache.set(real, { key, digest })
+  if (digestCache.size > 256) digestCache.delete(digestCache.keys().next().value!)
   return digest
 }
 

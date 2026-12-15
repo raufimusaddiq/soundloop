@@ -9,7 +9,7 @@ const reviewChecks = ["sheet", "inspect", "fingerprint", "translation", "critiqu
 export const stages = [
   { tool: "preflight", purpose: "Check the written score and brief before rendering", optional: ["arrangement", "critique"] },
   { tool: "bounce", purpose: "Render the full master from frame zero after preflight", optional: ["plan", "mix"] },
-  { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together",
+  { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together. sectionBars entries may be {bar, role} (breakdown/outro/intro/drop/bridge/chorus); quiet roles suppress lift warnings. compare accepts a/b aliases and summaryOnly.",
     includes: reviewChecks,
     optional: ["impact", "transients", "phase", "masking", "audition", "compare"] },
   { tool: "verify", purpose: "Check the reviewed WAV against delivery limits including a peak ceiling" },

@@ -4,7 +4,8 @@
 // automates without resetting filter/buffer/voice state.
 import type { Device as ScoreDevice, Params } from "./types.ts"
 import { describe, divisionMs, resolveParams, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
-import { createDslDevice } from "./dsp/device.ts"
+import { createDslDevice, resolveDeviceSource } from "./dsp/device.ts"
+import { normalizeNewlines } from "./dsp/compiler.ts"
 import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
@@ -13,6 +14,7 @@ export interface DeviceBuildOptions {
   binaryDigest?: string
   id?: string
   source?: string
+  patch?: string
   plugin?: string
   state?: string
   plugins?: PluginRuntimeOptions
@@ -74,16 +76,17 @@ class Biq {
     const w = (2 * Math.PI * clamp(hz, 10, sr * 0.49)) / sr
     const c = Math.cos(w)
     const al = Math.sin(w) / (2 * Math.max(q, 0.05))
-    const A = db(gainDb)
     let b0 = 1, b1 = 0, b2 = 0
     if (type === "hp") { b0 = b2 = (1 + c) / 2; b1 = -(1 + c) }
     else if (type === "lp") { b0 = b2 = (1 - c) / 2; b1 = 1 - c }
     else if (type === "bp") { b0 = al; b1 = 0; b2 = -al }
-    else { b0 = 1 + al * A; b2 = 1 - al * A; b1 = -2 * c } // peaking bell
+    else { const A = db(gainDb); b0 = 1 + al * A; b2 = 1 - al * A; b1 = -2 * c } // peaking bell
     const a0 = 1 + al
     this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
     this.a1 = (-2 * c) / a0; this.a2 = (1 - al) / a0
   }
+  /** Copy coefficients from a twin retuned with identical params (synth L/R share). */
+  copyCoeffsFrom(o: Biq): void { this.b0 = o.b0; this.b1 = o.b1; this.b2 = o.b2; this.a1 = o.a1; this.a2 = o.a2 }
   run(x: number): number {
     const y = this.b0 * x + this.b1 * this.x1 + this.b2 * this.x2 - this.a1 * this.y1 - this.a2 * this.y2
     this.x2 = this.x1; this.x1 = x; this.y2 = this.y1; this.y1 = y
@@ -209,9 +212,13 @@ const eqDevice = (p: Params, sr: number): Built => {
   const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
   const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
   const bell = [new Biq("bell", 1000, 1, 0, sr), new Biq("bell", 1000, 1, 0, sr)]
+  let lastKey = ""
   const refresh = (): void => {
     const hpHz = num(p, "hpHz", 20); const lpHz = num(p, "lpHz", 20000)
     const bHz = num(p, "bellHz", 1000); const bQ = num(p, "bellQ", 1); const bG = num(p, "bellGainDb", 0)
+    const key = `${hpHz}|${lpHz}|${bHz}|${bQ}|${bG}`
+    if (key === lastKey) return
+    lastKey = key
     for (let c = 0; c < 2; c++) {
       hp[c].set("hp", hpHz, 0.707, 0, sr)
       lp[c].set("lp", lpHz, 0.707, 0, sr)
@@ -236,10 +243,12 @@ const eqDevice = (p: Params, sr: number): Built => {
 
 const compDevice = (p: Params, sr: number): Built => {
   const comp = new Compressor(p, sr)
+  let compKey = ""
   return {
     id: "stock.compressor", type: "stock.compressor", params: p, latency: 0,
     process(l, r, ctx = {}) {
-      comp.refresh(p, sr)
+      const ckey = `${num(p, "thresholdDbfs", -18)}|${num(p, "ratio", 4)}|${num(p, "kneeDb", 0)}|${num(p, "detectorHpHz", 0)}|${num(p, "attackMs", 10)}|${num(p, "releaseMs", 120)}|${sr}`
+      if (ckey !== compKey) { compKey = ckey; comp.refresh(p, sr) }
       const mix = clamp(num(p, "mix", 1), 0, 1)
       const makeup = db(num(p, "makeupDb", 0))
       const key = ctx.sidechain?.[0] ?? l
@@ -277,6 +286,7 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
   let echoMs = num(p, "time", 250)
   let started = false
   let currentDelay = 0 // assigned from actual tempo on first process
+  let filtKey = ""
   const smoothCoef = 1 - Math.exp(-1 / (0.005 * sr)) // 5 ms glide
   const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
   const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
@@ -301,10 +311,14 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
       if (target > bufL.length - 1) grow(target)
       if (!started) { currentDelay = target; started = true }
       const cap = bufL.length
-      hp[0].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
-      hp[1].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
-      lp[0].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
-      lp[1].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
+      const fk = `${num(p, "hpHz", 20)}|${num(p, "lpHz", 20000)}`
+      if (fk !== filtKey) {
+        filtKey = fk
+        hp[0].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
+        hp[1].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
+        lp[0].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
+        lp[1].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
+      }
       const feedback = clamp(num(p, "feedback", 0.3), 0, 0.95)
       const pingpong = bool(p, "pingPong", false)
       const mix = clamp(num(p, "mix", 1), 0, 1)
@@ -372,6 +386,8 @@ const reverbDevice = (p: Params, sr: number): Built => {
   const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
   const preL = new Float32Array(maxPre); const preR = new Float32Array(maxPre)
   let preWp = 0
+  let revKey = ""
+  let revNorm = 1
   return {
     id: "stock.reverb", type: "stock.reverb", params: p, latency: 0, // pre-delay and tail are musical
     process(l, r) {
@@ -386,27 +402,32 @@ const reverbDevice = (p: Params, sr: number): Built => {
       // dampingDb -> high-frequency one-pole cutoff (more dB = darker)
       const fc = clamp(20000 * 10 ** (-dampingDb / 20), 200, 20000)
       const damp = dampingDb <= 0 ? 1 : clamp(1 - Math.exp((-2 * Math.PI * fc) / sr), 0.001, 1)
-      let energy = 0
-      for (let k = 0; k < COMB.length; k++) {
-        const lenL = Math.max(8, Math.round(COMB[k]! * scale))
-        const lenR = Math.max(8, Math.round((COMB[k]! + SPREAD) * scale))
-        const fbL = 10 ** ((-3 * (lenL / sr)) / decay)
-        const fbR = 10 ** ((-3 * (lenR / sr)) / decay)
-        const cL = combsL[k]!; const cR = combsR[k]!
-        cL.setLen(lenL); cL.fb = fbL; cL.damp = damp
-        cR.setLen(lenR); cR.fb = fbR; cR.damp = damp
-        energy += 1 / Math.max(1e-6, 1 - fbL * fbL)
+      const key = `${decay}|${damp}|${lowCut}|${plate ? 1 : 0}`
+      if (key !== revKey) {
+        revKey = key
+        let energy = 0
+        for (let k = 0; k < COMB.length; k++) {
+          const lenL = Math.max(8, Math.round(COMB[k]! * scale))
+          const lenR = Math.max(8, Math.round((COMB[k]! + SPREAD) * scale))
+          const fbL = 10 ** ((-3 * (lenL / sr)) / decay)
+          const fbR = 10 ** ((-3 * (lenR / sr)) / decay)
+          const cL = combsL[k]!; const cR = combsR[k]!
+          cL.setLen(lenL); cL.fb = fbL; cL.damp = damp
+          cR.setLen(lenR); cR.fb = fbR; cR.damp = damp
+          energy += 1 / Math.max(1e-6, 1 - fbL * fbL)
+        }
+        for (let k = 0; k < AP.length; k++) {
+          const len = Math.max(4, Math.round(AP[k]! * scale))
+          apsL[k]!.setLen(len); apsL[k]!.g = 0.5
+          apsR[k]!.setLen(len); apsR[k]!.g = 0.5
+        }
+        // Keep a white-noise burst's wet energy near its dry energy (RT60 decay);
+        // 1.5 compensates the damping and low-cut bands removed from the tail.
+        revNorm = 1.5 / Math.sqrt(Math.max(energy, 1e-9))
+        cut[0].set("hp", lowCut, 0.707, 0, sr)
+        cut[1].set("hp", lowCut, 0.707, 0, sr)
       }
-      for (let k = 0; k < AP.length; k++) {
-        const len = Math.max(4, Math.round(AP[k]! * scale))
-        apsL[k]!.setLen(len); apsL[k]!.g = 0.5
-        apsR[k]!.setLen(len); apsR[k]!.g = 0.5
-      }
-      // Keep a white-noise burst's wet energy near its dry energy (RT60 decay);
-      // 1.5 compensates the damping and low-cut bands removed from the tail.
-      const norm = 1.5 / Math.sqrt(Math.max(energy, 1e-9))
-      cut[0].set("hp", lowCut, 0.707, 0, sr)
-      cut[1].set("hp", lowCut, 0.707, 0, sr)
+      const norm = revNorm
       for (let i = 0; i < l.length; i++) {
         const dryL = l[i]!; const dryR = r[i]!
         preL[preWp] = dryL; preR[preWp] = dryR
@@ -488,7 +509,6 @@ const limiterDevice = (p: Params, sr: number): Built => {
   const size = maxLook + 2 * TRUE_PEAK_TAPS + 16
   const ringL = new Float32Array(size)
   const ringR = new Float32Array(size)
-  const req = new Float32Array(size) // required linear gain per meter centre
   const dqIdx: number[] = []
   const dqVal: number[] = []
   let dqHead = 0
@@ -498,7 +518,9 @@ const limiterDevice = (p: Params, sr: number): Built => {
   let grPeak = 0 // device lifetime peak reduction, positive dB
   const sampleAt = (ring: Float32Array, idx: number): number => {
     if (idx < 0) return 0
-    return ring[((idx % size) + size) % size]!
+    let q = idx % size
+    if (q < 0) q += size
+    return ring[q]!
   }
   // Interpolated true-peak magnitude at integer meter centre i, using the exact
   // polyphase kernels shared with perception's BS.1770 true-peak meter.
@@ -551,7 +573,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
       let blockGr = 0
       for (let i = 0; i < l.length; i++) {
         const xL = l[i]! * inG; const xR = r[i]! * inG
-        const slot = ((nAbs % size) + size) % size
+        const slot = nAbs % size
         ringL[slot] = xL; ringR[slot] = xR
         if (look > 0) {
           // Newly complete meter centre i = nAbs - 5 (samples i-6..i+5 known).
@@ -559,7 +581,6 @@ const limiterDevice = (p: Params, sr: number): Built => {
           if (iNew >= 0) {
             const pk = centredPeak(iNew)
             const need = pk > ceiling ? ceiling / pk : 1
-            req[((iNew % size) + size) % size] = need
             pushTarget(iNew, need)
           }
           const m = nAbs - look
@@ -612,6 +633,10 @@ interface SynthVoice {
   detune: Float64Array; panL: Float64Array; panR: Float64Array
   lfoPhase: number; lfoHold: number; lfoSeed: number
   filtL: Biq; filtR: Biq
+  /** Velocity-folded static cutoff (velCutoff is per-voice constant). */
+  velCut: number
+  lastCut: number
+  ctrlCountdown: number
 }
 
 const synthHeld = (age: number, aF: number, dF: number, sus: number): number => {
@@ -705,7 +730,8 @@ const synthDevice = (p: Params, sr: number): Built => {
       const velCutoff = num(p, "velCutoff", 0)
       const pitchEnvAmount = num(p, "pitchEnvAmount", 0)
       const pitchEnvDecayF = Math.max(1, (num(p, "pitchEnvDecayMs", 100) * sr) / 1000)
-      const modulated = filterEnvAmount !== 0 || (lfoDest === "cutoff" && lfoAmount !== 0) || velCutoff !== 0
+      // velCutoff is constant per voice: fold it at note-on, not per-sample.
+      const modulated = filterEnvAmount !== 0 || (lfoDest === "cutoff" && lfoAmount !== 0)
       const osc2Ratio = 2 ** (osc2Detune / 1200)
       for (const ev of ctx.events ?? []) {
         const start = Math.round(ev.offset)
@@ -740,6 +766,7 @@ const synthDevice = (p: Params, sr: number): Built => {
         const fD = Math.max(0, num(p, "filterDecayS", 0.1) * sr)
         const fSus = clamp(num(p, "filterSustain", 0), 0, 1)
         const fR = Math.max(0, num(p, "filterReleaseS", 0.2) * sr)
+        const velCut = velCutoff !== 0 ? clamp(cutoff * 2 ** ((velCutoff * (velNorm - 1)) / 1200), 20, sr * 0.49) : cutoff
         const v: SynthVoice = {
           start, age, life: 0,
           dur, amp: velNorm ** 2, velNorm,
@@ -750,8 +777,9 @@ const synthDevice = (p: Params, sr: number): Built => {
           detune, panL, panR,
           lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (start + 1)) >>> 0,
           lfoHold: ((0x9e3779b9 ^ (start + 1)) >>> 0) / 2147483648 - 1,
-          filtL: new Biq(filterMode, cutoff, q, 0, sr),
-          filtR: new Biq(filterMode, cutoff, q, 0, sr),
+          filtL: new Biq(filterMode, velCut, q, 0, sr),
+          filtR: new Biq(filterMode, velCut, q, 0, sr),
+          velCut, lastCut: velCut, ctrlCountdown: 0,
         }
         v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
         voices.push(v)
@@ -761,8 +789,8 @@ const synthDevice = (p: Params, sr: number): Built => {
       const unisonNorm = unison > 1 ? 1 / Math.sqrt(unison) : 1
       for (const v of voices) {
         if (!modulated) {
-          v.filtL.set(filterMode, cutoff, q, 0, sr)
-          v.filtR.set(filterMode, cutoff, q, 0, sr)
+          // Shared L/R coefficients: retune once, copy to the twin.
+          if (v.lastCut !== v.velCut) { v.lastCut = v.velCut; v.filtL.set(filterMode, v.velCut, q, 0, sr); v.filtR.copyCoeffsFrom(v.filtL) }
         }
         let age = v.age
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
@@ -790,18 +818,24 @@ const synthDevice = (p: Params, sr: number): Built => {
           let pw = pulseWidth
           if (lfoDest === "pulseWidth" && lfoAmount !== 0)
             pw = clamp(pulseWidth + (lfoAmount / 1200) * lfo * 0.45, 0.05, 0.95)
-          // Filter
+          // Filter: control-rate retune (every 16 samples or on material change).
           if (modulated) {
-            let cut = cutoff
-            if (velCutoff !== 0) cut *= 2 ** ((velCutoff * (v.velNorm - 1)) / 1200)
-            if (lfoDest === "cutoff" && lfoAmount !== 0) cut *= 2 ** ((lfo * lfoAmount) / 1200)
-            if (filterEnvAmount !== 0) {
-              const fenv = synthEnvAt(age, v.dur, v.fA, v.fD, v.fSus, v.fR)
-              cut += filterEnvAmount * fenv
-            }
-            cut = clamp(cut, 20, sr * 0.49)
-            v.filtL.set(filterMode, cut, q, 0, sr)
-            v.filtR.set(filterMode, cut, q, 0, sr)
+            if (v.ctrlCountdown <= 0) {
+              let cut = v.velCut
+              let need = false
+              if (lfoDest === "cutoff" && lfoAmount !== 0) { cut *= 2 ** ((lfo * lfoAmount) / 1200); need = true }
+              if (filterEnvAmount !== 0) {
+                const fenv = synthEnvAt(age, v.dur, v.fA, v.fD, v.fSus, v.fR)
+                cut += filterEnvAmount * fenv; need = true
+              }
+              cut = clamp(cut, 20, sr * 0.49)
+              if (need && Math.abs(cut - v.lastCut) > Math.max(1, v.lastCut * 0.01)) {
+                v.lastCut = cut
+                v.filtL.set(filterMode, cut, q, 0, sr)
+                v.filtR.copyCoeffsFrom(v.filtL)
+              }
+              v.ctrlCountdown = 16
+            } else v.ctrlCountdown--
           }
           let rawL = 0; let rawR = 0
           const subInc = (baseF * 0.5 * pitchMul) / sr
@@ -1184,10 +1218,6 @@ const tapeDevice = (p: Params, sr: number): Built => {
   let lpL = 0; let lpR = 0
   let seedL = 0x1234567
   let seedR = 0x89abcdef
-  const hiss = (seed: number): [number, number] => {
-    const s = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-    return [s, s / 2147483648 - 1]
-  }
   return {
     id: "stock.tape", type: "stock.tape", params: p, latency: 0,
     process(l, r) {
@@ -1202,25 +1232,40 @@ const tapeDevice = (p: Params, sr: number): Built => {
       const toneHz = clamp(num(p, "toneHz", 20000), 500, 20000)
       const tk = 1 - Math.exp((-2 * Math.PI * toneHz) / sr)
       const baseMs = 2 + wowDepth + flutDepth
+      const idle = driveDb === 0 && hissLevel === 0 && wowDepth === 0 && flutDepth === 0
       for (let i = 0; i < l.length; i++) {
         let xL = l[i]!; let xR = r[i]!
         if (driveDb > 0) {
           xL = Math.tanh(xL * drive) / norm
           xR = Math.tanh(xR * drive) / norm
         }
+        if (idle) {
+          // Fixed 2 ms delay + tone LP only (wow/flutter/hiss all zero).
+          bufL[wp] = xL; bufR[wp] = xR
+          const yL = chorusRead(bufL, wp - (baseMs * sr) / 1000)
+          const yR = chorusRead(bufR, wp - (baseMs * sr) / 1000)
+          lpL += tk * (yL - lpL); lpR += tk * (yR - lpR)
+          l[i] = lpL; r[i] = lpR
+          wp = (wp + 1) % size
+          continue
+        }
         bufL[wp] = xL; bufR[wp] = xR
-        const wow = Math.sin(2 * Math.PI * wowPh) * wowDepth
-        const flutter = Math.sin(2 * Math.PI * flutPh) * flutDepth
+        const wow = wowDepth !== 0 ? Math.sin(2 * Math.PI * wowPh) * wowDepth : 0
+        const flutter = flutDepth !== 0 ? Math.sin(2 * Math.PI * flutPh) * flutDepth : 0
         const delayL = clamp((baseMs + wow + flutter) * sr / 1000, 0.1, size - 2)
-        const delayR = clamp((baseMs + Math.sin(2 * Math.PI * (wowPh + 0.13)) * wowDepth
-          + Math.sin(2 * Math.PI * (flutPh + 0.17)) * flutDepth) * sr / 1000, 0.1, size - 2)
+        const delayRPh = wowDepth !== 0 || flutDepth !== 0
+          ? clamp((baseMs + (wowDepth !== 0 ? Math.sin(2 * Math.PI * (wowPh + 0.13)) * wowDepth : 0)
+            + (flutDepth !== 0 ? Math.sin(2 * Math.PI * (flutPh + 0.17)) * flutDepth : 0)) * sr / 1000, 0.1, size - 2)
+          : delayL
         let yL = chorusRead(bufL, wp - delayL)
-        let yR = chorusRead(bufR, wp - delayR)
+        let yR = chorusRead(bufR, wp - delayRPh)
         lpL += tk * (yL - lpL); lpR += tk * (yR - lpR)
-        const [sL, nL] = hiss(seedL); seedL = sL
-        const [sR, nR] = hiss(seedR); seedR = sR
-        l[i] = lpL + nL * hissLevel
-        r[i] = lpR + nR * hissLevel
+        if (hissLevel !== 0) {
+          seedL = (Math.imul(seedL, 1664525) + 1013904223) >>> 0
+          seedR = (Math.imul(seedR, 1664525) + 1013904223) >>> 0
+          l[i] = lpL + (seedL / 2147483648 - 1) * hissLevel
+          r[i] = lpR + (seedR / 2147483648 - 1) * hissLevel
+        } else { l[i] = lpL; r[i] = lpR }
         wowPh += wowRate / sr; if (wowPh >= 1) wowPh -= Math.floor(wowPh)
         flutPh += flutRate / sr; if (flutPh >= 1) flutPh -= Math.floor(flutPh)
         wp = (wp + 1) % size
@@ -1288,15 +1333,19 @@ function setSpecParam(spec: DeviceDescriptor, p: Params, name: string, value: nu
 export function createDevice(type: string, params: Params, sampleRate: number, options: DeviceBuildOptions = {}): Device {
   if (!(sampleRate > 0)) throw new Error(`invalid sample rate: ${sampleRate}`)
   if (type === "dsl") {
-    if (typeof options.source !== "string" || !options.source.trim())
-      throw new Error(`device ${options.id ?? "dsl"}: dsl source must be a non-empty string`)
+    let resolved: string | undefined
+    try { resolved = resolveDeviceSource(options.source, options.patch) }
+    catch (e) { throw new Error(`device ${options.id ?? "dsl"}: ${e instanceof Error ? e.message : String(e)}`) }
+    if (typeof resolved !== "string" || !resolved.trim())
+      throw new Error(`device ${options.id ?? "dsl"}: dsl source must be a non-empty string (or patch: "<name>" for a built-in patch)`)
+    options = { ...options, source: normalizeNewlines(resolved) }
     const numeric: Record<string, number> = {}
     for (const [k, v] of Object.entries(params ?? {})) {
       if (typeof v !== "number" || !Number.isFinite(v))
         throw new Error(`device ${options.id ?? "dsl"}: ${k} must be a finite number`)
       numeric[k] = v
     }
-    return createDslDevice({ source: options.source, params: numeric, id: options.id ?? "dsl" }, sampleRate)
+    return createDslDevice({ source: options.source!, params: numeric, id: options.id ?? "dsl" }, sampleRate)
   }
   if (type === "plugin") {
     if (typeof options.plugin !== "string" || !options.plugin.trim())
@@ -1336,7 +1385,7 @@ export function createScoreDevice(
   options: Pick<DeviceBuildOptions, "maxDelayMs"> = {},
 ): Device {
   return createDevice(def.type, def.params, sampleRate, {
-    id: def.id, source: def.source, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
+    id: def.id, source: def.source, patch: def.patch, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
     maxDelayMs: options.maxDelayMs,
   })
 }

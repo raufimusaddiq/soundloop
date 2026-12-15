@@ -28,6 +28,16 @@ CLAP worker still needs a separate host installation. `soundloop help` and
 `new score.js` and `new -` accept a PsychoScript program. JSON commands
 also accept `@request.json`, `--file request.json`, `-` or `--stdin`.
 Use those for large edits instead of putting the JSON on the command line.
+
+On Windows PowerShell 5.1, inline JSON quoting mangles double quotes; prefer
+a file or stdin instead of command-line JSON:
+
+```powershell
+'{"session":"ID","audio":"WAV"}' | soundloop device -
+soundloop device --file req.json
+```
+
+(Lengthy example: `$req = @{ session = "ID" } | ConvertTo-Json -Compress; $req | soundloop read -`.)
 The request limit is 8 MiB; PsychoScript source and result are each limited
 to 2 MiB. Files are local CLI inputs only; MCP receives JSON, never paths.
 
@@ -121,8 +131,13 @@ soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"pr
 `phase` and `masking` render aligned track taps. The other audio checks read
 an existing WAV. For `critique`, `preflight` and `fingerprint`, supply
 `sectionBars` starting with 1 for the intended form rather than estimated
-boundaries. `impact.baseline.full.barLiftDb` excludes the quiet gap at the
+boundaries. Entries may be plain bar numbers or `{bar, role}` objects
+(`role`: `breakdown` | `outro` | `intro` | `drop` | `bridge` | `chorus` | …);
+quiet roles suppress false-positive lift warnings in `review`/`critique`.
+`impact.baseline.full.barLiftDb` excludes the quiet gap at the
 end of the build. `translation` defaults to the whole WAV.
+`compare` accepts `a`/`b` as aliases for `audio`/`other` and `summaryOnly:true`
+to omit the ~100 KB envelope frame array (like `fingerprint`/`transients`).
 
 `audition` returns a clip ID and an MCP audio block (up to 12 seconds).
 Use `--play` with an installed player or `--stdout` to pipe WAV bytes.
@@ -163,9 +178,14 @@ soundloop compare-files take-a.wav take-b.wav
   `thaw` restores live processing. The default export length survives
   freeze/thaw (the baked tail is counted once); pass an explicit `untilFrame`
   only to override the window.
-- Custom sound and analysis: `dsl` compile-checks PsychoScript DSP source,
+- Custom sound and analysis: `dsl` compile-checks PsychoScript DSP source
+  (CRLF/`\r\n` tolerated; descriptive `line:col` errors on failure),
   `patches`/`patch` list and return reference DSP patches, and `generate` runs
-  confined generator code into a WAV asset. `mix`, `timbre`, `palette`,
+  confined generator code into a WAV asset. A `dsl` device may reference a
+  built-in patch by name without inlining source:
+  `{id:"keys", type:"dsl", patch:"rhodes_tine", params:{...}}`, or equivalently
+  `source:"patch:rhodes_tine"` / `source:"rhodes_tine"`. Inline `source` keeps
+  working unchanged. `mix`, `timbre`, `palette`,
   `critique` and `master` provide one-call mix analysis, timbre
   fingerprints/similarity, the craft checklist and loudness assist.
 - `edit` and `script` accept `kind: "bus"`. A single `replace` array can

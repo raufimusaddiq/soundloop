@@ -37,7 +37,7 @@ static const Def defs[] = {
 };
 
 static bool CLAP_ABI p_init(const clap_plugin_t *p) { (void)p; return true; }
-static void CLAP_ABI p_destroy(const clap_plugin_t *p) { (void)p; }
+static void CLAP_ABI p_destroy(const clap_plugin_t *p) { free((void *)p); }
 static bool CLAP_ABI p_activate(const clap_plugin_t *p, double sr, uint32_t a, uint32_t b) { (void)p; (void)sr; (void)a; (void)b; return true; }
 static void CLAP_ABI p_deactivate(const clap_plugin_t *p) { (void)p; }
 static bool CLAP_ABI p_start(const clap_plugin_t *p) { (void)p; return true; }

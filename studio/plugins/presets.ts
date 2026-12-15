@@ -17,6 +17,7 @@ export interface PresetDevice {
   type: string
   params: Record<string, unknown>
   source?: string
+  patch?: string
   plugin?: string
   version?: string
   state?: string
@@ -49,8 +50,9 @@ function projectObjectsDir(project: Project): string {
 function extractDevice(project: Project, d: Device): PresetDevice {
   const out: PresetDevice = { type: d.type, params: structuredClone(d.params ?? {}) }
   if (d.type === "dsl") {
-    if (typeof d.source !== "string") throw new Error(`device ${d.id}: dsl source missing`)
-    out.source = d.source
+    if (typeof d.source === "string") out.source = d.source
+    else if (typeof d.patch === "string") out.patch = d.patch
+    else throw new Error(`device ${d.id}: dsl source missing`)
   }
   if (d.type === "plugin") {
     out.plugin = d.plugin
@@ -258,6 +260,7 @@ export function applyPreset(
     type: rec.device.type,
     params: structuredClone(rec.device.params) as Device["params"],
     ...(rec.device.source !== undefined ? { source: rec.device.source } : {}),
+    ...(rec.device.patch !== undefined ? { patch: rec.device.patch } : {}),
     ...(rec.device.plugin !== undefined ? { plugin: rec.device.plugin } : {}),
     ...(rec.device.version !== undefined ? { version: rec.device.version } : {}),
     ...(effectivePin !== undefined ? { binaryDigest: effectivePin } : {}),

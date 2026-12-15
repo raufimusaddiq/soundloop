@@ -369,7 +369,12 @@ class HostProbe {
       try { await this.send({ op: "quit" }, 300) } catch { /* ignore */ }
     }
     this.kill()
-    try { await Promise.race([this.proc.exited, new Promise((r) => setTimeout(r, 100))]) } catch { /* ignore */ }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([this.proc.exited, new Promise((r) => { timer = setTimeout(r, 100) })])
+    } catch { /* ignore */ } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 }
 

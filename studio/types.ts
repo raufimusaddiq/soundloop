@@ -47,6 +47,8 @@ export interface Device {
   type: string
   asset?: string
   source?: string
+  /** Built-in patch name from studio/dsp/patches/ (e.g. "rhodes_tine"); alternative to inline source. */
+  patch?: string
   plugin?: string
   version?: string
   state?: string

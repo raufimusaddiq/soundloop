@@ -48,7 +48,7 @@ static void apply_event(Gain *g, const clap_event_header_t *h) {
 }
 
 static bool CLAP_ABI p_init(const clap_plugin_t *plugin) { (void)plugin; return true; }
-static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); }
+static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); free((void *)plugin); }
 static bool CLAP_ABI p_activate(const clap_plugin_t *plugin, double sr, uint32_t minf, uint32_t maxf) {
   (void)sr; (void)minf; (void)maxf;
   Gain *g = plugin->plugin_data;

@@ -81,14 +81,20 @@ export class Packages {
       const chunks: Uint8Array[] = []
       let total = 0
       const reader = r.body.getReader()
-      for (;;) {
-        const res = await reader.read()
-        if (res.done) break
-        const value = res.value
-        if (!value) continue
-        total += value.byteLength
-        if (total > this.#max) throw Error(`artifact too large: ${url}`)
-        chunks.push(value)
+      try {
+        for (;;) {
+          const res = await reader.read()
+          if (res.done) break
+          const value = res.value
+          if (!value) continue
+          total += value.byteLength
+          if (total > this.#max) throw Error(`artifact too large: ${url}`)
+          chunks.push(value)
+        }
+      } catch (e) {
+        try { await reader.cancel() } catch { /* already closed */ }
+        try { reader.releaseLock() } catch { /* ignore */ }
+        throw e
       }
       const out = new Uint8Array(total)
       let off = 0

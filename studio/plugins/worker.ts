@@ -342,15 +342,21 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
 
   const run = async (): Promise<{ ok: boolean; json: unknown }> => {
     const writeStart = Date.now()
-    await writeAll(enc.encode(reqText + "\n"))
     if (op === "process") {
+      // Coalesce JSON line + length header + audio into one write.
+      const line = enc.encode(reqText + "\n")
       const len = frames * 8
       const hdr = new Uint8Array(4)
       new DataView(hdr.buffer).setUint32(0, len, true)
-      await writeAll(hdr)
       const chBytes = frames * 4
-      await writeAll(audioLBytes.subarray(0, chBytes))
-      await writeAll(audioRBytes.subarray(0, chBytes))
+      const frame = new Uint8Array(line.length + 4 + chBytes * 2)
+      frame.set(line, 0)
+      frame.set(hdr, line.length)
+      frame.set(audioLBytes.subarray(0, chBytes), line.length + 4)
+      frame.set(audioRBytes.subarray(0, chBytes), line.length + 4 + chBytes)
+      await writeAll(frame)
+    } else {
+      await writeAll(enc.encode(reqText + "\n"))
     }
     await flushChild()
     writeMs = Date.now() - writeStart
@@ -440,6 +446,8 @@ async function main(): Promise<void> {
       Atomics.wait(ctrl, C_STATUS, s, 1000)
     }
     setPhase(2)
+    const reqLen = Atomics.load(ctrl, C_REQ_LEN)
+    const isQuit = dec.decode(req.subarray(0, reqLen)).includes('"quit"')
     const res = await handleOnce()
     setPhase(6)
     const text = JSON.stringify(res.json)
@@ -455,6 +463,8 @@ async function main(): Promise<void> {
       Atomics.store(ctrl, C_STATUS, res.ok ? 2 : 3)
     }
     Atomics.notify(ctrl, C_STATUS, 1)
+    // Exit cleanly on quit instead of looping back into Atomics.wait.
+    if (isQuit) return
     for (;;) {
       const s = Atomics.load(ctrl, C_STATUS)
       if (s !== 2 && s !== 3) break

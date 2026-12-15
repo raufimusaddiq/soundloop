@@ -104,7 +104,7 @@ function gapStart(ch: Float32Array[], sr: number, lo: number, end: number, thres
   return end - i >= sr * 0.05 ? i : end
 }
 
-export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number, profile = "original", origin = 0, baselineBars = 1) {
+export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number, profile = "original", origin = 0, baselineBars = 1, quietSection = false) {
   if (bar < 2) throw Error("impact requires bar >= 2 for a preceding bar")
   if (!Number.isSafeInteger(baselineBars) || baselineBars < 1) throw Error("baselineBars must be positive")
   const { fromFrame, untilFrame } = barRange(bpm, sr, bar - baselineBars, bar + 1, origin)
@@ -127,9 +127,13 @@ export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number,
   if (gapMs) warnings.push(`Downbeat follows a ${gapMs} ms gap. Judge sustained lift using baseline, not the raw downbeat delta.`)
   if (baseline.full.before === null) warnings.push("No active baseline. Include more build bars.")
   if (bars.full.after === null) warnings.push("Silent destination bar")
-  if (bars.full.deltaDb !== null && bars.full.deltaDb <= 0) warnings.push("Destination bar is no louder than the preceding bar")
-  if (downbeat.full.deltaDb !== null && downbeat.full.deltaDb <= 0) warnings.push("No full-band attack lift at the downbeat")
-  if (downbeat.low.deltaDb !== null && downbeat.low.deltaDb <= 0) warnings.push("No bass attack lift; check the buildup and tails")
+  // Intentional quiet sections (breakdown/outro/intro via sectionBars roles)
+  // must not raise lift warnings.
+  if (!quietSection) {
+    if (bars.full.deltaDb !== null && bars.full.deltaDb <= 0) warnings.push("Destination bar is no louder than the preceding bar")
+    if (downbeat.full.deltaDb !== null && downbeat.full.deltaDb <= 0) warnings.push("No full-band attack lift at the downbeat")
+    if (downbeat.low.deltaDb !== null && downbeat.low.deltaDb <= 0) warnings.push("No bass attack lift; check the buildup and tails")
+  }
   return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat,
     baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, warnings }
 }

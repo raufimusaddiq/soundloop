@@ -54,9 +54,16 @@ export class SessionError extends Error {
 // path-safe id (no arbitrary paths, no symlinks). close() only evicts the
 // warm instance: the directory is the session, so attach() reopens it.
 export class Sessions {
+  // ponytail: bounded LRU (256); a Project is a thin dir handle, eviction is free.
   private readonly warm = new Map<string, Project>()
+  private static readonly WARM_MAX = 256
 
   constructor(readonly root: string) {}
+
+  private warmSet(id: string, p: Project): void {
+    this.warm.delete(id); this.warm.set(id, p)
+    if (this.warm.size > Sessions.WARM_MAX) this.warm.delete(this.warm.keys().next().value!)
+  }
 
   private dir(id: string): string {
     if (!SAFE_ID.test(id))
@@ -69,19 +76,19 @@ export class Sessions {
     const dir = join(this.root, id)
     if (existsSync(dir)) throw new SessionError("EXISTS", `session ${id} already exists`)
     const project = Project.create(dir, score)
-    this.warm.set(id, project)
+    this.warmSet(id, project)
     return id
   }
 
   attach(id: string): Project {
     const dir = this.dir(id)
     const warm = this.warm.get(id)
-    if (warm) return warm
+    if (warm) { this.warm.delete(id); this.warm.set(id, warm); return warm }
     const st = lstatSync(dir, { throwIfNoEntry: false })
     if (!st) throw new SessionError("UNKNOWN_SESSION", `no session ${id}`)
     if (st.isSymbolicLink()) throw new SessionError("SYMLINK", `session ${id} is a symlink, not a directory`)
     const project = Project.open(dir)
-    this.warm.set(id, project)
+    this.warmSet(id, project)
     return project
   }
 

@@ -1,13 +1,13 @@
 // Craft checklist computed purely from score JSON (PLAN §2e). No audio, no
 // imports from mixer.ts: device schema defaults are injected by the caller.
 import type { Note, Pattern, Score } from "./types.ts"
-import { sectionStarts } from "./score.ts"
+import { normalizeSectionBars, sectionStarts } from "./score.ts"
 import { describeDsl } from "./dsp/compiler.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 
 export type DefaultsLookup = (deviceType: string) => Record<string, unknown> | undefined
 export interface CritiqueOptions {
-  sectionBars?: number[]
+  sectionBars?: Array<number | { bar: number; role?: string }>
   /** Identical 4-bar blocks repeated more than this are flagged (default 4). */
   maxRepeats?: number
   /**
@@ -238,11 +238,15 @@ function isRootPositionBlockTriad(notes: Note[]): boolean {
   return false
 }
 
-function evaluateTransitions(evs: Ev[], totalBars: number, provided?: number[]): CritiqueCheck {
+function evaluateTransitions(
+  evs: Ev[], totalBars: number, provided?: Array<number | { bar: number; role?: string }>,
+): CritiqueCheck {
   // A transient track entering for a single bar isn't a new section. Look at
   // rhythmic changes inside clips, independently of how a producer split them.
-  const starts = provided ? sectionStarts(provided, totalBars).slice(1)
+  const normalized = provided ? normalizeSectionBars(provided, totalBars) : undefined
+  const starts = normalized ? normalized.slice(1).map((s) => s.bar)
     : Array.from({ length: Math.max(0, Math.floor((totalBars - 1) / 4)) }, (_, i) => 5 + i * 4)
+  const quietStarts = new Set((normalized ?? []).filter((s) => s.role === "breakdown" || s.role === "outro" || s.role === "intro").map((s) => s.bar))
   const bars = new Map<number, Map<string, Set<number>>>()
   for (const e of evs) {
     const bar = Math.floor(e.at / BAR) + 1
@@ -268,7 +272,8 @@ function evaluateTransitions(evs: Ev[], totalBars: number, provided?: number[]):
     if ([...(next?.keys() ?? [])].some(id => !last?.has(id))) cues.push("entry")
     if ([...(last?.keys() ?? [])].some(id => !next?.has(id))) cues.push("exit")
     if (cues.length) marked.push(`${start}: ${cues.join("+")}`)
-    else unmarked.push(start)
+    else if (!quietStarts.has(start)) unmarked.push(start)
+    else marked.push(`${start}: intentional quiet section`)
   }
   const basis = provided ? "authored sections" : "estimated four-bar phrases"
   return { id: "transitions", status: !starts.length ? "unknown" : unmarked.length ? "warn" : "pass",

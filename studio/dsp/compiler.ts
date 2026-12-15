@@ -83,6 +83,18 @@ export interface CompiledDsl {
   layout: DslLayout
   description: DslDescription
   work: DslWork
+  /** Lazily compiled WebAssembly.Module for `bytes` (shared across devices). */
+  module?: WebAssembly.Module
+}
+
+/** Windows-authored sources use CRLF; PsychoScript/parser error positions and
+ *  patch metadata assume LF. Normalize once at every source entry point. */
+export function normalizeNewlines(source: string): string {
+  return source.replace(/\r\n?/g, "\n")
+}
+
+export function dslModule(compiled: CompiledDsl): WebAssembly.Module {
+  return (compiled.module ??= new WebAssembly.Module(compiled.bytes as any))
 }
 
 export type CompileResult = { ok: true; compiled: CompiledDsl } | { ok: false; error: DslErrorInfo }
@@ -241,13 +253,25 @@ export function dslError(err: unknown): DslErrorInfo {
   return { line: 1, col: 1, message: err instanceof Error ? err.message : String(err) }
 }
 
+// ponytail: bounded LRU keyed by normalized source; 64 covers a bounce's
+// repeated validate/plan/build passes. Raise only if profiles show thrash.
+const compileCache = new Map<string, CompileResult>()
+const COMPILE_CACHE_MAX = 64
+
 export function compileDsl(source: string): CompileResult {
+  if (typeof source !== "string") return { ok: false, error: { line: 1, col: 1, message: "DSP source must be a string" } }
+  const src = normalizeNewlines(source)
+  const hit = compileCache.get(src)
+  if (hit) { compileCache.delete(src); compileCache.set(src, hit); return hit }
+  let result: CompileResult
   try {
-    const compiled = new Compiler(source).compile()
-    return { ok: true, compiled }
+    result = { ok: true, compiled: new Compiler(src).compile() }
   } catch (err) {
-    return { ok: false, error: dslError(err) }
+    result = { ok: false, error: dslError(err) }
   }
+  compileCache.set(src, result)
+  if (compileCache.size > COMPILE_CACHE_MAX) compileCache.delete(compileCache.keys().next().value!)
+  return result
 }
 
 export function describeDsl(source: string): DslDescription {
@@ -279,7 +303,7 @@ class Compiler {
   private work!: DslWork
 
   constructor(source: string) {
-    this.src = source
+    this.src = normalizeNewlines(source)
   }
 
   private fail(node: any, message: string, hint?: string): never {
@@ -312,10 +336,9 @@ class Compiler {
     this.computeLayout()
     this.emitModule(program)
     const bytes = this.builder.encode()
-    if (!WebAssembly.validate(bytes as any)) {
-      let why = "invalid"
-      try { new WebAssembly.Module(bytes as any) } catch (e) { why = String(e) }
-      throw new DslCompileError({ line: 1, col: 1, message: "internal error: generated WebAssembly failed validation", hint: why })
+    let module: WebAssembly.Module
+    try { module = new WebAssembly.Module(bytes as any) } catch (e) {
+      throw new DslCompileError({ line: 1, col: 1, message: "internal error: generated WebAssembly failed validation", hint: String(e) })
     }
     const description: DslDescription = {
       kind: this.mode,
@@ -324,7 +347,7 @@ class Compiler {
       state: this.state.map((s) => s.name),
       delays: Object.fromEntries(this.delays.map((d) => [d.name, d.max])),
     }
-    return { bytes, layout: this.layout, description, work: this.work }
+    return { bytes, layout: this.layout, description, work: this.work, module }
   }
 
   // ---- top-level ----------------------------------------------------------

@@ -2,12 +2,35 @@ import type { Pattern, Score, Track } from "./types.ts"
 
 export const PPQ = 960
 
+export type SectionRole = "intro" | "breakdown" | "outro" | "drop" | "bridge" | "chorus" | "verse" | "build"
+export type SectionBar = number | { bar: number; role?: string }
+
 /** Authored section starts are 1-based; the last section runs to the end. */
-export function sectionStarts(bars: number[], totalBars: number): number[] {
-  if (!Array.isArray(bars) || bars[0] !== 1 || bars.length > 1024 ||
-    bars.some((bar, i) => !Number.isSafeInteger(bar) || bar > totalBars || (i > 0 && bar <= bars[i - 1])))
+export function sectionStarts(bars: Array<number | { bar: number; role?: string }>, totalBars: number): number[] {
+  const nums = normalizeSectionBars(bars, totalBars).map((s) => s.bar)
+  return nums
+}
+
+export function normalizeSectionBars(
+  bars: unknown, totalBars: number,
+): { bar: number; role?: string }[] {
+  if (!Array.isArray(bars) || bars.length === 0 || bars.length > 1024)
     throw Error(`sectionBars must start at 1 and increase through bar ${totalBars} (max 1024 starts)`)
-  return bars
+  const out: { bar: number; role?: string }[] = []
+  for (let i = 0; i < bars.length; i++) {
+    const raw = bars[i] as number | { bar?: unknown; role?: unknown }
+    const bar = typeof raw === "number" ? raw : raw?.bar
+    const role = typeof raw === "object" && raw !== null && typeof raw.role === "string" ? raw.role : undefined
+    if (typeof bar !== "number" || !Number.isSafeInteger(bar) || bar < 1 || bar > totalBars ||
+      (i > 0 && bar <= out[i - 1]!.bar))
+      throw Error(`sectionBars must start at 1 and increase through bar ${totalBars} (max 1024 starts)`)
+    if (role !== undefined && !/^[a-z][a-z-]*$/.test(role))
+      throw Error(`sectionBars role must be a lowercase name, got ${JSON.stringify(role)}`)
+    out.push({ bar, ...(role ? { role } : {}) })
+  }
+  if (out[0]!.bar !== 1)
+    throw Error(`sectionBars must start at 1 and increase through bar ${totalBars} (max 1024 starts)`)
+  return out
 }
 const MAX_TICK = 0x0fffffff
 const MAX_NOTES = 100_000
@@ -18,7 +41,7 @@ const KEYS = {
   note: ["id", "at", "duration", "pitch", "velocity"],
   track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
-  device: ["id", "type", "asset", "source", "plugin", "version", "state", "binaryDigest", "params", "key"],
+  device: ["id", "type", "asset", "source", "patch", "plugin", "version", "state", "binaryDigest", "params", "key"],
   "device.key": ["track", "tap"],
   chain: ["id", "owner", "order"],
   send: ["id", "from", "to", "tap", "gainDb"],
@@ -130,7 +153,7 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
         } else asRecord(entity.params, "params")
         if (typeof entity.type !== "string") throw Error("Expected device type")
         if (entity.asset !== undefined && typeof entity.asset !== "string") throw Error("Expected asset ID")
-        for (const k of ["source", "plugin", "version", "state", "binaryDigest"] as const)
+        for (const k of ["source", "patch", "plugin", "version", "state", "binaryDigest"] as const)
           if (entity[k] !== undefined && typeof entity[k] !== "string") throw Error(`Expected device ${k} string`)
         if (entity.binaryDigest !== undefined && !/^[0-9a-f]{64}$/.test(entity.binaryDigest as string))
           throw Error("Expected device binaryDigest sha256 hex")

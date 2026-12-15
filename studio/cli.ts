@@ -119,7 +119,7 @@ async function main() {
   const root = resolve(process.env.SOUNDLOOP_HOME || ".soundloop")
   const registry = process.env.SOUNDLOOP_REGISTRY
   const host = new Soundloop(root, registry ? await Bun.file(registry).json() : {})
-  if (command === "mcp") return serve(tools, host.call.bind(host), host.redact.bind(host))
+  if (command === "mcp") return serve(tools, host.call.bind(host))
   if (command === "scan-plugins") {
     const dirs = Bun.argv.slice(3)
     if (dirs.length === 0) throw usage("Usage: soundloop scan-plugins <dir...>")

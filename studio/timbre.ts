@@ -60,6 +60,10 @@ function prep(channels: Float32Array[]): Float32Array[] {
 const mel = (f: number): number => 2595 * Math.log10(1 + f / 700)
 const melInv = (m: number): number => 700 * (10 ** (m / 2595) - 1)
 
+// Precomputed 13x26 DCT-II matrix (was recomputed per frame).
+const DCT13x26: Float64Array[] = Array.from({ length: 13 }, (_, k) =>
+  Float64Array.from({ length: 26 }, (_, m) => Math.cos((Math.PI * (m + 0.5) * k) / 26) * Math.sqrt(2 / 26) * (k === 0 ? Math.SQRT1_2 : 1)))
+
 // Harmonic-relative MFCC-like cepstrum: 26 log-energy bands centred at the
 // first 26 harmonics of the estimated fundamental. Pitch shifting a harmonic
 // instrument keeps harmonics on the same band indices, so the cepstrum is
@@ -87,9 +91,10 @@ function mfcc13(power: Float64Array, f0: number, sr: number, win: number): numbe
   for (let h = 0; h < count; h++) logE[h] = Math.log(Math.max(energies[h], floor))
   const out = new Array<number>(13)
   for (let k = 0; k < 13; k++) {
+    const row = DCT13x26[k]!
     let s = 0
-    for (let m = 0; m < count; m++) s += logE[m] * Math.cos((Math.PI * (m + 0.5) * k) / count)
-    out[k] = s * Math.sqrt(2 / count) * (k === 0 ? Math.SQRT1_2 : 1)
+    for (let m = 0; m < count; m++) s += logE[m] * row[m]!
+    out[k] = s
   }
   return out
 }
@@ -167,19 +172,28 @@ export function timbreFingerprint(channels: Float32Array[], sampleRate: number, 
     for (let s = 0; s + win <= n; s += hop) starts.push(s)
   } else starts.push(0)
 
-  interface FrameInfo { start: number; power: Float64Array; powerSum: number }
-  const frameInfos: FrameInfo[] = []
+  interface FrameInfo { start: number; powerSum: number }
+  // Stream power spectra: magnitudes() sqrt->square round-trip is wasted; keep
+  // only per-frame sums here and recompute active frames below (no retained
+  // ~46 MiB of Float64Array spectra for long takes).
+  const frameSums: FrameInfo[] = []
   let maxFramePower = 0
   for (const s of starts) {
     const mags = magnitudes(ch, s, win)
-    const power = new Float64Array(mags.length)
     let ps = 0
-    for (let k = 0; k < mags.length; k++) { const p = mags[k] * mags[k]; power[k] = p; ps += p }
-    maxFramePower = Math.max(maxFramePower, ps)
-    frameInfos.push({ start: s, power, powerSum: ps })
+    for (let k = 0; k < mags.length; k++) ps += mags[k] * mags[k]
+    if (ps > maxFramePower) maxFramePower = ps
+    frameSums.push({ start: s, powerSum: ps })
   }
-  const active = frameInfos.filter((f) => f.powerSum > 0 && f.powerSum >= maxFramePower * silentFloor)
-  if (!active.length) return empty
+  const activeStarts = frameSums.filter((f) => f.powerSum > 0 && f.powerSum >= maxFramePower * silentFloor)
+  if (!activeStarts.length) return empty
+  interface ActiveFrame { start: number; power: Float64Array }
+  const active: ActiveFrame[] = activeStarts.map((f) => {
+    const mags = magnitudes(ch, f.start, win)
+    const power = new Float64Array(mags.length)
+    for (let k = 0; k < mags.length; k++) power[k] = mags[k] * mags[k]
+    return { start: f.start, power }
+  })
 
   const mono = new Float32Array(n)
   for (const c of ch) for (let i = 0; i < n; i++) mono[i] += c[i] / ch.length

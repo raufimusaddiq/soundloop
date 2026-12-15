@@ -4,6 +4,7 @@ import type { Device, DeviceContext, ParamEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
   compileDsl,
+  dslModule,
   DslCompileError,
   dslError,
   MAX_EVENTS,
@@ -12,6 +13,7 @@ import {
   type DslDescription,
   type DslParam,
 } from "./compiler.ts"
+import { tryGetPatchSource } from "./patches.ts"
 
 export interface DslDeviceOptions {
   source: string
@@ -37,9 +39,7 @@ const MATH_IMPORTS = {
 }
 
 function makeInstance(compiled: CompiledDsl): { exports: WebAssembly.Exports } {
-  const mod = new WebAssembly.Module(compiled.bytes as any)
-  const inst = new WebAssembly.Instance(mod, { env: MATH_IMPORTS })
-  return inst
+  return new WebAssembly.Instance(dslModule(compiled), { env: MATH_IMPORTS })
 }
 
 function checkChunkWork(compiled: CompiledDsl, frames: number, events: number): void {
@@ -70,8 +70,31 @@ function resolveValues(compiled: CompiledDsl, input: Record<string, number> | un
   return out
 }
 
+/** Resolve a built-in patch name ("rhodes_tine" or "patch:rhodes_tine") to its source. */
+export function resolvePatchSource(source: string): string {
+  if (typeof source !== "string") return source
+  const name = source.startsWith("patch:") ? source.slice(6) : source
+  if (source.startsWith("patch:") || /^[A-Za-z0-9_-]+$/.test(source)) {
+    const patched = tryGetPatchSource(name)
+    if (patched !== undefined) return patched
+    if (source.startsWith("patch:")) throw new Error(`unknown built-in patch ${JSON.stringify(name)}; see patches`)
+  }
+  return source
+}
+
+/** Score-level reference: `patch: "rhodes_tine"` or `source: "patch:rhodes_tine"`. */
+export function resolveDeviceSource(source?: string, patch?: string): string | undefined {
+  if (patch !== undefined) {
+    const patched = tryGetPatchSource(patch)
+    if (patched === undefined) throw new Error(`unknown built-in patch ${JSON.stringify(patch)}; see patches`)
+    return patched
+  }
+  return source === undefined ? undefined : resolvePatchSource(source)
+}
+
 export function createDslDevice(options: DslDeviceOptions, sampleRate: number): DslDevice {
   if (!(sampleRate > 0)) throw new Error(`invalid sample rate: ${sampleRate}`)
+  options = { ...options, source: resolvePatchSource(options.source) }
   const r = compileDsl(options.source)
   if (!r.ok) throw new DslCompileError(r.error)
   const compiled = r.compiled

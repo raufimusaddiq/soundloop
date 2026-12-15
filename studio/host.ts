@@ -4,7 +4,8 @@ import { basename, delimiter, join, resolve } from "node:path"
 import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
-import { compileDsl, describeDsl } from "./dsp/compiler.ts"
+import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
+import { resolveDeviceSource } from "./dsp/device.ts"
 import { generateAsset } from "./dsp/generate.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
@@ -25,7 +26,7 @@ import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { canonical, FIELD, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportProject } from "./session.ts"
-import { PPQ } from "./score.ts"
+import { PPQ, normalizeSectionBars } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages } from "./workflow.ts"
@@ -104,9 +105,9 @@ const trackSchema = {
 }
 const deviceSchema = {
   type: "object", additionalProperties: false, required: ["id", "type"],
-  description: "type \"dsl\" requires source; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); stock devices require params.",
+  description: "type \"dsl\" requires source or patch; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); stock devices require params.",
   allOf: [
-    { if: { properties: { type: { const: "dsl" } }, required: ["type"] }, then: { required: ["source"] } },
+    { if: { properties: { type: { const: "dsl" } }, required: ["type"] }, then: { anyOf: [{ required: ["source"] }, { required: ["patch"] }] } },
     { if: { properties: { type: { const: "plugin" } }, required: ["type"] }, then: { required: ["plugin"] } },
     { if: { properties: { type: { not: { enum: ["dsl", "plugin"] } } }, required: ["type"] }, then: { required: ["params"] } },
   ],
@@ -114,7 +115,8 @@ const deviceSchema = {
     id: idString,
     type: { type: "string", description: "stock device type, \"dsl\" PsychoScript DSP patch, or \"plugin\" CLAP device; call device {} for the catalog" },
     asset: { type: "string", description: "asset id/hash for stock.sampler" },
-    source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source)" },
+    source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in" },
+    patch: { type: "string", description: "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source" },
     plugin: { type: "string", pattern: "^(clap|vst3|lv2):\\S+$", description: "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)" },
     version: { type: "string", description: "optional plugin version recorded with the device" },
     state: { type: "string", pattern: "^[a-f0-9]{64}$", description: "optional sha256 digest of a plugin state object in the project object store" },
@@ -400,7 +402,7 @@ const critiqueTool: McpTool = {
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: { session: { type: "string" }, revision: { type: "string" },
-      sectionBars: { type: "array", items: { type: "integer", minimum: 1 }, description: "Ordered section starts including bar 1" } },
+      sectionBars: { type: "array", items: { anyOf: [{ type: "integer", minimum: 1 }, { type: "object", properties: { bar: { type: "integer", minimum: 1 }, role: { type: "string" } }, required: ["bar"], additionalProperties: false }] }, description: "Ordered section starts including bar 1; entries may carry {bar, role} (breakdown/outro/intro/drop/bridge/chorus...)" } },
     required: ["session"],
   },
 }
@@ -424,7 +426,7 @@ const masterTool: McpTool = {
 export const tools: Record<string, McpTool> = {
   workflow: tool("Start here: ordered production stages, required checks and optional diagnostics"),
   status: tool("Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.", { ...session, "audio?": "string" }),
-  review: tool("After bounce: waveform, PNG spectrogram, level and stereo measurements, playback simulation, section dynamics and score critique. Optional sectionBars starts with 1.", { ...input, "sectionBars?": "integers" }),
+  review: tool("After bounce: waveform, PNG spectrogram, level and stereo measurements, playback simulation, section dynamics and score critique. Optional sectionBars starts with 1.", { ...input, "sectionBars?": "array" }),
   deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. Does not score taste.", input),
   schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
@@ -449,11 +451,11 @@ export const tools: Record<string, McpTool> = {
   install: tool("Install a pinned artifact from the host registry", { id: "string", version: "string" }),
   ensure: tool("Install locked project packages and report missing live plugin dependencies separately from frozen-track dependencies", revision),
   preflight: tool("Score first, without rendering or editing. Optional PsychoScript source returns your own assessment using score, music and review.checks. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar.", {
-    ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "integers",
+    ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "array",
   }),
   arrangement: tool("Before rendering, compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Bars start at 1.", { ...bars, againstBar: "integer" }),
   bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. Next run review.", { ...range, "format?": "string", "maxSeconds?": "number" }),
-  impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. Profile: ${playback}.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer" }),
+  impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. quietSection/role breakdown|outro|intro suppresses lift warnings. Profile: ${playback}.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer", "quietSection?": "boolean", "role?": "string" }),
   transients: tool(`55 ms before vs 30 ms after track onsets. excludeEntry omits first bar, skipGaps omits hits after quiet gaps. Range <=32s. Profile: ${playback}.`, { ...audioBars, track: "string", "profile?": "string", "excludeEntry?": "boolean", "skipGaps?": "boolean", "summaryOnly?": "boolean" }),
   phase: tool("Render two aligned track taps. Check sub-120 Hz cancellation and tail levels 100 ms before/after a downbeat.", { ...revision, a: "string", b: "string", bar: "integer" }),
   masking: tool("Render 2–16 aligned track taps directly from the score (no audio ID). Estimate competition in [fromBar,untilBar), up to 16 s. Defaults to all tracks.", { ...bars, "tracks?": "strings" }),
@@ -461,11 +463,11 @@ export const tools: Record<string, McpTool> = {
   audition: tool(`Extract a listening clip from a timeline-aligned WAV, bars [fromBar,untilBar), up to 12 s. MCP includes audio; CLI returns WAV ID. Profile: ${playback}.`, { ...audioBars, "profile?": "string" }),
   inspect: tool("Analyze WAV artifact or asset by SHA-256", input),
   sheet: tool("Waveform, spectrogram, stereo scope and section energy. Returns SVG and PNG IDs, inline MCP image and numeric peak/RMS envelope. Also included in review.", input),
-  fingerprint: tool("Analyze a WAV. Optional sectionBars: ordered 1-based section starts including 1; otherwise inferred. summaryOnly omits per-bar detail.", { ...input, "sectionBars?": "integers", "summaryOnly?": "boolean" }),
+  fingerprint: tool("Analyze a WAV. Optional sectionBars: ordered 1-based section starts including 1 (numbers or {bar,role}); otherwise inferred. summaryOnly omits per-bar detail.", { ...input, "sectionBars?": "array", "summaryOnly?": "boolean" }),
   verify: verifyTool,
-  compare: tool("Compare two WAV IDs at matched loudness", { ...input, other: "string", "alignMs?": "number" }),
+  compare: tool("Compare two WAV IDs at matched loudness. a/b alias audio/other. summaryOnly omits envelope frames.", { ...input, "a?": "string", "b?": "string", "other?": "string", "alignMs?": "number", "summaryOnly?": "boolean" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
-  dsl: tool("Compile-check numeric PsychoScript DSP. voice(v,p,s,d) returns mono; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.sr, v.gate, v.bpm. Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, noise(), fract, clamp, adsr(v,a,d,s,r).", { source: "string" }),
+  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.sr, v.gate, v.bpm. Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, noise(), fract, clamp, adsr(v,a,d,s,r). source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
@@ -488,6 +490,12 @@ export const tools: Record<string, McpTool> = {
 function check(name: string, args: Args) {
   if (!Object.hasOwn(tools, name)) throw Error(`Unknown command ${name}`)
   if (!args || typeof args !== "object" || Array.isArray(args)) throw Error("Expected a JSON object")
+  // compare aliases: a->audio, b->other (both spellings keep working).
+  if (name === "compare") {
+    if (args.a !== undefined && args.audio === undefined) args.audio = args.a
+    if (args.b !== undefined && args.other === undefined) args.other = args.b
+    delete args.a; delete args.b
+  }
   const schema = tools[name].inputSchema
   const properties = schema.properties as Record<string, { type: string }>
   for (const key of schema.required as string[])
@@ -498,7 +506,7 @@ function check(name: string, args: Args) {
     const t = properties[k]?.type
     if (!Object.hasOwn(properties, k) || !(t === "integer" ? Number.isSafeInteger(v)
       : t === "array" ? Array.isArray(v) : v !== null && !Array.isArray(v) && typeof v === t))
-      throw Error(`Invalid argument ${k}`)
+      throw Error(`Invalid argument ${k}: expected ${t ?? "unknown"}, got ${Array.isArray(v) ? "array" : v === null ? "null" : typeof v}`)
     if (name === "edit" && (k === "replace" || k === "remove") && Array.isArray(v)) {
       for (const [i, row] of v.entries()) {
         if (!row || typeof row.kind !== "string" || !Object.hasOwn(FIELD, row.kind)) {
@@ -556,8 +564,21 @@ export function sanitizeText(text: string, roots: [string, string][]): string {
   }
   return out
 }
+// ponytail: cache root replacements per (root, cwd); redaction runs per
+// string leaf, and realpathSync per leaf was a 157x MCP slowdown.
+const rootCache = new Map<string, [string, string][]>()
+function cachedRootReplacements(root?: string): [string, string][] {
+  const key = `${root ?? ""}\0${process.cwd()}\0${process.env.SOUNDLOOP_HOME ?? ""}`
+  let hit = rootCache.get(key)
+  if (!hit) {
+    hit = rootReplacements(root)
+    if (rootCache.size > 8) rootCache.clear()
+    rootCache.set(key, hit)
+  }
+  return hit
+}
 export function sanitizePluginText(text: string): string {
-  return sanitizeText(text, rootReplacements())
+  return sanitizeText(text, cachedRootReplacements())
 }
 
 const PUBLIC_ERROR_MESSAGES: Record<string, string> = {
@@ -783,7 +804,35 @@ export class Soundloop {
   readonly packages: Packages
   readonly jobs = new Jobs({ maxConcurrent: 1, maxBytes: 64 * 1024 ** 2 })
   private readonly stems = new StemCache()
+  // ponytail: bounded LRU (64); values are also persisted under exports/.
   private readonly analyses = new Map<string, unknown>()
+  private analysesSet(key: string, value: unknown): void {
+    this.analyses.delete(key); this.analyses.set(key, value)
+    if (this.analyses.size > 64) this.analyses.delete(this.analyses.keys().next().value!)
+  }
+  private analysesGet(key: string): unknown {
+    const v = this.analyses.get(key)
+    if (v !== undefined) { this.analyses.delete(key); this.analyses.set(key, v) }
+    return v
+  }
+  private purgeAnalysesForSession(sessionId: string): void {
+    let found = false
+    try { found = existsSync(join(this.root, "sessions", sessionId)) } catch { /* ignore */ }
+    // Keys are `${p.dir}:${...}`; p.dir ends with the session id.
+    for (const k of [...this.analyses.keys()])
+      if (k.startsWith(join(this.root, "sessions", sessionId) + ":") || k.includes(`:${sessionId}:`)) this.analyses.delete(k)
+    void found
+  }
+  /** Cached root replacements for this host (invalidates if cwd changes). */
+  private cachedRoots: [string, string][] | undefined
+  private cachedRootsCwd = ""
+  replacements(): [string, string][] {
+    if (!this.cachedRoots || this.cachedRootsCwd !== process.cwd()) {
+      this.cachedRootsCwd = process.cwd()
+      this.cachedRoots = cachedRootReplacements(this.root)
+    }
+    return this.cachedRoots
+  }
 
   readonly root: string
   private readonly pluginInventoryPath: string
@@ -852,7 +901,7 @@ export class Soundloop {
         blocklist: inv.blocklist.map((entry) => projectPluginRecord(entry, "scan")),
       }
     } catch (error) {
-      throw projectError(error, rootReplacements(this.root))
+      throw projectError(error, cachedRootReplacements(this.root))
     }
   }
 
@@ -1092,18 +1141,19 @@ export class Soundloop {
 
   private async analysis<T>(p: Project, key: string, file: string, compute: () => T | Promise<T>): Promise<T> {
     const memoKey = `${p.dir}:${key}`
-    if (this.analyses.has(memoKey)) return this.analyses.get(memoKey) as T
+    const hit = this.analysesGet(memoKey)
+    if (hit !== undefined) return hit as T
     const dir = join(p.dir, "exports")
     const disk = join(dir, file)
     if (existsSync(disk)) {
       try {
         const value = JSON.parse(readFileSync(disk, "utf8")) as T
-        this.analyses.set(memoKey, value)
+        this.analysesSet(memoKey, value)
         return value
       } catch {}
     }
     const value = await compute()
-    this.analyses.set(memoKey, value)
+    this.analysesSet(memoKey, value)
     try {
       mkdirSync(dir, { recursive: true })
       writeFileSync(disk, JSON.stringify(value))
@@ -1322,11 +1372,11 @@ export class Soundloop {
   }
 
   redact(text: string): string {
-    return sanitizeText(text, rootReplacements(this.root))
+    return sanitizeText(text, this.replacements())
   }
 
   async call(name: string, a: Args): Promise<unknown> {
-    const roots = rootReplacements(this.root)
+    const roots = this.replacements()
     try {
       const result = await this.callInner(name, a)
       if (result instanceof AudioPreview) return result
@@ -1364,7 +1414,7 @@ export class Soundloop {
         }
       }
       case "list": return this.sessions.list()
-      case "close": this.sessions.close(id); return { closed: id }
+      case "close": this.sessions.close(id); this.purgeAnalysesForSession(id); return { closed: id }
       case "schema": return {
         description: "JSON Schema for the full score and script's return value. Unknown fields are rejected.",
         score: SCORE_SCHEMA, script: SCRIPT_SCHEMA,
@@ -1407,11 +1457,12 @@ export class Soundloop {
       case "packages": return this.packages.search((a.query as string) ?? "")
       case "install": return this.packages.install(a.id as string, a.version as string)
       case "dsl": {
-        const source = a.source as string
+        let source: string
+        try { source = normalizeNewlines(resolveDeviceSource(a.source as string) ?? "") }
+        catch (e) { return { ok: false, error: { line: 1, col: 1, message: e instanceof Error ? e.message : String(e) } } }
         const compiled = compileDsl(source)
         if (!compiled.ok) return { ok: false, error: compiled.error }
-        const desc = describeDsl(source)
-        return { ok: true, ...desc }
+        return { ok: true, ...compiled.compiled.description }
       }
       case "patches": return listPatches(a.query as string | undefined)
       case "patch": return getPatch(a.name as string)
@@ -1573,12 +1624,15 @@ export class Soundloop {
             })
           progress.record("compare", true, audioId)
           progress.record("compare", true, otherId)
-          return compared
+          if (!a.summaryOnly) return compared
+          const r = compared as unknown as { envelope?: { frames?: unknown[] } }
+          const frames = r.envelope?.frames?.length ?? 0
+          return { ...compared, envelope: { ...(r.envelope as object), frames: [], frameCount: frames, summaryOnly: true } }
         }
         const sessionScore = p.read(revision)
         const bpm = sessionScore.bpm
         if (name === "fingerprint") {
-          const sectionBars = a.sectionBars as number[] | undefined
+          const sectionBars = a.sectionBars as Array<number | { bar: number; role?: string }> | undefined
           const key = digest(canonical({ revision, audioId, sectionBars }))
           const result = await this.analysis(p, `fingerprint:${key}`, `${key}.fingerprint.json`, async () => {
             const { channels, sampleRate } = await audio(p, audioId)
@@ -1613,8 +1667,11 @@ export class Soundloop {
         const { channels, sampleRate } = await audio(p, audioId)
         if (!channels[0].length || channels.length > 2) throw Error("Review requires nonempty mono or stereo audio")
         const { bpm } = p.read(revision)
-        const sectionBars = a.sectionBars as number[] | undefined
-        const grid = perception.fingerprintBars(channels, { sampleRate, bpm, sectionBars })
+        const sectionBarsRaw = a.sectionBars as Array<number | { bar: number; role?: string }> | undefined
+        const sectionBars = sectionBarsRaw as number[] | undefined
+        const roles = sectionBarsRaw ? normalizeSectionBars(sectionBarsRaw, 4096) : undefined
+        const roleByBar = new Map((roles ?? []).map((s) => [s.bar, s.role]))
+        const grid = perception.fingerprintBars(channels, { sampleRate, bpm, sectionBars: sectionBarsRaw })
         const { svg, png, waveform } = await renderSheet(channels, sampleRate, grid.sections)
         const vector = publish(p, Buffer.from(svg), "svg")
         const image = publish(p, png, "png")
@@ -1624,17 +1681,20 @@ export class Soundloop {
         const report = perception.inspect(channels, { sampleRate, bpmHint: bpm })
         const translation = listening.translation(channels, sampleRate, 0, channels[0].length)
         const checks = await this.callInner("critique", { session: id, revision,
-          ...(sectionBars ? { sectionBars } : {}) }) as ReturnType<typeof critiqueScore>
+          ...(sectionBarsRaw ? { sectionBars: sectionBarsRaw } : {}) }) as ReturnType<typeof critiqueScore>
         const warnings = checks.filter(c => c.status !== "pass").map(c => `${c.id}: ${c.evidence}`)
         for (const profile of translation.profiles)
           if (profile.warning) warnings.push(`${profile.name}: ${profile.warning}`)
-        const impacts = (sectionBars ?? []).slice(1).filter(bar =>
+        const sectionNums = (roles ?? []).map((s) => s.bar)
+        const impacts = sectionNums.slice(1).filter(bar =>
           listening.barRange(bpm, sampleRate, bar, bar + 1).untilFrame <= channels[0].length
         ).map(bar => {
           const baselineBars = Math.min(3, bar - 1)
-          const r = listening.impact(channels, sampleRate, bpm, bar, "original", 0, baselineBars)
-          for (const warning of r.warnings) warnings.push(`Bar ${bar}: ${warning}`)
-          return { bar, baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,
+          const role = roleByBar.get(bar)
+          const quietRole = role === "breakdown" || role === "outro" || role === "intro"
+          const r = listening.impact(channels, sampleRate, bpm, bar, "original", 0, baselineBars, quietRole)
+          for (const warning of r.warnings) warnings.push(`Bar ${bar}${role ? ` (${role})` : ""}: ${warning}`)
+          return { bar, ...(role ? { role } : {}), baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,
             bassLiftDb: r.baseline.low.barLiftDb, warnings: r.warnings }
         })
         progress.record("review", { sheet: vector.id, png: image.id, warnings }, audioId)
@@ -1689,9 +1749,11 @@ export class Soundloop {
       const origin = listening.barRange(score.bpm, sampleRate, audioStartBar, audioStartBar + 1).fromFrame
       const meta = { revision, audio: audioId, bpm: score.bpm, sampleRate, audioStartBar }
       if (name === "impact") {
-        const result = listening.impact(channels, sampleRate, score.bpm, a.bar as number, profile, origin, a.baselineBars as number | undefined)
+        const role = a.role as string | undefined
+        const quiet = a.quietSection === true || role === "breakdown" || role === "outro" || role === "intro"
+        const result = listening.impact(channels, sampleRate, score.bpm, a.bar as number, profile, origin, a.baselineBars as number | undefined, quiet)
         progress.record("impact", true, audioId)
-        return { ...meta, ...result }
+        return { ...meta, ...(role ? { role } : {}), ...result }
       }
       const from = a.fromBar as number, until = a.untilBar as number
       if (name === "transients") {
@@ -1808,7 +1870,7 @@ export class Soundloop {
         defaultsCache.set(pluginId, defs)
         return defs
       }
-      const checks = critiqueScore(score, lookup, { pluginDefaults, sectionBars: a.sectionBars as number[] | undefined })
+      const checks = critiqueScore(score, lookup, { pluginDefaults, sectionBars: a.sectionBars as Array<number | { bar: number; role?: string }> | undefined })
       progress.record("critique", true)
       if (name === "critique") return checks
       const compare = [a.fromBar, a.untilBar, a.againstBar].some(x => x !== undefined)

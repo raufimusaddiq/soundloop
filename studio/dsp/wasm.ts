@@ -31,12 +31,21 @@ export function sleb(n: number): number[] {
 }
 
 const enc = new TextEncoder()
+const f64Scratch = new DataView(new ArrayBuffer(8))
 function str(s: string): number[] {
   const b = enc.encode(s)
   return [...uleb(b.length), ...b]
 }
 function section(id: number, payload: number[]): number[] {
-  return [id, ...uleb(payload.length), ...payload]
+  const head = uleb(payload.length)
+  const out = new Array<number>(1 + head.length + payload.length)
+  out[0] = id
+  for (let i = 0; i < head.length; i++) out[1 + i] = head[i]!
+  for (let i = 0; i < payload.length; i++) out[1 + head.length + i] = payload[i]!
+  return out
+}
+const pushAll = (out: number[], xs: number[]): void => {
+  for (let i = 0; i < xs.length; i++) out.push(xs[i]!)
 }
 
 export interface FuncBody {
@@ -70,9 +79,8 @@ export class Asm {
   i32Const(v: number): void { this.op(0x41); this.bytes(sleb(v)) }
   f64Const(v: number): void {
     this.op(0x44)
-    const dv = new DataView(new ArrayBuffer(8))
-    dv.setFloat64(0, v, true)
-    for (let i = 0; i < 8; i++) this.code.push(dv.getUint8(i))
+    f64Scratch.setFloat64(0, v, true)
+    for (let i = 0; i < 8; i++) this.code.push(f64Scratch.getUint8(i))
   }
   localGet(i: number): void { this.op(0x20); this.bytes(uleb(i)) }
   localSet(i: number): void { this.op(0x21); this.bytes(uleb(i)) }
@@ -186,23 +194,23 @@ export class WasmBuilder {
     // type
     const t: number[] = [...uleb(this.types.length)]
     for (const ft of this.types) t.push(0x60, ...uleb(ft.params.length), ...ft.params, ...uleb(ft.results.length), ...ft.results)
-    out.push(...section(1, t))
+    pushAll(out, section(1, t))
     // import
     if (this.imports.length) {
       const im: number[] = [...uleb(this.imports.length)]
-      for (const i of this.imports) im.push(...str(i.module), ...str(i.name), 0x00, ...uleb(i.typeIdx))
-      out.push(...section(2, im))
+      for (const i of this.imports) { pushAll(im, str(i.module)); pushAll(im, str(i.name)); im.push(0x00); pushAll(im, uleb(i.typeIdx)) }
+      pushAll(out, section(2, im))
     }
     // function
     const fn: number[] = [...uleb(this.funcs.length)]
-    for (const f of this.funcs) fn.push(...uleb(f.typeIdx))
-    out.push(...section(3, fn))
+    for (const f of this.funcs) pushAll(fn, uleb(f.typeIdx))
+    pushAll(out, section(3, fn))
     // memory (min + max)
-    out.push(...section(5, [1, 0x01, ...uleb(this.memoryPages), ...uleb(this.memoryMaxPages)]))
+    pushAll(out, section(5, [1, 0x01, ...uleb(this.memoryPages), ...uleb(this.memoryMaxPages)]))
     // export
     const ex: number[] = [...uleb(this.exports.length)]
-    for (const e of this.exports) ex.push(...str(e.name), e.kind === "func" ? 0x00 : 0x02, ...uleb(e.index))
-    out.push(...section(7, ex))
+    for (const e of this.exports) { pushAll(ex, str(e.name)); ex.push(e.kind === "func" ? 0x00 : 0x02); pushAll(ex, uleb(e.index)) }
+    pushAll(out, section(7, ex))
     // code
     const code: number[] = [...uleb(this.funcs.length)]
     for (const f of this.funcs) {
@@ -214,16 +222,16 @@ export class WasmBuilder {
         if (last && last.type === lt) last.count++
         else groups.push({ type: lt, count: 1 })
       }
-      body.push(...uleb(groups.length))
-      for (const g of groups) body.push(...uleb(g.count), g.type)
-      body.push(...f.code, 0x0b)
-      code.push(...uleb(body.length), ...body)
+      pushAll(body, uleb(groups.length))
+      for (const g of groups) { pushAll(body, uleb(g.count)); body.push(g.type) }
+      pushAll(body, f.code); body.push(0x0b)
+      pushAll(code, uleb(body.length)); pushAll(code, body)
     }
-    out.push(...section(10, code))
+    pushAll(out, section(10, code))
     // data
     if (this.data) {
       const d: number[] = [1, 0x00, 0x41, ...sleb(this.data.offset), 0x0b, ...uleb(this.data.bytes.length), ...this.data.bytes]
-      out.push(...section(11, d))
+      pushAll(out, section(11, d))
     }
     return new Uint8Array(out)
   }

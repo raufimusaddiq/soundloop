@@ -1,4 +1,4 @@
-import { sectionStarts } from "./score.ts"
+import { normalizeSectionBars, sectionStarts } from "./score.ts"
 
 // Model-free perception (PLAN.md §5): pure DSP measurements over Float32Array
 // channels. No audio I/O, no models, no generation. ponytail: single fixed
@@ -131,6 +131,28 @@ function fftInPlace(re: Float64Array, im: Float64Array, p: FftPlan): void {
   }
 }
 
+// Bin -> chroma/band lookup tables per (win, sr): avoids per-bin log2/findIndex
+// in hot STFT loops. Keyed by win|sr, bounded by distinct analysis grids.
+const binLutCache = new Map<string, { chroma: Int8Array; band: Int8Array }>()
+function binLut(win: number, sr: number): { chroma: Int8Array; band: Int8Array } {
+  const key = `${win}|${sr}`
+  let lut = binLutCache.get(key)
+  if (lut) return lut
+  const half = win >> 1
+  const chroma = new Int8Array(half + 1).fill(-1)
+  const band = new Int8Array(half + 1).fill(-1)
+  for (let k = 0; k <= half; k++) {
+    const fr = (k * sr) / win
+    if (fr >= 20) chroma[k] = ((Math.round(12 * Math.log2(fr / 27.5)) % 12) + 12) % 12
+    let b = BAND_EDGES_HZ.length
+    for (let i = 0; i < BAND_EDGES_HZ.length; i++) if (fr < BAND_EDGES_HZ[i]!) { b = i; break }
+    band[k] = b
+  }
+  lut = { chroma, band }
+  binLutCache.set(key, lut)
+  return lut
+}
+
 const hannCache = new Map<number, Float64Array>()
 function hann(win: number): Float64Array {
   let w = hannCache.get(win)
@@ -217,15 +239,17 @@ function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
   const filtered = ch.map((c) => biquad(biquad(c, 1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585), 1, -2, 1, -1.99004745483398, 0.99007225036621))
   // BS.1770-4: fixed 400 ms blocks at 75 % overlap (100 ms hop at 48 kHz). No
   // partial tail blocks: a clip shorter than one block measures unknown.
+  // Prefix sums give each block power in O(1) instead of re-summing 4x.
   const block = Math.max(1, Math.floor(0.4 * sr)), hop = Math.max(1, Math.floor(block / 4))
+  const prefixes = filtered.map((y) => {
+    const p = new Float64Array(n + 1)
+    for (let i = 0; i < n; i++) p[i + 1] = p[i] + y[i] * y[i]
+    return p
+  })
   const powers: number[] = []
   for (let s = 0; s + block <= n; s += hop) {
     let p = 0
-    for (const y of filtered) {
-      let acc = 0
-      for (let i = s; i < s + block; i++) acc += y[i] * y[i]
-      p += acc / block // channel weight 1.0 each (BS.1770 L/R/C)
-    }
+    for (const pre of prefixes) p += (pre[s + block]! - pre[s]!) / block
     powers.push(p)
   }
   if (!powers.length) return unk("too_short")
@@ -444,17 +468,17 @@ function analyze(ch: Float32Array[], sr: number): {
     let cur = new Float64Array(17), filled = 0
     const frames = Math.floor((n - TONE_WIN) / TONE_HOP) + 1
     const framePower = new Float64Array(half + 1)
+    const lut = binLut(TONE_WIN, sr)
     for (let f = 0; f < frames; f++) {
       powerSpectrum(ch, f * TONE_HOP, TONE_WIN, framePower)
       const feat = new Float64Array(17)
       for (let k = 0; k <= half; k++) {
         const p = framePower[k]
         power[k] += p
-        const fr = (k * sr) / TONE_WIN
-        if (fr < 20) continue
-        feat[(((Math.round(12 * Math.log2(fr / 27.5)) % 12) + 12) % 12)] += p
-        const b = BAND_EDGES_HZ.findIndex((e) => fr < e)
-        feat[12 + (b < 0 ? 4 : b)] += p
+        const pc = lut.chroma[k]!
+        if (pc < 0) continue
+        feat[pc] += p
+        feat[12 + lut.band[k]!] += p
       }
       addFrameChroma(framePower, sr, TONE_WIN, chroma, (pc) => { if (bassPc === null) bassPc = pc }, bassChroma)
       for (let i = 0; i < 17; i++) cur[i] += feat[i]
@@ -747,7 +771,7 @@ export function spectrumColumns(channels: Float32Array[]) {
 
 // ---- Fingerprint / bar-grid structure ------------------------------------
 export interface FingerprintOptions extends Options {
-  sectionBars?: number[]
+  sectionBars?: Array<number | { bar: number; role?: string }>
   /** Tempo in BPM. If omitted, estimated from onsets (fallback: non-bar sections). */
   bpm?: number
   beatsPerBar?: number
@@ -768,6 +792,8 @@ export interface FingerprintSection {
   /** 1-based bar range when bar-grid analysis ran. */
   fromBar?: number
   toBar?: number
+  /** Authored role from sectionBars (e.g. "breakdown", "outro"), when supplied. */
+  role?: string
 }
 
 export interface BarFeature {
@@ -887,6 +913,7 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
   if (n >= TONE_WIN) {
     const frames = Math.floor((n - TONE_WIN) / TONE_HOP) + 1
     const fp = new Float64Array(half + 1)
+    const lut = binLut(TONE_WIN, sr)
     for (let f = 0; f < frames; f++) {
       const s = f * TONE_HOP
       const center = s + (TONE_WIN >> 1)
@@ -899,8 +926,7 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
         const fr = (k * sr) / TONE_WIN
         barPower[b] += p
         barCentNum[b] += fr * p
-        const bi = BAND_EDGES_HZ.findIndex((e) => fr < e)
-        bandP[bi < 0 ? BAND_EDGES_HZ.length : bi] += p
+        bandP[lut.band[k]!] += p
       }
       addFrameChroma(fp, sr, TONE_WIN, barChroma[b], () => {})
     }
@@ -969,8 +995,9 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     bounds.push(i)
   }
   // Merge boundaries closer than barsPerSection to the end (prefer earlier boundary).
-  const starts = options.sectionBars
-    ? sectionStarts(options.sectionBars, barCount).map(b => b - 1)
+  const sectionRoles = options.sectionBars ? normalizeSectionBars(options.sectionBars, barCount) : undefined
+  const starts = sectionRoles
+    ? sectionRoles.map(s => s.bar - 1)
     : [0, ...bounds]
   const sections: FingerprintSection[] = []
   for (let s = 0; s < starts.length; s++) {
@@ -1005,6 +1032,7 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
       })),
       fromBar: barFrom + 1,
       toBar: barTo,
+      ...(sectionRoles?.[s]?.role ? { role: sectionRoles[s]!.role } : {}),
     })
   }
   return { bpm: r3(bpm), beatsPerBar, barMs: r3(barMs), bars, sections }

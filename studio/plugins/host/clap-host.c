@@ -767,14 +767,26 @@ static int ensure_buffers(uint32_t maxFrames) {
   if (maxFrames < 1) maxFrames = 1;
   if (H.inL && H.max_frames >= maxFrames) return 0;
   free(H.inL); free(H.inR); free(H.outL); free(H.outR);
+  H.inL = H.inR = H.outL = H.outR = NULL;
+  H.max_frames = 0;
   size_t bytes = (size_t)maxFrames * sizeof(float);
   H.inL = malloc(bytes); H.inR = malloc(bytes);
   H.outL = malloc(bytes); H.outR = malloc(bytes);
-  if (!H.inL || !H.inR || !H.outL || !H.outR) return -1;
+  if (!H.inL || !H.inR || !H.outL || !H.outR) {
+    free(H.inL); free(H.inR); free(H.outL); free(H.outR);
+    H.inL = H.inR = H.outL = H.outR = NULL;
+    H.max_frames = 0;
+    return -1;
+  }
   H.max_frames = maxFrames;
   if (!H.events) {
     H.events = malloc(sizeof(union Ev) * MAX_EVENTS);
-    if (!H.events) return -1;
+    if (!H.events) {
+      free(H.inL); free(H.inR); free(H.outL); free(H.outR);
+      H.inL = H.inR = H.outL = H.outR = NULL;
+      H.max_frames = 0;
+      return -1;
+    }
   }
   return 0;
 }
@@ -821,7 +833,7 @@ static int op_list(const JVal *req) {
   const char *path = jstr(req, "path");
   /* keep path copy because arena resets next message */
   char *p = path ? xstrdup(path) : NULL;
-  if (!p) return 0;
+  if (!p) { write_err("BAD_REQUEST", "missing path"); return 0; }
   if (open_binary(p, err, sizeof(err)) != 0) { free(p); write_err("LOAD_FAILED", err); return 0; }
   free(p);
   uint32_t n = H.factory->get_plugin_count ? H.factory->get_plugin_count(H.factory) : 0;
@@ -834,6 +846,7 @@ static int op_list(const JVal *req) {
   }
   fputs("]}\n", stdout);
   fflush(stdout);
+  close_binary();
   return 0;
 }
 
@@ -842,21 +855,22 @@ static int op_init(const JVal *req, char *plugin_id_out, size_t outsz) {
   const char *path = jstr(req, "path");
   const char *pid = jstr(req, "plugin");
   char *p = path ? xstrdup(path) : NULL;
-  char *idcopy = pid ? xstrdup(pid) : NULL;
   if (!p) { write_err("BAD_REQUEST", "missing path"); return 0; }
+  char *idcopy = pid ? xstrdup(pid) : NULL;
   close_binary();
   if (open_binary(p, err, sizeof(err)) != 0) { free(p); free(idcopy); write_err("LOAD_FAILED", err); return 0; }
   free(p);
   const clap_plugin_descriptor_t *d = find_desc(H.factory, idcopy);
-  if (!d) { free(idcopy); write_err("NOT_FOUND", "plugin id not found in binary"); return 0; }
+  if (!d) { free(idcopy); close_binary(); write_err("NOT_FOUND", "plugin id not found in binary"); return 0; }
   if (plugin_id_out) { snprintf(plugin_id_out, outsz, "%s", d->id); }
   const clap_plugin_t *pl = H.factory->create_plugin(H.factory, &H.host, d->id);
   free(idcopy);
-  if (!pl) { write_err("LOAD_FAILED", "create_plugin failed"); return 0; }
+  if (!pl) { close_binary(); write_err("LOAD_FAILED", "create_plugin failed"); return 0; }
   H.plugin = pl;
   if (!pl->init(pl)) {
     pl->destroy(pl);
     H.plugin = NULL;
+    close_binary();
     write_err("LOAD_FAILED", "plugin init failed");
     return 0;
   }
@@ -941,7 +955,6 @@ static int op_activate(const JVal *req) {
 }
 
 static int op_deactivate(void) {
-  arena_pos = 0;
   if (H.plugin && H.active) {
     if (H.processing) { H.plugin->stop_processing(H.plugin); H.processing = 0; }
     H.plugin->deactivate(H.plugin);
@@ -952,7 +965,6 @@ static int op_deactivate(void) {
 }
 
 static int op_reset(void) {
-  arena_pos = 0;
   if (H.plugin && H.active && H.plugin->reset) H.plugin->reset(H.plugin);
   H.noffs = 0;
   for (int i = 0; i < 128; i++) H.last_note_id[i] = -1;
@@ -1241,7 +1253,7 @@ static int op_process(const JVal *req) {
   if (out_mono) {
     memcpy(H.outR, H.outL, (size_t)frames * 4);
   }
-  write_json("{\"ok\":true}");
+  fputs("{\"ok\":true}\n", stdout);
   uint32_t olen = frames * 8;
   fwrite(&olen, 4, 1, stdout);
   fwrite(H.outL, 4, frames, stdout);
@@ -1417,6 +1429,11 @@ int main(void) {
     if (n == -1) break;
     if (n == -2) { write_err("BAD_REQUEST", "line too long"); continue; }
     if (n == 0) continue;
+    /* Shrink an oversized-line buffer back to 64 KiB so peak retention ends. */
+    if (cap > 65536 && n <= 65536) {
+      char *nb = realloc(line, 65536);
+      if (nb) { line = nb; cap = 65536; }
+    }
     arena_pos = 0;
     const char *p = line, *end = line + n;
     JVal *req = parse_value(&p, end, 0);

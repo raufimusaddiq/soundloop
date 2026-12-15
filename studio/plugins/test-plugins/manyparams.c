@@ -45,7 +45,7 @@ static void reset_values(Many *m) {
 }
 
 static bool CLAP_ABI p_init(const clap_plugin_t *plugin) { (void)plugin; return true; }
-static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); }
+static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); free((void *)plugin); }
 static bool CLAP_ABI p_activate(const clap_plugin_t *plugin, double sr, uint32_t minf, uint32_t maxf) {
   (void)sr; (void)minf; (void)maxf;
   reset_values(plugin->plugin_data);

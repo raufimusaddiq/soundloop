@@ -1,8 +1,8 @@
 // studio/dsp/patches.ts — read-only view of the built-in PsychoScript patch library.
 import { patchSources } from "./patches.macro.ts" with { type: "macro" }
-import { describeDsl } from "./compiler.ts"
+import { describeDsl, normalizeNewlines } from "./compiler.ts"
 
-const sources = patchSources()
+const sources = Object.fromEntries(Object.entries(patchSources()).map(([k, v]) => [k, normalizeNewlines(v)]))
 
 export interface PatchInfo {
   name: string
@@ -50,4 +50,12 @@ export function getPatch(name: string): { name: string; source: string } {
   if (!Object.hasOwn(sources, name))
     throw new Error(`unknown patch ${JSON.stringify(name)}; available: ${Object.keys(sources).join(", ")}`)
   return { name, source: sources[name] }
+}
+
+export function tryGetPatchSource(name: string): string | undefined {
+  return Object.hasOwn(sources, name) ? sources[name] : undefined
+}
+
+export function hasPatch(name: string): boolean {
+  return Object.hasOwn(sources, name)
 }

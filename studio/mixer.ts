@@ -1,7 +1,8 @@
 // studio/mixer.ts — §7 mixer and §2 graph compilation. Pure data; no audio.
 // premaster and master are implicit nodes; master rack = chain owner "master".
 import type { Device, Params, Score, Track } from "./types.ts"
-import { compileDsl, describeDsl } from "./dsp/compiler.ts"
+import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
+import { resolveDeviceSource } from "./dsp/device.ts"
 import { validatePluginDevice } from "./plugins/score.ts"
 import { resolveVerified, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { describePluginAll } from "./plugins/describe.ts"
@@ -108,10 +109,15 @@ export function describe(id: string): DeviceDescriptor | undefined {
   return Object.hasOwn(STOCK, id) ? STOCK[id] : undefined
 }
 
+/** Resolve a dsl device's inline source / patch reference to source text. */
+export function dslSourceOf(d: Device): string | undefined {
+  try { return resolveDeviceSource(d.source, d.patch) } catch { return undefined }
+}
+
 /** Param specs for a device definition (stock, dsl, or plugin when inventory is supplied). */
 export function dslParamSpecs(source: string): ParamSpec[] | undefined {
   try {
-    return describeDsl(source).params.map((p): ParamSpec => ({
+    return describeDsl(normalizeNewlines(resolveDeviceSource(source) ?? "")).params.map((p): ParamSpec => ({
       name: p.name, unit: p.unit ?? "", min: p.min, max: p.max, def: p.default, auto: true,
     }))
   } catch { return undefined }
@@ -119,7 +125,7 @@ export function dslParamSpecs(source: string): ParamSpec[] | undefined {
 
 export function deviceKind(d: Device, plugins?: PluginRuntimeOptions): "effect" | "instrument" | undefined {
   if (d.type === "dsl") {
-    try { return describeDsl(d.source ?? "").kind } catch { return undefined }
+    try { return describeDsl(dslSourceOf(d) ?? "").kind } catch { return undefined }
   }
   if (d.type === "plugin") {
     const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
@@ -134,12 +140,13 @@ export function deviceDescriptor(d: Device, plugins?: PluginRuntimeOptions): Dev
   const stock = describe(d.type)
   if (stock) return stock
   if (d.type === "dsl") {
+    const src = dslSourceOf(d) ?? ""
     let desc
-    try { desc = describeDsl(d.source ?? "") } catch { return undefined }
+    try { desc = describeDsl(src) } catch { return undefined }
     return {
       id: d.type, kind: desc.kind, channels: 2, latencyMs: 0, tailMs: 0,
       sidechain: desc.kind === "effect", meters: [],
-      params: dslParamSpecs(d.source ?? "") ?? [],
+      params: dslParamSpecs(src) ?? [],
     }
   }
   if (d.type === "plugin") {
@@ -247,7 +254,7 @@ function tailOf(d: Device, bpm: number): number {
 
 export interface GraphDevice {
   id: string; type: string; params: Params
-  asset?: string; source?: string; plugin?: string; version?: string; state?: string; binaryDigest?: string
+  asset?: string; source?: string; patch?: string; plugin?: string; version?: string; state?: string; binaryDigest?: string
   latencyMs: number; tailMs: number
   key?: Device["key"]
   automation: NonNullable<Score["automation"]>
@@ -323,6 +330,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
         id, type: d.type, params: d.params,
         ...(d.asset !== undefined ? { asset: d.asset } : {}),
         ...(d.source !== undefined ? { source: d.source } : {}),
+        ...(d.patch !== undefined ? { patch: d.patch } : {}),
         ...(d.plugin !== undefined ? { plugin: d.plugin } : {}),
         ...(d.binaryDigest !== undefined ? { binaryDigest: d.binaryDigest } : {}),
         ...(d.version !== undefined ? { version: d.version } : {}),
@@ -464,6 +472,10 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
 // ---- validation ------------------------------------------------------------
 
 const pluginMetaCache = new Map<string, PluginParamInfo[]>()
+function pluginMetaSet(key: string, v: PluginParamInfo[]): void {
+  pluginMetaCache.delete(key); pluginMetaCache.set(key, v)
+  if (pluginMetaCache.size > 256) pluginMetaCache.delete(pluginMetaCache.keys().next().value!)
+}
 
 /** Scanned/live plugin parameter metadata, or undefined + explicit warning when unresolved. */
 function pluginMetadata(
@@ -493,9 +505,10 @@ function pluginMetadata(
   const verified = resolveVerified(entry, opts)
   const key = `${plugins?.hostPath ?? ""}|${plugins?.sampleRate ?? ""}|${entry.id}|${verified.binaryDigest}|${verified.path}`
   let meta = pluginMetaCache.get(key)
+  if (meta !== undefined) { pluginMetaCache.delete(key); pluginMetaCache.set(key, meta) }
   if (meta === undefined) {
     meta = describePluginAll(verified.entry, opts).params
-    pluginMetaCache.set(key, meta)
+    pluginMetaSet(key, meta)
   }
   return meta
 }
@@ -598,17 +611,22 @@ export function validateMixReport(
   }
   for (const d of score.devices ?? []) {
     if (d.type === "dsl") {
-      if (typeof d.source !== "string" || !d.source.trim()) {
-        errors.push(`device ${d.id}: dsl source must be a non-empty string`)
+      let src: string | undefined
+      try { src = resolveDeviceSource(d.source, d.patch) } catch (e) {
+        errors.push(`device ${d.id}: ${e instanceof Error ? e.message : String(e)}`)
         continue
       }
-      const compiled = compileDsl(d.source)
+      if (typeof src !== "string" || !src.trim()) {
+        errors.push(`device ${d.id}: dsl requires source (non-empty PsychoScript DSP) or patch (built-in patch name, e.g. "rhodes_tine")`)
+        continue
+      }
+      const compiled = compileDsl(normalizeNewlines(src))
       if (!compiled.ok) {
         const e = compiled.error
         errors.push(`device ${d.id}: dsl compile error at ${e.line}:${e.col}: ${e.message}${e.hint ? ` (hint: ${e.hint})` : ""}`)
         continue
       }
-      const desc = describeDsl(d.source)
+      const desc = compiled.compiled.description
       for (const [name, value] of Object.entries(d.params ?? {})) {
         const p = desc.params.find((x) => x.name === name)
         if (!p) { errors.push(`device ${d.id}: unknown param ${name}`); continue }
@@ -720,7 +738,7 @@ export function validateMixReport(
     let lo = 0
     let hi = 1
     if (d.type === "dsl") {
-      const specs = dslParamSpecs(d.source ?? "")
+      const specs = dslParamSpecs(dslSourceOf(d) ?? "")
       if (specs === undefined) continue // compile error already reported
       p = specs.find((x) => x.name === l.parameter)
       if (!p) { errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.type}`); continue }

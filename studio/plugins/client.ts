@@ -293,6 +293,7 @@ export class PluginWorker {
         Atomics.notify(this.bridge.ctrl, C_STATUS, 1)
         Atomics.wait(this.bridge.ctrl, C_STATUS, 1, 1500)
         Atomics.store(this.bridge.ctrl, C_STATUS, 0)
+        Atomics.notify(this.bridge.ctrl, C_STATUS, 1)
       } catch { /* ignore */ }
     }
     // If the worker did not gracefully shut the child down, kill it from here

@@ -190,10 +190,30 @@ export function chord(symbol: string, options: ChordOptions = {}): Note[] {
   }))
 }
 
-export function swing(notes: Note[], ratio = 1 / 3): Note[] {
+export interface SwingOptions {
+  /** Trim notes/durations at this pattern-relative tick boundary (e.g. pattern length). */
+  clampToLength?: number
+}
+
+export function swing(notes: Note[], ratio = 1 / 3, options: SwingOptions | number = {}): Note[] {
+  // ponytail: numeric 3rd arg accepted as clampToLength for terse call sites.
+  const opts = typeof options === "number" ? { clampToLength: options } : options
   if (!(ratio >= 0 && ratio <= 0.5)) throw Error("swing ratio must be within 0..0.5")
+  if (opts.clampToLength !== undefined && (!Number.isInteger(opts.clampToLength) || opts.clampToLength < 1))
+    throw Error("swing clampToLength must be a positive integer tick boundary")
   const delay = Math.round(ratio * EIGHTH)
-  return notes.map(n => (n.at % PPQ === EIGHTH ? { ...n, at: n.at + delay } : { ...n }))
+  const out: Note[] = []
+  for (const n of notes) {
+    let at = n.at % PPQ === EIGHTH ? n.at + delay : n.at
+    let duration = n.duration
+    if (opts.clampToLength !== undefined) {
+      if (at >= opts.clampToLength) continue
+      duration = Math.min(duration, opts.clampToLength - at)
+      if (duration < 1) continue
+    }
+    out.push(at === n.at && duration === n.duration ? { ...n } : { ...n, at, duration })
+  }
+  return out
 }
 
 function mulberry32(seed: number): () => number {
@@ -257,8 +277,8 @@ export const MUSIC_HELP = [
   },
   {
     name: "swing",
-    signature: "music.swing(notes, ratio?)",
-    options: "ratio 0..0.5 (default 1/3); delays offbeat eighths by round(ratio*480) ticks",
+    signature: "music.swing(notes, ratio?, options?)",
+    options: "ratio 0..0.5 (default 1/3); delays offbeat eighths by round(ratio*480) ticks; options {clampToLength?: ticks} trims notes/durations at the boundary (3rd arg may be the number directly)",
     returns: "new Note[]; input untouched",
   },
   {

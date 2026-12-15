@@ -2,11 +2,13 @@ import { Host, Runtime } from "psychoscript"
 import * as music from "./music.ts"
 import { validateScore } from "./score.ts"
 import { encodeMidi } from "./midi.ts"
+import { normalizeNewlines } from "./dsp/compiler.ts"
 import type { Score } from "./types.ts"
 
 export async function script(source: string, score?: Score, review?: object) {
   const limit = 2 * 1024 * 1024
   if (typeof source !== "string" || Buffer.byteLength(source) > limit) throw Error("Expected up to 2 MiB of PsychoScript")
+  source = normalizeNewlines(source)
   const vm = Runtime.make({
     limits: { timeoutMs: 1000, maxOutputBytes: limit },
     globals: () => ({
@@ -20,8 +22,9 @@ export async function script(source: string, score?: Score, review?: object) {
         scale: Host.fn(([key, mode]) => music.scale(
           typeof key === "number" ? key : String(key), String(mode))),
         bar: Host.fn(([bar]) => music.barToTick(Number(bar))),
-        swing: Host.fn(([notes, amount]) => music.swing(
-          notes as Parameters<typeof music.swing>[0], amount === undefined ? undefined : Number(amount))),
+        swing: Host.fn(([notes, amount, options]) => music.swing(
+          notes as Parameters<typeof music.swing>[0], amount === undefined ? undefined : Number(amount),
+          (options ?? undefined) as Parameters<typeof music.swing>[2])),
         humanize: Host.fn(([notes, seed, bounds]) => music.humanize(
           notes as Parameters<typeof music.humanize>[0], Number(seed),
           (bounds ?? undefined) as Parameters<typeof music.humanize>[2])),
