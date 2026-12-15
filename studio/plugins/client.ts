@@ -471,6 +471,11 @@ export function createPluginDevice(
         const evs: DeviceEvent[] | undefined = context?.events
         if (evs && evs.length) {
           for (const ev of evs) {
+            // Non-finite offsets serialize to null and would stall the split
+            // path's offset scan (counts[NaN] is a no-op), dropping the event
+            // and every later one. Reject here, before any dispatch.
+            if (typeof ev.offset !== "number" || !Number.isFinite(ev.offset))
+              throw new PluginError("BAD_REQUEST", `[device ${deviceId}] note offset must be finite`, errInfo)
             events.push({
               offset: Math.min(frames - 1, Math.max(0, Math.round(ev.offset))),
               pitch: Math.round(ev.pitch),
