@@ -46,3 +46,17 @@ test("describe includes music helper signatures and the schema/verify inputs", a
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test("scan-plugins is local-only, canonicalizes directories and sanitizes path errors", async () => {
+  const root = mkdtempSync(join(tmpdir(), "soundloop-cli-scan-"))
+  try {
+    const d = JSON.parse((await cli(["describe"], root)).out)
+    expect(d.local).toContain("scan-plugins <dir...>")
+    const missing = await cli(["scan-plugins", "/definitely/not/a/plugin/dir"], root)
+    expect(missing.code).not.toBe(0)
+    expect(missing.err).toContain("plugin root not found: dir")
+    expect(missing.err).not.toContain("/definitely")
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

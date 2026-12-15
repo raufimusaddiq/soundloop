@@ -127,6 +127,7 @@ describe("plugins + dsl + freeze end-to-end", () => {
   const root = tempRoot("plugins")
   let built: BuildResult
   let host: Soundloop
+  let priorPluginPath: string | undefined
 
   beforeAll(async () => {
     if (noGcc) return
@@ -135,10 +136,16 @@ describe("plugins + dsl + freeze end-to-end", () => {
     mkdirSync(clapDir, { recursive: true })
     copyFileSync(built.plugins.testgain, join(clapDir, "testgain.clap"))
     copyFileSync(built.plugins.testsynth, join(clapDir, "testsynth.clap"))
+    priorPluginPath = process.env.SOUNDLOOP_PLUGIN_PATH
+    process.env.SOUNDLOOP_PLUGIN_PATH = clapDir
     host = new Soundloop(root)
   })
 
-  afterAll(() => { rmSync(root, { recursive: true, force: true }) })
+  afterAll(() => {
+    if (priorPluginPath === undefined) delete process.env.SOUNDLOOP_PLUGIN_PATH
+    else process.env.SOUNDLOOP_PLUGIN_PATH = priorPluginPath
+    rmSync(root, { recursive: true, force: true })
+  })
 
   const clapChildCount = (): number => {
     let n = 0
@@ -155,7 +162,7 @@ describe("plugins + dsl + freeze end-to-end", () => {
   }
 
   test.skipIf(noGcc)("plugins.scan/list/describe pages and hides host paths; plugins.state stores a content-addressed object", async () => {
-    const scanned = await host.call("plugins.scan", { dirs: [join(root, "claps")] }) as any
+    const scanned = await host.call("plugins.scan", {}) as any
     expect(scanned.total).toBe(2)
     expect(scanned.plugins.every((p: any) => p.path === undefined)).toBe(true)
     const list = await host.call("plugins.list", { query: "gain", format: "clap" }) as any
@@ -248,6 +255,81 @@ return {version:1,bpm:120,
     expect(planErr.code).toBe("PLUGIN_MISSING")
     await Bun.sleep(50)
     expect(clapChildCount()).toBe(0)
+  })
+
+  const runCli = async (args: string[]) => {
+    const proc = Bun.spawn(["bun", "studio/cli.ts", ...args], {
+      cwd: join(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, SOUNDLOOP_HOME: root },
+    })
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+    ])
+    return { out, err, code }
+  }
+
+  test.skipIf(noGcc)("F4: frozen tracks render without original plugins; ensure reports frozen deps; thaw requires plugin", async () => {
+    const clapDir = join(root, "claps")
+    const score = `return {version:1,bpm:120,
+      patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:960,pitch:60,velocity:100}]}],
+      tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
+      devices:[{id:"trim",type:"plugin",plugin:"clap:soundloop.testgain",params:{"1":-6}}],
+      chains:[{id:"cg",owner:"lead",order:["trim"]}]}`
+    const { session, revision: base } = await host.call("create", { source: score }) as any
+    const frozen = await host.call("freeze", { session, base, requestId: "fz-f4", track: "lead" }) as any
+    const emptyDir = join(root, "empty-claps")
+    mkdirSync(emptyDir, { recursive: true })
+    const empty = await runCli(["scan-plugins", emptyDir])
+    expect(empty.code).toBe(0)
+    expect(JSON.parse(empty.out).total).toBe(0)
+
+    const frozenOut = await host.call("bounce", { session, revision: frozen.revision, maxSeconds: 1 }) as any
+    expect(frozenOut.id).toMatch(/^[0-9a-f]{64}$/)
+    const plan = await host.call("plan", { session, revision: frozen.revision }) as any
+    expect(plan.warnings.some((w: string) => /unresolved/.test(w))).toBe(true)
+    const ensured = await host.call("ensure", { session, revision: frozen.revision }) as any
+    expect(ensured.missing).toEqual([])
+    expect(ensured.frozenDependencies).toEqual([
+      expect.objectContaining({ device: "trim", plugin: "clap:soundloop.testgain", track: "lead", available: false }),
+    ])
+
+    const thawed = await host.call("thaw", { session, base: frozen.revision, requestId: "th-f4", track: "lead" }) as any
+    const err = await host.call("bounce", { session, revision: thawed.revision, maxSeconds: 1 }).catch((e) => e) as any
+    expect(err.code).toBe("PLUGIN_MISSING")
+    expect(err.message).toContain("clap:soundloop.testgain")
+    const ensured2 = await host.call("ensure", { session, revision: thawed.revision }) as any
+    expect(ensured2.missing.some((m: any) => m.plugin === "clap:soundloop.testgain")).toBe(true)
+
+    const restored = await runCli(["scan-plugins", clapDir])
+    expect(restored.code).toBe(0)
+    expect(JSON.parse(restored.out).plugins.every((p: any) => p.path === undefined)).toBe(true)
+  })
+
+  test.skipIf(noGcc)("F19: plugin params and automation validate against scanned metadata", async () => {
+    const badParam = `return {version:1,bpm:120,
+      patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:960,pitch:60,velocity:100}]}],
+      tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
+      devices:[{id:"trim",type:"plugin",plugin:"clap:soundloop.testgain",params:{"1":100}}],
+      chains:[{id:"cg",owner:"lead",order:["trim"]}]}`
+    const a = await host.call("create", { source: badParam }) as any
+    await expect(host.call("plan", { session: a.session })).rejects.toThrow(/out of -60\.\.24/)
+    const badAuto = `return {version:1,bpm:120,
+      patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:960,pitch:60,velocity:100}]}],
+      tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
+      devices:[{id:"trim",type:"plugin",plugin:"clap:soundloop.testgain",params:{"1":-6}}],
+      chains:[{id:"cg",owner:"lead",order:["trim"]}],
+      automation:[{id:"l",device:"trim",parameter:"nope",unit:"native",curve:"linear",points:[{tick:0,value:0}]}]}`
+    const b = await host.call("create", { source: badAuto }) as any
+    await expect(host.call("plan", { session: b.session })).rejects.toThrow(/unknown parameter nope/)
+    const goodAuto = `return {version:1,bpm:120,
+      patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:960,pitch:60,velocity:100}]}],
+      tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
+      devices:[{id:"trim",type:"plugin",plugin:"clap:soundloop.testgain",params:{"1":-6}}],
+      chains:[{id:"cg",owner:"lead",order:["trim"]}],
+      automation:[{id:"l",device:"trim",parameter:"1",unit:"native",curve:"linear",points:[{tick:0,value:-12},{tick:1920,value:0}]}]}`
+    const c = await host.call("create", { source: goodAuto }) as any
+    const p = await host.call("plan", { session: c.session }) as any
+    expect(p.plan?.revision ?? p.revision).toBeTruthy()
   })
 
   test.skipIf(noGcc)("freeze renders track through chain into sampler asset; thaw restores exact score and chain", async () => {

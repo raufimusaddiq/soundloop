@@ -15,9 +15,10 @@ export interface PluginDeviceScore {
   version?: string
   params?: Record<string, number>
   state?: string
+  binaryDigest?: string
 }
 
-const ALLOWED_KEYS = new Set(["id", "type", "plugin", "version", "params", "state"])
+const ALLOWED_KEYS = new Set(["id", "type", "plugin", "version", "params", "state", "binaryDigest"])
 const PLUGIN_ID = /^(clap|vst3|lv2):\S+$/
 const SHA256 = /^[0-9a-f]{64}$/
 
@@ -54,6 +55,10 @@ export function validatePluginDevice(dev: unknown): string[] {
   if (d.state !== undefined) {
     if (typeof d.state !== "string" || !SHA256.test(d.state))
       errors.push(`${label}: state must be a sha256 hex digest (64 lowercase hex chars)`)
+  }
+  if (d.binaryDigest !== undefined) {
+    if (typeof d.binaryDigest !== "string" || !SHA256.test(d.binaryDigest))
+      errors.push(`${label}: binaryDigest must be a sha256 hex digest (64 lowercase hex chars)`)
   }
   for (const k of Object.keys(d)) {
     if (!ALLOWED_KEYS.has(k)) errors.push(`${label}: unknown field ${JSON.stringify(k)}`)

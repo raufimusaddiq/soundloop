@@ -28,6 +28,9 @@ export interface FrozenTrack {
   clips: Clip[]
   gainDb?: number
   pan?: number
+  bakedAutomation?: AutomationLane[]
+  incomingSends?: Send[]
+  assetsExisted?: boolean
 }
 export interface Device {
   id: string
@@ -37,6 +40,7 @@ export interface Device {
   plugin?: string
   version?: string
   state?: string
+  binaryDigest?: string
   params: Params
   key?: { track: string; tap: "postInsert" | "postFader" }
 }
@@ -51,6 +55,13 @@ export interface AutomationTarget {
   kind: "track" | "bus" | "return" | "send"
   id: string
   parameter: "gainDb" | "pan"
+}
+export interface Send {
+  id: string
+  from: string
+  to: string
+  tap: "postFader" | "postInsert"
+  gainDb: number
 }
 export interface AutomationLane {
   id: string
@@ -70,7 +81,7 @@ export interface Score {
   chains?: { id: string; owner: string; order: string[] }[]
   returns?: { id: string; output: string; gainDb?: number; pan?: number }[]
   buses?: Bus[]
-  sends?: { id: string; from: string; to: string; tap: "postFader" | "postInsert"; gainDb: number }[]
+  sends?: Send[]
   automation?: AutomationLane[]
   assets?: { id: string; hash: string; meta?: Record<string, unknown> }[]
   packages?: { id: string; version: string; hash: string }[]

@@ -4,6 +4,8 @@ import type { Device, Params, Score, Track } from "./types.ts"
 import { compileDsl, describeDsl } from "./dsp/compiler.ts"
 import { validatePluginDevice } from "./plugins/score.ts"
 import type { PluginRuntimeOptions } from "./plugins/resolve.ts"
+import { describePlugin } from "./plugins/describe.ts"
+import type { PluginParamInfo } from "./plugins/protocol.ts"
 
 // ---- stock rack (§7) -----------------------------------------------------
 
@@ -450,8 +452,49 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
 
 // ---- validation ------------------------------------------------------------
 
-export function validateMix(score: Score, plugins?: PluginRuntimeOptions): string[] {
+const pluginMetaCache = new Map<string, PluginParamInfo[] | null>()
+
+/** Scanned/live plugin parameter metadata, or undefined + explicit warning when unresolved. */
+function pluginMetadata(
+  d: Device,
+  plugins: PluginRuntimeOptions | undefined,
+  warnings: string[],
+  label: string,
+): PluginParamInfo[] | undefined {
+  const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
+  if (!entry || entry.status !== "ok") {
+    warnings.push(`${label}: plugin ${d.plugin} unresolved; parameter constraints not verified`)
+    return undefined
+  }
+  if (entry.format !== "clap" || !entry.path) {
+    warnings.push(`${label}: plugin ${d.plugin} has no live metadata; parameter constraints not verified`)
+    return undefined
+  }
+  const key = `${plugins?.hostPath ?? ""}|${entry.id}|${entry.binaryDigest ?? ""}|${entry.path}`
+  let meta = pluginMetaCache.get(key)
+  if (meta === undefined) {
+    try {
+      meta = describePlugin(entry, {
+        hostPath: plugins?.hostPath, sampleRate: plugins?.sampleRate, inventory: plugins?.inventory,
+      }).params
+    } catch {
+      meta = null
+    }
+    pluginMetaCache.set(key, meta)
+  }
+  if (!meta) {
+    warnings.push(`${label}: plugin ${d.plugin} metadata unavailable; parameter constraints not verified`)
+    return undefined
+  }
+  return meta
+}
+
+export function validateMixReport(
+  score: Score,
+  plugins?: PluginRuntimeOptions,
+): { errors: string[]; warnings: string[] } {
   const errors: string[] = []
+  const warnings: string[] = []
   const dup = (ids: string[], what: string): void => {
     const seen = new Set<string>()
     for (const id of ids) {
@@ -562,6 +605,18 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
     }
     if (d.type === "plugin") {
       errors.push(...validatePluginDevice(d))
+      const meta = pluginMetadata(d, plugins, warnings, `device ${d.id}`)
+      if (meta) {
+        for (const [name, value] of Object.entries(d.params ?? {})) {
+          if (typeof value !== "number" || !Number.isFinite(value)) continue
+          const p = meta.find((x) => x.id === name)
+          if (!p) { errors.push(`device ${d.id}: unknown param ${name} on ${d.plugin}`); continue }
+          if (value < p.min || value > p.max)
+            errors.push(`device ${d.id}: ${name} ${String(value)} out of ${p.min}..${p.max}`)
+          else if (p.stepped && !Number.isInteger(value))
+            errors.push(`device ${d.id}: ${name} ${String(value)} must be an integer step`)
+        }
+      }
       continue
     }
     const spec = describe(d.type)
@@ -660,7 +715,15 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
       if (!l.parameter.trim()) { errors.push(`automation ${l.id}: unknown parameter on plugin`); continue }
       if (l.unit !== "normalized" && l.unit !== "native")
         errors.push(`automation ${l.id}: unit must be "normalized" or "native", got ${JSON.stringify(l.unit)}`)
-      if (l.unit === "native") { lo = -Infinity; hi = Infinity }
+      const meta = pluginMetadata(d, plugins, warnings, `automation ${l.id}`)
+      if (meta) {
+        const spec = meta.find((x) => x.id === l.parameter)
+        if (!spec) { errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.plugin}`); continue }
+        if (!spec.automatable)
+          errors.push(`automation ${l.id}: parameter ${l.parameter} is not automatable`)
+        if (spec.stepped) stepOnly = true
+        if (l.unit === "native") { lo = spec.min; hi = spec.max }
+      } else if (l.unit === "native") { lo = -Infinity; hi = Infinity }
     } else {
       p = describe(d.type)?.params.find((x) => x.name === l.parameter)
       if (!p) { errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.type}`); continue }
@@ -676,5 +739,11 @@ export function validateMix(score: Score, plugins?: PluginRuntimeOptions): strin
   try { compileGraph(score) } catch (e) {
     errors.push(e instanceof Error ? e.message : String(e))
   }
-  return errors
+  return { errors, warnings }
+}
+
+export function validateMix(score: Score, plugins?: PluginRuntimeOptions, warnings?: string[]): string[] {
+  const report = validateMixReport(score, plugins)
+  if (warnings) warnings.push(...report.warnings)
+  return report.errors
 }

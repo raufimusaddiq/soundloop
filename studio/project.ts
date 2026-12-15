@@ -239,6 +239,13 @@ export class Project {
       }
       for (const e of replace ?? []) next = applyEntity(next, e)
       if (bpm !== undefined) next = { ...next, bpm }
+      // Removing the last asset restores the prior absent shape instead of
+      // leaving an empty assets collection behind (F22 freeze/thaw).
+      if (Array.isArray(next.assets) && next.assets.length === 0) {
+        const draft: Score = { ...next }
+        delete draft.assets
+        next = draft
+      }
       validate(next)
       return next
     })

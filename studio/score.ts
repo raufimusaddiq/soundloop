@@ -10,7 +10,7 @@ const KEYS = {
   note: ["id", "at", "duration", "pitch", "velocity"],
   track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
-  device: ["id", "type", "asset", "source", "plugin", "version", "state", "params", "key"],
+  device: ["id", "type", "asset", "source", "plugin", "version", "state", "binaryDigest", "params", "key"],
   "device.key": ["track", "tap"],
   chain: ["id", "owner", "order"],
   send: ["id", "from", "to", "tap", "gainDb"],
@@ -122,8 +122,10 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
         } else asRecord(entity.params, "params")
         if (typeof entity.type !== "string") throw Error("Expected device type")
         if (entity.asset !== undefined && typeof entity.asset !== "string") throw Error("Expected asset ID")
-        for (const k of ["source", "plugin", "version", "state"] as const)
+        for (const k of ["source", "plugin", "version", "state", "binaryDigest"] as const)
           if (entity[k] !== undefined && typeof entity[k] !== "string") throw Error(`Expected device ${k} string`)
+        if (entity.binaryDigest !== undefined && !/^[0-9a-f]{64}$/.test(entity.binaryDigest as string))
+          throw Error("Expected device binaryDigest sha256 hex")
       }
       if (key === "packages" && (typeof entity.version !== "string" || typeof entity.hash !== "string"
         || !/^sha256-[0-9a-f]{64}$/.test(entity.hash))) throw Error("Invalid package lock")

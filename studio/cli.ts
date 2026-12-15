@@ -1,5 +1,5 @@
 import { join, resolve } from "node:path"
-import { Soundloop, tools } from "./host.ts"
+import { Soundloop, sanitizePluginText, tools } from "./host.ts"
 import { importAsset } from "./library.ts"
 import { monitor } from "./live.ts"
 import { serve } from "./mcp.ts"
@@ -14,12 +14,17 @@ async function main() {
   const [, , command = "describe", arg, path, end] = Bun.argv
   if (command === "describe") return { tools, music: MUSIC_HELP, local: [
     "new <score.js>", "unpack <bundle.json>", "import <session> <audio-file>",
-    "monitor <session> <fromBar> <untilBar>", "mcp",
+    "monitor <session> <fromBar> <untilBar>", "scan-plugins <dir...>", "mcp",
   ] }
   const root = resolve(process.env.SOUNDLOOP_HOME || ".soundloop")
   const registry = process.env.SOUNDLOOP_REGISTRY
   const host = new Soundloop(root, registry ? await Bun.file(registry).json() : {})
   if (command === "mcp") return serve(tools, host.call.bind(host))
+  if (command === "scan-plugins") {
+    const dirs = Bun.argv.slice(3)
+    if (dirs.length === 0) throw usage("Usage: soundloop scan-plugins <dir...>")
+    return host.scanPluginsLocal(dirs)
+  }
   // Only the local CLI accepts paths. MCP clients work with session and asset IDs.
   if (command === "new") {
     if (!arg || arg === "-")
@@ -63,7 +68,10 @@ try {
   const result = await main()
   if (result !== undefined) console.log(JSON.stringify(result))
 } catch (error) {
+  const command = Bun.argv[2] ?? "describe"
   const { code, message, head } = error as { code?: string; message: string; head?: string }
-  console.error(JSON.stringify({ code: code ?? "ERROR", message, head }))
+  const text = command.startsWith("plugins.") || command === "scan-plugins"
+    ? sanitizePluginText(message) : message
+  console.error(JSON.stringify({ code: code ?? "ERROR", message: text, head }))
   process.exitCode = 1
 }
