@@ -1,9 +1,15 @@
 /** Real-time transport state machine for the Bun host (PLAN.md §runtime).
  *
  * Owns playhead, loop and revision scheduling; queues coalesced commands for
- * the native audio worker and drains them as a bounded batch. Pure state:
- * the host clock calls advance(); no audio, I/O, timers or playback here.
+ * the native audio worker and drains them as a bounded batch. `Transport` is
+ * pure state: the host clock calls advance(); no audio, I/O, timers or playback.
+ * `NativeTransport` (bottom of file) drives the miniaudio daemon from it.
  */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { MonitorDaemon, type DaemonOptions, type DaemonStatus } from "./audio/monitor.ts"
+import { barToTick, frameToTick, tickToFrame } from "./music.ts"
 
 export const TICKS_PER_BAR = 3840 // 960 ticks/quarter × 4/4 (PLAN.md §1)
 
@@ -141,6 +147,17 @@ export class Transport {
     if (crossed) this.flushRevision()
   }
 
+  /** Worker telemetry: adopt the audio worker's authoritative playhead (loop wraps, end of stream). */
+  align(tick: number): void {
+    int("align tick", tick)
+    const crossed = Math.floor(tick / TICKS_PER_BAR) !== Math.floor(this.playhead / TICKS_PER_BAR)
+    this.playhead = tick
+    if (this.state === "playing" && !this.loop && this.durationTicks !== null && tick >= this.durationTicks) {
+      this.state = "stopped" // the worker stopped itself: nothing to queue
+      this.flushRevision()
+    } else if (crossed) this.flushRevision()
+  }
+
   /** Worker telemetry: accumulate underrun counts. */
   noteUnderrun(count = 1): void {
     int("underrun count", count)
@@ -184,5 +201,186 @@ export class Transport {
 
   private flushRevision(): void {
     if (this.scheduledRevision !== null) this.applyRevision(this.scheduledRevision)
+  }
+}
+
+// ---- native playback ---------------------------------------------------------
+
+export type Audio = [Float32Array, Float32Array]
+export interface NativeTransportOptions extends DaemonOptions {
+  bpm: number
+  fromBar?: number // bar at audio frame 0 (default 1)
+  daemon?: MonitorDaemon // inject a started daemon (tests); otherwise one is spawned
+  /** Re-render the current material with these tracks soloed/muted; used by solo()/mute(). */
+  render?: (tracks: { solo: string[]; mute: string[] }) => Promise<Audio>
+}
+export interface NativeStatus extends TransportStatus {
+  frame: number
+  playing: boolean
+  activeSlot: number
+  activeRevision: string | null
+  swapCount: number
+  device: string
+  solo: string[]
+  mute: string[]
+}
+
+const SLOTS = 8
+
+/** Drives the native daemon from a Transport state machine. Audio is pre-rendered
+ * (bounce) and hot-swapped by revision; frame 0 of every buffer is `fromBar`. */
+export class NativeTransport {
+  readonly transport: Transport
+  private readonly origin: number
+  private readonly slotRevision: (string | null)[] = Array(SLOTS).fill(null)
+  private soloIds = new Set<string>()
+  private muteIds = new Set<string>()
+  private lastUnderruns = 0
+  private last: DaemonStatus
+
+  private constructor(readonly daemon: MonitorDaemon, private readonly opts: NativeTransportOptions, first: DaemonStatus) {
+    this.transport = new Transport({ sampleRate: first.sampleRate, bufferSize: first.bufferFrames })
+    this.origin = barToTick(opts.fromBar ?? 1)
+    this.last = first
+  }
+
+  static async open(opts: NativeTransportOptions): Promise<NativeTransport> {
+    const daemon = opts.daemon ?? await MonitorDaemon.start(opts)
+    try { return new NativeTransport(daemon, opts, await daemon.call({ cmd: "status" })) }
+    catch (e) { if (!opts.daemon) await daemon.close(); throw e }
+  }
+
+  private get sr(): number { return this.last.sampleRate }
+  private frameOf(tick: number): number { return tickToFrame(Math.max(0, tick - this.origin), this.opts.bpm, this.sr) }
+  private tickOf(frame: number): number { return this.origin + frameToTick(frame, this.opts.bpm, this.sr) }
+
+  /** Send queued transport commands to the daemon and adopt its playhead. */
+  private async flush(): Promise<void> {
+    for (const c of this.transport.drain()) {
+      if (c.op === "play") {
+        if (c.tick !== this.tickOf(this.last.frame)) await this.call({ cmd: "seek", frame: this.frameOf(c.tick) })
+        await this.call({ cmd: "play" })
+      } else if (c.op === "pause" || c.op === "stop") {
+        await this.call({ cmd: "pause" })
+        if (c.op === "stop") await this.call({ cmd: "seek", frame: this.frameOf(this.transport.status().playheadTick) })
+      } else if (c.op === "seek") await this.call({ cmd: "seek", frame: this.frameOf(c.tick) })
+      else if (c.op === "loop") {
+        const r = c.region
+        await this.call({ cmd: "loop", startFrame: r ? this.frameOf(r.start) : 0, endFrame: r ? this.frameOf(r.end) : 1, enabled: r !== null })
+      } // "revision": the swap command itself carries it
+    }
+  }
+
+  private async call(command: { cmd: string; [k: string]: unknown }): Promise<DaemonStatus> {
+    this.last = await this.daemon.call(command)
+    return this.last
+  }
+
+  private async refresh(): Promise<DaemonStatus> {
+    await this.call({ cmd: "status" })
+    this.transport.align(this.tickOf(this.last.frame))
+    const fresh = this.last.underruns - this.lastUnderruns
+    if (fresh > 0) { this.transport.noteUnderrun(fresh); this.lastUnderruns = this.last.underruns }
+    return this.last
+  }
+
+  async play(): Promise<boolean> {
+    await this.refresh()
+    const started = this.transport.play()
+    await this.flush()
+    return started
+  }
+
+  async pause(): Promise<boolean> {
+    await this.refresh()
+    const paused = this.transport.pause()
+    await this.flush()
+    this.transport.align(this.tickOf(this.last.frame))
+    return paused
+  }
+
+  async stop(): Promise<void> {
+    await this.refresh()
+    this.transport.stop()
+    await this.flush()
+  }
+
+  /** Seek to an absolute audio frame or song tick. */
+  async seek(pos: { frame: number } | { tick: number }): Promise<void> {
+    const tick = "frame" in pos ? this.tickOf(pos.frame) : pos.tick
+    await this.refresh()
+    this.transport.seek(tick)
+    await this.flush()
+    if ("frame" in pos) await this.call({ cmd: "seek", frame: pos.frame }) // exact frame, not tick-rounded
+  }
+
+  /** Loop bars [startBar, endBar) (1-based, end exclusive). */
+  async setLoop(startBar: number, endBar: number): Promise<void> {
+    this.transport.setLoop(barToTick(startBar), barToTick(endBar))
+    await this.flush()
+  }
+
+  async clearLoop(): Promise<void> {
+    this.transport.clearLoop()
+    await this.flush()
+  }
+
+  /** Load a revision's audio into a free slot and swap to it: click-free crossfade,
+   * on the next bar boundary when `quantizeToBar` (default) and playing. */
+  async hotSwapRevision(audio: Audio, opts: { revision?: string; quantizeToBar?: boolean } = {}): Promise<NativeStatus> {
+    const [L, R] = audio
+    if (L.length !== R.length || L.length === 0) throw new RangeError("hotSwapRevision needs two equal-length, non-empty channels")
+    const st = await this.refresh()
+    const slot = [...Array(SLOTS).keys()].find((i) => !(st.busyMask & (1 << i)))
+    if (slot === undefined) throw new Error("no free monitor slot (previous swaps still crossfading)")
+    const interleaved = new Float32Array(L.length * 2)
+    for (let i = 0; i < L.length; i++) { interleaved[2 * i] = L[i]!; interleaved[2 * i + 1] = R[i]! }
+    const dir = mkdtempSync(join(tmpdir(), "soundloop-monitor-"))
+    try {
+      const shmPath = join(dir, "audio.f32")
+      writeFileSync(shmPath, new Uint8Array(interleaved.buffer))
+      const barFrames = (60 * this.sr * 4) / this.opts.bpm
+      await this.call({ cmd: "load", slot, shmPath, bars: Math.max(1, Math.round(L.length / barFrames)), barFrames })
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+    this.slotRevision[slot] = opts.revision ?? null
+    await this.call({ cmd: "swap", slot, atBar: opts.quantizeToBar ?? true })
+    this.transport.setDuration(this.tickOf(L.length))
+    return this.status()
+  }
+
+  /** Audition only these tracks (empty clears). Re-renders and hot-swaps on the next bar. */
+  async solo(trackIds: string[]): Promise<NativeStatus> {
+    this.soloIds = new Set(trackIds)
+    return this.rerender()
+  }
+
+  async mute(trackIds: string[]): Promise<NativeStatus> {
+    this.muteIds = new Set(trackIds)
+    return this.rerender()
+  }
+
+  /** Master mute / output gain on the daemon (no re-render). */
+  async muteOutput(on: boolean): Promise<void> { await this.call({ cmd: "mute", on }) }
+  async setGain(db: number): Promise<void> { await this.call({ cmd: "gain", db }) }
+
+  private async rerender(): Promise<NativeStatus> {
+    if (!this.opts.render) throw new Error("solo/mute need a render callback (live.ts provides one)")
+    const audio = await this.opts.render({ solo: [...this.soloIds], mute: [...this.muteIds] })
+    return this.hotSwapRevision(audio, { revision: this.slotRevision[this.last.activeSlot] ?? undefined })
+  }
+
+  async status(): Promise<NativeStatus> {
+    const d = await this.refresh()
+    return {
+      ...this.transport.status(),
+      frame: d.frame, playing: d.playing, underruns: d.underruns, activeSlot: d.activeSlot,
+      activeRevision: this.slotRevision[d.activeSlot] ?? null,
+      pendingRevision: this.slotRevision[d.pendingSlot] ?? null,
+      swapCount: d.swapCount, device: d.device, solo: [...this.soloIds], mute: [...this.muteIds],
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.daemon.close()
   }
 }

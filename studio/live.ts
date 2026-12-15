@@ -1,18 +1,22 @@
-// studio/live.ts — opt-in live preview: one raw-PCM player stream (aplay/paplay
-// on Linux, ffplay cross-platform incl. Windows/macOS) fed by offline bounce()
-// renders of a revision-pinned bar range. Interim loop preview, not a native
-// real-time callback. Updated loops are prepared while the previous take plays.
-// No side effects on import; nothing spawns until monitor() runs.
+// studio/live.ts — opt-in live preview of a revision-pinned bar range rendered
+// by offline bounce(). Prefers the native miniaudio daemon (audio/monitor-daemon.c:
+// WASAPI / CoreAudio / PipeWire-Pulse-ALSA) with bar-quantized click-free
+// hot-swap of new revisions; otherwise falls back to one raw-PCM player stream
+// (aplay/paplay, ffplay cross-platform). bounce() itself never touches audio
+// hardware. No side effects on import; nothing spawns until monitor() runs.
+import { resolveDaemon } from "./audio/monitor.ts"
 import { bounce } from "./bounce.ts"
 import { samplerInputs } from "./library.ts"
 import { barToTick } from "./music.ts"
 import type { Project } from "./project.ts"
 import { tickToFrame } from "./score.ts"
+import { NativeTransport } from "./transport.ts"
 
 const SAMPLE_RATE = 48000 // ponytail: fixed aplay rate for the preview; negotiate with the device when it lands
 const CHUNK_FRAMES = 4096 // raw-PCM chunk size: small Int16 buffer, fine-grained pipe backpressure
 
 type Audio = [Float32Array, Float32Array]
+export interface TrackAudition { solo: string[]; mute: string[] }
 
 const toS16 = (x: number): number => {
   const c = x < -1 ? -1 : x > 1 ? 1 : x
@@ -21,8 +25,10 @@ const toS16 = (x: number): number => {
 
 /** Render one revision's [fromBar, untilBar) loop with that revision's samples.
  * Throws on a bad revision, score or range; the caller keeps the last good loop. */
-async function prepare(project: Project, rev: string, fromBar: number, untilBar: number, signal: AbortSignal): Promise<Audio> {
-  const score = project.read(rev)
+export async function prepare(project: Project, rev: string, fromBar: number, untilBar: number, signal: AbortSignal, tracks?: TrackAudition): Promise<Audio> {
+  const base = project.read(rev)
+  const score = !tracks || (!tracks.solo.length && !tracks.mute.length) ? base
+    : { ...base, tracks: base.tracks.map((t) => ({ ...t, solo: tracks.solo.includes(t.id) || undefined, mute: tracks.mute.includes(t.id) || undefined })) }
   const samples = await samplerInputs(project, rev, SAMPLE_RATE)
   const fromFrame = tickToFrame(barToTick(fromBar), score.bpm, SAMPLE_RATE)
   const untilFrame = tickToFrame(barToTick(untilBar), score.bpm, SAMPLE_RATE)
@@ -46,6 +52,41 @@ async function play(sink: Bun.FileSink, audio: Audio, signal: AbortSignal): Prom
   }
 }
 
+/** Native path: loop the range on the daemon and hot-swap each new head on the
+ * next bar boundary. False (nothing played) when no daemon/device is available. */
+async function monitorNative(project: Project, opts: { fromBar: number; untilBar: number; signal: AbortSignal }): Promise<boolean> {
+  const { fromBar, untilBar, signal } = opts
+  if (!resolveDaemon()) return false
+  let rev = project.head()
+  const audio = await prepare(project, rev, fromBar, untilBar, signal)
+  let nt: NativeTransport
+  try {
+    nt = await NativeTransport.open({ bpm: project.read(rev).bpm, fromBar, sampleRate: SAMPLE_RATE,
+      render: (tracks) => prepare(project, rev, fromBar, untilBar, signal, tracks) })
+  } catch { return false }
+  try {
+    await nt.hotSwapRevision(audio, { revision: rev })
+    await nt.setLoop(fromBar, untilBar)
+    await nt.play()
+    let failed: string | null = null
+    while (!signal.aborted) {
+      await new Promise((r) => setTimeout(r, 250))
+      const head = project.head()
+      if (head === rev || head === failed) continue
+      try {
+        await nt.hotSwapRevision(await prepare(project, head, fromBar, untilBar, signal), { revision: head, quantizeToBar: true })
+        rev = head
+        failed = null
+      } catch (error) {
+        if (signal.aborted) break
+        failed = head
+        console.error("Preview update failed:", error)
+      }
+    }
+  } finally { await nt.close() }
+  return true
+}
+
 /** Loop [fromBar, untilBar) on the live device until aborted. Every iteration
  * is pinned to one committed revision; at each boundary the head is read once
  * and, when it moved, the new revision is rendered before the switch. A failed
@@ -54,6 +95,7 @@ export async function monitor(project: Project, opts: { fromBar: number; untilBa
   const { fromBar, untilBar, signal } = opts
   if (!Number.isInteger(fromBar) || !Number.isInteger(untilBar) || fromBar < 1 || untilBar <= fromBar)
     throw new RangeError(`bar range must be integers with 1 <= fromBar < untilBar, got ${fromBar}..${untilBar}`)
+  if (await monitorNative(project, opts)) return
   const player = [
     ["aplay", "-r", String(SAMPLE_RATE), "-f", "S16_LE", "-c", "2", "-t", "raw", "-"],
     ["paplay", "--raw", "--format=s16le", `--rate=${SAMPLE_RATE}`, "--channels=2"],

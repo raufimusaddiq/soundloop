@@ -8,7 +8,9 @@ import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { modeling } from "./dsp/modeling.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
 import { contribution, integrity, preview, probe, type Probe } from "./lab.ts"
-import { MUSIC_HELP } from "./music.ts"
+import { barToTick, MUSIC_HELP } from "./music.ts"
+import { prepare } from "./live.ts"
+import { NativeTransport } from "./transport.ts"
 import { generateAsset } from "./dsp/generate.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
@@ -519,6 +521,11 @@ export const tools: Record<string, McpTool> = {
   schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
   list: tool("List persisted session IDs"),
+  "transport.status": tool("Native monitor transport: frame, playing, underruns, loop, active revision, swap count. {open:false} until transport.swap starts it.", session),
+  "transport.play": tool("Play or pause the native monitor (start it with transport.swap first).", { ...session, playing: "boolean" }),
+  "transport.seek": tool("Seek the native monitor to one of: bar, tick or audio frame (frame 0 = swap fromBar).", { ...session, "bar?": "integer", "tick?": "integer", "frame?": "integer" }),
+  "transport.loop": tool("Loop bars [startBar,endBar) on the native monitor, or clear:true.", { ...session, "startBar?": "integer", "endBar?": "integer", "clear?": "boolean" }),
+  "transport.swap": tool("Render [fromBar,untilBar) of a revision and hot-swap it into the native monitor: click-free crossfade, on the next bar boundary unless atBar:false. Starts the transport (device default|null|offline) on first use; offline bounce stays hardware-free.", { ...bars, "atBar?": "boolean", "device?": "string" }),
   close: tool("Release a warm session. The project stays on disk and remains in list.", session),
   read: tool("Inspect the head, a revision or a named snapshot without restoring it", { ...revision, "snapshot?": "string" }),
   edit: tool("Apply entity replacements/removals and tempo in one commit. Track gainDb automation sets absolute gain, not an offset. Boolean parameters require true/false.", {
@@ -894,6 +901,7 @@ export class Soundloop {
   readonly packages: Packages
   readonly jobs = new Jobs({ maxConcurrent: 1, maxBytes: 64 * 1024 ** 2 })
   private readonly stems = new StemCache()
+  private readonly transports = new Map<string, { t: NativeTransport; bpm: number; fromBar: number; rev: string }>()
   // ponytail: bounded LRU (64); values are also persisted under exports/.
   private readonly analyses = new Map<string, unknown>()
   private analysesSet(key: string, value: unknown): void {
@@ -1530,6 +1538,18 @@ export class Soundloop {
     return validateMixReport(score, this.pluginRuntime())
   }
 
+  private openTransport(id: string): NativeTransport {
+    const entry = this.transports.get(id)
+    if (!entry) throw Error("No native transport for this session: call transport.swap first")
+    return entry.t
+  }
+
+  private async closeTransport(id: string): Promise<void> {
+    const entry = this.transports.get(id)
+    this.transports.delete(id)
+    await entry?.t.close()
+  }
+
   private async callInner(name: string, a: Args): Promise<unknown> {
     check(name, a)
     const id = a.session as string
@@ -1560,7 +1580,51 @@ export class Soundloop {
         }
       }
       case "list": return this.sessions.list()
-      case "close": this.sessions.close(id); this.purgeAnalysesForSession(id); return { closed: id }
+      case "close": this.sessions.close(id); this.purgeAnalysesForSession(id); await this.closeTransport(id); return { closed: id }
+      case "transport.status": {
+        const entry = this.transports.get(id)
+        return entry ? { open: true, ...await entry.t.status() } : { open: false }
+      }
+      case "transport.play": {
+        const t = this.openTransport(id)
+        if (a.playing) await t.play(); else await t.pause()
+        return t.status()
+      }
+      case "transport.seek": {
+        const t = this.openTransport(id)
+        const given = ["bar", "tick", "frame"].filter(k => a[k] !== undefined)
+        if (given.length !== 1) throw Error("transport.seek needs exactly one of bar, tick, frame")
+        await t.seek(a.frame !== undefined ? { frame: a.frame as number } : { tick: a.bar !== undefined ? barToTick(a.bar as number) : a.tick as number })
+        return t.status()
+      }
+      case "transport.loop": {
+        const t = this.openTransport(id)
+        if (a.clear) await t.clearLoop()
+        else if (typeof a.startBar === "number" && typeof a.endBar === "number") await t.setLoop(a.startBar, a.endBar)
+        else throw Error("transport.loop needs startBar and endBar, or clear:true")
+        return t.status()
+      }
+      case "transport.swap": {
+        const p = this.sessions.attach(id)
+        const rev = (a.revision as string | undefined) ?? p.head()
+        const { fromBar, untilBar } = a as { fromBar: number; untilBar: number }
+        if (untilBar <= fromBar) throw Error("untilBar must be after fromBar")
+        const audio = await prepare(p, rev, fromBar, untilBar, new AbortController().signal)
+        const bpm = p.read(rev).bpm
+        let entry = this.transports.get(id)
+        if (entry && (entry.fromBar !== fromBar || entry.bpm !== bpm)) { await this.closeTransport(id); entry = undefined } // new window/tempo: fresh daemon
+        if (!entry) {
+          const device = (a.device ?? process.env.SOUNDLOOP_MONITOR_DEVICE ?? "default") as "default" | "null" | "offline"
+          if (!["default", "null", "offline"].includes(device)) throw Error("device must be default, null or offline")
+          const created: { t: NativeTransport; bpm: number; fromBar: number; rev: string } = {
+            bpm, fromBar, rev, t: await NativeTransport.open({ bpm, fromBar, device,
+              render: tracks => prepare(p, created.rev, fromBar, untilBar, new AbortController().signal, tracks) }),
+          }
+          this.transports.set(id, entry = created)
+        }
+        entry.rev = rev
+        return entry.t.hotSwapRevision(audio, { revision: rev, quantizeToBar: a.atBar !== false })
+      }
       case "schema": return {
         description: "JSON Schema for the full score and script's return value. Unknown fields are rejected.",
         score: SCORE_SCHEMA, script: SCRIPT_SCHEMA,
