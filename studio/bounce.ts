@@ -34,8 +34,12 @@ export interface BounceOptions {
 }
 
 function checkPlugins(score: Score, plugins?: PluginRuntimeOptions): void {
+  // Only devices wired into the live graph chains need resolving; frozen
+  // originals stay in score.devices for thaw and are reported by ensure.
+  const liveIds = new Set<string>()
+  for (const c of score.chains ?? []) for (const id of c.order) liveIds.add(id)
   for (const d of score.devices ?? []) {
-    if (d.type !== "plugin") continue
+    if (d.type !== "plugin" || !liveIds.has(d.id)) continue
     requirePluginEntry(d.id, d.plugin ?? "", plugins?.inventory)
   }
 }

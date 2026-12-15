@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { basename, join, resolve } from "node:path"
 import { bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
@@ -11,14 +11,14 @@ import { Jobs, invalidate } from "./jobs.ts"
 import { importAsset, library, samplerInputs } from "./library.ts"
 import type { McpTool } from "./mcp.ts"
 import { encodeMidi } from "./midi.ts"
-import { compileGraph, describe, resolveParams } from "./mixer.ts"
+import { compileGraph, describe, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
 import { buildPlugins, hasGcc } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { describePlugin } from "./plugins/describe.ts"
 import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
 import { inventoryForHome, loadInventorySafe, readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
-import { listPlugins, scanPlugins, type Inventory, type PluginInventoryEntry } from "./plugins/scan.ts"
+import { listPlugins, scanPlugins as scanHostPlugins, type Inventory, type PluginInventoryEntry } from "./plugins/scan.ts"
 import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { canonical, type EditInput, type Project } from "./project.ts"
@@ -28,7 +28,7 @@ import { decodeWav, encodeWav } from "./wav.ts"
 import { contactSheet } from "./visual.ts"
 import { critiqueScore } from "./critique.ts"
 import { paletteReport, timbreFingerprint, type TimbreFingerprint } from "./timbre.ts"
-import type { Device, Score } from "./types.ts"
+import type { Device, FrozenTrack, Score } from "./types.ts"
 
 type Args = Record<string, unknown>
 type Schema = Record<string, string>
@@ -97,14 +97,21 @@ const trackSchema = {
 }
 const deviceSchema = {
   type: "object", additionalProperties: false, required: ["id", "type"],
+  description: "type \"dsl\" requires source; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); stock devices require params.",
+  allOf: [
+    { if: { properties: { type: { const: "dsl" } }, required: ["type"] }, then: { required: ["source"] } },
+    { if: { properties: { type: { const: "plugin" } }, required: ["type"] }, then: { required: ["plugin"] } },
+    { if: { properties: { type: { not: { enum: ["dsl", "plugin"] } } }, required: ["type"] }, then: { required: ["params"] } },
+  ],
   properties: {
     id: idString,
     type: { type: "string", description: "stock device type, \"dsl\" PsychoScript DSP patch, or \"plugin\" CLAP device; call device {} for the catalog" },
     asset: { type: "string", description: "asset id/hash for stock.sampler" },
     source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source)" },
-    plugin: { type: "string", description: "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)" },
+    plugin: { type: "string", pattern: "^(clap|vst3|lv2):\\S+$", description: "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)" },
     version: { type: "string", description: "optional plugin version recorded with the device" },
     state: { type: "string", pattern: "^[a-f0-9]{64}$", description: "optional sha256 digest of a plugin state object in the project object store" },
+    binaryDigest: { type: "string", pattern: "^[a-f0-9]{64}$", description: "optional sha256 hex digest pinning the plugin binary (record from plugins.list/plugins.describe)" },
     params: {
       type: "object", description: "device-specific params; dsl params come from dsl {source}, plugin params are param ID strings from plugins.describe",
       additionalProperties: { anyOf: [{ type: "number" }, { type: "string" }, { type: "boolean" }] },
@@ -147,6 +154,10 @@ const busSchema = {
 }
 const automationTargetSchema = {
   type: "object", additionalProperties: false, required: ["kind", "id", "parameter"],
+  allOf: [{
+    if: { properties: { kind: { const: "send" } }, required: ["kind"] },
+    then: { properties: { parameter: { const: "gainDb" } } },
+  }],
   properties: {
     kind: { type: "string", enum: ["track", "bus", "return", "send"] },
     id: idString,
@@ -155,7 +166,10 @@ const automationTargetSchema = {
 }
 const automationSchema = {
   type: "object", additionalProperties: false, required: ["id", "unit", "curve", "points"],
-  anyOf: [{ required: ["device", "parameter"] }, { required: ["target"] }],
+  oneOf: [
+    { required: ["device", "parameter"], not: { required: ["target"] } },
+    { required: ["target"], not: { anyOf: [{ required: ["device"] }, { required: ["parameter"] }] } },
+  ],
   properties: {
     id: idString,
     device: { type: "string", description: "device id (device-parameter lane; mutually exclusive with target)" },
@@ -392,7 +406,7 @@ const masterTool: McpTool = {
 }
 
 export const tools: Record<string, McpTool> = {
-  schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected"),
+  schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty", { "source?": "string" }),
   list: tool("List persisted session IDs"),
   close: tool("Release a warm session without deleting its revisions", session),
@@ -413,7 +427,7 @@ export const tools: Record<string, McpTool> = {
   samples: tool("Search imported samples by metadata", { ...revision, "query?": "object" }),
   packages: tool("Search host registry", { "query?": "string" }),
   install: tool("Install a pinned artifact from the host registry", { id: "string", version: "string" }),
-  ensure: tool("Install locked project packages", revision),
+  ensure: tool("Install locked project packages and report missing live plugin dependencies separately from frozen-track dependencies", revision),
   bounce: tool("Render a revision and tap to WAV. Default float32; optionally pcm24. maxSeconds caps render duration; default tail is 600s max", { ...range, "format?": "string", "maxSeconds?": "number" }),
   inspect: tool("Analyze WAV artifact or asset by SHA-256", input),
   sheet: tool("Save a waveform, spectrum, stereo and energy SVG for a WAV ID", input),
@@ -425,13 +439,13 @@ export const tools: Record<string, McpTool> = {
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
-  "plugins.scan": tool("Scan CLAP plugin directories into the host inventory (paths stay host-side)", { "dirs?": "strings" }),
+  "plugins.scan": tool("Scan host-configured CLAP plugin directories (SOUNDLOOP_PLUGIN_PATH) into the host inventory; paths stay host-side"),
   "plugins.list": tool("List scanned plugins by query, format or kind, paged", { "query?": "string", "kind?": "string", "format?": "string", "offset?": "integer", "limit?": "integer" }),
   "plugins.describe": tool("Describe a plugin's parameters by plugin ID; query filters param id/name/module", { id: "string", "query?": "string", "offset?": "integer", "limit?": "integer" }),
   "plugins.state": tool("Instantiate a plugin device from the score and capture its state into the project object store (returns sha256 digest)", { ...session, device: "string" }),
   freeze: tool("Render a track tap through its chain to an asset, replace the track with a stock.sampler playing it, and keep the original chain in track.frozen", { ...change, track: "string" }),
   thaw: tool("Restore a frozen track's original clips, chain and device wiring", { ...change, track: "string" }),
-  "preset.save": tool("Save a device's type/params (plus dsl source or plugin state) as a named user preset", { ...session, device: "string", name: "string" }),
+  "preset.save": tool("Save a device's type/params (plus dsl source or plugin state/binaryDigest) as a named user preset; plugin binaryDigest pins the exact binary", { ...session, device: "string", name: "string" }),
   "preset.list": tool("List user presets, optionally filtered by query", { "query?": "string" }),
   "preset.apply": tool("Apply a named user preset to an existing device ID", { ...change, device: "string", name: "string" }),
   mix: mixTool,
@@ -454,6 +468,33 @@ function check(name: string, args: Args) {
       : t === "array" ? Array.isArray(v) : v !== null && !Array.isArray(v) && typeof v === t))
       throw Error(`Invalid argument ${k}`)
   }
+}
+
+// Agent-facing plugin output must never leak host paths: collapse absolute
+// paths to their basename and strip path-bearing error fields.
+// Match absolute paths only at a token boundary (so https:// and lv2 URIs survive).
+const PATH_TOKEN = /(^|[\s"'`(=:])(\/(?!\/)[A-Za-z0-9._@+~-]+(?:\/[A-Za-z0-9._@+~-]+)*)/g
+export function sanitizePluginText(text: string): string {
+  return text.replace(PATH_TOKEN, (_match, lead: string, path: string) => lead + basename(path))
+}
+function sanitizePluginError(error: unknown): Error {
+  const src = error instanceof Error ? error : new Error(String(error))
+  const message = sanitizePluginText(src.message)
+  const meta = src as unknown as Record<string, unknown>
+  const out = Object.assign(new Error(message), {
+    name: src.name,
+    ...(typeof meta.code === "string" ? { code: meta.code } : {}),
+    ...(typeof meta.device === "string" ? { device: meta.device } : {}),
+    ...(typeof meta.plugin === "string" ? { plugin: meta.plugin } : {}),
+  })
+  if (src.stack) out.stack = src.stack.replace(src.message, message)
+  return out
+}
+function sanitizePluginRecord<T extends Record<string, unknown>>(row: T): T {
+  const out: Record<string, unknown> = { ...row }
+  if (typeof out.reason === "string") out.reason = sanitizePluginText(out.reason)
+  if (typeof out.path === "string") out.path = basename(out.path)
+  return out as T
 }
 
 const digest = (bytes: Uint8Array | string) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
@@ -516,6 +557,7 @@ export class Soundloop {
   private readonly pluginInventoryPath: string
   private readonly pluginBuildDir: string
   private readonly pluginHostPath: string
+  private readonly pluginRoots: string[]
   private readonly presetsDir: string
 
   constructor(root: string, registry: Registry = {}) {
@@ -524,6 +566,8 @@ export class Soundloop {
     this.pluginInventoryPath = pcfg.inventoryPath
     this.pluginBuildDir = pcfg.buildDir
     this.pluginHostPath = pcfg.hostPath
+    const envRoots = (process.env.SOUNDLOOP_PLUGIN_PATH ?? "").split(":").map((x) => x.trim()).filter(Boolean)
+    this.pluginRoots = envRoots.map((dir) => this.canonicalPluginRoot(dir))
     this.presetsDir = join(root, "presets")
     this.sessions = new Sessions(join(root, "sessions"))
     this.packages = new Packages({ cacheDir: join(root, "packages"), registry })
@@ -543,6 +587,45 @@ export class Soundloop {
     return loadInventorySafe(this.pluginInventoryPath)
   }
 
+  private canonicalPluginRoot(dir: string): string {
+    if (typeof dir !== "string" || !dir.trim()) throw new Error("plugin root must be a non-empty directory")
+    const abs = resolve(dir)
+    let real: string
+    try { real = realpathSync(abs) } catch { throw new Error(`plugin root not found: ${basename(abs)}`) }
+    if (!statSync(real).isDirectory()) throw new Error(`plugin root is not a directory: ${basename(real)}`)
+    return real
+  }
+
+  /** Local-only plugin scan. Trusted roots come from SOUNDLOOP_PLUGIN_PATH or the CLI. */
+  async scanPluginsLocal(dirs?: string[]): Promise<unknown> {
+    try {
+      if (!existsSync(this.pluginHostPath)) {
+        if (!hasGcc()) throw new Error(`plugin host ${basename(this.pluginHostPath)} not built and gcc is not available`)
+        buildPlugins({ cacheDir: this.pluginBuildDir })
+      }
+      const roots = dirs !== undefined ? dirs.map((d) => this.canonicalPluginRoot(d))
+        : this.pluginRoots.length > 0 ? this.pluginRoots : undefined
+      const inv = await scanHostPlugins({
+        hostPath: this.pluginHostPath,
+        ...(roots !== undefined ? { clapDirs: roots, vst3Dirs: [], lv2Dirs: [] } : {}),
+        inventoryPath: this.pluginInventoryPath,
+        timeoutMs: 4000,
+      })
+      const strip = (entry: PluginInventoryEntry) => {
+        const { path: _path, ...rest } = entry
+        return sanitizePluginRecord(rest)
+      }
+      return {
+        updatedAt: inv.updatedAt,
+        total: inv.plugins.length,
+        plugins: inv.plugins.map(strip),
+        blocklist: inv.blocklist.map(({ path: _path, ...rest }) => sanitizePluginRecord(rest)),
+      }
+    } catch (error) {
+      throw sanitizePluginError(error)
+    }
+  }
+
   private async freezeTrack(p: Project, a: Args): Promise<unknown> {
     const trackId = a.track as string
     const base = a.base as string
@@ -551,12 +634,47 @@ export class Soundloop {
     const track = score.tracks.find((t) => t.id === trackId)
     if (!track) throw Error(`no track ${trackId}`)
     if (track.frozen) throw Error(`track ${trackId} is already frozen; thaw it first`)
+    const existingChain = score.chains?.find((c) => c.owner === trackId)
+    const hasEffects = (existingChain?.order ?? []).some((id) => {
+      const d = score.devices?.find((x) => x.id === id)
+      return d !== undefined && deviceKind(d, this.pluginRuntime(p)) !== "instrument"
+    })
+    const incomingTracks = score.tracks.filter((t) => t.id !== trackId && t.output === trackId)
+    const incomingBuses = (score.buses ?? []).filter((b) => b.output === trackId)
+    const incomingReturns = (score.returns ?? []).filter((r) => r.output === trackId)
+    const incomingOutputs = [
+      ...incomingTracks.map((t) => `track ${t.id}`),
+      ...incomingBuses.map((b) => `bus ${b.id}`),
+      ...incomingReturns.map((r) => `return ${r.id}`),
+    ]
+    if (incomingOutputs.length > 0 && hasEffects)
+      throw Error(`freeze: track ${trackId} has incoming routing from ${incomingOutputs.join(", ")} through insert effects; route it through a send`)
+    const incomingSendIds = new Set((score.sends ?? []).filter((s) => s.to === trackId).map((s) => s.id))
+    const incomingSends = (score.sends ?? []).filter((s) => s.to === trackId).map((s) => structuredClone(s))
+    const redirectedTrack = new Set(incomingTracks.map((t) => t.id))
+    const redirectedBus = new Set(incomingBuses.map((b) => b.id))
+    const redirectedReturn = new Set(incomingReturns.map((r) => r.id))
     const sr = 48000
     const options: BounceOptions = {
       tap: trackId, plugins: this.pluginRuntime(p), samples: samplerInputs(p, base, sr),
     }
-    bouncePlan(score, options)
-    const channels = await bounce(score, { ...options, cache: this.stems })
+    // Freeze at the pre-fader post-insert tap: neutralize this track's static
+    // fader/pan and target automation during the capture, so they stay in the
+    // score and apply exactly once to the frozen sampler afterwards. Incoming
+    // direct outputs with no insert effects stay routed and are excluded from
+    // the capture, so they are added once after thaw/freeze; incoming sends are
+    // baked and removed while frozen.
+    const renderScore: Score = {
+      ...score,
+      tracks: score.tracks.map((t) => t.id === trackId ? { ...t, gainDb: 0, pan: 0 }
+        : redirectedTrack.has(t.id) ? { ...t, output: "premaster" } : t),
+      buses: score.buses?.map((b) => redirectedBus.has(b.id) ? { ...b, output: "premaster" } : b),
+      returns: score.returns?.map((r) => redirectedReturn.has(r.id) ? { ...r, output: "premaster" } : r),
+      automation: (score.automation ?? []).filter((l) =>
+        !(l.target?.kind === "track" && l.target.id === trackId)),
+    }
+    bouncePlan(renderScore, options)
+    const channels = await bounce(renderScore, { ...options, cache: this.stems })
     const wav = encodeWav(channels, sr, "float32")
     const assetHash = digest(wav)
     const assetsDir = join(p.dir, "assets")
@@ -566,8 +684,12 @@ export class Soundloop {
       if (!readFileSync(assetFile).equals(Buffer.from(wav))) throw Error(`asset ${assetHash} exists with different bytes`)
     } else {
       const tmp = `${assetFile}.${crypto.randomUUID()}.tmp`
-      writeFileSync(tmp, wav, { flag: "wx" })
-      renameSync(tmp, assetFile)
+      try {
+        writeFileSync(tmp, wav, { flag: "wx" })
+        renameSync(tmp, assetFile)
+      } finally {
+        try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
+      }
     }
     const frames = channels[0].length
     const ticks = Math.max(1, Math.ceil((frames * PPQ * score.bpm) / (60 * sr)))
@@ -576,7 +698,6 @@ export class Soundloop {
     while (score.patterns.some((x) => x.id === patternId)) patternId += "-x"
     let samplerId = `frozen-${trackId}`
     while ((score.devices ?? []).some((d) => d.id === samplerId)) samplerId += "-x"
-    const existingChain = score.chains?.find((c) => c.owner === trackId)
     let createdChain: string | undefined
     if (!existingChain) {
       createdChain = `frozen-chain-${trackId}`
@@ -585,7 +706,14 @@ export class Soundloop {
     const chain = existingChain
       ? { id: existingChain.id, owner: trackId, order: [samplerId] }
       : { id: createdChain!, owner: trackId, order: [samplerId] }
-    const frozen = {
+    const chainDeviceIds = new Set(existingChain?.order ?? [])
+    // Insert device automation is baked into the asset; send automation of
+    // baked incoming sends is baked too. Remove those lanes while frozen and
+    // restore them on thaw.
+    const bakedAutomation = (score.automation ?? []).filter((l) =>
+      (l.device !== undefined && chainDeviceIds.has(l.device)) ||
+      (l.target?.kind === "send" && incomingSendIds.has(l.target.id))).map((l) => structuredClone(l))
+    const frozen: FrozenTrack = {
       chain: existingChain ? { id: existingChain.id, owner: existingChain.owner, order: [...existingChain.order] } : null,
       ...(createdChain ? { createdChain } : {}),
       sampler: samplerId,
@@ -594,12 +722,19 @@ export class Soundloop {
       clips: structuredClone(track.clips),
       ...(track.gainDb !== undefined ? { gainDb: track.gainDb } : {}),
       ...(track.pan !== undefined ? { pan: track.pan } : {}),
+      ...(bakedAutomation.length ? { bakedAutomation } : {}),
+      ...(incomingSends.length ? { incomingSends } : {}),
+      assetsExisted: score.assets !== undefined,
     }
     const newTrack = {
       ...track,
       clips: [{ pattern: patternId, at: 0, repeats: 1, transpose: 0 }],
-      gainDb: 0, pan: 0, frozen,
+      frozen,
     }
+    const remove: NonNullable<EditInput["remove"]> = [
+      ...bakedAutomation.map((l) => ({ kind: "automation" as const, id: l.id })),
+      ...incomingSends.map((s) => ({ kind: "send" as const, id: s.id })),
+    ]
     const revision = p.edit({
       base, requestId,
       replace: [
@@ -609,6 +744,7 @@ export class Soundloop {
         { kind: "chain", ...chain },
         { kind: "track", ...newTrack },
       ],
+      ...(remove.length ? { remove } : {}),
     })
     return { revision, track: trackId, asset: assetHash, sampler: samplerId, pattern: patternId }
   }
@@ -633,14 +769,50 @@ export class Soundloop {
     if (frozen.pan !== undefined) restored.pan = frozen.pan
     const replace: Record<string, unknown>[] = [{ kind: "track", ...restored }]
     if (frozen.chain) replace.push({ kind: "chain", ...frozen.chain })
+    for (const lane of frozen.bakedAutomation ?? []) replace.push({ kind: "automation", ...structuredClone(lane) })
+    for (const send of frozen.incomingSends ?? []) replace.push({ kind: "send", ...structuredClone(send) })
+    const assetStillReferenced = (score.devices ?? []).some((d) => d.id !== frozen.sampler && d.asset === frozen.asset) ||
+      score.tracks.some((t) => t.id !== trackId && t.frozen?.asset === frozen.asset)
     const remove = [
       { kind: "device", id: frozen.sampler },
       { kind: "pattern", id: frozen.pattern },
-      { kind: "asset", id: frozen.asset },
+      ...(!assetStillReferenced ? [{ kind: "asset", id: frozen.asset }] : []),
       ...(!frozen.chain && frozen.createdChain ? [{ kind: "chain", id: frozen.createdChain }] : []),
     ]
     const revision = p.edit({ base, requestId, replace: replace as never[], remove: remove as never[] })
     return { revision, track: trackId, restored: true }
+  }
+
+  private async ensure(score: Score) {
+    const pkg = await this.packages.ensure(score.packages ?? [])
+    const inventory = loadInventorySafe(this.pluginInventoryPath)
+    const devices = new Map((score.devices ?? []).map((d) => [d.id, d]))
+    const liveIds = new Set<string>()
+    for (const c of score.chains ?? []) for (const id of c.order) liveIds.add(id)
+    const available = (plugin: string | undefined): boolean =>
+      plugin !== undefined && inventory.plugins.some((p) => p.id === plugin && p.status === "ok")
+    const missingPlugins: { id: string; plugin: string; device: string; kind: "plugin" }[] = []
+    for (const id of liveIds) {
+      const d = devices.get(id)
+      if (d?.type !== "plugin" || available(d.plugin)) continue
+      missingPlugins.push({ id: d.plugin ?? "", plugin: d.plugin ?? "", device: d.id, kind: "plugin" })
+    }
+    const frozenDependencies: { device: string; plugin: string; track: string; available: boolean }[] = []
+    for (const t of score.tracks) {
+      for (const id of t.frozen?.chain?.order ?? []) {
+        const d = devices.get(id)
+        if (d?.type !== "plugin") continue
+        frozenDependencies.push({
+          device: d.id, plugin: d.plugin ?? "", track: t.id, available: available(d.plugin),
+        })
+      }
+    }
+    return {
+      ...pkg,
+      ok: pkg.ok && missingPlugins.length === 0,
+      missing: [...pkg.missing, ...missingPlugins],
+      frozenDependencies,
+    }
   }
 
   private async analysis<T>(p: Project, key: string, file: string, compute: () => T | Promise<T>): Promise<T> {
@@ -749,18 +921,29 @@ export class Soundloop {
       const metrics = perception.tapMetrics(rendered.taps.get("master")!, rendered.plan.sampleRate)
       if (metrics.lufs.value === undefined)
         throw Error(`master: cannot measure LUFS (${metrics.lufs.reason ?? "unknown"})`)
-      return { gain: gainDb, lufs: metrics.lufs.value, rendered, metrics }
+      return {
+        gain: gainDb, lufs: metrics.lufs.value,
+        truePeak: metrics.truePeakDbtp.value, rendered, metrics,
+      }
     }
     const history: { gain: number; lufs: number }[] = []
     let best: Awaited<ReturnType<typeof measure>> | undefined
-    let gain = initialGain
+    let gain = Math.round(initialGain * 1000) / 1000
     const toleranceLu = 0.3
+    const lufsCompliant = (m: Awaited<ReturnType<typeof measure>>): boolean =>
+      Math.abs(m.lufs - targetLufs) <= toleranceLu
+    const peakCompliant = (m: Awaited<ReturnType<typeof measure>>): boolean =>
+      typeof m.truePeak === "number" && m.truePeak <= ceilingDbtp + 1e-9
+    const compliant = (m: Awaited<ReturnType<typeof measure>>): boolean =>
+      lufsCompliant(m) && peakCompliant(m)
     for (let i = 0; i < maxIterations; i++) {
       const measured = await measure(gain)
       history.push({ gain, lufs: measured.lufs })
-      if (best === undefined || Math.abs(measured.lufs - targetLufs) < Math.abs(best.lufs - targetLufs))
+      if (best === undefined || (compliant(measured) && !compliant(best)) ||
+        (compliant(measured) === compliant(best) &&
+          Math.abs(measured.lufs - targetLufs) < Math.abs(best.lufs - targetLufs)))
         best = measured
-      if (Math.abs(measured.lufs - targetLufs) <= toleranceLu) { best = measured; break }
+      if (compliant(measured)) { best = measured; break }
       if (i === maxIterations - 1) break
       let next: number
       if (history.length === 1) next = gain + (targetLufs - measured.lufs)
@@ -771,12 +954,50 @@ export class Soundloop {
           ? gain + (targetLufs - measured.lufs) / slope
           : gain + (targetLufs - measured.lufs)
       }
-      next = Math.max(-24, Math.min(24, next))
+      next = Math.round(Math.max(-24, Math.min(24, next)) * 1000) / 1000
       if (!Number.isFinite(next) || Math.abs(next - gain) < 1e-4) break
       gain = next
     }
-    const final = best!
+    let final = best!
     const finalGain = Math.round(final.gain * 1000) / 1000
+    if (finalGain !== final.gain) final = await measure(finalGain)
+    const sr = final.rendered.plan.sampleRate
+    const finalMetrics = perception.tapMetrics(final.rendered.taps.get("master")!, sr)
+    const lufs = finalMetrics.lufs.value ?? null
+    const truePeakDbtp = finalMetrics.truePeakDbtp.value ?? null
+    const failures: string[] = []
+    if (lufs === null || Math.abs(lufs - targetLufs) > toleranceLu)
+      failures.push(`LUFS ${lufs ?? "unmeasurable"} outside ${targetLufs} ±${toleranceLu}`)
+    if (truePeakDbtp === null || truePeakDbtp > ceilingDbtp + 1e-9)
+      failures.push(`true peak ${truePeakDbtp ?? "unmeasurable"} dBTP exceeds ceiling ${ceilingDbtp} dBTP`)
+    const t = final.rendered.telemetry[limiterId]
+    // Telemetry gainReductionDb is positive dB of reduction for every device.
+    const gainReduction = {
+      maxDb: t?.max.gainReductionDb ?? null,
+      meanDb: t?.mean.gainReductionDb ?? null,
+      activeShare: t?.activeShare ?? null,
+      telemetry: t ?? null,
+    }
+    const limiterInfo = { id: limiterId, inputGainDb: finalGain, ceilingDbtp, sourceGainDb: initialGain }
+    if (failures.length > 0) {
+      const message = `master: final render failed compliance: ${failures.join("; ")}`
+      return {
+        ok: false, committed: false, code: "MASTER_NOT_COMPLIANT",
+        error: message, message,
+        revision: null,
+        iterations: history.length,
+        converged: false,
+        targetLufs, ceilingDbtp, toleranceLu,
+        lufs, truePeakDbtp,
+        finalLufs: lufs,
+        finalTruePeakDbtp: truePeakDbtp,
+        final: { lufs, truePeakDbtp, peakDbfs: finalMetrics.samplePeakDbfs, clip: finalMetrics.clip },
+        failures,
+        limiter: limiterInfo,
+        gainReduction,
+        history,
+      }
+    }
     const finalLimiter = limiterAt(finalGain)
     const revision = p.edit({
       base, requestId,
@@ -785,8 +1006,6 @@ export class Soundloop {
         { kind: "chain", ...chain },
       ] as EditInput["replace"],
     })
-    const sr = final.rendered.plan.sampleRate
-    const finalMetrics = perception.tapMetrics(final.rendered.taps.get("master")!, sr)
     const preCentroid = perception.spectralCentroidHz(final.rendered.taps.get("premaster")!, sr)
     const postCentroid = perception.spectralCentroidHz(final.rendered.taps.get("master")!, sr)
     const ratio = preCentroid !== null && postCentroid !== null && preCentroid > 0 ? postCentroid / preCentroid : null
@@ -794,26 +1013,20 @@ export class Soundloop {
     const tonalWarning = ratio !== null && (ratio > 1.1 || ratio < 0.9)
       ? `tonal change: master centroid ${postCentroid}Hz vs premaster ${preCentroid}Hz (${ratio.toFixed(2)}x)`
       : null
-    const t = final.rendered.telemetry[limiterId]
-    const lufs = finalMetrics.lufs.value ?? null
-    const truePeakDbtp = finalMetrics.truePeakDbtp.value ?? null
     return {
+      ok: true, committed: true,
       revision,
       iterations: history.length,
-      converged: lufs !== null && Math.abs(lufs - targetLufs) <= toleranceLu,
+      converged: true,
       targetLufs,
+      ceilingDbtp,
       lufs,
       truePeakDbtp,
       finalLufs: lufs,
       finalTruePeakDbtp: truePeakDbtp,
       final: { lufs, truePeakDbtp, peakDbfs: finalMetrics.samplePeakDbfs, clip: finalMetrics.clip },
-      limiter: { id: limiterId, inputGainDb: finalGain, ceilingDbtp, sourceGainDb: initialGain },
-      gainReduction: {
-        maxDb: t?.max.gainReductionDb ?? null,
-        meanDb: t?.mean.gainReductionDb ?? null,
-        activeShare: t?.activeShare ?? null,
-        telemetry: t ?? null,
-      },
+      limiter: limiterInfo,
+      gainReduction,
       centroid: {
         premasterHz: preCentroid, masterHz: postCentroid, shiftHz, ratio,
         warning: tonalWarning,
@@ -828,6 +1041,16 @@ export class Soundloop {
   }
 
   async call(name: string, a: Args): Promise<unknown> {
+    try {
+      return await this.callInner(name, a)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (name.startsWith("plugins.") || /plugin/i.test(message)) throw sanitizePluginError(error)
+      throw error
+    }
+  }
+
+  private async callInner(name: string, a: Args): Promise<unknown> {
     check(name, a)
     const id = a.session as string
     switch (name) {
@@ -873,26 +1096,8 @@ export class Soundloop {
       case "patches": return listPatches(a.query as string | undefined)
       case "patch": return getPatch(a.name as string)
       case "plugins.scan": {
-        if (!existsSync(this.pluginHostPath)) {
-          if (!hasGcc()) throw new Error(`plugin host ${this.pluginHostPath} not built and gcc is not available`)
-          buildPlugins({ cacheDir: this.pluginBuildDir })
-        }
-        const dirs = a.dirs as string[] | undefined
-        if (dirs !== undefined && (!Array.isArray(dirs) || dirs.some((x) => typeof x !== "string")))
-          throw Error("dirs must be an array of directory paths")
-        const inv = await scanPlugins({
-          hostPath: this.pluginHostPath,
-          ...(dirs !== undefined ? { clapDirs: dirs, vst3Dirs: [], lv2Dirs: [] } : {}),
-          inventoryPath: this.pluginInventoryPath,
-          timeoutMs: 4000,
-        })
-        const strip = ({ path: _path, ...rest }: PluginInventoryEntry) => rest
-        return {
-          updatedAt: inv.updatedAt,
-          total: inv.plugins.length,
-          plugins: inv.plugins.map(strip),
-          blocklist: inv.blocklist.map(({ path: _path, ...rest }) => rest),
-        }
+        if (Object.hasOwn(a, "dirs")) throw Error("Invalid argument dirs")
+        return this.scanPluginsLocal()
       }
       case "plugins.list": {
         const inv = this.pluginInventory()
@@ -901,7 +1106,7 @@ export class Soundloop {
           format: a.format as string | undefined,
           offset: a.offset as number | undefined, limit: a.limit as number | undefined,
         })
-        return { ...page, plugins: page.plugins.map(({ path: _path, ...rest }) => rest) }
+        return { ...page, plugins: page.plugins.map(({ path: _path, ...rest }) => sanitizePluginRecord(rest)) }
       }
       case "plugins.describe": {
         const inv = this.pluginInventory()
@@ -911,7 +1116,7 @@ export class Soundloop {
           offset: a.offset as number | undefined, limit: a.limit as number | undefined,
         })
         const { path: _path, ...rest } = res
-        return rest
+        return sanitizePluginRecord(rest)
       }
       case "preset.list": return listPresets(this.presetsDir, a.query as string | undefined)
     }
@@ -1079,9 +1284,11 @@ export class Soundloop {
           devices,
         }
       })
+      const report = validateMixReport(score, options.plugins)
       return {
         revision, sampleRate: sr, frames: rendered.plan.frames,
         nodes, devices: rendered.telemetry,
+        ...(report.warnings.length ? { warnings: report.warnings } : {}),
       }
     }
     if (name === "timbre") {
@@ -1119,7 +1326,7 @@ export class Soundloop {
       return this.master(p, a)
     }
     const score = p.read(revision)
-    if (name === "ensure") return this.packages.ensure(score.packages ?? [])
+    if (name === "ensure") return this.ensure(score)
     if (name === "read") return { revision, score }
     if (name === "graph") return compileGraph(score, { ...this.pluginRuntime(p), sampleRate: 48000 })
     if (name === "midi") return { revision, ...publish(p, encodeMidi(score), "mid") }
@@ -1127,7 +1334,14 @@ export class Soundloop {
       tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,
       plugins: this.pluginRuntime(p),
     }
-    if (name === "plan") return { revision, ...bouncePlan(score, options) }
+    if (name === "plan") {
+      const plan = bouncePlan(score, options)
+      const report = validateMixReport(score, options.plugins)
+      return {
+        revision, ...plan,
+        ...(report.warnings.length ? { warnings: report.warnings } : {}),
+      }
+    }
     if (name !== "bounce") throw Error(`Unknown command ${name}`)
     const format = a.format ?? "float32"
     if (format !== "pcm24" && format !== "float32") throw Error("Expected pcm24 or float32")
@@ -1140,11 +1354,13 @@ export class Soundloop {
     } })
     const artifact = await job.done
     if (!artifact) throw Error("Cancelled")
+    const report = validateMixReport(score, options.plugins)
     return {
       revision, job: job.id, frames: plan.frames,
       durationMs: Math.round((plan.frames / plan.sampleRate) * 1000),
       tailFrames: plan.tailFrames,
       ...(warning ? { warning } : {}),
+      ...(report.warnings.length ? { warnings: report.warnings } : {}),
       ...publish(p, artifact.data, "wav"),
     }
   }
