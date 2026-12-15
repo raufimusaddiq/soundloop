@@ -15,6 +15,17 @@ tools/call); fast bounces (~10 s for 60 s audio); precise device range errors.
 
 ## Final gate review outcome
 
+**Claude Opus gate 4 (`1a4e3f7`): FAIL.** Follow-up evidence on `improvements`:
+
+| Finding | Check |
+|---|---|
+| Automated chords exceeded the DSP budget | The `shimmer_pad` cutoff sweep now renders two and three notes. `automation-chord-eq-lane` also checks automation on a downstream insert. Excess work on a real short block still returns `DSP_WORK_LIMIT`. |
+| Stem gain changed on export | Delivery trim is master-only. Opus's +6 dB probe measured +4.97 dBTP on both stem and unprocessed master. Use float stems for signals above full scale. |
+| Per-sample IPC | CLAP receives parameter offsets in the audio block. The two-second linear automation probe took 0.37 s here vs 5.05 s in the review. Timings are observations, not test thresholds. |
+| Delay resets | The same sweep now has echo energy 99.73 vs 99.60 static. Delay capacity uses the score tempo and automation maxima. |
+| Freeze and mastering | Freeze and library imports publish under the project writer lock. Rejected edits do not publish new media. No retrospective garbage collection. Multi-pass mastering requires declared plugin determinism or frozen audio. |
+| Coverage | `writer-lock-and-tempo` checks lock recovery and advertised tempo boundaries. `sidechain-alignment` caught a one-frame detector timing error; the pinned replay now has zero PCM difference. |
+
 **Astra gate 3 (`52eddf2`): FAIL.** The second review also held the merge.
 The 391-case Bun suite was retired after this review target. New checks start
 from the production contracts. Run `bun run test:tear` for model trials.

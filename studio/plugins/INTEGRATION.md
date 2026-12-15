@@ -238,6 +238,12 @@ dev.saveState() / dev.loadState(base64)          // native CLAP state
 dev.dispose()                                    // MUST be called (kills child; also kills on timeout/crash cleanup)
 ```
 
+`context.paramEvents` on `process` accepts `{offset, parameter, value}` entries.
+The offset is in frames from the start of this block, the parameter is the
+CLAP ID as a string, and the value is in native units. Changes travel with the
+audio in a single request; the worker dispatches timed `CLAP_EVENT_PARAM_VALUE`
+events. The native block has a 4,096-event limit shared with note events.
+
 `params` accepts CLAP native values keyed by param ID string; unknown IDs throw
 `PluginError { code: "NOT_FOUND" }`. Precedence on creation: saved `state` is
 restored first, then explicit `params` are applied as overrides (explicit
