@@ -4,13 +4,15 @@
 // Device.process stays synchronous so studio/bounce.ts can drive it unchanged.
 import { Worker } from "node:worker_threads"
 import { fileURLToPath } from "node:url"
-import { dirname } from "node:path"
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import type { Device, DeviceContext, DeviceEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
   createBridge, C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
   DEFAULT_STARTUP_TIMEOUT_MS,
-  MAX_BLOCK_FRAMES, REQ_MAX, PluginError,
+  MAX_BLOCK_FRAMES, MAX_OUT_BUSES, REQ_MAX, STATE_INLINE_MAX, STATE_MAX_BYTES, PluginError,
   type Bridge, type PluginErrorCode, type PluginExtensions, type PluginInfo, type PluginParamInfo,
   type PluginPortInfo, type PluginPorts, type PluginPreset,
 } from "./protocol.ts"
@@ -20,6 +22,10 @@ import { resolveVerified } from "./resolve.ts"
 
 export { PluginError }
 export type { PluginErrorCode }
+
+type StereoPair = [Float32Array, Float32Array]
+/** Extra audio buses for one process block: sidechain input and aux output buffers keyed by bus index (>= 1). */
+export interface BusIO { sidechain?: StereoPair; aux?: Map<number, StereoPair> }
 
 export interface PluginWorkerOptions {
   hostPath?: string
@@ -67,6 +73,9 @@ export class PluginWorker {
   private closed = false
   private info: PluginOpenResult | null = null
   private workerFailure = ""
+  /** Private temp dir for large state files (created lazily, removed on dispose/timeout/crash). */
+  readonly stateDir = join(tmpdir(), `soundloop-state-${process.pid}-${Math.random().toString(36).slice(2, 10)}`)
+  private stateSeq = 0
 
   constructor(opts: PluginWorkerOptions = {}) {
     this.deviceId = opts.deviceId ?? ""
@@ -79,7 +88,7 @@ export class PluginWorker {
     this.worker = new Worker(WORKER_FILE, {
       workerData: {
         sab: this.bridge.sab, hostPath, timeoutMs: this.timeoutMs,
-        startupTimeoutMs: this.startupTimeoutMs, trustedRoots: opts.trustedRoots,
+        startupTimeoutMs: this.startupTimeoutMs, trustedRoots: opts.trustedRoots, stateDir: this.stateDir,
       },
     })
     try { this.worker.unref() } catch { /* older Bun */ }
@@ -122,7 +131,7 @@ export class PluginWorker {
   private call<T = Record<string, unknown>>(
     op: string,
     fields: Record<string, unknown> = {},
-    audio?: { left: Float32Array; right: Float32Array; frames: number },
+    audio?: { left: Float32Array; right: Float32Array; frames: number; io?: BusIO },
     timeoutOverrideMs?: number,
   ): T {
     if (this.closed) {
@@ -137,7 +146,7 @@ export class PluginWorker {
     Atomics.store(ctrl, C_REQ_LEN, bytes.length)
     if (audio) {
       if (audio.left.length < audio.frames || audio.right.length < audio.frames) this.fail("BAD_REQUEST", "audio buffer too small")
-      soundCopyInto(bridge, audio.left, audio.right, audio.frames)
+      soundCopyInto(bridge, audio.left, audio.right, audio.frames, audio.io?.sidechain)
     }
     const timeout = timeoutOverrideMs ?? this.timeoutMs
     const sentAt = Date.now()
@@ -162,6 +171,7 @@ export class PluginWorker {
       this.closed = true
       this.killChildPid()
       try { void this.worker.terminate() } catch { /* ignore */ }
+      this.removeStateDir()
       const killed = ev.alive ? ", killed" : ""
       const diag = `phase=request-wait; workerPhase=${workerPhase}; phases=${phaseDeltas}; ${ev.text}${killed}; bridge status=${observed}; respLen=${respLen}; reqLen=${bytes.length}; elapsedMs=${elapsedMs}; waitMs=${elapsedMs}${this.workerFailure ? `; ${this.workerFailure}` : ""}`
       this.fail("PLUGIN_TIMEOUT", `plugin worker did not answer within ${timeout}ms (${diag})`)
@@ -235,7 +245,7 @@ export class PluginWorker {
       this.fail(code, detail)
     }
     if (audio && op === "process") {
-      soundCopyOut(bridge, audio.left, audio.right, audio.frames)
+      soundCopyOut(bridge, audio.left, audio.right, audio.frames, audio.io?.aux)
     }
     return parsed as T
   }
@@ -292,10 +302,15 @@ export class PluginWorker {
     params: { id: number; value: number }[],
     paramEvents: { id: number; value: number; offset: number }[] = [],
     transport?: Record<string, unknown>,
+    io?: BusIO,
   ): void {
     if (!Number.isInteger(frames) || frames < 1 || frames > MAX_BLOCK_FRAMES)
       this.fail("BAD_REQUEST", `frames must be 1..${MAX_BLOCK_FRAMES}`)
-    this.call("process", { frames, events, params, paramEvents, ...(transport ? { transport } : {}) }, { left, right, frames })
+    // Legacy single-bus requests carry no bus fields at all (identical wire format).
+    const extra: Record<string, unknown> = {}
+    if (io?.sidechain) extra.sc = 1
+    if (io?.aux?.size) extra.outBuses = Math.max(...io.aux.keys()) + 1
+    this.call("process", { frames, events, params, paramEvents, ...(transport ? { transport } : {}), ...extra }, { left, right, frames, io })
   }
 
   /** Native CLAP presets of the loaded binary (CLAP preset discovery). */
@@ -308,13 +323,43 @@ export class PluginWorker {
     this.call("load_preset", { kind: p.kind ?? 1, location: p.location, loadKey: p.loadKey })
   }
 
+  private removeStateDir(): void {
+    try { rmSync(this.stateDir, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  /** Save the native state. <= 256 KiB comes back inline; larger states (up to 64 MiB) via a private temp file. */
   saveState(): string {
-    const res = this.call<{ state: string }>("save_state", {})
-    return res.state
+    mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
+    const name = `save-${this.stateSeq++}.bin`
+    const path = join(this.stateDir, name)
+    try {
+      const res = this.call<{ state?: string; stateFile?: string }>("save_state", { file: name }, undefined, this.startupTimeoutMs)
+      if (typeof res.state === "string") return res.state
+      if (res.stateFile !== name) this.fail("STATE_FAILED", "plugin host returned neither inline state nor the requested state file")
+      const raw = readFileSync(path)
+      if (raw.length > STATE_MAX_BYTES) this.fail("STATE_TOO_LARGE", `plugin state ${raw.length} bytes exceeds ${STATE_MAX_BYTES}`)
+      return raw.toString("base64")
+    } finally {
+      rmSync(path, { force: true })
+    }
   }
 
   loadState(state: string): void {
-    this.call("load_state", { state })
+    const bytes = Buffer.byteLength(state, "base64")
+    if (bytes > STATE_MAX_BYTES) this.fail("STATE_TOO_LARGE", `plugin state ${bytes} bytes exceeds ${STATE_MAX_BYTES}`)
+    if (bytes <= STATE_INLINE_MAX) {
+      this.call("load_state", { state })
+    } else {
+      mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
+      const name = `load-${this.stateSeq++}.bin`
+      const path = join(this.stateDir, name)
+      try {
+        writeFileSync(path, Buffer.from(state, "base64"))
+        this.call("load_state", { file: name }, undefined, this.startupTimeoutMs)
+      } finally {
+        rmSync(path, { force: true })
+      }
+    }
     this.call("reset", {})
   }
 
@@ -339,17 +384,32 @@ export class PluginWorker {
     // so worker termination can never leave an orphan clap-host behind.
     if (Atomics.load(this.bridge.ctrl, C_CHILD_PID) !== 0) this.killChildPid()
     try { void this.worker.terminate() } catch { /* ignore */ }
+    this.removeStateDir()
   }
 }
 
-function soundCopyInto(bridge: Bridge, left: Float32Array, right: Float32Array, frames: number): void {
-  bridge.audioL.set(left.subarray(0, frames), 0)
-  bridge.audioR.set(right.subarray(0, frames), 0)
+function soundCopyInto(bridge: Bridge, left: Float32Array, right: Float32Array, frames: number, sidechain?: StereoPair): void {
+  bridge.pairs[0]!.l.set(left.subarray(0, frames), 0)
+  bridge.pairs[0]!.r.set(right.subarray(0, frames), 0)
+  if (!sidechain) return
+  // A key shorter than the block (or absent samples) is silence, never stale SAB data.
+  for (let ch = 0; ch < 2; ch++) {
+    const dst = ch === 0 ? bridge.pairs[1]!.l : bridge.pairs[1]!.r
+    const src = sidechain[ch]!
+    const n = Math.min(frames, src.length)
+    dst.set(src.subarray(0, n), 0)
+    if (n < frames) dst.fill(0, n, frames)
+  }
 }
 
-function soundCopyOut(bridge: Bridge, left: Float32Array, right: Float32Array, frames: number): void {
-  left.set(bridge.audioL.subarray(0, frames), 0)
-  right.set(bridge.audioR.subarray(0, frames), 0)
+function soundCopyOut(bridge: Bridge, left: Float32Array, right: Float32Array, frames: number, aux?: Map<number, StereoPair>): void {
+  left.set(bridge.pairs[0]!.l.subarray(0, frames), 0)
+  right.set(bridge.pairs[0]!.r.subarray(0, frames), 0)
+  if (!aux) return
+  for (const [bus, [l, r]] of aux) {
+    l.set(bridge.pairs[bus]!.l.subarray(0, frames), 0)
+    r.set(bridge.pairs[bus]!.r.subarray(0, frames), 0)
+  }
 }
 
 export interface PluginDeviceEntry {
@@ -607,8 +667,19 @@ export function createPluginDevice(
           }
           events.sort((a, b) => a.offset - b.offset)
         }
+        // Sidechain key and aux outputs only when the plugin exposes those buses; legacy plugins see neither.
+        const outCount = opened.ports.audioOutBuses?.count ?? 1
+        const scIn = opened.ports.audioInBuses?.hasSidechain ? context?.sidechain : undefined
+        const aux = context?.aux
+        if (aux) for (const bus of aux.keys())
+          if (!Number.isInteger(bus) || bus < 1 || bus >= outCount)
+            throw new PluginError("BAD_REQUEST", `[device ${deviceId}] output bus ${bus} not available (plugin has ${outCount})`, errInfo)
+        const ioFor = (a: number, b: number): BusIO | undefined => scIn || aux?.size ? {
+          sidechain: scIn && [scIn[0].subarray(a, b), scIn[1].subarray(a, b)],
+          aux: aux && new Map([...aux].map(([k, [l, r]]) => [k, [l.subarray(a, b), r.subarray(a, b)] as StereoPair])),
+        } : undefined
         if (!ends.length) {
-          worker.process(left, right, frames, events, paramEvents, timedParamEvents, transport)
+          worker.process(left, right, frames, events, paramEvents, timedParamEvents, transport, ioFor(0, frames))
         } else {
           let start = 0, note = 0, param = 0
           for (const end of [...ends, frames]) {
@@ -620,7 +691,7 @@ export function createPluginDevice(
             // per-sample transport interpolation if sub-blocks ever diverge.
             worker.process(left.subarray(start, end), right.subarray(start, end), end - start,
               events.slice(ns, note).map(relative), start === 0 ? paramEvents : [],
-              timedParamEvents.slice(ps, param).map(relative), transport)
+              timedParamEvents.slice(ps, param).map(relative), transport, ioFor(start, end))
             start = end
           }
         }

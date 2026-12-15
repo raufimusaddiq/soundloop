@@ -1,4 +1,4 @@
-/* badlayout.c — plugins with unsupported audio port layouts (2 inputs / 6 ch). */
+/* badlayout.c — plugins with unsupported audio port layouts (3 inputs / 6 ch; 2 stereo inputs = main + sidechain are supported). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +15,7 @@ static const clap_plugin_descriptor_t desc_extra = {
   .vendor = "Soundloop",
   .url = "", .manual_url = "", .support_url = "",
   .version = "1.0.0",
-  .description = "Effect with two audio input ports",
+  .description = "Effect with three audio input ports",
   .features = badlayout_features,
 };
 
@@ -32,7 +32,7 @@ static const clap_plugin_descriptor_t desc_channels = {
 
 typedef struct Def { const clap_plugin_descriptor_t *desc; uint32_t inputs; uint32_t out_channels; } Def;
 static const Def defs[] = {
-  { &desc_extra, 2, 2 },
+  { &desc_extra, 3, 2 },
   { &desc_channels, 1, 6 },
 };
 

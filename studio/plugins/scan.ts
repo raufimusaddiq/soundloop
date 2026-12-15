@@ -8,7 +8,7 @@ import {
 } from "node:fs"
 import { homedir } from "node:os"
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path"
-import { PluginError, type PluginExtensions, type PluginInfo, type PluginParamInfo, type PluginPorts } from "./protocol.ts"
+import { MAX_OUT_BUSES, PluginError, type PluginExtensions, type PluginInfo, type PluginParamInfo, type PluginPorts } from "./protocol.ts"
 import { defaultBuildDir, defaultHostPath } from "./build.ts"
 
 export interface PluginInventoryEntry {
@@ -58,15 +58,15 @@ export interface ScanOptions {
   trustedRoots?: string[]       // canonical constraints for every discovered binary (default: search dirs)
 }
 
-/** Mirrors clap-host.c check_layout: at most one main in/out, mono/stereo. */
+/** Mirrors clap-host.c check_layout: main + optional sidechain input, 1..8 output buses, mono/stereo each. */
 export function unsupportedPortLayout(ports: PluginPorts | undefined): string | null {
   if (!ports) return "unsupported audio port layout: missing audio-ports metadata"
   const ins = ports.audioInputs ?? []
   const outs = ports.audioOutputs ?? []
   if (!Array.isArray(ins) || !Array.isArray(outs))
     return "unsupported audio port layout: malformed audio-ports metadata"
-  if (ins.length > 1) return `unsupported audio port layout: ${ins.length} input ports (at most 1 supported)`
-  if (outs.length > 1) return `unsupported audio port layout: ${outs.length} output ports (at most 1 supported)`
+  if (ins.length > 2) return `unsupported audio port layout: ${ins.length} input ports (at most 2 supported)`
+  if (outs.length > MAX_OUT_BUSES) return `unsupported audio port layout: ${outs.length} output ports (at most ${MAX_OUT_BUSES} supported)`
   if (outs.length < 1) return "unsupported audio port layout: no audio output port"
   for (const [dir, list] of [["input", ins], ["output", outs]] as const) {
     for (const p of list) {

@@ -67,6 +67,8 @@ export interface DeviceContext {
   // A render block can straddle either edge of a requested meter window.
   meter?: { from: number; until: number; values: Record<string, number> }
   sidechain?: [Float32Array, Float32Array]
+  /** Extra output buffers by CLAP output bus index (>= 1); multi-out plugins fill them, other devices ignore them. */
+  aux?: Map<number, [Float32Array, Float32Array]>
   events?: DeviceEvent[]
   paramEvents?: ParamEvent[]                   // per-sample automation within one process block
   bpm?: number                               // delay division sync; defaults 120

@@ -4,27 +4,35 @@
 
 export const CTRL_WORDS = 16
 export const CTRL_BYTES = CTRL_WORDS * 4
-// One bounded state transport end to end: native MAX_STATE = 4 MiB raw,
-// base64 carries it in a JSON control line; request/response/line buffers share
-// that bound (same formula as host/clap-host.c MAX_LINE).
-export const STATE_MAX_BYTES = 4 * 1024 * 1024
-export const STATE_B64_MAX = 4 * Math.ceil(STATE_MAX_BYTES / 3)
+// State: up to 64 MiB raw (STATE_MAX_BYTES). States <= STATE_INLINE_MAX travel
+// base64 inside the JSON control line; larger ones move as binary temp files in
+// a per-worker private dir, so request/response/line buffers stay small (same
+// formula as host/clap-host.c MAX_LINE) and never balloon for big states.
+export const STATE_MAX_BYTES = 64 * 1024 * 1024
+export const STATE_INLINE_MAX = 256 * 1024
+export const STATE_B64_MAX = 4 * Math.ceil(STATE_INLINE_MAX / 3)
 export const TRANSPORT_MAX = STATE_B64_MAX + 64 * 1024
 export const REQ_MAX = TRANSPORT_MAX
 export const RESP_MAX = TRANSPORT_MAX
 export const ERR_MAX = 4096
 export const MAX_BLOCK_FRAMES = 4096
+export const MAX_OUT_BUSES = 8
 
 export const OFFSET_REQ = CTRL_BYTES
 // Request and response share one sequentially-reused region: the main thread
 // blocks until the response is read, and the worker decodes the request before
-// writing the response. Keeping the total SAB ~5.7 MiB (instead of two 5.7 MiB
-// regions) stays below Bun/JSC's large-SAB threshold, where worker event-loop
-// wakeups stall under load while still carrying the full 4 MiB state.
+// writing the response. Keeping the total SAB small stays below Bun/JSC's
+// large-SAB threshold, where worker event-loop wakeups stall under load.
 export const OFFSET_RESP = OFFSET_REQ
 export const OFFSET_ERR = (OFFSET_REQ + Math.max(REQ_MAX, RESP_MAX) + 7) & ~7
 export const OFFSET_AUDIO = (OFFSET_ERR + ERR_MAX + 7) & ~7
-export const SAB_BYTES = OFFSET_AUDIO + MAX_BLOCK_FRAMES * 2 * 4
+// Audio region: MAX_AUDIO_PAIRS stereo pairs. Request audio is main (pair 0)
+// plus an optional sidechain (pair 1); response audio is output bus b in pair b.
+// Bus 1 output overwrites the sidechain input, which is only safe because the
+// worker has fully sent the request before the response is read back.
+export const MAX_AUDIO_PAIRS = MAX_OUT_BUSES
+export const PAIR_BYTES = MAX_BLOCK_FRAMES * 4
+export const SAB_BYTES = OFFSET_AUDIO + MAX_AUDIO_PAIRS * 2 * PAIR_BYTES
 
 // ctrl indices
 export const C_STATUS = 0 // 0 idle, 1 request ready, 2 ok response, 3 error response
@@ -46,6 +54,8 @@ export interface Bridge {
   audioL: Float32Array
   audioR: Float32Array
   rawAudio: Uint8Array
+  /** Stereo pairs (index = bus); pair 0 is audioL/audioR. */
+  pairs: { l: Float32Array; r: Float32Array }[]
 }
 
 export function createBridge(): Bridge {
@@ -60,6 +70,10 @@ export function createBridge(): Bridge {
     audioL: new Float32Array(sab, OFFSET_AUDIO, MAX_BLOCK_FRAMES),
     audioR: new Float32Array(sab, OFFSET_AUDIO + MAX_BLOCK_FRAMES * 4, MAX_BLOCK_FRAMES),
     rawAudio: new Uint8Array(sab, OFFSET_AUDIO, MAX_BLOCK_FRAMES * 2 * 4),
+    pairs: Array.from({ length: MAX_AUDIO_PAIRS }, (_, b) => ({
+      l: new Float32Array(sab, OFFSET_AUDIO + b * 2 * PAIR_BYTES, MAX_BLOCK_FRAMES),
+      r: new Float32Array(sab, OFFSET_AUDIO + (b * 2 + 1) * PAIR_BYTES, MAX_BLOCK_FRAMES),
+    })),
   }
 }
 
@@ -90,6 +104,7 @@ export type PluginErrorCode =
   | "BAD_REQUEST"
   | "LOAD_FAILED"
   | "STATE_FAILED"
+  | "STATE_TOO_LARGE"
   | "NOT_LOADED"
   | "NOT_ACTIVE"
   | "ACTIVATE_FAILED"
@@ -124,9 +139,15 @@ export interface PluginPortInfo {
   type: string
 }
 
+/** Audio bus summary reported by the host: input bus 0 is main, bus 1 (when present) the sidechain. */
+export interface PluginAudioInBuses { count: number; names: string[]; hasSidechain: boolean }
+export interface PluginAudioOutBuses { count: number; names: string[] }
+
 export interface PluginPorts {
   audioInputs: PluginPortInfo[]
   audioOutputs: PluginPortInfo[]
+  audioInBuses?: PluginAudioInBuses
+  audioOutBuses?: PluginAudioOutBuses
   noteInputs: number
   noteOutputs: number
 }

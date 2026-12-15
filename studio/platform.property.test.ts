@@ -269,7 +269,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
       const ptExe = join(dir, process.platform === "win32" ? "protocol-test.exe" : "protocol-test")
       buildProtocolTest(ptExe)
       const run = Bun.spawnSync([ptExe, built.host, built.plugins.badinit, built.plugins.badversion,
-        built.plugins.testsynth, built.plugins.testgain], {
+        built.plugins.testsynth, built.plugins.testgain, built.plugins.testmulti], {
         stdout: "pipe",
         stderr: "pipe",
       })
