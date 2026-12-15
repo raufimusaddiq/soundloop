@@ -1,4 +1,9 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
+import { mkdtempSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { buildPlugins } from "./plugins/build.ts"
+import { hashBinaryFile, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { analyzeEachTap, analyzeTapMetrics, bounceDetailed, planRenderMemory } from "./bounce.ts"
 import { compileDsl } from "./dsp/compiler.ts"
 import { TRUE_PEAK_TAPS } from "./perception.ts"
@@ -62,32 +67,31 @@ const delayScore = (count: number, normalized: boolean): Score => {
 
 const pluginScore = (): Score => {
   const score = baseScore()
-  score.devices = [{ id: "fx", type: "plugin", plugin: "clap:fake", params: {} }]
+  score.devices = [{ id: "fx", type: "plugin", plugin: "clap:soundloop.testgain", params: {} }]
   score.chains = [{ id: "c", owner: "lead", order: ["fx"] }]
   return score
 }
 
-const pluginOptions = (features: string[], deterministic?: boolean) => ({
-  inventory: {
-    version: 1 as const,
-    trustedRoots: [],
-    updatedAt: new Date(0).toISOString(),
-    blocklist: [],
-    plugins: [{
-      id: "clap:fake",
-      format: "vst3" as const,
-      status: "ok" as const,
-      name: "Fake",
-      vendor: "",
-      version: "1",
-      path: "",
-      kind: "effect" as const,
-      headless: true,
-      features,
-      ...(deterministic !== undefined ? { deterministic } : {}),
-    }],
-  } as never,
-})
+let built: ReturnType<typeof buildPlugins> | undefined
+function pluginOptions(features: string[]): PluginRuntimeOptions {
+  if (!built) {
+    const cacheDir = mkdtempSync(join(tmpdir(), "soundloop-taps-"))
+    process.once("exit", () => rmSync(cacheDir, { recursive: true, force: true }))
+    built = buildPlugins({ cacheDir })
+  }
+  const path = built.plugins.testgain
+  return {
+    hostPath: built.host,
+    inventory: {
+      version: 1, updatedAt: "", blocklist: [], trustedRoots: [built.dir],
+      plugins: [{
+        id: "clap:soundloop.testgain", format: "clap", status: "ok",
+        name: "Test Gain", vendor: "Soundloop", version: "1", path,
+        kind: "effect", headless: true, latency: 64, features, binaryDigest: hashBinaryFile(path),
+      }],
+    },
+  }
+}
 
 const errorInfo = (e: unknown): { code?: string; message: string } => {
   const x = e as { code?: string; message?: string }
@@ -166,37 +170,13 @@ const scenarios = host<Record<string, never>, Act, Reply>({
           expectedBytes: result.memory.tapIds.length * perTap,
         }
       }
-      if (a.op === "each-tap-single-nondeterministic") {
-        const score = pluginScore()
-        try {
-          await analyzeEachTap(score, { plugins: pluginOptions(["nondeterministic"], false), untilFrame: 256 }, ["lead"])
-          return { op: a.op, code: "OK" }
-        } catch (e) {
-          const info = errorInfo(e)
-          return { op: a.op, code: info.code ?? "ERROR", message: info.message }
-        }
-      }
-      if (a.op === "each-tap-multi-unknown") {
-        const score = pluginScore()
-        try {
-          await analyzeEachTap(score, { plugins: pluginOptions([]), untilFrame: 256 }, ["lead", "master"])
-          return { op: a.op, code: "OK" }
-        } catch (e) {
-          const info = errorInfo(e)
-          return { op: a.op, code: info.code ?? "ERROR", message: info.message }
-        }
-      }
-      if (a.op === "each-tap-multi-deterministic") {
-        const score = pluginScore()
-        try {
-          await analyzeEachTap(score, { plugins: pluginOptions(["deterministic"]), untilFrame: 256 }, ["lead", "master"])
-          return { op: a.op, code: "OK" }
-        } catch (e) {
-          const info = errorInfo(e)
-          return { op: a.op, code: info.code ?? "ERROR", message: info.message }
-        }
-      }
-      throw new Error("unknown action")
+      const single = a.op === "each-tap-single-nondeterministic"
+      const features = single ? ["nondeterministic"] : a.op === "each-tap-multi-unknown" ? [] : ["deterministic"]
+      const taps = single ? ["lead"] : ["lead", "master"]
+      const audible = new Set<string>()
+      await analyzeEachTap(pluginScore(), { plugins: pluginOptions(features), untilFrame: 256 }, taps,
+        (id, [left]) => { if (left.some(x => Math.abs(x) > 0.001)) audible.add(id) })
+      return { op: a.op, code: taps.every(id => audible.has(id)) ? "OK" : "SILENT" }
     } catch (e) {
       const info = errorInfo(e)
       return { op: a.op, code: info.code ?? "ERROR", message: info.message }
@@ -255,7 +235,7 @@ export const dslPages = test<Act, undefined, typeof withHost>({
   act(w, a) { w.hosts.scenarios.send(a) },
   reply(_w, _sent, raw) {
     const r = raw as Reply
-    assert(r.dslBytes === r.expectedBytes, "planner-dsl-wasm-pages", `dslBytes=${r.dslBytes} expected=${r.expectedBytes}`)
+    assert(r.dslBytes !== undefined && r.dslBytes === r.expectedBytes, "planner-dsl-wasm-pages", `dslBytes=${r.dslBytes} expected=${r.expectedBytes}`)
   },
 })
 
@@ -268,7 +248,7 @@ export const streamMetrics = test<Act, undefined, typeof withHost>({
   reply(_w, _sent, raw) {
     const r = raw as Reply
     const delta = (r.fixedBytes ?? 0) - (r.baselineFixed ?? 0)
-    assert(delta >= (r.expectedBytes ?? 0), "planner-streaming-lufs-state",
+    assert(r.expectedBytes !== undefined && delta >= r.expectedBytes, "planner-streaming-lufs-state",
       `delta=${delta} expected>=${r.expectedBytes}`)
   },
 })
@@ -281,7 +261,7 @@ export const eachTapSingle = test<Act, undefined, typeof withHost>({
   act(w, a) { w.hosts.scenarios.send(a) },
   reply(_w, _sent, raw) {
     const r = raw as Reply
-    assert(r.code !== "NONDETERMINISTIC_MULTIPASS", "single-tap-never-rejects-nondeterminism",
+    assert(r.code === "OK", "single-tap-never-rejects-nondeterminism",
       `code=${r.code} message=${r.message}`)
   },
 })
@@ -307,7 +287,7 @@ export const eachTapMultiDeterministic = test<Act, undefined, typeof withHost>({
   act(w, a) { w.hosts.scenarios.send(a) },
   reply(_w, _sent, raw) {
     const r = raw as Reply
-    assert(r.code !== "NONDETERMINISTIC_MULTIPASS", "positive-deterministic-multipass-allowed",
+    assert(r.code === "OK", "positive-deterministic-multipass-allowed",
       `code=${r.code} message=${r.message}`)
   },
 })

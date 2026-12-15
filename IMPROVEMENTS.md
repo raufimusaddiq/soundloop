@@ -21,12 +21,18 @@ from the production contracts. Run `bun run test:tear` for model trials.
 
 | Review item | Evidence required or verified |
 |---|---|
-| Render memory | Budget the largest automated delay, sample buffers, WASM pages and streaming meters before allocation. Require known determinism for multi-pass plugin analysis. |
+| Render memory — `a872166` | `planner-delay-aggregate-budget` rejected 545,310,256 bytes before rendering (512 MiB limit). The planner includes automated delay maxima, resident samples, WASM pages and streaming meters. Multi-pass analysis requires declared determinism; a single tap does not. These estimates do not cap total process RSS. |
 | DSP work — fixed `7ec290c` | `dsp-work-gate` rejected 16 starts in 16 frames before WASM ran (90,065 estimated ops/sample; limit 50,000). Replay `tpbt1_VFBCVAEBsxiADk5zZUMBAAAEAAAAAL_65rw` and 100 trials passed. This is an operation budget, not a wall-clock deadline. |
 | Export ceiling — fixed | `master-limiter-retained-window-ceiling` cut a 12.8 kHz tone at frame 755. Replay `tpbt1_VFBCVAEBsxiADk5zZUMBAAEEAAAAAFDKjaU`: −0.728 before, −1.001 dBTP after, matching streaming metrics. 100 trials passed. |
-| Plugin identity | Preserve pins on preset application, reject stale binaries and invalid parameters, and distinguish live from frozen devices. |
+| Plugin identity — `7079bbc` | `preset-gates` passed all five replay cases: compatible pins preserved, invalid parameters and false frozen exemptions rejected, stale graph and preset save rejected. Offline metadata cannot certify installed binaries. |
 | MCP — fixed `6cc0dc5` | `plugins-mcp-projection` replay `tpbt1_VFBCVAEBsxiADk5zZUMBAAABAAAAAGeuN6A` returned `LOAD_FAILED` in both response forms instead of a raw loader path. Engine reports capability booleans. 100 trials passed. |
-| Freeze and thaw | Compare moving automation at 72 and 120 frames of latency, restore ordered collections, and protect shared audio during rollback. |
+| Freeze and thaw — `6209cc4` | `freeze-thaw-roundtrip` and `freeze-thaw-latency-72` passed 100 trials each at 120 and 72 frames of latency, comparing PCM within 1e-6 and checking canonical order. Failed edits leave immutable audio for later cleanup rather than unlinking potentially shared bytes. No concurrent rollback race was reproduced. |
+
+Follow-up verification: 19 Tear checks × 100 trials passed, including fixed
+one-step regressions and generated action sequences. `bun run typecheck` and
+`make -C studio/plugins sanitize` passed. The CLAP checks require Linux and GCC.
+The new suite is targeted; it does not establish coverage parity with the
+retired suite or supersede the independent gate decision.
 
 **Separate Tear finding, fixed in `81e5808`:** `subdivision-audio-equal`
 failed on two simultaneous drum hits processed as 32 frames vs 32 one-frame

@@ -112,7 +112,8 @@ bun run compose studio/house.js house.mid
 ```
 
 Run these commands from the repository root with Bun 1.4+. The Tear models
-and MIDI example need no audio device or FFmpeg. `bun run test:tear` discovers
+and MIDI example need no audio device or FFmpeg. The full suite uses Linux
+and GCC to build local CLAP fixtures. `bun run test:tear` discovers
 `*.tear.ts` models and runs 100 trials each. For a failure, run the printed
 replay command with `bunx tear` and append `--twice` to check reproducibility.
 
