@@ -25,12 +25,14 @@ export interface Removal {
   kind: EntityKind
   id: string
 }
+export type UnsetKey = "assets" | "devices" | "chains"
 export interface EditInput {
   base: string
   requestId: string
   replace?: Entity[]
   remove?: Removal[]
   bpm?: number
+  unset?: UnsetKey[]
 }
 
 export interface Change {
@@ -117,14 +119,19 @@ let lockSeq = 0
 // so concurrent stale-lock reclaimers can never unlink each other's lock.
 const LOCK_EX = 2
 const LOCK_UN = 8
-const flock = (() => {
+type FlockFn = (fd: number, operation: number) => number
+function loadFlock(): FlockFn | null {
   try {
     const lib = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6"
     return dlopen(lib, { flock: { args: ["i32", "i32"], returns: "i32" } }).symbols.flock
   } catch {
     return null
   }
-})()
+}
+let flock: FlockFn | null = loadFlock()
+// Test seam for exercising the no-flock guard fallback.
+export function setFlockGuardForTests(guard: FlockFn | null): void { flock = guard }
+export function resetFlockGuardForTests(): void { flock = loadFlock() }
 
 // Trust-boundary validation. FIELD is a plain record, so prototype members
 // ("constructor", "toString") must not pass for entity kinds.
@@ -239,8 +246,8 @@ export class Project {
   }
 
   edit(input: EditInput): string {
-    const { base, requestId, replace, remove, bpm } = input
-    return this.commit(base, requestId, { base, replace, remove, bpm }, (score) => {
+    const { base, requestId, replace, remove, bpm, unset } = input
+    return this.commit(base, requestId, { base, replace, remove, bpm, unset }, (score) => {
       let next = score
       for (const rem of remove ?? []) {
         const kind = asKind(rem.kind)
@@ -254,12 +261,13 @@ export class Project {
       }
       for (const e of replace ?? []) next = applyEntity(next, e)
       if (bpm !== undefined) next = { ...next, bpm }
-      // Removing the last asset restores the prior absent shape instead of
-      // leaving an empty assets collection behind (F22 freeze/thaw).
-      if (Array.isArray(next.assets) && next.assets.length === 0) {
-        const draft: Score = { ...next }
-        delete draft.assets
-        next = draft
+      for (const key of unset ?? []) {
+        const rows = next[key]
+        if (Array.isArray(rows) && rows.length === 0) {
+          const draft: Score = { ...next }
+          delete draft[key]
+          next = draft
+        }
       }
       validate(next)
       return next
@@ -434,6 +442,14 @@ export class Project {
       try { process.kill(pid, 0); return false } catch (error) { // live writer blocks
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false
       }
+    }
+    if (flock === null) {
+      throw new ProjectError(
+        "STALE_LOCK_MANUAL",
+        `project ${this.dir} has a stale lock ${file} and the OS flock guard is unavailable; ` +
+        `automatic stale-lock reclamation is disabled. Verify no writer process is running, ` +
+        `then remove the lock file manually: rm ${file}`,
+      )
     }
     try {
       if (readFileSync(file, "utf8") !== owner) return false // replaced meanwhile

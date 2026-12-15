@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { bounceDetailed } from "./bounce.ts"
-import { Soundloop, tools } from "./host.ts"
+import { Soundloop, setFreezeIoHookForTests, tools } from "./host.ts"
 import { dispatch } from "./mcp.ts"
 import { decodeWav } from "./wav.ts"
 import type { Score } from "./types.ts"
@@ -133,6 +133,42 @@ test("F22: freeze cleans temp files; thaw preserves absent assets shape and shar
     const afterS2 = (await host.call("read", { session: s2.session, revision: t2.revision }) as any).score
     expect(afterS2.assets.some((a: any) => a.id === f2.asset)).toBe(true)
     expect(readdirSync(assetsDir).filter((f) => f.endsWith(".tmp"))).toEqual([])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test("G-L1: freeze write/rename failure leaves no temp files and keeps head", async () => {
+  const root = tempRoot("freeze-fail")
+  try {
+    const host = new Soundloop(root)
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: [{ id: "p", length: 960, notes: [{ id: "n", at: 0, duration: 240, pitch: 60, velocity: 100 }] }],
+      tracks: [{ id: "a", name: "A", clips: [clip("p")] }],
+    }
+    const { session, revision: base } = await host.call("create", { source: `return ${JSON.stringify(score)}` }) as any
+    setFreezeIoHookForTests(() => { throw new Error("injected rename failure") })
+    try {
+      await expect(host.call("freeze", { session, base, requestId: "fz-fail", track: "a" }))
+        .rejects.toThrow(/injected rename failure/)
+    } finally {
+      setFreezeIoHookForTests(undefined)
+    }
+    const head = (await host.call("read", { session }) as any).revision
+    expect(head).toBe(base)
+    const sessionDir = join(root, "sessions", session)
+    const temps: string[] = []
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) walk(path)
+        else if (path.endsWith(".tmp")) temps.push(path)
+      }
+    }
+    walk(sessionDir)
+    expect(temps).toEqual([])
+    const assetsDir = join(sessionDir, "assets")
+    const assets = readdirSync(assetsDir)
+    expect(assets).toEqual([])
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
