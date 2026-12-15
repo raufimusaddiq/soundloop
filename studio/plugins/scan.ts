@@ -1,6 +1,6 @@
 // studio/plugins/scan.ts — inventory scan over CLAP directories (worker per
-// binary with timeout), plus VST3/LV2 format adapters that report UNSUPPORTED
-// without loading the bundles. Writes inventory.json atomically.
+// binary with timeout), VST3 bundles probed through the sibling vst3-host with
+// the same protocol, and an LV2 discovery-only adapter that never loads bundles. Writes inventory.json atomically.
 import { createHash, randomUUID } from "node:crypto"
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
@@ -9,7 +9,7 @@ import {
 import { homedir } from "node:os"
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { PluginError, type PluginExtensions, type PluginInfo, type PluginParamInfo, type PluginPorts } from "./protocol.ts"
-import { defaultBuildDir, defaultHostPath } from "./build.ts"
+import { defaultBuildDir, defaultHostPath, hostPathFor, vst3BundleBinary } from "./build.ts"
 
 export interface PluginInventoryEntry {
   id: string                    // "clap:<plugin id>", "vst3:<name>", "lv2:<uri>"
@@ -32,7 +32,7 @@ export interface PluginInventoryEntry {
 
 export interface BlocklistEntry {
   path: string
-  format: "clap"
+  format: "clap" | "vst3"
   binaryDigest?: string
   reason: string
 }
@@ -407,7 +407,8 @@ function failureReason(err: unknown, proc: { exitCode?: number | null; signalCod
 
 interface ClapDescriptor { id: string; name: string; vendor: string; version: string; description?: string; features?: string[] }
 
-async function probeClap(
+async function probeBinary(
+  format: "clap" | "vst3",
   path: string,
   hostPath: string,
   timeoutMs: number,
@@ -422,19 +423,19 @@ async function probeClap(
   try {
     const res = await probe.send({ op: "list", path }, timeoutMs)
     if (res.ok !== true) {
-      blocklist.push({ path, format: "clap", binaryDigest: digest, reason: String(res.error ?? "load failed") })
+      blocklist.push({ path, format, binaryDigest: digest, reason: String(res.error ?? "load failed") })
       await probe.close()
       return { entries, blocklist }
     }
     plugins = Array.isArray(res.plugins) ? (res.plugins as ClapDescriptor[]) : []
   } catch (e) {
-    blocklist.push({ path, format: "clap", binaryDigest: digest, reason: failureReason(e, probe.proc) })
+    blocklist.push({ path, format, binaryDigest: digest, reason: failureReason(e, probe.proc) })
     await probe.close()
     return { entries, blocklist }
   }
   await probe.close()
   if (!plugins.length) {
-    blocklist.push({ path, format: "clap", binaryDigest: digest, reason: "no plugin descriptors in binary" })
+    blocklist.push({ path, format, binaryDigest: digest, reason: "no plugin descriptors in binary" })
     return { entries, blocklist }
   }
   for (const desc of plugins) {
@@ -442,7 +443,7 @@ async function probeClap(
     try {
       const init = await probe.send({ op: "init", path, plugin: desc.id }, timeoutMs)
       if (init.ok !== true) {
-        blocklist.push({ path, format: "clap", binaryDigest: digest, reason: String(init.error ?? "init failed") })
+        blocklist.push({ path, format, binaryDigest: digest, reason: String(init.error ?? "init failed") })
         await probe.close()
         continue
       }
@@ -452,8 +453,8 @@ async function probeClap(
       const layoutReason = unsupportedPortLayout(ports)
       if (layoutReason) {
         entries.push({
-          id: `clap:${pl.id ?? desc.id}`,
-          format: "clap",
+          id: `${format}:${pl.id ?? desc.id}`,
+          format,
           status: "unsupported",
           name: pl.name ?? desc.name ?? desc.id,
           vendor: pl.vendor ?? desc.vendor ?? "",
@@ -477,8 +478,8 @@ async function probeClap(
         const reason = String(act.error ?? "activate failed")
         if (act.code === "UNSUPPORTED" || /unsupported audio port layout/.test(reason)) {
           entries.push({
-            id: `clap:${pl.id ?? desc.id}`,
-            format: "clap",
+            id: `${format}:${pl.id ?? desc.id}`,
+            format,
             status: "unsupported",
             name: pl.name ?? desc.name ?? desc.id,
             vendor: pl.vendor ?? desc.vendor ?? "",
@@ -495,7 +496,7 @@ async function probeClap(
             reason,
           })
         } else {
-          blocklist.push({ path, format: "clap", binaryDigest: digest, reason })
+          blocklist.push({ path, format, binaryDigest: digest, reason })
         }
         await probe.close()
         continue
@@ -503,8 +504,8 @@ async function probeClap(
       await probe.send({ op: "deactivate" }, timeoutMs).catch(() => {})
       await probe.close()
       entries.push({
-        id: `clap:${pl.id ?? desc.id}`,
-        format: "clap",
+        id: `${format}:${pl.id ?? desc.id}`,
+        format,
         status: "ok",
         name: pl.name ?? desc.name ?? desc.id,
         vendor: pl.vendor ?? desc.vendor ?? "",
@@ -520,7 +521,7 @@ async function probeClap(
         features: Array.isArray(pl.features) ? pl.features : desc.features,
       })
     } catch (e) {
-      blocklist.push({ path, format: "clap", binaryDigest: digest, reason: failureReason(e, probe.proc) })
+      blocklist.push({ path, format, binaryDigest: digest, reason: failureReason(e, probe.proc) })
       await probe.close()
     }
   }
@@ -614,18 +615,37 @@ export async function scanPlugins(opts: ScanOptions = {}): Promise<Inventory> {
     path: r.path, format: "clap" as const, reason: r.reason,
   }))
   for (const file of clapFiles) {
-    const r = await probeClap(file, hostPath, timeoutMs, allowedRoots)
+    const r = await probeBinary("clap", file, hostPath, timeoutMs, allowedRoots)
     for (const e of r.entries) plugins.set(e.id, e)
     blocklist.push(...r.blocklist)
   }
 
   const vst3Seen = new Set<string>()
   const vst3: string[] = []
+  const vst3Roots = canonicalRootsOf(vst3Dirs)
   const bundleRoots = canonicalRootsOf([...vst3Dirs, ...lv2Dirs])
   for (const d of vst3Dirs) findBundles(d, ".vst3", vst3, vst3Seen, bundleRoots)
+  const vst3Host = hostPathFor("vst3", hostPath)
+  const vst3Trusted = new Set<string>()
   for (const b of vst3.sort()) {
-    const e = unsupportedVst3(b)
-    plugins.set(e.id, e)
+    if (!existsSync(vst3Host)) {
+      const e = unsupportedVst3(b)
+      plugins.set(e.id, e)
+      continue
+    }
+    let binary: string
+    try {
+      binary = assertTrustedBinary(vst3BundleBinary(b), vst3Roots)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      blocklist.push({ path: b, format: "vst3", reason: msg.replace(/^untrusted plugin path:\s*/, "") })
+      continue
+    }
+    const root = vst3Roots.find((r) => withinRoot(binary, r))
+    if (root) vst3Trusted.add(root)
+    const r = await probeBinary("vst3", binary, vst3Host, timeoutMs, vst3Roots)
+    for (const e of r.entries) plugins.set(e.id, e)
+    blocklist.push(...r.blocklist)
   }
 
   const lv2Seen = new Set<string>()
@@ -642,7 +662,7 @@ export async function scanPlugins(opts: ScanOptions = {}): Promise<Inventory> {
 
   const inventory: Inventory = {
     version: 1,
-    trustedRoots: allowedRoots,
+    trustedRoots: [...new Set([...allowedRoots, ...vst3Trusted])],
     updatedAt: new Date().toISOString(),
     plugins: [...plugins.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
     blocklist: blocklist.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),

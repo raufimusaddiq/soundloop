@@ -757,7 +757,7 @@ function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanR
     return { code: "UNSUPPORTED_LAYOUT", message: safeLayoutReason(text) ?? "unsupported audio port layout" }
   }
   if (text.startsWith("VST3 (C++) host not compiled:")) {
-    return { code: "UNSUPPORTED_FORMAT", message: "VST3 discovery only. This build processes CLAP plugins." }
+    return { code: "UNSUPPORTED_FORMAT", message: "VST3 discovery only: vst3-host is not built. Build it (buildPlugins) to process VST3 plugins." }
   }
   if (text.startsWith("LV2 host not built:")) {
     return { code: "UNSUPPORTED_FORMAT", message: "LV2 discovery only. This build processes CLAP plugins." }
@@ -792,7 +792,8 @@ function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanR
   if (text === "scan crashed" || text.startsWith("scan crashed (")) {
     return { code: "SCAN_CRASHED", message: "plugin scan crashed" }
   }
-  if (text.startsWith("dlopen failed:") || text.startsWith("LoadLibrary failed:") || text === "clap_entry.init failed" ||
+  if (text.startsWith("dlopen failed:") || text.startsWith("LoadLibrary failed:") || text === "clap_entry.init failed" || text === "InitDll failed" || text === "ModuleEntry failed" ||
+      text === "missing GetPluginFactory symbol" ||
       text === "create_plugin failed" || text === "plugin init failed") {
     return { code: "LOAD_FAILED", message: "plugin failed to load" }
   }
@@ -1538,9 +1539,9 @@ export class Soundloop {
       case "lab": {
         const entries = this.pluginRuntime().inventory?.plugins ?? []
         return { modeling, music: MUSIC_HELP, devices: deviceCatalog().map(d => d.type),
-          plugins: { host: "CLAP", detectionOnly: ["VST3", "LV2"], scanned: existsSync(this.pluginInventoryPath),
+          plugins: { host: "CLAP+VST3", detectionOnly: ["LV2"], scanned: existsSync(this.pluginInventoryPath),
             nativeHostInstalled: existsSync(this.pluginHostPath),
-            supportedEntries: entries.filter(entry => entry.format === "clap" && entry.status === "ok").length,
+            supportedEntries: entries.filter(entry => (entry.format === "clap" || entry.format === "vst3") && entry.status === "ok").length,
             inventoryEntries: entries.length, tools: ["plugins.scan", "plugins.list", "plugins.describe", "plugins.state", "freeze", "thaw"] },
           next: ["dsl", "probe", "script", "layers", "mix", "contribution", "review"] }
       }

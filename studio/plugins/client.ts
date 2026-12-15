@@ -14,7 +14,7 @@ import {
   type Bridge, type PluginErrorCode, type PluginExtensions, type PluginInfo, type PluginParamInfo,
   type PluginPortInfo, type PluginPorts, type PluginPreset,
 } from "./protocol.ts"
-import { defaultHostPath } from "./build.ts"
+import { defaultHostPath, hostPathFor } from "./build.ts"
 import { assertTrustedBinary, type Inventory } from "./scan.ts"
 import { resolveVerified } from "./resolve.ts"
 
@@ -411,7 +411,8 @@ export interface PluginDevice extends Device {
 
 function pluginIdOf(entry: PluginDeviceEntry): string {
   const id = String(entry.id ?? "")
-  if (id.startsWith("clap:")) return id.slice(5)
+  const m = /^(clap|vst3):/.exec(id)
+  if (m) return id.slice(m[0].length)
   return entry.pluginId ?? id
 }
 
@@ -430,7 +431,7 @@ interface WireEvent {
 }
 
 /**
- * Create a live plugin device backed by an isolated clap-host worker process.
+ * Create a live plugin device backed by an isolated clap-host / vst3-host worker process.
  * `params` values are CLAP native parameter values keyed by stable param id strings.
  */
 export function createPluginDevice(
@@ -453,7 +454,7 @@ export function createPluginDevice(
     trustedRoots: opts.trustedRoots,
   })
   const worker = new PluginWorker({
-    hostPath: opts.hostPath ?? defaultHostPath(),
+    hostPath: hostPathFor(verified.entry.format, opts.hostPath ?? defaultHostPath()),
     deviceId,
     pluginId: entry.id ?? pluginId,
     timeoutMs: opts.timeoutMs ?? 2000,

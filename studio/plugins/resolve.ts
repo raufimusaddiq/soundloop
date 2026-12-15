@@ -61,7 +61,8 @@ export function hashBinaryFile(path: string): string {
 
 function pluginIdOf(entry: { id: string; pluginId?: string }): string {
   const id = String(entry.id ?? "")
-  if (id.startsWith("clap:")) return id.slice(5)
+  const m = /^(clap|vst3):/.exec(id)
+  if (m) return id.slice(m[0].length)
   return entry.pluginId ?? id
 }
 
@@ -159,7 +160,7 @@ export function resolveVerified(
   const pluginId = pluginIdOf(entry)
   const deviceId = opts.deviceId ?? ""
   const errInfo = { device: deviceId || undefined, plugin: id }
-  if (entry.status === "unsupported" || (entry.format !== undefined && entry.format !== "clap")) {
+  if (entry.status === "unsupported" || (entry.format !== undefined && entry.format !== "clap" && entry.format !== "vst3")) {
     throw new PluginError(
       "UNSUPPORTED",
       `${deviceId ? `[device ${deviceId}, plugin ${id}] ` : `[plugin ${id}] `}${entry.reason ?? `unsupported format ${entry.format ?? "unknown"}`}`,
