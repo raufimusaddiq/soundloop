@@ -22,7 +22,7 @@ import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
-import { SAB_BYTES } from "./plugins/protocol.ts"
+import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
 import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
 import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote } from "./score.ts"
 import { keyNodeId, type Score, type Track } from "./types.ts"
@@ -348,6 +348,7 @@ interface PipelineEntry {
   isSource: boolean // consumes note events
   detOnly: boolean // renders into the detector buffer, not the audible one
   detectorEffect?: Device
+  aux?: Map<number, [Float32Array, Float32Array]> // requested CLAP output buses (aux taps)
   lanes: LaneState[]
   laneOffsetFrames: number
   sidechain?: SidechainState
@@ -1133,7 +1134,12 @@ interface RenderPrep {
   end: number
   keys: Map<string, string>
   memory: RenderMemoryPlan
+  /** aux tap id -> owning node, plugin device and CLAP output bus */
+  auxTaps: Map<string, { node: string; device: string; bus: number }>
 }
+
+/** Tap id of a multi-out plugin's auxiliary output bus: `aux:<deviceId>#<busIndex 1..7>`. */
+export const auxTapId = (device: string, bus: number): string => `aux:${device}#${bus}`
 
 function prepareRender(
   score: Score,
@@ -1149,21 +1155,32 @@ function prepareRender(
   const nodeById = new Map(graph.nodes.map((n): [string, GraphNode] => [n.id, n]))
   const primary = basePlan.tap
   const tapIds = [...new Set([primary, ...extraTaps])]
-  for (const id of tapIds)
-    if (!nodeById.has(id)) throw new Error(`tap: missing node ${id}`)
-  const tapLatency = new Map(tapIds.map((id): [string, number] => [id, msToFrames(nodeById.get(id)!.pathMs, sr)]))
+  const auxTaps = new Map<string, { node: string; device: string; bus: number }>()
+  for (const id of tapIds) {
+    const m = /^aux:(.+)#([0-9]+)$/.exec(id)
+    if (m) {
+      const bus = Number(m[2])
+      const node = graph.nodes.find((n) => n.inserts.some((d) => d.id === m[1] && d.type === "plugin"))
+      if (!node || !Number.isInteger(bus) || bus < 1 || bus >= MAX_OUT_BUSES) throw new Error(`tap: no plugin output bus ${id}`)
+      auxTaps.set(id, { node: node.id, device: m[1]!, bus })
+    } else if (!nodeById.has(id)) throw new Error(`tap: missing node ${id}`)
+  }
+  const nodeOfTap = (id: string): GraphNode => nodeById.get(auxTaps.get(id)?.node ?? id)!
+  const tapLatency = new Map(tapIds.map((id): [string, number] => [id, msToFrames(nodeOfTap(id).pathMs, sr)]))
   const maxLatency = tapIds.length ? Math.max(...tapIds.map((id) => tapLatency.get(id)!)) : 0
   const plan: BouncePlan = { ...basePlan, latencyFrames: tapLatency.get(primary)! }
   const firstByTap = new Map(tapIds.map((id): [string, number] => [id, plan.fromFrame + tapLatency.get(id)!]))
   const end = plan.untilFrame + maxLatency
   const keys = options.cache && options.omitAudioFrom === undefined
     ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame) : new Map<string, string>()
+  // A node owning an aux tap must run its plugin live: cached stems carry only the main mix.
+  for (const a of auxTaps.values()) keys.delete(a.node)
   const memory = planMemory(
     graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics,
   )
   return {
     score, options, basePlan, graph, nodeById, pluginOpts, tapIds, tapLatency,
-    maxLatency, plan, firstByTap, end, keys, memory,
+    maxLatency, plan, firstByTap, end, keys, memory, auxTaps,
   }
 }
 
@@ -1196,7 +1213,7 @@ async function runRender(
   prep: RenderPrep,
   consumer?: TapBlockConsumer,
 ): Promise<Record<string, DeviceTelemetry>> {
-  const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds } = prep
+  const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds, auxTaps } = prep
   const sr = basePlan.sampleRate
   const bpm = score.bpm
   const disposables: Device[] = []
@@ -1204,6 +1221,14 @@ async function runRender(
   try {
     options.signal?.throwIfAborted()
     const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments)
+    // Aux output buffers for multi-out plugins, one stereo block per requested bus.
+    const auxBufs = new Map<string, Map<number, [Float32Array, Float32Array]>>()
+    for (const a of auxTaps.values()) {
+      const pe = states.get(a.node)!.pipeline.find((p) => p.deviceId === a.device)!
+      pe.aux ??= new Map()
+      pe.aux.set(a.bus, [new Float32Array(BLOCK_FRAMES), new Float32Array(BLOCK_FRAMES)])
+      auxBufs.set(a.device, pe.aux)
+    }
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
     const hits = new Map<string, [Float32Array, Float32Array]>()
@@ -1358,6 +1383,7 @@ async function runRender(
           for (const pe of st.pipeline) {
             const paramEvents = deviceParamEvents(pe, blockStart, n)
             const ctx: DeviceContext = { bpm, sample: st.sample, transport }
+            if (pe.aux) ctx.aux = pe.aux
             if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
             const sc = pe.sidechain
             if (sc !== undefined) {
@@ -1444,6 +1470,16 @@ async function runRender(
           if (target) {
             target[0].set(L, blockStart)
             target[1].set(R, blockStart)
+          }
+        }
+        if (consumer) {
+          for (const [tid, a] of auxTaps) {
+            if (a.node !== id) continue
+            const first = firstByTap.get(tid)!
+            const lo = Math.max(blockStart, first)
+            const hi = Math.min(blockStart + n, first + plan.frames)
+            const [al, ar] = auxBufs.get(a.device)!.get(a.bus)!
+            if (lo < hi) consumer(tid, [al.subarray(lo - blockStart, hi - blockStart), ar.subarray(lo - blockStart, hi - blockStart)], lo - first)
           }
         }
         if (consumer && tapSet.has(id)) {

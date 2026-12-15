@@ -15,19 +15,30 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
 
 - One `clap-host` process **and** one worker thread per plugin device instance.
   A crash or hang kills only that child; the Bun process and other plugins survive.
-- Control messages are newline-delimited JSON. One bounded state limit
-  (`STATE_MAX_BYTES = 4 MiB` raw, base64 in the JSON line) applies end to end:
-  native `MAX_LINE`, bridge `REQ_MAX`/`RESP_MAX` and worker line limits are all
-  `STATE_B64_MAX + 64 KiB` (~5.66 MiB), so save and load accept the same states.
+- Control messages are newline-delimited JSON. Plugin state is bounded by
+  `STATE_MAX_BYTES = 64 MiB` raw. States up to `STATE_INLINE_MAX = 256 KiB`
+  travel base64 inline in the JSON line, so native `MAX_LINE`, bridge
+  `REQ_MAX`/`RESP_MAX` and worker line limits stay small
+  (`STATE_B64_MAX + 64 KiB`, ~415 KiB) and `read_line` never balloons. Larger
+  states move as raw binary files in a per-worker private temp dir
+  (`PluginWorker.stateDir`, `soundloop-state-<pid>-<rand>` under the OS temp dir,
+  passed to the host as `SOUNDLOOP_STATE_DIR`): `save_state {file}` replies
+  `{stateFile, bytes}`, `load_state {file}` reads it. The host only opens bare
+  file names (`[A-Za-z0-9._-]`, no leading dot, no separators) inside that dir.
+  Files are deleted right after each transfer and the dir is removed on
+  dispose, timeout, crash and worker exit. Anything over 64 MiB is
+  `STATE_TOO_LARGE` (save) or `STATE_TOO_LARGE` before reaching the host (load).
   Process audio is a length-prefixed binary frame on the same pipes:
-  `[u32 LE byteLen][n float32 L][n float32 R]` (byteLen = n*8).
+  request `[u32 LE byteLen][main L][main R]([sidechain L][sidechain R] when
+  `"sc":1`)`, response `[u32][L][R]` for each of the first `outBuses` output
+  buses (default 1: byte-for-byte the legacy single-bus frame).
 - Main <-> worker transport is a fixed SharedArrayBuffer (`protocol.ts`):
   16-word control block, one sequentially-reused request/response JSON region
-  (~5.66 MiB, enough for a 4 MiB state payload in base64), and 4096-frame stereo
-  audio (L/R fixed strides). Bounded, reused, no per-block allocation on the
+  (~415 KiB, an inline state in base64), and 8 stereo pairs of 4096-frame audio
+  (pair 0 = main in/out, pair 1 = sidechain in, pair b = output bus b). Bounded, reused, no per-block allocation on the
   transport path. Request and response share the region because the main thread
   blocks until it reads the response and the worker decodes the request before
-  writing the response. Keeping the SAB (~5.7 MiB total) below Bun/JSC's large
+  writing the response. Keeping the SAB (~0.7 MiB total) below Bun/JSC's large
   shared-array threshold avoids worker event-loop wake stalls under CPU load
   (the old ~11.3 MiB two-region SAB intermittently stalled timers/stdio for
   seconds; splitting into two 5.7 MiB SABs still stalled, total size matters).
@@ -70,8 +81,9 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
 the core `clap_plugin` lifecycle and queries these extensions:
 `clap.params` (ids, names, modules, ranges, defaults, values, stepped choices,
 automatable/hidden/readonly flags, flush), `clap.state` (save/load as bounded
-base64 streams, max 4 MiB), `clap.latency`, `clap.audio-ports` (reports all
-ports; processes main port, stereo or mono), `clap.note-ports` (reports plus
+base64 streams inline, binary temp files up to 64 MiB), `clap.latency`,
+`clap.audio-ports` (reports all ports plus `audioInBuses`/`audioOutBuses`
+summaries; processes main + sidechain inputs and up to 8 stereo/mono outputs), `clap.note-ports` (reports plus
 CLAP note events), and `clap.tail` (existence reported; not rendered).
 
 `process` accepts the score-style events from `DeviceContext.events`
@@ -80,10 +92,26 @@ in the current event list (only future offs are queued), with matching note
 IDs, so output is block-size invariant. Pending parameter changes are applied
 with a PARAM_VALUE flush before the block.
 
-Supported audio layouts: at most one main input and one main output port, each
-mono or stereo, and at least one audio output. Other layouts (>1 main in/out,
->2 channels, no output) are rejected: scan records the plugin with
-`status: "unsupported"` and `reason`, and activation returns `UNSUPPORTED`.
+Supported audio layouts: a main input plus an optional sidechain input (at most
+2 input ports) and 1..8 output ports (`MAX_OUT_BUSES = 8`), every port mono or
+stereo. Other layouts (>2 inputs, >8 outputs, >2 channels per port, no output)
+are rejected: scan records the plugin with `status: "unsupported"` and
+`reason`, and activation returns `UNSUPPORTED`. Scan, `plugins.list` and
+`plugins.describe` report `ports.audioInBuses {count, names, hasSidechain}` and
+`ports.audioOutBuses {count, names}`.
+
+Multi-bus use from a score:
+- **Sidechain**: a plugin device with `key: {track|bus|return, tap}` gets that
+  node's signal on input bus 1 (silence while the key is inactive); validation
+  rejects a `key` on a plugin without a second input bus. Without a `key` the
+  host feeds bus 1 zeros.
+- **Multi-out**: `DeviceContext.aux` (`Map<busIndex 1..7, [L, R]>`) receives the
+  auxiliary output buses; `bounce.ts` exposes them as taps
+  `auxTapId(deviceId, bus)` = `aux:<deviceId>#<bus>` (bounceDetailed /
+  analyzeTaps). Bus 0 stays the device's normal output, so single-bus plugins
+  and renders without aux taps send no extra fields and no extra bytes.
+  Aux taps are not routed into other tracks (shortcut: tap only; upgrade to
+  graph edges if aux buses must feed the mixer).
 `host/clap-host.c` emits that reason via `unsupportedPortLayout(ports)` in
 `scan.ts`.
 
@@ -94,14 +122,15 @@ license included at `vendor/clap/LICENSE`.
 
 | File | Purpose |
 |---|---|
-| `host/clap-host.c` | C CLAP host worker (gcc/clang on POSIX; MSVC `cl.exe`/gcc/clang on Windows); bounded JSON parser, 4 MiB state, layout check, Win32 `LoadLibraryW` + binary stdio |
+| `host/clap-host.c` | C CLAP host worker (gcc/clang on POSIX; MSVC `cl.exe`/gcc/clang on Windows); bounded JSON parser, 64 MiB state (inline <= 256 KiB, else temp file), multi-bus layout check, Win32 `LoadLibraryW` + binary stdio |
 | `host/protocol-test.c` | cross-platform protocol tests (`make sanitize` on POSIX; `buildProtocolTest()` on Windows/POSIX) |
 | `test-plugins/testsynth.c` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
 | `test-plugins/testgain.c` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
 | `test-plugins/manyparams.c` | `soundloop.manyparams` passthrough effect with 70 params (Unpaged metadata test); param 3 = check-mode switch (see below) |
 | `test-plugins/crash.c` | `soundloop.crash` passthrough; param crash(1)=1 segfaults, hang(2)=1 spins forever |
 | `test-plugins/scancrash.c` | `soundloop.scancrash` segfaults during `init` for blocklist tests |
-| `test-plugins/badlayout.c` | `soundloop.badlayout.*` unsupported port layouts (2 inputs, 6 channels) |
+| `test-plugins/badlayout.c` | `soundloop.badlayout.*` unsupported port layouts (3 inputs, 6 channels) |
+| `test-plugins/testmulti.c` | `soundloop.testmulti` 2 stereo inputs (main + sidechain ducking) / 3 stereo outputs (110/440/1760 Hz tones), params Duck(1), StateKiB(2) for large deterministic state |
 | `test-plugins/badinit.c` | `entry_init` fails and `entry_deinit` aborts if wrongly called |
 | `test-plugins/badversion.c` | incompatible CLAP version and aborting deinit/init |
 | `Makefile` | manual gcc build; `make sanitize` builds/runs protocol tests with `-fsanitize=address,undefined` |

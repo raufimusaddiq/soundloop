@@ -3,7 +3,7 @@ CC ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra
 INC := vendor/clap
 BUILD ?= ../../.soundloop/plugins-build
-PLUGINS := testsynth testgain crash scancrash badlayout badinit badversion manyparams
+PLUGINS := testsynth testgain crash scancrash badlayout badinit badversion manyparams testmulti
 
 UNAME_S := $(shell uname -s 2>/dev/null)
 ifeq ($(OS),Windows_NT)

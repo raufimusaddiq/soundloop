@@ -9,7 +9,7 @@ import { dirname, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 
 export const PLUGIN_SOURCE_DIR = dirname(fileURLToPath(import.meta.url)) // studio/plugins
-export const TEST_PLUGINS = ["testsynth", "testgain", "crash", "scancrash", "badlayout", "badinit", "badversion", "manyparams"] as const
+export const TEST_PLUGINS = ["testsynth", "testgain", "crash", "scancrash", "badlayout", "badinit", "badversion", "manyparams", "testmulti"] as const
 export type TestPluginName = (typeof TEST_PLUGINS)[number]
 export const HOST_BINARY_NAME = process.platform === "win32" ? "clap-host.exe" : "clap-host"
 

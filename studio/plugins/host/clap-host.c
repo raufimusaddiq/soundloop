@@ -40,11 +40,15 @@ static char *xstrdup(const char *s) {
   return p;
 }
 
-/* 4 MiB raw state limit end to end: base64 is 4*ceil(n/3) and the JSON
- * control line carries it plus a small header. */
-#define MAX_STATE (4u * 1024u * 1024u)
-#define MAX_STATE_B64 (4u * ((MAX_STATE + 2u) / 3u))
+/* State: up to 64 MiB raw. States <= STATE_INLINE_MAX travel base64 inside the
+ * JSON control line (so MAX_LINE stays small and read_line never balloons);
+ * larger ones move as binary files in SOUNDLOOP_STATE_DIR (see op_*_state). */
+#define MAX_STATE (64u * 1024u * 1024u)
+#define STATE_INLINE_MAX (256u * 1024u)
+#define MAX_STATE_B64 (4u * ((STATE_INLINE_MAX + 2u) / 3u))
 #define MAX_LINE (MAX_STATE_B64 + 64u * 1024u)
+#define MAX_IN_BUSES 2   /* main + optional sidechain */
+#define MAX_OUT_BUSES 8
 #define MAX_PENDING_OFFS 4096
 /* Reserve room for all pending offs plus on/off pairs for a full request. */
 #define MAX_REQUEST_EVENTS 1024
@@ -436,12 +440,14 @@ typedef struct HostState {
   int processing;
   double sample_rate;
   uint32_t max_frames;
-  uint32_t in_channels;
-  uint32_t out_channels;
+  uint32_t in_ch[MAX_IN_BUSES];
+  uint32_t out_ch[MAX_OUT_BUSES];
   uint32_t audio_in_ports;
   uint32_t audio_out_ports;
-  float *inL, *inR, *outL, *outR;
-  float *in_ptrs[2], *out_ptrs[2];
+  /* One pool: channel c lives at pool + c * max_frames. Input buses use
+   * channels 0..2*MAX_IN_BUSES-1, output buses follow. */
+  float *pool;
+  float *in_ptrs[MAX_IN_BUSES][2], *out_ptrs[MAX_OUT_BUSES][2];
   union Ev *events;
   PendingOff offs[MAX_PENDING_OFFS];
   int noffs;
@@ -556,8 +562,7 @@ static void close_binary(void) {
   H.entry = NULL; H.factory = NULL;
   H.params = NULL; H.state = NULL; H.latency = NULL;
   H.audio_ports = NULL; H.note_ports = NULL; H.tail = NULL;
-  free(H.inL); free(H.inR); free(H.outL); free(H.outR);
-  H.inL = H.inR = H.outL = H.outR = NULL;
+  free(H.pool); H.pool = NULL;
   free(H.events); H.events = NULL;
   H.noffs = 0;
   H.clock = 0;
@@ -727,6 +732,23 @@ static void print_params(void) {
   putchar(']');
 }
 
+/* Bus summary for describe/scan: count, port names and (inputs) whether a
+ * second input bus exists for the sidechain. */
+static void print_buses(int is_in) {
+  uint32_t n = H.audio_ports ? H.audio_ports->count(H.plugin, is_in == 1) : 0;
+  printf("{\"count\":%u,\"names\":[", n);
+  for (uint32_t i = 0; i < n && i < 32; i++) {
+    clap_audio_port_info_t info;
+    memset(&info, 0, sizeof(info));
+    if (i > 0) putchar(',');
+    if (H.audio_ports->get(H.plugin, i, is_in == 1, &info)) print_json_str(info.name);
+    else print_json_str("");
+  }
+  putchar(']');
+  if (is_in) printf(",\"hasSidechain\":%s", n >= 2 ? "true" : "false");
+  putchar('}');
+}
+
 static void print_ports(void) {
   putchar('{');
   print_key("audioInputs"); putchar('[');
@@ -765,6 +787,8 @@ static void print_ports(void) {
     }
   }
   fputs("],", stdout);
+  print_key("audioInBuses"); print_buses(1); putchar(',');
+  print_key("audioOutBuses"); print_buses(0); putchar(',');
   print_key("noteInputs");
   printf("%u", H.note_ports ? H.note_ports->count(H.plugin, true) : 0);
   putchar(','); print_key("noteOutputs");
@@ -793,25 +817,17 @@ static void print_extensions(void) {
 static int ensure_buffers(uint32_t maxFrames) {
   if (maxFrames > MAX_FRAMES_CAP) maxFrames = MAX_FRAMES_CAP;
   if (maxFrames < 1) maxFrames = 1;
-  if (H.inL && H.max_frames >= maxFrames) return 0;
-  free(H.inL); free(H.inR); free(H.outL); free(H.outR);
-  H.inL = H.inR = H.outL = H.outR = NULL;
+  if (H.pool && H.max_frames >= maxFrames) return 0;
+  free(H.pool);
+  H.pool = NULL;
   H.max_frames = 0;
-  size_t bytes = (size_t)maxFrames * sizeof(float);
-  H.inL = malloc(bytes); H.inR = malloc(bytes);
-  H.outL = malloc(bytes); H.outR = malloc(bytes);
-  if (!H.inL || !H.inR || !H.outL || !H.outR) {
-    free(H.inL); free(H.inR); free(H.outL); free(H.outR);
-    H.inL = H.inR = H.outL = H.outR = NULL;
-    H.max_frames = 0;
-    return -1;
-  }
+  H.pool = malloc((size_t)maxFrames * sizeof(float) * (2 * MAX_IN_BUSES + 2 * MAX_OUT_BUSES));
+  if (!H.pool) return -1;
   H.max_frames = maxFrames;
   if (!H.events) {
     H.events = malloc(sizeof(union Ev) * MAX_EVENTS);
     if (!H.events) {
-      free(H.inL); free(H.inR); free(H.outL); free(H.outR);
-      H.inL = H.inR = H.outL = H.outR = NULL;
+      free(H.pool); H.pool = NULL;
       H.max_frames = 0;
       return -1;
     }
@@ -819,16 +835,16 @@ static int ensure_buffers(uint32_t maxFrames) {
   return 0;
 }
 
-/* Minimum supported layout: at most one main input and one main output port,
- * each mono or stereo, and at least one audio output. Anything else is
- * rejected by scan (status unsupported) and again at activation. */
+/* Supported layout: a main input plus an optional sidechain input (<= 2
+ * input buses) and 1..8 output buses, every bus mono or stereo. Anything else
+ * is rejected by scan (status unsupported) and again at activation. */
 static int check_layout(char *reason, size_t sz) {
-  if (H.audio_in_ports > 1) {
-    snprintf(reason, sz, "unsupported audio port layout: %u input ports (at most 1 supported)", H.audio_in_ports);
+  if (H.audio_in_ports > MAX_IN_BUSES) {
+    snprintf(reason, sz, "unsupported audio port layout: %u input ports (at most 2 supported)", H.audio_in_ports);
     return -1;
   }
-  if (H.audio_out_ports > 1) {
-    snprintf(reason, sz, "unsupported audio port layout: %u output ports (at most 1 supported)", H.audio_out_ports);
+  if (H.audio_out_ports > MAX_OUT_BUSES) {
+    snprintf(reason, sz, "unsupported audio port layout: %u output ports (at most 8 supported)", H.audio_out_ports);
     return -1;
   }
   if (H.audio_out_ports < 1) {
@@ -910,19 +926,17 @@ static int op_init(const JVal *req, char *plugin_id_out, size_t outsz) {
   H.tail = (const clap_plugin_tail_t *)pl->get_extension(pl, CLAP_EXT_TAIL);
   H.audio_in_ports = H.audio_ports ? H.audio_ports->count(pl, true) : 0;
   H.audio_out_ports = H.audio_ports ? H.audio_ports->count(pl, false) : 0;
-  H.in_channels = 2;
-  H.out_channels = 2;
-  if (H.audio_ports && H.audio_in_ports > 0) {
-    clap_audio_port_info_t pi;
-    memset(&pi, 0, sizeof(pi));
-    if (H.audio_ports->get(pl, 0, true, &pi) && pi.channel_count >= 1 && pi.channel_count <= 2)
-      H.in_channels = pi.channel_count;
-  }
-  if (H.audio_ports && H.audio_out_ports > 0) {
-    clap_audio_port_info_t pi;
-    memset(&pi, 0, sizeof(pi));
-    if (H.audio_ports->get(pl, 0, false, &pi) && pi.channel_count >= 1 && pi.channel_count <= 2)
-      H.out_channels = pi.channel_count;
+  for (uint32_t i = 0; i < MAX_IN_BUSES; i++) H.in_ch[i] = 2;
+  for (uint32_t i = 0; i < MAX_OUT_BUSES; i++) H.out_ch[i] = 2;
+  for (int is_in = 1; is_in >= 0 && H.audio_ports; is_in--) {
+    uint32_t n = is_in ? H.audio_in_ports : H.audio_out_ports;
+    uint32_t cap = is_in ? MAX_IN_BUSES : MAX_OUT_BUSES;
+    for (uint32_t i = 0; i < n && i < cap; i++) {
+      clap_audio_port_info_t pi;
+      memset(&pi, 0, sizeof(pi));
+      if (H.audio_ports->get(pl, i, is_in == 1, &pi) && pi.channel_count >= 1 && pi.channel_count <= 2)
+        (is_in ? H.in_ch : H.out_ch)[i] = pi.channel_count;
+    }
   }
   H.clock = 0;
   H.noffs = 0;
@@ -1040,32 +1054,64 @@ static void queue_off(int64_t time, int16_t key, double velocity, int32_t note_i
   H.noffs++;
 }
 
+/* Discard one length-prefixed audio frame so the stream stays in sync. */
+static void drain_audio(void) {
+  uint32_t len = 0;
+  if (read_exact(&len, 4) == 0 && len <= (size_t)MAX_FRAMES_CAP * 8 * MAX_IN_BUSES) {
+    char *tmp = malloc(len ? len : 1);
+    if (tmp) { read_exact(tmp, len); free(tmp); }
+  }
+}
+
+/* Request audio frame: u32 byte count, then main L,R [+ sidechain L,R when
+ * "sc":1]. Response frame: u32 byte count, then L,R for each of the first
+ * "outBuses" (default 1) output buses. One bus in, one bus out is the legacy
+ * framing, byte for byte. */
 static int op_process(const JVal *req) {
   if (!H.plugin || !H.active) { write_err("NOT_ACTIVE", "plugin not active"); return 0; }
   uint32_t frames = (uint32_t)jnum(req, "frames", 0);
   if (frames < 1 || frames > H.max_frames || frames > MAX_FRAMES_CAP) {
-    /* drain audio frame so stream stays in sync */
-    uint32_t len = 0;
-    if (read_exact(&len, 4) == 0 && len <= (size_t)MAX_FRAMES_CAP * 8) {
-      char *tmp = malloc(len ? len : 1);
-      if (tmp) { read_exact(tmp, len); free(tmp); }
-    }
+    drain_audio();
     write_err("BAD_REQUEST", "invalid frame count");
     return 0;
   }
+  const int sc = jnum(req, "sc", 0) != 0;
+  const double nout_d = jnum(req, "outBuses", 1);
+  if ((sc && H.audio_in_ports < 2) || !(nout_d >= 1 && nout_d <= (double)H.audio_out_ports)) {
+    drain_audio();
+    write_err("BAD_REQUEST", "invalid audio bus request");
+    return 0;
+  }
+  const uint32_t nout = (uint32_t)nout_d;
+  const uint32_t mf = H.max_frames;
+  for (uint32_t b = 0; b < MAX_IN_BUSES; b++) {
+    H.in_ptrs[b][0] = H.pool + (size_t)(2 * b) * mf;
+    H.in_ptrs[b][1] = H.pool + (size_t)(2 * b + 1) * mf;
+  }
+  for (uint32_t b = 0; b < MAX_OUT_BUSES; b++) {
+    H.out_ptrs[b][0] = H.pool + (size_t)(2 * MAX_IN_BUSES + 2 * b) * mf;
+    H.out_ptrs[b][1] = H.pool + (size_t)(2 * MAX_IN_BUSES + 2 * b + 1) * mf;
+  }
   uint32_t len = 0;
   if (read_exact(&len, 4) != 0) return -1;
-  if (len != frames * 8) {
+  if (len != frames * 8 * (sc ? 2u : 1u)) {
     /* drain to resync */
-    if (len <= (size_t)MAX_FRAMES_CAP * 8) {
+    if (len <= (size_t)MAX_FRAMES_CAP * 8 * MAX_IN_BUSES) {
       char *tmp = malloc(len ? len : 1);
       if (tmp) { read_exact(tmp, len); free(tmp); }
     }
     write_err("BAD_REQUEST", "bad audio frame length");
     return 0;
   }
-  if (read_exact(H.inL, (size_t)frames * 4) != 0) return -1;
-  if (read_exact(H.inR, (size_t)frames * 4) != 0) return -1;
+  if (read_exact(H.in_ptrs[0][0], (size_t)frames * 4) != 0) return -1;
+  if (read_exact(H.in_ptrs[0][1], (size_t)frames * 4) != 0) return -1;
+  if (sc) {
+    if (read_exact(H.in_ptrs[1][0], (size_t)frames * 4) != 0) return -1;
+    if (read_exact(H.in_ptrs[1][1], (size_t)frames * 4) != 0) return -1;
+  } else if (H.audio_in_ports >= 2) {
+    memset(H.in_ptrs[1][0], 0, (size_t)frames * 4);
+    memset(H.in_ptrs[1][1], 0, (size_t)frames * 4);
+  }
 
   /* pending param changes in request */
   JVal *params = jget(req, "params");
@@ -1313,31 +1359,21 @@ static int op_process(const JVal *req) {
   out.iface.ctx = &out;
   out.iface.try_push = outlist_push;
 
-  int in_mono = H.in_channels == 1;
-  int out_mono = H.out_channels == 1;
-  if (in_mono) {
-    /* keep buffer; mono uses only inL */
-    (void)H.inR;
+  clap_audio_buffer_t abuf_in[MAX_IN_BUSES], abuf_out[MAX_OUT_BUSES];
+  memset(abuf_in, 0, sizeof(abuf_in));
+  memset(abuf_out, 0, sizeof(abuf_out));
+  const uint32_t n_in = H.audio_in_ports < MAX_IN_BUSES ? H.audio_in_ports : MAX_IN_BUSES;
+  const uint32_t n_out = H.audio_out_ports < MAX_OUT_BUSES ? H.audio_out_ports : MAX_OUT_BUSES;
+  for (uint32_t b = 0; b < n_in; b++) {
+    abuf_in[b].data32 = H.in_ptrs[b];
+    abuf_in[b].channel_count = H.in_ch[b];
   }
-  if (out_mono) {
-    /* use outL only; outR zeroed below */
+  for (uint32_t b = 0; b < n_out; b++) {
+    abuf_out[b].data32 = H.out_ptrs[b];
+    abuf_out[b].channel_count = H.out_ch[b];
+    memset(H.out_ptrs[b][0], 0, (size_t)frames * 4);
+    memset(H.out_ptrs[b][1], 0, (size_t)frames * 4);
   }
-  H.in_ptrs[0] = H.inL;
-  H.in_ptrs[1] = H.inR;
-  H.out_ptrs[0] = H.outL;
-  H.out_ptrs[1] = H.outR;
-  memset(H.outL, 0, (size_t)frames * 4);
-  memset(H.outR, 0, (size_t)frames * 4);
-
-  clap_audio_buffer_t abuf_in, abuf_out;
-  memset(&abuf_in, 0, sizeof(abuf_in));
-  memset(&abuf_out, 0, sizeof(abuf_out));
-  abuf_in.data32 = H.in_ptrs;
-  abuf_in.channel_count = (uint32_t)(in_mono ? 1 : 2);
-  abuf_in.constant_mask = 0;
-  abuf_out.data32 = H.out_ptrs;
-  abuf_out.channel_count = (uint32_t)(out_mono ? 1 : 2);
-  abuf_out.constant_mask = 0;
 
   /* Musical transport: merge the request's transport object into the sticky
    * host transport, then hand it to the plugin on every process() call. */
@@ -1365,10 +1401,10 @@ static int op_process(const JVal *req) {
   proc.steady_time = block_start;
   proc.frames_count = frames;
   proc.transport = &H.tr;
-  proc.audio_inputs = H.audio_in_ports > 0 ? &abuf_in : NULL;
-  proc.audio_inputs_count = H.audio_in_ports > 0 ? 1 : 0;
-  proc.audio_outputs = H.audio_out_ports > 0 ? &abuf_out : NULL;
-  proc.audio_outputs_count = H.audio_out_ports > 0 ? 1 : 0;
+  proc.audio_inputs = n_in > 0 ? abuf_in : NULL;
+  proc.audio_inputs_count = n_in;
+  proc.audio_outputs = n_out > 0 ? abuf_out : NULL;
+  proc.audio_outputs_count = n_out;
   proc.in_events = &in.iface;
   proc.out_events = &out.iface;
 
@@ -1378,14 +1414,14 @@ static int op_process(const JVal *req) {
     write_err("PROCESS_FAILED", "plugin process returned error");
     return 0;
   }
-  if (out_mono) {
-    memcpy(H.outR, H.outL, (size_t)frames * 4);
-  }
   fputs("{\"ok\":true}\n", stdout);
-  uint32_t olen = frames * 8;
+  uint32_t olen = frames * 8 * nout;
   fwrite(&olen, 4, 1, stdout);
-  fwrite(H.outL, 4, frames, stdout);
-  fwrite(H.outR, 4, frames, stdout);
+  for (uint32_t b = 0; b < nout; b++) {
+    if (H.out_ch[b] == 1) memcpy(H.out_ptrs[b][1], H.out_ptrs[b][0], (size_t)frames * 4);
+    fwrite(H.out_ptrs[b][0], 4, frames, stdout);
+    fwrite(H.out_ptrs[b][1], 4, frames, stdout);
+  }
   fflush(stdout);
   return 0;
 }
@@ -1616,10 +1652,10 @@ static int op_load_preset(const JVal *req) {
   return 0;
 }
 
-typedef struct MemStream { uint8_t *buf; size_t len; size_t cap; size_t pos; int err; } MemStream;
+typedef struct MemStream { uint8_t *buf; size_t len; size_t cap; size_t pos; int err; int too_big; } MemStream;
 static int64_t CLAP_ABI ostream_write(const clap_ostream_t *s, const void *buf, uint64_t size) {
   MemStream *m = (MemStream *)s->ctx;
-  if (size > MAX_STATE || m->len + size > MAX_STATE) { m->err = 1; return -1; }
+  if (size > MAX_STATE || m->len + size > MAX_STATE) { m->err = 1; m->too_big = 1; return -1; }
   if (m->len + size > m->cap) {
     size_t cap = m->cap ? m->cap : 256;
     while (cap < m->len + size) cap *= 2;
@@ -1640,41 +1676,120 @@ static int64_t CLAP_ABI istream_read(const clap_istream_t *s, void *buf, uint64_
   return (int64_t)size;
 }
 
-static int op_save_state(void) {
+/* Large state moves as a binary file inside SOUNDLOOP_STATE_DIR (a private
+ * per-worker temp dir). Requests name a bare file; anything with a path
+ * separator, a leading dot or odd characters is refused. */
+static char *state_dir;
+
+static void init_state_dir(void) {
+#ifdef _WIN32
+  wchar_t w[1024];
+  DWORD n = GetEnvironmentVariableW(L"SOUNDLOOP_STATE_DIR", w, 1024);
+  if (n == 0 || n >= 1024) return;
+  int u = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+  if (u <= 0) return;
+  state_dir = malloc((size_t)u);
+  if (state_dir && WideCharToMultiByte(CP_UTF8, 0, w, -1, state_dir, u, NULL, NULL) <= 0) { free(state_dir); state_dir = NULL; }
+#else
+  const char *d = getenv("SOUNDLOOP_STATE_DIR");
+  if (d && *d) state_dir = xstrdup(d);
+#endif
+}
+
+static FILE *open_state_file(const char *name, const char *mode) {
+  if (!state_dir || !name || !*name || strlen(name) > 64 || name[0] == '.') return NULL;
+  for (const char *c = name; *c; c++)
+    if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' || *c == '.'))
+      return NULL;
+  size_t n = strlen(state_dir) + strlen(name) + 2;
+  char *path = malloc(n);
+  if (!path) return NULL;
+  snprintf(path, n, "%s/%s", state_dir, name);
+  FILE *f = NULL;
+#ifdef _WIN32
+  int wl = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+  wchar_t *wp = wl > 0 ? (wchar_t *)malloc((size_t)wl * sizeof(wchar_t)) : NULL;
+  if (wp && MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, wl) > 0) {
+    wchar_t wm[4] = {0};
+    for (int i = 0; mode[i] && i < 3; i++) wm[i] = (wchar_t)mode[i];
+    f = _wfopen(wp, wm);
+  }
+  free(wp);
+#else
+  f = fopen(path, mode);
+#endif
+  free(path);
+  return f;
+}
+
+static int op_save_state(const JVal *req) {
   if (!H.plugin || !H.state) { write_err("UNSUPPORTED", "no state extension"); return 0; }
+  const char *file = jstr(req, "file");
   MemStream m; memset(&m, 0, sizeof(m));
   clap_ostream_t os;
   os.ctx = &m;
   os.write = ostream_write;
   if (!H.state->save(H.plugin, &os) || m.err) {
     free(m.buf);
-    write_err("STATE_FAILED", "plugin state save failed");
+    if (m.too_big) write_err("STATE_TOO_LARGE", "plugin state exceeds 64 MiB");
+    else write_err("STATE_FAILED", "plugin state save failed");
     return 0;
   }
-  size_t blen = 0;
-  char *b64 = b64encode(m.buf, m.len, &blen);
+  if (m.len <= STATE_INLINE_MAX) {
+    size_t blen = 0;
+    char *b64 = b64encode(m.buf, m.len, &blen);
+    size_t bytes = m.len;
+    free(m.buf);
+    if (!b64) { write_err("OOM", "state encode failed"); return 0; }
+    fputs("{\"ok\":true,\"state\":\"", stdout);
+    fwrite(b64, 1, blen, stdout);
+    printf("\",\"bytes\":%zu}\n", bytes);
+    fflush(stdout);
+    free(b64);
+    return 0;
+  }
+  FILE *f = file ? open_state_file(file, "wb") : NULL;
+  if (!f) {
+    free(m.buf);
+    write_err("STATE_TOO_LARGE", "state exceeds inline limit and no state file channel is available");
+    return 0;
+  }
+  int ok = fwrite(m.buf, 1, m.len, f) == m.len;
+  ok = (fclose(f) == 0) && ok;
+  size_t bytes = m.len;
   free(m.buf);
-  if (!b64) { write_err("OOM", "state encode failed"); return 0; }
-  if (blen > MAX_STATE_B64) { free(b64); write_err("STATE_FAILED", "state too large"); return 0; }
-  size_t b64len = strlen(b64);
-  fputs("{\"ok\":true,\"state\":\"", stdout);
-  fwrite(b64, 1, b64len, stdout);
-  fputs("\"}\n", stdout);
+  if (!ok) { write_err("STATE_FAILED", "state file write failed"); return 0; }
+  printf("{\"ok\":true,\"stateFile\":\"%s\",\"bytes\":%zu}\n", file, bytes);
   fflush(stdout);
-  free(b64);
   return 0;
 }
 
 static int op_load_state(const JVal *req) {
   if (!H.plugin || !H.state) { write_err("UNSUPPORTED", "no state extension"); return 0; }
   const char *b64 = jstr(req, "state");
-  if (!b64) { write_err("BAD_REQUEST", "missing state"); return 0; }
-  size_t n = strlen(b64);
-  if (n > MAX_STATE_B64) { write_err("BAD_REQUEST", "state too large"); return 0; }
+  const char *file = jstr(req, "file");
+  uint8_t *raw = NULL;
   size_t rawlen = 0;
-  uint8_t *raw = b64decode(b64, n, &rawlen);
-  if (!raw) { write_err("BAD_REQUEST", "invalid base64"); return 0; }
-  if (rawlen > MAX_STATE) { free(raw); write_err("BAD_REQUEST", "state too large"); return 0; }
+  if (file) {
+    FILE *f = open_state_file(file, "rb");
+    if (!f) { write_err("BAD_REQUEST", "state file unavailable"); return 0; }
+    long sz = -1;
+    if (fseek(f, 0, SEEK_END) == 0) sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); write_err("STATE_FAILED", "state file unreadable"); return 0; }
+    if ((unsigned long)sz > MAX_STATE) { fclose(f); write_err("STATE_TOO_LARGE", "state exceeds 64 MiB"); return 0; }
+    rawlen = (size_t)sz;
+    raw = malloc(rawlen ? rawlen : 1);
+    if (!raw) { fclose(f); write_err("OOM", "state buffer allocation failed"); return 0; }
+    size_t got = fread(raw, 1, rawlen, f);
+    fclose(f);
+    if (got != rawlen) { free(raw); write_err("STATE_FAILED", "state file short read"); return 0; }
+  } else {
+    if (!b64) { write_err("BAD_REQUEST", "missing state"); return 0; }
+    size_t n = strlen(b64);
+    if (n > MAX_STATE_B64) { write_err("BAD_REQUEST", "state too large for inline transfer"); return 0; }
+    raw = b64decode(b64, n, &rawlen);
+    if (!raw) { write_err("BAD_REQUEST", "invalid base64"); return 0; }
+  }
   MemStream m; memset(&m, 0, sizeof(m));
   m.buf = raw; m.len = rawlen;
   clap_istream_t is;
@@ -1736,6 +1851,7 @@ int main(void) {
   setvbuf(stdout, NULL, _IOFBF, 65536);
   init_host_struct();
   init_transport();
+  init_state_dir();
   char *line = NULL;
   size_t cap = 0;
   for (;;) {
@@ -1779,7 +1895,7 @@ int main(void) {
     else if (strcmp(op, "params") == 0) op_params();
     else if (strcmp(op, "get_param") == 0) op_get_param(req);
     else if (strcmp(op, "set_param") == 0) op_set_param(req);
-    else if (strcmp(op, "save_state") == 0) op_save_state();
+    else if (strcmp(op, "save_state") == 0) op_save_state(req);
     else if (strcmp(op, "load_state") == 0) op_load_state(req);
     else if (strcmp(op, "list_presets") == 0) op_list_presets(req);
     else if (strcmp(op, "load_preset") == 0) op_load_preset(req);
@@ -1794,5 +1910,6 @@ int main(void) {
   }
   close_binary();
   free(line);
+  free(state_dir);
   return 0;
 }

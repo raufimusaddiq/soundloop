@@ -738,7 +738,7 @@ function safeLayoutReason(raw: string): string | null {
       raw === "unsupported audio port layout: malformed audio-ports metadata" ||
       raw === "unsupported audio port layout: no audio output port" ||
       raw === "unsupported audio port layout: failed to read port info") return raw
-  if (/^unsupported audio port layout: [0-9]+ (input|output) ports \(at most 1 supported\)$/.test(raw))
+  if (/^unsupported audio port layout: [0-9]+ (input|output) ports \(at most [0-9]+ supported\)$/.test(raw))
     return raw
   if (/^unsupported audio port layout: (input|output) port has [0-9]+ channels \(only mono\/stereo supported\)$/.test(raw))
     return raw

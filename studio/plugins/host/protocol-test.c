@@ -28,6 +28,25 @@ static void append(char *buf, size_t cap, size_t *len, const char *s) {
   *len += n;
 }
 
+/* Binary-safe: strlen-based append() truncates at the first NUL. */
+static void append_n(char *buf, size_t cap, size_t *len, const void *data, size_t n) {
+  if (*len + n >= cap) { fprintf(stderr, "input overflow\n"); exit(2); }
+  memcpy(buf + *len, data, n);
+  *len += n;
+}
+
+/* strstr that crosses NULs (replies can follow a binary audio frame on the same "line"). */
+static int mem_has(const char *hay, size_t n, const char *needle) {
+  size_t m = strlen(needle);
+  for (size_t i = 0; i + m <= n; i++) if (memcmp(hay + i, needle, m) == 0) return 1;
+  return 0;
+}
+
+static void append_u32(char *buf, size_t cap, size_t *len, uint32_t v) {
+  unsigned char b[4] = { (unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16), (unsigned char)(v >> 24) };
+  append_n(buf, cap, len, b, 4);
+}
+
 static void append_json_escaped(char *buf, size_t cap, size_t *len, const char *s) {
   for (const char *p = s; *p; p++) {
     if (*p == '\\' || *p == '"') {
@@ -92,8 +111,8 @@ int main(int argc, char **argv) {
       "{\"offset\":1,\"noteExpr\":\"pan\",\"pitch\":60,\"value\":0.25},"
       "{\"offset\":2,\"noteExpr\":\"pressure\",\"pitch\":60,\"value\":0.7}],"
       "\"params\":[],\"paramEvents\":[]}\n");
-    append(input, sizeof(input), &len, "\x20\x00\x00\x00"); /* 4-byte LE length: 32 */
-    for (int i = 0; i < 32; i++) append(input, sizeof(input), &len, "\x00");
+    append_u32(input, sizeof(input), &len, 32); /* 4-byte LE length: 32 */
+    for (int i = 0; i < 32; i++) append_n(input, sizeof(input), &len, "\x00", 1);
     append(input, sizeof(input), &len, "{\"op\":\"save_state\"}\n");
     append(input, sizeof(input), &len, "{\"op\":\"deactivate\"}\n");
     append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
@@ -106,9 +125,26 @@ int main(int argc, char **argv) {
     append(input, sizeof(input), &len, "{\"op\":\"list_presets\"}\n");
     append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
   }
+  if (argc >= 7) {
+    /* testmulti: 2 stereo inputs (main + sidechain), 3 stereo outputs. */
+    append(input, sizeof(input), &len, "{\"op\":\"init\",\"path\":\"");
+    append_json_escaped(input, sizeof(input), &len, argv[6]);
+    append(input, sizeof(input), &len, "\",\"plugin\":\"soundloop.testmulti\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"activate\",\"sampleRate\":48000,\"maxFrames\":64}\n");
+    /* 4 frames, sidechain + 3 output buses: in = 4*8*2 = 64 bytes, out = 4*8*3 = 96 bytes */
+    append(input, sizeof(input), &len, "{\"op\":\"process\",\"frames\":4,\"sc\":1,\"outBuses\":3,\"events\":[],\"params\":[],\"paramEvents\":[]}\n");
+    append_u32(input, sizeof(input), &len, 64);
+    for (int i = 0; i < 64; i++) append_n(input, sizeof(input), &len, "\x01", 1);
+    /* more buses than the plugin's 3 outputs: rejected, audio frame drained to stay in sync */
+    append(input, sizeof(input), &len, "{\"op\":\"process\",\"frames\":4,\"outBuses\":4,\"events\":[],\"params\":[],\"paramEvents\":[]}\n");
+    append_u32(input, sizeof(input), &len, 32);
+    for (int i = 0; i < 32; i++) append_n(input, sizeof(input), &len, "\x01", 1);
+    append(input, sizeof(input), &len, "{\"op\":\"deactivate\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
+  }
   append(input, sizeof(input), &len, "{\"op\":\"quit\"}\n");
 
-  char out[32768];
+  char out[131072];
   size_t olen = 0;
   int status = 0;
   int ok = 0;
@@ -197,7 +233,13 @@ int main(int argc, char **argv) {
 #endif
   int bad_replies = 0, pongs = 0, load_failed = 0;
   int supported_true = 0, supported_false = 0, bright = 0;
-  for (char *line = strtok(out, "\n"); line; line = strtok(NULL, "\n")) {
+  int multi_buses = mem_has(out, olen, "\"audioOutBuses\":{\"count\":3") && mem_has(out, olen, "\"hasSidechain\":true");
+  int multi_bad_bus = mem_has(out, olen, "invalid audio bus request");
+  for (size_t ls = 0, i = 0; i <= olen; i++) {
+    if (i < olen && out[i] != '\n') continue;
+    out[i] = 0;
+    char *line = out + ls;
+    ls = i + 1;
     if (strstr(line, "\"code\":\"BAD_REQUEST\"")) bad_replies++;
     if (strstr(line, "\"pong\":true")) pongs++;
     if (strstr(line, "\"code\":\"LOAD_FAILED\"")) load_failed++;
@@ -206,7 +248,7 @@ int main(int argc, char **argv) {
     if (strstr(line, "bright-lead")) bright++;
   }
   int expect_pings = 6 + (argc >= 3 ? 1 : 0) + (argc >= 4 ? 1 : 0) +
-                    (argc >= 5 ? 2 : 0) + (argc >= 6 ? 1 : 0);
+                    (argc >= 5 ? 2 : 0) + (argc >= 6 ? 1 : 0) + (argc >= 7 ? 1 : 0);
   int expect_failed = 6;
   if (!ok || bad_replies < 6 || pongs < expect_pings || load_failed < (argc >= 3 ? 1 : 0) + (argc >= 4 ? 1 : 0)) {
     fprintf(stderr, "protocol test failed: status=%d bad=%d pongs=%d/%d load_failed=%d/%d\n%s\n",
@@ -226,6 +268,10 @@ int main(int argc, char **argv) {
   if (argc >= 6 && supported_false < 1) {
     fprintf(stderr, "protocol test: expected supported:false for testgain (got %d)\n%s\n",
             supported_false, out);
+    return 1;
+  }
+  if (argc >= 7 && (multi_buses < 1 || multi_bad_bus < 1)) {
+    fprintf(stderr, "protocol test: testmulti bus layout/validation missing (buses=%d bad_bus=%d)\n", multi_buses, multi_bad_bus);
     return 1;
   }
   printf("protocol-test ok (pongs=%d bad_request=%d load_failed=%d supported=%d/%d bright=%d)\n",

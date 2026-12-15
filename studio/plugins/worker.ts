@@ -2,12 +2,13 @@
 // Serves synchronous requests from the main thread through a SharedArrayBuffer
 // bridge (Atomics.wait/notify), so Device.process can stay synchronous.
 import { workerData } from "node:worker_threads"
+import { rmSync } from "node:fs"
 import { dirname } from "node:path"
 import { assertTrustedBinary } from "./scan.ts"
 import {
   C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
   DEFAULT_STARTUP_TIMEOUT_MS,
-  MAX_BLOCK_FRAMES, RESP_MAX, REQ_MAX,
+  MAX_BLOCK_FRAMES, MAX_OUT_BUSES, PAIR_BYTES, RESP_MAX, REQ_MAX,
   OFFSET_REQ, OFFSET_RESP, OFFSET_AUDIO,
 } from "./protocol.ts"
 
@@ -17,6 +18,7 @@ interface WorkerData {
   timeoutMs: number
   startupTimeoutMs?: number
   trustedRoots?: string[]
+  stateDir?: string
 }
 
 const wd = workerData as WorkerData
@@ -24,9 +26,8 @@ const sab = wd.sab
 const ctrl = new Int32Array(sab, 0, 16)
 const req = new Uint8Array(sab, OFFSET_REQ, REQ_MAX)
 const resp = new Uint8Array(sab, OFFSET_RESP, RESP_MAX)
-// Layout matches Bridge.audioL / Bridge.audioR views (fixed channel stride).
-const audioLBytes = new Uint8Array(sab, OFFSET_AUDIO, MAX_BLOCK_FRAMES * 4)
-const audioRBytes = new Uint8Array(sab, OFFSET_AUDIO + MAX_BLOCK_FRAMES * 4, MAX_BLOCK_FRAMES * 4)
+// Layout matches Bridge.pairs: stereo pair b = channels 2b (L) and 2b+1 (R).
+const audioBytes = (b: number, ch: 0 | 1): Uint8Array => new Uint8Array(sab, OFFSET_AUDIO + (2 * b + ch) * PAIR_BYTES, PAIR_BYTES)
 
 const dec = new TextDecoder()
 const enc = new TextEncoder()
@@ -185,7 +186,9 @@ function spawnHost(): void {
   resolveChildExit = doneResolve
   setPhase(1)
   try {
-    const c = Bun.spawn([wd.hostPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as HostChild
+    // The host only reads/writes large state files inside this private dir.
+    const env = wd.stateDir ? { ...process.env, SOUNDLOOP_STATE_DIR: wd.stateDir } : process.env
+    const c = Bun.spawn([wd.hostPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env }) as HostChild
     child = c
     childExited = false
     childExitInfo = ""
@@ -237,8 +240,11 @@ async function killAndReap(): Promise<void> {
 }
 
 // Best effort if the worker itself is torn down while a child is alive.
-process.on("exit", () => { killChildSync() })
-process.on("uncaughtException", () => { killChildSync(); process.exit(1) })
+function removeStateDir(): void {
+  if (wd.stateDir) try { rmSync(wd.stateDir, { recursive: true, force: true }) } catch { /* best effort */ }
+}
+process.on("exit", () => { killChildSync(); removeStateDir() })
+process.on("uncaughtException", () => { killChildSync(); removeStateDir(); process.exit(1) })
 process.on("unhandledRejection", () => { /* reported through request paths */ })
 
 const TIMEOUT_MARK = "__TIMEOUT__"
@@ -280,6 +286,7 @@ async function shutdownChild(): Promise<void> {
   exitWaiters.clear()
   child = null
   reader = null
+  removeStateDir()
 }
 
 function waitForExit(): { promise: Promise<never>; cancel: () => void } {
@@ -327,12 +334,18 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
   const frames = op === "process" ? Number(reqObj.frames ?? 0) : 0
   if (op === "process" && (!Number.isInteger(frames) || frames < 1 || frames > MAX_BLOCK_FRAMES))
     return { ok: false, json: { ok: false, code: "BAD_REQUEST", error: `invalid frames ${frames}` } }
+  // Audio buses: input = main (+ sidechain when "sc"), output = first `outBuses` buses.
+  const inBuses = reqObj.sc ? 2 : 1
+  const outBuses = op === "process" ? Number(reqObj.outBuses ?? 1) : 1
+  if (op === "process" && (!Number.isInteger(outBuses) || outBuses < 1 || outBuses > MAX_OUT_BUSES))
+    return { ok: false, json: { ok: false, code: "BAD_REQUEST", error: `invalid outBuses ${outBuses}` } }
 
   setPhase(3)
   const reqStartMs = Date.now()
   const sentLo = Atomics.load(ctrl, C_SENT_AT) >>> 0
   const sinceSend = sentLo === 0 ? 0 : (((reqStartMs >>> 0) - sentLo) >>> 0)
-  const baseTimeout = (op === "init" || op === "activate")
+  // State ops can move up to 64 MiB through a temp file: startup-sized budget.
+  const baseTimeout = (op === "init" || op === "activate" || op === "save_state" || op === "load_state")
     ? (wd.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS)
     : wd.timeoutMs
   const requestTimeoutMs = Math.max(1, baseTimeout - Math.min(sinceSend, baseTimeout - 1))
@@ -345,15 +358,14 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
     if (op === "process") {
       // Coalesce JSON line + length header + audio into one write.
       const line = enc.encode(reqText + "\n")
-      const len = frames * 8
-      const hdr = new Uint8Array(4)
-      new DataView(hdr.buffer).setUint32(0, len, true)
       const chBytes = frames * 4
-      const frame = new Uint8Array(line.length + 4 + chBytes * 2)
+      const frame = new Uint8Array(line.length + 4 + chBytes * 2 * inBuses)
+      new DataView(frame.buffer).setUint32(line.length, chBytes * 2 * inBuses, true)
       frame.set(line, 0)
-      frame.set(hdr, line.length)
-      frame.set(audioLBytes.subarray(0, chBytes), line.length + 4)
-      frame.set(audioRBytes.subarray(0, chBytes), line.length + 4 + chBytes)
+      for (let b = 0; b < inBuses; b++) {
+        frame.set(audioBytes(b, 0).subarray(0, chBytes), line.length + 4 + chBytes * 2 * b)
+        frame.set(audioBytes(b, 1).subarray(0, chBytes), line.length + 4 + chBytes * (2 * b + 1))
+      }
       await writeAll(frame)
     } else {
       await writeAll(enc.encode(reqText + "\n"))
@@ -372,14 +384,14 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
     }
     if (parsed.ok === true && op === "process") {
       const len = await reader!.readU32()
-      if (len !== frames * 8) {
+      if (len !== frames * 8 * outBuses) {
         throw new Error(`PROTOCOL:bad audio frame length ${len}`)
       }
       const chBytes = frames * 4
-      const lBytes = await reader!.readExact(chBytes)
-      const rBytes = await reader!.readExact(chBytes)
-      audioLBytes.set(lBytes, 0)
-      audioRBytes.set(rBytes, 0)
+      for (let b = 0; b < outBuses; b++) {
+        audioBytes(b, 0).set(await reader!.readExact(chBytes), 0)
+        audioBytes(b, 1).set(await reader!.readExact(chBytes), 0)
+      }
     }
     return { ok: parsed.ok === true, json: parsed }
   }

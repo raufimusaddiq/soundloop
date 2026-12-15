@@ -6,6 +6,7 @@
 // Params are CLAP native values (min..max from describe). Automation lanes use
 //   { device, parameter: "<paramId>", unit: "normalized" | "native", ... }
 // where "normalized" maps 0..1 onto [min, max] (stepped params round).
+import type { DeviceKey } from "../types.ts"
 import type { PluginParamInfo } from "./protocol.ts"
 
 export interface PluginDeviceScore {
@@ -16,9 +17,10 @@ export interface PluginDeviceScore {
   params?: Record<string, number>
   state?: string
   binaryDigest?: string
+  key?: DeviceKey // sidechain key into the plugin's second input bus
 }
 
-const ALLOWED_KEYS = new Set(["id", "type", "plugin", "version", "params", "state", "binaryDigest"])
+const ALLOWED_KEYS = new Set(["id", "type", "plugin", "version", "params", "state", "binaryDigest", "key"]) // key: sidechain source, validated by mixer.checkKey
 const PLUGIN_ID = /^(clap|vst3|lv2):\S+$/
 const SHA256 = /^[0-9a-f]{64}$/
 

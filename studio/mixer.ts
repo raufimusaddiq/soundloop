@@ -221,7 +221,7 @@ export function deviceDescriptor(d: Device, plugins?: PluginRuntimeOptions): Dev
     return {
       id: d.type, kind: entry.kind === "instrument" ? "instrument" : "effect",
       channels: 2, latencyMs: ((entry.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000),
-      tailMs: 0, sidechain: false, meters: [], params: [],
+      tailMs: 0, sidechain: entry.ports?.audioInBuses?.hasSidechain === true, meters: [], params: [],
     }
   }
   return undefined
@@ -734,6 +734,8 @@ export function validateMixReport(
     }
     if (d.type === "plugin") {
       errors.push(...validatePluginDevice(d))
+      const known = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
+      checkKey(d, !known || known.ports?.audioInBuses?.hasSidechain === true) // unresolved plugins are reported elsewhere
       const meta = pluginMetadata(d, plugins, warnings, `device ${d.id}`, frozenIds)
       if (meta) {
         for (const [name, value] of Object.entries(d.params ?? {})) {
