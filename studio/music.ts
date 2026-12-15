@@ -354,6 +354,223 @@ export function modulate(base: number, routes: { depth: number; points: Point[] 
   })
 }
 
+// ---- P1 performance helpers: groove, strum, voiceLead, phrase ----------------
+
+const BAR = 4 * PPQ
+const STEP = PPQ / 4 // 16th
+
+/** Keep every same-pitch pair non-overlapping after a time shift (strict score validation). */
+function fixOverlaps(notes: Note[], length?: number): Note[] {
+  const order = notes.map((n, i) => i).sort((a, b) => notes[a].at - notes[b].at || a - b)
+  const prev = new Map<number, Note>()
+  for (const i of order) {
+    const n = notes[i]
+    const p = prev.get(n.pitch)
+    if (p) {
+      n.at = Math.max(n.at, p.at + 1)
+      p.duration = Math.max(1, Math.min(p.duration, n.at - p.at))
+    }
+    prev.set(n.pitch, n)
+  }
+  if (length === undefined) return notes
+  return notes.filter(n => {
+    if (n.at >= length) return false
+    n.duration = Math.min(n.duration, length - n.at)
+    return n.duration >= 1
+  })
+}
+
+// Per-16th-step micro-timing (ticks; + = late) and velocity (percent offset) for one 4/4 bar.
+const GROOVES: Record<string, { timing: number[]; vel: number[] }> = {
+  // MPC 16th swing: every second 16th delayed to ~62%, downbeats lead the dynamics.
+  mpc16: { timing: [0, 58, 0, 58, 0, 58, 0, 58, 0, 58, 0, 58, 0, 58, 0, 58], vel: [8, -8, 0, -8, 4, -8, 0, -8, 8, -8, 0, -8, 4, -8, 0, -8] },
+  // Dilla "drunk" feel: backbeat dragged, kick-position steps early, offbeats uneven.
+  dilla: { timing: [-12, 22, -6, 34, 28, 16, -8, 40, -10, 24, -4, 30, 36, 14, -6, 44], vel: [10, -14, -4, -10, 6, -12, -2, -8, 8, -14, -4, -10, 6, -12, -2, -6] },
+  // Triplet-leaning shuffle: offbeat eighths land at 2/3, offbeat 16ths trail slightly.
+  shuffle: { timing: [0, 8, 80, 8, 0, 8, 80, 8, 0, 8, 80, 8, 0, 8, 80, 8], vel: [8, -10, -4, -10, 4, -10, -4, -10, 8, -10, -4, -10, 4, -10, -4, -10] },
+  // Bossa clave pocket (steps 0,3,6,10,12 accented, anticipations pushed early).
+  bossa: { timing: [4, 0, 0, -12, 0, 0, -12, 0, 0, 0, -12, 0, 4, 0, 0, 0], vel: [8, -8, -6, 8, -6, -6, 8, -6, -6, -6, 8, -6, 8, -6, -6, -6] },
+  // Neo-soul: everything sits behind the beat, backbeat and ghosts drag most.
+  neoSoul: { timing: [14, 30, 22, 36, 44, 30, 22, 40, 14, 32, 22, 36, 46, 30, 22, 42], vel: [6, -18, -8, -16, 8, -18, -8, -14, 6, -18, -8, -16, 8, -18, -8, -12] },
+  // Tight/pushed: the whole bar leans ahead, offbeats most.
+  tightPush: { timing: [-4, -14, -8, -14, -10, -14, -8, -14, -4, -14, -8, -14, -10, -14, -8, -14], vel: [10, -6, 2, -6, 8, -6, 2, -6, 10, -6, 2, -6, 8, -6, 2, -6] },
+  // Laid back: uniformly late, backbeats latest, soft dynamic contour.
+  laidBack: { timing: [20, 26, 22, 28, 36, 26, 22, 30, 20, 26, 22, 28, 36, 26, 22, 30], vel: [4, -10, -4, -10, 4, -10, -4, -10, 4, -10, -4, -10, 4, -10, -4, -10] },
+}
+export const GROOVE_TEMPLATES = Object.keys(GROOVES)
+
+export function groove(notes: Note[], template: string, amount = 1, options: SwingOptions | number = {}): Note[] {
+  const t = GROOVES[template]
+  if (!t) throw Error(`Unknown groove template: ${template}; one of ${GROOVE_TEMPLATES.join(", ")}`)
+  if (!Number.isFinite(amount) || amount < 0 || amount > 2) throw Error("groove amount must be within 0..2")
+  const opts = typeof options === "number" ? { clampToLength: options } : options
+  if (opts.clampToLength !== undefined && (!Number.isInteger(opts.clampToLength) || opts.clampToLength < 1))
+    throw Error("groove clampToLength must be a positive integer tick boundary")
+  const out = notes.map(n => {
+    const step = Math.floor(((n.at % BAR) + STEP / 2) / STEP) % 16
+    return {
+      ...n,
+      at: Math.max(0, n.at + Math.round(t.timing[step] * amount)),
+      velocity: Math.min(127, Math.max(1, Math.round(n.velocity * (1 + (t.vel[step] * amount) / 100)))),
+    }
+  })
+  return fixOverlaps(out, opts.clampToLength)
+}
+
+export interface StrumOptions {
+  spreadMs?: number
+  spreadTicks?: number
+  /** Tempo for spreadMs (default 120). */
+  bpm?: number
+  direction?: "down" | "up" | "alternate"
+  /** Velocity slope across the roll: first note ×(1 − tilt/2) … last ×(1 + tilt/2). */
+  velTilt?: number
+  /** Timing exponent: 1 even, >1 accelerating roll, <1 decelerating. */
+  curve?: number
+}
+
+/** Roll simultaneous chord tones (grouped by start tick) from low→high ("down") or high→low ("up"). */
+export function strum(chordNotes: Note[], options: StrumOptions = {}): Note[] {
+  const dir = options.direction ?? "down"
+  if (dir !== "down" && dir !== "up" && dir !== "alternate") throw Error(`Unknown strum direction: ${String(dir)}`)
+  const bpm = integer(options.bpm ?? 120, 30, 300, "bpm")
+  if (options.spreadMs !== undefined && !(options.spreadMs >= 0 && options.spreadMs <= 2000)) throw Error("spreadMs must be within 0..2000")
+  const spread = Math.round(options.spreadTicks ?? (options.spreadMs !== undefined ? (options.spreadMs * bpm * PPQ) / 60000 : 60))
+  const tilt = options.velTilt ?? 0
+  const curve = options.curve ?? 1
+  if (!Number.isInteger(spread) || spread < 0 || spread > PPQ * 2) throw Error("spreadTicks must be an integer within 0..1920")
+  if (!(tilt >= -1 && tilt <= 1)) throw Error("velTilt must be within -1..1")
+  if (!(curve > 0 && curve <= 8)) throw Error("curve must be within (0, 8]")
+  const starts = [...new Set(chordNotes.map(n => n.at))].sort((a, b) => a - b)
+  const out: Note[] = []
+  starts.forEach((at, g) => {
+    const group = chordNotes.filter(n => n.at === at).sort((a, b) => a.pitch - b.pitch || a.id.localeCompare(b.id))
+    const up = dir === "up" || (dir === "alternate" && g % 2 === 1)
+    if (up) group.reverse()
+    const last = Math.max(1, group.length - 1)
+    group.forEach((n, i) => {
+      const u = i / last
+      const offset = Math.min(n.duration - 1, Math.round(spread * u ** curve))
+      out.push({
+        ...n, at: n.at + offset, duration: n.duration - offset,
+        velocity: Math.min(127, Math.max(1, Math.round(n.velocity * (1 + tilt * (u - 0.5))))),
+      })
+    })
+  })
+  return out
+}
+
+export type VoiceLeadSpec = string | { symbol: string; at?: number; duration?: number; velocity?: number }
+export interface VoiceLeadOptions { range?: [number, number]; style?: "close" | "drop2" | "open" }
+
+/** Sum of per-voice movement between two voicings (exact sorted pairing for equal sizes). */
+export function voiceMovement(a: number[], b: number[]): number {
+  const x = [...a].sort((p, q) => p - q), y = [...b].sort((p, q) => p - q)
+  if (x.length === y.length) return x.reduce((sum, p, i) => sum + Math.abs(p - y[i]), 0)
+  const near = (p: number, set: number[]) => Math.min(...set.map(q => Math.abs(p - q)))
+  return x.reduce((sum, p) => sum + near(p, y), 0) + y.reduce((sum, q) => sum + near(q, x), 0)
+}
+
+/** One voicing per chord symbol, each chosen to minimise movement from the previous one. */
+export function voiceLead(chordSpecs: VoiceLeadSpec[], options: VoiceLeadOptions = {}): Note[][] {
+  if (!Array.isArray(chordSpecs) || !chordSpecs.length || chordSpecs.length > 256) throw Error("voiceLead needs 1..256 chords")
+  const [lo, hi] = options.range ?? [48, 76]
+  integer(lo, 0, 127, "range low"); integer(hi, lo + 11, 127, "range high")
+  const style = options.style ?? "close"
+  if (style !== "close" && style !== "drop2" && style !== "open") throw Error(`Unknown voicing style: ${String(style)}`)
+  const prior: number[][] = []
+  return chordSpecs.map((spec, ci) => {
+    const o = typeof spec === "string" ? { symbol: spec } : spec
+    const m = /^([A-G][#b]?)(.*)$/.exec(o.symbol)
+    const tones = m && CHORDS[m[2]]
+    if (!m || !tones) throw Error(`Invalid chord: ${o.symbol}`)
+    const root = rootPitch(m[1]) % 12
+    const pcs = [...new Set(tones.map(t => (root + t) % 12))]
+    // Candidates: every inversion, shifted through the range, then restyled.
+    const candidates: number[][] = []
+    for (let inv = 0; inv < pcs.length; inv++) {
+      const stack: number[] = []
+      for (let k = 0; k < pcs.length; k++) {
+        const pc = pcs[(inv + k) % pcs.length]
+        let p = (stack.length ? stack[stack.length - 1] : 0) + 1
+        while (p % 12 !== pc) p++
+        stack.push(p)
+      }
+      for (let base = -24; base <= 108; base += 12) {
+        let v = stack.map(p => p + base)
+        if (style === "open") v = v.map((p, i) => (i % 2 === 1 ? p + 12 : p))
+        else if (style === "drop2" && v.length >= 3) { v[v.length - 2] -= 12 }
+        v.sort((a, b) => a - b)
+        if (v[0] >= lo && v[v.length - 1] <= hi) candidates.push(v)
+      }
+    }
+    if (!candidates.length) throw Error(`voiceLead: ${o.symbol} does not fit range ${lo}..${hi} in ${style} style`)
+    const centre = (lo + hi) / 2
+    const score = (v: number[]): number => ci === 0
+      ? Math.abs(v.reduce((a, b) => a + b, 0) / v.length - centre)
+      : voiceMovement(prior[ci - 1], v) + 1e-3 * (v[v.length - 1] - v[0])
+    candidates.sort((a, b) => score(a) - score(b) || a[0] - b[0])
+    const best = candidates[0]
+    prior.push(best)
+    return best.map((pitch, i) => ({
+      id: `c${i}`, at: o.at ?? 0, duration: o.duration ?? PPQ, pitch, velocity: o.velocity ?? 100,
+    }))
+  })
+}
+
+export interface PhraseOptions {
+  arc?: "arch" | "crescendo" | "decrescendo" | "swell"
+  /** 1-based beats of the bar that get an accent (default [1]). */
+  accentBeats?: number[]
+  /** Ticks trimmed from the final note so the phrase breathes. */
+  breatheTicks?: number
+  /** Adds a correlated (AR-1) timing/velocity drift; omit for pure arc + accents. */
+  seed?: number
+}
+
+/** Shape a line as one gesture: dynamic arc, metric accents, a closing breath and optional correlated drift. */
+export function phrase(notes: Note[], options: PhraseOptions = {}): Note[] {
+  const arc = options.arc ?? "arch"
+  if (!["arch", "crescendo", "decrescendo", "swell"].includes(arc)) throw Error(`Unknown phrase arc: ${String(arc)}`)
+  const accents = options.accentBeats ?? [1]
+  const breathe = integer(options.breatheTicks ?? 0, 0, MAX_TICK, "breatheTicks")
+  if (!notes.length) return []
+  const sorted = notes.map((n, i) => i).sort((a, b) => notes[a].at - notes[b].at || a - b)
+  const t0 = notes[sorted[0]].at
+  const t1 = Math.max(...notes.map(n => n.at + n.duration))
+  const span = Math.max(1, t1 - t0)
+  const rand = options.seed === undefined ? undefined : mulberry32(integer(options.seed, 0, 0xffffffff, "seed"))
+  const shape = (u: number): number => {
+    switch (arc) {
+      case "crescendo": return 0.82 + 0.36 * u
+      case "decrescendo": return 1.18 - 0.36 * u
+      case "swell": return 0.88 + 0.3 * Math.sin(Math.PI * Math.min(1, u * 1.4)) ** 2 * (u < 0.7 ? 1 : 1 - (u - 0.7) / 0.9)
+      default: return 0.88 + 0.24 * Math.sin(Math.PI * u)
+    }
+  }
+  let dt = 0, dv = 0
+  const out = notes.map(n => ({ ...n }))
+  for (const i of sorted) {
+    const n = out[i]
+    const u = (n.at - t0) / span
+    const beat = Math.floor((n.at % BAR) / PPQ) + 1
+    let v = n.velocity * shape(u) + (n.at % PPQ === 0 && accents.includes(beat) ? 8 : 0)
+    if (rand) {
+      // AR(1): each note keeps 85% of the previous drift, so the line leans rather than jitters.
+      dt = 0.85 * dt + (rand() * 2 - 1) * 3
+      dv = 0.8 * dv + (rand() * 2 - 1) * 2
+      n.at = Math.max(0, n.at + Math.round(Math.max(-10, Math.min(10, dt))))
+      v += dv
+    }
+    n.velocity = Math.min(127, Math.max(1, Math.round(v)))
+  }
+  if (breathe) {
+    const end = out[sorted[sorted.length - 1]]
+    end.duration = Math.max(1, end.duration - breathe)
+  }
+  return fixOverlaps(out)
+}
+
 /** Signatures documented in `describe` and the skill references. */
 export const MUSIC_HELP = [
   {
@@ -362,9 +579,29 @@ export const MUSIC_HELP = [
     returns: "{pattern,pan,cents}[]; place each pattern on its own track, set track.pan and pass cents to a DSP param used in tune(v.freq,p.cents).",
   },
   {
+    name: "groove", signature: "music.groove(notes, template, amount?, options?)",
+    options: "template " + GROOVE_TEMPLATES.join("|") + "; amount 0..2 (default 1) scales pocket timing and velocity contour on the 16th grid of a 4/4 bar; options {clampToLength?: ticks} trims at the boundary (3rd arg after amount may be the number)",
+    returns: "new Note[]; same-pitch overlaps from shifted notes are trimmed so strict validation holds",
+  },
+  {
+    name: "strum", signature: "music.strum(chordNotes, options?)",
+    options: 'groups by start tick; {spreadMs?(with bpm, default 120) | spreadTicks? (default 60), direction?: "down"(low→high)|"up"|"alternate" (per chord), velTilt?: -1..1, curve?: timing exponent}',
+    returns: "new Note[] rolled; note ends stay put (duration shortened by the offset)",
+  },
+  {
+    name: "voiceLead", signature: "music.voiceLead(chordSpecs, options?)",
+    options: 'chordSpecs: symbols or {symbol, at?, duration?, velocity?}; {range?: [lo,hi] (default [48,76]), style?: "close"|"drop2"|"open"}',
+    returns: "Note[][] one voicing per chord (ids c0.., at 0 unless given); each minimises voice movement from the previous chord",
+  },
+  {
+    name: "phrase", signature: "music.phrase(notes, options?)",
+    options: 'arc: "arch"|"crescendo"|"decrescendo"|"swell"; accentBeats (1-based, default [1]); breatheTicks trims the last note; seed adds correlated (AR-1) timing/velocity drift. Compose before music.players',
+    returns: "new Note[] in input order; deterministic per seed",
+  },
+  {
     name: "modulate", signature: "music.modulate(base, routes)",
     options: "1..32 {depth,points:[{tick,value}]} routes. Endpoints held. Depth is signed, in destination units.",
-    returns: "Linear automation points for base + sum(depth × source). Check destination limits.",
+    returns: "Linear automation points for base + sum(depth × source). Check destination limits. Feeds target lanes {kind:\"track\",parameter:\"cc1\"|\"cc11\"|\"cc64\"|\"pitchBend\"} too (unit \"cc\" 0..127, pitchBend unit \"semitones\").",
   },
   {
     name: "chord",

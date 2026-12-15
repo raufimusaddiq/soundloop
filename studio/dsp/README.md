@@ -214,6 +214,14 @@ or functions.
   in seconds, `releaseAge` seconds since gate-off (zero while held), `voiceId` the voice's
   deterministic slot index (0..polyphony-1), `sr` sample rate, `bpm` context
   tempo. Voice slots allocate the first free slot or steal the oldest active voice.
+- **Expression fields** (voice mode, from note fields and track MIDI lanes): `v.bend`
+  semitones (note `detuneCents/100` + `expression.bend` + the track `pitchBend` lane),
+  `v.expr` CC11 0..1 (default 1), `v.mod` CC1 0..1 (default 0), `v.pressure` 0..1
+  (note `expression.pressure`, default 0), `v.bright` 0..1 (note `expression.brightness`
+  or CC74, default 0.5), `v.sustain` 1 while CC64 >= 64, `v.legato` 1 for a `legato`
+  note, `v.pan` -1..1 (note `pan`; apply it yourself, e.g. `panL(v.pan)`). While
+  CC64 is down a voice at note-off keeps `v.gate` at 1 and `releaseAge` at 0 until the
+  pedal lifts; a pedal pressed after note-off does not revive it.
 - **Rejected with line:col + hint**: closures/arrows, nested functions, while/do/switch/try,
   arrays/objects at runtime, strings, optional/spread calls, unknown identifiers/functions/
   params/state/delays, wrong arity, mode mismatches, non-constant loop bounds, recursive or

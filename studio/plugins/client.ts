@@ -424,6 +424,8 @@ interface WireEvent {
   cc?: number
   value?: number
   pitchBend?: number
+  /** CLAP note expression (tuning semitones, pan -1..1, pressure/brightness 0..1) addressed by `pitch` = key. */
+  noteExpr?: string
   [key: string]: unknown
 }
 
@@ -541,6 +543,10 @@ export function createPluginDevice(
               if (typeof ev.pitchBend !== "number" || !Number.isFinite(ev.pitchBend))
                 throw new PluginError("BAD_REQUEST", `[device ${deviceId}] pitch bend must be finite`, errInfo)
               events.push({ offset, pitchBend: Math.min(12, Math.max(-12, ev.pitchBend)) })
+            } else if ("expr" in ev) {
+              if (typeof ev.value !== "number" || !Number.isFinite(ev.value))
+                throw new PluginError("BAD_REQUEST", `[device ${deviceId}] note expression ${ev.expr} must be finite`, errInfo)
+              events.push({ offset, noteExpr: ev.expr, pitch: Math.round(Math.min(127, Math.max(0, ev.key))), value: ev.value })
             } else {
               events.push({
                 offset,

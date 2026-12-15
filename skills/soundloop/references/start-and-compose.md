@@ -42,6 +42,18 @@ two-bar preview.
      default 1/3).
    - `music.humanize(notes, seed, {atTicks?, velocity?}?)` deterministic
      seeded timing/velocity spread (defaults 12 ticks, 6 velocity).
+   - `music.groove(notes, template, amount?)` pocket micro-timing + velocity
+     contour per 16th (`mpc16 dilla shuffle bossa neoSoul tightPush laidBack`).
+   - `music.strum(chordNotes, {spreadMs?|spreadTicks?, direction?, velTilt?, curve?})`
+     rolls simultaneous chord tones; `music.voiceLead(["Dm7","G7","Cmaj7"], {range?, style?})`
+     returns one smooth voicing per chord; `music.phrase(notes, {arc?, accentBeats?,
+     breatheTicks?, seed?})` shapes a line's dynamics (compose before `players`).
+   - Notes may carry `articulation`, `legato`, `detuneCents`, `pan` and
+     `expression:{bend,pressure,brightness}` curves (offsetTick from note
+     start). Track lanes `{kind:"track",parameter:"cc1"|"cc11"|"cc64"|"pitchBend"}`
+     (units "cc" 0..127, "semitones") play mod wheel, expression, sustain pedal
+     and bend; build their points with `music.modulate`. A cc64 lane or
+     `allowOverlap` on a track/pattern permits same-pitch overlap.
    Materialize once (rendering never randomizes).
 5. Place clips on tracks (pattern, tick, repeats, transpose). Edit with
    `edit` or `script` against one base revision; `diff` shows by ID.

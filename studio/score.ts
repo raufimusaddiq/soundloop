@@ -1,4 +1,4 @@
-import type { MeterPoint, Pattern, Score, ScoreSection, TempoPoint, Track } from "./types.ts"
+import { TRACK_CONTROLS, type MeterPoint, type Note, type Pattern, type Score, type ScoreSection, type TempoPoint, type Track, type TrackControl } from "./types.ts"
 
 export const PPQ = 960
 
@@ -40,9 +40,10 @@ const KEYS = {
   tempoPoint: ["atTick", "bpm", "curve"],
   meterPoint: ["atTick", "numerator", "denominator"],
   section: ["id", "name", "role", "startBar", "energyTarget", "expectLift"],
-  pattern: ["id", "length", "notes"],
-  note: ["id", "at", "duration", "pitch", "velocity"],
-  track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "frozen"],
+  pattern: ["id", "length", "notes", "allowOverlap"],
+  note: ["id", "at", "duration", "pitch", "velocity", "articulation", "legato", "detuneCents", "pan", "expression"],
+  "note.expression": ["bend", "pressure", "brightness"],
+  track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "allowOverlap", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
   device: ["id", "type", "asset", "source", "patch", "preset", "pack", "sfz", "plugin", "version", "state", "binaryDigest", "params", "key"],
   "device.key": ["track", "bus", "return", "tap"],
@@ -105,7 +106,10 @@ export function checkKnownKeys(score: unknown): void {
   for (const p of objects(s.patterns)) {
     const where = label("pattern", p)
     checkKeys(p, KEYS.pattern, where)
-    for (const n of objects(p.notes)) checkKeys(n, KEYS.note, `${where} ${label("note", n)}`)
+    for (const n of objects(p.notes)) {
+      checkKeys(n, KEYS.note, `${where} ${label("note", n)}`)
+      checkKeys(n.expression, KEYS["note.expression"], `expression of ${where} ${label("note", n)}`)
+    }
   }
   for (const t of objects(s.tracks)) {
     const where = label("track", t)
@@ -332,6 +336,34 @@ export function sectionAtTick(score: SectionLike, tick: number): ScoreSection | 
   return sectionAtBar(score, barAtTick(tick, score))
 }
 
+function inRange(value: unknown, min: number, max: number, label: string): void {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max)
+    throw Error(`${label} must be a number in ${min}..${max}`)
+}
+
+/** Optional expressive note fields: articulation, legato, detuneCents, pan, expression curves. */
+function checkExpressive(n: Note, at: string): void {
+  if (n.articulation !== undefined && (typeof n.articulation !== "string" || !n.articulation.trim() || n.articulation.length > 64))
+    throw Error(`${at}: articulation must be a non-empty string up to 64 chars`)
+  if (n.legato !== undefined && typeof n.legato !== "boolean") throw Error(`${at}: legato must be a boolean`)
+  if (n.detuneCents !== undefined) inRange(n.detuneCents, -1200, 1200, `${at}: detuneCents`)
+  if (n.pan !== undefined) inRange(n.pan, -1, 1, `${at}: pan`)
+  if (n.expression === undefined) return
+  asRecord(n.expression, `${at}: expression`)
+  for (const [key, lo, hi, field] of [["bend", -48, 48, "semitones"], ["pressure", 0, 1, "value"], ["brightness", 0, 1, "value"]] as const) {
+    const pts = n.expression[key] as Record<string, number>[] | undefined
+    if (pts === undefined) continue
+    if (!Array.isArray(pts) || pts.length > 256) throw Error(`${at}: expression.${key} must be an array of at most 256 points`)
+    let last = -1
+    for (const pt of pts) {
+      integer(pt?.offsetTick, 0, n.duration, `${at}: expression.${key} offsetTick`)
+      if (pt.offsetTick! <= last) throw Error(`${at}: expression.${key} offsetTick must increase`)
+      last = pt.offsetTick!
+      inRange(pt[field], lo, hi, `${at}: expression.${key} ${field}`)
+    }
+  }
+}
+
 function validateTempoMeterSections(s: Record<string, unknown>): void {
   if (s.tempoMap !== undefined) {
     if (!Array.isArray(s.tempoMap)) throw Error("Expected tempoMap array")
@@ -391,6 +423,11 @@ function validateTempoMeterSections(s: Record<string, unknown>): void {
   }
 }
 
+/** Same-pitch overlap is legal on a layered track: `allowOverlap`, or a cc64 sustain lane. */
+export function trackAllowsOverlap(track: Pick<Track, "id" | "allowOverlap">, automation: Score["automation"]): boolean {
+  return track.allowOverlap === true || (automation ?? []).some(l => l.target?.kind === "track" && l.target.id === track.id && l.target.parameter === "cc64")
+}
+
 function inspect(score: unknown): Map<string, Record<string, unknown>> {
   const s = asRecord(score, "score")
   checkKnownKeys(s)
@@ -439,7 +476,10 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
         throw Error(`${at}: ends at ${n.at + n.duration}, past pattern length ${pattern.length}`)
       integer(n.pitch, 0, 127, `${at}: pitch`)
       integer(n.velocity, 1, 127, `${at}: velocity`)
+      checkExpressive(n, at)
     }
+    if (p.allowOverlap !== undefined && typeof p.allowOverlap !== "boolean")
+      throw Error(`${where}: allowOverlap must be a boolean`)
   }
   let count = 0
   for (const row of tracks.values()) {
@@ -447,7 +487,8 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
     if (typeof track.name !== "string" || !track.name.trim() || track.name.length > 256)
       throw Error(`Invalid name for ${track.id}`)
     if (!Array.isArray(track.clips)) throw Error(`Expected clips for ${track.id}`)
-    const expanded: { at: number; end: number; pitch: number; pattern: string; note: string }[] = []
+    const expanded: { at: number; end: number; pitch: number; pattern: string; note: string; overlap: boolean }[] = []
+    const layered = trackAllowsOverlap(track, s.automation as Score["automation"])
     for (let i = 0; i < track.clips.length; i++) {
       const clip = track.clips[i]!
       const where = `track ${JSON.stringify(track.id)} clip ${i}`
@@ -473,19 +514,19 @@ function inspect(score: unknown): Map<string, Record<string, unknown>> {
         for (const n of pattern.notes)
           expanded.push({
             at: start + n.at, end: start + n.at + n.duration, pitch: n.pitch + transpose,
-            pattern: pattern.id, note: n.id,
+            pattern: pattern.id, note: n.id, overlap: layered || pattern.allowOverlap === true,
           })
       }
     }
     expanded.sort((a, b) => a.at - b.at)
-    const ends = new Map<number, { end: number; pattern: string; note: string }>()
+    const ends = new Map<number, { end: number; pattern: string; note: string; overlap: boolean }>()
     for (const n of expanded) {
       const prev = ends.get(n.pitch)
-      if (prev && n.at < prev.end)
+      if (prev && n.at < prev.end && !(n.overlap || prev.overlap))
         throw Error(`Overlapping pitch ${n.pitch} on track ${JSON.stringify(track.id)} at tick ${n.at}: ` +
           `pattern ${JSON.stringify(prev.pattern)} note ${JSON.stringify(prev.note)} and ` +
           `pattern ${JSON.stringify(n.pattern)} note ${JSON.stringify(n.note)}`)
-      ends.set(n.pitch, { end: n.end, pattern: n.pattern, note: n.note })
+      ends.set(n.pitch, { end: Math.max(n.end, prev?.end ?? 0), pattern: n.pattern, note: n.note, overlap: n.overlap })
     }
   }
   return patterns
@@ -496,13 +537,14 @@ export function validateScore(score: unknown): Score {
   return score as Score
 }
 
-export interface ExpandedNote { at: number; duration: number; pitch: number; velocity: number }
-export interface ExpandedTrack { id: string; name: string; notes: ExpandedNote[] }
+export type ExpandedNote = { at: number; duration: number; pitch: number; velocity: number } &
+  Partial<Pick<Note, "articulation" | "legato" | "detuneCents" | "pan" | "expression">>
+export interface ExpandedTrack { id: string; name: string; notes: ExpandedNote[]; allowOverlap: boolean }
 
 export function expandScore(score: unknown): ExpandedTrack[] {
   const patterns = inspect(score)
   const s = score as Score
-  return s.tracks.map(({ id, name, clips }) => {
+  return s.tracks.map(({ id, name, clips, allowOverlap }) => {
     const notes: ExpandedNote[] = []
     for (const clip of clips) {
       const p = patterns.get(clip.pattern) as unknown as Pattern
@@ -511,9 +553,43 @@ export function expandScore(score: unknown): ExpandedTrack[] {
         const start = clip.at + i * p.length
         for (const n of p.notes)
           notes.push({ at: start + n.at, duration: n.duration,
-            pitch: n.pitch + clip.transpose, velocity: n.velocity })
+            pitch: n.pitch + clip.transpose, velocity: n.velocity, ...expressiveOf(n) })
       }
     }
-    return { id, name, notes: notes.sort((a, b) => a.at - b.at) }
+    return { id, name, notes: notes.sort((a, b) => a.at - b.at),
+      allowOverlap: trackAllowsOverlap({ id, allowOverlap }, s.automation) }
   })
+}
+
+const expressiveOf = (n: Note): Partial<Note> => {
+  const out: Partial<Note> = {}
+  if (n.articulation !== undefined) out.articulation = n.articulation
+  if (n.legato) out.legato = true
+  if (n.detuneCents) out.detuneCents = n.detuneCents
+  if (n.pan) out.pan = n.pan
+  if (n.expression) out.expression = n.expression
+  return out
+}
+
+/** Track controller lane specs: cc ranges are MIDI 0..127; pitchBend is semitones (±12, the host's bend range). */
+export const CONTROL_SPEC: Record<TrackControl, { unit: string; min: number; max: number; def: number }> = {
+  cc1: { unit: "cc", min: 0, max: 127, def: 0 },
+  cc11: { unit: "cc", min: 0, max: 127, def: 127 },
+  cc64: { unit: "cc", min: 0, max: 127, def: 0 },
+  pitchBend: { unit: "semitones", min: -12, max: 12, def: 0 },
+}
+export const isTrackControl = (p: unknown): p is TrackControl => (TRACK_CONTROLS as readonly unknown[]).includes(p)
+
+/** Map a lane value to the controller's native range (normalized lanes span min..max). */
+export const controlValue = (parameter: TrackControl, unit: string, value: number): number => {
+  const c = CONTROL_SPEC[parameter]
+  return unit === "normalized" ? c.min + value * (c.max - c.min) : value
+}
+
+/** Eased interpolation position for the lane curves shared by bounce and MIDI export. */
+export function curveU(curve: string, t: number): number {
+  if (curve === "scurve") return t * t * (3 - 2 * t)
+  if (curve === "exp") return (Math.exp(4 * t) - 1) / (Math.exp(4) - 1)
+  if (curve === "log") return Math.log1p(15 * t) / Math.log(16)
+  return t
 }

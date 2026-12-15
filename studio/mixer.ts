@@ -1,6 +1,7 @@
 // studio/mixer.ts — §7 mixer and §2 graph compilation. Pure data; no audio.
 // premaster and master are implicit nodes; master rack = chain owner "master".
 import { keyNodeId, type DeviceKey } from "./types.ts"
+import { CONTROL_SPEC, isTrackControl } from "./score.ts"
 import type { Device, Params, Score, Track } from "./types.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -806,6 +807,14 @@ export function validateMixReport(
       }
       if (!rows.some((r) => r.id === t.id)) {
         errors.push(`automation ${l.id}: target ${t.kind} missing ${String(t.id)}`)
+        continue
+      }
+      if (isTrackControl(t.parameter)) {
+        if (t.kind !== "track") { errors.push(`automation ${l.id}: ${t.parameter} lanes target tracks`); continue }
+        const c = CONTROL_SPEC[t.parameter]
+        if (l.unit !== "normalized" && l.unit !== c.unit)
+          errors.push(`automation ${l.id}: unit ${l.unit} != ${c.unit}`)
+        checkPoints(l.id, l, l.unit === "normalized" ? 0 : c.min, l.unit === "normalized" ? 1 : c.max)
         continue
       }
       if (t.parameter !== "gainDb" && t.parameter !== "pan") {
