@@ -172,7 +172,7 @@ async function main() {
       throw usage("Usage: soundloop artifact-path <session> <artifact-id> [--raw]")
     const dir = join(host.sessions.attach(arg).dir, "exports")
     const files = readdirSync(dir).filter((f) =>
-      f.startsWith(`${path}.`) && /^[a-f0-9]{64}\.(wav|mid|svg|png|json)$/.test(f))
+      f.startsWith(`${path}.`) && /^[a-f0-9]{64}\.(wav|mid|svg|png|json|dawproject)$/.test(f))
     if (files.length === 0) throw usage(`Usage: soundloop artifact-path <session> <artifact-id> (artifact not found: ${path})`)
     const file = join(dir, files[0]!)
     if (end === "--raw") { console.log(file); return }

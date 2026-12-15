@@ -17,12 +17,12 @@ function chunk(tag: string, bytes: number[]): Buffer {
 
 type Lane = NonNullable<Score["automation"]>[number]
 type Ev = [tick: number, status: number, a: number, b: number]
-const CONTROL_STEP = PPQ / 16 // sampling grid for eased curves between lane points
+export const CONTROL_STEP = PPQ / 16 // sampling grid for eased curves between lane points
 const bend14 = (semitones: number): number =>
   Math.round((Math.min(12, Math.max(-12, semitones)) + 12) * 16383 / 24)
 
 /** Piecewise value of a lane's points at `tick` (held before the first / after the last point). */
-function laneAt(lane: Lane, tick: number): number {
+export function laneAt(lane: Lane, tick: number): number {
   const pts = lane.points
   let k = 0
   while (k + 1 < pts.length && pts[k + 1]!.tick <= tick) k++

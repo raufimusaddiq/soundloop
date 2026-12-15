@@ -503,6 +503,27 @@ clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
 The first slice uses constant integer BPM, 4/4, 960 ticks per quarter and
 one channel per track (up to 16). Same-pitch overlaps on a track are rejected.
 
+## Export to a DAW (.dawproject) and compiled DSP kernels
+
+`dawproject` exports a revision as an open-standard `.dawproject` (ZIP with `metadata.xml`,
+`project.xml`, optional `audio/*.wav`) that Bitwig, Studio One and other DAWproject 1.0 hosts
+open. Tracks, buses, returns and master keep gain, pan, mute/solo, sends and routing (buses
+nest their inputs); tempo and meter maps become `TempoAutomation` / `TimeSignatureAutomation`;
+sections become markers; each score clip becomes a note clip in beats (960 PPQ) with CC1,
+CC11, CC64 and pitch-bend lanes, plus gain, pan and send automation. Device-parameter lanes
+have no portable target and are listed in `skippedLanes`. `includeStems: true` renders each
+track's post-fader tap from frame 0 (`maxSeconds` caps it) and embeds aligned 32-bit float
+WAV stems on their own audio tracks. The archive is written without any zip tool, with fixed
+timestamps, so equal scores give byte-identical files; the artifact name is
+`exports/<sha256>.dawproject` (`soundloop artifact-path <session> <id>` resolves it). The
+result carries size, track/clip/note/marker counts and a verification that decompresses and
+parses every entry. `deliver` takes `includeDawproject: true` to add the same export.
+
+`stock.convolver`, `stock.reverb` and `stock.multiband` run their inner loops as WebAssembly
+kernels emitted at startup by `studio/dsp/kernels.ts` (no binary is checked in). Set
+`SOUNDLOOP_KERNELS=ts` to use the pure-TypeScript reference instead; outputs match within 1e-5.
+`bun run bench` prints before/after wall time and a 64-track mixed stress.
+
 ## Optional audio render demo
 
 ```sh

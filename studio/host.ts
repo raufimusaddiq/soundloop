@@ -31,7 +31,8 @@ import { listPlugins, scanPlugins as scanHostPlugins, type Inventory } from "./p
 import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { canonical, FIELD, type EditInput, type Project, type UnsetKey } from "./project.ts"
-import { Sessions, exportProject } from "./session.ts"
+import { Sessions, exportDawproject, exportProject } from "./session.ts"
+import { stemOf, type Stem } from "./dawproject.ts"
 import { expandScore, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreTickToFrame, sectionBarsOf } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
@@ -562,7 +563,8 @@ export const tools: Record<string, McpTool> = {
   workflow: tool("Start here: ordered production stages, required checks and optional diagnostics"),
   status: tool("Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.", { ...session, "audio?": "string" }),
   review: tool("After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (setup roles judged on headroom and exit, chorus/drop on lift, prechorus/bridge on preparation). Optional sectionBars starts with 1. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.", { ...input, "sectionBars?": "array", "source?": "string", "textOnly?": "boolean", "reference?": "string", "vocal?": "string", "bed?": "string" }),
-  deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. Does not score taste.", input),
+  deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. includeDawproject also exports the revision as an open .dawproject. Does not score taste.", { ...input, "includeDawproject?": "boolean" }),
+  dawproject: tool("Export the revision as an open-standard .dawproject (ZIP: metadata.xml, project.xml, optional audio stems). Tracks, buses/returns/master with gain, pan, sends and routing, tempo/meter automation, section markers, note clips with CC1/CC11/CC64/pitchBend lanes. includeStems adds aligned float32 per-track stems (post-fader; maxSeconds caps the length). Returns the artifact, size, counts and a decompress-and-parse verification.", { ...revision, "includeStems?": "boolean", "title?": "string", "artist?": "string", "maxSeconds?": "number" }),
   schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
   list: tool("List persisted session IDs"),
@@ -1031,6 +1033,30 @@ export class Soundloop {
   private probeTables(p: Project, revision: string, probe: Probe) {
     const devices: Device[] = [...(probe.source !== undefined ? [{ id: "probe-source", type: "dsl", source: probe.source, params: {}, ...(probe.tables ? { tables: probe.tables } : {}) }] : []), ...(probe.chain ?? [])]
     return tableInputs(p, revision, devices)
+  }
+
+  /** Export `revision` as a .dawproject artifact; includeStems renders each track's post-fader tap, all from frame 0. */
+  private async dawproject(p: Project, revision: string, a: Args) {
+    const stems: Stem[] = []
+    if (a.includeStems === true) {
+      const score = p.read(revision)
+      const options: BounceOptions = { plugins: this.pluginRuntime(p) }
+      const { plan } = planBounce(score, options, a.maxSeconds as number | undefined)
+      if (score.tracks.length * plan.frames * 8 > 1024 ** 3) throw Error("dawproject: stems exceed 1 GiB; pass a smaller maxSeconds")
+      const samples = samplerInputs(p, revision, plan.sampleRate)
+      const irAssets = convolverInputs(p, revision, plan.sampleRate)
+      const instruments = this.instruments(p, revision, plan.sampleRate)
+      for (const t of score.tracks) {
+        const ch = await bounce(score, { ...options, tap: t.id, untilFrame: plan.untilFrame, samples, irAssets, instruments, cache: this.stems })
+        stems.push(stemOf(t.id, ch, plan.sampleRate))
+      }
+    }
+    const out = exportDawproject(p, {
+      revision, stems, title: a.title as string | undefined, artist: a.artist as string | undefined,
+      attributions: this.packages.attributions(p.read(revision).packages ?? []),
+    })
+    const art = publish(p, out.archive, "dawproject")
+    return { revision, ...art, ...out.summary, verification: out.verification }
   }
 
   private pluginRuntime(p?: Project): PluginRuntimeOptions {
@@ -1864,7 +1890,9 @@ export class Soundloop {
         if (p.head() !== revision) throw Object.assign(Error("Session changed during delivery"), { code: "STALE_REVISION" })
         if (!verdicts.some(v => v.check === "truePeakDbtp" || v.check === "samplePeakDbfs") || verdicts.some(v => v.status !== "pass"))
           return { ...status, ready: false, blockers: ["Verification failed on recheck"], next: "verify", verdicts }
+        const daw = a.includeDawproject === true ? await this.dawproject(p, revision, {}) : undefined
         return { ...status, next: null, verdicts, attributions: this.packages.attributions(p.read(revision).packages ?? []),
+          ...(daw ? { dawproject: daw } : {}),
           artifact: { id: audioId, name: `exports/${audioId}.wav`, frames: master.frames, format: master.format } }
       }
       case "generate": {
@@ -2329,6 +2357,7 @@ export class Soundloop {
       return { ...graph, ...(offline ? { offline: true } : {}), ...(warnings.length ? { warnings } : {}) }
     }
     if (name === "midi") return { revision, ...publish(p, encodeMidi(score), "mid") }
+    if (name === "dawproject") return this.dawproject(p, revision, a)
     const options: BounceOptions = {
       tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,
       plugins: this.pluginRuntime(p),
