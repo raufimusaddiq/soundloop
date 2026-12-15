@@ -18,6 +18,7 @@ typedef struct Voice {
   int active;
   int gate;
   int key;
+  int32_t note_id;
   double vel;
   double phase;
   double freq;
@@ -83,7 +84,7 @@ static void CLAP_ABI p_reset(const clap_plugin_t *plugin) {
   s->counter = 0;
 }
 
-static void handle_note_on(Synth *s, int key, double vel) {
+static void handle_note_on(Synth *s, int key, double vel, int32_t note_id) {
   int slot = -1;
   uint64_t oldest = UINT64_MAX;
   for (int i = 0; i < MAX_VOICES; i++) {
@@ -93,14 +94,16 @@ static void handle_note_on(Synth *s, int key, double vel) {
   Voice *v = &s->voices[slot];
   memset(v, 0, sizeof(*v));
   v->active = 1; v->gate = 1; v->key = key;
+  v->note_id = note_id;
   v->vel = vel;
   v->freq = 440.0 * pow(2.0, ((double)key - 69.0) / 12.0);
   v->age = ++s->counter;
 }
 
-static void handle_note_off(Synth *s, int key) {
+static void handle_note_off(Synth *s, int key, int32_t note_id) {
   for (int i = 0; i < MAX_VOICES; i++)
-    if (s->voices[i].active && s->voices[i].gate && s->voices[i].key == key)
+    if (s->voices[i].active && s->voices[i].gate && s->voices[i].key == key &&
+        (note_id < 0 || s->voices[i].note_id == note_id))
       s->voices[i].gate = 0;
 }
 
@@ -108,10 +111,10 @@ static void apply_event(Synth *s, const clap_event_header_t *h) {
   if (h->space_id != CLAP_CORE_EVENT_SPACE_ID) return;
   if (h->type == CLAP_EVENT_NOTE_ON) {
     const clap_event_note_t *e = (const clap_event_note_t *)h;
-    handle_note_on(s, e->key, e->velocity);
+    handle_note_on(s, e->key, e->velocity, e->note_id);
   } else if (h->type == CLAP_EVENT_NOTE_OFF || h->type == CLAP_EVENT_NOTE_CHOKE) {
     const clap_event_note_t *e = (const clap_event_note_t *)h;
-    handle_note_off(s, e->key);
+    handle_note_off(s, e->key, e->note_id);
   } else if (h->type == CLAP_EVENT_PARAM_VALUE) {
     const clap_event_param_value_t *e = (const clap_event_param_value_t *)h;
     set_param_value(s, e->param_id, e->value);

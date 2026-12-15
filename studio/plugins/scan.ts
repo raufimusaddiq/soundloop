@@ -53,6 +53,26 @@ export interface ScanOptions {
   write?: boolean               // default true
 }
 
+/** Mirrors clap-host.c check_layout: at most one main in/out, mono/stereo. */
+export function unsupportedPortLayout(ports: PluginPorts | undefined): string | null {
+  if (!ports) return "unsupported audio port layout: missing audio-ports metadata"
+  const ins = ports.audioInputs ?? []
+  const outs = ports.audioOutputs ?? []
+  if (!Array.isArray(ins) || !Array.isArray(outs))
+    return "unsupported audio port layout: malformed audio-ports metadata"
+  if (ins.length > 1) return `unsupported audio port layout: ${ins.length} input ports (at most 1 supported)`
+  if (outs.length > 1) return `unsupported audio port layout: ${outs.length} output ports (at most 1 supported)`
+  if (outs.length < 1) return "unsupported audio port layout: no audio output port"
+  for (const [dir, list] of [["input", ins], ["output", outs]] as const) {
+    for (const p of list) {
+      const ch = p?.channels
+      if (!Number.isInteger(ch) || ch < 1 || ch > 2)
+        return `unsupported audio port layout: ${dir} port has ${String(ch)} channels (only mono/stereo supported)`
+    }
+  }
+  return null
+}
+
 export function defaultInventoryPath(): string {
   return join(process.cwd(), ".soundloop", "plugins", "inventory.json")
 }
@@ -240,17 +260,62 @@ async function probeClap(
         await probe.close()
         continue
       }
+      const pl = init.plugin as PluginInfo
+      const ports = init.ports as PluginPorts | undefined
+      const params = Array.isArray(init.params) ? (init.params as PluginParamInfo[]) : []
+      const layoutReason = unsupportedPortLayout(ports)
+      if (layoutReason) {
+        entries.push({
+          id: `clap:${pl.id ?? desc.id}`,
+          format: "clap",
+          status: "unsupported",
+          name: pl.name ?? desc.name ?? desc.id,
+          vendor: pl.vendor ?? desc.vendor ?? "",
+          version: pl.version ?? desc.version ?? "",
+          path,
+          kind: init.kind === "instrument" ? "instrument" : init.kind === "effect" ? "effect" : "unknown",
+          headless: true,
+          binaryDigest: digest,
+          ports,
+          params: { count: params.length },
+          latency: 0,
+          description: pl.description ?? desc.description,
+          features: Array.isArray(pl.features) ? pl.features : desc.features,
+          reason: layoutReason,
+        })
+        await probe.close()
+        continue
+      }
       const act = await probe.send({ op: "activate", sampleRate: 48000, maxFrames: 256 }, timeoutMs)
       if (act.ok !== true) {
-        blocklist.push({ path, format: "clap", binaryDigest: digest, reason: String(act.error ?? "activate failed") })
+        const reason = String(act.error ?? "activate failed")
+        if (act.code === "UNSUPPORTED" || /unsupported audio port layout/.test(reason)) {
+          entries.push({
+            id: `clap:${pl.id ?? desc.id}`,
+            format: "clap",
+            status: "unsupported",
+            name: pl.name ?? desc.name ?? desc.id,
+            vendor: pl.vendor ?? desc.vendor ?? "",
+            version: pl.version ?? desc.version ?? "",
+            path,
+            kind: init.kind === "instrument" ? "instrument" : init.kind === "effect" ? "effect" : "unknown",
+            headless: true,
+            binaryDigest: digest,
+            ports,
+            params: { count: params.length },
+            latency: 0,
+            description: pl.description ?? desc.description,
+            features: Array.isArray(pl.features) ? pl.features : desc.features,
+            reason,
+          })
+        } else {
+          blocklist.push({ path, format: "clap", binaryDigest: digest, reason })
+        }
         await probe.close()
         continue
       }
       await probe.send({ op: "deactivate" }, timeoutMs).catch(() => {})
       await probe.close()
-      const pl = init.plugin as PluginInfo
-      const ports = init.ports as PluginPorts | undefined
-      const params = Array.isArray(init.params) ? (init.params as PluginParamInfo[]) : []
       entries.push({
         id: `clap:${pl.id ?? desc.id}`,
         format: "clap",

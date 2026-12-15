@@ -1,14 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { buildPlugins, type BuildResult } from "./build.ts"
 import { readInventory, scanPlugins, type Inventory, type PluginInventoryEntry } from "./scan.ts"
-import { createPluginDevice, PluginError } from "./client.ts"
+import { createPluginDevice, PluginError, PluginWorker } from "./client.ts"
 import { describePlugin } from "./describe.ts"
 import { captureState, readStateObject, restoreState, stateHash, storeStateObject } from "./state.ts"
 import { checkDeterminism, renderPlugin, renderPluginChain, stereoDigest } from "./freeze.ts"
 import { automationToNative, isPluginDevice, validatePluginAutomation, validatePluginDevice } from "./score.ts"
+import { applyPreset, savePreset } from "./presets.ts"
+import { Project } from "../project.ts"
 
 const noGcc = Bun.which("gcc") === null
 const work = mkdtempSync(join(tmpdir(), "soundloop-plugins-test-"))
@@ -70,7 +72,7 @@ describe("build and scan", () => {
     expect(synthEntry.ports?.noteInputs).toBe(1)
     expect(synthEntry.ports?.audioOutputs[0].channels).toBe(2)
     expect(gainEntry.kind).toBe("effect")
-    expect(gainEntry.params).toEqual({ count: 1 })
+    expect(gainEntry.params).toEqual({ count: 2 })
     expect(gainEntry.latency).toBe(64)
     expect(gainEntry.ports?.audioInputs[0].channels).toBe(2)
     expect(crashEntry.kind).toBe("effect")
@@ -255,6 +257,63 @@ describe("CLAP devices", () => {
     } finally { low.dispose(); high.dispose() }
   })
 
+  test.skipIf(noGcc)("state round trip > 64KB survives request/response/line limits (regression: failed before F12 fix)", () => {
+    const src = createPluginDevice(gainEntry, { "1": -3, "2": 300000 }, 48000,
+      { ...hostOpts(), deviceId: "big-src" })
+    const dst = createPluginDevice(gainEntry, {}, 48000, { ...hostOpts(), deviceId: "big-dst" })
+    try {
+      const cap = captureState(src)
+      expect(cap.bytes).toBeGreaterThan(64 * 1024)
+      expect(cap.bytes).toBeGreaterThan(256 * 1024)
+      restoreState(dst, cap)
+      expect(dst.params["2"]).toBe(300000)
+      expect(dst.params["1"]).toBeCloseTo(-3, 6)
+    } finally { src.dispose(); dst.dispose() }
+  })
+
+  test.skipIf(noGcc)("restores saved -3 dB state then applies explicit -6 dB param (regression: failed before F12 precedence fix)", () => {
+    const src = createPluginDevice(gainEntry, { "1": -3 }, 48000, { ...hostOpts(), deviceId: "prec-src" })
+    let blob: string
+    try { blob = src.saveState() } finally { src.dispose() }
+    const dst = createPluginDevice(gainEntry, { "1": -6 }, 48000,
+      { ...hostOpts(), deviceId: "prec-dst", state: blob })
+    try {
+      expect(dst.params["1"]).toBe(-6)
+      const L = new Float32Array(256), R = new Float32Array(256)
+      L.fill(1); R.fill(1)
+      dst.process(L, R, {})
+      expect(L[100]).toBeCloseTo(10 ** (-6 / 20), 5)
+    } finally { dst.dispose() }
+  })
+
+  test.skipIf(noGcc)("same-block note-offs make output block-size invariant (regression: failed before F9 fix)", () => {
+    const cases = [
+      { frames: 512, events: [{ frame: 150, pitch: 60, velocity: 100, durationFrames: 25 }] },
+      { frames: 900, events: [{ frame: 150, pitch: 60, velocity: 100, durationFrames: 320 }] },
+    ]
+    for (const c of cases) {
+      const digests: string[] = []
+      for (const blockFrames of [16, 64, 256]) {
+        const dev = createPluginDevice(synthEntry, { "3": 0.001, "4": 0.002 }, 48000,
+          { ...hostOpts(), deviceId: `notes-${blockFrames}` })
+        try {
+          const [l, r] = renderPlugin(dev, { frames: c.frames, blockFrames, events: c.events })
+          digests.push(stereoDigest(l, r))
+          if (c.events[0].durationFrames === 25) {
+            let peak = 0
+            for (let i = 0; i < l.length; i++) peak = Math.max(peak, Math.abs(l[i]), Math.abs(r[i]))
+            expect(peak).toBeGreaterThan(0.001)
+            let tail = 0
+            for (let i = l.length - 100; i < l.length; i++) tail = Math.max(tail, Math.abs(l[i]), Math.abs(r[i]))
+            expect(tail).toBeLessThan(1e-4)
+          }
+        } finally { dev.dispose() }
+      }
+      expect(digests[1]).toBe(digests[0])
+      expect(digests[2]).toBe(digests[0])
+    }
+  })
+
   test.skipIf(noGcc)("state save -> load round trip reproduces output and is content-addressed", async () => {
     const src = createPluginDevice(synthEntry, { "1": 900, "2": 0.85, "3": 0.02, "4": 0.15 }, 48000,
       { ...hostOpts(), deviceId: "src" })
@@ -335,6 +394,303 @@ describe("CLAP devices", () => {
       expect(elapsed).toBeGreaterThanOrEqual(200)
       expect(elapsed).toBeLessThan(1500)
     } finally { dev.dispose() }
+  })
+})
+
+describe("plugin hardening (F16/F17/F18/F11/F22)", () => {
+  test.skipIf(noGcc)("rejects unsupported port layouts at scan and activation (regression: failed before F16 fix)", async () => {
+    const badDir = join(work, "badlayout")
+    mkdirSync(badDir, { recursive: true })
+    copyFileSync(built.plugins.badlayout, join(badDir, "badlayout.clap"))
+    const inv = await scanPlugins({
+      hostPath: built.host, clapDirs: [badDir], vst3Dirs: [], lv2Dirs: [], write: false, timeoutMs: 3000,
+    })
+    expect(inv.blocklist.length).toBe(0)
+    expect(inv.plugins.length).toBe(2)
+    const extra = inv.plugins.find((p) => p.id === "clap:soundloop.badlayout.extra")!
+    const channels = inv.plugins.find((p) => p.id === "clap:soundloop.badlayout.channels")!
+    expect(extra.status).toBe("unsupported")
+    expect(extra.reason).toMatch(/audio port layout.*input ports/)
+    expect(channels.status).toBe("unsupported")
+    expect(channels.reason).toMatch(/audio port layout.*channels/)
+
+    let direct: unknown
+    try { createPluginDevice(extra, {}, 48000, hostOpts()) } catch (e) { direct = e }
+    expect(direct).toBeInstanceOf(PluginError)
+    expect((direct as PluginError).code).toBe("UNSUPPORTED")
+
+    // Force the inventory status ok: activation itself must still reject it.
+    let actErr: unknown
+    try { createPluginDevice({ ...extra, status: "ok" }, {}, 48000, hostOpts()) } catch (e) { actErr = e }
+    expect(actErr).toBeInstanceOf(PluginError)
+    expect((actErr as PluginError).code).toBe("UNSUPPORTED")
+    expect((actErr as PluginError).message).toMatch(/unsupported audio port layout/)
+
+    const w = new PluginWorker({ hostPath: built.host, timeoutMs: 2000 })
+    try {
+      w.open(extra.path!, "soundloop.badlayout.extra")
+      expect(() => w.activate(48000, 256)).toThrow(/unsupported audio port layout/)
+    } finally { w.dispose() }
+  })
+
+  test.skipIf(noGcc)("malformed protocol input is rejected without crashing the host (regression: failed before F17 fix)", async () => {
+    const proc = Bun.spawn([built.host], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+    const stdout = proc.stdout as ReadableStream<Uint8Array>
+    const r = stdout.getReader()
+    const dec = new TextDecoder()
+    let pending = ""
+    const readLine = async (): Promise<string> => {
+      for (;;) {
+        const idx = pending.indexOf("\n")
+        if (idx >= 0) {
+          const line = pending.slice(0, idx)
+          pending = pending.slice(idx + 1)
+          return line
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("host response timeout")), 3000)
+        })
+        const res = await Promise.race([r.read(), timeout]).finally(() => { if (timer) clearTimeout(timer) })
+        if (res.done) throw new Error("host stdout EOF")
+        pending += dec.decode(res.value, { stream: true })
+      }
+    }
+    const enc = new TextEncoder()
+    const sink = proc.stdin as unknown as { write(b: Uint8Array): number; flush?(): number | void }
+    const send = (bytes: Uint8Array | string) => {
+      sink.write(typeof bytes === "string" ? enc.encode(bytes) : bytes)
+      if (sink.flush) sink.flush()
+    }
+    const malformed: Uint8Array[] = [
+      enc.encode('{"op":"ping"\n'),                                           // truncated
+      enc.encode("[" .repeat(100) + "\n"),                                     // deeply nested/truncated
+      enc.encode('{"op":"quit"} trailing garbage\n'),                          // trailing data
+      enc.encode('{"op":"x","n":1e999}\n'),                                    // huge exponent
+      enc.encode('{"op":"x","n":' + "9".repeat(100) + "}\n"),                  // huge literal
+      new Uint8Array([...enc.encode('{"op":"x","s":"'), 0xff, 0xfe, ...enc.encode('"}\n')]), // invalid UTF-8
+    ]
+    try {
+      for (const bad of malformed) {
+        send(bad)
+        const resp = JSON.parse(await readLine())
+        expect(resp.ok).toBe(false)
+        expect(resp.code).toBe("BAD_REQUEST")
+        send('{"op":"ping"}\n')
+        expect(JSON.parse(await readLine())).toEqual({ ok: true, pong: true })
+      }
+      send('{"op":"quit"}\n')
+      expect(JSON.parse(await readLine())).toEqual({ ok: true })
+      expect(await proc.exited).toBe(0)
+    } finally {
+      try { proc.kill() } catch { /* already exited */ }
+    }
+  })
+
+  test.skipIf(noGcc)("close_binary skips deinit after failed init or bad version (regression: failed before F17 fix)", () => {
+    const cases = [
+      { name: "badinit" as const, id: "soundloop.badinit", re: /init failed/i },
+      { name: "badversion" as const, id: "soundloop.badversion", re: /incompatible CLAP version/i },
+    ]
+    for (const c of cases) {
+      const w = new PluginWorker({ hostPath: built.host, timeoutMs: 2000 })
+      try {
+        let err: unknown
+        try { w.open(built.plugins[c.name], c.id) } catch (e) { err = e }
+        expect(err).toBeInstanceOf(PluginError)
+        expect((err as PluginError).code).toBe("LOAD_FAILED")
+        expect((err as PluginError).message).toMatch(c.re)
+      } finally { w.dispose() }
+    }
+  })
+
+  const stressClapHosts = (marker?: string): number => {
+    let n = 0
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue
+      try {
+        const status = readFileSync(`/proc/${name}/status`, "utf8")
+        const ppid = Number(/^PPid:\s+(\d+)/m.exec(status)?.[1])
+        const comm = /^Name:\s+(.+)$/m.exec(status)?.[1] ?? ""
+        if (!comm.includes("clap-host")) continue
+        if (marker !== undefined) {
+          const env = readFileSync(`/proc/${name}/environ`, "utf8")
+          if (env.includes(`SL_STRESS_MARK=${marker}`)) n++
+        } else if (ppid === process.pid) n++
+      } catch { /* process vanished */ }
+    }
+    return n
+  }
+
+  test.skipIf(noGcc)("stress: 200 create/process/dispose (>=500 blocks) + interleaved crash/timeout leave no live clap-host, no spurious crash, no unhandled rejections (regression: failed before F18 fix)", async () => {
+    // Run in a child bun process so /proc counting and unhandledRejection
+    // observation are isolated from other test files running in parallel.
+    const scriptPath = join(work, "stress.ts")
+    const clientHref = new URL("./client.ts", import.meta.url).href
+    writeFileSync(scriptPath, `
+import { createPluginDevice, PluginError } from ${JSON.stringify(clientHref)}
+import { readdirSync, readFileSync } from "node:fs"
+const hostPath = process.env.SL_HOST!
+const gainEntry = { id: "clap:soundloop.testgain", format: "clap", status: "ok", path: process.env.SL_GAIN! }
+const crashEntry = { id: "clap:soundloop.crash", format: "clap", status: "ok", path: process.env.SL_CRASH! }
+const rejections: unknown[] = []
+process.on("unhandledRejection", (r) => { rejections.push(r) })
+let blocks = 0
+let timeouts = 0
+let crashes = 0
+for (let i = 0; i < 200; i++) {
+  let dev: ReturnType<typeof createPluginDevice> | undefined
+  try {
+    dev = createPluginDevice(gainEntry, { "1": -3 }, 48000, { hostPath, deviceId: "stress-" + i, timeoutMs: 2000 })
+    const nblocks = i < 50 ? 10 : 1   // >= 500 sequential healthy blocks across >= 50 devices
+    for (let b = 0; b < nblocks; b++) {
+      const L = new Float32Array(256), R = new Float32Array(256)
+      L.fill(1); R.fill(1)
+      dev.process(L, R, {})
+      if (!Number.isFinite(L[0]) || !Number.isFinite(R[255])) throw new Error("bad output")
+      blocks++
+    }
+  } catch (e) {
+    if (e instanceof PluginError && e.code === "PLUGIN_CRASHED") {
+      throw new Error("spurious PLUGIN_CRASHED at healthy cycle " + i + ": " + e.message)
+    }
+    throw e
+  } finally { try { dev?.dispose() } catch { /* ignore */ } }
+  if (i % 10 === 5) { // 20 timeouts interleaved with healthy cycles
+    const td = createPluginDevice(crashEntry, {}, 48000, { hostPath, deviceId: "timeout-" + i, timeoutMs: 120 })
+    try {
+      td.setParam("2", 1)
+      let err: unknown
+      try { td.process(new Float32Array(64), new Float32Array(64), {}) } catch (e) { err = e }
+      if (!(err instanceof PluginError) || err.code !== "PLUGIN_TIMEOUT") throw new Error("expected timeout: " + String(err))
+      timeouts++
+    } finally { td.dispose() }
+  }
+  if (i === 25 || i === 75 || i === 125) { // crashes interleaved too
+    const cd = createPluginDevice(crashEntry, {}, 48000, { hostPath, deviceId: "crash-" + i, timeoutMs: 5000 })
+    try {
+      cd.setParam("1", 1)
+      let err: unknown
+      try { cd.process(new Float32Array(64), new Float32Array(64), {}) } catch (e) { err = e }
+      if (!(err instanceof PluginError) || err.code !== "PLUGIN_CRASHED") throw new Error("expected crash: " + String(err))
+      if (!/host exited code=|signal=/.test(err.message)) throw new Error("crash message lacks cause: " + err.message)
+      crashes++
+    } finally { cd.dispose() }
+  }
+}
+await Bun.sleep(100)
+let live = 0
+for (const name of readdirSync("/proc")) {
+  if (!/^\\d+$/.test(name)) continue
+  try {
+    const status = readFileSync("/proc/" + name + "/status", "utf8")
+    const ppid = Number(/^PPid:\\s+(\\d+)/m.exec(status)?.[1])
+    const comm = /^Name:\\s+(.+)$/m.exec(status)?.[1] ?? ""
+    if (ppid === process.pid && comm.includes("clap-host")) live++
+  } catch { /* vanished */ }
+}
+console.log(JSON.stringify({ children: live, rejections: rejections.length, blocks, timeouts, crashes }))
+if (live !== 0 || rejections.length !== 0 || blocks < 500 || timeouts !== 20 || crashes !== 3) process.exit(1)
+`)
+    const marker = `f18-${crypto.randomUUID()}`
+    const proc = Bun.spawn([process.execPath, scriptPath], {
+      env: { ...process.env, SL_HOST: built.host, SL_GAIN: built.plugins.testgain, SL_CRASH: built.plugins.crash, SL_STRESS_MARK: marker },
+      stdout: "pipe", stderr: "pipe",
+    })
+    const code = await proc.exited
+    const stdout = await new Response(proc.stdout).text()
+    const stderr = await new Response(proc.stderr).text()
+    expect(code, `stress stdout: ${stdout}\nstderr: ${stderr}`).toBe(0)
+    const res = JSON.parse(stdout.trim().split("\n").pop()!)
+    expect(res).toEqual({ children: 0, rejections: 0, blocks: 650, timeouts: 20, crashes: 3 })
+    await Bun.sleep(50)
+    expect(stressClapHosts(marker)).toBe(0)
+  }, 90000)
+
+  test.skipIf(noGcc)("crash diagnostic includes child exit code/signal and sanitized stderr paths (regression: failed before F18 diagnostics fix)", () => {
+    const fakeHost = join(work, "fake-crash-host.sh")
+    writeFileSync(fakeHost, "#!/bin/sh\nread line\necho 'fatal at /tmp/secret/plugin.clap and /home/user/x' >&2\nexit 7\n")
+    chmodSync(fakeHost, 0o755)
+    let err: unknown
+    try {
+      createPluginDevice(gainEntry, {}, 48000, { hostPath: fakeHost, deviceId: "diag" })
+    } catch (e) { err = e }
+    expect(err).toBeInstanceOf(PluginError)
+    expect((err as PluginError).code).toBe("PLUGIN_CRASHED")
+    expect((err as PluginError).message).toContain("host exited code=7")
+    expect((err as PluginError).message).toContain("fatal at <path>")
+    expect((err as PluginError).message).not.toContain("/tmp/secret")
+    expect((err as PluginError).message).not.toContain("/home/user")
+  })
+
+  const pluginScore = (device: Record<string, unknown>, secondDevice?: Record<string, unknown>) => ({
+    version: 1, bpm: 120,
+    patterns: [{ id: "p", length: 3840, notes: [{ id: "n", at: 0, duration: 480, pitch: 60, velocity: 100 }] }],
+    tracks: [{ id: "lead", name: "Lead", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] }],
+    devices: secondDevice ? [device, secondDevice] : [device],
+    chains: [{ id: "cg", owner: "lead", order: [String(device.id)] }],
+  }) as never
+
+  test.skipIf(noGcc)("presets carry verified state bytes so apply works in a fresh project (regression: failed before F11 fix)", async () => {
+    const dir = join(work, "preset-src")
+    const capDir = join(work, "preset-caps")
+    const src = createPluginDevice(gainEntry, { "1": -3, "2": 70000 }, 48000, { ...hostOpts(), deviceId: "p-src" })
+    let cap
+    try { cap = captureState(src) } finally { src.dispose() }
+    expect(cap.bytes).toBeGreaterThan(64 * 1024)
+    const project = Project.create(dir, pluginScore({
+      id: "g1", type: "plugin", plugin: "clap:soundloop.testgain", version: "1.0.0",
+      params: { "1": -3, "2": 70000 }, state: cap.hash,
+    }))
+    await storeStateObject(join(dir, "objects"), cap)
+    const presetsDir = join(capDir, "presets")
+    const rec = savePreset(project, presetsDir, "g1", "gainstate")
+    expect(rec.device.state).toBe(cap.hash)
+    expect(rec.device.stateBlob).toBe(cap.blob)
+    const onDisk = JSON.parse(readFileSync(join(presetsDir, "gainstate.json"), "utf8"))
+    expect(onDisk.device.stateBlob).toBe(cap.blob)
+
+    // Fresh project has no state object; applying the preset must restore bytes.
+    const freshDir = join(work, "preset-fresh")
+    const fresh = Project.create(freshDir, pluginScore({
+      id: "g2", type: "plugin", plugin: "clap:soundloop.testgain", params: { "1": 0 },
+    }))
+    expect(existsSync(join(freshDir, "objects", cap.hash))).toBe(false)
+    const applied = applyPreset(fresh, presetsDir, {
+      base: fresh.head(), requestId: "apply-plugin-preset", device: "g2", name: "gainstate",
+    })
+    const after = fresh.read(applied.revision) as unknown as { devices: Record<string, unknown>[] }
+    const g2 = after.devices.find((d) => d.id === "g2")!
+    expect(g2).toMatchObject({ type: "plugin", state: cap.hash, params: { "1": -3, "2": 70000 } })
+    const restoredRaw = readFileSync(join(freshDir, "objects", cap.hash))
+    expect(stateHash(restoredRaw.toString("base64"))).toBe(cap.hash)
+
+    // Corrupted preset bytes are rejected before anything is written.
+    const badDir = join(capDir, "presets-corrupt")
+    mkdirSync(badDir, { recursive: true })
+    const badRec = { ...onDisk, name: "corrupt", device: { ...onDisk.device, stateBlob: "A" + onDisk.device.stateBlob.slice(1) } }
+    writeFileSync(join(badDir, "corrupt.json"), JSON.stringify(badRec))
+    const fresh2Dir = join(work, "preset-fresh2")
+    const fresh2 = Project.create(fresh2Dir, pluginScore({
+      id: "g3", type: "plugin", plugin: "clap:soundloop.testgain", params: { "1": 0 },
+    }))
+    expect(() => applyPreset(fresh2, badDir, {
+      base: fresh2.head(), requestId: "apply-corrupt", device: "g3", name: "corrupt",
+    })).toThrow(/state hash mismatch/)
+    expect(existsSync(join(fresh2Dir, "objects", cap.hash))).toBe(false)
+  })
+
+  test.skipIf(noGcc)("preset temp file is removed in finally, never left empty (regression: failed before F22 fix)", () => {
+    const dir = join(work, "preset-tmp-proj")
+    const project = Project.create(dir, pluginScore({
+      id: "g1", type: "plugin", plugin: "clap:soundloop.testgain", params: { "1": 0 },
+    }))
+    const presetsDir = join(work, "preset-tmp-presets")
+    mkdirSync(join(presetsDir, "blocked.json"), { recursive: true })
+    expect(() => savePreset(project, presetsDir, "g1", "blocked")).toThrow()
+    const leftovers = readdirSync(presetsDir).filter((f) => f.endsWith(".tmp"))
+    expect(leftovers).toEqual([])
+    expect(statSync(join(presetsDir, "blocked.json")).isDirectory()).toBe(true)
   })
 })
 

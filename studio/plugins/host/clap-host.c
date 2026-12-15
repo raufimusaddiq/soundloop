@@ -15,8 +15,11 @@
 
 #include "clap/clap.h"
 
-#define MAX_LINE (256u * 1024u)
+/* 4 MiB raw state limit end to end: base64 is 4*ceil(n/3) and the JSON
+ * control line carries it plus a small header. */
 #define MAX_STATE (4u * 1024u * 1024u)
+#define MAX_STATE_B64 (4u * ((MAX_STATE + 2u) / 3u))
+#define MAX_LINE (MAX_STATE_B64 + 64u * 1024u)
 #define MAX_EVENTS 4096
 #define MAX_PENDING_OFFS 4096
 #define MAX_FRAMES_CAP 65536
@@ -55,6 +58,30 @@ static void skip_ws(const char **p, const char *end) {
   while (*p < end && (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n')) (*p)++;
 }
 
+static int valid_utf8(const unsigned char *s, size_t n) {
+  for (size_t i = 0; i < n; ) {
+    unsigned char c = s[i];
+    if (c < 0x80) { i++; continue; }
+    size_t need;
+    uint32_t cp;
+    if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+    else return 0;
+    if (i + need >= n) return 0;
+    for (size_t k = 1; k <= need; k++) {
+      unsigned char cc = s[i + k];
+      if ((cc & 0xC0) != 0x80) return 0;
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) ||
+        (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
+        (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    i += need + 1;
+  }
+  return 1;
+}
+
 static char *parse_string_raw(const char **p, const char *end, size_t *out_len) {
   if (*p >= end || **p != '"') return NULL;
   (*p)++;
@@ -64,6 +91,7 @@ static char *parse_string_raw(const char **p, const char *end, size_t *out_len) 
   while (*p < end) {
     char c = *(*p)++;
     if (c == '"') {
+      if (!valid_utf8((const unsigned char *)s, n)) { free(s); return NULL; }
       s[n] = 0;
       *out_len = n;
       return s;
@@ -102,11 +130,13 @@ static char *parse_string_raw(const char **p, const char *end, size_t *out_len) 
       free(s); return NULL;
     }
     if (n + 1 >= cap) {
-      if (cap > MAX_LINE) { free(s); return NULL; }
-      cap *= 2;
-      char *ns = realloc(s, cap);
+      if (cap >= MAX_LINE) { free(s); return NULL; }
+      size_t nc = cap * 2;
+      if (nc > MAX_LINE) nc = MAX_LINE;
+      char *ns = realloc(s, nc);
       if (!ns) { free(s); return NULL; }
       s = ns;
+      cap = nc;
     }
     s[n++] = c;
   }
@@ -115,6 +145,7 @@ static char *parse_string_raw(const char **p, const char *end, size_t *out_len) 
 }
 
 static JVal *parse_value(const char **p, const char *end, int depth);
+static void jfree(JVal *j);
 
 static JVal *parse_number(const char **p, const char *end) {
   const char *s = *p;
@@ -131,6 +162,7 @@ static JVal *parse_number(const char **p, const char *end) {
   buf[len] = 0;
   double v = strtod(buf, &endp);
   if (endp != buf + len) return NULL;
+  if (!isfinite(v)) return NULL;
   JVal *j = aalloc(sizeof(JVal));
   if (!j) return NULL;
   j->type = J_NUM;
@@ -166,13 +198,13 @@ static JVal *parse_value(const char **p, const char *end, int depth) {
       JVal *v = parse_value(p, end, depth + 1);
       if (!v) { free(key); goto fail_obj; }
       if (j->nkv == cap) {
-        if (cap >= 1024) { free(key); goto fail_obj; }
+        if (cap >= 1024) { free(key); jfree(v); goto fail_obj; }
         cap *= 2;
         char **nk = realloc(j->keys, sizeof(char *) * (size_t)cap);
-        if (!nk) { free(key); goto fail_obj; }
+        if (!nk) { free(key); jfree(v); goto fail_obj; }
         j->keys = nk;
         JVal **nv = realloc(j->vals, sizeof(JVal *) * (size_t)cap);
-        if (!nv) { free(key); goto fail_obj; }
+        if (!nv) { free(key); jfree(v); goto fail_obj; }
         j->vals = nv;
       }
       j->keys[j->nkv] = key;
@@ -184,7 +216,7 @@ static JVal *parse_value(const char **p, const char *end, int depth) {
       goto fail_obj;
     }
   fail_obj:
-    for (int i = 0; i < j->nkv; i++) free(j->keys[i]);
+    for (int i = 0; i < j->nkv; i++) { free(j->keys[i]); jfree(j->vals[i]); }
     free(j->keys);
     free(j->vals);
     return NULL;
@@ -203,10 +235,10 @@ static JVal *parse_value(const char **p, const char *end, int depth) {
       JVal *v = parse_value(p, end, depth + 1);
       if (!v) goto fail_arr;
       if (j->n == cap) {
-        if (cap >= 4096) goto fail_arr;
+        if (cap >= 4096) { jfree(v); goto fail_arr; }
         cap *= 2;
         JVal **ni = realloc(j->items, sizeof(JVal *) * (size_t)cap);
-        if (!ni) goto fail_arr;
+        if (!ni) { jfree(v); goto fail_arr; }
         j->items = ni;
       }
       j->items[j->n++] = v;
@@ -216,6 +248,7 @@ static JVal *parse_value(const char **p, const char *end, int depth) {
       goto fail_arr;
     }
   fail_arr:
+    for (int i = 0; i < j->n; i++) jfree(j->items[i]);
     free(j->items);
     return NULL;
   }
@@ -364,6 +397,7 @@ typedef struct HostState {
   const clap_plugin_note_ports_t *note_ports;
   const clap_plugin_tail_t *tail;
   clap_host_t host;
+  int inited;
   int active;
   int processing;
   double sample_rate;
@@ -380,6 +414,7 @@ typedef struct HostState {
   int64_t clock;
   uint32_t last_latency;
   int32_t next_note_id;
+  int32_t last_note_id[128];
 } HostState;
 
 static HostState H;
@@ -458,7 +493,8 @@ static void close_binary(void) {
   }
   if (H.plugin) { H.plugin->destroy(H.plugin); H.plugin = NULL; }
   if (H.dl) {
-    if (H.entry) H.entry->deinit();
+    if (H.inited && H.entry) H.entry->deinit();
+    H.inited = 0;
     dlclose(H.dl);
     H.dl = NULL;
   }
@@ -488,6 +524,7 @@ static int open_binary(const char *path, char *err, size_t errsz) {
     return -1;
   }
   if (!entry->init(path)) { snprintf(err, errsz, "clap_entry.init failed"); close_binary(); return -1; }
+  H.inited = 1;
   const clap_plugin_factory_t *f = (const clap_plugin_factory_t *)entry->get_factory(CLAP_PLUGIN_FACTORY_ID);
   if (!f) { snprintf(err, errsz, "no plugin factory"); close_binary(); return -1; }
   H.factory = f;
@@ -611,11 +648,13 @@ static void print_ports(void) {
   print_key("audioInputs"); putchar('[');
   if (H.audio_ports) {
     uint32_t n = H.audio_ports->count(H.plugin, true);
+    int first = 1;
     for (uint32_t i = 0; i < n && i < 32; i++) {
       clap_audio_port_info_t info;
       memset(&info, 0, sizeof(info));
       if (!H.audio_ports->get(H.plugin, i, true, &info)) continue;
-      if (i > 0) putchar(',');
+      if (!first) putchar(',');
+      first = 0;
       putchar('{'); print_key("id"); printf("%u", (unsigned)info.id);
       putchar(','); print_key("name"); print_json_str(info.name);
       printf(",\"channels\":%u,\"type\":", info.channel_count);
@@ -627,11 +666,13 @@ static void print_ports(void) {
   print_key("audioOutputs"); putchar('[');
   if (H.audio_ports) {
     uint32_t n = H.audio_ports->count(H.plugin, false);
+    int first = 1;
     for (uint32_t i = 0; i < n && i < 32; i++) {
       clap_audio_port_info_t info;
       memset(&info, 0, sizeof(info));
       if (!H.audio_ports->get(H.plugin, i, false, &info)) continue;
-      if (i > 0) putchar(',');
+      if (!first) putchar(',');
+      first = 0;
       putchar('{'); print_key("id"); printf("%u", (unsigned)info.id);
       putchar(','); print_key("name"); print_json_str(info.name);
       printf(",\"channels\":%u,\"type\":", info.channel_count);
@@ -673,6 +714,43 @@ static int ensure_buffers(uint32_t maxFrames) {
   if (!H.events) {
     H.events = malloc(sizeof(union Ev) * MAX_EVENTS);
     if (!H.events) return -1;
+  }
+  return 0;
+}
+
+/* Minimum supported layout: at most one main input and one main output port,
+ * each mono or stereo, and at least one audio output. Anything else is
+ * rejected by scan (status unsupported) and again at activation. */
+static int check_layout(char *reason, size_t sz) {
+  if (H.audio_in_ports > 1) {
+    snprintf(reason, sz, "unsupported audio port layout: %u input ports (at most 1 supported)", H.audio_in_ports);
+    return -1;
+  }
+  if (H.audio_out_ports > 1) {
+    snprintf(reason, sz, "unsupported audio port layout: %u output ports (at most 1 supported)", H.audio_out_ports);
+    return -1;
+  }
+  if (H.audio_out_ports < 1) {
+    snprintf(reason, sz, "unsupported audio port layout: no audio output port");
+    return -1;
+  }
+  if (H.audio_ports) {
+    for (int is_in = 1; is_in >= 0; is_in--) {
+      uint32_t n = is_in ? H.audio_in_ports : H.audio_out_ports;
+      for (uint32_t i = 0; i < n; i++) {
+        clap_audio_port_info_t pi;
+        memset(&pi, 0, sizeof(pi));
+        if (!H.audio_ports->get(H.plugin, i, is_in == 1, &pi)) {
+          snprintf(reason, sz, "unsupported audio port layout: failed to read port info");
+          return -1;
+        }
+        if (pi.channel_count < 1 || pi.channel_count > 2) {
+          snprintf(reason, sz, "unsupported audio port layout: %s port has %u channels (only mono/stereo supported)",
+                   is_in ? "input" : "output", pi.channel_count);
+          return -1;
+        }
+      }
+    }
   }
   return 0;
 }
@@ -746,6 +824,7 @@ static int op_init(const JVal *req, char *plugin_id_out, size_t outsz) {
   H.clock = 0;
   H.noffs = 0;
   H.next_note_id = 0;
+  for (int i = 0; i < 128; i++) H.last_note_id[i] = -1;
   int is_instrument = desc_has_feature(d, CLAP_PLUGIN_FEATURE_INSTRUMENT) ||
                       desc_has_feature(d, CLAP_PLUGIN_FEATURE_SYNTHESIZER) ||
                       (H.note_ports && H.note_ports->count(pl, true) > 0) ||
@@ -765,6 +844,11 @@ static int op_init(const JVal *req, char *plugin_id_out, size_t outsz) {
 
 static int op_activate(const JVal *req) {
   if (!H.plugin) { write_err("NOT_LOADED", "no plugin loaded"); return 0; }
+  char layout_err[256] = {0};
+  if (check_layout(layout_err, sizeof(layout_err)) != 0) {
+    write_err("UNSUPPORTED", layout_err);
+    return 0;
+  }
   double sr = jnum(req, "sampleRate", 48000);
   uint32_t maxFrames = (uint32_t)jnum(req, "maxFrames", 256);
   if (!(sr > 0) || sr > 768000) { write_err("BAD_REQUEST", "invalid sample rate"); return 0; }
@@ -810,6 +894,7 @@ static int op_reset(void) {
   arena_pos = 0;
   if (H.plugin && H.active && H.plugin->reset) H.plugin->reset(H.plugin);
   H.noffs = 0;
+  for (int i = 0; i < 128; i++) H.last_note_id[i] = -1;
   write_json("{\"ok\":true}");
   return 0;
 }
@@ -902,8 +987,6 @@ static int op_process(const JVal *req) {
   int64_t block_end = block_start + frames;
   /* First schedule pending note offs due in this block. */
   int keep = 0;
-  PendingOff late[MAX_PENDING_OFFS];
-  int nlate = 0;
   for (int i = 0; i < H.noffs; i++) {
     PendingOff *po = &H.offs[i];
     if (po->time < block_end) {
@@ -927,7 +1010,6 @@ static int op_process(const JVal *req) {
     }
   }
   H.noffs = keep;
-  (void)late; (void)nlate;
 
   JVal *evs = jget(req, "events");
   if (evs && evs->type == J_ARR) {
@@ -945,13 +1027,20 @@ static int op_process(const JVal *req) {
       if (vel > 1) vel = 1;
       const char *type = jstr(e, "type");
       int is_off = (type && strcmp(type, "note_off") == 0) || jnum(e, "kind", 0) == 1;
+      int32_t note_id;
+      if (is_off) {
+        note_id = H.last_note_id[key] >= 0 ? H.last_note_id[key] : H.next_note_id++;
+      } else {
+        note_id = H.next_note_id++;
+        H.last_note_id[key] = note_id;
+      }
       if (nev < MAX_EVENTS) {
         union Ev *ev = &H.events[nev++];
         memset(ev, 0, sizeof(*ev));
         ev->note.header.size = sizeof(clap_event_note_t);
         ev->note.header.type = is_off ? CLAP_EVENT_NOTE_OFF : CLAP_EVENT_NOTE_ON;
         ev->note.header.time = (uint32_t)off;
-        ev->note.note_id = H.next_note_id++;
+        ev->note.note_id = note_id;
         ev->note.port_index = 0;
         ev->note.channel = 0;
         ev->note.key = (int16_t)key;
@@ -959,9 +1048,30 @@ static int op_process(const JVal *req) {
         if (!is_off) {
           double dur = jnum(e, "durationFrames", -1);
           if (dur >= 0) {
+            if (dur > (double)MAX_FRAMES_CAP) dur = (double)MAX_FRAMES_CAP;
             double abs = (double)block_start + off + dur;
             if (abs > (double)(INT64_C(1) << 50)) abs = (double)block_start + off + frames; /* bounded */
-            queue_off((int64_t)llround(abs), (int16_t)key, 0.0, ev->note.note_id);
+            int64_t abs_time = (int64_t)llround(abs);
+            if (abs_time < block_end) {
+              /* Same-block note-off: emit it in this event list, not next block. */
+              if (nev < MAX_EVENTS) {
+                union Ev *offev = &H.events[nev++];
+                memset(offev, 0, sizeof(*offev));
+                offev->note.header.size = sizeof(clap_event_note_t);
+                offev->note.header.type = CLAP_EVENT_NOTE_OFF;
+                int64_t t = abs_time - block_start;
+                if (t < 0) t = 0;
+                if (t >= frames) t = frames - 1;
+                offev->note.header.time = (uint32_t)t;
+                offev->note.note_id = ev->note.note_id;
+                offev->note.port_index = 0;
+                offev->note.channel = 0;
+                offev->note.key = ev->note.key;
+                offev->note.velocity = 0.0;
+              }
+            } else {
+              queue_off(abs_time, (int16_t)key, 0.0, ev->note.note_id);
+            }
           }
         }
       }
@@ -1116,9 +1226,11 @@ static int op_save_state(void) {
   char *b64 = b64encode(m.buf, m.len, &blen);
   free(m.buf);
   if (!b64) { write_err("OOM", "state encode failed"); return 0; }
-  fputs("{\"ok\":true,\"state\":", stdout);
-  print_json_str(b64);
-  fputs("}\n", stdout);
+  if (blen > MAX_STATE_B64) { free(b64); write_err("STATE_FAILED", "state too large"); return 0; }
+  size_t b64len = strlen(b64);
+  fputs("{\"ok\":true,\"state\":\"", stdout);
+  fwrite(b64, 1, b64len, stdout);
+  fputs("\"}\n", stdout);
   fflush(stdout);
   free(b64);
   return 0;
@@ -1129,10 +1241,11 @@ static int op_load_state(const JVal *req) {
   const char *b64 = jstr(req, "state");
   if (!b64) { write_err("BAD_REQUEST", "missing state"); return 0; }
   size_t n = strlen(b64);
-  if (n > MAX_STATE * 2) { write_err("BAD_REQUEST", "state too large"); return 0; }
+  if (n > MAX_STATE_B64) { write_err("BAD_REQUEST", "state too large"); return 0; }
   size_t rawlen = 0;
   uint8_t *raw = b64decode(b64, n, &rawlen);
   if (!raw) { write_err("BAD_REQUEST", "invalid base64"); return 0; }
+  if (rawlen > MAX_STATE) { free(raw); write_err("BAD_REQUEST", "state too large"); return 0; }
   MemStream m; memset(&m, 0, sizeof(m));
   m.buf = raw; m.len = rawlen;
   clap_istream_t is;
@@ -1195,7 +1308,8 @@ int main(void) {
     arena_pos = 0;
     const char *p = line, *end = line + n;
     JVal *req = parse_value(&p, end, 0);
-    if (!req || req->type != J_OBJ) {
+    skip_ws(&p, end);
+    if (!req || req->type != J_OBJ || p != end) {
       jfree(req);
       write_err("BAD_REQUEST", "invalid JSON");
       continue;

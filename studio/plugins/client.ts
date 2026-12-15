@@ -71,6 +71,7 @@ export class PluginWorker {
   private worker: Worker
   private closed = false
   private info: PluginOpenResult | null = null
+  private workerFailure = ""
 
   constructor(opts: PluginWorkerOptions = {}) {
     this.deviceId = opts.deviceId ?? ""
@@ -82,7 +83,12 @@ export class PluginWorker {
       workerData: { sab: this.bridge.sab, hostPath, timeoutMs: this.timeoutMs },
     })
     try { this.worker.unref() } catch { /* older Bun */ }
-    this.worker.on("error", () => { /* surfaced as crash/timeout through the bridge */ })
+    this.worker.on("error", (e) => {
+      this.workerFailure = `worker error: ${e instanceof Error ? e.message : String(e)}`
+    })
+    this.worker.on("exit", (code) => {
+      if (!this.closed) this.workerFailure = `worker exited code=${code}`
+    })
   }
 
   private fail(code: PluginErrorCode, message: string): never {
@@ -111,16 +117,24 @@ export class PluginWorker {
     const timeout = timeoutOverrideMs ?? this.timeoutMs
     const wait = Atomics.wait(ctrl, C_STATUS, 1, timeout + 2000)
     if (wait === "timed-out") {
+      const observed = Atomics.load(ctrl, C_STATUS)
+      const respLen = Atomics.load(ctrl, C_RESP_LEN)
       this.closed = true
       try { void this.worker.terminate() } catch { /* ignore */ }
-      this.fail("PLUGIN_TIMEOUT", `plugin worker did not answer within ${timeout}ms`)
+      const diag = `bridge status=${observed} respLen=${respLen} reqLen=${bytes.length}${this.workerFailure ? `, ${this.workerFailure}` : ""}`
+      this.fail("PLUGIN_TIMEOUT", `plugin worker did not answer within ${timeout}ms (${diag})`)
     }
     const status = Atomics.load(ctrl, C_STATUS)
     const respLen = Atomics.load(ctrl, C_RESP_LEN)
+    if (status !== 2 && status !== 3) {
+      Atomics.store(ctrl, C_STATUS, 0)
+      Atomics.notify(ctrl, C_STATUS, 1)
+      this.fail("PLUGIN_CRASHED", `invalid bridge status ${status} (respLen=${respLen}${this.workerFailure ? `, ${this.workerFailure}` : ""})`)
+    }
     if (respLen < 0 || respLen > bridge.resp.length) {
       Atomics.store(ctrl, C_STATUS, 0)
       Atomics.notify(ctrl, C_STATUS, 1)
-      this.fail("PLUGIN_CRASHED", "invalid response length")
+      this.fail("PLUGIN_CRASHED", `invalid response length ${respLen} (bridge status=${status}${this.workerFailure ? `, ${this.workerFailure}` : ""})`)
     }
     const text = decoder.decode(bridge.resp.subarray(0, respLen))
     Atomics.store(ctrl, C_STATUS, 0)
@@ -129,18 +143,20 @@ export class PluginWorker {
     try {
       parsed = JSON.parse(text) as Record<string, unknown>
     } catch {
-      this.fail("PLUGIN_CRASHED", "invalid JSON from plugin worker")
+      this.fail("PLUGIN_CRASHED", `invalid JSON from plugin worker (bridge status=${status}, respLen=${respLen}${this.workerFailure ? `, ${this.workerFailure}` : ""})`)
     }
     if (status !== 2 || parsed.ok !== true) {
       let code = typeof parsed.code === "string" ? parsed.code : "PLUGIN_CRASHED"
-      const err = typeof parsed.error === "string" ? parsed.error : "plugin error"
+      const detail = typeof parsed.error === "string" && parsed.error.trim().length > 0
+        ? parsed.error
+        : `plugin error (bridge status=${status}, respLen=${respLen}, code=${code}${this.workerFailure ? `, ${this.workerFailure}` : ""})`
       if (code === "UNKNOWN_OP") code = "BAD_REQUEST"
       if (this.deviceId || this.pluginId) {
         const tag = [this.deviceId ? `device ${this.deviceId}` : "", this.pluginId ? `plugin ${this.pluginId}` : ""]
           .filter(Boolean).join(", ")
-        this.fail(code, `[${tag}] ${err}`)
+        this.fail(code, `[${tag}] ${detail}`)
       }
-      this.fail(code, err)
+      this.fail(code, detail)
     }
     if (audio && op === "process") {
       soundCopyOut(bridge, audio.left, audio.right, audio.frames)
@@ -202,19 +218,21 @@ export class PluginWorker {
   }
 
   dispose(): void {
-    if (this.closed) return
+    const wasClosed = this.closed
     this.closed = true
-    try {
-      // best-effort graceful quit; bounded short timeout
-      const reqText = JSON.stringify({ op: "quit" })
-      const bytes = encoder.encode(reqText)
-      this.bridge.req.set(bytes, 0)
-      Atomics.store(this.bridge.ctrl, C_REQ_LEN, bytes.length)
-      Atomics.store(this.bridge.ctrl, C_STATUS, 1)
-      Atomics.notify(this.bridge.ctrl, C_STATUS, 1)
-      Atomics.wait(this.bridge.ctrl, C_STATUS, 1, 1000)
-      Atomics.store(this.bridge.ctrl, C_STATUS, 0)
-    } catch { /* ignore */ }
+    if (!wasClosed) {
+      try {
+        // best-effort graceful quit; worker kills + reaps the child before replying
+        const reqText = JSON.stringify({ op: "quit" })
+        const bytes = encoder.encode(reqText)
+        this.bridge.req.set(bytes, 0)
+        Atomics.store(this.bridge.ctrl, C_REQ_LEN, bytes.length)
+        Atomics.store(this.bridge.ctrl, C_STATUS, 1)
+        Atomics.notify(this.bridge.ctrl, C_STATUS, 1)
+        Atomics.wait(this.bridge.ctrl, C_STATUS, 1, 1500)
+        Atomics.store(this.bridge.ctrl, C_STATUS, 0)
+      } catch { /* ignore */ }
+    }
     try { void this.worker.terminate() } catch { /* ignore */ }
   }
 }
@@ -321,7 +339,17 @@ export function createPluginDevice(
     const byId = new Map(paramList.map((p) => [p.id, p]))
     const p: Params = {}
     for (const pinfo of paramList) p[pinfo.id] = pinfo.current
-    // apply provided params (validate ids/ranges, native values)
+    // Precedence: restore the saved state first, then apply explicit score
+    // param overrides on top of it (explicit params win).
+    if (opts.state !== undefined) {
+      worker.loadState(opts.state)
+      const refreshed = worker.params()
+      for (const pinfo of refreshed.params) {
+        const spec = byId.get(pinfo.id)
+        if (spec) spec.current = pinfo.current
+        p[pinfo.id] = pinfo.current
+      }
+    }
     for (const [key, raw] of Object.entries(params)) {
       const spec = byId.get(key)
       if (!spec) throw new PluginError("NOT_FOUND", `[device ${deviceId}, plugin ${pluginId}] unknown param ${key}`, errInfo)
@@ -331,15 +359,6 @@ export function createPluginDevice(
       const cur = worker.setParam(Number(key), v)
       spec.current = cur
       p[key] = cur
-    }
-    if (opts.state !== undefined) {
-      worker.loadState(opts.state)
-      const refreshed = worker.params()
-      for (const pinfo of refreshed.params) {
-        const spec = byId.get(pinfo.id)
-        if (spec) spec.current = pinfo.current
-        p[pinfo.id] = pinfo.current
-      }
     }
     const pending = new Map<number, number>()
     const stats = { frames: 0, blocks: 0, graph: opened.kind as "instrument" | "effect" }
