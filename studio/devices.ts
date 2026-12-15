@@ -9,6 +9,9 @@ import { normalizeNewlines } from "./dsp/compiler.ts"
 import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+import { decodeWav } from "./wav.ts"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 
 export interface DeviceBuildOptions {
   binaryDigest?: string
@@ -19,6 +22,10 @@ export interface DeviceBuildOptions {
   state?: string
   plugins?: PluginRuntimeOptions
   maxDelayMs?: number // stock.delay history capacity hint (max reachable time, including automation)
+  irAsset?: string // sha256 of WAV IR asset (stock.convolver); resolved when projectDir given
+  projectDir?: string // <project>/assets/<sha256> lookup root for convolver IR assets
+  irChannels?: [Float32Array, Float32Array] // pre-decoded stereo IR (host/library/tests)
+  sampleRateHint?: number
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
@@ -81,6 +88,23 @@ class Biq {
     else if (type === "lp") { b0 = b2 = (1 - c) / 2; b1 = 1 - c }
     else if (type === "bp") { b0 = al; b1 = 0; b2 = -al }
     else if (type === "notch") { b0 = 1; b1 = -2 * c; b2 = 1 }
+    else if (type === "lowShelf" || type === "highShelf") {
+      // RBJ cookbook shelves; As = 10^(g/40) = sqrt(db(gain)) (bell below keeps legacy db() calibration).
+      const A = db(gainDb), As = Math.sqrt(A), sq = Math.sqrt(As), t = 2 * sq * al
+      let a0 = 0, a1c = 0, a2c = 0
+      if (type === "lowShelf") {
+        b0 = As * ((As + 1) - (As - 1) * c + t); b1 = 2 * As * ((As - 1) - (As + 1) * c)
+        b2 = As * ((As + 1) - (As - 1) * c - t); a0 = (As + 1) + (As - 1) * c + t
+        a1c = -2 * ((As - 1) + (As + 1) * c); a2c = (As + 1) + (As - 1) * c - t
+      } else {
+        b0 = As * ((As + 1) + (As - 1) * c + t); b1 = -2 * As * ((As - 1) + (As + 1) * c)
+        b2 = As * ((As + 1) + (As - 1) * c - t); a0 = (As + 1) - (As - 1) * c + t
+        a1c = 2 * ((As - 1) - (As + 1) * c); a2c = (As + 1) - (As - 1) * c - t
+      }
+      this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
+      this.a1 = a1c / a0; this.a2 = a2c / a0
+      return
+    }
     else { const A = db(gainDb); b0 = 1 + al * A; b2 = 1 - al * A; b1 = -2 * c } // peaking bell
     const a0 = 1 + al
     this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
@@ -210,20 +234,53 @@ const gainDevice = (p: Params): Built => {
 }
 
 const eqDevice = (p: Params, sr: number): Built => {
-  const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
-  const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
+  // ponytail: 8 bands x 2 cascaded biquads x (L/R-or-M/S slot). Tilt uses lowShelf+highShelf; 24 dB/oct HP/LP cascades both stages.
+  const bandBiquads: Biq[][][] = Array.from({ length: 8 }, () =>
+    [[new Biq("bell", 1000, 0.707, 0, sr), new Biq("bell", 1000, 0.707, 0, sr)],
+     [new Biq("bell", 1000, 0.707, 0, sr), new Biq("bell", 1000, 0.707, 0, sr)]])
+  const hp = [[new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)],
+              [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]]
+  const lp = [[new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)],
+              [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]]
   const bell = [new Biq("bell", 1000, 1, 0, sr), new Biq("bell", 1000, 1, 0, sr)]
   let lastKey = ""
   const refresh = (): void => {
-    const hpHz = num(p, "hpHz", 20); const lpHz = num(p, "lpHz", 20000)
-    const bHz = num(p, "bellHz", 1000); const bQ = num(p, "bellQ", 1); const bG = num(p, "bellGainDb", 0)
-    const key = `${hpHz}|${lpHz}|${bHz}|${bQ}|${bG}`
+    // Dirty-check: trig recompute skipped when the resolved band tuple is unchanged.
+    const key = [
+      num(p, "hpHz", 20), num(p, "hpSlope", 12), num(p, "lpHz", 20000), num(p, "lpSlope", 12),
+      num(p, "bellHz", 1000), num(p, "bellQ", 1), num(p, "bellGainDb", 0),
+      num(p, "midHz", 1000), num(p, "midQ", 1), num(p, "midGainDb", 0),
+      ...Array.from({ length: 8 }, (_, i) => [str(p, `band${i + 1}Type`, "off"), num(p, `band${i + 1}Hz`, 1000),
+        num(p, `band${i + 1}GainDb`, 0), num(p, `band${i + 1}Q`, 0.707), str(p, `band${i + 1}Slope`, "12"),
+        str(p, `band${i + 1}Channel`, "stereo")].join(",")).join(";"),
+    ].join("|")
     if (key === lastKey) return
     lastKey = key
+    const hpHz = num(p, "hpHz", 20); const lpHz = num(p, "lpHz", 20000)
+    const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
+    // mid* aliases the legacy bell when its gain is non-zero; bell* otherwise.
+    const useMid = num(p, "midGainDb", 0) !== 0
+    const bHz = useMid ? num(p, "midHz", 1000) : num(p, "bellHz", 1000)
+    const bQ = useMid ? num(p, "midQ", 1) : num(p, "bellQ", 1)
+    const bG = useMid ? num(p, "midGainDb", 0) : num(p, "bellGainDb", 0)
     for (let c = 0; c < 2; c++) {
-      hp[c].set("hp", hpHz, 0.707, 0, sr)
-      lp[c].set("lp", lpHz, 0.707, 0, sr)
+      hp[0][c].set("hp", hpHz, 0.707, 0, sr)
+      if (hp24) hp[1][c].set("hp", hpHz, 0.707, 0, sr)
+      lp[0][c].set("lp", lpHz, 0.707, 0, sr)
+      if (lp24) lp[1][c].set("lp", lpHz, 0.707, 0, sr)
       bell[c].set("bell", bHz, bQ, bG, sr)
+    }
+    for (let i = 0; i < 8; i++) {
+      const type = str(p, `band${i + 1}Type`, "off")
+      if (type === "off") continue
+      const hz = num(p, `band${i + 1}Hz`, 1000), gain = num(p, `band${i + 1}GainDb`, 0),
+        q = num(p, `band${i + 1}Q`, 0.707), s24 = str(p, `band${i + 1}Slope`, "12") === "24"
+      for (let slot = 0; slot < 2; slot++) {
+        const s0 = bandBiquads[i][0][slot]!, s1 = bandBiquads[i][1][slot]!
+        if (type === "tilt") { s0.set("lowShelf", hz, q, -gain / 2, sr); s1.set("highShelf", hz, q, gain / 2, sr) }
+        else if ((type === "hp" || type === "lp") && s24) { s0.set(type, hz, 0.707, 0, sr); s1.set(type, hz, 0.707, 0, sr) }
+        else { s0.set(type === "bell" ? "bell" : type, hz, q, gain, sr); s1.set("bell", 1000, 1, 0, sr) }
+      }
     }
   }
   refresh()
@@ -231,10 +288,33 @@ const eqDevice = (p: Params, sr: number): Built => {
     id: "stock.eq", type: "stock.eq", params: p, latency: 0,
     process(l, r) {
       refresh()
+      const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
+      const active: { i: number; type: string; channel: string; cascade: boolean }[] = []
+      for (let i = 0; i < 8; i++) {
+        const type = str(p, `band${i + 1}Type`, "off")
+        if (type === "off") continue
+        active.push({ i, type, channel: str(p, `band${i + 1}Channel`, "stereo"),
+          cascade: type === "tilt" || ((type === "hp" || type === "lp") && str(p, `band${i + 1}Slope`, "12") === "24") })
+      }
+      const runBand = (i: number, cascade: boolean, slot: number, v: number): number => {
+        const s0 = bandBiquads[i][0][slot]!
+        return cascade ? bandBiquads[i][1][slot]!.run(s0.run(v)) : s0.run(v)
+      }
       for (let i = 0; i < l.length; i++) {
-        let x = l[i]; let y = r[i]
-        x = bell[0].run(lp[0].run(hp[0].run(x)))
-        y = bell[1].run(lp[1].run(hp[1].run(y)))
+        let x = hp[0][0].run(l[i]!); let y = hp[0][1].run(r[i]!)
+        if (hp24) { x = hp[1][0].run(x); y = hp[1][1].run(y) }
+        x = bell[0].run(x); y = bell[1].run(y)
+        x = lp[0][0].run(x); y = lp[0][1].run(y)
+        if (lp24) { x = lp[1][0].run(x); y = lp[1][1].run(y) }
+        for (const b of active) {
+          if (b.channel === "mid") {
+            const m = (x + y) / 2, s = (x - y) / 2, mo = runBand(b.i, b.cascade, 0, m)
+            x = mo + s; y = mo - s
+          } else if (b.channel === "side") {
+            const m = (x + y) / 2, s = (x - y) / 2, so = runBand(b.i, b.cascade, 1, s)
+            x = m + so; y = m - so
+          } else { x = runBand(b.i, b.cascade, 0, x); y = runBand(b.i, b.cascade, 1, y) }
+        }
         l[i] = x; r[i] = y
       }
     },
@@ -1319,6 +1399,316 @@ const tapeDevice = (p: Params, sr: number): Built => {
   }
 }
 
+// ---- stock.convolver: uniform partitioned FFT overlap-save -----------------
+// Deterministic IR generation (seeded LCG velvet noise + analytic early reflections),
+// zero-DC (demeaned per channel), so legacy probes/bounces stay bit-stable.
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+interface IrSpec { frames: number; rt60: number; early: number[]; dampHz: number; velvet: number }
+/** Preset geometry in seconds at any rate (frames/resampled by generation). */
+const IR_PRESETS: Record<string, IrSpec> = {
+  studio_room: { frames: 1.8, rt60: 0.9, early: [0.011, 0.019, 0.027, 0.041, 0.063, 0.089], dampHz: 6000, velvet: 180 },
+  warm_plate: { frames: 2.4, rt60: 1.4, early: [0.007, 0.013, 0.021, 0.034, 0.052], dampHz: 3500, velvet: 120 },
+  concert_hall: { frames: 3.8, rt60: 2.2, early: [0.017, 0.029, 0.043, 0.067, 0.098, 0.141, 0.203], dampHz: 4500, velvet: 260 },
+  tight_chamber: { frames: 0.7, rt60: 0.35, early: [0.005, 0.009, 0.015, 0.023], dampHz: 9000, velvet: 320 },
+}
+const PRESET_TAIL_MS: Record<string, number> = { studio_room: 1800, warm_plate: 2400, concert_hall: 3800, tight_chamber: 700 }
+
+function syntheticIr(preset: string, sr: number, trim: number): [Float64Array, Float64Array] {
+  const spec = IR_PRESETS[preset] ?? IR_PRESETS.studio_room!
+  const frames = Math.max(16, Math.min(Math.round(spec.frames * trim * sr), 30 * sr))
+  const rt = Math.max(0.05, spec.rt60 * trim)
+  const rand = mulberry32(0x5eed_1234 ^ (preset.length * 7919) ^ Math.round(sr))
+  const mk = (seedOff: number, earlySign: number): Float64Array => {
+    const r = mulberry32((0x5eed_1234 ^ (preset.length * 7919) ^ Math.round(sr) ^ seedOff) >>> 0)
+    const ir = new Float64Array(frames)
+    void rand
+    // diffuse velvet tail: sparse impulses, exponential decay (RT60), frequency-dependent damping via 1-pole LP
+    const lp = 1 - Math.exp((-2 * Math.PI * spec.dampHz) / sr)
+    let lpState = 0
+    const dense = new Float64Array(frames)
+    for (let i = 0; i < frames; i++) {
+      const decay = 10 ** ((-3 * (i / sr)) / rt)
+      dense[i] = (r() * 2 - 1) * decay * 0.35
+    }
+    // velvet sparsification: keep one signed pulse per (frames/velvet) window
+    const win = Math.max(1, Math.floor(frames / spec.velvet))
+    for (let w = 0; w < frames; w += win) {
+      const pos = Math.min(frames - 1, w + Math.floor(r() * win))
+      const sign = r() < 0.5 ? -1 : 1
+      const decay = 10 ** ((-3 * (pos / sr)) / rt)
+      ir[pos] += sign * decay * 0.9
+      const smooth = 0.3 * decay
+      if (pos + 1 < frames) ir[pos + 1] += sign * smooth
+    }
+    for (let i = 0; i < frames; i++) ir[i] += dense[i]
+    // early reflections: discrete taps with alternating sign, LP'd lightly
+    for (let k = 0; k < spec.early.length; k++) {
+      const at = Math.round(spec.early[k]! * sr)
+      if (at >= frames) continue
+      const amp = earlySign * (k % 2 === 0 ? 1 : -0.7) * 0.28 * 10 ** ((-3 * (at / sr)) / rt)
+      ir[at] += amp
+      if (at + 1 < frames) ir[at + 1] += amp * 0.35
+    }
+    for (let i = 0; i < frames; i++) { lpState += lp * (ir[i]! - lpState); ir[i] = lpState }
+    // normalize energy, then demean (zero DC)
+    let e = 0
+    for (let i = 0; i < frames; i++) e += ir[i]! * ir[i]!
+    const n = e > 0 ? 1 / Math.sqrt(e) : 0
+    let sum = 0
+    for (let i = 0; i < frames; i++) { ir[i] = ir[i]! * n; sum += ir[i]! }
+    const mean = sum / frames
+    for (let i = 0; i < frames; i++) ir[i] -= mean
+    windowDemean(ir)
+    return ir
+  }
+  return [mk(0, 1), mk(1, -1)]
+}
+function windowDemean(x: Float64Array): void {
+  // remove residual low-frequency drift in 100 ms windows (keeps DC ~0)
+  const w = 4800
+  for (let s = 0; s < x.length; s += w) {
+    const end = Math.min(x.length, s + w)
+    let sum = 0
+    for (let i = s; i < end; i++) sum += x[i]!
+    const m = sum / Math.max(1, end - s)
+    for (let i = s; i < end; i++) x[i] -= m
+  }
+}
+
+function loadIrAsset(hash: string, projectDir: string | undefined, sr: number): [Float32Array, Float32Array] {
+  if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error("stock.convolver: invalid asset hash " + hash)
+  let bytes: Uint8Array | undefined
+  if (projectDir) {
+    const file = join(projectDir, "assets", hash)
+    if (!existsSync(file)) throw new Error("stock.convolver: missing asset " + hash)
+    bytes = readFileSync(file)
+  }
+  if (!bytes) throw new Error("stock.convolver: asset " + hash + " not resolvable (no projectDir/assets)")
+  const wav = decodeWav(bytes)
+  if (wav.sampleRate !== sr) throw new Error("stock.convolver: IR asset is " + wav.sampleRate + " Hz, expected " + sr + " Hz")
+  const l = wav.channels[0]!
+  const r = wav.channels[1] ?? l
+  return [l, r]
+}
+
+// FFT plan (power-of-two, cached twiddles) — same scheme as perception.ts
+interface Fft2Plan { rev: Uint32Array; cos: Float64Array; sin: Float64Array }
+const fft2Plans = new Map<number, Fft2Plan>()
+function fft2Plan(n: number): Fft2Plan {
+  let p = fft2Plans.get(n)
+  if (p) return p
+  const rev = new Uint32Array(n)
+  const bits = Math.round(Math.log2(n))
+  for (let i = 0; i < n; i++) { let r = 0; for (let b = 0; b < bits; b++) r = (r << 1) | ((i >> b) & 1); rev[i] = r }
+  const half = n >> 1
+  const cos = new Float64Array(half), sin = new Float64Array(half)
+  for (let k = 0; k < half; k++) { const a = (-2 * Math.PI * k) / n; cos[k] = Math.cos(a); sin[k] = Math.sin(a) }
+  p = { rev, cos, sin }; fft2Plans.set(n, p); return p
+}
+function fft2(re: Float64Array, im: Float64Array, plan: Fft2Plan, inverse: boolean): void {
+  const n = re.length, rev = plan.rev, cos = plan.cos, sin = plan.sin
+  for (let i = 0; i < n; i++) {
+    const j = rev[i]!
+    if (i < j) { const tr = re[i]!; re[i] = re[j]!; re[j] = tr; const ti = im[i]!; im[i] = im[j]!; im[j] = ti }
+  }
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1, step = n / size
+    for (let i = 0; i < n; i += size) {
+      for (let k = 0, tw = 0; k < half; k++, tw += step) {
+        const wr = cos[tw]!, wi = (inverse ? -sin[tw]! : sin[tw]!)
+        const a = i + k, b = a + half
+        const xr = re[b]! * wr - im[b]! * wi, xi = re[b]! * wi + im[b]! * wr
+        const ur = re[a]!, ui = im[a]!
+        re[a] = ur + xr; im[a] = ui + xi; re[b] = ur - xr; im[b] = ui - xi
+      }
+    }
+  }
+  if (inverse) { const s = 1 / n; for (let i = 0; i < n; i++) { re[i] = re[i]! * s; im[i] = im[i]! * s } }
+}
+
+const PART = 512 // partition size (frames); FFT size = 2*PART (overlap-save, linear conv per partition)
+class PartitionedConvolver {
+  readonly nParts: number
+  readonly irFrames: number
+  private readonly size = PART * 2
+  private readonly plan = fft2Plan(this.size)
+  // H[partition][bin] complex spectra, per output channel (2) x input channel (2)
+  private readonly spec: Float64Array[] // [outCh][part*size + bin*2 + (0=re,1=im)]
+  private readonly inHist: Float64Array[] // per input channel ring of past spectra blocks
+  private readonly blockRe = new Float64Array(this.size)
+  private readonly blockIm = new Float64Array(this.size)
+  private readonly accRe = new Float64Array(this.size)
+  private readonly accIm = new Float64Array(this.size)
+  private histPos = 0
+  private histFilled = 0
+  tailFrames = 0
+
+  constructor(irL: Float64Array | Float32Array, irR: Float64Array | Float32Array) {
+    this.irFrames = Math.max(1, irL.length)
+    this.nParts = Math.ceil(this.irFrames / PART)
+    this.tailFrames = Math.max(0, (this.nParts - 1) * PART + PART)
+    this.spec = []
+    for (let out = 0; out < 2; out++) this.spec.push(new Float64Array(this.nParts * this.size * 2))
+    this.inHist = [new Float64Array(this.nParts * this.size * 2), new Float64Array(this.nParts * this.size * 2)]
+    const re = new Float64Array(this.size), im = new Float64Array(this.size)
+    const zeroIn = (out: number, src: Float64Array | Float32Array): void => {
+      // one input channel feeds both outputs identically (mono IR duplicated): handled by caller
+      void out; void src
+    }
+    void zeroIn
+    // spectrums: output L <- input L*IR-L + input R*IR-R cross terms omitted for mono: we convolve each input channel with its own IR channel
+    this.fillSpectrum(0, irL)
+    this.fillSpectrum(1, irR)
+  }
+  private fillSpectrum(out: number, ir: Float64Array | Float32Array): void {
+    const re = new Float64Array(this.size), im = new Float64Array(this.size)
+    for (let part = 0; part < this.nParts; part++) {
+      re.fill(0); im.fill(0)
+      const start = part * PART
+      for (let i = 0; i < PART && start + i < ir.length; i++) re[i] = ir[start + i]!
+      fft2(re, im, this.plan, false)
+      const dst = this.spec[out]!
+      for (let b = 0; b < this.size; b++) { dst[(part * this.size + b) * 2] = re[b]!; dst[(part * this.size + b) * 2 + 1] = im[b]! }
+    }
+  }
+  /** Push one PART-frame block (inL/inR), return wet block into outL/outR (length PART). */
+  processBlock(inL: Float32Array, inR: Float32Array, outL: Float32Array, outR: Float32Array): void {
+    // overlap-save: FFT of [prev PART | curr PART] per input channel
+    for (let ch = 0; ch < 2; ch++) {
+      const src = ch === 0 ? inL : inR
+      const re = this.blockRe, im = this.blockIm
+      re.fill(0); im.fill(0)
+      // previous block stored in hist tail
+      const hist = this.inHist[ch]!
+      // prev block is the last PART samples kept in a small time buffer
+      const prev = this.prevBlock(ch)
+      for (let i = 0; i < PART; i++) re[i] = prev[i]!
+      for (let i = 0; i < PART; i++) re[PART + i] = src[i]!
+      fft2(re, im, this.plan, false)
+      const pos = this.histPos
+      for (let b = 0; b < this.size; b++) { hist[(pos * this.size + b) * 2] = re[b]!; hist[(pos * this.size + b) * 2 + 1] = im[b]! }
+      this.setPrevBlock(ch, src)
+    }
+    this.histPos = (this.histPos + 1) % this.nParts
+    if (this.histFilled < this.nParts) this.histFilled++
+    for (let out = 0; out < 2; out++) {
+      const inCh = out // L->Lp, R->Rp (mono source duplicated by caller)
+      this.accRe.fill(0); this.accIm.fill(0)
+      const hist = this.inHist[inCh]!
+      const sp = this.spec[out]!
+      for (let lag = 0; lag < this.histFilled; lag++) {
+        const hi = ((this.histPos - 1 - lag) % this.nParts + this.nParts) % this.nParts
+        const baseH = hi * this.size * 2, baseS = lag * this.size * 2
+        for (let b = 0; b < this.size; b++) {
+          const hr = hist[baseH + b * 2]!, hi2 = hist[baseH + b * 2 + 1]!
+          const sr2 = sp[baseS + b * 2]!, si2 = sp[baseS + b * 2 + 1]!
+          this.accRe[b] = this.accRe[b]! + (hr * sr2 - hi2 * si2)
+          this.accIm[b] = this.accIm[b]! + (hr * si2 + hi2 * sr2)
+        }
+      }
+      fft2(this.accRe, this.accIm, this.plan, true)
+      const dst = out === 0 ? outL : outR
+      for (let i = 0; i < PART; i++) dst[i] = this.accRe[PART + i]!
+    }
+  }
+  private readonly prevL = new Float32Array(PART)
+  private readonly prevR = new Float32Array(PART)
+  private prevBlock(ch: number): Float32Array { return ch === 0 ? this.prevL : this.prevR }
+  private setPrevBlock(ch: number, src: Float32Array): void { this.prevBlock(ch).set(src) }
+}
+
+const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  const preset = str(p, "preset", "studio_room")
+  const trim = clamp(num(p, "decayTrimS", 1), 0.1, 4)
+  let irL: Float64Array | Float32Array, irR: Float64Array | Float32Array
+  let irFrames = 0
+  const assetHash = options.irAsset ?? (typeof p.asset === "string" ? p.asset : undefined)
+  if (options.irChannels) {
+    [irL, irR] = options.irChannels; irFrames = irL.length
+    irL = Float64Array.from(irL); irR = Float64Array.from(irR)
+  } else if (assetHash) {
+    const [a, b] = loadIrAsset(assetHash, options.projectDir, sr)
+    irL = Float64Array.from(a); irR = Float64Array.from(b); irFrames = irL.length
+  } else {
+    [irL, irR] = syntheticIr(preset, sr, trim); irFrames = irL.length
+  }
+  // apply decayTrim for asset IRs by truncating/exp-weighting: scale tail via simple truncation + weighting
+  if (assetHash || options.irChannels) {
+    const target = Math.max(16, Math.round(irFrames * trim))
+    const apply = (src: Float64Array): Float64Array => {
+      const out = new Float64Array(Math.min(target, src.length))
+      for (let i = 0; i < out.length; i++) out[i] = src[i]!
+      let e = 0; for (let i = 0; i < out.length; i++) e += out[i]! * out[i]!
+      const n = e > 0 ? 1 / Math.sqrt(e) : 0
+      let sum = 0; for (let i = 0; i < out.length; i++) { out[i] = out[i]! * n; sum += out[i]! }
+      const m = sum / out.length; for (let i = 0; i < out.length; i++) out[i] -= m
+      return out
+    }
+    irL = apply(irL as Float64Array); irR = apply(irR as Float64Array); irFrames = irL.length
+  }
+  const conv = new PartitionedConvolver(irL, irR)
+  const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
+  const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
+  const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
+  const preL = new Float32Array(maxPre); const preR = new Float32Array(maxPre)
+  let preWp = 0
+  const inL = new Float32Array(PART); const inR = new Float32Array(PART)
+  const wetL = new Float32Array(PART); const wetR = new Float32Array(PART)
+  let fill = 0
+  let wetPos = 0
+  let peak = 0
+  return {
+    id: "stock.convolver", type: "stock.convolver", params: p, latency: 0,
+    process(l, r) {
+      const mix = clamp(num(p, "mix", 1), 0, 1)
+      const width = clamp(num(p, "width", 1), 0, 2)
+      const outG = db(num(p, "outputGainDb", 0))
+      const pre = clamp(Math.round((num(p, "preDelayMs", 10) * sr) / 1000), 0, maxPre - 2)
+      hp[0].set("hp", clamp(num(p, "hpHz", 20), 20, 20000), 0.707, 0, sr)
+      hp[1].set("hp", clamp(num(p, "hpHz", 20), 20, 20000), 0.707, 0, sr)
+      lp[0].set("lp", clamp(num(p, "lpHz", 20000), 20, 20000), 0.707, 0, sr)
+      lp[1].set("lp", clamp(num(p, "lpHz", 20000), 20, 20000), 0.707, 0, sr)
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        preL[preWp] = dryL; preR[preWp] = dryR
+        const rp = (((preWp - pre) % maxPre) + maxPre) % maxPre
+        let xL = preL[rp]!; let xR = preR[rp]!
+        preWp = (preWp + 1) % maxPre
+        xL = lp[0].run(hp[0].run(xL)); xR = lp[1].run(hp[1].run(xR))
+        inL[fill] = xL; inR[fill] = xR; fill++
+        if (fill === PART) {
+          conv.processBlock(inL, inR, wetL, wetR)
+          fill = 0
+          inL.fill(0); inR.fill(0)
+        }
+        const wp = wetPos % PART
+        wetPos++
+        let wL = wetL[wp]!, wR = wetR[wp]!
+        if (!Number.isFinite(wL)) wL = 0
+        if (!Number.isFinite(wR)) wR = 0
+        const m = (wL + wR) / 2, s = ((wL - wR) / 2) * width
+        const oL = (dryL * (1 - mix) + mix * (m + s)) * outG
+        const oR = (dryR * (1 - mix) + mix * (m - s)) * outG
+        l[i] = oL; r[i] = oR
+        const a = Math.max(Math.abs(oL), Math.abs(oR))
+        if (a > peak) peak = a
+      }
+    },
+    telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + (PRESET_TAIL_MS[preset] ?? 1800) * trim, peak }),
+  }
+}
+
 const bitcrusherDevice = (p: Params, sr: number): Built => {
   void sr
   let holdL = 0; let holdR = 0; let count = 0
@@ -1479,6 +1869,7 @@ const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOpti
   "stock.compressor": compDevice,
   "stock.delay": delayDevice,
   "stock.reverb": reverbDevice,
+  "stock.convolver": convolverDevice,
   "stock.saturation": satDevice,
   "stock.limiter": limiterDevice,
   "stock.synth": synthDevice,
@@ -1561,10 +1952,13 @@ export function createScoreDevice(
   def: ScoreDevice,
   sampleRate: number,
   plugins?: PluginRuntimeOptions,
-  options: Pick<DeviceBuildOptions, "maxDelayMs"> = {},
+  options: Pick<DeviceBuildOptions, "maxDelayMs" | "projectDir" | "irChannels"> = {},
 ): Device {
   return createDevice(def.type, def.params, sampleRate, {
     id: def.id, source: def.source, patch: def.patch, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
     maxDelayMs: options.maxDelayMs,
+    irAsset: def.type === "stock.convolver" ? def.asset : undefined,
+    projectDir: options.projectDir,
+    irChannels: def.type === "stock.convolver" ? options.irChannels : undefined,
   })
 }

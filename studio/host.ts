@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, delimiter, join, resolve } from "node:path"
-import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
+import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterFinish, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
@@ -13,7 +13,7 @@ import { generateAsset } from "./dsp/generate.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
 import { Jobs, invalidate } from "./jobs.ts"
-import { importAsset, library, samplerInputs } from "./library.ts"
+import { convolverInputs, importAsset, library, samplerInputs } from "./library.ts"
 import { AudioPreview, ImagePreview, type McpTool } from "./mcp.ts"
 import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
@@ -117,7 +117,7 @@ const deviceSchema = {
   properties: {
     id: idString,
     type: { type: "string", description: "stock device type, \"dsl\" PsychoScript DSP patch, or \"plugin\" CLAP device; call device {} for the catalog" },
-    asset: { type: "string", description: "asset id/hash for stock.sampler" },
+    asset: { type: "string", description: "asset id/hash for stock.sampler or stock.convolver IR" },
     source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in" },
     patch: { type: "string", description: "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source" },
     plugin: { type: "string", pattern: "^(clap|vst3|lv2):\\S+$", description: "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)" },
@@ -331,7 +331,8 @@ export const SCRIPT_SCHEMA = {
 // mixer.ts owns the stock registry; the catalog follows describe() exactly.
 const DEVICE_SUMMARIES: Record<string, string> = {
   "stock.gain": "trim, fadeDb attenuation (automate it for a fade), stereo width, mono fold and polarity",
-  "stock.eq": "high-pass, low-pass and one peaking bell",
+  "stock.eq": "8-band parametric EQ with M/S routing; legacy hp/lp/bell params still work",
+  "stock.convolver": "partitioned FFT impulse-response reverb (built-in presets or WAV IR asset)",
   "stock.compressor": "soft-knee compressor with sidechain key and mix",
   "stock.delay": "tempo-sync delay with feedback, ping-pong and tone filters",
   "stock.reverb": "room or plate reverb with pre-delay, damping and width",
@@ -1295,11 +1296,30 @@ export class Soundloop {
     if (maxIterations > 1)
       assertMultiPassDeterministic(makeScore(initialGain), { plugins: runtime })
     const samples = samplerInputs(p, base, 48000)
+    const irAssets = convolverInputs(p, base, 48000)
+    // One premaster capture; every loudness iteration runs masterFinish on the cached buffer.
+    const capScore = makeScore(initialGain)
+    const cached = await bouncePremaster(capScore, { samples, irAssets, cache: this.stems, plugins: runtime })
+    if (!cached) throw Error("master: no premaster to cache (master rack empty)")
+    const sr = cached.plan.sampleRate
+    const lookaheadMs = typeof initialParams.lookaheadMs === "number" ? initialParams.lookaheadMs : 4
+    const releaseMs = typeof initialParams.releaseMs === "number" ? initialParams.releaseMs : 100
     const measure = async (gainDb: number) => {
-      const rendered = await bounceDetailed(makeScore(gainDb), { samples, cache: this.stems, plugins: runtime }, ["premaster"])
-      const metrics = perception.tapMetrics(rendered.taps.get("master")!, rendered.plan.sampleRate)
+      const done = masterFinish(cached.channels, sr, { gainDb, ceilingDbtp, lookaheadMs, releaseMs })
+      const metrics = perception.tapMetrics(done.channels, sr)
       if (metrics.lufs.value === undefined)
         throw Error(`master: cannot measure LUFS (${metrics.lufs.reason ?? "unknown"})`)
+      // ponytail: retained-window ceiling trim matches bounceDetailed's enforceRetainedLimiterCeiling for master tap
+      const rendered = {
+        taps: new Map<string, [Float32Array, Float32Array]>([["master", done.channels], ["premaster", cached.channels]]),
+        plan: cached.plan,
+        telemetry: {} as Record<string, { type: string; blocks: number; activeBlocks: number; activeShare: number; max: Record<string, number>; mean: Record<string, number> }>,
+      }
+      rendered.telemetry[limiterId] = {
+        type: "stock.limiter", blocks: 1, activeBlocks: done.maxGainReductionDb > 0.1 ? 1 : 0,
+        activeShare: done.maxGainReductionDb > 0.1 ? 1 : 0,
+        max: { gainReductionDb: done.maxGainReductionDb }, mean: { gainReductionDb: done.meanGainReductionDb },
+      }
       return {
         gain: gainDb, lufs: metrics.lufs.value,
         truePeak: metrics.truePeakDbtp.value, rendered, metrics,
@@ -1340,7 +1360,6 @@ export class Soundloop {
     let final = best!
     const finalGain = Math.round(final.gain * 1000) / 1000
     if (finalGain !== final.gain) final = await measure(finalGain)
-    const sr = final.rendered.plan.sampleRate
     const finalMetrics = perception.tapMetrics(final.rendered.taps.get("master")!, sr)
     const lufs = finalMetrics.lufs.value ?? null
     const truePeakDbtp = finalMetrics.truePeakDbtp.value ?? null
@@ -1876,6 +1895,7 @@ export class Soundloop {
         untilFrame: a.untilFrame as number | undefined,
       }
       options.samples = samplerInputs(p, revision, 48000)
+      options.irAssets = convolverInputs(p, revision, 48000)
       options.cache = this.stems
       options.plugins = this.pluginRuntime(p)
       // Single streaming pass: per-node metrics accumulate blockwise and no
@@ -2011,7 +2031,8 @@ export class Soundloop {
     const key = digest(canonical({ id, score, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
       const samples = samplerInputs(p, revision, plan.sampleRate)
-      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, samples, cache: this.stems })
+      const irAssets = convolverInputs(p, revision, plan.sampleRate)
+      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, samples, irAssets, cache: this.stems })
       return encodeWav(channels, plan.sampleRate, format)
     } })
     const artifact = await job.done

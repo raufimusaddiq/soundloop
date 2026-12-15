@@ -91,6 +91,7 @@ function save(file: string, content: string): void {
     try { if (existsSync(tmp)) unlinkSync(tmp) } catch { /* already gone */ }
     throw error
   }
+  // ponytail: Windows cannot fsync directories (EPERM); skip there, rename still atomic.
   if (process.platform !== "win32") {
     const dfd = openSync(dir, "r")
     try {

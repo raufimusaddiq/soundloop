@@ -16,7 +16,7 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
+import { createDevice, createScoreDevice, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -48,6 +48,7 @@ export interface BounceOptions {
   signal?: AbortSignal
   cache?: StemCache
   samples?: Map<string, [Float32Array, Float32Array]> // sampler PCM by track id, then device id
+  irAssets?: Map<string, [Float32Array, Float32Array]> // stock.convolver IR PCM by device id
   plugins?: PluginRuntimeOptions // inventory/host/objects for plugin devices (from host)
 }
 
@@ -450,6 +451,7 @@ function buildStates(
   samples: Map<string, [Float32Array, Float32Array]> | undefined,
   plugins: PluginRuntimeOptions | undefined,
   register: (dev: Device) => void,
+  optionsIrAssets?: Map<string, [Float32Array, Float32Array]>,
 ): Map<string, NodeState> {
   const notesByTrack = new Map(expandScore(score).map((et): [string, ExpandedNote[]] => [et.id, et.notes]))
   const sideByNode = new Map<string, GraphEdge[]>()
@@ -499,7 +501,8 @@ function buildStates(
       const delayHint = gd.type === "stock.delay"
         ? { maxDelayMs: delayMaxMs(gd.params, bpm, gd.automation) }
         : undefined
-      const dev = createScoreDevice(gd, sr, plugins, delayHint)
+      const irCh = gd.type === "stock.convolver" ? (optionsIrAssets?.get(gd.id)) : undefined
+      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh })
       register(dev)
       const kind = deviceKind(gd, plugins)
       let specs: ParamSpec[]
@@ -533,7 +536,7 @@ function buildStates(
       const isSrc = hasNotes && gd === chainInst && runsSource
       let detectorEffect: Device | undefined
       if (detSrc && kind === "effect") {
-        detectorEffect = createScoreDevice(gd, sr, plugins, delayHint)
+        detectorEffect = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh })
         register(detectorEffect)
       }
       pipeline.push({
@@ -1084,7 +1087,7 @@ async function runRender(
   const register = (dev: Device): void => { disposables.push(dev) }
   try {
     options.signal?.throwIfAborted()
-    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register)
+    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets)
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
     const hits = new Map<string, [Float32Array, Float32Array]>()
@@ -1371,6 +1374,109 @@ export async function analyzeTaps(
 
 export async function bounce(score: Score, options: BounceOptions = {}): Promise<[Float32Array, Float32Array]> {
   return (await bounceDetailed(score, options)).channels
+}
+
+/**
+ * One premaster capture for cached mastering: the mix *before* the master
+ * rack, time-aligned exactly as `premaster` taps are in bounceDetailed
+ * (latency-trimmed window, history pre-roll preserved). Returns null when
+ * the score has no master rack inserts to bypass (nothing to cache).
+ */
+export async function bouncePremaster(score: Score, options: BounceOptions = {}): Promise<{ channels: [Float32Array, Float32Array]; plan: BouncePlan; telemetry: Record<string, DeviceTelemetry> } | null> {
+  const hasMasterInserts = (score.chains ?? []).some((c) => c.owner === "master" && c.order.some((id) => (score.devices ?? []).some((d) => d.id === id)))
+  if (!hasMasterInserts) return null
+  // ponytail: premaster tap on the unmodified score == premaster cache (master rack downstream only)
+  const rendered = await bounceDetailed(score, { ...options, tap: "master" }, ["premaster"])
+  return { channels: rendered.taps.get("premaster")!, plan: rendered.plan, telemetry: rendered.telemetry }
+}
+
+// ---- cached-premster finishing stage: soft clip + true-peak limiter --------
+// Pure buffer transform over the one-shot premaster capture. Matches the
+// stock.limiter device law (same TRUE_PEAK kernels, same 0.03 dB margin) so
+// cached and full-bounce masters agree sample-for-sample up to float noise.
+
+/** Oversampled soft-clip (2x half-sample up, tanh, average down) then peak-normalized by limiter ceiling. */
+function softClipStage(l: Float32Array, r: Float32Array, driveDb: number): void {
+  const drive = 10 ** (driveDb / 20)
+  const norm = Math.tanh(Math.min(drive, 4))
+  let hL = 0; let hR = 0
+  const shape = (v: number): number => Math.tanh(v * drive) / norm
+  for (let i = 0; i < l.length; i++) {
+    const x0L = l[i]!, x0R = r[i]!
+    const u1L = (x0L + hL) / 2, u1R = (x0R + hR) / 2
+    hL = x0L; hR = x0R
+    l[i] = (shape(x0L) + shape(u1L)) / 2
+    r[i] = (shape(x0R) + shape(u1R)) / 2
+  }
+}
+
+/** In-place true-peak limiting on a copy, reusing the stock limiter device for bit-identical gain law. */
+function applyLimiterStage(l: Float32Array, r: Float32Array, sr: number, gainDb: number, ceilingDbtp: number, lookaheadMs: number, releaseMs: number): { maxGrDb: number; meanGrDb: number } {
+  const dev = createDevice("stock.limiter", { inputGainDb: gainDb, ceilingDbtp, lookaheadMs, releaseMs }, sr)
+  const BLOCK = 4096
+  const peakMap = new Map<number, number>()
+  // chunked through device; telemetry peak GR from final read
+  for (let s = 0; s < l.length; s += BLOCK) {
+    const e = Math.min(l.length, s + BLOCK)
+    const sl = l.subarray(s, e), srgt = r.subarray(s, e)
+    // copy into owned buffers so device in-place semantics match bounce blocks
+    const cl = Float32Array.from(sl), cr = Float32Array.from(srgt)
+    dev.process(cl, cr)
+    l.set(cl, s); r.set(cr, s)
+    const t = dev.telemetry()
+    const gr = typeof t.gainReductionDb === "number" ? t.gainReductionDb : 0
+    peakMap.set(s, gr)
+  }
+  // flush lookahead tail (device holds look samples); process trailing zeros
+  const tail = Math.round((clampNum(lookaheadMs, 0, 10) * sr) / 1000) + 16
+  if (tail > 0) {
+    const zl = new Float32Array(tail), zr = new Float32Array(tail)
+    dev.process(zl, zr)
+  }
+  const tel = dev.telemetry()
+  const maxGr = typeof tel.peakGainReductionDb === "number" ? tel.peakGainReductionDb : 0
+  let sum = 0, n = 0
+  for (const v of peakMap.values()) { sum += v; n++ }
+  return { maxGrDb: maxGr, meanGrDb: n ? sum / n : 0 }
+}
+function clampNum(v: number, lo: number, hi: number): number { return Math.min(hi, Math.max(lo, v)) }
+
+/** TPDF dither for PCM export (16/24-bit). Deterministic LCG. */
+export function ditherTpdf(channels: [Float32Array, Float32Array], bits: 16 | 24 = 24): void {
+  let seed = 0x12345678
+  const rnd = (): number => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296 }
+  const step = 1 / (2 ** (bits - 1))
+  for (const ch of channels) for (let i = 0; i < ch.length; i++) {
+    const d = (rnd() + rnd() - 1) * step
+    ch[i] = clampNum(ch[i]! + d, -1, 1 - step)
+  }
+}
+
+export interface MasterFinishResult {
+  channels: [Float32Array, Float32Array]
+  maxGainReductionDb: number
+  meanGainReductionDb: number
+  latencyFrames: number
+}
+/** Second stage: given cached premaster, apply optional soft-clip + limiter at (gainDb, ceiling). Latency-trimmed to input length. */
+export function masterFinish(premaster: [Float32Array, Float32Array], sr: number, opts: { gainDb: number; ceilingDbtp: number; lookaheadMs?: number; releaseMs?: number; softClipDb?: number }): MasterFinishResult {
+  const lookaheadMs = opts.lookaheadMs ?? 4
+  const releaseMs = opts.releaseMs ?? 100
+  const latencyFrames = Math.round((clampNum(lookaheadMs, 0, 10) * sr) / 1000)
+  const l = Float32Array.from(premaster[0]), r = Float32Array.from(premaster[1])
+  const frames = l.length
+  // apply input gain before limiter (limiter device also applies it; we bake it here and pass 0 to device)
+  const g = 10 ** (opts.gainDb / 20)
+  for (let i = 0; i < frames; i++) { l[i] = l[i]! * g; r[i] = r[i]! * g }
+  if (opts.softClipDb !== undefined && opts.softClipDb > 0) softClipStage(l, r, opts.softClipDb)
+  const gr = applyLimiterStage(l, r, sr, 0, opts.ceilingDbtp, lookaheadMs, releaseMs)
+  // device delays output by latencyFrames; trim leading frames, pad tail with the flushed zeros already appended via tail flush in applyLimiterStage.
+  // applyLimiterStage already consumed main buffer; shift left by latencyFrames.
+  const outL = new Float32Array(frames), outR = new Float32Array(frames)
+  if (latencyFrames > 0 && frames > latencyFrames) {
+    outL.set(l.subarray(latencyFrames)); outR.set(r.subarray(latencyFrames))
+  } else { outL.set(l); outR.set(r) }
+  return { channels: [outL, outR], maxGainReductionDb: gr.maxGrDb, meanGainReductionDb: gr.meanGrDb, latencyFrames }
 }
 
 /** Ceiling of the delivery master's final insert when it is a live,

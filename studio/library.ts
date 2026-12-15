@@ -66,6 +66,29 @@ export function library(project: Project, revision?: string): Samples {
  *  1..384000 and equal the file's rate exactly; resampling is somebody else's
  *  job. Mono is duplicated into both channels, matching the sampler device's
  *  own right-channel fallback; more than two channels keeps the first two. */
+/** Decoded stereo IR PCM for every stock.convolver whose asset resolves in the project. */
+export function convolverInputs(project: Project, revision: string, rate: number, overrides?: Map<string, [Float32Array, Float32Array]>): Map<string, [Float32Array, Float32Array]> {
+  if (!Number.isInteger(rate) || rate < 1 || rate > 384_000)
+    throw Error(`rate must be an integer 1..384000, got ${String(rate)}`)
+  const score = project.read(revision)
+  const assets = score.assets ?? []
+  const out = new Map<string, [Float32Array, Float32Array]>()
+  for (const dev of score.devices ?? []) {
+    if (dev.type !== "stock.convolver") continue
+    if (overrides?.has(dev.id)) { out.set(dev.id, overrides.get(dev.id)!); continue }
+    const hash = dev.asset ?? (typeof dev.params.asset === "string" ? dev.params.asset : undefined)
+    if (!hash) continue // built-in preset
+    const asset = assets.find((a) => a.hash === hash || a.id === hash)
+    if (!asset) throw Error(`Missing convolver asset: ${dev.id} (${hash})`)
+    const wav = decodeWav(assetBytes(project, asset.hash))
+    if (wav.sampleRate !== rate)
+      throw Error(`asset ${asset.id} is ${wav.sampleRate} Hz, expected ${rate} Hz`)
+    const left = wav.channels[0]!
+    out.set(dev.id, [left, wav.channels[1] ?? left])
+  }
+  return out
+}
+
 export function samplerInputs(project: Project, revision: string, rate: number): Map<string, [Float32Array, Float32Array]> {
   if (!Number.isInteger(rate) || rate < 1 || rate > 384_000)
     throw Error(`rate must be an integer 1..384000, got ${String(rate)}`)

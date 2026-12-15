@@ -40,7 +40,23 @@ const STOCK: Record<string, DeviceDescriptor> = {
     { meters: ["peak", "correlation"] }),
   "stock.eq": dev("stock.eq", "effect", 2,
     [P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 20, 20000, 20000),
-      P("bellGainDb", "dB", -24, 24, 0), P("bellHz", "Hz", 20, 20000, 1000), P("bellQ", "", 0.1, 10, 1)]),
+      P("hpSlope", "dB/oct", 12, 24, 12), P("lpSlope", "dB/oct", 12, 24, 12),
+      P("bellGainDb", "dB", -24, 24, 0), P("bellHz", "Hz", 20, 20000, 1000), P("bellQ", "", 0.1, 10, 1),
+      // mid* are aliases of the legacy bell (kept for scores written against the older naming).
+      P("midGainDb", "dB", -24, 24, 0), P("midHz", "Hz", 20, 20000, 1000), P("midQ", "", 0.1, 10, 1),
+      ...Array.from({ length: 8 }, (_, i): ParamSpec[] => [
+        S(`band${i + 1}Type`, ["off", "hp", "lp", "lowShelf", "highShelf", "bell", "notch", "tilt"]),
+        P(`band${i + 1}Hz`, "Hz", 20, 20000, 1000), P(`band${i + 1}GainDb`, "dB", -24, 24, 0),
+        P(`band${i + 1}Q`, "", 0.1, 10, 0.707),
+        S(`band${i + 1}Slope`, ["12", "24"]),
+        S(`band${i + 1}Channel`, ["stereo", "mid", "side"]),
+      ]).flat()]),
+  "stock.convolver": dev("stock.convolver", "effect", 2,
+    [S("preset", ["studio_room", "warm_plate", "concert_hall", "tight_chamber"]),
+      P("preDelayMs", "ms", 0, 500, 10), P("decayTrimS", "x", 0.1, 4, 1),
+      P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 20, 20000, 20000),
+      P("width", "x", 0, 2, 1), P("mix", "", 0, 1, 1), P("outputGainDb", "dB", -24, 24, 0)],
+    { meters: ["tailLength"] }),
   "stock.compressor": dev("stock.compressor", "effect", 2,
     [P("thresholdDbfs", "dBFS", -60, 0, -18), P("ratio", "x", 1, 20, 4), P("kneeDb", "dB", 0, 24, 0),
       P("attackMs", "ms", 0, 200, 10), P("releaseMs", "ms", 1, 2000, 120), P("makeupDb", "dB", -24, 24, 0),
@@ -251,6 +267,11 @@ function tailOf(d: Device, bpm: number): number {
   switch (d.type) {
     case "stock.reverb":
       return num(p.preDelayMs, 20) + num(p.decayS, 1.5) * 1000
+    case "stock.convolver": {
+      const base = { studio_room: 1800, warm_plate: 2400, concert_hall: 3800, tight_chamber: 700 }[
+        (typeof p.preset === "string" ? p.preset : "studio_room") as string] ?? 1800
+      return num(p.preDelayMs, 10) + base * num(p.decayTrimS, 1)
+    }
     case "stock.delay": {
       const feedback = num(p.feedback, 0.3)
       const echoes = feedback > 0 ? Math.ceil(Math.log(0.001) / Math.log(feedback)) : 1
