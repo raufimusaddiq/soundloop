@@ -24,12 +24,24 @@ const state = { phase: 0, lp: 0 }        // optional; per-voice in instrument mo
 const delays = { echo: 48000 }           // optional; max samples per delay line (per-voice in instrument mode)
 const polyphony = 8                      // optional, integer 1..32, default 8
 
-function voice(v, p, s, d) {             // v gets freq, gate, vel, age, sr, bpm
+function voice(v, p, s, d) {             // v gets freq, gate, vel, age, duration, releaseAge, voiceId, sr, bpm
   const dt = v.freq / v.sr
   s.phase = fract(s.phase + dt)
   const x = saw(s.phase, dt) + 0.5 * Math.sin(2 * Math.PI * s.phase * 0.5)
   s.lp = s.lp + (1 - Math.exp(-2 * Math.PI * p.cutoff / v.sr)) * (x - s.lp)
   return Math.tanh(s.lp * (1 + p.drive * 8)) * adsr(v, 0.005, 0.2, 0.6, 0.3) * v.vel
+}
+```
+Stereo instruments: `voice()` may return `[outL, outR]` instead of a scalar. If any
+return in the body is an array, the instrument is stereo; scalar returns in it stay
+dual-mono, and patches that only ever return scalars compile exactly as before.
+`v.voiceId` (deterministic slot index 0..polyphony-1) supports true stereo panning,
+tremolo phase per voice and subtle analog drift:
+```js
+function voice(v, p, s, d) {
+  const x = ...
+  const g = panL(v.voiceId / 4 - 0.5), h = panR(v.voiceId / 4 - 0.5)
+  return [x * g, x * h]                  // stereo output
 }
 ```
 
@@ -126,14 +138,25 @@ or functions.
     discontinuous so not PolyBLEP-corrected)
   - `noise()` — deterministic LCG white noise in [-1, 1); per-voice seed in instrument mode,
     shared seed in effect mode
+  - `pinkNoise()` — Kellet-refined pink noise (six one-pole bands + delayed term) from the
+    shared noise LCG; per-voice state in instrument mode, shared in effect mode
   - `adsr(v, a, d, s, r)` — voice mode only; seconds; uses the voice gate/age; also tells the
     runtime the release tail is `r` seconds (without an `adsr` call the default tail is 2 s
     after gate-off)
+  - `expAdsr(v, a, d, sus, r)` — voice mode only; analog exponential ADSR: normalized
+    exponential rise/decay/release curves with exact endpoints and a clean denormal/tail
+    cutoff; like `adsr` it also sets the release tail to `r` seconds
+  - `svf(d.line, input, hz, res, mode)` — trapezoidal zero-delay-feedback state-variable
+    filter, stable under fast modulation; `mode` 0=lp 1=hp 2=bp 3=notch, `res` 0..1 (1
+    self-oscillates); dedicated delay of size >= 4
+  - `ladder(d.line, input, hz, res, drive)` — 4-pole 24 dB/oct one-pole ladder with tanh
+    drive and resonant feedback; `hz` is the per-stage pole, `drive` ~1 lifts gently and
+    >1 saturates; dedicated delay of size >= 5
   - `readDelay(d.name, samples)`, `writeDelay(d.name, x)` — fractional linear interpolation;
     `readDelay` reads at `writePointer - samples` and `writeDelay` stores at the pointer then
     advances it; `writeDelay` returns `x`
 - **Objects**: `p.<param>` (read-only), `s.<state>` (read/write), `d.<delay>` only as the
-  first argument to delay or physical modeling functions, `v.freq/gate/vel/age/duration/releaseAge/sr/bpm` in voice mode,
+  first argument to delay or physical modeling functions, `v.freq/gate/vel/age/duration/releaseAge/voiceId/sr/bpm` in voice mode,
   `ctx.sr/bpm/sidechainL/sidechainR` in effect mode. No other property access.
 - **Helpers**: top-level `function name(a, b, ...) { ... return expr }` with numeric parameters
   and return value, compiled as Wasm functions. Helpers cannot touch `p/s/v/d/ctx` or the
@@ -142,7 +165,8 @@ or functions.
   with line:col + hint.
 - **Voice semantics**: `freq` Hz from MIDI note, `gate` 1 while `age < duration`, `vel` 0..1
   (event velocity / 127), `age` in seconds since note start, `duration` scheduled gate length
-  in seconds, `releaseAge` seconds since gate-off (zero while held), `sr` sample rate, `bpm` context
+  in seconds, `releaseAge` seconds since gate-off (zero while held), `voiceId` the voice's
+  deterministic slot index (0..polyphony-1), `sr` sample rate, `bpm` context
   tempo. Voice slots allocate the first free slot or steal the oldest active voice.
 - **Rejected with line:col + hint**: closures/arrows, nested functions, while/do/switch/try,
   arrays/objects at runtime, strings, optional/spread calls, unknown identifiers/functions/
@@ -226,11 +250,12 @@ start at zero on instantiation.
 ## Built-in JS reference
 
 In the interpreter, provide these globals:
-`fract`, `clamp`, `saw`, `square`, `tri`, `noise`, `adsr`, `readDelay`, `writeDelay`,
+`fract`, `clamp`, `saw`, `square`, `tri`, `noise`, `pinkNoise`, `adsr`, `expAdsr`,
+`svf`, `ladder`, `readDelay`, `writeDelay`,
 `delayHandle` (harness helper for delay ids). State is the `state` object; params are resolved
-numeric values; `Math` comes from PsychoScript. `adsr` in the reference harness receives the
+numeric values; `Math` comes from PsychoScript. `adsr`/`expAdsr` in the reference harness receive the
 same `v` object with an extra `durS` field (gate-off time) because the harness tracks note
-duration. Tests compare compiled Wasm against this interpreter on several patches and assert
+duration (and a `voiceId` field for slot-indexed patches). Tests compare compiled Wasm against this interpreter on several patches and assert
 max sample difference < 1e-6.
 
 ## Starter library (`patches/`)

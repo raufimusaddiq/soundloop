@@ -63,13 +63,15 @@ const STOCK: Record<string, DeviceDescriptor> = {
     { meters: ["reduction", "truePeak"] }),
   "stock.synth": dev("stock.synth", "instrument", 2,
     [S("waveform", ["sine", "saw", "square", "triangle", "pulse"]), P("cutoffHz", "Hz", 20, 20000, 4000),
-      P("resonance", "", 0, 1.5, 0.2), S("filterMode", ["lp", "hp", "bp"]),
+      P("resonance", "", 0, 1.5, 0.2), S("filterMode", ["lp", "hp", "bp", "lp24"]),
+      P("filterDriveDb", "dB", 0, 24, 0),
       P("attackS", "s", 0, 5, 0.01), P("decayS", "s", 0, 5, 0.1),
       P("sustain", "", 0, 1, 0.7), P("releaseS", "s", 0, 10, 0.3), P("glideMs", "ms", 0, 500, 0),
       S("osc2Wave", ["off", "sine", "saw", "square", "triangle", "pulse"]),
       P("osc2DetuneCents", "cents", -2400, 2400, 0), P("osc2Level", "", 0, 1, 0),
       P("unisonVoices", "", 1, 7, 1), P("unisonDetuneCents", "cents", 0, 100, 12),
-      P("unisonSpread", "", 0, 1, 0), P("subLevel", "", 0, 1, 0), P("noiseLevel", "", 0, 1, 0),
+      P("unisonSpread", "", 0, 1, 0), P("unisonPhaseSeed", "", 0, 1000, 0),
+      P("subLevel", "", 0, 1, 0), P("noiseLevel", "", 0, 1, 0),
       P("pulseWidth", "", 0.05, 0.95, 0.5),
       P("filterEnvAmount", "Hz", -8000, 16000, 0), P("filterAttackS", "s", 0, 5, 0),
       P("filterDecayS", "s", 0, 5, 0.1), P("filterSustain", "", 0, 1, 0),
@@ -93,6 +95,10 @@ const STOCK: Record<string, DeviceDescriptor> = {
     [P("thresholdDbfs", "dBFS", -60, 0, -40), P("attackMs", "ms", 0, 200, 1), P("holdMs", "ms", 0, 1000, 50),
       P("releaseMs", "ms", 1, 2000, 100), P("rangeDb", "dB", -100, 0, -80)],
     { sidechain: true, meters: ["gainReduction"] }),
+  "stock.filter": dev("stock.filter", "effect", 2,
+    [S("mode", ["lp", "hp", "bp", "notch", "lp24"]), P("cutoffHz", "Hz", 20, 20000, 1000),
+      P("q", "", 0.1, 10, 0.707), P("driveDb", "dB", 0, 24, 0),
+      P("lfoRateHz", "Hz", 0.05, 40, 1), P("lfoDepth", "", 0, 1, 0), P("mix", "", 0, 1, 1)]),
   "stock.chorus": dev("stock.chorus", "effect", 2,
     [P("rateHz", "Hz", 0.05, 10, 0.5), P("depthMs", "ms", 0, 20, 3), P("voices", "", 1, 4, 2),
       P("mix", "", 0, 1, 0.5), B("stereo", true)]),
@@ -102,7 +108,17 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("toneHz", "Hz", 500, 20000, 20000)]),
   "stock.bitcrusher": dev("stock.bitcrusher", "effect", 2,
     [P("bits", "bits", 1, 16, 8), P("downsample", "x", 1, 64, 1), P("mix", "", 0, 1, 1)]),
+  "stock.flanger": dev("stock.flanger", "effect", 2,
+    [P("rateHz", "Hz", 0.05, 10, 0.5), P("depthMs", "ms", 0, 10, 3), P("delayMs", "ms", 0, 20, 5),
+      P("feedback", "", 0, 0.95, 0.4), P("stereoPhase", "", 0, 1, 0.25), P("mix", "", 0, 1, 0.5)]),
+  "stock.phaser": dev("stock.phaser", "effect", 2,
+    [P("rateHz", "Hz", 0.05, 10, 0.5), P("depth", "", 0, 1, 0.5), P("centerHz", "Hz", 20, 20000, 800),
+      P("feedback", "", 0, 0.95, 0.4), S("stages", ["4", "6", "8"]), P("stereoPhase", "", 0, 1, 0.25),
+      P("mix", "", 0, 1, 0.5)]),
 }
+
+/** Every stock device type, in catalog order (host catalog + mixer + builders parity). */
+export const STOCK_TYPES: string[] = Object.keys(STOCK)
 
 export function describe(id: string): DeviceDescriptor | undefined {
   return Object.hasOwn(STOCK, id) ? STOCK[id] : undefined

@@ -79,6 +79,7 @@ class Biq {
     if (type === "hp") { b0 = b2 = (1 + c) / 2; b1 = -(1 + c) }
     else if (type === "lp") { b0 = b2 = (1 - c) / 2; b1 = 1 - c }
     else if (type === "bp") { b0 = al; b1 = 0; b2 = -al }
+    else if (type === "notch") { b0 = 1; b1 = -2 * c; b2 = 1 }
     else { b0 = 1 + al * A; b2 = 1 - al * A; b1 = -2 * c } // peaking bell
     const a0 = 1 + al
     this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
@@ -612,17 +613,40 @@ interface SynthVoice {
   detune: Float64Array; panL: Float64Array; panR: Float64Array
   lfoPhase: number; lfoHold: number; lfoSeed: number
   filtL: Biq; filtR: Biq
+  // Second stage for lp24 only (cascaded 4-pole); idles when filterMode is not lp24.
+  filt2L: Biq; filt2R: Biq
 }
 
+/**
+ * Analog ADSR curves: normalized exponential rise/fall over x in [0,1].
+ * Rise charges fast then settles at 1; fall decays exponentially to 0. Both hit
+ * their endpoints exactly, so segment joins stay click-free.
+ */
+const ENV_K = 4
+const ENV_E4 = Math.exp(-ENV_K)
+const envRise = (x: number): number =>
+  x <= 0 ? 0 : x >= 1 ? 1 : (1 - Math.exp(-ENV_K * x)) / (1 - ENV_E4)
+const envFall = (x: number): number =>
+  x <= 0 ? 1 : x >= 1 ? 0 : (Math.exp(-ENV_K * x) - ENV_E4) / (1 - ENV_E4)
+
 const synthHeld = (age: number, aF: number, dF: number, sus: number): number => {
-  if (age < aF) return aF > 0 ? age / aF : 1
-  if (dF > 0 && age < aF + dF) return 1 - (1 - sus) * ((age - aF) / dF)
+  if (age < aF) return envRise(aF > 0 ? age / aF : 1)
+  if (dF > 0 && age < aF + dF) return sus + (1 - sus) * envFall((age - aF) / dF)
   return sus
 }
 
 const synthEnvAt = (age: number, dur: number, aF: number, dF: number, sus: number, rF: number): number => {
   if (age < dur) return synthHeld(age, aF, dF, sus)
-  return rF > 0 ? synthHeld(dur, aF, dF, sus) * clamp(1 - (age - dur) / rF, 0, 1) : 0
+  const v = rF > 0 ? synthHeld(dur, aF, dF, sus) * envFall((age - dur) / rF) : 0
+  return v < 1e-6 ? 0 : v // denormal/tail cutoff: exact silence past the release
+}
+
+/** Deterministic per-unison-voice phase offset from an integer seed (splitmix-style mix). */
+const unisonPhaseOffset = (seed: number, u: number): number => {
+  let h = (Math.imul((seed | 0) + 0x9e3779b9, 0x85ebca6b) ^ Math.imul(u + 1, 0xc2b2ae35)) >>> 0
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0
+  h = (h ^ (h >>> 16)) >>> 0
+  return h / 4294967296
 }
 
 const synthEnv = (age: number, v: SynthVoice): number =>
@@ -682,6 +706,11 @@ const synthDevice = (p: Params, sr: number): Built => {
       const cutoff = clamp(num(p, "cutoffHz", 4000), 20, sr * 0.49)
       const q = 0.707 + clamp(num(p, "resonance", 0.2), 0, 1.5)
       const filterMode = str(p, "filterMode", "lp")
+      const lp24 = filterMode === "lp24"
+      const stageType = lp24 ? "lp" : filterMode
+      const filterDriveDb = clamp(num(p, "filterDriveDb", 0), 0, 24)
+      const filterDrive = db(filterDriveDb)
+      const filterDriveNorm = Math.tanh(Math.min(filterDrive, 4))
       const tau = (num(p, "glideMs", 0) / 1000) * sr
       const osc2Wave = str(p, "osc2Wave", "off")
       const osc2Detune = num(p, "osc2DetuneCents", 0)
@@ -689,6 +718,7 @@ const synthDevice = (p: Params, sr: number): Built => {
       const unison = clamp(Math.round(num(p, "unisonVoices", 1)), 1, 7)
       const unisonDetune = num(p, "unisonDetuneCents", 12)
       const unisonSpread = clamp(num(p, "unisonSpread", 0), 0, 1)
+      const unisonPhaseSeed = num(p, "unisonPhaseSeed", 0)
       const subLevel = clamp(num(p, "subLevel", 0), 0, 1)
       const noiseLevel = clamp(num(p, "noiseLevel", 0), 0, 1)
       const pulseWidth = clamp(num(p, "pulseWidth", 0.5), 0.05, 0.95)
@@ -729,8 +759,11 @@ const synthDevice = (p: Params, sr: number): Built => {
           } else {
             panL[u] = 1; panR[u] = 1
           }
-          ph1[u] = ((age * f0 * detune[u]!) / sr) % 1
-          ph2[u] = ((age * f0 * detune[u]! * osc2Ratio) / sr) % 1
+          // Seeded per-voice phase offset: chord attacks don't comb-filter on
+          // phase-locked unison voices, and the result stays 100% deterministic.
+          const phaseOff = unisonPhaseOffset(unisonPhaseSeed, u)
+          ph1[u] = ((age * f0 * detune[u]!) / sr + phaseOff) % 1
+          ph2[u] = ((age * f0 * detune[u]! * osc2Ratio) / sr + phaseOff) % 1
         }
         const aF = Math.max(0, num(p, "attackS", 0.01) * sr)
         const dF = Math.max(0, num(p, "decayS", 0.1) * sr)
@@ -750,8 +783,10 @@ const synthDevice = (p: Params, sr: number): Built => {
           detune, panL, panR,
           lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (start + 1)) >>> 0,
           lfoHold: ((0x9e3779b9 ^ (start + 1)) >>> 0) / 2147483648 - 1,
-          filtL: new Biq(filterMode, cutoff, q, 0, sr),
-          filtR: new Biq(filterMode, cutoff, q, 0, sr),
+          filtL: new Biq(stageType, cutoff, q, 0, sr),
+          filtR: new Biq(stageType, cutoff, q, 0, sr),
+          filt2L: new Biq("lp", cutoff, q, 0, sr),
+          filt2R: new Biq("lp", cutoff, q, 0, sr),
         }
         v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
         voices.push(v)
@@ -761,8 +796,9 @@ const synthDevice = (p: Params, sr: number): Built => {
       const unisonNorm = unison > 1 ? 1 / Math.sqrt(unison) : 1
       for (const v of voices) {
         if (!modulated) {
-          v.filtL.set(filterMode, cutoff, q, 0, sr)
-          v.filtR.set(filterMode, cutoff, q, 0, sr)
+          v.filtL.set(stageType, cutoff, q, 0, sr)
+          v.filtR.set(stageType, cutoff, q, 0, sr)
+          if (lp24) { v.filt2L.set("lp", cutoff, q, 0, sr); v.filt2R.set("lp", cutoff, q, 0, sr) }
         }
         let age = v.age
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
@@ -800,8 +836,9 @@ const synthDevice = (p: Params, sr: number): Built => {
               cut += filterEnvAmount * fenv
             }
             cut = clamp(cut, 20, sr * 0.49)
-            v.filtL.set(filterMode, cut, q, 0, sr)
-            v.filtR.set(filterMode, cut, q, 0, sr)
+            v.filtL.set(stageType, cut, q, 0, sr)
+            v.filtR.set(stageType, cut, q, 0, sr)
+            if (lp24) { v.filt2L.set("lp", cut, q, 0, sr); v.filt2R.set("lp", cut, q, 0, sr) }
           }
           let rawL = 0; let rawR = 0
           const subInc = (baseF * 0.5 * pitchMul) / sr
@@ -827,10 +864,14 @@ const synthDevice = (p: Params, sr: number): Built => {
             rawL += n; rawR += n
           }
           rawL *= unisonNorm; rawR *= unisonNorm
+          if (filterDriveDb > 0) {
+            rawL = Math.tanh(rawL * filterDrive) / filterDriveNorm
+            rawR = Math.tanh(rawR * filterDrive) / filterDriveNorm
+          }
           const fl = v.filtL.run(rawL); const fr = v.filtR.run(rawR)
           const env = synthEnv(age, v) * v.amp * ampMod
-          l[i] += fl * env
-          r[i] += fr * env
+          l[i] += (lp24 ? v.filt2L.run(fl) : fl) * env
+          r[i] += (lp24 ? v.filt2R.run(fr) : fr) * env
         }
         v.age = age
         v.start = 0
@@ -1252,6 +1293,138 @@ const bitcrusherDevice = (p: Params, sr: number): Built => {
   }
 }
 
+const filterDevice = (p: Params, sr: number): Built => {
+  // Per-channel resonant biquad (lp/hp/bp/notch); lp24 cascades a second lp
+  // stage for a 4-pole 24 dB/oct slope. driveDb pre-gains into a normalized
+  // tanh (0 dB = transparent); lfoRateHz/lfoDepth sweep the cutoff ±depth
+  // octaves with one shared phase (deterministic stereo).
+  const bL = [new Biq("lp", 1000, 0.707, 0, sr), new Biq("lp", 1000, 0.707, 0, sr)]
+  const bR = [new Biq("lp", 1000, 0.707, 0, sr), new Biq("lp", 1000, 0.707, 0, sr)]
+  let lfoPh = 0
+  return {
+    id: "stock.filter", type: "stock.filter", params: p, latency: 0,
+    process(l, r) {
+      const mode = str(p, "mode", "lp")
+      const lp24 = mode === "lp24"
+      const stageType = lp24 ? "lp" : mode
+      const cutoff = clamp(num(p, "cutoffHz", 1000), 20, sr * 0.49)
+      const q = clamp(num(p, "q", 0.707), 0.05, 10)
+      const driveDb = clamp(num(p, "driveDb", 0), 0, 24)
+      const drive = db(driveDb)
+      const driveNorm = Math.tanh(Math.min(drive, 4))
+      const rate = clamp(num(p, "lfoRateHz", 1), 0.05, 40)
+      const depth = clamp(num(p, "lfoDepth", 0), 0, 1)
+      const mix = clamp(num(p, "mix", 1), 0, 1)
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        let xL = dryL; let xR = dryR
+        if (driveDb > 0) {
+          xL = Math.tanh(xL * drive) / driveNorm
+          xR = Math.tanh(xR * drive) / driveNorm
+        }
+        const lfo = depth > 0 ? Math.sin(2 * Math.PI * lfoPh) : 0
+        const cut = clamp(cutoff * 2 ** (depth * lfo), 20, sr * 0.49)
+        bL[0]!.set(stageType, cut, q, 0, sr); bR[0]!.set(stageType, cut, q, 0, sr)
+        if (lp24) { bL[1]!.set("lp", cut, q, 0, sr); bR[1]!.set("lp", cut, q, 0, sr) }
+        let wL = bL[0]!.run(xL); let wR = bR[0]!.run(xR)
+        if (lp24) { wL = bL[1]!.run(wL); wR = bR[1]!.run(wR) }
+        l[i] = dryL * (1 - mix) + wL * mix
+        r[i] = dryR * (1 - mix) + wR * mix
+        lfoPh += rate / sr
+        if (lfoPh >= 1) lfoPh -= Math.floor(lfoPh)
+      }
+    },
+    telemetry: () => ({}),
+  }
+}
+
+const flangerDevice = (p: Params, sr: number): Built => {
+  // Modulated short delay with a feedback comb. The right channel's LFO is
+  // offset by stereoPhase (fraction of a cycle), so a mono input still widens
+  // deterministically. Allocation bound: schema maxima (20 ms delay + 10 ms
+  // depth) plus margin.
+  const size = Math.ceil(32 * sr / 1000) + 8
+  const bufL = new Float32Array(size)
+  const bufR = new Float32Array(size)
+  let wp = 0
+  let ph = 0
+  return {
+    id: "stock.flanger", type: "stock.flanger", params: p, latency: 0,
+    process(l, r) {
+      const rate = clamp(num(p, "rateHz", 0.5), 0.05, 10)
+      const depth = clamp(num(p, "depthMs", 3), 0, 10)
+      const base = clamp(num(p, "delayMs", 5), 0, 20)
+      const fb = clamp(num(p, "feedback", 0.4), 0, 0.95)
+      const stPh = clamp(num(p, "stereoPhase", 0.25), 0, 1)
+      const mix = clamp(num(p, "mix", 0.5), 0, 1)
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        const dL = clamp((base + depth * Math.sin(2 * Math.PI * ph)) * sr / 1000, 0.1, size - 2)
+        const dR = clamp((base + depth * Math.sin(2 * Math.PI * (ph + stPh))) * sr / 1000, 0.1, size - 2)
+        const wetL = chorusRead(bufL, wp - dL)
+        const wetR = chorusRead(bufR, wp - dR)
+        bufL[wp] = dryL + fb * wetL
+        bufR[wp] = dryR + fb * wetR
+        l[i] = dryL * (1 - mix) + wetL * mix
+        r[i] = dryR * (1 - mix) + wetR * mix
+        ph += rate / sr
+        if (ph >= 1) ph -= Math.floor(ph)
+        wp = (wp + 1) % size
+      }
+    },
+    telemetry: () => ({}),
+  }
+}
+
+const phaserDevice = (p: Params, sr: number): Built => {
+  // Cascade of first-order allpass sections. Stage corners are geometrically
+  // staggered (2^(k/4)) and LFO-modulated with a per-stage phase stagger; the
+  // right channel adds stereoPhase to the LFO, decorrelating the notches.
+  // Feedback (previous wet) feeds the chain input.
+  const MAX_STAGES = 8
+  const stX = new Float64Array(MAX_STAGES * 2)
+  const stY = new Float64Array(MAX_STAGES * 2)
+  let wetL = 0; let wetR = 0
+  let ph = 0
+  return {
+    id: "stock.phaser", type: "stock.phaser", params: p, latency: 0,
+    process(l, r) {
+      const rate = clamp(num(p, "rateHz", 0.5), 0.05, 10)
+      const depth = clamp(num(p, "depth", 0.5), 0, 1)
+      const center = clamp(num(p, "centerHz", 800), 20, sr * 0.49)
+      const fb = clamp(num(p, "feedback", 0.4), 0, 0.95)
+      const stagesRaw = typeof p.stages === "string" ? Number(p.stages) : num(p, "stages", 4)
+      const n = clamp(Math.round(stagesRaw), 1, MAX_STAGES)
+      const stPh = clamp(num(p, "stereoPhase", 0.25), 0, 1)
+      const mix = clamp(num(p, "mix", 0.5), 0, 1)
+      const stag = 0.5 / n
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        let wL = dryL + fb * wetL
+        let wR = dryR + fb * wetR
+        for (let k = 0; k < n; k++) {
+          const fL = clamp(center * 2 ** (k / 4) * 2 ** (depth * Math.sin(2 * Math.PI * (ph + k * stag))), 20, sr * 0.49)
+          const fR = clamp(center * 2 ** (k / 4) * 2 ** (depth * Math.sin(2 * Math.PI * (ph + stPh + k * stag))), 20, sr * 0.49)
+          const tL = Math.tan(Math.PI * fL / sr); const aL = (1 - tL) / (1 + tL)
+          const tR = Math.tan(Math.PI * fR / sr); const aR = (1 - tR) / (1 + tR)
+          const ix = k * 2
+          const yL = aL * wL + stX[ix]! - aL * stY[ix]!
+          stX[ix] = wL; stY[ix] = yL
+          const yR = aR * wR + stX[ix + 1]! - aR * stY[ix + 1]!
+          stX[ix + 1] = wR; stY[ix + 1] = yR
+          wL = yL; wR = yR
+        }
+        wetL = wL; wetR = wR
+        l[i] = dryL * (1 - mix) + wL * mix
+        r[i] = dryR * (1 - mix) + wR * mix
+        ph += rate / sr
+        if (ph >= 1) ph -= Math.floor(ph)
+      }
+    },
+    telemetry: () => ({}),
+  }
+}
+
 const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOptions) => Built> = {
   "stock.gain": p => gainDevice(p),
   "stock.eq": eqDevice,
@@ -1264,9 +1437,12 @@ const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOpti
   "stock.drum": drumDevice,
   "stock.sampler": samplerDevice,
   "stock.gate": gateDevice,
+  "stock.filter": filterDevice,
   "stock.chorus": chorusDevice,
   "stock.tape": tapeDevice,
   "stock.bitcrusher": bitcrusherDevice,
+  "stock.flanger": flangerDevice,
+  "stock.phaser": phaserDevice,
 }
 
 function setSpecParam(spec: DeviceDescriptor, p: Params, name: string, value: number): void {

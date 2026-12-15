@@ -252,10 +252,12 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
             }
             processFn(segLen)
             for (let i = 0; i < segLen; i++) {
-              const s = f64[(L.outL >> 3) + i]!
-              left[pos + i] = left[pos + i]! + s
-              right[pos + i] = right[pos + i]! + s
-              const a = Math.abs(s)
+              // mono voices write the same sum to outL/outR; stereo voices differ
+              const sl = f64[(L.outL >> 3) + i]!
+              const srOut = f64[(L.outR >> 3) + i]!
+              left[pos + i] = left[pos + i]! + sl
+              right[pos + i] = right[pos + i]! + srOut
+              const a = Math.max(Math.abs(sl), Math.abs(srOut))
               if (a > totalBlockPeak) totalBlockPeak = a
             }
             pos = next
