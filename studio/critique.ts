@@ -664,3 +664,82 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
 
   return checks
 }
+
+// ---- Audio-side section-role critique -------------------------------------
+// Calibrates expectations by authored role: setup roles are judged on headroom
+// and a clean exit, peak roles on genuine lift over what precedes them, and
+// prechorus/bridge on preparing the next section. Advisory measurements only.
+export interface SectionRoleInput { fromMs: number; toMs: number; role?: string; lufs: number | null; centroidHz: number | null; fromBar?: number }
+const QUIET_ROLES = new Set(["intro", "breakdown", "outro", "interlude"])
+const PEAK_ROLES = new Set(["chorus", "drop"])
+const BASE_ROLES = new Set(["verse", "prechorus", "bridge", "breakdown", "intro", "interlude"])
+
+export function critiqueSectionRoles(
+  ch: Float32Array[], sr: number, sections: SectionRoleInput[], opts: { noLiftBars?: Set<number> } = {},
+): CritiqueCheck[] {
+  const dbOf = (x: number) => 20 * Math.log10(Math.max(x, 1e-9))
+  const stats = sections.map(s => {
+    const from = Math.max(0, Math.round(s.fromMs * sr / 1000)), to = Math.min(ch[0]?.length ?? 0, Math.round(s.toMs * sr / 1000))
+    const n = to - from
+    const rms = (a: number, b: number) => {
+      let sum = 0, count = 0
+      for (const c of ch) for (let i = from + Math.floor(a * n); i < from + Math.floor(b * n); i++) { sum += c[i] ** 2; count++ }
+      return count ? dbOf(Math.sqrt(sum / count)) : -180
+    }
+    if (n < sr / 2) return null
+    let peak = 0, mid = 0, side = 0
+    for (let i = from; i < to; i++) {
+      for (const c of ch) peak = Math.max(peak, Math.abs(c[i]))
+      if (ch.length === 2) { mid += ((ch[0][i] + ch[1][i]) / 2) ** 2; side += ((ch[0][i] - ch[1][i]) / 2) ** 2 }
+    }
+    return { peakDbfs: dbOf(peak), widthDb: ch.length === 2 && mid > 0 ? 10 * Math.log10(Math.max(side, 1e-18) / mid) : null,
+      whole: rms(0, 1), head: rms(0, 0.2), tail: rms(0.8, 1), last10: rms(0.9, 1), first25: rms(0, 0.25), last25: rms(0.75, 1) }
+  })
+  const f1 = (x: number) => +x.toFixed(1)
+  const out: CritiqueCheck[] = []
+  sections.forEach((s, i) => {
+    const st = stats[i], role = s.role
+    if (!st || !role) return
+    const id = `section-${role}-${s.fromBar ?? i + 1}`
+    const where = `${role} at ${s.fromBar !== undefined ? `bar ${s.fromBar}` : `${Math.round(s.fromMs)} ms`}`
+    if (QUIET_ROLES.has(role)) {
+      const notes = [`peak ${f1(st.peakDbfs)} dBFS`]
+      let status: CritiqueStatus = st.peakDbfs > -1 ? "warn" : "pass"
+      let suggestion = "Setup sections may stay quiet; only a near-full-scale peak is flagged."
+      if (st.peakDbfs > -1) suggestion = "Leave headroom here so the next lift has somewhere to go; check which element peaks."
+      if (role === "outro") {
+        const faded = st.tail - st.head <= -3 || st.last10 <= -50
+        notes.push(`tail ${f1(st.tail - st.head)} dB vs head, final tenth ${f1(st.last10)} dBFS`)
+        if (!faded) { status = "warn"; suggestion = "The outro ends near its starting level. Automate a fade or end on a tail; a hard cut can be deliberate." }
+      }
+      out.push({ id, status, evidence: `${where}: low energy not penalized; ${notes.join("; ")}`, suggestion })
+    } else if (PEAK_ROLES.has(role)) {
+      if (s.fromBar !== undefined && opts.noLiftBars?.has(s.fromBar)) {
+        out.push({ id, status: "pass", evidence: `${where}: expectLift is false; lift not required`, suggestion: "" })
+        return
+      }
+      const j = sections.slice(0, i).map((x, k) => k).reverse().find(k => BASE_ROLES.has(sections[k].role ?? "") && stats[k])
+      if (j === undefined) {
+        out.push({ id, status: "unknown", evidence: `${where}: no preceding verse/prechorus/bridge to compare`, suggestion: "Supply sectionBars or score sections for the sections before this one." })
+        return
+      }
+      const b = sections[j], bs = stats[j]!
+      const dyn = s.lufs !== null && b.lufs !== null ? s.lufs - b.lufs : null
+      const spec = s.centroidHz && b.centroidHz ? s.centroidHz / b.centroidHz - 1 : null
+      const wide = st.widthDb !== null && bs.widthDb !== null ? st.widthDb - bs.widthDb : null
+      const lifts = [dyn !== null && dyn >= 1 ? "dynamic" : "", spec !== null && spec >= 0.05 ? "spectral" : "", wide !== null && wide >= 1 ? "stereo" : ""].filter(Boolean)
+      out.push({ id, status: lifts.length ? "pass" : "warn",
+        evidence: `${where} vs ${b.role}${b.fromBar !== undefined ? ` at bar ${b.fromBar}` : ""}: loudness ${dyn === null ? "n/a" : `${f1(dyn)} dB`}, centroid ${spec === null ? "n/a" : `${f1(spec * 100)}%`}, width ${wide === null ? "n/a" : `${f1(wide)} dB`}` +
+          (lifts.length ? `; lift: ${lifts.join("+")}` : "; no genuine lift"),
+        suggestion: lifts.length ? "" : "Add contrast over the previous section: more level, brighter/denser top end, or wider stereo. If the plateau is intended, set expectLift:false." })
+    } else if (role === "prechorus" || role === "bridge") {
+      if (i === sections.length - 1) return
+      const build = st.last25 - st.first25, pull = st.last10 - st.whole
+      const prepared = build >= 1 || pull <= -6
+      out.push({ id, status: prepared ? "pass" : "warn",
+        evidence: `${where}: ${f1(build)} dB across the section, final tenth ${f1(pull)} dB vs section level${prepared ? (build >= 1 ? "; building" : "; pulls back before the next section") : "; flat into the next section"}`,
+        suggestion: prepared ? "" : "Prepare the next section with a ramp (filter, level, density) or a deliberate pull-back. Lower level than the chorus is expected here." })
+    }
+  })
+  return out
+}

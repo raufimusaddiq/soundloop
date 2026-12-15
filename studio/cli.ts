@@ -10,6 +10,8 @@ import { guide } from "./guide.ts"
 import { importProject } from "./session.ts"
 import { decodeWav } from "./wav.ts"
 import { diff, inspect, verify } from "./perception.ts"
+import { compareReference } from "./reference.ts"
+import { analyzeVocal } from "./vocal.ts"
 
 function usage(message: string): Error {
   return Object.assign(new Error(message), { code: "USAGE" })
@@ -23,7 +25,8 @@ const local = [
   "sheet <json> [--stdout]", "review <json> [--stdout]",
   "probe <json> [--play|--stdout]", "contribution <json> [--play|--stdout]",
   "inspect-file <file.wav>", "verify-file <file.wav> <limits-json>",
-  "compare-files <a.wav> <b.wav>", "audition <json> [--play|--stdout]",
+  "compare-files <a.wav> <b.wav>", "reference-file <mix.wav> <reference.wav> [--summary]",
+  "vocal-file <vocal.wav> [bed.wav]", "audition <json> [--play|--stdout]",
 ]
 const help = `soundloop <command> [JSON | @file.json | - | --file file.json | --stdin]
 Use soundloop help <command> for a schema; describe lists all schemas.
@@ -121,6 +124,14 @@ async function main() {
     const other = await externalWav(path)
     if (other.sampleRate !== sampleRate) throw Error("Comparison requires matching sample rates")
     return diff(channels, other.channels, { sampleRate, match: "integrated-loudness" })
+  }
+  if (command === "reference-file" || command === "vocal-file") {
+    if (!arg || (command === "reference-file" && !path))
+      throw usage(`Usage: soundloop ${local.find(s => s.startsWith(command))}`)
+    const a = await externalWav(arg), b = path && path !== "--summary" ? await externalWav(path) : undefined
+    if (b && b.sampleRate !== a.sampleRate) throw Error("Sample rates must match")
+    if (command === "vocal-file") return analyzeVocal(a.channels, b?.channels, a.sampleRate)
+    return compareReference(a.channels, b!.channels, { sampleRate: a.sampleRate, summaryOnly: end === "--summary" })
   }
   const root = resolve(process.env.SOUNDLOOP_HOME || ".soundloop")
   const registry = process.env.SOUNDLOOP_REGISTRY

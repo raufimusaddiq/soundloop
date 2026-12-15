@@ -36,9 +36,11 @@ import { renderSheet } from "./visual.ts"
 import { Progress, stages, productionLoop } from "./workflow.ts"
 import { guide } from "./guide.ts"
 import { findings } from "./findings.ts"
+import { compareReference } from "./reference.ts"
+import { analyzeVocal } from "./vocal.ts"
 import { harmonicProfile } from "./spectral.ts"
 import { hearing } from "./hearing.ts"
-import { critiqueScore } from "./critique.ts"
+import { critiqueScore, critiqueSectionRoles } from "./critique.ts"
 import { paletteReport, timbreFingerprint, type TimbreFingerprint } from "./timbre.ts"
 import type { Device, FrozenTrack, Score } from "./types.ts"
 
@@ -514,7 +516,7 @@ export const tools: Record<string, McpTool> = {
   }),
   workflow: tool("Start here: ordered production stages, required checks and optional diagnostics"),
   status: tool("Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.", { ...session, "audio?": "string" }),
-  review: tool("After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation and score critique. Optional sectionBars starts with 1. Optional PsychoScript source assesses score and review against the brief; advisory.", { ...input, "sectionBars?": "array", "source?": "string", "textOnly?": "boolean" }),
+  review: tool("After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (setup roles judged on headroom and exit, chorus/drop on lift, prechorus/bridge on preparation). Optional sectionBars starts with 1. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.", { ...input, "sectionBars?": "array", "source?": "string", "textOnly?": "boolean", "reference?": "string", "vocal?": "string", "bed?": "string" }),
   deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. Does not score taste.", input),
   schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
@@ -553,7 +555,9 @@ export const tools: Record<string, McpTool> = {
   sheet: tool("Waveform, log spectrogram, stereo scope and section energy. SVG/PNG IDs plus numeric band timeline and peak/RMS envelope. Also included in review.", { ...input, "textOnly?": "boolean" }),
   fingerprint: tool("Analyze a WAV. Optional sectionBars: ordered 1-based section starts including 1 (numbers or {bar,role}); otherwise inferred. summaryOnly omits per-bar detail.", { ...input, "sectionBars?": "array", "summaryOnly?": "boolean" }),
   verify: verifyTool,
-  compare: tool("Compare two WAV IDs at matched loudness. a/b alias audio/other. summaryOnly omits envelope frames.", { ...input, "a?": "string", "b?": "string", "other?": "string", "alignMs?": "number", "summaryOnly?": "boolean" }),
+  compare: tool("Compare two WAV IDs at matched loudness. a/b alias audio/other. summaryOnly omits envelope frames. mode \"reference\" treats other as a reference track and runs reference.", { ...input, "a?": "string", "b?": "string", "other?": "string", "alignMs?": "number", "summaryOnly?": "boolean", "mode?": "string" }),
+  reference: tool("Match a mix to a reference WAV or imported asset (same session audio or library digest): 28-band 1/3-octave tilt at matched loudness with EQ hints, PLR/LRA, sub/low-mid/presence/air stereo width and mono-ness, loudness arc, ranked findings. summaryOnly omits per-band and arc series. A comparison, not a target.", { ...input, reference: "string", "summaryOnly?": "boolean" }),
+  vocal: tool("Analyze a vocal stem WAV ID: pitch contour (voiced ratio, median F0, stability, drift, vibrato), sibilance events with a stock.deesser suggestion, and with optional bed (backing WAV ID) 1-5 kHz masking and carve suggestions. Relative cues.", { ...input, "bed?": "string", "sibilanceThresholdDb?": "number" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
   dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
@@ -1247,6 +1251,24 @@ export class Soundloop {
     }
   }
 
+  private async referenceReport(p: Project, revision: string, audioId: string, refId: string, summaryOnly: boolean) {
+    if (!/^[a-f0-9]{64}$/.test(refId)) throw Error("Expected reference audio digest")
+    const key = digest(canonical({ revision, audioId, refId, summaryOnly }))
+    return this.analysis(p, `reference:${key}`, `${key}.reference.json`, async () => {
+      const mix = await audio(p, audioId), ref = await audio(p, refId)
+      if (mix.sampleRate !== ref.sampleRate) throw Error("Reference comparison requires matching sample rates")
+      if (mix.channels.length > 2 || ref.channels.length > 2) throw Error("Reference comparison requires mono or stereo audio")
+      const score = p.read(revision), sampleRate = mix.sampleRate
+      let sections: ReturnType<typeof perception.fingerprintBars>["sections"] | undefined
+      try {
+        sections = perception.fingerprintBars(mix.channels, { sampleRate, bpm: score.bpm, bpmHint: score.bpm,
+          sectionBars: score.sections?.length ? sectionBarsOf(score) : undefined, sections: score.sections,
+          meter: meterAtTick(0, score), barStartFrames: scoreBarStartFrames(score, sampleRate, mix.channels[0].length) }).sections
+      } catch { /* inferred sections are optional context */ }
+      return compareReference(mix.channels, ref.channels, { sampleRate, sections, summaryOnly })
+    })
+  }
+
   private async analysis<T>(p: Project, key: string, file: string, compute: () => T | Promise<T>): Promise<T> {
     const memoKey = `${p.dir}:${key}`
     const hit = this.analysesGet(memoKey)
@@ -1798,6 +1820,8 @@ export class Soundloop {
         if (name === "compare") {
           const otherId = a.other as string
           if (!/^[a-f0-9]{64}$/.test(otherId)) throw Error("Expected audio digest")
+          if (a.mode === "reference") return this.referenceReport(p, revision, audioId, otherId, a.summaryOnly === true)
+          if (a.mode !== undefined) throw Error("Unknown compare mode (expected reference)")
           const alignMs = a.alignMs as number | undefined
           const compared = await this.analysis(p, `compare:${audioId}:${otherId}:${alignMs ?? ""}`,
             `compare-${audioId}-${otherId}-${alignMs ?? "default"}.json`, async () => {
@@ -1843,6 +1867,16 @@ export class Soundloop {
         progress.record("inspect", true, audioId)
         return report
       }
+      case "reference": return this.referenceReport(p, revision, a.audio as string, a.reference as string, a.summaryOnly === true)
+      case "vocal": {
+        const vocal = await audio(p, a.audio as string)
+        const bed = a.bed === undefined ? undefined : await audio(p, a.bed as string)
+        if (bed && bed.sampleRate !== vocal.sampleRate) throw Error("Vocal and bed require matching sample rates")
+        if (vocal.channels.length > 2 || (bed?.channels.length ?? 0) > 2) throw Error("Vocal requires mono or stereo audio")
+        const sibilanceThresholdDb = a.sibilanceThresholdDb as number | undefined
+        progress.record("vocal", true, a.audio as string)
+        return analyzeVocal(vocal.channels, bed?.channels, vocal.sampleRate, { sibilanceThresholdDb })
+      }
       case "verify": {
         const audioId = a.audio as string
         const { channels, sampleRate } = await audio(p, audioId)
@@ -1874,6 +1908,8 @@ export class Soundloop {
         const translation = listening.translation(channels, sampleRate, 0, channels[0].length)
         const checks = await this.callInner("critique", { session: id, revision,
           ...(sectionBarsRaw ? { sectionBars: sectionBarsRaw } : {}) }) as ReturnType<typeof critiqueScore>
+        checks.push(...critiqueSectionRoles(channels, sampleRate, grid.sections,
+          { noLiftBars: new Set((reviewScore.sections ?? []).filter(s => s.expectLift === false).map(s => s.startBar)) }))
         const warnings = checks.filter(c => c.status !== "pass").map(c => `${c.id}: ${c.evidence}`)
         const signal = integrity(channels, sampleRate)
         warnings.push(...signal.warnings)
@@ -1891,13 +1927,20 @@ export class Soundloop {
           return { bar, ...(role ? { role } : {}), baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,
             bassLiftDb: r.baseline.low.barLiftDb, warnings: r.warnings }
         })
-        const ranked = findings(report, signal, translation, grid.sections, checks)
+        let ranked = findings(report, signal, translation, grid.sections, checks)
+        const reference = a.reference === undefined ? undefined : await this.referenceReport(p, revision, audioId, a.reference as string, true)
+        const vocalStem = a.vocal === undefined ? undefined : await this.callInner("vocal", { session: id, audio: a.vocal, ...(a.bed === undefined ? {} : { bed: a.bed }) }) as ReturnType<typeof analyzeVocal>
+        if (reference || vocalStem) {
+          const rank = { repair: 0, investigate: 1, context: 2 }
+          ranked = [...ranked, ...(reference?.findings ?? []), ...(vocalStem?.findings ?? [])].sort((x, y) => rank[x.priority] - rank[y.priority])
+        }
         const review = {
           revision, audio: audioId, findings: ranked, sheet, levels: report.levels, tone: report.tone, stereo: report.stereo,
           hearing: hearing(channels, sampleRate),
           tempo: report.tempo, key: report.chroma.key, onsetCount: report.timing.onsetCount,
           boundaries: sectionBars ? "provided" : "estimated", sections: grid.sections,
           impacts, translation, checks, integrity: signal, warnings,
+          ...(reference ? { reference } : {}), ...(vocalStem ? { vocal: vocalStem } : {}),
         }
         const assessment = a.source === undefined ? undefined : await script(a.source as string, structuredClone(p.read(revision)), structuredClone(review))
         progress.record("review", { sheet: vector.id, png: image.id, warnings, railWindows: signal.railWindows,
