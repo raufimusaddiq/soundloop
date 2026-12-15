@@ -2,6 +2,7 @@
 // Character: warm, woody, slightly overdriven B3-style chords with a percussive ping and clicky key attack.
 // Suits: house organ stabs, gospel/soul, reggae skank, afrobeat keys, pop ballads, lo-fi keys.
 const params = {
+  outputGain: { default: 0.411, min: 0, max: 4, unit: "x" },
   sub:      { default: 0.45, min: 0, max: 1 },
   quint:    { default: 0.3,  min: 0, max: 1 },
   octave:   { default: 0.5,  min: 0, max: 1 },
@@ -30,5 +31,5 @@ function voice(v, p, s, d) {
   const body = sub + fund + quint + octv + tierce + upper + perc
   const click = noise() * Math.exp(-v.age * 420) * p.click * 0.8
   const x = Math.tanh((body * 0.55 + click) * p.bright * (1 + p.drive * 1.5))
-  return x * adsr(v, 0.004, 0.06, 0.94, 0.08) * Math.exp(-v.age * 0.08 / p.decay) * v.vel * 0.68
+  return x * adsr(v, 0.004, 0.06, 0.94, 0.08) * Math.exp(-v.age * 0.08 / p.decay) * v.vel * 0.68 * p.outputGain
 }

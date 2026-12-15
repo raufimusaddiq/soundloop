@@ -2,7 +2,7 @@
 // Character: wide, growling, grainy low end with a slow beat/drift; dark and aggressive.
 // Suits: drum & bass, jungle, dubstep, dark techno, sci-fi soundtracks.
 const params = {
-  outputGain: { default: 0.676, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 0.221, min: 0, max: 4, unit: "x" },
   detune: { default: 0.014, min: 0,    max: 0.06, unit: "ratio" },
   cutoff: { default: 360,   min: 40,   max: 4000, unit: "Hz" },
   drive:  { default: 1.4,   min: 0,    max: 4,    unit: "x" },

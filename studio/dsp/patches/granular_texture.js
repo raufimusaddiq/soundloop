@@ -2,7 +2,7 @@
 // Character: floating, cloudy, tape-like shimmer with shifting micro-pitches and long breathing swells.
 // Suits: ambient, downtempo, film score, IDM, dub techno.
 const params = {
-  outputGain: { default: 2.291, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 1.176, min: 0, max: 4, unit: "x" },
   size:  { default: 0.55, min: 0,   max: 1,    unit: "" },
   drift: { default: 0.4,  min: 0,   max: 1,    unit: "" },
   tone:  { default: 1400, min: 200, max: 6000, unit: "Hz" },

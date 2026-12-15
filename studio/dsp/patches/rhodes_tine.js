@@ -2,6 +2,7 @@
 // Character: round, glassy, bell-bright tine attack over a warm decaying body with gentle stereo panning wobble.
 // Suits: lo-fi hip-hop, neo-soul, jazz fusion, city pop, house keys, pop ballads.
 const params = {
+  outputGain: { default: 0.911, min: 0, max: 4, unit: "x" },
   index:    { default: 2.4,  min: 0,    max: 9, unit: "x" },
   decay:    { default: 1.9,  min: 0.2,  max: 6, unit: "s" },
   bell:     { default: 0.5,  min: 0,    max: 1 },
@@ -24,5 +25,5 @@ function voice(v, p, s, d) {
   const bark = Math.sin(2 * Math.PI * s.car * 2 + idx * 2 * Math.sin(2 * Math.PI * s.mod)) * p.bark * barkEnv * 0.3
   const trem = 1 - p.tremDepth * (0.5 + 0.5 * Math.sin(2 * Math.PI * p.tremRate * v.age))
   const env = adsr(v, 0.003, 0.12, 0.88, 0.3)
-  return Math.tanh((car * 0.65 + bellTone + bark) * 1.25) * env * bodyEnv * trem * v.vel * 0.92
+  return Math.tanh((car * 0.65 + bellTone + bark) * 1.25) * env * bodyEnv * trem * v.vel * 0.92 * p.outputGain
 }

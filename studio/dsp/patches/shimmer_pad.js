@@ -2,6 +2,7 @@
 // Character: airy, glassy, slowly sparkling bed of accumulating octaves with a soft grainy halo.
 // Suits: ambient, cinematic, dream pop, downtempo, new age, post-rock.
 const params = {
+  outputGain: { default: 0.46, min: 0, max: 4, unit: "x" },
   shimmer:  { default: 0.55, min: 0,   max: 1 },
   cloud:    { default: 0.45, min: 0,   max: 1 },
   sizeMs:   { default: 210,  min: 20,  max: 620, unit: "ms" },
@@ -28,5 +29,5 @@ function voice(v, p, s, d) {
   const a = 1 - Math.exp(-2 * Math.PI * p.cutoff / v.sr)
   s.lp1 = s.lp1 + a * (wet - s.lp1)
   s.lp2 = s.lp2 + a * (s.lp1 - s.lp2)
-  return s.lp2 * adsr(v, p.attack, 0.8, 0.85, p.release) * v.vel * 0.96
+  return s.lp2 * adsr(v, p.attack, 0.8, 0.85, p.release) * v.vel * 0.96 * p.outputGain
 }

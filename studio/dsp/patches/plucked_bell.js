@@ -2,7 +2,7 @@
 // Character: glassy, crystalline, clangorous metallic chime with a bright strike and long ringing overtones.
 // Suits: ambient, trance leads, fantasy/cinematic cues, trap bells, house organ stabs.
 const params = {
-  outputGain: { default: 0.692, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 0.825, min: 0, max: 4, unit: "x" },
   decay:  { default: 1.4,  min: 0.15, max: 6,  unit: "s" },
   bright: { default: 1.0,  min: 0.1,  max: 2.5, unit: "x" },
   inharm: { default: 0.12, min: 0,    max: 0.5, unit: "ratio" },

@@ -2,7 +2,7 @@
 // Character: deep long sine sub with a fast pitch drop and warm tape-ish saturation; boomy, round, monophonic-ish.
 // Suits: trap, hip-hop, modern R&B, drill, electro.
 const params = {
-  outputGain: { default: 0.708, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 0.186, min: 0, max: 4, unit: "x" },
   pitchDecay: { default: 0.045, min: 0.005, max: 0.4, unit: "s" },
   pitchDrop:  { default: 1.8,   min: 0,     max: 6,   unit: "oct" },
   decay:      { default: 0.5,   min: 0.05,  max: 3,   unit: "s" },

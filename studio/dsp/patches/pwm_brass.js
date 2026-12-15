@@ -2,6 +2,7 @@
 // Character: brassy, silky, singing analog ensemble with a bright bloom on each attack and warm body.
 // Suits: synthwave, 80s pop, city pop, new jack swing, ambient leads.
 const params = {
+  outputGain: { default: 0.309, min: 0, max: 4, unit: "x" },
   width:    { default: 0.35, min: 0.08, max: 0.92 },
   pwmRate: { default: 0.6,  min: 0.05, max: 8, unit: "Hz" },
   pwmDepth: { default: 0.22, min: 0,    max: 0.45 },
@@ -34,5 +35,5 @@ function voice(v, p, s, d) {
   s.lp1 = s.lp1 + a * (raw - s.lp1)
   s.lp2 = s.lp2 + a * (s.lp1 - s.lp2)
   const out = Math.tanh(s.lp2 * (0.8 + p.drive)) * 0.75
-  return out * adsr(v, p.attack, 0.25, 0.82, p.release) * v.vel * 0.93
+  return out * adsr(v, p.attack, 0.25, 0.82, p.release) * v.vel * 0.93 * p.outputGain
 }

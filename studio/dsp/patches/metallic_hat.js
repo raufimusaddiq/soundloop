@@ -2,7 +2,7 @@
 // Character: tight, bright, ringing metal cluster with a short decay; "tss"/"chk" with a robotic shimmer.
 // Suits: techno, electro, trap hi-hat rolls, DnB, industrial.
 const params = {
-  outputGain: { default: 1.445, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 1.87, min: 0, max: 4, unit: "x" },
   decay:    { default: 0.055, min: 0.01, max: 0.4, unit: "s" },
   cutoff:   { default: 7200,  min: 1500, max: 14000, unit: "Hz" },
   metal:    { default: 0.65,  min: 0,    max: 1 },

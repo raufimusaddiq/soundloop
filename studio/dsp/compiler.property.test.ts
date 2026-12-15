@@ -8,7 +8,8 @@ import {
   MAX_SOURCE_BYTES,
 } from "./compiler.ts"
 import { createDslDevice } from "./device.ts"
-import { getPatch } from "./patches.ts"
+import { getPatch, listPatches } from "./patches.ts"
+import { tapMetrics } from "../perception.ts"
 import { swing } from "../music.ts"
 import { normalizeSectionBars } from "../score.ts"
 
@@ -252,6 +253,24 @@ function voice(v, p, s, d) {
     { bar: 1 }, { bar: 13, role: "breakdown" }, { bar: 29 },
   ])
   expect(() => normalizeSectionBars([{ bar: 2 }], 32)).toThrow(/start at 1/)
+
+  // Loudness sanity (Studio rec #5): every built-in instrument patch at
+  // velocity 100, sustained single note, sits near -20 LUFS with headroom;
+  // ks_pluck is peak-capped (bright pick transient) so it lands quieter.
+  for (const p of listPatches()) {
+    if (p.kind !== "instrument") continue
+    const sr = 48000, n = sr * 3
+    const L = new Float32Array(n), R = new Float32Array(n)
+    createDslDevice({ source: getPatch(p.name).source }, sr)
+      .process(L, R, { events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: Math.round(2.8 * sr) }] })
+    const lufs = tapMetrics([L, R], sr).lufs.value
+    let peak = 0
+    for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(L[i]!), Math.abs(R[i]!))
+    expect(lufs, `${p.name} LUFS`).toBeGreaterThan(-26)
+    expect(lufs, `${p.name} LUFS`).toBeLessThan(-18)
+    expect(peak, `${p.name} peak`).toBeLessThan(1)
+    expect(peak, `${p.name} peak`).toBeGreaterThan(0)
+  }
 
   propTest(
     "source-byte-limit-boundary",

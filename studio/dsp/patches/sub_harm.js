@@ -2,6 +2,7 @@
 // Character: round, solid sub with a warm growl in the upper bass that reads even without a subwoofer.
 // Suits: trap, drill, afrobeats, pop, house, R&B, hip-hop.
 const params = {
+  outputGain: { default: 0.623, min: 0, max: 4, unit: "x" },
   harmonics: { default: 0.55, min: 0,   max: 1.5 },
   drive:     { default: 1.3,  min: 0,   max: 5, unit: "x" },
   tone:      { default: 900,  min: 150, max: 3500, unit: "Hz" },
@@ -24,5 +25,5 @@ function voice(v, p, s, d) {
   s.lp = s.lp + a * (driven - s.lp)
   const env = adsr(v, 0.004, 0.12, 0.78, 0.16) * Math.exp(-v.age * 0.35 / p.decay)
   const punch = 1 + p.punch * Math.exp(-v.age * 45) * Math.sin(w * s.ph * 1.5)
-  return s.lp * env * punch * v.vel * 0.55
+  return s.lp * env * punch * v.vel * 0.55 * p.outputGain
 }
