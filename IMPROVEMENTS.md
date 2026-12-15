@@ -15,6 +15,23 @@ tools/call); fast bounces (~10 s for 60 s audio); precise device range errors.
 
 ## Final gate review outcome
 
+**Claude Opus Gate 6: engineering PASS at `9ffe138`.** Both Gate 5 conditions
+were independently verified. No engineering blockers remain for that commit.
+The six fresh producer briefs and a listening review are still pending.
+
+- Typecheck, five Tear properties, 45 models × 100 trials, plugin fault
+  isolation and the native sanitizer protocol passed. No plugin workers remained.
+- The original dense CLAP probe rendered up to 60 lanes. Adding 40 lanes to
+  1,140 overlapping notes produced identical output. Freezing either the
+  ducked bass or its key and thawing preserved 90,011 frames with zero PCM
+  difference. The multi-pass guard continued to reject unresolved determinism
+  until both live plugin tracks were frozen.
+- Follow-ups: optimize dense automation without losing timing; improve mastering
+  convergence (consider iterating a stock limiter on one captured input);
+  flag tempo changes while frozen; preserve reverb residue when extending an
+  arrangement; and revisit very short DSP windows. Partial advancement if a
+  later native sub-request fails is suspected, not reproduced.
+
 **Gate 6 preparation:** Opus gate 5 measured the default length drifting
 90,011 → 90,503 frames across a freeze. `freeze` now records the last
 contributing note (`endTick`) and the planned tail through the capture tap
