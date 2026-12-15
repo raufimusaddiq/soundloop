@@ -3,7 +3,7 @@ CC ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra
 INC := vendor/clap
 BUILD ?= ../../.soundloop/plugins-build
-PLUGINS := testsynth testgain crash scancrash badlayout badinit badversion
+PLUGINS := testsynth testgain crash scancrash badlayout badinit badversion manyparams
 
 .PHONY: all clean test sanitize
 all: $(BUILD)/clap-host $(PLUGINS:%=$(BUILD)/test-plugins/%.clap)

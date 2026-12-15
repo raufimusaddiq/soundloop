@@ -1,15 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { buildPlugins, type BuildResult } from "./build.ts"
-import { readInventory, scanPlugins, type Inventory, type PluginInventoryEntry } from "./scan.ts"
+import { assertTrustedBinary, readInventory, scanPlugins, type Inventory, type PluginInventoryEntry } from "./scan.ts"
 import { createPluginDevice, PluginError, PluginWorker } from "./client.ts"
-import { describePlugin } from "./describe.ts"
+import { describePlugin, describePluginAll } from "./describe.ts"
+import { openPinned, requirePluginEntry, resolveVerified } from "./resolve.ts"
 import { captureState, readStateObject, restoreState, stateHash, storeStateObject } from "./state.ts"
 import { checkDeterminism, renderPlugin, renderPluginChain, stereoDigest } from "./freeze.ts"
 import { automationToNative, isPluginDevice, validatePluginAutomation, validatePluginDevice } from "./score.ts"
-import { applyPreset, savePreset } from "./presets.ts"
+import { applyPreset, listPresets, loadPreset, savePreset } from "./presets.ts"
 import { Project } from "../project.ts"
 
 const noGcc = Bun.which("gcc") === null
@@ -368,6 +369,12 @@ describe("CLAP devices", () => {
       expect(caught!.device).toBe("crash-device")
       expect(caught!.plugin).toBe("clap:soundloop.crash")
       expect(caught!.message).toContain("crash-device")
+      // Crash must be backed by observed child exit/signal plus bridge/phase evidence.
+      expect(caught!.message).toMatch(/host exited code=(null|\d+)( signal=\S+)?/)
+      expect(caught!.message).toMatch(/signal=SIGSEGV|host exited code=\d+/)
+      expect(caught!.message).toMatch(/bridge status=\d+/)
+      expect(caught!.message).toMatch(/elapsedMs=\d+/)
+      expect(caught!.message).toMatch(/phase=/)
       // subsequent call still fails cleanly; process is alive
       expect(() => dev.process(new Float32Array(256), new Float32Array(256), {})).toThrow(/crash-device/)
       expect(1 + 1).toBe(2)
@@ -391,6 +398,11 @@ describe("CLAP devices", () => {
       expect(caught!.code).toBe("PLUGIN_TIMEOUT")
       expect(caught!.device).toBe("hang-device")
       expect(caught!.plugin).toBe("clap:soundloop.crash")
+      expect(caught!.message).toMatch(/plugin did not respond within \d+ms/)
+      expect(caught!.message).toMatch(/child still alive \(pid \d+\), killed/)
+      expect(caught!.message).toMatch(/bridge status=\d+/)
+      expect(caught!.message).toMatch(/elapsedMs=\d+/)
+      expect(caught!.message).toMatch(/phase=await-host/)
       expect(elapsed).toBeGreaterThanOrEqual(200)
       expect(elapsed).toBeLessThan(1500)
     } finally { dev.dispose() }
@@ -619,6 +631,9 @@ if (live !== 0 || rejections.length !== 0 || blocks < 500 || timeouts !== 20 || 
     expect((err as PluginError).code).toBe("PLUGIN_CRASHED")
     expect((err as PluginError).message).toContain("host exited code=7")
     expect((err as PluginError).message).toContain("fatal at <path>")
+    expect((err as PluginError).message).toMatch(/child exited code=7|host exited code=7/)
+    expect((err as PluginError).message).toMatch(/bridge status=\d+/)
+    expect((err as PluginError).message).toMatch(/elapsedMs=\d+/)
     expect((err as PluginError).message).not.toContain("/tmp/secret")
     expect((err as PluginError).message).not.toContain("/home/user")
   })
@@ -692,6 +707,350 @@ if (live !== 0 || rejections.length !== 0 || blocks < 500 || timeouts !== 20 || 
     expect(leftovers).toEqual([])
     expect(statSync(join(presetsDir, "blocked.json")).isDirectory()).toBe(true)
   })
+})
+
+describe("third-round native plugin fixes (G-H1/H3/H4/H7/M2)", () => {
+  test.skipIf(noGcc)("G-H1: multi-second notes are scheduled at their real frame across sample rates and block sizes", () => {
+    for (const sr of [44100, 48000, 96000]) {
+      const digests = new Map<number, string>()
+      for (const durSec of [2, 5, 10]) {
+        const dur = Math.round(durSec * sr)
+        for (const blockFrames of [16, 256]) {
+          const dev = createPluginDevice(synthEntry, { "3": 0.001, "4": 0.001 }, sr,
+            { ...hostOpts(), deviceId: `long-${sr}-${durSec}-${blockFrames}` })
+          try {
+            const tail = Math.round(sr * 0.05)
+            const [l, r] = renderPlugin(dev, {
+              frames: dur + tail, blockFrames,
+              events: [{ frame: 0, pitch: 60, velocity: 100, durationFrames: dur }],
+            })
+            // Signal is present right before the scheduled note-off.
+            let before = 0
+            for (let i = Math.max(0, dur - Math.round(sr * 0.02)); i < dur - 1; i++) {
+              before = Math.max(before, Math.abs(l[i]), Math.abs(r[i]))
+            }
+            expect(before, `sr=${sr} dur=${durSec}s block=${blockFrames}`).toBeGreaterThan(0.005)
+            // After the short release (1 ms) + margin, the note is silent.
+            let after = 0
+            for (let i = dur + Math.round(sr * 0.01); i < l.length; i++) {
+              after = Math.max(after, Math.abs(l[i]), Math.abs(r[i]))
+            }
+            expect(after, `sr=${sr} dur=${durSec}s block=${blockFrames}`).toBeLessThan(1e-4)
+            const digest = stereoDigest(l, r)
+            if (blockFrames === 16) digests.set(durSec, digest)
+            else expect(digest).toBe(digests.get(durSec)!)
+          } finally { dev.dispose() }
+        }
+      }
+      expect(new Set(digests.values()).size).toBe(3)
+    }
+  }, 60000)
+
+  test.skipIf(noGcc)("G-H3: trusted roots constrain scan and load; symlink escapes and '..' paths rejected", async () => {
+    const root = join(work, "trust-root")
+    const outside = join(work, "trust-outside")
+    const onlyRoot = join(work, "trust-only-root")
+    mkdirSync(root, { recursive: true })
+    mkdirSync(outside, { recursive: true })
+    mkdirSync(onlyRoot, { recursive: true })
+    const outsideBin = join(outside, "outside.clap")
+    const normalBin = join(root, "normal.clap")
+    copyFileSync(built.plugins.testgain, outsideBin)
+    copyFileSync(built.plugins.testgain, normalBin)
+    const escape = join(root, "escape.clap")
+    const onlyEscape = join(onlyRoot, "escape.clap")
+    symlinkSync(outsideBin, escape)
+    symlinkSync(outsideBin, onlyEscape)
+
+    const inv = await scanPlugins({
+      hostPath: built.host, clapDirs: [root], vst3Dirs: [], lv2Dirs: [], write: false, timeoutMs: 3000,
+    })
+    expect(inv.plugins.length).toBe(1)
+    expect(inv.plugins[0].path).toBe(realpathSync(normalBin))
+    expect(inv.plugins.some((p) => p.path.includes(outside))).toBe(false)
+    const blocked = inv.blocklist.find((b) => b.path === escape)
+    expect(blocked).toBeDefined()
+    expect(blocked!.reason).toMatch(/escapes trusted plugin roots/)
+    expect(blocked!.reason).not.toContain(outside)
+    expect(blocked!.reason).not.toContain(root)
+
+    const invOnly = await scanPlugins({
+      hostPath: built.host, clapDirs: [onlyRoot], vst3Dirs: [], lv2Dirs: [], write: false, timeoutMs: 3000,
+    })
+    expect(invOnly.plugins.length).toBe(0)
+    expect(invOnly.blocklist.length).toBe(1)
+    expect(invOnly.blocklist[0].reason).toMatch(/escapes trusted plugin roots/)
+
+    // Helper contract: normal passes, symlink escape and lexical '..' are rejected.
+    expect(assertTrustedBinary(normalBin, [root])).toBe(realpathSync(normalBin))
+    expect(() => assertTrustedBinary(escape, [root])).toThrow(/escapes trusted plugin roots/)
+    expect(() => assertTrustedBinary(`${root}/../${basename(outside)}/outside.clap`, [root])).toThrow(/\.\./)
+    expect(() => assertTrustedBinary(normalBin, [outside])).toThrow(/escapes trusted plugin roots/)
+
+    // Load path (createPluginDevice + worker open) enforces the same policy.
+    const digest = inv.plugins[0].binaryDigest!
+    const makeEntry = (path: string) => ({
+      id: "clap:soundloop.testgain", format: "clap" as const, status: "ok" as const, path,
+      kind: "effect" as const, headless: true, binaryDigest: digest,
+    })
+    for (const badPath of [escape, `${root}/../${basename(outside)}/outside.clap`]) {
+      let err: unknown
+      try {
+        createPluginDevice(makeEntry(badPath), {}, 48000,
+          { ...hostOpts(), deviceId: "untrusted-dev", trustedRoots: [root], inventory: inv })
+      } catch (e) { err = e }
+      expect(err).toBeInstanceOf(PluginError)
+      expect((err as PluginError).code).toBe("PLUGIN_UNTRUSTED")
+      expect((err as PluginError).message).not.toContain(outside)
+      expect((err as PluginError).message).not.toContain(root)
+    }
+    const badWorker = new PluginWorker({ hostPath: built.host, trustedRoots: [root], timeoutMs: 2000 })
+    try {
+      expect(() => badWorker.open(escape, "soundloop.testgain")).toThrow(/escapes trusted plugin roots/)
+    } finally { badWorker.dispose() }
+    const goodWorker = new PluginWorker({ hostPath: built.host, trustedRoots: [root], timeoutMs: 2000 })
+    try {
+      expect(goodWorker.open(normalBin, "soundloop.testgain").plugin.id).toBe("soundloop.testgain")
+    } finally { goodWorker.dispose() }
+  }, 30000)
+
+  test.skipIf(noGcc)("G-H4: tampered binary fails render, describe and state capture without rescanning (PLUGIN_MISMATCH)", async () => {
+    const dir = join(work, "pin-claps")
+    mkdirSync(dir, { recursive: true })
+    const bin = join(dir, "testgain.clap")
+    copyFileSync(built.plugins.testgain, bin)
+    const inv = await scanPlugins({
+      hostPath: built.host, clapDirs: [dir], vst3Dirs: [], lv2Dirs: [], write: false, timeoutMs: 3000,
+    })
+    const entry = inv.plugins.find((p) => p.id === "clap:soundloop.testgain")!
+    const expected = entry.binaryDigest!
+    expect(resolveVerified(entry, { inventory: inv, trustedRoots: [dir] }).binaryDigest).toBe(expected)
+    expect(openPinned("clap:soundloop.testgain", { inventory: inv, trustedRoots: [dir] }).path).toBe(realpathSync(bin))
+
+    // Explicit pin mismatch on an intact binary names device/plugin/expected/actual.
+    let pinErr: unknown
+    try {
+      createPluginDevice(entry, {}, 48000, {
+        ...hostOpts(), deviceId: "pin-bad", pinnedDigest: "f".repeat(64), inventory: inv, trustedRoots: [dir],
+      })
+    } catch (e) { pinErr = e }
+    expect(pinErr).toBeInstanceOf(PluginError)
+    expect((pinErr as PluginError).code).toBe("PLUGIN_MISMATCH")
+    expect((pinErr as PluginError).device).toBe("pin-bad")
+    expect((pinErr as PluginError).plugin).toBe("clap:soundloop.testgain")
+    expect((pinErr as PluginError).expected).toBe("f".repeat(64))
+    expect((pinErr as PluginError).actual).toBe(expected)
+
+    const preDev = createPluginDevice(entry, {}, 48000,
+      { ...hostOpts(), deviceId: "pin-state", inventory: inv, trustedRoots: [dir] })
+    try {
+      // Append bytes to the on-disk binary WITHOUT rescanning.
+      appendFileSync(bin, Buffer.from([1, 2, 3, 4]))
+      let changedDigest = ""
+      const checkMismatch = (label: string, fn: () => unknown) => {
+        let err: unknown
+        try { fn() } catch (e) { err = e }
+        expect(err, label).toBeInstanceOf(PluginError)
+        const pe = err as PluginError
+        expect(pe.code, label).toBe("PLUGIN_MISMATCH")
+        expect(pe.expected, label).toBe(expected)
+        expect(pe.actual, label).toMatch(/^[0-9a-f]{64}$/)
+        expect(pe.actual, label).not.toBe(expected)
+        expect(pe.message, label).toContain(expected)
+        expect(pe.message, label).toContain(pe.actual!)
+        if (!changedDigest) changedDigest = pe.actual!
+        expect(pe.actual, label).toBe(changedDigest)
+      }
+      // render
+      checkMismatch("render", () => createPluginDevice(entry, {}, 48000, {
+        ...hostOpts(), deviceId: "pin-render", inventory: inv, trustedRoots: [dir],
+      }))
+      // describe
+      checkMismatch("describe", () => describePlugin("clap:soundloop.testgain", {
+        inventory: inv, ...hostOpts(), deviceId: "pin-desc", trustedRoots: [dir],
+      }))
+      // state capture on the device created before tamper
+      checkMismatch("state", () => captureState(preDev))
+      checkMismatch("resolveVerified", () => resolveVerified(entry, {
+        inventory: inv, pinnedDigest: expected, trustedRoots: [dir], deviceId: "pin-resolve",
+      }))
+    } finally { preDev.dispose() }
+  }, 30000)
+
+  test.skipIf(noGcc)("G-H7: describePluginAll returns all >50 params with writable/readonly metadata", async () => {
+    const dir = join(work, "many-claps")
+    mkdirSync(dir, { recursive: true })
+    copyFileSync(built.plugins.manyparams, join(dir, "manyparams.clap"))
+    const inv = await scanPlugins({
+      hostPath: built.host, clapDirs: [dir], vst3Dirs: [], lv2Dirs: [], write: false, timeoutMs: 3000,
+    })
+    const entry = inv.plugins.find((p) => p.id === "clap:soundloop.manyparams")!
+    expect(entry.status).toBe("ok")
+    expect(entry.params).toEqual({ count: 70 })
+
+    const all = describePluginAll("clap:soundloop.manyparams", {
+      inventory: inv, ...hostOpts(), trustedRoots: [dir],
+    })
+    expect(all.total).toBe(70)
+    expect(all.params.length).toBe(70)
+    expect(all.offset).toBe(0)
+    expect(all.limit).toBe(70)
+    expect(all.params.map((p) => p.id)).toEqual(Array.from({ length: 70 }, (_, i) => String(i + 1)))
+    for (const p of all.params) {
+      expect(typeof p.name).toBe("string")
+      expect(typeof p.min).toBe("number")
+      expect(typeof p.max).toBe("number")
+      expect(typeof p.default).toBe("number")
+      expect(typeof p.stepped).toBe("boolean")
+      expect(typeof p.automatable).toBe("boolean")
+      expect(typeof p.readonly).toBe("boolean")
+      expect(typeof p.writable).toBe("boolean")
+      expect(p.writable).toBe(!p.readonly)
+    }
+    const last = all.params.find((p) => p.id === "70")!
+    expect(last.readonly).toBe(true)
+    expect(last.writable).toBe(false)
+    expect(all.params.find((p) => p.id === "3")!.automatable).toBe(false)
+    expect(all.params.find((p) => p.id === "10")!.stepped).toBe(true)
+
+    // Paged API still honors the 50-item default page while reporting total 70.
+    const page = describePlugin("clap:soundloop.manyparams", {
+      inventory: inv, ...hostOpts(), trustedRoots: [dir],
+    })
+    expect(page.total).toBe(70)
+    expect(page.params.length).toBe(50)
+    const page2 = describePlugin("clap:soundloop.manyparams", {
+      inventory: inv, ...hostOpts(), trustedRoots: [dir], offset: 50, limit: 50,
+    })
+    expect(page2.params.length).toBe(20)
+    expect(page2.params[0].id).toBe("51")
+  }, 30000)
+
+  test.skipIf(noGcc)("G-M2: presets preserve and validate binaryDigest on save/list/apply", async () => {
+    const pluginScore = (device: Record<string, unknown>) => ({
+      version: 1, bpm: 120,
+      patterns: [{ id: "p", length: 3840, notes: [{ id: "n", at: 0, duration: 480, pitch: 60, velocity: 100 }] }],
+      tracks: [{ id: "lead", name: "Lead", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] }],
+      devices: [device],
+      chains: [{ id: "cg", owner: "lead", order: [String(device.id)] }],
+    }) as never
+    const dir = join(work, "preset-pin-claps")
+    mkdirSync(dir, { recursive: true })
+    const bin = join(dir, "testgain.clap")
+    copyFileSync(built.plugins.testgain, bin)
+    const inv = await scanPlugins({
+      hostPath: built.host, clapDirs: [dir], vst3Dirs: [], lv2Dirs: [], write: false, timeoutMs: 3000,
+    })
+    const entry = inv.plugins.find((p) => p.id === "clap:soundloop.testgain")!
+    const pin = entry.binaryDigest!
+    const project = Project.create(join(work, "preset-pin-proj"), pluginScore({
+      id: "g1", type: "plugin", plugin: "clap:soundloop.testgain", version: "1.0.0",
+      binaryDigest: pin, params: { "1": -3 },
+    }))
+    const presetsDir = join(work, "preset-pin-presets")
+    const rec = savePreset(project, presetsDir, "g1", "pinned")
+    expect(rec.device.binaryDigest).toBe(pin)
+    expect(listPresets(presetsDir, "pinned")[0].device.binaryDigest).toBe(pin)
+    expect(loadPreset(presetsDir, "pinned").device.binaryDigest).toBe(pin)
+    expect(JSON.parse(readFileSync(join(presetsDir, "pinned.json"), "utf8")).device.binaryDigest).toBe(pin)
+
+    // Apply succeeds while the inventory's actual binary matches the preset pin.
+    const fresh = Project.create(join(work, "preset-pin-fresh"), pluginScore({
+      id: "g1", type: "plugin", plugin: "clap:soundloop.testgain", params: { "1": 0 },
+    }))
+    const applied = applyPreset(fresh, presetsDir, {
+      base: fresh.head(), requestId: "pin-apply-ok", device: "g1", name: "pinned",
+    }, { inventory: inv, trustedRoots: [dir] })
+    const after = fresh.read(applied.revision) as unknown as { devices: Record<string, unknown>[] }
+    expect(after.devices.find((d) => d.id === "g1")).toMatchObject({ binaryDigest: pin, params: { "1": -3 } })
+
+    // Actual binary changes without rescanning: apply fails with PLUGIN_MISMATCH.
+    appendFileSync(bin, Buffer.from([7, 7, 7]))
+    const fresh2 = Project.create(join(work, "preset-pin-fresh2"), pluginScore({
+      id: "g1", type: "plugin", plugin: "clap:soundloop.testgain", params: { "1": 0 },
+    }))
+    let mismatch: unknown
+    try {
+      applyPreset(fresh2, presetsDir, {
+        base: fresh2.head(), requestId: "pin-apply-bad", device: "g1", name: "pinned",
+      }, { inventory: inv, trustedRoots: [dir] })
+    } catch (e) { mismatch = e }
+    expect(mismatch).toBeInstanceOf(PluginError)
+    expect((mismatch as PluginError).code).toBe("PLUGIN_MISMATCH")
+    expect((mismatch as PluginError).device).toBe("g1")
+    expect((mismatch as PluginError).plugin).toBe("clap:soundloop.testgain")
+    expect((mismatch as PluginError).expected).toBe(pin)
+    expect((mismatch as PluginError).actual).not.toBe(pin)
+    expect(fresh2.head()).toBe(fresh2.head())
+
+    // Target device pinned to another binary: reject even without an inventory option.
+    const fresh3 = Project.create(join(work, "preset-pin-fresh3"), pluginScore({
+      id: "g1", type: "plugin", plugin: "clap:soundloop.testgain", binaryDigest: "f".repeat(64), params: { "1": 0 },
+    }))
+    let targetMismatch: unknown
+    try {
+      applyPreset(fresh3, presetsDir, {
+        base: fresh3.head(), requestId: "pin-apply-target", device: "g1", name: "pinned",
+      })
+    } catch (e) { targetMismatch = e }
+    expect(targetMismatch).toBeInstanceOf(PluginError)
+    expect((targetMismatch as PluginError).code).toBe("PLUGIN_MISMATCH")
+
+    // Invalid binaryDigest is rejected by loadPreset and skipped by listPresets.
+    const badDir = join(work, "preset-pin-bad")
+    mkdirSync(badDir, { recursive: true })
+    const badRec = { ...rec, name: "badpin", device: { ...rec.device, binaryDigest: "not-a-digest" } }
+    writeFileSync(join(badDir, "badpin.json"), JSON.stringify(badRec))
+    expect(listPresets(badDir)).toEqual([])
+    expect(() => loadPreset(badDir, "badpin")).toThrow(/binaryDigest/)
+  }, 30000)
+  test.skipIf(noGcc)("startup/activation budget is separate from per-block timeout", () => {
+    // A tiny per-block timeout must not abort init/activate (generous startup).
+    const dev = createPluginDevice(gainEntry, { "1": 0 }, 48000, {
+      ...hostOpts(), deviceId: "startup-budget", timeoutMs: 1, startupTimeoutMs: 30000,
+    })
+    try {
+      expect(dev.latency).toBe(64)
+    } finally { dev.dispose() }
+  }, 30000)
+
+  test.skipIf(noGcc)("CPU load: 600 process() blocks under 4 busy loops never false-timeout or false-crash", async () => {
+    const busy = Array.from({ length: 4 }, () =>
+      Bun.spawn([process.execPath, "-e", "while(true){}"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }))
+    try {
+      let blocks = 0
+      for (let d = 0; d < 20; d++) {
+        const dev = createPluginDevice(gainEntry, { "1": -3 }, 48000, {
+          ...hostOpts(), deviceId: `load-${process.pid}-${d}`,
+        })
+        try {
+          const L = new Float32Array(256), R = new Float32Array(256)
+          for (let b = 0; b < 30; b++) {
+            L.fill(1); R.fill(0.5)
+            dev.process(L, R, {})
+            expect(Number.isFinite(L[64])).toBe(true)
+            blocks++
+          }
+        } finally { dev.dispose() }
+      }
+      expect(blocks).toBe(600)
+    } finally {
+      for (const p of busy) { try { p.kill("SIGKILL") } catch { /* gone */ } }
+      await Promise.all(busy.map((p) => p.exited.catch(() => 0)))
+      await Bun.sleep(50)
+    }
+    let clapChildren = 0
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue
+      try {
+        const status = readFileSync(`/proc/${name}/status`, "utf8")
+        const ppid = Number(/^PPid:\s+(\d+)/m.exec(status)?.[1])
+        const comm = /^Name:\s+(.+)$/m.exec(status)?.[1] ?? ""
+        if (ppid === process.pid && comm.includes("clap-host")) clapChildren++
+      } catch { /* process vanished */ }
+    }
+    expect(clapChildren).toBe(0)
+  }, 60000)
 })
 
 describe("score contract", () => {

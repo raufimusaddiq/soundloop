@@ -2,10 +2,13 @@
 // binary with timeout), plus VST3/LV2 format adapters that report UNSUPPORTED
 // with the missing toolchain/library named. Writes inventory.json atomically.
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import {
+  existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, statSync, writeFileSync,
+} from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, extname, join, resolve } from "node:path"
-import type { PluginExtensions, PluginInfo, PluginParamInfo, PluginPorts } from "./protocol.ts"
+import { PluginError, type PluginExtensions, type PluginInfo, type PluginParamInfo, type PluginPorts } from "./protocol.ts"
 import { defaultBuildDir, defaultHostPath } from "./build.ts"
 
 export interface PluginInventoryEntry {
@@ -51,6 +54,7 @@ export interface ScanOptions {
   timeoutMs?: number            // per worker operation, default 2000
   inventoryPath?: string        // default .soundloop/plugins/inventory.json
   write?: boolean               // default true
+  trustedRoots?: string[]       // canonical constraints for every discovered binary (default: search dirs)
 }
 
 /** Mirrors clap-host.c check_layout: at most one main in/out, mono/stereo. */
@@ -95,20 +99,114 @@ export function defaultLv2Dirs(): string[] {
   return dirs
 }
 
-/** Recursively find CLAP binaries (files ending in .clap). */
-function findClapFiles(dir: string, out: string[], seen: Set<string>, depth = 0): void {
+const hasDotDot = (p: string): boolean => p.split(/[\\/]+/).some((seg) => seg === "..")
+
+function withinRoot(canonicalPath: string, canonicalRoot: string): boolean {
+  if (canonicalRoot === "/") return canonicalPath.startsWith("/")
+  return canonicalPath === canonicalRoot || canonicalPath.startsWith(canonicalRoot + "/")
+}
+
+function untrustedError(message: string): PluginError {
+  return new PluginError("PLUGIN_UNTRUSTED", `untrusted plugin path: ${message}`)
+}
+
+/**
+ * Canonicalize `binaryPath` and every trusted root with realpath and require
+ * the binary to stay inside a trusted root. Rejects lexical `..` segments and
+ * symlink escapes. Returns the canonical binary path; reason messages never
+ * include filesystem paths.
+ */
+export function assertTrustedBinary(binaryPath: string, roots: string[]): string {
+  if (typeof binaryPath !== "string" || binaryPath.length === 0) throw untrustedError("empty plugin binary path")
+  if (binaryPath.includes("\0")) throw untrustedError("invalid plugin binary path")
+  if (hasDotDot(binaryPath)) throw untrustedError("path contains '..'")
+  if (!Array.isArray(roots) || roots.length === 0) throw untrustedError("no trusted plugin roots configured")
+  const canonicalRoots: string[] = []
+  for (const root of roots) {
+    if (typeof root !== "string" || root.length === 0 || root.includes("\0") || hasDotDot(root)) continue
+    try {
+      const realRoot = realpathSync(root)
+      if (statSync(realRoot).isDirectory()) canonicalRoots.push(realRoot)
+    } catch { /* nonexistent/inaccessible root cannot trust anything */ }
+  }
+  if (canonicalRoots.length === 0) throw untrustedError("no valid trusted plugin roots")
+  let real: string
+  try { real = realpathSync(binaryPath) } catch { throw untrustedError("plugin binary not found or inaccessible") }
+  if (!canonicalRoots.some((root) => withinRoot(real, root)))
+    throw untrustedError("plugin binary escapes trusted plugin roots")
+  return real
+}
+
+/** Canonicalize configured search/trusted directories, dropping invalid or missing ones. */
+function canonicalRootsOf(dirs: string[]): string[] {
+  const out: string[] = []
+  for (const d of dirs) {
+    if (typeof d !== "string" || !d || hasDotDot(d)) continue
+    try {
+      const real = realpathSync(d)
+      if (statSync(real).isDirectory() && !out.includes(real)) out.push(real)
+    } catch { /* ignore missing default dirs */ }
+  }
+  return out
+}
+
+/**
+ * Recursively find CLAP binaries (files ending in .clap). Every candidate
+ * directory and binary is canonicalized and must stay inside canonicalRoots;
+ * escapes are recorded in `rejected` with a sanitized reason.
+ */
+function findClapFiles(
+  dir: string,
+  roots: string[],
+  out: string[],
+  seen: Set<string>,
+  rejected: { path: string; reason: string }[],
+  depth = 0,
+): void {
   if (depth > 6) return
   let entries: string[]
   try { entries = readdirSync(dir).sort() } catch { return }
   for (const name of entries) {
     const p = join(dir, name)
-    let st
-    try { st = statSync(p) } catch { continue }
-    if (st.isDirectory()) {
-      findClapFiles(p, out, seen, depth + 1)
-    } else if (st.isFile() && name.endsWith(".clap")) {
-      const abs = resolve(p)
-      if (!seen.has(abs)) { seen.add(abs); out.push(abs) }
+    let lst
+    try { lst = lstatSync(p) } catch { continue }
+    if (lst.isSymbolicLink()) {
+      let real: string
+      try { real = realpathSync(p) } catch {
+        if (name.endsWith(".clap")) rejected.push({ path: p, reason: "plugin binary is a broken symlink" })
+        continue
+      }
+      if (!roots.some((root) => withinRoot(real, root))) {
+        if (name.endsWith(".clap")) rejected.push({ path: p, reason: "plugin binary escapes trusted plugin roots" })
+        continue
+      }
+      let st
+      try { st = statSync(real) } catch { continue }
+      if (st.isDirectory()) continue // never follow directory symlinks
+      if (st.isFile() && name.endsWith(".clap") && !seen.has(real)) {
+        seen.add(real)
+        out.push(real)
+      }
+      continue
+    }
+    if (lst.isDirectory()) {
+      let realDir: string
+      try { realDir = realpathSync(p) } catch { continue }
+      if (!roots.some((root) => withinRoot(realDir, root))) continue
+      findClapFiles(realDir, roots, out, seen, rejected, depth + 1)
+    } else if (lst.isFile() && name.endsWith(".clap")) {
+      let canonical: string
+      try {
+        canonical = assertTrustedBinary(p, roots)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        rejected.push({
+          path: p,
+          reason: msg.replace(/^untrusted plugin path:\s*/, ""),
+        })
+        continue
+      }
+      if (!seen.has(canonical)) { seen.add(canonical); out.push(canonical) }
     }
   }
 }
@@ -227,7 +325,9 @@ async function probeClap(
   path: string,
   hostPath: string,
   timeoutMs: number,
+  trustedRoots?: string[],
 ): Promise<{ entries: PluginInventoryEntry[]; blocklist: BlocklistEntry[] }> {
+  if (trustedRoots) assertTrustedBinary(path, trustedRoots)
   const digest = sha256Hex(readFileSync(path))
   const entries: PluginInventoryEntry[] = []
   const blocklist: BlocklistEntry[] = []
@@ -398,15 +498,37 @@ export async function scanPlugins(opts: ScanOptions = {}): Promise<Inventory> {
   const vst3Dirs = opts.vst3Dirs ?? (includeDefaults ? defaultVst3Dirs() : [])
   const lv2Dirs = opts.lv2Dirs ?? (includeDefaults ? defaultLv2Dirs() : [])
 
+  const allowedRoots = opts.trustedRoots !== undefined ? canonicalRootsOf(opts.trustedRoots) : canonicalRootsOf(clapDirs)
   const clapFiles: string[] = []
   const seen = new Set<string>()
-  for (const d of clapDirs) findClapFiles(d, clapFiles, seen)
+  const rejected: { path: string; reason: string }[] = []
+  for (const d of clapDirs) {
+    if (hasDotDot(d)) {
+      rejected.push({ path: resolve(d), reason: "path contains '..'" })
+      continue
+    }
+    let realDir: string
+    try { realDir = realpathSync(d) } catch { continue } // missing default/search dir
+    if (!existsSync(realDir)) continue
+    let isDir = false
+    try { isDir = statSync(realDir).isDirectory() } catch { /* ignore */ }
+    if (!isDir) continue
+    // When explicit trustedRoots are supplied, only search inside them; otherwise
+    // every canonical search directory is itself a trusted root.
+    if (opts.trustedRoots !== undefined && !allowedRoots.some((root) => withinRoot(realDir, root))) {
+      rejected.push({ path: resolve(d), reason: "plugin directory escapes trusted plugin roots" })
+      continue
+    }
+    findClapFiles(realDir, allowedRoots, clapFiles, seen, rejected)
+  }
   clapFiles.sort()
 
   const plugins = new Map<string, PluginInventoryEntry>()
-  const blocklist: BlocklistEntry[] = []
+  const blocklist: BlocklistEntry[] = rejected.map((r) => ({
+    path: r.path, format: "clap" as const, reason: r.reason,
+  }))
   for (const file of clapFiles) {
-    const r = await probeClap(file, hostPath, timeoutMs)
+    const r = await probeClap(file, hostPath, timeoutMs, allowedRoots)
     for (const e of r.entries) plugins.set(e.id, e)
     blocklist.push(...r.blocklist)
   }

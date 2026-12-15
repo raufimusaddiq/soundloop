@@ -3,6 +3,8 @@
 import { createHash } from "node:crypto"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import type { ResolveVerifiedOptions, PluginEntryInput } from "./resolve.ts"
+import { resolveVerified } from "./resolve.ts"
 
 export interface CapturedState {
   hash: string    // sha256 hex of decoded state bytes
@@ -17,8 +19,31 @@ export function stateHash(blobBase64: string): string {
   return createHash("sha256").update(raw).digest("hex")
 }
 
-/** Capture a device's native state and content hash it. */
-export function captureState(device: { saveState(): string }): CapturedState {
+export interface StateVerifyOptions extends ResolveVerifiedOptions {
+  entry?: PluginEntryInput
+}
+
+function verifyDeviceBinary(device: { verifyBinary?(): void }, opts?: StateVerifyOptions): void {
+  if (device.verifyBinary) device.verifyBinary()
+  if (opts?.entry !== undefined) {
+    resolveVerified(opts.entry, {
+      inventory: opts.inventory,
+      pinnedDigest: opts.pinnedDigest,
+      deviceId: opts.deviceId,
+      trustedRoots: opts.trustedRoots,
+    })
+  }
+}
+
+/**
+ * Capture a device's native state and content hash it. Verifies the plugin
+ * binary is unchanged (actual bytes re-hashed) before the native state call.
+ */
+export function captureState(
+  device: { saveState(): string; verifyBinary?(): void },
+  opts?: StateVerifyOptions,
+): CapturedState {
+  verifyDeviceBinary(device, opts)
   const blob = device.saveState()
   // validate base64 round trip deterministically
   const raw = Buffer.from(blob, "base64")
@@ -32,9 +57,11 @@ export function captureState(device: { saveState(): string }): CapturedState {
  * CapturedState, its hash is verified before loading.
  */
 export function restoreState(
-  device: { loadState(state: string): void },
+  device: { loadState(state: string): void; verifyBinary?(): void },
   state: string | CapturedState,
+  opts?: StateVerifyOptions,
 ): void {
+  verifyDeviceBinary(device, opts)
   if (typeof state === "string") {
     device.loadState(state)
     return

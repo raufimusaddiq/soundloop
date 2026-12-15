@@ -4,47 +4,30 @@
 // Device.process stays synchronous so studio/bounce.ts can drive it unchanged.
 import { Worker } from "node:worker_threads"
 import { fileURLToPath } from "node:url"
+import { dirname } from "node:path"
 import type { Device, DeviceContext, DeviceEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
-  createBridge, C_REQ_LEN, C_RESP_LEN, C_STATUS,
-  MAX_BLOCK_FRAMES, REQ_MAX, type Bridge,
-  type PluginExtensions, type PluginInfo, type PluginParamInfo, type PluginPortInfo, type PluginPorts,
+  createBridge, C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
+  DEFAULT_STARTUP_TIMEOUT_MS,
+  MAX_BLOCK_FRAMES, REQ_MAX, PluginError,
+  type Bridge, type PluginErrorCode, type PluginExtensions, type PluginInfo, type PluginParamInfo,
+  type PluginPortInfo, type PluginPorts,
 } from "./protocol.ts"
 import { defaultHostPath } from "./build.ts"
+import { assertTrustedBinary, type Inventory } from "./scan.ts"
+import { resolveVerified } from "./resolve.ts"
 
-export type PluginErrorCode =
-  | "PLUGIN_CRASHED"
-  | "PLUGIN_TIMEOUT"
-  | "UNSUPPORTED"
-  | "NOT_FOUND"
-  | "BAD_REQUEST"
-  | "LOAD_FAILED"
-  | "STATE_FAILED"
-  | "NOT_LOADED"
-  | "NOT_ACTIVE"
-  | "ACTIVATE_FAILED"
-  | "PROCESS_FAILED"
-  | (string & {})
-
-export class PluginError extends Error {
-  code: PluginErrorCode
-  device?: string
-  plugin?: string
-  constructor(code: PluginErrorCode, message: string, info: { device?: string; plugin?: string } = {}) {
-    super(message)
-    this.name = "PluginError"
-    this.code = code
-    this.device = info.device
-    this.plugin = info.plugin
-  }
-}
+export { PluginError }
+export type { PluginErrorCode }
 
 export interface PluginWorkerOptions {
   hostPath?: string
   deviceId?: string
   pluginId?: string
   timeoutMs?: number
+  startupTimeoutMs?: number
+  trustedRoots?: string[]
 }
 
 export interface PluginOpenResult {
@@ -68,6 +51,8 @@ export class PluginWorker {
   readonly deviceId: string
   readonly pluginId: string
   readonly timeoutMs: number
+  readonly startupTimeoutMs: number
+  private readonly trustedRoots?: string[]
   private worker: Worker
   private closed = false
   private info: PluginOpenResult | null = null
@@ -77,10 +62,15 @@ export class PluginWorker {
     this.deviceId = opts.deviceId ?? ""
     this.pluginId = opts.pluginId ?? ""
     this.timeoutMs = opts.timeoutMs ?? 2000
+    this.startupTimeoutMs = opts.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+    this.trustedRoots = opts.trustedRoots
     this.bridge = createBridge()
     const hostPath = opts.hostPath ?? defaultHostPath()
     this.worker = new Worker(WORKER_FILE, {
-      workerData: { sab: this.bridge.sab, hostPath, timeoutMs: this.timeoutMs },
+      workerData: {
+        sab: this.bridge.sab, hostPath, timeoutMs: this.timeoutMs,
+        startupTimeoutMs: this.startupTimeoutMs, trustedRoots: opts.trustedRoots,
+      },
     })
     try { this.worker.unref() } catch { /* older Bun */ }
     this.worker.on("error", (e) => {
@@ -95,13 +85,32 @@ export class PluginWorker {
     throw new PluginError(code, message, { device: this.deviceId, plugin: this.pluginId })
   }
 
+  private childPid(): number { return Atomics.load(this.bridge.ctrl, C_CHILD_PID) | 0 }
+
+  private childEvidence(): { alive: boolean; text: string; pid: number } {
+    const pid = this.childPid()
+    if (pid <= 0) return { alive: false, text: "child not running (pid=none)", pid }
+    let alive = false
+    try { process.kill(pid, 0); alive = true } catch { alive = false }
+    return { alive, text: alive ? `child still alive (pid ${pid})` : `child not running (pid ${pid})`, pid }
+  }
+
+  private killChildPid(): void {
+    const pid = this.childPid()
+    if (pid <= 0) return
+    try { process.kill(pid, "SIGKILL") } catch { /* already gone */ }
+  }
+
   private call<T = Record<string, unknown>>(
     op: string,
     fields: Record<string, unknown> = {},
     audio?: { left: Float32Array; right: Float32Array; frames: number },
     timeoutOverrideMs?: number,
   ): T {
-    if (this.closed) this.fail("PLUGIN_CRASHED", "plugin device disposed")
+    if (this.closed) {
+      const status = Atomics.load(this.bridge.ctrl, C_STATUS)
+      this.fail("PLUGIN_CRASHED", `plugin device disposed (phase=disposed; ${this.childEvidence().text}; bridge status=${status}; elapsedMs=0)`)
+    }
     const { ctrl, bridge } = { ctrl: this.bridge.ctrl, bridge: this.bridge }
     const reqText = JSON.stringify({ ...fields, op })
     const bytes = encoder.encode(reqText)
@@ -112,29 +121,63 @@ export class PluginWorker {
       if (audio.left.length < audio.frames || audio.right.length < audio.frames) this.fail("BAD_REQUEST", "audio buffer too small")
       soundCopyInto(bridge, audio.left, audio.right, audio.frames)
     }
+    const timeout = timeoutOverrideMs ?? this.timeoutMs
+    const sentAt = Date.now()
+    Atomics.store(ctrl, C_SENT_AT, sentAt | 0)
     Atomics.store(ctrl, C_STATUS, 1)
     Atomics.notify(ctrl, C_STATUS, 1)
-    const timeout = timeoutOverrideMs ?? this.timeoutMs
-    const wait = Atomics.wait(ctrl, C_STATUS, 1, timeout + 2000)
-    if (wait === "timed-out") {
+    // Deadline is measured from request send; worker applies the same origin.
+    const deadline = sentAt + timeout + 2000
+    // Re-check the status word after every wake: spurious wakes must not be
+    // mistaken for a response.
+    const timeoutFail = (): never => {
+      const elapsedMs = Date.now() - sentAt
       const observed = Atomics.load(ctrl, C_STATUS)
       const respLen = Atomics.load(ctrl, C_RESP_LEN)
+      const workerPhase = Atomics.load(this.bridge.ctrl, C_PHASE)
+      const nowLo = Date.now() >>> 0
+      const phaseDeltas = [3, 4, 5, 6].map((n) => {
+        const at = Atomics.load(this.bridge.ctrl, C_PHASE_AT_BASE + n) >>> 0
+        return at === 0 ? `${n}:never` : `${n}:${((nowLo - at) >>> 0)}msAgo`
+      }).join(",")
+      const ev = this.childEvidence()
       this.closed = true
+      this.killChildPid()
       try { void this.worker.terminate() } catch { /* ignore */ }
-      const diag = `bridge status=${observed} respLen=${respLen} reqLen=${bytes.length}${this.workerFailure ? `, ${this.workerFailure}` : ""}`
+      const killed = ev.alive ? ", killed" : ""
+      const diag = `phase=request-wait; workerPhase=${workerPhase}; phases=${phaseDeltas}; ${ev.text}${killed}; bridge status=${observed}; respLen=${respLen}; reqLen=${bytes.length}; elapsedMs=${elapsedMs}; waitMs=${elapsedMs}${this.workerFailure ? `; ${this.workerFailure}` : ""}`
       this.fail("PLUGIN_TIMEOUT", `plugin worker did not answer within ${timeout}ms (${diag})`)
     }
+    for (;;) {
+      const observed = Atomics.load(ctrl, C_STATUS)
+      if (observed !== 1) break
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) timeoutFail()
+      const wait = Atomics.wait(ctrl, C_STATUS, 1, remaining)
+      if (wait === "timed-out" && Atomics.load(ctrl, C_STATUS) === 1) timeoutFail()
+    }
+    const elapsedMs = Date.now() - sentAt
     const status = Atomics.load(ctrl, C_STATUS)
     const respLen = Atomics.load(ctrl, C_RESP_LEN)
+    const bridgeEvidence = () => {
+      const ev = this.childEvidence()
+      return `${ev.text}${this.workerFailure ? `; ${this.workerFailure}` : ""}`
+    }
     if (status !== 2 && status !== 3) {
       Atomics.store(ctrl, C_STATUS, 0)
       Atomics.notify(ctrl, C_STATUS, 1)
-      this.fail("PLUGIN_CRASHED", `invalid bridge status ${status} (respLen=${respLen}${this.workerFailure ? `, ${this.workerFailure}` : ""})`)
+      const ev = bridgeEvidence()
+      const exited = !this.childEvidence().alive || /exit|error/.test(this.workerFailure)
+      const code = exited ? "PLUGIN_CRASHED" : "PLUGIN_PROTOCOL_ERROR"
+      this.fail(code, `invalid bridge status ${status} (phase=response-wait; ${ev}; respLen=${respLen}; elapsedMs=${elapsedMs})`)
     }
     if (respLen < 0 || respLen > bridge.resp.length) {
       Atomics.store(ctrl, C_STATUS, 0)
       Atomics.notify(ctrl, C_STATUS, 1)
-      this.fail("PLUGIN_CRASHED", `invalid response length ${respLen} (bridge status=${status}${this.workerFailure ? `, ${this.workerFailure}` : ""})`)
+      const ev = bridgeEvidence()
+      const exited = !this.childEvidence().alive || /exit|error/.test(this.workerFailure)
+      this.fail(exited ? "PLUGIN_CRASHED" : "PLUGIN_PROTOCOL_ERROR",
+        `invalid response length ${respLen} (phase=response-read; ${ev}; bridge status=${status}; elapsedMs=${elapsedMs})`)
     }
     const text = decoder.decode(bridge.resp.subarray(0, respLen))
     Atomics.store(ctrl, C_STATUS, 0)
@@ -143,14 +186,19 @@ export class PluginWorker {
     try {
       parsed = JSON.parse(text) as Record<string, unknown>
     } catch {
-      this.fail("PLUGIN_CRASHED", `invalid JSON from plugin worker (bridge status=${status}, respLen=${respLen}${this.workerFailure ? `, ${this.workerFailure}` : ""})`)
+      const ev = bridgeEvidence()
+      const exited = !this.childEvidence().alive || /exit|error/.test(this.workerFailure)
+      this.fail(exited ? "PLUGIN_CRASHED" : "PLUGIN_PROTOCOL_ERROR",
+        `invalid JSON from plugin worker (phase=response-parse; ${ev}; bridge status=${status}; respLen=${respLen}; elapsedMs=${elapsedMs})`)
     }
     if (status !== 2 || parsed.ok !== true) {
       let code = typeof parsed.code === "string" ? parsed.code : "PLUGIN_CRASHED"
-      const detail = typeof parsed.error === "string" && parsed.error.trim().length > 0
+      const rawDetail = typeof parsed.error === "string" && parsed.error.trim().length > 0
         ? parsed.error
-        : `plugin error (bridge status=${status}, respLen=${respLen}, code=${code}${this.workerFailure ? `, ${this.workerFailure}` : ""})`
+        : `plugin error (respLen=${respLen}, code=${code})`
       if (code === "UNKNOWN_OP") code = "BAD_REQUEST"
+      const needsEvidence = !/bridge status=/.test(rawDetail)
+      const detail = `${rawDetail}${needsEvidence ? ` (phase=worker-response; ${bridgeEvidence()}; bridge status=${status}; elapsedMs=${elapsedMs})` : ` [client bridge status=${status}; elapsedMs=${elapsedMs}${this.workerFailure ? `; ${this.workerFailure}` : ""}]`}`
       if (this.deviceId || this.pluginId) {
         const tag = [this.deviceId ? `device ${this.deviceId}` : "", this.pluginId ? `plugin ${this.pluginId}` : ""]
           .filter(Boolean).join(", ")
@@ -165,7 +213,20 @@ export class PluginWorker {
   }
 
   open(path: string, plugin: string): PluginOpenResult {
-    const res = this.call<PluginOpenResult>("init", { path, plugin })
+    // Same containment policy as scan/resolve, applied immediately before load.
+    let canonical: string
+    try {
+      const roots = this.trustedRoots !== undefined ? this.trustedRoots : [dirname(path)]
+      canonical = assertTrustedBinary(path, roots)
+    } catch (e) {
+      if (e instanceof PluginError) {
+        const tag = [this.deviceId ? `device ${this.deviceId}` : "", this.pluginId ? `plugin ${this.pluginId}` : ""]
+          .filter(Boolean).join(", ")
+        this.fail(e.code, tag ? `[${tag}] ${e.message}` : e.message)
+      }
+      throw e
+    }
+    const res = this.call<PluginOpenResult>("init", { path: canonical, plugin }, undefined, this.startupTimeoutMs)
     this.info = res
     return res
   }
@@ -178,7 +239,7 @@ export class PluginWorker {
     if (!Number.isFinite(sampleRate) || sampleRate <= 0) this.fail("BAD_REQUEST", `invalid sample rate ${sampleRate}`)
     if (!Number.isInteger(maxFrames) || maxFrames < 1 || maxFrames > MAX_BLOCK_FRAMES)
       this.fail("BAD_REQUEST", `maxFrames must be 1..${MAX_BLOCK_FRAMES}`)
-    return this.call("activate", { sampleRate, maxFrames })
+    return this.call("activate", { sampleRate, maxFrames }, undefined, this.startupTimeoutMs)
   }
 
   deactivate(): void { this.call("deactivate", {}) }
@@ -233,6 +294,9 @@ export class PluginWorker {
         Atomics.store(this.bridge.ctrl, C_STATUS, 0)
       } catch { /* ignore */ }
     }
+    // If the worker did not gracefully shut the child down, kill it from here
+    // so worker termination can never leave an orphan clap-host behind.
+    if (Atomics.load(this.bridge.ctrl, C_CHILD_PID) !== 0) this.killChildPid()
     try { void this.worker.terminate() } catch { /* ignore */ }
   }
 }
@@ -272,8 +336,12 @@ export interface PluginDeviceOptions {
   id?: string
   hostPath?: string
   timeoutMs?: number
+  startupTimeoutMs?: number
   maxBlockFrames?: number
   state?: string
+  inventory?: Inventory
+  pinnedDigest?: string
+  trustedRoots?: string[]
 }
 
 export interface PluginDevice extends Device {
@@ -282,6 +350,8 @@ export interface PluginDevice extends Device {
   readonly kind: "instrument" | "effect"
   readonly info: PluginInfo
   readonly latency: number
+  readonly binaryPath?: string
+  readonly binaryDigest?: string
   readonly extensions: PluginExtensions
   setParam(name: string, value: number): void
   process(left: Float32Array, right: Float32Array, context?: DeviceContext): void
@@ -289,6 +359,7 @@ export interface PluginDevice extends Device {
   describeParams(): PluginParamInfo[]
   saveState(): string
   loadState(state: string): void
+  verifyBinary(): void
   dispose(): void
   readonly disposed: boolean
 }
@@ -311,27 +382,28 @@ export function createPluginDevice(
 ): PluginDevice {
   const pluginId = pluginIdOf(entry)
   const deviceId = opts.deviceId ?? opts.id ?? entry.id ?? pluginId
-  const errInfo = { device: deviceId, plugin: pluginId }
-  if (entry.status === "unsupported" || (entry.format !== undefined && entry.format !== "clap")) {
-    throw new PluginError(
-      "UNSUPPORTED",
-      `[device ${deviceId}, plugin ${pluginId}] ${entry.reason ?? `unsupported format ${entry.format ?? "unknown"}`}`,
-      errInfo,
-    )
-  }
-  if (!entry.path) throw new PluginError("NOT_FOUND", `[device ${deviceId}, plugin ${pluginId}] plugin path missing`, errInfo)
+  const errInfo = { device: deviceId, plugin: entry.id ?? pluginId }
   if (!(sampleRate > 0) || !Number.isFinite(sampleRate))
     throw new PluginError("BAD_REQUEST", `[device ${deviceId}, plugin ${pluginId}] invalid sample rate ${sampleRate}`, errInfo)
 
+  // Verify trusted containment + actual binary digest before any native open.
+  const verified = resolveVerified(entry, {
+    inventory: opts.inventory,
+    pinnedDigest: opts.pinnedDigest,
+    deviceId,
+    trustedRoots: opts.trustedRoots,
+  })
   const worker = new PluginWorker({
     hostPath: opts.hostPath ?? defaultHostPath(),
     deviceId,
     pluginId: entry.id ?? pluginId,
     timeoutMs: opts.timeoutMs ?? 2000,
+    startupTimeoutMs: opts.startupTimeoutMs,
+    trustedRoots: opts.trustedRoots ?? [dirname(verified.path)],
   })
   let disposed = false
   try {
-    const opened = worker.open(entry.path, pluginId)
+    const opened = worker.open(verified.path, pluginId)
     const maxFrames = opts.maxBlockFrames ?? MAX_BLOCK_FRAMES
     const act = worker.activate(sampleRate, maxFrames)
     const latency = act.latency
@@ -367,6 +439,8 @@ export function createPluginDevice(
       type: "plugin",
       params: p,
       latency,
+      binaryPath: verified.path,
+      binaryDigest: verified.binaryDigest,
       pluginId,
       deviceId,
       kind: opened.kind,
@@ -374,7 +448,7 @@ export function createPluginDevice(
       extensions: opened.extensions,
       get disposed(): boolean { return disposed },
       setParam(name: string, value: number): void {
-        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed`, errInfo)
+        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed (phase=disposed; child not running (pid=none); bridge status=${Atomics.load(worker.bridge.ctrl, C_STATUS)}; elapsedMs=0)`, errInfo)
         const spec = byId.get(name)
         if (!spec) throw new PluginError("NOT_FOUND", `[device ${deviceId}] unknown param ${name}`, errInfo)
         if (typeof value !== "number" || !Number.isFinite(value))
@@ -385,7 +459,7 @@ export function createPluginDevice(
         pending.set(Number(name), v)
       },
       process(left: Float32Array, right: Float32Array, context?: DeviceContext): void {
-        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed`, errInfo)
+        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed (phase=disposed; child not running (pid=none); bridge status=${Atomics.load(worker.bridge.ctrl, C_STATUS)}; elapsedMs=0)`, errInfo)
         const frames = left.length
         if (right.length !== frames)
           throw new PluginError("BAD_REQUEST", `[device ${deviceId}] stereo buffer length mismatch`, errInfo)
@@ -422,14 +496,24 @@ export function createPluginDevice(
       describeParams(): PluginParamInfo[] {
         return paramList.map((spec) => ({ ...spec, current: spec.current }))
       },
+      verifyBinary(): void {
+        // Re-hash actual binary bytes (cache invalidated on path/size/mtime/inode change)
+        // and compare against the digest verified at creation + inventory/pin.
+        resolveVerified(entry, {
+          inventory: opts.inventory,
+          pinnedDigest: opts.pinnedDigest ?? verified.binaryDigest,
+          deviceId,
+          trustedRoots: opts.trustedRoots,
+        })
+      },
       saveState(): string {
-        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed`, errInfo)
+        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed (phase=disposed; child not running (pid=none); bridge status=${Atomics.load(worker.bridge.ctrl, C_STATUS)}; elapsedMs=0)`, errInfo)
         for (const [id, value] of pending) worker.setParam(id, value)
         pending.clear()
         return worker.saveState()
       },
       loadState(state: string): void {
-        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed`, errInfo)
+        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed (phase=disposed; child not running (pid=none); bridge status=${Atomics.load(worker.bridge.ctrl, C_STATUS)}; elapsedMs=0)`, errInfo)
         worker.loadState(state)
         pending.clear()
         const refreshed = worker.params()
