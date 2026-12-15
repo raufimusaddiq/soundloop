@@ -3,10 +3,26 @@
 // with device state kept across blocks. The render always starts at frame 0 so
 // taps and sub-range outputs carry history; the output window is
 // [fromFrame, untilFrame). No files, no playback: returns a planar Float32 pair.
+//
+// HOST INTEGRATION (G5 render memory):
+// - `mix`: call `analyzeTapMetrics(score, options, ids)` → `{ taps, telemetry, plan }`.
+//   It streams every tap blockwise into per-tap metric accumulators in ONE graph
+//   pass and retains no per-tap output arrays (mix only needs metrics/telemetry).
+// - `timbre`: call `analyzeEachTap(score, options, ids, async (id, channels, plan) => ...)`
+//   to render one tap at a time and drop its channels after the callback (suits
+//   whole-signal `timbreFingerprint`; requires deterministic live plugins).
+//   If/when timbre gets a streaming accumulator, use `analyzeTaps(score, options,
+//   ids, consumer)` directly: blocks are views valid only during the callback,
+//   single graph pass covers all taps.
+// - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
+//   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
 import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent } from "./devices.ts"
-import { compileGraph, describe, deviceDescriptor, deviceKind, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
+import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
+import { compileDsl } from "./dsp/compiler.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
+import { SAB_BYTES } from "./plugins/protocol.ts"
+import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type Measure, type TapMetrics } from "./perception.ts"
 import { expandScore, tickToFrame, type ExpandedNote } from "./score.ts"
 import type { Score, Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
@@ -181,7 +197,7 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
     throw new RangeError(`untilFrame ${untilFrame} exceeds the ${MAX_SECONDS}s bound`)
   const frames = untilFrame - fromFrame
   if (frames * 8 > MAX_OUTPUT_BYTES)
-    throw new RangeError(`output ${frames} frames exceeds the ${MAX_OUTPUT_BYTES / 1024 / 1024} MB stereo budget`)
+    throw renderMemoryError(`output ${frames} frames exceeds the ${MAX_OUTPUT_BYTES / 1024 / 1024} MB stereo budget`)
 
   return {
     sampleRate,
@@ -596,14 +612,24 @@ export interface RenderMemoryPlan {
   tapIds: string[]
   perTapBytes: number
   tapBytes: number
+  cacheResidentBytes: number
   cachePendingBytes: number
   delayBytes: number
   stateBytes: number
+  dslBytes: number
+  pluginBytes: number
+  effectBytes: number
+  deviceBytes: number
   fixedBytes: number
   totalBytes: number
   peakBytes: number
   batches: string[][]
   batchBytes: number[]
+}
+
+export type RenderMemoryError = RangeError & { code: "RENDER_MEMORY" }
+function renderMemoryError(message: string): RenderMemoryError {
+  return Object.assign(new RangeError(message), { code: "RENDER_MEMORY" as const })
 }
 
 function estimateDelayBytes(graph: CompiledGraph, sr: number): number {
@@ -638,7 +664,7 @@ function estimateCachePendingBytes(
   end: number,
 ): number {
   if (!cache) return 0
-  let budget = cache.budget
+  let budget = Math.max(0, cache.budget - cache.residentBytes)
   let bytes = 0
   for (const key of keys.values()) {
     if (cache.peek(key)) continue
@@ -650,6 +676,74 @@ function estimateCachePendingBytes(
   return bytes
 }
 
+function stockEffectBytes(type: string, params: Record<string, unknown>, sr: number, bpm: number): number {
+  const num = (k: string, d: number): number =>
+    typeof params[k] === "number" && Number.isFinite(params[k]) ? params[k] as number : d
+  const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
+  switch (type) {
+    case "stock.delay": {
+      const p = resolveParams(type, params as never)
+      const t = p.time
+      const ms = typeof t === "string" ? divisionMs(t, bpm) : typeof t === "number" ? t : 250
+      const frames = clamp(Math.round((ms * sr) / 1000), 1, 10 * sr)
+      return 2 * (frames + 1) * 4
+    }
+    case "stock.reverb": {
+      const scaleMax = (sr / 44100) * 1.05
+      const maxComb = Math.ceil((1617 + 23) * scaleMax) + 4
+      const maxAp = Math.ceil(556 * scaleMax) + 4
+      const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
+      return (16 * maxComb + 8 * maxAp + 2 * maxPre) * 4
+    }
+    case "stock.chorus":
+      return 2 * (Math.ceil((42 * sr) / 1000) + 8) * 4
+    case "stock.tape":
+      return 2 * (Math.ceil((32 * sr) / 1000) + 8) * 4
+    case "stock.limiter": {
+      const size = Math.round((10 * sr) / 1000) + 2 * TRUE_PEAK_TAPS + 16
+      return 3 * size * 4
+    }
+    default:
+      void num
+      return 0
+  }
+}
+
+function estimateDeviceMemory(
+  graph: CompiledGraph,
+  sr: number,
+  bpm: number,
+  plugins: PluginRuntimeOptions | undefined,
+): { dslBytes: number; pluginBytes: number; effectBytes: number; deviceBytes: number } {
+  let dslBytes = 0
+  let pluginBytes = 0
+  let effectBytes = 0
+  const add = (gd: { type: string; params: Record<string, unknown>; source?: string }, factor: number): void => {
+    if (gd.type === "dsl") {
+      try {
+        const r = compileDsl(gd.source ?? "")
+        if (r.ok) dslBytes += r.compiled.layout.memoryBytes * factor
+      } catch { /* validated elsewhere */ }
+      return
+    }
+    if (gd.type === "plugin") {
+      pluginBytes += SAB_BYTES * factor
+      return
+    }
+    effectBytes += stockEffectBytes(gd.type, gd.params, sr, bpm) * factor
+  }
+  for (const node of graph.nodes) {
+    const feedsKey = node.silent && graph.edges.some((e) => e.via === "sidechain" && e.from === node.id && e.active)
+    for (const gd of node.inserts) {
+      const kind = deviceKind({ ...gd }, plugins)
+      add(gd, 1)
+      // Silent key sources build a second detector-only effect instance.
+      if (feedsKey && kind === "effect") add(gd, 1)
+    }
+  }
+  return { dslBytes, pluginBytes, effectBytes, deviceBytes: dslBytes + pluginBytes + effectBytes }
+}
+
 function planMemory(
   graph: CompiledGraph,
   plan: BouncePlan,
@@ -657,24 +751,36 @@ function planMemory(
   end: number,
   keys: Map<string, string>,
   cache: StemCache | undefined,
+  plugins: PluginRuntimeOptions | undefined,
+  retainTaps = true,
 ): RenderMemoryPlan {
   const perTapBytes = plan.frames * 8
+  const cacheResidentBytes = cache?.residentBytes ?? 0
   const cachePendingBytes = estimateCachePendingBytes(cache, keys, end)
   const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
-  const fixedBytes = cachePendingBytes + delayBytes + stateBytes
+  const devices = estimateDeviceMemory(graph, plan.sampleRate, plan.bpm, plugins)
+  const fixedBytes = cacheResidentBytes + cachePendingBytes + delayBytes + stateBytes + devices.deviceBytes
   const tapBytes = tapIds.length * perTapBytes
   const totalBytes = fixedBytes + tapBytes
-  if (tapIds.length > 0 && fixedBytes + perTapBytes > MAX_OUTPUT_BYTES) {
-    throw new RangeError(
+  const breakdown =
+    `output ${perTapBytes}, cache resident ${cacheResidentBytes} + pending ${cachePendingBytes}, ` +
+    `delay lines ${delayBytes}, state ${stateBytes}, dsl ${devices.dslBytes}, ` +
+    `plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}`
+  if (tapIds.length > 0 && fixedBytes > MAX_OUTPUT_BYTES) {
+    throw renderMemoryError(
+      `render memory budget exceeded: fixed render memory ${fixedBytes} bytes (${breakdown}) > ${MAX_OUTPUT_BYTES} bytes`,
+    )
+  }
+  if (retainTaps && tapIds.length > 0 && fixedBytes + perTapBytes > MAX_OUTPUT_BYTES) {
+    throw renderMemoryError(
       `render memory budget exceeded: even one tap (${tapIds[0]}) needs ${fixedBytes + perTapBytes} bytes ` +
-      `(output ${perTapBytes}, cache pending ${cachePendingBytes}, delay lines ${delayBytes}, state ${stateBytes}) ` +
-      `> ${MAX_OUTPUT_BYTES} bytes`,
+      `(${breakdown}) > ${MAX_OUTPUT_BYTES} bytes`,
     )
   }
   const batches: string[][] = []
   const batchBytes: number[] = []
-  if (tapIds.length > 0) {
+  if (tapIds.length > 0 && fixedBytes <= MAX_OUTPUT_BYTES) {
     const perBatch = perTapBytes > 0
       ? Math.max(1, Math.floor((MAX_OUTPUT_BYTES - fixedBytes) / perTapBytes))
       : tapIds.length
@@ -691,9 +797,14 @@ function planMemory(
     tapIds,
     perTapBytes,
     tapBytes,
+    cacheResidentBytes,
     cachePendingBytes,
     delayBytes,
     stateBytes,
+    dslBytes: devices.dslBytes,
+    pluginBytes: devices.pluginBytes,
+    effectBytes: devices.effectBytes,
+    deviceBytes: devices.deviceBytes,
     fixedBytes,
     totalBytes,
     peakBytes: batchBytes.length ? Math.max(...batchBytes) : fixedBytes,
@@ -719,7 +830,7 @@ interface RenderPrep {
   memory: RenderMemoryPlan
 }
 
-function prepareRender(score: Score, options: BounceOptions, extraTaps: string[]): RenderPrep {
+function prepareRender(score: Score, options: BounceOptions, extraTaps: string[], retainTaps = true): RenderPrep {
   const basePlan = bouncePlan(score, options)
   const sr = basePlan.sampleRate
   const pluginOpts = options.plugins ? { ...options.plugins, sampleRate: sr } : undefined
@@ -735,7 +846,7 @@ function prepareRender(score: Score, options: BounceOptions, extraTaps: string[]
   const firstByTap = new Map(tapIds.map((id): [string, number] => [id, plan.fromFrame + tapLatency.get(id)!]))
   const end = plan.untilFrame + maxLatency
   const keys = options.cache ? stemKeys(score, graph, sr, end, pluginOpts) : new Map<string, string>()
-  const memory = planMemory(graph, plan, tapIds, end, keys, options.cache)
+  const memory = planMemory(graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps)
   return {
     score, options, basePlan, graph, nodeById, pluginOpts, tapIds, tapLatency,
     maxLatency, plan, firstByTap, end, keys, memory,
@@ -751,11 +862,17 @@ export function planRenderMemory(
   return prepareRender(score, options, extraTaps).memory
 }
 
-async function renderBatch(
+export type TapBlockConsumer = (
+  tap: string,
+  channels: [Float32Array, Float32Array],
+  offset: number,
+) => void
+
+async function runRender(
   prep: RenderPrep,
-  batchTapIds: string[],
-): Promise<{ taps: Map<string, [Float32Array, Float32Array]>; telemetry: Record<string, DeviceTelemetry> }> {
-  const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap } = prep
+  consumer?: TapBlockConsumer,
+): Promise<Record<string, DeviceTelemetry>> {
+  const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds } = prep
   const sr = basePlan.sampleRate
   const bpm = score.bpm
   const disposables: Device[] = []
@@ -763,17 +880,11 @@ async function renderBatch(
   try {
     options.signal?.throwIfAborted()
     const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register)
-    const outL = new Map<string, Float32Array>()
-    const outR = new Map<string, Float32Array>()
-    for (const id of batchTapIds) {
-      outL.set(id, new Float32Array(plan.frames))
-      outR.set(id, new Float32Array(plan.frames))
-    }
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
     const hits = new Map<string, [Float32Array, Float32Array]>()
     const pending = new Map<string, [Float32Array, Float32Array]>()
-    let budget = cache?.budget ?? 0
+    let budget = cache ? Math.max(0, cache.budget - cache.residentBytes) : 0
     for (const [id, key] of keys) {
       const hit = cache!.get(key)
       if (hit) hits.set(id, hit)
@@ -782,6 +893,7 @@ async function renderBatch(
         budget -= end * 8
       }
     }
+    const tapSet = new Set(tapIds)
     const telemetryAcc = new Map<string, TelemetryAcc>()
     const nodeTelemetryAcc = new Map<string, Map<string, TelemetryAcc>>()
     const sampleTelemetry = (nodeId: string, id: string, dev: Device): void => {
@@ -972,18 +1084,15 @@ async function renderBatch(
             target[1].set(R, blockStart)
           }
         }
-        for (const tap of batchTapIds) {
-          if (tap !== id) continue
-          const first = firstByTap.get(tap)!
+        if (consumer && tapSet.has(id)) {
+          const first = firstByTap.get(id)!
           const lo = Math.max(blockStart, first)
-          const hi = Math.min(blockStart + n, end)
-          const oL = outL.get(tap)!
-          const oR = outR.get(tap)!
-          for (let i = lo; i < hi; i++) {
-            const o = i - first
-            if (o < 0 || o >= plan.frames) continue
-            oL[o] = st.postL[i - blockStart]
-            oR[o] = st.postR[i - blockStart]
+          const hi = Math.min(blockStart + n, first + plan.frames)
+          if (lo < hi) {
+            const a = lo - blockStart
+            const b = hi - blockStart
+            // Views into the node's block buffer; valid only during this call.
+            consumer(id, [st.postL.subarray(a, b), st.postR.subarray(a, b)], lo - first)
           }
         }
       }
@@ -997,43 +1106,339 @@ async function renderBatch(
         cache.put(key, pair, local)
       } else cache?.put(key, pair)
     }
-    const taps = new Map<string, [Float32Array, Float32Array]>()
-    for (const id of batchTapIds) taps.set(id, [outL.get(id)!, outR.get(id)!])
     const telemetry: Record<string, DeviceTelemetry> = {}
     for (const [id, acc] of telemetryAcc) telemetry[id] = finishTelemetry(acc)
-    return { taps, telemetry }
+    return telemetry
   } finally {
     for (const dev of disposables) disposeDevice(dev)
   }
 }
 
-async function renderTaps(
+export interface TapAnalysis {
+  telemetry: Record<string, DeviceTelemetry>
+  plan: BouncePlan
+  memory: RenderMemoryPlan
+}
+
+/** Single-pass streaming render: all requested taps are delivered blockwise to
+ *  `consumer`; views are released after the callback returns and no per-tap
+ *  output arrays are retained. Telemetry covers the one full graph pass. */
+export async function analyzeTaps(
   score: Score,
-  options: BounceOptions,
-  extraTaps: string[] = [],
-): Promise<BounceDetailed> {
+  options: BounceOptions = {},
+  taps: string[] = [],
+  consumer: TapBlockConsumer = () => {},
+): Promise<TapAnalysis> {
   options.signal?.throwIfAborted()
-  const prep = prepareRender(score, options, extraTaps)
-  const taps = new Map<string, [Float32Array, Float32Array]>()
-  let telemetry: Record<string, DeviceTelemetry> | undefined
-  for (const batch of prep.memory.batches) {
-    options.signal?.throwIfAborted()
-    const res = await renderBatch(prep, batch)
-    for (const [id, pair] of res.taps) taps.set(id, pair)
-    if (telemetry === undefined) telemetry = res.telemetry
-  }
-  return { channels: taps.get(prep.basePlan.tap)!, taps, telemetry: telemetry ?? {}, plan: prep.plan }
+  const prep = prepareRender(score, options, taps, false)
+  const telemetry = await runRender(prep, consumer)
+  return { telemetry, plan: prep.plan, memory: prep.memory }
 }
 
 export async function bounce(score: Score, options: BounceOptions = {}): Promise<[Float32Array, Float32Array]> {
-  return (await renderTaps(score, options)).channels
+  return (await bounceDetailed(score, options)).channels
 }
 
-/** Render once, capturing several node taps plus per-device telemetry. */
+/** Render once, retaining every requested tap plus per-device telemetry.
+ *  Rejects with code RENDER_MEMORY if aggregate retained output exceeds budget. */
 export async function bounceDetailed(
   score: Score,
   options: BounceOptions = {},
   taps: string[] = [],
 ): Promise<BounceDetailed> {
-  return renderTaps(score, options, taps)
+  options.signal?.throwIfAborted()
+  const prep = prepareRender(score, options, taps, true)
+  if (prep.memory.totalBytes > prep.memory.budgetBytes) {
+    throw renderMemoryError(
+      `render memory budget exceeded: retained outputs for ${prep.tapIds.length} taps need ` +
+      `${prep.memory.totalBytes} bytes (taps ${prep.memory.tapBytes}, fixed ${prep.memory.fixedBytes}) ` +
+      `> ${prep.memory.budgetBytes} bytes; use analyzeTapMetrics/analyzeTaps for streaming metrics`,
+    )
+  }
+  const outL = new Map<string, Float32Array>()
+  const outR = new Map<string, Float32Array>()
+  for (const id of prep.tapIds) {
+    outL.set(id, new Float32Array(prep.plan.frames))
+    outR.set(id, new Float32Array(prep.plan.frames))
+  }
+  const consumer: TapBlockConsumer = (id, [l, r], offset) => {
+    outL.get(id)!.set(l, offset)
+    outR.get(id)!.set(r, offset)
+  }
+  const telemetry = await runRender(prep, consumer)
+  const retained = new Map<string, [Float32Array, Float32Array]>()
+  for (const id of prep.tapIds) retained.set(id, [outL.get(id)!, outR.get(id)!])
+  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan }
+}
+
+// ---- streaming per-tap metrics (mix) --------------------------------------
+
+const r3 = (x: number): number => +x.toFixed(3)
+const kUnknown = <T,>(reason: string): Measure<T> => ({ kind: "unknown", reason })
+
+class BiquadStream {
+  private x1 = 0
+  private x2 = 0
+  private y1 = 0
+  private y2 = 0
+  constructor(
+    private readonly b0: number, private readonly b1: number, private readonly b2: number,
+    private readonly a1: number, private readonly a2: number,
+  ) {}
+  run(x: number): number {
+    const y = this.b0 * x + this.b1 * this.x1 + this.b2 * this.x2 - this.a1 * this.y1 - this.a2 * this.y2
+    this.x2 = this.x1; this.x1 = x; this.y2 = this.y1; this.y1 = y
+    return y
+  }
+}
+
+interface ChannelMetricsState {
+  readonly samples: Float32Array // last 12 input samples for true-peak FIR
+  count: number
+  first: number
+  last: number
+  readonly shelf: BiquadStream
+  readonly hp: BiquadStream
+  readonly ring: Float64Array
+  windowSum: number
+}
+
+/** Blockwise equivalent of perception.tapMetrics. */
+export class TapMetricsAccumulator {
+  readonly sampleRate: number
+  private readonly channels: ChannelMetricsState[] = []
+  private readonly powers: number[] = []
+  private sumSquares = 0
+  private sampleCount = 0
+  private samplePeak = 0
+  private truePeak = 0
+  private clipCount = 0
+  private readonly lufsBlock: number
+  private readonly lufsHop: number
+  private finished: TapMetrics | undefined
+
+  constructor(sampleRate = 48000) {
+    if (typeof sampleRate !== "number" || !Number.isFinite(sampleRate) || sampleRate <= 0)
+      throw new TypeError(`sampleRate must be a finite number > 0, got ${String(sampleRate)}`)
+    this.sampleRate = sampleRate
+    this.lufsBlock = Math.max(1, Math.floor(0.4 * sampleRate))
+    this.lufsHop = Math.max(1, Math.floor(this.lufsBlock / 4))
+  }
+
+  private state(ci: number): ChannelMetricsState {
+    let s = this.channels[ci]
+    if (!s) {
+      s = {
+        samples: new Float32Array(TRUE_PEAK_TAPS),
+        count: 0, first: 0, last: 0,
+        shelf: new BiquadStream(1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585),
+        hp: new BiquadStream(1, -2, 1, -1.99004745483398, 0.99007225036621),
+        ring: new Float64Array(this.lufsBlock),
+        windowSum: 0,
+      }
+      this.channels[ci] = s
+    }
+    return s
+  }
+
+  private truePeakAt(s: ChannelMetricsState, i: number, n: number, p1: Float64Array, p2: Float64Array, p3: Float64Array): void {
+    const taps = TRUE_PEAK_TAPS
+    const ring = s.samples
+    let y1 = 0, y2 = 0, y3 = 0
+    for (let j = 0; j < taps; j++) {
+      const idx = i + j - 6
+      let x: number
+      if (idx < 0) x = s.first
+      else if (idx >= n) x = s.last
+      else x = ring[((idx % taps) + taps) % taps]!
+      y1 += p1[j]! * x; y2 += p2[j]! * x; y3 += p3[j]! * x
+    }
+    const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)
+    if (a1 > this.truePeak) this.truePeak = a1
+    if (a2 > this.truePeak) this.truePeak = a2
+    if (a3 > this.truePeak) this.truePeak = a3
+  }
+
+  /** Append one channel block. All channels must receive equal frame counts. */
+  push(channels: Float32Array[]): void {
+    if (this.finished) throw new Error("tap metrics accumulator already finished")
+    if (!Array.isArray(channels) || channels.length === 0) return
+    const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
+    const frames = channels[0]!.length
+    const states: ChannelMetricsState[] = []
+    for (let ci = 0; ci < channels.length; ci++) {
+      const c = channels[ci]!
+      if (!(c instanceof Float32Array)) throw new TypeError(`channels[${ci}] must be a Float32Array`)
+      if (c.length !== frames) throw new TypeError("channels must have equal length")
+      const s = this.state(ci)
+      if (s.count !== (states[0]?.count ?? s.count)) throw new TypeError("channels must receive equal frame counts")
+      states.push(s)
+    }
+    const block = this.lufsBlock
+    const hop = this.lufsHop
+    const baseCount = states[0]!.count
+    for (let i = 0; i < frames; i++) {
+      const k = baseCount + i
+      for (let ci = 0; ci < channels.length; ci++) {
+        const x = channels[ci]![i]!
+        if (!Number.isFinite(x)) throw new TypeError(`channels[${ci}][${i}] must be finite`)
+        const s = states[ci]!
+        // sample peak / RMS / clip (same order as perception tapMetrics)
+        const ax = Math.abs(x)
+        if (ax > this.samplePeak) this.samplePeak = ax
+        if (ax > this.truePeak) this.truePeak = ax
+        if (ax > 1) this.clipCount++
+        this.sumSquares += x * x
+        this.sampleCount++
+        // true peak streaming: keep the 12-sample window, evaluate centre k-5
+        s.samples[k % TRUE_PEAK_TAPS] = x
+        if (k === 0) s.first = x
+        s.last = x
+        if (k >= 5) this.truePeakAt(s, k - 5, k + 1, p1, p2, p3)
+        // BS.1770 K-weighting + 400 ms/100 ms sliding block power
+        const y = s.hp.run(s.shelf.run(x))
+        const sq = y * y
+        const slot = k % block
+        s.windowSum += sq - s.ring[slot]!
+        s.ring[slot] = sq
+      }
+      if (k + 1 >= block && (k + 1 - block) % hop === 0) {
+        let p = 0
+        for (const s of states) p += s.windowSum / block
+        this.powers.push(p)
+      }
+      for (const s of states) s.count = k + 1
+    }
+  }
+
+  finish(): TapMetrics {
+    if (this.finished) return this.finished
+    const sr = this.sampleRate
+    const n = this.channels[0]?.count ?? 0
+    const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
+    for (const s of this.channels) {
+      for (let i = Math.max(0, n - 5); i < n; i++) this.truePeakAt(s, i, n, p1, p2, p3)
+    }
+    let lufs: Measure<number>
+    if (n === 0) lufs = kUnknown("no_samples")
+    else if (!this.powers.length) lufs = kUnknown("too_short")
+    else {
+      const zAbs = 10 ** ((-70 + 0.691) / 10)
+      const kept = this.powers.filter((p) => p >= zAbs)
+      if (!kept.length) lufs = kUnknown("below_gate")
+      else {
+        const mean = kept.reduce((a, b) => a + b, 0) / kept.length
+        const toL = (z: number): number => -0.691 + 10 * Math.log10(Math.max(z, 1e-30))
+        const zRel = 10 ** ((toL(mean) - 10 + 0.691) / 10)
+        const gated = kept.filter((p) => p >= zRel)
+        const value = toL(gated.reduce((a, b) => a + b, 0) / gated.length)
+        if (!Number.isFinite(value)) lufs = kUnknown("filter_unstable")
+        else lufs = sr === 48000
+          ? { kind: "measured", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length }
+          : { kind: "estimate", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length, reason: "k_weighting_fixed_48k" }
+      }
+    }
+    const truePeakDbtp: Measure<number> = n === 0
+      ? kUnknown("no_samples")
+      : this.truePeak > 0
+        ? {
+            kind: "measured", value: r3(20 * Math.log10(this.truePeak)), unit: "dBTP",
+            method: "BS.1770-4 Annex 2 4x oversampling, 48-tap polyphase FIR (12 taps/phase, Kaiser-windowed sinc)",
+          }
+        : kUnknown("silence")
+    const rmsDbfs = this.sampleCount && this.sumSquares > 0 ? r3(10 * Math.log10(this.sumSquares / this.sampleCount)) : undefined
+    const peakDb = this.samplePeak > 0 ? 20 * Math.log10(this.samplePeak) : undefined
+    const result: TapMetrics = {
+      lufs,
+      truePeakDbtp,
+      rmsDbfs: rmsDbfs === undefined
+        ? kUnknown("silence")
+        : { kind: "measured", value: rmsDbfs, unit: "dBFS", method: "whole-signal RMS" },
+      crestDb: rmsDbfs !== undefined && peakDb !== undefined
+        ? { kind: "measured", value: r3(peakDb - rmsDbfs), unit: "dB", method: "sample peak minus RMS" }
+        : kUnknown("silence"),
+      samplePeakDbfs: this.samplePeak > 0 ? r3(20 * Math.log10(this.samplePeak)) : null,
+      clip: this.clipCount > 0,
+      clipCount: this.clipCount,
+    }
+    this.finished = result
+    return result
+  }
+}
+
+export function createTapMetricsAccumulator(sampleRate = 48000): TapMetricsAccumulator {
+  return new TapMetricsAccumulator(sampleRate)
+}
+
+export interface TapMetricsAnalysis extends TapAnalysis {
+  taps: Record<string, TapMetrics>
+}
+
+/** Single-pass streaming mix analysis: per-tap metrics + telemetry, retaining
+ *  no per-tap output arrays. Host `mix` should switch here. */
+export async function analyzeTapMetrics(
+  score: Score,
+  options: BounceOptions = {},
+  taps: string[] = [],
+): Promise<TapMetricsAnalysis> {
+  const sr = options.sampleRate ?? DEFAULT_SAMPLE_RATE
+  const accumulators = new Map<string, TapMetricsAccumulator>()
+  const analysis = await analyzeTaps(score, options, taps, (tap, channels) => {
+    let acc = accumulators.get(tap)
+    if (!acc) {
+      acc = new TapMetricsAccumulator(sr)
+      accumulators.set(tap, acc)
+    }
+    acc.push(channels)
+  })
+  const metrics: Record<string, TapMetrics> = {}
+  for (const id of analysis.memory.tapIds) {
+    let acc = accumulators.get(id)
+    if (!acc) {
+      acc = new TapMetricsAccumulator(analysis.plan.sampleRate)
+      accumulators.set(id, acc)
+    }
+    metrics[id] = acc.finish()
+  }
+  return { ...analysis, taps: metrics }
+}
+
+function assertNoNondeterministicPlugins(graph: CompiledGraph, plugins: PluginRuntimeOptions | undefined): void {
+  for (const node of graph.nodes) for (const gd of node.inserts) {
+    if (gd.type !== "plugin") continue
+    const entry = plugins?.inventory?.plugins.find((p) => p.id === gd.plugin) as
+      | (Record<string, unknown> & { features?: string[] })
+      | undefined
+    const features = entry?.features ?? []
+    const marked = entry?.nondeterministic === true || entry?.deterministic === false ||
+      features.some((f) => /nondeterministic/i.test(f))
+    if (marked) {
+      throw Object.assign(
+        new Error(`multi-pass tap analysis rejected: plugin ${gd.plugin ?? "?"} (device ${gd.id}) is marked nondeterministic`),
+        { code: "NONDETERMINISTIC_MULTIPASS" },
+      )
+    }
+  }
+}
+
+/** Whole-signal per-tap helper for consumers that cannot stream (timbre
+ *  fingerprint): renders one tap per pass and drops its channels after the
+ *  callback. Multi-pass requires deterministic live plugins. */
+export async function analyzeEachTap(
+  score: Score,
+  options: BounceOptions = {},
+  taps: string[] = [],
+  consumer: (tap: string, channels: [Float32Array, Float32Array], plan: BouncePlan) => void | Promise<void> = () => {},
+): Promise<BouncePlan> {
+  const base = bouncePlan(score, options)
+  const pluginOpts = options.plugins ? { ...options.plugins, sampleRate: base.sampleRate } : undefined
+  const graph = compileGraph(score, pluginOpts)
+  assertNoNondeterministicPlugins(graph, pluginOpts)
+  let plan = base
+  for (const id of new Set(taps)) {
+    const rendered = await bounceDetailed(score, { ...options, tap: id })
+    plan = rendered.plan
+    await consumer(id, rendered.channels, rendered.plan)
+  }
+  return plan
 }

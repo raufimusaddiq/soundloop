@@ -81,17 +81,22 @@ describe("F4 render lifecycle", () => {
 
   test.skipIf(noGcc)("F5: partial plugin chain failure closes already-created workers", async () => {
     expect(await waitNoClapChildren()).toBe(0)
+    // g1 constructs a real plugin worker + clap-host child; g2 then fails
+    // during device construction on a missing state object (not validation).
+    const missingState = "b".repeat(64)
     const score = pluginScore(
       [
         { id: "g1", type: "plugin", plugin: "clap:soundloop.testgain", params: { "1": -3 } },
-        { id: "g2", type: "plugin", plugin: "clap:soundloop.testgain", params: { "99": 1 } },
+        { id: "g2", type: "plugin", plugin: "clap:soundloop.testgain", params: { "1": -6 }, state: missingState },
       ],
       [{ id: "c", owner: "lead", order: ["g1", "g2"] }],
     )
-    await expect(bounce(score, {
+    const err = await bounce(score, {
       untilFrame: 256,
-      plugins: { inventory, hostPath: built.host },
-    })).rejects.toThrow(/unknown param 99/)
+      plugins: { inventory, hostPath: built.host, objectsDir: join(root, "objects") },
+    }).catch((e) => e) as Error & { code?: string }
+    expect(err.code).toBe("PLUGIN_STATE_MISSING")
+    expect(err.message).toContain(missingState)
     expect(await waitNoClapChildren()).toBe(0)
   })
 
