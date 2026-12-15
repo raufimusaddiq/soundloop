@@ -79,7 +79,14 @@ export interface CompiledDsl {
 
 export type CompileResult = { ok: true; compiled: CompiledDsl } | { ok: false; error: DslErrorInfo }
 
-const align8 = (n: number): number => (n + 7) & ~7
+// All memory arithmetic deliberately avoids 32-bit bitwise ops: delay/voice totals can
+// exceed 2**31 before the 16 MB budget check and `(n + 7) & ~7` would wrap.
+const align8 = (n: number): number => {
+  if (!Number.isSafeInteger(n) || n < 0) throw new RangeError(`DSP memory layout overflow: ${n}`)
+  const out = Math.ceil(n / 8) * 8
+  if (!Number.isSafeInteger(out)) throw new RangeError(`DSP memory layout overflow: ${n}`)
+  return out
+}
 export const MAX_SOURCE_BYTES = 32 * 1024
 export const MAX_MEMORY_BYTES = 16 * 1024 * 1024
 export const MAX_VOICES = 32
@@ -91,6 +98,10 @@ const HEADER = 64
 const EVENTS_OFFSET = HEADER
 const PARAMS_OFFSET = align8(EVENTS_OFFSET + MAX_EVENTS * EVENT_STRIDE)
 const MAX_OPS = 250_000
+// Worst-case expanded operations per output sample, counting polyphony voices and helper
+// call sites (helpers are expanded recursively in the static estimate). Together with
+// fixed <=64 loops and the recursion rejection this bounds every process() call.
+export const MAX_SAMPLE_OPS = 50_000
 
 const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
 const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "readDelay", "writeDelay"]
@@ -266,6 +277,8 @@ class Compiler {
     }
     const program = parsed.program as any
     this.readTopLevel(program)
+    this.checkCallGraph()
+    this.checkWorkBound()
     this.computeLayout()
     this.emitModule(program)
     const bytes = this.builder.encode()
@@ -397,8 +410,10 @@ class Compiler {
             for (const e of this.objectEntries(d.init, "delays")) {
               if (this.delayIdx.has(e.key)) this.fail(e.keyNode, `duplicate delay "${e.key}"`)
               const max = this.constNum(e.value, `delays.${e.key} max samples`)
-              if (!Number.isInteger(max) || max < 1) this.fail(e.value, `delay "${e.key}" max samples must be a positive integer`, "use maxSamples such as 48000")
-              if (max > 4_000_000) this.fail(e.value, `delay "${e.key}" max samples is too large`, "stay within the 16 MB DSP memory budget")
+              if (!Number.isSafeInteger(max) || max < 1)
+                this.fail(e.value, `delay "${e.key}" max samples must be a positive safe integer`, "use maxSamples such as 48000")
+              if (max > MAX_MEMORY_BYTES / 8)
+                this.fail(e.value, `delay "${e.key}" (${max} samples) exceeds the 16 MB DSP memory budget`, "reduce max samples; 16 MB holds at most 2,097,152 f64 samples")
               this.delayIdx.set(e.key, this.delays.length)
               this.delays.push({ name: e.key, max })
             }
@@ -460,34 +475,176 @@ class Compiler {
     }
   }
 
+  // ---- static execution bounds (F2) ---------------------------------------
+
+  private forEachChild(node: any, fn: (child: any) => void): void {
+    if (!node || typeof node !== "object") return
+    for (const k of Object.keys(node)) {
+      if (k === "loc" || k === "type" || k === "start" || k === "end") continue
+      const v = node[k]
+      if (Array.isArray(v)) {
+        for (const c of v) if (c && typeof c === "object" && typeof c.type === "string") fn(c)
+      } else if (v && typeof v === "object" && typeof v.type === "string") fn(v)
+    }
+  }
+
+  private checkCallGraph(): void {
+    const edges = new Map<string, { to: string; node: any }[]>()
+    const collect = (root: any, from: string): void => {
+      const list: { to: string; node: any }[] = []
+      const walk = (node: any): void => {
+        if (!node || typeof node !== "object") return
+        if (node.type === "CallExpression" && node.callee?.type === "Identifier") {
+          const to = this.helperMap.get(node.callee.name)
+          if (to) list.push({ to: to.name, node })
+        }
+        this.forEachChild(node, walk)
+      }
+      walk(root)
+      edges.set(from, list)
+    }
+    for (const h of this.helpers) collect(h.body, h.name)
+    collect(this.modeFn.body, "<entry>")
+    const state = new Map<string, 0 | 1 | 2>()
+    const visit = (name: string): void => {
+      state.set(name, 1)
+      for (const e of edges.get(name) ?? []) {
+        if (state.get(e.to) === 1) {
+          const msg = e.to === name
+            ? `recursive call to helper "${e.to}"`
+            : `cyclic helper call: ${name} -> ${e.to}`
+          this.fail(e.node, msg, `recursion is not allowed in DSP code — helpers cannot call themselves directly or indirectly (${this.helpers.map((h) => h.name).join(", ") || "helpers"})`)
+        }
+        if (state.get(e.to) !== 2) visit(e.to)
+      }
+      state.set(name, 2)
+    }
+    for (const h of this.helpers) if (!state.has(h.name)) visit(h.name)
+  }
+
+  /** Conservative expanded operation count of an AST subtree with loops unrolled and helpers expanded. */
+  private staticWork(node: any, memo: Map<string, number>, visiting = new Set<string>()): number {
+    if (!node || typeof node !== "object") return 0
+    if (Array.isArray(node)) return node.reduce((n, c) => n + this.staticWork(c, memo, visiting), 0)
+    // Annotations / locations are not operations.
+    if (typeof node.type !== "string") return 0
+    switch (node.type) {
+      case "ForStatement": {
+        const init = node.init
+        const test = node.test
+        const decl = init?.type === "VariableDeclaration" && init.declarations.length === 1 ? init.declarations[0] : undefined
+        const okForm = decl?.id?.type === "Identifier" && decl.init && test?.type === "BinaryExpression" &&
+          (test.operator === "<" || test.operator === "<=") && test.left?.type === "Identifier" &&
+          test.left.name === decl.id.name && node.update?.type === "UpdateExpression" && node.update.operator === "++"
+        if (okForm) {
+          try {
+            const start = this.constNum(decl.init, "for loop start")
+            const end = this.constNum(test.right, "for loop bound")
+            if (Number.isInteger(start) && Number.isInteger(end)) {
+              const count = test.operator === "<" ? end - start : end - start + 1
+              if (count >= 0 && count <= MAX_REPEAT) {
+                // one op for the loop scaffolding + body per unrolled iteration
+                return 1 + count * this.staticWork(node.body, memo, visiting)
+              }
+            }
+          } catch { /* malformed loop: compiler reports it later */ }
+        }
+        break
+      }
+      case "CallExpression": {
+        let n = 1
+        if (node.callee?.type === "Identifier") {
+          const h = this.helperMap.get(node.callee.name)
+          if (h) {
+            let cost = memo.get(h.name)
+            if (cost === undefined) {
+              if (visiting.has(h.name)) cost = 0
+              else {
+                visiting.add(h.name)
+                cost = this.staticWork(h.body, memo, visiting)
+                visiting.delete(h.name)
+              }
+              memo.set(h.name, cost)
+            }
+            n += cost
+          }
+        }
+        for (const a of node.arguments ?? []) n += this.staticWork(a, memo, visiting)
+        return n
+      }
+      case "MemberExpression":
+        return 1
+      case "Identifier":
+      case "Literal":
+      case "ThisExpression":
+        return 1
+    }
+    let n = 1
+    this.forEachChild(node, (c) => { n += this.staticWork(c, memo, visiting) })
+    return n
+  }
+
+  private checkWorkBound(): void {
+    const memo = new Map<string, number>()
+    const bodyOps = this.staticWork(this.modeFn.body, memo)
+    // Instrument mode runs voice() once per active voice (up to polyphony) per sample;
+    // effect mode runs process() once per sample. The process wrapper itself is O(voices).
+    const perSample = bodyOps * (this.mode === "instrument" ? this.polyphony : 1) + (this.mode === "instrument" ? this.polyphony * 8 + 16 : 8)
+    if (perSample > MAX_SAMPLE_OPS)
+      this.fail(this.modeFn, `DSP patch expands to ~${perSample} operations per sample (${this.polyphony} voice${this.mode === "instrument" ? "s" : ""}), limit is ${MAX_SAMPLE_OPS}`, "reduce helper calls, unrolled for loops, or polyphony")
+  }
+
   private computeLayout(): void {
     this.builder.importsCount = 0
     for (const f of IMPORT_FUNCS) this.builder.addImport("env", f, f === "pow" ? [F64, F64] : [F64], [F64])
+    const over = (bytes: number): never => {
+      throw new DslCompileError({
+        line: 1, col: 1,
+        message: `DSP memory layout (${bytes} bytes) exceeds the 16 MB limit`,
+        hint: "reduce delay max samples, state, or polyphony",
+      })
+    }
+    const add = (a: number, b: number): number => {
+      if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b < 0 || !Number.isSafeInteger(a + b)) over(a + b)
+      return a + b
+    }
+    const mul = (a: number, b: number): number => {
+      if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b < 0 || !Number.isSafeInteger(a * b)) over(a * b)
+      return a * b
+    }
+    const budget = (n: number): number => {
+      if (!Number.isSafeInteger(n) || n < 0 || n > MAX_MEMORY_BYTES) over(n)
+      return n
+    }
+    const aligned = (n: number): number => budget(align8(budget(n)))
     const paramsOffset = PARAMS_OFFSET
     const eventsOffset = EVENTS_OFFSET
-    const stateBase = align8(PARAMS_OFFSET + this.params.length * 8)
-    const noiseOff = align8(this.state.length * 8)
-    const delaysStart = align8(noiseOff + 8)
+    const stateBase = aligned(add(PARAMS_OFFSET, mul(this.params.length, 8)))
+    const noiseOff = aligned(mul(this.state.length, 8))
+    const delaysStart = aligned(add(noiseOff, 8))
     let delayBytes = 0
     this.delayLayout = this.delays.map((d) => {
-      const entry: DelayLayout = { ...d, ptrRel: delaysStart + delayBytes, bufRel: delaysStart + delayBytes + 8 }
-      delayBytes += 8 + d.max * 8
-      return entry
+      const entryBytes = add(8, mul(d.max, 8))
+      const ptrRel = budget(add(delaysStart, delayBytes))
+      const bufRel = budget(add(ptrRel, 8))
+      delayBytes = add(delayBytes, entryBytes)
+      budget(add(delaysStart, delayBytes))
+      return { ...d, ptrRel, bufRel }
     })
-    const regionSize = align8(delaysStart + delayBytes)
-    const voiceStride = this.mode === "instrument" ? align8(64 + regionSize) : 0
-    const stateEnd = stateBase + (this.mode === "instrument" ? this.polyphony * voiceStride : regionSize)
-    let cursor = align8(stateEnd)
-    const allocBuf = (): number => { const o = cursor; cursor += MAX_BLOCK * 8; return o }
+    const regionSize = aligned(add(delaysStart, delayBytes))
+    const voiceStride = this.mode === "instrument" ? aligned(add(64, regionSize)) : 0
+    const stateEnd = add(stateBase, this.mode === "instrument" ? mul(this.polyphony, voiceStride) : regionSize)
+    let cursor = aligned(stateEnd)
+    const allocBuf = (): number => { const o = cursor; cursor = budget(add(cursor, MAX_BLOCK * 8)); return o }
     let outL: number, outR: number, inL = 0, inR = 0, scL = 0, scR = 0
     if (this.mode === "instrument") {
       outL = allocBuf(); outR = allocBuf()
     } else {
       inL = allocBuf(); inR = allocBuf(); outL = allocBuf(); outR = allocBuf(); scL = allocBuf(); scR = allocBuf()
     }
-    const memoryBytes = cursor
+    const memoryBytes = budget(cursor)
     const pages = Math.max(1, Math.ceil(memoryBytes / 65536))
-    if (memoryBytes > MAX_MEMORY_BYTES || pages * 65536 > MAX_MEMORY_BYTES)
+    if (pages * 65536 > MAX_MEMORY_BYTES)
       throw new DslCompileError({
         line: 1, col: 1,
         message: `DSP memory ${memoryBytes} bytes (${pages} pages) exceeds the 16 MB limit`,
@@ -557,6 +714,7 @@ class Compiler {
       ctx.kind = "voice"
       const [v, p, s, d] = this.modeParams
       ctx.special = { v: v!, p: p!, s: s!, d: d!, ctx: "", inL: "", inR: "" }
+      this.hoistImmutable(ctx, this.modeFn.body)
       this.compileBlock(ctx, this.modeFn.body, false)
       ctx.asm.f64Const(0) // fallback voice value
       const typeIdx = b.typeIdx([I32], [F64])
@@ -567,6 +725,7 @@ class Compiler {
       ctx.kind = "effect"
       const [inL, inR, p, s, d, cx] = this.modeParams
       ctx.special = { v: "", p: p!, s: s!, d: d!, ctx: cx!, inL: inL!, inR: inR! }
+      this.hoistImmutable(ctx, this.modeFn.body)
       this.compileBlock(ctx, this.modeFn.body, false)
       // fallback: zero outputs
       this.emitStoreOut(ctx, this.layout.outL, 0, () => ctx.asm.f64Const(0))
@@ -592,9 +751,11 @@ class Compiler {
     // export memory + process
     b.exports.push({ name: "memory", kind: "memory", index: 0 })
     b.exports.push({ name: "process", kind: "func", index: pIdx })
-    // effect initial data (state vars + deterministic noise seed)
+    // effect initial data (state vars + deterministic noise seed only).
+    // Delays start zero and WASM memory is zero-initialized, so never materialize them
+    // in a data segment (a 15 MB delay patch must not embed 15 MB of zeros).
     if (this.mode === "effect") {
-      const size = Math.max(8, this.regionOffsets.regionSize)
+      const size = this.regionOffsets.noiseOff + 4
       const bytes = new Uint8Array(size)
       const dv = new DataView(bytes.buffer)
       this.state.forEach((s, i) => dv.setFloat64(i * 8, s.initial, true))
@@ -1050,10 +1211,10 @@ class Compiler {
           return
         }
         if (ctx.kind === "effect" && name === ctx.special.inL) {
-          ctx.cached("inL", () => { asm.i32Const(this.layout.inL); asm.localAddr(0, 8); asm.op(0x6a); asm.loadF64(0) }); return
+          ctx.cached("inL", () => this.emitImmutableLoad(ctx, "inL")); return
         }
         if (ctx.kind === "effect" && name === ctx.special.inR) {
-          ctx.cached("inR", () => { asm.i32Const(this.layout.inR); asm.localAddr(0, 8); asm.op(0x6a); asm.loadF64(0) }); return
+          ctx.cached("inR", () => this.emitImmutableLoad(ctx, "inR")); return
         }
         if (this.isSpecialName(ctx, name))
           this.fail(node, `"${name}" is a DSP object, not a number`, "read properties such as v.freq, p.cutoff, s.phase, ctx.sr, or pass v to adsr(v, ...)")
@@ -1197,6 +1358,93 @@ class Compiler {
     this.fail(node, `unknown object "${objName}" in property access`, hint ? `did you mean "${hint}.${prop}"?` : "access fields on p, s, v, d, ctx or Math")
   }
 
+  /** Emit the load for an immutable per-sample value (param, voice/ctx field, input). */
+  private emitImmutableLoad(ctx: Ctx, key: string): void {
+    const asm = ctx.asm
+    if (key === "inL" || key === "inR") {
+      asm.i32Const(key === "inL" ? this.layout.inL : this.layout.inR)
+      asm.localAddr(0, 8); asm.op(0x6a); asm.loadF64(0)
+      return
+    }
+    if (key.startsWith("p:")) {
+      const idx = Number(key.slice(2))
+      asm.i32Const(this.layout.paramsOffset + idx * 8)
+      asm.loadF64(0)
+      return
+    }
+    if (key === "v:sr") { asm.i32Const(0); asm.loadF64(0); return }
+    if (key === "v:bpm") { asm.i32Const(0); asm.loadF64(8); return }
+    if (key === "v:gate") {
+      asm.localGet(0); asm.loadF64(8)
+      asm.localGet(0); asm.loadF64(16)
+      asm.fcmp("<")
+      asm.i32ToF64()
+      return
+    }
+    if (key === "v:age" || key === "v:freq" || key === "v:vel") {
+      const off = key === "v:age" ? 8 : key === "v:freq" ? 24 : 32
+      asm.localGet(0); asm.loadF64(off)
+      return
+    }
+    if (key === "c:sr") { asm.i32Const(0); asm.loadF64(0); return }
+    if (key === "c:bpm") { asm.i32Const(0); asm.loadF64(8); return }
+    if (key === "c:sidechainL" || key === "c:sidechainR") {
+      const offset = key === "c:sidechainL" ? this.layout.scL : this.layout.scR
+      asm.i32Const(offset); asm.localAddr(0, 8); asm.op(0x6a); asm.loadF64(0)
+      return
+    }
+    throw new Error(`internal: unknown immutable load ${key}`)
+  }
+
+  /** Collect keys of every immutable value referenced anywhere in the function. */
+  private collectImmutableKeys(ctx: Ctx, root: any, out: Set<string>): void {
+    const sp = ctx.special
+    const walk = (node: any): void => {
+      if (!node || typeof node !== "object") return
+      if (Array.isArray(node)) { for (const c of node) walk(c); return }
+      if (typeof node.type !== "string") return
+      if (node.type === "Identifier") {
+        if (ctx.kind === "effect" && node.name === sp.inL) out.add("inL")
+        if (ctx.kind === "effect" && node.name === sp.inR) out.add("inR")
+        return
+      }
+      if (node.type === "MemberExpression") {
+        if (!node.computed && node.object?.type === "Identifier" && node.property?.type === "Identifier") {
+          const obj = node.object.name
+          const prop = node.property.name
+          if (sp.p && obj === sp.p) {
+            const idx = this.paramIdx.get(prop)
+            if (idx !== undefined) out.add(`p:${idx}`)
+          } else if (ctx.kind === "voice" && obj === sp.v) {
+            if (["freq", "gate", "vel", "age", "sr", "bpm"].includes(prop)) out.add(`v:${prop}`)
+          } else if (ctx.kind === "effect" && obj === sp.ctx) {
+            if (["sr", "bpm", "sidechainL", "sidechainR"].includes(prop)) out.add(`c:${prop}`)
+          }
+        }
+        return
+      }
+      if (node.type === "CallExpression") {
+        // Skip the callee identifier (function name), walk only arguments.
+        walk(node.arguments)
+        return
+      }
+      this.forEachChild(node, walk)
+    }
+    walk(root)
+  }
+
+  /**
+   * Hoist every immutable load (inputs, params, voice/context fields) to function entry.
+   * Caching at first use is not control-flow safe: a load inside a skipped branch would
+   * leave the cached local uninitialized for a later use outside it (F6).
+   */
+  private hoistImmutable(ctx: Ctx, body: any): void {
+    if (ctx.kind === "helper") return
+    const keys = new Set<string>()
+    this.collectImmutableKeys(ctx, body, keys)
+    for (const key of [...keys].sort()) ctx.cached(key, () => this.emitImmutableLoad(ctx, key))
+  }
+
   private compileMemberExpr(ctx: Ctx, node: any): void {
     const asm = ctx.asm
     const info = this.memberInfo(ctx, node)
@@ -1205,10 +1453,8 @@ class Compiler {
       return
     }
     if (info.kind === "param") {
-      ctx.cached(`p:${info.idx}`, () => {
-        asm.i32Const(info.offset!)
-        asm.loadF64(0)
-      })
+      const key = `p:${info.idx}`
+      ctx.cached(key, () => this.emitImmutableLoad(ctx, key))
       return
     }
     if (info.kind === "state") {
@@ -1220,44 +1466,13 @@ class Compiler {
       this.fail(node, "delay lines cannot be read as values", "use readDelay(d.name, samples) to read and writeDelay(d.name, x) to write")
     }
     if (info.kind === "voice") {
-      const prop = info.prop!
-      if (prop === "sr") {
-        ctx.cached("v:sr", () => { asm.i32Const(0); asm.loadF64(0) })
-        return
-      }
-      if (prop === "bpm") {
-        ctx.cached("v:bpm", () => { asm.i32Const(0); asm.loadF64(8) })
-        return
-      }
-      // voice fn parameter 0 is the slot base
-      if (prop === "gate") {
-        ctx.cached("v:gate", () => {
-          asm.localGet(0); asm.loadF64(8)
-          asm.localGet(0); asm.loadF64(16)
-          asm.fcmp("<")
-          asm.i32ToF64()
-        })
-        return
-      }
-      const off = prop === "age" ? 8 : prop === "freq" ? 24 : 32
-      const key = prop === "age" ? "v:age" : prop === "freq" ? "v:freq" : "v:vel"
-      ctx.cached(key, () => { asm.localGet(0); asm.loadF64(off) })
+      const key = `v:${info.prop!}`
+      ctx.cached(key, () => this.emitImmutableLoad(ctx, key))
       return
     }
     if (info.kind === "ctx") {
-      const prop = info.prop!
-      if (prop === "sr") {
-        ctx.cached("c:sr", () => { asm.i32Const(0); asm.loadF64(0) })
-        return
-      }
-      if (prop === "bpm") {
-        ctx.cached("c:bpm", () => { asm.i32Const(0); asm.loadF64(8) })
-        return
-      }
-      const offset = prop === "sidechainL" ? this.layout.scL : this.layout.scR
-      ctx.cached(`c:${prop}`, () => {
-        asm.i32Const(offset); asm.localAddr(0, 8); asm.op(0x6a); asm.loadF64(0)
-      })
+      const key = `c:${info.prop!}`
+      ctx.cached(key, () => this.emitImmutableLoad(ctx, key))
       return
     }
     this.fail(node, "unsupported property access")
@@ -1459,9 +1674,6 @@ class Compiler {
     const age = asm.newLocal(F64), dur = asm.newLocal(F64), val = asm.newLocal(F64), held = asm.newLocal(F64)
     asm.localGet(0); asm.loadF64(8); asm.localSet(age)
     asm.localGet(0); asm.loadF64(16); asm.localSet(dur)
-    // cache for later v.age / v.gate expressions in the same call
-    if (!ctx.cache.has("v:age")) ctx.cache.set("v:age", age)
-    if (!ctx.cache.has("v:dur")) ctx.cache.set("v:dur", dur)
     asm.f64Const(0); asm.localSet(val)
     // if (age < dur) { attack/decay/sustain } else { release }
     asm.localGet(age); asm.localGet(dur); asm.fcmp("<"); asm.if()

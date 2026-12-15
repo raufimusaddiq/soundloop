@@ -28,6 +28,9 @@ which structurally implements the stock `Device` interface from `studio/devices.
 - `telemetry()` — `{ voices, cpuRatio, peakCpuRatio, budgetExceeded, peak, calls }`.
   `cpuRatio` is wall time of the last `process` call divided by its audio duration;
   `budgetExceeded` increments when a call takes >1× real time (or > `blockBudgetMs`).
+  `blockBudgetMs` is observation-only telemetry: bounded execution is enforced at compile
+  time by the static per-sample work bound, memory budget, and recursion rejection (see
+  README Limits), since synchronous WASM cannot be interrupted by a wall-clock deadline.
 - Extras on `DslDevice`: `description` (kind/polyphony/params/state/delays), `memoryBytes`.
 
 Compile errors throw `DslCompileError` with `.line`, `.col`, `.message`, `.hint` and `.info()`.
