@@ -1,7 +1,7 @@
 // Craft checklist computed purely from score JSON (PLAN §2e). No audio, no
 // imports from mixer.ts: device schema defaults are injected by the caller.
 import type { Note, Pattern, Score } from "./types.ts"
-import { normalizeSectionBars, sectionStarts } from "./score.ts"
+import { barAtTick, barStartTick, normalizeSectionBars, sectionAtBar, sectionStarts } from "./score.ts"
 import { describeDsl } from "./dsp/compiler.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 
@@ -46,6 +46,7 @@ export interface CritiqueCheck {
 
 const PPQ = 960
 const BAR = 4 * PPQ
+const QUIET_ROLES = new Set(["intro", "breakdown", "outro", "interlude"])
 
 interface Ev {
   track: string
@@ -239,24 +240,27 @@ function isRootPositionBlockTriad(notes: Note[]): boolean {
 }
 
 function evaluateTransitions(
-  evs: Ev[], totalBars: number, provided?: Array<number | { bar: number; role?: string }>,
+  evs: Ev[], totalBars: number, provided?: Array<number | { bar: number; role?: string }>, score?: Score,
 ): CritiqueCheck {
   // A transient track entering for a single bar isn't a new section. Look at
   // rhythmic changes inside clips, independently of how a producer split them.
   const normalized = provided ? normalizeSectionBars(provided, totalBars) : undefined
+  const authored = score?.sections?.map(s => s.startBar)
   const starts = normalized ? normalized.slice(1).map((s) => s.bar)
+    : authored?.length ? authored.slice(1)
     : Array.from({ length: Math.max(0, Math.floor((totalBars - 1) / 4)) }, (_, i) => 5 + i * 4)
   const quietStarts = new Set((normalized ?? []).filter((s) => s.role === "breakdown" || s.role === "outro" || s.role === "intro").map((s) => s.bar))
   const bars = new Map<number, Map<string, Set<number>>>()
   for (const e of evs) {
-    const bar = Math.floor(e.at / BAR) + 1
+    const bar = score ? barAtTick(e.at, score) : Math.floor(e.at / BAR) + 1
+    const barLen = score ? barStartTick(bar + 1, score) - barStartTick(bar, score) : BAR
     if (!bars.has(bar)) bars.set(bar, new Map())
     const parts = bars.get(bar)!
     if (!parts.has(e.track)) parts.set(e.track, new Set())
     // Ignore tiny humanization offsets and stacked notes on a chord attack.
-    parts.get(e.track)!.add(Math.round((e.at % BAR) / (PPQ / 8)))
+    parts.get(e.track)!.add(Math.round(((e.at - barStartTick(bar, score ?? {})) / (barLen / 32))))
   }
-  const marked: string[] = [], unmarked: number[] = []
+  const marked: string[] = [], unmarked: number[] = [], quietSuppressed: number[] = []
   for (const start of starts) {
     const prev = bars.get(start - 2), last = bars.get(start - 1), next = bars.get(start)
     const cues: string[] = []
@@ -271,15 +275,17 @@ function evaluateTransitions(
       cues.push("onset gap")
     if ([...(next?.keys() ?? [])].some(id => !last?.has(id))) cues.push("entry")
     if ([...(last?.keys() ?? [])].some(id => !next?.has(id))) cues.push("exit")
+    const role = score ? sectionAtBar(score, start)?.role : undefined
     if (cues.length) marked.push(`${start}: ${cues.join("+")}`)
-    else if (!quietStarts.has(start)) unmarked.push(start)
-    else marked.push(`${start}: intentional quiet section`)
+    else if ((role && QUIET_ROLES.has(role)) || quietStarts.has(start)) quietSuppressed.push(start)
+    else unmarked.push(start)
   }
-  const basis = provided ? "authored sections" : "estimated four-bar phrases"
+  const basis = provided || score?.sections?.length ? "authored sections" : "estimated four-bar phrases"
   return { id: "transitions", status: !starts.length ? "unknown" : unmarked.length ? "warn" : "pass",
     evidence: `${marked.length}/${starts.length} ${basis} with onset cues` +
       (marked.length ? ` (${marked.slice(0, 24).join("; ")})` : "") +
-      (unmarked.length ? `; no cue at bars ${unmarked.slice(0, 24).join(", ")}` : ""),
+      (unmarked.length ? `; no cue at bars ${unmarked.slice(0, 24).join(", ")}` : "") +
+      (quietSuppressed.length ? `; quiet-role sections (intro/breakdown/outro/interlude) not penalized at bars ${quietSuppressed.slice(0, 24).join(", ")}` : ""),
     suggestion: "Check these entrances with impact or audition. Onset gaps are not proof of silence. Supply sectionBars to follow the intended form." }
 }
 
@@ -435,11 +441,11 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
   let totalBars = 0
   let runs: { start: number; end: number; key: string }[] = []
   if (evs.length) {
-    totalBars = Math.max(...evs.map((e) => Math.floor((e.at + Math.max(1, e.duration) - 1) / BAR) + 1))
+    totalBars = Math.max(...evs.map((e) => barAtTick(e.at + Math.max(1, e.duration) - 1, score)))
     const barSets = new Map<number, Set<string>>()
     for (const e of evs) {
-      const b0 = Math.floor(e.at / BAR) + 1
-      const b1 = Math.floor((e.at + Math.max(1, e.duration) - 1) / BAR) + 1
+      const b0 = barAtTick(e.at, score)
+      const b1 = barAtTick(e.at + Math.max(1, e.duration) - 1, score)
       for (let b = b0; b <= b1; b++) {
         let s = barSets.get(b)
         if (!s) { s = new Set(); barSets.set(b, s) }
@@ -516,7 +522,7 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
 
   // 6. Transitions (fills / changes in the last bar of sections).
   {
-    checks.push(evaluateTransitions(evs, totalBars, options.sectionBars))
+    checks.push(evaluateTransitions(evs, totalBars, options.sectionBars, score))
   }
 
   // 7. Repetition of identical 4-bar blocks.
@@ -529,9 +535,9 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
     } else {
       const barSig = new Map<number, string[]>()
       for (const e of evs) {
-        const b = Math.floor(e.at / BAR) + 1
+        const b = barAtTick(e.at, score)
         if (!barSig.has(b)) barSig.set(b, [])
-        barSig.get(b)!.push(`${e.track}|${e.at % BAR}|${e.pitch}|${e.velocity}|${e.duration}|${e.pattern}`)
+        barSig.get(b)!.push(`${e.track}|${e.at - barStartTick(b, score)}|${e.pitch}|${e.velocity}|${e.duration}|${e.pattern}`)
       }
       for (const arr of barSig.values()) arr.sort()
       const counts = new Map<string, number[]>()

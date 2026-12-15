@@ -1,4 +1,4 @@
-import type { Pattern, Score, Track } from "./types.ts"
+import type { MeterPoint, Pattern, Score, ScoreSection, TempoPoint, Track } from "./types.ts"
 
 export const PPQ = 960
 
@@ -36,13 +36,16 @@ const MAX_TICK = 0x0fffffff
 const MAX_NOTES = 100_000
 
 const KEYS = {
-  score: ["version", "bpm", "patterns", "tracks", "devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"],
+  score: ["version", "bpm", "tempoMap", "meterMap", "sections", "patterns", "tracks", "devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"],
+  tempoPoint: ["atTick", "bpm", "curve"],
+  meterPoint: ["atTick", "numerator", "denominator"],
+  section: ["id", "name", "role", "startBar", "energyTarget"],
   pattern: ["id", "length", "notes"],
   note: ["id", "at", "duration", "pitch", "velocity"],
   track: ["id", "name", "clips", "output", "gainDb", "pan", "mute", "solo", "frozen"],
   clip: ["pattern", "at", "repeats", "transpose"],
   device: ["id", "type", "asset", "source", "patch", "plugin", "version", "state", "binaryDigest", "params", "key"],
-  "device.key": ["track", "tap"],
+  "device.key": ["track", "bus", "return", "tap"],
   chain: ["id", "owner", "order"],
   send: ["id", "from", "to", "tap", "gainDb"],
   return: ["id", "output", "gainDb", "pan"],
@@ -96,6 +99,9 @@ function checkKeys(value: unknown, allowed: readonly string[], where: string): v
 export function checkKnownKeys(score: unknown): void {
   const s = asRecord(score, "score")
   checkKeys(s, KEYS.score, "score")
+  for (const p of objects(s.tempoMap)) checkKeys(p, KEYS.tempoPoint, label("tempoMap", p))
+  for (const p of objects(s.meterMap)) checkKeys(p, KEYS.meterPoint, label("meterMap", p))
+  for (const p of objects(s.sections)) checkKeys(p, KEYS.section, label("section", p))
   for (const p of objects(s.patterns)) {
     const where = label("pattern", p)
     checkKeys(p, KEYS.pattern, where)
@@ -132,14 +138,242 @@ export function tickToFrame(tick: number, bpm: number, sampleRate: number): numb
   return Math.round((tick * 60 * sampleRate) / (PPQ * bpm))
 }
 
+export const SECTION_ROLES = ["intro", "verse", "prechorus", "chorus", "drop", "bridge", "breakdown", "outro", "interlude"] as const
+type TempoLike = Pick<Score, "bpm" | "tempoMap">
+type MeterLike = Pick<Score, "meterMap">
+type SectionLike = Pick<Score, "sections" | "meterMap">
+
+/** Effective tempo segments: omitted/empty map is constant `score.bpm`; a map
+ *  whose first point starts after tick 0 keeps `score.bpm` until that point.
+ *  A point's `curve` governs bpm between it and the next point (default step). */
+export function tempoSegments(score: TempoLike): TempoPoint[] {
+  integer(score.bpm, 30, 300, "bpm")
+  const map = score.tempoMap ?? []
+  if (!map.length) return [{ atTick: 0, bpm: score.bpm }]
+  const out = map[0].atTick > 0 ? [{ atTick: 0, bpm: score.bpm }, ...map] : [...map]
+  return out.map(p => ({ atTick: p.atTick, bpm: p.bpm, ...(p.curve ? { curve: p.curve } : {}) }))
+}
+
+export function meterSegments(score: MeterLike): MeterPoint[] {
+  const map = score.meterMap ?? []
+  if (!map.length) return [{ atTick: 0, numerator: 4, denominator: 4 }]
+  const out = map[0].atTick > 0 ? [{ atTick: 0, numerator: 4, denominator: 4 }, ...map] : [...map]
+  return out.map(p => ({ atTick: p.atTick, numerator: p.numerator, denominator: p.denominator }))
+}
+
+const framesPerTick = (bpm: number, sr: number) => (60 * sr) / (PPQ * bpm)
+
+/** Frames for `span` ticks inside one segment starting at bpm b0 (optionally
+ *  ramping linearly in tick domain toward b1 at the segment end). */
+function segmentFrames(span: number, segLen: number, b0: number, b1: number | undefined, curve: string | undefined, sr: number): number {
+  if (curve !== "linear" || b1 === undefined || segLen <= 0 || span <= 0) return span * framesPerTick(b0, sr)
+  if (b1 === b0) return span * framesPerTick(b0, sr)
+  const bpmAt = b0 + (b1 - b0) * (span / segLen)
+  return sr * (60 / PPQ) * (segLen / (b1 - b0)) * Math.log(bpmAt / b0)
+}
+
+function cumulativeFrames(tick: number, segs: TempoPoint[], sr: number): number {
+  let frames = 0
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i], next = segs[i + 1]
+    const end = next ? next.atTick : Infinity
+    if (tick <= end) {
+      const len = next ? next.atTick - seg.atTick : tick - seg.atTick
+      return frames + segmentFrames(Math.max(0, tick - seg.atTick), len, seg.bpm, next?.bpm, seg.curve, sr)
+    }
+    frames += segmentFrames(next.atTick - seg.atTick, next.atTick - seg.atTick, seg.bpm, next.bpm, seg.curve, sr)
+  }
+  return frames
+}
+
+export function scoreTickToFrame(tick: number, score: TempoLike, sampleRate: number): number {
+  integer(tick, 0, MAX_TICK, "tick")
+  integer(sampleRate, 1, 384000, "sampleRate")
+  return Math.round(cumulativeFrames(tick, tempoSegments(score), sampleRate))
+}
+
+export function scoreFrameToTick(frame: number, score: TempoLike, sampleRate: number): number {
+  integer(frame, 0, Number.MAX_SAFE_INTEGER, "frame")
+  integer(sampleRate, 1, 384000, "sampleRate")
+  const segs = tempoSegments(score)
+  let startFrames = 0
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i], next = segs[i + 1]
+    const segLen = next ? next.atTick - seg.atTick : Infinity
+    const full = next ? segmentFrames(segLen, segLen, seg.bpm, next.bpm, seg.curve, sampleRate) : Infinity
+    if (frame < startFrames + full || i === segs.length - 1) {
+      const within = Math.max(0, frame - startFrames)
+      let tau: number
+      if (seg.curve === "linear" && next && next.bpm !== seg.bpm && segLen > 0) {
+        const integral = (within / sampleRate) * (PPQ / 60)
+        const bpmAt = seg.bpm * Math.exp((integral * (next.bpm - seg.bpm)) / segLen)
+        tau = (segLen * (bpmAt - seg.bpm)) / (next.bpm - seg.bpm)
+      } else tau = within / framesPerTick(seg.bpm, sampleRate)
+      return seg.atTick + Math.round(tau)
+    }
+    startFrames += full
+  }
+  return segs[segs.length - 1].atTick
+}
+
+export function scoreTickToSeconds(tick: number, score: TempoLike): number {
+  integer(tick, 0, MAX_TICK, "tick")
+  const segs = tempoSegments(score)
+  let seconds = 0
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i], next = segs[i + 1]
+    if (next && tick > next.atTick) {
+      const len = next.atTick - seg.atTick
+      seconds += (60 / PPQ) * (seg.curve === "linear" && next.bpm !== seg.bpm
+        ? (len / (next.bpm - seg.bpm)) * Math.log(next.bpm / seg.bpm) : len / seg.bpm)
+    } else {
+      const span = Math.max(0, tick - seg.atTick)
+      if (seg.curve === "linear" && next && next.bpm !== seg.bpm) {
+        const bpmAt = seg.bpm + (next.bpm - seg.bpm) * (span / (next.atTick - seg.atTick))
+        seconds += (60 / PPQ) * ((next.atTick - seg.atTick) / (next.bpm - seg.bpm)) * Math.log(bpmAt / seg.bpm)
+      } else seconds += (60 / PPQ) * (span / seg.bpm)
+      break
+    }
+  }
+  return seconds
+}
+
+/** BPM in force at a tick (interpolated inside a linear segment). */
+export function bpmAtTick(tick: number, score: TempoLike): number {
+  integer(tick, 0, MAX_TICK, "tick")
+  const segs = tempoSegments(score)
+  let i = 0
+  while (i + 1 < segs.length && segs[i + 1].atTick <= tick) i++
+  const seg = segs[i], next = segs[i + 1]
+  if (seg.curve === "linear" && next && next.atTick > seg.atTick)
+    return seg.bpm + (next.bpm - seg.bpm) * ((tick - seg.atTick) / (next.atTick - seg.atTick))
+  return seg.bpm
+}
+
+export const meterTicksPerBar = (m: MeterPoint): number => (m.numerator * 4 * PPQ) / m.denominator
+
+export function meterAtTick(tick: number, score: MeterLike): MeterPoint {
+  integer(tick, 0, MAX_TICK, "tick")
+  const segs = meterSegments(score)
+  let i = 0
+  while (i + 1 < segs.length && segs[i + 1].atTick <= tick) i++
+  return segs[i]
+}
+
+/** Tick of a 1-based bar start under the score meterMap (default 4/4). A meter
+ *  change takes effect at the first bar boundary at/after its atTick when that
+ *  boundary is reached sequentially; aligned maps behave exactly. */
+export function barStartTick(bar: number, score: MeterLike): number {
+  integer(bar, 1, MAX_TICK, "bar")
+  const segs = meterSegments(score)
+  if (segs.length === 1) return (bar - 1) * meterTicksPerBar(segs[0])
+  let tick = 0
+  for (let b = 1; b < bar; b++) tick += meterTicksPerBar(meterAtTick(tick, score))
+  return tick
+}
+
+/** 1-based bar containing a tick under the score meterMap. */
+export function barAtTick(tick: number, score: MeterLike): number {
+  integer(tick, 0, MAX_TICK, "tick")
+  const segs = meterSegments(score)
+  if (segs.length === 1) return 1 + Math.floor(tick / meterTicksPerBar(segs[0]))
+  let bar = 1, at = 0
+  for (;;) {
+    const next = at + meterTicksPerBar(meterAtTick(at, score))
+    if (tick < next) return bar
+    at = next; bar++
+  }
+}
+
+export function scoreBarToFrame(bar: number, score: Score, sampleRate: number): number {
+  return scoreTickToFrame(barStartTick(bar, score), score, sampleRate)
+}
+
+export function sectionBarsOf(score: SectionLike): number[] {
+  return (score.sections ?? []).map(s => s.startBar)
+}
+
+export function sectionAtBar(score: SectionLike, bar: number): ScoreSection | undefined {
+  integer(bar, 1, MAX_TICK, "bar")
+  let found: ScoreSection | undefined
+  for (const s of score.sections ?? []) {
+    if (s.startBar > bar) break
+    found = s
+  }
+  return found
+}
+
+export function sectionAtTick(score: SectionLike, tick: number): ScoreSection | undefined {
+  return sectionAtBar(score, barAtTick(tick, score))
+}
+
+function validateTempoMeterSections(s: Record<string, unknown>): void {
+  if (s.tempoMap !== undefined) {
+    if (!Array.isArray(s.tempoMap)) throw Error("Expected tempoMap array")
+    integer(s.tempoMap.length, 0, 1024, "tempoMap count")
+    let last = -1
+    for (const raw of s.tempoMap) {
+      const p = asRecord(raw, "tempoMap point")
+      integer(p.atTick, 0, MAX_TICK, "tempoMap atTick")
+      if ((p.atTick as number) <= last) throw Error("tempoMap atTick must increase")
+      last = p.atTick as number
+      integer(p.bpm, 30, 300, "tempoMap bpm")
+      if (p.curve !== undefined && p.curve !== "step" && p.curve !== "linear")
+        throw Error(`tempoMap curve must be "step" or "linear", got ${JSON.stringify(p.curve)}`)
+    }
+  }
+  if (s.meterMap !== undefined) {
+    if (!Array.isArray(s.meterMap)) throw Error("Expected meterMap array")
+    integer(s.meterMap.length, 0, 1024, "meterMap count")
+    let last = -1
+    for (const raw of s.meterMap) {
+      const p = asRecord(raw, "meterMap point")
+      integer(p.atTick, 0, MAX_TICK, "meterMap atTick")
+      if ((p.atTick as number) <= last) throw Error("meterMap atTick must increase")
+      last = p.atTick as number
+      integer(p.numerator, 1, 32, "meterMap numerator")
+      integer(p.denominator, 1, 32, "meterMap denominator")
+      if (![1, 2, 4, 8, 16, 32].includes(p.denominator as number))
+        throw Error(`meterMap denominator must be a power of two, got ${p.denominator}`)
+      if (!Number.isInteger(meterTicksPerBar(p as unknown as MeterPoint)))
+        throw Error("meterMap bar length must be a whole number of ticks")
+    }
+  }
+  if (s.sections !== undefined) {
+    if (!Array.isArray(s.sections)) throw Error("Expected sections array")
+    integer(s.sections.length, 0, 1024, "sections count")
+    let last = 0
+    const ids = new Set<string>()
+    for (const raw of s.sections) {
+      const p = asRecord(raw, "section")
+      if (typeof p.role !== "string" || !(SECTION_ROLES as readonly string[]).includes(p.role))
+        throw Error(`section role must be one of ${SECTION_ROLES.join(", ")}, got ${JSON.stringify(p.role)}`)
+      integer(p.startBar, 1, MAX_TICK, "section startBar")
+      if ((p.startBar as number) <= last) throw Error("section startBar must increase")
+      last = p.startBar as number
+      if (p.energyTarget !== undefined && (typeof p.energyTarget !== "number" || !Number.isFinite(p.energyTarget) || p.energyTarget < 0 || p.energyTarget > 1))
+        throw Error("section energyTarget must be a number in 0..1")
+      for (const k of ["id", "name"] as const) {
+        if (p[k] !== undefined && (typeof p[k] !== "string" || !(p[k] as string).trim() || (p[k] as string).length > 256))
+          throw Error(`section ${k} must be a non-empty string up to 256 chars`)
+      }
+      if (typeof p.id === "string") {
+        if (ids.has(p.id)) throw Error(`duplicate section ID: ${p.id}`)
+        ids.add(p.id)
+      }
+    }
+  }
+}
+
 function inspect(score: unknown): Map<string, Record<string, unknown>> {
   const s = asRecord(score, "score")
   checkKnownKeys(s)
   if (s.version !== 1) throw Error("Expected score version 1")
   integer(s.bpm, 30, 300, "bpm")
+  validateTempoMeterSections(s)
   const patterns = indexed(s.patterns, "pattern")
   const tracks = indexed(s.tracks, "track")
-  integer(tracks.size, 1, 16, "track count")
+  integer(tracks.size, 1, 128, "track count")
   for (const key of ["devices","chains","sends","returns","buses","automation","assets","packages"]) {
     if (s[key] === undefined) continue
     const rows = indexed(s[key], key)

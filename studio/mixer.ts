@@ -1,5 +1,6 @@
 // studio/mixer.ts — §7 mixer and §2 graph compilation. Pure data; no audio.
 // premaster and master are implicit nodes; master rack = chain owner "master".
+import { keyNodeId, type DeviceKey } from "./types.ts"
 import type { Device, Params, Score, Track } from "./types.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -319,7 +320,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   const baked = new Set(score.tracks.flatMap(t => t.frozen?.chain?.order ?? []))
   for (const d of score.devices ?? []) {
     if (d.key && !ownerOf(d.id) && !baked.has(d.id)) throw Error(`keyed device ${d.id} is not in any chain`)
-    if (d.key && !tracks.has(d.key.track)) throw Error(`device ${d.id}: key track missing ${d.key.track}`)
+    if (d.key && !nodeIds.has(keyNodeId(d.key))) throw Error(`device ${d.id}: key node missing ${keyNodeId(d.key)}`)
   }
   const anySolo = score.tracks.some((t) => t.solo)
 
@@ -371,7 +372,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   for (const d of score.devices ?? []) {
     if (!d.key) continue
     const to = ownerOf(d.id)
-    if (to) edges.push({ from: d.key.track, to, via: "sidechain", tap: d.key.tap, device: d.id, alignmentMs: 0, active: false })
+    if (to) edges.push({ from: keyNodeId(d.key), to, via: "sidechain", tap: d.key.tap, device: d.id, alignmentMs: 0, active: false })
   }
 
   // Topological order with cycle rejection; sidechains are dependencies too.
@@ -425,11 +426,15 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   }
   // Sidechain feeds a detector, never a second audible copy: the key stays
   // routed while its owner is live, even if the key track is soloed out.
-  // Signal, not audibility: an empty key carries nothing to detect.
+  // Signal, not audibility: an empty key carries nothing to detect. Bus and
+  // return keys act on `live`; a muted track key is dead even if a parented
+  // bus still carries other tracks.
   for (const e of edges) {
     if (e.via !== "sidechain") continue
-    const kt = tracks.get(e.from)!
-    e.active = !kt.mute && kt.clips.length > 0 && byId.get(e.to)!.live
+    const kt = tracks.get(e.from)
+    e.active = kt !== undefined
+      ? !kt.mute && kt.clips.length > 0 && byId.get(e.to)!.live
+      : byId.get(e.from)!.live && byId.get(e.to)!.live
   }
 
   // Keys meet the main signal at their consuming insert, not the strip input.
@@ -601,13 +606,19 @@ export function validateMixReport(
     if (!Number.isFinite(s.gainDb)) errors.push(`send ${s.id}: gainDb ${String(s.gainDb)}`)
   }
 
-  const trackIds = new Set(score.tracks.map((t) => t.id))
   const checkKey = (d: Device, allowKey: boolean): void => {
     if (!d.key) return
     if (!allowKey) errors.push(`device ${d.id}: unsupported sidechain`)
-    if (!trackIds.has(d.key.track)) errors.push(`device ${d.id}: key track missing ${d.key.track}`)
-    if (d.key.tap !== "postInsert" && d.key.tap !== "postFader")
-      errors.push(`device ${d.id}: bad key tap ${String(d.key.tap)}`)
+    const k: DeviceKey = d.key as DeviceKey
+    const fields = ["track", "bus", "return"].filter(f => f in k)
+    if (fields.length !== 1) errors.push(`device ${d.id}: key must tap exactly one of track, bus or return`)
+    else {
+      const field = fields[0] as "track" | "bus" | "return"
+      const rows = field === "track" ? score.tracks : field === "bus" ? (score.buses ?? []) : (score.returns ?? [])
+      if (!rows.some(r => r.id === (k as Record<string, string>)[field])) errors.push(`device ${d.id}: key ${field} missing ${(k as Record<string, string>)[field]}`)
+    }
+    if (k.tap !== "postInsert" && k.tap !== "postFader")
+      errors.push(`device ${d.id}: bad key tap ${String(k.tap)}`)
   }
   for (const d of score.devices ?? []) {
     if (d.type === "dsl") {

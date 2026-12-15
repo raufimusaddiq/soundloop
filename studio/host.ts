@@ -29,7 +29,7 @@ import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { canonical, FIELD, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportProject } from "./session.ts"
-import { PPQ, normalizeSectionBars } from "./score.ts"
+import { meterAtTick, normalizeSectionBars, PPQ, sectionBarsOf } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages } from "./workflow.ts"
@@ -129,8 +129,14 @@ const deviceSchema = {
       additionalProperties: { anyOf: [{ type: "number" }, { type: "string" }, { type: "boolean" }] },
     },
     key: {
-      type: "object", additionalProperties: false, required: ["track", "tap"],
-      properties: { track: { type: "string" }, tap: { type: "string", enum: ["postInsert", "postFader"] } },
+      type: "object", additionalProperties: false, required: ["tap"],
+      oneOf: [{ required: ["track"] }, { required: ["bus"] }, { required: ["return"] }],
+      properties: {
+        track: { type: "string", description: "track id to tap" },
+        bus: { type: "string", description: "bus id to tap" },
+        return: { type: "string", description: "return id to tap" },
+        tap: { type: "string", enum: ["postInsert", "postFader"] },
+      },
     },
   },
 }
@@ -236,8 +242,42 @@ export const SCORE_SCHEMA = {
   properties: {
     version: { const: 1 },
     bpm: { type: "integer", minimum: 30, maximum: 300 },
+    tempoMap: {
+      type: "array", maxItems: 1024,
+      items: {
+        type: "object", additionalProperties: false, required: ["atTick", "bpm"],
+        properties: {
+          atTick: { type: "integer", minimum: 0, maximum: MAX_TICK },
+          bpm: { type: "integer", minimum: 30, maximum: 300 },
+          curve: { type: "string", enum: ["step", "linear"], description: "bpm between this point and the next; default step" },
+        },
+      },
+    },
+    meterMap: {
+      type: "array", maxItems: 1024,
+      items: {
+        type: "object", additionalProperties: false, required: ["atTick", "numerator", "denominator"],
+        properties: {
+          atTick: { type: "integer", minimum: 0, maximum: MAX_TICK },
+          numerator: { type: "integer", minimum: 1, maximum: 32 },
+          denominator: { type: "integer", enum: [1, 2, 4, 8, 16, 32] },
+        },
+      },
+    },
+    sections: {
+      type: "array", maxItems: 1024,
+      items: {
+        type: "object", additionalProperties: false, required: ["role", "startBar"],
+        properties: {
+          id: idString, name: { type: "string", minLength: 1, maxLength: 256 },
+          role: { type: "string", enum: ["intro", "verse", "prechorus", "chorus", "drop", "bridge", "breakdown", "outro", "interlude"] },
+          startBar: { type: "integer", minimum: 1, maximum: MAX_TICK, description: "1-based; first section should start at 1" },
+          energyTarget: { type: "number", minimum: 0, maximum: 1 },
+        },
+      },
+    },
     patterns: { type: "array", maxItems: 1024, items: patternSchema },
-    tracks: { type: "array", minItems: 1, maxItems: 16, items: trackSchema },
+    tracks: { type: "array", minItems: 1, maxItems: 128, items: trackSchema },
     devices: { type: "array", maxItems: 1024, items: deviceSchema },
     chains: { type: "array", maxItems: 1024, items: chainSchema },
     sends: { type: "array", maxItems: 1024, items: sendSchema },
@@ -437,7 +477,7 @@ export const tools: Record<string, McpTool> = {
       notes: { type: "array", items: noteSchema, minItems: 1, maxItems: 128 },
     } },
   },
-  layers: tool("Written register, shared DSP, pan, onset alignment and melodic motion. Optional [fromBar,untilBar) and up to 32 tracks.", {
+  layers: tool("Written register, shared DSP, pan, onset alignment and melodic motion. Optional [fromBar,untilBar) and up to 128 tracks.", {
     ...revision, "fromBar?": "integer", "untilBar?": "integer", "tracks?": "strings",
   }),
   contribution: tool("Hear A/B and measure master difference with and without one node (track, bus or return ID) or insert effect (device ID). Choose at most 8 seconds. Deterministic plugins only.", {
@@ -1681,11 +1721,13 @@ export class Soundloop {
         const sessionScore = p.read(revision)
         const bpm = sessionScore.bpm
         if (name === "fingerprint") {
-          const sectionBars = a.sectionBars as Array<number | { bar: number; role?: string }> | undefined
+          const sectionBars = (a.sectionBars as Array<number | { bar: number; role?: string }> | undefined)
+            ?? (sessionScore.sections?.length ? sectionBarsOf(sessionScore) : undefined)
           const key = digest(canonical({ revision, audioId, sectionBars }))
           const result = await this.analysis(p, `fingerprint:${key}`, `${key}.fingerprint.json`, async () => {
             const { channels, sampleRate } = await audio(p, audioId)
-            const grid = perception.fingerprintBars(channels, { sampleRate, bpm, bpmHint: bpm, sectionBars })
+            const grid = perception.fingerprintBars(channels, { sampleRate, bpm, bpmHint: bpm, sectionBars,
+              sections: sessionScore.sections, meter: meterAtTick(0, sessionScore) })
             return {
               revision, bpm: grid.bpm, beatsPerBar: grid.beatsPerBar, barMs: grid.barMs,
               bars: grid.bars, sections: grid.sections, boundaries: sectionBars ? "provided" : "estimated",
@@ -1715,12 +1757,14 @@ export class Soundloop {
         const audioId = a.audio as string
         const { channels, sampleRate } = await audio(p, audioId)
         if (!channels[0].length || channels.length > 2) throw Error("Review requires nonempty mono or stereo audio")
-        const { bpm } = p.read(revision)
+        const reviewScore = p.read(revision)
+        const { bpm } = reviewScore
         const sectionBarsRaw = a.sectionBars as Array<number | { bar: number; role?: string }> | undefined
-        const sectionBars = sectionBarsRaw as number[] | undefined
+        const sectionBars = sectionBarsRaw ?? (reviewScore.sections?.length ? sectionBarsOf(reviewScore) : undefined)
         const roles = sectionBarsRaw ? normalizeSectionBars(sectionBarsRaw, 4096) : undefined
         const roleByBar = new Map((roles ?? []).map((s) => [s.bar, s.role]))
-        const grid = perception.fingerprintBars(channels, { sampleRate, bpm, sectionBars: sectionBarsRaw })
+        const grid = perception.fingerprintBars(channels, { sampleRate, bpm, sectionBars,
+          sections: reviewScore.sections, meter: meterAtTick(0, reviewScore) })
         const { svg, png, waveform } = await renderSheet(channels, sampleRate, grid.sections)
         const vector = publish(p, Buffer.from(svg), "svg")
         const image = publish(p, png, "png")
@@ -1736,14 +1780,14 @@ export class Soundloop {
         warnings.push(...signal.warnings)
         for (const profile of translation.profiles)
           if (profile.warning) warnings.push(`${profile.name}: ${profile.warning}`)
-        const sectionNums = (roles ?? []).map((s) => s.bar)
+        const sectionNums = (sectionBars ?? []).map(b => typeof b === "number" ? b : b.bar)
         const impacts = sectionNums.slice(1).filter(bar =>
-          listening.barRange(bpm, sampleRate, bar, bar + 1).untilFrame <= channels[0].length
+          listening.barRange(reviewScore, sampleRate, bar, bar + 1).untilFrame <= channels[0].length
         ).map(bar => {
           const baselineBars = Math.min(3, bar - 1)
           const role = roleByBar.get(bar)
           const quietRole = role === "breakdown" || role === "outro" || role === "intro"
-          const r = listening.impact(channels, sampleRate, bpm, bar, "original", 0, baselineBars, quietRole)
+          const r = listening.impact(channels, sampleRate, reviewScore, bar, "original", 0, baselineBars, quietRole)
           for (const warning of r.warnings) warnings.push(`Bar ${bar}${role ? ` (${role})` : ""}: ${warning}`)
           return { bar, ...(role ? { role } : {}), baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,
             bassLiftDb: r.baseline.low.barLiftDb, warnings: r.warnings }
@@ -1769,7 +1813,7 @@ export class Soundloop {
         throw Error("phase requires two distinct track IDs")
       const bar = a.bar as number
       const sr = 48000
-      const at = listening.barRange(score.bpm, sr, bar, bar + 1).fromFrame
+      const at = listening.barRange(score, sr, bar, bar + 1).fromFrame
       const fromFrame = Math.max(0, at - 0.3 * sr)
       const result = await bounceDetailed(score, { fromFrame, untilFrame: at + 0.1 * sr, tap: ids[0],
         plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, sr) }, ids)
@@ -1783,7 +1827,7 @@ export class Soundloop {
       const ids = (a.tracks ?? all) as string[]
       if (ids.length < 2 || ids.length > 16 || new Set(ids).size !== ids.length || !ids.every(i => all.includes(i)))
         throw Error("masking requires 2–16 distinct track IDs")
-      const range = listening.barRange(score.bpm, 48000, a.fromBar as number, a.untilBar as number)
+      const range = listening.barRange(score, 48000, a.fromBar as number, a.untilBar as number)
       if (range.untilFrame - range.fromFrame > 16 * 48000) throw Error("Select at most 16 seconds for masking")
       const result = await bounceDetailed(score, { ...range, tap: ids[0], plugins: this.pluginRuntime(p),
         samples: samplerInputs(p, revision, 48000) }, ids)
@@ -1797,12 +1841,12 @@ export class Soundloop {
       const { channels, sampleRate } = await audio(p, audioId)
       const profile = (a.profile ?? "original") as string
       const audioStartBar = (a.audioStartBar ?? 1) as number
-      const origin = listening.barRange(score.bpm, sampleRate, audioStartBar, audioStartBar + 1).fromFrame
+      const origin = listening.barRange(score, sampleRate, audioStartBar, audioStartBar + 1).fromFrame
       const meta = { revision, audio: audioId, bpm: score.bpm, sampleRate, audioStartBar }
       if (name === "impact") {
         const role = a.role as string | undefined
         const quiet = a.quietSection === true || role === "breakdown" || role === "outro" || role === "intro"
-        const result = listening.impact(channels, sampleRate, score.bpm, a.bar as number, profile, origin, a.baselineBars as number | undefined, quiet)
+        const result = listening.impact(channels, sampleRate, score, a.bar as number, profile, origin, a.baselineBars as number | undefined, quiet)
         progress.record("impact", true, audioId)
         return { ...meta, ...(role ? { role } : {}), ...result }
       }
@@ -1816,7 +1860,7 @@ export class Soundloop {
       }
       const { fromFrame, untilFrame } = name === "translation" && from === undefined && until === undefined
         ? { fromFrame: 0, untilFrame: channels[0].length }
-        : listening.barRange(score.bpm, sampleRate, from, until, origin)
+        : listening.barRange(score, sampleRate, from, until, origin)
       if (name === "translation") {
         const result = listening.translation(channels, sampleRate, fromFrame, untilFrame)
         progress.record("translation", true, audioId)

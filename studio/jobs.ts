@@ -1,7 +1,7 @@
 // §6 render scheduler: content-addressed block cache, in-flight coalescing,
 // per-caller cancellation, bounded payload-free status history with resume-by-ID,
 // mix-graph invalidation and an LRU byte budget. Single writer; no persistence.
-import type { Score } from "./types.ts"
+import { keyNodeId, type Score } from "./types.ts"
 
 export interface Artifact { key: string; revision: string; frames: number; data: Uint8Array }
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled"
@@ -229,7 +229,7 @@ function dependents(score: Score): Edge {
     const owner = owners.get(d.id)
     if (owner) {
       add(d.id, owner)
-      if (d.key) add(d.key.track, owner)
+      if (d.key) add(keyNodeId(d.key), owner)
     }
   }
   for (const s of score.sends ?? []) add(s.from, s.to)

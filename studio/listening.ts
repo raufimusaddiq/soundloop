@@ -1,7 +1,7 @@
 // Bar-aligned production checks. Score positions are facts; levels are
 // measurements. Coincident notes and spectral overlap do not prove audibility.
 import { magnitudes } from "./perception.ts"
-import { expandScore, PPQ, tickToFrame } from "./score.ts"
+import { barAtTick, barStartTick, bpmAtTick, expandScore, PPQ, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
 import type { Score } from "./types.ts"
 
 const BAR = 4 * PPQ
@@ -9,14 +9,24 @@ const round = (x: number) => Math.round(x * 100) / 100
 type Level = number | null
 const delta = (a: Level, b: Level) => a === null || b === null ? null : round(b - a)
 const db = (power: number): Level => power > 0 ? round(10 * Math.log10(power)) : null
+type TempoScore = Pick<Score, "bpm" | "tempoMap" | "meterMap" | "sections">
 
-export function barRange(bpm: number, sr: number, fromBar: number, untilBar: number, origin = 0) {
+/** Resolve the (bpm | Score) form used by bar helpers. A bare number means
+ *  constant tempo in 4/4 (legacy behaviour); a Score carries tempoMap/meterMap. */
+function asScore(bpm: number | TempoScore): TempoScore {
+  return typeof bpm === "number" ? { bpm } : bpm
+}
+
+export function barRange(bpm: number | TempoScore, sr: number, fromBar: number, untilBar: number, origin = 0) {
   if (!Number.isSafeInteger(fromBar) || !Number.isSafeInteger(untilBar) || fromBar < 1 || untilBar <= fromBar)
     throw Error("Use 1-based bars with untilBar > fromBar (exclusive)")
-  const frame = (bar: number) => tickToFrame((bar - 1) * BAR, bpm, sr) - origin
+  const s = asScore(bpm)
+  const frame = (bar: number) => scoreTickToFrame(barStartTick(bar, s), s, sr) - origin
   if (frame(fromBar) < 0) throw Error("Requested bars precede the start of the WAV")
   return { fromFrame: frame(fromBar), untilFrame: frame(untilBar) }
 }
+
+export { barStartTick, barAtTick, sectionAtBar }
 
 function rms(ch: Float32Array[], start = 0, end = ch[0].length): Level {
   if (start < 0 || end > ch[0].length || end <= start) return null
@@ -104,15 +114,17 @@ function gapStart(ch: Float32Array[], sr: number, lo: number, end: number, thres
   return end - i >= sr * 0.05 ? i : end
 }
 
-export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number, profile = "original", origin = 0, baselineBars = 1, quietSection = false) {
+export function impact(ch: Float32Array[], sr: number, bpm: number | TempoScore, bar: number, profile = "original", origin = 0, baselineBars = 1, quietSection = false) {
   if (bar < 2) throw Error("impact requires bar >= 2 for a preceding bar")
   if (!Number.isSafeInteger(baselineBars) || baselineBars < 1) throw Error("baselineBars must be positive")
-  const { fromFrame, untilFrame } = barRange(bpm, sr, bar - baselineBars, bar + 1, origin)
-  const boundary = tickToFrame((bar - 1) * BAR, bpm, sr)
+  const s = asScore(bpm)
+  const { fromFrame, untilFrame } = barRange(s, sr, bar - baselineBars, bar + 1, origin)
+  const boundary = scoreTickToFrame(barStartTick(bar, s), s, sr)
   const { signal, start, offset } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
   const split = boundary - origin - start
   const filtered = bands(signal, sr)
-  const previous = tickToFrame((bar - 2) * BAR, bpm, sr) - origin - start
+  const previous = scoreTickToFrame(barStartTick(bar - 1, s), s, sr) - origin - start
+  const section = sectionAtBar(s, bar)
   const bars = compareWindows(filtered, previous, split, untilFrame - start)
   const downbeat = attack(filtered, sr, split)
   const threshold = Math.max(-60, (rms(signal, offset, split) ?? -Infinity) - 20)
@@ -127,21 +139,19 @@ export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number,
   if (gapMs) warnings.push(`Downbeat follows a ${gapMs} ms gap. Judge sustained lift using baseline, not the raw downbeat delta.`)
   if (baseline.full.before === null) warnings.push("No active baseline. Include more build bars.")
   if (bars.full.after === null) warnings.push("Silent destination bar")
-  // Intentional quiet sections (breakdown/outro/intro via sectionBars roles)
-  // must not raise lift warnings.
-  if (!quietSection) {
-    if (bars.full.deltaDb !== null && bars.full.deltaDb <= 0) warnings.push("Destination bar is no louder than the preceding bar")
-    if (downbeat.full.deltaDb !== null && downbeat.full.deltaDb <= 0) warnings.push("No full-band attack lift at the downbeat")
-    if (downbeat.low.deltaDb !== null && downbeat.low.deltaDb <= 0) warnings.push("No bass attack lift; check the buildup and tails")
-  }
-  return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat,
-    baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, warnings }
+  if (bars.full.deltaDb !== null && bars.full.deltaDb <= 0) warnings.push("Destination bar is no louder than the preceding bar")
+  if (downbeat.full.deltaDb !== null && downbeat.full.deltaDb <= 0) warnings.push("No full-band attack lift at the downbeat")
+  if (downbeat.low.deltaDb !== null && downbeat.low.deltaDb <= 0) warnings.push("No bass attack lift; check the buildup and tails")
+  const quietRole = quietSection || section?.role === "intro" || section?.role === "breakdown" || section?.role === "outro" || section?.role === "interlude"
+  const filteredWarnings = quietRole ? warnings.filter(w => !w.includes("no louder") && !w.includes("attack lift")) : warnings
+  return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat, sectionRole: section?.role ?? null,
+    baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, warnings: filteredWarnings }
 }
 
 export function transients(score: Score, ch: Float32Array[], sr: number, track: string,
   fromBar: number, untilBar: number, profile = "original", origin = 0,
   options: { excludeEntry?: boolean; skipGaps?: boolean; summaryOnly?: boolean } = {}) {
-  const { fromFrame, untilFrame } = barRange(score.bpm, sr, fromBar, untilBar, origin)
+  const { fromFrame, untilFrame } = barRange(score, sr, fromBar, untilBar, origin)
   const { signal, start } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
   const part = expandScore(score).find(t => t.id === track)
   if (!part) throw Error(`Unknown track: ${track}`)
@@ -151,13 +161,13 @@ export function transients(score: Score, ch: Float32Array[], sr: number, track: 
   const threshold = Math.max(-60, (rms(signal, fromFrame - start) ?? -Infinity) - 20)
   let skipped = 0
   for (const n of part.notes) {
-    const frame = tickToFrame(n.at, score.bpm, sr) - origin
+    const frame = scoreTickToFrame(n.at, score, sr) - origin
     if (frame >= fromFrame && frame < untilFrame) onsets.set(n.at, Math.max(n.velocity, onsets.get(n.at) ?? 0))
   }
   if (onsets.size > (options.summaryOnly ? 2048 : 256)) throw Error("Select a shorter range or request summaryOnly")
   const hits = Array.from(onsets).flatMap(([tick, velocity]) => {
-    const frame = tickToFrame(tick, score.bpm, sr)
-    const bar = 1 + Math.floor(tick / BAR)
+    const frame = scoreTickToFrame(tick, score, sr)
+    const bar = barAtTick(tick, score)
     const measured = attack(filtered, sr, frame - origin - start)
     const afterGap = measured.full.before !== null && measured.full.before < threshold
     if ((options.excludeEntry && bar === fromBar) || (options.skipGaps && afterGap)) {
@@ -225,8 +235,8 @@ export function phase(a: Float32Array[], b: Float32Array[], sr: number, at: numb
 export function arrangement(score: Score, fromBar: number, untilBar: number, againstBar: number) {
   const length = untilBar - fromBar
   if (length > 32) throw Error("Compare at most 32 bars")
-  barRange(score.bpm, 48000, fromBar, untilBar)
-  barRange(score.bpm, 48000, againstBar, againstBar + length)
+  barRange(score, 48000, fromBar, untilBar)
+  barRange(score, 48000, againstBar, againstBar + length)
   if (fromBar === againstBar) throw Error("Compare two different section starts")
   const tracks = expandScore(score)
   const solo = score.tracks.some(t => t.solo)
@@ -234,7 +244,7 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
     const t = score.tracks[i]
     if (t.mute || (solo && !t.solo)) return []
     const phrase = (bar: number) => {
-      const lo = (bar - 1) * BAR, hi = lo + length * BAR
+      const lo = barStartTick(bar, score), hi = barStartTick(bar + length, score)
       return track.notes.filter(n => n.at < hi && n.at + n.duration > lo)
         .map(n => [n.at - lo, n.duration, n.pitch, n.velocity])
     }
@@ -257,13 +267,15 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
 /** Describe written parts rather than inferring performers from track names.
  * One representative pitch per attack keeps chords from inflating synchrony. */
 export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: string[]) {
-  if (untilBar !== undefined) barRange(score.bpm, 48000, fromBar, untilBar)
+  if (untilBar !== undefined) barRange(score, 48000, fromBar, untilBar)
   if (!Number.isSafeInteger(fromBar) || fromBar < 1) throw Error("fromBar must be a positive integer")
-  if (tracks && (!tracks.length || tracks.length > 32 || new Set(tracks).size !== tracks.length ||
-    !tracks.every(id => score.tracks.some(t => t.id === id)))) throw Error("Choose 1..32 distinct track IDs")
-  const start = (fromBar - 1) * BAR, end = untilBar === undefined ? Infinity : (untilBar - 1) * BAR
+  if (tracks && (!tracks.length || tracks.length > 128 || new Set(tracks).size !== tracks.length ||
+    !tracks.every(id => score.tracks.some(t => t.id === id)))) throw Error("Choose 1..128 distinct track IDs")
+  const start = barStartTick(fromBar, score), end = untilBar === undefined ? Infinity : barStartTick(untilBar, score)
   const solo = score.tracks.some(t => t.solo)
-  const tolerance = Math.round(0.035 * PPQ * score.bpm / 60)
+  const tolerance = Math.max(1, Math.round(0.035 * PPQ * bpmAtTick(start, score) / 60))
+  const section = sectionAtBar(score, fromBar)
+  const doublingRole = section?.role === "chorus" || section?.role === "drop"
   const devices = new Map(score.devices?.map(d => [d.id, d]))
   const chains = new Map(score.chains?.map(c => [c.owner, c.order]))
   const frozen: string[] = []
@@ -290,7 +302,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     return [{ attacks, source, row }]
   })
   const pairs = []
-  const selected = parts.slice(0, 32)
+  const selected = parts.slice(0, 128)
   for (const [i, a] of selected.entries()) for (const b of selected.slice(i + 1)) {
     let j = 0, matched = 0, unison = 0, parallel = 0, contrary = 0, stationary = 0
     let prevA = -1, prevB = -1
@@ -313,12 +325,13 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     pairs.push({ a: a.row.id, b: b.row.id, commonSource, matched, unison,
       sharedAttackFraction: round(2 * matched / Math.max(1, a.attacks.length + b.attacks.length)),
       sameDirection: parallel, oppositeDirection: contrary, stationary,
+      intentionalDoubling: doublingRole ? true : undefined,
       sharedSemitones: Math.max(0, Math.min(a.row.high, b.row.high) - Math.max(a.row.low, b.row.low) + 1) })
   }
   pairs.sort((a, b) => Number(b.commonSource) - Number(a.commonSource) || b.sharedAttackFraction - a.sharedAttackFraction)
-  return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen,
-    parts: selected.map(p => p.row), pairs: pairs.slice(0, 32), truncated: parts.length > 32 || pairs.length > 32,
-    method: "Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition." }
+  return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen, sectionRole: section?.role ?? null,
+    parts: selected.map(p => p.row), pairs: pairs.slice(0, 128), truncated: parts.length > 128 || pairs.length > 128,
+    method: "Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
 }
 
 // Compare time-coincident energy, rather than comparing whole-song spectra.
