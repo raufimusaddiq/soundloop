@@ -627,6 +627,8 @@ export interface RenderMemoryPlan {
   cachePendingBytes: number
   delayBytes: number
   stateBytes: number
+  sampleBytes: number
+  streamBytes: number
   dslBytes: number
   pluginBytes: number
   effectBytes: number
@@ -687,17 +689,63 @@ function estimateCachePendingBytes(
   return bytes
 }
 
-function stockEffectBytes(type: string, params: Record<string, unknown>, sr: number, bpm: number): number {
+function estimateSampleBytes(samples: Map<string, [Float32Array, Float32Array]> | undefined): number {
+  if (!samples || samples.size === 0) return 0
+  const buffers = new Set<ArrayBufferLike>()
+  for (const pair of samples.values())
+    for (const channel of pair)
+      if (channel?.buffer) buffers.add(channel.buffer)
+  let bytes = 0
+  for (const buffer of buffers) bytes += buffer.byteLength
+  return bytes
+}
+
+/** Per-tap TapMetricsAccumulator residency: two channel rings plus block powers. */
+function estimateTapMetricsBytes(tapCount: number, sr: number, frames: number): number {
+  if (tapCount <= 0) return 0
+  const lufsBlock = Math.max(1, Math.floor(0.4 * sr))
+  const lufsHop = Math.max(1, Math.floor(lufsBlock / 4))
+  const powers = frames >= lufsBlock ? Math.floor((frames - lufsBlock) / lufsHop) + 1 : 0
+  return tapCount * (2 * (TRUE_PEAK_TAPS * 4 + lufsBlock * 8) + powers * 8)
+}
+
+function delayTimeMs(value: unknown, bpm: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value
+  if (typeof value === "string") {
+    try { return divisionMs(value, bpm) } catch { /* invalid falls back below */ }
+  }
+  return 250
+}
+
+function delayAllocationBytes(ms: number, sr: number): number {
+  const frames = Math.min(10 * sr, Math.max(1, Math.round((ms * sr) / 1000)))
+  return 2 * (frames + 1) * 4
+}
+
+function stockEffectBytes(
+  type: string,
+  params: Record<string, unknown>,
+  sr: number,
+  bpm: number,
+  automation: readonly Lane[] = [],
+): number {
   const num = (k: string, d: number): number =>
     typeof params[k] === "number" && Number.isFinite(params[k]) ? params[k] as number : d
   const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
   switch (type) {
     case "stock.delay": {
       const p = resolveParams(type, params as never)
-      const t = p.time
-      const ms = typeof t === "string" ? divisionMs(t, bpm) : typeof t === "number" ? t : 250
-      const frames = clamp(Math.round((ms * sr) / 1000), 1, 10 * sr)
-      return 2 * (frames + 1) * 4
+      const spec = describe(type)!.params.find((x) => x.name === "time")!
+      let maxMs = delayTimeMs(p.time, bpm)
+      for (const lane of automation) {
+        if (lane.parameter !== "time") continue
+        for (const pt of lane.points ?? []) {
+          if (!Number.isFinite(pt.value)) continue
+          const ms = mapLaneValue({ lane, spec, frames: [] }, pt.value)
+          if (ms > maxMs) maxMs = ms
+        }
+      }
+      return delayAllocationBytes(maxMs, sr)
     }
     case "stock.reverb": {
       const scaleMax = (sr / 44100) * 1.05
@@ -729,11 +777,14 @@ function estimateDeviceMemory(
   let dslBytes = 0
   let pluginBytes = 0
   let effectBytes = 0
-  const add = (gd: { type: string; params: Record<string, unknown>; source?: string }, factor: number): void => {
+  const add = (
+    gd: { type: string; params: Record<string, unknown>; source?: string; automation?: readonly Lane[] },
+    factor: number,
+  ): void => {
     if (gd.type === "dsl") {
       try {
         const r = compileDsl(gd.source ?? "")
-        if (r.ok) dslBytes += r.compiled.layout.memoryBytes * factor
+        if (r.ok) dslBytes += r.compiled.layout.pages * 65536 * factor
       } catch { /* validated elsewhere */ }
       return
     }
@@ -741,7 +792,7 @@ function estimateDeviceMemory(
       pluginBytes += SAB_BYTES * factor
       return
     }
-    effectBytes += stockEffectBytes(gd.type, gd.params, sr, bpm) * factor
+    effectBytes += stockEffectBytes(gd.type, gd.params, sr, bpm, gd.automation) * factor
   }
   for (const node of graph.nodes) {
     const feedsKey = node.silent && graph.edges.some((e) => e.via === "sidechain" && e.from === node.id && e.active)
@@ -764,20 +815,24 @@ function planMemory(
   cache: StemCache | undefined,
   plugins: PluginRuntimeOptions | undefined,
   retainTaps = true,
+  samples?: Map<string, [Float32Array, Float32Array]>,
+  streamMetrics = false,
 ): RenderMemoryPlan {
   const perTapBytes = plan.frames * 8
   const cacheResidentBytes = cache?.residentBytes ?? 0
   const cachePendingBytes = estimateCachePendingBytes(cache, keys, end)
   const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
+  const sampleBytes = estimateSampleBytes(samples)
+  const streamBytes = streamMetrics ? estimateTapMetricsBytes(tapIds.length, plan.sampleRate, plan.frames) : 0
   const devices = estimateDeviceMemory(graph, plan.sampleRate, plan.bpm, plugins)
-  const fixedBytes = cacheResidentBytes + cachePendingBytes + delayBytes + stateBytes + devices.deviceBytes
+  const fixedBytes = cacheResidentBytes + cachePendingBytes + delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes
   const tapBytes = tapIds.length * perTapBytes
-  const totalBytes = fixedBytes + tapBytes
+  const totalBytes = fixedBytes + (retainTaps ? tapBytes : 0)
   const breakdown =
     `output ${perTapBytes}, cache resident ${cacheResidentBytes} + pending ${cachePendingBytes}, ` +
-    `delay lines ${delayBytes}, state ${stateBytes}, dsl ${devices.dslBytes}, ` +
-    `plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}`
+    `delay lines ${delayBytes}, state ${stateBytes}, samples ${sampleBytes}, streaming ${streamBytes}, ` +
+    `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}`
   if (tapIds.length > 0 && fixedBytes > MAX_OUTPUT_BYTES) {
     throw renderMemoryError(
       `render memory budget exceeded: fixed render memory ${fixedBytes} bytes (${breakdown}) > ${MAX_OUTPUT_BYTES} bytes`,
@@ -791,7 +846,7 @@ function planMemory(
   }
   const batches: string[][] = []
   const batchBytes: number[] = []
-  if (tapIds.length > 0 && fixedBytes <= MAX_OUTPUT_BYTES) {
+  if (retainTaps && tapIds.length > 0 && fixedBytes <= MAX_OUTPUT_BYTES) {
     const perBatch = perTapBytes > 0
       ? Math.max(1, Math.floor((MAX_OUTPUT_BYTES - fixedBytes) / perTapBytes))
       : tapIds.length
@@ -812,6 +867,8 @@ function planMemory(
     cachePendingBytes,
     delayBytes,
     stateBytes,
+    sampleBytes,
+    streamBytes,
     dslBytes: devices.dslBytes,
     pluginBytes: devices.pluginBytes,
     effectBytes: devices.effectBytes,
@@ -841,7 +898,13 @@ interface RenderPrep {
   memory: RenderMemoryPlan
 }
 
-function prepareRender(score: Score, options: BounceOptions, extraTaps: string[], retainTaps = true): RenderPrep {
+function prepareRender(
+  score: Score,
+  options: BounceOptions,
+  extraTaps: string[],
+  retainTaps = true,
+  streamMetrics = false,
+): RenderPrep {
   const basePlan = bouncePlan(score, options)
   const sr = basePlan.sampleRate
   const pluginOpts = options.plugins ? { ...options.plugins, sampleRate: sr } : undefined
@@ -857,7 +920,9 @@ function prepareRender(score: Score, options: BounceOptions, extraTaps: string[]
   const firstByTap = new Map(tapIds.map((id): [string, number] => [id, plan.fromFrame + tapLatency.get(id)!]))
   const end = plan.untilFrame + maxLatency
   const keys = options.cache ? stemKeys(score, graph, sr, end, pluginOpts) : new Map<string, string>()
-  const memory = planMemory(graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps)
+  const memory = planMemory(
+    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics,
+  )
   return {
     score, options, basePlan, graph, nodeById, pluginOpts, tapIds, tapLatency,
     maxLatency, plan, firstByTap, end, keys, memory,
@@ -1444,7 +1509,7 @@ export async function analyzeTapMetrics(
   const sr = options.sampleRate ?? DEFAULT_SAMPLE_RATE
   const accumulators = new Map<string, TapMetricsAccumulator>()
   options.signal?.throwIfAborted()
-  const prep = prepareRender(score, options, taps, false)
+  const prep = prepareRender(score, options, taps, false, true)
   const telemetry = await runRender(prep, (tap, channels) => {
     let acc = accumulators.get(tap)
     if (!acc) {
@@ -1465,21 +1530,34 @@ export async function analyzeTapMetrics(
   return { plan: prep.plan, memory: prep.memory, telemetry, taps: metrics }
 }
 
-function assertNoNondeterministicPlugins(graph: CompiledGraph, plugins: PluginRuntimeOptions | undefined): void {
+function pluginDeterminism(entry: unknown): "deterministic" | "nondeterministic" | "unknown" {
+  if (typeof entry !== "object" || entry === null) return "unknown"
+  const record = entry as Record<string, unknown>
+  const features = Array.isArray(record.features)
+    ? record.features.filter((f): f is string => typeof f === "string")
+    : []
+  if (record.nondeterministic === true || record.deterministic === false ||
+      features.some((f) => /nondeterministic/i.test(f)))
+    return "nondeterministic"
+  if (record.deterministic === true || record.bitExact === true ||
+      features.some((f) => /^(deterministic|bit[-_ ]?exact)$/i.test(f.trim())))
+    return "deterministic"
+  return "unknown"
+}
+
+function assertMultiPassPluginsDeterministic(graph: CompiledGraph, plugins: PluginRuntimeOptions | undefined): void {
   for (const node of graph.nodes) for (const gd of node.inserts) {
     if (gd.type !== "plugin") continue
-    const entry = plugins?.inventory?.plugins.find((p) => p.id === gd.plugin) as
-      | (Record<string, unknown> & { features?: string[] })
-      | undefined
-    const features = entry?.features ?? []
-    const marked = entry?.nondeterministic === true || entry?.deterministic === false ||
-      features.some((f) => /nondeterministic/i.test(f))
-    if (marked) {
-      throw Object.assign(
-        new Error(`multi-pass tap analysis rejected: plugin ${gd.plugin ?? "?"} (device ${gd.id}) is marked nondeterministic`),
-        { code: "NONDETERMINISTIC_MULTIPASS" },
-      )
-    }
+    const entry = plugins?.inventory?.plugins.find((p) => p.id === gd.plugin)
+    const status = pluginDeterminism(entry)
+    if (status === "deterministic") continue
+    const reason = status === "nondeterministic"
+      ? "is marked nondeterministic"
+      : "is not positively established deterministic"
+    throw Object.assign(
+      new Error(`multi-pass tap analysis rejected: plugin ${gd.plugin ?? "?"} (device ${gd.id}) ${reason}`),
+      { code: "NONDETERMINISTIC_MULTIPASS" },
+    )
   }
 }
 
@@ -1495,9 +1573,10 @@ export async function analyzeEachTap(
   const base = bouncePlan(score, options)
   const pluginOpts = options.plugins ? { ...options.plugins, sampleRate: base.sampleRate } : undefined
   const graph = compileGraph(score, pluginOpts)
-  assertNoNondeterministicPlugins(graph, pluginOpts)
+  const distinctTaps = new Set(taps)
+  if (distinctTaps.size > 1) assertMultiPassPluginsDeterministic(graph, pluginOpts)
   let plan = base
-  for (const id of new Set(taps)) {
+  for (const id of distinctTaps) {
     const rendered = await bounceDetailed(score, { ...options, tap: id })
     plan = rendered.plan
     await consumer(id, rendered.channels, rendered.plan)
