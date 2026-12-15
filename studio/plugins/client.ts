@@ -12,7 +12,7 @@ import {
   DEFAULT_STARTUP_TIMEOUT_MS,
   MAX_BLOCK_FRAMES, REQ_MAX, PluginError,
   type Bridge, type PluginErrorCode, type PluginExtensions, type PluginInfo, type PluginParamInfo,
-  type PluginPortInfo, type PluginPorts,
+  type PluginPortInfo, type PluginPorts, type PluginPreset,
 } from "./protocol.ts"
 import { defaultHostPath } from "./build.ts"
 import { assertTrustedBinary, type Inventory } from "./scan.ts"
@@ -291,10 +291,21 @@ export class PluginWorker {
     events: Record<string, unknown>[],
     params: { id: number; value: number }[],
     paramEvents: { id: number; value: number; offset: number }[] = [],
+    transport?: Record<string, unknown>,
   ): void {
     if (!Number.isInteger(frames) || frames < 1 || frames > MAX_BLOCK_FRAMES)
       this.fail("BAD_REQUEST", `frames must be 1..${MAX_BLOCK_FRAMES}`)
-    this.call("process", { frames, events, params, paramEvents }, { left, right, frames })
+    this.call("process", { frames, events, params, paramEvents, ...(transport ? { transport } : {}) }, { left, right, frames })
+  }
+
+  /** Native CLAP presets of the loaded binary (CLAP preset discovery). */
+  presets(plugin?: string): { supported: boolean; presets: PluginPreset[] } {
+    return this.call("list_presets", plugin ? { plugin } : {})
+  }
+
+  /** Load a discovered native preset via CLAP_EXT_PRESET_LOAD `from_location`. */
+  loadPreset(p: { kind?: number; location?: string; loadKey: string }): void {
+    this.call("load_preset", { kind: p.kind ?? 1, location: p.location, loadKey: p.loadKey })
   }
 
   saveState(): string {
@@ -389,6 +400,10 @@ export interface PluginDevice extends Device {
   describeParams(): PluginParamInfo[]
   saveState(): string
   loadState(state: string): void
+  /** Native CLAP presets of this plugin (CLAP preset discovery). */
+  listPresets(): { supported: boolean; presets: PluginPreset[] }
+  /** Load a discovered native preset by load key; refreshes cached params. */
+  loadPreset(p: { kind?: number; location?: string; loadKey: string }): void
   verifyBinary(): void
   dispose(): void
   readonly disposed: boolean
@@ -398,6 +413,18 @@ function pluginIdOf(entry: PluginDeviceEntry): string {
   const id = String(entry.id ?? "")
   if (id.startsWith("clap:")) return id.slice(5)
   return entry.pluginId ?? id
+}
+
+/** Process-request event record: note fields, cc fields or pitch bend, plus offset. */
+interface WireEvent {
+  offset: number
+  pitch?: number
+  velocity?: number
+  durationFrames?: number
+  cc?: number
+  value?: number
+  pitchBend?: number
+  [key: string]: unknown
 }
 
 /**
@@ -496,7 +523,7 @@ export function createPluginDevice(
         if (frames === 0) return
         if (!Number.isInteger(frames) || frames > maxFrames)
           throw new PluginError("BAD_REQUEST", `[device ${deviceId}] block ${frames} exceeds max ${maxFrames}`, errInfo)
-        const events: { offset: number; pitch: number; velocity: number; durationFrames: number }[] = []
+        const events: WireEvent[] = []
         const evs: DeviceEvent[] | undefined = context?.events
         if (evs && evs.length) {
           for (const ev of evs) {
@@ -505,14 +532,36 @@ export function createPluginDevice(
             // and every later one. Reject here, before any dispatch.
             if (typeof ev.offset !== "number" || !Number.isFinite(ev.offset))
               throw new PluginError("BAD_REQUEST", `[device ${deviceId}] note offset must be finite`, errInfo)
-            events.push({
-              offset: Math.min(frames - 1, Math.max(0, Math.round(ev.offset))),
-              pitch: Math.round(ev.pitch),
-              velocity: Math.round(ev.velocity),
-              durationFrames: Math.max(0, Math.round(ev.durationFrames)),
-            })
+            const offset = Math.min(frames - 1, Math.max(0, Math.round(ev.offset)))
+            if ("cc" in ev) {
+              if (typeof ev.value !== "number" || !Number.isFinite(ev.value))
+                throw new PluginError("BAD_REQUEST", `[device ${deviceId}] cc ${ev.cc} value must be finite`, errInfo)
+              events.push({ offset, cc: Math.round(Math.min(127, Math.max(0, ev.cc))), value: Math.round(Math.min(127, Math.max(0, ev.value))) })
+            } else if ("pitchBend" in ev) {
+              if (typeof ev.pitchBend !== "number" || !Number.isFinite(ev.pitchBend))
+                throw new PluginError("BAD_REQUEST", `[device ${deviceId}] pitch bend must be finite`, errInfo)
+              events.push({ offset, pitchBend: Math.min(12, Math.max(-12, ev.pitchBend)) })
+            } else {
+              events.push({
+                offset,
+                pitch: Math.round(ev.pitch),
+                velocity: Math.round(ev.velocity),
+                durationFrames: Math.max(0, Math.round(ev.durationFrames)),
+              })
+            }
           }
         }
+        const t = context?.transport
+        const transport = t ? {
+          bpm: t.bpm,
+          songPosBeats: t.songPosBeats,
+          songPosSeconds: t.songPosSeconds,
+          barStartBeats: t.barStartBeats,
+          barNumber: t.barNumber,
+          tsigNum: t.tsigNum,
+          tsigDenom: t.tsigDenom,
+          playing: t.playing !== false,
+        } : undefined
         const paramEvents: { id: number; value: number }[] = []
         for (const [id, value] of pending) paramEvents.push({ id, value })
         const timedParamEvents: { id: number; value: number; offset: number }[] = []
@@ -553,7 +602,7 @@ export function createPluginDevice(
           events.sort((a, b) => a.offset - b.offset)
         }
         if (!ends.length) {
-          worker.process(left, right, frames, events, paramEvents, timedParamEvents)
+          worker.process(left, right, frames, events, paramEvents, timedParamEvents, transport)
         } else {
           let start = 0, note = 0, param = 0
           for (const end of [...ends, frames]) {
@@ -561,9 +610,11 @@ export function createPluginDevice(
             while (note < events.length && events[note].offset < end) note++
             while (param < timedParamEvents.length && timedParamEvents[param].offset < end) param++
             const relative = <T extends { offset: number }>(e: T) => ({ ...e, offset: e.offset - start })
+            // ponytail: block-level transport repeats on every sub-block; add
+            // per-sample transport interpolation if sub-blocks ever diverge.
             worker.process(left.subarray(start, end), right.subarray(start, end), end - start,
               events.slice(ns, note).map(relative), start === 0 ? paramEvents : [],
-              timedParamEvents.slice(ps, param).map(relative))
+              timedParamEvents.slice(ps, param).map(relative), transport)
             start = end
           }
         }
@@ -620,6 +671,20 @@ export function createPluginDevice(
           p[pinfo.id] = pinfo.current
         }
       },
+      listPresets(): { supported: boolean; presets: PluginPreset[] } {
+        return worker.presets()
+      },
+      loadPreset(preset: { kind?: number; location?: string; loadKey: string }): void {
+        if (disposed) throw new PluginError("PLUGIN_CRASHED", `[device ${deviceId}] device disposed (phase=disposed; child not running (pid=none); bridge status=${Atomics.load(worker.bridge.ctrl, C_STATUS)}; elapsedMs=0)`, errInfo)
+        worker.loadPreset(preset)
+        pending.clear()
+        const refreshed = worker.params()
+        for (const pinfo of refreshed.params) {
+          const spec = byId.get(pinfo.id)
+          if (spec) spec.current = pinfo.current
+          p[pinfo.id] = pinfo.current
+        }
+      },
       dispose(): void {
         if (disposed) return
         disposed = true
@@ -634,4 +699,4 @@ export function createPluginDevice(
 }
 
 export { MAX_BLOCK_FRAMES }
-export type { PluginInfo, PluginParamInfo, PluginPortInfo, PluginPorts, PluginExtensions }
+export type { PluginInfo, PluginParamInfo, PluginPortInfo, PluginPorts, PluginExtensions, PluginPreset }

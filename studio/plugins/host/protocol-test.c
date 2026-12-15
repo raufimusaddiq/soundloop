@@ -41,7 +41,10 @@ static void append_json_escaped(char *buf, size_t cap, size_t *len, const char *
 }
 
 int main(int argc, char **argv) {
-  if (argc < 2) { fprintf(stderr, "usage: %s <clap-host> [badinit.clap] [badversion.clap]\n", argv[0]); return 2; }
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s <clap-host> [badinit.clap] [badversion.clap] [testsynth.clap] [testgain.clap]\n", argv[0]);
+    return 2;
+  }
   char input[16384];
   size_t len = 0;
   const char *bad[] = {
@@ -67,6 +70,37 @@ int main(int argc, char **argv) {
     append(input, sizeof(input), &len, "{\"op\":\"init\",\"path\":\"");
     append_json_escaped(input, sizeof(input), &len, argv[3]);
     append(input, sizeof(input), &len, "\",\"plugin\":\"soundloop.badversion\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
+  }
+  if (argc >= 5) {
+    /* testsynth: transport + MIDI CC/bend process, preset discovery + load. */
+    append(input, sizeof(input), &len, "{\"op\":\"init\",\"path\":\"");
+    append_json_escaped(input, sizeof(input), &len, argv[4]);
+    append(input, sizeof(input), &len, "\",\"plugin\":\"soundloop.testsynth\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"activate\",\"sampleRate\":48000,\"maxFrames\":64}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"list_presets\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"load_preset\",\"kind\":1,\"loadKey\":\"bright-lead\"}\n");
+    append(input, sizeof(input), &len,
+      "{\"op\":\"process\",\"frames\":4,"
+      "\"transport\":{\"bpm\":140,\"songPosBeats\":8.5,\"songPosSeconds\":3.642857142857,"
+      "\"barStartBeats\":8,\"barNumber\":2,\"tsigNum\":4,\"tsigDenom\":4,\"playing\":true},"
+      "\"events\":[{\"offset\":0,\"pitch\":60,\"velocity\":100,\"durationFrames\":2},"
+      "{\"offset\":1,\"cc\":64,\"value\":127},"
+      "{\"offset\":2,\"type\":\"pitch_bend\",\"pitchBend\":12}],"
+      "\"params\":[],\"paramEvents\":[]}\n");
+    append(input, sizeof(input), &len, "\x20\x00\x00\x00"); /* 4-byte LE length: 32 */
+    for (int i = 0; i < 32; i++) append(input, sizeof(input), &len, "\x00");
+    append(input, sizeof(input), &len, "{\"op\":\"save_state\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"deactivate\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
+  }
+  if (argc >= 6) {
+    /* testgain: no preset discovery factory -> supported:false empty list. */
+    append(input, sizeof(input), &len, "{\"op\":\"init\",\"path\":\"");
+    append_json_escaped(input, sizeof(input), &len, argv[5]);
+    append(input, sizeof(input), &len, "\",\"plugin\":\"soundloop.testgain\"}\n");
+    append(input, sizeof(input), &len, "{\"op\":\"list_presets\"}\n");
     append(input, sizeof(input), &len, "{\"op\":\"ping\"}\n");
   }
   append(input, sizeof(input), &len, "{\"op\":\"quit\"}\n");
@@ -159,12 +193,17 @@ int main(int argc, char **argv) {
   ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
   int bad_replies = 0, pongs = 0, load_failed = 0;
+  int supported_true = 0, supported_false = 0, bright = 0;
   for (char *line = strtok(out, "\n"); line; line = strtok(NULL, "\n")) {
     if (strstr(line, "\"code\":\"BAD_REQUEST\"")) bad_replies++;
     if (strstr(line, "\"pong\":true")) pongs++;
     if (strstr(line, "\"code\":\"LOAD_FAILED\"")) load_failed++;
+    if (strstr(line, "\"supported\":true")) supported_true++;
+    if (strstr(line, "\"supported\":false")) supported_false++;
+    if (strstr(line, "bright-lead")) bright++;
   }
-  int expect_pings = 6 + (argc >= 3 ? 1 : 0) + (argc >= 4 ? 1 : 0);
+  int expect_pings = 6 + (argc >= 3 ? 1 : 0) + (argc >= 4 ? 1 : 0) +
+                    (argc >= 5 ? 2 : 0) + (argc >= 6 ? 1 : 0);
   int expect_failed = 6;
   if (!ok || bad_replies < 6 || pongs < expect_pings || load_failed < (argc >= 3 ? 1 : 0) + (argc >= 4 ? 1 : 0)) {
     fprintf(stderr, "protocol test failed: status=%d bad=%d pongs=%d/%d load_failed=%d/%d\n%s\n",
@@ -176,6 +215,17 @@ int main(int argc, char **argv) {
     fprintf(stderr, "protocol test: expected %d BAD_REQUEST, got %d\n", expect_failed, bad_replies);
     return 1;
   }
-  printf("protocol-test ok (pongs=%d bad_request=%d load_failed=%d)\n", pongs, bad_replies, load_failed);
+  if (argc >= 5 && (supported_true < 1 || bright < 1)) {
+    fprintf(stderr, "protocol test: preset discovery/load missing (supported_true=%d bright=%d)\n%s\n",
+            supported_true, bright, out);
+    return 1;
+  }
+  if (argc >= 6 && supported_false < 1) {
+    fprintf(stderr, "protocol test: expected supported:false for testgain (got %d)\n%s\n",
+            supported_false, out);
+    return 1;
+  }
+  printf("protocol-test ok (pongs=%d bad_request=%d load_failed=%d supported=%d/%d bright=%d)\n",
+         pongs, bad_replies, load_failed, supported_true, supported_false, bright);
   return 0;
 }

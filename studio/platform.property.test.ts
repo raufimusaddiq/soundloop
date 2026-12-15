@@ -264,10 +264,12 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
       expect(byId.get("clap:soundloop.badlayout.channels")?.status).toBe("unsupported")
       expect(inv.blocklist.length).toBeGreaterThanOrEqual(3)
 
-      // Native protocol test against clap-host, badinit, and badversion.
+      // Native protocol test against clap-host, badinit, badversion, testsynth
+      // (transport/MIDI/presets) and testgain (no preset discovery).
       const ptExe = join(dir, process.platform === "win32" ? "protocol-test.exe" : "protocol-test")
       buildProtocolTest(ptExe)
-      const run = Bun.spawnSync([ptExe, built.host, built.plugins.badinit, built.plugins.badversion], {
+      const run = Bun.spawnSync([ptExe, built.host, built.plugins.badinit, built.plugins.badversion,
+        built.plugins.testsynth, built.plugins.testgain], {
         stdout: "pipe",
         stderr: "pipe",
       })

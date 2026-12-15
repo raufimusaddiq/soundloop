@@ -21,7 +21,7 @@ import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, S
 import { Packages, type Registry } from "./packages.ts"
 import { buildPlugins, hasCCompiler } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
-import { describePlugin, describePluginAll } from "./plugins/describe.ts"
+import { describePlugin, describePluginAll, describePresets, loadPluginPreset } from "./plugins/describe.ts"
 import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
 import { inventoryForHome, loadInventorySafe, readStateObjectSync, resolveVerified, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { listPlugins, scanPlugins as scanHostPlugins, type Inventory } from "./plugins/scan.ts"
@@ -526,6 +526,8 @@ export const tools: Record<string, McpTool> = {
   "plugins.scan": tool("Scan host-configured CLAP plugin directories (SOUNDLOOP_PLUGIN_PATH) into the host inventory; paths stay host-side"),
   "plugins.list": tool("List scanned plugins by query, format or kind, paged", { "query?": "string", "kind?": "string", "format?": "string", "offset?": "integer", "limit?": "integer" }),
   "plugins.describe": tool("Describe a plugin's parameters by plugin ID; query filters param id/name/module", { id: "string", "query?": "string", "offset?": "integer", "limit?": "integer" }),
+  "plugins.presets": tool("List native CLAP presets of a plugin by plugin ID via CLAP preset discovery; query filters preset names", { id: "string", "query?": "string" }),
+  "plugins.presetLoad": tool("Load a native preset (loadKey from plugins.presets) into a fresh plugin instance and report the resulting params", { id: "string", loadKey: "string" }),
   "plugins.state": tool("Instantiate a plugin device from the score and capture its state into the project object store (returns sha256 digest)", { ...session, device: "string" }),
   freeze: tool("Render a track tap through its chain to an asset, replace the track with a stock.sampler playing it, and keep the original chain in track.frozen", { ...change, track: "string" }),
   thaw: tool("Restore a frozen track's original clips, chain and device wiring", { ...change, track: "string" }),
@@ -1566,6 +1568,21 @@ export class Soundloop {
           offset: a.offset as number | undefined, limit: a.limit as number | undefined,
         })
         return projectPluginRecord(res, "plugin")
+      }
+      case "plugins.presets": {
+        const inv = this.pluginInventory()
+        const res = describePresets(a.id as string, {
+          inventory: inv, hostPath: this.pluginHostPath, trustedRoots: this.pluginRoots.length ? this.pluginRoots : inv.trustedRoots,
+        })
+        const q = (a.query as string | undefined)?.trim().toLowerCase()
+        const presets = q ? res.presets.filter((p) => p.name.toLowerCase().includes(q)) : res.presets
+        return { ...projectPluginRecord(res, "plugin"), presets }
+      }
+      case "plugins.presetLoad": {
+        const inv = this.pluginInventory()
+        return projectPluginRecord(loadPluginPreset(a.id as string, a.loadKey as string, {
+          inventory: inv, hostPath: this.pluginHostPath, trustedRoots: this.pluginRoots.length ? this.pluginRoots : inv.trustedRoots,
+        }), "plugin")
       }
       case "preset.list": return listPresets(this.presetsDir, a.query as string | undefined)
     }

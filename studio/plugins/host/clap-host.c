@@ -344,6 +344,10 @@ static double jnum(const JVal *o, const char *key, double def) {
   JVal *v = jget(o, key);
   return (v && v->type == J_NUM) ? v->num : def;
 }
+static int jbool(const JVal *o, const char *key, int def) {
+  JVal *v = jget(o, key);
+  return (v && v->type == J_BOOL) ? v->b : def;
+}
 
 /* ---- base64 -------------------------------------------------------------- */
 
@@ -405,6 +409,7 @@ union Ev {
   clap_event_header_t hdr;
   clap_event_note_t note;
   clap_event_param_value_t param;
+  clap_event_midi_t midi;
 };
 typedef struct PendingOff {
   int64_t time;
@@ -443,6 +448,10 @@ typedef struct HostState {
   uint32_t last_latency;
   int32_t next_note_id;
   int32_t last_note_id[128];
+  /* Musical transport, populated from every `process` request's `transport`
+   * object and passed to the plugin as clap_event_transport on every block. */
+  clap_event_transport_t tr;
+  int trPlaying;
 } HostState;
 
 static HostState H;
@@ -466,6 +475,19 @@ static void init_host_struct(void) {
   H.host.request_restart = host_request_restart;
   H.host.request_process = host_request_process;
   H.host.request_callback = host_request_callback;
+}
+
+/* Transport defaults: 120 bpm in 4/4 at song position 0 until the first
+ * `process` request carries a `transport` object; flags are set per block. */
+static void init_transport(void) {
+  memset(&H.tr, 0, sizeof(H.tr));
+  H.tr.header.size = sizeof(clap_event_transport_t);
+  H.tr.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  H.tr.header.type = CLAP_EVENT_TRANSPORT;
+  H.tr.tempo = 120.0;
+  H.tr.tsig_num = 4;
+  H.tr.tsig_denom = 4;
+  H.trPlaying = 0;
 }
 
 /* input event list */
@@ -750,15 +772,20 @@ static void print_ports(void) {
 }
 
 static void print_extensions(void) {
+  const int gui = H.plugin && H.plugin->get_extension &&
+                  H.plugin->get_extension(H.plugin, CLAP_EXT_GUI) != NULL;
+  const int presetLoad = H.plugin && H.plugin->get_extension &&
+                         H.plugin->get_extension(H.plugin, CLAP_EXT_PRESET_LOAD) != NULL;
   putchar('{');
-  printf("\"params\":%s,\"state\":%s,\"latency\":%s,\"audioPorts\":%s,\"notePorts\":%s,\"tail\":%s,\"gui\":%s",
+  printf("\"params\":%s,\"state\":%s,\"latency\":%s,\"audioPorts\":%s,\"notePorts\":%s,\"tail\":%s,\"gui\":%s,\"presetLoad\":%s",
          H.params ? "true" : "false",
          H.state ? "true" : "false",
          H.latency ? "true" : "false",
          H.audio_ports ? "true" : "false",
          H.note_ports ? "true" : "false",
          H.tail ? "true" : "false",
-         (H.plugin && H.plugin->get_extension && H.plugin->get_extension(H.plugin, CLAP_EXT_GUI)) ? "true" : "false");
+         gui ? "true" : "false",
+         presetLoad ? "true" : "false");
   putchar('}');
 }
 
@@ -1094,13 +1121,60 @@ static int op_process(const JVal *req) {
       double off = jnum(e, "offset", 0);
       if (off < 0) off = 0;
       if (off >= frames) off = frames - 1;
+      const char *type = jstr(e, "type");
+      /* Raw MIDI 1.0 3-byte events: control change and pitch bend. Recognized
+       * by "type" or by the presence of the cc/pitchBend field (the device
+       * path sends the bare field). Channel is fixed to 0 (ponytail: scores
+       * carry no channel; add one when scores do). */
+      const int isCc = (type && strcmp(type, "cc") == 0) || jget(e, "cc") != NULL;
+      const int isBend = (type && strcmp(type, "pitch_bend") == 0) || jget(e, "pitchBend") != NULL;
+      if (isCc) {
+        double cc = jnum(e, "cc", 0);
+        double val = jnum(e, "value", 0);
+        if (cc < 0) cc = 0;
+        if (cc > 127) cc = 127;
+        if (val < 0) val = 0;
+        if (val > 127) val = 127;
+        if (nev < MAX_EVENTS) {
+          union Ev *ev = &H.events[nev++];
+          memset(ev, 0, sizeof(*ev));
+          ev->midi.header.size = sizeof(clap_event_midi_t);
+          ev->midi.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+          ev->midi.header.type = CLAP_EVENT_MIDI;
+          ev->midi.header.time = (uint32_t)off;
+          ev->midi.port_index = 0;
+          ev->midi.data[0] = 0xB0;
+          ev->midi.data[1] = (uint8_t)cc;
+          ev->midi.data[2] = (uint8_t)val;
+        }
+        continue;
+      }
+      if (isBend) {
+        /* Wire pitch bend is semitones in [-12, 12]; encoded as 14-bit MIDI. */
+        double semis = jnum(e, "pitchBend", 0);
+        if (semis < -12) semis = -12;
+        if (semis > 12) semis = 12;
+        int v14 = (int)llround((semis + 12.0) * 16383.0 / 24.0);
+        if (nev < MAX_EVENTS) {
+          union Ev *ev = &H.events[nev++];
+          memset(ev, 0, sizeof(*ev));
+          ev->midi.header.size = sizeof(clap_event_midi_t);
+          ev->midi.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+          ev->midi.header.type = CLAP_EVENT_MIDI;
+          ev->midi.header.time = (uint32_t)off;
+          ev->midi.port_index = 0;
+          ev->midi.data[0] = 0xE0;
+          ev->midi.data[1] = (uint8_t)(v14 & 0x7F);
+          ev->midi.data[2] = (uint8_t)((v14 >> 7) & 0x7F);
+        }
+        continue;
+      }
       int key = (int)jnum(e, "pitch", 60);
       if (key < 0) key = 0;
       if (key > 127) key = 127;
       double vel = jnum(e, "velocity", 100) / 127.0;
       if (vel < 0) vel = 0;
       if (vel > 1) vel = 1;
-      const char *type = jstr(e, "type");
       int is_off = (type && strcmp(type, "note_off") == 0) || jnum(e, "kind", 0) == 1;
       int32_t note_id;
       if (is_off) {
@@ -1232,11 +1306,32 @@ static int op_process(const JVal *req) {
   abuf_out.channel_count = (uint32_t)(out_mono ? 1 : 2);
   abuf_out.constant_mask = 0;
 
+  /* Musical transport: merge the request's transport object into the sticky
+   * host transport, then hand it to the plugin on every process() call. */
+  JVal *trReq = jget(req, "transport");
+  if (trReq && trReq->type == J_OBJ) {
+    double bpmVal = jnum(trReq, "bpm", 0);
+    if (bpmVal > 0) H.tr.tempo = bpmVal;
+    H.tr.song_pos_beats = (clap_beattime)llround(jnum(trReq, "songPosBeats", 0) * (double)CLAP_BEATTIME_FACTOR);
+    H.tr.song_pos_seconds = (clap_sectime)llround(jnum(trReq, "songPosSeconds", 0) * (double)CLAP_SECTIME_FACTOR);
+    H.tr.bar_start = (clap_beattime)llround(jnum(trReq, "barStartBeats", 0) * (double)CLAP_BEATTIME_FACTOR);
+    H.tr.bar_number = (int32_t)llround(jnum(trReq, "barNumber", 0));
+    double tsigN = jnum(trReq, "tsigNum", 0), tsigD = jnum(trReq, "tsigDenom", 0);
+    if (tsigN > 0 && tsigD > 0) {
+      H.tr.tsig_num = (uint16_t)tsigN;
+      H.tr.tsig_denom = (uint16_t)tsigD;
+    }
+    H.trPlaying = jbool(trReq, "playing", 0);
+  }
+  H.tr.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE |
+               CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
+  if (H.trPlaying) H.tr.flags |= CLAP_TRANSPORT_IS_PLAYING;
+
   clap_process_t proc;
   memset(&proc, 0, sizeof(proc));
   proc.steady_time = block_start;
   proc.frames_count = frames;
-  proc.transport = NULL;
+  proc.transport = &H.tr;
   proc.audio_inputs = H.audio_in_ports > 0 ? &abuf_in : NULL;
   proc.audio_inputs_count = H.audio_in_ports > 0 ? 1 : 0;
   proc.audio_outputs = H.audio_out_ports > 0 ? &abuf_out : NULL;
@@ -1299,6 +1394,192 @@ static int op_set_param(const JVal *req) {
   if (H.params->get_value) H.params->get_value(H.plugin, (clap_id)pid, &cur);
   printf("{\"ok\":true,\"value\":%.17g}\n", cur);
   fflush(stdout);
+  return 0;
+}
+
+/* ---- preset discovery + load --------------------------------------------- */
+
+typedef struct PresetItem {
+  char *name;
+  char *loadKey;
+  char *plugin;
+  uint32_t flags;
+} PresetItem;
+
+typedef struct PresetReceiver {
+  clap_preset_discovery_metadata_receiver_t iface;
+  PresetItem *items;
+  int n, cap;
+} PresetReceiver;
+
+static void CLAP_ABI rec_on_error(const clap_preset_discovery_metadata_receiver_t *r, int32_t e, const char *m) {
+  (void)r; (void)e; (void)m;
+}
+static bool CLAP_ABI rec_begin_preset(const clap_preset_discovery_metadata_receiver_t *r,
+                                      const char *name, const char *load_key) {
+  PresetReceiver *rc = (PresetReceiver *)r;
+  if (rc->n >= rc->cap) {
+    if (rc->cap >= 256) return false;
+    int nc = rc->cap ? rc->cap * 2 : 16;
+    PresetItem *ni = realloc(rc->items, sizeof(PresetItem) * (size_t)nc);
+    if (!ni) return false;
+    rc->items = ni;
+    rc->cap = nc;
+  }
+  PresetItem *it = &rc->items[rc->n++];
+  it->name = name ? xstrdup(name) : NULL;
+  it->loadKey = load_key ? xstrdup(load_key) : NULL;
+  it->plugin = NULL;
+  it->flags = 0;
+  return true;
+}
+static void CLAP_ABI rec_add_plugin_id(const clap_preset_discovery_metadata_receiver_t *r,
+                                       const clap_universal_plugin_id_t *pid) {
+  PresetReceiver *rc = (PresetReceiver *)r;
+  if (rc->n > 0 && pid && pid->id) rc->items[rc->n - 1].plugin = xstrdup(pid->id);
+}
+static void CLAP_ABI rec_set_soundpack_id(const clap_preset_discovery_metadata_receiver_t *r, const char *s) {
+  (void)r; (void)s;
+}
+static void CLAP_ABI rec_set_flags(const clap_preset_discovery_metadata_receiver_t *r, uint32_t flags) {
+  PresetReceiver *rc = (PresetReceiver *)r;
+  if (rc->n > 0) rc->items[rc->n - 1].flags = flags;
+}
+static void CLAP_ABI rec_add_creator(const clap_preset_discovery_metadata_receiver_t *r, const char *s) {
+  (void)r; (void)s;
+}
+static void CLAP_ABI rec_set_description(const clap_preset_discovery_metadata_receiver_t *r, const char *s) {
+  (void)r; (void)s;
+}
+static void CLAP_ABI rec_set_timestamps(const clap_preset_discovery_metadata_receiver_t *r,
+                                        clap_timestamp c, clap_timestamp m) {
+  (void)r; (void)c; (void)m;
+}
+static void CLAP_ABI rec_add_feature(const clap_preset_discovery_metadata_receiver_t *r, const char *s) {
+  (void)r; (void)s;
+}
+static void CLAP_ABI rec_add_extra_info(const clap_preset_discovery_metadata_receiver_t *r,
+                                       const char *k, const char *v) {
+  (void)r; (void)k; (void)v;
+}
+
+#define MAX_DISCOVERY_LOCS 8
+typedef struct HostIndexer {
+  clap_preset_discovery_indexer_t iface;
+  struct { uint32_t kind; char *location; } locs[MAX_DISCOVERY_LOCS];
+  int nlocs;
+} HostIndexer;
+
+static bool CLAP_ABI ix_declare_filetype(const clap_preset_discovery_indexer_t *i,
+                                         const clap_preset_discovery_filetype_t *f) {
+  (void)i; (void)f;
+  return true;
+}
+static bool CLAP_ABI ix_declare_location(const clap_preset_discovery_indexer_t *i,
+                                         const clap_preset_discovery_location_t *loc) {
+  HostIndexer *ix = (HostIndexer *)i;
+  if (!loc || ix->nlocs >= MAX_DISCOVERY_LOCS) return false;
+  ix->locs[ix->nlocs].kind = loc->kind;
+  ix->locs[ix->nlocs].location = loc->location ? xstrdup(loc->location) : NULL;
+  ix->nlocs++;
+  return true;
+}
+static bool CLAP_ABI ix_declare_soundpack(const clap_preset_discovery_indexer_t *i,
+                                          const clap_preset_discovery_soundpack_t *s) {
+  (void)i; (void)s;
+  return true;
+}
+static const void *CLAP_ABI ix_get_extension(const clap_preset_discovery_indexer_t *i, const char *id) {
+  (void)i; (void)id;
+  return NULL;
+}
+
+static void init_receiver(PresetReceiver *rc) {
+  memset(rc, 0, sizeof(*rc));
+  rc->iface.receiver_data = rc;
+  rc->iface.on_error = rec_on_error;
+  rc->iface.begin_preset = rec_begin_preset;
+  rc->iface.add_plugin_id = rec_add_plugin_id;
+  rc->iface.set_soundpack_id = rec_set_soundpack_id;
+  rc->iface.set_flags = rec_set_flags;
+  rc->iface.add_creator = rec_add_creator;
+  rc->iface.set_description = rec_set_description;
+  rc->iface.set_timestamps = rec_set_timestamps;
+  rc->iface.add_feature = rec_add_feature;
+  rc->iface.add_extra_info = rec_add_extra_info;
+}
+
+static int op_list_presets(const JVal *req) {
+  const char *want = jstr(req, "plugin");
+  if (!H.entry) { write_err("NOT_LOADED", "no plugin binary loaded"); return 0; }
+  const clap_preset_discovery_factory_t *f =
+      (const clap_preset_discovery_factory_t *)H.entry->get_factory(CLAP_PRESET_DISCOVERY_FACTORY_ID);
+  if (!f || !f->count || f->count(f) == 0) {
+    write_json("{\"ok\":true,\"supported\":false,\"presets\":[]}");
+    return 0;
+  }
+  HostIndexer ix;
+  memset(&ix, 0, sizeof(ix));
+  ix.iface.clap_version = (clap_version_t)CLAP_VERSION_INIT;
+  ix.iface.name = "Soundloop";
+  ix.iface.vendor = "Soundloop";
+  ix.iface.declare_filetype = ix_declare_filetype;
+  ix.iface.declare_location = ix_declare_location;
+  ix.iface.declare_soundpack = ix_declare_soundpack;
+  ix.iface.get_extension = ix_get_extension;
+
+  PresetReceiver rc;
+  init_receiver(&rc);
+
+  uint32_t np = f->count(f);
+  for (uint32_t pi = 0; pi < np; pi++) {
+    const clap_preset_discovery_provider_descriptor_t *d = f->get_descriptor(f, pi);
+    if (!d || !d->id) continue;
+    const clap_preset_discovery_provider_t *prov = f->create(f, &ix.iface, d->id);
+    if (!prov) continue;
+    if (prov->init(prov))
+      for (int li = 0; li < ix.nlocs; li++)
+        prov->get_metadata(prov, ix.locs[li].kind, ix.locs[li].location, &rc.iface);
+    prov->destroy(prov);
+  }
+
+  fputs("{\"ok\":true,\"supported\":true,\"presets\":[", stdout);
+  int first = 1;
+  for (int i = 0; i < rc.n; i++) {
+    PresetItem *it = &rc.items[i];
+    if (want && *want && it->plugin && strcmp(it->plugin, want) != 0) continue;
+    if (!first) putchar(',');
+    first = 0;
+    putchar('{'); print_key("name"); print_json_str(it->name ? it->name : "");
+    putchar(','); print_key("loadKey"); print_json_str(it->loadKey ? it->loadKey : "");
+    printf(",\"flags\":%u", it->flags);
+    putchar(','); print_key("plugin"); print_json_str(it->plugin ? it->plugin : "");
+    putchar('}');
+  }
+  fputs("]}\n", stdout);
+  fflush(stdout);
+  for (int i = 0; i < rc.n; i++) {
+    free(rc.items[i].name); free(rc.items[i].loadKey); free(rc.items[i].plugin);
+  }
+  free(rc.items);
+  for (int i = 0; i < ix.nlocs; i++) free(ix.locs[i].location);
+  return 0;
+}
+
+static int op_load_preset(const JVal *req) {
+  if (!H.plugin) { write_err("NOT_LOADED", "no plugin loaded"); return 0; }
+  const clap_plugin_preset_load_t *pl =
+      (const clap_plugin_preset_load_t *)H.plugin->get_extension(H.plugin, CLAP_EXT_PRESET_LOAD);
+  if (!pl || !pl->from_location) { write_err("UNSUPPORTED", "no preset-load extension"); return 0; }
+  const char *key = jstr(req, "loadKey");
+  if (!key) { write_err("BAD_REQUEST", "missing loadKey"); return 0; }
+  double kind = jnum(req, "kind", 1); /* CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN */
+  const char *loc = jstr(req, "location");
+  if (!pl->from_location(H.plugin, (uint32_t)kind, loc, key)) {
+    write_err("STATE_FAILED", "preset load failed");
+    return 0;
+  }
+  write_json("{\"ok\":true}");
   return 0;
 }
 
@@ -1421,6 +1702,7 @@ int main(void) {
 #endif
   setvbuf(stdout, NULL, _IOFBF, 65536);
   init_host_struct();
+  init_transport();
   char *line = NULL;
   size_t cap = 0;
   for (;;) {
@@ -1466,6 +1748,8 @@ int main(void) {
     else if (strcmp(op, "set_param") == 0) op_set_param(req);
     else if (strcmp(op, "save_state") == 0) op_save_state();
     else if (strcmp(op, "load_state") == 0) op_load_state(req);
+    else if (strcmp(op, "list_presets") == 0) op_list_presets(req);
+    else if (strcmp(op, "load_preset") == 0) op_load_preset(req);
     else if (strcmp(op, "ping") == 0) write_json("{\"ok\":true,\"pong\":true}");
     else if (strcmp(op, "quit") == 0) {
       close_binary();

@@ -16,7 +16,7 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { createDevice, createScoreDevice, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
+import { createDevice, createScoreDevice, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -24,7 +24,7 @@ import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } fr
 import type { PluginDevice } from "./plugins/client.ts"
 import { SAB_BYTES } from "./plugins/protocol.ts"
 import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type Measure, type TapMetrics } from "./perception.ts"
-import { bpmAtTick, expandScore, scoreTickToFrame, tickToFrame, type ExpandedNote } from "./score.ts"
+import { barAtTick, barStartTick, bpmAtTick, expandScore, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote } from "./score.ts"
 import { keyNodeId, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 
@@ -1163,6 +1163,17 @@ async function runRender(
         if (now - lastYield >= YIELD_MS) { lastYield = now; await yieldToHost() }
       }
       const n = Math.min(BLOCK_FRAMES, end - blockStart)
+      // Musical transport for the block via score tempoMap/meterMap; CLAP
+      // instruments read it from clap_event_transport.
+      const tick = scoreFrameToTick(blockStart, score, sr)
+      const meter = meterAtTick(tick, score)
+      const bar = barAtTick(tick, score)
+      const songPosBeats = tick / 960
+      const transport: BlockTransport = {
+        bpm: bpmAtTick(tick, score), songPosBeats, songPosSeconds: scoreTickToSeconds(tick, score),
+        barStartBeats: barStartTick(bar, score) / 960, barNumber: bar - 1,
+        tsigNum: meter.numerator, tsigDenom: meter.denominator, playing: true,
+      }
       for (const id of graph.order) {
         const st = states.get(id)!
         const L = st.bufL.subarray(0, n)
@@ -1230,7 +1241,7 @@ async function runRender(
           }
           for (const pe of st.pipeline) {
             const paramEvents = deviceParamEvents(pe, blockStart, n)
-            const ctx: DeviceContext = { bpm, sample: st.sample }
+            const ctx: DeviceContext = { bpm, sample: st.sample, transport }
             if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
             const sc = pe.sidechain
             if (sc !== undefined) {
