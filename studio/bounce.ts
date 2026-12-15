@@ -16,7 +16,7 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { createDevice, createScoreDevice, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
+import { createDevice, createScoreDevice, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -24,7 +24,7 @@ import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } fr
 import type { PluginDevice } from "./plugins/client.ts"
 import { SAB_BYTES } from "./plugins/protocol.ts"
 import { truePeakAmplitude, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
-import { barAtTick, barStartTick, bpmAtTick, expandScore, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote } from "./score.ts"
+import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote } from "./score.ts"
 import { keyNodeId, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import { BandMeter } from "./spectral.ts"
@@ -300,13 +300,25 @@ function targetLanes(score: Score, _bpm: number, sr: number, kind: string, id: s
   const out: LaneState[] = []
   for (const lane of score.automation ?? []) {
     const t = lane.target
-    if (t === undefined || t.kind !== kind || t.id !== id) continue
+    if (t === undefined || t.kind !== kind || t.id !== id || isTrackControl(t.parameter)) continue
     const isGain = t.parameter === "gainDb"
     const spec: ParamSpec = {
       name: t.parameter, unit: isGain ? "dB" : "pan",
       min: isGain ? -96 : -1, max: isGain ? 24 : 1, def: 0, auto: true,
     }
     out.push({ lane, spec, frames: laneFrames(score, lane.points, sr), cursor: 0 })
+  }
+  return out
+}
+/** Track cc1/cc11/cc64/pitchBend lanes: sampled at control rate into controller events for the source instrument. */
+function controlLanes(score: Score, sr: number, id: string): CtrlLane[] {
+  const out: CtrlLane[] = []
+  for (const lane of score.automation ?? []) {
+    const t = lane.target
+    if (t?.kind !== "track" || t.id !== id || !isTrackControl(t.parameter)) continue
+    const c = CONTROL_SPEC[t.parameter]
+    const spec: ParamSpec = { name: t.parameter, unit: c.unit, min: c.min, max: c.max, def: c.def, auto: true }
+    out.push({ ls: { lane, spec, frames: laneFrames(score, lane.points, sr), cursor: 0 }, parameter: t.parameter, last: undefined })
   }
   return out
 }
@@ -343,7 +355,13 @@ interface ScheduledNote {
   dur: number
   pitch: number
   velocity: number
+  legato?: boolean
+  detune?: number // semitones
+  pan?: number
+  curves?: NoteCurve[]
 }
+interface CtrlLane { ls: LaneState; parameter: "cc1" | "cc11" | "cc64" | "pitchBend"; last: number | undefined }
+interface NoteCurve { kind: NoteExpressionKind; pts: { frame: number; value: number }[] }
 interface NodeState {
   inEdges: GraphEdge[]
   edgeDelays: Map<GraphEdge, StereoDelay>
@@ -355,6 +373,10 @@ interface NodeState {
   detSrc: boolean // exposes detL/detR as its sidechain key signal
   notes: ScheduledNote[]
   notePtr: number
+  ctrl: CtrlLane[]
+  exprNotes: ScheduledNote[] // notes carrying expression curves, in start order
+  exprLo: number
+  sourceDelay: number
   pathFrames: number
   sample: [Float32Array, Float32Array] | undefined
   bufL: Float32Array
@@ -414,15 +436,77 @@ function mapLaneValue(ls: LaneState, value: number): number {
   return v
 }
 
-/** Notes starting in this block, emitted once; devices keep the voices alive. */
+const CONTROL_FRAMES = 128 // controller / expression-curve update interval (~2.7 ms at 48 kHz)
+
+/** Frames in [from, to) at the control grid plus the given breakpoints, ascending and unique. */
+function controlFrames(from: number, to: number, breakpoints: readonly number[]): number[] {
+  const set = new Set<number>()
+  for (let f = Math.ceil(from / CONTROL_FRAMES) * CONTROL_FRAMES; f < to; f += CONTROL_FRAMES) set.add(f)
+  for (const f of breakpoints) if (f >= from && f < to) set.add(f)
+  return [...set].sort((a, b) => a - b)
+}
+
+/** Notes starting in this block (plus their legato/detune/pan), expression-curve samples and
+ *  track controller changes, ordered by offset with each note ahead of its own expression. */
 function collectEvents(st: NodeState, blockStart: number, n: number): DeviceEvent[] {
   const events: DeviceEvent[] = []
-  while (st.notePtr < st.notes.length && st.notes[st.notePtr].start < blockStart + n) {
+  const end = blockStart + n
+  while (st.notePtr < st.notes.length && st.notes[st.notePtr].start < end) {
     const note = st.notes[st.notePtr++]
-    if (note.start >= blockStart)
-      events.push({ offset: note.start - blockStart, pitch: note.pitch, velocity: note.velocity, durationFrames: note.dur })
+    if (note.start < blockStart) continue
+    const offset = note.start - blockStart
+    events.push({ offset, pitch: note.pitch, velocity: note.velocity, durationFrames: note.dur, ...(note.legato ? { legato: true } : {}) })
+    if (note.detune) events.push({ offset, expr: "tuning", key: note.pitch, value: note.detune })
+    if (note.pan) events.push({ offset, expr: "pan", key: note.pitch, value: note.pan })
   }
+  while (st.exprLo < st.exprNotes.length && noteCurveEnd(st.exprNotes[st.exprLo]!) < blockStart) st.exprLo++
+  for (let j = st.exprLo; j < st.exprNotes.length && st.exprNotes[j]!.start < end; j++) {
+    const note = st.exprNotes[j]!
+    for (const c of note.curves!) {
+      const pts = c.pts
+      const frames = controlFrames(Math.max(blockStart, pts[0]!.frame), Math.min(end, pts[pts.length - 1]!.frame + 1), pts.map(p => p.frame))
+      let k = 0
+      for (const f of frames) {
+        while (k + 1 < pts.length && pts[k + 1]!.frame <= f) k++
+        const a = pts[k]!, b = pts[k + 1]
+        const value = b && b.frame > a.frame ? a.value + (b.value - a.value) * ((f - a.frame) / (b.frame - a.frame)) : a.value
+        events.push({ offset: f - blockStart, expr: c.kind, key: note.pitch, value })
+      }
+    }
+  }
+  for (const cl of st.ctrl) {
+    const { ls, parameter } = cl
+    const shift = st.sourceDelay
+    const frames = controlFrames(blockStart, end, ls.frames.map(f => f + shift))
+    for (const f of frames) {
+      const raw = evalLane(ls, f - shift)
+      if (raw === undefined) continue
+      const v = controlValue(parameter, ls.lane.unit, raw)
+      const q = parameter === "pitchBend" ? Math.round(v * 1000) / 1000 : Math.round(v)
+      if (q === cl.last) continue
+      cl.last = q
+      const offset = f - blockStart
+      if (parameter === "pitchBend") events.push({ offset, pitchBend: q })
+      else events.push({ offset, cc: parameter === "cc1" ? 1 : parameter === "cc11" ? 11 : 64, value: q })
+    }
+  }
+  if (events.length > 1) events.sort((a, b) => a.offset - b.offset)
   return events
+}
+const noteCurveEnd = (n: ScheduledNote): number =>
+  Math.max(...n.curves!.map(c => c.pts[c.pts.length - 1]!.frame))
+
+/** Expression curves of a note as absolute-frame sample points (bend folds in detune). */
+function noteCurves(n: ExpandedNote, startTick: number, shift: number, score: Score, sr: number): NoteCurve[] {
+  const x = n.expression
+  if (!x) return []
+  const frame = (off: number): number => scoreTickToFrame(startTick + off, score, sr) + shift
+  const base = (n.detuneCents ?? 0) / 100
+  const out: NoteCurve[] = []
+  if (x.bend?.length) out.push({ kind: "tuning", pts: x.bend.map(p => ({ frame: frame(p.offsetTick), value: p.semitones + base })) })
+  if (x.pressure?.length) out.push({ kind: "pressure", pts: x.pressure.map(p => ({ frame: frame(p.offsetTick), value: p.value })) })
+  if (x.brightness?.length) out.push({ kind: "brightness", pts: x.brightness.map(p => ({ frame: frame(p.offsetTick), value: p.value })) })
+  return out
 }
 
 function resolveSample(
@@ -473,7 +557,13 @@ function buildStates(
     const pathFrames = msToFrames(node.pathMs, sr)
     const notes: ScheduledNote[] = (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
       const { startFrame, durationFrames } = noteFrames(n, score, sr)
-      return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
+      const sn: ScheduledNote = { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
+      if (n.legato) sn.legato = true
+      if (n.detuneCents) sn.detune = n.detuneCents / 100
+      if (n.pan) sn.pan = n.pan
+      const curves = noteCurves(n, n.at, sourceDelay, score, sr)
+      if (curves.length) sn.curves = curves
+      return sn
     })
     const hasNotes = notes.length > 0
     const chainInst = node.inserts.find((gd) => deviceKind(gd, plugins) === "instrument")
@@ -579,6 +669,10 @@ function buildStates(
       detSrc,
       notes,
       notePtr: 0,
+      ctrl: node.kind === "track" ? controlLanes(score, sr, node.id) : [],
+      exprNotes: notes.filter(x => x.curves !== undefined),
+      exprLo: 0,
+      sourceDelay,
       pathFrames,
       sample: resolveSample(node.id, gdIds, samples),
       bufL: new Float32Array(BLOCK_FRAMES),

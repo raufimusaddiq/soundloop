@@ -410,6 +410,7 @@ union Ev {
   clap_event_note_t note;
   clap_event_param_value_t param;
   clap_event_midi_t midi;
+  clap_event_note_expression_t expr;
 };
 typedef struct PendingOff {
   int64_t time;
@@ -1166,6 +1167,38 @@ static int op_process(const JVal *req) {
           ev->midi.data[0] = 0xE0;
           ev->midi.data[1] = (uint8_t)(v14 & 0x7F);
           ev->midi.data[2] = (uint8_t)((v14 >> 7) & 0x7F);
+        }
+        continue;
+      }
+      /* Per-note expression: {"noteExpr":"tuning|pan|pressure|brightness|volume","pitch":key,"value":v}.
+       * Addressed to the most recent note on that key. tuning = semitones, pan = -1..1 (CLAP 0..1),
+       * pressure/brightness = 0..1, volume = linear gain 0..4. */
+      const char *xname = jstr(e, "noteExpr");
+      if (xname) {
+        int xkey = (int)jnum(e, "pitch", 60);
+        if (xkey < 0) xkey = 0;
+        if (xkey > 127) xkey = 127;
+        double xv = jnum(e, "value", 0);
+        int32_t xid;
+        if (strcmp(xname, "tuning") == 0) { xid = CLAP_NOTE_EXPRESSION_TUNING; if (xv < -120) xv = -120; if (xv > 120) xv = 120; }
+        else if (strcmp(xname, "pan") == 0) { xid = CLAP_NOTE_EXPRESSION_PAN; if (xv < -1) xv = -1; if (xv > 1) xv = 1; xv = (xv + 1.0) * 0.5; }
+        else if (strcmp(xname, "pressure") == 0) { xid = CLAP_NOTE_EXPRESSION_PRESSURE; if (xv < 0) xv = 0; if (xv > 1) xv = 1; }
+        else if (strcmp(xname, "brightness") == 0) { xid = CLAP_NOTE_EXPRESSION_BRIGHTNESS; if (xv < 0) xv = 0; if (xv > 1) xv = 1; }
+        else if (strcmp(xname, "volume") == 0) { xid = CLAP_NOTE_EXPRESSION_VOLUME; if (xv < 0) xv = 0; if (xv > 4) xv = 4; }
+        else { write_err("BAD_REQUEST", "unknown note expression"); return 0; }
+        if (nev < MAX_EVENTS) {
+          union Ev *ev = &H.events[nev++];
+          memset(ev, 0, sizeof(*ev));
+          ev->expr.header.size = sizeof(clap_event_note_expression_t);
+          ev->expr.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+          ev->expr.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+          ev->expr.header.time = (uint32_t)off;
+          ev->expr.expression_id = xid;
+          ev->expr.note_id = H.last_note_id[xkey];
+          ev->expr.port_index = 0;
+          ev->expr.channel = 0;
+          ev->expr.key = (int16_t)xkey;
+          ev->expr.value = xv;
         }
         continue;
       }

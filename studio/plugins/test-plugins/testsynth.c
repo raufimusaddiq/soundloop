@@ -27,6 +27,9 @@ typedef struct Voice {
   double low;
   double band;
   int pedalHeld;     // note-off arrived while sustain pedal was down
+  double tune;       // CLAP note-expression tuning, semitones
+  double pan;        // CLAP note-expression pan, 0 left .. 1 right (0.5 centre)
+  double volume;     // CLAP note-expression volume, linear gain
   uint64_t age;
 } Voice;
 
@@ -115,7 +118,21 @@ static void handle_note_on(Synth *s, int key, double vel, int32_t note_id) {
   v->vel = vel;
   v->baseFreq = 440.0 * pow(2.0, ((double)key - 69.0) / 12.0);
   v->freq = v->baseFreq * pow(2.0, s->bendSemis / 12.0);
+  v->pan = 0.5; v->volume = 1.0;
   v->age = ++s->counter;
+}
+
+/* CLAP_EVENT_NOTE_EXPRESSION: address the matching note id (or every note on the key). */
+static void handle_note_expression(Synth *s, const clap_event_note_expression_t *e) {
+  for (int i = 0; i < MAX_VOICES; i++) {
+    Voice *v = &s->voices[i];
+    if (!v->active || (e->note_id >= 0 ? v->note_id != e->note_id : (e->key >= 0 && v->key != e->key))) continue;
+    if (e->expression_id == CLAP_NOTE_EXPRESSION_TUNING) {
+      v->tune = e->value;
+      v->freq = v->baseFreq * pow(2.0, (s->bendSemis + v->tune) / 12.0);
+    } else if (e->expression_id == CLAP_NOTE_EXPRESSION_PAN) v->pan = clampd(e->value, 0, 1);
+    else if (e->expression_id == CLAP_NOTE_EXPRESSION_VOLUME) v->volume = clampd(e->value, 0, 4);
+  }
 }
 
 static void handle_note_off(Synth *s, int key, int32_t note_id) {
@@ -131,7 +148,7 @@ static void set_bend(Synth *s, double semis) {
   s->bendSemis = clampd(semis, -12, 12);
   double factor = pow(2.0, s->bendSemis / 12.0);
   for (int i = 0; i < MAX_VOICES; i++)
-    if (s->voices[i].active) s->voices[i].freq = s->voices[i].baseFreq * factor;
+    if (s->voices[i].active) s->voices[i].freq = s->voices[i].baseFreq * factor * pow(2.0, s->voices[i].tune / 12.0);
 }
 
 static void apply_event(Synth *s, const clap_event_header_t *h) {
@@ -142,6 +159,8 @@ static void apply_event(Synth *s, const clap_event_header_t *h) {
   } else if (h->type == CLAP_EVENT_NOTE_OFF || h->type == CLAP_EVENT_NOTE_CHOKE) {
     const clap_event_note_t *e = (const clap_event_note_t *)h;
     handle_note_off(s, e->key, e->note_id);
+  } else if (h->type == CLAP_EVENT_NOTE_EXPRESSION) {
+    handle_note_expression(s, (const clap_event_note_expression_t *)h);
   } else if (h->type == CLAP_EVENT_PARAM_VALUE) {
     const clap_event_param_value_t *e = (const clap_event_param_value_t *)h;
     set_param_value(s, e->param_id, e->value);
@@ -200,7 +219,7 @@ static clap_process_status CLAP_ABI p_process(const clap_plugin_t *plugin, const
     double q = 1.0 / (0.5 + s->resonance * 8.0);
     double atk_inc = 1.0 / (s->attack * sr);
     double rel_inc = 1.0 / (s->release * sr);
-    double sum = 0.0;
+    double sum = 0.0, sumR = 0.0;
     for (int vi = 0; vi < MAX_VOICES; vi++) {
       Voice *v = &s->voices[vi];
       if (!v->active) continue;
@@ -217,11 +236,12 @@ static clap_process_status CLAP_ABI p_process(const clap_plugin_t *plugin, const
       double high = saw - v->low - q * v->band;
       v->band += f * high;
       v->low += f * v->band;
-      sum += v->low * v->env * v->vel * s->expr;
+      double x = v->low * v->env * v->vel * s->expr * v->volume;
+      sum += x * (v->pan > 0.5 ? 1.0 - (v->pan - 0.5) * 2.0 : 1.0);
+      sumR += x * (v->pan < 0.5 ? 1.0 - (0.5 - v->pan) * 2.0 : 1.0);
     }
-    float o = (float)(sum * 0.18);
-    outL[i] = o;
-    outR[i] = o;
+    outL[i] = (float)(sum * 0.18);
+    outR[i] = (float)(sumR * 0.18);
   }
   return CLAP_PROCESS_CONTINUE;
 }

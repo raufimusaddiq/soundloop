@@ -29,12 +29,16 @@ export interface DeviceBuildOptions {
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
-export interface NoteEvent { offset: number; pitch: number; velocity: number; durationFrames: number }
+export interface NoteEvent { offset: number; pitch: number; velocity: number; durationFrames: number; legato?: boolean }
+/** Per-note expression addressed by key (the most recent sounding note of that pitch), like CLAP note expressions.
+ *  tuning: semitones (incl. detune), pan: -1..1, pressure/brightness: 0..1. */
+export type NoteExpressionKind = "tuning" | "pan" | "pressure" | "brightness"
+export interface NoteExpressionEvent { offset: number; expr: NoteExpressionKind; key: number; value: number }
 /** MIDI control change (e.g. CC1 mod wheel, CC11 expression, CC64 sustain). */
 export interface CcEvent { offset: number; cc: number; value: number }
 /** MIDI pitch bend in semitones, -12..12. */
 export interface PitchBendEvent { offset: number; pitchBend: number }
-export type DeviceEvent = NoteEvent | CcEvent | PitchBendEvent
+export type DeviceEvent = NoteEvent | CcEvent | PitchBendEvent | NoteExpressionEvent
 /** Type guard for note events (stock DSP and DSL voices are note-driven). */
 export const isNoteEvent = (ev: DeviceEvent): ev is NoteEvent => "pitch" in ev
 /** Timed parameter change; `offset` is frames from block start (applied before that sample). */
@@ -737,6 +741,9 @@ interface SynthVoice {
   velCut: number
   lastCut: number
   ctrlCountdown: number
+  /** Note expression (P1): key addresses events; tune in semitones; gl/gr per-note pan gains. */
+  key: number; tune: number; gl: number; gr: number; modPhase: number
+  pend: { offset: number; expr: NoteExpressionKind; value: number }[]; pi: number
   // Second stage for lp24 only (cascaded 4-pole); idles when filterMode is not lp24.
   filt2L: Biq; filt2R: Biq
 }
@@ -815,8 +822,21 @@ const lfoValue = (shape: string, ph: number, hold: number): number => {
   }
 }
 
+/** Unity-at-centre equal-power pan gains for per-note pan -1..1 (same law as unison spread). */
+const notePanGains = (pan: number): [number, number] => {
+  const a = (clamp(pan, -1, 1) + 1) * (Math.PI / 4)
+  return [Math.SQRT2 * Math.cos(a), Math.SQRT2 * Math.sin(a)]
+}
+const applyVoiceExpr = (v: SynthVoice, expr: NoteExpressionKind, value: number): void => {
+  if (expr === "tuning") v.tune = value
+  else if (expr === "pan") [v.gl, v.gr] = notePanGains(value)
+}
+
 const synthDevice = (p: Params, sr: number): Built => {
   let voices: SynthVoice[] = []
+  // Track controllers (CC1 mod wheel, CC11 expression, CC64 sustain, pitch bend) persist across blocks.
+  let exprV = 1, modV = 0, sustainOn = false, bendV = 0
+  let exprA = new Float64Array(0), modA = exprA, susA = exprA, bendA = exprA
   let lastHz = 0
   let noiseSeed = 12345
   const noise = (): number => {
@@ -862,6 +882,22 @@ const synthDevice = (p: Params, sr: number): Built => {
       // velCutoff is constant per voice: fold it at note-on, not per-sample.
       const modulated = filterEnvAmount !== 0 || (lfoDest === "cutoff" && lfoAmount !== 0)
       const osc2Ratio = 2 ** (osc2Detune / 1200)
+      // Sample-accurate controller timelines for this block.
+      const frames = l.length
+      if (exprA.length < frames) { exprA = new Float64Array(frames); modA = new Float64Array(frames); susA = new Float64Array(frames); bendA = new Float64Array(frames) }
+      const ctl = (ctx.events ?? []).filter(ev => "cc" in ev || "pitchBend" in ev).sort((a, b) => a.offset - b.offset)
+      for (let i = 0, k = 0; i < frames; i++) {
+        for (; k < ctl.length && Math.round(ctl[k]!.offset) <= i; k++) {
+          const c = ctl[k]!
+          if ("pitchBend" in c) bendV = clamp(c.pitchBend, -12, 12)
+          else if ("cc" in c) {
+            if (c.cc === 1) modV = clamp(c.value, 0, 127) / 127
+            else if (c.cc === 11) exprV = clamp(c.value, 0, 127) / 127
+            else if (c.cc === 64) sustainOn = c.value >= 64
+          }
+        }
+        exprA[i] = exprV; modA[i] = modV; susA[i] = sustainOn ? 1 : 0; bendA[i] = bendV
+      }
       for (const ev of ctx.events ?? []) {
         if (!isNoteEvent(ev)) continue
         const start = Math.round(ev.offset)
@@ -899,13 +935,23 @@ const synthDevice = (p: Params, sr: number): Built => {
         const fD = Math.max(0, num(p, "filterDecayS", 0.1) * sr)
         const fSus = clamp(num(p, "filterSustain", 0), 0, 1)
         const fR = Math.max(0, num(p, "filterReleaseS", 0.2) * sr)
+        // Legato: glide from the sounding note and hold its envelope at sustain instead of re-attacking.
+        let legatoFrom: SynthVoice | undefined
+        if (ev.legato) {
+          for (let k = voices.length - 1; k >= 0; k--) {
+            const pv = voices[k]!
+            const pvAge = pv.age + start - pv.start
+            if (pvAge < pv.dur) { legatoFrom = pv; pv.dur = Math.max(0, pvAge); pv.rF = Math.min(pv.rF, 0.005 * sr); pv.life = pv.dur + pv.rF; break }
+          }
+        }
         const velCut = velCutoff !== 0 ? clamp(cutoff * 2 ** ((velCutoff * (velNorm - 1)) / 1200), 20, sr * 0.49) : cutoff
+        const glideTau = legatoFrom ? Math.max(tau, 0.03 * sr) : tau
         const v: SynthVoice = {
           start, age, life: 0,
           dur, amp: velNorm ** 2, velNorm,
-          f0, fg: tau >= 1 && lastHz > 0 ? lastHz : f0,
-          tau: tau >= 1 ? tau : 0,
-          aF, dF, sus, rF, fA, fD, fSus, fR,
+          f0, fg: glideTau >= 1 && lastHz > 0 ? lastHz : f0,
+          tau: glideTau >= 1 ? glideTau : 0,
+          aF: legatoFrom ? 0 : aF, dF: legatoFrom ? 0 : dF, sus, rF, fA, fD, fSus, fR,
           ph1, ph2, phSub: ((age * f0 * 0.5) / sr) % 1,
           detune, panL, panR,
           lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (start + 1)) >>> 0,
@@ -915,10 +961,22 @@ const synthDevice = (p: Params, sr: number): Built => {
           filt2L: new Biq("lp", velCut, q, 0, sr),
           filt2R: new Biq("lp", velCut, q, 0, sr),
           velCut, lastCut: velCut, ctrlCountdown: 0,
+          key: ev.pitch, tune: 0, gl: 1, gr: 1, modPhase: 0, pend: [], pi: 0,
         }
         v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
         voices.push(v)
         lastHz = f0
+      }
+      // Per-note expression (tuning, pan): applied at the note start, else timed within this block.
+      for (const ev of ctx.events ?? []) {
+        if (!("expr" in ev)) continue
+        for (let k = voices.length - 1; k >= 0; k--) {
+          const v = voices[k]!
+          if (v.key !== ev.key || v.start > ev.offset) continue
+          if (ev.offset <= v.start) applyVoiceExpr(v, ev.expr, ev.value)
+          else v.pend.push({ offset: Math.round(ev.offset), expr: ev.expr, value: ev.value })
+          break
+        }
       }
       const keep: SynthVoice[] = []
       const unisonNorm = unison > 1 ? 1 / Math.sqrt(unison) : 1
@@ -933,6 +991,12 @@ const synthDevice = (p: Params, sr: number): Built => {
         }
         let age = v.age
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
+          // CC64: a note reaching note-off with the pedal down keeps sounding until the pedal lifts.
+          if (susA[i] && age + 1 >= v.dur && age <= v.dur + 1) {
+            v.dur = age + 2
+            v.life = v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0)
+          }
+          while (v.pi < v.pend.length && v.pend[v.pi]!.offset <= i) { const e = v.pend[v.pi++]!; applyVoiceExpr(v, e.expr, e.value) }
           if (age >= v.life) break
           let baseF = v.tau > 0 ? v.f0 + (v.fg - v.f0) * Math.exp(-age / v.tau) : v.f0
           if (pitchEnvAmount !== 0) baseF *= 2 ** ((pitchEnvAmount * Math.exp(-age / pitchEnvDecayF)) / 12)
@@ -948,6 +1012,12 @@ const synthDevice = (p: Params, sr: number): Built => {
             lfo = lfoValue(lfoShape, v.lfoPhase, v.lfoHold)
           }
           let pitchMul = 1
+          const semis = bendA[i]! + v.tune
+          if (semis !== 0) pitchMul *= 2 ** (semis / 12)
+          if (modA[i]! > 0) { // mod wheel: up to ±50 cents of vibrato at the LFO rate
+            v.modPhase = (v.modPhase + lfoRate / sr) % 1
+            pitchMul *= 2 ** ((Math.sin(2 * Math.PI * v.modPhase) * modA[i]! * 50) / 1200)
+          }
           if (lfoDest === "pitch" && lfoAmount !== 0) pitchMul *= 2 ** ((lfo * lfoAmount) / 1200)
           let ampMod = 1
           if (lfoDest === "amp" && lfoAmount !== 0) {
@@ -1006,12 +1076,13 @@ const synthDevice = (p: Params, sr: number): Built => {
             rawR = Math.tanh(rawR * filterDrive) / filterDriveNorm
           }
           const fl = v.filtL.run(rawL); const fr = v.filtR.run(rawR)
-          const env = synthEnv(age, v) * v.amp * ampMod
-          l[i] += (lp24 ? v.filt2L.run(fl) : fl) * env
-          r[i] += (lp24 ? v.filt2R.run(fr) : fr) * env
+          const env = synthEnv(age, v) * v.amp * ampMod * exprA[i]!
+          l[i] += (lp24 ? v.filt2L.run(fl) : fl) * env * v.gl
+          r[i] += (lp24 ? v.filt2R.run(fr) : fr) * env * v.gr
         }
         v.age = age
         v.start = 0
+        v.pend.length = 0; v.pi = 0
         if (age < v.life) keep.push(v)
       }
       voices = keep

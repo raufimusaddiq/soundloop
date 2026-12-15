@@ -116,7 +116,15 @@ export const MAX_VOICES = 32
 export const MAX_REPEAT = 64
 export const MAX_BLOCK = 1024
 export const MAX_EVENTS = 512
-export const EVENT_STRIDE = 32
+export const EVENT_STRIDE = 64
+/** Event record (f64 slots): offset, pitch|cc|key, velocity|value, durationFrames, kind, legato|expression type. */
+export const EVENT_KIND = { note: 0, cc: 1, pitchBend: 2, noteExpression: 3 } as const
+export const EXPR_TYPE = { tuning: 0, pan: 1, pressure: 2, brightness: 3 } as const
+/** Track-level controller slots in the module header (f64): CC11 expression, CC1 mod, CC64 sustain, pitch bend (semitones), CC74. */
+export const CONTROL_SLOT = { expr: 24, mod: 32, sustain: 40, bend: 48, bright: 56 } as const
+/** Per-voice header: active i32 @0; age 8, dur 16, freq 24, vel 32, rel 40; note expression 48..88; state follows. */
+const VOICE_HEADER = 128
+const VH = { bend: 48, pressure: 56, bright: 64, pan: 72, legato: 80, key: 88 } as const
 const HEADER = 64
 const EVENTS_OFFSET = HEADER
 const PARAMS_OFFSET = align8(EVENTS_OFFSET + MAX_EVENTS * EVENT_STRIDE)
@@ -130,7 +138,7 @@ export const MAX_SAMPLE_OPS = 50_000
 const VOICE_FRAME_OPS = 10 // per voice per sample: slot addrs, active/age checks, age update, sum (stereo: two sums)
 const EVENT_FRAME_OPS = 8 // per sample: event-due loop check
 const EFFECT_FRAME_OPS = 8 // per sample: process() call + loop + input/output moves
-const SPAWN_BASE_OPS = 32 // voice scan setup + header fields (freq/dur/vel/rel/seed)
+const SPAWN_BASE_OPS = 40 // voice scan setup + header fields (freq/dur/vel/rel/seed)
 const SPAWN_SCAN_PER_VOICE_OPS = 6 // free/oldest slot scan per polyphony slot
 const SPAWN_STATE_OP = 2 // state init store per state variable
 const PINK_SLOTS = 7 // Kellet pink-noise state slots (b0..b6), zeroed per voice spawn
@@ -147,7 +155,7 @@ const PINK_SCALE = 0.25
 const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
 const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "expAdsr", "pinkNoise", "readDelay", "writeDelay"]
 const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36], ["coupledBody", 360], ["svf", 64], ["ladder", 80], ["pinkNoise", 48], ["expAdsr", 40]])
-const VOICE_FIELDS = ["freq", "gate", "vel", "age", "duration", "releaseAge", "voiceId", "sr", "bpm"]
+const VOICE_FIELDS = ["freq", "gate", "vel", "age", "duration", "releaseAge", "voiceId", "sr", "bpm", "bend", "expr", "mod", "pressure", "bright", "sustain", "legato", "pan"]
 const RESERVED_TOP = ["params", "state", "delays", "polyphony", "Math", "voice", "process"]
 const IMPORT_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow"]
 const impIndex: Record<string, number> = { sin: 0, cos: 1, tan: 2, tanh: 3, exp: 4, log: 5, pow: 6 }
@@ -810,7 +818,7 @@ class Compiler {
       return { ...d, ptrRel, bufRel }
     })
     const regionSize = aligned(add(delaysStart, delayBytes))
-    const voiceStride = this.mode === "instrument" ? aligned(add(64, regionSize)) : 0
+    const voiceStride = this.mode === "instrument" ? aligned(add(VOICE_HEADER, regionSize)) : 0
     const stateEnd = add(stateBase, this.mode === "instrument" ? mul(this.polyphony, voiceStride) : regionSize)
     let cursor = aligned(stateEnd)
     const allocBuf = (): number => { const o = cursor; cursor = budget(add(cursor, MAX_BLOCK * 8)); return o }
@@ -928,8 +936,14 @@ class Compiler {
       const idx = b.addFunc(typeIdx, [I32, I32], asm)
       if (idx !== spawnIndex) throw new Error("internal spawn index mismatch")
     }
-    const processIndex = modeIndex + (this.mode === "instrument" ? 2 : 1)
-    const processAsm = this.mode === "instrument" ? this.emitInstrumentProcess(modeIndex, spawnIndex) : this.emitEffectProcess(modeIndex)
+    let controlIndex = -1
+    if (this.mode === "instrument") {
+      controlIndex = modeIndex + 2
+      const idx = b.addFunc(b.typeIdx([I32, I32], []), [I32, I32], this.emitControl())
+      if (idx !== controlIndex) throw new Error("internal control index mismatch")
+    }
+    const processIndex = modeIndex + (this.mode === "instrument" ? 3 : 1)
+    const processAsm = this.mode === "instrument" ? this.emitInstrumentProcess(modeIndex, spawnIndex, controlIndex) : this.emitEffectProcess(modeIndex)
     const pType = b.typeIdx([I32], [])
     const pIdx = b.addFunc(pType, [I32], processAsm)
     if (pIdx !== processIndex) throw new Error("internal process index mismatch")
@@ -1009,21 +1023,28 @@ class Compiler {
     asm.localGet(base); asm.localGet(0); asm.loadF64(16); asm.f64Const(127); asm.div(); asm.storeF64(32)
     // rel = 2.0 default tail
     asm.localGet(base); asm.f64Const(2); asm.storeF64(40)
+    // note expression: per-note fields reset, brightness inherits CC74, legato/key from the event
+    asm.localGet(base); asm.f64Const(0); asm.storeF64(VH.bend)
+    asm.localGet(base); asm.f64Const(0); asm.storeF64(VH.pressure)
+    asm.localGet(base); asm.i32Const(0); asm.loadF64(CONTROL_SLOT.bright); asm.storeF64(VH.bright)
+    asm.localGet(base); asm.f64Const(0); asm.storeF64(VH.pan)
+    asm.localGet(base); asm.localGet(0); asm.loadF64(40); asm.storeF64(VH.legato)
+    asm.localGet(base); asm.localGet(0); asm.loadF64(8); asm.storeF64(VH.key)
     // noise seed = (chosen+1) * 2654435761 (i32 wrap), in the voice state region
     asm.localGet(base)
     asm.localGet(chosen); asm.i32Const(1); asm.op(0x6a); asm.i32Const(2654435761 | 0); asm.op(0x6c); asm.localSet(seed); asm.localGet(seed)
-    asm.storeI32(64 + sr.noiseOff)
+    asm.storeI32(VOICE_HEADER + sr.noiseOff)
     // state init
     this.state.forEach((s, i) => {
-      asm.localGet(base); asm.f64Const(s.initial); asm.storeF64(64 + i * 8)
+      asm.localGet(base); asm.f64Const(s.initial); asm.storeF64(VOICE_HEADER + i * 8)
     })
     // pink-noise state reset (deterministic per voice)
     for (let k = 0; k < PINK_SLOTS; k++) {
-      asm.localGet(base); asm.f64Const(0); asm.storeF64(64 + sr.pinkOff + k * 8)
+      asm.localGet(base); asm.f64Const(0); asm.storeF64(VOICE_HEADER + sr.pinkOff + k * 8)
     }
     // clear delay pointers + buffers
     for (const d of this.delayLayout) {
-      const regionBase = 64
+      const regionBase = VOICE_HEADER
       asm.localGet(base); asm.i32Const(0); asm.storeI32(regionBase + d.ptrRel)
       asm.i32Const(0); asm.localSet(j)
       asm.block("clrDone"); asm.loop("clr")
@@ -1036,7 +1057,68 @@ class Compiler {
     return asm
   }
 
-  private emitInstrumentProcess(modeIndex: number, spawnIndex: number): Asm {
+  /** Non-note events: CC1/11/64/74, pitch bend, and per-note expression (addressed to the newest voice of a key). */
+  private emitControl(): Asm {
+    const L = this.layout
+    const asm = new Asm(2) // evPtr, curI
+    const kind = asm.newLocal(F64), a = asm.newLocal(F64), val = asm.newLocal(F64), typ = asm.newLocal(F64)
+    const v = asm.newLocal(I32), base = asm.newLocal(I32), best = asm.newLocal(I32), bestAge = asm.newLocal(F64)
+    asm.localGet(0); asm.loadF64(32); asm.localSet(kind)
+    asm.localGet(0); asm.loadF64(8); asm.localSet(a)
+    asm.localGet(0); asm.loadF64(16); asm.localSet(val)
+    asm.localGet(0); asm.loadF64(40); asm.localSet(typ)
+    const when = (local: number, n: number, body: () => void): void => {
+      asm.localGet(local); asm.f64Const(n); asm.fcmp("=="); asm.if(); body(); asm.end()
+    }
+    const store = (offset: number, value: () => void): void => { asm.i32Const(0); value(); asm.storeF64(offset) }
+    const unit = (): void => { asm.localGet(val); asm.f64Const(127); asm.div() }
+    const voices = (body: () => void): void => {
+      asm.i32Const(0); asm.localSet(v)
+      asm.block("vDone"); asm.loop("vLoop")
+      asm.localGet(v); asm.i32Const(this.polyphony); asm.op(0x4e); asm.brIf("vDone")
+      asm.localGet(v); asm.i32Const(this.regionOffsets.voiceStride); asm.op(0x6c); asm.i32Const(L.stateBase); asm.op(0x6a); asm.localSet(base)
+      body()
+      asm.localGet(v); asm.i32Const(1); asm.op(0x6a); asm.localSet(v); asm.br("vLoop")
+      asm.end(); asm.end()
+    }
+    when(kind, EVENT_KIND.cc, () => {
+      when(a, 1, () => store(CONTROL_SLOT.mod, unit))
+      when(a, 11, () => store(CONTROL_SLOT.expr, unit))
+      when(a, 64, () => store(CONTROL_SLOT.sustain, () => { asm.localGet(val); asm.f64Const(64); asm.fcmp(">="); asm.i32ToF64() }))
+      when(a, 74, () => {
+        store(CONTROL_SLOT.bright, unit)
+        voices(() => {
+          asm.localGet(base); asm.loadI32(0); asm.if()
+          asm.localGet(base); unit(); asm.storeF64(VH.bright)
+          asm.end()
+        })
+      })
+    })
+    when(kind, EVENT_KIND.pitchBend, () => store(CONTROL_SLOT.bend, () => asm.localGet(val)))
+    when(kind, EVENT_KIND.noteExpression, () => {
+      asm.i32Const(-1); asm.localSet(best); asm.f64Const(1e300); asm.localSet(bestAge)
+      voices(() => {
+        asm.localGet(base); asm.loadI32(0)
+        asm.localGet(base); asm.loadF64(VH.key); asm.localGet(a); asm.fcmp("==")
+        asm.op(0x71)
+        asm.localGet(base); asm.loadF64(8); asm.localGet(bestAge); asm.fcmp("<")
+        asm.op(0x71)
+        asm.if()
+        asm.localGet(base); asm.loadF64(8); asm.localSet(bestAge); asm.localGet(v); asm.localSet(best)
+        asm.end()
+      })
+      asm.localGet(best); asm.i32Const(0); asm.op(0x4e); asm.if() // best >= 0
+      asm.localGet(best); asm.i32Const(this.regionOffsets.voiceStride); asm.op(0x6c); asm.i32Const(L.stateBase); asm.op(0x6a); asm.localSet(base)
+      const field = (type: number, slot: number): void =>
+        when(typ, type, () => { asm.localGet(base); asm.localGet(val); asm.storeF64(slot) })
+      field(EXPR_TYPE.tuning, VH.bend); field(EXPR_TYPE.pan, VH.pan)
+      field(EXPR_TYPE.pressure, VH.pressure); field(EXPR_TYPE.brightness, VH.bright)
+      asm.end()
+    })
+    return asm
+  }
+
+  private emitInstrumentProcess(modeIndex: number, spawnIndex: number, controlIndex: number): Asm {
     const L = this.layout
     const asm = new Asm(1) // frames
     const i = asm.newLocal(I32), v = asm.newLocal(I32), evIdx = asm.newLocal(I32), evCount = asm.newLocal(I32), evPtr = asm.newLocal(I32), vbase = asm.newLocal(I32)
@@ -1055,9 +1137,14 @@ class Compiler {
     // events due at this sample
     asm.block("evDone"); asm.loop("evLoop")
     asm.localGet(evIdx); asm.localGet(evCount); asm.op(0x4e); asm.brIf("evDone")
-    asm.localGet(evIdx); asm.i32Const(5); asm.op(0x74); asm.i32Const(L.eventsOffset); asm.op(0x6a); asm.localSet(evPtr)
+    asm.localGet(evIdx); asm.i32Const(6); asm.op(0x74); asm.i32Const(L.eventsOffset); asm.op(0x6a); asm.localSet(evPtr)
     asm.localGet(evPtr); asm.loadF64(0); asm.localGet(i); asm.i32ToF64(); asm.fcmp(">"); asm.brIf("evDone")
+    asm.localGet(evPtr); asm.loadF64(32); asm.f64Const(EVENT_KIND.note); asm.fcmp("==")
+    asm.if()
     asm.localGet(evPtr); asm.localGet(i); asm.call(spawnIndex)
+    asm.else()
+    asm.localGet(evPtr); asm.localGet(i); asm.call(controlIndex)
+    asm.end()
     asm.localGet(evIdx); asm.i32Const(1); asm.op(0x6a); asm.localSet(evIdx); asm.br("evLoop")
     asm.end(); asm.end()
     asm.f64Const(0); asm.localSet(sum)
@@ -1076,6 +1163,15 @@ class Compiler {
     asm.if()
     asm.localGet(vbase); asm.i32Const(0); asm.storeI32(0)
     asm.else()
+    // CC64: a voice reaching note-off while the pedal is down keeps gating (dur trails age by two samples)
+    asm.i32Const(0); asm.loadF64(CONTROL_SLOT.sustain); asm.f64Const(0.5); asm.fcmp(">=")
+    asm.localGet(vbase); asm.loadF64(8); asm.localGet(invSr); asm.add(); asm.localGet(vbase); asm.loadF64(16); asm.fcmp(">=")
+    asm.op(0x71)
+    asm.localGet(vbase); asm.loadF64(8); asm.localGet(vbase); asm.loadF64(16); asm.localGet(invSr); asm.add(); asm.fcmp("<=")
+    asm.op(0x71)
+    asm.if()
+    asm.localGet(vbase); asm.localGet(vbase); asm.loadF64(8); asm.localGet(invSr); asm.f64Const(2); asm.mul(); asm.add(); asm.storeF64(16)
+    asm.end()
     if (this.stereoVoice) {
       asm.localGet(vbase); asm.call(modeIndex) // stack: [L, R]
       asm.localSet(rTmp); asm.localSet(lTmp)
@@ -1213,7 +1309,7 @@ class Compiler {
     const asm = ctx.asm
     if (ctx.kind === "voice") {
       asm.localGet(0) // vbase
-      asm.i32Const(64)
+      asm.i32Const(VOICE_HEADER)
       asm.op(0x6a)
     } else {
       asm.i32Const(this.layout.stateBase)
@@ -1589,6 +1685,14 @@ class Compiler {
       asm.i32Const(this.layout.stateBase); asm.op(0x6b)
       asm.i32Const(this.regionOffsets.voiceStride); asm.op(0x6d)
       asm.i32ToF64()
+      return
+    }
+    const slot = ({ "v:expr": CONTROL_SLOT.expr, "v:mod": CONTROL_SLOT.mod, "v:sustain": CONTROL_SLOT.sustain } as Record<string, number>)[key]
+    if (slot !== undefined) { asm.i32Const(0); asm.loadF64(slot); return }
+    const vslot = ({ "v:pressure": VH.pressure, "v:bright": VH.bright, "v:pan": VH.pan, "v:legato": VH.legato } as Record<string, number>)[key]
+    if (vslot !== undefined) { asm.localGet(0); asm.loadF64(vslot); return }
+    if (key === "v:bend") { // note bend (detune + expression) plus the track pitch-bend lane, in semitones
+      asm.localGet(0); asm.loadF64(VH.bend); asm.i32Const(0); asm.loadF64(CONTROL_SLOT.bend); asm.add()
       return
     }
     if (key === "v:gate") {

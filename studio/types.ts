@@ -1,11 +1,30 @@
+/** Per-note expression curves; `offsetTick` is relative to the note start (0..duration). */
+export interface NoteExpression {
+  /** Pitch bend in semitones (-48..48). */
+  bend?: { offsetTick: number; semitones: number }[]
+  /** Pressure / aftertouch, 0..1. */
+  pressure?: { offsetTick: number; value: number }[]
+  /** Brightness (CC74-style), 0..1. */
+  brightness?: { offsetTick: number; value: number }[]
+}
 export interface Note {
   id: string
   at: number
   duration: number
   pitch: number
   velocity: number
+  /** Instrument articulation / SFZ keyswitch name (e.g. "pizz", "spiccato"). */
+  articulation?: string
+  /** Glide into this note without a hard re-attack. */
+  legato?: boolean
+  /** Micro-pitch offset in cents, -1200..1200. */
+  detuneCents?: number
+  /** Per-note stereo placement, -1..1. */
+  pan?: number
+  expression?: NoteExpression
 }
-export interface Pattern { id: string; length: number; notes: Note[] }
+/** `allowOverlap` permits same-pitch overlap (explicit polyphonic layering). */
+export interface Pattern { id: string; length: number; notes: Note[]; allowOverlap?: boolean }
 export interface Clip { pattern: string; at: number; repeats: number; transpose: number }
 export interface Track {
   id: string
@@ -16,6 +35,8 @@ export interface Track {
   pan?: number
   mute?: boolean
   solo?: boolean
+  /** Permit same-pitch overlap on this track (also implied by a track cc64 sustain lane). */
+  allowOverlap?: boolean
   frozen?: FrozenTrack
 }
 export type Params = Record<string, number | string | boolean>
@@ -78,8 +99,11 @@ export interface Bus {
 export interface AutomationTarget {
   kind: "track" | "bus" | "return" | "send"
   id: string
-  parameter: "gainDb" | "pan"
+  parameter: "gainDb" | "pan" | TrackControl
 }
+/** Track MIDI controller lanes (kind "track" only): mod wheel, expression, sustain pedal, pitch bend (semitones). */
+export type TrackControl = "cc1" | "cc11" | "cc64" | "pitchBend"
+export const TRACK_CONTROLS: readonly TrackControl[] = ["cc1", "cc11", "cc64", "pitchBend"]
 export interface Send {
   id: string
   from: string

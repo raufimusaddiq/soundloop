@@ -4,7 +4,10 @@ import type { Device, DeviceContext, ParamEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
   compileDsl,
+  CONTROL_SLOT,
   dslModule,
+  EVENT_KIND,
+  EXPR_TYPE,
   DslCompileError,
   dslError,
   MAX_EVENTS,
@@ -120,6 +123,8 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
   let calls = 0
 
   f64[L.srOffset >> 3] = sampleRate
+  f64[CONTROL_SLOT.expr >> 3] = 1 // CC11 default: full expression
+  f64[CONTROL_SLOT.bright >> 3] = 0.5 // CC74 default
   writeParams()
 
   function writeParams(): void {
@@ -215,25 +220,31 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
         // whole real chunk before any WASM runs. Timed parameter changes subdivide
         // playback inside the chunk without weakening that per-call work bound.
         const events = context.events ?? []
-        const chunks: {
-          start: number
-          len: number
-          events: { offset: number; pitch: number; velocity: number; durationFrames: number }[]
-        }[] = []
+        // Wire record: kind 0 note (a=pitch, b=velocity, c=legato), 1 cc (a=cc, b=0..127), 2 bend (b=semitones),
+        // 3 expression (a=key, b=value, c=type). Control events share the sorted queue so a note's
+        // tuning/pan lands right after its spawn.
+        interface Wire { offset: number; kind: number; a: number; b: number; dur: number; c: number }
+        const chunks: { start: number; len: number; events: Wire[] }[] = []
         for (let start = 0; start < n; start += blockFrames) {
           const len = Math.min(blockFrames, n - start)
           const chunkEvents: typeof chunks[number]["events"] = []
           for (const ev of events) {
-            if (!("pitch" in ev)) continue // cc/pitchBend: CLAP concepts; DSL voices are note-driven
             const off = ev.offset
             const inChunk = off < 0 ? start === 0 : off >= start && off < start + len
             if (!inChunk) continue
-            chunkEvents.push({ ...ev, offset: off - start })
+            const w: Wire = "pitch" in ev
+              ? { offset: off - start, kind: EVENT_KIND.note, a: ev.pitch, b: ev.velocity, dur: ev.durationFrames, c: ev.legato ? 1 : 0 }
+              : "cc" in ev
+                ? { offset: off - start, kind: EVENT_KIND.cc, a: ev.cc, b: ev.value, dur: 0, c: 0 }
+                : "pitchBend" in ev
+                  ? { offset: off - start, kind: EVENT_KIND.pitchBend, a: 0, b: ev.pitchBend, dur: 0, c: 0 }
+                  : { offset: off - start, kind: EVENT_KIND.noteExpression, a: ev.key, b: ev.value, dur: 0, c: EXPR_TYPE[ev.expr] }
+            chunkEvents.push(w)
           }
           chunkEvents.sort((a, b) => a.offset - b.offset)
           if (chunkEvents.length > MAX_EVENTS)
             throw new Error(`dsl: ${chunkEvents.length} events in one ${len}-frame chunk exceeds limit ${MAX_EVENTS}`)
-          checkChunkWork(compiled, len, chunkEvents.length)
+          checkChunkWork(compiled, len, chunkEvents.filter(e => e.kind === EVENT_KIND.note).length)
           chunks.push({ start, len, events: chunkEvents })
         }
         let ti = 0
@@ -270,9 +281,11 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
               const ev = segEvents[j]!
               const base = (L.eventsOffset + j * L.eventStride) >> 3
               f64[base] = ev.offset
-              f64[base + 1] = ev.pitch
-              f64[base + 2] = ev.velocity
-              f64[base + 3] = ev.durationFrames
+              f64[base + 1] = ev.a
+              f64[base + 2] = ev.b
+              f64[base + 3] = ev.dur
+              f64[base + 4] = ev.kind
+              f64[base + 5] = ev.c
             }
             processFn(segLen)
             for (let i = 0; i < segLen; i++) {

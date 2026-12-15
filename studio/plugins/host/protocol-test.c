@@ -87,7 +87,10 @@ int main(int argc, char **argv) {
       "\"barStartBeats\":8,\"barNumber\":2,\"tsigNum\":4,\"tsigDenom\":4,\"playing\":true},"
       "\"events\":[{\"offset\":0,\"pitch\":60,\"velocity\":100,\"durationFrames\":2},"
       "{\"offset\":1,\"cc\":64,\"value\":127},"
-      "{\"offset\":2,\"type\":\"pitch_bend\",\"pitchBend\":12}],"
+      "{\"offset\":2,\"type\":\"pitch_bend\",\"pitchBend\":12},"
+      "{\"offset\":0,\"noteExpr\":\"tuning\",\"pitch\":60,\"value\":-0.5},"
+      "{\"offset\":1,\"noteExpr\":\"pan\",\"pitch\":60,\"value\":0.25},"
+      "{\"offset\":2,\"noteExpr\":\"pressure\",\"pitch\":60,\"value\":0.7}],"
       "\"params\":[],\"paramEvents\":[]}\n");
     append(input, sizeof(input), &len, "\x20\x00\x00\x00"); /* 4-byte LE length: 32 */
     for (int i = 0; i < 32; i++) append(input, sizeof(input), &len, "\x00");

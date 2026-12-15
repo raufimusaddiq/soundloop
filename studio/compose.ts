@@ -28,6 +28,15 @@ export async function script(source: string, score?: Score, review?: object) {
         swing: Host.fn(([notes, amount, options]) => music.swing(
           notes as Parameters<typeof music.swing>[0], amount === undefined ? undefined : Number(amount),
           (options ?? undefined) as Parameters<typeof music.swing>[2])),
+        groove: Host.fn(([notes, template, amount, options]) => music.groove(
+          notes as Parameters<typeof music.groove>[0], String(template), amount === undefined ? undefined : Number(amount),
+          (options ?? undefined) as Parameters<typeof music.groove>[3])),
+        strum: Host.fn(([notes, options]) => music.strum(
+          notes as Parameters<typeof music.strum>[0], (options ?? undefined) as music.StrumOptions | undefined)),
+        voiceLead: Host.fn(([specs, options]) => music.voiceLead(
+          specs as music.VoiceLeadSpec[], (options ?? undefined) as music.VoiceLeadOptions | undefined)),
+        phrase: Host.fn(([notes, options]) => music.phrase(
+          notes as Parameters<typeof music.phrase>[0], (options ?? undefined) as music.PhraseOptions | undefined)),
         humanize: Host.fn(([notes, seed, bounds]) => music.humanize(
           notes as Parameters<typeof music.humanize>[0], Number(seed),
           (bounds ?? undefined) as Parameters<typeof music.humanize>[2])),

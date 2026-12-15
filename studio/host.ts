@@ -69,6 +69,13 @@ function tool(description: string, fields: Schema = {}): McpTool {
 const MAX_TICK = 0x0fffffff
 const idString = { type: "string", minLength: 1, description: "non-empty unique id" }
 const nodeId = { type: "string", description: "track, bus or return id, or \"premaster\" or \"master\"" }
+const curveSchema = (key: string, lo: number, hi: number) => ({
+  type: "array", maxItems: 256, description: "points relative to the note start, offsetTick increasing in 0..duration",
+  items: {
+    type: "object", additionalProperties: false, required: ["offsetTick", key],
+    properties: { offsetTick: { type: "integer", minimum: 0 }, [key]: { type: "number", minimum: lo, maximum: hi } },
+  },
+})
 const noteSchema = {
   type: "object", additionalProperties: false, required: ["id", "at", "duration", "pitch", "velocity"],
   properties: {
@@ -77,6 +84,14 @@ const noteSchema = {
     duration: { type: "integer", minimum: 1, description: "ticks; 1..pattern.length-at" },
     pitch: { type: "integer", minimum: 0, maximum: 127, description: "MIDI note, C4 = 60" },
     velocity: { type: "integer", minimum: 1, maximum: 127 },
+    articulation: { type: "string", minLength: 1, maxLength: 64, description: "instrument articulation / SFZ keyswitch name" },
+    legato: { type: "boolean", description: "glide into this note without a hard re-attack" },
+    detuneCents: { type: "number", minimum: -1200, maximum: 1200, description: "micro-pitch offset in cents" },
+    pan: { type: "number", minimum: -1, maximum: 1, description: "per-note stereo placement" },
+    expression: {
+      type: "object", additionalProperties: false, description: "per-note curves (bend semitones, pressure, brightness)",
+      properties: { bend: curveSchema("semitones", -48, 48), pressure: curveSchema("value", 0, 1), brightness: curveSchema("value", 0, 1) },
+    },
   },
 }
 const patternSchema = {
@@ -85,6 +100,7 @@ const patternSchema = {
     id: idString,
     length: { type: "integer", minimum: 1, maximum: MAX_TICK },
     notes: { type: "array", items: noteSchema },
+    allowOverlap: { type: "boolean", description: "permit same-pitch overlap (polyphonic layering); default strict" },
   },
 }
 const clipSchema = {
@@ -107,6 +123,7 @@ const trackSchema = {
     pan: { type: "number", minimum: -1, maximum: 1 },
     mute: { type: "boolean" },
     solo: { type: "boolean" },
+    allowOverlap: { type: "boolean", description: "permit same-pitch overlap on this track (implied by a cc64 sustain lane)" },
     frozen: { type: "object", description: "frozen track record written by freeze and consumed by thaw" },
   },
 }
@@ -179,11 +196,14 @@ const automationTargetSchema = {
   allOf: [{
     if: { properties: { kind: { const: "send" } }, required: ["kind"] },
     then: { properties: { parameter: { const: "gainDb" } } },
+  }, {
+    if: { properties: { kind: { enum: ["bus", "return"] } }, required: ["kind"] },
+    then: { properties: { parameter: { enum: ["gainDb", "pan"] } } },
   }],
   properties: {
     kind: { type: "string", enum: ["track", "bus", "return", "send"] },
     id: idString,
-    parameter: { type: "string", enum: ["gainDb", "pan"], description: "sends support gainDb only" },
+    parameter: { type: "string", enum: ["gainDb", "pan", "cc1", "cc11", "cc64", "pitchBend"], description: "sends support gainDb only; cc1 (mod), cc11 (expression), cc64 (sustain, unit \"cc\" 0..127) and pitchBend (unit \"semitones\" ±12) target tracks only. Build curves with music.modulate" },
   },
 }
 const automationSchema = {
@@ -525,7 +545,7 @@ export const tools: Record<string, McpTool> = {
   verify: verifyTool,
   compare: tool("Compare two WAV IDs at matched loudness. a/b alias audio/other. summaryOnly omits envelope frames.", { ...input, "a?": "string", "b?": "string", "other?": "string", "alignMs?": "number", "summaryOnly?": "boolean" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
-  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.sr, v.gate, v.bpm. Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
+  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
