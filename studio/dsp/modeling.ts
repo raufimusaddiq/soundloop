@@ -48,6 +48,13 @@ export const modeling = {
     "slew(previous,target,riseS,fallS,sr)": "Asymmetric one-pole smoothing. Assign the result back to a state field.",
     "dcBlock(input,previousInput,previousOutput,hz,sr)": "High-pass DC rejection. Store current input and output for the next frame, independently per channel.",
     "v.duration, v.releaseAge": "Scheduled note length and elapsed release in seconds; releaseAge is zero while held. Use v.gate for the transition.",
+    "v.voiceId": "Deterministic integer slot index (0..polyphony-1) of this voice. Use it for per-voice pan, tremolo phase and subtle analog drift.",
+    "expAdsr(v,a,d,sus,r)": "Analog exponential ADSR: normalized exponential rise/decay/release (charge-curve attack), clean tail cutoff. Voice mode; like adsr it also sets the voice release tail to r seconds.",
+  },
+  filters: {
+    "svf(d.line,input,hz,res,mode)": "Zero-delay-feedback state-variable filter (trapezoidal integrators, stable under fast modulation). mode 0=lp 1=hp 2=bp 3=notch; res 0..1 (1 self-oscillates). Dedicated delay of size >= 4.",
+    "ladder(d.line,input,hz,res,drive)": "4-pole 24 dB/oct one-pole ladder with tanh drive and resonant feedback. hz is the per-stage pole; drive ~1 lifts gently, >1 saturates. Dedicated delay of size >= 5.",
+    "pinkNoise()": "Kellet-refined pink noise from the shared noise LCG. Per-voice state in instrument mode, shared in effect mode.",
   },
   space: {
     "reflect(d.line,meters,coefficient)": "Read one path at 343 m/s with 1/max(1,meters) amplitude loss. Read all paths before one writeDelay per frame. Allocate ceil(sr*maxMeters/343)+1.",

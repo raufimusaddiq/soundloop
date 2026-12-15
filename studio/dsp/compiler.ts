@@ -40,6 +40,8 @@ export interface DslParam {
 
 export interface DslDescription {
   kind: "instrument" | "effect"
+  /** True when the instrument's voice() returns [outL, outR] (scalar returns stay dual-mono). */
+  stereoVoice: boolean
   polyphony: number
   params: DslParam[]
   state: string[]
@@ -125,19 +127,27 @@ const MAX_OPS = 250_000
 export const MAX_SAMPLE_OPS = 50_000
 // Fixed overhead model for the generated process() wrapper and voice spawn/init.
 // Counted in the same abstract "operations" as staticWork() (AST nodes/unrolled body ops).
-const VOICE_FRAME_OPS = 8 // per voice per sample: slot addrs, active/age checks, age update, sum
+const VOICE_FRAME_OPS = 10 // per voice per sample: slot addrs, active/age checks, age update, sum (stereo: two sums)
 const EVENT_FRAME_OPS = 8 // per sample: event-due loop check
 const EFFECT_FRAME_OPS = 8 // per sample: process() call + loop + input/output moves
 const SPAWN_BASE_OPS = 32 // voice scan setup + header fields (freq/dur/vel/rel/seed)
 const SPAWN_SCAN_PER_VOICE_OPS = 6 // free/oldest slot scan per polyphony slot
 const SPAWN_STATE_OP = 2 // state init store per state variable
+const PINK_SLOTS = 7 // Kellet pink-noise state slots (b0..b6), zeroed per voice spawn
+const SPAWN_PINK_OPS = 2 // one zero store per pink slot
 const SPAWN_DELAY_SETUP_OPS = 4 // delay ptr reset + clear-loop scaffolding
 const SPAWN_DELAY_CLEAR_OP = 1 // one store per cleared delay sample
 
+// expAdsr curves (shared with stock.synth): normalized exponential rise/fall.
+const ENV_K = 4
+const ENV_E4 = Math.exp(-ENV_K)
+// Pink-noise output scale: Kellet raw rms ~1.75 with symmetric white -> ~0.44 rms.
+const PINK_SCALE = 0.25
+
 const MATH_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "min", "max", "floor", "ceil", "round"]
-const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "readDelay", "writeDelay"]
-const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36]])
-const VOICE_FIELDS = ["freq", "gate", "vel", "age", "duration", "releaseAge", "sr", "bpm"]
+const BUILTINS = ["fract", "clamp", "saw", "square", "tri", "noise", "adsr", "expAdsr", "pinkNoise", "readDelay", "writeDelay"]
+const MODEL_OPS = new Map([["resonate", 96], ["waveguide", 100], ["reflect", 36], ["svf", 64], ["ladder", 80], ["pinkNoise", 48], ["expAdsr", 40]])
+const VOICE_FIELDS = ["freq", "gate", "vel", "age", "duration", "releaseAge", "voiceId", "sr", "bpm"]
 const RESERVED_TOP = ["params", "state", "delays", "polyphony", "Math", "voice", "process"]
 const IMPORT_FUNCS = ["sin", "cos", "tan", "tanh", "exp", "log", "pow"]
 const impIndex: Record<string, number> = { sin: 0, cos: 1, tan: 2, tanh: 3, exp: 4, log: 5, pow: 6 }
@@ -300,7 +310,9 @@ class Compiler {
   private helperMap = new Map<string, HelperInfo>()
   private builder = new WasmBuilder()
   private layout!: DslLayout
-  private regionOffsets = { noiseOff: 0, delaysStart: 0, regionSize: 0, voiceStride: 0 }
+  private regionOffsets = { noiseOff: 0, pinkOff: 0, delaysStart: 0, regionSize: 0, voiceStride: 0 }
+  /** Set when the instrument's voice() returns [outL, outR] somewhere in its body. */
+  private stereoVoice = false
   private compiledOps = 0
   private normalizedLoops = new Map<any, NormalizedLoop>()
   private work!: DslWork
@@ -334,6 +346,25 @@ class Compiler {
     }
     const program = parsed.program as any
     this.readTopLevel(program)
+    // Stereo voice detection: any `return [a, b]` anywhere in the voice body
+    // makes the whole instrument stereo; scalar returns in it stay dual-mono.
+    if (this.mode === "instrument") {
+      const containsArray = (node: any): boolean => {
+        let found = false
+        const walk = (n: any): void => {
+          if (found || !n || typeof n !== "object") return
+          if (n.type === "ArrayExpression") { found = true; return }
+          this.forEachChild(n, walk)
+        }
+        walk(node)
+        return found
+      }
+      const scan = (node: any): void => {
+        if (node?.type === "ReturnStatement" && node.argument && containsArray(node.argument)) this.stereoVoice = true
+        this.forEachChild(node, scan)
+      }
+      scan(this.modeFn.body)
+    }
     this.checkCallGraph()
     this.checkWorkBound()
     this.computeLayout()
@@ -345,6 +376,7 @@ class Compiler {
     }
     const description: DslDescription = {
       kind: this.mode,
+      stereoVoice: this.stereoVoice,
       polyphony: this.polyphony,
       params: this.params.map((p) => ({ ...p })),
       state: this.state.map((s) => s.name),
@@ -714,6 +746,7 @@ class Compiler {
   /** Worst-case spawn/init operations for one voice allocation event. */
   private voiceSpawnOps(): number {
     let ops = SPAWN_BASE_OPS + this.polyphony * SPAWN_SCAN_PER_VOICE_OPS + this.state.length * SPAWN_STATE_OP
+    ops += PINK_SLOTS * SPAWN_PINK_OPS
     for (const d of this.delays) ops += SPAWN_DELAY_SETUP_OPS + d.max * SPAWN_DELAY_CLEAR_OP
     return ops
   }
@@ -765,7 +798,8 @@ class Compiler {
     const eventsOffset = EVENTS_OFFSET
     const stateBase = aligned(add(PARAMS_OFFSET, mul(this.params.length, 8)))
     const noiseOff = aligned(mul(this.state.length, 8))
-    const delaysStart = aligned(add(noiseOff, 8))
+    const pinkOff = aligned(add(noiseOff, 8))
+    const delaysStart = aligned(add(pinkOff, PINK_SLOTS * 8))
     let delayBytes = 0
     this.delayLayout = this.delays.map((d) => {
       const entryBytes = add(8, mul(d.max, 8))
@@ -794,7 +828,7 @@ class Compiler {
         message: `DSP memory ${memoryBytes} bytes (${pages} pages) exceeds the 16 MB limit`,
         hint: "reduce delay max samples, state, or polyphony",
       })
-    this.regionOffsets = { noiseOff, delaysStart, regionSize, voiceStride }
+    this.regionOffsets = { noiseOff, pinkOff, delaysStart, regionSize, voiceStride }
     this.builder.memoryPages = pages
     this.builder.memoryMaxPages = pages
     this.builder.memoryBytes = memoryBytes
@@ -860,10 +894,17 @@ class Compiler {
       ctx.special = { v: v!, p: p!, s: s!, d: d!, ctx: "", inL: "", inR: "" }
       this.hoistImmutable(ctx, this.modeFn.body)
       this.compileBlock(ctx, this.modeFn.body, false)
-      ctx.asm.f64Const(0) // fallback voice value
-      const typeIdx = b.typeIdx([I32], [F64])
-      const idx = b.addFunc(typeIdx, [I32], ctx.asm)
-      if (idx !== modeIndex) throw new Error("internal mode fn index mismatch")
+      if (this.stereoVoice) {
+        ctx.asm.f64Const(0); ctx.asm.f64Const(0) // fallback [0, 0]
+        const typeIdx = b.typeIdx([I32], [F64, F64])
+        const idx = b.addFunc(typeIdx, [I32], ctx.asm)
+        if (idx !== modeIndex) throw new Error("internal mode fn index mismatch")
+      } else {
+        ctx.asm.f64Const(0) // fallback voice value
+        const typeIdx = b.typeIdx([I32], [F64])
+        const idx = b.addFunc(typeIdx, [I32], ctx.asm)
+        if (idx !== modeIndex) throw new Error("internal mode fn index mismatch")
+      }
     } else {
       const ctx = new Ctx(1)
       ctx.kind = "effect"
@@ -976,6 +1017,10 @@ class Compiler {
     this.state.forEach((s, i) => {
       asm.localGet(base); asm.f64Const(s.initial); asm.storeF64(64 + i * 8)
     })
+    // pink-noise state reset (deterministic per voice)
+    for (let k = 0; k < PINK_SLOTS; k++) {
+      asm.localGet(base); asm.f64Const(0); asm.storeF64(64 + sr.pinkOff + k * 8)
+    }
     // clear delay pointers + buffers
     for (const d of this.delayLayout) {
       const regionBase = 64
@@ -996,6 +1041,10 @@ class Compiler {
     const asm = new Asm(1) // frames
     const i = asm.newLocal(I32), v = asm.newLocal(I32), evIdx = asm.newLocal(I32), evCount = asm.newLocal(I32), evPtr = asm.newLocal(I32), vbase = asm.newLocal(I32)
     const sum = asm.newLocal(F64), invSr = asm.newLocal(F64)
+    // stereo voice: separate accumulators + temporaries for the two results
+    const sumR = this.stereoVoice ? asm.newLocal(F64) : sum
+    const lTmp = this.stereoVoice ? asm.newLocal(F64) : sum
+    const rTmp = this.stereoVoice ? asm.newLocal(F64) : sum
     // invSr = 1 / sr
     asm.f64Const(1); asm.i32Const(0); asm.loadF64(0); asm.div(); asm.localSet(invSr)
     asm.i32Const(0); asm.loadI32(16); asm.localSet(evCount)
@@ -1012,6 +1061,7 @@ class Compiler {
     asm.localGet(evIdx); asm.i32Const(1); asm.op(0x6a); asm.localSet(evIdx); asm.br("evLoop")
     asm.end(); asm.end()
     asm.f64Const(0); asm.localSet(sum)
+    if (this.stereoVoice) { asm.f64Const(0); asm.localSet(sumR) }
     asm.i32Const(0); asm.localSet(v)
     asm.block("voiceDone"); asm.loop("voiceLoop")
     asm.localGet(v); asm.i32Const(this.polyphony); asm.op(0x4e); asm.brIf("voiceDone")
@@ -1026,15 +1076,22 @@ class Compiler {
     asm.if()
     asm.localGet(vbase); asm.i32Const(0); asm.storeI32(0)
     asm.else()
-    asm.localGet(sum); asm.localGet(vbase); asm.call(modeIndex); asm.add(); asm.localSet(sum)
+    if (this.stereoVoice) {
+      asm.localGet(vbase); asm.call(modeIndex) // stack: [L, R]
+      asm.localSet(rTmp); asm.localSet(lTmp)
+      asm.localGet(sum); asm.localGet(lTmp); asm.add(); asm.localSet(sum)
+      asm.localGet(sumR); asm.localGet(rTmp); asm.add(); asm.localSet(sumR)
+    } else {
+      asm.localGet(sum); asm.localGet(vbase); asm.call(modeIndex); asm.add(); asm.localSet(sum)
+    }
     asm.localGet(vbase); asm.localGet(vbase); asm.loadF64(8); asm.localGet(invSr); asm.add(); asm.storeF64(8)
     asm.end()
     asm.end()
     asm.localGet(v); asm.i32Const(1); asm.op(0x6a); asm.localSet(v); asm.br("voiceLoop")
     asm.end(); asm.end()
-    // mono out to both channels
+    // out: mono voices write the same sum to both channels; stereo voices write L/R
     asm.i32Const(L.outL); asm.localAddr(i, 8); asm.op(0x6a); asm.localGet(sum); asm.storeF64(0)
-    asm.i32Const(L.outR); asm.localAddr(i, 8); asm.op(0x6a); asm.localGet(sum); asm.storeF64(0)
+    asm.i32Const(L.outR); asm.localAddr(i, 8); asm.op(0x6a); asm.localGet(this.stereoVoice ? sumR : sum); asm.storeF64(0)
     asm.localGet(i); asm.i32Const(1); asm.op(0x6a); asm.localSet(i); asm.br("sampleLoop")
     asm.end(); asm.end()
     return asm
@@ -1289,9 +1346,31 @@ class Compiler {
 
   private compileReturn(ctx: Ctx, node: any): void {
     const asm = ctx.asm
-    if (ctx.kind === "helper" || ctx.kind === "voice") {
+    if (ctx.kind === "helper" || (ctx.kind === "voice" && !this.stereoVoice)) {
       if (!node.argument) this.fail(node, "return needs a numeric expression")
       this.compileExpr(ctx, node.argument)
+      asm.ret()
+      return
+    }
+    if (ctx.kind === "voice") {
+      // stereo voice: return [outL, outR]; a plain scalar return stays dual-mono
+      const arg = node.argument
+      if (!arg) this.fail(node, "return needs a numeric expression or [outL, outR]")
+      if (arg.type === "ArrayExpression") {
+        if (arg.elements.length !== 2 || arg.elements.some((x: any) => !x))
+          this.fail(arg, "stereo voice must return [outL, outR]", "example: return [x * 0.8, x * 0.3]")
+        this.compileExpr(ctx, arg.elements[0])
+        this.compileExpr(ctx, arg.elements[1])
+        asm.ret()
+        return
+      }
+      if (arg.type === "ConditionalExpression")
+        this.fail(arg, "split a ternary into if/else branches returning [outL, outR]", "the stereo return shape must be visible at each branch")
+      const tmp = asm.newLocal(F64)
+      this.compileExpr(ctx, arg)
+      asm.localSet(tmp)
+      asm.localGet(tmp)
+      asm.localGet(tmp)
       asm.ret()
       return
     }
@@ -1504,6 +1583,14 @@ class Compiler {
       asm.sub(); asm.f64Const(0); asm.fmax()
       return
     }
+    if (key === "v:voiceId") {
+      // slot index = (vbase - stateBase) / voiceStride — deterministic integer
+      asm.localGet(0)
+      asm.i32Const(this.layout.stateBase); asm.op(0x6b)
+      asm.i32Const(this.regionOffsets.voiceStride); asm.op(0x6d)
+      asm.i32ToF64()
+      return
+    }
     if (key === "v:gate") {
       asm.localGet(0); asm.loadF64(8)
       asm.localGet(0); asm.loadF64(16)
@@ -1679,6 +1766,22 @@ class Compiler {
         if (args[0]?.type !== "Identifier" || args[0].name !== ctx.special.v)
           this.fail(args[0] ?? node, "adsr() first argument must be v", "usage: adsr(v, 0.005, 0.2, 0.6, 0.3)")
         this.emitAdsr(ctx, node, args[1], args[2], args[3], args[4])
+        return
+      }
+      case "expAdsr": {
+        arity(5, "expAdsr(v, attackS, decayS, sustain, releaseS) in voice mode")
+        if (ctx.kind !== "voice")
+          this.fail(node, "expAdsr() is only available in voice mode", "instrument patches use function voice(v, p, s, d)")
+        if (args[0]?.type !== "Identifier" || args[0].name !== ctx.special.v)
+          this.fail(args[0] ?? node, "expAdsr() first argument must be v", "usage: expAdsr(v, 0.005, 0.2, 0.6, 0.3)")
+        this.emitExpAdsr(ctx, node, args[1], args[2], args[3], args[4])
+        return
+      }
+      case "pinkNoise": {
+        arity(0, "pinkNoise()")
+        if (ctx.kind === "helper")
+          this.fail(node, "pinkNoise() is only available in voice or process mode", "pass a noise sample as a helper argument instead")
+        this.emitPinkNoise(ctx)
         return
       }
       case "readDelay":
@@ -1955,6 +2058,8 @@ class Compiler {
 
   private emitModel(ctx: Ctx, node: any, name: string): void {
     if (ctx.kind === "helper") this.fail(node, `${name} requires voice or process state`)
+    if (name === "svf") return this.emitSvf(ctx, node)
+    if (name === "ladder") return this.emitLadder(ctx, node)
     const asm = ctx.asm
     const line = this.delayInfo(ctx, node.arguments[0])
     const min = name === "waveguide" ? 4 : name === "reflect" ? 2 : 3
@@ -2010,5 +2115,284 @@ class Compiler {
     asm.localGet(radius); asm.mul()
     const next = save()
     this.writeLine(ctx, line, next); asm.localGet(next)
+  }
+
+  /** svf(d.line, input, hz, res, mode) — trapezoidal zero-delay-feedback SVF.
+   *  State (hp, lp, bp) rides the delay line: reads the previous three samples,
+   *  then writes bp, lp, hp so hp lands at ptr-1 for the next frame. */
+  private emitSvf(ctx: Ctx, node: any): void {
+    const asm = ctx.asm
+    const line = this.delayInfo(ctx, node.arguments[0])
+    if (line.max < 4) this.fail(node, "svf needs a delay line of at least 4 samples")
+    const [input, hz, res, mode] = node.arguments.slice(1).map((x: any) => this.evalToLocal(ctx, x))
+    const save = (): number => { const l = asm.newLocal(F64); asm.localSet(l); return l }
+    const srLoad = (): void => { asm.i32Const(0); asm.loadF64(0) }
+    const constLocal = (value: number): number => { const l = asm.newLocal(F64); asm.f64Const(value); asm.localSet(l); return l }
+    // fc = clamp(hz, 10, sr*0.49)
+    asm.localGet(hz); asm.f64Const(10); asm.fmax()
+    srLoad(); asm.f64Const(0.49); asm.mul(); asm.fmin()
+    const fc = save()
+    // g = tan(PI*fc/sr)
+    asm.localGet(fc); asm.f64Const(Math.PI); asm.mul(); srLoad(); asm.div(); asm.call(impIndex.tan!)
+    const g = save()
+    // k = 2*(1 - clamp(res, 0, 1)) — res 1 oscillates, res 0 is heavily damped
+    asm.f64Const(1)
+    asm.localGet(res); asm.f64Const(0); asm.fmax(); asm.f64Const(1); asm.fmin()
+    asm.sub(); asm.f64Const(2); asm.mul()
+    const k = save()
+    // a1 = 1/(1 + g*(g + k))
+    asm.f64Const(1)
+    asm.localGet(g); asm.localGet(g); asm.localGet(k); asm.add(); asm.mul()
+    asm.f64Const(1); asm.add()
+    asm.div()
+    const a1 = save()
+    // previous state, before any write this frame
+    this.readLine(ctx, line, constLocal(1)); const hpPrev = save()
+    this.readLine(ctx, line, constLocal(2)); const lpPrev = save()
+    this.readLine(ctx, line, constLocal(3)); const bpPrev = save()
+    // bp = a1 * ((1 - g*g) * bpPrev + g * (input - lpPrev + hpPrev))
+    asm.localGet(a1)
+    asm.f64Const(1); asm.localGet(g); asm.localGet(g); asm.mul(); asm.sub()
+    asm.localGet(bpPrev); asm.mul()
+    asm.localGet(g); asm.localGet(input); asm.localGet(lpPrev); asm.sub(); asm.localGet(hpPrev); asm.add(); asm.mul()
+    asm.add()
+    asm.mul()
+    const bp = save()
+    // lp = lpPrev + g * (bp + bpPrev)
+    asm.localGet(lpPrev); asm.localGet(g); asm.localGet(bp); asm.localGet(bpPrev); asm.add(); asm.mul(); asm.add()
+    const lp = save()
+    // hp = input - k*bp - lp ; notch = input - k*bp (= hp + lp)
+    asm.localGet(input); asm.localGet(k); asm.localGet(bp); asm.mul(); asm.sub(); asm.localGet(lp); asm.sub()
+    const hp = save()
+    asm.localGet(input); asm.localGet(k); asm.localGet(bp); asm.mul(); asm.sub()
+    const notch = save()
+    // write order bp, lp, hp — hp ends at ptr-1 for the next frame
+    this.writeLine(ctx, line, bp)
+    this.writeLine(ctx, line, lp)
+    this.writeLine(ctx, line, hp)
+    // mode: <0.5 lp, <1.5 hp, <2.5 bp, else notch (each branch yields one f64)
+    asm.localGet(mode); asm.f64Const(0.5); asm.fcmp("<"); asm.if(F64)
+    asm.localGet(lp)
+    asm.else()
+    asm.localGet(mode); asm.f64Const(1.5); asm.fcmp("<"); asm.if(F64)
+    asm.localGet(hp)
+    asm.else()
+    asm.localGet(mode); asm.f64Const(2.5); asm.fcmp("<"); asm.if(F64)
+    asm.localGet(bp)
+    asm.else()
+    asm.localGet(notch)
+    asm.end()
+    asm.end()
+    asm.end()
+  }
+
+  /** ladder(d.line, input, hz, res, drive) — 4-pole 24 dB/oct one-pole ladder.
+   *  tanh drive shapes the input; resonant feedback subtracts clamp(res,0,1)
+   *  times the previous lp. State (s1..s4) rides the delay line; lp lands at
+   *  ptr-1 as the next frame's feedback source. */
+  private emitLadder(ctx: Ctx, node: any): void {
+    const asm = ctx.asm
+    const line = this.delayInfo(ctx, node.arguments[0])
+    if (line.max < 5) this.fail(node, "ladder needs a delay line of at least 5 samples")
+    const [input, hz, res, drive] = node.arguments.slice(1).map((x: any) => this.evalToLocal(ctx, x))
+    const save = (): number => { const l = asm.newLocal(F64); asm.localSet(l); return l }
+    const srLoad = (): void => { asm.i32Const(0); asm.loadF64(0) }
+    const constLocal = (value: number): number => { const l = asm.newLocal(F64); asm.f64Const(value); asm.localSet(l); return l }
+    // fc = clamp(hz, 10, sr*0.49)
+    asm.localGet(hz); asm.f64Const(10); asm.fmax()
+    srLoad(); asm.f64Const(0.49); asm.mul(); asm.fmin()
+    const fc = save()
+    // pole = 1 - exp(-2*PI*fc/sr)
+    asm.f64Const(-2 * Math.PI); asm.localGet(fc); asm.mul(); srLoad(); asm.div()
+    asm.call(impIndex.exp!)
+    const e = save()
+    asm.f64Const(1); asm.localGet(e); asm.sub()
+    const pole = save()
+    // shaped = tanh(input*g)/tanh(clamp(g, 1e-4, 4)), g = clamp(drive, 0, 8)
+    asm.localGet(drive); asm.f64Const(0); asm.fmax(); asm.f64Const(8); asm.fmin()
+    const g = save()
+    asm.localGet(g); asm.f64Const(1e-4); asm.fmax(); asm.f64Const(4); asm.fmin()
+    asm.call(impIndex.tanh!)
+    const norm = save()
+    asm.localGet(input); asm.localGet(g); asm.mul(); asm.call(impIndex.tanh!)
+    asm.localGet(norm); asm.div()
+    const shaped = save()
+    // previous state, before any write this frame
+    this.readLine(ctx, line, constLocal(1)); const s4 = save()
+    this.readLine(ctx, line, constLocal(2)); const s3 = save()
+    this.readLine(ctx, line, constLocal(3)); const s2 = save()
+    this.readLine(ctx, line, constLocal(4)); const s1 = save()
+    // fed = shaped - clamp(res, 0, 1) * s4
+    asm.localGet(shaped); asm.localGet(res); asm.f64Const(0); asm.fmax(); asm.f64Const(1); asm.fmin()
+    asm.localGet(s4); asm.mul(); asm.sub()
+    const fed = save()
+    // four cascaded one-poles: n = prev + pole*(next - prev)
+    const stage = (prev: number, incoming: number): number => {
+      asm.localGet(prev); asm.localGet(pole); asm.localGet(incoming); asm.localGet(prev); asm.sub(); asm.mul(); asm.add()
+      return save()
+    }
+    const n1 = stage(s1, fed)
+    const n2 = stage(s2, n1)
+    const n3 = stage(s3, n2)
+    const lp = stage(s4, n3)
+    // write order s1..lp — lp ends at ptr-1 (next frame's feedback source)
+    this.writeLine(ctx, line, n1)
+    this.writeLine(ctx, line, n2)
+    this.writeLine(ctx, line, n3)
+    this.writeLine(ctx, line, lp)
+    asm.localGet(lp)
+  }
+
+  /** pinkNoise() — Kellet-refined pink noise. White comes from the shared
+   *  noise LCG (symmetric mapping); six one-pole bands plus one delayed term
+   *  live in the pink state slots, zeroed at every voice spawn. */
+  private emitPinkNoise(ctx: Ctx): void {
+    const asm = ctx.asm
+    const sr = this.regionOffsets
+    // white: advance the shared LCG seed (same stream as noise())
+    const seed = asm.newLocal(I32)
+    this.emitStateAddr(ctx)
+    asm.loadI32(sr.noiseOff)
+    asm.localSet(seed)
+    asm.localGet(seed); asm.i32Const(1664525); asm.op(0x6c); asm.i32Const(1013904223); asm.op(0x6a); asm.localSet(seed)
+    this.emitStateAddr(ctx); asm.localGet(seed); asm.storeI32(sr.noiseOff)
+    asm.localGet(seed); asm.i32Const(1); asm.op(0x76); asm.i32ToF64()
+    asm.f64Const(1073741824); asm.div(); asm.f64Const(1); asm.sub()
+    const w = asm.newLocal(F64); asm.localSet(w)
+    // load b0..b6
+    const b: number[] = []
+    for (let k = 0; k < PINK_SLOTS; k++) {
+      this.emitStateAddr(ctx)
+      asm.i32Const(sr.pinkOff + k * 8)
+      asm.op(0x6a)
+      asm.loadF64(0)
+      const l = asm.newLocal(F64); asm.localSet(l); b.push(l)
+    }
+    // Kellet refined bands: n = pole*b + white*input
+    const POLE = [0.99886, 0.99332, 0.969, 0.8665, 0.55, -0.7616]
+    const INPUT = [0.0555179, 0.0750759, 0.153852, 0.3104856, 0.5329522, -0.016898]
+    const n: number[] = []
+    for (let k = 0; k < 6; k++) {
+      asm.localGet(b[k]!); asm.f64Const(POLE[k]!); asm.mul()
+      asm.localGet(w); asm.f64Const(INPUT[k]!); asm.mul()
+      asm.add()
+      const l = asm.newLocal(F64); asm.localSet(l); n.push(l)
+    }
+    // pink = (bands + b6 + white*0.5362) * PINK_SCALE
+    asm.localGet(n[0]!)
+    for (let k = 1; k < 6; k++) { asm.localGet(n[k]!); asm.add() }
+    asm.localGet(b[6]!); asm.add()
+    asm.localGet(w); asm.f64Const(0.5362); asm.mul(); asm.add()
+    asm.f64Const(PINK_SCALE); asm.mul()
+    const out = asm.newLocal(F64); asm.localSet(out)
+    // store the updated state
+    for (let k = 0; k < 6; k++) {
+      this.emitStateAddr(ctx)
+      asm.i32Const(sr.pinkOff + k * 8)
+      asm.op(0x6a)
+      asm.localGet(n[k]!)
+      asm.storeF64(0)
+    }
+    this.emitStateAddr(ctx)
+    asm.i32Const(sr.pinkOff + 6 * 8)
+    asm.op(0x6a)
+    asm.localGet(w); asm.f64Const(0.115926); asm.mul()
+    asm.storeF64(0)
+    asm.localGet(out)
+  }
+
+  /** expAdsr(v, a, d, sus, r) — analog exponential ADSR. Normalized exponential
+   *  rise/decay/release curves (endpoints exact), denormal/tail cutoff, and the
+   *  same release-tail bookkeeping as adsr (slot offset 40). */
+  private emitExpAdsr(ctx: Ctx, node: any, aNode: any, dNode: any, sNode: any, rNode: any): void {
+    const asm = ctx.asm
+    const a = this.evalToLocal(ctx, aNode)
+    const d = this.evalToLocal(ctx, dNode)
+    const sus = this.evalToLocal(ctx, sNode)
+    const r = this.evalToLocal(ctx, rNode)
+    // release time is tracked in the voice slot so the runtime knows the release tail
+    asm.localGet(0); asm.localGet(r); asm.storeF64(40)
+    const age = asm.newLocal(F64), dur = asm.newLocal(F64), val = asm.newLocal(F64), held = asm.newLocal(F64)
+    asm.localGet(0); asm.loadF64(8); asm.localSet(age)
+    asm.localGet(0); asm.loadF64(16); asm.localSet(dur)
+    asm.f64Const(0); asm.localSet(val)
+    // normalized segments: rise(x) 0→1, fall(x) 1→0 over x ∈ [0,1]
+    const tmpLocal = (emit: () => void): number => {
+      const l = asm.newLocal(F64); emit(); asm.localSet(l); return l
+    }
+    const riseInto = (x: number): void => {
+      asm.f64Const(-ENV_K); asm.localGet(x); asm.mul(); asm.call(impIndex.exp!)
+      const e = asm.newLocal(F64); asm.localSet(e)
+      asm.f64Const(1); asm.localGet(e); asm.sub(); asm.f64Const(1 - ENV_E4); asm.div()
+    }
+    const fallInto = (x: number): void => {
+      asm.f64Const(-ENV_K); asm.localGet(x); asm.mul(); asm.call(impIndex.exp!)
+      const e = asm.newLocal(F64); asm.localSet(e)
+      asm.localGet(e); asm.f64Const(ENV_E4); asm.sub(); asm.f64Const(1 - ENV_E4); asm.div()
+    }
+    // if (age < dur) { attack/decay/sustain } else { release }
+    asm.localGet(age); asm.localGet(dur); asm.fcmp("<"); asm.if()
+    // attack
+    asm.localGet(age); asm.localGet(a); asm.fcmp("<"); asm.if()
+    asm.localGet(a); asm.f64Const(0); asm.fcmp(">"); asm.if()
+    riseInto(tmpLocal(() => { asm.localGet(age); asm.localGet(a); asm.div() }))
+    asm.localSet(val)
+    asm.else()
+    asm.f64Const(1); asm.localSet(val)
+    asm.end()
+    asm.else()
+    // decay
+    asm.localGet(age); asm.localGet(a); asm.localGet(d); asm.add(); asm.fcmp("<"); asm.if()
+    asm.localGet(d); asm.f64Const(0); asm.fcmp(">"); asm.if()
+    fallInto(tmpLocal(() => { asm.localGet(age); asm.localGet(a); asm.sub(); asm.localGet(d); asm.div() }))
+    asm.f64Const(1); asm.localGet(sus); asm.sub(); asm.mul()
+    asm.localGet(sus); asm.add()
+    asm.localSet(val)
+    asm.else()
+    asm.localGet(sus); asm.localSet(val)
+    asm.end()
+    asm.else()
+    asm.localGet(sus); asm.localSet(val)
+    asm.end()
+    asm.end()
+    asm.else()
+    // held = the envelope value at gate-off (dur), same segment logic
+    asm.f64Const(0); asm.localSet(held)
+    asm.localGet(dur); asm.localGet(a); asm.fcmp("<"); asm.if()
+    asm.localGet(a); asm.f64Const(0); asm.fcmp(">"); asm.if()
+    riseInto(tmpLocal(() => { asm.localGet(dur); asm.localGet(a); asm.div() }))
+    asm.localSet(held)
+    asm.else()
+    asm.f64Const(1); asm.localSet(held)
+    asm.end()
+    asm.else()
+    asm.localGet(dur); asm.localGet(a); asm.localGet(d); asm.add(); asm.fcmp("<"); asm.if()
+    asm.localGet(d); asm.f64Const(0); asm.fcmp(">"); asm.if()
+    fallInto(tmpLocal(() => { asm.localGet(dur); asm.localGet(a); asm.sub(); asm.localGet(d); asm.div() }))
+    asm.f64Const(1); asm.localGet(sus); asm.sub(); asm.mul()
+    asm.localGet(sus); asm.add()
+    asm.localSet(held)
+    asm.else()
+    asm.localGet(sus); asm.localSet(held)
+    asm.end()
+    asm.else()
+    asm.localGet(sus); asm.localSet(held)
+    asm.end()
+    asm.end()
+    // release
+    asm.localGet(r); asm.f64Const(0); asm.fcmp(">"); asm.if()
+    asm.localGet(age); asm.localGet(dur); asm.localGet(r); asm.add(); asm.fcmp("<"); asm.if()
+    fallInto(tmpLocal(() => { asm.localGet(age); asm.localGet(dur); asm.sub(); asm.localGet(r); asm.div() }))
+    asm.localGet(held); asm.mul()
+    asm.localSet(val)
+    asm.end()
+    asm.end()
+    asm.end()
+    // denormal/tail cutoff: exact zero below 1e-6
+    asm.localGet(val); asm.f64Const(1e-6); asm.fcmp("<"); asm.if(F64)
+    asm.f64Const(0)
+    asm.else()
+    asm.localGet(val)
+    asm.end()
   }
 }

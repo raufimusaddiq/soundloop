@@ -17,7 +17,7 @@ import { importAsset, library, samplerInputs } from "./library.ts"
 import { AudioPreview, ImagePreview, type McpTool } from "./mcp.ts"
 import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
-import { compileGraph, describe, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
+import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
 import { buildPlugins, hasCCompiler } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
@@ -328,15 +328,7 @@ export const SCRIPT_SCHEMA = {
 
 // ---- device catalog --------------------------------------------------------
 
-// mixer.ts keeps STOCK private; probe the stock names plus planned additions so
-// listing follows describe() as the DSP workstream lands new devices.
-// ponytail: candidate list; switch to an exported STOCK_TYPES if mixer adds one.
-const STOCK_CANDIDATES = [
-  "stock.gain", "stock.eq", "stock.compressor", "stock.delay", "stock.reverb",
-  "stock.saturation", "stock.limiter", "stock.synth", "stock.drum", "stock.sampler",
-  "stock.gate", "stock.filter", "stock.chorus", "stock.tape", "stock.bitcrusher",
-  "stock.flanger", "stock.phaser",
-]
+// mixer.ts owns the stock registry; the catalog follows describe() exactly.
 const DEVICE_SUMMARIES: Record<string, string> = {
   "stock.gain": "trim, fadeDb attenuation (automate it for a fade), stereo width, mono fold and polarity",
   "stock.eq": "high-pass, low-pass and one peaking bell",
@@ -358,7 +350,7 @@ const DEVICE_SUMMARIES: Record<string, string> = {
 }
 
 export function deviceCatalog() {
-  const catalog: { type: string; kind: string; summary: string; params: string[] }[] = STOCK_CANDIDATES.flatMap((type) => {
+  const catalog: { type: string; kind: string; summary: string; params: string[] }[] = STOCK_TYPES.flatMap((type) => {
     const d = describe(type)
     if (!d) return []
     return [{
@@ -526,7 +518,7 @@ export const tools: Record<string, McpTool> = {
   verify: verifyTool,
   compare: tool("Compare two WAV IDs at matched loudness. a/b alias audio/other. summaryOnly omits envelope frames.", { ...input, "a?": "string", "b?": "string", "other?": "string", "alignMs?": "number", "summaryOnly?": "boolean" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
-  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.sr, v.gate, v.bpm. Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, noise(), fract, clamp, adsr(v,a,d,s,r). source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
+  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.sr, v.gate, v.bpm. Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
