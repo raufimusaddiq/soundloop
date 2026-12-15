@@ -118,7 +118,7 @@ export default test<Act, undefined, { delay: typeof delay }>({
 
 // Deterministic static contract: exact timing, feedback, pingpong, filters,
 // mix, musical divisions and block subdivision invariance.
-interface StaticAct { op: "run" }
+interface StaticAct { op: "run"; ms: number; bpm: number; block: number }
 interface StaticMetrics {
   echoAt: number
   echoAmp: number
@@ -139,20 +139,20 @@ interface StaticMetrics {
 const SSR = 8000
 const staticHost = host<Record<string, never>, StaticAct, StaticMetrics>({
   open: () => ({}),
-  act() {
+  act(_app, { ms, bpm, block }) {
     const run = (params: Params, frames: number, l0 = 1, r0 = l0): [Float32Array, Float32Array] => {
       const dev = createDevice("stock.delay", params, SSR)
       const l = new Float32Array(frames)
       const r = new Float32Array(frames)
       l[0] = l0; r[0] = r0
-      dev.process(l, r, { bpm: 120 })
+      dev.process(l, r, { bpm })
       return [l, r]
     }
     const firstAt = (buf: Float32Array): number => {
       for (let i = 1; i < buf.length; i++) if (Math.abs(buf[i]!) > 1e-7) return i
       return -1
     }
-    const base: Params = { time: 40, feedback: 0, pingPong: false, hpHz: 20, lpHz: 20000, mix: 1 }
+    const base: Params = { time: ms, feedback: 0, pingPong: false, hpHz: 20, lpHz: 20000, mix: 1 }
     const plain = run(base, 1200)
     const echoAt = firstAt(plain[0])
     const echoAmp = plain[0][echoAt] ?? 0
@@ -181,18 +181,18 @@ const staticHost = host<Record<string, never>, StaticAct, StaticMetrics>({
     const divisionAt = firstAt(division[0])
     const tripletAt = firstAt(triplet[0])
 
-    const blockParams: Params = { ...base, time: 40, feedback: 0.4, pingPong: true }
+    const blockParams: Params = { ...base, feedback: 0.4, pingPong: true }
     const whole = run(blockParams, 2000, 1, 0)
     const dev = createDevice("stock.delay", blockParams, SSR)
     const l = new Float32Array(2000)
     const r = new Float32Array(2000)
     l[0] = 1
     let off = 0
-    const sizes = [1, 7, 64, 256, 512]
+    const sizes = [1, block, 64, 256, 512]
     let si = 0
     while (off < 2000) {
       const n = Math.min(sizes[si++ % sizes.length]!, 2000 - off)
-      dev.process(l.subarray(off, off + n), r.subarray(off, off + n), { bpm: 120 })
+      dev.process(l.subarray(off, off + n), r.subarray(off, off + n), { bpm })
       off += n
     }
     let blockMaxDiff = 0
@@ -207,7 +207,7 @@ const staticHost = host<Record<string, never>, StaticAct, StaticMetrics>({
       pingL, pingR, pingRFirst,
       dry: dry[0][0] ?? 0,
       mixedDry: mixed[0][0] ?? 0,
-      mixedEcho: mixed[0][320] ?? 0,
+      mixedEcho: mixed[0][echoAt] ?? 0,
       filterRatio, divisionAt, tripletAt, blockMaxDiff, finite,
     }
   },
@@ -218,12 +218,15 @@ export const staticContract = test<StaticAct, undefined, { staticDelay: typeof s
   description: "stock.delay static timing, feedback, pingpong, filters, mix, divisions and block invariance",
   maxSteps: 1,
   hosts: { staticDelay: staticHost },
-  choices: () => [choice<StaticAct>({ op: "run" })],
+  choices: () => [generated<StaticAct>("delay", g.object({
+    op: g.constant("run"), ms: g.int(2, 90), bpm: g.int(100, 220), block: g.int(1, 512),
+  }))],
   act(w, a) { w.hosts.staticDelay.send(a) },
-  reply(_w, _sent, raw) {
+  reply(_w, { action }, raw) {
     const m = raw as StaticMetrics
+    const eighth = SSR * 30 / action.bpm
     assert(m.finite, "static-output-finite", "non-finite static output")
-    assert(m.echoAt === 320, "static-echo-timing", `echo at ${m.echoAt}, expected 320`)
+    assert(m.echoAt === action.ms * SSR / 1000, "static-echo-timing", `echo at ${m.echoAt} for ${action.ms} ms`)
     assert(Math.abs(m.echoAmp) > 0.5, "static-echo-level", `echo amplitude ${m.echoAmp}`)
     assert(m.secondRatio > 0.25 && m.secondRatio < 0.8, "feedback-decay",
       `second/first echo ratio ${m.secondRatio}`)
@@ -233,8 +236,8 @@ export const staticContract = test<StaticAct, undefined, { staticDelay: typeof s
     assert(Math.abs(m.mixedDry - 0.5) < 1e-6 && Math.abs(m.mixedEcho) > 0.4,
       "mix-half", `dry ${m.mixedDry} echo ${m.mixedEcho}`)
     assert(m.filterRatio < 0.5 && m.filterRatio >= 0, "lp-filter-tone", `filter ratio ${m.filterRatio}`)
-    assert(m.divisionAt === 2000, "division-eighth", `1/8 echo at ${m.divisionAt}, expected 2000`)
-    assert(m.tripletAt === 1333, "division-triplet", `1/8t echo at ${m.tripletAt}, expected 1333`)
+    assert(m.divisionAt === Math.round(eighth), "division-eighth", `1/8 echo at ${m.divisionAt}, expected ${eighth}`)
+    assert(m.tripletAt === Math.round(eighth * 2 / 3), "division-triplet", `1/8t echo at ${m.tripletAt}`)
     assert(m.blockMaxDiff <= 1e-6, "block-subdivision-invariant", `max diff ${m.blockMaxDiff}`)
   },
 })

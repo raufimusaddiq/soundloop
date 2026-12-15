@@ -253,23 +253,24 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
   const framesForMs = (ms: number): number => clamp(Math.round((ms * sr) / 1000), 1, MAXF)
   const msOf = (t: unknown, bpm: number): number =>
     typeof t === "string" ? divisionMs(t, bpm) : typeof t === "number" ? t : 250
-  const initialFrames = framesForMs(msOf(p.time, 120))
   const hintMs = options.maxDelayMs
+  // The planner resolves divisions at the song tempo. A second calculation
+  // at 120 BPM could allocate more than the approved capacity at faster tempos.
   const maxFrames = typeof hintMs === "number" && Number.isFinite(hintMs) && hintMs > 0
-    ? Math.max(initialFrames, framesForMs(hintMs))
-    : initialFrames
+    ? framesForMs(hintMs)
+    : framesForMs(msOf(p.time, 120))
   let bufL = new Float32Array(maxFrames + 1)
   let bufR = new Float32Array(maxFrames + 1)
   let wp = 0
   let echoMs = num(p, "time", 250)
   let started = false
-  let currentDelay = initialFrames // exact integer when unchanged; fractional only while gliding
-  const smoothCoef = 1 - Math.exp(-1 / (0.005 * sr)) // ponytail: fixed 5 ms glide, enough to avoid clicks
+  let currentDelay = 0 // assigned from actual tempo on first process
+  const smoothCoef = 1 - Math.exp(-1 / (0.005 * sr)) // 5 ms glide
   const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
   const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
   const grow = (needFrames: number): void => {
     const cap = bufL.length
-    const newCap = needFrames + 1
+    const newCap = Math.min(MAXF + 1, Math.max(needFrames + 1, cap * 2))
     const nl = new Float32Array(newCap)
     const nr = new Float32Array(newCap)
     for (let d = 1; d <= cap; d++) {
