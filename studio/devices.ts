@@ -5,6 +5,7 @@
 import type { Device as ScoreDevice, Params } from "./types.ts"
 import { describe, divisionMs, resolveParams, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
 import { createDslDevice } from "./dsp/device.ts"
+import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 
@@ -412,72 +413,38 @@ const satDevice = (p: Params, sr: number): Built => {
   }
 }
 
-// 4x true-peak interpolation kernels: 6 fractional phases around a sample,
-// 8 samples each side of a Hann-windowed sinc (DC-normalised).
-const TP_H = 16
-const TP_PHASES = [-0.75, -0.5, -0.25, 0.25, 0.5, 0.75]
-const TP_KERNEL: Float64Array[] = TP_PHASES.map((phase) => {
-  const k = new Float64Array(2 * TP_H + 1)
-  for (let idx = 0; idx < k.length; idx++) {
-    const off = idx - TP_H
-    const u = phase - off
-    if (Math.abs(u) >= TP_H) continue
-    const sinc = Math.abs(u) < 1e-9 ? 1 : Math.sin(Math.PI * u) / (Math.PI * u)
-    k[idx] = sinc * (0.5 + 0.5 * Math.cos((Math.PI * u) / TP_H))
-  }
-  let sum = 0
-  for (const v of k) sum += v
-  if (Math.abs(sum) > 1e-9) for (let i = 0; i < k.length; i++) k[i]! /= sum
-  return k
-})
-
 const limiterDevice = (p: Params, sr: number): Built => {
   const maxLook = Math.round((10 * sr) / 1000) // schema bound: lookaheadMs <= 10
-  const size = maxLook + 2 * TP_H + 16
+  const half = TRUE_PEAK_TAPS >> 1 // 6 samples behind, 5 ahead
+  const size = maxLook + 2 * TRUE_PEAK_TAPS + 16
   const ringL = new Float32Array(size)
   const ringR = new Float32Array(size)
-  const req = new Float32Array(size) // required linear gain per sample
+  const req = new Float32Array(size) // required linear gain per meter centre
   const dqIdx: number[] = []
   const dqVal: number[] = []
   let dqHead = 0
   let nAbs = 0
   let gEnv = 1
-  let gr = 0
+  let gr = 0 // last block peak reduction, positive dB
+  let grPeak = 0 // device lifetime peak reduction, positive dB
   const sampleAt = (ring: Float32Array, idx: number): number => {
     if (idx < 0) return 0
     return ring[((idx % size) + size) % size]!
   }
-  const centeredPeak = (j: number): number => {
+  // Interpolated true-peak magnitude at integer meter centre i, using the exact
+  // polyphase kernels shared with perception's BS.1770 true-peak meter.
+  const centredPeak = (i: number): number => {
     let pk = 0
     for (let ch = 0; ch < 2; ch++) {
       const ring = ch === 0 ? ringL : ringR
-      const v = Math.abs(sampleAt(ring, j))
+      const v = Math.abs(sampleAt(ring, i))
       if (v > pk) pk = v
-      for (let ph = 0; ph < TP_KERNEL.length; ph++) {
-        const ker = TP_KERNEL[ph]!
+      for (let ph = 1; ph < TRUE_PEAK_PHASES.length; ph++) {
+        const ker = TRUE_PEAK_PHASES[ph]!
         let sum = 0
-        for (let off = -TP_H; off <= TP_H; off++)
-          sum += sampleAt(ring, j + off) * ker[off + TP_H]!
+        for (let j = 0; j < TRUE_PEAK_TAPS; j++)
+          sum += sampleAt(ring, i + j - half) * ker[j]!
         const a = Math.abs(sum)
-        if (a > pk) pk = a
-      }
-    }
-    return pk
-  }
-  const cubicAt = (y0: number, y1: number, y2: number, y3: number, t: number): number => {
-    const t1 = t - 1; const t2 = t - 2; const t3 = t - 3
-    return -y0 * t1 * t2 * t3 / 6 + y1 * t * t2 * t3 / 2
-      - y2 * t * t1 * t3 / 2 + y3 * t * t1 * t2 / 6
-  }
-  const causalPeak = (n: number): number => {
-    let pk = 0
-    for (let ch = 0; ch < 2; ch++) {
-      const ring = ch === 0 ? ringL : ringR
-      const y0 = sampleAt(ring, n - 3); const y1 = sampleAt(ring, n - 2)
-      const y2 = sampleAt(ring, n - 1); const y3 = sampleAt(ring, n)
-      const v = Math.abs(y3); if (v > pk) pk = v
-      for (const u of [2.25, 2.5, 2.75]) {
-        const a = Math.abs(cubicAt(y0, y1, y2, y3, u))
         if (a > pk) pk = a
       }
     }
@@ -497,73 +464,62 @@ const limiterDevice = (p: Params, sr: number): Built => {
     process(l, r) {
       const inG = db(num(p, "inputGainDb", 0))
       const look = clamp(Math.round((num(p, "lookaheadMs", 4) * sr) / 1000), 0, maxLook)
-      // Margin covers gain-interpolation ripple; short lookahead relies on the
-      // current block's future samples and gets a little more headroom.
-      const ceiling = db(num(p, "ceilingDbtp", -1)) * (look >= TP_H ? 0.999 : 0.96)
+      // lookaheadMs 0 is a causal sample-peak limiter only (documented limit:
+      // without future samples it cannot see inter-sample peaks). look >= 1 ms
+      // (>= 11 frames at 48 kHz) sees the full true-peak support ahead.
+      const ceiling = db(num(p, "ceilingDbtp", -1))
       const relC = coef(num(p, "releaseMs", 100), sr)
-      const lead = look >= TP_H ? Math.max(1, look - TP_H + 1) : Math.max(1, look + 1)
-      const atkC = look === 0 ? 1 : 1 - Math.exp(-12 / lead)
-      // For short lookahead, borrow future samples from the current block so
-      // the 4x peak estimate stays centred on the sample being limited.
-      const localPeak = (j: number, i: number): number => {
-        let pk = 0
-        for (let ch = 0; ch < 2; ch++) {
-          const ring = ch === 0 ? ringL : ringR
-          const arr = ch === 0 ? l : r
-          const get = (idx: number): number => {
-            if (idx <= nAbs) return sampleAt(ring, idx)
-            const fi = i + (idx - nAbs)
-            return fi < arr.length ? arr[fi]! * inG : 0
-          }
-          const v = Math.abs(get(j)); if (v > pk) pk = v
-          for (let ph = 0; ph < TP_KERNEL.length; ph++) {
-            const ker = TP_KERNEL[ph]!
-            let sum = 0
-            for (let off = -TP_H; off <= TP_H; off++) sum += get(j + off) * ker[off + TP_H]!
-            const a = Math.abs(sum); if (a > pk) pk = a
-          }
-        }
-        return pk
-      }
+      const lead = look - (TRUE_PEAK_TAPS - 1)
+      const atkC = look === 0 || lead <= 0 ? 1 : 1 - Math.exp(-8 / lead)
+      let blockGr = 0
       for (let i = 0; i < l.length; i++) {
         const xL = l[i]! * inG; const xR = r[i]! * inG
         const slot = ((nAbs % size) + size) % size
         ringL[slot] = xL; ringR[slot] = xR
-        if (look >= TP_H) {
-          const j = nAbs - TP_H
-          if (j >= 0) {
-            const pk = centeredPeak(j)
-            const target = pk > ceiling ? ceiling / pk : 1
-            req[((j % size) + size) % size] = target
-            pushTarget(j, target)
-            trimDeque(nAbs - look)
+        if (look > 0) {
+          // Newly complete meter centre i = nAbs - 5 (samples i-6..i+5 known).
+          const iNew = nAbs - (half - 1)
+          if (iNew >= 0) {
+            const pk = centredPeak(iNew)
+            const need = pk > ceiling ? ceiling / pk : 1
+            req[((iNew % size) + size) % size] = need
+            pushTarget(iNew, need)
+          }
+          const m = nAbs - look
+          // Constraints covering sample m are centres m-(half-1)..m+half;
+          // the deque spans the known lookahead window and holds the min.
+          trimDeque(m - (half - 1))
+          const active = dqVal.length > dqHead ? dqVal[dqHead]! : 1
+          if (active < gEnv) gEnv += (active - gEnv) * atkC
+          else if (active > gEnv) gEnv += (active - gEnv) * relC
+          if (gEnv < 0) gEnv = 0
+          if (gEnv > 1) gEnv = 1
+          if (m >= 0) {
+            l[i] = sampleAt(ringL, m) * gEnv
+            r[i] = sampleAt(ringR, m) * gEnv
+            const red = gEnv < 0.999999 ? Math.max(0, -20 * Math.log10(Math.max(gEnv, 1e-6))) : 0
+            if (red > blockGr) blockGr = red
+          } else {
+            l[i] = 0; r[i] = 0
           }
         } else {
-          const future = i + TP_H < l.length
-          const pk = future ? localPeak(nAbs, i) : Math.max(localPeak(nAbs, i), causalPeak(nAbs))
+          // 0 ms: instantaneous sample-peak limiting (inter-sample peaks can
+          // exceed the ceiling and are reported as a documented limitation).
+          const pk = Math.max(Math.abs(xL), Math.abs(xR))
           const target = pk > ceiling ? ceiling / pk : 1
-          req[slot] = target
-          pushTarget(nAbs, target)
-          trimDeque(nAbs - look)
-        }
-        const active = dqVal.length > dqHead ? dqVal[dqHead]! : 1
-        if (active < gEnv) gEnv += (active - gEnv) * atkC
-        else if (active > gEnv) gEnv += (active - gEnv) * relC
-        const m = nAbs - look
-        if (m >= 0) {
-          const reqM = req[((m % size) + size) % size]!
-          const gain = Math.min(gEnv, reqM)
-          l[i] = sampleAt(ringL, m) * gain
-          r[i] = sampleAt(ringR, m) * gain
-          gr = Math.min(0, 20 * Math.log10(Math.max(gain, 1e-6)))
-        } else {
-          l[i] = 0; r[i] = 0
-          gr = 0
+          if (target < gEnv) gEnv = target
+          else if (target > gEnv) gEnv += (target - gEnv) * relC
+          l[i] = xL * gEnv
+          r[i] = xR * gEnv
+          const red = gEnv < 0.999999 ? Math.max(0, -20 * Math.log10(Math.max(gEnv, 1e-6))) : 0
+          if (red > blockGr) blockGr = red
         }
         nAbs++
       }
+      gr = blockGr
+      if (blockGr > grPeak) grPeak = blockGr
     },
-    telemetry: () => ({ gainReductionDb: gr, ceilingDbtp: num(p, "ceilingDbtp", -1) }),
+    telemetry: () => ({ gainReductionDb: gr, peakGainReductionDb: grPeak, ceilingDbtp: num(p, "ceilingDbtp", -1) }),
   }
 }
 
@@ -911,6 +867,7 @@ interface SamplerVoice {
   start: number; age: number; life: number; pos: number; speed: number; amp: number
   aF: number; dur: number; rF: number; dir: number; loop: boolean
   loopStart: number; loopEnd: number; startFrame: number; endFrame: number; gain: number
+  enteredLoop: boolean
 }
 
 const samplerDevice = (p: Params, sr: number): Built => {
@@ -943,6 +900,8 @@ const samplerDevice = (p: Params, sr: number): Built => {
       }
       const loopEnd = endFrame
       const loopStart = clamp(Math.round((loopStartMs * sr) / 1000), startFrame, Math.max(startFrame, loopEnd - 1))
+      const loopLen = loopEnd - loopStart
+      const mod = (v: number, m: number): number => ((v % m) + m) % m
       for (const ev of ctx.events ?? []) {
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
@@ -955,12 +914,24 @@ const samplerDevice = (p: Params, sr: number): Built => {
         const dir = reverse ? -1 : 1
         const initial = dir < 0 ? endFrame - 1 : startFrame
         let pos = initial + dir * age * speed
-        if (loop && loopEnd - loopStart > 1) {
-          const len = loopEnd - loopStart
-          pos = loopStart + (((pos - loopStart) % len) + len) % len
+        let enteredLoop = false
+        if (loop && loopLen > 1) {
+          if (dir > 0) {
+            // Play startFrame..loopEnd once, then wrap at loop end to loopStart.
+            if (pos >= loopEnd) {
+              pos = loopStart + mod(pos - loopEnd, loopLen)
+              enteredLoop = true
+            }
+          } else if (pos < startFrame) {
+            // Reverse plays endFrame-1..startFrame once ("attack" included),
+            // then loops backwards loopEnd-1..loopStart.
+            const wrapped = loopEnd + (pos - startFrame)
+            pos = loopStart + mod(wrapped - loopStart, loopLen)
+            enteredLoop = true
+          }
         }
         let life: number
-        if (buf && buf.length > 1 && loop && loopEnd - loopStart > 1) {
+        if (buf && buf.length > 1 && loop && loopLen > 1) {
           life = Math.max(1, Math.max(0, Math.round(ev.durationFrames)) + rF)
         } else if (buf && buf.length > 1) {
           const bound = dir < 0
@@ -973,7 +944,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
         voices.push({
           start, age, life, pos, speed, amp, aF,
           dur: Math.max(0, Math.round(ev.durationFrames)), rF, dir, loop,
-          loopStart, loopEnd, startFrame, endFrame, gain,
+          loopStart, loopEnd, startFrame, endFrame, gain, enteredLoop,
         })
       }
       if (!buf || buf.length === 0) {
@@ -989,8 +960,20 @@ const samplerDevice = (p: Params, sr: number): Built => {
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
           if (age >= v.life) break
           if (v.loop && len > 1) {
-            if (v.pos < v.loopStart || v.pos >= v.loopEnd)
-              v.pos = v.loopStart + ((((v.pos - v.loopStart) % len) + len) % len)
+            if (v.dir > 0) {
+              if (v.pos >= v.loopEnd) {
+                v.pos = v.loopStart + (((v.pos - v.loopEnd) % len) + len) % len
+                v.enteredLoop = true
+              }
+            } else if (!v.enteredLoop) {
+              if (v.pos < v.startFrame) {
+                const wrapped = v.loopEnd + (v.pos - v.startFrame)
+                v.pos = v.loopStart + (((wrapped - v.loopStart) % len) + len) % len
+                v.enteredLoop = true
+              }
+            } else if (v.pos < v.loopStart) {
+              v.pos = v.loopStart + (((v.pos - v.loopStart) % len) + len) % len
+            }
           }
           let idx = Math.floor(v.pos)
           if (!v.loop) {
@@ -1025,7 +1008,8 @@ const samplerDevice = (p: Params, sr: number): Built => {
 const gateDevice = (p: Params, sr: number): Built => {
   let env = 0
   let hold = 0
-  let gr = 0
+  let gr = 0 // last block peak reduction, positive dB
+  let grPeak = 0 // device lifetime peak reduction, positive dB
   return {
     id: "stock.gate", type: "stock.gate", params: p, latency: 0,
     process(l, r, ctx = {}) {
@@ -1036,6 +1020,7 @@ const gateDevice = (p: Params, sr: number): Built => {
       const closed = db(clamp(num(p, "rangeDb", -80), -100, 0))
       const keyL = ctx.sidechain?.[0] ?? l
       const keyR = ctx.sidechain?.[1] ?? r
+      let blockGr = 0
       for (let i = 0; i < l.length; i++) {
         const a = Math.max(Math.abs(keyL[i]!), Math.abs(keyR[i]!))
         const detDb = 20 * Math.log10(Math.max(a, 1e-6))
@@ -1047,10 +1032,13 @@ const gateDevice = (p: Params, sr: number): Built => {
         const g = closed + (1 - closed) * env
         l[i] = l[i]! * g
         r[i] = r[i]! * g
-        gr = Math.max(0, -20 * Math.log10(Math.max(g, 1e-6)))
+        const red = Math.max(0, -20 * Math.log10(Math.max(g, 1e-6)))
+        if (red > blockGr) blockGr = red
       }
+      gr = blockGr
+      if (blockGr > grPeak) grPeak = blockGr
     },
-    telemetry: () => ({ gainReductionDb: gr }),
+    telemetry: () => ({ gainReductionDb: gr, peakGainReductionDb: grPeak }),
   }
 }
 

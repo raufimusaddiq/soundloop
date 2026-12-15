@@ -246,14 +246,17 @@ function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
 // 48-tap FIR (12 taps per phase), Kaiser(beta=8)-windowed sinc designed once.
 // Phase 0 is the exact identity at integer samples; phases 1..3 interpolate
 // quarter-sample positions. Streaming in chunks, no 4*n buffer.
-const TP_PHASES: Float64Array[] = (() => {
+// Shared with the limiter detector (devices.ts) so meter and limiter cannot
+// disagree about inter-sample peaks.
+export const TRUE_PEAK_TAPS = 12
+export const TRUE_PEAK_PHASES: readonly Float64Array[] = (() => {
   const besselI0 = (x: number): number => {
     let s = 1, t = 1
     for (let k = 1; k < 25; k++) { t *= (x * x) / (4 * k * k); s += t }
     return s
   }
   const beta = 8, H = 24, i0b = besselI0(beta)
-  const phases = Array.from({ length: 4 }, () => new Float64Array(12))
+  const phases = Array.from({ length: 4 }, () => new Float64Array(TRUE_PEAK_TAPS))
   for (let t = -24; t <= 23; t++) {
     const p = ((t % 4) + 4) % 4
     const q = t / 4
@@ -265,8 +268,8 @@ const TP_PHASES: Float64Array[] = (() => {
   }
   for (const a of phases) {
     let s = 0
-    for (let j = 0; j < 12; j++) s += a[j]
-    for (let j = 0; j < 12; j++) a[j] /= s // exact unity DC gain per phase
+    for (let j = 0; j < TRUE_PEAK_TAPS; j++) s += a[j]
+    for (let j = 0; j < TRUE_PEAK_TAPS; j++) a[j] /= s // exact unity DC gain per phase
   }
   return phases
 })()
@@ -275,7 +278,7 @@ function truePeakOf(ch: Float32Array[]): Measure<number> {
   const n = len(ch)
   if (n === 0) return unk("no_samples")
   let peak = 0
-  const p1 = TP_PHASES[1], p2 = TP_PHASES[2], p3 = TP_PHASES[3]
+  const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
   const CHUNK = 4096
   for (let ci = 0; ci < ch.length; ci++) {
     const c = ch[ci]
