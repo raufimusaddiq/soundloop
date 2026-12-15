@@ -30,6 +30,16 @@ and asset IDs — no shell, no plugin loading.
   `drop-bass/answer: +240 ticks`.
 - Measurements: keep project facts, measured features and estimates separate;
   `unknown` is never a pass.
+- Delivered scope: plugin hosting is CLAP-only; VST3/LV2 are detected and
+  reported `UNSUPPORTED` until a C++ toolchain / `lilv` is available.
+  `plugins.scan` roots are configured by the host (e.g.
+  `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command), never by
+  agent path arguments; use `plugins.list`/`plugins.describe`/`plugins.state`.
+  `freeze`/`thaw`, `preset.save`/`preset.list`/`preset.apply`, `generate`,
+  `dsl`, `patches`/`patch`, `mix`, `timbre`, `palette`, `critique` and `master`
+  exist. `bus` is not an `edit`/`script` entity kind yet: buses can only be
+  changed in full scores. Genre palettes and template songs were removed; the
+  taste reference is principles-only.
 
 ## Working loop
 

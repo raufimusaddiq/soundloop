@@ -56,8 +56,24 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
   session rate (48 kHz).
 - `device {}` lists every stock device type with a summary and param names;
   `device {"type":"stock.delay"}` returns ranges, defaults, units and meters.
-  Unknown types fail with `UNKNOWN_DEVICE`. External plugin hosting and
-  `plugins.*` operations are planned, not implemented.
+  Unknown types fail with `UNKNOWN_DEVICE`.
+- Plugin hosting is CLAP-only. VST3 and LV2 are detected and reported
+  `UNSUPPORTED` until a C++ toolchain (VST3 SDK) / `lilv` is available.
+  `plugins.scan` roots are configured by the host, e.g.
+  `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command (not path
+  arguments from agent tools); agents see plugin IDs, never paths.
+  `plugins.list` / `plugins.describe` query the inventory, `plugins.state`
+  captures state, `freeze`/`thaw` render and restore a track through its chain,
+  and `preset.save` / `preset.list` / `preset.apply` save and reuse device
+  presets.
+- Custom sound and analysis: `dsl` compile-checks PsychoScript DSP source,
+  `patches`/`patch` list and return reference DSP patches, and `generate` runs
+  confined generator code into a WAV asset. `mix`, `timbre`, `palette`,
+  `critique` and `master` provide one-call mix analysis, timbre
+  fingerprints/similarity, the craft checklist and loudness assist.
+- `bus` entities with sends and returns are supported in full scores, but
+  `bus` is not an `edit`/`script` entity kind yet; author or replace the full
+  score to change buses.
 - `bounce` explicitly requests stock DSP output. Select a track, return,
   `premaster` or `master` tap. Optional `maxSeconds` caps render length
   (default bound 600 s); the response reports `frames`, `durationMs`,
@@ -80,8 +96,9 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
   `studio/packages.ts`). Installation caches digest-checked artifacts, not
   arbitrary executable code. There is no hosted catalog bundled here.
 - `engine` reports UAPMD binaries on PATH. The adapter targets existing UAPMD
-  projects. Full native sequencing, external plugin hosting, live transport
-  and cross-platform device integration are pending.
+  projects. Full native sequencing, VST3/LV2 hosting, live transport and
+  cross-platform device integration are pending; CLAP hosting is the
+  delivered plugin path.
 
 ## Develop and export MIDI
 
