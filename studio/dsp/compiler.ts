@@ -73,10 +73,16 @@ export interface DslLayout {
   mode: "instrument" | "effect"
 }
 
+export interface DslWork {
+  perFrameOps: number
+  spawnOps: number
+}
+
 export interface CompiledDsl {
   bytes: Uint8Array
   layout: DslLayout
   description: DslDescription
+  work: DslWork
 }
 
 export type CompileResult = { ok: true; compiled: CompiledDsl } | { ok: false; error: DslErrorInfo }
@@ -270,6 +276,7 @@ class Compiler {
   private regionOffsets = { noiseOff: 0, delaysStart: 0, regionSize: 0, voiceStride: 0 }
   private compiledOps = 0
   private normalizedLoops = new Map<any, NormalizedLoop>()
+  private work!: DslWork
 
   constructor(source: string) {
     this.src = source
@@ -317,7 +324,7 @@ class Compiler {
       state: this.state.map((s) => s.name),
       delays: Object.fromEntries(this.delays.map((d) => [d.name, d.max])),
     }
-    return { bytes, layout: this.layout, description }
+    return { bytes, layout: this.layout, description, work: this.work }
   }
 
   // ---- top-level ----------------------------------------------------------
@@ -673,19 +680,16 @@ class Compiler {
     this.normalizeAllLoops()
     const memo = new Map<string, number>()
     const bodyOps = this.staticWork(this.modeFn.body, memo)
-    let perSample: number
-    if (this.mode === "instrument") {
-      // Worst-case ≤MAX_BLOCK-frame chunk: per-sample voice bodies × polyphony, wrapper
-      // overhead per sample (per-voice loop × polyphony + event scan), and voice spawn/init
-      // (slot scan, state init, delay clearing) charged per spawn, amortized over MAX_BLOCK
-      // frames with at most MAX_EVENTS spawns per chunk.
-      const spawnOps = this.voiceSpawnOps()
-      const spawnPerSample = Math.ceil((spawnOps * MAX_EVENTS) / MAX_BLOCK)
-      perSample = bodyOps * this.polyphony + this.polyphony * VOICE_FRAME_OPS + EVENT_FRAME_OPS + spawnPerSample
-    } else {
-      // Effect mode runs process() once per output sample: body work + wrapper overhead.
-      perSample = bodyOps + EFFECT_FRAME_OPS
-    }
+    const spawnOps = this.mode === "instrument" ? this.voiceSpawnOps() : 0
+    // Per-frame work and per-spawn/init work are exposed to device.ts, which checks
+    // each actual <=MAX_BLOCK-frame chunk (actual frames/events) before WASM dispatch.
+    const perFrameOps = this.mode === "instrument"
+      ? bodyOps * this.polyphony + this.polyphony * VOICE_FRAME_OPS + EVENT_FRAME_OPS
+      : bodyOps + EFFECT_FRAME_OPS
+    this.work = { perFrameOps, spawnOps }
+    // Compile-time fast reject for the worst full MAX_BLOCK chunk with MAX_EVENTS spawns.
+    const worstChunkOps = perFrameOps * MAX_BLOCK + spawnOps * MAX_EVENTS
+    const perSample = Math.ceil(worstChunkOps / MAX_BLOCK)
     if (perSample > MAX_SAMPLE_OPS) {
       const where = this.mode === "instrument" ? `${this.polyphony} voice${this.polyphony === 1 ? "" : "s"}` : "effect"
       this.fail(this.modeFn, `DSP patch expands to ~${perSample} operations per sample (${where}), limit is ${MAX_SAMPLE_OPS}`, "reduce helper calls, unrolled for loops, polyphony, state, or delay max samples")

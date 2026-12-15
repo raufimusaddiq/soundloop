@@ -111,11 +111,11 @@ or functions.
 - polyphony 1..32
 - fixed loop iterations ≤ 64 unreleased (unrolled)
 - total compiled statement/expression operations ≤ 250 000
-- static expanded work ≤ 50 000 operations per output sample. The static bound is the
-  enforcement of bounded execution: synchronous WASM cannot be pre-empted mid-call, so
-  `blockBudgetMs` and `cpuRatio` in `device.ts` are observation-only telemetry and cannot
-  interrupt a running call. Exactly what is counted (same abstract operation units as the AST
-  estimator):
+- expanded work ≤ 50 000 operations per output sample, enforced both at compile time and
+  against actual runtime chunks before WASM dispatch. Synchronous WASM cannot be pre-empted
+  mid-call, so `blockBudgetMs` and `cpuRatio` in `device.ts` remain observation-only telemetry;
+  the work gate is what bounds execution. Exactly what is counted (same abstract operation
+  units as the AST estimator):
   - **Mode function**: the expanded AST work of `voice()` or `process()`. Helper calls are
     expanded at every call site; unrolled loop bodies are multiplied by their iteration count
     (from the single shared loop normalizer, so validators and codegen cannot disagree).
@@ -123,16 +123,28 @@ or functions.
     per-voice active/age/update loop × polyphony plus the event-due scan); and voice
     spawn/initialization work per spawn — free/oldest voice slot scan, header fields, `state`
     initialization stores, and clearing every delay buffer (one store per cleared sample plus
-    fixed loop setup). Spawn work is charged at worst-case `MAX_EVENTS` spawns per
-    `MAX_BLOCK`-frame chunk, i.e. `ceil(spawnOps × MAX_EVENTS / MAX_BLOCK)` per output sample.
+    fixed loop setup).
   - **Effect mode**: `process()` body work counted once per output sample, plus fixed
     per-sample wrapper overhead.
-  With no recursion and no runtime-variable loops, any accepted patch therefore terminates
-  in a statically known worst-case number of operations per ≤1024-frame process call: at most
-  `MAX_SAMPLE_OPS * MAX_BLOCK`. `blockBudgetMs` in `device.ts` remains observation-only
-  telemetry for wall-clock spikes. No interruptible fuel counter is generated because user
-  code has no unbounded runtime loops, and a synchronous host cannot safely interrupt WASM
-  mid-call without an import/shared-memory channel; the static bound is stronger and cheaper.
+  - Compiler exports the resulting coefficients as `CompiledDsl.work = { perFrameOps,
+    spawnOps }`. Compile-time validation rejects patches whose worst full `MAX_BLOCK` chunk
+    with `MAX_EVENTS` spawns exceeds `MAX_SAMPLE_OPS` per sample.
+  - **Runtime pre-dispatch gate (`device.ts`)**: for every actual chunk (`frames` = that
+    chunk's length, including short final blocks; `events` = events actually dispatched in
+    that chunk, or 0 for effect mode), compute
+    `perFrameOps * frames + spawnOps * events` and reject the call *before* any WASM
+    `process()` invocation if it exceeds `MAX_SAMPLE_OPS * frames`. Spawn/initialization work
+    is therefore never amortized over more frames than the caller actually delivers: e.g. 16
+    events in a 16-frame chunk cannot hide a 90 000-sample delay clear behind a 1024-frame
+    assumption. All chunks of a call are preflighted before processing starts, so a rejected
+    call does not partially render. Short final blocks with no or few events pass normally,
+    including the built-in library patches; a call with actual work over budget throws.
+  With no recursion and no runtime-variable loops, every accepted chunk (and therefore every
+  process call) is bounded by `MAX_SAMPLE_OPS * actual_frames` operations. `blockBudgetMs` in
+  `device.ts` remains observation-only telemetry for wall-clock spikes. No interruptible fuel
+  counter is generated because user code has no unbounded runtime loops, and a synchronous
+  host cannot safely interrupt WASM mid-call without an import/shared-memory channel; the
+  compile-time coefficients plus per-chunk preflight gate bound every dispatch.
 
 ## Compiler pipeline
 

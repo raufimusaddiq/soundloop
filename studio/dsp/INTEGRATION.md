@@ -28,16 +28,20 @@ which structurally implements the stock `Device` interface from `studio/devices.
 - `telemetry()` — `{ voices, cpuRatio, peakCpuRatio, budgetExceeded, peak, calls }`.
   `cpuRatio` is wall time of the last `process` call divided by its audio duration;
   `budgetExceeded` increments when a call takes >1× real time (or > `blockBudgetMs`).
-  `blockBudgetMs` is observation-only telemetry: bounded execution is enforced at compile
-  time by the static per-sample work bound, memory budget, and recursion rejection (see
-  README Limits), since synchronous WASM cannot be interrupted by a wall-clock deadline.
-  The static bound counts expanded `voice()`/`process()` body work (helpers expanded,
-  unrolled loops multiplied), instrument wrapper overhead × polyphony plus event scan,
-  voice spawn/initialization work (slot scan, state init, delay clearing per spawn, charged
-  at `MAX_EVENTS` spawns per `MAX_BLOCK`-frame chunk), and the effect-mode per-sample
-  `process()` body. Loop validation and codegen share one loop normalizer (`i++`, `++i`,
-  `i += 1`, `i = i + 1`, `i = 1 + i`; everything else rejected), so every accepted loop is
-  accounted for.
+  `blockBudgetMs` is observation-only telemetry: bounded execution is enforced by the static
+  per-sample work model plus a runtime pre-dispatch gate, memory budget, and recursion
+  rejection (see README Limits), since synchronous WASM cannot be interrupted by a wall-clock
+  deadline. The compiler exposes `CompiledDsl.work = { perFrameOps, spawnOps }`, derived from
+  expanded `voice()`/`process()` body work (helpers expanded, unrolled loops multiplied),
+  instrument wrapper overhead × polyphony plus event scan, voice spawn/initialization work
+  (slot scan, state init, delay clearing per spawn), and the effect-mode per-sample body.
+  Before any WASM `process()` call, `device.ts` preflights every actual chunk of the call
+  using its actual `frames` and dispatched `events` (0 in effect mode) and rejects when
+  `perFrameOps * frames + spawnOps * events > 50_000 * frames`. This prevents short chunks
+  (including 16-frame or smaller calls) from amortizing spawn/init over 1024 frames; normal
+  short final blocks and built-in library patches pass when their actual work is in budget.
+  Loop validation and codegen share one loop normalizer (`i++`, `++i`, `i += 1`, `i = i + 1`,
+  `i = 1 + i`; everything else rejected), so every accepted loop is accounted for.
 - Extras on `DslDevice`: `description` (kind/polyphony/params/state/delays), `memoryBytes`.
 
 Compile errors throw `DslCompileError` with `.line`, `.col`, `.message`, `.hint` and `.info()`.

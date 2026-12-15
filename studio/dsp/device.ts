@@ -7,6 +7,7 @@ import {
   DslCompileError,
   dslError,
   MAX_EVENTS,
+  MAX_SAMPLE_OPS,
   type CompiledDsl,
   type DslDescription,
   type DslParam,
@@ -39,6 +40,19 @@ function makeInstance(compiled: CompiledDsl): { exports: WebAssembly.Exports } {
   const mod = new WebAssembly.Module(compiled.bytes as any)
   const inst = new WebAssembly.Instance(mod, { env: MATH_IMPORTS })
   return inst
+}
+
+function checkChunkWork(compiled: CompiledDsl, frames: number, events: number): void {
+  const { perFrameOps, spawnOps } = compiled.work
+  const ops = perFrameOps * frames + spawnOps * events
+  const budget = MAX_SAMPLE_OPS * frames
+  if (ops > budget) {
+    const perSample = Math.ceil(ops / frames)
+    throw new Error(
+      `dsl: chunk work ~${perSample} operations per sample (${ops} ops over ${frames} frame${frames === 1 ? "" : "s"}, ` +
+      `${events} spawn${events === 1 ? "" : "s"}) exceeds limit ${MAX_SAMPLE_OPS}`,
+    )
+  }
 }
 
 function resolveValues(compiled: CompiledDsl, input: Record<string, number> | undefined): Params {
@@ -121,6 +135,8 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
       const blockFrames = Math.min(L.maxBlock, MAX_BLOCK())
       let totalBlockPeak = 0
       if (mode === "effect") {
+        for (let start = 0; start < n; start += blockFrames)
+          checkChunkWork(compiled, Math.min(blockFrames, n - start), 0)
         for (let start = 0; start < n; start += blockFrames) {
           const len = Math.min(blockFrames, n - start)
           // copy inputs and sidechain into fixed memory buffers
@@ -142,11 +158,16 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
           }
         }
       } else {
-        // instrument: split block, distribute scheduled events to chunks
+        // instrument: split block, distribute/sort events and gate every chunk before WASM runs
         const events = context.events ?? []
-        for (let start = 0, ci = 0; start < n; start += blockFrames, ci++) {
+        const chunks: {
+          start: number
+          len: number
+          events: { offset: number; pitch: number; velocity: number; durationFrames: number }[]
+        }[] = []
+        for (let start = 0; start < n; start += blockFrames) {
           const len = Math.min(blockFrames, n - start)
-          const chunkEvents: { offset: number; pitch: number; velocity: number; durationFrames: number }[] = []
+          const chunkEvents: typeof chunks[number]["events"] = []
           for (const ev of events) {
             const off = ev.offset
             const inChunk = off < 0 ? start === 0 : off >= start && off < start + len
@@ -156,6 +177,10 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
           chunkEvents.sort((a, b) => a.offset - b.offset)
           if (chunkEvents.length > MAX_EVENTS)
             throw new Error(`dsl: ${chunkEvents.length} events in one ${len}-frame chunk exceeds limit ${MAX_EVENTS}`)
+          checkChunkWork(compiled, len, chunkEvents.length)
+          chunks.push({ start, len, events: chunkEvents })
+        }
+        for (const { start, len, events: chunkEvents } of chunks) {
           i32[L.eventCountOffset >> 2] = chunkEvents.length
           for (let j = 0; j < chunkEvents.length; j++) {
             const ev = chunkEvents[j]!
