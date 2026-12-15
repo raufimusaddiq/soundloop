@@ -9,6 +9,7 @@ import { join } from "node:path"
 import type { Project } from "./project.ts"
 import { Samples, type SampleFeatures, type SampleMeta } from "./samples.ts"
 import { decodeWav } from "./wav.ts"
+import { decodePack, loadInstrument, parseSfz, type Instrument } from "./sfz.ts"
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
 
@@ -39,7 +40,9 @@ function toMeta(raw: Record<string, unknown> | undefined): SampleMeta {
  *  score.assets[].meta. Returns the committed revision. */
 export function importAsset(project: Project, bytes: Uint8Array, meta: SampleMeta, base: string, requestId: string): string {
   const hash = sha256(bytes)
-  new Samples().import(bytes, meta) // reject non-media before anything lands
+  // role "sfz" assets are SFZ text for stock.multisampler; everything else must be decodable media
+  if (meta.role === "sfz") parseSfz(new TextDecoder().decode(bytes))
+  else new Samples().import(bytes, meta) // reject non-media before anything lands
   return project.editWithAssets({
     base,
     requestId,
@@ -55,7 +58,7 @@ export function library(project: Project, revision?: string): Samples {
   const lib = new Samples()
   for (const asset of score.assets ?? []) {
     if (!/^[a-f0-9]{64}$/.test(asset.hash)) throw Error("Invalid asset digest")
-    if (!existsSync(join(project.dir, "assets", asset.hash))) continue
+    if (!existsSync(join(project.dir, "assets", asset.hash)) || asset.meta?.role === "sfz") continue
     lib.import(assetBytes(project, asset.hash), toMeta(asset.meta))
   }
   return lib
@@ -104,6 +107,37 @@ export function samplerInputs(project: Project, revision: string, rate: number):
       throw Error(`asset ${asset.id} is ${wav.sampleRate} Hz, expected ${rate} Hz`)
     const left = wav.channels[0]!
     out.set(dev.id, [left, wav.channels[1] ?? left])
+  }
+  return out
+}
+
+/** Decoded, rate-converted instruments for every stock.multisampler that needs the host: a locked pack
+ *  (digest-verified artifact via readPack) or an SFZ asset (samples named by asset hash, optionally with
+ *  a .wav/.flac suffix). Built-in presets and inline SFZ resolve inside the device and need nothing here. */
+export function instrumentInputs(project: Project, revision: string, rate: number,
+    readPack?: (lock: { id: string; version: string; hash: string }) => Uint8Array): Map<string, Instrument> {
+  if (!Number.isInteger(rate) || rate < 1 || rate > 384_000)
+    throw Error(`rate must be an integer 1..384000, got ${String(rate)}`)
+  const score = project.read(revision)
+  const out = new Map<string, Instrument>()
+  for (const dev of score.devices ?? []) {
+    if (dev.type !== "stock.multisampler") continue
+    if (dev.pack !== undefined) {
+      const lock = (score.packages ?? []).find((k) => k.id === dev.pack)
+      if (!lock) throw Error(`Missing package lock for multisampler pack ${dev.pack}: ${dev.id}`)
+      if (!readPack) throw Error(`multisampler pack ${dev.pack} needs a package cache`)
+      out.set(dev.id, loadInstrument({ ...decodePack(readPack(lock)), name: dev.pack }, rate))
+    } else if (dev.asset !== undefined) {
+      const asset = (score.assets ?? []).find((a) => a.hash === dev.asset || a.id === dev.asset)
+      if (!asset) throw Error(`Missing SFZ asset: ${dev.id} (${dev.asset})`)
+      const files = new Map<string, Uint8Array>()
+      for (const a of score.assets ?? []) {
+        if (a.hash === asset.hash || !existsSync(join(project.dir, "assets", a.hash))) continue
+        const bytes = assetBytes(project, a.hash)
+        for (const name of [a.hash, `${a.hash}.wav`, `${a.hash}.flac`, a.id, `${a.id}.wav`, `${a.id}.flac`]) files.set(name, bytes)
+      }
+      out.set(dev.id, loadInstrument({ name: asset.id, sfz: new TextDecoder().decode(assetBytes(project, asset.hash)), files }, rate))
+    }
   }
   return out
 }

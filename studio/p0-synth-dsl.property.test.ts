@@ -1,5 +1,5 @@
 // studio/p0-synth-dsl.property.test.ts — P0-2 coverage:
-// 1. catalog parity: all 17 stock devices describe, build, process finite audio, lab.integrity clean.
+// 1. catalog parity: all stock devices describe, build, process finite audio, lab.integrity clean.
 // 2. stock.synth: exponential ADSR, seeded unison phase decorrelation, lp24 + filterDriveDb,
 //    nominal gain staging (~-18 dBFS RMS at velocity 100, zero DC rail).
 // 3. DSL v2: stereo voice() [outL, outR] (scalar stays dual-mono), v.voiceId determinism, and
@@ -333,8 +333,8 @@ function process(inL, inR, p, s, d, ctx) {
 // ---- 1. catalog parity -------------------------------------------------------
 
 describe("P0-2 stock catalog parity", () => {
-  test("18 stock devices: catalog, describe, build, finite process, integrity", () => {
-    expect(STOCK_TYPES).toHaveLength(18)
+  test("19 stock devices: catalog, describe, build, finite process, integrity", () => {
+    expect(STOCK_TYPES).toHaveLength(19)
     const catalogTypes = deviceCatalog().map(d => d.type)
     for (const t of STOCK_TYPES) {
       expect(catalogTypes).toContain(t)

@@ -61,6 +61,12 @@ export function stemKeys(
   // A hidden key can have a second detector-only signal; don't cache solo bounces.
   if (score.tracks.some(t => t.solo)) return keys
   const patterns = new Map(score.patterns.map(p => [p.id, p]))
+  // Cross-track choke (stock.multisampler off_by) makes a stem depend on every other multisampler track's notes.
+  const sampled = graph.nodes.filter(n => n.inserts.some(d => d.type === "stock.multisampler"))
+  const choke = sampled.length > 1 ? sampled.map(n => {
+    const t = score.tracks.find(x => x.id === n.id)
+    return [n.id, t?.clips, [...new Set(t?.clips?.map(c => c.pattern))].map(k => patterns.get(k))]
+  }) : undefined
   const devices = new Map((score.devices ?? []).map(d => [d.id, d]))
   for (const id of graph.order) {
     const node = graph.nodes.find(n => n.id === id)!
@@ -83,7 +89,7 @@ export function stemKeys(
       })
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
-      version: 1, node, rate, frames, meterFrom, meterUntil, bpm: score.bpm, inputs, clips, material,
+      version: 1, node, choke, rate, frames, meterFrom, meterUntil, bpm: score.bpm, inputs, clips, material,
       targetAutomation: score.automation?.filter((l) => l.target !== undefined),
       assets: score.assets, packages: score.packages, pluginBinaries,
     })).digest("hex"))

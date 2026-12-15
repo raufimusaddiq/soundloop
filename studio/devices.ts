@@ -10,6 +10,7 @@ import { TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { decodeWav } from "./wav.ts"
+import { SfzTrigger, multisamplerInstrument, sincWeights, type Instrument, type LoadedRegion } from "./sfz.ts"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -26,6 +27,12 @@ export interface DeviceBuildOptions {
   projectDir?: string // <project>/assets/<sha256> lookup root for convolver IR assets
   irChannels?: [Float32Array, Float32Array] // pre-decoded stereo IR (host/library/tests)
   sampleRateHint?: number
+  instrument?: Instrument // stock.multisampler: decoded, rate-converted instrument (host/library/tests)
+  preset?: string // stock.multisampler built-in preset name
+  sfz?: string // stock.multisampler inline SFZ text
+  pack?: string // stock.multisampler pack id (needs `instrument`)
+  sfzAsset?: string // stock.multisampler SFZ asset hash (needs `instrument`)
+  chokeBus?: ChokeBus // cross-device off_by planning for one render
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
@@ -1885,6 +1892,225 @@ const phaserDevice = (p: Params, sr: number): Built => {
   }
 }
 
+// ---- stock.multisampler: SFZ voice engine ---------------------------------------
+// Selection (layers, crossfades, round-robin, keyswitches, release triggers) is SfzTrigger from
+// sfz.ts; this file renders the voices. Everything is per-sample sequential state, so output is
+// identical however the host splits blocks. Cross-device choke uses a precomputed ChokeBus.
+
+/** Group trigger frames of every multisampler in a render, by group; sorted by frame. */
+export type ChokeBus = ReadonlyMap<number, readonly { frame: number; device: string }[]>
+export function buildChokeBus(plans: ReadonlyMap<string, readonly { frame: number; group: number }[]>): ChokeBus {
+  const bus = new Map<number, { frame: number; device: string }[]>()
+  for (const [device, plan] of [...plans].sort((a, b) => (a[0] < b[0] ? -1 : 1)))
+    for (const t of plan) { let a = bus.get(t.group); if (!a) bus.set(t.group, (a = [])); a.push({ frame: t.frame, device }) }
+  for (const a of bus.values()) a.sort((x, y) => x.frame - y.frame)
+  return bus
+}
+
+const MS_MAX_VOICES = 128
+const MS_SINC_HALF = 8
+const MS_SINC_PHASES = 512
+const sincTables = new Map<number, Float32Array>()
+/** 16-tap windowed-sinc table, low-passed at fcIdx/32 of Nyquist (anti-aliasing for upward transposition). */
+function sincTable(fcIdx: number): Float32Array {
+  let t = sincTables.get(fcIdx)
+  if (!t) {
+    t = new Float32Array((MS_SINC_PHASES + 1) * 2 * MS_SINC_HALF)
+    const row = new Float64Array(2 * MS_SINC_HALF)
+    for (let p = 0; p <= MS_SINC_PHASES; p++) { sincWeights(p / MS_SINC_PHASES, (fcIdx / 32) * 0.97, MS_SINC_HALF, row); t.set(row, p * 2 * MS_SINC_HALF) }
+    sincTables.set(fcIdx, t)
+  }
+  return t
+}
+
+interface MsVoice {
+  r: LoadedRegion; note: number; start: number; pos: number; speed: number; gain: number; gl: number; gr: number
+  delay: number; stage: 0 | 1 | 2 | 3 | 4 // attack, hold, decay, sustain, release
+  env: number; hold: number; aC: number; dC: number; relMul: number
+  oneShot: boolean; looping: boolean; released: boolean; choke: number; chokeStep: number
+  fcIdx: number; fl: Biq | null; fr: Biq | null
+}
+
+const ROOM_TAPS: [number, number, number][] = [[0.0071, 0.5, 0], [0.0113, 0.42, 1], [0.0191, 0.35, 0], [0.0263, 0.3, 1], [0.0389, 0.22, 0], [0.0523, 0.18, 1]]
+
+const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): Built => {
+  const id = o.id ?? "stock.multisampler"
+  const inst = o.instrument ?? multisamplerInstrument({ id, preset: o.preset, sfz: o.sfz, pack: o.pack, asset: o.sfzAsset }, sr)
+  if (inst.sampleRate !== sr) throw new Error(`device ${id}: instrument is ${inst.sampleRate} Hz, expected ${sr} Hz`)
+  const trig = new SfzTrigger(inst.regions)
+  const chokeGroups = new Set(inst.regions.filter((r) => r.offBy > 0).map((r) => r.offBy))
+  const bus = o.chokeBus
+  const busPtr = new Map<number, number>()
+  let voices: MsVoice[] = []
+  let frame = 0
+  let seq = 0
+  const pending: { frame: number; on: boolean; seq: number; pitch: number; vel: number; dur: number; note: number }[] = []
+  const roomLen = Math.ceil(0.06 * sr) + 2
+  const roomBuf = new Float64Array(roomLen)
+  let roomPos = 0, roomLpL = 0, roomLpR = 0
+  const roomTaps = ROOM_TAPS.map(([s, g, ch]) => ({ d: Math.round(s * sr), g, ch }))
+  let wl = new Float64Array(0), wr = new Float64Array(0)
+
+  const startVoice = (r: LoadedRegion, note: number, pitch: number, vel: number, gain: number, atFrame: number, releaseTrigger: boolean) => {
+    const cents = (pitch - r.keycenter) * r.keytrack + r.tune + r.transpose * 100
+    const speed = 2 ** (cents / 1200)
+    const velNorm = vel / 127
+    const velGain = (1 - r.ampVeltrack) + r.ampVeltrack * velNorm ** clamp(num(p, "velCurve", 1), 0.1, 4)
+    const pan = (r.pan + 100) / 200
+    const sustain = r.ampeg.sustain
+    const eg = r.ampeg
+    const aN = eg.attack * sr, dN = eg.decay * sr
+    const oneShot = r.loopMode === "one_shot" || releaseTrigger
+    const v: MsVoice = {
+      r, note, start: atFrame, pos: r.offsetF, speed,
+      gain: gain * velGain * db(r.volumeDb + (releaseTrigger ? num(p, "releaseVolDb", 0) : 0)),
+      gl: Math.min(1, 2 * (1 - pan)), gr: Math.min(1, 2 * pan),
+      delay: Math.round(eg.delay * sr), stage: aN > 0 ? 0 : eg.hold > 0 ? 1 : dN > 0 && sustain < 1 ? 2 : 3,
+      env: aN > 0 ? 0 : 1, hold: Math.round(eg.hold * sr),
+      aC: aN > 0 ? 1 - Math.exp(-5 / aN) : 1, dC: dN > 0 ? 1 - Math.exp(-5 / dN) : 1,
+      relMul: Math.exp(-9.21 / Math.max(eg.release, 0.002) / sr),
+      oneShot, looping: r.loopMode === "loop_continuous" || r.loopMode === "loop_sustain",
+      released: false, choke: 1, chokeStep: 0, fcIdx: Math.max(1, Math.min(32, Math.floor(32 / Math.max(1, speed)))), fl: null, fr: null,
+    }
+    if (r.cutoff !== undefined) {
+      const type = r.filType.startsWith("lpf") ? "lp" : r.filType.startsWith("hpf") ? "hp" : r.filType.startsWith("bpf") ? "bp" : "notch"
+      const q = 0.707 * 10 ** (r.resonanceDb / 20)
+      v.fl = new Biq(type, r.cutoff, q, 0, sr); v.fr = new Biq(type, r.cutoff, q, 0, sr)
+    }
+    if (v.stage === 3 && sustain < 1 && dN <= 0) v.env = sustain
+    if (voices.length >= MS_MAX_VOICES) { const old = voices.find((x) => x.chokeStep === 0); if (old) { old.chokeStep = 1 / Math.max(1, 0.006 * sr) } }
+    voices.push(v)
+  }
+  const chokeBy = (group: number, atFrame: number) => {
+    for (const w of voices) if (w.r.offBy === group && w.start < atFrame && w.chokeStep === 0) w.chokeStep = 1 / Math.max(1, w.r.offTime * sr)
+  }
+
+  const render = (a: number, b: number, quality: number) => {
+    for (const v of voices) {
+      const { r } = v
+      const [dl, dr] = r.data
+      const len = r.loopEndF - r.loopStartF
+      for (let i = a; i < b; i++) {
+        if (v.delay > 0) { v.delay--; continue }
+        // envelope (exponential segments)
+        const eg = r.ampeg
+        if (v.stage === 0) { v.env += (1.0067 - v.env) * v.aC; if (v.env >= 1) { v.env = 1; v.stage = eg.hold > 0 ? 1 : eg.decay > 0 && eg.sustain < 1 ? 2 : 3; if (v.stage === 3) v.env = eg.sustain } }
+        else if (v.stage === 1) { if (--v.hold <= 0) v.stage = eg.decay > 0 && eg.sustain < 1 ? 2 : 3; if (v.stage === 3) v.env = eg.sustain }
+        else if (v.stage === 2) { v.env += (eg.sustain - v.env) * v.dC; if (v.env - eg.sustain < 1e-4) { v.env = eg.sustain; v.stage = 3 } }
+        else if (v.stage === 4) { v.env *= v.relMul; if (v.env < 1e-4) { v.choke = 0; break } }
+        if (v.chokeStep > 0) { v.choke -= v.chokeStep; if (v.choke <= 0) { v.choke = 0; break } }
+        // looping
+        if (v.looping && len > 1 && v.pos >= r.loopEndF) v.pos -= len * Math.ceil((v.pos - r.loopEndF + 1) / len)
+        if (v.pos >= r.endF) { v.choke = 0; break }
+        const idx = Math.floor(v.pos), x = v.pos - idx
+        const wrap = v.looping && len > 1
+        const tap = (buf: Float32Array, k: number): number => {
+          if (k >= r.endF || (wrap && k >= r.loopEndF)) { if (wrap) k = r.loopStartF + ((k - r.loopStartF) % len); else return 0 }
+          return k < 0 ? 0 : buf[k]!
+        }
+        let sl: number, sr2: number
+        if (quality === 0) {
+          const hermite = (buf: Float32Array): number => {
+            const ym = tap(buf, idx - 1), y0 = tap(buf, idx), y1 = tap(buf, idx + 1), y2 = tap(buf, idx + 2)
+            const c1 = 0.5 * (y1 - ym), c2 = ym - 2.5 * y0 + 2 * y1 - 0.5 * y2, c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+            return ((c3 * x + c2) * x + c1) * x + y0
+          }
+          sl = hermite(dl); sr2 = dl === dr ? sl : hermite(dr)
+        } else {
+          const t = sincTable(v.fcIdx), base = Math.round(x * MS_SINC_PHASES) * 2 * MS_SINC_HALF
+          let al = 0, ar = 0
+          for (let k = 0; k < 2 * MS_SINC_HALF; k++) {
+            const w = t[base + k]!, j = idx + k + 1 - MS_SINC_HALF
+            al += tap(dl, j) * w
+            if (dl !== dr) ar += tap(dr, j) * w
+          }
+          sl = al; sr2 = dl === dr ? al : ar
+        }
+        if (v.fl) { sl = v.fl.run(sl); sr2 = v.fr!.run(sr2) }
+        let g = v.gain * v.env * v.choke
+        if (!v.looping && r.endF - v.pos < 64) g *= (r.endF - v.pos) / 64
+        wl[i] += sl * g * v.gl; wr[i] += sr2 * g * v.gr
+        v.pos += v.speed
+      }
+    }
+  }
+
+  return {
+    id: "stock.multisampler", type: "stock.multisampler", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const n = l.length
+      if (wl.length < n) { wl = new Float64Array(n); wr = new Float64Array(n) }
+      wl.fill(0, 0, n); wr.fill(0, 0, n)
+      const quality = str(p, "quality", "hermite") === "sinc" ? 1 : 0
+      for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
+        const at = frame + Math.max(0, Math.min(n - 1, Math.round(ev.offset)))
+        const dur = Math.max(0, Math.round(ev.durationFrames))
+        const note = seq++
+        pending.push({ frame: at, on: true, seq: note, pitch: ev.pitch, vel: clamp(Math.round(ev.velocity), 1, 127), dur, note })
+        pending.push({ frame: at + dur, on: false, seq: note, pitch: ev.pitch, vel: clamp(Math.round(ev.velocity), 1, 127), dur, note })
+      }
+      const end = frame + n
+      const due: typeof pending = []
+      for (let k = pending.length - 1; k >= 0; k--) if (pending[k]!.frame < end) due.push(...pending.splice(k, 1))
+      due.sort((x, y) => x.frame - y.frame || Number(x.on) - Number(y.on) || x.seq - y.seq)
+      type Item = { frame: number; kind: "evt" | "bus"; e?: (typeof due)[number]; group?: number }
+      const items: Item[] = due.map((e) => ({ frame: e.frame, kind: "evt" as const, e }))
+      if (bus) for (const g of chokeGroups) {
+        const list = bus.get(g)
+        if (!list) continue
+        let k = busPtr.get(g) ?? 0
+        while (k < list.length && list[k]!.frame < end) {
+          if (list[k]!.frame >= frame && list[k]!.device !== id) items.push({ frame: list[k]!.frame, kind: "bus", group: g })
+          k++
+        }
+        busPtr.set(g, k)
+      }
+      items.sort((x, y) => x.frame - y.frame)
+      let pos = 0
+      for (const it of items) {
+        const off = it.frame - frame
+        if (off > pos) { render(pos, off, quality); pos = off }
+        if (it.kind === "bus") { chokeBy(it.group!, it.frame); continue }
+        const e = it.e!
+        if (e.on) {
+          for (const h of trig.noteOn(e.pitch, e.vel)) {
+            if (h.region.group > 0) chokeBy(h.region.group, it.frame)
+            startVoice(h.region, e.note, e.pitch, e.vel, h.gain, it.frame, false)
+          }
+        } else {
+          for (const w of voices) if (w.note === e.note && !w.released && !w.oneShot && w.chokeStep === 0) {
+            w.released = true; w.looping = false; w.stage = 4
+          }
+          for (const h of trig.noteOff(e.pitch, e.vel, e.dur / sr)) {
+            if (h.region.group > 0) chokeBy(h.region.group, it.frame)
+            startVoice(h.region, e.note, e.pitch, e.vel, h.gain, it.frame, true)
+          }
+        }
+      }
+      render(pos, n, quality)
+      voices = voices.filter((v) => v.choke > 0 && v.pos < v.r.endF + 1)
+      // output stage: width, room mic, output gain (all per-sample recurrences)
+      const width = clamp(num(p, "width", 1), 0, 2)
+      const roomG = num(p, "roomMicDb", -60) <= -59.9 ? 0 : db(num(p, "roomMicDb", -60))
+      const out = db(num(p, "outputGainDb", 0))
+      for (let i = 0; i < n; i++) {
+        const m = (wl[i]! + wr[i]!) / 2, s = ((wl[i]! - wr[i]!) / 2) * width
+        let L = m + s, R = m - s
+        roomBuf[roomPos] = m
+        let rl = 0, rr = 0
+        for (const t of roomTaps) { const v = roomBuf[(roomPos - t.d + roomLen) % roomLen]! * t.g; if (t.ch === 0) rl += v; else rr += v }
+        roomLpL += (rl - roomLpL) * 0.35; roomLpR += (rr - roomLpR) * 0.35
+        roomPos = (roomPos + 1) % roomLen
+        L += roomG * roomLpL; R += roomG * roomLpR
+        l[i] += L * out; r[i] += R * out
+      }
+      frame = end
+    },
+    telemetry: () => ({ voices: voices.length }),
+  }
+}
+
 const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOptions) => Built> = {
   "stock.gain": p => gainDevice(p),
   "stock.eq": eqDevice,
@@ -1897,6 +2123,7 @@ const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOpti
   "stock.synth": synthDevice,
   "stock.drum": drumDevice,
   "stock.sampler": samplerDevice,
+  "stock.multisampler": multisamplerDevice,
   "stock.gate": gateDevice,
   "stock.filter": filterDevice,
   "stock.chorus": chorusDevice,
@@ -1974,9 +2201,11 @@ export function createScoreDevice(
   def: ScoreDevice,
   sampleRate: number,
   plugins?: PluginRuntimeOptions,
-  options: Pick<DeviceBuildOptions, "maxDelayMs" | "projectDir" | "irChannels"> = {},
+  options: Pick<DeviceBuildOptions, "maxDelayMs" | "projectDir" | "irChannels" | "instrument" | "chokeBus"> = {},
 ): Device {
   return createDevice(def.type, def.params, sampleRate, {
+    instrument: options.instrument, chokeBus: options.chokeBus,
+    preset: def.preset, sfz: def.sfz, pack: def.pack, sfzAsset: def.type === "stock.multisampler" ? def.asset : undefined,
     id: def.id, source: def.source, patch: def.patch, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
     maxDelayMs: options.maxDelayMs,
     irAsset: def.type === "stock.convolver" ? def.asset : undefined,

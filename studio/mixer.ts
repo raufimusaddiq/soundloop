@@ -8,6 +8,7 @@ import { validatePluginDevice } from "./plugins/score.ts"
 import { resolveVerified, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { describePluginAll } from "./plugins/describe.ts"
 import type { PluginParamInfo } from "./plugins/protocol.ts"
+import { BUILTIN_PRESETS, parseSfz } from "./sfz.ts"
 
 // ---- stock rack (§7) -----------------------------------------------------
 
@@ -109,6 +110,9 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("startMs", "ms", 0, 600000, 0), P("endMs", "ms", 0, 600000, 0), B("loop"),
       P("loopStartMs", "ms", 0, 600000, 0), B("reverse"), P("gainDb", "dB", -24, 24, 0),
       P("velocityCurve", "", 0.1, 4, 1)]),
+  "stock.multisampler": dev("stock.multisampler", "instrument", 2,
+    [P("velCurve", "", 0.1, 4, 1), P("releaseVolDb", "dB", -48, 12, 0), P("roomMicDb", "dB", -60, 0, -60),
+      P("width", "x", 0, 2, 1), P("outputGainDb", "dB", -24, 24, 0), S("quality", ["hermite", "sinc"])]),
   "stock.gate": dev("stock.gate", "effect", 2,
     [P("thresholdDbfs", "dBFS", -60, 0, -40), P("attackMs", "ms", 0, 200, 1), P("holdMs", "ms", 0, 1000, 50),
       P("releaseMs", "ms", 1, 2000, 100), P("rangeDb", "dB", -100, 0, -80)],
@@ -283,6 +287,8 @@ function tailOf(d: Device, bpm: number): number {
       return 3 * Math.max(num(p.pitchDecayMs, 40), num(p.bodyDecayMs, 80), num(p.noiseDecayMs, 80))
     case "stock.sampler":
       return num(p.releaseMs, 200)
+    case "stock.multisampler":
+      return 1500 // longest built-in release; packs with longer tails are measured by the bounce window
     default:
       return 0
   }
@@ -292,7 +298,7 @@ function tailOf(d: Device, bpm: number): number {
 
 export interface GraphDevice {
   id: string; type: string; params: Params
-  asset?: string; source?: string; patch?: string; plugin?: string; version?: string; state?: string; binaryDigest?: string
+  asset?: string; source?: string; patch?: string; preset?: string; pack?: string; sfz?: string; plugin?: string; version?: string; state?: string; binaryDigest?: string
   latencyMs: number; tailMs: number
   key?: Device["key"]
   automation: NonNullable<Score["automation"]>
@@ -369,6 +375,9 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
         ...(d.asset !== undefined ? { asset: d.asset } : {}),
         ...(d.source !== undefined ? { source: d.source } : {}),
         ...(d.patch !== undefined ? { patch: d.patch } : {}),
+        ...(d.preset !== undefined ? { preset: d.preset } : {}),
+        ...(d.pack !== undefined ? { pack: d.pack } : {}),
+        ...(d.sfz !== undefined ? { sfz: d.sfz } : {}),
         ...(d.plugin !== undefined ? { plugin: d.plugin } : {}),
         ...(d.binaryDigest !== undefined ? { binaryDigest: d.binaryDigest } : {}),
         ...(d.version !== undefined ? { version: d.version } : {}),
@@ -716,6 +725,16 @@ export function validateMixReport(
       if (msg) errors.push(`device ${d.id}: ${msg}`)
     }
     checkKey(d, spec.sidechain)
+    if (d.type === "stock.multisampler") {
+      const given = [d.preset, d.pack, d.sfz, d.asset].filter((x) => x !== undefined)
+      if (given.length !== 1) errors.push(`device ${d.id}: stock.multisampler needs exactly one of preset, pack, sfz or asset`)
+      else if (d.sfz !== undefined) {
+        try { parseSfz(d.sfz) } catch (e) { errors.push(`device ${d.id}: ${e instanceof Error ? e.message : String(e)}`) }
+      } else if (d.preset !== undefined && !Object.hasOwn(BUILTIN_PRESETS, d.preset))
+        errors.push(`device ${d.id}: unknown preset ${JSON.stringify(d.preset)}; built-ins: ${Object.keys(BUILTIN_PRESETS).join(", ")}`)
+      else if (d.pack !== undefined && !(score.packages ?? []).some((k) => k.id === d.pack))
+        errors.push(`device ${d.id}: pack ${JSON.stringify(d.pack)} is not in score.packages (install it, then lock it)`)
+    }
   }
   const CURVES = ["step", "linear", "exp", "log", "scurve", "hold"]
   const checkPoints = (id: string, l: NonNullable<Score["automation"]>[number], lo: number, hi: number): void => {

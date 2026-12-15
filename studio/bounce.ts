@@ -16,7 +16,7 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { createDevice, createScoreDevice, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
+import { buildChokeBus, createDevice, createScoreDevice, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -28,6 +28,7 @@ import { barAtTick, barStartTick, bpmAtTick, expandScore, meterAtTick, scoreFram
 import { keyNodeId, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import { BandMeter } from "./spectral.ts"
+import { multisamplerInstrument, planTriggers, type Instrument } from "./sfz.ts"
 
 export const BLOCK_FRAMES = 256
 const DEFAULT_SAMPLE_RATE = 48000
@@ -50,6 +51,7 @@ export interface BounceOptions {
   cache?: StemCache
   samples?: Map<string, [Float32Array, Float32Array]> // sampler PCM by track id, then device id
   irAssets?: Map<string, [Float32Array, Float32Array]> // stock.convolver IR PCM by device id
+  instruments?: Map<string, Instrument> // stock.multisampler decoded packs/SFZ assets by device id (built-in presets and inline SFZ need none)
   plugins?: PluginRuntimeOptions // inventory/host/objects for plugin devices (from host)
 }
 
@@ -453,6 +455,7 @@ function buildStates(
   plugins: PluginRuntimeOptions | undefined,
   register: (dev: Device) => void,
   optionsIrAssets?: Map<string, [Float32Array, Float32Array]>,
+  instruments?: Map<string, Instrument>,
 ): Map<string, NodeState> {
   const notesByTrack = new Map(expandScore(score).map((et): [string, ExpandedNote[]] => [et.id, et.notes]))
   const sideByNode = new Map<string, GraphEdge[]>()
@@ -465,16 +468,36 @@ function buildStates(
 
   const sendLanesBySend = sendLaneMap(score, bpm, sr)
   const states = new Map<string, NodeState>()
+  const noteFramesOf = (node: CompiledGraph["nodes"][number]): ScheduledNote[] => {
+    const sourceDelay = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
+    return (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
+      const { startFrame, durationFrames } = noteFrames(n, score, sr)
+      return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
+    })
+  }
+  // Cross-track choke (off_by across devices): plan every multisampler's group triggers up front so
+  // the result never depends on track processing order or stem-cache hits.
+  const instrumentFor = new Map<string, Instrument>()
+  const chokePlans = new Map<string, { frame: number; group: number }[]>()
+  for (const node of graph.nodes) {
+    if (node.silent) continue
+    const notes = noteFramesOf(node)
+    for (const gd of node.inserts) {
+      if (gd.type !== "stock.multisampler") continue
+      const inst = instruments?.get(gd.id) ?? multisamplerInstrument({ id: gd.id, preset: gd.preset, sfz: gd.sfz, pack: gd.pack, asset: gd.asset }, sr)
+      instrumentFor.set(gd.id, inst)
+      if (notes.length && inst.regions.some((r) => r.offBy > 0 || r.group > 0))
+        chokePlans.set(gd.id, planTriggers(inst.regions, notes, sr))
+    }
+  }
+  const chokeBus = chokePlans.size > 1 ? buildChokeBus(chokePlans) : undefined
   for (const node of graph.nodes) {
     // A node's own clips must arrive at the same time as latent inputs from
     // upstream sends/returns; delay them by the upstream path latency instead
     // of shifting only the emitted tap.
     const sourceDelay = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
     const pathFrames = msToFrames(node.pathMs, sr)
-    const notes: ScheduledNote[] = (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
-      const { startFrame, durationFrames } = noteFrames(n, score, sr)
-      return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
-    })
+    const notes = noteFramesOf(node)
     const hasNotes = notes.length > 0
     const chainInst = node.inserts.find((gd) => deviceKind(gd, plugins) === "instrument")
     // A soloed-out track still feeds its sidechain key: its local notes render
@@ -503,7 +526,8 @@ function buildStates(
         ? { maxDelayMs: delayMaxMs(gd.params, bpm, gd.automation) }
         : undefined
       const irCh = gd.type === "stock.convolver" ? (optionsIrAssets?.get(gd.id)) : undefined
-      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh })
+      const msOpts = gd.type === "stock.multisampler" ? { instrument: instrumentFor.get(gd.id) ?? instruments?.get(gd.id), chokeBus } : undefined
+      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts })
       register(dev)
       const kind = deviceKind(gd, plugins)
       let specs: ParamSpec[]
@@ -1088,7 +1112,7 @@ async function runRender(
   const register = (dev: Device): void => { disposables.push(dev) }
   try {
     options.signal?.throwIfAborted()
-    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets)
+    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments)
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
     const hits = new Map<string, [Float32Array, Float32Array]>()
