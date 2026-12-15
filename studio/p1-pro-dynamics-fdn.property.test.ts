@@ -301,7 +301,7 @@ describe("P1-C stock.saturation oversampling", () => {
   test("legacy boolean oversample: true -> 2x, false -> 1x (validates and renders)", () => {
     expect(satOversample(true)).toBe(2)
     expect(satOversample(false)).toBe(1)
-    for (const v of [1, 2, 4]) expect(satOversample(v)).toBe(v)
+    for (const v of [1, 2, 4] as const) expect(satOversample(v)).toBe(v)
     const src = sine(440, 0.1, 4800)
     for (const [legacy, n] of [[true, 2], [false, 1]] as const) {
       const a = run("stock.saturation", { mode: "tape", driveDb: 6, oversample: legacy }, src)

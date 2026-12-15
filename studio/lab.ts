@@ -68,7 +68,7 @@ function multisamplerReport(devices: Device[], notes: Note[], bpm: number, optio
   const inst = options.instruments?.get(d.id) ?? multisamplerInstrument({ id: d.id, preset: d.preset, sfz: d.sfz, pack: d.pack, asset: d.asset }, sr)
   const secPerTick = 60 / (bpm * PPQ)
   const ordered = [...notes].sort((a, b) => a.at - b.at)
-  const events = replayTriggers(inst.regions, ordered.map(n => ({ start: n.at, dur: n.duration, pitch: n.pitch, velocity: n.velocity })), 1 / secPerTick)
+  const events = replayTriggers(inst.regions, ordered.map(n => ({ start: n.at, dur: n.duration, pitch: n.pitch, velocity: n.velocity, articulation: n.articulation })), 1 / secPerTick)
   return { device: d.id, instrument: inst.name, regions: inst.regions.length, unsupportedOpcodes: inst.warnings,
     triggers: events.map(e => ({ note: ordered[e.note]!.id, at: e.frame, on: e.on, pitch: e.pitch, velocity: e.velocity, keyswitch: e.swLast ?? null,
       regions: e.hits.map(h => ({ sample: h.region.sample, velRange: [h.region.lovel, h.region.hivel], seqPosition: h.region.seqPosition,

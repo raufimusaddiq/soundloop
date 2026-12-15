@@ -24,6 +24,7 @@ export interface SfzRegion {
   trigger: "attack" | "release"
   group: number; offBy: number; offTime: number // seconds
   swLokey?: number; swHikey?: number; swLast?: number; swDefault?: number
+  swLabel?: string                    // articulation name for this region's sw_last keyswitch (Note.articulation)
   offset: number; end?: number        // sample frames at the file's own rate
   loopMode: LoopMode; loopStart?: number; loopEnd?: number
   ampeg: { delay: number; attack: number; hold: number; decay: number; sustain: number; release: number }
@@ -38,7 +39,7 @@ export const SFZ_OPCODES: readonly string[] = [
   "lovel", "hivel", "xfin_lokey", "xfin_hikey", "xfout_lokey", "xfout_hikey", "xfin_lovel", "xfin_hivel",
   "xfout_lovel", "xfout_hivel", "xf_keycurve", "xf_velcurve", "amp_veltrack", "volume", "pan",
   "seq_length", "seq_position", "trigger", "rt_decay", "group", "off_by", "off_time",
-  "sw_lokey", "sw_hikey", "sw_last", "sw_default", "offset", "end", "loop_mode", "loop_start", "loop_end",
+  "sw_lokey", "sw_hikey", "sw_last", "sw_default", "sw_label", "offset", "end", "loop_mode", "loop_start", "loop_end",
   "ampeg_delay", "ampeg_attack", "ampeg_hold", "ampeg_decay", "ampeg_sustain", "ampeg_release",
   "cutoff", "resonance", "fil_type",
 ]
@@ -179,7 +180,7 @@ function regionFrom(op: Map<string, string>, defaultPath: string, warn: (w: stri
     group: get("group") === undefined ? 0 : int("group", get("group")!, 0, 2 ** 31),
     offBy: get("off_by") === undefined ? 0 : int("off_by", get("off_by")!, 0, 2 ** 31),
     offTime: Math.max(0.001, n("off_time", 0.006)),
-    swLokey: key("sw_lokey"), swHikey: key("sw_hikey"), swLast: key("sw_last"), swDefault: key("sw_default"),
+    swLokey: key("sw_lokey"), swHikey: key("sw_hikey"), swLast: key("sw_last"), swDefault: key("sw_default"), swLabel: get("sw_label")?.trim().toLowerCase() || undefined,
     offset: posn("offset") ?? 0, end: posn("end"),
     loopMode: lm, loopStart: posn("loop_start"), loopEnd: posn("loop_end"),
     ampeg: {
@@ -235,6 +236,13 @@ export class SfzTrigger<R extends SfzRegion> {
     for (const [k, c] of sets) this.#counters.set(k, c + 1)
     return hits
   }
+  /** Note.articulation → keyswitch: an `sw_label` name, else a note name / number inside a keyswitch range. Unknown names are ignored. */
+  articulate(name: string): void {
+    const n = name.trim().toLowerCase()
+    let key = this.regions.find((r) => r.swLabel === n && r.swLast !== undefined)?.swLast
+    if (key === undefined) { try { key = noteNumber(n) } catch { return } }
+    if (this.#sw.some(([lo, hi]) => key! >= lo && key! <= hi)) this.swLast = key
+  }
   /** Note-on: updates the keyswitch, then returns attack regions to start. */
   noteOn(pitch: number, vel: number): Hit<R>[] {
     if (this.#sw.some(([lo, hi]) => pitch >= lo && pitch <= hi)) this.swLast = pitch
@@ -248,7 +256,7 @@ export class SfzTrigger<R extends SfzRegion> {
   }
 }
 
-export interface PlanNote { start: number; dur: number; pitch: number; velocity: number }
+export interface PlanNote { start: number; dur: number; pitch: number; velocity: number; articulation?: string }
 export interface TriggerEvent<R extends SfzRegion> { frame: number; on: boolean; note: number; pitch: number; velocity: number; swLast: number | undefined; hits: Hit<R>[] }
 /** Replay a note list through a fresh selector: exactly the calls (and order) the device makes. */
 export function replayTriggers<R extends SfzRegion>(regions: readonly R[], notes: readonly PlanNote[], sampleRate: number): TriggerEvent<R>[] {
@@ -258,6 +266,7 @@ export function replayTriggers<R extends SfzRegion>(regions: readonly R[], notes
   ev.sort((a, b) => a.frame - b.frame || Number(a.on) - Number(b.on) || a.i - b.i)
   return ev.map((e) => {
     const n = notes[e.i]!
+    if (e.on && n.articulation) trig.articulate(n.articulation)
     const hits = e.on ? trig.noteOn(n.pitch, n.velocity) : trig.noteOff(n.pitch, n.velocity, n.dur / sampleRate)
     return { frame: e.frame, on: e.on, note: e.i, pitch: n.pitch, velocity: n.velocity, swLast: trig.swLast, hits }
   })
@@ -635,7 +644,7 @@ function keysSfz(): string {
   const layerVel: [number, number][] = [[1, 60], [40, 100], [80, 127]]
   const edges = [0, 46, 58, 70, 127].map((v, i) => (i === 0 ? 24 : v)) // zone boundaries (lokey of each zone)
   for (const [art, label] of [[24, "sustain"], [25, "staccato"]] as const) {
-    lines.push(`<group> // ${label}`, `sw_lokey=24 sw_hikey=25 sw_default=24 sw_last=${art}`,
+    lines.push(`<group> // ${label}`, `sw_lokey=24 sw_hikey=25 sw_default=24 sw_last=${art} sw_label=${label}`,
       art === 25 ? "ampeg_decay=0.12 ampeg_sustain=0 ampeg_release=0.05" : "ampeg_release=0.35")
     KEY_CENTERS.forEach((c, z) => {
       const lo = z === 0 ? 26 : edges[z]!, hi = z === KEY_CENTERS.length - 1 ? 127 : edges[z + 1]! - 1

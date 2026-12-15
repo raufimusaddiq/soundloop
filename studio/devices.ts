@@ -36,7 +36,7 @@ export interface DeviceBuildOptions {
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
-export interface NoteEvent { offset: number; pitch: number; velocity: number; durationFrames: number; legato?: boolean }
+export interface NoteEvent { offset: number; pitch: number; velocity: number; durationFrames: number; legato?: boolean; articulation?: string }
 /** Per-note expression addressed by key (the most recent sounding note of that pitch), like CLAP note expressions.
  *  tuning: semitones (incl. detune), pan: -1..1, pressure/brightness: 0..1. */
 export type NoteExpressionKind = "tuning" | "pan" | "pressure" | "brightness"
@@ -2298,7 +2298,8 @@ function sincTable(fcIdx: number): Float32Array {
 }
 
 interface MsVoice {
-  r: LoadedRegion; note: number; start: number; pos: number; speed: number; gain: number; gl: number; gr: number
+  r: LoadedRegion; note: number; pitch: number; start: number; pos: number; speed: number; gain: number; gl: number; gr: number
+  baseSpeed: number; tune: number; pl: number; pr: number // tune: per-note semitones (detune/tuning expression); pl/pr: per-note pan gains
   delay: number; stage: 0 | 1 | 2 | 3 | 4 // attack, hold, decay, sustain, release
   env: number; hold: number; aC: number; dC: number; relMul: number
   oneShot: boolean; looping: boolean; released: boolean; choke: number; chokeStep: number
@@ -2318,7 +2319,10 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
   let voices: MsVoice[] = []
   let frame = 0
   let seq = 0
-  const pending: { frame: number; on: boolean; seq: number; pitch: number; vel: number; dur: number; note: number }[] = []
+  // Track controllers persist across blocks: CC11 expression gain, CC64 sustain pedal, pitch bend (semitones).
+  let exprV = 1, bendSemi = 0, pedal = false
+  const held: { pitch: number; vel: number; start: number; note: number }[] = [] // note-offs deferred by the pedal
+  const pending: { art?: string; frame: number; start: number; on: boolean; seq: number; pitch: number; vel: number; dur: number; note: number }[] = []
   const roomLen = Math.ceil(0.06 * sr) + 2
   const roomBuf = new Float64Array(roomLen)
   let roomPos = 0, roomLpL = 0, roomLpR = 0
@@ -2336,7 +2340,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
     const aN = eg.attack * sr, dN = eg.decay * sr
     const oneShot = r.loopMode === "one_shot" || releaseTrigger
     const v: MsVoice = {
-      r, note, start: atFrame, pos: r.offsetF, speed,
+      r, note, pitch, start: atFrame, pos: r.offsetF, speed: speed * 2 ** (bendSemi / 12), baseSpeed: speed, tune: 0, pl: 1, pr: 1,
       gain: gain * velGain * db(r.volumeDb + (releaseTrigger ? num(p, "releaseVolDb", 0) : 0)),
       gl: Math.min(1, 2 * (1 - pan)), gr: Math.min(1, 2 * pan),
       delay: Math.round(eg.delay * sr), stage: aN > 0 ? 0 : eg.hold > 0 ? 1 : dN > 0 && sustain < 1 ? 2 : 3,
@@ -2401,9 +2405,9 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
           sl = al; sr2 = dl === dr ? al : ar
         }
         if (v.fl) { sl = v.fl.run(sl); sr2 = v.fr!.run(sr2) }
-        let g = v.gain * v.env * v.choke
+        let g = v.gain * v.env * v.choke * exprV
         if (!v.looping && r.endF - v.pos < 64) g *= (r.endF - v.pos) / 64
-        wl[i] += sl * g * v.gl; wr[i] += sr2 * g * v.gr
+        wl[i] += sl * g * v.gl * v.pl; wr[i] += sr2 * g * v.gr * v.pr
         v.pos += v.speed
       }
     }
@@ -2416,19 +2420,21 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       if (wl.length < n) { wl = new Float64Array(n); wr = new Float64Array(n) }
       wl.fill(0, 0, n); wr.fill(0, 0, n)
       const quality = str(p, "quality", "hermite") === "sinc" ? 1 : 0
+      const ctl: { frame: number; ev: DeviceEvent }[] = []
       for (const ev of ctx.events ?? []) {
-        if (!isNoteEvent(ev)) continue
         const at = frame + Math.max(0, Math.min(n - 1, Math.round(ev.offset)))
+        if (!isNoteEvent(ev)) { ctl.push({ frame: at, ev }); continue }
         const dur = Math.max(0, Math.round(ev.durationFrames))
         const note = seq++
-        pending.push({ frame: at, on: true, seq: note, pitch: ev.pitch, vel: clamp(Math.round(ev.velocity), 1, 127), dur, note })
-        pending.push({ frame: at + dur, on: false, seq: note, pitch: ev.pitch, vel: clamp(Math.round(ev.velocity), 1, 127), dur, note })
+        const vel = clamp(Math.round(ev.velocity), 1, 127)
+        pending.push({ frame: at, start: at, on: true, seq: note, pitch: ev.pitch, vel, dur, note, art: ev.articulation })
+        pending.push({ frame: at + dur, start: at, on: false, seq: note, pitch: ev.pitch, vel, dur, note })
       }
       const end = frame + n
       const due: typeof pending = []
       for (let k = pending.length - 1; k >= 0; k--) if (pending[k]!.frame < end) due.push(...pending.splice(k, 1))
       due.sort((x, y) => x.frame - y.frame || Number(x.on) - Number(y.on) || x.seq - y.seq)
-      type Item = { frame: number; kind: "evt" | "bus"; e?: (typeof due)[number]; group?: number }
+      type Item = { frame: number; kind: "evt" | "bus" | "ctl"; e?: (typeof due)[number]; group?: number; ev?: DeviceEvent }
       const items: Item[] = due.map((e) => ({ frame: e.frame, kind: "evt" as const, e }))
       if (bus) for (const g of chokeGroups) {
         const list = bus.get(g)
@@ -2440,27 +2446,52 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
         }
         busPtr.set(g, k)
       }
+      for (const c of ctl) items.push({ frame: c.frame, kind: "ctl", ev: c.ev }) // after notes: a note's own tuning/pan lands on its voice
       items.sort((x, y) => x.frame - y.frame)
+      const retune = (w: MsVoice) => { w.speed = w.baseSpeed * 2 ** ((w.tune + bendSemi) / 12) }
+      const release = (e: { pitch: number; vel: number; start: number; note: number }, atFrame: number) => {
+        for (const w of voices) if (w.note === e.note && !w.released && !w.oneShot && w.chokeStep === 0) {
+          w.released = true; w.looping = false; w.stage = 4
+        }
+        for (const h of trig.noteOff(e.pitch, e.vel, (atFrame - e.start) / sr)) {
+          if (h.region.group > 0) chokeBy(h.region.group, atFrame)
+          startVoice(h.region, e.note, e.pitch, e.vel, h.gain, atFrame, true)
+        }
+      }
       let pos = 0
       for (const it of items) {
         const off = it.frame - frame
         if (off > pos) { render(pos, off, quality); pos = off }
         if (it.kind === "bus") { chokeBy(it.group!, it.frame); continue }
+        if (it.kind === "ctl") {
+          const c = it.ev!
+          if ("pitchBend" in c) { bendSemi = clamp(c.pitchBend, -12, 12); for (const w of voices) retune(w) }
+          else if ("cc" in c) {
+            if (c.cc === 11) exprV = clamp(c.value, 0, 127) / 127
+            else if (c.cc === 64) {
+              const down = c.value >= 64
+              if (pedal && !down) for (const h of held.splice(0)) release(h, it.frame)
+              pedal = down
+            }
+          } else if ("expr" in c && (c.expr === "tuning" || c.expr === "pan")) {
+            // addressed to the most recent sounding note of that pitch
+            let id = -1
+            for (const w of voices) if (w.pitch === c.key && w.note > id) id = w.note
+            for (const w of voices) if (w.note === id) {
+              if (c.expr === "tuning") { w.tune = c.value; retune(w) } else [w.pl, w.pr] = notePanGains(c.value)
+            }
+          }
+          continue
+        }
         const e = it.e!
         if (e.on) {
+          if (e.art) trig.articulate(e.art)
           for (const h of trig.noteOn(e.pitch, e.vel)) {
             if (h.region.group > 0) chokeBy(h.region.group, it.frame)
             startVoice(h.region, e.note, e.pitch, e.vel, h.gain, it.frame, false)
           }
-        } else {
-          for (const w of voices) if (w.note === e.note && !w.released && !w.oneShot && w.chokeStep === 0) {
-            w.released = true; w.looping = false; w.stage = 4
-          }
-          for (const h of trig.noteOff(e.pitch, e.vel, e.dur / sr)) {
-            if (h.region.group > 0) chokeBy(h.region.group, it.frame)
-            startVoice(h.region, e.note, e.pitch, e.vel, h.gain, it.frame, true)
-          }
-        }
+        } else if (pedal) held.push(e)
+        else release(e, it.frame)
       }
       render(pos, n, quality)
       voices = voices.filter((v) => v.choke > 0 && v.pos < v.r.endF + 1)

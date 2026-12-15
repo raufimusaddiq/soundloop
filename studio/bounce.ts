@@ -358,6 +358,7 @@ interface ScheduledNote {
   pitch: number
   velocity: number
   legato?: boolean
+  articulation?: string
   detune?: number // semitones
   pan?: number
   curves?: NoteCurve[]
@@ -457,7 +458,7 @@ function collectEvents(st: NodeState, blockStart: number, n: number): DeviceEven
     const note = st.notes[st.notePtr++]
     if (note.start < blockStart) continue
     const offset = note.start - blockStart
-    events.push({ offset, pitch: note.pitch, velocity: note.velocity, durationFrames: note.dur, ...(note.legato ? { legato: true } : {}) })
+    events.push({ offset, pitch: note.pitch, velocity: note.velocity, durationFrames: note.dur, ...(note.legato ? { legato: true } : {}), ...(note.articulation ? { articulation: note.articulation } : {}) })
     if (note.detune) events.push({ offset, expr: "tuning", key: note.pitch, value: note.detune })
     if (note.pan) events.push({ offset, expr: "pan", key: note.pitch, value: note.pan })
   }
@@ -558,6 +559,7 @@ function buildStates(
       const { startFrame, durationFrames } = noteFrames(n, score, sr)
       const sn: ScheduledNote = { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
       if (n.legato) sn.legato = true
+      if (n.articulation) sn.articulation = n.articulation
       if (n.detuneCents) sn.detune = n.detuneCents / 100
       if (n.pan) sn.pan = n.pan
       const curves = noteCurves(n, n.at, sourceDelay, score, sr)
