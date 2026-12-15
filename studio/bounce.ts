@@ -1287,11 +1287,14 @@ export async function bounce(score: Score, options: BounceOptions = {}): Promise
   return (await bounceDetailed(score, options)).channels
 }
 
-/** Ceiling of the tap node's final insert when it is a live, non-zero-lookahead
- *  stock limiter; undefined otherwise (zero lookahead keeps its sample-only contract). */
+/** Ceiling of the delivery master's final insert when it is a live,
+ *  non-zero-lookahead stock limiter; undefined for every other tap (zero
+ *  lookahead keeps its sample-only contract, and stems/premaster/buses/returns
+ *  must export their exact contribution without window correction). */
 function retainedLimiterCeilingDb(prep: RenderPrep, id: string): number | undefined {
+  if (id !== "master") return undefined
   const node = prep.nodeById.get(id)
-  if (!node?.live || node.inserts.length === 0) return undefined
+  if (!node?.live || node.kind !== "master" || node.inserts.length === 0) return undefined
   const last = node.inserts[node.inserts.length - 1]!
   if (last.type !== "stock.limiter") return undefined
   const params = resolveParams("stock.limiter", last.params)
@@ -1311,8 +1314,9 @@ function windowGain(peak: number, ceilingDb?: number): number {
 }
 
 /** The master limiter sees source audio past untilFrame, while delivery meters
- *  zero-pad the finished window; correct only affected retained tap windows so
- *  their measured true peak stays under the final limiter ceiling. */
+ *  zero-pad the finished window; correct only the delivery master's retained
+ *  window so its measured true peak stays under the final limiter ceiling.
+ *  Every other tap keeps its unmodified contribution. */
 function enforceRetainedLimiterCeiling(
   prep: RenderPrep,
   retained: Map<string, [Float32Array, Float32Array]>,
