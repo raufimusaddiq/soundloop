@@ -1,4 +1,4 @@
-import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
+import { assert, g, generated, host, test, type Choice } from "@anomaly/tear/mbt"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -8,11 +8,11 @@ import { buildPlugins } from "./plugins/build.ts"
 import { hashBinaryFile, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { Score } from "./types.ts"
 
-type Act =
-  | { op: "chord-cutoff-lane" }
-  | { op: "chord-eq-lane" }
-  | { op: "clap-timed-params" }
-  | { op: "sidechain-detector" }
+type Act = {
+  op: "chord-cutoff-lane" | "chord-eq-lane" | "clap-timed-params" | "sidechain-detector"
+  pitch: number
+  offset: number
+}
 
 interface Reply {
   op: Act["op"]
@@ -127,7 +127,7 @@ const scenarios = host<Record<string, never>, Act, Reply>({
     try {
       if (a.op === "chord-cutoff-lane" || a.op === "chord-eq-lane") {
         const eq = a.op === "chord-eq-lane"
-        const notes = eq ? [60, 64, 67] : [60, 64]
+        const notes = (eq ? [0, 4, 7] : [0, 4]).map(interval => a.pitch + interval)
         const auto = await bounceDetailed(chordScore(notes, eq, true), { untilFrame: CHORD_FRAMES })
         const flat = await bounceDetailed(chordScore(notes, eq, false), { untilFrame: CHORD_FRAMES })
         return { op: a.op, ok: true, ...compareChannels(auto.channels, flat.channels) }
@@ -136,7 +136,7 @@ const scenarios = host<Record<string, never>, Act, Reply>({
         const make = (keyOn: boolean, lane: boolean): Score => ({
           version: 1,
           bpm: 120,
-          patterns: [{ id: "p", length: 480, notes: [{ id: "n", at: 0, duration: 240, pitch: 60, velocity: 127 }] }],
+          patterns: [{ id: "p", length: 480, notes: [{ id: "n", at: 0, duration: 240, pitch: a.pitch, velocity: 127 }] }],
           tracks: [
             {
               id: "target", name: "Target",
@@ -190,7 +190,7 @@ const scenarios = host<Record<string, never>, Act, Reply>({
         }
       }
       const options = pluginOptions()
-      // Direct testgain fixture: 256-frame block, constant input, gain -6 dB at sample 100.
+      // Direct testgain fixture: gain changes after the 64-frame delay fills.
       const gain = pluginDevice("fx", "clap:soundloop.testgain", options)
       let offsetProof: Reply["offsetProof"]
       try {
@@ -199,30 +199,30 @@ const scenarios = host<Record<string, never>, Act, Reply>({
         gain.process(L, R, {
           paramEvents: [
             { offset: 0, parameter: "1", value: 0 },
-            { offset: 100, parameter: "1", value: -6 },
+            { offset: a.offset, parameter: "1", value: -6 },
           ],
         })
         offsetProof = {
           preDelay: L[63]!,
-          before: L[99]!,
-          atChange: L[100]!,
-          after: L[200]!,
+          before: L[a.offset - 1]!,
+          atChange: L[a.offset]!,
+          after: L[255]!,
           expected: 10 ** (-6 / 20),
           blocks: gain.telemetry().blocks ?? -1,
         }
       } finally {
         gain.dispose?.()
       }
-      // Direct testsynth fixture: a cutoff event at offset 128 must not alter samples before 128.
+      // A cutoff event must not alter samples before its offset.
       const synthOnce = (secondCutoff?: number): [Float32Array, Float32Array] => {
         const dev = pluginDevice("syn", "clap:soundloop.testsynth", options)
         try {
           const L = new Float32Array(256)
           const R = new Float32Array(256)
           const paramEvents = [{ offset: 0, parameter: "1", value: 8000 }]
-          if (secondCutoff !== undefined) paramEvents.push({ offset: 128, parameter: "1", value: secondCutoff })
+          if (secondCutoff !== undefined) paramEvents.push({ offset: a.offset, parameter: "1", value: secondCutoff })
           dev.process(L, R, {
-            events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: 256 }],
+            events: [{ offset: 0, pitch: a.pitch, velocity: 100, durationFrames: 256 }],
             paramEvents,
           })
           return [L, R]
@@ -237,12 +237,11 @@ const scenarios = host<Record<string, never>, Act, Reply>({
       let synthPeak = 0
       for (let i = 0; i < 256; i++) {
         const d = Math.abs(synA![i]! - synB![i]!)
-        if (i < 128) preDiff = Math.max(preDiff, d)
+        if (i < a.offset) preDiff = Math.max(preDiff, d)
         else postDiff = Math.max(postDiff, d)
         synthPeak = Math.max(synthPeak, Math.abs(synB![i]!))
       }
       // Bounce fixture: automated plugin runs a whole block per graph block, not per sample.
-      const optionsBounce = pluginOptions()
       const score = (lane: boolean): Score => ({
         version: 1,
         bpm: 120,
@@ -261,9 +260,9 @@ const scenarios = host<Record<string, never>, Act, Reply>({
             }]
           : [],
       })
-      const untilFrame = 1024
-      const auto = await bounceDetailed(score(true), { plugins: optionsBounce, untilFrame })
-      const flat = await bounceDetailed(score(false), { plugins: optionsBounce, untilFrame })
+      const untilFrame = 768 + a.offset
+      const auto = await bounceDetailed(score(true), { plugins: options, untilFrame })
+      const flat = await bounceDetailed(score(false), { plugins: options, untilFrame })
       const cmp = compareChannels(auto.channels, flat.channels)
       const blocks = auto.telemetry.fx?.max.blocks ?? -1
       const expectedBlocks = Math.ceil((untilFrame + auto.plan.latencyFrames) / 256)
@@ -280,14 +279,16 @@ const scenarios = host<Record<string, never>, Act, Reply>({
   },
 })
 
-const one = (a: Act): Choice<Act>[] => [choice<Act>(a)]
+const scenario = (op: Act["op"]): Choice<Act>[] => [generated<Act>(op, g.object({
+  op: g.constant(op), pitch: g.int(54, 72), offset: g.int(65, 240),
+}))]
 const hosts = { scenarios }
 
 export default test<Act, undefined, typeof hosts>({
   id: "automation-chord-cutoff-lane",
   maxSteps: 1,
   hosts,
-  choices: () => one({ op: "chord-cutoff-lane" }),
+  choices: () => scenario("chord-cutoff-lane"),
   act(w, a) { w.hosts.scenarios.send(a) },
   reply(_w, _sent, raw) {
     const r = raw as Reply
@@ -302,7 +303,7 @@ export const chordEq = test<Act, undefined, typeof hosts>({
   id: "automation-chord-eq-lane",
   maxSteps: 1,
   hosts,
-  choices: () => one({ op: "chord-eq-lane" }),
+  choices: () => scenario("chord-eq-lane"),
   act(w, a) { w.hosts.scenarios.send(a) },
   reply(_w, _sent, raw) {
     const r = raw as Reply
@@ -317,7 +318,7 @@ export const clapTimed = test<Act, undefined, typeof hosts>({
   id: "automation-clap-timed-params",
   maxSteps: 1,
   hosts,
-  choices: () => one({ op: "clap-timed-params" }),
+  choices: () => scenario("clap-timed-params"),
   act(w, a) { w.hosts.scenarios.send(a) },
   reply(_w, _sent, raw) {
     const r = raw as Reply
@@ -343,7 +344,7 @@ export const sidechainDetector = test<Act, undefined, typeof hosts>({
   id: "automation-sidechain-detector",
   maxSteps: 1,
   hosts,
-  choices: () => one({ op: "sidechain-detector" }),
+  choices: () => scenario("sidechain-detector"),
   act(w, a) { w.hosts.scenarios.send(a) },
   reply(_w, _sent, raw) {
     const r = raw as Reply

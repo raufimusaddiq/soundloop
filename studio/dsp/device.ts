@@ -48,10 +48,10 @@ function checkChunkWork(compiled: CompiledDsl, frames: number, events: number): 
   const budget = MAX_SAMPLE_OPS * frames
   if (ops > budget) {
     const perSample = Math.ceil(ops / frames)
-    throw new Error(
+    throw Object.assign(new Error(
       `dsl: chunk work ~${perSample} operations per sample (${ops} ops over ${frames} frame${frames === 1 ? "" : "s"}, ` +
       `${events} spawn${events === 1 ? "" : "s"}) exceeds limit ${MAX_SAMPLE_OPS}`,
-    )
+    ), { code: "DSP_WORK_LIMIT", frames, events, ops, budget })
   }
 }
 

@@ -16,7 +16,7 @@ const LIBRARY = readFileSync(join(import.meta.dir, "patches", "ks_pluck.js"), "u
 
 type Target = "heavy" | "library"
 type Act = { op: "process"; target: Target; frames: number; events: number }
-type Reply = { ok: boolean; error?: string }
+type Reply = { ok: boolean; code?: string; error?: string }
 
 interface App {
   devices: Record<Target, DslDevice>
@@ -44,7 +44,7 @@ const app = host<App, Act, Reply, { calls: number }>({
       a.devices[action.target].process(left, right, { events })
       return { ok: true }
     } catch (err) {
-      return { ok: false, error: String((err as Error)?.message ?? err) }
+      return { ok: false, code: (err as { code?: string }).code, error: String((err as Error)?.message ?? err) }
     }
   },
   observe(a) {
@@ -71,7 +71,7 @@ export default test<Act, undefined, { app: typeof app }>({
     const a = sent.action
     const r = raw as Reply
     if (a.target === "heavy" && a.frames === 16 && a.events === 16) {
-      assert(!r.ok && r.error?.includes("chunk work") === true, "reject-over-budget-short-chunk",
+      assert(!r.ok && r.code === "DSP_WORK_LIMIT", "reject-over-budget-short-chunk",
         `expected a work-budget rejection, got ${r.error ?? "success"}`)
     } else if (a.target === "heavy" && a.frames === 16 && a.events === 0) {
       assert(r.ok, "allow-short-final-block", `heavy short block failed: ${r.error}`)
