@@ -43,9 +43,16 @@ export interface PluginOpenResult {
 }
 
 // Bun emits the secondary entry relative to the common studio/ root. Standalone
-// binaries use /$bunfs/ (POSIX) or /~BUN/ (Windows, file:///B:/~BUN/root/...).
-const WORKER_FILE = fileURLToPath(new URL(
-  /\/(\$bunfs|~BUN)\//.test(import.meta.url) ? "./plugins/worker.js" : "./worker.ts", import.meta.url))
+// binaries use /$bunfs/ (POSIX) or /~BUN/ (Windows). Windows encodes ~ as %7E in
+// import.meta.url (file:///B:/%7EBUN/root/...), so test the decoded URL too (or
+// the literal regex misses and the worker silently never loads). Pass a URL
+// object to Worker: file:// strings are rejected, URL objects and plain
+// B:/~BUN/root/... paths both work inside the compiled exe.
+const BUNDLED = /\/(\$bunfs|~BUN|%7EBUN)\//i.test(import.meta.url)
+  || /\/(\$bunfs|~BUN)\//i.test(new URL(import.meta.url).pathname.replace(/%7e/gi, "~"))
+const WORKER_FILE: string | URL = BUNDLED
+  ? new URL("./plugins/worker.js", import.meta.url)
+  : fileURLToPath(new URL("./worker.ts", import.meta.url))
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
 
@@ -81,6 +88,14 @@ export class PluginWorker {
     })
     this.worker.on("exit", (code) => {
       if (!this.closed) this.workerFailure = `worker exited code=${code}`
+    })
+    // Wake any in-flight call immediately with the failure instead of letting
+    // it sit in Atomics.wait until the request deadline (previously a missing
+    // bundled worker only surfaced as PLUGIN_TIMEOUT seconds later).
+    this.worker.on("messageerror", () => {
+      if (!this.workerFailure) this.workerFailure = "worker message error"
+      Atomics.store(this.bridge.ctrl, C_STATUS, 3)
+      Atomics.notify(this.bridge.ctrl, C_STATUS, 1)
     })
   }
 
@@ -154,9 +169,19 @@ export class PluginWorker {
     for (;;) {
       const observed = Atomics.load(ctrl, C_STATUS)
       if (observed !== 1) break
+      if (this.workerFailure) {
+        Atomics.store(ctrl, C_STATUS, 3)
+        break
+      }
       const remaining = deadline - Date.now()
       if (remaining <= 0) timeoutFail()
       const wait = Atomics.wait(ctrl, C_STATUS, 1, remaining)
+      // Worker errors surface synchronously via this.workerFailure; check
+      // before waiting again so a dead worker fails fast, not at deadline.
+      if (this.workerFailure && Atomics.load(ctrl, C_STATUS) === 1) {
+        Atomics.store(ctrl, C_STATUS, 3)
+        break
+      }
       if (wait === "timed-out" && Atomics.load(ctrl, C_STATUS) === 1) timeoutFail()
     }
     const elapsedMs = Date.now() - sentAt
