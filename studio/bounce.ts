@@ -119,6 +119,8 @@ export interface BouncePlan {
   blockCount: number
   historyBlocks: number
   tap: string
+  tapEndTick: number // latest contributing note, before tail padding
+  tapTailMs: number // longest active insert path ending at this tap
   scoreEndFrame: number // last note end
   tailFrames: number // serial path tail padding added to the default untilFrame
   latencyFrames: number // processing delay to trim from the beginning
@@ -145,44 +147,38 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   let scoreEnd = 0
   const tracks: PlanTrack[] = []
   const implicitTail = new Map<string, number>()
-  // A frozen pattern's single note spans the baked asset (arrangement plus
-  // tail). Its tick end would re-count the baked tail, so notes coming from
-  // the frozen pattern clamp to the pre-freeze arrangement end instead.
-  const frozenEnds = new Map<string, { endTick: number; ends: Set<number> }>()
-  for (const t of score.tracks) {
-    const f = t.frozen
-    if (f === undefined || f.endTick === undefined) continue
-    const pat = (score.patterns ?? []).find((p) => p.id === f.pattern)
-    if (pat === undefined) continue
-    const ends = new Set<number>()
-    for (const clip of t.clips)
-      if (clip.pattern === f.pattern)
-        for (let r = 0; r < clip.repeats; r++)
-          for (const n of pat.notes)
-            ends.add(clip.at + r * pat.length + n.at + n.duration)
-    frozenEnds.set(t.id, { endTick: f.endTick, ends })
-  }
+  const endTicks = new Map<string, number>()
+  const patterns = new Map(score.patterns.map(p => [p.id, p]))
   for (const et of expanded) {
     const node = nodeById.get(et.id)!
-    const fz = frozenEnds.get(et.id)
-    for (const n of et.notes) {
-      const end = fz !== undefined && fz.ends.has(n.at + n.duration)
-        ? Math.min(n.at + n.duration, fz.endTick)
-        : n.at + n.duration
-      scoreEnd = Math.max(scoreEnd, tickToFrame(end, score.bpm, sampleRate))
-    }
     const track = trackById.get(et.id)!
+    const frozen = track.frozen
+    let endTick = 0
+    if (frozen?.endTick !== undefined) {
+      // Only the synthetic playback note contains a baked tail. Other clips
+      // (including later edits) retain their actual placement and duration.
+      for (const clip of track.clips) {
+        const pattern = patterns.get(clip.pattern)!
+        const start = clip.at + (clip.repeats - 1) * pattern.length
+        for (const note of pattern.notes) {
+          const end = note.at + note.duration
+          endTick = Math.max(endTick, start + (clip.pattern === frozen.pattern ? Math.min(end, frozen.endTick) : end))
+        }
+      }
+    } else {
+      for (const n of et.notes) endTick = Math.max(endTick, n.at + n.duration)
+    }
+    endTicks.set(track.id, endTick)
+    scoreEnd = Math.max(scoreEnd, tickToFrame(endTick, score.bpm, sampleRate))
     const chainInst = chainInstrument(track, score, pluginOpts)
     const instrument = chainInst ?? (et.notes.length ? defaultInstrument(et.id) : null)
     if (chainInst === null && instrument !== null) implicitTail.set(et.id, instrument === "stock.drum" ? 240 : 300)
     tracks.push({ id: et.id, name: track.name, instrument, noteCount: et.notes.length, silent: node.silent, live: node.live })
   }
 
-  // Serial path tails: a tail cascades through downstream nodes (a synth release
-  // feeding a return reverb), so path tails sum along non-sidechain output/send
-  // paths instead of maxing individual tails. compileGraph rejects cycles, so
-  // this memoised recursion terminates. Dead paths are skipped: a node's tail
-  // only reaches the output when the node is live.
+  // Propagate note ends and tail lengths independently in graph order.
+  // Freeze needs exactly the portion through the capture tap, including
+  // incoming sends but excluding downstream processing and sidechain keys.
   const outEdges = new Map<string, GraphEdge[]>()
   for (const e of graph.edges)
     if (e.via !== "sidechain") {
@@ -190,25 +186,21 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
       if (a) a.push(e)
       else outEdges.set(e.from, [e])
     }
-  const afterTail = new Map<string, number>()
-  const tailThrough = (id: string): number => {
-    const memo = afterTail.get(id)
-    if (memo !== undefined) return memo
-    const n = nodeById.get(id)!
-    let best = 0
-    for (const e of outEdges.get(id) ?? [])
-      if (e.active) best = Math.max(best, tailThrough(e.to))
-    // A frozen track's asset still rings with its baked tail; the sampler's
-    // own tail spec is zero, so the baked tail is the node's tail while frozen.
-    const baked = trackById.get(id)?.frozen?.bakedTailMs
-    const own = baked !== undefined ? Math.max(baked, n.tailMs + (implicitTail.get(id) ?? 0))
-      : n.tailMs + (implicitTail.get(id) ?? 0)
-    const total = own + best
-    afterTail.set(id, total)
-    return total
-  }
+  const tails = new Map<string, number>()
   let tailMs = 0
-  for (const n of graph.nodes) if (n.live) tailMs = Math.max(tailMs, tailThrough(n.id))
+  for (const id of graph.order) {
+    const n = nodeById.get(id)!
+    if (!n.live) continue
+    const baked = trackById.get(id)?.frozen?.bakedTailMs ?? 0
+    const total = n.tailMs + Math.max(baked, (tails.get(id) ?? 0) + (implicitTail.get(id) ?? 0))
+    tails.set(id, total)
+    tailMs = Math.max(tailMs, total)
+    for (const e of outEdges.get(id) ?? []) {
+      if (!e.active) continue
+      tails.set(e.to, Math.max(tails.get(e.to) ?? 0, total))
+      endTicks.set(e.to, Math.max(endTicks.get(e.to) ?? 0, endTicks.get(id) ?? 0))
+    }
+  }
   const tailFrames = msToFrames(tailMs, sampleRate)
 
   // Flush latency internally so all exported taps have the same time origin.
@@ -237,6 +229,8 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
     blockCount: Math.ceil((untilFrame + latencyFrames) / BLOCK_FRAMES),
     historyBlocks: Math.floor(fromFrame / BLOCK_FRAMES),
     tap,
+    tapEndTick: endTicks.get(tap) ?? 0,
+    tapTailMs: tails.get(tap) ?? 0,
     scoreEndFrame: scoreEnd,
     tailFrames,
     latencyFrames,

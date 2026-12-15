@@ -6,6 +6,7 @@ import { Soundloop } from "./host.ts"
 import { buildPlugins } from "./plugins/build.ts"
 import { hashBinaryFile } from "./plugins/resolve.ts"
 import { decodeWav } from "./wav.ts"
+import type { Track } from "./types.ts"
 
 type TrackId = "lead" | "solo" | "pad"
 type FreezeAction =
@@ -512,7 +513,7 @@ export const editOrder = roundTrip("freeze-edit-preserves-order", 2.5, { orderMo
 // and the note end is off the frame grid, so both the baked tail and tick
 // rounding would show as drift. Freezes the ducked CLAP track and its key
 // track, then thaws both.
-async function openDurationProject() {
+async function openDurationProject(lateSend: boolean) {
   const root = mkdtempSync(join(tmpdir(), "soundloop-freeze-duration-"))
   try {
     installPluginFixture(root)
@@ -524,7 +525,8 @@ async function openDurationProject() {
       remove: [{ kind: "track", id: "main" }],
       replace: [
         { kind: "pattern", id: "p", length: 64, notes: [{ id: "n", at: 0, duration: 63, pitch: 60, velocity: 100 }] },
-        { kind: "pattern", id: "pp", length: 64, notes: [{ id: "m", at: 0, duration: 63, pitch: 55, velocity: 100 }] },
+        { kind: "pattern", id: "pp", length: 128, notes: [{ id: "m", at: lateSend ? 64 : 0, duration: 63, pitch: 55, velocity: 100 }] },
+        ...(lateSend ? [{ kind: "send", id: "late", from: "pad", to: "lead", tap: "postFader", gainDb: -9 }] : []),
         { kind: "device", id: "synth", type: "stock.synth", params: synthParams },
         { kind: "device", id: "plug", type: "plugin", plugin: "clap:soundloop.testgain", params: {} },
         { kind: "device", id: "duck", type: "stock.compressor", key: { track: "pad", tap: "postInsert" },
@@ -552,9 +554,9 @@ async function openDurationProject() {
   }
 }
 
-function durationHost() {
+function durationHost(lateSend: boolean) {
   return host<App, Act, Reply, Snap>({
-    open: openDurationProject,
+    open: () => openDurationProject(lateSend),
     async act(app, a) {
       try {
         const fa = a as Extract<Act, { op: "freeze" | "thaw" }>
@@ -569,9 +571,8 @@ function durationHost() {
     },
     async observe(app) {
       const { revision, score } = await app.host.call("read", { session: app.session }) as { revision: string; score: any }
-      const anyFrozen = (score.tracks as any[]).some((t) => t.frozen)
       const { untilFrame } = await app.host.call("plan", { session: app.session }) as { untilFrame: number }
-      const defaultMaxDiff = anyFrozen ? maxDiff(app.initialDefault, await renderDefault(app)) : null
+      const defaultMaxDiff = maxDiff(app.initialDefault, await renderDefault(app))
       return { head: revision, score, missingAssets: [], recallMaxDiff: null, until: untilFrame, defaultMaxDiff }
     },
     close(app) {
@@ -580,27 +581,25 @@ function durationHost() {
   })
 }
 
-function durationRoundTrip(id: string) {
-  const project = durationHost()
-  return test<Act, Record<string, never>, { project: typeof project }>({
+function durationRoundTrip(id: string, lateSend = false) {
+  const project = durationHost(lateSend)
+  return test<Act, undefined, { project: typeof project }>({
     id,
     maxSteps: 4,
     hosts: { project },
-    state: () => ({}),
     choices(w): Choice<Act>[] {
       const head = w.snapshots.project.head
-      const lead = w.snapshots.project.score.tracks.find((t: any) => t.id === "lead")
-      const pad = w.snapshots.project.score.tracks.find((t: any) => t.id === "pad")
-      if (!lead?.frozen && !pad?.frozen)
-        return [choice<Act>({ op: "freeze", track: "lead", base: head, requestId: "" }, 2)]
-      if (lead?.frozen && !pad?.frozen)
-        return [choice<Act>({ op: "freeze", track: "pad", base: head, requestId: "" }, 2)]
-      if (lead?.frozen && pad?.frozen)
-        return [choice<Act>({ op: "thaw", track: "lead", base: head, requestId: "" }, 2)]
-      return [choice<Act>({ op: "thaw", track: "pad", base: head, requestId: "" }, 2)]
+      const freezing = w.step <= 2
+      return w.snapshots.project.score.tracks
+        .filter((t: Track) => !t.frozen === freezing)
+        .map((t: Track) => choice<Act>({ op: freezing ? "freeze" : "thaw", track: t.id as TrackId, base: head, requestId: "" }))
     },
     act(w, a) {
       w.hosts.project.send({ ...a, requestId: `req-${w.step}` })
+    },
+    reply(_w, _sent, reply) {
+      const r = reply as Reply
+      assert(r.ok, "duration-operation-succeeded", r.ok ? "" : r.error)
     },
     check(w) {
       const snap = w.snapshots.project as Snap
@@ -613,3 +612,4 @@ function durationRoundTrip(id: string) {
 }
 
 export const durationStable = durationRoundTrip("freeze-default-duration")
+export const lateSendDuration = durationRoundTrip("freeze-late-send-duration", true)
