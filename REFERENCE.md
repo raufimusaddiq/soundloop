@@ -560,3 +560,7 @@ Notes are `[startBeat, lengthBeats, midiPitch, velocity0to1]`. The end of
 the score cuts tails. Voices: keys, bass, kick, hat (unpitched). Edits merge
 objects, replace arrays and delete keys with null. Invalid edits roll back.
 This is a small mono synth, not a plugin host or a perceptual listening model.
+
+## Native monitor (P3-A)
+
+`studio/audio/monitor-daemon.c` (vendored miniaudio 0.11.26, MIT-0/public domain) is a playback daemon: newline-JSON on stdin/stdout (`init load play pause seek loop swap gain mute status quit`; test aids `pump`, `stall`). Devices: `default` (WASAPI/CoreAudio/PipeWire-Pulse-ALSA), `null` (headless, real-time clocked; `--null` forces it), `offline` (deterministic, driven by `pump`). `studio/audio/build.ts` compiles it with the toolchain from `plugins/build.ts` (cl.exe/gcc/clang), cached by digest; `SOUNDLOOP_NATIVE_MONITOR=0` disables it. `NativeTransport` (studio/transport.ts) drives it: play/pause/seek/setLoop/hotSwapRevision (bar-quantized, click-free)/solo/mute/status; host tools `transport.status|play|seek|loop|swap`. `monitor` and `--play` use it and fall back to aplay/paplay/ffplay. Offline `bounce` never touches it.

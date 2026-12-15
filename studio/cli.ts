@@ -2,6 +2,7 @@ import { readdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { Soundloop, tools } from "./host.ts"
 import { importAsset } from "./library.ts"
+import { nativePlayFile } from "./audio/monitor.ts"
 import { monitor } from "./live.ts"
 import { AudioPreview, ImagePreview, serve } from "./mcp.ts"
 import { stages } from "./workflow.ts"
@@ -70,6 +71,7 @@ async function externalWav(path: string) {
 }
 
 async function play(path: string) {
+  if (await nativePlayFile(path)) return
   const players = [["afplay"], ["aplay", "-q"], ["pw-play"], ["paplay"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]]
   const player = players.find(([bin]) => Bun.which(bin))
   if (player) {
