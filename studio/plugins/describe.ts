@@ -3,7 +3,7 @@ import { PluginError, PluginWorker, type PluginDeviceEntry } from "./client.ts"
 import { readInventory, type Inventory, type PluginInventoryEntry } from "./scan.ts"
 import { resolveVerified } from "./resolve.ts"
 import { dirname } from "node:path"
-import { defaultHostPath } from "./build.ts"
+import { defaultHostPath, hostPathFor } from "./build.ts"
 import type { PluginExtensions, PluginInfo, PluginParamInfo, PluginPorts, PluginPreset } from "./protocol.ts"
 
 export interface DescribeOptions {
@@ -63,7 +63,7 @@ function openPlugin(
   }
   const entry: PluginDeviceEntry = invEntry ?? (idOrEntry as PluginDeviceEntry)
   const id = entry.id
-  const pluginId = id.startsWith("clap:") ? id.slice(5) : (entry.pluginId ?? id)
+  const pluginId = /^(clap|vst3):/.test(id) ? id.slice(id.indexOf(":") + 1) : (entry.pluginId ?? id)
   const verified = resolveVerified(entry, {
     inventory: inv,
     pinnedDigest: opts.pinnedDigest,
@@ -71,7 +71,7 @@ function openPlugin(
     trustedRoots: opts.trustedRoots,
   })
   const worker = new PluginWorker({
-    hostPath: opts.hostPath ?? defaultHostPath(),
+    hostPath: hostPathFor(verified.entry.format, opts.hostPath ?? defaultHostPath()),
     pluginId,
     timeoutMs: opts.timeoutMs ?? 2000,
     trustedRoots: opts.trustedRoots ?? [dirname(verified.path)],

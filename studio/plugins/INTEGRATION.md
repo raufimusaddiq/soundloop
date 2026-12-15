@@ -133,9 +133,14 @@ license included at `vendor/clap/LICENSE`.
 | `test-plugins/testmulti.c` | `soundloop.testmulti` 2 stereo inputs (main + sidechain ducking) / 3 stereo outputs (110/440/1760 Hz tones), params Duck(1), StateKiB(2) for large deterministic state |
 | `test-plugins/badinit.c` | `entry_init` fails and `entry_deinit` aborts if wrongly called |
 | `test-plugins/badversion.c` | incompatible CLAP version and aborting deinit/init |
-| `Makefile` | manual gcc build; `make sanitize` builds/runs protocol tests with `-fsanitize=address,undefined` |
-| `build.ts` | `buildPlugins({cacheDir})` compiles `clap-host` (`clap-host.exe` on Windows) + test plugins using `gcc`/`clang` or auto-discovered MSVC `cl.exe` into `.soundloop/plugins-build` by default; digest of sources+headers+platform+compiler skips rebuilds; exports `hasCCompiler`, `detectCompiler`, `HOST_BINARY_NAME`, `buildProtocolTest` |
-| `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; canonicalizes (realpath) every directory/binary and rejects escapes/`..` (blocklist with sanitized reason); marks unsupported port layouts `status:"unsupported"`; adds VST3/LV2 unsupported entries; exports `assertTrustedBinary(path, roots)`; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
+| `host/vst3-host.cpp` | out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host.c` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
+| `host/host-common.h` | JSON parser, base64, line/frame IO shared by both hosts |
+| `vendor/vst3/vst3_abi.h` | clean-room MIT subset of the VST3 binary ABI (`FUnknown`, `IPluginFactory(2)`, `IComponent`, `IAudioProcessor`, `IEditController`, `IParameterChanges`, `IEventList`, `IBStream`, `ProcessData`, `ProcessContext`, ...); x64/POSIX vtable layout |
+| `test-plugins/vst3/testgain.cpp` | `testgain.vst3` bundle: stereo gain (param 1, -60..24 dB, CC7 mapped), IBStream state, zero latency |
+| `test-plugins/vst3/testcrash.cpp` | `testcrash.vst3` bundle: passthrough; param 1 = native crash, param 2 = hang |
+| `Makefile` | manual gcc/g++ build (CLAP + `make vst3`); `make sanitize` builds/runs protocol tests with `-fsanitize=address,undefined` |
+| `build.ts` | `buildPlugins({cacheDir})` compiles `clap-host` (`clap-host.exe` on Windows) + test plugins and, best effort (C++17 toolchain), `vst3-host` + the two `.vst3` test bundles (`BuildResult.vst3`, null when they could not be built) using `gcc`/`clang` or auto-discovered MSVC `cl.exe` into `.soundloop/plugins-build` by default; digest of sources+headers+platform+compiler skips rebuilds; exports `hasCCompiler`, `detectCompiler`, `HOST_BINARY_NAME`, `VST3_HOST_BINARY_NAME`, `hostPathFor(format, hostPath)`, `vst3BundleBinary`, `buildProtocolTest` |
+| `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; canonicalizes (realpath) every directory/binary and rejects escapes/`..` (blocklist with sanitized reason); marks unsupported port layouts `status:"unsupported"`; probes `.vst3` bundles through the sibling `vst3-host` with the same init/activate/deactivate sequence (`vst3:<class id hex>`, `path` = the module binary inside the bundle, digest of that file; falls back to `unsupported` "discovery only" when `vst3-host` is not built); `.lv2` stays discovery-only; exports `assertTrustedBinary(path, roots)`; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
 | `client.ts` | `PluginWorker`, `PluginError`, `createPluginDevice`; synchronous `Device`-shaped plugin device; verifies trusted roots + actual binary digest before every open; `verifyBinary()` on device |
 | `protocol.ts` | SAB layout, bridge limits and shared metadata types |
 | `worker.ts` | worker-thread bridge owning one `clap-host` child |
@@ -165,9 +170,17 @@ const page = listPlugins(inv, { query: "synth", format: "clap", kind: "instrumen
 Inventory entry shape (`PluginInventoryEntry`): CLAP entries are
 `{ id: "clap:<plugin id>", format: "clap", status: "ok", name, vendor, version,
 path, kind: "instrument"|"effect", headless: true, binaryDigest: sha256hex,
-ports, params: {count}, latency }`. VST3/LV2 entries are
-`{ id: "vst3:<bundle>"|"lv2:<uri>", format, status: "unsupported", ..., reason }`
-with the missing toolchain named (`g++/cmake` + VST3 SDK; `lilv` + LV2 headers).
+ports, params: {count}, latency }`. VST3 entries have the same shape with
+`id: "vst3:<32-hex class id>"` and `format: "vst3"` (class ids are byte-order
+specific to the platform ABI, so a score pinning one is per-OS). LV2 entries are
+`{ id: "lv2:<uri>", format: "lv2", status: "unsupported", ..., reason }`
+(`lilv` + LV2 headers needed). `inventory.trustedRoots` also lists the VST3
+roots that contributed bundles.
+
+VST3 dispatch reuses the CLAP path unchanged: `resolveVerified` (trusted roots +
+digest pin) -> `PluginWorker` (SAB + worker thread + crash/hang isolation +
+freeze) with `hostPathFor("vst3", hostPath)` selecting `vst3-host` next to
+`clap-host`. Only the child binary differs.
 Crashed/hung binaries are not listed as plugins and appear in `blocklist`
 (`{ path, format, binaryDigest, reason }`).
 
@@ -344,9 +357,9 @@ Device object:
   "version": "1.0.0", "params": { "1": 800, "2": 0.5 }, "state": "<sha256>" }
 ```
 
-- `plugin` is `"clap:<plugin id>"` (format prefix required; vst3/lv2 accepted
-  syntactically and will be rejected by `createPluginDevice` with `UNSUPPORTED`
-  if not hosted).
+- `plugin` is `"clap:<plugin id>"` or `"vst3:<class id>"` (format prefix
+  required; lv2 is accepted syntactically and rejected by `createPluginDevice`
+  with `UNSUPPORTED`).
 - `params` keys are stable param ID strings, values are finite native numbers
   within the described range (native, not normalized). `state` is a 64-hex
   sha256 object digest.
@@ -405,8 +418,14 @@ Because of workstream file ownership, these hooks were intentionally left out:
 
 ## Not implemented / limitations
 
-- VST3 and LV2 are detection + `UNSUPPORTED` adapters only (no g++/cmake,
-  no lilv on this machine).
+- LV2 is a detection + `UNSUPPORTED` adapter only (no lilv).
+- VST3: no GUI, no `IConnectionPoint`/`IMessage` link between a separate
+  controller and processor, no `IHostApplication::createInstance` objects, no
+  units/programs/preset load, no sample-size 64, one main stereo/mono bus per
+  direction (aux/side-chain buses stay inactive), events only on event bus 0,
+  CC/pitch bend only for controllers that implement `IMidiMapping`. macOS
+  bundles (`bundleEntry`) and the Makefile VST3 targets are untested here
+  (verified on Windows x64 / MSVC only).
 - Host accepts at most one main audio input and one main output port, mono or
   stereo; extra audio ports (e.g. sidechain), >2 channels, or missing outputs
   are rejected as unsupported at scan and activation. Note outputs are reported

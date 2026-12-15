@@ -590,7 +590,7 @@ function pluginMetadata(
     warnings.push(`${label}: plugin ${d.plugin} unresolved; parameter constraints not verified`)
     return undefined
   }
-  if (entry.format !== "clap" || !entry.path) {
+  if ((entry.format !== "clap" && entry.format !== "vst3") || !entry.path) {
     warnings.push(`${label}: plugin ${d.plugin} has no live metadata; parameter constraints not verified`)
     return undefined
   }
