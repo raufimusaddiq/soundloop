@@ -616,6 +616,42 @@ function nodeFaderAt(st: NodeState, frame: number): [number, number] {
   return [f * pl, f * pr]
 }
 
+/** Frames until any device parameter lane can change value. Continuous curves
+ * split to one sample so arbitrary insert/path latency frames stay sample-exact;
+ * step/hold/flat lanes split only at their compensated point boundaries. */
+function deviceLaneChunkLength(st: NodeState, chunkStart: number, remaining: number): number {
+  let len = remaining
+  for (const pe of st.pipeline) {
+    for (const ls of pe.lanes) {
+      const pts = ls.lane.points
+      const frames = ls.frames
+      if (pts.length === 0) continue
+      const offset = pe.laneOffsetFrames
+      const frame = chunkStart - offset
+      const first = frames[0]
+      if (frame < first) {
+        const delta = first + offset - chunkStart
+        if (delta > 0 && delta < len) len = delta
+        continue
+      }
+      const last = frames[frames.length - 1]
+      if (frame >= last) continue
+      let k = 0
+      while (k + 1 < frames.length && frame >= frames[k + 1]) k++
+      if (k + 1 >= frames.length) continue
+      const curve = ls.lane.curve as string
+      if (curve !== "step" && curve !== "hold" && pts[k].value !== pts[k + 1].value) {
+        len = 1
+        break
+      }
+      const next = frames[k + 1] + offset - chunkStart
+      if (next > 0 && next < len) len = next
+    }
+    if (len === 1) break
+  }
+  return Math.max(1, len)
+}
+
 export interface RenderMemoryPlan {
   budgetBytes: number
   frames: number
@@ -1039,43 +1075,55 @@ async function runRender(
           L.fill(0)
           R.fill(0)
         }
-        const hasLanes = st.pipeline.some((pe) => pe.lanes.length > 0)
-        const hasTargetLanes = st.nodeLanes.length > 0 || st.sendLanes.size > 0
-        // Automation is evaluated every 16 frames for continuous curves so
-        // ramps resolve inside one 256-frame render block.
-        const chunkSize = hasLanes || hasTargetLanes ? 16 : n
-        for (let off = 0; off < n; off += chunkSize) {
-          const cn = Math.min(chunkSize, n - off)
+        // Strip and send gain/pan are evaluated per sample; device lanes split
+        // at compensated boundaries so arbitrary latency frames never shift them.
+        for (let off = 0; off < n;) {
           const chunkStart = blockStart + off
+          const cn = cached ? n - off : deviceLaneChunkLength(st, chunkStart, n - off)
           if (!cached) {
-            // Per-chunk summing: every active input edge, alignment-delayed and gained.
+            // Active input edges, alignment-delayed and gained.
             for (const e of st.inEdges) {
               if (!e.active) continue
               const src = states.get(e.from)!
               const srcL = e.tap === "postInsert" ? src.bufL : src.postL
               const srcR = e.tap === "postInsert" ? src.bufR : src.postR
-              let gainDb = e.gainDb ?? 0
               const lanes = st.sendLanes.get(e)
-              if (lanes) {
-                const sendFrame = chunkStart - states.get(e.from)!.pathFrames
-                for (const ls of lanes) {
-                  const v = evalLane(ls, sendFrame)
-                  if (v !== undefined) gainDb = mapLaneValue(ls, v)
-                }
-              }
-              const gain = db(gainDb)
               const delay = st.edgeDelays.get(e)
-              for (let i = 0; i < cn; i++) {
-                const bi0 = off + i
-                let x = srcL[bi0] * gain
-                let y = srcR[bi0] * gain
-                if (delay !== undefined) {
-                  delay.push(x, y)
-                  x = delay.outL
-                  y = delay.outR
+              const baseGainDb = e.gainDb ?? 0
+              if (lanes) {
+                for (let i = 0; i < cn; i++) {
+                  const bi0 = off + i
+                  const sendFrame = chunkStart + i - src.pathFrames
+                  let gainDb = baseGainDb
+                  for (const ls of lanes) {
+                    const v = evalLane(ls, sendFrame)
+                    if (v !== undefined) gainDb = mapLaneValue(ls, v)
+                  }
+                  const gain = db(gainDb)
+                  let x = srcL[bi0] * gain
+                  let y = srcR[bi0] * gain
+                  if (delay !== undefined) {
+                    delay.push(x, y)
+                    x = delay.outL
+                    y = delay.outR
+                  }
+                  L[bi0] += x
+                  R[bi0] += y
                 }
-                L[bi0] += x
-                R[bi0] += y
+              } else {
+                const gain = db(baseGainDb)
+                for (let i = 0; i < cn; i++) {
+                  const bi0 = off + i
+                  let x = srcL[bi0] * gain
+                  let y = srcR[bi0] * gain
+                  if (delay !== undefined) {
+                    delay.push(x, y)
+                    x = delay.outL
+                    y = delay.outR
+                  }
+                  L[bi0] += x
+                  R[bi0] += y
+                }
               }
             }
             if (st.detSrc) {
@@ -1111,10 +1159,18 @@ async function runRender(
                   let local = false
                   if (key.detSrc) {
                     local = true
-                    const [kfL, kfR] = sc.tap === "postFader" ? nodeFaderAt(key, chunkStart - key.pathFrames) : [1, 1]
-                    for (let i = 0; i < cn; i++) {
-                      st.scL[i] = key.detL[off + i]! * kfL
-                      st.scR[i] = key.detR[off + i]! * kfR
+                    if (sc.tap === "postFader" && key.nodeLanes.length > 0) {
+                      for (let i = 0; i < cn; i++) {
+                        const [kfL, kfR] = nodeFaderAt(key, chunkStart + i - key.pathFrames)
+                        st.scL[i] = key.detL[off + i]! * kfL
+                        st.scR[i] = key.detR[off + i]! * kfR
+                      }
+                    } else {
+                      const [kfL, kfR] = sc.tap === "postFader" ? nodeFaderAt(key, chunkStart - key.pathFrames) : [1, 1]
+                      for (let i = 0; i < cn; i++) {
+                        st.scL[i] = key.detL[off + i]! * kfL
+                        st.scR[i] = key.detR[off + i]! * kfR
+                      }
                     }
                     kL = st.scL
                     kR = st.scR
@@ -1141,14 +1197,26 @@ async function runRender(
               if (!pe.detOnly) pe.dev.process(L.subarray(off, off + cn), R.subarray(off, off + cn), ctx)
             }
           }
-          const [fl, fr] = nodeFaderAt(st, chunkStart - st.pathFrames)
-          st.faderL = fl
-          st.faderR = fr
-          for (let i = 0; i < cn; i++) {
-            const bi0 = off + i
-            st.postL[bi0] = L[bi0] * fl
-            st.postR[bi0] = R[bi0] * fr
+          if (st.nodeLanes.length > 0) {
+            for (let i = 0; i < cn; i++) {
+              const bi0 = off + i
+              const [fl, fr] = nodeFaderAt(st, chunkStart + i - st.pathFrames)
+              st.postL[bi0] = L[bi0] * fl
+              st.postR[bi0] = R[bi0] * fr
+              st.faderL = fl
+              st.faderR = fr
+            }
+          } else {
+            const [fl, fr] = nodeFaderAt(st, chunkStart - st.pathFrames)
+            st.faderL = fl
+            st.faderR = fr
+            for (let i = 0; i < cn; i++) {
+              const bi0 = off + i
+              st.postL[bi0] = L[bi0] * fl
+              st.postR[bi0] = R[bi0] * fr
+            }
           }
+          off += cn
         }
         if (!cached) {
           for (const pe of st.pipeline) {

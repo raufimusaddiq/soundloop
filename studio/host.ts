@@ -859,7 +859,6 @@ export class Soundloop {
     const assetsDir = join(p.dir, "assets")
     mkdirSync(assetsDir, { recursive: true })
     const assetFile = join(assetsDir, assetHash)
-    let wroteAsset = false
     if (existsSync(assetFile)) {
       if (!readFileSync(assetFile).equals(Buffer.from(wav))) throw Error(`asset ${assetHash} exists with different bytes`)
     } else {
@@ -868,7 +867,6 @@ export class Soundloop {
         writeFileSync(tmp, wav, { flag: "wx" })
         freezeIoHook?.(tmp, assetFile)
         renameSync(tmp, assetFile)
-        wroteAsset = true
       } finally {
         try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
       }
@@ -895,6 +893,21 @@ export class Soundloop {
     const bakedAutomation = (score.automation ?? []).filter((l) =>
       (l.device !== undefined && chainDeviceIds.has(l.device)) ||
       (l.target?.kind === "send" && incomingSendIds.has(l.target.id))).map((l) => structuredClone(l))
+    const frozenTracks = score.tracks.filter((t): t is typeof t & { frozen: FrozenTrack } => t.frozen !== undefined)
+    // Propagate original array existence through overlapping freezes: arrays
+    // created only by another still-frozen track must still be unset on thaw.
+    let assetsExisted = score.assets !== undefined
+    if (assetsExisted && frozenTracks.length > 0 && frozenTracks.every((t) => t.frozen.assetsExisted === false))
+      assetsExisted = score.assets!.some((a) =>
+        !frozenTracks.some((t) => t.frozen.assetsExisted === false && t.frozen.asset === a.hash))
+    let devicesExisted = score.devices !== undefined
+    if (devicesExisted && frozenTracks.length > 0 && frozenTracks.every((t) => t.frozen.devicesExisted === false))
+      devicesExisted = score.devices!.some((d) =>
+        !frozenTracks.some((t) => t.frozen.devicesExisted === false && t.frozen.sampler === d.id))
+    let chainsExisted = score.chains !== undefined
+    if (chainsExisted && frozenTracks.length > 0 && frozenTracks.every((t) => t.frozen.chainsExisted === false))
+      chainsExisted = score.chains!.some((c) =>
+        !frozenTracks.some((t) => t.frozen.chainsExisted === false && t.frozen.createdChain === c.id))
     const frozen: FrozenTrack = {
       chain: existingChain ? { id: existingChain.id, owner: existingChain.owner, order: [...existingChain.order] } : null,
       ...(createdChain ? { createdChain } : {}),
@@ -904,11 +917,15 @@ export class Soundloop {
       clips: structuredClone(track.clips),
       ...(track.gainDb !== undefined ? { gainDb: track.gainDb } : {}),
       ...(track.pan !== undefined ? { pan: track.pan } : {}),
-      ...(bakedAutomation.length ? { bakedAutomation } : {}),
-      ...(incomingSends.length ? { incomingSends } : {}),
-      assetsExisted: score.assets !== undefined,
-      devicesExisted: score.devices !== undefined,
-      chainsExisted: score.chains !== undefined,
+      ...(bakedAutomation.length
+        ? { bakedAutomation, automationOrder: (score.automation ?? []).map((l) => l.id) }
+        : {}),
+      ...(incomingSends.length
+        ? { incomingSends, sendOrder: (score.sends ?? []).map((s) => s.id) }
+        : {}),
+      assetsExisted,
+      devicesExisted,
+      chainsExisted,
     }
     const newTrack = {
       ...track,
@@ -919,23 +936,19 @@ export class Soundloop {
       ...bakedAutomation.map((l) => ({ kind: "automation" as const, id: l.id })),
       ...incomingSends.map((s) => ({ kind: "send" as const, id: s.id })),
     ]
-    let revision: string
-    try {
-      revision = p.edit({
-        base, requestId,
-        replace: [
-          { kind: "asset", id: assetHash, hash: assetHash, meta: { source: "freeze", role: "frozen", tags: ["frozen"] } },
-          { kind: "pattern", id: patternId, length: ticks, notes: [{ id: "frozen-note", at: 0, duration: ticks, pitch: 60, velocity: 127 }] },
-          { kind: "device", id: samplerId, type: "stock.sampler", asset: assetHash, params: { rootPitch: 60, attackMs: 0, releaseMs: 0, loop: false, gainDb: 0, velocityCurve: 1 } },
-          { kind: "chain", ...chain },
-          { kind: "track", ...newTrack },
-        ],
-        ...(remove.length ? { remove } : {}),
-      })
-    } catch (error) {
-      if (wroteAsset) try { unlinkSync(assetFile) } catch {}
-      throw error
-    }
+    // Content-addressed assets are immutable and may be shared with a concurrent
+    // commit; if the edit rolls back, leave the published asset for GC.
+    const revision = p.edit({
+      base, requestId,
+      replace: [
+        { kind: "asset", id: assetHash, hash: assetHash, meta: { source: "freeze", role: "frozen", tags: ["frozen"] } },
+        { kind: "pattern", id: patternId, length: ticks, notes: [{ id: "frozen-note", at: 0, duration: ticks, pitch: 60, velocity: 127 }] },
+        { kind: "device", id: samplerId, type: "stock.sampler", asset: assetHash, params: { rootPitch: 60, attackMs: 0, releaseMs: 0, loop: false, gainDb: 0, velocityCurve: 1 } },
+        { kind: "chain", ...chain },
+        { kind: "track", ...newTrack },
+      ],
+      ...(remove.length ? { remove } : {}),
+    })
     return { revision, track: trackId, asset: assetHash, sampler: samplerId, pattern: patternId }
   }
 
@@ -973,9 +986,24 @@ export class Soundloop {
     if (frozen.assetsExisted === false) unset.push("assets")
     if (frozen.devicesExisted === false) unset.push("devices")
     if (frozen.chainsExisted === false) unset.push("chains")
+    const mergeOrder = (saved: string[] | undefined, kept: { id: string }[], restored: { id: string }[]): string[] | undefined => {
+      if (saved === undefined) return undefined
+      const pending = new Set([...kept.map((r) => r.id), ...restored.map((r) => r.id)])
+      const out: string[] = []
+      for (const id of saved) if (pending.delete(id)) out.push(id)
+      for (const row of kept) if (pending.delete(row.id)) out.push(row.id)
+      for (const row of restored) if (pending.delete(row.id)) out.push(row.id)
+      return out
+    }
+    const order: NonNullable<EditInput["order"]> = {}
+    const automationOrder = mergeOrder(frozen.automationOrder, score.automation ?? [], frozen.bakedAutomation ?? [])
+    if (automationOrder) order.automation = automationOrder
+    const sendOrder = mergeOrder(frozen.sendOrder, score.sends ?? [], frozen.incomingSends ?? [])
+    if (sendOrder) order.send = sendOrder
     const revision = p.edit({
       base, requestId, replace: replace as never[], remove: remove as never[],
       ...(unset.length ? { unset } : {}),
+      ...(Object.keys(order).length ? { order } : {}),
     })
     return { revision, track: trackId, restored: true }
   }

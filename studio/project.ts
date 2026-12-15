@@ -33,6 +33,8 @@ export interface EditInput {
   remove?: Removal[]
   bpm?: number
   unset?: UnsetKey[]
+  /** Optional final row order per entity kind (must list exactly the current ids). */
+  order?: Partial<Record<EntityKind, string[]>>
 }
 
 export interface Change {
@@ -246,8 +248,8 @@ export class Project {
   }
 
   edit(input: EditInput): string {
-    const { base, requestId, replace, remove, bpm, unset } = input
-    return this.commit(base, requestId, { base, replace, remove, bpm, unset }, (score) => {
+    const { base, requestId, replace, remove, bpm, unset, order } = input
+    return this.commit(base, requestId, { base, replace, remove, bpm, unset, order }, (score) => {
       let next = score
       for (const rem of remove ?? []) {
         const kind = asKind(rem.kind)
@@ -268,6 +270,18 @@ export class Project {
           delete draft[key]
           next = draft
         }
+      }
+      for (const [rawKind, ids] of Object.entries(order ?? {})) {
+        const kind = asKind(rawKind)
+        const rows = getRows(next, kind)
+        if (!Array.isArray(ids) || ids.length !== rows.length)
+          throw new ProjectError("BAD_ORDER", `order for ${kind} must list all ${rows.length} ids`)
+        const byId = new Map(rows.map((r) => [r.id, r] as const))
+        if (new Set(ids).size !== ids.length || ids.some((id) => !byId.has(id)))
+          throw new ProjectError("BAD_ORDER", `order for ${kind} must contain each current id once`)
+        const draft: Score = { ...next }
+        setRows(draft, kind, ids.map((id) => byId.get(id)!))
+        next = draft
       }
       validate(next)
       return next

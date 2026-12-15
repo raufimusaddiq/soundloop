@@ -30,6 +30,8 @@ export interface FrozenTrack {
   pan?: number
   bakedAutomation?: AutomationLane[]
   incomingSends?: Send[]
+  automationOrder?: string[]
+  sendOrder?: string[]
   assetsExisted?: boolean
   devicesExisted?: boolean
   chainsExisted?: boolean
