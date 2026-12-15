@@ -19,7 +19,7 @@ import { createPluginDevice } from "./plugins/client.ts"
 import { describePlugin, describePluginAll } from "./plugins/describe.ts"
 import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
 import { inventoryForHome, loadInventorySafe, readStateObjectSync, resolveVerified, type PluginRuntimeOptions } from "./plugins/resolve.ts"
-import { listPlugins, scanPlugins as scanHostPlugins, type Inventory, type PluginInventoryEntry } from "./plugins/scan.ts"
+import { listPlugins, scanPlugins as scanHostPlugins, type Inventory } from "./plugins/scan.ts"
 import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { canonical, type EditInput, type Project, type UnsetKey } from "./project.ts"
@@ -563,11 +563,85 @@ function sanitizeValue(value: unknown, roots: [string, string][]): unknown {
   }
   return value
 }
-function sanitizePluginRecord<T extends Record<string, unknown>>(row: T, roots: [string, string][]): T {
-  const out: Record<string, unknown> = { ...row }
-  if (typeof out.reason === "string") out.reason = sanitizeText(out.reason, roots)
-  if (typeof out.path === "string") out.path = basename(out.path)
-  return out as T
+type PublicScanReason = { code: string; message: string }
+
+function safeLayoutReason(raw: string): string | null {
+  if (raw === "unsupported audio port layout: missing audio-ports metadata" ||
+      raw === "unsupported audio port layout: malformed audio-ports metadata" ||
+      raw === "unsupported audio port layout: no audio output port" ||
+      raw === "unsupported audio port layout: failed to read port info") return raw
+  if (/^unsupported audio port layout: [0-9]+ (input|output) ports \(at most 1 supported\)$/.test(raw))
+    return raw
+  if (/^unsupported audio port layout: (input|output) port has [0-9]+ channels \(only mono\/stereo supported\)$/.test(raw))
+    return raw
+  return null
+}
+
+/** Public plugin reasons are classified codes with fixed safe text, never sanitized raw loader output. */
+function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanReason {
+  const text = typeof raw === "string" ? raw.trim() : ""
+  if (!text) {
+    return kind === "plugin"
+      ? { code: "UNSUPPORTED", message: "plugin is not supported" }
+      : { code: "SCAN_FAILED", message: "plugin scan failed" }
+  }
+  if (text.startsWith("unsupported audio port layout")) {
+    return { code: "UNSUPPORTED_LAYOUT", message: safeLayoutReason(text) ?? "unsupported audio port layout" }
+  }
+  if (text.startsWith("VST3 (C++) host not compiled:")) {
+    return { code: "UNSUPPORTED_FORMAT", message: "VST3 hosting is not available: missing C++ toolchain (g++/cmake) and VST3 SDK" }
+  }
+  if (text.startsWith("LV2 host not built:")) {
+    return { code: "UNSUPPORTED_FORMAT", message: "LV2 hosting is not available: missing lilv library and LV2 headers" }
+  }
+  switch (text) {
+    case "plugin binary is a broken symlink":
+      return { code: "BROKEN_SYMLINK", message: text }
+    case "plugin binary escapes trusted plugin roots":
+    case "plugin directory escapes trusted plugin roots":
+      return { code: "UNTRUSTED_PATH", message: text }
+    case "path contains '..'":
+    case "empty plugin binary path":
+    case "invalid plugin binary path":
+      return { code: "INVALID_PATH", message: text }
+    case "no trusted plugin roots configured":
+    case "no valid trusted plugin roots":
+      return { code: "NO_TRUSTED_ROOTS", message: text }
+    case "plugin binary not found or inaccessible":
+      return { code: "NOT_ACCESSIBLE", message: text }
+    case "no plugin descriptors in binary":
+      return { code: "NO_PLUGIN_DESCRIPTORS", message: text }
+    case "scan timed out":
+      return { code: "SCAN_TIMEOUT", message: "plugin scan timed out" }
+  }
+  if (text.startsWith("scan crashed (signal ")) {
+    const m = /^scan crashed \(signal ([A-Za-z0-9]+)\)$/.exec(text)
+    return { code: "SCAN_CRASHED", message: m ? `plugin scan crashed (signal ${m[1]})` : "plugin scan crashed" }
+  }
+  if (/^scan crashed \(exit -?[0-9]+\)$/.test(text)) {
+    return { code: "SCAN_CRASHED", message: text.replace(/^scan crashed/, "plugin scan crashed") }
+  }
+  if (text === "scan crashed" || text.startsWith("scan crashed (")) {
+    return { code: "SCAN_CRASHED", message: "plugin scan crashed" }
+  }
+  if (text.startsWith("dlopen failed:") || text === "clap_entry.init failed" ||
+      text === "create_plugin failed" || text === "plugin init failed") {
+    return { code: "LOAD_FAILED", message: "plugin failed to load" }
+  }
+  if (text === "plugin activate failed" || text === "start_processing failed") {
+    return { code: "ACTIVATE_FAILED", message: "plugin failed to activate" }
+  }
+  return kind === "plugin"
+    ? { code: "UNSUPPORTED", message: "plugin is not supported" }
+    : { code: "SCAN_FAILED", message: "plugin scan failed" }
+}
+
+function projectPluginRecord<T extends object>(row: T, kind: "scan" | "plugin" = "plugin"): Record<string, unknown> {
+  const { path: _path, ...rest } = row as Record<string, unknown>
+  const out: Record<string, unknown> = { ...rest }
+  if (row && Object.hasOwn(row, "reason") && (row as Record<string, unknown>).reason !== undefined)
+    out.reason = projectPluginReason((row as Record<string, unknown>).reason, kind)
+  return out
 }
 
 const ENTITY_FIELD: Record<string, string> = {
@@ -718,16 +792,11 @@ export class Soundloop {
         inventoryPath: this.pluginInventoryPath,
         timeoutMs: 4000,
       })
-      const redactions = rootReplacements(this.root)
-      const strip = (entry: PluginInventoryEntry) => {
-        const { path: _path, ...rest } = entry
-        return sanitizePluginRecord(rest, redactions)
-      }
       return {
         updatedAt: inv.updatedAt,
         total: inv.plugins.length,
-        plugins: inv.plugins.map(strip),
-        blocklist: inv.blocklist.map(({ path: _path, ...rest }) => sanitizePluginRecord(rest, redactions)),
+        plugins: inv.plugins.map((entry) => projectPluginRecord(entry, "plugin")),
+        blocklist: inv.blocklist.map((entry) => projectPluginRecord(entry, "scan")),
       }
     } catch (error) {
       throw projectError(error, rootReplacements(this.root))
@@ -1237,7 +1306,14 @@ export class Soundloop {
         }
         return desc
       }
-      case "engine": return detectTools()
+      case "engine": {
+        const detected = detectTools()
+        return {
+          apply: detected.apply !== null,
+          scan: detected.scan !== null,
+          app: detected.app !== null,
+        }
+      }
       case "packages": return this.packages.search((a.query as string) ?? "")
       case "install": return this.packages.install(a.id as string, a.version as string)
       case "dsl": {
@@ -1260,8 +1336,7 @@ export class Soundloop {
           format: a.format as string | undefined,
           offset: a.offset as number | undefined, limit: a.limit as number | undefined,
         })
-        const roots = rootReplacements(this.root)
-        return { ...page, plugins: page.plugins.map(({ path: _path, ...rest }) => sanitizePluginRecord(rest, roots)) }
+        return { ...page, plugins: page.plugins.map((entry) => projectPluginRecord(entry, "plugin")) }
       }
       case "plugins.describe": {
         const inv = this.pluginInventory()
@@ -1270,8 +1345,7 @@ export class Soundloop {
           query: a.query as string | undefined,
           offset: a.offset as number | undefined, limit: a.limit as number | undefined,
         })
-        const { path: _path, ...rest } = res
-        return sanitizePluginRecord(rest, rootReplacements(this.root))
+        return projectPluginRecord(res, "plugin")
       }
       case "preset.list": return listPresets(this.presetsDir, a.query as string | undefined)
     }
