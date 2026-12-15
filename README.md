@@ -113,8 +113,10 @@ bun run compose studio/house.js house.mid
 
 Run these commands from the repository root with Bun 1.4+. The Tear models
 and MIDI example need no audio device or FFmpeg. The full suite uses Linux
-and GCC to build local CLAP fixtures. `bun run test:tear` discovers
-`*.tear.ts` models and runs 100 trials each. For a failure, run the printed
+and GCC to build local CLAP fixtures. `bun run test:tear` runs Tear's compiler
+properties through its Bun adapter, then discovers `*.tear.ts` models and runs
+100 trials each. `bun run test:tear:faults` separately checks worker isolation
+using deliberately crashing and hanging CLAP fixtures. For a model failure, run the printed
 replay command with `bunx tear` and append `--twice` to check reproducibility.
 
 Edit `studio/house.js`
