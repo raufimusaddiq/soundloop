@@ -10,7 +10,7 @@ import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
 import { Jobs, invalidate } from "./jobs.ts"
 import { importAsset, library, samplerInputs } from "./library.ts"
-import { AudioPreview, type McpTool } from "./mcp.ts"
+import { AudioPreview, ImagePreview, type McpTool } from "./mcp.ts"
 import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe, deviceKind, resolveParams, validateMixReport } from "./mixer.ts"
@@ -27,7 +27,8 @@ import { canonical, FIELD, type EditInput, type Project, type UnsetKey } from ".
 import { Sessions, exportProject } from "./session.ts"
 import { PPQ } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
-import { contactSheet } from "./visual.ts"
+import { renderSheet } from "./visual.ts"
+import { Progress, stages } from "./workflow.ts"
 import { critiqueScore } from "./critique.ts"
 import { paletteReport, timbreFingerprint, type TimbreFingerprint } from "./timbre.ts"
 import type { Device, FrozenTrack, Score } from "./types.ts"
@@ -292,7 +293,7 @@ const STOCK_CANDIDATES = [
   "stock.flanger", "stock.phaser",
 ]
 const DEVICE_SUMMARIES: Record<string, string> = {
-  "stock.gain": "trim, stereo width, mono fold and polarity",
+  "stock.gain": "trim, fadeDb attenuation (automate it for a fade), stereo width, mono fold and polarity",
   "stock.eq": "high-pass, low-pass and one peaking bell",
   "stock.compressor": "soft-knee compressor with sidechain key and mix",
   "stock.delay": "tempo-sync delay with feedback, ping-pong and tone filters",
@@ -421,10 +422,14 @@ const masterTool: McpTool = {
 }
 
 export const tools: Record<string, McpTool> = {
+  workflow: tool("Start here: ordered production stages, required checks and optional diagnostics"),
+  status: tool("Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.", { ...session, "audio?": "string" }),
+  review: tool("After bounce: waveform, PNG spectrogram, level and stereo measurements, playback simulation, section dynamics and score critique. Optional sectionBars starts with 1.", { ...input, "sectionBars?": "integers" }),
+  deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. Does not score taste.", input),
   schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
   list: tool("List persisted session IDs"),
-  close: tool("Release a warm session without deleting its revisions", session),
+  close: tool("Release a warm session. The project stays on disk and remains in list.", session),
   read: tool("Inspect the head, a revision or a named snapshot without restoring it", { ...revision, "snapshot?": "string" }),
   edit: tool("Apply entity replacements/removals and tempo in one commit", {
     ...change, "replace?": "array", "remove?": "array", "bpm?": "integer",
@@ -447,20 +452,20 @@ export const tools: Record<string, McpTool> = {
     ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "integers",
   }),
   arrangement: tool("Before rendering, compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Bars start at 1.", { ...bars, againstBar: "integer" }),
-  bounce: tool("Render a revision and tap to WAV. Run preflight and arrangement first. Default float32; optionally pcm24. maxSeconds caps duration (600s max).", { ...range, "format?": "string", "maxSeconds?": "number" }),
+  bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. Next run review.", { ...range, "format?": "string", "maxSeconds?": "number" }),
   impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. Profile: ${playback}.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer" }),
   transients: tool(`55 ms before vs 30 ms after track onsets. excludeEntry omits first bar, skipGaps omits hits after quiet gaps. Range <=32s. Profile: ${playback}.`, { ...audioBars, track: "string", "profile?": "string", "excludeEntry?": "boolean", "skipGaps?": "boolean", "summaryOnly?": "boolean" }),
   phase: tool("Render two aligned track taps. Check sub-120 Hz cancellation and tail levels 100 ms before/after a downbeat.", { ...revision, a: "string", b: "string", bar: "integer" }),
-  masking: tool("Render 2–16 track taps together to estimate time-frequency competition in [fromBar,untilBar), up to 16 s. Defaults to all tracks.", { ...bars, "tracks?": "strings" }),
+  masking: tool("Render 2–16 aligned track taps directly from the score (no audio ID). Estimate competition in [fromBar,untilBar), up to 16 s. Defaults to all tracks.", { ...bars, "tracks?": "strings" }),
   translation: tool("Measure unmatched RMS loss under mono and simulated speakers. Whole WAV by default, or [fromBar,untilBar).", { ...revision, audio: "string", "audioStartBar?": "integer", "fromBar?": "integer", "untilBar?": "integer" }),
   audition: tool(`Extract a listening clip from a timeline-aligned WAV, bars [fromBar,untilBar), up to 12 s. MCP includes audio; CLI returns WAV ID. Profile: ${playback}.`, { ...audioBars, "profile?": "string" }),
   inspect: tool("Analyze WAV artifact or asset by SHA-256", input),
-  sheet: tool("Save a waveform, spectrum, stereo and energy SVG for a WAV ID", input),
+  sheet: tool("Waveform, spectrogram, stereo scope and section energy. Returns SVG and PNG IDs, inline MCP image and numeric peak/RMS envelope. Also included in review.", input),
   fingerprint: tool("Analyze a WAV. Optional sectionBars: ordered 1-based section starts including 1; otherwise inferred. summaryOnly omits per-bar detail.", { ...input, "sectionBars?": "integers", "summaryOnly?": "boolean" }),
   verify: verifyTool,
   compare: tool("Compare two WAV IDs at matched loudness", { ...input, other: "string", "alignMs?": "number" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
-  dsl: tool("Compile-check original numeric PsychoScript DSP. Instrument voice(v,p,s,d) returns mono; v.freq, v.vel, v.age (seconds), v.sr, v.gate. Effect process(inL,inR,p,s,d,ctx) returns [L,R]. Optional top-level const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Supports Math, noise(), fract, clamp, adsr(v,a,d,s,r). Returns kind/params or line/col/hint.", { source: "string" }),
+  dsl: tool("Compile-check numeric PsychoScript DSP. voice(v,p,s,d) returns mono; v.freq, v.vel, v.age (seconds), v.sr, v.gate, v.bpm. Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numeric initial values), delays (sizes), polyphony. Math, noise(), fract, clamp, adsr(v,a,d,s,r).", { source: "string" }),
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
@@ -488,10 +493,20 @@ function check(name: string, args: Args) {
   for (const key of schema.required as string[])
     if (!Object.hasOwn(args, key)) throw Error(`Missing ${key}`)
   for (const [k, v] of Object.entries(args)) {
+    if (k === "audio" && (name === "masking" || name === "phase"))
+      throw Error(`${name} requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs.`)
     const t = properties[k]?.type
     if (!Object.hasOwn(properties, k) || !(t === "integer" ? Number.isSafeInteger(v)
       : t === "array" ? Array.isArray(v) : v !== null && !Array.isArray(v) && typeof v === t))
       throw Error(`Invalid argument ${k}`)
+    if (name === "edit" && (k === "replace" || k === "remove") && Array.isArray(v)) {
+      for (const [i, row] of v.entries()) {
+        if (!row || typeof row.kind !== "string" || !Object.hasOwn(FIELD, row.kind)) {
+          throw Object.assign(Error(`${k}[${i}] id=${JSON.stringify(row?.id)}: expected explicit kind (${ENTITY_KINDS.join(", ")})`),
+            { code: "BAD_KIND" })
+        }
+      }
+    }
   }
 }
 
@@ -726,8 +741,8 @@ export function planBounce(score: Parameters<typeof bouncePlan>[0], options: Bou
   const barFrames = (4 * 60 * plan.sampleRate) / plan.bpm
   const lastBarEnd = Math.ceil(plan.scoreEndFrame / barFrames) * barFrames
   const extraFrames = plan.untilFrame - lastBarEnd
-  const warning = options.untilFrame === undefined && extraFrames > 5 * plan.sampleRate
-    ? `default tail extends the render ${(extraFrames / plan.sampleRate).toFixed(1)}s beyond the last bar; pass maxSeconds or untilFrame to trim`
+  const warning = options.untilFrame === undefined && extraFrames > 0
+    ? `default tail extends the render ${(extraFrames / plan.sampleRate).toFixed(3)}s beyond the last bar; pass maxSeconds or untilFrame to trim`
     : undefined
   return { plan, warning }
 }
@@ -1297,6 +1312,8 @@ export class Soundloop {
     try {
       const result = await this.callInner(name, a)
       if (result instanceof AudioPreview) return result
+      if (result instanceof ImagePreview)
+        return new ImagePreview(sanitizeValue(result.metadata, roots) as Args, result.png)
       return sanitizeValue(result, roots)
     } catch (error) {
       throw projectError(error, roots)
@@ -1314,6 +1331,7 @@ export class Soundloop {
     check(name, a)
     const id = a.session as string
     switch (name) {
+      case "workflow": return { stages, scope: "New revisions start fresh. Audio evidence is tied to the exact WAV ID. Use status after edits or mastering." }
       case "create": {
         const score = a.source === undefined
           ? { version: 1 as const, bpm: 128, tracks: [{ id: "main", name: "Main", clips: [] }], patterns: [] }
@@ -1323,7 +1341,7 @@ export class Soundloop {
         const session = this.sessions.create(score)
         return {
           session, revision: this.sessions.attach(session).head(),
-          ...(a.source !== undefined ? { next: "Run preflight with a PsychoScript check for the brief before bouncing." } : {}),
+          ...(a.source !== undefined ? { next: "Run preflight with a PsychoScript check for the brief. Follow workflow; status tracks progress." } : {}),
           ...(report.warnings.length ? { warnings: report.warnings } : {}),
         }
       }
@@ -1347,7 +1365,17 @@ export class Soundloop {
             { code: "UNKNOWN_DEVICE" },
           )
         }
-        return desc
+        const defaults = resolveParams(desc.id, {})
+        return { ...desc, params: desc.params.map(spec => {
+          const value = defaults[spec.name]
+          if (typeof value === "string" || typeof value === "boolean") {
+            const { min, max, ...rest } = spec
+            return { ...rest, type: typeof value, default: value,
+              ...(typeof value === "string" ? { choices: spec.unit.split("|") } : {}) }
+          }
+          return { ...spec, type: spec.unit.endsWith("|division") ? "number|string" : "number", default: value,
+            ...(spec.name === "fadeDb" ? { description: "Static dB attenuation; automate 0 to -96 for a fade-out." } : {}) }
+        }) }
       }
       case "engine": {
         const detected = detectTools()
@@ -1395,9 +1423,23 @@ export class Soundloop {
     const p = this.sessions.attach(id)
     if (a.snapshot !== undefined && a.revision !== undefined) throw Error("Choose snapshot or revision, not both")
     const revision = a.snapshot !== undefined ? p.snapshotRevision(a.snapshot as string) : (a.revision as string) ?? p.head()
+    const progress = new Progress(p, revision)
     const base = a.base as string
     const requestId = a.requestId as string
     switch (name) {
+      case "status": return progress.status(a.audio as string | undefined)
+      case "deliver": {
+        const audioId = a.audio as string
+        const status = progress.status(audioId)
+        if (!status.ready) return status
+        const master = progress.read("bounce", audioId)!
+        const { channels, sampleRate } = await audio(p, audioId)
+        const verdicts = perception.verify(channels, status.verify!.limits, { sampleRate })
+        if (p.head() !== revision) throw Object.assign(Error("Session changed during delivery"), { code: "STALE_REVISION" })
+        if (!verdicts.some(v => v.check === "truePeakDbtp" || v.check === "samplePeakDbfs") || verdicts.some(v => v.status !== "pass"))
+          return { ...status, ready: false, blockers: ["Verification failed on recheck"], next: "verify", verdicts }
+        return { ...status, next: null, verdicts, artifact: { id: audioId, name: `exports/${audioId}.wav`, frames: master.frames, format: master.format } }
+      }
       case "generate": {
         const kind = a.kind as string
         if (kind !== "oneshot" && kind !== "wavetable" && kind !== "ir")
@@ -1501,7 +1543,7 @@ export class Soundloop {
           const otherId = a.other as string
           if (!/^[a-f0-9]{64}$/.test(otherId)) throw Error("Expected audio digest")
           const alignMs = a.alignMs as number | undefined
-          return this.analysis(p, `compare:${audioId}:${otherId}:${alignMs ?? ""}`,
+          const compared = await this.analysis(p, `compare:${audioId}:${otherId}:${alignMs ?? ""}`,
             `compare-${audioId}-${otherId}-${alignMs ?? "default"}.json`, async () => {
               const { channels, sampleRate } = await audio(p, audioId)
               const other = await audio(p, otherId)
@@ -1510,6 +1552,9 @@ export class Soundloop {
                 sampleRate, match: "integrated-loudness", alignMs,
               })
             })
+          progress.record("compare", true, audioId)
+          progress.record("compare", true, otherId)
+          return compared
         }
         const sessionScore = p.read(revision)
         const bpm = sessionScore.bpm
@@ -1524,50 +1569,68 @@ export class Soundloop {
               bars: grid.bars, sections: grid.sections, boundaries: sectionBars ? "provided" : "estimated",
             }
           })
+          progress.record("fingerprint", true, audioId)
           if (!a.summaryOnly) return result
           const { bars: _bars, ...summary } = result
           return summary
         }
-        return this.analysis(p, `inspect:${audioId}:${bpm}`, `${audioId}.inspect.json`, async () => {
+        const report = await this.analysis(p, `inspect:${audioId}:${bpm}`, `${audioId}.${bpm}.inspect.json`, async () => {
           const { channels, sampleRate } = await audio(p, audioId)
           return perception.inspect(channels, { sampleRate, bpmHint: bpm })
         })
+        progress.record("inspect", true, audioId)
+        return report
       }
-      case "verify": case "sheet": {
-        const { channels, sampleRate } = await audio(p, a.audio as string)
-        if (name === "sheet") {
-          const [left, right] = channels
-          if (!left.length) throw Error("Empty audio")
-          const min: number[] = [], max: number[] = []
-          const scope = { left: [] as number[], right: [] as number[] }
-          const stride = Math.ceil(left.length / 640)
-          for (let i = 0; i < left.length; i += stride) {
-            let lo = Infinity, hi = -Infinity
-            for (let k = i; k < Math.min(left.length, i + stride); k++) {
-              lo = Math.min(lo, left[k])
-              hi = Math.max(hi, left[k])
-            }
-            min.push(lo)
-            max.push(hi)
-            if (right) { scope.left.push(left[i]); scope.right.push(right[i]) }
-          }
-          const svg = contactSheet({
-            range: { from: 0, to: left.length }, waveform: { min, max },
-            scope: right ? scope : undefined,
-            spectrogram: { columns: perception.spectrumColumns(channels) },
-            sections: perception.fingerprint(channels, { sampleRate }).map((s, i) => ({
-              label: `S${i + 1}`, start: s.fromMs * sampleRate / 1000,
-              end: s.toMs * sampleRate / 1000, energy: s.energyShare,
-            })),
-          })
-          return publish(p, Buffer.from(svg), "svg")
-        }
-        return perception.verify(channels, a.limits as perception.Limits, { sampleRate })
+      case "verify": {
+        const audioId = a.audio as string
+        const { channels, sampleRate } = await audio(p, audioId)
+        const limits = a.limits as perception.Limits
+        const verdicts = perception.verify(channels, limits, { sampleRate })
+        progress.record("verify", { limits, verdicts }, audioId)
+        return verdicts
+      }
+      case "sheet": case "review": {
+        const audioId = a.audio as string
+        const { channels, sampleRate } = await audio(p, audioId)
+        if (!channels[0].length || channels.length > 2) throw Error("Review requires nonempty mono or stereo audio")
+        const { bpm } = p.read(revision)
+        const sectionBars = a.sectionBars as number[] | undefined
+        const grid = perception.fingerprintBars(channels, { sampleRate, bpm, sectionBars })
+        const { svg, png, waveform } = await renderSheet(channels, sampleRate, grid.sections)
+        const vector = publish(p, Buffer.from(svg), "svg")
+        const image = publish(p, png, "png")
+        const sheet = { ...vector, png: image, waveform, revision, audio: audioId }
+        progress.record("sheet", { png: image.id }, audioId)
+        if (name === "sheet") return new ImagePreview(sheet, png)
+        const report = perception.inspect(channels, { sampleRate, bpmHint: bpm })
+        const translation = listening.translation(channels, sampleRate, 0, channels[0].length)
+        const checks = await this.callInner("critique", { session: id, revision,
+          ...(sectionBars ? { sectionBars } : {}) }) as ReturnType<typeof critiqueScore>
+        const warnings = checks.filter(c => c.status !== "pass").map(c => `${c.id}: ${c.evidence}`)
+        for (const profile of translation.profiles)
+          if (profile.warning) warnings.push(`${profile.name}: ${profile.warning}`)
+        const impacts = (sectionBars ?? []).slice(1).filter(bar =>
+          listening.barRange(bpm, sampleRate, bar, bar + 1).untilFrame <= channels[0].length
+        ).map(bar => {
+          const baselineBars = Math.min(3, bar - 1)
+          const r = listening.impact(channels, sampleRate, bpm, bar, "original", 0, baselineBars)
+          for (const warning of r.warnings) warnings.push(`Bar ${bar}: ${warning}`)
+          return { bar, baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,
+            bassLiftDb: r.baseline.low.barLiftDb, warnings: r.warnings }
+        })
+        progress.record("review", { sheet: vector.id, png: image.id, warnings }, audioId)
+        return new ImagePreview({
+          revision, audio: audioId, sheet, levels: report.levels, tone: report.tone, stereo: report.stereo,
+          tempo: report.tempo, key: report.chroma.key, onsetCount: report.timing.onsetCount,
+          boundaries: sectionBars ? "provided" : "estimated", sections: grid.sections,
+          impacts, translation, checks, warnings, next: progress.status(audioId).next,
+        }, png)
       }
     }
     if (name === "arrangement") {
-      return { revision, ...listening.arrangement(p.read(revision), a.fromBar as number,
-        a.untilBar as number, a.againstBar as number) }
+      const result = listening.arrangement(p.read(revision), a.fromBar as number, a.untilBar as number, a.againstBar as number)
+      progress.record("arrangement", true)
+      return { revision, ...result }
     }
     if (name === "phase") {
       const score = p.read(revision)
@@ -1580,6 +1643,7 @@ export class Soundloop {
       const fromFrame = Math.max(0, at - 0.3 * sr)
       const result = await bounceDetailed(score, { fromFrame, untilFrame: at + 0.1 * sr, tap: ids[0],
         plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, sr) }, ids)
+      progress.record("phase", true)
       return { revision, bar, a: ids[0], b: ids[1],
         ...listening.phase(result.taps.get(ids[0])!, result.taps.get(ids[1])!, sr, at - fromFrame) }
     }
@@ -1593,7 +1657,9 @@ export class Soundloop {
       if (range.untilFrame - range.fromFrame > 16 * 48000) throw Error("Select at most 16 seconds for masking")
       const result = await bounceDetailed(score, { ...range, tap: ids[0], plugins: this.pluginRuntime(p),
         samples: samplerInputs(p, revision, 48000) }, ids)
-      return { revision, ...range, ...listening.masking(result.taps, ids, result.plan.sampleRate) }
+      const pairs = listening.masking(result.taps, ids, result.plan.sampleRate)
+      progress.record("masking", true)
+      return { revision, ...range, ...pairs }
     }
     if (name === "impact" || name === "transients" || name === "translation" || name === "audition") {
       const score = p.read(revision)
@@ -1603,18 +1669,27 @@ export class Soundloop {
       const audioStartBar = (a.audioStartBar ?? 1) as number
       const origin = listening.barRange(score.bpm, sampleRate, audioStartBar, audioStartBar + 1).fromFrame
       const meta = { revision, audio: audioId, bpm: score.bpm, sampleRate, audioStartBar }
-      if (name === "impact")
-        return { ...meta, ...listening.impact(channels, sampleRate, score.bpm, a.bar as number, profile, origin, a.baselineBars as number | undefined) }
+      if (name === "impact") {
+        const result = listening.impact(channels, sampleRate, score.bpm, a.bar as number, profile, origin, a.baselineBars as number | undefined)
+        progress.record("impact", true, audioId)
+        return { ...meta, ...result }
+      }
       const from = a.fromBar as number, until = a.untilBar as number
-      if (name === "transients")
-        return { ...meta, ...listening.transients(score, channels, sampleRate, a.track as string, from, until, profile, origin, {
+      if (name === "transients") {
+        const result = listening.transients(score, channels, sampleRate, a.track as string, from, until, profile, origin, {
           excludeEntry: a.excludeEntry === true, skipGaps: a.skipGaps === true, summaryOnly: a.summaryOnly === true,
-        }) }
-      if (name === "translation" && from === undefined && until === undefined)
-        return { ...meta, ...listening.translation(channels, sampleRate, 0, channels[0].length) }
-      const { fromFrame, untilFrame } = listening.barRange(score.bpm, sampleRate, from, until, origin)
-      if (name === "translation")
-        return { ...meta, ...listening.translation(channels, sampleRate, fromFrame, untilFrame) }
+        })
+        progress.record("transients", true, audioId)
+        return { ...meta, ...result }
+      }
+      const { fromFrame, untilFrame } = name === "translation" && from === undefined && until === undefined
+        ? { fromFrame: 0, untilFrame: channels[0].length }
+        : listening.barRange(score.bpm, sampleRate, from, until, origin)
+      if (name === "translation") {
+        const result = listening.translation(channels, sampleRate, fromFrame, untilFrame)
+        progress.record("translation", true, audioId)
+        return { ...meta, ...result }
+      }
       if (untilFrame - fromFrame > sampleRate * 12) throw Error("Select at most 12 seconds for audition")
       const { signal, offset } = listening.listenWindow(channels, sampleRate, fromFrame, untilFrame, profile)
       const clip = signal.map(c => c.slice(offset))
@@ -1622,7 +1697,9 @@ export class Soundloop {
       const gain = peak > 0.99 ? 0.99 / peak : 1
       if (gain < 1) for (const c of clip) for (let i = 0; i < c.length; i++) c[i] *= gain
       const wav = encodeWav(clip, sampleRate, "pcm24")
-      return new AudioPreview({ ...meta, ...publish(p, wav, "wav"), profile, fromFrame, untilFrame,
+      const clipArtifact = publish(p, wav, "wav")
+      progress.record("audition", true, audioId)
+      return new AudioPreview({ ...meta, ...clipArtifact, profile, fromFrame, untilFrame,
         gainDb: 20 * Math.log10(gain), durationMs: (untilFrame - fromFrame) * 1000 / sampleRate }, wav)
     }
     if (name === "mix") {
@@ -1661,6 +1738,7 @@ export class Soundloop {
         }
       })
       const report = validateMixReport(score, options.plugins)
+      progress.record("mix", true)
       return {
         revision, sampleRate: sr, frames: rendered.plan.frames,
         nodes, devices: rendered.telemetry,
@@ -1712,6 +1790,7 @@ export class Soundloop {
         return defs
       }
       const checks = critiqueScore(score, lookup, { pluginDefaults, sectionBars: a.sectionBars as number[] | undefined })
+      progress.record("critique", true)
       if (name === "critique") return checks
       const compare = [a.fromBar, a.untilBar, a.againstBar].some(x => x !== undefined)
       if (compare && (a.fromBar === undefined || a.untilBar === undefined || a.againstBar === undefined))
@@ -1719,8 +1798,12 @@ export class Soundloop {
       const arrangement = compare ? listening.arrangement(score, a.fromBar as number, a.untilBar as number, a.againstBar as number) : null
       const review = { checks, arrangement }
       const assessment = a.source === undefined ? undefined : await script(a.source as string, structuredClone(score), structuredClone(review))
+      const rubric = assessment as { ok?: boolean; pass?: boolean } | null | undefined
+      const blocked = assessment === false || rubric?.ok === false || rubric?.pass === false
+      progress.record("preflight", { blocked })
+      if (arrangement) progress.record("arrangement", true)
       return { revision, bpm: score.bpm, ...review, assessment,
-        next: "Resolve score issues first. Then check impact, transients, masking and translation, and audition a preview." }
+        blocked, next: blocked ? "Revise the score and rerun preflight." : "Bounce the master, then run review for the waveform, spectrogram and musical checks." }
     }
     if (name === "master") {
       return this.master(p, a)
@@ -1747,6 +1830,7 @@ export class Soundloop {
     if (name === "plan") {
       const plan = bouncePlan(score, options)
       const report = validateMixReport(score, options.plugins)
+      progress.record("plan", true)
       return {
         revision, ...plan,
         ...(report.warnings.length ? { warnings: report.warnings } : {}),
@@ -1756,6 +1840,7 @@ export class Soundloop {
     const format = a.format ?? "float32"
     if (format !== "pcm24" && format !== "float32") throw Error("Expected pcm24 or float32")
     const { plan, warning } = planBounce(score, options, a.maxSeconds as number | undefined)
+    const checked = progress.read("preflight")?.blocked === false
     const key = digest(canonical({ id, score, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
       const samples = samplerInputs(p, revision, plan.sampleRate)
@@ -1765,13 +1850,18 @@ export class Soundloop {
     const artifact = await job.done
     if (!artifact) throw Error("Cancelled")
     const report = validateMixReport(score, options.plugins)
+    const wav = publish(p, artifact.data, "wav")
+    const full = plan.tap === "master" && !plan.fromFrame && plan.frames > 0 && plan.untilFrame >= plan.scoreEndFrame
+    if (full) progress.master({ audio: wav.id, frames: plan.frames, format, afterPreflight: checked })
     return {
       revision, job: job.id, frames: plan.frames,
+      fullMaster: full,
+      next: !full ? "sheet" : !checked ? "Run preflight, then bounce again before delivery" : "review",
       durationMs: Math.round((plan.frames / plan.sampleRate) * 1000),
       tailFrames: plan.tailFrames,
       ...(warning ? { warning } : {}),
       ...(report.warnings.length ? { warnings: report.warnings } : {}),
-      ...publish(p, artifact.data, "wav"),
+      ...wav,
     }
   }
 }

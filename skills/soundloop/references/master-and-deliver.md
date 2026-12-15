@@ -33,14 +33,20 @@ file, and package the handoff.
 4. MIDI: `midi` exports type-1 SMF at 960 PPQ with tempo/time signatures,
    named tracks, expanded patterns, note timing and velocities; report
    unmapped automation. Reimport and compare tempo events and note positions.
-5. Verify on the exported file, not the setting: `verify` with the returned
+5. Run `review` on the full master; compare its waveform, spectrogram,
+   section levels, translation profiles and score critique with the brief.
+   It includes `sheet`; clients without images can inspect `sheet.waveform`
+   numeric peak and RMS bins. Check transitions with the same `sectionBars`
+   used for preflight. Then `verify` on the exported file with the returned
    WAV ID and `limits` (`minLufs`, `maxLufs`, `maxTruePeakDbtp`,
    `maxSamplePeakDbfs`, `minDurationMs`, `maxDurationMs`, `maxEndPeakDbfs`,
    `maxTrailingSilenceMs` (formerly `maxTailMs`, zero forbids silence),
    `lufsTolerance`) for each requested limit (loudness, true peak after
    conversion, tail handling). Every checked limit reports pass/fail/unknown;
    `unknown` is never a pass. Flag truncated tails at the export cap.
-6. `pack` the project: reachable revisions, permitted assets, hashes, plugin
+6. Run `deliver {session,audio}`; if `ready` is false use `missing`,
+   `blockers` and `next`. Use `artifact-path SESSION ID --raw` in shell
+   substitution. `pack` the project: reachable revisions, permitted assets, hashes, plugin
    requirements (plugin hosting is CLAP-only; VST3/LV2 are reported
    `UNSUPPORTED`; lock file packages via `ensure`; use `freeze`/`thaw` for
    plugin-free recall). Reopen with local `unpack <bundle.json>`; verify on

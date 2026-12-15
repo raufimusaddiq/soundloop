@@ -9,6 +9,7 @@ PsychoScript scores, local projects, a CLI and a stdio MCP server.
 ```sh
 bun install
 bun run typecheck
+bun run soundloop workflow
 bun run soundloop describe
 bun run soundloop new studio/drop.js
 bun run soundloop list
@@ -52,6 +53,44 @@ For MCP, start `bun studio/cli.ts mcp` from this directory. `create` takes
 PsychoScript source directly. Local-only commands `new`, `import`, `unpack`
 and `monitor` accept paths or device controls outside the MCP interface.
 See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
+
+## From draft to checked master
+
+`workflow` lists production stages. `status` reports completed and missing
+checks, blockers and the next command. Evidence stays in the session, outside
+the score and portable bundle. Every new revision starts fresh. A different
+WAV, even from the same revision, requires its own audio checks.
+
+```sh
+bun run soundloop preflight '{"session":"ID"}'
+bun run soundloop bounce '{"session":"ID","format":"pcm24"}'
+# Use the returned id as WAV.
+bun run soundloop review '{"session":"ID","audio":"WAV"}'
+bun run soundloop verify '{"session":"ID","audio":"WAV","limits":{"maxTruePeakDbtp":-1}}'
+bun run soundloop status '{"session":"ID","audio":"WAV"}'
+bun run soundloop deliver '{"session":"ID","audio":"WAV"}'
+```
+
+`review` includes a waveform, spectrogram, stereo scope, section energy,
+level and tone measurements, translation simulations and score critique.
+Pass `sectionBars` to measure the build and entrance at each supplied boundary.
+Inspect the result before deciding whether to revise. `review` and `sheet`
+send an inline PNG to MCP clients. The CLI prints an SVG reference, a PNG
+reference and up to 64 bins of peak and RMS values across both channels.
+`sheet` alone is useful for previews. To get an image or raw local path:
+
+```sh
+bun run soundloop sheet '{"session":"ID","audio":"WAV"}' --stdout > sheet.png
+bun run soundloop artifact-path ID PNG_ID --raw
+```
+
+`deliver` rechecks the file and returns an existing artifact only for a
+frame-zero master covering all scheduled notes, bounced after preflight,
+reviewed and verified with a peak ceiling and no failed or unknown limits.
+A custom preflight returning `false`, `{ok:false}` or `{pass:false}` blocks
+delivery. Craft warnings are advisory; these checks don't establish listening
+or creative quality. Specify duration and loudness limits for your brief.
+You can still bounce a preview at any time.
 
 ## Score first, then check a transition
 
@@ -131,7 +170,8 @@ soundloop compare-files take-a.wav take-b.wav
 - `edit` and `script` accept `kind: "bus"`. A single `replace` array can
   reference tracks, buses, patterns and devices defined later in that array.
   The complete transaction must validate before the revision advances.
-  `stock.gain.fadeDb` provides a separate −96…0 dB fade without changing trim.
+  `stock.gain.fadeDb` is a separate −96…0 dB attenuation. Automate it from
+  0 to −96 for a fade-out; a fixed value just lowers the entire signal.
 - `bounce` explicitly requests stock DSP output. Select a track, return,
   `premaster` or `master` tap. Optional `maxSeconds` caps render length
   (default bound 600 s); the response reports `frames`, `durationMs`,
@@ -154,7 +194,7 @@ soundloop compare-files take-a.wav take-b.wav
 - The MCP server returns `structuredContent` alongside text content in
   `tools/call` results and rejects request lines over 8 MiB with JSON-RPC
   error `-32600`.
-- `monitor ID 9 17` is an opt-in Linux loop preview via `aplay`. It prepares
+- `monitor ID 9 17` is an opt-in loop preview via `aplay`, `paplay` or `ffplay`. It prepares
   committed revisions in advance, not a native low-latency audio callback.
   Neither playback nor DSP output has passed audio acceptance tests yet.
 - `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog (see

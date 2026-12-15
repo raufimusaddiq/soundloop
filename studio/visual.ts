@@ -3,6 +3,9 @@
 // Views without data are skipped.
 
 import type { Note } from "./types.ts"
+import { initWasm, Resvg } from "@resvg/resvg-wasm"
+import wasm from "@resvg/resvg-wasm/index_bg.wasm" with { type: "file" }
+import { spectrumColumns, type FingerprintSection } from "./perception.ts"
 
 export interface ContactSheetData {
   title?: string
@@ -104,7 +107,7 @@ function panelWaveform(d: ContactSheetData): string {
     const x = PLOT_X + ((i + 0.5) / n) * PLOT_W
     out += `M${x.toFixed(1)} ${clip(w.max[i]).toFixed(1)}V${clip(w.min[i]).toFixed(1)}`
   }
-  return `<path d="${out}" stroke="#444" fill="none"/>`
+  return `<path d="${out}" stroke="#12577d" stroke-width="1.2" fill="none"/>`
 }
 
 function panelSpectrogram(d: ContactSheetData): string {
@@ -184,4 +187,64 @@ export function contactSheet(data: ContactSheetData): string {
     y += H
   }
   return svg + "</svg>"
+}
+
+let renderer: Promise<Uint8Array[]> | undefined
+async function loadRenderer() {
+  await initWasm(Bun.file(wasm).arrayBuffer())
+  for (const path of ["/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/System/Library/Fonts/Monaco.ttf",
+    "C:/Windows/Fonts/consola.ttf"]) {
+    try { return [await Bun.file(path).bytes()] } catch { /* optional in a confined binary */ }
+  }
+  return []
+}
+
+// Only rasterize the internally generated, dimension-bounded contact sheet.
+export async function renderSheet(channels: Float32Array[], sampleRate: number, sections: FingerprintSection[]) {
+  const [left, right] = channels
+  if (!left?.length || channels.length > 2) throw Error("Sheet requires nonempty mono or stereo audio")
+  const frames = left.length
+  const min: number[] = [], max: number[] = []
+  const scope = { left: [] as number[], right: [] as number[] }
+  const peaks: number[] = [], rms: number[] = []
+  const bins = Math.min(frames, 640)
+  let energy = 0, count = 0, peak = 0
+  for (let i = 0; i < bins; i++) {
+    const start = Math.floor(i * frames / bins), end = Math.floor((i + 1) * frames / bins)
+    let lo = Infinity, hi = -Infinity
+    for (const ch of channels) for (let j = start; j < end; j++) {
+      const x = ch[j]
+      lo = Math.min(lo, x); hi = Math.max(hi, x)
+      energy += x * x
+      count++
+    }
+    min.push(lo); max.push(hi)
+    peak = Math.max(peak, -lo, hi)
+    if (right) { scope.left.push(left[start]); scope.right.push(right[start]) }
+    if ((i + 1) % 10 === 0 || i === bins - 1) {
+      peaks.push(+peak.toFixed(5)); rms.push(+Math.sqrt(energy / count).toFixed(5))
+      energy = count = peak = 0
+    }
+  }
+  const svg = contactSheet({
+    title: `${(frames / sampleRate).toFixed(3)} s  /  ${sampleRate} Hz  /  ${right ? "stereo" : "mono"}`,
+    range: { from: 0, to: frames }, waveform: { min, max },
+    scope: right ? scope : undefined,
+    spectrogram: { columns: spectrumColumns(channels) },
+    sections: sections.map((s, i) => ({
+      label: s.fromBar ? `B${s.fromBar}` : `S${i + 1}`, start: s.fromMs * sampleRate / 1000,
+      end: s.toMs * sampleRate / 1000, energy: s.energyShare,
+    })),
+  })
+  const fontBuffers = await (renderer ??= loadRenderer())
+  const resvg = new Resvg(svg, { background: "white", font: { fontBuffers, monospaceFamily: "Liberation Mono" },
+    fitTo: { mode: "zoom", value: 2 } })
+  try {
+    const image = resvg.render()
+    try {
+      return { svg, png: image.asPng(), waveform: { frames, sampleRate, unit: "linear amplitude",
+        binMs: frames * 1000 / sampleRate / peaks.length, peaks, rms } }
+    } finally { image.free() }
+  } finally { resvg.free() }
 }

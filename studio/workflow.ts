@@ -1,0 +1,113 @@
+// Evidence lives outside the score: running a check never advances the head.
+// Separate markers keep parallel CLI calls from overwriting other checks.
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import type { Project } from "./project.ts"
+import type { Limits, Verdict } from "./perception.ts"
+
+const reviewChecks = ["sheet", "inspect", "fingerprint", "translation", "critique"]
+export const stages = [
+  { tool: "preflight", purpose: "Check the written score and brief before rendering", optional: ["arrangement", "critique"] },
+  { tool: "bounce", purpose: "Render the full master from frame zero after preflight", optional: ["plan", "mix"] },
+  { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together",
+    includes: reviewChecks,
+    optional: ["impact", "transients", "phase", "masking", "audition", "compare"] },
+  { tool: "verify", purpose: "Check the reviewed WAV against delivery limits including a peak ceiling" },
+  { tool: "deliver", purpose: "Check readiness and return the existing master by ID" },
+]
+
+type Master = { audio: string; frames: number; format: string; afterPreflight: boolean }
+type Verification = { limits: Limits; verdicts: Verdict[] }
+type Review = { sheet: string; png: string; warnings: string[] }
+type Evidence = {
+  preflight: { blocked: boolean }
+  latest: { audio: string }
+  bounce: Master
+  review: Review
+  verify: Verification
+  sheet: { png: string }
+  inspect: boolean
+  translation: boolean
+  fingerprint: boolean
+  impact: boolean
+  transients: boolean
+  audition: boolean
+  compare: boolean
+  arrangement: boolean
+  critique: boolean
+  mix: boolean
+  phase: boolean
+  masking: boolean
+  plan: boolean
+}
+
+export class Progress {
+  constructor(private project: Project, readonly revision: string) {
+    if (!/^[a-f0-9]{64}$/.test(revision)) throw Error("Invalid revision digest")
+  }
+
+  private file(step: keyof Evidence, audio?: string) {
+    if (audio !== undefined && !/^[a-f0-9]{64}$/.test(audio)) throw Error("Expected audio digest")
+    return join(this.project.dir, "production", "v1", this.revision, audio ?? "score", `${step}.json`)
+  }
+
+  read<K extends keyof Evidence>(step: K, audio?: string): Evidence[K] | undefined {
+    try { return JSON.parse(readFileSync(this.file(step, audio), "utf8")) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+      throw error
+    }
+  }
+
+  record<K extends keyof Evidence>(step: K, value: Evidence[K], audio?: string) {
+    const file = this.file(step, audio)
+    mkdirSync(dirname(file), { recursive: true })
+    const temp = `${file}.${crypto.randomUUID()}.tmp`
+    try {
+      writeFileSync(temp, JSON.stringify(value), { flag: "wx" })
+      renameSync(temp, file)
+    } finally { rmSync(temp, { force: true }) }
+  }
+
+  master(master: Master) {
+    this.record("bounce", master, master.audio)
+    this.record("latest", { audio: master.audio })
+  }
+
+  status(audio = this.read("latest")?.audio) {
+    if (audio !== undefined && !/^[a-f0-9]{64}$/.test(audio)) throw Error("Expected audio digest")
+    const preflight = this.read("preflight")
+    const master = audio ? this.read("bounce", audio) : undefined
+    const review = audio ? this.read("review", audio) : undefined
+    const verify = audio ? this.read("verify", audio) : undefined
+    const missing: string[] = [], blockers: string[] = []
+    if (!preflight) missing.push("preflight")
+    if (preflight?.blocked) blockers.push("Preflight rubric rejected the score")
+    if (!master?.afterPreflight || !existsSync(join(this.project.dir, "exports", `${audio}.wav`))) missing.push("bounce")
+    if (!review || !existsSync(join(this.project.dir, "exports", `${review.png}.png`))) missing.push("review")
+    if (!verify) missing.push("verify")
+    if (verify) {
+      if (!verify.verdicts.some(v => v.check === "truePeakDbtp" || v.check === "samplePeakDbfs"))
+        blockers.push("Verify with maxTruePeakDbtp or maxSamplePeakDbfs")
+      for (const v of verify.verdicts) if (v.status !== "pass") blockers.push(`${v.check}: ${v.status}`)
+    }
+    const completed = new Set<string>()
+    for (const k of ["plan", "arrangement", "critique", "mix", "masking", "phase"] as const)
+      if (this.read(k)) completed.add(k)
+    if (preflight) completed.add("preflight")
+    if (!missing.includes("bounce")) completed.add("bounce")
+    if (audio) {
+      for (const k of ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare"] as const)
+        if (this.read(k, audio)) completed.add(k)
+    }
+    if (!missing.includes("review")) {
+      for (const check of reviewChecks) completed.add(check)
+      completed.add("review")
+    }
+    if (verify) completed.add("verify")
+    const next = preflight?.blocked ? "preflight" : missing[0] ?? (blockers.length ? "verify" : "deliver")
+    return { revision: this.revision, audio: audio ?? null, completed: [...completed], missing, blockers, next,
+      ready: !missing.length && !blockers.length, review, verify,
+      listening: "Audio and images supplied by tools do not establish that anyone listened." }
+  }
+}

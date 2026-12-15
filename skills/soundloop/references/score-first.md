@@ -80,6 +80,10 @@ and the whole first bar of the new section. Pass the same `revision` and
   `artifact-path` to open the generated clip. If audio input
   isn't available, say so and ask for a listening judgment. Do not claim
   a drop hits or a snare is audible from meter readings alone.
+- `sheet`: MCP returns a PNG alongside JSON. `sheet <json> --stdout` emits
+  PNG bytes locally. Compare the peak envelope with RMS across the timeline;
+  a thin spike followed by the same RMS is not sustained energy. Use
+  `review` for the sheet and combined diagnostics of the full master.
 
 Only after the musical checks should `master` and `verify` decide technical
 delivery readiness. Preserve alternatives as revisions, not extra deliveries.

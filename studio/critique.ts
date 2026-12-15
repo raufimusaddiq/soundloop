@@ -377,15 +377,24 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
       for (const c of t.clips ?? []) audiblePatterns.add(c.pattern)
     }
     let chords = 0, bad = 0, inversions = 0, extensions = 0, spread = 0
+    const tolerance = Math.round(score.bpm * PPQ * 0.045 / 60)
     for (const p of score.patterns ?? []) {
       if (!audiblePatterns.has(p.id)) continue
-      const byAt = new Map<number, Note[]>()
-      for (const n of p.notes ?? []) {
-        let a = byAt.get(n.at)
-        if (!a) { a = []; byAt.set(n.at, a) }
-        a.push(n)
+      // Allow strums and humanization, but don't join successive short notes
+      // or let a rolling arpeggio extend the window indefinitely.
+      const groups: Note[][] = []
+      let end = -1
+      for (const n of [...p.notes].sort((a, b) => a.at - b.at)) {
+        const current = groups.at(-1)
+        if (!current || n.at >= end || n.at - current[0].at > tolerance) {
+          groups.push([n])
+          end = n.at + n.duration
+        } else {
+          current.push(n)
+          end = Math.min(end, n.at + n.duration)
+        }
       }
-      for (const notes of byAt.values()) {
+      for (const notes of groups) {
         if (notes.length < 3) continue
         chords++
         const pcs = new Set(notes.map((n) => mod12(n.pitch)))
@@ -399,7 +408,7 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
     }
     if (chords === 0) {
       checks.push({
-        id: "chordVoicing", status: "pass", evidence: "no stacked chord events detected (monophonic / arpeggiated)",
+        id: "chordVoicing", status: "pass", evidence: "no overlapping chord onsets within 45 ms in a single pattern",
         suggestion: "If harmony is implied by arpeggios, still try an inversion or an added 7th/9th for colour.",
       })
     } else if (bad === chords) {

@@ -11,6 +11,11 @@ export class AudioPreview {
   toJSON() { return this.metadata }
 }
 
+export class ImagePreview {
+  constructor(readonly metadata: Record<string, unknown>, readonly png: Uint8Array) {}
+  toJSON() { return this.metadata }
+}
+
 const PROTOCOL = "2025-06-18"
 const SERVER = { name: "soundloop", version: "0.1.0" }
 export const MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -75,14 +80,16 @@ export async function dispatch(
           }
           return v
         }
-        const result = scrub(raw instanceof AudioPreview ? raw.metadata : raw)
+        const result = scrub(raw instanceof AudioPreview || raw instanceof ImagePreview ? raw.metadata : raw)
         const structured = result !== undefined
           ? (result !== null && typeof result === "object" && !Array.isArray(result)
             ? result : { result })
           : undefined
         return ok(id, {
           content: [{ type: "text", text: text(result) }, ...(raw instanceof AudioPreview
-            ? [{ type: "audio", mimeType: "audio/wav", data: Buffer.from(raw.wav).toString("base64") }] : [])],
+            ? [{ type: "audio", mimeType: "audio/wav", data: Buffer.from(raw.wav).toString("base64") }]
+            : raw instanceof ImagePreview
+              ? [{ type: "image", mimeType: "image/png", data: Buffer.from(raw.png).toString("base64") }] : [])],
           ...(structured !== undefined ? { structuredContent: structured } : {}),
         })
       } catch (e) {

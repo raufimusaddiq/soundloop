@@ -3,7 +3,8 @@ import { join, resolve } from "node:path"
 import { Soundloop, tools } from "./host.ts"
 import { importAsset } from "./library.ts"
 import { monitor } from "./live.ts"
-import { AudioPreview, serve } from "./mcp.ts"
+import { AudioPreview, ImagePreview, serve } from "./mcp.ts"
+import { stages } from "./workflow.ts"
 import { MUSIC_HELP } from "./music.ts"
 import { importProject } from "./session.ts"
 import { decodeWav } from "./wav.ts"
@@ -16,13 +17,15 @@ function usage(message: string): Error {
 const local = [
   "new <score.js|->", "unpack <bundle.json>", "import <session> <audio-file>",
   "monitor <session> <fromBar> <untilBar>", "scan-plugins <dir...>",
-  "artifact-path <session> <artifact-id>", "mcp",
+  "artifact-path <session> <artifact-id> [--raw]", "mcp",
+  "sheet <json> [--stdout]", "review <json> [--stdout]",
   "inspect-file <file.wav>", "verify-file <file.wav> <limits-json>",
   "compare-files <a.wav> <b.wav>", "audition <json> [--play|--stdout]",
 ]
 const help = `soundloop <command> [JSON | @file.json | - | --file file.json | --stdin]
 Use soundloop help <command> for a schema; describe lists all schemas.
-Score first: new → preflight → arrangement → bounce → impact → transients → audition → verify.
+Production: new → ${stages.map(s => s.tool).join(" → ")}. Run status to resume.
+Review includes sheet (waveform + spectrogram). Use --stdout for PNG.
 Local commands:
   ${local.join("\n  ")}
 Session tools:
@@ -76,7 +79,7 @@ async function main() {
     console.log(`soundloop ${usageLine}`)
     return
   }
-  if (command === "describe") return { tools, music: MUSIC_HELP, local }
+  if (command === "describe") return { workflow: stages, tools, music: MUSIC_HELP, local }
   // File analysis is local-only and deliberately doesn't open a project.
   if (command === "inspect-file" || command === "verify-file" || command === "compare-files") {
     if (!arg || (command !== "inspect-file" && !path))
@@ -121,13 +124,15 @@ async function main() {
     return { revision, audio: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") }
   }
   if (command === "artifact-path") {
-    if (!arg || !path || !/^[a-f0-9]{64}$/.test(path))
-      throw usage("Usage: soundloop artifact-path <session> <artifact-id>")
+    if (!arg || !path || !/^[a-f0-9]{64}$/.test(path) || (end && end !== "--raw"))
+      throw usage("Usage: soundloop artifact-path <session> <artifact-id> [--raw]")
     const dir = join(host.sessions.attach(arg).dir, "exports")
     const files = readdirSync(dir).filter((f) =>
-      f.startsWith(`${path}.`) && /^[a-f0-9]{64}\.(wav|mid|svg|json)$/.test(f))
+      f.startsWith(`${path}.`) && /^[a-f0-9]{64}\.(wav|mid|svg|png|json)$/.test(f))
     if (files.length === 0) throw usage(`Usage: soundloop artifact-path <session> <artifact-id> (artifact not found: ${path})`)
-    return join(dir, files[0]!)
+    const file = join(dir, files[0]!)
+    if (end === "--raw") { console.log(file); return }
+    return file
   }
   if (command === "monitor") {
     const controller = new AbortController()
@@ -143,9 +148,14 @@ async function main() {
   }
   const args = await jsonInput(arg, path)
   const mode = arg === "--file" ? end : path
-  if (mode && (command !== "audition" || !["--play", "--stdout"].includes(mode)))
+  if (mode && !(command === "audition" && ["--play", "--stdout"].includes(mode))
+    && !(["sheet", "review"].includes(command) && mode === "--stdout"))
     throw usage(`Unexpected argument ${mode}`)
   const result = await host.call(command, args)
+  if (result instanceof ImagePreview && mode === "--stdout") {
+    await Bun.write(Bun.stdout, result.png)
+    return
+  }
   if (result instanceof AudioPreview && mode) {
     if (mode === "--stdout") { await Bun.write(Bun.stdout, result.wav); return }
     await play(join(host.sessions.attach(args.session).dir, String(result.metadata.name)))

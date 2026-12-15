@@ -54,6 +54,12 @@ export async function monitor(project: Project, opts: { fromBar: number; untilBa
   const { fromBar, untilBar, signal } = opts
   if (!Number.isInteger(fromBar) || !Number.isInteger(untilBar) || fromBar < 1 || untilBar <= fromBar)
     throw new RangeError(`bar range must be integers with 1 <= fromBar < untilBar, got ${fromBar}..${untilBar}`)
+  const player = [
+    ["aplay", "-r", String(SAMPLE_RATE), "-f", "S16_LE", "-c", "2", "-t", "raw", "-"],
+    ["paplay", "--raw", "--format=s16le", `--rate=${SAMPLE_RATE}`, "--channels=2"],
+    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", "-f", "s16le", "-ar", String(SAMPLE_RATE), "-ac", "2", "-"],
+  ].find(([binary]) => Bun.which(binary))
+  if (!player) throw Error("No monitor player (aplay, paplay, ffplay). Pipe audition <json> --stdout to a WAV player instead.")
 
   // Memory bound: bounce caps the range at 600 s (≈230 MB stereo Float32 per
   // loop); at most the current loop plus one prepared update are resident.
@@ -61,7 +67,7 @@ export async function monitor(project: Project, opts: { fromBar: number; untilBa
   let audio = await prepare(project, rev, fromBar, untilBar, signal)
   let failed: string | null = null
 
-  const proc = Bun.spawn(["aplay", "-r", String(SAMPLE_RATE), "-f", "S16_LE", "-c", "2", "-t", "raw", "-"], {
+  const proc = Bun.spawn(player, {
     stdin: "pipe", stdout: "ignore", stderr: "inherit",
   })
   const kill = (): void => { proc.kill() }

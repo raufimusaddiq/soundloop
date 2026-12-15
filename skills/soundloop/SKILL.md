@@ -13,7 +13,8 @@ and asset IDs — no shell, no plugin loading.
 
 ## Facts first
 
-- Capabilities: run `bun run soundloop describe` (machine-readable): `tools`
+- Start with `workflow` and use `status {session}` when resuming a project.
+  Capabilities: run `bun run soundloop describe` (machine-readable): `tools`
   (operation names + input schemas), `music` (helper signatures and return
   shapes) and `local` CLI-only commands. Call `schema` for the exact score and
   `script` return JSON Schema; unknown fields are rejected. `device {}` lists
@@ -50,8 +51,10 @@ and asset IDs — no shell, no plugin loading.
    PsychoScript check for the brief. Compare intentional returns with
    `arrangement`. Fix missing attacks, unintended repeats or competing roles
    in the score first. See [score and listening checks](references/score-first.md).
-4. Default evidence: one baseline plus two candidate previews per decision.
-   Stop sooner when the requested check passes.
+4. After each authorized preview, inspect `sheet` (included in `review`).
+   Open the PNG or use the numeric peak/RMS bins. Look for level plateaus,
+   gaps, missing attacks and unexpected tails; check the spectrogram against
+   the intended register changes. Don't claim visual review from an ID.
 5. Test the intended entrance on a short preview: `impact`, `transients`,
    `masking`, `translation`, then `audition` where audio input is supported.
    A loudness pass does not demonstrate musical impact.
@@ -61,6 +64,10 @@ and asset IDs — no shell, no plugin loading.
    substituting.
 8. Two options that meet the technical brief but differ in taste: preserve
    both for audition rather than optimizing a proxy indefinitely.
+9. Final revision: `preflight` → full `bounce` → `review` → `verify` →
+   `deliver`. Use `status` for missing steps. If `master` or another edit
+   changes the revision, repeat on the new head. Deliver only the exact WAV
+   identified in a ready receipt; distinguish technical readiness from taste.
 
 ## Playbooks
 
