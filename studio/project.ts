@@ -250,7 +250,7 @@ function assetReferencedByAnyRevision(dir: string, hash: string): boolean {
       let rev: { score?: unknown }
       try { rev = JSON.parse(readFileSync(join(revisionDir, name), "utf8")) as { score?: unknown } }
       catch { return true }
-      if (typeof rev?.score !== "string") return true
+      if (typeof rev?.score !== "string" || !HEX64.test(rev.score)) return true
       const objectFile = join(dir, "objects", rev.score)
       if (!existsSync(objectFile)) return true
       if (readFileSync(objectFile, "utf8").includes(hash)) return true
@@ -361,8 +361,7 @@ export class Project {
   }
 
   edit(input: EditInput): string {
-    const { base, requestId, replace, remove, bpm, unset, order } = input
-    return this.commit(base, requestId, { base, replace, remove, bpm, unset, order }, (score) => applyEdit(score, input))
+    return this.editWithAssets(input, [])
   }
 
   /** Edit plus content-addressed asset publication under one lock. A failed or
@@ -439,7 +438,6 @@ export class Project {
     const unlock = this.lock()
     const published: string[] = []
     let createdRevision: string | undefined
-    let createdObject: string | undefined
     let pendingRevision: string | undefined
     try {
       const m = this.manifest()
@@ -453,23 +451,23 @@ export class Project {
       if (base !== m.head) throw new ProjectError("STALE_REVISION", `base ${base} is not head ${m.head}`, m.head)
       const current = this.read(base)
       const next = mutate(current)
+      // Re-importing missing bytes can relink existing metadata without
+      // changing the canonical score or creating an extra revision.
+      for (const asset of assets)
+        if (publishAsset(this.dir, asset, options.onPublish)) published.push(asset.hash)
       if (canonical(next) === canonical(current)) {
         m.requests[requestId] = { hash, revision: base }
         this.saveManifest(m)
         return base
       }
-      for (const asset of assets)
-        if (publishAsset(this.dir, asset, options.onPublish)) published.push(asset.hash)
       const canonicalScore = canonical(next)
       const objectHash = sha256(canonicalScore)
       const objectFile = join(this.dir, "objects", objectHash)
-      const objectExisted = existsSync(objectFile)
       const revisionText = canonical({ parent: base, score: objectHash })
       const revision = sha256(revisionText)
       const revisionFile = join(this.dir, "revisions", `${revision}.json`)
       const revisionExisted = existsSync(revisionFile)
       save(objectFile, canonicalScore)
-      if (!objectExisted) createdObject = objectFile
       save(revisionFile, revisionText)
       if (!revisionExisted) createdRevision = revisionFile
       pendingRevision = revision
@@ -477,7 +475,6 @@ export class Project {
       m.requests[requestId] = { hash, revision }
       this.saveManifest(m)
       createdRevision = undefined
-      createdObject = undefined
       pendingRevision = undefined
       return revision
     } catch (error) {
@@ -485,11 +482,11 @@ export class Project {
       // the new head is durable, keep its revision/object/asset reachable.
       let landed = false
       if (pendingRevision) {
-        try { landed = this.manifest().head === pendingRevision } catch { landed = false }
+        // If we cannot verify publication, never risk removing durable data.
+        try { landed = this.manifest().head === pendingRevision } catch { throw error }
       }
       if (landed) return pendingRevision!
       if (createdRevision) try { unlinkSync(createdRevision) } catch { /* already gone */ }
-      if (createdObject) try { unlinkSync(createdObject) } catch { /* already gone */ }
       cleanupPublishedAssets(this.dir, published)
       throw error
     } finally {
