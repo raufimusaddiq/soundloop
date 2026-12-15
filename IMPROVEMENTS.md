@@ -25,7 +25,7 @@ from the production contracts. Run `bun run test:tear` for model trials.
 | DSP work — fixed `7ec290c` | `dsp-work-gate` rejected 16 starts in 16 frames before WASM ran (90,065 estimated ops/sample; limit 50,000). Replay `tpbt1_VFBCVAEBsxiADk5zZUMBAAAEAAAAAL_65rw` and 100 trials passed. This is an operation budget, not a wall-clock deadline. |
 | Export ceiling — fixed | `master-limiter-retained-window-ceiling` cut a 12.8 kHz tone at frame 755. Replay `tpbt1_VFBCVAEBsxiADk5zZUMBAAEEAAAAAFDKjaU`: −0.728 before, −1.001 dBTP after, matching streaming metrics. 100 trials passed. |
 | Plugin identity | Preserve pins on preset application, reject stale binaries and invalid parameters, and distinguish live from frozen devices. |
-| MCP | No executable paths or raw loader messages in public results, including paths with spaces. |
+| MCP — fixed `6cc0dc5` | `plugins-mcp-projection` replay `tpbt1_VFBCVAEBsxiADk5zZUMBAAABAAAAAGeuN6A` returned `LOAD_FAILED` in both response forms instead of a raw loader path. Engine reports capability booleans. 100 trials passed. |
 | Freeze and thaw | Compare moving automation at 72 and 120 frames of latency, restore ordered collections, and protect shared audio during rollback. |
 
 **Separate Tear finding, fixed in `81e5808`:** `subdivision-audio-equal`

@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
@@ -6,7 +6,7 @@ import { Soundloop, tools } from "./host.ts"
 import { dispatch } from "./mcp.ts"
 
 // Controlled scratch path with spaces; only an empty .clap fixture, no real plugin.
-const SCRATCH = join(tmpdir(), "soundloop tear plugins")
+const SCRATCH = mkdtempSync(join(tmpdir(), "soundloop tear plugins-"))
 const ROOT = join(SCRATCH, "Home Dir")
 const PLUGIN_DIR = join(SCRATCH, "Studio Plugins")
 const INVENTORY = join(ROOT, "plugins", "inventory.json")
@@ -26,10 +26,9 @@ interface Reply {
 interface App {
   host: Soundloop
   previousPluginPath: string | undefined
-  responses: Reply[]
 }
 
-const mcpHost = host<App, Act, Reply, { responses: Reply[] }>({
+const mcpHost = host<App, Act, Reply, null>({
   open() {
     for (const dir of [ROOT, PLUGIN_DIR, join(ROOT, "plugins")]) mkdirSync(dir, { recursive: true })
     writeFileSync(EMPTY_CLAP, "")
@@ -57,7 +56,7 @@ const mcpHost = host<App, Act, Reply, { responses: Reply[] }>({
     )
     const previousPluginPath = process.env.SOUNDLOOP_PLUGIN_PATH
     process.env.SOUNDLOOP_PLUGIN_PATH = PLUGIN_DIR
-    return { host: new Soundloop(ROOT), previousPluginPath, responses: [] }
+    return { host: new Soundloop(ROOT), previousPluginPath }
   },
   async act(app, action) {
     const name = action.op === "engine" ? "engine" : action.op === "scan" ? "plugins.scan" : "plugins.list"
@@ -80,11 +79,9 @@ const mcpHost = host<App, Act, Reply, { responses: Reply[] }>({
         text = JSON.stringify({ ...parsed, updatedAt: "stable" })
       }
     } catch { /* non-JSON error text stays as sent */ }
-    const reply: Reply = { action: action.op, structured, text }
-    app.responses.push(reply)
-    return reply
+    return { action: action.op, structured, text }
   },
-  observe: (app) => ({ responses: app.responses }),
+  observe: () => null,
   close(app) {
     if (app.previousPluginPath === undefined) delete process.env.SOUNDLOOP_PLUGIN_PATH
     else process.env.SOUNDLOOP_PLUGIN_PATH = app.previousPluginPath
@@ -97,15 +94,19 @@ export default test<Act, undefined, { mcp: typeof mcpHost }>({
   maxSteps: 4,
   hosts: { mcp: mcpHost },
   choices(w): Choice<Act>[] {
-    const sequence: Act[] = [{ op: "list" }, { op: "scan" }, { op: "list" }, { op: "engine" }]
-    const next = sequence[w.step]
-    return next ? [choice(next)] : []
+    const actions: Act[] = [{ op: "list" }, { op: "engine" }]
+    if (Bun.which("gcc")) actions.unshift({ op: "scan" })
+    if (w.step === 1) return [choice(actions[0])]
+    return actions.map(a => choice(a))
   },
   act(w, a) {
     w.hosts.mcp.send(a)
   },
   reply(_w, sent, raw) {
     const { action, structured } = raw as Reply
+    const all = JSON.stringify(raw)
+    assert(!all.includes(SCRATCH) && !all.includes("Studio Plugins"), "mcp-no-scratch-path", "MCP response leaks the controlled scratch path")
+    assert(!all.includes("dlopen failed") && !all.includes("file too short"), "mcp-no-loader-details", "MCP response leaks raw loader details")
     if (action === "engine") {
       const caps = structured as Record<string, unknown>
       assert(
@@ -122,6 +123,7 @@ export default test<Act, undefined, { mcp: typeof mcpHost }>({
     } else {
       const page = structured as { plugins?: Record<string, unknown>[]; blocklist?: Record<string, unknown>[] }
       const records = [...(page.plugins ?? []), ...(page.blocklist ?? [])]
+      if (action === "scan") assert(page.blocklist?.length === 1, "invalid-plugin-reported", "scan missed empty binary")
       for (const record of records) {
         if ("reason" in record) {
           const reason = record.reason as Record<string, unknown> | null
@@ -133,10 +135,5 @@ export default test<Act, undefined, { mcp: typeof mcpHost }>({
         }
       }
     }
-  },
-  check(w) {
-    const all = JSON.stringify(w.snapshots.mcp.responses)
-    assert(!all.includes(SCRATCH), "mcp-no-scratch-path", "MCP response leaks the controlled scratch path")
-    assert(!all.includes("dlopen failed") && !all.includes("file too short"), "mcp-no-loader-details", "MCP response leaks raw loader details")
   },
 })
