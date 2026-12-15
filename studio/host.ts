@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join, resolve } from "node:path"
-import { bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
+import { analyzeEachTap, analyzeTapMetrics, bounce, bounceDetailed, bouncePlan, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
 import { compileDsl, describeDsl } from "./dsp/compiler.ts"
@@ -988,11 +988,11 @@ export class Soundloop {
     }
     if (ids.length === 0) return []
     const samples = samplerInputs(p, revision, 48000)
-    const rendered = await bounceDetailed(score, { samples, cache: this.stems, plugins: this.pluginRuntime(p) }, ids)
-    return ids.map((id) => ({
-      id,
-      fingerprint: timbreFingerprint(rendered.taps.get(id)!, rendered.plan.sampleRate),
-    }))
+    // One tap at a time: each track's audio is fingerprinted, then released.
+    const fingerprints = new Map<string, TimbreFingerprint>()
+    await analyzeEachTap(score, { samples, cache: this.stems, plugins: this.pluginRuntime(p) }, ids,
+      (id, channels, plan) => { fingerprints.set(id, timbreFingerprint(channels, plan.sampleRate)) })
+    return ids.map((id) => ({ id, fingerprint: fingerprints.get(id)! }))
   }
 
   private async master(p: Project, a: Args): Promise<unknown> {
@@ -1422,12 +1422,13 @@ export class Soundloop {
       options.samples = samplerInputs(p, revision, 48000)
       options.cache = this.stems
       options.plugins = this.pluginRuntime(p)
-      const rendered = await bounceDetailed(score, options, ids)
+      // Single streaming pass: per-node metrics accumulate blockwise and no
+      // per-node audio is retained, so long sessions stay within the budget.
+      const rendered = await analyzeTapMetrics(score, options, ids)
       const sr = rendered.plan.sampleRate
       const nodeById = new Map(graph.nodes.map((n) => [n.id, n]))
       const nodes = ids.map((id) => {
-        const channels = rendered.taps.get(id)!
-        const m = perception.tapMetrics(channels, sr)
+        const m = rendered.taps[id]!
         const node = nodeById.get(id)!
         const devices: Record<string, unknown> = {}
         for (const gd of node.inserts) {
