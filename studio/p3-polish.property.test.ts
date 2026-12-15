@@ -74,3 +74,30 @@ test("dawproject: audio-only tracks (audioClips, no MIDI clips) export without c
   expect(summary.clips).toBe(0)
   expect(archive.length).toBeGreaterThan(0)
 })
+
+test("dawproject includeStems renders audio-clip tracks (assets are decoded before planning)", async () => {
+  const { importAsset } = await import("./library.ts")
+  const root = mkdtempSync(join(tmpdir(), "p3-polish-daw-"))
+  try {
+    const sl = new Soundloop(root, {})
+    const { session } = await sl.call("create", {}) as { session: string }
+    let base = (await sl.call("read", { session }) as { revision: string }).revision
+    await sl.call("edit", { session, base, requestId: "m", replace: [
+      { kind: "pattern", id: "p", length: 1920, notes: [{ id: "n", at: 0, pitch: 60, velocity: 100, duration: 960 }] },
+      { kind: "track", id: "t", name: "T", clips: [{ pattern: "p", at: 0, transpose: 0, repeats: 1 }] },
+    ] })
+    await sl.call("preflight", { session })
+    const audio = (await sl.call("bounce", { session }) as { id: string }).id
+    const p = sl.sessions.attach(session)
+    base = p.head()
+    importAsset(p, new Uint8Array(await Bun.file(join(root, "sessions", session, "exports", `${audio}.wav`)).arrayBuffer()), {}, base, "imp")
+    base = p.head()
+    await sl.call("edit", { session, base, requestId: "v", replace: [
+      { kind: "track", id: "vox", name: "Vox", clips: [], audioClips: [{ id: "c1", asset: audio, anchor: { tick: 0 } }] },
+    ] })
+    const daw = await sl.call("dawproject", { session, includeStems: true, maxSeconds: 2 }) as { stems: number; audioClipTracks: string[]; verification: { valid: boolean } }
+    expect(daw.verification.valid).toBe(true)
+    expect(daw.audioClipTracks).toEqual(["vox"])
+    expect(daw.stems).toBeGreaterThanOrEqual(2) // includes the vox stem
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}, 120000)

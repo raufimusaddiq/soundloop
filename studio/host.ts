@@ -1041,14 +1041,15 @@ export class Soundloop {
     const stems: Stem[] = []
     if (a.includeStems === true) {
       const score = p.read(revision)
-      const options: BounceOptions = { plugins: this.pluginRuntime(p) }
+      // audio-clip tracks need their decoded assets even to plan the length
+      const options: BounceOptions = { plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, 48000) }
       const { plan } = planBounce(score, options, a.maxSeconds as number | undefined)
       if (score.tracks.length * plan.frames * 8 > 1024 ** 3) throw Error("dawproject: stems exceed 1 GiB; pass a smaller maxSeconds")
       const samples = samplerInputs(p, revision, plan.sampleRate)
       const irAssets = convolverInputs(p, revision, plan.sampleRate)
       const instruments = this.instruments(p, revision, plan.sampleRate)
       for (const t of score.tracks) {
-        const ch = await bounce(score, { ...options, tap: t.id, untilFrame: plan.untilFrame, samples, irAssets, instruments, cache: this.stems })
+        const ch = await bounce(score, { ...options, tap: t.id, untilFrame: plan.untilFrame, samples, irAssets, instruments, tables: tableInputs(p, revision), cache: this.stems })
         stems.push(stemOf(t.id, ch, plan.sampleRate))
       }
     }
