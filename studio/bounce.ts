@@ -1135,7 +1135,9 @@ export interface TapAnalysis {
 
 /** Single-pass streaming render: all requested taps are delivered blockwise to
  *  `consumer`; views are released after the callback returns and no per-tap
- *  output arrays are retained. Telemetry covers the one full graph pass. */
+ *  output arrays are retained. Telemetry covers the one full graph pass.
+ *  Unlike bounceDetailed, this path does not apply the finished-window residual
+ *  limiter-ceiling correction (it cannot revise already-streamed blocks). */
 export async function analyzeTaps(
   score: Score,
   options: BounceOptions = {},
@@ -1150,6 +1152,80 @@ export async function analyzeTaps(
 
 export async function bounce(score: Score, options: BounceOptions = {}): Promise<[Float32Array, Float32Array]> {
   return (await bounceDetailed(score, options)).channels
+}
+
+/** Ceiling of the tap node's final insert when it is a live, non-zero-lookahead
+ *  stock limiter; undefined otherwise (zero lookahead keeps its sample-only contract). */
+function retainedLimiterCeilingDb(prep: RenderPrep, id: string): number | undefined {
+  const node = prep.nodeById.get(id)
+  if (!node?.live || node.inserts.length === 0) return undefined
+  const last = node.inserts[node.inserts.length - 1]!
+  if (last.type !== "stock.limiter") return undefined
+  const params = resolveParams("stock.limiter", last.params)
+  const lookaheadMs = typeof params.lookaheadMs === "number" && Number.isFinite(params.lookaheadMs)
+    ? params.lookaheadMs
+    : 4
+  if (msToFrames(lookaheadMs, prep.basePlan.sampleRate) < 1) return undefined
+  return typeof params.ceilingDbtp === "number" && Number.isFinite(params.ceilingDbtp)
+    ? params.ceilingDbtp
+    : -1
+}
+
+/** Zero-padded 4x true peak of a finished tap window, matching perception.tapMetrics. */
+function retainedWindowTruePeak([left, right]: [Float32Array, Float32Array]): number {
+  let peak = 0
+  const half = TRUE_PEAK_TAPS >> 1
+  const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
+  for (const ch of [left, right]) {
+    const n = ch.length
+    for (let i = 0; i < n; i++) {
+      const v = Math.abs(ch[i]!)
+      if (v > peak) peak = v
+    }
+    for (let i = 0; i < n; i++) {
+      let y1 = 0, y2 = 0, y3 = 0
+      for (let j = 0; j < TRUE_PEAK_TAPS; j++) {
+        const idx = i + j - half
+        const x = idx < 0 || idx >= n ? 0 : ch[idx]!
+        y1 += p1[j]! * x
+        y2 += p2[j]! * x
+        y3 += p3[j]! * x
+      }
+      const a1 = Math.abs(y1), a2 = Math.abs(y2), a3 = Math.abs(y3)
+      if (a1 > peak) peak = a1
+      if (a2 > peak) peak = a2
+      if (a3 > peak) peak = a3
+    }
+  }
+  return peak
+}
+
+/** The master limiter sees source audio past untilFrame, while delivery meters
+ *  zero-pad the finished window; correct only affected retained tap windows so
+ *  their measured true peak stays under the final limiter ceiling. */
+function enforceRetainedLimiterCeiling(
+  prep: RenderPrep,
+  retained: Map<string, [Float32Array, Float32Array]>,
+): void {
+  for (const id of prep.tapIds) {
+    const ceilingDb = retainedLimiterCeilingDb(prep, id)
+    if (ceilingDb === undefined) continue
+    const channels = retained.get(id)
+    if (!channels || channels[0].length === 0) continue
+    const limit = db(ceilingDb)
+    const target = db(ceilingDb - 0.001) // small margin for Float32 rounding / meter rounding
+    let peak = retainedWindowTruePeak(channels)
+    if (!(peak > limit)) continue
+    for (let pass = 0; pass < 3 && peak > limit; pass++) {
+      const gain = target / peak
+      const [l, r] = channels
+      for (let i = 0; i < l.length; i++) {
+        l[i] = l[i]! * gain
+        r[i] = r[i]! * gain
+      }
+      peak = retainedWindowTruePeak(channels)
+    }
+  }
 }
 
 /** Render once, retaining every requested tap plus per-device telemetry.
@@ -1181,6 +1257,7 @@ export async function bounceDetailed(
   const telemetry = await runRender(prep, consumer)
   const retained = new Map<string, [Float32Array, Float32Array]>()
   for (const id of prep.tapIds) retained.set(id, [outL.get(id)!, outR.get(id)!])
+  enforceRetainedLimiterCeiling(prep, retained)
   return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan }
 }
 
@@ -1382,7 +1459,13 @@ export interface TapMetricsAnalysis extends TapAnalysis {
 }
 
 /** Single-pass streaming mix analysis: per-tap metrics + telemetry, retaining
- *  no per-tap output arrays. Host `mix` should switch here. */
+ *  no per-tap output arrays. Host `mix` should switch here.
+ *  Integrator note: for a tap whose final insert is a live stock.limiter with
+ *  lookahead >= 1 frame, streaming metrics see the pre-correction window
+ *  (zero-padded true peak may exceed the ceiling at truncated boundaries).
+ *  To match bounceDetailed's delivered ceiling, retain that tap's window or
+ *  render it with bounceDetailed and apply the finalized-window residual gain
+ *  before measuring; do not scale unrelated taps. */
 export async function analyzeTapMetrics(
   score: Score,
   options: BounceOptions = {},
