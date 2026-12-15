@@ -86,11 +86,14 @@ function save(file: string, content: string): void {
     closeSync(fd)
   }
   renameSync(tmp, file)
-  const dfd = openSync(dir, "r")
-  try {
-    fsyncSync(dfd)
-  } finally {
-    closeSync(dfd)
+  // ponytail: Windows cannot fsync directories (EPERM); skip there, rename still atomic.
+  if (process.platform !== "win32") {
+    const dfd = openSync(dir, "r")
+    try {
+      fsyncSync(dfd)
+    } finally {
+      closeSync(dfd)
+    }
   }
 }
 
