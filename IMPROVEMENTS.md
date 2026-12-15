@@ -15,6 +15,28 @@ tools/call); fast bounces (~10 s for 60 s audio); precise device range errors.
 
 ## Final gate review outcome
 
+**Astra gate 3 (`52eddf2`): FAIL.** The second review also held the merge.
+The 391-case Bun suite was retired after this review target. New checks start
+from the production contracts. Run `bun run test:tear` for model trials.
+
+| Open review item | Evidence required to close |
+|---|---|
+| Render memory | Budget the largest automated delay, sample buffers, WASM pages and streaming meters before allocation. Require known determinism for multi-pass plugin analysis. |
+| DSP work | Charge voice starts against actual frames and events, including 16-frame calls with large delays. |
+| Export ceiling | Measure a continuous source cut at arbitrary frames, not a note ending before the export. |
+| Plugin identity | Preserve pins on preset application, reject stale binaries and invalid parameters, and distinguish live from frozen devices. |
+| MCP | No executable paths or raw loader messages in public results, including paths with spaces. |
+| Freeze and thaw | Compare moving automation at 72 and 120 frames of latency, restore ordered collections, and protect shared audio during rollback. |
+
+**Separate Tear finding, fixed in `81e5808`:** `subdivision-audio-equal`
+failed on two simultaneous drum hits processed as 32 frames vs 32 one-frame
+blocks (maximum difference 0.144794). Independent per-hit noise streams passed
+the pinned replay and 1,000 trials. Replay from the repository root:
+
+```sh
+bunx tear test studio/devices.tear.ts --test stock-device-block-subdivision --replay tpbt1_VFBCVAEBsxiADk5zZUMDAAAJAAAAAAAACQAAAAAAAgkAAAAA1VJGiQ --twice
+```
+
 **First gate review: GATE FAIL.** Findings F1–F22 and the fixing workstreams:
 
 | Workstream | Findings fixed |
