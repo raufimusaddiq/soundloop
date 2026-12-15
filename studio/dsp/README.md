@@ -83,30 +83,50 @@ or functions.
   `ctx.sr/bpm/sidechainL/sidechainR` in effect mode. No other property access.
 - **Helpers**: top-level `function name(a, b, ...) { ... return expr }` with numeric parameters
   and return value, compiled as Wasm functions. Helpers cannot touch `p/s/v/d/ctx` or the
-  stateful built-ins (`noise`, `adsr`, delay I/O); pass values in as arguments.
+  stateful built-ins (`noise`, `adsr`, delay I/O); pass values in as arguments. Helpers may
+  call other helpers, but recursion (direct or mutual cycles) is rejected at compile time
+  with line:col + hint.
 - **Voice semantics**: `freq` Hz from MIDI note, `gate` 1 while `age < duration`, `vel` 0..1
   (event velocity / 127), `age` in seconds since note start, `sr` sample rate, `bpm` context
   tempo. Voice slots allocate the first free slot or steal the oldest active voice.
 - **Rejected with line:col + hint**: closures/arrows, nested functions, while/do/switch/try,
   arrays/objects at runtime, strings, optional/spread calls, unknown identifiers/functions/
-  params/state/delays, wrong arity, mode mismatches, non-constant loop bounds,
-  source > 32 KB, memory > 16 MB, polyphony > 32.
+  params/state/delays, wrong arity, mode mismatches, non-constant loop bounds, recursive or
+  cyclic helper calls, expanded per-sample work over budget, source > 32 KB, memory > 16 MB,
+  polyphony > 32.
 
 ## Limits
 
 - source ≤ 32 768 bytes
 - Wasm memory ≤ 16 MB (fixed min=max pages; sized for events + params + state/delays +
-  voice slots + input/output/sidechain scratch buffers)
+  voice slots + input/output/sidechain scratch buffers). All layout arithmetic is safe
+  integer arithmetic; each delay size and the aggregate total are checked against the
+  16 MB budget before alignment or allocation. Delays are zero-initialized by WASM; the
+  effect data segment contains only non-zero initial state (state vars + noise seed), never
+  delay buffers.
 - polyphony 1..32
 - fixed loop iterations ≤ 64 unreleased (unrolled)
 - total compiled statement/expression operations ≤ 250 000
+- static expanded work ≤ 50 000 operations per output sample. Helpers are expanded at every
+  call site, unrolled loop bodies are multiplied by their iteration count, and instrument
+  mode is multiplied by polyphony. With no recursion and no runtime-variable loops, this is
+  the enforcement of bounded execution: any accepted patch terminates in a statically known
+  worst-case number of operations per sample (and per ≤1024-frame block). `blockBudgetMs` in
+  `device.ts` remains observation-only telemetry for wall-clock spikes; it cannot interrupt
+  synchronous WASM. No interruptible fuel counter is generated because user code has no
+  unbounded runtime loops, and a synchronous host cannot safely interrupt WASM mid-call
+  without an import/shared-memory channel; the static bound is stronger and cheaper. A
+  worst-case patch is bounded by `MAX_SAMPLE_OPS * 1024` operations per process call.
 
 ## Compiler pipeline
 
 `lex/parse` is `parseProgram` from `psychoscript`. `compiler.ts` validates the AST subset,
-builds a memory layout, and emits a WebAssembly binary directly with `wasm.ts`:
+checks the helper call graph for cycles and computes the static expanded per-sample work
+bound, builds a memory layout, and emits a WebAssembly binary directly with `wasm.ts`:
 types, 7 math imports (`env.sin cos tan tanh exp log pow`), one fixed memory, exported
-`memory` and `process(frames: i32)`. The wasm module is validated with
+`memory` and `process(frames: i32)`. Immutable per-sample loads (inputs, params, voice/ctx
+fields) are hoisted to function entry so cached locals are always initialized regardless
+of branches. The wasm module is validated with
 `WebAssembly.validate` before returning. Runtime (`device.ts`) instantiates it with only
 those Math imports — no other host access is possible; the sandbox is the Wasm module's
 import list. Noise uses an in-memory LCG (no Math.random) for determinism.

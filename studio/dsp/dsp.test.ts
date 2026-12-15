@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { Host, Runtime } from "psychoscript"
-import { compileDsl, describeDsl, DslCompileError, MAX_SOURCE_BYTES } from "./compiler.ts"
+import { compileDsl, describeDsl, DslCompileError, MAX_MEMORY_BYTES, MAX_SOURCE_BYTES } from "./compiler.ts"
 import { createDslDevice } from "./device.ts"
 import { generateAsset } from "./generate.ts"
 import { decodeWav } from "../wav.ts"
@@ -22,9 +22,13 @@ function renderInstrument(source: string, frames: number, events: { offset: numb
 }
 
 function renderEffect(source: string, input: Float32Array, params?: Record<string, number>): [Float32Array, Float32Array] {
+  return renderStereo(source, input, input, params)
+}
+
+function renderStereo(source: string, left: ArrayLike<number>, right: ArrayLike<number>, params?: Record<string, number>): [Float32Array, Float32Array] {
   const dev = createDslDevice({ source, params }, SR)
-  const L = Float32Array.from(input)
-  const R = Float32Array.from(input)
+  const L = Float32Array.from(left)
+  const R = Float32Array.from(right)
   dev.process(L, R, {})
   return [L, R]
 }
@@ -96,6 +100,94 @@ function voice(v, p, s, d) {
     const mem = compileDsl(`const polyphony = 8\nconst delays = { huge: 4000000 }\nfunction voice(v,p,s,d){ writeDelay(d.huge, 1); return readDelay(d.huge, 4) }`)
     expect(!mem.ok && mem.error.message.includes("16 MB")).toBe(true)
     expect(compileDsl(`const delays = { huge: 4000000 }\nfunction process(inL,inR,p,s,d,ctx){ writeDelay(d.huge, inL); return [readDelay(d.huge, 1), inR] }`).ok).toBe(false)
+  })
+
+  test("recursive and cyclic helper calls are rejected with line:col and hint", () => {
+    const selfSrc = `function f(x) { return f(x + 1) }
+function process(inL, inR, p, s, d, ctx) { return [f(inL), inR] }`
+    const self = compileDsl(selfSrc)
+    expect(self.ok).toBe(false)
+    if (self.ok) return
+    expect(self.error.line).toBe(1)
+    expect(self.error.col).toBeGreaterThan(0)
+    expect(self.error.message).toContain("recursive")
+    expect(self.error.hint).toContain("recursion")
+
+    const mutual = compileDsl(`function a(x) { return b(x) }
+function b(x) { return a(x) }
+function process(inL, inR, p, s, d, ctx) { return [a(inL), inR] }`)
+    expect(mutual.ok).toBe(false)
+    if (mutual.ok) return
+    expect(mutual.error.message).toMatch(/cyclic|recursive/)
+    expect(mutual.error.hint).toContain("recursion")
+
+    // unused recursive helper is still rejected (static check on the whole call graph)
+    const unused = compileDsl(`function f(x) { return f(x) }
+function process(inL, inR, p, s, d, ctx) { return [inL, inR] }`)
+    expect(unused.ok).toBe(false)
+
+    // acyclic helpers still compile and run
+    const ok = compileDsl(`function add1(x) { return x + 1 }
+function twice(x) { return add1(add1(x)) }
+function process(inL, inR, p, s, d, ctx) { return [twice(inL), inR] }`)
+    expect(ok.ok).toBe(true)
+  })
+
+  test("expanded per-sample work is bounded including helper calls, loops and polyphony", () => {
+    const heavy = `
+function h(x) {
+  let a = x
+  for (let i = 0; i < 64; i++) { a = a * 0.5 + x }
+  return a
+}
+function voice(v, p, s, d) {
+  let a = 0
+  for (let j = 0; j < 32; j++) { a = a + h(v.freq) }
+  return a
+}`
+    // 1 voice fits the budget, 8 voices expands past it
+    expect(compileDsl(`const polyphony = 1\n${heavy}`).ok).toBe(true)
+    const over = compileDsl(`const polyphony = 8\n${heavy}`)
+    expect(over.ok).toBe(false)
+    if (over.ok) return
+    expect(over.error.message).toContain("operations per sample")
+    expect(over.error.message).toContain("limit is")
+    expect(over.error.line).toBeGreaterThan(0)
+    expect(over.error.hint).toBeTruthy()
+    // 32 voices also rejected
+    expect(compileDsl(`const polyphony = 32\n${heavy}`).ok).toBe(false)
+  })
+
+  test("memory layout arithmetic is safe for huge and aggregate delay declarations", () => {
+    const huge = compileDsl(`const delays = { huge: 2 ** 31 }
+function process(inL, inR, p, s, d, ctx) { return [inL, inR] }`)
+    expect(huge.ok).toBe(false)
+    if (huge.ok) return
+    expect(`${huge.error.message} ${huge.error.hint ?? ""}`).toContain("16 MB")
+
+    // each delay is individually plausible, but the aggregate exceeds 2**32 bytes
+    const manyDelays = Array.from({ length: 300 }, (_, i) => `d${i}: 1800000`).join(", ")
+    const many = compileDsl(`const delays = { ${manyDelays} }
+function process(inL, inR, p, s, d, ctx) { return [inL, inR] }`)
+    expect(many.ok).toBe(false)
+    if (many.ok) return
+    expect(`${many.error.message} ${many.error.hint ?? ""}`).toContain("16 MB")
+
+    // two delays individually under the limit but together over it
+    const pair = compileDsl(`const delays = { a: 1800000, b: 1800000 }
+function process(inL, inR, p, s, d, ctx) { return [inL, inR] }`)
+    expect(pair.ok).toBe(false)
+
+    // a single 15 MB delay patch compiles without embedding a 15 MB zero data segment
+    const big = compileDsl(`const delays = { big: 1800000 }
+function process(inL, inR, p, s, d, ctx) { writeDelay(d.big, inL); return [readDelay(d.big, 10), inR] }`)
+    expect(big.ok).toBe(true)
+    if (!big.ok) return
+    expect(big.compiled.layout.memoryBytes).toBeGreaterThan(14_000_000)
+    expect(big.compiled.layout.memoryBytes).toBeLessThanOrEqual(MAX_MEMORY_BYTES)
+    // data segment only contains initial state + noise seed, so module stays tiny
+    expect(big.compiled.bytes.length).toBeLessThan(100_000)
+    expect(WebAssembly.validate(big.compiled.bytes as any)).toBe(true)
   })
 })
 
@@ -296,6 +388,181 @@ function process(inL, inR, p, s, d, ctx) {
   })
 })
 
+describe("DSP caching is control-flow safe (F6)", () => {
+  test("pass-through returns the right sample for both branch outcomes", () => {
+    const src = `function process(inL, inR, p, s, d, ctx) { if (inR > 0) { return [inL, inR] } return [inL, inR] }`
+    const [l1, r1] = renderStereo(src, [0.5, 0.25], [-0.25, 0.75])
+    expect(Array.from(l1)).toEqual([0.5, 0.25])
+    expect(Array.from(r1)).toEqual([-0.25, 0.75])
+    const dev = createDslDevice({ source: src }, SR)
+    const L = new Float32Array([0.5])
+    const R = new Float32Array([-0.25])
+    dev.process(L, R, {})
+    expect(L[0]).toBe(0.5)
+    expect(R[0]).toBe(-0.25)
+  })
+
+  test("cached loads survive skipped branches, early returns, ternaries, short-circuits, nested ifs and loops", () => {
+    // early return: param cached only inside skipped branch must still be initialized afterwards
+    const early = `const params = { gain: { default: 0.5, min: 0, max: 2 } }
+function process(inL, inR, p, s, d, ctx) {
+  if (inR > 0) { const g = p.gain; return [inL * g, inR] }
+  if (inL < 0) { return [p.gain, inR] }
+  return [inL * p.gain, inR]
+}`
+    const [el] = renderStereo(early, [0.5, -0.25], [0.5, -0.25], { gain: 0.4 })
+    expect(el[0]).toBeCloseTo(0.2, 6)
+    expect(el[1]).toBeCloseTo(0.4, 6)
+
+    // ternary: inL first loaded in the untaken consequent
+    const tern = `function process(inL, inR, p, s, d, ctx) {
+  return [inR > 0 ? inL + 1 : inL * 0.5, inR]
+}`
+    const [tl] = renderStereo(tern, [0.5, -0.5], [-0.5, 0.5])
+    expect(tl[0]).toBeCloseTo(0.25, 6)
+    expect(tl[1]).toBeCloseTo(0.5, 6)
+
+    // && short-circuit: right side (loading inL) skipped, then inL used in the alternate
+    const andSrc = `function process(inL, inR, p, s, d, ctx) {
+  return [(inR > 0 && inL > 0) ? inL : inL * 0.5, inR]
+}`
+    const [al] = renderStereo(andSrc, [0.5], [-0.5])
+    expect(al[0]).toBeCloseTo(0.25, 6)
+
+    // || short-circuit: right side skipped when left true, then inL used by consequent
+    const orSrc = `function process(inL, inR, p, s, d, ctx) {
+  return [(inR > 0 || inL > 0) ? inL : 0, inR]
+}`
+    const [ol] = renderStereo(orSrc, [0.5], [0.5])
+    expect(ol[0]).toBeCloseTo(0.5, 6)
+
+    // nested ifs + unrolled loop inside a skipped branch
+    const nested = `const params = { gain: { default: 0.5, min: 0, max: 2 }, bias: { default: 0.1, min: -1, max: 1 } }
+const state = { x: 0 }
+function process(inL, inR, p, s, d, ctx) {
+  if (inR > 0) {
+    if (inL > 0) {
+      for (let i = 0; i < 4; i++) { s.x = fract(s.x + p.gain) }
+      return [p.bias, inR]
+    }
+  }
+  return [inL * p.gain + p.bias, inR]
+}`
+    const [nl] = renderStereo(nested, [0.5], [-0.5], { gain: 0.4, bias: 0.1 })
+    expect(nl[0]).toBeCloseTo(0.3, 6)
+    const [nl2] = renderStereo(nested, [0.5], [0.5], { gain: 0.4, bias: 0.1 })
+    expect(nl2[0]).toBeCloseTo(0.1, 6)
+
+    // voice mode: voice fields and params cached in a skipped branch
+    const voiceSrc = `const params = { gain: { default: 0.25, min: 0, max: 2 } }
+const state = { x: 0 }
+function voice(v, p, s, d) {
+  if (v.freq < 10) { return v.freq + p.gain }
+  return v.freq * 0 + p.gain
+}`
+    const devV = createDslDevice({ source: voiceSrc }, SR)
+    const VL = new Float32Array(64)
+    const VR = new Float32Array(64)
+    devV.process(VL, VR, { events: [{ offset: 0, pitch: 69, velocity: 127, durationFrames: 64 }] })
+    expect(VL[0]).toBeCloseTo(0.25, 6)
+  })
+
+  test("fuzz: 200 seeded random branchy programs match the interpreter within 1e-6", async () => {
+    const rand = mulberry32(0x5eed1234)
+    const pick = <T>(arr: T[]): T => arr[Math.floor(rand() * arr.length)]!
+    const consts = ["0", "0.5", "-0.5", "0.25", "-0.25", "1", "-1"]
+    const atoms = ["inL", "inR", "p.gain", "p.bias", "s.a", "s.b", "0.5", "-0.25", "0.125"]
+    const expr = (depth: number): string => {
+      if (depth <= 0 || rand() < 0.35) {
+        const base = pick(atoms)
+        const r = rand()
+        if (r < 0.12) return `Math.sin(${base})`
+        if (r < 0.22) return `Math.abs(${base})`
+        if (r < 0.30) return `Math.tanh(${base})`
+        return base
+      }
+      const r = rand()
+      if (r < 0.72) {
+        const op = pick(["+", "-", "*", "/"])
+        if (op === "/") return `((${expr(depth - 1)}) / ${pick(["2", "4", "-2"])})`
+        return `((${expr(depth - 1)}) ${op} (${expr(depth - 1)}))`
+      }
+      if (r < 0.86) return `Math.${pick(["min", "max"])}(${expr(depth - 1)}, ${expr(depth - 1)})`
+      return `clamp(${expr(depth - 1)}, -2, 2)`
+    }
+    const boolExpr = (depth: number): string => {
+      if (depth <= 0 || rand() < 0.45) return `(${expr(1)} ${pick([">", "<", ">=", "<="])} ${pick(consts)})`
+      const r = rand()
+      if (r < 0.35) return `((${boolExpr(depth - 1)}) && (${boolExpr(depth - 1)}))`
+      if (r < 0.7) return `((${boolExpr(depth - 1)}) || (${boolExpr(depth - 1)}))`
+      return `!(${boolExpr(depth - 1)})`
+    }
+    let localId = 0
+    const stmt = (depth: number, allowReturn: boolean): string[] => {
+      const r = rand()
+      if (r < 0.2) return [`s.${pick(["a", "b"])} = clamp(${expr(2)}, -2, 2)`]
+      if (r < 0.3) {
+        const n = 2 + Math.floor(rand() * 3)
+        return [`for (let i = 0; i < ${n}; i++) { s.b = clamp(s.b + (${expr(1)}) + i * 0.01, -2, 2) }`]
+      }
+      if (r < 0.38 && allowReturn) {
+        return [`if (${boolExpr(1)}) { return [clamp(${expr(2)}, -4, 4), clamp(${expr(2)}, -4, 4)] }`]
+      }
+      if (depth > 0 && r < 0.8) {
+        const tmp = `t${localId++}`
+        const lines = [
+          `if (${boolExpr(1)}) {`,
+          `  const ${tmp} = ${expr(2)}`,
+          `  s.a = clamp(s.a + ${tmp}, -2, 2)`,
+        ]
+        if (rand() < 0.5) lines.push(...stmt(depth - 1, false).map((x) => "  " + x))
+        lines.push(`} else {`)
+        lines.push(...stmt(depth - 1, false).map((x) => "  " + x))
+        lines.push(`}`)
+        return lines
+      }
+      return [`const u${localId++} = ${expr(2)}`, `s.a = clamp(s.a + u${localId - 1} * 0.25, -2, 2)`]
+    }
+    const makeProgram = (): { src: string; params: Record<string, number> } => {
+      localId = 0
+      const gain = pick([0.25, 0.5, 0.75, 1.25])
+      const bias = pick([-0.5, -0.25, 0.1, 0.3])
+      const initA = pick([0, 0.25, -0.25])
+      const initB = pick([0, 0.5, -0.5])
+      const lines: string[] = [
+        `const params = { gain: { default: ${gain}, min: -2, max: 2 }, bias: { default: ${bias}, min: -2, max: 2 } }`,
+        `const state = { a: ${initA}, b: ${initB} }`,
+        `function process(inL, inR, p, s, d, ctx) {`,
+      ]
+      const nStmts = 1 + Math.floor(rand() * 3)
+      for (let i = 0; i < nStmts; i++) lines.push(...stmt(1, true).map((x) => "  " + x))
+      lines.push(`  return [clamp(${rand() < 0.5 ? `(${boolExpr(1)}) ? (${expr(2)}) : (${expr(2)})` : expr(2)}, -4, 4), clamp(${rand() < 0.5 ? `(${boolExpr(1)}) ? (${expr(2)}) : (${expr(2)})` : expr(2)}, -4, 4)]`)
+      lines.push(`}`)
+      return { src: lines.join("\n"), params: { gain, bias } }
+    }
+    const frames = 8
+    const frameVals = [-0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75]
+    for (let n = 0; n < 200; n++) {
+      const { src, params } = makeProgram()
+      const c = compileDsl(src)
+      expect(c.ok, `fuzz #${n} compile failed: ${c.ok ? "" : JSON.stringify(c.error)}\n${src}`).toBe(true)
+      if (!c.ok) continue
+      const inL = Array.from({ length: frames }, () => pick(frameVals))
+      const inR = Array.from({ length: frames }, () => pick(frameVals))
+      const ref = await renderEffectReference(src, c.compiled, params, inL, inR)
+      const dev = createDslDevice({ source: src, params }, SR)
+      const L = Float32Array.from(inL)
+      const R = Float32Array.from(inR)
+      dev.process(L, R, {})
+      let maxDiff = 0
+      for (let i = 0; i < frames; i++) {
+        maxDiff = Math.max(maxDiff, Math.abs(ref[0][i]! - L[i]!), Math.abs(ref[1][i]! - R[i]!))
+      }
+      expect(maxDiff, `fuzz #${n} max diff ${maxDiff}\n${src}`).toBeLessThan(1e-6)
+    }
+  })
+})
+
 // Slow reference execution: source definitions run unmodified in the PsychoScript
 // interpreter; built-ins are JS host globals. Harness drives one voice for N frames.
 async function renderReference(
@@ -397,6 +664,100 @@ return out
   const res = await vm.execute(source + "\n" + harness)
   if (!res.ok) throw new Error(`reference interpreter failed: ${res.error.message}`)
   return res.value as number[]
+}
+
+async function renderEffectReference(
+  source: string,
+  compiled: { layout: { delays: { name: string; max: number }[]; params: { name: string; default: number }[] } },
+  params: Record<string, number>,
+  inputL: number[],
+  inputR: number[],
+): Promise<[number[], number[]]> {
+  const delayHandles = new Map<number, { buf: Float64Array; ptr: number; max: number }>()
+  compiled.layout.delays.forEach((d, i) => delayHandles.set(i, { buf: new Float64Array(d.max), ptr: 0, max: d.max }))
+  let seed = 12345
+  const fract = (x: number): number => x - Math.floor(x)
+  const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
+  const polyblep = (t: number, dt: number): number => {
+    if (dt > 0) {
+      if (t < dt) { const u = t / dt; return u + u - u * u - 1 }
+      if (t > 1 - dt) { const u = (t - 1) / dt; return u * u + u + u + 1 }
+    }
+    return 0
+  }
+  const saw = (p: number, dt: number): number => 2 * p - 1 - polyblep(p, dt)
+  const square = (p: number, dt: number): number => (p < 0.5 ? 1 : -1) + polyblep(p, dt) - polyblep(fract(p + 0.5), dt)
+  const tri = (p: number, _dt: number): number => 1 - 4 * Math.abs(fract(p + 0.25) - 0.5)
+  const getDelay = (id: number) => {
+    const d = delayHandles.get(Number(id))
+    if (!d) throw new Error(`bad delay handle ${id}`)
+    return d
+  }
+  const noise = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return (seed >>> 1) / 2147483648 - 1
+  }
+  const readDelay = (id: number, samples: number): number => {
+    const d = getDelay(id)
+    const sm = clamp(Number(samples), 0, d.max - 1)
+    let pos = d.ptr - sm
+    pos -= d.max * Math.floor(pos / d.max)
+    const i0 = Math.floor(pos)
+    const frac = pos - i0
+    const i1 = (i0 + 1) % d.max
+    return d.buf[i0]! * (1 - frac) + d.buf[i1]! * frac
+  }
+  const writeDelay = (id: number, x: number): number => {
+    const d = getDelay(id)
+    d.buf[d.ptr] = x
+    d.ptr = (d.ptr + 1) % d.max
+    return x
+  }
+  const delayInit = compiled.layout.delays.map((d, i) => `${d.name}: delayHandle(${i})`).join(", ")
+  const harness = `
+const p = ${JSON.stringify(params)}
+const d = { ${delayInit} }
+const ctxVal = { sr: ${SR}, bpm: 120, sidechainL: 0, sidechainR: 0 }
+const inL = ${JSON.stringify(inputL)}
+const inR = ${JSON.stringify(inputR)}
+const outL = []
+const outR = []
+for (let i = 0; i < ${inputL.length}; i++) {
+  const r = process(inL[i], inR[i], p, state, d, ctxVal)
+  outL.push(r[0])
+  outR.push(r[1])
+}
+return [outL, outR]
+`
+  const vm = Runtime.make({
+    limits: { timeoutMs: 10000, maxOutputBytes: 2_000_000 },
+    globals: () => ({
+      fract: Host.fn(([x]) => fract(Number(x))),
+      clamp: Host.fn(([x, lo, hi]) => clamp(Number(x), Number(lo), Number(hi))),
+      saw: Host.fn(([p, dt]) => saw(Number(p), Number(dt))),
+      square: Host.fn(([p, dt]) => square(Number(p), Number(dt))),
+      tri: Host.fn(([p, dt]) => tri(Number(p), Number(dt))),
+      noise: Host.fn(() => noise()),
+      adsr: Host.fn(() => 0),
+      readDelay: Host.fn(([id, n]) => readDelay(Number(id), Number(n))),
+      writeDelay: Host.fn(([id, x]) => writeDelay(Number(id), Number(x))),
+      delayHandle: Host.fn(([i]) => Number(i)),
+    }),
+  })
+  const res = await vm.execute(source + "\n" + harness)
+  if (!res.ok) throw new Error(`effect reference interpreter failed: ${res.error.message}`)
+  return res.value as [number[], number[]]
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
 }
 
 // ---- spectral distinctness ------------------------------------------------
