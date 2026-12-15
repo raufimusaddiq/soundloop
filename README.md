@@ -106,12 +106,17 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
 
 ```sh
 bun install
-bun test
+bun run typecheck
+bun run test:tear
 bun run compose studio/house.js house.mid
 ```
 
-Run these commands from the repository root with Bun 1.4+. The tests and MIDI
-example run without an audio device, FFmpeg or audio rendering. Edit `studio/house.js`
+Run these commands from the repository root with Bun 1.4+. The Tear models
+and MIDI example need no audio device or FFmpeg. `bun run test:tear` discovers
+`*.tear.ts` models and runs 100 trials each. For a failure, run the printed
+replay command with `bunx tear` and append `--twice` to check reproducibility.
+
+Edit `studio/house.js`
 to change the kick and bass patterns. The host validates the score, expands
 clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
 The first slice uses constant integer BPM, 4/4, 960 ticks per quarter and

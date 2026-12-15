@@ -112,13 +112,6 @@ the asset record (provenance shown in manifest/export). No asset store edits wer
 
 ## 3. Perf / tests
 
-`bun test studio/dsp/dsp.test.ts` covers compile errors/line:col, limits, loop-spelling
-equivalence, spawn/init work accounting, sandbox imports, determinism, param changes,
-polyphony/stealing/release, delay fractional read/write, effect sidechain,
-interpreter-equivalence (<1e-6 for fm_ep/wavefold_bass/reese/plucked_bell), generate assets,
-spectral distinctness of all 10 instrument patches, and FM EP 8-voice render correctness
-(renders, non-silent, deterministic — no wall-clock assertions).
-
 Wall-clock performance is an explicitly invoked benchmark, not part of the correctness
 suite: `bun run bench` runs `studio/dsp/bench.ts` (`8-voice FM EP, 1 s at 48 kHz`, best of 3,
 fails if ≥100 ms / <10× real time; ~35 ms on the dev machine).

@@ -162,7 +162,7 @@ start at zero on instantiation.
 
 ## Built-in JS reference
 
-In the interpreter, provide these globals (see `dsp.test.ts` `renderReference`):
+In the interpreter, provide these globals:
 `fract`, `clamp`, `saw`, `square`, `tri`, `noise`, `adsr`, `readDelay`, `writeDelay`,
 `delayHandle` (harness helper for delay ids). State is the `state` object; params are resolved
 numeric values; `Math` comes from PsychoScript. `adsr` in the reference harness receives the

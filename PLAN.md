@@ -69,7 +69,7 @@ template songs were removed at the producer's request; the taste guide is
 principles-only. See `IMPROVEMENTS.md` Status for done/partial/deferred items
 and the pending six-brief rerun + producer listening review.
 
-Run `bun test` for the local suite without audio playback or bouncing. The
+Run `bun run test:tear` for the local models without audio playback. The
 separate `bun run render` demo uses PsychoScript for the score,
 render decisions, measurement-driven gain correction and rollback checks.
 Bun exposes bounded host calls. FFmpeg is the baseline renderer. This demo

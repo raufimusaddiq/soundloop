@@ -19,8 +19,8 @@ and asset IDs — no shell, no plugin loading.
   `script` return JSON Schema; unknown fields are rejected. `device {}` lists
   stock device types, params and summaries; unknown types error with
   `UNKNOWN_DEVICE`. Never guess names.
-- Checks: `bun run typecheck` and `bun test`. To skip even SVG generation,
-  exclude `studio/visual.test.ts`. Never bounce or monitor without a request.
+- Checks: `bun run typecheck` and `bun run test:tear`. Never bounce or monitor
+  a user's project without a request.
 - Musical time: bars start at 1; ranges exclude the end. Integer ticks, 960
   per quarter note; a note's `at` is relative to its pattern. The current
   score supports constant tempo and 4/4.

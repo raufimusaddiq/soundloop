@@ -114,7 +114,6 @@ license included at `vendor/clap/LICENSE`.
 | `state.ts` | `captureState`, `restoreState`, `stateHash`, `storeStateObject`, `readStateObject` (sha256 content-addressed) |
 | `freeze.ts` | `renderPlugin`, `renderPluginChain`, `stereoDigest`, `checkDeterminism` |
 | `score.ts` | score-side plugin device contract validator + automation helpers |
-| `plugins.test.ts` | tests (skip cleanly when gcc is absent) |
 
 ## Integration API
 
