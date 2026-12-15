@@ -7,7 +7,7 @@ import { buildPlugins } from "./plugins/build.ts"
 import { hashBinaryFile } from "./plugins/resolve.ts"
 import { decodeWav } from "./wav.ts"
 
-type TrackId = "lead" | "solo"
+type TrackId = "lead" | "solo" | "pad"
 type FreezeAction =
   | { op: "freeze"; track: TrackId; base: string; requestId: string }
   | { op: "thaw"; track: TrackId; base: string; requestId: string }
@@ -21,10 +21,12 @@ type Act = FreezeAction
 type Reply =
   | { ok: true; action: Act; result: unknown }
   | { ok: false; action: Act; error: string; code: string | null }
-interface Snap { head: string; score: any; missingAssets: string[]; recallMaxDiff: number | null }
+interface Snap { head: string; score: any; missingAssets: string[]; recallMaxDiff: number | null; until: number; defaultMaxDiff: number | null }
 interface App {
   root: string; host: Soundloop; session: string
   initialLead: [Float32Array, Float32Array]
+  initialDefault: [Float32Array, Float32Array]
+  initialUntil: number
 }
 interface PreThaw {
   automation: string[]; sends: string[]
@@ -55,6 +57,13 @@ async function renderLead(app: { root: string; host: Soundloop; session: string 
   const out = await app.host.call("bounce", {
     session: app.session, tap: "lead", format: "float32", untilFrame: RENDER_UNTIL_FRAME,
   }) as { id: string }
+  const bytes = readFileSync(join(app.root, "sessions", app.session, "exports", `${out.id}.wav`))
+  const wav = decodeWav(bytes)
+  return [wav.channels[0]!, wav.channels[1] ?? wav.channels[0]!]
+}
+
+async function renderDefault(app: { root: string; host: Soundloop; session: string }): Promise<[Float32Array, Float32Array]> {
+  const out = await app.host.call("bounce", { session: app.session, format: "float32" }) as { id: string }
   const bytes = readFileSync(join(app.root, "sessions", app.session, "exports", `${out.id}.wav`))
   const wav = decodeWav(bytes)
   return [wav.channels[0]!, wav.channels[1] ?? wav.channels[0]!]
@@ -166,7 +175,13 @@ async function openProject(opts: ProjectOptions) {
       replace,
     })
     const base = { root, host: sl, session: created.session }
-    return { ...base, initialLead: await renderLead(base) }
+    const { untilFrame } = await sl.call("plan", { session: created.session }) as { untilFrame: number }
+    return {
+      ...base,
+      initialLead: await renderLead(base),
+      initialDefault: await renderDefault(base),
+      initialUntil: untilFrame,
+    }
   } catch (e) {
     rmSync(root, { recursive: true, force: true })
     throw e
@@ -225,8 +240,11 @@ function makeHost(opts: ProjectOptions) {
         .filter((a: any) => !existsSync(join(app.root, "sessions", app.session, "assets", a.hash)))
         .map((a: any) => a.id)
       const lead = score.tracks.find((t: any) => t.id === "lead")
+      const anyFrozen = (score.tracks as any[]).some((t) => t.frozen)
       const recallMaxDiff = lead?.frozen ? maxDiff(app.initialLead, await renderLead(app)) : null
-      return { head: revision, score, missingAssets, recallMaxDiff }
+      const defaultMaxDiff = anyFrozen ? maxDiff(app.initialDefault, await renderDefault(app)) : null
+      const { untilFrame } = await app.host.call("plan", { session: app.session }) as { untilFrame: number }
+      return { head: revision, score, missingAssets, recallMaxDiff, until: untilFrame, defaultMaxDiff }
     },
     close(app) {
       rmSync(app.root, { recursive: true, force: true })
@@ -488,3 +506,110 @@ export default roundTrip("freeze-thaw-roundtrip", 2.5)
 export const latency72 = roundTrip("freeze-thaw-latency-72", 1.5)
 export const clapFixture = roundTrip("freeze-thaw-clap-latency", 2.5, { plugin: true })
 export const editOrder = roundTrip("freeze-edit-preserves-order", 2.5, { orderModel: true })
+
+// Gate 6 regression: freeze/thaw must not move the default bounce window
+// (scoreEnd + tails) or the master audio. The synth rings with a 50 ms tail
+// and the note end is off the frame grid, so both the baked tail and tick
+// rounding would show as drift. Freezes the ducked CLAP track and its key
+// track, then thaws both.
+async function openDurationProject() {
+  const root = mkdtempSync(join(tmpdir(), "soundloop-freeze-duration-"))
+  try {
+    installPluginFixture(root)
+    const sl = new Soundloop(root)
+    const created = await sl.call("create", {}) as { session: string; revision: string }
+    const synthParams = { waveform: "sine", attackS: 0, decayS: 0, sustain: 1, releaseS: 0.05 }
+    await sl.call("edit", {
+      session: created.session, base: created.revision, requestId: "init",
+      remove: [{ kind: "track", id: "main" }],
+      replace: [
+        { kind: "pattern", id: "p", length: 64, notes: [{ id: "n", at: 0, duration: 63, pitch: 60, velocity: 100 }] },
+        { kind: "pattern", id: "pp", length: 64, notes: [{ id: "m", at: 0, duration: 63, pitch: 55, velocity: 100 }] },
+        { kind: "device", id: "synth", type: "stock.synth", params: synthParams },
+        { kind: "device", id: "plug", type: "plugin", plugin: "clap:soundloop.testgain", params: {} },
+        { kind: "device", id: "duck", type: "stock.compressor", key: { track: "pad", tap: "postInsert" },
+          params: { thresholdDbfs: -36, ratio: 8, attackMs: 0 } },
+        { kind: "device", id: "lim", type: "stock.limiter", params: { lookaheadMs: 2.5, inputGainDb: 0, ceilingDbtp: 0, releaseMs: 100 } },
+        { kind: "device", id: "fx", type: "stock.gain", params: { trimDb: 0 } },
+        { kind: "device", id: "pad-synth", type: "stock.synth", params: synthParams },
+        { kind: "track", id: "lead", name: "Lead", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] },
+        { kind: "track", id: "pad", name: "Pad", clips: [{ pattern: "pp", at: 0, repeats: 1, transpose: 12 }] },
+        { kind: "chain", id: "c-lead", owner: "lead", order: ["synth", "plug", "duck", "lim", "fx"] },
+        { kind: "chain", id: "c-pad", owner: "pad", order: ["pad-synth"] },
+      ],
+    })
+    const base = { root, host: sl, session: created.session }
+    const { untilFrame } = await sl.call("plan", { session: created.session }) as { untilFrame: number }
+    return {
+      ...base,
+      initialLead: await renderLead(base),
+      initialDefault: await renderDefault(base),
+      initialUntil: untilFrame,
+    }
+  } catch (e) {
+    rmSync(root, { recursive: true, force: true })
+    throw e
+  }
+}
+
+function durationHost() {
+  return host<App, Act, Reply, Snap>({
+    open: openDurationProject,
+    async act(app, a) {
+      try {
+        const fa = a as Extract<Act, { op: "freeze" | "thaw" }>
+        const result = await app.host.call(fa.op, {
+          session: app.session, base: fa.base, requestId: fa.requestId, track: fa.track,
+        })
+        return { ok: true, action: a, result }
+      } catch (e) {
+        const err = e as { code?: string; message?: string }
+        return { ok: false, action: a, error: String(err.message ?? e), code: err.code ?? null }
+      }
+    },
+    async observe(app) {
+      const { revision, score } = await app.host.call("read", { session: app.session }) as { revision: string; score: any }
+      const anyFrozen = (score.tracks as any[]).some((t) => t.frozen)
+      const { untilFrame } = await app.host.call("plan", { session: app.session }) as { untilFrame: number }
+      const defaultMaxDiff = anyFrozen ? maxDiff(app.initialDefault, await renderDefault(app)) : null
+      return { head: revision, score, missingAssets: [], recallMaxDiff: null, until: untilFrame, defaultMaxDiff }
+    },
+    close(app) {
+      rmSync(app.root, { recursive: true, force: true })
+    },
+  })
+}
+
+function durationRoundTrip(id: string) {
+  const project = durationHost()
+  return test<Act, Record<string, never>, { project: typeof project }>({
+    id,
+    maxSteps: 4,
+    hosts: { project },
+    state: () => ({}),
+    choices(w): Choice<Act>[] {
+      const head = w.snapshots.project.head
+      const lead = w.snapshots.project.score.tracks.find((t: any) => t.id === "lead")
+      const pad = w.snapshots.project.score.tracks.find((t: any) => t.id === "pad")
+      if (!lead?.frozen && !pad?.frozen)
+        return [choice<Act>({ op: "freeze", track: "lead", base: head, requestId: "" }, 2)]
+      if (lead?.frozen && !pad?.frozen)
+        return [choice<Act>({ op: "freeze", track: "pad", base: head, requestId: "" }, 2)]
+      if (lead?.frozen && pad?.frozen)
+        return [choice<Act>({ op: "thaw", track: "lead", base: head, requestId: "" }, 2)]
+      return [choice<Act>({ op: "thaw", track: "pad", base: head, requestId: "" }, 2)]
+    },
+    act(w, a) {
+      w.hosts.project.send({ ...a, requestId: `req-${w.step}` })
+    },
+    check(w) {
+      const snap = w.snapshots.project as Snap
+      expect(snap.until, "default-until-stable").toEqual(w.apps.project.initialUntil)
+      if (snap.defaultMaxDiff !== null)
+        assert(snap.defaultMaxDiff < 1e-6, "frozen-master-audio-identical",
+          `max sample diff after freeze ${snap.defaultMaxDiff}`)
+    },
+  })
+}
+
+export const durationStable = durationRoundTrip("freeze-default-duration")

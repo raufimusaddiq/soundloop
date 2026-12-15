@@ -15,6 +15,15 @@ tools/call); fast bounces (~10 s for 60 s audio); precise device range errors.
 
 ## Final gate review outcome
 
+**Gate 6 preparation (`989d015` + freeze-window fixes):** Opus gate 5 measured
+the default length drifting 90,011 → 90,503 frames across a freeze. `freeze`
+now records the arrangement end (`endTick`) and the baked asset's audible tail
+(`bakedTailMs`, measured from the rendered asset); `bouncePlan` clamps the
+frozen-pattern note to `endTick` and counts the baked tail once, so the
+default window and master audio survive freeze and thaw. Keyed chains freeze
+(gate 5 fix verified with the ducked and key-track probes). Regression:
+`freeze-default-duration` in studio/freeze.tear.ts.
+
 **Claude Opus gate 5 (`40b1ed1`): PASS WITH CONDITIONS.** Opus verified the
 Gate 4 corrections. The following changes were made *after* that review:
 

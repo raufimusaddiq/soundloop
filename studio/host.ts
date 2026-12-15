@@ -24,7 +24,7 @@ import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { canonical, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportProject } from "./session.ts"
-import { PPQ } from "./score.ts"
+import { PPQ, expandScore, tickToFrame } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { contactSheet } from "./visual.ts"
 import { critiqueScore } from "./critique.ts"
@@ -861,6 +861,21 @@ export class Soundloop {
     const assetHash = digest(wav)
     const frames = channels[0].length
     const ticks = Math.max(1, Math.ceil((frames * PPQ * score.bpm) / (60 * sr)))
+    // The asset rings on past the last note with the chain tail and any baked
+    // incoming-send cascade. Measure that audible tail (last frame with signal)
+    // so a later bounce rebuilds the same default window: the frozen-pattern
+    // note clamps to endTick and bakedTailMs is counted once, instead of the
+    // baked tail being applied twice.
+    const trackNotes = expandScore(score).find((e) => e.id === trackId)?.notes ?? []
+    const endTick = trackNotes.reduce((m, n) => Math.max(m, n.at + n.duration), 0)
+    const endTickFrame = tickToFrame(endTick, score.bpm, sr)
+    let lastLoud = 0
+    for (let i = frames - 1; i >= 0; i--) {
+      let peak = 0
+      for (const ch of channels) peak = Math.max(peak, Math.abs(ch[i]!))
+      if (peak > 1e-6) { lastLoud = i; break }
+    }
+    const bakedTailMs = (Math.max(0, lastLoud + 1 - endTickFrame) * 1000) / sr
     if (ticks > 0x0fffffff) throw Error(`frozen track ${trackId} is too long for one pattern (${ticks} ticks)`)
     let patternId = `frozen-${trackId}`
     while (score.patterns.some((x) => x.id === patternId)) patternId += "-x"
@@ -902,6 +917,8 @@ export class Soundloop {
       sampler: samplerId,
       asset: assetHash,
       pattern: patternId,
+      endTick,
+      bakedTailMs,
       clips: structuredClone(track.clips),
       ...(track.gainDb !== undefined ? { gainDb: track.gainDb } : {}),
       ...(track.pan !== undefined ? { pan: track.pan } : {}),

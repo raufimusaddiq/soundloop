@@ -25,6 +25,12 @@ export interface FrozenTrack {
   sampler: string
   asset: string
   pattern: string
+  // Pre-freeze arrangement end (last note end tick) and the tail the baked
+  // asset carries past it. A later bounce clamps the frozen-pattern note to
+  // endTick and counts bakedTailMs once, so the default window survives
+  // freeze/thaw instead of re-counting the baked tail.
+  endTick?: number
+  bakedTailMs?: number
   clips: Clip[]
   gainDb?: number
   pan?: number

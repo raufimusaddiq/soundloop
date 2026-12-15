@@ -145,9 +145,32 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   let scoreEnd = 0
   const tracks: PlanTrack[] = []
   const implicitTail = new Map<string, number>()
+  // A frozen pattern's single note spans the baked asset (arrangement plus
+  // tail). Its tick end would re-count the baked tail, so notes coming from
+  // the frozen pattern clamp to the pre-freeze arrangement end instead.
+  const frozenEnds = new Map<string, { endTick: number; ends: Set<number> }>()
+  for (const t of score.tracks) {
+    const f = t.frozen
+    if (f === undefined || f.endTick === undefined) continue
+    const pat = (score.patterns ?? []).find((p) => p.id === f.pattern)
+    if (pat === undefined) continue
+    const ends = new Set<number>()
+    for (const clip of t.clips)
+      if (clip.pattern === f.pattern)
+        for (let r = 0; r < clip.repeats; r++)
+          for (const n of pat.notes)
+            ends.add(clip.at + r * pat.length + n.at + n.duration)
+    frozenEnds.set(t.id, { endTick: f.endTick, ends })
+  }
   for (const et of expanded) {
     const node = nodeById.get(et.id)!
-    for (const n of et.notes) scoreEnd = Math.max(scoreEnd, tickToFrame(n.at + n.duration, score.bpm, sampleRate))
+    const fz = frozenEnds.get(et.id)
+    for (const n of et.notes) {
+      const end = fz !== undefined && fz.ends.has(n.at + n.duration)
+        ? Math.min(n.at + n.duration, fz.endTick)
+        : n.at + n.duration
+      scoreEnd = Math.max(scoreEnd, tickToFrame(end, score.bpm, sampleRate))
+    }
     const track = trackById.get(et.id)!
     const chainInst = chainInstrument(track, score, pluginOpts)
     const instrument = chainInst ?? (et.notes.length ? defaultInstrument(et.id) : null)
@@ -175,7 +198,12 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
     let best = 0
     for (const e of outEdges.get(id) ?? [])
       if (e.active) best = Math.max(best, tailThrough(e.to))
-    const total = n.tailMs + (implicitTail.get(id) ?? 0) + best
+    // A frozen track's asset still rings with its baked tail; the sampler's
+    // own tail spec is zero, so the baked tail is the node's tail while frozen.
+    const baked = trackById.get(id)?.frozen?.bakedTailMs
+    const own = baked !== undefined ? Math.max(baked, n.tailMs + (implicitTail.get(id) ?? 0))
+      : n.tailMs + (implicitTail.get(id) ?? 0)
+    const total = own + best
     afterTail.set(id, total)
     return total
   }

@@ -70,8 +70,9 @@ See [the agent skill](skills/soundloop/SKILL.md) for production playbooks.
   Scanning alone does not establish determinism. On `NONDETERMINISTIC_MULTIPASS`,
   freeze affected instrument tracks first (including any keyed compression),
   or use `master` with `maxIterations: 1` for a single measurement attempt.
-  `thaw` restores live processing. For equal-length exports before and after
-  freeze, specify the same `untilFrame` because estimated tails can change.
+  `thaw` restores live processing. The default export length survives
+  freeze/thaw (the baked tail is counted once); pass an explicit `untilFrame`
+  only to override the window.
 - Custom sound and analysis: `dsl` compile-checks PsychoScript DSP source,
   `patches`/`patch` list and return reference DSP patches, and `generate` runs
   confined generator code into a WAV asset. `mix`, `timbre`, `palette`,
