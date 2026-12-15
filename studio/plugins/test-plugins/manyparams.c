@@ -1,5 +1,5 @@
 /* manyparams.c — passthrough CLAP effect with 70 parameters (tests unpaged metadata).
- * Param 70 (readonly, default 0) is a check-mode switch: at >= 0.5 the plugin
+ * Param 3 (writable, not automatable, default 0) is a check-mode switch: at >= 0.5 the plugin
  * stops being passthrough and renders the automation it receives, so tests can
  * observe event offsets, values and notes in the audio itself. */
 #include <stdint.h>
@@ -11,7 +11,7 @@
 
 #define PLUGIN_ID "soundloop.manyparams"
 #define PARAM_COUNT 70u
-#define CHECK_PARAM_IDX 69u   /* param id 70: check-mode switch */
+#define CHECK_PARAM_IDX 2u   /* param id 3: check-mode switch */
 #define GAIN_PARAM_ID 1u      /* check-mode gain driver (0..100 native) */
 #define NOTE_LEVEL 0.01       /* output added per active note in check mode */
 
@@ -34,7 +34,7 @@ static const clap_plugin_descriptor_t desc = {
   .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY, NULL },
 };
 
-/* Param 70 defaults to 0 (check mode off) so untouched callers stay passthrough. */
+/* Param 3 defaults to 0 (check mode off) so untouched callers stay passthrough. */
 static double default_of(uint32_t idx) { return idx == CHECK_PARAM_IDX ? 0 : (double)idx; }
 static void reset_values(Many *m) {
   for (uint32_t i = 0; i < PARAM_COUNT; i++) m->values[i] = default_of(i);
@@ -140,7 +140,7 @@ static bool CLAP_ABI params_info(const clap_plugin_t *plugin, uint32_t idx, clap
   memset(info, 0, sizeof(*info));
   info->id = idx + 1u;
   info->flags = 0;
-  if (idx != 2u) info->flags |= CLAP_PARAM_IS_AUTOMATABLE;
+  if (idx != CHECK_PARAM_IDX) info->flags |= CLAP_PARAM_IS_AUTOMATABLE;
   if (idx % 10u == 9u) info->flags |= CLAP_PARAM_IS_STEPPED;
   if (idx == PARAM_COUNT - 1) info->flags |= CLAP_PARAM_IS_READONLY;
   snprintf(info->name, sizeof(info->name), "Param %u", idx + 1u);

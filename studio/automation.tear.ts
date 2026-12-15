@@ -311,12 +311,12 @@ const dense = host<Record<string, never>, DenseAction, {
       // Phase 1: check mode on. The plugin must render the automation on the
       // plugin input timeline; a dense storm also splits into sub-block
       // requests, so boundaries are exercised on every generated case.
-      device.setParam("70", 1)
+      device.setParam("3", 1)
       const checked = [left.slice(), right.slice()]
       device.process(checked[0]!, checked[1]!, { paramEvents, events })
       const blocks = device.telemetry().blocks
       // Phase 2: default passthrough preserved for callers.
-      device.setParam("70", 0)
+      device.setParam("3", 0)
       device.process(left, right, { paramEvents, events })
       let limit = ""
       try {

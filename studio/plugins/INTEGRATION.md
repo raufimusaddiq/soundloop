@@ -98,7 +98,7 @@ license included at `vendor/clap/LICENSE`.
 | `host/protocol-test.c` | sanitizer-backed protocol tests for `make sanitize` |
 | `test-plugins/testsynth.c` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
 | `test-plugins/testgain.c` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
-| `test-plugins/manyparams.c` | `soundloop.manyparams` passthrough effect with 70 params (Unpaged metadata test); param 70 = check-mode switch (see below) |
+| `test-plugins/manyparams.c` | `soundloop.manyparams` passthrough effect with 70 params (Unpaged metadata test); param 3 = check-mode switch (see below) |
 | `test-plugins/crash.c` | `soundloop.crash` passthrough; param crash(1)=1 segfaults, hang(2)=1 spins forever |
 | `test-plugins/scancrash.c` | `soundloop.scancrash` segfaults during `init` for blocklist tests |
 | `test-plugins/badlayout.c` | `soundloop.badlayout.*` unsupported port layouts (2 inputs, 6 channels) |
@@ -249,14 +249,14 @@ including notes and parameters. Dense ramps split at frame boundaries without
 dropping values. More than 1,024 events at one frame or 4,096 outstanding
 note-offs raises `PLUGIN_EVENT_LIMIT`.
 
-Check-mode fixture (`soundloop.manyparams`): param 70 (readonly, range 0..1,
+Check-mode fixture (`soundloop.manyparams`): param 3 (writable, non-automatable, range 0..1,
 default 0) switches the plugin from passthrough to rendering its automation,
 so tests observe event offsets, values and notes in the audio. At `>= 0.5`
 the plugin applies param 1 as gain (`value / 100`) sampled at each
 `CLAP_EVENT_PARAM_VALUE` offset on the block's input timeline (before the
 first event, the flushed value), and adds `0.01` per active note between its
 `NOTE_ON` and matching `NOTE_OFF` (per-key levels persist across blocks).
-Default callers never set param 70 and keep exact passthrough.
+Default callers never set param 3 and keep exact passthrough.
 
 `params` accepts CLAP native values keyed by param ID string; unknown IDs throw
 `PluginError { code: "NOT_FOUND" }`. Precedence on creation: saved `state` is
