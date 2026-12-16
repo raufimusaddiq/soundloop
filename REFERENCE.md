@@ -339,20 +339,35 @@ produces `.m4a`, `mp3` produces `.mp3`), required `ceilingDbtp` and optional
 for `SOUNDLOOP_FFMPEG` or `PATH` at call time and without a binary `encode`
 fails with recoverable `FFMPEG_UNAVAILABLE` without publishing anything.
 Each FFmpeg invocation has a 15 s timeout; set `SOUNDLOOP_FFMPEG_TIMEOUT_MS`
-to an integer from 50 to 300000 ms to override it. The encoder decodes the
-candidate and verifies sample rate/channels, decoded true peak against
-`ceilingDbtp`, integrated loudness within ±0.5 LU of `targetLufs` when
-requested, and codec padding: decoded frames must be at least the source
-length and no more than 2048 frames longer for AAC or 2304 longer for MP3
-(truncation fails). Up to 4 attempts apply gain correction when limits are
-missed; if limits remain unmet it throws `CODEC_LIMITS_UNMET` without
+to an integer from 50 to 300000 ms to override it. Sources whose true peak
+exceeds 0 dBFS are preattenuated before the first encode to at most -1 dBTP
+(or 0.1 dB below a lower requested ceiling) so >0 dBFS input never clips
+inside the encoder. The encoder decodes the candidate and verifies sample
+rate/channels, decoded true peak against `ceilingDbtp`, integrated loudness
+within ±0.5 LU of `targetLufs` when requested, codec padding (decoded frames
+must be at least the source length and no more than 2048 frames longer for
+AAC or 2304 longer for MP3; truncation fails), and signal alignment.
+Alignment is measured on the decoded PCM vs the staged source by bounded FFT
+normalized cross-correlation (±4096 frames over up to 4 active 4096-frame
+windows) and reported as `report.alignment`: `status` `measured` or
+`ambiguous`, `lagFrames`/`lagMs` (positive means decoded is delayed),
+`confidence` (normalized correlation peak), `zeroLagCorrelation`,
+`runnerUpCorrelation`, `ok`/`aligned`, and `reason`. Silence/too-quiet input,
+correlation below 0.5, or competing periodic peaks within 0.03 of the best
+peak are reported `ambiguous` (lag/confidence null) and do not fail; a
+reliably measured non-zero lag throws `CODEC_TIMING_MISMATCH` and publishes
+nothing. `checks.timing` requires both padding and alignment; each
+`history` attempt records `alignmentOk`. Up to 4 attempts apply gain
+correction when peak/loudness limits are missed, growing the peak retry
+margin (0.1 dB doubling up to 1 dB) while never trading the peak ceiling for
+loudness; if limits remain unmet it throws `CODEC_LIMITS_UNMET` without
 returning bytes. Supported sample rates are AAC 7350–96000 Hz and MP3
 8000–48000 Hz (the standard rates listed by `SUPPORTED_SAMPLE_RATES`);
 bitrate defaults to 192 kbps. The result carries the original `source`,
 compressed artifact `id`/`name`, `size` and `report` (attempts/history,
-decoded loudness/peak, timing/padding and checks). A compressed file does
-not satisfy or advance the WAV delivery checks; verify decoded measurements
-separately because encoding changes peaks and loudness. `artifact-path`
+decoded loudness/peak, timing/padding, alignment and checks). A compressed
+file does not satisfy or advance the WAV delivery checks; verify decoded
+measurements separately because encoding changes peaks and loudness. `artifact-path`
 resolves `wav`, `mid`, `svg`, `png`, `json`, `dawproject`, `m4a`, `mp3` and
 `zip` artifacts.
 

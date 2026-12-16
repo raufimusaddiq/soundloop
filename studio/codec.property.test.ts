@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  encodeVerified, LUFS_TOLERANCE, MAX_CODEC_ATTEMPTS, SUPPORTED_SAMPLE_RATES,
+  encodeVerified, LUFS_TOLERANCE, MAX_CODEC_ATTEMPTS, measureAlignment, SUPPORTED_SAMPLE_RATES,
   type EncodeVerifiedOptions,
 } from "./codec.ts"
 
@@ -52,6 +52,65 @@ async function rejection(p: Promise<unknown>): Promise<{ code?: string; details?
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true } catch { return false }
 }
+
+function nonPeriodic(frames: number, amp = 0.2, seed = 0x5a17): Float32Array[] {
+  const left = new Float32Array(frames), right = new Float32Array(frames)
+  let s = seed >>> 0
+  const next = (): number => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0
+    return (s / 0x1_0000_0000) * 2 - 1
+  }
+  for (let i = 0; i < frames; i++) {
+    left[i] = amp * (0.7 * next() + 0.3 * Math.sin((2 * Math.PI * 180 * i) / SR) * (0.5 + 0.5 * Math.sin((2 * Math.PI * 3 * i) / SR)))
+    right[i] = amp * (0.7 * next() + 0.3 * Math.sin((2 * Math.PI * 270 * i) / SR) * (0.5 + 0.5 * Math.sin((2 * Math.PI * 2 * i) / SR)))
+  }
+  return [left, right]
+}
+
+test("synthetic silence, periodic and unrelated signals are ambiguous, not shifted", () => {
+  const n = SR
+  const silent = measureAlignment([new Float32Array(n)], [new Float32Array(n + 500)], SR)
+  expect(silent).toMatchObject({
+    status: "ambiguous", measurable: false, ambiguous: true, ok: true,
+    lagFrames: null, lagMs: null, confidence: null, reason: "silence_or_too_quiet",
+  })
+  const sine = Float32Array.from({ length: n }, (_, i) => 0.2 * Math.sin((2 * Math.PI * 440 * i) / SR))
+  const delayedSine = Float32Array.from({ length: n + 500 }, (_, i) => i < n ? sine[i]! : 0)
+  const periodic = measureAlignment([sine], [delayedSine], SR)
+  expect(periodic).toMatchObject({
+    status: "ambiguous", measurable: false, ambiguous: true, ok: true,
+    lagFrames: null, lagMs: null, confidence: null, reason: "periodic_or_competing_peaks",
+  })
+  const unrelated = nonPeriodic(n, 0.2, 88)[0]!
+  const other = nonPeriodic(n + 500, 0.2, 99)[0]!
+  const uncorrelated = measureAlignment([unrelated], [other], SR)
+  expect(uncorrelated.status).toBe("ambiguous")
+  expect(uncorrelated.ok).toBe(true)
+  expect(uncorrelated.confidence).toBeNull()
+  expect(measureAlignment([unrelated.subarray(0, 32)], [unrelated.subarray(0, 32)], SR).reason).toBe("too_short")
+})
+
+propTest("synthetic known lags are measured with confidence and flagged when shifted", { maxRuns: 20 }, property(
+  gen.int({ min: -600, max: 600 }), (lag) => {
+    const n = SR + 137
+    const [source] = nonPeriodic(n, 0.25, 0x1234 + Math.abs(lag))
+    const decoded = new Float32Array(n + 700)
+    for (let i = 0; i < decoded.length; i++) {
+      const j = i - lag
+      decoded[i] = j >= 0 && j < n ? source![j]! : 0
+    }
+    const a = measureAlignment([source!], [decoded], SR)
+    expect(a.status).toBe("measured")
+    expect(a.measurable).toBe(true)
+    expect(a.ambiguous).toBe(false)
+    expect(a.lagFrames).toBe(lag)
+    expect(a.lagMs).toBe(+((lag * 1000) / SR).toFixed(3))
+    expect(a.confidence).not.toBeNull()
+    expect(a.confidence!).toBeGreaterThan(0.9)
+    expect(a.aligned).toBe(lag === 0)
+    expect(a.ok).toBe(lag === 0)
+    expect(a.reason).toBe(lag === 0 ? null : "signal_shifted")
+  }))
 
 test("validates inputs and options without ffmpeg", async () => {
   const ok = mono(128, 0.1)
@@ -148,6 +207,131 @@ posixTest("ffmpeg timeout kills and reaps the child, bounding retained stderr", 
     rmSync(dir, { recursive: true, force: true })
   }
   expect(codecTemps()).toEqual(before)
+})
+
+realTest("overscaled +3.3 dBFS source converges to the requested ceiling for AAC and MP3", async () => {
+  const amp = 10 ** (3.3 / 20)
+  const frames = SR * 2 + 137
+  for (const format of ["aac", "mp3"] as const) {
+    const channels = stereo(frames, amp)
+    const before = codecTemps()
+    const result = await encodeVerified(channels, SR, { format, ceilingDbtp: -1, bitrateKbps: 192 })
+    const r = result.report
+    expect(r.passed).toBe(true)
+    expect(r.attempts).toBeGreaterThanOrEqual(1)
+    expect(r.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+    expect(r.history[0]!.gainDb).toBeLessThan(-3)
+    expect(r.gainDb).toBeLessThan(-3)
+    expect(r.truePeakDbtp).not.toBeNull()
+    expect(r.truePeakDbtp!).toBeLessThanOrEqual(-1)
+    expect(r.truePeakHeadroomDb!).toBeGreaterThanOrEqual(0)
+    expect(r.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+    expect(codecTemps()).toEqual(before)
+  }
+})
+
+realTest("overscaled source respects requested LUFS without violating ceiling", async () => {
+  const amp = 10 ** (3.3 / 20)
+  const frames = SR * 2 + 137
+  for (const format of ["aac", "mp3"] as const) {
+    const before = codecTemps()
+    const result = await encodeVerified([mono(frames, amp, 440)], SR, {
+      format, ceilingDbtp: -1, targetLufs: -12, bitrateKbps: 192,
+    })
+    const r = result.report
+    expect(r.passed).toBe(true)
+    expect(r.truePeakDbtp!).toBeLessThanOrEqual(-1)
+    expect(r.integratedLufs).not.toBeNull()
+    expect(Math.abs(r.integratedLufs! - (-12))).toBeLessThanOrEqual(LUFS_TOLERANCE + 1e-6)
+    expect(r.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+    expect(codecTemps()).toEqual(before)
+  }
+})
+
+realTest("real AAC and MP3 decodes measure zero alignment lag on non-periodic audio", async () => {
+  const frames = SR * 2 + 137
+  for (const format of ["aac", "mp3"] as const) {
+    const before = codecTemps()
+    const result = await encodeVerified(nonPeriodic(frames), SR, { format, ceilingDbtp: -1, bitrateKbps: 192 })
+    const a = result.report.alignment
+    expect(a.status).toBe("measured")
+    expect(a.measurable).toBe(true)
+    expect(a.ambiguous).toBe(false)
+    expect(a.lagFrames).toBe(0)
+    expect(a.lagMs).toBe(0)
+    expect(a.confidence).not.toBeNull()
+    expect(a.confidence!).toBeGreaterThan(0.5)
+    expect(a.ok).toBe(true)
+    expect(result.report.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+    expect(codecTemps()).toEqual(before)
+  }
+})
+
+const ffmpegAvailablePosix = ffmpegAvailable && process.platform !== "win32"
+const realShiftTest = ffmpegAvailablePosix ? test : test.skip
+
+realShiftTest("reliably shifted decoded audio fails timing without publishing for AAC and MP3", async () => {
+  const configuredBin = process.env.SOUNDLOOP_FFMPEG?.trim()
+  const realFfmpeg = configuredBin
+    ? (configuredBin.includes("/") || configuredBin.includes("\\") || configuredBin.includes(":") ? configuredBin : Bun.which(configuredBin))
+    : Bun.which("ffmpeg")
+  expect(realFfmpeg).not.toBeNull()
+  const dir = mkdtempSync(join(tmpdir(), "soundloop-shift-wrapper-"))
+  const wrapper = join(dir, "shift-ffmpeg")
+  const shifter = join(dir, "shift.ts")
+  const shiftLag = 137
+  const quote = (s: string): string => `'${s.replaceAll("'", "'\\''")}'`
+  const wavModule = join(process.cwd(), "studio", "wav.ts")
+  writeFileSync(shifter, [
+    `import { readFileSync, writeFileSync } from "node:fs"`,
+    `import { decodeWav, encodeWav } from ${JSON.stringify(wavModule)}`,
+    `const path = process.argv[2]!`,
+    `const lag = Number(process.argv[3])`,
+    `const wav = decodeWav(new Uint8Array(readFileSync(path)))`,
+    `const out = wav.channels.map((ch) => { const shifted = new Float32Array(ch.length + lag); shifted.set(ch, lag); return shifted })`,
+    `writeFileSync(path, encodeWav(out, wav.info!.sampleRate, "float32"))`,
+    "",
+  ].join("\n"))
+  writeFileSync(wrapper, [
+    "#!/bin/sh",
+    "last=''",
+    'for arg in "$@"; do last="$arg"; done',
+    'case "$last" in',
+    "  *decoded.wav)",
+    `    ${quote(realFfmpeg!)} "$@" || exit $?`,
+    `    exec ${quote(process.execPath)} ${quote(shifter)} "$last" ${shiftLag}`,
+    "    ;;",
+    "  *)",
+    `    exec ${quote(realFfmpeg!)} "$@"`,
+    "    ;;",
+    "esac",
+    "",
+  ].join("\n"))
+  chmodSync(wrapper, 0o755)
+  const previousFfmpeg = process.env.SOUNDLOOP_FFMPEG
+  try {
+    for (const format of ["aac", "mp3"] as const) {
+      process.env.SOUNDLOOP_FFMPEG = wrapper
+      const before = codecTemps()
+      const err = await rejection(encodeVerified([nonPeriodic(SR * 2 + 137)[0]!], SR, {
+        format, ceilingDbtp: -1, bitrateKbps: 128,
+      }))
+      expect(err.code).toBe("CODEC_TIMING_MISMATCH")
+      expect(err.details?.actual?.lagFrames).toBe(shiftLag)
+      expect(err.details?.actual?.confidence).toBeGreaterThan(0.5)
+      const report = err.details?.report
+      expect(report.passed).toBe(false)
+      expect(report.checks.timing).toBe(false)
+      expect(report.alignment).toMatchObject({
+        status: "measured", lagFrames: shiftLag, ok: false, reason: "signal_shifted",
+      })
+      expect(codecTemps()).toEqual(before)
+    }
+  } finally {
+    if (previousFfmpeg === undefined) delete process.env.SOUNDLOOP_FFMPEG
+    else process.env.SOUNDLOOP_FFMPEG = previousFfmpeg
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 realTest("AAC deliverable decodes back to verified LUFS, true peak and timing", async () => {

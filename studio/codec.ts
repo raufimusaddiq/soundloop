@@ -30,6 +30,7 @@ export interface CodecAttempt {
   integratedLufs: number | null
   truePeakDbtp: number | null
   timingOk: boolean
+  alignmentOk: boolean
   loudnessOk: boolean
   truePeakOk: boolean
 }
@@ -51,6 +52,27 @@ export interface CodecTiming {
   ok: boolean
 }
 
+export interface CodecAlignment {
+  status: "measured" | "ambiguous"
+  measurable: boolean
+  ambiguous: boolean
+  aligned: boolean | null
+  /** True when no reliable shift was measured; ambiguous material is not a failure. */
+  ok: boolean
+  /** Measured decoded-vs-source delay in samples; positive means decoded is delayed. */
+  lagFrames: number | null
+  lagMs: number | null
+  /** Normalized correlation peak (0..1) at lagFrames; null when ambiguous. */
+  confidence: number | null
+  zeroLagCorrelation: number | null
+  runnerUpCorrelation: number | null
+  maxLagFrames: number
+  windowFrames: number
+  windowsAnalyzed: number
+  reason: string | null
+  method: string
+}
+
 export interface CodecReport {
   format: CodecFormat
   extension: "m4a" | "mp3"
@@ -69,6 +91,7 @@ export interface CodecReport {
   ceilingDbtp: number
   truePeakHeadroomDb: number | null
   timing: CodecTiming
+  alignment: CodecAlignment
   checks: { truePeak: boolean; loudness: boolean; timing: boolean }
   history: CodecAttempt[]
 }
@@ -94,12 +117,246 @@ export const SUPPORTED_SAMPLE_RATES: Record<CodecFormat, readonly number[]> = {
 }
 const DEFAULT_BITRATE_KBPS = 192
 const PEAK_RETRY_MARGIN_DB = 0.1
+const MAX_PEAK_RETRY_MARGIN_DB = 1
 const MAX_PADDING_FRAMES: Record<CodecFormat, number> = { aac: 2048, mp3: 2304 }
 const MAX_STDERR_CHARS = 8192
 const MAX_REPORTED_STDERR_CHARS = 500
+export const MAX_ALIGNMENT_LAG_FRAMES = 4096
+export const ALIGNMENT_WINDOW_FRAMES = 4096
+export const ALIGNMENT_MAX_WINDOWS = 4
+export const ALIGNMENT_MIN_CORRELATION = 0.5
+const ALIGNMENT_AMBIGUITY_TOLERANCE = 0.03
+const ALIGNMENT_MIN_RMS = 1e-4
+const ALIGNMENT_METHOD =
+  "FFT normalized cross-correlation of up to 4 active source windows against decoded PCM over ±lag; ambiguous on silence, weak correlation or competing periodic peaks"
 
 const round3 = (x: number): number => +x.toFixed(3)
+const round4 = (x: number): number => +x.toFixed(4)
 const isNumber = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x)
+
+function nextPowerOfTwo(n: number): number {
+  let p = 1
+  while (p < n) p <<= 1
+  return p
+}
+
+function fft(re: Float64Array, im: Float64Array): void {
+  const n = re.length
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1
+    for (; j & bit; bit >>= 1) j ^= bit
+    j ^= bit
+    if (i < j) {
+      const tr = re[i]!; re[i] = re[j]!; re[j] = tr
+      const ti = im[i]!; im[i] = im[j]!; im[j] = ti
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const angle = (-2 * Math.PI) / len
+    const wRe = Math.cos(angle), wIm = Math.sin(angle)
+    const half = len >> 1
+    for (let i = 0; i < n; i += len) {
+      let curRe = 1, curIm = 0
+      for (let j = 0; j < half; j++) {
+        const a = i + j, b = a + half
+        const vRe = re[b]! * curRe - im[b]! * curIm
+        const vIm = re[b]! * curIm + im[b]! * curRe
+        re[b] = re[a]! - vRe; im[b] = im[a]! - vIm
+        re[a] = re[a]! + vRe; im[a] = im[a]! + vIm
+        const nextRe = curRe * wRe - curIm * wIm
+        curIm = curRe * wIm + curIm * wRe
+        curRe = nextRe
+      }
+    }
+  }
+}
+
+function ifft(re: Float64Array, im: Float64Array): void {
+  const n = re.length
+  for (let i = 0; i < n; i++) im[i] = -im[i]!
+  fft(re, im)
+  for (let i = 0; i < n; i++) { re[i] = re[i]! / n; im[i] = -im[i]! / n }
+}
+
+function ambiguousAlignment(args: {
+  reason: string
+  maxLagFrames: number
+  windowFrames?: number
+  windowsAnalyzed?: number
+  zeroLagCorrelation?: number | null
+}): CodecAlignment {
+  return {
+    status: "ambiguous",
+    measurable: false,
+    ambiguous: true,
+    aligned: null,
+    ok: true,
+    lagFrames: null,
+    lagMs: null,
+    confidence: null,
+    zeroLagCorrelation: args.zeroLagCorrelation === undefined || args.zeroLagCorrelation === null
+      ? null : round4(args.zeroLagCorrelation),
+    runnerUpCorrelation: null,
+    maxLagFrames: args.maxLagFrames,
+    windowFrames: args.windowFrames ?? 0,
+    windowsAnalyzed: args.windowsAnalyzed ?? 0,
+    reason: args.reason,
+    method: ALIGNMENT_METHOD,
+  }
+}
+
+/**
+ * Measure decoded signal lag against the original source. Bounded to
+ * ±MAX_ALIGNMENT_LAG_FRAMES, 4 active windows and FFT-sized working memory.
+ * Pure sine/silence and competing periodic peaks are reported ambiguous, not
+ * aligned. A reliably measured non-zero lag fails (ok:false).
+ */
+export function measureAlignment(
+  source: Float32Array[],
+  decoded: Float32Array[],
+  sampleRate: number,
+): CodecAlignment {
+  const channelCount = Math.min(source.length, decoded.length)
+  const noLag = { maxLagFrames: 0, windowFrames: 0, windowsAnalyzed: 0 }
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || channelCount < 1)
+    return ambiguousAlignment({ ...noLag, reason: "invalid_input" })
+  let n = Infinity
+  for (let c = 0; c < channelCount; c++) {
+    const s = source[c], d = decoded[c]
+    if (!(s instanceof Float32Array) || !(d instanceof Float32Array))
+      return ambiguousAlignment({ ...noLag, reason: "invalid_input" })
+    if (s.length < n) n = s.length
+    if (d.length < n) n = d.length
+  }
+  if (!Number.isFinite(n) || n < 64)
+    return ambiguousAlignment({ ...noLag, reason: "too_short" })
+  const maxLagFrames = Math.min(MAX_ALIGNMENT_LAG_FRAMES, Math.floor((n - 64) / 2))
+  const windowFrames = Math.min(ALIGNMENT_WINDOW_FRAMES, n - 2 * maxLagFrames)
+  if (maxLagFrames < 1 || windowFrames < 16)
+    return ambiguousAlignment({ ...noLag, reason: "too_short", maxLagFrames })
+  const minStart = maxLagFrames
+  const maxStart = n - maxLagFrames - windowFrames
+  const minEnergy = ALIGNMENT_MIN_RMS * ALIGNMENT_MIN_RMS * windowFrames * channelCount
+
+  const candidates: { start: number; energy: number }[] = []
+  for (let start = minStart; start <= maxStart; start += windowFrames) {
+    let energy = 0
+    for (let c = 0; c < channelCount; c++) {
+      const ch = source[c]!
+      for (let i = start; i < start + windowFrames; i++) energy += ch[i]! * ch[i]!
+    }
+    candidates.push({ start, energy })
+  }
+  if (!candidates.length)
+    return ambiguousAlignment({ ...noLag, reason: "too_short", maxLagFrames, windowFrames })
+  candidates.sort((a, b) => b.energy - a.energy || a.start - b.start)
+  let selected = candidates.slice(0, ALIGNMENT_MAX_WINDOWS)
+  if (selected.every((w) => w.energy <= minEnergy))
+    return ambiguousAlignment({
+      ...noLag, reason: "silence_or_too_quiet", maxLagFrames, windowFrames,
+      windowsAnalyzed: selected.length, zeroLagCorrelation: null,
+    })
+  selected = selected.filter((w) => w.energy > minEnergy).sort((a, b) => a.start - b.start)
+
+  const lagCount = 2 * maxLagFrames + 1
+  const m = windowFrames + 2 * maxLagFrames
+  const fftSize = nextPowerOfTwo(windowFrames + m - 1)
+  const sumXY = new Float64Array(lagCount)
+  const sumYY = new Float64Array(lagCount)
+  let totalXX = 0
+
+  for (const win of selected) {
+    const accRe = new Float64Array(fftSize)
+    const accIm = new Float64Array(fftSize)
+    let windowXX = 0
+    for (let c = 0; c < channelCount; c++) {
+      const xRe = new Float64Array(fftSize)
+      const xIm = new Float64Array(fftSize)
+      const zRe = new Float64Array(fftSize)
+      const zIm = new Float64Array(fftSize)
+      const src = source[c]!
+      for (let i = 0; i < windowFrames; i++) {
+        const v = src[win.start + i]!
+        xRe[i] = v
+        windowXX += v * v
+      }
+      const dec = decoded[c]!
+      const zStart = win.start - maxLagFrames
+      const prefix = new Float64Array(m + 1)
+      for (let j = 0; j < m; j++) {
+        const v = dec[zStart + j]!
+        zRe[j] = v
+        prefix[j + 1] = prefix[j]! + v * v
+      }
+      for (let li = 0; li < lagCount; li++) {
+        const from = li
+        sumYY[li] = sumYY[li]! + (prefix[from + windowFrames]! - prefix[from]!)
+      }
+      fft(xRe, xIm)
+      fft(zRe, zIm)
+      for (let k = 0; k < fftSize; k++) {
+        const xr = xRe[k]!, xi = xIm[k]!, zr = zRe[k]!, zi = zIm[k]!
+        accRe[k] = accRe[k]! + (xr * zr + xi * zi)
+        accIm[k] = accIm[k]! + (xr * zi - xi * zr)
+      }
+    }
+    totalXX += windowXX
+    ifft(accRe, accIm)
+    for (let li = 0; li < lagCount; li++) sumXY[li] = sumXY[li]! + accRe[li]!
+  }
+
+  const corr = new Float64Array(lagCount)
+  for (let li = 0; li < lagCount; li++) {
+    const denom = Math.sqrt(totalXX * sumYY[li]!)
+    const c = denom > 1e-12 ? sumXY[li]! / denom : 0
+    corr[li] = Number.isFinite(c) ? Math.max(-1, Math.min(1, c)) : 0
+  }
+  let bestIndex = 0
+  for (let li = 1; li < lagCount; li++) {
+    const c = corr[li]!, best = corr[bestIndex]!
+    if (c > best + 1e-12) bestIndex = li
+    else if (Math.abs(c - best) <= 1e-12) {
+      const lag = li - maxLagFrames, bestLag = bestIndex - maxLagFrames
+      if (Math.abs(lag) < Math.abs(bestLag)) bestIndex = li
+    }
+  }
+  const bestCorr = corr[bestIndex]!
+  const zeroLag = corr[maxLagFrames]!
+  const bestLag = bestIndex - maxLagFrames
+  let runnerUp = -Infinity
+  for (let li = 0; li < lagCount; li++) {
+    const lag = li - maxLagFrames
+    if (Math.abs(lag - bestLag) < 2) continue
+    const c = corr[li]!
+    const prev = li > 0 ? corr[li - 1]! : -Infinity
+    const next = li + 1 < lagCount ? corr[li + 1]! : -Infinity
+    if (c >= prev && c >= next) runnerUp = Math.max(runnerUp, c)
+  }
+  const base = { maxLagFrames, windowFrames, windowsAnalyzed: selected.length }
+  if (bestCorr < ALIGNMENT_MIN_CORRELATION)
+    return ambiguousAlignment({
+      ...base, reason: "low_correlation", zeroLagCorrelation: zeroLag,
+    })
+  if (runnerUp >= bestCorr - ALIGNMENT_AMBIGUITY_TOLERANCE)
+    return ambiguousAlignment({
+      ...base, reason: "periodic_or_competing_peaks", zeroLagCorrelation: zeroLag,
+    })
+  return {
+    status: "measured",
+    measurable: true,
+    ambiguous: false,
+    aligned: bestLag === 0,
+    ok: bestLag === 0,
+    lagFrames: bestLag,
+    lagMs: round3((bestLag / sampleRate) * 1000),
+    confidence: round4(bestCorr),
+    zeroLagCorrelation: round4(zeroLag),
+    runnerUpCorrelation: Number.isFinite(runnerUp) ? round4(runnerUp) : null,
+    ...base,
+    reason: bestLag === 0 ? null : "signal_shifted",
+    method: ALIGNMENT_METHOD,
+  }
+}
 
 function ffmpegTimeoutMs(): number {
   const raw = process.env.SOUNDLOOP_FFMPEG_TIMEOUT_MS
@@ -288,6 +545,7 @@ function buildReport(args: {
   integratedLufs: number | null
   truePeakDbtp: number | null
   timing: CodecTiming
+  alignment: CodecAlignment
   history: CodecAttempt[]
 }): CodecReport {
   const { integratedLufs, truePeakDbtp, targetLufs } = args
@@ -296,7 +554,7 @@ function buildReport(args: {
   const checks = {
     truePeak: last.truePeakOk,
     loudness: last.loudnessOk,
-    timing: args.timing.ok,
+    timing: args.timing.ok && args.alignment.ok,
   }
   return {
     format: args.format,
@@ -316,6 +574,7 @@ function buildReport(args: {
     ceilingDbtp: args.ceilingDbtp,
     truePeakHeadroomDb: truePeakDbtp === null ? null : round3(args.ceilingDbtp - truePeakDbtp),
     timing: args.timing,
+    alignment: args.alignment,
     checks,
     history: args.history,
   }
@@ -343,7 +602,15 @@ export async function encodeVerified(
   const outputPath = join(tempDir, `deliverable.${cfg.extension}`)
   const decodedPath = join(tempDir, "decoded.wav")
   const history: CodecAttempt[] = []
-  let gainDb = 0
+  // Preattenuate out-of-range sources before the encoder ever sees them:
+  // >0 dBFS input clips inside AAC/MP3 and makes decoded peak/LUFS response
+  // nonlinear, wasting retries. Aim just below the stricter of 0 dBFS safety
+  // headroom and the requested ceiling. In-range sources keep their scale.
+  const sourcePeakAmp = truePeakAmplitude(channels)
+  const preattenuationFloorDb = Math.min(-1, cfg.ceilingDbtp - PEAK_RETRY_MARGIN_DB)
+  let gainDb = sourcePeakAmp > 1
+    ? Math.max(-120, preattenuationFloorDb - 20 * Math.log10(sourcePeakAmp))
+    : 0
   let lastReport: CodecReport | undefined
 
   try {
@@ -445,6 +712,7 @@ export async function encodeVerified(
       }
 
       const timing = timingOf(cfg.frames, sampleRate, channels.length, decoded, cfg.format)
+      const alignment = measureAlignment(source, decoded.channels, sampleRate)
       const integratedLufs = measureLufs(decoded.channels, decoded.info!.sampleRate)
       const peakAmp = truePeakAmplitude(decoded.channels)
       const truePeakDbtp = peakAmp > 0 ? 20 * Math.log10(peakAmp) : null
@@ -459,6 +727,7 @@ export async function encodeVerified(
         integratedLufs,
         truePeakDbtp: truePeakDbtp === null ? null : round3(truePeakDbtp),
         timingOk: timing.ok,
+        alignmentOk: alignment.ok,
         loudnessOk,
         truePeakOk,
       })
@@ -475,6 +744,7 @@ export async function encodeVerified(
         integratedLufs,
         truePeakDbtp: truePeakDbtp === null ? null : round3(truePeakDbtp),
         timing,
+        alignment,
         history,
       })
 
@@ -487,6 +757,16 @@ export async function encodeVerified(
           report: lastReport,
           suggestions: ["Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."],
         })
+      if (!alignment.ok)
+        throw recoverable("CODEC_TIMING_MISMATCH", `Decoded ${cfg.format} signal is shifted relative to the source`, {
+          expected: { lagFrames: 0 },
+          actual: {
+            lagFrames: alignment.lagFrames, lagMs: alignment.lagMs, confidence: alignment.confidence,
+            maxLagFrames: alignment.maxLagFrames,
+          },
+          report: lastReport,
+          suggestions: ["Check the codec encoder/decoder delay handling; do not publish shifted audio."],
+        })
       if (cfg.targetLufs !== undefined && integratedLufs === null)
         throw recoverable("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent or too short)", {
           expected: `integrated loudness within ±${LUFS_TOLERANCE} LU of ${cfg.targetLufs} LUFS`,
@@ -495,15 +775,18 @@ export async function encodeVerified(
           suggestions: ["Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs."],
         })
 
-      if (timing.ok && truePeakOk && loudnessOk)
+      if (timing.ok && alignment.ok && truePeakOk && loudnessOk)
         return { bytes, extension: cfg.extension, report: lastReport }
 
       if (attempt === MAX_CODEC_ATTEMPTS) break
 
       const lufsCorrection = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
         ? cfg.targetLufs - integratedLufs : 0
+      const retryMargin = Math.min(MAX_PEAK_RETRY_MARGIN_DB, PEAK_RETRY_MARGIN_DB * 2 ** (attempt - 1))
       const peakCut = truePeakDbtp !== null && !truePeakOk
-        ? (truePeakDbtp - cfg.ceilingDbtp) + PEAK_RETRY_MARGIN_DB : 0
+        ? (truePeakDbtp - cfg.ceilingDbtp) + retryMargin : 0
+      // Peak ceiling is fail-safe: never trade an over-peak deliverable for
+      // loudness. When loudness is too loud, cutting more satisfies both.
       let adjustment = peakCut > 0 ? Math.min(lufsCorrection, -peakCut) : lufsCorrection
       if (!Number.isFinite(adjustment) || Math.abs(adjustment) < 1e-9)
         adjustment = peakCut > 0 ? -peakCut : 0
