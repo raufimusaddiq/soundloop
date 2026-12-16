@@ -1,10 +1,12 @@
-/* badlayout.c — plugins with unsupported audio port layouts (2 inputs / 6 ch). */
+/* badlayout.c — plugins with unsupported audio port layouts (3 inputs / 6 ch; 2 stereo inputs = main + sidechain are supported). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "clap/clap.h"
+
+static const char *const badlayout_features[] = { CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL };
 
 static const clap_plugin_descriptor_t desc_extra = {
   .clap_version = CLAP_VERSION_INIT,
@@ -13,8 +15,8 @@ static const clap_plugin_descriptor_t desc_extra = {
   .vendor = "Soundloop",
   .url = "", .manual_url = "", .support_url = "",
   .version = "1.0.0",
-  .description = "Effect with two audio input ports",
-  .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL },
+  .description = "Effect with three audio input ports",
+  .features = badlayout_features,
 };
 
 static const clap_plugin_descriptor_t desc_channels = {
@@ -25,17 +27,17 @@ static const clap_plugin_descriptor_t desc_channels = {
   .url = "", .manual_url = "", .support_url = "",
   .version = "1.0.0",
   .description = "Effect with a 6-channel output port",
-  .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL },
+  .features = badlayout_features,
 };
 
 typedef struct Def { const clap_plugin_descriptor_t *desc; uint32_t inputs; uint32_t out_channels; } Def;
 static const Def defs[] = {
-  { &desc_extra, 2, 2 },
+  { &desc_extra, 3, 2 },
   { &desc_channels, 1, 6 },
 };
 
 static bool CLAP_ABI p_init(const clap_plugin_t *p) { (void)p; return true; }
-static void CLAP_ABI p_destroy(const clap_plugin_t *p) { (void)p; }
+static void CLAP_ABI p_destroy(const clap_plugin_t *p) { free((void *)p); }
 static bool CLAP_ABI p_activate(const clap_plugin_t *p, double sr, uint32_t a, uint32_t b) { (void)p; (void)sr; (void)a; (void)b; return true; }
 static void CLAP_ABI p_deactivate(const clap_plugin_t *p) { (void)p; }
 static bool CLAP_ABI p_start(const clap_plugin_t *p) { (void)p; return true; }

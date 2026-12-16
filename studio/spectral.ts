@@ -1,6 +1,8 @@
 import { BAND_EDGES_HZ, magnitudes, TONE_WIN } from "./perception.ts"
 import { tickToFrame, type ExpandedNote } from "./score.ts"
 
+export type TickToFrame = (tick: number) => number
+
 const round = (x: number) => +x.toFixed(5)
 const powerDb = (p: number) => p > 0 ? +(10 * Math.log10(p)).toFixed(2) : null
 const ratioDb = (x: number, ref: number) => ref > 0 ? powerDb(x / ref) : null
@@ -126,7 +128,8 @@ function partials(ch: Float32Array[], sr: number, start: number, win: number, hz
     peaks: spectralPeaks(power, sr, 3) }
 }
 
-export function harmonicProfile(ch: Float32Array[], sr: number, bpm: number, notes: ExpandedNote[], limit = 8) {
+export function harmonicProfile(ch: Float32Array[], sr: number, bpm: number | TickToFrame, notes: ExpandedNote[], limit = 8) {
+  const toFrame: TickToFrame = typeof bpm === "function" ? bpm : (tick) => tickToFrame(tick, bpm, sr)
   const sorted = [...notes].sort((a, b) => a.at - b.at)
   let heldUntil = 0, overlapping = 0, short = 0
   const candidates: { n: ExpandedNote; hz: number; start: number; end: number; win: number }[] = []
@@ -135,8 +138,8 @@ export function harmonicProfile(ch: Float32Array[], sr: number, bpm: number, not
     const chord = n.at < heldUntil || sorted[i + 1]?.at < endTick
     heldUntil = Math.max(heldUntil, endTick)
     if (chord) { overlapping++; continue }
-    const start = tickToFrame(n.at, bpm, sr)
-    const end = Math.min(ch[0].length, tickToFrame(endTick, bpm, sr))
+    const start = toFrame(n.at)
+    const end = Math.min(ch[0].length, toFrame(endTick))
     const hz = 440 * 2 ** ((n.pitch - 69) / 12)
     const range = n.bendCents ? [n.bendCents.from, n.bendCents.to] : [0]
     const minHz = hz * 2 ** (Math.min(...range) / 1200)
@@ -151,8 +154,8 @@ export function harmonicProfile(ch: Float32Array[], sr: number, bpm: number, not
     const at = (frame: number) => {
       const bend = n.bendCents
       if (!bend) return partials(ch, sr, frame, win, hz)
-      const first = tickToFrame(bend.at ?? 0, bpm, sr)
-      const last = tickToFrame((bend.at ?? 0) + bend.ticks, bpm, sr)
+      const first = toFrame(n.at + (bend.at ?? 0)) - start
+      const last = toFrame(n.at + (bend.at ?? 0) + bend.ticks) - start
       const t = Math.min(1, Math.max(0, (frame + win / 2 - start - first) / Math.max(1, last - first)))
       return partials(ch, sr, frame, win, hz * 2 ** ((bend.from + t * (bend.to - bend.from)) / 1200))
     }

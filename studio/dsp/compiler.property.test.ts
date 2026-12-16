@@ -8,6 +8,10 @@ import {
   MAX_SOURCE_BYTES,
 } from "./compiler.ts"
 import { createDslDevice } from "./device.ts"
+import { getPatch, listPatches } from "./patches.ts"
+import { tapMetrics } from "../perception.ts"
+import { swing } from "../music.ts"
+import { normalizeSectionBars } from "../score.ts"
 
 const SPELLINGS = ["i++", "++i", "i += 1", "i = i + 1", "i = 1 + i"] as const
 
@@ -213,6 +217,60 @@ function voice(v, p, s, d) {
       },
     ),
   )
+
+  // CRLF regression (Studio Windows test): \r\n and lone \r compile identically.
+  const crlfBase = compileDsl("function voice(v, p, s, d) {\n  return v.freq * 0.001\n}\n")
+  expect(crlfBase.ok).toBe(true)
+  for (const variant of [
+    "function voice(v, p, s, d) {\r\n  return v.freq * 0.001\r\n}\r\n",
+    "function voice(v, p, s, d) {\r  return v.freq * 0.001\r}\r",
+  ]) {
+    const r = compileDsl(variant)
+    expect(r.ok, variant).toBe(true)
+    if (r.ok && crlfBase.ok) expect(r.compiled.bytes).toEqual(crlfBase.compiled.bytes)
+  }
+  // Built-in patch with CRLF (rhodes_tine.js on disk) compiles cleanly.
+  const rhodes = getPatch("rhodes_tine").source.replaceAll("\n", "\r\n")
+  expect(compileDsl(rhodes).ok).toBe(true)
+  // Descriptive error, not a bare failure.
+  const bad = compileDsl("function voice(v) {\r\n return nowhere_undefined_fn()\r\n}")
+  expect(bad.ok).toBe(false)
+  if (!bad.ok) expect(bad.error.message.length).toBeGreaterThan(0)
+
+  // Patch-by-name and swing clamp.
+  expect(createDslDevice({ source: "patch:rhodes_tine" }, 48000).description.kind).toBe("instrument")
+  expect(createDslDevice({ source: "rhodes_tine" }, 48000).description.kind).toBe("instrument")
+  expect(() => createDslDevice({ source: "patch:nope_nope" }, 48000)).toThrow(/unknown built-in patch/)
+  const swung = swing(
+    [{ id: "a", at: 480, duration: 480, pitch: 60, velocity: 100 }, { id: "b", at: 3360, duration: 960, pitch: 60, velocity: 100 }],
+    1 / 3, { clampToLength: 3840 },
+  )
+  expect(swung[0]!.at).toBe(640)
+  expect(swung[1]!.at + swung[1]!.duration).toBeLessThanOrEqual(3840)
+
+  // Section roles normalize.
+  expect(normalizeSectionBars([1, { bar: 13, role: "breakdown" }, 29], 32)).toEqual([
+    { bar: 1 }, { bar: 13, role: "breakdown" }, { bar: 29 },
+  ])
+  expect(() => normalizeSectionBars([{ bar: 2 }], 32)).toThrow(/start at 1/)
+
+  // Loudness sanity (Studio rec #5): every built-in instrument patch at
+  // velocity 100, sustained single note, sits near -20 LUFS with headroom;
+  // ks_pluck is peak-capped (bright pick transient) so it lands quieter.
+  for (const p of listPatches()) {
+    if (p.kind !== "instrument") continue
+    const sr = 48000, n = sr * 3
+    const L = new Float32Array(n), R = new Float32Array(n)
+    createDslDevice({ source: getPatch(p.name).source }, sr)
+      .process(L, R, { events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: Math.round(2.8 * sr) }] })
+    const lufs = tapMetrics([L, R], sr).lufs.value
+    let peak = 0
+    for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(L[i]!), Math.abs(R[i]!))
+    expect(lufs, `${p.name} LUFS`).toBeGreaterThan(-26)
+    expect(lufs, `${p.name} LUFS`).toBeLessThan(-18)
+    expect(peak, `${p.name} peak`).toBeLessThan(1)
+    expect(peak, `${p.name} peak`).toBeGreaterThan(0)
+  }
 
   propTest(
     "source-byte-limit-boundary",

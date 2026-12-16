@@ -3,8 +3,8 @@ import { PluginError, PluginWorker, type PluginDeviceEntry } from "./client.ts"
 import { readInventory, type Inventory, type PluginInventoryEntry } from "./scan.ts"
 import { resolveVerified } from "./resolve.ts"
 import { dirname } from "node:path"
-import { defaultHostPath } from "./build.ts"
-import type { PluginExtensions, PluginInfo, PluginParamInfo, PluginPorts } from "./protocol.ts"
+import { defaultHostPath, hostPathFor } from "./build.ts"
+import type { PluginExtensions, PluginInfo, PluginParamInfo, PluginPorts, PluginPreset } from "./protocol.ts"
 
 export interface DescribeOptions {
   query?: string                 // case-insensitive substring on name/module/id
@@ -49,6 +49,36 @@ function loadDescribeEntry(id: string, opts: DescribeOptions): { inv: Inventory;
   return { inv, entry: found }
 }
 
+/** Resolve an entry (trusted containment + binary hash) and spawn its worker. */
+function openPlugin(
+  idOrEntry: string | PluginDeviceEntry,
+  opts: DescribeOptions,
+): { entry: PluginDeviceEntry; pluginId: string; verified: ReturnType<typeof resolveVerified>; worker: PluginWorker } {
+  let inv: Inventory | undefined = opts.inventory
+  let invEntry: PluginInventoryEntry | null = null
+  if (typeof idOrEntry === "string") {
+    const loaded = loadDescribeEntry(idOrEntry, opts)
+    inv = loaded.inv
+    invEntry = loaded.entry
+  }
+  const entry: PluginDeviceEntry = invEntry ?? (idOrEntry as PluginDeviceEntry)
+  const id = entry.id
+  const pluginId = /^(clap|vst3):/.test(id) ? id.slice(id.indexOf(":") + 1) : (entry.pluginId ?? id)
+  const verified = resolveVerified(entry, {
+    inventory: inv,
+    pinnedDigest: opts.pinnedDigest,
+    deviceId: opts.deviceId ?? id,
+    trustedRoots: opts.trustedRoots,
+  })
+  const worker = new PluginWorker({
+    hostPath: hostPathFor(verified.entry.format, opts.hostPath ?? defaultHostPath()),
+    pluginId,
+    timeoutMs: opts.timeoutMs ?? 2000,
+    trustedRoots: opts.trustedRoots ?? [dirname(verified.path)],
+  })
+  return { entry, pluginId, verified, worker }
+}
+
 function normalizeParam(p: PluginParamInfo): PluginParamInfo {
   const readonly = p.readonly === true
   return {
@@ -73,29 +103,7 @@ function describeInternal(
     if (!Number.isInteger(offset) || offset < 0) throw new RangeError(`offset must be a non-negative integer, got ${offset}`)
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError(`limit must be 1..500, got ${limit}`)
   }
-  let inv: Inventory | undefined = opts.inventory
-  let invEntry: PluginInventoryEntry | null = null
-  if (typeof idOrEntry === "string") {
-    const loaded = loadDescribeEntry(idOrEntry, opts)
-    inv = loaded.inv
-    invEntry = loaded.entry
-  }
-  const entry: PluginDeviceEntry = invEntry ?? (idOrEntry as PluginDeviceEntry)
-  const id = entry.id
-  const pluginId = id.startsWith("clap:") ? id.slice(5) : (entry.pluginId ?? id)
-  // Trusted containment + actual binary hash vs pin/inventory digest before any native open.
-  const verified = resolveVerified(entry, {
-    inventory: inv,
-    pinnedDigest: opts.pinnedDigest,
-    deviceId: opts.deviceId ?? id,
-    trustedRoots: opts.trustedRoots,
-  })
-  const worker = new PluginWorker({
-    hostPath: opts.hostPath ?? defaultHostPath(),
-    pluginId,
-    timeoutMs: opts.timeoutMs ?? 2000,
-    trustedRoots: opts.trustedRoots ?? [dirname(verified.path)],
-  })
+  const { entry, pluginId, verified, worker } = openPlugin(idOrEntry, opts)
   try {
     const opened = worker.open(verified.path, pluginId)
     const act = worker.activate(opts.sampleRate ?? 48000, 256)
@@ -111,11 +119,11 @@ function describeInternal(
     const page = unpaged ? all : all.slice(offset, offset + limit)
     const info: PluginInfo = opened.plugin
     return {
-      id,
-      name: invEntry?.name ?? info.name,
-      vendor: invEntry?.vendor ?? info.vendor,
-      version: invEntry?.version ?? info.version,
-      format: invEntry?.format ?? (entry.format ?? "clap"),
+      id: entry.id,
+      name: entry.name ?? info.name,
+      vendor: entry.vendor ?? info.vendor,
+      version: entry.version ?? info.version,
+      format: entry.format ?? "clap",
       kind: opened.kind,
       path: verified.path,
       headless: true,
@@ -146,4 +154,53 @@ export function describePlugin(idOrEntry: string | PluginDeviceEntry, opts: Desc
  */
 export function describePluginAll(idOrEntry: string | PluginDeviceEntry, opts: DescribeOptions = {}): DescribeResult {
   return describeInternal(idOrEntry, opts, true)
+}
+
+export interface PresetsResult {
+  id: string
+  name: string
+  /** False when the binary exports no CLAP preset discovery factory. */
+  supported: boolean
+  presets: PluginPreset[]
+}
+
+/**
+ * List the native CLAP presets of a plugin ("clap:<plugin id>" or an entry)
+ * via CLAP preset discovery; `supported` is false with an empty list when the
+ * binary exports no discovery factory.
+ */
+export function describePresets(idOrEntry: string | PluginDeviceEntry, opts: DescribeOptions = {}): PresetsResult {
+  const { entry, pluginId, verified, worker } = openPlugin(idOrEntry, opts)
+  try {
+    worker.open(verified.path, pluginId)
+    const res = worker.presets()
+    return {
+      id: entry.id,
+      name: entry.name ?? "",
+      supported: res.supported === true,
+      presets: res.presets ?? [],
+    }
+  } finally {
+    worker.dispose()
+  }
+}
+
+/**
+ * Load a discovered native preset (by loadKey from describePresets) into a
+ * fresh instance of the plugin and report the resulting parameter values.
+ */
+export function loadPluginPreset(
+  idOrEntry: string | PluginDeviceEntry,
+  loadKey: string,
+  opts: DescribeOptions = {},
+): { id: string; loadKey: string; params: PluginParamInfo[] } {
+  const { entry, pluginId, verified, worker } = openPlugin(idOrEntry, opts)
+  try {
+    worker.open(verified.path, pluginId)
+    worker.loadPreset({ loadKey })
+    const live = worker.params()
+    return { id: entry.id, loadKey, params: live.params }
+  } finally {
+    worker.dispose()
+  }
 }

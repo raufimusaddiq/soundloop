@@ -9,11 +9,11 @@ const reviewChecks = ["sheet", "inspect", "fingerprint", "translation", "critiqu
 export const stages = [
   { tool: "preflight", purpose: "Check the written score, layers and brief before rendering", optional: ["lab", "probe", "layers", "arrangement", "critique"] },
   { tool: "bounce", purpose: "Render the full master from frame zero after preflight", optional: ["plan", "mix"] },
-  { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together",
+  { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together. sectionBars entries may be {bar, role}; role is a free lowercase name (intro, breakdown, outro, interlude, verse, prechorus, chorus, drop, bridge have defaults; custom names like hook or build carry none) and quiet defaults suppress lift warnings; explicit intents, expectLift and energyTarget always win. compare accepts a/b aliases and summaryOnly.",
     includes: reviewChecks,
-    optional: ["impact", "transients", "phase", "masking", "audibility", "vocalSpace", "contribution", "audition", "compare"] },
+    optional: ["impact", "transients", "phase", "masking", "audibility", "vocalSpace", "vocal", "contribution", "audition", "compare", "reference"] },
   { tool: "verify", purpose: "Check the reviewed WAV against delivery limits including a peak ceiling" },
-  { tool: "deliver", purpose: "Check readiness and return the existing master by ID" },
+  { tool: "deliver", purpose: "Check readiness and return the existing master by ID", optional: ["pack", "dawproject"] },
 ]
 
 // A creative loop distinct from the four mandatory evidence markers.
@@ -35,6 +35,7 @@ type Evidence = {
   preflight: { blocked: boolean }
   latest: { audio: string }
   bounce: Master
+  partialBounce: { audio: string; frames: number; scoreEndFrame: number }
   review: Review
   verify: Verification
   sheet: { png: string }
@@ -45,6 +46,7 @@ type Evidence = {
   transients: boolean
   audition: boolean
   compare: boolean
+  vocal: boolean
   arrangement: boolean
   critique: boolean
   mix: boolean
@@ -111,13 +113,18 @@ export class Progress {
         blockers.push("Verify with maxTruePeakDbtp or maxSamplePeakDbfs")
       for (const v of verify.verdicts) if (v.status !== "pass") blockers.push(`${v.check}: ${v.status}`)
     }
+    // A bounce that stopped (untilFrame/maxSeconds) before the score's end is recorded as partial, not as a master.
+    const partial = missing.includes("bounce") ? this.read("partialBounce") : undefined
+    const bounceNote = !missing.includes("bounce") ? undefined
+      : partial ? `Only a partial bounce exists (${partial.frames} of ${partial.scoreEndFrame} frames; untilFrame ended before the score's last bar). Bounce again without untilFrame, or past the end`
+      : "No bounce exists for this revision"
     const completed = new Set<string>()
     for (const k of ["plan", "arrangement", "critique", "mix", "masking", "phase", "layers", "contribution", "audibility"] as const)
       if (this.read(k)) completed.add(k)
     if (preflight) completed.add("preflight")
     if (!missing.includes("bounce")) completed.add("bounce")
     if (audio) {
-      for (const k of ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocalSpace"] as const)
+      for (const k of ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocal", "vocalSpace"] as const)
         if (this.read(k, audio)) completed.add(k)
     }
     if (!missing.includes("review")) {
@@ -128,6 +135,7 @@ export class Progress {
     const next = preflight?.blocked ? "preflight" : review?.railWindows ? "review" : missing[0] ?? (blockers.length ? "verify" : "deliver")
     return { revision: this.revision, audio: audio ?? null, completed: [...completed], missing, blockers, next,
       ready: !missing.length && !blockers.length, review, verify,
+      ...(bounceNote ? { bounceNote } : {}),
       readinessScope: "Technical checks only. Findings and custom review assessments are advisory.",
       creative: { rubricRun: review?.rubricRun ?? false, listening: "unknown", approval: "not assessed" },
       listening: "Audio and images supplied by tools do not establish that anyone listened." }

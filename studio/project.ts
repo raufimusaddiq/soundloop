@@ -1,10 +1,12 @@
 // Portable project store (PLAN §3): content-addressed objects, immutable
 // revisions, atomic manifest under a single-writer lock, request idempotence.
-import { dlopen } from "bun:ffi"
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { dlopen, FFIType, ptr, type Pointer } from "bun:ffi"
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { isPatchRef, pinPatchRef } from "./dsp/device.ts"
 import { validateMix } from "./mixer.ts"
-import { validateScore } from "./score.ts"
+import { tempoSegments, validateScore } from "./score.ts"
+import { recoverable } from "./errors.ts"
 import type { Device, Pattern, Score, Track } from "./types.ts"
 
 type Named = { id: string }
@@ -27,7 +29,7 @@ export interface Removal {
   id: string
 }
 export type UnsetKey = "assets" | "devices" | "chains"
-export interface EditInput {
+export interface EditInput extends Pick<Score, "tempoMap" | "meterMap" | "sections"> {
   base: string
   requestId: string
   replace?: Entity[]
@@ -72,25 +74,33 @@ export const canonical = (value: unknown): string => JSON.stringify(sortDeep(val
 const sha256 = (text: string): string => new Bun.CryptoHasher("sha256").update(text).digest("hex")
 
 // Durable CAS write: skip identical content, else fsync tmp, atomic rename,
-// then fsync the containing directory so the rename itself survives a crash.
+// then fsync the containing directory on POSIX so the rename survives a crash.
 function save(file: string, content: string): void {
   if (existsSync(file) && readFileSync(file, "utf8") === content) return
   const dir = dirname(file)
   mkdirSync(dir, { recursive: true })
-  const tmp = `${file}.tmp`
-  const fd = openSync(tmp, "w")
+  const tmp = `${file}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`
   try {
-    writeSync(fd, content)
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
+    const fd = openSync(tmp, "w")
+    try {
+      writeSync(fd, content)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    renameSync(tmp, file)
+  } catch (error) {
+    try { if (existsSync(tmp)) unlinkSync(tmp) } catch { /* already gone */ }
+    throw error
   }
-  renameSync(tmp, file)
-  const dfd = openSync(dir, "r")
-  try {
-    fsyncSync(dfd)
-  } finally {
-    closeSync(dfd)
+  // ponytail: Windows cannot fsync directories (EPERM); skip there, rename still atomic.
+  if (process.platform !== "win32") {
+    const dfd = openSync(dir, "r")
+    try {
+      fsyncSync(dfd)
+    } finally {
+      closeSync(dfd)
+    }
   }
 }
 
@@ -99,6 +109,18 @@ interface Manifest {
   head: string
   snapshots: Record<string, string>
   requests: Record<string, { hash: string; revision: string }>
+}
+
+// ponytail: rolling window of the most recent 1000 idempotence records keeps
+// project.json bounded; older requestIds simply re-execute (idempotent by
+// content hash + stale-revision guard). Raise only if retries older than
+// 1000 edits must replay.
+const MAX_REQUESTS = 1000
+function pruneRequests(m: Manifest): void {
+  const keys = Object.keys(m.requests)
+  if (keys.length <= MAX_REQUESTS) return
+  const keep = new Set(keys.slice(-MAX_REQUESTS))
+  for (const k of keys) if (!keep.has(k)) delete m.requests[k]
 }
 
 function getRows(score: Score, kind: EntityKind): Named[] {
@@ -123,12 +145,14 @@ const HEX64 = /^[0-9a-f]{64}$/
 let lockSeq = 0
 
 // Serialize lock-file mutations (acquire, stale reclaim, release) with an OS
-// advisory lock on the project directory inode. The OS releases it on crash,
-// so concurrent stale-lock reclaimers can never unlink each other's lock.
+// advisory lock: POSIX flock(2) on the project directory inode, or a Win32
+// kernel named mutex on Windows. The OS releases it on crash, so concurrent
+// stale-lock reclaimers can never unlink each other's lock.
 const LOCK_EX = 2
 const LOCK_UN = 8
 type FlockFn = (fd: number, operation: number) => number
 function loadFlock(): FlockFn | null {
+  if (process.platform === "win32") return null
   try {
     const lib = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6"
     return dlopen(lib, { flock: { args: ["i32", "i32"], returns: "i32" } }).symbols.flock
@@ -136,10 +160,35 @@ function loadFlock(): FlockFn | null {
     return null
   }
 }
+interface Win32MutexApi {
+  CreateMutexW(attrs: Pointer | null, initialOwner: number, name: Pointer): Pointer | null
+  WaitForSingleObject(handle: Pointer, ms: number): number
+  ReleaseMutex(handle: Pointer): number
+  CloseHandle(handle: Pointer): number
+}
+function loadWin32Mutex(): Win32MutexApi | null {
+  if (process.platform !== "win32") return null
+  try {
+    return dlopen("kernel32.dll", {
+      CreateMutexW: { args: [FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.ptr },
+      WaitForSingleObject: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
+      ReleaseMutex: { args: [FFIType.ptr], returns: FFIType.i32 },
+      CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
+    }).symbols as unknown as Win32MutexApi
+  } catch {
+    return null
+  }
+}
 let flock: FlockFn | null = loadFlock()
+let win32Mutex: Win32MutexApi | null = loadWin32Mutex()
+let guardOverride: FlockFn | null | undefined = undefined
+function hasOsGuard(): boolean {
+  if (guardOverride !== undefined) return guardOverride !== null
+  return process.platform === "win32" ? win32Mutex !== null : flock !== null
+}
 // Test seam for exercising the no-flock guard fallback.
-export function setFlockGuardForTests(guard: FlockFn | null): void { flock = guard }
-export function resetFlockGuardForTests(): void { flock = loadFlock() }
+export function setFlockGuardForTests(guard: FlockFn | null): void { guardOverride = guard; flock = guard }
+export function resetFlockGuardForTests(): void { guardOverride = undefined; flock = loadFlock(); win32Mutex = loadWin32Mutex() }
 
 // Trust-boundary validation. FIELD is a plain record, so prototype members
 // ("constructor", "toString") must not pass for entity kinds.
@@ -172,6 +221,31 @@ function applyEntity(score: Score, e: Entity): Score {
   const draft: Score = { ...score }
   setRows(draft, kind, rows)
   return draft
+}
+
+/** Authoring may name a built-in patch (`patch: "x"`, `source: "patch:x"`, bare name); a committed device carries
+ *  the exact source instead, so a revision keeps its sound when the built-in library changes. Entities written
+ *  before this existed keep their reference (revisions are immutable) until an edit writes them again. */
+function pinEntity(e: Entity): Entity {
+  return e.kind === "device" ? pinPatchRef(e) : e
+}
+/** Device entities among `ids` that still reference a built-in patch, already pinned to the source they render now.
+ *  Add them to an edit's `replace` when the edit freezes those devices into a track or brings them back live, so a
+ *  frozen chain thaws to the sound that was baked. Devices that are exact or unresolvable are not returned. */
+export function patchPins(score: Score, ids: Iterable<string>): Entity[] {
+  const wanted = new Set(ids)
+  const out: Entity[] = []
+  for (const d of score.devices ?? []) {
+    if (!wanted.has(d.id)) continue
+    const pinned = pinPatchRef(d)
+    if (pinned !== d) out.push({ kind: "device", ...pinned })
+  }
+  return out
+}
+/** Pin every device of a whole score (project creation). Untouched when nothing references a built-in. */
+export function pinScore(score: Score): Score {
+  if (!Array.isArray(score?.devices) || !score.devices.some((d) => isPatchRef(d))) return score
+  return { ...score, devices: score.devices.map((d) => pinPatchRef(d)) }
 }
 
 const isNamed = (v: unknown): v is Named =>
@@ -274,8 +348,34 @@ function cleanupPublishedAssets(dir: string, hashes: string[]): void {
   }
 }
 
+/** Omitted timeline fields retain their old value. An empty map restores
+ * the base BPM/meter without creating another session or resetting history. */
+export function withTimeline(score: Score, { bpm, tempoMap, meterMap, sections }: EditInput): Score {
+  const next = {
+    ...score,
+    ...(bpm !== undefined && { bpm }),
+    ...(tempoMap !== undefined && { tempoMap }),
+    ...(meterMap !== undefined && { meterMap }),
+    ...(sections !== undefined && { sections }),
+  }
+  // A frozen note plays a fixed frame count and a tempo change can shorten
+  // its tick gate. Never silently truncate the recording on the next bounce.
+  if (bpm !== undefined || tempoMap !== undefined) {
+    const frozen = score.tracks.filter(t => t.frozen)
+    if (frozen.length) {
+      validateScore(next)
+      if (canonical(tempoSegments(next)) !== canonical(tempoSegments(score)))
+        throw recoverable("FROZEN_TIMELINE", "Thaw frozen tracks before changing tempo.", {
+          entities: frozen.map(t => ({ kind: "track", id: t.id })),
+          suggestions: ["Run thaw for each listed track, edit the tempo and then freeze again."],
+        })
+    }
+  }
+  return next
+}
+
 function applyEdit(score: Score, input: EditInput): Score {
-  const { replace, remove, bpm, unset, order } = input
+  const { replace, remove, unset, order } = input
   let next = score
   for (const rem of remove ?? []) {
     const kind = asKind(rem.kind)
@@ -287,8 +387,8 @@ function applyEdit(score: Score, input: EditInput): Score {
     setRows(draft, kind, kept)
     next = draft
   }
-  for (const e of replace ?? []) next = applyEntity(next, e)
-  if (bpm !== undefined) next = { ...next, bpm }
+  for (const e of replace ?? []) next = applyEntity(next, pinEntity(e))
+  next = withTimeline(next, input)
   for (const key of unset ?? []) {
     const rows = next[key]
     if (Array.isArray(rows) && rows.length === 0) {
@@ -316,10 +416,11 @@ function applyEdit(score: Score, input: EditInput): Score {
 export class Project {
   private constructor(readonly dir: string) {}
 
-  static create(dir: string, score: Score): Project {
+  static create(dir: string, input: Score): Project {
     mkdirSync(dir, { recursive: true })
     if (existsSync(join(dir, "project.json")))
       throw new ProjectError("EXISTS", `project already exists at ${dir}`)
+    const score = pinScore(input)
     validate(score)
     const project = new Project(dir)
     const unlock = project.lock()
@@ -381,9 +482,9 @@ export class Project {
    *  stale edit publishes nothing; any newly published unreferenced asset is
    *  withdrawn without touching bytes reachable from any revision. */
   editWithAssets(input: EditInput, assets: AssetInput[], options: AssetPublishOptions = {}): string {
-    const { base, requestId, replace, remove, bpm, unset, order } = input
+    const { base, requestId, replace, remove, bpm, tempoMap, meterMap, sections, unset, order } = input
     return this.commit(
-      base, requestId, { base, replace, remove, bpm, unset, order },
+      base, requestId, { base, replace, remove, bpm, tempoMap, meterMap, sections, unset, order },
       (score) => applyEdit(score, input), assets, options,
     )
   }
@@ -415,6 +516,8 @@ export class Project {
     const B = this.read(b)
     const out: Change[] = []
     if (A.bpm !== B.bpm) out.push({ kind: "score", id: "", path: "bpm", op: "change", from: A.bpm, to: B.bpm })
+    for (const field of ["tempoMap", "meterMap", "sections"] as const)
+      walk(out, "score", "", field, A[field], B[field])
     for (const kind of Object.keys(FIELD) as EntityKind[]) {
       const ma = new Map(getRows(A, kind).map((r) => [r.id, r] as const))
       const mb = new Map(getRows(B, kind).map((r) => [r.id, r] as const))
@@ -470,6 +573,7 @@ export class Project {
         if (publishAsset(this.dir, asset, options.onPublish)) published.push(asset.hash)
       if (canonical(next) === canonical(current)) {
         m.requests[requestId] = { hash, revision: base }
+        pruneRequests(m)
         this.saveManifest(m)
         return base
       }
@@ -486,6 +590,7 @@ export class Project {
       pendingRevision = revision
       m.head = revision
       m.requests[requestId] = { hash, revision }
+      pruneRequests(m)
       this.saveManifest(m)
       createdRevision = undefined
       pendingRevision = undefined
@@ -525,17 +630,46 @@ export class Project {
   }
 
   private withGuard<T>(fn: () => T): T {
+    if (process.platform === "win32") {
+      if (guardOverride !== undefined) {
+        if (guardOverride === null) return fn()
+        for (let tries = 0; guardOverride(0, LOCK_EX) !== 0; tries++) {
+          if (tries >= 100) throw lockError(this.dir, new Error("flock failed"))
+        }
+        try { return fn() } finally { try { guardOverride(0, LOCK_UN) } catch { /* ignore */ } }
+      }
+      if (win32Mutex === null) return fn()
+      let keyPath: string
+      try { keyPath = realpathSync(this.dir) } catch { keyPath = resolve(this.dir) }
+      const mutexName = `Local\\soundloop-lock-${sha256(keyPath.toLowerCase())}\0`
+      const nameBuf = Buffer.from(mutexName, "utf16le")
+      const handle = win32Mutex.CreateMutexW(null, 0, ptr(nameBuf))
+      if (!handle) throw lockError(this.dir, new Error("CreateMutexW failed"))
+      const wait = win32Mutex.WaitForSingleObject(handle, 0xffffffff)
+      // WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership.
+      if (wait !== 0 && wait !== 0x80) {
+        win32Mutex.CloseHandle(handle)
+        throw lockError(this.dir, new Error(`WaitForSingleObject failed (${wait})`))
+      }
+      try {
+        return fn()
+      } finally {
+        try { win32Mutex.ReleaseMutex(handle) } catch { /* ignore */ }
+        try { win32Mutex.CloseHandle(handle) } catch { /* ignore */ }
+      }
+    }
+    const activeFlock = guardOverride !== undefined ? guardOverride : flock
     let fd: number
     try { fd = openSync(this.dir, "r") } catch (error) { throw lockError(this.dir, error) }
     try {
-      if (flock !== null) {
-        for (let tries = 0; flock(fd, LOCK_EX) !== 0; tries++) {
+      if (activeFlock !== null) {
+        for (let tries = 0; activeFlock(fd, LOCK_EX) !== 0; tries++) {
           if (tries >= 100) throw lockError(this.dir, new Error("flock failed"))
         }
       }
       return fn()
     } finally {
-      if (flock !== null) try { flock(fd, LOCK_UN) } catch { /* ignore */ }
+      if (activeFlock !== null) try { activeFlock(fd, LOCK_UN) } catch { /* ignore */ }
       try { closeSync(fd) } catch { /* ignore */ }
     }
   }
@@ -595,7 +729,7 @@ export class Project {
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false
       }
     }
-    if (flock === null) {
+    if (!hasOsGuard()) {
       throw new ProjectError(
         "STALE_LOCK_MANUAL",
         `project ${this.dir} has a stale lock ${file} and the OS flock guard is unavailable; ` +

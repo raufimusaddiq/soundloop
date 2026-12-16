@@ -1,7 +1,8 @@
 // Track-capacity helpers shared by validation, MIDI export and the pairwise listening tools.
+import { clipSpan, type AudioSourceInfo } from "./audioclip.ts"
 import { recoverable } from "./errors.ts"
-import { expandScore, PPQ } from "./score.ts"
-import type { Score } from "./types.ts"
+import { expandScore, scoreFrameToTick, scoreTickToFrame } from "./score.ts"
+import type { Score, Track } from "./types.ts"
 
 /** Masking is pairwise (n·(n-1)/2 estimators over aligned taps), so it keeps a smaller cap than the score. */
 export const MASKING_MAX_TRACKS = 16
@@ -18,14 +19,48 @@ export function soundingTracks(score: Score, fromTick: number, untilTick: number
   }).map(t => t.id)
 }
 
+/** Asset length lookup for audio clips (session-rate frames + native rate); undefined when unknown. */
+export type AudioInfoLookup = (asset: string) => AudioSourceInfo | undefined
+
+/** True when an unmuted audio clip on the track may sound inside [fromFrame, untilFrame).
+ *  A clip whose length cannot be resolved counts from its start onward (never dropped silently). */
+function audioSounds(score: Score, track: Track, fromFrame: number, untilFrame: number, sampleRate: number, info?: AudioInfoLookup): boolean {
+  return (track.audioClips ?? []).some(c => {
+    if (c.muted) return false
+    let start: number, end: number
+    try {
+      const span = clipSpan(score, c, sampleRate, info?.(c.asset))
+      start = span.startFrame; end = span.startFrame + span.outFrames
+    } catch {
+      start = "tick" in c.anchor ? scoreTickToFrame(c.anchor.tick, score, sampleRate) : c.anchor.frame
+      end = Infinity
+    }
+    return start < untilFrame && end > fromFrame
+  })
+}
+
+/** Tracks whose written notes or unmuted audio clips intersect [fromFrame, untilFrame), mapped through
+ *  the score's tempoMap/meterMap (the same frames bounce renders). Mute/solo are honoured. */
+export function soundingTracksInFrames(score: Score, fromFrame: number, untilFrame: number, sampleRate: number, info?: AudioInfoLookup): string[] {
+  const solo = score.tracks.some(t => t.solo)
+  const fromTick = scoreFrameToTick(fromFrame, score, sampleRate), untilTick = scoreFrameToTick(untilFrame, score, sampleRate)
+  return expandScore(score).filter(({ notes }, i) => {
+    const t = score.tracks[i]
+    if (t.mute || (solo && !t.solo)) return false
+    // Notes: compare in frames so a rounded boundary tick never flips the answer.
+    const noteHit = notes.some(n => n.at <= untilTick && n.at + n.duration >= fromTick
+      && scoreTickToFrame(n.at, score, sampleRate) < untilFrame && scoreTickToFrame(n.at + n.duration, score, sampleRate) > fromFrame)
+    return noteHit || audioSounds(score, t, fromFrame, untilFrame, sampleRate, info)
+  }).map(t => t.id)
+}
+
 export interface MaskingSelection { ids: string[]; source: "all" | "sounding"; considered: number }
 
 /** Default masking tracks when the caller names none. Never drops tracks silently: more than the cap needs a sounding set that fits, else guidance. */
-export function defaultMaskingTracks(score: Score, fromFrame: number, untilFrame: number, sampleRate: number): MaskingSelection {
+export function defaultMaskingTracks(score: Score, fromFrame: number, untilFrame: number, sampleRate: number, info?: AudioInfoLookup): MaskingSelection {
   const all = score.tracks.map(t => t.id)
   if (all.length <= MASKING_MAX_TRACKS) return { ids: all, source: "all", considered: all.length }
-  const ticks = (frame: number): number => Math.round((frame * PPQ * score.bpm) / (60 * sampleRate))
-  const sounding = soundingTracks(score, ticks(fromFrame), ticks(untilFrame))
+  const sounding = soundingTracksInFrames(score, fromFrame, untilFrame, sampleRate, info)
   if (sounding.length >= 2 && sounding.length <= MASKING_MAX_TRACKS)
     return { ids: sounding, source: "sounding", considered: all.length }
   throw recoverable("TOO_MANY_TRACKS",

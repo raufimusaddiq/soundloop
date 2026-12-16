@@ -1,0 +1,107 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: "1.4.5"
+  TEAR_RUNS: "100"
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (${{ matrix.compiler }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            compiler: gcc
+          - os: windows-latest
+            compiler: msvc
+    env:
+      # Picks the toolchain studio/plugins/build.ts uses (MSVC is located via vswhere/vcvars,
+      # so the MinGW gcc preinstalled on Windows runners is not used by accident).
+      SOUNDLOOP_COMPILER: ${{ matrix.compiler }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Linux toolchain (g++) and temp dir
+        if: runner.os == 'Linux'
+        run: |
+          # Keep temp files (build caches, test scratch dirs) on the runner's own temp volume.
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          if ! command -v g++ >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends g++
+          fi
+          gcc --version | head -n1
+          g++ --version | head -n1
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Native toolchain (CLAP + VST3 must build)
+        run: bun .github/scripts/native-ci.ts toolchain --expect built
+
+      - name: Check default Windows compiler selection without an override
+        if: runner.os == 'Windows'
+        run: env -u SOUNDLOOP_COMPILER bun .github/scripts/native-ci.ts toolchain --expect built
+
+      - name: CLAP-only fallback (no C++ compiler)
+        env:
+          SOUNDLOOP_CXX: none
+        run: |
+          bun .github/scripts/native-ci.ts toolchain --expect no-cxx
+          bun test studio/p3-vst3-host.property.test.ts --timeout 60000
+
+      - name: Property and native host tests
+        run: bun test .property.test.ts --timeout 60000
+
+      - name: Tear model tests
+        run: bun x tear test --runs "$TEAR_RUNS"
+
+      - name: Plugin crash/timeout isolation (CLAP + VST3)
+        env:
+          SOUNDLOOP_TEAR_PLUGIN_FAULTS: "1"
+        run: bun x tear test studio/plugin-lifecycle.tear.ts --runs 1
+
+      - name: Standalone CLI build + smoke
+        run: |
+          bun run build:cli
+          bin=artifacts/soundloop
+          if [ "$RUNNER_OS" = "Windows" ]; then bin=artifacts/soundloop.exe; fi
+          bun .github/scripts/native-ci.ts standalone "$bin"
+
+      - name: Upload tear failures
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tear-failures-${{ matrix.os }}
+          path: .tear-failures/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7

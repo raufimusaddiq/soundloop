@@ -2,6 +2,7 @@
 // Character: breathy, talking "ah/oh/ee" choir-ish voice that morphs vowel colour slowly; human and eerie.
 // Suits: house vocal chops, ambient choirs, DnB rave stabs, pop topline pads, afro-fusion hooks.
 const params = {
+  outputGain: { default: 0.267, min: 0, max: 4, unit: "x" },
   morph:    { default: 0.35, min: 0,    max: 1 },
   morphRate:{ default: 0.7,  min: 0,    max: 4, unit: "Hz" },
   morphDepth:{ default: 0.2, min: 0,    max: 0.5 },
@@ -38,5 +39,5 @@ function voice(v, p, s, d) {
   s.b3 = s.b3 + fc3 * hp3
   s.l3 = s.l3 + fc3 * s.b3
   const voiced = s.b1 * 1.0 + s.b2 * 0.75 + s.b3 * 0.35 + source * 0.08
-  return Math.tanh(voiced * 2.2) * adsr(v, p.attack, 0.15, 0.85, p.release) * v.vel * 0.65
+  return Math.tanh(voiced * 2.2) * adsr(v, p.attack, 0.15, 0.85, p.release) * v.vel * 0.65 * p.outputGain
 }

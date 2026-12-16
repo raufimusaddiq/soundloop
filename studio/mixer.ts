@@ -1,11 +1,17 @@
 // studio/mixer.ts — §7 mixer and §2 graph compilation. Pure data; no audio.
 // premaster and master are implicit nodes; master rack = chain owner "master".
+import { keyNodeId, type DeviceKey } from "./types.ts"
+import { CONTROL_SPEC, isTrackControl } from "./score.ts"
+const hasAudio = (t: { audioClips?: { muted?: boolean }[] }): boolean => t.audioClips?.some((c) => !c.muted) ?? false
 import type { Device, Params, Score, Track } from "./types.ts"
-import { compileDsl, describeDsl } from "./dsp/compiler.ts"
+import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
+import { resolveDeviceSource } from "./dsp/device.ts"
+import { parseTableRef } from "./dsp/tables.ts"
 import { validatePluginDevice } from "./plugins/score.ts"
 import { resolveVerified, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { describePluginAll } from "./plugins/describe.ts"
 import type { PluginParamInfo } from "./plugins/protocol.ts"
+import { BUILTIN_PRESETS, parseSfz } from "./sfz.ts"
 
 // ---- stock rack (§7) -----------------------------------------------------
 
@@ -38,7 +44,28 @@ const STOCK: Record<string, DeviceDescriptor> = {
     { meters: ["peak", "correlation"] }),
   "stock.eq": dev("stock.eq", "effect", 2,
     [P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 20, 20000, 20000),
-      P("bellGainDb", "dB", -24, 24, 0), P("bellHz", "Hz", 20, 20000, 1000), P("bellQ", "", 0.1, 10, 1)]),
+      P("hpSlope", "dB/oct", 12, 24, 12), P("lpSlope", "dB/oct", 12, 24, 12),
+      P("bellGainDb", "dB", -24, 24, 0), P("bellHz", "Hz", 20, 20000, 1000), P("bellQ", "", 0.1, 10, 1),
+      // mid* are aliases of the legacy bell (kept for scores written against the older naming).
+      P("midGainDb", "dB", -24, 24, 0), P("midHz", "Hz", 20, 20000, 1000), P("midQ", "", 0.1, 10, 1),
+      ...Array.from({ length: 8 }, (_, i): ParamSpec[] => [
+        S(`band${i + 1}Type`, ["off", "hp", "lp", "lowShelf", "highShelf", "bell", "notch", "tilt"]),
+        P(`band${i + 1}Hz`, "Hz", 20, 20000, 1000), P(`band${i + 1}GainDb`, "dB", -24, 24, 0),
+        P(`band${i + 1}Q`, "", 0.1, 10, 0.707),
+        S(`band${i + 1}Slope`, ["12", "24"]),
+        S(`band${i + 1}Channel`, ["stereo", "mid", "side"]),
+        // Dynamic mode: dynRangeDb > 0 pulls the band down by up to that many dB once its detector exceeds the threshold.
+        P(`band${i + 1}DynThresholdDb`, "dBFS", -80, 0, -30), P(`band${i + 1}DynRangeDb`, "dB", 0, 24, 0),
+        P(`band${i + 1}DynAttackMs`, "ms", 0.1, 500, 10), P(`band${i + 1}DynReleaseMs`, "ms", 1, 5000, 120),
+        B(`band${i + 1}DynSidechain`),
+      ]).flat()],
+    { sidechain: true }),
+  "stock.convolver": dev("stock.convolver", "effect", 2,
+    [S("preset", ["studio_room", "warm_plate", "concert_hall", "tight_chamber"]),
+      P("preDelayMs", "ms", 0, 500, 10), P("decayTrimS", "x", 0.1, 4, 1),
+      P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 20, 20000, 20000),
+      P("width", "x", 0, 2, 1), P("mix", "", 0, 1, 1), P("outputGainDb", "dB", -24, 24, 0)],
+    { meters: ["tailLength"] }),
   "stock.compressor": dev("stock.compressor", "effect", 2,
     [P("thresholdDbfs", "dBFS", -60, 0, -18), P("ratio", "x", 1, 20, 4), P("kneeDb", "dB", 0, 24, 0),
       P("attackMs", "ms", 0, 200, 10), P("releaseMs", "ms", 1, 2000, 120), P("makeupDb", "dB", -24, 24, 0),
@@ -51,11 +78,16 @@ const STOCK: Record<string, DeviceDescriptor> = {
   "stock.reverb": dev("stock.reverb", "effect", 2,
     [S("algorithm", ["room", "plate"]), P("preDelayMs", "ms", 0, 500, 20), P("decayS", "s", 0.05, 30, 1.5),
       P("dampingDb", "dB", 0, 24, 6), P("lowCutHz", "Hz", 20, 2000, 200), P("width", "x", 0, 2, 1),
-      P("mix", "", 0, 1, 1)],
+      P("mix", "", 0, 1, 1),
+      // FDN v2: room scale, delay-line modulation, early-reflection level.
+      P("roomSize", "x", 0.5, 2, 1), P("modRateHz", "Hz", 0.05, 5, 0.6), P("modDepthMs", "ms", 0, 5, 0.4),
+      P("erMix", "", 0, 1, 0.3)],
     { meters: ["tailLength"] }),
   "stock.saturation": dev("stock.saturation", "effect", 2,
-    [S("mode", ["soft", "hard"]), P("driveDb", "dB", -12, 24, 6), P("toneHz", "Hz", 100, 20000, 5000),
-      B("oversample"), P("outputDb", "dB", -24, 24, 0), P("mix", "", 0, 1, 1)],
+    [S("mode", ["soft", "hard", "tape", "tube", "softClip", "hardClip"]), P("driveDb", "dB", -12, 24, 6),
+      P("toneHz", "Hz", 100, 20000, 5000),
+      P("oversample", "x", 1, 4, 1), // quantised to 1 | 2 | 4 (linear-phase half-band FIR, reports latency)
+      P("outputDb", "dB", -24, 24, 0), P("mix", "", 0, 1, 1)],
     { meters: ["harmonics"] }),
   "stock.limiter": dev("stock.limiter", "effect", 2,
     [P("inputGainDb", "dB", -24, 24, 0), P("ceilingDbtp", "dBTP", -12, 0, -1),
@@ -63,13 +95,15 @@ const STOCK: Record<string, DeviceDescriptor> = {
     { meters: ["reduction", "truePeak"] }),
   "stock.synth": dev("stock.synth", "instrument", 2,
     [S("waveform", ["sine", "saw", "square", "triangle", "pulse"]), P("cutoffHz", "Hz", 20, 20000, 4000),
-      P("resonance", "", 0, 1.5, 0.2), S("filterMode", ["lp", "hp", "bp"]),
+      P("resonance", "", 0, 1.5, 0.2), S("filterMode", ["lp", "hp", "bp", "lp24"]),
+      P("filterDriveDb", "dB", 0, 24, 0),
       P("attackS", "s", 0, 5, 0.01), P("decayS", "s", 0, 5, 0.1),
       P("sustain", "", 0, 1, 0.7), P("releaseS", "s", 0, 10, 0.3), P("glideMs", "ms", 0, 500, 0),
       S("osc2Wave", ["off", "sine", "saw", "square", "triangle", "pulse"]),
       P("osc2DetuneCents", "cents", -2400, 2400, 0), P("osc2Level", "", 0, 1, 0),
       P("unisonVoices", "", 1, 7, 1), P("unisonDetuneCents", "cents", 0, 100, 12),
-      P("unisonSpread", "", 0, 1, 0), P("subLevel", "", 0, 1, 0), P("noiseLevel", "", 0, 1, 0),
+      P("unisonSpread", "", 0, 1, 0), P("unisonPhaseSeed", "", 0, 1000, 0),
+      P("subLevel", "", 0, 1, 0), P("noiseLevel", "", 0, 1, 0),
       P("pulseWidth", "", 0.05, 0.95, 0.5),
       P("filterEnvAmount", "Hz", -8000, 16000, 0), P("filterAttackS", "s", 0, 5, 0),
       P("filterDecayS", "s", 0, 5, 0.1), P("filterSustain", "", 0, 1, 0),
@@ -89,10 +123,17 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("startMs", "ms", 0, 600000, 0), P("endMs", "ms", 0, 600000, 0), B("loop"),
       P("loopStartMs", "ms", 0, 600000, 0), B("reverse"), P("gainDb", "dB", -24, 24, 0),
       P("velocityCurve", "", 0.1, 4, 1)]),
+  "stock.multisampler": dev("stock.multisampler", "instrument", 2,
+    [P("velCurve", "", 0.1, 4, 1), P("releaseVolDb", "dB", -48, 12, 0), P("roomMicDb", "dB", -60, 0, -60),
+      P("width", "x", 0, 2, 1), P("outputGainDb", "dB", -24, 24, 0), S("quality", ["hermite", "sinc"])]),
   "stock.gate": dev("stock.gate", "effect", 2,
     [P("thresholdDbfs", "dBFS", -60, 0, -40), P("attackMs", "ms", 0, 200, 1), P("holdMs", "ms", 0, 1000, 50),
       P("releaseMs", "ms", 1, 2000, 100), P("rangeDb", "dB", -100, 0, -80)],
     { sidechain: true, meters: ["gainReduction"] }),
+  "stock.filter": dev("stock.filter", "effect", 2,
+    [S("mode", ["lp", "hp", "bp", "notch", "lp24"]), P("cutoffHz", "Hz", 20, 20000, 1000),
+      P("q", "", 0.1, 10, 0.707), P("driveDb", "dB", 0, 24, 0),
+      P("lfoRateHz", "Hz", 0.05, 40, 1), P("lfoDepth", "", 0, 1, 0), P("mix", "", 0, 1, 1)]),
   "stock.chorus": dev("stock.chorus", "effect", 2,
     [P("rateHz", "Hz", 0.05, 10, 0.5), P("depthMs", "ms", 0, 20, 3), P("voices", "", 1, 4, 2),
       P("mix", "", 0, 1, 0.5), B("stereo", true)]),
@@ -102,16 +143,49 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("toneHz", "Hz", 500, 20000, 20000)]),
   "stock.bitcrusher": dev("stock.bitcrusher", "effect", 2,
     [P("bits", "bits", 1, 16, 8), P("downsample", "x", 1, 64, 1), P("mix", "", 0, 1, 1)]),
+  "stock.flanger": dev("stock.flanger", "effect", 2,
+    [P("rateHz", "Hz", 0.05, 10, 0.5), P("depthMs", "ms", 0, 10, 3), P("delayMs", "ms", 0, 20, 5),
+      P("feedback", "", 0, 0.95, 0.4), P("stereoPhase", "", 0, 1, 0.25), P("mix", "", 0, 1, 0.5)]),
+  "stock.phaser": dev("stock.phaser", "effect", 2,
+    [P("rateHz", "Hz", 0.05, 10, 0.5), P("depth", "", 0, 1, 0.5), P("centerHz", "Hz", 20, 20000, 800),
+      P("feedback", "", 0, 0.95, 0.4), S("stages", ["4", "6", "8"]), P("stereoPhase", "", 0, 1, 0.25),
+      P("mix", "", 0, 1, 0.5)]),
+  "stock.multiband": dev("stock.multiband", "effect", 2,
+    [S("bands", ["3", "4"]), P("lowHz", "Hz", 20, 2000, 150), P("midHz", "Hz", 100, 8000, 1000),
+      P("highHz", "Hz", 500, 20000, 5000), P("mix", "", 0, 1, 1),
+      ...Array.from({ length: 4 }, (_, i): ParamSpec[] => [
+        P(`band${i + 1}ThresholdDb`, "dBFS", -60, 0, -24), P(`band${i + 1}Ratio`, "x", 1, 20, 2),
+        P(`band${i + 1}AttackMs`, "ms", 0, 200, 20), P(`band${i + 1}ReleaseMs`, "ms", 1, 2000, 150),
+        P(`band${i + 1}MakeupDb`, "dB", -24, 24, 0), B(`band${i + 1}Bypass`),
+      ]).flat()],
+    { meters: ["gainReduction"] }),
+  "stock.deesser": dev("stock.deesser", "effect", 2,
+    [S("mode", ["split", "wide"]), P("freqHz", "Hz", 3000, 12000, 6500), P("bandwidthQ", "", 0.3, 10, 2),
+      P("thresholdDb", "dBFS", -60, 0, -30), P("ratio", "x", 1, 20, 4), P("maxReductionDb", "dB", 0, 24, 12),
+      P("attackMs", "ms", 0.05, 50, 0.5), P("releaseMs", "ms", 1, 500, 40), B("listen")],
+    { meters: ["gainReduction"] }),
+  "stock.transient": dev("stock.transient", "effect", 2,
+    [P("attackDb", "dB", -12, 12, 0), P("sustainDb", "dB", -12, 12, 0), P("attackMs", "ms", 0.5, 50, 10),
+      P("releaseMs", "ms", 10, 1000, 150), P("outputGainDb", "dB", -24, 24, 0), P("mix", "", 0, 1, 1)],
+    { meters: ["gainReduction"] }),
 }
+
+/** Every stock device type, in catalog order (host catalog + mixer + builders parity). */
+export const STOCK_TYPES: string[] = Object.keys(STOCK)
 
 export function describe(id: string): DeviceDescriptor | undefined {
   return Object.hasOwn(STOCK, id) ? STOCK[id] : undefined
 }
 
+/** Resolve a dsl device's inline source / patch reference to source text. */
+export function dslSourceOf(d: Device): string | undefined {
+  try { return resolveDeviceSource(d.source, d.patch) } catch { return undefined }
+}
+
 /** Param specs for a device definition (stock, dsl, or plugin when inventory is supplied). */
 export function dslParamSpecs(source: string): ParamSpec[] | undefined {
   try {
-    return describeDsl(source).params.map((p): ParamSpec => ({
+    return describeDsl(normalizeNewlines(resolveDeviceSource(source) ?? "")).params.map((p): ParamSpec => ({
       name: p.name, unit: p.unit ?? "", min: p.min, max: p.max, def: p.default, auto: true,
     }))
   } catch { return undefined }
@@ -119,7 +193,7 @@ export function dslParamSpecs(source: string): ParamSpec[] | undefined {
 
 export function deviceKind(d: Device, plugins?: PluginRuntimeOptions): "effect" | "instrument" | undefined {
   if (d.type === "dsl") {
-    try { return describeDsl(d.source ?? "").kind } catch { return undefined }
+    try { return describeDsl(dslSourceOf(d) ?? "").kind } catch { return undefined }
   }
   if (d.type === "plugin") {
     const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
@@ -134,12 +208,13 @@ export function deviceDescriptor(d: Device, plugins?: PluginRuntimeOptions): Dev
   const stock = describe(d.type)
   if (stock) return stock
   if (d.type === "dsl") {
+    const src = dslSourceOf(d) ?? ""
     let desc
-    try { desc = describeDsl(d.source ?? "") } catch { return undefined }
+    try { desc = describeDsl(src) } catch { return undefined }
     return {
       id: d.type, kind: desc.kind, channels: 2, latencyMs: 0, tailMs: 0,
       sidechain: desc.kind === "effect", meters: [],
-      params: dslParamSpecs(d.source ?? "") ?? [],
+      params: dslParamSpecs(src) ?? [],
     }
   }
   if (d.type === "plugin") {
@@ -148,7 +223,7 @@ export function deviceDescriptor(d: Device, plugins?: PluginRuntimeOptions): Dev
     return {
       id: d.type, kind: entry.kind === "instrument" ? "instrument" : "effect",
       channels: 2, latencyMs: ((entry.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000),
-      tailMs: 0, sidechain: false, meters: [], params: [],
+      tailMs: 0, sidechain: entry.ports?.audioInBuses?.hasSidechain === true, meters: [], params: [],
     }
   }
   return undefined
@@ -167,6 +242,7 @@ export function divisionMs(division: string, bpm: number): number {
 /** Error text for one param value against its spec; undefined when usable. */
 function paramError(p: ParamSpec, value: number | string | boolean | undefined, bpm: number): string | undefined {
   if (value === undefined) return undefined
+  if (p.name === "oversample" && typeof value === "boolean") return undefined // legacy bool: true -> 2x, false -> 1x
   if (p.unit === "bool")
     return typeof value === "boolean" ? undefined : `${p.name} ${String(value)} is not bool`
   if (p.auto === "step" && p.unit !== "bool") {
@@ -208,6 +284,13 @@ export function resolveParams(type: string, params: Params): Params {
 const num = (v: number | string | boolean | undefined, def: number): number =>
   typeof v === "number" && Number.isFinite(v) ? v : def
 
+/** stock.saturation oversample factor: the schema number quantised to 1 | 2 | 4; legacy booleans: true -> 2, false -> 1. */
+export const satOversample = (v: unknown): 1 | 2 | 4 =>
+  v === true ? 2 : typeof v !== "number" || !(v >= 1.5) ? 1 : v < 3 ? 2 : 4
+/** Half-band FIR half-length M (taps 2M+1). Latency in frames: 2x = M, 4x = 1.5 M (linear phase). */
+export const SAT_HALFBAND_M = 24
+export const satLatencyFrames = (os: 1 | 2 | 4): number => (os === 1 ? 0 : os === 2 ? SAT_HALFBAND_M : SAT_HALFBAND_M * 1.5)
+
 // Reported processing latency per instance. Delay echoes and reverb tails are
 // musical, not latency; only limiter lookahead compensates.
 function latencyOf(d: Device, plugins?: PluginRuntimeOptions): number {
@@ -215,6 +298,8 @@ function latencyOf(d: Device, plugins?: PluginRuntimeOptions): number {
     const sr = plugins?.sampleRate ?? 48000
     return Math.round(num(d.params.lookaheadMs, 4) * sr / 1000) * 1000 / sr
   }
+  if (d.type === "stock.saturation")
+    return satLatencyFrames(satOversample(d.params.oversample)) * 1000 / (plugins?.sampleRate ?? 48000)
   if (d.type === "plugin") {
     const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
     return ((entry?.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000)
@@ -227,6 +312,11 @@ function tailOf(d: Device, bpm: number): number {
   switch (d.type) {
     case "stock.reverb":
       return num(p.preDelayMs, 20) + num(p.decayS, 1.5) * 1000
+    case "stock.convolver": {
+      const base = { studio_room: 1800, warm_plate: 2400, concert_hall: 3800, tight_chamber: 700 }[
+        (typeof p.preset === "string" ? p.preset : "studio_room") as string] ?? 1800
+      return num(p.preDelayMs, 10) + base * num(p.decayTrimS, 1)
+    }
     case "stock.delay": {
       const feedback = num(p.feedback, 0.3)
       const echoes = feedback > 0 ? Math.ceil(Math.log(0.001) / Math.log(feedback)) : 1
@@ -238,6 +328,8 @@ function tailOf(d: Device, bpm: number): number {
       return 3 * Math.max(num(p.pitchDecayMs, 40), num(p.bodyDecayMs, 80), num(p.noiseDecayMs, 80))
     case "stock.sampler":
       return num(p.releaseMs, 200)
+    case "stock.multisampler":
+      return 1500 // longest built-in release; packs with longer tails are measured by the bounce window
     default:
       return 0
   }
@@ -247,7 +339,7 @@ function tailOf(d: Device, bpm: number): number {
 
 export interface GraphDevice {
   id: string; type: string; params: Params
-  asset?: string; source?: string; plugin?: string; version?: string; state?: string; binaryDigest?: string
+  asset?: string; source?: string; patch?: string; preset?: string; pack?: string; sfz?: string; tables?: Device["tables"]; plugin?: string; version?: string; state?: string; binaryDigest?: string
   latencyMs: number; tailMs: number
   key?: Device["key"]
   automation: NonNullable<Score["automation"]>
@@ -312,7 +404,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   const baked = new Set(score.tracks.flatMap(t => t.frozen?.chain?.order ?? []))
   for (const d of score.devices ?? []) {
     if (d.key && !ownerOf(d.id) && !baked.has(d.id)) throw Error(`keyed device ${d.id} is not in any chain`)
-    if (d.key && !tracks.has(d.key.track)) throw Error(`device ${d.id}: key track missing ${d.key.track}`)
+    if (d.key && !nodeIds.has(keyNodeId(d.key))) throw Error(`device ${d.id}: key node missing ${keyNodeId(d.key)}`)
   }
   const anySolo = score.tracks.some((t) => t.solo)
 
@@ -323,6 +415,11 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
         id, type: d.type, params: d.params,
         ...(d.asset !== undefined ? { asset: d.asset } : {}),
         ...(d.source !== undefined ? { source: d.source } : {}),
+        ...(d.patch !== undefined ? { patch: d.patch } : {}),
+        ...(d.preset !== undefined ? { preset: d.preset } : {}),
+        ...(d.pack !== undefined ? { pack: d.pack } : {}),
+        ...(d.sfz !== undefined ? { sfz: d.sfz } : {}),
+        ...(d.tables !== undefined ? { tables: d.tables } : {}),
         ...(d.plugin !== undefined ? { plugin: d.plugin } : {}),
         ...(d.binaryDigest !== undefined ? { binaryDigest: d.binaryDigest } : {}),
         ...(d.version !== undefined ? { version: d.version } : {}),
@@ -363,7 +460,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   for (const d of score.devices ?? []) {
     if (!d.key) continue
     const to = ownerOf(d.id)
-    if (to) edges.push({ from: d.key.track, to, via: "sidechain", tap: d.key.tap, device: d.id, alignmentMs: 0, active: false })
+    if (to) edges.push({ from: keyNodeId(d.key), to, via: "sidechain", tap: d.key.tap, device: d.id, alignmentMs: 0, active: false })
   }
 
   // Topological order with cycle rejection; sidechains are dependencies too.
@@ -405,7 +502,7 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
     }
     const t = n.kind === "track" ? tracks.get(n.id)! : undefined
     const passes = !t?.mute
-    let live = !!t && !n.silent && t.clips.length > 0
+    let live = !!t && !n.silent && (t.clips.length > 0 || hasAudio(t))
     for (const e of ins.get(id) ?? []) {
       if (e.via === "sidechain") continue
       const m = byId.get(e.from)!
@@ -417,11 +514,15 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   }
   // Sidechain feeds a detector, never a second audible copy: the key stays
   // routed while its owner is live, even if the key track is soloed out.
-  // Signal, not audibility: an empty key carries nothing to detect.
+  // Signal, not audibility: an empty key carries nothing to detect. Bus and
+  // return keys act on `live`; a muted track key is dead even if a parented
+  // bus still carries other tracks.
   for (const e of edges) {
     if (e.via !== "sidechain") continue
-    const kt = tracks.get(e.from)!
-    e.active = !kt.mute && kt.clips.length > 0 && byId.get(e.to)!.live
+    const kt = tracks.get(e.from)
+    e.active = kt !== undefined
+      ? !kt.mute && (kt.clips.length > 0 || hasAudio(kt)) && byId.get(e.to)!.live
+      : byId.get(e.from)!.live && byId.get(e.to)!.live
   }
 
   // Keys meet the main signal at their consuming insert, not the strip input.
@@ -464,6 +565,10 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
 // ---- validation ------------------------------------------------------------
 
 const pluginMetaCache = new Map<string, PluginParamInfo[]>()
+function pluginMetaSet(key: string, v: PluginParamInfo[]): void {
+  pluginMetaCache.delete(key); pluginMetaCache.set(key, v)
+  if (pluginMetaCache.size > 256) pluginMetaCache.delete(pluginMetaCache.keys().next().value!)
+}
 
 /** Scanned/live plugin parameter metadata, or undefined + explicit warning when unresolved. */
 function pluginMetadata(
@@ -485,7 +590,7 @@ function pluginMetadata(
     warnings.push(`${label}: plugin ${d.plugin} unresolved; parameter constraints not verified`)
     return undefined
   }
-  if (entry.format !== "clap" || !entry.path) {
+  if ((entry.format !== "clap" && entry.format !== "vst3") || !entry.path) {
     warnings.push(`${label}: plugin ${d.plugin} has no live metadata; parameter constraints not verified`)
     return undefined
   }
@@ -493,9 +598,10 @@ function pluginMetadata(
   const verified = resolveVerified(entry, opts)
   const key = `${plugins?.hostPath ?? ""}|${plugins?.sampleRate ?? ""}|${entry.id}|${verified.binaryDigest}|${verified.path}`
   let meta = pluginMetaCache.get(key)
+  if (meta !== undefined) { pluginMetaCache.delete(key); pluginMetaCache.set(key, meta) }
   if (meta === undefined) {
     meta = describePluginAll(verified.entry, opts).params
-    pluginMetaCache.set(key, meta)
+    pluginMetaSet(key, meta)
   }
   return meta
 }
@@ -588,27 +694,46 @@ export function validateMixReport(
     if (!Number.isFinite(s.gainDb)) errors.push(`send ${s.id}: gainDb ${String(s.gainDb)}`)
   }
 
-  const trackIds = new Set(score.tracks.map((t) => t.id))
   const checkKey = (d: Device, allowKey: boolean): void => {
     if (!d.key) return
     if (!allowKey) errors.push(`device ${d.id}: unsupported sidechain`)
-    if (!trackIds.has(d.key.track)) errors.push(`device ${d.id}: key track missing ${d.key.track}`)
-    if (d.key.tap !== "postInsert" && d.key.tap !== "postFader")
-      errors.push(`device ${d.id}: bad key tap ${String(d.key.tap)}`)
+    const k: DeviceKey = d.key as DeviceKey
+    const fields = ["track", "bus", "return"].filter(f => f in k)
+    if (fields.length !== 1) errors.push(`device ${d.id}: key must tap exactly one of track, bus or return`)
+    else {
+      const field = fields[0] as "track" | "bus" | "return"
+      const rows = field === "track" ? score.tracks : field === "bus" ? (score.buses ?? []) : (score.returns ?? [])
+      if (!rows.some(r => r.id === (k as Record<string, string>)[field])) errors.push(`device ${d.id}: key ${field} missing ${(k as Record<string, string>)[field]}`)
+    }
+    if (k.tap !== "postInsert" && k.tap !== "postFader")
+      errors.push(`device ${d.id}: bad key tap ${String(k.tap)}`)
   }
   for (const d of score.devices ?? []) {
     if (d.type === "dsl") {
-      if (typeof d.source !== "string" || !d.source.trim()) {
-        errors.push(`device ${d.id}: dsl source must be a non-empty string`)
+      let src: string | undefined
+      try { src = resolveDeviceSource(d.source, d.patch) } catch (e) {
+        errors.push(`device ${d.id}: ${e instanceof Error ? e.message : String(e)}`)
         continue
       }
-      const compiled = compileDsl(d.source)
+      if (typeof src !== "string" || !src.trim()) {
+        errors.push(`device ${d.id}: dsl requires source (non-empty PsychoScript DSP) or patch (built-in patch name, e.g. "rhodes_tine")`)
+        continue
+      }
+      const compiled = compileDsl(normalizeNewlines(src))
       if (!compiled.ok) {
         const e = compiled.error
         errors.push(`device ${d.id}: dsl compile error at ${e.line}:${e.col}: ${e.message}${e.hint ? ` (hint: ${e.hint})` : ""}`)
         continue
       }
-      const desc = describeDsl(d.source)
+      const desc = compiled.compiled.description
+      const declared = compiled.compiled.layout.tables
+      for (const [name, b] of Object.entries(d.tables ?? {})) {
+        const ref = typeof b === "string" ? b : Array.isArray(b) ? undefined : b.ref
+        if (!declared.some((t) => t.name === name)) errors.push(`device ${d.id}: unknown table ${name}`)
+        else if (ref !== undefined && !parseTableRef(ref)) errors.push(`device ${d.id}: table ${name} ref ${JSON.stringify(ref)} must be builtin:<name>, asset:<sha256> or a sha256`)
+      }
+      for (const t of declared)
+        if (t.kind === "slot" && !Object.hasOwn(d.tables ?? {}, t.name)) errors.push(`device ${d.id}: table ${t.name} is not bound; set device tables: { ${t.name}: "<sha256>" | "builtin:<name>" }`)
       for (const [name, value] of Object.entries(d.params ?? {})) {
         const p = desc.params.find((x) => x.name === name)
         if (!p) { errors.push(`device ${d.id}: unknown param ${name}`); continue }
@@ -620,6 +745,8 @@ export function validateMixReport(
     }
     if (d.type === "plugin") {
       errors.push(...validatePluginDevice(d))
+      const known = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
+      checkKey(d, !known || known.ports?.audioInBuses?.hasSidechain === true) // unresolved plugins are reported elsewhere
       const meta = pluginMetadata(d, plugins, warnings, `device ${d.id}`, frozenIds)
       if (meta) {
         for (const [name, value] of Object.entries(d.params ?? {})) {
@@ -650,6 +777,16 @@ export function validateMixReport(
       if (msg) errors.push(`device ${d.id}: ${msg}`)
     }
     checkKey(d, spec.sidechain)
+    if (d.type === "stock.multisampler") {
+      const given = [d.preset, d.pack, d.sfz, d.asset].filter((x) => x !== undefined)
+      if (given.length !== 1) errors.push(`device ${d.id}: stock.multisampler needs exactly one of preset, pack, sfz or asset`)
+      else if (d.sfz !== undefined) {
+        try { parseSfz(d.sfz) } catch (e) { errors.push(`device ${d.id}: ${e instanceof Error ? e.message : String(e)}`) }
+      } else if (d.preset !== undefined && !Object.hasOwn(BUILTIN_PRESETS, d.preset))
+        errors.push(`device ${d.id}: unknown preset ${JSON.stringify(d.preset)}; built-ins: ${Object.keys(BUILTIN_PRESETS).join(", ")}`)
+      else if (d.pack !== undefined && !(score.packages ?? []).some((k) => k.id === d.pack))
+        errors.push(`device ${d.id}: pack ${JSON.stringify(d.pack)} is not in score.packages (install it, then lock it)`)
+    }
   }
   const CURVES = ["step", "linear", "exp", "log", "scurve", "hold"]
   const checkPoints = (id: string, l: NonNullable<Score["automation"]>[number], lo: number, hi: number): void => {
@@ -686,6 +823,14 @@ export function validateMixReport(
         errors.push(`automation ${l.id}: target ${t.kind} missing ${String(t.id)}`)
         continue
       }
+      if (isTrackControl(t.parameter)) {
+        if (t.kind !== "track") { errors.push(`automation ${l.id}: ${t.parameter} lanes target tracks`); continue }
+        const c = CONTROL_SPEC[t.parameter]
+        if (l.unit !== "normalized" && l.unit !== c.unit)
+          errors.push(`automation ${l.id}: unit ${l.unit} != ${c.unit}`)
+        checkPoints(l.id, l, l.unit === "normalized" ? 0 : c.min, l.unit === "normalized" ? 1 : c.max)
+        continue
+      }
       if (t.parameter !== "gainDb" && t.parameter !== "pan") {
         errors.push(`automation ${l.id}: unknown target parameter ${String(t.parameter)}`)
         continue
@@ -720,7 +865,7 @@ export function validateMixReport(
     let lo = 0
     let hi = 1
     if (d.type === "dsl") {
-      const specs = dslParamSpecs(d.source ?? "")
+      const specs = dslParamSpecs(dslSourceOf(d) ?? "")
       if (specs === undefined) continue // compile error already reported
       p = specs.find((x) => x.name === l.parameter)
       if (!p) { errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.type}`); continue }

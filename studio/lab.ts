@@ -1,6 +1,7 @@
 import { assertMultiPassDeterministic, bounce, type BounceOptions } from "./bounce.ts"
-import { describeDsl } from "./dsp/compiler.ts"
-import { barRange } from "./listening.ts"
+import { describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
+import { barRange, barStartTick } from "./listening.ts"
+import { scoreTickToFrame } from "./score.ts"
 import { deviceKind, validateMixReport } from "./mixer.ts"
 import { inspect, truePeakAmplitude } from "./perception.ts"
 import { PPQ, validateScore } from "./score.ts"
@@ -9,6 +10,7 @@ import { encodeWav } from "./wav.ts"
 import { bandDifference, harmonicProfile } from "./spectral.ts"
 import { timbreFingerprint } from "./timbre.ts"
 import { hearing, impulseResponse } from "./hearing.ts"
+import { multisamplerInstrument, replayTriggers } from "./sfz.ts"
 import { audibility } from "./space.ts"
 
 const sr = 48000
@@ -53,15 +55,36 @@ export function integrity(channels: Float32Array[], sampleRate: number) {
 export interface Probe {
   source?: string
   params?: Params
+  /** const-tables bindings for `source` ("builtin:<name>", asset sha256, literal samples); chain devices carry their own. */
+  tables?: Device["tables"]
   chain?: Device[]
   notes?: Note[]
   seconds?: number
+  /** Pack lock entries for stock.multisampler chain devices that name a pack (bytes come from options.instruments). */
+  packages?: Score["packages"]
 }
 
+/** Which regions each probe note fires (velocity layer, round-robin slot, keyswitch state, release triggers). Pure replay; no audio. */
+function multisamplerReport(devices: Device[], notes: Note[], bpm: number, options: BounceOptions) {
+  const d = devices.find(x => x.type === "stock.multisampler")
+  if (!d) return undefined
+  const inst = options.instruments?.get(d.id) ?? multisamplerInstrument({ id: d.id, preset: d.preset, sfz: d.sfz, pack: d.pack, asset: d.asset }, sr)
+  const secPerTick = 60 / (bpm * PPQ)
+  const ordered = [...notes].sort((a, b) => a.at - b.at)
+  const events = replayTriggers(inst.regions, ordered.map(n => ({ start: n.at, dur: n.duration, pitch: n.pitch, velocity: n.velocity, articulation: n.articulation })), 1 / secPerTick)
+  return { device: d.id, instrument: inst.name, regions: inst.regions.length, unsupportedOpcodes: inst.warnings,
+    triggers: events.map(e => ({ note: ordered[e.note]!.id, at: e.frame, on: e.on, pitch: e.pitch, velocity: e.velocity, keyswitch: e.swLast ?? null,
+      regions: e.hits.map(h => ({ sample: h.region.sample, velRange: [h.region.lovel, h.region.hivel], seqPosition: h.region.seqPosition,
+        seqLength: h.region.seqLength, trigger: h.region.trigger, gain: round3(h.gain) })) })) }
+}
+const round3 = (x: number) => Math.round(x * 1000) / 1000
+
 export async function probe(bpm: number, request: Probe, options: BounceOptions) {
-  const { seconds = 2, source, params, chain = [] } = request
+  const { seconds = 2, source: rawSource, params, chain = [] } = request
+  const source = rawSource === undefined ? undefined : normalizeNewlines(rawSource)
   if (!Number.isFinite(seconds) || seconds < 0.05 || seconds > 8) throw Error("Probe duration must be 0.05..8 seconds")
   if (params && !source) throw Error("params requires source; chain devices have their own params")
+  if (request.tables && !source) throw Error("tables requires source; chain devices have their own tables")
   if (!chain.length && !source) throw Error("Supply PsychoScript source or an ordered device chain")
   if (chain.length > 16) throw Error("At most 16 chain devices")
   for (const d of chain) {
@@ -71,7 +94,7 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
   const devices = [...chain]
   if (source !== undefined) {
     describeDsl(source)
-    devices.unshift({ id: "probe-source", type: "dsl", source, params: params ?? {} })
+    devices.unshift({ id: "probe-source", type: "dsl", source, params: params ?? {}, ...(request.tables ? { tables: request.tables } : {}) })
   }
   const impulse = deviceKind(devices[0], options.plugins) === "effect"
   if (impulse) {
@@ -86,9 +109,11 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
     version: 1, bpm, patterns: [{ id: "probe-pattern", length, notes }],
     tracks: [{ id: "probe-track", name: "Probe", clips: [{ pattern: "probe-pattern", at: 0, repeats: 1, transpose: 0 }] }],
     devices, chains: [{ id: "probe-chain", owner: "probe-track", order: devices.map(d => d.id) }],
+    ...(request.packages?.length ? { packages: request.packages } : {}),
   })
   const report = validateMixReport(score, options.plugins)
   if (report.errors.length) throw Error(report.errors.join("; "))
+  const sampled = multisamplerReport(devices, notes, bpm, options)
   const channels = await bounce(score, { ...options, sampleRate: sr, untilFrame: Math.round(seconds * sr) })
   const { levels, tone, stereo } = inspect(channels, { sampleRate: sr })
   const harmonics = impulse ? null : harmonicProfile(channels, sr, bpm, notes)
@@ -102,14 +127,14 @@ export async function probe(bpm: number, request: Probe, options: BounceOptions)
   return { channels, metadata: { stimulus: impulse ? "impulse" : "notes", bpm, seconds, levels, tone, stereo,
     hearing: hearing(channels, sr), impulseResponse: impulse ? impulseResponse(channels, sr) : null,
     harmonics, peaks: timbreFingerprint(channels, sr).peaks,
-    integrity: signal, warnings, measurements: "Before preview gain", guide: "synthesis" } }
+    integrity: signal, ...(sampled ? { multisampler: sampled } : {}), warnings, measurements: "Before preview gain", guide: "synthesis" } }
 }
 
 /** Measure the difference at the master, including downstream nonlinearities. */
 export async function contribution(score: Score, options: BounceOptions, fromBar: number, untilBar: number,
   node?: string, effect?: string, profile = "original") {
   if (!!node === !!effect) throw Error("Supply exactly one node ID or effect device ID")
-  const range = barRange(score.bpm, sr, fromBar, untilBar)
+  const range = barRange(score, sr, fromBar, untilBar)
   const frames = range.untilFrame - range.fromFrame
   if (frames > 8 * sr) throw Error("Select at most 8 seconds for contribution")
   const opts = { ...options, ...range, sampleRate: sr }

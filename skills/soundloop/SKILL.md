@@ -33,8 +33,10 @@ and asset IDs — no shell, no plugin loading.
 - Checks: `bun run typecheck` and `bun run test:tear`. Never bounce or monitor
   a user's project without a request.
 - Musical time: bars start at 1; ranges exclude the end. Integer ticks, 960
-  per quarter note; a note's `at` is relative to its pattern. The current
-  score supports constant tempo and 4/4.
+  per quarter note; a note's `at` is relative to its pattern. `bpm` and
+  4/4 are defaults. With `tempoMap` or `meterMap`, use the score-aware
+  `music.barTick(bar,score)` and `plan`, not constant-BPM arithmetic.
+  `sections` can name musical roles. Honor explicit intent over conventions.
 - Revisions: edits validate against a base revision, commit atomically.
   Snapshot A before editing, name B after; restore creates a new revision.
   A stale base returns `STALE_REVISION`. Diffs show by ID, e.g.
@@ -48,8 +50,8 @@ and asset IDs — no shell, no plugin loading.
   reason): run `rules`. Name section intent in `impact` or
   `review.sectionIntents` so deliberate quiet or steady sections aren't
   judged as failed lifts.
-- Delivered scope: plugin hosting is CLAP-only; VST3/LV2 are detected and
-  reported `UNSUPPORTED`; these formats have no processing backend.
+- Check `lab` before choosing a plugin. CLAP and VST3 need their respective
+  native hosts; VST3 without its host and all LV2 entries are discovery-only.
   `plugins.scan` roots are configured by the host (e.g.
   `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command), never by
   agent path arguments; use `plugins.list`/`plugins.describe`/`plugins.state`.
@@ -60,6 +62,14 @@ and asset IDs — no shell, no plugin loading.
   also take raw PsychoScript files, and `device stock.eq` / `patch <name>`
   take a bare word (CLI only; MCP always takes JSON). Genre palettes and template songs were removed; the
   taste reference is principles-only.
+- For recorded takes use `audioClips` (comp lanes, fades, warp) and
+  `consolidate`; for SFZ instruments use `stock.multisampler`. Check asset
+  and pack availability first. For playback use `transport.swap` then
+  `transport.play` in a persistent MCP host; offline rendering is independent.
+- Use `reference` for a supplied mix and `vocal` for an isolated vocal
+  with an optional bed. For DAW handoff use `dawproject` with `includeStems`
+  if there are audio clips or non-portable processors. `pack` retains
+  Soundloop's editable source and history.
 
 ## Working loop
 

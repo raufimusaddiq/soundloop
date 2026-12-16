@@ -4,11 +4,13 @@
 // No audio operations, no new dependencies.
 import {
   closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, renameSync, unlinkSync, writeSync,
+  readdirSync, renameSync, rmdirSync, rmSync, unlinkSync, writeSync,
 } from "node:fs"
 import { dirname, join } from "node:path"
 import { Project, canonical, validate } from "./project.ts"
 import type { Score } from "./types.ts"
+import type { Attribution } from "./packages.ts"
+import { buildDawproject, verifyDawproject, type DawprojectOptions } from "./dawproject.ts"
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 const HEX64 = /^[0-9a-f]{64}$/
@@ -54,9 +56,16 @@ export class SessionError extends Error {
 // path-safe id (no arbitrary paths, no symlinks). close() only evicts the
 // warm instance: the directory is the session, so attach() reopens it.
 export class Sessions {
+  // ponytail: bounded LRU (256); a Project is a thin dir handle, eviction is free.
   private readonly warm = new Map<string, Project>()
+  private static readonly WARM_MAX = 256
 
   constructor(readonly root: string) {}
+
+  private warmSet(id: string, p: Project): void {
+    this.warm.delete(id); this.warm.set(id, p)
+    if (this.warm.size > Sessions.WARM_MAX) this.warm.delete(this.warm.keys().next().value!)
+  }
 
   private dir(id: string): string {
     if (!SAFE_ID.test(id))
@@ -69,19 +78,19 @@ export class Sessions {
     const dir = join(this.root, id)
     if (existsSync(dir)) throw new SessionError("EXISTS", `session ${id} already exists`)
     const project = Project.create(dir, score)
-    this.warm.set(id, project)
+    this.warmSet(id, project)
     return id
   }
 
   attach(id: string): Project {
     const dir = this.dir(id)
     const warm = this.warm.get(id)
-    if (warm) return warm
+    if (warm) { this.warm.delete(id); this.warm.set(id, warm); return warm }
     const st = lstatSync(dir, { throwIfNoEntry: false })
     if (!st) throw new SessionError("UNKNOWN_SESSION", `no session ${id}`)
     if (st.isSymbolicLink()) throw new SessionError("SYMLINK", `session ${id} is a symlink, not a directory`)
     const project = Project.open(dir)
-    this.warm.set(id, project)
+    this.warmSet(id, project)
     return project
   }
 
@@ -118,6 +127,7 @@ export interface Bundle {
   objects: Record<string, string>   // score hash -> canonical score JSON
   blobs: Record<string, string>     // binary object hash -> base64 bytes (plugin state, metadata…)
   assets: Record<string, string>    // asset hash -> base64 bytes, when present on disk
+  attributions?: Attribution[]      // CC-BY pack notices owed by packages locked in the head score
 }
 
 function strings(value: unknown, label: string): Record<string, string> {
@@ -175,7 +185,7 @@ function referencedObjects(score: Score): { required: Set<string>; candidates: S
 /** Portable handoff: reachable revisions (head + snapshots, closed over
  *  parents), their score objects, and asset bytes found under dir/assets.
  *  Missing assets stay hash references for relinking. No audio is touched. */
-export function exportProject(project: Project): string {
+export function exportProject(project: Project, attributions: Attribution[] = []): string {
   const dir = project.dir
   const manifestFile = join(dir, "project.json")
   if (!existsSync(manifestFile)) throw Error(`no project at ${dir}`)
@@ -244,7 +254,7 @@ export function exportProject(project: Project): string {
     assets[h] = Buffer.from(bytes).toString("base64")
   }
 
-  const bundle: Bundle = { format: 1, head: m.head, snapshots: m.snapshots, revisions, objects, blobs, assets }
+  const bundle: Bundle = { format: 1, head: m.head, snapshots: m.snapshots, revisions, objects, blobs, assets, ...(attributions.length ? { attributions } : {}) }
   return canonical(bundle)
 }
 
@@ -317,15 +327,42 @@ export function importProject(text: string, dir: string): Project {
 
   // Stage beside the target, then rename into place: publication is atomic
   // and every failure above leaves dir untouched (no overwrite, no cleanup).
+  const existingEmptyDir = Boolean(st?.isDirectory())
   const stage = `${dir}.import-${crypto.randomUUID().slice(0, 8)}`
   mkdirSync(stage, { recursive: true })
-  for (const [h, objectText] of Object.entries(b.objects)) save(join(stage, "objects", h), objectText)
-  for (const [h, bytes] of blobs) saveBytes(join(stage, "objects", h), bytes)
-  for (const [id, recText] of Object.entries(b.revisions)) save(join(stage, "revisions", `${id}.json`), recText)
-  mkdirSync(join(stage, "assets"), { recursive: true })
-  for (const [h, bytes] of assets) saveBytes(join(stage, "assets", h), bytes)
-  save(join(stage, "project.json"),
-    JSON.stringify({ format: 1, head: b.head, snapshots: b.snapshots, requests: {} }, null, 2))
-  renameSync(stage, dir)
+  try {
+    for (const [h, objectText] of Object.entries(b.objects)) save(join(stage, "objects", h), objectText)
+    for (const [h, bytes] of blobs) saveBytes(join(stage, "objects", h), bytes)
+    for (const [id, recText] of Object.entries(b.revisions)) save(join(stage, "revisions", `${id}.json`), recText)
+    mkdirSync(join(stage, "assets"), { recursive: true })
+    for (const [h, bytes] of assets) saveBytes(join(stage, "assets", h), bytes)
+    save(join(stage, "project.json"),
+      JSON.stringify({ format: 1, head: b.head, snapshots: b.snapshots, requests: {} }, null, 2))
+    if (process.platform === "win32" && existingEmptyDir) {
+      // Windows MoveFileEx rejects renaming a directory onto an existing empty directory.
+      rmdirSync(dir)
+      try {
+        renameSync(stage, dir)
+      } catch (e) {
+        try { mkdirSync(dir) } catch { /* best effort restore */ }
+        throw e
+      }
+    } else {
+      renameSync(stage, dir)
+    }
+  } catch (e) {
+    rmSync(stage, { recursive: true, force: true })
+    throw e
+  }
   return Project.open(dir)
+}
+/** Open-standard .dawproject of one revision (head by default): the archive, its summary and a decompress-and-parse verification. */
+export function exportDawproject(project: Project, opts: DawprojectOptions & { attributions?: Attribution[] } = {}) {
+  const revision = opts.revision ?? project.head()
+  const notices = (opts.attributions ?? []).map((a) => a.attribution).filter(Boolean)
+  const { archive, summary } = buildDawproject(project.read(revision), {
+    ...opts, revision, title: opts.title ?? project.dir.split(/[\/]/).pop(),
+    comment: [opts.comment, ...notices].filter(Boolean).join("; ") || undefined,
+  })
+  return { revision, archive, summary, verification: verifyDawproject(archive) }
 }

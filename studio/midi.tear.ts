@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
 import { Soundloop } from "./host.ts"
 import type { Score } from "./types.ts"
 
-const SCRATCH_ROOT = "/tmp/opencode"
+const SCRATCH_ROOT = tmpdir()
 mkdirSync(SCRATCH_ROOT, { recursive: true })
 
 interface ParsedNote { at: number; duration: number; pitch: number; velocity: number }

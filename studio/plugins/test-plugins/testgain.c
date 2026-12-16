@@ -21,6 +21,8 @@ typedef struct Gain {
   uint32_t pos;
 } Gain;
 
+static const char *const gain_features[] = { CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY, NULL };
+
 static const clap_plugin_descriptor_t desc = {
   .clap_version = CLAP_VERSION_INIT,
   .id = PLUGIN_ID,
@@ -31,7 +33,7 @@ static const clap_plugin_descriptor_t desc = {
   .support_url = "",
   .version = "1.0.0",
   .description = "Gain in dB with 64 samples latency",
-  .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY, NULL },
+  .features = gain_features,
 };
 
 static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -46,7 +48,7 @@ static void apply_event(Gain *g, const clap_event_header_t *h) {
 }
 
 static bool CLAP_ABI p_init(const clap_plugin_t *plugin) { (void)plugin; return true; }
-static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); }
+static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); free((void *)plugin); }
 static bool CLAP_ABI p_activate(const clap_plugin_t *plugin, double sr, uint32_t minf, uint32_t maxf) {
   (void)sr; (void)minf; (void)maxf;
   Gain *g = plugin->plugin_data;
@@ -98,7 +100,20 @@ static clap_process_status CLAP_ABI p_process(const clap_plugin_t *plugin, const
 
 static const void *CLAP_ABI p_get_ext(const clap_plugin_t *plugin, const char *id);
 
-static const clap_plugin_t plugin_vtable;
+static const clap_plugin_t plugin_vtable = {
+  .desc = &desc,
+  .plugin_data = NULL,
+  .init = p_init,
+  .destroy = p_destroy,
+  .activate = p_activate,
+  .deactivate = p_deactivate,
+  .start_processing = p_start_processing,
+  .stop_processing = p_stop_processing,
+  .reset = p_reset,
+  .process = p_process,
+  .get_extension = p_get_ext,
+  .on_main_thread = NULL,
+};
 
 static uint32_t CLAP_ABI factory_count(const clap_plugin_factory_t *f) { (void)f; return 1; }
 static const clap_plugin_descriptor_t *CLAP_ABI factory_desc(const clap_plugin_factory_t *f, uint32_t i) {
@@ -170,11 +185,14 @@ static void CLAP_ABI params_flush(const clap_plugin_t *plugin, const clap_input_
   }
 }
 
-static bool state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream) {
+static bool CLAP_ABI state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream) {
   Gain *g = plugin->plugin_data;
-  struct { uint32_t magic; uint32_t version; double gain_db; uint32_t pad_len; } blob = {
-    0x534c474e, 1, g->gain_db, g->pad
-  };
+  struct { uint32_t magic; uint32_t version; double gain_db; uint32_t pad_len; } blob;
+  memset(&blob, 0, sizeof(blob));
+  blob.magic = 0x534c474e;
+  blob.version = 1;
+  blob.gain_db = g->gain_db;
+  blob.pad_len = g->pad;
   if (stream->write(stream, &blob, sizeof(blob)) != (int64_t)sizeof(blob)) return false;
   uint32_t left = g->pad;
   uint8_t chunk[4096];
@@ -187,7 +205,7 @@ static bool state_save(const clap_plugin_t *plugin, const clap_ostream_t *stream
   }
   return true;
 }
-static bool state_load(const clap_plugin_t *plugin, const clap_istream_t *stream) {
+static bool CLAP_ABI state_load(const clap_plugin_t *plugin, const clap_istream_t *stream) {
   Gain *g = plugin->plugin_data;
   struct { uint32_t magic; uint32_t version; double gain_db; uint32_t pad_len; } blob;
   if (stream->read(stream, &blob, sizeof(blob)) != (int64_t)sizeof(blob)) return false;
@@ -224,21 +242,6 @@ static const clap_plugin_params_t ext_params = { params_count, params_info, para
 static const clap_plugin_state_t ext_state = { state_save, state_load };
 static const clap_plugin_latency_t ext_latency = { lat_get };
 static const clap_plugin_audio_ports_t ext_audio_ports = { ap_count, ap_get };
-
-static const clap_plugin_t plugin_vtable = {
-  .desc = &desc,
-  .plugin_data = NULL,
-  .init = p_init,
-  .destroy = p_destroy,
-  .activate = p_activate,
-  .deactivate = p_deactivate,
-  .start_processing = p_start_processing,
-  .stop_processing = p_stop_processing,
-  .reset = p_reset,
-  .process = p_process,
-  .get_extension = p_get_ext,
-  .on_main_thread = NULL,
-};
 
 static const void *CLAP_ABI p_get_ext(const clap_plugin_t *plugin, const char *id) {
   (void)plugin;

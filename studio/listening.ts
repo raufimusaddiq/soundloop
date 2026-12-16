@@ -2,8 +2,10 @@
 // measurements. Coincident notes and spectral overlap do not prove audibility.
 import { magnitudes } from "./perception.ts"
 import { EarBank, Masker, MaskingEvidence } from "./hearing.ts"
-import { expandScore, MAX_TRACKS, PPQ, tickToFrame } from "./score.ts"
-import type { Score } from "./types.ts"
+import { barAtTick, barStartTick, bpmAtTick, expandScore, isQuietSection, MAX_TRACKS, PPQ, scoreFrameToTick, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
+import { clipSpan } from "./audioclip.ts"
+import { dslSourceOf } from "./mixer.ts"
+import { isNoteRamp, type Score } from "./types.ts"
 import { closest, recoverable } from "./errors.ts"
 import { disclose, INTENT_HELP, judge, parseIntent, rulesFor, warningText, type Intent, type RuleEvidence, type RuleId } from "./rules.ts"
 
@@ -12,17 +14,27 @@ const round = (x: number) => Math.round(x * 100) / 100
 type Level = number | null
 const delta = (a: Level, b: Level) => a === null || b === null ? null : round(b - a)
 const db = (power: number): Level => power > 0 ? round(10 * Math.log10(power)) : null
+type TempoScore = Pick<Score, "bpm" | "tempoMap" | "meterMap" | "sections">
 
-export function barRange(bpm: number, sr: number, fromBar: number, untilBar: number, origin = 0) {
+/** Resolve the (bpm | Score) form used by bar helpers. A bare number means
+ *  constant tempo in 4/4 (legacy behaviour); a Score carries tempoMap/meterMap. */
+function asScore(bpm: number | TempoScore): TempoScore {
+  return typeof bpm === "number" ? { bpm } : bpm
+}
+
+export function barRange(bpm: number | TempoScore, sr: number, fromBar: number, untilBar: number, origin = 0) {
   if (!Number.isSafeInteger(fromBar) || !Number.isSafeInteger(untilBar) || fromBar < 1 || untilBar <= fromBar)
     throw recoverable("BAD_BAR_RANGE", "Use 1-based bars with untilBar > fromBar (exclusive)", {
       entity: { kind: "bars", fromBar, untilBar }, expected: "integers with 1 <= fromBar < untilBar",
       suggestions: [Number.isSafeInteger(fromBar) && fromBar >= 1 ? `For one bar use fromBar ${fromBar}, untilBar ${fromBar + 1}.` : "Bars start at 1."] })
-  const frame = (bar: number) => tickToFrame((bar - 1) * BAR, bpm, sr) - origin
+  const s = asScore(bpm)
+  const frame = (bar: number) => scoreTickToFrame(barStartTick(bar, s), s, sr) - origin
   if (frame(fromBar) < 0) throw recoverable("BAD_BAR_RANGE", "Requested bars precede the start of the WAV", {
     entity: { kind: "bars", fromBar, untilBar }, suggestions: ["Check audioStartBar: it names the bar at frame 0 of this WAV."] })
   return { fromFrame: frame(fromBar), untilFrame: frame(untilBar) }
 }
+
+export { barStartTick, barAtTick, sectionAtBar }
 
 function rms(ch: Float32Array[], start = 0, end = ch[0].length): Level {
   if (start < 0 || end > ch[0].length || end <= start) return null
@@ -135,17 +147,19 @@ const INTENT_RULES: Record<Intent, RuleId[]> = {
   release: ["impact.noBaseline", "impact.releaseExpected"],
 }
 
-export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number, profile = "original", origin = 0, baselineBars = 1,
-  intent?: string) {
+export function impact(ch: Float32Array[], sr: number, bpm: number | TempoScore, bar: number, profile = "original", origin = 0, baselineBars = 1,
+  intent?: string, quietSection = false) {
   const resolved = intent === undefined ? undefined : parseIntent(intent)
   if (bar < 2) throw Error("impact requires bar >= 2 for a preceding bar")
   if (!Number.isSafeInteger(baselineBars) || baselineBars < 1) throw Error("baselineBars must be positive")
-  const { fromFrame, untilFrame } = barRange(bpm, sr, bar - baselineBars, bar + 1, origin)
-  const boundary = tickToFrame((bar - 1) * BAR, bpm, sr)
+  const s = asScore(bpm)
+  const { fromFrame, untilFrame } = barRange(s, sr, bar - baselineBars, bar + 1, origin)
+  const boundary = scoreTickToFrame(barStartTick(bar, s), s, sr)
   const { signal, start, offset } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
   const split = boundary - origin - start
   const filtered = bands(signal, sr)
-  const previous = tickToFrame((bar - 2) * BAR, bpm, sr) - origin - start
+  const previous = scoreTickToFrame(barStartTick(bar - 1, s), s, sr) - origin - start
+  const section = sectionAtBar(s, bar)
   const bars = compareWindows(filtered, previous, split, untilFrame - start)
   const downbeat = attack(filtered, sr, split)
   const threshold = Math.max(-60, (rms(signal, offset, split) ?? -Infinity) - 20)
@@ -182,8 +196,17 @@ export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number,
   let rules: RuleEvidence[]
   let suppressed: { rule: RuleId; reason: string }[] = []
   if (!resolved) {
-    rules = LEGACY_IMPACT.map(r => evaluate(r.rule))
-    rules.forEach((e, i) => { if (e.status === "warn") warnings.push(LEGACY_IMPACT[i]!.text(gapMs)) })
+    const quiet = quietSection || isQuietSection(s, bar)
+    rules = []
+    for (const r of LEGACY_IMPACT) {
+      if (quiet && ["impact.noBarLift", "impact.noAttackLift", "impact.noBassAttackLift"].includes(r.rule)) {
+        suppressed.push({ rule: r.rule, reason: "This section does not request a lift." })
+        continue
+      }
+      const evidence = evaluate(r.rule)
+      rules.push(evidence)
+      if (evidence.status === "warn") warnings.push(r.text(gapMs))
+    }
   } else {
     const ids = INTENT_RULES[resolved]
     rules = ids.map(evaluate)
@@ -192,17 +215,18 @@ export function impact(ch: Float32Array[], sr: number, bpm: number, bar: number,
     suppressed = LEGACY_IMPACT.filter(r => !ids.includes(r.rule)).map(r => ({ rule: r.rule,
       reason: `Not evaluated for intent ${resolved}: ${INTENT_HELP[resolved]}` }))
   }
-  return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat,
+  return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat, sectionRole: section?.role ?? null,
     baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, maxBandChangeDb, warnings,
+    ...(suppressed.length ? { suppressed } : {}),
     ...(resolved ? { intent: resolved, ...(intent !== resolved ? { intentAlias: intent } : {}),
-      expectation: INTENT_HELP[resolved], suppressed } : {}),
+      expectation: INTENT_HELP[resolved] } : {}),
     rules }
 }
 
 export function transients(score: Score, ch: Float32Array[], sr: number, track: string,
   fromBar: number, untilBar: number, profile = "original", origin = 0,
   options: { excludeEntry?: boolean; skipGaps?: boolean; summaryOnly?: boolean } = {}) {
-  const { fromFrame, untilFrame } = barRange(score.bpm, sr, fromBar, untilBar, origin)
+  const { fromFrame, untilFrame } = barRange(score, sr, fromBar, untilBar, origin)
   const { signal, start } = listenWindow(ch, sr, fromFrame, untilFrame, profile)
   const part = expandScore(score).find(t => t.id === track)
   if (!part) {
@@ -217,13 +241,13 @@ export function transients(score: Score, ch: Float32Array[], sr: number, track: 
   const threshold = Math.max(-60, (rms(signal, fromFrame - start) ?? -Infinity) - 20)
   let skipped = 0
   for (const n of part.notes) {
-    const frame = tickToFrame(n.at, score.bpm, sr) - origin
+    const frame = scoreTickToFrame(n.at, score, sr) - origin
     if (frame >= fromFrame && frame < untilFrame) onsets.set(n.at, Math.max(n.velocity, onsets.get(n.at) ?? 0))
   }
   if (onsets.size > (options.summaryOnly ? 2048 : 256)) throw Error("Select a shorter range or request summaryOnly")
   const hits = Array.from(onsets).flatMap(([tick, velocity]) => {
-    const frame = tickToFrame(tick, score.bpm, sr)
-    const bar = 1 + Math.floor(tick / BAR)
+    const frame = scoreTickToFrame(tick, score, sr)
+    const bar = barAtTick(tick, score)
     const measured = attack(filtered, sr, frame - origin - start)
     const afterGap = measured.full.before !== null && measured.full.before < threshold
     if ((options.excludeEntry && bar === fromBar) || (options.skipGaps && afterGap)) {
@@ -295,8 +319,8 @@ export function phase(a: Float32Array[], b: Float32Array[], sr: number, at: numb
 export function arrangement(score: Score, fromBar: number, untilBar: number, againstBar: number, intent?: string) {
   const length = untilBar - fromBar
   if (length > 32) throw Error("Compare at most 32 bars")
-  barRange(score.bpm, 48000, fromBar, untilBar)
-  barRange(score.bpm, 48000, againstBar, againstBar + length)
+  barRange(score, 48000, fromBar, untilBar)
+  barRange(score, 48000, againstBar, againstBar + length)
   if (fromBar === againstBar) throw Error("Compare two different section starts")
   const tracks = expandScore(score)
   const solo = score.tracks.some(t => t.solo)
@@ -304,11 +328,14 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
     const t = score.tracks[i]
     if (t.mute || (solo && !t.solo)) return []
     const phrase = (bar: number) => {
-      const lo = (bar - 1) * BAR, hi = lo + length * BAR
+      const lo = barStartTick(bar, score), hi = barStartTick(bar + length, score)
       return track.notes.filter(n => n.at < hi && n.at + n.duration > lo)
-        .map(n => [n.at - lo, n.duration, n.pitch, n.velocity,
-          n.bendCents?.from, n.bendCents?.to, n.bendCents?.at ?? 0, n.bendCents?.ticks,
-          n.expression?.from, n.expression?.to, n.expression?.at ?? 0, n.expression?.ticks] as const)
+        .map(n => {
+          const gain = isNoteRamp(n.expression) ? n.expression : undefined
+          return [n.at - lo, n.duration, n.pitch, n.velocity,
+            n.bendCents?.from, n.bendCents?.to, n.bendCents?.at ?? 0, n.bendCents?.ticks,
+            gain?.from, gain?.to, gain?.at ?? 0, gain?.ticks] as const
+        })
     }
     const a = phrase(againstBar), b = phrase(fromBar)
     if (!a.length && !b.length) return []
@@ -332,14 +359,18 @@ export function arrangement(score: Score, fromBar: number, untilBar: number, aga
 
 /** Describe written parts rather than inferring performers from track names.
  * One representative pitch per attack keeps chords from inflating synchrony. */
-export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: string[]) {
-  if (untilBar !== undefined) barRange(score.bpm, 48000, fromBar, untilBar)
+export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: string[],
+    /** Native length/rate of an audio asset; without it a clip with no sourceEndFrame has unknown extent. */
+    assetInfo?: (asset: string) => { frames: number; sampleRate: number } | undefined) {
+  if (untilBar !== undefined) barRange(score, 48000, fromBar, untilBar)
   if (!Number.isSafeInteger(fromBar) || fromBar < 1) throw Error("fromBar must be a positive integer")
   if (tracks && (!tracks.length || tracks.length > MAX_TRACKS || new Set(tracks).size !== tracks.length ||
     !tracks.every(id => score.tracks.some(t => t.id === id)))) throw Error(`Choose 1..${MAX_TRACKS} distinct track IDs`)
-  const start = (fromBar - 1) * BAR, end = untilBar === undefined ? Infinity : (untilBar - 1) * BAR
+  const start = barStartTick(fromBar, score), end = untilBar === undefined ? Infinity : barStartTick(untilBar, score)
   const solo = score.tracks.some(t => t.solo)
-  const tolerance = Math.round(0.035 * PPQ * score.bpm / 60)
+  const tolerance = Math.max(1, Math.round(0.035 * PPQ * bpmAtTick(start, score) / 60))
+  const section = sectionAtBar(score, fromBar)
+  const doublingRole = section?.role === "chorus" || section?.role === "drop"
   const devices = new Map(score.devices?.map(d => [d.id, d]))
   const chains = new Map(score.chains?.map(c => [c.owner, c.order]))
   const frozen: string[] = []
@@ -351,7 +382,22 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     if (track.mute || (solo && !track.solo) || (tracks && !tracks.includes(id))) return []
     if (track.frozen) { frozen.push(id); return [] }
     const events = notes.filter(n => n.at < end && n.at + n.duration > start)
-    if (!events.length) return []
+    // Unmuted audio clips overlapping the window, as tick spans; extent unknown (no asset info) counts from its start.
+    const audio = (track.audioClips ?? []).filter(c => !c.muted).flatMap(c => {
+      const info = assetInfo?.(c.asset)
+      try {
+        const span = clipSpan(score, c, 48000, info && { frames: Math.round(info.frames * 48000 / info.sampleRate), rate: info.sampleRate })
+        return [{ clip: c, on: scoreFrameToTick(span.startFrame, score, 48000), off: scoreFrameToTick(span.startFrame + span.outFrames, score, 48000), known: true }]
+      } catch {
+        const on = "tick" in c.anchor ? c.anchor.tick : scoreFrameToTick(c.anchor.frame, score, 48000)
+        return [{ clip: c, on, off: on + 1, known: false }]
+      }
+    }).filter(a => a.on < end && a.off > start)
+    if (!events.length && !audio.length) return []
+    for (const a of audio) {
+      boundaries.push([Math.max(start, a.on), 1], [Math.min(end, a.off), -1])
+      lastTick = Math.max(lastTick, Math.min(end, a.off))
+    }
     const attacks: { at: number; pitch: number }[] = []
     let low = 127, high = 0, minVelocity = 127, maxVelocity = 0
     for (const n of events) {
@@ -368,10 +414,19 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
       else attacks.push({ at: n.at, pitch: n.pitch })
     }
     const first = devices.get(chains.get(id)?.[0] ?? "")
-    const source = first?.type === "dsl" ? first.source : undefined
-    const row = { id, notes: events.length, attacks: attacks.length, low, high, minVelocity, maxVelocity,
-      pan: track.pan ?? 0, firstDevice: first?.plugin ?? first?.type ?? null }
-    return [{ attacks, source, row }]
+    const sampled = first?.type === "stock.multisampler"
+    const instrument = sampled ? (first.pack !== undefined ? { pack: first.pack } : first.preset !== undefined ? { preset: first.preset }
+      : first.asset !== undefined ? { asset: first.asset } : { sfz: "inline" }) : undefined
+    // Identity of the first sound source: DSP source text, or the multisampler's pack/preset/asset/inline SFZ.
+    const source = first?.type === "dsl" ? dslSourceOf(first) ?? first.source
+      : sampled ? (first.pack !== undefined ? `pack:${first.pack}` : first.preset !== undefined ? `preset:${first.preset}`
+        : first.asset !== undefined ? `asset:${first.asset}` : first.sfz !== undefined ? `sfz:${first.sfz}` : undefined)
+      : undefined
+    const noteSource = source ?? (audio.length && !events.length ? `asset:${audio[0]!.clip.asset}` : undefined)
+    const row = { id, notes: events.length, attacks: attacks.length, low: events.length ? low : 0, high: events.length ? high : 0, minVelocity, maxVelocity,
+      pan: track.pan ?? 0, firstDevice: first?.plugin ?? first?.type ?? null, ...(instrument ? { instrument } : {}),
+      ...(audio.length ? { audioClips: audio.length, audioAssets: [...new Set(audio.map(a => a.clip.asset))], ...(audio.some(a => !a.known) ? { audioExtentUnknown: true } : {}) } : {}) }
+    return [{ attacks, source: noteSource, row }]
   })
   const pairs = []
   const selected = parts
@@ -397,7 +452,8 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     pairs.push({ a: a.row.id, b: b.row.id, commonSource, matched, unison,
       sharedAttackFraction: round(2 * matched / Math.max(1, a.attacks.length + b.attacks.length)),
       sameDirection: parallel, oppositeDirection: contrary, stationary,
-      sharedSemitones: Math.max(0, Math.min(a.row.high, b.row.high) - Math.max(a.row.low, b.row.low) + 1) })
+      intentionalDoubling: doublingRole ? true : undefined,
+      sharedSemitones: a.row.notes && b.row.notes ? Math.max(0, Math.min(a.row.high, b.row.high) - Math.max(a.row.low, b.row.low) + 1) : 0 })
   }
   pairs.sort((a, b) => Number(b.commonSource) - Number(a.commonSource) || b.sharedAttackFraction - a.sharedAttackFraction)
   // Off before on: adjacent notes at a boundary never count as a chord.
@@ -415,10 +471,10 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     meanNotes: span > 0 ? round([...registers.values()].reduce((a, b) => a + b, 0) / span) : null,
     registers: [...registers].sort(([a], [b]) => a - b).map(([octave, noteTicks]) =>
       ({ lowMidi: octave * 12, highMidi: Math.min(127, octave * 12 + 11), noteTicks })) }
-  return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen,
+  return { fromBar, untilBar: untilBar ?? null, active: parts.length, frozen, sectionRole: section?.role ?? null,
     density,
-    parts: selected.map(p => p.row), pairs: pairs.slice(0, 32), truncated: pairs.length > 32,
-    method: "Density counts written gates, excluding release and frozen audio, to untilBar or last note. Matched attacks compare top notes within 35 ms. commonSource compares first DSP source, not params. Static pan only. Doubling may be deliberate; use contribution to audition." }
+    parts: selected.map(p => p.row), pairs: pairs.slice(0, 128), truncated: pairs.length > 128,
+    method: "Density counts written gates, excluding release and frozen audio; each unmuted AudioClip counts as one gate over its placed span (no register or attacks; a shared asset is a commonSource), to untilBar or last note. Written ranges and top note per 35 ms onset group. Matched attacks within 35 ms. commonSource compares the first source (DSP source, or multisampler pack/preset/asset/SFZ), not params. Static pan only. Doubling may be deliberate; use contribution to audition. In chorus/drop sections unison/parallel pairs carry intentionalDoubling." }
 }
 
 // Compare time-coincident energy, rather than comparing whole-song spectra.

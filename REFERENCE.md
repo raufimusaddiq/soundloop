@@ -18,11 +18,12 @@ bun run soundloop list
 Use the returned session ID in place of `ID`. Commands take one JSON object;
 `describe` lists the inputs shared by the CLI and MCP, the `music` helper
 signatures and the local-only CLI commands. `schema` returns JSON Schema for
-the full score and for `script`'s `{replace, remove, bpm}` return value;
+the full score and for `script`'s edit return value;
 unknown fields are rejected. The host stores sessions under `.soundloop/` or
 `SOUNDLOOP_HOME`. Run `bun run build:cli` for a standalone `artifacts/soundloop`
-with the DSP library and plugin bridge worker embedded. CLAP processing also
-requires the native `clap-host` executable in `$SOUNDLOOP_HOME/plugins-build/`
+with the DSP library and plugin bridge worker embedded (`artifacts/soundloop.exe`
+on Windows). CLAP and VST3 processing use separate native executables,
+`clap-host` and `vst3-host` (add `.exe` on Windows), in `$SOUNDLOOP_HOME/plugins-build/`
 (default `.soundloop/plugins-build/`). `soundloop help` and `soundloop help <command>` list usage.
 
 Shared CLI/MCP tools accept CLI requests as inline JSON,
@@ -45,6 +46,18 @@ bun run soundloop device stock.eq
 bun run soundloop edit @edit.json
 ```
 
+On Windows PowerShell 5.1, inline JSON quoting mangles double quotes; prefer
+a file or stdin instead of command-line JSON (this applies to the single-quoted
+examples below, including `review` with a `source` rubric):
+
+```powershell
+'{"type":"stock.eq"}' | soundloop device -
+soundloop device --file req.json
+```
+
+(Lengthy example: `$req = @{ session = "ID" } | ConvertTo-Json -Compress; $req | soundloop read -.`)
+Positional arguments such as `soundloop guide synthesis` are PowerShell-safe.
+
 ```sh
 bun run soundloop read '{"session":"ID"}'
 bun run soundloop snapshot '{"session":"ID","name":"A"}'
@@ -58,6 +71,11 @@ bun run soundloop schema '{}'
 To create take B, use the current revision from `read` in place of `REV`.
 The `script` tool passes an isolated score copy and `music` helpers to
 PsychoScript. Only the returned changes are committed, in one transaction.
+`edit` and `script` can also replace `tempoMap`, `meterMap` and `sections`.
+Omit a field to keep it, or pass `[]` to clear it. A tempo point at tick
+zero takes precedence over `bpm`. Thaw frozen tracks before changing tempo
+to avoid shortening the captured audio. Use `diff` and `restore` for timing
+edits as for note edits.
 
 ```sh
 bun run soundloop script '{"session":"ID","base":"REV","requestId":"delay-01","source":"const p=score.patterns.find(p=>p.id===\"drop-bass\"); p.notes[1].at+=240; return {replace:[{kind:\"pattern\",...p}]}"}'
@@ -82,8 +100,9 @@ soundloop guide metrics
 soundloop review '{"session":"ID","audio":"WAV","textOnly":true,"source":"return review.findings.map(f=>f.id)"}'
 ```
 
-Guide topics: `brief`, `synthesis`, `performance`, `layering`, `spatial`,
-`mixing`, `evaluation`, `delivery` and `metrics`. Each gives a question,
+Guide topics: `brief`, `timeline`, `plugins`, `synthesis`, `performance`,
+`drums`, `vocals`, `layering`, `spatial`, `mixing`, `evaluation`,
+`delivery` and `metrics`. Each gives a question,
 actions, evidence to inspect and the next tools. MCP `textOnly:true` omits
 media attachments on `probe`, `sheet`, `review`, `audition` and
 `contribution`. Measurements and artifact IDs are unchanged. CLI JSON is
@@ -137,6 +156,21 @@ editable performances. Assign the returned patterns and pan positions to
 tracks and wire `cents` to `tune()` in the voice. `music.modulate(base, routes)`
 combines signed control curves into linear automation points. `lab` lists
 the exact arguments. No sample assets are required.
+`music.groove(notes, template, amount)` applies a timing/velocity feel
+(`GROOVE_TEMPLATES`), `music.strum(chord)` rolls chord tones low->high or
+high->low, `music.voiceLead(chords)` picks the smoothest voicing per chord, and
+`music.phrase(notes)` shapes a line (dynamic arc, accents, closing breath).
+`music.barTick(bar, score)` is the meterMap-aware `music.bar`: with a 4/4 -> 3/4 -> 4/4
+`meterMap` it returns the true tick of any bar (`music.bar` stays 4/4 only).
+Place meter changes on bar lines of the preceding meter (initially 4/4).
+`METER_NOT_ON_BAR_LINE` reports the adjacent bar starts. For example, after
+one 4/4 bar, switch to 3/4 at tick 3840; the next bar starts at 6720.
+Custom roles such as `hook` or `build` are valid without implied review
+expectations. Start with a lowercase letter and use up to 64 lowercase
+letters, digits or hyphens.
+Use `sections` to describe roles, `expectLift:false` for a deliberate
+pullback and `sectionIntents` for specific expectations. See [the rule
+reference](#rules-section-intent-and-error-recovery).
 
 ```sh
 soundloop layers '{"session":"ID","fromBar":1,"untilBar":3}'
@@ -154,7 +188,9 @@ use the same playback gain and require deterministic live plugins. A measured
 difference doesn't establish how noticeable the change is.
 
 `layers.density` counts simultaneous written notes and note-ticks per
-register. `mix.bandLeaders` ranks post-fader tracks by estimated band RMS.
+register. In chorus/drop sections, unison/parallel `pairs` carry
+`intentionalDoubling: true`, and `layers.sectionRole` reports the section
+role at `fromBar`. `layers` accepts up to 128 tracks. `mix.bandLeaders` ranks post-fader tracks by estimated band RMS.
 `contribution.bands` reports the signed full-minus-without level change and
 the power of the difference signal separately. A negative change is possible
 through cancellation or downstream processing. A null dB ratio means the
@@ -306,8 +342,13 @@ tracks sounding in the range when that is 2–16 (reported in `selection`),
 otherwise it fails with `TOO_MANY_TRACKS` and guidance. The other audio checks read
 an existing WAV. For `critique`, `preflight` and `fingerprint`, supply
 `sectionBars` starting with 1 for the intended form rather than estimated
-boundaries. `impact.baseline.full.barLiftDb` excludes the quiet gap at the
+boundaries. Entries may be plain bar numbers or `{bar, role}` objects
+(`role`: `breakdown` | `outro` | `intro` | `drop` | `bridge` | `chorus` | …);
+quiet roles suppress false-positive lift warnings in `review`/`critique`.
+`impact.baseline.full.barLiftDb` excludes the quiet gap at the
 end of the build. `translation` defaults to the whole WAV.
+`compare` accepts `a`/`b` as aliases for `audio`/`other` and `summaryOnly:true`
+to omit the ~100 KB envelope frame array (like `fingerprint`/`transients`).
 
 `audition` returns a clip ID and an MCP audio block (up to 12 seconds).
 Use `--play` with an installed player or `--stdout` to pipe WAV bytes.
@@ -341,6 +382,12 @@ evidence (`impact.rules`, `translation.profiles[].evidence`,
 `masking.pairs[].evidence`, `master.mastering.evidence`) with the measured
 value and `status` `pass`, `warn` or `unknown` (null means unmeasurable, never
 success). Rules are engineering heuristics, not taste or genre targets.
+
+`rules reference`, `rules vocal` and `rules section` list the comparison
+and section checks. Review findings include the measurements behind their
+priority. Section checks use `sectionIntents` first, then `expectLift`,
+then a change in `energyTarget`, then role defaults. Outro endings are
+described without requiring a fade.
 
 **Section intent.** Name what a boundary should do, and `impact` judges it
 against that purpose instead of assuming every section must get louder:
@@ -412,15 +459,23 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 - `device {}` lists every stock device type with a summary and param names;
   `device {"type":"stock.delay"}` returns ranges, defaults, units and meters.
   Unknown types fail with `UNKNOWN_DEVICE`.
-- Plugin hosting is CLAP-only. VST3 and LV2 are detected and reported
-  `UNSUPPORTED`; installing a compiler or `lilv` alone does not enable processing.
+- The out-of-process **CLAP** host needs a C compiler to build. **VST3**
+  needs a C++17 toolchain and the sibling `vst3-host` binary. Without it,
+  VST3 bundles are discovery-only. LV2 is always discovery-only. Check `lab`
+  for installed hosts, then scan and check each inventory entry before use.
+  VST3 supports one mono/stereo main bus in each direction, no plugin GUI or
+  native preset loading. See [plugin integration](studio/plugins/INTEGRATION.md)
+  and [native source provenance](THIRD_PARTY.md).
   `plugins.scan` roots are configured by the host, e.g.
   `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command (not path
   arguments from agent tools); agents see plugin IDs, never paths.
   `plugins.list` / `plugins.describe` query the inventory, `plugins.state`
   captures state, `freeze`/`thaw` render and restore a track through its chain,
   and `preset.save` / `preset.list` / `preset.apply` save and reuse device
-  presets.
+  presets. CLAP transport (tempo, time signature, sample rate and
+  song position are forwarded to the plugin), MIDI CC / pitch-bend
+  automation, and native preset discovery/load (`plugins.presets` /
+  `plugins.presetLoad`) are supported for CLAP devices.
 - Multi-pass `master` and multi-tap `timbre` require deterministic plugins.
   Scanning alone does not establish determinism. On `NONDETERMINISTIC_MULTIPASS`,
   freeze affected instrument tracks first (including any keyed compression),
@@ -428,11 +483,56 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   `thaw` restores live processing. The default export length survives
   freeze/thaw (the baked tail is counted once); pass an explicit `untilFrame`
   only to override the window.
-- Custom sound and analysis: `dsl` compile-checks PsychoScript DSP source,
+- Custom sound and analysis: `dsl` compile-checks PsychoScript DSP source
+  (CRLF/`\r\n` tolerated; descriptive `line:col` errors on failure),
   `patches`/`patch` list and return reference DSP patches, and `generate` runs
-  confined generator code into a WAV asset. `mix`, `timbre`, `palette`,
+  confined generator code into a WAV asset. A `dsl` device may reference a
+  built-in patch by name without inlining source:
+  `{id:"keys", type:"dsl", patch:"rhodes_tine", params:{...}}`, or equivalently
+  `source:"patch:rhodes_tine"` / `source:"rhodes_tine"`. Inline `source` keeps
+  working unchanged. A reference is a shorthand for authoring: committing the
+  device (edit, script, preset apply, project creation) stores the patch's exact
+  source in `source` and drops `patch`, so a revision keeps its sound when the
+  built-in library changes. Read the device back to see the pinned text; write
+  the device again to move it to a newer built-in. Revisions committed before
+  this keep their reference and still render the current built-in (stem
+  caches follow it); freeze pins a chain's references and thaw pins any that an
+  older freeze left. `mix`, `timbre`, `palette`,
   `critique` and `master` provide one-call mix analysis, timbre
   fingerprints/similarity, the craft checklist and loudness assist.
+  `master` reuses a pre-limiter capture to propose a gain when safe.
+  A full render of the candidate revision decides compliance and supplies
+  the reported dynamics. An automated limiter skips the optimization.
+  Always verify the exported WAV. `tempoMap`, `meterMap` and `sections` describe timing and
+  structure on scores of up to 128 tracks. `device {}` lists stock processors,
+  including `stock.filter`, `stock.flanger`, `stock.phaser` and
+  `stock.convolver`; `stock.synth` v2 adds `filter`/`flanger`/`phaser`
+  sections. Voice-mode DSP supports stereo `voice()` (`[outL,outR]`),
+  `v.voiceId`, `whiteNoise()`, `pinkNoise()`, `expAdsr()`, `svf()` and
+  `ladder()`; see the [DSP primitives](studio/dsp/README.md).
+- P1 devices: `stock.multiband` (3/4-band Linkwitz-Riley compressor),
+  `stock.deesser`, `stock.transient` (attack/sustain shaper) and
+  `stock.multisampler` (below). `stock.reverb` is an 8x8 modulated FDN with an
+  early-reflection bank, `stock.eq` bands can be dynamic (`bandNDynRangeDb`,
+  optional sidechain key), and `stock.saturation` has `tube`/`softClip`/
+  `hardClip` modes and `oversample` 1|2|4 (linear-phase, reports latency;
+  legacy `true`/`false` = 2/1).
+- Expressive notes: `Note` accepts `articulation`, `legato`, `detuneCents`,
+  `pan` (-1..1) and `expression` (`bend` semitones, `pressure`, `brightness`
+  breakpoints). Track automation lanes `cc1`, `cc11`, `cc64` and `pitchBend`
+  become MIDI CC / pitch-bend events (also in `midi` export, CLAP and
+  `stock.synth`); a `cc64` lane (or `allowOverlap`) permits same-pitch overlap.
+  Patches `bowed_string`, `nylon_guitar` and `blown_flute` are calibrated stereo
+  physical models (~-20 LUFS at velocity 100).
+- `stock.multisampler` plays SFZ v1/v2 instruments (`preset` `stock.keys` /
+  `stock.kit`, inline `sfz`, a locked `pack`, or an `sfz` asset; WAV and FLAC,
+  rate-converted). It honors `detuneCents`/`pan`/`expression.bend`,
+  `pitchBend`, CC11 (gain) and CC64 (sustain pedal holds released voices);
+  `articulation` selects a keyswitch by `sw_label` name or note name.
+  Audio packs (`instrument-pack`, `ir-pack`, `sample-pack`) may use CC0-1.0,
+  CC-BY-4.0, CC-BY-3.0 or Unlicense; code packages stay permissive-code only.
+  CC-BY packs must record `attribution`, which `deliver` and `pack` carry into
+  the attribution list.
 - `edit` and `script` accept `kind: "bus"`. A single `replace` array can
   reference tracks, buses, patterns and devices defined later in that array.
   The complete transaction must validate before the revision advances.
@@ -460,16 +560,96 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 - The MCP server returns `structuredContent` alongside text content in
   `tools/call` results and rejects request lines over 8 MiB with JSON-RPC
   error `-32600`.
-- `monitor ID 9 17` is an opt-in loop preview via `aplay`, `paplay` or `ffplay`. It prepares
-  committed revisions in advance, not a native low-latency audio callback.
-  Neither playback nor DSP output has passed audio acceptance tests yet.
+- `monitor ID 9 17` previews a rendered loop. The native miniaudio daemon
+  handles playback when available, with a player fallback. Use a persistent
+  MCP connection for `transport.swap`, `transport.play`, `transport.seek`,
+  `transport.loop` and `transport.status`; separate CLI invocations cannot
+  share an in-process transport. Offline `bounce` needs no playback hardware.
+  `transport.status` reports `swapQuantum`: `bar` for uniform bars, `loop`
+  for unequal bars. In the latter case set a loop before swapping during
+  playback, or use `atBar:false` for an immediate crossfade. Changing the
+  tempo or meter map restarts the transport on the new grid.
 - `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog (see
   `studio/packages.ts`). Installation caches digest-checked artifacts, not
   arbitrary executable code. There is no hosted catalog bundled here.
-- `engine` reports UAPMD binaries on PATH. The adapter targets existing UAPMD
-  projects. Full native sequencing, VST3/LV2 hosting, live transport and
-  cross-platform device integration are pending; CLAP hosting is the
-  delivered plugin path.
+  Each `<id>/<version>` is a pointer to an immutable, digest-named object.
+  On Linux/macOS a new pointer replaces the old in one atomic rename. Windows
+  uses directory junctions, which cannot be replaced in place: first install
+  is still one rename, but re-pointing an installed version to a different
+  digest parks the old junction and moves the new one in. During that
+  gap, readers retry for up to a second. A synchronous read during a local
+  swap uses the immutable object verified against the requested lock. A path
+  held from `Installed.dir` can briefly see ENOENT. A crash inside the gap
+  leaves no pointer but never touches objects; the next `install` or `ensure`
+  recreates it without downloading. Pointers are never removed recursively.
+- `engine` reports UAPMD binaries on PATH. For the built-in native plugin
+  hosts use `lab`, `plugins.scan` and `plugins.list` instead.
+
+## Audio clips, comping and warp
+
+A track may carry MIDI `clips`, `audioClips`, or both; an audio-only track
+(`clips: []`) needs no instrument. Audio renders ahead of the track's insert
+chain. `asset` is a sha256 asset id (WAV 8/16/24/32/float or FLAC, any rate;
+converted to the session rate with the windowed-sinc SRC used by the sampler).
+
+```json
+{ "id": "vox", "asset": "<sha256>", "anchor": { "tick": 3840 },
+  "sourceStartFrame": 0, "sourceEndFrame": 96000, "gainDb": -3,
+  "fadeInFrames": 240, "fadeOutFrames": 480, "fadeCurve": "equalPower",
+  "warp": { "mode": "vocal", "targetTicks": 3840, "pitchSt": -2 }, "lane": 1 }
+```
+
+- `anchor.tick` follows `tempoMap`/`meterMap`; `anchor.frame` is a session-rate
+  frame that survives tempo changes. `sourceStartFrame`/`sourceEndFrame` are
+  in the asset's native frames. Fades are in output frames; curves are
+  `linear`, `equalPower` (default) and `exp`.
+- Comping: unmuted takes on any lane sound. Where two takes overlap partially
+  they crossfade over the overlap (equal power by default). A take contained in
+  another wins if its `lane` is higher (ties: later in the array): the take
+  underneath ducks with a 10 ms crossfade at each edge. A contained take on a
+  lower lane is hidden. `muted: true` removes a take. Adjacent takes that do not
+  overlap are not crossfaded; overlap them or use fades.
+- `warp.mode`: `none`; `repitch` (varispeed, pitch follows the stretch, or
+  `pitchSt` without `targetTicks`); `beats` (onset-segmented WSOLA that keeps
+  attacks); `vocal` (phase vocoder, spectral envelope kept when pitch-shifting,
+  `formantPreserve` default true); `poly` (phase vocoder sharing one phase
+  rotation across channels, so the stereo image survives; `formantPreserve`
+  default false). `targetTicks` makes the clip exactly that long under the
+  tempo map; stretch ratios are limited to 0.1..10, `pitchSt` to ±24.
+- The warp engine is `studio/warp.ts`: pure TypeScript, deterministic,
+  content-addressed result cache keyed on asset, source range, mode, ratio,
+  pitch, formant flag and sample rate. It is **not** Signalsmith Stretch (no
+  upstream headers are vendored); `setWarpBackend` lets a native build replace
+  the kernels without touching callers.
+- `consolidate {track}` bounces the track's AudioClip layer (comp, crossfades,
+  warp, reverse, gain, fades) into one float32 WAV asset and replaces the clips
+  with a single frame-anchored clip. Inserts and fader stay. The baked clip no
+  longer follows tempo. `freeze`/`thaw` also handle audio tracks (MIDI tracks
+  go through `freeze`). `layers` counts each unmuted clip as one gate and
+  reports `audioClips`/`audioAssets` per track.
+- Limits: a muted or soloed-out track drops its audio (no detector-only copy for
+  sidechain keys); the rendered clip layer is held in memory per track.
+
+## Wavetables, reference/vocal metrics, CLAP multi-out
+
+- DSL v3 wavetables: a `dsl` source declares `const tables = { wt: ... }` and
+  reads them with `readTable(t, phase)` or `readTable2D(t, morph, phase)`
+  (identical in WASM and the interpreter). Bind each name per device with
+  `tables: { wt: "builtin:analog_morph" | "<sha256>" | [samples] }`. Built-in
+  banks: `analog_morph`, `vocal_formant`, `glass_bell`. `library.tableInputs`
+  resolves bindings; patch `morph_wavetable` is a worked example. Limits: 1024
+  frames per table, 8192 inline samples, tables share the DSP memory budget.
+- `reference {audio, reference}` (or `compare` with `mode: "reference"`) reports
+  tonal balance, PLR/LRA, per-band stereo width and loudness arc of a mix
+  against a reference render. `vocal {audio, bed?}` reports a YIN pitch
+  contour, sibilance (`sibilanceThresholdDb`) and vocal-to-bed intelligibility.
+  Both take mono or stereo audio at one sample rate; they are relative cues,
+  not target curves or perceived-quality scores. `critique` also checks section
+  roles (`critiqueSectionRoles`).
+- CLAP multi-out and sidechain: a plugin hosts main and sidechain inputs and
+  1..8 stereo output buses. Bus 1..7 is a bounce tap `aux:<deviceId>#<bus>`
+  (that node's plugin renders live, not from the stem cache). Plugin state
+  transfers through a binary temp file up to 64 MiB.
 
 ## Develop and export MIDI
 
@@ -481,20 +661,59 @@ bun run compose studio/house.js house.mid
 ```
 
 Run these commands from the repository root with Bun 1.4+. The Tear models
-and MIDI example need no audio device or FFmpeg. The full suite uses Linux
-and GCC to build local CLAP fixtures. `bun run test:tear` runs Tear's
+and MIDI example need no audio device or FFmpeg. The full suite compiles the
+native CLAP host and local CLAP fixtures using GCC/Clang on Linux/macOS or
+Visual Studio C++ Build Tools (MSVC `cl.exe`, auto-detected via `vswhere`),
+MinGW GCC, or Clang on Windows. On Windows, separate multiple directories in
+`SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH`, `VST3_PATH` and `LV2_PATH` with `;` (instead of `:`).
+VST3 processing requires a working C++17 compiler. `SOUNDLOOP_COMPILER`
+prefers `gcc`, `clang` or `msvc`; `SOUNDLOOP_CXX` selects a C++ driver or
+`none` for CLAP-only builds. For the compiled CLI, run `scan-plugins` from
+the source checkout once with the same `SOUNDLOOP_HOME` to build the hosts.
+
+`bun run test:tear` runs Tear's
 properties through its Bun adapter, then discovers `*.tear.ts` models and runs
 100 trials each. `bun run test:tear:faults` separately checks worker isolation
-using deliberately crashing and hanging CLAP fixtures. For a model failure, run the printed
+using deliberately crashing and hanging CLAP and, when available, VST3 fixtures. For a model failure, run the printed
 replay command with `bunx tear` and append `--twice` to check reproducibility.
 
 Edit `studio/house.js`
 to change the kick and bass patterns. The host validates the score, expands
 clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
-The first slice uses constant integer BPM, 4/4, 960 ticks per quarter and
-one channel per track. MIDI export is limited to 16 tracks (`MIDI_TRACK_LIMIT`
-names the count; channels never wrap); scores themselves hold up to 64 tracks.
-Same-pitch overlaps on a track are rejected.
+The default grid is 4/4 at `bpm`, 960 ticks per quarter. Use `tempoMap`
+and `meterMap` for changes. MIDI export is limited to 16 tracks (`MIDI_TRACK_LIMIT`
+names the count; channels never wrap); scores themselves hold up to 128 tracks.
+MIDI approximates each linear tempo segment with up to 128 steps, using the
+mean tempo over each interval. Above 8192 tempo events export fails with
+`MIDI_TEMPO_EVENTS`. Use `.dawproject` to preserve continuous tempo ramps.
+Same-pitch overlaps require explicit overlap or sustain handling. MIDI 1
+controllers are channel-wide: use separate tracks for independently bent
+voices. For exact playback of expressive scores, export WAV and `pack`.
+
+## Export to a DAW (.dawproject) and compiled DSP kernels
+
+`dawproject` exports a revision as an open-standard `.dawproject` (ZIP with `metadata.xml`,
+`project.xml`, optional `audio/*.wav`) that Bitwig, Studio One and other DAWproject 1.0 hosts
+open. Tracks, buses, returns and master keep gain, pan, mute/solo, sends and routing (buses
+nest their inputs); tempo and meter maps become `TempoAutomation` / `TimeSignatureAutomation`;
+sections become markers; each score clip becomes a note clip in beats (960 PPQ) with CC1,
+CC11, CC64 and pitch-bend lanes, plus gain, pan and send automation. Device-parameter lanes
+have no portable target and are listed in `skippedLanes`. `includeStems: true` renders each
+track's post-fader tap from frame 0 (`maxSeconds` caps it) and embeds aligned 32-bit float
+WAV stems on their own audio tracks. The archive is written without any zip tool, with fixed
+timestamps, so equal scores give byte-identical files; the artifact name is
+`exports/<sha256>.dawproject` (`soundloop artifact-path <session> <id>` resolves it). The
+result carries size, track/clip/note/marker counts and a verification that decompresses and
+parses every entry. `deliver` takes `includeDawproject: true` to add the same export.
+
+`stock.convolver`, `stock.reverb` and `stock.multiband` run their inner loops as WebAssembly
+kernels emitted at startup by `studio/dsp/kernels.ts` (no binary is checked in). Set
+`SOUNDLOOP_KERNELS=ts` to use the pure-TypeScript reference instead; outputs match within 1e-5.
+`bounce` reports the effective `kernels` mode. Use the same mode for byte-level
+comparisons; the job and stem caches keep the two modes separate.
+`bun run bench` prints before/after wall time and a 64-track mixed stress.
+Set `SOUNDLOOP_BENCHMARKS=1` to enforce speed targets on an idle benchmark
+machine. Normal tests enforce output parity without timing the shared runner.
 
 ## Optional audio render demo
 
@@ -554,7 +773,11 @@ the score cuts tails. Voices: keys, bass, kick, hat (unpitched). Edits merge
 objects, replace arrays and delete keys with null. Invalid edits roll back.
 This is a small mono synth, not a plugin host or a perceptual listening model.
 
-## True peak, 64 tracks and per-window dynamics
+## Native monitor (P3-A)
+
+`studio/audio/monitor-daemon.c` (vendored miniaudio 0.11.26, MIT-0/public domain) is a playback daemon: newline-JSON on stdin/stdout (`init load play pause seek loop swap gain mute status quit`; test aids `pump`, `stall`). Devices: `default` (WASAPI/CoreAudio/PipeWire-Pulse-ALSA), `null` (headless, real-time clocked; `--null` forces it), `offline` (deterministic, driven by `pump`). `studio/audio/build.ts` compiles it with the toolchain from `plugins/build.ts` (cl.exe/gcc/clang), cached by digest; `SOUNDLOOP_NATIVE_MONITOR=0` disables it. `NativeTransport` (studio/transport.ts) drives it: play/pause/seek/setLoop/hotSwapRevision (bar-quantized, click-free)/solo/mute/status; host tools `transport.status|play|seek|loop|swap`. `monitor` and `--play` use it and fall back to aplay/paplay/ffplay. Offline `bounce` never touches it. Solo/mute auditions layer over the authored flags: audition mutes add to authored mutes (never lift them), a non-empty audition solo list replaces authored solos while active, and clearing restores the authored mix. `monitor` opens the native transport before its first render (a failed open does not render twice). A head with a different tempo/meter map restarts the transport: loop and play are re-established and the playhead returns to `fromBar`; the solo/mute audition carries over. Same-timing heads hot-swap on the bar and keep the playhead.
+
+## True peak, 128 tracks and per-window dynamics
 
 **True peak.** Every dBTP number (`inspect`, `inspect-file`, `verify`,
 `compare`, `tapMetrics`, streaming `mix` taps, the stock limiter's detector and
@@ -581,13 +804,13 @@ At 48 kHz, limiter lookahead of 1 ms or more observes the whole 32-sample suppor
 the higher peaks and may reduce gain more. Opt-in calibration against FFmpeg:
 `SOUNDLOOP_FFMPEG=/path/to/ffmpeg bun test studio/truepeak.property.test.ts`.
 
-**Track capacity.** A score holds 1–64 tracks (`MAX_TRACKS` in
+**Track capacity.** A score holds 1–128 tracks (`MAX_TRACKS` in
 `studio/score.ts`, the `tracks` schema `maxItems`, validation message
-`track count must be an integer in 1..64`). Render state, delay lines and the
+`track count must be an integer in 1..128`). Render state, delay lines and the
 streaming meters scale with node count inside the existing render memory budget
-(`planRenderMemory` still rejects over-budget requests). Limits that stay lower
+(`planRenderMemory` still rejects over-budget requests; the cap was raised from the upstream 64 to 128 in this branch). Limits that stay lower
 are explicit: `masking` 2–16 tracks (pairwise), `midi` 16 tracks, `layers`
-`tracks` filter 64. Neither tool truncates silently.
+`tracks` filter 128. Neither tool truncates silently.
 
 **Per-window dynamics.** `mix` returns `dynamics` and `master` returns
 `gainReduction.dynamics` when a compressor or limiter reduced gain by 0.1 dB or

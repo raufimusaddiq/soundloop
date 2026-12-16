@@ -1,9 +1,9 @@
 // studio/dsp/patches.ts — read-only view of the built-in PsychoScript patch library.
 import { patchSources } from "./patches.macro.ts" with { type: "macro" }
-import { describeDsl } from "./compiler.ts"
+import { describeDsl, normalizeNewlines } from "./compiler.ts"
 import { closest, recoverable } from "../errors.ts"
 
-const sources = patchSources()
+const sources = Object.fromEntries(Object.entries(patchSources()).map(([k, v]) => [k, normalizeNewlines(v)]))
 
 export interface PatchInfo {
   name: string
@@ -56,4 +56,22 @@ export function getPatch(name: string): { name: string; source: string } {
       suggestions: [hint ? `Use patch ${hint}.` : "Run patches <query> to search by character or genre."] })
   }
   return { name, source: sources[name] }
+}
+
+export function tryGetPatchSource(name: string): string | undefined {
+  return Object.hasOwn(sources, name) ? sources[name] : undefined
+}
+
+export function hasPatch(name: string): boolean {
+  return Object.hasOwn(sources, name)
+}
+
+/** Test seam: model a library update by replacing (or, with undefined, removing) one built-in's source.
+ *  Returns the function that restores the original. */
+export function overridePatchForTests(name: string, source: string | undefined): () => void {
+  const had = Object.hasOwn(sources, name)
+  const prior = sources[name]
+  if (source === undefined) delete sources[name]
+  else sources[name] = normalizeNewlines(source)
+  return () => { if (had) sources[name] = prior!; else delete sources[name] }
 }

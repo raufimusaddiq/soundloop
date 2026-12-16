@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { pinPatchRef } from "../dsp/device.ts"
 import { canonical, type EditInput, type Project } from "../project.ts"
 import type { Device, Score } from "../types.ts"
 import { PluginError } from "./protocol.ts"
@@ -17,6 +18,7 @@ export interface PresetDevice {
   type: string
   params: Record<string, unknown>
   source?: string
+  patch?: string
   plugin?: string
   version?: string
   state?: string
@@ -46,11 +48,14 @@ function projectObjectsDir(project: Project): string {
   return join((project as unknown as { dir: string }).dir, "objects")
 }
 
-function extractDevice(project: Project, d: Device): PresetDevice {
+function extractDevice(project: Project, device: Device): PresetDevice {
+  // A built-in reference is saved as the exact source it renders now, like a committed device.
+  const d = pinPatchRef(device)
   const out: PresetDevice = { type: d.type, params: structuredClone(d.params ?? {}) }
   if (d.type === "dsl") {
-    if (typeof d.source !== "string") throw new Error(`device ${d.id}: dsl source missing`)
-    out.source = d.source
+    if (typeof d.source === "string") out.source = d.source
+    else if (typeof d.patch === "string") out.patch = d.patch
+    else throw new Error(`device ${d.id}: dsl source missing`)
   }
   if (d.type === "plugin") {
     out.plugin = d.plugin
@@ -258,6 +263,7 @@ export function applyPreset(
     type: rec.device.type,
     params: structuredClone(rec.device.params) as Device["params"],
     ...(rec.device.source !== undefined ? { source: rec.device.source } : {}),
+    ...(rec.device.patch !== undefined ? { patch: rec.device.patch } : {}),
     ...(rec.device.plugin !== undefined ? { plugin: rec.device.plugin } : {}),
     ...(rec.device.version !== undefined ? { version: rec.device.version } : {}),
     ...(effectivePin !== undefined ? { binaryDigest: effectivePin } : {}),

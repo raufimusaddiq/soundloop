@@ -7,6 +7,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { createHash } from "node:crypto"
 import { PluginError } from "./protocol.ts"
+import { HOST_BINARY_NAME } from "./build.ts"
 import { assertTrustedBinary, readInventory, type Inventory, type PluginInventoryEntry } from "./scan.ts"
 
 export interface PluginRuntimeOptions {
@@ -34,7 +35,7 @@ export function inventoryForHome(root: string): { inventoryPath: string; buildDi
   return {
     inventoryPath: join(root, "plugins", "inventory.json"),
     buildDir,
-    hostPath: join(buildDir, "clap-host"),
+    hostPath: join(buildDir, HOST_BINARY_NAME),
   }
 }
 
@@ -51,15 +52,17 @@ export function hashBinaryFile(path: string): string {
   const st = statSync(real, { bigint: true })
   const key = `${st.dev}\0${st.size}\0${st.mtimeNs}\0${st.ctimeNs}\0${st.ino}`
   const cached = digestCache.get(real)
-  if (cached && cached.key === key) return cached.digest
+  if (cached && cached.key === key) { digestCache.delete(real); digestCache.set(real, cached); return cached.digest }
   const digest = createHash("sha256").update(readFileSync(real)).digest("hex")
   digestCache.set(real, { key, digest })
+  if (digestCache.size > 256) digestCache.delete(digestCache.keys().next().value!)
   return digest
 }
 
 function pluginIdOf(entry: { id: string; pluginId?: string }): string {
   const id = String(entry.id ?? "")
-  if (id.startsWith("clap:")) return id.slice(5)
+  const m = /^(clap|vst3):/.exec(id)
+  if (m) return id.slice(m[0].length)
   return entry.pluginId ?? id
 }
 
@@ -157,7 +160,7 @@ export function resolveVerified(
   const pluginId = pluginIdOf(entry)
   const deviceId = opts.deviceId ?? ""
   const errInfo = { device: deviceId || undefined, plugin: id }
-  if (entry.status === "unsupported" || (entry.format !== undefined && entry.format !== "clap")) {
+  if (entry.status === "unsupported" || (entry.format !== undefined && entry.format !== "clap" && entry.format !== "vst3")) {
     throw new PluginError(
       "UNSUPPORTED",
       `${deviceId ? `[device ${deviceId}, plugin ${id}] ` : `[plugin ${id}] `}${entry.reason ?? `unsupported format ${entry.format ?? "unknown"}`}`,

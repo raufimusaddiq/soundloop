@@ -2,6 +2,7 @@
 // Character: sucked-in, reversed-tape-like bloom of warm overtones and air that lands right before a downbeat.
 // Suits: ambient, synthwave, pop ballads, DnB breakdowns, house builds, cinematic transitions.
 const params = {
+  outputGain: { default: 0.231, min: 0, max: 4, unit: "x" },
   swell:  { default: 1.2,  min: 0.1, max: 6, unit: "s" },
   tone:   { default: 1200, min: 200, max: 7000, unit: "Hz" },
   air:    { default: 0.4,  min: 0,   max: 1 },
@@ -25,5 +26,5 @@ function voice(v, p, s, d) {
   s.lp1 = s.lp1 + a * (raw - s.lp1)
   s.lp2 = s.lp2 + a * (s.lp1 - s.lp2)
   const env = adsr(v, p.swell, 0.01, 1, p.cut) * (0.15 + 0.85 * lift)
-  return Math.tanh(s.lp2 * 1.3) * env * v.vel * 0.86
+  return Math.tanh(s.lp2 * 1.3) * env * v.vel * 0.86 * p.outputGain
 }

@@ -7,6 +7,7 @@ import { inspect, logSpectrum } from "./perception.ts"
 import { integrity } from "./lab.ts"
 import { findings } from "./findings.ts"
 import { translation } from "./listening.ts"
+import { scoreTickToFrame } from "./score.ts"
 import { AudioPreview, dispatch, ImagePreview } from "./mcp.ts"
 
 const sr = 48000
@@ -58,6 +59,22 @@ propTest("known-harmonic-decays-while-fundamental-persists", property(
     expect(result.late!.fundamentalShare!).toBeGreaterThan(0.99)
     expect(result.late!.upperPartialShare!).toBeLessThan(0.001)
     expect(harmonicProfile([ch], sr, 120, [n, { ...n, pitch: pitch + 3 }]).observations).toHaveLength(0)
+  }))
+
+propTest("harmonic-profile-aligns-after-tempo-change-with-score-mapper", property(
+  gen.int({ min: 50, max: 88 }), pitch => {
+    const hz = 440 * 2 ** ((pitch - 69) / 12)
+    // 120 bpm until tick 1920, then 60 bpm: the note at tick 3840 truly
+    // starts at frame 144000, not at the constant-tempo frame 96000.
+    const score = { bpm: 120, tempoMap: [{ atTick: 1920, bpm: 60 }] }
+    const n = { at: 3840, duration: 1920, velocity: 80, pitch }
+    const start = scoreTickToFrame(n.at, score, sr), end = scoreTickToFrame(n.at + n.duration, score, sr)
+    const ch = Float32Array.from({ length: end }, (_, i) =>
+      i >= start ? Math.sin(i * hz * 2 * Math.PI / sr) * 0.25 : 0)
+    const mapped = harmonicProfile([ch], sr, (t) => scoreTickToFrame(t, score, sr), [n]).observations[0]
+    expect(mapped.early.fundamentalShare!).toBeGreaterThan(0.9)
+    // Constant-bpm form keeps legacy behaviour: its window lands before the tone.
+    expect(harmonicProfile([ch], sr, 120, [n]).observations[0]?.early.fundamentalShare ?? null).toBeNull()
   }))
 
 propTest("streamed-mix-preserves-band-power-and-cancellation", property(

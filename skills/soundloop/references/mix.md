@@ -58,7 +58,7 @@ masking; return before/after measurements and the changed IDs.
    evidence of where, not proof of audibility.
    True-peak figures use a 4x meter that matches FFmpeg `ebur128=peak=true`;
    re-measure old renders, which the earlier meter under-read by up to ~1.4 dB.
-   Scores take up to 64 tracks; `masking` compares at most 16 per call (pass
+   Scores take up to 128 tracks; `masking` compares at most 16 per call (pass
    `tracks`, or narrow the bars so the sounding set fits) and `midi` exports
    at most 16.
 7. Re-render the affected range with `bounce` (use `fromFrame`/`untilFrame`

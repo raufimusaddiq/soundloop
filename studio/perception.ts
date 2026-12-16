@@ -1,4 +1,5 @@
-import { sectionStarts } from "./score.ts"
+import { normalizeSectionBars, sectionBarsOf, sectionStarts } from "./score.ts"
+import type { ScoreSection } from "./types.ts"
 
 // Model-free perception (PLAN.md §5): pure DSP measurements over Float32Array
 // channels. No audio I/O, no models, no generation. ponytail: single fixed
@@ -131,6 +132,28 @@ function fftInPlace(re: Float64Array, im: Float64Array, p: FftPlan): void {
   }
 }
 
+// Bin -> chroma/band lookup tables per (win, sr): avoids per-bin log2/findIndex
+// in hot STFT loops. Keyed by win|sr, bounded by distinct analysis grids.
+const binLutCache = new Map<string, { chroma: Int8Array; band: Int8Array }>()
+function binLut(win: number, sr: number): { chroma: Int8Array; band: Int8Array } {
+  const key = `${win}|${sr}`
+  let lut = binLutCache.get(key)
+  if (lut) return lut
+  const half = win >> 1
+  const chroma = new Int8Array(half + 1).fill(-1)
+  const band = new Int8Array(half + 1).fill(-1)
+  for (let k = 0; k <= half; k++) {
+    const fr = (k * sr) / win
+    if (fr >= 20) chroma[k] = ((Math.round(12 * Math.log2(fr / 27.5)) % 12) + 12) % 12
+    let b = BAND_EDGES_HZ.length
+    for (let i = 0; i < BAND_EDGES_HZ.length; i++) if (fr < BAND_EDGES_HZ[i]!) { b = i; break }
+    band[k] = b
+  }
+  lut = { chroma, band }
+  binLutCache.set(key, lut)
+  return lut
+}
+
 const hannCache = new Map<number, Float64Array>()
 function hann(win: number): Float64Array {
   let w = hannCache.get(win)
@@ -210,22 +233,24 @@ function biquad(x: ArrayLike<number>, b0: number, b1: number, b2: number, a1: nu
 
 const toL = (z: number): number => -0.691 + 10 * Math.log10(Math.max(z, 1e-30))
 
-function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
+export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
   if (ch.length > 2) return unk("channel_layout_required")
   const n = len(ch)
   if (n === 0) return unk("no_samples")
   const filtered = ch.map((c) => biquad(biquad(c, 1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585), 1, -2, 1, -1.99004745483398, 0.99007225036621))
   // BS.1770-4: fixed 400 ms blocks at 75 % overlap (100 ms hop at 48 kHz). No
   // partial tail blocks: a clip shorter than one block measures unknown.
+  // Prefix sums give each block power in O(1) instead of re-summing 4x.
   const block = Math.max(1, Math.floor(0.4 * sr)), hop = Math.max(1, Math.floor(block / 4))
+  const prefixes = filtered.map((y) => {
+    const p = new Float64Array(n + 1)
+    for (let i = 0; i < n; i++) p[i + 1] = p[i] + y[i] * y[i]
+    return p
+  })
   const powers: number[] = []
   for (let s = 0; s + block <= n; s += hop) {
     let p = 0
-    for (const y of filtered) {
-      let acc = 0
-      for (let i = s; i < s + block; i++) acc += y[i] * y[i]
-      p += acc / block // channel weight 1.0 each (BS.1770 L/R/C)
-    }
+    for (const pre of prefixes) p += (pre[s + block]! - pre[s]!) / block
     powers.push(p)
   }
   if (!powers.length) return unk("too_short")
@@ -507,17 +532,17 @@ function analyze(ch: Float32Array[], sr: number): {
     let cur = new Float64Array(17), filled = 0
     const frames = Math.floor((n - TONE_WIN) / TONE_HOP) + 1
     const framePower = new Float64Array(half + 1)
+    const lut = binLut(TONE_WIN, sr)
     for (let f = 0; f < frames; f++) {
       powerSpectrum(ch, f * TONE_HOP, TONE_WIN, framePower)
       const feat = new Float64Array(17)
       for (let k = 0; k <= half; k++) {
         const p = framePower[k]
         power[k] += p
-        const fr = (k * sr) / TONE_WIN
-        if (fr < 20) continue
-        feat[(((Math.round(12 * Math.log2(fr / 27.5)) % 12) + 12) % 12)] += p
-        const b = BAND_EDGES_HZ.findIndex((e) => fr < e)
-        feat[12 + (b < 0 ? 4 : b)] += p
+        const pc = lut.chroma[k]!
+        if (pc < 0) continue
+        feat[pc] += p
+        feat[12 + lut.band[k]!] += p
       }
       addFrameChroma(framePower, sr, TONE_WIN, chroma, (pc) => { if (bassPc === null) bassPc = pc }, bassChroma)
       for (let i = 0; i < 17; i++) cur[i] += feat[i]
@@ -847,12 +872,19 @@ export function spectrumColumns(channels: Float32Array[], sr = 48000) {
 
 // ---- Fingerprint / bar-grid structure ------------------------------------
 export interface FingerprintOptions extends Options {
-  sectionBars?: number[]
+  sectionBars?: Array<number | { bar: number; role?: string }>
+  /** Authored score sections (role/energyTarget) propagated into section analysis. */
+  sections?: ScoreSection[]
+  /** Score meterMap entry at the start (numerator beats of `denominator`). */
+  meter?: { numerator: number; denominator: number }
   /** Tempo in BPM. If omitted, estimated from onsets (fallback: non-bar sections). */
   bpm?: number
   beatsPerBar?: number
   /** Minimum bars between detected section boundaries (default 4). */
   barsPerSection?: number
+  /** Explicit bar-start frames (ascending, [0]=0) from the score's tempoMap + meterMap;
+   *  replaces the constant-bpm grid so sections land on the real audio timeline. */
+  barStartFrames?: number[]
 }
 
 export interface FingerprintSection {
@@ -868,6 +900,11 @@ export interface FingerprintSection {
   /** 1-based bar range when bar-grid analysis ran. */
   fromBar?: number
   toBar?: number
+  /** Authored role from sectionBars or `sections` (e.g. "breakdown", "outro"). */
+  role?: string
+  name?: string
+  id?: string
+  energyTarget?: number
 }
 
 export interface BarFeature {
@@ -924,7 +961,7 @@ function fallbackFingerprint(ch: Float32Array[], sr: number, n: number): Fingerp
 export function fingerprintBars(channels: Float32Array[], options: FingerprintOptions = {}): BarGridFingerprint {
   const sr = sampleRateOf(options)
   const bpmHint = bpmHintOf(options)
-  const beatsPerBar = options.beatsPerBar ?? 4
+  const beatsPerBar = options.beatsPerBar ?? (options.meter ? (options.meter.numerator * 4) / options.meter.denominator : 4)
   if (typeof beatsPerBar !== "number" || !Number.isFinite(beatsPerBar) || beatsPerBar <= 0)
     throw new TypeError(`beatsPerBar must be a finite number > 0, got ${String(beatsPerBar)}`)
   const barsPerSection = options.barsPerSection ?? 4
@@ -946,7 +983,19 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
   }
   const barMs = (60000 / bpm) * beatsPerBar
   const barSamples = Math.max(1, Math.round((barMs * sr) / 1000))
-  const barCount = Math.max(1, Math.ceil(n / barSamples))
+  const grid = options.barStartFrames
+  if (grid && (!grid.length || grid[0] !== 0 || grid.some((f, i) => !Number.isFinite(f) || (i > 0 && f <= grid[i - 1]!))))
+    throw new TypeError("barStartFrames must be strictly ascending finite frames starting at 0")
+  // start sample of 0-based bar b (grid may end early: bars past it repeat the last bar length)
+  const startAt = (b: number): number => {
+    if (!grid) return b * barSamples
+    if (b < grid.length) return grid[b]!
+    const last = grid.length > 1 ? grid[grid.length - 1]! - grid[grid.length - 2]! : barSamples
+    return grid[grid.length - 1]! + (b - grid.length + 1) * last
+  }
+  const startMsAt = (b: number): number => grid ? (startAt(b) * 1000) / sr : b * barMs
+  let barCount = Math.max(1, Math.ceil(n / barSamples))
+  if (grid) { barCount = 1; while (startAt(barCount) < n) barCount++ }
   const durationMs = (n / sr) * 1000
 
   // K-weighted channels once for per-bar loudness-ish and per-section LUFS slices.
@@ -966,7 +1015,7 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     const c = ch[ci]
     const kw = kWeighted?.[ci]
     for (let b = 0; b < barCount; b++) {
-      const from = b * barSamples, to = Math.min(n, (b + 1) * barSamples)
+      const from = startAt(b), to = Math.min(n, startAt(b + 1))
       if (from >= n) break
       let acc = 0, kacc = 0
       for (let i = from; i < to; i++) {
@@ -987,10 +1036,12 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
   if (n >= TONE_WIN) {
     const frames = Math.floor((n - TONE_WIN) / TONE_HOP) + 1
     const fp = new Float64Array(half + 1)
+    const lut = binLut(TONE_WIN, sr)
     for (let f = 0; f < frames; f++) {
       const s = f * TONE_HOP
       const center = s + (TONE_WIN >> 1)
-      const b = Math.min(barCount - 1, Math.floor(center / barSamples))
+      let b = grid ? 0 : Math.min(barCount - 1, Math.floor(center / barSamples))
+      if (grid) while (b + 1 < barCount && startAt(b + 1) <= center) b++
       powerSpectrum(ch, s, TONE_WIN, fp)
       const bandP = barBandPower[b]
       for (let k = 0; k <= half; k++) {
@@ -999,8 +1050,7 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
         const fr = (k * sr) / TONE_WIN
         barPower[b] += p
         barCentNum[b] += fr * p
-        const bi = BAND_EDGES_HZ.findIndex((e) => fr < e)
-        bandP[bi < 0 ? BAND_EDGES_HZ.length : bi] += p
+        bandP[lut.band[k]!] += p
       }
       addFrameChroma(fp, sr, TONE_WIN, barChroma[b], () => {})
     }
@@ -1013,8 +1063,8 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     lufsOffset = zAbs
   }
   for (let b = 0; b < barCount; b++) {
-    const fromMs = b * barMs
-    const toMs = Math.min(durationMs, (b + 1) * barMs)
+    const fromMs = startMsAt(b)
+    const toMs = Math.min(durationMs, startMsAt(b + 1))
     const cnt = barSamplesN[b]
     const rmsDbfs = cnt > 0 && barEnergy[b] > 0 ? r3(10 * Math.log10(barEnergy[b] / cnt)) : null
     let lufs: number | null = null
@@ -1069,15 +1119,17 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     bounds.push(i)
   }
   // Merge boundaries closer than barsPerSection to the end (prefer earlier boundary).
-  const starts = options.sectionBars
-    ? sectionStarts(options.sectionBars, barCount).map(b => b - 1)
+  const sectionRoles = options.sectionBars?.length ? normalizeSectionBars(options.sectionBars, barCount) : undefined
+  const authoredBars = options.sectionBars ?? sectionBarsOf({ sections: options.sections })
+  const starts = sectionRoles ? sectionRoles.map(s => s.bar - 1)
+    : authoredBars.length ? sectionStarts(authoredBars, barCount).map(b => b - 1)
     : [0, ...bounds]
   const sections: FingerprintSection[] = []
   for (let s = 0; s < starts.length; s++) {
     const barFrom = starts[s]
     const barTo = s + 1 < starts.length ? starts[s + 1] : barCount // exclusive
-    const fromMs = barFrom * barMs
-    const toMs = Math.min(durationMs, barTo * barMs)
+    const fromMs = startMsAt(barFrom)
+    const toMs = Math.min(durationMs, startMsAt(barTo))
     const fromS = Math.max(0, Math.floor((fromMs * sr) / 1000))
     const toS = Math.min(n, Math.ceil((toMs * sr) / 1000))
     let acc = 0, cnt = 0, p = 0, cn = 0
@@ -1091,6 +1143,7 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
     }
     let bs = 0
     for (let i = 0; i < bandAcc.length; i++) bs += bandAcc[i]
+    const sec = options.sections?.find(x => x.startBar === barFrom + 1)
     sections.push({
       fromMs: r3(fromMs),
       toMs: r3(toMs),
@@ -1105,6 +1158,9 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
       })),
       fromBar: barFrom + 1,
       toBar: barTo,
+      ...(sec ? { role: sec.role, ...(sec.name ? { name: sec.name } : {}), ...(sec.id ? { id: sec.id } : {}),
+        ...(sec.energyTarget !== undefined ? { energyTarget: sec.energyTarget } : {}) }
+        : sectionRoles?.[s]?.role ? { role: sectionRoles[s]!.role } : {}),
     })
   }
   return { bpm: r3(bpm), beatsPerBar, barMs: r3(barMs), bars, sections }

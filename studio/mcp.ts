@@ -72,6 +72,8 @@ export async function dispatch(
         const raw = await call(p.name, args)
         // Explicit MCP projection: sanitize every public string before it leaves
         // the server, including structuredContent and error text.
+        // Soundloop.call already redacts the whole tree once (cached roots);
+        // `sanitize` here covers direct dispatch() callers/tests with raw tools.
         const scrub = (v: unknown): unknown => {
           if (!sanitize) return v
           if (typeof v === "string") return sanitize(v)

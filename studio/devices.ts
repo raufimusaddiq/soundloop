@@ -3,43 +3,89 @@
 // (resolveParams/describe/divisionMs); DSP reads them live so setParam
 // automates without resetting filter/buffer/voice state.
 import type { Device as ScoreDevice, Params } from "./types.ts"
-import { describe, divisionMs, resolveParams, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
-import { createDslDevice } from "./dsp/device.ts"
+import { describe, divisionMs, resolveParams, satLatencyFrames, satOversample, SAT_HALFBAND_M, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
+import { createDslDevice, resolveDeviceSource } from "./dsp/device.ts"
+import type { TableBinding } from "./dsp/tables.ts"
+import { normalizeNewlines } from "./dsp/compiler.ts"
 import { TRUE_PEAK_BEHIND, TRUE_PEAK_GAIN_BOUND, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS } from "./perception.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
+import { decodeWav } from "./wav.ts"
+import { SfzTrigger, multisamplerInstrument, sincWeights, type Instrument, type LoadedRegion } from "./sfz.ts"
+import { Heap, Layout, FDN_GAIN, FDN_IN_M, FDN_IN_S, FDN_LEN, FDN_LP, FDN_OUT_L, FDN_OUT_R, FDN_PHASE, FDN_STATE_BYTES, MB_BAND, MB_RED, MB_STATE_BYTES, mbApId, mbBiq, ptr, type KernelMode } from "./dsp/kernels.ts"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 
 export interface DeviceBuildOptions {
   binaryDigest?: string
   id?: string
   source?: string
+  patch?: string
   plugin?: string
   state?: string
   plugins?: PluginRuntimeOptions
   maxDelayMs?: number // stock.delay history capacity hint (max reachable time, including automation)
+  irAsset?: string // sha256 of WAV IR asset (stock.convolver); resolved when projectDir given
+  projectDir?: string // <project>/assets/<sha256> lookup root for convolver IR assets
+  irChannels?: [Float32Array, Float32Array] // pre-decoded stereo IR (host/library/tests)
+  sampleRateHint?: number
+  instrument?: Instrument // stock.multisampler: decoded, rate-converted instrument (host/library/tests)
+  preset?: string // stock.multisampler built-in preset name
+  sfz?: string // stock.multisampler inline SFZ text
+  pack?: string // stock.multisampler pack id (needs `instrument`)
+  sfzAsset?: string // stock.multisampler SFZ asset hash (needs `instrument`)
+  chokeBus?: ChokeBus // cross-device off_by planning for one render
+  tables?: Record<string, TableBinding> // dsl: const-tables bindings (asset data already decoded by the host)
+  kernels?: KernelMode // stock.convolver / stock.reverb inner loops: compiled "wasm" (default) or pure-"ts" reference
 }
 
 /** Scheduled MIDI events; `offset` is frames from block start. Negative = note started in an earlier block. */
 export interface FrameRamp { from: number; to: number; start: number; frames: number }
+/** Independent per-note gestures: bendCents (pitch, cents) and expression (output gain 0..1) ramps, in frames from the note start. */
 interface Gesture { bendCents?: FrameRamp; expression?: FrameRamp }
-export interface DeviceEvent extends Gesture { offset: number; pitch: number; velocity: number; durationFrames: number }
+export interface NoteEvent extends Gesture { offset: number; pitch: number; velocity: number; durationFrames: number; legato?: boolean; articulation?: string }
+/** Per-note expression addressed by key (the most recent sounding note of that pitch), like CLAP note expressions.
+ *  tuning: semitones (incl. detune), pan: -1..1, pressure/brightness: 0..1. */
+export type NoteExpressionKind = "tuning" | "pan" | "pressure" | "brightness"
+export interface NoteExpressionEvent { offset: number; expr: NoteExpressionKind; key: number; value: number }
+/** MIDI control change (e.g. CC1 mod wheel, CC11 expression, CC64 sustain). */
+export interface CcEvent { offset: number; cc: number; value: number }
+/** MIDI pitch bend in semitones, -12..12. */
+export interface PitchBendEvent { offset: number; pitchBend: number }
+export type DeviceEvent = NoteEvent | CcEvent | PitchBendEvent | NoteExpressionEvent
+/** Type guard for note events (stock DSP and DSL voices are note-driven). */
+export const isNoteEvent = (ev: DeviceEvent): ev is NoteEvent => "pitch" in ev
+/** Timed parameter change; `offset` is frames from block start (applied before that sample). */
+export interface ParamEvent { offset: number; parameter: string; value: number }
+/** Musical transport block metadata: song position derived from the render timeline. */
+export interface BlockTransport {
+  bpm: number
+  songPosBeats: number
+  songPosSeconds: number
+  barStartBeats: number
+  barNumber: number
+  tsigNum: number
+  tsigDenom: number
+  playing: boolean
+}
 function rampValue(ramp: FrameRamp, age: number) {
   const t = Math.max(0, Math.min(1, (age - ramp.start) / ramp.frames))
   return ramp.from + t * (ramp.to - ramp.from)
 }
 const tuning = (v: Gesture, age: number) => v.bendCents ? 2 ** (rampValue(v.bendCents, age) / 1200) : 1
 const expression = (v: Gesture, age: number) => v.expression ? rampValue(v.expression, age) : 1
-/** Timed parameter change; `offset` is frames from block start (applied before that sample). */
-export interface ParamEvent { offset: number; parameter: string; value: number }
 /** Block-relative output and triggering input indices; the trigger can predate the block. */
 export type MeterReduction = (db: number, frame: number, trigger: number) => void
 export interface DeviceContext {
   // A render block can straddle either edge of a requested meter window.
   meter?: { from: number; until: number; values: Record<string, number>; reduction?: MeterReduction }
   sidechain?: [Float32Array, Float32Array]
+  /** Extra output buffers by CLAP output bus index (>= 1); multi-out plugins fill them, other devices ignore them. */
+  aux?: Map<number, [Float32Array, Float32Array]>
   events?: DeviceEvent[]
   paramEvents?: ParamEvent[]                   // per-sample automation within one process block
   bpm?: number                               // delay division sync; defaults 120
+  transport?: BlockTransport                  // musical transport for CLAP instruments
   sample?: [Float32Array, Float32Array]      // sampler source; L channel used
 }
 export interface Device {
@@ -84,16 +130,36 @@ class Biq {
     const w = (2 * Math.PI * clamp(hz, 10, sr * 0.49)) / sr
     const c = Math.cos(w)
     const al = Math.sin(w) / (2 * Math.max(q, 0.05))
-    const A = db(gainDb)
     let b0 = 1, b1 = 0, b2 = 0
     if (type === "hp") { b0 = b2 = (1 + c) / 2; b1 = -(1 + c) }
     else if (type === "lp") { b0 = b2 = (1 - c) / 2; b1 = 1 - c }
     else if (type === "bp") { b0 = al; b1 = 0; b2 = -al }
-    else { b0 = 1 + al * A; b2 = 1 - al * A; b1 = -2 * c } // peaking bell
+    else if (type === "notch") { b0 = 1; b1 = -2 * c; b2 = 1 }
+    else if (type === "lowShelf" || type === "highShelf") {
+      // RBJ cookbook shelves; As = 10^(g/40) = sqrt(db(gain)) (bell below keeps legacy db() calibration).
+      const A = db(gainDb), As = Math.sqrt(A), sq = Math.sqrt(As), t = 2 * sq * al
+      let a0 = 0, a1c = 0, a2c = 0
+      if (type === "lowShelf") {
+        b0 = As * ((As + 1) - (As - 1) * c + t); b1 = 2 * As * ((As - 1) - (As + 1) * c)
+        b2 = As * ((As + 1) - (As - 1) * c - t); a0 = (As + 1) + (As - 1) * c + t
+        a1c = -2 * ((As - 1) + (As + 1) * c); a2c = (As + 1) + (As - 1) * c - t
+      } else {
+        b0 = As * ((As + 1) + (As - 1) * c + t); b1 = -2 * As * ((As - 1) + (As + 1) * c)
+        b2 = As * ((As + 1) + (As - 1) * c - t); a0 = (As + 1) - (As - 1) * c + t
+        a1c = 2 * ((As - 1) - (As + 1) * c); a2c = (As + 1) - (As - 1) * c - t
+      }
+      this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
+      this.a1 = a1c / a0; this.a2 = a2c / a0
+      return
+    }
+    else { const A = db(gainDb); b0 = 1 + al * A; b2 = 1 - al * A; b1 = -2 * c } // peaking bell
     const a0 = 1 + al
     this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
     this.a1 = (-2 * c) / a0; this.a2 = (1 - al) / a0
   }
+  coeffs(): number[] { return [this.b0, this.b1, this.b2, this.a1, this.a2] }
+  /** Copy coefficients from a twin retuned with identical params (synth L/R share). */
+  copyCoeffsFrom(o: Biq): void { this.b0 = o.b0; this.b1 = o.b1; this.b2 = o.b2; this.a1 = o.a1; this.a2 = o.a2 }
   run(x: number): number {
     const y = this.b0 * x + this.b1 * this.x1 + this.b2 * this.x2 - this.a1 * this.y1 - this.a2 * this.y2
     this.x2 = this.x1; this.x1 = x; this.y2 = this.y1; this.y1 = y
@@ -216,40 +282,138 @@ const gainDevice = (p: Params): Built => {
 }
 
 const eqDevice = (p: Params, sr: number): Built => {
-  const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
-  const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
+  // ponytail: 8 bands x 2 cascaded biquads x (L/R-or-M/S slot). Tilt uses lowShelf+highShelf; 24 dB/oct HP/LP cascades both stages.
+  const bandBiquads: Biq[][][] = Array.from({ length: 8 }, () =>
+    [[new Biq("bell", 1000, 0.707, 0, sr), new Biq("bell", 1000, 0.707, 0, sr)],
+     [new Biq("bell", 1000, 0.707, 0, sr), new Biq("bell", 1000, 0.707, 0, sr)]])
+  const hp = [[new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)],
+              [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]]
+  const lp = [[new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)],
+              [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]]
   const bell = [new Biq("bell", 1000, 1, 0, sr), new Biq("bell", 1000, 1, 0, sr)]
+  // Dynamic bands: a band-pass detector (own input, or the sidechain key) pulls the band gain down by <= range dB.
+  const det = Array.from({ length: 8 }, () => [new Biq("bp", 1000, 1, 0, sr), new Biq("bp", 1000, 1, 0, sr)])
+  const dEnv = new Float64Array(8); const dRed = new Float64Array(8); const dApplied = new Float64Array(8).fill(NaN)
+  const dKey: string[] = Array(8).fill("")
+  let tick = 0
+  let lastKey = ""
   const refresh = (): void => {
+    // Dirty-check: trig recompute skipped when the resolved band tuple is unchanged.
+    const key = [
+      num(p, "hpHz", 20), num(p, "hpSlope", 12), num(p, "lpHz", 20000), num(p, "lpSlope", 12),
+      num(p, "bellHz", 1000), num(p, "bellQ", 1), num(p, "bellGainDb", 0),
+      num(p, "midHz", 1000), num(p, "midQ", 1), num(p, "midGainDb", 0),
+      ...Array.from({ length: 8 }, (_, i) => [str(p, `band${i + 1}Type`, "off"), num(p, `band${i + 1}Hz`, 1000),
+        num(p, `band${i + 1}GainDb`, 0), num(p, `band${i + 1}Q`, 0.707), str(p, `band${i + 1}Slope`, "12"),
+        str(p, `band${i + 1}Channel`, "stereo"), num(p, `band${i + 1}DynRangeDb`, 0)].join(",")).join(";"),
+    ].join("|")
+    if (key === lastKey) return
+    lastKey = key
+    dApplied.fill(NaN)
     const hpHz = num(p, "hpHz", 20); const lpHz = num(p, "lpHz", 20000)
-    const bHz = num(p, "bellHz", 1000); const bQ = num(p, "bellQ", 1); const bG = num(p, "bellGainDb", 0)
+    const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
+    // mid* aliases the legacy bell when its gain is non-zero; bell* otherwise.
+    const useMid = num(p, "midGainDb", 0) !== 0
+    const bHz = useMid ? num(p, "midHz", 1000) : num(p, "bellHz", 1000)
+    const bQ = useMid ? num(p, "midQ", 1) : num(p, "bellQ", 1)
+    const bG = useMid ? num(p, "midGainDb", 0) : num(p, "bellGainDb", 0)
     for (let c = 0; c < 2; c++) {
-      hp[c].set("hp", hpHz, 0.707, 0, sr)
-      lp[c].set("lp", lpHz, 0.707, 0, sr)
+      hp[0][c].set("hp", hpHz, 0.707, 0, sr)
+      if (hp24) hp[1][c].set("hp", hpHz, 0.707, 0, sr)
+      lp[0][c].set("lp", lpHz, 0.707, 0, sr)
+      if (lp24) lp[1][c].set("lp", lpHz, 0.707, 0, sr)
       bell[c].set("bell", bHz, bQ, bG, sr)
+    }
+    for (let i = 0; i < 8; i++) {
+      const type = str(p, `band${i + 1}Type`, "off")
+      if (type === "off") continue
+      const hz = num(p, `band${i + 1}Hz`, 1000), gain = num(p, `band${i + 1}GainDb`, 0),
+        q = num(p, `band${i + 1}Q`, 0.707), s24 = str(p, `band${i + 1}Slope`, "12") === "24"
+      for (let slot = 0; slot < 2; slot++) {
+        const s0 = bandBiquads[i][0][slot]!, s1 = bandBiquads[i][1][slot]!
+        if (type === "tilt") { s0.set("lowShelf", hz, q, -gain / 2, sr); s1.set("highShelf", hz, q, gain / 2, sr) }
+        else if ((type === "hp" || type === "lp") && s24) { s0.set(type, hz, 0.707, 0, sr); s1.set(type, hz, 0.707, 0, sr) }
+        else { s0.set(type === "bell" ? "bell" : type, hz, q, gain, sr); s1.set("bell", 1000, 1, 0, sr) }
+      }
     }
   }
   refresh()
   return {
     id: "stock.eq", type: "stock.eq", params: p, latency: 0,
-    process(l, r) {
+    process(l, r, ctx = {}) {
       refresh()
+      const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
+      const active: { i: number; type: string; channel: string; cascade: boolean }[] = []
+      for (let i = 0; i < 8; i++) {
+        const type = str(p, `band${i + 1}Type`, "off")
+        if (type === "off") continue
+        active.push({ i, type, channel: str(p, `band${i + 1}Channel`, "stereo"),
+          cascade: type === "tilt" || ((type === "hp" || type === "lp") && str(p, `band${i + 1}Slope`, "12") === "24") })
+      }
+      const dyn: { i: number; thr: number; range: number; atk: number; rel: number; sc: boolean }[] = []
+      for (const b of active) {
+        if (b.type === "off" || b.type === "hp" || b.type === "lp" || b.type === "notch") continue
+        const n = `band${b.i + 1}`, range = num(p, `${n}DynRangeDb`, 0)
+        if (range <= 0) continue
+        const hz = num(p, `${n}Hz`, 1000), q = num(p, `${n}Q`, 0.707)
+        const k = `${hz}|${q}`
+        if (k !== dKey[b.i]) { dKey[b.i] = k; det[b.i]![0]!.set("bp", hz, Math.max(q, 0.5), 0, sr); det[b.i]![1]!.set("bp", hz, Math.max(q, 0.5), 0, sr) }
+        dyn.push({ i: b.i, thr: num(p, `${n}DynThresholdDb`, -30), range,
+          atk: coef(num(p, `${n}DynAttackMs`, 10), sr), rel: coef(num(p, `${n}DynReleaseMs`, 120), sr),
+          sc: bool(p, `${n}DynSidechain`, false) && ctx.sidechain !== undefined })
+      }
+      const runBand = (i: number, cascade: boolean, slot: number, v: number): number => {
+        const s0 = bandBiquads[i][0][slot]!
+        return cascade ? bandBiquads[i][1][slot]!.run(s0.run(v)) : s0.run(v)
+      }
       for (let i = 0; i < l.length; i++) {
-        let x = l[i]; let y = r[i]
-        x = bell[0].run(lp[0].run(hp[0].run(x)))
-        y = bell[1].run(lp[1].run(hp[1].run(y)))
+        for (const d of dyn) {
+          const kL = d.sc ? ctx.sidechain![0][i]! : l[i]!, kR = d.sc ? ctx.sidechain![1][i]! : r[i]!
+          const a = Math.max(Math.abs(det[d.i]![0]!.run(kL)), Math.abs(det[d.i]![1]!.run(kR)))
+          dEnv[d.i] += (a - dEnv[d.i]!) * (a > dEnv[d.i]! ? d.atk : d.rel)
+          dRed[d.i] = clamp(20 * Math.log10(Math.max(dEnv[d.i]!, 1e-6)) - d.thr, 0, d.range)
+        }
+        // coefficients retune on a fixed 8-sample grid (independent of block splits)
+        if ((tick++ & 7) === 0) for (const d of dyn) {
+          if (Math.abs(dRed[d.i]! - dApplied[d.i]!) < 0.02) continue
+          dApplied[d.i] = dRed[d.i]!
+          const n = `band${d.i + 1}`, type = str(p, `${n}Type`, "off"), hz = num(p, `${n}Hz`, 1000),
+            q = num(p, `${n}Q`, 0.707), gain = num(p, `${n}GainDb`, 0) - dRed[d.i]!
+          for (let slot = 0; slot < 2; slot++) {
+            const s0 = bandBiquads[d.i]![0]![slot]!
+            if (type === "tilt") { s0.set("lowShelf", hz, q, -gain / 2, sr); bandBiquads[d.i]![1]![slot]!.set("highShelf", hz, q, gain / 2, sr) }
+            else s0.set(type, hz, q, gain, sr)
+          }
+        }
+        let x = hp[0][0].run(l[i]!); let y = hp[0][1].run(r[i]!)
+        if (hp24) { x = hp[1][0].run(x); y = hp[1][1].run(y) }
+        x = bell[0].run(x); y = bell[1].run(y)
+        x = lp[0][0].run(x); y = lp[0][1].run(y)
+        if (lp24) { x = lp[1][0].run(x); y = lp[1][1].run(y) }
+        for (const b of active) {
+          if (b.channel === "mid") {
+            const m = (x + y) / 2, s = (x - y) / 2, mo = runBand(b.i, b.cascade, 0, m)
+            x = mo + s; y = mo - s
+          } else if (b.channel === "side") {
+            const m = (x + y) / 2, s = (x - y) / 2, so = runBand(b.i, b.cascade, 1, s)
+            x = m + so; y = m - so
+          } else { x = runBand(b.i, b.cascade, 0, x); y = runBand(b.i, b.cascade, 1, y) }
+        }
         l[i] = x; r[i] = y
       }
     },
-    telemetry: () => ({}),
+    telemetry: () => ({ dynReductionDb: Math.max(...dRed) }),
   }
 }
 
 const compDevice = (p: Params, sr: number): Built => {
   const comp = new Compressor(p, sr)
+  let compKey = ""
   return {
     id: "stock.compressor", type: "stock.compressor", params: p, latency: 0,
     process(l, r, ctx = {}) {
-      comp.refresh(p, sr)
+      const ckey = `${num(p, "thresholdDbfs", -18)}|${num(p, "ratio", 4)}|${num(p, "kneeDb", 0)}|${num(p, "detectorHpHz", 0)}|${num(p, "attackMs", 10)}|${num(p, "releaseMs", 120)}|${sr}`
+      if (ckey !== compKey) { compKey = ckey; comp.refresh(p, sr) }
       const mix = clamp(num(p, "mix", 1), 0, 1)
       const makeup = db(num(p, "makeupDb", 0))
       const key = ctx.sidechain?.[0] ?? l
@@ -294,6 +458,7 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
   let echoMs = num(p, "time", 250)
   let started = false
   let currentDelay = 0 // assigned from actual tempo on first process
+  let filtKey = ""
   const smoothCoef = 1 - Math.exp(-1 / (0.005 * sr)) // 5 ms glide
   const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
   const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
@@ -318,10 +483,14 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
       if (target > bufL.length - 1) grow(target)
       if (!started) { currentDelay = target; started = true }
       const cap = bufL.length
-      hp[0].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
-      hp[1].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
-      lp[0].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
-      lp[1].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
+      const fk = `${num(p, "hpHz", 20)}|${num(p, "lpHz", 20000)}`
+      if (fk !== filtKey) {
+        filtKey = fk
+        hp[0].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
+        hp[1].set("hp", num(p, "hpHz", 20), 0.707, 0, sr)
+        lp[0].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
+        lp[1].set("lp", num(p, "lpHz", 20000), 0.707, 0, sr)
+      }
       const feedback = clamp(num(p, "feedback", 0.3), 0, 0.95)
       const pingpong = bool(p, "pingPong", false)
       const mix = clamp(num(p, "mix", 1), 0, 1)
@@ -371,24 +540,103 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
   }
 }
 
-const reverbDevice = (p: Params, sr: number): Built => {
-  // Freeverb/Schroeder-Moorer: 8 damped parallel combs + 4 series allpasses
-  // per channel, scaled from the 44.1 kHz tunings. Right channel uses a small
-  // delay offset (not an independent network) so mono stays correlated.
-  const COMB = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
-  const AP = [556, 441, 341, 225] // 12.6, 10.0, 7.7, 5.1 ms at 44.1 kHz
-  const SPREAD = 23
-  const scaleMax = (sr / 44100) * 1.05
-  const maxComb = Math.ceil((COMB[COMB.length - 1]! + SPREAD) * scaleMax) + 4
-  const maxAp = Math.ceil(AP[0]! * scaleMax) + 4
-  const makeCombs = (): Comb[] => COMB.map(() => new Comb(maxComb))
-  const makeAps = (): Allpass[] => AP.map(() => new Allpass(maxAp))
-  const combsL = makeCombs(); const combsR = makeCombs()
-  const apsL = makeAps(); const apsR = makeAps()
+// FDN reverb v2: 8x8 orthonormal Hadamard feedback matrix over mutually prime, roomSize-scaled delay
+// lines. Each line is read through a slowly sinusoid-modulated tap (chorus-free: depth is a fraction of a
+// millisecond) and damped by an in-loop one-pole whose DC gain sets the exact RT60. A stereo
+// early-reflection tap bank (damped + DC-blocked) is summed with the late field.
+const FDN_MS = [31.7, 37.3, 41.9, 47.3, 53.9, 61.1, 67.7, 73.9] // base line lengths at roomSize 1, "room"
+const ER_MS_L = [3.7, 8.9, 13.3, 19.1, 24.7, 31.3, 38.9, 47.9]
+const ER_MS_R = [5.3, 10.7, 15.9, 21.7, 28.1, 35.3, 43.1, 52.7]
+const ER_GAIN = [0.9, -0.8, 0.7, 0.62, -0.55, 0.48, -0.42, -0.36]
+const FDN_SIZE = (sr: number): number => Math.ceil(0.16 * sr) + 16 // 2x room * 73.9 ms + bump + 5 ms mod
+const REV_RING = (sr: number): number => Math.round(0.62 * sr) + 4 // 500 ms pre-delay + 2x room ER
+/** Heap bytes for one stock.reverb instance (bounce memory estimate). */
+export const reverbAllocationBytes = (sr: number): number => 8 * FDN_SIZE(sr) * 8 + 2 * REV_RING(sr) * 4 + 4 * FDN_CH * 8 * 2 + 65536 // + FDN/ER scratch + wasm page rounding
+
+const nextPrime = (n: number, used: Set<number>): number => {
+  for (let c = Math.max(3, Math.round(n)); ; c++) {
+    if (used.has(c)) continue
+    let ok = true
+    for (let d = 2; d * d <= c; d++) if (c % d === 0) { ok = false; break }
+    if (ok) { used.add(c); return c }
+  }
+}
+
+const FDN_CH = 512 // frames per FDN kernel call (scratch is fixed-size)
+/** 8-line FDN late field: delay lines, damping state and per-block I/O live in one Heap (wasm or reference TS). */
+class FdnCore {
+  readonly heap: Heap
+  private readonly lines: Float64Array[]
+  private readonly state: Float64Array
+  readonly phase: Float64Array; readonly lp: Float64Array; readonly lenF: Float64Array; readonly gain: Float64Array
+  readonly mid: Float64Array; readonly side: Float64Array; readonly outL: Float64Array; readonly outR: Float64Array
+  private readonly d = new Float64Array(8)
+  private readonly N: number
+  constructor(N: number, mode?: KernelMode) {
+    this.N = N
+    const lay = new Layout()
+    const oLines = lay.reserve(8 * N * 8), oState = lay.reserve(FDN_STATE_BYTES), oIo = lay.reserve(4 * FDN_CH * 8)
+    this.heap = new Heap(lay, mode)
+    this.lines = Array.from({ length: 8 }, (_, k) => this.heap.f64(oLines + k * N * 8, N))
+    this.state = this.heap.f64(oState, 32)
+    this.phase = this.state.subarray(FDN_PHASE / 8, FDN_PHASE / 8 + 8); this.lp = this.state.subarray(FDN_LP / 8, FDN_LP / 8 + 8)
+    this.lenF = this.state.subarray(FDN_LEN / 8, FDN_LEN / 8 + 8); this.gain = this.state.subarray(FDN_GAIN / 8, FDN_GAIN / 8 + 8)
+    for (let k = 0; k < 8; k++) this.phase[k] = k / 8
+    const io = (i: number): Float64Array => this.heap.f64(oIo + i * FDN_CH * 8, FDN_CH)
+    this.mid = io(0); this.side = io(1); this.outL = io(2); this.outR = io(3)
+    this.lineBase = ptr(this.lines[0]!)
+  }
+  private readonly lineBase: number
+  dispose(): void { this.heap.dispose() }
+  /** Run n <= FDN_CH samples from write position wp; returns the new write position. */
+  run(n: number, wp: number, damp: number, modInc: number, modDepth: number): number {
+    const k = this.heap.k
+    if (k) return k.fdn(this.lineBase, ptr(this.state), ptr(this.mid), ptr(this.side), ptr(this.outL), ptr(this.outR), n, wp, this.N, damp, modInc, modDepth)
+    // pure-TS reference (the original per-sample loop)
+    const { N, lines, phase, lp, lenF, gain, d } = this
+    for (let i = 0; i < n; i++) {
+      const mid = this.mid[i]!, side = this.side[i]!
+      let wL = 0, wR = 0
+      for (let j = 0; j < 8; j++) {
+        phase[j] = (phase[j]! + modInc * (0.83 + 0.093 * j)) % 1
+        let rd = wp - (lenF[j]! + modDepth * Math.sin(2 * Math.PI * phase[j]!))
+        if (rd < 0) rd += N
+        const i0 = Math.floor(rd); const fr = rd - i0
+        const buf = lines[j]!
+        // Catmull-Rom cubic: far less in-loop HF loss than linear, so RT60 stays on target while modulated
+        const ym = buf[i0 === 0 ? N - 1 : i0 - 1]!; const y0 = buf[i0]!
+        const y1 = buf[i0 + 1 >= N ? i0 + 1 - N : i0 + 1]!; const y2 = buf[i0 + 2 >= N ? i0 + 2 - N : i0 + 2]!
+        const sm = y0 + fr * (0.5 * (y1 - ym) + fr * (ym - 2.5 * y0 + 2 * y1 - 0.5 * y2 + fr * (0.5 * (y2 - ym) + 1.5 * (y0 - y1))))
+        wL += FDN_OUT_L[j]! * sm; wR += FDN_OUT_R[j]! * sm
+        lp[j] += damp * (sm - lp[j]!)
+        d[j] = gain[j]! * lp[j]!
+      }
+      // fast Walsh-Hadamard, orthonormal (1/sqrt 8)
+      for (let h = 1; h < 8; h <<= 1)
+        for (let a = 0; a < 8; a += h << 1)
+          for (let b = a; b < a + h; b++) { const x0 = d[b]!, x1 = d[b + h]!; d[b] = x0 + x1; d[b + h] = x0 - x1 }
+      for (let j = 0; j < 8; j++) lines[j]![wp] = d[j]! * 0.35355339 + 0.5 * (mid * FDN_IN_M[j]! + side * FDN_IN_S[j]!)
+      wp = wp + 1 >= N ? 0 : wp + 1
+      this.outL[i] = wL; this.outR[i] = wR
+    }
+    return wp
+  }
+}
+
+const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  const N = FDN_SIZE(sr)
+  const core = new FdnCore(N, options.kernels)
+  const { phase: _phase, lp: _lp, lenF, gain, mid: midBuf, side: sideBuf, outL, outR } = core
+  void _phase; void _lp
+  const erDL = new Float64Array(FDN_CH), erDR = new Float64Array(FDN_CH)
+  let wp = 0
   const cut = [new Biq("hp", 200, 0.707, 0, sr), new Biq("hp", 200, 0.707, 0, sr)]
-  const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
-  const preL = new Float32Array(maxPre); const preR = new Float32Array(maxPre)
-  let preWp = 0
+  const R = REV_RING(sr)
+  const ringL = new Float32Array(R); const ringR = new Float32Array(R)
+  let rp = 0
+  const erLp = [0, 0]; const dcX = [0, 0]; const dcY = [0, 0]
+  const erTapL = new Int32Array(8); const erTapR = new Int32Array(8)
+  let revKey = ""; let erKey = ""; let wetNorm = 1
   return {
     id: "stock.reverb", type: "stock.reverb", params: p, latency: 0, // pre-delay and tail are musical
     process(l, r) {
@@ -398,103 +646,186 @@ const reverbDevice = (p: Params, sr: number): Built => {
       const width = clamp(num(p, "width", 1), 0, 2)
       const mix = clamp(num(p, "mix", 1), 0, 1)
       const plate = str(p, "algorithm", "room") === "plate"
-      const scale = (sr / 44100) * (plate ? 0.82 : 1)
-      const pre = clamp(Math.round((num(p, "preDelayMs", 20) * sr) / 1000), 0, maxPre - 2)
+      const room = clamp(num(p, "roomSize", 1), 0.5, 2)
+      const modInc = clamp(num(p, "modRateHz", 0.6), 0.05, 5) / sr
+      const modDepth = (clamp(num(p, "modDepthMs", 0.4), 0, 5) * sr) / 1000
+      const erMix = clamp(num(p, "erMix", 0.3), 0, 1)
+      const pre = clamp(Math.round((num(p, "preDelayMs", 20) * sr) / 1000), 0, Math.round(0.5 * sr))
       // dampingDb -> high-frequency one-pole cutoff (more dB = darker)
       const fc = clamp(20000 * 10 ** (-dampingDb / 20), 200, 20000)
       const damp = dampingDb <= 0 ? 1 : clamp(1 - Math.exp((-2 * Math.PI * fc) / sr), 0.001, 1)
-      let energy = 0
-      for (let k = 0; k < COMB.length; k++) {
-        const lenL = Math.max(8, Math.round(COMB[k]! * scale))
-        const lenR = Math.max(8, Math.round((COMB[k]! + SPREAD) * scale))
-        const fbL = 10 ** ((-3 * (lenL / sr)) / decay)
-        const fbR = 10 ** ((-3 * (lenR / sr)) / decay)
-        const cL = combsL[k]!; const cR = combsR[k]!
-        cL.setLen(lenL); cL.fb = fbL; cL.damp = damp
-        cR.setLen(lenR); cR.fb = fbR; cR.damp = damp
-        energy += 1 / Math.max(1e-6, 1 - fbL * fbL)
+      const key = `${decay}|${damp}|${lowCut}|${plate ? 1 : 0}|${room}`
+      if (key !== revKey) {
+        revKey = key
+        const used = new Set<number>()
+        let g2 = 0; let gRef = 0
+        for (let k = 0; k < 8; k++) {
+          lenF[k] = nextPrime((FDN_MS[k]! * sr * room * (plate ? 0.75 : 1)) / 1000, used)
+          gain[k] = 10 ** ((-3 * (lenF[k]! / sr)) / decay)
+          g2 += 1 - gain[k]! ** 2; gRef += 1 - (10 ** ((-3 * (lenF[k]! / sr)) / 1.5)) ** 2
+        }
+        wetNorm = Math.sqrt(g2 / gRef) // steady-state loudness matches the 1.5 s default at any decay
+        cut[0].set("hp", lowCut, 0.707, 0, sr)
+        cut[1].set("hp", lowCut, 0.707, 0, sr)
       }
-      for (let k = 0; k < AP.length; k++) {
-        const len = Math.max(4, Math.round(AP[k]! * scale))
-        apsL[k]!.setLen(len); apsL[k]!.g = 0.5
-        apsR[k]!.setLen(len); apsR[k]!.g = 0.5
+      const ekey = `${room}|${sr}`
+      if (ekey !== erKey) {
+        erKey = ekey
+        for (let j = 0; j < 8; j++) {
+          erTapL[j] = Math.round((ER_MS_L[j]! * sr * room) / 1000)
+          erTapR[j] = Math.round((ER_MS_R[j]! * sr * room) / 1000)
+        }
       }
-      // Keep a white-noise burst's wet energy near its dry energy (RT60 decay);
-      // 1.5 compensates the damping and low-cut bands removed from the tail.
-      const norm = 1.5 / Math.sqrt(Math.max(energy, 1e-9))
-      cut[0].set("hp", lowCut, 0.707, 0, sr)
-      cut[1].set("hp", lowCut, 0.707, 0, sr)
-      for (let i = 0; i < l.length; i++) {
-        const dryL = l[i]!; const dryR = r[i]!
-        preL[preWp] = dryL; preR[preWp] = dryR
-        const rp = (preWp - pre + maxPre) % maxPre
-        const xL = preL[rp]!; const xR = preR[rp]!
-        preWp = (preWp + 1) % maxPre
-        let wL = 0; let wR = 0
-        for (let k = 0; k < combsL.length; k++) { wL += combsL[k]!.run(xL); wR += combsR[k]!.run(xR) }
-        for (let k = 0; k < apsL.length; k++) { wL = apsL[k]!.run(wL); wR = apsR[k]!.run(wR) }
-        wL = cut[0].run(wL) * norm
-        wR = cut[1].run(wR) * norm
-        // Small cross-mix: the offset comb sets stay related rather than fully
-        // decorrelated (mono input wet L/R correlation lands in 0.2..0.8).
-        const blend = 0.18
-        const bL = wL * (1 - blend) + wR * blend
-        const bR = wR * (1 - blend) + wL * blend
-        wL = bL; wR = bR
-        // Live mid/side width (width 1 is identity).
-        const m = (wL + wR) / 2
-        const s = ((wL - wR) / 2) * width
-        l[i] = dryL * (1 - mix) + mix * (m + s)
-        r[i] = dryR * (1 - mix) + mix * (m - s)
+      for (let o = 0; o < l.length; o += FDN_CH) {
+        const n = Math.min(FDN_CH, l.length - o)
+        // pass 1: pre-delayed input -> mid/side, early reflections (damped + DC-blocked)
+        for (let i = 0; i < n; i++) {
+          ringL[rp] = l[o + i]!; ringR[rp] = r[o + i]!
+          const at = (back: number): number => { const q = rp - back; return q < 0 ? q + R : q }
+          const xL = ringL[at(pre)]!; const xR = ringR[at(pre)]!
+          let eL = 0; let eR = 0
+          for (let j = 0; j < 8; j++) {
+            eL += ER_GAIN[j]! * ringL[at(pre + erTapL[j]!)]!
+            eR += ER_GAIN[j]! * ringR[at(pre + erTapR[j]!)]!
+          }
+          rp = rp + 1 >= R ? 0 : rp + 1
+          erLp[0] += damp * (eL * 0.35 - erLp[0]!); erLp[1] += damp * (eR * 0.35 - erLp[1]!)
+          const dL = erLp[0]! - dcX[0]! + 0.995 * dcY[0]!; dcX[0] = erLp[0]!; dcY[0] = dL
+          const dR = erLp[1]! - dcX[1]! + 0.995 * dcY[1]!; dcX[1] = erLp[1]!; dcY[1] = dR
+          erDL[i] = dL; erDR[i] = dR
+          midBuf[i] = (xL + xR) * 0.5; sideBuf[i] = (xL - xR) * 0.5
+        }
+        // pass 2: late field (modulated reads, damped feedback, orthonormal Hadamard mix, stereo injection)
+        wp = core.run(n, wp, damp, modInc, modDepth)
+        // pass 3: early/late blend, low cut, width, dry/wet
+        for (let i = 0; i < n; i++) {
+          const dryL = l[o + i]!; const dryR = r[o + i]!
+          let wL = (outL[i]! * 0.7071 + erMix * erDL[i]!) * wetNorm; let wR = (outR[i]! * 0.7071 + erMix * erDR[i]!) * wetNorm
+          wL = cut[0].run(wL)
+          wR = cut[1].run(wR)
+          // Small cross-mix keeps the L/R wet pair partially correlated for mono input.
+          const blend = 0.18
+          const bL = wL * (1 - blend) + wR * blend
+          const bR = wR * (1 - blend) + wL * blend
+          const m = (bL + bR) / 2
+          const sd = ((bL - bR) / 2) * width
+          l[o + i] = dryL * (1 - mix) + mix * (m + sd)
+          r[o + i] = dryR * (1 - mix) + mix * (m - sd)
+        }
       }
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 20) + num(p, "decayS", 1.5) * 1000 }),
+    dispose: () => core.dispose(),
   }
 }
 
+// Linear-phase half-band FIR (Kaiser, odd taps + 0.5 centre, unity DC gain) shared by every 2x stage.
+const HB_M = SAT_HALFBAND_M
+const HB_C = ((): Float64Array => {
+  const i0 = (x: number): number => { let s = 1, t = 1; for (let k = 1; k < 40; k++) { t *= (x / (2 * k)) ** 2; s += t } return s }
+  const beta = 7
+  const c = new Float64Array(HB_M / 2)
+  let sum = 0
+  for (let j = 0; j < c.length; j++) {
+    const n = 2 * j + 1
+    c[j] = ((n % 4 === 1 ? 1 : -1) / (Math.PI * n)) * (i0(beta * Math.sqrt(1 - (n / HB_M) ** 2)) / i0(beta))
+    sum += c[j]!
+  }
+  for (let j = 0; j < c.length; j++) c[j] *= 0.25 / sum // 0.5 + 2*sum(c) = 1
+  return c
+})()
+/** 1 sample in -> 2 out (gain 2 folded in); delay HB_M/2 input samples. */
+class HbUp {
+  private h = new Float64Array(64); private w = 0
+  push(x: number, out: Float64Array, o: number): void {
+    this.w = (this.w + 1) & 63; this.h[this.w] = x
+    const g = (k: number): number => this.h[(this.w - k) & 63]!
+    const half = HB_M / 2
+    let acc = 0
+    for (let j = 0; j < half; j++) acc += HB_C[j]! * (g(half + j) + g(half - j - 1))
+    out[o] = g(half); out[o + 1] = 2 * acc
+  }
+}
+/** 2 samples in (time order) -> 1 out; delay HB_M input samples. */
+class HbDown {
+  private h = new Float64Array(128); private w = 0
+  push(a: number, b: number): number {
+    this.w = (this.w + 1) & 127; this.h[this.w] = a
+    this.w = (this.w + 1) & 127; this.h[this.w] = b
+    const g = (k: number): number => this.h[(this.w - k) & 127]!
+    let acc = 0
+    for (let j = 0; j < HB_M / 2; j++) acc += HB_C[j]! * (g(HB_M + 2 + 2 * j) + g(HB_M - 2 * j))
+    return 0.5 * g(HB_M + 1) + acc
+  }
+}
+
+const SAT_CURVES: Record<string, (x: number) => number> = {
+  soft: Math.tanh,
+  hard: (x) => clamp(x, -1, 1),
+  hardClip: (x) => clamp(x, -1, 1),
+  softClip: (x) => { const c = clamp(x, -1.5, 1.5); return c - (4 / 27) * c * c * c }, // cubic, flat at +-1.5
+  tape: (x) => (2 / Math.PI) * Math.atan((Math.PI / 2) * x),
+  tube: (x) => Math.tanh(x + 0.25) - Math.tanh(0.25), // asymmetric: even harmonics + DC (blocked below)
+}
+
 const satDevice = (p: Params, sr: number): Built => {
-  let hL = 0; let hR = 0
-  let lpToneL = 0; let lpToneR = 0
+  const latency = satLatencyFrames(satOversample(p.oversample)) // fixed at build; mismatch only if automated across factors
+  const dcR = 1 - (2 * Math.PI * 20) / sr
+  const tone = [0, 0]; const dcx = [0, 0]; const dcy = [0, 0]
+  const dry: Float64Array[] = [new Float64Array(64), new Float64Array(64)]
+  const wet: Float64Array[] = [new Float64Array(64), new Float64Array(64)]
+  let w = 0
+  const up2 = [new HbUp(), new HbUp()], dn2 = [new HbDown(), new HbDown()]
+  const upA = [new HbUp(), new HbUp()], upB = [new HbUp(), new HbUp()]
+  const dnA = [new HbDown(), new HbDown()], dnB = [new HbDown(), new HbDown()]
+  const a = new Float64Array(2), b = new Float64Array(2)
   return {
-    id: "stock.saturation", type: "stock.saturation", params: p, latency: 0, // 2x oversample is instantaneous
+    id: "stock.saturation", type: "stock.saturation", params: p, latency,
     process(l, r) {
       const drive = db(clamp(num(p, "driveDb", 6), -12, 24))
       const outG = db(num(p, "outputDb", 0))
       const mix = clamp(num(p, "mix", 1), 0, 1)
-      const os = bool(p, "oversample", false)
+      const os = satOversample(p.oversample)
+      const extra = Math.max(0, latency - satLatencyFrames(os))
       const toneG = 0.4 // fixed-amount tilt; the schema has no tone amount
       const toneHz = clamp(num(p, "toneHz", 5000), 100, sr * 0.49)
       const tk = 1 - Math.exp((-2 * Math.PI * toneHz) / sr)
-      const soft = str(p, "mode", "soft") !== "hard"
-      const norm = Math.tanh(Math.min(drive, 4))
-      const shape = (v: number): number => {
-        const x = v * drive
-        return soft ? Math.tanh(x) / norm : clamp(x, -1, 1)
-      }
+      const curve = SAT_CURVES[str(p, "mode", "soft")] ?? SAT_CURVES.soft!
+      const dl = Math.min(drive, 4)
+      const norm = Math.max(Math.abs(curve(dl)), Math.abs(curve(-dl))) || 1 // auto output compensation
+      const shape = (x: number): number => curve(x * drive) / norm
+      const chans = [l, r]
       for (let i = 0; i < l.length; i++) {
-        const x0L = l[i]; const x0R = r[i]
-        let sL: number; let sR: number
-        if (os) {
-          // 2x oversample: half-sample hold up, shape, average down
-          const u1L = (x0L + hL) / 2; const u1R = (x0R + hR) / 2
-          hL = x0L; hR = x0R
-          sL = (shape(x0L) + shape(u1L)) / 2
-          sR = (shape(x0R) + shape(u1R)) / 2
-        } else {
-          sL = shape(x0L); sR = shape(x0R)
+        w = (w + 1) & 63
+        for (let c = 0; c < 2; c++) {
+          const x = chans[c]![i]!
+          dry[c]![w] = x
+          let s: number
+          if (os === 1) s = shape(x)
+          else if (os === 2) {
+            up2[c]!.push(x, a, 0)
+            s = dn2[c]!.push(shape(a[0]!), shape(a[1]!))
+          } else {
+            upA[c]!.push(x, a, 0)
+            upB[c]!.push(a[0]!, b, 0); const z0 = dnB[c]!.push(shape(b[0]!), shape(b[1]!))
+            upB[c]!.push(a[1]!, b, 0); const z1 = dnB[c]!.push(shape(b[0]!), shape(b[1]!))
+            s = dnA[c]!.push(z0, z1)
+          }
+          // DC blocker: asymmetric curves (tube) must not leave a rail
+          const y = s - dcx[c]! + dcR * dcy[c]!; dcx[c] = s; dcy[c] = y
+          tone[c] += tk * (y - tone[c]!)
+          wet[c]![w] = y + toneG * (y - tone[c]!)
+          const wv = wet[c]![(w - extra) & 63]!
+          const dv = dry[c]![(w - latency) & 63]!
+          chans[c]![i] = (dv + (wv - dv) * mix) * outG
         }
-        lpToneL += tk * (sL - lpToneL)
-        lpToneR += tk * (sR - lpToneR)
-        const tL = sL + toneG * (sL - lpToneL)
-        const tR = sR + toneG * (sR - lpToneR)
-        l[i] = (l[i] + (tL - l[i]) * mix) * outG
-        r[i] = (r[i] + (tR - r[i]) * mix) * outG
       }
     },
     telemetry: () => ({
       driveDb: num(p, "driveDb", 6),
       mode: str(p, "mode", "soft") === "hard" ? 1 : 0,
-      oversample: bool(p, "oversample", false) ? 1 : 0,
+      oversample: satOversample(p.oversample),
+      latencyFrames: latency,
     }),
   }
 }
@@ -505,7 +836,6 @@ const limiterDevice = (p: Params, sr: number): Built => {
   const size = maxLook + 2 * TRUE_PEAK_TAPS + 16
   const ringL = new Float32Array(size)
   const ringR = new Float32Array(size)
-  const req = new Float32Array(size) // required linear gain per meter centre
   const dqIdx: number[] = []
   const dqVal: number[] = []
   let dqHead = 0
@@ -516,7 +846,9 @@ const limiterDevice = (p: Params, sr: number): Built => {
   let trigC = -1 // absolute input index of the meter centre that last pulled the envelope down
   const sampleAt = (ring: Float32Array, idx: number): number => {
     if (idx < 0) return 0
-    return ring[((idx % size) + size) % size]!
+    let q = idx % size
+    if (q < 0) q += size
+    return ring[q]!
   }
   // Interpolated true-peak magnitude at integer meter centre i, using the exact
   // polyphase kernels shared with perception's true-peak meter. Windows whose
@@ -581,7 +913,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
       const base = nAbs
       for (let i = 0; i < l.length; i++) {
         const xL = l[i]! * inG; const xR = r[i]! * inG
-        const slot = ((nAbs % size) + size) % size
+        const slot = nAbs % size
         ringL[slot] = xL; ringR[slot] = xR
         if (look > 0) {
           // Newly complete meter centre i = nAbs - 15 (samples i-16..i+15 known).
@@ -589,7 +921,6 @@ const limiterDevice = (p: Params, sr: number): Built => {
           if (iNew >= 0) {
             const pk = centredPeak(iNew, ceiling)
             const need = pk > ceiling ? ceiling / pk : 1
-            req[((iNew % size) + size) % size] = need
             pushTarget(iNew, need)
           }
           const m = nAbs - look
@@ -646,17 +977,47 @@ interface SynthVoice extends Gesture {
   detune: Float64Array; panL: Float64Array; panR: Float64Array
   lfoPhase: number; lfoHold: number; lfoSeed: number
   filtL: Biq; filtR: Biq
+  /** Velocity-folded static cutoff (velCutoff is per-voice constant). */
+  velCut: number
+  lastCut: number
+  ctrlCountdown: number
+  /** Note expression (P1): key addresses events; tune in semitones; gl/gr per-note pan gains. */
+  key: number; tune: number; gl: number; gr: number; modPhase: number
+  pend: { offset: number; expr: NoteExpressionKind; value: number }[]; pi: number
+  // Second stage for lp24 only (cascaded 4-pole); idles when filterMode is not lp24.
+  filt2L: Biq; filt2R: Biq
 }
 
+/**
+ * Analog ADSR curves: normalized exponential rise/fall over x in [0,1].
+ * Rise charges fast then settles at 1; fall decays exponentially to 0. Both hit
+ * their endpoints exactly, so segment joins stay click-free.
+ */
+const ENV_K = 4
+const ENV_E4 = Math.exp(-ENV_K)
+const envRise = (x: number): number =>
+  x <= 0 ? 0 : x >= 1 ? 1 : (1 - Math.exp(-ENV_K * x)) / (1 - ENV_E4)
+const envFall = (x: number): number =>
+  x <= 0 ? 1 : x >= 1 ? 0 : (Math.exp(-ENV_K * x) - ENV_E4) / (1 - ENV_E4)
+
 const synthHeld = (age: number, aF: number, dF: number, sus: number): number => {
-  if (age < aF) return aF > 0 ? age / aF : 1
-  if (dF > 0 && age < aF + dF) return 1 - (1 - sus) * ((age - aF) / dF)
+  if (age < aF) return envRise(aF > 0 ? age / aF : 1)
+  if (dF > 0 && age < aF + dF) return sus + (1 - sus) * envFall((age - aF) / dF)
   return sus
 }
 
 const synthEnvAt = (age: number, dur: number, aF: number, dF: number, sus: number, rF: number): number => {
   if (age < dur) return synthHeld(age, aF, dF, sus)
-  return rF > 0 ? synthHeld(dur, aF, dF, sus) * clamp(1 - (age - dur) / rF, 0, 1) : 0
+  const v = rF > 0 ? synthHeld(dur, aF, dF, sus) * envFall((age - dur) / rF) : 0
+  return v < 1e-6 ? 0 : v // denormal/tail cutoff: exact silence past the release
+}
+
+/** Deterministic per-unison-voice phase offset from an integer seed (splitmix-style mix). */
+const unisonPhaseOffset = (seed: number, u: number): number => {
+  let h = (Math.imul((seed | 0) + 0x9e3779b9, 0x85ebca6b) ^ Math.imul(u + 1, 0xc2b2ae35)) >>> 0
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0
+  h = (h ^ (h >>> 16)) >>> 0
+  return h / 4294967296
 }
 
 const synthEnv = (age: number, v: SynthVoice): number =>
@@ -701,8 +1062,21 @@ const lfoValue = (shape: string, ph: number, hold: number): number => {
   }
 }
 
+/** Unity-at-centre equal-power pan gains for per-note pan -1..1 (same law as unison spread). */
+const notePanGains = (pan: number): [number, number] => {
+  const a = (clamp(pan, -1, 1) + 1) * (Math.PI / 4)
+  return [Math.SQRT2 * Math.cos(a), Math.SQRT2 * Math.sin(a)]
+}
+const applyVoiceExpr = (v: SynthVoice, expr: NoteExpressionKind, value: number): void => {
+  if (expr === "tuning") v.tune = value
+  else if (expr === "pan") [v.gl, v.gr] = notePanGains(value)
+}
+
 const synthDevice = (p: Params, sr: number): Built => {
   let voices: SynthVoice[] = []
+  // Track controllers (CC1 mod wheel, CC11 expression, CC64 sustain, pitch bend) persist across blocks.
+  let exprV = 1, modV = 0, sustainOn = false, bendV = 0
+  let exprA = new Float64Array(0), modA = exprA, susA = exprA, bendA = exprA
   let lastHz = 0
   let noiseSeed = 12345
   const noise = (): number => {
@@ -716,6 +1090,11 @@ const synthDevice = (p: Params, sr: number): Built => {
       const cutoff = clamp(num(p, "cutoffHz", 4000), 20, sr * 0.49)
       const q = 0.707 + clamp(num(p, "resonance", 0.2), 0, 1.5)
       const filterMode = str(p, "filterMode", "lp")
+      const lp24 = filterMode === "lp24"
+      const stageType = lp24 ? "lp" : filterMode
+      const filterDriveDb = clamp(num(p, "filterDriveDb", 0), 0, 24)
+      const filterDrive = db(filterDriveDb)
+      const filterDriveNorm = Math.tanh(Math.min(filterDrive, 4))
       const tau = (num(p, "glideMs", 0) / 1000) * sr
       const osc2Wave = str(p, "osc2Wave", "off")
       const osc2Detune = num(p, "osc2DetuneCents", 0)
@@ -723,6 +1102,7 @@ const synthDevice = (p: Params, sr: number): Built => {
       const unison = clamp(Math.round(num(p, "unisonVoices", 1)), 1, 7)
       const unisonDetune = num(p, "unisonDetuneCents", 12)
       const unisonSpread = clamp(num(p, "unisonSpread", 0), 0, 1)
+      const unisonPhaseSeed = num(p, "unisonPhaseSeed", 0)
       const subLevel = clamp(num(p, "subLevel", 0), 0, 1)
       const noiseLevel = clamp(num(p, "noiseLevel", 0), 0, 1)
       const pulseWidth = clamp(num(p, "pulseWidth", 0.5), 0.05, 0.95)
@@ -739,9 +1119,27 @@ const synthDevice = (p: Params, sr: number): Built => {
       const velCutoff = num(p, "velCutoff", 0)
       const pitchEnvAmount = num(p, "pitchEnvAmount", 0)
       const pitchEnvDecayF = Math.max(1, (num(p, "pitchEnvDecayMs", 100) * sr) / 1000)
-      const modulated = filterEnvAmount !== 0 || (lfoDest === "cutoff" && lfoAmount !== 0) || velCutoff !== 0
+      // velCutoff is constant per voice: fold it at note-on, not per-sample.
+      const modulated = filterEnvAmount !== 0 || (lfoDest === "cutoff" && lfoAmount !== 0)
       const osc2Ratio = 2 ** (osc2Detune / 1200)
+      // Sample-accurate controller timelines for this block.
+      const frames = l.length
+      if (exprA.length < frames) { exprA = new Float64Array(frames); modA = new Float64Array(frames); susA = new Float64Array(frames); bendA = new Float64Array(frames) }
+      const ctl = (ctx.events ?? []).filter(ev => "cc" in ev || "pitchBend" in ev).sort((a, b) => a.offset - b.offset)
+      for (let i = 0, k = 0; i < frames; i++) {
+        for (; k < ctl.length && Math.round(ctl[k]!.offset) <= i; k++) {
+          const c = ctl[k]!
+          if ("pitchBend" in c) bendV = clamp(c.pitchBend, -12, 12)
+          else if ("cc" in c) {
+            if (c.cc === 1) modV = clamp(c.value, 0, 127) / 127
+            else if (c.cc === 11) exprV = clamp(c.value, 0, 127) / 127
+            else if (c.cc === 64) sustainOn = c.value >= 64
+          }
+        }
+        exprA[i] = exprV; modA[i] = modV; susA[i] = sustainOn ? 1 : 0; bendA[i] = bendV
+      }
       for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         const dur = Math.max(0, Math.round(ev.durationFrames))
@@ -763,8 +1161,11 @@ const synthDevice = (p: Params, sr: number): Built => {
           } else {
             panL[u] = 1; panR[u] = 1
           }
-          ph1[u] = ((age * f0 * detune[u]!) / sr) % 1
-          ph2[u] = ((age * f0 * detune[u]! * osc2Ratio) / sr) % 1
+          // Seeded per-voice phase offset: chord attacks don't comb-filter on
+          // phase-locked unison voices, and the result stays 100% deterministic.
+          const phaseOff = unisonPhaseOffset(unisonPhaseSeed, u)
+          ph1[u] = ((age * f0 * detune[u]!) / sr + phaseOff) % 1
+          ph2[u] = ((age * f0 * detune[u]! * osc2Ratio) / sr + phaseOff) % 1
         }
         const aF = Math.max(0, num(p, "attackS", 0.01) * sr)
         const dF = Math.max(0, num(p, "decayS", 0.1) * sr)
@@ -774,33 +1175,69 @@ const synthDevice = (p: Params, sr: number): Built => {
         const fD = Math.max(0, num(p, "filterDecayS", 0.1) * sr)
         const fSus = clamp(num(p, "filterSustain", 0), 0, 1)
         const fR = Math.max(0, num(p, "filterReleaseS", 0.2) * sr)
+        // Legato: glide from the sounding note and hold its envelope at sustain instead of re-attacking.
+        let legatoFrom: SynthVoice | undefined
+        if (ev.legato) {
+          for (let k = voices.length - 1; k >= 0; k--) {
+            const pv = voices[k]!
+            const pvAge = pv.age + start - pv.start
+            if (pvAge < pv.dur) { legatoFrom = pv; pv.dur = Math.max(0, pvAge); pv.rF = Math.min(pv.rF, 0.005 * sr); pv.life = pv.dur + pv.rF; break }
+          }
+        }
+        const velCut = velCutoff !== 0 ? clamp(cutoff * 2 ** ((velCutoff * (velNorm - 1)) / 1200), 20, sr * 0.49) : cutoff
+        const glideTau = legatoFrom ? Math.max(tau, 0.03 * sr) : tau
         const v: SynthVoice = {
           bendCents: ev.bendCents, expression: ev.expression,
           start, age, life: 0,
           dur, amp: velNorm ** 2, velNorm,
-          f0, fg: tau >= 1 && lastHz > 0 ? lastHz : f0,
-          tau: tau >= 1 ? tau : 0,
-          aF, dF, sus, rF, fA, fD, fSus, fR,
+          f0, fg: glideTau >= 1 && lastHz > 0 ? lastHz : f0,
+          tau: glideTau >= 1 ? glideTau : 0,
+          aF: legatoFrom ? 0 : aF, dF: legatoFrom ? 0 : dF, sus, rF, fA, fD, fSus, fR,
           ph1, ph2, phSub: ((age * f0 * 0.5) / sr) % 1,
           detune, panL, panR,
           lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (start + 1)) >>> 0,
           lfoHold: ((0x9e3779b9 ^ (start + 1)) >>> 0) / 2147483648 - 1,
-          filtL: new Biq(filterMode, cutoff, q, 0, sr),
-          filtR: new Biq(filterMode, cutoff, q, 0, sr),
+          filtL: new Biq(stageType, velCut, q, 0, sr),
+          filtR: new Biq(stageType, velCut, q, 0, sr),
+          filt2L: new Biq("lp", velCut, q, 0, sr),
+          filt2R: new Biq("lp", velCut, q, 0, sr),
+          velCut, lastCut: velCut, ctrlCountdown: 0,
+          key: ev.pitch, tune: 0, gl: 1, gr: 1, modPhase: 0, pend: [], pi: 0,
         }
         v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
         voices.push(v)
         lastHz = f0
       }
+      // Per-note expression (tuning, pan): applied at the note start, else timed within this block.
+      for (const ev of ctx.events ?? []) {
+        if (!("expr" in ev)) continue
+        for (let k = voices.length - 1; k >= 0; k--) {
+          const v = voices[k]!
+          if (v.key !== ev.key || v.start > ev.offset) continue
+          if (ev.offset <= v.start) applyVoiceExpr(v, ev.expr, ev.value)
+          else v.pend.push({ offset: Math.round(ev.offset), expr: ev.expr, value: ev.value })
+          break
+        }
+      }
       const keep: SynthVoice[] = []
       const unisonNorm = unison > 1 ? 1 / Math.sqrt(unison) : 1
       for (const v of voices) {
         if (!modulated) {
-          v.filtL.set(filterMode, cutoff, q, 0, sr)
-          v.filtR.set(filterMode, cutoff, q, 0, sr)
+          // Shared L/R coefficients: retune once, copy to the twin.
+          if (v.lastCut !== v.velCut) {
+            v.lastCut = v.velCut
+            v.filtL.set(stageType, v.velCut, q, 0, sr); v.filtR.copyCoeffsFrom(v.filtL)
+            if (lp24) { v.filt2L.set("lp", v.velCut, q, 0, sr); v.filt2R.copyCoeffsFrom(v.filt2L) }
+          }
         }
         let age = v.age
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
+          // CC64: a note reaching note-off with the pedal down keeps sounding until the pedal lifts.
+          if (susA[i] && age + 1 >= v.dur && age <= v.dur + 1) {
+            v.dur = age + 2
+            v.life = v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0)
+          }
+          while (v.pi < v.pend.length && v.pend[v.pi]!.offset <= i) { const e = v.pend[v.pi++]!; applyVoiceExpr(v, e.expr, e.value) }
           if (age >= v.life) break
           let baseF = v.tau > 0 ? v.f0 + (v.fg - v.f0) * Math.exp(-age / v.tau) : v.f0
           baseF *= tuning(v, age)
@@ -817,6 +1254,12 @@ const synthDevice = (p: Params, sr: number): Built => {
             lfo = lfoValue(lfoShape, v.lfoPhase, v.lfoHold)
           }
           let pitchMul = 1
+          const semis = bendA[i]! + v.tune
+          if (semis !== 0) pitchMul *= 2 ** (semis / 12)
+          if (modA[i]! > 0) { // mod wheel: up to ±50 cents of vibrato at the LFO rate
+            v.modPhase = (v.modPhase + lfoRate / sr) % 1
+            pitchMul *= 2 ** ((Math.sin(2 * Math.PI * v.modPhase) * modA[i]! * 50) / 1200)
+          }
           if (lfoDest === "pitch" && lfoAmount !== 0) pitchMul *= 2 ** ((lfo * lfoAmount) / 1200)
           let ampMod = 1
           if (lfoDest === "amp" && lfoAmount !== 0) {
@@ -826,18 +1269,25 @@ const synthDevice = (p: Params, sr: number): Built => {
           let pw = pulseWidth
           if (lfoDest === "pulseWidth" && lfoAmount !== 0)
             pw = clamp(pulseWidth + (lfoAmount / 1200) * lfo * 0.45, 0.05, 0.95)
-          // Filter
+          // Filter: control-rate retune (every 16 samples or on material change).
           if (modulated) {
-            let cut = cutoff
-            if (velCutoff !== 0) cut *= 2 ** ((velCutoff * (v.velNorm - 1)) / 1200)
-            if (lfoDest === "cutoff" && lfoAmount !== 0) cut *= 2 ** ((lfo * lfoAmount) / 1200)
-            if (filterEnvAmount !== 0) {
-              const fenv = synthEnvAt(age, v.dur, v.fA, v.fD, v.fSus, v.fR)
-              cut += filterEnvAmount * fenv
-            }
-            cut = clamp(cut, 20, sr * 0.49)
-            v.filtL.set(filterMode, cut, q, 0, sr)
-            v.filtR.set(filterMode, cut, q, 0, sr)
+            if (v.ctrlCountdown <= 0) {
+              let cut = v.velCut
+              let need = false
+              if (lfoDest === "cutoff" && lfoAmount !== 0) { cut *= 2 ** ((lfo * lfoAmount) / 1200); need = true }
+              if (filterEnvAmount !== 0) {
+                const fenv = synthEnvAt(age, v.dur, v.fA, v.fD, v.fSus, v.fR)
+                cut += filterEnvAmount * fenv; need = true
+              }
+              cut = clamp(cut, 20, sr * 0.49)
+              if (need && Math.abs(cut - v.lastCut) > Math.max(1, v.lastCut * 0.01)) {
+                v.lastCut = cut
+                v.filtL.set(stageType, cut, q, 0, sr)
+                v.filtR.copyCoeffsFrom(v.filtL)
+                if (lp24) { v.filt2L.set("lp", cut, q, 0, sr); v.filt2R.copyCoeffsFrom(v.filt2L) }
+              }
+              v.ctrlCountdown = 16
+            } else v.ctrlCountdown--
           }
           let rawL = 0; let rawR = 0
           const subInc = (baseF * 0.5 * pitchMul) / sr
@@ -863,13 +1313,18 @@ const synthDevice = (p: Params, sr: number): Built => {
             rawL += n; rawR += n
           }
           rawL *= unisonNorm; rawR *= unisonNorm
+          if (filterDriveDb > 0) {
+            rawL = Math.tanh(rawL * filterDrive) / filterDriveNorm
+            rawR = Math.tanh(rawR * filterDrive) / filterDriveNorm
+          }
           const fl = v.filtL.run(rawL); const fr = v.filtR.run(rawR)
-          const env = synthEnv(age, v) * v.amp * ampMod * expression(v, age)
-          l[i] += fl * env
-          r[i] += fr * env
+          const env = synthEnv(age, v) * v.amp * ampMod * exprA[i]! * expression(v, age)
+          l[i] += (lp24 ? v.filt2L.run(fl) : fl) * env * v.gl
+          r[i] += (lp24 ? v.filt2R.run(fr) : fr) * env * v.gr
         }
         v.age = age
         v.start = 0
+        v.pend.length = 0; v.pi = 0
         if (age < v.life) keep.push(v)
       }
       voices = keep
@@ -903,6 +1358,7 @@ const drumDevice = (p: Params, sr: number): Built => {
       const dec = Math.max(pdF, bodyF, ndF)
       const life = Math.max(8, Math.ceil(3 * dec)) + 1
       for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         const age = Math.max(0, -start)
@@ -1018,6 +1474,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
       const loopLen = loopEnd - loopStart
       const mod = (v: number, m: number): number => ((v % m) + m) % m
       for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
         const start = Math.round(ev.offset)
         if (start >= l.length) continue
         if (group > 0) for (const w of voices)
@@ -1222,10 +1679,6 @@ const tapeDevice = (p: Params, sr: number): Built => {
   let lpL = 0; let lpR = 0
   let seedL = 0x1234567
   let seedR = 0x89abcdef
-  const hiss = (seed: number): [number, number] => {
-    const s = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-    return [s, s / 2147483648 - 1]
-  }
   return {
     id: "stock.tape", type: "stock.tape", params: p, latency: 0,
     process(l, r) {
@@ -1240,31 +1693,377 @@ const tapeDevice = (p: Params, sr: number): Built => {
       const toneHz = clamp(num(p, "toneHz", 20000), 500, 20000)
       const tk = 1 - Math.exp((-2 * Math.PI * toneHz) / sr)
       const baseMs = 2 + wowDepth + flutDepth
+      const idle = driveDb === 0 && hissLevel === 0 && wowDepth === 0 && flutDepth === 0
       for (let i = 0; i < l.length; i++) {
         let xL = l[i]!; let xR = r[i]!
         if (driveDb > 0) {
           xL = Math.tanh(xL * drive) / norm
           xR = Math.tanh(xR * drive) / norm
         }
+        if (idle) {
+          // Fixed 2 ms delay + tone LP only (wow/flutter/hiss all zero).
+          bufL[wp] = xL; bufR[wp] = xR
+          const yL = chorusRead(bufL, wp - (baseMs * sr) / 1000)
+          const yR = chorusRead(bufR, wp - (baseMs * sr) / 1000)
+          lpL += tk * (yL - lpL); lpR += tk * (yR - lpR)
+          l[i] = lpL; r[i] = lpR
+          wp = (wp + 1) % size
+          continue
+        }
         bufL[wp] = xL; bufR[wp] = xR
-        const wow = Math.sin(2 * Math.PI * wowPh) * wowDepth
-        const flutter = Math.sin(2 * Math.PI * flutPh) * flutDepth
+        const wow = wowDepth !== 0 ? Math.sin(2 * Math.PI * wowPh) * wowDepth : 0
+        const flutter = flutDepth !== 0 ? Math.sin(2 * Math.PI * flutPh) * flutDepth : 0
         const delayL = clamp((baseMs + wow + flutter) * sr / 1000, 0.1, size - 2)
-        const delayR = clamp((baseMs + Math.sin(2 * Math.PI * (wowPh + 0.13)) * wowDepth
-          + Math.sin(2 * Math.PI * (flutPh + 0.17)) * flutDepth) * sr / 1000, 0.1, size - 2)
+        const delayRPh = wowDepth !== 0 || flutDepth !== 0
+          ? clamp((baseMs + (wowDepth !== 0 ? Math.sin(2 * Math.PI * (wowPh + 0.13)) * wowDepth : 0)
+            + (flutDepth !== 0 ? Math.sin(2 * Math.PI * (flutPh + 0.17)) * flutDepth : 0)) * sr / 1000, 0.1, size - 2)
+          : delayL
         let yL = chorusRead(bufL, wp - delayL)
-        let yR = chorusRead(bufR, wp - delayR)
+        let yR = chorusRead(bufR, wp - delayRPh)
         lpL += tk * (yL - lpL); lpR += tk * (yR - lpR)
-        const [sL, nL] = hiss(seedL); seedL = sL
-        const [sR, nR] = hiss(seedR); seedR = sR
-        l[i] = lpL + nL * hissLevel
-        r[i] = lpR + nR * hissLevel
+        if (hissLevel !== 0) {
+          seedL = (Math.imul(seedL, 1664525) + 1013904223) >>> 0
+          seedR = (Math.imul(seedR, 1664525) + 1013904223) >>> 0
+          l[i] = lpL + (seedL / 2147483648 - 1) * hissLevel
+          r[i] = lpR + (seedR / 2147483648 - 1) * hissLevel
+        } else { l[i] = lpL; r[i] = lpR }
         wowPh += wowRate / sr; if (wowPh >= 1) wowPh -= Math.floor(wowPh)
         flutPh += flutRate / sr; if (flutPh >= 1) flutPh -= Math.floor(flutPh)
         wp = (wp + 1) % size
       }
     },
     telemetry: () => ({}),
+  }
+}
+
+// ---- stock.convolver: uniform partitioned FFT overlap-save -----------------
+// Deterministic IR generation (seeded LCG velvet noise + analytic early reflections),
+// zero-DC (demeaned per channel), so legacy probes/bounces stay bit-stable.
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+interface IrSpec { frames: number; rt60: number; early: number[]; dampHz: number; velvet: number }
+/** Preset geometry in seconds at any rate (frames/resampled by generation). */
+const IR_PRESETS: Record<string, IrSpec> = {
+  studio_room: { frames: 1.8, rt60: 0.9, early: [0.011, 0.019, 0.027, 0.041, 0.063, 0.089], dampHz: 6000, velvet: 180 },
+  warm_plate: { frames: 2.4, rt60: 1.4, early: [0.007, 0.013, 0.021, 0.034, 0.052], dampHz: 3500, velvet: 120 },
+  concert_hall: { frames: 3.8, rt60: 2.2, early: [0.017, 0.029, 0.043, 0.067, 0.098, 0.141, 0.203], dampHz: 4500, velvet: 260 },
+  tight_chamber: { frames: 0.7, rt60: 0.35, early: [0.005, 0.009, 0.015, 0.023], dampHz: 9000, velvet: 320 },
+}
+const PRESET_TAIL_MS: Record<string, number> = { studio_room: 1800, warm_plate: 2400, concert_hall: 3800, tight_chamber: 700 }
+
+function syntheticIr(preset: string, sr: number, trim: number): [Float64Array, Float64Array] {
+  const spec = IR_PRESETS[preset] ?? IR_PRESETS.studio_room!
+  const frames = Math.max(16, Math.min(Math.round(spec.frames * trim * sr), 30 * sr))
+  const rt = Math.max(0.05, spec.rt60 * trim)
+  const rand = mulberry32(0x5eed_1234 ^ (preset.length * 7919) ^ Math.round(sr))
+  const mk = (seedOff: number, earlySign: number): Float64Array => {
+    const r = mulberry32((0x5eed_1234 ^ (preset.length * 7919) ^ Math.round(sr) ^ seedOff) >>> 0)
+    const ir = new Float64Array(frames)
+    void rand
+    // diffuse velvet tail: sparse impulses, exponential decay (RT60), frequency-dependent damping via 1-pole LP
+    const lp = 1 - Math.exp((-2 * Math.PI * spec.dampHz) / sr)
+    let lpState = 0
+    const dense = new Float64Array(frames)
+    for (let i = 0; i < frames; i++) {
+      const decay = 10 ** ((-3 * (i / sr)) / rt)
+      dense[i] = (r() * 2 - 1) * decay * 0.35
+    }
+    // velvet sparsification: keep one signed pulse per (frames/velvet) window
+    const win = Math.max(1, Math.floor(frames / spec.velvet))
+    for (let w = 0; w < frames; w += win) {
+      const pos = Math.min(frames - 1, w + Math.floor(r() * win))
+      const sign = r() < 0.5 ? -1 : 1
+      const decay = 10 ** ((-3 * (pos / sr)) / rt)
+      ir[pos] += sign * decay * 0.9
+      const smooth = 0.3 * decay
+      if (pos + 1 < frames) ir[pos + 1] += sign * smooth
+    }
+    for (let i = 0; i < frames; i++) ir[i] += dense[i]
+    // early reflections: discrete taps with alternating sign, LP'd lightly
+    for (let k = 0; k < spec.early.length; k++) {
+      const at = Math.round(spec.early[k]! * sr)
+      if (at >= frames) continue
+      const amp = earlySign * (k % 2 === 0 ? 1 : -0.7) * 0.28 * 10 ** ((-3 * (at / sr)) / rt)
+      ir[at] += amp
+      if (at + 1 < frames) ir[at + 1] += amp * 0.35
+    }
+    for (let i = 0; i < frames; i++) { lpState += lp * (ir[i]! - lpState); ir[i] = lpState }
+    // normalize energy, then demean (zero DC)
+    let e = 0
+    for (let i = 0; i < frames; i++) e += ir[i]! * ir[i]!
+    const n = e > 0 ? 1 / Math.sqrt(e) : 0
+    let sum = 0
+    for (let i = 0; i < frames; i++) { ir[i] = ir[i]! * n; sum += ir[i]! }
+    const mean = sum / frames
+    for (let i = 0; i < frames; i++) ir[i] -= mean
+    windowDemean(ir)
+    return ir
+  }
+  return [mk(0, 1), mk(1, -1)]
+}
+function windowDemean(x: Float64Array): void {
+  // remove residual low-frequency drift in 100 ms windows (keeps DC ~0)
+  const w = 4800
+  for (let s = 0; s < x.length; s += w) {
+    const end = Math.min(x.length, s + w)
+    let sum = 0
+    for (let i = s; i < end; i++) sum += x[i]!
+    const m = sum / Math.max(1, end - s)
+    for (let i = s; i < end; i++) x[i] -= m
+  }
+}
+
+function loadIrAsset(hash: string, projectDir: string | undefined, sr: number): [Float32Array, Float32Array] {
+  if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error("stock.convolver: invalid asset hash " + hash)
+  let bytes: Uint8Array | undefined
+  if (projectDir) {
+    const file = join(projectDir, "assets", hash)
+    if (!existsSync(file)) throw new Error("stock.convolver: missing asset " + hash)
+    bytes = readFileSync(file)
+  }
+  if (!bytes) throw new Error("stock.convolver: asset " + hash + " not resolvable: pass decoded IR channels (library.renderInputs → irAssets) or projectDir")
+  const wav = decodeWav(bytes)
+  if (wav.sampleRate !== sr) throw new Error("stock.convolver: IR asset is " + wav.sampleRate + " Hz, expected " + sr + " Hz")
+  const l = wav.channels[0]!
+  const r = wav.channels[1] ?? l
+  return [l, r]
+}
+
+// FFT plan (power-of-two, cached twiddles) — same scheme as perception.ts
+interface Fft2Plan { rev: Uint32Array; cos: Float64Array; sin: Float64Array }
+const fft2Plans = new Map<number, Fft2Plan>()
+function fft2Plan(n: number): Fft2Plan {
+  let p = fft2Plans.get(n)
+  if (p) return p
+  const rev = new Uint32Array(n)
+  const bits = Math.round(Math.log2(n))
+  for (let i = 0; i < n; i++) { let r = 0; for (let b = 0; b < bits; b++) r = (r << 1) | ((i >> b) & 1); rev[i] = r }
+  const half = n >> 1
+  const cos = new Float64Array(half), sin = new Float64Array(half)
+  for (let k = 0; k < half; k++) { const a = (-2 * Math.PI * k) / n; cos[k] = Math.cos(a); sin[k] = Math.sin(a) }
+  p = { rev, cos, sin }; fft2Plans.set(n, p); return p
+}
+function fft2(re: Float64Array, im: Float64Array, plan: Fft2Plan, inverse: boolean): void {
+  const n = re.length, rev = plan.rev, cos = plan.cos, sin = plan.sin
+  for (let i = 0; i < n; i++) {
+    const j = rev[i]!
+    if (i < j) { const tr = re[i]!; re[i] = re[j]!; re[j] = tr; const ti = im[i]!; im[i] = im[j]!; im[j] = ti }
+  }
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1, step = n / size
+    for (let i = 0; i < n; i += size) {
+      for (let k = 0, tw = 0; k < half; k++, tw += step) {
+        const wr = cos[tw]!, wi = (inverse ? -sin[tw]! : sin[tw]!)
+        const a = i + k, b = a + half
+        const xr = re[b]! * wr - im[b]! * wi, xi = re[b]! * wi + im[b]! * wr
+        const ur = re[a]!, ui = im[a]!
+        re[a] = ur + xr; im[a] = ui + xi; re[b] = ur - xr; im[b] = ui - xi
+      }
+    }
+  }
+  if (inverse) { const s = 1 / n; for (let i = 0; i < n; i++) { re[i] = re[i]! * s; im[i] = im[i]! * s } }
+}
+
+const PART = 512 // partition size (frames); FFT size = 2*PART (overlap-save, linear conv per partition)
+class PartitionedConvolver {
+  readonly nParts: number
+  readonly irFrames: number
+  private readonly size = PART * 2
+  private readonly plan = fft2Plan(this.size)
+  // All spectral state lives in one Heap so the wasm kernels and the TS reference share the exact layout.
+  private readonly heap: Heap
+  // H[partition][bin] complex spectra, per output channel (2): [part*size + bin*2 + (0=re,1=im)]
+  private readonly spec: Float64Array[]
+  private readonly inHist: Float64Array[] // per input channel ring of past spectra blocks
+  private readonly blockRe: Float64Array
+  private readonly blockIm: Float64Array
+  private readonly accRe: Float64Array
+  private readonly accIm: Float64Array
+  private readonly rev: Uint32Array
+  private readonly cos: Float64Array
+  private readonly sin: Float64Array
+  private histPos = 0
+  private histFilled = 0
+  tailFrames = 0
+
+  constructor(irL: Float64Array | Float32Array, irR: Float64Array | Float32Array, mode?: KernelMode) {
+    this.irFrames = Math.max(1, irL.length)
+    this.nParts = Math.ceil(this.irFrames / PART)
+    this.tailFrames = Math.max(0, (this.nParts - 1) * PART + PART)
+    const sz = this.size, big = this.nParts * sz * 2
+    const lay = new Layout()
+    const oRev = lay.reserve(sz * 4), oCos = lay.reserve(sz * 4), oSin = lay.reserve(sz * 4)
+    const oBlk = lay.reserve(sz * 8 * 4), oSpec = lay.reserve(big * 8 * 2), oHist = lay.reserve(big * 8 * 2)
+    this.heap = new Heap(lay, mode)
+    const h = this.heap
+    this.rev = h.u32(oRev, sz); this.cos = h.f64(oCos, sz / 2); this.sin = h.f64(oSin, sz / 2)
+    this.rev.set(this.plan.rev); this.cos.set(this.plan.cos); this.sin.set(this.plan.sin)
+    this.blockRe = h.f64(oBlk, sz); this.blockIm = h.f64(oBlk + sz * 8, sz)
+    this.accRe = h.f64(oBlk + sz * 16, sz); this.accIm = h.f64(oBlk + sz * 24, sz)
+    this.spec = [h.f64(oSpec, big), h.f64(oSpec + big * 8, big)]
+    this.inHist = [h.f64(oHist, big), h.f64(oHist + big * 8, big)]
+    this.fillSpectrum(0, irL)
+    this.fillSpectrum(1, irR)
+  }
+  dispose(): void { this.heap.dispose() }
+  /** In-place FFT of (re, im): wasm kernel, or the pure-TS reference with identical twiddles. */
+  private fft(re: Float64Array, im: Float64Array, inverse: boolean): void {
+    const k = this.heap.k
+    if (k) k.fft(ptr(re), ptr(im), ptr(this.rev), ptr(this.cos), ptr(this.sin), this.size, inverse ? 1 : 0)
+    else fft2(re, im, this.plan, inverse)
+  }
+  private fillSpectrum(out: number, ir: Float64Array | Float32Array): void {
+    const re = this.blockRe, im = this.blockIm
+    for (let part = 0; part < this.nParts; part++) {
+      re.fill(0); im.fill(0)
+      const start = part * PART
+      for (let i = 0; i < PART && start + i < ir.length; i++) re[i] = ir[start + i]!
+      this.fft(re, im, false)
+      const dst = this.spec[out]!
+      for (let b = 0; b < this.size; b++) { dst[(part * this.size + b) * 2] = re[b]!; dst[(part * this.size + b) * 2 + 1] = im[b]! }
+    }
+  }
+  /** Spectral multiply-accumulate of the input-spectrum history against the IR partitions into accRe/accIm. */
+  private mac(out: number): void {
+    const k = this.heap.k
+    if (k) { k.mac(ptr(this.inHist[out]!), ptr(this.spec[out]!), ptr(this.accRe), ptr(this.accIm), this.size, this.nParts, this.histPos, this.histFilled); return }
+    this.accRe.fill(0); this.accIm.fill(0)
+    const hist = this.inHist[out]!
+    const sp = this.spec[out]!
+    for (let lag = 0; lag < this.histFilled; lag++) {
+      const hi = ((this.histPos - 1 - lag) % this.nParts + this.nParts) % this.nParts
+      const baseH = hi * this.size * 2, baseS = lag * this.size * 2
+      for (let b = 0; b < this.size; b++) {
+        const hr = hist[baseH + b * 2]!, hi2 = hist[baseH + b * 2 + 1]!
+        const sr2 = sp[baseS + b * 2]!, si2 = sp[baseS + b * 2 + 1]!
+        this.accRe[b] = this.accRe[b]! + (hr * sr2 - hi2 * si2)
+        this.accIm[b] = this.accIm[b]! + (hr * si2 + hi2 * sr2)
+      }
+    }
+  }
+  /** Push one PART-frame block (inL/inR), return wet block into outL/outR (length PART). */
+  processBlock(inL: Float32Array, inR: Float32Array, outL: Float32Array, outR: Float32Array): void {
+    // overlap-save: FFT of [prev PART | curr PART] per input channel
+    for (let ch = 0; ch < 2; ch++) {
+      const src = ch === 0 ? inL : inR
+      const re = this.blockRe, im = this.blockIm
+      re.fill(0); im.fill(0)
+      const hist = this.inHist[ch]!
+      const prev = this.prevBlock(ch)
+      for (let i = 0; i < PART; i++) re[i] = prev[i]!
+      for (let i = 0; i < PART; i++) re[PART + i] = src[i]!
+      this.fft(re, im, false)
+      const pos = this.histPos
+      for (let b = 0; b < this.size; b++) { hist[(pos * this.size + b) * 2] = re[b]!; hist[(pos * this.size + b) * 2 + 1] = im[b]! }
+      this.setPrevBlock(ch, src)
+    }
+    this.histPos = (this.histPos + 1) % this.nParts
+    if (this.histFilled < this.nParts) this.histFilled++
+    for (let out = 0; out < 2; out++) { // L->Lp, R->Rp (mono source duplicated by caller)
+      this.mac(out)
+      this.fft(this.accRe, this.accIm, true)
+      const dst = out === 0 ? outL : outR
+      for (let i = 0; i < PART; i++) dst[i] = this.accRe[PART + i]!
+    }
+  }
+  private readonly prevL = new Float32Array(PART)
+  private readonly prevR = new Float32Array(PART)
+  private prevBlock(ch: number): Float32Array { return ch === 0 ? this.prevL : this.prevR }
+  private setPrevBlock(ch: number, src: Float32Array): void { this.prevBlock(ch).set(src) }
+}
+
+const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  const preset = str(p, "preset", "studio_room")
+  const trim = clamp(num(p, "decayTrimS", 1), 0.1, 4)
+  let irL: Float64Array | Float32Array, irR: Float64Array | Float32Array
+  let irFrames = 0
+  const assetHash = options.irAsset ?? (typeof p.asset === "string" ? p.asset : undefined)
+  if (options.irChannels) {
+    [irL, irR] = options.irChannels; irFrames = irL.length
+    irL = Float64Array.from(irL); irR = Float64Array.from(irR)
+  } else if (assetHash) {
+    const [a, b] = loadIrAsset(assetHash, options.projectDir, sr)
+    irL = Float64Array.from(a); irR = Float64Array.from(b); irFrames = irL.length
+  } else {
+    [irL, irR] = syntheticIr(preset, sr, trim); irFrames = irL.length
+  }
+  // apply decayTrim for asset IRs by truncating/exp-weighting: scale tail via simple truncation + weighting
+  if (assetHash || options.irChannels) {
+    const target = Math.max(16, Math.round(irFrames * trim))
+    const apply = (src: Float64Array): Float64Array => {
+      const out = new Float64Array(Math.min(target, src.length))
+      for (let i = 0; i < out.length; i++) out[i] = src[i]!
+      let e = 0; for (let i = 0; i < out.length; i++) e += out[i]! * out[i]!
+      const n = e > 0 ? 1 / Math.sqrt(e) : 0
+      let sum = 0; for (let i = 0; i < out.length; i++) { out[i] = out[i]! * n; sum += out[i]! }
+      const m = sum / out.length; for (let i = 0; i < out.length; i++) out[i] -= m
+      return out
+    }
+    irL = apply(irL as Float64Array); irR = apply(irR as Float64Array); irFrames = irL.length
+  }
+  const conv = new PartitionedConvolver(irL, irR, options.kernels)
+  const hp = [new Biq("hp", 20, 0.707, 0, sr), new Biq("hp", 20, 0.707, 0, sr)]
+  const lp = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
+  const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
+  const preL = new Float32Array(maxPre); const preR = new Float32Array(maxPre)
+  let preWp = 0
+  const inL = new Float32Array(PART); const inR = new Float32Array(PART)
+  const wetL = new Float32Array(PART); const wetR = new Float32Array(PART)
+  let fill = 0
+  let wetPos = 0
+  let peak = 0
+  return {
+    id: "stock.convolver", type: "stock.convolver", params: p, latency: 0,
+    process(l, r) {
+      const mix = clamp(num(p, "mix", 1), 0, 1)
+      const width = clamp(num(p, "width", 1), 0, 2)
+      const outG = db(num(p, "outputGainDb", 0))
+      const pre = clamp(Math.round((num(p, "preDelayMs", 10) * sr) / 1000), 0, maxPre - 2)
+      hp[0].set("hp", clamp(num(p, "hpHz", 20), 20, 20000), 0.707, 0, sr)
+      hp[1].set("hp", clamp(num(p, "hpHz", 20), 20, 20000), 0.707, 0, sr)
+      lp[0].set("lp", clamp(num(p, "lpHz", 20000), 20, 20000), 0.707, 0, sr)
+      lp[1].set("lp", clamp(num(p, "lpHz", 20000), 20, 20000), 0.707, 0, sr)
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        preL[preWp] = dryL; preR[preWp] = dryR
+        const rp = (((preWp - pre) % maxPre) + maxPre) % maxPre
+        let xL = preL[rp]!; let xR = preR[rp]!
+        preWp = (preWp + 1) % maxPre
+        xL = lp[0].run(hp[0].run(xL)); xR = lp[1].run(hp[1].run(xR))
+        inL[fill] = xL; inR[fill] = xR; fill++
+        const wp = wetPos % PART
+        wetPos++
+        let wL = wetL[wp]!, wR = wetR[wp]!
+        if (!Number.isFinite(wL)) wL = 0
+        if (!Number.isFinite(wR)) wR = 0
+        const m = (wL + wR) / 2, s = ((wL - wR) / 2) * width
+        const oL = (dryL * (1 - mix) + mix * (m + s)) * outG
+        const oR = (dryR * (1 - mix) + mix * (m - s)) * outG
+        l[i] = oL; r[i] = oR
+        const a = Math.max(Math.abs(oL), Math.abs(oR))
+        if (a > peak) peak = a
+        // Swap the wet block only after this sample was read: every output sample then comes from the same
+        // (previous) block, a uniform PART-frame delay. Doing it before the read made each 512th sample come
+        // from the new block, a 93.75 Hz seam impulse train that read as broadband hiss.
+        if (fill === PART) {
+          conv.processBlock(inL, inR, wetL, wetR)
+          fill = 0
+          inL.fill(0); inR.fill(0)
+        }
+      }
+    },
+    telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + (PRESET_TAIL_MS[preset] ?? 1800) * trim, peak }),
+    dispose: () => conv.dispose(),
   }
 }
 
@@ -1290,21 +2089,618 @@ const bitcrusherDevice = (p: Params, sr: number): Built => {
   }
 }
 
+const filterDevice = (p: Params, sr: number): Built => {
+  // Per-channel resonant biquad (lp/hp/bp/notch); lp24 cascades a second lp
+  // stage for a 4-pole 24 dB/oct slope. driveDb pre-gains into a normalized
+  // tanh (0 dB = transparent); lfoRateHz/lfoDepth sweep the cutoff ±depth
+  // octaves with one shared phase (deterministic stereo).
+  const bL = [new Biq("lp", 1000, 0.707, 0, sr), new Biq("lp", 1000, 0.707, 0, sr)]
+  const bR = [new Biq("lp", 1000, 0.707, 0, sr), new Biq("lp", 1000, 0.707, 0, sr)]
+  let lfoPh = 0
+  return {
+    id: "stock.filter", type: "stock.filter", params: p, latency: 0,
+    process(l, r) {
+      const mode = str(p, "mode", "lp")
+      const lp24 = mode === "lp24"
+      const stageType = lp24 ? "lp" : mode
+      const cutoff = clamp(num(p, "cutoffHz", 1000), 20, sr * 0.49)
+      const q = clamp(num(p, "q", 0.707), 0.05, 10)
+      const driveDb = clamp(num(p, "driveDb", 0), 0, 24)
+      const drive = db(driveDb)
+      const driveNorm = Math.tanh(Math.min(drive, 4))
+      const rate = clamp(num(p, "lfoRateHz", 1), 0.05, 40)
+      const depth = clamp(num(p, "lfoDepth", 0), 0, 1)
+      const mix = clamp(num(p, "mix", 1), 0, 1)
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        let xL = dryL; let xR = dryR
+        if (driveDb > 0) {
+          xL = Math.tanh(xL * drive) / driveNorm
+          xR = Math.tanh(xR * drive) / driveNorm
+        }
+        const lfo = depth > 0 ? Math.sin(2 * Math.PI * lfoPh) : 0
+        const cut = clamp(cutoff * 2 ** (depth * lfo), 20, sr * 0.49)
+        bL[0]!.set(stageType, cut, q, 0, sr); bR[0]!.set(stageType, cut, q, 0, sr)
+        if (lp24) { bL[1]!.set("lp", cut, q, 0, sr); bR[1]!.set("lp", cut, q, 0, sr) }
+        let wL = bL[0]!.run(xL); let wR = bR[0]!.run(xR)
+        if (lp24) { wL = bL[1]!.run(wL); wR = bR[1]!.run(wR) }
+        l[i] = dryL * (1 - mix) + wL * mix
+        r[i] = dryR * (1 - mix) + wR * mix
+        lfoPh += rate / sr
+        if (lfoPh >= 1) lfoPh -= Math.floor(lfoPh)
+      }
+    },
+    telemetry: () => ({}),
+  }
+}
+
+const flangerDevice = (p: Params, sr: number): Built => {
+  // Modulated short delay with a feedback comb. The right channel's LFO is
+  // offset by stereoPhase (fraction of a cycle), so a mono input still widens
+  // deterministically. Allocation bound: schema maxima (20 ms delay + 10 ms
+  // depth) plus margin.
+  const size = Math.ceil(32 * sr / 1000) + 8
+  const bufL = new Float32Array(size)
+  const bufR = new Float32Array(size)
+  let wp = 0
+  let ph = 0
+  return {
+    id: "stock.flanger", type: "stock.flanger", params: p, latency: 0,
+    process(l, r) {
+      const rate = clamp(num(p, "rateHz", 0.5), 0.05, 10)
+      const depth = clamp(num(p, "depthMs", 3), 0, 10)
+      const base = clamp(num(p, "delayMs", 5), 0, 20)
+      const fb = clamp(num(p, "feedback", 0.4), 0, 0.95)
+      const stPh = clamp(num(p, "stereoPhase", 0.25), 0, 1)
+      const mix = clamp(num(p, "mix", 0.5), 0, 1)
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        const dL = clamp((base + depth * Math.sin(2 * Math.PI * ph)) * sr / 1000, 0.1, size - 2)
+        const dR = clamp((base + depth * Math.sin(2 * Math.PI * (ph + stPh))) * sr / 1000, 0.1, size - 2)
+        const wetL = chorusRead(bufL, wp - dL)
+        const wetR = chorusRead(bufR, wp - dR)
+        bufL[wp] = dryL + fb * wetL
+        bufR[wp] = dryR + fb * wetR
+        l[i] = dryL * (1 - mix) + wetL * mix
+        r[i] = dryR * (1 - mix) + wetR * mix
+        ph += rate / sr
+        if (ph >= 1) ph -= Math.floor(ph)
+        wp = (wp + 1) % size
+      }
+    },
+    telemetry: () => ({}),
+  }
+}
+
+const phaserDevice = (p: Params, sr: number): Built => {
+  // Cascade of first-order allpass sections. Stage corners are geometrically
+  // staggered (2^(k/4)) and LFO-modulated with a per-stage phase stagger; the
+  // right channel adds stereoPhase to the LFO, decorrelating the notches.
+  // Feedback (previous wet) feeds the chain input.
+  const MAX_STAGES = 8
+  const stX = new Float64Array(MAX_STAGES * 2)
+  const stY = new Float64Array(MAX_STAGES * 2)
+  let wetL = 0; let wetR = 0
+  let ph = 0
+  return {
+    id: "stock.phaser", type: "stock.phaser", params: p, latency: 0,
+    process(l, r) {
+      const rate = clamp(num(p, "rateHz", 0.5), 0.05, 10)
+      const depth = clamp(num(p, "depth", 0.5), 0, 1)
+      const center = clamp(num(p, "centerHz", 800), 20, sr * 0.49)
+      const fb = clamp(num(p, "feedback", 0.4), 0, 0.95)
+      const stagesRaw = typeof p.stages === "string" ? Number(p.stages) : num(p, "stages", 4)
+      const n = clamp(Math.round(stagesRaw), 1, MAX_STAGES)
+      const stPh = clamp(num(p, "stereoPhase", 0.25), 0, 1)
+      const mix = clamp(num(p, "mix", 0.5), 0, 1)
+      const stag = 0.5 / n
+      for (let i = 0; i < l.length; i++) {
+        const dryL = l[i]!; const dryR = r[i]!
+        let wL = dryL + fb * wetL
+        let wR = dryR + fb * wetR
+        for (let k = 0; k < n; k++) {
+          const fL = clamp(center * 2 ** (k / 4) * 2 ** (depth * Math.sin(2 * Math.PI * (ph + k * stag))), 20, sr * 0.49)
+          const fR = clamp(center * 2 ** (k / 4) * 2 ** (depth * Math.sin(2 * Math.PI * (ph + stPh + k * stag))), 20, sr * 0.49)
+          const tL = Math.tan(Math.PI * fL / sr); const aL = (1 - tL) / (1 + tL)
+          const tR = Math.tan(Math.PI * fR / sr); const aR = (1 - tR) / (1 + tR)
+          const ix = k * 2
+          const yL = aL * wL + stX[ix]! - aL * stY[ix]!
+          stX[ix] = wL; stY[ix] = yL
+          const yR = aR * wR + stX[ix + 1]! - aR * stY[ix + 1]!
+          stX[ix + 1] = wR; stY[ix + 1] = yR
+          wL = yL; wR = yR
+        }
+        wetL = wL; wetR = wR
+        l[i] = dryL * (1 - mix) + wL * mix
+        r[i] = dryR * (1 - mix) + wR * mix
+        ph += rate / sr
+        if (ph >= 1) ph -= Math.floor(ph)
+      }
+    },
+    telemetry: () => ({}),
+  }
+}
+
+// ---- pro mixing dynamics ----------------------------------------------------
+
+/** Linkwitz-Riley 4th order (two cascaded 12 dB Butterworth stages) low/high pair for one channel. */
+class Lr4 {
+  private lo = [new Biq("lp", 1000, Math.SQRT1_2, 0, 48000), new Biq("lp", 1000, Math.SQRT1_2, 0, 48000)]
+  private hi = [new Biq("hp", 1000, Math.SQRT1_2, 0, 48000), new Biq("hp", 1000, Math.SQRT1_2, 0, 48000)]
+  coeffs(): { lo: number[]; hi: number[] } { return { lo: this.lo[0]!.coeffs(), hi: this.hi[0]!.coeffs() } }
+  set(hz: number, sr: number): void {
+    for (const f of this.lo) f.set("lp", hz, Math.SQRT1_2, 0, sr)
+    for (const f of this.hi) f.set("hp", hz, Math.SQRT1_2, 0, sr)
+  }
+  low(x: number): number { return this.lo[1]!.run(this.lo[0]!.run(x)) }
+  high(x: number): number { return this.hi[1]!.run(this.hi[0]!.run(x)) }
+  /** low + high of the same input: LR4 sums to an all-pass (flat magnitude). */
+  allpass(x: number): number { return this.low(x) + this.high(x) }
+}
+
+const MB_CH = 512 // frames per multiband kernel call
+/** Wasm multiband: biquad/envelope state lives in a Heap; coefficients come from the same Biq.set design as the TS reference. */
+class MultibandCore {
+  private readonly heap: Heap
+  private readonly st: Float64Array
+  private readonly l: Float64Array; private readonly r: Float64Array; readonly worst: Float64Array
+  private readonly probe = new Lr4()
+  constructor(mode?: KernelMode) {
+    const lay = new Layout()
+    const oSt = lay.reserve(MB_STATE_BYTES), oIo = lay.reserve(3 * MB_CH * 8)
+    this.heap = new Heap(lay, mode)
+    this.st = this.heap.f64(oSt, MB_STATE_BYTES / 8)
+    this.l = this.heap.f64(oIo, MB_CH); this.r = this.heap.f64(oIo + MB_CH * 8, MB_CH); this.worst = this.heap.f64(oIo + 2 * MB_CH * 8, MB_CH)
+  }
+  get active(): boolean { return this.heap.k !== null }
+  dispose(): void { this.heap.dispose() }
+  /** Crossover j retuned (state kept): every Lr4 that uses it, on both channels. */
+  setCrossover(j: number, nxo: number, hz: number, sr: number): void {
+    this.probe.set(hz, sr)
+    const { lo, hi } = this.probe.coeffs()
+    const ids = [j, ...Array.from({ length: j }, (_, i) => mbApId(i, j))]
+    for (let c = 0; c < 2; c++) for (const id of ids) for (let part = 0; part < 4; part++)
+      this.st.set(part < 2 ? lo : hi, mbBiq(c, id, part))
+    void nxo
+  }
+  setBand(i: number, thr: number, ratio: number, atkC: number, relC: number, makeup: number, live: boolean): void {
+    const o = MB_BAND + i * 8
+    this.st[o] = thr; this.st[o + 1] = 1 - 1 / Math.max(1, ratio); this.st[o + 2] = atkC; this.st[o + 3] = relC
+    this.st[o + 5] = makeup; this.st[o + 6] = live ? 1 : 0
+    this.st[o + 7] = thr > -119 ? 10 ** (thr / 20) * 0.99 : 0 // skip log10/pow when safely below threshold
+  }
+  red(i: number): number { return this.st[MB_RED + i]! }
+  /** Process up to MB_CH frames in place; `worst` receives the per-sample max band reduction. */
+  run(nb: number, l: Float32Array, r: Float32Array, off: number, n: number, mix: number): void {
+    this.l.set(l.subarray(off, off + n)); this.r.set(r.subarray(off, off + n))
+    const k = this.heap.k!
+    ;(nb === 4 ? k.mb4 : k.mb3)(ptr(this.st), ptr(this.l), ptr(this.r), ptr(this.worst), n, mix)
+    for (let i = 0; i < n; i++) { l[off + i] = this.l[i]!; r[off + i] = this.r[i]! }
+  }
+}
+
+const multibandDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  // Serial split: band i = LP_i(HP_{i-1}...HP_0 x); lower bands then run through the all-pass of every later
+  // crossover so the unity-gain sum is magnitude-flat (phase-coherent) like a single LR4 pair.
+  const xo = [0, 1].map(() => [0, 1, 2].map(() => new Lr4()))
+  const ap = [0, 1].map(() => [0, 1, 2].map(() => [0, 1, 2].map(() => new Lr4())))
+  const bandP: Params[] = [0, 1, 2, 3].map(() => ({}))
+  const comps = bandP.map((bp) => new Compressor(bp, sr))
+  const red = [0, 0, 0, 0]
+  const band = new Float64Array(8)
+  let fKey = ""; let cKey = ""
+  const mbCore = new MultibandCore(options.kernels)
+  return {
+    id: "stock.multiband", type: "stock.multiband", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const nb = str(p, "bands", "3") === "4" ? 4 : 3
+      const xs = nb === 4 ? [num(p, "lowHz", 150), num(p, "midHz", 1000), num(p, "highHz", 5000)]
+        : [num(p, "lowHz", 150), num(p, "highHz", 5000)]
+      for (let j = 0; j < xs.length; j++) xs[j] = clamp(xs[j]!, j ? xs[j - 1]! * 1.2 : 20, sr * 0.45)
+      const fk = `${nb}|${xs.join(",")}`
+      if (fk !== fKey) {
+        fKey = fk
+        for (let c = 0; c < 2; c++) for (let j = 0; j < xs.length; j++) {
+          xo[c]![j]!.set(xs[j]!, sr)
+          for (let i = 0; i < j; i++) ap[c]![i]![j]!.set(xs[j]!, sr)
+        }
+        if (mbCore.active) for (let j = 0; j < xs.length; j++) mbCore.setCrossover(j, xs.length, xs[j]!, sr)
+      }
+      const mix = clamp(num(p, "mix", 1), 0, 1)
+      const gain = [1, 1, 1, 1]; const live = [false, false, false, false]
+      const ck: string[] = []
+      for (let i = 0; i < nb; i++) {
+        const n = `band${i + 1}`
+        bandP[i]!.thresholdDbfs = num(p, `${n}ThresholdDb`, -24)
+        bandP[i]!.ratio = num(p, `${n}Ratio`, 2)
+        bandP[i]!.attackMs = num(p, `${n}AttackMs`, 20)
+        bandP[i]!.releaseMs = num(p, `${n}ReleaseMs`, 150)
+        ck.push(`${bandP[i]!.thresholdDbfs}|${bandP[i]!.ratio}|${bandP[i]!.attackMs}|${bandP[i]!.releaseMs}`)
+        live[i] = !bool(p, `${n}Bypass`, false)
+      }
+      const key = `${ck.join(";")}|${sr}`
+      if (key !== cKey) { cKey = key; for (let i = 0; i < nb; i++) comps[i]!.refresh(bandP[i]!, sr) }
+      const makeup = Array.from({ length: nb }, (_, i) => db(num(p, `band${i + 1}MakeupDb`, 0)))
+      if (mbCore.active) {
+        for (let i = 0; i < nb; i++) mbCore.setBand(i, bandP[i]!.thresholdDbfs as number, bandP[i]!.ratio as number,
+          coef(bandP[i]!.attackMs as number, sr), coef(bandP[i]!.releaseMs as number, sr), makeup[i]!, live[i]!)
+        for (let o = 0; o < l.length; o += MB_CH) {
+          const n = Math.min(MB_CH, l.length - o)
+          mbCore.run(nb, l, r, o, n, mix)
+          const meter = ctx.meter
+          if (meter) for (let s = Math.max(o, meter.from); s < Math.min(o + n, meter.until); s++)
+            meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, mbCore.worst[s - o]!)
+        }
+        for (let i = 0; i < nb; i++) red[i] = mbCore.red(i)
+        return
+      }
+      let worst = 0
+      for (let s = 0; s < l.length; s++) {
+        for (let c = 0; c < 2; c++) {
+          let rest = c ? r[s]! : l[s]!
+          for (let i = 0; i < nb; i++) {
+            let y: number
+            if (i < nb - 1) { y = xo[c]![i]!.low(rest); rest = xo[c]![i]!.high(rest) } else y = rest
+            for (let j = i + 1; j < nb - 1; j++) y = ap[c]![i]![j]!.allpass(y)
+            band[c * 4 + i] = y
+          }
+        }
+        let outL = 0; let outR = 0
+        for (let i = 0; i < nb; i++) {
+          const bl = band[i]!; const br = band[4 + i]!
+          if (live[i]) { red[i] = comps[i]!.step(bl, br); gain[i] = db(-red[i]!) * makeup[i]! } else { red[i] = 0; gain[i] = 1 }
+          const g = 1 - mix + mix * gain[i]!
+          outL += bl * g; outR += br * g
+          if (red[i]! > worst) worst = red[i]!
+        }
+        l[s] = outL; r[s] = outR
+        const meter = ctx.meter
+        if (meter && s >= meter.from && s < meter.until)
+          meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, worst)
+        worst = 0
+      }
+    },
+    telemetry: () => ({ gainReductionDb: Math.max(...red), band1Db: red[0]!, band2Db: red[1]!, band3Db: red[2]!, band4Db: red[3]! }),
+    dispose: () => mbCore.dispose(),
+  }
+}
+
+const deesserDevice = (p: Params, sr: number): Built => {
+  const bp = [new Biq("bp", 6500, 2, 0, sr), new Biq("bp", 6500, 2, 0, sr)]
+  let env = 0; let gr = 0; let fKey = ""
+  return {
+    id: "stock.deesser", type: "stock.deesser", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const fk = `${num(p, "freqHz", 6500)}|${num(p, "bandwidthQ", 2)}`
+      if (fk !== fKey) {
+        fKey = fk
+        const hz = clamp(num(p, "freqHz", 6500), 3000, sr * 0.45); const q = clamp(num(p, "bandwidthQ", 2), 0.3, 10)
+        bp[0].set("bp", hz, q, 0, sr); bp[1].set("bp", hz, q, 0, sr)
+      }
+      const thr = num(p, "thresholdDb", -30); const ratio = Math.max(1, num(p, "ratio", 4))
+      const maxRed = clamp(num(p, "maxReductionDb", 12), 0, 24)
+      const atk = coef(num(p, "attackMs", 0.5), sr); const rel = coef(num(p, "releaseMs", 40), sr)
+      const listen = bool(p, "listen", false); const wide = str(p, "mode", "split") === "wide"
+      for (let i = 0; i < l.length; i++) {
+        const bl = bp[0].run(l[i]!); const br = bp[1].run(r[i]!)
+        const a = Math.max(Math.abs(bl), Math.abs(br))
+        env += (a - env) * (a > env ? atk : rel)
+        const over = 20 * Math.log10(Math.max(env, 1e-6)) - thr
+        gr = over > 0 ? Math.min(maxRed, over * (1 - 1 / ratio)) : 0
+        const g = db(-gr)
+        if (listen) { l[i] = bl; r[i] = br }
+        else if (wide) { l[i] *= g; r[i] *= g }
+        else { l[i] += (g - 1) * bl; r[i] += (g - 1) * br } // only the sibilant band is turned down
+        const meter = ctx.meter
+        if (meter && i >= meter.from && i < meter.until) meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, gr)
+      }
+    },
+    telemetry: () => ({ gainReductionDb: gr }),
+  }
+}
+
+const transientDevice = (p: Params, sr: number): Built => {
+  // Dual envelope: fast vs slow follower. Their dB gap (>0 = onset) blends attackDb / sustainDb.
+  let eF = 0; let eS = 0; let g = 1; let gDb = 0
+  return {
+    id: "stock.transient", type: "stock.transient", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const aMs = num(p, "attackMs", 10); const rMs = num(p, "releaseMs", 150)
+      const fa = coef(Math.max(0.02, aMs / 10), sr); const fr = coef(Math.max(0.2, rMs / 10), sr)
+      const sa = coef(aMs, sr); const sr_ = coef(rMs, sr); const sm = coef(0.5, sr)
+      const atkDb = num(p, "attackDb", 0); const susDb = num(p, "sustainDb", 0)
+      const out = db(num(p, "outputGainDb", 0)); const mix = clamp(num(p, "mix", 1), 0, 1)
+      for (let i = 0; i < l.length; i++) {
+        const a = Math.max(Math.abs(l[i]!), Math.abs(r[i]!))
+        eF += (a - eF) * (a > eF ? fa : fr)
+        eS += (a - eS) * (a > eS ? sa : sr_)
+        const d = 20 * Math.log10(Math.max(eF, 1e-5) / Math.max(eS, 1e-5))
+        const wa = clamp((d - 1.5) / 4.5, 0, 1)
+        gDb = wa * atkDb + (1 - wa) * susDb
+        g += (db(gDb) - g) * sm
+        const k = (1 - mix + mix * g) * out
+        l[i] *= k; r[i] *= k
+        const meter = ctx.meter
+        if (meter && i >= meter.from && i < meter.until) meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, -gDb)
+      }
+    },
+    telemetry: () => ({ gainDb: gDb }),
+  }
+}
+
+// ---- stock.multisampler: SFZ voice engine ---------------------------------------
+// Selection (layers, crossfades, round-robin, keyswitches, release triggers) is SfzTrigger from
+// sfz.ts; this file renders the voices. Everything is per-sample sequential state, so output is
+// identical however the host splits blocks. Cross-device choke uses a precomputed ChokeBus.
+
+/** Group trigger frames of every multisampler in a render, by group; sorted by frame. */
+export type ChokeBus = ReadonlyMap<number, readonly { frame: number; device: string }[]>
+export function buildChokeBus(plans: ReadonlyMap<string, readonly { frame: number; group: number }[]>): ChokeBus {
+  const bus = new Map<number, { frame: number; device: string }[]>()
+  for (const [device, plan] of [...plans].sort((a, b) => (a[0] < b[0] ? -1 : 1)))
+    for (const t of plan) { let a = bus.get(t.group); if (!a) bus.set(t.group, (a = [])); a.push({ frame: t.frame, device }) }
+  for (const a of bus.values()) a.sort((x, y) => x.frame - y.frame)
+  return bus
+}
+
+const MS_MAX_VOICES = 128
+const MS_SINC_HALF = 8
+const MS_SINC_PHASES = 512
+const sincTables = new Map<number, Float32Array>()
+/** 16-tap windowed-sinc table, low-passed at fcIdx/32 of Nyquist (anti-aliasing for upward transposition). */
+function sincTable(fcIdx: number): Float32Array {
+  let t = sincTables.get(fcIdx)
+  if (!t) {
+    t = new Float32Array((MS_SINC_PHASES + 1) * 2 * MS_SINC_HALF)
+    const row = new Float64Array(2 * MS_SINC_HALF)
+    for (let p = 0; p <= MS_SINC_PHASES; p++) { sincWeights(p / MS_SINC_PHASES, (fcIdx / 32) * 0.97, MS_SINC_HALF, row); t.set(row, p * 2 * MS_SINC_HALF) }
+    sincTables.set(fcIdx, t)
+  }
+  return t
+}
+
+interface MsVoice {
+  r: LoadedRegion; note: number; pitch: number; start: number; pos: number; speed: number; gain: number; gl: number; gr: number
+  baseSpeed: number; tune: number; pl: number; pr: number // tune: per-note semitones (detune/tuning expression); pl/pr: per-note pan gains
+  delay: number; stage: 0 | 1 | 2 | 3 | 4 // attack, hold, decay, sustain, release
+  env: number; hold: number; aC: number; dC: number; relMul: number
+  oneShot: boolean; looping: boolean; released: boolean; choke: number; chokeStep: number
+  fcIdx: number; fl: Biq | null; fr: Biq | null
+}
+
+const ROOM_TAPS: [number, number, number][] = [[0.0071, 0.5, 0], [0.0113, 0.42, 1], [0.0191, 0.35, 0], [0.0263, 0.3, 1], [0.0389, 0.22, 0], [0.0523, 0.18, 1]]
+
+const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): Built => {
+  const id = o.id ?? "stock.multisampler"
+  const inst = o.instrument ?? multisamplerInstrument({ id, preset: o.preset, sfz: o.sfz, pack: o.pack, asset: o.sfzAsset }, sr)
+  if (inst.sampleRate !== sr) throw new Error(`device ${id}: instrument is ${inst.sampleRate} Hz, expected ${sr} Hz`)
+  const trig = new SfzTrigger(inst.regions)
+  const chokeGroups = new Set(inst.regions.filter((r) => r.offBy > 0).map((r) => r.offBy))
+  const bus = o.chokeBus
+  const busPtr = new Map<number, number>()
+  let voices: MsVoice[] = []
+  let frame = 0
+  let seq = 0
+  // Track controllers persist across blocks: CC11 expression gain, CC64 sustain pedal, pitch bend (semitones).
+  let exprV = 1, bendSemi = 0, pedal = false
+  const held: { pitch: number; vel: number; start: number; note: number }[] = [] // note-offs deferred by the pedal
+  const pending: { art?: string; frame: number; start: number; on: boolean; seq: number; pitch: number; vel: number; dur: number; note: number }[] = []
+  const roomLen = Math.ceil(0.06 * sr) + 2
+  const roomBuf = new Float64Array(roomLen)
+  let roomPos = 0, roomLpL = 0, roomLpR = 0
+  const roomTaps = ROOM_TAPS.map(([s, g, ch]) => ({ d: Math.round(s * sr), g, ch }))
+  let wl = new Float64Array(0), wr = new Float64Array(0)
+
+  const startVoice = (r: LoadedRegion, note: number, pitch: number, vel: number, gain: number, atFrame: number, releaseTrigger: boolean) => {
+    const cents = (pitch - r.keycenter) * r.keytrack + r.tune + r.transpose * 100
+    const speed = 2 ** (cents / 1200)
+    const velNorm = vel / 127
+    const velGain = (1 - r.ampVeltrack) + r.ampVeltrack * velNorm ** clamp(num(p, "velCurve", 1), 0.1, 4)
+    const pan = (r.pan + 100) / 200
+    const sustain = r.ampeg.sustain
+    const eg = r.ampeg
+    const aN = eg.attack * sr, dN = eg.decay * sr
+    const oneShot = r.loopMode === "one_shot" || releaseTrigger
+    const v: MsVoice = {
+      r, note, pitch, start: atFrame, pos: r.offsetF, speed: speed * 2 ** (bendSemi / 12), baseSpeed: speed, tune: 0, pl: 1, pr: 1,
+      gain: gain * velGain * db(r.volumeDb + (releaseTrigger ? num(p, "releaseVolDb", 0) : 0)),
+      gl: Math.min(1, 2 * (1 - pan)), gr: Math.min(1, 2 * pan),
+      delay: Math.round(eg.delay * sr), stage: aN > 0 ? 0 : eg.hold > 0 ? 1 : dN > 0 && sustain < 1 ? 2 : 3,
+      env: aN > 0 ? 0 : 1, hold: Math.round(eg.hold * sr),
+      aC: aN > 0 ? 1 - Math.exp(-5 / aN) : 1, dC: dN > 0 ? 1 - Math.exp(-5 / dN) : 1,
+      relMul: Math.exp(-9.21 / Math.max(eg.release, 0.002) / sr),
+      oneShot, looping: r.loopMode === "loop_continuous" || r.loopMode === "loop_sustain",
+      released: false, choke: 1, chokeStep: 0, fcIdx: Math.max(1, Math.min(32, Math.floor(32 / Math.max(1, speed)))), fl: null, fr: null,
+    }
+    if (r.cutoff !== undefined) {
+      const type = r.filType.startsWith("lpf") ? "lp" : r.filType.startsWith("hpf") ? "hp" : r.filType.startsWith("bpf") ? "bp" : "notch"
+      const q = 0.707 * 10 ** (r.resonanceDb / 20)
+      v.fl = new Biq(type, r.cutoff, q, 0, sr); v.fr = new Biq(type, r.cutoff, q, 0, sr)
+    }
+    if (v.stage === 3 && sustain < 1 && dN <= 0) v.env = sustain
+    if (voices.length >= MS_MAX_VOICES) { const old = voices.find((x) => x.chokeStep === 0); if (old) { old.chokeStep = 1 / Math.max(1, 0.006 * sr) } }
+    voices.push(v)
+  }
+  const chokeBy = (group: number, atFrame: number) => {
+    for (const w of voices) if (w.r.offBy === group && w.start < atFrame && w.chokeStep === 0) w.chokeStep = 1 / Math.max(1, w.r.offTime * sr)
+  }
+
+  const render = (a: number, b: number, quality: number) => {
+    for (const v of voices) {
+      const { r } = v
+      const [dl, dr] = r.data
+      const len = r.loopEndF - r.loopStartF
+      for (let i = a; i < b; i++) {
+        if (v.delay > 0) { v.delay--; continue }
+        // envelope (exponential segments)
+        const eg = r.ampeg
+        if (v.stage === 0) { v.env += (1.0067 - v.env) * v.aC; if (v.env >= 1) { v.env = 1; v.stage = eg.hold > 0 ? 1 : eg.decay > 0 && eg.sustain < 1 ? 2 : 3; if (v.stage === 3) v.env = eg.sustain } }
+        else if (v.stage === 1) { if (--v.hold <= 0) v.stage = eg.decay > 0 && eg.sustain < 1 ? 2 : 3; if (v.stage === 3) v.env = eg.sustain }
+        else if (v.stage === 2) { v.env += (eg.sustain - v.env) * v.dC; if (v.env - eg.sustain < 1e-4) { v.env = eg.sustain; v.stage = 3 } }
+        else if (v.stage === 4) { v.env *= v.relMul; if (v.env < 1e-4) { v.choke = 0; break } }
+        if (v.chokeStep > 0) { v.choke -= v.chokeStep; if (v.choke <= 0) { v.choke = 0; break } }
+        // looping
+        if (v.looping && len > 1 && v.pos >= r.loopEndF) v.pos -= len * Math.ceil((v.pos - r.loopEndF + 1) / len)
+        if (v.pos >= r.endF) { v.choke = 0; break }
+        const idx = Math.floor(v.pos), x = v.pos - idx
+        const wrap = v.looping && len > 1
+        const tap = (buf: Float32Array, k: number): number => {
+          if (k >= r.endF || (wrap && k >= r.loopEndF)) { if (wrap) k = r.loopStartF + ((k - r.loopStartF) % len); else return 0 }
+          return k < 0 ? 0 : buf[k]!
+        }
+        let sl: number, sr2: number
+        if (quality === 0) {
+          const hermite = (buf: Float32Array): number => {
+            const ym = tap(buf, idx - 1), y0 = tap(buf, idx), y1 = tap(buf, idx + 1), y2 = tap(buf, idx + 2)
+            const c1 = 0.5 * (y1 - ym), c2 = ym - 2.5 * y0 + 2 * y1 - 0.5 * y2, c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+            return ((c3 * x + c2) * x + c1) * x + y0
+          }
+          sl = hermite(dl); sr2 = dl === dr ? sl : hermite(dr)
+        } else {
+          const t = sincTable(v.fcIdx), base = Math.round(x * MS_SINC_PHASES) * 2 * MS_SINC_HALF
+          let al = 0, ar = 0
+          for (let k = 0; k < 2 * MS_SINC_HALF; k++) {
+            const w = t[base + k]!, j = idx + k + 1 - MS_SINC_HALF
+            al += tap(dl, j) * w
+            if (dl !== dr) ar += tap(dr, j) * w
+          }
+          sl = al; sr2 = dl === dr ? al : ar
+        }
+        if (v.fl) { sl = v.fl.run(sl); sr2 = v.fr!.run(sr2) }
+        let g = v.gain * v.env * v.choke * exprV
+        if (!v.looping && r.endF - v.pos < 64) g *= (r.endF - v.pos) / 64
+        wl[i] += sl * g * v.gl * v.pl; wr[i] += sr2 * g * v.gr * v.pr
+        v.pos += v.speed
+      }
+    }
+  }
+
+  return {
+    id: "stock.multisampler", type: "stock.multisampler", params: p, latency: 0,
+    process(l, r, ctx = {}) {
+      const n = l.length
+      if (wl.length < n) { wl = new Float64Array(n); wr = new Float64Array(n) }
+      wl.fill(0, 0, n); wr.fill(0, 0, n)
+      const quality = str(p, "quality", "hermite") === "sinc" ? 1 : 0
+      const ctl: { frame: number; ev: DeviceEvent }[] = []
+      for (const ev of ctx.events ?? []) {
+        const at = frame + Math.max(0, Math.min(n - 1, Math.round(ev.offset)))
+        if (!isNoteEvent(ev)) { ctl.push({ frame: at, ev }); continue }
+        const dur = Math.max(0, Math.round(ev.durationFrames))
+        const note = seq++
+        const vel = clamp(Math.round(ev.velocity), 1, 127)
+        pending.push({ frame: at, start: at, on: true, seq: note, pitch: ev.pitch, vel, dur, note, art: ev.articulation })
+        pending.push({ frame: at + dur, start: at, on: false, seq: note, pitch: ev.pitch, vel, dur, note })
+      }
+      const end = frame + n
+      const due: typeof pending = []
+      for (let k = pending.length - 1; k >= 0; k--) if (pending[k]!.frame < end) due.push(...pending.splice(k, 1))
+      due.sort((x, y) => x.frame - y.frame || Number(x.on) - Number(y.on) || x.seq - y.seq)
+      type Item = { frame: number; kind: "evt" | "bus" | "ctl"; e?: (typeof due)[number]; group?: number; ev?: DeviceEvent }
+      const items: Item[] = due.map((e) => ({ frame: e.frame, kind: "evt" as const, e }))
+      if (bus) for (const g of chokeGroups) {
+        const list = bus.get(g)
+        if (!list) continue
+        let k = busPtr.get(g) ?? 0
+        while (k < list.length && list[k]!.frame < end) {
+          if (list[k]!.frame >= frame && list[k]!.device !== id) items.push({ frame: list[k]!.frame, kind: "bus", group: g })
+          k++
+        }
+        busPtr.set(g, k)
+      }
+      for (const c of ctl) items.push({ frame: c.frame, kind: "ctl", ev: c.ev }) // after notes: a note's own tuning/pan lands on its voice
+      items.sort((x, y) => x.frame - y.frame)
+      const retune = (w: MsVoice) => { w.speed = w.baseSpeed * 2 ** ((w.tune + bendSemi) / 12) }
+      const release = (e: { pitch: number; vel: number; start: number; note: number }, atFrame: number) => {
+        for (const w of voices) if (w.note === e.note && !w.released && !w.oneShot && w.chokeStep === 0) {
+          w.released = true; w.looping = false; w.stage = 4
+        }
+        for (const h of trig.noteOff(e.pitch, e.vel, (atFrame - e.start) / sr)) {
+          if (h.region.group > 0) chokeBy(h.region.group, atFrame)
+          startVoice(h.region, e.note, e.pitch, e.vel, h.gain, atFrame, true)
+        }
+      }
+      let pos = 0
+      for (const it of items) {
+        const off = it.frame - frame
+        if (off > pos) { render(pos, off, quality); pos = off }
+        if (it.kind === "bus") { chokeBy(it.group!, it.frame); continue }
+        if (it.kind === "ctl") {
+          const c = it.ev!
+          if ("pitchBend" in c) { bendSemi = clamp(c.pitchBend, -12, 12); for (const w of voices) retune(w) }
+          else if ("cc" in c) {
+            if (c.cc === 11) exprV = clamp(c.value, 0, 127) / 127
+            else if (c.cc === 64) {
+              const down = c.value >= 64
+              if (pedal && !down) for (const h of held.splice(0)) release(h, it.frame)
+              pedal = down
+            }
+          } else if ("expr" in c && (c.expr === "tuning" || c.expr === "pan")) {
+            // addressed to the most recent sounding note of that pitch
+            let id = -1
+            for (const w of voices) if (w.pitch === c.key && w.note > id) id = w.note
+            for (const w of voices) if (w.note === id) {
+              if (c.expr === "tuning") { w.tune = c.value; retune(w) } else [w.pl, w.pr] = notePanGains(c.value)
+            }
+          }
+          continue
+        }
+        const e = it.e!
+        if (e.on) {
+          if (e.art) trig.articulate(e.art)
+          for (const h of trig.noteOn(e.pitch, e.vel)) {
+            if (h.region.group > 0) chokeBy(h.region.group, it.frame)
+            startVoice(h.region, e.note, e.pitch, e.vel, h.gain, it.frame, false)
+          }
+        } else if (pedal) held.push(e)
+        else release(e, it.frame)
+      }
+      render(pos, n, quality)
+      voices = voices.filter((v) => v.choke > 0 && v.pos < v.r.endF + 1)
+      // output stage: width, room mic, output gain (all per-sample recurrences)
+      const width = clamp(num(p, "width", 1), 0, 2)
+      const roomG = num(p, "roomMicDb", -60) <= -59.9 ? 0 : db(num(p, "roomMicDb", -60))
+      const out = db(num(p, "outputGainDb", 0))
+      for (let i = 0; i < n; i++) {
+        const m = (wl[i]! + wr[i]!) / 2, s = ((wl[i]! - wr[i]!) / 2) * width
+        let L = m + s, R = m - s
+        roomBuf[roomPos] = m
+        let rl = 0, rr = 0
+        for (const t of roomTaps) { const v = roomBuf[(roomPos - t.d + roomLen) % roomLen]! * t.g; if (t.ch === 0) rl += v; else rr += v }
+        roomLpL += (rl - roomLpL) * 0.35; roomLpR += (rr - roomLpR) * 0.35
+        roomPos = (roomPos + 1) % roomLen
+        L += roomG * roomLpL; R += roomG * roomLpR
+        l[i] += L * out; r[i] += R * out
+      }
+      frame = end
+    },
+    telemetry: () => ({ voices: voices.length }),
+  }
+}
+
 const BUILDERS: Record<string, (p: Params, sr: number, options?: DeviceBuildOptions) => Built> = {
   "stock.gain": p => gainDevice(p),
   "stock.eq": eqDevice,
   "stock.compressor": compDevice,
   "stock.delay": delayDevice,
   "stock.reverb": reverbDevice,
+  "stock.convolver": convolverDevice,
   "stock.saturation": satDevice,
   "stock.limiter": limiterDevice,
   "stock.synth": synthDevice,
   "stock.drum": drumDevice,
   "stock.sampler": samplerDevice,
+  "stock.multisampler": multisamplerDevice,
   "stock.gate": gateDevice,
+  "stock.filter": filterDevice,
   "stock.chorus": chorusDevice,
   "stock.tape": tapeDevice,
   "stock.bitcrusher": bitcrusherDevice,
+  "stock.flanger": flangerDevice,
+  "stock.phaser": phaserDevice,
+  "stock.multiband": multibandDevice,
+  "stock.deesser": deesserDevice,
+  "stock.transient": transientDevice,
 }
 
 function setSpecParam(spec: DeviceDescriptor, p: Params, name: string, value: number): void {
@@ -1326,15 +2722,19 @@ function setSpecParam(spec: DeviceDescriptor, p: Params, name: string, value: nu
 export function createDevice(type: string, params: Params, sampleRate: number, options: DeviceBuildOptions = {}): Device {
   if (!(sampleRate > 0)) throw new Error(`invalid sample rate: ${sampleRate}`)
   if (type === "dsl") {
-    if (typeof options.source !== "string" || !options.source.trim())
-      throw new Error(`device ${options.id ?? "dsl"}: dsl source must be a non-empty string`)
+    let resolved: string | undefined
+    try { resolved = resolveDeviceSource(options.source, options.patch) }
+    catch (e) { throw new Error(`device ${options.id ?? "dsl"}: ${e instanceof Error ? e.message : String(e)}`) }
+    if (typeof resolved !== "string" || !resolved.trim())
+      throw new Error(`device ${options.id ?? "dsl"}: dsl source must be a non-empty string (or patch: "<name>" for a built-in patch)`)
+    options = { ...options, source: normalizeNewlines(resolved) }
     const numeric: Record<string, number> = {}
     for (const [k, v] of Object.entries(params ?? {})) {
       if (typeof v !== "number" || !Number.isFinite(v))
         throw new Error(`device ${options.id ?? "dsl"}: ${k} must be a finite number`)
       numeric[k] = v
     }
-    return createDslDevice({ source: options.source, params: numeric, id: options.id ?? "dsl" }, sampleRate)
+    return createDslDevice({ source: options.source!, params: numeric, id: options.id ?? "dsl", tables: options.tables }, sampleRate)
   }
   if (type === "plugin") {
     if (typeof options.plugin !== "string" || !options.plugin.trim())
@@ -1371,10 +2771,15 @@ export function createScoreDevice(
   def: ScoreDevice,
   sampleRate: number,
   plugins?: PluginRuntimeOptions,
-  options: Pick<DeviceBuildOptions, "maxDelayMs"> = {},
+  options: Pick<DeviceBuildOptions, "maxDelayMs" | "projectDir" | "irChannels" | "instrument" | "chokeBus" | "tables"> = {},
 ): Device {
   return createDevice(def.type, def.params, sampleRate, {
-    id: def.id, source: def.source, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
+    instrument: options.instrument, chokeBus: options.chokeBus, tables: options.tables ?? def.tables,
+    preset: def.preset, sfz: def.sfz, pack: def.pack, sfzAsset: def.type === "stock.multisampler" ? def.asset : undefined,
+    id: def.id, source: def.source, patch: def.patch, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
     maxDelayMs: options.maxDelayMs,
+    irAsset: def.type === "stock.convolver" ? def.asset : undefined,
+    projectDir: options.projectDir,
+    irChannels: def.type === "stock.convolver" ? options.irChannels : undefined,
   })
 }

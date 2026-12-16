@@ -8,6 +8,8 @@
 
 #define PLUGIN_ID "soundloop.scancrash"
 
+static const char *const scancrash_features[] = { CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL };
+
 static const clap_plugin_descriptor_t desc = {
   .clap_version = CLAP_VERSION_INIT,
   .id = PLUGIN_ID,
@@ -15,11 +17,11 @@ static const clap_plugin_descriptor_t desc = {
   .vendor = "Soundloop",
   .version = "1.0.0",
   .description = "Crashes during init",
-  .features = (const char *const[]){ CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL },
+  .features = scancrash_features,
 };
 
 static bool CLAP_ABI p_init(const clap_plugin_t *plugin) { (void)plugin; raise(SIGSEGV); return false; }
-static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); }
+static void CLAP_ABI p_destroy(const clap_plugin_t *plugin) { free(plugin->plugin_data); free((void *)plugin); }
 static bool CLAP_ABI p_activate(const clap_plugin_t *p, double sr, uint32_t a, uint32_t b) { (void)p; (void)sr; (void)a; (void)b; return true; }
 static void CLAP_ABI p_deactivate(const clap_plugin_t *p) { (void)p; }
 static bool CLAP_ABI p_start(const clap_plugin_t *p) { (void)p; return true; }

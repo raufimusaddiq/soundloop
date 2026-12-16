@@ -2,6 +2,7 @@
 // Character: woody, rounded mallet tone; turning material toward 1 adds shimmering inharmonic steel overtones.
 // Suits: afrobeats, tropical house, ambient bells, pop hooks, jazz-funk comping, lo-fi melodies.
 const params = {
+  outputGain: { default: 0.75, min: 0, max: 4, unit: "x" },
   material: { default: 0.35, min: 0,    max: 1 },
   decay:    { default: 0.9,  min: 0.1,  max: 4, unit: "s" },
   bright:   { default: 1.0,  min: 0.2,  max: 2.5, unit: "x" },
@@ -32,5 +33,5 @@ function voice(v, p, s, d) {
     + Math.sin(2 * Math.PI * s.p3) * d3 * (0.1 + 0.35 * m) * p.bright
     + Math.sin(2 * Math.PI * s.p4) * d4 * 0.12 * m * p.bright
   const knock = noise() * Math.exp(-v.age * 140) * p.strike * 0.5
-  return Math.tanh((x + knock) * 1.1) * adsr(v, 0.0015, 0.04, 0.86, 0.45) * v.vel * 0.67
+  return Math.tanh((x + knock) * 1.1) * adsr(v, 0.0015, 0.04, 0.86, 0.45) * v.vel * 0.67 * p.outputGain
 }

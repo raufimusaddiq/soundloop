@@ -1,4 +1,6 @@
+import { resolveDeviceSource } from "./dsp/device.ts"
 import type { CompiledGraph } from "./mixer.ts"
+import { resolveKernelMode } from "./dsp/kernels.ts"
 import { canonical } from "./project.ts"
 import { requirePluginDevice, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { Score } from "./types.ts"
@@ -48,6 +50,20 @@ export class StemCache {
   }
 }
 
+function sourceDigest(source?: string, patch?: string): string | null {
+  let text: string | undefined
+  try { text = resolveDeviceSource(source, patch) } catch { return null } // unresolvable: validation reports it
+  return text === undefined ? null : new Bun.CryptoHasher("sha256").update(text).digest("hex")
+}
+
+/** Stem key per graph node. Folds in everything that changes the node's post-insert
+ *  stream: its own graph node and full track (clips, audio clips, frozen state),
+ *  pattern material, the score's timing (bpm, tempoMap, meterMap: note, lane, ramp and
+ *  tick-anchored clip frames all move with it), active inputs by their own keys,
+ *  target automation, assets/packages, plugin binaries, the resolved source of every
+ *  dsl insert (so a legacy built-in reference follows its library text), cross-track choke peers and
+ *  requested multi-out aux buses. Anything missing here would let a warm render
+ *  replay a stale stem; studio/timeline-cache.tear.ts checks warm == cold. */
 export function stemKeys(
   score: Score,
   graph: CompiledGraph,
@@ -56,19 +72,31 @@ export function stemKeys(
   plugins?: PluginRuntimeOptions,
   meterFrom = 0,
   meterUntil = frames,
+  auxBuses?: ReadonlyMap<string, readonly string[]>,
 ) {
   const keys = new Map<string, string>()
+  const kernels = resolveKernelMode()
   // A hidden key can have a second detector-only signal; don't cache solo bounces.
   if (score.tracks.some(t => t.solo)) return keys
   const patterns = new Map(score.patterns.map(p => [p.id, p]))
+  const trackById = new Map(score.tracks.map(t => [t.id, t]))
+  // Every frame position (notes, ramps, lanes, tick-anchored audio, delay sync) follows these.
+  const timing = { bpm: score.bpm, tempoMap: score.tempoMap ?? null, meterMap: score.meterMap ?? null }
+  // Cross-track choke (stock.multisampler off_by): a stem depends on every other multisampler
+  // track's note frames, which follow its whole node (silent state, latency, instrument
+  // definition, automation) and track (clips, frozen state), plus their pattern material.
+  const sampled = graph.nodes.filter(n => n.inserts.some(d => d.type === "stock.multisampler"))
+  const choke = sampled.length > 1 ? sampled.map(n => {
+    const t = trackById.get(n.id)
+    return [n, t ?? null, [...new Set(t?.clips?.map(c => c.pattern))].map(k => patterns.get(k) ?? null)]
+  }) : undefined
   const devices = new Map((score.devices ?? []).map(d => [d.id, d]))
   for (const id of graph.order) {
     const node = graph.nodes.find(n => n.id === id)!
-    const track = score.tracks.find(t => t.id === id)
+    const track = trackById.get(id)
     const inputs = graph.edges.filter(e => e.to === id && e.active)
       .map(edge => [edge, keys.get(edge.from)])
-    const clips = track?.clips
-    const material = [...new Set(clips?.map(c => c.pattern))].map(key => patterns.get(key))
+    const material = [...new Set(track?.clips?.map(c => c.pattern))].map(key => patterns.get(key) ?? null)
     // Runtime identity of every plugin on this node's path (upstream identity
     // is already folded into input keys above); a rebuilt binary misses cache.
     const pluginBinaries = node.inserts
@@ -81,11 +109,17 @@ export function stemKeys(
         )
         return [gd.id, entry.binaryDigest ?? null, entry.version]
       })
+    // The source each dsl insert renders, resolved now: a reference to a built-in patch (device.patch,
+    // "patch:name" or a bare name) must miss the cache when the library text behind the name changes.
+    const dslSources = node.inserts.filter(gd => gd.type === "dsl").map(gd => [gd.id, sourceDigest(gd.source, gd.patch)])
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
-      version: 1, node, rate, frames, meterFrom, meterUntil, bpm: score.bpm, inputs, clips, material,
+      version: 3, kernels, node, choke, rate, frames, meterFrom, meterUntil, timing, inputs, track: track ?? null, material, dslSources,
       targetAutomation: score.automation?.filter((l) => l.target !== undefined),
       assets: score.assets, packages: score.packages, pluginBinaries,
+      // Activating a plugin's extra output buses may change how it renders its main
+      // output; downstream stems inherit this through their input keys.
+      aux: auxBuses?.get(id) ? [...auxBuses.get(id)!].sort() : null,
     })).digest("hex"))
   }
   return keys

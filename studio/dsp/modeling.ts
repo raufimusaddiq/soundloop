@@ -49,7 +49,7 @@ function dcBlock(input,previousInput,previousOutput,hz,sr) {
 function panL(position) { return Math.cos((clamp(position,-1,1)+1)*Math.PI/4) }
 function panR(position) { return Math.sin((clamp(position,-1,1)+1)*Math.PI/4) }
 `
-const parsed = parseProgram(library)
+const parsed = parseProgram(library.replace(/\r\n?/g, "\n")) // CRLF checkout guard; see normalizeNewlines in compiler.ts
 if (!parsed.ok) throw Error(parsed.error.message)
 export const modelHelpers = new Map<string, any>(
   (parsed.program.body as any[]).map(fn => [fn.id.name, fn]),
@@ -79,8 +79,15 @@ export const modeling = {
     "slew(previous,target,riseS,fallS,sr)": "Asymmetric one-pole smoothing. Assign the result back to a state field.",
     "dcBlock(input,previousInput,previousOutput,hz,sr)": "High-pass DC rejection. Store current input and output for the next frame, independently per channel.",
     "v.duration, v.releaseAge": "Scheduled note length and elapsed release in seconds; releaseAge is zero while held. Use v.gate for the transition.",
+    "v.voiceId": "Deterministic integer slot index (0..polyphony-1) of this voice. Use it for per-voice pan, tremolo phase and subtle analog drift.",
+    "expAdsr(v,a,d,sus,r)": "Analog exponential ADSR: normalized exponential rise/decay/release (charge-curve attack), clean tail cutoff. Voice mode; like adsr it also sets the voice release tail to r seconds.",
     "v.pitch": "Scheduled MIDI note number (C4 = 60) after clip transpose, constant for the note. Not Hz: use v.freq for frequency. Key-tracking: (v.pitch - 60) / 12 octaves from middle C.",
     "Math.sign(x)": "Returns -1 or 1 for nonzero numbers and preserves signed zero and NaN.",
+  },
+  filters: {
+    "svf(d.line,input,hz,res,mode)": "Zero-delay-feedback state-variable filter (trapezoidal integrators, stable under fast modulation). mode 0=lp 1=hp 2=bp 3=notch; res 0..1 (1 self-oscillates). Dedicated delay of size >= 4.",
+    "ladder(d.line,input,hz,res,drive)": "4-pole 24 dB/oct one-pole ladder with tanh drive and resonant feedback. hz is the per-stage pole; drive ~1 lifts gently, >1 saturates. Dedicated delay of size >= 5.",
+    "pinkNoise()": "Kellet-refined pink noise from the shared noise LCG. Per-voice state in instrument mode, shared in effect mode.",
   },
   space: {
     "reflect(d.line,meters,coefficient)": "Read one path at 343 m/s with 1/max(1,meters) amplitude loss. Read all paths before one writeDelay per frame. Allocate ceil(sr*maxMeters/343)+1.",

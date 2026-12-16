@@ -2,7 +2,7 @@
 // Character: warm, slightly glassy Rhodes-style keys with a short bright "tine" bark on hard hits.
 // Suits: lo-fi hip-hop, neo-soul, jazz chords, ambient keys, bedroom pop.
 const params = {
-  outputGain: { default: 1.109, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 0.847, min: 0, max: 4, unit: "x" },
   index:  { default: 3.2,  min: 0,    max: 12, unit: "x" },
   decay:  { default: 1.8,  min: 0.1,  max: 8,  unit: "s" },
   tine:   { default: 0.35, min: 0,    max: 1 },

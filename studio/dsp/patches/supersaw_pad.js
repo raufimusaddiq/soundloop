@@ -2,7 +2,7 @@
 // Character: huge, lush, slowly shimmering wall of saws, soft attack and long release; airy and emotional.
 // Suits: trance, synthwave, cinematic pads, progressive house, ambient.
 const params = {
-  outputGain: { default: 1.135, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 0.722, min: 0, max: 4, unit: "x" },
   detune:  { default: 0.016, min: 0,   max: 0.05, unit: "ratio" },
   cutoff:  { default: 2200,  min: 100, max: 9000, unit: "Hz" },
   attack:  { default: 0.25,  min: 0,   max: 2,    unit: "s" },

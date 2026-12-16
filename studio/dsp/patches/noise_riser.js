@@ -2,6 +2,7 @@
 // Character: tense white-noise cyclone sweeping upward with whistling resonance and a sharp cut at the peak.
 // Suits: techno, house, trance, DnB, pop builds, trap drops, transitions before every drop.
 const params = {
+  outputGain: { default: 0.295, min: 0, max: 4, unit: "x" },
   rise:    { default: 1.6,  min: 0.15, max: 6, unit: "s" },
   startHz: { default: 240,  min: 60,   max: 2000, unit: "Hz" },
   endHz:   { default: 4200, min: 500,  max: 12000, unit: "Hz" },
@@ -23,5 +24,5 @@ function voice(v, p, s, d) {
   const swell = Math.pow(clamp(v.age / p.rise, 0, 1), 2.4)
   const after = Math.exp(-Math.max(v.age - p.rise, 0) * 9)
   const env = swell * after * adsr(v, 0.01, p.rise, 1, p.tail)
-  return Math.tanh((s.bp * 1.4 + noiseIn * 0.1) * 2.4) * env * v.vel * 0.64
+  return Math.tanh((s.bp * 1.4 + noiseIn * 0.1) * 2.4) * env * v.vel * 0.64 * p.outputGain
 }

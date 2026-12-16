@@ -1,13 +1,20 @@
 // studio/plugins/worker.ts — worker thread owning one clap-host child process.
 // Serves synchronous requests from the main thread through a SharedArrayBuffer
 // bridge (Atomics.wait/notify), so Device.process can stay synchronous.
+//
+// The main thread is parked in Atomics.wait while a request is in flight, so
+// Worker events ("exit", "error") cannot reach it. This thread therefore
+// reports its own lifecycle in shared memory (C_WORKER_STATE / C_HEARTBEAT /
+// C_EXIT_CODE) and wakes the main thread when it dies; see announceExit().
 import { workerData } from "node:worker_threads"
+import { rmSync } from "node:fs"
 import { dirname } from "node:path"
 import { assertTrustedBinary } from "./scan.ts"
 import {
   C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
-  DEFAULT_STARTUP_TIMEOUT_MS,
-  MAX_BLOCK_FRAMES, RESP_MAX, REQ_MAX,
+  C_WORKER_STATE, C_HEARTBEAT, C_EXIT_CODE, WS_READY, WS_EXITED, WORKER_HEARTBEAT_MS,
+  CTRL_WORDS, DEFAULT_STARTUP_TIMEOUT_MS,
+  MAX_BLOCK_FRAMES, MAX_OUT_BUSES, PAIR_BYTES, RESP_MAX, REQ_MAX,
   OFFSET_REQ, OFFSET_RESP, OFFSET_AUDIO,
 } from "./protocol.ts"
 
@@ -17,16 +24,16 @@ interface WorkerData {
   timeoutMs: number
   startupTimeoutMs?: number
   trustedRoots?: string[]
+  stateDir?: string
 }
 
 const wd = workerData as WorkerData
 const sab = wd.sab
-const ctrl = new Int32Array(sab, 0, 16)
+const ctrl = new Int32Array(sab, 0, CTRL_WORDS)
 const req = new Uint8Array(sab, OFFSET_REQ, REQ_MAX)
 const resp = new Uint8Array(sab, OFFSET_RESP, RESP_MAX)
-// Layout matches Bridge.audioL / Bridge.audioR views (fixed channel stride).
-const audioLBytes = new Uint8Array(sab, OFFSET_AUDIO, MAX_BLOCK_FRAMES * 4)
-const audioRBytes = new Uint8Array(sab, OFFSET_AUDIO + MAX_BLOCK_FRAMES * 4, MAX_BLOCK_FRAMES * 4)
+// Layout matches Bridge.pairs: stereo pair b = channels 2b (L) and 2b+1 (R).
+const audioBytes = (b: number, ch: 0 | 1): Uint8Array => new Uint8Array(sab, OFFSET_AUDIO + (2 * b + ch) * PAIR_BYTES, PAIR_BYTES)
 
 const dec = new TextDecoder()
 const enc = new TextEncoder()
@@ -102,7 +109,7 @@ class LineReader {
         if (idx > limit) throw new Error("line too long")
         const line = this.take(idx)
         this.take(1) // newline
-        return dec.decode(line)
+        return dec.decode(line).replace(/\r$/, "")
       }
       if (this.len > limit) throw new Error("line too long")
       await this.waitMore()
@@ -135,7 +142,9 @@ let childExitDone: Promise<void> = Promise.resolve()
 let resolveChildExit: (() => void) | null = null
 let lastChildPid = 0
 
-function setPhase(n: number): void { Atomics.store(ctrl, C_PHASE, n); Atomics.store(ctrl, C_PHASE_AT, Date.now() | 0); Atomics.store(ctrl, C_PHASE_AT_BASE + (n & 7), Date.now() | 0) }
+function heartbeat(): void { Atomics.add(ctrl, C_HEARTBEAT, 1) }
+// Progress marker for the main thread's stall detector: every phase change counts.
+function setPhase(n: number): void { Atomics.store(ctrl, C_PHASE, n); Atomics.store(ctrl, C_PHASE_AT, Date.now() | 0); Atomics.store(ctrl, C_PHASE_AT_BASE + (n & 7), Date.now() | 0); heartbeat() }
 function setChildPid(pid: number): void { lastChildPid = pid; Atomics.store(ctrl, C_CHILD_PID, pid) }
 
 /** Observed child process evidence for crash/timeout diagnostics. */
@@ -185,7 +194,9 @@ function spawnHost(): void {
   resolveChildExit = doneResolve
   setPhase(1)
   try {
-    const c = Bun.spawn([wd.hostPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as HostChild
+    // The host only reads/writes large state files inside this private dir.
+    const env = wd.stateDir ? { ...process.env, SOUNDLOOP_STATE_DIR: wd.stateDir } : process.env
+    const c = Bun.spawn([wd.hostPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env }) as HostChild
     child = c
     childExited = false
     childExitInfo = ""
@@ -237,8 +248,52 @@ async function killAndReap(): Promise<void> {
 }
 
 // Best effort if the worker itself is torn down while a child is alive.
-process.on("exit", () => { killChildSync() })
-process.on("uncaughtException", () => { killChildSync(); process.exit(1) })
+function removeStateDir(): void {
+  if (wd.stateDir) try { rmSync(wd.stateDir, { recursive: true, force: true }) } catch { /* best effort */ }
+}
+// Why this thread is dying, for the exit announcement (sanitized, bounded).
+let fatalNote = ""
+function noteFatal(what: string, e: unknown): void {
+  const text = e instanceof Error ? e.message : String(e)
+  fatalNote = `${what}: ${sanitizePaths(text).slice(0, 300)}`
+}
+
+/**
+ * Publish "this worker thread is gone" in shared memory and wake the main
+ * thread. Runs from process "exit" (process.exit, uncaught exception, natural
+ * end), the only synchronous hook a dying worker thread gets. Order matters:
+ * state first, then the request failure, then notify, so a main thread woken
+ * by the status change always already sees WS_EXITED.
+ *
+ * If a request is in flight (status 1) it is failed right here with a real
+ * PLUGIN_CRASHED response instead of being left to ride out its deadline. A
+ * response that was already posted (status 2/3) is never overwritten.
+ *
+ * Limit: `worker.terminate()` (and a hard kill of the whole process) skips
+ * process "exit" handlers, so a silently terminated worker announces nothing;
+ * the main thread covers that with the heartbeat stall check in client.ts.
+ */
+function announceExit(code: number): void {
+  try {
+    Atomics.store(ctrl, C_EXIT_CODE, code | 0)
+    Atomics.store(ctrl, C_WORKER_STATE, WS_EXITED)
+    if (Atomics.load(ctrl, C_STATUS) === 1) {
+      const reason = fatalNote || `worker thread ended (exit code ${code})`
+      const detail = `plugin worker thread exited: ${reason} (phase=worker-exit; workerPhase=${Atomics.load(ctrl, C_PHASE)}; exitCode=${code})`
+      const bytes = enc.encode(JSON.stringify({ ok: false, code: "PLUGIN_CRASHED", error: detail }))
+      if (bytes.length <= RESP_MAX) {
+        // Request and response share one region; the request is dead by now.
+        resp.set(bytes, 0)
+        Atomics.store(ctrl, C_RESP_LEN, bytes.length)
+        Atomics.compareExchange(ctrl, C_STATUS, 1, 3)
+      }
+    }
+    Atomics.notify(ctrl, C_STATUS, 1)
+  } catch { /* nothing left to do on the way out */ }
+}
+
+process.on("exit", (code) => { announceExit(code); killChildSync(); removeStateDir() })
+process.on("uncaughtException", (e) => { noteFatal("uncaught exception", e); killChildSync(); removeStateDir(); process.exit(1) })
 process.on("unhandledRejection", () => { /* reported through request paths */ })
 
 const TIMEOUT_MARK = "__TIMEOUT__"
@@ -259,7 +314,9 @@ function deadResult(): { ok: boolean; json: unknown } | null {
 }
 
 function sanitizePaths(text: string): string {
-  return text.replace(/\/[^\s:'",;)\]]+/g, "<path>")
+  return text
+    .replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\s'"`,;)\]]+/g, "<path>")
+    .replace(/\/[^\s:'",;)\]]+/g, "<path>")
 }
 
 async function shutdownChild(): Promise<void> {
@@ -278,6 +335,7 @@ async function shutdownChild(): Promise<void> {
   exitWaiters.clear()
   child = null
   reader = null
+  removeStateDir()
 }
 
 function waitForExit(): { promise: Promise<never>; cancel: () => void } {
@@ -325,12 +383,18 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
   const frames = op === "process" ? Number(reqObj.frames ?? 0) : 0
   if (op === "process" && (!Number.isInteger(frames) || frames < 1 || frames > MAX_BLOCK_FRAMES))
     return { ok: false, json: { ok: false, code: "BAD_REQUEST", error: `invalid frames ${frames}` } }
+  // Audio buses: input = main (+ sidechain when "sc"), output = first `outBuses` buses.
+  const inBuses = reqObj.sc ? 2 : 1
+  const outBuses = op === "process" ? Number(reqObj.outBuses ?? 1) : 1
+  if (op === "process" && (!Number.isInteger(outBuses) || outBuses < 1 || outBuses > MAX_OUT_BUSES))
+    return { ok: false, json: { ok: false, code: "BAD_REQUEST", error: `invalid outBuses ${outBuses}` } }
 
   setPhase(3)
   const reqStartMs = Date.now()
   const sentLo = Atomics.load(ctrl, C_SENT_AT) >>> 0
   const sinceSend = sentLo === 0 ? 0 : (((reqStartMs >>> 0) - sentLo) >>> 0)
-  const baseTimeout = (op === "init" || op === "activate")
+  // State ops can move up to 64 MiB through a temp file: startup-sized budget.
+  const baseTimeout = (op === "init" || op === "activate" || op === "save_state" || op === "load_state")
     ? (wd.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS)
     : wd.timeoutMs
   const requestTimeoutMs = Math.max(1, baseTimeout - Math.min(sinceSend, baseTimeout - 1))
@@ -340,15 +404,20 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
 
   const run = async (): Promise<{ ok: boolean; json: unknown }> => {
     const writeStart = Date.now()
-    await writeAll(enc.encode(reqText + "\n"))
     if (op === "process") {
-      const len = frames * 8
-      const hdr = new Uint8Array(4)
-      new DataView(hdr.buffer).setUint32(0, len, true)
-      await writeAll(hdr)
+      // Coalesce JSON line + length header + audio into one write.
+      const line = enc.encode(reqText + "\n")
       const chBytes = frames * 4
-      await writeAll(audioLBytes.subarray(0, chBytes))
-      await writeAll(audioRBytes.subarray(0, chBytes))
+      const frame = new Uint8Array(line.length + 4 + chBytes * 2 * inBuses)
+      new DataView(frame.buffer).setUint32(line.length, chBytes * 2 * inBuses, true)
+      frame.set(line, 0)
+      for (let b = 0; b < inBuses; b++) {
+        frame.set(audioBytes(b, 0).subarray(0, chBytes), line.length + 4 + chBytes * 2 * b)
+        frame.set(audioBytes(b, 1).subarray(0, chBytes), line.length + 4 + chBytes * (2 * b + 1))
+      }
+      await writeAll(frame)
+    } else {
+      await writeAll(enc.encode(reqText + "\n"))
     }
     await flushChild()
     writeMs = Date.now() - writeStart
@@ -364,14 +433,14 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
     }
     if (parsed.ok === true && op === "process") {
       const len = await reader!.readU32()
-      if (len !== frames * 8) {
+      if (len !== frames * 8 * outBuses) {
         throw new Error(`PROTOCOL:bad audio frame length ${len}`)
       }
       const chBytes = frames * 4
-      const lBytes = await reader!.readExact(chBytes)
-      const rBytes = await reader!.readExact(chBytes)
-      audioLBytes.set(lBytes, 0)
-      audioRBytes.set(rBytes, 0)
+      for (let b = 0; b < outBuses; b++) {
+        audioBytes(b, 0).set(await reader!.readExact(chBytes), 0)
+        audioBytes(b, 1).set(await reader!.readExact(chBytes), 0)
+      }
     }
     return { ok: parsed.ok === true, json: parsed }
   }
@@ -427,6 +496,13 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
 }
 
 async function main(): Promise<void> {
+  // Event-loop heartbeat for the main thread's stall detector. It only ticks
+  // while this thread is awaiting I/O (the idle Atomics.wait below blocks the
+  // loop, but nothing is waiting on us then). unref: never keeps the worker alive.
+  const hb: unknown = setInterval(heartbeat, WORKER_HEARTBEAT_MS)
+  ;(hb as { unref?: () => void }).unref?.()
+  heartbeat()
+  Atomics.store(ctrl, C_WORKER_STATE, WS_READY)
   spawnHost()
   for (;;) {
     // Wait only on the observed status word; if it changed, loop and re-read.
@@ -438,7 +514,22 @@ async function main(): Promise<void> {
       Atomics.wait(ctrl, C_STATUS, s, 1000)
     }
     setPhase(2)
-    const res = await handleOnce()
+    const reqLen = Atomics.load(ctrl, C_REQ_LEN)
+    const isQuit = dec.decode(req.subarray(0, reqLen)).includes('"quit"')
+    let res: { ok: boolean; json: unknown }
+    try {
+      res = await handleOnce()
+    } catch (e) {
+      // Unforeseen worker bug: the child's protocol state is unknown, so retire
+      // it and fail this and later requests with PLUGIN_CRASHED. Never let the
+      // serving loop die with a request in flight and the main thread waiting.
+      killChildSync()
+      await killAndReap().catch(() => {})
+      const text = e instanceof Error ? e.message : String(e)
+      const message = `plugin worker internal error: ${sanitizePaths(text).slice(0, 300)} (phase=worker-internal; bridge status=1)`
+      dead = { code: "PLUGIN_CRASHED", message }
+      res = { ok: false, json: { ok: false, code: "PLUGIN_CRASHED", error: message } }
+    }
     setPhase(6)
     const text = JSON.stringify(res.json)
     const bytes = enc.encode(text)
@@ -453,6 +544,8 @@ async function main(): Promise<void> {
       Atomics.store(ctrl, C_STATUS, res.ok ? 2 : 3)
     }
     Atomics.notify(ctrl, C_STATUS, 1)
+    // Exit cleanly on quit instead of looping back into Atomics.wait.
+    if (isQuit) return
     for (;;) {
       const s = Atomics.load(ctrl, C_STATUS)
       if (s !== 2 && s !== 3) break
@@ -461,4 +554,6 @@ async function main(): Promise<void> {
   }
 }
 
-void main()
+// A rejection out of the serving loop must end the thread (announcing the exit
+// to the waiting main thread), not leave a live but deaf worker behind.
+main().catch((e) => { noteFatal("worker loop failed", e); process.exit(1) })

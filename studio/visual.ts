@@ -121,9 +121,10 @@ function panelSpectrogram(d: ContactSheetData): string {
   let out = ""
   cols.forEach((col, i) => {
     col.forEach((v, j) => {
+      const opNum = Math.max(0, v / maxMag)
+      if (opNum < 0.01) return // near-zero cells: skip (SVG bloat + Resvg latency)
       const y = PLOT_Y + PLOT_H - (j + 1) * binH
-      const op = Math.max(0, v / maxMag).toFixed(3)
-      out += `<rect x="${(PLOT_X + i * colW).toFixed(1)}" y="${y.toFixed(1)}" width="${colW.toFixed(1)}" height="${binH.toFixed(1)}" fill="#222" opacity="${op}"/>`
+      out += `<rect x="${(PLOT_X + i * colW).toFixed(1)}" y="${y.toFixed(1)}" width="${colW.toFixed(1)}" height="${binH.toFixed(1)}" fill="#222" opacity="${opNum.toFixed(3)}"/>`
     })
   })
   return out

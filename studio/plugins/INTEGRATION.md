@@ -1,33 +1,42 @@
-# Soundloop plugin layer (Phase 4) — integration guide
-
-Everything lives under `studio/plugins/**`; no existing file was modified.
-The layer exposes an integration API that the session/mixer/bounce/CLI/MCP
-owners wire in.
+# Soundloop plugin integration
 
 ## Architecture
 
 ```text
 main thread (Bun)                      worker thread                child process
 Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-host (C)
-  Atomics.wait/notify     bridge          Bun.spawn        newline JSON   dlopen(clap)
-                                          child process    + binary audio  CLAP plugin
+  Atomics.wait/notify     bridge          Bun.spawn        newline JSON   or vst3-host (C++)
+                                          child process    + binary audio  native plugin
 ```
 
-- One `clap-host` process **and** one worker thread per plugin device instance.
+- One native host process **and** one worker thread per plugin device instance.
   A crash or hang kills only that child; the Bun process and other plugins survive.
-- Control messages are newline-delimited JSON. One bounded state limit
-  (`STATE_MAX_BYTES = 4 MiB` raw, base64 in the JSON line) applies end to end:
-  native `MAX_LINE`, bridge `REQ_MAX`/`RESP_MAX` and worker line limits are all
-  `STATE_B64_MAX + 64 KiB` (~5.66 MiB), so save and load accept the same states.
+- Control messages are newline-delimited JSON. Plugin state is bounded by
+  `STATE_MAX_BYTES = 64 MiB` raw. States up to `STATE_INLINE_MAX = 256 KiB`
+  travel base64 inline in the JSON line, so native `MAX_LINE`, bridge
+  `REQ_MAX`/`RESP_MAX` and worker line limits stay small
+  (`STATE_B64_MAX + 64 KiB`, ~415 KiB) and `read_line` never balloons. Larger
+  states move as raw binary files in a per-worker private temp dir
+  (`PluginWorker.stateDir`, `soundloop-state-<pid>-<rand>` under the OS temp dir,
+  passed to the host as `SOUNDLOOP_STATE_DIR`): `save_state {file}` replies
+  `{stateFile, bytes}`, `load_state {file}` reads it. The host only opens bare
+  file names (`[A-Za-z0-9._-]`, no leading dot, no separators) inside that dir.
+  Files are deleted right after each transfer and the dir is removed on
+  dispose, timeout, crash and worker exit. Anything over 64 MiB is
+  `STATE_TOO_LARGE` (save) or `STATE_TOO_LARGE` before reaching the host (load).
   Process audio is a length-prefixed binary frame on the same pipes:
-  `[u32 LE byteLen][n float32 L][n float32 R]` (byteLen = n*8).
+  request `[u32 LE byteLen][main L][main R]([sidechain L][sidechain R] when
+  `"sc":1`)`, response `[u32][L][R]` for each of the first `outBuses` output
+  buses (default 1: byte-for-byte the legacy single-bus frame).
 - Main <-> worker transport is a fixed SharedArrayBuffer (`protocol.ts`):
-  16-word control block, one sequentially-reused request/response JSON region
-  (~5.66 MiB, enough for a 4 MiB state payload in base64), and 4096-frame stereo
-  audio (L/R fixed strides). Bounded, reused, no per-block allocation on the
+  24-word control block (status, request/response lengths, send time, child
+  pid, worker phase timestamps, and the worker-liveness words below), one
+  sequentially-reused request/response JSON region
+  (~415 KiB, an inline state in base64), and 8 stereo pairs of 4096-frame audio
+  (pair 0 = main in/out, pair 1 = sidechain in, pair b = output bus b). Bounded, reused, no per-block allocation on the
   transport path. Request and response share the region because the main thread
   blocks until it reads the response and the worker decodes the request before
-  writing the response. Keeping the SAB (~5.7 MiB total) below Bun/JSC's large
+  writing the response. Keeping the SAB (~0.7 MiB total) below Bun/JSC's large
   shared-array threshold avoids worker event-loop wake stalls under CPU load
   (the old ~11.3 MiB two-region SAB intermittently stalled timers/stdio for
   seconds; splitting into two 5.7 MiB SABs still stalled, total size matters).
@@ -63,6 +72,43 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
   core-dump handler a SIGSEGV child is reaped after ~1.1 s; keep `timeoutMs`
   above that for crash tests (default 2000 ms works), or lower it deliberately
   to get a timeout.
+- Worker-**thread** liveness. A blocked `Atomics.wait` also blocks the main
+  event loop, so the `Worker` `exit` / `error` / `messageerror` events cannot be
+  delivered while a call is in flight (they only record diagnostics and make the
+  *next* call refuse before sending). An in-flight call is protected through
+  shared memory instead (`C_WORKER_STATE`, `C_HEARTBEAT`, `C_EXIT_CODE`):
+  1. **Exit announcement.** The worker's `process.on("exit")` hook (runs for
+     `process.exit`, an uncaught exception under plain Bun, a failed serving
+     loop, or a natural end) stores `WS_EXITED` and the exit code, fails the
+     in-flight request with a real `PLUGIN_CRASHED` response (reason included,
+     paths redacted, when it was recorded) and notifies the waiter, so the
+     blocked call returns within milliseconds instead of at its deadline.
+  2. **Bounded wait slices.** The wait is cut into 100 ms slices; each slice
+     re-reads the worker state. `WS_BOOTING` for longer than `workerBootMs`
+     (default 10 s, measured from construction) fails with `PLUGIN_CRASHED` "did
+     not start" (a worker entry that is missing or fails to load can send no
+     signal at all). `WS_READY` with no heartbeat for `workerStallMs` (default
+     5 s) fails with `PLUGIN_TIMEOUT` "unresponsive". The worker bumps the
+     heartbeat on every phase change and every 100 ms while its event loop turns.
+  3. **Request deadline** (`timeout + 2 s`), unchanged, as the final backstop.
+
+  Every such failure retires the worker: child SIGKILLed once (the pid word is
+  cleared so a recycled pid is never signalled again), thread terminated, state
+  dir removed. Later calls fail at once with `PLUGIN_CRASHED ... plugin worker
+  unavailable`, and `dispose()` skips the 1.5 s quit handshake. Child crashes
+  and hangs are still detected by the worker thread itself, as above.
+  Limits: `worker.terminate()` and any death that bypasses `process` exit hooks
+  announce nothing, so they are bounded only by the stall/boot windows (or the
+  request deadline when that is shorter: with the defaults a per-block call has
+  a 4 s deadline, below the 5 s stall limit, so a silently dead worker during
+  `process()` is still reported as `PLUGIN_TIMEOUT` at 4 s; the windows matter
+  for `init`/`activate`/state calls and for larger `timeoutMs`). Stall detection
+  assumes a live worker's event loop turns at least every `workerStallMs`; a
+  thread starved for longer is reported as `PLUGIN_TIMEOUT` and retired, so tune
+  `workerStallMs` on very overloaded hosts. Under `bun test` an uncaught
+  exception in a worker thread does not reach its `uncaughtException` handler:
+  the exit hook still fails the call fast, but with the generic "worker thread
+  ended (exit code 0)" reason instead of the recorded one.
 
 ### Hosted CLAP surface
 
@@ -70,8 +116,9 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
 the core `clap_plugin` lifecycle and queries these extensions:
 `clap.params` (ids, names, modules, ranges, defaults, values, stepped choices,
 automatable/hidden/readonly flags, flush), `clap.state` (save/load as bounded
-base64 streams, max 4 MiB), `clap.latency`, `clap.audio-ports` (reports all
-ports; processes main port, stereo or mono), `clap.note-ports` (reports plus
+base64 streams inline, binary temp files up to 64 MiB), `clap.latency`,
+`clap.audio-ports` (reports all ports plus `audioInBuses`/`audioOutBuses`
+summaries; processes main + sidechain inputs and up to 8 stereo/mono outputs), `clap.note-ports` (reports plus
 CLAP note events), and `clap.tail` (existence reported; not rendered).
 
 `process` accepts the score-style events from `DeviceContext.events`
@@ -80,10 +127,26 @@ in the current event list (only future offs are queued), with matching note
 IDs, so output is block-size invariant. Pending parameter changes are applied
 with a PARAM_VALUE flush before the block.
 
-Supported audio layouts: at most one main input and one main output port, each
-mono or stereo, and at least one audio output. Other layouts (>1 main in/out,
->2 channels, no output) are rejected: scan records the plugin with
-`status: "unsupported"` and `reason`, and activation returns `UNSUPPORTED`.
+Supported audio layouts: a main input plus an optional sidechain input (at most
+2 input ports) and 1..8 output ports (`MAX_OUT_BUSES = 8`), every port mono or
+stereo. Other layouts (>2 inputs, >8 outputs, >2 channels per port, no output)
+are rejected: scan records the plugin with `status: "unsupported"` and
+`reason`, and activation returns `UNSUPPORTED`. Scan, `plugins.list` and
+`plugins.describe` report `ports.audioInBuses {count, names, hasSidechain}` and
+`ports.audioOutBuses {count, names}`.
+
+Multi-bus use from a score:
+- **Sidechain**: a plugin device with `key: {track|bus|return, tap}` gets that
+  node's signal on input bus 1 (silence while the key is inactive); validation
+  rejects a `key` on a plugin without a second input bus. Without a `key` the
+  host feeds bus 1 zeros.
+- **Multi-out**: `DeviceContext.aux` (`Map<busIndex 1..7, [L, R]>`) receives the
+  auxiliary output buses; `bounce.ts` exposes them as taps
+  `auxTapId(deviceId, bus)` = `aux:<deviceId>#<bus>` (bounceDetailed /
+  analyzeTaps). Bus 0 stays the device's normal output, so single-bus plugins
+  and renders without aux taps send no extra fields and no extra bytes.
+  Aux taps are not routed into other tracks (shortcut: tap only; upgrade to
+  graph edges if aux buses must feed the mixer).
 `host/clap-host.c` emits that reason via `unsupportedPortLayout(ports)` in
 `scan.ts`.
 
@@ -94,19 +157,25 @@ license included at `vendor/clap/LICENSE`.
 
 | File | Purpose |
 |---|---|
-| `host/clap-host.c` | C CLAP host worker (gcc, `-ldl -lpthread -lm`); bounded JSON parser, 4 MiB state, layout check |
-| `host/protocol-test.c` | sanitizer-backed protocol tests for `make sanitize` |
+| `host/clap-host.c` | C CLAP host worker (gcc/clang on POSIX; MSVC `cl.exe`/gcc/clang on Windows); bounded JSON parser, 64 MiB state (inline <= 256 KiB, else temp file), multi-bus layout check, Win32 `LoadLibraryW` + binary stdio |
+| `host/protocol-test.c` | cross-platform protocol tests (`make sanitize` on POSIX; `buildProtocolTest()` on Windows/POSIX) |
 | `test-plugins/testsynth.c` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
 | `test-plugins/testgain.c` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
 | `test-plugins/manyparams.c` | `soundloop.manyparams` passthrough effect with 70 params (Unpaged metadata test); param 3 = check-mode switch (see below) |
 | `test-plugins/crash.c` | `soundloop.crash` passthrough; param crash(1)=1 segfaults, hang(2)=1 spins forever |
 | `test-plugins/scancrash.c` | `soundloop.scancrash` segfaults during `init` for blocklist tests |
-| `test-plugins/badlayout.c` | `soundloop.badlayout.*` unsupported port layouts (2 inputs, 6 channels) |
+| `test-plugins/badlayout.c` | `soundloop.badlayout.*` unsupported port layouts (3 inputs, 6 channels) |
+| `test-plugins/testmulti.c` | `soundloop.testmulti` 2 stereo inputs (main + sidechain ducking) / 3 stereo outputs (110/440/1760 Hz tones), params Duck(1), StateKiB(2) for large deterministic state |
 | `test-plugins/badinit.c` | `entry_init` fails and `entry_deinit` aborts if wrongly called |
 | `test-plugins/badversion.c` | incompatible CLAP version and aborting deinit/init |
-| `Makefile` | manual gcc build; `make sanitize` builds/runs protocol tests with `-fsanitize=address,undefined` |
-| `build.ts` | `buildPlugins({cacheDir})` compiles with gcc argv arrays into `.soundloop/plugins-build` by default; digest of sources+headers skips rebuilds; returns `{dir, host, plugins, skipped, digest}` |
-| `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; canonicalizes (realpath) every directory/binary and rejects escapes/`..` (blocklist with sanitized reason); marks unsupported port layouts `status:"unsupported"`; adds VST3/LV2 unsupported entries; exports `assertTrustedBinary(path, roots)`; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
+| `host/vst3-host.cpp` | out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host.c` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
+| `host/host-common.h` | JSON parser, base64, line/frame IO shared by both hosts |
+| `vendor/vst3/vst3_abi.h` | clean-room MIT subset of the VST3 binary ABI (`FUnknown`, `IPluginFactory(2)`, `IComponent`, `IAudioProcessor`, `IEditController`, `IParameterChanges`, `IEventList`, `IBStream`, `ProcessData`, `ProcessContext`, ...); x64/POSIX vtable layout |
+| `test-plugins/vst3/testgain.cpp` | `testgain.vst3` bundle: stereo gain (param 1, -60..24 dB, CC7 mapped), IBStream state, zero latency |
+| `test-plugins/vst3/testcrash.cpp` | `testcrash.vst3` bundle: passthrough; param 1 = native crash, param 2 = hang |
+| `Makefile` | manual gcc/g++ build (CLAP + `make vst3`); `make sanitize` builds/runs protocol tests with `-fsanitize=address,undefined` |
+| `build.ts` | `buildPlugins({cacheDir})` compiles `clap-host` (`clap-host.exe` on Windows) + test plugins and, best effort (C++17 toolchain), `vst3-host` + the two `.vst3` test bundles (`BuildResult.vst3`, null when they could not be built) using `gcc`/`clang` or auto-discovered MSVC `cl.exe` into `.soundloop/plugins-build` by default; digest of sources+headers+platform+compiler skips rebuilds; exports `hasCCompiler`, `detectCompiler`, `HOST_BINARY_NAME`, `VST3_HOST_BINARY_NAME`, `hostPathFor(format, hostPath)`, `vst3BundleBinary`, `buildProtocolTest` |
+| `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; canonicalizes (realpath) every directory/binary and rejects escapes/`..` (blocklist with sanitized reason); marks unsupported port layouts `status:"unsupported"`; probes `.vst3` bundles through the sibling `vst3-host` with the same init/activate/deactivate sequence (`vst3:<class id hex>`, `path` = the module binary inside the bundle, digest of that file; falls back to `unsupported` "discovery only" when `vst3-host` is not built); `.lv2` stays discovery-only; exports `assertTrustedBinary(path, roots)`; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
 | `client.ts` | `PluginWorker`, `PluginError`, `createPluginDevice`; synchronous `Device`-shaped plugin device; verifies trusted roots + actual binary digest before every open; `verifyBinary()` on device |
 | `protocol.ts` | SAB layout, bridge limits and shared metadata types |
 | `worker.ts` | worker-thread bridge owning one `clap-host` child |
@@ -120,15 +189,14 @@ license included at `vendor/clap/LICENSE`.
 ### Build & scan
 
 ```ts
-import { buildPlugins, hasGcc } from "./plugins/build.ts"
+import { buildPlugins, defaultHostPath, hasCCompiler } from "./plugins/build.ts"
 import { scanPlugins, readInventory, listPlugins } from "./plugins/scan.ts"
 
-if (hasGcc()) buildPlugins()                       // default .soundloop/plugins-build
+if (hasCCompiler()) buildPlugins()                 // default .soundloop/plugins-build
 const inv = await scanPlugins({                     // writes .soundloop/plugins/inventory.json atomically
-  hostPath: defaultHostPath(),                     // optional
-  extraDirs: [],                                   // extra CLAP dirs (also ~/.clap, /usr/lib/clap,
-                                                   // /usr/local/lib/clap, $CLAP_PATH)
-  trustedRoots: [],                                // optional extra constraint; default = search dirs
+  hostPath: defaultHostPath(),                     // optional (clap-host / clap-host.exe)
+  extraDirs: [],                                   // extra CLAP dirs (OS defaults + CLAP_PATH split by path.delimiter)
+  // trustedRoots: [trustedDir],                   // optional extra constraint; default = search dirs
   timeoutMs: 2000,
 })
 const page = listPlugins(inv, { query: "synth", format: "clap", kind: "instrument", offset: 0, limit: 50 })
@@ -137,9 +205,17 @@ const page = listPlugins(inv, { query: "synth", format: "clap", kind: "instrumen
 Inventory entry shape (`PluginInventoryEntry`): CLAP entries are
 `{ id: "clap:<plugin id>", format: "clap", status: "ok", name, vendor, version,
 path, kind: "instrument"|"effect", headless: true, binaryDigest: sha256hex,
-ports, params: {count}, latency }`. VST3/LV2 entries are
-`{ id: "vst3:<bundle>"|"lv2:<uri>", format, status: "unsupported", ..., reason }`
-with the missing toolchain named (`g++/cmake` + VST3 SDK; `lilv` + LV2 headers).
+ports, params: {count}, latency }`. VST3 entries have the same shape with
+`id: "vst3:<32-hex class id>"` and `format: "vst3"` (class ids are byte-order
+specific to the platform ABI, so a score pinning one is per-OS). LV2 entries are
+`{ id: "lv2:<uri>", format: "lv2", status: "unsupported", ..., reason }`
+(`lilv` + LV2 headers needed). `inventory.trustedRoots` also lists the VST3
+roots that contributed bundles.
+
+VST3 dispatch reuses the CLAP path unchanged: `resolveVerified` (trusted roots +
+digest pin) -> `PluginWorker` (SAB + worker thread + crash/hang isolation +
+freeze) with `hostPathFor("vst3", hostPath)` selecting `vst3-host` next to
+`clap-host`. Only the child binary differs.
 Crashed/hung binaries are not listed as plugins and appear in `blocklist`
 (`{ path, format, binaryDigest, reason }`).
 
@@ -316,9 +392,9 @@ Device object:
   "version": "1.0.0", "params": { "1": 800, "2": 0.5 }, "state": "<sha256>" }
 ```
 
-- `plugin` is `"clap:<plugin id>"` (format prefix required; vst3/lv2 accepted
-  syntactically and will be rejected by `createPluginDevice` with `UNSUPPORTED`
-  if not hosted).
+- `plugin` is `"clap:<plugin id>"` or `"vst3:<class id>"` (format prefix
+  required; lv2 is accepted syntactically and rejected by `createPluginDevice`
+  with `UNSUPPORTED`).
 - `params` keys are stable param ID strings, values are finite native numbers
   within the described range (native, not normalized). `state` is a 64-hex
   sha256 object digest.
@@ -345,49 +421,23 @@ state hashes, missing id/type/plugin.
 - `describePluginAll(idOrEntry, opts?: DescribeOptions): DescribeResult` — from `describe.ts`; returns all params incl. `readonly`/`writable`.
 - `captureState(device, opts?: StateVerifyOptions)` / `restoreState(device, state, opts?: StateVerifyOptions)` — from `state.ts`; `StateVerifyOptions` adds `entry?` to `ResolveVerifiedOptions`.
 - `applyPreset(project, dir, input, opts?: ApplyPresetOptions)` — from `presets.ts`; `ApplyPresetOptions = { inventory?: Inventory; inventoryPath?: string; trustedRoots?: string[] }`.
-- `PluginDeviceOptions` adds `inventory?`, `pinnedDigest?`, `trustedRoots?`, `startupTimeoutMs?`; `PluginWorkerOptions` adds `trustedRoots?`, `startupTimeoutMs?`; `PluginRuntimeOptions` adds `trustedRoots?`.
+- `PluginDeviceOptions` adds `inventory?`, `pinnedDigest?`, `trustedRoots?`, `startupTimeoutMs?`; `PluginWorkerOptions` adds `trustedRoots?`, `startupTimeoutMs?`, `workerBootMs?`, `workerStallMs?` (and the `@internal` test seam `workerFile?`, used by `plugins/test-workers/fault-worker.ts`); `PluginRuntimeOptions` adds `trustedRoots?`.
 - Host/Mixer must pass score `binaryDigest` as `pinnedDigest` (or call `resolveVerified`/`openPinned` with `inventory` + `trustedRoots`) and use `describePluginAll` for full param validation/readonly enforcement instead of paged `describePlugin`.
-
-## What the integrator must change (not touched here)
-
-Because of workstream file ownership, these hooks were intentionally left out:
-
-1. **`studio/types.ts` / score schema**: allow `type: "plugin"` devices
-   (`plugin`, `version`, `params`, `state`) and store plugin params as string
-   keys; call `validatePluginDevice` during score validation.
-2. **`studio/bounce.ts` / `studio/devices.ts`**: device creation currently goes
-   through `createDevice(gd.type, gd.params, sr)` and `describe(gd.type)`. For
-   `gd.type === "plugin"`, resolve the inventory entry for `gd.plugin` and
-   call `createPluginDevice(entry, gd.params as Record<string, number>, sr,
-   { deviceId: gd.id, state: resolvedStateBase64 })`. Use the returned device's
-   `describeParams()` for automation specs (instead of `describe(gd.type)`),
-   map `unit:"normalized"` via `automationToNative`, and dispose devices when
-   the bounce finishes. Instrument detection in `chainInstrument` /
-   `buildStates` must treat plugin entries with `kind:"instrument"` as
-   instruments (and skip the default stock instrument).
-3. **`studio/mixer.ts`**: `compileGraph`/`validateMix` currently reject unknown
-   device types; accept `"plugin"` devices when their inventory entry exists
-   and report missing plugins by ID (never substitute silently). Use
-   `entry.latency` / `dev.latency` for path latency compensation.
-4. **`studio/mcp.ts` / `studio/cli.ts`**: add ops `plugins.list`,
-   `plugins.describe`, `plugins.scan`, `plugins.state`, `plugins.freeze`,
-   backed by the exported functions above. Keep paths host-side only; agents
-   see IDs/param IDs. Project lock entries can be derived from
-   `entry.binaryDigest` + `entry.version`.
 
 ## Not implemented / limitations
 
-- VST3 and LV2 are detection + `UNSUPPORTED` adapters only (no g++/cmake,
-  no lilv on this machine).
-- Host accepts at most one main audio input and one main output port, mono or
-  stereo; extra audio ports (e.g. sidechain), >2 channels, or missing outputs
-  are rejected as unsupported at scan and activation. Note outputs are reported
-  but not connected.
-- Plugin state is capped at 4 MiB raw (base64 on the wire) in both save and
-  load directions.
-- Only `params`, `state`, `latency`, `audio-ports`, `note-ports` and existence
-  of `tail` are hosted; no GUI, no host-side params/log extensions, no
-  preset discovery, no variable block sizes beyond 1..4096.
+- LV2 is a detection + `UNSUPPORTED` adapter only (no lilv).
+- VST3: no GUI, no `IConnectionPoint`/`IMessage` link between a separate
+  controller and processor, no `IHostApplication::createInstance` objects, no
+  units/programs/preset load, no sample-size 64, one main stereo/mono bus per
+  direction (aux/side-chain buses stay inactive), events only on event bus 0,
+  CC/pitch bend only for controllers that implement `IMidiMapping`. macOS
+  bundles (`bundleEntry`) are unverified. The bundled test plugins have
+  been exercised on Windows x64/MSVC and Linux x64/GCC, not every third-party plugin.
+- For CLAP layouts see [Hosted CLAP surface](#hosted-clap-surface).
+  Note outputs are reported but not connected. CLAP preset discovery and
+  load use `plugins.presets` and `plugins.presetLoad`.
+- State transfer is capped at 64 MiB; large states use temporary files.
 - No rlimits / network sandbox on the child yet (process isolation + per-block
   timeout + SIGKILL only).
 - `determinismCheck` renders fresh devices; arbitrary plugin nondeterminism is

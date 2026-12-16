@@ -2,6 +2,7 @@ import { readdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { Soundloop, tools } from "./host.ts"
 import { importAsset } from "./library.ts"
+import { nativePlayFile } from "./audio/monitor.ts"
 import { monitor } from "./live.ts"
 import { AudioPreview, ImagePreview, serve } from "./mcp.ts"
 import { stages } from "./workflow.ts"
@@ -10,6 +11,8 @@ import { guide } from "./guide.ts"
 import { importProject } from "./session.ts"
 import { decodeWav } from "./wav.ts"
 import { diff, inspect, verify } from "./perception.ts"
+import { compareReference } from "./reference.ts"
+import { analyzeVocal } from "./vocal.ts"
 import { closest, publicError } from "./errors.ts"
 
 function usage(message: string): Error {
@@ -24,7 +27,8 @@ const local = [
   "sheet <json> [--stdout]", "review <json> [--stdout]",
   "probe <json> [--play|--stdout]", "contribution <json> [--play|--stdout]",
   "inspect-file <file.wav>", "verify-file <file.wav> <limits-json>",
-  "compare-files <a.wav> <b.wav>", "audition <json> [--play|--stdout]",
+  "compare-files <a.wav> <b.wav>", "reference-file <mix.wav> <reference.wav> [--summary]",
+  "vocal-file <vocal.wav> [bed.wav]", "audition <json> [--play|--stdout]",
 ]
 // CLI-only conveniences. MCP clients always send JSON arguments and never paths.
 /** Tools that accept one bare word instead of JSON, e.g. device stock.eq. */
@@ -38,7 +42,7 @@ function bareField(command: string) {
   if (Object.hasOwn(BARE, command)) return BARE[command]
   if (!Object.hasOwn(tools, command)) return
   const required = tools[command].inputSchema.required as string[]
-  return required.length === 1 && required[0] === "session" ? "session" : undefined
+  return required.length === 1 && required[0] === "session" && !tools[command].inputSchema.allOf ? "session" : undefined
 }
 
 const help = `soundloop <command> [JSON | @file.json | --file file.json | - | --stdin | bare-word]
@@ -138,11 +142,36 @@ async function externalWav(path: string) {
 }
 
 async function play(path: string) {
+  if (await nativePlayFile(path)) return
   const players = [["afplay"], ["aplay", "-q"], ["pw-play"], ["paplay"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]]
   const player = players.find(([bin]) => Bun.which(bin))
-  if (!player) throw usage("No audio player found. Use audition <json> --stdout to pipe WAV data to a player.")
-  const proc = Bun.spawn([...player, path], { stdout: "ignore", stderr: "inherit" })
-  if (await proc.exited !== 0) throw Error(`${player[0]} playback failed`)
+  if (player) {
+    const proc = Bun.spawn([...player, path], { stdout: "ignore", stderr: "inherit" })
+    if (await proc.exited !== 0) throw Error(`${player[0]} playback failed`)
+    return
+  }
+  if (process.platform === "win32") {
+    const ps = Bun.which("powershell") ?? Bun.which("pwsh")
+    if (ps) {
+      // Built-in Windows fallback via WPF MediaPlayer (supports 16/24-bit PCM WAV).
+      const script = [
+        "Add-Type -AssemblyName PresentationCore",
+        "$p = New-Object System.Windows.Media.MediaPlayer",
+        "$p.Open([Uri]::new((Resolve-Path -LiteralPath $env:SOUNDLOOP_PLAY_WAV).Path))",
+        "for ($i = 0; $i -lt 100 -and -not $p.NaturalDuration.HasTimeSpan; $i++) { Start-Sleep -Milliseconds 20 }",
+        "$ms = if ($p.NaturalDuration.HasTimeSpan) { [int][Math]::Ceiling($p.NaturalDuration.TimeSpan.TotalMilliseconds) } else { 0 }",
+        "$p.Play()",
+        "if ($ms -gt 0) { Start-Sleep -Milliseconds ($ms + 100) }",
+        "$p.Close()",
+      ].join("; ")
+      const proc = Bun.spawn([ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script], {
+        stdout: "ignore", stderr: "inherit", env: { ...process.env, SOUNDLOOP_PLAY_WAV: path },
+      })
+      if (await proc.exited !== 0) throw Error("Windows audio playback failed")
+      return
+    }
+  }
+  throw usage("No audio player found. Install ffplay or use audition <json> --stdout to pipe WAV data to a player.")
 }
 
 async function main() {
@@ -168,10 +197,18 @@ async function main() {
     if (other.sampleRate !== sampleRate) throw Error("Comparison requires matching sample rates")
     return diff(channels, other.channels, { sampleRate, match: "integrated-loudness" })
   }
+  if (command === "reference-file" || command === "vocal-file") {
+    if (!arg || (command === "reference-file" && !path))
+      throw usage(`Usage: soundloop ${local.find(s => s.startsWith(command))}`)
+    const a = await externalWav(arg), b = path && path !== "--summary" ? await externalWav(path) : undefined
+    if (b && b.sampleRate !== a.sampleRate) throw Error("Sample rates must match")
+    if (command === "vocal-file") return analyzeVocal(a.channels, b?.channels, a.sampleRate)
+    return compareReference(a.channels, b!.channels, { sampleRate: a.sampleRate, summaryOnly: end === "--summary" })
+  }
   const root = resolve(process.env.SOUNDLOOP_HOME || ".soundloop")
   const registry = process.env.SOUNDLOOP_REGISTRY
   const host = new Soundloop(root, registry ? await Bun.file(registry).json() : {})
-  if (command === "mcp") return serve(tools, host.call.bind(host), host.redact.bind(host))
+  if (command === "mcp") return serve(tools, host.call.bind(host))
   if (command === "scan-plugins") {
     const dirs = Bun.argv.slice(3)
     if (dirs.length === 0) throw usage("Usage: soundloop scan-plugins <dir...>")
@@ -201,7 +238,7 @@ async function main() {
       throw usage("Usage: soundloop artifact-path <session> <artifact-id> [--raw]")
     const dir = join(host.sessions.attach(arg).dir, "exports")
     const files = readdirSync(dir).filter((f) =>
-      f.startsWith(`${path}.`) && /^[a-f0-9]{64}\.(wav|mid|svg|png|json)$/.test(f))
+      f.startsWith(`${path}.`) && /^[a-f0-9]{64}\.(wav|mid|svg|png|json|dawproject)$/.test(f))
     if (files.length === 0) throw usage(`Usage: soundloop artifact-path <session> <artifact-id> (artifact not found: ${path})`)
     const file = join(dir, files[0]!)
     if (end === "--raw") { console.log(file); return }
@@ -213,6 +250,7 @@ async function main() {
     try {
       await monitor(host.sessions.attach(arg), {
         fromBar: Number(path), untilBar: Number(end), signal: controller.signal,
+        inputs: (project, revision, rate) => host.renderInputs(project, revision, rate),
       })
     } catch (error) {
       if (!controller.signal.aborted) throw error

@@ -2,7 +2,7 @@
 // Character: three quick noisy slaps followed by a diffuse hand-clap tail; bright, snappy, slightly trashy.
 // Suits: house, techno, breakbeat, garage, lo-fi.
 const params = {
-  outputGain: { default: 1.95, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 3.106, min: 0, max: 4, unit: "x" },
   cutoff: { default: 1300, min: 300, max: 5000, unit: "Hz" },
   decay:  { default: 0.16, min: 0.03, max: 0.8, unit: "s" },
   spread: { default: 0.011, min: 0.004, max: 0.03, unit: "s" },

@@ -16,24 +16,28 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { createScoreDevice, type Device, type DeviceContext, type DeviceEvent, type ParamEvent } from "./devices.ts"
+import { buildChokeBus, createDevice, createScoreDevice, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
 import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
-import { compileDsl } from "./dsp/compiler.ts"
+import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
+import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
-import { SAB_BYTES } from "./plugins/protocol.ts"
-import { truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
-import { expandScore, tickToFrame, type ExpandedNote } from "./score.ts"
-import type { Score, Track } from "./types.ts"
+import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
+import { truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
+import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
+import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
+import type { TableBinding } from "./dsp/tables.ts"
+import { audioKey, audioTrackEnd, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
 import { BandMeter } from "./spectral.ts"
+import { multisamplerInstrument, planTriggers, type Instrument } from "./sfz.ts"
 import { DynamicsWindows, dynamicsPlan, type DynamicsTelemetry } from "./dynamics.ts"
 
 export const BLOCK_FRAMES = 256
 const DEFAULT_SAMPLE_RATE = 48000
 const MAX_SECONDS = 600 // ponytail: fixed wall bound on the render window
 const MAX_OUTPUT_BYTES = 512 * 1024 * 1024 // aggregate render memory budget (outputs + cache + delays)
-const YIELD_BLOCKS = 64 // yield to the host event loop every 64 blocks (~0.34 s of audio at 48 kHz)
+const YIELD_MS = 16 // yield by wall time (~16 ms), not block count: Windows setTimeout(0) costs ~1.5 ms
 
 const db = (d: number): number => 10 ** (d / 20)
 const msToFrames = (ms: number, sr: number): number => Math.max(0, Math.round((ms * sr) / 1000))
@@ -49,6 +53,9 @@ export interface BounceOptions {
   signal?: AbortSignal
   cache?: StemCache
   samples?: Map<string, [Float32Array, Float32Array]> // sampler PCM by track id, then device id
+  irAssets?: Map<string, [Float32Array, Float32Array]> // stock.convolver IR PCM by device id
+  instruments?: Map<string, Instrument> // stock.multisampler decoded packs/SFZ assets by device id (built-in presets and inline SFZ need none)
+  tables?: Map<string, Record<string, TableBinding>> // dsl wavetables by device id (library.tableInputs); built-in and literal tables need none
   plugins?: PluginRuntimeOptions // inventory/host/objects for plugin devices (from host)
 }
 
@@ -85,19 +92,22 @@ export function defaultInstrument(id: string): "stock.drum" | "stock.synth" {
   return /kick/i.test(id) ? "stock.drum" : "stock.synth"
 }
 
-/** Note → frames. Start and end convert separately; duration is the difference. */
+/** Note → frames. Start and end convert separately; duration is the difference.
+ *  `bpm` may be a constant or a `{bpm, tempoMap}` score (tempoMap wins). */
 export function noteFrames(
   note: Pick<ExpandedNote, "at" | "duration">,
-  bpm: number,
+  bpm: number | Pick<Score, "bpm" | "tempoMap">,
   sampleRate: number,
 ): { startFrame: number; durationFrames: number } {
-  const startFrame = tickToFrame(note.at, bpm, sampleRate)
-  return { startFrame, durationFrames: tickToFrame(note.at + note.duration, bpm, sampleRate) - startFrame }
+  const to = (t: number) => typeof bpm === "number" ? tickToFrame(t, bpm, sampleRate) : scoreTickToFrame(t, bpm, sampleRate)
+  const startFrame = to(note.at)
+  return { startFrame, durationFrames: to(note.at + note.duration) - startFrame }
 }
 
 export interface PlanTrack {
   id: string
   name: string
+  audioClips: number // unmuted audio clips on this track
   instrument: string | null // chain instrument type or the default; null without notes
   noteCount: number
   silent: boolean
@@ -171,12 +181,14 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
     } else {
       for (const n of et.notes) endTick = Math.max(endTick, n.at + n.duration)
     }
+    const audioEnd = audioTrackEnd(score, track, sampleRate, (asset) => audioInfo(options.samples, asset, sampleRate, track.id))
+    if (audioEnd > 0) endTick = Math.max(endTick, scoreFrameToTick(audioEnd, score, sampleRate))
     endTicks.set(track.id, endTick)
-    scoreEnd = Math.max(scoreEnd, tickToFrame(endTick, score.bpm, sampleRate))
+    scoreEnd = Math.max(scoreEnd, scoreTickToFrame(endTick, score, sampleRate), audioEnd)
     const chainInst = chainInstrument(track, score, pluginOpts)
     const instrument = chainInst ?? (et.notes.length ? defaultInstrument(et.id) : null)
     if (chainInst === null && instrument !== null) implicitTail.set(et.id, instrument === "stock.drum" ? 240 : 300)
-    tracks.push({ id: et.id, name: track.name, instrument, noteCount: et.notes.length, silent: node.silent, live: node.live })
+    tracks.push({ id: et.id, name: track.name, audioClips: track.audioClips?.filter((c) => !c.muted).length ?? 0, instrument, noteCount: et.notes.length, silent: node.silent, live: node.live })
   }
 
   // Propagate note ends and tail lengths independently in graph order.
@@ -250,6 +262,13 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   }
 }
 
+/** Session-rate length and native rate of a clip's decoded asset; missing PCM is an error, not silence. */
+function audioInfo(samples: BounceOptions["samples"], asset: string, sr: number, track: string): { frames: number; rate: number } {
+  const pcm = samples?.get(audioKey(asset)) as AudioPcm | undefined
+  if (pcm === undefined) throw new Error(`Missing audio asset ${asset} on track ${track}`)
+  return { frames: pcm[0].length, rate: pcm.sourceRate ?? sr }
+}
+
 function chainInstrument(track: Track, score: Score, plugins?: PluginRuntimeOptions): string | null {
   const chain = score.chains?.find((c) => c.owner === track.id)
   if (chain === undefined) return null
@@ -290,27 +309,41 @@ interface LaneState {
   lane: Lane
   spec: ParamSpec
   frames: number[]
+  cursor: number
 }
-function targetLanes(score: Score, bpm: number, sr: number, kind: string, id: string): LaneState[] {
+const laneFrames = (score: Score, pts: Lane["points"], sr: number) => pts.map((pt) => scoreTickToFrame(pt.tick, score, sr))
+function targetLanes(score: Score, _bpm: number, sr: number, kind: string, id: string): LaneState[] {
   const out: LaneState[] = []
   for (const lane of score.automation ?? []) {
     const t = lane.target
-    if (t === undefined || t.kind !== kind || t.id !== id) continue
+    if (t === undefined || t.kind !== kind || t.id !== id || isTrackControl(t.parameter)) continue
     const isGain = t.parameter === "gainDb"
     const spec: ParamSpec = {
       name: t.parameter, unit: isGain ? "dB" : "pan",
       min: isGain ? -96 : -1, max: isGain ? 24 : 1, def: 0, auto: true,
     }
-    out.push({ lane, spec, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) })
+    out.push({ lane, spec, frames: laneFrames(score, lane.points, sr), cursor: 0 })
   }
   return out
 }
-function sendLaneMap(score: Score, bpm: number, sr: number): Map<string, LaneState[]> {
+/** Track cc1/cc11/cc64/pitchBend lanes: sampled at control rate into controller events for the source instrument. */
+function controlLanes(score: Score, sr: number, id: string): CtrlLane[] {
+  const out: CtrlLane[] = []
+  for (const lane of score.automation ?? []) {
+    const t = lane.target
+    if (t?.kind !== "track" || t.id !== id || !isTrackControl(t.parameter)) continue
+    const c = CONTROL_SPEC[t.parameter]
+    const spec: ParamSpec = { name: t.parameter, unit: c.unit, min: c.min, max: c.max, def: c.def, auto: true }
+    out.push({ ls: { lane, spec, frames: laneFrames(score, lane.points, sr), cursor: 0 }, parameter: t.parameter, last: undefined })
+  }
+  return out
+}
+function sendLaneMap(score: Score, _bpm: number, sr: number): Map<string, LaneState[]> {
   const byId = new Map<string, ReturnType<typeof targetLanes>>()
   for (const lane of score.automation ?? []) {
     if (lane.target?.kind !== "send" || lane.target.parameter !== "gainDb") continue
     const spec: ParamSpec = { name: "gainDb", unit: "dB", min: -96, max: 24, def: 0, auto: true }
-    const ls: LaneState = { lane, spec, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
+    const ls: LaneState = { lane, spec, frames: laneFrames(score, lane.points, sr), cursor: 0 }
     const a = byId.get(lane.target.id)
     if (a) a.push(ls)
     else byId.set(lane.target.id, [ls])
@@ -329,16 +362,24 @@ interface PipelineEntry {
   isSource: boolean // consumes note events
   detOnly: boolean // renders into the detector buffer, not the audible one
   detectorEffect?: Device
+  aux?: Map<number, [Float32Array, Float32Array]> // requested CLAP output buses (aux taps)
   lanes: LaneState[]
   laneOffsetFrames: number
   sidechain?: SidechainState
 }
-interface ScheduledNote extends Pick<DeviceEvent, "bendCents" | "expression"> {
+interface ScheduledNote extends Pick<NoteEvent, "bendCents" | "expression"> {
   start: number
   dur: number
   pitch: number
   velocity: number
+  legato?: boolean
+  articulation?: string
+  detune?: number // semitones
+  pan?: number
+  curves?: NoteCurve[]
 }
+interface CtrlLane { ls: LaneState; parameter: "cc1" | "cc11" | "cc64" | "pitchBend"; last: number | undefined }
+interface NoteCurve { kind: NoteExpressionKind; pts: { frame: number; value: number }[] }
 interface NodeState {
   inEdges: GraphEdge[]
   edgeDelays: Map<GraphEdge, StereoDelay>
@@ -350,8 +391,13 @@ interface NodeState {
   detSrc: boolean // exposes detL/detR as its sidechain key signal
   notes: ScheduledNote[]
   notePtr: number
+  ctrl: CtrlLane[]
+  exprNotes: ScheduledNote[] // notes carrying expression curves, in start order
+  exprLo: number
+  sourceDelay: number
   pathFrames: number
   sample: [Float32Array, Float32Array] | undefined
+  audio: { start: number; left: Float32Array; right: Float32Array } | undefined // rendered AudioClip layer, delay-aligned
   bufL: Float32Array
   bufR: Float32Array // working buffer; post-insert signal after the pipeline
   postL: Float32Array
@@ -370,28 +416,30 @@ function panGains(pan: number): [number, number] {
   return [Math.min(1, 1 - p), Math.min(1, 1 + p)]
 }
 
-/** Lane value at a frame. undefined = the patch holds (before the first point). */
+/** Lane value at a frame. undefined = the patch holds (before the first point).
+ *  Cursor advances monotonically in render order; backward probes resync. */
 function evalLane(ls: LaneState, frame: number): number | undefined {
   const { lane, frames } = ls
   const pts = lane.points
   if (pts.length === 0) return undefined
-  if (frame < frames[0]) return undefined
-  if (frame >= frames[frames.length - 1]) return pts[pts.length - 1].value // hold last
-  for (let k = 0; k + 1 < frames.length; k++) {
-    if (frame < frames[k + 1]) {
-      const curve = lane.curve as string
-      if (curve === "step" || curve === "hold") return pts[k].value
-      const fa = frames[k]
-      const fb = frames[k + 1]
-      const t = fb > fa ? (frame - fa) / (fb - fa) : 1
-      let u = t
-      if (curve === "scurve") u = t * t * (3 - 2 * t)
-      else if (curve === "exp") u = (Math.exp(4 * t) - 1) / (Math.exp(4) - 1)
-      else if (curve === "log") u = Math.log1p(15 * t) / Math.log(16)
-      return pts[k].value + (pts[k + 1].value - pts[k].value) * u
-    }
+  if (frame < frames[0]) { ls.cursor = 0; return undefined }
+  if (frame >= frames[frames.length - 1]) { ls.cursor = pts.length - 1; return pts[pts.length - 1].value }
+  let k = ls.cursor
+  if (k < 0 || k >= frames.length - 1 || frame < frames[k] || frame >= frames[k + 1]) {
+    k = 0
+    while (k + 1 < frames.length && frame >= frames[k + 1]) k++
   }
-  return pts[pts.length - 1].value
+  ls.cursor = k
+  const curve = lane.curve as string
+  if (curve === "step" || curve === "hold") return pts[k].value
+  const fa = frames[k]
+  const fb = frames[k + 1]
+  const t = fb > fa ? (frame - fa) / (fb - fa) : 1
+  let u = t
+  if (curve === "scurve") u = t * t * (3 - 2 * t)
+  else if (curve === "exp") u = (Math.exp(4 * t) - 1) / (Math.exp(4) - 1)
+  else if (curve === "log") u = Math.log1p(15 * t) / Math.log(16)
+  return pts[k].value + (pts[k + 1].value - pts[k].value) * u
 }
 
 function mapLaneValue(ls: LaneState, value: number): number {
@@ -407,16 +455,78 @@ function mapLaneValue(ls: LaneState, value: number): number {
   return v
 }
 
-/** Notes starting in this block, emitted once; devices keep the voices alive. */
+const CONTROL_FRAMES = 128 // controller / expression-curve update interval (~2.7 ms at 48 kHz)
+
+/** Frames in [from, to) at the control grid plus the given breakpoints, ascending and unique. */
+function controlFrames(from: number, to: number, breakpoints: readonly number[]): number[] {
+  const set = new Set<number>()
+  for (let f = Math.ceil(from / CONTROL_FRAMES) * CONTROL_FRAMES; f < to; f += CONTROL_FRAMES) set.add(f)
+  for (const f of breakpoints) if (f >= from && f < to) set.add(f)
+  return [...set].sort((a, b) => a - b)
+}
+
+/** Notes starting in this block (plus their legato/detune/pan), expression-curve samples and
+ *  track controller changes, ordered by offset with each note ahead of its own expression. */
 function collectEvents(st: NodeState, blockStart: number, n: number): DeviceEvent[] {
   const events: DeviceEvent[] = []
-  while (st.notePtr < st.notes.length && st.notes[st.notePtr].start < blockStart + n) {
+  const end = blockStart + n
+  while (st.notePtr < st.notes.length && st.notes[st.notePtr].start < end) {
     const note = st.notes[st.notePtr++]
-    if (note.start >= blockStart)
-      events.push({ offset: note.start - blockStart, pitch: note.pitch, velocity: note.velocity, durationFrames: note.dur,
-        bendCents: note.bendCents, expression: note.expression })
+    if (note.start < blockStart) continue
+    const offset = note.start - blockStart
+    events.push({ offset, pitch: note.pitch, velocity: note.velocity, durationFrames: note.dur, ...(note.legato ? { legato: true } : {}), ...(note.articulation ? { articulation: note.articulation } : {}),
+      ...(note.bendCents ? { bendCents: note.bendCents } : {}), ...(note.expression ? { expression: note.expression } : {}) })
+    if (note.detune) events.push({ offset, expr: "tuning", key: note.pitch, value: note.detune })
+    if (note.pan) events.push({ offset, expr: "pan", key: note.pitch, value: note.pan })
   }
+  while (st.exprLo < st.exprNotes.length && noteCurveEnd(st.exprNotes[st.exprLo]!) < blockStart) st.exprLo++
+  for (let j = st.exprLo; j < st.exprNotes.length && st.exprNotes[j]!.start < end; j++) {
+    const note = st.exprNotes[j]!
+    for (const c of note.curves!) {
+      const pts = c.pts
+      const frames = controlFrames(Math.max(blockStart, pts[0]!.frame), Math.min(end, pts[pts.length - 1]!.frame + 1), pts.map(p => p.frame))
+      let k = 0
+      for (const f of frames) {
+        while (k + 1 < pts.length && pts[k + 1]!.frame <= f) k++
+        const a = pts[k]!, b = pts[k + 1]
+        const value = b && b.frame > a.frame ? a.value + (b.value - a.value) * ((f - a.frame) / (b.frame - a.frame)) : a.value
+        events.push({ offset: f - blockStart, expr: c.kind, key: note.pitch, value })
+      }
+    }
+  }
+  for (const cl of st.ctrl) {
+    const { ls, parameter } = cl
+    const shift = st.sourceDelay
+    const frames = controlFrames(blockStart, end, ls.frames.map(f => f + shift))
+    for (const f of frames) {
+      const raw = evalLane(ls, f - shift)
+      if (raw === undefined) continue
+      const v = controlValue(parameter, ls.lane.unit, raw)
+      const q = parameter === "pitchBend" ? Math.round(v * 1000) / 1000 : Math.round(v)
+      if (q === cl.last) continue
+      cl.last = q
+      const offset = f - blockStart
+      if (parameter === "pitchBend") events.push({ offset, pitchBend: q })
+      else events.push({ offset, cc: parameter === "cc1" ? 1 : parameter === "cc11" ? 11 : 64, value: q })
+    }
+  }
+  if (events.length > 1) events.sort((a, b) => a.offset - b.offset)
   return events
+}
+const noteCurveEnd = (n: ScheduledNote): number =>
+  Math.max(...n.curves!.map(c => c.pts[c.pts.length - 1]!.frame))
+
+/** Expression curves of a note as absolute-frame sample points (bend folds in detune). */
+function noteCurves(n: ExpandedNote, startTick: number, shift: number, score: Score, sr: number): NoteCurve[] {
+  const x = isNoteRamp(n.expression) ? undefined : n.expression
+  if (!x) return []
+  const frame = (off: number): number => scoreTickToFrame(startTick + off, score, sr) + shift
+  const base = (n.detuneCents ?? 0) / 100
+  const out: NoteCurve[] = []
+  if (x.bend?.length) out.push({ kind: "tuning", pts: x.bend.map(p => ({ frame: frame(p.offsetTick), value: p.semitones + base })) })
+  if (x.pressure?.length) out.push({ kind: "pressure", pts: x.pressure.map(p => ({ frame: frame(p.offsetTick), value: p.value })) })
+  if (x.brightness?.length) out.push({ kind: "brightness", pts: x.brightness.map(p => ({ frame: frame(p.offsetTick), value: p.value })) })
+  return out
 }
 
 function resolveSample(
@@ -434,6 +544,14 @@ function resolveSample(
   return undefined
 }
 
+// shortcut: a soloed-out/muted track drops its audio layer (no detector-only copy for sidechain keys), unlike MIDI sources.
+function audioLayer(node: GraphNode, score: Score, sr: number, samples: BounceOptions["samples"], delay: number): NodeState["audio"] {
+  const track = node.kind === "track" && !node.silent ? score.tracks.find((t) => t.id === node.id) : undefined
+  if (track?.audioClips?.length === undefined) return undefined
+  const r = renderAudioTrack(score, track, sr, (asset) => samples?.get(audioKey(asset)) as AudioPcm | undefined)
+  return r && { start: r.start + delay, left: r.left, right: r.right }
+}
+
 function disposeDevice(dev: Device | undefined): void {
   try { dev?.dispose?.() } catch { /* best-effort cleanup */ }
 }
@@ -446,6 +564,9 @@ function buildStates(
   samples: Map<string, [Float32Array, Float32Array]> | undefined,
   plugins: PluginRuntimeOptions | undefined,
   register: (dev: Device) => void,
+  optionsIrAssets?: Map<string, [Float32Array, Float32Array]>,
+  instruments?: Map<string, Instrument>,
+  tables?: Map<string, Record<string, TableBinding>>,
 ): Map<string, NodeState> {
   const notesByTrack = new Map(expandScore(score).map((et): [string, ExpandedNote[]] => [et.id, et.notes]))
   const sideByNode = new Map<string, GraphEdge[]>()
@@ -458,23 +579,53 @@ function buildStates(
 
   const sendLanesBySend = sendLaneMap(score, bpm, sr)
   const states = new Map<string, NodeState>()
+  const noteFramesOf = (node: CompiledGraph["nodes"][number]): ScheduledNote[] => {
+    const sourceDelay = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
+    return (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
+      const { startFrame, durationFrames } = noteFrames(n, score, sr)
+      const sn: ScheduledNote = { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity }
+      // Independent ramps, in frames from the note start (tempoMap-aware).
+      const noteStart = scoreTickToFrame(n.at, score, sr)
+      const ramp = (r: NoteRamp | NoteExpression | undefined): FrameRamp | undefined => {
+        if (!r || !isNoteRamp(r)) return
+        const from = scoreTickToFrame(n.at + (r.at ?? 0), score, sr)
+        return { from: r.from, to: r.to, start: from - noteStart, frames: Math.max(1, scoreTickToFrame(n.at + (r.at ?? 0) + r.ticks, score, sr) - from) }
+      }
+      const bend = ramp(n.bendCents), gain = ramp(n.expression)
+      if (bend) sn.bendCents = bend
+      if (gain) sn.expression = gain
+      if (n.legato) sn.legato = true
+      if (n.articulation) sn.articulation = n.articulation
+      if (n.detuneCents) sn.detune = n.detuneCents / 100
+      if (n.pan) sn.pan = n.pan
+      const curves = noteCurves(n, n.at, sourceDelay, score, sr)
+      if (curves.length) sn.curves = curves
+      return sn
+    })
+  }
+  // Cross-track choke (off_by across devices): plan every multisampler's group triggers up front so
+  // the result never depends on track processing order or stem-cache hits.
+  const instrumentFor = new Map<string, Instrument>()
+  const chokePlans = new Map<string, { frame: number; group: number }[]>()
+  for (const node of graph.nodes) {
+    if (node.silent) continue
+    const notes = noteFramesOf(node)
+    for (const gd of node.inserts) {
+      if (gd.type !== "stock.multisampler") continue
+      const inst = instruments?.get(gd.id) ?? multisamplerInstrument({ id: gd.id, preset: gd.preset, sfz: gd.sfz, pack: gd.pack, asset: gd.asset }, sr)
+      instrumentFor.set(gd.id, inst)
+      if (notes.length && inst.regions.some((r) => r.offBy > 0 || r.group > 0))
+        chokePlans.set(gd.id, planTriggers(inst.regions, notes, sr))
+    }
+  }
+  const chokeBus = chokePlans.size > 1 ? buildChokeBus(chokePlans) : undefined
   for (const node of graph.nodes) {
     // A node's own clips must arrive at the same time as latent inputs from
     // upstream sends/returns; delay them by the upstream path latency instead
     // of shifting only the emitted tap.
     const sourceDelay = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
     const pathFrames = msToFrames(node.pathMs, sr)
-    const notes: ScheduledNote[] = (notesByTrack.get(node.id) ?? []).map((n): ScheduledNote => {
-      const { startFrame, durationFrames } = noteFrames(n, bpm, sr)
-      const ramp = (r: ExpandedNote["expression"]) => {
-        if (!r) return
-        const at = r.at ?? 0
-        const start = tickToFrame(at, bpm, sr)
-        return { from: r.from, to: r.to, start, frames: Math.max(1, tickToFrame(at + r.ticks, bpm, sr) - start) }
-      }
-      return { start: startFrame + sourceDelay, dur: durationFrames, pitch: n.pitch, velocity: n.velocity,
-        bendCents: ramp(n.bendCents), expression: ramp(n.expression) }
-    })
+    const notes = noteFramesOf(node)
     const hasNotes = notes.length > 0
     const chainInst = node.inserts.find((gd) => deviceKind(gd, plugins) === "instrument")
     if (chainInst?.type === "plugin" && notes.some(n => n.bendCents || n.expression))
@@ -504,7 +655,9 @@ function buildStates(
       const delayHint = gd.type === "stock.delay"
         ? { maxDelayMs: delayMaxMs(gd.params, bpm, gd.automation) }
         : undefined
-      const dev = createScoreDevice(gd, sr, plugins, delayHint)
+      const irCh = gd.type === "stock.convolver" ? (optionsIrAssets?.get(gd.id)) : undefined
+      const msOpts = gd.type === "stock.multisampler" ? { instrument: instrumentFor.get(gd.id) ?? instruments?.get(gd.id), chokeBus } : undefined
+      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts, tables: tables?.get(gd.id) })
       register(dev)
       const kind = deviceKind(gd, plugins)
       let specs: ParamSpec[]
@@ -522,14 +675,14 @@ function buildStates(
       const lanes: LaneState[] = gd.automation.map((lane): LaneState => {
         const p = specs.find((x) => x.name === lane.parameter)
         if (p === undefined || lane.parameter === undefined) throw new Error(`automation ${lane.id}: unknown parameter ${lane.parameter} on ${gd.type}`)
-        return { lane, spec: p, frames: lane.points.map((pt) => tickToFrame(pt.tick, bpm, sr)) }
+        return { lane, spec: p, frames: laneFrames(score, lane.points, sr), cursor: 0 }
       })
       let sidechain: SidechainState | undefined
       if (gd.key !== undefined) {
         const e = sideEdges.find((x) => x.device === gd.id)
         const delayFrames = e !== undefined ? msToFrames(e.alignmentMs, sr) : 0
         sidechain = {
-          keyNode: gd.key.track,
+          keyNode: keyNodeId(gd.key),
           tap: gd.key.tap,
           active: e?.active ?? false,
           delay: e !== undefined && delayFrames > 0 ? new StereoDelay(delayFrames) : null,
@@ -538,7 +691,7 @@ function buildStates(
       const isSrc = hasNotes && gd === chainInst && runsSource
       let detectorEffect: Device | undefined
       if (detSrc && kind === "effect") {
-        detectorEffect = createScoreDevice(gd, sr, plugins, delayHint)
+        detectorEffect = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, tables: tables?.get(gd.id) })
         register(detectorEffect)
       }
       pipeline.push({
@@ -580,8 +733,13 @@ function buildStates(
       detSrc,
       notes,
       notePtr: 0,
+      ctrl: node.kind === "track" ? controlLanes(score, sr, node.id) : [],
+      exprNotes: notes.filter(x => x.curves !== undefined),
+      exprLo: 0,
+      sourceDelay,
       pathFrames,
       sample: resolveSample(node.id, gdIds, samples),
+      audio: audioLayer(node, score, sr, samples, sourceDelay),
       bufL: new Float32Array(BLOCK_FRAMES),
       bufR: new Float32Array(BLOCK_FRAMES),
       postL: new Float32Array(BLOCK_FRAMES),
@@ -656,8 +814,13 @@ function nodeFaderAt(st: NodeState, frame: number): [number, number] {
   return [f * pl, f * pr]
 }
 
-/** Timed per-sample parameter events for one device in this render block. */
-function deviceParamEvents(pe: PipelineEntry, blockStart: number, n: number): ParamEvent[] | undefined {
+/** Timed per-sample parameter events for one device in this render block.
+ *  Exact per-sample values are a Tear invariant (freeze recall <1e-6), so no
+ *  quantization here; the win comes from the evalLane cursor + dirty-checked
+ *  refresh() in stock devices (eq/delay/reverb/compressor). */
+function deviceParamEvents(
+  pe: PipelineEntry, blockStart: number, n: number,
+): ParamEvent[] | undefined {
   if (pe.lanes.length === 0) return undefined
   const events: ParamEvent[] = []
   for (const ls of pe.lanes) {
@@ -852,7 +1015,7 @@ function delayMaxMs(
     if (lane.parameter !== "time") continue
     for (const pt of lane.points ?? []) {
       if (!Number.isFinite(pt.value)) continue
-      const ms = mapLaneValue({ lane, spec, frames: [] }, pt.value)
+      const ms = mapLaneValue({ lane, spec, frames: [], cursor: 0 }, pt.value)
       if (ms > maxMs) maxMs = ms
     }
   }
@@ -872,13 +1035,8 @@ function stockEffectBytes(
   switch (type) {
     case "stock.delay":
       return delayAllocationBytes(delayMaxMs(params, bpm, automation), sr)
-    case "stock.reverb": {
-      const scaleMax = (sr / 44100) * 1.05
-      const maxComb = Math.ceil((1617 + 23) * scaleMax) + 4
-      const maxAp = Math.ceil(556 * scaleMax) + 4
-      const maxPre = Math.max(2, Math.round((500 * sr) / 1000) + 2)
-      return (16 * maxComb + 8 * maxAp + 2 * maxPre) * 4
-    }
+    case "stock.reverb":
+      return reverbAllocationBytes(sr)
     case "stock.chorus":
       return 2 * (Math.ceil((42 * sr) / 1000) + 8) * 4
     case "stock.tape":
@@ -903,12 +1061,12 @@ function estimateDeviceMemory(
   let pluginBytes = 0
   let effectBytes = 0
   const add = (
-    gd: { type: string; params: Record<string, unknown>; source?: string; automation?: readonly Lane[] },
+    gd: { type: string; params: Record<string, unknown>; source?: string; patch?: string; automation?: readonly Lane[] },
     factor: number,
   ): void => {
     if (gd.type === "dsl") {
       try {
-        const r = compileDsl(gd.source ?? "")
+        const r = compileDsl(normalizeNewlines(resolveDeviceSource(gd.source, gd.patch) ?? ""))
         if (r.ok) dslBytes += r.compiled.layout.pages * 65536 * factor
       } catch { /* validated elsewhere */ }
       return
@@ -1025,7 +1183,12 @@ interface RenderPrep {
   end: number
   keys: Map<string, string>
   memory: RenderMemoryPlan
+  /** aux tap id -> owning node, plugin device and CLAP output bus */
+  auxTaps: Map<string, { node: string; device: string; bus: number }>
 }
+
+/** Tap id of a multi-out plugin's auxiliary output bus: `aux:<deviceId>#<busIndex 1..7>`. */
+export const auxTapId = (device: string, bus: number): string => `aux:${device}#${bus}`
 
 function prepareRender(
   score: Score,
@@ -1041,21 +1204,34 @@ function prepareRender(
   const nodeById = new Map(graph.nodes.map((n): [string, GraphNode] => [n.id, n]))
   const primary = basePlan.tap
   const tapIds = [...new Set([primary, ...extraTaps])]
-  for (const id of tapIds)
-    if (!nodeById.has(id)) throw new Error(`tap: missing node ${id}`)
-  const tapLatency = new Map(tapIds.map((id): [string, number] => [id, msToFrames(nodeById.get(id)!.pathMs, sr)]))
+  const auxTaps = new Map<string, { node: string; device: string; bus: number }>()
+  for (const id of tapIds) {
+    const m = /^aux:(.+)#([0-9]+)$/.exec(id)
+    if (m) {
+      const bus = Number(m[2])
+      const node = graph.nodes.find((n) => n.inserts.some((d) => d.id === m[1] && d.type === "plugin"))
+      if (!node || !Number.isInteger(bus) || bus < 1 || bus >= MAX_OUT_BUSES) throw new Error(`tap: no plugin output bus ${id}`)
+      auxTaps.set(id, { node: node.id, device: m[1]!, bus })
+    } else if (!nodeById.has(id)) throw new Error(`tap: missing node ${id}`)
+  }
+  const nodeOfTap = (id: string): GraphNode => nodeById.get(auxTaps.get(id)?.node ?? id)!
+  const tapLatency = new Map(tapIds.map((id): [string, number] => [id, msToFrames(nodeOfTap(id).pathMs, sr)]))
   const maxLatency = tapIds.length ? Math.max(...tapIds.map((id) => tapLatency.get(id)!)) : 0
   const plan: BouncePlan = { ...basePlan, latencyFrames: tapLatency.get(primary)! }
   const firstByTap = new Map(tapIds.map((id): [string, number] => [id, plan.fromFrame + tapLatency.get(id)!]))
   const end = plan.untilFrame + maxLatency
+  const auxBuses = new Map<string, string[]>()
+  for (const [tid, a] of auxTaps) auxBuses.set(a.node, [...(auxBuses.get(a.node) ?? []), tid])
   const keys = options.cache && options.omitAudioFrom === undefined
-    ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame) : new Map<string, string>()
+    ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame, auxBuses) : new Map<string, string>()
+  // A node owning an aux tap must run its plugin live: cached stems carry only the main mix.
+  for (const a of auxTaps.values()) keys.delete(a.node)
   const memory = planMemory(
     graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics,
   )
   return {
     score, options, basePlan, graph, nodeById, pluginOpts, tapIds, tapLatency,
-    maxLatency, plan, firstByTap, end, keys, memory,
+    maxLatency, plan, firstByTap, end, keys, memory, auxTaps,
   }
 }
 
@@ -1084,18 +1260,39 @@ function checkOutput(node: string, device: string, start: number, n: number, lef
   }
 }
 
+/** Musical transport at a render frame, from the score's tempoMap/meterMap. This is the
+ *  value plugins read from clap_event_transport; bars are the shared score.ts bar grid. */
+export function blockTransport(score: TimingLike, sampleRate: number, frame: number): BlockTransport {
+  const tick = scoreFrameToTick(frame, score, sampleRate)
+  const bar = barAtTick(tick, score)
+  const meter = meterAtTick(tick, score)
+  return {
+    bpm: bpmAtTick(tick, score), songPosBeats: tick / 960, songPosSeconds: scoreTickToSeconds(tick, score),
+    barStartBeats: barStartTick(bar, score) / 960, barNumber: bar - 1,
+    tsigNum: meter.numerator, tsigDenom: meter.denominator, playing: true,
+  }
+}
+
 async function runRender(
   prep: RenderPrep,
   consumer?: TapBlockConsumer,
 ): Promise<Record<string, DeviceTelemetry>> {
-  const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds } = prep
+  const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds, auxTaps } = prep
   const sr = basePlan.sampleRate
   const bpm = score.bpm
   const disposables: Device[] = []
   const register = (dev: Device): void => { disposables.push(dev) }
   try {
     options.signal?.throwIfAborted()
-    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register)
+    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments, options.tables)
+    // Aux output buffers for multi-out plugins, one stereo block per requested bus.
+    const auxBufs = new Map<string, Map<number, [Float32Array, Float32Array]>>()
+    for (const a of auxTaps.values()) {
+      const pe = states.get(a.node)!.pipeline.find((p) => p.deviceId === a.device)!
+      pe.aux ??= new Map()
+      pe.aux.set(a.bus, [new Float32Array(BLOCK_FRAMES), new Float32Array(BLOCK_FRAMES)])
+      auxBufs.set(a.device, pe.aux)
+    }
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
     const hits = new Map<string, [Float32Array, Float32Array]>()
@@ -1169,10 +1366,17 @@ async function runRender(
       }
     }
 
+    let lastYield = performance.now()
     for (let blockStart = 0, bi = 0; blockStart < end; blockStart += BLOCK_FRAMES, bi++) {
       options.signal?.throwIfAborted()
-      if (bi > 0 && bi % YIELD_BLOCKS === 0) await yieldToHost()
+      if (bi > 0) {
+        const now = performance.now()
+        if (now - lastYield >= YIELD_MS) { lastYield = now; await yieldToHost() }
+      }
       const n = Math.min(BLOCK_FRAMES, end - blockStart)
+      // Musical transport (score tempoMap/meterMap) is only read by plugin devices
+      // (clap_event_transport), so it is derived once per block, on first use.
+      let transport: BlockTransport | undefined
       for (const id of graph.order) {
         const st = states.get(id)!
         const L = st.bufL.subarray(0, n)
@@ -1232,6 +1436,13 @@ async function runRender(
               }
             }
           }
+          if (st.audio !== undefined) {
+            const a = st.audio, hi = Math.min(blockStart + n, a.start + a.left.length)
+            for (let f = Math.max(blockStart, a.start); f < hi; f++) {
+              L[f - blockStart] += a.left[f - a.start]!
+              R[f - blockStart] += a.right[f - a.start]!
+            }
+          }
           if (st.detSrc) {
             for (let i = 0; i < n; i++) {
               st.detL[i] = L[i]!
@@ -1241,6 +1452,8 @@ async function runRender(
           for (const pe of st.pipeline) {
             const paramEvents = deviceParamEvents(pe, blockStart, n)
             const ctx: DeviceContext = { bpm, sample: st.sample }
+            if (pe.dev.type === "plugin") ctx.transport = transport ??= blockTransport(score, sr, blockStart)
+            if (pe.aux) ctx.aux = pe.aux
             if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
             const sc = pe.sidechain
             if (sc !== undefined) {
@@ -1343,6 +1556,16 @@ async function runRender(
             target[1].set(R, blockStart)
           }
         }
+        if (consumer) {
+          for (const [tid, a] of auxTaps) {
+            if (a.node !== id) continue
+            const first = firstByTap.get(tid)!
+            const lo = Math.max(blockStart, first)
+            const hi = Math.min(blockStart + n, first + plan.frames)
+            const [al, ar] = auxBufs.get(a.device)!.get(a.bus)!
+            if (lo < hi) consumer(tid, [al.subarray(lo - blockStart, hi - blockStart), ar.subarray(lo - blockStart, hi - blockStart)], lo - first)
+          }
+        }
         if (consumer && tapSet.has(id)) {
           const first = firstByTap.get(id)!
           const lo = Math.max(blockStart, first)
@@ -1398,6 +1621,198 @@ export async function analyzeTaps(
 
 export async function bounce(score: Score, options: BounceOptions = {}): Promise<[Float32Array, Float32Array]> {
   return (await bounceDetailed(score, options)).channels
+}
+
+/**
+ * One capture for cached mastering: the signal entering the master's final
+ * `stock.limiter` (what `masterFinish` replays), time-aligned exactly as
+ * `premaster` taps are in bounceDetailed. Every master insert before that
+ * limiter (EQ, tape, compressor, ...) is rendered once here; only the limiter
+ * stage is iterated. `premaster` is the true pre-rack mix (for tonal checks).
+ * Returns null when the score has no master rack inserts (nothing to cache).
+ */
+export async function bouncePremaster(score: Score, options: BounceOptions = {}): Promise<{
+  channels: [Float32Array, Float32Array]
+  /** Limiter-input audio past the delivered window (the final limiter's
+   *  lookahead reads it in a full bounce); pass to masterFinish as `continuation`. */
+  continuation?: [Float32Array, Float32Array]
+  premaster: [Float32Array, Float32Array]
+  plan: BouncePlan
+  telemetry: Record<string, DeviceTelemetry>
+} | null> {
+  const devices = score.devices ?? []
+  const chain = (score.chains ?? []).find((c) => c.owner === "master")
+  const order = (chain?.order ?? []).filter((id) => devices.some((d) => d.id === id))
+  if (!chain || order.length === 0) return null
+  const lastId = chain.order[chain.order.length - 1]
+  const last = devices.find((d) => d.id === lastId)
+  const finalLimiter = last?.type === "stock.limiter"
+  // Strip only the trailing limiter; devices before it are part of the cached signal.
+  const pre = finalLimiter ? chain.order.slice(0, -1) : chain.order
+  const stripped: Score = { ...score, chains: (score.chains ?? []).map((c) => c === chain ? { ...c, order: pre } : c) }
+  if (!finalLimiter) {
+    const rendered = await bounceDetailed(stripped, { ...options, tap: "master" }, ["master", "premaster"])
+    return { channels: rendered.taps.get("master")!, premaster: rendered.taps.get("premaster")!, plan: rendered.plan, telemetry: rendered.telemetry }
+  }
+  // The full bounce's window (the limiter's tail may lengthen the default
+  // untilFrame) plus the limiter lookahead of source beyond it, so the cached
+  // finish sees exactly the input the delivered limiter sees.
+  const full = bouncePlan(score, { ...options, tap: "master" })
+  const look = limiterLatencyFrames(resolveParams("stock.limiter", last!.params).lookaheadMs, full.sampleRate)
+  const extend = full.untilFrame + look <= MAX_SECONDS * full.sampleRate ? look : 0
+  const rendered = await bounceDetailed(stripped,
+    { ...options, tap: "master", fromFrame: full.fromFrame, untilFrame: full.untilFrame + extend }, ["master", "premaster"])
+  const n = full.frames
+  const m = rendered.taps.get("master")!
+  const p = rendered.taps.get("premaster")!
+  return {
+    channels: [m[0].subarray(0, n), m[1].subarray(0, n)],
+    ...(extend > 0 ? { continuation: [m[0].subarray(n), m[1].subarray(n)] as [Float32Array, Float32Array] } : {}),
+    premaster: [p[0].subarray(0, n), p[1].subarray(0, n)],
+    plan: { ...rendered.plan, untilFrame: full.untilFrame, frames: n },
+    telemetry: rendered.telemetry,
+  }
+}
+
+function limiterLatencyFrames(lookaheadMs: unknown, sr: number): number {
+  const ms = typeof lookaheadMs === "number" && Number.isFinite(lookaheadMs) ? lookaheadMs : 4
+  return Math.round((clampNum(ms, 0, 10) * sr) / 1000)
+}
+
+/**
+ * Why `masterFinish` over a `bouncePremaster` capture cannot predict the full
+ * bounce of `score` (undefined when it can). Callers fall back to full-bounce
+ * measurement; either way only an authoritative bounce may decide compliance.
+ */
+export function masterCacheUnsupported(score: Score): string | undefined {
+  const devices = new Map((score.devices ?? []).map((d) => [d.id, d]))
+  const chain = (score.chains ?? []).find((c) => c.owner === "master")
+  if (!chain || chain.order.length === 0) return "master rack is empty"
+  const lastId = chain.order[chain.order.length - 1]!
+  if (devices.get(lastId)?.type !== "stock.limiter") return "master rack does not end in stock.limiter"
+  const lanes = (score.automation ?? []).filter((l) => l.device === lastId)
+  if (lanes.length > 0)
+    return `final limiter ${lastId} is automated (${lanes.map((l) => l.parameter).join(", ")}); the cached finish applies static parameters only`
+  const prev = chain.order.length > 1 ? devices.get(chain.order[chain.order.length - 2]!) : undefined
+  if (prev?.type === "stock.limiter")
+    return `pre-limiter rack ends in stock.limiter ${prev.id}; its retained-window trim would alter the capture`
+  return undefined
+}
+
+// ---- cached-premster finishing stage: soft clip + true-peak limiter --------
+// Pure buffer transform over the one-shot premaster capture. Matches the
+// stock.limiter device law (same TRUE_PEAK kernels, same 0.03 dB margin) so
+// cached and full-bounce masters agree sample-for-sample up to float noise.
+
+/** Oversampled soft-clip (2x half-sample up, tanh, average down) then peak-normalized by limiter ceiling. */
+function softClipStage(l: Float32Array, r: Float32Array, driveDb: number): void {
+  const drive = 10 ** (driveDb / 20)
+  const norm = Math.tanh(Math.min(drive, 4))
+  let hL = 0; let hR = 0
+  const shape = (v: number): number => Math.tanh(v * drive) / norm
+  for (let i = 0; i < l.length; i++) {
+    const x0L = l[i]!, x0R = r[i]!
+    const u1L = (x0L + hL) / 2, u1R = (x0R + hR) / 2
+    hL = x0L; hR = x0R
+    l[i] = (shape(x0L) + shape(u1L)) / 2
+    r[i] = (shape(x0R) + shape(u1R)) / 2
+  }
+}
+
+/** In-place true-peak limiting on a copy, reusing the stock limiter device for bit-identical gain law. */
+function applyLimiterStage(l: Float32Array, r: Float32Array, sr: number, gainDb: number, ceilingDbtp: number, lookaheadMs: number, releaseMs: number, windows?: DynamicsWindows): { maxGrDb: number; meanGrDb: number } {
+  const dev = createDevice("stock.limiter", { inputGainDb: gainDb, ceilingDbtp, lookaheadMs, releaseMs }, sr)
+  const BLOCK = 4096
+  const peakMap = new Map<number, number>()
+  // Per-window dynamics, latency-aligned exactly like the streaming path in bounceDetailed.
+  const meterFor = (blockStart: number, n: number): DeviceContext | undefined => windows
+    ? { meter: { from: 0, until: n, values: {},
+        reduction: (db, frame, trigger) => windows.record(db, blockStart + frame - dev.latency, blockStart + trigger) } }
+    : undefined
+  // chunked through device; telemetry peak GR from final read
+  for (let s = 0; s < l.length; s += BLOCK) {
+    const e = Math.min(l.length, s + BLOCK)
+    const sl = l.subarray(s, e), srgt = r.subarray(s, e)
+    // copy into owned buffers so device in-place semantics match bounce blocks
+    const cl = Float32Array.from(sl), cr = Float32Array.from(srgt)
+    dev.process(cl, cr, meterFor(s, e - s))
+    l.set(cl, s); r.set(cr, s)
+    const t = dev.telemetry()
+    const gr = typeof t.gainReductionDb === "number" ? t.gainReductionDb : 0
+    peakMap.set(s, gr)
+  }
+  // flush lookahead tail (device holds look samples); process trailing zeros
+  const tail = Math.round((clampNum(lookaheadMs, 0, 10) * sr) / 1000) + 16
+  if (tail > 0) {
+    const zl = new Float32Array(tail), zr = new Float32Array(tail)
+    dev.process(zl, zr, meterFor(l.length, tail))
+  }
+  const tel = dev.telemetry()
+  const maxGr = typeof tel.peakGainReductionDb === "number" ? tel.peakGainReductionDb : 0
+  let sum = 0, n = 0
+  for (const v of peakMap.values()) { sum += v; n++ }
+  return { maxGrDb: maxGr, meanGrDb: n ? sum / n : 0 }
+}
+function clampNum(v: number, lo: number, hi: number): number { return Math.min(hi, Math.max(lo, v)) }
+
+/** TPDF dither for PCM export (16/24-bit). Deterministic LCG. */
+export function ditherTpdf(channels: [Float32Array, Float32Array], bits: 16 | 24 = 24): void {
+  let seed = 0x12345678
+  const rnd = (): number => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296 }
+  const step = 1 / (2 ** (bits - 1))
+  for (const ch of channels) for (let i = 0; i < ch.length; i++) {
+    const d = (rnd() + rnd() - 1) * step
+    ch[i] = clampNum(ch[i]! + d, -1, 1 - step)
+  }
+}
+
+export interface MasterFinishResult {
+  channels: [Float32Array, Float32Array]
+  maxGainReductionDb: number
+  meanGainReductionDb: number
+  latencyFrames: number
+  /** Retained-window ceiling trim applied after the limiter (1 = none), as bounceDetailed does. */
+  trimGain: number
+  /** Per-window gain reduction (see dynamics.ts), aligned to the premaster timeline. */
+  windows?: DynamicsTelemetry
+}
+/** Second stage: given cached premaster, apply optional soft-clip + limiter at (gainDb, ceiling). Latency-trimmed to input length. */
+export function masterFinish(premaster: [Float32Array, Float32Array], sr: number, opts: {
+  gainDb: number; ceilingDbtp: number; lookaheadMs?: number; releaseMs?: number; softClipDb?: number; dynamics?: boolean
+  /** Limiter input past the window (bouncePremaster `continuation`); missing frames are zeros. */
+  continuation?: [Float32Array, Float32Array]
+  /** Apply bounceDetailed's retained-window ceiling trim (default true). */
+  retainedTrim?: boolean
+}): MasterFinishResult {
+  const lookaheadMs = opts.lookaheadMs ?? 4
+  const releaseMs = opts.releaseMs ?? 100
+  const latencyFrames = limiterLatencyFrames(lookaheadMs, sr)
+  const frames = premaster[0].length
+  // Window plus the lookahead the limiter reads past it: the full bounce
+  // feeds real source there, so the last latencyFrames output frames come
+  // from the flush, not silence.
+  const total = frames + latencyFrames
+  const l = new Float32Array(total), r = new Float32Array(total)
+  l.set(premaster[0]); r.set(premaster[1])
+  if (opts.continuation && latencyFrames > 0) {
+    const k = Math.min(latencyFrames, opts.continuation[0].length)
+    l.set(opts.continuation[0].subarray(0, k), frames); r.set(opts.continuation[1].subarray(0, k), frames)
+  }
+  // apply input gain before limiter (limiter device also applies it; we bake it here and pass 0 to device)
+  const g = 10 ** (opts.gainDb / 20)
+  for (let i = 0; i < total; i++) { l[i] = l[i]! * g; r[i] = r[i]! * g }
+  if (opts.softClipDb !== undefined && opts.softClipDb > 0) softClipStage(l, r, opts.softClipDb)
+  const windows = opts.dynamics ? new DynamicsWindows(dynamicsPlan(frames, sr)) : undefined
+  const gr = applyLimiterStage(l, r, sr, 0, opts.ceilingDbtp, lookaheadMs, releaseMs, windows)
+  // The device delays output by latencyFrames: output frame i is processed frame i + latency.
+  const outL = l.slice(latencyFrames, latencyFrames + frames), outR = r.slice(latencyFrames, latencyFrames + frames)
+  let trimGain = 1
+  if ((opts.retainedTrim ?? true) && latencyFrames >= 1 && frames > 0) {
+    trimGain = windowGain(truePeakAmplitude([outL, outR]), opts.ceilingDbtp)
+    if (trimGain !== 1) for (let i = 0; i < frames; i++) { outL[i] *= trimGain; outR[i] *= trimGain }
+  }
+  return { channels: [outL, outR], maxGainReductionDb: gr.maxGrDb, meanGainReductionDb: gr.meanGrDb, latencyFrames, trimGain,
+    ...(windows ? { windows: windows.toJSON() } : {}) }
 }
 
 /** Ceiling of the delivery master's final insert when it is a live,

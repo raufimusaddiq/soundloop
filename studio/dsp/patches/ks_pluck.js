@@ -2,7 +2,7 @@
 // Character: bright pick attack settling into a woody, damped string; organic and slightly noisy.
 // Suits: folk, indie, lo-fi boom-bap, house plucks, tropical house.
 const params = {
-  outputGain: { default: 1.334, min: 0, max: 4, unit: "x" },
+  outputGain: { default: 2.378, min: 0, max: 4, unit: "x" },
   damping: { default: 0.62, min: 0.1, max: 0.98 },
   decay:   { default: 1.1,  min: 0.1, max: 4,   unit: "s" },
   pick:    { default: 0.6,  min: 0,   max: 1 },

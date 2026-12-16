@@ -1,11 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
-import { realpathSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
-import { buildPlugins, type TestPluginName } from "./plugins/build.ts"
+import { buildPlugins, hasCxxCompiler, type TestPluginName } from "./plugins/build.ts"
 import { createPluginDevice, type PluginDevice } from "./plugins/client.ts"
 
-const BUILD_ROOT = "/tmp/opencode"
+const BUILD_ROOT = tmpdir()
 mkdirSync(BUILD_ROOT, { recursive: true })
 const SCRATCH = mkdtempSync(join(BUILD_ROOT, "tear-plugin-lifecycle-"))
 process.on("exit", () => rmSync(SCRATCH, { recursive: true, force: true }))
@@ -13,14 +13,20 @@ const BUILT = buildPlugins({ cacheDir: join(SCRATCH, "build") })
 const BUILD_DIR = realpathSync(BUILT.dir)
 const HOST_PATH = realpathSync(BUILT.host)
 const FAULTS_ON = process.env.SOUNDLOOP_TEAR_PLUGIN_FAULTS === "1"
+// VST3 fault steps are skipped only when there is no C++ compiler (CLAP-only build);
+// a C++ build error with a compiler present must fail the fault suite, not shrink it.
+if (FAULTS_ON && !BUILT.vst3 && hasCxxCompiler()) {
+  throw new Error(`VST3 fault isolation cannot run: VST3 build ${BUILT.vst3Status}: ${BUILT.vst3Error ?? "no detail"}`)
+}
 
 type Fault = "crash" | "timeout"
+type Format = "clap" | "vst3"
 type Act =
   | { op: "process" }
   | { op: "param"; target: "known" | "unknown"; gain: number }
   | { op: "state" }
   | { op: "cycle" }
-  | { op: "fault"; kind: Fault }
+  | { op: "fault"; kind: Fault; format: Format }
 
 interface Reply {
   op: Act["op"]
@@ -40,6 +46,22 @@ interface Reply {
 
 interface App {
   effect: PluginDevice
+}
+
+/** testcrash.vst3 as an inventory-like entry; its class id is read from vst3-host's own `list` op. */
+const vst3CrashEntry = () => {
+  const v = BUILT.vst3
+  if (!v) throw new Error("vst3 test plugins unavailable")
+  const path = realpathSync(v.binaries.testcrash)
+  const out = Bun.spawnSync([v.host], {
+    stdin: Buffer.from([JSON.stringify({ op: "list", path }), '{"op":"quit"}', ""].join(String.fromCharCode(10))),
+    stdout: "pipe",
+  })
+  const id = (JSON.parse(new TextDecoder().decode(out.stdout).split(String.fromCharCode(10))[0]!) as { plugins: { id: string }[] }).plugins[0]!.id
+  return {
+    id: `vst3:${id}`, format: "vst3", status: "ok" as const, path, name: "testcrash", vendor: "Soundloop",
+    version: "1.0.0", kind: "effect" as const, headless: true,
+  }
 }
 
 const entryFor = (name: TestPluginName, id: string) => {
@@ -138,13 +160,13 @@ const app = host<App, Act, Reply, { disposed: boolean; gain: number }>({
       // spawn 100 crashing/hanging children; run with
       // SOUNDLOOP_TEAR_PLUGIN_FAULTS=1 ... --runs 1.
       const kind = action.kind
-      const deviceId = `fault-${kind}`
+      const deviceId = action.format === "vst3" ? `fault-vst3-${kind}` : `fault-${kind}`
       let code = "NO_ERROR"
       let message = "fault did not trigger"
       const l = new Float32Array(32)
       const r = new Float32Array(32)
       const dev = createPluginDevice(
-        entryFor("crash", "clap:soundloop.crash"),
+        action.format === "vst3" ? vst3CrashEntry() : entryFor("crash", "clap:soundloop.crash"),
         kind === "crash" ? { "1": 1 } : { "2": 1 },
         48000,
         {
@@ -183,14 +205,16 @@ const app = host<App, Act, Reply, { disposed: boolean; gain: number }>({
 
 export default test<Act, undefined, { app: typeof app }>({
   id: "plugin-lifecycle-isolation",
-  description: "Real CLAP device process/param/state/dispose lifecycle and opt-in crash/timeout isolation",
-  maxSteps: 4,
+  description: "Real CLAP device process/param/state/dispose lifecycle and opt-in crash/timeout isolation for CLAP and VST3",
+  maxSteps: FAULTS_ON ? 5 : 4,
   hosts: { app },
   choices(w): Choice<Act>[] {
     if (FAULTS_ON) {
-      if (w.step === 1) return [choice<Act>({ op: "fault", kind: "crash" })]
-      if (w.step === 2) return [choice<Act>({ op: "fault", kind: "timeout" })]
-      if (w.step === 3) return [choice<Act>({ op: "process" })]
+      if (w.step === 1) return [choice<Act>({ op: "fault", kind: "crash", format: "clap" })]
+      if (w.step === 2) return [choice<Act>({ op: "fault", kind: "timeout", format: "clap" })]
+      if (w.step === 3 && BUILT.vst3) return [choice<Act>({ op: "fault", kind: "crash", format: "vst3" })]
+      if (w.step === 4 && BUILT.vst3) return [choice<Act>({ op: "fault", kind: "timeout", format: "vst3" })]
+      if (w.step === (BUILT.vst3 ? 5 : 3)) return [choice<Act>({ op: "process" })]
       return []
     }
     return [
@@ -248,7 +272,8 @@ export default test<Act, undefined, { app: typeof app }>({
     const expectedCode = a.kind === "crash" ? "PLUGIN_CRASHED" : "PLUGIN_TIMEOUT"
     assert(r.code === expectedCode, `fault-${a.kind}-code`,
       `expected ${expectedCode}, got ${r.code}: ${r.message}`)
-    assert(r.message?.includes(`fault-${a.kind}`) === true, `fault-${a.kind}-names-device`,
+    const faultDevice = a.format === "vst3" ? `fault-vst3-${a.kind}` : `fault-${a.kind}`
+    assert(r.message?.includes(faultDevice) === true, `fault-${a.kind}-names-device`,
       `fault message lacks device id: ${r.message}`)
     assert(/phase=/.test(r.message ?? ""), `fault-${a.kind}-evidence`, `fault message lacks observed evidence: ${r.message}`)
     const expectedPeak = 0.25 * 10 ** ((r.healthyGain ?? 0) / 20)

@@ -3,7 +3,7 @@
 // wavetables or impulse responses. Output is a 48 kHz WAV byte buffer + provenance metadata.
 import { Host, Runtime } from "psychoscript"
 import { encodeWav, type WavFormat } from "../wav.ts"
-import { compileDsl, DslCompileError } from "./compiler.ts"
+import { compileDsl, DslCompileError, normalizeNewlines } from "./compiler.ts"
 import { createDslDevice } from "./device.ts"
 
 export type GenerateEngine = "dsp-wasm" | "psychoscript"
@@ -72,6 +72,7 @@ function toF32(values: number[]): Float32Array {
 
 export async function generateAsset(source: string, opts: GenerateOptions = {}): Promise<GeneratedAsset> {
   if (typeof source !== "string" || source.length === 0) throw new Error("generateAsset: source must be a non-empty string")
+  source = normalizeNewlines(source)
   if (source.length > 64_000) throw new Error("generateAsset: source exceeds 64 KB")
   const engine = opts.engine ?? detectEngine(source)
   const sr = opts.sampleRate ?? 48000

@@ -101,6 +101,82 @@ export const RULES = {
     "Most spectral power sits below 250 Hz.", "Check band leaders and upper partials of the foreground; may be deliberate."),
   "review.sharedStereo": rule("review.sharedStereo", ["review"], "correlation", "-1..1", ">=", 0.9,
     "The two channels are strongly correlated.", "A centered mix can be intentional; compare against mono if width matters."),
+
+  // ---- reference comparison (mix minus reference; a comparison, not a target)
+  "reference.toneBand": rule("reference.toneBand", ["reference", "review"], "tone.bands.smoothedDeltaDb", "dB", "|x|>=", 2.5,
+    "A run of 1/3-octave bands differs from the reference by at least the threshold (level-normalized, 3-tap smoothed); reported as an EQ hint.",
+    "Find the source layers in that range with mix.bandLeaders before equalizing; keep the difference if it is the intent of this mix."),
+  "reference.toneBandStrong": rule("reference.toneBandStrong", ["reference", "review"], "eqHint.measuredDeltaDb", "dB", "|x|>=", 5,
+    "The mean band difference of an EQ hint is large; the finding is raised from context to investigate.",
+    "Audition the range against the reference at matched loudness."),
+  "reference.plr": rule("reference.plr", ["reference", "review"], "dynamics.deltaPlrDb", "dB", "|x|>=", 1.5,
+    "Peak-to-loudness ratio (true peak - integrated LUFS) differs from the reference by at least the threshold.",
+    "Compare limiter and bus-compressor gain reduction, and transients, before changing loudness."),
+  "reference.plrDense": rule("reference.plrDense", ["reference", "review"], "dynamics.deltaPlrDb", "dB", "<=", -3,
+    "The mix is markedly denser (lower PLR) than the reference; the finding is raised to investigate.",
+    "Check limiter gain reduction and transient loss with master and transients."),
+  "reference.subCorrelation": rule("reference.subCorrelation", ["reference", "review"], "stereo.zones.sub.correlation", "-1..1", "<", 0.85,
+    "Below 120 Hz the channels are not strongly correlated (one of two width conditions).",
+    "Check mono translation of bass and kick."),
+  "reference.subSideToMid": rule("reference.subSideToMid", ["reference", "review"], "stereo.zones.sub.sideToMidDb", "dB", ">", -12,
+    "Below 120 Hz side energy is within the threshold of mid energy (one of two width conditions).",
+    "Check for stereo widening, chorus or panned low parts."),
+  "reference.subWiderThanRef": rule("reference.subWiderThanRef", ["reference", "review"], "stereo.zones.sub.deltaCorrelation", "-1..1", "<", -0.1,
+    "Below 120 Hz the mix correlation is lower than the reference by more than the threshold. Required together with a width condition.",
+    "Compare the sub range of both files in mono."),
+  "reference.subOutOfPhase": rule("reference.subOutOfPhase", ["reference", "review"], "stereo.zones.sub.correlation", "-1..1", "<", 0.5,
+    "Sub correlation is low enough that mono playback can cancel bass; a triggered sub-width finding is raised to repair.",
+    "Sum the sub range to mono and check polarity with phase."),
+  "reference.zoneWidth": rule("reference.zoneWidth", ["reference", "review"], "stereo.zones.deltaSideToMidDb", "dB", "|x|>=", 6,
+    "Side/mid ratio in a zone above 120 Hz differs from the reference by at least the threshold.",
+    "Compare pan pairs, wideners and the room return in this range by ear."),
+  "reference.arcContrast": rule("reference.arcContrast", ["reference", "review"], "arc.deltaContrastDb", "dB", "|x|>=", 3,
+    "The spread of the 16-point short-term loudness arc differs from the reference by at least the threshold.",
+    "Compare section energy with fingerprint; a different arc is a structural choice, not an error."),
+  "reference.arcShape": rule("reference.arcShape", ["reference", "review"], "arc.envelopeCorrelation", "-1..1", "<", 0.3,
+    "The normalized-time loudness envelopes of mix and reference are weakly correlated.",
+    "Different forms produce different arcs; compare only if the forms are meant to match."),
+
+  // ---- vocal stem -----------------------------------------------------------
+  "vocal.sibilance": rule("vocal.sibilance", ["vocal", "review"], "sibilance.peakIndexDb", "dB", ">", -6,
+    "A 4-10 kHz frame exceeds the voiced-body reference by more than the threshold (overridable with sibilanceThresholdDb).",
+    "Try stock.deesser with the suggested settings in listen mode, or automate the sibilant syllables."),
+  "vocal.sibilanceStrong": rule("vocal.sibilanceStrong", ["vocal", "review"], "sibilance.peakIndexDb", "dB", ">=", 6,
+    "The strongest sibilant burst is well above the voiced body; the finding is raised to repair.",
+    "Audition the listed events; check that de-essing does not lisp the consonants."),
+  "vocal.maskedBand": rule("vocal.maskedBand", ["vocal", "review"], "intelligibility.band.maskedShare", "share", ">=", 0.5,
+    "Within 1-5 kHz, at least half of a band's vocal energy (bands with >= 3% of vocal energy) sits below the bed's masking threshold.",
+    "Carve the bed at the listed frequencies (dynamic EQ keyed by the vocal) or move the competing part."),
+  "vocal.maskedShare": rule("vocal.maskedShare", ["vocal", "review"], "intelligibility.maskedShare", "share", ">=", 0.5,
+    "At least half of all 1-5 kHz vocal energy is masked; the finding is raised to investigate.",
+    "Confirm with contribution and masking on the vocal track."),
+  "vocal.unvoiced": rule("vocal.unvoiced", ["vocal", "review"], "pitch.voicedRatio", "share", "<", 0.2,
+    "Few active frames are pitched; pitch metrics are unreliable.",
+    "The stem may be spoken, whispered, heavily effected or not a lead vocal."),
+  "vocal.pitchDrift": rule("vocal.pitchDrift", ["vocal", "review"], "pitch.driftCentsPerSecond", "cents/s", ">=", 15,
+    "The median slope of sustained voiced runs is high.", "Compare against the intended melody; scoops and slides also read as drift."),
+  "vocal.pitchSpread": rule("vocal.pitchSpread", ["vocal", "review"], "pitch.stabilityCents", "cents", ">=", 30,
+    "The median spread of sustained voiced runs is wide.", "Compare against the intended melody; vibrato and ornaments widen the spread."),
+
+  // ---- section roles (audio) ------------------------------------------------
+  "section.setupPeak": rule("section.setupPeak", ["section", "review"], "peakDbfs", "dBFS", ">", -1,
+    "A section judged as setup (intro/breakdown/outro/interlude role, a quiet intent or expectLift:false) peaks near full scale.",
+    "Check which element peaks; headroom here leaves room for later lifts. A loud setup can be deliberate."),
+  "section.liftLoudness": rule("section.liftLoudness", ["section", "review"], "deltaLufs", "LU", "<", 1,
+    "A section expected to lift is less than the threshold louder than the comparison section (one of three lift axes).",
+    "Add level or density, or mark the plateau with expectLift:false or an intent."),
+  "section.liftBrightness": rule("section.liftBrightness", ["section", "review"], "centroidRatio - 1", "ratio", "<", 0.05,
+    "A section expected to lift is less than 5% brighter (spectral centroid) than the comparison section (one of three lift axes).",
+    "Consider brighter or denser upper parts if a lift was intended."),
+  "section.liftWidth": rule("section.liftWidth", ["section", "review"], "deltaSideToMidDb", "dB", "<", 1,
+    "A section expected to lift is less than the threshold wider (side/mid) than the comparison section (one of three lift axes).",
+    "Consider wider layers if a lift was intended; width is optional."),
+  "section.prepBuild": rule("section.prepBuild", ["section", "review"], "lastQuarterMinusFirstQuarterDb", "dB", "<", 1,
+    "Before a section expected to lift, level rises by less than the threshold from the first to the last quarter (one of two preparation cues).",
+    "A ramp (filter, level, density) is one way to prepare; a deliberate pull-back is another."),
+  "section.prepPullback": rule("section.prepPullback", ["section", "review"], "lastTenthMinusSectionDb", "dB", ">", -6,
+    "Before a section expected to lift, the final tenth does not drop by the threshold below the section level (one of two preparation cues).",
+    "If a flat approach is intended, set intent sustain or expectLift:false on the next section."),
 } as const satisfies Record<string, Rule>
 
 export type RuleId = keyof typeof RULES
@@ -131,15 +207,26 @@ export function triggers(r: Rule, value: number): boolean {
   }
 }
 
-/** Judge one value. null means unmeasurable, unless nullTriggers (e.g. silence rules). */
-export function judge(id: RuleId, value: number | null | undefined, nullTriggers = false): RuleEvidence {
-  const r: Rule = RULES[id]
+/** Judge one value. null means unmeasurable, unless nullTriggers (e.g. silence rules).
+ *  `threshold` replaces the rule default when a caller supplied its own (the evidence notes it). */
+export function judge(id: RuleId, value: number | null | undefined, nullTriggers = false, threshold?: number): RuleEvidence {
+  const base: Rule = RULES[id]
+  const custom = threshold !== undefined && Number.isFinite(threshold) && threshold !== base.threshold
+  const r: Rule = custom ? { ...base, threshold } : base
   const v = value === undefined || value === null || !Number.isFinite(value) ? null : value
   const status: RuleStatus = v === null ? (nullTriggers ? "warn" : "unknown") : triggers(r, v) ? "warn" : "pass"
   // Status uses the raw value; the reported value is rounded for reading.
   return { rule: id, metric: r.metric, value: v === null ? null : Math.round(v * 1000) / 1000, comparison: r.comparison,
     ...(Number.isFinite(r.threshold) ? { threshold: r.threshold } : { threshold: null, condition: "no measurable signal" }),
-    unit: r.unit, status, reason: r.reason, check: r.check }
+    unit: r.unit, status, reason: r.reason, check: r.check,
+    ...(custom ? { note: `caller threshold ${threshold} replaces default ${base.threshold}` } : {}) }
+}
+
+/** Combined status of alternative cues: any passing cue passes; otherwise any
+ *  measured trigger warns; all unmeasurable is unknown. */
+export function allWarn(evidence: RuleEvidence[]): RuleStatus {
+  if (evidence.some(e => e.status === "pass")) return "pass"
+  return evidence.some(e => e.status === "warn") ? "warn" : "unknown"
 }
 
 /** Rule definitions used by a tool, for disclosure next to its results. */

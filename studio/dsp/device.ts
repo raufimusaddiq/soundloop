@@ -4,6 +4,10 @@ import type { Device, DeviceContext, DeviceEvent, FrameRamp, ParamEvent } from "
 import type { Params } from "../types.ts"
 import {
   compileDsl,
+  CONTROL_SLOT,
+  dslModule,
+  EVENT_KIND,
+  EXPR_TYPE,
   DslCompileError,
   dslError,
   MAX_EVENTS,
@@ -12,6 +16,8 @@ import {
   type DslDescription,
   type DslParam,
 } from "./compiler.ts"
+import { tryGetPatchSource } from "./patches.ts"
+import { materializeTables, type ResolvedTable, type TableBinding, type TableShape } from "./tables.ts"
 
 export interface DslDeviceOptions {
   source: string
@@ -19,6 +25,9 @@ export interface DslDeviceOptions {
   id?: string
   /** Optional per-call wall-time budget in ms; exceeding increments telemetry.budgetExceeded. */
   blockBudgetMs?: number
+  /** Bind `const tables` names: "builtin:<name>", a decoded { data, frames }, a literal sample array, or an
+   *  asset ref the caller has already resolved to data. A binding replaces the declaration in the source. */
+  tables?: Record<string, TableBinding>
 }
 
 export interface DslDevice extends Device {
@@ -37,9 +46,7 @@ const MATH_IMPORTS = {
 }
 
 function makeInstance(compiled: CompiledDsl): { exports: WebAssembly.Exports } {
-  const mod = new WebAssembly.Module(compiled.bytes as any)
-  const inst = new WebAssembly.Instance(mod, { env: MATH_IMPORTS })
-  return inst
+  return new WebAssembly.Instance(dslModule(compiled), { env: MATH_IMPORTS })
 }
 
 function checkChunkWork(compiled: CompiledDsl, frames: number, events: number): void {
@@ -70,11 +77,78 @@ function resolveValues(compiled: CompiledDsl, input: Record<string, number> | un
   return out
 }
 
+/** Resolve a built-in patch name ("rhodes_tine" or "patch:rhodes_tine") to its source. */
+export function resolvePatchSource(source: string): string {
+  if (typeof source !== "string") return source
+  const name = source.startsWith("patch:") ? source.slice(6) : source
+  if (source.startsWith("patch:") || /^[A-Za-z0-9_-]+$/.test(source)) {
+    const patched = tryGetPatchSource(name)
+    if (patched !== undefined) return patched
+    if (source.startsWith("patch:")) throw new Error(`unknown built-in patch ${JSON.stringify(name)}; see patches`)
+  }
+  return source
+}
+
+/** Score-level reference: `patch: "rhodes_tine"` or `source: "patch:rhodes_tine"`. */
+export function resolveDeviceSource(source?: string, patch?: string): string | undefined {
+  if (patch !== undefined) {
+    const patched = tryGetPatchSource(patch)
+    if (patched === undefined) throw new Error(`unknown built-in patch ${JSON.stringify(patch)}; see patches`)
+    return patched
+  }
+  return source === undefined ? undefined : resolvePatchSource(source)
+}
+
+export interface PatchRefDevice { type?: string; source?: string; patch?: string }
+
+/** True for a dsl device that names a built-in patch (`patch: "x"`, `source: "patch:x"`, or a bare built-in name)
+ *  instead of carrying its source, i.e. one whose sound follows the built-in library at render time. */
+export function isPatchRef(device: PatchRefDevice): boolean {
+  if (typeof device !== "object" || device === null || device.type !== "dsl") return false
+  if (device.patch !== undefined) return true
+  if (typeof device.source !== "string") return false
+  try { return resolvePatchSource(device.source) !== device.source } catch { return true }
+}
+
+/** Replace a built-in patch reference with the exact source it resolves to now, so the committed score no longer
+ *  depends on the library at render time. Precedence matches rendering (`patch` wins over `source`). Anything
+ *  else is returned as is: inline source, non-dsl devices, and references that do not resolve (validation reports
+ *  those with the unknown-patch message). */
+export function pinPatchRef<T extends PatchRefDevice>(device: T): T {
+  if (!isPatchRef(device)) return device
+  let resolved: string | undefined
+  try { resolved = resolveDeviceSource(device.source, device.patch) } catch { return device }
+  if (typeof resolved !== "string") return device
+  const { patch: _patch, ...rest } = device
+  return { ...rest, source: resolved } as T
+}
+
+/** Compile with exact table dimensions. Sample data is resolved here and returned beside the (shared, cached)
+ *  module; it is never part of the cache key. Throws for an unbound or invalid table. */
+export function compileWithTables(
+  source: string, bindings?: Record<string, TableBinding>, loadAsset?: (hash: string) => ArrayLike<number>,
+): { compiled: CompiledDsl; tables: Record<string, ResolvedTable> } {
+  const base = compileDsl(source)
+  if (!base.ok) throw new DslCompileError(base.error)
+  const decls = base.compiled.layout.tables
+  if (!decls.length && !bindings) return { compiled: base.compiled, tables: {} }
+  const tables = materializeTables(decls, bindings, loadAsset)
+  // Declared sizes of built-in/literal tables are already exact; only report real differences.
+  const sizes: Record<string, TableShape> = {}
+  for (const d of decls) {
+    const t = tables[d.name]!
+    if (!d.resolved || d.length !== t.data.length || d.frames !== t.frames) sizes[d.name] = { length: t.data.length, frames: t.frames }
+  }
+  if (!Object.keys(sizes).length) return { compiled: base.compiled, tables }
+  const sized = compileDsl(source, sizes)
+  if (!sized.ok) throw new DslCompileError(sized.error)
+  return { compiled: sized.compiled, tables }
+}
+
 export function createDslDevice(options: DslDeviceOptions, sampleRate: number): DslDevice {
   if (!(sampleRate > 0)) throw new Error(`invalid sample rate: ${sampleRate}`)
-  const r = compileDsl(options.source)
-  if (!r.ok) throw new DslCompileError(r.error)
-  const compiled = r.compiled
+  options = { ...options, source: resolvePatchSource(options.source) }
+  const { compiled, tables } = compileWithTables(options.source, options.tables)
   const L = compiled.layout
   const mode = L.mode
   const inst = makeInstance(compiled)
@@ -99,6 +173,11 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
     f64[base + 3] = ramp ? 1 / Math.max(1, ramp.frames) : 0
   }
   const i32 = new Int32Array(buf)
+  for (const t of L.tables) {
+    const data = tables[t.name]!.data
+    const at = t.offset >> 3
+    for (let i = 0; i < data.length; i++) f64[at + i] = data[i]!
+  }
   const params = resolveValues(compiled, options.params)
   const pSpecs = new Map<string, DslParam>(L.params.map((p) => [p.name, p]))
   const id = options.id ?? "dsl"
@@ -112,6 +191,8 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
   let calls = 0
 
   f64[L.srOffset >> 3] = sampleRate
+  f64[CONTROL_SLOT.expr >> 3] = 1 // CC11 default: full expression
+  f64[CONTROL_SLOT.bright >> 3] = 0.5 // CC74 default
   writeParams()
 
   function writeParams(): void {
@@ -207,11 +288,11 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
         // whole real chunk before any WASM runs. Timed parameter changes subdivide
         // playback inside the chunk without weakening that per-call work bound.
         const events = context.events ?? []
-        const chunks: {
-          start: number
-          len: number
-          events: DeviceEvent[]
-        }[] = []
+        // Wire record: kind 0 note (a=pitch, b=velocity, c=legato, plus bend/expression ramps), 1 cc (a=cc, b=0..127), 2 bend (b=semitones),
+        // 3 expression (a=key, b=value, c=type). Control events share the sorted queue so a note's
+        // tuning/pan lands right after its spawn.
+        interface Wire { offset: number; kind: number; a: number; b: number; dur: number; c: number; bendCents?: FrameRamp; expression?: FrameRamp }
+        const chunks: { start: number; len: number; events: Wire[] }[] = []
         for (let start = 0; start < n; start += blockFrames) {
           const len = Math.min(blockFrames, n - start)
           const chunkEvents: typeof chunks[number]["events"] = []
@@ -219,12 +300,19 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
             const off = ev.offset
             const inChunk = off < 0 ? start === 0 : off >= start && off < start + len
             if (!inChunk) continue
-            chunkEvents.push({ ...ev, offset: off - start })
+            const w: Wire = "pitch" in ev
+              ? { offset: off - start, kind: EVENT_KIND.note, a: ev.pitch, b: ev.velocity, dur: ev.durationFrames, c: ev.legato ? 1 : 0, bendCents: ev.bendCents, expression: ev.expression }
+              : "cc" in ev
+                ? { offset: off - start, kind: EVENT_KIND.cc, a: ev.cc, b: ev.value, dur: 0, c: 0 }
+                : "pitchBend" in ev
+                  ? { offset: off - start, kind: EVENT_KIND.pitchBend, a: 0, b: ev.pitchBend, dur: 0, c: 0 }
+                  : { offset: off - start, kind: EVENT_KIND.noteExpression, a: ev.key, b: ev.value, dur: 0, c: EXPR_TYPE[ev.expr] }
+            chunkEvents.push(w)
           }
           chunkEvents.sort((a, b) => a.offset - b.offset)
           if (chunkEvents.length > MAX_EVENTS)
             throw new Error(`dsl: ${chunkEvents.length} events in one ${len}-frame chunk exceeds limit ${MAX_EVENTS}`)
-          checkChunkWork(compiled, len, chunkEvents.length)
+          checkChunkWork(compiled, len, chunkEvents.filter(e => e.kind === EVENT_KIND.note).length)
           chunks.push({ start, len, events: chunkEvents })
         }
         let ti = 0
@@ -261,18 +349,22 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
               const ev = segEvents[j]!
               const base = (L.eventsOffset + j * L.eventStride) >> 3
               f64[base] = ev.offset
-              f64[base + 1] = ev.pitch
-              f64[base + 2] = ev.velocity
-              f64[base + 3] = ev.durationFrames
-              writeRamp(base + 4, ev.bendCents, 0)
-              writeRamp(base + 8, ev.expression, 1)
+              f64[base + 1] = ev.a
+              f64[base + 2] = ev.b
+              f64[base + 3] = ev.dur
+              f64[base + 4] = ev.kind
+              f64[base + 5] = ev.c
+              writeRamp(base + 8, ev.bendCents, 0)
+              writeRamp(base + 12, ev.expression, 1)
             }
             processFn(segLen)
             for (let i = 0; i < segLen; i++) {
-              const s = f64[(L.outL >> 3) + i]!
-              left[pos + i] = left[pos + i]! + s
-              right[pos + i] = right[pos + i]! + s
-              const a = Math.abs(s)
+              // mono voices write the same sum to outL/outR; stereo voices differ
+              const sl = f64[(L.outL >> 3) + i]!
+              const srOut = f64[(L.outR >> 3) + i]!
+              left[pos + i] = left[pos + i]! + sl
+              right[pos + i] = right[pos + i]! + srOut
+              const a = Math.max(Math.abs(sl), Math.abs(srOut))
               if (a > totalBlockPeak) totalBlockPeak = a
             }
             pos = next

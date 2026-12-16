@@ -35,8 +35,10 @@ file, and package the handoff.
    exports. A final lookahead limiter can trim the entire master window to
    meet its ceiling at the cut; this gain is not applied to the stems.
 4. MIDI: `midi` exports type-1 SMF at 960 PPQ with tempo/time signatures,
-   named tracks, expanded patterns, note timing and velocities; report
-   unmapped automation. Reimport and compare tempo events and note positions.
+   up to 16 tracks, expanded patterns, note timing and velocities; report
+   unmapped automation. For DAW handoff use `dawproject` and review
+   `skippedLanes`. Use `includeStems:true` to carry audio clips and insert
+   sounds; check the stem tracks separately to avoid doubling note tracks.
 5. Run `review` on the full master; compare its waveform, spectrogram,
    section levels, translation profiles and score critique with the brief.
    It includes `sheet`; clients without images can inspect `sheet.waveform`
@@ -51,8 +53,8 @@ file, and package the handoff.
 6. Run `deliver {session,audio}`; if `ready` is false use `missing`,
    `blockers` and `next`. Use `artifact-path SESSION ID --raw` in shell
    substitution. `pack` the project: reachable revisions, permitted assets, hashes, plugin
-   requirements (plugin hosting is CLAP-only; VST3/LV2 are reported
-   `UNSUPPORTED`; lock file packages via `ensure`; use `freeze`/`thaw` for
+   requirements (CLAP and VST3 hosts are separate; LV2 discovery only;
+   check locked packages via `ensure`; use `freeze`/`thaw` for
    plugin-free recall). Reopen with local `unpack <bundle.json>`; verify on
    import; report missing assets by hash; never bundle plugin binaries
    implicitly.
