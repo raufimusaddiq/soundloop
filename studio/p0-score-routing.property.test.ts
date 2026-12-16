@@ -265,7 +265,8 @@ propTest("quiet-section-roles-not-penalized-in-transitions", property(
   }))
 
 test("sections-validation", () => {
-  expect(() => validateScore(baseScore({ sections: [{ role: "nope", startBar: 1 }] } as never))).toThrow(/role/)
+  expect(() => validateScore(baseScore({ sections: [{ role: "Not Valid!", startBar: 1 }] } as never))).toThrow(/role/)
+  expect(validateScore(baseScore({ sections: [{ role: "hook", startBar: 1 }] } as never)).sections![0]!.role).toBe("hook")
   expect(() => validateScore(baseScore({
     sections: [{ role: "intro", startBar: 2 }, { role: "verse", startBar: 2 }],
   } as never))).toThrow(/increase/)

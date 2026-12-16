@@ -5,7 +5,11 @@ export const PPQ = 960
 /** Audio track capacity per score. Downstream per-track work (render state, streaming meters, masking pairs) is budgeted against this. */
 export const MAX_TRACKS = 128
 
-export type SectionRole = "intro" | "breakdown" | "outro" | "drop" | "bridge" | "chorus" | "verse" | "build"
+export type { SectionRole, KnownSectionRole } from "./types.ts"
+/** One role-name rule for score sections, sectionBars and both tool schemas: lowercase, digits and hyphens, starting with a letter. */
+export const SECTION_ROLE_PATTERN = "^[a-z][a-z0-9-]{0,63}$"
+const SECTION_ROLE_RE = new RegExp(SECTION_ROLE_PATTERN)
+export const isSectionRoleName = (v: unknown): v is string => typeof v === "string" && SECTION_ROLE_RE.test(v)
 export type SectionBar = number | { bar: number; role?: string }
 
 /** Authored section starts are 1-based; the last section runs to the end. */
@@ -27,8 +31,8 @@ export function normalizeSectionBars(
     if (typeof bar !== "number" || !Number.isSafeInteger(bar) || bar < 1 || bar > totalBars ||
       (i > 0 && bar <= out[i - 1]!.bar))
       throw Error(`sectionBars must start at 1 and increase through bar ${totalBars} (max 1024 starts)`)
-    if (role !== undefined && !/^[a-z][a-z-]*$/.test(role))
-      throw Error(`sectionBars role must be a lowercase name, got ${JSON.stringify(role)}`)
+    if (role !== undefined && !isSectionRoleName(role))
+      throw Error(`sectionBars role must match ${SECTION_ROLE_PATTERN}, got ${JSON.stringify(role)}`)
     out.push({ bar, ...(role ? { role } : {}) })
   }
   if (out[0]!.bar !== 1)
@@ -160,6 +164,7 @@ export function tickToFrame(tick: number, bpm: number, sampleRate: number): numb
   return Math.round((tick * 60 * sampleRate) / (PPQ * bpm))
 }
 
+/** Known roles with default review expectations; other valid names are accepted and carry none. */
 export const SECTION_ROLES = ["intro", "verse", "prechorus", "chorus", "drop", "bridge", "breakdown", "outro", "interlude"] as const
 type TempoLike = Pick<Score, "bpm" | "tempoMap">
 type MeterLike = Pick<Score, "meterMap">
@@ -454,8 +459,8 @@ function validateTempoMeterSections(s: Record<string, unknown>): void {
     const ids = new Set<string>()
     for (const raw of s.sections) {
       const p = asRecord(raw, "section")
-      if (typeof p.role !== "string" || !(SECTION_ROLES as readonly string[]).includes(p.role))
-        throw Error(`section role must be one of ${SECTION_ROLES.join(", ")}, got ${JSON.stringify(p.role)}`)
+      if (!isSectionRoleName(p.role))
+        throw Error(`section role must match ${SECTION_ROLE_PATTERN} (known roles with defaults: ${SECTION_ROLES.join(", ")}), got ${JSON.stringify(p.role)}`)
       integer(p.startBar, 1, MAX_TICK, "section startBar")
       if ((p.startBar as number) <= last) throw Error("section startBar must increase")
       last = p.startBar as number

@@ -129,7 +129,9 @@ export type DeviceKey =
   | { return: string; tap: "postInsert" | "postFader" }
 export interface TempoPoint { atTick: number; bpm: number; curve?: "step" | "linear" }
 export interface MeterPoint { atTick: number; numerator: number; denominator: number }
-export type SectionRole = "intro" | "verse" | "prechorus" | "chorus" | "drop" | "bridge" | "breakdown" | "outro" | "interlude"
+/** Roles with built-in review defaults. Any other name matching SECTION_ROLE_PATTERN is a valid custom role (e.g. "hook", "build") and carries no implicit expectation. */
+export type KnownSectionRole = "intro" | "verse" | "prechorus" | "chorus" | "drop" | "bridge" | "breakdown" | "outro" | "interlude"
+export type SectionRole = KnownSectionRole | (string & {})
 export interface ScoreSection { id?: string; name?: string; role: SectionRole; startBar: number; energyTarget?: number; /** false: intentional pullback, skip lift/attack warnings */ expectLift?: boolean }
 /** Node id a sidechain key taps. */
 export function keyNodeId(key: DeviceKey): string {

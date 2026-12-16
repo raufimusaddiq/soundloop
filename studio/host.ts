@@ -34,7 +34,7 @@ import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
 import { canonical, FIELD, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, type Stem } from "./dawproject.ts"
-import { expandScore, isQuietSection, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartAtOrAfter, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf, timingKey } from "./score.ts"
+import { expandScore, isQuietSection, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, SECTION_ROLE_PATTERN, SECTION_ROLES, scoreBarStartAtOrAfter, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf, timingKey } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages, productionLoop } from "./workflow.ts"
@@ -87,7 +87,7 @@ const sectionBarsSchema = {
   items: { anyOf: [
     { type: "integer", minimum: 1 },
     { type: "object", required: ["bar"], additionalProperties: false,
-      properties: { bar: { type: "integer", minimum: 1 }, role: { type: "string", pattern: "^[a-z][a-z-]*$" } } },
+      properties: { bar: { type: "integer", minimum: 1 }, role: { type: "string", pattern: SECTION_ROLE_PATTERN, description: `Free-form role name; known roles with defaults: ${SECTION_ROLES.join(", ")}` } } },
   ] },
 }
 
@@ -385,7 +385,7 @@ export const SCORE_SCHEMA = {
         type: "object", additionalProperties: false, required: ["role", "startBar"],
         properties: {
           id: idString, name: { type: "string", minLength: 1, maxLength: 256 },
-          role: { type: "string", enum: ["intro", "verse", "prechorus", "chorus", "drop", "bridge", "breakdown", "outro", "interlude"] },
+          role: { type: "string", pattern: SECTION_ROLE_PATTERN, description: `Free-form role name; known roles with default review expectations: ${SECTION_ROLES.join(", ")}. Other names (hook, build) carry no implicit rules.` },
           startBar: { type: "integer", minimum: 1, maximum: MAX_TICK, description: "1-based; first section should start at 1" },
           energyTarget: { type: "number", minimum: 0, maximum: 1 },
           expectLift: { type: "boolean", description: "false marks an intentional pre-drop pullback: no lift/attack-lift warnings" },
