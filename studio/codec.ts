@@ -1,0 +1,450 @@
+// Post-codec delivery verification: encode the requested lossy deliverable,
+// decode those exact bytes back to PCM, measure integrated loudness, true peak
+// and timing/padding on the decoded audio, and retry with gain correction when
+// a requested limit is missed. Unmet limits throw a recoverable error and never
+// return bytes. ffmpeg comes only from SOUNDLOOP_FFMPEG or PATH; callers cannot
+// supply a binary, paths or extra arguments.
+
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { recoverable } from "./errors.ts"
+import { lufsOf, truePeakAmplitude } from "./perception.ts"
+import { decodeWav, encodeWav } from "./wav.ts"
+
+export type CodecFormat = "aac" | "mp3"
+
+export interface EncodeVerifiedOptions {
+  format: CodecFormat
+  /** Maximum decoded true peak in dBTP. */
+  ceilingDbtp: number
+  /** Requested decoded integrated loudness in LUFS (±LUFS_TOLERANCE). */
+  targetLufs?: number
+  bitrateKbps?: number
+}
+
+export interface CodecAttempt {
+  attempt: number
+  gainDb: number
+  decodedFrames: number
+  integratedLufs: number | null
+  truePeakDbtp: number | null
+  timingOk: boolean
+  loudnessOk: boolean
+  truePeakOk: boolean
+}
+
+export interface CodecTiming {
+  expectedFrames: number
+  decodedFrames: number
+  /** decoded - expected; positive is codec padding, negative is truncation. */
+  deltaFrames: number
+  paddingFrames: number
+  deltaMs: number
+  maxPaddingFrames: number
+  expectedSampleRate: number
+  decodedSampleRate: number
+  expectedChannels: number
+  decodedChannels: number
+  sampleRateOk: boolean
+  channelsOk: boolean
+  ok: boolean
+}
+
+export interface CodecReport {
+  format: CodecFormat
+  extension: "m4a" | "mp3"
+  bitrateKbps: number
+  sampleRate: number
+  channels: number
+  byteLength: number
+  passed: boolean
+  attempts: number
+  gainDb: number
+  integratedLufs: number | null
+  targetLufs: number | null
+  lufsDelta: number | null
+  lufsToleranceLu: number
+  truePeakDbtp: number | null
+  ceilingDbtp: number
+  truePeakHeadroomDb: number | null
+  timing: CodecTiming
+  checks: { truePeak: boolean; loudness: boolean; timing: boolean }
+  history: CodecAttempt[]
+}
+
+export interface VerifiedDelivery {
+  bytes: Uint8Array
+  extension: "m4a" | "mp3"
+  report: CodecReport
+}
+
+export const LUFS_TOLERANCE = 0.5
+export const MAX_CODEC_ATTEMPTS = 4
+const DEFAULT_BITRATE_KBPS = 192
+const PEAK_RETRY_MARGIN_DB = 0.1
+const MAX_PADDING_FRAMES: Record<CodecFormat, number> = { aac: 2048, mp3: 2304 }
+
+const round3 = (x: number): number => +x.toFixed(3)
+const isNumber = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x)
+
+function badOptions(message: string, details: Record<string, unknown> = {}): never {
+  throw recoverable("BAD_CODEC_OPTIONS", message, {
+    expected: "format 'aac'|'mp3', finite ceilingDbtp, optional finite targetLufs/bitrateKbps",
+    ...details,
+  })
+}
+
+function validate(channels: Float32Array[], sampleRate: number, options: EncodeVerifiedOptions) {
+  if (!Array.isArray(channels) || channels.length < 1 || channels.length > 16)
+    throw recoverable("BAD_CHANNELS", "encodeVerified needs 1 to 16 channels", {
+      expected: "1..16 Float32Array channels", actual: Array.isArray(channels) ? channels.length : typeof channels,
+    })
+  const frames = channels[0] instanceof Float32Array ? channels[0].length : -1
+  if (frames <= 0)
+    throw recoverable("BAD_CHANNELS", "Channels must be non-empty Float32Array instances", { actual: frames })
+  for (let c = 0; c < channels.length; c++) {
+    const ch = channels[c]
+    if (!(ch instanceof Float32Array))
+      throw recoverable("BAD_CHANNELS", `Channel ${c} is not a Float32Array`, { entity: { kind: "channel", id: c } })
+    if (ch.length !== frames)
+      throw recoverable("BAD_CHANNELS", "Channel length mismatch", {
+        entity: { kind: "channel", id: c }, expected: frames, actual: ch.length,
+      })
+    for (let i = 0; i < ch.length; i++)
+      if (!Number.isFinite(ch[i]!))
+        throw recoverable("BAD_AUDIO_SAMPLES", `Non-finite sample in channel ${c} at frame ${i}`, {
+          entity: { kind: "sample", channel: c, frame: i }, actual: String(ch[i]),
+        })
+  }
+  if (!Number.isInteger(sampleRate) || sampleRate < 1 || sampleRate > 0xffff_ffff)
+    throw recoverable("BAD_SAMPLE_RATE", "sampleRate must be a positive integer", {
+      expected: "positive integer sample rate", actual: sampleRate,
+    })
+  if (typeof options !== "object" || options === null || Array.isArray(options))
+    badOptions("options must be an object")
+  const { format, ceilingDbtp, targetLufs, bitrateKbps } = options
+  if (format !== "aac" && format !== "mp3")
+    badOptions("format must be 'aac' or 'mp3'", { expected: "'aac' or 'mp3'", actual: String(format) })
+  if (!isNumber(ceilingDbtp) || ceilingDbtp < -120 || ceilingDbtp > 24)
+    badOptions("ceilingDbtp must be a finite number between -120 and 24", { actual: String(ceilingDbtp) })
+  if (targetLufs !== undefined && (!isNumber(targetLufs) || targetLufs < -70 || targetLufs > 0))
+    badOptions("targetLufs must be a finite number between -70 and 0", { actual: String(targetLufs) })
+  const maxBitrate = format === "mp3" ? 320 : 512
+  if (bitrateKbps !== undefined && (!Number.isInteger(bitrateKbps) || bitrateKbps < 8 || bitrateKbps > maxBitrate))
+    badOptions(`bitrateKbps must be an integer between 8 and ${maxBitrate}`, { actual: String(bitrateKbps) })
+  return {
+    format,
+    ceilingDbtp,
+    targetLufs,
+    bitrateKbps: bitrateKbps ?? DEFAULT_BITRATE_KBPS,
+    extension: (format === "aac" ? "m4a" : "mp3") as "m4a" | "mp3",
+    frames,
+  }
+}
+
+function findFfmpeg(): string | null {
+  const configured = process.env.SOUNDLOOP_FFMPEG?.trim()
+  if (configured) {
+    if (!configured.includes("/") && !configured.includes("\\") && !configured.includes(":"))
+      return Bun.which(configured)
+    return existsSync(configured) ? configured : null
+  }
+  return Bun.which("ffmpeg")
+}
+
+function ffmpegOrThrow(): string {
+  const bin = findFfmpeg()
+  if (!bin)
+    throw recoverable("FFMPEG_UNAVAILABLE", "No ffmpeg binary available for codec delivery verification", {
+      expected: "executable on PATH or via SOUNDLOOP_FFMPEG",
+      suggestions: ["Install ffmpeg with aac and libmp3lame encoders, or set SOUNDLOOP_FFMPEG to an ffmpeg executable."],
+    })
+  return bin
+}
+
+async function runFfmpeg(ffmpeg: string, args: string[], tempDir: string): Promise<{ ok: boolean; stderr: string }> {
+  const proc = (() => {
+    try {
+      return Bun.spawn([ffmpeg, ...args], { stdin: "ignore", stdout: "ignore", stderr: "pipe" })
+    } catch {
+      throw recoverable("FFMPEG_UNAVAILABLE", "Could not launch ffmpeg for codec delivery verification", {
+        expected: "a runnable ffmpeg executable",
+        suggestions: ["Check SOUNDLOOP_FFMPEG or install a working ffmpeg on PATH."],
+      })
+    }
+  })()
+  const [text, code] = await Promise.all([
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  const stderr = text.replaceAll(tempDir, "<tmp>").trim().slice(0, 500)
+  return { ok: code === 0, stderr }
+}
+
+function measureLufs(channels: Float32Array[], sampleRate: number): number | null {
+  const m = lufsOf(channels, sampleRate)
+  return isNumber(m.value) ? m.value : null
+}
+
+function timingOf(
+  sourceFrames: number, sampleRate: number, channelCount: number,
+  decoded: ReturnType<typeof decodeWav>, format: CodecFormat,
+): CodecTiming {
+  const info = decoded.info!
+  const decodedFrames = info.frames
+  const deltaFrames = decodedFrames - sourceFrames
+  const maxPaddingFrames = MAX_PADDING_FRAMES[format]
+  const sampleRateOk = info.sampleRate === sampleRate
+  const channelsOk = info.channels === channelCount
+  const paddingOk = deltaFrames >= 0 && deltaFrames <= maxPaddingFrames
+  return {
+    expectedFrames: sourceFrames,
+    decodedFrames,
+    deltaFrames,
+    paddingFrames: Math.max(0, deltaFrames),
+    deltaMs: round3((deltaFrames / sampleRate) * 1000),
+    maxPaddingFrames,
+    expectedSampleRate: sampleRate,
+    decodedSampleRate: info.sampleRate,
+    expectedChannels: channelCount,
+    decodedChannels: info.channels,
+    sampleRateOk,
+    channelsOk,
+    ok: sampleRateOk && channelsOk && paddingOk,
+  }
+}
+
+function buildReport(args: {
+  format: CodecFormat
+  extension: "m4a" | "mp3"
+  bitrateKbps: number
+  sampleRate: number
+  channels: number
+  byteLength: number
+  ceilingDbtp: number
+  targetLufs?: number
+  gainDb: number
+  integratedLufs: number | null
+  truePeakDbtp: number | null
+  timing: CodecTiming
+  history: CodecAttempt[]
+}): CodecReport {
+  const { integratedLufs, truePeakDbtp, targetLufs } = args
+  const last = args.history[args.history.length - 1]!
+  const lufsDelta = targetLufs !== undefined && integratedLufs !== null ? round3(integratedLufs - targetLufs) : null
+  const checks = {
+    truePeak: last.truePeakOk,
+    loudness: last.loudnessOk,
+    timing: args.timing.ok,
+  }
+  return {
+    format: args.format,
+    extension: args.extension,
+    bitrateKbps: args.bitrateKbps,
+    sampleRate: args.sampleRate,
+    channels: args.channels,
+    byteLength: args.byteLength,
+    passed: checks.truePeak && checks.loudness && checks.timing,
+    attempts: args.history.length,
+    gainDb: round3(args.gainDb),
+    integratedLufs,
+    targetLufs: targetLufs ?? null,
+    lufsDelta,
+    lufsToleranceLu: LUFS_TOLERANCE,
+    truePeakDbtp,
+    ceilingDbtp: args.ceilingDbtp,
+    truePeakHeadroomDb: truePeakDbtp === null ? null : round3(args.ceilingDbtp - truePeakDbtp),
+    timing: args.timing,
+    checks,
+    history: args.history,
+  }
+}
+
+/** Encode, decode the deliverable, verify delivery limits, and return bytes only when they pass. */
+export async function encodeVerified(
+  channels: Float32Array[],
+  sampleRate: number,
+  options: EncodeVerifiedOptions,
+): Promise<VerifiedDelivery> {
+  const cfg = validate(channels, sampleRate, options)
+  const ffmpeg = ffmpegOrThrow()
+
+  let tempDir: string
+  try {
+    tempDir = mkdtempSync(join(tmpdir(), "soundloop-codec-"))
+  } catch {
+    throw recoverable("CODEC_TEMP_FAILED", "Could not create a private temporary directory for codec verification", {
+      suggestions: ["Check TMPDIR/TEMP/TMP and free disk space, then retry."],
+    })
+  }
+
+  const inputPath = join(tempDir, "input.wav")
+  const outputPath = join(tempDir, `deliverable.${cfg.extension}`)
+  const decodedPath = join(tempDir, "decoded.wav")
+  const history: CodecAttempt[] = []
+  let gainDb = 0
+  let lastReport: CodecReport | undefined
+
+  try {
+    for (let attempt = 1; attempt <= MAX_CODEC_ATTEMPTS; attempt++) {
+      let source = channels
+      if (gainDb !== 0) {
+        const gain = 10 ** (gainDb / 20)
+        source = channels.map((c) => {
+          const out = new Float32Array(c.length)
+          for (let i = 0; i < c.length; i++) out[i] = Math.fround(c[i]! * gain)
+          return out
+        })
+        if (source.some((c) => { for (let i = 0; i < c.length; i++) if (!Number.isFinite(c[i]!)) return true; return false }))
+          throw recoverable("CODEC_ENCODE_FAILED", "Gain correction produced non-finite samples", {
+            actual: round3(gainDb), suggestions: ["Start from finite, moderately scaled audio and retry."],
+          })
+      }
+      try {
+        writeFileSync(inputPath, encodeWav(source, sampleRate, "float32"))
+      } catch (e) {
+        throw recoverable("CODEC_ENCODE_FAILED", "Could not stage input audio for encoding", {
+          actual: e instanceof Error ? e.message.slice(0, 200) : "write failed",
+        })
+      }
+      rmSync(outputPath, { force: true })
+      rmSync(decodedPath, { force: true })
+
+      const encoded = await runFfmpeg(ffmpeg, [
+        "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-f", "wav", "-i", inputPath,
+        "-map_metadata", "-1", "-vn", "-sn", "-dn",
+        "-c:a", cfg.format === "aac" ? "aac" : "libmp3lame",
+        "-b:a", `${cfg.bitrateKbps}k`,
+        "-ar", String(sampleRate),
+        "-ac", String(channels.length),
+        "-f", cfg.format === "aac" ? "ipod" : "mp3",
+        outputPath,
+      ], tempDir)
+      if (!encoded.ok)
+        throw recoverable("CODEC_ENCODE_FAILED", `ffmpeg failed to encode ${cfg.format}`, {
+          format: cfg.format,
+          stderr: encoded.stderr,
+          suggestions: ["Verify that ffmpeg includes the aac/libmp3lame encoder and supports the requested bitrate and sample rate."],
+        })
+
+      let bytes: Uint8Array
+      try {
+        bytes = new Uint8Array(readFileSync(outputPath))
+      } catch (e) {
+        throw recoverable("CODEC_ENCODE_FAILED", "Encoded deliverable could not be read", {
+          actual: e instanceof Error ? e.message.slice(0, 200) : "read failed",
+        })
+      }
+      if (bytes.length === 0)
+        throw recoverable("CODEC_ENCODE_FAILED", "ffmpeg produced an empty deliverable", { format: cfg.format })
+
+      const decodedProc = await runFfmpeg(ffmpeg, [
+        "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-i", outputPath,
+        "-map", "0:a:0", "-vn", "-sn", "-dn",
+        "-f", "wav", "-c:a", "pcm_f32le",
+        decodedPath,
+      ], tempDir)
+      if (!decodedProc.ok)
+        throw recoverable("CODEC_DECODE_FAILED", `Could not decode encoded ${cfg.format} for delivery verification`, {
+          format: cfg.format, stderr: decodedProc.stderr,
+        })
+
+      let decoded: ReturnType<typeof decodeWav>
+      try {
+        decoded = decodeWav(new Uint8Array(readFileSync(decodedPath)))
+      } catch (e) {
+        throw recoverable("CODEC_DECODE_FAILED", "Decoded PCM WAV could not be parsed", {
+          format: cfg.format, actual: e instanceof Error ? e.message.slice(0, 200) : "parse failed",
+        })
+      }
+
+      const timing = timingOf(cfg.frames, sampleRate, channels.length, decoded, cfg.format)
+      const integratedLufs = measureLufs(decoded.channels, decoded.info!.sampleRate)
+      const peakAmp = truePeakAmplitude(decoded.channels)
+      const truePeakDbtp = peakAmp > 0 ? 20 * Math.log10(peakAmp) : null
+      const truePeakOk = truePeakDbtp === null || truePeakDbtp <= cfg.ceilingDbtp
+      const loudnessOk = cfg.targetLufs === undefined ||
+        (integratedLufs !== null && Math.abs(integratedLufs - cfg.targetLufs) <= LUFS_TOLERANCE)
+
+      history.push({
+        attempt,
+        gainDb: round3(gainDb),
+        decodedFrames: decoded.info!.frames,
+        integratedLufs,
+        truePeakDbtp: truePeakDbtp === null ? null : round3(truePeakDbtp),
+        timingOk: timing.ok,
+        loudnessOk,
+        truePeakOk,
+      })
+      lastReport = buildReport({
+        format: cfg.format,
+        extension: cfg.extension,
+        bitrateKbps: cfg.bitrateKbps,
+        sampleRate,
+        channels: channels.length,
+        byteLength: bytes.length,
+        ceilingDbtp: cfg.ceilingDbtp,
+        targetLufs: cfg.targetLufs,
+        gainDb,
+        integratedLufs,
+        truePeakDbtp: truePeakDbtp === null ? null : round3(truePeakDbtp),
+        timing,
+        history,
+      })
+
+      if (!timing.ok)
+        throw recoverable("CODEC_TIMING_MISMATCH", `Decoded ${cfg.format} timing or padding is outside codec bounds`, {
+          expected: { sampleRate, channels: channels.length, frames: [cfg.frames, cfg.frames + timing.maxPaddingFrames] },
+          actual: {
+            sampleRate: timing.decodedSampleRate, channels: timing.decodedChannels, frames: timing.decodedFrames,
+          },
+          report: lastReport,
+          suggestions: ["Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."],
+        })
+      if (cfg.targetLufs !== undefined && integratedLufs === null)
+        throw recoverable("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent, too short, or over two channels)", {
+          expected: `integrated loudness within ±${LUFS_TOLERANCE} LU of ${cfg.targetLufs} LUFS`,
+          actual: "unmeasurable",
+          report: lastReport,
+          suggestions: ["Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs."],
+        })
+
+      if (timing.ok && truePeakOk && loudnessOk)
+        return { bytes, extension: cfg.extension, report: lastReport }
+
+      if (attempt === MAX_CODEC_ATTEMPTS) break
+
+      const lufsCorrection = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
+        ? cfg.targetLufs - integratedLufs : 0
+      const peakCut = truePeakDbtp !== null && !truePeakOk
+        ? (truePeakDbtp - cfg.ceilingDbtp) + PEAK_RETRY_MARGIN_DB : 0
+      let adjustment = peakCut > 0 ? Math.min(lufsCorrection, -peakCut) : lufsCorrection
+      if (!Number.isFinite(adjustment) || Math.abs(adjustment) < 1e-9)
+        adjustment = peakCut > 0 ? -peakCut : 0
+      gainDb = Math.max(-120, Math.min(60, gainDb + adjustment))
+    }
+
+    const report = lastReport!
+    throw recoverable("CODEC_LIMITS_UNMET", `Encoded ${cfg.format} did not meet requested delivery limits after ${MAX_CODEC_ATTEMPTS} attempts`, {
+      expected: {
+        maxTruePeakDbtp: cfg.ceilingDbtp,
+        ...(cfg.targetLufs !== undefined ? { targetLufs: cfg.targetLufs, lufsToleranceLu: LUFS_TOLERANCE } : {}),
+      },
+      actual: {
+        truePeakDbtp: report.truePeakDbtp,
+        integratedLufs: report.integratedLufs,
+        lufsDelta: report.lufsDelta,
+      },
+      report,
+      suggestions: [
+        "Lower the loudness target, loosen ceilingDbtp, or master/limit the source before encoding.",
+        "Do not publish the deliverable: no verified bytes were returned.",
+      ],
+    })
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+}
