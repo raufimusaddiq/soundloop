@@ -448,8 +448,8 @@ state hashes, missing id/type/plugin.
   CC/pitch bend only for controllers that implement `IMidiMapping`. macOS
   bundles are unverified: the host loads `Contents/MacOS/<name>` and calls
   `ModuleEntry` only when exported; it does not call `bundleEntry`/`bundleExit`.
-  The bundled test plugins have
-  been exercised on Windows x64/MSVC and Linux x64/GCC, not every third-party plugin.
+  The Rust hosts and bundled test plugins have been exercised on Linux x64
+  with rustc 1.93.1. Windows x64 runtime behavior remains unverified.
 - For CLAP layouts see [Hosted CLAP surface](#hosted-clap-surface).
   Note outputs are reported but not connected. CLAP preset discovery and
   load use `plugins.presets` and `plugins.presetLoad`.

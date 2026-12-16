@@ -838,7 +838,7 @@ separate multiple directories in `SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH`,
 `scan-plugins <dir...>` once from the source checkout with the same
 `SOUNDLOOP_HOME` to build the hosts.
 
-CI (`.github/workflows/ci.yml`) runs on Ubuntu (GCC) and Windows (MSVC) with
+The CI workflow (`.github/workflows/ci.yml`) is configured for Ubuntu (GCC) and Windows (MSVC) with
 Bun 1.4.5 and rustc 1.93.1: typecheck, a native toolchain check
 (`.github/scripts/native-ci.ts`), the property tests, Tear models at 100 runs,
 CLAP/VST3 crash and timeout isolation, and a standalone CLI build and smoke test.
