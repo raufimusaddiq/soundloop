@@ -110,6 +110,10 @@ describe("SMPTE drop/non-drop timecode", () => {
     expect(formatTimecode(12, "24/1")).toBe("00:00:00:12")
     expect(formatTimecode(sampleToFrame(frameToSample(12, "24000/1001"), "24000/1001"), "24000/1001")).toBe("00:00:00:12")
     expect(() => parseTimecode("00:00:00;00", "24/1")).toThrow(/drop-frame/)
+    expect(() => parseTimecode("00:00:00;00", "30/1")).toThrow(/drop-frame/)
+    expect(() => parseTimecode("00:00:00;00", "60/1")).toThrow(/drop-frame/)
+    expect(() => formatTimecode(0, "30/1", true)).toThrow(/drop-frame/)
+    expect(() => formatTimecode(0, "60/1", true)).toThrow(/drop-frame/)
     expect(() => parseTimecode("00:01:00;00", "30000/1001")).toThrow(/invalid drop-frame/)
     expect(() => parseTimecode("00:01:00;01", "30000/1001")).toThrow(/invalid drop-frame/)
     expect(parseTimecode("00:01:00;02", "30000/1001")).toMatchObject({ frames: 1800, dropFrame: true, nominalFps: 30 })
@@ -134,6 +138,22 @@ describe("SMPTE drop/non-drop timecode", () => {
     expect(formatTimecode(dayDrop, "30000/1001", true)).toBe("00:00:00;00")
     expect(() => parseTimecode("23:59:59;30", "30000/1001")).toThrow(/out of range/)
     expect(() => parseTimecode("23:59:60;00", "30000/1001")).toThrow(/out of range/)
+  })
+
+  test("SMPTE labels are reversible through 2-digit nominal rates and reject nominal >100", () => {
+    expect(formatTimecode(99, "100/1")).toBe("00:00:00:99")
+    expect(timecodeToFrames("00:00:00:99", "100/1")).toBe(99)
+    expect(formatTimecode(100, "100/1")).toBe("00:00:01:00")
+    expect(timecodeToFrames("00:00:01:00", "100/1")).toBe(100)
+    for (const fps of ["30000/1001", "60000/1001", "24000/1001", "24/1", "25/1", "100/1"]) {
+      const drop = fps === "30000/1001" || fps === "60000/1001"
+      const frames = drop ? timecodeToFrames("01:00:00;00", fps) : timecodeToFrames("01:00:00:00", fps)
+      expect(timecodeToFrames(formatTimecode(frames, fps, drop), fps)).toBe(frames)
+    }
+    expect(parseRate("120/1")).toEqual({ num: 120, den: 1 }) // conversions still allow Baku <=240
+    expect(() => formatTimecode(0, "120/1")).toThrow(/nominal rate/)
+    expect(() => parseTimecode("00:00:00:00", "120/1")).toThrow(/nominal rate/)
+    expect(() => parseTimecode("00:00:00;00", "120000/1001")).toThrow(/nominal rate/)
   })
 
   propTest("non-drop labels round-trip for integer-nominal rates", property(
@@ -385,6 +405,8 @@ describe("filmHandoff", () => {
     for (const [args, ids, frames] of bad)
       expect(() => filmHandoff(score, "r", ids as string[], frames as number, args as Record<string, unknown>)).toThrow()
     expect(() => filmHandoff(score, "", ["master"], 24, {})).toThrow(/revision/)
+    expect(() => filmHandoff(score, "r", ["master"], 24, { fps: "30/1", startTimecode: "00:00:00;00" })).toThrow(/drop-frame/)
+    expect(() => filmHandoff(score, "r", ["master"], 24, { fps: "120/1" })).toThrow(/nominal rate/)
   })
 
   propTest("handoff preserves audio samples, derives ceil picture span, and keeps ops safe/stable", property(

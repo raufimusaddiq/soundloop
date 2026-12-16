@@ -25,7 +25,7 @@ export interface FilmCue {
   tick: number
   /** Absolute Baku timeline sample of the cue, including startTimecode placement. */
   sample: number
-  /** Absolute Baku timeline picture frame of the cue, including placement. */
+  /** Nearest absolute Baku timeline picture frame (sampleToFrame rounding), including placement. */
   frame: number
   timecode: string
 }
@@ -162,10 +162,11 @@ function smpteInfo(rate: FilmRate): { nominal: number; dropFrames: number; fract
     nominal = scaled / divisor
     fractional = true
   }
-  if (nominal < 1n || nominal > 240n)
-    throw Error(`fps ${rate.num}/${rate.den} has unsupported SMPTE nominal rate`)
+  if (nominal < 1n || nominal > 100n)
+    throw Error(`fps ${rate.num}/${rate.den} has unsupported SMPTE nominal rate 1..100`)
   const n = Number(nominal)
-  const dropFrames = n >= 30 && n % 30 === 0 ? n / 15 : 0
+  // SMPTE drop-frame exists only for 29.97 (30000/1001) and 59.94 (60000/1001).
+  const dropFrames = fractional && (n === 30 || n === 60) ? n / 15 : 0
   return { nominal: n, dropFrames, fractional }
 }
 
@@ -218,7 +219,7 @@ export function formatTimecode(
   const rate = parseRate(fps)
   const info = smpteInfo(rate)
   if (dropFrame && !info.dropFrames)
-    throw Error(`drop-frame timecode needs a 30/60 fps rate, got ${rate.num}/${rate.den}`)
+    throw Error(`drop-frame timecode needs 30000/1001 or 60000/1001, got ${rate.num}/${rate.den}`)
   const frames = toBigInt(frameNumber, "timecode frame")
   if (frames < 0n) throw RangeError("timecode frame must be non-negative")
   const n = BigInt(info.nominal)
@@ -269,7 +270,7 @@ export function parseTimecode(text: string, fps: string | FilmRate = DEFAULT_FPS
   if (h > 23 || min > 59 || sec > 59 || ff >= info.nominal)
     throw Error(`timecode out of range for ${info.nominal} fps: ${JSON.stringify(text)}`)
   if (dropFrame && !info.dropFrames)
-    throw Error(`drop-frame timecode needs a 30/60 fps rate, got ${rate.num}/${rate.den}`)
+    throw Error(`drop-frame timecode needs 30000/1001 or 60000/1001, got ${rate.num}/${rate.den}`)
   const n = BigInt(info.nominal)
   let frames = n * 3600n * BigInt(h) + n * 60n * BigInt(min) + n * BigInt(sec) + BigInt(ff)
   if (dropFrame) {
