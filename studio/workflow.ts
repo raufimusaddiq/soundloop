@@ -11,9 +11,9 @@ export const stages = [
   { tool: "bounce", purpose: "Render the full master from frame zero after preflight", optional: ["plan", "mix"] },
   { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together. sectionBars entries may be {bar, role} (breakdown/outro/intro/drop/bridge/chorus); quiet roles suppress lift warnings. compare accepts a/b aliases and summaryOnly.",
     includes: reviewChecks,
-    optional: ["impact", "transients", "phase", "masking", "audibility", "vocalSpace", "contribution", "audition", "compare"] },
+    optional: ["impact", "transients", "phase", "masking", "audibility", "vocalSpace", "vocal", "contribution", "audition", "compare", "reference"] },
   { tool: "verify", purpose: "Check the reviewed WAV against delivery limits including a peak ceiling" },
-  { tool: "deliver", purpose: "Check readiness and return the existing master by ID" },
+  { tool: "deliver", purpose: "Check readiness and return the existing master by ID", optional: ["pack", "dawproject"] },
 ]
 
 // A creative loop distinct from the four mandatory evidence markers.

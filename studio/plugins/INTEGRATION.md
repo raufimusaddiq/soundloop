@@ -1,19 +1,15 @@
-# Soundloop plugin layer (Phase 4) — integration guide
-
-Everything lives under `studio/plugins/**`; no existing file was modified.
-The layer exposes an integration API that the session/mixer/bounce/CLI/MCP
-owners wire in.
+# Soundloop plugin integration
 
 ## Architecture
 
 ```text
 main thread (Bun)                      worker thread                child process
 Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-host (C)
-  Atomics.wait/notify     bridge          Bun.spawn        newline JSON   dlopen(clap)
-                                          child process    + binary audio  CLAP plugin
+  Atomics.wait/notify     bridge          Bun.spawn        newline JSON   or vst3-host (C++)
+                                          child process    + binary audio  native plugin
 ```
 
-- One `clap-host` process **and** one worker thread per plugin device instance.
+- One native host process **and** one worker thread per plugin device instance.
   A crash or hang kills only that child; the Bun process and other plugins survive.
 - Control messages are newline-delimited JSON. Plugin state is bounded by
   `STATE_MAX_BYTES = 64 MiB` raw. States up to `STATE_INLINE_MAX = 256 KiB`
@@ -154,14 +150,14 @@ license included at `vendor/clap/LICENSE`.
 ### Build & scan
 
 ```ts
-import { buildPlugins, hasCCompiler } from "./plugins/build.ts"
+import { buildPlugins, defaultHostPath, hasCCompiler } from "./plugins/build.ts"
 import { scanPlugins, readInventory, listPlugins } from "./plugins/scan.ts"
 
 if (hasCCompiler()) buildPlugins()                 // default .soundloop/plugins-build
 const inv = await scanPlugins({                     // writes .soundloop/plugins/inventory.json atomically
   hostPath: defaultHostPath(),                     // optional (clap-host / clap-host.exe)
   extraDirs: [],                                   // extra CLAP dirs (OS defaults + CLAP_PATH split by path.delimiter)
-  trustedRoots: [],                                // optional extra constraint; default = search dirs
+  // trustedRoots: [trustedDir],                   // optional extra constraint; default = search dirs
   timeoutMs: 2000,
 })
 const page = listPlugins(inv, { query: "synth", format: "clap", kind: "instrument", offset: 0, limit: 50 })
@@ -389,33 +385,6 @@ state hashes, missing id/type/plugin.
 - `PluginDeviceOptions` adds `inventory?`, `pinnedDigest?`, `trustedRoots?`, `startupTimeoutMs?`; `PluginWorkerOptions` adds `trustedRoots?`, `startupTimeoutMs?`; `PluginRuntimeOptions` adds `trustedRoots?`.
 - Host/Mixer must pass score `binaryDigest` as `pinnedDigest` (or call `resolveVerified`/`openPinned` with `inventory` + `trustedRoots`) and use `describePluginAll` for full param validation/readonly enforcement instead of paged `describePlugin`.
 
-## What the integrator must change (not touched here)
-
-Because of workstream file ownership, these hooks were intentionally left out:
-
-1. **`studio/types.ts` / score schema**: allow `type: "plugin"` devices
-   (`plugin`, `version`, `params`, `state`) and store plugin params as string
-   keys; call `validatePluginDevice` during score validation.
-2. **`studio/bounce.ts` / `studio/devices.ts`**: device creation currently goes
-   through `createDevice(gd.type, gd.params, sr)` and `describe(gd.type)`. For
-   `gd.type === "plugin"`, resolve the inventory entry for `gd.plugin` and
-   call `createPluginDevice(entry, gd.params as Record<string, number>, sr,
-   { deviceId: gd.id, state: resolvedStateBase64 })`. Use the returned device's
-   `describeParams()` for automation specs (instead of `describe(gd.type)`),
-   map `unit:"normalized"` via `automationToNative`, and dispose devices when
-   the bounce finishes. Instrument detection in `chainInstrument` /
-   `buildStates` must treat plugin entries with `kind:"instrument"` as
-   instruments (and skip the default stock instrument).
-3. **`studio/mixer.ts`**: `compileGraph`/`validateMix` currently reject unknown
-   device types; accept `"plugin"` devices when their inventory entry exists
-   and report missing plugins by ID (never substitute silently). Use
-   `entry.latency` / `dev.latency` for path latency compensation.
-4. **`studio/mcp.ts` / `studio/cli.ts`**: add ops `plugins.list`,
-   `plugins.describe`, `plugins.scan`, `plugins.state`, `plugins.freeze`,
-   backed by the exported functions above. Keep paths host-side only; agents
-   see IDs/param IDs. Project lock entries can be derived from
-   `entry.binaryDigest` + `entry.version`.
-
 ## Not implemented / limitations
 
 - LV2 is a detection + `UNSUPPORTED` adapter only (no lilv).
@@ -424,17 +393,12 @@ Because of workstream file ownership, these hooks were intentionally left out:
   units/programs/preset load, no sample-size 64, one main stereo/mono bus per
   direction (aux/side-chain buses stay inactive), events only on event bus 0,
   CC/pitch bend only for controllers that implement `IMidiMapping`. macOS
-  bundles (`bundleEntry`) and the Makefile VST3 targets are untested here
-  (verified on Windows x64 / MSVC only).
-- Host accepts at most one main audio input and one main output port, mono or
-  stereo; extra audio ports (e.g. sidechain), >2 channels, or missing outputs
-  are rejected as unsupported at scan and activation. Note outputs are reported
-  but not connected.
-- Plugin state is capped at 4 MiB raw (base64 on the wire) in both save and
-  load directions.
-- Only `params`, `state`, `latency`, `audio-ports`, `note-ports` and existence
-  of `tail` are hosted; no GUI, no host-side params/log extensions, no
-  preset discovery, no variable block sizes beyond 1..4096.
+  bundles (`bundleEntry`) are unverified. The bundled test plugins have
+  been exercised on Windows x64/MSVC and Linux x64/GCC, not every third-party plugin.
+- For CLAP layouts see [Hosted CLAP surface](#hosted-clap-surface).
+  Note outputs are reported but not connected. CLAP preset discovery and
+  load use `plugins.presets` and `plugins.presetLoad`.
+- State transfer is capped at 64 MiB; large states use temporary files.
 - No rlimits / network sandbox on the child yet (process isolation + per-block
   timeout + SIGKILL only).
 - `determinismCheck` renders fresh devices; arbitrary plugin nondeterminism is

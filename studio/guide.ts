@@ -2,6 +2,26 @@
 // filesystem access, reference audio or genre-specific defaults.
 import { closest, recoverable } from "./errors.ts"
 export const topics = {
+  timeline: {
+    question: "Which score positions should follow tempo and which should stay fixed?",
+    actions: [
+      "Start with schema. Set tempoMap, meterMap and sections on the score. Use music.barTick(bar,score) for meter-aware bar positions; music.bar assumes 4/4.",
+      "In audioClips, anchor.tick follows musical time and anchor.frame stays at a fixed audio frame. Check comping, crossfades and warp before consolidate bakes a frame-anchored clip.",
+      "Use transport.swap in a persistent MCP session for live preview. Check transport.status and compare the same bars in a bounce. Offline rendering needs no playback device.",
+    ],
+    evidence: "Check bar boundaries, clip extents and release tails in plan, fingerprint and review. Use exact frame limits for timed deliveries.",
+    tools: ["schema", "plan", "consolidate", "transport.swap", "transport.status", "fingerprint"],
+  },
+  plugins: {
+    question: "Which devices can this host actually run?",
+    actions: [
+      "Check lab.plugins.installed before use. CLAP and VST3 run in separate native workers. LV2 is discovery only. Only use external devices when permitted.",
+      "Use plugins.scan then plugins.list. Select a supported ID and inspect parameter IDs with plugins.describe. Pin binaryDigest; plugin paths stay on the host.",
+      "Capture settings with plugins.state. For repeatable handoff, freeze the track and compare the result before packing. A scan does not prove deterministic playback.",
+    ],
+    evidence: "Check the current inventory, native hosts and ensure results. A .dawproject cannot reproduce arbitrary third-party device state; include stems.",
+    tools: ["lab", "plugins.scan", "plugins.list", "plugins.describe", "plugins.state", "ensure", "freeze", "thaw"],
+  },
   brief: {
     question: "What should the listener notice, and when?",
     actions: [
@@ -15,6 +35,7 @@ export const topics = {
     question: "Does the instrument keep its identity across its intended range?",
     actions: [
       "Separate excitation, resonance and radiation. With probe, compare isolated notes at different pitches and velocities. Leave gaps for release.",
+      "For stereo DSP return [left,right] from voice. For wavetable synthesis declare tables and use readTable or readTable2D. For authorized sample material, stock.multisampler supports SFZ and locked packs.",
       "Test coupledBody with coupling zero and then enabled. Compare source and body decay. Vary drive separately to hear or measure material-dependent pitch shifts.",
       "Compare fundamental and upper partial energy early and late. A peak moving with pitch suggests a harmonic; a fixed peak suggests a body mode. Confirm with an impulse before changing damping.",
       "Vary one control at a time. Inspect DC and peak before preview gain. Use whiteNoise() for centered excitation; legacy noise() is negative-only.",
@@ -47,11 +68,11 @@ export const topics = {
     question: "Where can a voice fit without sacrificing the arrangement?",
     actions: [
       "Run vocalSpace on an instrumental WAV over the verse and hook. Set lowHz/highHz to suit the voice. Compare absolute center level as well as the share of energy in the center.",
-      "For actual vocal masking supply a separate aligned vocalAudio WAV ID at intended mix gain. Without it the result measures occupancy, not intelligibility.",
+      "For vocal masking supply a separate aligned vocalAudio WAV ID at intended mix gain. Without it the result measures occupancy, not intelligibility. Use vocal with audio and bed for sibilance, pitch and masking estimates.",
       "Inspect mix and audibility for the busiest windows. Compare a changed voicing, timing, placement or send before applying broad EQ.",
     ],
     evidence: "Use the same bar range and playback level. vocalSpace timestamps are relative to that selection. Null indicates missing signal or no isolated vocal.",
-    tools: ["vocalSpace", "mix", "audibility", "contribution", "audition"],
+    tools: ["vocalSpace", "vocal", "mix", "audibility", "contribution", "audition"],
   },
   layering: {
     question: "Which parts add a new line, color, pulse or depth?",
@@ -91,9 +112,10 @@ export const topics = {
       "Read review.findings in order. Inspect the named time windows, the log spectrogram or numeric band timeline, and the waveform envelope.",
       "If audio input is available, audition the passage. Otherwise use measured evidence, mark listening unknown and leave subjective judgments open.",
       "Compare at matched loudness, revise one cause, repeat on the new revision. Record intentional tradeoffs. Verify the final file against delivery limits.",
+      "When given a reference, use reference with the two WAV IDs. Treat differences as questions about intent, not an instruction to copy the reference.",
     ],
     evidence: "Technical readiness and a separate creative assessment. A receipt cannot certify taste or listening.",
-    tools: ["review", "audition", "compare", "verify", "status", "deliver"],
+    tools: ["review", "audition", "compare", "reference", "verify", "status", "deliver"],
   },
   delivery: {
     question: "Is this exact file technically ready, and what remains a listening judgment?",
@@ -101,9 +123,10 @@ export const topics = {
       "Master only when the mix serves the brief. If the revision changes, preflight and render the whole final master again.",
       "Review the returned WAV ID. Verify the agreed peak ceiling, duration, loudness and ending. Inspect unknown limits, don't silently relax them.",
       "Use status and deliver with the same ID. Report the file, intentional tradeoffs and whether anyone heard it.",
+      "For editable Soundloop recall use pack. For transfer to another DAW use dawproject with includeStems when audio clips or non-portable device processing matter. Report skipped lanes.",
     ],
     evidence: "deliver.ready covers the engineering checks only. creative.listening is unknown unless a listener independently confirms it.",
-    tools: ["master", "preflight", "bounce", "review", "verify", "status", "deliver"],
+    tools: ["master", "preflight", "bounce", "review", "verify", "status", "deliver", "dawproject", "pack"],
   },
   metrics: {
     question: "What do the numbers mean?",

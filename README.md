@@ -18,8 +18,9 @@ bun run soundloop help probe
 
 Use `bun run soundloop <command>` or build `artifacts/soundloop` with
 `bun run build:cli`. For MCP, run `bun studio/cli.ts mcp` over stdio.
-Sessions live in `.soundloop/` by default. CLAP processing requires the
-[native host](REFERENCE.md#capabilities-and-limits). VST3 and LV2 are discovery-only.
+Sessions live in `.soundloop/` by default. CLAP and VST3 processing require
+their [native hosts](REFERENCE.md#capabilities-and-limits); LV2 is discovery-only.
+Run `bun run soundloop lab` to check local availability.
 
 ## Prompt for your agent
 
@@ -56,3 +57,4 @@ or artifact ID, editable session and revision, and a short listening guide.
 - [Instrument modeling](studio/dsp/README.md#modeling-and-space) · [Perceptual analysis](REFERENCE.md#perceptual-analysis)
 - [Rules, section intent and error recovery](REFERENCE.md#rules-section-intent-and-error-recovery)
 - [Agent skill and playbooks](skills/soundloop/SKILL.md) · [Development and tests](REFERENCE.md#develop-and-export-midi)
+- [Native dependencies and licenses](THIRD_PARTY.md)

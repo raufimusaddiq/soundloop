@@ -12,8 +12,8 @@ level-matched previews.
 ## Tool calls
 
 1. `device {}` lists all stock device types with one-line summaries and param
-   names. Plugin hosting is CLAP-only: VST3/LV2 entries are detected and
-   reported `UNSUPPORTED` (no processing backend).
+   names. CLAP and VST3 require their native hosts. Check `lab` and the
+   scanned status of the actual device; LV2 is discovery-only.
    `plugins.scan` roots come from host configuration (e.g.
    `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command), not path
    arguments; query plugins by ID with `plugins.list`/`plugins.describe`,
@@ -27,6 +27,10 @@ level-matched previews.
    uses `dsl` (compile-check) with `patches`/`patch` as technique references;
    `generate` creates original one-shots, wavetables and impulse responses.
    Save/reuse device designs with `preset.save`/`preset.list`/`preset.apply`.
+   For stereo synthesis `voice()` can return `[left,right]`; declare
+   `tables` and use `readTable`/`readTable2D` for wavetable DSP.
+   `stock.multisampler` supports an SFZ, preset or locked instrument pack.
+   Only use sample material and plugins permitted by the brief.
 3. Snapshot the current patch (`snapshot` then `restore` by name); load a
    different patch via `script`/`edit` against one base revision, leaving
    project automation lanes intact unless intentionally changed (`schema` has

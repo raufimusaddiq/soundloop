@@ -16,13 +16,18 @@ two-bar preview.
    `revision` for head; it returns `{revision, score}`).
 2. Check inventory with `packages`; install pinned artifacts with `install`,
    then lock them with `ensure` (offline afterwards; report gaps, do not guess).
-   Plugin hosting is CLAP-only (VST3/LV2 report `UNSUPPORTED`); `plugins.list`/
+   Use `lab` to check for CLAP and VST3 hosts. LV2 is discovery-only. `plugins.list`/
    `plugins.describe` query the host-configured scan inventory (roots come from
    host config such as `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins`
    command, never path arguments). Otherwise use stock devices from `device`
    or custom `dsl` sources checked with `dsl`.
 3. Set tempo and meter on the score. Bars start at 1; 960 ticks per quarter;
-   ranges exclude the end.
+   ranges exclude the end. For variable timing supply `tempoMap` and
+   `meterMap` at creation. `music.barTick(bar,score)` follows the meter,
+   while `music.bar(bar)` assumes 4/4. Declare authored `sections` if known.
+   Use `audioClips` for imported takes: frame anchors stay fixed, tick
+   anchors follow tempo. Check comp lanes, fades and warp before using
+   `consolidate`, which bakes the clip layer into a frame-anchored asset.
 4. Draft a motif as a pattern: notes with `id`, `at` (ticks, pattern-relative),
    positive `duration`, `pitch` 0–127 (C4 = 60), `velocity` 1–127. Call
    `schema` for the exact entity fields; unknown fields are rejected.

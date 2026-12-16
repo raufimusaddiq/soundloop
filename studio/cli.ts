@@ -42,7 +42,7 @@ function bareField(command: string) {
   if (Object.hasOwn(BARE, command)) return BARE[command]
   if (!Object.hasOwn(tools, command)) return
   const required = tools[command].inputSchema.required as string[]
-  return required.length === 1 && required[0] === "session" ? "session" : undefined
+  return required.length === 1 && required[0] === "session" && !tools[command].inputSchema.allOf ? "session" : undefined
 }
 
 const help = `soundloop <command> [JSON | @file.json | --file file.json | - | --stdin | bare-word]

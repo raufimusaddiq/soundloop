@@ -22,8 +22,8 @@ the full score and for `script`'s `{replace, remove, bpm}` return value;
 unknown fields are rejected. The host stores sessions under `.soundloop/` or
 `SOUNDLOOP_HOME`. Run `bun run build:cli` for a standalone `artifacts/soundloop`
 with the DSP library and plugin bridge worker embedded (`artifacts/soundloop.exe`
-on Windows). CLAP processing also requires the native `clap-host` executable
-(`clap-host.exe` on Windows) in `$SOUNDLOOP_HOME/plugins-build/`
+on Windows). CLAP and VST3 processing use separate native executables,
+`clap-host` and `vst3-host` (add `.exe` on Windows), in `$SOUNDLOOP_HOME/plugins-build/`
 (default `.soundloop/plugins-build/`). `soundloop help` and `soundloop help <command>` list usage.
 
 Shared CLI/MCP tools accept CLI requests as inline JSON,
@@ -51,7 +51,7 @@ a file or stdin instead of command-line JSON (this applies to the single-quoted
 examples below, including `review` with a `source` rubric):
 
 ```powershell
-'{"session":"ID","audio":"WAV"}' | soundloop device -
+'{"type":"stock.eq"}' | soundloop device -
 soundloop device --file req.json
 ```
 
@@ -95,8 +95,9 @@ soundloop guide metrics
 soundloop review '{"session":"ID","audio":"WAV","textOnly":true,"source":"return review.findings.map(f=>f.id)"}'
 ```
 
-Guide topics: `brief`, `synthesis`, `performance`, `layering`, `spatial`,
-`mixing`, `evaluation`, `delivery` and `metrics`. Each gives a question,
+Guide topics: `brief`, `timeline`, `plugins`, `synthesis`, `performance`,
+`drums`, `vocals`, `layering`, `spatial`, `mixing`, `evaluation`,
+`delivery` and `metrics`. Each gives a question,
 actions, evidence to inspect and the next tools. MCP `textOnly:true` omits
 media attachments on `probe`, `sheet`, `review`, `audition` and
 `contribution`. Measurements and artifact IDs are unchanged. CLI JSON is
@@ -156,9 +157,9 @@ high->low, `music.voiceLead(chords)` picks the smoothest voicing per chord, and
 `music.phrase(notes)` shapes a line (dynamic arc, accents, closing breath).
 `music.barTick(bar, score)` is the meterMap-aware `music.bar`: with a 4/4 -> 3/4 -> 4/4
 `meterMap` it returns the true tick of any bar (`music.bar` stays 4/4 only).
-Sections accept `expectLift: false` (or a lower `energyTarget` than the previous
-section, or role `bridge`) to mark an intentional pullback; `impact`, `review`
-and `critique` then skip lift/attack-lift warnings there.
+Use `sections` to describe roles, `expectLift:false` for a deliberate
+pullback and `sectionIntents` for specific expectations. See [the rule
+reference](#rules-section-intent-and-error-recovery).
 
 ```sh
 soundloop layers '{"session":"ID","fromBar":1,"untilBar":3}'
@@ -441,8 +442,13 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 - `device {}` lists every stock device type with a summary and param names;
   `device {"type":"stock.delay"}` returns ranges, defaults, units and meters.
   Unknown types fail with `UNKNOWN_DEVICE`.
-- Plugin hosting is CLAP-only. VST3 and LV2 are detected and reported
-  `UNSUPPORTED`; installing a compiler or `lilv` alone does not enable processing.
+- The out-of-process **CLAP** host needs a C compiler to build. **VST3**
+  needs a C++17 toolchain and the sibling `vst3-host` binary. Without it,
+  VST3 bundles are discovery-only. LV2 is always discovery-only. Check `lab`
+  for installed hosts, then scan and check each inventory entry before use.
+  VST3 supports one mono/stereo main bus in each direction, no plugin GUI or
+  native preset loading. See [plugin integration](studio/plugins/INTEGRATION.md)
+  and [native source provenance](THIRD_PARTY.md).
   `plugins.scan` roots are configured by the host, e.g.
   `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command (not path
   arguments from agent tools); agents see plugin IDs, never paths.
@@ -470,11 +476,9 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   working unchanged. `mix`, `timbre`, `palette`,
   `critique` and `master` provide one-call mix analysis, timbre
   fingerprints/similarity, the craft checklist and loudness assist.
-  `master` is a cached-premaster multi-pass loudness assist: it bounces
-  `premaster` once and reuses it across iterations. All of
-  `tempoMap`/`meterMap`/`sections` are honored by bar- and tick-based
-  analysis (review, critique, preflight, layers), and scores support up to
-  128 tracks. There are 22 stock device types (`device {}` lists them),
+  `master` reuses a pre-limiter capture when possible. Always verify the
+  exported WAV. `tempoMap`, `meterMap` and `sections` describe timing and
+  structure on scores of up to 128 tracks. `device {}` lists stock processors,
   including `stock.filter`, `stock.flanger`, `stock.phaser` and
   `stock.convolver`; `stock.synth` v2 adds `filter`/`flanger`/`phaser`
   sections. Voice-mode DSP supports stereo `voice()` (`[outL,outR]`),
@@ -530,18 +534,16 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 - The MCP server returns `structuredContent` alongside text content in
   `tools/call` results and rejects request lines over 8 MiB with JSON-RPC
   error `-32600`.
-- `monitor ID 9 17` is an opt-in loop preview via `aplay`, `paplay` or `ffplay`
-  (use `ffplay` on Windows/macOS). `audition --play` also supports `afplay`,
-  `pw-play` and a built-in Windows PowerShell MediaPlayer fallback. It prepares
-  committed revisions in advance, not a native low-latency audio callback.
-  Neither playback nor DSP output has passed audio acceptance tests yet.
+- `monitor ID 9 17` previews a rendered loop. The native miniaudio daemon
+  handles playback when available, with a player fallback. Use a persistent
+  MCP connection for `transport.swap`, `transport.play`, `transport.seek`,
+  `transport.loop` and `transport.status`; separate CLI invocations cannot
+  share an in-process transport. Offline `bounce` needs no playback hardware.
 - `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog (see
   `studio/packages.ts`). Installation caches digest-checked artifacts, not
   arbitrary executable code. There is no hosted catalog bundled here.
-- `engine` reports UAPMD binaries on PATH. The adapter targets existing UAPMD
-  projects. Full native sequencing, VST3/LV2 hosting, live transport and
-  cross-platform device integration are pending; CLAP hosting is the
-  delivered plugin path.
+- `engine` reports UAPMD binaries on PATH. For the built-in native plugin
+  hosts use `lab`, `plugins.scan` and `plugins.list` instead.
 
 ## Audio clips, comping and warp
 
@@ -623,20 +625,22 @@ and MIDI example need no audio device or FFmpeg. The full suite compiles the
 native CLAP host and local CLAP fixtures using GCC/Clang on Linux/macOS or
 Visual Studio C++ Build Tools (MSVC `cl.exe`, auto-detected via `vswhere`),
 MinGW GCC, or Clang on Windows. On Windows, separate multiple directories in
-`SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH` and `LV2_PATH` with `;` (instead of `:`).
+`SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH`, `VST3_PATH` and `LV2_PATH` with `;` (instead of `:`).
 `bun run test:tear` runs Tear's
 properties through its Bun adapter, then discovers `*.tear.ts` models and runs
 100 trials each. `bun run test:tear:faults` separately checks worker isolation
-using deliberately crashing and hanging CLAP fixtures. For a model failure, run the printed
+using deliberately crashing and hanging CLAP and, when available, VST3 fixtures. For a model failure, run the printed
 replay command with `bunx tear` and append `--twice` to check reproducibility.
 
 Edit `studio/house.js`
 to change the kick and bass patterns. The host validates the score, expands
 clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
-The first slice uses constant integer BPM, 4/4, 960 ticks per quarter and
-one channel per track. MIDI export is limited to 16 tracks (`MIDI_TRACK_LIMIT`
+The default grid is 4/4 at `bpm`, 960 ticks per quarter. Use `tempoMap`
+and `meterMap` for changes. MIDI export is limited to 16 tracks (`MIDI_TRACK_LIMIT`
 names the count; channels never wrap); scores themselves hold up to 128 tracks.
-Same-pitch overlaps on a track are rejected.
+Same-pitch overlaps require explicit overlap or sustain handling. MIDI 1
+controllers are channel-wide: use separate tracks for independently bent
+voices. For exact playback of expressive scores, export WAV and `pack`.
 
 ## Export to a DAW (.dawproject) and compiled DSP kernels
 

@@ -22,7 +22,7 @@ import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
 import { decodePack, loadInstrument, type Instrument } from "./sfz.ts"
-import { buildPlugins, hasCCompiler } from "./plugins/build.ts"
+import { buildPlugins, hasCCompiler, hostPathFor } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { describePlugin, describePluginAll, describePresets, loadPluginPreset } from "./plugins/describe.ts"
 import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
@@ -69,6 +69,7 @@ const INTENT_NAMES = [...INTENTS, ...Object.keys(INTENT_ALIASES)].join("|")
 function tool(description: string, fields: Schema = {}): McpTool {
   const properties = Object.fromEntries(Object.entries(fields).map(([k, type]) =>
     [k.replace(/\?$/, ""), type === "integers" ? { type: "array", items: { type: "integer", minimum: 1 } }
+      : k === "sectionBars?" ? sectionBarsSchema
       : type === "array" ? { type, items: { type: "object" } }
       : type === "strings" ? { type: "array", items: { type: "string" } } : { type }]))
   const required = Object.keys(fields).filter(k => !k.endsWith("?"))
@@ -81,6 +82,15 @@ function tool(description: string, fields: Schema = {}): McpTool {
 // enforces this; schema documents it now).
 
 const MAX_TICK = 0x0fffffff
+const sectionBarsSchema = {
+  type: "array", minItems: 1, maxItems: 1024,
+  description: "Ordered section starts including bar 1; entries can be integers or {bar, role}.",
+  items: { anyOf: [
+    { type: "integer", minimum: 1 },
+    { type: "object", required: ["bar"], additionalProperties: false,
+      properties: { bar: { type: "integer", minimum: 1 }, role: { type: "string", pattern: "^[a-z][a-z-]*$" } } },
+  ] },
+}
 const idString = { type: "string", minLength: 1, description: "non-empty unique id" }
 const nodeId = { type: "string", description: "track, bus or return id, or \"premaster\" or \"master\"" }
 const curveSchema = (key: string, lo: number, hi: number) => ({
@@ -205,7 +215,7 @@ const deviceSchema = {
   ],
   properties: {
     id: idString,
-    type: { type: "string", description: "stock device type, \"dsl\" PsychoScript DSP patch, or \"plugin\" CLAP device; call device {} for the catalog" },
+    type: { type: "string", description: "Stock device, dsl (PsychoScript), or plugin (CLAP or VST3). Use device and plugins.list for available IDs." },
     asset: { type: "string", description: "asset id/hash for stock.sampler, stock.convolver IR, or stock.multisampler SFZ text (import with meta.role \"sfz\")" },
     preset: { type: "string", description: "stock.multisampler built-in preset: stock.keys (piano-like, keyswitches C0/C#0) or stock.kit (drums: kick 36, snare 38, closed hat 42 chokes open hat 46)" },
     pack: { type: "string", description: "stock.multisampler: id of an installed instrument-pack that is locked in score.packages (SHA-256 pinned)" },
@@ -468,7 +478,7 @@ export function deviceCatalog() {
   })
   catalog.push({
     type: "plugin", kind: "instrument|effect",
-    summary: "out-of-process CLAP plugin device; params are param IDs from plugins.describe",
+    summary: "Out-of-process CLAP or VST3 device. Check lab for native hosts and plugins.describe for parameter IDs.",
     params: [],
   })
   return catalog
@@ -540,7 +550,7 @@ const critiqueTool: McpTool = {
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: { session: { type: "string" }, revision: { type: "string" },
-      sectionBars: { type: "array", items: { anyOf: [{ type: "integer", minimum: 1 }, { type: "object", properties: { bar: { type: "integer", minimum: 1 }, role: { type: "string" } }, required: ["bar"], additionalProperties: false }] }, description: "Ordered section starts including bar 1; entries may carry {bar, role} (breakdown/outro/intro/drop/bridge/chorus...)" },
+      sectionBars: sectionBarsSchema,
       sectionIntents: { type: "object", additionalProperties: { type: "string" }, description: `Bar → intent (${INTENT_NAMES}), e.g. {"21":"breakdown"}` } },
     required: ["session"],
   },
@@ -564,10 +574,10 @@ const masterTool: McpTool = {
 
 const contributionArgs = { ...bars, "node?": "string", "effect?": "string", "profile?": "string" }
 export const tools: Record<string, McpTool> = {
-  guide: tool("Start here for production decisions. Topics: brief, synthesis, performance, drums, vocals, layering, spatial, mixing, evaluation, delivery, metrics. Use textOnly:true on media tools to omit MCP attachments.", { "topic?": "string" }),
+  guide: tool("Start here for production decisions. Omit topic to discover all topics, including timeline, plugins, vocals and delivery. Use textOnly:true on media tools to omit MCP attachments.", { "topic?": "string" }),
   lab: tool("Instrument lab: physical modeling, expression, spatial DSP, scoring helpers, plugin availability and audition tools."),
   probe: {
-    description: "Read-only device test at session tempo. PsychoScript source + params or ordered stock/DSL/CLAP chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC.",
+    description: "Read-only device test at the session base BPM. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC.",
     inputSchema: { type: "object", additionalProperties: false, required: ["session"], properties: {
       session: idString, revision: idString, source: { type: "string" }, params: deviceSchema.properties.params, tables: tablesSchema, textOnly: { type: "boolean" },
       seconds: { type: "number", minimum: 0.05, maximum: 8 },
@@ -642,7 +652,7 @@ export const tools: Record<string, McpTool> = {
   patches: tool("List built-in DSP patches with header description, character and genres", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
   generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
-  "plugins.scan": tool("Scan host-configured CLAP plugin directories (SOUNDLOOP_PLUGIN_PATH) into the host inventory; paths stay host-side"),
+  "plugins.scan": tool("Scan configured CLAP, VST3 and LV2 roots. Check lab for native hosts and plugins.list for supported entries. LV2 is discovery-only. Paths stay host-side."),
   "plugins.list": tool("List scanned plugins by query, format or kind, paged", { "query?": "string", "kind?": "string", "format?": "string", "offset?": "integer", "limit?": "integer" }),
   "plugins.describe": tool("Describe a plugin's parameters by plugin ID; query filters param id/name/module", { id: "string", "query?": "string", "offset?": "integer", "limit?": "integer" }),
   "plugins.presets": tool("List native CLAP presets of a plugin by plugin ID via CLAP preset discovery; query filters preset names", { id: "string", "query?": "string" }),
@@ -661,6 +671,13 @@ export const tools: Record<string, McpTool> = {
   master: masterTool,
 }
 
+// A schema-validating MCP client must also be able to use the short aliases.
+tools.compare.inputSchema.required = ["session"]
+tools.compare.inputSchema.allOf = [
+  { anyOf: [{ required: ["audio"] }, { required: ["a"] }] },
+  { anyOf: [{ required: ["other"] }, { required: ["b"] }] },
+]
+
 // Shared examples appear in CLI help, describe and MCP tools/list.
 for (const [name, example] of Object.entries({
   phase: { session: "ID", a: "kick", b: "sub", bar: 5 },
@@ -668,6 +685,10 @@ for (const [name, example] of Object.entries({
   audibility: { session: "ID", node: "hall", fromBar: 5, untilBar: 7, profile: "phone" },
   contribution: { session: "ID", effect: "echo", fromBar: 5, untilBar: 7 },
   vocalSpace: { session: "ID", audio: "WAV_ID", fromBar: 1, untilBar: 5, lowHz: 250, highHz: 4000 },
+  vocal: { session: "ID", audio: "VOCAL_ID", bed: "INSTRUMENTAL_ID" },
+  reference: { session: "ID", audio: "WAV_ID", reference: "REFERENCE_ID", summaryOnly: true },
+  dawproject: { session: "ID", includeStems: true },
+  "transport.swap": { session: "ID", fromBar: 1, untilBar: 5, device: "offline" },
   probe: { session: "ID", chain: [{ id: "drum", type: "stock.drum", params: { mode: "kick" } }],
     notes: [{ id: "hit", pitch: 36, velocity: 100, at: 0, duration: 240 }] },
 })) tools[name].inputSchema.examples = [example]
@@ -678,7 +699,7 @@ const typeOf = (v: unknown) => v === null ? "null" : Array.isArray(v) ? "array"
 function argumentShape(name: string) {
   const schema = tools[name].inputSchema
   const properties = schema.properties as Record<string, { type: string; description?: string }>
-  const required = schema.required as string[]
+  const required = name === "compare" ? ["session", "audio", "other"] : schema.required as string[]
   return { properties, required, optional: Object.keys(properties).filter(k => !required.includes(k)) }
 }
 
@@ -890,7 +911,7 @@ function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanR
     return { code: "UNSUPPORTED_FORMAT", message: "VST3 discovery only: vst3-host is not built. Build it (buildPlugins) to process VST3 plugins." }
   }
   if (text.startsWith("LV2 host not built:")) {
-    return { code: "UNSUPPORTED_FORMAT", message: "LV2 discovery only. This build processes CLAP plugins." }
+    return { code: "UNSUPPORTED_FORMAT", message: "LV2 discovery only. Use a supported CLAP or VST3 device." }
   }
   switch (text) {
     case "plugin binary is a broken symlink":
@@ -1803,10 +1824,11 @@ export class Soundloop {
       case "guide": return guide(a.topic as string | undefined)
       case "lab": {
         const entries = this.pluginRuntime().inventory?.plugins ?? []
+        const installed = { clap: existsSync(this.pluginHostPath), vst3: existsSync(hostPathFor("vst3", this.pluginHostPath)) }
         return { modeling, music: MUSIC_HELP, devices: deviceCatalog().map(d => d.type),
-          plugins: { host: "CLAP+VST3", detectionOnly: ["LV2"], scanned: existsSync(this.pluginInventoryPath),
-            nativeHostInstalled: existsSync(this.pluginHostPath),
-            supportedEntries: entries.filter(entry => (entry.format === "clap" || entry.format === "vst3") && entry.status === "ok").length,
+          plugins: { host: "CLAP+VST3", installed, detectionOnly: installed.vst3 ? ["LV2"] : ["VST3", "LV2"], scanned: existsSync(this.pluginInventoryPath),
+            nativeHostInstalled: installed.clap,
+            supportedEntries: entries.filter(entry => entry.format !== "lv2" && installed[entry.format] && entry.status === "ok").length,
             inventoryEntries: entries.length, tools: ["plugins.scan", "plugins.list", "plugins.describe", "plugins.state", "freeze", "thaw"] },
           next: ["dsl", "probe", "script", "layers", "mix", "contribution", "review"] }
       }
