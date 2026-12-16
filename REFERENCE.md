@@ -380,7 +380,7 @@ boost of at least 1 dB when headroom permits. Only measurements from the
 decoded artifact count toward compliance. If loudness stays unmeasurable,
 `CODEC_LUFS_UNMEASURABLE` includes the last report.
 `checks.timing` requires both padding and alignment; each `history` attempt records
-`alignmentOk`. Up to 4 attempts apply gain correction when peak/loudness limits
+`alignmentOk`. Up to 4 primary attempts apply gain correction when peak/loudness limits
 are missed; the peak retry margin starts at 0.1 dB and grows 4× per consecutive peak miss up to 1 dB, while never
 trading the peak ceiling for loudness (when both peak and loudness are too loud,
 the stronger cut is applied). Loudness retries aim at the requested target.
@@ -391,8 +391,12 @@ or cross the predicted loudness minimum. In that case it bisects the
 remaining gain interval. When the initial decode is both too quiet and over peak,
 the solver can also probe this band within the staged-input cap: cutting
 gain alone cannot resolve both errors. Every probe must pass the same
-decoded limits. Lossy peaks can vary nonlinearly, so exhausting four
-attempts means no candidate passed, not that no solution exists. Loudness-only
+decoded limits. If all four attempts fail after a boost overshoots, the
+solver can test up to two previously skipped midpoint gains (six attempts
+total). These come from the predicted loudness band, are never repeated,
+and each undergoes full decoded verification. Peak-only jobs stay capped at
+four attempts. Lossy peaks can vary nonlinearly, so exhausting attempts
+means no candidate passed, not that no solution exists. Loudness-only
 retries track a feasible gain bracket bounded by staged-input gain, decoded
 peak headroom, peak-failing gains and results already too loud/too quiet or
 unmeasurable, stopping early (with fewer than 4 attempts) when the bracket is

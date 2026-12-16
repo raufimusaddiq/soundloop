@@ -103,7 +103,9 @@ export interface VerifiedDelivery {
 }
 
 export const LUFS_TOLERANCE = 0.5
-export const MAX_CODEC_ATTEMPTS = 4
+const PRIMARY_ATTEMPTS = 4
+const MAX_ALTERNATES = 2
+export const MAX_CODEC_ATTEMPTS = PRIMARY_ATTEMPTS + MAX_ALTERNATES
 export const FFMPEG_TIMEOUT_MS = 15_000
 export const AAC_SAMPLE_RATES: readonly number[] = [
   7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
@@ -653,6 +655,11 @@ export async function encodeVerified(
   let gainDb = sourcePeakAmp > 1 ? preattenuationGainDb : 0
   let lastReport: CodecReport | undefined
   const attemptedGains: number[] = []
+  // A measured peak cut and a bisection probe are different bets on a
+  // nonlinear encoder. Try measured cuts first, keeping the skipped probes
+  // for a bounded final pass. Never spend this extra work on peak-only jobs.
+  const alternates: number[] = []
+  const alreadyTried = (gain: number) => attemptedGains.some(g => round3(g) === round3(gain))
   let peakMissStreak = 0
   let nullLoudnessMissStreak = 0
   const hasLoudnessBlock = cfg.frames >= Math.ceil(0.4 * sampleRate)
@@ -846,7 +853,12 @@ export async function encodeVerified(
           suggestions: ["Check the codec encoder/decoder delay handling; do not publish shifted audio."],
         })
 
-      if (attempt === MAX_CODEC_ATTEMPTS) break
+      if (attempt >= PRIMARY_ATTEMPTS) {
+        const probe = alternates.find(g => !alreadyTried(g))
+        if (probe === undefined || attempt === MAX_CODEC_ATTEMPTS) break
+        gainDb = probe
+        continue
+      }
 
       if (!truePeakOk) {
         peakMissStreak++
@@ -892,8 +904,11 @@ export async function encodeVerified(
         nextGainDb = Math.min(gainDb + adjustment, maxStagedGainDb)
         // Use the measured overshoot whenever the cut still fits the
         // loudness band. Bisect only if it would undo too much of a boost.
-        if (boostFloorDb !== undefined && gainDb > boostFloorDb && nextGainDb <= boostFloorDb)
-          nextGainDb = (boostFloorDb + gainDb) / 2
+        if (boostFloorDb !== undefined && gainDb > boostFloorDb) {
+          const midpoint = (boostFloorDb + gainDb) / 2
+          if (nextGainDb <= boostFloorDb) nextGainDb = midpoint
+          else if (alternates.length < MAX_ALTERNATES) alternates.push(midpoint)
+        }
       } else {
         // Loudness-only retries stay inside the feasible gain bracket, the
         // staged-input ceiling and real decoded peak headroom, so an
@@ -929,8 +944,7 @@ export async function encodeVerified(
       nextGainDb = Math.max(MIN_GAIN_DB, Math.min(maxStagedGainDb, nextGainDb))
       // A few thousandths of a dB can matter where peak and LUFS bounds
       // meet. Reject repeats at the precision used by the attempt history.
-      const repeated = attemptedGains.some((g) => round3(g) === round3(nextGainDb))
-      if (!Number.isFinite(nextGainDb) || Math.abs(nextGainDb - gainDb) < 1e-9 || repeated) {
+      if (!Number.isFinite(nextGainDb) || alreadyTried(nextGainDb)) {
         exhaustedGainRange = true
         break
       }

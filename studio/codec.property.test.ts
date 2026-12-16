@@ -734,11 +734,15 @@ for (const [seed, peak, ceilingDbtp, targetLufs] of [
   [877, -16, -11.444, -18.045],
   [54321, -16, -11.044, -18.076],
   [54321, -16, -10.948, -18.076],
+  [999, -12, -8.075, -15.238],
+  [1234, -16, -11.906, -19.231],
 ]) {
-  realTest(`MP3 handles nonlinear near-ceiling peaks (noise seed ${seed})`, async () => {
+  realTest(`MP3 handles nonlinear peaks (seed ${seed}, ceiling ${ceilingDbtp} dBTP)`, async () => {
     const x = broadbandNoise(peak, seed)
     const { report } = await encodeVerified([x], SR, opts({ format: "mp3", ceilingDbtp, targetLufs }))
     expect(report.history[0].loudnessOk).toBe(false)
+    expect(new Set(report.history.map(h => h.gainDb)).size).toBe(report.attempts)
+    expect(report.checks).toEqual({ truePeak: true, loudness: true, timing: true })
     expect(report.integratedLufs).not.toBeNull()
     expect(report.truePeakDbtp).not.toBeNull()
     expect(report.truePeakDbtp!).toBeLessThanOrEqual(ceilingDbtp)
