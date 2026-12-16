@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
-import { impact, masking, phase, transients, translation } from "./listening.ts"
+import { impact, masking, phase, PHASE_LEVEL_FLOOR_DBFS, transients, translation } from "./listening.ts"
 import { verify } from "./perception.ts"
 import { critiqueScore } from "./critique.ts"
 import { tickToFrame } from "./score.ts"
@@ -59,6 +59,51 @@ propTest("low-band-cancellation-vs-reinforcement", property(
     expect(same.onset?.interactionDb).toBeCloseTo(3.01, 1)
     expect(opposite.onset?.cancellation).toBe(true)
     expect(opposite.onset?.correlation).toBe(-1)
+  }))
+
+// Regression: a decaying low-pass tail after a note stops used to report levels
+// like -494 or -702 dBFS. Levels below one float32 ulp at full scale (2^-24,
+// -144.49 dBFS) are filter residue and report null; quieter-but-real audio stays.
+propTest("phase-levels-below-float-resolution-are-null-not-extreme-db", property(
+  gen.int({ min: 40, max: 100 }), hz => {
+    const rate = 48000
+    expect(PHASE_LEVEL_FLOOR_DBFS).toBe(-144.49)
+    const x = new Float32Array(Math.round(0.7 * rate))
+    for (let i = 0; i < 0.3 * rate; i++) x[i] = 0.5 * Math.sin(2 * Math.PI * hz * i / rate)
+    const r = phase([x], [x], rate, Math.round(0.5 * rate))
+    expect(r.levelFloorDbfs).toBe(PHASE_LEVEL_FLOOR_DBFS)
+    for (const level of [r.before!.aDbfs, r.before!.bDbfs, r.before!.sumDbfs])
+      expect(level === null || level >= PHASE_LEVEL_FLOOR_DBFS).toBe(true)
+    expect(r.before!.correlation).toBeNull()
+    // The onset window is silent too: digital zero stays null.
+    expect(r.onset).toEqual({ aDbfs: null, bDbfs: null, sumDbfs: null, correlation: null, interactionDb: null, cancellation: null })
+  }))
+
+propTest("phase-keeps-meaningful-quiet-levels-and-floors-residue", property(
+  gen.int({ min: 40, max: 80 }), hz => {
+    const rate = 48000, n = rate
+    const at = Math.round(0.5 * rate)
+    // -120 dBFS peak tone: far below audibility but above float resolution -> reported.
+    const amp = 10 ** (-120 / 20)
+    const quiet = Float32Array.from({ length: n }, (_, i) => amp * Math.sin(2 * Math.PI * hz * i / rate))
+    const q = phase([quiet], [quiet], rate, at)
+    // Sine RMS is -3.01 dB; the 120 Hz Butterworth adds <=0.8 dB loss at 40..80 Hz.
+    expect(q.onset!.aDbfs!).toBeLessThanOrEqual(-123)
+    expect(q.onset!.aDbfs!).toBeGreaterThan(-124)
+    expect(q.onset!.sumDbfs!).toBeCloseTo(q.onset!.aDbfs! + 6.02, 1)
+    // DC just above and below the floor (one octave either side of 2^-24).
+    const dc = (v: number) => new Float32Array(n).fill(v)
+    const above = phase([dc(2 ** -23)], [dc(2 ** -23)], rate, at).onset!
+    expect(above.aDbfs!).toBeCloseTo(-138.47, 1)
+    const below = phase([dc(2 ** -25)], [dc(2 ** -25)], rate, at).onset!
+    expect(below.aDbfs).toBeNull()
+    expect(below.bDbfs).toBeNull()
+    // Summing two sub-floor signals 6 dB louder can cross the floor; each side is judged on its own power.
+    expect(below.sumDbfs!).toBeCloseTo(-144.49, 1)
+    // One audible side next to residue: the audible level survives, the residue side is null.
+    const mixed = phase([quiet], [dc(1e-30)], rate, at).onset!
+    expect(mixed.aDbfs).not.toBeNull()
+    expect(mixed.bDbfs).toBeNull()
   }))
 
 propTest("trailing-silence-uses-latest-channel-and-is-not-end-peak", property(

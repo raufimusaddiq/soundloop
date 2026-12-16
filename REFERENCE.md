@@ -493,7 +493,11 @@ soundloop fingerprint '{"session":"ID","audio":"WAV","sectionBars":[1,5,13,17,29
 soundloop audition '{"session":"ID","audio":"WAV","fromBar":16,"untilBar":18,"profile":"phone"}' --play
 ```
 
-`phase` and `masking` render aligned track taps. `masking` compares 2–16
+`phase` and `masking` render aligned track taps. `phase` reports
+`aDbfs`/`bDbfs`/`sumDbfs` as `null` for digital zero and for any level below
+`levelFloorDbfs` (-144.49 dBFS, one float32 step at full scale and the 24-bit
+LSB), where a decaying filter tail is numerical residue rather than audio;
+quieter-but-real material above that floor is reported as measured. `masking` compares 2–16
 tracks per call; with more than 16 tracks and no `tracks` argument it uses the
 tracks sounding in the range when that is 2–16 (reported in `selection`),
 otherwise it fails with `TOO_MANY_TRACKS` and guidance. The other audio checks read

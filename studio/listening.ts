@@ -291,6 +291,16 @@ export function translation(ch: Float32Array[], sr: number, fromFrame: number, u
     rules: disclose(rulesFor("translation")) }
 }
 
+/** Lowest mean-square level `phase` reports, in dBFS: one float32 ulp at full
+ *  scale (2^-24, also the 24-bit PCM LSB), i.e. 20*log10(2^-24) = -144.49 dBFS.
+ *  Below it a 24-bit export holds digital zero and the float samples are filter
+ *  decay residue (decaying IIR tails reach -700 dBFS), not program material.
+ *  Such levels are reported as null (unknown/no measurable signal), like digital
+ *  zero. Anything at or above the floor is reported unchanged. */
+export const PHASE_LEVEL_FLOOR_DBFS = round(20 * Math.log10(2 ** -24))
+const PHASE_LEVEL_FLOOR_POWER = 2 ** -48
+const phaseDb = (power: number): Level => power >= PHASE_LEVEL_FLOOR_POWER ? db(power) : null
+
 /** Phase interaction in the actual aligned low-band PCM, not FFT similarity.
  * Compare the summed signal to the sum of the individual powers. */
 export function phase(a: Float32Array[], b: Float32Array[], sr: number, at: number) {
@@ -305,15 +315,15 @@ export function phase(a: Float32Array[], b: Float32Array[], sr: number, at: numb
     }
     const n = (end - start) * a.length
     const both = aa / n > 1e-8 && bb / n > 1e-8
-    return { aDbfs: db(aa / n), bDbfs: db(bb / n), sumDbfs: db(sum / n),
+    return { aDbfs: phaseDb(aa / n), bDbfs: phaseDb(bb / n), sumDbfs: phaseDb(sum / n),
       correlation: both ? round(ab / Math.sqrt(aa * bb)) : null,
       interactionDb: both ? db(sum / (aa + bb)) : null,
       cancellation: both ? sum < 0.5 * (aa + bb) : null }
   }
   const before = measure(at - Math.round(0.1 * sr), at)
   const onset = measure(at, at + Math.round(0.1 * sr))
-  return { before, onset, lowPassHz: 120, windowMs: 100,
-    method: "Aligned post-fader taps. Negative interaction means destructive summation; cancellation flags >3 dB loss. Check before levels for tails. Null means insufficient signal/context or digital zero." }
+  return { before, onset, lowPassHz: 120, windowMs: 100, levelFloorDbfs: PHASE_LEVEL_FLOOR_DBFS,
+    method: `Aligned post-fader taps. Negative interaction means destructive summation; cancellation flags >3 dB loss. Check before levels for tails. Null means insufficient signal/context, digital zero or a level below ${PHASE_LEVEL_FLOOR_DBFS} dBFS (24-bit/float32 full-scale resolution; filter residue, not audio).` }
 }
 
 export function arrangement(score: Score, fromBar: number, untilBar: number, againstBar: number, intent?: string) {

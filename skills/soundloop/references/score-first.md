@@ -72,7 +72,8 @@ and the whole first bar of the new section. Pass the same `revision` and
 - `phase {session,a,b,bar}`: compare low-band interaction for two track IDs
   over 100 ms either side of the downbeat. Check `before` for an overlapping
   tail and `onset` for destructive summation. The test measures aligned
-  post-fader signals, not the master.
+  post-fader signals, not the master. A null level means digital zero or a
+  level below `levelFloorDbfs` (-144.49 dBFS): there is no tail to check.
 - `masking`: render a bounded range of selected track taps. Inspect the
   shared band, time together and level difference. A positive `bMinusADb`
   means B is stronger in that band. Test suspected masking by changing
