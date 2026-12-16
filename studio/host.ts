@@ -8,7 +8,7 @@ import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { modeling } from "./dsp/modeling.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
 import { contribution, integrity, preview, probe, type Probe } from "./lab.ts"
-import { barToTick, MUSIC_HELP } from "./music.ts"
+import { MUSIC_HELP } from "./music.ts"
 import { prepare } from "./live.ts"
 import { NativeTransport } from "./transport.ts"
 import { generateAsset } from "./dsp/generate.ts"
@@ -34,7 +34,7 @@ import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
 import { canonical, FIELD, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, type Stem } from "./dawproject.ts"
-import { expandScore, isQuietSection, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf } from "./score.ts"
+import { expandScore, isQuietSection, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartAtOrAfter, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf, timingKey } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages, productionLoop } from "./workflow.ts"
@@ -50,7 +50,7 @@ import { masteringEvidence } from "./mastering.ts"
 import { closest, recoverable } from "./errors.ts"
 import { disclose, INTENT_ALIASES, INTENT_HELP, INTENTS, parseSectionIntents, rulesFor } from "./rules.ts"
 import { paletteReport, timbreFingerprint, type TimbreFingerprint } from "./timbre.ts"
-import { audioKey, renderAudioTrack } from "./audioclip.ts"
+import { audioKey, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
 import type { AudioClip, Device, FrozenTrack, Score } from "./types.ts"
 
 type Args = Record<string, unknown>
@@ -621,7 +621,7 @@ export const tools: Record<string, McpTool> = {
   "transport.play": tool("Play or pause the native monitor (start it with transport.swap first).", { ...session, playing: "boolean" }),
   "transport.seek": tool("Seek the native monitor to one of: bar, tick or audio frame (frame 0 = swap fromBar).", { ...session, "bar?": "integer", "tick?": "integer", "frame?": "integer" }),
   "transport.loop": tool("Loop bars [startBar,endBar) on the native monitor, or clear:true.", { ...session, "startBar?": "integer", "endBar?": "integer", "clear?": "boolean" }),
-  "transport.swap": tool("Render [fromBar,untilBar) of a revision and hot-swap it into the native monitor: click-free crossfade, on the next bar boundary unless atBar:false. Starts the transport (device default|null|offline) on first use; offline bounce stays hardware-free.", { ...bars, "atBar?": "boolean", "device?": "string" }),
+  "transport.swap": tool("Render [fromBar,untilBar) of a revision and hot-swap it into the native monitor: click-free crossfade, on the next bar boundary unless atBar:false. Bars, ticks and frames follow tempoMap/meterMap. When bars in the window differ in length (tempo or meter change) a quantized swap waits for the loop wrap (swapQuantum \"loop\"); without a loop it is rejected (TRANSPORT_SWAP_UNQUANTIZABLE). A new tempo/meter map restarts the transport. Starts the transport (device default|null|offline) on first use; offline bounce stays hardware-free.", { ...bars, "atBar?": "boolean", "device?": "string" }),
   close: tool("Release a warm session. The project stays on disk and remains in list.", session),
   read: tool("Inspect the head, a revision or a named snapshot without restoring it", { ...revision, "snapshot?": "string" }),
   edit: {
@@ -651,7 +651,7 @@ export const tools: Record<string, McpTool> = {
   impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. quietSection/role breakdown|outro|intro suppresses lift warnings when no intent is given. Profile: ${playback}. Optional intent (${INTENT_NAMES}) evaluates the boundary against that expectation and reports suppressed rules; rules lists every metric, threshold and status.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer", "intent?": "string", "quietSection?": "boolean", "role?": "string" }),
   transients: tool(`Supply a WAV ID (audio), a score track ID (track), fromBar and exclusive untilBar. Measures the mix 55 ms before vs 30 ms after track onsets. Set audioStartBar for excerpts. excludeEntry omits first bar, skipGaps omits hits after quiet gaps. Range <=32s. Profile: ${playback}.`, { ...audioBars, track: "string", "profile?": "string", "excludeEntry?": "boolean", "skipGaps?": "boolean", "summaryOnly?": "boolean" }),
   phase: tool("Render two aligned tracks directly from the score. Pass track IDs a and b plus one 1-based bar (no WAV). Check sub-120 Hz cancellation and tails 100 ms before/after that downbeat.", { ...revision, a: "string", b: "string", bar: "integer" }),
-  masking: tool(`Render 2–${MASKING_MAX_TRACKS} aligned track taps from the score (no WAV ID). Estimate directional simultaneous and forward masking in ERB bands. Inspect aMaskedByB and bMaskedByA. [fromBar,untilBar), up to 16 s. Above ${MASKING_MAX_TRACKS} tracks the default selects written notes in range; name tracks explicitly to check tails or reduce a crowded selection.`, { ...bars, "tracks?": "strings" }),
+  masking: tool(`Render 2–${MASKING_MAX_TRACKS} aligned track taps from the score (no WAV ID). Estimate directional simultaneous and forward masking in ERB bands. Inspect aMaskedByB and bMaskedByA. [fromBar,untilBar), up to 16 s. Above ${MASKING_MAX_TRACKS} tracks the default selects tracks whose notes or audio clips sound in range (tempo/meter aware); name tracks explicitly to check tails or reduce a crowded selection.`, { ...bars, "tracks?": "strings" }),
   translation: tool("Measure unmatched RMS loss under mono and simulated speakers. Whole WAV by default, or [fromBar,untilBar).", { ...revision, audio: "string", "audioStartBar?": "integer", "fromBar?": "integer", "untilBar?": "integer" }),
   audition: tool(`Extract a listening clip from a timeline-aligned WAV, bars [fromBar,untilBar), up to 12 s. Returns levels, bands and WAV ID; MCP attaches audio unless textOnly. Profile: ${playback}.`, { ...audioBars, "profile?": "string", "textOnly?": "boolean" }),
   inspect: tool("Analyze WAV artifact or asset by SHA-256. file reports header facts: encoding, format (e.g. pcm24, float32), bitDepth, channels, sampleRate, exact frames and durationMs.", input),
@@ -1035,8 +1035,8 @@ export function planBounce(score: Parameters<typeof bouncePlan>[0], options: Bou
     const cap = Math.floor(plan.fromFrame + maxSeconds * plan.sampleRate)
     if (cap < plan.untilFrame) plan = bouncePlan(score, { ...options, untilFrame: cap })
   }
-  const barFrames = (4 * 60 * plan.sampleRate) / plan.bpm
-  const lastBarEnd = Math.ceil(plan.scoreEndFrame / barFrames) * barFrames
+  // First bar start at/after the last note under the score's tempoMap + meterMap (not a 4/4 constant grid).
+  const lastBarEnd = scoreBarStartAtOrAfter(plan.scoreEndFrame, score, plan.sampleRate)
   const extraFrames = plan.untilFrame - lastBarEnd
   const warning = options.untilFrame === undefined && extraFrames > 0
     ? `default tail extends the render ${(extraFrames / plan.sampleRate).toFixed(3)}s beyond the last bar; pass maxSeconds or untilFrame to trim`
@@ -1079,7 +1079,7 @@ export class Soundloop {
   readonly packages: Packages
   readonly jobs = new Jobs({ maxConcurrent: 1, maxBytes: 64 * 1024 ** 2 })
   private readonly stems = new StemCache()
-  private readonly transports = new Map<string, { t: NativeTransport; bpm: number; fromBar: number; rev: string }>()
+  private readonly transports = new Map<string, { t: NativeTransport; timing: string; fromBar: number; rev: string }>()
   // ponytail: bounded LRU (64); values are also persisted under exports/.
   private readonly analyses = new Map<string, unknown>()
   private analysesSet(key: string, value: unknown): void {
@@ -1897,7 +1897,7 @@ export class Soundloop {
         const t = this.openTransport(id)
         const given = ["bar", "tick", "frame"].filter(k => a[k] !== undefined)
         if (given.length !== 1) throw Error("transport.seek needs exactly one of bar, tick, frame")
-        await t.seek(a.frame !== undefined ? { frame: a.frame as number } : { tick: a.bar !== undefined ? barToTick(a.bar as number) : a.tick as number })
+        await t.seek(a.frame !== undefined ? { frame: a.frame as number } : { tick: a.bar !== undefined ? t.barTick(a.bar as number) : a.tick as number })
         return t.status()
       }
       case "transport.loop": {
@@ -1914,14 +1914,16 @@ export class Soundloop {
         if (untilBar <= fromBar) throw Error("untilBar must be after fromBar")
         const inputs = (project: Project, revision: string, rate: number) => this.renderInputs(project, revision, rate)
         const audio = await prepare(p, rev, fromBar, untilBar, new AbortController().signal, undefined, inputs)
-        const bpm = p.read(rev).bpm
+        const { bpm, tempoMap, meterMap } = p.read(rev)
+        const timing = { bpm, ...(tempoMap ? { tempoMap } : {}), ...(meterMap ? { meterMap } : {}) }
+        const key = timingKey(timing)
         let entry = this.transports.get(id)
-        if (entry && (entry.fromBar !== fromBar || entry.bpm !== bpm)) { await this.closeTransport(id); entry = undefined } // new window/tempo: fresh daemon
+        if (entry && (entry.fromBar !== fromBar || entry.timing !== key)) { await this.closeTransport(id); entry = undefined } // new window/tempo/meter: fresh daemon on the new bar grid
         if (!entry) {
           const device = (a.device ?? process.env.SOUNDLOOP_MONITOR_DEVICE ?? "default") as "default" | "null" | "offline"
           if (!["default", "null", "offline"].includes(device)) throw Error("device must be default, null or offline")
-          const created: { t: NativeTransport; bpm: number; fromBar: number; rev: string } = {
-            bpm, fromBar, rev, t: await NativeTransport.open({ bpm, fromBar, device,
+          const created: { t: NativeTransport; timing: string; fromBar: number; rev: string } = {
+            timing: key, fromBar, rev, t: await NativeTransport.open({ bpm, timing, fromBar, device,
               render: tracks => prepare(p, created.rev, fromBar, untilBar, new AbortController().signal, tracks, inputs) }),
           }
           this.transports.set(id, entry = created)
@@ -2347,11 +2349,17 @@ export class Soundloop {
       const all = score.tracks.map(t => t.id)
       const range = listening.barRange(score, 48000, a.fromBar as number, a.untilBar as number)
       if (range.untilFrame - range.fromFrame > 16 * 48000) throw Error("Select at most 16 seconds for masking")
-      const chosen = a.tracks === undefined ? defaultMaskingTracks(score, range.fromFrame, range.untilFrame, 48000) : undefined
+      const inputs = this.renderInputs(p, revision, 48000)
+      // Default selection sees notes and audio clips (decoded lengths) through the same tempo/meter mapping as bounce.
+      const info = (asset: string) => {
+        const pcm = inputs.samples.get(audioKey(asset)) as AudioPcm | undefined
+        return pcm ? { frames: pcm[0].length, rate: pcm.sourceRate ?? 48000 } : undefined
+      }
+      const chosen = a.tracks === undefined ? defaultMaskingTracks(score, range.fromFrame, range.untilFrame, 48000, info) : undefined
       const ids = (chosen?.ids ?? a.tracks) as string[]
       if (ids.length < 2 || ids.length > MASKING_MAX_TRACKS || new Set(ids).size !== ids.length || !ids.every(i => all.includes(i)))
         throw trackError(`masking requires 2–${MASKING_MAX_TRACKS} distinct track IDs`, score, ids)
-      const result = await bounceDetailed(score, { ...range, tap: ids[0], ...this.renderInputs(p, revision, 48000) }, ids)
+      const result = await bounceDetailed(score, { ...range, tap: ids[0], ...inputs }, ids)
       const pairs = listening.masking(result.taps, ids, result.plan.sampleRate)
       progress.record("masking", true)
       return { revision, ...range, ...(chosen && chosen.source !== "all" ? { selection: { source: chosen.source, tracks: ids, considered: chosen.considered } } : {}), ...pairs }

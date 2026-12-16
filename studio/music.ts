@@ -1,16 +1,22 @@
 // PLAN.md §1 composition utilities: pure, deterministic, no I/O.
 // Note material is editable; conversions round to the nearest sample once
 // at the boundary (never accumulate rounded beat lengths).
-import { barStartTick } from "./score.ts"
-import type { MeterPoint, Note, Pattern } from "./types.ts"
+import { barAtTick, barStartTick, bpmAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds } from "./score.ts"
+import type { MeterPoint, Note, Pattern, Score } from "./types.ts"
 
 export const PPQ = 960 // ticks per quarter; C4 = 60; bars start at 1
 
 export interface TempoSegment {
-  atTick: number // segment start (bar boundary); first segment must be 0
+  atTick: number // segment start; first segment must be 0
   bpm: number
+  /** bpm between this point and the next: "step" (default) or "linear" ramp, as in Score.tempoMap. */
+  curve?: "step" | "linear"
 }
 export type TempoMap = TempoSegment[]
+/** Timing source for the helpers below: constant bpm, a TempoMap array, or a score
+ *  (its bpm/tempoMap/meterMap). All conversions use score.ts, the same mapping bounce
+ *  renders with, so a compose-time frame equals the rendered frame. */
+export type TimingSource = number | TempoMap | Pick<Score, "bpm" | "tempoMap" | "meterMap">
 
 const MAX_TICK = 0x0fffffff
 const EIGHTH = PPQ / 2
@@ -21,49 +27,60 @@ function integer(value: number, min: number, max: number, label: string): number
   return value
 }
 
-function parseMap(tempo: TempoMap | number): TempoMap {
-  const map: TempoMap = typeof tempo === "number"
-    ? [{ atTick: 0, bpm: integer(tempo, 30, 300, "bpm") }]
-    : tempo.map(s => ({
-        atTick: integer(s.atTick, 0, MAX_TICK, "atTick"),
-        bpm: integer(s.bpm, 30, 300, "bpm"),
-      }))
+function parseMap(tempo: TempoMap): TempoMap {
+  if (!Array.isArray(tempo)) throw Error("tempo map must be an array of {atTick, bpm, curve?}")
+  const map: TempoMap = tempo.map(s => ({
+    atTick: integer(s.atTick, 0, MAX_TICK, "atTick"),
+    bpm: integer(s.bpm, 30, 300, "bpm"),
+    ...(s.curve === undefined ? {} : { curve: s.curve }),
+  }))
   if (map.length === 0) throw Error("tempo map needs one or more segments")
   if (map[0].atTick !== 0) throw Error("first tempo segment must start at tick 0")
   for (let i = 1; i < map.length; i++)
     if (map[i].atTick <= map[i - 1].atTick) throw Error("tempo segments must increase in atTick")
+  for (const p of map)
+    if (p.curve !== undefined && p.curve !== "step" && p.curve !== "linear")
+      throw Error(`tempo curve must be "step" or "linear", got ${JSON.stringify(p.curve)}`)
   return map
 }
 
-const framesPerTick = (bpm: number, sampleRate: number): number =>
-  (60 * sampleRate) / (PPQ * bpm)
-
-// Frames at tick as an exact sum of unrounded segment durations.
-function cumulativeFrames(tick: number, map: TempoMap, sampleRate: number): number {
-  let i = 0
-  while (i + 1 < map.length && map[i + 1].atTick <= tick) i++
-  let frames = 0
-  for (let j = 0; j < i; j++)
-    frames += (map[j + 1].atTick - map[j].atTick) * framesPerTick(map[j].bpm, sampleRate)
-  return frames + (tick - map[i].atTick) * framesPerTick(map[i].bpm, sampleRate)
+/** Normalize any TimingSource to the score timing shape. */
+export function timingOf(tempo: TimingSource): Pick<Score, "bpm" | "tempoMap" | "meterMap"> {
+  if (typeof tempo === "number") return { bpm: integer(tempo, 30, 300, "bpm") }
+  if (Array.isArray(tempo)) {
+    const map = parseMap(tempo)
+    return { bpm: map[0].bpm, tempoMap: map }
+  }
+  if (!tempo || typeof tempo !== "object") throw Error("tempo must be a bpm number, a tempo map array or a score")
+  integer(tempo.bpm, 30, 300, "bpm")
+  return { bpm: tempo.bpm, ...(tempo.tempoMap ? { tempoMap: tempo.tempoMap } : {}), ...(tempo.meterMap ? { meterMap: tempo.meterMap } : {}) }
 }
 
-export function tickToFrame(tick: number, tempo: TempoMap | number, sampleRate: number): number {
-  const map = parseMap(tempo)
-  const sr = integer(sampleRate, 1, 384000, "sampleRate")
-  integer(tick, 0, MAX_TICK, "tick")
-  return Math.round(cumulativeFrames(tick, map, sr))
+/** Session frame of a tick (rounded once; step and linear tempo segments). */
+export function tickToFrame(tick: number, tempo: TimingSource, sampleRate: number): number {
+  integer(sampleRate, 1, 384000, "sampleRate")
+  return scoreTickToFrame(integer(tick, 0, MAX_TICK, "tick"), timingOf(tempo), sampleRate)
 }
 
-export function frameToTick(frame: number, tempo: TempoMap | number, sampleRate: number): number {
-  const map = parseMap(tempo)
-  const sr = integer(sampleRate, 1, 384000, "sampleRate")
-  integer(frame, 0, Number.MAX_SAFE_INTEGER, "frame")
-  let i = 0
-  for (let j = 1; j < map.length; j++)
-    if (frame >= Math.round(cumulativeFrames(map[j].atTick, map, sr))) i = j
-  const base = cumulativeFrames(map[i].atTick, map, sr)
-  return map[i].atTick + Math.round((frame - base) / framesPerTick(map[i].bpm, sr))
+/** Nearest tick of a session frame (inverse of tickToFrame). */
+export function frameToTick(frame: number, tempo: TimingSource, sampleRate: number): number {
+  integer(sampleRate, 1, 384000, "sampleRate")
+  return scoreFrameToTick(integer(frame, 0, Number.MAX_SAFE_INTEGER, "frame"), timingOf(tempo), sampleRate)
+}
+
+/** Seconds from tick 0 to `tick`. */
+export function tickToSeconds(tick: number, tempo: TimingSource): number {
+  return scoreTickToSeconds(integer(tick, 0, MAX_TICK, "tick"), timingOf(tempo))
+}
+
+/** BPM in force at a tick (interpolated inside a linear segment). */
+export function bpmAt(tick: number, tempo: TimingSource): number {
+  return bpmAtTick(integer(tick, 0, MAX_TICK, "tick"), timingOf(tempo))
+}
+
+/** 1-based bar holding a tick under a score's meterMap (or a meterMap array); omitted = 4/4. */
+export function barAt(tick: number, src?: { meterMap?: MeterPoint[] } | MeterPoint[] | null): number {
+  return barAtTick(integer(tick, 0, MAX_TICK, "tick"), { meterMap: Array.isArray(src) ? src : src?.meterMap })
 }
 
 export function barToTick(bar: number, beatsPerBar = 4): number {
@@ -627,7 +644,7 @@ export const MUSIC_HELP = [
   {
     name: "bar",
     signature: "music.bar(bar)",
-    options: "1-based bar number, 4/4",
+    options: "1-based bar number, always 4/4; use music.barTick(bar, score) when the score has a meterMap",
     returns: "tick index (bar 1 = 0, 3840 ticks per bar)",
   },
   {
@@ -635,6 +652,36 @@ export const MUSIC_HELP = [
     signature: "music.barTick(bar, scoreOrMeterMap?)",
     options: "1-based bar; pass `score` (or its meterMap) so 3/4, 6/8 etc. bars are counted at their real length",
     returns: "tick index of the bar start; equals music.bar(bar) when the meter is 4/4",
+  },
+  {
+    name: "tickToFrame",
+    signature: "music.tickToFrame(tick, timing, sampleRate?)",
+    options: "timing: score (bpm + tempoMap step/linear + meterMap), a tempo map [{atTick,bpm,curve?}] or a bpm number; sampleRate default 48000",
+    returns: "session frame (rounded once), identical to the frame bounce renders the tick at",
+  },
+  {
+    name: "frameToTick",
+    signature: "music.frameToTick(frame, timing, sampleRate?)",
+    options: "same timing forms as tickToFrame; sampleRate default 48000",
+    returns: "nearest tick of a session frame",
+  },
+  {
+    name: "seconds",
+    signature: "music.seconds(tick, timing)",
+    options: "same timing forms as tickToFrame",
+    returns: "seconds from tick 0 (linear tempo ramps integrated exactly)",
+  },
+  {
+    name: "bpmAt",
+    signature: "music.bpmAt(tick, timing)",
+    options: "same timing forms as tickToFrame",
+    returns: "bpm in force at the tick (interpolated inside a linear segment)",
+  },
+  {
+    name: "barAt",
+    signature: "music.barAt(tick, scoreOrMeterMap?)",
+    options: "pass `score` (or its meterMap) for 3/4, 6/8 etc.; omitted = 4/4",
+    returns: "1-based bar holding the tick (inverse of barTick)",
   },
   {
     name: "swing",

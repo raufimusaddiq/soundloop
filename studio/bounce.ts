@@ -1220,8 +1220,10 @@ function prepareRender(
   const plan: BouncePlan = { ...basePlan, latencyFrames: tapLatency.get(primary)! }
   const firstByTap = new Map(tapIds.map((id): [string, number] => [id, plan.fromFrame + tapLatency.get(id)!]))
   const end = plan.untilFrame + maxLatency
+  const auxBuses = new Map<string, string[]>()
+  for (const [tid, a] of auxTaps) auxBuses.set(a.node, [...(auxBuses.get(a.node) ?? []), tid])
   const keys = options.cache && options.omitAudioFrom === undefined
-    ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame) : new Map<string, string>()
+    ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame, auxBuses) : new Map<string, string>()
   // A node owning an aux tap must run its plugin live: cached stems carry only the main mix.
   for (const a of auxTaps.values()) keys.delete(a.node)
   const memory = planMemory(

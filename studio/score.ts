@@ -321,8 +321,39 @@ export function scoreBarStartFrames(score: Pick<Score, "bpm" | "tempoMap" | "met
   return out
 }
 
-export function scoreBarToFrame(bar: number, score: Score, sampleRate: number): number {
+/** Everything that decides where ticks, bars and seconds land: bpm, tempoMap
+ *  (step or linear segments) and meterMap. Every frame/bar conversion in the
+ *  studio (bounce, live preview, native transport, planBounce, masking, MIDI,
+ *  compose helpers) goes through the functions below so they cannot disagree. */
+export type TimingLike = Pick<Score, "bpm" | "tempoMap" | "meterMap">
+
+export function scoreBarToFrame(bar: number, score: TimingLike, sampleRate: number): number {
   return scoreTickToFrame(barStartTick(bar, score), score, sampleRate)
+}
+
+/** [fromBar, untilBar) as ticks and session frames under the score's tempoMap + meterMap. */
+export function scoreBarFrames(score: TimingLike, fromBar: number, untilBar: number, sampleRate: number):
+  { fromTick: number; untilTick: number; fromFrame: number; untilFrame: number } {
+  integer(fromBar, 1, MAX_TICK, "fromBar")
+  integer(untilBar, 1, MAX_TICK, "untilBar")
+  if (untilBar <= fromBar) throw RangeError(`untilBar ${untilBar} must be after fromBar ${fromBar}`)
+  const fromTick = barStartTick(fromBar, score), untilTick = barStartTick(untilBar, score)
+  return { fromTick, untilTick, fromFrame: scoreTickToFrame(fromTick, score, sampleRate), untilFrame: scoreTickToFrame(untilTick, score, sampleRate) }
+}
+
+/** Frame of the first bar start at or after `frame` (0 for frame 0). */
+export function scoreBarStartAtOrAfter(frame: number, score: TimingLike, sampleRate: number): number {
+  integer(frame, 0, Number.MAX_SAFE_INTEGER, "frame")
+  if (frame === 0) return 0
+  let bar = barAtTick(Math.min(MAX_TICK, scoreFrameToTick(frame, score, sampleRate)), score)
+  let at = scoreBarToFrame(bar, score, sampleRate)
+  while (at < frame) at = scoreBarToFrame(++bar, score, sampleRate)
+  return at
+}
+
+/** Canonical identity of a score's timing (bpm, effective tempo and meter segments). */
+export function timingKey(score: TimingLike): string {
+  return JSON.stringify([tempoSegments(score), meterSegments(score)])
 }
 
 export function sectionBarsOf(score: SectionLike): number[] {

@@ -7,9 +7,8 @@
 import { resolveDaemon } from "./audio/monitor.ts"
 import { bounce } from "./bounce.ts"
 import { renderInputs, type RenderInputResolver } from "./library.ts"
-import { barToTick } from "./music.ts"
 import type { Project } from "./project.ts"
-import { tickToFrame } from "./score.ts"
+import { scoreBarFrames, timingKey, type TimingLike } from "./score.ts"
 import { NativeTransport } from "./transport.ts"
 
 const SAMPLE_RATE = 48000 // ponytail: fixed aplay rate for the preview; negotiate with the device when it lands
@@ -33,9 +32,14 @@ export async function prepare(project: Project, rev: string, fromBar: number, un
   const score = !tracks || (!tracks.solo.length && !tracks.mute.length) ? base
     : { ...base, tracks: base.tracks.map((t) => ({ ...t, solo: tracks.solo.includes(t.id) || undefined, mute: tracks.mute.includes(t.id) || undefined })) }
   const resolved = inputs(project, rev, SAMPLE_RATE)
-  const fromFrame = tickToFrame(barToTick(fromBar), score.bpm, SAMPLE_RATE)
-  const untilFrame = tickToFrame(barToTick(untilBar), score.bpm, SAMPLE_RATE)
+  const { fromFrame, untilFrame } = scoreBarFrames(score, fromBar, untilBar, SAMPLE_RATE)
   return bounce(score, { ...resolved, sampleRate: SAMPLE_RATE, fromFrame, untilFrame, signal })
+}
+
+/** Timing slice NativeTransport needs to place bars of a revision. */
+const timingOf = (project: Project, rev: string): TimingLike => {
+  const { bpm, tempoMap, meterMap } = project.read(rev)
+  return { bpm, ...(tempoMap ? { tempoMap } : {}), ...(meterMap ? { meterMap } : {}) }
 }
 
 /** Write one rendered loop to aplay as S16 LE stereo, chunk by chunk. Awaiting
@@ -62,11 +66,11 @@ async function monitorNative(project: Project, opts: MonitorOptions): Promise<bo
   if (!resolveDaemon()) return false
   let rev = project.head()
   const audio = await prepare(project, rev, fromBar, untilBar, signal, undefined, inputs)
+  const open = (timing: TimingLike) => NativeTransport.open({ bpm: timing.bpm, timing, fromBar, sampleRate: SAMPLE_RATE,
+    render: (tracks) => prepare(project, rev, fromBar, untilBar, signal, tracks, inputs) })
+  let timing = timingOf(project, rev)
   let nt: NativeTransport
-  try {
-    nt = await NativeTransport.open({ bpm: project.read(rev).bpm, fromBar, sampleRate: SAMPLE_RATE,
-      render: (tracks) => prepare(project, rev, fromBar, untilBar, signal, tracks, inputs) })
-  } catch { return false }
+  try { nt = await open(timing) } catch { return false }
   try {
     await nt.hotSwapRevision(audio, { revision: rev })
     await nt.setLoop(fromBar, untilBar)
@@ -77,7 +81,19 @@ async function monitorNative(project: Project, opts: MonitorOptions): Promise<bo
       const head = project.head()
       if (head === rev || head === failed) continue
       try {
-        await nt.hotSwapRevision(await prepare(project, head, fromBar, untilBar, signal, undefined, inputs), { revision: head, quantizeToBar: true })
+        const next = await prepare(project, head, fromBar, untilBar, signal, undefined, inputs)
+        const nextTiming = timingOf(project, head)
+        if (timingKey(nextTiming) !== timingKey(timing)) {
+          // New tempo/meter: the bar grid itself moved, so restart the loop on a
+          // transport built for the new map instead of quantizing to stale bars.
+          const fresh = await open(nextTiming)
+          await nt.close()
+          nt = fresh
+          timing = nextTiming
+          await nt.hotSwapRevision(next, { revision: head })
+          await nt.setLoop(fromBar, untilBar)
+          await nt.play()
+        } else await nt.hotSwapRevision(next, { revision: head, quantizeToBar: true })
         rev = head
         failed = null
       } catch (error) {

@@ -26,6 +26,12 @@ export async function script(source: string, score?: Score, review?: object) {
           typeof key === "number" ? key : String(key), String(mode))),
         bar: Host.fn(([bar]) => music.barToTick(Number(bar))),
         barTick: Host.fn(([bar, src]) => music.barTick(Number(bar), (src ?? undefined) as Parameters<typeof music.barTick>[1])),
+        // Timing helpers share score.ts with bounce: tempoMap (step/linear) and meterMap aware.
+        barAt: Host.fn(([tick, src]) => music.barAt(Number(tick), (src ?? undefined) as Parameters<typeof music.barAt>[1])),
+        tickToFrame: Host.fn(([tick, timing, rate]) => music.tickToFrame(Number(tick), timing as music.TimingSource, rate === undefined || rate === null ? 48000 : Number(rate))),
+        frameToTick: Host.fn(([frame, timing, rate]) => music.frameToTick(Number(frame), timing as music.TimingSource, rate === undefined || rate === null ? 48000 : Number(rate))),
+        seconds: Host.fn(([tick, timing]) => music.tickToSeconds(Number(tick), timing as music.TimingSource)),
+        bpmAt: Host.fn(([tick, timing]) => music.bpmAt(Number(tick), timing as music.TimingSource)),
         swing: Host.fn(([notes, amount, options]) => music.swing(
           notes as Parameters<typeof music.swing>[0], amount === undefined ? undefined : Number(amount),
           (options ?? undefined) as Parameters<typeof music.swing>[2])),

@@ -9,9 +9,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MonitorDaemon, type DaemonOptions, type DaemonStatus } from "./audio/monitor.ts"
-import { barToTick, frameToTick, tickToFrame } from "./music.ts"
+import { recoverable } from "./errors.ts"
+import { barAtTick, barStartTick, scoreFrameToTick, scoreTickToFrame, timingKey, type TimingLike } from "./score.ts"
 
-export const TICKS_PER_BAR = 3840 // 960 ticks/quarter × 4/4 (PLAN.md §1)
+export const TICKS_PER_BAR = 3840 // 960 ticks/quarter × 4/4 (PLAN.md §1); the default when no meterMap is given
 
 export type TransportState = "stopped" | "playing" | "paused"
 export interface LoopRegion { start: number; end: number }
@@ -38,7 +39,12 @@ export interface TransportStatus {
   pendingCommands: number
 }
 
-export interface TransportOptions { sampleRate?: number; bufferSize?: number }
+export interface TransportOptions {
+  sampleRate?: number
+  bufferSize?: number
+  /** Score meterMap: revision swaps flush on real bar boundaries (default 4/4). */
+  meterMap?: TimingLike["meterMap"]
+}
 
 const int = (name: string, v: number): void => {
   if (!Number.isInteger(v) || v < 0) throw new RangeError(`${name} must be a non-negative integer, got ${v}`)
@@ -55,12 +61,19 @@ export class Transport {
   private underruns = 0
   private readonly sampleRate: number
   private readonly bufferSize: number
+  private readonly meter: Pick<TimingLike, "meterMap">
   /** Bounded by op cardinality: one latest command per op, ordered by recency. */
   private readonly pending = new Map<string, WorkerCommand>()
 
   constructor(opts: TransportOptions = {}) {
     this.sampleRate = opts.sampleRate ?? 48000
     this.bufferSize = opts.bufferSize ?? 512
+    this.meter = { meterMap: opts.meterMap }
+  }
+
+  /** 1-based bar holding a tick under the meterMap (4/4 without one). */
+  private barOf(tick: number): number {
+    return this.meter.meterMap?.length ? barAtTick(Math.floor(tick), this.meter) : 1 + Math.floor(tick / TICKS_PER_BAR)
   }
 
   /** Start or resume. False when already playing. Playhead at the end restarts at 0. */
@@ -129,7 +142,7 @@ export class Transport {
     if (this.state !== "playing" || ticks === 0) return
     const from = this.playhead
     const raw = from + ticks
-    const crossed = Math.floor(raw / TICKS_PER_BAR) !== Math.floor(from / TICKS_PER_BAR)
+    const crossed = this.barOf(raw) !== this.barOf(from)
     let t = raw
     if (this.loop && t >= this.loop.end) {
       const { start, end } = this.loop
@@ -150,7 +163,7 @@ export class Transport {
   /** Worker telemetry: adopt the audio worker's authoritative playhead (loop wraps, end of stream). */
   align(tick: number): void {
     int("align tick", tick)
-    const crossed = Math.floor(tick / TICKS_PER_BAR) !== Math.floor(this.playhead / TICKS_PER_BAR)
+    const crossed = this.barOf(tick) !== this.barOf(this.playhead)
     this.playhead = tick
     if (this.state === "playing" && !this.loop && this.durationTicks !== null && tick >= this.durationTicks) {
       this.state = "stopped" // the worker stopped itself: nothing to queue
@@ -209,11 +222,17 @@ export class Transport {
 export type Audio = [Float32Array, Float32Array]
 export interface NativeTransportOptions extends DaemonOptions {
   bpm: number
+  /** Score timing (tempoMap step/linear + meterMap). Omitted: constant `bpm` in 4/4. */
+  timing?: TimingLike
   fromBar?: number // bar at audio frame 0 (default 1)
   daemon?: MonitorDaemon // inject a started daemon (tests); otherwise one is spawned
   /** Re-render the current material with these tracks soloed/muted; used by solo()/mute(). */
   render?: (tracks: { solo: string[]; mute: string[] }) => Promise<Audio>
 }
+/** How a quantized swap lands: on the next bar ("bar", bars of equal frame length in
+ *  the buffer) or, when tempo/meter changes make bars unequal, on the next loop wrap
+ *  ("loop": loop ends are bar starts, so the swap is still bar-aligned). */
+export type SwapQuantum = "bar" | "loop"
 export interface NativeStatus extends TransportStatus {
   frame: number
   playing: boolean
@@ -223,36 +242,53 @@ export interface NativeStatus extends TransportStatus {
   device: string
   solo: string[]
   mute: string[]
+  swapQuantum: SwapQuantum | null
 }
 
 const SLOTS = 8
 
 /** Drives the native daemon from a Transport state machine. Audio is pre-rendered
- * (bounce) and hot-swapped by revision; frame 0 of every buffer is `fromBar`. */
+ * (bounce) and hot-swapped by revision; frame 0 of every buffer is `fromBar`.
+ * Ticks, bars and frames follow the score's tempoMap/meterMap via score.ts. */
 export class NativeTransport {
   readonly transport: Transport
-  private readonly origin: number
+  readonly timing: TimingLike
+  private readonly fromBar: number
+  private readonly origin: number // tick of fromBar
   private readonly slotRevision: (string | null)[] = Array(SLOTS).fill(null)
   private soloIds = new Set<string>()
   private muteIds = new Set<string>()
   private lastUnderruns = 0
+  private quantum: SwapQuantum | null = null
   private last: DaemonStatus
 
   private constructor(readonly daemon: MonitorDaemon, private readonly opts: NativeTransportOptions, first: DaemonStatus) {
-    this.transport = new Transport({ sampleRate: first.sampleRate, bufferSize: first.bufferFrames })
-    this.origin = barToTick(opts.fromBar ?? 1)
+    this.timing = opts.timing ?? { bpm: opts.bpm }
+    this.fromBar = opts.fromBar ?? 1
+    this.transport = new Transport({ sampleRate: first.sampleRate, bufferSize: first.bufferFrames, meterMap: this.timing.meterMap })
+    this.origin = barStartTick(this.fromBar, this.timing)
     this.last = first
   }
 
   static async open(opts: NativeTransportOptions): Promise<NativeTransport> {
+    if (opts.timing && opts.timing.bpm !== opts.bpm) throw new RangeError(`timing.bpm ${opts.timing.bpm} must equal bpm ${opts.bpm}`)
+    if (opts.fromBar !== undefined && (!Number.isInteger(opts.fromBar) || opts.fromBar < 1)) throw new RangeError(`fromBar must be an integer >= 1, got ${opts.fromBar}`)
     const daemon = opts.daemon ?? await MonitorDaemon.start(opts)
     try { return new NativeTransport(daemon, opts, await daemon.call({ cmd: "status" })) }
     catch (e) { if (!opts.daemon) await daemon.close(); throw e }
   }
 
+  /** Canonical timing identity; a revision with a different key needs a fresh transport. */
+  get timingKey(): string { return timingKey(this.timing) }
+
   private get sr(): number { return this.last.sampleRate }
-  private frameOf(tick: number): number { return tickToFrame(Math.max(0, tick - this.origin), this.opts.bpm, this.sr) }
-  private tickOf(frame: number): number { return this.origin + frameToTick(frame, this.opts.bpm, this.sr) }
+  private get originFrame(): number { return scoreTickToFrame(this.origin, this.timing, this.sr) }
+  /** Song tick -> buffer frame (frame 0 = fromBar), the same mapping bounce renders with. */
+  frameOf(tick: number): number { return scoreTickToFrame(Math.max(this.origin, tick), this.timing, this.sr) - this.originFrame }
+  /** Buffer frame -> song tick (nearest). */
+  tickOf(frame: number): number { return Math.max(this.origin, scoreFrameToTick(Math.max(0, frame) + this.originFrame, this.timing, this.sr)) }
+  /** Song tick of a 1-based bar under the meterMap. */
+  barTick(bar: number): number { return barStartTick(bar, this.timing) }
 
   /** Send queued transport commands to the daemon and adopt its playhead. */
   private async flush(): Promise<void> {
@@ -316,7 +352,9 @@ export class NativeTransport {
 
   /** Loop bars [startBar, endBar) (1-based, end exclusive). */
   async setLoop(startBar: number, endBar: number): Promise<void> {
-    this.transport.setLoop(barToTick(startBar), barToTick(endBar))
+    if (!Number.isInteger(startBar) || !Number.isInteger(endBar) || startBar < this.fromBar || endBar <= startBar)
+      throw new RangeError(`loop bars must be integers with ${this.fromBar} (fromBar) <= startBar < endBar, got ${startBar}..${endBar}`)
+    this.transport.setLoop(this.barTick(startBar), this.barTick(endBar))
     await this.flush()
   }
 
@@ -331,6 +369,18 @@ export class NativeTransport {
     const [L, R] = audio
     if (L.length !== R.length || L.length === 0) throw new RangeError("hotSwapRevision needs two equal-length, non-empty channels")
     const st = await this.refresh()
+    const quantize = opts.quantizeToBar ?? true
+    const grid = this.swapGrid(L.length)
+    // The daemon quantizes on the active slot's grid. Unequal bars fall back to the
+    // loop wrap; without a loop that swap would never fire, so refuse it explicitly.
+    if (quantize && st.playing && grid.quantum === "loop" && !this.transport.status().loop)
+      throw recoverable("TRANSPORT_SWAP_UNQUANTIZABLE",
+        "Bars in this window have unequal lengths (tempoMap/meterMap change), so the monitor can only swap on a loop wrap, and no loop is set",
+        { entity: { kind: "argument", id: "atBar", tool: "transport.swap" }, expected: "a loop region, or atBar:false",
+          actual: { fromBar: this.fromBar, bars: grid.bars },
+          suggestions: ["Call transport.loop with startBar/endBar first; swaps then land on the loop boundary (a bar start).",
+            "Pass atBar:false for an immediate click-free crossfade.",
+            "Pick a window whose bars share one tempo and meter for bar-by-bar swaps."] })
     const slot = [...Array(SLOTS).keys()].find((i) => !(st.busyMask & (1 << i)))
     if (slot === undefined) throw new Error("no free monitor slot (previous swaps still crossfading)")
     const interleaved = new Float32Array(L.length * 2)
@@ -339,13 +389,31 @@ export class NativeTransport {
     try {
       const shmPath = join(dir, "audio.f32")
       writeFileSync(shmPath, new Uint8Array(interleaved.buffer))
-      const barFrames = (60 * this.sr * 4) / this.opts.bpm
-      await this.call({ cmd: "load", slot, shmPath, bars: Math.max(1, Math.round(L.length / barFrames)), barFrames })
+      await this.call({ cmd: "load", slot, shmPath, bars: grid.bars, barFrames: grid.barFrames })
     } finally { rmSync(dir, { recursive: true, force: true }) }
     this.slotRevision[slot] = opts.revision ?? null
-    await this.call({ cmd: "swap", slot, atBar: opts.quantizeToBar ?? true })
+    await this.call({ cmd: "swap", slot, atBar: quantize })
+    this.quantum = grid.quantum
     this.transport.setDuration(this.tickOf(L.length))
     return this.status()
+  }
+
+  /** Bar grid of a buffer for the daemon: uniform bars (within one frame of a
+   *  constant length, matching the daemon's round(k * barFrames)) quantize per bar;
+   *  otherwise one "bar" spanning the buffer, so the swap waits for the loop wrap. */
+  private swapGrid(frames: number): { barFrames: number; bars: number; quantum: SwapQuantum } {
+    const starts: number[] = []
+    for (let bar = this.fromBar; ; bar++) {
+      const f = this.frameOf(this.barTick(bar))
+      starts.push(f)
+      if (f >= frames || starts.length > 1 << 16) break
+    }
+    if (starts.length >= 2) {
+      const barFrames = (starts[starts.length - 1]! - starts[0]!) / (starts.length - 1)
+      if (barFrames > 0 && starts.every((f, k) => Math.abs(f - Math.round(k * barFrames)) <= 1))
+        return { barFrames, bars: Math.max(1, Math.round(frames / barFrames)), quantum: "bar" }
+    }
+    return { barFrames: Math.max(1, frames), bars: 1, quantum: "loop" }
   }
 
   /** Audition only these tracks (empty clears). Re-renders and hot-swaps on the next bar. */
@@ -377,6 +445,7 @@ export class NativeTransport {
       activeRevision: this.slotRevision[d.activeSlot] ?? null,
       pendingRevision: this.slotRevision[d.pendingSlot] ?? null,
       swapCount: d.swapCount, device: d.device, solo: [...this.soloIds], mute: [...this.muteIds],
+      swapQuantum: this.quantum,
     }
   }
 

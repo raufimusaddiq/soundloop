@@ -1,6 +1,6 @@
 import { MIDI_MAX_TRACKS } from "./capacity.ts"
 import { recoverable } from "./errors.ts"
-import { CONTROL_SPEC, controlValue, curveU, expandScore, isTrackControl, meterSegments, PPQ, tempoSegments, type ExpandedNote } from "./score.ts"
+import { CONTROL_SPEC, controlValue, curveU, expandScore, isTrackControl, meterSegments, PPQ, scoreTickToSeconds, tempoSegments, type ExpandedNote } from "./score.ts"
 import { isNoteRamp, type Score } from "./types.ts"
 
 function vlq(value: number): number[] {
@@ -127,6 +127,44 @@ function midiTrack({ name, notes, allowOverlap }: { name: string; notes: Expande
   return chunk("MTrk", data)
 }
 
+/** Most Set Tempo events one linear tempoMap segment may expand into. */
+export const MIDI_LINEAR_TEMPO_STEPS = 128
+/** Most Set Tempo events in one file; a denser map is rejected rather than thinned silently. */
+export const MIDI_MAX_TEMPO_EVENTS = 8192
+
+/** Conductor tempo events for a score. Step segments map 1:1. MIDI 1 has no tempo
+ *  ramps, so a linear segment becomes bounded constant-tempo sub-steps (at most
+ *  MIDI_LINEAR_TEMPO_STEPS of ceil(length / steps) ticks) whose tempo is the
+ *  sub-step's exact mean (duration from the same log integral as scoreTickToSeconds).
+ *  Every sub-step boundary therefore lands at the score's own time, up to integer-µs
+ *  tempo rounding (< 0.5 µs per quarter); notes inside a sub-step drift by at most the
+ *  ramp's curvature over that sub-step. */
+export function midiTempoEvents(score: Pick<Score, "bpm" | "tempoMap">): { tick: number; usPerQuarter: number }[] {
+  const segs = tempoSegments(score)
+  const out: { tick: number; usPerQuarter: number }[] = []
+  const us = (seconds: number, ticks: number): number => Math.min(0xffffff, Math.max(1, Math.round((seconds * 1e6 * PPQ) / ticks)))
+  segs.forEach((seg, i) => {
+    const next = segs[i + 1]
+    if (seg.curve !== "linear" || !next || next.bpm === seg.bpm) {
+      out.push({ tick: seg.atTick, usPerQuarter: Math.round(60_000_000 / seg.bpm) })
+      return
+    }
+    const len = next.atTick - seg.atTick
+    const step = Math.ceil(len / MIDI_LINEAR_TEMPO_STEPS)
+    const at = (t: number): number => scoreTickToSeconds(t, score)
+    for (let t = seg.atTick; t < next.atTick; t += step) {
+      const end = Math.min(next.atTick, t + step)
+      out.push({ tick: t, usPerQuarter: us(at(end) - at(t), end - t) })
+    }
+  })
+  if (out.length > MIDI_MAX_TEMPO_EVENTS)
+    throw recoverable("MIDI_TEMPO_EVENTS", `MIDI export would need ${out.length} tempo events to approximate the linear tempo ramps (limit ${MIDI_MAX_TEMPO_EVENTS})`, {
+      entity: { kind: "argument", id: "tempoMap" }, expected: { tempoEvents: `<= ${MIDI_MAX_TEMPO_EVENTS}` }, actual: out.length,
+      suggestions: ["Use fewer linear tempoMap segments (step points are exported exactly), or export .dawproject, which keeps linear tempo automation."],
+    })
+  return out
+}
+
 /** MIDI time-signature encoding: numerator, denominator as log2, clocks/click. */
 function timeSig(numerator: number, denominator: number): number[] {
   const log2 = Math.round(Math.log2(denominator))
@@ -148,10 +186,8 @@ export function encodeMidi(score: unknown): Buffer {
   const header = chunk("MThd", [0, 1, 0, tracks.length + 1, PPQ >> 8, PPQ & 255])
   const conductor: number[] = []
   const events: { tick: number; bytes: number[]; order: number }[] = []
-  for (const p of tempos) {
-    const tempo = Math.round(60_000_000 / p.bpm)
-    events.push({ tick: p.atTick, order: 0, bytes: [0xff, 0x51, 3, (tempo >> 16) & 255, (tempo >> 8) & 255, tempo & 255] })
-  }
+  for (const { tick, usPerQuarter: tempo } of midiTempoEvents(s))
+    events.push({ tick, order: 0, bytes: [0xff, 0x51, 3, (tempo >> 16) & 255, (tempo >> 8) & 255, tempo & 255] })
   for (const m of meters)
     events.push({ tick: m.atTick, order: 1, bytes: [0xff, 0x58, 4, ...timeSig(m.numerator, m.denominator)] })
   events.sort((a, b) => a.tick - b.tick || a.order - b.order)
