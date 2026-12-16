@@ -96,6 +96,9 @@ export interface Device {
   setParam(name: string, value: number): void
   process(left: Float32Array, right: Float32Array, context?: DeviceContext): void // in-place
   telemetry(): Record<string, number>
+  /** Optional exact internal state snapshot for stateful block-cache reuse. */
+  captureState?(): Float64Array
+  restoreState?(state: Float64Array): void
   dispose?(): void
 }
 type Built = Omit<Device, "setParam">
@@ -160,6 +163,16 @@ class Biq {
   coeffs(): number[] { return [this.b0, this.b1, this.b2, this.a1, this.a2] }
   /** Copy coefficients from a twin retuned with identical params (synth L/R share). */
   copyCoeffsFrom(o: Biq): void { this.b0 = o.b0; this.b1 = o.b1; this.b2 = o.b2; this.a1 = o.a1; this.a2 = o.a2 }
+  writeState(out: Float64Array, o: number): number {
+    out[o] = this.b0; out[o + 1] = this.b1; out[o + 2] = this.b2; out[o + 3] = this.a1; out[o + 4] = this.a2
+    out[o + 5] = this.x1; out[o + 6] = this.x2; out[o + 7] = this.y1; out[o + 8] = this.y2
+    return o + 9
+  }
+  readState(s: Float64Array, o: number): number {
+    this.b0 = s[o]!; this.b1 = s[o + 1]!; this.b2 = s[o + 2]!; this.a1 = s[o + 3]!; this.a2 = s[o + 4]!
+    this.x1 = s[o + 5]!; this.x2 = s[o + 6]!; this.y1 = s[o + 7]!; this.y2 = s[o + 8]!
+    return o + 9
+  }
   run(x: number): number {
     const y = this.b0 * x + this.b1 * this.x1 + this.b2 * this.x2 - this.a1 * this.y1 - this.a2 * this.y2
     this.x2 = this.x1; this.x1 = x; this.y2 = this.y1; this.y1 = y
@@ -256,6 +269,8 @@ const gainDevice = (p: Params): Built => {
   let peak = 0
   return {
     id: "stock.gain", type: "stock.gain", params: p, latency: 0,
+    captureState: () => Float64Array.of(peak),
+    restoreState: (s) => { peak = s[0]! },
     process(l, r, { meter } = {}) {
       const trimDb = num(p, "trimDb", 0) + num(p, "fadeDb", 0)
       const trim = db(trimDb)
@@ -297,16 +312,17 @@ const eqDevice = (p: Params, sr: number): Built => {
   const dKey: string[] = Array(8).fill("")
   let tick = 0
   let lastKey = ""
+  const refreshKey = (): string => [
+    num(p, "hpHz", 20), num(p, "hpSlope", 12), num(p, "lpHz", 20000), num(p, "lpSlope", 12),
+    num(p, "bellHz", 1000), num(p, "bellQ", 1), num(p, "bellGainDb", 0),
+    num(p, "midHz", 1000), num(p, "midQ", 1), num(p, "midGainDb", 0),
+    ...Array.from({ length: 8 }, (_, i) => [str(p, `band${i + 1}Type`, "off"), num(p, `band${i + 1}Hz`, 1000),
+      num(p, `band${i + 1}GainDb`, 0), num(p, `band${i + 1}Q`, 0.707), str(p, `band${i + 1}Slope`, "12"),
+      str(p, `band${i + 1}Channel`, "stereo"), num(p, `band${i + 1}DynRangeDb`, 0)].join(",")).join(";"),
+  ].join("|")
   const refresh = (): void => {
     // Dirty-check: trig recompute skipped when the resolved band tuple is unchanged.
-    const key = [
-      num(p, "hpHz", 20), num(p, "hpSlope", 12), num(p, "lpHz", 20000), num(p, "lpSlope", 12),
-      num(p, "bellHz", 1000), num(p, "bellQ", 1), num(p, "bellGainDb", 0),
-      num(p, "midHz", 1000), num(p, "midQ", 1), num(p, "midGainDb", 0),
-      ...Array.from({ length: 8 }, (_, i) => [str(p, `band${i + 1}Type`, "off"), num(p, `band${i + 1}Hz`, 1000),
-        num(p, `band${i + 1}GainDb`, 0), num(p, `band${i + 1}Q`, 0.707), str(p, `band${i + 1}Slope`, "12"),
-        str(p, `band${i + 1}Channel`, "stereo"), num(p, `band${i + 1}DynRangeDb`, 0)].join(",")).join(";"),
-    ].join("|")
+    const key = refreshKey()
     if (key === lastKey) return
     lastKey = key
     dApplied.fill(NaN)
@@ -338,8 +354,38 @@ const eqDevice = (p: Params, sr: number): Built => {
     }
   }
   refresh()
+  const eqBiquads: Biq[] = []
+  for (const band of bandBiquads) for (const pair of band) for (const b of pair) eqBiquads.push(b)
+  for (const group of [hp, lp]) for (const pair of group) for (const b of pair) eqBiquads.push(b)
+  for (const b of bell) eqBiquads.push(b)
+  for (const pair of det) for (const b of pair) eqBiquads.push(b)
   return {
     id: "stock.eq", type: "stock.eq", params: p, latency: 0,
+    captureState() {
+      const out = new Float64Array(eqBiquads.length * 9 + 8 * 3 + 1)
+      let o = 0
+      for (const b of eqBiquads) o = b.writeState(out, o)
+      out.set(dEnv, o); o += 8
+      out.set(dRed, o); o += 8
+      out.set(dApplied, o); o += 8
+      out[o] = tick
+      return out
+    },
+    restoreState(s) {
+      if (s.length !== eqBiquads.length * 9 + 8 * 3 + 1) throw new Error("stock.eq: invalid state snapshot")
+      let o = 0
+      for (const b of eqBiquads) o = b.readState(s, o)
+      dEnv.set(s.subarray(o, o + 8)); o += 8
+      dRed.set(s.subarray(o, o + 8)); o += 8
+      dApplied.set(s.subarray(o, o + 8)); o += 8
+      tick = s[o]!
+      lastKey = refreshKey()
+      for (let i = 0; i < 8; i++) {
+        const type = str(p, `band${i + 1}Type`, "off")
+        dKey[i] = type !== "off" && type !== "hp" && type !== "lp" && type !== "notch" && num(p, `band${i + 1}DynRangeDb`, 0) > 0
+          ? `${num(p, `band${i + 1}Hz`, 1000)}|${num(p, `band${i + 1}Q`, 0.707)}` : ""
+      }
+    },
     process(l, r, ctx = {}) {
       refresh()
       const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
@@ -1585,6 +1631,11 @@ const gateDevice = (p: Params, sr: number): Built => {
   let grPeak = 0 // device lifetime peak reduction, positive dB
   return {
     id: "stock.gate", type: "stock.gate", params: p, latency: 0,
+    captureState: () => Float64Array.of(env, hold, gr, grPeak),
+    restoreState: (s) => {
+      if (s.length !== 4) throw new Error("stock.gate: invalid state snapshot")
+      env = s[0]!; hold = s[1]!; gr = s[2]!; grPeak = s[3]!
+    },
     process(l, r, ctx = {}) {
       const thr = num(p, "thresholdDbfs", -40)
       const atkC = coef(num(p, "attackMs", 1), sr)
@@ -2072,6 +2123,11 @@ const bitcrusherDevice = (p: Params, sr: number): Built => {
   let holdL = 0; let holdR = 0; let count = 0
   return {
     id: "stock.bitcrusher", type: "stock.bitcrusher", params: p, latency: 0,
+    captureState: () => Float64Array.of(holdL, holdR, count),
+    restoreState: (s) => {
+      if (s.length !== 3) throw new Error("stock.bitcrusher: invalid state snapshot")
+      holdL = s[0]!; holdR = s[1]!; count = s[2]!
+    },
     process(l, r) {
       const bits = clamp(Math.round(num(p, "bits", 8)), 1, 16)
       const ds = clamp(Math.round(num(p, "downsample", 1)), 1, 64)
@@ -2099,6 +2155,19 @@ const filterDevice = (p: Params, sr: number): Built => {
   let lfoPh = 0
   return {
     id: "stock.filter", type: "stock.filter", params: p, latency: 0,
+    captureState() {
+      const out = new Float64Array(4 * 9 + 1)
+      let o = 0
+      for (const b of [bL[0]!, bL[1]!, bR[0]!, bR[1]!]) o = b.writeState(out, o)
+      out[o] = lfoPh
+      return out
+    },
+    restoreState(s) {
+      if (s.length !== 4 * 9 + 1) throw new Error("stock.filter: invalid state snapshot")
+      let o = 0
+      for (const b of [bL[0]!, bL[1]!, bR[0]!, bR[1]!]) o = b.readState(s, o)
+      lfoPh = s[o]!
+    },
     process(l, r) {
       const mode = str(p, "mode", "lp")
       const lp24 = mode === "lp24"
