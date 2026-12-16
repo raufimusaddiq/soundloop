@@ -71,8 +71,9 @@ and asset IDs — no shell, no plugin loading.
   if there are audio clips or non-portable processors. `pack` retains
   Soundloop's editable source and history. For recorded takes use `diagnose`
   and `denoise`, then `asset.adopt`; `encode` makes a verified AAC/MP3 copy;
-  `baku` makes a Baku stem/cue ZIP (`ba edit apply --ops @ops.json`; drop-frame
-  is only available at 30000/1001 or 60000/1001). `encode` needs local FFmpeg
+  `film` makes a self-contained stem/cue ZIP of aligned 48 kHz float WAVs
+  named by content digest plus `cues.json` timeline metadata (drop-frame is
+  only available at 30000/1001 or 60000/1001). `encode` needs local FFmpeg
   via `SOUNDLOOP_FFMPEG` or PATH and verifies decoded output before publishing.
 
 ## Working loop

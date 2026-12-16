@@ -37,10 +37,10 @@ file, and package the handoff.
    For a compressed review copy use `encode` (optional local FFmpeg via
    `SOUNDLOOP_FFMPEG` or PATH; verifies up to 4 attempts, ±0.5 LU target and
    codec padding) and check its decoded report separately; it does not
-   replace the verified WAV. For a Baku picture cut use `baku` (master or
-   explicit track stems), extract the ZIP and apply `ops.json` with
-   `ba edit apply --ops @ops.json`; `stem.set` replaces an existing stem/cue
-   with the same id while older media blobs remain intact.
+   replace the verified WAV. For a picture cut or timeline handoff use `film`
+   (master or explicit track stems): extract the ZIP and place the aligned WAV
+   stems and markers using `cues.json` filenames, placement, roles and sha256
+   digests.
 4. MIDI: `midi` exports type-1 SMF at 960 PPQ with tempo/time signatures,
    up to 16 tracks, expanded patterns, note timing and velocities; report
    unmapped automation. For DAW handoff use `dawproject` and review

@@ -38,7 +38,7 @@ import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
 import { canonical, FIELD, patchPins, pinScore, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, writeZip, type Stem } from "./dawproject.ts"
-import { filmHandoff } from "./film.ts"
+import { filmHandoff, filmManifest } from "./film.ts"
 import { expandScore, isQuietSection, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, SECTION_ROLE_PATTERN, SECTION_ROLES, scoreBarStartAtOrAfter, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf, timingKey } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
@@ -658,7 +658,10 @@ export const tools: Record<string, McpTool> = {
   denoise: tool("Adaptive spectral noise reduction on a mono/stereo WAV or asset. Returns a new float32 WAV ID; the source and score stay intact. strength 0..1 (0 bypasses); floorDb limits attenuation. Diagnosis fields concern the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Raw Welch psdDbfs bins require includeSpectrum:true. Compare before adopting.", { ...input, "strength?": "number", "floorDb?": "number", "includeSpectrum?": "boolean" }),
   "asset.adopt": tool("Add an exported WAV ID from this session to its sample library as a new asset. Use after comparing a denoised take. Existing clips are not replaced. Idempotent for the same base and requestId.", { ...change, audio: "string" }),
   encode: tool("Encode a WAV or asset ID as AAC (M4A) or MP3 with local FFmpeg (SOUNDLOOP_FFMPEG or PATH; optional, timeout SOUNDLOOP_FFMPEG_TIMEOUT_MS default 15000ms). Decode and verify the candidate over up to 4 gain-correction attempts: ceilingDbtp, optional targetLufs within ±0.5 LU, sample rate/channels, and codec padding (AAC <=2048, MP3 <=2304 frames). Publishes only verified bytes and returns source, artifact id/name and report. This does not complete the WAV delivery workflow.", { ...input, format: "string", ceilingDbtp: "number", "targetLufs?": "number", "bitrateKbps?": "integer" }),
-  baku: tool("Create a Baku ba edit ZIP: 48 kHz stereo float WAV stems, stem.set operations and a cue sheet (cues.json). Default master; supply tracks for aligned post-fader track taps instead (no downstream buses, returns or master). fps is a rational string such as 24000/1001; drop-frame ; is only valid at fractional 29.97 (30000/1001) or 59.94 (60000/1001). startTimecode is the absolute timeline timecode of sample zero. roles maps selected IDs to music (default), dialogue, ambience or sfx. Each stem carries a verified sha256 and a content-digest sl-<index>-<sha256>.wav name shared by ops.json, cues.json files and stem metadata, so older extracted files are not overwritten. Applying stem.set replaces any existing stem/cue with the same id; no Baku media field is set. Apply with ba edit apply --ops @ops.json.", {
+  film: tool("Create a self-contained film audio handoff ZIP: aligned 48 kHz stereo float32 WAV stems and a cues.json timeline manifest. Default master; supply tracks for aligned post-fader track taps instead (no downstream buses, returns or master). fps is a rational string such as 24000/1001 (default 24/1); drop-frame ; is only valid at fractional 29.97 (30000/1001) or 59.94 (60000/1001). startTimecode is the absolute timeline timecode of sample zero. roles maps selected IDs to arbitrary non-empty role labels (default music). Each stem carries a verified sha256 and a content-digest sl-<index>-<sha256>.wav filename shared by cues.json files and stem metadata, so older extracted files are not overwritten. The ZIP contains only the WAV stems and cues.json.", {
+    ...revision, "tracks?": "strings", "roles?": "object", "fps?": "string", "startTimecode?": "string", "maxSeconds?": "number",
+  }),
+  baku: tool("Optional Baku adapter (tested with Baku v0.7.2): create a Baku ba edit ZIP with aligned 48 kHz stereo float WAV stems, stem.set operations in ops.json and a cue sheet in cues.json. Same render, filenames and digests as film. Default master; supply tracks for aligned post-fader track taps instead (no downstream buses, returns or master). fps is a rational string such as 24000/1001; drop-frame ; is only valid at fractional 29.97 (30000/1001) or 59.94 (60000/1001). startTimecode is the absolute timeline timecode of sample zero. roles maps selected IDs to music (default), dialogue, ambience or sfx. Baku accepts sha256 and may accept late placements beyond the picture even when inaudible: Baku clips stems to the picture, so check placement and any returned warnings. Each stem carries a verified sha256 and a content-digest sl-<index>-<sha256>.wav name shared by ops.json, cues.json files and stem metadata, so older extracted files are not overwritten. Applying stem.set replaces any existing stem/cue with the same id; no Baku media field is set. Apply with ba edit apply --ops @ops.json.", {
     ...revision, "tracks?": "strings", "roles?": "object", "fps?": "string", "startTimecode?": "string", "maxSeconds?": "number",
   }),
   impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. quietSection/role breakdown|outro|intro suppresses lift warnings when no intent is given. Profile: ${playback}. Optional intent (${INTENT_NAMES}) evaluates the boundary against that expectation and reports suppressed rules; rules lists every metric, threshold and status.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer", "intent?": "string", "quietSection?": "boolean", "role?": "string" }),
@@ -719,6 +722,7 @@ for (const [name, example] of Object.entries({
   denoise: { session: "ID", audio: "WAV_ID", strength: 0.5, floorDb: -12 },
   "asset.adopt": { session: "ID", audio: "WAV_ID", base: "REVISION", requestId: "keep-take-1" },
   encode: { session: "ID", audio: "WAV_ID", format: "aac", ceilingDbtp: -1.5 },
+  film: { session: "ID", tracks: ["MUSIC_ID", "DIALOGUE_ID"], roles: { DIALOGUE_ID: "dialogue" }, fps: "24000/1001", startTimecode: "00:00:05:00" },
   baku: { session: "ID", tracks: ["MUSIC_ID", "DIALOGUE_ID"], roles: { DIALOGUE_ID: "dialogue" }, fps: "24000/1001", startTimecode: "00:00:05:00" },
   "transport.swap": { session: "ID", fromBar: 1, untilBar: 5, device: "offline" },
   probe: { session: "ID", chain: [{ id: "drum", type: "stock.drum", params: { mode: "kick" } }],
@@ -1212,6 +1216,76 @@ export class Soundloop {
     })
     const art = publish(p, out.archive, "dawproject")
     return { revision, ...art, ...out.summary, verification: out.verification }
+  }
+
+  /** Shared film handoff archive: neutral WAVs + cues.json for film; baku adds stem.set ops.json. */
+  private async filmArchive(p: Project, revision: string, a: Args, adapter: "film" | "baku") {
+    const score = p.read(revision)
+    const tracks = a.tracks as string[] | undefined
+    if (tracks && (!tracks.length || tracks.length > MAX_TRACKS || new Set(tracks).size !== tracks.length ||
+        !tracks.every(id => typeof id === "string" && score.tracks.some(t => t.id === id))))
+      throw trackError(`${adapter} requires distinct track IDs, or omit tracks for the master`, score, tracks.map(String))
+    const ids = tracks ?? ["master"]
+    const options = { ...this.renderInputs(p, revision, 48000), tap: ids[0] }
+    const { plan } = planBounce(score, options, a.maxSeconds as number | undefined)
+    if (!plan.frames || plan.frames * ids.length * 8 > 256 * 1024 ** 2)
+      throw Error(`${adapter} needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds`)
+    const handoffArgs = {
+      ...(a.fps !== undefined ? { fps: a.fps } : {}),
+      ...(a.startTimecode !== undefined ? { startTimecode: a.startTimecode } : {}),
+      ...(a.roles !== undefined ? { roles: a.roles } : {}),
+    }
+    const handoff = adapter === "baku" ? filmHandoff(score, revision, ids, plan.frames, handoffArgs) : null
+    const film = adapter === "film" ? filmManifest(score, revision, ids, plan.frames, handoffArgs) : handoff!.manifest
+    // One render keeps all stems in sync, even for a live plugin. The
+    // renderer also enforces its own aggregate retained-tap memory budget.
+    const { taps } = await bounceDetailed(score, { ...options, untilFrame: plan.untilFrame, cache: this.stems, blockCache: this.blocks }, ids)
+    const built = ids.map((id, i) => {
+      const channels = taps.get(id)
+      if (!channels) throw Error(`${adapter}: renderer did not return stem ${id}`)
+      if (channels[0].length !== plan.frames || channels[1].length !== plan.frames)
+        throw Error(`${adapter}: stem ${id} length differs from the planned window`)
+      const data = encodeWav(channels, 48000, "float32")
+      const sha256 = digest(data)
+      return { tap: id, data, sha256, name: `sl-${i}-${sha256}.wav` }
+    })
+    const manifestStems = film.stems.map((stem, i) => ({
+      ...stem,
+      source: built[i]!.name,
+      filename: built[i]!.name,
+      sha256: built[i]!.sha256,
+    }))
+    const manifestFiles = built.map((f) => f.name)
+    const manifest = {
+      ...film, files: manifestFiles, stems: manifestStems,
+      attributions: this.packages.attributions(score.packages ?? []),
+    }
+    const json = (name: string, value: unknown) => ({ name, data: new TextEncoder().encode(JSON.stringify(value, null, 2) + "\n") })
+    const files = built.map((f) => ({ name: f.name, data: f.data, store: true }))
+    const entries = adapter === "baku"
+      ? [...files, json("ops.json", handoff!.ops.map((op, i) => ({
+          ...op, stem: { ...op.stem, source: built[i]!.name, sha256: built[i]!.sha256 },
+        }))), json("cues.json", manifest)]
+      : [...files, json("cues.json", manifest)]
+    const entryNames = new Set<string>()
+    for (const entry of entries) {
+      const parts = entry.name.split("/")
+      if (!entry.name || entry.name.length > 512 || entry.name.includes("\\") ||
+          /[\x00-\x1f\x7f]/.test(entry.name) || entry.name.startsWith("/") || /^[A-Za-z]:/.test(entry.name) ||
+          parts.some((part) => !part || part === "." || part === "..") || entryNames.has(entry.name))
+        throw Error(`${adapter}: unsafe or duplicate archive path ${JSON.stringify(entry.name)}`)
+      entryNames.add(entry.name)
+    }
+    const archive = writeZip(entries)
+    const warnings = adapter === "baku" ? (handoff as { warnings?: string[] }).warnings : undefined
+    const result = {
+      revision, ...publish(p, archive, "zip"), size: archive.length, stems: manifestStems, files: manifestFiles,
+      frames: plan.frames, sampleRate: 48000,
+      ...(warnings?.length ? { warnings } : {}),
+    }
+    return adapter === "baku"
+      ? { ...result, next: "Extract the archive into the Baku project, review ops.json, then apply it with ba edit apply --ops @ops.json using the current Baku revision and a fresh request ID." }
+      : { ...result, next: "Extract the WAV stems and cues.json; place each stem and marker using the timeline metadata, filenames and sha256 digests." }
   }
 
   private pluginRuntime(p?: Project): PluginRuntimeOptions {
@@ -2659,63 +2733,7 @@ export class Soundloop {
       return { ...graph, ...(offline ? { offline: true } : {}), ...(warnings.length ? { warnings } : {}) }
     }
     if (name === "midi") return { revision, ...publish(p, encodeMidi(score), "mid") }
-    if (name === "baku") {
-      const tracks = a.tracks as string[] | undefined
-      if (tracks && (!tracks.length || tracks.length > MAX_TRACKS || new Set(tracks).size !== tracks.length ||
-          !tracks.every(id => typeof id === "string" && score.tracks.some(t => t.id === id))))
-        throw trackError("baku requires distinct track IDs, or omit tracks for the master", score, tracks.map(String))
-      const ids = tracks ?? ["master"]
-      const options = { ...this.renderInputs(p, revision, 48000), tap: ids[0] }
-      const { plan } = planBounce(score, options, a.maxSeconds as number | undefined)
-      if (!plan.frames || plan.frames * ids.length * 8 > 256 * 1024 ** 2)
-        throw Error("baku needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds")
-      // filmHandoff accepts only fps/startTimecode/roles and the audio sample
-      // count; startTimecode is the absolute timecode of sample zero.
-      const handoff = filmHandoff(score, revision, ids, plan.frames, {
-        fps: a.fps, startTimecode: a.startTimecode, roles: a.roles,
-      })
-      // One render keeps all stems in sync, even for a live plugin. The
-      // renderer also enforces its own aggregate retained-tap memory budget.
-      const { taps } = await bounceDetailed(score, { ...options, untilFrame: plan.untilFrame, cache: this.stems, blockCache: this.blocks }, ids)
-      const built = ids.map((id, i) => {
-        const channels = taps.get(id)
-        if (!channels) throw Error(`baku: renderer did not return stem ${id}`)
-        if (channels[0].length !== plan.frames || channels[1].length !== plan.frames)
-          throw Error(`baku: stem ${id} length differs from the planned window`)
-        const data = encodeWav(channels, 48000, "float32")
-        const sha256 = digest(data)
-        return { tap: id, data, sha256, name: `sl-${i}-${sha256}.wav` }
-      })
-      const manifestStems = handoff.manifest.stems.map((stem, i) => ({
-        ...stem,
-        source: built[i]!.name,
-        filename: built[i]!.name,
-        sha256: built[i]!.sha256,
-      }))
-      const manifestFiles = built.map((f) => f.name)
-      const ops = handoff.ops.map((op, i) => ({
-        ...op, stem: { ...op.stem, source: built[i]!.name, sha256: built[i]!.sha256 },
-      }))
-      const files = built.map((f) => ({ name: f.name, data: f.data, store: true }))
-      const manifest = {
-        ...handoff.manifest, files: manifestFiles, stems: manifestStems,
-        attributions: this.packages.attributions(score.packages ?? []),
-      }
-      const json = (name: string, value: unknown) => ({ name, data: new TextEncoder().encode(JSON.stringify(value, null, 2) + "\n") })
-      const entries = [...files, json("ops.json", ops), json("cues.json", manifest)]
-      const entryNames = new Set<string>()
-      for (const entry of entries) {
-        const parts = entry.name.split("/")
-        if (!entry.name || entry.name.length > 512 || entry.name.includes("\\") ||
-            /[\x00-\x1f\x7f]/.test(entry.name) || entry.name.startsWith("/") || /^[A-Za-z]:/.test(entry.name) ||
-            parts.some((part) => !part || part === "." || part === "..") || entryNames.has(entry.name))
-          throw Error(`baku: unsafe or duplicate archive path ${JSON.stringify(entry.name)}`)
-        entryNames.add(entry.name)
-      }
-      const archive = writeZip(entries)
-      return { revision, ...publish(p, archive, "zip"), size: archive.length, stems: manifestStems, files: manifestFiles, frames: plan.frames,
-        sampleRate: 48000, next: "Extract the archive into the Baku project, review ops.json, then apply it with ba edit apply --ops @ops.json using the current Baku revision and a fresh request ID." }
-    }
+    if (name === "film" || name === "baku") return this.filmArchive(p, revision, a, name)
     if (name === "dawproject") return this.dawproject(p, revision, a)
     const options: BounceOptions = {
       tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,

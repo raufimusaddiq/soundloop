@@ -24,11 +24,11 @@ Run `bun run soundloop lab` to check local availability.
 
 Beyond scoring: `diagnose` and `denoise` inspect and clean WAV/asset IDs, and
 `asset.adopt` adds an exported take to the sample library. `encode` writes a
-measured AAC (`.m4a`) or MP3 copy. `baku` packages aligned 48 kHz float stems with
-content-digest names, `ops.json` and `cues.json` for a Baku cut
-(`ba edit apply --ops @ops.json`).
+measured AAC (`.m4a`) or MP3 copy. `film` packages aligned 48 kHz float stems
+with content-digest names and `cues.json` timeline metadata for any picture or
+timeline tool.
 Use `bounce` with `verifyCache:true` to compare cached output against a fresh
-render before publishing. See the [reference](REFERENCE.md#restoration-encode-and-baku-handoff).
+render before publishing. See the [reference](REFERENCE.md#restoration-encode-and-film-handoff).
 
 ## Prompt for your agent
 

@@ -311,7 +311,7 @@ You can still bounce a preview at any time.
 constant nonzero signal. `deliver` rechecks for stuck output in 100 ms
 windows, even on older verified files. A DC offset alone is advisory.
 
-## Restoration, encode and Baku handoff
+## Restoration, encode and film handoff
 
 **Diagnose and denoise.** `diagnose` and `denoise` accept an exported WAV ID
 or a library asset digest; bytes are SHA-256 verified before analysis.
@@ -356,29 +356,36 @@ separately because encoding changes peaks and loudness. `artifact-path`
 resolves `wav`, `mid`, `svg`, `png`, `json`, `dawproject`, `m4a`, `mp3` and
 `zip` artifacts.
 
-**Baku handoff.** `baku` renders one aligned 48 kHz stereo float32 pass.
-Omit `tracks` for the master tap, or supply distinct track IDs for post-fader
-track taps (no downstream buses, returns or master; max 256 MiB of stems).
-Optional `fps` is a rational such as `24000/1001` (default `24/1`).
-`startTimecode` (`HH:MM:SS:FF`) is the absolute timeline position of sample
-zero and sets `stem.at` and all cue timecodes; SMPTE drop-frame with `;` is
-only valid at fractional 29.97 (`30000/1001`) or 59.94 (`60000/1001`), not
-at integer rates or other fractions. `roles` maps selected IDs to `music`
-(default), `dialogue`, `ambience` or `sfx`; `maxSeconds` caps the window.
-The ZIP contains safe, unique content-digest stem paths
-(`sl-<index>-<sha256>.wav`), `ops.json` (an array of `stem.set` operations
-with the same `source` names and verified `sha256`, and no Baku `media`
-field) and `cues.json` (the full cue sheet with `files`, original input
-track IDs and preserved per-stem metadata in `stems[]`, each with matching
-`source`/`filename` and added `sha256`, plus package attributions). Extract
-the archive inside the Baku project and apply with
-`ba edit apply --ops @ops.json` using the current Baku revision and a fresh
-request ID; the Baku CLI accepts `--ops @ops.json`. Applying `stem.set`
-replaces any existing stem/cue with the same stem `id` in the active
-timeline and leaves other cues alone; Baku resolves each source through its
-content-addressed blob store, so older media blobs are not overwritten. The
-tool result returns the manifest `stems` and `files` alongside the archive
-ID.
+**Film handoff.** `film` renders one aligned 48 kHz stereo float32 pass and
+packages a self-contained ZIP for any picture or timeline tool. Omit `tracks`
+for the master tap, or supply distinct track IDs for post-fader track taps
+(no downstream buses, returns or master; max 256 MiB of stems). Optional
+`fps` is a rational such as `24000/1001` (default `24/1`). `startTimecode`
+(`HH:MM:SS:FF`) is the absolute timeline position of sample zero and sets stem
+placement and all cue timecodes; SMPTE drop-frame with `;` is only valid at
+fractional 29.97 (`30000/1001`) or 59.94 (`60000/1001`), not at integer rates
+or other fractions. `roles` maps selected IDs to arbitrary non-empty role
+labels (default `music`); `maxSeconds` caps the window.
+The ZIP contains safe, unique content-digest stem filenames
+(`sl-<index>-<sha256>.wav`) and `cues.json` (the full timeline manifest with
+`files`, original input track IDs and per-stem metadata in `stems[]`, each
+with matching `source`/`filename` and `sha256`, plus package attributions).
+There is no host-specific operation file or host constraint on role names;
+use `cues.json` to place the WAVs and markers in any editor. The tool result
+returns the manifest `stems` and `files` alongside the archive ID.
+
+`baku` remains as an optional thin adapter for Baku projects: it uses the
+same aligned WAVs and `cues.json` and adds `ops.json` (an array of `stem.set`
+operations with the same `source` names and verified `sha256`, and no Baku
+`media` field); roles are limited to `music`, `dialogue`, `ambience` or `sfx`.
+Tested with Baku v0.7.2: Baku accepts `sha256`, and it clips stems to the
+picture—even late placements beyond the picture that are inaudible—so check
+placement and any returned warnings. Apply with `ba edit apply --ops
+@ops.json` using the current Baku revision and a fresh request ID; the Baku
+CLI accepts `--ops @ops.json`. Applying `stem.set` replaces any existing
+stem/cue with the same stem `id` in the active timeline and leaves other cues
+alone; Baku resolves each source through its content-addressed blob store, so
+older media blobs are not overwritten.
 
 **Cache verification.** `bounce` with `verifyCache:true` first rejects live
 plugins not positively marked deterministic (freeze the tracks or use a

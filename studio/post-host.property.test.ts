@@ -240,6 +240,68 @@ test("baku ZIP carries aligned float stems, verified ops/cues and never reuses o
   } finally { cleanup() }
 }, 60000)
 
+test("film ZIP is self-contained and accepts arbitrary role labels", async () => {
+  const { call, project, revision, cleanup } = await sessionForTest(stemScore)
+  try {
+    const args = { tracks: ["music", "dialogue"], roles: { music: "score", dialogue: "voiceover" },
+      fps: "24000/1001", startTimecode: "00:00:05:00", maxSeconds: 0.35 }
+    const result = await call("film", args)
+    expect(result.revision).toBe(revision)
+    expect(result.next).not.toContain("ops.json")
+    expect(result.next).not.toMatch(/Baku/i)
+    expect(result.frames).toBeGreaterThan(0)
+    expect(result.sampleRate).toBe(48000)
+    expect(result.warnings).toBeUndefined()
+    const stems = result.stems as { id: string; tap: string; role: string; source: string; filename: string;
+      sha256: string; samples: number; pictureFrames: number; timecode: string; at: number }[]
+    expect(stems.map(s => s.tap)).toEqual(["music", "dialogue"])
+    expect(stems.map(s => s.role)).toEqual(["score", "voiceover"])
+    expect(stems[0]!.at).toBe(240240)
+    expect(result.files).toEqual(stems.map(s => s.filename))
+    const zip = readZip(readFileSync(join(project.dir, result.name as string)))
+    assertSafeZipPaths(zip)
+    expect(zip.map(e => e.name).sort()).toEqual([...stems.map(s => s.filename), "cues.json"].sort())
+    expect(zip.some(e => e.name === "ops.json")).toBe(false)
+    const cues = zipJson(zip, "cues.json") as {
+      schema: string; fps: string; startTimecode: string; samples: number; frames: number
+      files: string[]; stems: typeof stems; cues: { startBar: number; sample: number }[]
+      markers: { startBar: number; sample: number }[]
+    }
+    expect(cues.schema).toBe("soundloop.film/1")
+    expect(cues.fps).toBe("24000/1001")
+    expect(cues.startTimecode).toBe("00:00:05:00")
+    expect(cues.samples).toBe(result.frames as number)
+    expect(cues.files).toEqual(result.files as string[])
+    expect(cues.stems).toEqual(stems)
+    expect(cues.cues).toEqual(cues.markers)
+    const byName = new Map(zip.map(e => [e.name, e]))
+    for (const stem of stems) {
+      expect(stem.filename).toMatch(/^sl-\d+-[a-f0-9]{64}\.wav$/)
+      expect(stem.source).toBe(stem.filename)
+      const file = byName.get(stem.filename)
+      expect(file).toBeDefined()
+      expect(sha256(file!.data)).toBe(stem.sha256)
+      const wav = decodeWav(file!.data)
+      expect(wav.sampleRate).toBe(48000)
+      expect(wav.info!.format).toBe("float32")
+      expect(wav.channels).toHaveLength(2)
+      expect(wav.channels[0]!.length).toBe(result.frames as number)
+      expect(stem.samples).toBe(result.frames as number)
+    }
+    const master = await call("film", { roles: { master: "score" }, maxSeconds: 0.2 })
+    const masterStems = master.stems as typeof stems
+    expect(masterStems).toHaveLength(1)
+    expect(masterStems[0]!.tap).toBe("master")
+    expect(masterStems[0]!.role).toBe("score")
+    const late = await call("baku", { startTimecode: "05:00:00:00", maxSeconds: 0.1 })
+    expect(late.warnings).toEqual([expect.stringMatching(/maximum possible picture timeline/)])
+    const lateFilm = await call("film", { startTimecode: "05:00:00:00", maxSeconds: 0.1 })
+    expect(lateFilm.warnings).toBeUndefined()
+    await expect(call("film", { roles: { master: "" }, maxSeconds: 0.2 })).rejects.toThrow()
+    await expect(call("film", { roles: { nope: "music" }, maxSeconds: 0.2 })).rejects.toThrow()
+  } finally { cleanup() }
+}, 60000)
+
 test("baku cue sheet uses absolute 24/1 placement and emits nonempty section cues", async () => {
   const source = `return {
     version:1,bpm:300,
