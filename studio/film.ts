@@ -1,19 +1,13 @@
-// Film handoff: exact 48 kHz sample/frame and SMPTE timecode math plus
-// Baku-compatible stem.set operations and a sidecar manifest. Picture and
-// audio share one rational rate; drop-frame is implied by `;` in timecode.
+// Film manifest: exact 48 kHz sample/frame and SMPTE timecode math plus an
+// editor-neutral film manifest and cue sheet. Picture and audio share one
+// rational rate; drop-frame is implied by `;` in timecode.
 import { createHash } from "node:crypto"
 import { barStartTick, scoreBarToFrame } from "./score.ts"
 import type { Score } from "./types.ts"
 
 export const FILM_SAMPLE_RATE = 48000
-export const FILM_ROLES = ["dialogue", "music", "sfx", "ambience"] as const
-export type FilmRole = (typeof FILM_ROLES)[number]
 export const DEFAULT_FPS = "24/1"
 export const DEFAULT_START_TIMECODE = "00:00:00:00"
-
-// Keep in sync with Baku's Timeline::validate limits.
-const MAX_FRAMES = 1_000_000
-const MAX_SAMPLES = 48_000 * 60 * 60 * 4
 
 export interface FilmRate { num: number; den: number }
 
@@ -23,9 +17,9 @@ export interface FilmCue {
   role: string
   startBar: number
   tick: number
-  /** Absolute Baku timeline sample of the cue, including startTimecode placement. */
+  /** Absolute timeline sample of the cue, including startTimecode placement. */
   sample: number
-  /** Nearest absolute Baku timeline picture frame (sampleToFrame rounding), including placement. */
+  /** Nearest absolute timeline picture frame (sampleToFrame rounding), including placement. */
   frame: number
   timecode: string
 }
@@ -33,11 +27,11 @@ export interface FilmCue {
 export interface FilmManifestStem {
   id: string
   tap: string
-  role: FilmRole
-  /** Project-relative safe WAV path, valid as Baku stem.source. */
+  role: string
+  /** Project-relative safe WAV path. */
   source: string
   filename: string
-  /** Baku stem.at: sample placement of startTimecode on the timeline. */
+  /** Sample placement of startTimecode on the timeline. */
   at: number
   sourceIn: number
   /** Exact WAV length in 48 kHz sample frames. */
@@ -68,17 +62,6 @@ export interface FilmManifest {
   markers: FilmCue[]
 }
 
-export interface FilmStem {
-  id: string
-  role: FilmRole
-  source: string
-  at: number
-  source_in: 0
-  samples: number
-}
-export interface FilmStemOp { op: "stem.set"; stem: FilmStem }
-export interface FilmHandoff { ops: FilmStemOp[]; manifest: FilmManifest }
-
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER)
 const MIN_SAFE = -MAX_SAFE
 
@@ -93,7 +76,7 @@ function gcd(a: bigint, b: bigint): bigint {
   return a
 }
 
-// Rounded nearest, ties away from zero, matching Baku's time::div_round.
+// Rounded nearest, ties away from zero.
 function divRound(n: bigint, d: bigint, label: string): bigint {
   if (d <= 0n) throw RangeError(`${label}: denominator must be positive`)
   let q = n / d
@@ -120,13 +103,12 @@ function rateFromBig(num: bigint, den: bigint): FilmRate {
   num /= g
   den /= g
   if (num < den) throw RangeError(`fps ${num}/${den} must be at least 1/1`)
-  if (num > 1_000_000n) throw RangeError(`fps numerator exceeds Baku limit 1000000: ${num}/${den}`)
-  if (num > den * 240n) throw RangeError(`fps exceeds Baku limit 240: ${num}/${den}`)
-  if (num > 0xffff_ffffn || den > 0xffff_ffffn) throw RangeError(`fps does not fit Baku u32 rate: ${num}/${den}`)
+  if (num > MAX_SAFE || den > MAX_SAFE)
+    throw RangeError(`fps exceeds safe integer range: ${num}/${den}`)
   return { num: Number(num), den: Number(den) }
 }
 
-/** Parse/reduce a positive rational fps string (`num/den`) within Baku's rate bounds. */
+/** Parse/reduce a positive rational fps string (`num/den`). */
 export function parseRate(input: string | FilmRate = DEFAULT_FPS): FilmRate {
   if (typeof input === "string") {
     const m = /^(\d{1,32})\/(\d{1,32})$/.exec(input)
@@ -332,26 +314,28 @@ function requireString(value: unknown, label: string): string {
 }
 
 /**
- * Build Baku `stem.set` operations (in `ids` order) and a sidecar manifest.
+ * Build the editor-neutral film manifest and cue sheet (in `ids` order).
  * `ids` is `["master"]` or selected score track IDs. Files are safe relative
  * names whose fingerprint changes with revision/score/rate/length/tap, so a
- * changed take never overwrites an earlier handoff in the Baku project.
- * `frames` is the exact audio sample-frame count on a 48 kHz timeline.
+ * changed take never overwrites an earlier manifest's files. `frames` is the
+ * exact audio sample-frame count on a 48 kHz timeline.
+ *
+ * Roles are free non-empty labels (default `music`).
  */
-export function filmHandoff(
+export function filmManifest(
   score: Score,
   revision: string,
   ids: string[],
   frames: number,
   args: Record<string, unknown>,
-): FilmHandoff {
+): FilmManifest {
   if (typeof revision !== "string" || !revision.trim())
-    throw Error("filmHandoff: revision must be a non-empty string")
+    throw Error("filmManifest: revision must be a non-empty string")
   if (typeof args !== "object" || args === null || Array.isArray(args))
-    throw Error("filmHandoff: args must be an object")
+    throw Error("filmManifest: args must be an object")
   const allowed = new Set(["fps", "startTimecode", "roles"])
   for (const key of Object.keys(args))
-    if (!allowed.has(key)) throw Error(`filmHandoff: unknown argument ${JSON.stringify(key)}`)
+    if (!allowed.has(key)) throw Error(`filmManifest: unknown argument ${JSON.stringify(key)}`)
 
   const rate = parseRate(args.fps === undefined ? DEFAULT_FPS : requireString(args.fps, "args.fps"))
   const fps = `${rate.num}/${rate.den}`
@@ -363,50 +347,46 @@ export function filmHandoff(
   const dropFrame = start.dropFrame
 
   if (typeof frames !== "number" || !Number.isSafeInteger(frames) || frames <= 0)
-    throw Error("filmHandoff: frames must be a positive audio sample-frame count")
+    throw Error("filmManifest: frames must be a positive audio sample-frame count")
   const samples = frames
-  if (samples > MAX_SAMPLES)
-    throw Error(`filmHandoff: audio duration exceeds Baku limit ${MAX_SAMPLES} samples`)
   const pictureFrames = fromBigInt(
     (BigInt(samples) * BigInt(rate.num) + BigInt(FILM_SAMPLE_RATE) * BigInt(rate.den) - 1n) /
       (BigInt(FILM_SAMPLE_RATE) * BigInt(rate.den)),
     "picture frames",
   )
-  if (pictureFrames > MAX_FRAMES)
-    throw Error(`filmHandoff: derived picture span exceeds Baku limit ${MAX_FRAMES} frames`)
   const placementSamples = frameToSample(start.frames, rate)
 
   if (!Array.isArray(ids) || ids.length === 0)
-    throw Error("filmHandoff: ids must be a non-empty array")
+    throw Error("filmManifest: ids must be a non-empty array")
   const selected: string[] = []
   const seenIds = new Set<string>()
   for (const raw of ids) {
     if (typeof raw !== "string" || !raw.trim())
-      throw Error("filmHandoff: ids entries must be non-empty strings")
-    if (seenIds.has(raw)) throw Error(`filmHandoff: duplicate id ${JSON.stringify(raw)}`)
+      throw Error("filmManifest: ids entries must be non-empty strings")
+    if (seenIds.has(raw)) throw Error(`filmManifest: duplicate id ${JSON.stringify(raw)}`)
     seenIds.add(raw)
     selected.push(raw)
   }
   const master = selected.length === 1 && selected[0] === "master"
   if (!master && selected.includes("master"))
-    throw Error('filmHandoff: ids must be ["master"] or selected track IDs, not mixed')
+    throw Error('filmManifest: ids must be ["master"] or selected track IDs, not mixed')
   const tracks = Array.isArray(score?.tracks) ? score.tracks : []
   const trackIds = new Set(tracks.map((t) => t.id))
   if (!master)
     for (const id of selected)
-      if (!trackIds.has(id)) throw Error(`filmHandoff: unknown track ID ${JSON.stringify(id)}`)
+      if (!trackIds.has(id)) throw Error(`filmManifest: unknown track ID ${JSON.stringify(id)}`)
 
-  const roles = new Map<string, FilmRole>()
+  const roles = new Map<string, string>()
   if (args.roles !== undefined) {
     const raw = args.roles
     if (typeof raw !== "object" || raw === null || Array.isArray(raw))
-      throw Error("filmHandoff: args.roles must be an object keyed by tap ID")
+      throw Error("filmManifest: args.roles must be an object keyed by tap ID")
     for (const [tap, role] of Object.entries(raw as Record<string, unknown>)) {
       if (!seenIds.has(tap))
-        throw Error(`filmHandoff: args.roles has unknown tap ID ${JSON.stringify(tap)}`)
-      if (typeof role !== "string" || !(FILM_ROLES as readonly string[]).includes(role))
-        throw Error(`filmHandoff: invalid role for ${JSON.stringify(tap)}; expected ${FILM_ROLES.join(", ")}`)
-      roles.set(tap, role as FilmRole)
+        throw Error(`filmManifest: args.roles has unknown tap ID ${JSON.stringify(tap)}`)
+      if (typeof role !== "string" || role.trim().length === 0)
+        throw Error(`filmManifest: role for ${JSON.stringify(tap)} must be a non-empty string`)
+      roles.set(tap, role)
     }
   }
 
@@ -424,15 +404,12 @@ export function filmHandoff(
   const scoreDigest = sha256(canonical(score))
   const timecodeAt = (frame: number | bigint) => formatTimecode(frame, rate, dropFrame)
 
-  const ops: FilmStemOp[] = []
   const manifestStems: FilmManifestStem[] = []
   for (const tap of selected) {
     const role = roles.get(tap) ?? "music"
     const id = stemIdFor(tap)
     const token = sha256([revision, scoreDigest, fps, String(samples), tap].join("\0")).slice(0, 16)
     const source = `film-${safeSlug(tap)}-${token}.wav`
-    const stem: FilmStem = { id, role, source, at: placementSamples, source_in: 0, samples }
-    ops.push({ op: "stem.set", stem })
     manifestStems.push({
       id, tap, role, source, filename: source, at: placementSamples, sourceIn: 0,
       samples, pictureFrames, timecode: startTimecode,
@@ -450,6 +427,8 @@ export function filmHandoff(
     usedCueIds.add(id)
     const tick = barStartTick(section.startBar, score)
     const sample = placementSamples + scoreSample
+    if (!Number.isSafeInteger(sample))
+      throw RangeError("filmManifest: cue sample exceeds safe integer range")
     const frame = sampleToFrame(sample, rate)
     cues.push({
       id,
@@ -463,7 +442,7 @@ export function filmHandoff(
     })
   }
 
-  const manifest: FilmManifest = {
+  return {
     schema: "soundloop.film/1",
     revision,
     fps,
@@ -471,7 +450,7 @@ export function filmHandoff(
     nominalFps: info.nominal,
     dropFrame,
     startTimecode,
-    endTimecode: formatTimecode(start.frames + pictureFrames, rate, dropFrame),
+    endTimecode: formatTimecode(BigInt(start.frames) + BigInt(pictureFrames), rate, dropFrame),
     frames: pictureFrames,
     sampleRate: FILM_SAMPLE_RATE,
     samples,
@@ -480,5 +459,4 @@ export function filmHandoff(
     cues,
     markers: cues,
   }
-  return { ops, manifest }
 }
