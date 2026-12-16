@@ -228,6 +228,8 @@ export interface NativeTransportOptions extends DaemonOptions {
   daemon?: MonitorDaemon // inject a started daemon (tests); otherwise one is spawned
   /** Re-render the current material with these tracks soloed/muted; used by solo()/mute(). */
   render?: (tracks: { solo: string[]; mute: string[] }) => Promise<Audio>
+  /** Initial solo/mute audition (a restarted transport carries the previous one over). */
+  audition?: { solo: string[]; mute: string[] }
 }
 /** How a quantized swap lands: on the next bar ("bar", bars of equal frame length in
  *  the buffer) or, when tempo/meter changes make bars unequal, on the next loop wrap
@@ -268,6 +270,8 @@ export class NativeTransport {
     this.transport = new Transport({ sampleRate: first.sampleRate, bufferSize: first.bufferFrames, meterMap: this.timing.meterMap })
     this.origin = barStartTick(this.fromBar, this.timing)
     this.last = first
+    this.soloIds = new Set(opts.audition?.solo)
+    this.muteIds = new Set(opts.audition?.mute)
   }
 
   static async open(opts: NativeTransportOptions): Promise<NativeTransport> {
@@ -415,6 +419,9 @@ export class NativeTransport {
     }
     return { barFrames: Math.max(1, frames), bars: 1, quantum: "loop" }
   }
+
+  /** Current solo/mute audition override (what a re-render, or a newly swapped revision, must apply). */
+  get audition(): { solo: string[]; mute: string[] } { return { solo: [...this.soloIds], mute: [...this.muteIds] } }
 
   /** Audition only these tracks (empty clears). Re-renders and hot-swaps on the next bar. */
   async solo(trackIds: string[]): Promise<NativeStatus> {
