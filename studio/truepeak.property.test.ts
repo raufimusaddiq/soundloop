@@ -108,14 +108,35 @@ propTest("true-peak-never-below-sample-peak-scales-linearly-and-is-channel-order
     expect(truePeakAmplitude([gl, gr]) / (tp * g)).toBeCloseTo(1, 5) // Float32 rounding only
   }))
 
+// The two one-pole filters in noise() still pass energy at Nyquist. For the
+// band-limited comparison use a 65-tap Blackman-windowed low-pass at 0.25 fs.
+// Keep the full convolution so neither edge is abruptly cut at the WAV boundary.
+function bandLimit(x: Float32Array): Float32Array {
+  const out = new Float64Array(x.length + 64)
+  for (let j = 0; j <= 64; j++) {
+    const k = j - 32, t = 2 * Math.PI * j / 64
+    const sinc = k === 0 ? 0.5 : Math.sin(0.5 * Math.PI * k) / (Math.PI * k)
+    const h = sinc * (0.42 - 0.5 * Math.cos(t) + 0.08 * Math.cos(2 * t))
+    for (let i = 0; i < x.length; i++) out[i + j] += x[i] * h
+  }
+  return Float32Array.from(out)
+}
+
 propTest("true-peak-tracks-a-16x-reference-on-band-limited-material", { maxRuns: 24 }, property(
   gen.int({ min: 0, max: 1e6 }), gen.int({ min: 1, max: 5 }),
   (seed, smoothTenths) => {
-    // smooth <= 0.5 keeps the energy well under 0.3 fs; the 4x grid then costs <= ~0.25 dB
-    const x = noise(seed, 3000, smoothTenths / 10, 0.98)
+    const x = bandLimit(noise(seed, 3000, smoothTenths / 10, 0.98))
     const tp = dB(truePeakAmplitude([x])), ref = dB(referencePeak(x))
     expect(tp).toBeLessThanOrEqual(ref + 0.05) // the truncated reference itself is good to ~0.03 dB
     expect(tp).toBeGreaterThanOrEqual(ref - 0.25)
+  }))
+
+propTest("wideband-seed-retains-all-peaks-before-band-limiting", { maxRuns: 1 },
+  property(gen.constant(184494), seed => {
+    const raw = noise(seed, 3000, 0.4, 0.98)
+    expect(truePeakAmplitude([raw])).toBe(bruteForce(raw))
+    const filtered = bandLimit(raw)
+    expect(Math.abs(dB(truePeakAmplitude([filtered])) - dB(referencePeak(filtered)))).toBeLessThan(0.05)
   }))
 
 propTest("sine-true-peak-error-stays-inside-the-4x-grid-limit", { maxRuns: 40 }, property(
