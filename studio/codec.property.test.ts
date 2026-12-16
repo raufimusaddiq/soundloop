@@ -637,6 +637,130 @@ realTest("unmeasurable loudness with targetLufs is recoverable and cleans up", a
   expect(codecTemps()).toEqual(before)
 })
 
+realTest("feasible positive gain retry succeeds when the ceiling leaves headroom", async () => {
+  const source = [mono(SR * 2, 10 ** (-0.5 / 20), 440)]
+  const ceilingDbtp = 0
+  const before = codecTemps()
+  const probe = await encodeVerified(source, SR, { format: "mp3", ceilingDbtp })
+  const baseLufs = probe.report.integratedLufs
+  const basePeak = probe.report.truePeakDbtp
+  expect(baseLufs).not.toBeNull()
+  expect(basePeak).not.toBeNull()
+  expect(basePeak! + 0.1).toBeLessThanOrEqual(ceilingDbtp)
+  // Derive a portable target just outside tolerance so a small positive gain is required.
+  const targetLufs = +(baseLufs! + LUFS_TOLERANCE + 0.1).toFixed(3)
+  expect(targetLufs).toBeGreaterThan(baseLufs! + LUFS_TOLERANCE)
+  expect(targetLufs).toBeLessThanOrEqual(0)
+  const result = await encodeVerified(source, SR, { format: "mp3", ceilingDbtp, targetLufs })
+  const r = result.report
+  expect(r.passed).toBe(true)
+  expect(r.gainDb).toBeGreaterThan(0)
+  expect(r.attempts).toBeGreaterThanOrEqual(2)
+  expect(r.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+  expect(r.history).toHaveLength(r.attempts)
+  expect(r.history.map((h) => h.attempt)).toEqual(r.history.map((_, i) => i + 1))
+  expect(r.history[0]!.gainDb).toBe(0)
+  expect(r.history[0]!.loudnessOk).toBe(false)
+  expect(r.history.some((h) => h.gainDb > 0 && h.integratedLufs !== null && h.loudnessOk)).toBe(true)
+  for (const h of r.history) {
+    expect(Number.isFinite(h.gainDb)).toBe(true)
+    expect(h.gainDb).toBeGreaterThanOrEqual(-120)
+    expect(h.gainDb).toBeLessThanOrEqual(60)
+  }
+  const last = r.history[r.history.length - 1]!
+  expect(last.gainDb).toBe(r.gainDb)
+  expect(last.integratedLufs).toBe(r.integratedLufs)
+  expect(last.truePeakDbtp).toBe(r.truePeakDbtp)
+  expect(r.integratedLufs).not.toBeNull()
+  expect(Math.abs(r.integratedLufs! - targetLufs)).toBeLessThanOrEqual(LUFS_TOLERANCE + 1e-6)
+  expect(r.truePeakDbtp).not.toBeNull()
+  expect(r.truePeakDbtp!).toBeLessThanOrEqual(ceilingDbtp)
+  expect(r.truePeakHeadroomDb!).toBeGreaterThanOrEqual(0)
+  expect(r.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+  expect(codecTemps()).toEqual(before)
+})
+
+realTest("below-gate quiet audio retries bounded gain and reaches a feasible MP3 target", async () => {
+  const source = [mono(SR * 2, 10 ** (-70 / 20), 440)]
+  const before = codecTemps()
+  const result = await encodeVerified(source, SR, { format: "mp3", ceilingDbtp: -1, targetLufs: -30 })
+  const r = result.report
+  expect(result.extension).toBe("mp3")
+  expect(r.passed).toBe(true)
+  expect(r.targetLufs).toBe(-30)
+  expect(r.integratedLufs).not.toBeNull()
+  expect(Math.abs(r.integratedLufs! - (-30))).toBeLessThanOrEqual(LUFS_TOLERANCE + 1e-6)
+  expect(r.truePeakDbtp).not.toBeNull()
+  expect(r.truePeakDbtp!).toBeLessThanOrEqual(-1)
+  expect(r.truePeakHeadroomDb!).toBeGreaterThanOrEqual(0)
+  expect(r.gainDb).toBeGreaterThan(0)
+  expect(r.attempts).toBeGreaterThanOrEqual(2)
+  expect(r.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+  expect(r.history).toHaveLength(r.attempts)
+  expect(r.history.map((h) => h.attempt)).toEqual(r.history.map((_, i) => i + 1))
+  expect(r.history[0]!.gainDb).toBe(0)
+  expect(r.history[0]!.integratedLufs).toBeNull()
+  expect(r.history.some((h) => h.integratedLufs !== null)).toBe(true)
+  for (const h of r.history) {
+    expect(Number.isFinite(h.gainDb)).toBe(true)
+    expect(h.gainDb).toBeGreaterThanOrEqual(-120)
+    expect(h.gainDb).toBeLessThanOrEqual(60)
+  }
+  const last = r.history[r.history.length - 1]!
+  expect(last.gainDb).toBe(r.gainDb)
+  expect(last.integratedLufs).toBe(r.integratedLufs)
+  expect(last.truePeakDbtp).toBe(r.truePeakDbtp)
+  expect(r.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+  expect(r.timing.ok).toBe(true)
+  expect(codecTemps()).toEqual(before)
+})
+
+realTest("too-short audio stays CODEC_LUFS_UNMEASURABLE instead of gain-retrying", async () => {
+  const before = codecTemps()
+  const tooShort = [mono(Math.round(SR * 0.2), 0.25, 440)]
+  let err: { code?: string; details?: Record<string, any> } | undefined
+  try {
+    await encodeVerified(tooShort, SR, { format: "mp3", ceilingDbtp: -1, targetLufs: -14 })
+  } catch (e) {
+    err = e as typeof err
+  }
+  expect(err?.code).toBe("CODEC_LUFS_UNMEASURABLE")
+  const report = err?.details?.report
+  expect(report.passed).toBe(false)
+  expect(report.integratedLufs).toBeNull()
+  expect(report.attempts).toBeGreaterThanOrEqual(1)
+  expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+  expect(report.history).toHaveLength(report.attempts)
+  expect(codecTemps()).toEqual(before)
+})
+
+realTest("below-gate audio with an impossible target reports CODEC_LIMITS_UNMET after bounded retries", async () => {
+  const before = codecTemps()
+  const source = [mono(SR * 2, 10 ** (-70 / 20), 440)]
+  let err: { code?: string; details?: Record<string, any> } | undefined
+  try {
+    await encodeVerified(source, SR, { format: "mp3", ceilingDbtp: -1, targetLufs: -1 })
+  } catch (e) {
+    err = e as typeof err
+  }
+  expect(err?.code).toBe("CODEC_LIMITS_UNMET")
+  const report = err?.details?.report
+  expect(report.passed).toBe(false)
+  expect(report.attempts).toBeGreaterThanOrEqual(1)
+  expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+  expect(report.history).toHaveLength(report.attempts)
+  expect(report.checks.loudness).toBe(false)
+  expect(report.integratedLufs).not.toBeNull()
+  expect(report.truePeakDbtp).not.toBeNull()
+  expect(report.truePeakDbtp!).toBeLessThanOrEqual(-1)
+  expect(report.history.some((h: any) => h.integratedLufs !== null)).toBe(true)
+  const last = report.history[report.history.length - 1]
+  expect(last.gainDb).toBe(report.gainDb)
+  expect(last.integratedLufs).toBe(report.integratedLufs)
+  expect(last.truePeakDbtp).toBe(report.truePeakDbtp)
+  expect(codecTemps()).toEqual(before)
+})
+
 propTest("unsupported rates, channel counts and nonfinite samples are rejected before ffmpeg", { maxRuns: 25 }, property(
   gen.int({ min: 0, max: 1 }), gen.int({ min: 1, max: 7000 }), gen.int({ min: 3, max: 8 }), gen.int({ min: 0, max: 99_999 }),
   async (formatIdx, badRate, badChannels, sampleIdx) => {
