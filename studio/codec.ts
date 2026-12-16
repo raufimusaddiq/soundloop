@@ -883,10 +883,6 @@ export async function encodeVerified(
       if (conflictBoost > LUFS_TOLERANCE && gainDb + conflictBoost - LUFS_TOLERANCE < maxStagedGainDb) {
         boostFloorDb = gainDb + conflictBoost - LUFS_TOLERANCE
         nextGainDb = Math.min(maxStagedGainDb, gainDb + conflictBoost)
-      } else if (peakCut > 0 && boostFloorDb !== undefined && gainDb > boostFloorDb) {
-        // A boost overshot. Bisect the untried part of the loudness band
-        // instead of extrapolating a cut from an unstable encoded peak.
-        nextGainDb = (boostFloorDb + gainDb) / 2
       } else if (peakCut > 0) {
         // Peak ceiling is fail-safe: never trade an over-peak deliverable for
         // loudness. When loudness is too loud, the stronger cut satisfies both.
@@ -894,6 +890,10 @@ export async function encodeVerified(
           ? cfg.targetLufs - integratedLufs : 0
         const adjustment = Math.min(loudnessCut, -peakCut)
         nextGainDb = Math.min(gainDb + adjustment, maxStagedGainDb)
+        // Use the measured overshoot whenever the cut still fits the
+        // loudness band. Bisect only if it would undo too much of a boost.
+        if (boostFloorDb !== undefined && gainDb > boostFloorDb && nextGainDb <= boostFloorDb)
+          nextGainDb = (boostFloorDb + gainDb) / 2
       } else {
         // Loudness-only retries stay inside the feasible gain bracket, the
         // staged-input ceiling and real decoded peak headroom, so an

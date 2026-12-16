@@ -732,6 +732,8 @@ for (const [seed, peak, ceilingDbtp, targetLufs] of [
   [12345, -12, -7.32, -14.085],
   [999, -8, -3.074, -10.077],
   [877, -16, -11.444, -18.045],
+  [54321, -16, -11.044, -18.076],
+  [54321, -16, -10.948, -18.076],
 ]) {
   realTest(`MP3 handles nonlinear near-ceiling peaks (noise seed ${seed})`, async () => {
     const x = broadbandNoise(peak, seed)
@@ -744,6 +746,17 @@ for (const [seed, peak, ceilingDbtp, targetLufs] of [
     expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
   })
 }
+
+realTest("AAC can recover loudness after an initial peak cut and a nonlinear rebound", async () => {
+  const ceilingDbtp = -7.434, targetLufs = -14.439
+  const { report } = await encodeVerified([broadbandNoise(-12, 1234)], SR, opts({ ceilingDbtp, targetLufs }))
+  expect(report.truePeakDbtp).not.toBeNull()
+  expect(report.integratedLufs).not.toBeNull()
+  expect(report.truePeakDbtp!).toBeLessThanOrEqual(ceilingDbtp)
+  expect(Math.abs(report.integratedLufs! - targetLufs)).toBeLessThanOrEqual(LUFS_TOLERANCE)
+  expect(report.history).toHaveLength(report.attempts)
+  expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+})
 
 realTest("quiet broadband MP3 uses decoded codec loss to clear the absolute loudness gate", async () => {
   const x = broadbandNoise(-70)

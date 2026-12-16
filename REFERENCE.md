@@ -386,8 +386,9 @@ trading the peak ceiling for loudness (when both peak and loudness are too loud,
 the stronger cut is applied). Loudness retries aim at the requested target.
 If the target lies at or beyond a limit, they aim midway through the feasible
 portion of the ±0.5 LU band. If a boost overshoots the peak ceiling,
-the next attempt bisects the remaining gain interval above the predicted
-loudness minimum. When the initial decode is both too quiet and over peak,
+the next attempt uses the measured peak correction unless it would reach
+or cross the predicted loudness minimum. In that case it bisects the
+remaining gain interval. When the initial decode is both too quiet and over peak,
 the solver can also probe this band within the staged-input cap: cutting
 gain alone cannot resolve both errors. Every probe must pass the same
 decoded limits. Lossy peaks can vary nonlinearly, so exhausting four
