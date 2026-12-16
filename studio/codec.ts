@@ -119,6 +119,8 @@ const DEFAULT_BITRATE_KBPS = 192
 const PEAK_RETRY_MARGIN_DB = 0.1
 const MAX_PEAK_RETRY_MARGIN_DB = 1
 const PEAK_RETRY_MARGIN_GROWTH = 4
+const LOUDNESS_RETRY_MARGIN_DB = 0.05
+const LOUDNESS_ABSOLUTE_GATE_LUFS = -70
 const GAIN_REPEAT_TOLERANCE_DB = 0.01
 const MIN_GAIN_DB = -120
 const MAX_GAIN_DB = 60
@@ -514,6 +516,43 @@ function measureLufs(channels: Float32Array[], sampleRate: number): number | nul
   return isNumber(m.value) ? m.value : null
 }
 
+function estimateSourceLufs(
+  channels: Float32Array[], sampleRate: number, sourcePeakDb: number | null,
+): number | null {
+  const direct = lufsOf(channels, sampleRate)
+  if (isNumber(direct.value)) return direct.value
+  if (direct.reason === "too_short" || sourcePeakDb === null) return null
+  // Genuine signal below the absolute gate: measure a peak-normalized copy and
+  // subtract the analysis gain. Digital silence has no finite peak and returns
+  // null above; too-short clips cannot be measured at any gain.
+  const boostDb = Math.max(0, -sourcePeakDb)
+  if (!(boostDb > 0) || !Number.isFinite(boostDb)) return null
+  const gain = 10 ** (boostDb / 20)
+  const boosted = channels.map((channel) => {
+    const out = new Float32Array(channel.length)
+    for (let i = 0; i < channel.length; i++) out[i] = Math.fround(channel[i]! * gain)
+    return out
+  })
+  const scaled = lufsOf(boosted, sampleRate)
+  return isNumber(scaled.value) ? scaled.value - boostDb : null
+}
+
+function loudnessRetryDeltaDb(measuredLufs: number, targetLufs: number): number {
+  const error = targetLufs - measuredLufs
+  if (error > 0) {
+    // Aim just inside the lower tolerance edge (but above the absolute gate)
+    // so tiny misses do not demand a full recentering boost near the ceiling.
+    const aim = Math.max(targetLufs - LUFS_TOLERANCE, LOUDNESS_ABSOLUTE_GATE_LUFS) +
+      LOUDNESS_RETRY_MARGIN_DB
+    return aim - measuredLufs
+  }
+  if (error < 0) {
+    const aim = targetLufs + LUFS_TOLERANCE - LOUDNESS_RETRY_MARGIN_DB
+    return aim - measuredLufs
+  }
+  return 0
+}
+
 function timingOf(
   sourceFrames: number, sampleRate: number, channelCount: number,
   decoded: ReturnType<typeof decodeWav>, format: CodecFormat,
@@ -616,19 +655,28 @@ export async function encodeVerified(
   // >0 dBFS input clips inside AAC/MP3 and makes decoded peak/LUFS response
   // nonlinear, wasting retries. Aim just below the stricter of 0 dBFS safety
   // headroom and the requested ceiling. In-range sources keep their scale.
-  // Retry gains stay at or below the same staged-input ceiling so a loudness
-  // correction does not push the encoder further into overload; each output is
-  // still decoded and measured independently.
+  // Separate that preattenuation from the staged-gain ceiling: out-of-range
+  // sources never retry above their preattenuated gain, in-range sources may
+  // take positive gain only up to a 0 dBFS source true peak, and digital
+  // silence is never boosted. Retries also respect real decoded peak headroom
+  // below the requested ceiling and are still decoded and measured each pass.
   const sourcePeakAmp = truePeakAmplitude(channels)
   const sourcePeakDb = sourcePeakAmp > 0 ? 20 * Math.log10(sourcePeakAmp) : null
   const preattenuationFloorDb = Math.min(-1, cfg.ceilingDbtp - PEAK_RETRY_MARGIN_DB)
+  const preattenuationGainDb = sourcePeakAmp > 1 && sourcePeakDb !== null
+    ? Math.max(MIN_GAIN_DB, Math.min(MAX_GAIN_DB, preattenuationFloorDb - sourcePeakDb))
+    : 0
   const maxStagedGainDb = sourcePeakDb === null
-    ? MAX_GAIN_DB
-    : Math.max(MIN_GAIN_DB, Math.min(MAX_GAIN_DB, preattenuationFloorDb - sourcePeakDb))
-  let gainDb = sourcePeakAmp > 1 ? maxStagedGainDb : 0
+    ? 0
+    : sourcePeakAmp > 1
+      ? preattenuationGainDb
+      : Math.max(0, Math.min(MAX_GAIN_DB, -sourcePeakDb))
+  let gainDb = sourcePeakAmp > 1 ? preattenuationGainDb : 0
   let lastReport: CodecReport | undefined
   const attemptedGains: number[] = []
   let peakMissStreak = 0
+  let nullLoudnessMissStreak = 0
+  let sourceLufsEstimateDb: number | null | undefined
   let loudMinGainDb = MIN_GAIN_DB
   let loudMaxGainDb = MAX_GAIN_DB
   let peakFailMaxGainDb = MAX_GAIN_DB
@@ -779,13 +827,17 @@ export async function encodeVerified(
           report: lastReport,
           suggestions: ["Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."],
         })
-      if (cfg.targetLufs !== undefined && integratedLufs === null)
-        throw recoverable("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent or too short)", {
-          expected: `integrated loudness within ±${LUFS_TOLERANCE} LU of ${cfg.targetLufs} LUFS`,
-          actual: "unmeasurable",
-          report: lastReport,
-          suggestions: ["Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs."],
-        })
+      if (cfg.targetLufs !== undefined && integratedLufs === null) {
+        if (sourceLufsEstimateDb === undefined)
+          sourceLufsEstimateDb = estimateSourceLufs(channels, sampleRate, sourcePeakDb)
+        if (sourceLufsEstimateDb === null)
+          throw recoverable("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent or too short)", {
+            expected: `integrated loudness within ±${LUFS_TOLERANCE} LU of ${cfg.targetLufs} LUFS`,
+            actual: "unmeasurable",
+            report: lastReport,
+            suggestions: ["Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs."],
+          })
+      }
 
       if (timing.ok && alignment.ok && truePeakOk && loudnessOk)
         return { bytes, extension: cfg.extension, report: lastReport }
@@ -811,6 +863,12 @@ export async function encodeVerified(
       } else {
         peakMissStreak = 0
       }
+      if (cfg.targetLufs !== undefined && integratedLufs === null) {
+        nullLoudnessMissStreak++
+        loudMinGainDb = Math.max(loudMinGainDb, gainDb)
+      } else {
+        nullLoudnessMissStreak = 0
+      }
       if (cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk) {
         if (integratedLufs > cfg.targetLufs + LUFS_TOLERANCE)
           loudMaxGainDb = Math.min(loudMaxGainDb, gainDb)
@@ -819,7 +877,7 @@ export async function encodeVerified(
       }
 
       const lufsCorrection = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
-        ? cfg.targetLufs - integratedLufs : 0
+        ? loudnessRetryDeltaDb(integratedLufs, cfg.targetLufs) : 0
       const retryMargin = Math.min(
         MAX_PEAK_RETRY_MARGIN_DB,
         PEAK_RETRY_MARGIN_DB * PEAK_RETRY_MARGIN_GROWTH ** Math.max(0, peakMissStreak - 1),
@@ -833,16 +891,43 @@ export async function encodeVerified(
         const adjustment = lufsCorrection < 0 ? Math.min(lufsCorrection, -peakCut) : -peakCut
         nextGainDb = Math.min(gainDb + adjustment, maxStagedGainDb)
       } else {
-        // Loudness-only retries stay inside the feasible gain bracket and the
-        // staged-input ceiling, so an unattainable target cannot oscillate or
-        // overload the encoder.
+        // Loudness-only retries stay inside the feasible gain bracket, the
+        // staged-input ceiling and real decoded peak headroom, so an
+        // unattainable target cannot oscillate or overload the encoder.
+        const decodedHeadroomCapDb = truePeakDbtp === null
+          ? maxStagedGainDb
+          : truePeakOk
+            ? gainDb + (cfg.ceilingDbtp - truePeakDbtp) - PEAK_RETRY_MARGIN_DB
+            : gainDb
+        const retryMaxGainDb = Math.min(maxStagedGainDb, Math.max(gainDb, decodedHeadroomCapDb))
         const lo = Math.max(MIN_GAIN_DB, loudMinGainDb)
-        const hi = Math.min(maxStagedGainDb, loudMaxGainDb, peakFailMaxGainDb)
+        const hi = Math.min(retryMaxGainDb, loudMaxGainDb, peakFailMaxGainDb)
         if (lo > hi + 1e-9) {
           exhaustedGainRange = true
           break
         }
-        nextGainDb = Math.max(lo, Math.min(hi, gainDb + lufsCorrection))
+        let proposedGainDb: number
+        if (cfg.targetLufs !== undefined && integratedLufs === null) {
+          // Genuine signal below the absolute gate: use the boosted-source
+          // loudness estimate to choose a bounded retry gain toward the
+          // tolerance center (or above the gate near -70 LUFS). Null decodes
+          // (including codec rounding to silence) shift the aim upward inside
+          // the tolerance band, never claiming compliance from a null reading.
+          const sourceLufs = sourceLufsEstimateDb!
+          const aimHigh = cfg.targetLufs + LUFS_TOLERANCE - LOUDNESS_RETRY_MARGIN_DB
+          const aimBase = Math.min(
+            aimHigh,
+            Math.max(cfg.targetLufs, LOUDNESS_ABSOLUTE_GATE_LUFS + LOUDNESS_RETRY_MARGIN_DB),
+          )
+          const aim = Math.min(
+            aimHigh,
+            aimBase + Math.max(0, aimHigh - aimBase) * Math.min(1, (nullLoudnessMissStreak - 1) / 2),
+          )
+          proposedGainDb = Math.max(aim - sourceLufs, gainDb + LOUDNESS_RETRY_MARGIN_DB)
+        } else {
+          proposedGainDb = gainDb + lufsCorrection
+        }
+        nextGainDb = Math.max(lo, Math.min(hi, proposedGainDb))
       }
       nextGainDb = Math.max(MIN_GAIN_DB, Math.min(maxStagedGainDb, nextGainDb))
       const repeated = attemptedGains.some((g) => Math.abs(g - nextGainDb) < GAIN_REPEAT_TOLERANCE_DB)
@@ -854,6 +939,20 @@ export async function encodeVerified(
     }
 
     const report = lastReport!
+    if (cfg.targetLufs !== undefined && report.integratedLufs === null)
+      throw recoverable(
+        "CODEC_LUFS_UNMEASURABLE",
+        `Decoded ${cfg.format} loudness remained unmeasurable after ${report.attempts} attempt${report.attempts === 1 ? "" : "s"}`,
+        {
+          expected: `integrated loudness within ±${LUFS_TOLERANCE} LU of ${cfg.targetLufs} LUFS`,
+          actual: "unmeasurable",
+          report,
+          suggestions: [
+            "Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs.",
+            "If the source is very quiet, master it louder before encoding or check the codec/bitrate.",
+          ],
+        },
+      )
     throw recoverable(
       "CODEC_LIMITS_UNMET",
       `Encoded ${cfg.format} did not meet requested delivery limits after ${report.attempts} attempt${report.attempts === 1 ? "" : "s"}` +
