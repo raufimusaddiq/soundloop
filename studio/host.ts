@@ -613,7 +613,7 @@ export const tools: Record<string, McpTool> = {
   review: tool(`After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Optional sectionBars starts with 1. Optional sectionIntents maps a bar to ${INTENT_NAMES}, e.g. {"21":"breakdown"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.`, { ...input, "sectionBars?": "array", "sectionIntents?": "object", "source?": "string", "textOnly?": "boolean", "reference?": "string", "vocal?": "string", "bed?": "string" }),
   deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. includeDawproject also exports the revision as an open .dawproject. Does not score taste.", { ...input, "includeDawproject?": "boolean" }),
   dawproject: tool("Export the revision as an open-standard .dawproject (ZIP: metadata.xml, project.xml, optional audio stems). Tracks, buses/returns/master with gain, pan, sends and routing, tempo/meter automation, section markers, note clips with CC1/CC11/CC64/pitchBend lanes. includeStems adds aligned float32 per-track stems (post-fader; maxSeconds caps the length). Returns the artifact, size, counts and a decompress-and-parse verification.", { ...revision, "includeStems?": "boolean", "title?": "string", "artist?": "string", "maxSeconds?": "number" }),
-  rules: tool("Measurement rules: metric, comparison, threshold, unit, reason and next check, plus section intents. Optional tool filters include impact, master, translation, masking, audibility, contribution, vocalSpace and review.", { "tool?": "string" }),
+  rules: tool("Measurement rules: metric, comparison, threshold, unit, reason and next check, plus section intents. Optional tool filters include impact, master, translation, masking, audibility, contribution, vocalSpace, reference, vocal, section and review.", { "tool?": "string" }),
   schema: tool("JSON Schema for the full score and script's edit result, including timeline maps. Unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
   list: tool("List persisted session IDs"),
@@ -637,7 +637,7 @@ export const tools: Record<string, McpTool> = {
   device: tool("List stock device types and param names (no type), or describe one stock device's params/ranges", { "type?": "string" }),
   engine: tool("Check for installed UAPMD executables without launching them"),
   plan: tool("Calculate timing and routing without rendering", range),
-  midi: tool("Export a type-1 MIDI artifact, up to 16 tracks. Use pack or bounce to preserve independent note ramps.", revision),
+  midi: tool("Export type-1 MIDI, up to 16 tracks. Linear tempo segments become up to 128 steps each (8192 total tempo events); use dawproject to retain ramps. Use pack or bounce to preserve independent note expression.", revision),
   pack: tool("Export project history and assets", session),
   samples: tool("Search imported samples by metadata", { ...revision, "query?": "object" }),
   packages: tool("Search host registry", { "query?": "string" }),
@@ -1079,7 +1079,7 @@ export class Soundloop {
   readonly packages: Packages
   readonly jobs = new Jobs({ maxConcurrent: 1, maxBytes: 64 * 1024 ** 2 })
   private readonly stems = new StemCache()
-  private readonly transports = new Map<string, { t: NativeTransport; timing: string; fromBar: number; rev: string }>()
+  private readonly transports = new Map<string, { t: NativeTransport; timing: string; fromBar: number; untilBar: number; rev: string }>()
   // ponytail: bounded LRU (64); values are also persisted under exports/.
   private readonly analyses = new Map<string, unknown>()
   private analysesSet(key: string, value: unknown): void {
@@ -1922,14 +1922,16 @@ export class Soundloop {
         if (!entry) {
           const device = (a.device ?? process.env.SOUNDLOOP_MONITOR_DEVICE ?? "default") as "default" | "null" | "offline"
           if (!["default", "null", "offline"].includes(device)) throw Error("device must be default, null or offline")
-          const created: { t: NativeTransport; timing: string; fromBar: number; rev: string } = {
-            timing: key, fromBar, rev, t: await NativeTransport.open({ bpm, timing, fromBar, device,
-              render: tracks => prepare(p, created.rev, fromBar, untilBar, new AbortController().signal, tracks, inputs) }),
+          const created: { t: NativeTransport; timing: string; fromBar: number; untilBar: number; rev: string } = {
+            timing: key, fromBar, untilBar, rev, t: await NativeTransport.open({ bpm, timing, fromBar, device,
+              render: tracks => prepare(p, created.rev, fromBar, created.untilBar, new AbortController().signal, tracks, inputs) }),
           }
           this.transports.set(id, entry = created)
         }
+        const status = await entry.t.hotSwapRevision(audio, { revision: rev, quantizeToBar: a.atBar !== false })
         entry.rev = rev
-        return entry.t.hotSwapRevision(audio, { revision: rev, quantizeToBar: a.atBar !== false })
+        entry.untilBar = untilBar
+        return status
       }
       case "schema": return {
         description: "JSON Schema for the full score and script's return value. Unknown fields are rejected.",

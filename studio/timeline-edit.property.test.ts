@@ -37,8 +37,11 @@ propTest("timeline-only-edits-roundtrip-and-invalidate-a-warm-bounce", { maxRuns
       expect(wav.channels[0].findIndex(v => v !== 0)).toBe(Math.round(48000 * 60 / bpm))
       await expect(host.call("edit", { session, base: revision, requestId: "invalid", meterMap: [{ atTick: 0, numerator: 0, denominator: 4 }] })).rejects.toThrow()
       expect(p.head()).toBe(revision)
+      await host.call("snapshot", { session, name: "mapped" })
       await host.call("script", { session, base: revision, requestId: "clear", source: "return {tempoMap:[],meterMap:[{atTick:0,numerator:3,denominator:4}],sections:[{startBar:1,role:'verse'}]}" })
       expect(p.read()).toMatchObject({ tempoMap: [], meterMap: [{ numerator: 3 }], sections: [{ role: "verse" }] })
       expect((await render(host)).id).toBe(original.id)
+      await host.call("restore", { session, base: p.head(), name: "mapped", requestId: "restore" })
+      expect((await render(host)).id).toBe(warm.id)
     } finally { rmSync(root, { recursive: true, force: true }) }
   }))

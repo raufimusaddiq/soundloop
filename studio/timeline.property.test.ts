@@ -347,6 +347,9 @@ run("NativeTransport places bars with the score mapper", () => {
       await nt.play()
       const refused = await fails(nt.hotSwapRevision(audio(r.untilFrame), { revision: "b" }))
       expect(refused.code).toBe("TRANSPORT_SWAP_UNQUANTIZABLE")
+      // Even a one-bar replacement would be scheduled on the active unequal grid.
+      const shorter = await fails(nt.hotSwapRevision(audio(nt.frameOf(nt.barTick(2))), { revision: "short" }))
+      expect(shorter.code).toBe("TRANSPORT_SWAP_UNQUANTIZABLE")
       // An unquantized swap still works without a loop.
       st = await nt.hotSwapRevision(audio(r.untilFrame), { revision: "b", quantizeToBar: false })
       expect(st.activeRevision).toBe("b")

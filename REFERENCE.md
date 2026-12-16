@@ -377,6 +377,12 @@ evidence (`impact.rules`, `translation.profiles[].evidence`,
 value and `status` `pass`, `warn` or `unknown` (null means unmeasurable, never
 success). Rules are engineering heuristics, not taste or genre targets.
 
+`rules reference`, `rules vocal` and `rules section` list the comparison
+and section checks. Review findings include the measurements behind their
+priority. Section checks use `sectionIntents` first, then `expectLift`,
+then a change in `energyTarget`, then role defaults. Outro endings are
+described without requiring a fade.
+
 **Section intent.** Name what a boundary should do, and `impact` judges it
 against that purpose instead of assuming every section must get louder:
 
@@ -546,6 +552,10 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   MCP connection for `transport.swap`, `transport.play`, `transport.seek`,
   `transport.loop` and `transport.status`; separate CLI invocations cannot
   share an in-process transport. Offline `bounce` needs no playback hardware.
+  `transport.status` reports `swapQuantum`: `bar` for uniform bars, `loop`
+  for unequal bars. In the latter case set a loop before swapping during
+  playback, or use `atBar:false` for an immediate crossfade. Changing the
+  tempo or meter map restarts the transport on the new grid.
 - `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog (see
   `studio/packages.ts`). Installation caches digest-checked artifacts, not
   arbitrary executable code. There is no hosted catalog bundled here.
@@ -650,6 +660,9 @@ clips and writes type-1 MIDI. Assign instruments after importing into a DAW.
 The default grid is 4/4 at `bpm`, 960 ticks per quarter. Use `tempoMap`
 and `meterMap` for changes. MIDI export is limited to 16 tracks (`MIDI_TRACK_LIMIT`
 names the count; channels never wrap); scores themselves hold up to 128 tracks.
+MIDI approximates each linear tempo segment with up to 128 steps, using the
+mean tempo over each interval. Above 8192 tempo events export fails with
+`MIDI_TEMPO_EVENTS`. Use `.dawproject` to preserve continuous tempo ramps.
 Same-pitch overlaps require explicit overlap or sustain handling. MIDI 1
 controllers are channel-wide: use separate tracks for independently bent
 voices. For exact playback of expressive scores, export WAV and `pack`.

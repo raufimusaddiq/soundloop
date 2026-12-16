@@ -61,11 +61,11 @@ function referencePeak(x: Float32Array, L = 16, W = 32): number {
 }
 
 /** Brute force through the shared kernels: every centre including the trailing silence segment, no skipping. */
-function bruteForce(x: Float32Array): number {
+function bruteForce(x: Float32Array, from = 0, until = x.length + 1): number {
   const n = x.length
   let peak = 0
-  for (const v of x) peak = Math.max(peak, Math.abs(v))
-  for (let c = 0; c <= n; c++) for (let p = 1; p < 4; p++) {
+  for (const v of x.subarray(from, until)) peak = Math.max(peak, Math.abs(v))
+  for (let c = from; c < until; c++) for (let p = 1; p < 4; p++) {
     let y = 0
     for (let j = 0; j < TRUE_PEAK_TAPS; j++) {
       const idx = c + j - TRUE_PEAK_BEHIND
@@ -158,21 +158,25 @@ propTest("streaming-accumulator-and-tap-metrics-agree-on-true-peak", { maxRuns: 
     expect(t.truePeakDbtp.value as number).toBeLessThanOrEqual(ceiling + 0.0011)
   }))
 
+function checkLimiter(seed: number, smoothTenths: number, ceilingDbtp: number) {
+  const n = 24000
+  const l = noise(seed, n, smoothTenths / 10, 1.6), r = noise(seed + 5, n, smoothTenths / 10, 1.6)
+  const lim = createDevice("stock.limiter", { inputGainDb: 0, ceilingDbtp, releaseMs: 50, lookaheadMs: 5 }, SR)
+  lim.process(l, r, {})
+  // Select detector centres, not a sliced waveform. Zero-padding a slice
+  // introduces a discontinuity the streaming limiter never saw. The actual
+  // retained export (including its cut edges) is checked in ceiling.tear.ts.
+  const from = lim.latency, until = n - TRUE_PEAK_AHEAD
+  const tp = Math.max(bruteForce(l, from, until), bruteForce(r, from, until))
+  expect(dB(tp)).toBeLessThanOrEqual(ceilingDbtp + 0.01)
+}
+
 propTest("limiter-output-true-peak-obeys-the-ceiling-on-hf-dense-input", { maxRuns: 8 }, property(
   gen.int({ min: 0, max: 1e6 }), gen.int({ min: 3, max: 9 }), gen.int({ min: -6, max: -1 }),
-  (seed, smoothTenths, ceilingDbtp) => {
-    const n = 24000
-    const l = noise(seed, n, smoothTenths / 10, 1.6), r = noise(seed + 5, n, smoothTenths / 10, 1.6)
-    const lim = createDevice("stock.limiter", { inputGainDb: 0, ceilingDbtp, releaseMs: 50, lookaheadMs: 5 }, SR)
-    lim.process(l, r, {})
-    // skip the lookahead priming silence; interior centres only so end padding cannot explain a miss
-    const from = lim.latency + TRUE_PEAK_TAPS, until = n - TRUE_PEAK_TAPS
-    const tp = Math.max(
-      truePeakAmplitude([l.subarray(from, until)]),
-      truePeakAmplitude([r.subarray(from, until)]),
-    )
-    expect(dB(tp)).toBeLessThanOrEqual(ceilingDbtp + 0.01)
-  }))
+  checkLimiter))
+
+propTest("limiter-peak-at-frame-273-retains-its-interpolation-context", { maxRuns: 1 },
+  property(gen.int({ min: 327110, max: 327110 }), seed => checkLimiter(seed, 4, -1)))
 
 propTest("inspect-verify-and-cache-agree-on-true-peak-and-stale-reports-never-answer", { maxRuns: 3 }, property(
   gen.int({ min: 0, max: 1e6 }), gen.int({ min: 1, max: 5 }),

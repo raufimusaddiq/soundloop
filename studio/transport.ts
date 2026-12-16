@@ -259,7 +259,7 @@ export class NativeTransport {
   private soloIds = new Set<string>()
   private muteIds = new Set<string>()
   private lastUnderruns = 0
-  private quantum: SwapQuantum | null = null
+  private readonly slotQuantum: (SwapQuantum | null)[] = Array(SLOTS).fill(null)
   private last: DaemonStatus
 
   private constructor(readonly daemon: MonitorDaemon, private readonly opts: NativeTransportOptions, first: DaemonStatus) {
@@ -373,11 +373,11 @@ export class NativeTransport {
     const grid = this.swapGrid(L.length)
     // The daemon quantizes on the active slot's grid. Unequal bars fall back to the
     // loop wrap; without a loop that swap would never fire, so refuse it explicitly.
-    if (quantize && st.playing && grid.quantum === "loop" && !this.transport.status().loop)
+    if (quantize && st.playing && this.slotQuantum[st.activeSlot] === "loop" && !this.transport.status().loop)
       throw recoverable("TRANSPORT_SWAP_UNQUANTIZABLE",
         "Bars in this window have unequal lengths (tempoMap/meterMap change), so the monitor can only swap on a loop wrap, and no loop is set",
         { entity: { kind: "argument", id: "atBar", tool: "transport.swap" }, expected: "a loop region, or atBar:false",
-          actual: { fromBar: this.fromBar, bars: grid.bars },
+          actual: { fromBar: this.fromBar, swapQuantum: "loop" },
           suggestions: ["Call transport.loop with startBar/endBar first; swaps then land on the loop boundary (a bar start).",
             "Pass atBar:false for an immediate click-free crossfade.",
             "Pick a window whose bars share one tempo and meter for bar-by-bar swaps."] })
@@ -392,8 +392,8 @@ export class NativeTransport {
       await this.call({ cmd: "load", slot, shmPath, bars: grid.bars, barFrames: grid.barFrames })
     } finally { rmSync(dir, { recursive: true, force: true }) }
     this.slotRevision[slot] = opts.revision ?? null
+    this.slotQuantum[slot] = grid.quantum
     await this.call({ cmd: "swap", slot, atBar: quantize })
-    this.quantum = grid.quantum
     this.transport.setDuration(this.tickOf(L.length))
     return this.status()
   }
@@ -445,7 +445,7 @@ export class NativeTransport {
       activeRevision: this.slotRevision[d.activeSlot] ?? null,
       pendingRevision: this.slotRevision[d.pendingSlot] ?? null,
       swapCount: d.swapCount, device: d.device, solo: [...this.soloIds], mute: [...this.muteIds],
-      swapQuantum: this.quantum,
+      swapQuantum: this.slotQuantum[d.activeSlot] ?? null,
     }
   }
 
