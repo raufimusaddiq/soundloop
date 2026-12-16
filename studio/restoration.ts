@@ -1,4 +1,4 @@
-// Pure offline, original Baku-inspired adaptive audio restoration and
+// Pure offline, original adaptive audio restoration and
 // diagnostics. No I/O, no models, no mutation of caller buffers. Denoising is a stereo-linked STFT
 // Wiener filter with a quiet-frame noise profile, decision-directed SNR,
 // tonal/onset guards and a disclosed gain floor. Thresholds are heuristics,

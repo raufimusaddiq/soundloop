@@ -370,22 +370,10 @@ The ZIP contains safe, unique content-digest stem filenames
 (`sl-<index>-<sha256>.wav`) and `cues.json` (the full timeline manifest with
 `files`, original input track IDs and per-stem metadata in `stems[]`, each
 with matching `source`/`filename` and `sha256`, plus package attributions).
-There is no host-specific operation file or host constraint on role names;
+There is no host-specific operation file and no fixed role vocabulary;
 use `cues.json` to place the WAVs and markers in any editor. The tool result
 returns the manifest `stems` and `files` alongside the archive ID.
 
-`baku` remains as an optional thin adapter for Baku projects: it uses the
-same aligned WAVs and `cues.json` and adds `ops.json` (an array of `stem.set`
-operations with the same `source` names and verified `sha256`, and no Baku
-`media` field); roles are limited to `music`, `dialogue`, `ambience` or `sfx`.
-Tested with Baku v0.7.2: Baku accepts `sha256`, and it clips stems to the
-picture—even late placements beyond the picture that are inaudible—so check
-placement and any returned warnings. Apply with `ba edit apply --ops
-@ops.json` using the current Baku revision and a fresh request ID; the Baku
-CLI accepts `--ops @ops.json`. Applying `stem.set` replaces any existing
-stem/cue with the same stem `id` in the active timeline and leaves other cues
-alone; Baku resolves each source through its content-addressed blob store, so
-older media blobs are not overwritten.
 
 **Cache verification.** `bounce` with `verifyCache:true` first rejects live
 plugins not positively marked deterministic (freeze the tracks or use a
