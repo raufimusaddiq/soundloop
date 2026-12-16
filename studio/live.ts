@@ -6,7 +6,7 @@
 // hardware. No side effects on import; nothing spawns until monitor() runs.
 import { resolveDaemon } from "./audio/monitor.ts"
 import { bounce } from "./bounce.ts"
-import { samplerInputs } from "./library.ts"
+import { renderInputs, type RenderInputResolver } from "./library.ts"
 import { barToTick } from "./music.ts"
 import type { Project } from "./project.ts"
 import { tickToFrame } from "./score.ts"
@@ -23,16 +23,19 @@ const toS16 = (x: number): number => {
   return Math.round(c * 32767)
 }
 
-/** Render one revision's [fromBar, untilBar) loop with that revision's samples.
- * Throws on a bad revision, score or range; the caller keeps the last good loop. */
-export async function prepare(project: Project, rev: string, fromBar: number, untilBar: number, signal: AbortSignal, tracks?: TrackAudition): Promise<Audio> {
+/** Render one revision's [fromBar, untilBar) loop with that revision's render inputs (samples, audio clips,
+ * convolver IRs, multisampler packs, wavetables, plugin runtime). Pass the host's resolver for packs and
+ * plugins; the default resolves project assets only. Throws on a bad revision, score or range; the caller
+ * keeps the last good loop. */
+export async function prepare(project: Project, rev: string, fromBar: number, untilBar: number, signal: AbortSignal, tracks?: TrackAudition,
+  inputs: RenderInputResolver = renderInputs): Promise<Audio> {
   const base = project.read(rev)
   const score = !tracks || (!tracks.solo.length && !tracks.mute.length) ? base
     : { ...base, tracks: base.tracks.map((t) => ({ ...t, solo: tracks.solo.includes(t.id) || undefined, mute: tracks.mute.includes(t.id) || undefined })) }
-  const samples = await samplerInputs(project, rev, SAMPLE_RATE)
+  const resolved = inputs(project, rev, SAMPLE_RATE)
   const fromFrame = tickToFrame(barToTick(fromBar), score.bpm, SAMPLE_RATE)
   const untilFrame = tickToFrame(barToTick(untilBar), score.bpm, SAMPLE_RATE)
-  return bounce(score, { sampleRate: SAMPLE_RATE, fromFrame, untilFrame, samples, signal })
+  return bounce(score, { ...resolved, sampleRate: SAMPLE_RATE, fromFrame, untilFrame, signal })
 }
 
 /** Write one rendered loop to aplay as S16 LE stereo, chunk by chunk. Awaiting
@@ -54,15 +57,15 @@ async function play(sink: Bun.FileSink, audio: Audio, signal: AbortSignal): Prom
 
 /** Native path: loop the range on the daemon and hot-swap each new head on the
  * next bar boundary. False (nothing played) when no daemon/device is available. */
-async function monitorNative(project: Project, opts: { fromBar: number; untilBar: number; signal: AbortSignal }): Promise<boolean> {
-  const { fromBar, untilBar, signal } = opts
+async function monitorNative(project: Project, opts: MonitorOptions): Promise<boolean> {
+  const { fromBar, untilBar, signal, inputs } = opts
   if (!resolveDaemon()) return false
   let rev = project.head()
-  const audio = await prepare(project, rev, fromBar, untilBar, signal)
+  const audio = await prepare(project, rev, fromBar, untilBar, signal, undefined, inputs)
   let nt: NativeTransport
   try {
     nt = await NativeTransport.open({ bpm: project.read(rev).bpm, fromBar, sampleRate: SAMPLE_RATE,
-      render: (tracks) => prepare(project, rev, fromBar, untilBar, signal, tracks) })
+      render: (tracks) => prepare(project, rev, fromBar, untilBar, signal, tracks, inputs) })
   } catch { return false }
   try {
     await nt.hotSwapRevision(audio, { revision: rev })
@@ -74,7 +77,7 @@ async function monitorNative(project: Project, opts: { fromBar: number; untilBar
       const head = project.head()
       if (head === rev || head === failed) continue
       try {
-        await nt.hotSwapRevision(await prepare(project, head, fromBar, untilBar, signal), { revision: head, quantizeToBar: true })
+        await nt.hotSwapRevision(await prepare(project, head, fromBar, untilBar, signal, undefined, inputs), { revision: head, quantizeToBar: true })
         rev = head
         failed = null
       } catch (error) {
@@ -91,8 +94,9 @@ async function monitorNative(project: Project, opts: { fromBar: number; untilBar
  * is pinned to one committed revision; at each boundary the head is read once
  * and, when it moved, the new revision is rendered before the switch. A failed
  * render keeps the last good loop and is not retried until the head moves. */
-export async function monitor(project: Project, opts: { fromBar: number; untilBar: number; signal: AbortSignal }): Promise<void> {
-  const { fromBar, untilBar, signal } = opts
+export interface MonitorOptions { fromBar: number; untilBar: number; signal: AbortSignal; inputs?: RenderInputResolver }
+export async function monitor(project: Project, opts: MonitorOptions): Promise<void> {
+  const { fromBar, untilBar, signal, inputs } = opts
   if (!Number.isInteger(fromBar) || !Number.isInteger(untilBar) || fromBar < 1 || untilBar <= fromBar)
     throw new RangeError(`bar range must be integers with 1 <= fromBar < untilBar, got ${fromBar}..${untilBar}`)
   if (await monitorNative(project, opts)) return
@@ -106,7 +110,7 @@ export async function monitor(project: Project, opts: { fromBar: number; untilBa
   // Memory bound: bounce caps the range at 600 s (≈230 MB stereo Float32 per
   // loop); at most the current loop plus one prepared update are resident.
   let rev = project.head()
-  let audio = await prepare(project, rev, fromBar, untilBar, signal)
+  let audio = await prepare(project, rev, fromBar, untilBar, signal, undefined, inputs)
   let failed: string | null = null
 
   const proc = Bun.spawn(player, {
@@ -131,7 +135,7 @@ export async function monitor(project: Project, opts: { fromBar: number; untilBa
       ready = undefined
       if (!pending && head !== rev && head !== failed) {
         pending = true
-        void prepare(project, head, fromBar, untilBar, signal)
+        void prepare(project, head, fromBar, untilBar, signal, undefined, inputs)
           .then(data => { ready = { revision: head, data } })
           .catch(error => { failed = head; console.error("Preview update failed:", error) })
           .finally(() => { pending = false })

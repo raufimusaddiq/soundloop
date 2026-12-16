@@ -250,6 +250,7 @@ async function main() {
     try {
       await monitor(host.sessions.attach(arg), {
         fromBar: Number(path), untilBar: Number(end), signal: controller.signal,
+        inputs: (project, revision, rate) => host.renderInputs(project, revision, rate),
       })
     } catch (error) {
       if (!controller.signal.aborted) throw error

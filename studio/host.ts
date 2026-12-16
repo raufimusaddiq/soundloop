@@ -15,13 +15,12 @@ import { generateAsset } from "./dsp/generate.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 import { detectTools } from "./engine.ts"
 import { Jobs, invalidate } from "./jobs.ts"
-import { convolverInputs, importAsset, instrumentInputs, library, samplerInputs, tableInputs } from "./library.ts"
+import { importAsset, library, renderInputs as resolveRenderInputs, samplerInputs, type RenderInputs } from "./library.ts"
 import { AudioPreview, ImagePreview, type McpTool } from "./mcp.ts"
 import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
-import { decodePack, loadInstrument, type Instrument } from "./sfz.ts"
 import { buildPlugins, hasCCompiler, hostPathFor } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { describePlugin, describePluginAll, describePresets, loadPluginPreset } from "./plugins/describe.ts"
@@ -35,7 +34,7 @@ import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
 import { canonical, FIELD, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, type Stem } from "./dawproject.ts"
-import { expandScore, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreTickToFrame, sectionBarsOf } from "./score.ts"
+import { expandScore, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages, productionLoop } from "./workflow.ts"
@@ -90,6 +89,16 @@ const sectionBarsSchema = {
     { type: "object", required: ["bar"], additionalProperties: false,
       properties: { bar: { type: "integer", minimum: 1 }, role: { type: "string", pattern: "^[a-z][a-z-]*$" } } },
   ] },
+}
+
+/** Length of the one-note frozen pattern: the smallest tick count whose tempoMap-aware frame position
+ *  covers every captured frame, so ramps/steps in tempo never truncate the baked audio (a constant-bpm
+ *  formula under-counts after any speed-up). Values past MAX_TICK are returned for the caller to reject. */
+export function frozenPatternTicks(frames: number, score: Pick<Score, "bpm" | "tempoMap">, sr: number): number {
+  let ticks = Math.max(1, scoreFrameToTick(frames, score, sr))
+  while (ticks <= MAX_TICK && scoreTickToFrame(ticks, score, sr) < frames) ticks++
+  while (ticks > 1 && ticks <= MAX_TICK && scoreTickToFrame(ticks - 1, score, sr) >= frames) ticks--
+  return ticks
 }
 const idString = { type: "string", minLength: 1, description: "non-empty unique id" }
 const nodeId = { type: "string", description: "track, bus or return id, or \"premaster\" or \"master\"" }
@@ -1130,28 +1139,20 @@ export class Soundloop {
     }
   }
 
-  /** Decoded multisampler packs/SFZ assets for a revision; pack bytes are digest-verified against the project lock. */
-  private instruments(p: Project, revision: string, rate: number) {
-    return instrumentInputs(p, revision, rate, (lock) => this.packages.read(lock))
+  /** The one render-input resolver every consumer uses (bounce, freeze, analysis, lab, live preview, stems):
+   *  decoded sampler/audio-clip PCM, convolver IRs, multisampler packs (digest-verified against the lock),
+   *  wavetables and the plugin runtime with trusted roots, pins and the project's objects dir. */
+  renderInputs(p: Project, revision: string, rate = 48000): RenderInputs {
+    return resolveRenderInputs(p, revision, rate, { readPack: (lock) => this.packages.read(lock), plugins: this.pluginRuntime(p) })
   }
 
-  /** Probe chains may name an installed, locked pack; resolve those against the request's own lock entries. */
-  private probeInstruments(p: Project, revision: string, probe: Probe) {
-    const packs = (probe.chain ?? []).filter((d) => d.type === "stock.multisampler" && d.pack !== undefined)
-    if (!packs.length) return undefined
-    const out = new Map<string, Instrument>()
-    for (const d of packs) {
-      const lock = (probe.packages ?? p.read(revision).packages ?? []).find((k) => k.id === d.pack)
-      if (!lock) throw Error(`probe: pack ${d.pack} is not locked (install it and pass packages, or lock it in the project)`)
-      out.set(d.id, loadInstrument({ ...decodePack(this.packages.read(lock)), name: d.pack! }, 48000))
-    }
-    return out
-  }
-
-  /** Decoded wavetables for a probe's source and chain devices (assets come from the project at `revision`). */
-  private probeTables(p: Project, revision: string, probe: Probe) {
-    const devices: Device[] = [...(probe.source !== undefined ? [{ id: "probe-source", type: "dsl", source: probe.source, params: {}, ...(probe.tables ? { tables: probe.tables } : {}) }] : []), ...(probe.chain ?? [])]
-    return tableInputs(p, revision, devices)
+  /** Probes use the same asset and pin checks with their own temporary chain and optional lock entries. */
+  private probeInputs(p: Project, revision: string, probe: Probe): RenderInputs {
+    const chain = probe.chain ?? []
+    const devices: Device[] = [...(probe.source !== undefined ? [{ id: "probe-source", type: "dsl", source: probe.source, params: {}, ...(probe.tables ? { tables: probe.tables } : {}) }] : []), ...chain]
+    return resolveRenderInputs(p, revision, 48000, {
+      devices, packages: probe.packages, readPack: lock => this.packages.read(lock), plugins: this.pluginRuntime(p),
+    })
   }
 
   /** Export `revision` as a .dawproject artifact; includeStems renders each track's post-fader tap, all from frame 0. */
@@ -1160,14 +1161,11 @@ export class Soundloop {
     if (a.includeStems === true) {
       const score = p.read(revision)
       // audio-clip tracks need their decoded assets even to plan the length
-      const options: BounceOptions = { plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, 48000) }
+      const options: BounceOptions = this.renderInputs(p, revision, 48000)
       const { plan } = planBounce(score, options, a.maxSeconds as number | undefined)
       if (score.tracks.length * plan.frames * 8 > 1024 ** 3) throw Error("dawproject: stems exceed 1 GiB; pass a smaller maxSeconds")
-      const samples = samplerInputs(p, revision, plan.sampleRate)
-      const irAssets = convolverInputs(p, revision, plan.sampleRate)
-      const instruments = this.instruments(p, revision, plan.sampleRate)
       for (const t of score.tracks) {
-        const ch = await bounce(score, { ...options, tap: t.id, untilFrame: plan.untilFrame, samples, irAssets, instruments, tables: tableInputs(p, revision), cache: this.stems })
+        const ch = await bounce(score, { ...options, tap: t.id, untilFrame: plan.untilFrame, cache: this.stems })
         stems.push(stemOf(t.id, ch, plan.sampleRate))
       }
     }
@@ -1259,12 +1257,12 @@ export class Soundloop {
     const redirectedBus = new Set(incomingBuses.map((b) => b.id))
     const redirectedReturn = new Set(incomingReturns.map((r) => r.id))
     const sr = 48000
-    const options: BounceOptions = {
-      tap: trackId, plugins: this.pluginRuntime(p), samples: samplerInputs(p, base, sr), instruments: this.instruments(p, base, sr), tables: tableInputs(p, base),
-    }
+    const options: BounceOptions = { tap: trackId, ...this.renderInputs(p, base, sr) }
     // Freeze at the pre-fader post-insert tap: neutralize this track's static
-    // fader/pan and target automation during the capture, so they stay in the
-    // score and apply exactly once to the frozen sampler afterwards. Incoming
+    // fader/pan and gainDb/pan target automation during the capture, so they stay in the
+    // score and apply exactly once to the frozen sampler afterwards. Expressive
+    // controller lanes (cc1/cc11/cc64/pitchBend) drive the instrument, so they
+    // are rendered into the asset, removed while frozen and restored on thaw. Incoming
     // direct outputs with no insert effects stay routed and are excluded from
     // the capture, so they are added once after thaw/freeze; incoming sends are
     // baked and removed while frozen.
@@ -1277,14 +1275,14 @@ export class Soundloop {
       buses: score.buses?.map((b) => redirectedBus.has(b.id) ? { ...b, output: "premaster" } : b),
       returns: score.returns?.map((r) => redirectedReturn.has(r.id) ? { ...r, output: "premaster" } : r),
       automation: (score.automation ?? []).filter((l) =>
-        !(l.target?.kind === "track" && l.target.id === trackId)),
+        !(l.target?.kind === "track" && l.target.id === trackId && !isTrackControl(l.target.parameter))),
     }
     const { tapEndTick: endTick, tapTailMs: bakedTailMs } = bouncePlan(renderScore, options)
     const channels = await bounce(renderScore, { ...options, cache: this.stems })
     const wav = encodeWav(channels, sr, "float32")
     const assetHash = digest(wav)
     const frames = channels[0].length
-    const ticks = Math.max(1, Math.ceil((frames * PPQ * score.bpm) / (60 * sr)))
+    const ticks = frozenPatternTicks(frames, score, sr)
     if (ticks > 0x0fffffff) throw Error(`frozen track ${trackId} is too long for one pattern (${ticks} ticks)`)
     let patternId = `frozen-${trackId}`
     while (score.patterns.some((x) => x.id === patternId)) patternId += "-x"
@@ -1304,6 +1302,7 @@ export class Soundloop {
     // restore them on thaw.
     const bakedAutomation = (score.automation ?? []).filter((l) =>
       (l.device !== undefined && chainDeviceIds.has(l.device)) ||
+      (l.target?.kind === "track" && l.target.id === trackId && isTrackControl(l.target.parameter)) ||
       (l.target?.kind === "send" && incomingSendIds.has(l.target.id))).map((l) => structuredClone(l))
     const frozenTracks = score.tracks.filter((t): t is typeof t & { frozen: FrozenTrack } => t.frozen !== undefined)
     // Propagate original array existence through overlapping freezes: arrays
@@ -1548,10 +1547,9 @@ export class Soundloop {
     const notes = new Map(analyzeNotes ? expandScore(score).map(t => [t.id, t.notes] as const) : [])
     const profiles = new Map<string, ReturnType<typeof harmonicProfile>>()
     const cues = new Map<string, ReturnType<typeof hearing>>()
-    const samples = samplerInputs(p, revision, 48000)
     // One tap at a time: each track's audio is fingerprinted, then released.
     const fingerprints = new Map<string, TimbreFingerprint>()
-    await analyzeEachTap(score, { samples, instruments: this.instruments(p, revision, 48000), tables: tableInputs(p, revision), cache: this.stems, plugins: this.pluginRuntime(p) }, ids,
+    await analyzeEachTap(score, { ...this.renderInputs(p, revision, 48000), cache: this.stems }, ids,
       (id, channels, plan) => {
         fingerprints.set(id, timbreFingerprint(channels, plan.sampleRate))
         if (analyzeNotes) cues.set(id, hearing(channels, plan.sampleRate))
@@ -1621,11 +1619,8 @@ export class Soundloop {
       else nextChains.push(chain)
       return { ...score, devices: nextDevices, chains: nextChains }
     }
-    const runtime = this.pluginRuntime(p)
-    if (maxIterations > 1)
-      assertMultiPassDeterministic(makeScore(initialGain), { plugins: runtime })
-    const renderOptions: BounceOptions = { samples: samplerInputs(p, base, 48000), irAssets: convolverInputs(p, base, 48000),
-      instruments: this.instruments(p, base, 48000), tables: tableInputs(p, base), cache: this.stems, plugins: runtime }
+    const renderOptions: BounceOptions = { ...this.renderInputs(p, base), cache: this.stems }
+    if (maxIterations > 1) assertMultiPassDeterministic(makeScore(initialGain), renderOptions)
     const toleranceLu = 0.3
     type Measured = { gain: number; lufs: number; truePeak: number | undefined }
     const lufsCompliant = (m: Measured): boolean => Math.abs(m.lufs - targetLufs) <= toleranceLu
@@ -1911,7 +1906,8 @@ export class Soundloop {
         const rev = (a.revision as string | undefined) ?? p.head()
         const { fromBar, untilBar } = a as { fromBar: number; untilBar: number }
         if (untilBar <= fromBar) throw Error("untilBar must be after fromBar")
-        const audio = await prepare(p, rev, fromBar, untilBar, new AbortController().signal)
+        const inputs = (project: Project, revision: string, rate: number) => this.renderInputs(project, revision, rate)
+        const audio = await prepare(p, rev, fromBar, untilBar, new AbortController().signal, undefined, inputs)
         const bpm = p.read(rev).bpm
         let entry = this.transports.get(id)
         if (entry && (entry.fromBar !== fromBar || entry.bpm !== bpm)) { await this.closeTransport(id); entry = undefined } // new window/tempo: fresh daemon
@@ -1920,7 +1916,7 @@ export class Soundloop {
           if (!["default", "null", "offline"].includes(device)) throw Error("device must be default, null or offline")
           const created: { t: NativeTransport; bpm: number; fromBar: number; rev: string } = {
             bpm, fromBar, rev, t: await NativeTransport.open({ bpm, fromBar, device,
-              render: tracks => prepare(p, created.rev, fromBar, untilBar, new AbortController().signal, tracks) }),
+              render: tracks => prepare(p, created.rev, fromBar, untilBar, new AbortController().signal, tracks, inputs) }),
           }
           this.transports.set(id, entry = created)
         }
@@ -2027,10 +2023,9 @@ export class Soundloop {
     switch (name) {
       case "probe": case "contribution": case "audibility": {
         const score = p.read(revision)
-        const plugins = this.pluginRuntime(p)
         const result = name === "probe"
-          ? await probe(score.bpm, a as Probe, { plugins, instruments: this.probeInstruments(p, revision, a as Probe), tables: this.probeTables(p, revision, a as Probe) })
-          : await contribution(score, { plugins, samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000), tables: tableInputs(p, revision) },
+          ? await probe(score.bpm, a as Probe, this.probeInputs(p, revision, a as Probe))
+          : await contribution(score, this.renderInputs(p, revision, 48000),
             a.fromBar as number, a.untilBar as number, a.node as string | undefined, a.effect as string | undefined,
             a.profile as string | undefined)
         if (name === "audibility") {
@@ -2335,7 +2330,7 @@ export class Soundloop {
       const at = listening.barRange(score, sr, bar, bar + 1).fromFrame
       const fromFrame = Math.max(0, at - 0.3 * sr)
       const result = await bounceDetailed(score, { fromFrame, untilFrame: at + 0.1 * sr, tap: ids[0],
-        plugins: this.pluginRuntime(p), samples: samplerInputs(p, revision, sr), instruments: this.instruments(p, revision, sr), tables: tableInputs(p, revision) }, ids)
+        ...this.renderInputs(p, revision, sr) }, ids)
       progress.record("phase", true)
       return { revision, bar, a: ids[0], b: ids[1],
         ...listening.phase(result.taps.get(ids[0])!, result.taps.get(ids[1])!, sr, at - fromFrame) }
@@ -2349,8 +2344,7 @@ export class Soundloop {
       const ids = (chosen?.ids ?? a.tracks) as string[]
       if (ids.length < 2 || ids.length > MASKING_MAX_TRACKS || new Set(ids).size !== ids.length || !ids.every(i => all.includes(i)))
         throw trackError(`masking requires 2–${MASKING_MAX_TRACKS} distinct track IDs`, score, ids)
-      const result = await bounceDetailed(score, { ...range, tap: ids[0], plugins: this.pluginRuntime(p),
-        samples: samplerInputs(p, revision, 48000), instruments: this.instruments(p, revision, 48000), tables: tableInputs(p, revision) }, ids)
+      const result = await bounceDetailed(score, { ...range, tap: ids[0], ...this.renderInputs(p, revision, 48000) }, ids)
       const pairs = listening.masking(result.taps, ids, result.plan.sampleRate)
       progress.record("masking", true)
       return { revision, ...range, ...(chosen && chosen.source !== "all" ? { selection: { source: chosen.source, tracks: ids, considered: chosen.considered } } : {}), ...pairs }
@@ -2423,13 +2417,9 @@ export class Soundloop {
       const options: BounceOptions = {
         fromFrame: a.fromFrame as number | undefined,
         untilFrame: a.untilFrame as number | undefined,
+        ...this.renderInputs(p, revision, 48000),
+        cache: this.stems,
       }
-      options.samples = samplerInputs(p, revision, 48000)
-      options.irAssets = convolverInputs(p, revision, 48000)
-      options.instruments = this.instruments(p, revision, 48000)
-      options.tables = tableInputs(p, revision)
-      options.cache = this.stems
-      options.plugins = this.pluginRuntime(p)
       // Single streaming pass: per-node metrics accumulate blockwise and no
       // per-node audio is retained, so long sessions stay within the budget.
       const rendered = await analyzeTapMetrics(score, options, ids)
@@ -2598,10 +2588,7 @@ export class Soundloop {
     const checked = progress.read("preflight")?.blocked === false
     const key = digest(canonical({ id, score, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
-      const samples = samplerInputs(p, revision, plan.sampleRate)
-      const irAssets = convolverInputs(p, revision, plan.sampleRate)
-      const instruments = this.instruments(p, revision, plan.sampleRate)
-      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, samples, irAssets, instruments, tables: tableInputs(p, revision), cache: this.stems })
+      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...this.renderInputs(p, revision, plan.sampleRate), cache: this.stems })
       return encodeWav(channels, plan.sampleRate, format)
     } })
     const artifact = await job.done

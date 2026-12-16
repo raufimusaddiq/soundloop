@@ -16,6 +16,7 @@ import { resolveDeviceSource } from "./dsp/device.ts"
 import { materializeTables, type ResolvedTable } from "./dsp/tables.ts"
 import type { Device } from "./types.ts"
 import { audioKey, type AudioPcm } from "./audioclip.ts"
+import type { PluginRuntimeOptions } from "./plugins/resolve.ts"
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
 
@@ -70,19 +71,21 @@ export function library(project: Project, revision?: string): Samples {
   return lib
 }
 
-/** Decoded PCM for every stock.sampler whose device id matches an asset id —
- *  the keys bounce's resolveSample looks up. The rate must be an integer in
- *  1..384000 and equal the file's rate exactly; resampling is somebody else's
- *  job. Mono is duplicated into both channels, matching the sampler device's
- *  own right-channel fallback; more than two channels keeps the first two. */
-/** Decoded stereo IR PCM for every stock.convolver whose asset resolves in the project. */
-export function convolverInputs(project: Project, revision: string, rate: number, overrides?: Map<string, [Float32Array, Float32Array]>): Map<string, [Float32Array, Float32Array]> {
+const checkRate = (rate: number): void => {
   if (!Number.isInteger(rate) || rate < 1 || rate > 384_000)
     throw Error(`rate must be an integer 1..384000, got ${String(rate)}`)
-  const score = project.read(revision)
+}
+
+/** Decoded stereo IR PCM for every stock.convolver whose asset resolves in the project. */
+export function convolverInputs(project: Project, revision: string, rate: number, overrides?: Map<string, [Float32Array, Float32Array]>, devices?: readonly Device[]): Map<string, [Float32Array, Float32Array]> {
+  checkRate(rate)
+  return convolversOf(project, project.read(revision), rate, devices, overrides)
+}
+
+function convolversOf(project: Project, score: Score, rate: number, devices: readonly Device[] | undefined, overrides?: Map<string, [Float32Array, Float32Array]>): Map<string, [Float32Array, Float32Array]> {
   const assets = score.assets ?? []
   const out = new Map<string, [Float32Array, Float32Array]>()
-  for (const dev of score.devices ?? []) {
+  for (const dev of devices ?? score.devices ?? []) {
     if (dev.type !== "stock.convolver") continue
     if (overrides?.has(dev.id)) { out.set(dev.id, overrides.get(dev.id)!); continue }
     const hash = dev.asset ?? (typeof dev.params.asset === "string" ? dev.params.asset : undefined)
@@ -114,14 +117,21 @@ function audioClipInputs(project: Project, score: Score, rate: number, out: Map<
     }
 }
 
-export function samplerInputs(project: Project, revision: string, rate: number): Map<string, [Float32Array, Float32Array]> {
-  if (!Number.isInteger(rate) || rate < 1 || rate > 384_000)
-    throw Error(`rate must be an integer 1..384000, got ${String(rate)}`)
-  const score = project.read(revision)
+/** Decoded PCM for every stock.sampler whose device id matches an asset id —
+ *  the keys bounce's resolveSample looks up — plus every AudioClip asset. The rate must be an integer in
+ *  1..384000 and equal the sampler file's rate exactly; resampling is somebody else's
+ *  job. Mono is duplicated into both channels, matching the sampler device's
+ *  own right-channel fallback; more than two channels keeps the first two. */
+export function samplerInputs(project: Project, revision: string, rate: number, devices?: readonly Device[]): Map<string, [Float32Array, Float32Array]> {
+  checkRate(rate)
+  return samplersOf(project, project.read(revision), rate, devices)
+}
+
+function samplersOf(project: Project, score: Score, rate: number, devices: readonly Device[] | undefined): Map<string, [Float32Array, Float32Array]> {
   const assets = score.assets ?? []
   const out = new Map<string, [Float32Array, Float32Array]>()
   audioClipInputs(project, score, rate, out)
-  for (const dev of score.devices ?? []) {
+  for (const dev of devices ?? score.devices ?? []) {
     if (dev.type !== "stock.sampler") continue
     const asset = assets.find((a) => a.id === (dev.asset ?? dev.id))
     if (asset === undefined) throw Error(`Missing sampler asset: ${dev.id}`)
@@ -134,19 +144,25 @@ export function samplerInputs(project: Project, revision: string, rate: number):
   return out
 }
 
+type PackReader = (lock: { id: string; version: string; hash: string }) => Uint8Array
+
 /** Decoded, rate-converted instruments for every stock.multisampler that needs the host: a locked pack
  *  (digest-verified artifact via readPack) or an SFZ asset (samples named by asset hash, optionally with
- *  a .wav/.flac suffix). Built-in presets and inline SFZ resolve inside the device and need nothing here. */
+ *  a .wav/.flac suffix). Built-in presets and inline SFZ resolve inside the device and need nothing here.
+ *  `devices`/`packages` resolve e.g. a probe chain against the revision's assets instead of its own devices/locks. */
 export function instrumentInputs(project: Project, revision: string, rate: number,
-    readPack?: (lock: { id: string; version: string; hash: string }) => Uint8Array): Map<string, Instrument> {
-  if (!Number.isInteger(rate) || rate < 1 || rate > 384_000)
-    throw Error(`rate must be an integer 1..384000, got ${String(rate)}`)
-  const score = project.read(revision)
+    readPack?: PackReader, devices?: readonly Device[], packages?: Score["packages"]): Map<string, Instrument> {
+  checkRate(rate)
+  return instrumentsOf(project, project.read(revision), rate, readPack, devices, packages)
+}
+
+function instrumentsOf(project: Project, score: Score, rate: number, readPack: PackReader | undefined,
+    devices: readonly Device[] | undefined, packages: Score["packages"] | undefined): Map<string, Instrument> {
   const out = new Map<string, Instrument>()
-  for (const dev of score.devices ?? []) {
+  for (const dev of devices ?? score.devices ?? []) {
     if (dev.type !== "stock.multisampler") continue
     if (dev.pack !== undefined) {
-      const lock = (score.packages ?? []).find((k) => k.id === dev.pack)
+      const lock = (packages ?? score.packages ?? []).find((k) => k.id === dev.pack)
       if (!lock) throw Error(`Missing package lock for multisampler pack ${dev.pack}: ${dev.id}`)
       if (!readPack) throw Error(`multisampler pack ${dev.pack} needs a package cache`)
       out.set(dev.id, loadInstrument({ ...decodePack(readPack(lock)), name: dev.pack }, rate))
@@ -170,7 +186,10 @@ export function instrumentInputs(project: Project, revision: string, rate: numbe
  *  and literal arrays resolve too, so the result alone lets bounce/probe build the device. Keyed by device id.
  *  Pass `devices` (e.g. a probe chain) to resolve those instead of the revision's. */
 export function tableInputs(project: Project, revision: string, devices?: readonly Device[]): Map<string, Record<string, ResolvedTable>> {
-  const score = project.read(revision)
+  return tablesOf(project, project.read(revision), devices)
+}
+
+function tablesOf(project: Project, score: Score, devices: readonly Device[] | undefined): Map<string, Record<string, ResolvedTable>> {
   const assets = score.assets ?? []
   const loadAsset = (hash: string): Float32Array => {
     const asset = assets.find((a) => a.hash === hash || a.id === hash)
@@ -188,4 +207,47 @@ export function tableInputs(project: Project, revision: string, devices?: readon
     catch (e) { throw Error(`device ${dev.id}: ${e instanceof Error ? e.message.replace(/^dsl: /, "") : String(e)}`) }
   }
   return out
+}
+
+/** Every project-backed input a render of one revision can need, decoded once from digest-verified assets:
+ *  sampler + audio-clip PCM, convolver IRs, multisampler packs/SFZ assets, dsl wavetables, and the caller's
+ *  plugin runtime (inventory, trusted roots, pins and the project's objects dir) passed through untouched.
+ *  Spread the result into BounceOptions so bounce, freeze, analysis, lab, live preview and stem exports
+ *  render the same graph. Without `devices`, only devices wired into a chain are resolved: frozen
+ *  originals stay detached until thaw (like plugin checks) and cannot block a render. */
+export interface RenderInputs {
+  samples: Map<string, [Float32Array, Float32Array]>
+  irAssets: Map<string, [Float32Array, Float32Array]>
+  instruments: Map<string, Instrument>
+  tables: Map<string, Record<string, ResolvedTable>>
+  plugins?: PluginRuntimeOptions
+}
+export interface RenderInputOptions {
+  readPack?: PackReader
+  plugins?: PluginRuntimeOptions
+  /** Resolve these devices (e.g. a probe chain) against the revision's assets instead of its live chains. */
+  devices?: readonly Device[]
+  /** Pack locks for `devices` (default: the revision's). */
+  packages?: Score["packages"]
+}
+/** Resolves a revision's render inputs at a sample rate; live preview takes one from the host. */
+export type RenderInputResolver = (project: Project, revision: string, rate: number) => RenderInputs
+
+export function liveChainDevices(score: Score): Device[] {
+  const live = new Set<string>()
+  for (const c of score.chains ?? []) for (const id of c.order) live.add(id)
+  return (score.devices ?? []).filter((d) => live.has(d.id))
+}
+
+export function renderInputs(project: Project, revision: string, rate: number, options: RenderInputOptions = {}): RenderInputs {
+  checkRate(rate)
+  const score = project.read(revision)
+  const devices = options.devices ?? liveChainDevices(score)
+  return {
+    samples: samplersOf(project, score, rate, devices),
+    irAssets: convolversOf(project, score, rate, devices),
+    instruments: instrumentsOf(project, score, rate, options.readPack, devices, options.packages),
+    tables: tablesOf(project, score, devices),
+    ...(options.plugins ? { plugins: options.plugins } : {}),
+  }
 }

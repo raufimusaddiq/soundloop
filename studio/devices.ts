@@ -1831,7 +1831,7 @@ function loadIrAsset(hash: string, projectDir: string | undefined, sr: number): 
     if (!existsSync(file)) throw new Error("stock.convolver: missing asset " + hash)
     bytes = readFileSync(file)
   }
-  if (!bytes) throw new Error("stock.convolver: asset " + hash + " not resolvable (no projectDir/assets)")
+  if (!bytes) throw new Error("stock.convolver: asset " + hash + " not resolvable: pass decoded IR channels (library.renderInputs → irAssets) or projectDir")
   const wav = decodeWav(bytes)
   if (wav.sampleRate !== sr) throw new Error("stock.convolver: IR asset is " + wav.sampleRate + " Hz, expected " + sr + " Hz")
   const l = wav.channels[0]!

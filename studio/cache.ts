@@ -89,7 +89,8 @@ export function stemKeys(
       })
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
-      version: 1, node, choke, rate, frames, meterFrom, meterUntil, bpm: score.bpm, inputs, clips, audioClips: track?.audioClips, audioTempo: track?.audioClips?.length ? [score.tempoMap, score.meterMap] : undefined, material,
+      version: 1, node, choke, rate, frames, meterFrom, meterUntil, bpm: score.bpm, inputs, clips, audioClips: track?.audioClips, // Note, lane and audio-clip frames all follow the tempo/meter maps (and plugins read transport), so every stem keys on them.
+      tempo: [score.tempoMap, score.meterMap], material,
       targetAutomation: score.automation?.filter((l) => l.target !== undefined),
       assets: score.assets, packages: score.packages, pluginBinaries,
     })).digest("hex"))
