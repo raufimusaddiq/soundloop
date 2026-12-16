@@ -929,7 +929,7 @@ function safeLayoutReason(raw: string): string | null {
 }
 
 /** Public plugin reasons are classified codes with fixed safe text, never sanitized raw loader output. */
-function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanReason {
+export function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanReason {
   const text = typeof raw === "string" ? raw.trim() : ""
   if (!text) {
     return kind === "plugin"
@@ -977,6 +977,12 @@ function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanR
   }
   if (text.startsWith("dlopen failed:") || text.startsWith("LoadLibrary failed:") || text === "clap_entry.init failed" || text === "InitDll failed" || text === "ModuleEntry failed" ||
       text === "missing GetPluginFactory symbol" ||
+      // macOS VST3 bundle entry (vst3_host.rs); raw text may contain paths.
+      text === "bundleEntry failed" || text === "invalid CFBundleRef" ||
+      text === "missing bundleEntry symbol (required on macOS)" || text === "missing bundleExit symbol (required on macOS)" ||
+      text.startsWith("CFBundleCreate failed for ") || /^bundle .* has no executable$/.test(text) ||
+      /^bundle executable .* does not match module binary /.test(text) ||
+      text === "macOS VST3 module must be a .vst3 bundle or its Contents/MacOS/<executable>" ||
       text === "create_plugin failed" || text === "plugin init failed") {
     return { code: "LOAD_FAILED", message: "plugin failed to load" }
   }

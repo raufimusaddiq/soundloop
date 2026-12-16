@@ -295,6 +295,31 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     } finally { rmSync(root, { recursive: true, force: true }) }
   }, 60_000)
 
+  // The macOS VST3 bundleEntry/bundleExit + CoreFoundation code cannot be linked
+  // off macOS; `--cfg soundloop_macos_check` swaps it in for a metadata-only
+  // type-check on Linux (it uses std::os::unix, so not on Windows).
+  test("macOS VST3 module-entry code type-checks off macOS", () => {
+    const tc = detectRustCompiler()
+    if (!tc || process.platform !== "linux") return
+    const root = mkdtempSync(join(tmpdir(), "sl-rust-maccheck-"))
+    try {
+      const sources = [
+        { src: join(PLUGIN_SOURCE_DIR, "host", "vst3_host.rs"), args: ["--test"] },
+        { src: join(PLUGIN_SOURCE_DIR, "host", "vst3_host.rs"), args: [] },
+        ...["testgain", "testcrash"].map((n) => ({
+          src: join(PLUGIN_SOURCE_DIR, "test-plugins", "vst3", `${n}.rs`), args: ["--crate-type", "cdylib"],
+        })),
+      ]
+      for (const [i, { src, args }] of sources.entries()) {
+        const out = join(root, `check-${i}.rmeta`)
+        const build = Bun.spawnSync([tc.bin, "--edition", "2024", ...args, "--cfg", "soundloop_macos_check",
+          "--emit=metadata", src, "-o", out])
+        expect(build.exitCode, build.stderr.toString()).toBe(0)
+        expect(build.stderr.toString()).not.toMatch(/never used|unused import/)
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }, 60_000)
+
   test("a prebuilt CLAP host scans without Rust while VST3 is discovery-only", async () => {
     if (!hasPluginCompiler()) return
     const dir = mkdtempSync(join(tmpdir(), "sl-clap-only-"))

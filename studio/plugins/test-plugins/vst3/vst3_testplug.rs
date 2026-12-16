@@ -761,3 +761,29 @@ pub fn get_plugin_factory(crash: bool) -> *mut c_void {
         &FACTORY_GAIN as *const Factory as *mut c_void
     }
 }
+
+/// macOS bundle entry/exit bookkeeping (VST3 SDK macmain.cpp semantics): every
+/// bundleExit must pair with an earlier successful bundleEntry that received a
+/// non-null CFBundleRef. An unpaired bundleExit aborts so host tests catch it.
+#[cfg(any(target_os = "macos", soundloop_macos_check))]
+pub mod mac_entry {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static ENTERED: AtomicI32 = AtomicI32::new(0);
+
+    pub fn entry(bundle: *mut c_void) -> u8 {
+        if bundle.is_null() {
+            return 0;
+        }
+        ENTERED.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
+    pub fn exit() -> u8 {
+        if ENTERED.fetch_sub(1, Ordering::SeqCst) <= 0 {
+            std::process::abort();
+        }
+        1
+    }
+}

@@ -364,9 +364,33 @@ function writeVst3Marker(root: string, m: Vst3Marker | null): void {
   renameSync(tmp, file)
 }
 
+/** macOS bundles carry Contents/Info.plist so CFBundle resolves CFBundleExecutable (the host checks it is the loaded binary). */
+function vst3InfoPlistPath(bundle: string): string {
+  return join(bundle, "Contents", "Info.plist")
+}
+
+export function vst3InfoPlist(name: string): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>English</string>
+  <key>CFBundleExecutable</key><string>${name}</string>
+  <key>CFBundleIdentifier</key><string>dev.soundloop.test.vst3.${name}</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>${name}</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleSignature</key><string>????</string>
+  <key>CFBundleVersion</key><string>1.0.0</string>
+</dict>
+</plist>
+`
+}
+
 function vst3Built(root: string): boolean {
   const v = vst3Paths(root)
-  return existsSync(v.host) && VST3_TEST_PLUGINS.every((n) => existsSync(v.binaries[n]))
+  return existsSync(v.host) && VST3_TEST_PLUGINS.every((n) => existsSync(v.binaries[n]) &&
+    (process.platform !== "darwin" || existsSync(vst3InfoPlistPath(v.bundles[n]))))
 }
 
 function vst3Info(root: string): Pick<BuildResult, "vst3" | "vst3Status" | "vst3Error"> {
@@ -428,6 +452,7 @@ function buildVst3(tc: RustToolchain, sourceDir: string, outDir: string, workDir
         src: join(sourceDir, "test-plugins", "vst3", `${n}.rs`), out: v.binaries[n],
         shared: true, workDir,
       }, log)
+      if (process.platform === "darwin") writeFileSync(vst3InfoPlistPath(v.bundles[n]), vst3InfoPlist(n))
     }
     writeVst3Marker(outDir, null)
   } catch (e) {

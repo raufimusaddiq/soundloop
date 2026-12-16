@@ -169,7 +169,7 @@ with the existing C compiler detection.
 | `host/clap_abi.rs` | exact `#[repr(C)]` CLAP 1.2.6 ABI structs/constants for the host and test plugins |
 | `host/host_common.rs` | pure-`std` JSON parser/serializer, base64, bounded line + binary frame I/O, state-file transfer, RAII `Library` |
 | `host/vst3_abi.rs` | clean-room MIT subset of the VST3 COM binary ABI (`FUnknown`, `IPluginFactory` through `IPluginFactory3` including Unicode class info, `IComponent`, `IAudioProcessor`, `IEditController`, `IParameterChanges`, `IEventList`, `IBStream`, `ProcessData`, `ProcessContext`, ...); x64/POSIX vtable layout |
-| `host/vst3_host.rs` | Cargo-free Rust out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`; `list_presets` reports unsupported and `load_preset` returns `UNSUPPORTED`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
+| `host/vst3_host.rs` | Cargo-free Rust out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`; `list_presets` reports unsupported and `load_preset` returns `UNSUPPORTED`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux) or `dlopen` + a retained `CFBundleRef` + mandatory `bundleEntry`/`bundleExit` (macOS, see limitations); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
 | `host/protocol_test.rs` | cross-platform Rust protocol tests built by `make test` / `buildProtocolTest()` via `std::process::Command` pipes |
 | `test-plugins/testsynth.rs` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
 | `test-plugins/testgain.rs` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
@@ -446,11 +446,25 @@ state hashes, missing id/type/plugin.
   controller and processor, no `IHostApplication::createInstance` objects, no
   units/programs/preset load, no sample-size 64, one main stereo/mono bus per
   direction (aux/side-chain buses stay inactive), events only on event bus 0,
-  CC/pitch bend only for controllers that implement `IMidiMapping`. macOS
-  bundles are unverified: the host loads `Contents/MacOS/<name>` and calls
-  `ModuleEntry` only when exported; it does not call `bundleEntry`/`bundleExit`.
-  The Rust hosts and bundled test plugins have been exercised on Linux x64
-  with rustc 1.93.1. Windows x64 runtime behavior remains unverified.
+  CC/pitch bend only for controllers that implement `IMidiMapping`.
+- macOS VST3 module entry follows the SDK (`macmain.cpp`, `module_mac.mm`):
+  the host creates its own `CFBundleRef` for the `.vst3` bundle (from the bundle
+  directory, or from `<bundle>/Contents/MacOS/<executable>` when given the module
+  binary), `dlopen`s the digest-verified binary, requires the
+  `GetPluginFactory`, `extern "C" bool bundleEntry(CFBundleRef)` and
+  `bool bundleExit(void)` exports, and calls `bundleEntry` once. Teardown
+  releases the factory, calls `bundleExit` (never after a failed `bundleEntry`),
+  then releases the host's bundle ref, then `dlclose`s. The bundle's
+  `CFBundleExecutable` must be the same file as the pinned binary, otherwise
+  loading fails (`LOAD_FAILED`). `ModuleEntry`/`ModuleExit` are not used on
+  macOS. Scan still assumes the executable is named after the bundle stem. On
+  darwin the test bundles get a minimal `Contents/Info.plist`.
+- Verification: the Rust hosts and bundled test plugins have been exercised on
+  Linux x64 with rustc 1.93.1. The macOS path rules and the
+  entry/exit/release ordering are unit-tested on Linux with fakes, and the
+  macOS code type-checks with `rustc --cfg soundloop_macos_check
+  --emit=metadata`. The CoreFoundation calls themselves have not been built,
+  linked or run on macOS. Windows x64 runtime behavior remains unverified.
 - For CLAP layouts see [Hosted CLAP surface](#hosted-clap-surface).
   Note outputs are reported but not connected. CLAP preset discovery and
   load use `plugins.presets` and `plugins.presetLoad`.

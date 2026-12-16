@@ -17,6 +17,9 @@ const MAX_POINTS: usize = 2 * MAX_REQUEST_EVENTS;
 const MAX_QUEUES: usize = 256;
 const MAX_BUSES: usize = 16;
 
+// Windows/Linux derive the module file name from the bundle stem; macOS asks
+// the bundle for its executable instead.
+#[cfg_attr(any(target_os = "macos", soundloop_macos_check), allow(dead_code))]
 fn bundle_stem(base: &str) -> &str {
     if let Some((stem, ext)) = base.rsplit_once('.') {
         if !stem.is_empty() && ext.eq_ignore_ascii_case("vst3") {
@@ -24,6 +27,226 @@ fn bundle_stem(base: &str) -> &str {
         }
     }
     base
+}
+
+// ---- macOS bundle module entry ---------------------------------------------
+//
+// VST3 SDK conventions (public.sdk/source/main/macmain.cpp and
+// public.sdk/source/vst/hosting/module_mac.mm):
+//   extern "C" bool bundleEntry (CFBundleRef);   // mandatory export
+//   extern "C" bool bundleExit (void);           // mandatory export
+// The host keeps its own reference to the CFBundleRef for the whole module
+// lifetime, calls bundleEntry once after loading, does NOT call bundleExit when
+// bundleEntry fails, releases the factory before bundleExit, and releases its
+// bundle reference only after bundleExit (the plug-in retains the ref inside
+// bundleEntry and releases it in bundleExit). macOS plug-ins do not use
+// ModuleEntry/ModuleExit (Linux) or InitDll/ExitDll (Windows).
+//
+// The binary is still opened with dlopen at the digest-verified path (the CF
+// bundle is created only to hand the plug-in a valid bundle ref, never to load
+// a different executable), so the host checks that the bundle's executable is
+// that same file. The path rules and sequencing below are portable so Linux
+// unit tests cover them; only the CoreFoundation shim (`cf`) is macOS-only.
+// `--cfg soundloop_macos_check` selects the macOS code paths on any host for a
+// type-check (`--emit=metadata`); such a build cannot be linked or run.
+
+#[cfg_attr(not(any(target_os = "macos", soundloop_macos_check)), allow(dead_code))]
+/// C ABI `bool` return of bundleEntry: read as u8 (nonzero = true) to avoid
+/// assuming the callee normalized the value to 0/1.
+type BundleEntryFn = unsafe extern "C" fn(*mut c_void) -> u8;
+#[cfg_attr(not(any(target_os = "macos", soundloop_macos_check)), allow(dead_code))]
+type BundleExitFn = unsafe extern "C" fn() -> u8;
+
+#[cfg_attr(not(any(target_os = "macos", soundloop_macos_check)), allow(dead_code))]
+/// `<bundle>/Contents/MacOS/<executable>` -> `<bundle>`; None outside that layout.
+fn mac_bundle_dir_for_binary(binary: &std::path::Path) -> Option<PathBuf> {
+    let macos = binary.parent()?;
+    let contents = macos.parent()?;
+    if binary.file_name().is_none() || macos.file_name()? != "MacOS" || contents.file_name()? != "Contents" {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    if bundle.as_os_str().is_empty() { None } else { Some(bundle.to_path_buf()) }
+}
+
+#[cfg_attr(not(any(target_os = "macos", soundloop_macos_check)), allow(dead_code))]
+/// The bundle facilities the macOS loader needs (CoreFoundation in production,
+/// fakes in tests). `Bundle` owns one retained bundle reference; dropping it
+/// releases that reference.
+trait BundleApi {
+    type Bundle;
+    fn create(&self, dir: &std::path::Path) -> Option<Self::Bundle>;
+    fn executable(&self, bundle: &Self::Bundle) -> Option<PathBuf>;
+}
+
+#[cfg_attr(not(any(target_os = "macos", soundloop_macos_check)), allow(dead_code))]
+/// Resolve the CF bundle and the binary to dlopen from either a `.vst3` bundle
+/// directory or the module binary inside it (the form scan/resolve pin by digest).
+fn mac_resolve_module<A: BundleApi>(
+    api: &A,
+    path: &std::path::Path,
+    is_dir: bool,
+) -> Result<(A::Bundle, PathBuf), String> {
+    let dir = if is_dir {
+        path.to_path_buf()
+    } else {
+        mac_bundle_dir_for_binary(path).ok_or_else(|| {
+            "macOS VST3 module must be a .vst3 bundle or its Contents/MacOS/<executable>".to_string()
+        })?
+    };
+    let bundle = api
+        .create(&dir)
+        .ok_or_else(|| format!("CFBundleCreate failed for {}", dir.display()))?;
+    let exe = api
+        .executable(&bundle)
+        .ok_or_else(|| format!("bundle {} has no executable", dir.display()))?;
+    if is_dir {
+        return Ok((bundle, exe));
+    }
+    let same = match (std::fs::canonicalize(&exe), std::fs::canonicalize(path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        return Err(format!(
+            "bundle executable {} does not match module binary {}",
+            exe.display(),
+            path.display()
+        ));
+    }
+    Ok((bundle, path.to_path_buf()))
+}
+
+#[cfg_attr(not(any(target_os = "macos", soundloop_macos_check)), allow(dead_code))]
+/// Look up the mandatory exports and call bundleEntry. On success the returned
+/// bundleExit must be called exactly once before the bundle ref is released and
+/// the image unloaded; on any error nothing has been entered and bundleExit must
+/// not be called.
+unsafe fn mac_bundle_entry(
+    symbol: impl Fn(&str) -> Option<*const c_void>,
+    bundle_ref: *mut c_void,
+) -> Result<BundleExitFn, String> {
+    if bundle_ref.is_null() {
+        return Err("invalid CFBundleRef".to_string());
+    }
+    let entry = symbol("bundleEntry")
+        .ok_or_else(|| "missing bundleEntry symbol (required on macOS)".to_string())?;
+    let exit = symbol("bundleExit")
+        .ok_or_else(|| "missing bundleExit symbol (required on macOS)".to_string())?;
+    let entry: BundleEntryFn = std::mem::transmute(entry);
+    let exit: BundleExitFn = std::mem::transmute(exit);
+    if entry(bundle_ref) == 0 {
+        return Err("bundleEntry failed".to_string());
+    }
+    Ok(exit)
+}
+
+#[cfg_attr(not(any(target_os = "macos", soundloop_macos_check)), allow(dead_code))]
+/// SDK teardown order once the factory is released: module exit while the
+/// host's bundle ref is still held and the image is mapped, then release the
+/// bundle ref, then unload the image.
+fn mac_teardown<B, L>(exit: Option<BundleExitFn>, bundle: Option<B>, lib: L) {
+    if let Some(f) = exit {
+        unsafe { f(); }
+    }
+    drop(bundle);
+    drop(lib);
+}
+
+#[cfg(any(target_os = "macos", soundloop_macos_check))]
+mod cf {
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void; // NULL = kCFAllocatorDefault
+    type CFURLRef = *const c_void;
+    type CFBundleRef = *mut c_void;
+    type CFIndex = isize;
+    type Boolean = u8;
+
+    #[cfg_attr(target_os = "macos", link(name = "CoreFoundation", kind = "framework"))]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: CFAllocatorRef,
+            buffer: *const u8,
+            buf_len: CFIndex,
+            is_directory: Boolean,
+        ) -> CFURLRef;
+        fn CFURLGetFileSystemRepresentation(
+            url: CFURLRef,
+            resolve_against_base: Boolean,
+            buffer: *mut u8,
+            max_buf_len: CFIndex,
+        ) -> Boolean;
+        fn CFBundleCreate(allocator: CFAllocatorRef, bundle_url: CFURLRef) -> CFBundleRef;
+        fn CFBundleCopyExecutableURL(bundle: CFBundleRef) -> CFURLRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    /// One owned (+1) CFBundleRef; Drop releases it.
+    pub struct Bundle(CFBundleRef);
+
+    // CFRetain/CFRelease are thread-safe; the ref is only handed to the plug-in.
+    unsafe impl Send for Bundle {}
+
+    impl Bundle {
+        pub fn raw(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0 as CFTypeRef) };
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub struct CoreFoundation;
+
+    impl super::BundleApi for CoreFoundation {
+        type Bundle = Bundle;
+
+        fn create(&self, dir: &Path) -> Option<Bundle> {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = dir.as_os_str().as_bytes();
+            unsafe {
+                let url = CFURLCreateFromFileSystemRepresentation(
+                    std::ptr::null(),
+                    bytes.as_ptr(),
+                    bytes.len() as CFIndex,
+                    1,
+                );
+                if url.is_null() {
+                    return None;
+                }
+                let bundle = CFBundleCreate(std::ptr::null(), url);
+                CFRelease(url);
+                if bundle.is_null() { None } else { Some(Bundle(bundle)) }
+            }
+        }
+
+        fn executable(&self, bundle: &Bundle) -> Option<PathBuf> {
+            use std::os::unix::ffi::OsStrExt;
+            unsafe {
+                let url = CFBundleCopyExecutableURL(bundle.0);
+                if url.is_null() {
+                    return None;
+                }
+                let mut buf = vec![0u8; 4096];
+                let ok = CFURLGetFileSystemRepresentation(url, 1, buf.as_mut_ptr(), buf.len() as CFIndex);
+                CFRelease(url);
+                if ok == 0 {
+                    return None;
+                }
+                let n = buf.iter().position(|&b| b == 0)?;
+                Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n])))
+            }
+        }
+    }
 }
 
 // A processor may implement process() without implementing the optional
@@ -669,6 +892,11 @@ struct PendingOff {
 struct HostState {
     lib: Option<Library>,
     exit_dll: Option<unsafe extern "system" fn() -> u8>,
+    /// macOS: the host's own retained CFBundleRef, held until after bundleExit.
+    #[cfg(any(target_os = "macos", soundloop_macos_check))]
+    mac_bundle: Option<cf::Bundle>,
+    #[cfg(any(target_os = "macos", soundloop_macos_check))]
+    bundle_exit: Option<BundleExitFn>,
     module_inited: bool,
     factory: *mut c_void,
     comp: *mut c_void,
@@ -720,6 +948,10 @@ impl HostState {
         HostState {
             lib: None,
             exit_dll: None,
+            #[cfg(any(target_os = "macos", soundloop_macos_check))]
+            mac_bundle: None,
+            #[cfg(any(target_os = "macos", soundloop_macos_check))]
+            bundle_exit: None,
             module_inited: false,
             factory: std::ptr::null_mut(),
             comp: std::ptr::null_mut(),
@@ -806,6 +1038,15 @@ impl HostState {
             }
             self.factory = std::ptr::null_mut();
         }
+        #[cfg(any(target_os = "macos", soundloop_macos_check))]
+        {
+            // bundleExit only after a successful bundleEntry; then release the
+            // host's bundle ref, then dlclose (the factory was released above).
+            let exit = if self.module_inited { self.bundle_exit.take() } else { None };
+            mac_teardown(exit, self.mac_bundle.take(), self.lib.take());
+            self.bundle_exit = None;
+            self.module_inited = false;
+        }
         if let Some(lib) = self.lib.take() {
             if self.module_inited {
                 #[cfg(windows)]
@@ -814,7 +1055,7 @@ impl HostState {
                         unsafe { f(); }
                     }
                 }
-                #[cfg(not(windows))]
+                #[cfg(all(not(windows), not(any(target_os = "macos", soundloop_macos_check))))]
                 {
                     if let Some(sym) = lib.symbol("ModuleExit") {
                         let f: unsafe extern "system" fn() -> u8 =
@@ -862,18 +1103,13 @@ impl HostState {
                 }
                 full = format!("{}\\Contents\\x86_64-win\\{}.vst3", full, stem);
             }
-            #[cfg(not(windows))]
+            #[cfg(all(not(windows), not(any(target_os = "macos", soundloop_macos_check))))]
             {
                 while full.len() > 1 && full.ends_with('/') {
                     full.pop();
                 }
                 let base = full.rsplit('/').next().unwrap_or(&full).to_string();
                 let stem = bundle_stem(&base);
-                #[cfg(target_os = "macos")]
-                {
-                    full = format!("{}/Contents/MacOS/{}", full, stem);
-                }
-                #[cfg(not(target_os = "macos"))]
                 {
                     #[cfg(target_arch = "aarch64")]
                     {
@@ -886,7 +1122,18 @@ impl HostState {
                 }
             }
         }
-        let lib = Library::load(std::path::Path::new(&full))?;
+        // macOS: create (and retain) the CFBundleRef first; the binary comes from
+        // the bundle's executable, or must equal it when a binary path is given.
+        #[cfg(any(target_os = "macos", soundloop_macos_check))]
+        let (mac_bundle, load_path) = {
+            while full.len() > 1 && full.ends_with('/') {
+                full.pop();
+            }
+            mac_resolve_module(&cf::CoreFoundation, std::path::Path::new(&full), is_dir)?
+        };
+        #[cfg(not(any(target_os = "macos", soundloop_macos_check)))]
+        let load_path = PathBuf::from(&full);
+        let lib = Library::load(&load_path)?;
         let get_factory_sym = lib
             .symbol("GetPluginFactory")
             .ok_or_else(|| "missing GetPluginFactory symbol".to_string())?;
@@ -909,7 +1156,17 @@ impl HostState {
             self.exit_dll = exit_dll;
             self.module_inited = true;
         }
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "macos", soundloop_macos_check))]
+        {
+            // Errors here drop `lib` (dlclose) and `mac_bundle` (CFRelease)
+            // without bundleExit, as bundleEntry did not succeed.
+            let exit = unsafe { mac_bundle_entry(|n| lib.symbol(n), mac_bundle.raw())? };
+            self.lib = Some(lib);
+            self.mac_bundle = Some(mac_bundle);
+            self.bundle_exit = Some(exit);
+            self.module_inited = true;
+        }
+        #[cfg(all(not(windows), not(any(target_os = "macos", soundloop_macos_check))))]
         {
             let entry_sym = lib.symbol("ModuleEntry");
             if let Some(p) = entry_sym {
@@ -2302,6 +2559,191 @@ fn bundle_extension_is_safe_for_non_ascii_paths() {
     assert_eq!(bundle_stem("音楽"), "音楽");
     assert_eq!(bundle_stem("音楽.VsT3"), "音楽");
     assert_eq!(bundle_stem("a.b.vst3"), "a.b");
+}
+
+// ---- macOS module entry: portable logic, exercised on every host ----------
+
+#[cfg(test)]
+mod mac_entry_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    thread_local! {
+        static LOG: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        static ENTRY_RESULT: RefCell<u8> = RefCell::new(1);
+    }
+    fn log(s: impl Into<String>) {
+        LOG.with(|l| l.borrow_mut().push(s.into()));
+    }
+    fn take_log() -> Vec<String> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    unsafe extern "C" fn fake_entry(bundle: *mut c_void) -> u8 {
+        log(format!("bundleEntry:{:#x}", bundle as usize));
+        ENTRY_RESULT.with(|r| *r.borrow())
+    }
+    unsafe extern "C" fn fake_exit() -> u8 {
+        log("bundleExit");
+        1
+    }
+
+    struct FakeBundle(&'static str);
+    impl Drop for FakeBundle {
+        fn drop(&mut self) {
+            log(format!("release:{}", self.0));
+        }
+    }
+    struct FakeLib;
+    impl Drop for FakeLib {
+        fn drop(&mut self) {
+            log("dlclose");
+        }
+    }
+
+    struct FakeCf {
+        exe: Option<PathBuf>,
+        create_ok: bool,
+    }
+    impl BundleApi for FakeCf {
+        type Bundle = FakeBundle;
+        fn create(&self, dir: &Path) -> Option<FakeBundle> {
+            log(format!("create:{}", dir.file_name().unwrap().to_string_lossy()));
+            if self.create_ok { Some(FakeBundle("bundle")) } else { None }
+        }
+        fn executable(&self, _: &FakeBundle) -> Option<PathBuf> {
+            self.exe.clone()
+        }
+    }
+
+    fn temp_bundle(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("sl-vst3-mac-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle = root.join("Gain.vst3");
+        let macos = bundle.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("Gain");
+        std::fs::write(&exe, b"x").unwrap();
+        (bundle, exe)
+    }
+
+    fn sym(entry: bool, exit: bool) -> impl Fn(&str) -> Option<*const c_void> {
+        move |name: &str| match name {
+            "bundleEntry" if entry => Some(fake_entry as *const c_void),
+            "bundleExit" if exit => Some(fake_exit as *const c_void),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn bundle_dir_is_derived_only_from_contents_macos_layout() {
+        let d = |p: &str| mac_bundle_dir_for_binary(Path::new(p));
+        assert_eq!(d("/L/VST3/Gain.vst3/Contents/MacOS/Gain"), Some(PathBuf::from("/L/VST3/Gain.vst3")));
+        assert_eq!(d("rel/Gain.vst3/Contents/MacOS/Gain"), Some(PathBuf::from("rel/Gain.vst3")));
+        assert_eq!(d("/L/Gain.vst3/Contents/x86_64-linux/Gain.so"), None);
+        assert_eq!(d("/L/Gain.vst3/MacOS/Gain"), None);
+        assert_eq!(d("/L/Gain.vst3/contents/MacOS/Gain"), None);
+        assert_eq!(d("Contents/MacOS/Gain"), None);
+        assert_eq!(d("/Gain"), None);
+        assert_eq!(d(""), None);
+    }
+
+    #[test]
+    fn resolve_from_bundle_dir_uses_bundle_executable() {
+        let (bundle, exe) = temp_bundle("dir");
+        let cf = FakeCf { exe: Some(exe.clone()), create_ok: true };
+        let (b, binary) = mac_resolve_module(&cf, &bundle, true).unwrap();
+        assert_eq!(binary, exe);
+        assert_eq!(take_log(), vec!["create:Gain.vst3"]);
+        drop(b);
+        assert_eq!(take_log(), vec!["release:bundle"]);
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
+    }
+
+    #[test]
+    fn resolve_from_module_binary_requires_matching_bundle_executable() {
+        let (bundle, exe) = temp_bundle("bin");
+        // Same file through a non-canonical spelling still matches.
+        let alias = bundle.join("Contents").join("MacOS").join("..").join("MacOS").join("Gain");
+        let cf = FakeCf { exe: Some(alias), create_ok: true };
+        let (b, binary) = mac_resolve_module(&cf, &exe, false).unwrap();
+        assert_eq!(binary, exe, "the digest-verified path is what gets loaded");
+        drop(b);
+        take_log();
+
+        let other = bundle.join("Contents").join("MacOS").join("Other");
+        std::fs::write(&other, b"y").unwrap();
+        let cf = FakeCf { exe: Some(other), create_ok: true };
+        let err = mac_resolve_module(&cf, &exe, false).err().unwrap();
+        assert!(err.contains("does not match module binary"), "{err}");
+        assert_eq!(take_log(), vec!["create:Gain.vst3", "release:bundle"], "bundle ref released on error");
+
+        let cf = FakeCf { exe: Some(bundle.join("Contents/MacOS/Missing")), create_ok: true };
+        assert!(mac_resolve_module(&cf, &exe, false).is_err());
+        take_log();
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
+    }
+
+    #[test]
+    fn resolve_error_paths_release_or_never_create() {
+        let (bundle, exe) = temp_bundle("err");
+        let cf = FakeCf { exe: Some(exe.clone()), create_ok: true };
+        let err = mac_resolve_module(&cf, &bundle.join("Gain.dylib"), false).err().unwrap();
+        assert!(err.contains("Contents/MacOS"), "{err}");
+        assert!(take_log().is_empty(), "no bundle created outside the bundle layout");
+
+        let cf = FakeCf { exe: Some(exe.clone()), create_ok: false };
+        assert!(mac_resolve_module(&cf, &exe, false).err().unwrap().contains("CFBundleCreate failed"));
+        assert_eq!(take_log(), vec!["create:Gain.vst3"]);
+
+        let cf = FakeCf { exe: None, create_ok: true };
+        assert!(mac_resolve_module(&cf, &bundle, true).err().unwrap().contains("no executable"));
+        assert_eq!(take_log(), vec!["create:Gain.vst3", "release:bundle"]);
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
+    }
+
+    #[test]
+    fn bundle_entry_passes_bundle_ref_and_returns_exit() {
+        let bundle_ref = 0x1234usize as *mut c_void;
+        for result in [1u8, 2, 0xff] {
+            ENTRY_RESULT.with(|r| *r.borrow_mut() = result);
+            let exit = unsafe { mac_bundle_entry(sym(true, true), bundle_ref) }.unwrap();
+            assert_eq!(take_log(), vec!["bundleEntry:0x1234"], "nonzero C bool {result} is success");
+            assert_eq!(unsafe { exit() }, 1);
+            assert_eq!(take_log(), vec!["bundleExit"]);
+        }
+    }
+
+    #[test]
+    fn bundle_entry_failures_never_call_exit() {
+        let bundle_ref = 0x1234usize as *mut c_void;
+        ENTRY_RESULT.with(|r| *r.borrow_mut() = 0);
+        let err = unsafe { mac_bundle_entry(sym(true, true), bundle_ref) }.err().unwrap();
+        assert_eq!(err, "bundleEntry failed");
+        assert_eq!(take_log(), vec!["bundleEntry:0x1234"]);
+
+        ENTRY_RESULT.with(|r| *r.borrow_mut() = 1);
+        // Both exports are checked before bundleEntry runs (SDK module_mac.mm).
+        let err = unsafe { mac_bundle_entry(sym(true, false), bundle_ref) }.err().unwrap();
+        assert!(err.contains("missing bundleExit"), "{err}");
+        let err = unsafe { mac_bundle_entry(sym(false, true), bundle_ref) }.err().unwrap();
+        assert!(err.contains("missing bundleEntry"), "{err}");
+        let err = unsafe { mac_bundle_entry(sym(true, true), std::ptr::null_mut()) }.err().unwrap();
+        assert!(err.contains("invalid CFBundleRef"), "{err}");
+        assert!(take_log().is_empty(), "neither bundleEntry nor bundleExit ran");
+    }
+
+    #[test]
+    fn teardown_exits_before_releasing_bundle_and_unloading() {
+        mac_teardown(Some(fake_exit as BundleExitFn), Some(FakeBundle("bundle")), Some(FakeLib));
+        assert_eq!(take_log(), vec!["bundleExit", "release:bundle", "dlclose"]);
+        // Not entered (or already torn down): no bundleExit, still release + unload.
+        mac_teardown::<FakeBundle, Option<FakeLib>>(None, Some(FakeBundle("bundle")), Some(FakeLib));
+        assert_eq!(take_log(), vec!["release:bundle", "dlclose"]);
+        mac_teardown::<FakeBundle, Option<FakeLib>>(None, None, None);
+        assert!(take_log().is_empty());
+    }
 }
 
 fn main() {

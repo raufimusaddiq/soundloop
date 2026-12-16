@@ -46,10 +46,25 @@ $(BUILD)/vst3-host$(EXE): host/vst3_host.rs host/host_common.rs host/vst3_abi.rs
 	@mkdir -p $(BUILD)
 	$(RUSTC) $(RUSTFLAGS) host/vst3_host.rs -o $@
 
+# macOS bundles also get Contents/Info.plist (same keys as build.ts vst3InfoPlist).
 define VST3_RULE
 $(call VST3_MOD,$(1)): test-plugins/vst3/$(1).rs test-plugins/vst3/vst3_testplug.rs host/vst3_abi.rs
 	@mkdir -p $$(dir $$@)
 	$$(RUSTC) $$(RUSTFLAGS) --crate-type cdylib $$< -o $$@
+ifeq ($(UNAME_S),Darwin)
+	printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+	  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+	  '<plist version="1.0"><dict>' \
+	  '<key>CFBundleDevelopmentRegion</key><string>English</string>' \
+	  '<key>CFBundleExecutable</key><string>$(1)</string>' \
+	  '<key>CFBundleIdentifier</key><string>dev.soundloop.test.vst3.$(1)</string>' \
+	  '<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>' \
+	  '<key>CFBundleName</key><string>$(1)</string>' \
+	  '<key>CFBundlePackageType</key><string>BNDL</string>' \
+	  '<key>CFBundleSignature</key><string>????</string>' \
+	  '<key>CFBundleVersion</key><string>1.0.0</string>' \
+	  '</dict></plist>' > $(BUILD)/test-plugins/vst3/$(1).vst3/Contents/Info.plist
+endif
 endef
 $(foreach p,$(VST3_PLUGINS),$(eval $(call VST3_RULE,$(p))))
 

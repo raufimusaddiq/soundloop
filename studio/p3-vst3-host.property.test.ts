@@ -7,8 +7,9 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { afterAll, describe, expect, test } from "bun:test"
 import { bounce } from "./bounce.ts"
+import { projectPluginReason } from "./host.ts"
 import {
-  buildPlugins, hasPluginCompiler, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME, vst3BundleBinary, type BuildResult, type Vst3Build,
+  buildPlugins, hasPluginCompiler, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME, vst3BundleBinary, vst3InfoPlist, type BuildResult, type Vst3Build,
 } from "./plugins/build.ts"
 import { createPluginDevice, PluginWorker, type PluginDeviceEntry } from "./plugins/client.ts"
 import { describePlugin } from "./plugins/describe.ts"
@@ -112,6 +113,25 @@ function vst3HostCount(): number {
 }
 
 describe("P3-B out-of-process VST3 hosting", () => {
+  test("macOS bundle-entry load errors project to LOAD_FAILED without paths", () => {
+    for (const raw of [
+      "bundleEntry failed", "invalid CFBundleRef",
+      "missing bundleEntry symbol (required on macOS)", "missing bundleExit symbol (required on macOS)",
+      "CFBundleCreate failed for /Users/me/Library/Audio/Plug-Ins/VST3/A.vst3",
+      "bundle /Users/me/A.vst3 has no executable",
+      "bundle executable /Users/me/A.vst3/Contents/MacOS/B does not match module binary /Users/me/A.vst3/Contents/MacOS/A",
+      "macOS VST3 module must be a .vst3 bundle or its Contents/MacOS/<executable>",
+    ]) expect(projectPluginReason(raw, "plugin")).toEqual({ code: "LOAD_FAILED", message: "plugin failed to load" })
+  })
+
+  test("macOS test bundle Info.plist names the module binary as CFBundleExecutable", () => {
+    for (const n of ["testgain", "testcrash"]) {
+      const xml = vst3InfoPlist(n)
+      expect(xml).toContain(`<key>CFBundleExecutable</key><string>${n}</string>`)
+      expect(xml).toContain("<key>CFBundlePackageType</key><string>BNDL</string>")
+    }
+  })
+
   ctest("toolchain: Cargo-free rustc builds both CLAP and VST3 hosts and plugins", () => {
     const b = clapBuild().built
     expect(existsSync(b.host)).toBe(true)
@@ -131,6 +151,10 @@ describe("P3-B out-of-process VST3 hosting", () => {
       expect(statSync(vst3.bundles[n]).isDirectory()).toBe(true)
       expect(vst3.binaries[n]).toBe(vst3BundleBinary(vst3.bundles[n]))
       expect(statSync(vst3.binaries[n]).size).toBeGreaterThan(0)
+      // macOS: CFBundle must resolve CFBundleExecutable to the pinned module binary.
+      const plist = join(vst3.bundles[n], "Contents", "Info.plist")
+      if (process.platform === "darwin") expect(readFileSync(plist, "utf8")).toBe(vst3InfoPlist(n))
+      else expect(existsSync(plist)).toBe(false)
     }
     // Same control protocol as clap-host: ping/quit answer in JSON lines.
     const r = Bun.spawnSync([vst3.host], { stdin: Buffer.from('{"op":"ping"}\n{"op":"bogus"}\n{"op":"quit"}\n'), stdout: "pipe" })
