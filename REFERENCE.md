@@ -18,7 +18,7 @@ bun run soundloop list
 Use the returned session ID in place of `ID`. Commands take one JSON object;
 `describe` lists the inputs shared by the CLI and MCP, the `music` helper
 signatures and the local-only CLI commands. `schema` returns JSON Schema for
-the full score and for `script`'s `{replace, remove, bpm}` return value;
+the full score and for `script`'s edit return value;
 unknown fields are rejected. The host stores sessions under `.soundloop/` or
 `SOUNDLOOP_HOME`. Run `bun run build:cli` for a standalone `artifacts/soundloop`
 with the DSP library and plugin bridge worker embedded (`artifacts/soundloop.exe`
@@ -71,6 +71,10 @@ bun run soundloop schema '{}'
 To create take B, use the current revision from `read` in place of `REV`.
 The `script` tool passes an isolated score copy and `music` helpers to
 PsychoScript. Only the returned changes are committed, in one transaction.
+`edit` and `script` can also replace `tempoMap`, `meterMap` and `sections`.
+Omit a field to keep it, or pass `[]` to clear it. A tempo point at tick
+zero takes precedence over `bpm`. Use `diff` and `restore` for timing edits
+as for note edits.
 
 ```sh
 bun run soundloop script '{"session":"ID","base":"REV","requestId":"delay-01","source":"const p=score.patterns.find(p=>p.id===\"drop-bass\"); p.notes[1].at+=240; return {replace:[{kind:\"pattern\",...p}]}"}'

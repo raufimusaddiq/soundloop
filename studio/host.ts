@@ -32,7 +32,7 @@ import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { dynamicsReport, withoutWindows } from "./dynamics.ts"
 import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
-import { canonical, FIELD, type EditInput, type Project, type UnsetKey } from "./project.ts"
+import { canonical, FIELD, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, type Stem } from "./dawproject.ts"
 import { expandScore, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreTickToFrame, sectionBarsOf } from "./score.ts"
@@ -406,7 +406,7 @@ const ENTITY_KINDS = Object.keys(ENTITY_SCHEMAS) as (keyof typeof ENTITY_SCHEMAS
 export const SCRIPT_SCHEMA = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
   title: "Soundloop script return value",
-  description: "Return value of script: entity replacements/removals plus optional tempo. Unknown fields are rejected.",
+  description: "Return entity changes and/or timeline fields. Supplied maps and sections replace those arrays. Use [] to clear.",
   type: "object", additionalProperties: false,
   properties: {
     replace: {
@@ -429,7 +429,10 @@ export const SCRIPT_SCHEMA = {
         properties: { kind: { type: "string", enum: ENTITY_KINDS }, id: idString },
       },
     },
-    bpm: { type: "integer", minimum: 30, maximum: 300 },
+    bpm: SCORE_SCHEMA.properties.bpm,
+    tempoMap: SCORE_SCHEMA.properties.tempoMap,
+    meterMap: SCORE_SCHEMA.properties.meterMap,
+    sections: SCORE_SCHEMA.properties.sections,
   },
 }
 
@@ -602,7 +605,7 @@ export const tools: Record<string, McpTool> = {
   deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. includeDawproject also exports the revision as an open .dawproject. Does not score taste.", { ...input, "includeDawproject?": "boolean" }),
   dawproject: tool("Export the revision as an open-standard .dawproject (ZIP: metadata.xml, project.xml, optional audio stems). Tracks, buses/returns/master with gain, pan, sends and routing, tempo/meter automation, section markers, note clips with CC1/CC11/CC64/pitchBend lanes. includeStems adds aligned float32 per-track stems (post-fader; maxSeconds caps the length). Returns the artifact, size, counts and a decompress-and-parse verification.", { ...revision, "includeStems?": "boolean", "title?": "string", "artist?": "string", "maxSeconds?": "number" }),
   rules: tool("Measurement rules: metric, comparison, threshold, unit, reason and next check, plus section intents. Optional tool filters include impact, master, translation, masking, audibility, contribution, vocalSpace and review.", { "tool?": "string" }),
-  schema: tool("JSON Schema for the full score and for script's return value {replace, remove, bpm}; unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
+  schema: tool("JSON Schema for the full score and script's edit result, including timeline maps. Unknown fields are rejected. Plugin devices accept binaryDigest (sha256 hex) to pin the plugin binary."),
   create: tool("Create a session from PsychoScript returning a score, or start empty. Run preflight before rendering.", { "source?": "string" }),
   list: tool("List persisted session IDs"),
   "transport.status": tool("Native monitor transport: frame, playing, underruns, loop, active revision, swap count. {open:false} until transport.swap starts it.", session),
@@ -612,10 +615,12 @@ export const tools: Record<string, McpTool> = {
   "transport.swap": tool("Render [fromBar,untilBar) of a revision and hot-swap it into the native monitor: click-free crossfade, on the next bar boundary unless atBar:false. Starts the transport (device default|null|offline) on first use; offline bounce stays hardware-free.", { ...bars, "atBar?": "boolean", "device?": "string" }),
   close: tool("Release a warm session. The project stays on disk and remains in list.", session),
   read: tool("Inspect the head, a revision or a named snapshot without restoring it", { ...revision, "snapshot?": "string" }),
-  edit: tool("Apply entity replacements/removals and tempo in one commit. Track gainDb automation sets absolute gain, not an offset. Boolean parameters require true/false.", {
-    ...change, "replace?": "array", "remove?": "array", "bpm?": "integer",
-  }),
-  script: tool("PsychoScript receives score and music; return {replace, remove, bpm} to commit", { ...change, source: "string" }),
+  edit: {
+    description: "Apply entities and timeline in one commit. Supplied tempoMap, meterMap and sections replace those arrays; [] clears. Track gainDb is absolute. Booleans require true/false.",
+    inputSchema: { type: "object", required: Object.keys(change), additionalProperties: false,
+      properties: { session: idString, base: idString, requestId: idString, ...SCRIPT_SCHEMA.properties } },
+  },
+  script: tool("PsychoScript receives score and music; return an edit object with replace, remove, bpm, tempoMap, meterMap or sections.", { ...change, source: "string" }),
   snapshot: tool("Name the current revision", { ...session, name: "string" }),
   restore: tool("Restore a named snapshot", { ...change, name: "string" }),
   diff: tool("Compare revisions and list affected mixer nodes", { ...session, before: "string", after: "string" }),
@@ -984,8 +989,7 @@ function previewEdit(score: Score, edit: EditInput): Score {
     else rows.push(copy)
     next = { ...next, [field]: rows } as Score
   }
-  if (edit.bpm !== undefined) next = { ...next, bpm: edit.bpm }
-  return next
+  return withTimeline(next, edit)
 }
 
 /** Bump when the shape of a cached inspect/compare report changes. v3: 128-tap true-peak meter (TRUE_PEAK_VERSION 2); the

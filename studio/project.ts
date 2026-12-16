@@ -27,7 +27,7 @@ export interface Removal {
   id: string
 }
 export type UnsetKey = "assets" | "devices" | "chains"
-export interface EditInput {
+export interface EditInput extends Pick<Score, "tempoMap" | "meterMap" | "sections"> {
   base: string
   requestId: string
   replace?: Entity[]
@@ -321,8 +321,20 @@ function cleanupPublishedAssets(dir: string, hashes: string[]): void {
   }
 }
 
+/** Omitted timeline fields retain their old value. An empty map restores
+ * the base BPM/meter without creating another session or resetting history. */
+export function withTimeline(score: Score, { bpm, tempoMap, meterMap, sections }: EditInput): Score {
+  return {
+    ...score,
+    ...(bpm !== undefined && { bpm }),
+    ...(tempoMap !== undefined && { tempoMap }),
+    ...(meterMap !== undefined && { meterMap }),
+    ...(sections !== undefined && { sections }),
+  }
+}
+
 function applyEdit(score: Score, input: EditInput): Score {
-  const { replace, remove, bpm, unset, order } = input
+  const { replace, remove, unset, order } = input
   let next = score
   for (const rem of remove ?? []) {
     const kind = asKind(rem.kind)
@@ -335,7 +347,7 @@ function applyEdit(score: Score, input: EditInput): Score {
     next = draft
   }
   for (const e of replace ?? []) next = applyEntity(next, e)
-  if (bpm !== undefined) next = { ...next, bpm }
+  next = withTimeline(next, input)
   for (const key of unset ?? []) {
     const rows = next[key]
     if (Array.isArray(rows) && rows.length === 0) {
@@ -428,9 +440,9 @@ export class Project {
    *  stale edit publishes nothing; any newly published unreferenced asset is
    *  withdrawn without touching bytes reachable from any revision. */
   editWithAssets(input: EditInput, assets: AssetInput[], options: AssetPublishOptions = {}): string {
-    const { base, requestId, replace, remove, bpm, unset, order } = input
+    const { base, requestId, replace, remove, bpm, tempoMap, meterMap, sections, unset, order } = input
     return this.commit(
-      base, requestId, { base, replace, remove, bpm, unset, order },
+      base, requestId, { base, replace, remove, bpm, tempoMap, meterMap, sections, unset, order },
       (score) => applyEdit(score, input), assets, options,
     )
   }
@@ -462,6 +474,8 @@ export class Project {
     const B = this.read(b)
     const out: Change[] = []
     if (A.bpm !== B.bpm) out.push({ kind: "score", id: "", path: "bpm", op: "change", from: A.bpm, to: B.bpm })
+    for (const field of ["tempoMap", "meterMap", "sections"] as const)
+      walk(out, "score", "", field, A[field], B[field])
     for (const kind of Object.keys(FIELD) as EntityKind[]) {
       const ma = new Map(getRows(A, kind).map((r) => [r.id, r] as const))
       const mb = new Map(getRows(B, kind).map((r) => [r.id, r] as const))

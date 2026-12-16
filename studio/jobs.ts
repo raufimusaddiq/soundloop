@@ -249,6 +249,7 @@ export function invalidate(before: Score, after: Score): Set<string> {
 
   // Keys that enter every block: notation version, tempo, assets, engine/plugin lock.
   if (before.version !== after.version || before.bpm !== after.bpm
+    || !same(before.tempoMap, after.tempoMap) || !same(before.meterMap, after.meterMap)
     || !same(before.assets, after.assets) || !same(before.packages, after.packages))
     for (const id of trackIds) dirty.add(id)
 
