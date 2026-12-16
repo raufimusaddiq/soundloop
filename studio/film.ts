@@ -23,9 +23,9 @@ export interface FilmCue {
   role: string
   startBar: number
   tick: number
-  /** Timeline sample offset of the cue, including the handoff placement offset. */
+  /** Absolute Baku timeline sample of the cue, including startTimecode placement. */
   sample: number
-  /** Picture frame containing the cue at the handoff rate. */
+  /** Absolute Baku timeline picture frame of the cue, including placement. */
   frame: number
   timecode: string
 }
@@ -37,11 +37,12 @@ export interface FilmManifestStem {
   /** Project-relative safe WAV path, valid as Baku stem.source. */
   source: string
   filename: string
-  /** Placement offset in 48 kHz sample frames (Baku stem.at). */
+  /** Baku stem.at: sample placement of startTimecode on the timeline. */
   at: number
   sourceIn: number
-  /** Picture-aligned WAV length in 48 kHz sample frames. */
+  /** Exact WAV length in 48 kHz sample frames. */
   samples: number
+  /** Picture frame span derived from samples with rational ceil. */
   pictureFrames: number
   timecode: string
 }
@@ -54,13 +55,13 @@ export interface FilmManifest {
   nominalFps: number
   dropFrame: boolean
   startTimecode: string
-  /** Exclusive end of the picture, startTimecode + frames. */
+  /** Exclusive end timecode, startTimecode advanced by the picture frame span. */
   endTimecode: string
+  /** Picture frame span derived from samples with rational ceil. */
   frames: number
   sampleRate: typeof FILM_SAMPLE_RATE
+  /** Exact audio length in 48 kHz sample frames (the fourth argument). */
   samples: number
-  offsetFrames: number
-  offsetSamples: number
   stems: FilmManifestStem[]
   files: string[]
   cues: FilmCue[]
@@ -332,8 +333,9 @@ function requireString(value: unknown, label: string): string {
 /**
  * Build Baku `stem.set` operations (in `ids` order) and a sidecar manifest.
  * `ids` is `["master"]` or selected score track IDs. Files are safe relative
- * names whose fingerprint changes with revision/score/rate/length/offset/tap,
- * so a changed take never overwrites an earlier handoff in the Baku project.
+ * names whose fingerprint changes with revision/score/rate/length/tap, so a
+ * changed take never overwrites an earlier handoff in the Baku project.
+ * `frames` is the exact audio sample-frame count on a 48 kHz timeline.
  */
 export function filmHandoff(
   score: Score,
@@ -346,7 +348,7 @@ export function filmHandoff(
     throw Error("filmHandoff: revision must be a non-empty string")
   if (typeof args !== "object" || args === null || Array.isArray(args))
     throw Error("filmHandoff: args must be an object")
-  const allowed = new Set(["fps", "startTimecode", "roles", "offset", "offsetFrames", "offsetSamples"])
+  const allowed = new Set(["fps", "startTimecode", "roles"])
   for (const key of Object.keys(args))
     if (!allowed.has(key)) throw Error(`filmHandoff: unknown argument ${JSON.stringify(key)}`)
 
@@ -360,35 +362,18 @@ export function filmHandoff(
   const dropFrame = start.dropFrame
 
   if (typeof frames !== "number" || !Number.isSafeInteger(frames) || frames <= 0)
-    throw Error("filmHandoff: frames must be a positive integer")
-  if (frames > MAX_FRAMES)
-    throw Error(`filmHandoff: frames exceeds Baku limit ${MAX_FRAMES}`)
-  const samples = frameToSample(frames, rate)
-  if (samples <= 0 || samples > MAX_SAMPLES)
+    throw Error("filmHandoff: frames must be a positive audio sample-frame count")
+  const samples = frames
+  if (samples > MAX_SAMPLES)
     throw Error(`filmHandoff: audio duration exceeds Baku limit ${MAX_SAMPLES} samples`)
-
-  let offsetFrames: number
-  let offsetSamples: number
-  const hasOffset = args.offset !== undefined
-  const hasOffsetFrames = args.offsetFrames !== undefined
-  const hasOffsetSamples = args.offsetSamples !== undefined
-  if (hasOffset && hasOffsetFrames && args.offset !== args.offsetFrames)
-    throw Error("filmHandoff: args.offset and args.offsetFrames disagree")
-  if ((hasOffset || hasOffsetFrames) && hasOffsetSamples)
-    throw Error("filmHandoff: use args.offsetFrames or args.offsetSamples, not both")
-  if (hasOffsetSamples) {
-    const raw = args.offsetSamples
-    if (typeof raw !== "number" || !Number.isSafeInteger(raw))
-      throw Error("filmHandoff: args.offsetSamples must be a safe integer")
-    offsetSamples = raw
-    offsetFrames = sampleToFrame(raw, rate)
-  } else {
-    const raw = hasOffsetFrames ? args.offsetFrames : hasOffset ? args.offset : 0
-    if (typeof raw !== "number" || !Number.isSafeInteger(raw))
-      throw Error("filmHandoff: offset frames must be a safe integer")
-    offsetFrames = raw
-    offsetSamples = frameToSample(raw, rate)
-  }
+  const pictureFrames = fromBigInt(
+    (BigInt(samples) * BigInt(rate.num) + BigInt(FILM_SAMPLE_RATE) * BigInt(rate.den) - 1n) /
+      (BigInt(FILM_SAMPLE_RATE) * BigInt(rate.den)),
+    "picture frames",
+  )
+  if (pictureFrames > MAX_FRAMES)
+    throw Error(`filmHandoff: derived picture span exceeds Baku limit ${MAX_FRAMES} frames`)
+  const placementSamples = frameToSample(start.frames, rate)
 
   if (!Array.isArray(ids) || ids.length === 0)
     throw Error("filmHandoff: ids must be a non-empty array")
@@ -436,36 +421,36 @@ export function filmHandoff(
   }
 
   const scoreDigest = sha256(canonical(score))
-  const day = framesPerDay(rate, dropFrame)
-  const timecodeAt = (frame: number) =>
-    formatTimecode(mod(BigInt(start.frames) + BigInt(frame), day), rate, dropFrame)
+  const timecodeAt = (frame: number | bigint) => formatTimecode(frame, rate, dropFrame)
 
   const ops: FilmStemOp[] = []
   const manifestStems: FilmManifestStem[] = []
   for (const tap of selected) {
     const role = roles.get(tap) ?? "music"
     const id = stemIdFor(tap)
-    const token = sha256([revision, scoreDigest, fps, String(frames), String(offsetSamples), tap].join("\0")).slice(0, 16)
+    const token = sha256([revision, scoreDigest, fps, String(samples), tap].join("\0")).slice(0, 16)
     const source = `film-${safeSlug(tap)}-${token}.wav`
-    const stem: FilmStem = { id, role, source, at: offsetSamples, source_in: 0, samples }
+    const stem: FilmStem = { id, role, source, at: placementSamples, source_in: 0, samples }
     ops.push({ op: "stem.set", stem })
     manifestStems.push({
-      id, tap, role, source, filename: source, at: offsetSamples, sourceIn: 0,
-      samples, pictureFrames: frames, timecode: timecodeAt(offsetFrames),
+      id, tap, role, source, filename: source, at: placementSamples, sourceIn: 0,
+      samples, pictureFrames, timecode: startTimecode,
     })
   }
 
   const usedCueIds = new Set<string>()
-  const cues: FilmCue[] = (score.sections ?? []).map((section, index) => {
+  const cues: FilmCue[] = []
+  for (const [index, section] of (score.sections ?? []).entries()) {
+    const scoreSample = scoreBarToFrame(section.startBar, score, FILM_SAMPLE_RATE)
+    if (scoreSample >= samples) continue // outside the actual WAV (exclusive end)
     let id = section.id ?? `section-${index + 1}`
     let suffix = 2
     while (usedCueIds.has(id)) id = `${section.id ?? `section-${index + 1}`}-${suffix++}`
     usedCueIds.add(id)
     const tick = barStartTick(section.startBar, score)
-    const scoreSample = scoreBarToFrame(section.startBar, score, FILM_SAMPLE_RATE)
-    const sample = offsetSamples + scoreSample
+    const sample = placementSamples + scoreSample
     const frame = sampleToFrame(sample, rate)
-    return {
+    cues.push({
       id,
       name: section.name ?? section.id ?? `${section.role} ${index + 1}`,
       role: section.role,
@@ -474,8 +459,8 @@ export function filmHandoff(
       sample,
       frame,
       timecode: timecodeAt(frame),
-    }
-  })
+    })
+  }
 
   const manifest: FilmManifest = {
     schema: "soundloop.film/1",
@@ -485,12 +470,10 @@ export function filmHandoff(
     nominalFps: info.nominal,
     dropFrame,
     startTimecode,
-    endTimecode: timecodeAt(frames),
-    frames,
+    endTimecode: formatTimecode(start.frames + pictureFrames, rate, dropFrame),
+    frames: pictureFrames,
     sampleRate: FILM_SAMPLE_RATE,
     samples,
-    offsetFrames,
-    offsetSamples,
     stems: manifestStems,
     files: manifestStems.map((s) => s.source),
     cues,

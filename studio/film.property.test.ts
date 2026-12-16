@@ -120,6 +120,22 @@ describe("SMPTE drop/non-drop timecode", () => {
     expect(shiftTimecode("00:01:00;02", -1800, "30000/1001")).toBe("00:00:00;00")
   })
 
+  test("validates and formats near midnight without adding or dropping a frame", () => {
+    const day24 = 24 * 86_400
+    const last24 = day24 - 1
+    expect(parseTimecode("23:59:59:23", "24/1")).toMatchObject({ frames: last24, dropFrame: false })
+    expect(formatTimecode(last24, "24/1")).toBe("23:59:59:23")
+    expect(formatTimecode(day24, "24/1")).toBe("00:00:00:00")
+    expect(() => parseTimecode("24:00:00:00", "24/1")).toThrow(/out of range/)
+    expect(() => parseTimecode("23:60:00:00", "24/1")).toThrow(/out of range/)
+    const dayDrop = 2_589_408
+    expect(parseTimecode("23:59:59;29", "30000/1001")).toMatchObject({ frames: dayDrop - 1, dropFrame: true })
+    expect(formatTimecode(dayDrop - 1, "30000/1001", true)).toBe("23:59:59;29")
+    expect(formatTimecode(dayDrop, "30000/1001", true)).toBe("00:00:00;00")
+    expect(() => parseTimecode("23:59:59;30", "30000/1001")).toThrow(/out of range/)
+    expect(() => parseTimecode("23:59:60;00", "30000/1001")).toThrow(/out of range/)
+  })
+
   propTest("non-drop labels round-trip for integer-nominal rates", property(
     gen.constantFrom("24/1", "24000/1001", "25/1", "30/1", "30000/1001", "60/1", "60000/1001"),
     gen.int({ min: 0, max: 23 }),
@@ -154,9 +170,9 @@ describe("SMPTE drop/non-drop timecode", () => {
 })
 
 describe("filmHandoff", () => {
-  test("master default is a genuine Baku-compatible music stem with aligned samples", () => {
+  test("master default preserves exact audio sample count and derives picture span by rational ceil", () => {
     const score = fixture()
-    const out = filmHandoff(score, "rev-1", ["master"], 240, {})
+    const out = filmHandoff(score, "rev-1", ["master"], 48_001, {})
     expect(out.ops).toHaveLength(1)
     expect(out.ops[0]!.op).toBe("stem.set")
     expect(out.ops[0]!.stem).toEqual({
@@ -165,23 +181,48 @@ describe("filmHandoff", () => {
       source: expect.stringMatching(/^film-master-[0-9a-f]{16}\.wav$/),
       at: 0,
       source_in: 0,
-      samples: 480_000,
+      samples: 48_001,
     })
     expect(Object.keys(out.ops[0]!.stem).sort()).toEqual(["at", "id", "role", "samples", "source", "source_in"])
     expect(out.manifest).toMatchObject({
       schema: "soundloop.film/1", revision: "rev-1", fps: "24/1", rate: [24, 1], nominalFps: 24,
-      dropFrame: false, startTimecode: "00:00:00:00", endTimecode: "00:00:10:00",
-      frames: 240, sampleRate: 48000, samples: 480_000, offsetFrames: 0, offsetSamples: 0,
+      dropFrame: false, startTimecode: "00:00:00:00", endTimecode: "00:00:01:01",
+      frames: 25, sampleRate: 48000, samples: 48_001,
     })
-    expect(out.manifest.stems).toHaveLength(1)
+    expect("offsetFrames" in out.manifest).toBe(false)
+    expect("offsetSamples" in out.manifest).toBe(false)
+    expect(out.manifest.stems[0]).toMatchObject({ samples: 48_001, at: 0, pictureFrames: 25 })
     expect(out.manifest.files).toEqual([out.ops[0]!.stem.source])
     expect(out.manifest.cues).toEqual(out.manifest.markers)
   })
 
+  test("partial last picture frame is covered with exact rational ceil across rates", () => {
+    const score = fixture()
+    const cases: [string, number, number][] = [
+      ["24/1", 1, 1],
+      ["24/1", 2000, 1],
+      ["24/1", 2001, 2],
+      ["25/1", 1920, 1],
+      ["25/1", 1921, 2],
+      ["30000/1001", 1601, 1],
+      ["30000/1001", 1602, 2],
+      ["24000/1001", 2002, 1],
+      ["24000/1001", 2003, 2],
+      ["30000/1001", 48_001, 30],
+    ]
+    for (const [fps, samples, span] of cases) {
+      const out = filmHandoff(score, "r", ["master"], samples, { fps })
+      expect(out.manifest.samples, `${fps} ${samples}`).toBe(samples)
+      expect(out.ops[0]!.stem.samples).toBe(samples)
+      expect(out.manifest.frames, `${fps} ${samples}`).toBe(span)
+      expect(out.manifest.stems[0]!.pictureFrames).toBe(span)
+    }
+  })
+
   test("selected tracks keep input order, stable IDs, role default/overrides and safe unique files", () => {
     const score = fixture()
-    const a = filmHandoff(score, "rev-1", ["bass", "lead"], 48, { roles: { lead: "dialogue" } })
-    const b = filmHandoff(score, "rev-1", ["bass", "lead"], 48, { roles: { lead: "dialogue" } })
+    const a = filmHandoff(score, "rev-1", ["bass", "lead"], 96_000, { roles: { lead: "dialogue" } })
+    const b = filmHandoff(score, "rev-1", ["bass", "lead"], 96_000, { roles: { lead: "dialogue" } })
     expect(a).toEqual(b)
     expect(a.ops.map((o) => o.stem.id)).toEqual(["bass", "lead"])
     expect(a.ops.map((o) => o.stem.role)).toEqual(["music", "dialogue"])
@@ -192,13 +233,13 @@ describe("filmHandoff", () => {
       expect(f).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*\.wav$/)
       expect(f).not.toMatch(/^\/|\.\.|\\|:/)
     }
-    const changedRevision = filmHandoff(score, "rev-2", ["bass", "lead"], 48, { roles: { lead: "dialogue" } })
+    const changedRevision = filmHandoff(score, "rev-2", ["bass", "lead"], 96_000, { roles: { lead: "dialogue" } })
     expect(changedRevision.ops.map((o) => o.stem.id)).toEqual(a.ops.map((o) => o.stem.id))
     expect(changedRevision.manifest.files).not.toEqual(a.manifest.files)
     expect(changedRevision.manifest.files.every((f, i) => f !== a.manifest.files[i])).toBe(true)
     const changedScore = structuredClone(score)
     changedScore.patterns[0]!.notes.push({ id: "n", at: 0, duration: 240, pitch: 60, velocity: 100 })
-    const changed = filmHandoff(changedScore, "rev-1", ["bass", "lead"], 48, { roles: { lead: "dialogue" } })
+    const changed = filmHandoff(changedScore, "rev-1", ["bass", "lead"], 96_000, { roles: { lead: "dialogue" } })
     expect(changed.manifest.files.every((f, i) => f !== a.manifest.files[i])).toBe(true)
   })
 
@@ -210,7 +251,7 @@ describe("filmHandoff", () => {
       { id: "master", name: "Named Master", clips: [] },
       { id: "safe.track_1", name: "Safe", clips: [] },
     ]
-    const out = filmHandoff(score, "../../revision with spaces", ["a/b", "a:b", "safe.track_1"], 24, {})
+    const out = filmHandoff(score, "../../revision with spaces", ["a/b", "a:b", "safe.track_1"], 48_000, {})
     for (const op of out.ops) {
       expect(op.stem.id).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/)
       expect(op.stem.id).not.toBe("master")
@@ -222,60 +263,102 @@ describe("filmHandoff", () => {
     expect(out.ops[2]!.stem.id).toBe("safe.track_1")
   })
 
-  test("fps/startTimecode drive samples, cue markers via tempo/meter maps, and no marker ops", () => {
+  test("startTimecode places sample zero: stem.at and cue sample/frame/timecode include placement once", () => {
     const score = fixture()
-    const out = filmHandoff(score, "r", ["master"], 60, { fps: "30000/1001", startTimecode: "01:00:00;00" })
-    expect(out.manifest.rate).toEqual([30000, 1001])
-    expect(out.manifest.dropFrame).toBe(true)
-    expect(out.manifest.startTimecode).toBe("01:00:00;00")
-    expect(out.ops[0]!.stem.samples).toBe(frameToSample(60, "30000/1001"))
-    expect(out.ops.every((o) => o.op === "stem.set")).toBe(true)
-    const start = timecodeToFrames("01:00:00;00", "30000/1001")
-    expect(out.manifest.cues).toHaveLength(score.sections!.length)
-    for (const [i, section] of score.sections!.entries()) {
+    const out = filmHandoff(score, "r", ["master"], 192_001, { fps: "24/1", startTimecode: "00:00:05:00" })
+    expect(out.ops[0]!.stem.at).toBe(240_000)
+    expect(out.manifest.stems[0]!.at).toBe(240_000)
+    expect(out.manifest.stems[0]!.timecode).toBe("00:00:05:00")
+    expect(out.manifest.startTimecode).toBe("00:00:05:00")
+    expect(out.manifest.endTimecode).toBe("00:00:09:01")
+    expect(out.manifest.cues).toHaveLength(3) // bars 1, 2, 3; bar 5 is beyond the WAV
+    const expected: [number, number, string][] = [
+      [240_000, 120, "00:00:05:00"],
+      [336_000, 168, "00:00:07:00"],
+      [432_000, 216, "00:00:09:00"],
+    ]
+    for (const [i, [sample, frame, timecode]] of expected.entries()) {
       const cue = out.manifest.cues[i]!
-      const tick = barStartTick(section.startBar, score)
-      const sample = scoreBarToFrame(section.startBar, score, FILM_SAMPLE_RATE)
-      expect(cue.tick).toBe(tick)
       expect(cue.sample).toBe(sample)
-      expect(cue.frame).toBe(sampleToFrame(sample, "30000/1001"))
-      expect(cue.timecode).toBe(formatTimecode(start + cue.frame, "30000/1001", true))
-      expect(cue.name).toBe(section.name ?? section.id ?? `${section.role} ${i + 1}`)
-      expect(cue.role).toBe(section.role)
+      expect(cue.frame).toBe(frame)
+      expect(cue.timecode).toBe(timecode) // start already included; never added again
+      expect(cue.timecode).not.toBe(formatTimecode(120 + frame, "24/1", false))
+      const section = score.sections![i]!
+      expect(cue.tick).toBe(barStartTick(section.startBar, score))
+      expect(cue.sample - 240_000).toBe(scoreBarToFrame(section.startBar, score, FILM_SAMPLE_RATE))
     }
-    // The meter change at bar 3 and linear tempo map both move the cue positions.
+    // Bar 3 starts at score sample 192000 and is included; bar 5 at 320531 is not.
     expect(out.manifest.cues[2]!.tick).toBe(2 * 4 * 960)
-    expect(out.manifest.cues[2]!.sample).toBeGreaterThan(0)
-    expect(new Set(out.manifest.cues.map((c) => c.sample)).size).toBe(4)
-    const base = filmHandoff(score, "r", ["master"], 60, { fps: "24000/1001", startTimecode: "00:00:00:00" })
-    expect(base.manifest.fps).toBe("24000/1001")
-    expect(base.ops[0]!.stem.samples).toBe(frameToSample(60, "24000/1001"))
-    expect(base.manifest.cues[0]!.timecode).toBe("00:00:00:00")
+    expect(out.manifest.cues.some((c) => c.id === "section-4")).toBe(false)
   })
 
-  test("placement offset shifts stem.at and cue sample/frame/timecode", () => {
+  test("drop-frame 30000/1001 placement includes start once and filters exclusive WAV end", () => {
     const score = fixture()
-    const frames = filmHandoff(score, "r", ["master"], 24, { offsetFrames: -2 })
-    expect(frames.ops[0]!.stem.at).toBe(-4000)
-    expect(frames.manifest.offsetFrames).toBe(-2)
-    expect(frames.manifest.offsetSamples).toBe(-4000)
-    expect(frames.manifest.cues[0]!.sample).toBe(-4000)
-    const samples = filmHandoff(score, "r", ["master"], 24, { offsetSamples: 48_000 })
-    expect(samples.ops[0]!.stem.at).toBe(48_000)
-    expect(samples.manifest.offsetSamples).toBe(48_000)
-    expect(samples.manifest.offsetFrames).toBe(24)
-    expect(samples.manifest.cues[0]!.sample).toBe(48_000)
+    const fps = "30000/1001"
+    const start = "01:00:00;00"
+    const startFrames = timecodeToFrames(start, fps)
+    const placement = frameToSample(startFrames, fps)
+    const out = filmHandoff(score, "r", ["master"], 192_000, { fps, startTimecode: start })
+    expect(out.manifest.dropFrame).toBe(true)
+    expect(out.manifest.startTimecode).toBe(start)
+    expect(out.ops[0]!.stem.at).toBe(placement)
+    expect(out.ops[0]!.stem.samples).toBe(192_000)
+    expect(out.manifest.samples).toBe(192_000)
+    expect(out.manifest.frames).toBe(120) // ceil(192000*30000/48048000)
+    expect(out.manifest.cues.map((c) => c.startBar)).toEqual([1, 2]) // bar 3 at 192000 is excluded
+    for (const cue of out.manifest.cues) {
+      const scoreSample = scoreBarToFrame(cue.startBar, score, FILM_SAMPLE_RATE)
+      expect(cue.sample).toBe(placement + scoreSample)
+      expect(cue.frame).toBe(sampleToFrame(placement + scoreSample, fps))
+      expect(cue.timecode).toBe(formatTimecode(cue.frame, fps, true))
+    }
+    expect(out.manifest.cues[0]!.frame).toBe(startFrames)
+    expect(out.manifest.cues[0]!.timecode).toBe(start) // not 02:00:00;00
+    const oneMore = filmHandoff(score, "r", ["master"], 192_001, { fps, startTimecode: start })
+    expect(oneMore.manifest.cues.map((c) => c.startBar)).toEqual([1, 2, 3])
+    expect(oneMore.manifest.frames).toBe(ceilSpan(192_001, "30000/1001"))
+  })
+
+  test("Markers only include sections inside the actual WAV, exclusive end", () => {
+    const score = fixture()
+    const cuesAt = (samples: number) => filmHandoff(score, "r", ["master"], samples, {}).manifest.cues.map((c) => c.startBar)
+    expect(cuesAt(95_999)).toEqual([1])
+    expect(cuesAt(96_000)).toEqual([1])
+    expect(cuesAt(96_001)).toEqual([1, 2])
+    expect(cuesAt(192_000)).toEqual([1, 2])
+    expect(cuesAt(192_001)).toEqual([1, 2, 3])
+    expect(cuesAt(320_531)).toEqual([1, 2, 3])
+    expect(cuesAt(320_532)).toEqual([1, 2, 3, 5])
+  })
+
+  test("near-midnight startTimecode validates and wraps end/cues without double-adding placement", () => {
+    const score = fixture()
+    const out = filmHandoff(score, "r", ["master"], 96_001, { fps: "24/1", startTimecode: "23:59:59:23" })
+    const day = 24 * 86_400
+    expect(out.manifest.startTimecode).toBe("23:59:59:23")
+    expect(out.ops[0]!.stem.at).toBe(frameToSample(day - 1, "24/1"))
+    expect(out.manifest.endTimecode).toBe("00:00:02:00")
+    expect(out.manifest.cues[0]!.frame).toBe(day - 1)
+    expect(out.manifest.cues[0]!.timecode).toBe("23:59:59:23")
+    expect(out.manifest.cues[1]!.timecode).toBe("00:00:01:23")
+    const df = filmHandoff(score, "r", ["master"], 48_001, { fps: "30000/1001", startTimecode: "23:59:59;29" })
+    expect(df.ops[0]!.stem.at).toBe(frameToSample(2_589_407, "30000/1001"))
+    expect(df.manifest.cues[0]!.timecode).toBe("23:59:59;29")
+    expect(df.manifest.endTimecode).toBe("00:00:00;29")
+  })
+
+  test("roles override default music and malformed args/ids/frames/timecode are rejected", () => {
+    const score = fixture()
     const roles = filmHandoff(score, "r", ["master"], 24, { roles: { master: "sfx" } })
     expect(roles.ops[0]!.stem.role).toBe("sfx")
-  })
-
-  test("rejects malformed args, ids, frames, roles and timecode", () => {
-    const score = fixture()
     const bad: [unknown, unknown, unknown][] = [
       [undefined, ["master"], 24],
       [null, ["master"], 24],
       [[], ["master"], 24],
       [{ nope: 1 }, ["master"], 24],
+      [{ offset: 1 }, ["master"], 24],
+      [{ offsetFrames: 1 }, ["master"], 24],
+      [{ offsetSamples: 1 }, ["master"], 24],
       [{ fps: 24 }, ["master"], 24],
       [{ fps: "24" }, ["master"], 24],
       [{ fps: "300/1" }, ["master"], 24],
@@ -287,8 +370,6 @@ describe("filmHandoff", () => {
       [{ roles: { nope: "music" } }, ["master"], 24],
       [{ roles: { master: "lead" } }, ["master"], 24],
       [{ roles: { master: 1 } }, ["master"], 24],
-      [{ offsetFrames: 1.5 }, ["master"], 24],
-      [{ offsetFrames: 1, offsetSamples: 1 }, ["master"], 24],
       [{}, [], 24],
       [{}, ["master", "master"], 24],
       [{}, ["master", "lead"], 24],
@@ -297,27 +378,27 @@ describe("filmHandoff", () => {
       [{}, ["master"], 0],
       [{}, ["master"], -1],
       [{}, ["master"], 1.5],
-      [{}, ["master"], 1_000_001],
+      [{}, ["master"], 691_200_001],
+      [{ fps: "240/1" }, ["master"], 691_200_000], // derived picture span > 1,000,000
+      [{}, ["master"], Number.MAX_SAFE_INTEGER + 1],
     ]
     for (const [args, ids, frames] of bad)
       expect(() => filmHandoff(score, "r", ids as string[], frames as number, args as Record<string, unknown>)).toThrow()
     expect(() => filmHandoff(score, "", ["master"], 24, {})).toThrow(/revision/)
-    expect(() => filmHandoff(score, "r", ["master"], 24, { offsetSamples: 1.5 })).toThrow()
-    expect(() => filmHandoff(score, "r", ["master"], 24, { offset: 1, offsetFrames: 2 })).toThrow()
   })
 
-  propTest("handoff ops are ordered, safe, stable and never collide across revisions", property(
+  propTest("handoff preserves audio samples, derives ceil picture span, and keeps ops safe/stable", property(
     gen.constantFrom("24/1", "24000/1001", "25/1", "30000/1001"),
-    gen.int({ min: 1, max: 5000 }),
+    gen.int({ min: 1, max: 500_000 }),
     gen.bool(),
     gen.array(gen.constantFrom("lead", "bass")),
     gen.constantFrom<FilmRole>("dialogue", "music", "sfx", "ambience"),
-    (fps, frames, master, rawIds, role) => {
+    (fps, samples, master, rawIds, role) => {
       const score = fixture()
       const ids = master ? ["master"] : [...new Set(rawIds.length ? rawIds : ["lead", "bass"])]
       const args = { fps, roles: { [ids[0]!]: role } }
-      const a = filmHandoff(score, "same", ids, frames, args)
-      const b = filmHandoff(score, "same", ids, frames, args)
+      const a = filmHandoff(score, "same", ids, samples, args)
+      const b = filmHandoff(score, "same", ids, samples, args)
       expect(a).toEqual(b)
       expect(a.ops.map((o) => o.stem.id)).toHaveLength(ids.length)
       expect(a.ops.map((o) => o.stem.source)).toEqual(a.manifest.files)
@@ -325,10 +406,20 @@ describe("filmHandoff", () => {
       expect(new Set(a.ops.map((o) => o.stem.id)).size).toBe(ids.length)
       expect(new Set(a.manifest.files).size).toBe(ids.length)
       expect(a.ops[0]!.stem.role).toBe(role)
-      expect(a.ops[0]!.stem.samples).toBe(frameToSample(frames, fps))
-      const c = filmHandoff(score, "different", ids, frames, args)
+      expect(a.ops[0]!.stem.samples).toBe(samples)
+      expect(a.manifest.samples).toBe(samples)
+      expect(a.ops[0]!.stem.at).toBe(0)
+      expect(a.manifest.frames).toBe(ceilSpan(samples, fps))
+      for (const cue of a.manifest.cues) expect(cue.sample).toBeLessThan(samples)
+      const c = filmHandoff(score, "different", ids, samples, args)
       expect(c.ops.map((o) => o.stem.id)).toEqual(a.ops.map((o) => o.stem.id))
       for (let i = 0; i < ids.length; i++) expect(c.manifest.files[i]).not.toBe(a.manifest.files[i])
     },
   ))
 })
+
+function ceilSpan(samples: number, fps: string): number {
+  const r = parseRate(fps)
+  return Number((BigInt(samples) * BigInt(r.num) + BigInt(FILM_SAMPLE_RATE) * BigInt(r.den) - 1n) /
+    (BigInt(FILM_SAMPLE_RATE) * BigInt(r.den)))
+}
