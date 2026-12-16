@@ -4,7 +4,8 @@ import { dlopen, FFIType, ptr, type Pointer } from "bun:ffi"
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { validateMix } from "./mixer.ts"
-import { validateScore } from "./score.ts"
+import { tempoSegments, validateScore } from "./score.ts"
+import { recoverable } from "./errors.ts"
 import type { Device, Pattern, Score, Track } from "./types.ts"
 
 type Named = { id: string }
@@ -324,13 +325,27 @@ function cleanupPublishedAssets(dir: string, hashes: string[]): void {
 /** Omitted timeline fields retain their old value. An empty map restores
  * the base BPM/meter without creating another session or resetting history. */
 export function withTimeline(score: Score, { bpm, tempoMap, meterMap, sections }: EditInput): Score {
-  return {
+  const next = {
     ...score,
     ...(bpm !== undefined && { bpm }),
     ...(tempoMap !== undefined && { tempoMap }),
     ...(meterMap !== undefined && { meterMap }),
     ...(sections !== undefined && { sections }),
   }
+  // A frozen note plays a fixed frame count and a tempo change can shorten
+  // its tick gate. Never silently truncate the recording on the next bounce.
+  if (bpm !== undefined || tempoMap !== undefined) {
+    const frozen = score.tracks.filter(t => t.frozen)
+    if (frozen.length) {
+      validateScore(next)
+      if (canonical(tempoSegments(next)) !== canonical(tempoSegments(score)))
+        throw recoverable("FROZEN_TIMELINE", "Thaw frozen tracks before changing tempo.", {
+          entities: frozen.map(t => ({ kind: "track", id: t.id })),
+          suggestions: ["Run thaw for each listed track, edit the tempo and then freeze again."],
+        })
+    }
+  }
+  return next
 }
 
 function applyEdit(score: Score, input: EditInput): Score {

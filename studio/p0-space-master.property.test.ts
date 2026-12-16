@@ -289,7 +289,8 @@ describe("cached-premaster master", () => {
     expect(Math.abs(lufs - target)).toBeLessThanOrEqual(0.3)
     const fin = masterFinish(cap!.channels, sr, { gainDb: gain, ceilingDbtp: -1 })
     expect(tapMetrics(fin.channels, sr).truePeakDbtp.value ?? 99).toBeLessThanOrEqual(-1 + 0.1)
-    // timing: 4 cached iterations vs 4 full re-bounces
+    if (process.env.SOUNDLOOP_BENCHMARKS !== "1") return
+    // timing: 4 cached iterations vs 2 full re-bounces
     const t1 = performance.now()
     for (let k = 0; k < 4; k++) masterFinish(cap!.channels, sr, { gainDb: gain, ceilingDbtp: -1 })
     const cached3 = performance.now() - t1

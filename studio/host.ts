@@ -21,7 +21,7 @@ import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
-import { buildPlugins, hasCCompiler, hostPathFor } from "./plugins/build.ts"
+import { buildPlugins, hasCCompiler, hasCxxCompiler, hostPathFor, PLUGIN_SOURCE_DIR } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { describePlugin, describePluginAll, describePresets, loadPluginPreset } from "./plugins/describe.ts"
 import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
@@ -34,7 +34,7 @@ import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
 import { canonical, FIELD, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, type Stem } from "./dawproject.ts"
-import { expandScore, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf } from "./score.ts"
+import { expandScore, isQuietSection, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf } from "./score.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages, productionLoop } from "./workflow.ts"
@@ -1205,7 +1205,13 @@ export class Soundloop {
   /** Local-only plugin scan. Trusted roots come from SOUNDLOOP_PLUGIN_PATH or the CLI. */
   async scanPluginsLocal(dirs?: string[]): Promise<unknown> {
     try {
-      if (!existsSync(this.pluginHostPath)) {
+      const canBuild = existsSync(join(PLUGIN_SOURCE_DIR, "host", "clap-host.c"))
+      const missingClap = !existsSync(this.pluginHostPath)
+      if (missingClap && !canBuild)
+        throw recoverable("MISSING_NATIVE_HOST", "The standalone CLI requires prebuilt plugin hosts.", {
+          suggestions: ["Build the hosts from source with buildPlugins and install clap-host and optional vst3-host under SOUNDLOOP_HOME/plugins-build (use .exe on Windows)."],
+        })
+      if (missingClap || (canBuild && !existsSync(hostPathFor("vst3", this.pluginHostPath)) && hasCxxCompiler())) {
         if (!hasCCompiler()) throw new Error(`plugin host ${basename(this.pluginHostPath)} not built and no C compiler is available`)
         buildPlugins({ cacheDir: this.pluginBuildDir })
       }
@@ -2284,12 +2290,13 @@ export class Soundloop {
           const baselineBars = Math.min(3, bar - 1)
           const role = roleByBar.get(bar)
           const intent = intents.get(bar)
-          const quietRole = role === "breakdown" || role === "outro" || role === "intro" || role === "bridge" || role === "interlude"
+          const quietRole = isQuietSection(reviewScore, bar, role)
           const r = listening.impact(channels, sampleRate, reviewScore, bar, "original", 0, baselineBars, intent, quietRole)
           for (const warning of r.warnings) warnings.push(`Bar ${bar}${role ? ` (${role})` : ""}: ${warning}`)
           return { bar, ...(role ? { role } : {}), baselineBars, gapMs: r.gapMs, barLiftDb: r.baseline.full.barLiftDb,
             bassLiftDb: r.baseline.low.barLiftDb, maxBandChangeDb: r.maxBandChangeDb,
-            ...(intent ? { intent, expectation: r.expectation, suppressed: r.suppressed?.map(x => x.rule) } : {}),
+            ...(intent ? { intent, expectation: r.expectation } : {}),
+            ...(r.suppressed ? { suppressed: r.suppressed.map(x => x.rule) } : {}),
             warnings: r.warnings, rules: r.rules.filter(e => e.status !== "pass") }
         })
         if (skippedIntents.length)
@@ -2359,7 +2366,7 @@ export class Soundloop {
       const meta = { revision, audio: audioId, bpm: score.bpm, sampleRate, audioStartBar }
       if (name === "impact") {
         const role = a.role as string | undefined
-        const quiet = a.quietSection === true || role === "breakdown" || role === "outro" || role === "intro"
+        const quiet = a.quietSection === true || isQuietSection(score, a.bar as number, role)
         const result = listening.impact(channels, sampleRate, score, a.bar as number, profile, origin, a.baselineBars as number | undefined,
           a.intent as string | undefined, quiet)
         progress.record("impact", true, audioId)

@@ -126,6 +126,12 @@ async function runFreeze(sl: Soundloop, root: string, a: Extract<Act, { op: "fre
   const pre = await renderTap(sl, root, session, "lead")
   const frozen = await sl.call("freeze", { session, track: "lead", base: project.head(), requestId: "f" }) as { revision: string }
   const fs = project.read(frozen.revision)
+  try {
+    await sl.call("edit", { session, base: frozen.revision, requestId: "retime", tempoMap: [{ atTick: 0, bpm: 230 }] })
+    throw Error("tempo change accepted on frozen audio")
+  } catch (e) {
+    if ((e as { code?: string }).code !== "FROZEN_TIMELINE" || project.head() !== frozen.revision) throw e
+  }
   const lead = fs.tracks.find((t) => t.id === "lead")!
   const post = await renderTap(sl, root, session, "lead")
   const thawed = await sl.call("thaw", { session, track: "lead", base: project.head(), requestId: "t" }) as { revision: string }

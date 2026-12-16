@@ -73,8 +73,9 @@ The `script` tool passes an isolated score copy and `music` helpers to
 PsychoScript. Only the returned changes are committed, in one transaction.
 `edit` and `script` can also replace `tempoMap`, `meterMap` and `sections`.
 Omit a field to keep it, or pass `[]` to clear it. A tempo point at tick
-zero takes precedence over `bpm`. Use `diff` and `restore` for timing edits
-as for note edits.
+zero takes precedence over `bpm`. Thaw frozen tracks before changing tempo
+to avoid shortening the captured audio. Use `diff` and `restore` for timing
+edits as for note edits.
 
 ```sh
 bun run soundloop script '{"session":"ID","base":"REV","requestId":"delay-01","source":"const p=score.patterns.find(p=>p.id===\"drop-bass\"); p.notes[1].at+=240; return {replace:[{kind:\"pattern\",...p}]}"}'
@@ -480,8 +481,10 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   working unchanged. `mix`, `timbre`, `palette`,
   `critique` and `master` provide one-call mix analysis, timbre
   fingerprints/similarity, the craft checklist and loudness assist.
-  `master` reuses a pre-limiter capture when possible. Always verify the
-  exported WAV. `tempoMap`, `meterMap` and `sections` describe timing and
+  `master` reuses a pre-limiter capture to propose a gain when safe.
+  A full render of the candidate revision decides compliance and supplies
+  the reported dynamics. An automated limiter skips the optimization.
+  Always verify the exported WAV. `tempoMap`, `meterMap` and `sections` describe timing and
   structure on scores of up to 128 tracks. `device {}` lists stock processors,
   including `stock.filter`, `stock.flanger`, `stock.phaser` and
   `stock.convolver`; `stock.synth` v2 adds `filter`/`flanger`/`phaser`
@@ -630,6 +633,11 @@ native CLAP host and local CLAP fixtures using GCC/Clang on Linux/macOS or
 Visual Studio C++ Build Tools (MSVC `cl.exe`, auto-detected via `vswhere`),
 MinGW GCC, or Clang on Windows. On Windows, separate multiple directories in
 `SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH`, `VST3_PATH` and `LV2_PATH` with `;` (instead of `:`).
+VST3 processing requires a working C++17 compiler. `SOUNDLOOP_COMPILER`
+prefers `gcc`, `clang` or `msvc`; `SOUNDLOOP_CXX` selects a C++ driver or
+`none` for CLAP-only builds. For the compiled CLI, run `scan-plugins` from
+the source checkout once with the same `SOUNDLOOP_HOME` to build the hosts.
+
 `bun run test:tear` runs Tear's
 properties through its Bun adapter, then discovers `*.tear.ts` models and runs
 100 trials each. `bun run test:tear:faults` separately checks worker isolation
@@ -666,6 +674,8 @@ parses every entry. `deliver` takes `includeDawproject: true` to add the same ex
 kernels emitted at startup by `studio/dsp/kernels.ts` (no binary is checked in). Set
 `SOUNDLOOP_KERNELS=ts` to use the pure-TypeScript reference instead; outputs match within 1e-5.
 `bun run bench` prints before/after wall time and a 64-track mixed stress.
+Set `SOUNDLOOP_BENCHMARKS=1` to enforce speed targets on an idle benchmark
+machine. Normal tests enforce output parity without timing the shared runner.
 
 ## Optional audio render demo
 

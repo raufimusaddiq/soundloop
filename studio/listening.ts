@@ -195,8 +195,17 @@ export function impact(ch: Float32Array[], sr: number, bpm: number | TempoScore,
   let rules: RuleEvidence[]
   let suppressed: { rule: RuleId; reason: string }[] = []
   if (!resolved) {
-    rules = LEGACY_IMPACT.map(r => evaluate(r.rule))
-    rules.forEach((e, i) => { if (e.status === "warn") warnings.push(LEGACY_IMPACT[i]!.text(gapMs)) })
+    const quiet = quietSection || isQuietSection(s, bar)
+    rules = []
+    for (const r of LEGACY_IMPACT) {
+      if (quiet && ["impact.noBarLift", "impact.noAttackLift", "impact.noBassAttackLift"].includes(r.rule)) {
+        suppressed.push({ rule: r.rule, reason: "This section does not request a lift." })
+        continue
+      }
+      const evidence = evaluate(r.rule)
+      rules.push(evidence)
+      if (evidence.status === "warn") warnings.push(r.text(gapMs))
+    }
   } else {
     const ids = INTENT_RULES[resolved]
     rules = ids.map(evaluate)
@@ -205,13 +214,11 @@ export function impact(ch: Float32Array[], sr: number, bpm: number | TempoScore,
     suppressed = LEGACY_IMPACT.filter(r => !ids.includes(r.rule)).map(r => ({ rule: r.rule,
       reason: `Not evaluated for intent ${resolved}: ${INTENT_HELP[resolved]}` }))
   }
-  // Quiet sections (breakdown/outro/intro/bridge, expectLift:false, lower energyTarget) are not penalized for a missing lift unless an intent was named.
-  const quietRole = !resolved && (quietSection || isQuietSection(s, bar))
-  const kept = quietRole ? warnings.filter(w => !w.includes("no louder") && !w.includes("attack lift")) : warnings
   return { bar, atMs: round(boundary * 1000 / sr), profile, ...bandInfo, bars, downbeat, sectionRole: section?.role ?? null,
-    baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, maxBandChangeDb, warnings: kept,
+    baselineBars, gapMs, gapThresholdDbfs: round(threshold), baseline, maxBandChangeDb, warnings,
+    ...(suppressed.length ? { suppressed } : {}),
     ...(resolved ? { intent: resolved, ...(intent !== resolved ? { intentAlias: intent } : {}),
-      expectation: INTENT_HELP[resolved], suppressed } : {}),
+      expectation: INTENT_HELP[resolved] } : {}),
     rules }
 }
 

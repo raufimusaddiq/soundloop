@@ -263,7 +263,7 @@ function evaluateTransitions(
     : Array.from({ length: Math.max(0, Math.floor((totalBars - 1) / 4)) }, (_, i) => 5 + i * 4)
   // Intent bars are transitions too, even between estimated phrase starts.
   const starts = [...new Set([...base, ...[...(intents?.keys() ?? [])].filter(b => b <= totalBars)])].sort((a, b) => a - b)
-  const quietStarts = new Set((normalized ?? []).filter((s) => s.role === "breakdown" || s.role === "outro" || s.role === "intro" || s.role === "bridge" || s.role === "interlude").map((s) => s.bar))
+  const roles = new Map((normalized ?? []).map(s => [s.bar, s.role]))
   const continued: number[] = []
   const bars = new Map<number, Map<string, Set<number>>>()
   for (const e of evs) {
@@ -294,7 +294,7 @@ function evaluateTransitions(
     if (cues.length) marked.push(`${start}: ${cues.join("+")}${intent ? ` (${intent})` : ""}`)
     // A sustained section is meant to continue without a cue.
     else if (intent === "sustain") continued.push(start)
-    else if ((score && isQuietSection(score, start)) || quietStarts.has(start)) quietSuppressed.push(start)
+    else if (intent === "release" || intent === "reduction" || (!intent && isQuietSection(score ?? {}, start, roles.get(start)))) quietSuppressed.push(start)
     else unmarked.push(start)
   }
   const basis = provided || score?.sections?.length ? "authored sections" : "estimated four-bar phrases"

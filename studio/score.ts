@@ -342,12 +342,14 @@ export function sectionAtBar(score: SectionLike, bar: number): ScoreSection | un
 const QUIET_SECTION_ROLES = new Set(["intro", "breakdown", "outro", "interlude", "bridge"])
 /** True when a section at `bar` is an intentional pullback: quiet role, expectLift:false,
  *  or an energyTarget below the preceding section's. Lift/attack warnings do not apply. */
-export function isQuietSection(score: SectionLike, bar: number): boolean {
+export function isQuietSection(score: SectionLike, bar: number, role?: string): boolean {
   const sec = sectionAtBar(score, bar)
-  if (!sec) return false
-  if (QUIET_SECTION_ROLES.has(sec.role) || sec.expectLift === false) return true
+  if (!sec) return QUIET_SECTION_ROLES.has(role ?? "")
+  if (sec.expectLift !== undefined) return !sec.expectLift
   const prev = (score.sections ?? []).filter(s => s.startBar < sec.startBar).at(-1)
-  return sec.energyTarget !== undefined && prev?.energyTarget !== undefined && sec.energyTarget < prev.energyTarget
+  if (sec.energyTarget !== undefined && prev?.energyTarget !== undefined && sec.energyTarget !== prev.energyTarget)
+    return sec.energyTarget < prev.energyTarget
+  return QUIET_SECTION_ROLES.has(role ?? sec.role)
 }
 
 export function sectionAtTick(score: SectionLike, tick: number): ScoreSection | undefined {

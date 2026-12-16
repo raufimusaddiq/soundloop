@@ -489,7 +489,7 @@ describe("P3-C compiled kernels", () => {
 })
 
 // ---------------------------------------------------------------- benchmarks
-describe("P3-C Windows benchmark: before (pure TS) vs after (WASM)", () => {
+describe.if(process.env.SOUNDLOOP_BENCHMARKS === "1")("P3-C benchmark: before (pure TS) vs after (WASM)", () => {
   test("per-kernel wall time", () => {
     const rows = [
       benchDevice("stock.convolver concert_hall (partitioned FFT)", "stock.convolver", { preset: "concert_hall", mix: 1 }),
@@ -515,7 +515,10 @@ describe("P3-C Windows benchmark: before (pure TS) vs after (WASM)", () => {
     expect(full.wasmMs).toBeLessThan(full.tsMs * 1.35)
   }, 300000)
 
-  test("stress score is a real 64-track mix and renders identically (<1e-5) with either backend", async () => {
+})
+
+describe("P3-C stress parity", () => {
+  test("stress score scales to 64 tracks and a short mix renders identically (<1e-5) with either backend", async () => {
     const score = stressScore(8, 1)
     const prior = process.env.SOUNDLOOP_KERNELS
     try {

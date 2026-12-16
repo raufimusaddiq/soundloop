@@ -79,15 +79,8 @@ function findMsvcToolchain(): CompilerToolchain | null {
   if (onPath && process.env.INCLUDE && process.env.LIB) {
     return { kind: "msvc", bin: onPath }
   }
-  const cacheFile = join(tmpdir(), `soundloop-msvc-env-v1-${process.arch}.json`)
-  try {
-    if (existsSync(cacheFile)) {
-      const saved = JSON.parse(readFileSync(cacheFile, "utf8")) as { bin?: string; env?: Record<string, string> }
-      if (typeof saved.bin === "string" && existsSync(saved.bin) && saved.env && typeof saved.env === "object") {
-        return { kind: "msvc", bin: saved.bin, env: saved.env }
-      }
-    }
-  } catch { /* re-probe below */ }
+  // vcvars output contains the entire caller environment. Keep it in the
+  // process-local compiler cache only; never persist it in a temp file.
   const pf86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)"
   const vswhere = join(pf86, "Microsoft Visual Studio", "Installer", "vswhere.exe")
   const installRoots: string[] = []
@@ -138,14 +131,7 @@ function findMsvcToolchain(): CompilerToolchain | null {
       const cand = join(dir, "cl.exe")
       if (existsSync(cand)) { clBin = cand; break }
     }
-    if (clBin) {
-      try {
-        const tmp = `${cacheFile}.${process.pid}.tmp`
-        writeFileSync(tmp, JSON.stringify({ bin: clBin, env }))
-        renameSync(tmp, cacheFile)
-      } catch { /* optional cache */ }
-      return { kind: "msvc", bin: clBin, env }
-    }
+    if (clBin) return { kind: "msvc", bin: clBin, env }
   }
   return null
 }

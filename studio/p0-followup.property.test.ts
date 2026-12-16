@@ -119,6 +119,8 @@ describe("intentional pullbacks", () => {
 
   test("bridge role, expectLift:false and lower energyTarget are quiet; plain lift sections are not", () => {
     expect(isQuietSection(sections({ role: "bridge" }), 2)).toBe(true)
+    expect(isQuietSection(sections({ role: "bridge", expectLift: true, energyTarget: 0.2 }), 2)).toBe(false)
+    expect(isQuietSection(sections({ role: "bridge", energyTarget: 0.9 }), 2)).toBe(false)
     expect(isQuietSection(sections({ expectLift: false }), 2)).toBe(true)
     expect(isQuietSection(sections({ energyTarget: 0.3 }), 2)).toBe(true)
     expect(isQuietSection(sections({ energyTarget: 0.9 }), 2)).toBe(false)
