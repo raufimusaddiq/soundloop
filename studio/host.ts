@@ -31,7 +31,7 @@ import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { dynamicsReport, withoutWindows } from "./dynamics.ts"
 import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
-import { canonical, FIELD, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
+import { canonical, FIELD, patchPins, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, type Stem } from "./dawproject.ts"
 import { expandScore, isQuietSection, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, SECTION_ROLE_PATTERN, SECTION_ROLES, scoreBarStartAtOrAfter, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf, timingKey } from "./score.ts"
@@ -229,8 +229,8 @@ const deviceSchema = {
     preset: { type: "string", description: "stock.multisampler built-in preset: stock.keys (piano-like, keyswitches C0/C#0) or stock.kit (drums: kick 36, snare 38, closed hat 42 chokes open hat 46)" },
     pack: { type: "string", description: "stock.multisampler: id of an installed instrument-pack that is locked in score.packages (SHA-256 pinned)" },
     sfz: { type: "string", maxLength: 262144, description: "stock.multisampler: inline SFZ text; samples may be built-in gen/ names or project asset hashes" },
-    source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in" },
-    patch: { type: "string", description: "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source" },
+    source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in (committed as that patch's exact source)" },
+    patch: { type: "string", description: "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source. Committing replaces it with the patch's exact source in source, so the revision keeps its sound when the library changes" },
     plugin: { type: "string", pattern: "^(clap|vst3|lv2):\\S+$", description: "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)" },
     version: { type: "string", description: "optional plugin version recorded with the device" },
     state: { type: "string", pattern: "^[a-f0-9]{64}$", description: "optional sha256 digest of a plugin state object in the project object store" },
@@ -1364,6 +1364,8 @@ export class Soundloop {
       replace: [
         { kind: "asset", id: assetHash, hash: assetHash, meta: { source: "freeze", role: "frozen", tags: ["frozen"] } },
         { kind: "pattern", id: patternId, length: ticks, notes: [{ id: "frozen-note", at: 0, duration: ticks, pitch: 60, velocity: 127 }] },
+        // The baked audio was rendered from the built-in text resolved above: keep that exact text for thaw.
+        ...patchPins(score, existingChain?.order ?? []),
         { kind: "device", id: samplerId, type: "stock.sampler", asset: assetHash, params: { rootPitch: 60, attackMs: 0, releaseMs: 0, loop: false, gainDb: 0, velocityCurve: 1 } },
         { kind: "chain", ...chain },
         { kind: "track", ...newTrack },
@@ -1420,6 +1422,8 @@ export class Soundloop {
     if (frozen.pan !== undefined) restored.pan = frozen.pan
     const replace: Record<string, unknown>[] = [{ kind: "track", ...restored }]
     if (frozen.chain) replace.push({ kind: "chain", ...frozen.chain })
+    // Chains frozen before devices were pinned still name built-ins: pin them as they go live again.
+    replace.push(...patchPins(score, frozen.chain?.order ?? []) as unknown as Record<string, unknown>[])
     for (const lane of frozen.bakedAutomation ?? []) replace.push({ kind: "automation", ...structuredClone(lane) })
     for (const send of frozen.incomingSends ?? []) replace.push({ kind: "send", ...structuredClone(send) })
     const assetStillReferenced = (score.devices ?? []).some((d) => d.id !== frozen.sampler && d.asset === frozen.asset) ||

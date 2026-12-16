@@ -99,6 +99,30 @@ export function resolveDeviceSource(source?: string, patch?: string): string | u
   return source === undefined ? undefined : resolvePatchSource(source)
 }
 
+export interface PatchRefDevice { type?: string; source?: string; patch?: string }
+
+/** True for a dsl device that names a built-in patch (`patch: "x"`, `source: "patch:x"`, or a bare built-in name)
+ *  instead of carrying its source, i.e. one whose sound follows the built-in library at render time. */
+export function isPatchRef(device: PatchRefDevice): boolean {
+  if (typeof device !== "object" || device === null || device.type !== "dsl") return false
+  if (device.patch !== undefined) return true
+  if (typeof device.source !== "string") return false
+  try { return resolvePatchSource(device.source) !== device.source } catch { return true }
+}
+
+/** Replace a built-in patch reference with the exact source it resolves to now, so the committed score no longer
+ *  depends on the library at render time. Precedence matches rendering (`patch` wins over `source`). Anything
+ *  else is returned as is: inline source, non-dsl devices, and references that do not resolve (validation reports
+ *  those with the unknown-patch message). */
+export function pinPatchRef<T extends PatchRefDevice>(device: T): T {
+  if (!isPatchRef(device)) return device
+  let resolved: string | undefined
+  try { resolved = resolveDeviceSource(device.source, device.patch) } catch { return device }
+  if (typeof resolved !== "string") return device
+  const { patch: _patch, ...rest } = device
+  return { ...rest, source: resolved } as T
+}
+
 /** Compile with exact table dimensions. Sample data is resolved here and returned beside the (shared, cached)
  *  module; it is never part of the cache key. Throws for an unbound or invalid table. */
 export function compileWithTables(

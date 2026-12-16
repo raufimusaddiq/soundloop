@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { pinPatchRef } from "../dsp/device.ts"
 import { canonical, type EditInput, type Project } from "../project.ts"
 import type { Device, Score } from "../types.ts"
 import { PluginError } from "./protocol.ts"
@@ -47,7 +48,9 @@ function projectObjectsDir(project: Project): string {
   return join((project as unknown as { dir: string }).dir, "objects")
 }
 
-function extractDevice(project: Project, d: Device): PresetDevice {
+function extractDevice(project: Project, device: Device): PresetDevice {
+  // A built-in reference is saved as the exact source it renders now, like a committed device.
+  const d = pinPatchRef(device)
   const out: PresetDevice = { type: d.type, params: structuredClone(d.params ?? {}) }
   if (d.type === "dsl") {
     if (typeof d.source === "string") out.source = d.source

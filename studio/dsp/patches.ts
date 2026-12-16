@@ -65,3 +65,13 @@ export function tryGetPatchSource(name: string): string | undefined {
 export function hasPatch(name: string): boolean {
   return Object.hasOwn(sources, name)
 }
+
+/** Test seam: model a library update by replacing (or, with undefined, removing) one built-in's source.
+ *  Returns the function that restores the original. */
+export function overridePatchForTests(name: string, source: string | undefined): () => void {
+  const had = Object.hasOwn(sources, name)
+  const prior = sources[name]
+  if (source === undefined) delete sources[name]
+  else sources[name] = normalizeNewlines(source)
+  return () => { if (had) sources[name] = prior!; else delete sources[name] }
+}

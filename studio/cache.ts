@@ -1,3 +1,4 @@
+import { resolveDeviceSource } from "./dsp/device.ts"
 import type { CompiledGraph } from "./mixer.ts"
 import { canonical } from "./project.ts"
 import { requirePluginDevice, type PluginRuntimeOptions } from "./plugins/resolve.ts"
@@ -48,11 +49,18 @@ export class StemCache {
   }
 }
 
+function sourceDigest(source?: string, patch?: string): string | null {
+  let text: string | undefined
+  try { text = resolveDeviceSource(source, patch) } catch { return null } // unresolvable: validation reports it
+  return text === undefined ? null : new Bun.CryptoHasher("sha256").update(text).digest("hex")
+}
+
 /** Stem key per graph node. Folds in everything that changes the node's post-insert
  *  stream: its own graph node and full track (clips, audio clips, frozen state),
  *  pattern material, the score's timing (bpm, tempoMap, meterMap: note, lane, ramp and
  *  tick-anchored clip frames all move with it), active inputs by their own keys,
- *  target automation, assets/packages, plugin binaries, cross-track choke peers and
+ *  target automation, assets/packages, plugin binaries, the resolved source of every
+ *  dsl insert (so a legacy built-in reference follows its library text), cross-track choke peers and
  *  requested multi-out aux buses. Anything missing here would let a warm render
  *  replay a stale stem; studio/timeline-cache.tear.ts checks warm == cold. */
 export function stemKeys(
@@ -99,9 +107,12 @@ export function stemKeys(
         )
         return [gd.id, entry.binaryDigest ?? null, entry.version]
       })
+    // The source each dsl insert renders, resolved now: a reference to a built-in patch (device.patch,
+    // "patch:name" or a bare name) must miss the cache when the library text behind the name changes.
+    const dslSources = node.inserts.filter(gd => gd.type === "dsl").map(gd => [gd.id, sourceDigest(gd.source, gd.patch)])
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
-      version: 2, node, choke, rate, frames, meterFrom, meterUntil, timing, inputs, track: track ?? null, material,
+      version: 2, node, choke, rate, frames, meterFrom, meterUntil, timing, inputs, track: track ?? null, material, dslSources,
       targetAutomation: score.automation?.filter((l) => l.target !== undefined),
       assets: score.assets, packages: score.packages, pluginBinaries,
       // Activating a plugin's extra output buses may change how it renders its main

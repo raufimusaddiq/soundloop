@@ -5,6 +5,7 @@ import { barAtTick, barStartTick, isQuietSection, MAX_TICK, normalizeSectionBars
 import { allWarn, judge, type RuleEvidence } from "./rules.ts"
 import { describeDsl } from "./dsp/compiler.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
+import { dslSourceOf } from "./mixer.ts"
 
 export type DefaultsLookup = (deviceType: string) => Record<string, unknown> | undefined
 export interface CritiqueOptions {
@@ -625,7 +626,7 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
         }
         const params = d.params ?? {}
         if (d.type === "dsl") {
-          const source = d.source ?? ""
+          const source = dslSourceOf(d) ?? d.source ?? "" // committed devices carry exact text; legacy ones may name a built-in
           const patch = libraryPatchSource(source)
           if (!patch) {
             let kind: string | undefined

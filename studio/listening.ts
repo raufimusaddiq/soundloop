@@ -4,6 +4,7 @@ import { magnitudes } from "./perception.ts"
 import { EarBank, Masker, MaskingEvidence } from "./hearing.ts"
 import { barAtTick, barStartTick, bpmAtTick, expandScore, isQuietSection, MAX_TRACKS, PPQ, scoreFrameToTick, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
 import { clipSpan } from "./audioclip.ts"
+import { dslSourceOf } from "./mixer.ts"
 import { isNoteRamp, type Score } from "./types.ts"
 import { closest, recoverable } from "./errors.ts"
 import { disclose, INTENT_HELP, judge, parseIntent, rulesFor, warningText, type Intent, type RuleEvidence, type RuleId } from "./rules.ts"
@@ -417,7 +418,7 @@ export function layers(score: Score, fromBar = 1, untilBar?: number, tracks?: st
     const instrument = sampled ? (first.pack !== undefined ? { pack: first.pack } : first.preset !== undefined ? { preset: first.preset }
       : first.asset !== undefined ? { asset: first.asset } : { sfz: "inline" }) : undefined
     // Identity of the first sound source: DSP source text, or the multisampler's pack/preset/asset/inline SFZ.
-    const source = first?.type === "dsl" ? first.source
+    const source = first?.type === "dsl" ? dslSourceOf(first) ?? first.source
       : sampled ? (first.pack !== undefined ? `pack:${first.pack}` : first.preset !== undefined ? `preset:${first.preset}`
         : first.asset !== undefined ? `asset:${first.asset}` : first.sfz !== undefined ? `sfz:${first.sfz}` : undefined)
       : undefined

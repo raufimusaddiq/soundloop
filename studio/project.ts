@@ -3,6 +3,7 @@
 import { dlopen, FFIType, ptr, type Pointer } from "bun:ffi"
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { isPatchRef, pinPatchRef } from "./dsp/device.ts"
 import { validateMix } from "./mixer.ts"
 import { tempoSegments, validateScore } from "./score.ts"
 import { recoverable } from "./errors.ts"
@@ -222,6 +223,31 @@ function applyEntity(score: Score, e: Entity): Score {
   return draft
 }
 
+/** Authoring may name a built-in patch (`patch: "x"`, `source: "patch:x"`, bare name); a committed device carries
+ *  the exact source instead, so a revision keeps its sound when the built-in library changes. Entities written
+ *  before this existed keep their reference (revisions are immutable) until an edit writes them again. */
+function pinEntity(e: Entity): Entity {
+  return e.kind === "device" ? pinPatchRef(e) : e
+}
+/** Device entities among `ids` that still reference a built-in patch, already pinned to the source they render now.
+ *  Add them to an edit's `replace` when the edit freezes those devices into a track or brings them back live, so a
+ *  frozen chain thaws to the sound that was baked. Devices that are exact or unresolvable are not returned. */
+export function patchPins(score: Score, ids: Iterable<string>): Entity[] {
+  const wanted = new Set(ids)
+  const out: Entity[] = []
+  for (const d of score.devices ?? []) {
+    if (!wanted.has(d.id)) continue
+    const pinned = pinPatchRef(d)
+    if (pinned !== d) out.push({ kind: "device", ...pinned })
+  }
+  return out
+}
+/** Pin every device of a whole score (project creation). Untouched when nothing references a built-in. */
+function pinScore(score: Score): Score {
+  if (!Array.isArray(score?.devices) || !score.devices.some((d) => isPatchRef(d))) return score
+  return { ...score, devices: score.devices.map((d) => pinPatchRef(d)) }
+}
+
 const isNamed = (v: unknown): v is Named =>
   typeof v === "object" && v !== null && typeof (v as Named).id === "string"
 const sub = (path: string, key: string): string => (path ? `${path}.${key}` : key)
@@ -361,7 +387,7 @@ function applyEdit(score: Score, input: EditInput): Score {
     setRows(draft, kind, kept)
     next = draft
   }
-  for (const e of replace ?? []) next = applyEntity(next, e)
+  for (const e of replace ?? []) next = applyEntity(next, pinEntity(e))
   next = withTimeline(next, input)
   for (const key of unset ?? []) {
     const rows = next[key]
@@ -390,10 +416,11 @@ function applyEdit(score: Score, input: EditInput): Score {
 export class Project {
   private constructor(readonly dir: string) {}
 
-  static create(dir: string, score: Score): Project {
+  static create(dir: string, input: Score): Project {
     mkdirSync(dir, { recursive: true })
     if (existsSync(join(dir, "project.json")))
       throw new ProjectError("EXISTS", `project already exists at ${dir}`)
+    const score = pinScore(input)
     validate(score)
     const project = new Project(dir)
     const unlock = project.lock()

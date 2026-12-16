@@ -484,7 +484,14 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   built-in patch by name without inlining source:
   `{id:"keys", type:"dsl", patch:"rhodes_tine", params:{...}}`, or equivalently
   `source:"patch:rhodes_tine"` / `source:"rhodes_tine"`. Inline `source` keeps
-  working unchanged. `mix`, `timbre`, `palette`,
+  working unchanged. A reference is a shorthand for authoring: committing the
+  device (edit, script, preset apply, project creation) stores the patch's exact
+  source in `source` and drops `patch`, so a revision keeps its sound when the
+  built-in library changes. Read the device back to see the pinned text; write
+  the device again to move it to a newer built-in. Revisions committed before
+  this keep their reference and still render the current built-in (stem
+  caches follow it); freeze pins a chain's references and thaw pins any that an
+  older freeze left. `mix`, `timbre`, `palette`,
   `critique` and `master` provide one-call mix analysis, timbre
   fingerprints/similarity, the craft checklist and loudness assist.
   `master` reuses a pre-limiter capture to propose a gain when safe.
