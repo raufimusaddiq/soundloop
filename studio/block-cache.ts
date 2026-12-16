@@ -22,6 +22,8 @@ export const BLOCK_CACHE_ENTRY_OVERHEAD = 128
 export const BLOCK_CACHE_TRANSIENT_BYTES = BLOCK_CACHE_FRAMES * 2 * 4 + 8192
 /** Smallest budget that can admit one full stereo chunk (otherwise render bypasses cleanly). */
 export const BLOCK_CACHE_MIN_BLOCK_BYTES = BLOCK_CACHE_FRAMES * 2 * 4 + BLOCK_CACHE_ENTRY_OVERHEAD
+/** Conservative pending builder bytes per device per 256-frame contribution (render planning). */
+export const BLOCK_CACHE_SAMPLE_BYTES = 128
 
 export interface BlockTelemetryAcc {
   type: string
@@ -30,9 +32,21 @@ export interface BlockTelemetryAcc {
   max: Record<string, number>
   sum: Record<string, number>
 }
+/** Per-device 256-frame telemetry contributions in exact render order. */
+export interface BlockTelemetryTrack {
+  readonly deviceId: string
+  readonly type: string
+  readonly keys: readonly string[]
+  /** Parallel to keys; NaN marks a key absent from that contribution. */
+  readonly columns: readonly Float64Array[]
+  readonly blocks: number
+}
 export interface BlockOutputEntry {
   readonly pair: [Float32Array, Float32Array]
-  readonly telemetry: Record<string, BlockTelemetryAcc>
+  /** Exact per-256-frame contributions; preferred over the legacy aggregate. */
+  readonly tracks?: readonly BlockTelemetryTrack[]
+  /** Legacy aggregate telemetry, still accepted for direct cache users. */
+  readonly telemetry?: Record<string, BlockTelemetryAcc>
   readonly windowKey: string
 }
 export interface BlockStateEntry {
@@ -62,6 +76,14 @@ const encoder = new TextEncoder()
 const keyBytes = (key: string): number => encoder.encode(key).byteLength
 const telemetryBytes = (telemetry: Record<string, BlockTelemetryAcc>): number =>
   encoder.encode(JSON.stringify(telemetry)).byteLength
+const TRACK_OVERHEAD = 64
+const COLUMN_OVERHEAD = 32
+const trackBytes = (track: BlockTelemetryTrack): number => {
+  let bytes = TRACK_OVERHEAD + keyBytes(track.deviceId) + keyBytes(track.type)
+  for (const key of track.keys) bytes += keyBytes(key) + COLUMN_OVERHEAD
+  for (const column of track.columns) bytes += column.byteLength + COLUMN_OVERHEAD
+  return bytes
+}
 
 export function blockConfigDigest(config: unknown): string {
   return sha256(`block-cache-v1\n${canonical(config)}`)
@@ -176,7 +198,9 @@ export class BlockCache {
   putBlock(prefix: string, entry: BlockOutputEntry): boolean {
     const key = this.slotKey("block", prefix)
     const bytes = BLOCK_CACHE_ENTRY_OVERHEAD + keyBytes(key) + encoder.encode(entry.windowKey).byteLength +
-      telemetryBytes(entry.telemetry) + entry.pair[0].byteLength + entry.pair[1].byteLength
+      entry.pair[0].byteLength + entry.pair[1].byteLength +
+      (entry.tracks?.reduce((sum, track) => sum + trackBytes(track), 0) ?? 0) +
+      (entry.telemetry !== undefined ? telemetryBytes(entry.telemetry) : 0)
     return this.put(key, { kind: "block", entry, bytes })
   }
   peekState(prefix: string): BlockStateEntry | undefined {

@@ -416,3 +416,97 @@ export const blockCacheScenarios = test<MatrixAct, undefined, { matrix: typeof m
     assert(r.memoryMismatch === undefined, "cache-bounded", r.memoryMismatch ?? "")
   },
 })
+
+// ---- eviction-pressure stateful model: hits under eviction stay exact ----
+const EVICT_BUDGET = 2 * (BLOCK_CACHE_FRAMES * 8 + 600) + 4000
+function evictionFixture(clip2GainDb = 0): Score {
+  return {
+    version: 1, bpm: 120, patterns: [],
+    tracks: [{
+      id: "a", name: "A", clips: [], gainDb: -2, pan: 0.1,
+      audioClips: [
+        { id: "c1", asset: ASSET, anchor: { frame: 0 }, sourceStartFrame: 0, sourceEndFrame: 40000, gainDb: 0 },
+        { id: "c2", asset: ASSET, anchor: { frame: 49200 }, sourceStartFrame: 0, sourceEndFrame: 800, gainDb: clip2GainDb },
+      ],
+    }],
+    devices: [
+      { id: "g", type: "stock.gain", params: { trimDb: 0.1 + 5 * 0.0137, width: 1.2 } },
+      { id: "gate", type: "stock.gate", params: { thresholdDbfs: -30, attackMs: 1, holdMs: 20, releaseMs: 60, rangeDb: -30 } },
+    ],
+    chains: [{ id: "ch", owner: "a", order: ["g", "gate"] }],
+  } as Score
+}
+type EvictionAct =
+  | { op: "render" }
+  | { op: "clip2"; frame: number; gainDb: number }
+interface EvictionReply {
+  op: EvictionAct["op"]
+  audioMismatch?: string
+  telemetryMismatch?: string
+  delta?: ReturnType<typeof statsDelta>
+  resident: number
+  budget: number
+  hitUnderEviction: boolean
+}
+interface EvictionSnap { resident: number; budget: number; hitUnderEviction: boolean }
+interface EvictionApp { score: Score; cache: BlockCache; hitUnderEviction: boolean }
+const evictionModel = host<EvictionApp, EvictionAct, EvictionReply, EvictionSnap>({
+  open: () => ({ score: evictionFixture(), cache: new BlockCache(EVICT_BUDGET), hitUnderEviction: false }),
+  async act(app, a) {
+    if (a.op !== "render") {
+      const next = structuredClone(app.score)
+      const c = next.tracks[0]!.audioClips![1]!
+      c.anchor = { frame: a.frame }
+      c.gainDb = a.gainDb
+      app.score = next
+      return {
+        op: a.op, resident: app.cache.residentBytes, budget: app.cache.budget,
+        hitUnderEviction: app.hitUnderEviction,
+      }
+    }
+    const opts = { sampleRate: SR, untilFrame: UNTIL, samples }
+    const before = app.cache.stats
+    const warm = await bounceDetailed(app.score, { ...opts, blockCache: app.cache })
+    const cold = await bounceDetailed(app.score, opts)
+    const after = app.cache.stats
+    const delta = statsDelta(before, after)
+    if (delta.blockHits > 0 && delta.evictions > 0) app.hitUnderEviction = true
+    return {
+      op: a.op,
+      audioMismatch: compareAudio(warm.channels, cold.channels),
+      telemetryMismatch: compareTelemetry(warm.telemetry, cold.telemetry),
+      delta, resident: after.residentBytes, budget: app.cache.budget,
+      hitUnderEviction: app.hitUnderEviction,
+    }
+  },
+  observe: (app) => ({ resident: app.cache.residentBytes, budget: app.cache.budget, hitUnderEviction: app.hitUnderEviction }),
+})
+export const blockCacheEviction = test<EvictionAct, undefined, { eviction: typeof evictionModel }>({
+  id: "block-cache-eviction-pressure",
+  description: "Eviction-pressure block hits preserve exact audio and telemetry across warm repeated and edited renders",
+  maxSteps: 4,
+  hosts: { eviction: evictionModel },
+  choices(w): Choice<EvictionAct>[] {
+    if (w.step <= 2) return [choice<EvictionAct>({ op: "render" })]
+    if (w.step === 3) return [generated<Extract<EvictionAct, { op: "clip2" }>>("clip2", g.object({
+      op: g.constant("clip2"), frame: g.element([49152, 49200, 49500]), gainDb: g.int(-9, 3),
+    }))]
+    return [choice<EvictionAct>({ op: "render" })]
+  },
+  act(w, a) { w.hosts.eviction.send(a) },
+  reply(_w, sent, raw) {
+    const r = raw as EvictionReply
+    assert(r.resident <= r.budget, "cache-bounded", `resident ${r.resident} > budget ${r.budget}`)
+    if (sent.action.op !== "render") return
+    assert(r.audioMismatch === undefined, "warm-matches-cold", r.audioMismatch ?? "")
+    assert(r.telemetryMismatch === undefined, "warm-telemetry-matches-cold", r.telemetryMismatch ?? "")
+    const d = r.delta!
+    assert(d.blockHits + d.blockMisses > 0, "supported-blocks-planned", JSON.stringify(d))
+  },
+  check(w) {
+    const s = w.snapshots.eviction
+    assert(s.resident <= s.budget, "cache-within-budget", `resident ${s.resident} > budget ${s.budget}`)
+    if (w.step >= 2)
+      assert(s.hitUnderEviction, "hit-reuse-under-eviction", "no render reused cached blocks while evicting")
+  },
+})

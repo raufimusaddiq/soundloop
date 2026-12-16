@@ -28,9 +28,9 @@ import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandS
 import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import {
-  BLOCK_CACHE_FRAMES, BLOCK_CACHE_MIN_BLOCK_BYTES, BLOCK_CACHE_TRANSIENT_BYTES, BlockCache,
+  BLOCK_CACHE_FRAMES, BLOCK_CACHE_MIN_BLOCK_BYTES, BLOCK_CACHE_SAMPLE_BYTES, BLOCK_CACHE_TRANSIENT_BYTES, BlockCache,
   blockCacheScope, blockConfigDigest, blockSourceDigest, nextBlockPrefix,
-  type BlockOutputEntry, type BlockStateEntry, type BlockTelemetryAcc,
+  type BlockOutputEntry, type BlockStateEntry, type BlockTelemetryAcc, type BlockTelemetryTrack,
 } from "./block-cache.ts"
 import type { TableBinding } from "./dsp/tables.ts"
 import { audioKey, audioTrackEnd, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
@@ -1111,15 +1111,19 @@ function planMemory(
   streamMetrics = false,
   blockCache?: BlockCache,
   blockCacheNodes = 0,
+  blockCacheInserts = 0,
 ): RenderMemoryPlan {
   const perTapBytes = plan.frames * 8
   const cacheResidentBytes = cache?.residentBytes ?? 0
   const cachePendingBytes = estimateCachePendingBytes(cache, keys, end)
   const blockCacheResidentBytes = blockCache?.residentBytes ?? 0
   // The live LRU can fill its whole budget while plan-held hits stay referenced
-  // after eviction, and each eligible node holds one pending chunk while rendering.
+  // after eviction. Each eligible node holds one pending chunk (audio+snapshot
+  // scratch) plus its per-256-frame telemetry builders until the chunk commits.
+  const blockCachePendingTelemetryBytes = blockCache
+    ? (BLOCK_CACHE_FRAMES / BLOCK_FRAMES) * blockCacheInserts * BLOCK_CACHE_SAMPLE_BYTES : 0
   const blockCacheTransientBytes = blockCache
-    ? blockCache.budget + blockCacheNodes * BLOCK_CACHE_TRANSIENT_BYTES : 0
+    ? blockCache.budget + blockCacheNodes * BLOCK_CACHE_TRANSIENT_BYTES + blockCachePendingTelemetryBytes : 0
   const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
   const sampleBytes = estimateSampleBytes(samples)
@@ -1250,16 +1254,21 @@ function prepareRender(
   for (const a of auxTaps.values()) keys.delete(a.node)
   let blockCache = options.blockCache
   let blockCacheNodes = 0
+  let blockCacheInserts = 0
   if (blockCache) {
     for (const node of graph.nodes)
-      if (node.kind === "track" && blockCacheScope(score, graph, node.id, sr).ok) blockCacheNodes++
+      if (node.kind === "track" && blockCacheScope(score, graph, node.id, sr).ok) {
+        blockCacheNodes++
+        blockCacheInserts += node.inserts.length
+      }
     if (blockCache.budget < BLOCK_CACHE_MIN_BLOCK_BYTES) {
       blockCache.noteBypass()
       blockCache = undefined
     }
   }
   const memoryFor = (bc: BlockCache | undefined): RenderMemoryPlan => planMemory(
-    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics, bc, blockCacheNodes,
+    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics, bc,
+    blockCacheNodes, blockCacheInserts,
   )
   const bypassBlockCache = (bc: BlockCache): RenderMemoryPlan => {
     const fallback = memoryFor(undefined)
@@ -1323,6 +1332,13 @@ export function blockTransport(score: TimingLike, sampleRate: number, frame: num
   }
 }
 
+interface PendingBlockTelemetryTrack {
+  deviceId: string
+  type: string
+  keys: string[]
+  columns: number[][]
+  blocks: number
+}
 interface BlockChunkPlan {
   frames: number
   prefixBefore: string
@@ -1331,7 +1347,7 @@ interface BlockChunkPlan {
   restore?: BlockStateEntry
   pendingL?: Float32Array
   pendingR?: Float32Array
-  telemetry?: Map<string, TelemetryAcc>
+  samples?: Map<string, PendingBlockTelemetryTrack>
 }
 interface NodeBlockPlan { chunks: BlockChunkPlan[] }
 
@@ -1374,7 +1390,7 @@ async function runRender(
     const dynamicsById = new Map<string, DynamicsWindows>()
     const cachedWindows = new Map<string, DynamicsTelemetry>()
     const nodeTelemetryAcc = new Map<string, Map<string, TelemetryAcc>>()
-    const sampleTelemetry = (nodeId: string, id: string, dev: Device, values: Record<string, number>, local?: Map<string, TelemetryAcc>): void => {
+    const sampleTelemetry = (nodeId: string, id: string, dev: Device, values: Record<string, number>, local?: Map<string, PendingBlockTelemetryTrack>): void => {
       const t = { ...dev.telemetry(), ...values }
       let acc = telemetryAcc.get(id)
       if (!acc) {
@@ -1391,9 +1407,23 @@ async function runRender(
       accumulateTelemetry(acc, t)
       accumulateTelemetry(nAcc, t)
       if (local) {
-        let lAcc = local.get(id)
-        if (!lAcc) { lAcc = newTelemetryAcc(dev.type); local.set(id, lAcc) }
-        accumulateTelemetry(lAcc, t)
+        let track = local.get(id)
+        if (!track) {
+          track = { deviceId: id, type: dev.type, keys: [], columns: [], blocks: 0 }
+          local.set(id, track)
+        }
+        for (const [k, v] of Object.entries(t)) {
+          if (typeof v !== "number" || !Number.isFinite(v)) continue
+          let ki = track.keys.indexOf(k)
+          if (ki < 0) {
+            ki = track.keys.length
+            track.keys.push(k)
+            track.columns.push(new Array(track.blocks).fill(NaN))
+          }
+          track.columns[ki]![track.blocks] = v
+        }
+        for (const column of track.columns) if (column[track.blocks] === undefined) column[track.blocks] = NaN
+        track.blocks++
       }
     }
     const finishTelemetry = (acc: TelemetryAcc, deviceId: string): DeviceTelemetry => {
@@ -1437,12 +1467,32 @@ async function runRender(
     const blockCache = prep.blockCache
     const blockWindowKey = `${plan.fromFrame}:${plan.untilFrame}`
     const blockPlans = new Map<string, NodeBlockPlan>()
-    const mergeChunkTelemetry = (nodeId: string, telemetry: Record<string, BlockTelemetryAcc>): void => {
+    const mergeChunkTelemetry = (nodeId: string, entry: BlockOutputEntry): void => {
       let nMap = nodeTelemetryAcc.get(nodeId)
       if (!nMap) { nMap = new Map(); nodeTelemetryAcc.set(nodeId, nMap) }
-      const add = (map: Map<string, TelemetryAcc>, id: string, src: BlockTelemetryAcc): void => {
+      const accFor = (map: Map<string, TelemetryAcc>, id: string, type: string): TelemetryAcc => {
         let acc = map.get(id)
-        if (!acc) { acc = newTelemetryAcc(src.type); map.set(id, acc) }
+        if (!acc) { acc = newTelemetryAcc(type); map.set(id, acc) }
+        return acc
+      }
+      if (entry.tracks !== undefined) {
+        for (const track of entry.tracks) {
+          const globalAcc = accFor(telemetryAcc, track.deviceId, track.type)
+          const localAcc = accFor(nMap, track.deviceId, track.type)
+          for (let i = 0; i < track.blocks; i++) {
+            const t: Record<string, number> = {}
+            for (let k = 0; k < track.keys.length; k++) {
+              const v = track.columns[k]![i]!
+              if (Number.isFinite(v)) t[track.keys[k]!] = v
+            }
+            accumulateTelemetry(globalAcc, t)
+            accumulateTelemetry(localAcc, t)
+          }
+        }
+        return
+      }
+      const add = (map: Map<string, TelemetryAcc>, id: string, src: BlockTelemetryAcc): void => {
+        const acc = accFor(map, id, src.type)
         acc.blocks += src.blocks
         acc.activeBlocks += src.activeBlocks
         for (const [k, v] of Object.entries(src.max))
@@ -1452,7 +1502,7 @@ async function runRender(
           if (typeof v === "number" && Number.isFinite(v))
             acc.sum[k] = (acc.sum[k] ?? 0) + v
       }
-      for (const [devId, src] of Object.entries(telemetry)) {
+      for (const [devId, src] of Object.entries(entry.telemetry ?? {})) {
         add(telemetryAcc, devId, src)
         add(nMap, devId, src)
       }
@@ -1538,7 +1588,7 @@ async function runRender(
         if (chunk !== undefined && chunkFirst) {
           if (chunkHit !== undefined) {
             blockCache!.noteHit(chunk.frames)
-            mergeChunkTelemetry(id, chunkHit.telemetry)
+            mergeChunkTelemetry(id, chunkHit)
           } else {
             blockCache!.noteMiss()
             if (chunk.restore !== undefined) {
@@ -1548,7 +1598,7 @@ async function runRender(
             }
             chunk.pendingL = new Float32Array(chunk.frames)
             chunk.pendingR = new Float32Array(chunk.frames)
-            chunk.telemetry = new Map()
+            chunk.samples = new Map()
           }
         }
         if (cached) {
@@ -1622,7 +1672,7 @@ async function runRender(
               st.detR[i] = R[i]!
             }
           }
-          const chunkTelemetry = chunk !== undefined && chunkHit === undefined ? chunk.telemetry : undefined
+          const chunkSamples = chunk !== undefined && chunkHit === undefined ? chunk.samples : undefined
           for (const pe of st.pipeline) {
             const paramEvents = deviceParamEvents(pe, blockStart, n)
             const ctx: DeviceContext = { bpm, sample: st.sample }
@@ -1697,7 +1747,7 @@ async function runRender(
               processWithParamEvents(dev, left, right, ctx, paramEvents)
               checkOutput(id, pe.deviceId, blockStart, n, left, right)
               if (ctx.meter) {
-                sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values, chunkTelemetry)
+                sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values, chunkSamples)
               }
             }
             const detector = pe.detOnly ? pe.dev : pe.detectorEffect
@@ -1735,19 +1785,19 @@ async function runRender(
           chunk.pendingR!.set(R, blockStart - chunkStart)
           if (chunkLast) {
             const snapshots = st.pipeline.map((pe) => pe.dev.captureState!())
-            const telemetry: Record<string, BlockTelemetryAcc> = {}
-            for (const [devId, acc] of chunk.telemetry ?? [])
-              telemetry[devId] = {
-                type: acc.type, blocks: acc.blocks, activeBlocks: acc.activeBlocks,
-                max: { ...acc.max }, sum: { ...acc.sum },
-              }
+            const tracks: BlockTelemetryTrack[] = []
+            for (const sample of chunk.samples?.values() ?? [])
+              tracks.push({
+                deviceId: sample.deviceId, type: sample.type, keys: sample.keys,
+                columns: sample.columns.map((column) => Float64Array.from(column)), blocks: sample.blocks,
+              })
             blockCache!.putState(chunk.prefixAfter, snapshots)
             blockCache!.putBlock(chunk.prefixAfter, {
-              pair: [chunk.pendingL!, chunk.pendingR!], telemetry, windowKey: blockWindowKey,
+              pair: [chunk.pendingL!, chunk.pendingR!], tracks, windowKey: blockWindowKey,
             })
             chunk.pendingL = undefined
             chunk.pendingR = undefined
-            chunk.telemetry = undefined
+            chunk.samples = undefined
           }
         }
         if (consumer) {
