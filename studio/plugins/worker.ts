@@ -1,13 +1,19 @@
 // studio/plugins/worker.ts — worker thread owning one clap-host child process.
 // Serves synchronous requests from the main thread through a SharedArrayBuffer
 // bridge (Atomics.wait/notify), so Device.process can stay synchronous.
+//
+// The main thread is parked in Atomics.wait while a request is in flight, so
+// Worker events ("exit", "error") cannot reach it. This thread therefore
+// reports its own lifecycle in shared memory (C_WORKER_STATE / C_HEARTBEAT /
+// C_EXIT_CODE) and wakes the main thread when it dies; see announceExit().
 import { workerData } from "node:worker_threads"
 import { rmSync } from "node:fs"
 import { dirname } from "node:path"
 import { assertTrustedBinary } from "./scan.ts"
 import {
   C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
-  DEFAULT_STARTUP_TIMEOUT_MS,
+  C_WORKER_STATE, C_HEARTBEAT, C_EXIT_CODE, WS_READY, WS_EXITED, WORKER_HEARTBEAT_MS,
+  CTRL_WORDS, DEFAULT_STARTUP_TIMEOUT_MS,
   MAX_BLOCK_FRAMES, MAX_OUT_BUSES, PAIR_BYTES, RESP_MAX, REQ_MAX,
   OFFSET_REQ, OFFSET_RESP, OFFSET_AUDIO,
 } from "./protocol.ts"
@@ -23,7 +29,7 @@ interface WorkerData {
 
 const wd = workerData as WorkerData
 const sab = wd.sab
-const ctrl = new Int32Array(sab, 0, 16)
+const ctrl = new Int32Array(sab, 0, CTRL_WORDS)
 const req = new Uint8Array(sab, OFFSET_REQ, REQ_MAX)
 const resp = new Uint8Array(sab, OFFSET_RESP, RESP_MAX)
 // Layout matches Bridge.pairs: stereo pair b = channels 2b (L) and 2b+1 (R).
@@ -136,7 +142,9 @@ let childExitDone: Promise<void> = Promise.resolve()
 let resolveChildExit: (() => void) | null = null
 let lastChildPid = 0
 
-function setPhase(n: number): void { Atomics.store(ctrl, C_PHASE, n); Atomics.store(ctrl, C_PHASE_AT, Date.now() | 0); Atomics.store(ctrl, C_PHASE_AT_BASE + (n & 7), Date.now() | 0) }
+function heartbeat(): void { Atomics.add(ctrl, C_HEARTBEAT, 1) }
+// Progress marker for the main thread's stall detector: every phase change counts.
+function setPhase(n: number): void { Atomics.store(ctrl, C_PHASE, n); Atomics.store(ctrl, C_PHASE_AT, Date.now() | 0); Atomics.store(ctrl, C_PHASE_AT_BASE + (n & 7), Date.now() | 0); heartbeat() }
 function setChildPid(pid: number): void { lastChildPid = pid; Atomics.store(ctrl, C_CHILD_PID, pid) }
 
 /** Observed child process evidence for crash/timeout diagnostics. */
@@ -243,8 +251,49 @@ async function killAndReap(): Promise<void> {
 function removeStateDir(): void {
   if (wd.stateDir) try { rmSync(wd.stateDir, { recursive: true, force: true }) } catch { /* best effort */ }
 }
-process.on("exit", () => { killChildSync(); removeStateDir() })
-process.on("uncaughtException", () => { killChildSync(); removeStateDir(); process.exit(1) })
+// Why this thread is dying, for the exit announcement (sanitized, bounded).
+let fatalNote = ""
+function noteFatal(what: string, e: unknown): void {
+  const text = e instanceof Error ? e.message : String(e)
+  fatalNote = `${what}: ${sanitizePaths(text).slice(0, 300)}`
+}
+
+/**
+ * Publish "this worker thread is gone" in shared memory and wake the main
+ * thread. Runs from process "exit" (process.exit, uncaught exception, natural
+ * end), the only synchronous hook a dying worker thread gets. Order matters:
+ * state first, then the request failure, then notify, so a main thread woken
+ * by the status change always already sees WS_EXITED.
+ *
+ * If a request is in flight (status 1) it is failed right here with a real
+ * PLUGIN_CRASHED response instead of being left to ride out its deadline. A
+ * response that was already posted (status 2/3) is never overwritten.
+ *
+ * Limit: `worker.terminate()` (and a hard kill of the whole process) skips
+ * process "exit" handlers, so a silently terminated worker announces nothing;
+ * the main thread covers that with the heartbeat stall check in client.ts.
+ */
+function announceExit(code: number): void {
+  try {
+    Atomics.store(ctrl, C_EXIT_CODE, code | 0)
+    Atomics.store(ctrl, C_WORKER_STATE, WS_EXITED)
+    if (Atomics.load(ctrl, C_STATUS) === 1) {
+      const reason = fatalNote || `worker thread ended (exit code ${code})`
+      const detail = `plugin worker thread exited: ${reason} (phase=worker-exit; workerPhase=${Atomics.load(ctrl, C_PHASE)}; exitCode=${code})`
+      const bytes = enc.encode(JSON.stringify({ ok: false, code: "PLUGIN_CRASHED", error: detail }))
+      if (bytes.length <= RESP_MAX) {
+        // Request and response share one region; the request is dead by now.
+        resp.set(bytes, 0)
+        Atomics.store(ctrl, C_RESP_LEN, bytes.length)
+        Atomics.compareExchange(ctrl, C_STATUS, 1, 3)
+      }
+    }
+    Atomics.notify(ctrl, C_STATUS, 1)
+  } catch { /* nothing left to do on the way out */ }
+}
+
+process.on("exit", (code) => { announceExit(code); killChildSync(); removeStateDir() })
+process.on("uncaughtException", (e) => { noteFatal("uncaught exception", e); killChildSync(); removeStateDir(); process.exit(1) })
 process.on("unhandledRejection", () => { /* reported through request paths */ })
 
 const TIMEOUT_MARK = "__TIMEOUT__"
@@ -447,6 +496,13 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
 }
 
 async function main(): Promise<void> {
+  // Event-loop heartbeat for the main thread's stall detector. It only ticks
+  // while this thread is awaiting I/O (the idle Atomics.wait below blocks the
+  // loop, but nothing is waiting on us then). unref: never keeps the worker alive.
+  const hb: unknown = setInterval(heartbeat, WORKER_HEARTBEAT_MS)
+  ;(hb as { unref?: () => void }).unref?.()
+  heartbeat()
+  Atomics.store(ctrl, C_WORKER_STATE, WS_READY)
   spawnHost()
   for (;;) {
     // Wait only on the observed status word; if it changed, loop and re-read.
@@ -460,7 +516,20 @@ async function main(): Promise<void> {
     setPhase(2)
     const reqLen = Atomics.load(ctrl, C_REQ_LEN)
     const isQuit = dec.decode(req.subarray(0, reqLen)).includes('"quit"')
-    const res = await handleOnce()
+    let res: { ok: boolean; json: unknown }
+    try {
+      res = await handleOnce()
+    } catch (e) {
+      // Unforeseen worker bug: the child's protocol state is unknown, so retire
+      // it and fail this and later requests with PLUGIN_CRASHED. Never let the
+      // serving loop die with a request in flight and the main thread waiting.
+      killChildSync()
+      await killAndReap().catch(() => {})
+      const text = e instanceof Error ? e.message : String(e)
+      const message = `plugin worker internal error: ${sanitizePaths(text).slice(0, 300)} (phase=worker-internal; bridge status=1)`
+      dead = { code: "PLUGIN_CRASHED", message }
+      res = { ok: false, json: { ok: false, code: "PLUGIN_CRASHED", error: message } }
+    }
     setPhase(6)
     const text = JSON.stringify(res.json)
     const bytes = enc.encode(text)
@@ -485,4 +554,6 @@ async function main(): Promise<void> {
   }
 }
 
-void main()
+// A rejection out of the serving loop must end the thread (announcing the exit
+// to the waiting main thread), not leave a live but deaf worker behind.
+main().catch((e) => { noteFatal("worker loop failed", e); process.exit(1) })

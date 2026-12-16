@@ -2,7 +2,7 @@
 // thread and the per-plugin worker thread. Fixed, bounded regions; no per-block
 // allocation on the transport path.
 
-export const CTRL_WORDS = 16
+export const CTRL_WORDS = 24
 export const CTRL_BYTES = CTRL_WORDS * 4
 // State: up to 64 MiB raw (STATE_MAX_BYTES). States <= STATE_INLINE_MAX travel
 // base64 inside the JSON control line; larger ones move as binary temp files in
@@ -35,7 +35,7 @@ export const PAIR_BYTES = MAX_BLOCK_FRAMES * 4
 export const SAB_BYTES = OFFSET_AUDIO + MAX_AUDIO_PAIRS * 2 * PAIR_BYTES
 
 // ctrl indices
-export const C_STATUS = 0 // 0 idle, 1 request ready, 2 ok response, 3 error response
+export const C_STATUS = 0 // 0 idle, 1 request ready, 2 ok response, 3 error response (also the worker's "I am exiting" failure of an in-flight request)
 export const C_REQ_LEN = 2
 export const C_RESP_LEN = 3
 export const C_SENT_AT = 4 // low 32 bits of Date.now() at request send (per-block deadline origin)
@@ -44,6 +44,29 @@ export const C_PHASE = 6 // worker phase code (0 idle, 1 spawn, 2 wait-request, 
 export const C_PHASE_AT = 7 // low 32 bits of Date.now() when C_PHASE last changed
 export const C_PHASE_AT_BASE = 8 // per-phase first-entry timestamps at words 8..15 (phase 0..7)
 export const DEFAULT_STARTUP_TIMEOUT_MS = 30000 // generous child spawn/dlopen/init/activate budget
+
+// Worker-thread liveness. The main thread sits in a synchronous Atomics.wait
+// for the whole request, so the Worker "exit"/"error" events (delivered on the
+// main event loop) cannot run until it returns: they are useless for failing a
+// call fast. The worker therefore reports its own lifecycle through shared
+// memory, and the main thread polls these words in bounded wait slices.
+export const C_WORKER_STATE = 16 // WS_BOOTING -> WS_READY -> WS_EXITED (written by the worker)
+export const C_HEARTBEAT = 17 // counter the worker bumps on every phase change and every WORKER_HEARTBEAT_MS
+export const C_EXIT_CODE = 18 // process exit code the worker reported with WS_EXITED
+/** Worker module not running yet (also: never loaded, e.g. a missing bundled worker entry). */
+export const WS_BOOTING = 0
+/** Worker event loop is up and serving requests. */
+export const WS_READY = 1
+/** Worker announced its own exit (process.exit, uncaught exception, natural end). */
+export const WS_EXITED = 2
+/** Worker event-loop heartbeat period; only ticks while the worker is not blocked in its idle wait. */
+export const WORKER_HEARTBEAT_MS = 100
+/** Max time a worker thread may take to reach WS_READY, measured from construction. */
+export const DEFAULT_WORKER_BOOT_MS = 10000
+/** Max time a READY worker may go without any heartbeat while a request is in flight. */
+export const DEFAULT_WORKER_STALL_MS = 5000
+/** Length of one bounded Atomics.wait slice on the main thread (liveness poll period). */
+export const LIVENESS_SLICE_MS = 100
 
 export interface Bridge {
   sab: SharedArrayBuffer

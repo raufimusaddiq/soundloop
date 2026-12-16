@@ -29,7 +29,9 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
   `"sc":1`)`, response `[u32][L][R]` for each of the first `outBuses` output
   buses (default 1: byte-for-byte the legacy single-bus frame).
 - Main <-> worker transport is a fixed SharedArrayBuffer (`protocol.ts`):
-  16-word control block, one sequentially-reused request/response JSON region
+  24-word control block (status, request/response lengths, send time, child
+  pid, worker phase timestamps, and the worker-liveness words below), one
+  sequentially-reused request/response JSON region
   (~415 KiB, an inline state in base64), and 8 stereo pairs of 4096-frame audio
   (pair 0 = main in/out, pair 1 = sidechain in, pair b = output bus b). Bounded, reused, no per-block allocation on the
   transport path. Request and response share the region because the main thread
@@ -70,6 +72,43 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
   core-dump handler a SIGSEGV child is reaped after ~1.1 s; keep `timeoutMs`
   above that for crash tests (default 2000 ms works), or lower it deliberately
   to get a timeout.
+- Worker-**thread** liveness. A blocked `Atomics.wait` also blocks the main
+  event loop, so the `Worker` `exit` / `error` / `messageerror` events cannot be
+  delivered while a call is in flight (they only record diagnostics and make the
+  *next* call refuse before sending). An in-flight call is protected through
+  shared memory instead (`C_WORKER_STATE`, `C_HEARTBEAT`, `C_EXIT_CODE`):
+  1. **Exit announcement.** The worker's `process.on("exit")` hook (runs for
+     `process.exit`, an uncaught exception under plain Bun, a failed serving
+     loop, or a natural end) stores `WS_EXITED` and the exit code, fails the
+     in-flight request with a real `PLUGIN_CRASHED` response (reason included,
+     paths redacted, when it was recorded) and notifies the waiter, so the
+     blocked call returns within milliseconds instead of at its deadline.
+  2. **Bounded wait slices.** The wait is cut into 100 ms slices; each slice
+     re-reads the worker state. `WS_BOOTING` for longer than `workerBootMs`
+     (default 10 s, measured from construction) fails with `PLUGIN_CRASHED` "did
+     not start" (a worker entry that is missing or fails to load can send no
+     signal at all). `WS_READY` with no heartbeat for `workerStallMs` (default
+     5 s) fails with `PLUGIN_TIMEOUT` "unresponsive". The worker bumps the
+     heartbeat on every phase change and every 100 ms while its event loop turns.
+  3. **Request deadline** (`timeout + 2 s`), unchanged, as the final backstop.
+
+  Every such failure retires the worker: child SIGKILLed once (the pid word is
+  cleared so a recycled pid is never signalled again), thread terminated, state
+  dir removed. Later calls fail at once with `PLUGIN_CRASHED ... plugin worker
+  unavailable`, and `dispose()` skips the 1.5 s quit handshake. Child crashes
+  and hangs are still detected by the worker thread itself, as above.
+  Limits: `worker.terminate()` and any death that bypasses `process` exit hooks
+  announce nothing, so they are bounded only by the stall/boot windows (or the
+  request deadline when that is shorter: with the defaults a per-block call has
+  a 4 s deadline, below the 5 s stall limit, so a silently dead worker during
+  `process()` is still reported as `PLUGIN_TIMEOUT` at 4 s; the windows matter
+  for `init`/`activate`/state calls and for larger `timeoutMs`). Stall detection
+  assumes a live worker's event loop turns at least every `workerStallMs`; a
+  thread starved for longer is reported as `PLUGIN_TIMEOUT` and retired, so tune
+  `workerStallMs` on very overloaded hosts. Under `bun test` an uncaught
+  exception in a worker thread does not reach its `uncaughtException` handler:
+  the exit hook still fails the call fast, but with the generic "worker thread
+  ended (exit code 0)" reason instead of the recorded one.
 
 ### Hosted CLAP surface
 
@@ -382,7 +421,7 @@ state hashes, missing id/type/plugin.
 - `describePluginAll(idOrEntry, opts?: DescribeOptions): DescribeResult` — from `describe.ts`; returns all params incl. `readonly`/`writable`.
 - `captureState(device, opts?: StateVerifyOptions)` / `restoreState(device, state, opts?: StateVerifyOptions)` — from `state.ts`; `StateVerifyOptions` adds `entry?` to `ResolveVerifiedOptions`.
 - `applyPreset(project, dir, input, opts?: ApplyPresetOptions)` — from `presets.ts`; `ApplyPresetOptions = { inventory?: Inventory; inventoryPath?: string; trustedRoots?: string[] }`.
-- `PluginDeviceOptions` adds `inventory?`, `pinnedDigest?`, `trustedRoots?`, `startupTimeoutMs?`; `PluginWorkerOptions` adds `trustedRoots?`, `startupTimeoutMs?`; `PluginRuntimeOptions` adds `trustedRoots?`.
+- `PluginDeviceOptions` adds `inventory?`, `pinnedDigest?`, `trustedRoots?`, `startupTimeoutMs?`; `PluginWorkerOptions` adds `trustedRoots?`, `startupTimeoutMs?`, `workerBootMs?`, `workerStallMs?` (and the `@internal` test seam `workerFile?`, used by `plugins/test-workers/fault-worker.ts`); `PluginRuntimeOptions` adds `trustedRoots?`.
 - Host/Mixer must pass score `binaryDigest` as `pinnedDigest` (or call `resolveVerified`/`openPinned` with `inventory` + `trustedRoots`) and use `describePluginAll` for full param validation/readonly enforcement instead of paged `describePlugin`.
 
 ## Not implemented / limitations
