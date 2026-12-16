@@ -1,4 +1,4 @@
-// studio/plugin-worker-liveness.property.test.ts â€” regression for PR #1 L1: the
+// studio/plugin-worker-liveness.property.test.ts — regression for PR #1 L1: the
 // main thread parks in Atomics.wait while a plugin call is in flight, so Worker
 // "exit"/"error" events can never reach it; a dead worker *thread* used to be
 // noticed only at the request deadline (timeout + 2 s; 32 s for init/activate).

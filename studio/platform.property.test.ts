@@ -310,7 +310,10 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
         plugins: { id: string; status: string }[]
       }
       expect(scan.plugins).toContainEqual(expect.objectContaining({ id: "clap:soundloop.testgain", status: "ok" }))
-      expect(scan.plugins).toContainEqual(expect.objectContaining({ id: "vst3:testgain", status: "unsupported" }))
+      expect(scan.plugins.find(p => p.id === "vst3:testgain")).toMatchObject({
+        status: "unsupported",
+        reason: { code: "UNSUPPORTED_FORMAT", message: expect.stringContaining("VST3 discovery only") },
+      })
     } finally {
       if (saved === undefined) delete process.env.SOUNDLOOP_RUSTC
       else process.env.SOUNDLOOP_RUSTC = saved

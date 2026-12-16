@@ -923,7 +923,7 @@ function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanR
   if (text.startsWith("unsupported audio port layout")) {
     return { code: "UNSUPPORTED_LAYOUT", message: safeLayoutReason(text) ?? "unsupported audio port layout" }
   }
-  if (text.startsWith("VST3 (C++) host not compiled:")) {
+  if (text.startsWith("VST3 host not built:") || text.startsWith("VST3 (C++) host not compiled:")) {
     return { code: "UNSUPPORTED_FORMAT", message: "VST3 discovery only: vst3-host is not built. Build it (buildPlugins) to process VST3 plugins." }
   }
   if (text.startsWith("LV2 host not built:")) {

@@ -1,4 +1,4 @@
-// studio/p0-clap-v2.property.test.ts â€” P0-4 verification: musical transport,
+// studio/p0-clap-v2.property.test.ts — P0-4 verification: musical transport,
 // pitch bend / CC forwarding and native preset discovery + load, end to end
 // on Windows (MSVC-built clap-host + testsynth).
 import { cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"

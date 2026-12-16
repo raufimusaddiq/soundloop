@@ -1,4 +1,4 @@
-// studio/p1-expression-groove.property.test.ts â€” P1-B verification:
+// studio/p1-expression-groove.property.test.ts — P1-B verification:
 //  1. expressive Note schema, track CC/bend lanes, sustain-aware overlap, MIDI export, backward compatibility
 //  2. DSL v2 expression fields (interpreter spec vs WASM, CC64 sustain), stock.synth, bounce wiring
 //  3. CLAP_EVENT_NOTE_EXPRESSION through the native clap-host / protocol-test

@@ -250,6 +250,16 @@ fn skip_ws(p: &mut usize, b: &[u8]) {
     }
 }
 
+fn hex_unit(p: &mut usize, b: &[u8]) -> Result<u16, ()> {
+    let digits = b.get(*p..*p + 4).ok_or(())?;
+    let mut unit = 0;
+    for &digit in digits {
+        unit = (unit << 4) | (digit as char).to_digit(16).ok_or(())? as u16;
+    }
+    *p += 4;
+    Ok(unit)
+}
+
 fn parse_string(p: &mut usize, b: &[u8]) -> Result<String, ()> {
     if *p >= b.len() || b[*p] != b'"' {
         return Err(());
@@ -279,22 +289,18 @@ fn parse_string(p: &mut usize, b: &[u8]) -> Result<String, ()> {
                 b'r' => b'\r',
                 b't' => b'\t',
                 b'u' => {
-                    if b.len() - *p < 4 {
-                        return Err(());
-                    }
-                    let mut n = 0u32;
-                    for i in 0..4 {
-                        let h = b[*p + i];
-                        let d = match h {
-                            b'0'..=b'9' => (h - b'0') as u32,
-                            b'a'..=b'f' => (h - b'a' + 10) as u32,
-                            b'A'..=b'F' => (h - b'A' + 10) as u32,
-                            _ => return Err(()),
-                        };
-                        n = (n << 4) | d;
-                    }
-                    *p += 4;
-                    if n < 0x80 { n as u8 } else { b'?' }
+                    let first = hex_unit(p, b)?;
+                    let ch = if (0xd800..=0xdbff).contains(&first) {
+                        if !b[*p..].starts_with(br"\u") { return Err(()); }
+                        *p += 2;
+                        let second = hex_unit(p, b)?;
+                        char::decode_utf16([first, second]).next().ok_or(())?.map_err(|_| ())?
+                    } else {
+                        char::from_u32(first as u32).ok_or(())?
+                    };
+                    if out.len() + ch.len_utf8() > MAX_LINE { return Err(()); }
+                    out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                    continue;
                 }
                 _ => return Err(()),
             };
@@ -313,6 +319,15 @@ fn parse_string(p: &mut usize, b: &[u8]) -> Result<String, ()> {
         out.push(c);
     }
     Err(())
+}
+
+#[test]
+fn escaped_plugin_paths_preserve_unicode() {
+    let req = parse_json_line(br#"{"path":"\u97f3\u697d/\ud83c\udfb5.clap"}"#).unwrap();
+    assert_eq!(jstr(&req, "path"), Some("音楽/🎵.clap"));
+    for bad in [r#""\ud800""#, r#""\ud800\u0061""#, r#""\udc00""#, r#""\u+123""#] {
+        assert!(parse_json_line(bad.as_bytes()).is_none());
+    }
 }
 
 fn parse_number(p: &mut usize, b: &[u8]) -> Result<Json, ()> {

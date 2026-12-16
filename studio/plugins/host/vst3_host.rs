@@ -1701,6 +1701,9 @@ impl HostState {
     }
 
     fn op_reset(&mut self) {
+        // A failed restart must not leave events queued for a later activation.
+        self.offs.clear();
+        self.last_note_id = [-1; 128];
         unsafe {
             if !self.comp.is_null() && self.active {
                 if self.processing {
@@ -1719,8 +1722,6 @@ impl HostState {
                 }
             }
         }
-        self.offs.clear();
-        self.last_note_id = [-1; 128];
         write_json_line(b"{\"ok\":true}");
     }
 
@@ -2273,6 +2274,26 @@ impl HostState {
         write_f32_slice(&mut out, &self.out_r[..n]);
         write_bytes(&out);
         true
+    }
+}
+
+#[test]
+fn sdk_parameter_changes_query_interface() {
+    // Steinberg ivstparameterchanges.h, independent of the shared fixture
+    // declarations and uid() implementation. Windows uses COM byte order.
+    #[cfg(windows)]
+    let iid = [0x63, 0x96, 0x77, 0xa4, 0xb6, 0x0b, 0x56, 0x4a, 0xb4, 0x43, 0x84, 0xa8, 0x46, 0x6f, 0xeb, 0x9d];
+    #[cfg(not(windows))]
+    let iid = [0xa4, 0x77, 0x96, 0x63, 0x0b, 0xb6, 0x4a, 0x56, 0xb4, 0x43, 0x84, 0xa8, 0x46, 0x6f, 0xeb, 0x9d];
+    for is_out in [false, true] {
+        let mut changes = PChanges::new(is_out);
+        let this = std::ptr::addr_of_mut!(changes).cast::<c_void>();
+        let mut obj = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(((*changes.vtbl).query_interface)(this, iid_ptr(&iid), &mut obj), K_RESULT_OK);
+            assert_eq!(obj, this);
+            ((*changes.vtbl).release)(obj);
+        }
     }
 }
 

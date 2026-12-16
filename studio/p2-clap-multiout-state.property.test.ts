@@ -1,4 +1,4 @@
-// studio/p2-clap-multiout-state.property.test.ts â€” P2-D verification (native clap-host + testmulti.clap):
+// studio/p2-clap-multiout-state.property.test.ts — P2-D verification (native clap-host + testmulti.clap):
 //  1. audio-bus discovery in scan/describe (and unsupported layouts still rejected)
 //  2. multi-out: 3 stereo output buses with exact per-bus signal separation (device + bounce aux taps)
 //  3. sidechain input bus ducked by a Soundloop device.key track
