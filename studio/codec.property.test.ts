@@ -808,3 +808,19 @@ realProp("generated AAC and MP3 deliveries satisfy verified loudness, peak and t
     expect(r.timing.decodedChannels).toBe(channelCount)
     expect(codecTemps()).toEqual(before)
   }))
+
+realTest("ordinary MP3 loudness correction centers feasible positive and negative gains", async () => {
+  for (const db of [-35, -8]) {
+    const result = await encodeVerified([mono(SR * 2, 10 ** (db / 20), 440)], SR, {
+      format: "mp3", ceilingDbtp: -1, targetLufs: -16, bitrateKbps: 192,
+    })
+    const r = result.report
+    const first = r.history[0]!
+    expect(r.passed).toBe(true)
+    expect(r.attempts).toBe(2)
+    expect(r.truePeakDbtp!).toBeLessThanOrEqual(-1)
+    expect(r.integratedLufs).not.toBeNull()
+    expect(Math.abs(r.integratedLufs! - (-16))).toBeLessThanOrEqual(0.05)
+    expect(r.gainDb).toBeCloseTo(-16 - first.integratedLufs!, 2)
+  }
+})

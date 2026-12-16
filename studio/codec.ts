@@ -537,11 +537,11 @@ function estimateSourceLufs(
   return isNumber(scaled.value) ? scaled.value - boostDb : null
 }
 
-function loudnessRetryDeltaDb(measuredLufs: number, targetLufs: number): number {
+function loudnessToleranceDeltaDb(measuredLufs: number, targetLufs: number): number {
   const error = targetLufs - measuredLufs
   if (error > 0) {
     // Aim just inside the lower tolerance edge (but above the absolute gate)
-    // so tiny misses do not demand a full recentering boost near the ceiling.
+    // when gain/headroom constraints stop a centered correction.
     const aim = Math.max(targetLufs - LUFS_TOLERANCE, LOUDNESS_ABSOLUTE_GATE_LUFS) +
       LOUDNESS_RETRY_MARGIN_DB
     return aim - measuredLufs
@@ -876,19 +876,20 @@ export async function encodeVerified(
           loudMinGainDb = Math.max(loudMinGainDb, gainDb)
       }
 
-      const lufsCorrection = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
-        ? loudnessRetryDeltaDb(integratedLufs, cfg.targetLufs) : 0
       const retryMargin = Math.min(
         MAX_PEAK_RETRY_MARGIN_DB,
         PEAK_RETRY_MARGIN_DB * PEAK_RETRY_MARGIN_GROWTH ** Math.max(0, peakMissStreak - 1),
       )
       const peakCut = truePeakDbtp !== null && !truePeakOk
         ? (truePeakDbtp - cfg.ceilingDbtp) + retryMargin : 0
+      const loudnessMiss = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
       let nextGainDb: number
       if (peakCut > 0) {
         // Peak ceiling is fail-safe: never trade an over-peak deliverable for
         // loudness. When loudness is too loud, the stronger cut satisfies both.
-        const adjustment = lufsCorrection < 0 ? Math.min(lufsCorrection, -peakCut) : -peakCut
+        const loudnessCut = loudnessMiss && integratedLufs! > cfg.targetLufs!
+          ? loudnessToleranceDeltaDb(integratedLufs!, cfg.targetLufs!) : 0
+        const adjustment = loudnessCut < 0 ? Math.min(loudnessCut, -peakCut) : -peakCut
         nextGainDb = Math.min(gainDb + adjustment, maxStagedGainDb)
       } else {
         // Loudness-only retries stay inside the feasible gain bracket, the
@@ -924,8 +925,21 @@ export async function encodeVerified(
             aimBase + Math.max(0, aimHigh - aimBase) * Math.min(1, (nullLoudnessMissStreak - 1) / 2),
           )
           proposedGainDb = Math.max(aim - sourceLufs, gainDb + LOUDNESS_RETRY_MARGIN_DB)
+        } else if (loudnessMiss) {
+          // Ordinary loudness correction centers on the requested target when
+          // that gain fits the feasible range and safe headroom. Only when the
+          // target is constrained (peak/headroom, gain caps or the absolute
+          // gate) fall back to aiming just inside the tolerance edge.
+          const centered = cfg.targetLufs! > LOUDNESS_ABSOLUTE_GATE_LUFS + LOUDNESS_RETRY_MARGIN_DB
+          const toleranceDelta = loudnessToleranceDeltaDb(integratedLufs!, cfg.targetLufs!)
+          const correction = centered
+            ? cfg.targetLufs! - integratedLufs!
+            : toleranceDelta
+          const centeredProposed = gainDb + correction
+          const centerFits = centered && centeredProposed >= lo - 1e-9 && centeredProposed <= hi + 1e-9
+          proposedGainDb = gainDb + (centerFits ? correction : toleranceDelta)
         } else {
-          proposedGainDb = gainDb + lufsCorrection
+          proposedGainDb = gainDb
         }
         nextGainDb = Math.max(lo, Math.min(hi, proposedGainDb))
       }

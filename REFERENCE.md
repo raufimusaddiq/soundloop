@@ -384,9 +384,10 @@ bounded retries throws `CODEC_LUFS_UNMEASURABLE` with the last report.
 `alignmentOk`. Up to 4 attempts apply gain correction when peak/loudness limits
 are missed; the peak retry margin starts at 0.1 dB and grows 4× per consecutive peak miss up to 1 dB, while never
 trading the peak ceiling for loudness (when both peak and loudness are too loud,
-the stronger cut is applied). Measured loudness retries aim just inside the
-tolerance edge with a 0.05 dB margin (respecting the absolute measurement gate)
-rather than recentering, avoiding unnecessary gain and peak risk. Loudness-only
+the stronger cut is applied). Measured loudness retries center on the requested target when that gain fits
+the feasible bracket, staged-input/decoded-headroom caps and measurement-safe
+gate; when constrained (headroom, gain bounds or the absolute gate) they aim
+just inside the tolerance edge with a 0.05 dB margin. Loudness-only
 retries track a feasible gain bracket bounded by staged-input gain, decoded
 peak headroom, peak-failing gains and results already too loud/too quiet or
 unmeasurable, stopping early (with fewer than 4 attempts) when the bracket is
