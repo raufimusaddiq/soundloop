@@ -566,6 +566,15 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
 - `SOUNDLOOP_REGISTRY` points at a host-managed JSON catalog (see
   `studio/packages.ts`). Installation caches digest-checked artifacts, not
   arbitrary executable code. There is no hosted catalog bundled here.
+  Each `<id>/<version>` is a pointer to an immutable, digest-named object.
+  On Linux/macOS a new pointer replaces the old in one atomic rename. Windows
+  uses directory junctions, which cannot be replaced in place: first install
+  is still one rename, but re-pointing an installed version to a different
+  digest parks the old junction and moves the new one in. During that
+  millisecond-scale gap `read`, `installed` and `install` wait for it; a path
+  held from `Installed.dir` can briefly see ENOENT. A crash inside the gap
+  leaves no pointer but never touches objects; the next `install` or `ensure`
+  recreates it without downloading. Pointers are never removed recursively.
 - `engine` reports UAPMD binaries on PATH. For the built-in native plugin
   hosts use `lab`, `plugins.scan` and `plugins.list` instead.
 

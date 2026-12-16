@@ -4,14 +4,38 @@
 //
 // Cache layout (everything under cacheDir):
 //   .objects/<sha256-hex>/artifact  immutable content-addressed store, written once
-//   <id>/<version>                  symlink pointer -> ../.objects/<hex>
-//   .staging/                       unique temp dirs for staging and pointer swaps
+//   <id>/<version>                  pointer (symlink, or directory junction on Windows) -> .objects/<hex>
+//   .staging/                       unique temp entries for staging and pointer swaps
 // Activation: digest-verify -> stage object in a unique dir -> atomic object
-// rename -> atomic pointer rename. Any failure before the pointer rename leaves
-// the previously activated version untouched.
+// rename -> pointer rename. Objects are never modified or deleted by activation, so
+// any failure before the pointer rename leaves the previously activated version untouched.
+//
+// Pointer semantics, per platform (what the code actually guarantees):
+//  * POSIX: one rename() atomically replaces the symlink. A reader sees the old or the
+//    new pointer, never neither.
+//  * Windows: rename() cannot replace a directory (MoveFileEx MOVEFILE_REPLACE_EXISTING
+//    rejects directories, and a junction is one), so
+//      - creating a pointer that does not exist yet is still one atomic rename;
+//      - activating the digest a pointer already has is a no-op (no swap, no gap);
+//      - re-pointing an existing pointer is two renames: the old junction is parked at
+//        .staging/old-<unix-ms>-<uuid>, then the new one is moved in. Between them the
+//        pointer does not exist. Readers in this class (read, installed, install's cache
+//        probe) wait up to GAP_WAIT_MS while a parked pointer younger than STALE_SWAP_MS
+//        exists; anyone holding a path from `Installed.dir` outside this class can still
+//        get ENOENT in that gap and should re-resolve through read()/install().
+//      - if the second rename fails the old pointer is renamed back and the swap is
+//        retried (SWAP_ATTEMPTS, backoff), so concurrent installers converge on one
+//        pointer. A crash inside the gap leaves no pointer and a parked one: nothing is
+//        corrupted, and the next install() of that id@version rebuilds the pointer from
+//        the stored object without downloading and sweeps parked pointers older than
+//        STALE_SWAP_MS.
+//  * Pointers are only ever removed with removeLink() (unlink, then non-recursive rmdir).
+//    Never rm -r: objects are shared by every id@version with the same digest, and a
+//    recursive remove that follows a junction would delete them.
+//  * A real directory (or file) at <id>/<version> is never replaced, on any platform.
 import { createHash, randomUUID } from "node:crypto"
-import { readFileSync } from "node:fs"
-import { lstat, mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { readFileSync, readdirSync } from "node:fs"
+import { mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import { basename, dirname, join, relative, resolve } from "node:path"
 
 export interface PackageVersion {
@@ -51,9 +75,21 @@ const STAGING = ".staging"
 const OBJECTS = ".objects"
 const ARTIFACT = "artifact"
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024 // ponytail: fixed ceiling; promote to a registry field if hosts outgrow it
+// Junction pointer swaps (see header). A live swap takes milliseconds, so readers give up
+// waiting after GAP_WAIT_MS and a parked pointer older than STALE_SWAP_MS is a crash leftover.
+const SWAP_PREFIX = "old-"
+const SWAP_ATTEMPTS = 8
+const GAP_WAIT_MS = 1000
+const GAP_POLL_MS = 10
+const STALE_SWAP_MS = 5000
+// Errors a reader can see while a pointer is parked (ENOENT) or being renamed (Windows sharing violations).
+const GAP_ERRORS = new Set(["ENOENT", "EPERM", "EACCES", "EBUSY"])
 
 export const defaultPlatform = (): string =>
   process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux"
+
+/** "symlink": relative symlink, replaced atomically. "junction": absolute directory junction (Windows without Administrator/Developer Mode), replaced in two renames. */
+export type PointerStyle = "symlink" | "junction"
 
 export interface PackagesOptions {
   cacheDir: string
@@ -62,6 +98,37 @@ export interface PackagesOptions {
   offline?: boolean        // cache-only: never fetch
   fetch?: (url: string) => Promise<Uint8Array> // injectable; default uses global fetch
   maxBytes?: number        // download cap for the default fetcher only (default 256 MiB)
+  /** Pointer implementation; defaults to "junction" on Windows and "symlink" elsewhere. Forcing "junction" on another OS runs the Windows swap protocol over plain symlinks. */
+  pointers?: PointerStyle
+  /** Test seam: runs while the old pointer is parked and the new one is not yet in place. Throwing fails that swap attempt. */
+  onRetargetGap?: () => void | Promise<void>
+}
+
+class NotAPointer extends Error {}
+const errCode = (e: unknown): string | undefined => (e as NodeJS.ErrnoException | undefined)?.code
+const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4))
+const sleepSync = (ms: number): void => { Atomics.wait(sleepBuf, 0, 0, ms) }
+const settle = async (p: Promise<unknown>): Promise<void> => { try { await p } catch { /* best effort */ } }
+/** Unix-ms a parked pointer was created, or null when `name` is not one. */
+const swapStamp = (name: string): number | null => {
+  const m = /^old-(\d+)-/.exec(name)
+  return m ? Number(m[1]) : null
+}
+
+/**
+ * Remove a symlink or junction itself, never what it points at. Non-recursive by
+ * construction (unlink, then rmdir on platforms that need it for directory links), and it
+ * refuses anything that is not a link, so a pointer can never be used to delete the object
+ * behind it. A missing path is not an error.
+ */
+export async function removeLink(path: string): Promise<void> {
+  try { await readlink(path) } catch (e) {
+    if (errCode(e) === "ENOENT") return
+    throw e // EINVAL: a real file or directory; leave it alone
+  }
+  try { await unlink(path); return } catch (e) { if (errCode(e) === "ENOENT") return }
+  try { await rmdir(path) } catch (e) { if (errCode(e) !== "ENOENT") throw e }
 }
 
 export class Packages {
@@ -71,15 +138,20 @@ export class Packages {
   readonly #offline: boolean
   readonly #fetch: (url: string) => Promise<Uint8Array>
   readonly #max: number
+  readonly #links: PointerStyle
+  readonly #onGap: (() => void | Promise<void>) | undefined
 
   constructor(o: PackagesOptions) {
     if (!o.cacheDir) throw Error("cacheDir required")
     if (o.maxBytes !== undefined && !(o.maxBytes > 0)) throw Error("maxBytes must be positive")
+    if (o.pointers !== undefined && o.pointers !== "symlink" && o.pointers !== "junction") throw Error(`unknown pointer style: ${String(o.pointers)}`)
     this.#cache = o.cacheDir
     this.#registry = o.registry ?? {}
     this.#platform = o.platform ?? defaultPlatform()
     this.#offline = o.offline ?? false
     this.#max = o.maxBytes ?? MAX_ARTIFACT_BYTES
+    this.#links = o.pointers ?? (process.platform === "win32" ? "junction" : "symlink")
+    this.#onGap = o.onRetargetGap
     this.#fetch = o.fetch ?? (async (url: string) => {
       const r = await globalThis.fetch(url, { redirect: "error" }) // a redirect means the URL moved; fail loudly
       if (!r.ok) throw Error(`fetch failed: ${r.status} ${url}`)
@@ -125,9 +197,43 @@ export class Packages {
   }
   list(): RegistryEntry[] { return this.search("") }
 
+  /**
+   * True while a junction re-point is (recently) in flight: a parked pointer younger than
+   * STALE_SWAP_MS exists. Never true for symlink pointers, which are replaced atomically.
+   */
+  #swapping(): boolean {
+    if (this.#links !== "junction") return false
+    try {
+      const now = Date.now()
+      return readdirSync(join(this.#cache, STAGING)).some(n => { const t = swapStamp(n); return t !== null && now - t <= STALE_SWAP_MS })
+    } catch { return false }
+  }
+
+  /** Run a pointer read; a failure that looks like the re-point gap is retried until the swap ends or GAP_WAIT_MS passes. */
+  async #pointerRead<T>(op: () => Promise<T>): Promise<T> {
+    const until = Date.now() + GAP_WAIT_MS
+    for (;;) {
+      try { return await op() } catch (e) {
+        if (!GAP_ERRORS.has(errCode(e) ?? "") || Date.now() >= until || !this.#swapping()) throw e
+        await sleep(GAP_POLL_MS)
+      }
+    }
+  }
+  #pointerReadSync<T>(op: () => T): T {
+    const until = Date.now() + GAP_WAIT_MS
+    for (;;) {
+      try { return op() } catch (e) {
+        if (!GAP_ERRORS.has(errCode(e) ?? "") || Date.now() >= until || !this.#swapping()) throw e
+        sleepSync(GAP_POLL_MS)
+      }
+    }
+  }
+
   /** Packages present in the cache, as lock entries for Score.packages. */
   async installed(): Promise<LockEntry[]> {
     const out: LockEntry[] = []
+    // A pointer parked mid-swap is absent from the directory listing, so let in-flight swaps finish first.
+    for (const until = Date.now() + GAP_WAIT_MS; this.#swapping() && Date.now() < until;) await sleep(GAP_POLL_MS)
     let ids: string[]
     try { ids = await readdir(this.#cache) } catch { return out }
     for (const id of ids) {
@@ -136,11 +242,14 @@ export class Packages {
       try { versions = await readdir(join(this.#cache, id)) } catch { continue }
       for (const version of versions) {
         try {
-          const hex = basename(await readlink(join(this.#cache, id, version)))
-          const hash = `sha256-${hex}`
-          if (!INTEGRITY.test(hash)) continue
-          await readFile(join(this.#cache, id, version, ARTIFACT)) // the pointer must resolve
-          out.push({ id, version, hash })
+          const ptr = join(this.#cache, id, version)
+          const hex = await this.#pointerRead(async () => {
+            const h = basename(await readlink(ptr))
+            if (!INTEGRITY.test(`sha256-${h}`)) return null
+            await readFile(join(ptr, ARTIFACT)) // the pointer must resolve
+            return h
+          })
+          if (hex !== null) out.push({ id, version, hash: `sha256-${hex}` })
         } catch { /* legacy dir, dangling pointer or partial: not installed */ }
       }
     }
@@ -171,10 +280,12 @@ export class Packages {
   /** Cache hit iff the version pointer resolves to an object that re-hashes to the pinned integrity. */
   async #cached(dir: string, id: string, v: PackageVersion): Promise<Installed | null> {
     try {
-      const hex = basename(await readlink(dir))
-      if (hex !== v.integrity.slice(7)) return null
-      const bytes = await readFile(join(dir, ARTIFACT))
-      if (createHash("sha256").update(bytes).digest("hex") !== hex) return null
+      const bytes = await this.#pointerRead(async () => {
+        const hex = basename(await readlink(dir))
+        if (hex !== v.integrity.slice(7)) return null
+        return readFile(join(dir, ARTIFACT))
+      })
+      if (!bytes || createHash("sha256").update(bytes).digest("hex") !== v.integrity.slice(7)) return null
       return this.#installed(id, v, dir, true)
     } catch { return null }
   }
@@ -196,11 +307,15 @@ export class Packages {
     return out
   }
 
-  /** Verified artifact bytes of a locked package: the cache object must re-hash to the lock's pinned digest. */
+  /**
+   * Verified artifact bytes of a locked package: the cache object must re-hash to the lock's pinned digest.
+   * Synchronous: with junction pointers it blocks (at most GAP_WAIT_MS) while a re-point is in flight.
+   */
   read(lock: LockEntry): Uint8Array {
     if (!ID.test(lock.id) || !VERSION.test(lock.version) || !INTEGRITY.test(lock.hash)) throw Error(`bad package lock ${lock.id}@${lock.version}`)
     let bytes: Uint8Array
-    try { bytes = readFileSync(join(this.#cache, lock.id, lock.version, ARTIFACT)) } catch { throw Error(`package not installed: ${lock.id}@${lock.version}`) }
+    const file = join(this.#cache, lock.id, lock.version, ARTIFACT)
+    try { bytes = this.#pointerReadSync(() => readFileSync(file)) } catch { throw Error(`package not installed: ${lock.id}@${lock.version}`) }
     if (createHash("sha256").update(bytes).digest("hex") !== lock.hash.slice(7)) throw Error(`package ${lock.id}@${lock.version} does not match its pinned digest`)
     return bytes
   }
@@ -233,42 +348,88 @@ export class Packages {
     }
   }
 
-  /** Never replace an unrelated directory or remove a concurrent writer's object. */
+  /**
+   * Point <id>/<version> at the object `hex`. Never replaces an unrelated directory, never
+   * removes an object, and never removes anything recursively (see the header for the
+   * per-platform guarantees).
+   */
   async #activate(id: string, v: PackageVersion, hex: string): Promise<void> {
     const ptr = join(this.#cache, id, v.version)
     await mkdir(join(this.#cache, id), { recursive: true })
     await mkdir(join(this.#cache, STAGING), { recursive: true })
     const tmp = join(this.#cache, STAGING, `lnk-${randomUUID()}`)
     const target = join(this.#cache, OBJECTS, hex)
-    if (process.platform === "win32") {
+    if (this.#links === "junction") {
       // Directory junctions work on Windows without Administrator/Developer Mode.
       await symlink(resolve(target), tmp, "junction")
-      let backup: string | null = null
-      try {
-        try {
-          await lstat(ptr)
-          backup = join(this.#cache, STAGING, `old-${randomUUID()}`)
-          await rename(ptr, backup)
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e
-        }
-        await rename(tmp, ptr)
-      } catch (e) {
-        if (backup) {
-          try { await rename(backup, ptr) } catch { /* best effort restore */ }
-        }
-        await rm(tmp, { recursive: true, force: true })
+      try { await this.#retarget(ptr, tmp, hex) } catch (e) {
+        await settle(removeLink(tmp)) // the junction only; its target is the shared object
         throw e
       }
-      if (backup) await rm(backup, { recursive: true, force: true })
       return
     }
     await symlink(relative(dirname(ptr), target), tmp)
     try {
       await rename(tmp, ptr)
     } catch (e) {
-      await rm(tmp, { force: true })
+      await settle(removeLink(tmp))
       throw e
+    }
+  }
+
+  /** The object hex `ptr` points at, null if there is no pointer; throws for anything that is not a link. */
+  async #pointerHex(ptr: string): Promise<string | null> {
+    try { return basename(await readlink(ptr)) } catch (e) {
+      if (errCode(e) === "ENOENT") return null
+      if (errCode(e) === "EINVAL") throw new NotAPointer(`refusing to replace ${ptr}: not a package pointer`)
+      throw e
+    }
+  }
+
+  /**
+   * Windows pointer activation: see the header. `tmp` is a ready junction to the object. It
+   * is consumed (moved to `ptr`) on success and left for the caller to remove otherwise.
+   * Every iteration re-reads the pointer, so racing installers converge instead of failing.
+   */
+  async #retarget(ptr: string, tmp: string, hex: string): Promise<void> {
+    const staging = join(this.#cache, STAGING)
+    let last: unknown = Error(`could not activate ${ptr}`)
+    for (let attempt = 0; attempt < SWAP_ATTEMPTS; attempt++) {
+      if (attempt) await sleep(Math.min(5 * 2 ** attempt, 100) + Math.floor(Math.random() * 5))
+      let cur: string | null
+      try { cur = await this.#pointerHex(ptr) } catch (e) { if (e instanceof NotAPointer) throw e; last = e; continue }
+      if (cur === hex) { await settle(removeLink(tmp)); break } // already active: nothing to swap, no gap
+      if (cur === null) {
+        try { await rename(tmp, ptr); break } catch (e) { last = e; continue } // lost a race or transient: re-read
+      }
+      // A different pointer exists and cannot be replaced in one rename: park it, move the new one in.
+      const parked = join(staging, `${SWAP_PREFIX}${Date.now()}-${randomUUID()}`)
+      try { await rename(ptr, parked) } catch (e) { last = e; continue }
+      try {
+        await this.#onGap?.()
+        await rename(tmp, ptr)
+      } catch (e) {
+        last = e
+        await settle(rename(parked, ptr)) // fails harmlessly if another installer already re-created the pointer
+        await settle(removeLink(parked))
+        continue
+      }
+      await settle(removeLink(parked))
+      break
+    }
+    // Out of attempts is still success if a concurrent installer activated the same digest.
+    if ((await this.#pointerHex(ptr).catch(() => null)) !== hex) throw last
+    await settle(removeLink(tmp)) // no-op once tmp was moved into place
+    await settle(this.#sweepStale())
+  }
+
+  /** Remove parked pointers left behind by a crash inside a swap (links only; objects are untouched). */
+  async #sweepStale(): Promise<void> {
+    const staging = join(this.#cache, STAGING)
+    const now = Date.now()
+    for (const n of await readdir(staging)) {
+      const t = swapStamp(n)
+      if (t !== null && now - t > STALE_SWAP_MS) await settle(removeLink(join(staging, n)))
     }
   }
 

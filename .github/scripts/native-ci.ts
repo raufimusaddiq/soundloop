@@ -1,11 +1,18 @@
 // .github/scripts/native-ci.ts — cross-platform CI checks for the native toolchain and
 // the standalone CLI. Usage:
-//   bun .github/scripts/native-ci.ts toolchain [--expect built|no-cxx]
+//   bun .github/scripts/native-ci.ts toolchain [--expect built|no-cxx|any] [--compiler gcc|clang|msvc|default]
 //   bun .github/scripts/native-ci.ts standalone <path-to-compiled-soundloop>
+//
+// toolchain asserts WHICH compiler was picked, not just that one was: `SOUNDLOOP_COMPILER` only
+// *prefers* a toolchain (detectCompiler() falls back when it is missing), so a job that asks for
+// msvc must fail, not quietly build with the MinGW gcc that Windows runners have on PATH.
+// --compiler defaults to $SOUNDLOOP_COMPILER; "default" (or unset) means "the documented
+// default order": gcc, then MSVC (Windows) / clang / cc.
+// --expect any reports the VST3 status without enforcing it.
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { buildPlugins, detectCompiler, detectCxxCompiler } from "../../studio/plugins/build.ts"
+import { buildPlugins, detectCompiler, detectCxxCompiler, type CompilerToolchain } from "../../studio/plugins/build.ts"
 
 const [mode, ...rest] = process.argv.slice(2)
 
@@ -15,19 +22,49 @@ function fail(msg: string): never {
   throw new CiFailure(msg)
 }
 
+type Kind = CompilerToolchain["kind"]
+const KINDS: readonly string[] = ["gcc", "clang", "msvc"]
+
+function flag(name: string): string | undefined {
+  const i = rest.indexOf(name)
+  if (i < 0) return undefined
+  return rest[i + 1] ?? fail(`${name} needs a value`)
+}
+
+/** The toolchain the job asked for, or "default" for the built-in detection order. */
+function wantedKind(): Kind | "default" {
+  const raw = (flag("--compiler") ?? process.env.SOUNDLOOP_COMPILER ?? "").trim().toLowerCase()
+  if (raw === "" || raw === "default") return "default"
+  return KINDS.includes(raw) ? (raw as Kind) : fail(`unknown compiler "${raw}" (use ${KINDS.join(" | ")} | default)`)
+}
+
+/** What detection must pick with no override. Deliberately restates the documented order instead of calling detectCompiler(). */
+function defaultKind(): Kind {
+  if (Bun.which("gcc")) return "gcc"
+  if (process.platform === "win32") return "msvc" // MSVC is probed (vswhere/vcvars) before clang on Windows
+  return Bun.which("clang") ? "clang" : "gcc" // plain `cc` is reported as gcc
+}
+
 function toolchain(): void {
-  const i = rest.indexOf("--expect")
-  const expect = i >= 0 ? rest[i + 1] : "built"
+  const expect = flag("--expect") ?? "built"
+  if (expect !== "built" && expect !== "no-cxx" && expect !== "any") fail(`unknown --expect "${expect}"`)
+  const want = wantedKind()
   const tc = detectCompiler()
   const cxx = detectCxxCompiler()
+  console.log(`requested:    ${want}${process.env.SOUNDLOOP_COMPILER ? ` (SOUNDLOOP_COMPILER=${process.env.SOUNDLOOP_COMPILER})` : ""}`)
   console.log(`C compiler:   ${tc ? `${tc.kind} ${tc.bin}` : "none"}`)
   console.log(`C++ compiler: ${cxx ? `${cxx.kind} ${cxx.bin}` : "none"}`)
   if (!tc) fail("no C compiler detected")
+  const must = want === "default" ? defaultKind() : want
+  if (tc.kind !== must) fail(`expected the ${want === "default" ? "default" : "requested"} ${must} toolchain, detection chose ${tc.kind} (${tc.bin})`)
+  // MSVC cl.exe compiles both languages, so C and C++ must be the very same toolchain (same vcvars environment).
+  if (tc.kind === "msvc" && expect !== "no-cxx" && (cxx?.kind !== "msvc" || cxx.bin !== tc.bin)) fail(`MSVC C++ must be cl.exe itself, got ${cxx ? `${cxx.kind} ${cxx.bin}` : "none"}`)
+  if (tc.kind === "msvc" && !tc.env) console.log("note: cl.exe was already on PATH with INCLUDE/LIB set (no vswhere/vcvars probe needed)")
   const dir = mkdtempSync(join(tmpdir(), "soundloop-ci-toolchain-"))
   try {
     const b = buildPlugins({ cacheDir: join(dir, "build"), log: (l) => console.log(l) })
     console.log(`VST3: ${b.vst3Status}${b.vst3Error ? `\n${b.vst3Error}` : ""}`)
-    if (b.vst3Status !== expect) fail(`expected VST3 status "${expect}", got "${b.vst3Status}"`)
+    if (expect !== "any" && b.vst3Status !== expect) fail(`expected VST3 status "${expect}", got "${b.vst3Status}"`)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
