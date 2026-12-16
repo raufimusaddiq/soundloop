@@ -75,12 +75,36 @@ propTest("fresh-vs-cached-WAV-and-restored-take-through-MCP", { maxRuns: 3 }, pr
       expect(checked).toMatchObject({ job: first.job, id: first.id,
         verification: { identical: true, warmId: first.id, coldId: first.id } })
       const audio = first.id
-      expect(await call("diagnose", { audio })).toMatchObject({ source: audio, report: expect.any(Object) })
+      const diagnosis = await call("diagnose", { audio }) as {
+        source: string; report: { evidence: unknown[]; thresholds: Record<string, unknown>
+          welch: { psdDbfs?: number[]; windowSize: number; hopSize: number; segments: number; binHz: number; psdFloorDbfs: number; method: string } }
+      }
+      expect(diagnosis.source).toBe(audio)
+      expect(diagnosis.report.evidence.length).toBeGreaterThan(0)
+      expect(Object.keys(diagnosis.report.thresholds).length).toBeGreaterThan(0)
+      expect(diagnosis.report.welch.windowSize).toBeGreaterThan(0)
+      expect(diagnosis.report.welch.hopSize).toBeGreaterThan(0)
+      expect(diagnosis.report.welch.segments).toBeGreaterThan(0)
+      expect(diagnosis.report.welch.method).toContain("Welch")
+      expect(diagnosis.report.welch.psdDbfs).toBeUndefined()
+      const spectrum = await call("diagnose", { audio, includeSpectrum: true }) as
+        { report: { welch: { windowSize: number; psdDbfs: number[] } } }
+      expect(spectrum.report.welch.psdDbfs).toHaveLength(spectrum.report.welch.windowSize / 2 + 1)
       const bypass = await call("denoise", { audio, strength: 0 })
       expect(bypass.id).toBe(audio)
-      const take = await call("denoise", { audio, strength: 0.4 })
+      const take = await call("denoise", { audio, strength: 0.4 }) as {
+        source: string; id: string; name: string
+        report: { welch: { psdDbfs?: number[] }; processing: { bypassed: boolean; rmsBeforeDbfs: number | null; rmsAfterDbfs: number | null } }
+      }
       expect(take.source).toBe(audio)
       expect(take.id).not.toBe(audio)
+      expect(take.report.welch.psdDbfs).toBeUndefined()
+      expect(take.report.processing.bypassed).toBe(false)
+      expect(take.report.processing.rmsBeforeDbfs).not.toBeNull()
+      const takeSpectrum = await call("denoise", { audio, strength: 0.4, includeSpectrum: true }) as
+        { id: string; report: { welch: { windowSize: number; psdDbfs: number[] } } }
+      expect(takeSpectrum.id).toBe(take.id)
+      expect(takeSpectrum.report.welch.psdDbfs).toHaveLength(takeSpectrum.report.welch.windowSize / 2 + 1)
       expect(project.head()).toBe(revision)
       const bytes = readFileSync(join(project.dir, take.name as string))
       expect(decodeWav(bytes).channels[0].length).toBe(untilFrame)
@@ -92,6 +116,7 @@ propTest("fresh-vs-cached-WAV-and-restored-take-through-MCP", { maxRuns: 3 }, pr
       expect(readFileSync(join(project.dir, "assets", take.id as string)).equals(bytes)).toBe(true)
       expect(project.read().tracks).toEqual(project.read(revision).tracks)
       expect(await call("diagnose", { audio: take.id })).toMatchObject({ source: take.id, report: expect.any(Object) })
+      await expect(call("diagnose", { audio, includeSpectrum: "yes" })).rejects.toThrow()
       await expect(call("asset.adopt", { audio: take.id, base: saved.revision, requestId: "adopt-2" }))
         .rejects.toThrow(/already in the library/)
     } finally { cleanup() }
@@ -109,6 +134,7 @@ test("baku ZIP carries aligned float stems, verified ops/cues and never reuses o
     const firstStems = first.stems as { id: string; tap: string; role: string; source: string; filename: string;
       sha256: string; samples: number; pictureFrames: number; timecode: string; at: number }[]
     expect(firstStems.map(s => s.tap)).toEqual(["music", "dialogue"])
+    expect(firstStems[0]!.at).toBe(240240)
     expect(first.files).toEqual(firstStems.map(s => s.source))
     const firstZip = readZip(readFileSync(join(project.dir, first.name as string)))
     assertSafeZipPaths(firstZip)
@@ -208,6 +234,37 @@ test("baku ZIP carries aligned float stems, verified ops/cues and never reuses o
   } finally { cleanup() }
 }, 60000)
 
+test("baku cue sheet uses absolute 24/1 placement and emits nonempty section cues", async () => {
+  const source = `return {
+    version:1,bpm:300,
+    sections:[{startBar:1,role:"intro",name:"Open"},{startBar:2,role:"hook"}],
+    patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:3840,pitch:60,velocity:90}]}],
+    tracks:[{id:"music",name:"Music",clips:[{pattern:"p",at:0,repeats:2,transpose:0}]}]
+  }`
+  const { call, project, cleanup } = await sessionForTest(source)
+  try {
+    const result = await call("baku", { fps: "24/1", startTimecode: "00:00:05:00", maxSeconds: 1 })
+    expect(result.frames).toBe(48000)
+    const zip = readZip(readFileSync(join(project.dir, result.name as string)))
+    assertSafeZipPaths(zip)
+    const cues = zipJson(zip, "cues.json") as {
+      fps: string; startTimecode: string; endTimecode: string; frames: number; samples: number
+      stems: { at: number; timecode: string; samples: number }[]
+      cues: { startBar: number; sample: number; frame: number; timecode: string }[]
+      markers: { startBar: number; sample: number; frame: number; timecode: string }[]
+    }
+    expect(cues.fps).toBe("24/1")
+    expect(cues.startTimecode).toBe("00:00:05:00")
+    expect(cues.endTimecode).toBe("00:00:06:00")
+    expect(cues.samples).toBe(48000)
+    expect(cues.stems[0]).toMatchObject({ at: 240000, samples: 48000, timecode: "00:00:05:00" })
+    expect(cues.cues.length).toBeGreaterThanOrEqual(2)
+    expect(cues.cues).toEqual(cues.markers)
+    expect(cues.cues[0]).toMatchObject({ startBar: 1, sample: 240000, frame: 120, timecode: "00:00:05:00" })
+    expect(cues.cues[1]).toMatchObject({ startBar: 2, sample: 278400, frame: 139, timecode: "00:00:05:19" })
+  } finally { cleanup() }
+}, 60000)
+
 test("artifact-path resolves compressed and handoff extensions only for safe IDs", async () => {
   const { root, session, project, cleanup } = await sessionForTest()
   try {
@@ -241,7 +298,16 @@ encodeTest("encode publishes verified m4a/mp3 artifacts with source IDs and reso
       expect(result.name).toBe(`exports/${result.id}.${ext}`)
       expect(typeof result.size).toBe("number")
       expect(result.size as number).toBeGreaterThan(0)
-      expect(typeof result.report).toBe("object")
+      const report = result.report as {
+        passed: boolean; attempts: number; lufsToleranceLu: number
+        timing: { ok: boolean; maxPaddingFrames: number }
+      }
+      expect(report.passed).toBe(true)
+      expect(report.attempts).toBeGreaterThanOrEqual(1)
+      expect(report.attempts).toBeLessThanOrEqual(4)
+      expect(report.lufsToleranceLu).toBe(0.5)
+      expect(report.timing.ok).toBe(true)
+      expect(report.timing.maxPaddingFrames).toBe(ext === "m4a" ? 2048 : 2304)
       const file = join(project.dir, result.name as string)
       expect(existsSync(file)).toBe(true)
       expect(readFileSync(file).length).toBe(result.size as number)
@@ -252,6 +318,65 @@ encodeTest("encode publishes verified m4a/mp3 artifacts with source IDs and reso
       expect(cli.exitCode).toBe(0)
       expect(cli.stdout.toString().trim()).toBe(file)
     }
+  } finally { cleanup() }
+}, 60000)
+
+test("host block cache reuses prefixes, restores state after late edit and stays out of verifyCache cold", async () => {
+  const { host, call, project, revision, cleanup } = await sessionForTest(`return {
+    version:1,bpm:120,patterns:[],tracks:[{id:"main",name:"Main",clips:[]}]
+  }`)
+  try {
+    const n = 60000
+    const left = new Float32Array(n), right = new Float32Array(n)
+    for (let i = 0; i < n; i++) {
+      const env = 0.04 + 0.4 * (0.5 + 0.5 * Math.sin(i / 2100)) ** 2
+      left[i] = env * (Math.sin(i * 0.061) + 0.35 * Math.sin(i * 0.47))
+      right[i] = env * (Math.cos(i * 0.053) + 0.35 * Math.sin(i * 0.39))
+    }
+    const wav = encodeWav([left, right], 48000, "float32")
+    const asset = sha256(wav)
+    const withAsset = importAsset(project, wav, {}, revision, "block-asset")
+    const c1 = { id: "c1", asset, anchor: { frame: 0 }, sourceStartFrame: 0, sourceEndFrame: 40000 }
+    const t2 = (gainDb: number) => ({ id: "c2", asset, anchor: { frame: 49200 }, sourceStartFrame: 0, sourceEndFrame: 10000, gainDb })
+    const track = (gainDb: number) => ({ kind: "track" as const, id: "a", name: "A", clips: [], audioClips: [c1, t2(gainDb)] })
+    const setup = await call("edit", {
+      base: withAsset, requestId: "block-setup", remove: [{ kind: "track", id: "main" }],
+      replace: [
+        { kind: "device", id: "g", type: "stock.gain", params: { trimDb: 1, width: 1.2 } },
+        { kind: "chain", id: "ch", owner: "a", order: ["g"] },
+        track(0),
+      ],
+    })
+
+    const first = await call("bounce", { untilFrame: 50000 })
+    const firstStats = first.blockCache as Record<string, number | string>
+    expect(firstStats).toMatchObject({ lifetime: "host", budget: 16 * 1024 * 1024,
+      blockHits: 0, blockMisses: 3, stateRestores: 0, stateFallbacks: 0, unsupported: 0 })
+    expect(firstStats.residentBytes as number).toBeGreaterThan(0)
+    expect(firstStats.cachedBlocks).toBe(3)
+    expect(firstStats.cachedStates).toBe(3)
+
+    const late = await call("edit", { base: setup.revision, requestId: "block-late", replace: [track(-3)] })
+    const warm = await call("bounce", { untilFrame: 50000 })
+    expect(warm.id).not.toBe(first.id)
+    const warmStats = warm.blockCache as Record<string, number | string>
+    expect(warmStats).toMatchObject({ blockHits: 2, blockMisses: 4, stateRestores: 1,
+      stateFallbacks: 0, unsupported: 0, hitFrames: 2 * 24576 })
+
+    const verifiedEdit = await call("edit", { base: late.revision, requestId: "block-late-2", replace: [track(-6)] })
+    expect(verifiedEdit.revision).toBe(project.head())
+    const before = (await host.call("lab", {}) as { blockCache: Record<string, number> }).blockCache
+    const checked = await call("bounce", { untilFrame: 50000, verifyCache: true })
+    expect(checked.verification).toMatchObject({ identical: true,
+      warmId: checked.id, coldId: checked.id })
+    const after = (await host.call("lab", {}) as { blockCache: Record<string, number> }).blockCache
+    expect(after.blockHits! - before.blockHits!).toBe(2)
+    expect(after.blockMisses! - before.blockMisses!).toBe(1)
+    expect(after.stateRestores! - before.stateRestores!).toBe(1)
+    expect(after.stateFallbacks! - before.stateFallbacks!).toBe(0)
+    expect(after.unsupported! - before.unsupported!).toBe(0)
+    expect(after.hitFrames! - before.hitFrames!).toBe(2 * 24576)
+    expect(checked.blockCache).toEqual(after)
   } finally { cleanup() }
 }, 60000)
 
@@ -269,6 +394,7 @@ test("invalid delivery requests fail before publishing files or moving head", as
     await expect(call("baku", { tracks: ["keys", "keys"], maxSeconds: 0.2 })).rejects.toThrow()
     await expect(call("baku", { roles: { keys: "music" }, maxSeconds: 0.2 })).rejects.toThrow()
     await expect(call("baku", { roles: { master: "bogus" }, maxSeconds: 0.2 })).rejects.toThrow()
+    await expect(call("baku", { fps: "24/1", startTimecode: "00:00:05;00", maxSeconds: 0.2 })).rejects.toThrow(/drop-frame/)
     await expect(call("bounce", { untilFrame: 48000, verifyCache: "yes" })).rejects.toThrow()
     expect(files()).toEqual(before)
     expect(project.head()).toBe(revision)

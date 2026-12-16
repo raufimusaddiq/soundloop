@@ -316,14 +316,18 @@ windows, even on older verified files. A DC offset alone is advisory.
 **Diagnose and denoise.** `diagnose` and `denoise` accept an exported WAV ID
 or a library asset digest; bytes are SHA-256 verified before analysis.
 `diagnose` returns an advisory `report` (clipping, DC, noise floor and tonal
-candidates) with the original `source` ID. A sustained musical note can
-resemble hum, so compare quiet and active passages before acting. `denoise`
-runs adaptive spectral reduction on mono/stereo audio: `strength` 0..1
-(0 bypasses; the output is the matching float32 WAV), optional `floorDb`
-bounds attenuation. It writes a new float32 WAV artifact (`source`, `id`,
-`name`, `frames`, `sampleRate`, `report`) without changing the score or
-source. Listen to both at matched level and check attacks, tails and quiet
-words. `asset.adopt` adds an exported WAV ID (verified, exported-only) to the
+candidates) with the original `source` ID. Evidence, thresholds and Welch
+metadata are included by default; the raw `report.welch.psdDbfs` bins are
+omitted unless `includeSpectrum:true` (on `diagnose` or `denoise`). A
+sustained musical note can resemble hum, so compare quiet and active passages
+before acting. `denoise` runs adaptive spectral reduction on mono/stereo
+audio: `strength` 0..1 (0 bypasses; the output is the matching float32 WAV),
+optional `floorDb` bounds attenuation. It writes a new float32 WAV artifact
+(`source`, `id`, `name`, `frames`, `sampleRate`, `report`) without changing
+the score or source. The diagnosis fields in a denoise report concern the
+INPUT; `report.processing` reports what denoising changed. Run `diagnose` on
+the new output ID for after diagnostics. Listen to both at matched level and
+check attacks, tails and quiet words. `asset.adopt` adds an exported WAV ID (verified, exported-only) to the
 session library as a content-addressed asset using `base` and `requestId`;
 repeating the same request is idempotent, an asset already in the library is
 rejected, and existing clips are untouched. Point selected clips at the new
@@ -331,41 +335,84 @@ digest with `edit`.
 
 **Compressed copies.** `encode` takes a WAV or asset ID, `format` (`aac`
 produces `.m4a`, `mp3` produces `.mp3`), required `ceilingDbtp` and optional
-`targetLufs` and `bitrateKbps`. It uses local FFmpeg (`SOUNDLOOP_FFMPEG` or
-`PATH`), measures the decoded candidate and publishes only bytes that meet
-the ceiling and optional loudness target. The result carries the original
-`source`, compressed artifact `id`/`name`, `size` and `report`. A compressed
-file does not satisfy or advance the WAV delivery checks; verify decoded
-measurements separately because encoding changes peaks and loudness.
-`artifact-path` resolves `wav`, `mid`, `svg`, `png`, `json`, `dawproject`,
-`m4a`, `mp3` and `zip` artifacts.
+`targetLufs` and `bitrateKbps`. FFmpeg is optional locally: the host looks
+for `SOUNDLOOP_FFMPEG` or `PATH` at call time and without a binary `encode`
+fails with recoverable `FFMPEG_UNAVAILABLE` without publishing anything.
+Each FFmpeg invocation has a 15 s timeout; set `SOUNDLOOP_FFMPEG_TIMEOUT_MS`
+to an integer from 50 to 300000 ms to override it. The encoder decodes the
+candidate and verifies sample rate/channels, decoded true peak against
+`ceilingDbtp`, integrated loudness within ±0.5 LU of `targetLufs` when
+requested, and codec padding: decoded frames must be at least the source
+length and no more than 2048 frames longer for AAC or 2304 longer for MP3
+(truncation fails). Up to 4 attempts apply gain correction when limits are
+missed; if limits remain unmet it throws `CODEC_LIMITS_UNMET` without
+returning bytes. Supported sample rates are AAC 7350–96000 Hz and MP3
+8000–48000 Hz (the standard rates listed by `SUPPORTED_SAMPLE_RATES`);
+bitrate defaults to 192 kbps. The result carries the original `source`,
+compressed artifact `id`/`name`, `size` and `report` (attempts/history,
+decoded loudness/peak, timing/padding and checks). A compressed file does
+not satisfy or advance the WAV delivery checks; verify decoded measurements
+separately because encoding changes peaks and loudness. `artifact-path`
+resolves `wav`, `mid`, `svg`, `png`, `json`, `dawproject`, `m4a`, `mp3` and
+`zip` artifacts.
 
 **Baku handoff.** `baku` renders one aligned 48 kHz stereo float32 pass.
 Omit `tracks` for the master tap, or supply distinct track IDs for post-fader
 track taps (no downstream buses, returns or master; max 256 MiB of stems).
-Optional `fps` is a rational such as `24000/1001` (default `24/1`);
-`startTimecode` (`HH:MM:SS:FF`, `;` for drop-frame) is the absolute
-timeline position of sample zero (it sets `stem.at` and all cue timecodes);
-`roles` maps selected IDs to `music` (default), `dialogue`, `ambience` or
-`sfx`; `maxSeconds` caps the window. The ZIP contains safe, unique
-content-digest stem paths (`sl-<index>-<sha256>.wav`), `ops.json` (an array
-of `stem.set` operations with the same `source` names and verified `sha256`,
-and no Baku `media` field, so applying registers new media and leaves older
-Baku media intact) and `cues.json` (the full cue sheet with `files`,
-original input track IDs and preserved per-stem metadata in `stems[]`, each
-with matching `source`/`filename` and added `sha256`, plus package
-attributions). Extract the archive inside the Baku project and apply with
+Optional `fps` is a rational such as `24000/1001` (default `24/1`).
+`startTimecode` (`HH:MM:SS:FF`) is the absolute timeline position of sample
+zero and sets `stem.at` and all cue timecodes; SMPTE drop-frame with `;` is
+only valid at fractional 29.97 (`30000/1001`) or 59.94 (`60000/1001`), not
+at integer rates or other fractions. `roles` maps selected IDs to `music`
+(default), `dialogue`, `ambience` or `sfx`; `maxSeconds` caps the window.
+The ZIP contains safe, unique content-digest stem paths
+(`sl-<index>-<sha256>.wav`), `ops.json` (an array of `stem.set` operations
+with the same `source` names and verified `sha256`, and no Baku `media`
+field) and `cues.json` (the full cue sheet with `files`, original input
+track IDs and preserved per-stem metadata in `stems[]`, each with matching
+`source`/`filename` and added `sha256`, plus package attributions). Extract
+the archive inside the Baku project and apply with
 `ba edit apply --ops @ops.json` using the current Baku revision and a fresh
-request ID; the Baku CLI accepts `--ops @ops.json`. The tool result returns
-the manifest `stems` and `files` alongside the archive ID.
+request ID; the Baku CLI accepts `--ops @ops.json`. Applying `stem.set`
+replaces any existing stem/cue with the same stem `id` in the active
+timeline and leaves other cues alone; Baku resolves each source through its
+content-addressed blob store, so older media blobs are not overwritten. The
+tool result returns the manifest `stems` and `files` alongside the archive
+ID.
 
 **Cache verification.** `bounce` with `verifyCache:true` first rejects live
 plugins not positively marked deterministic (freeze the tracks or use a
-single-pass tool), renders through the normal scheduler and stem cache, then
-renders an independent uncached pass and compares encoded bytes. The result
-adds `verification: {identical: true, warmId, coldId}`. A mismatch throws
+single-pass tool), renders through the normal scheduler, stem cache and
+block cache, then renders an independent pass with no scheduler, stem or
+block cache and compares encoded bytes. The result adds
+`verification: {identical: true, warmId, coldId}`. A mismatch throws
 `RENDER_MISMATCH` and publishes no WAV; without `verifyCache` no extra render
 runs.
+
+**Stateful block reuse cache.** A persistent `Soundloop` host keeps a private
+16 MiB (`16 * 1024 * 1024` bytes) LRU block cache in memory. The cache is
+host-wide and survives renders and sessions in that host; a new CLI process
+or host starts empty, so persistent MCP/computer-use hosts benefit while
+separate CLI invocations do not share it. Reuse is limited to 24576-sample
+chunks (96 renderer blocks of 256 frames) of a supported track: a
+non-frozen, audio-only track (no MIDI clips, at least one unmuted audio clip)
+whose insert chain contains at least one insert from `stock.gain`,
+`stock.eq`, `stock.filter`, `stock.bitcrusher` or `stock.gate`—and only those
+effects, all with exact state snapshots—with no incoming output edge, no
+sends or sidechain routing, no sidechain key, no automation on the track or
+its inserts, and no plugins/DSL/other FX. Prefix chunks are reused only for
+the same render window (`fromFrame`/`untilFrame`); a changed window, an edit
+inside an earlier chunk, an unsupported node, or a missing state snapshot
+falls back to the ordinary render path (stopping prefix reuse for that
+node). Warm renders are bit-exact with cold renders; state snapshots restore
+exact device state at the first changed chunk. `lab` and `bounce` expose
+cumulative host-lifetime stats under `blockCache`:
+`lifetime: "host"`, `budget`, `blockHits`, `blockMisses`, `stateRestores`,
+`stateFallbacks`, `unsupported`, `hitFrames`, `residentBytes`,
+`cachedBlocks`, `cachedStates` and `evictions`. These counts are not
+per-render and do not reset between calls; they change only as renders run,
+and `unsupported` counts ineligible track nodes encountered on ordinary
+fallback.
 
 ## Score first, then check a transition
 

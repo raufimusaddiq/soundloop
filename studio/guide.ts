@@ -5,11 +5,11 @@ export const topics = {
   restoration: {
     question: "Is there unwanted noise in a recording, and what would cleanup remove?",
     actions: [
-      "Run diagnose on the source WAV ID. Compare quiet and active passages. A harmonic series can be an instrument; do not automatically notch it.",
-      "Try denoise at low strength. Compare the new WAV ID against the source at matched level. Listen for damaged attacks, quiet words and room tails.",
+      "Run diagnose on the source WAV ID. Compare quiet and active passages. Evidence, thresholds and Welch metadata are included; raw psdDbfs bins require includeSpectrum:true. A harmonic series can be an instrument; do not automatically notch it.",
+      "Try denoise at low strength. Its diagnosis fields describe the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Compare the new WAV ID against the source at matched level and listen for damaged attacks, quiet words and room tails.",
       "If you prefer the result, asset.adopt adds the exported WAV to the library. Point only the intended clips to the new asset with edit.",
     ],
-    evidence: "Use the original and processed IDs, measurements and listening observations. A lower noise estimate alone does not show an improvement.",
+    evidence: "Use the original and processed IDs, measurements and listening observations. A lower noise estimate alone does not show an improvement. Raw spectrum bins are opt-in with includeSpectrum:true.",
     tools: ["diagnose", "denoise", "compare", "audition", "asset.adopt", "edit"],
   },
   timeline: {
@@ -133,7 +133,7 @@ export const topics = {
       "Master only when the mix serves the brief. If the revision changes, preflight and render the whole final master again.",
       "Review the returned WAV ID. Verify the agreed peak ceiling, duration, loudness and ending. Inspect unknown limits, don't silently relax them.",
       "Use status and deliver with the same ID. Report the file, intentional tradeoffs and whether anyone heard it.",
-      "For a compressed copy, run encode on that WAV ID. Check its decoded measurements separately; encoding can change peaks and loudness.",
+      "For a compressed copy, run encode on that WAV ID (needs local FFmpeg via SOUNDLOOP_FFMPEG or PATH; up to 4 verified attempts with a ±0.5 LU loudness tolerance). Check its decoded measurements separately; encoding can change peaks and loudness.",
       "For editable Soundloop recall use pack. For transfer to another DAW use dawproject with includeStems when audio clips or non-portable device processing matter. Report skipped lanes.",
     ],
     evidence: "deliver.ready covers the engineering checks only. creative.listening is unknown unless a listener independently confirms it.",
@@ -142,9 +142,9 @@ export const topics = {
   film: {
     question: "How should audio hand off to a Baku picture cut?",
     actions: [
-      "Run baku with explicit tracks for aligned post-fader stems, or omit tracks for the master. Set fps, roles and startTimecode (absolute timeline timecode of sample zero) where picture, timing or dialogue differs from defaults.",
+      "Run baku with explicit tracks for aligned post-fader stems, or omit tracks for the master. Set fps, roles and startTimecode (absolute timeline timecode of sample zero) where picture, timing or dialogue differs from defaults. Drop-frame ; is only valid at fractional 29.97 (30000/1001) or 59.94 (60000/1001).",
       "Extract the ZIP inside the Baku project. ops.json is an array of stem.set operations with verified sha256 and content-digest filenames (sl-<index>-<sha256>.wav); cues.json preserves the cue sheet, original input track IDs, per-stem metadata and file digests.",
-      "Apply with ba edit apply --ops @ops.json using the current Baku revision and a fresh request ID. Content-digest stem paths and no Baku media override keep older media intact.",
+      "Apply with ba edit apply --ops @ops.json using the current Baku revision and a fresh request ID. Content-digest stem paths keep older files intact; Baku stem.set replaces any existing stem/cue with the same id in the active timeline, and older media blobs remain untouched.",
     ],
     evidence: "Check that every stem shares timeline placement and length, file sha256 values match cues.json, and fps/timecode match picture. A compressed encode is a review copy, not a stem substitute.",
     tools: ["baku", "encode", "preflight", "review", "deliver"],

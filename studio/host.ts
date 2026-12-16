@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { basename, delimiter, join, resolve } from "node:path"
 import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterCacheUnsupported, masterFinish, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
+import { BlockCache } from "./block-cache.ts"
 import { resolveKernelMode } from "./dsp/kernels.ts"
 import { diagnoseAudio, denoiseAudio } from "./restoration.ts"
 import { encodeVerified } from "./codec.ts"
@@ -592,7 +593,7 @@ const masterTool: McpTool = {
 const contributionArgs = { ...bars, "node?": "string", "effect?": "string", "profile?": "string" }
 export const tools: Record<string, McpTool> = {
   guide: tool("Start here for production decisions. Omit topic to discover all topics, including timeline, plugins, vocals and delivery. Use textOnly:true on media tools to omit MCP attachments.", { "topic?": "string" }),
-  lab: tool("Instrument lab: physical modeling, expression, spatial DSP, scoring helpers, plugin availability and audition tools."),
+  lab: tool("Instrument lab: physical modeling, expression, spatial DSP, scoring helpers, plugin availability, audition tools and host-lifetime block-cache stats."),
   probe: {
     description: "Read-only device test at the session base BPM. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC.",
     inputSchema: { type: "object", additionalProperties: false, required: ["session"], properties: {
@@ -652,12 +653,12 @@ export const tools: Record<string, McpTool> = {
     ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "array", "sectionIntents?": "object",
   }),
   arrangement: tool("Compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Use intent sustain for deliberate continuation.", { ...bars, againstBar: "integer", "intent?": "string" }),
-  bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. verifyCache:true checks the output bytes against an independent uncached render before publishing (deterministic devices only). Next run review.", { ...range, "format?": "string", "maxSeconds?": "number", "verifyCache?": "boolean" }),
-  diagnose: tool("Inspect a WAV or asset ID for clipping, DC, noise floor and tonal interference. Evidence is advisory: sustained musical notes may resemble hum.", input),
-  denoise: tool("Adaptive spectral noise reduction on a mono/stereo WAV or asset. Returns a new float32 WAV ID; the source and score stay intact. strength 0..1 (0 bypasses); floorDb limits attenuation. Compare before adopting.", { ...input, "strength?": "number", "floorDb?": "number" }),
+  bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.", { ...range, "format?": "string", "maxSeconds?": "number", "verifyCache?": "boolean" }),
+  diagnose: tool("Inspect a WAV or asset ID for clipping, DC, noise floor and tonal interference. Includes evidence, thresholds and Welch metadata by default; raw Welch psdDbfs bins are omitted unless includeSpectrum:true. Evidence is advisory: sustained musical notes may resemble hum.", { ...input, "includeSpectrum?": "boolean" }),
+  denoise: tool("Adaptive spectral noise reduction on a mono/stereo WAV or asset. Returns a new float32 WAV ID; the source and score stay intact. strength 0..1 (0 bypasses); floorDb limits attenuation. Diagnosis fields concern the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Raw Welch psdDbfs bins require includeSpectrum:true. Compare before adopting.", { ...input, "strength?": "number", "floorDb?": "number", "includeSpectrum?": "boolean" }),
   "asset.adopt": tool("Add an exported WAV ID from this session to its sample library as a new asset. Use after comparing a denoised take. Existing clips are not replaced. Idempotent for the same base and requestId.", { ...change, audio: "string" }),
-  encode: tool("Encode a WAV or asset ID as AAC (M4A) or MP3 with local FFmpeg. Measure the decoded result and publish only if it meets ceilingDbtp and optional targetLufs. Returns the source ID and a compressed artifact (m4a or mp3). This does not complete the WAV delivery workflow.", { ...input, format: "string", ceilingDbtp: "number", "targetLufs?": "number", "bitrateKbps?": "integer" }),
-  baku: tool("Create a Baku ba edit ZIP: 48 kHz stereo float WAV stems, stem.set operations and a cue sheet (cues.json). Default master; supply tracks for aligned post-fader track taps instead (no downstream buses, returns or master). fps is a rational string such as 24000/1001. startTimecode is the absolute timeline timecode of sample zero; use ; for drop-frame. roles maps selected IDs to music (default), dialogue, ambience or sfx. Each stem carries a verified sha256 and a content-digest sl-<index>-<sha256>.wav name shared by ops.json, cues.json files and stem metadata, so older media is not overwritten. Apply with ba edit apply --ops @ops.json.", {
+  encode: tool("Encode a WAV or asset ID as AAC (M4A) or MP3 with local FFmpeg (SOUNDLOOP_FFMPEG or PATH; optional, timeout SOUNDLOOP_FFMPEG_TIMEOUT_MS default 15000ms). Decode and verify the candidate over up to 4 gain-correction attempts: ceilingDbtp, optional targetLufs within ±0.5 LU, sample rate/channels, and codec padding (AAC <=2048, MP3 <=2304 frames). Publishes only verified bytes and returns source, artifact id/name and report. This does not complete the WAV delivery workflow.", { ...input, format: "string", ceilingDbtp: "number", "targetLufs?": "number", "bitrateKbps?": "integer" }),
+  baku: tool("Create a Baku ba edit ZIP: 48 kHz stereo float WAV stems, stem.set operations and a cue sheet (cues.json). Default master; supply tracks for aligned post-fader track taps instead (no downstream buses, returns or master). fps is a rational string such as 24000/1001; drop-frame ; is only valid at fractional 29.97 (30000/1001) or 59.94 (60000/1001). startTimecode is the absolute timeline timecode of sample zero. roles maps selected IDs to music (default), dialogue, ambience or sfx. Each stem carries a verified sha256 and a content-digest sl-<index>-<sha256>.wav name shared by ops.json, cues.json files and stem metadata, so older extracted files are not overwritten. Applying stem.set replaces any existing stem/cue with the same id; no Baku media field is set. Apply with ba edit apply --ops @ops.json.", {
     ...revision, "tracks?": "strings", "roles?": "object", "fps?": "string", "startTimecode?": "string", "maxSeconds?": "number",
   }),
   impact: tool(`Bar vs previous bar, raw attack and active build baseline excluding the trailing gap. baselineBars defaults to 1, total range <=32s. audioStartBar defaults to 1. quietSection/role breakdown|outro|intro suppresses lift warnings when no intent is given. Profile: ${playback}. Optional intent (${INTENT_NAMES}) evaluates the boundary against that expectation and reports suppressed rules; rules lists every metric, threshold and status.`, { ...revision, audio: "string", bar: "integer", "baselineBars?": "integer", "profile?": "string", "audioStartBar?": "integer", "intent?": "string", "quietSection?": "boolean", "role?": "string" }),
@@ -1066,6 +1067,14 @@ const badAudio = (id: unknown, field = "audio") => recoverable("BAD_AUDIO_ID", "
   entity: { kind: "argument", id: field }, expected: "64-character lowercase sha256 hex of a WAV export or asset", actual: id,
   suggestions: ["Use the id returned by bounce, audition or contribution (not a path or file name)."] })
 
+function restorationReport<T extends object>(report: T, includeSpectrum: boolean): T {
+  if (includeSpectrum) return report
+  const welch = (report as { welch?: unknown }).welch
+  if (!welch || typeof welch !== "object" || Array.isArray(welch)) return report
+  const { psdDbfs: _psdDbfs, ...metadata } = welch as Record<string, unknown>
+  return { ...report, welch: metadata } as T
+}
+
 async function wavBytes(p: Project, id: string, exportedOnly = false) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw badAudio(id)
   const wav = Bun.file(join(p.dir, "exports", `${id}.wav`))
@@ -1101,6 +1110,7 @@ export class Soundloop {
   readonly packages: Packages
   readonly jobs = new Jobs({ maxConcurrent: 1, maxBytes: 64 * 1024 ** 2 })
   private readonly stems = new StemCache()
+  private readonly blocks = new BlockCache(16 * 1024 * 1024)
   private readonly transports = new Map<string, { t: NativeTransport; timing: string; fromBar: number; untilBar: number; rev: string }>()
   // ponytail: bounded LRU (64); values are also persisted under exports/.
   private readonly analyses = new Map<string, unknown>()
@@ -1152,6 +1162,11 @@ export class Soundloop {
     this.packages = new Packages({ cacheDir: join(root, "packages"), registry })
   }
 
+  /** Host-lifetime cumulative stateful block-cache counters (not per render or per session). */
+  private blockCacheStats() {
+    return { lifetime: "host" as const, budget: this.blocks.budget, ...this.blocks.stats }
+  }
+
   /** Native length/rate lookup for listening tools; undefined when the asset is not in the library. */
   private assetInfo(p: Project, revision: string): (asset: string) => { frames: number; sampleRate: number } | undefined {
     let lib: ReturnType<typeof library> | undefined
@@ -1187,7 +1202,7 @@ export class Soundloop {
       const { plan } = planBounce(score, options, a.maxSeconds as number | undefined)
       if (score.tracks.length * plan.frames * 8 > 1024 ** 3) throw Error("dawproject: stems exceed 1 GiB; pass a smaller maxSeconds")
       for (const t of score.tracks) {
-        const ch = await bounce(score, { ...options, tap: t.id, untilFrame: plan.untilFrame, cache: this.stems })
+        const ch = await bounce(score, { ...options, tap: t.id, untilFrame: plan.untilFrame, cache: this.stems, blockCache: this.blocks })
         stems.push(stemOf(t.id, ch, plan.sampleRate))
       }
     }
@@ -1306,7 +1321,7 @@ export class Soundloop {
         !(l.target?.kind === "track" && l.target.id === trackId && !isTrackControl(l.target.parameter))),
     }
     const { tapEndTick: endTick, tapTailMs: bakedTailMs } = bouncePlan(renderScore, options)
-    const channels = await bounce(renderScore, { ...options, cache: this.stems })
+    const channels = await bounce(renderScore, { ...options, cache: this.stems, blockCache: this.blocks })
     const wav = encodeWav(channels, sr, "float32")
     const assetHash = digest(wav)
     const frames = channels[0].length
@@ -1581,7 +1596,7 @@ export class Soundloop {
     const cues = new Map<string, ReturnType<typeof hearing>>()
     // One tap at a time: each track's audio is fingerprinted, then released.
     const fingerprints = new Map<string, TimbreFingerprint>()
-    await analyzeEachTap(score, { ...this.renderInputs(p, revision, 48000), cache: this.stems }, ids,
+    await analyzeEachTap(score, { ...this.renderInputs(p, revision, 48000), cache: this.stems, blockCache: this.blocks }, ids,
       (id, channels, plan) => {
         fingerprints.set(id, timbreFingerprint(channels, plan.sampleRate))
         if (analyzeNotes) cues.set(id, hearing(channels, plan.sampleRate))
@@ -1651,7 +1666,7 @@ export class Soundloop {
       else nextChains.push(chain)
       return { ...score, devices: nextDevices, chains: nextChains }
     }
-    const renderOptions: BounceOptions = { ...this.renderInputs(p, base), cache: this.stems }
+    const renderOptions: BounceOptions = { ...this.renderInputs(p, base), cache: this.stems, blockCache: this.blocks }
     if (maxIterations > 1) assertMultiPassDeterministic(makeScore(initialGain), renderOptions)
     const toleranceLu = 0.3
     type Measured = { gain: number; lufs: number; truePeak: number | undefined }
@@ -1879,6 +1894,7 @@ export class Soundloop {
             nativeHostInstalled: installed.clap,
             supportedEntries: entries.filter(entry => entry.format !== "lv2" && installed[entry.format] && entry.status === "ok").length,
             inventoryEntries: entries.length, tools: ["plugins.scan", "plugins.list", "plugins.describe", "plugins.state", "freeze", "thaw"] },
+          blockCache: this.blockCacheStats(),
           next: ["dsl", "probe", "script", "layers", "mix", "contribution", "review"] }
       }
       case "workflow": return { stages, productionLoop, guide: "Use guide {topic} at any stage. Creative choices are advisory.",
@@ -2267,16 +2283,19 @@ export class Soundloop {
       case "reference": return this.referenceReport(p, revision, a.audio as string, a.reference as string, a.summaryOnly === true)
       case "diagnose": case "denoise": case "encode": {
         const source = a.audio as string
+        const includeSpectrum = a.includeSpectrum === true
         const { channels, sampleRate } = await audio(p, source)
-        if (name === "diagnose") return { source, report: diagnoseAudio(channels, sampleRate) }
+        if (name === "diagnose")
+          return { source, report: restorationReport(diagnoseAudio(channels, sampleRate), includeSpectrum) }
         if (name === "denoise") {
           if (channels.length * channels[0].length * 4 + 44 > 128 * 1024 ** 2)
             throw Error("Select a shorter input: cleaned float32 WAV would exceed the 128 MiB analysis limit")
-          const { channels: cleaned, ...report } = denoiseAudio(channels, sampleRate, {
+          const { channels: cleaned, ...rawReport } = denoiseAudio(channels, sampleRate, {
             strength: a.strength as number | undefined, floorDb: a.floorDb as number | undefined,
           })
           const wav = encodeWav(cleaned, sampleRate, "float32")
-          return { source, ...publish(p, wav, "wav"), frames: cleaned[0].length, sampleRate, report }
+          return { source, ...publish(p, wav, "wav"), frames: cleaned[0].length, sampleRate,
+            report: restorationReport(rawReport, includeSpectrum) }
         }
         if (a.format !== "aac" && a.format !== "mp3") throw Error("encode: format must be aac or mp3")
         const { bytes, extension: rawExtension, report } = await encodeVerified(channels, sampleRate, {
@@ -2494,6 +2513,7 @@ export class Soundloop {
         untilFrame: a.untilFrame as number | undefined,
         ...this.renderInputs(p, revision, 48000),
         cache: this.stems,
+        blockCache: this.blocks,
       }
       // Single streaming pass: per-node metrics accumulate blockwise and no
       // per-node audio is retained, so long sessions stay within the budget.
@@ -2645,13 +2665,6 @@ export class Soundloop {
           !tracks.every(id => typeof id === "string" && score.tracks.some(t => t.id === id))))
         throw trackError("baku requires distinct track IDs, or omit tracks for the master", score, tracks.map(String))
       const ids = tracks ?? ["master"]
-      if (a.roles !== undefined) {
-        for (const [key, value] of Object.entries(a.roles as Record<string, unknown>)) {
-          if (!ids.includes(key)) throw Error(`baku: roles key ${JSON.stringify(key)} is not a selected stem ID`)
-          if (value !== "music" && value !== "dialogue" && value !== "ambience" && value !== "sfx")
-            throw Error(`baku: role for ${JSON.stringify(key)} must be music, dialogue, ambience or sfx`)
-        }
-      }
       const options = { ...this.renderInputs(p, revision, 48000), tap: ids[0] }
       const { plan } = planBounce(score, options, a.maxSeconds as number | undefined)
       if (!plan.frames || plan.frames * ids.length * 8 > 256 * 1024 ** 2)
@@ -2660,21 +2673,10 @@ export class Soundloop {
       // count; startTimecode is the absolute timecode of sample zero.
       const handoff = filmHandoff(score, revision, ids, plan.frames, {
         fps: a.fps, startTimecode: a.startTimecode, roles: a.roles,
-      }) as unknown as {
-        ops: { op: "stem.set"; stem: Record<string, unknown> & { source: string } }[]
-        manifest: Record<string, unknown> & { files?: unknown; stems?: unknown }
-      }
-      if (!handoff || !Array.isArray(handoff.ops) || handoff.ops.length !== ids.length ||
-          !handoff.manifest || typeof handoff.manifest !== "object" || Array.isArray(handoff.manifest) ||
-          !Array.isArray(handoff.manifest.stems) || handoff.manifest.stems.length !== ids.length ||
-          !Array.isArray(handoff.manifest.files))
-        throw Error("baku: filmHandoff returned an invalid handoff")
-      for (const op of handoff.ops)
-        if (op?.op !== "stem.set" || !op.stem || typeof op.stem !== "object" || Array.isArray(op.stem))
-          throw Error("baku: filmHandoff returned an invalid stem operation")
+      })
       // One render keeps all stems in sync, even for a live plugin. The
       // renderer also enforces its own aggregate retained-tap memory budget.
-      const { taps } = await bounceDetailed(score, { ...options, untilFrame: plan.untilFrame, cache: this.stems }, ids)
+      const { taps } = await bounceDetailed(score, { ...options, untilFrame: plan.untilFrame, cache: this.stems, blockCache: this.blocks }, ids)
       const built = ids.map((id, i) => {
         const channels = taps.get(id)
         if (!channels) throw Error(`baku: renderer did not return stem ${id}`)
@@ -2684,30 +2686,19 @@ export class Soundloop {
         const sha256 = digest(data)
         return { tap: id, data, sha256, name: `sl-${i}-${sha256}.wav` }
       })
-      const manifestStems = (handoff.manifest.stems as Record<string, unknown>[]).map((stem, i) => ({
+      const manifestStems = handoff.manifest.stems.map((stem, i) => ({
         ...stem,
         source: built[i]!.name,
         filename: built[i]!.name,
-        samples: plan.frames,
         sha256: built[i]!.sha256,
       }))
-      const replacements = new Map<string, string>()
-      ;(handoff.manifest.stems as Record<string, unknown>[]).forEach((stem, i) => {
-        if (typeof stem.source === "string") replacements.set(stem.source, built[i]!.name)
-      })
-      const mappedFiles = (handoff.manifest.files as unknown[]).map((file) => {
-        if (typeof file !== "string") throw Error("baku: filmHandoff returned an invalid manifest file")
-        return replacements.get(file) ?? file
-      })
-      const manifestFiles = mappedFiles.length === built.length && built.every((b) => mappedFiles.includes(b.name))
-        ? mappedFiles : built.map((b) => b.name)
+      const manifestFiles = built.map((f) => f.name)
       const ops = handoff.ops.map((op, i) => ({
-        ...op, op: "stem.set", stem: { ...op.stem, source: built[i]!.name, samples: plan.frames, sha256: built[i]!.sha256 },
+        ...op, stem: { ...op.stem, source: built[i]!.name, sha256: built[i]!.sha256 },
       }))
       const files = built.map((f) => ({ name: f.name, data: f.data, store: true }))
       const manifest = {
         ...handoff.manifest, files: manifestFiles, stems: manifestStems,
-        ...(typeof handoff.manifest.samples === "number" ? { samples: plan.frames } : {}),
         attributions: this.packages.attributions(score.packages ?? []),
       }
       const json = (name: string, value: unknown) => ({ name, data: new TextEncoder().encode(JSON.stringify(value, null, 2) + "\n") })
@@ -2753,14 +2744,14 @@ export class Soundloop {
     // resolved source in the stem cache before reusing an entire WAV.
     const key = digest(canonical({ id, score: pinScore(score), kernels, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
-      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...this.renderInputs(p, revision, plan.sampleRate), cache: this.stems })
+      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...this.renderInputs(p, revision, plan.sampleRate), cache: this.stems, blockCache: this.blocks })
       return encodeWav(channels, plan.sampleRate, format)
     } })
     const artifact = await job.done
     if (!artifact) throw Error("Cancelled")
     let verification
     if (a.verifyCache === true) {
-      // Deliberately bypass both the scheduler and stem caches on every check.
+      // Deliberately bypass the scheduler, stem cache and block cache on every check.
       const cold = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...this.renderInputs(p, revision, plan.sampleRate) })
       const coldId = digest(encodeWav(cold, plan.sampleRate, format))
       const warmId = digest(artifact.data)
@@ -2776,6 +2767,7 @@ export class Soundloop {
     else if (plan.tap === "master" && !plan.fromFrame && plan.frames > 0) progress.record("partialBounce", { audio: wav.id, frames: plan.frames, scoreEndFrame: plan.scoreEndFrame })
     return {
       revision, job: job.id, frames: plan.frames, kernels,
+      blockCache: this.blockCacheStats(),
       ...(verification ? { verification } : {}),
       fullMaster: full,
       next: !full ? "sheet" : !checked ? "Run preflight, then bounce again before delivery" : "review",
