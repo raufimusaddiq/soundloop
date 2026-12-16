@@ -255,6 +255,25 @@ describe("frozen tracks", () => {
   const call = async (sl: Soundloop, op: "freeze" | "thaw", session: string, base: string, track = "lead") =>
     (await sl.call(op, { session, base, requestId: `${op}-${base.slice(0, 8)}`, track }) as { revision: string }).revision
 
+  test("whole-WAV cache follows legacy patch updates and separates DSP backends", async () => {
+    const { sl, id } = legacySession(scoreWith([legacyDevice("patch"), { id: "fx", type: "stock.reverb", params: {} }]))
+    const render = () => sl.call("bounce", { session: id, untilFrame: 12000 }) as Promise<{ id: string; job: string; kernels: string }>
+    const previous = process.env.SOUNDLOOP_KERNELS
+    try {
+      process.env.SOUNDLOOP_KERNELS = "wasm"
+      const first = await render()
+      await updated("rhodes_tine", async () => expect((await render()).id).not.toBe(first.id))
+      expect((await render()).job).toBe(first.job)
+      process.env.SOUNDLOOP_KERNELS = "ts"
+      const reference = await render()
+      expect(reference.kernels).toBe("ts")
+      if (first.kernels === "wasm") expect(reference.job).not.toBe(first.job)
+    } finally {
+      if (previous === undefined) delete process.env.SOUNDLOOP_KERNELS
+      else process.env.SOUNDLOOP_KERNELS = previous
+    }
+  })
+
   test("freezing a legacy chain pins what was baked; thawing after a library update restores that sound", async () => {
     const { sl, p, id } = legacySession(scoreWith([legacyDevice("patch")]))
     const original = p.read()

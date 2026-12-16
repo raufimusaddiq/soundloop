@@ -214,6 +214,11 @@ describe("mid-bar meter changes are rejected with the nearest valid tick", () =>
     expect(err.message).toContain("spans ticks 5760..8640 (2880 ticks per bar)")
   })
 
+  test("the suggested tick does not duplicate the previous meter change", () => {
+    const map = [{ atTick: 0, numerator: 4, denominator: 4 }, { atTick: 1, numerator: 3, denominator: 4 }]
+    expect(caught(() => validateScore(scoreOf(map))).details?.expected.atTick).toBe(3840)
+  })
+
   test("a score saved with a mid-bar change is repaired by one meterMap edit using the suggested tick", () => {
     // Revisions are read without validation, so an old session loads; only use of the grid (or the next write) rejects it.
     const old = scoreOf([{ atTick: 0, numerator: 6, denominator: 8 }, { atTick: 7680, numerator: 3, denominator: 4 }])

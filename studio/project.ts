@@ -243,7 +243,7 @@ export function patchPins(score: Score, ids: Iterable<string>): Entity[] {
   return out
 }
 /** Pin every device of a whole score (project creation). Untouched when nothing references a built-in. */
-function pinScore(score: Score): Score {
+export function pinScore(score: Score): Score {
   if (!Array.isArray(score?.devices) || !score.devices.some((d) => isPatchRef(d))) return score
   return { ...score, devices: score.devices.map((d) => pinPatchRef(d)) }
 }

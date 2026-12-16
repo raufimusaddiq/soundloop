@@ -232,6 +232,10 @@ describe("junction re-point: readers, crashes and recovery", () => {
     expect(parked(cache).length).toBe(1)
 
     const reader = mk(cache, V2)
+    // The same event loop must still be able to read pinned bytes while this
+    // install is suspended. Waiting for the installer here would deadlock.
+    expect(reader.pkgs.read(lockOf("pack", "1.0.0", V1))).toEqual(V1)
+    expect(reader.pkgs.read(lockOf("pack", "1.0.0", V2))).toEqual(V2)
     let listed = false, probed = false
     const list = reader.pkgs.installed().then(r => { listed = true; return r })
     const probe = reader.pkgs.install("pack").then(r => { probed = true; return r })

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { basename, delimiter, join, resolve } from "node:path"
 import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterCacheUnsupported, masterFinish, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
+import { resolveKernelMode } from "./dsp/kernels.ts"
 import { readScore, script } from "./compose.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { modeling } from "./dsp/modeling.ts"
@@ -31,7 +32,7 @@ import { captureState, storeStateObject } from "./plugins/state.ts"
 import * as perception from "./perception.ts"
 import { dynamicsReport, withoutWindows } from "./dynamics.ts"
 import { defaultMaskingTracks, MASKING_MAX_TRACKS } from "./capacity.ts"
-import { canonical, FIELD, patchPins, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
+import { canonical, FIELD, patchPins, pinScore, withTimeline, type EditInput, type Project, type UnsetKey } from "./project.ts"
 import { Sessions, exportDawproject, exportProject } from "./session.ts"
 import { stemOf, type Stem } from "./dawproject.ts"
 import { expandScore, isQuietSection, isTrackControl, MAX_TRACKS, meterAtTick, normalizeSectionBars, PPQ, SECTION_ROLE_PATTERN, SECTION_ROLES, scoreBarStartAtOrAfter, scoreBarStartFrames, scoreFrameToTick, scoreTickToFrame, sectionBarsOf, timingKey } from "./score.ts"
@@ -370,6 +371,7 @@ export const SCORE_SCHEMA = {
     },
     meterMap: {
       type: "array", maxItems: 1024,
+      description: "Changes must land on a bar line of the preceding meter (initially 4/4).",
       items: {
         type: "object", additionalProperties: false, required: ["atTick", "numerator", "denominator"],
         properties: {
@@ -2607,7 +2609,10 @@ export class Soundloop {
     if (format !== "pcm24" && format !== "float32") throw Error("Expected pcm24 or float32")
     const { plan, warning } = planBounce(score, planOptions, a.maxSeconds as number | undefined)
     const checked = progress.read("preflight")?.blocked === false
-    const key = digest(canonical({ id, score, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
+    const kernels = resolveKernelMode()
+    // Older immutable projects can still name library patches. Match the
+    // resolved source in the stem cache before reusing an entire WAV.
+    const key = digest(canonical({ id, score: pinScore(score), kernels, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
       const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...this.renderInputs(p, revision, plan.sampleRate), cache: this.stems })
       return encodeWav(channels, plan.sampleRate, format)
@@ -2620,7 +2625,7 @@ export class Soundloop {
     if (full) progress.master({ audio: wav.id, frames: plan.frames, format, afterPreflight: checked })
     else if (plan.tap === "master" && !plan.fromFrame && plan.frames > 0) progress.record("partialBounce", { audio: wav.id, frames: plan.frames, scoreEndFrame: plan.scoreEndFrame })
     return {
-      revision, job: job.id, frames: plan.frames,
+      revision, job: job.id, frames: plan.frames, kernels,
       fullMaster: full,
       next: !full ? "sheet" : !checked ? "Run preflight, then bounce again before delivery" : "review",
       durationMs: Math.round((plan.frames / plan.sampleRate) * 1000),

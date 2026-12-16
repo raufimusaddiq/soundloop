@@ -84,6 +84,9 @@ const GAP_POLL_MS = 10
 const STALE_SWAP_MS = 5000
 // Errors a reader can see while a pointer is parked (ENOENT) or being renamed (Windows sharing violations).
 const GAP_ERRORS = new Set(["ENOENT", "EPERM", "EACCES", "EBUSY"])
+// A synchronous render must not park the event loop that completes its own
+// install. During a local swap both the old and new objects are immutable.
+const localSwaps = new Map<string, Set<readonly string[]>>()
 
 export const defaultPlatform = (): string =>
   process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux"
@@ -314,8 +317,14 @@ export class Packages {
   read(lock: LockEntry): Uint8Array {
     if (!ID.test(lock.id) || !VERSION.test(lock.version) || !INTEGRITY.test(lock.hash)) throw Error(`bad package lock ${lock.id}@${lock.version}`)
     let bytes: Uint8Array
-    const file = join(this.#cache, lock.id, lock.version, ARTIFACT)
-    try { bytes = this.#pointerReadSync(() => readFileSync(file)) } catch { throw Error(`package not installed: ${lock.id}@${lock.version}`) }
+    const ptr = resolve(this.#cache, lock.id, lock.version)
+    const hex = lock.hash.slice(7)
+    const local = localSwaps.get(ptr)
+    try {
+      if (local && [...local].some(pair => pair.includes(hex)))
+        bytes = readFileSync(join(this.#cache, OBJECTS, hex, ARTIFACT))
+      else bytes = this.#pointerReadSync(() => readFileSync(join(ptr, ARTIFACT)))
+    } catch { throw Error(`package not installed: ${lock.id}@${lock.version}`) }
     if (createHash("sha256").update(bytes).digest("hex") !== lock.hash.slice(7)) throw Error(`package ${lock.id}@${lock.version} does not match its pinned digest`)
     return bytes
   }
@@ -370,6 +379,7 @@ export class Packages {
     }
     await symlink(relative(dirname(ptr), target), tmp)
     try {
+      await this.#pointerHex(ptr)
       await rename(tmp, ptr)
     } catch (e) {
       await settle(removeLink(tmp))
@@ -398,24 +408,38 @@ export class Packages {
       if (attempt) await sleep(Math.min(5 * 2 ** attempt, 100) + Math.floor(Math.random() * 5))
       let cur: string | null
       try { cur = await this.#pointerHex(ptr) } catch (e) { if (e instanceof NotAPointer) throw e; last = e; continue }
-      if (cur === hex) { await settle(removeLink(tmp)); break } // already active: nothing to swap, no gap
+      if (cur === hex) { await settle(removeLink(tmp)); return }
       if (cur === null) {
-        try { await rename(tmp, ptr); break } catch (e) { last = e; continue } // lost a race or transient: re-read
+        try { await rename(tmp, ptr) } catch (e) { last = e; continue }
+        await settle(this.#sweepStale())
+        return
       }
       // A different pointer exists and cannot be replaced in one rename: park it, move the new one in.
       const parked = join(staging, `${SWAP_PREFIX}${Date.now()}-${randomUUID()}`)
-      try { await rename(ptr, parked) } catch (e) { last = e; continue }
+      const key = resolve(ptr)
+      const active = localSwaps.get(key) ?? new Set<readonly string[]>()
+      const pair = [cur, hex]
+      active.add(pair)
+      localSwaps.set(key, active)
       try {
-        await this.#onGap?.()
-        await rename(tmp, ptr)
-      } catch (e) {
-        last = e
-        await settle(rename(parked, ptr)) // fails harmlessly if another installer already re-created the pointer
-        await settle(removeLink(parked))
-        continue
+        try { await rename(ptr, parked) } catch (e) { last = e; continue }
+        try {
+          await this.#onGap?.()
+          await rename(tmp, ptr)
+        } catch (e) {
+          last = e
+          try { await rename(parked, ptr) } catch {
+            if (await this.#pointerHex(ptr).catch(() => null)) await settle(removeLink(parked))
+          }
+          continue
+        }
+      } finally {
+        active.delete(pair)
+        if (!active.size) localSwaps.delete(key)
       }
       await settle(removeLink(parked))
-      break
+      await settle(this.#sweepStale())
+      return
     }
     // Out of attempts is still success if a concurrent installer activated the same digest.
     if ((await this.#pointerHex(ptr).catch(() => null)) !== hex) throw last
@@ -435,7 +459,7 @@ export class Packages {
 
   /**
    * Install one package. Default version: latest registry entry for this platform.
-   * Digest-verify -> immutable object store -> atomic pointer swap. A cache hit
+   * Digest-verify -> immutable object store -> pointer activation. A cache hit
    * skips the network; an object already in the store skips the download too.
    * A failure before the pointer swap leaves the previous version untouched.
    */

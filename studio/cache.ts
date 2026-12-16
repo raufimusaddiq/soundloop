@@ -1,5 +1,6 @@
 import { resolveDeviceSource } from "./dsp/device.ts"
 import type { CompiledGraph } from "./mixer.ts"
+import { resolveKernelMode } from "./dsp/kernels.ts"
 import { canonical } from "./project.ts"
 import { requirePluginDevice, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { Score } from "./types.ts"
@@ -74,6 +75,7 @@ export function stemKeys(
   auxBuses?: ReadonlyMap<string, readonly string[]>,
 ) {
   const keys = new Map<string, string>()
+  const kernels = resolveKernelMode()
   // A hidden key can have a second detector-only signal; don't cache solo bounces.
   if (score.tracks.some(t => t.solo)) return keys
   const patterns = new Map(score.patterns.map(p => [p.id, p]))
@@ -112,7 +114,7 @@ export function stemKeys(
     const dslSources = node.inserts.filter(gd => gd.type === "dsl").map(gd => [gd.id, sourceDigest(gd.source, gd.patch)])
     const hash = new Bun.CryptoHasher("sha256")
     keys.set(id, hash.update(canonical({
-      version: 2, node, choke, rate, frames, meterFrom, meterUntil, timing, inputs, track: track ?? null, material, dslSources,
+      version: 3, kernels, node, choke, rate, frames, meterFrom, meterUntil, timing, inputs, track: track ?? null, material, dslSources,
       targetAutomation: score.automation?.filter((l) => l.target !== undefined),
       assets: score.assets, packages: score.packages, pluginBinaries,
       // Activating a plugin's extra output buses may change how it renders its main

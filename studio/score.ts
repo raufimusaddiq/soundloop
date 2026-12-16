@@ -319,7 +319,9 @@ function buildMeterGrid(map: readonly MeterPoint[]): MeterRun[] {
 function meterOffGrid(index: number, atTick: number, prev: MeterRun, wholeBars: number): Error {
   const before = prev.atTick + wholeBars * prev.ticksPerBar, after = before + prev.ticksPerBar
   const barBefore = prev.startBar + wholeBars, barAfter = barBefore + 1
-  const nearestAfter = after - atTick <= atTick - before // ties go to the later bar line (the legacy rounding)
+  // Moving the point onto an explicit preceding point would create a duplicate.
+  const duplicate = index > 0 && before === prev.atTick
+  const nearestAfter = after <= MAX_TICK && (duplicate || after - atTick <= atTick - before)
   const nearest = nearestAfter ? after : before, nearestBar = nearestAfter ? barAfter : barBefore
   const where = prev.atTick === 0 && index === 0 ? "the default 4/4 before the first point" : `the ${prev.numerator}/${prev.denominator} section that starts at tick ${prev.atTick}`
   return recoverable("METER_NOT_ON_BAR_LINE",
@@ -330,7 +332,8 @@ function meterOffGrid(index: number, atTick: number, prev: MeterRun, wholeBars: 
       expected: { atTick: nearest, bar: nearestBar },
       barLines: { before: { atTick: before, bar: barBefore }, after: { atTick: after, bar: barAfter } },
       ticksPerBar: prev.ticksPerBar,
-      suggestions: [`Set meterMap[${index}].atTick to ${nearest} (bar ${nearestBar}), or to ${nearestAfter ? before : after} (bar ${nearestAfter ? barBefore : barAfter}).`,
+      suggestions: [duplicate && after > MAX_TICK ? `Remove meterMap[${index}] or replace the preceding point; no further bar fits.` :
+        `Set meterMap[${index}].atTick to ${nearest} (bar ${nearestBar}).`,
         "Bar lines follow the meter before the change; if an earlier meterMap point changed, move the later points to its new bar lines."],
     })
 }
@@ -374,7 +377,7 @@ export function meterAtTick(tick: number, score: MeterLike): MeterPoint {
 }
 
 /** Tick of a 1-based bar start under the score meterMap (default 4/4). Meter
- *  changes sit on bar lines (validated), so this is O(log meter points). */
+ *  changes sit on bar lines; after checking for map edits the lookup is logarithmic. */
 export function barStartTick(bar: number, score: MeterLike): number {
   integer(bar, 1, MAX_TICK, "bar")
   const r = meterRunAt(meterGrid(score), "startBar", bar)

@@ -2,7 +2,7 @@
 // monitor opens its transport before rendering (no duplicate render on open failure) and a timing
 // restart carries the solo/mute audition over and re-establishes loop + play.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { renderInputs } from "./library.ts"
@@ -81,7 +81,6 @@ const run = hasCCompiler() && resolveDaemon() ? describe : describe.skip
 
 run("native monitor", () => {
   let dir = ""
-  let savedPath: string | undefined
   beforeAll(() => { dir = mkdtempSync(join(tmpdir(), "soundloop-live-mon-")) })
   afterAll(() => { rmSync(dir, { recursive: true, force: true }) })
 
@@ -89,28 +88,23 @@ run("native monitor", () => {
     const p = Project.create(join(dir, "open-fail"), score())
     let renders = 0
     const inputs: typeof renderInputs = (...a) => { renders++; return renderInputs(...a) }
-    const bin = join(dir, "bin"); Bun.spawnSync(["mkdir", "-p", bin])
-    const fake = join(bin, "aplay")
-    writeFileSync(fake, "#!/bin/sh\ncat >/dev/null\n"); chmodSync(fake, 0o755)
-    savedPath = process.env.PATH
-    process.env.PATH = bin // players: only the fake aplay
-    const ac = new AbortController()
+    const bin = join(dir, "bin")
+    mkdirSync(bin)
+    const savedPath = process.env.PATH
+    process.env.PATH = bin
     try {
-      const done = monitor(p, { fromBar: 1, untilBar: 2, signal: ac.signal, inputs, native: { bin: join(dir, "no-such-daemon") } })
-      await sleep(1500)
-      ac.abort()
-      await done.catch(() => {})
-    } finally { process.env.PATH = savedPath }
-    expect(renders).toBe(1)
-
-    // and with no player at all the failure is reported before anything is rendered
-    renders = 0
-    process.env.PATH = join(dir, "empty")
-    try {
+      // With neither player nor daemon, the failure precedes any rendering.
       await expect(monitor(p, { fromBar: 1, untilBar: 2, signal: new AbortController().signal, inputs, native: { bin: join(dir, "no-such-daemon") } }))
         .rejects.toThrow(/No monitor player/)
+      expect(renders).toBe(0)
+      // Let discovery find a player but stop at the render boundary, before
+      // spawning anything. No shell, playback hardware or timing assumption.
+      writeFileSync(join(bin, process.platform === "win32" ? "aplay.exe" : "aplay"), "", { mode: 0o755 })
+      await expect(monitor(p, { fromBar: 1, untilBar: 2, signal: new AbortController().signal,
+        inputs: () => { renders++; throw Error("fallback render reached") }, native: { bin: join(dir, "no-such-daemon") } }))
+        .rejects.toThrow("fallback render reached")
+      expect(renders).toBe(1)
     } finally { process.env.PATH = savedPath }
-    expect(renders).toBe(0)
   }, 30_000)
 
   test("same-timing head hot-swaps keep the audition; a tempo change restarts with audition, loop and play intact", async () => {

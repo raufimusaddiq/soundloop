@@ -162,6 +162,12 @@ high->low, `music.voiceLead(chords)` picks the smoothest voicing per chord, and
 `music.phrase(notes)` shapes a line (dynamic arc, accents, closing breath).
 `music.barTick(bar, score)` is the meterMap-aware `music.bar`: with a 4/4 -> 3/4 -> 4/4
 `meterMap` it returns the true tick of any bar (`music.bar` stays 4/4 only).
+Place meter changes on bar lines of the preceding meter (initially 4/4).
+`METER_NOT_ON_BAR_LINE` reports the adjacent bar starts. For example, after
+one 4/4 bar, switch to 3/4 at tick 3840; the next bar starts at 6720.
+Custom roles such as `hook` or `build` are valid without implied review
+expectations. Start with a lowercase letter and use up to 64 lowercase
+letters, digits or hyphens.
 Use `sections` to describe roles, `expectLift:false` for a deliberate
 pullback and `sectionIntents` for specific expectations. See [the rule
 reference](#rules-section-intent-and-error-recovery).
@@ -571,7 +577,8 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   uses directory junctions, which cannot be replaced in place: first install
   is still one rename, but re-pointing an installed version to a different
   digest parks the old junction and moves the new one in. During that
-  millisecond-scale gap `read`, `installed` and `install` wait for it; a path
+  gap, readers retry for up to a second. A synchronous read during a local
+  swap uses the immutable object verified against the requested lock. A path
   held from `Installed.dir` can briefly see ENOENT. A crash inside the gap
   leaves no pointer but never touches objects; the next `install` or `ensure`
   recreates it without downloading. Pointers are never removed recursively.
@@ -702,6 +709,8 @@ parses every entry. `deliver` takes `includeDawproject: true` to add the same ex
 `stock.convolver`, `stock.reverb` and `stock.multiband` run their inner loops as WebAssembly
 kernels emitted at startup by `studio/dsp/kernels.ts` (no binary is checked in). Set
 `SOUNDLOOP_KERNELS=ts` to use the pure-TypeScript reference instead; outputs match within 1e-5.
+`bounce` reports the effective `kernels` mode. Use the same mode for byte-level
+comparisons; the job and stem caches keep the two modes separate.
 `bun run bench` prints before/after wall time and a 64-track mixed stress.
 Set `SOUNDLOOP_BENCHMARKS=1` to enforce speed targets on an idle benchmark
 machine. Normal tests enforce output parity without timing the shared runner.

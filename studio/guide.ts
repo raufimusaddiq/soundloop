@@ -5,7 +5,7 @@ export const topics = {
   timeline: {
     question: "Which score positions should follow tempo and which should stay fixed?",
     actions: [
-      "Start with schema. Set tempoMap, meterMap and sections on the score. Use music.barTick(bar,score) for meter-aware bar positions; music.bar assumes 4/4.",
+      "Start with schema. Set tempoMap, meterMap and sections on the score. Place meter changes on bar lines of the preceding meter with music.barTick(bar,score); music.bar assumes 4/4.",
       "In audioClips, anchor.tick follows musical time and anchor.frame stays at a fixed audio frame. Check comping, crossfades and warp before consolidate bakes a frame-anchored clip.",
       "Use transport.swap in a persistent MCP session for live preview. Check transport.status and compare the same bars in a bounce. Offline rendering needs no playback device.",
     ],

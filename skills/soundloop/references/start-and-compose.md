@@ -23,7 +23,9 @@ two-bar preview.
    or custom `dsl` sources checked with `dsl`.
 3. Set tempo and meter on the score. Bars start at 1; 960 ticks per quarter;
    ranges exclude the end. For variable timing supply `tempoMap` and
-   `meterMap` at creation. `music.barTick(bar,score)` follows the meter,
+   `meterMap` at creation or replace either array with `edit` or `script`.
+   Change meter only on a bar line of the preceding meter.
+   `music.barTick(bar,score)` follows the meter,
    while `music.bar(bar)` assumes 4/4. Declare authored `sections` if known.
    Use `audioClips` for imported takes: frame anchors stay fixed, tick
    anchors follow tempo. Check comp lanes, fades and warp before using
