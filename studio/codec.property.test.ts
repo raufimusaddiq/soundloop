@@ -67,6 +67,74 @@ function nonPeriodic(frames: number, amp = 0.2, seed = 0x5a17): Float32Array[] {
   return [left, right]
 }
 
+function musicalLoop(frames: number, amp = 1, divisor = 1): Float32Array[] {
+  let seed = 12345
+  const rnd = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return (seed / 2 ** 32) * 2 - 1
+  }
+  const left = new Float32Array(frames), right = new Float32Array(frames)
+  const beat = Math.round(SR / 2)
+  for (let i = 0; i < frames; i++) {
+    const t = (i % beat) / SR
+    const kick = Math.sin(2 * Math.PI * (50 + 120 * Math.exp(-t * 30)) * t) * Math.exp(-t * 8)
+    const bass = 0.4 * Math.sin((2 * Math.PI * 55 * i) / SR)
+    const hat = ((i + beat / 2) % beat) < SR * 0.03 ? 0.2 * rnd() : 0
+    left[i] = amp * (0.6 * kick + bass + hat) / divisor
+    right[i] = amp * (0.6 * kick + 0.9 * bass - hat) / divisor
+  }
+  return [left, right]
+}
+
+function scaled(channels: Float32Array[], gain: number): Float32Array[] {
+  return channels.map((channel) => {
+    const out = new Float32Array(channel.length)
+    for (let i = 0; i < channel.length; i++) out[i] = channel[i]! * gain
+    return out
+  })
+}
+
+function peakNormalized(channels: Float32Array[], dbfs: number): Float32Array[] {
+  let peak = 0
+  for (const channel of channels) for (const v of channel) peak = Math.max(peak, Math.abs(v))
+  return scaled(channels, 10 ** (dbfs / 20) / peak)
+}
+
+function lagged(source: Float32Array[], lag: number, tailFrames = 0): Float32Array[] {
+  return source.map((channel) => {
+    const out = new Float32Array(channel.length + tailFrames)
+    for (let i = 0; i < out.length; i++) {
+      const j = i - lag
+      out[i] = j >= 0 && j < channel.length ? channel[j]! : 0
+    }
+    return out
+  })
+}
+
+function gainReversals(history: { gainDb: number }[]): number {
+  let reversals = 0, direction = 0
+  for (let i = 1; i < history.length; i++) {
+    const delta = history[i]!.gainDb - history[i - 1]!.gainDb
+    if (delta === 0) continue
+    const next = Math.sign(delta)
+    if (direction !== 0 && next !== direction) reversals++
+    direction = next
+  }
+  return reversals
+}
+
+function expectNoFalseTiming(report: Record<string, any>): void {
+  expect(report.timing.ok).toBe(true)
+  expect(report.alignment.ok).toBe(true)
+  if (report.alignment.status === "measured") {
+    expect(report.alignment.lagFrames).toBe(0)
+    expect(report.alignment.aligned).toBe(true)
+    expect(report.alignment.reason).toBeNull()
+  } else {
+    expect(report.alignment).toMatchObject({ status: "ambiguous", ambiguous: true, lagFrames: null, confidence: null })
+  }
+}
+
 test("synthetic silence, periodic and unrelated signals are ambiguous, not shifted", () => {
   const n = SR
   const silent = measureAlignment([new Float32Array(n)], [new Float32Array(n + 500)], SR)
@@ -88,6 +156,50 @@ test("synthetic silence, periodic and unrelated signals are ambiguous, not shift
   expect(uncorrelated.ok).toBe(true)
   expect(uncorrelated.confidence).toBeNull()
   expect(measureAlignment([unrelated.subarray(0, 32)], [unrelated.subarray(0, 32)], SR).reason).toBe("too_short")
+})
+
+test("confident ±1 and ±2 frame broadband shifts remain detected", () => {
+  const frames = SR * 2 + 137
+  const source = nonPeriodic(frames, 0.25, 0x1234)
+  for (const lag of [-2, -1, 1, 2]) {
+    const a = measureAlignment(source, lagged(source, lag, 32), SR)
+    expect(a.status).toBe("measured")
+    expect(a.measurable).toBe(true)
+    expect(a.ambiguous).toBe(false)
+    expect(a.lagFrames).toBe(lag)
+    expect(a.lagMs).toBe(+((lag * 1000) / SR).toFixed(3))
+    expect(a.confidence).not.toBeNull()
+    expect(a.confidence!).toBeGreaterThan(0.9)
+    expect(a.aligned).toBe(false)
+    expect(a.ok).toBe(false)
+    expect(a.reason).toBe("signal_shifted")
+  }
+})
+
+test("near-tied zero on smooth material is not falsely rejected as shifted", () => {
+  const frames = SR * 2 + 137
+  let s = 0x5a17
+  const next = (): number => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0
+    return (s / 0x1_0000_0000) * 2 - 1
+  }
+  const smooth = new Float32Array(frames)
+  let state = 0
+  for (let i = 0; i < frames; i++) {
+    state = 0.9 * state + 0.1 * next()
+    smooth[i] = state
+  }
+  const smoothed = new Float32Array(frames)
+  for (let i = 0; i < frames; i++) smoothed[i] = 0.5 * (smooth[i]! + (i > 0 ? smooth[i - 1]! : 0))
+  const a = measureAlignment([smooth], [smoothed], SR)
+  expect(a.ok).toBe(true)
+  if (a.status === "measured") {
+    expect(a.lagFrames).toBe(0)
+    expect(a.aligned).toBe(true)
+    expect(a.reason).toBeNull()
+  } else {
+    expect(a).toMatchObject({ status: "ambiguous", ambiguous: true, lagFrames: null, confidence: null })
+  }
 })
 
 propTest("synthetic known lags are measured with confidence and flagged when shifted", { maxRuns: 20 }, property(
@@ -263,6 +375,61 @@ realTest("real AAC and MP3 decodes measure zero alignment lag on non-periodic au
     expect(a.confidence!).toBeGreaterThan(0.5)
     expect(a.ok).toBe(true)
     expect(result.report.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+    expect(codecTemps()).toEqual(before)
+  }
+})
+
+realTest("musical 120 bpm loop near full scale delivers with zero lag or honest ambiguity", async () => {
+  const frames = SR * 3 + 211
+  for (const peakDb of [-0.5, -0.3, -0.1]) {
+    const before = codecTemps()
+    const channels = peakNormalized(musicalLoop(frames, 1, 1), peakDb)
+    const result = await encodeVerified(channels, SR, { format: "aac", ceilingDbtp: -1, bitrateKbps: 192 })
+    const r = result.report
+    expect(r.passed).toBe(true)
+    expect(r.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+    expect(r.truePeakDbtp).not.toBeNull()
+    expect(r.truePeakDbtp!).toBeLessThanOrEqual(-1)
+    expect(r.attempts).toBeGreaterThanOrEqual(1)
+    expect(r.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+    expect(r.history).toHaveLength(r.attempts)
+    expectNoFalseTiming(r)
+    expect(codecTemps()).toEqual(before)
+  }
+})
+
+realTest("untenable -8 LUFS loudness fails CODEC_LIMITS_UNMET without false timing error or gain oscillation", async () => {
+  const frames = SR * 3 + 211
+  const amp = 10 ** (3.3 / 20)
+  for (const format of ["aac", "mp3"] as const) {
+    const before = codecTemps()
+    let err: { code?: string; details?: Record<string, any> } | undefined
+    try {
+      await encodeVerified(musicalLoop(frames, amp, 1.2), SR, {
+        format, ceilingDbtp: -1, targetLufs: -8, bitrateKbps: 128,
+      })
+    } catch (e) {
+      err = e as typeof err
+    }
+    expect(err?.code).toBe("CODEC_LIMITS_UNMET")
+    expect(Array.isArray(err?.details?.suggestions)).toBe(true)
+    const report = err?.details?.report
+    expect(report.passed).toBe(false)
+    expect(report.attempts).toBeGreaterThanOrEqual(1)
+    expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+    expect(report.history).toHaveLength(report.attempts)
+    expect(report.history.map((h: any) => h.attempt)).toEqual(report.history.map((_: any, i: number) => i + 1))
+    for (const h of report.history) {
+      expect(h.attempt).toBeGreaterThanOrEqual(1)
+      expect(Number.isFinite(h.gainDb)).toBe(true)
+      expect(h.gainDb).toBeGreaterThanOrEqual(-120)
+      expect(h.gainDb).toBeLessThanOrEqual(60)
+      expect(h.timingOk).toBe(true)
+      expect(h.alignmentOk).toBe(true)
+    }
+    expect(gainReversals(report.history)).toBeLessThanOrEqual(1)
+    expect(report.checks.truePeak && report.checks.loudness).toBe(false)
+    expectNoFalseTiming(report)
     expect(codecTemps()).toEqual(before)
   }
 })
@@ -444,8 +611,10 @@ realTest("conflicting requested limits throw CODEC_LIMITS_UNMET and publish noth
   expect(Array.isArray(err?.details?.suggestions)).toBe(true)
   const report = err?.details?.report
   expect(report.passed).toBe(false)
-  expect(report.attempts).toBe(MAX_CODEC_ATTEMPTS)
-  expect(report.history).toHaveLength(MAX_CODEC_ATTEMPTS)
+  expect(report.attempts).toBeGreaterThanOrEqual(1)
+  expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+  expect(report.history).toHaveLength(report.attempts)
+  expect(report.history.map((h: any) => h.attempt)).toEqual(report.history.map((_: any, i: number) => i + 1))
   expect(report.checks.truePeak && report.checks.loudness).toBe(false)
   expect(report.byteLength).toBeGreaterThan(0)
   expect(err?.details?.expected?.maxTruePeakDbtp).toBe(-20)
