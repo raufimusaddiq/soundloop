@@ -28,7 +28,8 @@ import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandS
 import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import {
-  BLOCK_CACHE_FRAMES, BlockCache, blockCacheScope, blockConfigDigest, blockSourceDigest, nextBlockPrefix,
+  BLOCK_CACHE_FRAMES, BLOCK_CACHE_MIN_BLOCK_BYTES, BLOCK_CACHE_TRANSIENT_BYTES, BlockCache,
+  blockCacheScope, blockConfigDigest, blockSourceDigest, nextBlockPrefix,
   type BlockOutputEntry, type BlockStateEntry, type BlockTelemetryAcc,
 } from "./block-cache.ts"
 import type { TableBinding } from "./dsp/tables.ts"
@@ -910,6 +911,8 @@ export interface RenderMemoryPlan {
   tapBytes: number
   cacheResidentBytes: number
   cachePendingBytes: number
+  blockCacheResidentBytes: number
+  blockCacheTransientBytes: number
   delayBytes: number
   stateBytes: number
   sampleBytes: number
@@ -1106,10 +1109,17 @@ function planMemory(
   retainTaps = true,
   samples?: Map<string, [Float32Array, Float32Array]>,
   streamMetrics = false,
+  blockCache?: BlockCache,
+  blockCacheNodes = 0,
 ): RenderMemoryPlan {
   const perTapBytes = plan.frames * 8
   const cacheResidentBytes = cache?.residentBytes ?? 0
   const cachePendingBytes = estimateCachePendingBytes(cache, keys, end)
+  const blockCacheResidentBytes = blockCache?.residentBytes ?? 0
+  // The live LRU can fill its whole budget while plan-held hits stay referenced
+  // after eviction, and each eligible node holds one pending chunk while rendering.
+  const blockCacheTransientBytes = blockCache
+    ? blockCache.budget + blockCacheNodes * BLOCK_CACHE_TRANSIENT_BYTES : 0
   const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
   const sampleBytes = estimateSampleBytes(samples)
@@ -1118,11 +1128,13 @@ function planMemory(
   // Per-window dynamics telemetry: a few bytes per window for every compressor/limiter insert.
   const dynamicsDevices = graph.nodes.reduce((n, node) => n + node.inserts.filter(gd => gd.type === "stock.compressor" || gd.type === "stock.limiter").length, 0)
   const dynamicsBytes = dynamicsDevices * DynamicsWindows.bytes(dynamicsPlan(plan.frames, plan.sampleRate))
-  const fixedBytes = cacheResidentBytes + cachePendingBytes + delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes + dynamicsBytes
+  const fixedBytes = cacheResidentBytes + cachePendingBytes + blockCacheResidentBytes + blockCacheTransientBytes +
+    delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes + dynamicsBytes
   const tapBytes = tapIds.length * perTapBytes
   const totalBytes = fixedBytes + (retainTaps ? tapBytes : 0)
   const breakdown =
     `output ${perTapBytes}, cache resident ${cacheResidentBytes} + pending ${cachePendingBytes}, ` +
+    `block cache resident ${blockCacheResidentBytes} + transient ${blockCacheTransientBytes}, ` +
     `delay lines ${delayBytes}, state ${stateBytes}, samples ${sampleBytes}, streaming ${streamBytes}, ` +
     `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}, dynamics windows ${dynamicsBytes}`
   if (tapIds.length > 0 && fixedBytes > MAX_OUTPUT_BYTES) {
@@ -1157,6 +1169,8 @@ function planMemory(
     tapBytes,
     cacheResidentBytes,
     cachePendingBytes,
+    blockCacheResidentBytes,
+    blockCacheTransientBytes,
     delayBytes,
     stateBytes,
     sampleBytes,
@@ -1189,6 +1203,8 @@ interface RenderPrep {
   end: number
   keys: Map<string, string>
   memory: RenderMemoryPlan
+  /** Effective block cache after memory-budget bypass (undefined when disabled). */
+  blockCache?: BlockCache
   /** aux tap id -> owning node, plugin device and CLAP output bus */
   auxTaps: Map<string, { node: string; device: string; bus: number }>
 }
@@ -1232,12 +1248,40 @@ function prepareRender(
     ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame, auxBuses) : new Map<string, string>()
   // A node owning an aux tap must run its plugin live: cached stems carry only the main mix.
   for (const a of auxTaps.values()) keys.delete(a.node)
-  const memory = planMemory(
-    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics,
+  let blockCache = options.blockCache
+  let blockCacheNodes = 0
+  if (blockCache) {
+    for (const node of graph.nodes)
+      if (node.kind === "track" && blockCacheScope(score, graph, node.id, sr).ok) blockCacheNodes++
+    if (blockCache.budget < BLOCK_CACHE_MIN_BLOCK_BYTES) {
+      blockCache.noteBypass()
+      blockCache = undefined
+    }
+  }
+  const memoryFor = (bc: BlockCache | undefined): RenderMemoryPlan => planMemory(
+    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics, bc, blockCacheNodes,
   )
+  const bypassBlockCache = (bc: BlockCache): RenderMemoryPlan => {
+    const fallback = memoryFor(undefined)
+    bc.noteBypass()
+    return fallback
+  }
+  let memory: RenderMemoryPlan
+  try {
+    memory = memoryFor(blockCache)
+    if (blockCache && retainTaps && memory.totalBytes > memory.budgetBytes) {
+      memory = bypassBlockCache(blockCache)
+      blockCache = undefined
+    }
+  } catch (error) {
+    if (blockCache && (error as { code?: string }).code === "RENDER_MEMORY") {
+      memory = bypassBlockCache(blockCache)
+      blockCache = undefined
+    } else throw error
+  }
   return {
     score, options, basePlan, graph, nodeById, pluginOpts, tapIds, tapLatency,
-    maxLatency, plan, firstByTap, end, keys, memory, auxTaps,
+    maxLatency, plan, firstByTap, end, keys, memory, ...(blockCache ? { blockCache } : {}), auxTaps,
   }
 }
 
@@ -1390,7 +1434,7 @@ async function runRender(
     }
 
     // Stateful block-cache plans: only eligible audio-clip stock FX tracks.
-    const blockCache = options.blockCache
+    const blockCache = prep.blockCache
     const blockWindowKey = `${plan.fromFrame}:${plan.untilFrame}`
     const blockPlans = new Map<string, NodeBlockPlan>()
     const mergeChunkTelemetry = (nodeId: string, telemetry: Record<string, BlockTelemetryAcc>): void => {
@@ -1455,6 +1499,15 @@ async function runRender(
         if (fallback) {
           blockCache.noteFallback()
           for (const ch of chunks) { delete ch.hit; delete ch.restore }
+        } else {
+          // Real hits/restores refresh both LRU queues; peek alone never did.
+          for (const ch of chunks) {
+            if (ch.hit !== undefined) {
+              ch.hit = blockCache.getBlock(ch.prefixAfter) ?? ch.hit
+              blockCache.getState(ch.prefixAfter)
+            }
+            if (ch.restore !== undefined) ch.restore = blockCache.getState(ch.prefixBefore) ?? ch.restore
+          }
         }
         blockPlans.set(id, { chunks })
       }

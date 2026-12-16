@@ -16,6 +16,13 @@ export const BLOCK_CACHE_EFFECTS: ReadonlySet<string> = new Set([
   "stock.gain", "stock.eq", "stock.filter", "stock.bitcrusher", "stock.gate",
 ])
 
+/** Fixed per-slot accounting overhead (keys, maps, metadata); keeps zero-byte budgets bounded. */
+export const BLOCK_CACHE_ENTRY_OVERHEAD = 128
+/** Worst-case transient memory per eligible node: one pending stereo chunk + snapshot scratch. */
+export const BLOCK_CACHE_TRANSIENT_BYTES = BLOCK_CACHE_FRAMES * 2 * 4 + 8192
+/** Smallest budget that can admit one full stereo chunk (otherwise render bypasses cleanly). */
+export const BLOCK_CACHE_MIN_BLOCK_BYTES = BLOCK_CACHE_FRAMES * 2 * 4 + BLOCK_CACHE_ENTRY_OVERHEAD
+
 export interface BlockTelemetryAcc {
   type: string
   blocks: number
@@ -37,6 +44,7 @@ export interface BlockCacheStats {
   stateRestores: number
   stateFallbacks: number
   unsupported: number
+  bypasses: number
   evictions: number
   hitFrames: number
   residentBytes: number
@@ -50,6 +58,10 @@ type Slot =
 const sha256 = (text: string): string => new Bun.CryptoHasher("sha256").update(text).digest("hex")
 const bytesOf = (view: Float32Array): Uint8Array =>
   new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+const encoder = new TextEncoder()
+const keyBytes = (key: string): number => encoder.encode(key).byteLength
+const telemetryBytes = (telemetry: Record<string, BlockTelemetryAcc>): number =>
+  encoder.encode(JSON.stringify(telemetry)).byteLength
 
 export function blockConfigDigest(config: unknown): string {
   return sha256(`block-cache-v1\n${canonical(config)}`)
@@ -96,8 +108,12 @@ export function blockCacheScope(
   const track = score.tracks.find((t) => t.id === nodeId)
   if (!track) return { ok: false, reason: "missing track" }
   if (track.frozen) return { ok: false, reason: "frozen track" }
+  if (track.mute) return { ok: false, reason: "muted track" }
+  if (track.solo || score.tracks.some((t) => t.solo)) return { ok: false, reason: "soloed score" }
+  if (node.silent) return { ok: false, reason: "silent track" }
   if (track.clips.length > 0) return { ok: false, reason: "track has MIDI clips" }
   if (!(track.audioClips ?? []).some((c) => !c.muted)) return { ok: false, reason: "no unmuted audio clips" }
+  if (node.inserts.length === 0) return { ok: false, reason: "no FX chain" }
   for (const e of graph.edges) {
     if ((e.from === nodeId || e.to === nodeId) && (e.via === "send" || e.via === "sidechain"))
       return { ok: false, reason: `${e.via} routing` }
@@ -129,7 +145,7 @@ export class BlockCache {
   private totalBytes = 0
   private readonly counters = {
     blockHits: 0, blockMisses: 0, stateRestores: 0, stateFallbacks: 0,
-    unsupported: 0, evictions: 0, hitFrames: 0,
+    unsupported: 0, bypasses: 0, evictions: 0, hitFrames: 0,
   }
   constructor(readonly budget = 16 * 1024 * 1024) {
     if (!Number.isFinite(budget) || budget < 0) throw new RangeError(`invalid block cache budget: ${String(budget)}`)
@@ -158,18 +174,28 @@ export class BlockCache {
     return slot.entry
   }
   putBlock(prefix: string, entry: BlockOutputEntry): boolean {
-    return this.put(this.slotKey("block", prefix), {
-      kind: "block", entry,
-      bytes: entry.pair[0].byteLength + entry.pair[1].byteLength,
-    })
+    const key = this.slotKey("block", prefix)
+    const bytes = BLOCK_CACHE_ENTRY_OVERHEAD + keyBytes(key) + encoder.encode(entry.windowKey).byteLength +
+      telemetryBytes(entry.telemetry) + entry.pair[0].byteLength + entry.pair[1].byteLength
+    return this.put(key, { kind: "block", entry, bytes })
   }
   peekState(prefix: string): BlockStateEntry | undefined {
     const slot = this.slots.get(this.slotKey("state", prefix))
     return slot?.kind === "state" ? slot.entry : undefined
   }
+  getState(prefix: string): BlockStateEntry | undefined {
+    const key = this.slotKey("state", prefix)
+    const slot = this.slots.get(key)
+    if (slot?.kind !== "state") return undefined
+    this.slots.delete(key)
+    this.slots.set(key, slot)
+    return slot.entry
+  }
   putState(prefix: string, snapshots: Float64Array[]): boolean {
-    const bytes = snapshots.reduce((sum, s) => sum + s.byteLength, 0)
-    return this.put(this.slotKey("state", prefix), { kind: "state", entry: { snapshots }, bytes })
+    const key = this.slotKey("state", prefix)
+    const bytes = BLOCK_CACHE_ENTRY_OVERHEAD + keyBytes(key) + snapshots.length * 32 +
+      snapshots.reduce((sum, s) => sum + s.byteLength, 0)
+    return this.put(key, { kind: "state", entry: { snapshots }, bytes })
   }
   private put(key: string, slot: Slot): boolean {
     if (slot.bytes > this.budget) return false
@@ -196,6 +222,7 @@ export class BlockCache {
   noteRestore(): void { this.counters.stateRestores++ }
   noteFallback(): void { this.counters.stateFallbacks++ }
   noteUnsupported(): void { this.counters.unsupported++ }
+  noteBypass(): void { this.counters.bypasses++ }
 
   clear(): void {
     this.slots.clear()
@@ -207,6 +234,7 @@ export class BlockCache {
     this.counters.stateRestores = 0
     this.counters.stateFallbacks = 0
     this.counters.unsupported = 0
+    this.counters.bypasses = 0
     this.counters.evictions = 0
     this.counters.hitFrames = 0
   }

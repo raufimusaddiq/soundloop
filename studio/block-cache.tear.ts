@@ -5,8 +5,8 @@
 // within the cache budget, and leave unsupported paths on the cold fallback.
 import { assert, choice, g, generated, host, test, type Choice } from "@anomaly/tear/mbt"
 import { audioKey } from "./audioclip.ts"
-import { BLOCK_CACHE_EFFECTS, BLOCK_CACHE_FRAMES, BlockCache, type BlockCacheStats } from "./block-cache.ts"
-import { bounceDetailed } from "./bounce.ts"
+import { BLOCK_CACHE_EFFECTS, BLOCK_CACHE_ENTRY_OVERHEAD, BLOCK_CACHE_FRAMES, BlockCache, type BlockCacheStats } from "./block-cache.ts"
+import { bounceDetailed, planRenderMemory } from "./bounce.ts"
 import { canonical } from "./project.ts"
 import type { AudioClip, Score } from "./types.ts"
 
@@ -81,6 +81,7 @@ function statsDelta(before: BlockCacheStats, after: BlockCacheStats) {
     stateRestores: after.stateRestores - before.stateRestores,
     stateFallbacks: after.stateFallbacks - before.stateFallbacks,
     unsupported: after.unsupported - before.unsupported,
+    bypasses: after.bypasses - before.bypasses,
     evictions: after.evictions - before.evictions,
     hitFrames: after.hitFrames - before.hitFrames,
   }
@@ -243,6 +244,42 @@ const matrixHost = host<null, MatrixAct, MatrixReply>({
         if (d[k as keyof typeof d] !== v)
           counterIssues.push(`${label}: ${k} ${d[k as keyof typeof d]} != ${v} (${JSON.stringify(d)})`)
     }
+    // Direct cache accounting: zero budget rejects everything, small budgets cap slot count,
+    // and getState/getBlock hits refresh both LRU queues.
+    const pair = (): [Float32Array, Float32Array] => [new Float32Array(4), new Float32Array(4)]
+    const zeroCache = new BlockCache(0)
+    if (zeroCache.putBlock("p", { pair: pair(), telemetry: {}, windowKey: "w" })) memoryIssues.push("zero budget admitted block")
+    if (zeroCache.putState("p", [Float64Array.of(1)])) memoryIssues.push("zero budget admitted state")
+    if (zeroCache.residentBytes !== 0 || zeroCache.stats.cachedBlocks !== 0 || zeroCache.stats.cachedStates !== 0)
+      memoryIssues.push("zero budget accumulated slots")
+    const micro = new BlockCache(512)
+    for (let i = 0; i < 100; i++) {
+      micro.putState(`k${i}`, [Float64Array.of(1)])
+      micro.putBlock(`b${i}`, { pair: pair(), telemetry: {}, windowKey: "w" })
+    }
+    if (micro.residentBytes > 512 || micro.stats.cachedBlocks + micro.stats.cachedStates > Math.floor(512 / BLOCK_CACHE_ENTRY_OVERHEAD))
+      memoryIssues.push(`small budget slots/resident unbounded: ${micro.stats.cachedBlocks + micro.stats.cachedStates} / ${micro.residentBytes}`)
+    const probeS = new BlockCache(4096)
+    probeS.putState("a", [Float64Array.of(1)])
+    const stateBytes = probeS.residentBytes
+    if (stateBytes <= 0) memoryIssues.push("state entry missing overhead accounting")
+    const lruS = new BlockCache(stateBytes * 2)
+    lruS.putState("a", [Float64Array.of(1)]); lruS.putState("b", [Float64Array.of(1)])
+    lruS.getState("a")
+    lruS.putState("c", [Float64Array.of(1)])
+    if (lruS.peekState("a") === undefined || lruS.peekState("c") === undefined || lruS.peekState("b") !== undefined)
+      memoryIssues.push("getState did not refresh state LRU")
+    const probeB = new BlockCache(4096)
+    probeB.putBlock("a", { pair: pair(), telemetry: {}, windowKey: "w" })
+    const blockBytes = probeB.residentBytes
+    if (blockBytes <= 16) memoryIssues.push("block entry missing metadata overhead")
+    const lruB = new BlockCache(blockBytes * 2)
+    lruB.putBlock("a", { pair: pair(), telemetry: {}, windowKey: "w" }); lruB.putBlock("b", { pair: pair(), telemetry: {}, windowKey: "w" })
+    lruB.getBlock("a")
+    lruB.putBlock("c", { pair: pair(), telemetry: {}, windowKey: "w" })
+    if (lruB.peekBlock("a") === undefined || lruB.peekBlock("c") === undefined || lruB.peekBlock("b") !== undefined)
+      memoryIssues.push("getBlock did not refresh block LRU")
+
     const cache = new BlockCache(4 * 1024 * 1024)
     const coldBase = await bounceDetailed(base, opts)
     let before = cache.stats
@@ -306,6 +343,43 @@ const matrixHost = host<null, MatrixAct, MatrixReply>({
     const coldWin = await bounceDetailed(base, winOpts)
     expectStats("window-change", cache, before, { blockHits: 0, blockMisses: 3, stateRestores: 0 })
     check("window-change", warmWin, coldWin)
+
+    // Scope rejects no-FX, muted and soloed tracks without allocating cache entries.
+    for (const [label, score] of [
+      ["no-fx", (() => { const x = fixture(); x.devices = []; x.chains = []; return x })()],
+      ["muted", (() => { const x = fixture(); x.tracks[0]!.mute = true; return x })()],
+      ["solo", (() => { const x = fixture(); x.tracks[0]!.solo = true; return x })()],
+    ] as const) {
+      const residentBefore = cache.stats.residentBytes
+      before = cache.stats
+      const warmS = await bounceDetailed(score, { ...opts, blockCache: cache })
+      const coldS = await bounceDetailed(score, opts)
+      expectStats(`unsupported-${label}`, cache, before, { blockHits: 0, blockMisses: 0, stateRestores: 0, unsupported: 1 })
+      if (cache.stats.residentBytes !== residentBefore) memoryIssues.push(`${label}: cache mutated`)
+      check(`unsupported-${label}`, warmS, coldS)
+    }
+
+    // Memory planning accounts for block-cache retention + transient pending chunks;
+    // a cache too large for the render budget is bypassed cleanly.
+    const planned = planRenderMemory(base, { ...opts, blockCache: cache })
+    if (planned.blockCacheResidentBytes !== cache.residentBytes || planned.blockCacheTransientBytes <= 0)
+      memoryIssues.push(`plan missing block cache accounting: ${JSON.stringify(planned)}`)
+    if (planned.fixedBytes < cache.residentBytes + planned.blockCacheTransientBytes)
+      memoryIssues.push("plan fixedBytes does not include block cache retention")
+    const hugePlanCache = new BlockCache(600 * 1024 * 1024)
+    const hugePlan = planRenderMemory(base, { ...opts, blockCache: hugePlanCache })
+    if (hugePlan.fixedBytes > hugePlan.budgetBytes || hugePlan.blockCacheResidentBytes !== 0 || hugePlan.blockCacheTransientBytes !== 0)
+      memoryIssues.push("huge cache not bypassed in memory plan")
+    if (hugePlanCache.stats.bypasses !== 1) counterIssues.push("huge plan bypass counter")
+    const huge = new BlockCache(600 * 1024 * 1024)
+    const warmHuge = await bounceDetailed(base, { ...opts, blockCache: huge })
+    check("memory-bypass", warmHuge, coldBase)
+    if (huge.stats.bypasses !== 1 || huge.stats.blockHits !== 0 || huge.stats.blockMisses !== 0 || huge.residentBytes !== 0)
+      counterIssues.push(`memory bypass touched cache: ${JSON.stringify(huge.stats)}`)
+    const zero = new BlockCache(0)
+    const warmZero = await bounceDetailed(base, { ...opts, blockCache: zero })
+    check("zero-budget", warmZero, coldBase)
+    if (zero.stats.bypasses !== 1 || zero.residentBytes !== 0 || zero.stats.cachedBlocks !== 0) memoryIssues.push("zero budget bypass")
 
     // Bounded cache: evictions force fallback/recompute yet stay bit-exact and within budget.
     const budget = 250_000
