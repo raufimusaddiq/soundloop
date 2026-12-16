@@ -100,9 +100,9 @@ soundloop guide metrics
 soundloop review '{"session":"ID","audio":"WAV","textOnly":true,"source":"return review.findings.map(f=>f.id)"}'
 ```
 
-Guide topics: `brief`, `timeline`, `plugins`, `synthesis`, `performance`,
-`drums`, `vocals`, `layering`, `spatial`, `mixing`, `evaluation`,
-`delivery` and `metrics`. Each gives a question,
+Guide topics: `restoration`, `timeline`, `plugins`, `brief`, `synthesis`,
+`performance`, `drums`, `vocals`, `layering`, `spatial`, `mixing`,
+`evaluation`, `delivery`, `film` and `metrics`. Each gives a question,
 actions, evidence to inspect and the next tools. MCP `textOnly:true` omits
 media attachments on `probe`, `sheet`, `review`, `audition` and
 `contribution`. Measurements and artifact IDs are unchanged. CLI JSON is
@@ -139,7 +139,7 @@ To test a voice, supply `function voice(v,p,s,d)` instead. The stimulus
 defaults to A4, held for half the probe. `notes` accepts score notes in ticks
 at the session tempo. Pass `params` to vary controls. `chain` accepts up to
 16 complete device objects in signal order after the optional source,
-including stock processors and scanned CLAP instruments and effects. Use
+including stock processors and scanned CLAP or VST3 instruments and effects. Use
 `bounce` for project assets, keys, sends and automation.
 
 `probe.harmonics` and `timbre.tracks[].harmonics` sample isolated written
@@ -634,7 +634,8 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   presets. CLAP transport (tempo, time signature, sample rate and
   song position are forwarded to the plugin), MIDI CC / pitch-bend
   automation, and native preset discovery/load (`plugins.presets` /
-  `plugins.presetLoad`) are supported for CLAP devices.
+  `plugins.presetLoad`) are supported for CLAP devices. VST3 devices receive
+  CC / pitch bend only when the plugin's controller implements `IMidiMapping`.
 - Multi-pass `master` and multi-tap `timbre` require deterministic plugins.
   Scanning alone does not establish determinism. On `NONDETERMINISTIC_MULTIPASS`,
   freeze affected instrument tracks first (including any keyed compression),
@@ -828,13 +829,19 @@ Cargo-free Rust CLAP/VST3 hosts and local Rust fixtures directly with `rustc
 Set `SOUNDLOOP_RUSTC` to a compiler path or `none` to use prebuilt hosts only.
 The native monitor daemon
 (`studio/audio/monitor-daemon.c` + `miniaudio.h`) stays on C and uses the
-existing C compiler detection: GCC/Clang on Linux/macOS, or Visual Studio C++
-Build Tools (MSVC `cl.exe`, auto-detected via `vswhere`), MinGW GCC, or Clang
-on Windows (`SOUNDLOOP_COMPILER` prefers `gcc`, `clang` or `msvc`). On Windows,
+existing C compiler detection: GCC, then Clang (or `cc`) on Linux/macOS; on
+Windows MinGW GCC when it is on `PATH`, then Visual Studio C++ Build Tools
+(MSVC `cl.exe`, auto-detected via `vswhere`), then Clang. `SOUNDLOOP_COMPILER`
+(`gcc`, `clang` or `msvc`) prefers one toolchain when it is available. On Windows,
 separate multiple directories in `SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH`,
 `VST3_PATH` and `LV2_PATH` with `;` (instead of `:`). For the compiled CLI, run
-`scan-plugins` from the source checkout once with the same `SOUNDLOOP_HOME` to
-build the hosts.
+`scan-plugins <dir...>` once from the source checkout with the same
+`SOUNDLOOP_HOME` to build the hosts.
+
+CI (`.github/workflows/ci.yml`) runs on Ubuntu (GCC) and Windows (MSVC) with
+Bun 1.4.5 and rustc 1.93.1: typecheck, a native toolchain check
+(`.github/scripts/native-ci.ts`), the property tests, Tear models at 100 runs,
+CLAP/VST3 crash and timeout isolation, and a standalone CLI build and smoke test.
 
 `bun run test:tear` runs Tear's
 properties through its Bun adapter, then discovers `*.tear.ts` models and runs
@@ -940,7 +947,7 @@ This is a small mono synth, not a plugin host or a perceptual listening model.
 
 ## Native monitor (P3-A)
 
-`studio/audio/monitor-daemon.c` (vendored miniaudio 0.11.26, MIT-0/public domain) is a playback daemon: newline-JSON on stdin/stdout (`init load play pause seek loop swap gain mute status quit`; test aids `pump`, `stall`). Devices: `default` (WASAPI/CoreAudio/PipeWire-Pulse-ALSA), `null` (headless, real-time clocked; `--null` forces it), `offline` (deterministic, driven by `pump`). `studio/audio/build.ts` compiles it with the toolchain from `plugins/build.ts` (cl.exe/gcc/clang), cached by digest; `SOUNDLOOP_NATIVE_MONITOR=0` disables it. `NativeTransport` (studio/transport.ts) drives it: play/pause/seek/setLoop/hotSwapRevision (bar-quantized, click-free)/solo/mute/status; host tools `transport.status|play|seek|loop|swap`. `monitor` and `--play` use it and fall back to aplay/paplay/ffplay. Offline `bounce` never touches it. Solo/mute auditions layer over the authored flags: audition mutes add to authored mutes (never lift them), a non-empty audition solo list replaces authored solos while active, and clearing restores the authored mix. `monitor` opens the native transport before its first render (a failed open does not render twice). A head with a different tempo/meter map restarts the transport: loop and play are re-established and the playhead returns to `fromBar`; the solo/mute audition carries over. Same-timing heads hot-swap on the bar and keep the playhead.
+`studio/audio/monitor-daemon.c` (vendored miniaudio 0.11.26, MIT-0/public domain) is a playback daemon: newline-JSON on stdin/stdout (`init load play pause seek loop swap gain mute status quit`; test aids `pump`, `stall`). Devices: `default` (WASAPI/CoreAudio/PipeWire-Pulse-ALSA), `null` (headless, real-time clocked; `--null` forces it), `offline` (deterministic, driven by `pump`); `transport.swap` takes `device` (default `SOUNDLOOP_MONITOR_DEVICE`, else `default`). `studio/audio/build.ts` compiles it with the toolchain from `plugins/build.ts` (cl.exe/gcc/clang), cached by digest; `SOUNDLOOP_NATIVE_MONITOR=0` disables it. `NativeTransport` (studio/transport.ts) drives it: play/pause/seek/setLoop/hotSwapRevision (bar-quantized, click-free)/solo/mute/status; host tools `transport.status|play|seek|loop|swap`. `monitor` and `--play` use it and fall back to aplay/paplay/ffplay. Offline `bounce` never touches it. Solo/mute auditions layer over the authored flags: audition mutes add to authored mutes (never lift them), a non-empty audition solo list replaces authored solos while active, and clearing restores the authored mix. `monitor` opens the native transport before its first render (a failed open does not render twice). A head with a different tempo/meter map restarts the transport: loop and play are re-established and the playhead returns to `fromBar`; the solo/mute audition carries over. Same-timing heads hot-swap on the bar and keep the playhead.
 
 ## True peak, 128 tracks and per-window dynamics
 
@@ -973,7 +980,7 @@ the higher peaks and may reduce gain more. Opt-in calibration against FFmpeg:
 `studio/score.ts`, the `tracks` schema `maxItems`, validation message
 `track count must be an integer in 1..128`). Render state, delay lines and the
 streaming meters scale with node count inside the existing render memory budget
-(`planRenderMemory` still rejects over-budget requests; the cap was raised from the upstream 64 to 128 in this branch). Limits that stay lower
+(`planRenderMemory` still rejects over-budget requests; the cap was raised from 64 to 128). Limits that stay lower
 are explicit: `masking` 2–16 tracks (pairwise), `midi` 16 tracks, `layers`
 `tracks` filter 128. Neither tool truncates silently.
 

@@ -147,8 +147,8 @@ Multi-bus use from a score:
   and renders without aux taps send no extra fields and no extra bytes.
   Aux taps are not routed into other tracks (shortcut: tap only; upgrade to
   graph edges if aux buses must feed the mixer).
-`host/clap_host.rs` emits that reason via `unsupportedPortLayout(ports)` in
-`scan.ts`.
+`unsupportedPortLayout(ports)` in `scan.ts` mirrors the `check_layout` rule in
+`host/clap_host.rs` and records that reason.
 
 The plugin hosts, protocol test, and test plugins are **Cargo-free Rust**: pure
 `std`, no `Cargo.toml`/`Cargo.lock`, compiled directly with
@@ -169,7 +169,7 @@ with the existing C compiler detection.
 | `host/clap_abi.rs` | exact `#[repr(C)]` CLAP 1.2.6 ABI structs/constants for the host and test plugins |
 | `host/host_common.rs` | pure-`std` JSON parser/serializer, base64, bounded line + binary frame I/O, state-file transfer, RAII `Library` |
 | `host/vst3_abi.rs` | clean-room MIT subset of the VST3 COM binary ABI (`FUnknown`, `IPluginFactory` through `IPluginFactory3` including Unicode class info, `IComponent`, `IAudioProcessor`, `IEditController`, `IParameterChanges`, `IEventList`, `IBStream`, `ProcessData`, `ProcessContext`, ...); x64/POSIX vtable layout |
-| `host/vst3_host.rs` | Cargo-free Rust out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
+| `host/vst3_host.rs` | Cargo-free Rust out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`; `list_presets` reports unsupported and `load_preset` returns `UNSUPPORTED`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
 | `host/protocol_test.rs` | cross-platform Rust protocol tests built by `make test` / `buildProtocolTest()` via `std::process::Command` pipes |
 | `test-plugins/testsynth.rs` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
 | `test-plugins/testgain.rs` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
@@ -187,7 +187,7 @@ with the existing C compiler detection.
 | `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; canonicalizes (realpath) every directory/binary and rejects escapes/`..` (blocklist with sanitized reason); marks unsupported port layouts `status:"unsupported"`; probes `.vst3` bundles through the sibling `vst3-host` with the same init/activate/deactivate sequence (`vst3:<class id hex>`, `path` = the module binary inside the bundle, digest of that file; falls back to `unsupported` "discovery only" when `vst3-host` is not built); `.lv2` stays discovery-only; exports `assertTrustedBinary(path, roots)`; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
 | `client.ts` | `PluginWorker`, `PluginError`, `createPluginDevice`; synchronous `Device`-shaped plugin device; verifies trusted roots + actual binary digest before every open; `verifyBinary()` on device |
 | `protocol.ts` | SAB layout, bridge limits and shared metadata types |
-| `worker.ts` | worker-thread bridge owning one `clap-host` child |
+| `worker.ts` | worker-thread bridge owning one `clap-host` or `vst3-host` child |
 | `describe.ts` | `describePlugin(id, {query, offset, limit, inventory?, hostPath?, pinnedDigest?, trustedRoots?, deviceId?})` paged parameter description; `describePluginAll(...)` internal unpaged metadata API (all params, each with `readonly` and `writable`) |
 | `state.ts` | `captureState`, `restoreState`, `stateHash`, `storeStateObject`, `readStateObject` (sha256 content-addressed) |
 | `freeze.ts` | `renderPlugin`, `renderPluginChain`, `stereoDigest`, `checkDeterminism` |
@@ -230,7 +230,11 @@ Crashed/hung binaries are not listed as plugins and appear in `blocklist`
 
 CLI/MCP wiring: `plugins.scan` -> `scanPlugins`; `plugins.list` -> `listPlugins`;
 `plugins.describe` -> `describePlugin`; `plugins.state` -> `captureState` /
-`storeStateObject`; `plugins.freeze` -> `freeze.ts`.
+`storeStateObject`; `plugins.presets` / `plugins.presetLoad` -> host
+`list_presets` / `load_preset` (CLAP only). The `freeze` / `thaw` tools are
+implemented in `host.ts`: freeze renders the track's post-insert tap through the
+normal renderer into a `stock.sampler` asset; `freeze.ts` below is a standalone
+helper module that the host does not call.
 
 ### Describe
 
@@ -346,7 +350,8 @@ Default callers never set param 3 and keep exact passthrough.
 `params` accepts CLAP native values keyed by param ID string; unknown IDs throw
 `PluginError { code: "NOT_FOUND" }`. Precedence on creation: saved `state` is
 restored first, then explicit `params` are applied as overrides (explicit
-params win). `saveState`/`loadState` share the 4 MiB bound with the bridge. `PluginDevice` satisfies `studio/devices.ts`
+params win). `saveState`/`loadState` share the 64 MiB `STATE_MAX_BYTES` bound
+(inline up to 256 KiB, larger states through a temp file). `PluginDevice` satisfies `studio/devices.ts`
 `Device` structurally (`id, type:"plugin", params, latency, setParam, process,
 telemetry`) plus `pluginId, kind, info, extensions, describeParams, saveState,
 loadState, dispose`.
@@ -441,7 +446,9 @@ state hashes, missing id/type/plugin.
   units/programs/preset load, no sample-size 64, one main stereo/mono bus per
   direction (aux/side-chain buses stay inactive), events only on event bus 0,
   CC/pitch bend only for controllers that implement `IMidiMapping`. macOS
-  bundles (`bundleEntry`) are unverified. The bundled test plugins have
+  bundles are unverified: the host loads `Contents/MacOS/<name>` and calls
+  `ModuleEntry` only when exported; it does not call `bundleEntry`/`bundleExit`.
+  The bundled test plugins have
   been exercised on Windows x64/MSVC and Linux x64/GCC, not every third-party plugin.
 - For CLAP layouts see [Hosted CLAP surface](#hosted-clap-surface).
   Note outputs are reported but not connected. CLAP preset discovery and
@@ -449,5 +456,7 @@ state hashes, missing id/type/plugin.
 - State transfer is capped at 64 MiB; large states use temporary files.
 - No rlimits / network sandbox on the child yet (process isolation + per-block
   timeout + SIGKILL only).
-- `determinismCheck` renders fresh devices; arbitrary plugin nondeterminism is
-  reported, not automatically frozen — callers should freeze via `freeze.ts`.
+- `checkDeterminism` renders fresh devices; arbitrary plugin nondeterminism is
+  reported, not automatically frozen. Multi-pass host tools trust only an
+  inventory entry explicitly marked deterministic (`deterministic`/`bitExact`
+  or a matching feature); otherwise freeze the track with the `freeze` tool.

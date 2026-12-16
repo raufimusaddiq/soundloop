@@ -4,6 +4,11 @@ Owner: `studio/dsp/**` only. Nothing outside this directory was edited. This fil
 contract for the later integrator who wires it into `devices.ts`, `mixer.ts`, `bounce.ts`,
 `host.ts`, `cli.ts`, `mcp.ts`, etc.
 
+> Status: this wiring has since landed. Scores use `{type:"dsl", source | patch, params,
+> tables?}` devices (a `patch` reference is pinned to its source on commit), `device {}` and
+> `dsl` describe them, and the `generate` tool stores generated WAV assets. Notes below that
+> say "not added here" describe the original Phase 2b/2c hand-off.
+
 ## 1. Custom DSP device (Phase 2c)
 
 ```ts
@@ -11,7 +16,8 @@ import { createDslDevice, type DslDevice } from "./dsp/device.ts"
 import { describeDsl, compileDsl, DslCompileError } from "./dsp/compiler.ts"
 ```
 
-`createDslDevice({ source, params?, id?, blockBudgetMs? }, sampleRate)` returns a `DslDevice`
+`createDslDevice({ source, params?, id?, blockBudgetMs?, tables? }, sampleRate)` returns a `DslDevice`
+(`source` may also be a built-in patch reference such as `"patch:rhodes_tine"`),
 which structurally implements the stock `Device` interface from `studio/devices.ts`:
 
 - `id` (default `"dsl"`), `type: "dsl"`, `params` (numeric `Params` object, defaults applied,

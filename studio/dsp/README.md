@@ -325,7 +325,7 @@ or functions.
   effect data segment contains only non-zero initial state (state vars + noise seed), never
   delay buffers.
 - polyphony 1..32
-- fixed loop iterations ≤ 64 unreleased (unrolled)
+- fixed loop iterations ≤ 64 (unrolled)
 - total compiled statement/expression operations ≤ 250 000
 - expanded work ≤ 50 000 operations per output sample, enforced both at compile time and
   against actual runtime chunks before WASM dispatch. Synchronous WASM cannot be pre-empted
@@ -417,3 +417,17 @@ max sample difference < 1e-6.
 | `bitcrush.js` | effect | bit-depth quantize + sample-rate hold; hyperpop, glitch, electro |
 | `gated_reverb.js` | effect | cross-fed feedback delays with envelope gate; synthwave, 80s pop |
 | `morph_wavetable.js` | instrument | stereo analog_morph wavetable (readTable2D) + ladder, CC1/CC11/CC74 morph and filter; synthwave, ambient pads, pop keys |
+| `bowed_string.js` | instrument | stick-slip bow on a two-segment waveguide string + coupled body, delayed vibrato; cinematic strings, chamber, folk fiddle |
+| `nylon_guitar.js` | instrument | plucked waveguide string, pick-position comb, fingertip damping, wooden body; bossa nova, flamenco-pop, singer-songwriter |
+| `blown_flute.js` | instrument | breath noise into a jet nonlinearity and waveguide bore, breath expression; world/folk leads, film melody |
+| `rhodes_tine.js` | instrument | sine FM body + inharmonic bell partial + tremolo; lo-fi hip-hop, neo-soul, jazz fusion |
+| `organ.js` | instrument | additive tonewheel drawbars + key click + percussion; house stabs, gospel/soul, reggae |
+| `pwm_brass.js` | instrument | two detuned pulse waves with PWM and filter envelope; synthwave, 80s pop, city pop |
+| `formant_vox.js` | instrument | glottal source through three morphing formants + breath; vocal chops, ambient choirs |
+| `steel_marimba.js` | instrument | modal mallet from wooden marimba to steel pan partials; afrobeats, tropical house, ambient bells |
+| `sub_harm.js` | instrument | sine sub + saturated 2nd–4th harmonics for small speakers; trap, drill, afrobeats |
+| `shimmer_pad.js` | instrument | octave-up partials through an LFO-modulated delay cloud; ambient, cinematic, dream pop |
+| `noise_riser.js` | instrument | resonant noise bandpass rising into a pitched air swell; techno, house, trance FX |
+| `reverse_swell.js` | instrument | swelling harmonic choir that opens its filter and cuts on release; ambient, synthwave, ballads |
+
+`patches` lists the same library with descriptions, genres and params; `patch <name>` returns the source.

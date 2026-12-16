@@ -17,7 +17,7 @@ and asset IDs — no shell, no plugin loading.
   loop. Use `status {session}` when resuming a project. `guide metrics`
   explains quantities, signs and missing measurements.
   `lab` lists modeling primitives and performance controls. Test a custom
-  source, stock chain or scanned CLAP device with `probe` before committing.
+  source, stock chain or scanned CLAP or VST3 device with `probe` before committing.
   Compare written parts in `layers`, then use `contribution` to audition a
   track, return or insert in the context of the full mix.
   Use `audibility` for numeric evidence of a buried part or return and

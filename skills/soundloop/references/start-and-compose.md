@@ -39,8 +39,9 @@ two-bar preview.
      major, m, 7, maj7, 6, 6/9, 9, 11, 13, add9, add11, m9, m11, maj9,
      dim7, m7b5, aug, sus2, sus4, 7sus4; voicings close/open/drop2/spread.
    - `music.note("D3", {duration?, velocity?})` → single Note at tick 0.
-   - `music.scale(tonic, mode)` → 15-note Note[] over two octaves on eighth
-     notes (i*480 ticks); tonic accepts pitch class "F", note name "F3" or
+   - `music.scale(tonic, mode)` → Note[] over two octaves plus the top tonic
+     (15 notes for a seven-note mode) on eighth notes (i*480 ticks); tonic
+     accepts pitch class "F", note name "F3" or
      MIDI number 53.
    - `music.bar(bar)` → tick (bar 1 = 0, 3840 ticks/bar).
    - `music.barTick(bar, score)` → tick honoring `meterMap` (4/4 → 3/4 → 4/4);
