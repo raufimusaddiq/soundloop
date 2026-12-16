@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MonitorDaemon, type DaemonOptions, type DaemonStatus } from "./audio/monitor.ts"
 import { recoverable } from "./errors.ts"
-import { barAtTick, barStartTick, scoreFrameToTick, scoreTickToFrame, timingKey, type TimingLike } from "./score.ts"
+import { barAtTick, barStartTick, meterSegments, scoreFrameToTick, scoreTickToFrame, timingKey, type TimingLike } from "./score.ts"
 
 export const TICKS_PER_BAR = 3840 // 960 ticks/quarter × 4/4 (PLAN.md §1); the default when no meterMap is given
 
@@ -69,6 +69,7 @@ export class Transport {
     this.sampleRate = opts.sampleRate ?? 48000
     this.bufferSize = opts.bufferSize ?? 512
     this.meter = { meterMap: opts.meterMap }
+    meterSegments(this.meter) // fail at construction (METER_NOT_ON_BAR_LINE), not on the first bar crossing
   }
 
   /** 1-based bar holding a tick under the meterMap (4/4 without one). */

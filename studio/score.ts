@@ -181,11 +181,10 @@ export function tempoSegments(score: TempoLike): TempoPoint[] {
   return out.map(p => ({ atTick: p.atTick, bpm: p.bpm, ...(p.curve ? { curve: p.curve } : {}) }))
 }
 
+/** Effective meter segments (implicit 4/4 from tick 0 when the map starts later).
+ *  Throws METER_NOT_ON_BAR_LINE when a change does not start on a bar line. */
 export function meterSegments(score: MeterLike): MeterPoint[] {
-  const map = score.meterMap ?? []
-  if (!map.length) return [{ atTick: 0, numerator: 4, denominator: 4 }]
-  const out = map[0].atTick > 0 ? [{ atTick: 0, numerator: 4, denominator: 4 }, ...map] : [...map]
-  return out.map(p => ({ atTick: p.atTick, numerator: p.numerator, denominator: p.denominator }))
+  return meterGrid(score).map(r => ({ atTick: r.atTick, numerator: r.numerator, denominator: r.denominator }))
 }
 
 const framesPerTick = (bpm: number, sr: number) => (60 * sr) / (PPQ * bpm)
@@ -279,37 +278,114 @@ export function bpmAtTick(tick: number, score: TempoLike): number {
 
 export const meterTicksPerBar = (m: MeterPoint): number => (m.numerator * 4 * PPQ) / m.denominator
 
-export function meterAtTick(tick: number, score: MeterLike): MeterPoint {
-  integer(tick, 0, MAX_TICK, "tick")
-  const segs = meterSegments(score)
-  let i = 0
-  while (i + 1 < segs.length && segs[i + 1].atTick <= tick) i++
-  return segs[i]
+/** A run of equal-length bars: starts on a bar line, `startBar` is its 1-based first bar. */
+interface MeterRun extends MeterPoint { ticksPerBar: number; startBar: number }
+const METER_DENOMINATORS: readonly number[] = [1, 2, 4, 8, 16, 32]
+const DEFAULT_METER_GRID: readonly MeterRun[] = [{ atTick: 0, numerator: 4, denominator: 4, ticksPerBar: 4 * PPQ, startBar: 1 }]
+
+/** One bar grid for every consumer (renderer, plugin transport, MIDI, DAWproject, live
+ *  transport). A meter change must start on a bar line of the meter before it; a change
+ *  mid-bar has no single meaning (a DAW honors it at the tick, bar counting at the next
+ *  bar), so it is rejected with the nearest valid ticks. */
+function buildMeterGrid(map: readonly MeterPoint[]): MeterRun[] {
+  const first = map[0]!
+  const points = first.atTick > 0 ? [{ atTick: 0, numerator: 4, denominator: 4 }, ...map] : map
+  const lead = points.length - map.length // 1 when the implicit 4/4 run precedes the map
+  const runs: MeterRun[] = []
+  let prev: MeterRun | undefined
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]!
+    const index = i - lead
+    integer(p.atTick, 0, MAX_TICK, "meterMap atTick")
+    integer(p.numerator, 1, 32, "meterMap numerator")
+    integer(p.denominator, 1, 32, "meterMap denominator")
+    if (!METER_DENOMINATORS.includes(p.denominator)) throw Error(`meterMap denominator must be a power of two, got ${p.denominator}`)
+    let startBar = 1
+    if (prev) {
+      const span = p.atTick - prev.atTick
+      if (span <= 0) throw Error("meterMap atTick must increase")
+      const whole = Math.floor(span / prev.ticksPerBar)
+      if (span % prev.ticksPerBar !== 0) throw meterOffGrid(index, p.atTick, prev, whole)
+      startBar = prev.startBar + whole
+    }
+    const run: MeterRun = { atTick: p.atTick, numerator: p.numerator, denominator: p.denominator, ticksPerBar: meterTicksPerBar(p), startBar }
+    if (!Number.isInteger(run.ticksPerBar)) throw Error("meterMap bar length must be a whole number of ticks")
+    runs.push(run)
+    prev = run
+  }
+  return runs
 }
 
-/** Tick of a 1-based bar start under the score meterMap (default 4/4). A meter
- *  change takes effect at the first bar boundary at/after its atTick when that
- *  boundary is reached sequentially; aligned maps behave exactly. */
+function meterOffGrid(index: number, atTick: number, prev: MeterRun, wholeBars: number): Error {
+  const before = prev.atTick + wholeBars * prev.ticksPerBar, after = before + prev.ticksPerBar
+  const barBefore = prev.startBar + wholeBars, barAfter = barBefore + 1
+  const nearestAfter = after - atTick <= atTick - before // ties go to the later bar line (the legacy rounding)
+  const nearest = nearestAfter ? after : before, nearestBar = nearestAfter ? barAfter : barBefore
+  const where = prev.atTick === 0 && index === 0 ? "the default 4/4 before the first point" : `the ${prev.numerator}/${prev.denominator} section that starts at tick ${prev.atTick}`
+  return recoverable("METER_NOT_ON_BAR_LINE",
+    `meterMap[${index}] atTick ${atTick} is mid-bar: bar ${barBefore} of ${where} spans ticks ${before}..${after} (${prev.ticksPerBar} ticks per bar). A meter change must start on a bar line; nearest valid atTick is ${nearest} (start of bar ${nearestBar}); the neighbouring bar line is ${nearestAfter ? before : after}`,
+    {
+      entity: { kind: "meterMap", index, atTick },
+      actual: atTick,
+      expected: { atTick: nearest, bar: nearestBar },
+      barLines: { before: { atTick: before, bar: barBefore }, after: { atTick: after, bar: barAfter } },
+      ticksPerBar: prev.ticksPerBar,
+      suggestions: [`Set meterMap[${index}].atTick to ${nearest} (bar ${nearestBar}), or to ${nearestAfter ? before : after} (bar ${nearestAfter ? barBefore : barAfter}).`,
+        "Bar lines follow the meter before the change; if an earlier meterMap point changed, move the later points to its new bar lines."],
+    })
+}
+
+/** Built grids by meterMap array. Entries are re-verified against the array's values on
+ *  every lookup (cheap: a handful of numbers), so in-place edits never see a stale grid. */
+const meterGrids = new WeakMap<readonly MeterPoint[], { key: number[]; grid: MeterRun[] }>()
+
+function meterGrid(score: MeterLike): readonly MeterRun[] {
+  const map = score.meterMap
+  if (!map?.length) return DEFAULT_METER_GRID
+  const hit = meterGrids.get(map)
+  if (hit && hit.key.length === map.length * 3) {
+    let same = true
+    for (let i = 0, k = 0; i < map.length && same; i++, k += 3) {
+      const p = map[i]!
+      same = hit.key[k] === p.atTick && hit.key[k + 1] === p.numerator && hit.key[k + 2] === p.denominator
+    }
+    if (same) return hit.grid
+  }
+  const grid = buildMeterGrid(map)
+  meterGrids.set(map, { key: map.flatMap(p => [p.atTick, p.numerator, p.denominator]), grid })
+  return grid
+}
+
+/** Last run whose `key` is at or before `value` (runs ascend in both atTick and startBar). */
+function meterRunAt(grid: readonly MeterRun[], key: "atTick" | "startBar", value: number): MeterRun {
+  let lo = 0, hi = grid.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (grid[mid]![key] <= value) lo = mid
+    else hi = mid - 1
+  }
+  return grid[lo]!
+}
+
+export function meterAtTick(tick: number, score: MeterLike): MeterPoint {
+  integer(tick, 0, MAX_TICK, "tick")
+  const r = meterRunAt(meterGrid(score), "atTick", tick)
+  return { atTick: r.atTick, numerator: r.numerator, denominator: r.denominator }
+}
+
+/** Tick of a 1-based bar start under the score meterMap (default 4/4). Meter
+ *  changes sit on bar lines (validated), so this is O(log meter points). */
 export function barStartTick(bar: number, score: MeterLike): number {
   integer(bar, 1, MAX_TICK, "bar")
-  const segs = meterSegments(score)
-  if (segs.length === 1) return (bar - 1) * meterTicksPerBar(segs[0])
-  let tick = 0
-  for (let b = 1; b < bar; b++) tick += meterTicksPerBar(meterAtTick(tick, score))
-  return tick
+  const r = meterRunAt(meterGrid(score), "startBar", bar)
+  return r.atTick + (bar - r.startBar) * r.ticksPerBar
 }
 
 /** 1-based bar containing a tick under the score meterMap. */
 export function barAtTick(tick: number, score: MeterLike): number {
   integer(tick, 0, MAX_TICK, "tick")
-  const segs = meterSegments(score)
-  if (segs.length === 1) return 1 + Math.floor(tick / meterTicksPerBar(segs[0]))
-  let bar = 1, at = 0
-  for (;;) {
-    const next = at + meterTicksPerBar(meterAtTick(at, score))
-    if (tick < next) return bar
-    at = next; bar++
-  }
+  const r = meterRunAt(meterGrid(score), "atTick", tick)
+  return r.startBar + Math.floor((tick - r.atTick) / r.ticksPerBar)
 }
 
 /** Bar-start frames (bar 1 first) under the score's tempoMap + meterMap, up to
@@ -318,10 +394,8 @@ export function barAtTick(tick: number, score: MeterLike): number {
 export function scoreBarStartFrames(score: Pick<Score, "bpm" | "tempoMap" | "meterMap">, sampleRate: number, totalFrames: number): number[] | undefined {
   if (!score.tempoMap?.length && !score.meterMap?.length) return undefined
   const out: number[] = []
-  let tick = 0
   do {
-    out.push(scoreTickToFrame(tick, score, sampleRate))
-    tick += meterTicksPerBar(meterAtTick(tick, score))
+    out.push(scoreTickToFrame(barStartTick(out.length + 1, score), score, sampleRate))
   } while (out[out.length - 1]! < totalFrames && out.length < 4096)
   return out
 }
@@ -451,6 +525,7 @@ function validateTempoMeterSections(s: Record<string, unknown>): void {
       if (!Number.isInteger(meterTicksPerBar(p as unknown as MeterPoint)))
         throw Error("meterMap bar length must be a whole number of ticks")
     }
+    meterGrid({ meterMap: s.meterMap as MeterPoint[] }) // every change must start on a bar line
   }
   if (s.sections !== undefined) {
     if (!Array.isArray(s.sections)) throw Error("Expected sections array")

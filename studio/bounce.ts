@@ -24,7 +24,7 @@ import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } fr
 import type { PluginDevice } from "./plugins/client.ts"
 import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
 import { truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
-import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote } from "./score.ts"
+import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
 import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import type { TableBinding } from "./dsp/tables.ts"
@@ -1260,6 +1260,19 @@ function checkOutput(node: string, device: string, start: number, n: number, lef
   }
 }
 
+/** Musical transport at a render frame, from the score's tempoMap/meterMap. This is the
+ *  value plugins read from clap_event_transport; bars are the shared score.ts bar grid. */
+export function blockTransport(score: TimingLike, sampleRate: number, frame: number): BlockTransport {
+  const tick = scoreFrameToTick(frame, score, sampleRate)
+  const bar = barAtTick(tick, score)
+  const meter = meterAtTick(tick, score)
+  return {
+    bpm: bpmAtTick(tick, score), songPosBeats: tick / 960, songPosSeconds: scoreTickToSeconds(tick, score),
+    barStartBeats: barStartTick(bar, score) / 960, barNumber: bar - 1,
+    tsigNum: meter.numerator, tsigDenom: meter.denominator, playing: true,
+  }
+}
+
 async function runRender(
   prep: RenderPrep,
   consumer?: TapBlockConsumer,
@@ -1361,17 +1374,9 @@ async function runRender(
         if (now - lastYield >= YIELD_MS) { lastYield = now; await yieldToHost() }
       }
       const n = Math.min(BLOCK_FRAMES, end - blockStart)
-      // Musical transport for the block via score tempoMap/meterMap; CLAP
-      // instruments read it from clap_event_transport.
-      const tick = scoreFrameToTick(blockStart, score, sr)
-      const meter = meterAtTick(tick, score)
-      const bar = barAtTick(tick, score)
-      const songPosBeats = tick / 960
-      const transport: BlockTransport = {
-        bpm: bpmAtTick(tick, score), songPosBeats, songPosSeconds: scoreTickToSeconds(tick, score),
-        barStartBeats: barStartTick(bar, score) / 960, barNumber: bar - 1,
-        tsigNum: meter.numerator, tsigDenom: meter.denominator, playing: true,
-      }
+      // Musical transport (score tempoMap/meterMap) is only read by plugin devices
+      // (clap_event_transport), so it is derived once per block, on first use.
+      let transport: BlockTransport | undefined
       for (const id of graph.order) {
         const st = states.get(id)!
         const L = st.bufL.subarray(0, n)
@@ -1446,7 +1451,8 @@ async function runRender(
           }
           for (const pe of st.pipeline) {
             const paramEvents = deviceParamEvents(pe, blockStart, n)
-            const ctx: DeviceContext = { bpm, sample: st.sample, transport }
+            const ctx: DeviceContext = { bpm, sample: st.sample }
+            if (pe.dev.type === "plugin") ctx.transport = transport ??= blockTransport(score, sr, blockStart)
             if (pe.aux) ctx.aux = pe.aux
             if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
             const sc = pe.sidechain

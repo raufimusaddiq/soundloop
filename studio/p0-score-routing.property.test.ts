@@ -214,14 +214,15 @@ propTest("midi-tempo-and-meter-meta-events", property(
     const score = baseScore({
       bpm: 120,
       tempoMap: [{ atTick: 0, bpm: bpm1 }, { atTick: bar, bpm: bpm2 }],
-      meterMap: [{ atTick: 0, numerator: 6, denominator: 8 }, { atTick: 2 * bar, numerator: 3, denominator: 4 }],
+      // 6/8 bars are 3 * PPQ ticks, so the change sits on bar line 4 (2 * bar would be mid-bar).
+      meterMap: [{ atTick: 0, numerator: 6, denominator: 8 }, { atTick: 9 * PPQ, numerator: 3, denominator: 4 }],
     })
     validateScore(score)
     const { tempos, meters } = parseMidiConductor(encodeMidi(score))
     expect(tempos).toEqual([{ tick: 0, bpm: bpm1 }, { tick: bar, bpm: bpm2 }])
     expect(meters).toEqual([
       { tick: 0, num: 6, den: 8 },
-      { tick: 2 * bar, num: 3, den: 4 },
+      { tick: 9 * PPQ, num: 3, den: 4 },
     ])
   }))
 
