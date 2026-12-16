@@ -190,7 +190,6 @@ with the existing C compiler detection.
 | `worker.ts` | worker-thread bridge owning one `clap-host` or `vst3-host` child |
 | `describe.ts` | `describePlugin(id, {query, offset, limit, inventory?, hostPath?, pinnedDigest?, trustedRoots?, deviceId?})` paged parameter description; `describePluginAll(...)` internal unpaged metadata API (all params, each with `readonly` and `writable`) |
 | `state.ts` | `captureState`, `restoreState`, `stateHash`, `storeStateObject`, `readStateObject` (sha256 content-addressed) |
-| `freeze.ts` | `renderPlugin`, `renderPluginChain`, `stereoDigest`, `checkDeterminism` |
 | `score.ts` | score-side plugin device contract validator + automation helpers |
 
 ## Integration API
@@ -233,8 +232,7 @@ CLI/MCP wiring: `plugins.scan` -> `scanPlugins`; `plugins.list` -> `listPlugins`
 `storeStateObject`; `plugins.presets` / `plugins.presetLoad` -> host
 `list_presets` / `load_preset` (CLAP only). The `freeze` / `thaw` tools are
 implemented in `host.ts`: freeze renders the track's post-insert tap through the
-normal renderer into a `stock.sampler` asset; `freeze.ts` below is a standalone
-helper module that the host does not call.
+normal renderer into a `stock.sampler` asset (see [Freeze / determinism](#freeze--determinism)).
 
 ### Describe
 
@@ -385,17 +383,20 @@ every failure path (no empty temp files).
 
 ### Freeze / determinism
 
-```ts
-import { renderPlugin, renderPluginChain, checkDeterminism, stereoDigest } from "./plugins/freeze.ts"
-const [L, R] = renderPlugin(dev, { frames: 48000, events: [{ frame: 0, pitch: 60, velocity: 100, durationFrames: 4800 }] })
-const [CL, CR] = renderPluginChain([synth, gain], { frames, events })
-const { deterministic, digestA, digestB } = checkDeterminism(() => createPluginDevice(...), { frames, events })
-```
+Freezing goes through the host tools only: `freeze {session, track}` renders the
+track's pre-fader post-insert tap with the same `bounce.ts` renderer used for
+mixes (block schedule, latency compensation, sends and automation) into a
+content-addressed `stock.sampler` asset and keeps the original chain in
+`track.frozen`; `thaw` restores it. There is no separate plugin render helper
+(the former standalone `plugins/freeze.ts` had no callers and was removed).
 
-`renderPlugin` drives the device in 256-frame (configurable) silent-input
-blocks, delivering events on the block where they start (same convention as
-`bounce.ts`). It does not trim device latency; align with `dev.latency` or the
-mixer's latency compensation.
+Determinism for multi-pass renders (`master` with `maxIterations > 1`, `lab`,
+per-tap timbre analysis, `bounce` with `verifyCache: true`) is not measured by
+rendering twice: `assertMultiPassDeterministic` in `bounce.ts` trusts only an inventory entry explicitly marked
+`deterministic: true`, `bitExact: true` or a `deterministic`/`bit-exact` feature,
+and rejects anything else with `NONDETERMINISTIC_MULTIPASS`. To compare two
+renders yourself, bounce the same revision twice as `float32` and compare the
+WAV bytes or digests.
 
 ### Score-side contract
 
@@ -456,7 +457,6 @@ state hashes, missing id/type/plugin.
 - State transfer is capped at 64 MiB; large states use temporary files.
 - No rlimits / network sandbox on the child yet (process isolation + per-block
   timeout + SIGKILL only).
-- `checkDeterminism` renders fresh devices; arbitrary plugin nondeterminism is
-  reported, not automatically frozen. Multi-pass host tools trust only an
+- Plugin nondeterminism is not detected automatically. Multi-pass host tools trust only an
   inventory entry explicitly marked deterministic (`deterministic`/`bitExact`
   or a matching feature); otherwise freeze the track with the `freeze` tool.
