@@ -62,9 +62,9 @@ propTest("low-band-cancellation-vs-reinforcement", property(
   }))
 
 // Regression: a decaying low-pass tail after a note stops used to report levels
-// like -494 or -702 dBFS. Levels below one float32 ulp at full scale (2^-24,
-// -144.49 dBFS) are filter residue and report null; quieter-but-real audio stays.
-propTest("phase-levels-below-float-resolution-are-null-not-extreme-db", property(
+// like -494 or -702 dBFS. By convention, window RMS levels below the reporting
+// floor (RMS 2^-24, -144.49 dBFS) are reported as null; levels above it stay.
+propTest("phase-levels-below-reporting-floor-are-null-not-extreme-db", property(
   gen.int({ min: 40, max: 100 }), hz => {
     const rate = 48000
     expect(PHASE_LEVEL_FLOOR_DBFS).toBe(-144.49)
@@ -79,11 +79,11 @@ propTest("phase-levels-below-float-resolution-are-null-not-extreme-db", property
     expect(r.onset).toEqual({ aDbfs: null, bDbfs: null, sumDbfs: null, correlation: null, interactionDb: null, cancellation: null })
   }))
 
-propTest("phase-keeps-meaningful-quiet-levels-and-floors-residue", property(
+propTest("phase-keeps-quiet-levels-above-the-reporting-floor", property(
   gen.int({ min: 40, max: 80 }), hz => {
     const rate = 48000, n = rate
     const at = Math.round(0.5 * rate)
-    // -120 dBFS peak tone: far below audibility but above float resolution -> reported.
+    // -120 dBFS peak tone: far below audibility but above the reporting floor -> reported.
     const amp = 10 ** (-120 / 20)
     const quiet = Float32Array.from({ length: n }, (_, i) => amp * Math.sin(2 * Math.PI * hz * i / rate))
     const q = phase([quiet], [quiet], rate, at)
@@ -100,7 +100,7 @@ propTest("phase-keeps-meaningful-quiet-levels-and-floors-residue", property(
     expect(below.bDbfs).toBeNull()
     // Summing two sub-floor signals 6 dB louder can cross the floor; each side is judged on its own power.
     expect(below.sumDbfs!).toBeCloseTo(-144.49, 1)
-    // One audible side next to residue: the audible level survives, the residue side is null.
+    // One side above the floor, one below: the first is reported, the second is null.
     const mixed = phase([quiet], [dc(1e-30)], rate, at).onset!
     expect(mixed.aDbfs).not.toBeNull()
     expect(mixed.bDbfs).toBeNull()

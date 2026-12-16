@@ -291,12 +291,15 @@ export function translation(ch: Float32Array[], sr: number, fromFrame: number, u
     rules: disclose(rulesFor("translation")) }
 }
 
-/** Lowest mean-square level `phase` reports, in dBFS: one float32 ulp at full
- *  scale (2^-24, also the 24-bit PCM LSB), i.e. 20*log10(2^-24) = -144.49 dBFS.
- *  Below it a 24-bit export holds digital zero and the float samples are filter
- *  decay residue (decaying IIR tails reach -700 dBFS), not program material.
- *  Such levels are reported as null (unknown/no measurable signal), like digital
- *  zero. Anything at or above the floor is reported unchanged. */
+/** Reporting floor for `phase` window levels, in dBFS: RMS 2^-24, i.e.
+ *  20*log10(2^-24) = -144.49 dBFS (half the 2^-23 step of the pcm24 export in
+ *  wav.ts). This is a reporting convention, not a measurement claim: a window
+ *  whose mean-square level is below it is reported as null ("not reported"),
+ *  like digital zero, because levels of decaying tails keep falling without
+ *  bound (-494 or -702 dBFS) and such numbers are not useful to compare. A null
+ *  does not establish that the window is silent, that its samples would export
+ *  as zero, or that it contains no audio. Levels at or above the floor are
+ *  reported unchanged. */
 export const PHASE_LEVEL_FLOOR_DBFS = round(20 * Math.log10(2 ** -24))
 const PHASE_LEVEL_FLOOR_POWER = 2 ** -48
 const phaseDb = (power: number): Level => power >= PHASE_LEVEL_FLOOR_POWER ? db(power) : null
@@ -323,7 +326,7 @@ export function phase(a: Float32Array[], b: Float32Array[], sr: number, at: numb
   const before = measure(at - Math.round(0.1 * sr), at)
   const onset = measure(at, at + Math.round(0.1 * sr))
   return { before, onset, lowPassHz: 120, windowMs: 100, levelFloorDbfs: PHASE_LEVEL_FLOOR_DBFS,
-    method: `Aligned post-fader taps. Negative interaction means destructive summation; cancellation flags >3 dB loss. Check before levels for tails. Null means insufficient signal/context, digital zero or a level below ${PHASE_LEVEL_FLOOR_DBFS} dBFS (24-bit/float32 full-scale resolution; filter residue, not audio).` }
+    method: `Aligned post-fader taps. Negative interaction means destructive summation; cancellation flags >3 dB loss. Check before levels for tails. Null means insufficient signal/context, digital zero or an RMS level below the ${PHASE_LEVEL_FLOOR_DBFS} dBFS reporting floor (levelFloorDbfs); a null level is not reported, not proof of silence.` }
 }
 
 export function arrangement(score: Score, fromBar: number, untilBar: number, againstBar: number, intent?: string) {

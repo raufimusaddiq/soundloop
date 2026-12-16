@@ -297,10 +297,11 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
 
   // The macOS VST3 bundleEntry/bundleExit + CoreFoundation code cannot be linked
   // off macOS; `--cfg soundloop_macos_check` swaps it in for a metadata-only
-  // type-check on Linux (it uses std::os::unix, so not on Windows).
-  test("macOS VST3 module-entry code type-checks off macOS", () => {
+  // type-check on Linux. Skipped elsewhere: it uses std::os::unix (absent on
+  // Windows), and on macOS the real code is compiled by the native build.
+  test.skipIf(process.platform !== "linux")("macOS VST3 module-entry code type-checks off macOS", () => {
     const tc = detectRustCompiler()
-    if (!tc || process.platform !== "linux") return
+    if (!tc) return
     const root = mkdtempSync(join(tmpdir(), "sl-rust-maccheck-"))
     try {
       const sources = [
