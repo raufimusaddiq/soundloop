@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
 import { Soundloop, tools } from "./host.ts"
 import { dispatch } from "./mcp.ts"
-import { hasCCompiler } from "./plugins/build.ts"
+import { hasPluginCompiler } from "./plugins/build.ts"
 
 // Controlled scratch path with spaces; only an empty .clap fixture, no real plugin.
 const SCRATCH = mkdtempSync(join(tmpdir(), "soundloop tear plugins-"))
@@ -96,7 +96,7 @@ export default test<Act, undefined, { mcp: typeof mcpHost }>({
   hosts: { mcp: mcpHost },
   choices(w): Choice<Act>[] {
     const actions: Act[] = [{ op: "list" }, { op: "engine" }]
-    if (hasCCompiler()) actions.unshift({ op: "scan" })
+    if (hasPluginCompiler()) actions.unshift({ op: "scan" })
     if (w.step === 1) return [choice(actions[0])]
     return actions.map(a => choice(a))
   },

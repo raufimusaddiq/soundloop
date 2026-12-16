@@ -1,11 +1,11 @@
-// studio/plugins/build.ts — compile the CLAP host worker and the test plugins
-// with the platform C compiler (gcc/clang on POSIX; MSVC cl.exe, gcc or clang
-// on Windows). Output is cached under a build dir keyed by a digest of all C
-// sources, vendored headers, platform and compiler kind.
+// studio/plugins/build.ts — Cargo-free Rust plugin host + test plugin builder.
+// All plugin binaries compile directly with `rustc --edition 2024 -O` (pure
+// std, no Cargo). C/C++ detection remains below only for studio/audio/build.ts
+// (monitor-daemon stays on C/miniaudio.h).
 import { createHash } from "node:crypto"
 import { closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, relative } from "node:path"
+import { basename, dirname, extname, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 
 export const PLUGIN_SOURCE_DIR = dirname(fileURLToPath(import.meta.url)) // studio/plugins
@@ -40,23 +40,19 @@ export interface Vst3Build {
   binaries: Record<Vst3TestPluginName, string>  // module file inside each bundle
 }
 
+export type Vst3Status = "built" | "failed"
+
 export interface BuildResult {
   dir: string
   host: string
   plugins: Record<TestPluginName, string>
-  /** null when the C++ toolchain could not build the VST3 host/test plugins (CLAP is unaffected). */
+  /** null when the Rust VST3 host/test plugins failed to build (CLAP is unaffected). */
   vst3: Vst3Build | null
-  /**
-   * "built": VST3 outputs present; "no-cxx": no working C++ compiler was found (CLAP-only build);
-   * "failed": a C++ compiler is available but compilation failed (`vst3Error` has the diagnostics).
-   */
   vst3Status: Vst3Status
   vst3Error: string | null
   skipped: boolean
   digest: string
 }
-
-export type Vst3Status = "built" | "no-cxx" | "failed"
 
 export interface CompilerToolchain {
   kind: "gcc" | "clang" | "msvc"
@@ -64,8 +60,14 @@ export interface CompilerToolchain {
   env?: Record<string, string>
 }
 
+export interface RustToolchain {
+  kind: "rustc"
+  bin: string
+}
+
 let cachedCompiler: CompilerToolchain | null | undefined
 let cachedCxx: CompilerToolchain | null | undefined
+let cachedRustc: RustToolchain | null | undefined
 
 /** Optional override (CI): SOUNDLOOP_COMPILER=msvc|gcc|clang picks that toolchain when it is available. */
 function preferredKind(): CompilerToolchain["kind"] | null {
@@ -136,6 +138,7 @@ function findMsvcToolchain(): CompilerToolchain | null {
   return null
 }
 
+/** C compiler for studio/audio/build.ts (monitor-daemon stays on C/miniaudio.h). */
 export function detectCompiler(): CompilerToolchain | null {
   if (cachedCompiler !== undefined) return cachedCompiler
   const want = preferredKind()
@@ -162,6 +165,25 @@ export function detectCompiler(): CompilerToolchain | null {
 export const hasGcc = (): boolean => Bun.which("gcc") !== null
 export const hasCCompiler = (): boolean => detectCompiler() !== null
 
+/** Cargo-free Rust plugin compiler (rustc on PATH or SOUNDLOOP_RUSTC override). */
+export function detectRustCompiler(): RustToolchain | null {
+  if (cachedRustc !== undefined) return cachedRustc
+  const forced = (process.env.SOUNDLOOP_RUSTC ?? "").trim()
+  if (forced.toLowerCase() === "none") return (cachedRustc = null)
+  if (forced) {
+    const bin = forced.includes("/") || forced.includes("\\")
+      ? forced
+      : (Bun.which(forced) ?? forced)
+    return (cachedRustc = existsSync(bin) ? { kind: "rustc", bin } : null)
+  }
+  const bin = Bun.which("rustc")
+  return (cachedRustc = bin ? { kind: "rustc", bin } : null)
+}
+
+export const hasRustCompiler = (): boolean => detectRustCompiler() !== null
+/** Plugin hosts and test plugins are built with Cargo-free Rust (rustc only). */
+export const hasPluginCompiler = (): boolean => hasRustCompiler()
+
 /** C++ driver candidates matching a gcc/clang C toolchain, most specific first. */
 function cxxCandidates(tc: CompilerToolchain): string[] {
   const out: string[] = []
@@ -180,11 +202,9 @@ function cxxCandidates(tc: CompilerToolchain): string[] {
   return out
 }
 
-/** True when `bin` really compiles C++ (a driver can exist while cc1plus / libstdc++ headers are missing). */
 function cxxWorks(bin: string, env?: Record<string, string>): boolean {
   try {
     const res = Bun.spawnSync([bin, "-x", "c++", "-std=c++17", "-fsyntax-only", "-"], {
-      // Same header set the VST3 sources use (C headers only; no libstdc++ dependency).
       stdin: Buffer.from("#include <stdint.h>\n#include <string.h>\nstruct S { virtual ~S() {} };\nint main() { uint32_t x = 0; return (int)strlen(\"\") + (int)x; }\n"),
       stdout: "pipe", stderr: "pipe", env: env ?? process.env,
     })
@@ -192,16 +212,11 @@ function cxxWorks(bin: string, env?: Record<string, string>): boolean {
   } catch { return false }
 }
 
-/**
- * The C++ toolchain used for the VST3 host and test bundles, or null when none works.
- * MSVC cl.exe compiles both languages; gcc/clang need a separate, working C++ driver.
- * Detection is per process only; nothing about a missing compiler is persisted.
- */
+/** Legacy C++ detection kept for compatibility; plugins no longer use a C++ toolchain. */
 export function detectCxxCompiler(): CompilerToolchain | null {
   if (cachedCxx !== undefined) return cachedCxx
   const tc = detectCompiler()
   if (!tc) return (cachedCxx = null)
-  // SOUNDLOOP_CXX=none forces a CLAP-only build; SOUNDLOOP_CXX=<path|name> pins the C++ driver.
   const forced = (process.env.SOUNDLOOP_CXX ?? "").trim()
   if (forced.toLowerCase() === "none") return (cachedCxx = null)
   if (tc.kind === "msvc" && (!forced || /^cl(\.exe)?$/i.test(basename(forced)))) return (cachedCxx = tc)
@@ -213,10 +228,11 @@ export function detectCxxCompiler(): CompilerToolchain | null {
 
 export const hasCxxCompiler = (): boolean => detectCxxCompiler() !== null
 
-/** Forget detected toolchains (tests that change PATH/SOUNDLOOP_COMPILER). */
+/** Forget detected toolchains (tests that change PATH/SOUNDLOOP_* settings). */
 export function resetCompilerDetectionForTests(): void {
   cachedCompiler = undefined
   cachedCxx = undefined
+  cachedRustc = undefined
 }
 
 export function defaultBuildDir(): string {
@@ -237,21 +253,13 @@ function walk(dir: string, out: string[] = []): string[] {
   return out
 }
 
-function sourceDigest(sourceDir: string, compilerKind: string, cxx: CompilerToolchain | null): string {
+function sourceDigest(sourceDir: string, rustc: RustToolchain): string {
   const h = createHash("sha256")
-  // The C++ identity is part of the key: a cache built without C++ ("none") is never
-  // reused once a C++ compiler appears, so a missing toolchain is not remembered.
-  h.update(`${process.platform}:${process.arch}:${compilerKind}:cxx=${cxx ? `${cxx.kind}:${cxx.bin}` : "none"}\0`)
-  const files: string[] = [
-    join(sourceDir, "host", "clap-host.c"),
-    join(sourceDir, "host", "host-common.h"),
-    join(sourceDir, "host", "vst3-host.cpp"),
-    ...TEST_PLUGINS.map((n) => join(sourceDir, "test-plugins", `${n}.c`)),
-    ...VST3_TEST_PLUGINS.map((n) => join(sourceDir, "test-plugins", "vst3", `${n}.cpp`)),
-  ]
-  for (const v of ["clap", "vst3"]) {
-    const vendor = join(sourceDir, "vendor", v)
-    if (existsSync(vendor)) files.push(...walk(vendor))
+  h.update(`${process.platform}:${process.arch}:${rustc.kind}:${rustc.bin}\0`)
+  const files: string[] = []
+  for (const sub of ["host", "test-plugins"]) {
+    const dir = join(sourceDir, sub)
+    if (existsSync(dir)) files.push(...walk(dir).filter((f) => extname(f) === ".rs"))
   }
   for (const f of files.sort()) {
     h.update(relative(sourceDir, f).replaceAll("\\", "/"))
@@ -262,86 +270,46 @@ function sourceDigest(sourceDir: string, compilerKind: string, cxx: CompilerTool
   return h.digest("hex")
 }
 
-function compileUnit(
-  tc: CompilerToolchain,
-  opts: { src: string; out: string; includeDir: string; shared: boolean; workDir: string; cpp?: boolean; sharedExt?: string },
+function compileRust(
+  tc: RustToolchain,
+  opts: { src: string; out: string; shared: boolean; workDir: string },
   log: (line: string) => void,
 ): void {
-  const { src, out, includeDir, shared, workDir, cpp = false } = opts
   const suffix = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`
-  if (tc.kind === "msvc") {
-    const ext = shared ? (opts.sharedExt ?? ".clap") : ".exe"
-    const tmp = join(workDir, `out-${suffix}${ext}`)
-    const obj = join(workDir, `obj-${suffix}.obj`)
-    const lib = join(workDir, `imp-${suffix}.lib`)
-    const args = [
-      tc.bin, "/nologo", "/O2", "/W3", "/utf-8", ...(cpp ? ["/std:c++17", "/EHsc", "/TP"] : ["/std:c11"]),
-      "/D_CRT_SECURE_NO_WARNINGS",
-      ...(shared ? ["/LD"] : []),
-      `/I${includeDir}`,
-      `/Fo${obj}`,
-      `/Fe${tmp}`,
-      src,
-      ...(shared ? ["/link", `/IMPLIB:${lib}`] : []),
-    ]
-    const res = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe", env: tc.env ?? process.env })
-    if (res.exitCode !== 0) {
-      rmSync(tmp, { force: true })
-      const outText = new TextDecoder().decode(res.stdout).trim()
-      const errText = new TextDecoder().decode(res.stderr).trim()
-      const detail = [errText, outText].filter(Boolean).join("\n")
-      throw new Error(`cl failed for ${out}: ${detail}`)
-    }
-    renameSync(tmp, out)
-    const diag = new TextDecoder().decode(res.stderr).trim()
-    if (diag) log(diag)
-    return
-  }
-  const tmp = `${out}.tmp-${suffix}`
-  const isWin = process.platform === "win32"
-  const isMac = process.platform === "darwin"
-  const cc = tc.bin // callers pass the C++ toolchain (detectCxxCompiler) for cpp units
-  const std = cpp ? ["-std=c++17", "-fno-exceptions", "-fno-rtti"] : []
-  let args: string[]
-  if (shared) {
-    args = [
-      cc, "-O2", ...std,
-      ...(isMac ? ["-dynamiclib"] : isWin ? ["-shared"] : ["-shared", "-fPIC"]),
-      "-Wall", "-I", includeDir, src, "-o", tmp, "-lm",
-    ]
-  } else {
-    args = [
-      cc, "-O2", ...std, "-Wall", src, "-I", includeDir, "-o", tmp,
-      ...(isWin ? ["-lm"] : isMac ? ["-lm"] : ["-ldl", "-lpthread", "-lm"]),
-    ]
-  }
-  const res = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe", env: tc.env ?? process.env })
+  const ext = opts.shared
+    ? (process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so")
+    : (process.platform === "win32" ? ".exe" : "")
+  mkdirSync(dirname(opts.out), { recursive: true })
+  const tmp = join(opts.workDir, `out-${suffix}${ext}`)
+  const args = [tc.bin, "--edition", "2024", "-O"]
+  if (opts.shared) args.push("--crate-type", "cdylib")
+  args.push(opts.src, "-o", tmp)
+  const res = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" })
   if (res.exitCode !== 0) {
     rmSync(tmp, { force: true })
     const err = new TextDecoder().decode(res.stderr).trim()
-    throw new Error(`${tc.kind} failed for ${out}: ${err}`)
+    const outText = new TextDecoder().decode(res.stdout).trim()
+    const detail = [err, outText].filter(Boolean).join("\n")
+    throw new Error(`rustc failed for ${opts.out}: ${detail}`)
   }
-  renameSync(tmp, out)
-  if (res.stderr.length) log(new TextDecoder().decode(res.stderr).trim())
+  renameSync(tmp, opts.out)
+  const diag = new TextDecoder().decode(res.stderr).trim()
+  if (diag) log(diag)
 }
 
-/**
- * Compile `studio/plugins/host/protocol-test.c` into `outPath` (used by native
- * protocol verification tests).
- */
+/** Compile `studio/plugins/host/protocol_test.rs` into `outPath`. */
 export function buildProtocolTest(outPath: string, opts: { sourceDir?: string; log?: (s: string) => void } = {}): string {
   const sourceDir = opts.sourceDir ?? PLUGIN_SOURCE_DIR
   const log = opts.log ?? (() => {})
-  const tc = detectCompiler()
-  if (!tc) throw new Error("No C compiler (gcc, clang, or MSVC cl.exe) found; cannot build protocol test")
+  const tc = detectRustCompiler()
+  if (!tc) throw new Error("No Rust compiler (rustc) found; cannot build protocol test")
   const dir = dirname(outPath)
   mkdirSync(dir, { recursive: true })
   const workDir = mkdtempSync(join(dir, ".work-"))
   try {
-    compileUnit(tc, {
-      src: join(sourceDir, "host", "protocol-test.c"),
+    compileRust(tc, {
+      src: join(sourceDir, "host", "protocol_test.rs"),
       out: outPath,
-      includeDir: join(sourceDir, "vendor", "clap"),
       shared: false,
       workDir,
     }, log)
@@ -356,15 +324,8 @@ function sleepSync(ms: number): void {
   Atomics.wait(sleepBuf, 0, 0, ms)
 }
 
-/**
- * Records why VST3 outputs are absent: {"status":"no-cxx"|"failed","error":...}.
- * "no-cxx" is settled for this digest (the digest includes the C++ identity, so it
- * changes as soon as a C++ compiler appears); "failed" is never treated as settled,
- * so a later build retries instead of remembering a broken toolchain.
- */
 const VST3_MARKER = ".vst3-status"
-
-interface Vst3Marker { status: "no-cxx" | "failed"; error: string | null }
+interface Vst3Marker { status: "failed"; error: string | null }
 
 function vst3Paths(root: string): Vst3Build {
   const bundles = {} as Record<Vst3TestPluginName, string>
@@ -379,7 +340,7 @@ function vst3Paths(root: string): Vst3Build {
 function readVst3Marker(root: string): Vst3Marker | null {
   try {
     const m = JSON.parse(readFileSync(join(root, VST3_MARKER), "utf8")) as Partial<Vst3Marker>
-    if (m.status === "no-cxx" || m.status === "failed") return { status: m.status, error: typeof m.error === "string" ? m.error : null }
+    if (m.status === "failed") return { status: "failed", error: typeof m.error === "string" ? m.error : null }
   } catch { /* absent or unreadable */ }
   return null
 }
@@ -397,15 +358,10 @@ function vst3Built(root: string): boolean {
   return existsSync(v.host) && VST3_TEST_PLUGINS.every((n) => existsSync(v.binaries[n]))
 }
 
-/** VST3 outputs are present, or there is no C++ compiler for this digest. Build failures are not settled. */
-function vst3Settled(root: string): boolean {
-  return vst3Built(root) || readVst3Marker(root)?.status === "no-cxx"
-}
-
 function vst3Info(root: string): Pick<BuildResult, "vst3" | "vst3Status" | "vst3Error"> {
   if (vst3Built(root)) return { vst3: vst3Paths(root), vst3Status: "built", vst3Error: null }
   const m = readVst3Marker(root)
-  return { vst3: null, vst3Status: m?.status ?? "failed", vst3Error: m?.error ?? (m ? null : "VST3 outputs missing") }
+  return { vst3: null, vst3Status: "failed", vst3Error: m?.error ?? "VST3 outputs missing" }
 }
 
 function clapBuilt(root: string): boolean {
@@ -413,7 +369,7 @@ function clapBuilt(root: string): boolean {
 }
 
 function sharedCacheReady(sharedDir: string): boolean {
-  return existsSync(join(sharedDir, ".ready")) && clapBuilt(sharedDir) && vst3Settled(sharedDir)
+  return existsSync(join(sharedDir, ".ready")) && clapBuilt(sharedDir) && vst3Built(sharedDir)
 }
 
 function copyAtomic(src: string, dest: string): void {
@@ -439,7 +395,7 @@ function populateFromShared(sharedDir: string, dir: string, host: string, plugin
   }
   if (!vst3Built(sharedDir)) {
     removeVst3Outputs(dir)
-    writeVst3Marker(dir, readVst3Marker(sharedDir) ?? { status: "failed", error: "VST3 outputs missing from shared cache" })
+    writeVst3Marker(dir, { status: "failed", error: "VST3 outputs missing from shared cache" })
     return
   }
   const src = vst3Paths(sharedDir)
@@ -450,27 +406,16 @@ function populateFromShared(sharedDir: string, dir: string, host: string, plugin
   writeVst3Marker(dir, null)
 }
 
-/**
- * Build the VST3 host + test bundles with the C++ toolchain. Without one the build
- * is CLAP-only ("no-cxx"); a real compile error is recorded as "failed" (CLAP still
- * works, BuildResult.vst3Error carries the diagnostics, and the next build retries).
- */
-function buildVst3(cxx: CompilerToolchain | null, sourceDir: string, outDir: string, workDir: string, log: (s: string) => void): void {
+function buildVst3(tc: RustToolchain, sourceDir: string, outDir: string, workDir: string, log: (s: string) => void): void {
   removeVst3Outputs(outDir)
-  if (!cxx) {
-    writeVst3Marker(outDir, { status: "no-cxx", error: null })
-    log("VST3 host not built: no working C++ compiler (g++, clang++ or MSVC cl.exe); CLAP-only build")
-    return
-  }
   try {
-    const includeDir = join(sourceDir, "vendor", "vst3")
     const v = vst3Paths(outDir)
-    compileUnit(cxx, { src: join(sourceDir, "host", "vst3-host.cpp"), out: v.host, includeDir, shared: false, workDir, cpp: true }, log)
+    compileRust(tc, { src: join(sourceDir, "host", "vst3_host.rs"), out: v.host, shared: false, workDir }, log)
     for (const n of VST3_TEST_PLUGINS) {
       mkdirSync(dirname(v.binaries[n]), { recursive: true })
-      compileUnit(cxx, {
-        src: join(sourceDir, "test-plugins", "vst3", `${n}.cpp`), out: v.binaries[n], includeDir,
-        shared: true, workDir, cpp: true, sharedExt: ".vst3",
+      compileRust(tc, {
+        src: join(sourceDir, "test-plugins", "vst3", `${n}.rs`), out: v.binaries[n],
+        shared: true, workDir,
       }, log)
     }
     writeVst3Marker(outDir, null)
@@ -483,31 +428,27 @@ function buildVst3(cxx: CompilerToolchain | null, sourceDir: string, outDir: str
 }
 
 /**
- * Build hosts + test plugins into `cacheDir` (default `.soundloop/plugins-build`).
- * Skips compilation when the source digest and all outputs already match.
- * Shares compiled binaries by content digest across isolated cacheDirs so
- * parallel test processes compile at most once per source revision.
+ * Build hosts + test plugins into `cacheDir` (default `.soundloop/plugins-build`)
+ * with Cargo-free rustc. Skips compilation when the source digest and all
+ * outputs already match; shares binaries through a content-addressed cache.
  */
 export function buildPlugins(opts: { cacheDir?: string; sourceDir?: string; log?: (s: string) => void } = {}): BuildResult {
   const sourceDir = opts.sourceDir ?? PLUGIN_SOURCE_DIR
   const dir = opts.cacheDir ?? defaultBuildDir()
   const log = opts.log ?? (() => {})
-  const tc = detectCompiler()
-  if (!tc) throw new Error("No C compiler (gcc, clang, or MSVC cl.exe) found; cannot build plugin host")
-  const cxx = detectCxxCompiler()
-  const vendor = join(sourceDir, "vendor", "clap")
-  const hostSrc = join(sourceDir, "host", "clap-host.c")
-  const digest = sourceDigest(sourceDir, tc.kind, cxx)
+  const tc = detectRustCompiler()
+  if (!tc) throw new Error("No Rust compiler (rustc) found; cannot build plugin host")
+  const digest = sourceDigest(sourceDir, tc)
   const host = join(dir, HOST_BINARY_NAME)
   const plugins = Object.fromEntries(
     TEST_PLUGINS.map((n) => [n, join(dir, "test-plugins", `${n}.clap`)]),
   ) as Record<TestPluginName, string>
   const stamp = join(dir, ".digest")
   const done = (skipped: boolean): BuildResult => ({ dir, host, plugins, ...vst3Info(dir), skipped, digest })
-  if (clapBuilt(dir) && vst3Settled(dir) && existsSync(stamp) && readFileSync(stamp, "utf8").trim() === digest) return done(true)
+  if (clapBuilt(dir) && vst3Built(dir) && existsSync(stamp) && readFileSync(stamp, "utf8").trim() === digest) return done(true)
   mkdirSync(join(dir, "test-plugins"), { recursive: true })
 
-  // Content-addressed shared cache keyed by source+platform+compiler digest.
+  // Content-addressed shared cache keyed by source+platform+rustc digest.
   const sharedRoot = join(tmpdir(), "soundloop-clap-cache")
   const sharedDir = join(sharedRoot, digest)
   const fromShared = (): BuildResult => {
@@ -546,15 +487,14 @@ export function buildPlugins(opts: { cacheDir?: string; sourceDir?: string; log?
       if (!(existsSync(join(sharedDir, ".ready")) && clapBuilt(sharedDir))) {
         rmSync(join(sharedDir, ".ready"), { force: true })
         const sharedHost = join(sharedDir, HOST_BINARY_NAME)
-        compileUnit(tc, { src: hostSrc, out: sharedHost, includeDir: vendor, shared: false, workDir }, log)
+        compileRust(tc, { src: join(sourceDir, "host", "clap_host.rs"), out: sharedHost, shared: false, workDir }, log)
         for (const name of TEST_PLUGINS) {
-          const src = join(sourceDir, "test-plugins", `${name}.c`)
+          const src = join(sourceDir, "test-plugins", `${name}.rs`)
           const out = join(sharedDir, "test-plugins", `${name}.clap`)
-          compileUnit(tc, { src, out, includeDir: vendor, shared: true, workDir }, log)
+          compileRust(tc, { src, out, shared: true, workDir }, log)
         }
       }
-      // Retries a previously failed VST3 build; "no-cxx" for this digest is settled.
-      if (!vst3Settled(sharedDir)) buildVst3(cxx, sourceDir, sharedDir, workDir, log)
+      if (!vst3Built(sharedDir)) buildVst3(tc, sourceDir, sharedDir, workDir, log)
       writeFileSync(join(sharedDir, ".ready"), digest + "\n")
     } finally {
       rmSync(workDir, { recursive: true, force: true })

@@ -58,7 +58,7 @@ export interface ScanOptions {
   trustedRoots?: string[]       // canonical constraints for every discovered binary (default: search dirs)
 }
 
-/** Mirrors clap-host.c check_layout: main + optional sidechain input, 1..8 output buses, mono/stereo each. */
+/** Mirrors clap_host.rs check_layout: main + optional sidechain input, 1..8 output buses, mono/stereo each. */
 export function unsupportedPortLayout(ports: PluginPorts | undefined): string | null {
   if (!ports) return "unsupported audio port layout: missing audio-ports metadata"
   const ins = ports.audioInputs ?? []
@@ -551,7 +551,7 @@ function unsupportedVst3(bundle: string): PluginInventoryEntry {
     path: bundle,
     kind: "unknown",
     headless: false,
-    reason: "VST3 (C++) host not compiled: this build supports discovery only",
+    reason: "VST3 host not built: this build supports discovery only",
   }
 }
 

@@ -1,4 +1,4 @@
-// studio/plugin-worker-liveness.property.test.ts — regression for PR #1 L1: the
+// studio/plugin-worker-liveness.property.test.ts â€” regression for PR #1 L1: the
 // main thread parks in Atomics.wait while a plugin call is in flight, so Worker
 // "exit"/"error" events can never reach it; a dead worker *thread* used to be
 // noticed only at the request deadline (timeout + 2 s; 32 s for init/activate).
@@ -13,14 +13,14 @@ import { fileURLToPath } from "node:url"
 import type { Worker } from "node:worker_threads"
 import { afterAll, describe, expect, test } from "bun:test"
 import { PluginError, PluginWorker } from "./plugins/client.ts"
-import { buildPlugins, hasCCompiler, type BuildResult } from "./plugins/build.ts"
+import { buildPlugins, hasPluginCompiler, type BuildResult } from "./plugins/build.ts"
 import { C_CHILD_PID, C_HEARTBEAT, C_WORKER_STATE, WS_EXITED, WS_READY } from "./plugins/protocol.ts"
 
 const SR = 48000
 const FAULT_WORKER = fileURLToPath(new URL("./plugins/test-workers/fault-worker.ts", import.meta.url))
 const FAULT_ARM_WORD = 23 // keep in sync with fault-worker.ts (which must not be imported here)
 const NO_HOST = "/nonexistent-soundloop-host"
-const ntest = hasCCompiler() ? test : test.skip
+const ntest = hasPluginCompiler() ? test : test.skip
 
 let dir = ""
 let built: BuildResult | undefined

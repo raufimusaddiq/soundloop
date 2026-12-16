@@ -7,7 +7,7 @@ export const CTRL_BYTES = CTRL_WORDS * 4
 // State: up to 64 MiB raw (STATE_MAX_BYTES). States <= STATE_INLINE_MAX travel
 // base64 inside the JSON control line; larger ones move as binary temp files in
 // a per-worker private dir, so request/response/line buffers stay small (same
-// formula as host/clap-host.c MAX_LINE) and never balloon for big states.
+// formula as host/clap_host.rs MAX_LINE) and never balloon for big states.
 export const STATE_MAX_BYTES = 64 * 1024 * 1024
 export const STATE_INLINE_MAX = 256 * 1024
 export const STATE_B64_MAX = 4 * Math.ceil(STATE_INLINE_MAX / 3)

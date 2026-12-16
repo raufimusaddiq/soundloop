@@ -1,4 +1,4 @@
-// studio/p2-clap-multiout-state.property.test.ts — P2-D verification (native clap-host + testmulti.clap):
+// studio/p2-clap-multiout-state.property.test.ts â€” P2-D verification (native clap-host + testmulti.clap):
 //  1. audio-bus discovery in scan/describe (and unsupported layouts still rejected)
 //  2. multi-out: 3 stereo output buses with exact per-bus signal separation (device + bounce aux taps)
 //  3. sidechain input bus ducked by a Soundloop device.key track
@@ -9,7 +9,7 @@ import { dirname, join } from "node:path"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { bounceDetailed, auxTapId } from "./bounce.ts"
 import { createPluginDevice, PluginError, PluginWorker, type PluginDeviceEntry } from "./plugins/client.ts"
-import { buildPlugins, hasCCompiler, type BuildResult } from "./plugins/build.ts"
+import { buildPlugins, hasPluginCompiler, type BuildResult } from "./plugins/build.ts"
 import { describePlugin } from "./plugins/describe.ts"
 import { C_CHILD_PID, STATE_INLINE_MAX, STATE_MAX_BYTES } from "./plugins/protocol.ts"
 import { scanPlugins } from "./plugins/scan.ts"
@@ -18,7 +18,7 @@ import type { Score } from "./types.ts"
 
 const SR = 48000
 const TAU = 6.28318530717958647692
-const have = hasCCompiler()
+const have = hasPluginCompiler()
 
 let dir = ""
 let b: BuildResult

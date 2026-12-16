@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test"
 import { classifyApply, classifyScan } from "./engine.ts"
 import { Soundloop } from "./host.ts"
 import { Packages, type Registry } from "./packages.ts"
-import { buildPlugins, buildProtocolTest, hasCCompiler, HOST_BINARY_NAME, resetCompilerDetectionForTests, VST3_HOST_BINARY_NAME } from "./plugins/build.ts"
+import { buildPlugins, buildProtocolTest, detectRustCompiler, hasPluginCompiler, HOST_BINARY_NAME, resetCompilerDetectionForTests, VST3_HOST_BINARY_NAME } from "./plugins/build.ts"
 import { assertTrustedBinary, defaultClapDirs, defaultLv2Dirs, defaultVst3Dirs, scanPlugins } from "./plugins/scan.ts"
 import { Project, ProjectError, resetFlockGuardForTests, setFlockGuardForTests } from "./project.ts"
 import { exportProject, importProject } from "./session.ts"
@@ -225,8 +225,8 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     expect([...sheet.png.subarray(0, 4)]).toEqual([0x89, 0x50, 0x4e, 0x47])
   })
 
-  test("native CLAP host build, scan containment, and protocol-test pass on current OS", async () => {
-    if (!hasCCompiler()) return
+  test("native CLAP/VST3 Rust host build, scan containment, and protocol-test pass on current OS", async () => {
+    if (!hasPluginCompiler()) return
     const dir = mkdtempSync(join(tmpdir(), "soundloop-platform-clap-"))
     try {
       const built = buildPlugins({ cacheDir: join(dir, "build") })
@@ -280,54 +280,54 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   })
 
-  test("build caches never remember a missing or broken C++ toolchain; CLAP keeps working", () => {
-    if (!hasCCompiler() || process.platform === "win32") return // fake driver is a POSIX shell script
-    const root = mkdtempSync(join(tmpdir(), "soundloop-platform-cxx-"))
-    const saved = { TMPDIR: process.env.TMPDIR, SOUNDLOOP_CXX: process.env.SOUNDLOOP_CXX }
+  test("VST3 Rust build failures are not cached and are retried; CLAP keeps working", () => {
+    if (!hasPluginCompiler() || process.platform === "win32") return // fake rustc wrapper is a POSIX shell script
+    const root = mkdtempSync(join(tmpdir(), "soundloop-platform-rustc-"))
+    const saved = { TMPDIR: process.env.TMPDIR, SOUNDLOOP_RUSTC: process.env.SOUNDLOOP_RUSTC }
     const restore = (k: keyof typeof saved): void => { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k] }
     try {
+      const real = detectRustCompiler()!.bin
       // Private shared cache so this test neither reuses nor pollutes the suite-wide one.
       process.env.TMPDIR = join(root, "tmp")
       mkdirSync(process.env.TMPDIR)
-      const fakeCxx = join(root, "broken-g++")
-      writeFileSync(fakeCxx, '#!/bin/sh\nfor a in "$@"; do [ "$a" = "-fsyntax-only" ] && exit 0; done\necho "simulated C++ build error" >&2\nexit 1\n')
-      chmodSync(fakeCxx, 0o755)
+      const fakeRustc = join(root, "broken-rustc")
+      writeFileSync(fakeRustc, `#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    *vst3_host.rs|*test-plugins/vst3/*) echo "simulated Rust build error" >&2; exit 1;;
+  esac
+done
+exec "${real}" "$@"
+`)
+      chmodSync(fakeRustc, 0o755)
       const cacheDir = join(root, "build")
-      const run = (cxx: string): { r: ReturnType<typeof buildPlugins>; logs: string[] } => {
-        process.env.SOUNDLOOP_CXX = cxx
+      const run = (rustc: string): { r: ReturnType<typeof buildPlugins>; logs: string[] } => {
+        process.env.SOUNDLOOP_RUSTC = rustc
         resetCompilerDetectionForTests()
         const logs: string[] = []
         return { r: buildPlugins({ cacheDir, log: (l) => logs.push(l) }), logs }
       }
 
-      // 1. No C++ compiler: CLAP-only build, settled (cache hit on rebuild).
-      const none = run("none")
-      expect(none.r.vst3Status).toBe("no-cxx")
-      expect(none.r.vst3).toBeNull()
-      expect(existsSync(none.r.host)).toBe(true)
-      expect(existsSync(join(cacheDir, VST3_HOST_BINARY_NAME))).toBe(false)
-      expect(run("none").r.skipped).toBe(true)
-
-      // 2. A C++ compiler appears: the CLAP-only cache is not reused, the VST3 build is attempted,
-      //    and its real error is reported (not silently downgraded to "no-cxx").
-      const broken = run(fakeCxx)
-      expect(broken.r.digest).not.toBe(none.r.digest)
+      // 1. A failing VST3 compile still yields working CLAP outputs and reports the diagnostics.
+      const broken = run(fakeRustc)
       expect(broken.r.skipped).toBe(false)
       expect(broken.r.vst3Status).toBe("failed")
-      expect(broken.r.vst3Error).toContain("simulated C++ build error")
+      expect(broken.r.vst3Error).toContain("simulated Rust build error")
       expect(existsSync(broken.r.host)).toBe(true)
       expect(existsSync(join(cacheDir, VST3_HOST_BINARY_NAME))).toBe(false)
 
-      // 3. Failures are not cached: the next build retries the C++ compile.
-      const retry = run(fakeCxx)
+      // 2. Failures are not cached: the next build retries the VST3 compile.
+      const retry = run(fakeRustc)
       expect(retry.r.skipped).toBe(false)
       expect(retry.r.vst3Status).toBe("failed")
       expect(retry.logs.some((l) => l.includes("VST3 host build failed"))).toBe(true)
 
-      // 4. Back to CLAP-only: the earlier no-cxx cache is still valid and the stale failure is gone.
-      const back = run("none")
-      expect(back.r.vst3Status).toBe("no-cxx")
-      expect(back.r.vst3Error).toBeNull()
+      // 3. Switching to the real rustc builds VST3 too (the digest includes the compiler).
+      const good = run(real)
+      expect(good.r.vst3Status).toBe("built")
+      expect(good.r.vst3).not.toBeNull()
+      expect(good.r.vst3Error).toBeNull()
+      expect(existsSync(join(cacheDir, VST3_HOST_BINARY_NAME))).toBe(true)
 
       // No lock or work directories are left in the shared cache.
       const shared = join(process.env.TMPDIR, "soundloop-clap-cache")
@@ -335,7 +335,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
       for (const d of readdirSync(shared)) expect(readdirSync(join(shared, d)).filter((n) => n.startsWith(".work-"))).toEqual([])
     } finally {
       restore("TMPDIR")
-      restore("SOUNDLOOP_CXX")
+      restore("SOUNDLOOP_RUSTC")
       resetCompilerDetectionForTests()
       rmSync(root, { recursive: true, force: true })
     }

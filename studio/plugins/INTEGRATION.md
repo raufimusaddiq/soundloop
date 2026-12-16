@@ -4,8 +4,8 @@
 
 ```text
 main thread (Bun)                      worker thread                child process
-Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-host (C)
-  Atomics.wait/notify     bridge          Bun.spawn        newline JSON   or vst3-host (C++)
+Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-host (Rust)
+  Atomics.wait/notify     bridge          Bun.spawn        newline JSON   or vst3-host (Rust)
                                           child process    + binary audio  native plugin
 ```
 
@@ -112,7 +112,7 @@ Device.process (sync)  --SAB/Atomics--> PluginWorker  --stdin/stdout-->  clap-ho
 
 ### Hosted CLAP surface
 
-`clap-host.c` implements `clap_plugin_entry` loading, `clap_plugin_factory`,
+`host/clap_host.rs` (Cargo-free Rust, pure `std`, compiled with `rustc --edition 2024 -O`) implements `clap_plugin_entry` loading, `clap_plugin_factory`,
 the core `clap_plugin` lifecycle and queries these extensions:
 `clap.params` (ids, names, modules, ranges, defaults, values, stepped choices,
 automatable/hidden/readonly flags, flush), `clap.state` (save/load as bounded
@@ -147,34 +147,40 @@ Multi-bus use from a score:
   and renders without aux taps send no extra fields and no extra bytes.
   Aux taps are not routed into other tracks (shortcut: tap only; upgrade to
   graph edges if aux buses must feed the mixer).
-`host/clap-host.c` emits that reason via `unsupportedPortLayout(ports)` in
+`host/clap_host.rs` emits that reason via `unsupportedPortLayout(ports)` in
 `scan.ts`.
 
-Vendored headers: `vendor/clap/` from `free-audio/clap` tag `1.2.6`, MIT
-license included at `vendor/clap/LICENSE`.
+The plugin hosts, protocol test, and test plugins are **Cargo-free Rust**: pure
+`std`, no `Cargo.toml`/`Cargo.lock`, compiled directly with
+`rustc --edition 2024 -O` (or `--crate-type cdylib` for `.clap`/`.vst3`). The
+CLAP 1.2.6 and clean-room VST3 ABI declarations live in
+`host/clap_abi.rs` and `host/vst3_abi.rs`. `studio/audio/` (`monitor-daemon.c`
++ `miniaudio.h` + `studio/audio/build.ts`) deliberately stays on C/miniaudio
+with the existing C compiler detection.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `host/clap-host.c` | C CLAP host worker (gcc/clang on POSIX; MSVC `cl.exe`/gcc/clang on Windows); bounded JSON parser, 64 MiB state (inline <= 256 KiB, else temp file), multi-bus layout check, Win32 `LoadLibraryW` + binary stdio |
-| `host/protocol-test.c` | cross-platform protocol tests (`make sanitize` on POSIX; `buildProtocolTest()` on Windows/POSIX) |
-| `test-plugins/testsynth.c` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
-| `test-plugins/testgain.c` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
-| `test-plugins/manyparams.c` | `soundloop.manyparams` passthrough effect with 70 params (Unpaged metadata test); param 3 = check-mode switch (see below) |
-| `test-plugins/crash.c` | `soundloop.crash` passthrough; param crash(1)=1 segfaults, hang(2)=1 spins forever |
-| `test-plugins/scancrash.c` | `soundloop.scancrash` segfaults during `init` for blocklist tests |
-| `test-plugins/badlayout.c` | `soundloop.badlayout.*` unsupported port layouts (3 inputs, 6 channels) |
-| `test-plugins/testmulti.c` | `soundloop.testmulti` 2 stereo inputs (main + sidechain ducking) / 3 stereo outputs (110/440/1760 Hz tones), params Duck(1), StateKiB(2) for large deterministic state |
-| `test-plugins/badinit.c` | `entry_init` fails and `entry_deinit` aborts if wrongly called |
-| `test-plugins/badversion.c` | incompatible CLAP version and aborting deinit/init |
-| `host/vst3-host.cpp` | out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host.c` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
-| `host/host-common.h` | JSON parser, base64, line/frame IO shared by both hosts |
-| `vendor/vst3/vst3_abi.h` | clean-room MIT subset of the VST3 binary ABI (`FUnknown`, `IPluginFactory(2)`, `IComponent`, `IAudioProcessor`, `IEditController`, `IParameterChanges`, `IEventList`, `IBStream`, `ProcessData`, `ProcessContext`, ...); x64/POSIX vtable layout |
-| `test-plugins/vst3/testgain.cpp` | `testgain.vst3` bundle: stereo gain (param 1, -60..24 dB, CC7 mapped), IBStream state, zero latency |
-| `test-plugins/vst3/testcrash.cpp` | `testcrash.vst3` bundle: passthrough; param 1 = native crash, param 2 = hang |
-| `Makefile` | manual gcc/g++ build (CLAP + `make vst3`); `make sanitize` builds/runs protocol tests with `-fsanitize=address,undefined` |
-| `build.ts` | `buildPlugins({cacheDir})` compiles `clap-host` (`clap-host.exe` on Windows) + test plugins and, best effort (C++17 toolchain), `vst3-host` + the two `.vst3` test bundles (`BuildResult.vst3`, null when they could not be built) using `gcc`/`clang` or auto-discovered MSVC `cl.exe` into `.soundloop/plugins-build` by default; digest of sources+headers+platform+compiler skips rebuilds; exports `hasCCompiler`, `detectCompiler`, `HOST_BINARY_NAME`, `VST3_HOST_BINARY_NAME`, `hostPathFor(format, hostPath)`, `vst3BundleBinary`, `buildProtocolTest` |
+| `host/clap_host.rs` | Cargo-free Rust CLAP host worker; bounded JSON parser, 64 MiB state (inline <= 256 KiB, else temp file), multi-bus layout check, Win32 `LoadLibraryW`/`SetErrorMode`/binary stdio, POSIX `dlopen` |
+| `host/clap_abi.rs` | exact `#[repr(C)]` CLAP 1.2.6 ABI structs/constants for the host and test plugins |
+| `host/host_common.rs` | pure-`std` JSON parser/serializer, base64, bounded line + binary frame I/O, state-file transfer, RAII `Library` |
+| `host/vst3_abi.rs` | clean-room MIT subset of the VST3 COM binary ABI (`FUnknown`, `IPluginFactory(2)`, `IComponent`, `IAudioProcessor`, `IEditController`, `IParameterChanges`, `IEventList`, `IBStream`, `ProcessData`, `ProcessContext`, ...); x64/POSIX vtable layout |
+| `host/vst3_host.rs` | Cargo-free Rust out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
+| `host/protocol_test.rs` | cross-platform Rust protocol tests built by `make test` / `buildProtocolTest()` via `std::process::Command` pipes |
+| `test-plugins/testsynth.rs` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |
+| `test-plugins/testgain.rs` | `soundloop.testgain` gain dB(1), 64-sample delay, latency ext = 64 |
+| `test-plugins/manyparams.rs` | `soundloop.manyparams` passthrough effect with 70 params (Unpaged metadata test); param 3 = check-mode switch (see below) |
+| `test-plugins/crash.rs` | `soundloop.crash` passthrough; param crash(1)=1 aborts, hang(2)=1 spins forever |
+| `test-plugins/scancrash.rs` | `soundloop.scancrash` aborts during `init` for blocklist tests |
+| `test-plugins/badlayout.rs` | `soundloop.badlayout.*` unsupported port layouts (3 inputs, 6 channels) |
+| `test-plugins/testmulti.rs` | `soundloop.testmulti` 2 stereo inputs (main + sidechain ducking) / 3 stereo outputs (110/440/1760 Hz tones), params Duck(1), StateKiB(2) for large deterministic state |
+| `test-plugins/badinit.rs` | `entry_init` fails and `entry_deinit` aborts if wrongly called |
+| `test-plugins/badversion.rs` | incompatible CLAP version and aborting deinit/init |
+| `test-plugins/vst3/testgain.rs` + `vst3_testplug.rs` | `testgain.vst3` bundle: stereo gain (param 1, -60..24 dB, CC7 mapped), IBStream state, zero latency |
+| `test-plugins/vst3/testcrash.rs` + `vst3_testplug.rs` | `testcrash.vst3` bundle: passthrough; param 1 = native crash, param 2 = hang |
+| `Makefile` | manual Cargo-free rustc build (`make`, `make vst3`, `make test`) |
+| `build.ts` | `buildPlugins({cacheDir})` compiles `clap-host` (`clap-host.exe` on Windows), `vst3-host`, and all `.clap`/`.vst3` test plugins directly with `rustc --edition 2024 -O` into `.soundloop/plugins-build` by default; digest of Rust sources+platform+rustc skips rebuilds and shares a content-addressed cache; exports `hasPluginCompiler`, `hasRustCompiler`, `detectRustCompiler`, plus C detection (`hasCCompiler`, `detectCompiler`) kept for `studio/audio/build.ts`; `HOST_BINARY_NAME`, `VST3_HOST_BINARY_NAME`, `hostPathFor(format, hostPath)`, `vst3BundleBinary`, `buildProtocolTest` |
 | `scan.ts` | `scanPlugins(opts)` scans CLAP dirs with a worker + timeout per binary; canonicalizes (realpath) every directory/binary and rejects escapes/`..` (blocklist with sanitized reason); marks unsupported port layouts `status:"unsupported"`; probes `.vst3` bundles through the sibling `vst3-host` with the same init/activate/deactivate sequence (`vst3:<class id hex>`, `path` = the module binary inside the bundle, digest of that file; falls back to `unsupported` "discovery only" when `vst3-host` is not built); `.lv2` stays discovery-only; exports `assertTrustedBinary(path, roots)`; `readInventory`, `listPlugins`, `writeInventoryAtomic` |
 | `client.ts` | `PluginWorker`, `PluginError`, `createPluginDevice`; synchronous `Device`-shaped plugin device; verifies trusted roots + actual binary digest before every open; `verifyBinary()` on device |
 | `protocol.ts` | SAB layout, bridge limits and shared metadata types |
@@ -189,10 +195,10 @@ license included at `vendor/clap/LICENSE`.
 ### Build & scan
 
 ```ts
-import { buildPlugins, defaultHostPath, hasCCompiler } from "./plugins/build.ts"
+import { buildPlugins, defaultHostPath, hasPluginCompiler } from "./plugins/build.ts"
 import { scanPlugins, readInventory, listPlugins } from "./plugins/scan.ts"
 
-if (hasCCompiler()) buildPlugins()                 // default .soundloop/plugins-build
+if (hasPluginCompiler()) buildPlugins()           // Cargo-free rustc; default .soundloop/plugins-build
 const inv = await scanPlugins({                     // writes .soundloop/plugins/inventory.json atomically
   hostPath: defaultHostPath(),                     // optional (clap-host / clap-host.exe)
   extraDirs: [],                                   // extra CLAP dirs (OS defaults + CLAP_PATH split by path.delimiter)
