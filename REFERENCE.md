@@ -311,6 +311,62 @@ You can still bounce a preview at any time.
 constant nonzero signal. `deliver` rechecks for stuck output in 100 ms
 windows, even on older verified files. A DC offset alone is advisory.
 
+## Restoration, encode and Baku handoff
+
+**Diagnose and denoise.** `diagnose` and `denoise` accept an exported WAV ID
+or a library asset digest; bytes are SHA-256 verified before analysis.
+`diagnose` returns an advisory `report` (clipping, DC, noise floor and tonal
+candidates) with the original `source` ID. A sustained musical note can
+resemble hum, so compare quiet and active passages before acting. `denoise`
+runs adaptive spectral reduction on mono/stereo audio: `strength` 0..1
+(0 bypasses; the output is the matching float32 WAV), optional `floorDb`
+bounds attenuation. It writes a new float32 WAV artifact (`source`, `id`,
+`name`, `frames`, `sampleRate`, `report`) without changing the score or
+source. Listen to both at matched level and check attacks, tails and quiet
+words. `asset.adopt` adds an exported WAV ID (verified, exported-only) to the
+session library as a content-addressed asset using `base` and `requestId`;
+repeating the same request is idempotent, an asset already in the library is
+rejected, and existing clips are untouched. Point selected clips at the new
+digest with `edit`.
+
+**Compressed copies.** `encode` takes a WAV or asset ID, `format` (`aac`
+produces `.m4a`, `mp3` produces `.mp3`), required `ceilingDbtp` and optional
+`targetLufs` and `bitrateKbps`. It uses local FFmpeg (`SOUNDLOOP_FFMPEG` or
+`PATH`), measures the decoded candidate and publishes only bytes that meet
+the ceiling and optional loudness target. The result carries the original
+`source`, compressed artifact `id`/`name`, `size` and `report`. A compressed
+file does not satisfy or advance the WAV delivery checks; verify decoded
+measurements separately because encoding changes peaks and loudness.
+`artifact-path` resolves `wav`, `mid`, `svg`, `png`, `json`, `dawproject`,
+`m4a`, `mp3` and `zip` artifacts.
+
+**Baku handoff.** `baku` renders one aligned 48 kHz stereo float32 pass.
+Omit `tracks` for the master tap, or supply distinct track IDs for post-fader
+track taps (no downstream buses, returns or master; max 256 MiB of stems).
+Optional `fps` is a rational such as `24000/1001` (default `24/1`);
+`startTimecode` (`HH:MM:SS:FF`, `;` for drop-frame) is the absolute
+timeline position of sample zero (it sets `stem.at` and all cue timecodes);
+`roles` maps selected IDs to `music` (default), `dialogue`, `ambience` or
+`sfx`; `maxSeconds` caps the window. The ZIP contains safe, unique
+content-digest stem paths (`sl-<index>-<sha256>.wav`), `ops.json` (an array
+of `stem.set` operations with the same `source` names and verified `sha256`,
+and no Baku `media` field, so applying registers new media and leaves older
+Baku media intact) and `cues.json` (the full cue sheet with `files`,
+original input track IDs and preserved per-stem metadata in `stems[]`, each
+with matching `source`/`filename` and added `sha256`, plus package
+attributions). Extract the archive inside the Baku project and apply with
+`ba edit apply --ops @ops.json` using the current Baku revision and a fresh
+request ID; the Baku CLI accepts `--ops @ops.json`. The tool result returns
+the manifest `stems` and `files` alongside the archive ID.
+
+**Cache verification.** `bounce` with `verifyCache:true` first rejects live
+plugins not positively marked deterministic (freeze the tracks or use a
+single-pass tool), renders through the normal scheduler and stem cache, then
+renders an independent uncached pass and compares encoded bytes. The result
+adds `verification: {identical: true, warmId, coldId}`. A mismatch throws
+`RENDER_MISMATCH` and publishes no WAV; without `verifyCache` no extra render
+runs.
+
 ## Score first, then check a transition
 
 `preflight` runs the craft checklist and your own read-only PsychoScript on
@@ -544,7 +600,9 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   `tailFrames` and warns when the default tail extends past the
   last bar. `bounce`, `midi`, `sheet` and `pack` return an artifact `id` and a
   session-relative `name`. Resolve a local path with
-  `bun run soundloop artifact-path ID ARTIFACT_ID`. Use `inspect`, `fingerprint`, `compare`, `verify` or `sheet`
+  `bun run soundloop artifact-path ID ARTIFACT_ID` (including `.m4a`, `.mp3`
+  and `.zip` artifacts). `bounce` with `verifyCache:true` checks cached bytes
+  against an uncached render before publishing. Use `inspect`, `fingerprint`, `compare`, `verify` or `sheet`
   on WAV IDs; inspect/fingerprint/compare are cached per WAV digest in memory
   and under the session's `exports/` directory. `verify` accepts `minLufs`,
   `maxLufs`, `maxTruePeakDbtp`, `maxSamplePeakDbfs`, `minDurationMs`,

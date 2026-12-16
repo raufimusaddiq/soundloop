@@ -34,6 +34,10 @@ file, and package the handoff.
    pre-master sum with `compare`. Use the same `untilFrame` across all
    exports. A final lookahead limiter can trim the entire master window to
    meet its ceiling at the cut; this gain is not applied to the stems.
+   For a compressed review copy use `encode` and check its decoded report
+   separately; it does not replace the verified WAV. For a Baku picture cut
+   use `baku` (master or explicit track stems), extract the ZIP and apply
+   `ops.json` with `ba edit apply --ops @ops.json`.
 4. MIDI: `midi` exports type-1 SMF at 960 PPQ with tempo/time signatures,
    up to 16 tracks, expanded patterns, note timing and velocities; report
    unmapped automation. For DAW handoff use `dawproject` and review

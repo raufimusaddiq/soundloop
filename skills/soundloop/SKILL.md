@@ -69,7 +69,9 @@ and asset IDs — no shell, no plugin loading.
 - Use `reference` for a supplied mix and `vocal` for an isolated vocal
   with an optional bed. For DAW handoff use `dawproject` with `includeStems`
   if there are audio clips or non-portable processors. `pack` retains
-  Soundloop's editable source and history.
+  Soundloop's editable source and history. For recorded takes use `diagnose`
+  and `denoise`, then `asset.adopt`; `encode` makes a verified AAC/MP3 copy;
+  `baku` makes a Baku stem/cue ZIP (`ba edit apply --ops @ops.json`).
 
 ## Working loop
 
