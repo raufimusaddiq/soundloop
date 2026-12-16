@@ -384,8 +384,10 @@ decoded artifact count toward compliance. If loudness stays unmeasurable,
 are missed; the peak retry margin starts at 0.1 dB and grows 4× per consecutive peak miss up to 1 dB, while never
 trading the peak ceiling for loudness (when both peak and loudness are too loud,
 the stronger cut is applied). Loudness retries aim at the requested target.
-If it would land at or beyond a limit, they aim midway through the remaining
-feasible portion of the ±0.5 LU tolerance band when one exists. Loudness-only
+If it would land at or beyond a limit, or boosting to it would leave less
+than 0.1 dB of predicted peak headroom, they aim midway through the feasible
+portion of the ±0.5 LU band. This leaves room for codec peak variation
+without ruling out narrow gain intervals. Loudness-only
 retries track a feasible gain bracket bounded by staged-input gain, decoded
 peak headroom, peak-failing gains and results already too loud/too quiet or
 unmeasurable, stopping early (with fewer than 4 attempts) when the bracket is

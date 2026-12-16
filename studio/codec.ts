@@ -882,8 +882,8 @@ export async function encodeVerified(
         // Loudness-only retries stay inside the feasible gain bracket, the
         // staged-input ceiling and real decoded peak headroom, so an
         // unattainable target cannot oscillate or overload the encoder.
-        // The cut already included a safety margin. Do not reserve it again
-        // when recovering loudness: a valid interval can be much narrower.
+        // Use the full headroom to determine feasibility. A fixed reserve
+        // here could erase a narrow but attainable gain interval.
         const decodedHeadroomCapDb = truePeakDbtp === null
           ? maxStagedGainDb : gainDb + cfg.ceilingDbtp - truePeakDbtp
         const lo = Math.max(MIN_GAIN_DB, loudMinGainDb)
@@ -900,8 +900,12 @@ export async function encodeVerified(
         const low = Math.max(lo, center - LUFS_TOLERANCE,
           gainDb + LOUDNESS_ABSOLUTE_GATE_LUFS - current)
         const high = Math.min(hi, center + LUFS_TOLERANCE)
+        // Lossy peaks need not scale linearly with gain. If centering would
+        // consume nearly all measured headroom, share the remaining slack
+        // between the peak and loudness limits instead of chasing the ceiling.
+        const nearPeak = center > gainDb && decodedHeadroomCapDb - center < PEAK_RETRY_MARGIN_DB
         let proposed = center
-        if (low <= high && (center <= low || center >= high))
+        if (low <= high && (nearPeak || center <= low || center >= high))
           proposed = (low + high) / 2
         // A second gated decode needs a measurable probe, not a repeat of
         // the same estimate. A following pass can then correct any overshoot.

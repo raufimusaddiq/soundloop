@@ -718,12 +718,29 @@ realTest("AAC padding cannot complete the first 400 ms loudness block", async ()
   expect(full.report.integratedLufs).not.toBeNull()
 })
 
-realTest("quiet broadband MP3 uses decoded codec loss to clear the absolute loudness gate", async () => {
+function broadbandNoise(peakDb: number): Float32Array {
   let seed = 12345
-  const x = Float32Array.from({ length: 2 * SR }, () => {
+  return Float32Array.from({ length: 2 * SR }, () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-    return (seed / 2 ** 31 - 1) * 10 ** (-70 / 20)
+    return (seed / 2 ** 31 - 1) * 10 ** (peakDb / 20)
   })
+}
+
+realTest("MP3 leaves room for nonlinear peaks when the target is just inside the ceiling", async () => {
+  const x = broadbandNoise(-12)
+  const options = opts({ format: "mp3", ceilingDbtp: -7.32, targetLufs: -14.085 })
+  const { report } = await encodeVerified([x], SR, options)
+  expect(report.history[0].truePeakOk).toBe(true)
+  expect(report.history[0].loudnessOk).toBe(false)
+  expect(report.integratedLufs).not.toBeNull()
+  expect(report.truePeakDbtp).not.toBeNull()
+  expect(report.truePeakDbtp!).toBeLessThanOrEqual(options.ceilingDbtp)
+  expect(Math.abs(report.integratedLufs! - options.targetLufs!)).toBeLessThanOrEqual(LUFS_TOLERANCE)
+  expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+})
+
+realTest("quiet broadband MP3 uses decoded codec loss to clear the absolute loudness gate", async () => {
+  const x = broadbandNoise(-70)
   const { report } = await encodeVerified([x], SR, opts({ format: "mp3", targetLufs: -70 }))
   expect(report.history[0].integratedLufs).toBeNull()
   expect(report.integratedLufs).not.toBeNull()
