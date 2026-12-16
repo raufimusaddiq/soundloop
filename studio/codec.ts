@@ -616,8 +616,9 @@ export async function encodeVerified(
   // >0 dBFS input clips inside AAC/MP3 and makes decoded peak/LUFS response
   // nonlinear, wasting retries. Aim just below the stricter of 0 dBFS safety
   // headroom and the requested ceiling. In-range sources keep their scale.
-  // Retry gains are capped at the same staged-input ceiling so a loudness
-  // correction can never overload the encoder.
+  // Retry gains stay at or below the same staged-input ceiling so a loudness
+  // correction does not push the encoder further into overload; each output is
+  // still decoded and measured independently.
   const sourcePeakAmp = truePeakAmplitude(channels)
   const sourcePeakDb = sourcePeakAmp > 0 ? 20 * Math.log10(sourcePeakAmp) : null
   const preattenuationFloorDb = Math.min(-1, cfg.ceilingDbtp - PEAK_RETRY_MARGIN_DB)
@@ -828,8 +829,8 @@ export async function encodeVerified(
       let nextGainDb: number
       if (peakCut > 0) {
         // Peak ceiling is fail-safe: never trade an over-peak deliverable for
-        // loudness. When loudness is too loud, cutting more satisfies both.
-        const adjustment = lufsCorrection < 0 ? Math.max(lufsCorrection, -peakCut) : -peakCut
+        // loudness. When loudness is too loud, the stronger cut satisfies both.
+        const adjustment = lufsCorrection < 0 ? Math.min(lufsCorrection, -peakCut) : -peakCut
         nextGainDb = Math.min(gainDb + adjustment, maxStagedGainDb)
       } else {
         // Loudness-only retries stay inside the feasible gain bracket and the
@@ -853,16 +854,6 @@ export async function encodeVerified(
     }
 
     const report = lastReport!
-    if (!report.alignment.ok)
-      throw recoverable("CODEC_TIMING_MISMATCH", `Decoded ${cfg.format} signal is shifted relative to the source`, {
-        expected: { lagFrames: 0 },
-        actual: {
-          lagFrames: report.alignment.lagFrames, lagMs: report.alignment.lagMs,
-          confidence: report.alignment.confidence, maxLagFrames: report.alignment.maxLagFrames,
-        },
-        report,
-        suggestions: ["Check the codec encoder/decoder delay handling; do not publish shifted audio."],
-      })
     throw recoverable(
       "CODEC_LIMITS_UNMET",
       `Encoded ${cfg.format} did not meet requested delivery limits after ${report.attempts} attempt${report.attempts === 1 ? "" : "s"}` +
