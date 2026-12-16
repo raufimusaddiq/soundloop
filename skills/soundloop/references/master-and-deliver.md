@@ -34,6 +34,14 @@ file, and package the handoff.
    pre-master sum with `compare`. Use the same `untilFrame` across all
    exports. A final lookahead limiter can trim the entire master window to
    meet its ceiling at the cut; this gain is not applied to the stems.
+   For a compressed review copy use `encode` (optional local FFmpeg via
+   `SOUNDLOOP_FFMPEG` or PATH). It verifies up to 4 primary attempts plus
+   up to 2 alternate gains after a loudness boost overshoots. Check decoded
+   peaks, optional loudness target (±0.5 LU), alignment and padding; it does not
+   replace the verified WAV. For a picture cut or timeline handoff use `film`
+   (master or explicit track stems): extract the ZIP and place the aligned WAV
+   stems and markers using `cues.json` filenames, placement, roles and sha256
+   digests.
 4. MIDI: `midi` exports type-1 SMF at 960 PPQ with tempo/time signatures,
    up to 16 tracks, expanded patterns, note timing and velocities; report
    unmapped automation. For DAW handoff use `dawproject` and review

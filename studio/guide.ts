@@ -2,6 +2,16 @@
 // filesystem access, reference audio or genre-specific defaults.
 import { closest, recoverable } from "./errors.ts"
 export const topics = {
+  restoration: {
+    question: "Is there unwanted noise in a recording, and what would cleanup remove?",
+    actions: [
+      "Run diagnose on the source WAV ID. Compare quiet and active passages. Evidence, thresholds and Welch metadata are included; raw psdDbfs bins require includeSpectrum:true. A harmonic series can be an instrument; do not automatically notch it.",
+      "Try denoise at low strength. Its diagnosis fields describe the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Compare the new WAV ID against the source at matched level and listen for damaged attacks, quiet words and room tails.",
+      "If you prefer the result, asset.adopt adds the exported WAV to the library. Point only the intended clips to the new asset with edit.",
+    ],
+    evidence: "Use the original and processed IDs, measurements and listening observations. A lower noise estimate alone does not show an improvement. Raw spectrum bins are opt-in with includeSpectrum:true.",
+    tools: ["diagnose", "denoise", "compare", "audition", "asset.adopt", "edit"],
+  },
   timeline: {
     question: "Which score positions should follow tempo and which should stay fixed?",
     actions: [
@@ -123,10 +133,21 @@ export const topics = {
       "Master only when the mix serves the brief. If the revision changes, preflight and render the whole final master again.",
       "Review the returned WAV ID. Verify the agreed peak ceiling, duration, loudness and ending. Inspect unknown limits, don't silently relax them.",
       "Use status and deliver with the same ID. Report the file, intentional tradeoffs and whether anyone heard it.",
+      "For a compressed copy, run encode on that WAV ID with local FFmpeg (SOUNDLOOP_FFMPEG or PATH). It verifies up to 4 primary attempts plus up to 2 alternate gains after a loudness boost overshoots. Check decoded peaks and the optional loudness target (±0.5 LU).",
       "For editable Soundloop recall use pack. For transfer to another DAW use dawproject with includeStems when audio clips or non-portable device processing matter. Report skipped lanes.",
+      "For picture or timeline handoff use film for aligned WAV stems plus cues.json timeline metadata, filenames and content digests.",
     ],
     evidence: "deliver.ready covers the engineering checks only. creative.listening is unknown unless a listener independently confirms it.",
-    tools: ["master", "preflight", "bounce", "review", "verify", "status", "deliver", "dawproject", "pack"],
+    tools: ["master", "preflight", "bounce", "review", "verify", "status", "deliver", "encode", "dawproject", "film", "pack"],
+  },
+  film: {
+    question: "How should audio hand off to a picture cut or timeline edit?",
+    actions: [
+      "Run film with explicit tracks for aligned post-fader stems, or omit tracks for the master. Set fps (default 24/1), roles (any non-empty labels; default music) and startTimecode (absolute timeline timecode of sample zero) where picture, timing or roles differ. Drop-frame ; is only valid at fractional 29.97 (30000/1001) or 59.94 (60000/1001).",
+      "The ZIP is self-contained: aligned 48 kHz stereo float32 WAV stems named sl-<index>-<sha256>.wav plus cues.json with fps, start/end timecode, sample/frame counts, cues/markers and stems[] carrying original track IDs, roles, timeline placement, filename and verified sha256. Place the WAV files and markers in any editor or timeline using cues.json; no host-specific operations file is included.",
+    ],
+    evidence: "Check that every stem shares timeline placement and length, file sha256 values match cues.json, and fps/timecode match picture. A compressed encode is a review copy, not a stem substitute.",
+    tools: ["film", "encode", "preflight", "review", "deliver"],
   },
   metrics: {
     question: "What do the numbers mean?",

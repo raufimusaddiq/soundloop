@@ -22,6 +22,14 @@ Sessions live in `.soundloop/` by default. CLAP and VST3 processing require
 their [native hosts](REFERENCE.md#capabilities-and-limits); LV2 is discovery-only.
 Run `bun run soundloop lab` to check local availability.
 
+Beyond scoring: `diagnose` and `denoise` inspect and clean WAV/asset IDs, and
+`asset.adopt` adds an exported take to the sample library. `encode` writes a
+measured AAC (`.m4a`) or MP3 copy. `film` packages aligned 48 kHz float stems
+with content-digest names and `cues.json` timeline metadata for any picture or
+timeline tool.
+Use `bounce` with `verifyCache:true` to compare cached output against a fresh
+render before publishing. See the [reference](REFERENCE.md#restoration-encode-and-film-handoff).
+
 ## Prompt for your agent
 
 Replace the bracketed brief and paste this into an agent with CLI or MCP access.

@@ -27,6 +27,11 @@ import { truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, T
 import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
 import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
+import {
+  BLOCK_CACHE_FRAMES, BLOCK_CACHE_MIN_BLOCK_BYTES, BLOCK_CACHE_SAMPLE_BYTES, BLOCK_CACHE_TRANSIENT_BYTES, BlockCache,
+  blockCacheScope, blockConfigDigest, blockSourceDigest, nextBlockPrefix,
+  type BlockOutputEntry, type BlockStateEntry, type BlockTelemetryAcc, type BlockTelemetryTrack,
+} from "./block-cache.ts"
 import type { TableBinding } from "./dsp/tables.ts"
 import { audioKey, audioTrackEnd, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
 import { BandMeter } from "./spectral.ts"
@@ -52,6 +57,8 @@ export interface BounceOptions {
   omitAudioFrom?: string // diagnostic A/B: silence outgoing audio, preserve key routing
   signal?: AbortSignal
   cache?: StemCache
+  /** Stateful block cache: reuses prefix blocks of supported audio-clip stock FX chains across edits. */
+  blockCache?: BlockCache
   samples?: Map<string, [Float32Array, Float32Array]> // sampler PCM by track id, then device id
   irAssets?: Map<string, [Float32Array, Float32Array]> // stock.convolver IR PCM by device id
   instruments?: Map<string, Instrument> // stock.multisampler decoded packs/SFZ assets by device id (built-in presets and inline SFZ need none)
@@ -904,6 +911,8 @@ export interface RenderMemoryPlan {
   tapBytes: number
   cacheResidentBytes: number
   cachePendingBytes: number
+  blockCacheResidentBytes: number
+  blockCacheTransientBytes: number
   delayBytes: number
   stateBytes: number
   sampleBytes: number
@@ -1100,10 +1109,21 @@ function planMemory(
   retainTaps = true,
   samples?: Map<string, [Float32Array, Float32Array]>,
   streamMetrics = false,
+  blockCache?: BlockCache,
+  blockCacheNodes = 0,
+  blockCacheInserts = 0,
 ): RenderMemoryPlan {
   const perTapBytes = plan.frames * 8
   const cacheResidentBytes = cache?.residentBytes ?? 0
   const cachePendingBytes = estimateCachePendingBytes(cache, keys, end)
+  const blockCacheResidentBytes = blockCache?.residentBytes ?? 0
+  // The live LRU can fill its whole budget while plan-held hits stay referenced
+  // after eviction. Each eligible node holds one pending chunk (audio+snapshot
+  // scratch) plus its per-256-frame telemetry builders until the chunk commits.
+  const blockCachePendingTelemetryBytes = blockCache
+    ? (BLOCK_CACHE_FRAMES / BLOCK_FRAMES) * blockCacheInserts * BLOCK_CACHE_SAMPLE_BYTES : 0
+  const blockCacheTransientBytes = blockCache
+    ? blockCache.budget + blockCacheNodes * BLOCK_CACHE_TRANSIENT_BYTES + blockCachePendingTelemetryBytes : 0
   const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
   const sampleBytes = estimateSampleBytes(samples)
@@ -1112,11 +1132,13 @@ function planMemory(
   // Per-window dynamics telemetry: a few bytes per window for every compressor/limiter insert.
   const dynamicsDevices = graph.nodes.reduce((n, node) => n + node.inserts.filter(gd => gd.type === "stock.compressor" || gd.type === "stock.limiter").length, 0)
   const dynamicsBytes = dynamicsDevices * DynamicsWindows.bytes(dynamicsPlan(plan.frames, plan.sampleRate))
-  const fixedBytes = cacheResidentBytes + cachePendingBytes + delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes + dynamicsBytes
+  const fixedBytes = cacheResidentBytes + cachePendingBytes + blockCacheResidentBytes + blockCacheTransientBytes +
+    delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes + dynamicsBytes
   const tapBytes = tapIds.length * perTapBytes
   const totalBytes = fixedBytes + (retainTaps ? tapBytes : 0)
   const breakdown =
     `output ${perTapBytes}, cache resident ${cacheResidentBytes} + pending ${cachePendingBytes}, ` +
+    `block cache resident ${blockCacheResidentBytes} + transient ${blockCacheTransientBytes}, ` +
     `delay lines ${delayBytes}, state ${stateBytes}, samples ${sampleBytes}, streaming ${streamBytes}, ` +
     `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}, dynamics windows ${dynamicsBytes}`
   if (tapIds.length > 0 && fixedBytes > MAX_OUTPUT_BYTES) {
@@ -1151,6 +1173,8 @@ function planMemory(
     tapBytes,
     cacheResidentBytes,
     cachePendingBytes,
+    blockCacheResidentBytes,
+    blockCacheTransientBytes,
     delayBytes,
     stateBytes,
     sampleBytes,
@@ -1183,6 +1207,8 @@ interface RenderPrep {
   end: number
   keys: Map<string, string>
   memory: RenderMemoryPlan
+  /** Effective block cache after memory-budget bypass (undefined when disabled). */
+  blockCache?: BlockCache
   /** aux tap id -> owning node, plugin device and CLAP output bus */
   auxTaps: Map<string, { node: string; device: string; bus: number }>
 }
@@ -1226,12 +1252,45 @@ function prepareRender(
     ? stemKeys(score, graph, sr, end, pluginOpts, plan.fromFrame, plan.untilFrame, auxBuses) : new Map<string, string>()
   // A node owning an aux tap must run its plugin live: cached stems carry only the main mix.
   for (const a of auxTaps.values()) keys.delete(a.node)
-  const memory = planMemory(
-    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics,
+  let blockCache = options.blockCache
+  let blockCacheNodes = 0
+  let blockCacheInserts = 0
+  if (blockCache) {
+    for (const node of graph.nodes)
+      if (node.kind === "track" && blockCacheScope(score, graph, node.id, sr).ok) {
+        blockCacheNodes++
+        blockCacheInserts += node.inserts.length
+      }
+    if (blockCache.budget < BLOCK_CACHE_MIN_BLOCK_BYTES) {
+      blockCache.noteBypass()
+      blockCache = undefined
+    }
+  }
+  const memoryFor = (bc: BlockCache | undefined): RenderMemoryPlan => planMemory(
+    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics, bc,
+    blockCacheNodes, blockCacheInserts,
   )
+  const bypassBlockCache = (bc: BlockCache): RenderMemoryPlan => {
+    const fallback = memoryFor(undefined)
+    bc.noteBypass()
+    return fallback
+  }
+  let memory: RenderMemoryPlan
+  try {
+    memory = memoryFor(blockCache)
+    if (blockCache && retainTaps && memory.totalBytes > memory.budgetBytes) {
+      memory = bypassBlockCache(blockCache)
+      blockCache = undefined
+    }
+  } catch (error) {
+    if (blockCache && (error as { code?: string }).code === "RENDER_MEMORY") {
+      memory = bypassBlockCache(blockCache)
+      blockCache = undefined
+    } else throw error
+  }
   return {
     score, options, basePlan, graph, nodeById, pluginOpts, tapIds, tapLatency,
-    maxLatency, plan, firstByTap, end, keys, memory, auxTaps,
+    maxLatency, plan, firstByTap, end, keys, memory, ...(blockCache ? { blockCache } : {}), auxTaps,
   }
 }
 
@@ -1273,6 +1332,25 @@ export function blockTransport(score: TimingLike, sampleRate: number, frame: num
   }
 }
 
+interface PendingBlockTelemetryTrack {
+  deviceId: string
+  type: string
+  keys: string[]
+  columns: number[][]
+  blocks: number
+}
+interface BlockChunkPlan {
+  frames: number
+  prefixBefore: string
+  prefixAfter: string
+  hit?: BlockOutputEntry
+  restore?: BlockStateEntry
+  pendingL?: Float32Array
+  pendingR?: Float32Array
+  samples?: Map<string, PendingBlockTelemetryTrack>
+}
+interface NodeBlockPlan { chunks: BlockChunkPlan[] }
+
 async function runRender(
   prep: RenderPrep,
   consumer?: TapBlockConsumer,
@@ -1312,7 +1390,7 @@ async function runRender(
     const dynamicsById = new Map<string, DynamicsWindows>()
     const cachedWindows = new Map<string, DynamicsTelemetry>()
     const nodeTelemetryAcc = new Map<string, Map<string, TelemetryAcc>>()
-    const sampleTelemetry = (nodeId: string, id: string, dev: Device, values: Record<string, number>): void => {
+    const sampleTelemetry = (nodeId: string, id: string, dev: Device, values: Record<string, number>, local?: Map<string, PendingBlockTelemetryTrack>): void => {
       const t = { ...dev.telemetry(), ...values }
       let acc = telemetryAcc.get(id)
       if (!acc) {
@@ -1328,6 +1406,25 @@ async function runRender(
       }
       accumulateTelemetry(acc, t)
       accumulateTelemetry(nAcc, t)
+      if (local) {
+        let track = local.get(id)
+        if (!track) {
+          track = { deviceId: id, type: dev.type, keys: [], columns: [], blocks: 0 }
+          local.set(id, track)
+        }
+        for (const [k, v] of Object.entries(t)) {
+          if (typeof v !== "number" || !Number.isFinite(v)) continue
+          let ki = track.keys.indexOf(k)
+          if (ki < 0) {
+            ki = track.keys.length
+            track.keys.push(k)
+            track.columns.push(new Array(track.blocks).fill(NaN))
+          }
+          track.columns[ki]![track.blocks] = v
+        }
+        for (const column of track.columns) if (column[track.blocks] === undefined) column[track.blocks] = NaN
+        track.blocks++
+      }
     }
     const finishTelemetry = (acc: TelemetryAcc, deviceId: string): DeviceTelemetry => {
       const windows = dynamicsById.get(deviceId)?.toJSON() ?? cachedWindows.get(deviceId)
@@ -1366,6 +1463,106 @@ async function runRender(
       }
     }
 
+    // Stateful block-cache plans: only eligible audio-clip stock FX tracks.
+    const blockCache = prep.blockCache
+    const blockWindowKey = `${plan.fromFrame}:${plan.untilFrame}`
+    const blockPlans = new Map<string, NodeBlockPlan>()
+    const mergeChunkTelemetry = (nodeId: string, entry: BlockOutputEntry): void => {
+      let nMap = nodeTelemetryAcc.get(nodeId)
+      if (!nMap) { nMap = new Map(); nodeTelemetryAcc.set(nodeId, nMap) }
+      const accFor = (map: Map<string, TelemetryAcc>, id: string, type: string): TelemetryAcc => {
+        let acc = map.get(id)
+        if (!acc) { acc = newTelemetryAcc(type); map.set(id, acc) }
+        return acc
+      }
+      if (entry.tracks !== undefined) {
+        for (const track of entry.tracks) {
+          const globalAcc = accFor(telemetryAcc, track.deviceId, track.type)
+          const localAcc = accFor(nMap, track.deviceId, track.type)
+          for (let i = 0; i < track.blocks; i++) {
+            const t: Record<string, number> = {}
+            for (let k = 0; k < track.keys.length; k++) {
+              const v = track.columns[k]![i]!
+              if (Number.isFinite(v)) t[track.keys[k]!] = v
+            }
+            accumulateTelemetry(globalAcc, t)
+            accumulateTelemetry(localAcc, t)
+          }
+        }
+        return
+      }
+      const add = (map: Map<string, TelemetryAcc>, id: string, src: BlockTelemetryAcc): void => {
+        const acc = accFor(map, id, src.type)
+        acc.blocks += src.blocks
+        acc.activeBlocks += src.activeBlocks
+        for (const [k, v] of Object.entries(src.max))
+          if (typeof v === "number" && Number.isFinite(v))
+            acc.max[k] = acc.max[k] === undefined ? v : Math.max(acc.max[k]!, v)
+        for (const [k, v] of Object.entries(src.sum))
+          if (typeof v === "number" && Number.isFinite(v))
+            acc.sum[k] = (acc.sum[k] ?? 0) + v
+      }
+      for (const [devId, src] of Object.entries(entry.telemetry ?? {})) {
+        add(telemetryAcc, devId, src)
+        add(nMap, devId, src)
+      }
+    }
+    if (blockCache && options.omitAudioFrom === undefined) {
+      const chunkCount = Math.ceil(end / BLOCK_CACHE_FRAMES)
+      for (const id of graph.order) {
+        const node = graph.nodes.find((n) => n.id === id)!
+        if (node.kind !== "track") continue
+        if (hits.has(id)) continue
+        const st = states.get(id)!
+        const scope = blockCacheScope(score, graph, id, sr)
+        if (!scope.ok) { blockCache.noteUnsupported(); continue }
+        if (!st.pipeline.every((pe) => typeof pe.dev.captureState === "function" && typeof pe.dev.restoreState === "function")) {
+          blockCache.noteUnsupported()
+          continue
+        }
+        const chunks: BlockChunkPlan[] = []
+        let prefix = blockConfigDigest(scope.config)
+        for (let ci = 0; ci < chunkCount; ci++) {
+          const start = ci * BLOCK_CACHE_FRAMES
+          const frames = Math.min(BLOCK_CACHE_FRAMES, end - start)
+          if (frames <= 0) break
+          const prefixBefore = prefix
+          prefix = nextBlockPrefix(prefix, blockSourceDigest(st.audio, start, frames))
+          const entry = blockCache.peekBlock(prefix)
+          const hit = entry !== undefined && entry.windowKey === blockWindowKey ? entry : undefined
+          chunks.push({ frames, prefixBefore, prefixAfter: prefix, ...(hit ? { hit } : {}) })
+        }
+        // A miss after any hit needs an exact state snapshot at its boundary;
+        // otherwise the whole node falls back to a cold render from block 0.
+        let prevHit = false
+        let fallback = false
+        for (let ci = 0; ci < chunks.length; ci++) {
+          const ch = chunks[ci]!
+          if (ch.hit !== undefined) { prevHit = true; continue }
+          if (ci > 0 && prevHit) {
+            const snap = blockCache.peekState(ch.prefixBefore)
+            if (snap === undefined || snap.snapshots.length !== st.pipeline.length) { fallback = true; break }
+            ch.restore = snap
+          }
+          prevHit = false
+        }
+        if (fallback) {
+          blockCache.noteFallback()
+          for (const ch of chunks) { delete ch.hit; delete ch.restore }
+        } else {
+          // Real hits/restores refresh both LRU queues; peek alone never did.
+          for (const ch of chunks) {
+            if (ch.hit !== undefined) {
+              ch.hit = blockCache.getBlock(ch.prefixAfter) ?? ch.hit
+              blockCache.getState(ch.prefixAfter)
+            }
+            if (ch.restore !== undefined) ch.restore = blockCache.getState(ch.prefixBefore) ?? ch.restore
+          }
+        }
+        blockPlans.set(id, { chunks })
+      }
+    }
+
     let lastYield = performance.now()
     for (let blockStart = 0, bi = 0; blockStart < end; blockStart += BLOCK_FRAMES, bi++) {
       options.signal?.throwIfAborted()
@@ -1377,14 +1574,40 @@ async function runRender(
       // Musical transport (score tempoMap/meterMap) is only read by plugin devices
       // (clap_event_transport), so it is derived once per block, on first use.
       let transport: BlockTransport | undefined
+      const chunkIndex = Math.floor(blockStart / BLOCK_CACHE_FRAMES)
+      const chunkStart = chunkIndex * BLOCK_CACHE_FRAMES
       for (const id of graph.order) {
         const st = states.get(id)!
         const L = st.bufL.subarray(0, n)
         const R = st.bufR.subarray(0, n)
         const cached = hits.get(id)
+        const chunk = blockPlans.get(id)?.chunks[chunkIndex]
+        const chunkHit = chunk?.hit
+        const chunkFirst = chunk !== undefined && blockStart === chunkStart
+        const chunkLast = chunk !== undefined && blockStart + n >= chunkStart + chunk.frames
+        if (chunk !== undefined && chunkFirst) {
+          if (chunkHit !== undefined) {
+            blockCache!.noteHit(chunk.frames)
+            mergeChunkTelemetry(id, chunkHit)
+          } else {
+            blockCache!.noteMiss()
+            if (chunk.restore !== undefined) {
+              for (let k = 0; k < st.pipeline.length; k++)
+                st.pipeline[k]!.dev.restoreState!(chunk.restore.snapshots[k]!)
+              blockCache!.noteRestore()
+            }
+            chunk.pendingL = new Float32Array(chunk.frames)
+            chunk.pendingR = new Float32Array(chunk.frames)
+            chunk.samples = new Map()
+          }
+        }
         if (cached) {
           L.set(cached[0].subarray(blockStart, blockStart + n))
           R.set(cached[1].subarray(blockStart, blockStart + n))
+        } else if (chunkHit !== undefined) {
+          const off = blockStart - chunkStart
+          L.set(chunkHit.pair[0].subarray(off, off + n))
+          R.set(chunkHit.pair[1].subarray(off, off + n))
         } else {
           L.fill(0)
           R.fill(0)
@@ -1393,7 +1616,7 @@ async function runRender(
         // Pipeline devices run independently on the whole block (device lanes
         // are passed as timed per-sample parameter events) so one automated
         // device never subdivides every other device in the chain.
-        if (!cached) {
+        if (!cached && chunkHit === undefined) {
           for (const e of st.inEdges) {
             if (!e.active || e.from === options.omitAudioFrom) continue
             const src = states.get(e.from)!
@@ -1449,6 +1672,7 @@ async function runRender(
               st.detR[i] = R[i]!
             }
           }
+          const chunkSamples = chunk !== undefined && chunkHit === undefined ? chunk.samples : undefined
           for (const pe of st.pipeline) {
             const paramEvents = deviceParamEvents(pe, blockStart, n)
             const ctx: DeviceContext = { bpm, sample: st.sample }
@@ -1523,7 +1747,7 @@ async function runRender(
               processWithParamEvents(dev, left, right, ctx, paramEvents)
               checkOutput(id, pe.deviceId, blockStart, n, left, right)
               if (ctx.meter) {
-                sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values)
+                sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values, chunkSamples)
               }
             }
             const detector = pe.detOnly ? pe.dev : pe.detectorEffect
@@ -1554,6 +1778,26 @@ async function runRender(
           if (target) {
             target[0].set(L, blockStart)
             target[1].set(R, blockStart)
+          }
+        }
+        if (chunk !== undefined && chunkHit === undefined) {
+          chunk.pendingL!.set(L, blockStart - chunkStart)
+          chunk.pendingR!.set(R, blockStart - chunkStart)
+          if (chunkLast) {
+            const snapshots = st.pipeline.map((pe) => pe.dev.captureState!())
+            const tracks: BlockTelemetryTrack[] = []
+            for (const sample of chunk.samples?.values() ?? [])
+              tracks.push({
+                deviceId: sample.deviceId, type: sample.type, keys: sample.keys,
+                columns: sample.columns.map((column) => Float64Array.from(column)), blocks: sample.blocks,
+              })
+            blockCache!.putState(chunk.prefixAfter, snapshots)
+            blockCache!.putBlock(chunk.prefixAfter, {
+              pair: [chunk.pendingL!, chunk.pendingR!], tracks, windowKey: blockWindowKey,
+            })
+            chunk.pendingL = undefined
+            chunk.pendingR = undefined
+            chunk.samples = undefined
           }
         }
         if (consumer) {
