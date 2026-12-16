@@ -718,26 +718,32 @@ realTest("AAC padding cannot complete the first 400 ms loudness block", async ()
   expect(full.report.integratedLufs).not.toBeNull()
 })
 
-function broadbandNoise(peakDb: number): Float32Array {
-  let seed = 12345
+function broadbandNoise(peakDb: number, seed = 12345): Float32Array {
   return Float32Array.from({ length: 2 * SR }, () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
     return (seed / 2 ** 31 - 1) * 10 ** (peakDb / 20)
   })
 }
 
-realTest("MP3 leaves room for nonlinear peaks when the target is just inside the ceiling", async () => {
-  const x = broadbandNoise(-12)
-  const options = opts({ format: "mp3", ceilingDbtp: -7.32, targetLufs: -14.085 })
-  const { report } = await encodeVerified([x], SR, options)
-  expect(report.history[0].truePeakOk).toBe(true)
-  expect(report.history[0].loudnessOk).toBe(false)
-  expect(report.integratedLufs).not.toBeNull()
-  expect(report.truePeakDbtp).not.toBeNull()
-  expect(report.truePeakDbtp!).toBeLessThanOrEqual(options.ceilingDbtp)
-  expect(Math.abs(report.integratedLufs! - options.targetLufs!)).toBeLessThanOrEqual(LUFS_TOLERANCE)
-  expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
-})
+// The first fixture overshoots at the predicted target gain; the second
+// overshoots at a smaller gain but passes at the target itself. The third
+// starts both over peak and too quiet on the reference FFmpeg builds.
+for (const [seed, peak, ceilingDbtp, targetLufs] of [
+  [12345, -12, -7.32, -14.085],
+  [999, -8, -3.074, -10.077],
+  [877, -16, -11.444, -18.045],
+]) {
+  realTest(`MP3 handles nonlinear near-ceiling peaks (noise seed ${seed})`, async () => {
+    const x = broadbandNoise(peak, seed)
+    const { report } = await encodeVerified([x], SR, opts({ format: "mp3", ceilingDbtp, targetLufs }))
+    expect(report.history[0].loudnessOk).toBe(false)
+    expect(report.integratedLufs).not.toBeNull()
+    expect(report.truePeakDbtp).not.toBeNull()
+    expect(report.truePeakDbtp!).toBeLessThanOrEqual(ceilingDbtp)
+    expect(Math.abs(report.integratedLufs! - targetLufs)).toBeLessThanOrEqual(LUFS_TOLERANCE)
+    expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+  })
+}
 
 realTest("quiet broadband MP3 uses decoded codec loss to clear the absolute loudness gate", async () => {
   const x = broadbandNoise(-70)

@@ -659,6 +659,9 @@ export async function encodeVerified(
   let loudMinGainDb = MIN_GAIN_DB
   let loudMaxGainDb = MAX_GAIN_DB
   let peakFailMaxGainDb = MAX_GAIN_DB
+  // Lower end of the predicted loudness band from a peak-safe decode.
+  // Keep it across misses: the codec's peak response may not be monotone.
+  let boostFloorDb: number | undefined
   let exhaustedGainRange = false
 
   try {
@@ -870,8 +873,21 @@ export async function encodeVerified(
       )
       const peakCut = truePeakDbtp !== null && !truePeakOk
         ? (truePeakDbtp - cfg.ceilingDbtp) + retryMargin : 0
+      // If the first decode is both too quiet and over peak, every linear
+      // gain prediction is infeasible. A further cut only makes it quieter.
+      // Probe the target within the staged-input cap, then search downwards
+      // within the loudness band. Only a verified decode can pass.
+      const conflictBoost = attempt === 1 && peakCut > 0 && cfg.targetLufs !== undefined && integratedLufs !== null
+        ? cfg.targetLufs - integratedLufs : 0
       let nextGainDb: number
-      if (peakCut > 0) {
+      if (conflictBoost > LUFS_TOLERANCE && gainDb + conflictBoost - LUFS_TOLERANCE < maxStagedGainDb) {
+        boostFloorDb = gainDb + conflictBoost - LUFS_TOLERANCE
+        nextGainDb = Math.min(maxStagedGainDb, gainDb + conflictBoost)
+      } else if (peakCut > 0 && boostFloorDb !== undefined && gainDb > boostFloorDb) {
+        // A boost overshot. Bisect the untried part of the loudness band
+        // instead of extrapolating a cut from an unstable encoded peak.
+        nextGainDb = (boostFloorDb + gainDb) / 2
+      } else if (peakCut > 0) {
         // Peak ceiling is fail-safe: never trade an over-peak deliverable for
         // loudness. When loudness is too loud, the stronger cut satisfies both.
         const loudnessCut = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
@@ -900,17 +916,15 @@ export async function encodeVerified(
         const low = Math.max(lo, center - LUFS_TOLERANCE,
           gainDb + LOUDNESS_ABSOLUTE_GATE_LUFS - current)
         const high = Math.min(hi, center + LUFS_TOLERANCE)
-        // Lossy peaks need not scale linearly with gain. If centering would
-        // consume nearly all measured headroom, share the remaining slack
-        // between the peak and loudness limits instead of chasing the ceiling.
-        const nearPeak = center > gainDb && decodedHeadroomCapDb - center < PEAK_RETRY_MARGIN_DB
         let proposed = center
-        if (low <= high && (nearPeak || center <= low || center >= high))
+        if (low <= high && (center <= low || center >= high))
           proposed = (low + high) / 2
         // A second gated decode needs a measurable probe, not a repeat of
         // the same estimate. A following pass can then correct any overshoot.
         if (nullLoudnessMissStreak > 1) proposed = Math.max(proposed, gainDb + 1)
         nextGainDb = Math.max(lo, Math.min(hi, proposed))
+        boostFloorDb = integratedLufs !== null && nextGainDb > gainDb && low < nextGainDb
+          ? low : undefined
       }
       nextGainDb = Math.max(MIN_GAIN_DB, Math.min(maxStagedGainDb, nextGainDb))
       // A few thousandths of a dB can matter where peak and LUFS bounds
