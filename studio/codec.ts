@@ -119,9 +119,7 @@ const DEFAULT_BITRATE_KBPS = 192
 const PEAK_RETRY_MARGIN_DB = 0.1
 const MAX_PEAK_RETRY_MARGIN_DB = 1
 const PEAK_RETRY_MARGIN_GROWTH = 4
-const LOUDNESS_RETRY_MARGIN_DB = 0.05
 const LOUDNESS_ABSOLUTE_GATE_LUFS = -70
-const GAIN_REPEAT_TOLERANCE_DB = 0.01
 const MIN_GAIN_DB = -120
 const MAX_GAIN_DB = 60
 const MAX_PADDING_FRAMES: Record<CodecFormat, number> = { aac: 2048, mp3: 2304 }
@@ -516,15 +514,12 @@ function measureLufs(channels: Float32Array[], sampleRate: number): number | nul
   return isNumber(m.value) ? m.value : null
 }
 
-function estimateSourceLufs(
+// Estimation is for gain selection only. A below-gate decoded candidate
+// includes the codec's spectral losses, which can exceed the LUFS tolerance.
+function estimateBelowGateLufs(
   channels: Float32Array[], sampleRate: number, sourcePeakDb: number | null,
 ): number | null {
-  const direct = lufsOf(channels, sampleRate)
-  if (isNumber(direct.value)) return direct.value
-  if (direct.reason === "too_short" || sourcePeakDb === null) return null
-  // Genuine signal below the absolute gate: measure a peak-normalized copy and
-  // subtract the analysis gain. Digital silence has no finite peak and returns
-  // null above; too-short clips cannot be measured at any gain.
+  if (sourcePeakDb === null || channels[0].length < Math.ceil(0.4 * sampleRate)) return null
   const boostDb = Math.max(0, -sourcePeakDb)
   if (!(boostDb > 0) || !Number.isFinite(boostDb)) return null
   const gain = 10 ** (boostDb / 20)
@@ -535,22 +530,6 @@ function estimateSourceLufs(
   })
   const scaled = lufsOf(boosted, sampleRate)
   return isNumber(scaled.value) ? scaled.value - boostDb : null
-}
-
-function loudnessToleranceDeltaDb(measuredLufs: number, targetLufs: number): number {
-  const error = targetLufs - measuredLufs
-  if (error > 0) {
-    // Aim just inside the lower tolerance edge (but above the absolute gate)
-    // when gain/headroom constraints stop a centered correction.
-    const aim = Math.max(targetLufs - LUFS_TOLERANCE, LOUDNESS_ABSOLUTE_GATE_LUFS) +
-      LOUDNESS_RETRY_MARGIN_DB
-    return aim - measuredLufs
-  }
-  if (error < 0) {
-    const aim = targetLufs + LUFS_TOLERANCE - LOUDNESS_RETRY_MARGIN_DB
-    return aim - measuredLufs
-  }
-  return 0
 }
 
 function timingOf(
@@ -676,7 +655,7 @@ export async function encodeVerified(
   const attemptedGains: number[] = []
   let peakMissStreak = 0
   let nullLoudnessMissStreak = 0
-  let sourceLufsEstimateDb: number | null | undefined
+  const hasLoudnessBlock = cfg.frames >= Math.ceil(0.4 * sampleRate)
   let loudMinGainDb = MIN_GAIN_DB
   let loudMaxGainDb = MAX_GAIN_DB
   let peakFailMaxGainDb = MAX_GAIN_DB
@@ -783,7 +762,8 @@ export async function encodeVerified(
 
       const timing = timingOf(cfg.frames, sampleRate, channels.length, decoded, cfg.format)
       const alignment = measureAlignment(source, decoded.channels, sampleRate)
-      const integratedLufs = measureLufs(decoded.channels, decoded.info!.sampleRate)
+      // Encoder padding cannot turn a short source into a valid 400 ms block.
+      const integratedLufs = hasLoudnessBlock ? measureLufs(decoded.channels, decoded.info!.sampleRate) : null
       const peakAmp = truePeakAmplitude(decoded.channels)
       const truePeakDbtp = peakAmp > 0 ? 20 * Math.log10(peakAmp) : null
       const truePeakOk = truePeakDbtp === null || truePeakDbtp <= cfg.ceilingDbtp
@@ -827,10 +807,18 @@ export async function encodeVerified(
           report: lastReport,
           suggestions: ["Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."],
         })
+      let estimatedLufs: number | null = null
       if (cfg.targetLufs !== undefined && integratedLufs === null) {
-        if (sourceLufsEstimateDb === undefined)
-          sourceLufsEstimateDb = estimateSourceLufs(channels, sampleRate, sourcePeakDb)
-        if (sourceLufsEstimateDb === null)
+        // Fall back to the original only if the codec rounded the quiet
+        // signal to silence. Both estimates refer to the current gain.
+        if (hasLoudnessBlock && sourcePeakDb !== null) {
+          estimatedLufs = estimateBelowGateLufs(decoded.channels, sampleRate, truePeakDbtp)
+          if (estimatedLufs === null) {
+            const original = estimateBelowGateLufs(channels, sampleRate, sourcePeakDb)
+            if (original !== null) estimatedLufs = original + gainDb
+          }
+        }
+        if (estimatedLufs === null)
           throw recoverable("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent or too short)", {
             expected: `integrated loudness within ±${LUFS_TOLERANCE} LU of ${cfg.targetLufs} LUFS`,
             actual: "unmeasurable",
@@ -882,69 +870,48 @@ export async function encodeVerified(
       )
       const peakCut = truePeakDbtp !== null && !truePeakOk
         ? (truePeakDbtp - cfg.ceilingDbtp) + retryMargin : 0
-      const loudnessMiss = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
       let nextGainDb: number
       if (peakCut > 0) {
         // Peak ceiling is fail-safe: never trade an over-peak deliverable for
         // loudness. When loudness is too loud, the stronger cut satisfies both.
-        const loudnessCut = loudnessMiss && integratedLufs! > cfg.targetLufs!
-          ? loudnessToleranceDeltaDb(integratedLufs!, cfg.targetLufs!) : 0
-        const adjustment = loudnessCut < 0 ? Math.min(loudnessCut, -peakCut) : -peakCut
+        const loudnessCut = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
+          ? cfg.targetLufs - integratedLufs : 0
+        const adjustment = Math.min(loudnessCut, -peakCut)
         nextGainDb = Math.min(gainDb + adjustment, maxStagedGainDb)
       } else {
         // Loudness-only retries stay inside the feasible gain bracket, the
         // staged-input ceiling and real decoded peak headroom, so an
         // unattainable target cannot oscillate or overload the encoder.
+        // The cut already included a safety margin. Do not reserve it again
+        // when recovering loudness: a valid interval can be much narrower.
         const decodedHeadroomCapDb = truePeakDbtp === null
-          ? maxStagedGainDb
-          : truePeakOk
-            ? gainDb + (cfg.ceilingDbtp - truePeakDbtp) - PEAK_RETRY_MARGIN_DB
-            : gainDb
-        const retryMaxGainDb = Math.min(maxStagedGainDb, Math.max(gainDb, decodedHeadroomCapDb))
+          ? maxStagedGainDb : gainDb + cfg.ceilingDbtp - truePeakDbtp
         const lo = Math.max(MIN_GAIN_DB, loudMinGainDb)
-        const hi = Math.min(retryMaxGainDb, loudMaxGainDb, peakFailMaxGainDb)
+        const hi = Math.min(maxStagedGainDb, decodedHeadroomCapDb, loudMaxGainDb, peakFailMaxGainDb)
         if (lo > hi + 1e-9) {
           exhaustedGainRange = true
           break
         }
-        let proposedGainDb: number
-        if (cfg.targetLufs !== undefined && integratedLufs === null) {
-          // Genuine signal below the absolute gate: use the boosted-source
-          // loudness estimate to choose a bounded retry gain toward the
-          // tolerance center (or above the gate near -70 LUFS). Null decodes
-          // (including codec rounding to silence) shift the aim upward inside
-          // the tolerance band, never claiming compliance from a null reading.
-          const sourceLufs = sourceLufsEstimateDb!
-          const aimHigh = cfg.targetLufs + LUFS_TOLERANCE - LOUDNESS_RETRY_MARGIN_DB
-          const aimBase = Math.min(
-            aimHigh,
-            Math.max(cfg.targetLufs, LOUDNESS_ABSOLUTE_GATE_LUFS + LOUDNESS_RETRY_MARGIN_DB),
-          )
-          const aim = Math.min(
-            aimHigh,
-            aimBase + Math.max(0, aimHigh - aimBase) * Math.min(1, (nullLoudnessMissStreak - 1) / 2),
-          )
-          proposedGainDb = Math.max(aim - sourceLufs, gainDb + LOUDNESS_RETRY_MARGIN_DB)
-        } else if (loudnessMiss) {
-          // Ordinary loudness correction centers on the requested target when
-          // that gain fits the feasible range and safe headroom. Only when the
-          // target is constrained (peak/headroom, gain caps or the absolute
-          // gate) fall back to aiming just inside the tolerance edge.
-          const centered = cfg.targetLufs! > LOUDNESS_ABSOLUTE_GATE_LUFS + LOUDNESS_RETRY_MARGIN_DB
-          const toleranceDelta = loudnessToleranceDeltaDb(integratedLufs!, cfg.targetLufs!)
-          const correction = centered
-            ? cfg.targetLufs! - integratedLufs!
-            : toleranceDelta
-          const centeredProposed = gainDb + correction
-          const centerFits = centered && centeredProposed >= lo - 1e-9 && centeredProposed <= hi + 1e-9
-          proposedGainDb = gainDb + (centerFits ? correction : toleranceDelta)
-        } else {
-          proposedGainDb = gainDb
-        }
-        nextGainDb = Math.max(lo, Math.min(hi, proposedGainDb))
+        // Only loudness can still be out of spec here. Aim at the target
+        // unless it lies outside the gain bracket or right on the gate.
+        const current = integratedLufs ?? estimatedLufs
+        if (cfg.targetLufs === undefined || current === null) break
+        const center = gainDb + cfg.targetLufs - current
+        const low = Math.max(lo, center - LUFS_TOLERANCE,
+          gainDb + LOUDNESS_ABSOLUTE_GATE_LUFS - current)
+        const high = Math.min(hi, center + LUFS_TOLERANCE)
+        let proposed = center
+        if (low <= high && (center <= low || center >= high))
+          proposed = (low + high) / 2
+        // A second gated decode needs a measurable probe, not a repeat of
+        // the same estimate. A following pass can then correct any overshoot.
+        if (nullLoudnessMissStreak > 1) proposed = Math.max(proposed, gainDb + 1)
+        nextGainDb = Math.max(lo, Math.min(hi, proposed))
       }
       nextGainDb = Math.max(MIN_GAIN_DB, Math.min(maxStagedGainDb, nextGainDb))
-      const repeated = attemptedGains.some((g) => Math.abs(g - nextGainDb) < GAIN_REPEAT_TOLERANCE_DB)
+      // A few thousandths of a dB can matter where peak and LUFS bounds
+      // meet. Reject repeats at the precision used by the attempt history.
+      const repeated = attemptedGains.some((g) => round3(g) === round3(nextGainDb))
       if (!Number.isFinite(nextGainDb) || Math.abs(nextGainDb - gainDb) < 1e-9 || repeated) {
         exhaustedGainRange = true
         break

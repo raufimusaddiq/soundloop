@@ -680,6 +680,58 @@ realTest("feasible positive gain retry succeeds when the ceiling leaves headroom
   expect(codecTemps()).toEqual(before)
 })
 
+for (const [peak, ceilingDbtp, targetLufs, feasibleGain] of [
+  [-0.5, -0.612, -3.857, 0.12],
+  [-0.4, -1, -4.245, -0.388],
+]) {
+  realTest(`MP3 uses narrow headroom at ${ceilingDbtp} dBTP without reserving a second margin`, async () => {
+    const options = opts({ format: "mp3", ceilingDbtp, targetLufs })
+    const signal = (gain: number) => [mono(2 * SR, 10 ** ((peak + gain) / 20), 440)]
+    const witness = await encodeVerified(signal(feasibleGain), SR, options)
+    expect(witness.report.passed).toBe(true)
+    const { report } = await encodeVerified(signal(0), SR, options)
+    expect(report.attempts).toBeGreaterThan(1)
+    expect(report.truePeakDbtp!).toBeLessThanOrEqual(ceilingDbtp)
+    expect(Math.abs(report.integratedLufs! - targetLufs)).toBeLessThanOrEqual(LUFS_TOLERANCE)
+    expect(report.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+  })
+}
+
+realTest("a distinct sub-0.01 dB gain is not mistaken for a repeated attempt", async () => {
+  const source = [mono(SR * 2, 0.5, 440)]
+  const { report: base } = await encodeVerified(source, SR, opts({ format: "mp3" }))
+  const ceilingDbtp = base.truePeakDbtp! + 0.009
+  const targetLufs = base.integratedLufs! + LUFS_TOLERANCE + 0.003
+  const { report } = await encodeVerified(source, SR, opts({ format: "mp3", ceilingDbtp, targetLufs }))
+  expect(report.gainDb).toBeGreaterThan(0)
+  expect(report.gainDb).toBeLessThan(0.01)
+  expect(report.truePeakDbtp!).toBeLessThanOrEqual(ceilingDbtp)
+  expect(Math.abs(report.integratedLufs! - targetLufs)).toBeLessThanOrEqual(LUFS_TOLERANCE)
+})
+
+realTest("AAC padding cannot complete the first 400 ms loudness block", async () => {
+  const options = opts({ format: "aac", targetLufs: -14 })
+  const err = await rejection(encodeVerified([mono(18720, 0.25, 440)], SR, options))
+  expect(err.code).toBe("CODEC_LUFS_UNMEASURABLE")
+  expect(err.details?.report).toMatchObject({ integratedLufs: null, attempts: 1, passed: false })
+  const full = await encodeVerified([mono(19200, 0.25, 440)], SR, options)
+  expect(full.report.integratedLufs).not.toBeNull()
+})
+
+realTest("quiet broadband MP3 uses decoded codec loss to clear the absolute loudness gate", async () => {
+  let seed = 12345
+  const x = Float32Array.from({ length: 2 * SR }, () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return (seed / 2 ** 31 - 1) * 10 ** (-70 / 20)
+  })
+  const { report } = await encodeVerified([x], SR, opts({ format: "mp3", targetLufs: -70 }))
+  expect(report.history[0].integratedLufs).toBeNull()
+  expect(report.integratedLufs).not.toBeNull()
+  expect(Math.abs(report.integratedLufs! + 70)).toBeLessThanOrEqual(LUFS_TOLERANCE)
+  expect(report.truePeakDbtp!).toBeLessThanOrEqual(-1)
+  expect(report.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+})
+
 realTest("below-gate quiet audio retries bounded gain and reaches a feasible MP3 target", async () => {
   const source = [mono(SR * 2, 10 ** (-70 / 20), 440)]
   const before = codecTemps()

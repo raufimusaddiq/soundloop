@@ -343,9 +343,9 @@ to an integer from 50 to 300000 ms to override it. Sources whose true peak
 exceeds 0 dBFS are preattenuated before the first encode so staged true peak is
 at most `min(-1, ceilingDbtp - 0.1)` dBTP, and out-of-range retry gain stays at
 or below that preattenuated gain. In-range sources keep their scale and may take
-positive retry gain only up to a 0 dBFS staged true peak, further capped by the
-real decoded true-peak headroom below `ceilingDbtp` minus 0.1 dB; digital
-silence is never boosted. Encoder
+positive retry gain only up to a 0 dBFS staged true peak and the available
+decoded headroom below `ceilingDbtp`. The safety margin on a peak cut is
+not deducted again on a loudness retry. Digital silence is never boosted. Encoder
 internals are not guaranteed; decoded output is independently measured and
 verified. The encoder decodes the candidate and verifies
 sample rate/channels, decoded true peak against `ceilingDbtp`, integrated
@@ -370,24 +370,22 @@ duration/padding outside codec bounds. If peak or loudness miss, gain is
 retried first (including any alignment failure) so a lossy near-tie or an
 unstable encode at the current gain is not fatal before retries; if retries end
 with peak or loudness still unmet, it throws `CODEC_LIMITS_UNMET` with the last
-report including alignment. When a requested `targetLufs` decodes as null
-(unmeasurable), actual digital silence or a clip shorter than one 400 ms block
-still throws `CODEC_LUFS_UNMEASURABLE` immediately without boosting. A genuine
-signal below the −70 LUFS absolute gate is estimated by measuring a
-peak-normalized copy with `lufsOf` minus the analysis gain and retried with a
-bounded boost toward the tolerance band, shifting the aim upward inside
-tolerance when codec rounding still decodes as null; null readings never count
-as compliance, and accepted loudness/peak measurements always come from
-decoding the final artifact. A genuine signal that stays unmeasurable after the
-bounded retries throws `CODEC_LUFS_UNMEASURABLE` with the last report.
+report including alignment. With `targetLufs`, digital silence and sources
+shorter than 400 ms return `CODEC_LUFS_UNMEASURABLE` without a gain retry.
+Codec padding cannot make a short source eligible. Below the −70 LUFS gate,
+the solver estimates a retry gain from a peak-normalized copy of the decoded
+audio, subtracting the analysis gain. It falls back to the source if the
+codec rounded the signal to silence. A second gated result prompts a bounded
+boost of at least 1 dB when headroom permits. Only measurements from the
+decoded artifact count toward compliance. If loudness stays unmeasurable,
+`CODEC_LUFS_UNMEASURABLE` includes the last report.
 `checks.timing` requires both padding and alignment; each `history` attempt records
 `alignmentOk`. Up to 4 attempts apply gain correction when peak/loudness limits
 are missed; the peak retry margin starts at 0.1 dB and grows 4× per consecutive peak miss up to 1 dB, while never
 trading the peak ceiling for loudness (when both peak and loudness are too loud,
-the stronger cut is applied). Measured loudness retries center on the requested target when that gain fits
-the feasible bracket, staged-input/decoded-headroom caps and measurement-safe
-gate; when constrained (headroom, gain bounds or the absolute gate) they aim
-just inside the tolerance edge with a 0.05 dB margin. Loudness-only
+the stronger cut is applied). Loudness retries aim at the requested target.
+If it would land at or beyond a limit, they aim midway through the remaining
+feasible portion of the ±0.5 LU tolerance band when one exists. Loudness-only
 retries track a feasible gain bracket bounded by staged-input gain, decoded
 peak headroom, peak-failing gains and results already too loud/too quiet or
 unmeasurable, stopping early (with fewer than 4 attempts) when the bracket is
