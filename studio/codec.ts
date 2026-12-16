@@ -81,12 +81,32 @@ export interface VerifiedDelivery {
 
 export const LUFS_TOLERANCE = 0.5
 export const MAX_CODEC_ATTEMPTS = 4
+export const FFMPEG_TIMEOUT_MS = 15_000
+export const AAC_SAMPLE_RATES: readonly number[] = [
+  7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
+]
+export const MP3_SAMPLE_RATES: readonly number[] = [
+  8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+]
+export const SUPPORTED_SAMPLE_RATES: Record<CodecFormat, readonly number[]> = {
+  aac: AAC_SAMPLE_RATES,
+  mp3: MP3_SAMPLE_RATES,
+}
 const DEFAULT_BITRATE_KBPS = 192
 const PEAK_RETRY_MARGIN_DB = 0.1
 const MAX_PADDING_FRAMES: Record<CodecFormat, number> = { aac: 2048, mp3: 2304 }
+const MAX_STDERR_CHARS = 8192
+const MAX_REPORTED_STDERR_CHARS = 500
 
 const round3 = (x: number): number => +x.toFixed(3)
 const isNumber = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x)
+
+function ffmpegTimeoutMs(): number {
+  const raw = process.env.SOUNDLOOP_FFMPEG_TIMEOUT_MS
+  if (raw === undefined || raw === "") return FFMPEG_TIMEOUT_MS
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 50 && n <= 300_000 ? n : FFMPEG_TIMEOUT_MS
+}
 
 function badOptions(message: string, details: Record<string, unknown> = {}): never {
   throw recoverable("BAD_CODEC_OPTIONS", message, {
@@ -96,9 +116,9 @@ function badOptions(message: string, details: Record<string, unknown> = {}): nev
 }
 
 function validate(channels: Float32Array[], sampleRate: number, options: EncodeVerifiedOptions) {
-  if (!Array.isArray(channels) || channels.length < 1 || channels.length > 16)
-    throw recoverable("BAD_CHANNELS", "encodeVerified needs 1 to 16 channels", {
-      expected: "1..16 Float32Array channels", actual: Array.isArray(channels) ? channels.length : typeof channels,
+  if (!Array.isArray(channels) || channels.length < 1 || channels.length > 2)
+    throw recoverable("BAD_CHANNELS", "encodeVerified supports mono or stereo (1 or 2 channels)", {
+      expected: "1 or 2 Float32Array channels", actual: Array.isArray(channels) ? channels.length : typeof channels,
     })
   const frames = channels[0] instanceof Float32Array ? channels[0].length : -1
   if (frames <= 0)
@@ -126,6 +146,13 @@ function validate(channels: Float32Array[], sampleRate: number, options: EncodeV
   const { format, ceilingDbtp, targetLufs, bitrateKbps } = options
   if (format !== "aac" && format !== "mp3")
     badOptions("format must be 'aac' or 'mp3'", { expected: "'aac' or 'mp3'", actual: String(format) })
+  const supportedRates = SUPPORTED_SAMPLE_RATES[format]
+  if (!supportedRates.includes(sampleRate))
+    throw recoverable("BAD_SAMPLE_RATE", `${format} does not support sampleRate ${sampleRate}`, {
+      expected: `${format} sample rates: ${supportedRates.join(", ")} Hz`,
+      actual: sampleRate,
+      suggestions: [`Use a codec-supported ${format} sample rate, such as 44100 or 48000 Hz.`],
+    })
   if (!isNumber(ceilingDbtp) || ceilingDbtp < -120 || ceilingDbtp > 24)
     badOptions("ceilingDbtp must be a finite number between -120 and 24", { actual: String(ceilingDbtp) })
   if (targetLufs !== undefined && (!isNumber(targetLufs) || targetLufs < -70 || targetLufs > 0))
@@ -163,7 +190,30 @@ function ffmpegOrThrow(): string {
   return bin
 }
 
-async function runFfmpeg(ffmpeg: string, args: string[], tempDir: string): Promise<{ ok: boolean; stderr: string }> {
+async function readBoundedStderr(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      text += decoder.decode(value, { stream: true })
+      if (text.length > MAX_STDERR_CHARS) text = text.slice(-MAX_STDERR_CHARS)
+    }
+    text += decoder.decode()
+    return text.length > MAX_STDERR_CHARS ? text.slice(-MAX_STDERR_CHARS) : text
+  } catch {
+    return text
+  } finally {
+    try { reader.releaseLock() } catch { /* already closed */ }
+  }
+}
+
+async function runFfmpeg(
+  ffmpeg: string, args: string[], tempDir: string,
+): Promise<{ ok: boolean; stderr: string; timedOut: boolean; timeoutMs: number }> {
   const proc = (() => {
     try {
       return Bun.spawn([ffmpeg, ...args], { stdin: "ignore", stdout: "ignore", stderr: "pipe" })
@@ -174,12 +224,22 @@ async function runFfmpeg(ffmpeg: string, args: string[], tempDir: string): Promi
       })
     }
   })()
-  const [text, code] = await Promise.all([
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ])
-  const stderr = text.replaceAll(tempDir, "<tmp>").trim().slice(0, 500)
-  return { ok: code === 0, stderr }
+  const timeoutMs = ffmpegTimeoutMs()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    try { proc.kill("SIGKILL") } catch { /* already exited */ }
+  }, timeoutMs)
+  try {
+    const [text, code] = await Promise.all([
+      readBoundedStderr(proc.stderr),
+      proc.exited, // reap the child even after the timeout kill
+    ])
+    const stderr = text.replaceAll(tempDir, "<tmp>").trim().slice(0, MAX_REPORTED_STDERR_CHARS)
+    return { ok: !timedOut && code === 0, stderr, timedOut, timeoutMs }
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function measureLufs(channels: Float32Array[], sampleRate: number): number | null {
@@ -322,6 +382,11 @@ export async function encodeVerified(
         "-f", cfg.format === "aac" ? "ipod" : "mp3",
         outputPath,
       ], tempDir)
+      if (encoded.timedOut)
+        throw recoverable("FFMPEG_TIMEOUT", `ffmpeg timed out while encoding ${cfg.format} after ${encoded.timeoutMs} ms`, {
+          stage: "encode", format: cfg.format, timeoutMs: encoded.timeoutMs, stderr: encoded.stderr,
+          suggestions: ["Check ffmpeg health or shorten the audio; increase SOUNDLOOP_FFMPEG_TIMEOUT_MS if genuinely needed."],
+        })
       if (!encoded.ok)
         throw recoverable("CODEC_ENCODE_FAILED", `ffmpeg failed to encode ${cfg.format}`, {
           format: cfg.format,
@@ -347,6 +412,11 @@ export async function encodeVerified(
         "-f", "wav", "-c:a", "pcm_f32le",
         decodedPath,
       ], tempDir)
+      if (decodedProc.timedOut)
+        throw recoverable("FFMPEG_TIMEOUT", `ffmpeg timed out while decoding ${cfg.format} after ${decodedProc.timeoutMs} ms`, {
+          stage: "decode", format: cfg.format, timeoutMs: decodedProc.timeoutMs, stderr: decodedProc.stderr,
+          suggestions: ["Check ffmpeg health or shorten the audio; increase SOUNDLOOP_FFMPEG_TIMEOUT_MS if genuinely needed."],
+        })
       if (!decodedProc.ok)
         throw recoverable("CODEC_DECODE_FAILED", `Could not decode encoded ${cfg.format} for delivery verification`, {
           format: cfg.format, stderr: decodedProc.stderr,
@@ -359,6 +429,19 @@ export async function encodeVerified(
         throw recoverable("CODEC_DECODE_FAILED", "Decoded PCM WAV could not be parsed", {
           format: cfg.format, actual: e instanceof Error ? e.message.slice(0, 200) : "parse failed",
         })
+      }
+
+      for (let c = 0; c < decoded.channels.length; c++) {
+        const channel = decoded.channels[c]!
+        for (let i = 0; i < channel.length; i++) {
+          if (!Number.isFinite(channel[i]!))
+            throw recoverable("CODEC_DECODED_NONFINITE", "Decoded audio contains non-finite samples", {
+              format: cfg.format,
+              entity: { kind: "sample", channel: c, frame: i },
+              actual: String(channel[i]),
+              suggestions: ["Check source level and ffmpeg codec/version, then retry with finite, in-range audio."],
+            })
+        }
       }
 
       const timing = timingOf(cfg.frames, sampleRate, channels.length, decoded, cfg.format)
@@ -405,7 +488,7 @@ export async function encodeVerified(
           suggestions: ["Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."],
         })
       if (cfg.targetLufs !== undefined && integratedLufs === null)
-        throw recoverable("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent, too short, or over two channels)", {
+        throw recoverable("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent or too short)", {
           expected: `integrated loudness within ±${LUFS_TOLERANCE} LU of ${cfg.targetLufs} LUFS`,
           actual: "unmeasurable",
           report: lastReport,

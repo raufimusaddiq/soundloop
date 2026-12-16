@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test"
-import { existsSync, readdirSync } from "node:fs"
+import { gen, property } from "@anomaly/tear/pbt"
+import { propTest } from "@anomaly/tear/pbt/bun"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  encodeVerified, LUFS_TOLERANCE, MAX_CODEC_ATTEMPTS,
+  encodeVerified, LUFS_TOLERANCE, MAX_CODEC_ATTEMPTS, SUPPORTED_SAMPLE_RATES,
   type EncodeVerifiedOptions,
 } from "./codec.ts"
 
@@ -13,6 +15,8 @@ const ffmpegAvailable = configured
   ? (external ? existsSync(configured) : Bun.which(configured) !== null)
   : Bun.which("ffmpeg") !== null
 const realTest = ffmpegAvailable ? test : test.skip
+const realProp: typeof propTest = ffmpegAvailable ? propTest : (propTest.skip as typeof propTest)
+const posixTest = process.platform === "win32" ? test.skip : test
 
 const SR = 48000
 const opts = (over: Partial<EncodeVerifiedOptions> = {}): EncodeVerifiedOptions =>
@@ -45,11 +49,16 @@ async function rejection(p: Promise<unknown>): Promise<{ code?: string; details?
   throw new Error("expected encodeVerified to reject")
 }
 
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
 test("validates inputs and options without ffmpeg", async () => {
   const ok = mono(128, 0.1)
   expect((await rejection(encodeVerified([], SR, opts()))).code).toBe("BAD_CHANNELS")
   expect((await rejection(encodeVerified([ok, new Float32Array(127)], SR, opts()))).code).toBe("BAD_CHANNELS")
   expect((await rejection(encodeVerified([new Float32Array(0)], SR, opts()))).code).toBe("BAD_CHANNELS")
+  expect((await rejection(encodeVerified([ok, ok, ok], SR, opts()))).code).toBe("BAD_CHANNELS")
   const bad = new Float32Array(128)
   bad[7] = Number.NaN
   expect((await rejection(encodeVerified([bad], SR, opts()))).code).toBe("BAD_AUDIO_SAMPLES")
@@ -58,6 +67,17 @@ test("validates inputs and options without ffmpeg", async () => {
   expect((await rejection(encodeVerified([inf], SR, opts()))).code).toBe("BAD_AUDIO_SAMPLES")
   expect((await rejection(encodeVerified([ok], 0, opts()))).code).toBe("BAD_SAMPLE_RATE")
   expect((await rejection(encodeVerified([ok], SR + 0.5, opts()))).code).toBe("BAD_SAMPLE_RATE")
+  expect((await rejection(encodeVerified([ok], 1, opts()))).code).toBe("BAD_SAMPLE_RATE")
+  expect((await rejection(encodeVerified([ok], 192000, opts()))).code).toBe("BAD_SAMPLE_RATE")
+  expect((await rejection(encodeVerified([ok], 96000, opts({ format: "mp3" })))).code).toBe("BAD_SAMPLE_RATE")
+  expect((await rejection(encodeVerified([ok], 7350, opts({ format: "mp3" })))).code).toBe("BAD_SAMPLE_RATE")
+  expect(SUPPORTED_SAMPLE_RATES.aac).toContain(7350)
+  expect(SUPPORTED_SAMPLE_RATES.aac).toContain(96000)
+  expect(SUPPORTED_SAMPLE_RATES.aac).not.toContain(192000)
+  expect(SUPPORTED_SAMPLE_RATES.mp3).toContain(8000)
+  expect(SUPPORTED_SAMPLE_RATES.mp3).toContain(48000)
+  expect(SUPPORTED_SAMPLE_RATES.mp3).not.toContain(7350)
+  expect(SUPPORTED_SAMPLE_RATES.mp3).not.toContain(96000)
   expect((await rejection(encodeVerified([ok], SR, null as unknown as EncodeVerifiedOptions))).code).toBe("BAD_CODEC_OPTIONS")
   expect((await rejection(encodeVerified([ok], SR, opts({ format: "ogg" as "aac" })))).code).toBe("BAD_CODEC_OPTIONS")
   expect((await rejection(encodeVerified([ok], SR, opts({ ceilingDbtp: Number.NaN })))).code).toBe("BAD_CODEC_OPTIONS")
@@ -81,6 +101,51 @@ test("missing configured ffmpeg is a recoverable error and leaves no temp files"
   } finally {
     if (previous === undefined) delete process.env.SOUNDLOOP_FFMPEG
     else process.env.SOUNDLOOP_FFMPEG = previous
+  }
+  expect(codecTemps()).toEqual(before)
+})
+
+posixTest("ffmpeg timeout kills and reaps the child, bounding retained stderr", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "soundloop-fake-ffmpeg-"))
+  const script = join(dir, "slow-ffmpeg")
+  const pidFile = join(dir, "pid")
+  const spam = "x".repeat(4096)
+  const quote = (s: string): string => `'${s.replaceAll("'", "'\\''")}'`
+  writeFileSync(script, [
+    "#!/bin/sh",
+    `printf "%s" "$$" > ${quote(pidFile)}`,
+    "i=0",
+    'while [ "$i" -lt 64 ]; do',
+    `  printf '%s' '${spam}' >&2`,
+    "  i=$((i+1))",
+    "done",
+    "exec sleep 60",
+    "",
+  ].join("\n"))
+  chmodSync(script, 0o755)
+  const previousFfmpeg = process.env.SOUNDLOOP_FFMPEG
+  const previousTimeout = process.env.SOUNDLOOP_FFMPEG_TIMEOUT_MS
+  const before = codecTemps()
+  process.env.SOUNDLOOP_FFMPEG = script
+  process.env.SOUNDLOOP_FFMPEG_TIMEOUT_MS = "500"
+  const started = Date.now()
+  try {
+    const err = await rejection(encodeVerified([mono(SR, 0.1)], SR, opts()))
+    expect(err.code).toBe("FFMPEG_TIMEOUT")
+    expect(err.details?.stage).toBe("encode")
+    expect(err.details?.timeoutMs).toBe(500)
+    expect(typeof err.details?.stderr).toBe("string")
+    expect(err.details!.stderr.length).toBeLessThanOrEqual(500)
+    expect(Date.now() - started).toBeLessThan(5000)
+    const pid = Number(readFileSync(pidFile, "utf8"))
+    expect(Number.isInteger(pid) && pid > 0).toBe(true)
+    expect(pidAlive(pid)).toBe(false)
+  } finally {
+    if (previousFfmpeg === undefined) delete process.env.SOUNDLOOP_FFMPEG
+    else process.env.SOUNDLOOP_FFMPEG = previousFfmpeg
+    if (previousTimeout === undefined) delete process.env.SOUNDLOOP_FFMPEG_TIMEOUT_MS
+    else process.env.SOUNDLOOP_FFMPEG_TIMEOUT_MS = previousTimeout
+    rmSync(dir, { recursive: true, force: true })
   }
   expect(codecTemps()).toEqual(before)
 })
@@ -218,3 +283,51 @@ realTest("unmeasurable loudness with targetLufs is recoverable and cleans up", a
   expect(err?.details?.report?.integratedLufs).toBeNull()
   expect(codecTemps()).toEqual(before)
 })
+
+propTest("unsupported rates, channel counts and nonfinite samples are rejected before ffmpeg", { maxRuns: 25 }, property(
+  gen.int({ min: 0, max: 1 }), gen.int({ min: 1, max: 7000 }), gen.int({ min: 3, max: 8 }), gen.int({ min: 0, max: 99_999 }),
+  async (formatIdx, badRate, badChannels, sampleIdx) => {
+    const format = formatIdx === 0 ? "aac" as const : "mp3" as const
+    const rateErr = await rejection(encodeVerified([new Float32Array(64)], badRate, { format, ceilingDbtp: -1 }))
+    expect(rateErr.code).toBe("BAD_SAMPLE_RATE")
+    expect(String(rateErr.details?.expected)).toContain(format)
+    const many = Array.from({ length: badChannels }, () => new Float32Array(64))
+    expect((await rejection(encodeVerified(many, SR, { format, ceilingDbtp: -1 }))).code).toBe("BAD_CHANNELS")
+    const bad = new Float32Array(128)
+    bad[sampleIdx % bad.length] = sampleIdx % 2 === 0 ? Number.NaN : Number.POSITIVE_INFINITY
+    expect((await rejection(encodeVerified([bad], SR, { format, ceilingDbtp: -1 }))).code).toBe("BAD_AUDIO_SAMPLES")
+  }))
+
+realProp("generated AAC and MP3 deliveries satisfy verified loudness, peak and timing limits", { maxRuns: 2, timeout: 60_000 }, property(
+  gen.int({ min: 0, max: 1 }), gen.int({ min: 1, max: 2 }), gen.int({ min: 0, max: 2000 }),
+  gen.int({ min: 10, max: 25 }), gen.int({ min: -20, max: -16 }),
+  async (formatIdx, channelCount, extraFrames, ampPct, targetLufs) => {
+    const format = formatIdx === 0 ? "aac" as const : "mp3" as const
+    const frames = SR + 137 + extraFrames
+    const amp = ampPct / 100
+    const channels = Array.from({ length: channelCount }, (_, c) =>
+      Float32Array.from({ length: frames }, (_, i) => amp * Math.sin((2 * Math.PI * (330 + 110 * c) * i) / SR)))
+    const before = codecTemps()
+    const result = await encodeVerified(channels, SR, {
+      format, ceilingDbtp: -1, targetLufs, bitrateKbps: 128,
+    })
+    const r = result.report
+    expect(result.extension).toBe(format === "aac" ? "m4a" : "mp3")
+    expect(result.bytes.length).toBe(r.byteLength)
+    expect(r.passed).toBe(true)
+    expect(r.checks).toEqual({ truePeak: true, loudness: true, timing: true })
+    expect(r.attempts).toBeGreaterThanOrEqual(1)
+    expect(r.attempts).toBeLessThanOrEqual(MAX_CODEC_ATTEMPTS)
+    expect(r.history.length).toBe(r.attempts)
+    expect(r.integratedLufs).not.toBeNull()
+    expect(Math.abs(r.integratedLufs! - targetLufs)).toBeLessThanOrEqual(LUFS_TOLERANCE + 1e-6)
+    expect(r.truePeakDbtp).not.toBeNull()
+    expect(r.truePeakDbtp!).toBeLessThanOrEqual(-1)
+    expect(r.timing.ok).toBe(true)
+    expect(r.timing.expectedFrames).toBe(frames)
+    expect(r.timing.decodedFrames).toBeGreaterThanOrEqual(frames)
+    expect(r.timing.deltaFrames).toBeLessThanOrEqual(r.timing.maxPaddingFrames)
+    expect(r.timing.decodedSampleRate).toBe(SR)
+    expect(r.timing.decodedChannels).toBe(channelCount)
+    expect(codecTemps()).toEqual(before)
+  }))
