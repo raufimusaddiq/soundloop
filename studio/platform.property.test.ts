@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join, sep } from "node:path"
 import { describe, expect, test } from "bun:test"
 import { classifyApply, classifyScan } from "./engine.ts"
 import { Soundloop } from "./host.ts"
 import { Packages, type Registry } from "./packages.ts"
-import { buildPlugins, buildProtocolTest, detectRustCompiler, hasPluginCompiler, HOST_BINARY_NAME, resetCompilerDetectionForTests, VST3_HOST_BINARY_NAME } from "./plugins/build.ts"
+import { buildPlugins, buildProtocolTest, detectRustCompiler, hasPluginCompiler, HOST_BINARY_NAME, PLUGIN_SOURCE_DIR, resetCompilerDetectionForTests, VST3_HOST_BINARY_NAME } from "./plugins/build.ts"
 import { assertTrustedBinary, defaultClapDirs, defaultLv2Dirs, defaultVst3Dirs, scanPlugins } from "./plugins/scan.ts"
 import { Project, ProjectError, resetFlockGuardForTests, setFlockGuardForTests } from "./project.ts"
 import { exportProject, importProject } from "./session.ts"
@@ -280,6 +280,45 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   })
 
+  test("Rust host unit tests: sparse CLAP callbacks and Unicode paths/parameters", () => {
+    const tc = detectRustCompiler()
+    if (!tc) return
+    const root = mkdtempSync(join(tmpdir(), "sl-rust-unit-"))
+    try {
+      for (const host of ["clap_host", "vst3_host"]) {
+        const exe = join(root, host + (process.platform === "win32" ? ".exe" : ""))
+        const build = Bun.spawnSync([tc.bin, "--edition", "2024", "--test", join(PLUGIN_SOURCE_DIR, "host", `${host}.rs`), "-o", exe])
+        expect(build.exitCode, build.stderr.toString()).toBe(0)
+        const run = Bun.spawnSync([exe])
+        expect(run.exitCode, run.stdout.toString() + run.stderr.toString()).toBe(0)
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }, 60_000)
+
+  test("a prebuilt CLAP host scans without Rust while VST3 is discovery-only", async () => {
+    if (!hasPluginCompiler()) return
+    const dir = mkdtempSync(join(tmpdir(), "sl-clap-only-"))
+    const saved = process.env.SOUNDLOOP_RUSTC
+    try {
+      const built = buildPlugins({ cacheDir: join(dir, "build") })
+      const home = join(dir, "home")
+      mkdirSync(join(home, "plugins-build"), { recursive: true })
+      copyFileSync(built.host, join(home, "plugins-build", HOST_BINARY_NAME))
+      process.env.SOUNDLOOP_RUSTC = "none"
+      resetCompilerDetectionForTests()
+      const scan = await new Soundloop(home).scanPluginsLocal([join(built.dir, "test-plugins"), join(built.dir, "test-plugins", "vst3")]) as {
+        plugins: { id: string; status: string }[]
+      }
+      expect(scan.plugins).toContainEqual(expect.objectContaining({ id: "clap:soundloop.testgain", status: "ok" }))
+      expect(scan.plugins).toContainEqual(expect.objectContaining({ id: "vst3:testgain", status: "unsupported" }))
+    } finally {
+      if (saved === undefined) delete process.env.SOUNDLOOP_RUSTC
+      else process.env.SOUNDLOOP_RUSTC = saved
+      resetCompilerDetectionForTests()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 120_000)
+
   test("VST3 Rust build failures are not cached and are retried; CLAP keeps working", () => {
     if (!hasPluginCompiler() || process.platform === "win32") return // fake rustc wrapper is a POSIX shell script
     const root = mkdtempSync(join(tmpdir(), "soundloop-platform-rustc-"))
@@ -291,6 +330,14 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
       process.env.TMPDIR = join(root, "tmp")
       mkdirSync(process.env.TMPDIR)
       const fakeRustc = join(root, "broken-rustc")
+      process.env.SOUNDLOOP_RUSTC = fakeRustc
+      for (const version of ["1.84.1", "1.93.1"]) {
+        // Too old, or a proxy with no working toolchain behind it.
+        writeFileSync(fakeRustc, `#!/bin/sh\nif [ "$1" = --version ]; then echo 'rustc ${version}'; exit 0; fi\nexit 1\n`)
+        chmodSync(fakeRustc, 0o755)
+        resetCompilerDetectionForTests()
+        expect(detectRustCompiler()).toBeNull()
+      }
       writeFileSync(fakeRustc, `#!/bin/sh
 for a in "$@"; do
   case "$a" in
@@ -321,9 +368,16 @@ exec "${real}" "$@"
       expect(retry.r.skipped).toBe(false)
       expect(retry.r.vst3Status).toBe("failed")
       expect(retry.logs.some((l) => l.includes("VST3 host build failed"))).toBe(true)
+      expect(retry.r.vst3Error).toContain("simulated Rust build error")
 
-      // 3. Switching to the real rustc builds VST3 too (the digest includes the compiler).
-      const good = run(real)
+      // 3. Even when rustc stays at the same path, a different build identity
+      // must invalidate the shared CLAP binaries, not just retry VST3.
+      writeFileSync(fakeRustc, `#!/bin/sh
+if [ "$1" = --version ]; then echo 'rustc 1.94.0 (upgraded)'; exit 0; fi
+exec "${real}" "$@"
+`)
+      const good = run(fakeRustc)
+      expect(good.r.digest).not.toBe(broken.r.digest)
       expect(good.r.vst3Status).toBe("built")
       expect(good.r.vst3).not.toBeNull()
       expect(good.r.vst3Error).toBeNull()

@@ -21,7 +21,7 @@ static P_CRASH: [PDef; 2] = [
 ];
 
 const NORMAL_NAME: &str = "Soundloop VST3 Test Gain";
-const CRASH_NAME: &str = "Soundloop VST3 Crash Test";
+const CRASH_NAME: &str = "Soundloop VST3 Crash Test — 音";
 const CID_GAIN: [u8; 16] = uid(0x534C5333, 0x54474149, 0x4E000001, 0x00000001);
 const CID_CRASH: [u8; 16] = uid(0x534C5333, 0x54435241, 0x53480001, 0x00000002);
 
@@ -39,10 +39,10 @@ fn set_bytes<const N: usize>(dst: &mut [u8; N], s: &[u8]) {
     dst[..n].copy_from_slice(&s[..n]);
 }
 
-fn write_name_u16(dst: &mut [u16; 128], name: &str) {
+fn write_name_u16(dst: &mut [u16], name: &str) {
     dst.fill(0);
     for (i, u) in name.encode_utf16().enumerate() {
-        if i + 1 >= 128 {
+        if i + 1 >= dst.len() {
             break;
         }
         dst[i] = u;
@@ -286,7 +286,10 @@ unsafe extern "system" fn proc_setup_processing(
 ) -> Tresult {
     K_RESULT_OK
 }
-unsafe extern "system" fn proc_set_processing(_this: *mut c_void, _state: u8) -> Tresult { K_RESULT_OK }
+// Like the SDK SyncDelay sample, the gain fixture needs no start/stop callback.
+unsafe extern "system" fn proc_set_processing(this: *mut c_void, _state: u8) -> Tresult {
+    if (*p_proc(this)).crash { K_RESULT_OK } else { K_NOT_IMPLEMENTED }
+}
 unsafe extern "system" fn proc_get_tail_samples(_this: *mut c_void) -> u32 { 0 }
 
 fn set_norm(p: &mut TestPlug, id: ParamId, n: f64) {
@@ -606,7 +609,7 @@ static MIDI_VTABLE: IMidiMappingVtable = IMidiMappingVtable {
 
 #[repr(C)]
 struct Factory {
-    vtbl: *const IPluginFactory2Vtable,
+    vtbl: *const IPluginFactory3Vtable,
     crash: bool,
 }
 unsafe impl Sync for Factory {}
@@ -625,6 +628,7 @@ unsafe extern "system" fn factory_qi(
     if iid_eq(iid, &IID_FUNKNOWN)
         || iid_eq(iid, &IID_IPLUGINFACTORY)
         || iid_eq(iid, &IID_IPLUGINFACTORY2)
+        || iid_eq(iid, &IID_IPLUGINFACTORY3)
     {
         *obj = this;
         K_RESULT_OK
@@ -651,15 +655,16 @@ unsafe extern "system" fn factory_get_class_info(
     info: *mut PClassInfo,
 ) -> Tresult {
     let f = &*(this as *const Factory);
+    if f.crash { return K_NOT_IMPLEMENTED; }
     if idx != 0 || info.is_null() {
         return K_INVALID_ARGUMENT;
     }
     let info = &mut *info;
     *info = std::mem::zeroed();
-    info.cid = if f.crash { CID_CRASH } else { CID_GAIN };
+    info.cid = CID_GAIN;
     info.cardinality = K_MANY_INSTANCES;
     set_bytes(&mut info.category, b"Audio Module Class");
-    set_bytes(&mut info.name, if f.crash { CRASH_NAME.as_bytes() } else { NORMAL_NAME.as_bytes() });
+    set_bytes(&mut info.name, NORMAL_NAME.as_bytes());
     K_RESULT_OK
 }
 unsafe extern "system" fn factory_create_instance(
@@ -697,15 +702,16 @@ unsafe extern "system" fn factory_get_class_info2(
     info: *mut PClassInfo2,
 ) -> Tresult {
     let f = &*(this as *const Factory);
+    if f.crash { return K_NOT_IMPLEMENTED; }
     if idx != 0 || info.is_null() {
         return K_INVALID_ARGUMENT;
     }
     let info = &mut *info;
     *info = std::mem::zeroed();
-    info.cid = if f.crash { CID_CRASH } else { CID_GAIN };
+    info.cid = CID_GAIN;
     info.cardinality = K_MANY_INSTANCES;
     set_bytes(&mut info.category, b"Audio Module Class");
-    set_bytes(&mut info.name, if f.crash { CRASH_NAME.as_bytes() } else { NORMAL_NAME.as_bytes() });
+    set_bytes(&mut info.name, NORMAL_NAME.as_bytes());
     set_bytes(&mut info.sub_categories, b"Fx");
     set_bytes(&mut info.vendor, b"Soundloop");
     set_bytes(&mut info.version, b"1.0.0");
@@ -713,15 +719,39 @@ unsafe extern "system" fn factory_get_class_info2(
     K_RESULT_OK
 }
 
-static FACTORY_VTABLE: IPluginFactory2Vtable = IPluginFactory2Vtable {
-    query_interface: factory_qi,
-    add_ref: factory_add_ref,
-    release: factory_release,
-    get_factory_info: factory_get_info,
-    count_classes: factory_count_classes,
-    get_class_info: factory_get_class_info,
-    create_instance: factory_create_instance,
-    get_class_info2: factory_get_class_info2,
+// Exercise a Unicode-only registration without requiring SDK binaries in CI.
+unsafe extern "system" fn factory_unicode(this: *mut c_void, idx: i32, info: *mut PClassInfoW) -> Tresult {
+    if idx != 0 || info.is_null() { return K_INVALID_ARGUMENT; }
+    if !(*(this as *const Factory)).crash { return K_NOT_IMPLEMENTED; }
+    let info = &mut *info;
+    *info = std::mem::zeroed();
+    info.cid = CID_CRASH;
+    info.cardinality = K_MANY_INSTANCES;
+    set_bytes(&mut info.category, b"Audio Module Class");
+    set_bytes(&mut info.sub_categories, b"Fx");
+    write_name_u16(&mut info.name, CRASH_NAME);
+    write_name_u16(&mut info.vendor, "Soundloop");
+    write_name_u16(&mut info.version, "1.0.0");
+    K_RESULT_OK
+}
+
+unsafe extern "system" fn factory_set_context(_: *mut c_void, _: *mut c_void) -> Tresult {
+    K_NOT_IMPLEMENTED
+}
+
+static FACTORY_VTABLE: IPluginFactory3Vtable = IPluginFactory3Vtable {
+    base: IPluginFactory2Vtable {
+        query_interface: factory_qi,
+        add_ref: factory_add_ref,
+        release: factory_release,
+        get_factory_info: factory_get_info,
+        count_classes: factory_count_classes,
+        get_class_info: factory_get_class_info,
+        create_instance: factory_create_instance,
+        get_class_info2: factory_get_class_info2,
+    },
+    get_class_info_unicode: factory_unicode,
+    set_host_context: factory_set_context,
 };
 
 pub fn get_plugin_factory(crash: bool) -> *mut c_void {

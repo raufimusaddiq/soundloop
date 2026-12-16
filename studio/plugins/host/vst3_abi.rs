@@ -132,6 +132,7 @@ pub const IID_IBSTREAM: [u8; 16] = uid(0xC3BF6EA2, 0x30994752, 0x9B6BF990, 0x1EE
 pub const IID_IPLUGINBASE: [u8; 16] = uid(0x22888DDB, 0x156E45AE, 0x8358B348, 0x08190625);
 pub const IID_IPLUGINFACTORY: [u8; 16] = uid(0x7A4D811C, 0x52114A1F, 0xAED9D2EE, 0x0B43BF9F);
 pub const IID_IPLUGINFACTORY2: [u8; 16] = uid(0x0007B650, 0xF24B4C0B, 0xA464EDB9, 0xF00B2ABB);
+pub const IID_IPLUGINFACTORY3: [u8; 16] = uid(0x4555A2AB, 0xC1234E57, 0x9B122910, 0x36878931);
 pub const IID_ICOMPONENT: [u8; 16] = uid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802);
 pub const IID_IPARAMVALUEQUEUE: [u8; 16] = uid(0x01263A18, 0xED074F6F, 0x98C9D356, 0x4686F9BA);
 pub const IID_IPARAMETERCHANGES: [u8; 16] = uid(0xA4779663, 0x0BB64A56, 0xB44284A8, 0x466FEB11);
@@ -188,6 +189,20 @@ pub struct PClassInfo2 {
     pub vendor: [u8; 64],
     pub version: [u8; 64],
     pub sdk_version: [u8; 64],
+}
+
+// IPluginFactory3 widens only the display strings, not the category identifiers.
+#[repr(C)]
+pub struct PClassInfoW {
+    pub cid: [u8; 16],
+    pub cardinality: i32,
+    pub category: [u8; 32],
+    pub name: [u16; 64],
+    pub class_flags: u32,
+    pub sub_categories: [u8; 128],
+    pub vendor: [u16; 64],
+    pub version: [u16; 64],
+    pub sdk_version: [u16; 64],
 }
 
 #[repr(C)]
@@ -424,6 +439,13 @@ pub struct IPluginFactory2Vtable {
 }
 
 #[repr(C)]
+pub struct IPluginFactory3Vtable {
+    pub base: IPluginFactory2Vtable,
+    pub get_class_info_unicode: unsafe extern "system" fn(*mut c_void, i32, *mut PClassInfoW) -> Tresult,
+    pub set_host_context: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+
+#[repr(C)]
 pub struct IComponentVtable {
     pub query_interface: unsafe extern "system" fn(*mut c_void, *const c_char, *mut *mut c_void) -> Tresult,
     pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
@@ -541,6 +563,7 @@ const _: () = {
     assert!(std::mem::size_of::<PFactoryInfo>() == 452);
     assert!(std::mem::size_of::<PClassInfo>() == 116);
     assert!(std::mem::size_of::<PClassInfo2>() == 440);
+    assert!(std::mem::size_of::<PClassInfoW>() == 696);
     assert!(std::mem::size_of::<BusInfo>() == 276);
     assert!(std::mem::size_of::<Event>() == 48);
     assert!(std::mem::size_of::<ProcessSetup>() == 24);

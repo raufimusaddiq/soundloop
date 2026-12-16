@@ -611,12 +611,11 @@ pub unsafe fn write_c_buf(buf: *mut c_char, cap: u32, text: &[u8]) {
 
 pub fn parse_double_prefix(s: &str) -> Option<f64> {
     let t = s.trim_start();
-    let mut end = t.len();
-    while end > 0 {
+    for (i, c) in t.char_indices().rev() {
+        let end = i + c.len_utf8();
         if let Ok(v) = t[..end].parse::<f64>() {
             return Some(v);
         }
-        end -= 1;
     }
     None
 }

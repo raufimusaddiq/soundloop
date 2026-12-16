@@ -152,8 +152,11 @@ Multi-bus use from a score:
 
 The plugin hosts, protocol test, and test plugins are **Cargo-free Rust**: pure
 `std`, no `Cargo.toml`/`Cargo.lock`, compiled directly with
-`rustc --edition 2024 -O` (or `--crate-type cdylib` for `.clap`/`.vst3`). The
-CLAP 1.2.6 and clean-room VST3 ABI declarations live in
+`rustc --edition 2024 -O` (or `--crate-type cdylib` for `.clap`/`.vst3`).
+Detection checks Rust 1.85+ and compiles and links a small program. The cache
+key includes `rustc --version --verbose` so toolchain upgrades at the same
+path invalidate old binaries. Restart the host after changing compilers.
+The CLAP 1.2.6 and clean-room VST3 ABI declarations live in
 `host/clap_abi.rs` and `host/vst3_abi.rs`. `studio/audio/` (`monitor-daemon.c`
 + `miniaudio.h` + `studio/audio/build.ts`) deliberately stays on C/miniaudio
 with the existing C compiler detection.
@@ -165,7 +168,7 @@ with the existing C compiler detection.
 | `host/clap_host.rs` | Cargo-free Rust CLAP host worker; bounded JSON parser, 64 MiB state (inline <= 256 KiB, else temp file), multi-bus layout check, Win32 `LoadLibraryW`/`SetErrorMode`/binary stdio, POSIX `dlopen` |
 | `host/clap_abi.rs` | exact `#[repr(C)]` CLAP 1.2.6 ABI structs/constants for the host and test plugins |
 | `host/host_common.rs` | pure-`std` JSON parser/serializer, base64, bounded line + binary frame I/O, state-file transfer, RAII `Library` |
-| `host/vst3_abi.rs` | clean-room MIT subset of the VST3 COM binary ABI (`FUnknown`, `IPluginFactory(2)`, `IComponent`, `IAudioProcessor`, `IEditController`, `IParameterChanges`, `IEventList`, `IBStream`, `ProcessData`, `ProcessContext`, ...); x64/POSIX vtable layout |
+| `host/vst3_abi.rs` | clean-room MIT subset of the VST3 COM binary ABI (`FUnknown`, `IPluginFactory` through `IPluginFactory3` including Unicode class info, `IComponent`, `IAudioProcessor`, `IEditController`, `IParameterChanges`, `IEventList`, `IBStream`, `ProcessData`, `ProcessContext`, ...); x64/POSIX vtable layout |
 | `host/vst3_host.rs` | Cargo-free Rust out-of-process VST3 host (`vst3-host.exe`); same newline-JSON + float32 frame protocol as `clap-host` (`ping list init activate deactivate reset params get_param set_param process save_state load_state quit`); loads `.vst3` via `LoadLibraryW` + `InitDll`/`GetPluginFactory`/`ExitDll` (Windows) or `dlopen` + `ModuleEntry`/`ModuleExit` (Linux); accepts a bundle directory or its module file; param values on the wire are plain values, converted to normalized `IParameterChanges`; CC/pitch bend go through `IMidiMapping` |
 | `host/protocol_test.rs` | cross-platform Rust protocol tests built by `make test` / `buildProtocolTest()` via `std::process::Command` pipes |
 | `test-plugins/testsynth.rs` | `soundloop.testsynth` poly saw+SVF, params cutoff(1), resonance(2), attack(3), release(4) |

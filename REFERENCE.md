@@ -461,8 +461,9 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   Unknown types fail with `UNKNOWN_DEVICE`.
 - The out-of-process **CLAP** and **VST3** hosts are Cargo-free Rust (pure
   `std`, no Cargo), compiled directly with `rustc --edition 2024 -O`; both
-  `clap-host` and the sibling `vst3-host` binary are built by the same rustc
-  pass. LV2 is always discovery-only. Check `lab`
+  `clap-host` and the sibling `vst3-host` binary use the same compiler.
+  A prebuilt CLAP host works without Rust; if `vst3-host` is missing,
+  VST3 is discovery-only until built. LV2 is always discovery-only. Check `lab`
   for installed hosts, then scan and check each inventory entry before use.
   VST3 supports one mono/stereo main bus in each direction, no plugin GUI or
   native preset loading. See [plugin integration](studio/plugins/INTEGRATION.md)
@@ -664,7 +665,9 @@ bun run compose studio/house.js house.mid
 Run these commands from the repository root with Bun 1.4+. The Tear models
 and MIDI example need no audio device or FFmpeg. The full suite compiles the
 Cargo-free Rust CLAP/VST3 hosts and local Rust fixtures directly with `rustc
---edition 2024 -O` (no Cargo, no C++ toolchain). The native monitor daemon
+--edition 2024 -O` (Rust 1.85+ with a native linker; no Cargo or C++ compiler).
+Set `SOUNDLOOP_RUSTC` to a compiler path or `none` to use prebuilt hosts only.
+The native monitor daemon
 (`studio/audio/monitor-daemon.c` + `miniaudio.h`) stays on C and uses the
 existing C compiler detection: GCC/Clang on Linux/macOS, or Visual Studio C++
 Build Tools (MSVC `cl.exe`, auto-detected via `vswhere`), MinGW GCC, or Clang

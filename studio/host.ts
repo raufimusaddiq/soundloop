@@ -1213,8 +1213,7 @@ export class Soundloop {
         throw recoverable("MISSING_NATIVE_HOST", "The standalone CLI requires prebuilt plugin hosts.", {
           suggestions: ["Build the hosts from source with buildPlugins and install clap-host and optional vst3-host under SOUNDLOOP_HOME/plugins-build (use .exe on Windows)."],
         })
-      if (missingClap || (canBuild && !existsSync(hostPathFor("vst3", this.pluginHostPath)))) {
-        if (!hasPluginCompiler()) throw new Error(`plugin host ${basename(this.pluginHostPath)} not built and no Rust compiler (rustc) is available`)
+      if (missingClap || (canBuild && !existsSync(hostPathFor("vst3", this.pluginHostPath)) && hasPluginCompiler())) {
         buildPlugins({ cacheDir: this.pluginBuildDir })
       }
       const roots = dirs !== undefined ? dirs.map((d) => this.canonicalPluginRoot(d))

@@ -627,6 +627,7 @@ impl HostState {
         let n = self.find_params_count();
         let p = if self.params.is_null() { None } else { Some(unsafe { &*self.params }) };
         if let Some(p) = p {
+            let mut first = true;
             for i in 0..n.min(4096) {
                 let mut info: ClapParamInfo = unsafe { std::mem::zeroed() };
                 let Some(get_info) = p.get_info else { continue };
@@ -637,9 +638,10 @@ impl HostState {
                 if let Some(get_value) = p.get_value {
                     unsafe { get_value(self.plugin, info.id, &mut val) };
                 }
-                if i > 0 {
+                if !first {
                     out.push(b',');
                 }
+                first = false;
                 out.push(b'{');
                 push_key(out, "id");
                 push_json_str(out, info.id.to_string().as_bytes());
@@ -687,14 +689,16 @@ impl HostState {
             return;
         };
         let n = unsafe { count(self.plugin, dir_in) };
+        let mut first = true;
         for i in 0..n.min(32) {
             let mut info: ClapAudioPortInfo = unsafe { std::mem::zeroed() };
             if unsafe { get(self.plugin, i, dir_in, &mut info) } == 0 {
                 continue;
             }
-            if i > 0 {
+            if !first {
                 out.push(b',');
             }
+            first = false;
             out.push(b'{');
             push_key(out, "id");
             out.extend_from_slice(info.id.to_string().as_bytes());
@@ -962,14 +966,16 @@ impl HostState {
         let n = self.factory_count();
         let mut out = Vec::new();
         out.extend_from_slice(b"{\"ok\":true,\"plugins\":[");
+        let mut first = true;
         for i in 0..n.min(256) {
             let d = self.factory_desc(i);
             if d.is_null() {
                 continue;
             }
-            if i > 0 {
+            if !first {
                 out.push(b',');
             }
+            first = false;
             self.print_desc(&mut out, d);
         }
         out.extend_from_slice(b"]}");
@@ -1918,6 +1924,50 @@ impl HostState {
 fn xid_clamp(v: &mut f64, lo: f64, hi: f64) {
     if *v < lo { *v = lo; }
     if *v > hi { *v = hi; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_port_and_parameter_lists_are_valid_json() {
+        unsafe extern "C" fn port(_: *const ClapPlugin, i: u32, _: u8, info: *mut ClapAudioPortInfo) -> u8 {
+            if i == 0 { return 0; }
+            unsafe { (*info).id = 11; }
+            1
+        }
+        unsafe extern "C" fn param(_: *const ClapPlugin, i: u32, info: *mut ClapParamInfo) -> u8 {
+            if i == 0 { return 0; }
+            unsafe { (*info).id = 17; }
+            1
+        }
+        unsafe extern "C" fn ports(_: *const ClapPlugin, _: u8) -> u32 { 2 }
+        unsafe extern "C" fn params(_: *const ClapPlugin) -> u32 { 2 }
+        let plugin: ClapPlugin = unsafe { std::mem::zeroed() };
+        let audio = ClapPluginAudioPorts { count: Some(ports), get: Some(port) };
+        let parameters = ClapPluginParams {
+            count: Some(params), get_info: Some(param), get_value: None,
+            value_to_text: None, text_to_value: None, flush: None,
+        };
+        let mut host = HostState::new();
+        host.plugin = &plugin;
+        host.audio_ports = &audio;
+        host.params = &parameters;
+        let mut out = Vec::new();
+        host.print_bus_list(&mut out, true, 1);
+        assert!(matches!(parse_json_line(&out), Some(Json::Arr(items)) if items.len() == 1));
+        out.clear();
+        host.print_params(&mut out);
+        assert!(matches!(parse_json_line(&out), Some(Json::Arr(items)) if items.len() == 1));
+    }
+
+    #[test]
+    fn parameter_units_can_be_multibyte() {
+        assert_eq!(parse_double_prefix("12 µs"), Some(12.0));
+        assert_eq!(parse_double_prefix(" -1.25e2 音"), Some(-125.0));
+        assert_eq!(parse_double_prefix("音"), None);
+    }
 }
 
 fn main() {

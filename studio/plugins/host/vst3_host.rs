@@ -17,6 +17,22 @@ const MAX_POINTS: usize = 2 * MAX_REQUEST_EVENTS;
 const MAX_QUEUES: usize = 256;
 const MAX_BUSES: usize = 16;
 
+fn bundle_stem(base: &str) -> &str {
+    if let Some((stem, ext)) = base.rsplit_once('.') {
+        if !stem.is_empty() && ext.eq_ignore_ascii_case("vst3") {
+            return stem;
+        }
+    }
+    base
+}
+
+// A processor may implement process() without implementing the optional
+// start/stop notification (e.g. the SDK SyncDelay sample).
+unsafe fn start_processing(proc: *mut c_void) -> bool {
+    matches!((vtable::<IAudioProcessorVtable>(proc).set_processing)(proc, 1),
+        K_RESULT_OK | K_NOT_IMPLEMENTED)
+}
+
 #[inline]
 fn llround(x: f64) -> i64 {
     x.round() as i64
@@ -630,15 +646,16 @@ static EVLIST_VTABLE: IEventListVtable = IEventListVtable {
 #[derive(Clone, Copy)]
 struct ClassDesc {
     cid: [u8; 16],
-    name: [u8; 64],
-    vendor: [u8; 64],
-    version: [u8; 64],
+    // Up to three UTF-8 bytes per UTF-16 code unit, plus NUL.
+    name: [u8; 193],
+    vendor: [u8; 193],
+    version: [u8; 193],
     sub: [u8; 128],
 }
 
 impl ClassDesc {
     fn empty() -> Self {
-        Self { cid: [0; 16], name: [0; 64], vendor: [0; 64], version: [0; 64], sub: [0; 128] }
+        Self { cid: [0; 16], name: [0; 193], vendor: [0; 193], version: [0; 193], sub: [0; 128] }
     }
 }
 
@@ -836,10 +853,7 @@ impl HostState {
                     full.pop();
                 }
                 let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
-                let mut stem = base;
-                if stem.len() > 5 && stem[stem.len() - 5..].eq_ignore_ascii_case(".vst3") {
-                    stem.truncate(stem.len() - 5);
-                }
+                let stem = bundle_stem(&base);
                 if stem.len() >= 260 {
                     return Err("LoadLibrary failed: bundle name too long".to_string());
                 }
@@ -854,10 +868,7 @@ impl HostState {
                     full.pop();
                 }
                 let base = full.rsplit('/').next().unwrap_or(&full).to_string();
-                let mut stem = base;
-                if stem.len() > 5 && stem.ends_with(".vst3") {
-                    stem.truncate(stem.len() - 5);
-                }
+                let stem = bundle_stem(&base);
                 #[cfg(target_os = "macos")]
                 {
                     full = format!("{}/Contents/MacOS/{}", full, stem);
@@ -940,6 +951,7 @@ impl HostState {
                 &mut f2,
             )
         };
+        let mut found = false;
         if qr == K_RESULT_OK && !f2.is_null() {
             let mut i2: PClassInfo2 = unsafe { std::mem::zeroed() };
             let r = unsafe {
@@ -948,18 +960,49 @@ impl HostState {
             unsafe {
                 let _ = (vtable::<IPluginFactoryVtable>(f2).release)(f2);
             }
-            if r != K_RESULT_OK {
-                return Err(());
+            if r == K_RESULT_OK {
+                if fixed_bytes(&i2.category) != b"Audio Module Class" {
+                    return Err(());
+                }
+                d.cid = i2.cid;
+                copy_fixed(&mut d.name, &i2.name);
+                copy_fixed(&mut d.vendor, &i2.vendor);
+                copy_fixed(&mut d.version, &i2.version);
+                copy_fixed(&mut d.sub, &i2.sub_categories);
+                found = true;
             }
-            if fixed_bytes(&i2.category) != b"Audio Module Class" {
-                return Err(());
+        }
+        // Class availability is per index: one factory may register both
+        // narrow and Unicode-only classes. Release each queried interface.
+        if !found {
+            let mut f3 = std::ptr::null_mut();
+            let qr = unsafe {
+                (vtable::<IPluginFactoryVtable>(self.factory).query_interface)(
+                    self.factory, iid_ptr(&IID_IPLUGINFACTORY3), &mut f3,
+                )
+            };
+            if qr == K_RESULT_OK && !f3.is_null() {
+                let mut wide: PClassInfoW = unsafe { std::mem::zeroed() };
+                let r = unsafe {
+                    let table = vtable::<IPluginFactory3Vtable>(f3);
+                    let result = (table.get_class_info_unicode)(f3, i, &mut wide);
+                    (table.base.release)(f3);
+                    result
+                };
+                if r == K_RESULT_OK {
+                    if fixed_bytes(&wide.category) != b"Audio Module Class" {
+                        return Err(());
+                    }
+                    d.cid = wide.cid;
+                    copy_fixed(&mut d.name, &utf16_to_utf8(&wide.name));
+                    copy_fixed(&mut d.vendor, &utf16_to_utf8(&wide.vendor));
+                    copy_fixed(&mut d.version, &utf16_to_utf8(&wide.version));
+                    copy_fixed(&mut d.sub, &wide.sub_categories);
+                    found = true;
+                }
             }
-            d.cid = i2.cid;
-            copy_fixed(&mut d.name, &i2.name);
-            copy_fixed(&mut d.vendor, &i2.vendor);
-            copy_fixed(&mut d.version, &i2.version);
-            copy_fixed(&mut d.sub, &i2.sub_categories);
-        } else {
+        }
+        if !found {
             let mut i1: PClassInfo = unsafe { std::mem::zeroed() };
             let r = unsafe {
                 (vtable::<IPluginFactoryVtable>(self.factory).get_class_info)(
@@ -1627,9 +1670,7 @@ impl HostState {
                 return;
             }
             self.active = true;
-            if (vtable::<IAudioProcessorVtable>(self.proc).set_processing)(self.proc, 1)
-                != K_RESULT_OK
-            {
+            if !start_processing(self.proc) {
                 let _ = (vtable::<IComponentVtable>(self.comp).set_active)(self.comp, 0);
                 self.active = false;
                 write_err("ACTIVATE_FAILED", "start_processing failed");
@@ -1666,10 +1707,16 @@ impl HostState {
                     let _ = (vtable::<IAudioProcessorVtable>(self.proc).set_processing)(self.proc, 0);
                 }
                 let _ = (vtable::<IComponentVtable>(self.comp).set_active)(self.comp, 0);
-                let _ = (vtable::<IComponentVtable>(self.comp).set_active)(self.comp, 1);
-                self.processing =
-                    (vtable::<IAudioProcessorVtable>(self.proc).set_processing)(self.proc, 1)
-                        == K_RESULT_OK;
+                self.active = (vtable::<IComponentVtable>(self.comp).set_active)(self.comp, 1) == K_RESULT_OK;
+                self.processing = self.active && start_processing(self.proc);
+                if !self.processing {
+                    if self.active {
+                        let _ = (vtable::<IComponentVtable>(self.comp).set_active)(self.comp, 0);
+                        self.active = false;
+                    }
+                    write_err("ACTIVATE_FAILED", "restart processing failed");
+                    return;
+                }
             }
         }
         self.offs.clear();
@@ -2227,6 +2274,13 @@ impl HostState {
         write_bytes(&out);
         true
     }
+}
+
+#[test]
+fn bundle_extension_is_safe_for_non_ascii_paths() {
+    assert_eq!(bundle_stem("音楽"), "音楽");
+    assert_eq!(bundle_stem("音楽.VsT3"), "音楽");
+    assert_eq!(bundle_stem("a.b.vst3"), "a.b");
 }
 
 fn main() {

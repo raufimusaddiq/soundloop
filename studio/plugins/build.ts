@@ -63,6 +63,7 @@ export interface CompilerToolchain {
 export interface RustToolchain {
   kind: "rustc"
   bin: string
+  version: string
 }
 
 let cachedCompiler: CompilerToolchain | null | undefined
@@ -170,14 +171,24 @@ export function detectRustCompiler(): RustToolchain | null {
   if (cachedRustc !== undefined) return cachedRustc
   const forced = (process.env.SOUNDLOOP_RUSTC ?? "").trim()
   if (forced.toLowerCase() === "none") return (cachedRustc = null)
-  if (forced) {
-    const bin = forced.includes("/") || forced.includes("\\")
-      ? forced
-      : (Bun.which(forced) ?? forced)
-    return (cachedRustc = existsSync(bin) ? { kind: "rustc", bin } : null)
-  }
-  const bin = Bun.which("rustc")
-  return (cachedRustc = bin ? { kind: "rustc", bin } : null)
+  const bin = Bun.which(forced || "rustc")
+  if (!bin) return (cachedRustc = null)
+  let dir: string | undefined
+  try {
+    const result = Bun.spawnSync([bin, "--version", "--verbose"], { timeout: 15_000 })
+    const version = new TextDecoder().decode(result.stdout).trim()
+    const match = /^rustc (\d+)\.(\d+)\./.exec(version)
+    if (result.exitCode !== 0 || !match || (+match[1] === 1 && +match[2] < 85) || +match[1] < 1)
+      return (cachedRustc = null)
+    // A rustup proxy can be present without std or a working native linker.
+    dir = mkdtempSync(join(tmpdir(), "soundloop-rust-probe-"))
+    const output = join(dir, process.platform === "win32" ? "probe.exe" : "probe")
+    const probe = Bun.spawnSync([bin, "--edition", "2024", "--crate-name", "probe", "-", "-o", output], {
+      stdin: Buffer.from("fn main() {}"), timeout: 30_000,
+    })
+    return (cachedRustc = probe.exitCode === 0 && existsSync(output) ? { kind: "rustc", bin, version } : null)
+  } catch { return (cachedRustc = null) }
+  finally { if (dir) rmSync(dir, { recursive: true, force: true }) }
 }
 
 export const hasRustCompiler = (): boolean => detectRustCompiler() !== null
@@ -255,7 +266,7 @@ function walk(dir: string, out: string[] = []): string[] {
 
 function sourceDigest(sourceDir: string, rustc: RustToolchain): string {
   const h = createHash("sha256")
-  h.update(`${process.platform}:${process.arch}:${rustc.kind}:${rustc.bin}\0`)
+  h.update(`${process.platform}:${process.arch}:${rustc.kind}:${rustc.bin}\0${rustc.version}\0`)
   const files: string[] = []
   for (const sub of ["host", "test-plugins"]) {
     const dir = join(sourceDir, sub)
@@ -395,7 +406,7 @@ function populateFromShared(sharedDir: string, dir: string, host: string, plugin
   }
   if (!vst3Built(sharedDir)) {
     removeVst3Outputs(dir)
-    writeVst3Marker(dir, { status: "failed", error: "VST3 outputs missing from shared cache" })
+    writeVst3Marker(dir, readVst3Marker(sharedDir) ?? { status: "failed", error: "VST3 outputs missing from shared cache" })
     return
   }
   const src = vst3Paths(sharedDir)
@@ -437,7 +448,7 @@ export function buildPlugins(opts: { cacheDir?: string; sourceDir?: string; log?
   const dir = opts.cacheDir ?? defaultBuildDir()
   const log = opts.log ?? (() => {})
   const tc = detectRustCompiler()
-  if (!tc) throw new Error("No Rust compiler (rustc) found; cannot build plugin host")
+  if (!tc) throw new Error("Plugin hosts require a working rustc 1.85+ (Edition 2024) and native linker")
   const digest = sourceDigest(sourceDir, tc)
   const host = join(dir, HOST_BINARY_NAME)
   const plugins = Object.fromEntries(

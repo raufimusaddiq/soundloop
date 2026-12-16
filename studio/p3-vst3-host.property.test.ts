@@ -37,7 +37,7 @@ afterAll(() => {
 })
 
 let clapShared: { dir: string; built: BuildResult } | null = null
-/** CLAP build (always possible with a C compiler); VST3 may be absent. */
+/** The Rust build may have produced only CLAP if VST3 failed. */
 function clapBuild(): { dir: string; built: BuildResult } {
   if (!clapShared) {
     const dir = tempDir("soundloop-p3b-")
@@ -92,7 +92,7 @@ const vst3Entry = (inv: Inventory, name: string): PluginInventoryEntry => {
   return e
 }
 const GAIN = "Soundloop VST3 Test Gain"
-const CRASH = "Soundloop VST3 Crash Test"
+const CRASH = "Soundloop VST3 Crash Test — 音"
 
 function rms(buf: Float32Array): number {
   let s = 0
@@ -141,7 +141,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     expect(r.exitCode).toBe(0)
   })
 
-  vtest("scan: .vst3 bundles are supported via vst3-host, digest-pinned, VST3_PATH honoured", async () => {
+  vtest("scan: narrow and Unicode-only VST3 classes are digest-pinned, VST3_PATH honoured", async () => {
     const { vst3 } = built()
     const inv = await inventory()
     const vst = inv.plugins.filter((p) => p.format === "vst3")
@@ -313,6 +313,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     try {
       w.open(vst3Entry(inv, GAIN).path, vst3Entry(inv, GAIN).id.slice(5))
       w.activate(SR, 256)
+      w.reset() // gain reports kNotImplemented on both start and restart
       const L = new Float32Array(200).fill(0.5), R = new Float32Array(200).fill(0.5)
       w.process(L, R, 200, [], [], [{ id: 1, value: -6, offset: 100 }])
       expect(L[99]).toBeCloseTo(0.5, 6)
