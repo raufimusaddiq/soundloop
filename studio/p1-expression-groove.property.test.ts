@@ -19,7 +19,7 @@ import { probe } from "./lab.ts"
 import { encodeMidi } from "./midi.ts"
 import { validateMixReport } from "./mixer.ts"
 import * as music from "./music.ts"
-import { buildPlugins, buildProtocolTest, hasCCompiler, type BuildResult } from "./plugins/build.ts"
+import { buildPlugins, buildProtocolTest, hasPluginCompiler, type BuildResult } from "./plugins/build.ts"
 import { createPluginDevice, PluginWorker } from "./plugins/client.ts"
 import { expandScore, PPQ, validateScore } from "./score.ts"
 import type { Note, Score } from "./types.ts"
@@ -439,7 +439,7 @@ describe("CLAP_EVENT_NOTE_EXPRESSION with the native host", () => {
   }
 
   test("tuning, pan and volume expressions reach the plugin through the device client", () => {
-    if (!hasCCompiler()) return
+    if (!hasPluginCompiler()) return
     const flat = render([nt])
     const up = render([nt, { offset: 1, expr: "tuning", key: 60, value: 12 }])
     expect(crossings(up.l, 0, 256)).toBeGreaterThan(crossings(flat.l, 0, 256))
@@ -454,7 +454,7 @@ describe("CLAP_EVENT_NOTE_EXPRESSION with the native host", () => {
   })
 
   test("an unknown expression is rejected by the host, not dropped", () => {
-    if (!hasCCompiler()) return
+    if (!hasPluginCompiler()) return
     const w = new PluginWorker({ hostPath: built().built.host })
     w.open(built().built.plugins.testsynth, "soundloop.testsynth")
     w.activate(SR, 256)
@@ -463,7 +463,7 @@ describe("CLAP_EVENT_NOTE_EXPRESSION with the native host", () => {
   })
 
   test("protocol-test.exe passes against the rebuilt clap-host with note expression events", () => {
-    if (!hasCCompiler()) return
+    if (!hasPluginCompiler()) return
     const { dir, built: b } = built()
     const exe = join(dir, process.platform === "win32" ? "protocol-test.exe" : "protocol-test")
     buildProtocolTest(exe)

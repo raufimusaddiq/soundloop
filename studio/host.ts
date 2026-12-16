@@ -25,7 +25,7 @@ import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
 import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
-import { buildPlugins, hasCCompiler, hasCxxCompiler, hostPathFor, PLUGIN_SOURCE_DIR } from "./plugins/build.ts"
+import { buildPlugins, hasPluginCompiler, hostPathFor, PLUGIN_SOURCE_DIR } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
 import { describePlugin, describePluginAll, describePresets, loadPluginPreset } from "./plugins/describe.ts"
 import { applyPreset, listPresets, savePreset } from "./plugins/presets.ts"
@@ -939,7 +939,7 @@ function projectPluginReason(raw: unknown, kind: "scan" | "plugin"): PublicScanR
   if (text.startsWith("unsupported audio port layout")) {
     return { code: "UNSUPPORTED_LAYOUT", message: safeLayoutReason(text) ?? "unsupported audio port layout" }
   }
-  if (text.startsWith("VST3 (C++) host not compiled:")) {
+  if (text.startsWith("VST3 host not built:") || text.startsWith("VST3 (C++) host not compiled:")) {
     return { code: "UNSUPPORTED_FORMAT", message: "VST3 discovery only: vst3-host is not built. Build it (buildPlugins) to process VST3 plugins." }
   }
   if (text.startsWith("LV2 host not built:")) {
@@ -1302,14 +1302,13 @@ export class Soundloop {
   /** Local-only plugin scan. Trusted roots come from SOUNDLOOP_PLUGIN_PATH or the CLI. */
   async scanPluginsLocal(dirs?: string[]): Promise<unknown> {
     try {
-      const canBuild = existsSync(join(PLUGIN_SOURCE_DIR, "host", "clap-host.c"))
+      const canBuild = existsSync(join(PLUGIN_SOURCE_DIR, "host", "clap_host.rs"))
       const missingClap = !existsSync(this.pluginHostPath)
       if (missingClap && !canBuild)
         throw recoverable("MISSING_NATIVE_HOST", "The standalone CLI requires prebuilt plugin hosts.", {
           suggestions: ["Build the hosts from source with buildPlugins and install clap-host and optional vst3-host under SOUNDLOOP_HOME/plugins-build (use .exe on Windows)."],
         })
-      if (missingClap || (canBuild && !existsSync(hostPathFor("vst3", this.pluginHostPath)) && hasCxxCompiler())) {
-        if (!hasCCompiler()) throw new Error(`plugin host ${basename(this.pluginHostPath)} not built and no C compiler is available`)
+      if (missingClap || (canBuild && !existsSync(hostPathFor("vst3", this.pluginHostPath)) && hasPluginCompiler())) {
         buildPlugins({ cacheDir: this.pluginBuildDir })
       }
       const roots = dirs !== undefined ? dirs.map((d) => this.canonicalPluginRoot(d))

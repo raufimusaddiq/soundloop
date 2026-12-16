@@ -6,20 +6,51 @@ download a plugin at build time.
 | Source | Origin and pinned revision | License and local identity |
 | --- | --- | --- |
 | [miniaudio.h](studio/audio/vendor/miniaudio.h) | [miniaudio 0.11.26](https://github.com/mackron/miniaudio/blob/877ea4a7c2601c7b0f2a44e83dfac42e6470fea6/miniaudio.h) by David Reid | MIT-0 option, license at the end of the header. Git blob `b8f61372d97c88b54b97227a5d1d60902726b8e4` |
-| [CLAP headers](studio/plugins/vendor/clap/clap) | [free-audio/clap 1.2.6](https://github.com/free-audio/clap/tree/69a69252fdd6ac1d06e246d9a04c0a89d9607a17/include/clap) | [MIT](studio/plugins/vendor/clap/LICENSE). Git tree `93caac368c0b1e9febcf517396ab263311773ade`, license blob `428a3e5b22018cb0bf2342609936c4c36b12085e` |
 
-The [VST3 ABI declarations](studio/plugins/vendor/vst3/vst3_abi.h) are
-project-local, not a vendored copy of the Steinberg SDK. The header
-identifies itself as a clean-room subset licensed under [MIT](LICENSE).
-See [host limitations](studio/plugins/INTEGRATION.md#not-implemented--limitations).
-Third-party plugin binaries and sample libraries are separate from these headers.
+The plugin host/test ABI declarations ([clap_abi.rs](studio/plugins/host/clap_abi.rs)
+and [vst3_abi.rs](studio/plugins/host/vst3_abi.rs)) are Cargo-free Rust
+declarations matching the published CLAP 1.2.6 binary headers and a clean-room
+MIT subset of the VST3 COM ABI. They are project-local, not a vendored copy of
+the Steinberg SDK; no vendor/ header directories remain. The plugin hosts,
+protocol test and test plugins build with `rustc --edition 2024 -O` (pure std,
+no Cargo). See [host limitations](studio/plugins/INTEGRATION.md#not-implemented--limitations).
+Third-party plugin binaries and sample libraries are separate from these declarations.
 
-To check the pinned content, compare the following Git object IDs in order
-with the table above. Use Git objects rather than working-tree bytes so
-Windows line-ending conversion cannot change the result.
+## CLAP 1.2.6
+
+The Rust ABI follows the [CLAP headers](https://github.com/free-audio/clap/tree/69a69252fdd6ac1d06e246d9a04c0a89d9607a17/include/clap).
+Their license notice is retained here:
+
+MIT License
+
+Copyright (c) 2021 Alexandre BIQUE
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## Verifying the native sources
+
+To check the pinned content, compare the following Git object ID with the table
+above. Use Git objects rather than working-tree bytes so Windows line-ending
+conversion cannot change the result.
 
 ```sh
-git rev-parse HEAD:studio/audio/vendor/miniaudio.h HEAD:studio/plugins/vendor/clap/clap HEAD:studio/plugins/vendor/clap/LICENSE
+git rev-parse HEAD:studio/audio/vendor/miniaudio.h
 ```
 
 On an upgrade, compare the header or tree against the upstream commit,

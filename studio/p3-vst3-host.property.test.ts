@@ -8,7 +8,7 @@ import { delimiter, dirname, join } from "node:path"
 import { afterAll, describe, expect, test } from "bun:test"
 import { bounce } from "./bounce.ts"
 import {
-  buildPlugins, hasCCompiler, hasCxxCompiler, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME, vst3BundleBinary, type BuildResult, type Vst3Build,
+  buildPlugins, hasPluginCompiler, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME, vst3BundleBinary, type BuildResult, type Vst3Build,
 } from "./plugins/build.ts"
 import { createPluginDevice, PluginWorker, type PluginDeviceEntry } from "./plugins/client.ts"
 import { describePlugin } from "./plugins/describe.ts"
@@ -18,12 +18,11 @@ import type { Score } from "./types.ts"
 
 const SR = 48000
 
-// A C compiler builds clap-host (CLAP-only operation); the VST3 tests additionally
-// need a working C++ compiler. With one available, a VST3 build error is a failure.
-const haveC = hasCCompiler()
-const haveCxx = haveC && hasCxxCompiler()
-const vtest = haveCxx ? test : test.skip
-const ctest = haveC ? test : test.skip
+// Plugins are Cargo-free Rust (rustc --edition 2024). With rustc available,
+// a VST3 build error is a test failure.
+const have = hasPluginCompiler()
+const vtest = have ? test : test.skip
+const ctest = have ? test : test.skip
 
 const tempDirs: string[] = []
 function tempDir(prefix: string): string {
@@ -38,7 +37,7 @@ afterAll(() => {
 })
 
 let clapShared: { dir: string; built: BuildResult } | null = null
-/** CLAP build (always possible with a C compiler); VST3 may be absent. */
+/** The Rust build may have produced only CLAP if VST3 failed. */
 function clapBuild(): { dir: string; built: BuildResult } {
   if (!clapShared) {
     const dir = tempDir("soundloop-p3b-")
@@ -54,7 +53,7 @@ function built(): { dir: string; built: BuildResult; vst3: Vst3Build } {
 
 const vst3Dir = (): string => dirname(built().vst3.bundles.testgain)
 
-/** Discovery-only stand-ins for the test bundles (no C++ needed): directory layout + dummy module bytes. */
+/** Discovery-only stand-ins for the test bundles: directory layout + dummy module bytes. */
 function syntheticBundles(root: string): string {
   const dir = join(root, "vst3")
   for (const n of ["testgain", "testcrash"]) {
@@ -93,7 +92,7 @@ const vst3Entry = (inv: Inventory, name: string): PluginInventoryEntry => {
   return e
 }
 const GAIN = "Soundloop VST3 Test Gain"
-const CRASH = "Soundloop VST3 Crash Test"
+const CRASH = "Soundloop VST3 Crash Test — 音"
 
 function rms(buf: Float32Array): number {
   let s = 0
@@ -113,23 +112,16 @@ function vst3HostCount(): number {
 }
 
 describe("P3-B out-of-process VST3 hosting", () => {
-  ctest("toolchain: CLAP always builds; VST3 is built with a working C++ compiler, CLAP-only without", () => {
+  ctest("toolchain: Cargo-free rustc builds both CLAP and VST3 hosts and plugins", () => {
     const b = clapBuild().built
     expect(existsSync(b.host)).toBe(true)
-    if (haveCxx) {
-      // A real C++ build error must fail here instead of silently degrading to CLAP-only.
-      if (b.vst3Status !== "built") throw new Error(`VST3 build failed with an available C++ compiler: ${b.vst3Error}`)
-      expect(b.vst3).not.toBeNull()
-      expect(b.vst3Error).toBeNull()
-    } else {
-      expect(b.vst3Status).toBe("no-cxx")
-      expect(b.vst3).toBeNull()
-      expect(existsSync(join(b.dir, VST3_HOST_BINARY_NAME))).toBe(false)
-      // CLAP-only cache hit stays CLAP-only and is reported as a cache hit.
-      const again = buildPlugins({ cacheDir: b.dir })
-      expect(again.skipped).toBe(true)
-      expect(again.vst3Status).toBe("no-cxx")
-    }
+    if (b.vst3Status !== "built") throw new Error(`VST3 build failed with rustc available: ${b.vst3Error}`)
+    expect(b.vst3).not.toBeNull()
+    expect(b.vst3Error).toBeNull()
+    // Cache hit stays built and reports it.
+    const again = buildPlugins({ cacheDir: b.dir })
+    expect(again.skipped).toBe(true)
+    expect(again.vst3Status).toBe("built")
   })
 
   vtest("native build: vst3-host + testgain/testcrash bundles", () => {
@@ -149,7 +141,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     expect(r.exitCode).toBe(0)
   })
 
-  vtest("scan: .vst3 bundles are supported via vst3-host, digest-pinned, VST3_PATH honoured", async () => {
+  vtest("scan: narrow and Unicode-only VST3 classes are digest-pinned, VST3_PATH honoured", async () => {
     const { vst3 } = built()
     const inv = await inventory()
     const vst = inv.plugins.filter((p) => p.format === "vst3")
@@ -202,7 +194,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
   })
 
   ctest("without vst3-host built, .vst3 stays discovery-only (unsupported)", async () => {
-    // Runs with or without C++: real bundles when they were built, synthetic ones otherwise.
+    // Real bundles when built, synthetic ones otherwise.
     const { built: b } = clapBuild()
     const lonely = tempDir("soundloop-p3b-nohost-")
     try {
@@ -321,6 +313,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     try {
       w.open(vst3Entry(inv, GAIN).path, vst3Entry(inv, GAIN).id.slice(5))
       w.activate(SR, 256)
+      w.reset() // gain reports kNotImplemented on both start and restart
       const L = new Float32Array(200).fill(0.5), R = new Float32Array(200).fill(0.5)
       w.process(L, R, 200, [], [], [{ id: 1, value: -6, offset: 100 }])
       expect(L[99]).toBeCloseTo(0.5, 6)

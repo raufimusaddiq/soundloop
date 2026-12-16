@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, test } from "bun:test"
 import { Soundloop } from "./host.ts"
-import { buildPlugins, hasCCompiler, HOST_BINARY_NAME, type BuildResult } from "./plugins/build.ts"
+import { buildPlugins, hasPluginCompiler, HOST_BINARY_NAME, type BuildResult } from "./plugins/build.ts"
 import { createPluginDevice, PluginWorker } from "./plugins/client.ts"
 import { describePresets, loadPluginPreset } from "./plugins/describe.ts"
 import { scanPlugins } from "./plugins/scan.ts"
@@ -60,7 +60,7 @@ function crossings(buf: Float32Array): number {
 
 describe("P0-4 musical transport, MIDI CC/bend and native presets", () => {
   test("transport metadata reaches the plugin and round-trips through state", () => {
-    if (!hasCCompiler()) return
+    if (!hasPluginCompiler()) return
     const { built: b } = built()
     const w = new PluginWorker({ hostPath: b.host })
     w.open(b.plugins.testsynth, "soundloop.testsynth")
@@ -91,7 +91,7 @@ describe("P0-4 musical transport, MIDI CC/bend and native presets", () => {
   })
 
   test("DeviceContext.transport flows through the plugin device", () => {
-    if (!hasCCompiler()) return
+    if (!hasPluginCompiler()) return
     const { built: b } = built()
     const dev = createPluginDevice(
       { id: "clap:soundloop.testsynth", path: b.plugins.testsynth }, {}, SR, { hostPath: b.host },
@@ -110,7 +110,7 @@ describe("P0-4 musical transport, MIDI CC/bend and native presets", () => {
   })
 
   test("CC64 sustain holds notes past note-off until the pedal releases", () => {
-    if (!hasCCompiler()) return
+    if (!hasPluginCompiler()) return
     const { built: b } = built()
     const w = new PluginWorker({ hostPath: b.host })
     w.open(b.plugins.testsynth, "soundloop.testsynth")
@@ -134,7 +134,7 @@ describe("P0-4 musical transport, MIDI CC/bend and native presets", () => {
   })
 
   test("pitch bend retunes voices and CC11 scales output proportionally", () => {
-    if (!hasCCompiler()) return
+    if (!hasPluginCompiler()) return
     const { built: b } = built()
     const w = new PluginWorker({ hostPath: b.host })
     w.open(b.plugins.testsynth, "soundloop.testsynth")
@@ -173,7 +173,7 @@ describe("P0-4 musical transport, MIDI CC/bend and native presets", () => {
   })
 
   test("native preset discovery and load end to end (describe + host tools)", async () => {
-    if (!hasCCompiler()) return
+    if (!hasPluginCompiler()) return
     const { dir, built: b } = built()
     const entry = { id: "clap:soundloop.testsynth", path: b.plugins.testsynth }
     const res = describePresets(entry, { hostPath: b.host })
