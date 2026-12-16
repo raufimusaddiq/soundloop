@@ -1623,19 +1623,72 @@ export async function bounce(score: Score, options: BounceOptions = {}): Promise
  * stage is iterated. `premaster` is the true pre-rack mix (for tonal checks).
  * Returns null when the score has no master rack inserts (nothing to cache).
  */
-export async function bouncePremaster(score: Score, options: BounceOptions = {}): Promise<{ channels: [Float32Array, Float32Array]; premaster: [Float32Array, Float32Array]; plan: BouncePlan; telemetry: Record<string, DeviceTelemetry> } | null> {
+export async function bouncePremaster(score: Score, options: BounceOptions = {}): Promise<{
+  channels: [Float32Array, Float32Array]
+  /** Limiter-input audio past the delivered window (the final limiter's
+   *  lookahead reads it in a full bounce); pass to masterFinish as `continuation`. */
+  continuation?: [Float32Array, Float32Array]
+  premaster: [Float32Array, Float32Array]
+  plan: BouncePlan
+  telemetry: Record<string, DeviceTelemetry>
+} | null> {
   const devices = score.devices ?? []
   const chain = (score.chains ?? []).find((c) => c.owner === "master")
   const order = (chain?.order ?? []).filter((id) => devices.some((d) => d.id === id))
   if (!chain || order.length === 0) return null
   const lastId = chain.order[chain.order.length - 1]
-  const finalLimiter = devices.find((d) => d.id === lastId)?.type === "stock.limiter"
+  const last = devices.find((d) => d.id === lastId)
+  const finalLimiter = last?.type === "stock.limiter"
   // Strip only the trailing limiter; devices before it are part of the cached signal.
   const pre = finalLimiter ? chain.order.slice(0, -1) : chain.order
   const stripped: Score = { ...score, chains: (score.chains ?? []).map((c) => c === chain ? { ...c, order: pre } : c) }
-  const rendered = await bounceDetailed(stripped, { ...options, tap: "master" }, ["master", "premaster"])
-  const premaster = rendered.taps.get("premaster")!
-  return { channels: rendered.taps.get("master")!, premaster, plan: rendered.plan, telemetry: rendered.telemetry }
+  if (!finalLimiter) {
+    const rendered = await bounceDetailed(stripped, { ...options, tap: "master" }, ["master", "premaster"])
+    return { channels: rendered.taps.get("master")!, premaster: rendered.taps.get("premaster")!, plan: rendered.plan, telemetry: rendered.telemetry }
+  }
+  // The full bounce's window (the limiter's tail may lengthen the default
+  // untilFrame) plus the limiter lookahead of source beyond it, so the cached
+  // finish sees exactly the input the delivered limiter sees.
+  const full = bouncePlan(score, { ...options, tap: "master" })
+  const look = limiterLatencyFrames(resolveParams("stock.limiter", last!.params).lookaheadMs, full.sampleRate)
+  const extend = full.untilFrame + look <= MAX_SECONDS * full.sampleRate ? look : 0
+  const rendered = await bounceDetailed(stripped,
+    { ...options, tap: "master", fromFrame: full.fromFrame, untilFrame: full.untilFrame + extend }, ["master", "premaster"])
+  const n = full.frames
+  const m = rendered.taps.get("master")!
+  const p = rendered.taps.get("premaster")!
+  return {
+    channels: [m[0].subarray(0, n), m[1].subarray(0, n)],
+    ...(extend > 0 ? { continuation: [m[0].subarray(n), m[1].subarray(n)] as [Float32Array, Float32Array] } : {}),
+    premaster: [p[0].subarray(0, n), p[1].subarray(0, n)],
+    plan: { ...rendered.plan, untilFrame: full.untilFrame, frames: n },
+    telemetry: rendered.telemetry,
+  }
+}
+
+function limiterLatencyFrames(lookaheadMs: unknown, sr: number): number {
+  const ms = typeof lookaheadMs === "number" && Number.isFinite(lookaheadMs) ? lookaheadMs : 4
+  return Math.round((clampNum(ms, 0, 10) * sr) / 1000)
+}
+
+/**
+ * Why `masterFinish` over a `bouncePremaster` capture cannot predict the full
+ * bounce of `score` (undefined when it can). Callers fall back to full-bounce
+ * measurement; either way only an authoritative bounce may decide compliance.
+ */
+export function masterCacheUnsupported(score: Score): string | undefined {
+  const devices = new Map((score.devices ?? []).map((d) => [d.id, d]))
+  const chain = (score.chains ?? []).find((c) => c.owner === "master")
+  if (!chain || chain.order.length === 0) return "master rack is empty"
+  const lastId = chain.order[chain.order.length - 1]!
+  if (devices.get(lastId)?.type !== "stock.limiter") return "master rack does not end in stock.limiter"
+  const lanes = (score.automation ?? []).filter((l) => l.device === lastId)
+  if (lanes.length > 0)
+    return `final limiter ${lastId} is automated (${lanes.map((l) => l.parameter).join(", ")}); the cached finish applies static parameters only`
+  const prev = chain.order.length > 1 ? devices.get(chain.order[chain.order.length - 2]!) : undefined
+  if (prev?.type === "stock.limiter")
+    return `pre-limiter rack ends in stock.limiter ${prev.id}; its retained-window trim would alter the capture`
+  return undefined
 }
 
 // ---- cached-premster finishing stage: soft clip + true-peak limiter --------
@@ -1710,29 +1763,47 @@ export interface MasterFinishResult {
   maxGainReductionDb: number
   meanGainReductionDb: number
   latencyFrames: number
+  /** Retained-window ceiling trim applied after the limiter (1 = none), as bounceDetailed does. */
+  trimGain: number
   /** Per-window gain reduction (see dynamics.ts), aligned to the premaster timeline. */
   windows?: DynamicsTelemetry
 }
 /** Second stage: given cached premaster, apply optional soft-clip + limiter at (gainDb, ceiling). Latency-trimmed to input length. */
-export function masterFinish(premaster: [Float32Array, Float32Array], sr: number, opts: { gainDb: number; ceilingDbtp: number; lookaheadMs?: number; releaseMs?: number; softClipDb?: number; dynamics?: boolean }): MasterFinishResult {
+export function masterFinish(premaster: [Float32Array, Float32Array], sr: number, opts: {
+  gainDb: number; ceilingDbtp: number; lookaheadMs?: number; releaseMs?: number; softClipDb?: number; dynamics?: boolean
+  /** Limiter input past the window (bouncePremaster `continuation`); missing frames are zeros. */
+  continuation?: [Float32Array, Float32Array]
+  /** Apply bounceDetailed's retained-window ceiling trim (default true). */
+  retainedTrim?: boolean
+}): MasterFinishResult {
   const lookaheadMs = opts.lookaheadMs ?? 4
   const releaseMs = opts.releaseMs ?? 100
-  const latencyFrames = Math.round((clampNum(lookaheadMs, 0, 10) * sr) / 1000)
-  const l = Float32Array.from(premaster[0]), r = Float32Array.from(premaster[1])
-  const frames = l.length
+  const latencyFrames = limiterLatencyFrames(lookaheadMs, sr)
+  const frames = premaster[0].length
+  // Window plus the lookahead the limiter reads past it: the full bounce
+  // feeds real source there, so the last latencyFrames output frames come
+  // from the flush, not silence.
+  const total = frames + latencyFrames
+  const l = new Float32Array(total), r = new Float32Array(total)
+  l.set(premaster[0]); r.set(premaster[1])
+  if (opts.continuation && latencyFrames > 0) {
+    const k = Math.min(latencyFrames, opts.continuation[0].length)
+    l.set(opts.continuation[0].subarray(0, k), frames); r.set(opts.continuation[1].subarray(0, k), frames)
+  }
   // apply input gain before limiter (limiter device also applies it; we bake it here and pass 0 to device)
   const g = 10 ** (opts.gainDb / 20)
-  for (let i = 0; i < frames; i++) { l[i] = l[i]! * g; r[i] = r[i]! * g }
+  for (let i = 0; i < total; i++) { l[i] = l[i]! * g; r[i] = r[i]! * g }
   if (opts.softClipDb !== undefined && opts.softClipDb > 0) softClipStage(l, r, opts.softClipDb)
   const windows = opts.dynamics ? new DynamicsWindows(dynamicsPlan(frames, sr)) : undefined
   const gr = applyLimiterStage(l, r, sr, 0, opts.ceilingDbtp, lookaheadMs, releaseMs, windows)
-  // device delays output by latencyFrames; trim leading frames, pad tail with the flushed zeros already appended via tail flush in applyLimiterStage.
-  // applyLimiterStage already consumed main buffer; shift left by latencyFrames.
-  const outL = new Float32Array(frames), outR = new Float32Array(frames)
-  if (latencyFrames > 0 && frames > latencyFrames) {
-    outL.set(l.subarray(latencyFrames)); outR.set(r.subarray(latencyFrames))
-  } else { outL.set(l); outR.set(r) }
-  return { channels: [outL, outR], maxGainReductionDb: gr.maxGrDb, meanGainReductionDb: gr.meanGrDb, latencyFrames,
+  // The device delays output by latencyFrames: output frame i is processed frame i + latency.
+  const outL = l.slice(latencyFrames, latencyFrames + frames), outR = r.slice(latencyFrames, latencyFrames + frames)
+  let trimGain = 1
+  if ((opts.retainedTrim ?? true) && latencyFrames >= 1 && frames > 0) {
+    trimGain = windowGain(truePeakAmplitude([outL, outR]), opts.ceilingDbtp)
+    if (trimGain !== 1) for (let i = 0; i < frames; i++) { outL[i] *= trimGain; outR[i] *= trimGain }
+  }
+  return { channels: [outL, outR], maxGainReductionDb: gr.maxGrDb, meanGainReductionDb: gr.meanGrDb, latencyFrames, trimGain,
     ...(windows ? { windows: windows.toJSON() } : {}) }
 }
 

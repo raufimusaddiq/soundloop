@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, delimiter, join, resolve } from "node:path"
-import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterFinish, type BounceOptions, type DeviceTelemetry } from "./bounce.ts"
+import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterCacheUnsupported, masterFinish, type BounceOptions } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { readScore, script } from "./compose.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
@@ -1624,73 +1624,89 @@ export class Soundloop {
     const runtime = this.pluginRuntime(p)
     if (maxIterations > 1)
       assertMultiPassDeterministic(makeScore(initialGain), { plugins: runtime })
-    const samples = samplerInputs(p, base, 48000)
-    const irAssets = convolverInputs(p, base, 48000)
-    // One premaster capture; every loudness iteration runs masterFinish on the cached buffer.
-    const capScore = makeScore(initialGain)
-    const cached = await bouncePremaster(capScore, { samples, irAssets, instruments: this.instruments(p, base, 48000), tables: tableInputs(p, base), cache: this.stems, plugins: runtime })
-    if (!cached) throw Error("master: no premaster to cache (master rack empty)")
-    const sr = cached.plan.sampleRate
-    const lookaheadMs = typeof initialParams.lookaheadMs === "number" ? initialParams.lookaheadMs : 4
-    const releaseMs = typeof initialParams.releaseMs === "number" ? initialParams.releaseMs : 100
+    const renderOptions: BounceOptions = { samples: samplerInputs(p, base, 48000), irAssets: convolverInputs(p, base, 48000),
+      instruments: this.instruments(p, base, 48000), tables: tableInputs(p, base), cache: this.stems, plugins: runtime }
+    const toleranceLu = 0.3
+    type Measured = { gain: number; lufs: number; truePeak: number | undefined }
+    const lufsCompliant = (m: Measured): boolean => Math.abs(m.lufs - targetLufs) <= toleranceLu
+    const peakCompliant = (m: Measured): boolean => typeof m.truePeak === "number" && m.truePeak <= ceilingDbtp + 1e-9
+    const compliant = (m: Measured): boolean => lufsCompliant(m) && peakCompliant(m)
+    const better = (m: Measured, best: Measured | undefined): boolean => best === undefined ||
+      (compliant(m) && !compliant(best)) ||
+      (compliant(m) === compliant(best) && Math.abs(m.lufs - targetLufs) < Math.abs(best.lufs - targetLufs))
+    const round3 = (x: number): number => Math.round(x * 1000) / 1000
+    // Secant step on loudness vs limiter input gain; undefined when stalled.
+    const nextGain = (hist: { gain: number; lufs: number }[]): number | undefined => {
+      const cur = hist[hist.length - 1]!
+      let next = cur.gain + (targetLufs - cur.lufs)
+      if (hist.length > 1) {
+        const prev = hist[hist.length - 2]!
+        const slope = (cur.lufs - prev.lufs) / (cur.gain - prev.gain)
+        if (Math.abs(slope) > 0.05 && Number.isFinite(slope)) next = cur.gain + (targetLufs - cur.lufs) / slope
+      }
+      next = round3(Math.max(-24, Math.min(24, next)))
+      return !Number.isFinite(next) || Math.abs(next - cur.gain) < 1e-4 ? undefined : next
+    }
+    // Authoritative measurement: a full bounce of exactly the score that
+    // would be committed. Only these decide compliance and feed the report,
+    // so the committed audio, meters and telemetry always agree.
     const measure = async (gainDb: number) => {
-      const done = masterFinish(cached.channels, sr, { gainDb, ceilingDbtp, lookaheadMs, releaseMs, dynamics: true })
-      const metrics = perception.tapMetrics(done.channels, sr)
+      const rendered = await bounceDetailed(makeScore(gainDb), renderOptions, ["premaster"])
+      const metrics = perception.tapMetrics(rendered.taps.get("master")!, rendered.plan.sampleRate)
       if (metrics.lufs.value === undefined)
         throw Error(`master: cannot measure LUFS (${metrics.lufs.reason ?? "unknown"})`)
-      // ponytail: retained-window ceiling trim matches bounceDetailed's enforceRetainedLimiterCeiling for master tap
-      const rendered = {
-        taps: new Map<string, [Float32Array, Float32Array]>([["master", done.channels], ["premaster", cached.premaster]]),
-        plan: cached.plan,
-        telemetry: {} as Record<string, DeviceTelemetry>,
+      return { gain: gainDb, lufs: metrics.lufs.value, truePeak: metrics.truePeakDbtp.value, rendered, metrics }
+    }
+    let gain = round3(initialGain)
+    // Cached search (multi-pass only, which the determinism guard covers):
+    // render the limiter input once and iterate the gain solve on masterFinish.
+    // Its result only seeds the authoritative pass.
+    const cacheReason = maxIterations === 1
+      ? "single pass"
+      : masterCacheUnsupported(makeScore(initialGain))
+    const predicted: { gain: number; lufs: number; truePeakDbtp: number | null }[] = []
+    if (cacheReason === undefined) {
+      const cached = await bouncePremaster(makeScore(initialGain), renderOptions)
+      if (!cached) throw Error("master: no premaster to cache (master rack empty)")
+      const sr = cached.plan.sampleRate
+      const lookaheadMs = typeof initialParams.lookaheadMs === "number" ? initialParams.lookaheadMs : 4
+      const releaseMs = typeof initialParams.releaseMs === "number" ? initialParams.releaseMs : 100
+      let bestPredicted: Measured | undefined
+      for (let i = 0; i < maxIterations; i++) {
+        const done = masterFinish(cached.channels, sr, { gainDb: gain, ceilingDbtp, lookaheadMs, releaseMs, continuation: cached.continuation })
+        const m = perception.tapMetrics(done.channels, sr)
+        if (m.lufs.value === undefined) break // the authoritative pass reports why
+        const measured = { gain, lufs: m.lufs.value, truePeak: m.truePeakDbtp.value }
+        predicted.push({ gain, lufs: measured.lufs, truePeakDbtp: measured.truePeak ?? null })
+        if (better(measured, bestPredicted)) bestPredicted = measured
+        if (compliant(measured)) { bestPredicted = measured; break }
+        const next = nextGain(predicted)
+        if (next === undefined) break
+        gain = next
       }
-      rendered.telemetry[limiterId] = {
-        type: "stock.limiter", blocks: 1, activeBlocks: done.maxGainReductionDb > 0.1 ? 1 : 0,
-        activeShare: done.maxGainReductionDb > 0.1 ? 1 : 0,
-        max: { gainReductionDb: done.maxGainReductionDb }, mean: { gainReductionDb: done.meanGainReductionDb },
-        ...(done.windows ? { windows: done.windows } : {}),
-      }
-      return {
-        gain: gainDb, lufs: metrics.lufs.value,
-        truePeak: metrics.truePeakDbtp.value, rendered, metrics,
-      }
+      if (bestPredicted) gain = bestPredicted.gain
     }
     const history: { gain: number; lufs: number }[] = []
     let best: Awaited<ReturnType<typeof measure>> | undefined
-    let gain = Math.round(initialGain * 1000) / 1000
-    const toleranceLu = 0.3
-    const lufsCompliant = (m: Awaited<ReturnType<typeof measure>>): boolean =>
-      Math.abs(m.lufs - targetLufs) <= toleranceLu
-    const peakCompliant = (m: Awaited<ReturnType<typeof measure>>): boolean =>
-      typeof m.truePeak === "number" && m.truePeak <= ceilingDbtp + 1e-9
-    const compliant = (m: Awaited<ReturnType<typeof measure>>): boolean =>
-      lufsCompliant(m) && peakCompliant(m)
     for (let i = 0; i < maxIterations; i++) {
       const measured = await measure(gain)
       history.push({ gain, lufs: measured.lufs })
-      if (best === undefined || (compliant(measured) && !compliant(best)) ||
-        (compliant(measured) === compliant(best) &&
-          Math.abs(measured.lufs - targetLufs) < Math.abs(best.lufs - targetLufs)))
-        best = measured
+      if (better(measured, best)) best = measured
       if (compliant(measured)) { best = measured; break }
       if (i === maxIterations - 1) break
-      let next: number
-      if (history.length === 1) next = gain + (targetLufs - measured.lufs)
-      else {
-        const prev = history[history.length - 2]!
-        const slope = (measured.lufs - prev.lufs) / (gain - prev.gain)
-        next = Math.abs(slope) > 0.05 && Number.isFinite(slope)
-          ? gain + (targetLufs - measured.lufs) / slope
-          : gain + (targetLufs - measured.lufs)
-      }
-      next = Math.round(Math.max(-24, Math.min(24, next)) * 1000) / 1000
-      if (!Number.isFinite(next) || Math.abs(next - gain) < 1e-4) break
+      const next = nextGain(history)
+      if (next === undefined) break
       gain = next
     }
     let final = best!
-    const finalGain = Math.round(final.gain * 1000) / 1000
+    const finalGain = round3(final.gain)
     if (finalGain !== final.gain) final = await measure(finalGain)
-    const finalMetrics = perception.tapMetrics(final.rendered.taps.get("master")!, sr)
+    const sr = final.rendered.plan.sampleRate
+    const finalMetrics = final.metrics
+    // history lists authoritative full bounces; predicted lists cached finishes that only seeded them.
+    const search = cacheReason === undefined
+      ? { cached: true, predicted }
+      : { cached: false, reason: cacheReason, predicted }
     const lufs = finalMetrics.lufs.value ?? null
     const truePeakDbtp = finalMetrics.truePeakDbtp.value ?? null
     const failures: string[] = []
@@ -1740,6 +1756,7 @@ export class Soundloop {
         limiter: limiterInfo,
         gainReduction,
         history,
+        search,
         mastering,
         warnings: mastering.warnings,
       }
@@ -1780,6 +1797,7 @@ export class Soundloop {
       },
       warning: mastering.warnings[0] ?? tonalWarning,
       history,
+      search,
       mastering,
       warnings: mastering.warnings,
     }
