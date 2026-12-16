@@ -1,7 +1,8 @@
 // Craft checklist computed purely from score JSON (PLAN §2e). No audio, no
 // imports from mixer.ts: device schema defaults are injected by the caller.
 import type { Note, Pattern, Score } from "./types.ts"
-import { barAtTick, barStartTick, isQuietSection, normalizeSectionBars, sectionAtBar, sectionStarts } from "./score.ts"
+import { barAtTick, barStartTick, isQuietSection, MAX_TICK, normalizeSectionBars, scoreTickToSeconds } from "./score.ts"
+import { allWarn, judge, type RuleEvidence } from "./rules.ts"
 import { describeDsl } from "./dsp/compiler.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 
@@ -44,7 +45,16 @@ export interface CritiqueCheck {
   evidence: string
   /** Actionable advice phrased in musical terms. */
   suggestion: string
+  /** Rules behind the status (id, metric, measured value, comparison, threshold). */
+  rules?: RuleEvidence[]
+  /** Measurements and the expectation that selected the rules. */
+  context?: Record<string, unknown>
 }
+
+/** Notes starting within this window form one chord (strums, humanization). */
+export const STRUM_WINDOW_SECONDS = 0.045
+/** Placements checked per pattern when converting strum gaps to seconds. */
+const STRUM_PLACEMENTS = 64
 
 const PPQ = 960
 const BAR = 4 * PPQ
@@ -396,16 +406,32 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
       for (const c of t.clips ?? []) audiblePatterns.add(c.pattern)
     }
     let chords = 0, bad = 0, inversions = 0, extensions = 0, spread = 0
-    const tolerance = Math.round(score.bpm * PPQ * 0.045 / 60)
+    // Pattern ticks become seconds where the pattern actually plays, so the
+    // strum window follows tempoMap ramps and steps rather than the base bpm.
+    const placements = new Map<string, number[]>()
+    for (const t of score.tracks ?? []) {
+      if (!audibleTracks.has(t.id)) continue
+      for (const c of t.clips ?? []) {
+        const len = score.patterns?.find((x) => x.id === c.pattern)?.length ?? 0
+        const list = placements.get(c.pattern) ?? []
+        for (let r = 0; r < Math.max(0, Math.floor(c.repeats ?? 0)) && list.length < STRUM_PLACEMENTS; r++) list.push(c.at + r * len)
+        placements.set(c.pattern, list)
+      }
+    }
+    const seconds = (tick: number) => scoreTickToSeconds(Math.max(0, Math.min(MAX_TICK, Math.round(tick))), score)
+    /** Within the strum window at every placement (the strictest reading). */
+    const strummed = (offsets: number[], from: number, to: number) =>
+      (offsets.length ? offsets : [0]).every((o) => seconds(o + to) - seconds(o + from) <= STRUM_WINDOW_SECONDS + 1e-9)
     for (const p of score.patterns ?? []) {
       if (!audiblePatterns.has(p.id)) continue
+      const offsets = placements.get(p.id) ?? []
       // Allow strums and humanization, but don't join successive short notes
       // or let a rolling arpeggio extend the window indefinitely.
       const groups: Note[][] = []
       let end = -1
       for (const n of [...p.notes].sort((a, b) => a.at - b.at)) {
         const current = groups.at(-1)
-        if (!current || n.at >= end || n.at - current[0].at > tolerance) {
+        if (!current || n.at >= end || !strummed(offsets, current[0].at, n.at)) {
           groups.push([n])
           end = n.at + n.duration
         } else {
@@ -676,16 +702,51 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
 }
 
 // ---- Audio-side section-role critique -------------------------------------
-// Calibrates expectations by authored role: setup roles are judged on headroom
-// and a clean exit, peak roles on genuine lift over what precedes them, and
-// prechorus/bridge on preparing the next section. Advisory measurements only.
-export interface SectionRoleInput { fromMs: number; toMs: number; role?: string; lufs: number | null; centroidHz: number | null; fromBar?: number }
+// Each section gets an expectation, resolved from explicit intent first
+// (sectionIntents, then expectLift, then energyTarget against the previous
+// section) and only then from the role name as a default. A "lift" section is
+// compared with the nearest preceding section not expected to lift; a "setup"
+// section is only checked for near-full-scale peaks; prechorus/bridge are
+// checked for preparation only when the next section is expected to lift.
+// Thresholds live in rules.ts and are returned on every check. Advisory only:
+// no ending shape, loudness or form is required.
+export interface SectionRoleInput {
+  fromMs: number; toMs: number; role?: string; lufs: number | null; centroidHz: number | null; fromBar?: number
+  energyTarget?: number; expectLift?: boolean
+}
+export interface SectionRoleOptions {
+  /** Bars whose section has expectLift:false (an intentional plateau or pullback). */
+  noLiftBars?: Set<number>
+  /** Bars whose section has expectLift:true. */
+  liftBars?: Set<number>
+  /** Bar → intent (lift, contrast, reduction, sustain, release). Overrides role defaults. */
+  intents?: Map<number, string>
+}
+export type SectionExpectation = "lift" | "setup" | "none"
 const QUIET_ROLES = new Set(["intro", "breakdown", "outro", "interlude"])
 const PEAK_ROLES = new Set(["chorus", "drop"])
-const BASE_ROLES = new Set(["verse", "prechorus", "bridge", "breakdown", "intro", "interlude"])
+const PREP_ROLES = new Set(["prechorus", "bridge"])
+
+/** Resolve what a section is expected to do, and which input decided it. */
+export function sectionExpectation(s: SectionRoleInput, prev: SectionRoleInput | undefined, opts: SectionRoleOptions = {}):
+  { expect: SectionExpectation; source: "intent" | "expectLift" | "energyTarget" | "role" | "default" } {
+  const bar = s.fromBar
+  const intent = bar !== undefined ? opts.intents?.get(bar) : undefined
+  if (intent === "lift") return { expect: "lift", source: "intent" }
+  if (intent === "reduction" || intent === "breakdown" || intent === "release") return { expect: "setup", source: "intent" }
+  if (intent === "sustain" || intent === "contrast") return { expect: "none", source: "intent" }
+  const lift = s.expectLift ?? (bar !== undefined && opts.noLiftBars?.has(bar) ? false : bar !== undefined && opts.liftBars?.has(bar) ? true : undefined)
+  if (lift === false) return { expect: QUIET_ROLES.has(s.role ?? "") ? "setup" : "none", source: "expectLift" }
+  if (lift === true) return { expect: "lift", source: "expectLift" }
+  if (s.energyTarget !== undefined && prev?.energyTarget !== undefined && s.energyTarget !== prev.energyTarget)
+    return { expect: s.energyTarget > prev.energyTarget ? "lift" : "setup", source: "energyTarget" }
+  if (PEAK_ROLES.has(s.role ?? "")) return { expect: "lift", source: "role" }
+  if (QUIET_ROLES.has(s.role ?? "")) return { expect: "setup", source: "role" }
+  return { expect: "none", source: "default" }
+}
 
 export function critiqueSectionRoles(
-  ch: Float32Array[], sr: number, sections: SectionRoleInput[], opts: { noLiftBars?: Set<number> } = {},
+  ch: Float32Array[], sr: number, sections: SectionRoleInput[], opts: SectionRoleOptions = {},
 ): CritiqueCheck[] {
   const dbOf = (x: number) => 20 * Math.log10(Math.max(x, 1e-9))
   const stats = sections.map(s => {
@@ -706,49 +767,64 @@ export function critiqueSectionRoles(
       whole: rms(0, 1), head: rms(0, 0.2), tail: rms(0.8, 1), last10: rms(0.9, 1), first25: rms(0, 0.25), last25: rms(0.75, 1) }
   })
   const f1 = (x: number) => +x.toFixed(1)
+  const expectations = sections.map((s, i) => sectionExpectation(s, sections[i - 1], opts))
   const out: CritiqueCheck[] = []
   sections.forEach((s, i) => {
-    const st = stats[i], role = s.role
-    if (!st || !role) return
-    const id = `section-${role}-${s.fromBar ?? i + 1}`
-    const where = `${role} at ${s.fromBar !== undefined ? `bar ${s.fromBar}` : `${Math.round(s.fromMs)} ms`}`
-    if (QUIET_ROLES.has(role)) {
-      const notes = [`peak ${f1(st.peakDbfs)} dBFS`]
-      let status: CritiqueStatus = st.peakDbfs > -1 ? "warn" : "pass"
-      let suggestion = "Setup sections may stay quiet; only a near-full-scale peak is flagged."
-      if (st.peakDbfs > -1) suggestion = "Leave headroom here so the next lift has somewhere to go; check which element peaks."
-      if (role === "outro") {
-        const faded = st.tail - st.head <= -3 || st.last10 <= -50
-        notes.push(`tail ${f1(st.tail - st.head)} dB vs head, final tenth ${f1(st.last10)} dBFS`)
-        if (!faded) { status = "warn"; suggestion = "The outro ends near its starting level. Automate a fade or end on a tail; a hard cut can be deliberate." }
-      }
-      out.push({ id, status, evidence: `${where}: low energy not penalized; ${notes.join("; ")}`, suggestion })
-    } else if (PEAK_ROLES.has(role)) {
-      if (s.fromBar !== undefined && opts.noLiftBars?.has(s.fromBar)) {
-        out.push({ id, status: "pass", evidence: `${where}: expectLift is false; lift not required`, suggestion: "" })
-        return
-      }
-      const j = sections.slice(0, i).map((x, k) => k).reverse().find(k => BASE_ROLES.has(sections[k].role ?? "") && stats[k])
+    const st = stats[i], role = s.role, { expect, source } = expectations[i]
+    if (!st || (!role && source === "default")) return
+    const label = role ?? "section"
+    const id = `section-${label}-${s.fromBar ?? i + 1}`
+    const where = `${label} at ${s.fromBar !== undefined ? `bar ${s.fromBar}` : `${Math.round(s.fromMs)} ms`}`
+    const expectation = { expect, source }
+    if (expect === "setup") {
+      const peak = judge("section.setupPeak", st.peakDbfs)
+      const exitDb = st.tail - st.head
+      // Describe the exit; no ending shape is required.
+      const exit = st.last10 <= -50 ? "decays to near silence" : exitDb <= -3 ? "fades" : exitDb >= 3 ? "rises" : "holds its level"
+      const notes = [`peak ${f1(st.peakDbfs)} dBFS`, `ending ${exit} (last fifth ${f1(exitDb)} dB vs first fifth, final tenth ${f1(st.last10)} dBFS)`]
+      out.push({ id, status: peak.status === "warn" ? "warn" : "pass",
+        evidence: `${where}: low energy not penalized (${source === "role" ? "role default" : source}); ${notes.join("; ")}`,
+        suggestion: peak.status === "warn" ? "Leave headroom here so the next lift has somewhere to go; check which element peaks."
+          : "Setup sections may stay quiet; only a near-full-scale peak is flagged. The ending is described, not judged.",
+        rules: [peak], context: { expectation, peakDbfs: f1(st.peakDbfs), exit, exitDb: f1(exitDb), finalTenthDbfs: f1(st.last10) } })
+    } else if (expect === "lift") {
+      const j = sections.slice(0, i).map((_, k) => k).reverse().find(k => expectations[k].expect !== "lift" && stats[k])
       if (j === undefined) {
-        out.push({ id, status: "unknown", evidence: `${where}: no preceding verse/prechorus/bridge to compare`, suggestion: "Supply sectionBars or score sections for the sections before this one." })
+        out.push({ id, status: "unknown", evidence: `${where}: lift expected (${source}) but no preceding section without a lift expectation to compare`,
+          suggestion: "Supply sectionBars or score sections for the sections before this one.", context: { expectation } })
         return
       }
       const b = sections[j], bs = stats[j]!
       const dyn = s.lufs !== null && b.lufs !== null ? s.lufs - b.lufs : null
       const spec = s.centroidHz && b.centroidHz ? s.centroidHz / b.centroidHz - 1 : null
       const wide = st.widthDb !== null && bs.widthDb !== null ? st.widthDb - bs.widthDb : null
-      const lifts = [dyn !== null && dyn >= 1 ? "dynamic" : "", spec !== null && spec >= 0.05 ? "spectral" : "", wide !== null && wide >= 1 ? "stereo" : ""].filter(Boolean)
-      out.push({ id, status: lifts.length ? "pass" : "warn",
-        evidence: `${where} vs ${b.role}${b.fromBar !== undefined ? ` at bar ${b.fromBar}` : ""}: loudness ${dyn === null ? "n/a" : `${f1(dyn)} dB`}, centroid ${spec === null ? "n/a" : `${f1(spec * 100)}%`}, width ${wide === null ? "n/a" : `${f1(wide)} dB`}` +
-          (lifts.length ? `; lift: ${lifts.join("+")}` : "; no genuine lift"),
-        suggestion: lifts.length ? "" : "Add contrast over the previous section: more level, brighter/denser top end, or wider stereo. If the plateau is intended, set expectLift:false." })
-    } else if (role === "prechorus" || role === "bridge") {
+      const rules = [judge("section.liftLoudness", dyn), judge("section.liftBrightness", spec), judge("section.liftWidth", wide)]
+      const axes = ["dynamic", "spectral", "stereo"]
+      const lifts = rules.map((r, k) => r.status === "pass" ? axes[k] : "").filter(Boolean)
+      const status = allWarn(rules)
+      out.push({ id, status,
+        evidence: `${where} vs ${b.role ?? "section"}${b.fromBar !== undefined ? ` at bar ${b.fromBar}` : ""} (lift expected from ${source}): loudness ${dyn === null ? "n/a" : `${f1(dyn)} dB`}, centroid ${spec === null ? "n/a" : `${f1(spec * 100)}%`}, width ${wide === null ? "n/a" : `${f1(wide)} dB`}` +
+          (lifts.length ? `; lift: ${lifts.join("+")}` : status === "warn" ? "; no lift on any measured axis" : "; lift unmeasurable"),
+        suggestion: status === "warn" ? "Add contrast over the previous section (level, brighter or denser top end, or width), or declare the plateau with expectLift:false or sectionIntents sustain." : "",
+        rules, context: { expectation, comparedWith: { role: b.role ?? null, fromBar: b.fromBar ?? null }, lifts } })
+    } else if (PREP_ROLES.has(role ?? "")) {
       if (i === sections.length - 1) return
+      const next = expectations[i + 1]
       const build = st.last25 - st.first25, pull = st.last10 - st.whole
-      const prepared = build >= 1 || pull <= -6
-      out.push({ id, status: prepared ? "pass" : "warn",
-        evidence: `${where}: ${f1(build)} dB across the section, final tenth ${f1(pull)} dB vs section level${prepared ? (build >= 1 ? "; building" : "; pulls back before the next section") : "; flat into the next section"}`,
-        suggestion: prepared ? "" : "Prepare the next section with a ramp (filter, level, density) or a deliberate pull-back. Lower level than the chorus is expected here." })
+      const rules = [judge("section.prepBuild", build), judge("section.prepPullback", pull)]
+      if (next.expect !== "lift") {
+        out.push({ id, status: "pass", evidence: `${where}: next section is not expected to lift (${next.source}); preparation not judged; ${f1(build)} dB across the section`,
+          suggestion: "", context: { expectation, next, buildDb: f1(build), pullDb: f1(pull) } })
+        return
+      }
+      const status = allWarn(rules)
+      out.push({ id, status,
+        evidence: `${where}: ${f1(build)} dB across the section, final tenth ${f1(pull)} dB vs section level${status === "pass" ? (rules[0].status === "pass" ? "; building" : "; pulls back before the next section") : "; flat into the next section"}`,
+        suggestion: status === "warn" ? "The next section is expected to lift. A ramp (filter, level, density) or a deliberate pull-back can prepare it; if a flat approach is intended, mark the next section with sustain or expectLift:false." : "",
+        rules, context: { expectation, next, buildDb: f1(build), pullDb: f1(pull) } })
+    } else if (source === "intent" || source === "expectLift") {
+      const declared = source === "intent" ? `intent ${opts.intents?.get(s.fromBar!)}` : "expectLift is false"
+      out.push({ id, status: "pass", evidence: `${where}: ${declared}; lift not required`, suggestion: "", context: { expectation } })
     }
   })
   return out

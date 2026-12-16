@@ -159,7 +159,7 @@ describe("critiqueSectionRoles", () => {
     expect(status(checks, "section-verse-5")).toBeUndefined()
   })
 
-  test("flags a flat chorus, a flat prechorus, a hard-stop-less outro and a clipped intro", () => {
+  test("flags a flat chorus, a flat prechorus and a clipped intro; describes but does not judge the outro ending", () => {
     const { ch, sections } = make([
       { role: "intro", amp: () => 0.99, lufs: -6, centroidHz: 400 },
       { role: "verse", amp: () => 0.2, lufs: -20, centroidHz: 500 },
@@ -171,7 +171,9 @@ describe("critiqueSectionRoles", () => {
     expect(status(checks, "section-intro-1")).toBe("warn")
     expect(status(checks, "section-prechorus-9")).toBe("warn")
     expect(status(checks, "section-chorus-13")).toBe("warn")
-    expect(status(checks, "section-outro-17")).toBe("warn")
+    // No ending shape is mandated: a level-holding outro below full scale passes, with its exit described.
+    expect(status(checks, "section-outro-17")).toBe("pass")
+    expect(checks.find(c => c.id === "section-outro-17")!.context).toMatchObject({ exit: "holds its level" })
     // An intended plateau opts out.
     const off = critiqueSectionRoles(ch, rate, sections, { noLiftBars: new Set([13]) })
     expect(status(off, "section-chorus-13")).toBe("pass")

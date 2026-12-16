@@ -40,7 +40,7 @@ import { decodeWav, encodeWav } from "./wav.ts"
 import { renderSheet } from "./visual.ts"
 import { Progress, stages, productionLoop } from "./workflow.ts"
 import { guide } from "./guide.ts"
-import { findings } from "./findings.ts"
+import { findings, rankFindings } from "./findings.ts"
 import { compareReference } from "./reference.ts"
 import { analyzeVocal } from "./vocal.ts"
 import { harmonicProfile } from "./spectral.ts"
@@ -601,7 +601,7 @@ export const tools: Record<string, McpTool> = {
   }),
   workflow: tool("Start here: ordered production stages, required checks and optional diagnostics"),
   status: tool("Progress for the current revision and WAV (default: latest full master). Includes next tool and missing checks.", { ...session, "audio?": "string" }),
-  review: tool(`After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (setup roles judged on headroom and exit, chorus/drop on lift, prechorus/bridge on preparation). Optional sectionBars starts with 1. Optional sectionIntents maps a bar to ${INTENT_NAMES}, e.g. {"21":"breakdown"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.`, { ...input, "sectionBars?": "array", "sectionIntents?": "object", "source?": "string", "textOnly?": "boolean", "reference?": "string", "vocal?": "string", "bed?": "string" }),
+  review: tool(`After bounce: prioritized findings with evidence and next tools, numeric and PNG log spectra, dynamics, translation, score critique and section-role checks (explicit sectionIntents, expectLift and energyTarget override role defaults; setup sections judged on headroom with the ending described, lift sections on level, brightness or width, prechorus/bridge on preparation before a lift; findings carry rule ids, thresholds and measured values). Optional sectionBars starts with 1. Optional sectionIntents maps a bar to ${INTENT_NAMES}, e.g. {"21":"breakdown"}, so deliberate quiet sections are judged against their intent. Optional reference (WAV/asset ID) adds mix-vs-reference findings; optional vocal (vocal stem WAV ID) with bed adds vocal findings. Optional PsychoScript source assesses score and review against the brief; advisory.`, { ...input, "sectionBars?": "array", "sectionIntents?": "object", "source?": "string", "textOnly?": "boolean", "reference?": "string", "vocal?": "string", "bed?": "string" }),
   deliver: tool("Check current revision and exact master ID. Returns an artifact only after preflight, full bounce, review and successful peak-inclusive verify. includeDawproject also exports the revision as an open .dawproject. Does not score taste.", { ...input, "includeDawproject?": "boolean" }),
   dawproject: tool("Export the revision as an open-standard .dawproject (ZIP: metadata.xml, project.xml, optional audio stems). Tracks, buses/returns/master with gain, pan, sends and routing, tempo/meter automation, section markers, note clips with CC1/CC11/CC64/pitchBend lanes. includeStems adds aligned float32 per-track stems (post-fader; maxSeconds caps the length). Returns the artifact, size, counts and a decompress-and-parse verification.", { ...revision, "includeStems?": "boolean", "title?": "string", "artist?": "string", "maxSeconds?": "number" }),
   rules: tool("Measurement rules: metric, comparison, threshold, unit, reason and next check, plus section intents. Optional tool filters include impact, master, translation, masking, audibility, contribution, vocalSpace and review.", { "tool?": "string" }),
@@ -2269,8 +2269,10 @@ export class Soundloop {
         const checks = await this.callInner("critique", { session: id, revision,
           ...(sectionBarsRaw ? { sectionBars: sectionBarsRaw } : {}),
           ...(a.sectionIntents !== undefined ? { sectionIntents: a.sectionIntents } : {}) }) as ReturnType<typeof critiqueScore>
-        checks.push(...critiqueSectionRoles(channels, sampleRate, grid.sections,
-          { noLiftBars: new Set((reviewScore.sections ?? []).filter(s => s.expectLift === false).map(s => s.startBar)) }))
+        checks.push(...critiqueSectionRoles(channels, sampleRate, grid.sections, {
+          noLiftBars: new Set((reviewScore.sections ?? []).filter(s => s.expectLift === false).map(s => s.startBar)),
+          liftBars: new Set((reviewScore.sections ?? []).filter(s => s.expectLift === true).map(s => s.startBar)),
+          ...(intents.size ? { intents } : {}) }))
         const warnings = checks.filter(c => c.status !== "pass").map(c => `${c.id}: ${c.evidence}`)
         const signal = integrity(channels, sampleRate)
         warnings.push(...signal.warnings)
@@ -2300,10 +2302,7 @@ export class Soundloop {
         let ranked = findings(report, signal, translation, grid.sections, checks)
         const reference = a.reference === undefined ? undefined : await this.referenceReport(p, revision, audioId, a.reference as string, true)
         const vocalStem = a.vocal === undefined ? undefined : await this.callInner("vocal", { session: id, audio: a.vocal, ...(a.bed === undefined ? {} : { bed: a.bed }) }) as ReturnType<typeof analyzeVocal>
-        if (reference || vocalStem) {
-          const rank = { repair: 0, investigate: 1, context: 2 }
-          ranked = [...ranked, ...(reference?.findings ?? []), ...(vocalStem?.findings ?? [])].sort((x, y) => rank[x.priority] - rank[y.priority])
-        }
+        if (reference || vocalStem) ranked = rankFindings(ranked, reference?.findings ?? [], vocalStem?.findings ?? [])
         const review = {
           revision, audio: audioId, findings: ranked, sheet, levels: report.levels, tone: report.tone, stereo: report.stereo,
           hearing: hearing(channels, sampleRate),

@@ -4,6 +4,7 @@
 import { EarBank, Masker } from "./hearing.ts"
 import { vocalFindings, type Finding } from "./findings.ts"
 import { magnitudes } from "./perception.ts"
+import { disclose, RULES, rulesFor, triggers } from "./rules.ts"
 
 const r1 = (x: number) => +x.toFixed(1)
 const r2 = (x: number) => +x.toFixed(2)
@@ -18,7 +19,7 @@ const NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 const cents = (hz: number) => 1200 * Math.log2(hz / 440)
 
 export interface VocalOptions {
-  /** Sibilance frames above this 4-10 kHz / voiced-body index (dB) are events. Default -6. */
+  /** Sibilance frames above this 4-10 kHz / voiced-body index (dB) are events. Default: rule vocal.sibilance (-6). */
   sibilanceThresholdDb?: number
 }
 
@@ -185,7 +186,7 @@ function intelligibility(vocal: Float32Array, bed: Float32Array, sr: number) {
   const vocalTotal = acc.reduce((a, b) => a + b.vocal, 0), bedTotal = acc.reduce((a, b) => a + b.bed, 0)
   const maskedTotal = acc.reduce((a, b) => a + b.masked, 0)
   const flagged = zone.map((band, z) => ({ band, z, share: acc[z].vocal ? acc[z].masked / acc[z].vocal : 0 }))
-    .filter(x => x.share >= 0.5 && acc[x.z].vocal >= vocalTotal * 0.03)
+    .filter(x => triggers(RULES["vocal.maskedBand"], x.share) && acc[x.z].vocal >= vocalTotal * 0.03)
   const clusters: { fromHz: number; toHz: number; centerHz: number; maskedShare: number; bedMinusVocalDb: number; suggestedBedCutDb: number }[] = []
   let lastBand = -9
   for (const x of flagged) {
@@ -215,14 +216,15 @@ function measureVocal(vocal: Float32Array[], bed: Float32Array[] | undefined, sr
   if (!vocal.length || !vocal[0].length || !(sr > 0)) throw Error("Expected nonempty vocal audio")
   const v = mono(vocal)
   const result = { kind: "estimate" as const, sampleRate: sr, durationMs: Math.round(v.length * 1000 / sr),
-    pitch: pitchReport(v, sr), sibilance: sibilance(v, sr, opts.sibilanceThresholdDb ?? -6),
+    pitch: pitchReport(v, sr), sibilance: sibilance(v, sr, opts.sibilanceThresholdDb ?? RULES["vocal.sibilance"].threshold),
     intelligibility: bed?.length && bed[0].length ? intelligibility(v, mono(bed), sr) : null }
   return result
 }
 
 export type VocalAnalysis = ReturnType<typeof measureVocal>
 
-export function analyzeVocal(vocal: Float32Array[], bed: Float32Array[] | undefined, sr: number, opts: VocalOptions = {}): VocalAnalysis & { findings: Finding[] } {
+export function analyzeVocal(vocal: Float32Array[], bed: Float32Array[] | undefined, sr: number, opts: VocalOptions = {}):
+  VocalAnalysis & { findings: Finding[]; rules: ReturnType<typeof disclose> } {
   const result = measureVocal(vocal, bed, sr, opts)
-  return { ...result, findings: vocalFindings(result) }
+  return { ...result, findings: vocalFindings(result), rules: disclose(rulesFor("vocal")) }
 }

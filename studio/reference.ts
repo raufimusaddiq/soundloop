@@ -5,6 +5,7 @@
 import { hearing } from "./hearing.ts"
 import { referenceFindings, type Finding } from "./findings.ts"
 import { inspect, lufsOf, magnitudes } from "./perception.ts"
+import { disclose, RULES, rulesFor, triggers } from "./rules.ts"
 import { BandMeter } from "./spectral.ts"
 
 const r2 = (x: number) => +x.toFixed(2)
@@ -110,12 +111,13 @@ const pearson = (a: number[], b: number[]) => {
 
 function eqHints(bands: { centerHz: number; loHz: number; hiHz: number; smoothedDeltaDb: number | null }[]) {
   const hints: Record<string, unknown>[] = []
+  const band = RULES["reference.toneBand"]
   for (let i = 0; i < bands.length;) {
     const d = bands[i].smoothedDeltaDb
-    if (d === null || Math.abs(d) < 2.5) { i++; continue }
+    if (d === null || !triggers(band, d)) { i++; continue }
     let j = i
     while (j + 1 < bands.length && bands[j + 1].smoothedDeltaDb !== null &&
-      Math.sign(bands[j + 1].smoothedDeltaDb!) === Math.sign(d) && Math.abs(bands[j + 1].smoothedDeltaDb!) >= 2.5) j++
+      Math.sign(bands[j + 1].smoothedDeltaDb!) === Math.sign(d) && triggers(band, bands[j + 1].smoothedDeltaDb!)) j++
     const run = bands.slice(i, j + 1).map(b => b.smoothedDeltaDb!)
     const mean = run.reduce((a, b) => a + b, 0) / run.length
     const fromHz = Math.round(bands[i].loHz), toHz = Math.round(bands[j].hiHz)
@@ -199,7 +201,8 @@ function measureReference(mix: Float32Array[], ref: Float32Array[], opts: Refere
 
 export type ReferenceComparison = ReturnType<typeof measureReference>
 
-export function compareReference(mix: Float32Array[], ref: Float32Array[], opts: ReferenceOptions): ReferenceComparison & { findings: Finding[] } {
+export function compareReference(mix: Float32Array[], ref: Float32Array[], opts: ReferenceOptions):
+  ReferenceComparison & { findings: Finding[]; rules: ReturnType<typeof disclose> } {
   const result = measureReference(mix, ref, opts)
-  return { ...result, findings: referenceFindings(result) }
+  return { ...result, findings: referenceFindings(result), rules: disclose(rulesFor("reference")) }
 }

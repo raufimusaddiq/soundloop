@@ -35,7 +35,7 @@ export function normalizeSectionBars(
     throw Error(`sectionBars must start at 1 and increase through bar ${totalBars} (max 1024 starts)`)
   return out
 }
-const MAX_TICK = 0x0fffffff
+export const MAX_TICK = 0x0fffffff
 const MAX_NOTES = 100_000
 
 const KEYS = {
