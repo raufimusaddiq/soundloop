@@ -340,34 +340,46 @@ for `SOUNDLOOP_FFMPEG` or `PATH` at call time and without a binary `encode`
 fails with recoverable `FFMPEG_UNAVAILABLE` without publishing anything.
 Each FFmpeg invocation has a 15 s timeout; set `SOUNDLOOP_FFMPEG_TIMEOUT_MS`
 to an integer from 50 to 300000 ms to override it. Sources whose true peak
-exceeds 0 dBFS are preattenuated before the first encode to at most -1 dBTP
-(or 0.1 dB below a lower requested ceiling) so >0 dBFS input never clips
-inside the encoder. The encoder decodes the candidate and verifies sample
-rate/channels, decoded true peak against `ceilingDbtp`, integrated loudness
-within ±0.5 LU of `targetLufs` when requested, codec padding (decoded frames
-must be at least the source length and no more than 2048 frames longer for
-AAC or 2304 longer for MP3; truncation fails), and signal alignment.
+exceeds 0 dBFS are preattenuated before the first encode to at most `min(-1,
+ceilingDbtp - 0.1)` dBTP so >0 dBFS input never clips inside the encoder. Retry
+gain is also capped at the same staged-input ceiling so loudness correction can
+never overload the encoder. The encoder decodes the candidate and verifies
+sample rate/channels, decoded true peak against `ceilingDbtp`, integrated
+loudness within ±0.5 LU of `targetLufs` when requested, codec padding (decoded
+frames must be at least the source length and no more than 2048 frames longer
+for AAC or 2304 longer for MP3; truncation fails), and signal alignment.
 Alignment is measured on the decoded PCM vs the staged source by bounded FFT
 normalized cross-correlation (±4096 frames over up to 4 active 4096-frame
-windows) and reported as `report.alignment`: `status` `measured` or
-`ambiguous`, `lagFrames`/`lagMs` (positive means decoded is delayed),
-`confidence` (normalized correlation peak), `zeroLagCorrelation`,
-`runnerUpCorrelation`, `ok`/`aligned`, and `reason`. Silence/too-quiet input,
-correlation below 0.5, or competing periodic peaks within 0.03 of the best
-peak are reported `ambiguous` (lag/confidence null) and do not fail; a
-reliably measured non-zero lag throws `CODEC_TIMING_MISMATCH` and publishes
-nothing. `checks.timing` requires both padding and alignment; each
-`history` attempt records `alignmentOk`. Up to 4 attempts apply gain
-correction when peak/loudness limits are missed, growing the peak retry
-margin (0.1 dB doubling up to 1 dB) while never trading the peak ceiling for
-loudness; if limits remain unmet it throws `CODEC_LIMITS_UNMET` without
-returning bytes. Supported sample rates are AAC 7350–96000 Hz and MP3
-8000–48000 Hz (the standard rates listed by `SUPPORTED_SAMPLE_RATES`);
-bitrate defaults to 192 kbps. The result carries the original `source`,
-compressed artifact `id`/`name`, `size` and `report` (attempts/history,
-decoded loudness/peak, timing/padding, alignment and checks). A compressed
-file does not satisfy or advance the WAV delivery checks; verify decoded
-measurements separately because encoding changes peaks and loudness. `artifact-path`
+windows; windows below 1e-4 RMS are skipped) and reported as
+`report.alignment`: `status` `measured` or `ambiguous`, `lagFrames`/`lagMs`
+(positive means decoded is delayed), `confidence` (normalized correlation
+peak), `zeroLagCorrelation`, `runnerUpCorrelation`, `ok`/`aligned`, and
+`reason`. A non-zero lag is reported `measured` only when the best correlation
+is at least 0.5, at least 0.001 above the zero-lag correlation, and not within
+0.03 of a competing peak; otherwise it is `ambiguous` (lag/confidence null)
+with reason `near_zero_tie`, `periodic_or_competing_peaks`,
+`low_correlation`, `silence_or_too_quiet` or `too_short`, and does not fail.
+A reliably measured non-zero lag on a candidate whose peak and loudness pass
+throws `CODEC_TIMING_MISMATCH`; if peak or loudness miss, gain is retried first
+so a lossy near-tie is not fatal before retries. `checks.timing` requires both
+padding and alignment; each `history` attempt records `alignmentOk`. Up to 4
+attempts apply gain correction when peak/loudness limits are missed; the peak
+retry margin starts at 0.1 dB and grows 4× per consecutive peak miss up to 1 dB,
+while never trading the peak ceiling for loudness. Loudness-only retries track
+a feasible gain bracket bounded by staged-input gain, peak-failing gains and
+results already too loud/too quiet, stopping early (with fewer than 4
+attempts) when the bracket is empty or a gain would repeat; unmet or
+unattainable limits throw `CODEC_LIMITS_UNMET` without returning bytes. If
+retries end with a reliably measured shift still present, timing fails with
+`CODEC_TIMING_MISMATCH`; accepted deliveries always pass strict true peak,
+duration/padding, LUFS tolerance and measured alignment. Supported sample rates
+are AAC 7350–96000 Hz and MP3 8000–48000 Hz (the standard rates listed by
+`SUPPORTED_SAMPLE_RATES`); bitrate defaults to 192 kbps. The result carries the
+original `source`, compressed artifact `id`/`name`, `size` and `report`
+(attempts/history, decoded loudness/peak, timing/padding, alignment and
+checks). A compressed file does not satisfy or advance the WAV delivery checks;
+verify decoded measurements separately because encoding changes peaks and
+loudness. `artifact-path`
 resolves `wav`, `mid`, `svg`, `png`, `json`, `dawproject`, `m4a`, `mp3` and
 `zip` artifacts.
 

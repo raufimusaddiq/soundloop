@@ -118,6 +118,10 @@ export const SUPPORTED_SAMPLE_RATES: Record<CodecFormat, readonly number[]> = {
 const DEFAULT_BITRATE_KBPS = 192
 const PEAK_RETRY_MARGIN_DB = 0.1
 const MAX_PEAK_RETRY_MARGIN_DB = 1
+const PEAK_RETRY_MARGIN_GROWTH = 4
+const GAIN_REPEAT_TOLERANCE_DB = 0.01
+const MIN_GAIN_DB = -120
+const MAX_GAIN_DB = 60
 const MAX_PADDING_FRAMES: Record<CodecFormat, number> = { aac: 2048, mp3: 2304 }
 const MAX_STDERR_CHARS = 8192
 const MAX_REPORTED_STDERR_CHARS = 500
@@ -125,10 +129,12 @@ export const MAX_ALIGNMENT_LAG_FRAMES = 4096
 export const ALIGNMENT_WINDOW_FRAMES = 4096
 export const ALIGNMENT_MAX_WINDOWS = 4
 export const ALIGNMENT_MIN_CORRELATION = 0.5
+/** Minimum advantage over zero lag required to report a non-zero lag. */
+export const ALIGNMENT_MIN_ZERO_MARGIN = 0.001
 const ALIGNMENT_AMBIGUITY_TOLERANCE = 0.03
 const ALIGNMENT_MIN_RMS = 1e-4
 const ALIGNMENT_METHOD =
-  "FFT normalized cross-correlation of up to 4 active source windows against decoded PCM over ±lag; ambiguous on silence, weak correlation or competing periodic peaks"
+  "FFT normalized cross-correlation of up to 4 active source windows against decoded PCM over ±lag; ambiguous on silence, weak correlation, competing periodic peaks or near-zero correlation margins"
 
 const round3 = (x: number): number => +x.toFixed(3)
 const round4 = (x: number): number => +x.toFixed(4)
@@ -340,6 +346,10 @@ export function measureAlignment(
   if (runnerUp >= bestCorr - ALIGNMENT_AMBIGUITY_TOLERANCE)
     return ambiguousAlignment({
       ...base, reason: "periodic_or_competing_peaks", zeroLagCorrelation: zeroLag,
+    })
+  if (bestLag !== 0 && bestCorr - zeroLag < ALIGNMENT_MIN_ZERO_MARGIN)
+    return ambiguousAlignment({
+      ...base, reason: "near_zero_tie", zeroLagCorrelation: zeroLag,
     })
   return {
     status: "measured",
@@ -606,15 +616,26 @@ export async function encodeVerified(
   // >0 dBFS input clips inside AAC/MP3 and makes decoded peak/LUFS response
   // nonlinear, wasting retries. Aim just below the stricter of 0 dBFS safety
   // headroom and the requested ceiling. In-range sources keep their scale.
+  // Retry gains are capped at the same staged-input ceiling so a loudness
+  // correction can never overload the encoder.
   const sourcePeakAmp = truePeakAmplitude(channels)
+  const sourcePeakDb = sourcePeakAmp > 0 ? 20 * Math.log10(sourcePeakAmp) : null
   const preattenuationFloorDb = Math.min(-1, cfg.ceilingDbtp - PEAK_RETRY_MARGIN_DB)
-  let gainDb = sourcePeakAmp > 1
-    ? Math.max(-120, preattenuationFloorDb - 20 * Math.log10(sourcePeakAmp))
-    : 0
+  const maxStagedGainDb = sourcePeakDb === null
+    ? MAX_GAIN_DB
+    : Math.max(MIN_GAIN_DB, Math.min(MAX_GAIN_DB, preattenuationFloorDb - sourcePeakDb))
+  let gainDb = sourcePeakAmp > 1 ? maxStagedGainDb : 0
   let lastReport: CodecReport | undefined
+  const attemptedGains: number[] = []
+  let peakMissStreak = 0
+  let loudMinGainDb = MIN_GAIN_DB
+  let loudMaxGainDb = MAX_GAIN_DB
+  let peakFailMaxGainDb = MAX_GAIN_DB
+  let exhaustedGainRange = false
 
   try {
     for (let attempt = 1; attempt <= MAX_CODEC_ATTEMPTS; attempt++) {
+      attemptedGains.push(gainDb)
       let source = channels
       if (gainDb !== 0) {
         const gain = 10 ** (gainDb / 20)
@@ -757,16 +778,6 @@ export async function encodeVerified(
           report: lastReport,
           suggestions: ["Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."],
         })
-      if (!alignment.ok)
-        throw recoverable("CODEC_TIMING_MISMATCH", `Decoded ${cfg.format} signal is shifted relative to the source`, {
-          expected: { lagFrames: 0 },
-          actual: {
-            lagFrames: alignment.lagFrames, lagMs: alignment.lagMs, confidence: alignment.confidence,
-            maxLagFrames: alignment.maxLagFrames,
-          },
-          report: lastReport,
-          suggestions: ["Check the codec encoder/decoder delay handling; do not publish shifted audio."],
-        })
       if (cfg.targetLufs !== undefined && integratedLufs === null)
         throw recoverable("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent or too short)", {
           expected: `integrated loudness within ±${LUFS_TOLERANCE} LU of ${cfg.targetLufs} LUFS`,
@@ -777,39 +788,102 @@ export async function encodeVerified(
 
       if (timing.ok && alignment.ok && truePeakOk && loudnessOk)
         return { bytes, extension: cfg.extension, report: lastReport }
+      // A reliably measured shift only fails delivery once peak and loudness
+      // pass; otherwise retry gain first so a lossy near-tie or unstable
+      // encode at the current gain is not reported as a fatal timing error.
+      if (!alignment.ok && truePeakOk && loudnessOk)
+        throw recoverable("CODEC_TIMING_MISMATCH", `Decoded ${cfg.format} signal is shifted relative to the source`, {
+          expected: { lagFrames: 0 },
+          actual: {
+            lagFrames: alignment.lagFrames, lagMs: alignment.lagMs, confidence: alignment.confidence,
+            maxLagFrames: alignment.maxLagFrames,
+          },
+          report: lastReport,
+          suggestions: ["Check the codec encoder/decoder delay handling; do not publish shifted audio."],
+        })
 
       if (attempt === MAX_CODEC_ATTEMPTS) break
 
+      if (!truePeakOk) {
+        peakMissStreak++
+        peakFailMaxGainDb = Math.min(peakFailMaxGainDb, gainDb)
+      } else {
+        peakMissStreak = 0
+      }
+      if (cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk) {
+        if (integratedLufs > cfg.targetLufs + LUFS_TOLERANCE)
+          loudMaxGainDb = Math.min(loudMaxGainDb, gainDb)
+        else if (integratedLufs < cfg.targetLufs - LUFS_TOLERANCE)
+          loudMinGainDb = Math.max(loudMinGainDb, gainDb)
+      }
+
       const lufsCorrection = cfg.targetLufs !== undefined && integratedLufs !== null && !loudnessOk
         ? cfg.targetLufs - integratedLufs : 0
-      const retryMargin = Math.min(MAX_PEAK_RETRY_MARGIN_DB, PEAK_RETRY_MARGIN_DB * 2 ** (attempt - 1))
+      const retryMargin = Math.min(
+        MAX_PEAK_RETRY_MARGIN_DB,
+        PEAK_RETRY_MARGIN_DB * PEAK_RETRY_MARGIN_GROWTH ** Math.max(0, peakMissStreak - 1),
+      )
       const peakCut = truePeakDbtp !== null && !truePeakOk
         ? (truePeakDbtp - cfg.ceilingDbtp) + retryMargin : 0
-      // Peak ceiling is fail-safe: never trade an over-peak deliverable for
-      // loudness. When loudness is too loud, cutting more satisfies both.
-      let adjustment = peakCut > 0 ? Math.min(lufsCorrection, -peakCut) : lufsCorrection
-      if (!Number.isFinite(adjustment) || Math.abs(adjustment) < 1e-9)
-        adjustment = peakCut > 0 ? -peakCut : 0
-      gainDb = Math.max(-120, Math.min(60, gainDb + adjustment))
+      let nextGainDb: number
+      if (peakCut > 0) {
+        // Peak ceiling is fail-safe: never trade an over-peak deliverable for
+        // loudness. When loudness is too loud, cutting more satisfies both.
+        const adjustment = lufsCorrection < 0 ? Math.max(lufsCorrection, -peakCut) : -peakCut
+        nextGainDb = Math.min(gainDb + adjustment, maxStagedGainDb)
+      } else {
+        // Loudness-only retries stay inside the feasible gain bracket and the
+        // staged-input ceiling, so an unattainable target cannot oscillate or
+        // overload the encoder.
+        const lo = Math.max(MIN_GAIN_DB, loudMinGainDb)
+        const hi = Math.min(maxStagedGainDb, loudMaxGainDb, peakFailMaxGainDb)
+        if (lo > hi + 1e-9) {
+          exhaustedGainRange = true
+          break
+        }
+        nextGainDb = Math.max(lo, Math.min(hi, gainDb + lufsCorrection))
+      }
+      nextGainDb = Math.max(MIN_GAIN_DB, Math.min(maxStagedGainDb, nextGainDb))
+      const repeated = attemptedGains.some((g) => Math.abs(g - nextGainDb) < GAIN_REPEAT_TOLERANCE_DB)
+      if (!Number.isFinite(nextGainDb) || Math.abs(nextGainDb - gainDb) < 1e-9 || repeated) {
+        exhaustedGainRange = true
+        break
+      }
+      gainDb = nextGainDb
     }
 
     const report = lastReport!
-    throw recoverable("CODEC_LIMITS_UNMET", `Encoded ${cfg.format} did not meet requested delivery limits after ${MAX_CODEC_ATTEMPTS} attempts`, {
-      expected: {
-        maxTruePeakDbtp: cfg.ceilingDbtp,
-        ...(cfg.targetLufs !== undefined ? { targetLufs: cfg.targetLufs, lufsToleranceLu: LUFS_TOLERANCE } : {}),
+    if (!report.alignment.ok)
+      throw recoverable("CODEC_TIMING_MISMATCH", `Decoded ${cfg.format} signal is shifted relative to the source`, {
+        expected: { lagFrames: 0 },
+        actual: {
+          lagFrames: report.alignment.lagFrames, lagMs: report.alignment.lagMs,
+          confidence: report.alignment.confidence, maxLagFrames: report.alignment.maxLagFrames,
+        },
+        report,
+        suggestions: ["Check the codec encoder/decoder delay handling; do not publish shifted audio."],
+      })
+    throw recoverable(
+      "CODEC_LIMITS_UNMET",
+      `Encoded ${cfg.format} did not meet requested delivery limits after ${report.attempts} attempt${report.attempts === 1 ? "" : "s"}` +
+        (exhaustedGainRange ? " (feasible gain range exhausted)" : ""),
+      {
+        expected: {
+          maxTruePeakDbtp: cfg.ceilingDbtp,
+          ...(cfg.targetLufs !== undefined ? { targetLufs: cfg.targetLufs, lufsToleranceLu: LUFS_TOLERANCE } : {}),
+        },
+        actual: {
+          truePeakDbtp: report.truePeakDbtp,
+          integratedLufs: report.integratedLufs,
+          lufsDelta: report.lufsDelta,
+        },
+        report,
+        suggestions: [
+          "Lower the loudness target, loosen ceilingDbtp, or master/limit the source before encoding.",
+          "Do not publish the deliverable: no verified bytes were returned.",
+        ],
       },
-      actual: {
-        truePeakDbtp: report.truePeakDbtp,
-        integratedLufs: report.integratedLufs,
-        lufsDelta: report.lufsDelta,
-      },
-      report,
-      suggestions: [
-        "Lower the loudness target, loosen ceilingDbtp, or master/limit the source before encoding.",
-        "Do not publish the deliverable: no verified bytes were returned.",
-      ],
-    })
+    )
   } finally {
     rmSync(tempDir, { recursive: true, force: true })
   }
