@@ -12,6 +12,12 @@ import { importAsset } from "./library.ts"
 
 const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
 
+function wavId(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))
+    throw Error(`Expected a 64-character WAV id, got ${JSON.stringify(value)}`)
+  return value
+}
+
 async function sessionForTest(source?: string) {
   const root = mkdtempSync(join(tmpdir(), "sl-post-"))
   const host = new Soundloop(root)
@@ -74,7 +80,7 @@ propTest("fresh-vs-cached-WAV-and-restored-take-through-MCP", { maxRuns: 3 }, pr
       const checked = await call("bounce", { untilFrame, verifyCache: true })
       expect(checked).toMatchObject({ job: first.job, id: first.id,
         verification: { identical: true, warmId: first.id, coldId: first.id } })
-      const audio = first.id
+      const audio = wavId(first.id)
       const diagnosis = await call("diagnose", { audio }) as {
         source: string; report: { evidence: unknown[]; thresholds: Record<string, unknown>
           welch: { psdDbfs?: number[]; windowSize: number; hopSize: number; segments: number; binHz: number; psdFloorDbfs: number; method: string } }
