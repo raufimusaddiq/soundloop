@@ -35,8 +35,9 @@ file, and package the handoff.
    exports. A final lookahead limiter can trim the entire master window to
    meet its ceiling at the cut; this gain is not applied to the stems.
    For a compressed review copy use `encode` (optional local FFmpeg via
-   `SOUNDLOOP_FFMPEG` or PATH; verifies up to 4 attempts, ±0.5 LU target and
-   codec padding) and check its decoded report separately; it does not
+   `SOUNDLOOP_FFMPEG` or PATH). It verifies up to 4 primary attempts plus
+   up to 2 alternate gains after a loudness boost overshoots. Check decoded
+   peaks, optional loudness target (±0.5 LU), alignment and padding; it does not
    replace the verified WAV. For a picture cut or timeline handoff use `film`
    (master or explicit track stems): extract the ZIP and place the aligned WAV
    stems and markers using `cues.json` filenames, placement, roles and sha256

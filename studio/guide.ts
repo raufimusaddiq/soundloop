@@ -133,7 +133,7 @@ export const topics = {
       "Master only when the mix serves the brief. If the revision changes, preflight and render the whole final master again.",
       "Review the returned WAV ID. Verify the agreed peak ceiling, duration, loudness and ending. Inspect unknown limits, don't silently relax them.",
       "Use status and deliver with the same ID. Report the file, intentional tradeoffs and whether anyone heard it.",
-      "For a compressed copy, run encode on that WAV ID (needs local FFmpeg via SOUNDLOOP_FFMPEG or PATH; up to 4 verified attempts with a ±0.5 LU loudness tolerance). Check its decoded measurements separately; encoding can change peaks and loudness.",
+      "For a compressed copy, run encode on that WAV ID with local FFmpeg (SOUNDLOOP_FFMPEG or PATH). It verifies up to 4 primary attempts plus up to 2 alternate gains after a loudness boost overshoots. Check decoded peaks and the optional loudness target (±0.5 LU).",
       "For editable Soundloop recall use pack. For transfer to another DAW use dawproject with includeStems when audio clips or non-portable device processing matter. Report skipped lanes.",
       "For picture or timeline handoff use film for aligned WAV stems plus cues.json timeline metadata, filenames and content digests.",
     ],
