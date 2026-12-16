@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt"
-import { buildPlugins, type TestPluginName } from "./plugins/build.ts"
+import { buildPlugins, hasCxxCompiler, type TestPluginName } from "./plugins/build.ts"
 import { createPluginDevice, type PluginDevice } from "./plugins/client.ts"
 
 const BUILD_ROOT = tmpdir()
@@ -13,6 +13,11 @@ const BUILT = buildPlugins({ cacheDir: join(SCRATCH, "build") })
 const BUILD_DIR = realpathSync(BUILT.dir)
 const HOST_PATH = realpathSync(BUILT.host)
 const FAULTS_ON = process.env.SOUNDLOOP_TEAR_PLUGIN_FAULTS === "1"
+// VST3 fault steps are skipped only when there is no C++ compiler (CLAP-only build);
+// a C++ build error with a compiler present must fail the fault suite, not shrink it.
+if (FAULTS_ON && !BUILT.vst3 && hasCxxCompiler()) {
+  throw new Error(`VST3 fault isolation cannot run: VST3 build ${BUILT.vst3Status}: ${BUILT.vst3Error ?? "no detail"}`)
+}
 
 type Fault = "crash" | "timeout"
 type Format = "clap" | "vst3"

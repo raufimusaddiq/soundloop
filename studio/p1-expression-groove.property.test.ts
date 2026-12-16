@@ -413,16 +413,17 @@ describe("score expression reaches instruments through bounce", () => {
 // ---- 3. CLAP note expression --------------------------------------------------------
 
 let shared: { dir: string; built: BuildResult } | null = null
+let sharedDir = "" // recorded before building so a failed build still gets cleaned up
 function built(): { dir: string; built: BuildResult } {
   if (!shared) {
-    const dir = mkdtempSync(join(tmpdir(), "soundloop-p1b-"))
-    shared = { dir, built: buildPlugins({ cacheDir: join(dir, "build") }) }
+    if (!sharedDir) sharedDir = mkdtempSync(join(tmpdir(), "soundloop-p1b-"))
+    shared = { dir: sharedDir, built: buildPlugins({ cacheDir: join(sharedDir, "build") }) }
   }
   return shared
 }
 afterAll(() => {
-  if (!shared) return
-  try { rmSync(shared.dir, { recursive: true, force: true }) } catch { /* temp cleanup best-effort */ }
+  if (!sharedDir) return
+  try { rmSync(sharedDir, { recursive: true, force: true }) } catch { /* temp cleanup best-effort */ }
 })
 
 describe("CLAP_EVENT_NOTE_EXPRESSION with the native host", () => {

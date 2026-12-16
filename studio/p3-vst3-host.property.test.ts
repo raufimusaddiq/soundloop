@@ -8,7 +8,7 @@ import { delimiter, dirname, join } from "node:path"
 import { afterAll, describe, expect, test } from "bun:test"
 import { bounce } from "./bounce.ts"
 import {
-  buildPlugins, hasCCompiler, VST3_HOST_BINARY_NAME, vst3BundleBinary, type BuildResult, type Vst3Build,
+  buildPlugins, hasCCompiler, hasCxxCompiler, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME, vst3BundleBinary, type BuildResult, type Vst3Build,
 } from "./plugins/build.ts"
 import { createPluginDevice, PluginWorker, type PluginDeviceEntry } from "./plugins/client.ts"
 import { describePlugin } from "./plugins/describe.ts"
@@ -18,22 +18,52 @@ import type { Score } from "./types.ts"
 
 const SR = 48000
 
-let shared: { dir: string; built: BuildResult; vst3: Vst3Build } | null = null
-function built(): { dir: string; built: BuildResult; vst3: Vst3Build } {
-  if (!shared) {
-    const dir = mkdtempSync(join(tmpdir(), "soundloop-p3b-"))
-    const b = buildPlugins({ cacheDir: join(dir, "build") })
-    if (!b.vst3) throw new Error("VST3 host/test plugins failed to build with the available C++ toolchain")
-    shared = { dir, built: b, vst3: b.vst3 }
-  }
-  return shared
+// A C compiler builds clap-host (CLAP-only operation); the VST3 tests additionally
+// need a working C++ compiler. With one available, a VST3 build error is a failure.
+const haveC = hasCCompiler()
+const haveCxx = haveC && hasCxxCompiler()
+const vtest = haveCxx ? test : test.skip
+const ctest = haveC ? test : test.skip
+
+const tempDirs: string[] = []
+function tempDir(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(d)
+  return d
 }
 afterAll(() => {
-  if (!shared) return
-  try { rmSync(shared.dir, { recursive: true, force: true }) } catch { /* temp cleanup best-effort */ }
+  for (const d of tempDirs.splice(0)) {
+    try { rmSync(d, { recursive: true, force: true }) } catch { /* temp cleanup best-effort */ }
+  }
 })
 
+let clapShared: { dir: string; built: BuildResult } | null = null
+/** CLAP build (always possible with a C compiler); VST3 may be absent. */
+function clapBuild(): { dir: string; built: BuildResult } {
+  if (!clapShared) {
+    const dir = tempDir("soundloop-p3b-")
+    clapShared = { dir, built: buildPlugins({ cacheDir: join(dir, "build") }) }
+  }
+  return clapShared
+}
+function built(): { dir: string; built: BuildResult; vst3: Vst3Build } {
+  const { dir, built: b } = clapBuild()
+  if (!b.vst3) throw new Error(`VST3 host/test plugins failed to build (${b.vst3Status}): ${b.vst3Error ?? "no detail"}`)
+  return { dir, built: b, vst3: b.vst3 }
+}
+
 const vst3Dir = (): string => dirname(built().vst3.bundles.testgain)
+
+/** Discovery-only stand-ins for the test bundles (no C++ needed): directory layout + dummy module bytes. */
+function syntheticBundles(root: string): string {
+  const dir = join(root, "vst3")
+  for (const n of ["testgain", "testcrash"]) {
+    const module = vst3BundleBinary(join(dir, `${n}.vst3`))
+    mkdirSync(dirname(module), { recursive: true })
+    writeFileSync(module, `not a real ${n} module\n`)
+  }
+  return dir
+}
 
 /** Scan the clap test dir + the VST3 test dir through the real VST3_PATH delimiter parsing. */
 let invCache: Inventory | null = null
@@ -76,13 +106,33 @@ function vst3HostCount(): number {
     const r = Bun.spawnSync(["tasklist", "/FI", `IMAGENAME eq ${VST3_HOST_BINARY_NAME}`, "/FO", "CSV", "/NH"], { stdout: "pipe" })
     return new TextDecoder().decode(r.stdout).split(/\r?\n/).filter((l) => l.toLowerCase().includes(VST3_HOST_BINARY_NAME)).length
   }
-  const r = Bun.spawnSync(["pgrep", "-c", "-x", VST3_HOST_BINARY_NAME], { stdout: "pipe" })
+  // Count only this suite's vst3-host (spawned by absolute path) so concurrent test processes don't skew it.
+  const pattern = `^${built().vst3.host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}( |$)`
+  const r = Bun.spawnSync(["pgrep", "-c", "-f", pattern], { stdout: "pipe" })
   return Number(new TextDecoder().decode(r.stdout).trim() || 0)
 }
 
 describe("P3-B out-of-process VST3 hosting", () => {
-  test("native build: vst3-host + testgain/testcrash bundles", () => {
-    if (!hasCCompiler()) return
+  ctest("toolchain: CLAP always builds; VST3 is built with a working C++ compiler, CLAP-only without", () => {
+    const b = clapBuild().built
+    expect(existsSync(b.host)).toBe(true)
+    if (haveCxx) {
+      // A real C++ build error must fail here instead of silently degrading to CLAP-only.
+      if (b.vst3Status !== "built") throw new Error(`VST3 build failed with an available C++ compiler: ${b.vst3Error}`)
+      expect(b.vst3).not.toBeNull()
+      expect(b.vst3Error).toBeNull()
+    } else {
+      expect(b.vst3Status).toBe("no-cxx")
+      expect(b.vst3).toBeNull()
+      expect(existsSync(join(b.dir, VST3_HOST_BINARY_NAME))).toBe(false)
+      // CLAP-only cache hit stays CLAP-only and is reported as a cache hit.
+      const again = buildPlugins({ cacheDir: b.dir })
+      expect(again.skipped).toBe(true)
+      expect(again.vst3Status).toBe("no-cxx")
+    }
+  })
+
+  vtest("native build: vst3-host + testgain/testcrash bundles", () => {
     const { vst3 } = built()
     expect(existsSync(vst3.host)).toBe(true)
     for (const n of ["testgain", "testcrash"] as const) {
@@ -99,8 +149,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     expect(r.exitCode).toBe(0)
   })
 
-  test("scan: .vst3 bundles are supported via vst3-host, digest-pinned, VST3_PATH honoured", async () => {
-    if (!hasCCompiler()) return
+  vtest("scan: .vst3 bundles are supported via vst3-host, digest-pinned, VST3_PATH honoured", async () => {
     const { vst3 } = built()
     const inv = await inventory()
     const vst = inv.plugins.filter((p) => p.format === "vst3")
@@ -125,16 +174,16 @@ describe("P3-B out-of-process VST3 hosting", () => {
     expect(inv.plugins.some((p) => p.id === "clap:soundloop.testgain" && p.status === "ok")).toBe(true)
   })
 
-  test("scan: junction/symlink escaping the trusted root is ignored; .lv2 stays discovery-only", async () => {
-    if (!hasCCompiler()) return
-    const { built: b, vst3 } = built()
-    const root = mkdtempSync(join(tmpdir(), "soundloop-p3b-esc-"))
+  ctest("scan: junction/symlink escaping the trusted root is ignored; .lv2 stays discovery-only", async () => {
+    const { built: b } = clapBuild()
+    const root = tempDir("soundloop-p3b-esc-")
     try {
       const outside = join(root, "outside")
       const scanRoot = join(root, "scan")
       mkdirSync(outside, { recursive: true })
       mkdirSync(scanRoot, { recursive: true })
-      cpSync(vst3.bundles.testgain, join(outside, "evil.vst3"), { recursive: true })
+      const gainBundle = b.vst3 ? b.vst3.bundles.testgain : join(syntheticBundles(root), "testgain.vst3")
+      cpSync(gainBundle, join(outside, "evil.vst3"), { recursive: true })
       symlinkSync(join(outside, "evil.vst3"), join(scanRoot, "evil.vst3"), "junction")
       const lv2 = join(root, "lv2", "demo.lv2")
       mkdirSync(lv2, { recursive: true })
@@ -152,27 +201,28 @@ describe("P3-B out-of-process VST3 hosting", () => {
     }
   })
 
-  test("without vst3-host built, .vst3 stays discovery-only (unsupported)", async () => {
-    if (!hasCCompiler()) return
-    const { built: b, vst3 } = built()
-    const lonely = mkdtempSync(join(tmpdir(), "soundloop-p3b-nohost-"))
+  ctest("without vst3-host built, .vst3 stays discovery-only (unsupported)", async () => {
+    // Runs with or without C++: real bundles when they were built, synthetic ones otherwise.
+    const { built: b } = clapBuild()
+    const lonely = tempDir("soundloop-p3b-nohost-")
     try {
-      cpSync(b.host, join(lonely, "clap-host" + (process.platform === "win32" ? ".exe" : "")))
+      const host = join(lonely, HOST_BINARY_NAME)
+      cpSync(b.host, host)
+      expect(existsSync(join(lonely, VST3_HOST_BINARY_NAME))).toBe(false)
+      const bundleDir = b.vst3 ? dirname(b.vst3.bundles.testgain) : syntheticBundles(lonely)
       const inv = await scanPlugins({
-        hostPath: join(lonely, "clap-host" + (process.platform === "win32" ? ".exe" : "")),
-        clapDirs: [], vst3Dirs: [vst3Dir()], lv2Dirs: [], includeDefaults: false, write: false,
+        hostPath: host, clapDirs: [], vst3Dirs: [bundleDir], lv2Dirs: [], includeDefaults: false, write: false,
       })
       const e = inv.plugins.filter((p) => p.format === "vst3")
-      expect(e.length).toBe(2)
+      expect(e.map((x) => x.id).sort()).toEqual(["vst3:testcrash", "vst3:testgain"])
       for (const x of e) { expect(x.status).toBe("unsupported"); expect(x.reason).toMatch(/discovery only/) }
-      expect(existsSync(vst3.host)).toBe(true)
+      if (b.vst3) expect(existsSync(b.vst3.host)).toBe(true)
     } finally {
       rmSync(lonely, { recursive: true, force: true })
     }
   })
 
-  test("describe + pin: live params through vst3-host, wrong digest rejected", async () => {
-    if (!hasCCompiler()) return
+  vtest("describe + pin: live params through vst3-host, wrong digest rejected", async () => {
     const { built: b } = built()
     const inv = await inventory()
     const g = vst3Entry(inv, GAIN)
@@ -196,8 +246,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
       deviceId: id, hostPath, inventory: inv, trustedRoots: inv.trustedRoots, timeoutMs: 5000, startupTimeoutMs: 15000, state,
     })
 
-  test("process: gain accuracy and block-split invariance", async () => {
-    if (!hasCCompiler()) return
+  vtest("process: gain accuracy and block-split invariance", async () => {
     const { built: b } = built()
     const inv = await inventory()
     const N = 1000
@@ -233,8 +282,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     }
   })
 
-  test("state save/load is deterministic and restores parameters", async () => {
-    if (!hasCCompiler()) return
+  vtest("state save/load is deterministic and restores parameters", async () => {
     const { built: b } = built()
     const inv = await inventory()
     const dev = makeGain(inv, b.host, { "1": -12 })
@@ -256,8 +304,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     } finally { restored.dispose() }
   })
 
-  test("MIDI CC and parameter automation reach the plugin (IMidiMapping / IParameterChanges)", async () => {
-    if (!hasCCompiler()) return
+  vtest("MIDI CC and parameter automation reach the plugin (IMidiMapping / IParameterChanges)", async () => {
     const { built: b } = built()
     const inv = await inventory()
     const dev = makeGain(inv, b.host)
@@ -282,8 +329,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     } finally { w.dispose() }
   })
 
-  test("crash isolation: testcrash.vst3 dies alone, healthy sibling continues, no stray vst3-host", async () => {
-    if (!hasCCompiler()) return
+  vtest("crash isolation: testcrash.vst3 dies alone, healthy sibling continues, no stray vst3-host", async () => {
     const { built: b } = built()
     const inv = await inventory()
     const baseline = vst3HostCount()
@@ -314,8 +360,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     expect(vst3HostCount()).toBe(baseline)
   })
 
-  test("hang isolation: testcrash.vst3 hang param times out and is reaped", async () => {
-    if (!hasCCompiler()) return
+  vtest("hang isolation: testcrash.vst3 hang param times out and is reaped", async () => {
     const { built: b } = built()
     const inv = await inventory()
     const baseline = vst3HostCount()
@@ -330,8 +375,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     expect(vst3HostCount()).toBe(baseline)
   })
 
-  test("mixed CLAP + VST3 score renders through bounce.ts", async () => {
-    if (!hasCCompiler()) return
+  vtest("mixed CLAP + VST3 score renders through bounce.ts", async () => {
     const { built: b } = built()
     const inv = await inventory()
     const g = vst3Entry(inv, GAIN)
@@ -354,8 +398,7 @@ describe("P3-B out-of-process VST3 hosting", () => {
     expect(Buffer.from(again[0].buffer).equals(Buffer.from(mixed[0].buffer))).toBe(true)
   })
 
-  test("hashBinaryFile pins the real module bytes of a bundle", async () => {
-    if (!hasCCompiler()) return
+  vtest("hashBinaryFile pins the real module bytes of a bundle", async () => {
     const inv = await inventory()
     expect(hashBinaryFile(vst3Entry(inv, GAIN).path)).toBe(vst3Entry(inv, GAIN).binaryDigest!)
   })
