@@ -694,10 +694,10 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
       // highCutHz: wet-only low-pass. dampingDb darkens the tail over successive
       // feedback passes, so the first ~0.3 s stays bright; this tames that onset too.
       const highCut = clamp(num(p, "highCutHz", 20000), 1000, 20000)
-      const useHiCut = highCut < 20000
-      // Once engaged, keep the filters fed while bypassed so automation back
-      // below 20000 resumes from current state, not stale state (no click).
-      const trackHiCut = useHiCut || hiCutHz !== -1
+      // Never engaged (20000 throughout) = skipped, bit-identical to before. Once
+      // engaged the filter stays in the path, even at 20000: switching between
+      // filtered and raw output, or resuming stale state, would click.
+      const trackHiCut = highCut < 20000 || hiCutHz !== -1
       if (trackHiCut && highCut !== hiCutHz) {
         hiCutHz = highCut
         hiCut[0].set("lp", highCut, 0.707, 0, sr)
@@ -763,10 +763,7 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
           let wL = (outL[i]! * 0.7071 + erMix * erDL[i]!) * wetNorm; let wR = (outR[i]! * 0.7071 + erMix * erDR[i]!) * wetNorm
           wL = cut[0].run(wL)
           wR = cut[1].run(wR)
-          if (trackHiCut) {
-            const fL = hiCut[0].run(wL), fR = hiCut[1].run(wR)
-            if (useHiCut) { wL = fL; wR = fR }
-          }
+          if (trackHiCut) { wL = hiCut[0].run(wL); wR = hiCut[1].run(wR) }
           // Small cross-mix keeps the L/R wet pair partially correlated for mono input.
           const blend = 0.18
           const bL = wL * (1 - blend) + wR * blend

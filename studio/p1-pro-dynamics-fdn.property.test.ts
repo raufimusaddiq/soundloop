@@ -136,17 +136,23 @@ describe("P1-C stock.reverb FDN v2", () => {
       expect(maxDiff(base, off), kernels).toBe(0)
       expect(hfShare(dark), kernels).toBeLessThan(hfShare(base) * 0.5)
     }
-    // engage, then bypass at 20000, then re-engage: no stale-state spike
-    const dev = createDevice("stock.reverb", { mix: 1, preDelayMs: 0, decayS: 3, highCutHz: 6000 }, SR)
-    const noise = (len: number, seed: number): Float32Array => { const x = new Float32Array(len); let s = seed; for (let i = 0; i < len; i++) { s = (s * 1664525 + 1013904223) >>> 0; x[i] = (s / 2 ** 32 - 0.5) * 0.5 } return x }
-    const blk = 4800, peaks: number[] = []
-    for (const hz of [6000, 20000, 20000, 6000, 6000]) {
-      dev.params.highCutHz = hz
-      const l = noise(blk, hz + peaks.length), r = l.slice(); dev.process(l, r)
-      let pk = 0; for (let i = 0; i < blk; i++) pk = Math.max(pk, Math.abs(l[i]!))
-      peaks.push(pk)
+    // Automating up to exactly 20000 and back must track a run that stops at 19999:
+    // a filtered/raw switch or stale filter state would make the outputs jump apart.
+    const automate = (top: number): Float32Array => {
+      const dev = createDevice("stock.reverb", { mix: 1, preDelayMs: 0, decayS: 2, highCutHz: 6000 }, SR)
+      const blk = 64, hz = [...Array(400)].map((_, b) => (b < 100 ? 6000 : b < 200 ? top : b < 300 ? top : 6000))
+      const out = new Float32Array(hz.length * blk); let s = 12345
+      hz.forEach((h, b) => {
+        dev.params.highCutHz = h
+        const l = new Float32Array(blk)
+        for (let i = 0; i < blk; i++) { s = (s * 1664525 + 1013904223) >>> 0; l[i] = (s / 2 ** 32 - 0.5) * 0.5 }
+        const r = l.slice(); dev.process(l, r); out.set(l, b * blk)
+      })
+      return out
     }
-    expect(Math.max(...peaks)).toBeLessThan(peaks[0]! * 4)
+    const peakOf = (x: Float32Array): number => x.reduce((m, v) => Math.max(m, Math.abs(v)), 0)
+    const toTop = automate(20000), toNear = automate(19999)
+    expect(maxDiff(toTop, toNear)).toBeLessThan(peakOf(toNear) * 0.01)
   })
   test("deterministic with modulation on", () => {
     const a = impulse({ modDepthMs: 3, modRateHz: 2 }, 1), b = impulse({ modDepthMs: 3, modRateHz: 2 }, 1)

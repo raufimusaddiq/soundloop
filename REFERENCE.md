@@ -681,8 +681,8 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   early-reflection bank; `dampingDb` darkens only the later tail, `highCutHz`
   (default 20000 = off) low-passes the whole wet signal. `stock.eq` bands can
   be dynamic (`bandNDynRangeDb`, optional sidechain key), and
-  `stock.saturation` has `tube`/`softClip`/`hardClip` modes and `oversample` 1|2|4 (linear-phase, reports latency;
-  legacy `true`/`false` = 2/1).
+  `stock.saturation` has `tube`/`softClip`/`hardClip` modes and `oversample`
+  1|2|4 (linear-phase, reports latency; legacy `true`/`false` = 2/1).
 - Expressive notes: `Note` accepts `articulation`, `legato`, `detuneCents`,
   `pan` (-1..1) and `expression` (`bend` semitones, `pressure`, `brightness`
   breakpoints). Track automation lanes `cc1`, `cc11`, `cc64` and `pitchBend`
