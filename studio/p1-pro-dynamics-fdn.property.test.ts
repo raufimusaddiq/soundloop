@@ -117,6 +117,37 @@ describe("P1-C stock.reverb FDN v2", () => {
     expect(Number.isFinite(rmsOf(legacy.l))).toBe(true)
     expect(rmsOf(legacy.l)).toBeGreaterThan(0)
   })
+  test("highCutHz: 20000 is bit-identical to default, 6000 darkens the onset, automation across 20000 is click-free", () => {
+    const n = Math.round(0.6 * SR)
+    const hfShare = (x: Float32Array): number => {
+      // energy of the first difference approximates the share above ~6 kHz
+      let hi = 0, all = 0
+      for (let i = 1; i < Math.round(0.3 * SR); i++) { const d = x[i]! - x[i - 1]!; hi += d * d; all += x[i]! * x[i]! }
+      return hi / Math.max(all, 1e-20)
+    }
+    for (const kernels of ["ts", "wasm"] as const) {
+      const go = (extra: Record<string, number>) => {
+        const dev = createDevice("stock.reverb", { mix: 1, preDelayMs: 0, algorithm: "plate", decayS: 3, dampingDb: 9, ...extra }, SR, { kernels })
+        const l = new Float32Array(n); l[0] = 1
+        const r = l.slice(); dev.process(l, r); dev.dispose?.()
+        return l
+      }
+      const base = go({}), off = go({ highCutHz: 20000 }), dark = go({ highCutHz: 6000 })
+      expect(maxDiff(base, off), kernels).toBe(0)
+      expect(hfShare(dark), kernels).toBeLessThan(hfShare(base) * 0.5)
+    }
+    // engage, then bypass at 20000, then re-engage: no stale-state spike
+    const dev = createDevice("stock.reverb", { mix: 1, preDelayMs: 0, decayS: 3, highCutHz: 6000 }, SR)
+    const noise = (len: number, seed: number): Float32Array => { const x = new Float32Array(len); let s = seed; for (let i = 0; i < len; i++) { s = (s * 1664525 + 1013904223) >>> 0; x[i] = (s / 2 ** 32 - 0.5) * 0.5 } return x }
+    const blk = 4800, peaks: number[] = []
+    for (const hz of [6000, 20000, 20000, 6000, 6000]) {
+      dev.params.highCutHz = hz
+      const l = noise(blk, hz + peaks.length), r = l.slice(); dev.process(l, r)
+      let pk = 0; for (let i = 0; i < blk; i++) pk = Math.max(pk, Math.abs(l[i]!))
+      peaks.push(pk)
+    }
+    expect(Math.max(...peaks)).toBeLessThan(peaks[0]! * 4)
+  })
   test("deterministic with modulation on", () => {
     const a = impulse({ modDepthMs: 3, modRateHz: 2 }, 1), b = impulse({ modDepthMs: 3, modRateHz: 2 }, 1)
     expect(maxDiff(a.l, b.l)).toBe(0)

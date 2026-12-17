@@ -460,7 +460,7 @@ const DEVICE_SUMMARIES: Record<string, string> = {
   "stock.convolver": "partitioned FFT impulse-response reverb (built-in presets or WAV IR asset)",
   "stock.compressor": "soft-knee compressor with sidechain key and mix",
   "stock.delay": "tempo-sync delay with feedback, ping-pong and tone filters",
-  "stock.reverb": "modulated 8x8 Hadamard FDN reverb (room/plate) with early reflections, pre-delay, damping and width",
+  "stock.reverb": "modulated 8x8 Hadamard FDN reverb (room/plate) with early reflections, pre-delay, damping, wet high cut (highCutHz) and width",
   "stock.saturation": "tape/tube/soft/hard waveshaper with drive, tone, DC blocking and 1x/2x/4x half-band oversampling",
   "stock.limiter": "true-peak-aware lookahead limiter with ceiling",
   "stock.synth": "monophonic subtractive synth voice (waveform, filter, ADSR, glide)",

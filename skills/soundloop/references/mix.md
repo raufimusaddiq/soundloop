@@ -24,6 +24,8 @@ masking; return before/after measurements and the changed IDs.
    `stock.tape.hissLevel` adds white noise after the tone filter, even on
    silence. Check automation as well as the base value; 0.025 is about
    −37 dBFS RMS. Set both to zero to isolate its contribution.
+   Reverb onsets stay bright because `stock.reverb.dampingDb` darkens only
+   the later tail. For dark or ambient mixes set `highCutHz` 5000–7000.
 4. Mono: fold down and inspect correlation and mid/side energy ratio; equal
    pan for mono sources, balance for stereo.
 5. Masking: level-matched A/B of the same range with and without the fix

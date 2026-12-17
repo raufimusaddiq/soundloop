@@ -65,8 +65,10 @@ level-matched previews.
   tail. Probe the resonator alone with an impulse before changing damping.
   Watch gain buildup when feeding sustained tones into narrow resonances.
 - Use `whiteNoise()` for centered excitation. `noise()` is a negative-only
-  legacy stream. Use `stiffPartial` for inharmonic mode spacing or `disperse`
-  for phase delay when the physical design calls for them.
+  legacy stream. Both are white (about 75% of energy above 6 kHz at 48 kHz):
+  low-pass noise beds unless the brief wants bright air. Use `stiffPartial`
+  for inharmonic mode spacing or `disperse` for phase delay when the physical
+  design calls for them.
 - To model interaction, compare `coupledBody` at zero and nonzero coupling.
   Probe the source and body separately, then vary drive at fixed tuning.
   Check that the intended energy transfer or pitch bend survives the mix.

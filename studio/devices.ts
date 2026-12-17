@@ -677,6 +677,8 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
   const erDL = new Float64Array(FDN_CH), erDR = new Float64Array(FDN_CH)
   let wp = 0
   const cut = [new Biq("hp", 200, 0.707, 0, sr), new Biq("hp", 200, 0.707, 0, sr)]
+  const hiCut = [new Biq("lp", 20000, 0.707, 0, sr), new Biq("lp", 20000, 0.707, 0, sr)]
+  let hiCutHz = -1
   const R = REV_RING(sr)
   const ringL = new Float32Array(R); const ringR = new Float32Array(R)
   let rp = 0
@@ -689,6 +691,18 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
       const decay = clamp(num(p, "decayS", 1.5), 0.05, 30)
       const dampingDb = clamp(num(p, "dampingDb", 6), 0, 24)
       const lowCut = clamp(num(p, "lowCutHz", 200), 20, 2000)
+      // highCutHz: wet-only low-pass. dampingDb darkens the tail over successive
+      // feedback passes, so the first ~0.3 s stays bright; this tames that onset too.
+      const highCut = clamp(num(p, "highCutHz", 20000), 1000, 20000)
+      const useHiCut = highCut < 20000
+      // Once engaged, keep the filters fed while bypassed so automation back
+      // below 20000 resumes from current state, not stale state (no click).
+      const trackHiCut = useHiCut || hiCutHz !== -1
+      if (trackHiCut && highCut !== hiCutHz) {
+        hiCutHz = highCut
+        hiCut[0].set("lp", highCut, 0.707, 0, sr)
+        hiCut[1].set("lp", highCut, 0.707, 0, sr)
+      }
       const width = clamp(num(p, "width", 1), 0, 2)
       const mix = clamp(num(p, "mix", 1), 0, 1)
       const plate = str(p, "algorithm", "room") === "plate"
@@ -749,6 +763,10 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
           let wL = (outL[i]! * 0.7071 + erMix * erDL[i]!) * wetNorm; let wR = (outR[i]! * 0.7071 + erMix * erDR[i]!) * wetNorm
           wL = cut[0].run(wL)
           wR = cut[1].run(wR)
+          if (trackHiCut) {
+            const fL = hiCut[0].run(wL), fR = hiCut[1].run(wR)
+            if (useHiCut) { wL = fL; wR = fR }
+          }
           // Small cross-mix keeps the L/R wet pair partially correlated for mono input.
           const blend = 0.18
           const bL = wL * (1 - blend) + wR * blend

@@ -81,7 +81,9 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("mix", "", 0, 1, 1),
       // FDN v2: room scale, delay-line modulation, early-reflection level.
       P("roomSize", "x", 0.5, 2, 1), P("modRateHz", "Hz", 0.05, 5, 0.6), P("modDepthMs", "ms", 0, 5, 0.4),
-      P("erMix", "", 0, 1, 0.3)],
+      P("erMix", "", 0, 1, 0.3),
+      // Wet-only tone: 12 dB/oct low-pass on the reverb output. 20000 = off (bit-identical to before).
+      P("highCutHz", "Hz", 1000, 20000, 20000)],
     { meters: ["tailLength"] }),
   "stock.saturation": dev("stock.saturation", "effect", 2,
     [S("mode", ["soft", "hard", "tape", "tube", "softClip", "hardClip"]), P("driveDb", "dB", -12, 24, 6),
