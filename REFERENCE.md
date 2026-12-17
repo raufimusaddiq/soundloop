@@ -919,38 +919,6 @@ cd studio
 bun render.ts mix.js take2 pulse.wav air.wav sub.wav bells.wav
 ```
 
-## Archived synth experiment (optional, separate from Soundloop)
-
-The following commands describe the earlier experiment only.
-
-Local prototype for a coding agent. Requires Python 3.10+, NumPy and ffmpeg on PATH.
-Run `python3 example.py` in this directory for a render → measure → edit → render
-loop targeting −2 dBFS sample peak, followed by a snapshot restore check.
-
-```sh
-python3 loop.py song load demo.json
-python3 loop.py song snapshot take1
-python3 loop.py song edit '{"tracks":{"bells":{"gain_db":-15}},"gain_db":-5}'
-python3 loop.py song render take2
-python3 loop.py song restore take1
-```
-
-Use a new render name each time. Inspect `renders/SESSION/NAME/` for WAV,
-spectrogram, score and report. Peak and RMS are measured before hard clipping
-and 16-bit conversion; null means silence. They do not measure perceived quality.
-Track peaks exclude master gain.
-
-Keep `python3 loop.py serve` running for warm requests over stdin/stdout.
-Send one JSON array per line, e.g. `["song","edit",{"bpm":105}]`.
-Responses are JSON objects; check `error` before continuing. Sessions and
-immutable named snapshots persist in `soundloop.sqlite` in the working directory.
-Use trusted local clients only: `load` reads local files.
-
-Notes are `[startBeat, lengthBeats, midiPitch, velocity0to1]`. The end of
-the score cuts tails. Voices: keys, bass, kick, hat (unpitched). Edits merge
-objects, replace arrays and delete keys with null. Invalid edits roll back.
-This is a small mono synth, not a plugin host or a perceptual listening model.
-
 ## Native monitor (P3-A)
 
 `studio/audio/monitor-daemon.c` (vendored miniaudio 0.11.26, MIT-0/public domain) is a playback daemon: newline-JSON on stdin/stdout (`init load play pause seek loop swap gain mute status quit`; test aids `pump`, `stall`). Devices: `default` (WASAPI/CoreAudio/PipeWire-Pulse-ALSA), `null` (headless, real-time clocked; `--null` forces it), `offline` (deterministic, driven by `pump`); `transport.swap` takes `device` (default `SOUNDLOOP_MONITOR_DEVICE`, else `default`). `studio/audio/build.ts` compiles it with the toolchain from `plugins/build.ts` (cl.exe/gcc/clang), cached by digest; `SOUNDLOOP_NATIVE_MONITOR=0` disables it. `NativeTransport` (studio/transport.ts) drives it: play/pause/seek/setLoop/hotSwapRevision (bar-quantized, click-free)/solo/mute/status; host tools `transport.status|play|seek|loop|swap`. `monitor` and `--play` use it and fall back to aplay/paplay/ffplay. Offline `bounce` never touches it. Solo/mute auditions layer over the authored flags: audition mutes add to authored mutes (never lift them), a non-empty audition solo list replaces authored solos while active, and clearing restores the authored mix. `monitor` opens the native transport before its first render (a failed open does not render twice). A head with a different tempo/meter map restarts the transport: loop and play are re-established and the playhead returns to `fromBar`; the solo/mute audition carries over. Same-timing heads hot-swap on the bar and keep the playhead.
