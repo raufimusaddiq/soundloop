@@ -28,7 +28,10 @@ file, and package the handoff.
    `alignment.lagFrames` should be 0; `crest`, `transients` and `evidence`
    show peak and transient loss and sustained limiting with each rule's
    threshold. These warnings are advisory: audition the listed windows and
-   decide whether the density serves the brief.
+   decide whether the density serves the brief. Allow at least 31 samples
+   of lookahead for the full true-peak detector (1 ms is enough at 48 kHz).
+   Zero lookahead limits sample peaks only. Track and bus limiters do not
+   receive the final master trim. Check the actual output of each path.
 3. Stems: include returns separately (`tap` a return id), render in full
    routing context, sum at the pre-master tap; verify alignment against the
    pre-master sum with `compare`. Use the same `untilFrame` across all
@@ -66,6 +69,14 @@ file, and package the handoff.
    plugin-free recall). Reopen with local `unpack <bundle.json>`; verify on
    import; report missing assets by hash; never bundle plugin binaries
    implicitly.
+
+## Cross-playback check
+
+Compare `master.mastering.monoTones.premaster` and `.master` along with
+gain reduction. Compare the same note at matched levels before attributing
+a change to mastering. A gain increase alone can raise absolute levels. Run the [mix playback checks](mix.md#one-master-across-playback-systems)
+on the final WAV. Verify encoded copies separately. A true-peak pass gives
+file headroom evidence; record physical listening separately.
 
 ## Stopping conditions
 

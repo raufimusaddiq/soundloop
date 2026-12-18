@@ -5,22 +5,39 @@ two-bar preview.
 
 ## Inputs
 
-- Brief or reference (genre, tempo, mood, length).
-- Session or project to open; `describe` output for available operations.
-- Inventory from `packages` (search the host registry; `engine` lists local UAPMD binaries).
-- `schema` output for exact score and `script` return fields; `describe`'s `music` section for helper signatures.
+- Brief or reference (genre, tempo, mood, length) and what external material,
+  downloads, scans or installs it authorizes.
+- Cold-start capability discovery: `describe` (tool input schemas, including
+  optional `query?` and required `session` fields, `music` helpers and local
+  CLI commands), `guide` and `guide instruments`, `workflow`, `lab`,
+  `device {}`, `patches` and, only when authorized, `packages`.
+- Session or project to open; `schema` output for exact score and `script`
+  return fields; `describe`'s `music` section for helper signatures.
 
 ## Tool calls
 
 1. Open/attach the session; read the score and head revision with `read` (omit
    `revision` for head; it returns `{revision, score}`).
-2. Check inventory with `packages`; install pinned artifacts with `install`,
-   then lock them with `ensure` (offline afterwards; report gaps, do not guess).
-   Use `lab` to check for CLAP and VST3 hosts. LV2 is discovery-only. `plugins.list`/
-   `plugins.describe` query the host-configured scan inventory (roots come from
-   host config such as `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins`
-   command, never path arguments). Otherwise use stock devices from `device`
-   or custom `dsl` sources checked with `dsl`.
+2. Discover instruments before arranging, native first. Run `capabilities`, `guide instruments`,
+   `lab`, `patches` and `device {}`. Prefer modeled `dsl` patches
+   (`patches`/`patch`), then generated SFZ presets on `stock.multisampler`
+   (`stock.keys`, `stock.kit`, `stock.strings`, `stock.winds`,
+   `stock.brass`) or inline SFZ using `gen/` samples, then custom `dsl`/
+   `generate`. `stock.strings`, `stock.winds` and `stock.brass` are generated
+   SFZ instruments, not recorded orchestral banks; test them with `probe`
+   before claiming any quality. See [sound design](sound-design.md) for valid
+   SFZ examples.
+   Only when the brief or user authorizes external material: check `packages`
+   (searches the host-configured registry via `SOUNDLOOP_REGISTRY`; an empty
+   result is not proof that no library exists locally), `install` pinned
+   artifacts, then lock them with `ensure`; `samples` searches only imported
+   project assets. Use `lab` before relying on a plugin: installed native hosts,
+   scanned inventory and supported entries are separate facts. CLAP and VST3
+   need their native hosts; VST3 without its host and all LV2 entries are
+   discovery-only. `plugins.list`/`plugins.describe` query the host-configured
+   inventory (roots come from `SOUNDLOOP_PLUGIN_PATH` or the local
+   `scan-plugins` command, never agent path arguments). Do not scan, install,
+   download or request outside setup unrequested; report gaps instead.
 3. Set tempo and meter on the score. Bars start at 1; 960 ticks per quarter;
    ranges exclude the end. For variable timing supply `tempoMap` and
    `meterMap` at creation or replace either array with `edit` or `script`.
@@ -74,11 +91,27 @@ two-bar preview.
 ## Stopping conditions
 
 - Preview renders, measurements are sane, notes are editable → done.
-- Missing package or capability → report the gap (IDs, versions), stop.
+- Missing package or capability → report the gap (IDs, versions), stop;
+  do not install, scan or substitute outside the brief.
+- Preset, pack or plugin is present but untested → availability only; probe
+  before treating it as usable, and never equate `ready` with taste.
 - Two motifs both fit the brief → keep both, audition, do not over-tune.
+
+## Paths
+
+Host state defaults to `.soundloop/` (or `$SOUNDLOOP_HOME`): sessions in
+`sessions/<id>`, digest assets in `sessions/<id>/assets/<sha256>`, exports in
+`sessions/<id>/exports/`, packages in `packages/`, plugin inventory in
+`plugins/inventory.json`, native hosts in `plugins-build/` and presets in
+`presets/`. Resolve an export with `artifact-path SESSION ARTIFACT_ID`. MCP
+takes IDs; local `new`, `import`, `unpack`, `scan-plugins` and
+`artifact-path` take paths. Local `import` reads SFZ with its relative samples;
+`sfz.import` accepts text referencing project hashes or `gen/` samples.
+Use the local `soundfont-list` and `soundfont-import` commands for SF2/SF3.
 
 ## Outputs
 
+- Instrument choice and why it was native or explicitly authorized external.
 - Editable pattern/clip IDs and the motif's musical description in ticks and
   bars (e.g. "bar 9 starts at frame 720000 at 128 BPM/48 kHz").
 - Two-bar preview WAV ID plus its `inspect` measurements.

@@ -48,7 +48,7 @@ export class BandMeter {
     }
   }
 
-  finish() {
+  finish(gainDb = 0) {
     if (!this.done) {
       const partial = this.cursor > TONE_WIN / 2
       for (const c of this.buffer) c.fill(0, this.cursor)
@@ -60,10 +60,11 @@ export class BandMeter {
       this.done = true
     }
     const total = this.powers.reduce((a, b) => a + b, 0)
+    const scale = gainDb === 0 ? 1 : 10 ** (gainDb / 10)
     return this.powers.map((p, i) => ({
       loHz: this.bins[i - 1] ?? 0, hiHz: this.bins[i] ?? this.sr / 2,
       share: total ? round(p / total) : null,
-      rmsDbfs: total ? powerDb(this.energy / (2 * this.frames) * p / total) : null,
+      rmsDbfs: total ? powerDb(this.energy * scale / (2 * this.frames) * p / total) : null,
     }))
   }
 }

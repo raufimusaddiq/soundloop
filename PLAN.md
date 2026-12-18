@@ -60,14 +60,15 @@ Implementation uses strict TypeScript on Bun. `bun run soundloop describe`
 lists the currently connected operations; the signatures below are design
 targets. See README for native integration and verification limits.
 
-**Delivery status:** plugin hosting is delivered CLAP-only; VST3/LV2 detection
-reports `UNSUPPORTED` until a C++ toolchain / `lilv` is available. Custom DSP
-is delivered via `dsl` (in-process WASM) with the `patches` reference library,
-not the declarative `patch` graph or FAUST front-end below. `bus` entities work
-in full scores and in `edit`/`script` transactions. Genre palettes and
-template songs were removed at the producer's request; the taste guide is
-principles-only. See `IMPROVEMENTS.md` Status for done/partial/deferred items
-and the pending six-brief rerun + producer listening review.
+**Delivery status:** See [the reference](REFERENCE.md#capabilities-and-limits)
+for current plugin, platform and runtime support. Custom DSP runs as
+in-process WebAssembly. The FAUST front end, worker isolation for custom DSP
+and a hosted package catalog remain proposals. Genre palettes and song
+templates were intentionally removed.
+
+**Acceptance still to verify:** rerun the six producer briefs with fresh
+agents and conduct a producer listening review. Track render benchmarks
+separately from correctness checks.
 
 Run `bun run test:tear` for the local models without audio playback. The
 separate `bun run render` demo uses PsychoScript for the score,

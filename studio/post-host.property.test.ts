@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
+import { mkdirSync, writeFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { expect, test } from "bun:test"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
@@ -455,4 +455,68 @@ test("invalid delivery requests fail before publishing files or moving head", as
     const head = importAsset(project, bytes, {}, project.head(), "foreign-asset")
     await expect(call("asset.adopt", { audio: sha256(bytes), base: head, requestId: "adopt-foreign" })).rejects.toThrow()
   } finally { cleanup() }
+})
+
+test("mix, master, translation and review expose tone checks through MCP", async () => {
+  const { call, revision, cleanup } = await sessionForTest(`return {
+    version:1,bpm:120,tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
+    patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:3500,pitch:84,velocity:100}]}],
+    devices:[{id:"v",type:"dsl",source:"function voice(v,p,s,d){return 0.3*Math.sin(6.283185*v.freq*v.age)*v.gate}"}],
+    chains:[{id:"c",owner:"lead",order:["v"]}]
+  }`)
+  try {
+    expect(await call("mix")).not.toHaveProperty("monoTones")
+    const mix = await call("mix", { monoTones: true })
+    expect(mix).toMatchObject({ monoTones: { sampleRate: 48000 }, nodes: [{ id: "lead", monoTones: { sampleRate: 48000 } }] })
+    const master = await call("master", { base: revision, requestId: "test-tones", targetLufs: -18 })
+    expect(master).toMatchObject({ committed: true, mastering: { monoTones: {
+      premaster: { sampleRate: 48000 }, master: { sampleRate: 48000 },
+    } } })
+    await call("preflight")
+    const { id: audio } = await call("bounce")
+    const basic = await call("translation", { audio })
+    expect(basic.profiles).toContainEqual(expect.objectContaining({ name: "mono", monoTones: expect.any(Object) }))
+    const detailed = await call("translation", { audio, detailed: true })
+    expect(detailed.profiles).toContainEqual(expect.objectContaining({ name: "phone", truePeakDbtp: expect.any(Number) }))
+    const review = await call("review", { audio, detailed: true, textOnly: true })
+    expect(review.translation).toMatchObject({ profiles: detailed.profiles })
+  } finally {
+    cleanup()
+  }
+})
+
+test("host plan and default bounce retain the final tap of a long custom impulse", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sl-custom-ir-"))
+  try {
+    const sl = new Soundloop(root)
+    const sr = 48000
+    const ir = new Float32Array(sr * 6)
+    ir[ir.length - 1] = 1
+    const bytes = encodeWav([ir], sr)
+    const hash = sha256(bytes)
+    const session = sl.sessions.create({
+      version: 1, bpm: 120,
+      patterns: [{ id: "p", length: 240, notes: [{ id: "n", at: 0, duration: 120, pitch: 60, velocity: 100 }] }],
+      tracks: [{ id: "t", name: "Test", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] }],
+      assets: [{ id: hash, hash, meta: { role: "ir" } }],
+      devices: [
+        { id: "click", type: "dsl", params: {}, source: "function voice(v,p,s,d){return v.age<0.001?0.3*v.gate:0}" },
+        { id: "ir", type: "stock.convolver", asset: hash, params: { mix: 1, preDelayMs: 0 } },
+      ],
+      chains: [{ id: "chain", owner: "t", order: ["click", "ir"] }],
+    })
+    const dir = sl.sessions.attach(session).dir
+    mkdirSync(join(dir, "assets"), { recursive: true })
+    writeFileSync(join(dir, "assets", hash), bytes)
+    const plan = await sl.call("plan", { session }) as { frames: number, tailFrames: number }
+    expect(plan.tailFrames).toBe(ir.length + 512)
+    const graph = await sl.call("graph", { session }) as { nodes: { id: string, tailMs: number }[] }
+    expect(graph.nodes.find(n => n.id === "t")!.tailMs).toBeCloseTo(plan.tailFrames * 1000 / sr, 6)
+    const result = await sl.call("bounce", { session }) as { frames: number, id: string }
+    expect(result.frames).toBe(plan.frames)
+    const audio = decodeWav(readFileSync(join(dir, "exports", result.id + ".wav")))
+    expect(Math.max(...audio.channels[0].subarray(ir.length + 510).map(Math.abs))).toBeGreaterThan(.01)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

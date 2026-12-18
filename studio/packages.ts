@@ -35,7 +35,7 @@
 //  * A real directory (or file) at <id>/<version> is never replaced, on any platform.
 import { createHash, randomUUID } from "node:crypto"
 import { readFileSync, readdirSync } from "node:fs"
-import { mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, stat, readFile, readlink, readdir, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import { basename, dirname, join, relative, resolve } from "node:path"
 
 export interface PackageVersion {
@@ -240,16 +240,19 @@ export class Packages {
     let ids: string[]
     try { ids = await readdir(this.#cache) } catch { return out }
     for (const id of ids) {
-      if (id.startsWith(".")) continue
+      if (!ID.test(id)) continue
       let versions: string[]
       try { versions = await readdir(join(this.#cache, id)) } catch { continue }
       for (const version of versions) {
+        if (!VERSION.test(version)) continue
         try {
           const ptr = join(this.#cache, id, version)
           const hex = await this.#pointerRead(async () => {
             const h = basename(await readlink(ptr))
             if (!INTEGRITY.test(`sha256-${h}`)) return null
-            await readFile(join(ptr, ARTIFACT)) // the pointer must resolve
+            // Discovery checks the pointer without reading a whole sample bank.
+            // ensure/read still verify pinned bytes before use.
+            if (!(await stat(join(ptr, ARTIFACT))).isFile()) return null
             return h
           })
           if (hex !== null) out.push({ id, version, hash: `sha256-${hex}` })

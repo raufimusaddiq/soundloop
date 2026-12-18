@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { pinPatchRef } from "../dsp/device.ts"
+import { convolverInputs, instrumentInputs, samplerInputs, tableInputs } from "../library.ts"
+import { validateMix } from "../mixer.ts"
 import { canonical, type EditInput, type Project } from "../project.ts"
 import type { Device, Score } from "../types.ts"
 import { PluginError } from "./protocol.ts"
@@ -17,8 +19,13 @@ const sha256Bytes = (bytes: Uint8Array): string => createHash("sha256").update(b
 export interface PresetDevice {
   type: string
   params: Record<string, unknown>
+  asset?: string
   source?: string
   patch?: string
+  preset?: string
+  pack?: string
+  sfz?: string
+  tables?: Device["tables"]
   plugin?: string
   version?: string
   state?: string
@@ -52,6 +59,11 @@ function extractDevice(project: Project, device: Device): PresetDevice {
   // A built-in reference is saved as the exact source it renders now, like a committed device.
   const d = pinPatchRef(device)
   const out: PresetDevice = { type: d.type, params: structuredClone(d.params ?? {}) }
+  if (d.asset !== undefined) out.asset = d.asset
+  if (d.preset !== undefined) out.preset = d.preset
+  if (d.pack !== undefined) out.pack = d.pack
+  if (d.sfz !== undefined) out.sfz = d.sfz
+  if (d.tables !== undefined) out.tables = structuredClone(d.tables)
   if (d.type === "dsl") {
     if (typeof d.source === "string") out.source = d.source
     else if (typeof d.patch === "string") out.patch = d.patch
@@ -185,6 +197,28 @@ export interface ApplyPresetOptions {
   inventoryPath?: string
   trustedRoots?: string[]
   validateCandidate?: (score: Score) => void
+  /** Verified artifact bytes for a locked instrument pack (host package cache). */
+  sampleRate?: number
+  readPack?: (lock: { id: string; version: string; hash: string }) => Uint8Array
+}
+
+function verifyAppliedDependencies(
+  project: Project,
+  base: string,
+  score: Score,
+  device: Device,
+  readPack: ApplyPresetOptions["readPack"],
+  rate: number,
+): void {
+  if (device.type === "stock.multisampler") {
+    instrumentInputs(project, base, rate, readPack, [device], score.packages)
+  } else if (device.type === "stock.sampler") {
+    samplerInputs(project, base, rate, [device])
+  } else if (device.type === "stock.convolver") {
+    convolverInputs(project, base, rate, undefined, [device])
+  } else if (device.type === "dsl") {
+    tableInputs(project, base, [device])
+  }
 }
 
 function verifyPresetBinaryPin(
@@ -262,8 +296,13 @@ export function applyPreset(
     id: existing.id,
     type: rec.device.type,
     params: structuredClone(rec.device.params) as Device["params"],
+    ...(rec.device.asset !== undefined ? { asset: rec.device.asset } : {}),
     ...(rec.device.source !== undefined ? { source: rec.device.source } : {}),
     ...(rec.device.patch !== undefined ? { patch: rec.device.patch } : {}),
+    ...(rec.device.preset !== undefined ? { preset: rec.device.preset } : {}),
+    ...(rec.device.pack !== undefined ? { pack: rec.device.pack } : {}),
+    ...(rec.device.sfz !== undefined ? { sfz: rec.device.sfz } : {}),
+    ...(rec.device.tables !== undefined ? { tables: structuredClone(rec.device.tables) } : {}),
     ...(rec.device.plugin !== undefined ? { plugin: rec.device.plugin } : {}),
     ...(rec.device.version !== undefined ? { version: rec.device.version } : {}),
     ...(effectivePin !== undefined ? { binaryDigest: effectivePin } : {}),
@@ -274,6 +313,9 @@ export function applyPreset(
     ...score,
     devices: (score.devices ?? []).map((d) => (d.id === existing.id ? merged : d)),
   }
+  const errors = validateMix(candidate)
+  if (errors.length) throw Object.assign(Error(errors.join("; ")), { code: "INVALID_MIX" })
+  verifyAppliedDependencies(project, input.base, score, merged, opts.readPack, opts.sampleRate ?? 48000)
   opts.validateCandidate?.(candidate)
   verifyAndStorePresetState(project, rec.name, rec.device)
   const revision = project.edit({

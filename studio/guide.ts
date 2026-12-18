@@ -2,6 +2,18 @@
 // filesystem access, reference audio or genre-specific defaults.
 import { closest, recoverable } from "./errors.ts"
 export const topics = {
+  instruments: {
+    question: "Which sounds are available here, including synths, percussion, SFZ samples, effects and plugins?",
+    actions: [
+      'Start with capabilities. Search by sound or role (bass, drums, pad, guitar, delay). Add session to find project assets. Test a suitable candidate; do not assume a default style.',
+      "Use patches to search modeled timbres. Use device stock.multisampler for generated SFZ presets. Generated sounds are not recordings.",
+      'Example probe: {"session":"ID","chain":[{"id":"test","type":"stock.multisampler","preset":"stock.keys","params":{}}],"textOnly":true}. Test the intended pitches and velocities.',
+      "For authorized samples, import a local SFZ with its WAV/FLAC files or use a verified instrument-pack lock. Local SF2/SF3 conversion selects a bank and program; inspect warnings.",
+      "Use external plugins only when allowed. No scan means unknown availability. Verify a selected instrument with probe before composing.",
+    ],
+    evidence: "A catalog match is a candidate. Look for note triggers, non-silent levels, expected range and warnings in probe.",
+    tools: ["capabilities", "patches", "device", "packages", "samples", "ensure", "plugins.list", "probe"],
+  },
   restoration: {
     question: "Is there unwanted noise in a recording, and what would cleanup remove?",
     actions: [
@@ -25,8 +37,8 @@ export const topics = {
   plugins: {
     question: "Which devices can this host actually run?",
     actions: [
-      "Check lab.plugins.installed before use. CLAP and VST3 run in separate native workers. LV2 is discovery only. Only use external devices when permitted.",
-      "Use plugins.scan then plugins.list. Select a supported ID and inspect parameter IDs with plugins.describe. Pin binaryDigest; plugin paths stay on the host.",
+      "Check lab.plugins.inventoryState and installed before use. An invalid inventory must be rebuilt. A verified digest does not guarantee playback. CLAP and VST3 run in separate native workers. LV2 is discovery only. Only use external devices when permitted.",
+      "Check plugins.list first. Use plugins.scan only when authorized. Select a supported ID and inspect parameter IDs with plugins.describe. Pin binaryDigest; plugin paths stay on the host.",
       "Capture settings with plugins.state. For repeatable handoff, freeze the track and compare the result before packing. A scan does not prove deterministic playback.",
     ],
     evidence: "Check the current inventory, native hosts and ensure results. A .dawproject cannot reproduce arbitrary third-party device state; include stems.",
@@ -51,7 +63,7 @@ export const topics = {
       "Vary one control at a time. Inspect DC and peak before preview gain. Use whiteNoise() for centered excitation; legacy noise() is negative-only.",
     ],
     evidence: "probe.harmonics, probe.integrity and timbre.tracks. Unknown pitch is not a failed instrument.",
-    tools: ["lab", "dsl", "probe", "timbre"],
+    tools: ["capabilities", "device", "patches", "lab", "dsl", "probe", "timbre"],
   },
   performance: {
     question: "Do the attacks, sustains and releases support the phrase?",
@@ -97,9 +109,9 @@ export const topics = {
   spatial: {
     question: "Can the foreground, room and distant layers be distinguished?",
     actions: [
-      "Set direct versus reflected level and arrival time separately. Test early paths with reflect and an impulse; use a wet return for the tail.",
+      "Set direct versus reflected level and arrival time separately. Use stock.reverb erMix for early reflections and decayS for the late field. Test early paths with reflect and an impulse; use a wet return for the tail.",
       "Compare first arrival, C80 early/late balance and center time in probe.impulseResponse. On a mix use contribution.depth and hearing.spatial instead of guessing source distance.",
-      "Check return audibility in a sparse gap and under the full mix. Remove the return node for A/B; bypassing a wet insert may expose dry audio. stock.delay.time accepts milliseconds or divisions such as 1/8, 1/8. or 3/16.",
+      "Check return audibility in a sparse gap and under the full mix. Test centered and one-sided impulses for echo placement. Inspect the last decay before accepting a fixed render end. Remove the return node for A/B; bypassing a wet insert may expose dry audio. stock.delay.time accepts milliseconds or divisions such as 1/8, 1/8. or 3/16.",
       "Compare stereo and mono. High correlation can be intentional; investigate cancellation before increasing width.",
     ],
     evidence: "Return level, residual by frequency, mono change and tail decay. No fixed stereo target.",
@@ -110,11 +122,12 @@ export const topics = {
     actions: [
       "Inspect mix over the specific passage. Band leaders show strong taps, not additive shares of the master. Check overlapping tracks with masking.",
       "Compare aMaskedByB against bMaskedByA. For simultaneous risk test register or balance; for forward-only risk test spacing and decay. Listen to the same window when possible.",
+      "For speaker breakup, run translation with detailed:true on the same passage. Compare per-channel tones and true peaks with the mono fold-down. Use mix with monoTones:true on that range. Compare the same note across taps and master.mastering.monoTones; confirm candidates with contribution. A playback filter cannot predict hardware distortion.",
       "For a narrow peak compare nearby notes, then adjust excitation or resonance upstream. Check tuning, phase and timing before applying broad EQ.",
       "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first. master.mastering reports crest and transient loss, sustained limiting and the premaster/master alignment it measured.",
     ],
     evidence: "Level, overlapping bands, signed master changes, transients and translation. Do not equalize to a prescribed spectrum.",
-    tools: ["mix", "masking", "phase", "transients", "contribution", "master"],
+    tools: ["mix", "masking", "phase", "transients", "translation", "contribution", "master"],
   },
   evaluation: {
     question: "What changed at the listener's output, and does it serve the brief?",
@@ -167,6 +180,7 @@ export const topics = {
 }
 
 export function guide(topic?: string) {
+  if (topic === "samples") topic = "instruments"
   if (topic === undefined) return {
     topics: Object.entries(topics).map(([topic, t]) => ({ topic, question: t.question, tools: t.tools })),
     use: "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results.",

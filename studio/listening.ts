@@ -1,13 +1,14 @@
 // Bar-aligned production checks. Score positions are facts; levels are
 // measurements. Coincident notes and spectral overlap do not prove audibility.
-import { magnitudes } from "./perception.ts"
+import { MONO_TONE_METHOD, MonoToneMeter } from "./mono-tones.ts"
+import { magnitudes, TruePeakMeter } from "./perception.ts"
 import { EarBank, Masker, MaskingEvidence } from "./hearing.ts"
 import { barAtTick, barStartTick, bpmAtTick, expandScore, isQuietSection, MAX_TRACKS, PPQ, scoreFrameToTick, scoreTickToFrame, sectionAtBar, tickToFrame } from "./score.ts"
 import { clipSpan } from "./audioclip.ts"
 import { dslSourceOf } from "./mixer.ts"
 import { isNoteRamp, type Score } from "./types.ts"
 import { closest, recoverable } from "./errors.ts"
-import { disclose, INTENT_HELP, judge, parseIntent, rulesFor, warningText, type Intent, type RuleEvidence, type RuleId } from "./rules.ts"
+import { disclose, INTENT_HELP, judge, parseIntent, RULES, rulesFor, warningText, type Intent, type RuleEvidence, type RuleId } from "./rules.ts"
 
 const BAR = 4 * PPQ
 const round = (x: number) => Math.round(x * 100) / 100
@@ -60,6 +61,20 @@ function filter(c: Float32Array, sr: number, hz: number, high: boolean) {
   return out
 }
 
+// Stateful block of the same two-pole low-pass, for bounded streaming measurements.
+function lowpassStep(sr: number, hz: number, q: number) {
+  const w = 2 * Math.PI * hz / sr
+  const cos = Math.cos(w), alpha = Math.sin(w) / (2 * q)
+  const b = (1 - cos) / (2 * (1 + alpha))
+  const a1 = -2 * cos / (1 + alpha), a2 = (1 - alpha) / (1 + alpha)
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0
+  return (x: number) => {
+    const y = b * (x + 2 * x1 + x2) - a1 * y1 - a2 * y2
+    x2 = x1; x1 = x; y2 = y1; y1 = y
+    return y
+  }
+}
+
 export const profiles = {
   original: { mono: false, highPassHz: 0, lowPassHz: 0 },
   mono: { mono: true, highPassHz: 0, lowPassHz: 0 },
@@ -86,8 +101,12 @@ export function listenWindow(ch: Float32Array[], sr: number, fromFrame: number, 
   const start = Math.max(0, fromFrame - Math.round(sr / 5))
   let signal = ch.map(c => c.subarray(start, untilFrame))
   const { mono, highPassHz, lowPassHz } = profiles[profile as Profile]
-  if (mono && ch.length === 2)
-    signal = [Float32Array.from(signal[0], (v, i) => (v + signal[1][i]) / 2)]
+  if (mono && ch.length === 2) {
+    const [l, r] = signal
+    const sum = new Float32Array(l.length)
+    for (let i = 0; i < sum.length; i++) sum[i] = (l[i] + r[i]) / 2
+    signal = [sum]
+  }
   if (highPassHz) signal = signal.map(c => filter(c, sr, highPassHz, true))
   if (lowPassHz && lowPassHz < sr / 2) signal = signal.map(c => filter(c, sr, lowPassHz, false))
   return { signal, offset: fromFrame - start, start }
@@ -267,28 +286,174 @@ export function transients(score: Score, ch: Float32Array[], sr: number, track: 
     method: "WAV contrast at scheduled onsets, including other simultaneous sounds. Null means silence or incomplete context." }
 }
 
-export function translation(ch: Float32Array[], sr: number, fromFrame: number, untilFrame: number) {
+type ToneReport = ReturnType<MonoToneMeter["report"]>
+type ChannelTones = { left: ToneReport, right: ToneReport }
+type MonoBassReport = {
+  lowPassHz: number, originalDbfs: Level, monoDbfs: Level, lossDb: Level,
+  cancelled: boolean, minimumBassDbfs: number, evidence: RuleEvidence,
+}
+type ProfileResult = {
+  name: string, mono: boolean, highPassHz: number, lowPassHz: number,
+  rmsDbfs: Level, levelChangeDb: Level, warning: string | null, evidence: RuleEvidence,
+  samplePeakDbfs?: Level, samplePeakFrame?: number | null, truePeakDbtp?: Level, crestDb?: Level,
+  monoTones?: ToneReport & { channels?: ChannelTones }, monoBass?: MonoBassReport,
+}
+
+/** Unmatched per-profile RMS for every call. Default mode runs one mono tone
+ *  analysis reused by original; detailed mode adds true/sample peaks, crest and
+ *  per-profile tones, with left/right channel tones on stereo profiles. */
+function* translationSteps(ch: Float32Array[], sr: number, fromFrame: number, untilFrame: number, detailed: boolean) {
+  if (fromFrame >= untilFrame) throw Error("Expected a nonempty playback range")
   const original = rms(ch, fromFrame, untilFrame)
-  const results = Object.entries(profiles).map(([name, spec]) => {
-    let sum = 0
-    if (fromFrame >= untilFrame) throw Error("Expected a nonempty playback range")
+  let monoReport: ToneReport | undefined
+  let originalChannels: ChannelTones | undefined
+  const results: ProfileResult[] = []
+  for (const [name, spec] of Object.entries(profiles)) {
+    const stereo = detailed && !spec.mono && ch.length === 2
+    const meters = detailed ? Array.from({ length: spec.mono ? 1 : ch.length }, () => new TruePeakMeter()) : []
+    // Reuse the mono analysis for original's mono average.
+    const averageTone = name === "mono" || (detailed && name !== "original") ? new MonoToneMeter(sr, fromFrame) : null
+    const leftTone = stereo ? new MonoToneMeter(sr, fromFrame) : null
+    const rightTone = stereo ? new MonoToneMeter(sr, fromFrame) : null
+    let sum = 0, samplePeak = 0, peakFrame: number | null = null
     for (let at = fromFrame; at < untilFrame; at += sr * 8) {
       const end = Math.min(at + sr * 8, untilFrame)
+      if (at > fromFrame) yield
       const { signal, offset } = listenWindow(ch, sr, at, end, name)
-      for (const c of signal) for (let i = offset; i < c.length; i++) sum += c[i] * c[i]
+      // Filter lead-in is context, never part of this measurement.
+      const block = signal.map(c => c.subarray(offset))
+      averageTone?.push(block)
+      if (leftTone && rightTone) {
+        leftTone.push([block[0]])
+        rightTone.push([block[1]])
+      }
+      if (!detailed) {
+        for (const c of block) for (let i = 0; i < c.length; i++) sum += c[i] * c[i]
+        continue
+      }
+      for (const [index, c] of block.entries()) {
+        meters[index].push(c)
+        for (let i = 0; i < c.length; i++) {
+          const v = c[i]
+          sum += v * v
+          const a = Math.abs(v)
+          if (a > samplePeak) {
+            samplePeak = a
+            peakFrame = at + i
+          }
+        }
+      }
     }
     const level = db(sum / (untilFrame - fromFrame) / (spec.mono ? 1 : ch.length))
     const levelChangeDb = delta(original, level)
     const cancelled = original !== null && level === null
     const evidence = cancelled ? { ...judge("translation.cancelled", null, true) } : judge("translation.loss", levelChangeDb)
-    return { name, ...spec, rmsDbfs: level, levelChangeDb,
+    const result: ProfileResult = { name, ...spec, rmsDbfs: level, levelChangeDb,
       warning: cancelled ? "Signal cancelled" :
         evidence.status === "warn" ? (name === "mono"
           ? "Large mono loss; check stereo cancellation" : "Large filtered loss; compare transients and bass harmonics on this profile") : null,
       evidence }
-  })
-  return { fromFrame, untilFrame, profiles: results, method: "Unmatched RMS; approximate playback filters, not hardware measurements",
+    if (detailed) {
+      const samplePeakDbfs = db(samplePeak ** 2)
+      result.samplePeakDbfs = samplePeakDbfs
+      result.samplePeakFrame = peakFrame
+      result.truePeakDbtp = db(Math.max(...meters.map(m => m.finish())) ** 2)
+      result.crestDb = delta(level, samplePeakDbfs)
+    }
+    if (name === "mono") {
+      monoReport = averageTone!.report()
+      result.monoTones = monoReport
+    } else if (detailed && name !== "original") {
+      const average = averageTone!.report()
+      result.monoTones = stereo
+        ? { ...average, channels: { left: leftTone!.report("Left channel"), right: rightTone!.report("Right channel") } }
+        : average
+    }
+    if (name === "original" && stereo) originalChannels = { left: leftTone!.report("Left channel"), right: rightTone!.report("Right channel") }
+    results.push(result)
+  }
+  const minimumBassDbfs = RULES["translation.monoBass"].minimumSignalDbfs ?? -60
+  const lowPassHz = 120
+  let monoBass: MonoBassReport
+  if (ch.length !== 2) {
+    monoBass = { lowPassHz, originalDbfs: null, monoDbfs: null, lossDb: null, cancelled: false,
+      minimumBassDbfs, evidence: { ...judge("translation.monoBass", null),
+        note: "Requires stereo input for a mono fold-down measurement." } }
+  } else {
+    // An eighth-order Butterworth keeps upper-mid cancellation out of
+    // the bass measurement. Folding the filtered pair preserves linearity.
+    const bassFilter = () => {
+      const section = (k: number) => lowpassStep(sr, lowPassHz, .5 / Math.cos((2 * k + 1) * Math.PI / 16))
+      const a = section(0), b = section(1), c = section(2), d = section(3)
+      return (v: number) => d(c(b(a(v))))
+    }
+    const lowLeft = bassFilter(), lowRight = bassFilter()
+    const frames = untilFrame - fromFrame
+    const lead = Math.max(0, fromFrame - Math.round(sr / 5))
+    // Warm the filters on the same 200 ms lead-in the window checks use,
+    // without counting it in the measurement.
+    for (let i = lead; i < fromFrame; i++) {
+      const l = ch[0][i], r = ch[1][i]
+      lowLeft(l); lowRight(r)
+    }
+    let originalPower = 0, monoPower = 0
+    for (let at = fromFrame; at < untilFrame; at += sr * 8) {
+      const end = Math.min(at + sr * 8, untilFrame)
+      if (at > fromFrame) yield
+      for (let i = at; i < end; i++) {
+        const l = ch[0][i], r = ch[1][i]
+        const fl = lowLeft(l), fr = lowRight(r), fm = (fl + fr) / 2
+        originalPower += fl * fl + fr * fr
+        monoPower += fm * fm
+      }
+    }
+    const originalDbfs = db(originalPower / (2 * frames))
+    const monoDbfs = db(monoPower / frames)
+    const rawLoss = originalPower > 0 && monoPower > 0 ? 10 * Math.log10(2 * monoPower / originalPower) : null
+    const lossDb = rawLoss === null ? null : round(rawLoss)
+    const gate = Math.max(minimumBassDbfs, (original ?? -Infinity) + RULES["translation.monoBass"].minimumRelativeDb)
+    const audible = originalPower / (2 * frames) >= 10 ** (gate / 10)
+    const cancelled = audible && monoDbfs === null
+    const evidence: RuleEvidence = !audible
+      ? { ...judge("translation.monoBass", null),
+        note: `Original bass ${originalDbfs === null ? "is silent" : `is ${originalDbfs} dBFS RMS`}, below the ${gate} dBFS level gate.` }
+      : cancelled
+        ? { ...judge("translation.monoBass", null, true),
+          note: `Original bass is ${originalDbfs} dBFS RMS, but mono bass cancels below the reporting floor.` }
+        : judge("translation.monoBass", rawLoss)
+    monoBass = { lowPassHz, originalDbfs, monoDbfs, lossDb, cancelled, minimumBassDbfs: gate, evidence }
+  }
+  const originalProfile = results.find(p => p.name === "original")!
+  if (monoReport) originalProfile.monoTones = originalChannels ? { ...monoReport, channels: originalChannels } : monoReport
+  const monoProfile = results.find(p => p.name === "mono")!
+  monoProfile.monoBass = monoBass
+  if (monoBass.evidence.status === "warn") {
+    const bassWarning = "Mono bass loss below 120 Hz; check polarity and stereo processing"
+    monoProfile.warning = monoProfile.warning ? `${monoProfile.warning}. ${bassWarning}` : bassWarning
+  }
+  return { fromFrame, untilFrame, profiles: results, monoBass,
+    method: "Unmatched RMS; approximate playback filters, not hardware measurements; mono bass compares the <120 Hz band separately from broadband RMS",
+    monoToneMethod: MONO_TONE_METHOD,
     rules: disclose(rulesFor("translation")) }
+}
+
+// Direct DSP consumers can use the synchronous API. The host yields between
+// chunks so long playback checks do not monopolize the event loop.
+export function translation(ch: Float32Array[], sr: number, fromFrame: number, untilFrame: number, detailed = false) {
+  const steps = translationSteps(ch, sr, fromFrame, untilFrame, detailed)
+  let step = steps.next()
+  while (!step.done) step = steps.next()
+  return step.value
+}
+
+export async function translationAsync(ch: Float32Array[], sr: number, fromFrame: number, untilFrame: number, detailed = false) {
+  const steps = translationSteps(ch, sr, fromFrame, untilFrame, detailed)
+  let step = steps.next()
+  while (!step.done) {
+    await new Promise<void>(resolve => setImmediate(resolve))
+    step = steps.next()
+  }
+  return step.value
 }
 
 /** Reporting floor for `phase` window levels, in dBFS: RMS 2^-24, i.e.

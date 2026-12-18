@@ -690,6 +690,14 @@ export function readInventory(path = defaultInventoryPath()): Inventory {
   if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.plugins)) {
     throw new Error(`invalid plugin inventory: ${path}`)
   }
+  for (const entry of parsed.plugins) {
+    if (!entry || typeof entry !== "object" ||
+      !["clap", "vst3", "lv2"].includes(entry.format) ||
+      !["instrument", "effect", "unknown"].includes(entry.kind) ||
+      !["ok", "unsupported"].includes(entry.status) ||
+      [entry.id, entry.name, entry.vendor, entry.path].some(x => typeof x !== "string" || x.includes("\0")))
+      throw Error("Invalid plugin inventory entry; scan plugins again")
+  }
   if (!Array.isArray(parsed.blocklist)) parsed.blocklist = []
   return parsed
 }

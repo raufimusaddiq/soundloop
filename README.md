@@ -12,15 +12,63 @@ From the repository root with [Bun](https://bun.sh) 1.4+:
 ```sh
 bun install
 bun run soundloop guide
+bun run soundloop guide instruments
 bun run soundloop workflow
+bun run soundloop describe
+bun run soundloop lab
 bun run soundloop help probe
 ```
+`describe` is the cold-start tool-capability map: it lists tools and input
+schemas (required fields and optional inputs such as `query?` and
+`session`), `music` helpers and local CLI commands. Start with `guide` and
+`guide instruments` instead of guessing names or assuming a library exists.
 
 Use `bun run soundloop <command>` or build `artifacts/soundloop` with
 `bun run build:cli`. For MCP, run `bun studio/cli.ts mcp` over stdio.
-Sessions live in `.soundloop/` by default. CLAP and VST3 processing require
-their [native hosts](REFERENCE.md#capabilities-and-limits); LV2 is discovery-only.
-Run `bun run soundloop lab` to check local availability.
+Sessions live in `.soundloop/` by default, or under
+`$SOUNDLOOP_HOME`: sessions in `sessions/<id>`, digest assets in
+`sessions/<id>/assets/<sha256>`, exports in `sessions/<id>/exports/`, packages
+in `packages/`, plugin inventory in `plugins/inventory.json`, native hosts in
+`plugins-build/` and presets in `presets/`. Resolve an export with
+`bun run soundloop artifact-path SESSION ARTIFACT_ID`. MCP takes IDs and
+assets, not paths; local-only `new`, `import`, `unpack`, `monitor`,
+`scan-plugins` and `artifact-path` accept paths.
+
+## Native-first workflow
+
+Choose instruments after discovering capabilities, not from memory. Read
+`capabilities` and `guide instruments`, then prefer what ships with Soundloop:
+modeled `dsl` patches (`patches`/`patch`) and generated SFZ presets
+`stock.keys`, `stock.kit`, `stock.strings`, `stock.winds` and
+`stock.brass` on `stock.multisampler`, or inline SFZ using built-in `gen/`
+samples. `stock.strings`, `stock.winds` and `stock.brass` are generated
+SFZ instruments, not recorded orchestral libraries. Probe register and
+velocity before claiming how they sound; presence is not tested quality.
+
+```json
+{"id":"kit","type":"stock.multisampler","preset":"stock.kit","params":{}}
+```
+
+```json
+{"id":"keys-inline","type":"stock.multisampler","params":{},"sfz":"<region> sample=gen/key_60_mid.wav lokey=0 hikey=127 pitch_keycenter=60 ampeg_release=0.25"}
+```
+
+Inline `gen/` names are generated samples, not filesystem paths; `#include` is
+rejected. Inline SFZ can reference imported sample IDs or hashes. Use
+`import SESSION file.sfz` locally or `sfz.import` for project-backed text.
+For SF2/SF3, use the [local conversion commands](REFERENCE.md#discover-instruments-before-arranging).
+
+Use external samples, banks, plugins or downloads only when the brief or user
+authorizes them. Do not scan plugins, install packages, download assets or ask
+for outside setup unrequested; report gaps (IDs and versions) instead.
+`packages` searches only the configured host registry (`SOUNDLOOP_REGISTRY`),
+not installed assets; an empty result does not prove local absence. `samples`
+searches project audio; `capabilities` with `session` lists SFZ mappings.
+
+Presence is not readiness. `lab.plugins.installed` reports host binaries,
+`inventoryState` distinguishes unscanned, invalid and scanned inventories and `supportedEntries` counts digest-verified candidates; confirm playback using `probe`. CLAP and VST3 need their [native hosts](REFERENCE.md#capabilities-and-limits);
+LV2 is discovery-only; VST3 without its host is discovery-only. `deliver.ready`
+and `status.ready` cover technical checks only, never taste or listening.
 
 Beyond scoring: `diagnose` and `denoise` inspect and clean WAV/asset IDs, and
 `asset.adopt` adds an exported take to the sample library. `encode` writes a
@@ -39,9 +87,16 @@ Produce one finished original track in Soundloop.
 Brief: [duration, style, mood, intended use, and any delivery constraints]
 
 Use Soundloop's MCP tools or `bun run soundloop` from the repo root.
-Start with guide, workflow and lab. Check tool schemas before guessing.
-Use PsychoScript for the score and custom DSP. Design original sounds;
-use external audio or plugins only if I ask for them.
+Cold start with capabilities, guide instruments, workflow, describe and lab.
+Check tool schemas and capabilities before guessing. Choose instruments
+native-first: modeled dsl patches and generated SFZ presets stock.keys,
+stock.kit, stock.strings, stock.winds, stock.brass or inline gen/ SFZ.
+These presets use generated samples. Probe
+and listen before claiming quality. Use PsychoScript for the score and
+custom DSP. Only when I authorize them, use external libraries, packs,
+samples, plugins or downloads; never scan, install or request outside
+setup unrequested. Report gaps instead. Availability is not readiness:
+separate present tools/assets from tested/usable ones.
 
 Decide what should stand out in each passage. Probe the main sounds across
 pitch and velocity. Write expressive parts, then use preflight and layers

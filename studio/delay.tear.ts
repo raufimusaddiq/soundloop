@@ -230,7 +230,7 @@ export const staticContract = test<StaticAct, undefined, { staticDelay: typeof s
     assert(Math.abs(m.echoAmp) > 0.5, "static-echo-level", `echo amplitude ${m.echoAmp}`)
     assert(m.secondRatio > 0.25 && m.secondRatio < 0.8, "feedback-decay",
       `second/first echo ratio ${m.secondRatio}`)
-    assert(Math.abs(m.pingL) > 0.5 && Math.abs(m.pingRFirst) < 1e-3 && Math.abs(m.pingR) > 0.2,
+    assert(Math.abs(m.pingL - m.echoAmp / 2) < 1e-5 && Math.abs(m.pingRFirst) < 1e-3 && Math.abs(m.pingR) > 0.1,
       "pingpong-channel-swap", `L@d=${m.pingL} R@d=${m.pingRFirst} R@2d=${m.pingR}`)
     assert(Math.abs(m.dry - 1) < 1e-9, "mix-zero-dry-only", `dry out ${m.dry}`)
     assert(Math.abs(m.mixedDry - 0.5) < 1e-6 && Math.abs(m.mixedEcho) > 0.4,

@@ -17,14 +17,14 @@
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
 import { buildChokeBus, createDevice, createScoreDevice, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
-import { compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
+import { automatedMax, compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, slowestBpm, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
-import { truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type Measure, type TapMetrics } from "./perception.ts"
-import { barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
+import { kWeightingCoefficients, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
+import { renderTempo, barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
 import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import {
@@ -34,6 +34,7 @@ import {
 } from "./block-cache.ts"
 import type { TableBinding } from "./dsp/tables.ts"
 import { audioKey, audioTrackEnd, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
+import { MonoToneMeter } from "./mono-tones.ts"
 import { BandMeter } from "./spectral.ts"
 import { multisamplerInstrument, planTriggers, type Instrument } from "./sfz.ts"
 import { DynamicsWindows, dynamicsPlan, type DynamicsTelemetry } from "./dynamics.ts"
@@ -157,7 +158,7 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   const errors = validateMix(score, pluginOpts)
   if (errors.length) throw new Error(errors.join("; "))
   checkPlugins(score, pluginOpts)
-  const graph = compileGraph(score, pluginOpts)
+  const graph = compileGraph(score, pluginOpts, options.irAssets)
   checkPluginPins(score, graph, pluginOpts)
   const tap = options.tap ?? "master"
   if (!graph.nodes.some((n) => n.id === tap)) throw new Error(`tap: missing node ${tap}`)
@@ -585,6 +586,7 @@ function buildStates(
     }
 
   const sendLanesBySend = sendLaneMap(score, bpm, sr)
+  const syncBpm = slowestBpm(score)
   const states = new Map<string, NodeState>()
   const noteFramesOf = (node: CompiledGraph["nodes"][number]): ScheduledNote[] => {
     const sourceDelay = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
@@ -660,8 +662,8 @@ function buildStates(
     for (const gd of node.inserts) {
       gdIds.push(gd.id)
       const delayHint = gd.type === "stock.delay"
-        ? { maxDelayMs: delayMaxMs(gd.params, bpm, gd.automation) }
-        : undefined
+        ? { maxDelayMs: delayMaxMs(gd.params, syncBpm, gd.automation) }
+        : gd.type === "stock.tape" ? { tapeLatencyMs: gd.latencyMs } : undefined
       const irCh = gd.type === "stock.convolver" ? (optionsIrAssets?.get(gd.id)) : undefined
       const msOpts = gd.type === "stock.multisampler" ? { instrument: instrumentFor.get(gd.id) ?? instruments?.get(gd.id), chokeBus } : undefined
       const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts, tables: tables?.get(gd.id) })
@@ -1018,17 +1020,7 @@ function delayMaxMs(
   automation: readonly Lane[] = [],
 ): number {
   const p = resolveParams("stock.delay", params as never)
-  const spec = describe("stock.delay")!.params.find((x) => x.name === "time")!
-  let maxMs = delayTimeMs(p.time, bpm)
-  for (const lane of automation) {
-    if (lane.parameter !== "time") continue
-    for (const pt of lane.points ?? []) {
-      if (!Number.isFinite(pt.value)) continue
-      const ms = mapLaneValue({ lane, spec, frames: [], cursor: 0 }, pt.value)
-      if (ms > maxMs) maxMs = ms
-    }
-  }
-  return maxMs
+  return automatedMax("stock.delay", "time", delayTimeMs(p.time, bpm), automation)
 }
 
 function stockEffectBytes(
@@ -1112,6 +1104,7 @@ function planMemory(
   blockCache?: BlockCache,
   blockCacheNodes = 0,
   blockCacheInserts = 0,
+  syncBpm = plan.bpm,
 ): RenderMemoryPlan {
   const perTapBytes = plan.frames * 8
   const cacheResidentBytes = cache?.residentBytes ?? 0
@@ -1128,7 +1121,7 @@ function planMemory(
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
   const sampleBytes = estimateSampleBytes(samples)
   const streamBytes = streamMetrics ? estimateTapMetricsBytes(tapIds.length, plan.sampleRate, plan.frames) : 0
-  const devices = estimateDeviceMemory(graph, plan.sampleRate, plan.bpm, plugins)
+  const devices = estimateDeviceMemory(graph, plan.sampleRate, syncBpm, plugins)
   // Per-window dynamics telemetry: a few bytes per window for every compressor/limiter insert.
   const dynamicsDevices = graph.nodes.reduce((n, node) => n + node.inserts.filter(gd => gd.type === "stock.compressor" || gd.type === "stock.limiter").length, 0)
   const dynamicsBytes = dynamicsDevices * DynamicsWindows.bytes(dynamicsPlan(plan.frames, plan.sampleRate))
@@ -1226,7 +1219,7 @@ function prepareRender(
   const basePlan = bouncePlan(score, options)
   const sr = basePlan.sampleRate
   const pluginOpts = { ...options.plugins, sampleRate: sr }
-  const graph = compileGraph(score, pluginOpts)
+  const graph = compileGraph(score, pluginOpts, options.irAssets)
   const nodeById = new Map(graph.nodes.map((n): [string, GraphNode] => [n.id, n]))
   const primary = basePlan.tap
   const tapIds = [...new Set([primary, ...extraTaps])]
@@ -1266,9 +1259,10 @@ function prepareRender(
       blockCache = undefined
     }
   }
+  const syncBpm = slowestBpm(score)
   const memoryFor = (bc: BlockCache | undefined): RenderMemoryPlan => planMemory(
     graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics, bc,
-    blockCacheNodes, blockCacheInserts,
+    blockCacheNodes, blockCacheInserts, syncBpm,
   )
   const bypassBlockCache = (bc: BlockCache): RenderMemoryPlan => {
     const fallback = memoryFor(undefined)
@@ -1358,6 +1352,7 @@ async function runRender(
   const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds, auxTaps } = prep
   const sr = basePlan.sampleRate
   const bpm = score.bpm
+  const tempoAt = renderTempo(score, sr)
   const disposables: Device[] = []
   const register = (dev: Device): void => { disposables.push(dev) }
   try {
@@ -1571,9 +1566,6 @@ async function runRender(
         if (now - lastYield >= YIELD_MS) { lastYield = now; await yieldToHost() }
       }
       const n = Math.min(BLOCK_FRAMES, end - blockStart)
-      // Musical transport (score tempoMap/meterMap) is only read by plugin devices
-      // (clap_event_transport), so it is derived once per block, on first use.
-      let transport: BlockTransport | undefined
       const chunkIndex = Math.floor(blockStart / BLOCK_CACHE_FRAMES)
       const chunkStart = chunkIndex * BLOCK_CACHE_FRAMES
       for (const id of graph.order) {
@@ -1675,8 +1667,10 @@ async function runRender(
           const chunkSamples = chunk !== undefined && chunkHit === undefined ? chunk.samples : undefined
           for (const pe of st.pipeline) {
             const paramEvents = deviceParamEvents(pe, blockStart, n)
-            const ctx: DeviceContext = { bpm, sample: st.sample }
-            if (pe.dev.type === "plugin") ctx.transport = transport ??= blockTransport(score, sr, blockStart)
+            // Insert input time: block start minus upstream/insert latency alignment.
+            const deviceFrame = Math.max(0, blockStart - pe.laneOffsetFrames)
+            const ctx: DeviceContext = { bpm: tempoAt(deviceFrame), sample: st.sample }
+            if (pe.dev.type === "plugin") ctx.transport = blockTransport(score, sr, deviceFrame)
             if (pe.aux) ctx.aux = pe.aux
             if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
             const sc = pe.sidechain
@@ -2161,8 +2155,8 @@ class BiquadStream {
 interface ChannelMetricsState {
   readonly tp: TruePeakMeter // shared 4x true-peak detector (retains TRUE_PEAK_TAPS-1 samples)
   count: number
-  readonly shelf: BiquadStream
-  readonly hp: BiquadStream
+  readonly shelf?: BiquadStream
+  readonly hp?: BiquadStream
   readonly ring: Float64Array
   windowSum: number
 }
@@ -2179,7 +2173,9 @@ export class TapMetricsAccumulator {
   private clipCount = 0
   private readonly lufsBlock: number
   private readonly lufsHop: number
+  private readonly kWeighting: KWeightingCoefficients | null
   private finished: TapMetrics | undefined
+  private trimDb = 0
 
   constructor(sampleRate = 48000) {
     if (typeof sampleRate !== "number" || !Number.isFinite(sampleRate) || sampleRate <= 0)
@@ -2187,16 +2183,20 @@ export class TapMetricsAccumulator {
     this.sampleRate = sampleRate
     this.lufsBlock = Math.max(1, Math.floor(0.4 * sampleRate))
     this.lufsHop = Math.max(1, Math.floor(this.lufsBlock / 4))
+    this.kWeighting = kWeightingCoefficients(sampleRate)
   }
 
   private state(ci: number): ChannelMetricsState {
     let s = this.channels[ci]
     if (!s) {
+      const k = this.kWeighting
       s = {
         tp: new TruePeakMeter(),
         count: 0,
-        shelf: new BiquadStream(1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585),
-        hp: new BiquadStream(1, -2, 1, -1.99004745483398, 0.99007225036621),
+        ...(k ? {
+          shelf: new BiquadStream(k.shelf.b0, k.shelf.b1, k.shelf.b2, k.shelf.a1, k.shelf.a2),
+          hp: new BiquadStream(k.hp.b0, k.hp.b1, k.hp.b2, k.hp.a1, k.hp.a2),
+        } : {}),
         ring: new Float64Array(this.lufsBlock),
         windowSum: 0,
       }
@@ -2236,13 +2236,15 @@ export class TapMetricsAccumulator {
         this.sumSquares += x * x
         this.sampleCount++
         // BS.1770 K-weighting + 400 ms/100 ms sliding block power
-        const y = s.hp.run(s.shelf.run(x))
-        const sq = y * y
-        const slot = k % block
-        s.windowSum += sq - s.ring[slot]!
-        s.ring[slot] = sq
+        if (s.shelf && s.hp) {
+          const y = s.hp.run(s.shelf.run(x))
+          const sq = y * y
+          const slot = k % block
+          s.windowSum += sq - s.ring[slot]!
+          s.ring[slot] = sq
+        }
       }
-      if (k + 1 >= block && (k + 1 - block) % hop === 0) {
+      if (this.kWeighting && k + 1 >= block && (k + 1 - block) % hop === 0) {
         let p = 0
         for (const s of states) p += s.windowSum / block
         this.powers.push(p)
@@ -2251,14 +2253,19 @@ export class TapMetricsAccumulator {
     }
   }
 
+  /** Gain in dB applied to the retained window by finish(), 0 when untrimmed. */
+  get trimGainDb(): number {
+    return this.trimDb
+  }
+
   finish(ceilingDb?: number): TapMetrics {
     if (this.finished) return this.finished
-    const sr = this.sampleRate
     const n = this.channels[0]?.count ?? 0
     for (const s of this.channels) this.truePeak = Math.max(this.truePeak, s.tp.finish())
     // A common window trim scales energy quadratically. Apply it before the
     // absolute LUFS gate, without retaining or re-rendering the PCM.
     const gain = windowGain(this.truePeak, ceilingDb)
+    this.trimDb = gain === 1 ? 0 : 20 * Math.log10(gain)
     if (gain !== 1) {
       this.truePeak *= gain
       this.samplePeak *= gain
@@ -2268,6 +2275,7 @@ export class TapMetricsAccumulator {
     }
     let lufs: Measure<number>
     if (n === 0) lufs = kUnknown("no_samples")
+    else if (!this.kWeighting) lufs = kUnknown("sample_rate_too_low")
     else if (!this.powers.length) lufs = kUnknown("too_short")
     else {
       const zAbs = 10 ** ((-70 + 0.691) / 10)
@@ -2280,9 +2288,7 @@ export class TapMetricsAccumulator {
         const gated = kept.filter((p) => p >= zRel)
         const value = toL(gated.reduce((a, b) => a + b, 0) / gated.length)
         if (!Number.isFinite(value)) lufs = kUnknown("filter_unstable")
-        else lufs = sr === 48000
-          ? { kind: "measured", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length }
-          : { kind: "estimate", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length, reason: "k_weighting_fixed_48k" }
+        else lufs = { kind: "measured", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length }
       }
     }
     const truePeakDbtp: Measure<number> = n === 0
@@ -2320,6 +2326,7 @@ export function createTapMetricsAccumulator(sampleRate = 48000): TapMetricsAccum
 export interface TapMetricsAnalysis extends TapAnalysis {
   taps: Record<string, TapMetrics>
   spectra: Map<string, ReturnType<BandMeter["finish"]>>
+  monoTones?: Map<string, ReturnType<MonoToneMeter["report"]>>
 }
 
 /** Single-pass streaming mix analysis with the same window trim as bounceDetailed. */
@@ -2327,10 +2334,12 @@ export async function analyzeTapMetrics(
   score: Score,
   options: BounceOptions = {},
   taps: string[] = [],
+  measureTones = false,
 ): Promise<TapMetricsAnalysis> {
   const sr = options.sampleRate ?? DEFAULT_SAMPLE_RATE
   const accumulators = new Map<string, TapMetricsAccumulator>()
   const meters = new Map<string, BandMeter>()
+  const tones = new Map<string, MonoToneMeter>()
   options.signal?.throwIfAborted()
   const prep = prepareRender(score, options, taps, false, true)
   const telemetry = await runRender(prep, (tap, channels) => {
@@ -2339,9 +2348,11 @@ export async function analyzeTapMetrics(
       acc = new TapMetricsAccumulator(sr)
       accumulators.set(tap, acc)
       meters.set(tap, new BandMeter(sr))
+      if (measureTones) tones.set(tap, new MonoToneMeter(sr, prep.plan.fromFrame))
     }
     acc.push(channels)
     meters.get(tap)!.push(channels)
+    tones.get(tap)?.push(channels)
   })
   const metrics: Record<string, TapMetrics> = {}
   for (const id of prep.tapIds) {
@@ -2352,8 +2363,11 @@ export async function analyzeTapMetrics(
     }
     metrics[id] = acc.finish(retainedLimiterCeilingDb(prep, id))
   }
-  const spectra = new Map([...meters].map(([id, meter]) => [id, meter.finish()]))
-  return { plan: prep.plan, memory: prep.memory, telemetry, taps: metrics, spectra }
+  const trimOf = (id: string) => accumulators.get(id)!.trimGainDb
+  const spectra = new Map([...meters].map(([id, meter]) => [id, meter.finish(trimOf(id))]))
+  return { plan: prep.plan, memory: prep.memory, telemetry, taps: metrics, spectra,
+    ...(measureTones ? { monoTones: new Map([...tones].map(([id, meter]) =>
+      [id, meter.report(undefined, trimOf(id))])) } : {}) }
 }
 
 function pluginDeterminism(entry: unknown): "deterministic" | "nondeterministic" | "unknown" {
@@ -2412,7 +2426,7 @@ export async function analyzeEachTap(
 ): Promise<BouncePlan> {
   const base = bouncePlan(score, options)
   const pluginOpts = { ...options.plugins, sampleRate: base.sampleRate }
-  const graph = compileGraph(score, pluginOpts)
+  const graph = compileGraph(score, pluginOpts, options.irAssets)
   const distinctTaps = new Set(taps)
   if (distinctTaps.size > 1) assertMultiPassPluginsDeterministic(graph, pluginOpts)
   let plan = base

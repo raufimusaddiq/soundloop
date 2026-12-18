@@ -7,19 +7,33 @@ level-matched previews.
 
 - Target device/track ID (from the score or `device {}` catalog).
 - The musical intent to serve (e.g. "darker drop bass"), not a parameter
-  number.
+  number, and what external material (if any) the brief authorizes.
+- Cold-start capability discovery: `describe` (tool input schemas, optional
+  `query?` and required `session` fields), `guide` and `guide instruments`,
+  `workflow`, `lab`, `patches` and `device {}`.
 
 ## Tool calls
 
-1. `device {}` lists all stock device types with one-line summaries and param
-   names. CLAP and VST3 require their native hosts. Check `lab` and the
-   scanned status of the actual device; LV2 is discovery-only.
-   `plugins.scan` roots come from host configuration (e.g.
-   `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command), not path
-   arguments; query plugins by ID with `plugins.list`/`plugins.describe`,
-   capture state with `plugins.state`, and use `freeze`/`thaw` for exact
-   recall. `engine` only reports installed UAPMD binaries and
-   `packages`/`install`/`ensure` search/lock host registry artifacts.
+1. Cold start with `capabilities`, `guide instruments`, `lab`, `patches`/`patch`,
+   `device {}` and `device {type}`. Choose a source native-first:
+   modeled `dsl` patches; generated SFZ presets `stock.keys`, `stock.kit`,
+   `stock.strings`, `stock.winds` and `stock.brass` on
+   `stock.multisampler`; inline SFZ using `gen/` samples; or custom `dsl`/
+   `generate`. `stock.strings`, `stock.winds` and `stock.brass` are
+   generated SFZ instruments, not recorded orchestral libraries. Presence in
+   `guide instruments` or a preset list is availability, not tested quality:
+   probe register and velocity before claiming how a sound behaves.
+   External samples, SFZ packs/assets, plugins, downloads or scans are only for
+   a brief or user that authorizes them. When authorized, CLAP and VST3 need
+   their native hosts; `lab.plugins.installed` is host presence,
+   `inventoryState` distinguishes unscanned, invalid and scanned inventories, `inventoryEntries` is historical and
+   `supportedEntries` counts digest-verified candidates; confirm playback using `probe`. VST3 without its host and all
+   LV2 entries are discovery-only. Query plugins by ID with `plugins.list`/
+   `plugins.describe`, capture state with `plugins.state`, and use
+   `freeze`/`thaw` for exact recall. `packages` searches only the
+   host-configured registry (`SOUNDLOOP_REGISTRY`), not installed assets;
+   `install`/`ensure` lock registry artifacts. Never scan, install, download or
+   request outside setup unrequested; report the gap instead.
 2. `device {type}` for the chosen stock device: parameter names, units,
    min/max ranges, defaults, automation support (`auto: true | "step"`), kind,
    channels, latency/tail and meters. Never guess parameter names; bind
@@ -29,8 +43,21 @@ level-matched previews.
    Save/reuse device designs with `preset.save`/`preset.list`/`preset.apply`.
    For stereo synthesis `voice()` can return `[left,right]`; declare
    `tables` and use `readTable`/`readTable2D` for wavetable DSP.
-   `stock.multisampler` supports an SFZ, preset or locked instrument pack.
-   Only use sample material and plugins permitted by the brief.
+   `stock.multisampler` takes exactly one of `preset`, inline `sfz`, locked
+   `pack` or SFZ `asset`. Valid native examples:
+
+   ```json
+   {"id":"kit","type":"stock.multisampler","preset":"stock.kit","params":{}}
+   ```
+
+   ```json
+   {"id":"keys-inline","type":"stock.multisampler","params":{},"sfz":"<region> sample=gen/key_60_mid.wav lokey=0 hikey=127 pitch_keycenter=60 ampeg_release=0.25"}
+   ```
+
+   Inline SFZ accepts generated names or imported sample IDs and hashes.
+   Local `import` resolves relative WAV/FLAC files inside the SFZ folder.
+   MCP `sfz.import` takes mapping text, never file paths. `#include` is
+   unsupported. Check parser warnings before arranging.
 3. Snapshot the current patch (`snapshot` then `restore` by name); load a
    different patch via `script`/`edit` against one base revision, leaving
    project automation lanes intact unless intentionally changed (`schema` has
@@ -99,13 +126,16 @@ level-matched previews.
 
 - One varied control produces the intended change, level-matched previews
   agree → done.
-- Absent parameter, unsupported format, or crashed scan → identify the
-  affected device; no silent replacement, no half-committed edit.
+- Absent parameter, unsupported format or absent asset → identify the
+  affected device; report the gap, no silent replacement, no half-committed
+  edit, no unrequested install or scan.
 - Both variants fit the brief and differ in taste → preserve both for
   audition.
 
 ## Outputs
 
+- Chosen instrument or device and whether it was native or authorized external;
+  availability vs probed/tested behavior stated plainly.
 - Changed parameter ID with old → new value and unit.
 - Solo and in-context previews, loudness-matched, same revision pair.
 - Measurement deltas (level, tone bands, timing) between the two variants.

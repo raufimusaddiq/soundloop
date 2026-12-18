@@ -218,6 +218,29 @@ export function scoreTickToFrame(tick: number, score: TempoLike, sampleRate: num
   return Math.round(cumulativeFrames(tick, tempoSegments(score), sampleRate))
 }
 
+/** Resolve musical tempo directly in frame time. Build once per render;
+ *  integer tick rounding would switch step changes up to half a tick early. */
+export function renderTempo(score: TempoLike, sr: number): (frame: number) => number {
+  const segments = tempoSegments(score)
+  if (segments.length === 1) return () => segments[0].bpm
+  let start = 0
+  const grid = segments.map((p, i) => {
+    const next = segments[i + 1]
+    const length = next ? next.atTick - p.atTick : 0
+    const slope = next && p.curve === "linear" ? (next.bpm - p.bpm) * PPQ / (60 * sr * length) : 0
+    const row = { frame: Math.round(start), start, bpm: p.bpm, slope }
+    if (next) start += segmentFrames(length, length, p.bpm, next.bpm, p.curve, sr)
+    return row
+  })
+  let i = 0
+  return frame => {
+    while (i > 0 && frame < grid[i].frame) i--
+    while (i + 1 < grid.length && frame >= grid[i + 1].frame) i++
+    const p = grid[i]
+    return p.slope ? p.bpm * Math.exp(Math.max(0, frame - p.start) * p.slope) : p.bpm
+  }
+}
+
 export function scoreFrameToTick(frame: number, score: TempoLike, sampleRate: number): number {
   integer(frame, 0, Number.MAX_SAFE_INTEGER, "frame")
   integer(sampleRate, 1, 384000, "sampleRate")

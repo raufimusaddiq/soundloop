@@ -1,9 +1,9 @@
 // studio/mixer.ts — §7 mixer and §2 graph compilation. Pure data; no audio.
 // premaster and master are implicit nodes; master rack = chain owner "master".
 import { keyNodeId, type DeviceKey } from "./types.ts"
-import { CONTROL_SPEC, isTrackControl } from "./score.ts"
+import { CONTROL_SPEC, isTrackControl, tempoSegments } from "./score.ts"
 const hasAudio = (t: { audioClips?: { muted?: boolean }[] }): boolean => t.audioClips?.some((c) => !c.muted) ?? false
-import type { Device, Params, Score, Track } from "./types.ts"
+import type { AutomationLane, Device, Params, Score, Track } from "./types.ts"
 import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
 import { parseTableRef } from "./dsp/tables.ts"
@@ -293,12 +293,21 @@ export const satOversample = (v: unknown): 1 | 2 | 4 =>
 export const SAT_HALFBAND_M = 24
 export const satLatencyFrames = (os: 1 | 2 | 4): number => (os === 1 ? 0 : os === 2 ? SAT_HALFBAND_M : SAT_HALFBAND_M * 1.5)
 
-// Reported processing latency per instance. Delay echoes and reverb tails are
-// musical, not latency; only limiter lookahead compensates.
-function latencyOf(d: Device, plugins?: PluginRuntimeOptions): number {
+/** Centre delay of stock.tape in ms, max over initial params and automation; 0 when idle. */
+export function tapeLatencyMs(params: Params, automation: readonly AutomationLane[] = []): number {
+  const max = (name: string) => automatedMax("stock.tape", name, num(params[name], 0), automation)
+  const depth = max("wowDepthMs") + max("flutterDepthMs")
+  return depth || max("driveDb") || max("hissLevel") ? 2 + depth : 0
+}
+
+function latencyOf(d: Device, plugins?: PluginRuntimeOptions, automation: readonly AutomationLane[] = []): number {
   if (d.type === "stock.limiter") {
     const sr = plugins?.sampleRate ?? 48000
     return Math.round(num(d.params.lookaheadMs, 4) * sr / 1000) * 1000 / sr
+  }
+  if (d.type === "stock.tape") {
+    const sr = plugins?.sampleRate ?? 48000
+    return Math.round(tapeLatencyMs(d.params, automation) * sr / 1000) * 1000 / sr
   }
   if (d.type === "stock.saturation")
     return satLatencyFrames(satOversample(d.params.oversample)) * 1000 / (plugins?.sampleRate ?? 48000)
@@ -309,27 +318,111 @@ function latencyOf(d: Device, plugins?: PluginRuntimeOptions): number {
   return 0
 }
 
-function tailOf(d: Device, bpm: number): number {
+const clampNum = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
+
+/** Automatic parameter value in the device's native unit (normalized lanes map to the schema range,
+ *  enum lanes select a choice). */
+function laneParamValue(spec: ParamSpec | undefined, lane: AutomationLane, raw: number): number {
+  if (spec === undefined) return raw
+  const choices = spec.unit.includes("|") && spec.min === 0 && spec.max === 0 ? spec.unit.split("|") : undefined
+  if (choices !== undefined) {
+    const i = lane.unit === "normalized" ? Math.round(raw * (choices.length - 1)) : Math.round(raw)
+    return Number(choices[clampNum(i, 0, choices.length - 1)])
+  }
+  return lane.unit === "normalized" ? spec.min + raw * (spec.max - spec.min) : raw
+}
+
+function automatedRange(type: string, parameter: string, base: number, automation: readonly AutomationLane[]): [number, number] {
+  const spec = describe(type)?.params.find((p) => p.name === parameter)
+  let lo = base, hi = base
+  for (const lane of automation) {
+    if (lane.parameter !== parameter) continue
+    for (const pt of lane.points ?? []) {
+      if (!Number.isFinite(pt.value)) continue
+      const v = laneParamValue(spec, lane, pt.value)
+      if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v) }
+    }
+  }
+  return [lo, hi]
+}
+
+/** Largest value a stock parameter can reach from its base value and automation. */
+export function automatedMax(type: string, parameter: string, base: number, automation: readonly AutomationLane[] = []): number {
+  return automatedRange(type, parameter, base, automation)[1]
+}
+
+/** Slowest tempo in the score (effective tempo segments), for tempo-synced tail sizes. */
+export function slowestBpm(score: Pick<Score, "bpm" | "tempoMap">): number {
+  return Math.min(...tempoSegments(score).map(p => p.bpm))
+}
+
+const feedbackEchoes = (feedback: number): number =>
+  feedback > 0 ? Math.ceil(Math.log(0.001) / Math.log(feedback)) : 1
+
+export const CONVOLVER_PART = 512
+
+function tailOf(d: Device, bpm: number, automation: readonly AutomationLane[], sr: number, irFrames?: number): number {
   const p = d.params
+  const max = (parameter: string, base: number): number => automatedMax(d.type, parameter, base, automation)
   switch (d.type) {
-    case "stock.reverb":
-      return num(p.preDelayMs, 20) + num(p.decayS, 1.5) * 1000
+    case "stock.reverb": {
+      // Cover the longest FDN line (73.9 ms at room size 1), modulation
+      // and the early taps even if the decay is set to just 50 ms.
+      const longest = 74 * max("roomSize", num(p.roomSize, 1)) + max("modDepthMs", num(p.modDepthMs, .4)) + 12
+      return clampNum(max("preDelayMs", num(p.preDelayMs, 20)), 0, 500) +
+        Math.max(longest, clampNum(max("decayS", num(p.decayS, 1.5)), 0.05, 30) * 1000)
+    }
     case "stock.convolver": {
-      const base = { studio_room: 1800, warm_plate: 2400, concert_hall: 3800, tight_chamber: 700 }[
-        (typeof p.preset === "string" ? p.preset : "studio_room") as string] ?? 1800
-      return num(p.preDelayMs, 10) + base * num(p.decayTrimS, 1)
+      const preset = typeof p.preset === "string" ? p.preset : "studio_room"
+      const base = { studio_room: 1800, warm_plate: 2400, concert_hall: 3800, tight_chamber: 700 }[preset] ?? 1800
+      const trim = clampNum(max("decayTrimS", num(p.decayTrimS, 1)), 0.1, 4)
+      const frames = irFrames === undefined ? Math.round(base * sr / 1000 * trim)
+        : Math.min(irFrames, Math.max(16, Math.round(irFrames * trim)))
+      return clampNum(max("preDelayMs", num(p.preDelayMs, 10)), 0, 500) +
+        (frames + CONVOLVER_PART) * 1000 / sr
     }
     case "stock.delay": {
-      const feedback = num(p.feedback, 0.3)
-      const echoes = feedback > 0 ? Math.ceil(Math.log(0.001) / Math.log(feedback)) : 1
-      return Math.min(10000, typeof p.time === "string" ? divisionMs(p.time, bpm) : num(p.time, 250)) * echoes
+      const baseMs = typeof p.time === "string" ? divisionMs(p.time, bpm) : num(p.time, 250)
+      const timeMs = clampNum(max("time", baseMs), 0, 10000)
+      const feedback = clampNum(max("feedback", num(p.feedback, 0.3)), 0, 0.95)
+      return Math.max(1, Math.round(timeMs * sr / 1000)) * feedbackEchoes(feedback) * 1000 / sr
+    }
+    case "stock.chorus":
+      return 2 + 2 * clampNum(max("depthMs", num(p.depthMs, 3)), 0, 20)
+    case "stock.flanger": {
+      const feedback = clampNum(max("feedback", num(p.feedback, 0.4)), 0, 0.95)
+      const delay = clampNum(max("delayMs", num(p.delayMs, 5)), 0, 20)
+      const depth = clampNum(max("depthMs", num(p.depthMs, 3)), 0, 10)
+      return feedbackEchoes(feedback) * Math.max(1, Math.ceil((delay + depth) * sr / 1000)) * 1000 / sr
+    }
+    case "stock.phaser": {
+      const feedback = clampNum(max("feedback", num(p.feedback, 0.4)), 0, 0.95)
+      const depth = clampNum(max("depth", num(p.depth, 0.5)), 0, 1)
+      const center = Math.max(20, automatedRange(d.type, "centerHz", num(p.centerHz, 800), automation)[0])
+      const stages = clampNum(max("stages", typeof p.stages === "string" ? Number(p.stages) : num(p.stages, 4)), 1, 8)
+      const fMin = Math.max(20, center * 2 ** (-depth))
+      // Allpass group delay grows near both DC and Nyquist. Include the
+      // pole decay as well as the recirculation of the feedback path.
+      const fMax = Math.min(.49 * sr, max("centerHz", num(p.centerHz, 800)) * 2 ** ((stages - 1) / 4 + depth))
+      const edge = Math.max(1, Math.min(fMin, sr / 2 - fMax))
+      const groupFrames = Math.max(1, 1 / Math.tan(Math.PI * edge / sr))
+      const pole = (groupFrames - 1) / (groupFrames + 1)
+      return (feedbackEchoes(feedback) * (1 + stages * groupFrames) + stages * feedbackEchoes(pole)) * 1000 / sr
+    }
+    case "stock.tape": {
+      // Reported latency covers the centre delay; the tail is the wow/flutter delay spread.
+      const wow = clampNum(max("wowDepthMs", num(p.wowDepthMs, 0)), 0, 10)
+      const flutter = clampNum(max("flutterDepthMs", num(p.flutterDepthMs, 0)), 0, 3)
+      const tone = automatedRange(d.type, "toneHz", num(p.toneHz, 20000), automation)[0]
+      return wow + flutter + (tone < 20000 ? 1000 * Math.log(1000) / (2 * Math.PI * tone) : 0)
     }
     case "stock.synth":
-      return num(p.releaseS, 0.3) * 1000
+      return max("releaseS", num(p.releaseS, 0.3)) * 1000
     case "stock.drum":
-      return 3 * Math.max(num(p.pitchDecayMs, 40), num(p.bodyDecayMs, 80), num(p.noiseDecayMs, 80))
+      return 3 * Math.max(max("pitchDecayMs", num(p.pitchDecayMs, 40)),
+        max("bodyDecayMs", num(p.bodyDecayMs, 80)), max("noiseDecayMs", num(p.noiseDecayMs, 80)))
     case "stock.sampler":
-      return num(p.releaseMs, 200)
+      return max("releaseMs", num(p.releaseMs, 200))
     case "stock.multisampler":
       return 1500 // longest built-in release; packs with longer tails are measured by the bounce window
     default:
@@ -367,7 +460,8 @@ export interface CompiledGraph {
   order: string[]
 }
 
-export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): CompiledGraph {
+export function compileGraph(score: Score, plugins?: PluginRuntimeOptions,
+  irAssets?: ReadonlyMap<string, readonly Float32Array[]>): CompiledGraph {
   const tracks = new Map(score.tracks.map((t): [string, Track] => [t.id, t]))
   const devices = new Map((score.devices ?? []).map((d): [string, Device] => [d.id, d]))
   const chains = new Map<string, NonNullable<Score["chains"]>[number]>()
@@ -410,9 +504,11 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
   }
   const anySolo = score.tracks.some((t) => t.solo)
 
+  const bpmForTail = slowestBpm(score)
   const insertsFor = (owner: string): GraphDevice[] =>
     (chains.get(owner)?.order ?? []).map((id): GraphDevice => {
       const d = devices.get(id)!
+      const automation = (score.automation ?? []).filter((l) => l.device === id)
       return {
         id, type: d.type, params: d.params,
         ...(d.asset !== undefined ? { asset: d.asset } : {}),
@@ -426,9 +522,9 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions): Comp
         ...(d.binaryDigest !== undefined ? { binaryDigest: d.binaryDigest } : {}),
         ...(d.version !== undefined ? { version: d.version } : {}),
         ...(d.state !== undefined ? { state: d.state } : {}),
-        latencyMs: latencyOf(d, plugins), tailMs: tailOf(d, score.bpm),
+        latencyMs: latencyOf(d, plugins, automation), tailMs: tailOf(d, bpmForTail, automation, plugins?.sampleRate ?? 48000, irAssets?.get(id)?.[0]?.length),
         key: d.key,
-        automation: (score.automation ?? []).filter((l) => l.device === id),
+        automation,
       }
     })
 

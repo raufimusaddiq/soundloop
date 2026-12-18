@@ -14,6 +14,11 @@ export interface Rule {
   comparison: Comparison
   threshold: number
   minimumMeanDb?: number
+  /** Optional local prominence gate in dB above the surrounding spectrum. */
+  minimumProminenceDb?: number
+  /** Optional absolute level gate in dBFS; below it the metric is not meaningful. */
+  minimumSignalDbfs?: number
+  minimumRelativeDb?: number
   /** What the measurement suggests when the rule triggers. */
   reason: string
   /** Next checks or corrections to consider. */
@@ -21,8 +26,12 @@ export interface Rule {
 }
 
 const rule = (id: string, tools: string[], metric: string, unit: string, comparison: Comparison,
-  threshold: number, reason: string, check: string, minimumMeanDb?: number): Rule =>
-  ({ id, tools, metric, unit, comparison, threshold, reason, check, ...(minimumMeanDb === undefined ? {} : { minimumMeanDb }) })
+  threshold: number, reason: string, check: string, minimumMeanDb?: number, minimumProminenceDb?: number,
+  minimumSignalDbfs?: number): Rule =>
+  ({ id, tools, metric, unit, comparison, threshold, reason, check,
+    ...(minimumMeanDb === undefined ? {} : { minimumMeanDb }),
+    ...(minimumProminenceDb === undefined ? {} : { minimumProminenceDb }),
+    ...(minimumSignalDbfs === undefined ? {} : { minimumSignalDbfs }) })
 
 export const RULES = {
   // ---- impact (bar transitions) -------------------------------------------
@@ -79,9 +88,15 @@ export const RULES = {
   // ---- translation / masking / review --------------------------------------
   "translation.cancelled": rule("translation.cancelled", ["translation", "review"], "rmsDbfs", "RMS dBFS", "<", -Infinity,
     "The playback profile cancels the signal to digital silence.", "Check polarity and mid/side processing."),
+  "translation.monoTone": rule("translation.monoTone", ["mix", "master", "translation", "review"], "sustainedToneDbfs", "RMS dBFS", ">=", -20,
+    "A sustained narrow peak exceeds the level and local prominence thresholds. A solo can do this intentionally.",
+    "Compare the named frequency and window at matched level. Check source dynamics and doubling before changing the master.", undefined, 12),
   "translation.loss": rule("translation.loss", ["translation", "review"], "levelChangeDb", "dB", "<", -6,
     "Unmatched RMS falls by more than the threshold under this playback profile.",
     "Compare the foreground with audition on the same profile; loss outside the playback band can be intentional."),
+  "translation.monoBass": { minimumRelativeDb: -30, ...rule("translation.monoBass", ["translation", "review"], "monoBassLossDb", "dB", "<", -6,
+    "Below 120 Hz, mono fold-down falls by more than the threshold while original bass exceeds the level gate; broadband RMS can still pass.",
+    "Check polarity and stereo processing below 120 Hz; sum bass and kick to mono and compare phase.", undefined, undefined, -60) },
   "masking.directional": rule("masking.directional", ["masking"], "atRiskShare", "share", ">=", 0.25,
     "At least a quarter of the target's ERB-band energy sits below the estimated masked threshold of the other part.",
     "Check the more exposed part with contribution; consider register, timing or spectral separation."),

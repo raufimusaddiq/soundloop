@@ -5,6 +5,10 @@
 // closed-form generators, and every function here is a pure function of its inputs.
 // Voice DSP (interpolation, envelopes, filters) lives in devices.ts (stock.multisampler).
 import { decodeWav, type Wav } from "./wav.ts"
+import {
+  ORCHESTRA, ORCHESTRA_LOOP_END, ORCHESTRA_LOOP_START, orchestraSample, orchestraSampleName,
+  type OrchestraFamily,
+} from "./orchestra.ts"
 
 // ---- parsing ---------------------------------------------------------------
 
@@ -90,13 +94,29 @@ const int = (name: string, v: string, lo: number, hi: number): number => {
 
 /** Parse SFZ text. Unknown opcodes are reported in `warnings` (deterministic order), never silently applied. */
 export function parseSfz(input: string): SfzParse {
+  const maxText = 4 * 1024 * 1024
+  if (input.length > maxText) throw Error("SFZ: mapping exceeds 4 Mi characters")
   const warnings: string[] = []
-  const warn = (w: string) => { if (!warnings.includes(w)) warnings.push(w) }
+  const seen = new Set<string>()
+  const warn = (w: string) => {
+    if (!seen.has(w)) { seen.add(w); warnings.push(w) }
+  }
   let text = stripComments(input.replace(/\r\n?/g, "\n"))
   const defs: [string, string][] = []
   text = text.replace(/^[ \t]*#define[ \t]+(\$[A-Za-z0-9_]+)[ \t]+(.*)$/gm, (_m, k: string, v: string) => { defs.push([k, v.trim()]); return "" })
   if (/^[ \t]*#include/m.test(text)) throw Error("SFZ: #include is not supported (inline the file)")
-  for (const [k, v] of defs.sort((a, b) => b[0].length - a[0].length)) text = text.split(k).join(v)
+  // Bound substitution before allocating expanded text, including nested aliases.
+  let scanBudget = 64 * 1024 * 1024
+  for (const [k, v] of defs.sort((a, b) => b[0].length - a[0].length)) {
+    scanBudget -= text.length
+    if (scanBudget < 0) throw Error("SFZ: too much macro expansion work")
+    let length = text.length
+    text = text.replaceAll(k, () => {
+      length += v.length - k.length
+      if (length > maxText) throw Error("SFZ: expanded mapping exceeds 4 Mi characters")
+      return v
+    })
+  }
 
   type Scope = Map<string, string>
   let global: Scope = new Map(), master: Scope = new Map(), group: Scope = new Map()
@@ -324,6 +344,7 @@ export function decodeFlac(bytes: Uint8Array): Wav {
     } else b.p += len * 8
   }
   if (!sampleRate) throw Error("FLAC: missing STREAMINFO")
+  if (total * channels > 64 * 1024 ** 2) throw Error("FLAC: decoded audio exceeds 256 MiB")
   if (bps < 8 || bps > 24) throw Error(`FLAC: unsupported bit depth ${bps}`)
   const out: Float32Array[] = Array.from({ length: channels }, () => new Float32Array(total))
   let at = 0
@@ -511,10 +532,15 @@ export function loadInstrument(src: InstrumentSource, sampleRate: number): Instr
   if (!Number.isInteger(sampleRate) || sampleRate < 1 || sampleRate > 384_000) throw Error(`rate must be an integer 1..384000, got ${sampleRate}`)
   const parsed = parseSfz(src.sfz)
   const converted = new Map<string, { data: [Float32Array, Float32Array]; scale: number }>()
+  let remaining = 64 * 1024 ** 2 // 256 MiB of Float32 sample storage per instrument
   const regions = parsed.regions.map((r): LoadedRegion => {
     let c = converted.get(r.sample)
     if (!c) {
       const w = sampleWav(r.sample, src.files)
+      const frames = Math.floor(w.channels[0].length * sampleRate / w.sampleRate)
+      if (!frames || !Number.isSafeInteger(frames)) throw Error("SFZ: invalid sample duration")
+      remaining -= frames * Math.min(2, w.channels.length)
+      if (remaining < 0) throw Error("SFZ: converted samples exceed 256 MiB")
       const left = resample(w.channels[0]!, w.sampleRate, sampleRate)
       const right = w.channels[1] ? resample(w.channels[1], w.sampleRate, sampleRate) : left
       c = { data: [left, right], scale: sampleRate / w.sampleRate }
@@ -635,6 +661,7 @@ export function builtinSample(name: string): Wav | undefined {
   if (name === "gen/key_release.wav") return noiseBurst(7, 180, 45, 0.25)
   m = /^gen\/(kick|snare|closedhat|openhat)_v(\d)_rr(\d)\.wav$/.exec(name)
   if (m) return drum(m[1]!, Number(m[2]), Number(m[3]))
+  if (name.startsWith("gen/")) return orchestraSample(name)
   return undefined
 }
 
@@ -676,9 +703,28 @@ function kitSfz(): string {
   return lines.join("\n")
 }
 
+function orchestraSfz(family: OrchestraFamily): string {
+  const spec = ORCHESTRA[family]
+  const lines = [`// ${spec.preset}: ${spec.summary}`,
+    `<global> loop_mode=loop_sustain loop_start=${ORCHESTRA_LOOP_START} loop_end=${ORCHESTRA_LOOP_END} ampeg_attack=0.004 amp_veltrack=${spec.velTrack} pitch_keytrack=100`]
+  for (const zone of spec.zones) {
+    for (const layer of spec.layers) {
+      const xin = layer.xfIn ? ` xfin_lovel=${layer.xfIn[0]} xfin_hivel=${layer.xfIn[1]}` : ""
+      const xout = layer.xfOut ? ` xfout_lovel=${layer.xfOut[0]} xfout_hivel=${layer.xfOut[1]}` : ""
+      lines.push(`<region> sample=${orchestraSampleName(family, zone.center, layer.name)} ` +
+        `lokey=${zone.low} hikey=${zone.high} pitch_keycenter=${zone.center} ` +
+        `lovel=${layer.lovel} hivel=${layer.hivel}${xin}${xout} ampeg_release=${layer.release}`)
+    }
+  }
+  return lines.join("\n")
+}
+
 export const BUILTIN_PRESETS: Record<string, { summary: string; sfz: () => string }> = {
   "stock.keys": { summary: "procedural piano-like keys: 4 zones x 3 velocity layers with crossfades, release noise, keyswitches C0 (sustain) / C#0 (staccato)", sfz: keysSfz },
   "stock.kit": { summary: "procedural drum kit: kick 36, snare 38, closed hat 42 chokes open hat 46, 2-way round-robin, 3 velocity layers", sfz: kitSfz },
+  "stock.strings": { summary: ORCHESTRA.strings.summary, sfz: () => orchestraSfz("strings") },
+  "stock.winds": { summary: ORCHESTRA.winds.summary, sfz: () => orchestraSfz("winds") },
+  "stock.brass": { summary: ORCHESTRA.brass.summary, sfz: () => orchestraSfz("brass") },
 }
 
 const presetCache = new Map<string, Instrument>() // instruments are immutable once loaded

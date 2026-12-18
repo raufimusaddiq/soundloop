@@ -42,14 +42,42 @@ export function findings(report: Report, signal: ReturnType<typeof integrity>,
     evidence: { truePeakDbtp: peak, rule: headroom.id, trigger: headroom.threshold, comparison: headroom.comparison }, investigate: "Check loud inserts and gain staging before setting a delivery ceiling.",
     nextTools: ["mix", "verify"], rules: [judge("review.headroom", peak)],
   })
-  for (const p of playback.profiles) if (p.warning) out.push({
-    id: `translation-${p.name}`, priority: "investigate", observation: p.warning,
-    evidence: { profile: p.name, levelChangeDb: p.levelChangeDb, method: playback.method, rule: p.evidence.rule,
-      trigger: Number.isFinite(p.evidence.threshold) ? p.evidence.threshold : null, comparison: p.evidence.comparison },
-    investigate: p.name === "mono" ? "Check polarity and stereo effects on the same passage." :
-      "Compare the foreground before and after filtering. Loss can be intentional if its energy lies outside this playback band.",
-    nextTools: ["audition", "contribution", "translation"], rules: [p.evidence as RuleEvidence],
-  })
+  for (const p of playback.profiles) if (p.warning) {
+    const bass = p.monoBass
+    const bassWarn = bass?.evidence.status === "warn"
+    const primary = bassWarn && p.evidence.status !== "warn" ? bass!.evidence : p.evidence
+    const rules: RuleEvidence[] = [p.evidence as RuleEvidence]
+    if (bass) rules.push(bass.evidence)
+    out.push({
+      id: `translation-${p.name}`, priority: "investigate", observation: p.warning,
+      evidence: { profile: p.name, levelChangeDb: p.levelChangeDb, method: playback.method, rule: primary.rule,
+        trigger: Number.isFinite(primary.threshold) ? primary.threshold : null, comparison: primary.comparison,
+        ...(bass ? { monoBass: { lowPassHz: bass.lowPassHz, originalDbfs: bass.originalDbfs, monoDbfs: bass.monoDbfs,
+          lossDb: bass.lossDb, cancelled: bass.cancelled, minimumBassDbfs: bass.minimumBassDbfs } } : {}) },
+      investigate: p.name === "mono"
+        ? (bassWarn ? "Check polarity and stereo effects below 120 Hz on the same passage; sum bass and kick to mono and compare phase."
+          : "Check polarity and stereo effects on the same passage.")
+        : "Compare the foreground before and after filtering. Loss can be intentional if its energy lies outside this playback band.",
+      nextTools: ["audition", "contribution", "translation"], rules,
+    })
+  }
+  // Report the mono cue once. Detailed checks can also expose a note
+  // that was attenuated or cancelled on fold-down.
+  const mono = playback.profiles.find(p => p.name === "mono")?.monoTones
+  const channels = playback.profiles.find(p => p.name === "original")?.monoTones?.channels
+  const addTone = (id: string, tones: typeof mono) => {
+    if (!tones) return
+    const peak = tones.evidence.status === "warn" ? tones.peaks[0] : tones.intermittent ?? tones.maskedPeak
+    if (!peak) return
+    out.push({ id, priority: "context",
+      observation: tones.input + ": " + (tones.evidence.note ??
+        `Persistent peak near ${peak.hz} Hz at ${peak.atMs} ms (${peak.rmsDbfs} dBFS RMS).`),
+      evidence: { peak, input: tones.input, sampleRate: tones.sampleRate },
+      investigate: tones.evidence.check, nextTools: ["mix", "contribution", "audition"], rules: [tones.evidence] })
+  }
+  addTone("mono-tone", mono)
+  addTone("left-tone", channels?.left)
+  addTone("right-tone", channels?.right)
   const lowShare = (bands: Report["tone"]["bands"]) => {
     const low = bands.filter(b => b.hiHz <= 250)
     return low.length && low.every(b => b.fraction !== null)

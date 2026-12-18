@@ -26,8 +26,15 @@ masking; return before/after measurements and the changed IDs.
    −37 dBFS RMS. Set both to zero to isolate its contribution.
    Reverb onsets stay bright because `stock.reverb.dampingDb` darkens only
    the later tail. For dark or ambient mixes set `highCutHz` 5000–7000.
-4. Mono: fold down and inspect correlation and mid/side energy ratio; equal
-   pan for mono sources, balance for stereo.
+   Set `erMix` for early reflections. Changing `decayS` leaves their level stable.
+4. Mono: check both broadband and bass loss on fold-down. A wide bass can
+   disappear while the midrange keeps the full-band meter nearly unchanged.
+   Track pan is stereo balance: it attenuates the opposite side without
+   boosting the selected side. A dual-mono signal loses 3 dB of total power
+   at hard pan. Compare both channels before discarding one.
+   Test stereo sends with a centered impulse and a one-sided impulse. Check
+   the first two echoes separately, and check parallel paths with modulation
+   disabled to distinguish fixed latency from deliberate pitch movement.
 5. Masking: level-matched A/B of the same range with and without the fix
    (`compare` with explicit `alignMs`; raw levels preserved, matched tonal
    deltas separate).
@@ -66,6 +73,33 @@ masking; return before/after measurements and the changed IDs.
 7. Re-render the affected range with `bounce` (use `fromFrame`/`untilFrame`
    or `maxSeconds` to bound it) and re-measure with `inspect`/`compare`.
    Never reuse approximate preview audio for delivery.
+
+## One master across playback systems
+
+Use `translation` with `detailed:true` on the same short passage before
+and after mastering. Compare `original`, `mono`, `phone`, `laptop` and `bassLight` at the reported time.
+Ask for a timestamp and playback path if the problem cannot be reproduced.
+Do not ask a listener to provoke speaker breakup. Start at comfortable volume;
+stop if there is buzzing, rattling or discomfort.
+
+1. Compare `truePeakDbtp`, `samplePeakFrame`, `crestDb`, `levelChangeDb`
+   and the tone peaks. Check `monoTones.channels.left` and `.right` as well as the mono
+   average. A hard-panned or out-of-phase note can be quiet in mono but loud
+   on one side. Whole-file RMS can hide a single exposed note. The strongest peak in each register can occur at a different
+   time. Repeat on the same short selection before drawing conclusions.
+2. Run `mix` with `monoTones:true` on the affected session frames. Compare
+   each node's frequency, timing and RMS against the output. Account for the
+   WAV offset on excerpts. Test candidates with `contribution` or a muted
+   A/B; a common frequency alone cannot identify an instrument. A printed
+   stereo mix cannot expose its original instruments. Return to the stems.
+3. Check source level, register, doubling and sends before changing the
+   master. Try automation on the specific notes. Compare at matched loudness
+   against the unmodified version. Keep intentional solo tones and contrast.
+4. Check `master.mastering.monoTones` before and after the master rack, then
+   run `review` with `detailed:true` on the actual bounce. Compare the decoded
+   delivery copy and audition on available speakers and headphones. Report
+   untested devices explicitly. These linear profiles cannot reproduce a
+   specific amplifier, speaker excursion, enclosure resonance or volume DSP.
 
 ## Stopping conditions
 

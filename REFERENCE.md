@@ -3,6 +3,49 @@
 See the [quick start and agent prompt](README.md). In the examples below,
 `soundloop` means `bun run soundloop` or the compiled CLI.
 
+
+## Discover instruments before arranging
+
+`capabilities` is the read-only entry point for agents. It does not scan,
+activate a plugin, download a bank or edit a session. Use `capabilities bass`
+or `capabilities '{"query":"pluck","session":"ID"}'`. The default view
+lists built-ins, local package pointers, registry offers, and plugin checks.
+Supply a session for SFZ mapping IDs and lock entries. Registry and cache
+inventory are distinct; use `ensure` before relying on a lock. The plugin inventory state is
+`unscanned`, `invalid` or `scanned`. Host header checks and binary verification
+do not certify successful audio processing. Use `probe` with the intended
+notes and velocities. Only scan trusted roots when authorized.
+
+`guide instruments` and `guide samples` cover native-first sound selection.
+Built-in SFZ presets use procedurally generated multisamples. Choose by sound
+and register; no genre is selected automatically. Use `device stock.multisampler`
+to see the complete preset list. Specify exactly one of `preset`, `sfz`,
+`asset`, `pack` on the device, **outside** `params`.
+
+```sh
+soundloop capabilities delay
+soundloop probe '{"session":"ID","chain":[{"id":"keys","type":"stock.multisampler","params":{},"preset":"stock.keys"}],"textOnly":true}'
+soundloop import ID path/to/instrument.sfz
+soundloop soundfont-list path/to/bank.sf2
+soundloop soundfont-import ID path/to/bank.sf2 0 40
+```
+
+`import` resolves local SFZ sample files within the mapping's directory and
+commits the mapping and media together. Project mappings use asset IDs, not
+local file paths. For MCP, send inline SFZ with generated sample names or
+project sample hashes. Use `sfz.import` to save such text as a mapping in
+the current project. `#include` is unsupported. Inspect parser warnings.
+
+SoundFont import selects one zero-based bank/program, translating its
+sample zones into an SFZ asset and WAV files. Only the local CLI accepts
+paths. Choose assets you are authorized to use and redistribute. SF3 Vorbis
+decoding needs FFmpeg. This is sample-zone conversion, not a complete
+SoundFont synthesizer. Inspect conversion warnings and test the result with
+`probe` before arranging. Bank files are limited to 256 MiB. Conversion targets sample regions,
+not modulation matrices or effects. SF3 uses at most 256 decodes and a
+60-second decode budget. Converted samples play through `stock.multisampler`
+without a SoundFont player.
+
 ## Start a project without rendering
 
 ```sh
@@ -509,6 +552,49 @@ boundaries. Entries may be plain bar numbers or `{bar, role}` objects
 quiet roles suppress false-positive lift warnings in `review`/`critique`.
 `impact.baseline.full.barLiftDb` excludes the quiet gap at the
 end of the build. `translation` defaults to the whole WAV.
+
+`translation` and `review.translation` measure unmatched RMS change across
+the playback profiles and scan the mono sum for persistent tones. Set
+`detailed:true` on `translation` or `review` to measure `truePeakDbtp`,
+`samplePeakDbfs`, `samplePeakFrame` (WAV-relative sample position),
+`crestDb` (sample peak minus RMS) and tones across playback profiles.
+For quicker checks, limit detailed analysis to the passage in question:
+
+```sh
+bun run soundloop translation '{"session":"ID","audio":"WAV","fromBar":2,"untilBar":4,"detailed":true}'
+```
+
+On stereo profiles check `monoTones.channels.left` and `.right` for
+hard-panned or opposite-polarity tones. Their `input` identifies the channel.
+Speaker simulations are linear filters. Neither a clean simulation nor a
+true-peak pass establishes how a device will sound at a given volume.
+
+`monoTones.peaks` reports persistent narrow peaks across 400–6000 Hz
+(limited by Nyquist). A peak must stand at least 12 dB above equal-bandwidth
+background in the surrounding third octave on either side in each
+half-overlapping Hann window. The first and last window centers must be at
+least 120 ms apart. Tracking allows about 50 cents per hop and 100 cents
+total excursion (both rounded up to FFT bins). Interpolated start and end
+pitches must be within 65 cents, to exclude moving chromatic lines. `relativeToRmsDb` compares the peak with
+the selection RMS. An exposed short note can yield `unknown` with an
+`intermittent` timestamp. When a loud peak fails the prominence gate,
+`maskedPeak` identifies the ambiguous window. A mono-only result cannot
+rule out a hard-panned source. The window length depends on sample rate; use
+`windowFrames`, `spanFrames` and `sampleRate` for exact durations.
+The `translation.monoTone` rule is a listening prompt, never a delivery limit.
+Compare the same frequency and time: different taps or versions can have
+different strongest notes.
+
+For a timeline-aligned master, inspect the reported `[fromFrame,untilFrame)`
+with surrounding context using `mix`:
+`bun run soundloop mix '{"session":"ID","fromFrame":96000,"untilFrame":192000,"monoTones":true}'`.
+`nodes[].monoTones` and output `monoTones` use session frames. For excerpts
+add the WAV's start offset. `master.mastering.monoTones` reports premaster
+and master separately. Its `matched` field measures the master peak’s bin
+path on the aligned premaster and subtracts the overall RMS gain. Missing
+alignment or insufficient signal can leave `matched` null. Use `contribution`
+to test source attribution.
+
 `compare` accepts `a`/`b` as aliases for `audio`/`other` and `summaryOnly:true`
 to omit the ~100 KB envelope frame array (like `fingerprint`/`transients`).
 
@@ -721,7 +807,8 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   below −60 dBFS across **all** channels. A zero limit forbids trailing silence;
   use `maxEndPeakDbfs` for a quiet last 20 ms. Check the exported WAV with
   `verify` for true peak. At zero lookahead the stock limiter controls sample
-  peaks only. A final lookahead limiter on `master` can trim the entire export
+  peaks only. Allow at least 31 frames of lookahead for full detector
+  support (1 ms at 48 kHz). A final lookahead limiter on `master` can trim the entire export
   to catch peaks at the cut. The trim depends on the window and is not applied
   to stems. Compare summed float stems to `premaster`. `plan` only computes
   metadata.
@@ -867,6 +954,30 @@ mean tempo over each interval. Above 8192 tempo events export fails with
 Same-pitch overlaps require explicit overlap or sustain handling. MIDI 1
 controllers are channel-wide: use separate tracks for independently bent
 voices. For exact playback of expressive scores, export WAV and `pack`.
+
+### Timing, space and loudness
+
+- `stock.delay` with `pingPong:true` sends the first echo left and alternates
+  feedback. The dry path stays stereo. The wet input is `(L + R) / 2`: centered material keeps its level,
+  a single channel contributes half, and opposite signals cancel.
+- Delay divisions and `stock.synth` LFO divisions read the mapped tempo at
+  the start of each processing block, adjusted for upstream latency. A step
+  inside a block takes effect at the next block. Delay changes glide.
+- Default bounce windows reserve effect tails using automation extrema,
+  the slowest effective tempo and feedback estimates. These are estimates,
+  especially for resonant filters. Inspect the end and extend `untilFrame`
+  where needed. Explicit ranges still take precedence.
+- Idle `stock.tape` at default tone is transparent. The graph compensates the
+  fixed center delay of active tape using maximum automated modulation depth.
+  Wow and flutter still move around that center, by design.
+- `stock.reverb` applies decay normalization to the late field only. Use
+  `erMix` to set early reflections independently of `decayS`.
+- `translation.monoBass` checks stereo-to-mono loss separately below 120 Hz.
+  More than 6 dB of loss prompts investigation if the bass reaches both
+  −60 dBFS RMS and −30 dB relative to the original broadband RMS. Check
+  `monoBass.evidence` even when broadband translation passes.
+- LUFS uses sample-rate-specific K weighting at 8 kHz and above. Below
+  8 kHz loudness is unknown. The original 48 kHz coefficients are unchanged.
 
 ## Export to a DAW (.dawproject) and compiled DSP kernels
 

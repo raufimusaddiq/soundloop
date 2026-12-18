@@ -1,6 +1,8 @@
 // Advisory mastering evidence: premaster vs master from one render. Nothing
 // here rejects a master or prescribes loudness; rules are disclosed with the
 // measured values so a client can disagree.
+import { magnitudes } from "./perception.ts"
+import { monoTones, MONO_TONE_METHOD } from "./mono-tones.ts"
 import type { DeviceTelemetry } from "./bounce.ts"
 import { disclose, judge, RULES, rulesFor, warningText, type RuleEvidence } from "./rules.ts"
 
@@ -96,6 +98,44 @@ export function transientLoss(pre: Stereo, post: Stereo, sr: number, lag = 0, wi
     method: "Peak-to-RMS in 100 ms windows. Picks the 8 most transient active premaster windows (RMS >= -50 dBFS) and measures the same aligned windows in the master." }
 }
 
+function programmeRmsDb(ch: Stereo) {
+  let power = 0, count = 0
+  for (const c of ch) for (const v of c) { power += v * v; count++ }
+  return count > 0 && power > 0 ? 10 * Math.log10(power / count) : null
+}
+
+// Follow the master's bin path rather than projecting a vibrato note
+// onto one fixed frequency. Use the same bins in the aligned premaster.
+function toneLevelAt(ch: Stereo, start: number, bins: number[], n: number) {
+  const span = n + (bins.length - 1) * n / 2
+  if (start < 0 || ch.some(c => start + span > c.length)) return null
+  const x = Float32Array.from({ length: span }, (_, i) => mono(ch, start + i))
+  let power = Infinity
+  for (const [i, k] of bins.entries()) {
+    const m = magnitudes([x], i * n / 2, n)
+    power = Math.min(power, m[k - 1] ** 2 + m[k] ** 2 + m[k + 1] ** 2)
+  }
+  const rms = Math.sqrt(2 * power / (n * (3 * (n - 1) / 8)))
+  return rms > 1e-5 ? toDb(rms) : null
+}
+
+function matchedTone(pre: Stereo, post: Stereo, lag: number | null, report: ReturnType<typeof monoTones>) {
+  const peak = report.peaks[0]
+  if (!peak || lag === null) return null
+  const preDb = toneLevelAt(pre, peak.fromFrame - lag, peak.bins, report.windowFrames)
+  const postDb = peak.rmsDbfs
+  const preProgramme = programmeRmsDb(pre), postProgramme = programmeRmsDb(post)
+  if (preDb === null || preProgramme === null || postProgramme === null) return null
+  const programmeGainDb = postProgramme - preProgramme
+  const rawDeltaDb = postDb - preDb
+  return {
+    hz: peak.hz, atMs: peak.atMs, premasterDbfs: round(preDb), masterDbfs: round(postDb),
+    programmeGainDb: round(programmeGainDb), toneDeltaDb: round(rawDeltaDb),
+    matchedDeltaDb: round(rawDeltaDb - programmeGainDb),
+    method: "Same frequency and time window in both taps, normalized by whole-signal programme RMS (programme gain), so a uniform level change cancels.",
+  }
+}
+
 export interface MasterChainDevice { id: string; type: string }
 
 export function masteringEvidence(pre: Stereo, post: Stereo, sr: number, limiterId: string,
@@ -126,14 +166,32 @@ export function masteringEvidence(pre: Stereo, post: Stereo, sr: number, limiter
   evidence.push(judge("master.crestLoss", crest.lossDb))
   evidence.push(judge("master.transientLoss", transients.medianLossDb))
   evidence.push(judge("master.tonalShift", centroidRatio === null ? null : round(centroidRatio - 1, 4)))
+  const tones = { premaster: monoTones(pre, sr), master: monoTones(post, sr) }
+  const tonePeak = tones.master.peaks[0]
+  const toneMatch = matchedTone(pre, post, align.lagFrames, tones.master)
+  const toneEvidence = { ...tones.master.evidence }
+  if (toneMatch) {
+    const context = "Advisory context: " + toneMatch.hz + " Hz at " + toneMatch.atMs +
+      " ms; matched tone change " + toneMatch.matchedDeltaDb + " dB relative to programme RMS."
+    toneEvidence.note = [toneEvidence.note, context].filter(Boolean).join(" ")
+  }
+  evidence.push(toneEvidence)
   const warnings = evidence.filter(e => e.status === "warn")
-    .map(e => `${e.device ? `[${e.device}] ` : ""}${warningText(e)}`)
+    .map(e => {
+      if (e.rule === "translation.monoTone" && tonePeak) {
+        const match = toneMatch
+          ? ` Matched same-frequency/time change ${toneMatch.matchedDeltaDb} dB relative to programme RMS (tone ${toneMatch.premasterDbfs} -> ${toneMatch.masterDbfs} dBFS, programme gain ${toneMatch.programmeGainDb} dB).`
+          : " Matched same-frequency/time premaster comparison unavailable."
+        return `[context] Advisory: ${e.device ? `[${e.device}] ` : ""}${warningText(e)} Near ${tonePeak.hz} Hz at ${tonePeak.atMs} ms.${match}`
+      }
+      return `${e.device ? `[${e.device}] ` : ""}${warningText(e)}`
+    })
   if (align.aligned === false)
     warnings.push(`Premaster and master differ by ${align.lagFrames} frames at the loudest peak; transient windows were compared at that lag.`)
   return {
     advisory: true,
     alignment: align,
-    crest, transients,
+    crest, transients, monoTones: { ...tones, matched: toneMatch, method: MONO_TONE_METHOD },
     gainReduction: lim ? { maxDb: lim.max.gainReductionDb ?? null, meanDb: meanGr, activeShare: lim.activeShare,
       blocks: lim.blocks, activeRule: "block counts as active above 0.1 dB of reduction" } : null,
     evidence, warnings,

@@ -10,7 +10,7 @@ import {
   tapMetrics, TruePeakMeter, truePeakAmplitude, TRUE_PEAK_AHEAD, TRUE_PEAK_BEHIND, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS,
 } from "./perception.ts"
 import { INSPECT_VERSION, Soundloop } from "./host.ts"
-import { TRUE_PEAK_VERSION } from "./perception.ts"
+import { K_WEIGHTING_VERSION, TRUE_PEAK_VERSION } from "./perception.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
 
 const SR = 48000
@@ -203,7 +203,7 @@ propTest("inspect-verify-and-cache-agree-on-true-peak-and-stale-reports-never-an
   gen.int({ min: 0, max: 1e6 }), gen.int({ min: 1, max: 5 }),
   async (seed, smoothTenths) => {
     expect(INSPECT_VERSION).toBeGreaterThanOrEqual(3)
-    expect(INSPECT_VERSION).toBe(1 + TRUE_PEAK_VERSION)
+    expect(INSPECT_VERSION).toBe(1 + TRUE_PEAK_VERSION + K_WEIGHTING_VERSION)
     const root = mkdtempSync(join(tmpdir(), "soundloop-truepeak-"))
     try {
       const host = new Soundloop(root)
@@ -217,6 +217,8 @@ propTest("inspect-verify-and-cache-agree-on-true-peak-and-stale-reports-never-an
       const bpm = host.sessions.attach(session).read(host.sessions.attach(session).head()).bpm
       // a v2 report written by the old 12-tap meter must be ignored, not served
       writeFileSync(join(dir, `${id}.${bpm}.inspect-v2.json`), JSON.stringify({ levels: { truePeakDbtp: { kind: "measured", value: -99 } } }))
+      // v3 used a fixed 48 kHz loudness filter for every input rate.
+      writeFileSync(join(dir, `${id}.${bpm}.inspect-v3.json`), JSON.stringify({ stale: true }))
       const decoded = decodeWav(bytes).channels
       const expected = Math.round(dB(truePeakAmplitude(decoded)) * 1000) / 1000
       const report = await host.call("inspect", { session, audio: id }) as { levels: { truePeakDbtp: { value: number; method: string } } }
@@ -249,3 +251,16 @@ for (const name of ["Falling-Lights", "Glasshouse-Sermon"]) {
     expect(Math.abs(ours - peak)).toBeLessThan(0.1) // ffmpeg prints one decimal
   }))
 }
+
+propTest("curvature-skip-equals-full-FIR-across-chunk-boundaries", { maxRuns: 20 }, property(
+  gen.int({ min: 0, max: 100000 }), gen.int({ min: 256, max: 1900 }), (seed, chunk) => {
+    const x = noise(seed, 4097, .02, .85)
+    // Put a sharp, nearly full-scale transition on the chunk seam.
+    x[chunk - 1] = .91
+    x[chunk] = -.87
+    const expected = bruteForce(x)
+    const meter = new TruePeakMeter()
+    for (let start = 0; start < x.length; start += chunk) meter.push(x.subarray(start, start + chunk))
+    expect(meter.finish()).toBe(expected)
+    expect(truePeakAmplitude([x])).toBe(expected)
+  }))

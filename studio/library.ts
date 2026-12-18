@@ -146,9 +146,44 @@ function samplersOf(project: Project, score: Score, rate: number, devices: reado
 
 type PackReader = (lock: { id: string; version: string; hash: string }) => Uint8Array
 
+/** Lightweight inventory of SFZ text assets (`meta.role: "sfz"`) in one revision: no paths, no decoding.
+ *  `available` means the digest-verified bytes exist; a missing or corrupt file is reported as unavailable. */
+export function sfzAssets(project: Project, revision: string): { id: string; hash: string; available: boolean }[] {
+  const out: { id: string; hash: string; available: boolean }[] = []
+  for (const asset of project.read(revision).assets ?? []) {
+    if (asset.meta?.role !== "sfz") continue
+    let available = false
+    try { assetBytes(project, asset.hash); available = true } catch { /* missing or corrupt */ }
+    out.push({ id: asset.id, hash: asset.hash, available })
+  }
+  return out
+}
+
+/** Only read and digest-verify project assets named by this SFZ's regions, matching exact asset ids/hashes
+ *  or their .wav/.flac aliases. Never opens arbitrary SFZ paths; gen/ names fall through to built-ins. */
+function sfzSampleFiles(project: Project, score: Score, sfz: string, skipHash?: string): Map<string, Uint8Array> {
+  const refs = new Set(parseSfz(sfz).regions.map((r) => r.sample))
+  const files = new Map<string, Uint8Array>()
+  const byId = new Map((score.assets ?? []).map(a => [a.id, a.hash]))
+  const hashes = new Set(byId.values())
+  const resolve = (key: string) => byId.get(key) ?? (hashes.has(key) ? key : undefined)
+  const loaded = new Map<string, Uint8Array>()
+  for (const name of refs) {
+    // Exact IDs have priority over hashes and extension aliases, independent
+    // of score order. Generated names remain reserved for built-in samples.
+    if (name.startsWith("gen/")) continue
+    const hash = resolve(name) ?? resolve(name.replace(/\.(wav|flac)$/i, ""))
+    if (!hash || hash === skipHash) continue
+    let bytes = loaded.get(hash)
+    if (!bytes) { bytes = assetBytes(project, hash); loaded.set(hash, bytes) }
+    files.set(name, bytes)
+  }
+  return files
+}
+
 /** Decoded, rate-converted instruments for every stock.multisampler that needs the host: a locked pack
- *  (digest-verified artifact via readPack) or an SFZ asset (samples named by asset hash, optionally with
- *  a .wav/.flac suffix). Built-in presets and inline SFZ resolve inside the device and need nothing here.
+ *  (digest-verified artifact via readPack), an SFZ asset, or inline SFZ referencing project asset ids/hashes
+ *  (optionally with a .wav/.flac suffix). Built-in presets and gen/ samples resolve inside the device.
  *  `devices`/`packages` resolve e.g. a probe chain against the revision's assets instead of its own devices/locks. */
 export function instrumentInputs(project: Project, revision: string, rate: number,
     readPack?: PackReader, devices?: readonly Device[], packages?: Score["packages"]): Map<string, Instrument> {
@@ -167,15 +202,14 @@ function instrumentsOf(project: Project, score: Score, rate: number, readPack: P
       if (!readPack) throw Error(`multisampler pack ${dev.pack} needs a package cache`)
       out.set(dev.id, loadInstrument({ ...decodePack(readPack(lock)), name: dev.pack }, rate))
     } else if (dev.asset !== undefined) {
-      const asset = (score.assets ?? []).find((a) => a.hash === dev.asset || a.id === dev.asset)
+      const asset = score.assets?.find(a => a.id === dev.asset) ?? score.assets?.find(a => a.hash === dev.asset)
       if (!asset) throw Error(`Missing SFZ asset: ${dev.id} (${dev.asset})`)
-      const files = new Map<string, Uint8Array>()
-      for (const a of score.assets ?? []) {
-        if (a.hash === asset.hash || !existsSync(join(project.dir, "assets", a.hash))) continue
-        const bytes = assetBytes(project, a.hash)
-        for (const name of [a.hash, `${a.hash}.wav`, `${a.hash}.flac`, a.id, `${a.id}.wav`, `${a.id}.flac`]) files.set(name, bytes)
-      }
-      out.set(dev.id, loadInstrument({ name: asset.id, sfz: new TextDecoder().decode(assetBytes(project, asset.hash)), files }, rate))
+      const sfz = new TextDecoder().decode(assetBytes(project, asset.hash))
+      const files = sfzSampleFiles(project, score, sfz, asset.hash)
+      out.set(dev.id, loadInstrument({ name: asset.id, sfz, files }, rate))
+    } else if (dev.sfz !== undefined) {
+      const files = sfzSampleFiles(project, score, dev.sfz)
+      out.set(dev.id, loadInstrument({ name: dev.id, sfz: dev.sfz, files }, rate))
     }
   }
   return out

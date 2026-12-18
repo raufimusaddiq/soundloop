@@ -9,7 +9,7 @@ const reviewChecks = ["sheet", "inspect", "fingerprint", "translation", "critiqu
 export const stages = [
   { tool: "preflight", purpose: "Check the written score, layers and brief before rendering", optional: ["lab", "probe", "layers", "arrangement", "critique"] },
   { tool: "bounce", purpose: "Render the full master from frame zero after preflight", optional: ["plan", "mix"] },
-  { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together. sectionBars entries may be {bar, role}; role is a free lowercase name (intro, breakdown, outro, interlude, verse, prechorus, chorus, drop, bridge have defaults; custom names like hook or build carry none) and quiet defaults suppress lift warnings; explicit intents, expectLift and energyTarget always win. compare accepts a/b aliases and summaryOnly.",
+  { tool: "review", purpose: "Inspect the waveform, spectrogram, dynamics and musical checks together. Use detailed:true to compare tones and true peaks across playback profiles, then isolate the passage using mix with monoTones:true. sectionBars entries may be {bar, role}; role is a free lowercase name (intro, breakdown, outro, interlude, verse, prechorus, chorus, drop, bridge have defaults; custom names like hook or build carry none) and quiet defaults suppress lift warnings; explicit intents, expectLift and energyTarget always win. compare accepts a/b aliases and summaryOnly.",
     includes: reviewChecks,
     optional: ["impact", "transients", "phase", "masking", "audibility", "vocalSpace", "vocal", "contribution", "audition", "compare", "reference"] },
   { tool: "verify", purpose: "Check the reviewed WAV against delivery limits including a peak ceiling" },
@@ -19,6 +19,7 @@ export const stages = [
 // A creative loop distinct from the four mandatory evidence markers.
 export const productionLoop = [
   { topic: "brief", tools: ["guide", "schema"] },
+  { topic: "instruments", tools: ["capabilities", "device", "patches", "packages", "probe"] },
   { topic: "synthesis", tools: ["lab", "dsl", "probe"] },
   { topic: "performance", tools: ["create", "script", "edit"] },
   { topic: "layering", tools: ["layers", "preflight"] },

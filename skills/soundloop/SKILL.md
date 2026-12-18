@@ -13,11 +13,15 @@ and asset IDs — no shell, no plugin loading.
 
 ## Facts first
 
-- Start with `guide` for production decisions and `workflow` for the evidence
-  loop. Use `status {session}` when resuming a project. `guide metrics`
-  explains quantities, signs and missing measurements.
-  `lab` lists modeling primitives and performance controls. Test a custom
-  source, stock chain or scanned CLAP or VST3 device with `probe` before committing.
+- Cold start: call `capabilities` first. Filter by sound, role or effect with `query`, and include `session` for project assets. Read `describe` for
+  tool capabilities: operation names, input schemas (required fields and
+  optional inputs such as `query?` and `session`), `music` helper signatures
+  and local-only CLI commands. Run `guide` with no topic to list topics, then
+  `guide instruments` for instrument selection. Use `workflow` for the
+  evidence loop, `lab` for modeling primitives and host status, and
+  `status {session}` when resuming. `guide metrics` explains quantities, signs
+  and missing measurements. Test a custom source, stock chain, preset or
+  scanned CLAP or VST3 device with `probe` before committing.
   Compare written parts in `layers`, then use `contribution` to audition a
   track, return or insert in the context of the full mix.
   Use `audibility` for numeric evidence of a buried part or return and
@@ -50,11 +54,19 @@ and asset IDs — no shell, no plugin loading.
   reason): run `rules`. Name section intent in `impact` or
   `review.sectionIntents` so deliberate quiet or steady sections aren't
   judged as failed lifts.
-- Check `lab` before choosing a plugin. CLAP and VST3 need their respective
-  native hosts; VST3 without its host and all LV2 entries are discovery-only.
-  `plugins.scan` roots are configured by the host (e.g.
-  `SOUNDLOOP_PLUGIN_PATH` or the local `scan-plugins` CLI command), never by
-  agent path arguments; use `plugins.list`/`plugins.describe`/`plugins.state`.
+- Availability is not readiness. `lab.plugins.installed` reports host
+  binaries present; `inventoryState` distinguishes unscanned, invalid and scanned inventories;
+  `inventoryEntries` is historical and `supportedEntries` counts digest-verified candidates; confirm playback using `probe`. CLAP and VST3 need their respective native hosts; VST3
+  without its host and all LV2 entries are discovery-only. Plugin
+  `scan-plugins` roots come from `SOUNDLOOP_PLUGIN_PATH` or the local
+  `scan-plugins` CLI command, never agent path arguments; use
+  `plugins.list`/`plugins.describe`/`plugins.state`. A `packages` result
+  reflects only the host-configured registry (`SOUNDLOOP_REGISTRY`), not
+  installed assets; an empty list is not proof a library is absent locally.
+  `samples` searches project audio. Use `capabilities` with `session` for SFZ mappings. A preset, pack or plugin
+  being present does not prove it fits the brief or sounds good; probe it.
+  `status.ready` and `deliver.ready` cover technical checks only, not taste
+  or listening.
   `freeze`/`thaw`, `preset.save`/`preset.list`/`preset.apply`, `generate`,
   `dsl`, `patches`/`patch`, `mix`, `timbre`, `palette`, `critique` and `master`
   exist. Use `kind:"bus"` in `edit` or `script`. For large CLI requests use
@@ -63,9 +75,11 @@ and asset IDs — no shell, no plugin loading.
   take a bare word (CLI only; MCP always takes JSON). Genre palettes and template songs were removed; the
   taste reference is principles-only.
 - For recorded takes use `audioClips` (comp lanes, fades, warp) and
-  `consolidate`; for SFZ instruments use `stock.multisampler`. Check asset
-  and pack availability first. For playback use `transport.swap` then
-  `transport.play` in a persistent MCP host; offline rendering is independent.
+  `consolidate`. For SFZ instruments use `stock.multisampler` with exactly one
+  of `preset`, inline `sfz`, locked `pack` or SFZ `asset`; see
+  [sound design](references/sound-design.md) for valid examples. For playback
+  use `transport.swap` then `transport.play` in a persistent MCP host; offline
+  rendering is independent.
 - Use `reference` for a supplied mix and `vocal` for an isolated vocal
   with an optional bed. For DAW handoff use `dawproject` with `includeStems`
   if there are audio clips or non-portable processors. `pack` retains
@@ -75,6 +89,38 @@ and asset IDs — no shell, no plugin loading.
   named by content digest plus `cues.json` timeline metadata (drop-frame is
   only available at 30000/1001 or 60000/1001). `encode` needs local FFmpeg
   via `SOUNDLOOP_FFMPEG` or PATH and verifies decoded output before publishing.
+
+## Native-first instrument choice
+
+Choose instruments before writing parts. Start from the brief and `guide
+instruments`, then try native sources:
+
+1. Modeled DSP patches from `patches`/`patch` (for example strings, winds or
+   keys as `dsl` patches).
+2. Generated SFZ presets on `stock.multisampler`: `stock.keys`, `stock.kit`,
+   `stock.strings`, `stock.winds`, `stock.brass`, or inline SFZ using
+   `gen/` sample names. `stock.strings`, `stock.winds` and `stock.brass` are
+   generated SFZ instruments, not recorded orchestral banks. Do not claim
+   their quality until you have probed register and velocity and, where
+   possible, listened.
+3. Custom `dsl` sources, `generate` and `probe` when the native patches do not
+   serve the intent.
+
+Only use external sample libraries, SFZ packs or assets, plugins, downloads or
+user-supplied material when the brief or user permits them. Do not scan
+plugins, install packages, download banks or ask for outside setup
+unrequested. If a needed capability is absent, report the gap (IDs and
+versions) rather than substituting silently.
+
+Paths: host state lives under `.soundloop/` or `$SOUNDLOOP_HOME`, with
+sessions in `sessions/<id>`, digest assets in `sessions/<id>/assets/<sha256>`,
+exports in `sessions/<id>/exports/`, packages in `packages/`, plugin inventory
+in `plugins/inventory.json`, native hosts in `plugins-build/` and presets in
+`presets/`. Resolve an export with `artifact-path SESSION ARTIFACT_ID`. MCP
+takes IDs; local `new`, `import`, `unpack`, `scan-plugins` and
+`artifact-path` take paths. Local `import` supports SFZ plus relative WAV/FLAC files.
+Use `soundfont-list` and `soundfont-import` locally for SF2/SF3 conversion.
+Use `sfz.import` with project hashes or generated names over MCP.
 
 ## Working loop
 
@@ -111,6 +157,13 @@ and asset IDs — no shell, no plugin loading.
    `deliver`. Use `status` for missing steps. If `master` or another edit
    changes the revision, repeat on the new head. Deliver only the exact WAV
    identified in a ready receipt; distinguish technical readiness from taste.
+
+For mixing and mastering, aim for one release across playback systems unless
+the user requests variants. Run `translation` with `detailed:true` on the
+passage to compare tones, peaks and level loss across playback profiles.
+Trace exposed notes with `mix {monoTones:true}` and
+`contribution` before adjusting the master. Follow the cross-playback steps
+in [mix](references/mix.md). Device listening remains unknown until tested.
 
 ## Playbooks
 

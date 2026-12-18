@@ -3,7 +3,7 @@
 // (resolveParams/describe/divisionMs); DSP reads them live so setParam
 // automates without resetting filter/buffer/voice state.
 import type { Device as ScoreDevice, Params } from "./types.ts"
-import { describe, divisionMs, resolveParams, satLatencyFrames, satOversample, SAT_HALFBAND_M, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
+import { CONVOLVER_PART, describe, divisionMs, resolveParams, satLatencyFrames, satOversample, SAT_HALFBAND_M, tapeLatencyMs, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
 import { createDslDevice, resolveDeviceSource } from "./dsp/device.ts"
 import type { TableBinding } from "./dsp/tables.ts"
 import { normalizeNewlines } from "./dsp/compiler.ts"
@@ -25,6 +25,7 @@ export interface DeviceBuildOptions {
   state?: string
   plugins?: PluginRuntimeOptions
   maxDelayMs?: number // stock.delay history capacity hint (max reachable time, including automation)
+  tapeLatencyMs?: number // stock.tape fixed centre-delay hint (max over params and automation)
   irAsset?: string // sha256 of WAV IR asset (stock.convolver); resolved when projectDir given
   projectDir?: string // <project>/assets/<sha256> lookup root for convolver IR assets
   irChannels?: [Float32Array, Float32Array] // pre-decoded stereo IR (host/library/tests)
@@ -520,6 +521,9 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
     }
     bufL = nl; bufR = nr; wp = cap
   }
+  // A fixed mid signal starts on the left. A gain derived from moving
+  // correlation would modulate the repeats when L and R have different pitches.
+  const pingInput = (x: number, y: number) => (x + y) * .5
   return {
     id: "stock.delay", type: "stock.delay", params: p, latency: 0, // echo is musical, not latency
     process(l, r, ctx = {}) {
@@ -547,8 +551,13 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           const dl = lp[0].run(hp[0].run(bufL[q]))
           const dr = lp[1].run(hp[1].run(bufR[q]))
           const x = l[i]!; const y = r[i]!
-          bufL[wp] = x + feedback * (pingpong ? dr : dl)
-          bufR[wp] = y + feedback * (pingpong ? dl : dr)
+          if (pingpong) {
+            bufL[wp] = pingInput(x, y) + feedback * dr
+            bufR[wp] = feedback * dl
+          } else {
+            bufL[wp] = x + feedback * dl
+            bufR[wp] = y + feedback * dr
+          }
           l[i] = x * (1 - mix) + mix * dl // wet-only at mix 1: no dry duplication on returns
           r[i] = y * (1 - mix) + mix * dr
           if (++q >= cap) q = 0
@@ -575,8 +584,13 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         const dl = lp[0].run(hp[0].run(dlRaw))
         const dr = lp[1].run(hp[1].run(drRaw))
         const x = l[i]!; const y = r[i]!
-        bufL[wp] = x + feedback * (pingpong ? dr : dl)
-        bufR[wp] = y + feedback * (pingpong ? dl : dr)
+        if (pingpong) {
+          bufL[wp] = pingInput(x, y) + feedback * dr
+          bufR[wp] = feedback * dl
+        } else {
+          bufL[wp] = x + feedback * dl
+          bufR[wp] = y + feedback * dr
+        }
         l[i] = x * (1 - mix) + mix * dl
         r[i] = y * (1 - mix) + mix * dr
         if (++wp >= cap) wp = 0
@@ -760,9 +774,9 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
         // pass 3: early/late blend, low cut, width, dry/wet
         for (let i = 0; i < n; i++) {
           const dryL = l[o + i]!; const dryR = r[o + i]!
-          let wL = (outL[i]! * 0.7071 + erMix * erDL[i]!) * wetNorm; let wR = (outR[i]! * 0.7071 + erMix * erDR[i]!) * wetNorm
-          wL = cut[0].run(wL)
-          wR = cut[1].run(wR)
+          // Decay normalization belongs to the late field alone.
+          let wL = cut[0].run(outL[i]! * 0.7071 * wetNorm + erMix * erDL[i]!)
+          let wR = cut[1].run(outR[i]! * 0.7071 * wetNorm + erMix * erDR[i]!)
           if (trackHiCut) { wL = hiCut[0].run(wL); wR = hiCut[1].run(wR) }
           // Small cross-mix keeps the L/R wet pair partially correlated for mono input.
           const blend = 0.18
@@ -1735,7 +1749,7 @@ const chorusDevice = (p: Params, sr: number): Built => {
   }
 }
 
-const tapeDevice = (p: Params, sr: number): Built => {
+const tapeDevice = (p: Params, sr: number, options?: DeviceBuildOptions): Built => {
   const size = Math.ceil((32 * sr) / 1000) + 8 // 2 + 2 * (10 + 3) ms max
   const bufL = new Float32Array(size)
   const bufR = new Float32Array(size)
@@ -1746,7 +1760,11 @@ const tapeDevice = (p: Params, sr: number): Built => {
   let seedL = 0x1234567
   let seedR = 0x89abcdef
   return {
-    id: "stock.tape", type: "stock.tape", params: p, latency: 0,
+    id: "stock.tape", type: "stock.tape", params: p,
+    get latency() {
+      const ms = options?.tapeLatencyMs ?? tapeLatencyMs(p)
+      return Math.round((ms * sr) / 1000)
+    },
     process(l, r) {
       const driveDb = clamp(num(p, "driveDb", 0), 0, 36)
       const drive = db(driveDb)
@@ -1758,8 +1776,10 @@ const tapeDevice = (p: Params, sr: number): Built => {
       const hissLevel = clamp(num(p, "hissLevel", 0), 0, 1)
       const toneHz = clamp(num(p, "toneHz", 20000), 500, 20000)
       const tk = 1 - Math.exp((-2 * Math.PI * toneHz) / sr)
-      const baseMs = 2 + wowDepth + flutDepth
-      const idle = driveDb === 0 && hissLevel === 0 && wowDepth === 0 && flutDepth === 0
+      // The graph compensates one fixed frame count for the whole render.
+      // Modulation moves around this centre even on a zero-depth plateau.
+      const baseMs = Math.round((options?.tapeLatencyMs ?? tapeLatencyMs(p)) * sr / 1000) * 1000 / sr
+      const idle = baseMs === 0
       for (let i = 0; i < l.length; i++) {
         let xL = l[i]!; let xR = r[i]!
         if (driveDb > 0) {
@@ -1767,12 +1787,10 @@ const tapeDevice = (p: Params, sr: number): Built => {
           xR = Math.tanh(xR * drive) / norm
         }
         if (idle) {
-          // Fixed 2 ms delay + tone LP only (wow/flutter/hiss all zero).
+          // Keep delay history/phase coherent for later automation, but output without the fixed delay.
           bufL[wp] = xL; bufR[wp] = xR
-          const yL = chorusRead(bufL, wp - (baseMs * sr) / 1000)
-          const yR = chorusRead(bufR, wp - (baseMs * sr) / 1000)
-          lpL += tk * (yL - lpL); lpR += tk * (yR - lpR)
-          l[i] = lpL; r[i] = lpR
+          lpL += tk * (xL - lpL); lpR += tk * (xR - lpR)
+          if (toneHz >= 20000) { l[i] = xL; r[i] = xR } else { l[i] = lpL; r[i] = lpR }
           wp = (wp + 1) % size
           continue
         }
@@ -1825,7 +1843,6 @@ const IR_PRESETS: Record<string, IrSpec> = {
   concert_hall: { frames: 3.8, rt60: 2.2, early: [0.017, 0.029, 0.043, 0.067, 0.098, 0.141, 0.203], dampHz: 4500, velvet: 260 },
   tight_chamber: { frames: 0.7, rt60: 0.35, early: [0.005, 0.009, 0.015, 0.023], dampHz: 9000, velvet: 320 },
 }
-const PRESET_TAIL_MS: Record<string, number> = { studio_room: 1800, warm_plate: 2400, concert_hall: 3800, tight_chamber: 700 }
 
 function syntheticIr(preset: string, sr: number, trim: number): [Float64Array, Float64Array] {
   const spec = IR_PRESETS[preset] ?? IR_PRESETS.studio_room!
@@ -1940,7 +1957,7 @@ function fft2(re: Float64Array, im: Float64Array, plan: Fft2Plan, inverse: boole
   if (inverse) { const s = 1 / n; for (let i = 0; i < n; i++) { re[i] = re[i]! * s; im[i] = im[i]! * s } }
 }
 
-const PART = 512 // partition size (frames); FFT size = 2*PART (overlap-save, linear conv per partition)
+const PART = CONVOLVER_PART // partition size (frames); FFT size = 2*PART (overlap-save, linear conv per partition)
 class PartitionedConvolver {
   readonly nParts: number
   readonly irFrames: number
@@ -2128,7 +2145,7 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
         }
       }
     },
-    telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + (PRESET_TAIL_MS[preset] ?? 1800) * trim, peak }),
+    telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + (irFrames + PART) * 1000 / sr, peak }),
     dispose: () => conv.dispose(),
   }
 }
@@ -2239,8 +2256,8 @@ const flangerDevice = (p: Params, sr: number): Built => {
       const mix = clamp(num(p, "mix", 0.5), 0, 1)
       for (let i = 0; i < l.length; i++) {
         const dryL = l[i]!; const dryR = r[i]!
-        const dL = clamp((base + depth * Math.sin(2 * Math.PI * ph)) * sr / 1000, 0.1, size - 2)
-        const dR = clamp((base + depth * Math.sin(2 * Math.PI * (ph + stPh))) * sr / 1000, 0.1, size - 2)
+        const dL = clamp((base + depth * Math.sin(2 * Math.PI * ph)) * sr / 1000, 1, size - 2)
+        const dR = clamp((base + depth * Math.sin(2 * Math.PI * (ph + stPh))) * sr / 1000, 1, size - 2)
         const wetL = chorusRead(bufL, wp - dL)
         const wetR = chorusRead(bufR, wp - dR)
         bufL[wp] = dryL + fb * wetL
@@ -2855,13 +2872,14 @@ export function createScoreDevice(
   def: ScoreDevice,
   sampleRate: number,
   plugins?: PluginRuntimeOptions,
-  options: Pick<DeviceBuildOptions, "maxDelayMs" | "projectDir" | "irChannels" | "instrument" | "chokeBus" | "tables"> = {},
+  options: Pick<DeviceBuildOptions, "maxDelayMs" | "tapeLatencyMs" | "projectDir" | "irChannels" | "instrument" | "chokeBus" | "tables"> = {},
 ): Device {
   return createDevice(def.type, def.params, sampleRate, {
     instrument: options.instrument, chokeBus: options.chokeBus, tables: options.tables ?? def.tables,
     preset: def.preset, sfz: def.sfz, pack: def.pack, sfzAsset: def.type === "stock.multisampler" ? def.asset : undefined,
     id: def.id, source: def.source, patch: def.patch, plugin: def.plugin, state: def.state, binaryDigest: def.binaryDigest, plugins,
     maxDelayMs: options.maxDelayMs,
+    tapeLatencyMs: options.tapeLatencyMs,
     irAsset: def.type === "stock.convolver" ? def.asset : undefined,
     projectDir: options.projectDir,
     irChannels: def.type === "stock.convolver" ? options.irChannels : undefined,

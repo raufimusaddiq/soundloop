@@ -233,11 +233,59 @@ function biquad(x: ArrayLike<number>, b0: number, b1: number, b2: number, a1: nu
 
 const toL = (z: number): number => -0.691 + 10 * Math.log10(Math.max(z, 1e-30))
 
+/** Biquad stage coefficients in the BS.1770 sign convention (a0 = 1). */
+export interface KWeightingStage { b0: number; b1: number; b2: number; a1: number; a2: number }
+export interface KWeightingCoefficients { shelf: KWeightingStage; hp: KWeightingStage }
+
+/** Bump when per-rate K-weighting results can change; cached reports fold it in. */
+export const K_WEIGHTING_VERSION = 2
+/** Below this rate the bilinear design is ill-conditioned; LUFS reports unknown. */
+export const K_WEIGHTING_MIN_RATE = 8000
+
+// BS.1770-5 Annex 1 table, kept bit-exact at 48 kHz.
+const K48: KWeightingCoefficients = {
+  shelf: { b0: 1.53512485958697, b1: -2.69169618940638, b2: 1.19839281075203, a1: -1.69065929318241, a2: 0.73248077421585 },
+  hp: { b0: 1, b1: -2, b2: 1, a1: -1.99004745483398, a2: 0.99007225036621 },
+}
+
+/** BS.1770 K-weighting analog prototypes (high shelf + RLB high-pass) bilinearly redesigned for `sr`. */
+export function kWeightingCoefficients(sr: number): KWeightingCoefficients | null {
+  if (!Number.isFinite(sr) || sr < K_WEIGHTING_MIN_RATE) return null
+  if (sr === 48000) return K48
+  const shelfK = Math.tan((Math.PI * 1681.974450955533) / sr)
+  const G = 3.999843853973347, Qs = 0.7071752369554196
+  const Vh = 10 ** (G / 20), Vb = Vh ** 0.4996667741545416
+  const shelfA0 = 1 + shelfK / Qs + shelfK * shelfK
+  const shelf: KWeightingStage = {
+    b0: (Vh + (Vb * shelfK) / Qs + shelfK * shelfK) / shelfA0,
+    b1: (2 * (shelfK * shelfK - Vh)) / shelfA0,
+    b2: (Vh - (Vb * shelfK) / Qs + shelfK * shelfK) / shelfA0,
+    a1: (2 * (shelfK * shelfK - 1)) / shelfA0,
+    a2: (1 - shelfK / Qs + shelfK * shelfK) / shelfA0,
+  }
+  const hpK = Math.tan((Math.PI * 38.13547087602444) / sr)
+  const Qh = 0.5003270373238773
+  const hpA0 = 1 + hpK / Qh + hpK * hpK
+  const hp: KWeightingStage = {
+    b0: 1, b1: -2, b2: 1,
+    a1: (2 * (hpK * hpK - 1)) / hpA0,
+    a2: (1 - hpK / Qh + hpK * hpK) / hpA0,
+  }
+  return { shelf, hp }
+}
+
+function kWeightedChannel(c: Float32Array, k: KWeightingCoefficients): Float64Array {
+  const { shelf, hp } = k
+  return biquad(biquad(c, shelf.b0, shelf.b1, shelf.b2, shelf.a1, shelf.a2), hp.b0, hp.b1, hp.b2, hp.a1, hp.a2)
+}
+
 export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
   if (ch.length > 2) return unk("channel_layout_required")
   const n = len(ch)
   if (n === 0) return unk("no_samples")
-  const filtered = ch.map((c) => biquad(biquad(c, 1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585), 1, -2, 1, -1.99004745483398, 0.99007225036621))
+  const kw = kWeightingCoefficients(sr)
+  if (!kw) return unk("sample_rate_too_low")
+  const filtered = ch.map((c) => kWeightedChannel(c, kw))
   // BS.1770-4: fixed 400 ms blocks at 75 % overlap (100 ms hop at 48 kHz). No
   // partial tail blocks: a clip shorter than one block measures unknown.
   // Prefix sums give each block power in O(1) instead of re-summing 4x.
@@ -262,11 +310,7 @@ export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
   const gated = kept.filter((p) => p >= zRel) // relative gate re-checks absolute-gate survivors only
   const value = toL(gated.reduce((a, b) => a + b, 0) / gated.length)
   if (!Number.isFinite(value)) return unk("filter_unstable")
-  // The K-weighting coefficient table (BS.1770-5 Annex 1) is specified at
-  // 48 kHz; other rates reuse it, so off-48 kHz loudness is an estimate.
-  return sr === 48000
-    ? { kind: "measured", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length }
-    : { kind: "estimate", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length, reason: "k_weighting_fixed_48k" }
+  return { kind: "measured", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length }
 }
 
 // ---- True peak: 4x oversampling (ITU-R BS.1770-5 Annex 2 structure) ---------
@@ -310,6 +354,23 @@ export const TRUE_PEAK_PHASES: readonly Float64Array[] = (() => {
 /** |interpolated| <= bound * max|window|: windows whose peak cannot beat the running maximum are skipped exactly. */
 export const TRUE_PEAK_GAIN_BOUND: number = 1e-9 + Math.max(
   ...TRUE_PEAK_PHASES.map((h) => h.reduce((s, v) => s + Math.abs(v), 0)))
+
+// For smooth audio, bound each interpolated sample by a convex combination
+// of its two adjacent samples plus a remainder. Subtract the line with the
+// kernel's DC gain and first moment. The residual's two vanishing moments
+// allow two summations by parts: |error| <= ||prefix²(residual)||₁ max|Δ²x|.
+// Fall back to the general bound if a future kernel extrapolates.
+const curvatureBound = Math.max(...TRUE_PEAK_PHASES.slice(1).map(h => {
+  const left = h.reduce((sum, v, i) => sum + v * (TRUE_PEAK_BEHIND - i), 0)
+  if (left < 0 || left > 1) return Infinity
+  let first = 0, second = 0, bound = 0
+  for (let i = 0; i < h.length - 2; i++) {
+    first += h[i] - (i === TRUE_PEAK_BEHIND - 1 ? left : i === TRUE_PEAK_BEHIND ? 1 - left : 0)
+    second += first
+    bound += Math.abs(second)
+  }
+  return bound
+}))
 
 // Shared scratch: push() is synchronous, so one buffer serves every meter.
 let tpScratch = new Float64Array(0)
@@ -357,20 +418,29 @@ export class TruePeakMeter {
     const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
     const bound = TRUE_PEAK_GAIN_BOUND
     let wmax = -1
-    for (let c = this.next; c <= after - 1 - TRUE_PEAK_AHEAD; c++) {
+    const stop = after - TRUE_PEAK_AHEAD
+    // Reuse one conservative curvature maximum across a block. The margin
+    // covers roundoff in the bound; all possible winners use the exact FIR.
+    let error = Infinity
+    for (let c = this.next; c < stop; c++) {
       const o = c - TRUE_PEAK_BEHIND - base
-      if (wmax < 0) {
-        wmax = 0
-        for (let j = 0; j < T; j++) { const a = Math.abs(w[o + j]!); if (a > wmax) wmax = a }
-      } else {
-        const enter = Math.abs(w[o + T - 1]!)
-        if (enter >= wmax) wmax = enter
-        else if (Math.abs(w[o - 1]!) >= wmax) {
-          wmax = 0
-          for (let j = 0; j < T; j++) { const a = Math.abs(w[o + j]!); if (a > wmax) wmax = a }
+      if (n >= 256) {
+        if ((c - this.next) % 64 === 0) {
+          let max = 0
+          const end = o + Math.min(64, stop - c) + T - 1
+          for (let j = o + 2; j < end; j++)
+            max = Math.max(max, Math.abs(w[j] - 2 * w[j - 1] + w[j - 2]))
+          error = max * curvatureBound + peak * 1e-9
         }
+        const i = o + TRUE_PEAK_BEHIND
+        if (Math.max(Math.abs(w[i - 1]), Math.abs(w[i])) + error <= peak) continue
+      } else {
+        if (wmax < 0 || Math.abs(w[o - 1]!) >= wmax) {
+          wmax = 0
+          for (let j = 0; j < T; j++) wmax = Math.max(wmax, Math.abs(w[o + j]!))
+        } else wmax = Math.max(wmax, Math.abs(w[o + T - 1]!))
+        if (wmax * bound <= peak) continue
       }
-      if (wmax * bound <= peak) continue
       let y1 = 0, y2 = 0, y3 = 0
       for (let j = 0; j < T; j++) {
         const v = w[o + j]!
@@ -999,9 +1069,8 @@ export function fingerprintBars(channels: Float32Array[], options: FingerprintOp
   const durationMs = (n / sr) * 1000
 
   // K-weighted channels once for per-bar loudness-ish and per-section LUFS slices.
-  const kWeighted = ch.length <= 2
-    ? ch.map((c) => biquad(biquad(c, 1.53512485958697, -2.69169618940638, 1.19839281075203, -1.69065929318241, 0.73248077421585), 1, -2, 1, -1.99004745483398, 0.99007225036621))
-    : null
+  const kwCoefficients = ch.length <= 2 ? kWeightingCoefficients(sr) : null
+  const kWeighted = kwCoefficients ? ch.map((c) => kWeightedChannel(c, kwCoefficients)) : null
 
   const barEnergy = new Float64Array(barCount)
   const barSamplesN = new Float64Array(barCount)
@@ -1530,11 +1599,12 @@ export function verify(channels: Float32Array[], limits: Limits, options: Option
   return out
 }
 
-// Limitations: the K-weighting coefficient table is fixed at 48 kHz (BS.1770-5
-// fixes it there), so off-48 kHz LUFS is labelled an estimate; at 48 kHz the
-// gate follows BS.1770-4 (400 ms blocks, 75 % overlap, relative gate applied
-// to absolute-gate survivors only), but clips shorter than one full block
-// report unknown instead of a partial-block value. True peak uses a
+// Limitations: K-weighting uses the exact BS.1770-5 48 kHz table there and
+// the same analog prototypes bilinearly redesigned at other rates >= 8 kHz
+// (below that LUFS reports unknown); the gate follows BS.1770-4 (400 ms
+// blocks, 75 % overlap, relative gate applied to absolute-gate survivors
+// only), but clips shorter than one full block report unknown instead of a
+// partial-block value. True peak uses a
 // 128-tap 4-phase Kaiser-windowed-sinc interpolator (see TRUE_PEAK_PHASES;
 // calibrated against FFmpeg ebur128 and a 16x reference). Chroma maps spectral peaks above 60 Hz with triangular cent
 // weights and picks keys by Krumhansl-Kessler correlation plus opening-bass

@@ -1,7 +1,9 @@
+import { listSoundFont, importSoundFont } from "./soundfont-import.ts"
 import { readdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { Soundloop, tools } from "./host.ts"
 import { importAsset } from "./library.ts"
+import { importSfz } from "./sfz-import.ts"
 import { nativePlayFile } from "./audio/monitor.ts"
 import { monitor } from "./live.ts"
 import { AudioPreview, ImagePreview, serve } from "./mcp.ts"
@@ -20,8 +22,10 @@ function usage(message: string): Error {
 }
 
 const local = [
+  "soundfont-list <bank.sf2|bank.sf3>",
+  "soundfont-import <session> <bank.sf2|bank.sf3> <bank> <program>",
   "guide [topic]",
-  "new <score.js|@score.js|--file score.js|-|--stdin>", "unpack <bundle.json>", "import <session> <audio-file>",
+  "new <score.js|@score.js|--file score.js|-|--stdin>", "unpack <bundle.json>", "import <session> <audio-file|file.sfz>",
   "monitor <session> <fromBar> <untilBar>", "scan-plugins <dir...>",
   "artifact-path <session> <artifact-id> [--raw]", "mcp",
   "sheet <json> [--stdout]", "review <json> [--stdout]",
@@ -33,6 +37,7 @@ const local = [
 // CLI-only conveniences. MCP clients always send JSON arguments and never paths.
 /** Tools that accept one bare word instead of JSON, e.g. device stock.eq. */
 const BARE: Record<string, string> = {
+  capabilities: "query",
   device: "type", patch: "name", patches: "query", packages: "query", "plugins.describe": "id", "preset.list": "query",
   guide: "topic", rules: "tool",
 }
@@ -51,7 +56,7 @@ dsl and new also take raw PsychoScript (inline, file, @file, --file, stdin). One
 device stock.eq, patch <name>, patches <query>, and session-only tools such as status <session>.
 Use soundloop help <command> for a schema; describe lists all schemas.
 Start with guide for production decisions. Use guide synthesis, guide layering or guide evaluation.
-Instrument design: lab → dsl → probe. Check layering with layers and A/B the mix with contribution.
+Instrument design: capabilities → guide instruments → device / patches → probe. Check layering with layers and A/B the mix with contribution.
 Production: new → ${stages.map(s => s.tool).join(" → ")}. Run status to resume.
 new always starts a separate session. Use script or edit to revise an existing one.
 Review includes sheet (waveform + spectrogram). Use --stdout for PNG.
@@ -130,6 +135,8 @@ async function jsonInput(arg?: string, file?: string, command = "") {
     try { return parseJson(trimmed, command) } catch (error) { if (!SOURCE.has(command)) throw error }
   }
   if (SOURCE.has(command)) return { source: text }
+  if (from === "inline" && (command === "capabilities" || command === "patches") &&
+      /^[\p{L}\p{N}][\p{L}\p{N} ._+&,’'-]*$/u.test(trimmed)) return { query: trimmed }
   const field = bareField(command)
   if (field && from === "inline" && /^[^\s{}\[\]"]+$/.test(trimmed)) return { [field]: trimmed }
   return parseJson(trimmed, command)
@@ -226,9 +233,23 @@ async function main() {
     const p = importProject(await Bun.file(arg).text(), join(root, "sessions", session))
     return { session, revision: p.head() }
   }
+  if (command === "soundfont-list") {
+    if (!arg || path !== undefined) throw usage("Usage: soundloop soundfont-list <bank.sf2|bank.sf3>")
+    return listSoundFont(arg)
+  }
+  if (command === "soundfont-import") {
+    const program = Bun.argv[6]
+    if (!arg || !path || !/^\d+$/.test(end ?? "") || !/^\d+$/.test(program ?? "") || Bun.argv.length !== 7)
+      throw usage("Usage: soundloop soundfont-import <session> <bank.sf2|bank.sf3> <bank> <program>")
+    return importSoundFont(host.sessions.attach(arg), path, Number(end), Number(program))
+  }
   if (command === "import") {
+    if (/\.sf[23]$/i.test(path ?? ""))
+      throw usage("Use soundfont-list <file> and soundfont-import <session> <file> <bank> <program> for SoundFonts")
+    if (!arg || !path) throw usage("Usage: soundloop import <session> <audio-file|file.sfz>")
     const p = host.sessions.attach(arg)
     const base = p.head()
+    if (/\.sfz$/i.test(path)) return importSfz(p, path, base, crypto.randomUUID())
     const bytes = await Bun.file(path).bytes()
     const revision = importAsset(p, bytes, {}, base, crypto.randomUUID())
     return { revision, audio: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") }
