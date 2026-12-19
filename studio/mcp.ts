@@ -19,6 +19,7 @@ export class ImagePreview {
 }
 
 const PROTOCOL = "2025-06-18"
+const MODERN_PROTOCOL = "2026-07-28"
 const SERVER = { name: "soundloop", version: "0.1.0" }
 const INSTRUCTIONS = "Start with guide and workflow. Design a brief-specific signature voice with dsl (adapt patches, not verbatim at defaults) or a plugin; compile-check dsl then probe. Use stock effects for the mix; preflight before bounce, review after bounce, deliver last."
 export const MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -31,6 +32,10 @@ const fail = (id: string | number | null, code: number, message: string): RpcRes
 
 const text = (v: unknown): string =>
   typeof v === "string" ? v : v === undefined ? "" : (JSON.stringify(v) ?? "")
+
+const isModern = (params: unknown): boolean =>
+  (params as { _meta?: Record<string, unknown> } | undefined)?._meta
+    ?.["io.modelcontextprotocol/protocolVersion"] === MODERN_PROTOCOL
 
 // Handle one JSON-RPC line. Returns the response, or undefined for
 // notifications and empty lines. Never throws.
@@ -52,17 +57,32 @@ export async function dispatch(
   if (m.jsonrpc !== "2.0" || typeof m.method !== "string") return fail(id, -32600, "Invalid Request")
   if (!("id" in m)) return undefined
   switch (m.method) {
+    case "server/discover":
+      return ok(id, {
+        supportedVersions: [MODERN_PROTOCOL, PROTOCOL],
+        capabilities: { tools: {} },
+        instructions: INSTRUCTIONS,
+        ttlMs: 0,
+        cacheScope: "private",
+        resultType: "complete",
+        _meta: { "io.modelcontextprotocol/serverInfo": SERVER },
+      })
     case "initialize":
       return ok(id, { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: SERVER, instructions: INSTRUCTIONS })
     case "ping":
-      return ok(id, {})
-    case "tools/list":
-      return ok(id, {
+      return ok(id, isModern(m.params) ? { resultType: "complete" } : {})
+    case "tools/list": {
+      const listed = {
         tools: Object.entries(tools).map(([name, t]) => ({
           name, description: t.description, inputSchema: t.inputSchema,
         })),
-      })
+      }
+      return ok(id, isModern(m.params)
+        ? { ...listed, ttlMs: 0, cacheScope: "private", resultType: "complete" }
+        : listed)
+    }
     case "tools/call": {
+      const modern = isModern(m.params)
       const p = (m.params ?? {}) as { name?: unknown; arguments?: unknown }
       if (typeof p.name !== "string") return fail(id, -32602, "Invalid params: tool name required")
       if (p.arguments !== undefined && (typeof p.arguments !== "object" || p.arguments === null || Array.isArray(p.arguments)))
@@ -97,6 +117,7 @@ export async function dispatch(
             : raw instanceof ImagePreview
               ? [{ type: "image", mimeType: "image/png", data: Buffer.from(raw.png).toString("base64") }] : [])],
           ...(structured !== undefined ? { structuredContent: structured } : {}),
+          ...(modern ? { isError: false, resultType: "complete" } : {}),
         })
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e)
@@ -113,6 +134,7 @@ export async function dispatch(
             ...(extra ? [{ type: "text", text: JSON.stringify({ error }) }] : [])],
           structuredContent: { error },
           isError: true,
+          ...(modern ? { resultType: "complete" } : {}),
         })
       }
     }
