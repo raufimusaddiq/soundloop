@@ -1,7 +1,29 @@
 # Sound design
 
-Inspect parameters, snapshot the patch, vary exactly one control, and compare
-level-matched previews.
+Design a brief-specific voice first, then inspect parameters, snapshot the
+patch, vary exactly one control, and compare level-matched previews.
+
+## Starter voice
+
+Copy, adapt to the brief and compile with `dsl`; probe across register and
+velocity before arranging. `lab` lists modeling primitives ([DSP
+primitives](../../../studio/dsp/README.md)); return `[left,right]` from
+`voice` for stereo.
+
+```js
+const params = {
+  cutoff: { default: 1200, min: 80, max: 12000, unit: "Hz" },
+  drive:  { default: 0.6,  min: 0,  max: 4,     unit: "x" },
+}
+const state = { phase: 0 }
+const delays = { flt: 8 }
+function voice(v, p, s, d) {
+  s.phase = fract(s.phase + v.freq / v.sr)
+  const x = saw(s.phase, v.freq / v.sr)
+  const y = svf(d.flt, x, p.cutoff, 0.35, 0)
+  return Math.tanh(y * (1 + p.drive * 3)) * adsr(v, 0.005, 0.15, 0.6, 0.25) * v.vel
+}
+```
 
 ## Inputs
 
@@ -9,20 +31,26 @@ level-matched previews.
 - The musical intent to serve (e.g. "darker drop bass"), not a parameter
   number, and what external material (if any) the brief authorizes.
 - Cold-start capability discovery: `describe` (tool input schemas, optional
-  `query?` and required `session` fields), `guide` and `guide instruments`,
-  `workflow`, `lab`, `patches` and `device {}`.
+  `query?` and required `session` fields), `guide`, `guide design` and
+  `guide instruments`, `workflow`, `lab`, `patches` and `device {}`.
 
 ## Tool calls
 
-1. Cold start with `capabilities`, `guide instruments`, `lab`, `patches`/`patch`,
-   `device {}` and `device {type}`. Choose a source native-first:
-   modeled `dsl` patches; generated SFZ presets `stock.keys`, `stock.kit`,
-   `stock.strings`, `stock.winds` and `stock.brass` on
-   `stock.multisampler`; inline SFZ using `gen/` samples; or custom `dsl`/
-   `generate`. `stock.strings`, `stock.winds` and `stock.brass` are
-   generated SFZ instruments, not recorded orchestral libraries. Presence in
-   `guide instruments` or a preset list is availability, not tested quality:
-   probe register and velocity before claiming how a sound behaves.
+1. Cold start with `capabilities`, `guide design`, `guide instruments`,
+   `lab`, `patches`/`patch`, `device {}` and `device {type}`. Design from
+   the brief: every project authors or adapts at least one brief-specific
+   `dsl` voice for its signature sound (hook, low end or drums), starting
+   from the starter above, and probes it before arranging. Built-in
+   `patches` are reading references for synthesis techniques to adapt, not
+   defaults to drop in; use stock FX (`stock.eq`, `stock.compressor`,
+   `stock.saturation`, `stock.reverb`, `stock.delay`, ...) for mix and
+   master. Generated SFZ presets `stock.keys`, `stock.kit`, `stock.strings`,
+   `stock.winds` and `stock.brass` on `stock.multisampler`, and inline SFZ
+   using `gen/` samples, use procedurally generated samples, not recordings;
+   use them as references or placeholders only when the brief asks for them
+   or a sound is not needed. Presence in `guide instruments` or a preset
+   list is availability, not tested quality: probe register and velocity
+   before claiming how a sound behaves.
    External samples, SFZ packs/assets, plugins, downloads or scans are only for
    a brief or user that authorizes them. When authorized, CLAP and VST3 need
    their native hosts; `lab.plugins.installed` is host presence,
@@ -38,8 +66,9 @@ level-matched previews.
    min/max ranges, defaults, automation support (`auto: true | "step"`), kind,
    channels, latency/tail and meters. Never guess parameter names; bind
    automation to device and parameter IDs, never display names. Custom DSP
-   uses `dsl` (compile-check) with `patches`/`patch` as technique references;
-   `generate` creates original one-shots, wavetables and impulse responses.
+   uses `dsl` (compile-check) with `patches`/`patch` as reading references
+   to adapt; `generate` creates original one-shots, wavetables and impulse
+   responses.
    Save/reuse device designs with `preset.save`/`preset.list`/`preset.apply`.
    For stereo synthesis `voice()` can return `[left,right]`; declare
    `tables` and use `readTable`/`readTable2D` for wavetable DSP.
@@ -134,7 +163,8 @@ level-matched previews.
 
 ## Outputs
 
-- Chosen instrument or device and whether it was native or authorized external;
+- Chosen instrument or device, which `dsl` voice was authored or adapted, and
+  whether any preset was a brief-requested placeholder or authorized external;
   availability vs probed/tested behavior stated plainly.
 - Changed parameter ID with old → new value and unit.
 - Solo and in-context previews, loudness-matched, same revision pair.

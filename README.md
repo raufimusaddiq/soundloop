@@ -12,6 +12,7 @@ From the repository root with [Bun](https://bun.sh) 1.4+:
 ```sh
 bun install
 bun run soundloop guide
+bun run soundloop guide design
 bun run soundloop guide instruments
 bun run soundloop workflow
 bun run soundloop describe
@@ -34,16 +35,48 @@ in `packages/`, plugin inventory in `plugins/inventory.json`, native hosts in
 assets, not paths; local-only `new`, `import`, `unpack`, `monitor`,
 `scan-plugins` and `artifact-path` accept paths.
 
-## Native-first workflow
+## Design-first workflow
 
-Choose instruments after discovering capabilities, not from memory. Read
-`capabilities` and `guide instruments`, then prefer what ships with Soundloop:
-modeled `dsl` patches (`patches`/`patch`) and generated SFZ presets
-`stock.keys`, `stock.kit`, `stock.strings`, `stock.winds` and
-`stock.brass` on `stock.multisampler`, or inline SFZ using built-in `gen/`
-samples. `stock.strings`, `stock.winds` and `stock.brass` are generated
-SFZ instruments, not recorded orchestral libraries. Probe register and
-velocity before claiming how they sound; presence is not tested quality.
+Design sound from the brief after discovering capabilities, not from memory.
+Read `capabilities`, `guide design`, `guide instruments` and the
+[taste and sound identity playbook](skills/soundloop/references/taste-and-sound-identity.md).
+Every project authors or adapts at least one brief-specific `dsl` voice for
+its signature sound (usually the hook, low end or drums) and probes it across
+register and velocity before arranging. Start from this copyable starter and
+trim it to the brief (`lab` lists modeling primitives,
+[DSP primitives](studio/dsp/README.md) documents the syntax; return
+`[left,right]` from `voice` for stereo):
+
+```js
+const params = {
+  cutoff: { default: 1200, min: 80, max: 12000, unit: "Hz" },
+  drive:  { default: 0.6,  min: 0,  max: 4,     unit: "x" },
+}
+const state = { phase: 0 }
+const delays = { flt: 8 }
+function voice(v, p, s, d) {
+  s.phase = fract(s.phase + v.freq / v.sr)
+  const x = saw(s.phase, v.freq / v.sr)
+  const y = svf(d.flt, x, p.cutoff, 0.35, 0)
+  return Math.tanh(y * (1 + p.drive * 3)) * adsr(v, 0.005, 0.15, 0.6, 0.25) * v.vel
+}
+```
+
+`dsl` compile-checks source without editing the score; `probe` tests it with
+notes or a device chain. Built-in `patches` are reading references for
+synthesis techniques (FM, additive, modal, Karplus-Strong, formant,
+wavefolding, granular-style delay clouds): read them, then adapt character,
+envelope and partials in your own voice instead of dropping one in unchanged.
+Use stock FX (`stock.eq`, `stock.compressor`, `stock.saturation`,
+`stock.reverb`, `stock.delay` and the rest of `device {}`) for mix and
+master.
+
+Generated SFZ presets on `stock.multisampler` — `stock.keys`, `stock.kit`,
+`stock.strings`, `stock.winds`, `stock.brass` — and inline SFZ using
+built-in `gen/` sample names use procedurally generated samples, not
+recordings. Treat them as reading references or placeholders, used only when
+the brief asks for them or a sound is not needed. Probe register and velocity
+before claiming how they sound; presence is not tested quality.
 
 ```json
 {"id":"kit","type":"stock.multisampler","preset":"stock.kit","params":{}}
@@ -87,16 +120,18 @@ Produce one finished original track in Soundloop.
 Brief: [duration, style, mood, intended use, and any delivery constraints]
 
 Use Soundloop's MCP tools or `bun run soundloop` from the repo root.
-Cold start with capabilities, guide instruments, workflow, describe and lab.
-Check tool schemas and capabilities before guessing. Choose instruments
-native-first: modeled dsl patches and generated SFZ presets stock.keys,
-stock.kit, stock.strings, stock.winds, stock.brass or inline gen/ SFZ.
-These presets use generated samples. Probe
-and listen before claiming quality. Use PsychoScript for the score and
-custom DSP. Only when I authorize them, use external libraries, packs,
-samples, plugins or downloads; never scan, install or request outside
-setup unrequested. Report gaps instead. Availability is not readiness:
-separate present tools/assets from tested/usable ones.
+Cold start with capabilities, guide design, guide instruments, workflow,
+describe and lab. Check tool schemas and capabilities before guessing. Design
+first: author or adapt at least one brief-specific dsl voice for the hook, low
+end or drums and probe it; read built-in patches for technique and use stock FX
+for mix and master. Generated SFZ presets stock.keys, stock.kit,
+stock.strings, stock.winds, stock.brass and inline gen/ SFZ use generated
+samples, not recordings; use them as references or placeholders only when the
+brief asks or a sound is not needed. Probe and listen before claiming quality.
+Use PsychoScript for the score and custom DSP. Only when I authorize them, use
+external libraries, packs, samples, plugins or downloads; never scan, install
+or request outside setup unrequested. Report gaps instead. Availability is
+not readiness: separate present tools/assets from tested/usable ones.
 
 Decide what should stand out in each passage. Probe the main sounds across
 pitch and velocity. Write expressive parts, then use preflight and layers
@@ -117,7 +152,7 @@ or artifact ID, editable session and revision, and a short listening guide.
 ## Explore
 
 - [CLI and MCP reference](REFERENCE.md) · [Production workflow](REFERENCE.md#from-draft-to-checked-master)
-- [Instrument modeling](studio/dsp/README.md#modeling-and-space) · [Perceptual analysis](REFERENCE.md#perceptual-analysis)
+- [Instrument modeling](studio/dsp/README.md#modeling-and-space) · [Sound identity playbook](skills/soundloop/references/taste-and-sound-identity.md) · [Perceptual analysis](REFERENCE.md#perceptual-analysis)
 - [Rules, section intent and error recovery](REFERENCE.md#rules-section-intent-and-error-recovery)
 - [Agent skill and playbooks](skills/soundloop/SKILL.md) · [Development and tests](REFERENCE.md#develop-and-export-midi)
 - [Native dependencies and licenses](THIRD_PARTY.md)

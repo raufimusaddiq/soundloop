@@ -52,7 +52,7 @@ test("automation maxima size reverb and convolver tails", () => {
   const convolver = tailOf("stock.convolver", { preset: "concert_hall", decayTrimS: 1, preDelayMs: 0 }, [
     lane("decayTrimS", "x", [1, 2]), lane("preDelayMs", "ms", [10, 250]),
   ])
-  expect(convolver).toBeCloseTo(250 + 3800 * 2 + 512 * 1000 / SR, 9)
+  expect(convolver).toBeCloseTo(250 + 3800 * 2, 9)
 })
 
 test("automation maxima size delay time and feedback", () => {
@@ -115,8 +115,11 @@ test("automated drum decay and custom IR determine default end frames", async ()
   ], ["v", "conv"])
   const options = { sampleRate: sr, irAssets: new Map<string, [Float32Array, Float32Array]>([["conv", [ir, ir]]]) }
   const plan = bouncePlan(score, options)
-  expect(plan.tailFrames).toBe(ir.length + 512)
+  expect(plan.tailFrames).toBe(ir.length)
+  expect(plan.untilFrame).toBe(plan.scoreEndFrame + ir.length)
   const [out] = await bounce(score, options)
-  expect(Math.max(...out.slice(ir.length + 510).map(Math.abs))).toBeGreaterThan(.01)
+  expect(out.length).toBe(plan.untilFrame)
+  // The compensated tail ends with the IR's last sample (no extra PART silence).
+  expect(Math.max(...out.slice(ir.length - 16, ir.length + 16).map(Math.abs))).toBeGreaterThan(.01)
   expect(bouncePlan(score, { ...options, untilFrame: 1400 }).untilFrame).toBe(1400)
 })

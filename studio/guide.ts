@@ -1,18 +1,30 @@
 // These instructions ship with the executable. They require no model,
 // filesystem access, reference audio or genre-specific defaults.
 import { closest, recoverable } from "./errors.ts"
+const starter = "const params = {\n  cutoff: { default: 1200, min: 80, max: 12000, unit: \"Hz\" },\n  drive:  { default: 0.6,  min: 0,  max: 4,     unit: \"x\" },\n}\nconst state = { phase: 0 }\nconst delays = { flt: 8 }\nfunction voice(v, p, s, d) {\n  s.phase = fract(s.phase + v.freq / v.sr)\n  const x = saw(s.phase, v.freq / v.sr)\n  const y = svf(d.flt, x, p.cutoff, 0.35, 0)\n  return Math.tanh(y * (1 + p.drive * 3)) * adsr(v, 0.005, 0.15, 0.6, 0.25) * v.vel\n}"
 export const topics = {
   instruments: {
     question: "Which sounds are available here, including synths, percussion, SFZ samples, effects and plugins?",
     actions: [
-      'Start with capabilities. Search by sound or role (bass, drums, pad, guitar, delay). Add session to find project assets. Test a suitable candidate; do not assume a default style.',
-      "Use patches to search modeled timbres. Use device stock.multisampler for generated SFZ presets. Generated sounds are not recordings.",
-      'Example probe: {"session":"ID","chain":[{"id":"test","type":"stock.multisampler","preset":"stock.keys","params":{}}],"textOnly":true}. Test the intended pitches and velocities.',
+      'Start with capabilities. Search by sound or role (bass, drums, pad, guitar, delay), add session for project assets, and design at least one brief-specific dsl voice for the signature sound (hook, low end or drums) before arranging. Example dsl probe first (inline source; add stereo return [left,right] from voice if needed): ' + JSON.stringify({ session: "ID", source: starter, textOnly: true }) + '. Test the intended pitches and velocities.',
+      'Example stock.multisampler probe second for a generated SFZ preset or inline gen/ SFZ: {"session":"ID","chain":[{"id":"test","type":"stock.multisampler","preset":"stock.keys","params":{}}],"textOnly":true}. Stock SFZ presets and inline gen/ SFZ use procedurally generated samples, not recordings; use them only as references or placeholders when the brief asks or a sound is not needed.',
+      "Read built-in patches with patches/patch as technique references, then adapt their character into your own dsl voice rather than choosing a default. Use stock FX (stock.eq, stock.compressor, stock.saturation, stock.reverb, stock.delay) for mix and master; dsl compile-checks source, lab lists modeling primitives and generate makes original one-shots, wavetables and impulses.",
       "For authorized samples, import a local SFZ with its WAV/FLAC files or use a verified instrument-pack lock. Local SF2/SF3 conversion selects a bank and program; inspect warnings.",
       "Use external plugins only when allowed. No scan means unknown availability. Verify a selected instrument with probe before composing.",
     ],
     evidence: "A catalog match is a candidate. Look for note triggers, non-silent levels, expected range and warnings in probe.",
-    tools: ["capabilities", "patches", "device", "packages", "samples", "ensure", "plugins.list", "probe"],
+    tools: ["capabilities", "patches", "dsl", "lab", "generate", "device", "packages", "samples", "ensure", "plugins.list", "probe"],
+  },
+  design: {
+    question: "What makes this track's signature sound specific to the brief?",
+    actions: [
+      "Read the design playbook in skills/soundloop/references/taste-and-sound-identity.md, then write the brief's character and one role-specific sound sentence per part.",
+      "Author or adapt at least one brief-specific dsl voice for the signature sound (usually the hook, low end or drums); start from the starter in README.md or references/sound-design.md and probe it across pitch and velocity with guide instruments.",
+      "Use built-in patches as reading references for synthesis technique, not defaults to drop in. Generated SFZ presets on stock.multisampler are references or placeholders only when the brief asks or a sound is not needed. Use stock FX for mix and master.",
+      "Check timbre, palette and critique; compare with contribution and preserve a deliberate A/B when two options fit.",
+    ],
+    evidence: "Probe output for the designed voice, timbre/palette notes and the brief's sound choices. A designed voice is not a guarantee of taste; listen when audio is available.",
+    tools: ["patches", "dsl", "lab", "generate", "probe", "timbre", "palette", "critique"],
   },
   restoration: {
     question: "Is there unwanted noise in a recording, and what would cleanup remove?",

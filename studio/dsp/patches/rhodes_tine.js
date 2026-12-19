@@ -1,5 +1,5 @@
-// Rhodes-like tine keys: sine FM body plus inharmonic bell partial and stereo-ish tremolo.
-// Character: round, glassy, bell-bright tine attack over a warm decaying body with gentle stereo panning wobble.
+// Rhodes-like tine keys: sine FM body plus inharmonic bell partial and mono amplitude tremolo.
+// Character: round, glassy, bell-bright tine attack over a warm decaying body with gentle mono amplitude tremolo.
 // Suits: lo-fi hip-hop, neo-soul, jazz fusion, city pop, house keys, pop ballads.
 const params = {
   outputGain: { default: 0.911, min: 0, max: 4, unit: "x" },

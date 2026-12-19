@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import {
@@ -271,6 +271,85 @@ function voice(v, p, s, d) {
     expect(peak, `${p.name} peak`).toBeLessThan(1)
     expect(peak, `${p.name} peak`).toBeGreaterThan(0)
   }
+
+  test("missing returns fail before WASM validation with source locations", () => {
+    const voice = compileDsl("function voice(v, p, s, d) {\n  const x = v.freq\n}")
+    expect(voice.ok).toBe(false)
+    if (!voice.ok) {
+      expect(voice.error.line).toBe(2)
+      expect(voice.error.col).toBe(3)
+      expect(voice.error.message).toContain("voice()")
+      expect(voice.error.message).toContain("return")
+      expect(voice.error.message).not.toContain("internal error")
+    }
+    const effect = compileDsl("function process(inL, inR, p, s, d, ctx) {\n  const y = inL\n}")
+    expect(effect.ok).toBe(false)
+    if (!effect.ok) {
+      expect(effect.error.line).toBe(2)
+      expect(effect.error.col).toBe(3)
+      expect(effect.error.message).toContain("process()")
+      expect(effect.error.message).toContain("return")
+      expect(effect.error.message).not.toContain("internal error")
+    }
+  })
+
+  test("specific compiler errors surface before missing-return diagnostics", () => {
+    for (const [source, pattern] of [
+      ["function voice(v, p, s, d) {\n  while (v.gate > 0) { return 0.5 }\n}", /while loops are not allowed/],
+      ["function voice(v, p, s, d) {\n  switch (p.mode) { case 1: return 0.5; default: return 0.1 }\n}", /switch is not allowed/],
+      ["function voice(v, p, s, d) {\n  try { return 0.5 } catch (e) { return 0.1 }\n}", /exceptions are not allowed/],
+      ["function voice(v, p, s, d) {\n  const x = foo(1)\n}", /unknown function "foo"/],
+    ] as const) {
+      const r = compileDsl(source)
+      expect(r.ok, source).toBe(false)
+      if (r.ok) continue
+      expect(r.error.line).toBe(2)
+      expect(r.error.col).toBeGreaterThanOrEqual(1)
+      expect(r.error.message).toMatch(pattern)
+      expect(r.error.message).not.toContain("must return")
+      expect(r.error.message).not.toContain("internal error")
+    }
+  })
+
+  test("partial branch returns report actionable errors", () => {
+    for (const source of [
+      "function voice(v, p, s, d) {\n  if (v.gate > 0) return 0.5\n}",
+      "function process(inL, inR, p, s, d, ctx) {\n  if (inL > 0) return [inL, inR]\n}",
+      "function voice(v, p, s, d) {\n  if (v.gate > 0) { return 0.5 } else { const x = 0.25 }\n}",
+      "function voice(v, p, s, d) {\n  for (let i = 0; i < 2; i++) { if (i > 0) return 0.5 }\n}",
+    ]) {
+      const r = compileDsl(source)
+      expect(r.ok, source).toBe(false)
+      if (r.ok) continue
+      expect(r.error.line).toBe(2)
+      expect(r.error.col).toBeGreaterThanOrEqual(1)
+      expect(r.error.message).toMatch(/return/)
+      expect(r.error.message).not.toContain("internal error")
+      expect(r.error.hint).toBeTruthy()
+    }
+  })
+
+  test("valid early-return and branch patterns still compile and execute", () => {
+    const valid = [
+      "function voice(v, p, s, d) {\n  if (v.gate > 0) { return 0.2 } else { return 0.8 }\n}",
+      "function voice(v, p, s, d) {\n  if (v.gate > 0) return 0.2\n  return 0.8\n}",
+      "function voice(v, p, s, d) {\n  if (v.gate > 0) {\n    if (v.vel > 0) { return 0.2 } else { return 0.1 }\n  } else { return 0.4 }\n}",
+      "function voice(v, p, s, d) {\n  if (v.gate > 0) { return [0.2, 0.8] } else { return 0.4 }\n}",
+      "function voice(v, p, s, d) {\n  for (let i = 0; i < 2; i++) { return 0.5 }\n}",
+      "function process(inL, inR, p, s, d, ctx) {\n  if (inL > 0) { return [inL, inR] } else { return [inR, inL] }\n}",
+    ]
+    for (const source of valid) {
+      const r = compileDsl(source)
+      expect(r.ok, r.ok ? source : `${source}\n${r.error.message}`).toBe(true)
+    }
+    const source = "function process(inL, inR, p, s, d, ctx) {\n  if (inL > 0) { return [inL, inR] } else { return [inR, inL] }\n}"
+    const dev = createDslDevice({ source }, 48000)
+    const left = new Float32Array([1])
+    const right = new Float32Array([0])
+    dev.process(left, right, {})
+    expect(left[0]).toBeCloseTo(1, 6)
+    expect(right[0]).toBeCloseTo(0, 6)
+  })
 
   propTest(
     "source-byte-limit-boundary",

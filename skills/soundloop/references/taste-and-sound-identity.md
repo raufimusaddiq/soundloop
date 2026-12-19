@@ -3,7 +3,8 @@
 Technical correctness is not enough. Tracks built from the same default devices sound like
 the same demo with different tempos. This reference gives principles, not recipes: there
 are no per-genre presets or template songs. Every project designs its sounds from its own
-brief.
+brief and authors or adapts at least one brief-specific `dsl` voice for its signature
+sound, probing it before arranging.
 
 ## 1. Derive the sound from the brief
 
@@ -20,19 +21,31 @@ brief.
 
 ## 2. Design sounds, don't select them
 
-- **Signature sound:** every project has at least one sound designed for it, usually the
-  hook, the low end or the drum kit. Build it from synthesis choices (oscillators,
-  modulation, filter movement, envelopes, saturation, space), not by trimming a default.
-- **Building blocks:** stock devices (`stock.synth` with osc2/unison/sub/noise/filter env/
-  LFO/pitch env; `stock.drum` modes and body/noise/tone controls; `stock.sampler`;
-  gate/chorus/tape/bitcrusher/saturation/reverb/delay) and custom DSP written in the
-  PsychoScript DSP subset (`type: "dsl"`). The `patches` library contains reference
-  implementations of synthesis techniques (FM, additive, modal, Karplus-Strong, formant,
-  wavefolding, granular-style delay clouds). Read them to learn techniques; when you use
-  one, change its character, not only its level.
+- **Signature sound:** every project authors or adapts at least one brief-specific `dsl`
+  voice for its signature sound, usually the hook, the low end or the drums, and probes it
+  across register and velocity. Build it from synthesis choices (oscillators, modulation,
+  filter movement, envelopes, saturation, space), not by trimming a default.
+- **Building blocks:** stock devices are designable synths, percussion and sample
+  blocks if used (`stock.synth` with osc2/unison/sub/noise/filter env/LFO/pitch env;
+  `stock.drum` modes and body/noise/tone controls; `stock.sampler` with an original
+  sample asset), while stock FX are the mixing and mastering tools (`stock.eq`,
+  `stock.compressor`, `stock.saturation`, `stock.reverb`, `stock.delay`,
+  gate/chorus/tape/bitcrusher). Custom voices use the
+  PsychoScript DSP subset (`type: "dsl"`); the starter in `README.md` and
+  `references/sound-design.md` uses `adsr`, `svf` and `tanh`. The `patches` library
+  contains reading references for synthesis techniques (FM, additive, modal,
+  Karplus-Strong, formant, wavefolding, granular-style delay clouds). Read them to learn
+  techniques; when you use one, adapt its character and shape in your own voice, not only
+  its level.
+- **Stock presets are placeholders:** generated SFZ presets on `stock.multisampler`
+  (`stock.keys`, `stock.kit`, `stock.strings`, `stock.winds`, `stock.brass`) and
+  inline SFZ using only `gen/` sample names use procedurally generated samples, not
+  recordings. Custom SFZ must reference project/imported samples (asset hashes) to
+  count as authored. Use generated SFZ as references or placeholders only when the brief
+  asks for them or a sound is not needed; probe before claiming quality.
 - **Write your own DSP** when the building blocks can't express the idea: an unusual
   envelope, a custom waveshaper, inharmonic partials, a resonator, a modulated delay.
-  Check it with `dsl {source}` before committing.
+  Check it with `dsl {source}` and test it with `probe` before committing.
 - **Drums deserve design too.** Tune kick pitch and body decay to the track's key and
   tempo; give snares and claps their own noise colour (tone, decay, burst count) and
   transient; build hats from noise and metallic partials at a brightness that suits the
@@ -52,10 +65,15 @@ brief.
 - Compare against your previous projects with `palette {compareSessions}`. If your bass,
   lead or drums are close to a previous project's, redesign them.
 - Default parameter values are a starting point for measurement, never a delivered sound.
-  `critique` checks that a signature device sits in an audible chain and departs
-  meaningfully from defaults (3+ params or a character param, non-library or retuned
-  dsl source, plugin params/state); it still cannot judge taste or whether the sound
-  is distinctive. Check the result on `timbre`/`palette` and by listening.
+  `critique` checks that a signature device sits in an audible chain and is authored:
+  custom or meaningfully adapted `dsl` (adapting a library patch needs 3+ params or a
+  character param), original sampled material (`stock.sampler` with a project asset,
+  or `stock.multisampler` with a custom SFZ referencing project/imported samples,
+  pack or asset), or plugin params/state. Stock device param tweaks only warn, and
+  stock devices at defaults fail; built-in `stock.multisampler` presets and inline
+  `gen/` SFZ count as stock (defaults fail, tweaks warn). It still
+  cannot judge taste or whether the sound is distinctive. Check the result on
+  `timbre`/`palette` and by listening.
 
 ## 4. Harmony and melody
 
@@ -109,8 +127,8 @@ brief.
 ## 9. Pre-delivery checklist
 
 - [ ] The brief's character is written down, and each role's sound has a reason.
-- [ ] At least one signature sound designed for this project; no device left at defaults
-      without a reason.
+- [ ] At least one brief-specific `dsl` signature voice authored or adapted and probed
+      for this project; no device left at defaults without a reason.
 - [ ] No "too similar" pairs between roles, or against previous projects (`palette`).
 - [ ] Voicings and voice leading are deliberate; the melody has a motif, an answer and rests.
 - [ ] Velocity and timing vary where they should; the low end is tight.

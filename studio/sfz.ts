@@ -591,7 +591,7 @@ const TARGET_RMS_DB = -16 // × velocity 100 (-2.1 dB) ≈ -18 dBFS
 
 const lcg = (seed: number) => { let s = seed >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 2147483648 - 1 } }
 
-function finish(x: Float32Array, rmsWindow: number): Wav {
+function finish(x: Float32Array, rmsWindow: number, peakCeiling = Infinity): Wav {
   let mean = 0
   for (const v of x) mean += v
   mean /= x.length
@@ -601,14 +601,20 @@ function finish(x: Float32Array, rmsWindow: number): Wav {
   for (let i = 0; i < w; i++) p += x[i]! * x[i]!
   const g = 10 ** (TARGET_RMS_DB / 20) / Math.sqrt(p / w)
   const fade = 64
+  let peak = 0
   for (let i = 0; i < x.length; i++) {
     const edge = Math.min(1, i / fade, (x.length - 1 - i) / fade)
     x[i] = x[i]! * g * edge
+    peak = Math.max(peak, Math.abs(x[i]!))
+  }
+  if (peak > peakCeiling) {
+    const scale = peakCeiling / peak
+    for (let i = 0; i < x.length; i++) x[i] = x[i]! * scale
   }
   return { channels: [x], sampleRate: GEN_RATE }
 }
 
-const KEY_CENTERS = [36, 48, 60, 72]
+const KEY_CENTERS = [36, 48, 60, 72, 84, 96, 108]
 const KEY_LAYERS = ["soft", "mid", "hard"] as const
 
 function pianoNote(center: number, layer: number): Wav {
@@ -651,7 +657,7 @@ function drum(kind: string, layer: number, rr: number): Wav {
       x[i] = (m / 6) * 0.5 * Math.exp(-t * decay) + 0.5 * r() * Math.exp(-t * decay)
     }
   }
-  return finish(x, Math.round(0.25 * GEN_RATE))
+  return finish(x, Math.round(0.25 * GEN_RATE), 0.85)
 }
 
 /** Built-in sample by SFZ name (`gen/...`), or undefined for any other name. */
@@ -666,15 +672,14 @@ export function builtinSample(name: string): Wav | undefined {
 }
 
 function keysSfz(): string {
-  const lines = ["// stock.keys: procedural 4-zone, 3-layer piano-like preset with velocity crossfades, release noise and keyswitches",
+  const lines = ["// stock.keys: procedural 7-zone, 3-layer piano-like preset with velocity crossfades, release noise and keyswitches",
     "<global> amp_veltrack=100 ampeg_release=0.35 ampeg_attack=0.002"]
   const layerVel: [number, number][] = [[1, 60], [40, 100], [80, 127]]
-  const edges = [0, 46, 58, 70, 127].map((v, i) => (i === 0 ? 24 : v)) // zone boundaries (lokey of each zone)
   for (const [art, label] of [[24, "sustain"], [25, "staccato"]] as const) {
     lines.push(`<group> // ${label}`, `sw_lokey=24 sw_hikey=25 sw_default=24 sw_last=${art} sw_label=${label}`,
       art === 25 ? "ampeg_decay=0.12 ampeg_sustain=0 ampeg_release=0.05" : "ampeg_release=0.35")
     KEY_CENTERS.forEach((c, z) => {
-      const lo = z === 0 ? 26 : edges[z]!, hi = z === KEY_CENTERS.length - 1 ? 127 : edges[z + 1]! - 1
+      const lo = z === 0 ? 26 : c - 2, hi = z === KEY_CENTERS.length - 1 ? 127 : KEY_CENTERS[z + 1]! - 3
       KEY_LAYERS.forEach((layer, l) => {
         const [lv, hv] = layerVel[l]!
         const xin = l > 0 ? ` xfin_lovel=${lv} xfin_hivel=${layerVel[l - 1]![1]}` : ""
@@ -720,8 +725,8 @@ function orchestraSfz(family: OrchestraFamily): string {
 }
 
 export const BUILTIN_PRESETS: Record<string, { summary: string; sfz: () => string }> = {
-  "stock.keys": { summary: "procedural piano-like keys: 4 zones x 3 velocity layers with crossfades, release noise, keyswitches C0 (sustain) / C#0 (staccato)", sfz: keysSfz },
-  "stock.kit": { summary: "procedural drum kit: kick 36, snare 38, closed hat 42 chokes open hat 46, 2-way round-robin, 3 velocity layers", sfz: kitSfz },
+  "stock.keys": { summary: "procedural piano-like keys: 7 zones x 3 velocity layers with crossfades, release noise, keyswitches C0 (sustain) / C#0 (staccato)", sfz: keysSfz },
+  "stock.kit": { summary: "procedural drum kit: kick 36, snare 38, closed hat 42 chokes open hat 46, 2-way round-robin, 3 velocity layers on kick/snare and 2 on hats", sfz: kitSfz },
   "stock.strings": { summary: ORCHESTRA.strings.summary, sfz: () => orchestraSfz("strings") },
   "stock.winds": { summary: ORCHESTRA.winds.summary, sfz: () => orchestraSfz("winds") },
   "stock.brass": { summary: ORCHESTRA.brass.summary, sfz: () => orchestraSfz("brass") },

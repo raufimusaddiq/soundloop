@@ -1,5 +1,5 @@
 // Reese bass: two detuned saws, a square sub and a moving short comb.
-// Character: wide, growling, grainy low end with a slow beat/drift; dark and aggressive.
+// Character: growling, grainy mono low end with a slow beat/drift; dark and aggressive.
 // Suits: drum & bass, jungle, dubstep, dark techno, sci-fi soundtracks.
 const params = {
   outputGain: { default: 0.221, min: 0, max: 4, unit: "x" },

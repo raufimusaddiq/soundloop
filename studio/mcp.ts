@@ -20,6 +20,7 @@ export class ImagePreview {
 
 const PROTOCOL = "2025-06-18"
 const SERVER = { name: "soundloop", version: "0.1.0" }
+const INSTRUCTIONS = "Start with guide and workflow. Design a brief-specific signature voice with dsl (adapt patches, not verbatim at defaults) or a plugin; compile-check dsl then probe. Use stock effects for the mix; preflight before bounce, review after bounce, deliver last."
 export const MAX_LINE_BYTES = 8 * 1024 * 1024
 
 interface RpcResponse { jsonrpc: "2.0"; id: string | number | null; result?: unknown; error?: { code: number; message: string } }
@@ -52,7 +53,7 @@ export async function dispatch(
   if (!("id" in m)) return undefined
   switch (m.method) {
     case "initialize":
-      return ok(id, { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: SERVER })
+      return ok(id, { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: SERVER, instructions: INSTRUCTIONS })
     case "ping":
       return ok(id, {})
     case "tools/list":

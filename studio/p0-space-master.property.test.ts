@@ -9,7 +9,7 @@ import { tapMetrics, truePeakAmplitude } from "./perception.ts"
 import { encodeWav, decodeWav } from "./wav.ts"
 import { bounceDetailed, bouncePremaster, masterFinish } from "./bounce.ts"
 import { validateScore } from "./score.ts"
-import { describe as describeDevice } from "./mixer.ts"
+import { CONVOLVER_PART, describe as describeDevice } from "./mixer.ts"
 import { convolverInputs, importAsset } from "./library.ts"
 import { Project } from "./project.ts"
 import { Sessions } from "./session.ts"
@@ -138,7 +138,8 @@ describe("stock.convolver", () => {
     }
     const [l] = dry()
     const ref = Float32Array.from({ length: 4800 }, (_, i) => 0.5 * Math.sin(2 * Math.PI * 440 * i / sr))
-    expect(rmsErr(l, ref)).toBeLessThan(1e-3)
+    // Dry is delayed by the device latency (same PART as the wet path); compensated output matches.
+    expect(rmsErr(l.subarray(CONVOLVER_PART), ref.subarray(0, ref.length - CONVOLVER_PART))).toBeLessThan(1e-3)
     const wet = createDevice("stock.convolver", { preset: "tight_chamber", mix: 1, preDelayMs: 0, width: 0 }, sr)
     const [a, b] = impulse(48000); wet.process(a, b)
     // width 0 folds wet to mono

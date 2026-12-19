@@ -1,5 +1,5 @@
 // Supersaw / unison pad with chorus-like detune drift.
-// Character: huge, lush, slowly shimmering wall of saws, soft attack and long release; airy and emotional.
+// Character: lush, dense mono wall of slowly shimmering saws with soft attack and long release; airy and emotional.
 // Suits: trance, synthwave, cinematic pads, progressive house, ambient.
 const params = {
   outputGain: { default: 0.722, min: 0, max: 4, unit: "x" },

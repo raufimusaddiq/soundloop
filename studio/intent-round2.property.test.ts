@@ -47,7 +47,7 @@ test("capabilities recommends role-matched devices for bass, choir/voice and pad
 
 test("capabilities recommendations hold across percussion, guitar, effects, synth, pluck and noise", async () => {
   const cases: [string, { type: string; patch?: string; preset?: string }][] = [
-    ["kick", { type: "stock.multisampler", preset: "stock.kit" }],
+    ["kick", { type: "dsl", patch: "808" }],
     ["snare", { type: "stock.multisampler", preset: "stock.kit" }],
     ["guitar", { type: "dsl", patch: "nylon_guitar" }],
     ["effects", { type: "dsl", patch: "bitcrush" }],
@@ -68,7 +68,7 @@ test("bass compounds resolve by the modified instrument rather than the bass syn
     expect(["808", "reese", "wavefold_bass", "sub_harm"], q).toContain(device((await report(q)).report)?.patch!)
   }
   const drum = (await report("bass drum")).report
-  expect(device(drum)).toMatchObject({ type: "stock.multisampler", preset: "stock.kit" })
+  expect(device(drum)).toMatchObject({ type: "dsl", patch: "808" })
   expect(patchNames(drum)).not.toContain("wavefold_bass")
 
   for (const q of ["bass voice", "bass choir"]) {

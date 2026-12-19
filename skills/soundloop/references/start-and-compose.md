@@ -9,7 +9,7 @@ two-bar preview.
   downloads, scans or installs it authorizes.
 - Cold-start capability discovery: `describe` (tool input schemas, including
   optional `query?` and required `session` fields, `music` helpers and local
-  CLI commands), `guide` and `guide instruments`, `workflow`, `lab`,
+  CLI commands), `guide`, `guide design` and `guide instruments`, `workflow`, `lab`,
   `device {}`, `patches` and, only when authorized, `packages`.
 - Session or project to open; `schema` output for exact score and `script`
   return fields; `describe`'s `music` section for helper signatures.
@@ -18,15 +18,21 @@ two-bar preview.
 
 1. Open/attach the session; read the score and head revision with `read` (omit
    `revision` for head; it returns `{revision, score}`).
-2. Discover instruments before arranging, native first. Run `capabilities`, `guide instruments`,
-   `lab`, `patches` and `device {}`. Prefer modeled `dsl` patches
-   (`patches`/`patch`), then generated SFZ presets on `stock.multisampler`
-   (`stock.keys`, `stock.kit`, `stock.strings`, `stock.winds`,
-   `stock.brass`) or inline SFZ using `gen/` samples, then custom `dsl`/
-   `generate`. `stock.strings`, `stock.winds` and `stock.brass` are generated
-   SFZ instruments, not recorded orchestral banks; test them with `probe`
-   before claiming any quality. See [sound design](sound-design.md) for valid
-   SFZ examples.
+2. Design sound before arranging. Run `capabilities`, `guide design`,
+   `guide instruments`, `lab`, `patches` and `device {}`. Author or adapt at
+   least one brief-specific `dsl` voice for the signature sound (usually the
+   hook, low end or drums) from the [sound design starter](sound-design.md),
+   compile it with `dsl` and probe it across register and velocity before
+   arranging. Built-in `patches` are reading references for synthesis
+   techniques to adapt, not defaults to leave unchanged; use stock FX
+   (`stock.eq`, `stock.compressor`, `stock.saturation`, `stock.reverb`,
+   `stock.delay`, ...) for mix and master; `generate` makes original material.
+   Generated SFZ presets on `stock.multisampler` (`stock.keys`, `stock.kit`,
+   `stock.strings`, `stock.winds`, `stock.brass`) and inline SFZ using `gen/`
+   samples use procedurally generated samples, not recordings: treat them as
+   references or placeholders only when the brief asks for them or a sound is
+   not needed, and test them with `probe` before claiming any quality. See
+   [sound design](sound-design.md) for valid examples.
    Only when the brief or user authorizes external material: check `packages`
    (searches the host-configured registry via `SOUNDLOOP_REGISTRY`; an empty
    result is not proof that no library exists locally), `install` pinned
@@ -111,7 +117,8 @@ Use the local `soundfont-list` and `soundfont-import` commands for SF2/SF3.
 
 ## Outputs
 
-- Instrument choice and why it was native or explicitly authorized external.
+- Instrument choice, the brief-specific `dsl` voice authored or adapted, and
+  why any placeholder or external source was chosen or explicitly authorized.
 - Editable pattern/clip IDs and the motif's musical description in ticks and
   bars (e.g. "bar 9 starts at frame 720000 at 128 BPM/48 kHz").
 - Two-bar preview WAV ID plus its `inspect` measurements.

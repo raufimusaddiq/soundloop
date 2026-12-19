@@ -19,8 +19,9 @@ export const stages = [
 // A creative loop distinct from the four mandatory evidence markers.
 export const productionLoop = [
   { topic: "brief", tools: ["guide", "schema"] },
-  { topic: "instruments", tools: ["capabilities", "device", "patches", "packages", "probe"] },
+  { topic: "design", tools: ["guide", "patches", "dsl", "lab", "generate", "probe"], note: "design playbook: skills/soundloop/references/taste-and-sound-identity.md" },
   { topic: "synthesis", tools: ["lab", "dsl", "probe"] },
+  { topic: "instruments", tools: ["capabilities", "device", "patches", "packages", "probe"] },
   { topic: "performance", tools: ["create", "script", "edit"] },
   { topic: "layering", tools: ["layers", "preflight"] },
   { topic: "spatial", tools: ["bounce", "sheet", "contribution"] },

@@ -56,7 +56,7 @@ dsl and new also take raw PsychoScript (inline, file, @file, --file, stdin). One
 device stock.eq, patch <name>, patches <query>, and session-only tools such as status <session>.
 Use soundloop help <command> for a schema; describe lists all schemas.
 Start with guide for production decisions. Use guide synthesis, guide layering or guide evaluation.
-Instrument design: capabilities → guide instruments → device / patches → probe. Check layering with layers and A/B the mix with contribution.
+Instrument design: capabilities → guide instruments / guide design → dsl / device / patches → probe. Check layering with layers and A/B the mix with contribution.
 Production: new → ${stages.map(s => s.tool).join(" → ")}. Run status to resume.
 new always starts a separate session. Use script or edit to revise an existing one.
 Review includes sheet (waveform + spectrogram). Use --stdout for PNG.

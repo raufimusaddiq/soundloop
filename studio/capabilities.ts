@@ -33,7 +33,7 @@ export async function capabilities(query: string, catalog: Device[], plugins: In
   const score = current?.project.read(current.revision)
   const mappings = current ? sfzAssets(current.project, current.revision) : []
   const session = current ? { session: current.session, revision: current.revision } : {}
-  const builtins = { presets, patches, stock: stockRanked.map(x => x.value.type) }
+  const builtins = { patches, presets, stock: stockRanked.map(x => x.value.type) }
   const cached = await packages.installed()
   const registryAll = packages.list().flatMap(({ id, versions }) => versions.flatMap(v =>
     v.kind && v.kind !== "code" ?
@@ -43,21 +43,25 @@ export async function capabilities(query: string, catalog: Device[], plugins: In
   const { entries, ...hosts } = plugins
   const candidatesRanked = rank(q, entries, entry => ({ id: entry.id, name: entry.name, kind: entry.kind, detail: entry.format + " " + entry.vendor }))
   const candidates = candidatesRanked.map(x => x.value)
-  const probeCandidates: { score: number; example: { type: string; preset?: string; patch?: string } }[] = []
+  const probeCandidates: { score: number; kind: string; example: { type: string; preset?: string; patch?: string } }[] = []
   if (q) {
+    for (const { value, score } of patchRanked)
+      if (score > 0) probeCandidates.push({ score, kind: value.kind, example: { type: "dsl", patch: value.name } })
     for (const { value, score } of stockRanked) {
       if (score > 0 && value.type !== "stock.sampler" && value.type !== "stock.multisampler")
-        probeCandidates.push({ score, example: { type: value.type } })
+        probeCandidates.push({ score, kind: value.kind, example: { type: value.type } })
     }
     for (const { value: [preset], score } of presetRanked)
-      if (score > 0) probeCandidates.push({ score, example: { type: "stock.multisampler", preset } })
-    for (const { value, score } of patchRanked)
-      if (score > 0) probeCandidates.push({ score, example: { type: "dsl", patch: value.name } })
+      if (score > 0) probeCandidates.push({ score, kind: catalog.find(d => d.type === "stock.multisampler")?.kind ?? "", example: { type: "stock.multisampler", preset } })
   }
   probeCandidates.sort((a, b) => b.score - a.score)
   const example = probeCandidates[0]?.example
-  const notes = example && ("preset" in example && example.preset === "stock.kit" || example.type === "stock.drum")
-    ? [{ id: "hit", at: 0, duration: 240, pitch: /snare/.test(q) ? 38 : /hat/.test(q) ? 42 : 36, velocity: 100 }]
+  const exampleKind = probeCandidates[0]?.kind
+  const percussion = /\b(?:kicks?|drums?|percussion|snares?|claps?|hi ?hats?|hats?|cymbals?|808)\b/.test(q) ||
+    example?.patch === "808" || example?.patch === "clap" || example?.patch === "metallic_hat"
+  const notes = example && exampleKind === "instrument" &&
+    (percussion || "preset" in example && example.preset === "stock.kit" || example.type === "stock.drum")
+    ? [{ id: "hit", at: 0, duration: 240, pitch: /snare/.test(q) ? 38 : /hat|cymbal/.test(q) ? 42 : 36, velocity: 100 }]
     : undefined
   return {
     query: q,
@@ -79,10 +83,10 @@ export async function capabilities(query: string, catalog: Device[], plugins: In
       sf3: "Same import path; compressed samples require FFmpeg.",
     },
     tools: { sampling: ["sfz.import", "samples", "generate", "install", "ensure"],
-      instruments: ["device", "patches", "packages", "samples", "preset.list", "probe"],
+      instruments: ["dsl", "lab", "generate", "device", "patches", "packages", "samples", "preset.list", "probe"],
       mixing: ["mix", "phase", "masking", "contribution", "translation"],
       mastering: ["master", "bounce", "review", "verify", "deliver"] },
-    next: current ? "Probe before arranging. Use guide instruments for examples." :
-      "Create or select a session and supply its session ID to probe. Use guide instruments for examples.",
+    next: current ? "Author or adapt a brief-specific dsl voice and probe it first; use guide design and guide instruments for starter examples. Use stock FX for mix/master." :
+      "Create or select a session and supply its session ID to probe a designed dsl voice. Use guide design and guide instruments for starter examples.",
   }
 }

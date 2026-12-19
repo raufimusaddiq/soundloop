@@ -17,7 +17,8 @@ and asset IDs — no shell, no plugin loading.
   tool capabilities: operation names, input schemas (required fields and
   optional inputs such as `query?` and `session`), `music` helper signatures
   and local-only CLI commands. Run `guide` with no topic to list topics, then
-  `guide instruments` for instrument selection. Use `workflow` for the
+  `guide design` for sound identity and `guide instruments` for instrument
+  design and selection. Use `workflow` for the
   evidence loop, `lab` for modeling primitives and host status, and
   `status {session}` when resuming. `guide metrics` explains quantities, signs
   and missing measurements. Test a custom source, stock chain, preset or
@@ -90,21 +91,46 @@ and asset IDs — no shell, no plugin loading.
   only available at 30000/1001 or 60000/1001). `encode` needs local FFmpeg
   via `SOUNDLOOP_FFMPEG` or PATH and verifies decoded output before publishing.
 
-## Native-first instrument choice
+## Design-first instrument choice
 
-Choose instruments before writing parts. Start from the brief and `guide
-instruments`, then try native sources:
+Design sound before writing parts. Start from the brief, `capabilities`,
+`guide design` and `guide instruments`. Every project authors or adapts at
+least one brief-specific `dsl` voice for its signature sound (usually the
+hook, low end or drums) and probes it across register and velocity before
+arranging. Copyable starter (trim to the brief; `dsl` compile-checks it,
+`lab` lists modeling primitives, return `[left,right]` from `voice` for
+stereo):
 
-1. Modeled DSP patches from `patches`/`patch` (for example strings, winds or
-   keys as `dsl` patches).
-2. Generated SFZ presets on `stock.multisampler`: `stock.keys`, `stock.kit`,
-   `stock.strings`, `stock.winds`, `stock.brass`, or inline SFZ using
-   `gen/` sample names. `stock.strings`, `stock.winds` and `stock.brass` are
-   generated SFZ instruments, not recorded orchestral banks. Do not claim
-   their quality until you have probed register and velocity and, where
-   possible, listened.
-3. Custom `dsl` sources, `generate` and `probe` when the native patches do not
-   serve the intent.
+```js
+const params = {
+  cutoff: { default: 1200, min: 80, max: 12000, unit: "Hz" },
+  drive:  { default: 0.6,  min: 0,  max: 4,     unit: "x" },
+}
+const state = { phase: 0 }
+const delays = { flt: 8 }
+function voice(v, p, s, d) {
+  s.phase = fract(s.phase + v.freq / v.sr)
+  const x = saw(s.phase, v.freq / v.sr)
+  const y = svf(d.flt, x, p.cutoff, 0.35, 0)
+  return Math.tanh(y * (1 + p.drive * 3)) * adsr(v, 0.005, 0.15, 0.6, 0.25) * v.vel
+}
+```
+
+- **Patches are reading references.** `patches`/`patch` return built-in
+  sources for synthesis techniques (FM, additive, modal, Karplus-Strong,
+  formant, wavefolding, granular-style delay clouds). Read them, then adapt
+  character, envelope and partials in your own `dsl` voice rather than
+  leaving one unchanged as your signature.
+- **Stock FX for mix and master.** `stock.eq`, `stock.compressor`,
+  `stock.saturation`, `stock.reverb`, `stock.delay` and the rest of
+  `device {}` handle mixing and mastering; `generate` makes original
+  one-shots, wavetables and impulses.
+- **Stock SFZ presets are references or placeholders.** `stock.keys`,
+  `stock.kit`, `stock.strings`, `stock.winds`, `stock.brass` on
+  `stock.multisampler` and inline `gen/` SFZ use procedurally generated
+  samples, not recordings. Use them only when the brief asks for them or a
+  sound is not needed, and never claim their quality until probed (and
+  listened to where possible).
 
 Only use external sample libraries, SFZ packs or assets, plugins, downloads or
 user-supplied material when the brief or user permits them. Do not scan
@@ -126,8 +152,9 @@ Use `sfz.import` with project hashes or generated names over MCP.
 
 1. Inspect before editing: head revision, inventory, previous renders.
    State the intended foreground, contrasts, space and constraints in the
-   brief. Test featured sounds across register and velocity with `probe`
-   before arranging. Listen for or measure differences between attack,
+   brief, and read `guide design` for the design playbook. Author or adapt a
+   brief-specific `dsl` voice and test featured sounds across register and
+   velocity with `probe` before arranging. Listen for or measure differences between attack,
    sustain and release. Choose a change to test rather than a target score.
 2. One decision per change set: stage all edits against the same base,
    commit once. Stale or failed edits leave the project untouched.

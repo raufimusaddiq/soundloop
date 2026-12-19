@@ -2102,11 +2102,15 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
   let preWp = 0
   const inL = new Float32Array(PART); const inR = new Float32Array(PART)
   const wetL = new Float32Array(PART); const wetR = new Float32Array(PART)
+  // The wet path is uniformly delayed by PART (overlap-save read-after-block). Delay dry by the same
+  // PART so dry/wet stay aligned internally; Device.latency/mixer latencyOf=PART let bounce trim it.
+  const dryLatL = new Float32Array(PART); const dryLatR = new Float32Array(PART)
+  let dryLatPos = 0
   let fill = 0
   let wetPos = 0
   let peak = 0
   return {
-    id: "stock.convolver", type: "stock.convolver", params: p, latency: 0,
+    id: "stock.convolver", type: "stock.convolver", params: p, latency: PART,
     process(l, r) {
       const mix = clamp(num(p, "mix", 1), 0, 1)
       const width = clamp(num(p, "width", 1), 0, 2)
@@ -2117,8 +2121,11 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
       lp[0].set("lp", clamp(num(p, "lpHz", 20000), 20, 20000), 0.707, 0, sr)
       lp[1].set("lp", clamp(num(p, "lpHz", 20000), 20, 20000), 0.707, 0, sr)
       for (let i = 0; i < l.length; i++) {
-        const dryL = l[i]!; const dryR = r[i]!
-        preL[preWp] = dryL; preR[preWp] = dryR
+        const xInL = l[i]!; const xInR = r[i]!
+        const dryL = dryLatL[dryLatPos]!; const dryR = dryLatR[dryLatPos]!
+        dryLatL[dryLatPos] = xInL; dryLatR[dryLatPos] = xInR
+        if (++dryLatPos === PART) dryLatPos = 0
+        preL[preWp] = xInL; preR[preWp] = xInR
         const rp = (((preWp - pre) % maxPre) + maxPre) % maxPre
         let xL = preL[rp]!; let xR = preR[rp]!
         preWp = (preWp + 1) % maxPre
@@ -2145,7 +2152,7 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
         }
       }
     },
-    telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + (irFrames + PART) * 1000 / sr, peak }),
+    telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + irFrames * 1000 / sr, peak }),
     dispose: () => conv.dispose(),
   }
 }

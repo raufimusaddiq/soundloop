@@ -13,6 +13,8 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createDevice, type DeviceEvent } from "./devices.ts"
+import { createDslDevice } from "./dsp/device.ts"
+import { getPatch } from "./dsp/patches.ts"
 import { bounce } from "./bounce.ts"
 import { integrity, probe } from "./lab.ts"
 import { layers } from "./listening.ts"
@@ -25,7 +27,7 @@ import { tools } from "./host.ts"
 import { exportProject } from "./session.ts"
 import { encodeWav } from "./wav.ts"
 import {
-  BUILTIN_PRESETS, SFZ_OPCODES, SfzTrigger, builtinInstrument, decodeAudio, decodeFlac, decodePack, encodePack,
+  BUILTIN_PRESETS, SFZ_OPCODES, SfzTrigger, builtinInstrument, builtinSample, decodeAudio, decodeFlac, decodePack, encodePack,
   loadInstrument, noteNumber, parseSfz, planTriggers, replayTriggers, resample,
 } from "./sfz.ts"
 import { FLAC_M24, FLAC_ST16, flacMono24, flacSignal } from "./p1-sfz-packs.fixtures.ts"
@@ -357,6 +359,119 @@ describe("P1-A stock.multisampler DSP", () => {
     expect(bad({ sfz: "<region> sample=a.wav lokey=9 hikey=1" })).toMatch(/lokey/)
     expect(bad({ pack: "x" })).toMatch(/not in score.packages/)
     expect(bad({ preset: "stock.kit" })).toBe("")
+  })
+})
+
+// ---- 3b. stock preset regressions ---------------------------------------------------------
+
+describe("P1-A stock preset regressions", () => {
+  const renderPatch = (name: string, params: Record<string, number>, pitch: number, frames: number, rate = SR) => {
+    const L = new Float32Array(frames), R = new Float32Array(frames)
+    createDslDevice({ source: `patch:${name}`, params }, rate).process(L, R, {
+      events: [{ offset: 0, pitch, velocity: 100, durationFrames: frames }],
+    })
+    return L
+  }
+  const mean = (x: Float32Array, a: number, b: number) => {
+    let s = 0
+    for (let i = a; i < b; i++) s += x[i]!
+    return s / Math.max(1, b - a)
+  }
+  const acRms = (x: Float32Array, a: number, b: number) => {
+    const m = mean(x, a, b)
+    let s = 0
+    for (let i = a; i < b; i++) { const d = x[i]! - m; s += d * d }
+    return Math.sqrt(s / Math.max(1, b - a))
+  }
+  test("ks_pluck default decay sustains C4 past 0.5 s and 1 s; decay controls tail length", () => {
+    const window = (decay: number, from: number, to: number) =>
+      acRms(renderPatch("ks_pluck", { decay }, 60, Math.round(to * SR)), Math.round(from * SR), Math.round(to * SR))
+    const attack = window(1.1, 0, 0.05)
+    const at500 = window(1.1, 0.45, 0.5)
+    const at1s = window(1.1, 0.95, 1)
+    expect(attack).toBeGreaterThan(0.05)
+    expect(at500).toBeGreaterThan(0.01)
+    expect(at1s).toBeGreaterThan(0.005)
+    expect(at500).toBeGreaterThan(at1s)
+    const tail = (decay: number) => window(decay, 0.7, 0.8)
+    expect(tail(0.3)).toBeLessThan(tail(1.1))
+    expect(tail(1.1)).toBeLessThan(tail(2.5))
+  })
+  test("ks_pluck stays bounded and DC-free across pitches and stress params", () => {
+    for (const params of [{}, { damping: 0.98, decay: 4, pick: 1 }] as Record<string, number>[]) {
+      for (const pitch of [40, 60, 84, 108]) {
+        const x = renderPatch("ks_pluck", params, pitch, Math.round(1.2 * SR))
+        let peak = 0
+        for (let i = 0; i < x.length; i++) {
+          expect(Number.isFinite(x[i]!)).toBe(true)
+          peak = Math.max(peak, Math.abs(x[i]!))
+        }
+        const label = `pitch ${pitch} ${JSON.stringify(params)}`
+        expect(peak, label).toBeLessThan(0.98)
+        const dc = mean(x, Math.round(0.1 * SR), Math.round(0.3 * SR))
+        expect(Math.abs(dc), label).toBeLessThan(0.01)
+      }
+    }
+    const c4 = renderPatch("ks_pluck", { decay: 1.1 }, 60, SR)
+    let c4Peak = 0
+    for (let i = 0; i < c4.length; i++) c4Peak = Math.max(c4Peak, Math.abs(c4[i]!))
+    expect(c4Peak).toBeLessThanOrEqual(0.95)
+  })
+  test("ks_pluck fundamental stays in tune across sample rates", () => {
+    const freq = (x: Float32Array, rate: number, from: number, until: number, expected: number) => {
+      const ac = (lag: number) => {
+        let s = 0
+        for (let i = from; i < until - lag; i++) s += x[i]! * x[i + lag]!
+        return s
+      }
+      const p = rate / expected
+      let best = Math.floor(p * 0.9), bestV = -Infinity
+      for (let l = best; l <= Math.ceil(p * 1.1); l++) { const v = ac(l); if (v > bestV) { bestV = v; best = l } }
+      const a = ac(best - 1), b = bestV, c = ac(best + 1)
+      const lag = best + 0.5 * (a - c) / (a - 2 * b + c)
+      return rate / lag
+    }
+    for (const rate of [48000, 96000]) for (const pitch of [28, 40, 60]) {
+      const x = renderPatch("ks_pluck", { decay: 4, damping: 0.98, pick: 1 }, pitch, Math.round(1.2 * rate), rate)
+      const expected = 440 * 2 ** ((pitch - 69) / 12)
+      const cents = 1200 * Math.log2(freq(x, rate, Math.round(0.1 * rate), Math.round(0.4 * rate), expected) / expected)
+      expect(Math.abs(cents), `pitch ${pitch}@${rate}`).toBeLessThan(5)
+    }
+  })
+  test("stock.keys high notes (120/127) render usable durations and stay on pitch without aliasing", () => {
+    for (const pitch of [120, 127]) {
+      const [L, R] = render("stock.multisampler", { quality: "sinc" }, [{ at: 0, pitch, velocity: 100, dur: Math.round(0.8 * SR) }], Math.round(0.9 * SR), [256], { preset: "stock.keys", id: "k" })
+      const body = rms(L, Math.round(0.25 * SR), Math.round(0.45 * SR))
+      expect(body, `keys@${pitch} body`).toBeGreaterThan(0.005)
+      let peak = 0
+      for (let i = 0; i < L.length; i++) {
+        expect(Number.isFinite(L[i]) && Number.isFinite(R[i])).toBe(true)
+        peak = Math.max(peak, Math.abs(L[i]!), Math.abs(R[i]!))
+      }
+      expect(peak, `keys@${pitch} peak`).toBeGreaterThan(0.01)
+      expect(peak, `keys@${pitch} peak`).toBeLessThan(1)
+      const expected = 440 * 2 ** ((pitch - 69) / 12)
+      expect(Math.abs(hzOf(L, SR, 2048, 12000) - expected), `keys@${pitch} pitch`).toBeLessThan(expected * 0.05)
+    }
+  })
+  test("stock.kit drum samples and renders stay below 0 dBFS and remain audible", () => {
+    for (const kind of ["kick", "snare", "closedhat", "openhat"]) {
+      const layers = kind === "kick" || kind === "snare" ? 3 : 2
+      for (let l = 0; l < layers; l++) for (let rr = 1; rr <= 2; rr++) {
+        const w = builtinSample(`gen/${kind}_v${l}_rr${rr}.wav`)!
+        let peak = 0
+        for (const v of w.channels[0]!) peak = Math.max(peak, Math.abs(v))
+        expect(peak, `${kind}_v${l}_rr${rr} peak`).toBeLessThan(0.98)
+        expect(peak, `${kind}_v${l}_rr${rr} level`).toBeGreaterThan(0.05)
+      }
+    }
+    for (const pitch of [36, 38, 42, 46]) {
+      const [L, R] = render("stock.multisampler", {}, [{ at: 0, pitch, velocity: 127, dur: Math.round(0.5 * SR) }], Math.round(0.6 * SR), [256], { preset: "stock.kit", id: "d" })
+      let peak = 0
+      for (let i = 0; i < L.length; i++) peak = Math.max(peak, Math.abs(L[i]!), Math.abs(R[i]!))
+      expect(peak, `kit@${pitch} peak`).toBeLessThan(0.98)
+      expect(rms(L, 0, Math.round(0.1 * SR)), `kit@${pitch} energy`).toBeGreaterThan(0.01)
+    }
   })
 })
 

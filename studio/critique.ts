@@ -3,9 +3,10 @@
 import type { Note, Pattern, Score } from "./types.ts"
 import { barAtTick, barStartTick, isQuietSection, MAX_TICK, normalizeSectionBars, scoreTickToSeconds } from "./score.ts"
 import { allWarn, judge, type RuleEvidence } from "./rules.ts"
-import { describeDsl } from "./dsp/compiler.ts"
+import { describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { getPatch, listPatches } from "./dsp/patches.ts"
 import { dslSourceOf } from "./mixer.ts"
+import { parseSfz } from "./sfz.ts"
 
 export type DefaultsLookup = (deviceType: string) => Record<string, unknown> | undefined
 export interface CritiqueOptions {
@@ -29,8 +30,9 @@ export interface CritiqueOptions {
 }
 
 // Param names that change synthesis/processing character rather than just
-// level or timing: a change to any of these counts as authoring a sound even
-// when fewer than three params changed.
+// level or timing: a change to any of these counts as adapting a library
+// patch even when fewer than three params changed. Stock device tweaks never
+// count as an authored signature sound.
 const CHARACTER_PARAMS = new Set([
   "waveform", "filterMode", "lfoDest", "lfoShape", "algorithm", "mode",
   "osc2Wave", "osc2Level", "osc2DetuneCents", "unisonVoices", "unisonDetuneCents",
@@ -214,13 +216,18 @@ function diffParams(params: Record<string, unknown> | undefined, defaults: Recor
   return { changed, character }
 }
 
+const normalizedPatchSource = (source: string): string => normalizeNewlines(source).trim()
+const nonemptyText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
 let patchSourceCache: Map<string, string> | undefined
 function libraryPatchSource(source: string): { name: string; source: string } | undefined {
   if (patchSourceCache === undefined) {
     patchSourceCache = new Map()
-    for (const p of listPatches()) patchSourceCache.set(getPatch(p.name).source, p.name)
+    for (const p of listPatches()) {
+      const text = getPatch(p.name).source
+      patchSourceCache.set(normalizedPatchSource(text), p.name)
+    }
   }
-  const name = patchSourceCache.get(source)
+  const name = patchSourceCache.get(normalizedPatchSource(source))
   return name ? { name, source } : undefined
 }
 
@@ -232,6 +239,16 @@ function formatDiff(diff: ParamDiff, params: Record<string, unknown> | undefined
 
 function isMeaningful(diff: ParamDiff): boolean {
   return diff.changed.length >= MEANINGFUL_PARAM_CHANGES || diff.character.length > 0
+}
+
+// Inline SFZ that only plays built-in generated samples is a stock placeholder,
+// not authored sampled material; custom SFZ must reference project/imported samples.
+function hasAuthoredSfzSamples(sfz: string): boolean {
+  try {
+    return parseSfz(sfz).regions.some((r) => !r.sample.startsWith("gen/"))
+  } catch {
+    return false
+  }
 }
 
 function isRootPositionBlockTriad(notes: Note[]): boolean {
@@ -602,9 +619,14 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
     }
   }
 
-  // 8. Signature sound: an audible device whose sound is actually authored
-  // (stock params meaningfully changed, non-library or retuned dsl, or a
-  // plugin with non-default params / saved state).
+  // 8. Signature sound: an audible device whose sound is actually authored:
+  // custom non-library dsl, a meaningfully adapted/retuned library patch,
+  // original sampled material (stock.sampler with a project asset, or
+  // stock.multisampler with a custom sfz/pack/asset), or a plugin with saved
+  // state / non-default params. Stock devices (even with 3+ or character
+  // param tweaks) are never authored: only stock tweaks yield a warn, while
+  // stock devices at defaults fail. Built-in stock.multisampler presets are
+  // stock devices, not authored.
   {
     const devices = score.devices ?? []
     if (!devices.length) {
@@ -616,6 +638,7 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
       const authored: string[] = []
       const details: string[] = []
       const unknown: string[] = []
+      const stockTweaks: string[] = []
       for (const d of devices) {
         if (!audibleDevices.has(d.id)) {
           const why = options.audibleDevices
@@ -667,14 +690,35 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
             details.push(`${d.id}(plugin ${d.plugin ?? "?"}): defaults, no saved state`)
           continue
         }
+        if (d.type === "stock.sampler" && nonemptyText(d.asset)) {
+          authored.push(`${d.id}(stock.sampler: project asset ${d.asset.trim()})`)
+          continue
+        }
+        if (d.type === "stock.multisampler" && !nonemptyText(d.preset)) {
+          if (nonemptyText(d.sfz)) {
+            if (hasAuthoredSfzSamples(d.sfz)) {
+              authored.push(`${d.id}(stock.multisampler: custom sfz)`)
+              continue
+            }
+            // Inline SFZ using only built-in gen/ samples (or none) is stock.
+          } else if (nonemptyText(d.pack)) {
+            authored.push(`${d.id}(stock.multisampler: imported pack ${d.pack.trim()})`)
+            continue
+          } else if (nonemptyText(d.asset)) {
+            authored.push(`${d.id}(stock.multisampler: custom sfz asset ${d.asset.trim()})`)
+            continue
+          }
+        }
         const def = defaultsLookup?.(d.type)
         if (!def) {
           details.push(`${d.id}(${d.type}): ${defaultsLookup ? "unknown stock type" : "no defaults lookup"}`)
           continue
         }
         const diff = diffParams(params, def)
-        if (isMeaningful(diff)) authored.push(`${d.id}(${d.type}: ${formatDiff(diff, params)})`)
-        else details.push(`${d.id}(${d.type}): ${diff.changed.length ? `${diff.changed.length} changed, below threshold` : "at defaults"}`)
+        if (diff.changed.length) {
+          stockTweaks.push(`${d.id}(${d.type}: ${formatDiff(diff, params)})`)
+          details.push(`${d.id}(${d.type}): stock parameter tweaks, not an authored sound (${formatDiff(diff, params)})`)
+        } else details.push(`${d.id}(${d.type}): at defaults`)
       }
       const unknownNote = unknown.length ? ` | unknown: ${unknown.join("; ")}` : ""
       if (authored.length) {
@@ -689,11 +733,17 @@ export function critiqueScore(score: Score, defaultsLookup?: DefaultsLookup, opt
           evidence: `cannot establish plugin defaults: ${unknown.join("; ")}${details.length ? ` | not counted: ${details.join("; ")}` : ""}`,
           suggestion: "Scan/describe the installed plugins so param defaults are known, or save plugin state / supply verified defaults before re-running critique.",
         })
+      } else if (stockTweaks.length) {
+        checks.push({
+          id: "signatureSound", status: "warn",
+          evidence: `no authored signature sound: stock device tweaks only, not counted as authored (${stockTweaks.join("; ")})${details.length ? ` | not counted: ${details.join("; ")}` : ""}`,
+          suggestion: "Preset tweaks alone are not a signature sound. Write a custom dsl voice or adapt/retune a library patch, or give a plugin saved state or non-default params in an audible, routed chain.",
+        })
       } else {
         checks.push({
           id: "signatureSound", status: "fail",
           evidence: `no audible authored device (${details.join("; ")})`,
-          suggestion: "Put a redesigned device in a chain on an audible, routed track: change 3+ params or a character param (waveform, mode, osc2, unison, filter env), write custom dsl or edit a library patch, or give a plugin non-default params/saved state.",
+          suggestion: "Put an authored sound in a chain on an audible, routed track: write custom dsl, adapt/retune a library patch, or give a plugin saved state/non-default params. Stock device presets at defaults or with tweaked params do not count.",
         })
       }
     }

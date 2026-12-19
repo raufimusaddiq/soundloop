@@ -11,7 +11,7 @@ import { resolveKernelMode } from "./dsp/kernels.ts"
 import { diagnoseAudio, denoiseAudio } from "./restoration.ts"
 import { encodeVerified } from "./codec.ts"
 import { readScore, script } from "./compose.ts"
-import { compileDsl, describeDsl, normalizeNewlines } from "./dsp/compiler.ts"
+import { compileDsl, describeDsl, normalizeNewlines, MAX_SAMPLE_OPS } from "./dsp/compiler.ts"
 import { modeling } from "./dsp/modeling.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
 import { contribution, integrity, preview, probe, type Probe } from "./lab.ts"
@@ -237,7 +237,7 @@ const deviceSchema = {
     asset: { type: "string", description: "asset id/hash for stock.sampler, stock.convolver IR, or stock.multisampler SFZ text (use sfz.import)" },
     preset: { type: "string", description: "stock.multisampler built-in SFZ preset ID. See capabilities or device stock.multisampler." },
     pack: { type: "string", description: "stock.multisampler: id of an installed instrument-pack that is locked in score.packages (SHA-256 pinned)" },
-    sfz: { type: "string", maxLength: 262144, description: "stock.multisampler: inline SFZ text; samples may be built-in gen/ names or project asset hashes" },
+    sfz: { type: "string", maxLength: 262144, description: "stock.multisampler: inline SFZ text; custom material must reference project/imported samples (asset hashes), while inline SFZ using only built-in gen/ names is a stock placeholder" },
     source: { type: "string", description: "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in (committed as that patch's exact source)" },
     patch: { type: "string", description: "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source. Committing replaces it with the patch's exact source in source, so the revision keeps its sound when the library changes" },
     plugin: { type: "string", pattern: "^(clap|vst3|lv2):\\S+$", description: "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)" },
@@ -569,7 +569,7 @@ const paletteTool: McpTool = {
   },
 }
 const critiqueTool: McpTool = {
-  description: "The same craft checklist as preflight.checks (velocity, humanization, voicing, arrangement, register, transitions, repetition, signature sound). Use preflight with source for a brief-specific rubric.",
+  description: "The same craft checklist as preflight.checks (velocity, humanization, voicing, arrangement, register, transitions, repetition, signature sound). The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. Use preflight with source for a brief-specific rubric.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: { session: { type: "string" }, revision: { type: "string" },
@@ -646,7 +646,7 @@ export const tools: Record<string, McpTool> = {
   restore: tool("Restore a named snapshot", { ...change, name: "string" }),
   diff: tool("Compare revisions and list affected mixer nodes", { ...session, before: "string", after: "string" }),
   graph: tool("Inspect signal paths and latency", revision),
-  device: tool("List stock devices or inspect one, including stock.multisampler SFZ selectors and presets", { "type?": "string" }),
+  device: tool("List stock devices or inspect one with its params, defaults and selectors (stock instruments, effects, stock.multisampler presets/SFZ, stock.sampler, stock.convolver, stock.synth, stock.drum)", { "type?": "string" }),
   engine: tool("Check for installed UAPMD executables without launching them"),
   plan: tool("Calculate timing and routing without rendering", range),
   midi: tool("Export type-1 MIDI, up to 16 tracks. Linear tempo segments become up to 128 steps each (8192 total tempo events); use dawproject to retain ramps. Use pack or bounce to preserve independent note expression.", revision),
@@ -656,7 +656,7 @@ export const tools: Record<string, McpTool> = {
   packages: tool("Search configured host registry; capabilities lists installed packages separately", { "query?": "string" }),
   install: tool("Install a pinned artifact from the host registry", { id: "string", version: "string" }),
   ensure: tool("Install locked project packages and report missing live plugin dependencies separately from frozen-track dependencies", revision),
-  preflight: tool(`Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar. Optional sectionIntents {"bar":"${INTENT_NAMES}"} informs transition and arrangement checks.`, {
+  preflight: tool(`Score first, without rendering or editing. Optional PsychoScript source assesses score, music, review.checks and review.layers.density. The signature-sound check counts authored dsl, custom sampled/SFZ material (stock.sampler asset, custom stock.multisampler sfz referencing project/imported samples/pack/asset), adapted library patches, or plugin state/non-default params; stock presets, inline gen/ SFZ placeholders and stock parameter tweaks only warn. review.arrangement requires all three: fromBar, untilBar (exclusive), againstBar. Optional sectionIntents {"bar":"${INTENT_NAMES}"} informs transition and arrangement checks.`, {
     ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "array", "sectionIntents?": "object",
   }),
   arrangement: tool("Compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Use intent sustain for deliberate continuation.", { ...bars, againstBar: "integer", "intent?": "string" }),
@@ -682,10 +682,10 @@ export const tools: Record<string, McpTool> = {
   reference: tool("Match a mix to a reference WAV or imported asset (same session audio or library digest): 28-band 1/3-octave tilt at matched loudness with EQ hints, PLR/LRA, sub/low-mid/presence/air stereo width and mono-ness, loudness arc, ranked findings. summaryOnly omits per-band and arc series. A comparison, not a target.", { ...input, reference: "string", "summaryOnly?": "boolean" }),
   vocal: tool("Analyze a vocal stem WAV ID: pitch contour (voiced ratio, median F0, stability, drift, vibrato), sibilance events with a stock.deesser suggestion, and with optional bed (backing WAV ID) 1-5 kHz masking and carve suggestions. Relative cues.", { ...input, "bed?": "string", "sibilanceThresholdDb?": "number" }),
   // ---- I1: dsl / patches / generate / plugins / freeze / presets -------------
-  dsl: tool("Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.pitch (scheduled MIDI note number, not Hz), v.bendCents (per-note bend ramp; already applied to v.freq), v.expression (per-note gain ramp; applied to the output automatically), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numbers or fixed numeric arrays: s.bank[i], 1..256 entries, integer indices), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
-  patches: tool("Search built-in DSP patches by instrument, genre or character, e.g. bass, pluck, pad or strings", { "query?": "string" }),
+  dsl: tool("Author or adapt custom PsychoScript instruments or effects for a brief-specific signature sound. Use patches and patch as references to adapt; don't ship library patches at defaults. Compile-check here, then probe to audition. Compile-check numeric PsychoScript DSP (CRLF tolerated). voice(v,p,s,d) returns mono or stereo [outL,outR]; per-voice state s, v.freq, v.vel (velocity/127, 0–1), v.age (seconds), v.duration, v.releaseAge, v.voiceId (slot index), v.pitch (scheduled MIDI note number, not Hz), v.bendCents (per-note bend ramp; already applied to v.freq), v.expression (per-note gain ramp; applied to the output automatically), v.sr, v.gate, v.bpm, and expression v.bend (semitones), v.expr (CC11, default 1), v.mod (CC1), v.pressure, v.bright (CC74, default 0.5), v.sustain (CC64 pedal 0/1; holds notes past note-off), v.legato, v.pan (-1..1). Effect process(inL,inR,p,s,d,ctx) returns [L,R]; ctx.sr, ctx.bpm, ctx.sidechainL, ctx.sidechainR. No frame counter; automate fades. Optional const params (each {default,min,max,unit?}), state (numbers or fixed numeric arrays: s.bank[i], 1..256 entries, integer indices), delays (sizes), polyphony, tables (read-only wavetables: \"builtin:analog_morph\" | \"asset:<sha256>\" | {asset|builtin,frames}; add t as the last voice/process parameter, then readTable(t.wt, phase) / readTable2D(t.wt, morph, phase), 4-point Hermite, phase wraps, morph clamps). Math, whiteNoise(), noise(), pinkNoise(), fract, clamp, adsr(v,a,d,s,r), expAdsr(v,a,d,s,r), svf(d.line,x,hz,res,mode), ladder(d.line,x,hz,res,drive), resonate, waveguide, reflect, coupledBody. See lab for modeling. source may be a built-in patch name (\"rhodes_tine\") or \"patch:rhodes_tine\".", { source: "string" }),
+  patches: tool("Search built-in DSP patches as reference material by instrument, genre or character, e.g. bass, pluck, pad or strings. Adapt or copy a patch to author a project-specific voice rather than using it verbatim at defaults; use patch to read its source.", { "query?": "string" }),
   patch: tool("Return the PsychoScript source of one built-in DSP patch", { name: "string" }),
-  generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata", { ...change, source: "string", kind: "string", "seconds?": "number" }),
+  generate: tool("Run confined generator code to a WAV and import it as a project asset with provenance metadata. Use for custom source material when built-in samples or patches do not fit the brief. kind: oneshot (default, pitched/percussive hit), wavetable (frames for readTable), or ir (impulse response for stock.convolver).", { ...change, source: "string", kind: "string", "seconds?": "number" }),
   "plugins.scan": tool("Scan configured CLAP, VST3 and LV2 roots. Check lab for native hosts and plugins.list for supported entries. LV2 is discovery-only. Paths stay host-side."),
   "plugins.list": tool("List scanned plugins by query, format or kind, paged", { "query?": "string", "kind?": "string", "format?": "string", "offset?": "integer", "limit?": "integer" }),
   "plugins.describe": tool("Describe a plugin's parameters by plugin ID; query filters param id/name/module", { id: "string", "query?": "string", "offset?": "integer", "limit?": "integer" }),
@@ -712,6 +712,8 @@ tools.compare.inputSchema.allOf = [
   { anyOf: [{ required: ["other"] }, { required: ["b"] }] },
 ]
 
+const DSL_EXAMPLE = "function voice(v,p,s,d){ return 0.2 * Math.sin(2 * Math.PI * v.freq * v.age) * v.gate }"
+
 // Shared examples appear in CLI help, describe and MCP tools/list.
 for (const [name, example] of Object.entries({
   phase: { session: "ID", a: "kick", b: "sub", bar: 5 },
@@ -730,6 +732,10 @@ for (const [name, example] of Object.entries({
   "transport.swap": { session: "ID", fromBar: 1, untilBar: 5, device: "offline" },
   probe: { session: "ID", chain: [{ id: "drum", type: "stock.drum", params: { mode: "kick" } }],
     notes: [{ id: "hit", pitch: 36, velocity: 100, at: 0, duration: 240 }] },
+  dsl: { source: DSL_EXAMPLE },
+  edit: { session: "ID", base: "REVISION", requestId: "custom-voice", replace: [
+    { kind: "device", id: "lead", type: "dsl", source: DSL_EXAMPLE, params: {} },
+  ] },
 })) tools[name].inputSchema.examples = [example]
 
 const typeOf = (v: unknown) => v === null ? "null" : Array.isArray(v) ? "array"
@@ -2076,8 +2082,14 @@ export class Soundloop {
         return { ...desc, summary: DEVICE_SUMMARIES[desc.id],
           ...(desc.id === "stock.multisampler" ? {
             source: "Exactly one of preset, sfz, asset, pack on the device, outside params.",
+            note: "A built-in preset, or inline SFZ using only built-in gen/ samples, is a stock placeholder and not an authored signature sound; author custom dsl or custom SFZ referencing project/imported samples for a brief-specific voice.",
             presets: Object.entries(BUILTIN_PRESETS).map(([id, p]) => ({ id, summary: p.summary })),
             example: { id: "keys", type: desc.id, preset: "stock.keys", params: {} },
+            examples: {
+              preset: { id: "keys", type: desc.id, preset: "stock.keys", params: {} },
+              sfz: { id: "custom-keys", type: desc.id, sfz: `<region> sample=${"a".repeat(64)}.wav pitch_keycenter=60`, params: {} },
+              dsl: { id: "custom-voice", type: "dsl", source: DSL_EXAMPLE, params: {} },
+            },
           } : {}), params: desc.params.map(spec => {
           const value = defaults[spec.name]
           if (typeof value === "string" || typeof value === "boolean") {
@@ -2107,7 +2119,19 @@ export class Soundloop {
         catch (e) { return { ok: false, error: { line: 1, col: 1, message: e instanceof Error ? e.message : String(e) } } }
         const compiled = compileDsl(source)
         if (!compiled.ok) return { ok: false, error: compiled.error }
-        return { ok: true, ...compiled.compiled.description }
+        const { perFrameOps, spawnOps } = compiled.compiled.work
+        const usage = perFrameOps / MAX_SAMPLE_OPS
+        const warnings = [
+          ...(usage >= 0.8 ? [`perFrameOps ${perFrameOps} uses ${(usage * 100).toFixed(1)}% of the ${MAX_SAMPLE_OPS} ops/sample limit`] : []),
+          ...(spawnOps > 0 && perFrameOps + spawnOps > MAX_SAMPLE_OPS
+            ? [`spawnOps ${spawnOps} can exceed the ${MAX_SAMPLE_OPS} ops/sample limit in short chunks (few frames with note events)`] : []),
+        ]
+        const warning = warnings.length ? warnings.join("; ") : undefined
+        return {
+          ok: true, ...compiled.compiled.description,
+          work: { perFrameOps, spawnOps, limit: MAX_SAMPLE_OPS, usage, ...(warning ? { warning } : {}) },
+          memoryBytes: compiled.compiled.layout.memoryBytes,
+        }
       }
       case "patches": return listPatches(a.query as string | undefined)
       case "patch": return getPatch(a.name as string)

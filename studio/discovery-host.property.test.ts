@@ -86,3 +86,26 @@ test("no default genre: acoustic, synthesized, percussion and effect searches al
       expect(result.metadata.levels.truePeakDbtp.value, query).toBeGreaterThan(-80)
     }
   }))
+
+test("dsl reports work budget and memory, and the schema example compiles", () => isolated(async host => {
+  const example = (tools.dsl.inputSchema.examples as Array<{ source: string }>)[0]
+  const result = await host.call("dsl", { source: example.source }) as {
+    ok: boolean
+    work: { perFrameOps: number; spawnOps: number; limit: number; usage: number; warning?: string }
+    memoryBytes: number
+  }
+  expect(result.ok).toBe(true)
+  expect(result.work.limit).toBe(50_000)
+  expect(result.work.perFrameOps).toBeGreaterThan(0)
+  expect(result.work.spawnOps).toBeGreaterThan(0)
+  expect(result.work.usage).toBeCloseTo(result.work.perFrameOps / result.work.limit)
+  expect(result.work.warning).toBeUndefined()
+  expect(result.memoryBytes).toBeGreaterThan(0)
+  const calls = (u: string) => Array.from({ length: 47 }, () => `h(${u})`).join("+")
+  const heavy = `function h(x){for(let i=0;i<64;i++){x=x+1}return x}\nfunction process(l,r,p,s,d,ctx){return [${calls("l")},${calls("r")}]}`
+  const near = await host.call("dsl", { source: heavy }) as typeof result
+  expect(near.ok).toBe(true)
+  expect(near.work.usage).toBeGreaterThanOrEqual(0.8)
+  expect(near.work.usage).toBeLessThan(1)
+  expect(near.work.warning).toContain("ops/sample limit")
+}))

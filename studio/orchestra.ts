@@ -43,19 +43,19 @@ const zones = (rows: [center: number, low: number, high: number, label: string][
 export const ORCHESTRA: Record<OrchestraFamily, OrchestraFamilySpec> = {
   strings: {
     family: "strings", preset: "stock.strings", velTrack: 90,
-    summary: "procedural orchestral string section: 5 register zones G1-G6 (cello/contrabass to high violins), 3 velocity layers with equal-power crossfades, micro-detuned bowed ensemble with body resonances and rosin noise, seamless looped sustain and natural release",
+    summary: "procedural orchestral string section: 5 register zones G1-G6 (cello/contrabass to high violins), 3 velocity layers with equal-power crossfades, micro-detuned bowed ensemble with body resonances and rosin noise, seamless looped sustain and envelope-only release (no release samples)",
     zones: zones([[36, 31, 41, "cello/contrabass"], [48, 42, 53, "cello"], [60, 54, 65, "viola"], [72, 66, 77, "violin II"], [84, 78, 91, "violins high"]]),
     layers: layers([0.34, 0.27, 0.21]),
   },
   winds: {
     family: "winds", preset: "stock.winds", velTrack: 90,
-    summary: "procedural orchestral woodwinds: 4 register zones G2-G6 (bassoon/low reed through oboe/clarinet to flute), 3 velocity layers with equal-power crossfades, register-shaped reed and flute spectra, breath noise and onset chiff, seamless looped sustain and natural release",
+    summary: "procedural orchestral woodwinds: 4 register zones G2-G6 (bassoon/low reed through oboe/clarinet to flute), 3 velocity layers with equal-power crossfades, register-shaped reed and flute spectra, breath noise and onset chiff, seamless looped sustain and envelope-only release (no release samples)",
     zones: zones([[48, 43, 54, "bassoon/low reed"], [60, 55, 66, "oboe/clarinet"], [72, 67, 78, "clarinet/flute"], [84, 79, 91, "flute high"]]),
     layers: layers([0.20, 0.15, 0.11]),
   },
   brass: {
     family: "brass", preset: "stock.brass", velTrack: 90,
-    summary: "procedural orchestral brass section: 5 register zones G1-G6 (tuba/horn to high trumpet), 3 velocity layers with equal-power crossfades, micro-detuned ensemble with register formants and onset brightness bloom, seamless looped sustain and natural release",
+    summary: "procedural orchestral brass section: 5 register zones G1-G6 (tuba/horn to high trumpet), 3 velocity layers with equal-power crossfades, micro-detuned ensemble with register formants and onset brightness bloom, seamless looped sustain and envelope-only release (no release samples)",
     zones: zones([[36, 31, 41, "tuba"], [48, 42, 53, "horn/trombone"], [60, 54, 65, "trombone/trumpet"], [72, 66, 77, "trumpet"], [84, 78, 91, "high trumpet"]]),
     layers: layers([0.26, 0.21, 0.16]),
   },

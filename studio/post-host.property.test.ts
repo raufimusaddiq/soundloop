@@ -509,13 +509,14 @@ test("host plan and default bounce retain the final tap of a long custom impulse
     mkdirSync(join(dir, "assets"), { recursive: true })
     writeFileSync(join(dir, "assets", hash), bytes)
     const plan = await sl.call("plan", { session }) as { frames: number, tailFrames: number }
-    expect(plan.tailFrames).toBe(ir.length + 512)
+    expect(plan.tailFrames).toBe(ir.length)
     const graph = await sl.call("graph", { session }) as { nodes: { id: string, tailMs: number }[] }
     expect(graph.nodes.find(n => n.id === "t")!.tailMs).toBeCloseTo(plan.tailFrames * 1000 / sr, 6)
     const result = await sl.call("bounce", { session }) as { frames: number, id: string }
     expect(result.frames).toBe(plan.frames)
     const audio = decodeWav(readFileSync(join(dir, "exports", result.id + ".wav")))
-    expect(Math.max(...audio.channels[0].subarray(ir.length + 510).map(Math.abs))).toBeGreaterThan(.01)
+    // The latency-compensated tail ends with the IR's final tap (no extra PART padding).
+    expect(Math.max(...audio.channels[0].subarray(ir.length - 16, ir.length + 16).map(Math.abs))).toBeGreaterThan(.01)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

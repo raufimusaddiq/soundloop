@@ -311,6 +311,8 @@ function latencyOf(d: Device, plugins?: PluginRuntimeOptions, automation: readon
   }
   if (d.type === "stock.saturation")
     return satLatencyFrames(satOversample(d.params.oversample)) * 1000 / (plugins?.sampleRate ?? 48000)
+  if (d.type === "stock.convolver")
+    return CONVOLVER_PART * 1000 / (plugins?.sampleRate ?? 48000)
   if (d.type === "plugin") {
     const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
     return ((entry?.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000)
@@ -378,8 +380,10 @@ function tailOf(d: Device, bpm: number, automation: readonly AutomationLane[], s
       const trim = clampNum(max("decayTrimS", num(p.decayTrimS, 1)), 0.1, 4)
       const frames = irFrames === undefined ? Math.round(base * sr / 1000 * trim)
         : Math.min(irFrames, Math.max(16, Math.round(irFrames * trim)))
+      // Latency compensation trims the device's PART delay, so only the pre-delay and IR tail
+      // remain after the dry/wet output; adding PART here would pad the export with silence.
       return clampNum(max("preDelayMs", num(p.preDelayMs, 10)), 0, 500) +
-        (frames + CONVOLVER_PART) * 1000 / sr
+        frames * 1000 / sr
     }
     case "stock.delay": {
       const baseMs = typeof p.time === "string" ? divisionMs(p.time, bpm) : num(p.time, 250)

@@ -398,6 +398,7 @@ class Compiler {
     this.checkWorkBound()
     this.computeLayout()
     this.emitModule(program)
+    this.validateEntryReturns()
     const bytes = this.builder.encode()
     let module: WebAssembly.Module
     try { module = new WebAssembly.Module(bytes as any) } catch (e) {
@@ -889,6 +890,52 @@ class Compiler {
     if (perSample > MAX_SAMPLE_OPS) {
       const where = this.mode === "instrument" ? `${this.polyphony} voice${this.polyphony === 1 ? "" : "s"}` : "effect"
       this.fail(this.modeFn, `DSP patch expands to ~${perSample} operations per sample (${where}), limit is ${MAX_SAMPLE_OPS}`, "reduce helper calls, unrolled for loops, polyphony, state, or delay max samples")
+    }
+  }
+
+  /** Every control path of voice()/process() must return; runs after codegen so specific compiler errors surface first. */
+  private validateEntryReturns(): void {
+    const missing = this.missingReturn(this.modeFn.body)
+    if (!missing) return
+    const isVoice = this.mode === "instrument"
+    const what = isVoice ? "voice()" : "process()"
+    const value = isVoice ? "a number or [outL, outR]" : "[outL, outR]"
+    this.fail(missing.node, `${what} must return ${value} on every control path`, missing.hint ?? `add a return statement at the end of ${what}`)
+  }
+
+  /** Returns the AST node where a control path can fall through without a return, or null when every path returns. */
+  private missingReturn(node: any): { node: any; hint?: string } | null {
+    if (!node) return { node: this.modeFn }
+    switch (node.type) {
+      case "ReturnStatement":
+        return null
+      case "BlockStatement": {
+        let last: { node: any; hint?: string } | null = null
+        for (const st of node.body) {
+          last = this.missingReturn(st)
+          if (!last) return null
+        }
+        return last ?? { node }
+      }
+      case "IfStatement": {
+        const consequent = this.missingReturn(node.consequent)
+        if (!node.alternate) {
+          return {
+            node,
+            hint: consequent ? "add an else branch that returns, or a return after the if" : "add a return after the if",
+          }
+        }
+        const alternate = this.missingReturn(node.alternate)
+        if (!consequent && !alternate) return null
+        return consequent ?? alternate
+      }
+      case "ForStatement": {
+        const loop = this.normalizedLoops.get(node)
+        if (loop && loopIterations(loop) > 0 && !this.missingReturn(node.body)) return null
+        return { node, hint: "a return inside a loop must be unconditional; add a return after the loop" }
+      }
+      default:
+        return { node }
     }
   }
 
@@ -1942,7 +1989,10 @@ class Compiler {
     if (ctx.kind === "helper") return
     const keys = new Set<string>()
     this.collectImmutableKeys(ctx, body, keys)
-    for (const key of [...keys].sort()) ctx.cached(key, () => this.emitImmutableLoad(ctx, key))
+    for (const key of [...keys].sort()) {
+      ctx.cached(key, () => this.emitImmutableLoad(ctx, key))
+      ctx.asm.drop() // hoisting only fills the cache local; discard the getter's stack value
+    }
   }
 
   private compileMemberExpr(ctx: Ctx, node: any): void {

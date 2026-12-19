@@ -16,9 +16,14 @@ inventory are distinct; use `ensure` before relying on a lock. The plugin invent
 do not certify successful audio processing. Use `probe` with the intended
 notes and velocities. Only scan trusted roots when authorized.
 
-`guide instruments` and `guide samples` cover native-first sound selection.
-Built-in SFZ presets use procedurally generated multisamples. Choose by sound
-and register; no genre is selected automatically. Use `device stock.multisampler`
+`guide design`, `guide instruments` and `guide samples` cover design-first
+sound selection. Every project authors or adapts at least one brief-specific
+`dsl` voice for its signature sound (hook, low end or drums) and probes it
+before arranging; built-in `patches` are reading references to adapt and stock
+FX handles mix and master. Built-in SFZ presets use procedurally generated
+multisamples, not recordings; treat them as references or placeholders only
+when the brief asks for them or a sound is not needed. Choose by sound and
+register; no genre is selected automatically. Use `device stock.multisampler`
 to see the complete preset list. Specify exactly one of `preset`, `sfz`,
 `asset`, `pack` on the device, **outside** `params`.
 
@@ -32,9 +37,11 @@ soundloop soundfont-import ID path/to/bank.sf2 0 40
 
 `import` resolves local SFZ sample files within the mapping's directory and
 commits the mapping and media together. Project mappings use asset IDs, not
-local file paths. For MCP, send inline SFZ with generated sample names or
-project sample hashes. Use `sfz.import` to save such text as a mapping in
-the current project. `#include` is unsupported. Inspect parser warnings.
+local file paths. For MCP, send inline SFZ with project/imported sample
+hashes for custom material; inline SFZ using only built-in `gen/` sample names
+is a stock placeholder (not authored material). Use `sfz.import` to save such
+text as a mapping in the current project. `#include` is unsupported. Inspect
+parser warnings.
 
 SoundFont import selects one zero-based bank/program, translating its
 sample zones into an SFZ asset and WAV files. Only the local CLI accepts
@@ -143,9 +150,10 @@ soundloop guide metrics
 soundloop review '{"session":"ID","audio":"WAV","textOnly":true,"source":"return review.findings.map(f=>f.id)"}'
 ```
 
-Guide topics: `restoration`, `timeline`, `plugins`, `brief`, `synthesis`,
-`performance`, `drums`, `vocals`, `layering`, `spatial`, `mixing`,
-`evaluation`, `delivery`, `film` and `metrics`. Each gives a question,
+Guide topics: `instruments`, `design`, `restoration`, `timeline`,
+`plugins`, `brief`, `synthesis`, `performance`, `drums`, `vocals`,
+`layering`, `spatial`, `mixing`, `evaluation`, `delivery`, `film` and
+`metrics`. Each gives a question,
 actions, evidence to inspect and the next tools. MCP `textOnly:true` omits
 media attachments on `probe`, `sheet`, `review`, `audition` and
 `contribution`. Measurements and artifact IDs are unchanged. CLI JSON is
@@ -170,8 +178,26 @@ signal, a waveguide and resonant modes, or write a stereo processor with
 independent reflection paths. See [DSP primitives](studio/dsp/README.md#modeling-and-space).
 
 `probe` runs a short experiment through the production renderer without
-editing the score or designating a master. This example excites a single
-mode with an impulse and measures its decay:
+editing the score or designating a master. A copyable instrument starter
+(probe with `{"session":"ID","source":"...","textOnly":true}`; return
+`[left,right]` from `voice` for stereo):
+
+```js
+const params = {
+  cutoff: { default: 1200, min: 80, max: 12000, unit: "Hz" },
+  drive:  { default: 0.6,  min: 0,  max: 4,     unit: "x" },
+}
+const state = { phase: 0 }
+const delays = { flt: 8 }
+function voice(v, p, s, d) {
+  s.phase = fract(s.phase + v.freq / v.sr)
+  const x = saw(s.phase, v.freq / v.sr)
+  const y = svf(d.flt, x, p.cutoff, 0.35, 0)
+  return Math.tanh(y * (1 + p.drive * 3)) * adsr(v, 0.005, 0.15, 0.6, 0.25) * v.vel
+}
+```
+
+This example excites a single mode with an impulse and measures its decay:
 
 ```sh
 soundloop probe '{"session":"ID","seconds":1,"source":"const delays={m:3}; function process(l,r,p,s,d,ctx){const y=resonate(d.m,l,440,0.6);return [y,y]}"}'
@@ -735,8 +761,13 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   freeze/thaw (the baked tail is counted once); pass an explicit `untilFrame`
   only to override the window.
 - Custom sound and analysis: `dsl` compile-checks PsychoScript DSP source
-  (CRLF/`\r\n` tolerated; descriptive `line:col` errors on failure),
-  `patches`/`patch` list and return reference DSP patches, and `generate` runs
+  (CRLF/`\r\n` tolerated; descriptive `line:col` errors on failure), and on
+  success returns `work { perFrameOps, spawnOps, limit, usage, warning? }`
+  plus `memoryBytes`. `usage` is `perFrameOps / limit` (50,000 ops/sample);
+  `warning` appears at `usage >= 0.8` or when `perFrameOps + spawnOps`
+  exceeds the limit, flagging short-chunk spawn risk.
+  `patches`/`patch` list and return reference DSP patches to read and adapt
+  (not defaults), and `generate` runs
   confined generator code into a WAV asset. A `dsl` device may reference a
   built-in patch by name without inlining source:
   `{id:"keys", type:"dsl", patch:"rhodes_tine", params:{...}}`, or equivalently
