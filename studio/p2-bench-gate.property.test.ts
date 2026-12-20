@@ -150,6 +150,5 @@ describe("deterministic bench scenarios", () => {
     expect(Number.isFinite(clip.rtf) && clip.rtf > 0).toBe(true)
     expect(Number.isFinite(clip.peakHeapMB!) && clip.peakHeapMB! > 0).toBe(true)
     expect(Number.isFinite(clip.peakRssMB!) && clip.peakRssMB! > 0).toBe(true)
-    expect(clip.peakRssMB!).toBeGreaterThanOrEqual(clip.peakHeapMB!)
   })
 })

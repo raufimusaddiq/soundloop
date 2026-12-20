@@ -308,7 +308,7 @@ function emitLog10(b: WasmBuilder): number {
 }
 
 function emitPow10(b: WasmBuilder): number {
-  // 10^y = 2^k * exp(r), k = round(y log2 10), r = y ln10 - k ln2 in [-0.35, 0.35]; Taylor degree 10 (|err| < 1e-11)
+  // 10^y = 2^k * exp(r), k = round(y log2 10), r = y ln10 - k ln2 in [-0.35, 0.35]; Taylor degree 8 (|err| < 1e-11)
   const a = new Asm(1), g = new Gen(a)
   const k = a.newLocal(), r = a.newLocal(), p = a.newLocal(), ki = a.newLocal(I32)
   g.get(0); g.f(3.3219280948873623); a.mul(); a.op(0x9e); g.set(k) // nearest
@@ -331,6 +331,9 @@ function emitExp(b: WasmBuilder): number {
   // exp(x) via 2^k * exp(r) range reduction, |r| <= 0.35 Taylor degree 14; clamp k to [-1022,1023].
   const a = new Asm(1), g = new Gen(a)
   const k = a.newLocal(), r = a.newLocal(), p = a.newLocal(), ki = a.newLocal(I32)
+  g.get(0); g.f(-709); a.fcmp("<"); a.if()
+  { g.f(0); a.ret() }
+  a.end()
   g.get(0); g.f(1.4426950408889634); a.mul(); a.op(0x9e); g.set(k)
   g.get(k); g.f(-1022); a.fmax(); g.f(1023); a.fmin(); g.set(k)
   g.get(0); g.get(k); g.f(0.6931471803691238); a.mul(); a.sub(); g.get(k); g.f(2.3190468138462996e-17); a.mul(); a.sub(); g.set(r)
@@ -515,7 +518,7 @@ function emitLim(b: WasmBuilder, log10Idx: number): number {
       }
       a.end()
       g.st(REDP, i, () => g.get(redv))
-      g.get(TRIGP); g.get(i); g.i(3); g.op(SHL); g.op(ADD); g.get(nAbs); a.storeI32(0)
+      g.get(TRIGP); g.get(i); g.i(2); g.op(SHL); g.op(ADD); g.get(nAbs); a.storeI32(0)
     }
     a.else()
     {
@@ -727,8 +730,10 @@ function emitComp(b: WasmBuilder, log10Idx: number, pow10Idx: number): number {
     g.get(FLIN); g.f(0); a.fcmp("!="); g.get(env); g.get(FLIN); a.fcmp("<"); a.op(0x71) /* and */; g.set(fastHit)
     g.get(fastHit); a.if()
     {
-      g.f(-120); g.set(detDbv)
-      g.st(DET, i, () => g.f(-120))
+      // fastLin skips the gain computer, but detector telemetry must stay the
+      // true envelope level (20*log10(max(env,1e-6))), never the -120 floor.
+      g.get(env); g.f(1e-6); a.fmax(); a.call(log10Idx); g.f(20); a.mul(); g.set(detDbv)
+      g.st(DET, i, () => g.get(detDbv))
       g.f(0); g.set(redv)
       g.st(RED, i, () => g.f(0))
       g.get(constMk); a.if(F64); g.get(makeupLin)
@@ -742,7 +747,7 @@ function emitComp(b: WasmBuilder, log10Idx: number, pow10Idx: number): number {
     g.get(t); g.get(thr); a.sub(); g.set(over)
     g.f(0); g.set(redv)
     g.f(1); g.f(1); g.get(ratio); g.f(1); a.fmax(); a.div(); a.sub(); g.set(t) // 1-1/max(ratio,1)
-    g.get(knee); g.f(0); a.fcmp("=="); a.if()
+    g.get(knee); g.f(0); a.fcmp("<="); a.if()
     { g.get(over); g.f(0); a.fcmp(">"); a.if(); g.get(over); g.get(t); a.mul(); g.set(redv); a.end() }
     a.else()
     {
@@ -948,7 +953,7 @@ function emitSynth(b: WasmBuilder, sin2pi: number, expf: number, tanhf: number):
       {
         g.get(age); g.f(1); a.add(); slot(OFF.dur); a.fcmp(">="); a.if()
         {
-          g.get(age); slot(OFF.dur); a.fcmp("<="); a.if()
+          g.get(age); slot(OFF.dur); g.f(1); a.add(); a.fcmp("<="); a.if()
           {
             g.get(age); g.f(2); a.add(); g.set(t); g.get(ST); g.get(t); a.storeF64(OFF.dur * 8)
             g.get(ST); g.get(t); slot(OFF.rF); g.f(0); a.fmax(); a.add(); a.storeF64(OFF.life * 8)

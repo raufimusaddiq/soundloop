@@ -310,7 +310,7 @@ if (import.meta.main) {
   try {
     process.exitCode = await main()
   } catch (err) {
-    console.log(`bench failed: ${err instanceof Error ? err.message : String(err)}`)
+    console.error(`bench failed: ${err instanceof Error ? err.message : String(err)}`)
     process.exitCode = 1
   }
 }

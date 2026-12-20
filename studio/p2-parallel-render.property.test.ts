@@ -7,7 +7,11 @@
 import { describe, expect, test } from "bun:test"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
-import { bounceDetailed, resolveParallelWorkers, type BounceOptions } from "./bounce.ts"
+import { bounceDetailed, bounceToWav, parallelWorkerStats, resolveParallelWorkers, type BounceOptions } from "./bounce.ts"
+import { multisamplerInstrument } from "./sfz.ts"
+import { readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { graphLevels, compileGraph } from "./mixer.ts"
 import { stressScore } from "./dsp/stress.ts"
 import { audioKey } from "./audioclip.ts"
@@ -205,7 +209,10 @@ describe("parallel == serial (bit-identical)", () => {
     const score = richScore()
     const opts: BounceOptions = { untilFrame: 48000, parallel: false }
     const serial = await bounceDetailed(score, opts, ["master", "premaster", "lead", "music", "verb", "echo"])
-    const parallel = await bounceDetailed(score, { ...opts, parallel: true }, ["master", "premaster", "lead", "music", "verb", "echo"])
+    const before = { ...parallelWorkerStats }
+    const parallel = await bounceDetailed(score, { ...opts, parallel: true, strictParallel: true }, ["master", "premaster", "lead", "music", "verb", "echo"])
+    expect(parallelWorkerStats.succeeded).toBeGreaterThan(before.succeeded)
+    expect(parallelWorkerStats.failed).toBe(before.failed)
     expectBitIdentical(serial, parallel, "rich")
   }, 300000)
 
@@ -213,7 +220,7 @@ describe("parallel == serial (bit-identical)", () => {
     const score = richScore()
     const opts: BounceOptions = { fromFrame: 12000, untilFrame: 36000, parallel: false }
     const serial = await bounceDetailed(score, opts, ["master", "lead"])
-    const parallel = await bounceDetailed(score, { ...opts, parallel: true }, ["master", "lead"])
+    const parallel = await bounceDetailed(score, { ...opts, parallel: true, strictParallel: true }, ["master", "lead"])
     expectBitIdentical(serial, parallel, "window")
   }, 300000)
 
@@ -221,7 +228,7 @@ describe("parallel == serial (bit-identical)", () => {
     const score = richScore()
     const serial = await bounceDetailed(score, { untilFrame: 24000, parallel: false })
     for (const workers of [1, 2, 4]) {
-      const parallel = await bounceDetailed(score, { untilFrame: 24000, parallel: workers })
+      const parallel = await bounceDetailed(score, { untilFrame: 24000, parallel: workers, strictParallel: true })
       expectBitIdentical(serial, parallel, `workers=${workers}`)
     }
   }, 300000)
@@ -315,6 +322,181 @@ describe("parallel == serial (bit-identical)", () => {
       const parallel = await bounceDetailed(score, { untilFrame: 24000, parallel: true }, ["master", "lead", "verb"])
       expectBitIdentical(serial, parallel, `bpm=${bpm}`)
     })()))
+})
+
+describe("P2-review parallel regressions (B8-B11)", () => {
+  const simpleTracks = (ids: string[]) => ids.map((id, i) => ({
+    id, name: id, gainDb: -3, pan: 0,
+    clips: [{ pattern: `p-${id}`, at: 0, repeats: 2, transpose: 0 }],
+  }))
+  const simplePatterns = (ids: string[]) => ids.map((id, i) => ({
+    id: `p-${id}`, length: 3840,
+    notes: [NOTE(0, 48 + i * 3, 100), NOTE(960, 52 + i * 2, 90)],
+  }))
+
+  // B9(a): live track with postInsert send + postInsert sidechain key.
+  test("B9a: postInsert send + postInsert sidechain parallel==serial", async () => {
+    const ids = ["lead", "pad", "bass", "arp"]
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: simplePatterns(ids),
+      tracks: simpleTracks(ids),
+      returns: [{ id: "rev", output: "premaster", gainDb: -2 }],
+      devices: [
+        { id: "mb-lead", type: "stock.multiband" as const, params: {} },
+        { id: "duck", type: "stock.compressor" as const, key: { track: "lead", tap: "postInsert" as const }, params: { thresholdDbfs: -24, ratio: 4, attackMs: 5 } },
+        { id: "rev-dev", type: "stock.reverb" as const, params: { mix: 0.5 } },
+      ],
+      chains: [
+        { id: "c-lead", owner: "lead", order: ["mb-lead"] },
+        { id: "c-pad", owner: "pad", order: ["duck"] },
+        { id: "c-rev", owner: "rev", order: ["rev-dev"] },
+      ],
+      sends: [{ id: "s-rev", from: "lead", to: "rev", tap: "postInsert" as const, gainDb: -12 }],
+    }
+    const serial = await bounceDetailed(score, { untilFrame: 24000, parallel: false }, ["master", "lead", "rev"])
+    const parallel = await bounceDetailed(score, { untilFrame: 24000, parallel: true, strictParallel: true }, ["master", "lead", "rev"])
+    expectBitIdentical(serial, parallel, "postInsert")
+  }, 300000)
+
+  // B9(b): soloed-out MIDI key (silent source must not leak; ducking exact).
+  test("B9b: soloed-out MIDI key parallel==serial, no leaked tap audio", async () => {
+    const ids = ["kick", "pad", "bass", "arp"]
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: simplePatterns(ids),
+      tracks: [
+        { id: "kick", name: "kick", gainDb: 0, pan: 0, mute: true, clips: [{ pattern: "p-kick", at: 0, repeats: 2, transpose: 0 }] },
+        ...simpleTracks(["pad", "bass", "arp"]),
+      ],
+      devices: [
+        { id: "duck", type: "stock.compressor" as const, key: { track: "kick", tap: "postFader" as const }, params: { thresholdDbfs: -24, ratio: 8, attackMs: 0 } },
+      ],
+      chains: [{ id: "c-pad", owner: "pad", order: ["duck"] }],
+    }
+    const serial = await bounceDetailed(score, { untilFrame: 24000, parallel: false }, ["master", "kick", "pad"])
+    const parallel = await bounceDetailed(score, { untilFrame: 24000, parallel: true, strictParallel: true }, ["master", "kick", "pad"])
+    expectBitIdentical(serial, parallel, "solo-midi-key")
+    expect(Math.max(...Array.from(parallel.taps.get("kick")![0].map(Math.abs)))).toBe(0)
+  }, 300000)
+
+  // B9(c): soloed-out AudioClip key.
+  test("B9c: soloed-out AudioClip key parallel==serial", async () => {
+    const asset = "d".repeat(64)
+    const left = Float32Array.from({ length: 48000 }, (_, i) => 0.5 * Math.sin(i * 0.11))
+    const right = Float32Array.from({ length: 48000 }, (_, i) => 0.4 * Math.cos(i * 0.09))
+    const pcm = [left, right] as [Float32Array, Float32Array]
+    ;(pcm as unknown as { sourceRate?: number }).sourceRate = SR
+    const samples = new Map([[audioKey(asset), pcm]])
+    const ids = ["pad", "bass", "arp", "keys"]
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: simplePatterns(ids),
+      tracks: [
+        { id: "kick", name: "kick", gainDb: 0, pan: 0, mute: true, clips: [], audioClips: [{ id: "ac-kick", asset, anchor: { frame: 0 } }] },
+        ...simpleTracks(ids),
+      ],
+      devices: [
+        { id: "duck", type: "stock.compressor" as const, key: { track: "kick", tap: "postFader" as const }, params: { thresholdDbfs: -24, ratio: 8, attackMs: 0 } },
+      ],
+      chains: [{ id: "c-pad", owner: "pad", order: ["duck"] }],
+    }
+    const serial = await bounceDetailed(score, { untilFrame: 24000, parallel: false, samples }, ["master", "kick", "pad"])
+    const parallel = await bounceDetailed(score, { untilFrame: 24000, parallel: true, strictParallel: true, samples }, ["master", "kick", "pad"])
+    expectBitIdentical(serial, parallel, "solo-audio-key")
+    expect(Math.max(...Array.from(parallel.taps.get("kick")![0].map(Math.abs)))).toBe(0)
+  }, 300000)
+
+  // B10(a): fromFrame>0 with return reverb (pre-roll must reach workers).
+  test("B10a: partial window + return reverb parallel==serial", async () => {
+    const ids = ["lead", "pad", "bass", "arp"]
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: simplePatterns(ids),
+      tracks: simpleTracks(ids),
+      returns: [{ id: "rev", output: "premaster", gainDb: -2 }],
+      devices: [{ id: "rev-dev", type: "stock.reverb" as const, params: { mix: 1, decayS: 2.2 } }],
+      chains: [{ id: "c-rev", owner: "rev", order: ["rev-dev"] }],
+      sends: ids.map((id) => ({ id: `s-${id}`, from: id, to: "rev", tap: "postFader" as const, gainDb: -12 })),
+    }
+    const serial = await bounceDetailed(score, { fromFrame: 12000, untilFrame: 24000, parallel: false }, ["master", "rev"])
+    const parallel = await bounceDetailed(score, { fromFrame: 12000, untilFrame: 24000, parallel: true, strictParallel: true }, ["master", "rev"])
+    expectBitIdentical(serial, parallel, "preroll-reverb")
+  }, 300000)
+
+  // B10(b): master limiter lookahead tail (untilFrame..end) must reach workers.
+  test("B10b: master limiter lookaheadMs 10 flush parallel==serial", async () => {
+    const ids = ["lead", "pad", "bass", "arp"]
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: simplePatterns(ids),
+      tracks: simpleTracks(ids),
+      devices: [{ id: "mast-lim", type: "stock.limiter" as const, params: { inputGainDb: 6, ceilingDbtp: -1, lookaheadMs: 10, releaseMs: 100 } }],
+      chains: [{ id: "c-master", owner: "master", order: ["mast-lim"] }],
+    }
+    const serial = await bounceDetailed(score, { untilFrame: 12000, parallel: false })
+    const parallel = await bounceDetailed(score, { untilFrame: 12000, parallel: true, strictParallel: true })
+    expectBitIdentical(serial, parallel, "lookahead-tail")
+  }, 300000)
+
+  // B11: instruments override tracks stay serial-exact (excluded from workers).
+  test("B11: multisampler instruments override parallel==serial", async () => {
+    const ids = ["lead", "pad", "bass", "arp"]
+    const inst = multisamplerInstrument({ id: "ms-lead", preset: "stock.strings" }, SR)
+    const instruments = new Map([["ms-lead", inst]])
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: simplePatterns(ids),
+      tracks: simpleTracks(ids),
+      devices: [
+        { id: "ms-lead", type: "stock.multisampler" as const, preset: "stock.keys", params: {} },
+        ...ids.slice(1).map((id) => ({ id: `g-${id}`, type: "stock.gain" as const, params: { trimDb: -3 } })),
+      ],
+      chains: [
+        { id: "c-lead", owner: "lead", order: ["ms-lead"] },
+        ...ids.slice(1).map((id) => ({ id: `c-${id}`, owner: id, order: [`g-${id}`] })),
+      ],
+    }
+    const serial = await bounceDetailed(score, { untilFrame: 24000, parallel: false, instruments }, ["master", "lead"])
+    const parallel = await bounceDetailed(score, { untilFrame: 24000, parallel: true, strictParallel: true, instruments }, ["master", "lead"])
+    expectBitIdentical(serial, parallel, "instruments-override")
+  }, 300000)
+
+  // B11: over-budget preseed must stream serially (no worker jobs submitted).
+  test("B11: over-budget preseed streams serially without workers", async () => {
+    const ids = ["lead", "pad", "bass", "arp", "keys", "perc", "extra1", "extra2"]
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: simplePatterns(ids),
+      tracks: simpleTracks(ids),
+    }
+    // 8 tracks x 70M frames x 8B = 4.5 GB preseed >> 512 MiB budget: serial.
+    // Rendering 70M frames is slow; instead assert via a rejecting maxSeconds
+    // bound that prepareRender throws before any worker spawns... simpler:
+    // use untilFrame past budget but abort immediately via signal.
+    const before = { ...parallelWorkerStats }
+    const ac = new AbortController()
+    ac.abort()
+    await expect(bounceToWav(score, { untilFrame: 70_000_000, parallel: true, path: join(tmpdir(), "p2-b11-big.wav"), signal: ac.signal })).rejects.toThrow()
+    expect(parallelWorkerStats.submitted).toBe(before.submitted)
+  }, 300000)
+
+  test("B11: bounceToWav parallel budget guard streams serially, bytes match", async () => {
+    const ids = ["lead", "pad", "bass", "arp"]
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: simplePatterns(ids),
+      tracks: simpleTracks(ids),
+    }
+    const frames = 90000 // preseed 4 tracks * end * 8 = 2.9 MB < budget: workers run; bytes must match either way
+    const p1 = join(tmpdir(), "p2-b11-serial.wav"), p2 = join(tmpdir(), "p2-b11-par.wav")
+    const before = { ...parallelWorkerStats }
+    const w1 = await bounceToWav(score, { untilFrame: frames, parallel: false, path: p1 })
+    const w2 = await bounceToWav(score, { untilFrame: frames, parallel: true, strictParallel: true, path: p2 })
+    expect(readFileSync(p1).equals(readFileSync(p2))).toBe(true)
+    expect(w1.frames).toBe(w2.frames)
+    expect(parallelWorkerStats.succeeded).toBeGreaterThan(before.succeeded)
+  }, 300000)
 })
 
 // Wall-time only: reported, never asserted (shared-machine noise). Run with

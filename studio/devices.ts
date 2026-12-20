@@ -802,8 +802,9 @@ class CompCore {
 const compDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   const sFr = smoothFramesFor("stock.compressor", options, sr)
   const comp = new Compressor(p, sr)
-  // ponytail: comp WASM kernel measured 0.58x vs JIT TS (Math.log10/pow intrinsics beat polynomial
-  // helpers in this transcendental-bound loop) — default TS, opt in with kernels:"wasm".
+  // ponytail: comp WASM kernel measured 1.28x vs JIT TS on the bench corpus
+  // (bench-baseline.json kernel-compressor) but transcendental-bound loops vary
+  // by patch — default TS, opt in with kernels:"wasm".
   // Upgrade path: SIMD/vectorized log+pow, or fastLin-style skip when bounce signals sit quiet.
   const core = new CompCore(options.kernels ?? "ts")
   const SM_BASES = [COMP_OFF.smThr, COMP_OFF.smRatio, COMP_OFF.smKnee, COMP_OFF.smMakeup, COMP_OFF.smMix]
@@ -1437,7 +1438,7 @@ const limiterDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}):
   const oDqI = lay.reserve(LIM_DQ_CAP * 4)
   const oDqV = lay.reserve(LIM_DQ_CAP * 8)
   const oIo = lay.reserve(4 * LIM_CH * 8)
-  const oScr = lay.reserve((LIM_CH + LIM_CH) * 8 + LIM_CH * 4)
+  const oScr = lay.reserve(LIM_CH * 8 + LIM_CH * 4)
   const limHeap = new Heap(lay, options.kernels)
   const limSt = limHeap.f64(oSt, ll.bytes / 8)
   const limDqI = limHeap.u32(oDqI, LIM_DQ_CAP)
@@ -1924,7 +1925,12 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         !!sHeap.k && !anyMod && !lfo1Active && !(lfo2Dest !== "off" && lfo2Depth !== 0) && filterEnvAmount === 0 &&
         !(filterDriveDb > 0 && osEnabled) && !tempoRamp && !v.hb && !v.bendCents && !v.expression &&
         v.pi >= v.pend.length && !v.cutSm.active && !v.qSm.active && !v.presSm.active && !v.brightSm.active &&
-        v.pend.length === 0
+        v.pend.length === 0 &&
+        // Filter retargeting runs only in the TS loop: stay on TS whenever the
+        // block's smoothed target differs from the voice's live coefficients
+        // (covers setTarget-not-yet-called, in-flight smoothing, and smooth:"none").
+        clamp(cutoff * v.velFactor, 20, sr * 0.49) === v.lastCut && clamp(q, 0.05, 40) === v.lastQ &&
+        stageType === v.lastStage && lp24 === v.lastLp24
       const renderFast = (v: SynthVoice, a: number, b: number): boolean => {
         if (!synthFastOk(v)) return false
         const start = Math.max(a, v.start)
@@ -1951,6 +1957,9 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         sv[O.driveMode] = filterDriveDb > 0 ? 1 : 0
         sv[O.startI] = 0 // scratch arrays are segment-relative
         sv[O.hbOn] = osEnabled ? 1 : 0
+        // Keep HB history alive across fast blocks so a mid-note drive
+        // engagement replays the same warm-up as the TS path (B2).
+        if (osEnabled && !v.hbHist) v.hbHist = { l: new Float64Array(64), r: new Float64Array(64), w: 0, n: 0 }
         for (let u = 0; u < v.ph1.length; u++) {
           sv[O.ph1 + u] = v.ph1[u]!; sv[O.ph2 + u] = v.ph2[u]!
           sv[O.detune + u] = v.detune[u]!; sv[O.panL + u] = v.panL[u]!; sv[O.panR + u] = v.panR[u]!

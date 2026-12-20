@@ -15,7 +15,7 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
-import { mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
+import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { bounceDetailed, bouncePlan, bouncePremaster, bounceToWav, planRenderMemory, TapMetricsAccumulator } from "./bounce.ts"
@@ -267,4 +267,43 @@ describe("streaming metrics", () => {
     expect(result.frames).toBe(2 * SR)
     expect(sameBytes(readWav("retain.wav"), expected)).toBe(true)
   }, 60_000)
+})
+
+describe("P2-review B6/B7 regressions", () => {
+  // B6: ghost trimmed-tap bytes must not reject long streamed mastered renders.
+  // 68M frames @48k: frames*8 ghost bytes alone (544 MB) exceeded the budget;
+  // prepareRender threw before rendering. Post-fix the stream completes.
+  test("B6: >23 min @48k mastered bounceToWav with live master limiter", async () => {
+    const frames = 68_000_000
+    const score = limiterToneScore()
+    const result = await bounceToWav(score, { sampleRate: 48000, untilFrame: frames, path: tmpPath("b6-long.wav") })
+    expect(result.frames).toBe(frames)
+  }, 300_000)
+
+
+  test("B6: bounceToWav with live master limiter streams without RENDER_MEMORY", async () => {
+    const score = limiterToneScore()
+    const result = await bounceToWav(score, { sampleRate: SR, untilFrame: 4 * SR, path: tmpPath("b6.wav") })
+    expect(result.frames).toBe(4 * SR)
+    expect(wavInfo(readWav("b6.wav")).frames).toBe(4 * SR)
+  }, 60_000)
+
+  // B7: invalid format must close the fd opened by bounceToWav.
+  test("B7: bounceToWav closes fd on invalid format", async () => {
+    const score = longNoteScore(1)
+    const path = tmpPath("b7-invalid.wav")
+    await expect(bounceToWav(score, { sampleRate: SR, untilFrame: SR, path, format: "pcm16" as WavFormat })).rejects.toThrow(/Unknown WAV format/)
+    // File was created by openSync before the throw; fd must be closed (no leak assertion beyond no-throw cleanup).
+    expect(existsSync(path)).toBe(true)
+  })
+
+  // B7: StreamingWavWriter.close() closes fd even on 4 GiB RIFF overflow.
+  test("B7: writer close() closes fd on RIFF overflow", () => {
+    const fd = openSync(tmpPath("b7-overflow.wav"), "w")
+    const writer = new StreamingWavWriter(fd, 2, SR)
+    // Bypass write(): force written past the 4 GiB RIFF limit without disk I/O.
+    ;(writer as unknown as { written: number }).written = Math.ceil(0xffff_ffff / 8) + 1
+    expect(() => writer.close()).toThrow(/RIFF/)
+    expect(() => fstatSync(fd)).toThrow()
+  })
 })

@@ -240,3 +240,103 @@ describe("P2 synth voice kernel (synth)", () => {
     expect(maxDiff(a.L2, b.L2)).toBeLessThanOrEqual(1e-6)
   })
 })
+
+// ---- P2-review B1-B5 regression tests (Neon) ----
+describe("P2-review kernel regressions (B1-B5)", () => {
+  // B1: cutoff/resonance automation must not be frozen by the WASM fast path.
+  const synthAutomated = (params: Record<string, number | string>, kernels: "wasm" | "ts", smooth?: string) => {
+    const dev = createDevice("stock.synth", smooth ? { ...params, smooth } : params, SR, { kernels })
+    const n = 8192
+    const L = new Float32Array(n), R = new Float32Array(n)
+    dev.process(L.subarray(0, 2048), R.subarray(0, 2048), { events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: 8000 }] })
+    dev.setParam("cutoffHz", 8000); dev.setParam("resonance", 1.2)
+    for (let o = 2048; o < n; o += 256) dev.process(L.subarray(o, o + 256), R.subarray(o, o + 256))
+    dev.dispose?.()
+    return [L, R]
+  }
+  test("B1: cutoffHz/resonance automation wasm==TS (smoothed + smooth none)", () => {
+    const params = { waveform: "saw", cutoffHz: 250, resonance: 0.2 }
+    for (const smooth of [undefined, "none"] as const) {
+      const ref = synthAutomated(params, "ts", smooth)
+      const wasm = synthAutomated(params, "wasm", smooth)
+      expect(maxDiff(ref[0], wasm[0]), `smooth=${smooth}`).toBeLessThanOrEqual(1e-6)
+      expect(maxDiff(ref[1], wasm[1]), `smooth=${smooth}`).toBeLessThanOrEqual(1e-6)
+    }
+  })
+
+  // B2: mid-note filterDriveDb engagement replays HB warm-up history.
+  test("B2: filterDriveDb 0->12 mid-note wasm==TS", () => {
+    const run = (kernels: "wasm" | "ts") => {
+      const dev = createDevice("stock.synth", { waveform: "saw", filterOversample: 2, filterDriveDb: 0 }, SR, { kernels })
+      const n = 8192
+      const L = new Float32Array(n), R = new Float32Array(n)
+      dev.process(L.subarray(0, 1024), R.subarray(0, 1024), { events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: 8000 }] })
+      dev.setParam("filterDriveDb", 12)
+      for (let o = 1024; o < n; o += 256) dev.process(L.subarray(o, o + 256), R.subarray(o, o + 256))
+      dev.dispose?.()
+      return [L, R]
+    }
+    const ref = run("ts"), wasm = run("wasm")
+    expect(maxDiff(ref[0], wasm[0])).toBeLessThanOrEqual(1e-6)
+    expect(maxDiff(ref[1], wasm[1])).toBeLessThanOrEqual(1e-6)
+  })
+
+  // B3: CC64 engaging on the exact sample age==dur+1 sustains in both modes.
+  test("B3: CC64 at offset 501 with durationFrames 500 wasm==TS", () => {
+    const run = (kernels: "wasm" | "ts") => {
+      const dev = createDevice("stock.synth", { waveform: "saw", sustain: 0.8, releaseS: 0.2 }, SR, { kernels })
+      const n = 2048
+      const L = new Float32Array(n), R = new Float32Array(n)
+      for (let o = 0; o < n; o += 256) {
+        const evs: unknown[] = []
+        if (o === 0) evs.push({ offset: 0, pitch: 60, velocity: 100, durationFrames: 500 })
+        if (o === 256) evs.push({ cc: 64, value: 127, offset: 501 - 256 })
+        dev.process(L.subarray(o, o + 256), R.subarray(o, o + 256), evs.length ? { events: evs as never } : {})
+      }
+      dev.dispose?.()
+      return [L, R]
+    }
+    const ref = run("ts"), wasm = run("wasm")
+    expect(maxDiff(ref[0], wasm[0])).toBeLessThanOrEqual(1e-6)
+    expect(maxDiff(ref[1], wasm[1])).toBeLessThanOrEqual(1e-6)
+  })
+
+  // B4: lookaheadMs=0 metered reduction trigger indices match TS exactly.
+  test("B4: limiter lookaheadMs 0 metered reductions wasm==TS", () => {
+    const run = (kernels: "wasm" | "ts") => {
+      const dev = createDevice("stock.limiter", { inputGainDb: 12, ceilingDbtp: -1, lookaheadMs: 0, releaseMs: 100 }, SR, { kernels })
+      const n = 1024
+      const [l, r] = music(n, 1)
+      const reds: [number, number, number][] = []
+      dev.process(l, r, { meter: { from: 0, until: n, values: {}, reduction: (db: number, f: number, t: number) => reds.push([db, f, t]) } })
+      const tele = dev.telemetry()
+      dev.dispose?.()
+      return { l, r, reds, tele }
+    }
+    const a = run("ts"), b = run("wasm")
+    expect(maxDiff(a.l, b.l)).toBeLessThanOrEqual(1e-6)
+    expect(maxDiff(a.r, b.r)).toBeLessThanOrEqual(1e-6)
+    expect(b.reds.length).toBe(a.reds.length)
+    expect(b.reds.map((r) => r[1])).toEqual(a.reds.map((r) => r[1]))
+    expect(b.reds.map((r) => r[2])).toEqual(a.reds.map((r) => r[2]))
+    for (let i = 0; i < a.reds.length; i++) expect(Math.abs(b.reds[i]![0] - a.reds[i]![0])).toBeLessThanOrEqual(1e-6)
+    expect(b.tele.gainReductionDb).toBeCloseTo(a.tele.gainReductionDb!, 6)
+  })
+
+  // B5: fastLin must not corrupt detectorDb telemetry without ctx.meter.
+  test("B5: compressor detectorDb telemetry wasm==TS (-20 dBFS, no meter)", () => {
+    const run = (kernels: "wasm" | "ts") => {
+      const dev = createDevice("stock.compressor", { thresholdDbfs: -6, ratio: 4, kneeDb: 0 }, SR, { kernels })
+      const n = 4096
+      const amp = 10 ** (-20 / 20)
+      const l = new Float32Array(n).fill(amp), r = new Float32Array(n).fill(amp)
+      dev.process(l, r)
+      const tele = dev.telemetry()
+      dev.dispose?.()
+      return tele
+    }
+    const a = run("ts"), b = run("wasm")
+    expect(b.detectorDb).toBeCloseTo(a.detectorDb!, 3)
+    expect(Math.abs(b.detectorDb! - (-120))).toBeGreaterThan(50)
+  })
+})

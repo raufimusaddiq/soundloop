@@ -2952,9 +2952,13 @@ export class Soundloop {
         if ((error as { code?: string }).code !== "RENDER_MEMORY") throw error
         // publish() creates exports/ lazily; the staging file needs it now.
         mkdirSync(join(p.dir, "exports"), { recursive: true })
-        const streamed = await bounceToWav(score, { ...opts, path: staging, format })
-        if (record) this.analysesSet(nonFiniteKey, streamed.nonFinite)
-        try { return await Bun.file(staging).bytes() } finally { try { unlinkSync(staging) } catch {} }
+        // bounceToWav inside try/finally: a failed/aborted render must not
+        // leak the partial .stream-*.wav.tmp staging file.
+        try {
+          const streamed = await bounceToWav(score, { ...opts, path: staging, format })
+          if (record) this.analysesSet(nonFiniteKey, streamed.nonFinite)
+          return await Bun.file(staging).bytes()
+        } finally { try { unlinkSync(staging) } catch {} }
       }
     }
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: () => renderWav({ ...inputs, cache: this.stems, blockCache: this.blocks }, true) })

@@ -21,7 +21,7 @@
 //   disk (StreamingWavWriter) and TapMetrics accumulate blockwise, so no
 //   full-window output arrays are ever allocated.
 import { buildChokeBus, convolverAllocationBytes, createDevice, createScoreDevice, multibandAllocationBytes, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
-import { openSync } from "node:fs"
+import { closeSync, openSync } from "node:fs"
 import { automatedMax, compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, graphLevels, resolveParams, slowestBpm, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -87,12 +87,17 @@ export interface BounceOptions {
    *  window; number = exact worker count (explicit request, tiny renders
    *  still bypass). Output is bit-identical to serial. */
   parallel?: boolean | number
-  /** @internal meter-window offset for worker sub-renders: shifts the
-   *  telemetry meter window by -latencyFrames relative to [fromFrame,
-   *  untilFrame) so sub-score telemetry matches the serial window. */
-  meterOffsetFrames?: number
+  /** @internal telemetry meter window for worker sub-renders (B10): devices
+   *  still process the full render range, but telemetry/dynamics are metered
+   *  strictly over this window so they match the serial requested window. */
+  meterWindow?: { fromFrame: number; untilFrame: number }
   /** @internal dynamics-int window length override (worker parity). */
   dynamicsFrames?: number
+  /** @internal project assets root forwarded to workers (convolver IR lookup). */
+  projectDir?: string
+  /** @internal test hook: when true, parallel worker failure throws instead
+   *  of silently falling back to serial (B8 non-fallback assertion). */
+  strictParallel?: boolean
 }
 
 function checkPlugins(score: Score, plugins?: PluginRuntimeOptions): void {
@@ -609,6 +614,7 @@ function buildStates(
   optionsIrAssets?: Map<string, [Float32Array, Float32Array]>,
   instruments?: Map<string, Instrument>,
   tables?: Map<string, Record<string, TableBinding>>,
+  projectDir?: string,
 ): Map<string, NodeState> {
   const notesByTrack = new Map(expandScore(score).map((et): [string, ExpandedNote[]] => [et.id, et.notes]))
   const sideByNode = new Map<string, GraphEdge[]>()
@@ -703,7 +709,7 @@ function buildStates(
         : gd.type === "stock.tape" ? { tapeLatencyMs: gd.latencyMs } : undefined
       const irCh = gd.type === "stock.convolver" ? (optionsIrAssets?.get(gd.id)) : undefined
       const msOpts = gd.type === "stock.multisampler" ? { instrument: instrumentFor.get(gd.id) ?? instruments?.get(gd.id), chokeBus } : undefined
-      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts, tables: tables?.get(gd.id) })
+      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts, tables: tables?.get(gd.id), projectDir })
       register(dev)
       const kind = deviceKind(gd, plugins)
       let specs: ParamSpec[]
@@ -737,7 +743,7 @@ function buildStates(
       const isSrc = hasNotes && gd === chainInst && runsSource
       let detectorEffect: Device | undefined
       if (detSrc && kind === "effect") {
-        detectorEffect = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, tables: tables?.get(gd.id) })
+        detectorEffect = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, tables: tables?.get(gd.id), projectDir })
         register(detectorEffect)
       }
       pipeline.push({
@@ -1392,7 +1398,7 @@ function prepareRender(
   const memoryFor = (bc: BlockCache | undefined): RenderMemoryPlan => planMemory(
     graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, score, options.irAssets, options.instruments, streamMetrics, bc,
     blockCacheNodes, blockCacheInserts, syncBpm,
-    streamMetrics && tapIds.includes("master") && graph.nodes.some((n) => n.id === "master" && n.live && n.inserts[n.inserts.length - 1]?.type === "stock.limiter") ? 1 : 0,
+    streamMetrics && !options.streamOutput && tapIds.includes("master") && graph.nodes.some((n) => n.id === "master" && n.live && n.inserts[n.inserts.length - 1]?.type === "stock.limiter") ? 1 : 0,
   )
   const bypassBlockCache = (bc: BlockCache): RenderMemoryPlan => {
     const fallback = memoryFor(undefined)
@@ -1552,7 +1558,7 @@ async function runRender(
   const register = (dev: Device): void => { disposables.push(dev) }
   try {
     options.signal?.throwIfAborted()
-    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments, options.tables)
+    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments, options.tables, options.projectDir)
     // Aux output buffers for multi-out plugins, one stereo block per requested bus.
     const auxBufs = new Map<string, Map<number, [Float32Array, Float32Array]>>()
     for (const a of auxTaps.values()) {
@@ -1911,6 +1917,9 @@ async function runRender(
             }
             // A4: a soloed-out audio track feeds its sidechain key through the detector buffer.
             if (st.audio !== undefined) st.audio.render(blockStart, n, st.detL, st.detR)
+            // Detector carry must be finite-checked too: a NaN in a soloed-out
+            // audio clip would otherwise poison downstream sidechains unchecked.
+            checkOutput(nonFinitePolicy, id, "input", blockStart, n, st.detL, st.detR)
           }
           const chunkSamples = chunk !== undefined && chunkHit === undefined ? chunk.samples : undefined
           for (const pe of st.pipeline) {
@@ -1971,9 +1980,10 @@ async function runRender(
             // the requested, latency-aligned output of each insert.
             const process = (dev: Device, left: Float32Array, right: Float32Array, audible = false) => {
               const offset = pe.laneOffsetFrames + dev.latency - blockStart
-              const meterShift = options.meterOffsetFrames ?? 0
-              const from = Math.max(0, plan.fromFrame + offset + meterShift)
-              const until = Math.min(n, plan.untilFrame + offset + meterShift)
+              const meterFrom = options.meterWindow?.fromFrame ?? plan.fromFrame
+              const meterUntil = options.meterWindow?.untilFrame ?? plan.untilFrame
+              const from = Math.max(0, meterFrom + offset)
+              const until = Math.min(n, meterUntil + offset)
               ctx.meter = !pe.isSource && !pe.detOnly && from < until ? { from, until, values: {} } : undefined
               if (ctx.meter && audible && (dev.type === "stock.compressor" || dev.type === "stock.limiter")) {
                 // One block can cover two windows, including a partial final
@@ -1984,7 +1994,7 @@ async function runRender(
                     windows = new DynamicsWindows(dynamicsPlanned, pe.sidechain?.active ? pe.sidechain.keyNode : undefined)
                     dynamicsById.set(pe.deviceId, windows)
                   }
-                  windows.record(db, frame - offset - meterShift - plan.fromFrame, blockStart + trigger - pe.laneOffsetFrames - plan.fromFrame)
+                  windows.record(db, frame - offset - meterFrom, blockStart + trigger - pe.laneOffsetFrames - meterFrom)
                 }
               }
               processWithParamEvents(dev, left, right, ctx, paramEvents)
@@ -2142,13 +2152,21 @@ async function tryParallelPreseed(prep: RenderPrep): Promise<Preseed | undefined
     const jobs = parallelEligibleTracks(prep)
     const workers = resolveParallelWorkers(options.parallel, new Set(jobs.map((j) => j.trackId)).size, prep.end - prep.plan.fromFrame)
     if (workers <= 0 || jobs.length === 0) return undefined
+    // B11: preseed buffers (2ch x per job) must fit the retained-output
+    // budget — streaming callers stream serially instead of silently
+    // retaining full-window RAM.
+    const preseedBytes = jobs.length * prep.end * 8
+    if (preseedBytes + prep.memory.fixedBytes > prep.memory.budgetBytes) return undefined
     const collected = await collectParallelResults(prep, jobs, workers)
     let complete = true
     for (const j of jobs) {
       const entry = collected.get(j.trackId)
       if (!entry?.[j.variant]) { complete = false; break }
     }
-    if (!complete) return undefined
+    if (!complete) {
+      if (options.strictParallel) throw Object.assign(Error("parallel worker failed (strictParallel)"), { code: "PARALLEL_WORKER_FAILED" })
+      return undefined
+    }
     // Abort-mode parity: first fault in graph.order throws.
     if ((options.onNonFinite ?? "abort") !== "contain") {
       for (const id of prep.graph.order) {
@@ -2165,7 +2183,7 @@ async function tryParallelPreseed(prep: RenderPrep): Promise<Preseed | undefined
     }
     return buildPreseed(prep, collected)
   } catch (error) {
-    if ((error as { code?: string }).code === "NON_FINITE_AUDIO") throw error
+    if ((error as { code?: string }).code === "NON_FINITE_AUDIO" || (error as { code?: string }).code === "PARALLEL_WORKER_FAILED") throw error
     // ponytail: worker infra failure falls back to the serial stream.
     return undefined
   }
@@ -2621,7 +2639,13 @@ export async function bounceToWav(score: Score, options: BounceToWavOptions): Pr
     return acc
   }
   const fd = openSync(path, "w")
-  const writer = new StreamingWavWriter(fd, 2, sr, format)
+  let writer: StreamingWavWriter
+  try {
+    writer = new StreamingWavWriter(fd, 2, sr, format)
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
   try {
     const preseed = await tryParallelPreseed(prep)
     const { telemetry, nonFinite } = await runRender(prep, (tap, channels) => {
@@ -2661,6 +2685,10 @@ export interface BounceDetailedRawResult {
 /** One-shot render of a single track's sub-score through the serial path,
  *  returning raw accumulators (used by render workers; tap = "master" of
  *  the sub-score, i.e. the track's post-fader stream for variant "post"). */
+/** @internal diagnostics: parallel worker job outcomes (tests assert no
+ *  silent serial fallback via strictParallel + these counters). */
+export const parallelWorkerStats = { submitted: 0, succeeded: 0, failed: 0 }
+
 export async function bounceDetailedRaw(
   score: Score,
   options: BounceOptions = {},
@@ -2715,8 +2743,13 @@ function numericParallelWorkers(parallel: boolean | number): number {
   return typeof parallel === "number" ? parallel : parallel ? autoWorkerCount() : 0
 }
 
-/** Level-0 tracks eligible for a worker (no incoming edges, no plugin
- *  inserts, not stem-cached, silent key sources excluded). */
+/**
+ * Level-0 tracks eligible for a worker. Exclusions (exact parity):
+ * plugin inserts, stem-cached, silent key sources (detector seeding), live
+ * tracks with instrument overrides in options.instruments, and — when a
+ * BlockCache is active — block-cache-eligible tracks (preseed skips cache
+ * writes). Live tracks with postInsert outgoing edges co-render buf.
+ */
 function parallelEligibleTracks(prep: RenderPrep): ParallelJobPlan[] {
   const { graph, score, options } = prep
   if (options.omitAudioFrom !== undefined) return []
@@ -2724,6 +2757,7 @@ function parallelEligibleTracks(prep: RenderPrep): ParallelJobPlan[] {
   const level0 = new Set(levels[0] ?? [])
   const incoming = new Set(graph.edges.map((e) => e.to))
   const keyConsumed = new Set(graph.edges.filter((e) => e.via === "sidechain" && e.active).map((e) => e.from))
+  const postInsertSrc = new Set(graph.edges.filter((e) => e.active && e.tap === "postInsert").map((e) => e.from))
   const jobs: ParallelJobPlan[] = []
   for (const id of graph.order) {
     if (!level0.has(id)) continue
@@ -2732,23 +2766,24 @@ function parallelEligibleTracks(prep: RenderPrep): ParallelJobPlan[] {
     if (incoming.has(id)) continue
     if (node.inserts.some((d) => d.type === "plugin")) continue
     if (prep.keys.has(id)) continue
-    if (node.silent && keyConsumed.has(id) && node.inserts.length > 0) continue
-    if (node.silent && keyConsumed.has(id)) {
-      // Silent key source: its detector stream feeds sidechains. Render
-      // both views ("buf" = post-insert pre-fader) so main can serve keys.
-      jobs.push({ trackId: id, variant: "post" }, { trackId: id, variant: "buf" })
-      continue
-    }
+    // Silent key sources render serially: preseed cannot seed detL/detR
+    // without leaking audible audio onto the silent tap (B9).
+    if (node.silent && keyConsumed.has(id)) continue
     if (!node.live && !keyConsumed.has(id)) continue
+    // Host-resolved instruments are not transferable: keep serial (B11).
+    if (node.inserts.some((d) => options.instruments?.has(d.id))) continue
+    // postInsert outgoing edges read the pre-fader buffer, which no tap
+    // exposes exactly (premaster tap is post-fader): keep serial (B9).
+    if (postInsertSrc.has(id)) continue
+    // BlockCache-eligible tracks must keep serial cache writes (minor #4).
+    if (prep.blockCache && blockCacheScope(score, graph, id, prep.plan.sampleRate).ok) continue
     jobs.push({ trackId: id, variant: "post" })
   }
   // Main-thread eligibility guard: tracks carrying sidechain-keyed inserts
   // keep serial rendering (their keys may come from any node).
   const keyedOwners = new Set<string>()
   for (const node of graph.nodes) for (const d of node.inserts) if (d.key !== undefined) keyedOwners.add(node.id)
-  const filtered = jobs.filter((j) => !keyedOwners.has(j.trackId))
-  void score
-  return filtered
+  return jobs.filter((j) => !keyedOwners.has(j.trackId))
 }
 
 type TrackRenderDataT = import("./render-pool.ts").TrackRenderData
@@ -2763,29 +2798,38 @@ async function collectParallelResults(
   const { runRenderJobs } = await import("./render-pool.ts")
   const { score, options, basePlan, plan } = prep
   const envKernels = process.env.SOUNDLOOP_KERNELS
-  const plain: TrackRenderJobT[] = jobs.map((j) => ({
-    trackId: j.trackId, variant: j.variant,
-    score: subScoreForWorker(score, j.trackId, j.variant),
-    sampleRate: basePlan.sampleRate,
-    // Sub-score render uses the serial window unshifted (its tap trim aligns
-    // telemetry/output windows itself); the worker re-bases the trimmed
-    // channels onto render coordinates at fromFrame + latencyFrames, where
-    // latencyFrames is the track path latency. (Shifting the window instead
-    // double-applies latency — invisible at 0, wrong for latent chains.)
-    fromFrame: plan.fromFrame,
-    untilFrame: plan.untilFrame,
-    end: prep.end,
-    latencyFrames: msToFrames(prep.nodeById.get(j.trackId)!.pathMs, basePlan.sampleRate),
-    dynamicsFrames: plan.frames,
-    onNonFinite: options.onNonFinite ?? "abort",
-    samples: samplesForWorker(prep, j.trackId),
-    irAssets: irAssetsForWorker(prep, j.trackId),
-    tables: tablesForWorker(prep, j.trackId),
-    ...(envKernels !== undefined ? { envKernels } : {}),
-  }))
+  const plain: TrackRenderJobT[] = jobs.map((j) => {
+    const latencyFrames = msToFrames(prep.nodeById.get(j.trackId)!.pathMs, basePlan.sampleRate)
+    return {
+      trackId: j.trackId, variant: j.variant,
+      score: subScoreForWorker(score, j.trackId, j.variant),
+      sampleRate: basePlan.sampleRate,
+      // B10: render the full range [0, end-latency) so [0,from) pre-roll and
+      // the [until,end) downstream lookahead tail reach workers complete;
+      // telemetry is metered over the serial window via meterWindow.
+      fromFrame: 0,
+      untilFrame: Math.max(0, prep.end - latencyFrames),
+      end: prep.end,
+      latencyFrames,
+      meterWindow: { fromFrame: plan.fromFrame, untilFrame: plan.untilFrame },
+      dynamicsFrames: plan.frames,
+      onNonFinite: options.onNonFinite ?? "abort",
+      samples: samplesForWorker(prep, j.trackId),
+      irAssets: irAssetsForWorker(prep, j.trackId),
+      tables: tablesForWorker(prep, j.trackId),
+      ...(envKernels !== undefined ? { envKernels } : {}),
+      ...(options.projectDir !== undefined ? { projectDir: options.projectDir } : {}),
+      ...(options.maxSeconds !== undefined ? { maxSeconds: options.maxSeconds } : {}),
+    }
+  })
+  parallelWorkerStats.submitted += plain.length
   const results = await runRenderJobs(plain, maxWorkers)
   const byKey = new Map<string, TrackRenderResultT>()
-  for (const r of results) byKey.set(`${r.trackId} ${r.variant}`, r)
+  for (const r of results) {
+    byKey.set(`${r.trackId} ${r.variant}`, r)
+    if (r.ok) parallelWorkerStats.succeeded++
+    else parallelWorkerStats.failed++
+  }
   const out = new Map<string, { post: TrackRenderDataT | null; buf: TrackRenderDataT | null }>()
   for (const j of jobs) {
     const entry = out.get(j.trackId) ?? { post: null, buf: null }
@@ -2793,7 +2837,6 @@ async function collectParallelResults(
     if (r?.ok && r.data) entry[j.variant] = r.data
     out.set(j.trackId, entry)
   }
-  void plan
   return out
 }
 
@@ -2801,6 +2844,16 @@ function subScoreForWorker(score: Score, trackId: string, variant: ParallelVaria
   const track = score.tracks.find((t) => t.id === trackId)!
   const chains = (score.chains ?? []).filter((c) => c.owner === trackId)
   const chainIds = new Set(chains.flatMap((c) => c.order))
+  // B8: keep only automation targeting this track (gainDb/pan excluded for
+  // the buf variant, whose fader is zeroed) or devices in this chain;
+  // anything else references nodes the sub-score drops.
+  const automation = (score.automation ?? []).filter((lane) => {
+    if (lane.device !== undefined && chainIds.has(lane.device)) return true
+    const tgt = lane.target
+    if (!tgt || tgt.kind !== "track" || tgt.id !== trackId) return false
+    if (variant === "buf" && (tgt.parameter === "gainDb" || tgt.parameter === "pan")) return false
+    return true
+  })
   return {
     ...score,
     tracks: [{ ...track, output: "premaster", gainDb: variant === "buf" ? 0 : track.gainDb, pan: variant === "buf" ? 0 : track.pan }],
@@ -2810,6 +2863,7 @@ function subScoreForWorker(score: Score, trackId: string, variant: ParallelVaria
     chains,
     sends: [],
     patterns: score.patterns.filter((p) => track.clips.some((c) => c.pattern === p.id)),
+    automation: automation.length ? automation : undefined,
   }
 }
 
@@ -2872,13 +2926,17 @@ async function bounceDetailedParallel(
   const workers = resolveParallelWorkers(options.parallel, new Set(jobs.map((j) => j.trackId)).size, prep.end - prep.plan.fromFrame)
   if (workers <= 0) return null
   const collected = await collectParallelResults(prep, jobs, workers)
-  // Any missing track (worker failure) → serial fallback for correctness.
+  // Any missing track (worker failure) → serial fallback for correctness,
+  // unless strictParallel (tests) demands worker execution.
   let complete = true
   for (const j of jobs) {
     const entry = collected.get(j.trackId)
     if (!entry || !entry[j.variant]) { complete = false; break }
   }
-  if (!complete) return null
+  if (!complete) {
+    if (options.strictParallel) throw Object.assign(Error("parallel worker failed (strictParallel)"), { code: "PARALLEL_WORKER_FAILED" })
+    return null
+  }
   return runSerialWithPreseed(prep, collected)
 }
 
@@ -3281,39 +3339,7 @@ export async function analyzeTapMetrics(
   // Trimmed taps (master behind a live stock limiter) keep their window so
   // finish() can apply the same localized envelope bounceDetailed applies.
   const trimCeilings = new Map(prep.tapIds.map((id): [string, number | undefined] => [id, retainedLimiterCeilingDb(prep, id)]))
-  let preseed: Preseed | undefined
-  if (options.parallel !== undefined && options.parallel !== false) {
-    try {
-      const jobs = parallelEligibleTracks(prep)
-      const workers = resolveParallelWorkers(options.parallel, new Set(jobs.map((j) => j.trackId)).size, prep.end - prep.plan.fromFrame)
-      if (workers > 0 && jobs.length > 0) {
-        const collected = await collectParallelResults(prep, jobs, workers)
-        let complete = true
-        for (const j of jobs) {
-          const entry = collected.get(j.trackId)
-          if (!entry?.[j.variant]) { complete = false; break }
-        }
-        if (complete) {
-          if ((options.onNonFinite ?? "abort") !== "contain") {
-            for (const id of prep.graph.order) {
-              const entry = collected.get(id)
-              if (!entry) continue
-              for (const variant of ["post", "buf"] as const) {
-                const data = entry[variant]
-                if (data && data.nonFinite.length > 0) {
-                  const f = data.nonFinite[0]!
-                  throw Object.assign(Error(`Non-finite ${findNonFiniteChannel(data, variant)} sample at frame ${f.frame} on node ${f.node}, device ${f.device}`), { code: "NON_FINITE_AUDIO" })
-                }
-              }
-            }
-          }
-          preseed = buildPreseed(prep, collected)
-        }
-      }
-    } catch (error) {
-      if ((error as { code?: string }).code === "NON_FINITE_AUDIO") throw error
-    }
-  }
+  const preseed = await tryParallelPreseed(prep)
   const { telemetry, nonFinite } = await runRender(prep, (tap, channels) => {
     let acc = accumulators.get(tap)
     if (!acc) {

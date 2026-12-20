@@ -23,16 +23,19 @@ export interface TelemetryAccPlain {
 export interface TrackRenderJob {
   trackId: string
   variant: "post" | "buf"
+  /** Pre-built per-track sub-score (automation already filtered main-side). */
   score: Score
   sampleRate: number
-  /** Render window in sub-score coordinates: the serial [from, until)
-   *  verbatim — the sub-score tap trim aligns telemetry/output itself. */
+  /** Full render range in sub-score coordinates: [0, end - latencyFrames).
+   *  Workers render pre-roll and downstream-lookahead tail too (B10). */
   fromFrame: number
   untilFrame: number
   /** Full stream length to render/return (plan.untilFrame + maxLatency). */
   end: number
   /** Track path latency: worker places trimmed channels at fromFrame + this. */
   latencyFrames: number
+  /** Serial requested window: telemetry/dynamics meter strictly over it. */
+  meterWindow: { fromFrame: number; untilFrame: number }
   /** Serial plan.frames for dynamics binning parity. */
   dynamicsFrames: number
   onNonFinite: "abort" | "contain"
@@ -40,6 +43,8 @@ export interface TrackRenderJob {
   irAssets: Record<string, [Float32Array, Float32Array]>
   tables: Record<string, Record<string, TableBinding>>
   envKernels?: string
+  projectDir?: string
+  maxSeconds?: number
 }
 
 export interface TrackRenderData {

@@ -263,20 +263,24 @@ export class StreamingWavWriter {
     this.written += frames
   }
 
-  /** Patch RIFF/data sizes, zero-fill the pad byte and close the fd. Idempotent. */
+  /** Patch RIFF/data sizes, zero-fill the pad byte and close the fd. Idempotent.
+   *  The fd is closed even when the RIFF-size check or a patch write fails. */
   close(): void {
     if (this.closed) return
-    const data = this.written * this.align
-    const pad = data & 1 // RIFF chunks are word-aligned
-    if (36 + data + pad > 0xffff_ffff) throw Error("WAV RIFF size must fit in 32 bits")
     this.closed = true
-    if (pad) ftruncateSync(this.fd, this.bytes) // extends the file with the zero pad byte
-    const patch = new Uint8Array(4)
-    const dv = new DataView(patch.buffer)
-    dv.setUint32(0, 36 + data + pad, true)
-    writeSync(this.fd, patch, 0, 4, 4)
-    dv.setUint32(0, data, true)
-    writeSync(this.fd, patch, 0, 4, 40)
-    closeSync(this.fd)
+    try {
+      const data = this.written * this.align
+      const pad = data & 1 // RIFF chunks are word-aligned
+      if (36 + data + pad > 0xffff_ffff) throw Error("WAV RIFF size must fit in 32 bits")
+      if (pad) ftruncateSync(this.fd, this.bytes) // extends the file with the zero pad byte
+      const patch = new Uint8Array(4)
+      const dv = new DataView(patch.buffer)
+      dv.setUint32(0, 36 + data + pad, true)
+      writeSync(this.fd, patch, 0, 4, 4)
+      dv.setUint32(0, data, true)
+      writeSync(this.fd, patch, 0, 4, 40)
+    } finally {
+      closeSync(this.fd)
+    }
   }
 }
