@@ -227,6 +227,27 @@ describe("master: M/S EQ + multiband stages", () => {
     } finally { rmSync(root, { recursive: true, force: true }) }
   }, 120000)
 
+  test("P1-review Blocker 5: invalid stage params reject with INVALID_ARGUMENT", async () => {
+    const { root, sl, session, base } = await setupHost()
+    try {
+      const bad: Record<string, unknown>[] = [
+        { multiband: { bands: "9" } },
+        { midSideEq: { band1Type: "not_a_type" } },
+        { midSideEq: { band1GainDb: 999 } },
+        { multiband: null },
+        { multiband: [1, 2] },
+      ]
+      for (const [i, extra] of bad.entries()) {
+        let caught: unknown
+        try { await sl.call("master", { session, base, requestId: `bad-${i}`, targetLufs: -16, ...extra }) }
+        catch (e) { caught = e }
+        expect(caught, JSON.stringify(extra)).toBeDefined()
+        const msg = caught instanceof Error ? `${caught.message} ${(caught as { code?: string }).code ?? ""}` : String(caught)
+        expect(msg).toMatch(/INVALID_ARGUMENT|invalid|multiband|midSideEq/)
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }, 120000)
+
   test("lufsOf unchanged by the LRA refactor (calibration pin)", () => {
     const sig = blocks([-20, -30, -20, -30])
     const m = lufsOf(sig, SR)

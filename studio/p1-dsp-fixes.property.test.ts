@@ -38,6 +38,46 @@ describe("Item 108: stock.multisampler negative pre-roll", () => {
   })
 })
 
+describe("P1-review Blocker 4: dead pre-roll voice never steals a live voice", () => {
+  test("maxVoices 1: short dead negative-offset note does not silence live loop", () => {
+    const frames = 20000
+    const liveL = new Float32Array(frames), liveR = new Float32Array(frames)
+    const live = createDevice("stock.multisampler", { maxVoices: 1 }, SR, { preset: "stock.keys", id: "ms" })
+    live.process(liveL, liveR, { events: [{ offset: -500, pitch: 60, velocity: 100, durationFrames: 5000 }] })
+    const partL = new Float32Array(frames), partR = new Float32Array(frames)
+    const part = createDevice("stock.multisampler", { maxVoices: 1 }, SR, { preset: "stock.keys", id: "ms" })
+    part.process(partL, partR, { events: [
+      { offset: -500, pitch: 60, velocity: 100, durationFrames: 5000 },
+      { offset: -400, pitch: 61, velocity: 100, durationFrames: 100 },
+    ] })
+    expect(maxAbs(liveL)).toBeGreaterThan(0.01)
+    expect(maxAbs(partL)).toBeGreaterThan(0.01)
+    // The dead C#4 must not steal the live C4: partial render keeps sounding past
+    // the point where the buggy build silenced everything (peak was exactly 0).
+    expect(maxAbs(partL.subarray(1000, 3000))).toBeGreaterThan(0.01)
+  })
+  test("negative-offset choke group: partial window matches full render tail", () => {
+    const frames = 20000
+    const runKit = (evs: { offset: number; pitch: number; velocity: number; durationFrames: number }[]) => {
+      const d = createDevice("stock.multisampler", {}, SR, { preset: "stock.kit", id: "kit" })
+      const l = new Float32Array(frames), r = new Float32Array(frames)
+      d.process(l, r, { events: evs }); return l
+    }
+    const full = runKit([
+      { offset: 0, pitch: 46, velocity: 110, durationFrames: 20000 },
+      { offset: 500, pitch: 42, velocity: 1, durationFrames: 10 },
+    ])
+    const part = runKit([
+      { offset: -4000, pitch: 46, velocity: 110, durationFrames: 20000 },
+      { offset: -3500, pitch: 42, velocity: 1, durationFrames: 10 },
+    ])
+    let md = 0
+    for (let i = 0; i < 5000; i++) md = Math.max(md, Math.abs(part[i]! - full[i + 4000]!))
+    expect(md).toBeLessThan(1e-5)
+    expect(rms(part, 0, 5000)).toBeLessThan(rms(full, 4000, 9000) * 2 + 1e-9)
+  })
+})
+
 describe("Item 108: driveDb smooth 0-crossing", () => {
   const A = 0.25, HZ = 440
   const boundary = Math.round((5 * SR) / HZ + SR / (4 * HZ)) // sine near peak at the automation step

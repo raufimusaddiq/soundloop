@@ -4,7 +4,7 @@
 // `hearing`; adds only the band integration. Relative cues, not a target curve.
 import { hearing } from "./hearing.ts"
 import { referenceFindings, type Finding } from "./findings.ts"
-import { inspect, lraOf, lufsOf, magnitudes } from "./perception.ts"
+import { inspect, lraOfOrNull, lufsOf, magnitudes } from "./perception.ts"
 import { disclose, RULES, rulesFor, triggers } from "./rules.ts"
 import { BandMeter } from "./spectral.ts"
 
@@ -77,7 +77,7 @@ function stereoZones(ch: Float32Array[], sr: number) {
 }
 
 /** Short-term (3 s) loudness series for the arc; LRA is the shared EBU Tech
- *  3342 `lraOf` (returns 0 when unmeasurable, mapped to null here). */
+ *  3342 `lraOfOrNull` (null only when unmeasurable; steady tones keep exact 0). */
 function loudnessSeries(ch: Float32Array[], sr: number) {
   const n = ch[0].length, win = Math.min(3 * sr, n >> 2), hop = Math.max(1, Math.floor(win / 3))
   const shortTerm: { atMs: number; lufs: number }[] = []
@@ -85,8 +85,8 @@ function loudnessSeries(ch: Float32Array[], sr: number) {
     const v = lufsOf(ch.map(c => c.subarray(s, s + win)), sr).value
     if (v !== undefined) shortTerm.push({ atMs: Math.round((s + win / 2) * 1000 / sr), lufs: v })
   }
-  const lra = lraOf(ch, sr)
-  return { shortTerm, lraLu: lra > 0 ? lra : null }
+  const lra = lraOfOrNull(ch, sr)
+  return { shortTerm, lraLu: lra }
 }
 
 const POINTS = 16

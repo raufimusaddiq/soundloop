@@ -1192,8 +1192,6 @@ const HB_C = ((): Float64Array => {
 class HbUp {
   private h = new Float64Array(64); private w = 0
   reset(): void { this.h.fill(0); this.w = 0 }
-  /** Constant-fill history so mid-voice engagement starts at the current sample, not zero (no dropout). */
-  seed(v: number): void { this.h.fill(v) }
   flushDenormals(): void { for (let i = 0; i < this.h.length; i++) this.h[i] = flush(this.h[i]!) }
   push(x: number, out: Float64Array, o: number): void {
     this.w = (this.w + 1) & 63; this.h[this.w] = x
@@ -1208,7 +1206,6 @@ class HbUp {
 class HbDown {
   private h = new Float64Array(128); private w = 0
   reset(): void { this.h.fill(0); this.w = 0 }
-  seed(v: number): void { this.h.fill(v) }
   flushDenormals(): void { for (let i = 0; i < this.h.length; i++) this.h[i] = flush(this.h[i]!) }
   push(a: number, b: number): number {
     this.w = (this.w + 1) & 127; this.h[this.w] = a
@@ -1467,8 +1464,10 @@ interface SynthVoice extends Gesture, AllocatedVoice {
   detune: Float64Array; panL: Float64Array; panR: Float64Array
   lfoPhase: number; lfoHold: number; lfoSeed: number
   filtL: Biq; filtR: Biq
-  /** 2x half-band filter-drive state; allocated lazily per voice while the drive stage is engaged (item 95). */
-  hb?: { upL: HbUp; upR: HbUp; dnL: HbDown; dnR: HbDown; seeded: boolean }
+  /** 2x half-band filter-drive state; allocated lazily per voice and kept for the voice's life (item 95). */
+  hb?: { upL: HbUp; upR: HbUp; dnL: HbDown; dnR: HbDown; fade: number; warm: boolean }
+  /** Recent pre-drive samples, kept while oversampling is enabled so a mid-note HB engagement can prime its FIR history. */
+  hbHist?: { l: Float64Array; r: Float64Array; w: number; n: number }
   /** Velocity cutoff factor (velCutoff is per-voice constant): target = device cutoff x factor. */
   velFactor: number
   /** Last coefficients actually applied to the per-voice filters. */
@@ -1571,11 +1570,11 @@ const notePanGains = (pan: number): [number, number] => {
   const a = (clamp(pan, -1, 1) + 1) * (Math.PI / 4)
   return [Math.SQRT2 * Math.cos(a), Math.SQRT2 * Math.sin(a)]
 }
-const applyVoiceExpr = (v: SynthVoice, expr: NoteExpressionKind, value: number): void => {
+const applyVoiceExpr = (v: SynthVoice, expr: NoteExpressionKind, value: number, snap = false): void => {
   if (expr === "tuning") v.tune = value
   else if (expr === "pan") [v.gl, v.gr] = notePanGains(value)
-  else if (expr === "pressure") v.pres = clamp(value, 0, 1)
-  else v.bright = clamp(value, 0, 1)
+  else if (expr === "pressure") { v.pres = clamp(value, 0, 1); if (snap) v.presSm.snap(v.pres) }
+  else { v.bright = clamp(value, 0, 1); if (snap) v.brightSm.snap(v.bright) }
 }
 
 /** Mod-matrix destination scale (cents for log-domain targets, unit for amp/pan/pulseWidth). */
@@ -1635,7 +1634,11 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
       const filterDrive = db(filterDriveDb)
       const filterDriveNorm = Math.tanh(Math.min(filterDrive, 4))
       // 2x half-band oversampling of the drive tanh (item 95); oversample 1 keeps the P0 per-sample path.
-      const driveOs2 = filterDriveDb > 0 && num(p, "filterOversample", 2) >= 1.5
+      // Once a voice allocates HB state it stays on that path (driveSat at 0 dB is exact unity),
+      // so mid-note drive automation never jumps phase or replays stale history.
+      const osEnabled = num(p, "filterOversample", 2) >= 1.5
+      const driveOs2 = filterDriveDb > 0 && osEnabled
+      const HB_FADE = Math.max(1, Math.round(0.002 * sr)) // 2 ms engagement crossfade
       const tau = (num(p, "glideMs", 0) / 1000) * sr
       const osc2Wave = str(p, "osc2Wave", "off")
       const osc2Detune = num(p, "osc2DetuneCents", 0)
@@ -1689,7 +1692,9 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         modSrc.push(src); modDst.push(dst); modAmt.push(amt)
         if (amt !== 0 && src !== "none" && dst !== "none") anyMod = true
       }
-      const lfo1Active = (lfoDest !== "off" && lfoAmount !== 0) || anyMod
+      const modUses = (src: string): boolean => modSrc.some((s, k) => s === src && modAmt[k] !== 0 && modDst[k] !== "none")
+      const lfo1Active = (lfoDest !== "off" && lfoAmount !== 0) || modUses("lfo1")
+      const presGlide = options.smooth === "none" ? 0 : Math.max(1, Math.round(0.005 * sr))
       const velCutoff = num(p, "velCutoff", 0)
       const pitchEnvAmount = num(p, "pitchEnvAmount", 0)
       const pitchEnvDecayF = Math.max(1, (num(p, "pitchEnvDecayMs", 100) * sr) / 1000)
@@ -1724,7 +1729,7 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         for (let k = voices.length - 1; k >= 0; k--) {
           const v = voices[k]!
           if (v.key !== ev.key || v.start > ev.offset) continue
-          if (ev.offset <= v.start) applyVoiceExpr(v, ev.expr, ev.value)
+          if (ev.offset <= v.start) applyVoiceExpr(v, ev.expr, ev.value, true)
           else v.pend.push({ offset: Math.round(ev.offset), expr: ev.expr, value: ev.value })
           break
         }
@@ -1739,8 +1744,9 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           const voiceUnison = v.ph1.length
           const unisonNorm = voiceUnison > 1 ? 1 / Math.sqrt(voiceUnison) : 1
           // Half-band drive state lives on the voice: allocated on first engaged sample, cleared with it.
-          const hb = driveOs2 ? (v.hb ??= { upL: new HbUp(), upR: new HbUp(), dnL: new HbDown(), dnR: new HbDown(), seeded: false }) : undefined
           let age = v.age
+          if (osEnabled && !v.hbHist) v.hbHist = { l: new Float64Array(64), r: new Float64Array(64), w: 0, n: 0 }
+          const hb = (osEnabled && (driveOs2 || v.hb)) ? (v.hb ??= { upL: new HbUp(), upR: new HbUp(), dnL: new HbDown(), dnR: new HbDown(), fade: 0, warm: false }) : undefined
           for (let i = Math.max(a, v.start); i < b; i++, age++) {
           // CC64: a note reaching note-off with the pedal down keeps sounding until the pedal lifts.
           if (susA[i] && age + 1 >= v.dur && age <= v.dur + 1) {
@@ -1748,9 +1754,9 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
             v.life = v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0)
           }
           while (v.pi < v.pend.length && v.pend[v.pi]!.offset <= i) { const e = v.pend[v.pi++]!; applyVoiceExpr(v, e.expr, e.value) }
-          // Per-note pressure/brightness glide: ponytail: fixed 5 ms linear (240 @48k) Smoother; parameterise if a curve needs a different glide.
-          v.presSm.setTarget(v.pres, 240)
-          v.brightSm.setTarget(v.bright, 240)
+          // Per-note pressure/brightness glide: 5 ms linear at the device rate; 0 frames (= snap) under smooth:"none".
+          v.presSm.setTarget(v.pres, presGlide)
+          v.brightSm.setTarget(v.bright, presGlide)
           if (age >= v.life) break
           let baseF = v.tau > 0 ? v.f0 + (v.fg - v.f0) * Math.exp(-age / v.tau) : v.f0
           baseF *= tuning(v, age)
@@ -1769,7 +1775,7 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
             }
             lfo = lfoValue(lfoShape, v.lfoPhase, v.lfoHold)
           }
-          if ((lfo2Dest !== "off" && lfo2Depth !== 0) || anyMod) {
+          if ((lfo2Dest !== "off" && lfo2Depth !== 0) || modUses("lfo2")) {
             v.lfo2Phase += r2 / sr
             if (v.lfo2Phase >= 1) {
               v.lfo2Phase -= Math.floor(v.lfo2Phase)
@@ -1883,15 +1889,39 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
             rawL += n; rawR += n
           }
           rawL *= unisonNorm; rawR *= unisonNorm
+          if (v.hbHist) { const hh = v.hbHist; hh.l[hh.w] = rawL; hh.r[hh.w] = rawR; hh.w = (hh.w + 1) & 63; hh.n = Math.min(64, hh.n + 1) }
           if (hb) {
             // 2x rate: upsample L/R, saturate both half-band samples, decimate. The pair's group
             // delay (SAT_HALFBAND_M frames) is internal to the generator; device latency stays 0.
             // driveSat applies the N9 0..3 dB unity crossfade per 2x sample inside the
             // oversampled path, so both filterOversample modes are click-free at 0 dB.
-            if (!hb.seeded) { hb.seeded = true; hb.upL.seed(rawL); hb.upR.seed(rawR); const sL = driveSat(rawL, filterDrive, filterDriveNorm, filterDriveDb), sR = driveSat(rawR, filterDrive, filterDriveNorm, filterDriveDb); hb.dnL.seed(sL); hb.dnR.seed(sR) }
+            const dryL = rawL, dryR = rawR
+            if (!hb.warm) {
+              hb.warm = true
+              // Mid-note engagement: replay recent dry history through the pair (outputs
+              // discarded) so its FIR state matches steady streaming instead of ringing up
+              // from zero. At note start the history is empty: zero-init, no plateau/freeze.
+              const hh = v.hbHist
+              if (hh) {
+                const hk = Math.min(hh.n - 1, 32) // excludes the current sample, pushed below
+                for (let k = hk; k >= 1; k--) {
+                  const idx = (hh.w - 1 - k) & 63
+                  hb.upL.push(hh.l[idx]!, hbA, 0); hb.upR.push(hh.r[idx]!, hbB, 0)
+                  hb.dnL.push(driveSat(hbA[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbA[1]!, filterDrive, filterDriveNorm, filterDriveDb))
+                  hb.dnR.push(driveSat(hbB[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbB[1]!, filterDrive, filterDriveNorm, filterDriveDb))
+                }
+              }
+            }
             hb.upL.push(rawL, hbA, 0); hb.upR.push(rawR, hbB, 0)
             rawL = hb.dnL.push(driveSat(hbA[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbA[1]!, filterDrive, filterDriveNorm, filterDriveDb))
             rawR = hb.dnR.push(driveSat(hbB[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbB[1]!, filterDrive, filterDriveNorm, filterDriveDb))
+            // Engagement crossfade: the HB pair carries ~24 samples of group delay, so blend
+            // from the un-delayed dry signal over ~1 ms instead of jumping phase (or freezing).
+            if (hb.fade < HB_FADE) {
+              const t = Math.min(1, (hb.fade + 1) / HB_FADE) ** 2 * (3 - 2 * Math.min(1, (hb.fade + 1) / HB_FADE))
+              rawL = dryL + (rawL - dryL) * t; rawR = dryR + (rawR - dryR) * t
+              hb.fade++
+            }
           } else if (filterDriveDb > 0) {
             rawL = driveSat(rawL, filterDrive, filterDriveNorm, filterDriveDb)
             rawR = driveSat(rawR, filterDrive, filterDriveNorm, filterDriveDb)
@@ -1957,16 +1987,16 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           fg: glideTau >= 1 && lastHz > 0 ? lastHz : f0, tau: glideTau >= 1 ? glideTau : 0,
           aF: legatoFrom ? 0 : aF, dF: legatoFrom ? 0 : dF, sus, rF, fA, fD, fSus, fR,
           ph1, ph2, phSub: ((age * f0 * 0.5) / sr) % 1, detune, panL, panR,
-          lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (start + 1)) >>> 0,
-          lfoHold: ((0x9e3779b9 ^ (start + 1)) >>> 0) / 2147483648 - 1,
+          lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (frame + start + 1)) >>> 0,
+          lfoHold: ((0x9e3779b9 ^ (frame + start + 1)) >>> 0) / 2147483648 - 1,
           filtL: new Biq(stageType, velCut, q, 0, sr), filtR: new Biq(stageType, velCut, q, 0, sr),
           filt2L: new Biq("lp", velCut, q, 0, sr), filt2R: new Biq("lp", velCut, q, 0, sr),
           velFactor, lastCut: velCut, lastQ: q, lastStage: stageType, lastLp24: lp24,
           cutSm: new Smoother(Math.log2(velCut)), qSm: new Smoother(Math.log2(q)),
           key: ev.pitch, tune: 0, gl: 1, gr: 1, modPhase: 0, pend: [], pi: 0,
           pres: 0, bright: 0.5, presSm: new Smoother(0), brightSm: new Smoother(0.5),
-          lfo2Phase: 0, lfo2Seed: (0x85ebca6b ^ (start + 1)) >>> 0,
-          lfo2Hold: ((0x85ebca6b ^ (start + 1)) >>> 0) / 2147483648 - 1,
+          lfo2Phase: 0, lfo2Seed: (0x85ebca6b ^ (frame + start + 1)) >>> 0,
+          lfo2Hold: ((0x85ebca6b ^ (frame + start + 1)) >>> 0) / 2147483648 - 1,
           born: frame + start, order: order++, level: 0, releasing: false,
           lastL: 0, lastR: 0, choking: false,
         }
@@ -3395,7 +3425,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       if (v.chokeStep > 0) { v.choke -= v.chokeStep; if (v.choke <= 0) { v.choke = 0; break } }
       if (v.looping && len > 1 && v.pos >= r.loopEndF) v.pos -= len * Math.ceil((v.pos - r.loopEndF + 1) / len)
       if (v.pos >= r.endF) { v.choke = 0; break }
-      sampleVoice(v, quality)
+      if (v.fl) sampleVoice(v, quality)
       v.pos += v.speed
     }
   }
@@ -3438,7 +3468,9 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
         advanceVoice(v, preroll - before, quality)
       } else advanceVoice(v, preroll, quality)
     }
-    const victim = allocator.steal(voices, (w) => w.chokeStep === 0, atFrame)
+    // Already dead after pre-roll (ended/choked/released-out before the window): never steal a live voice for it.
+    if (v.choke <= 0 || v.pos >= v.r.endF || (v.stage === 4 && v.env < 1e-4)) return
+    const victim = allocator.steal(voices, (w) => w.chokeStep === 0 && w.choke > 0 && w.pos < w.r.endF && !(w.stage === 4 && w.env < 1e-4), atFrame)
     if (victim) {
       declick.fold(victim.lastL, victim.lastR, atFrame)
       voices.splice(voices.indexOf(victim), 1)
@@ -3447,7 +3479,12 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
     voices.push(v)
   }
   const chokeBy = (group: number, atFrame: number) => {
-    for (const w of voices) if (w.r.offBy === group && w.start < atFrame && w.chokeStep === 0) w.chokeStep = 1 / Math.max(1, w.r.offTime * sr)
+    for (const w of voices) {
+      if (w.r.offBy !== group || w.start >= atFrame || w.chokeStep !== 0) continue
+      w.chokeStep = 1 / Math.max(1, w.r.offTime * sr)
+      // A choke that fired before this window (pre-roll): advance its fade across the gap.
+      if (atFrame < frame) w.choke = Math.max(0, w.choke - w.chokeStep * (frame - atFrame))
+    }
   }
 
   const render = (a: number, b: number, quality: number) => {
@@ -3497,6 +3534,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       const quality = str(p, "quality", "hermite") === "sinc" ? 1 : 0
       allocator = new VoiceAllocator(voiceCap(p, 128))
       const ctl: { frame: number; ev: DeviceEvent }[] = []
+      const firstBlock = frame === 0
       for (const ev of ctx.events ?? []) {
         const offF = Math.round(ev.offset)
         const at = frame + (isNoteEvent(ev) ? Math.min(n - 1, offF) : Math.max(0, Math.min(n - 1, offF)))
@@ -3526,12 +3564,15 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       for (const c of ctl) items.push({ frame: c.frame, kind: "ctl", ev: c.ev }) // after notes: a note's own tuning/pan lands on its voice
       items.sort((x, y) => x.frame - y.frame)
       const retune = (w: MsVoice) => { w.speed = w.baseSpeed * 2 ** ((w.tune + bendSemi) / 12) }
-      const release = (e: { pitch: number; vel: number; start: number; note: number }, atFrame: number) => {
+      const release = (e: { pitch: number; vel: number; start: number; note: number; dur?: number }, atFrame: number) => {
         for (const w of voices) if (w.note === e.note && !w.released && !w.oneShot && w.chokeStep === 0) {
           w.released = true; w.releasing = true; w.looping = false; w.stage = 4
         }
         for (const h of trig.noteOff(e.pitch, e.vel, (atFrame - e.start) / sr)) {
           if (h.region.group > 0) chokeBy(h.region.group, atFrame)
+          // A note-off due in this block for a note that also started in this block's
+          // pre-roll gap (raw negative offset): its release is already spent.
+          if (firstBlock && e.start < frame && e.dur !== undefined && e.start === atFrame - e.dur) continue
           startVoice(h.region, e.note, e.pitch, e.vel, h.gain, atFrame, true, quality)
         }
       }
@@ -3572,6 +3613,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       }
       render(pos, n, quality)
       voices = voices.filter((v) => v.choke > 0 && v.pos < v.r.endF + 1)
+      for (const v of voices) { v.fl?.flushDenormals(); v.fr?.flushDenormals() }
       // output stage: width, room mic, output gain (all per-sample recurrences)
       const width = clamp(num(p, "width", 1), 0, 2)
       const roomG = num(p, "roomMicDb", -60) <= -59.9 ? 0 : db(num(p, "roomMicDb", -60))

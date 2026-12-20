@@ -348,6 +348,19 @@ export function lraOf(ch: Float32Array[], sr: number): number {
   return lraFromPowers(kBlockPowers(ch, sr, block, hop) ?? [])
 }
 
+/** Nullable LRA: null when unmeasurable (fewer than two gated windows), else the exact
+ *  value — including a genuine 0.000 LU for steady material. */
+export function lraOfOrNull(ch: Float32Array[], sr: number): number | null {
+  const block = Math.max(1, Math.round(3 * sr)), hop = Math.max(1, Math.round(0.1 * sr))
+  const powers = kBlockPowers(ch, sr, block, hop) ?? []
+  const zAbs = 10 ** ((-70 + 0.691) / 10)
+  const abs = powers.filter((p) => Number.isFinite(p) && p >= zAbs)
+  if (abs.length < 2) return null
+  const mean = abs.reduce((a, b) => a + b, 0) / abs.length
+  const gated = abs.filter((p) => toL(p) >= toL(mean) - 20)
+  return gated.length < 2 ? null : lraFromPowers(powers)
+}
+
 // ---- True peak: 4x oversampling (ITU-R BS.1770-5 Annex 2 structure) ---------
 // Phase 0 is the exact identity at integer samples; phases 1..3 interpolate the
 // quarter-sample points i-1/4, i-1/2, i-3/4 of the segment ending at meter

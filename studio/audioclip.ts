@@ -32,12 +32,24 @@ export function clipWarpMap(score: Score, clip: AudioClip, sr: number, span: Cli
   const segs = tempoSegments(score)
   if (segs.length < 2) return undefined
   const tick0 = "tick" in clip.anchor ? clip.anchor.tick : scoreFrameToTick(span.startFrame, score, sr)
+  const tick1 = tick0 + w.targetTicks
+  // Interior breakpoints: every segment boundary inside the clip, plus sub-sampled ticks
+  // (half-beat here) along overlapping linear tempo ramps — a ramp changes tempo
+  // continuously between its endpoints, so endpoints alone can't track it.
+  const ticks = new Set<number>()
+  for (const p of segs) if (p.atTick > tick0 && p.atTick < tick1) ticks.add(p.atTick)
+  for (let s = 0; s + 1 < segs.length; s++) {
+    const seg = segs[s]!, next = segs[s + 1]!
+    if (seg.curve !== "linear" || next.bpm === seg.bpm || next.atTick <= seg.atTick) continue
+    const lo = Math.max(seg.atTick, tick0), hi = Math.min(next.atTick, tick1)
+    if (hi <= lo) continue
+    for (let t = Math.ceil(lo / (PPQ / 2)) * (PPQ / 2); t < hi; t += PPQ / 2) ticks.add(t)
+  }
   const knots: Knot[] = [{ src: 0, dst: 0 }]
-  for (const p of segs) {
-    if (p.atTick <= tick0 || p.atTick >= tick0 + w.targetTicks) continue
-    const dst = scoreTickToFrame(p.atTick, score, sr) - span.startFrame
+  for (const tick of [...ticks].sort((a, b) => a - b)) {
+    const dst = scoreTickToFrame(tick, score, sr) - span.startFrame
     // source position of this tick: linear in ticks across the clip (the clip spans targetTicks)
-    const src = Math.round((inLen * (p.atTick - tick0)) / w.targetTicks)
+    const src = Math.round((inLen * (tick - tick0)) / w.targetTicks)
     const prev = knots[knots.length - 1]!
     if (src > prev.src && dst > prev.dst && dst < outFrames) knots.push({ src, dst: Math.min(outFrames - 1, dst) })
   }

@@ -28,6 +28,39 @@ const maxDiff = (a: Float32Array, b: Float32Array): number => {
   return m
 }
 
+describe("P1-review Blocker 1: mid-note filterDriveDb automation across 0 (filterOversample 2)", () => {
+  const baseParams = { waveform: "sine", cutoffHz: 18000, resonance: 0, attackS: 0, decayS: 0, sustain: 1, releaseS: 0, filterOversample: 2 }
+  const transitions = (driveSeq: [number, number][], n = 4800) => {
+    const dev = createDevice("stock.synth", { ...baseParams, filterDriveDb: driveSeq[0]![1] }, SR)
+    const l = new Float32Array(n), r = new Float32Array(n)
+    dev.process(l.subarray(0, 1000), r.subarray(0, 1000), { events: [{ offset: 0, pitch: 69, velocity: 127, durationFrames: n }] })
+    for (const [at, dbv] of driveSeq.slice(1)) { dev.setParam("filterDriveDb", dbv); dev.process(l.subarray(at, at + 1000), r.subarray(at, at + 1000)) }
+    dev.setParam("filterDriveDb", driveSeq[driveSeq.length - 1]![1]); dev.process(l.subarray(4000), r.subarray(4000))
+    const maxDelta = (a: number, b: number) => { let m = 0; for (let i = a + 1; i < b; i++) m = Math.max(m, Math.abs(l[i]! - l[i - 1]!)); return m }
+    return { at1000: maxDelta(1000, 1100), at2000: maxDelta(2000, 2100), at3000: maxDelta(3000, 3100), steady: maxDelta(400, 900) }
+  }
+  test("0 -> 0.05 -> 0 -> 0.05 dB: no freeze, no phase jump, no stale-history click", () => {
+    const out = transitions([[0, 0], [1000, 0.05], [2000, 0], [3000, 0.05]])
+    expect(out.steady).toBeGreaterThan(0.01)
+    expect(out.at1000).toBeLessThan(out.steady * 1.5 + 1e-3)
+    expect(out.at2000).toBeLessThan(out.steady * 1.5 + 1e-3)
+    expect(out.at3000).toBeLessThan(out.steady * 1.5 + 1e-3)
+  })
+  test("attackS=0 saw with drive from note start: no 24-sample DC plateau / double transient", () => {
+    const { l } = renderSynth({ waveform: "saw", cutoffHz: 20000, resonance: 0, attackS: 0, decayS: 0, sustain: 1, releaseS: 0, filterDriveDb: 12, filterOversample: 2 },
+      [{ offset: 0, pitch: 69, velocity: 127, durationFrames: 4800 }], 4800)
+    // A constant-seeded HB history froze the first ~24 samples flat; the saw must move.
+    const head = l.subarray(0, 24)
+    const range = Math.max(...head) - Math.min(...head)
+    expect(range).toBeGreaterThan(0.05)
+    let step = 0
+    for (let i = 1; i < 200; i++) step = Math.max(step, Math.abs(l[i]! - l[i - 1]!))
+    let steadyStep = 0
+    for (let i = 1000; i < 2000; i++) steadyStep = Math.max(steadyStep, Math.abs(l[i]! - l[i - 1]!))
+    expect(step).toBeLessThan(steadyStep * 2 + 1e-3)
+  })
+})
+
 describe("stock.synth filter-drive oversampling (item 95)", () => {
   // 5 kHz saw via a fractional pitch: noteHz lands on 5000 Hz, and the measurement window
   // below holds 4000 whole cycles with a flat envelope (attack 0, sustain 1, pre-note-off),

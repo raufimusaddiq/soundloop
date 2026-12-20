@@ -254,7 +254,7 @@ export function divisionMs(division: string, bpm: number): number {
 }
 
 /** Error text for one param value against its spec; undefined when usable. */
-function paramError(p: ParamSpec, value: number | string | boolean | undefined, bpm: number): string | undefined {
+export function paramError(p: ParamSpec, value: number | string | boolean | undefined, bpm: number): string | undefined {
   if (value === undefined) return undefined
   if (p.name === "oversample" && typeof value === "boolean") return undefined // legacy bool: true -> 2x, false -> 1x
   if (p.unit === "bool")

@@ -26,7 +26,7 @@ import { convolverInputs, importAsset, instrumentInputs, library, liveChainDevic
 import { AudioPreview, ImagePreview, type McpTool } from "./mcp.ts"
 import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
-import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
+import { compileGraph, describe, deviceKind, paramError, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
 import { buildPlugins, hasPluginCompiler, hostPathFor, PLUGIN_SOURCE_DIR } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
@@ -824,7 +824,7 @@ function check(name: string, args: Args) {
     if (!(t === "integer" ? Number.isSafeInteger(v)
       : t === "array" ? Array.isArray(v)
       : t === "object" ? (typeof v === "object" && v !== null && !Array.isArray(v))
-      : t === undefined ? (typeof v === "string" || typeof v === "object")
+      : t === undefined ? (typeof v === "string" || (typeof v === "object" && v !== null && !Array.isArray(v)))
       : v !== null && !Array.isArray(v) && typeof v === t))
       throw recoverable("INVALID_ARGUMENT", `Invalid argument ${k}`, {
         entity: { kind: "argument", id: k, tool: name }, expected: t, actual: typeOf(v),
@@ -1759,6 +1759,22 @@ export class Soundloop {
       : (typeof mbRaw === "object" && mbRaw !== null && !Array.isArray(mbRaw) ? mbRaw as Record<string, number | string | boolean> : undefined)
     if (mbRaw !== undefined && mbParams === undefined)
       throw Error(`master: multiband must be "gentle", "glue" or a stock.multiband params object, got ${JSON.stringify(mbRaw)}`)
+    // resolveParams silently defaults invalid values, so validate stage params first and
+    // reject anything describe() would not accept instead of committing silent defaults.
+    const validateStage = (type: string, params: Record<string, number | string | boolean> | undefined, arg: string): void => {
+      if (params === undefined) return
+      const spec = describe(type)?.params ?? []
+      const known = new Map(spec.map((s) => [s.name, s]))
+      for (const [k, v] of Object.entries(params)) {
+        const s = known.get(k)
+        const err = s ? paramError(s, v, 120) : `${k} is not a ${type} parameter`
+        if (err !== undefined) throw recoverable("INVALID_ARGUMENT", `master: ${arg}.${k}: ${err}`, {
+          entity: { kind: "argument", id: arg, tool: "master" }, expected: s ? `${s.name} (${s.min}..${s.max}${s.unit ? ` ${s.unit}` : ""})` : Object.keys(Object.fromEntries(spec.map((x) => [x.name, x]))).join(", "),
+          actual: v, suggestions: [`Remove ${arg}.${k} or send a valid ${type} value.`] })
+      }
+    }
+    validateStage("stock.eq", msEqParams, "midSideEq")
+    validateStage("stock.multiband", mbParams, "multiband")
     const score = p.read(base)
     const devices = score.devices ?? []
     const chains = score.chains ?? []
@@ -1789,6 +1805,8 @@ export class Soundloop {
       chainOrder = [limiterId]
     }
     // Optional pre-limiter stages (default off: the chain stays bit-identical).
+    // Re-running master with stages appends fresh IDs (master-ms-eq-2, ...); existing
+    // stage devices are left in place rather than replaced.
     // Inserted after any existing master devices except a trailing limiter, so
     // the premaster cache (bouncePremaster strips only the final limiter) still
     // renders them once and the LUFS solver iterates only the limiter stage.

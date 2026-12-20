@@ -106,6 +106,17 @@ describe("stock.synth defaults bit-identical to P0 base", () => {
   })
 })
 
+describe("P1-review Blocker 6: lfo2Shape s&h block-split invariance", () => {
+  test("note at frame 100: bs 256 vs bs 64 maxDiff === 0", () => {
+    const params = { waveform: "sine", cutoffHz: 4000, resonance: 0, attackS: 0, decayS: 0, sustain: 1, releaseS: 0, lfo2Shape: "s&h", lfo2Rate: 20, lfo2Dest: "cutoff", lfo2Depth: 1200 }
+    const evs: DeviceEvent[] = [{ offset: 100, pitch: 69, velocity: 127, durationFrames: 4700 }]
+    const a = render(params, evs, 4800, 256)
+    const b = render(params, evs, 4800, 64)
+    expect(maxDiff(a.l, b.l)).toBe(0)
+    expect(maxDiff(a.r, b.r)).toBe(0)
+  })
+})
+
 describe("per-note pressure / brightness", () => {
   test("pressure -> cutoff via matrix opens one voice only, clicks stay bounded", () => {
     const params: Params = {

@@ -7,7 +7,7 @@
 //    bit-identical, and uniform/constant-tempo renders are bit-identical to the legacy path.
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { audioKey, clipSpan, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
+import { audioKey, clipSpan, clipWarpMap, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
 import { scoreTickToFrame, validateScore } from "./score.ts"
 import type { AudioClip, Score, Track } from "./types.ts"
 import { warp, warpCache, warpKey, MIN_WARP_RATIO, MAX_WARP_RATIO, type WarpRequest } from "./warp.ts"
@@ -27,6 +27,21 @@ const audioScore = (clips: AudioClip[], extra: Partial<Score> = {}): Score => ({
 })
 const clip = (id: string, asset: string, anchor: AudioClip["anchor"], extra: Partial<AudioClip> = {}): AudioClip => ({ id, asset, anchor, ...extra })
 const pcmOf = (x: Float32Array): AudioPcm => { const p = [x, x] as AudioPcm; p.sourceRate = SR; return p }
+
+describe("P1-review Blocker 2: clamped mid resample leaves no trailing silence/truncation", () => {
+  test("vocal/beats ratio=10 pitchSt +12/+24: second-half RMS matches first-half", () => {
+    const src = tone(440, 4800)
+    for (const mode of ["vocal", "beats"] as const) {
+      for (const pitchSt of [12, 24]) {
+        const [l] = warp([src], SR, req(mode, 48000, pitchSt))
+        expect(l.length).toBe(48000)
+        const q1 = rms(l.subarray(0, 12000)), h2 = rms(l.subarray(24000, 48000))
+        expect(h2, `${mode} +${pitchSt}`).toBeGreaterThan(q1 * 0.5)
+        expect(h2).toBeGreaterThan(0.01)
+      }
+    }
+  })
+})
 
 describe("N11: mid bounds under extreme pitchSt", () => {
   const src = tone(440, 48000)
@@ -124,6 +139,20 @@ describe("tempo-following warp markers (120 -> 150 BPM mid-clip)", () => {
     for (const [a, b] of windows) expect(worstStep(l, a, Math.min(b, l.length))).toBeLessThan(0.08)
     expect(carrierSlope).toBeLessThan(0.01)
     expect(l.every(Number.isFinite)).toBe(true)
+  })
+  test("P1-review Blocker 3: linear tempo ramp inside clip is tracked (beat 2 accurate)", () => {
+    const H4 = sha("ramp-loop")
+    const rampMap: Score["tempoMap"] = [{ atTick: 0, bpm: 90, curve: "linear" }, { atTick: 2 * PPQ, bpm: 180 }]
+    const c = clip("c", H4, { tick: 0 }, { sourceEndFrame: 4 * (SR / 2), warp: { mode: "beats", targetTicks: 2 * PPQ } })
+    const sc = audioScore([c], { tempoMap: rampMap })
+    const sp = clipSpan(sc, c, SR, { frames: source.length, rate: SR })
+    const map = clipWarpMap(sc, c, SR, sp)
+    expect(map).toBeDefined()
+    const beat2 = scoreTickToFrame(PPQ, sc, SR) - scoreTickToFrame(0, sc, SR)
+    // Knot dst at src = half the source must sit near the true beat-2 frame (was ~78 ms off).
+    const mid = map!.reduce((best, k) => Math.abs(k.src - sp.srcTo / 2 + sp.srcFrom) < Math.abs(best.src - sp.srcTo / 2 + sp.srcFrom) ? k : best, map![0]!)
+    expect(beat2).toBeGreaterThan(0)
+    expect(Math.abs(mid.dst - beat2)).toBeLessThan(0.01 * SR)
   })
   test("explicit warpMarkers pin beats exactly (vocal mode, reinjected attacks)", () => {
     const marked = clip("c", H, { tick: 0 }, {

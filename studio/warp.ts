@@ -413,7 +413,9 @@ export function detectOnsets(chs: Float32Array[], sr: number): number[] {
 
 function beatsStretch(chs: Float32Array[], outLen: number, sr: number, map?: readonly Knot[]): Float32Array[] {
   const inLen = chs[0]!.length, ratio = outLen / inLen
-  const cuts = [0, ...detectOnsets(chs, sr).filter((o) => inLen - o >= 2 * WS_N), inLen]
+  // Map interior knots are cut points too: on onset-less audio they are the only ones.
+  const knots: number[] = map ? map.slice(1, -1).map((k) => k.src) : []
+  const cuts = [0, ...[...new Set<number>([...detectOnsets(chs, sr), ...knots])].sort((a: number, b: number) => a - b).filter((o: number) => o > 0 && o < inLen && inLen - o >= 2 * WS_N), inLen]
   const out = chs.map(() => new Float32Array(outLen))
   const ramp = 24
   for (let s = 0; s + 1 < cuts.length; s++) {
@@ -445,9 +447,19 @@ function normalizeMap(map: readonly Knot[] | undefined, inLen: number, outFrames
     if (k.src <= prevSrc || k.dst <= prevDst) throw Error("warp map knots must strictly increase")
     prevSrc = k.src; prevDst = k.dst
   }
+  // Anchor endpoints: a partial-range map would leave leading/trailing silence (or drop
+  // interior knots downstream), so extend it with boundary knots at the uniform ratio.
   const ratio = outFrames / inLen
-  const uniform = map.every((k) => Math.abs(k.dst - k.src * ratio) < 1.5)
-  return uniform ? undefined : map
+  let anchored: Knot[] = map.map((k) => ({ src: k.src, dst: k.dst }))
+  const first = map[0]!, last = map[map.length - 1]!
+  if (Math.abs(first.src) > 0.5 || Math.abs(first.dst) > 0.5 || Math.abs(last.src - inLen) > 0.5 || Math.abs(last.dst - outFrames) > 0.5) {
+    anchored = map.map((k) => ({ src: k.src, dst: k.dst }))
+    if (Math.abs(anchored[0]!.src) > 0.5 || Math.abs(anchored[0]!.dst) > 0.5) anchored.unshift({ src: 0, dst: 0 })
+    const tail = anchored[anchored.length - 1]!
+    if (Math.abs(tail.src - inLen) > 0.5 || Math.abs(tail.dst - outFrames) > 0.5) anchored.push({ src: inLen, dst: outFrames })
+  }
+  const uniform = anchored.every((k) => Math.abs(k.dst - k.src * ratio) < 1.5)
+  return uniform ? undefined : anchored
 }
 
 /** Warp interleaved-free planar PCM to exactly `req.outFrames` frames. Inputs are never mutated. */
@@ -490,10 +502,13 @@ export function warp(pcm: Float32Array[], sr: number, req: WarpRequest): Float32
     : mode === "beats" ? beatsStretch(pcm, mid, sr, stretchMap)
     : pvStretch(pcm, mid, mode === "poly", stretchMap, map !== undefined, sr)
   if (f === 1) return stretched.map((x) => fit(x, outFrames))
-  const shifted = map
-    ? stretched.map((x) => varispeedMapped(x, stretchMap!.map((k) => ({ src: k.dst, dst: Math.round((k.dst * outFrames) / mid) })), outFrames))
-    : stretched.map((x) => varispeed(x, f, outFrames))
-  return mode !== "beats" && req.formantPreserve ? formantCorrect(shifted, stretched, f, sr, mode === "poly") : shifted
+  // When the N11 clamp shrank `mid`, the final pitch resample must use the clamped factor:
+  // passing the unclamped `f` under-reads (trailing silence) or over-reads (truncation).
+  const effF = mid === midRaw ? f : mid / outFrames
+  // The mid -> outFrames resample is uniform even when a map is set (the map was already
+  // followed into `mid`), so a plain varispeed avoids per-knot table rebuilds / jitter.
+  const shifted = stretched.map((x) => varispeed(x, effF, outFrames))
+  return mode !== "beats" && req.formantPreserve ? formantCorrect(shifted, stretched, effF, sr, mode === "poly") : shifted
 }
 
 // Immutable content-addressed cache: callers must treat returned arrays as read-only.
