@@ -337,10 +337,12 @@ class Biq {
     this.curType = o.curType; this.srV = o.srV
     this.smHz.copyFrom(o.smHz); this.smQ.copyFrom(o.smQ); this.smG.copyFrom(o.smG)
   }
-  /** Clear delay-line state, keeping coefficients; snap smoothers to their target. */
+  /** Clear delay-line state; snap smoothers to targets and re-derive coeffs from them. */
   reset(): void {
     this.x1 = 0; this.x2 = 0; this.y1 = 0; this.y2 = 0
     this.smHz.snap(this.smHz.tgt); this.smQ.snap(this.smQ.tgt); this.smG.snap(this.smG.tgt)
+    this.evalCoeffs(this.curType, 2 ** this.smHz.tgt, 2 ** this.smQ.tgt, this.smG.tgt, this.srV, this.tmpC)
+    this.b0 = this.tmpC[0]!; this.b1 = this.tmpC[1]!; this.b2 = this.tmpC[2]!; this.a1 = this.tmpC[3]!; this.a2 = this.tmpC[4]!
   }
   writeState(out: Float64Array, o: number): number {
     out[o] = this.b0; out[o + 1] = this.b1; out[o + 2] = this.b2; out[o + 3] = this.a1; out[o + 4] = this.a2
@@ -597,6 +599,18 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
     reset() {
       for (const b of eqBiquads) b.reset()
       dEnv.fill(0); dRed.fill(0); dApplied.fill(NaN); tick = 0
+      // Dynamic bands: snap back to static configured gain (no post-reset ramp).
+      for (let i = 0; i < 8; i++) {
+        const type = str(p, `band${i + 1}Type`, "off")
+        if (type === "off" || num(p, `band${i + 1}DynRangeDb`, 0) <= 0) continue
+        const hz = num(p, `band${i + 1}Hz`, 1000), q = num(p, `band${i + 1}Q`, 0.707), gain = num(p, `band${i + 1}GainDb`, 0)
+        for (let slot = 0; slot < 2; slot++) {
+          const s0 = bandBiquads[i][0][slot]!, s1 = bandBiquads[i][1][slot]!
+          if (type === "tilt") { s0.set("lowShelf", hz, q, -gain / 2, sr); s1.set("highShelf", hz, q, gain / 2, sr) }
+          else if ((type === "hp" || type === "lp") && str(p, `band${i + 1}Slope`, "12") === "24") { s0.set(type, hz, 0.707, 0, sr); s1.set(type, hz, 0.707, 0, sr) }
+          else { s0.set(type === "bell" ? "bell" : type, hz, q, gain, sr) }
+        }
+      }
     },
     captureState() {
       const out = new Float64Array(eqBiquads.length * BIQ_STATE_LEN + 8 * 3 + 1)
@@ -616,8 +630,7 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
       dRed.set(s.subarray(o, o + 8)); o += 8
       dApplied.set(s.subarray(o, o + 8)); o += 8
       tick = s[o]!
-      snapInit = false // force re-refresh (re-ramp from restored coeffs) next block
-      appliedVersion = -1
+      readSnap(snapN, snapS); snapInit = true; appliedVersion = paramVersion
       for (let i = 0; i < 8; i++) {
         const type = str(p, `band${i + 1}Type`, "off")
         const live = type !== "off" && type !== "hp" && type !== "lp" && type !== "notch" && num(p, `band${i + 1}DynRangeDb`, 0) > 0
@@ -671,10 +684,11 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
           dApplied[d.i] = dRed[d.i]!
           const n = `band${d.i + 1}`, type = str(p, `${n}Type`, "off"), hz = num(p, `${n}Hz`, 1000),
             q = num(p, `${n}Q`, 0.707), gain = num(p, `${n}GainDb`, 0) - dRed[d.i]!
+          const dynFrames = sFr("band1GainDb") === 0 && options.smooth === "none" ? 0 : 16
           for (let slot = 0; slot < 2; slot++) {
             const s0 = bandBiquads[d.i]![0]![slot]!
-            if (type === "tilt") { s0.setSmoothed("lowShelf", hz, q, -gain / 2, sr, 16); bandBiquads[d.i]![1]![slot]!.setSmoothed("highShelf", hz, q, gain / 2, sr, 16) }
-            else s0.setSmoothed(type, hz, q, gain, sr, 16)
+            if (type === "tilt") { s0.setSmoothed("lowShelf", hz, q, -gain / 2, sr, dynFrames); bandBiquads[d.i]![1]![slot]!.setSmoothed("highShelf", hz, q, gain / 2, sr, dynFrames) }
+            else s0.setSmoothed(type, hz, q, gain, sr, dynFrames)
           }
         }
         let x = hp[0][0].run(l[i]!); let y = hp[0][1].run(r[i]!)
@@ -717,18 +731,22 @@ const compDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Bu
   const fMakeup = sFr("makeupDb"), fMix = sFr("mix")
   return {
     id: "stock.compressor", type: "stock.compressor", params: p, latency: 0,
-    reset: () => comp.reset(),
+    reset() {
+      comp.reset()
+      for (const sm of [smThr, smRatio, smKnee, smMakeup, smMix]) sm.snap(sm.tgt)
+    },
     process(l, r, ctx = {}) {
       let dirty = !snapInit
-      const vals = [num(p, "thresholdDbfs", -18), num(p, "ratio", 4), num(p, "kneeDb", 0),
-        num(p, "detectorHpHz", 0), num(p, "attackMs", 10), num(p, "releaseMs", 120)]
-      for (let k = 0; k < 6; k++) { if (snap[k] !== vals[k]) dirty = true; snap[k] = vals[k]! }
+      const vThr = num(p, "thresholdDbfs", -18), vRatio = num(p, "ratio", 4), vKnee = num(p, "kneeDb", 0)
+      const vDet = num(p, "detectorHpHz", 0), vAtk = num(p, "attackMs", 10), vRel = num(p, "releaseMs", 120)
+      if (snap[0] !== vThr || snap[1] !== vRatio || snap[2] !== vKnee || snap[3] !== vDet || snap[4] !== vAtk || snap[5] !== vRel) dirty = true
+      snap[0] = vThr; snap[1] = vRatio; snap[2] = vKnee; snap[3] = vDet; snap[4] = vAtk; snap[5] = vRel
       if (dirty) {
         snapInit = true
         paramVersion++
         if (paramVersion !== appliedVersion) { appliedVersion = paramVersion; comp.refresh(p, sr) }
       }
-      smThr.setTarget(vals[0]!, fThr); smRatio.setTarget(vals[1]!, fRatio); smKnee.setTarget(vals[2]!, fKnee)
+      smThr.setTarget(vThr, fThr); smRatio.setTarget(vRatio, fRatio); smKnee.setTarget(vKnee, fKnee)
       smMakeup.setTarget(num(p, "makeupDb", 0), fMakeup)
       smMix.setTarget(clamp(num(p, "mix", 1), 0, 1), fMix)
       const key = ctx.sidechain?.[0] ?? l
@@ -999,6 +1017,7 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
       ringL.fill(0); ringR.fill(0); rp = 0
       erLp.fill(0); dcX.fill(0); dcY.fill(0)
       cut[0].reset(); cut[1].reset(); hiCut[0].reset(); hiCut[1].reset()
+      for (const sm of [smMix, smWidth, smErMix, smDampDb]) sm.snap(sm.tgt)
     },
     process(l, r) {
       const decay = clamp(num(p, "decayS", 1.5), 0.05, 30)
@@ -1012,10 +1031,13 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
       // filtered and raw output, or resuming stale state, would click.
       const trackHiCut = highCut < 20000 || hiCutHz !== -1
       if (trackHiCut && highCut !== hiCutHz) {
-        const firstEngage = hiCutHz === -1 // snap initial setup; ramp later changes
+        const firstEngage = hiCutHz === -1
+        // First engagement from the 20000 default ramps over fHiCut in processWithParamEvents
+        // automation; a static build-time engagement snaps (bit-identical legacy path).
+        const frames = firstEngage ? (options.smooth === "none" ? 0 : fHiCut) : fHiCut
         hiCutHz = highCut
-        hiCut[0].setSmoothed("lp", highCut, 0.707, 0, sr, firstEngage ? 0 : fHiCut)
-        hiCut[1].setSmoothed("lp", highCut, 0.707, 0, sr, firstEngage ? 0 : fHiCut)
+        hiCut[0].setSmoothed("lp", highCut, 0.707, 0, sr, frames)
+        hiCut[1].setSmoothed("lp", highCut, 0.707, 0, sr, frames)
       }
       smMix.setTarget(clamp(num(p, "mix", 1), 0, 1), fMix)
       smWidth.setTarget(clamp(num(p, "width", 1), 0, 2), fWidth)
@@ -1049,8 +1071,9 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
           erTapR[j] = Math.round((ER_MS_R[j]! * sr * room) / 1000)
         }
       }
-      for (let o = 0; o < l.length; o += FDN_CH) {
-        const n = Math.min(FDN_CH, l.length - o)
+      for (let o = 0; o < l.length;) {
+        // While damping ramps, 1-sample chunks keep damp per-sample (split-invariant).
+        const n = smDampDb.active ? 1 : Math.min(FDN_CH, l.length - o)
         let damp = dampOf(smDampDb.cur)
         // pass 1: pre-delayed input -> mid/side, early reflections (damped + DC-blocked)
         for (let i = 0; i < n; i++) {
@@ -1091,6 +1114,7 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
           l[o + i] = dryL * (1 - mix) + mix * (m + sd)
           r[o + i] = dryR * (1 - mix) + mix * (m - sd)
         }
+        o += n
       }
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 20) + num(p, "decayS", 1.5) * 1000 }),
@@ -1177,6 +1201,8 @@ const satDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Bui
       for (const b of dry) b.fill(0)
       for (const b of wet) b.fill(0)
       for (const list of [up2, dn2, upA, upB, dnA, dnB]) for (const h of list) h.reset()
+      for (const sm of [smDrive, smOut, smMix, smToneHz]) sm.snap(sm.tgt)
+      normCacheKey = NaN
     },
     process(l, r) {
       smDrive.setTarget(clamp(num(p, "driveDb", 6), -12, 24), fDrive)
@@ -1391,6 +1417,7 @@ interface SynthVoice extends Gesture, AllocatedVoice {
   lastCut: number
   lastQ: number
   lastStage: string
+  lastLp24: boolean
   /** Log-domain smoothers: log2(cutoffHz), log2(q). */
   cutSm: Smoother
   qSm: Smoother
@@ -1588,87 +1615,7 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         }
         exprA[i] = exprV; modA[i] = modV; susA[i] = sustainOn ? 1 : 0; bendA[i] = bendV
       }
-      for (const ev of ctx.events ?? []) {
-        if (!isNoteEvent(ev)) continue
-        const start = Math.round(ev.offset)
-        if (start >= l.length) continue
-        const dur = Math.max(0, Math.round(ev.durationFrames))
-        const age = Math.max(0, -start) // note began in an earlier block: pre-roll it
-        const f0 = noteHz(ev.pitch)
-        const velNorm = clamp(ev.velocity, 1, 127) / 127
-        const ua = takeUnisonArrays(unison)
-        const { detune, panL, panR, ph1, ph2 } = ua
-        for (let u = 0; u < unison; u++) {
-          const pos = unison > 1 ? (u / (unison - 1)) * 2 - 1 : 0
-          detune[u] = unison > 1 ? 2 ** ((((u / (unison - 1)) - 0.5) * unisonDetune) / 1200) : 1
-          if (unisonSpread > 0 && unison > 1) {
-            const angle = ((pos * unisonSpread) + 1) * (Math.PI / 4)
-            panL[u] = Math.SQRT2 * Math.cos(angle)
-            panR[u] = Math.SQRT2 * Math.sin(angle)
-          } else {
-            panL[u] = 1; panR[u] = 1
-          }
-          // Seeded per-voice phase offset: chord attacks don't comb-filter on
-          // phase-locked unison voices, and the result stays 100% deterministic.
-          const phaseOff = unisonPhaseOffset(unisonPhaseSeed, u)
-          ph1[u] = ((age * f0 * detune[u]!) / sr + phaseOff) % 1
-          ph2[u] = ((age * f0 * detune[u]! * osc2Ratio) / sr + phaseOff) % 1
-        }
-        const aF = Math.max(0, num(p, "attackS", 0.01) * sr)
-        const dF = Math.max(0, num(p, "decayS", 0.1) * sr)
-        const sus = clamp(num(p, "sustain", 0.7), 0, 1)
-        const rF = Math.max(0, num(p, "releaseS", 0.3) * sr)
-        const fA = Math.max(0, num(p, "filterAttackS", 0) * sr)
-        const fD = Math.max(0, num(p, "filterDecayS", 0.1) * sr)
-        const fSus = clamp(num(p, "filterSustain", 0), 0, 1)
-        const fR = Math.max(0, num(p, "filterReleaseS", 0.2) * sr)
-        // Legato: glide from the sounding note and hold its envelope at sustain instead of re-attacking.
-        let legatoFrom: SynthVoice | undefined
-        if (ev.legato) {
-          for (let k = voices.length - 1; k >= 0; k--) {
-            const pv = voices[k]!
-            const pvAge = pv.age + start - pv.start
-            if (pvAge < pv.dur) { legatoFrom = pv; pv.dur = Math.max(0, pvAge); pv.rF = Math.min(pv.rF, 0.005 * sr); pv.life = pv.dur + pv.rF; break }
-          }
-        }
-        const velFactor = velCutoff !== 0 ? 2 ** ((velCutoff * (velNorm - 1)) / 1200) : 1
-        const velCut = clamp(cutoff * velFactor, 20, sr * 0.49)
-        const glideTau = legatoFrom ? Math.max(tau, 0.03 * sr) : tau
-        const v: SynthVoice = {
-          bendCents: ev.bendCents, expression: ev.expression,
-          start, age, life: 0,
-          dur, amp: velNorm ** 2, velNorm,
-          f0, fg: glideTau >= 1 && lastHz > 0 ? lastHz : f0,
-          tau: glideTau >= 1 ? glideTau : 0,
-          aF: legatoFrom ? 0 : aF, dF: legatoFrom ? 0 : dF, sus, rF, fA, fD, fSus, fR,
-          ph1, ph2, phSub: ((age * f0 * 0.5) / sr) % 1,
-          detune, panL, panR,
-          lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (start + 1)) >>> 0,
-          lfoHold: ((0x9e3779b9 ^ (start + 1)) >>> 0) / 2147483648 - 1,
-          filtL: new Biq(stageType, velCut, q, 0, sr),
-          filtR: new Biq(stageType, velCut, q, 0, sr),
-          filt2L: new Biq("lp", velCut, q, 0, sr),
-          filt2R: new Biq("lp", velCut, q, 0, sr),
-          velFactor, lastCut: velCut, lastQ: q, lastStage: stageType,
-          cutSm: new Smoother(Math.log2(velCut)), qSm: new Smoother(Math.log2(q)),
-          key: ev.pitch, tune: 0, gl: 1, gr: 1, modPhase: 0, pend: [], pi: 0,
-          born: frame + start, order: order++, level: 0, releasing: false,
-          lastL: 0, lastR: 0, choking: false,
-        }
-        v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
-        const victim = allocator.steal(voices, undefined, v.born)
-        if (victim) {
-          victim.choking = true
-          declick.fold(victim.lastL, victim.lastR, victim.born)
-          voices.splice(voices.indexOf(victim), 1)
-        }
-        voices.push(v)
-        lastHz = f0
-      }
-      voiceSteals += allocator.stolenVoices
-      // Per-note expression (tuning, pan): applied at the note start, else timed within this block.
-      for (const ev of ctx.events ?? []) {
-        if (!("expr" in ev)) continue
+      const applyExpr = (ev: Extract<DeviceEvent, { expr: NoteExpressionKind }>): void => {
         for (let k = voices.length - 1; k >= 0; k--) {
           const v = voices[k]!
           if (v.key !== ev.key || v.start > ev.offset) continue
@@ -1677,14 +1624,19 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           break
         }
       }
-      const keep: SynthVoice[] = []
-      for (const v of voices) {
-        const voiceUnison = v.ph1.length
-        const unisonNorm = voiceUnison > 1 ? 1 / Math.sqrt(voiceUnison) : 1
-        let age = v.age
-        for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
+      const pruneDead = (): void => {
+        const keep: SynthVoice[] = []
+        for (const v of voices) { if (v.age < v.life) keep.push(v); else releaseUnisonArrays(v) }
+        voices = keep
+      }
+      const render = (a: number, b: number): void => {
+        for (const v of voices) {
+          const voiceUnison = v.ph1.length
+          const unisonNorm = voiceUnison > 1 ? 1 / Math.sqrt(voiceUnison) : 1
+          let age = v.age
+          for (let i = Math.max(a, v.start); i < b; i++, age++) {
           // CC64: a note reaching note-off with the pedal down keeps sounding until the pedal lifts.
-          if (susA[i] && !v.choking && age + 1 >= v.dur && age <= v.dur + 1) {
+          if (susA[i] && age + 1 >= v.dur && age <= v.dur + 1) {
             v.dur = age + 2
             v.life = v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0)
           }
@@ -1735,8 +1687,8 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
             v.qSm.setTarget(Math.log2(q), fQ)
             const cutCur = 2 ** v.cutSm.next()
             const qCur = 2 ** v.qSm.next()
-            if (cutCur !== v.lastCut || qCur !== v.lastQ || stageType !== v.lastStage) {
-              v.lastCut = cutCur; v.lastQ = qCur; v.lastStage = stageType
+            if (cutCur !== v.lastCut || qCur !== v.lastQ || stageType !== v.lastStage || lp24 !== v.lastLp24) {
+              v.lastCut = cutCur; v.lastQ = qCur; v.lastStage = stageType; v.lastLp24 = lp24
               v.filtL.set(stageType, cutCur, qCur, 0, sr)
               v.filtR.copyCoeffsFrom(v.filtL)
               if (lp24) { v.filt2L.set("lp", cutCur, qCur, 0, sr); v.filt2R.copyCoeffsFrom(v.filt2L) }
@@ -1778,15 +1730,88 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           const outR = (lp24 ? v.filt2R.run(fr) : fr) * env * v.gr
           v.lastL = outL; v.lastR = outR
           l[i] += outL; r[i] += outR
+          }
+          v.age = age; v.start = 0; v.pend.length = 0; v.pi = 0
         }
-        v.age = age
-        v.start = 0
-        v.pend.length = 0; v.pi = 0
-        if (age < v.life) keep.push(v)
-        else releaseUnisonArrays(v)
+        for (let i = a; i < b; i++) declick.apply(frame, i, l, r)
       }
-      voices = keep
-      for (let i = 0; i < frames; i++) declick.apply(frame, i, l, r)
+      const spawnSynth = (ev: NoteEvent): void => {
+        const start = Math.round(ev.offset)
+        if (start >= l.length) return
+        const dur = Math.max(0, Math.round(ev.durationFrames))
+        const age = Math.max(0, -start)
+        const f0 = noteHz(ev.pitch)
+        const velNorm = clamp(ev.velocity, 1, 127) / 127
+        const ua = takeUnisonArrays(unison)
+        const { detune, panL, panR, ph1, ph2 } = ua
+        for (let u = 0; u < unison; u++) {
+          const pos = unison > 1 ? (u / (unison - 1)) * 2 - 1 : 0
+          detune[u] = unison > 1 ? 2 ** ((((u / (unison - 1)) - 0.5) * unisonDetune) / 1200) : 1
+          if (unisonSpread > 0 && unison > 1) {
+            const angle = ((pos * unisonSpread) + 1) * (Math.PI / 4)
+            panL[u] = Math.SQRT2 * Math.cos(angle)
+            panR[u] = Math.SQRT2 * Math.sin(angle)
+          } else { panL[u] = 1; panR[u] = 1 }
+          const phaseOff = unisonPhaseOffset(unisonPhaseSeed, u)
+          ph1[u] = ((age * f0 * detune[u]!) / sr + phaseOff) % 1
+          ph2[u] = ((age * f0 * detune[u]! * osc2Ratio) / sr + phaseOff) % 1
+        }
+        const aF = Math.max(0, num(p, "attackS", 0.01) * sr)
+        const dF = Math.max(0, num(p, "decayS", 0.1) * sr)
+        const sus = clamp(num(p, "sustain", 0.7), 0, 1)
+        const rF = Math.max(0, num(p, "releaseS", 0.3) * sr)
+        const fA = Math.max(0, num(p, "filterAttackS", 0) * sr)
+        const fD = Math.max(0, num(p, "filterDecayS", 0.1) * sr)
+        const fSus = clamp(num(p, "filterSustain", 0), 0, 1)
+        const fR = Math.max(0, num(p, "filterReleaseS", 0.2) * sr)
+        let legatoFrom: SynthVoice | undefined
+        if (ev.legato) {
+          for (let k = voices.length - 1; k >= 0; k--) {
+            const pv = voices[k]!
+            const pvAge = pv.age + start - pv.start
+            if (pvAge < pv.dur) { legatoFrom = pv; pv.dur = Math.max(0, pvAge); pv.rF = Math.min(pv.rF, 0.005 * sr); pv.life = pv.dur + pv.rF; break }
+          }
+        }
+        const velFactor = velCutoff !== 0 ? 2 ** ((velCutoff * (velNorm - 1)) / 1200) : 1
+        const velCut = clamp(cutoff * velFactor, 20, sr * 0.49)
+        const glideTau = legatoFrom ? Math.max(tau, 0.03 * sr) : tau
+        const v: SynthVoice = {
+          bendCents: ev.bendCents, expression: ev.expression,
+          start, age, life: 0, dur, amp: velNorm ** 2, velNorm, f0,
+          fg: glideTau >= 1 && lastHz > 0 ? lastHz : f0, tau: glideTau >= 1 ? glideTau : 0,
+          aF: legatoFrom ? 0 : aF, dF: legatoFrom ? 0 : dF, sus, rF, fA, fD, fSus, fR,
+          ph1, ph2, phSub: ((age * f0 * 0.5) / sr) % 1, detune, panL, panR,
+          lfoPhase: 0, lfoSeed: (0x9e3779b9 ^ (start + 1)) >>> 0,
+          lfoHold: ((0x9e3779b9 ^ (start + 1)) >>> 0) / 2147483648 - 1,
+          filtL: new Biq(stageType, velCut, q, 0, sr), filtR: new Biq(stageType, velCut, q, 0, sr),
+          filt2L: new Biq("lp", velCut, q, 0, sr), filt2R: new Biq("lp", velCut, q, 0, sr),
+          velFactor, lastCut: velCut, lastQ: q, lastStage: stageType, lastLp24: lp24,
+          cutSm: new Smoother(Math.log2(velCut)), qSm: new Smoother(Math.log2(q)),
+          key: ev.pitch, tune: 0, gl: 1, gr: 1, modPhase: 0, pend: [], pi: 0,
+          born: frame + start, order: order++, level: 0, releasing: false,
+          lastL: 0, lastR: 0, choking: false,
+        }
+        v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
+        const victim = allocator.steal(voices, undefined, v.born)
+        if (victim) {
+          declick.fold(victim.lastL, victim.lastR, frame + start)
+          voices.splice(voices.indexOf(victim), 1)
+          releaseUnisonArrays(victim)
+          voiceSteals++
+        }
+        voices.push(v)
+        lastHz = f0
+      }
+      let cur = 0
+      for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev) && !("expr" in ev)) continue
+        const off = Math.max(0, Math.min(l.length, Math.round(ev.offset)))
+        if (off > cur) { render(cur, off); cur = off }
+        if (isNoteEvent(ev)) spawnSynth(ev)
+        else applyExpr(ev)
+      }
+      render(cur, l.length)
+      pruneDead()
       frame += frames
     },
     telemetry: () => ({ voices: voices.length, voiceSteals }),
@@ -1824,10 +1849,10 @@ const drumDevice = (p: Params, sr: number): Built => {
       const dec = Math.max(pdF, bodyF, ndF)
       const life = Math.max(8, Math.ceil(3 * dec)) + 1
       const allocator = new VoiceAllocator(voiceCap(p, 64))
-      for (const ev of ctx.events ?? []) {
-        if (!isNoteEvent(ev)) continue
+      const clapTau = Math.max(1, 0.008 * sr)
+      const spawnDrum = (ev: NoteEvent): void => {
         const start = Math.round(ev.offset)
-        if (start >= l.length) continue
+        if (start >= l.length) return
         const age = Math.max(0, -start)
         const velNorm = clamp(ev.velocity, 1, 127) / 127
         const mode = str(p, "mode", "kick")
@@ -1840,28 +1865,28 @@ const drumDevice = (p: Params, sr: number): Built => {
             phases[k] = ((age * base * DRUM_HAT_RATIOS[k]!) / sr) % 1
         }
         const tone = toneHz > 0 ? new Biq("bp", toneHz, 1.2, 0, sr) : null
-        voices.push({
+        const nv: DrumVoice = {
           start, age, life, f0, amp: velNorm, ph: ((age * f0) / sr) % 1,
           bendCents: ev.bendCents, expression: ev.expression,
           mode, phases, tone, velNorm, noiseSeed: nextSeed,
           born: frame + start, order: order++, level: 0, releasing: false, lastL: 0, lastR: 0,
-        })
-        const victim = allocator.steal(voices, undefined, voices[voices.length - 1]!.born)
-        if (victim) {
-          declick.fold(victim.lastL, victim.lastR, victim.born)
-          voices.splice(voices.indexOf(victim), 1)
         }
+        const victim = allocator.steal(voices, undefined, nv.born)
+        if (victim) {
+          declick.fold(victim.lastL, victim.lastR, frame + start)
+          voices.splice(voices.indexOf(victim), 1)
+          voiceSteals++
+        }
+        voices.push(nv)
         nextSeed = (nextSeed + 0x9e3779b9) >>> 0
       }
-      voiceSteals += allocator.stolenVoices
-      const keep: DrumVoice[] = []
-      const clapTau = Math.max(1, 0.008 * sr)
+      const render = (a: number, b: number): void => {
       for (const v of voices) {
         let age = v.age
         const decayScale = velDecay !== 0 ? Math.max(0.05, 1 + velDecay * (v.velNorm - 1)) : 1
         const bF = bodyF * decayScale
         const nF = ndF * decayScale
-        for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
+        for (let i = Math.max(a, v.start); i < b; i++, age++) {
           if (age >= v.life) break
           v.noiseSeed = (Math.imul(v.noiseSeed, 1664525) + 1013904223) >>> 0
           const n = v.noiseSeed / 2147483648 - 1
@@ -1899,13 +1924,20 @@ const drumDevice = (p: Params, sr: number): Built => {
           v.level = Math.abs(s)
           v.lastL = s; v.lastR = s
           l[i] += s; r[i] += s
-        }
-        v.age = age
-        v.start = 0
-        if (age < v.life) keep.push(v)
+          }
+        v.age = age; v.start = 0
       }
-      voices = keep
-      for (let i = 0; i < l.length; i++) declick.apply(frame, i, l, r)
+      for (let i = a; i < b; i++) declick.apply(frame, i, l, r)
+      }
+      let cur = 0
+      for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
+        const off = Math.max(0, Math.min(l.length, Math.round(ev.offset)))
+        if (off > cur) { render(cur, off); cur = off }
+        spawnDrum(ev)
+      }
+      render(cur, l.length)
+      voices = voices.filter((v) => v.age < v.life)
       frame += l.length
     },
     telemetry: () => ({ voices: voices.length, voiceSteals }),
@@ -1958,10 +1990,9 @@ const samplerDevice = (p: Params, sr: number): Built => {
       const loopStart = clamp(Math.round((loopStartMs * sr) / 1000), startFrame, Math.max(startFrame, loopEnd - 1))
       const loopLen = loopEnd - loopStart
       const mod = (v: number, m: number): number => ((v % m) + m) % m
-      for (const ev of ctx.events ?? []) {
-        if (!isNoteEvent(ev)) continue
+      const spawnSampler = (ev: NoteEvent): void => {
         const start = Math.round(ev.offset)
-        if (start >= l.length) continue
+        if (start >= l.length) return
         if (group > 0) for (const w of voices)
           w.life = Math.min(w.life, w.age + Math.max(0, start - w.start))
         const age = Math.max(0, -start)
@@ -1998,33 +2029,42 @@ const samplerDevice = (p: Params, sr: number): Built => {
         } else {
           life = 1
         }
-        voices.push({
+        const nv: SamplerVoice = {
           start, age, life, pos, speed, amp, aF,
           bendCents: ev.bendCents, expression: ev.expression,
           dur: Math.max(0, Math.round(ev.durationFrames)), rF, dir, loop,
           loopStart, loopEnd, startFrame, endFrame, gain, enteredLoop,
           born: frame + start, order: order++, level: 0, releasing: false, lastL: 0, lastR: 0,
-        })
-        const victim = allocator.steal(voices, undefined, voices[voices.length - 1]!.born)
-        if (victim) {
-          declick.fold(victim.lastL, victim.lastR, victim.born)
-          voices.splice(voices.indexOf(victim), 1)
         }
+        const victim = allocator.steal(voices, undefined, nv.born)
+        if (victim) {
+          declick.fold(victim.lastL, victim.lastR, frame + start)
+          voices.splice(voices.indexOf(victim), 1)
+          voiceSteals++
+        }
+        voices.push(nv)
       }
-      voiceSteals += allocator.stolenVoices
       if (!buf || buf.length === 0) {
-        for (let k = 0; k < n0; k++) voices[k]!.age += l.length // no sample this block: in-flight voices age
+        // No sample: in-flight voices age by the whole block; new spawns discarded.
+        for (const v of voices.slice(0, n0)) v.age += l.length
+        let cur = 0
+        for (const ev of ctx.events ?? []) {
+          if (!isNoteEvent(ev)) continue
+          const off = Math.max(0, Math.min(l.length, Math.round(ev.offset)))
+          if (off > cur) { for (let i = cur; i < off; i++) declick.apply(frame, i, l, r); cur = off }
+          spawnSampler(ev)
+        }
+        for (let i = cur; i < l.length; i++) declick.apply(frame, i, l, r)
         voices = voices.slice(0, n0).filter((v) => v.age < v.life)
-        for (let i = 0; i < l.length; i++) declick.apply(frame, i, l, r)
         frame += l.length
         return
       }
       const rbuf = right ?? buf
-      const keep: SamplerVoice[] = []
+      const render = (a: number, b: number): void => {
       for (const v of voices) {
         let age = v.age
         const len = v.loopEnd - v.loopStart
-        for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
+        for (let i = Math.max(a, v.start); i < b; i++, age++) {
           if (age >= v.life) break
           if (v.loop && len > 1) {
             if (v.dir > 0) {
@@ -2065,13 +2105,20 @@ const samplerDevice = (p: Params, sr: number): Built => {
           v.lastL = outL; v.lastR = outR
           l[i] += outL; r[i] += outR
           v.pos += v.dir * v.speed * tuning(v, age)
-        }
-        v.age = age
-        v.start = 0
-        if (age < v.life) keep.push(v)
+          }
+        v.age = age; v.start = 0
       }
-      voices = keep
-      for (let i = 0; i < l.length; i++) declick.apply(frame, i, l, r)
+      for (let i = a; i < b; i++) declick.apply(frame, i, l, r)
+      }
+      let cur = 0
+      for (const ev of ctx.events ?? []) {
+        if (!isNoteEvent(ev)) continue
+        const off = Math.max(0, Math.min(l.length, Math.round(ev.offset)))
+        if (off > cur) { render(cur, off); cur = off }
+        spawnSampler(ev)
+      }
+      render(cur, l.length)
+      voices = voices.filter((v) => v.age < v.life)
       frame += l.length
     },
     telemetry: () => ({ voices: voices.length, voiceSteals }),
@@ -2649,7 +2696,11 @@ const filterDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
   let lfoPh = 0
   return {
     id: "stock.filter", type: "stock.filter", params: p, latency: 0,
-    reset() { for (const b of [bL[0]!, bL[1]!, bR[0]!, bR[1]!]) b.reset(); lfoPh = 0 },
+    reset() {
+      for (const b of [bL[0]!, bL[1]!, bR[0]!, bR[1]!]) b.reset(); lfoPh = 0
+      for (const sm of [smCut, smQ, smDrive, smMix]) sm.snap(sm.tgt)
+      appliedCut = NaN; appliedQ = NaN; appliedMode = ""; appliedLp24 = false
+    },
     captureState() {
       const out = new Float64Array(4 * BIQ_STATE_LEN + 4 * 4 + 1)
       let o = 0
@@ -3120,7 +3171,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
     if (v.stage === 3 && sustain < 1 && dN <= 0) v.env = sustain
     const victim = allocator.steal(voices, (w) => w.chokeStep === 0, atFrame)
     if (victim) {
-      declick.fold(victim.lastL, victim.lastR, victim.born)
+      declick.fold(victim.lastL, victim.lastR, atFrame)
       voices.splice(voices.indexOf(victim), 1)
       voiceSteals++
     }

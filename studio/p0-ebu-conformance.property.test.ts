@@ -154,6 +154,14 @@ describe("EBU Tech 3341 / BS.1770 integrated loudness calibration", () => {
     expect(Math.abs(measuredLufs(sig, 48000) - -20)).toBeLessThanOrEqual(0.1)
   })
 
+  test("relative gate -10 LU keeps both segments in alternating -20/-26 LUFS", () => {
+    // -26 LUFS is 6 LU under -20, inside the -10 LU relative gate, so the
+    // gated result is the energy mean of both segments (~-22.8 LUFS).
+    const sig = stereoSequence(48000, [[-20, 20], [-26, 20], [-20, 20], [-26, 20]])
+    const expected = 10 * Math.log10((10 ** (-20 / 10) + 10 ** (-26 / 10)) / 2)
+    expect(Math.abs(measuredLufs(sig, 48000) - expected)).toBeLessThanOrEqual(0.2)
+  })
+
   test("gating ignores digital silence between -23 LUFS segments", () => {
     const sig = stereoSequence(48000, [[-23, 20], [-200, 20], [-23, 20], [-200, 20]])
     expect(Math.abs(measuredLufs(sig, 48000) - -23)).toBeLessThanOrEqual(0.1)

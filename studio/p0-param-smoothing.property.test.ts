@@ -122,6 +122,24 @@ describe("stock.eq bell smoothing (G4)", () => {
   })
 })
 
+describe("B3 Biq.reset mid-ramp", () => {
+  test("reset during bell ramp settles at target +12 dB, not frozen mid-ramp", () => {
+    const dev = createDevice("stock.eq", { bellHz: 1000, bellQ: 1, bellGainDb: 0 }, SR)
+    const [l0, r0] = sineSeg(0, 10, 1000)
+    dev.process(l0, r0)
+    dev.setParam("bellGainDb", 12)
+    const [l1, r1] = sineSeg(10, 10, 1000)
+    dev.process(l1, r1)
+    dev.reset!()
+    const [l2, r2] = sineSeg(20, 9600, 1000)
+    dev.process(l2, r2)
+    dev.dispose?.()
+    const amp = sineAmp(l2.slice(9600 - 3072), 20 + 9600 - 3072, 1000, 3072)
+    const errDb = Math.abs(20 * Math.log10(amp / (0.5 * db(12))))
+    expect(errDb, `B3 settle err ${errDb} dB`).toBeLessThan(0.05)
+  })
+})
+
 describe("RBJ symmetric bell (F4)", () => {
   test("+6 dB then -6 dB bells cancel below -100 dB residual", () => {
     const n = 96000
@@ -253,5 +271,69 @@ describe("stock.synth filter smoothing (S2)", () => {
     // worse than the snapped coefficients, and stays finite/bounded.
     expect(Number.isFinite(smooth)).toBe(true)
     expect(smooth).toBeLessThanOrEqual(snap * 1.05)
+  })
+  test("B6 lp -> lp24 switch retunes filt2 (matches native lp24 HF)", () => {
+    const run = (ref: boolean): number => {
+      const dev = createDevice("stock.synth", {
+        waveform: "saw", cutoffHz: 200, resonance: 0.2, filterMode: ref ? "lp24" : "lp",
+        attackS: 0.005, decayS: 0.1, sustain: 0.9, releaseS: 0.1,
+      }, SR)
+      const n1 = 4800, n2 = 9600
+      const l = new Float32Array(n1 + n2), r = new Float32Array(n1 + n2)
+      dev.process(l.subarray(0, n1), r.subarray(0, n1), {
+        events: [{ offset: 0, pitch: 69, velocity: 110, durationFrames: n1 + n2 }],
+      })
+      if (!ref) { dev.setParam("cutoffHz", 8000); dev.setParam("filterMode", 3) }
+      else dev.setParam("cutoffHz", 8000)
+      dev.process(l.subarray(n1), r.subarray(n1))
+      dev.dispose?.()
+      let e = 0
+      for (let i = n1 + n2 - 4800 + 1; i < n1 + n2; i++) { const d = l[i]! - l[i - 1]!; e += d * d }
+      return e
+    }
+    const switched = run(false), native = run(true)
+    expect(switched, `B6 switched HF ${switched} vs native ${native}`).toBeGreaterThan(native * 0.5)
+    expect(switched).toBeLessThan(native * 2)
+  })
+})
+
+describe("B5/B7 block-split + restore parity", () => {
+  test("B5 eq restoreState continues mid-ramp dynamics bit-exactly", () => {
+    const params = { band1Type: "bell", band1Hz: 1000, band1Q: 0.707, band1GainDb: 6, band1DynRangeDb: 12, band1DynThresholdDb: -30 }
+    const a = createDevice("stock.eq", { ...params }, SR)
+    const N = 24576 + 1024
+    const inp: [Float32Array, Float32Array] = [new Float32Array(N), new Float32Array(N)]
+    for (let i = 0; i < N; i++) { const v = 0.5 * Math.sin((2 * Math.PI * 1000 * i) / SR); inp[0][i] = v; inp[1][i] = v }
+    const outA: [Float32Array, Float32Array] = [Float32Array.from(inp[0]), Float32Array.from(inp[1])]
+    a.process(outA[0].subarray(0, 24576), outA[1].subarray(0, 24576))
+    const snap = a.captureState!()
+    a.process(outA[0].subarray(24576), outA[1].subarray(24576))
+    a.dispose?.()
+    const b = createDevice("stock.eq", { ...params }, SR)
+    b.restoreState!(snap)
+    const outB0 = Float32Array.from(inp[0].subarray(24576)), outB1 = Float32Array.from(inp[1].subarray(24576))
+    b.process(outB0, outB1)
+    b.dispose?.()
+    let m = 0
+    for (let i = 0; i < 1024; i++) m = Math.max(m, Math.abs(outA[0][24576 + i]! - outB0[i]!), Math.abs(outA[1][24576 + i]! - outB1[i]!))
+    expect(m, `B5 maxDiff ${m}`).toBe(0)
+  })
+  test("B7 reverb dampingDb 1-frame vs 256-frame splits identical", () => {
+    const run = (split: number): Float32Array => {
+      const dev = createDevice("stock.reverb", { dampingDb: 0, erMix: 0, roomSize: 0.5, mix: 1 }, SR)
+      const N = 8192
+      const l = new Float32Array(N), r = new Float32Array(N)
+      for (let i = 0; i < N; i++) { const v = 0.5 * Math.sin((2 * Math.PI * 440 * i) / SR) + 0.3 * Math.sin((2 * Math.PI * 3000 * i) / SR); l[i] = v; r[i] = v }
+      dev.process(l.subarray(0, 256), r.subarray(0, 256))
+      dev.setParam("dampingDb", 24)
+      let o = 256
+      while (o < N) { const n = Math.min(split, N - o); dev.process(l.subarray(o, o + n), r.subarray(o, o + n)); o += n }
+      dev.dispose?.()
+      return l
+    }
+    const a = run(1), b = run(256)
+    let m = 0
+    for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i]! - b[i]!))
+    expect(m, `B7 maxDiff ${m}`).toBeLessThanOrEqual(1e-6)
   })
 })

@@ -1880,6 +1880,17 @@ async function runRender(
         }
       }
     }
+    // Contain: downstream nodes fed by a faulted node carry the zeroed dropout;
+    // propagate faultedNodes transitively along active edges and skip those.
+    if (faultedNodes.size > 0) {
+      const reach = new Set(faultedNodes)
+      let grew = true
+      while (grew) {
+        grew = false
+        for (const e of graph.edges) if (e.active && reach.has(e.from) && !reach.has(e.to)) { reach.add(e.to); grew = true }
+      }
+      for (const id of [...pending.keys()]) if (reach.has(id)) pending.delete(id)
+    }
     for (const [id, pair] of pending) {
       const key = keys.get(id)!
       const nMap = nodeTelemetryAcc.get(id)
@@ -2239,10 +2250,12 @@ export function localCeilingTrim(
   for (const r of merged) {
     const [a, b] = span(r)
     const at = Math.max(0, a - ramp)
+    // Anchor to the unclipped ramp start so a near-frame-0 dip keeps C1 slope.
+    const attackStart = a - ramp
     const rel = Math.min(n - 1, b + ramp)
     for (let i = a; i <= b; i++) gain[i] = r.gain
     for (let i = at; i < a; i++)
-      gain[i] = 1 - (1 - r.gain) * (0.5 - 0.5 * Math.cos((Math.PI * (i - at)) / ramp))
+      gain[i] = 1 - (1 - r.gain) * (0.5 - 0.5 * Math.cos((Math.PI * (i - attackStart)) / ramp))
     for (let i = b + 1; i <= rel; i++)
       gain[i] = r.gain + (1 - r.gain) * (0.5 - 0.5 * Math.cos((Math.PI * (i - b)) / ramp))
     if (r.gain < trimGain) trimGain = r.gain
@@ -2254,9 +2267,10 @@ export function localCeilingTrim(
   let tp = truePeakAmplitude(ch)
   for (let k = 0; k < 4 && tp > target; k++) {
     const s = windowGain(tp, ceilingDb)
+    if (s === 1) break
     for (const x of ch) for (let i = 0; i < n; i++) x[i] = x[i]! * s
     for (let i = 0; i < n; i++) gain[i] = gain[i]! * s
-    if (s < trimGain) trimGain = s
+    trimGain *= s
     tp = truePeakAmplitude(ch)
   }
   return { gain, trimGain }

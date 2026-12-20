@@ -121,10 +121,51 @@ describe("P0 voice cap", () => {
     const { l } = render("stock.synth", {
       maxVoices: 2, waveform: "sine", attackS: 0, decayS: 0.1, sustain: 1, releaseS: 0.2, cutoffHz: 8000,
     }, hits, 900)
-    // The third note steals the oldest equal-level voice. Its last sample is folded into
-    // a 4 ms exponential de-click tail, so the local sample slope stays far below a hard cut.
+    // Victim (note 0) sounded right up to the steal frame; its last sample folds
+    // into a 4 ms exponential de-click tail, so the local slope stays smooth.
+    let pre = 0
+    for (let i = 150; i < 160; i++) pre = Math.max(pre, Math.abs(l[i]!))
+    expect(pre).toBeGreaterThan(0.05)
     let step = 0
     for (let i = 161; i < 160 + FADE_FRAMES; i++) step = Math.max(step, Math.abs(l[i]! - l[i - 1]!))
     expect(step).toBeLessThan(0.02)
+    // Block-size invariance under stealing: 64 vs 256 vs 512 identical.
+    const a = render("stock.synth", { maxVoices: 2, waveform: "sine", attackS: 0, decayS: 0.1, sustain: 1, releaseS: 0.2, cutoffHz: 8000 }, hits, 900, [64])
+    const b = render("stock.synth", { maxVoices: 2, waveform: "sine", attackS: 0, decayS: 0.1, sustain: 1, releaseS: 0.2, cutoffHz: 8000 }, hits, 900, [256])
+    const c = render("stock.synth", { maxVoices: 2, waveform: "sine", attackS: 0, decayS: 0.1, sustain: 1, releaseS: 0.2, cutoffHz: 8000 }, hits, 900, [512])
+    expect(maxDiff(a.l, b.l)).toBe(0)
+    expect(maxDiff(a.l, c.l)).toBe(0)
+    expect(maxDiff(a.r, b.r)).toBe(0)
+    expect(maxDiff(a.r, c.r)).toBe(0)
+  })
+
+  test("maxVoices 1 sounds and N === maxVoices never steals (drum/sampler B1)", () => {
+    for (const type of ["stock.drum", "stock.sampler"]) {
+      const one = render(type, { maxVoices: 1 }, [{ at: 0, pitch: 60, velocity: 100, dur: 900 }], 900)
+      let peak = 0
+      for (const v of one.l) peak = Math.max(peak, Math.abs(v))
+      expect(peak, `${type} maxVoices=1 peak`).toBeGreaterThan(0)
+      expect(one.dev.telemetry().voiceSteals ?? 0, `${type} steals`).toBe(0)
+      const exact = render(type, { maxVoices: 4 }, overlapping(4, 3), 900)
+      expect(exact.dev.telemetry().voiceSteals ?? 0, `${type} N===cap steals`).toBe(0)
+      expect(exact.dev.telemetry().voices ?? 0, `${type} N===cap voices`).toBe(4)
+    }
+  })
+
+  test("drum/sampler stealing is block-size invariant", () => {
+    const hits: Hit[] = [
+      { at: 0, pitch: 60, velocity: 100, dur: 3000 },
+      { at: 80, pitch: 62, velocity: 100, dur: 3000 },
+      { at: 400, pitch: 64, velocity: 100, dur: 3000 },
+    ]
+    for (const type of ["stock.drum", "stock.sampler", "stock.synth"]) {
+      const a = render(type, { maxVoices: 2 }, hits, 1024, [64])
+      const b = render(type, { maxVoices: 2 }, hits, 1024, [256])
+      const c = render(type, { maxVoices: 2 }, hits, 1024, [512])
+      expect(maxDiff(a.l, b.l), `${type} 64v256`).toBe(0)
+      expect(maxDiff(a.l, c.l), `${type} 64v512`).toBe(0)
+      expect(maxDiff(a.r, b.r), `${type} R 64v256`).toBe(0)
+      expect(maxDiff(a.r, c.r), `${type} R 64v512`).toBe(0)
+    }
   })
 })

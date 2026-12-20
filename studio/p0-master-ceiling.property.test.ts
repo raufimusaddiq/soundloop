@@ -152,6 +152,27 @@ propTest("isolated-overshoot-trim-keeps-lufs-and-adds-no-steps", { maxRuns: 10 }
     for (let i = firstDip; i <= lastDip; i++) expect(gain[i]!).toBeLessThan(1)
   }))
 
+propTest("near-frame-zero-offender-keeps-c1-slope", { maxRuns: 4 }, property(
+  gen.int({ min: 1, max: 47 }), gen.int({ min: 1, max: 10 }),
+  (off, lookaheadMs) => {
+    const n = 12000
+    // Offender at frame 50: dip attack start a=34 < ramp=240, so the raised
+    // cosine must anchor to a-ramp (unclipped) or gain[33]->gain[34] steps.
+    const [l0, r0] = bedWithBursts(7, n, 4, 0.45, [50], 1)
+    const l = Float32Array.from(l0), r = Float32Array.from(r0)
+    l[50 + off] = Math.fround(l[50 + off]! + 1.8)
+    r[50 + off] = Math.fround(r[50 + off]! + 1.8)
+    const copy: [Float32Array, Float32Array] = [Float32Array.from(l), Float32Array.from(r)]
+    const { gain, trimGain } = localCeilingTrim(copy, SR, CEILING)
+    expect(trimGain).toBeLessThan(1)
+    expect(dB(truePeakAmplitude(copy))).toBeLessThanOrEqual(CEILING)
+    let maxSlope = 0
+    for (let i = 0; i < n - 1; i++) maxSlope = Math.max(maxSlope, Math.abs(gain[i + 1]! - gain[i]!))
+    expect(maxSlope).toBeLessThanOrEqual((1 - trimGain) * Math.PI / (2 * RAMP) + 1e-6)
+    expect(gain[0]).toBeLessThan(1) // attack already in progress at frame 0
+    void lookaheadMs
+  }))
+
 propTest("adjacent-offender-windows-merge-into-one-dip", { maxRuns: 8 }, property(
   gen.int({ min: 0, max: 1e6 }), gen.constantFrom("near", "far"),
   (seed, kind) => {

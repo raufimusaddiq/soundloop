@@ -136,6 +136,20 @@ propTest("contain never poisons StemCache for a later abort render", { maxRuns: 
     expect((thrown as Error)?.message).toBe(`Non-finite left sample at frame ${frame} on node keys, device signal`)
   }))
 
+propTest("contain does not cache downstream master/bus tainted by upstream fault (B4)", { maxRuns: 3 }, property(
+  gen.int({ min: 1000, max: 1200 }), async frame => {
+    const cache = new StemCache()
+    const s = score(poisonSource(frame))
+    const contained = await bounceDetailed(s, { cache, untilFrame: UNTIL, onNonFinite: "contain" })
+    expect(contained.nonFinite).toEqual([{ node: "keys", device: "signal", frame }])
+    // Downstream (master) must NOT be committed: only the healthy pad caches
+    // (one 1536-frame stereo float chunk = 12288 B), not keys+pad+master.
+    expect(cache.residentBytes).toBe(UNTIL * 4 * 2)
+    let thrown: unknown
+    try { await bounceDetailed(s, { cache, untilFrame: UNTIL }) } catch (error) { thrown = error }
+    expect((thrown as { code?: string })?.code).toBe("NON_FINITE_AUDIO")
+  }))
+
 propTest("contain never poisons BlockCache for a later abort render", { maxRuns: 4 }, property(
   gen.int({ min: 1, max: 180 }), async badFrame => {
     const asset = "b".repeat(64)
