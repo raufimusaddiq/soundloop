@@ -193,6 +193,17 @@ const audioClipSchema = {
         targetTicks: { type: "integer", minimum: 1, maximum: MAX_TICK, description: "stretch the selection to exactly this many ticks (tempoMap aware)" },
         pitchSt: { type: "number", minimum: -24, maximum: 24 },
         formantPreserve: { type: "boolean", description: "vocal defaults true; poly false; ignored by repitch/beats" },
+        warpMarkers: {
+          type: "array", maxItems: 4096,
+          description: "tempo-locked anchors: sourceSec (from selection start) lands on beat (quarter notes from clip start); beats derived from tempoMap when omitted and targetTicks crosses a tempo change",
+          items: {
+            type: "object", additionalProperties: false, required: ["sourceSec", "beat"],
+            properties: {
+              sourceSec: { type: "number", minimum: 0 },
+              beat: { type: "number", minimum: 0 },
+            },
+          },
+        },
       },
     },
     lane: { type: "integer", minimum: 0, maximum: 255, description: "comping take lane (default 0)" },

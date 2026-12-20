@@ -1,16 +1,20 @@
 // studio/warp.ts — deterministic time-stretch / pitch-shift for AudioClip warp.
 // Self-contained pure TypeScript (no native helper, no network, no new dependency); results are
-// bit-identical across runs and platforms. This is NOT Signalsmith Stretch: upstream headers were
-// not vendored. Modes follow the Signalsmith-style contract, with a pluggable backend hook
-// (setWarpBackend) so a native Signalsmith build can replace the kernels without touching callers.
+// bit-identical across runs and platforms. This is NOT Signalsmith Stretch: its header-only C++
+// cannot be built here (no clang/zig/emcc/gcc on PATH — only rustc — and no network to vendor it),
+// so the pluggable backend hook (setWarpBackend) stays the seam for a future native build; see
+// THIRD_PARTY.md. The built-in engine is instead an upgraded variable-rate phase-locked vocoder:
 //   none     passthrough
 //   repitch  varispeed (windowed-sinc resample): duration and pitch move together
 //   beats    onset-segmented WSOLA with unstretched attacks (transient preserving), pitch via resample
-//   vocal    phase vocoder with identity phase locking; pitch shifts keep the spectral envelope
-//            (cepstral envelope correction) unless formantPreserve is false
+//   vocal    phase vocoder with identity phase locking + transient re-injection; pitch shifts keep
+//            the spectral envelope (cepstral envelope correction) unless formantPreserve is false
 //   poly     like vocal, but all channels share one phase rotation per bin (stereo coherent)
+// A `map` (warp markers / tempoMap knots) makes every mode follow a piecewise rate instead of one
+// uniform ratio, with phase-continuous vocoder state and crossfaded segment joins; an absent or
+// exactly-uniform map takes the legacy constant-ratio path bit-for-bit.
 // shortcut: whole-clip offline processing, ratio limited to 0.1..10; upgrade to streaming if clips grow huge.
-import { resample } from "./sfz.ts"
+import { resample, sincWeights } from "./sfz.ts"
 import type { WarpMode } from "./types.ts"
 
 export interface WarpRequest {
@@ -20,6 +24,9 @@ export interface WarpRequest {
   /** Semitones (pitch change at constant duration, except repitch where duration follows). */
   pitchSt: number
   formantPreserve: boolean
+  /** Piecewise rate knots in source frames → output frames (endpoints included). When present and
+   *  non-uniform the stretch follows this map; a strictly increasing, finite polyline is required. */
+  map?: readonly { src: number; dst: number }[]
 }
 export interface WarpBackend {
   id: string
@@ -81,6 +88,31 @@ function fit(x: Float32Array, n: number): Float32Array {
 /** Read the source at `factor` times normal speed (pitch × factor), exactly `n` frames out. */
 const varispeed = (x: Float32Array, factor: number, n: number): Float32Array => fit(factor === 1 ? x : resample(x, factor, 1), n)
 
+/** Variable-rate varispeed along a piecewise map: output frame j reads source position src(j),
+ *  band-limited by a windowed sinc whose cutoff follows the local rate. Knots land exactly. */
+function varispeedMapped(x: Float32Array, map: readonly { src: number; dst: number }[], outLen: number): Float32Array {
+  const half = 16, phases = 2048
+  const out = new Float32Array(outLen)
+  const table = new Float32Array((phases + 1) * 2 * half)
+  const row = new Float64Array(2 * half)
+  for (let s = 0; s + 1 < map.length; s++) {
+    const a = map[s]!, b = map[s + 1]!
+    const span = Math.max(1, b.dst - a.dst)
+    const rate = Math.max(1e-6, (b.src - a.src) / span) // source frames per output frame
+    const fc = Math.min(1, 1 / rate) * 0.95
+    for (let p = 0; p <= phases; p++) { sincWeights(p / phases, fc, half, row); table.set(row, p * 2 * half) }
+    const from = Math.max(0, a.dst), to = Math.min(outLen, b.dst)
+    for (let j = from; j < to; j++) {
+      const t = a.src + ((j - a.dst) * (b.src - a.src)) / span
+      const i0 = Math.floor(t), base = Math.round((t - i0) * phases) * 2 * half
+      let sum = 0
+      for (let k = 0; k < 2 * half; k++) { const idx = i0 + k + 1 - half; if (idx >= 0 && idx < x.length) sum += x[idx]! * table[base + k]! }
+      out[j] = sum
+    }
+  }
+  return out
+}
+
 // ---- phase vocoder (vocal / poly) -------------------------------------------------------------
 
 const PV_N = 4096, PV_HS = PV_N / 4
@@ -121,10 +153,61 @@ function phaseRotation(re: Float64Array, im: Float64Array, st: PhaseState, ha: n
   for (let b = 0; b < bins; b++) { theta[b] = st.out[b]! - ph[b]!; st.prevIn[b] = ph[b]! }
 }
 
-/** Time-stretch to exactly `outLen` frames at constant pitch. `coherent` shares one phase rotation across channels. */
-function pvStretch(chs: Float32Array[], outLen: number, coherent: boolean): Float32Array[] {
+type Knot = { src: number; dst: number }
+/** Source frame for an output frame under the piecewise map (`dst(j)` inverse). */
+function srcForDst(map: readonly Knot[], j: number): number {
+  let lo = 0, hi = map.length - 1
+  if (j <= map[0]!.dst) return map[0]!.src
+  if (j >= map[hi]!.dst) return map[hi]!.src
+  while (lo + 1 < hi) { const m = (lo + hi) >> 1; if (map[m]!.dst <= j) lo = m; else hi = m }
+  const a = map[lo]!, b = map[lo + 1]!
+  return a.src + ((j - a.dst) * (b.src - a.src)) / Math.max(1, b.dst - a.dst)
+}
+/** Output frame for a source frame under the piecewise map. */
+function dstForSrc(map: readonly Knot[], s: number): number {
+  let lo = 0, hi = map.length - 1
+  if (s <= map[0]!.src) return map[0]!.dst
+  if (s >= map[hi]!.src) return map[hi]!.dst
+  while (lo + 1 < hi) { const m = (lo + hi) >> 1; if (map[m]!.src <= s) lo = m; else hi = m }
+  const a = map[lo]!, b = map[lo + 1]!
+  return a.dst + ((s - a.src) * (b.dst - a.dst)) / Math.max(1, b.src - a.src)
+}
+
+/** Transient re-injection: blend each detected source attack (placed at its mapped position)
+ *  over the smeared vocoder output, energy-matched, so mapped stretches keep their attacks. */
+function reinjectTransients(chs: Float32Array[], stretched: Float32Array[], map: readonly Knot[], sr: number): Float32Array[] {
+  const inLen = chs[0]!.length, outLen = stretched[0]!.length, nc = chs.length
+  const out = stretched.map((x) => x.slice())
+  const stamps = detectOnsets(chs, sr)
+  const half = Math.min(1024, Math.floor(sr * 0.012))
+  if (half < 16 || !stamps.length) return out
+  for (const s of stamps) {
+    const d = Math.round(dstForSrc(map, s))
+    if (d < 0 || d >= outLen) continue
+    const len = Math.min(half * 2, outLen - d, inLen - s)
+    if (len < 32) continue
+    for (let c = 0; c < nc; c++) {
+      const x = chs[c]!, y = out[c]!
+      let eOrig = 0, eCur = 0
+      for (let i = 0; i < len; i++) { eOrig += x[s + i]! * x[s + i]!; eCur += y[d + i]! * y[d + i]! }
+      if (eOrig < 1e-12) continue
+      const g = Math.min(1.5, Math.sqrt(Math.max(eCur, 1e-12) / eOrig) + 0.25)
+      const blend = Math.min(0.85, g)
+      for (let i = 0; i < len; i++) {
+        const fade = i < half ? i / half : (len - i) / Math.max(1, len - half)
+        const wgt = Math.max(0, Math.min(1, fade)) * blend
+        y[d + i] = y[d + i]! * (1 - wgt) + x[s + i]! * wgt
+      }
+    }
+  }
+  return out
+}
+
+/** Time-stretch to exactly `outLen` frames at constant pitch. `coherent` shares one phase rotation
+ *  across channels. With `map`, the local rate follows the knots (phase state carries across them,
+ *  so joins are phase-continuous); without it the rate is uniform. */
+function pvStretch(chs: Float32Array[], outLen: number, coherent: boolean, map?: readonly Knot[], transient = false, sr = 48000): Float32Array[] {
   const inLen = chs[0]!.length, nc = chs.length, bins = PV_N / 2 + 1
-  const ratio = outLen / inLen
   const w = hann(PV_N)
   const frames = Math.ceil(outLen / PV_HS) + 2
   const acc = chs.map(() => new Float64Array(outLen + PV_N))
@@ -135,8 +218,10 @@ function pvStretch(chs: Float32Array[], outLen: number, coherent: boolean): Floa
   const mre = new Float64Array(PV_N), mim = new Float64Array(PV_N)
   const theta = Array.from({ length: groups }, () => new Float64Array(bins))
   let prevCenter = 0
+  const ratio = outLen / inLen
   for (let k = 0; k < frames; k++) {
-    const center = Math.round(k / ratio * PV_HS), start = center - PV_N / 2
+    const center = map ? Math.round(srcForDst(map, k * PV_HS)) : Math.round((k / ratio) * PV_HS)
+    const start = center - PV_N / 2
     const ha = Math.max(1, center - prevCenter)
     for (let c = 0; c < nc; c++) {
       const x = chs[c]!, r = re[c]!, m = im[c]!
@@ -163,11 +248,13 @@ function pvStretch(chs: Float32Array[], outLen: number, coherent: boolean): Floa
     for (let i = 0; i < PV_N; i++) if (k * PV_HS + i < norm.length) norm[k * PV_HS + i] += w[i]! * w[i]!
     prevCenter = center
   }
-  return acc.map((o) => {
+  const stretched = acc.map((o) => {
     const out = new Float32Array(outLen)
     for (let j = 0; j < outLen; j++) out[j] = o[j + PV_N / 2]! / Math.max(norm[j + PV_N / 2]!, 1e-3)
     return out
   })
+  if (!transient || !map) return stretched
+  return reinjectTransients(chs, stretched, map, sr)
 }
 
 // ---- formant (spectral envelope) correction -----------------------------------------------------
@@ -324,13 +411,15 @@ export function detectOnsets(chs: Float32Array[], sr: number): number[] {
   return out
 }
 
-function beatsStretch(chs: Float32Array[], outLen: number, sr: number): Float32Array[] {
+function beatsStretch(chs: Float32Array[], outLen: number, sr: number, map?: readonly Knot[]): Float32Array[] {
   const inLen = chs[0]!.length, ratio = outLen / inLen
   const cuts = [0, ...detectOnsets(chs, sr).filter((o) => inLen - o >= 2 * WS_N), inLen]
   const out = chs.map(() => new Float32Array(outLen))
   const ramp = 24
   for (let s = 0; s + 1 < cuts.length; s++) {
-    const a = cuts[s]!, b = cuts[s + 1]!, oa = s === 0 ? 0 : Math.round(a * ratio), ob = s + 2 === cuts.length ? outLen : Math.round(b * ratio)
+    const a = cuts[s]!, b = cuts[s + 1]!
+    const oa = s === 0 ? 0 : map ? Math.round(dstForSrc(map, a)) : Math.round(a * ratio)
+    const ob = s + 2 === cuts.length ? outLen : map ? Math.round(dstForSrc(map, b)) : Math.round(b * ratio)
     const need = ob - oa
     if (need <= 0) continue
     const seg = chs.map((x) => x.subarray(a, b))
@@ -347,6 +436,20 @@ function beatsStretch(chs: Float32Array[], outLen: number, sr: number): Float32A
 
 // ---- entry points -----------------------------------------------------------------------------------
 
+/** Validate a piecewise map and decide whether it differs from the uniform ratio meaningfully. */
+function normalizeMap(map: readonly Knot[] | undefined, inLen: number, outFrames: number): readonly Knot[] | undefined {
+  if (!map?.length) return undefined
+  let prevSrc = -Infinity, prevDst = -Infinity
+  for (const k of map) {
+    if (!Number.isFinite(k.src) || !Number.isFinite(k.dst)) throw Error("warp map knots must be finite")
+    if (k.src <= prevSrc || k.dst <= prevDst) throw Error("warp map knots must strictly increase")
+    prevSrc = k.src; prevDst = k.dst
+  }
+  const ratio = outFrames / inLen
+  const uniform = map.every((k) => Math.abs(k.dst - k.src * ratio) < 1.5)
+  return uniform ? undefined : map
+}
+
 /** Warp interleaved-free planar PCM to exactly `req.outFrames` frames. Inputs are never mutated. */
 export function warp(pcm: Float32Array[], sr: number, req: WarpRequest): Float32Array[] {
   const inLen = pcm[0]!.length, { mode, outFrames, pitchSt } = req
@@ -357,14 +460,39 @@ export function warp(pcm: Float32Array[], sr: number, req: WarpRequest): Float32
     throw Error(`warp ratio ${ratio.toFixed(3)} outside ${MIN_WARP_RATIO}..${MAX_WARP_RATIO}`)
   const hooked = backend?.warp(pcm, sr, req)
   if (hooked) return hooked
+  const map = normalizeMap(req.map, inLen, outFrames)
   if (mode === "none") return pcm.map((x) => fit(x.slice(0, outFrames), outFrames))
-  if (mode === "repitch") return pcm.map((x) => varispeed(x, inLen / outFrames, outFrames))
+  if (mode === "repitch") return map ? pcm.map((x) => varispeedMapped(x, map, outFrames)) : pcm.map((x) => varispeed(x, inLen / outFrames, outFrames))
   const f = 2 ** (pitchSt / 12)
-  if (f === 1 && outFrames === inLen) return pcm.map((x) => x.slice())
-  const mid = Math.round(outFrames * f)
-  const stretched = mode === "beats" ? beatsStretch(pcm, mid, sr) : pvStretch(pcm, mid, mode === "poly")
-  if (f === 1) return stretched
-  const shifted = stretched.map((x) => varispeed(x, f, outFrames))
+  if (f === 1 && outFrames === inLen && !map) return pcm.map((x) => x.slice())
+  // N11: bound the intermediate stretch length. The pitch resample afterwards reads `mid` frames
+  // back down to `outFrames`, so `mid` must stay >= 1 (extreme negative pitchSt on a tiny output
+  // used to collapse to 0 = silent) and inside MAX_WARP_RATIO / MIN_WARP_RATIO of the source —
+  // otherwise positive pitchSt with ratio 10 bypasses the cap with up to 40x of stretched audio.
+  const midRaw = Math.round(outFrames * f)
+  const midLo = Math.max(1, Math.round(inLen * MIN_WARP_RATIO))
+  const midHi = Math.max(midLo, Math.round(inLen * MAX_WARP_RATIO))
+  const mid = Math.min(midHi, Math.max(midLo, midRaw))
+  const stretchMap: readonly Knot[] | undefined = map
+    ? (() => {
+        const knots: Knot[] = [{ src: 0, dst: 0 }]
+        for (const k of map.slice(1, -1)) {
+          const dst = Math.min(mid - 1, Math.max(knots[knots.length - 1]!.dst + 1, Math.round(k.dst * (mid / outFrames))))
+          if (dst > knots[knots.length - 1]!.dst && dst < mid) knots.push({ src: k.src, dst })
+        }
+        knots.push({ src: inLen, dst: mid })
+        return knots
+      })()
+    : undefined
+  // ponytail: below a handful of frames neither vocoder nor WSOLA has anything to segment;
+  // a plain copy keeps the (clamped) intermediate non-silent instead of collapsing to zeros.
+  const stretched = mid < 8 ? pcm.map((x) => fit(x.slice(), mid))
+    : mode === "beats" ? beatsStretch(pcm, mid, sr, stretchMap)
+    : pvStretch(pcm, mid, mode === "poly", stretchMap, map !== undefined, sr)
+  if (f === 1) return stretched.map((x) => fit(x, outFrames))
+  const shifted = map
+    ? stretched.map((x) => varispeedMapped(x, stretchMap!.map((k) => ({ src: k.dst, dst: Math.round((k.dst * outFrames) / mid) })), outFrames))
+    : stretched.map((x) => varispeed(x, f, outFrames))
   return mode !== "beats" && req.formantPreserve ? formantCorrect(shifted, stretched, f, sr, mode === "poly") : shifted
 }
 
@@ -381,7 +509,7 @@ export const warpCache = {
 export function warpKey(digest: string, range: readonly [number, number], sr: number, req: WarpRequest): string {
   const formant = req.mode === "vocal" || req.mode === "poly" ? req.formantPreserve && req.pitchSt !== 0 : false
   const pitch = req.mode === "none" ? 0 : req.pitchSt
-  return JSON.stringify([digest, req.mode, `${req.outFrames}/${range[1] - range[0]}`, pitch, formant, sr, range, backend?.id ?? "builtin"])
+  return JSON.stringify([digest, req.mode, `${req.outFrames}/${range[1] - range[0]}`, pitch, formant, sr, range, backend?.id ?? "builtin", req.map ?? null])
 }
 export function warpCached(digest: string, range: readonly [number, number], pcm: Float32Array[], sr: number, req: WarpRequest): Float32Array[] {
   const key = warpKey(digest, range, sr, req)
