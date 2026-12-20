@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to Soundloop are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and the project uses [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-20
+
+First release of the Soundloop agent-native audio workstation.
+
+### Added
+
+- **DAW core and project model:** editable, revisioned scores and patterns;
+  tempo, meter and section maps; deterministic offline rendering; preflight,
+  bounce, review, verify and deliver workflow with artifact digests.
+- **Sound design and PsychoScript engine:** `dsl` custom voices, stock
+  instruments and effects, patch library, presets, layered sourcing, vocal and
+  reference analysis, and expressive articulation helpers.
+- **CLI and MCP interfaces:** shared tool schemas over stdio MCP and the local
+  `soundloop` CLI, including `describe`, `guide`, `workflow`, `schema`, `help`,
+  and `--version` / `-V` / `version` metadata read from `package.json`.
+- **Native plugin hosts:** Cargo-free Rust CLAP and VST3 hosts plus a
+  `miniaudio` monitor daemon, digest-verified plugin inventory scanning,
+  parameter/state capture, and `freeze`/`thaw` recall.
+- **Core engine P0 hardening:** voice-count bounds, non-finite value
+  containment, parameter smoothing, RBJ biquad EQ, localized ceiling trim,
+  BS.1770 / EBU Tech 3341–3342 loudness conformance, 2× oversampled synth
+  drive, modulation matrix with LFO2, and master mid/side EQ with multiband
+  dynamics and loudness range (LRA) metering.
+- **Engine upgrades P1–P3:** tempo-following warp markers, denormal flushing,
+  streaming AudioClip and WAV output, WASM DSP kernels, parallel worker
+  rendering, live monitor SPSC streaming, shared-memory plugin transport,
+  linear-phase EQ, tail verification, and a pure-TypeScript MIT visual sheet
+  PNG rasterizer.
+- **Delivery and interoperability:** DAWproject export, MIDI export, film
+  stem/cue ZIP packaging, verified AAC/MP3 encoding, SFZ/SoundFont import,
+  stem/audibility/masking analysis, and cross-playback translation checks.
+- **Agent skill and playbooks:** `skills/soundloop/SKILL.md` with reference
+  guides for composition, sound design, mixing, mastering and taste, now
+  enforcing a studio-quality bar across sound design, effects, mixing,
+  mastering and spatial/stereo spacing.
+
+[0.1.0]: https://github.com/raufimusaddiq/soundloop/releases/tag/v0.1.0

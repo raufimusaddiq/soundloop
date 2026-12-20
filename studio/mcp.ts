@@ -3,6 +3,7 @@
 // its own so tests can drive it directly; serve() wires it to stdin/stdout.
 
 import { publicError } from "./errors.ts"
+import pkg from "../package.json"
 
 export interface McpTool { description: string; inputSchema: Record<string, unknown> }
 export type ToolCall = (name: string, args: Record<string, unknown>) => Promise<unknown>
@@ -20,7 +21,7 @@ export class ImagePreview {
 
 const PROTOCOL = "2025-06-18"
 const MODERN_PROTOCOL = "2026-07-28"
-const SERVER = { name: "soundloop", version: "0.1.0" }
+const SERVER = { name: "soundloop", version: pkg.version }
 const INSTRUCTIONS = "Start with guide and workflow. Design a brief-specific signature voice with dsl (adapt patches, not verbatim at defaults) or a plugin; compile-check dsl then probe. Use stock effects for the mix; preflight before bounce, review after bounce, deliver last."
 export const MAX_LINE_BYTES = 8 * 1024 * 1024
 

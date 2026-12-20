@@ -34,6 +34,12 @@ function voice(v, p, s, d) {
   `query?` and required `session` fields), `guide`, `guide design` and
   `guide instruments`, `workflow`, `lab`, `patches` and `device {}`.
 
+Quality bar for every sound: intentional, layered design (crafted synthesis and
+expressive articulation, never a raw default); purposeful, gain-staged,
+musically timed FX (saturation, modulation, EQ, dynamics) with no mud, clicks,
+ringing or aliasing. Test nonlinear stages at oversampled settings when needed
+and keep the mix headroom intact.
+
 ## Tool calls
 
 1. Cold start with `capabilities`, `guide design`, `guide instruments`,

@@ -3,8 +3,7 @@
 // Views without data are skipped.
 
 import type { Note } from "./types.ts"
-import { initWasm, Resvg } from "@resvg/resvg-wasm"
-import wasm from "@resvg/resvg-wasm/index_bg.wasm" with { type: "file" }
+import { glyphs, renderPng } from "./png.ts"
 import { logSpectrum, type FingerprintSection } from "./perception.ts"
 
 export interface ContactSheetData {
@@ -122,7 +121,7 @@ function panelSpectrogram(d: ContactSheetData): string {
   cols.forEach((col, i) => {
     col.forEach((v, j) => {
       const opNum = Math.max(0, v / maxMag)
-      if (opNum < 0.01) return // near-zero cells: skip (SVG bloat + Resvg latency)
+      if (opNum < 0.01) return // near-zero cells: skip (SVG bloat + raster latency)
       const y = PLOT_Y + PLOT_H - (j + 1) * binH
       out += `<rect x="${(PLOT_X + i * colW).toFixed(1)}" y="${y.toFixed(1)}" width="${colW.toFixed(1)}" height="${binH.toFixed(1)}" fill="#222" opacity="${opNum.toFixed(3)}"/>`
     })
@@ -131,15 +130,8 @@ function panelSpectrogram(d: ContactSheetData): string {
 }
 
 // Small vector glyphs keep internally generated plots labelled even in a
-// confined CLI with no system fonts. Each hex digit is a row of four pixels.
-const glyphs: Record<string, string> = {
-  "0":"6999996","1":"2622227","2":"691248f","3":"e11611e","4":"1359f11","5":"f88e11e",
-  "6":"688e996","7":"f112244","8":"6996996","9":"6997116",".":"0000002","-":"000f000","/":"0112248",
-  A:"699f999",B:"e99e99e",C:"7888887",D:"e99999e",E:"f88e88f",F:"f88e888",G:"788b997",H:"999f999",
-  I:"7222227",J:"7111196",K:"99aca99",L:"888888f",M:"9ff9999",N:"9ddb999",O:"6999996",P:"e99e888",
-  Q:"69999b7",R:"e99ea99",S:"788611e",T:"7222222",U:"9999996",V:"9999966",W:"9999ff9",X:"9966699",
-  Y:"9996222",Z:"f11248f",
-}
+// confined CLI with no system fonts; the 4x7 font table lives in png.ts and
+// is shared with its <text> rasterization.
 function label(x: number, y: number, text: string, color = "#253647") {
   let path = ""
   for (const letter of text.toUpperCase()) {
@@ -247,8 +239,6 @@ export function contactSheet(data: ContactSheetData): string {
   return svg + "</svg>"
 }
 
-let renderer: Promise<void> | undefined
-
 // Only rasterize the internally generated, dimension-bounded contact sheet.
 export async function renderSheet(channels: Float32Array[], sampleRate: number, sections: FingerprintSection[]) {
   const [left, right] = channels
@@ -287,14 +277,7 @@ export async function renderSheet(channels: Float32Array[], sampleRate: number, 
       end: s.toMs * sampleRate / 1000, energy: s.energyShare,
     })),
   })
-  await (renderer ??= initWasm(Bun.file(wasm).arrayBuffer()))
-  const resvg = new Resvg(svg, { background: "white",
-    fitTo: { mode: "zoom", value: 2 } })
-  try {
-    const image = resvg.render()
-    try {
-      return { svg, png: image.asPng(), spectrogram: spectrogram.axis, waveform: { frames, sampleRate, unit: "linear amplitude",
-        binMs: frames * 1000 / sampleRate / peaks.length, peaks, rms } }
-    } finally { image.free() }
-  } finally { resvg.free() }
+  const png = renderPng(svg)
+  return { svg, png, spectrogram: spectrogram.axis, waveform: { frames, sampleRate, unit: "linear amplitude",
+    binMs: frames * 1000 / sampleRate / peaks.length, peaks, rms } }
 }
