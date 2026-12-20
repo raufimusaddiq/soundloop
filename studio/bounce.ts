@@ -16,7 +16,7 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { buildChokeBus, createDevice, createScoreDevice, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
+import { buildChokeBus, convolverAllocationBytes, createDevice, createScoreDevice, multibandAllocationBytes, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
 import { automatedMax, compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, slowestBpm, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -33,7 +33,7 @@ import {
   type BlockOutputEntry, type BlockStateEntry, type BlockTelemetryAcc, type BlockTelemetryTrack,
 } from "./block-cache.ts"
 import type { TableBinding } from "./dsp/tables.ts"
-import { audioKey, audioTrackEnd, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
+import { audioKey, audioTrackEnd, clipSpan, createAudioTrackStreamer, type AudioPcm, type AudioTrackStreamer } from "./audioclip.ts"
 import { MonoToneMeter } from "./mono-tones.ts"
 import { BandMeter } from "./spectral.ts"
 import { multisamplerInstrument, planTriggers, type Instrument } from "./sfz.ts"
@@ -408,7 +408,7 @@ interface NodeState {
   sourceDelay: number
   pathFrames: number
   sample: [Float32Array, Float32Array] | undefined
-  audio: { start: number; left: Float32Array; right: Float32Array } | undefined // rendered AudioClip layer, delay-aligned
+  audio: AudioTrackStreamer | undefined // rendered AudioClip layer (lazy per-block), delay-aligned
   bufL: Float32Array
   bufR: Float32Array // working buffer; post-insert signal after the pipeline
   postL: Float32Array
@@ -555,12 +555,13 @@ function resolveSample(
   return undefined
 }
 
-// shortcut: a soloed-out/muted track drops its audio layer (no detector-only copy for sidechain keys), unlike MIDI sources.
-function audioLayer(node: GraphNode, score: Score, sr: number, samples: BounceOptions["samples"], delay: number): NodeState["audio"] {
-  const track = node.kind === "track" && !node.silent ? score.tracks.find((t) => t.id === node.id) : undefined
+// A soloed-out track still feeds its sidechain key: MIDI notes render into a detector-only buffer,
+// and an audio track keeps its streamer live for the detector path (A4) — only its audible output
+// stays silent. Without a key consumer the layer is dropped entirely.
+function audioLayer(node: GraphNode, score: Score, sr: number, samples: BounceOptions["samples"], delay: number, feedsKey: boolean): AudioTrackStreamer | undefined {
+  const track = node.kind === "track" && (!node.silent || feedsKey) ? score.tracks.find((t) => t.id === node.id) : undefined
   if (track?.audioClips?.length === undefined) return undefined
-  const r = renderAudioTrack(score, track, sr, (asset) => samples?.get(audioKey(asset)) as AudioPcm | undefined)
-  return r && { start: r.start + delay, left: r.left, right: r.right }
+  return createAudioTrackStreamer(score, track, sr, (asset) => samples?.get(audioKey(asset)) as AudioPcm | undefined, delay)
 }
 
 function disposeDevice(dev: Device | undefined): void {
@@ -643,11 +644,14 @@ function buildStates(
     if (chainInst?.type === "plugin" && notes.some(n => n.bendCents || n.expression))
       throw Error(`Track ${node.id}: plugin instruments do not support per-note ramps. Use a DSP or stock instrument.`)
     // A soloed-out track still feeds its sidechain key: its local notes render
-    // into a detector-only buffer instead of the audible one. Without a key
+    // into a detector-only buffer instead of the audible one; an audio track
+    // keeps its streamer live for the detector path (A4). Without a key
     // consumer the notes are dropped entirely.
     const feedsKey = graph.edges.some((e) => e.via === "sidechain" && e.from === node.id && e.active)
+    const track = node.kind === "track" ? score.tracks.find((t) => t.id === node.id) : undefined
+    const hasAudio = (track?.audioClips ?? []).some((c) => !c.muted)
     const runsSource = hasNotes && (!node.silent || feedsKey)
-    const detSrc = hasNotes && node.silent && feedsKey
+    const detSrc = (hasNotes || hasAudio) && node.silent && feedsKey
     const pipeline: PipelineEntry[] = []
     const upstreamFrames = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
     let insertLatencyMs = 0
@@ -751,7 +755,7 @@ function buildStates(
       sourceDelay,
       pathFrames,
       sample: resolveSample(node.id, gdIds, samples),
-      audio: audioLayer(node, score, sr, samples, sourceDelay),
+      audio: audioLayer(node, score, sr, samples, sourceDelay, feedsKey),
       bufL: new Float32Array(BLOCK_FRAMES),
       bufR: new Float32Array(BLOCK_FRAMES),
       postL: new Float32Array(BLOCK_FRAMES),
@@ -929,10 +933,18 @@ export interface RenderMemoryPlan {
   delayBytes: number
   stateBytes: number
   sampleBytes: number
+  /** Streaming audio-clip state: distinct warped clip bodies the render references. */
+  warpBytes: number
   streamBytes: number
   dslBytes: number
   pluginBytes: number
   effectBytes: number
+  /** stock.convolver spectral heaps (IR-partitioned FFT state). */
+  convolverBytes: number
+  /** stock.multiband MultibandCore heaps. */
+  multibandBytes: number
+  /** Decoded stock.multisampler instrument samples. */
+  multisamplerBytes: number
   deviceBytes: number
   dynamicsBytes: number
   fixedBytes: number
@@ -1064,17 +1076,62 @@ function stockEffectBytes(
   }
 }
 
+/** Distinct decoded sample buffers a multisampler instrument references (regions share samples).
+ *  `seen` dedupes across devices too: the preset cache hands one Instrument to every same-preset device. */
+function instrumentBytes(gd: { id: string; preset?: string; pack?: string; sfz?: string; asset?: string }, instruments: Map<string, Instrument> | undefined, sr: number, seen: Set<ArrayBufferLike>): number {
+  const inst = instruments?.get(gd.id) ?? multisamplerInstrument({ id: gd.id, preset: gd.preset, sfz: gd.sfz, pack: gd.pack, asset: gd.asset }, sr)
+  let bytes = 0
+  for (const r of inst.regions)
+    for (const ch of r.data)
+      if (!seen.has(ch.buffer)) { seen.add(ch.buffer); bytes += ch.buffer.byteLength }
+  return bytes
+}
+
+/** Streaming audio-clip state (N3): the distinct warped bodies this render references, as stereo
+ *  float32. Unwarped clips are views into the sample PCM (already counted as `sampleBytes`), and
+ *  identical warp requests share one warp-cache body. Tracks whose layer never builds (mute/solo-out
+ *  without a key consumer) contribute nothing.
+ *  ponytail: warp-marker maps that differ only in knot positions fold into one entry — add a map
+ *  digest to the key if per-marker bodies ever start to matter. */
+function estimateWarpBytes(score: Score, graph: CompiledGraph, samples: BounceOptions["samples"], sr: number): number {
+  const anySolo = score.tracks.some((t) => t.solo)
+  const seen = new Set<string>()
+  let bytes = 0
+  for (const track of score.tracks) {
+    const silent = !!(track.mute || (anySolo && !track.solo))
+    const feedsKey = graph.edges.some((e) => e.via === "sidechain" && e.from === track.id && e.active)
+    if (silent && !feedsKey) continue
+    for (const c of track.audioClips ?? []) {
+      if (c.muted) continue
+      const w = c.warp
+      if (w === undefined || w.mode === "none") continue
+      const span = clipSpan(score, c, sr, audioInfo(samples, c.asset, sr, track.id))
+      const key = `${c.asset}|${span.srcFrom}|${span.srcTo}|${w.mode}|${span.outFrames}|${w.pitchSt ?? 0}|${w.formantPreserve ?? w.mode === "vocal"}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      bytes += Math.max(1, span.outFrames) * 8
+    }
+  }
+  return bytes
+}
+
 function estimateDeviceMemory(
   graph: CompiledGraph,
   sr: number,
   bpm: number,
   plugins: PluginRuntimeOptions | undefined,
-): { dslBytes: number; pluginBytes: number; effectBytes: number; deviceBytes: number } {
+  irAssets?: Map<string, [Float32Array, Float32Array]>,
+  instruments?: Map<string, Instrument>,
+): { dslBytes: number; pluginBytes: number; effectBytes: number; deviceBytes: number; convolverBytes: number; multibandBytes: number; multisamplerBytes: number } {
   let dslBytes = 0
   let pluginBytes = 0
   let effectBytes = 0
+  let convolverBytes = 0
+  let multibandBytes = 0
+  let multisamplerBytes = 0
+  const instBuffers = new Set<ArrayBufferLike>()
   const add = (
-    gd: { type: string; params: Record<string, unknown>; source?: string; patch?: string; automation?: readonly Lane[] },
+    gd: { id: string; type: string; params: Record<string, unknown>; source?: string; patch?: string; preset?: string; pack?: string; sfz?: string; asset?: string; automation?: readonly Lane[] },
     factor: number,
   ): void => {
     if (gd.type === "dsl") {
@@ -1088,6 +1145,18 @@ function estimateDeviceMemory(
       pluginBytes += SAB_BYTES * factor
       return
     }
+    if (gd.type === "stock.convolver") {
+      convolverBytes += convolverAllocationBytes(irAssets?.get(gd.id)?.[0]?.length ?? 0) * factor
+      return
+    }
+    if (gd.type === "stock.multiband") {
+      multibandBytes += multibandAllocationBytes() * factor
+      return
+    }
+    if (gd.type === "stock.multisampler") {
+      multisamplerBytes += instrumentBytes(gd, instruments, sr, instBuffers) * factor
+      return
+    }
     effectBytes += stockEffectBytes(gd.type, gd.params, sr, bpm, gd.automation) * factor
   }
   for (const node of graph.nodes) {
@@ -1099,7 +1168,7 @@ function estimateDeviceMemory(
       if (feedsKey && kind === "effect") add(gd, 1)
     }
   }
-  return { dslBytes, pluginBytes, effectBytes, deviceBytes: dslBytes + pluginBytes + effectBytes }
+  return { dslBytes, pluginBytes, effectBytes, deviceBytes: dslBytes + pluginBytes + effectBytes, convolverBytes, multibandBytes, multisamplerBytes }
 }
 
 function planMemory(
@@ -1112,6 +1181,9 @@ function planMemory(
   plugins: PluginRuntimeOptions | undefined,
   retainTaps = true,
   samples?: Map<string, [Float32Array, Float32Array]>,
+  score?: Score,
+  irAssets?: Map<string, [Float32Array, Float32Array]>,
+  instruments?: Map<string, Instrument>,
   streamMetrics = false,
   blockCache?: BlockCache,
   blockCacheNodes = 0,
@@ -1133,20 +1205,24 @@ function planMemory(
   const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
   const sampleBytes = estimateSampleBytes(samples)
+  const warpBytes = score === undefined ? 0 : estimateWarpBytes(score, graph, samples, plan.sampleRate)
   const streamBytes = streamMetrics ? estimateTapMetricsBytes(tapIds.length, plan.sampleRate, plan.frames, trimmedTapCount) : 0
-  const devices = estimateDeviceMemory(graph, plan.sampleRate, syncBpm, plugins)
+  const devices = estimateDeviceMemory(graph, plan.sampleRate, syncBpm, plugins, irAssets, instruments)
   // Per-window dynamics telemetry: a few bytes per window for every compressor/limiter insert.
   const dynamicsDevices = graph.nodes.reduce((n, node) => n + node.inserts.filter(gd => gd.type === "stock.compressor" || gd.type === "stock.limiter").length, 0)
   const dynamicsBytes = dynamicsDevices * DynamicsWindows.bytes(dynamicsPlan(plan.frames, plan.sampleRate))
   const fixedBytes = cacheResidentBytes + cachePendingBytes + blockCacheResidentBytes + blockCacheTransientBytes +
-    delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes + dynamicsBytes
+    delayBytes + stateBytes + sampleBytes + warpBytes + streamBytes + devices.deviceBytes +
+    devices.convolverBytes + devices.multibandBytes + devices.multisamplerBytes + dynamicsBytes
   const tapBytes = tapIds.length * perTapBytes
   const totalBytes = fixedBytes + (retainTaps ? tapBytes : 0)
   const breakdown =
     `output ${perTapBytes}, cache resident ${cacheResidentBytes} + pending ${cachePendingBytes}, ` +
     `block cache resident ${blockCacheResidentBytes} + transient ${blockCacheTransientBytes}, ` +
-    `delay lines ${delayBytes}, state ${stateBytes}, samples ${sampleBytes}, streaming ${streamBytes}, ` +
-    `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}, dynamics windows ${dynamicsBytes}`
+    `delay lines ${delayBytes}, state ${stateBytes}, samples ${sampleBytes}, warp bodies ${warpBytes}, streaming ${streamBytes}, ` +
+    `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}, ` +
+    `convolver heaps ${devices.convolverBytes}, multiband cores ${devices.multibandBytes}, multisampler instruments ${devices.multisamplerBytes}, ` +
+    `dynamics windows ${dynamicsBytes}`
   if (tapIds.length > 0 && fixedBytes > MAX_OUTPUT_BYTES) {
     throw renderMemoryError(
       `render memory budget exceeded: fixed render memory ${fixedBytes} bytes (${breakdown}) > ${MAX_OUTPUT_BYTES} bytes`,
@@ -1184,10 +1260,14 @@ function planMemory(
     delayBytes,
     stateBytes,
     sampleBytes,
+    warpBytes,
     streamBytes,
     dslBytes: devices.dslBytes,
     pluginBytes: devices.pluginBytes,
     effectBytes: devices.effectBytes,
+    convolverBytes: devices.convolverBytes,
+    multibandBytes: devices.multibandBytes,
+    multisamplerBytes: devices.multisamplerBytes,
     deviceBytes: devices.deviceBytes,
     dynamicsBytes,
     fixedBytes,
@@ -1274,7 +1354,7 @@ function prepareRender(
   }
   const syncBpm = slowestBpm(score)
   const memoryFor = (bc: BlockCache | undefined): RenderMemoryPlan => planMemory(
-    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics, bc,
+    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, score, options.irAssets, options.instruments, streamMetrics, bc,
     blockCacheNodes, blockCacheInserts, syncBpm,
     streamMetrics && tapIds.includes("master") && graph.nodes.some((n) => n.id === "master" && n.live && n.inserts[n.inserts.length - 1]?.type === "stock.limiter") ? 1 : 0,
   )
@@ -1564,6 +1644,9 @@ async function runRender(
     }
     if (blockCache && options.omitAudioFrom === undefined) {
       const chunkCount = Math.ceil(end / BLOCK_CACHE_FRAMES)
+      // The layer streams per block, so the digest renders each chunk's slice into scratch first.
+      const digestL = new Float32Array(BLOCK_CACHE_FRAMES)
+      const digestR = new Float32Array(BLOCK_CACHE_FRAMES)
       for (const id of graph.order) {
         const node = graph.nodes.find((n) => n.id === id)!
         if (node.kind !== "track") continue
@@ -1582,7 +1665,14 @@ async function runRender(
           const frames = Math.min(BLOCK_CACHE_FRAMES, end - start)
           if (frames <= 0) break
           const prefixBefore = prefix
-          prefix = nextBlockPrefix(prefix, blockSourceDigest(st.audio, start, frames))
+          let source: { start: number; left: Float32Array; right: Float32Array } | undefined
+          if (st.audio !== undefined) {
+            const dl = digestL.subarray(0, frames), dr = digestR.subarray(0, frames)
+            dl.fill(0); dr.fill(0)
+            st.audio.render(start, frames, dl, dr)
+            source = { start, left: dl, right: dr }
+          }
+          prefix = nextBlockPrefix(prefix, blockSourceDigest(source, start, frames))
           const entry = blockCache.peekBlock(prefix)
           const hit = entry !== undefined && entry.windowKey === blockWindowKey ? entry : undefined
           chunks.push({ frames, prefixBefore, prefixAfter: prefix, ...(hit ? { hit } : {}) })
@@ -1711,13 +1801,7 @@ async function runRender(
               }
             }
           }
-          if (st.audio !== undefined) {
-            const a = st.audio, hi = Math.min(blockStart + n, a.start + a.left.length)
-            for (let f = Math.max(blockStart, a.start); f < hi; f++) {
-              L[f - blockStart] += a.left[f - a.start]!
-              R[f - blockStart] += a.right[f - a.start]!
-            }
-          }
+          if (st.audio !== undefined && !st.detSrc) st.audio.render(blockStart, n, L, R)
           // Incoming edges and audio-clip layers can carry non-finite samples too.
           checkOutput(nonFinitePolicy, id, "input", blockStart, n, L, R)
           if (st.detSrc) {
@@ -1725,6 +1809,8 @@ async function runRender(
               st.detL[i] = L[i]!
               st.detR[i] = R[i]!
             }
+            // A4: a soloed-out audio track feeds its sidechain key through the detector buffer.
+            if (st.audio !== undefined) st.audio.render(blockStart, n, st.detL, st.detR)
           }
           const chunkSamples = chunk !== undefined && chunkHit === undefined ? chunk.samples : undefined
           for (const pe of st.pipeline) {
