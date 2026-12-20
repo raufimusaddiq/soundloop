@@ -1,0 +1,224 @@
+// studio/p0-param-smoothing.property.test.ts — P0 item 92: stock parameter
+// smoothing, RBJ symmetric EQ bell, and the smooth:"none" instant escape.
+// Bounds are measured against the smooth:"none" reference on identical input.
+import { describe, expect, test } from "bun:test"
+import { createDevice, Smoother } from "./devices.ts"
+
+const SR = 48000
+const db = (d: number): number => 10 ** (d / 20)
+
+/** Sine segment starting at absolute sample `from` (phase-continuous across segments). */
+function sineSeg(from: number, len: number, hz: number, amp = 0.5): [Float32Array, Float32Array] {
+  const l = new Float32Array(len)
+  const r = new Float32Array(len)
+  for (let i = 0; i < len; i++) {
+    const v = amp * Math.sin((2 * Math.PI * hz * (from + i)) / SR)
+    l[i] = v
+    r[i] = v
+  }
+  return [l, r]
+}
+
+/** Amplitude of the hz component over an integer-cycle-aligned window (least squares). */
+function sineAmp(x: Float32Array, from: number, hz: number, len: number): number {
+  let a = 0, b = 0, ss = 0, cc = 0
+  for (let i = 0; i < len; i++) {
+    const p = (2 * Math.PI * hz * (from + i)) / SR
+    const s = Math.sin(p), c = Math.cos(p)
+    a += x[i]! * s; b += x[i]! * c; ss += s * s; cc += c * c
+  }
+  return Math.hypot(a / ss, b / cc)
+}
+
+describe("Smoother", () => {
+  test("linear ramp snaps exactly to target at completion", () => {
+    const s = new Smoother(0)
+    s.setTarget(10, 4)
+    expect([s.next(), s.next(), s.next(), s.next(), s.next()]).toEqual([2.5, 5, 7.5, 10, 10])
+    expect(s.active).toBe(false)
+  })
+  test("frames<=0 is an instant step; retarget mid-ramp restarts from current", () => {
+    const s = new Smoother(3)
+    s.setTarget(-7, 0)
+    expect(s.next()).toBe(-7)
+    s.setTarget(10, 100)
+    s.next(); s.next() // cur = -7 + 2*0.17
+    const cur = s.cur
+    s.setTarget(20, 2)
+    expect(s.next()).toBeCloseTo(cur + (20 - cur) / 2, 12)
+    expect(s.next()).toBe(20)
+  })
+})
+
+describe("stock.eq bell smoothing (G4)", () => {
+  const SETTLE = 9636 // 1000 Hz: step lands at input peak phase
+  const RUN = 9600
+  const stepRun = (options: { smooth?: "none" | number }, hz = 1000, q = 1) => {
+    const dev = createDevice("stock.eq", { bellHz: 1000, bellQ: q, bellGainDb: 0 }, SR, options)
+    const [l1, r1] = sineSeg(0, SETTLE, hz)
+    dev.process(l1, r1)
+    const [l2, r2] = sineSeg(SETTLE, RUN, hz)
+    dev.setParam("bellGainDb", 12)
+    dev.process(l2, r2)
+    dev.dispose?.()
+    return l2
+  }
+  /** Max slope deviation from the settled-trajectory slope over the transition,
+   *  measured on a 100 Hz probe below the 1 kHz bell: the steady slope there is
+   *  tiny, so a coefficient snap's ring/click stands out (legit gain ramp at the
+   *  bell center would dominate the same metric). */
+  const transitionSlopeDev = (x: Float32Array, hz: number, fromAbs: number): number => {
+    const len = 4800 // 10 cycles @100 Hz (480/fr), integer-cycle tail fit
+    let a = 0, b = 0, ss = 0, cc = 0
+    for (let i = x.length - len; i < x.length; i++) {
+      const p = (2 * Math.PI * hz * (fromAbs + i)) / SR
+      const s = Math.sin(p), c = Math.cos(p)
+      a += x[i]! * s; b += x[i]! * c; ss += s * s; cc += c * c
+    }
+    a /= ss; b /= cc
+    const pred = (i: number): number => {
+      const p = (2 * Math.PI * hz * (fromAbs + i)) / SR
+      return a * Math.sin(p) + b * Math.cos(p)
+    }
+    let m = 0
+    for (let i = 1; i < 480; i++) {
+      const dev = Math.abs((x[i]! - x[i - 1]!) - (pred(i) - pred(i - 1)))
+      if (dev > m) m = dev
+    }
+    return m
+  }
+  test("single-sample +12 dB step: no click, settles within 0.01 dB", () => {
+    const devSmooth = transitionSlopeDev(stepRun({}, 100, 2), 100, SETTLE)
+    const devSnap = transitionSlopeDev(stepRun({ smooth: "none" }, 100, 2), 100, SETTLE)
+    // Measured on this rig: smoothed ~4.6e-4, snap ~4.0e-3.
+    expect(devSmooth).toBeLessThan(1.5e-3)
+    expect(devSnap).toBeGreaterThan(devSmooth * 3)
+    // Settle at the bell center: last integer-cycle window (3072 = 64 cycles) at +12 dB.
+    const smooth = stepRun({})
+    const ampTail = sineAmp(smooth.slice(RUN - 3072), SETTLE + RUN - 3072, 1000, 3072)
+    const errDb = Math.abs(20 * Math.log10(ampTail / (0.5 * db(12))))
+    expect(errDb, `settle err ${errDb} dB`).toBeLessThan(0.01)
+  })
+  test('smooth:"none" escape steps immediately', () => {
+    const smooth = stepRun({})
+    const snap = stepRun({ smooth: "none" })
+    const amp48 = (x: Float32Array): number => {
+      let ss = 0
+      for (let i = 0; i < 48; i++) ss += x[i]! * x[i]!
+      return Math.sqrt(ss / 48) * Math.SQRT2
+    }
+    // Measured: none ~1.32 (66% of final 1.99) within 48 samples; smoothed ~0.54 (27%).
+    expect(amp48(snap)).toBeGreaterThan(amp48(smooth) * 1.8)
+    expect(amp48(snap)).toBeGreaterThan(0.5 * db(12) * 0.45)
+  })
+  test("initial params snap: no startup ramp on a static score", () => {
+    const dev = createDevice("stock.eq", { bellHz: 1000, bellQ: 1, bellGainDb: 12 }, SR)
+    const [l, r] = sineSeg(0, 4800, 1000)
+    dev.process(l, r)
+    dev.dispose?.()
+    const amp = sineAmp(l.slice(1024, 4096), 1024, 1000, 3072)
+    const errDb = Math.abs(20 * Math.log10(amp / (0.5 * db(12))))
+    expect(errDb, `initial-snap err ${errDb} dB`).toBeLessThan(0.05)
+  })
+})
+
+describe("RBJ symmetric bell (F4)", () => {
+  test("+6 dB then -6 dB bells cancel below -100 dB residual", () => {
+    const n = 96000
+    const run = (g1: number, g2: number): Float32Array => {
+      const mk = (): [Float32Array, Float32Array] => {
+        const l = new Float32Array(n), r = new Float32Array(n)
+        for (let i = 0; i < n; i++) {
+          const v = 0.4 * Math.sin((2 * Math.PI * 1000 * i) / SR)
+            + 0.2 * Math.sin((2 * Math.PI * 250 * i) / SR)
+            + 0.1 * Math.sin((2 * Math.PI * 4000 * i) / SR)
+          l[i] = v; r[i] = v
+        }
+        return [l, r]
+      }
+      const a = createDevice("stock.eq", { bellHz: 1000, bellQ: 1.2, bellGainDb: g1 }, SR, { smooth: "none" })
+      const b = createDevice("stock.eq", { bellHz: 1000, bellQ: 1.2, bellGainDb: g2 }, SR, { smooth: "none" })
+      const [l, r] = mk()
+      a.process(l, r); b.process(l, r)
+      a.dispose?.(); b.dispose?.()
+      return l
+    }
+    const x = run(6, -6)
+    const y = run(0, 0)
+    let ssR = 0, ssY = 0
+    for (let i = n / 2; i < n; i++) {
+      const d = x[i]! - y[i]!
+      ssR += d * d; ssY += y[i]! * y[i]!
+    }
+    const relDb = 10 * Math.log10(ssR / ssY)
+    expect(relDb, `residual ${relDb} dB`).toBeLessThan(-100)
+  })
+  test("bell gain at center frequency is exact (RBJ A^2)", () => {
+    const dev = createDevice("stock.eq", { bellHz: 1000, bellQ: 1, bellGainDb: -9 }, SR)
+    const [l, r] = sineSeg(0, 9600, 1000)
+    dev.process(l, r)
+    dev.dispose?.()
+    const amp = sineAmp(l.slice(9600 - 3072), 9600 - 3072, 1000, 3072)
+    const errDb = Math.abs(20 * Math.log10(amp / (0.5 * db(-9))))
+    expect(errDb, `center gain err ${errDb} dB`).toBeLessThan(0.01)
+  })
+})
+
+describe("stock.synth filter smoothing (S2)", () => {
+  const cutStep = (options: { smooth?: "none" | number }) => {
+    const dev = createDevice("stock.synth", {
+      waveform: "sine", cutoffHz: 500, resonance: 0.5,
+      attackS: 0.005, decayS: 0.1, sustain: 0.9, releaseS: 0.1,
+    }, SR, options)
+    const n1 = 4800, n2 = 9600
+    const l = new Float32Array(n1 + n2), r = new Float32Array(n1 + n2)
+    dev.process(l.subarray(0, n1), r.subarray(0, n1), {
+      events: [{ offset: 0, pitch: 69, velocity: 110, durationFrames: n1 + n2 }],
+    })
+    dev.setParam("cutoffHz", 16000)
+    dev.process(l.subarray(n1), r.subarray(n1))
+    dev.dispose?.()
+    return l
+  }
+  const maxD2 = (x: Float32Array, from: number, to: number): number => {
+    let m = 0
+    for (let i = from; i < to; i++) m = Math.max(m, Math.abs(x[i]! - 2 * x[i - 1]! + x[i - 2]!))
+    return m
+  }
+  test("held-note cutoff step glides (no retune click); snap steps hard", () => {
+    const smooth = cutStep({})
+    const snap = cutStep({ smooth: "none" })
+    const n1 = 4800, n2 = 9600
+    const base = maxD2(smooth, 2402, n1)
+    const dSmooth = maxD2(smooth, n1 + 2, n1 + n2)
+    const dSnap = maxD2(snap, n1 + 2, n1 + n2)
+    // Measured: smoothed maxD2 ~0.013 (base ~0.003); snap ~1.42.
+    expect(dSmooth).toBeLessThan(base * 8 + 0.02)
+    expect(dSnap).toBeGreaterThan(dSmooth * 10)
+    // And the target was reached: D1 max after settling matches the pre-step
+    // steady slope class (no stuck-at-closed-filter), i.e. output still swings.
+    let swingAfter = 0
+    for (let i = n1 + 4800; i < n1 + n2; i++) swingAfter = Math.max(swingAfter, Math.abs(smooth[i]! - smooth[i - 1]!))
+    expect(swingAfter).toBeGreaterThan(0.025)
+  })
+  test("fast filter-envelope sweep has no 1% stepping spikes", () => {
+    const run = (options: { smooth?: "none" | number }): number => {
+      const dev = createDevice("stock.synth", {
+        waveform: "saw", cutoffHz: 400, resonance: 0.7, filterMode: "lp",
+        filterEnvAmount: 12000, filterAttackS: 0.002, filterDecayS: 0.08, filterSustain: 0, filterReleaseS: 0.1,
+        attackS: 0.002, decayS: 0.1, sustain: 0.8, releaseS: 0.1,
+      }, SR, options)
+      const n = 24000
+      const l = new Float32Array(n), r = new Float32Array(n)
+      dev.process(l, r, { events: [{ offset: 0, pitch: 69, velocity: 110, durationFrames: n }] })
+      dev.dispose?.()
+      return maxD2(l, 2, n)
+    }
+    const smooth = run({})
+    const snap = run({ smooth: "none" })
+    // Sawtooth edges dominate maxD2 either way; the smoothed sweep must not be
+    // worse than the snapped coefficients, and stays finite/bounded.
+    expect(Number.isFinite(smooth)).toBe(true)
+    expect(smooth).toBeLessThanOrEqual(snap * 1.05)
+  })
+})

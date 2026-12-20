@@ -29,6 +29,7 @@ export interface DeviceBuildOptions {
   irAsset?: string // sha256 of WAV IR asset (stock.convolver); resolved when projectDir given
   projectDir?: string // <project>/assets/<sha256> lookup root for convolver IR assets
   irChannels?: [Float32Array, Float32Array] // pre-decoded stereo IR (host/library/tests)
+  smooth?: "none" | number // global smoothing override (ms); "none" = instant steps
   sampleRateHint?: number
   instrument?: Instrument // stock.multisampler: decoded, rate-converted instrument (host/library/tests)
   preset?: string // stock.multisampler built-in preset name
@@ -111,6 +112,48 @@ const str = (p: Params, k: string, d: string): string => (typeof p[k] === "strin
 const bool = (p: Params, k: string, d: boolean): boolean =>
   (typeof p[k] === "boolean" ? (p[k] as boolean) : typeof p[k] === "number" ? p[k] !== 0 : d)
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
+
+/** Deterministic parameter smoother: linear ramp to target over `frames` samples
+ *  with exact snap on completion. Retargeting mid-ramp restarts from the current
+ *  value, so a continuously moving target (envelope/LFO/automation lane) lags
+ *  one-pole-style while a single step completes linearly. frames <= 0 = instant. */
+export class Smoother {
+  cur: number
+  tgt: number
+  private step = 0
+  private remain = 0
+  constructor(init = 0) { this.cur = this.tgt = init }
+  get active(): boolean { return this.remain > 0 }
+  snap(v: number): void { this.cur = this.tgt = v; this.remain = 0; this.step = 0 }
+  setTarget(v: number, frames: number): void {
+    if (frames <= 0) { this.snap(v); return }
+    if (v === this.tgt) return
+    if (v === this.cur) { this.snap(v); return }
+    this.tgt = v
+    this.remain = frames
+    this.step = (v - this.cur) / frames
+  }
+  next(): number {
+    if (this.remain > 0) {
+      this.cur += this.step
+      if (--this.remain === 0) this.cur = this.tgt
+    }
+    return this.cur
+  }
+}
+
+const DEFAULT_SMOOTH_MS = 5
+function resolveSmoothFrames(specSmooth: "none" | number | undefined, optSmooth: "none" | number | undefined, sr: number): number {
+  const m = optSmooth ?? specSmooth ?? DEFAULT_SMOOTH_MS
+  return m === "none" || !(m > 0) ? 0 : Math.max(1, Math.round((m * sr) / 1000))
+}
+/** Per-device param-name -> smoothing frames (spec smooth, caller override wins). */
+function smoothFramesFor(type: string, options: DeviceBuildOptions, sr: number): (name: string) => number {
+  const m = new Map<string, number>()
+  for (const sp of describe(type)?.params ?? []) m.set(sp.name, resolveSmoothFrames(sp.smooth, options.smooth, sr))
+  const dflt = resolveSmoothFrames(undefined, options.smooth, sr)
+  return (name: string): number => m.get(name) ?? dflt
+}
 const noteHz = (pitch: number): number => 440 * 2 ** ((clamp(pitch, 0, 127) - 69) / 12)
 /** Enum specs: choices joined by "|", degenerate 0..0 range (see mixer S()). */
 const isEnum = (s: ParamSpec): boolean => s.unit.includes("|") && s.min === 0 && s.max === 0
@@ -128,9 +171,12 @@ export function divisionFrames(division: string, bpm: number, sampleRate: number
 class Biq {
   x1 = 0; x2 = 0; y1 = 0; y2 = 0
   private b0 = 1; private b1 = 0; private b2 = 0; private a1 = 0; private a2 = 0
+  private readonly tgtC = new Float64Array(5)
+  private readonly stepC = new Float64Array(5)
+  private rampLeft = 0
   constructor(type: string, hz: number, q: number, gainDb: number, sr: number) { this.set(type, hz, q, gainDb, sr) }
-  /** Retune without resetting x/y state — automation-safe. */
-  set(type: string, hz: number, q: number, gainDb: number, sr: number): void {
+  /** Normalized [b0,b1,b2,a1,a2] for the given design into out[0..4]. */
+  private evalCoeffs(type: string, hz: number, q: number, gainDb: number, sr: number, out: Float64Array): void {
     const w = (2 * Math.PI * clamp(hz, 10, sr * 0.49)) / sr
     const c = Math.cos(w)
     const al = Math.sin(w) / (2 * Math.max(q, 0.05))
@@ -140,7 +186,7 @@ class Biq {
     else if (type === "bp") { b0 = al; b1 = 0; b2 = -al }
     else if (type === "notch") { b0 = 1; b1 = -2 * c; b2 = 1 }
     else if (type === "lowShelf" || type === "highShelf") {
-      // RBJ cookbook shelves; As = 10^(g/40) = sqrt(db(gain)) (bell below keeps legacy db() calibration).
+      // RBJ cookbook shelves; As = 10^(g/40) = sqrt(db(gain)).
       const A = db(gainDb), As = Math.sqrt(A), sq = Math.sqrt(As), t = 2 * sq * al
       let a0 = 0, a1c = 0, a2c = 0
       if (type === "lowShelf") {
@@ -152,18 +198,42 @@ class Biq {
         b2 = As * ((As + 1) + (As - 1) * c - t); a0 = (As + 1) - (As - 1) * c + t
         a1c = 2 * ((As - 1) - (As + 1) * c); a2c = (As + 1) - (As - 1) * c - t
       }
-      this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
-      this.a1 = a1c / a0; this.a2 = a2c / a0
+      out[0] = b0 / a0; out[1] = b1 / a0; out[2] = b2 / a0; out[3] = a1c / a0; out[4] = a2c / a0
       return
     }
-    else { const A = db(gainDb); b0 = 1 + al * A; b2 = 1 - al * A; b1 = -2 * c } // peaking bell
+    else {
+      // RBJ peaking EQ: A = 10^(g/40); +g/-g are exact inverses (b/a swap).
+      const A = 10 ** (gainDb / 40)
+      b0 = 1 + al * A; b1 = -2 * c; b2 = 1 - al * A
+      const a0 = 1 + al / A
+      out[0] = b0 / a0; out[1] = b1 / a0; out[2] = b2 / a0; out[3] = (-2 * c) / a0; out[4] = (1 - al / A) / a0
+      return
+    }
     const a0 = 1 + al
-    this.b0 = b0 / a0; this.b1 = b1 / a0; this.b2 = b2 / a0
-    this.a1 = (-2 * c) / a0; this.a2 = (1 - al) / a0
+    out[0] = b0 / a0; out[1] = b1 / a0; out[2] = b2 / a0; out[3] = (-2 * c) / a0; out[4] = (1 - al) / a0
+  }
+  /** Retune without resetting x/y state — automation-safe. */
+  set(type: string, hz: number, q: number, gainDb: number, sr: number): void {
+    this.evalCoeffs(type, hz, q, gainDb, sr, this.tgtC)
+    this.b0 = this.tgtC[0]!; this.b1 = this.tgtC[1]!; this.b2 = this.tgtC[2]!; this.a1 = this.tgtC[3]!; this.a2 = this.tgtC[4]!
+    this.rampLeft = 0
+  }
+  /** Retune with coefficient interpolation over `frames` samples (exact snap at
+   *  completion, applied in run()). frames <= 0 = instant set(). */
+  setRamp(type: string, hz: number, q: number, gainDb: number, sr: number, frames: number): void {
+    if (frames <= 0) { this.set(type, hz, q, gainDb, sr); return }
+    this.evalCoeffs(type, hz, q, gainDb, sr, this.tgtC)
+    const cur = [this.b0, this.b1, this.b2, this.a1, this.a2]
+    this.rampLeft = frames
+    for (let k = 0; k < 5; k++) this.stepC[k] = (this.tgtC[k]! - cur[k]!) / frames
+    if (this.stepC.every((s) => s === 0)) this.rampLeft = 0
   }
   coeffs(): number[] { return [this.b0, this.b1, this.b2, this.a1, this.a2] }
-  /** Copy coefficients from a twin retuned with identical params (synth L/R share). */
-  copyCoeffsFrom(o: Biq): void { this.b0 = o.b0; this.b1 = o.b1; this.b2 = o.b2; this.a1 = o.a1; this.a2 = o.a2 }
+  /** Copy coefficients (and any in-flight ramp) from a twin retuned identically. */
+  copyCoeffsFrom(o: Biq): void {
+    this.b0 = o.b0; this.b1 = o.b1; this.b2 = o.b2; this.a1 = o.a1; this.a2 = o.a2
+    this.tgtC.set(o.tgtC); this.stepC.set(o.stepC); this.rampLeft = o.rampLeft
+  }
   writeState(out: Float64Array, o: number): number {
     out[o] = this.b0; out[o + 1] = this.b1; out[o + 2] = this.b2; out[o + 3] = this.a1; out[o + 4] = this.a2
     out[o + 5] = this.x1; out[o + 6] = this.x2; out[o + 7] = this.y1; out[o + 8] = this.y2
@@ -172,9 +242,17 @@ class Biq {
   readState(s: Float64Array, o: number): number {
     this.b0 = s[o]!; this.b1 = s[o + 1]!; this.b2 = s[o + 2]!; this.a1 = s[o + 3]!; this.a2 = s[o + 4]!
     this.x1 = s[o + 5]!; this.x2 = s[o + 6]!; this.y1 = s[o + 7]!; this.y2 = s[o + 8]!
+    this.rampLeft = 0 // caller re-ramps toward current params on next refresh
     return o + 9
   }
   run(x: number): number {
+    if (this.rampLeft > 0) {
+      this.b0 += this.stepC[0]!; this.b1 += this.stepC[1]!; this.b2 += this.stepC[2]!
+      this.a1 += this.stepC[3]!; this.a2 += this.stepC[4]!
+      if (--this.rampLeft === 0) {
+        this.b0 = this.tgtC[0]!; this.b1 = this.tgtC[1]!; this.b2 = this.tgtC[2]!; this.a1 = this.tgtC[3]!; this.a2 = this.tgtC[4]!
+      }
+    }
     const y = this.b0 * x + this.b1 * this.x1 + this.b2 * this.x2 - this.a1 * this.y1 - this.a2 * this.y2
     this.x2 = this.x1; this.x1 = x; this.y2 = this.y1; this.y1 = y
     return y
@@ -243,6 +321,12 @@ class Compressor {
     this.atkC = coef(num(p, "attackMs", 10), sr)
     this.relC = coef(num(p, "releaseMs", 120), sr)
   }
+  /** Per-sample smoothed gain-curve params (threshold/ratio/knee). */
+  applyGainParams(thr: number, ratio: number, knee: number): void {
+    this.thr = thr
+    this.ratio = Math.max(1, ratio)
+    this.knee = Math.max(0, knee)
+  }
   /** x/xr = detector samples (linear). Returns gain reduction dB (>= 0). */
   step(x: number, xr: number): number {
     if (this.dk > 0) {
@@ -297,7 +381,8 @@ const gainDevice = (p: Params): Built => {
   }
 }
 
-const eqDevice = (p: Params, sr: number): Built => {
+const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  const sFr = smoothFramesFor("stock.eq", options, sr)
   // ponytail: 8 bands x 2 cascaded biquads x (L/R-or-M/S slot). Tilt uses lowShelf+highShelf; 24 dB/oct HP/LP cascades both stages.
   const bandBiquads: Biq[][][] = Array.from({ length: 8 }, () =>
     [[new Biq("bell", 1000, 0.707, 0, sr), new Biq("bell", 1000, 0.707, 0, sr)],
@@ -310,22 +395,36 @@ const eqDevice = (p: Params, sr: number): Built => {
   // Dynamic bands: a band-pass detector (own input, or the sidechain key) pulls the band gain down by <= range dB.
   const det = Array.from({ length: 8 }, () => [new Biq("bp", 1000, 1, 0, sr), new Biq("bp", 1000, 1, 0, sr)])
   const dEnv = new Float64Array(8); const dRed = new Float64Array(8); const dApplied = new Float64Array(8).fill(NaN)
-  const dKey: string[] = Array(8).fill("")
+  const dHz = new Float64Array(8).fill(NaN); const dQ = new Float64Array(8).fill(NaN)
   let tick = 0
-  let lastKey = ""
-  const refreshKey = (): string => [
-    num(p, "hpHz", 20), num(p, "hpSlope", 12), num(p, "lpHz", 20000), num(p, "lpSlope", 12),
-    num(p, "bellHz", 1000), num(p, "bellQ", 1), num(p, "bellGainDb", 0),
-    num(p, "midHz", 1000), num(p, "midQ", 1), num(p, "midGainDb", 0),
-    ...Array.from({ length: 8 }, (_, i) => [str(p, `band${i + 1}Type`, "off"), num(p, `band${i + 1}Hz`, 1000),
-      num(p, `band${i + 1}GainDb`, 0), num(p, `band${i + 1}Q`, 0.707), str(p, `band${i + 1}Slope`, "12"),
-      str(p, `band${i + 1}Channel`, "stereo"), num(p, `band${i + 1}DynRangeDb`, 0)].join(",")).join(";"),
-  ].join("|")
+  // Numeric dirty-version snapshot (no per-block string key): paramVersion bumps
+  // when any cached numeric/string param differs from the last applied values.
+  let paramVersion = 0
+  let appliedVersion = -1
+  let snapInit = false
+  let eqBuilt = false
+  const NUMS = 42
+  const snapN = new Float64Array(NUMS)
+  const snapS: string[] = Array(24).fill("")
+  const readSnap = (intoN: Float64Array, intoS: string[]): boolean => {
+    let dirty = !snapInit
+    let kN = 0, kS = 0
+    const chkN = (v: number): void => { if (intoN[kN] !== v) dirty = true; intoN[kN++] = v }
+    const chkS = (v: string): void => { if (intoS[kS] !== v) dirty = true; intoS[kS++] = v }
+    chkN(num(p, "hpHz", 20)); chkN(num(p, "hpSlope", 12)); chkN(num(p, "lpHz", 20000)); chkN(num(p, "lpSlope", 12))
+    chkN(num(p, "bellHz", 1000)); chkN(num(p, "bellQ", 1)); chkN(num(p, "bellGainDb", 0))
+    chkN(num(p, "midHz", 1000)); chkN(num(p, "midQ", 1)); chkN(num(p, "midGainDb", 0))
+    for (let i = 0; i < 8; i++) {
+      chkN(num(p, `band${i + 1}Hz`, 1000)); chkN(num(p, `band${i + 1}GainDb`, 0))
+      chkN(num(p, `band${i + 1}Q`, 0.707)); chkN(num(p, `band${i + 1}DynRangeDb`, 0))
+      chkS(str(p, `band${i + 1}Type`, "off")); chkS(str(p, `band${i + 1}Slope`, "12")); chkS(str(p, `band${i + 1}Channel`, "stereo"))
+    }
+    return dirty
+  }
   const refresh = (): void => {
-    // Dirty-check: trig recompute skipped when the resolved band tuple is unchanged.
-    const key = refreshKey()
-    if (key === lastKey) return
-    lastKey = key
+    if (paramVersion === appliedVersion) return
+    appliedVersion = paramVersion
+    const frames = eqBuilt ? 1 : 0 // 0 = snap (initial setup)
     dApplied.fill(NaN)
     const hpHz = num(p, "hpHz", 20); const lpHz = num(p, "lpHz", 20000)
     const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
@@ -334,13 +433,16 @@ const eqDevice = (p: Params, sr: number): Built => {
     const bHz = useMid ? num(p, "midHz", 1000) : num(p, "bellHz", 1000)
     const bQ = useMid ? num(p, "midQ", 1) : num(p, "bellQ", 1)
     const bG = useMid ? num(p, "midGainDb", 0) : num(p, "bellGainDb", 0)
+    const fHp = frames ? sFr("hpHz") : 0, fLp = frames ? sFr("lpHz") : 0
+    const fBell = frames ? sFr(useMid ? "midGainDb" : "bellGainDb") : 0
     for (let c = 0; c < 2; c++) {
-      hp[0][c].set("hp", hpHz, 0.707, 0, sr)
-      if (hp24) hp[1][c].set("hp", hpHz, 0.707, 0, sr)
-      lp[0][c].set("lp", lpHz, 0.707, 0, sr)
-      if (lp24) lp[1][c].set("lp", lpHz, 0.707, 0, sr)
-      bell[c].set("bell", bHz, bQ, bG, sr)
+      hp[0][c].setRamp("hp", hpHz, 0.707, 0, sr, fHp)
+      if (hp24) hp[1][c].setRamp("hp", hpHz, 0.707, 0, sr, fHp)
+      lp[0][c].setRamp("lp", lpHz, 0.707, 0, sr, fLp)
+      if (lp24) lp[1][c].setRamp("lp", lpHz, 0.707, 0, sr, fLp)
+      bell[c].setRamp("bell", bHz, bQ, bG, sr, fBell)
     }
+    const fBand = frames ? sFr("band1GainDb") : 0
     for (let i = 0; i < 8; i++) {
       const type = str(p, `band${i + 1}Type`, "off")
       if (type === "off") continue
@@ -348,13 +450,22 @@ const eqDevice = (p: Params, sr: number): Built => {
         q = num(p, `band${i + 1}Q`, 0.707), s24 = str(p, `band${i + 1}Slope`, "12") === "24"
       for (let slot = 0; slot < 2; slot++) {
         const s0 = bandBiquads[i][0][slot]!, s1 = bandBiquads[i][1][slot]!
-        if (type === "tilt") { s0.set("lowShelf", hz, q, -gain / 2, sr); s1.set("highShelf", hz, q, gain / 2, sr) }
-        else if ((type === "hp" || type === "lp") && s24) { s0.set(type, hz, 0.707, 0, sr); s1.set(type, hz, 0.707, 0, sr) }
-        else { s0.set(type === "bell" ? "bell" : type, hz, q, gain, sr); s1.set("bell", 1000, 1, 0, sr) }
+        if (type === "tilt") { s0.setRamp("lowShelf", hz, q, -gain / 2, sr, fBand); s1.setRamp("highShelf", hz, q, gain / 2, sr, fBand) }
+        else if ((type === "hp" || type === "lp") && s24) { s0.setRamp(type, hz, 0.707, 0, sr, fBand); s1.setRamp(type, hz, 0.707, 0, sr, fBand) }
+        else { s0.setRamp(type === "bell" ? "bell" : type, hz, q, gain, sr, fBand); s1.setRamp("bell", 1000, 1, 0, sr, fBand) }
       }
     }
+    eqBuilt = true
   }
-  refresh()
+  const refreshIfDirty = (): void => {
+    if (readSnap(snapN, snapS)) { snapInit = true; paramVersion++; refresh() }
+  }
+  // Pre-allocated per-block band/dyn lists (reused slots, no per-block alloc).
+  const activeBuf: { i: number; type: string; channel: string; cascade: boolean }[] =
+    Array.from({ length: 8 }, () => ({ i: 0, type: "off", channel: "stereo", cascade: false }))
+  const dynBuf: { i: number; thr: number; range: number; atk: number; rel: number; sc: boolean }[] =
+    Array.from({ length: 8 }, () => ({ i: 0, thr: 0, range: 0, atk: 0, rel: 0, sc: false }))
+  refreshIfDirty()
   const eqBiquads: Biq[] = []
   for (const band of bandBiquads) for (const pair of band) for (const b of pair) eqBiquads.push(b)
   for (const group of [hp, lp]) for (const pair of group) for (const b of pair) eqBiquads.push(b)
@@ -380,56 +491,65 @@ const eqDevice = (p: Params, sr: number): Built => {
       dRed.set(s.subarray(o, o + 8)); o += 8
       dApplied.set(s.subarray(o, o + 8)); o += 8
       tick = s[o]!
-      lastKey = refreshKey()
+      snapInit = false // force re-refresh (re-ramp from restored coeffs) next block
+      appliedVersion = -1
       for (let i = 0; i < 8; i++) {
         const type = str(p, `band${i + 1}Type`, "off")
-        dKey[i] = type !== "off" && type !== "hp" && type !== "lp" && type !== "notch" && num(p, `band${i + 1}DynRangeDb`, 0) > 0
-          ? `${num(p, `band${i + 1}Hz`, 1000)}|${num(p, `band${i + 1}Q`, 0.707)}` : ""
+        const live = type !== "off" && type !== "hp" && type !== "lp" && type !== "notch" && num(p, `band${i + 1}DynRangeDb`, 0) > 0
+        dHz[i] = live ? num(p, `band${i + 1}Hz`, 1000) : NaN
+        dQ[i] = live ? num(p, `band${i + 1}Q`, 0.707) : NaN
       }
     },
     process(l, r, ctx = {}) {
-      refresh()
+      refreshIfDirty()
       const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
-      const active: { i: number; type: string; channel: string; cascade: boolean }[] = []
+      let nActive = 0
       for (let i = 0; i < 8; i++) {
         const type = str(p, `band${i + 1}Type`, "off")
         if (type === "off") continue
-        active.push({ i, type, channel: str(p, `band${i + 1}Channel`, "stereo"),
-          cascade: type === "tilt" || ((type === "hp" || type === "lp") && str(p, `band${i + 1}Slope`, "12") === "24") })
+        const b = activeBuf[nActive++]!
+        b.i = i; b.type = type; b.channel = str(p, `band${i + 1}Channel`, "stereo")
+        b.cascade = type === "tilt" || ((type === "hp" || type === "lp") && str(p, `band${i + 1}Slope`, "12") === "24")
       }
-      const dyn: { i: number; thr: number; range: number; atk: number; rel: number; sc: boolean }[] = []
-      for (const b of active) {
+      let nDyn = 0
+      for (let ai = 0; ai < nActive; ai++) {
+        const b = activeBuf[ai]!
         if (b.type === "off" || b.type === "hp" || b.type === "lp" || b.type === "notch") continue
         const n = `band${b.i + 1}`, range = num(p, `${n}DynRangeDb`, 0)
         if (range <= 0) continue
         const hz = num(p, `${n}Hz`, 1000), q = num(p, `${n}Q`, 0.707)
-        const k = `${hz}|${q}`
-        if (k !== dKey[b.i]) { dKey[b.i] = k; det[b.i]![0]!.set("bp", hz, Math.max(q, 0.5), 0, sr); det[b.i]![1]!.set("bp", hz, Math.max(q, 0.5), 0, sr) }
-        dyn.push({ i: b.i, thr: num(p, `${n}DynThresholdDb`, -30), range,
-          atk: coef(num(p, `${n}DynAttackMs`, 10), sr), rel: coef(num(p, `${n}DynReleaseMs`, 120), sr),
-          sc: bool(p, `${n}DynSidechain`, false) && ctx.sidechain !== undefined })
+        if (hz !== dHz[b.i] || q !== dQ[b.i]) {
+          dHz[b.i] = hz; dQ[b.i] = q
+          det[b.i]![0]!.set("bp", hz, Math.max(q, 0.5), 0, sr); det[b.i]![1]!.set("bp", hz, Math.max(q, 0.5), 0, sr)
+        }
+        const d = dynBuf[nDyn++]!
+        d.i = b.i; d.thr = num(p, `${n}DynThresholdDb`, -30); d.range = range
+        d.atk = coef(num(p, `${n}DynAttackMs`, 10), sr); d.rel = coef(num(p, `${n}DynReleaseMs`, 120), sr)
+        d.sc = bool(p, `${n}DynSidechain`, false) && ctx.sidechain !== undefined
       }
       const runBand = (i: number, cascade: boolean, slot: number, v: number): number => {
         const s0 = bandBiquads[i][0][slot]!
         return cascade ? bandBiquads[i][1][slot]!.run(s0.run(v)) : s0.run(v)
       }
       for (let i = 0; i < l.length; i++) {
-        for (const d of dyn) {
+        for (let di = 0; di < nDyn; di++) {
+          const d = dynBuf[di]!
           const kL = d.sc ? ctx.sidechain![0][i]! : l[i]!, kR = d.sc ? ctx.sidechain![1][i]! : r[i]!
           const a = Math.max(Math.abs(det[d.i]![0]!.run(kL)), Math.abs(det[d.i]![1]!.run(kR)))
           dEnv[d.i] += (a - dEnv[d.i]!) * (a > dEnv[d.i]! ? d.atk : d.rel)
           dRed[d.i] = clamp(20 * Math.log10(Math.max(dEnv[d.i]!, 1e-6)) - d.thr, 0, d.range)
         }
         // coefficients retune on a fixed 8-sample grid (independent of block splits)
-        if ((tick++ & 7) === 0) for (const d of dyn) {
+        if ((tick++ & 7) === 0) for (let di = 0; di < nDyn; di++) {
+          const d = dynBuf[di]!
           if (Math.abs(dRed[d.i]! - dApplied[d.i]!) < 0.02) continue
           dApplied[d.i] = dRed[d.i]!
           const n = `band${d.i + 1}`, type = str(p, `${n}Type`, "off"), hz = num(p, `${n}Hz`, 1000),
             q = num(p, `${n}Q`, 0.707), gain = num(p, `${n}GainDb`, 0) - dRed[d.i]!
           for (let slot = 0; slot < 2; slot++) {
             const s0 = bandBiquads[d.i]![0]![slot]!
-            if (type === "tilt") { s0.set("lowShelf", hz, q, -gain / 2, sr); bandBiquads[d.i]![1]![slot]!.set("highShelf", hz, q, gain / 2, sr) }
-            else s0.set(type, hz, q, gain, sr)
+            if (type === "tilt") { s0.setRamp("lowShelf", hz, q, -gain / 2, sr, 16); bandBiquads[d.i]![1]![slot]!.setRamp("highShelf", hz, q, gain / 2, sr, 16) }
+            else s0.setRamp(type, hz, q, gain, sr, 16)
           }
         }
         let x = hp[0][0].run(l[i]!); let y = hp[0][1].run(r[i]!)
@@ -437,7 +557,8 @@ const eqDevice = (p: Params, sr: number): Built => {
         x = bell[0].run(x); y = bell[1].run(y)
         x = lp[0][0].run(x); y = lp[0][1].run(y)
         if (lp24) { x = lp[1][0].run(x); y = lp[1][1].run(y) }
-        for (const b of active) {
+        for (let ai = 0; ai < nActive; ai++) {
+          const b = activeBuf[ai]!
           if (b.channel === "mid") {
             const m = (x + y) / 2, s = (x - y) / 2, mo = runBand(b.i, b.cascade, 0, m)
             x = mo + s; y = mo - s
@@ -453,20 +574,44 @@ const eqDevice = (p: Params, sr: number): Built => {
   }
 }
 
-const compDevice = (p: Params, sr: number): Built => {
+const compDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  const sFr = smoothFramesFor("stock.compressor", options, sr)
   const comp = new Compressor(p, sr)
-  let compKey = ""
+  // Numeric dirty-version snapshot for the snapping params (attack/release/detector HP).
+  let paramVersion = 0
+  let appliedVersion = -1
+  let snapInit = false
+  const snap = new Float64Array(6)
+  // Smoothed per-sample (initial values snapped at build: no startup ramp).
+  const smThr = new Smoother(num(p, "thresholdDbfs", -18))
+  const smRatio = new Smoother(num(p, "ratio", 4))
+  const smKnee = new Smoother(num(p, "kneeDb", 0))
+  const smMakeup = new Smoother(num(p, "makeupDb", 0))
+  const smMix = new Smoother(clamp(num(p, "mix", 1), 0, 1))
+  const fThr = sFr("thresholdDbfs"), fRatio = sFr("ratio"), fKnee = sFr("kneeDb")
+  const fMakeup = sFr("makeupDb"), fMix = sFr("mix")
   return {
     id: "stock.compressor", type: "stock.compressor", params: p, latency: 0,
     process(l, r, ctx = {}) {
-      const ckey = `${num(p, "thresholdDbfs", -18)}|${num(p, "ratio", 4)}|${num(p, "kneeDb", 0)}|${num(p, "detectorHpHz", 0)}|${num(p, "attackMs", 10)}|${num(p, "releaseMs", 120)}|${sr}`
-      if (ckey !== compKey) { compKey = ckey; comp.refresh(p, sr) }
-      const mix = clamp(num(p, "mix", 1), 0, 1)
-      const makeup = db(num(p, "makeupDb", 0))
+      let dirty = !snapInit
+      const vals = [num(p, "thresholdDbfs", -18), num(p, "ratio", 4), num(p, "kneeDb", 0),
+        num(p, "detectorHpHz", 0), num(p, "attackMs", 10), num(p, "releaseMs", 120)]
+      for (let k = 0; k < 6; k++) { if (snap[k] !== vals[k]) dirty = true; snap[k] = vals[k]! }
+      if (dirty) {
+        snapInit = true
+        paramVersion++
+        if (paramVersion !== appliedVersion) { appliedVersion = paramVersion; comp.refresh(p, sr) }
+      }
+      smThr.setTarget(vals[0]!, fThr); smRatio.setTarget(vals[1]!, fRatio); smKnee.setTarget(vals[2]!, fKnee)
+      smMakeup.setTarget(num(p, "makeupDb", 0), fMakeup)
+      smMix.setTarget(clamp(num(p, "mix", 1), 0, 1), fMix)
       const key = ctx.sidechain?.[0] ?? l
       const keyR = ctx.sidechain?.[1] ?? r
       let keyPeak = -1, keyAt = 0 // loudest detector sample so far in this block: what the reduction answers to
       for (let i = 0; i < l.length; i++) {
+        comp.applyGainParams(smThr.next(), smRatio.next(), smKnee.next())
+        const makeup = db(smMakeup.next())
+        const mix = smMix.next()
         const red = comp.step(key[i], keyR[i])
         const meter = ctx.meter
         if (meter && i >= meter.from && i < meter.until) {
@@ -699,6 +844,17 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
   const erLp = [0, 0]; const dcX = [0, 0]; const dcY = [0, 0]
   const erTapL = new Int32Array(8); const erTapR = new Int32Array(8)
   let revKey = ""; let erKey = ""; let wetNorm = 1
+  const sFr = smoothFramesFor("stock.reverb", options, sr)
+  // Smoothed per-sample (initial values snapped at build).
+  const smMix = new Smoother(clamp(num(p, "mix", 1), 0, 1))
+  const smWidth = new Smoother(clamp(num(p, "width", 1), 0, 2))
+  const smErMix = new Smoother(clamp(num(p, "erMix", 0.3), 0, 1))
+  const smDampDb = new Smoother(clamp(num(p, "dampingDb", 6), 0, 24))
+  const fMix = sFr("mix"), fWidth = sFr("width"), fErMix = sFr("erMix"), fDamp = sFr("dampingDb"), fHiCut = sFr("highCutHz")
+  const dampOf = (dampingDb: number): number => {
+    const fc = clamp(20000 * 10 ** (-dampingDb / 20), 200, 20000)
+    return dampingDb <= 0 ? 1 : clamp(1 - Math.exp((-2 * Math.PI * fc) / sr), 0.001, 1)
+  }
   return {
     id: "stock.reverb", type: "stock.reverb", params: p, latency: 0, // pre-delay and tail are musical
     process(l, r) {
@@ -713,22 +869,22 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
       // filtered and raw output, or resuming stale state, would click.
       const trackHiCut = highCut < 20000 || hiCutHz !== -1
       if (trackHiCut && highCut !== hiCutHz) {
+        const firstEngage = hiCutHz === -1 // snap initial setup; ramp later changes
         hiCutHz = highCut
-        hiCut[0].set("lp", highCut, 0.707, 0, sr)
-        hiCut[1].set("lp", highCut, 0.707, 0, sr)
+        hiCut[0].setRamp("lp", highCut, 0.707, 0, sr, firstEngage ? 0 : fHiCut)
+        hiCut[1].setRamp("lp", highCut, 0.707, 0, sr, firstEngage ? 0 : fHiCut)
       }
-      const width = clamp(num(p, "width", 1), 0, 2)
-      const mix = clamp(num(p, "mix", 1), 0, 1)
+      smMix.setTarget(clamp(num(p, "mix", 1), 0, 1), fMix)
+      smWidth.setTarget(clamp(num(p, "width", 1), 0, 2), fWidth)
+      smErMix.setTarget(clamp(num(p, "erMix", 0.3), 0, 1), fErMix)
+      smDampDb.setTarget(dampingDb, fDamp)
       const plate = str(p, "algorithm", "room") === "plate"
       const room = clamp(num(p, "roomSize", 1), 0.5, 2)
       const modInc = clamp(num(p, "modRateHz", 0.6), 0.05, 5) / sr
       const modDepth = (clamp(num(p, "modDepthMs", 0.4), 0, 5) * sr) / 1000
-      const erMix = clamp(num(p, "erMix", 0.3), 0, 1)
       const pre = clamp(Math.round((num(p, "preDelayMs", 20) * sr) / 1000), 0, Math.round(0.5 * sr))
-      // dampingDb -> high-frequency one-pole cutoff (more dB = darker)
-      const fc = clamp(20000 * 10 ** (-dampingDb / 20), 200, 20000)
-      const damp = dampingDb <= 0 ? 1 : clamp(1 - Math.exp((-2 * Math.PI * fc) / sr), 0.001, 1)
-      const key = `${decay}|${damp}|${lowCut}|${plate ? 1 : 0}|${room}`
+      // damp is excluded from the structural key: it no longer rebuilds lines (applied per-sample below).
+      const key = `${decay}|${lowCut}|${plate ? 1 : 0}|${room}`
       if (key !== revKey) {
         revKey = key
         const used = new Set<number>()
@@ -752,8 +908,10 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
       }
       for (let o = 0; o < l.length; o += FDN_CH) {
         const n = Math.min(FDN_CH, l.length - o)
+        let damp = dampOf(smDampDb.cur)
         // pass 1: pre-delayed input -> mid/side, early reflections (damped + DC-blocked)
         for (let i = 0; i < n; i++) {
+          damp = dampOf(smDampDb.next())
           ringL[rp] = l[o + i]!; ringR[rp] = r[o + i]!
           const at = (back: number): number => { const q = rp - back; return q < 0 ? q + R : q }
           const xL = ringL[at(pre)]!; const xR = ringR[at(pre)]!
@@ -774,6 +932,9 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
         // pass 3: early/late blend, low cut, width, dry/wet
         for (let i = 0; i < n; i++) {
           const dryL = l[o + i]!; const dryR = r[o + i]!
+          const erMix = smErMix.next()
+          const width = smWidth.next()
+          const mix = smMix.next()
           // Decay normalization belongs to the late field alone.
           let wL = cut[0].run(outL[i]! * 0.7071 * wetNorm + erMix * erDL[i]!)
           let wR = cut[1].run(outR[i]! * 0.7071 * wetNorm + erMix * erDR[i]!)
@@ -843,7 +1004,8 @@ const SAT_CURVES: Record<string, (x: number) => number> = {
   tube: (x) => Math.tanh(x + 0.25) - Math.tanh(0.25), // asymmetric: even harmonics + DC (blocked below)
 }
 
-const satDevice = (p: Params, sr: number): Built => {
+const satDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  const sFr = smoothFramesFor("stock.saturation", options, sr)
   const latency = satLatencyFrames(satOversample(p.oversample)) // fixed at build; mismatch only if automated across factors
   const dcR = 1 - (2 * Math.PI * 20) / sr
   const tone = [0, 0]; const dcx = [0, 0]; const dcy = [0, 0]
@@ -854,36 +1016,52 @@ const satDevice = (p: Params, sr: number): Built => {
   const upA = [new HbUp(), new HbUp()], upB = [new HbUp(), new HbUp()]
   const dnA = [new HbDown(), new HbDown()], dnB = [new HbDown(), new HbDown()]
   const a = new Float64Array(2), b = new Float64Array(2)
+  // Smoothed per-sample (initial values snapped at build).
+  const smDrive = new Smoother(clamp(num(p, "driveDb", 6), -12, 24))
+  const smOut = new Smoother(num(p, "outputDb", 0))
+  const smMix = new Smoother(clamp(num(p, "mix", 1), 0, 1))
+  const smToneK = new Smoother(1 - Math.exp((-2 * Math.PI * clamp(num(p, "toneHz", 5000), 100, sr * 0.49)) / sr))
+  const fDrive = sFr("driveDb"), fOut = sFr("outputDb"), fMix = sFr("mix"), fTone = sFr("toneHz")
+  let normCacheKey = NaN
+  let normCache = 1
+  let normCurve: ((x: number) => number) | undefined
   return {
     id: "stock.saturation", type: "stock.saturation", params: p, latency,
     process(l, r) {
-      const drive = db(clamp(num(p, "driveDb", 6), -12, 24))
-      const outG = db(num(p, "outputDb", 0))
-      const mix = clamp(num(p, "mix", 1), 0, 1)
+      smDrive.setTarget(clamp(num(p, "driveDb", 6), -12, 24), fDrive)
+      smOut.setTarget(num(p, "outputDb", 0), fOut)
+      smMix.setTarget(clamp(num(p, "mix", 1), 0, 1), fMix)
+      smToneK.setTarget(1 - Math.exp((-2 * Math.PI * clamp(num(p, "toneHz", 5000), 100, sr * 0.49)) / sr), fTone)
       const os = satOversample(p.oversample)
       const extra = Math.max(0, latency - satLatencyFrames(os))
       const toneG = 0.4 // fixed-amount tilt; the schema has no tone amount
-      const toneHz = clamp(num(p, "toneHz", 5000), 100, sr * 0.49)
-      const tk = 1 - Math.exp((-2 * Math.PI * toneHz) / sr)
       const curve = SAT_CURVES[str(p, "mode", "soft")] ?? SAT_CURVES.soft!
-      const dl = Math.min(drive, 4)
-      const norm = Math.max(Math.abs(curve(dl)), Math.abs(curve(-dl))) || 1 // auto output compensation
-      const shape = (x: number): number => curve(x * drive) / norm
       const chans = [l, r]
       for (let i = 0; i < l.length; i++) {
         w = (w + 1) & 63
+        const driveDb = smDrive.next()
+        const drive = db(driveDb)
+        const outG = db(smOut.next())
+        const mix = smMix.next()
+        const tk = smToneK.next()
+        if (driveDb !== normCacheKey || curve !== normCurve) {
+          const dl = Math.min(drive, 4)
+          normCache = Math.max(Math.abs(curve(dl)), Math.abs(curve(-dl))) || 1 // auto output compensation
+          normCacheKey = driveDb; normCurve = curve
+        }
+        const norm = normCache
         for (let c = 0; c < 2; c++) {
           const x = chans[c]![i]!
           dry[c]![w] = x
           let s: number
-          if (os === 1) s = shape(x)
+          if (os === 1) s = curve(x * drive) / norm
           else if (os === 2) {
             up2[c]!.push(x, a, 0)
-            s = dn2[c]!.push(shape(a[0]!), shape(a[1]!))
+            s = dn2[c]!.push(curve(a[0]! * drive) / norm, curve(a[1]! * drive) / norm)
           } else {
             upA[c]!.push(x, a, 0)
-            upB[c]!.push(a[0]!, b, 0); const z0 = dnB[c]!.push(shape(b[0]!), shape(b[1]!))
-            upB[c]!.push(a[1]!, b, 0); const z1 = dnB[c]!.push(shape(b[0]!), shape(b[1]!))
+            upB[c]!.push(a[0]!, b, 0); const z0 = dnB[c]!.push(curve(b[0]! * drive) / norm, curve(b[1]! * drive) / norm)
+            upB[c]!.push(a[1]!, b, 0); const z1 = dnB[c]!.push(curve(b[0]! * drive) / norm, curve(b[1]! * drive) / norm)
             s = dnA[c]!.push(z0, z1)
           }
           // DC blocker: asymmetric curves (tube) must not leave a rail
@@ -1052,10 +1230,13 @@ interface SynthVoice extends Gesture {
   detune: Float64Array; panL: Float64Array; panR: Float64Array
   lfoPhase: number; lfoHold: number; lfoSeed: number
   filtL: Biq; filtR: Biq
-  /** Velocity-folded static cutoff (velCutoff is per-voice constant). */
-  velCut: number
+  /** Velocity cutoff factor (velCutoff is per-voice constant): target = device cutoff x factor. */
+  velFactor: number
+  /** Last coefficients actually applied to the per-voice filters. */
   lastCut: number
-  ctrlCountdown: number
+  lastQ: number
+  cutSm: Smoother
+  qSm: Smoother
   /** Note expression (P1): key addresses events; tune in semitones; gl/gr per-note pan gains. */
   key: number; tune: number; gl: number; gr: number; modPhase: number
   pend: { offset: number; expr: NoteExpressionKind; value: number }[]; pi: number
@@ -1147,8 +1328,23 @@ const applyVoiceExpr = (v: SynthVoice, expr: NoteExpressionKind, value: number):
   else if (expr === "pan") [v.gl, v.gr] = notePanGains(value)
 }
 
-const synthDevice = (p: Params, sr: number): Built => {
+const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  const sFr = smoothFramesFor("stock.synth", options, sr)
+  const fCut = sFr("cutoffHz"), fQ = sFr("resonance")
   let voices: SynthVoice[] = []
+  // Reused controller scratch (no per-block filter/sort alloc) and unison-array pool.
+  const ctlScratch: (CcEvent | PitchBendEvent)[] = []
+  const arrayPool: { detune: Float64Array; panL: Float64Array; panR: Float64Array; ph1: Float64Array; ph2: Float64Array }[] = []
+  const takeUnisonArrays = (n: number) => {
+    for (let k = arrayPool.length - 1; k >= 0; k--) {
+      const a = arrayPool[k]!
+      if (a.detune.length === n) { arrayPool.splice(k, 1); return a }
+    }
+    return { detune: new Float64Array(n), panL: new Float64Array(n), panR: new Float64Array(n), ph1: new Float64Array(n), ph2: new Float64Array(n) }
+  }
+  const releaseUnisonArrays = (v: SynthVoice): void => {
+    if (arrayPool.length < 64) arrayPool.push({ detune: v.detune, panL: v.panL, panR: v.panR, ph1: v.ph1, ph2: v.ph2 })
+  }
   // Track controllers (CC1 mod wheel, CC11 expression, CC64 sustain, pitch bend) persist across blocks.
   let exprV = 1, modV = 0, sustainOn = false, bendV = 0
   let exprA = new Float64Array(0), modA = exprA, susA = exprA, bendA = exprA
@@ -1194,13 +1390,21 @@ const synthDevice = (p: Params, sr: number): Built => {
       const velCutoff = num(p, "velCutoff", 0)
       const pitchEnvAmount = num(p, "pitchEnvAmount", 0)
       const pitchEnvDecayF = Math.max(1, (num(p, "pitchEnvDecayMs", 100) * sr) / 1000)
-      // velCutoff is constant per voice: fold it at note-on, not per-sample.
-      const modulated = filterEnvAmount !== 0 || (lfoDest === "cutoff" && lfoAmount !== 0)
       const osc2Ratio = 2 ** (osc2Detune / 1200)
       // Sample-accurate controller timelines for this block.
       const frames = l.length
       if (exprA.length < frames) { exprA = new Float64Array(frames); modA = new Float64Array(frames); susA = new Float64Array(frames); bendA = new Float64Array(frames) }
-      const ctl = (ctx.events ?? []).filter(ev => "cc" in ev || "pitchBend" in ev).sort((a, b) => a.offset - b.offset)
+      ctlScratch.length = 0
+      let ctlSorted = true
+      let ctlPrev = -Infinity
+      for (const ev of ctx.events ?? []) {
+        if (!("cc" in ev || "pitchBend" in ev)) continue
+        if (ev.offset < ctlPrev) ctlSorted = false
+        ctlPrev = ev.offset
+        ctlScratch.push(ev)
+      }
+      if (!ctlSorted) ctlScratch.sort((a, b) => a.offset - b.offset)
+      const ctl = ctlScratch
       for (let i = 0, k = 0; i < frames; i++) {
         for (; k < ctl.length && Math.round(ctl[k]!.offset) <= i; k++) {
           const c = ctl[k]!
@@ -1221,11 +1425,8 @@ const synthDevice = (p: Params, sr: number): Built => {
         const age = Math.max(0, -start) // note began in an earlier block: pre-roll it
         const f0 = noteHz(ev.pitch)
         const velNorm = clamp(ev.velocity, 1, 127) / 127
-        const detune = new Float64Array(unison)
-        const panL = new Float64Array(unison)
-        const panR = new Float64Array(unison)
-        const ph1 = new Float64Array(unison)
-        const ph2 = new Float64Array(unison)
+        const ua = takeUnisonArrays(unison)
+        const { detune, panL, panR, ph1, ph2 } = ua
         for (let u = 0; u < unison; u++) {
           const pos = unison > 1 ? (u / (unison - 1)) * 2 - 1 : 0
           detune[u] = unison > 1 ? 2 ** ((((u / (unison - 1)) - 0.5) * unisonDetune) / 1200) : 1
@@ -1259,7 +1460,8 @@ const synthDevice = (p: Params, sr: number): Built => {
             if (pvAge < pv.dur) { legatoFrom = pv; pv.dur = Math.max(0, pvAge); pv.rF = Math.min(pv.rF, 0.005 * sr); pv.life = pv.dur + pv.rF; break }
           }
         }
-        const velCut = velCutoff !== 0 ? clamp(cutoff * 2 ** ((velCutoff * (velNorm - 1)) / 1200), 20, sr * 0.49) : cutoff
+        const velFactor = velCutoff !== 0 ? 2 ** ((velCutoff * (velNorm - 1)) / 1200) : 1
+        const velCut = clamp(cutoff * velFactor, 20, sr * 0.49)
         const glideTau = legatoFrom ? Math.max(tau, 0.03 * sr) : tau
         const v: SynthVoice = {
           bendCents: ev.bendCents, expression: ev.expression,
@@ -1276,7 +1478,8 @@ const synthDevice = (p: Params, sr: number): Built => {
           filtR: new Biq(stageType, velCut, q, 0, sr),
           filt2L: new Biq("lp", velCut, q, 0, sr),
           filt2R: new Biq("lp", velCut, q, 0, sr),
-          velCut, lastCut: velCut, ctrlCountdown: 0,
+          velFactor, lastCut: velCut, lastQ: q,
+          cutSm: new Smoother(velCut), qSm: new Smoother(q),
           key: ev.pitch, tune: 0, gl: 1, gr: 1, modPhase: 0, pend: [], pi: 0,
         }
         v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
@@ -1297,14 +1500,6 @@ const synthDevice = (p: Params, sr: number): Built => {
       const keep: SynthVoice[] = []
       const unisonNorm = unison > 1 ? 1 / Math.sqrt(unison) : 1
       for (const v of voices) {
-        if (!modulated) {
-          // Shared L/R coefficients: retune once, copy to the twin.
-          if (v.lastCut !== v.velCut) {
-            v.lastCut = v.velCut
-            v.filtL.set(stageType, v.velCut, q, 0, sr); v.filtR.copyCoeffsFrom(v.filtL)
-            if (lp24) { v.filt2L.set("lp", v.velCut, q, 0, sr); v.filt2R.copyCoeffsFrom(v.filt2L) }
-          }
-        }
         let age = v.age
         for (let i = Math.max(0, v.start); i < l.length; i++, age++) {
           // CC64: a note reaching note-off with the pedal down keeps sounding until the pedal lifts.
@@ -1344,25 +1539,27 @@ const synthDevice = (p: Params, sr: number): Built => {
           let pw = pulseWidth
           if (lfoDest === "pulseWidth" && lfoAmount !== 0)
             pw = clamp(pulseWidth + (lfoAmount / 1200) * lfo * 0.45, 0.05, 0.95)
-          // Filter: control-rate retune (every 16 samples or on material change).
-          if (modulated) {
-            if (v.ctrlCountdown <= 0) {
-              let cut = v.velCut
-              let need = false
-              if (lfoDest === "cutoff" && lfoAmount !== 0) { cut *= 2 ** ((lfo * lfoAmount) / 1200); need = true }
-              if (filterEnvAmount !== 0) {
-                const fenv = synthEnvAt(age, v.dur, v.fA, v.fD, v.fSus, v.fR)
-                cut += filterEnvAmount * fenv; need = true
-              }
-              cut = clamp(cut, 20, sr * 0.49)
-              if (need && Math.abs(cut - v.lastCut) > Math.max(1, v.lastCut * 0.01)) {
-                v.lastCut = cut
-                v.filtL.set(stageType, cut, q, 0, sr)
-                v.filtR.copyCoeffsFrom(v.filtL)
-                if (lp24) { v.filt2L.set("lp", cut, q, 0, sr); v.filt2R.copyCoeffsFrom(v.filt2L) }
-              }
-              v.ctrlCountdown = 16
-            } else v.ctrlCountdown--
+          // Filter: per-sample smoothed cutoff/resonance (device cutoff x velocity
+          // factor, modulated by filter env / cutoff LFO); retune only when the
+          // smoothed value actually moved, so steady voices cost no trig.
+          {
+            let cutT = clamp(cutoff * v.velFactor, 20, sr * 0.49)
+            if (lfoDest === "cutoff" && lfoAmount !== 0) cutT *= 2 ** ((lfo * lfoAmount) / 1200)
+            if (filterEnvAmount !== 0) {
+              const fenv = synthEnvAt(age, v.dur, v.fA, v.fD, v.fSus, v.fR)
+              cutT += filterEnvAmount * fenv
+            }
+            cutT = clamp(cutT, 20, sr * 0.49)
+            v.cutSm.setTarget(cutT, fCut)
+            v.qSm.setTarget(q, fQ)
+            const cutCur = v.cutSm.next()
+            const qCur = v.qSm.next()
+            if (cutCur !== v.lastCut || qCur !== v.lastQ) {
+              v.lastCut = cutCur; v.lastQ = qCur
+              v.filtL.set(stageType, cutCur, qCur, 0, sr)
+              v.filtR.copyCoeffsFrom(v.filtL)
+              if (lp24) { v.filt2L.set("lp", cutCur, qCur, 0, sr); v.filt2R.copyCoeffsFrom(v.filt2L) }
+            }
           }
           let rawL = 0; let rawR = 0
           const subInc = (baseF * 0.5 * pitchMul) / sr
@@ -1401,6 +1598,7 @@ const synthDevice = (p: Params, sr: number): Built => {
         v.start = 0
         v.pend.length = 0; v.pi = 0
         if (age < v.life) keep.push(v)
+        else releaseUnisonArrays(v)
       }
       voices = keep
     },
@@ -2184,7 +2382,13 @@ const bitcrusherDevice = (p: Params, sr: number): Built => {
   }
 }
 
-const filterDevice = (p: Params, sr: number): Built => {
+const filterDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
+  const sFr = smoothFramesFor("stock.filter", options, sr)
+  const smCut = new Smoother(clamp(num(p, "cutoffHz", 1000), 20, sr * 0.49))
+  const smQ = new Smoother(clamp(num(p, "q", 0.707), 0.05, 10))
+  const smDrive = new Smoother(clamp(num(p, "driveDb", 0), 0, 24))
+  const smMix = new Smoother(clamp(num(p, "mix", 1), 0, 1))
+  const fCut = sFr("cutoffHz"), fQ = sFr("q"), fDrive = sFr("driveDb"), fMix = sFr("mix")
   // Per-channel resonant biquad (lp/hp/bp/notch); lp24 cascades a second lp
   // stage for a 4-pole 24 dB/oct slope. driveDb pre-gains into a normalized
   // tanh (0 dB = transparent); lfoRateHz/lfoDepth sweep the cutoff ±depth
@@ -2211,18 +2415,24 @@ const filterDevice = (p: Params, sr: number): Built => {
       const mode = str(p, "mode", "lp")
       const lp24 = mode === "lp24"
       const stageType = lp24 ? "lp" : mode
-      const cutoff = clamp(num(p, "cutoffHz", 1000), 20, sr * 0.49)
-      const q = clamp(num(p, "q", 0.707), 0.05, 10)
-      const driveDb = clamp(num(p, "driveDb", 0), 0, 24)
-      const drive = db(driveDb)
-      const driveNorm = Math.tanh(Math.min(drive, 4))
+      const cutoffT = clamp(num(p, "cutoffHz", 1000), 20, sr * 0.49)
+      const qT = clamp(num(p, "q", 0.707), 0.05, 10)
+      const driveDbT = clamp(num(p, "driveDb", 0), 0, 24)
+      const mixT = clamp(num(p, "mix", 1), 0, 1)
+      smCut.setTarget(cutoffT, fCut); smQ.setTarget(qT, fQ)
+      smDrive.setTarget(driveDbT, fDrive); smMix.setTarget(mixT, fMix)
       const rate = clamp(num(p, "lfoRateHz", 1), 0.05, 40)
       const depth = clamp(num(p, "lfoDepth", 0), 0, 1)
-      const mix = clamp(num(p, "mix", 1), 0, 1)
       for (let i = 0; i < l.length; i++) {
         const dryL = l[i]!; const dryR = r[i]!
+        const cutoff = smCut.next()
+        const q = smQ.next()
+        const driveDb = smDrive.next()
+        const mix = smMix.next()
         let xL = dryL; let xR = dryR
         if (driveDb > 0) {
+          const drive = db(driveDb)
+          const driveNorm = Math.tanh(Math.min(drive, 4))
           xL = Math.tanh(xL * drive) / driveNorm
           xR = Math.tanh(xR * drive) / driveNorm
         }

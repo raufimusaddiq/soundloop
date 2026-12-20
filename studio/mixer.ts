@@ -15,19 +15,19 @@ import { BUILTIN_PRESETS, parseSfz } from "./sfz.ts"
 
 // ---- stock rack (§7) -----------------------------------------------------
 
-export interface ParamSpec { name: string; unit: string; min: number; max: number; def: number; auto: boolean | "step" }
+export interface ParamSpec { name: string; unit: string; min: number; max: number; def: number; auto: boolean | "step"; smooth?: "none" | number }
 export interface DeviceDescriptor {
   id: string; kind: "effect" | "instrument"; channels: 1 | 2
   latencyMs: number; tailMs: number; sidechain: boolean
   meters: string[]; params: ParamSpec[]
 }
 
-const P = (name: string, unit: string, min: number, max: number, def: number): ParamSpec =>
-  ({ name, unit, min, max, def, auto: true })
+const P = (name: string, unit: string, min: number, max: number, def: number, smooth?: "none" | number): ParamSpec =>
+  ({ name, unit, min, max, def, auto: true, ...(smooth !== undefined ? { smooth } : {}) })
 const B = (name: string, def = false): ParamSpec =>
-  ({ name, unit: "bool", min: 0, max: 1, def: def ? 1 : 0, auto: "step" })
+  ({ name, unit: "bool", min: 0, max: 1, def: def ? 1 : 0, auto: "step", smooth: "none" })
 const S = (name: string, choices: string[]): ParamSpec =>
-  ({ name, unit: choices.join("|"), min: 0, max: 0, def: 0, auto: "step" })
+  ({ name, unit: choices.join("|"), min: 0, max: 0, def: 0, auto: "step", smooth: "none" })
 
 const dev = (
   id: string,
@@ -43,20 +43,20 @@ const STOCK: Record<string, DeviceDescriptor> = {
     [P("trimDb", "dB", -24, 24, 0), P("fadeDb", "dB", -96, 0, 0), P("width", "x", 0, 2, 1), B("mono"), B("invertL"), B("invertR")],
     { meters: ["peak", "correlation"] }),
   "stock.eq": dev("stock.eq", "effect", 2,
-    [P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 20, 20000, 20000),
-      P("hpSlope", "dB/oct", 12, 24, 12), P("lpSlope", "dB/oct", 12, 24, 12),
-      P("bellGainDb", "dB", -24, 24, 0), P("bellHz", "Hz", 20, 20000, 1000), P("bellQ", "", 0.1, 10, 1),
+    [P("hpHz", "Hz", 20, 20000, 20, 5), P("lpHz", "Hz", 20, 20000, 20000, 5),
+      P("hpSlope", "dB/oct", 12, 24, 12, "none"), P("lpSlope", "dB/oct", 12, 24, 12, "none"),
+      P("bellGainDb", "dB", -24, 24, 0, 5), P("bellHz", "Hz", 20, 20000, 1000, 5), P("bellQ", "", 0.1, 10, 1, 5),
       // mid* are aliases of the legacy bell (kept for scores written against the older naming).
-      P("midGainDb", "dB", -24, 24, 0), P("midHz", "Hz", 20, 20000, 1000), P("midQ", "", 0.1, 10, 1),
+      P("midGainDb", "dB", -24, 24, 0, 5), P("midHz", "Hz", 20, 20000, 1000, 5), P("midQ", "", 0.1, 10, 1, 5),
       ...Array.from({ length: 8 }, (_, i): ParamSpec[] => [
         S(`band${i + 1}Type`, ["off", "hp", "lp", "lowShelf", "highShelf", "bell", "notch", "tilt"]),
-        P(`band${i + 1}Hz`, "Hz", 20, 20000, 1000), P(`band${i + 1}GainDb`, "dB", -24, 24, 0),
-        P(`band${i + 1}Q`, "", 0.1, 10, 0.707),
+        P(`band${i + 1}Hz`, "Hz", 20, 20000, 1000, 5), P(`band${i + 1}GainDb`, "dB", -24, 24, 0, 5),
+        P(`band${i + 1}Q`, "", 0.1, 10, 0.707, 5),
         S(`band${i + 1}Slope`, ["12", "24"]),
         S(`band${i + 1}Channel`, ["stereo", "mid", "side"]),
         // Dynamic mode: dynRangeDb > 0 pulls the band down by up to that many dB once its detector exceeds the threshold.
-        P(`band${i + 1}DynThresholdDb`, "dBFS", -80, 0, -30), P(`band${i + 1}DynRangeDb`, "dB", 0, 24, 0),
-        P(`band${i + 1}DynAttackMs`, "ms", 0.1, 500, 10), P(`band${i + 1}DynReleaseMs`, "ms", 1, 5000, 120),
+        P(`band${i + 1}DynThresholdDb`, "dBFS", -80, 0, -30, "none"), P(`band${i + 1}DynRangeDb`, "dB", 0, 24, 0, "none"),
+        P(`band${i + 1}DynAttackMs`, "ms", 0.1, 500, 10, "none"), P(`band${i + 1}DynReleaseMs`, "ms", 1, 5000, 120, "none"),
         B(`band${i + 1}DynSidechain`),
       ]).flat()],
     { sidechain: true }),
@@ -67,53 +67,53 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("width", "x", 0, 2, 1), P("mix", "", 0, 1, 1), P("outputGainDb", "dB", -24, 24, 0)],
     { meters: ["tailLength"] }),
   "stock.compressor": dev("stock.compressor", "effect", 2,
-    [P("thresholdDbfs", "dBFS", -60, 0, -18), P("ratio", "x", 1, 20, 4), P("kneeDb", "dB", 0, 24, 0),
-      P("attackMs", "ms", 0, 200, 10), P("releaseMs", "ms", 1, 2000, 120), P("makeupDb", "dB", -24, 24, 0),
-      P("detectorHpHz", "Hz", 0, 2000, 0), P("mix", "", 0, 1, 1)],
+    [P("thresholdDbfs", "dBFS", -60, 0, -18, 5), P("ratio", "x", 1, 20, 4, 5), P("kneeDb", "dB", 0, 24, 0, 5),
+      P("attackMs", "ms", 0, 200, 10, "none"), P("releaseMs", "ms", 1, 2000, 120, "none"), P("makeupDb", "dB", -24, 24, 0, 5),
+      P("detectorHpHz", "Hz", 0, 2000, 0, "none"), P("mix", "", 0, 1, 1, 5)],
     { sidechain: true, meters: ["gainReduction"] }),
   "stock.delay": dev("stock.delay", "effect", 2,
     [P("time", "ms|division", 0, 2000, 250), P("feedback", "x", 0, 0.95, 0.3), B("pingPong"),
       P("hpHz", "Hz", 20, 20000, 20), P("lpHz", "Hz", 200, 20000, 20000), P("mix", "", 0, 1, 1)],
     { meters: ["echoSpacing"] }),
   "stock.reverb": dev("stock.reverb", "effect", 2,
-    [S("algorithm", ["room", "plate"]), P("preDelayMs", "ms", 0, 500, 20), P("decayS", "s", 0.05, 30, 1.5),
-      P("dampingDb", "dB", 0, 24, 6), P("lowCutHz", "Hz", 20, 2000, 200), P("width", "x", 0, 2, 1),
-      P("mix", "", 0, 1, 1),
+    [S("algorithm", ["room", "plate"]), P("preDelayMs", "ms", 0, 500, 20, "none"), P("decayS", "s", 0.05, 30, 1.5, "none"),
+      P("dampingDb", "dB", 0, 24, 6, 5), P("lowCutHz", "Hz", 20, 2000, 200, "none"), P("width", "x", 0, 2, 1, 5),
+      P("mix", "", 0, 1, 1, 5),
       // FDN v2: room scale, delay-line modulation, early-reflection level.
-      P("roomSize", "x", 0.5, 2, 1), P("modRateHz", "Hz", 0.05, 5, 0.6), P("modDepthMs", "ms", 0, 5, 0.4),
-      P("erMix", "", 0, 1, 0.3),
+      P("roomSize", "x", 0.5, 2, 1, "none"), P("modRateHz", "Hz", 0.05, 5, 0.6, "none"), P("modDepthMs", "ms", 0, 5, 0.4, "none"),
+      P("erMix", "", 0, 1, 0.3, 5),
       // Wet-only tone: 12 dB/oct low-pass on the reverb output. 20000 = off (bit-identical to before).
-      P("highCutHz", "Hz", 1000, 20000, 20000)],
+      P("highCutHz", "Hz", 1000, 20000, 20000, 5)],
     { meters: ["tailLength"] }),
   "stock.saturation": dev("stock.saturation", "effect", 2,
-    [S("mode", ["soft", "hard", "tape", "tube", "softClip", "hardClip"]), P("driveDb", "dB", -12, 24, 6),
-      P("toneHz", "Hz", 100, 20000, 5000),
-      P("oversample", "x", 1, 4, 1), // quantised to 1 | 2 | 4 (linear-phase half-band FIR, reports latency)
-      P("outputDb", "dB", -24, 24, 0), P("mix", "", 0, 1, 1)],
+    [S("mode", ["soft", "hard", "tape", "tube", "softClip", "hardClip"]), P("driveDb", "dB", -12, 24, 6, 5),
+      P("toneHz", "Hz", 100, 20000, 5000, 5),
+      P("oversample", "x", 1, 4, 1, "none"), // quantised to 1 | 2 | 4 (linear-phase half-band FIR, reports latency)
+      P("outputDb", "dB", -24, 24, 0, 5), P("mix", "", 0, 1, 1, 5)],
     { meters: ["harmonics"] }),
   "stock.limiter": dev("stock.limiter", "effect", 2,
     [P("inputGainDb", "dB", -24, 24, 0), P("ceilingDbtp", "dBTP", -12, 0, -1),
       P("lookaheadMs", "ms", 0, 10, 4), P("releaseMs", "ms", 10, 1000, 100)],
     { meters: ["reduction", "truePeak"] }),
   "stock.synth": dev("stock.synth", "instrument", 2,
-    [S("waveform", ["sine", "saw", "square", "triangle", "pulse"]), P("cutoffHz", "Hz", 20, 20000, 4000),
-      P("resonance", "", 0, 1.5, 0.2), S("filterMode", ["lp", "hp", "bp", "lp24"]),
-      P("filterDriveDb", "dB", 0, 24, 0),
-      P("attackS", "s", 0, 5, 0.01), P("decayS", "s", 0, 5, 0.1),
-      P("sustain", "", 0, 1, 0.7), P("releaseS", "s", 0, 10, 0.3), P("glideMs", "ms", 0, 500, 0),
+    [S("waveform", ["sine", "saw", "square", "triangle", "pulse"]), P("cutoffHz", "Hz", 20, 20000, 4000, 5),
+      P("resonance", "", 0, 1.5, 0.2, 5), S("filterMode", ["lp", "hp", "bp", "lp24"]),
+      P("filterDriveDb", "dB", 0, 24, 0, "none"),
+      P("attackS", "s", 0, 5, 0.01, "none"), P("decayS", "s", 0, 5, 0.1, "none"),
+      P("sustain", "", 0, 1, 0.7, "none"), P("releaseS", "s", 0, 10, 0.3, "none"), P("glideMs", "ms", 0, 500, 0, "none"),
       S("osc2Wave", ["off", "sine", "saw", "square", "triangle", "pulse"]),
-      P("osc2DetuneCents", "cents", -2400, 2400, 0), P("osc2Level", "", 0, 1, 0),
-      P("unisonVoices", "", 1, 7, 1), P("unisonDetuneCents", "cents", 0, 100, 12),
-      P("unisonSpread", "", 0, 1, 0), P("unisonPhaseSeed", "", 0, 1000, 0),
-      P("subLevel", "", 0, 1, 0), P("noiseLevel", "", 0, 1, 0),
-      P("pulseWidth", "", 0.05, 0.95, 0.5),
-      P("filterEnvAmount", "Hz", -8000, 16000, 0), P("filterAttackS", "s", 0, 5, 0),
-      P("filterDecayS", "s", 0, 5, 0.1), P("filterSustain", "", 0, 1, 0),
-      P("filterReleaseS", "s", 0, 10, 0.2),
-      P("lfoRate", "Hz|division", 0.05, 40, 5), S("lfoShape", ["sine", "tri", "square", "s&h"]),
-      S("lfoDest", ["off", "pitch", "cutoff", "amp", "pulseWidth"]), P("lfoAmount", "cents", 0, 4800, 0),
-      P("velCutoff", "cents", 0, 4800, 0),
-      P("pitchEnvAmount", "st", -48, 48, 0), P("pitchEnvDecayMs", "ms", 1, 2000, 100)]),
+      P("osc2DetuneCents", "cents", -2400, 2400, 0, "none"), P("osc2Level", "", 0, 1, 0, "none"),
+      P("unisonVoices", "", 1, 7, 1, "none"), P("unisonDetuneCents", "cents", 0, 100, 12, "none"),
+      P("unisonSpread", "", 0, 1, 0, "none"), P("unisonPhaseSeed", "", 0, 1000, 0, "none"),
+      P("subLevel", "", 0, 1, 0, "none"), P("noiseLevel", "", 0, 1, 0, "none"),
+      P("pulseWidth", "", 0.05, 0.95, 0.5, "none"),
+      P("filterEnvAmount", "Hz", -8000, 16000, 0, "none"), P("filterAttackS", "s", 0, 5, 0, "none"),
+      P("filterDecayS", "s", 0, 5, 0.1, "none"), P("filterSustain", "", 0, 1, 0, "none"),
+      P("filterReleaseS", "s", 0, 10, 0.2, "none"),
+      P("lfoRate", "Hz|division", 0.05, 40, 5, "none"), S("lfoShape", ["sine", "tri", "square", "s&h"]),
+      S("lfoDest", ["off", "pitch", "cutoff", "amp", "pulseWidth"]), P("lfoAmount", "cents", 0, 4800, 0, "none"),
+      P("velCutoff", "cents", 0, 4800, 0, "none"),
+      P("pitchEnvAmount", "st", -48, 48, 0, "none"), P("pitchEnvDecayMs", "ms", 1, 2000, 100, "none")]),
   "stock.drum": dev("stock.drum", "instrument", 1,
     [P("pitchHz", "Hz", 20, 12000, 60), P("pitchDecayMs", "ms", 0, 500, 40),
       P("bodyDecayMs", "ms", 0, 2000, 80), P("noise", "", 0, 1, 0.3), P("noiseDecayMs", "ms", 0, 500, 80),
@@ -133,9 +133,9 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("releaseMs", "ms", 1, 2000, 100), P("rangeDb", "dB", -100, 0, -80)],
     { sidechain: true, meters: ["gainReduction"] }),
   "stock.filter": dev("stock.filter", "effect", 2,
-    [S("mode", ["lp", "hp", "bp", "notch", "lp24"]), P("cutoffHz", "Hz", 20, 20000, 1000),
-      P("q", "", 0.1, 10, 0.707), P("driveDb", "dB", 0, 24, 0),
-      P("lfoRateHz", "Hz", 0.05, 40, 1), P("lfoDepth", "", 0, 1, 0), P("mix", "", 0, 1, 1)]),
+    [S("mode", ["lp", "hp", "bp", "notch", "lp24"]), P("cutoffHz", "Hz", 20, 20000, 1000, 5),
+      P("q", "", 0.1, 10, 0.707, 5), P("driveDb", "dB", 0, 24, 0, 5),
+      P("lfoRateHz", "Hz", 0.05, 40, 1, "none"), P("lfoDepth", "", 0, 1, 0, "none"), P("mix", "", 0, 1, 1, 5)]),
   "stock.chorus": dev("stock.chorus", "effect", 2,
     [P("rateHz", "Hz", 0.05, 10, 0.5), P("depthMs", "ms", 0, 20, 3), P("voices", "", 1, 4, 2),
       P("mix", "", 0, 1, 0.5), B("stereo", true)]),
