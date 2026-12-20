@@ -1,12 +1,11 @@
 // Pure-TS rasterizer + PNG encoder for the contact-sheet SVG (PLAN §5),
-// replacing @resvg/resvg-wasm (MPL-2.0): no WASM, no native image deps,
+// MIT-licensed: no WASM, no native image deps,
 // deterministic bytes, milliseconds per sheet. It renders exactly the SVG
 // subset visual.ts emits: svg/g/rect/path/polyline/text, translate/scale
 // transform lists, opacity, #rgb/#rrggbb/white/none colors, and M/L/H/V/Z
 // path commands. Axis-aligned fills and strokes use exact area coverage;
 // diagonal strokes (the scope) use distance anti-aliasing. Output is an
-// 8-bit RGBA PNG (colorType 6) at 2x the SVG size, matching the former
-// resvg fitTo zoom.
+// 8-bit RGBA PNG (colorType 6) at 2x the SVG size.
 
 import { deflateSync } from "node:zlib"
 
@@ -21,7 +20,7 @@ export const glyphs: Record<string, string> = {
   Y:"9996222",Z:"f11248f",
 }
 
-const Z = 2 // render zoom; PNG dimensions = SVG width/height x Z (former resvg fitTo zoom)
+const Z = 2 // render zoom; PNG dimensions = SVG width/height x Z
 
 type RGB = [number, number, number]
 type Mat = [number, number, number, number, number, number] // SVG affine [a b c d e f]
@@ -339,7 +338,7 @@ export function renderPng(svg: string): Uint8Array {
   const w = Math.round(num(headAttrs.width) * Z), h = Math.round(num(headAttrs.height) * Z)
   if (w <= 0 || h <= 0) throw Error(`renderPng: bad svg dimensions ${headAttrs.width}x${headAttrs.height}`)
   const buf = new Uint8Array(w * h * 4)
-  buf.fill(255) // opaque white background, matching resvg's background: "white"
+  buf.fill(255) // opaque white background
   let mat: Mat = [Z, 0, 0, Z, 0, 0]
   const stack: Mat[] = []
   let textEl: { a: Attrs; mat: Mat } | null = null

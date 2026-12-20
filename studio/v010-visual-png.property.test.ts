@@ -1,5 +1,5 @@
-// v0.1.0 item 119 #2: @resvg/resvg-wasm (MPL-2.0) is replaced by the
-// pure-TS rasterizer in png.ts. Pins the PNG container (signature, IHDR,
+// v0.1.0 item 119 #2: visual sheets use the pure-TS MIT rasterizer in png.ts.
+// Pins the PNG container (signature, IHDR,
 // per-chunk CRC32, inflatable IDAT), the rendered pixels of a real sheet,
 // and the untouched contactSheet SVG output.
 
@@ -8,7 +8,7 @@ import { describe, expect, test } from "bun:test"
 import { renderPng } from "./png.ts"
 import { contactSheet, renderSheet, type ContactSheetData } from "./visual.ts"
 
-const Z = 2 // renderSheet zoom; PNG = 2x the SVG size (former resvg fitTo zoom)
+const Z = 2 // renderSheet zoom; PNG = 2x the SVG size
 const SR = 48000
 const FRAMES = 4096
 

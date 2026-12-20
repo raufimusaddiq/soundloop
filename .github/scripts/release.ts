@@ -45,7 +45,7 @@ function stage(platform: string, version: string): void {
   if (!existsSync(daemon)) fail(`monitor-daemon build missing at ${daemon}`)
   copyFileSync(daemon, join(out, DAEMON_BINARY_NAME))
 
-  for (const rel of ["LICENSE", "THIRD_PARTY.md", "README.md", join("skills", "soundloop", "SKILL.md")]) {
+  for (const rel of ["LICENSE", "THIRD_PARTY.md", "README.md", "CHANGELOG.md", join("skills", "soundloop", "SKILL.md")]) {
     const src = join(repo, rel)
     if (!existsSync(src)) fail(`missing release file ${rel}`)
     copyFileSync(src, join(out, rel))
@@ -65,14 +65,17 @@ function spawn(bin: string, args: string[], env: Record<string, string | undefin
   return { code: r.exitCode, out, err }
 }
 
-function smoke(dirArg: string): void {
+function smoke(dirArg: string, versionArg?: string): void {
   const dir = resolve(dirArg)
   const platform = currentPlatform()
   const ext = platform === "windows" ? ".exe" : ""
   const cli = join(dir, `soundloop${ext}`)
+  const versionMatch = /^soundloop-(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)-(?:windows|linux|macos)-/.exec(dir.split(/[\\/]/).pop() ?? "")
+  const expectedVersion = versionArg ?? versionMatch?.[1]
+  if (!expectedVersion) fail(`cannot determine expected version from bundle path ${dir}; pass <version> or name the directory soundloop-<version>-<platform>-<arch>`)
   const expected = [
     `soundloop${ext}`, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME, DAEMON_BINARY_NAME,
-    "LICENSE", "THIRD_PARTY.md", "README.md", join("skills", "soundloop", "SKILL.md"),
+    "LICENSE", "THIRD_PARTY.md", "README.md", "CHANGELOG.md", join("skills", "soundloop", "SKILL.md"),
   ]
   for (const rel of expected) {
     const p = join(dir, rel)
@@ -93,17 +96,12 @@ function smoke(dirArg: string): void {
     if (!parsed.tools || Object.keys(parsed.tools).length === 0 || !Array.isArray(parsed.local)) {
       fail("describe output missing tools/local")
     }
-    // --version may land in a parallel CLI change: validate a real version when wired,
-    // and tolerate the pre-version "Unknown command --version" response.
     const version = spawn(cli, ["--version"], env)
-    if (version.code === 0) {
-      if (!/\d+\.\d+\.\d+/.test(version.out)) fail(`--version output unexpected: ${version.out.trim()}`)
-      console.log(`smoke: --version ok (${version.out.trim()})`)
-    } else if (!/Unknown command --version/i.test(`${version.out}\n${version.err}`)) {
-      fail(`--version failed (${version.code}): ${version.out}\n${version.err}`)
-    } else {
-      console.log("smoke: --version not wired yet (pre-version CLI)")
+    const reported = version.out.trim()
+    if (version.code !== 0 || reported !== `soundloop ${expectedVersion}`) {
+      fail(`--version mismatch (${version.code}): expected "soundloop ${expectedVersion}", got "${reported}"${version.err ? `\n${version.err}` : ""}`)
     }
+    console.log(`smoke: --version ok (${reported})`)
     console.log(`smoke: help + describe ok (${platform})`)
   } finally {
     rmSync(home, { recursive: true, force: true })
@@ -116,9 +114,9 @@ try {
     if (!platform || !version) fail("stage needs <platform> <version>")
     stage(platform, version)
   } else if (mode === "smoke") {
-    const dir = rest[0]
+    const [dir, version] = rest
     if (!dir) fail("smoke needs the extracted bundle directory")
-    smoke(dir)
+    smoke(dir, version)
   } else {
     fail(`unknown mode ${mode ?? "(none)"}; use stage | smoke`)
   }
