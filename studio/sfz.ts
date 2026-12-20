@@ -263,6 +263,11 @@ export class SfzTrigger<R extends SfzRegion> {
     if (key === undefined) { try { key = noteNumber(n) } catch { return } }
     if (this.#sw.some(([lo, hi]) => key! >= lo && key! <= hi)) this.swLast = key
   }
+  /** Clear keyswitch and round-robin position back to the initial state. */
+  reset(): void {
+    this.swLast = this.regions.find((r) => r.swDefault !== undefined)?.swDefault
+    this.#counters.clear()
+  }
   /** Note-on: updates the keyswitch, then returns attack regions to start. */
   noteOn(pitch: number, vel: number): Hit<R>[] {
     if (this.#sw.some(([lo, hi]) => pitch >= lo && pitch <= hi)) this.swLast = pitch

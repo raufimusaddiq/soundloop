@@ -562,6 +562,7 @@ export interface PluginDevice extends Device {
   setParam(name: string, value: number): void
   process(left: Float32Array, right: Float32Array, context?: DeviceContext): void
   telemetry(): Record<string, number>
+  reset(): void
   describeParams(): PluginParamInfo[]
   saveState(): string
   loadState(state: string): void
@@ -817,6 +818,11 @@ export function createPluginDevice(
           blocks: stats.blocks,
           params: paramList.length,
         }
+      },
+      reset(): void {
+        if (disposed) return
+        pending.clear()
+        worker.reset()
       },
       describeParams(): PluginParamInfo[] {
         return paramList.map((spec) => ({ ...spec, current: spec.current }))
