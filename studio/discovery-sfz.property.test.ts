@@ -109,18 +109,24 @@ describe("SFZ import asset mapping", () => {
       writeFileSync(outside, MONO_WAV)
       writeFileSync(join(bank, "good.wav"), MONO_WAV)
       writeFileSync(join(bank, "bad.wav"), new TextEncoder().encode("not a wave"))
-      symlinkSync(outside, join(bank, "link.wav"))
       const outsideSfz = join(dir, "outside.sfz")
       writeFileSync(outsideSfz, `<region> sample=${outside}`)
-      symlinkSync(outsideSfz, join(bank, "link.sfz"))
+      const trySymlink = (target: string, path: string): boolean => {
+        try { symlinkSync(target, path); return true } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EPERM") return false
+          throw err
+        }
+      }
+      const canSymlinkSample = trySymlink(outside, join(bank, "link.wav"))
+      const canSymlinkSfz = trySymlink(outsideSfz, join(bank, "link.sfz"))
       const head = p.head()
-      const cases: [string, string][] = [
+      const cases: [string, string | null][] = [
         ["traversal", "<region> sample=../outside.wav"],
         ["absolute", `<region> sample=${outside}`],
-        ["symlink", "<region> sample=link.wav"],
+        ...(canSymlinkSample ? [["symlink", "<region> sample=link.wav"] as [string, string]] : []),
         ["include", "#include other.sfz\n<region> sample=good.wav"],
         ["bad bytes", "<region> sample=bad.wav"],
-        ["symlinked SFZ", null as unknown as string],
+        ...(canSymlinkSfz ? [["symlinked SFZ", null] as [string, null]] : []),
       ]
       cases.forEach(([name, text], i) => {
         const sfzPath = name === "symlinked SFZ" ? join(bank, "link.sfz") : join(bank, `${i}-${name}.sfz`)

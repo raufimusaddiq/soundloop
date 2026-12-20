@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { Soundloop, tools } from "./host.ts"
 import { dispatch } from "./mcp.ts"
 import { decodeWav, encodeWav } from "./wav.ts"
@@ -218,7 +218,7 @@ test("film ZIP carries aligned float stems, verified cues and never reuses older
     expect(unsafe.revision).toBe(revised.revision)
     assertSafeZipPaths(readZip(readFileSync(join(project.dir, unsafe.name as string))))
 
-    const session = project.dir.split("/").pop()!
+    const session = basename(project.dir)
     const cli = Bun.spawnSync({
       cmd: [process.execPath, join(import.meta.dir, "cli.ts"), "artifact-path", session, unsafe.id as string, "--raw"],
       cwd: join(import.meta.dir, ".."), env: { ...process.env, SOUNDLOOP_HOME: root },

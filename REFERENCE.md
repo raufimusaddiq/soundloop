@@ -974,10 +974,14 @@ separate multiple directories in `SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH`,
 `scan-plugins <dir...>` once from the source checkout with the same
 `SOUNDLOOP_HOME` to build the hosts.
 
-The CI workflow (`.github/workflows/ci.yml`) is configured for Ubuntu (GCC) and Windows (MSVC) with
+The CI workflow (`.github/workflows/ci.yml`) is configured for Ubuntu (GCC), Windows (MSVC) and macOS (Clang) with
 Bun 1.4.5 and rustc 1.93.1: typecheck, a native toolchain check
-(`.github/scripts/native-ci.ts`), the property tests, Tear models at 100 runs,
+(`.github/scripts/native-ci.ts`), the property and host tests
+(`studio/instrument-sources.test.ts`, `studio/mcp-protocol.test.ts` included), Tear models at 100 runs,
 CLAP/VST3 crash and timeout isolation, and a standalone CLI build and smoke test.
+`.github/workflows/release.yml` builds the CLI and native hosts on the same three platforms,
+smoke-tests the packaged binaries, generates `SHA256SUMS.txt` and publishes a GitHub Release
+for `v*` tags (or on manual dispatch when `publish` is enabled; dry-run otherwise).
 
 `bun run test:tear` runs Tear's
 properties through its Bun adapter, then discovers `*.tear.ts` models and runs
