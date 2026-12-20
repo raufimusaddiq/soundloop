@@ -9,6 +9,11 @@ file, and package the handoff.
 - Delivery targets: loudness (LUFS), true-peak ceiling (dBTP), format
   (e.g. 24-bit PCM stereo WAV master; 32-bit float pre-master/stems).
 
+Quality bar for mastering: hit the brief's target loudness (LUFS) and loudness
+range (LRA), obey the true-peak ceiling with margin, preserve tonal balance
+and translation across playback systems, and verify these limits on the exact
+exported WAV before delivery.
+
 ## Tool calls
 
 1. Snapshot the chosen revision before delivery with `snapshot`; name it.

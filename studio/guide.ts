@@ -22,8 +22,9 @@ export const topics = {
       "Author or adapt at least one brief-specific dsl voice for the signature sound (usually the hook, low end or drums); start from the starter in README.md or references/sound-design.md and probe it across pitch and velocity with guide instruments.",
       "Use built-in patches as reading references for synthesis technique, not defaults to drop in. Generated SFZ presets on stock.multisampler are references or placeholders only when the brief asks or a sound is not needed. Use stock FX for mix and master.",
       "Check timbre, palette and critique; compare with contribution and preserve a deliberate A/B when two options fit.",
+      "Quality bar: intentional, layered, brief-specific timbre with crafted synthesis, expressive articulation and texture — no untouched default presets. Shape tone and dynamics with purposeful, gain-staged, musically timed FX chains free of mud, clicks and aliasing.",
     ],
-    evidence: "Probe output for the designed voice, timbre/palette notes and the brief's sound choices. A designed voice is not a guarantee of taste; listen when audio is available.",
+    evidence: "Probe output for the designed voice, timbre/palette notes, FX cleanliness and the brief's sound choices. A designed voice is not a guarantee of taste; listen when audio is available.",
     tools: ["patches", "dsl", "lab", "generate", "probe", "timbre", "palette", "critique"],
   },
   restoration: {
@@ -124,9 +125,10 @@ export const topics = {
       "Set direct versus reflected level and arrival time separately. Use stock.reverb erMix for early reflections and decayS for the late field. Test early paths with reflect and an impulse; use a wet return for the tail.",
       "Compare first arrival, C80 early/late balance and center time in probe.impulseResponse. On a mix use contribution.depth and hearing.spatial instead of guessing source distance.",
       "Check return audibility in a sparse gap and under the full mix. Test centered and one-sided impulses for echo placement. Inspect the last decay before accepting a fixed render end. Remove the return node for A/B; bypassing a wet insert may expose dry audio. stock.delay.time accepts milliseconds or divisions such as 1/8, 1/8. or 3/16.",
+      "Build intentional stereo image and front-to-back depth: direct sound, early reflections and reverb/delay tails separated in time and level; crisp pan placement, centered sub/bass, and verified mono compatibility.",
       "Compare stereo and mono. High correlation can be intentional; investigate cancellation before increasing width.",
     ],
-    evidence: "Return level, residual by frequency, mono change and tail decay. No fixed stereo target.",
+    evidence: "Return level, residual by frequency, stereo image, mono change, depth separation and tail decay. No fixed stereo target.",
     tools: ["probe", "audibility", "contribution", "translation", "phase"],
   },
   mixing: {
@@ -137,8 +139,9 @@ export const topics = {
       "For speaker breakup, run translation with detailed:true on the same passage. Compare per-channel tones and true peaks with the mono fold-down. Use mix with monoTones:true on that range. Compare the same note across taps and master.mastering.monoTones; confirm candidates with contribution. A playback filter cannot predict hardware distortion.",
       "For a narrow peak compare nearby notes, then adjust excitation or resonance upstream. Check tuning, phase and timing before applying broad EQ.",
       "Recheck after dynamics processing. If the limiter needs extreme input trim, fix upstream gain first. master.mastering reports crest and transient loss, sustained limiting and the premaster/master alignment it measured.",
+      "Quality bar: clean frequency separation, disciplined sub/low end, dynamic contrast, headroom, sidechain/masking clarity and a clear stem hierarchy. Gain-stage and fix sources before limiting.",
     ],
-    evidence: "Level, overlapping bands, signed master changes, transients and translation. Do not equalize to a prescribed spectrum.",
+    evidence: "Level, overlapping bands, gain staging, signed master changes, transients and translation. Do not equalize to a prescribed spectrum.",
     tools: ["mix", "masking", "phase", "transients", "translation", "contribution", "master"],
   },
   evaluation: {
@@ -157,6 +160,7 @@ export const topics = {
     actions: [
       "Master only when the mix serves the brief. If the revision changes, preflight and render the whole final master again.",
       "Review the returned WAV ID. Verify the agreed peak ceiling, duration, loudness and ending. Inspect unknown limits, don't silently relax them.",
+      "Mastering quality bar: hit the brief's loudness target (LUFS) and loudness range (LRA), obey the true-peak ceiling with margin, keep tonal balance translating across playback systems, and verify the exact delivered WAV.",
       "Use status and deliver with the same ID. Report the file, intentional tradeoffs and whether anyone heard it.",
       "For a compressed copy, run encode on that WAV ID with local FFmpeg (SOUNDLOOP_FFMPEG or PATH). It verifies up to 4 primary attempts plus up to 2 alternate gains after a loudness boost overshoots. Check decoded peaks and the optional loudness target (±0.5 LU).",
       "For editable Soundloop recall use pack. For transfer to another DAW use dawproject with includeStems when audio clips or non-portable device processing matter. Report skipped lanes.",

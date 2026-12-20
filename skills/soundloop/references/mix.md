@@ -8,6 +8,12 @@ masking; return before/after measurements and the changed IDs.
 - Score with tracks, buses, sends, returns and sidechain keys.
 - The problem to solve (muddiness, level, mono fold-down, ducking).
 
+Quality bar for every mix: clean frequency separation, disciplined sub/low end,
+dynamic contrast and headroom, sidechain/masking clarity and a clear stem
+hierarchy. Shape an intentional stereo image with front-to-back depth (direct
+sound, early reflections, reverb/delay separation) and crisp pan placement;
+keep sub/bass centered and verify mono compatibility and fold-down loss.
+
 ## Tool calls
 
 1. Read routing first: input → trim → ordered inserts → fader → pan → bus.
