@@ -676,6 +676,30 @@ export function compileGraph(score: Score, plugins?: PluginRuntimeOptions,
   return { nodes, edges, order }
 }
 
+/** Partition graph nodes into dependency levels (longest path over every
+ *  edge, sidechains included). Level 0 = sources with no incoming edge at
+ *  all, so their renders cannot depend on any other node's output; nodes
+ *  within one level keep `graph.order`. Used by the parallel renderer to
+ *  find independently renderable tracks. */
+export function graphLevels(graph: CompiledGraph): string[][] {
+  const ins = new Map<string, GraphEdge[]>()
+  for (const e of graph.edges) {
+    const a = ins.get(e.to)
+    if (a) a.push(e)
+    else ins.set(e.to, [e])
+  }
+  const level = new Map<string, number>()
+  const levels: string[][] = []
+  for (const id of graph.order) {
+    let l = 0
+    for (const e of ins.get(id) ?? []) l = Math.max(l, (level.get(e.from) ?? 0) + 1)
+    level.set(id, l)
+    const bucket = levels[l] ??= []
+    bucket.push(id)
+  }
+  return levels
+}
+
 // ---- validation ------------------------------------------------------------
 
 const pluginMetaCache = new Map<string, PluginParamInfo[]>()
