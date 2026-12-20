@@ -16,6 +16,19 @@ use vst3_abi::*;
 const MAX_POINTS: usize = 2 * MAX_REQUEST_EVENTS;
 const MAX_QUEUES: usize = 256;
 const MAX_BUSES: usize = 16;
+const MAX_OUT_BUSES_VST3: i32 = 8;
+
+trait CopyToShm {
+    fn copy_to_shm(&self, map: &mut ShmMap, pair: usize, ch: usize) -> bool;
+}
+impl CopyToShm for [f32] {
+    fn copy_to_shm(&self, map: &mut ShmMap, pair: usize, ch: usize) -> bool {
+        match map.channel_mut(pair, ch, self.len()) {
+            Some(dst) => { dst.copy_from_slice(self); true }
+            None => false, // B6: out-of-range never writes OOB
+        }
+    }
+}
 
 // Windows/Linux derive the module file name from the bundle stem; macOS asks
 // the bundle for its executable instead.
@@ -923,6 +936,17 @@ struct HostState {
     in_r: Vec<f32>,
     out_l: Vec<f32>,
     out_r: Vec<f32>,
+    /// Aux buffers: sidechain in (bus 1) and aux outs 1..MAX_BUSES. Index = bus-order position.
+    sc_l: Vec<f32>,
+    sc_r: Vec<f32>,
+    aux_out: Vec<Vec<f32>>, // [bus-order-1] left buffers for aux outs
+    aux_out_r: Vec<Vec<f32>>,
+    in_sc: bool,
+    n_out_want: i32,
+    off_count: usize,
+    bus_ch_in: Vec<i32>,
+    bus_ch_out: Vec<i32>,
+    shm: Option<ShmMap>,
     offs: Vec<PendingOff>,
     clock: i64,
     last_latency: u32,
@@ -978,6 +1002,16 @@ impl HostState {
             in_r: Vec::new(),
             out_l: Vec::new(),
             out_r: Vec::new(),
+            sc_l: Vec::new(),
+            sc_r: Vec::new(),
+            aux_out: Vec::new(),
+            aux_out_r: Vec::new(),
+            in_sc: false,
+            n_out_want: 1,
+            off_count: 0,
+            bus_ch_in: Vec::new(),
+            bus_ch_out: Vec::new(),
+            shm: None,
             offs: Vec::new(),
             clock: 0,
             last_latency: 0,
@@ -1072,6 +1106,15 @@ impl HostState {
         self.in_r = Vec::new();
         self.out_l = Vec::new();
         self.out_r = Vec::new();
+        self.sc_l = Vec::new();
+        self.sc_r = Vec::new();
+        self.aux_out = Vec::new();
+        self.aux_out_r = Vec::new();
+        self.in_sc = false;
+        self.n_out_want = 1;
+        self.off_count = 0;
+        self.bus_ch_in.clear();
+        self.bus_ch_out.clear();
         self.offs.clear();
         self.clock = 0;
         self.last_latency = 0;
@@ -1474,6 +1517,61 @@ impl HostState {
         out.push(b']');
     }
 
+    /// All audio buses in `dir` (main + aux/sidechain), CLAP-parity shape:
+    /// `{"count":N,"names":[...],"hasSidechain":bool}` for inputs.
+    fn print_buses(&self, out: &mut Vec<u8>, dir: i32) {
+        let n_all = if dir == K_INPUT { self.n_in_buses } else { self.n_out_buses };
+        out.extend_from_slice(b"{\"count\":");
+        out.extend_from_slice(n_all.to_string().as_bytes());
+        out.extend_from_slice(b",\"names\":[");
+        for i in 0..n_all.min(32) {
+            if i > 0 {
+                out.push(b',');
+            }
+            let mut bi: BusInfo = unsafe { std::mem::zeroed() };
+            let r = if self.comp.is_null() {
+                K_INVALID_ARGUMENT
+            } else {
+                unsafe {
+                    (vtable::<IComponentVtable>(self.comp).get_bus_info)(
+                        self.comp, K_AUDIO, dir, i, &mut bi,
+                    )
+                }
+            };
+            if r == K_RESULT_OK {
+                print_json_str16(out, &bi.name);
+            } else {
+                push_json_str(out, b"");
+            }
+        }
+        out.push(b']');
+        if dir == K_INPUT {
+            let mut has_sc = false;
+            for i in 0..n_all {
+                let mut bi: BusInfo = unsafe { std::mem::zeroed() };
+                let r = if self.comp.is_null() {
+                    K_INVALID_ARGUMENT
+                } else {
+                    unsafe {
+                        (vtable::<IComponentVtable>(self.comp).get_bus_info)(
+                            self.comp, K_AUDIO, K_INPUT, i, &mut bi,
+                        )
+                    }
+                };
+                if r == K_RESULT_OK && bi.bus_type == K_AUX {
+                    has_sc = true;
+                    break;
+                }
+            }
+            out.extend_from_slice(if has_sc || n_all >= 2 {
+                b",\"hasSidechain\":true"
+            } else {
+                b",\"hasSidechain\":false"
+            });
+        }
+        out.push(b'}');
+    }
+
     fn print_ports(&self, out: &mut Vec<u8>) {
         out.push(b'{');
         push_key(out, "audioInputs");
@@ -1481,6 +1579,12 @@ impl HostState {
         out.push(b',');
         push_key(out, "audioOutputs");
         self.print_bus_list(out, K_OUTPUT, self.out_main);
+        out.push(b',');
+        push_key(out, "audioInBuses");
+        self.print_buses(out, K_INPUT);
+        out.push(b',');
+        push_key(out, "audioOutBuses");
+        self.print_buses(out, K_OUTPUT);
         out.push(b',');
         push_key(out, "noteInputs");
         out.extend_from_slice(self.ev_in.to_string().as_bytes());
@@ -1513,6 +1617,9 @@ impl HostState {
                     return Err("unsupported audio port layout: failed to read port info".to_string());
                 }
                 if bi.bus_type != K_MAIN {
+                    // Minor #8: an aux bus with >2 channels (e.g. surround) is
+                    // simply never activated/wired — it must not reject the
+                    // whole plugin. Main buses stay mono/stereo-only below.
                     continue;
                 }
                 mains[dir as usize] += 1;
@@ -1572,8 +1679,82 @@ impl HostState {
         self.in_r = vec![0.0; n];
         self.out_l = vec![0.0; n];
         self.out_r = vec![0.0; n];
+        self.sc_l = vec![0.0; n];
+        self.sc_r = vec![0.0; n];
+        while self.aux_out.len() < MAX_BUSES {
+            self.aux_out.push(vec![0.0; n]);
+            self.aux_out_r.push(vec![0.0; n]);
+        }
+        for v in self.aux_out.iter_mut() {
+            if v.len() < n { v.resize(n, 0.0); }
+        }
+        for v in self.aux_out_r.iter_mut() {
+            if v.len() < n { v.resize(n, 0.0); }
+        }
         self.max_frames = max_frames;
         true
+    }
+
+    fn bus_channels(&mut self) {
+        self.bus_ch_in.clear();
+        self.bus_ch_out.clear();
+        for dir in [K_INPUT, K_OUTPUT] {
+            let n = if dir == K_INPUT { self.n_in_buses } else { self.n_out_buses };
+            let mut v: Vec<i32> = Vec::new();
+            for i in 0..n {
+                let mut bi: BusInfo = unsafe { std::mem::zeroed() };
+                let r = if self.comp.is_null() {
+                    K_INVALID_ARGUMENT
+                } else {
+                    unsafe {
+                        (vtable::<IComponentVtable>(self.comp).get_bus_info)(
+                            self.comp, K_AUDIO, dir, i, &mut bi,
+                        )
+                    }
+                };
+                v.push(if r == K_RESULT_OK && bi.channel_count >= 1 && bi.channel_count <= 2 {
+                    bi.channel_count
+                } else {
+                    2
+                });
+            }
+            if dir == K_INPUT {
+                self.bus_ch_in = v;
+            } else {
+                self.bus_ch_out = v;
+            }
+        }
+    }
+
+    fn op_shm_attach(&mut self, req: &Json) {
+        let Some(path) = jstr(req, "path") else {
+            write_err("BAD_REQUEST", "missing shm path");
+            return;
+        };
+        // B6: containment — plain basename inside stateDir only (see clap_host).
+        let base = std::path::Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        if base != path {
+            write_err("BAD_REQUEST", "shm path outside state dir");
+            return;
+        }
+        let Some(resolved) = state_path(self.state_dir.as_deref(), &base) else {
+            write_err("BAD_REQUEST", "shm path outside state dir");
+            return;
+        };
+        match ShmMap::open(&resolved.to_string_lossy()) {
+            Ok(m) => {
+                let bytes = m.bytes();
+                self.shm = Some(m);
+                write_json_line(
+                    format!("{{\"ok\":true,\"shm\":true,\"bytes\":{},\"pairFrames\":{}}}", bytes, SHM_PAIR_FRAMES)
+                        .as_bytes(),
+                );
+            }
+            Err(e) => write_err("SHM_UNAVAILABLE", &e),
+        }
     }
 
     fn op_list(&mut self, req: &Json) {
@@ -1774,6 +1955,7 @@ impl HostState {
         if self.n_out_buses > MAX_BUSES as i32 { self.n_out_buses = MAX_BUSES as i32; }
         self.in_main = self.main_bus(K_INPUT, self.n_in_buses);
         self.out_main = self.main_bus(K_OUTPUT, self.n_out_buses);
+        self.bus_channels();
         self.in_channels = 0;
         self.out_channels = 0;
         for dir in 0..2 {
@@ -1890,14 +2072,26 @@ impl HostState {
                 outs.as_mut_ptr(),
                 self.n_out_buses,
             );
-            for dir in 0..2 {
-                let n = if dir == K_INPUT { self.n_in_buses } else { self.n_out_buses };
-                let main_idx = if dir == K_INPUT { self.in_main } else { self.out_main };
-                for i in 0..n {
-                    let _ = (vtable::<IComponentVtable>(self.comp).activate_bus)(
-                        self.comp, K_AUDIO, dir, i, if i == main_idx { 1 } else { 0 },
-                    );
-                }
+            // B8: activate every bus we may wire ONCE, while inactive — main
+            // in, at most one sidechain in, main out + up to
+            // MAX_OUT_BUSES_VST3-1 aux outs. activate_bus during processing
+            // (the old per-block path) violates the VST3 contract.
+            let mut sc_done = false;
+            for i in 0..self.n_in_buses {
+                let on = i == self.in_main || (!sc_done && i != self.in_main && self.bus_ch_in.get(i as usize).copied().unwrap_or(2) <= 2);
+                if on && i != self.in_main { sc_done = true; }
+                let _ = (vtable::<IComponentVtable>(self.comp).activate_bus)(
+                    self.comp, K_AUDIO, K_INPUT, i, if on { 1 } else { 0 },
+                );
+            }
+            let mut aux_on = 0i32;
+            for i in 0..self.n_out_buses {
+                let on = i == self.out_main
+                    || (aux_on < MAX_OUT_BUSES_VST3 - 1 && self.bus_ch_out.get(i as usize).copied().unwrap_or(2) <= 2);
+                if on && i != self.out_main { aux_on += 1; }
+                let _ = (vtable::<IComponentVtable>(self.comp).activate_bus)(
+                    self.comp, K_AUDIO, K_OUTPUT, i, if on { 1 } else { 0 },
+                );
             }
             for i in 0..self.ev_in {
                 let _ = (vtable::<IComponentVtable>(self.comp).activate_bus)(
@@ -2139,7 +2333,11 @@ impl HostState {
         let r = unsafe {
             (vtable::<IComponentVtable>(self.comp).set_state)(self.comp, ms.as_ptr())
         };
-        let mut ok = r == K_RESULT_OK && ms.pos == ms.len;
+        // Valid states may carry trailing padding the plugin did not consume
+        // (alignment/future-version fields); accept them. Truncated reads
+        // still fail: set_state returning false, or got < requested, is caught
+        // by the plugin itself and surfaces as != K_RESULT_OK above.
+        let mut ok = r == K_RESULT_OK && ms.pos <= ms.len;
         if ok && !self.ctrl.is_null() {
             ms.pos = 0;
             unsafe {
@@ -2157,27 +2355,116 @@ impl HostState {
     }
 
     fn op_process<R: BufRead>(&mut self, req: &Json, reader: &mut Reader<R>) -> bool {
+        self.op_process_inner(req, Some(reader), false)
+    }
+
+    fn op_process_shm(&mut self, req: &Json) -> bool {
+        // Minor #2: no dummy 64 KiB BufReader per SHM block.
+        self.op_process_inner::<std::io::BufReader<std::io::Stdin>>(req, None, true)
+    }
+
+    fn op_process_inner<R: BufRead>(&mut self, req: &Json, mut reader: Option<&mut Reader<R>>, shm: bool) -> bool {
         if self.proc.is_null() || !self.active {
+            if !shm {
+                if let Some(r) = reader.as_deref_mut() {
+                    if let Some(len) = r.read_u32() {
+                        Self::drain_reader(len, r);
+                    }
+                }
+            }
             write_err("NOT_ACTIVE", "plugin not active");
             return true;
         }
         let frames = jnum(req, "frames", 0.0) as u32;
         if frames < 1 || frames > self.max_frames || frames as usize > MAX_FRAMES_CAP {
-            if let Some(len) = reader.read_u32() {
-                Self::drain_reader(len, reader);
+            if !shm {
+                if let Some(r) = reader.as_deref_mut() {
+                    if let Some(len) = r.read_u32() {
+                        Self::drain_reader(len, r);
+                    }
+                }
             }
             write_err("BAD_REQUEST", "invalid frame count");
             return true;
         }
-        let Some(len) = reader.read_u32() else { return false };
-        if len != frames.wrapping_mul(8) {
-            Self::drain_reader(len, reader);
-            write_err("BAD_REQUEST", "bad audio frame length");
+        let sc = jnum(req, "sc", 0.0) != 0.0;
+        let nout_d = jnum(req, "outBuses", 1.0);
+        let n_in_have = self.n_in_buses;
+        let n_out_have = self.n_out_buses;
+        let n_out = nout_d as i32;
+        let bus_ok = (!sc || n_in_have >= 2)
+            && nout_d >= 1.0
+            && nout_d <= n_out_have as f64
+            && n_out >= 1
+            && n_out <= MAX_OUT_BUSES_VST3;
+        if !bus_ok {
+            if !shm {
+                if let Some(r) = reader.as_deref_mut() {
+                    if let Some(len) = r.read_u32() {
+                        Self::drain_reader(len, r);
+                    }
+                }
+            }
+            write_err("BAD_REQUEST", "invalid audio bus request");
             return true;
         }
+        // B6: SHM mapping bounds — reject before any channel access.
+        if shm && (frames as usize > SHM_PAIR_FRAMES || nout_d as usize > SHM_MAX_PAIRS) {
+            write_err("BAD_REQUEST", "shm block exceeds mapping");
+            return true;
+        }
+        self.in_sc = sc;
+        self.n_out_want = n_out;
+        self.off_count = if sc { 1 } else { 0 };
+        // B8: buses were activated once in op_activate (before set_active).
+        // NEVER activate_bus here: processing is live.
         let n = frames as usize;
-        if !read_f32_slice(&mut self.in_l[..n], reader) { return false; }
-        if !read_f32_slice(&mut self.in_r[..n], reader) { return false; }
+        if shm {
+            if self.shm.is_none() {
+                write_err("SHM_UNAVAILABLE", "shm not attached");
+                return true;
+            }
+            let map = self.shm.as_ref().unwrap();
+            let mut ok = true;
+            // B6: checked slices (None => BAD_REQUEST, never UB/null slices).
+            match (map.channel(0, 0, n), map.channel(0, 1, n)) {
+                (Some(l), Some(r)) => { self.in_l[..n].copy_from_slice(l); self.in_r[..n].copy_from_slice(r); }
+                _ => ok = false,
+            }
+            if ok {
+                if sc {
+                    match (map.channel(1, 0, n), map.channel(1, 1, n)) {
+                        (Some(l), Some(r)) => { self.sc_l[..n].copy_from_slice(l); self.sc_r[..n].copy_from_slice(r); }
+                        _ => ok = false,
+                    }
+                } else {
+                    self.sc_l[..n].fill(0.0);
+                    self.sc_r[..n].fill(0.0);
+                }
+            }
+            if !ok {
+                write_err("BAD_REQUEST", "shm channel out of range");
+                return true;
+            }
+        } else {
+            let reader = reader.expect("pipe process requires a reader");
+            let Some(len) = reader.read_u32() else { return false };
+            let expected = frames.wrapping_mul(8).wrapping_mul(if sc { 2 } else { 1 });
+            if len != expected {
+                Self::drain_reader(len, reader);
+                write_err("BAD_REQUEST", "bad audio frame length");
+                return true;
+            }
+            if !read_f32_slice(&mut self.in_l[..n], reader) { return false; }
+            if !read_f32_slice(&mut self.in_r[..n], reader) { return false; }
+            if sc {
+                if !read_f32_slice(&mut self.sc_l[..n], reader) { return false; }
+                if !read_f32_slice(&mut self.sc_r[..n], reader) { return false; }
+            } else {
+                self.sc_l[..n].fill(0.0);
+                self.sc_r[..n].fill(0.0);
+            }
+        }
         let params_req = req.get("params");
         let evs_req = req.get("events");
         let param_events_req = req.get("paramEvents");
@@ -2474,7 +2761,12 @@ impl HostState {
         let out_r_ptr = self.out_r.as_mut_ptr();
         self.out_l[..n].fill(0.0);
         self.out_r[..n].fill(0.0);
+        for i in 0..self.aux_out.len() {
+            self.aux_out[i][..n].fill(0.0);
+            self.aux_out_r[i][..n].fill(0.0);
+        }
         let mut in_ptrs = [in_l_ptr, in_r_ptr];
+        let mut sc_ptrs = [self.sc_l.as_mut_ptr(), self.sc_r.as_mut_ptr()];
         let mut out_ptrs = [out_l_ptr, out_r_ptr];
         let mut ib: [AudioBusBuffers; MAX_BUSES] = unsafe { std::mem::zeroed() };
         let mut ob: [AudioBusBuffers; MAX_BUSES] = unsafe { std::mem::zeroed() };
@@ -2482,9 +2774,47 @@ impl HostState {
             ib[self.in_main as usize].num_channels = self.in_channels as i32;
             ib[self.in_main as usize].ptrs.channel_buffers32 = in_ptrs.as_mut_ptr();
         }
+        // B8: EVERY activated bus gets valid buffer pointers on every block.
+        // The sidechain input (first non-main input bus, activated in
+        // op_activate) always carries sc_ptrs — zeros when sc is unused.
+        {
+            let mut done = false;
+            for i in 0..self.n_in_buses {
+                if i == self.in_main || (i as usize) >= MAX_BUSES || done {
+                    continue;
+                }
+                ib[i as usize].num_channels = self.bus_ch_in.get(i as usize).copied().unwrap_or(2);
+                ib[i as usize].ptrs.channel_buffers32 = sc_ptrs.as_mut_ptr();
+                done = true; // one sidechain bus, matching activation
+            }
+        }
         if self.out_main >= 0 && (self.out_main as usize) < MAX_BUSES {
             ob[self.out_main as usize].num_channels = self.out_channels as i32;
             ob[self.out_main as usize].ptrs.channel_buffers32 = out_ptrs.as_mut_ptr();
+        }
+        // Aux outputs: every activated aux out is wired. Requested ones
+        // (first n_out_want-1 in bus order) feed the wire; the rest stay
+        // silent (zero-filled above) but never NULL.
+        let mut aux_ptrs: [[*mut f32; 2]; MAX_BUSES] = [[std::ptr::null_mut(); 2]; MAX_BUSES];
+        {
+            let mut aux_idx = 0usize;
+            for i in 0..self.n_out_buses {
+                if i == self.out_main {
+                    continue;
+                }
+                let ch = self.bus_ch_out.get(i as usize).copied().unwrap_or(2);
+                if ch > 2 {
+                    continue; // never activated in op_activate
+                }
+                if (i as usize) < MAX_BUSES && aux_idx < MAX_BUSES {
+                    let src_idx = aux_idx.min(self.aux_out.len().saturating_sub(1));
+                    aux_ptrs[i as usize] = [self.aux_out[src_idx].as_mut_ptr(), self.aux_out_r[src_idx].as_mut_ptr()];
+                    ob[i as usize].num_channels = ch;
+                    ob[i as usize].ptrs.channel_buffers32 = aux_ptrs[i as usize].as_mut_ptr();
+                    ob[i as usize].silence_flags = if (aux_idx as i32) + 1 >= self.n_out_want { u64::MAX } else { 0 };
+                }
+                aux_idx += 1;
+            }
         }
         let mut pd: ProcessData = unsafe { std::mem::zeroed() };
         pd.process_mode = K_OFFLINE;
@@ -2523,12 +2853,55 @@ impl HostState {
         if self.out_channels == 1 {
             self.out_r[..n].copy_from_slice(&self.out_l[..n]);
         }
+        let nout = self.n_out_want;
+        // Wire bus order: bus 0 = main out, buses 1.. = aux outs in bus order.
+        // Written straight from the aux buffers (minor #2: no per-block clones).
+        let mut wire_aux: Vec<usize> = Vec::new(); // aux_out buffer indices on the wire
+        {
+            let mut aux_idx = 0usize;
+            for i in 0..self.n_out_buses {
+                if i == self.out_main {
+                    continue;
+                }
+                if (aux_idx as i32) + 1 >= nout {
+                    break;
+                }
+                if aux_idx < self.aux_out.len() {
+                    let ch = self.bus_ch_out.get(i as usize).copied().unwrap_or(2);
+                    if ch == 1 {
+                        self.aux_out_r[aux_idx][..n].copy_from_slice(&self.aux_out[aux_idx][..n]);
+                    }
+                    wire_aux.push(aux_idx);
+                }
+                aux_idx += 1;
+            }
+        }
+        if shm {
+            let map = self.shm.as_mut().unwrap();
+            let mut ok = self.out_l[..n].copy_to_shm(map, 0, 0);
+            ok = self.out_r[..n].copy_to_shm(map, 0, 1) && ok;
+            for (wire, &ai) in wire_aux.iter().enumerate() {
+                ok = self.aux_out[ai][..n].copy_to_shm(map, wire + 1, 0) && ok;
+                ok = self.aux_out_r[ai][..n].copy_to_shm(map, wire + 1, 1) && ok;
+                if !ok { break; }
+            }
+            if !ok {
+                write_err("BAD_REQUEST", "shm channel out of range");
+                return true;
+            }
+            write_json_line(b"{\"ok\":true}");
+            return true;
+        }
         let mut out = Vec::new();
         out.extend_from_slice(b"{\"ok\":true}\n");
-        let olen = frames.wrapping_mul(8);
+        let olen = frames.wrapping_mul(8).wrapping_mul(nout as u32);
         out.extend_from_slice(&olen.to_le_bytes());
         write_f32_slice(&mut out, &self.out_l[..n]);
         write_f32_slice(&mut out, &self.out_r[..n]);
+        for &ai in &wire_aux {
+            write_f32_slice(&mut out, &self.aux_out[ai][..n]);
+            write_f32_slice(&mut out, &self.aux_out_r[ai][..n]);
+        }
         write_bytes(&out);
         true
     }
@@ -2779,6 +3152,12 @@ fn main() {
                     break;
                 }
             }
+            "process_shm" => {
+                if !host.op_process_shm(&req) {
+                    break;
+                }
+            }
+            "shm_attach" => host.op_shm_attach(&req),
             "list" => host.op_list(&req),
             "init" => host.op_init(&req),
             "activate" => host.op_activate(&req),

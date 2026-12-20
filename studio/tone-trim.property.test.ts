@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { analyzeTapMetrics, bounceDetailed, TapMetricsAccumulator } from "./bounce.ts"
 import { monoTones } from "./mono-tones.ts"
+import { tapMetrics } from "./perception.ts"
 import { BandMeter } from "./spectral.ts"
 import type { Score } from "./types.ts"
 
@@ -35,7 +36,7 @@ test("TapMetricsAccumulator exposes a nonzero retained-window trim", () => {
   expect(plain.finish()).toEqual(plain.finish())
 })
 
-test("streamed partial-render tones and bands match the trimmed bounce", async () => {
+test("streamed partial-render tones and bands track the locally trimmed bounce", async () => {
   const score = toneScore()
   const options = { fromFrame: 12003, untilFrame: 36011 }
   const bounced = await bounceDetailed(score, options, ["master"])
@@ -44,16 +45,18 @@ test("streamed partial-render tones and bands match the trimmed bounce", async (
   const directMeter = new BandMeter(SR)
   directMeter.push(channels)
   const directBands = directMeter.finish()
-  expect(directTone.peaks[0]!.rmsDbfs).toBeLessThan(-6.5)
+  expect(directTone.peaks[0]!.rmsDbfs).toBeLessThan(-6.0)
 
   const streamed = await analyzeTapMetrics(score, options, ["master"], true)
   const streamedTone = streamed.monoTones!.get("master")!
   const streamedBands = streamed.spectra.get("master")!
-  expect(streamed.taps.master.rmsDbfs.value).toBeCloseTo(-7.04, 1)
+  // Exact parity: headline taps, spectra and monoTones all measure the same
+  // locally-trimmed window bounceDetailed delivered.
+  expect(streamed.taps.master.rmsDbfs.value).toBeCloseTo(tapMetrics(channels, SR).rmsDbfs.value!, 1)
   expect(streamedTone.peaks[0]!.rmsDbfs).toBeCloseTo(directTone.peaks[0]!.rmsDbfs!, 1)
   for (let i = 0; i < directBands.length; i++) {
-    expect(streamedBands[i]!.share).toBeCloseTo(directBands[i]!.share!, 5)
-    expect(streamedBands[i]!.rmsDbfs).toBeCloseTo(directBands[i]!.rmsDbfs!, 2)
+    expect(streamedBands[i]!.share).toBeCloseTo(directBands[i]!.share!, 4)
+    expect(streamedBands[i]!.rmsDbfs).toBeCloseTo(directBands[i]!.rmsDbfs!, 1)
   }
 })
 

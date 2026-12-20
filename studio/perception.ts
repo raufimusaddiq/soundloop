@@ -279,17 +279,16 @@ function kWeightedChannel(c: Float32Array, k: KWeightingCoefficients): Float64Ar
   return biquad(biquad(c, shelf.b0, shelf.b1, shelf.b2, shelf.a1, shelf.a2), hp.b0, hp.b1, hp.b2, hp.a1, hp.a2)
 }
 
-export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
-  if (ch.length > 2) return unk("channel_layout_required")
+/** K-weighted mean powers (summed channels, BS.1770 scale) for full windows of
+ *  `block` frames every `hop` frames; null when the layout/rate is unmeasurable.
+ *  Prefix sums give each block power in O(1) instead of re-summing. */
+function kBlockPowers(ch: Float32Array[], sr: number, block: number, hop: number): number[] | null {
+  if (ch.length > 2) return null
   const n = len(ch)
-  if (n === 0) return unk("no_samples")
+  if (n === 0) return null
   const kw = kWeightingCoefficients(sr)
-  if (!kw) return unk("sample_rate_too_low")
+  if (!kw) return null
   const filtered = ch.map((c) => kWeightedChannel(c, kw))
-  // BS.1770-4: fixed 400 ms blocks at 75 % overlap (100 ms hop at 48 kHz). No
-  // partial tail blocks: a clip shorter than one block measures unknown.
-  // Prefix sums give each block power in O(1) instead of re-summing 4x.
-  const block = Math.max(1, Math.floor(0.4 * sr)), hop = Math.max(1, Math.floor(block / 4))
   const prefixes = filtered.map((y) => {
     const p = new Float64Array(n + 1)
     for (let i = 0; i < n; i++) p[i + 1] = p[i] + y[i] * y[i]
@@ -301,7 +300,19 @@ export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
     for (const pre of prefixes) p += (pre[s + block]! - pre[s]!) / block
     powers.push(p)
   }
-  if (!powers.length) return unk("too_short")
+  return powers
+}
+
+export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
+  if (ch.length > 2) return unk("channel_layout_required")
+  const n = len(ch)
+  if (n === 0) return unk("no_samples")
+  if (!kWeightingCoefficients(sr)) return unk("sample_rate_too_low")
+  // BS.1770-4: fixed 400 ms blocks at 75 % overlap (100 ms hop at 48 kHz). No
+  // partial tail blocks: a clip shorter than one block measures unknown.
+  const block = Math.max(1, Math.floor(0.4 * sr)), hop = Math.max(1, Math.floor(block / 4))
+  const powers = kBlockPowers(ch, sr, block, hop)
+  if (!powers?.length) return unk("too_short")
   const zAbs = 10 ** ((-70 + 0.691) / 10)
   const kept = powers.filter((p) => p >= zAbs)
   if (!kept.length) return unk("below_gate")
@@ -311,6 +322,43 @@ export function lufsOf(ch: Float32Array[], sr: number): Measure<number> {
   const value = toL(gated.reduce((a, b) => a + b, 0) / gated.length)
   if (!Number.isFinite(value)) return unk("filter_unstable")
   return { kind: "measured", value: r3(value), unit: "LUFS", method: "BS.1770-4 gated", evidence: gated.length }
+}
+
+/** EBU Tech 3342 LRA from 3 s short-term loudness powers (BS.1770 scale): absolute
+ *  gate -70 LUFS, then relative gate -20 LU below the energy mean of the
+ *  short-term average, then p95 - p10. 0 when fewer than two gated windows
+ *  survive (signals shorter than 3 s, silence, unmeasurable rates). */
+export function lraFromPowers(powers: readonly number[]): number {
+  const zAbs = 10 ** ((-70 + 0.691) / 10)
+  const abs = powers.filter((p) => Number.isFinite(p) && p >= zAbs)
+  if (abs.length < 2) return 0
+  const mean = abs.reduce((a, b) => a + b, 0) / abs.length
+  const relDb = toL(mean) - 20
+  const gated = abs.filter((p) => toL(p) >= relDb).map(toL).sort((a, b) => a - b)
+  if (gated.length < 2) return 0
+  const at = (q: number): number => gated[Math.min(gated.length - 1, Math.floor(q * gated.length))]!
+  const v = at(0.95) - at(0.1)
+  return v > 0 && Number.isFinite(v) ? r3(v) : 0
+}
+
+/** EBU Tech 3342 Loudness Range: p95 - p10 of gated 3 s short-term loudness
+ *  (100 ms hop); 0 for signals shorter than 3 s or silent. */
+export function lraOf(ch: Float32Array[], sr: number): number {
+  const block = Math.max(1, Math.round(3 * sr)), hop = Math.max(1, Math.round(0.1 * sr))
+  return lraFromPowers(kBlockPowers(ch, sr, block, hop) ?? [])
+}
+
+/** Nullable LRA: null when unmeasurable (fewer than two gated windows), else the exact
+ *  value — including a genuine 0.000 LU for steady material. */
+export function lraOfOrNull(ch: Float32Array[], sr: number): number | null {
+  const block = Math.max(1, Math.round(3 * sr)), hop = Math.max(1, Math.round(0.1 * sr))
+  const powers = kBlockPowers(ch, sr, block, hop) ?? []
+  const zAbs = 10 ** ((-70 + 0.691) / 10)
+  const abs = powers.filter((p) => Number.isFinite(p) && p >= zAbs)
+  if (abs.length < 2) return null
+  const mean = abs.reduce((a, b) => a + b, 0) / abs.length
+  const gated = abs.filter((p) => toL(p) >= toL(mean) - 20)
+  return gated.length < 2 ? null : lraFromPowers(powers)
 }
 
 // ---- True peak: 4x oversampling (ITU-R BS.1770-5 Annex 2 structure) ---------
@@ -499,6 +547,8 @@ export interface TapMetrics {
   truePeakDbtp: Measure<number>
   rmsDbfs: Measure<number>
   crestDb: Measure<number>
+  /** EBU Tech 3342 Loudness Range in LU (0 when unmeasurable). */
+  lraLu: number
   samplePeakDbfs: number | null
   clip: boolean
   clipCount: number
@@ -516,6 +566,7 @@ export function tapMetrics(channels: Float32Array[], sampleRate = 48000): TapMet
   }
   return {
     ...levels,
+    lraLu: lraOf(ch, sr),
     samplePeakDbfs: peak > 0 ? r3(20 * Math.log10(peak)) : null,
     clip: clipCount > 0,
     clipCount,

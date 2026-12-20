@@ -10,7 +10,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MonitorDaemon, type DaemonOptions, type DaemonStatus } from "./audio/monitor.ts"
 import { recoverable } from "./errors.ts"
+import { LiveMonitorEngine, type LiveFallback, type LiveMonitorOptions, type LiveSink } from "./live-monitor.ts"
 import { barAtTick, barStartTick, meterSegments, scoreFrameToTick, scoreTickToFrame, timingKey, type TimingLike } from "./score.ts"
+import type { Score } from "./types.ts"
 
 export const TICKS_PER_BAR = 3840 // 960 ticks/quarter × 4/4 (PLAN.md §1); the default when no meterMap is given
 
@@ -221,6 +223,14 @@ export class Transport {
 // ---- native playback ---------------------------------------------------------
 
 export type Audio = [Float32Array, Float32Array]
+/** Live block-streaming source for NativeTransport: the score is rendered
+ *  ahead block-by-block and fed to the daemon's stream ring. The engine's
+ *  window (bounce options) must match the transport's bar range. */
+export interface LiveTransportOptions {
+  score: Score
+  /** Live renderer options (lookahead, underrun budget, bounce options). */
+  options?: LiveMonitorOptions
+}
 export interface NativeTransportOptions extends DaemonOptions {
   bpm: number
   /** Score timing (tempoMap step/linear + meterMap). Omitted: constant `bpm` in 4/4. */
@@ -231,6 +241,11 @@ export interface NativeTransportOptions extends DaemonOptions {
   render?: (tracks: { solo: string[]; mute: string[] }) => Promise<Audio>
   /** Initial solo/mute audition (a restarted transport carries the previous one over). */
   audition?: { solo: string[]; mute: string[] }
+  /** Live block streaming: when plugin-free and keeping up, playback renders
+   *  ahead and streams instead of requiring hotSwapRevision first. A graph
+   *  with out-of-process plugins, or sustained sink underruns, falls back to
+   *  the pre-rendered hot-swap path (one-way for this transport). */
+  live?: LiveTransportOptions
 }
 /** How a quantized swap lands: on the next bar ("bar", bars of equal frame length in
  *  the buffer) or, when tempo/meter changes make bars unequal, on the next loop wrap
@@ -246,6 +261,10 @@ export interface NativeStatus extends TransportStatus {
   solo: string[]
   mute: string[]
   swapQuantum: SwapQuantum | null
+  /** Current playback path: live block streaming or pre-rendered hot-swap. */
+  mode: "live" | "prerendered"
+  /** Live renderer telemetry (null without a live source). */
+  live: { lookaheadBlocks: number; underruns: number; loops: number; fallback: LiveFallback | null; renderedBlocks: number } | null
 }
 
 const SLOTS = 8
@@ -264,6 +283,24 @@ export class NativeTransport {
   private lastUnderruns = 0
   private readonly slotQuantum: (SwapQuantum | null)[] = Array(SLOTS).fill(null)
   private last: DaemonStatus
+  /** Live block renderer (undefined without a live source). */
+  private readonly engine: LiveMonitorEngine | undefined
+  /** True while the live path is the playback path; a plugin graph or a real-time
+   *  overrun flips it to false for good (the caller hot-swaps pre-rendered audio). */
+  private liveActive = false
+  private feeding = false
+  /** feedLoop's completion promise; awaited before seek/stop mutate the
+   *  generator or close/reopen the stream, so no in-flight step/push races (B4). */
+  private feedingDone: Promise<void> | null = null
+  private seekPaused = false
+  /** Song frame the pending seek resumes at: the sink only un-pauses the
+   *  daemon once the engine delivers at or past it (a stale pre-seek block
+   *  must not). */
+  private seekTarget = 0
+  private streamOpen = false
+  private seenStreamUnderruns = 0
+  private streamDir: string | undefined
+  private pushPath: string | undefined
 
   private constructor(readonly daemon: MonitorDaemon, private readonly opts: NativeTransportOptions, first: DaemonStatus) {
     this.timing = opts.timing ?? { bpm: opts.bpm }
@@ -273,6 +310,12 @@ export class NativeTransport {
     this.last = first
     this.soloIds = new Set(opts.audition?.solo)
     this.muteIds = new Set(opts.audition?.mute)
+    if (opts.live) {
+      this.engine = LiveMonitorEngine.open(opts.live.score, { ...opts.live.options, sink: this.liveSink() })
+      if (this.engine.live && this.engine.plan && this.engine.plan.sampleRate !== first.sampleRate)
+        throw new RangeError(`live score sampleRate ${this.engine.plan.sampleRate} must equal the daemon's ${first.sampleRate}`)
+      this.liveActive = this.engine.live
+    }
   }
 
   static async open(opts: NativeTransportOptions): Promise<NativeTransport> {
@@ -298,6 +341,8 @@ export class NativeTransport {
   /** Send queued transport commands to the daemon and adopt its playhead. */
   private async flush(): Promise<void> {
     for (const c of this.transport.drain()) {
+      if (c.op === "revision") continue // the swap command itself carries it
+      if (this.liveActive) { await this.flushLive(c); continue }
       if (c.op === "play") {
         if (c.tick !== this.tickOf(this.last.frame)) await this.call({ cmd: "seek", frame: this.frameOf(c.tick) })
         await this.call({ cmd: "play" })
@@ -308,8 +353,136 @@ export class NativeTransport {
       else if (c.op === "loop") {
         const r = c.region
         await this.call({ cmd: "loop", startFrame: r ? this.frameOf(r.start) : 0, endFrame: r ? this.frameOf(r.end) : 1, enabled: r !== null })
-      } // "revision": the swap command itself carries it
+      }
     }
+  }
+
+  // ---- live block streaming ---------------------------------------------------
+
+  /** The engine's sink: the daemon's streaming ring. push writes the block to
+   *  a reused scratch file (the daemon reads it synchronously) and stream_push
+   *  sends it. After a seek the daemon stays paused until a block at or past
+   *  the seek point arrives (the first push that resumes it). */
+  private liveSink(): LiveSink {
+    return {
+      free: () => { const s = this.last.stream; return s.on ? Math.max(0, s.capacity - s.queued) : 0 },
+      push: async (pcm) => {
+        writeFileSync(this.pushPath!, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength))
+        this.last = await this.call({ cmd: "stream_push", path: this.pushPath! })
+        if (this.seekPaused && this.engine && this.engine.frame >= this.seekTarget) {
+          this.seekPaused = false
+          await this.call({ cmd: "play" })
+        }
+      },
+      underruns: () => {
+        const u = this.last.stream.underruns
+        const fresh = u - this.seenStreamUnderruns
+        this.seenStreamUnderruns = u
+        return fresh
+      },
+    }
+  }
+
+  private async openLiveStream(capacity: number): Promise<void> {
+    if (!this.streamDir) {
+      this.streamDir = mkdtempSync(join(tmpdir(), "soundloop-live-"))
+      this.pushPath = join(this.streamDir, "stream.f32")
+    }
+    this.last = await this.daemon.streamOpen(capacity)
+    this.streamOpen = true
+    this.seenStreamUnderruns = this.last.stream.underruns
+  }
+
+  private async closeLiveStream(): Promise<void> {
+    if (!this.streamOpen) return
+    this.streamOpen = false
+    this.last = await this.daemon.streamClose()
+  }
+
+  /** Song tick of the engine's playhead (live mode: the engine owns it). */
+  private engineTick(): number {
+    return this.tickOf(Math.max(0, this.engine!.frame - this.originFrame))
+  }
+
+  /** Song frame (the engine's bounce-window space) of a song tick. The engine
+   *  window must start at the transport's fromBar (see LiveTransportOptions). */
+  private songFrameOf(tick: number): number { return this.frameOf(tick) + this.originFrame }
+
+  /** Route one queued transport command to the live engine + stream. */
+  private async flushLive(c: WorkerCommand): Promise<void> {
+    const e = this.engine!
+    if (c.op === "play") {
+      if (!this.streamOpen) await this.openLiveStream(e.lookaheadFrames)
+      const target = this.songFrameOf(this.transport.status().playheadTick)
+      if (e.frame !== target) await this.engineSeek(target)
+      this.seekPaused = false // play() resumes the daemon explicitly below
+      e.play()
+      await this.call({ cmd: "play" })
+      this.startFeed()
+    } else if (c.op === "pause") {
+      e.pause()
+      await this.call({ cmd: "pause" })
+    } else if (c.op === "stop") {
+      await this.quiesceFeed() // B4: settle in-flight pushes before close
+      e.stop()
+      await this.call({ cmd: "pause" })
+      await this.closeLiveStream()
+    } else if (c.op === "seek") {
+      await this.engineSeek(this.songFrameOf(c.tick))
+    } else if (c.op === "loop") {
+      const r = c.region
+      if (r) e.setLoop(this.songFrameOf(r.start), this.songFrameOf(r.end))
+      else e.clearLoop()
+    }
+  }
+
+  /** Seek the engine: pause the daemon, rewind the renderer (history re-render,
+   *  everything before the seek point discarded) and give the stream a fresh
+   *  ring. The daemon resumes on the first block delivered at or past the
+   *  seek point. */
+  private async engineSeek(frame: number): Promise<void> {
+    const e = this.engine!
+    await this.quiesceFeed() // B4: no in-flight step/push while the generator resets
+    const wasOpen = this.streamOpen
+    this.seekTarget = frame
+    this.seekPaused = true
+    await this.call({ cmd: "pause" })
+    await e.seek(frame)
+    if (wasOpen) { await this.closeLiveStream(); await this.openLiveStream(e.lookaheadFrames) }
+    this.startFeed()
+  }
+
+  private startFeed(): void {
+    if (this.feeding || !this.engine) return
+    this.feeding = true
+    // Best-effort: a daemon rejection mid-step ends the loop quietly; status
+    // and the underrun counters surface what happened.
+    this.feedingDone = this.feedLoop().catch(() => {})
+  }
+
+  /** Stop the feed loop and wait for any in-flight step/push to settle. Must
+   *  run before seek/stop mutate the engine or close/reopen the stream (B4):
+   *  the generator reset already discards stale blocks, but a sink push to a
+   *  closed stream would otherwise reject and kill the loop. */
+  private async quiesceFeed(): Promise<void> {
+    this.feeding = false
+    const done = this.feedingDone
+    this.feedingDone = null
+    if (done) await done
+  }
+
+  private async feedLoop(): Promise<void> {
+    try {
+      while (this.feeding && this.engine?.playing) {
+        const more = await this.engine.step()
+        if (this.engine.fallback === "overrun" && this.liveActive) {
+          this.liveActive = false // one-way: the caller hot-swaps pre-rendered audio
+          await this.closeLiveStream()
+          break
+        }
+        if (!more) break
+      }
+    } finally { this.feeding = false }
   }
 
   private async call(command: { cmd: string; [k: string]: unknown }): Promise<DaemonStatus> {
@@ -319,7 +492,8 @@ export class NativeTransport {
 
   private async refresh(): Promise<DaemonStatus> {
     await this.call({ cmd: "status" })
-    this.transport.align(this.tickOf(this.last.frame))
+    if (this.liveActive) this.transport.align(this.engineTick())
+    else this.transport.align(this.tickOf(this.last.frame))
     const fresh = this.last.underruns - this.lastUnderruns
     if (fresh > 0) { this.transport.noteUnderrun(fresh); this.lastUnderruns = this.last.underruns }
     return this.last
@@ -336,7 +510,9 @@ export class NativeTransport {
     await this.refresh()
     const paused = this.transport.pause()
     await this.flush()
-    this.transport.align(this.tickOf(this.last.frame))
+    // B4: in live mode the engine owns the playhead (daemon frame is
+    // stream-relative and snaps the playhead back by the lookahead).
+    this.transport.align(this.liveActive ? this.engineTick() : this.tickOf(this.last.frame))
     return paused
   }
 
@@ -348,6 +524,19 @@ export class NativeTransport {
 
   /** Seek to an absolute audio frame or song tick. */
   async seek(pos: { frame: number } | { tick: number }): Promise<void> {
+    if (this.liveActive && "frame" in pos) {
+      // B4: never send a raw daemon seek to the streaming ring (it would
+      // corrupt the stream). Route the exact buffer frame through the
+      // engine (engine seek takes song frames: buffer frame + originFrame,
+      // the same space songFrameOf(tick) produces). SeekPaused makes the
+      // sink hold the daemon paused until the engine delivers at/past it;
+      // engineSeek itself quiesces feedLoop first.
+      await this.refresh()
+      this.transport.seek(this.tickOf(pos.frame))
+      this.transport.drain() // queued tick-seek superseded by the exact-frame engine seek
+      await this.engineSeek(pos.frame + this.originFrame)
+      return
+    }
     const tick = "frame" in pos ? this.tickOf(pos.frame) : pos.tick
     await this.refresh()
     this.transport.seek(tick)
@@ -374,6 +563,8 @@ export class NativeTransport {
     const [L, R] = audio
     if (L.length !== R.length || L.length === 0) throw new RangeError("hotSwapRevision needs two equal-length, non-empty channels")
     const st = await this.refresh()
+    // Pre-rendered audio takes over the main voice: the live path yields (one-way).
+    if (this.liveActive) { this.liveActive = false; this.engine?.pause(); await this.closeLiveStream() }
     const quantize = opts.quantizeToBar ?? true
     const grid = this.swapGrid(L.length)
     // The daemon quantizes on the active slot's grid. Unequal bars fall back to the
@@ -424,6 +615,10 @@ export class NativeTransport {
   /** Current solo/mute audition override (what a re-render, or a newly swapped revision, must apply). */
   get audition(): { solo: string[]; mute: string[] } { return { solo: [...this.soloIds], mute: [...this.muteIds] } }
 
+  /** The live block engine (undefined without a live source): tests and hosts
+   *  can drive it directly (step/setParam/seek) alongside the transport. */
+  get liveEngine(): LiveMonitorEngine | undefined { return this.engine }
+
   /** Audition only these tracks (empty clears). Re-renders and hot-swaps on the next bar. */
   async solo(trackIds: string[]): Promise<NativeStatus> {
     this.soloIds = new Set(trackIds)
@@ -454,10 +649,19 @@ export class NativeTransport {
       pendingRevision: this.slotRevision[d.pendingSlot] ?? null,
       swapCount: d.swapCount, device: d.device, solo: [...this.soloIds], mute: [...this.muteIds],
       swapQuantum: this.slotQuantum[d.activeSlot] ?? null,
+      mode: this.liveActive ? "live" : "prerendered",
+      live: this.engine ? {
+        lookaheadBlocks: this.engine.lookaheadBlocks, underruns: this.engine.underruns,
+        loops: this.engine.loops, fallback: this.engine.fallback, renderedBlocks: this.engine.renderedBlocks,
+      } : null,
     }
   }
 
   async close(): Promise<void> {
+    this.feeding = false
+    this.engine?.dispose()
+    await this.closeLiveStream()
     await this.daemon.close()
+    if (this.streamDir) { rmSync(this.streamDir, { recursive: true, force: true }); this.streamDir = undefined }
   }
 }

@@ -46,7 +46,29 @@ mod win {
             size: u32,
             args: *const *const c_void,
         ) -> u32;
+        pub fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut c_void,
+            creation: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        pub fn CreateFileMappingW(
+            file: *mut c_void,
+            attributes: *mut c_void,
+            protect: u32,
+            max_hi: u32,
+            max_lo: u32,
+            name: *const u16,
+        ) -> *mut c_void;
+        pub fn MapViewOfFile(file_mapping: *mut c_void, access: u32, off_hi: u32, off_lo: u32, bytes: u64) -> *mut c_void;
+        pub fn UnmapViewOfFile(addr: *const c_void) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
     }
+
+    pub const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
 
     unsafe extern "C" {
         fn _setmode(fd: c_int, mode: c_int) -> c_int;
@@ -793,4 +815,273 @@ pub fn read_f32_slice(values: &mut [f32], bytes: &mut Reader<impl BufRead>) -> b
         values[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     true
+}
+
+// ---- shared-memory audio ring (opt-in process_shm) --------------------------
+//
+// One memory-mapped file per host process. Layout (little-endian f32):
+//   pair p (bus p, ch 0/1): offset 65536 + p*2*PAIR_FRAMES*4 (+ PAIR_FRAMES*4 for R)
+// PAIR_FRAMES mirrors protocol.ts MAX_BLOCK_FRAMES (4096). The first page is
+// reserved for the magic/version header so a foreign/stale file never parses.
+// Only the tiny JSON control line travels the pipe; audio stays in the mapping.
+pub const SHM_MAGIC: u32 = 0x316D_6853; // "Shm1"
+pub const SHM_VERSION: u32 = 1;
+pub const SHM_PAIR_FRAMES: usize = 4096;
+pub const SHM_MAX_PAIRS: usize = 10; // in buses (2) + out buses (8); bus-major order
+pub const SHM_HEADER_BYTES: usize = 65536;
+pub const SHM_PAIR_BYTES: usize = SHM_PAIR_FRAMES * 4;
+pub const SHM_BYTES: usize = SHM_HEADER_BYTES + SHM_MAX_PAIRS * 2 * SHM_PAIR_BYTES;
+
+pub struct ShmMap {
+    ptr: *mut u8,
+    bytes: usize,
+    #[cfg(windows)]
+    map_handle: *mut c_void,
+    #[cfg(windows)]
+    file_handle: *mut c_void,
+    #[cfg(not(windows))]
+    fd: c_int,
+}
+
+unsafe impl Send for ShmMap {}
+
+impl ShmMap {
+    /// Open (or create) the mapping at `path`, zero it on first creation, and
+    /// validate the header magic/version. Any failure returns Err; callers fall
+    /// back to the pipe transport and never see a partial map.
+    pub fn open(path: &str) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = std::path::Path::new(path)
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+            const OPEN_EXISTING: u32 = 3;
+            const CREATE_ALWAYS: u32 = 2;
+            const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+            const PAGE_READWRITE: u32 = 0x04;
+            const FILE_MAP_READ: u32 = 0x0004;
+            const FILE_MAP_WRITE: u32 = 0x0002;
+            let file_handle = unsafe {
+                win::CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            let (file_handle, created) = if file_handle == win::INVALID_HANDLE_VALUE {
+                let h = unsafe {
+                    win::CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null_mut(),
+                        CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if h == win::INVALID_HANDLE_VALUE {
+                    return Err(format!("shm CreateFile failed: {}", unsafe {
+                        win::last_error_message(unsafe { win::GetLastError() })
+                    }));
+                }
+                (h, true)
+            } else {
+                (file_handle, false)
+            };
+            const SEC_COMMIT: u32 = 0x0800_0000;
+            let map_handle = unsafe {
+                win::CreateFileMappingW(
+                    file_handle,
+                    std::ptr::null_mut(),
+                    PAGE_READWRITE | SEC_COMMIT,
+                    (SHM_BYTES >> 32) as u32,
+                    SHM_BYTES as u32,
+                    std::ptr::null(),
+                )
+            };
+            if map_handle.is_null() {
+                unsafe { win::CloseHandle(file_handle) };
+                return Err(format!("shm CreateFileMapping failed: {}", unsafe {
+                    win::last_error_message(unsafe { win::GetLastError() })
+                }));
+            }
+            let ptr = unsafe {
+                win::MapViewOfFile(map_handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, SHM_BYTES as u64)
+            } as *mut u8;
+            if ptr.is_null() {
+                unsafe {
+                    win::CloseHandle(map_handle);
+                    win::CloseHandle(file_handle);
+                }
+                return Err(format!("shm MapViewOfFile failed: {}", unsafe {
+                    win::last_error_message(unsafe { win::GetLastError() })
+                }));
+            }
+            let mut m = ShmMap { ptr, bytes: SHM_BYTES, map_handle, file_handle };
+            if created || !m.header_ok() {
+                m.init_header();
+            }
+            Ok(m)
+        }
+        #[cfg(not(windows))]
+        {
+            // B7: open the plain file the worker created via std::fs (no shared
+            // `shm_open` namespace mismatch, no hardcoded Linux O_CREAT).
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|e| format!("shm open failed: {e}"))?;
+            // Keep the File alive for the mapping's lifetime: store it in a
+            // leaked handle via fd ownership; finish_posix owns the fd and
+            //Drop closes it. Prevent double-close by forgetting the File.
+            let fd = file.as_raw_fd();
+            std::mem::forget(file);
+            Self::finish_posix(fd)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn finish_posix(fd: c_int) -> Result<Self, String> {
+        const PROT_READ: c_int = 0x1;
+        const PROT_WRITE: c_int = 0x2;
+        const MAP_SHARED: c_int = 0x01;
+        if unsafe { ftruncate(fd, SHM_BYTES as i64) } != 0 {
+            unsafe { close(fd) };
+            return Err("shm ftruncate failed".to_string());
+        }
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                SHM_BYTES,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        } as *mut u8;
+        if ptr.is_null() || ptr as usize == usize::MAX {
+            unsafe { close(fd) };
+            return Err("shm mmap failed".to_string());
+        }
+        let mut m = ShmMap { ptr, bytes: SHM_BYTES, fd };
+        if !m.header_ok() {
+            m.init_header();
+        }
+        Ok(m)
+    }
+
+    fn header_ok(&self) -> bool {
+        if self.bytes < 16 {
+            return false;
+        }
+        let h = unsafe { std::slice::from_raw_parts(self.ptr, 16) };
+        u32::from_le_bytes([h[0], h[1], h[2], h[3]]) == SHM_MAGIC
+            && u32::from_le_bytes([h[4], h[5], h[6], h[7]]) == SHM_VERSION
+    }
+
+    fn init_header(&mut self) {
+        unsafe {
+            std::ptr::write_bytes(self.ptr, 0, self.bytes.min(64));
+            let h = std::slice::from_raw_parts_mut(self.ptr, 16);
+            h[0..4].copy_from_slice(&SHM_MAGIC.to_le_bytes());
+            h[4..8].copy_from_slice(&SHM_VERSION.to_le_bytes());
+            h[8..12].copy_from_slice(&(SHM_PAIR_FRAMES as u32).to_le_bytes());
+            h[12..16].copy_from_slice(&(SHM_MAX_PAIRS as u32).to_le_bytes());
+        }
+    }
+
+    /// Byte offset of (bus pair, channel) inside the mapping.
+    pub fn pair_offset(pair: usize, ch: usize) -> usize {
+        SHM_HEADER_BYTES + (pair * 2 + ch) * SHM_PAIR_BYTES
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// Checked channel slice for `frames` samples (B6): None when out of
+    /// range — never a null pointer a caller could feed to from_raw_parts
+    /// (UB, and LLVM elides surrounding guards in release builds).
+    pub fn channel(&self, pair: usize, ch: usize, frames: usize) -> Option<&[f32]> {
+        let off = Self::checked_offset(pair, ch, frames)?;
+        if off.checked_add(frames.checked_mul(4)?)? > self.bytes {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.add(off) as *const f32, frames) })
+    }
+
+    /// Mutable variant of `channel` (B6).
+    pub fn channel_mut(&mut self, pair: usize, ch: usize, frames: usize) -> Option<&mut [f32]> {
+        let off = Self::checked_offset(pair, ch, frames)?;
+        if off.checked_add(frames.checked_mul(4)?)? > self.bytes {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(off) as *mut f32, frames) })
+    }
+
+    fn checked_offset(pair: usize, ch: usize, frames: usize) -> Option<usize> {
+        if pair >= SHM_MAX_PAIRS || ch > 1 || frames > SHM_PAIR_FRAMES {
+            return None;
+        }
+        SHM_HEADER_BYTES.checked_add(pair.checked_mul(2)?.checked_add(ch)?.checked_mul(SHM_PAIR_BYTES)?)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for ShmMap {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.ptr.is_null() {
+                win::UnmapViewOfFile(self.ptr as *const c_void);
+                self.ptr = std::ptr::null_mut();
+            }
+            if !self.map_handle.is_null() {
+                win::CloseHandle(self.map_handle);
+                self.map_handle = std::ptr::null_mut();
+            }
+            if !self.file_handle.is_null() {
+                win::CloseHandle(self.file_handle);
+                self.file_handle = std::ptr::null_mut();
+            }
+        }
+        #[cfg(not(windows))]
+        unsafe {
+            if !self.ptr.is_null() {
+                munmap(self.ptr as *mut c_void, self.bytes);
+                self.ptr = std::ptr::null_mut();
+            }
+            if self.fd >= 0 {
+                close(self.fd);
+                self.fd = -1;
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+unsafe extern "C" {
+    fn close(fd: c_int) -> c_int;
+    fn ftruncate(fd: c_int, len: i64) -> c_int;
+    fn mmap(addr: *mut c_void, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, length: usize) -> c_int;
 }

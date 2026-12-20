@@ -34,6 +34,18 @@ export const MAX_AUDIO_PAIRS = MAX_OUT_BUSES
 export const PAIR_BYTES = MAX_BLOCK_FRAMES * 4
 export const SAB_BYTES = OFFSET_AUDIO + MAX_AUDIO_PAIRS * 2 * PAIR_BYTES
 
+// Shared-memory audio transport (opt-in, negotiated per worker): one
+// memory-mapped file per host child, audio pairs at SHM_HEADER_BYTES.
+// Pair index = bus index (0 main in/out, 1 sidechain in / aux1 out, ...),
+// matching the SAB pairs layout. Rust side: host_common.rs SHM_* consts.
+export const SHM_MAGIC = 0x316d6853
+export const SHM_VERSION = 1
+export const SHM_PAIR_FRAMES = MAX_BLOCK_FRAMES
+export const SHM_MAX_PAIRS = 10
+export const SHM_HEADER_BYTES = 65536
+export const SHM_PAIR_BYTES = SHM_PAIR_FRAMES * 4
+export const SHM_BYTES = SHM_HEADER_BYTES + SHM_MAX_PAIRS * 2 * SHM_PAIR_BYTES
+
 // ctrl indices
 export const C_STATUS = 0 // 0 idle, 1 request ready, 2 ok response, 3 error response (also the worker's "I am exiting" failure of an in-flight request)
 export const C_REQ_LEN = 2
@@ -53,6 +65,7 @@ export const DEFAULT_STARTUP_TIMEOUT_MS = 30000 // generous child spawn/dlopen/i
 export const C_WORKER_STATE = 16 // WS_BOOTING -> WS_READY -> WS_EXITED (written by the worker)
 export const C_HEARTBEAT = 17 // counter the worker bumps on every phase change and every WORKER_HEARTBEAT_MS
 export const C_EXIT_CODE = 18 // process exit code the worker reported with WS_EXITED
+export const C_SHM_ACTIVE = 19 // 1 while the worker's SHM audio transport is genuinely attached (B5)
 /** Worker module not running yet (also: never loaded, e.g. a missing bundled worker entry). */
 export const WS_BOOTING = 0
 /** Worker event loop is up and serving requests. */

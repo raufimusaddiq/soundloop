@@ -1,10 +1,14 @@
 // Planar WAV codec: Float32Array[] channels <-> canonical RIFF/WAVE bytes.
 // pcm24 for delivery, float32 for pre-master/stems (PLAN.md). Bytes in,
-// bytes out: no rendering, no disk, no generation.
+// bytes out: no rendering, no generation. StreamingWavWriter below is the
+// disk-facing exception: long renders append blocks instead of holding a
+// full-window buffer.
 // ponytail: canonical 44-byte fmt header on encode; decode accepts
 // WAVE_FORMAT_EXTENSIBLE (0xFFFE) via the SubFormat GUID. No LIST/unknown
 // chunk preservation; upgrade path is a chunk-preserving rewrite if metadata
 // must survive.
+
+import { closeSync, ftruncateSync, writeSync } from "node:fs"
 
 export type WavFormat = "pcm24" | "float32"
 
@@ -178,4 +182,105 @@ export function encodeWav(channels: Float32Array[], sampleRate: number, format: 
       o += bits / 8
     }
   return b
+}
+
+/** Incremental WAV writer: a 44-byte placeholder header, blockwise sample
+ *  bytes appended to an open fd, RIFF/data sizes patched on close(). Produces
+ *  bytes identical to encodeWav for the same planar input, so a 20-minute
+ *  render never holds a full-window buffer. ponytail: the writer owns the fd
+ *  (close() closes it); upgrade path is a path-owning variant if callers want
+ *  to reopen or keep the handle. */
+export class StreamingWavWriter {
+  private readonly pcm: boolean
+  private readonly bits: number
+  private readonly align: number
+  private scratch = new Uint8Array(0)
+  private written = 0
+  private closed = false
+
+  constructor(private readonly fd: number, readonly channelCount: number, readonly sampleRate: number, format: WavFormat = "float32") {
+    if (format !== "pcm24" && format !== "float32") throw Error(`Unknown WAV format ${String(format)}`)
+    if (channelCount < 1) throw Error("StreamingWavWriter needs at least one channel")
+    if (!Number.isInteger(sampleRate) || sampleRate < 1 || sampleRate > 0xffff_ffff)
+      throw Error("WAV sampleRate must be a positive integer")
+    this.pcm = format === "pcm24"
+    this.bits = this.pcm ? 24 : 32
+    this.align = channelCount * (this.bits / 8)
+    if (this.align > 0xffff) throw Error("WAV blockAlign must fit in 16 bits")
+    if (sampleRate * this.align > 0xffff_ffff) throw Error("WAV byteRate must fit in 32 bits")
+    // Canonical 44-byte header, sizes patched on close() — exactly encodeWav's layout.
+    const b = new Uint8Array(44)
+    const dv = new DataView(b.buffer)
+    const put = (o: number, s: string) => { for (let i = 0; i < s.length; i++) b[o + i] = s.charCodeAt(i)! }
+    put(0, "RIFF")
+    dv.setUint32(4, 0, true)
+    put(8, "WAVE")
+    put(12, "fmt ")
+    dv.setUint32(16, 16, true)
+    dv.setUint16(20, this.pcm ? 1 : 3, true)
+    dv.setUint16(22, channelCount, true)
+    dv.setUint32(24, sampleRate, true)
+    dv.setUint32(28, sampleRate * this.align, true)
+    dv.setUint16(32, this.align, true)
+    dv.setUint16(34, this.bits, true)
+    put(36, "data")
+    dv.setUint32(40, 0, true)
+    writeSync(fd, b, 0, 44)
+  }
+
+  /** Frames written so far. */
+  get frames(): number { return this.written }
+
+  /** Final file size once every frame is written: header + data + word-align pad. */
+  get bytes(): number {
+    const data = this.written * this.align
+    return 44 + data + (data & 1)
+  }
+
+  /** Append one block (any frame count; the channel count must match the constructor). */
+  write(channels: Float32Array[]): void {
+    if (this.closed) throw Error("StreamingWavWriter is closed")
+    if (channels.length !== this.channelCount) throw Error("WAV channel length mismatch")
+    const frames = channels[0]!.length
+    if (channels.some((c) => c.length !== frames)) throw Error("WAV channel length mismatch")
+    const bytes = frames * this.align
+    if (bytes === 0) return
+    if (this.scratch.length < bytes) this.scratch = new Uint8Array(bytes)
+    const dv = new DataView(this.scratch.buffer, 0, bytes)
+    // Same quantisation as encodeWav: pcm24 scales by 2^23 and clips; no dither.
+    let o = 0
+    for (let f = 0; f < frames; f++)
+      for (const c of channels) {
+        if (this.pcm) {
+          const q = Math.max(-0x800000, Math.min(0x7fffff, Math.round(c[f]! * 0x800000)))
+          this.scratch[o] = q & 0xff
+          this.scratch[o + 1] = (q >> 8) & 0xff
+          this.scratch[o + 2] = (q >> 16) & 0xff
+        } else dv.setFloat32(o, c[f]!, true)
+        o += this.bits / 8
+      }
+    writeSync(this.fd, this.scratch, 0, bytes)
+    this.written += frames
+  }
+
+  /** Patch RIFF/data sizes, zero-fill the pad byte and close the fd. Idempotent.
+   *  The fd is closed even when the RIFF-size check or a patch write fails. */
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    try {
+      const data = this.written * this.align
+      const pad = data & 1 // RIFF chunks are word-aligned
+      if (36 + data + pad > 0xffff_ffff) throw Error("WAV RIFF size must fit in 32 bits")
+      if (pad) ftruncateSync(this.fd, this.bytes) // extends the file with the zero pad byte
+      const patch = new Uint8Array(4)
+      const dv = new DataView(patch.buffer)
+      dv.setUint32(0, 36 + data + pad, true)
+      writeSync(this.fd, patch, 0, 4, 4)
+      dv.setUint32(0, data, true)
+      writeSync(this.fd, patch, 0, 4, 40)
+    } finally {
+      closeSync(this.fd)
+    }
+  }
 }

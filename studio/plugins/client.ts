@@ -23,7 +23,7 @@ import { dirname, join } from "node:path"
 import type { Device, DeviceContext, DeviceEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
-  createBridge, C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
+  createBridge, C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE, C_SHM_ACTIVE,
   C_WORKER_STATE, C_HEARTBEAT, C_EXIT_CODE, WS_BOOTING, WS_READY, WS_EXITED,
   DEFAULT_WORKER_BOOT_MS, DEFAULT_WORKER_STALL_MS, LIVENESS_SLICE_MS,
   DEFAULT_STARTUP_TIMEOUT_MS,
@@ -49,6 +49,8 @@ export interface PluginWorkerOptions {
   timeoutMs?: number
   startupTimeoutMs?: number
   trustedRoots?: string[]
+  /** Opt-in shared-memory audio transport between worker and host child (pipe fallback when unavailable). */
+  useShm?: boolean
   /** Max ms a worker thread may take to start serving, measured from construction (default 10000). */
   workerBootMs?: number
   /** Max ms a started worker may show no heartbeat while a request is in flight (default 5000). */
@@ -117,6 +119,7 @@ export class PluginWorker {
       workerData: {
         sab: this.bridge.sab, hostPath, timeoutMs: this.timeoutMs,
         startupTimeoutMs: this.startupTimeoutMs, trustedRoots: opts.trustedRoots, stateDir: this.stateDir,
+        useShm: opts.useShm ?? process.env.SOUNDLOOP_PLUGIN_SHM === "1",
       },
     })
     try { this.worker.unref() } catch { /* older Bun */ }
@@ -147,6 +150,10 @@ export class PluginWorker {
   }
 
   private childPid(): number { return Atomics.load(this.bridge.ctrl, C_CHILD_PID) | 0 }
+
+  /** True only when the worker thread reports the host genuinely attached the
+   *  SHM mapping (B5: never silently test pipe-vs-pipe). */
+  get shmActive(): boolean { return Atomics.load(this.bridge.ctrl, C_SHM_ACTIVE) === 1 }
 
   private childEvidence(): { alive: boolean; text: string; pid: number } {
     const pid = this.childPid()
@@ -418,7 +425,7 @@ export class PluginWorker {
 
   /** Load a discovered native preset via CLAP_EXT_PRESET_LOAD `from_location`. */
   loadPreset(p: { kind?: number; location?: string; loadKey: string }): void {
-    this.call("load_preset", { kind: p.kind ?? 1, location: p.location, loadKey: p.loadKey })
+    this.call("load_preset", { kind: p.kind ?? 1, location: p.location, loadKey: p.loadKey }, undefined, this.startupTimeoutMs)
   }
 
   private removeStateDir(): void {
@@ -446,7 +453,7 @@ export class PluginWorker {
     const bytes = Buffer.byteLength(state, "base64")
     if (bytes > STATE_MAX_BYTES) this.fail("STATE_TOO_LARGE", `plugin state ${bytes} bytes exceeds ${STATE_MAX_BYTES}`)
     if (bytes <= STATE_INLINE_MAX) {
-      this.call("load_state", { state })
+      this.call("load_state", { state }, undefined, this.startupTimeoutMs)
     } else {
       mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       const name = `load-${this.stateSeq++}.bin`
@@ -543,6 +550,7 @@ export interface PluginDeviceOptions {
   hostPath?: string
   timeoutMs?: number
   startupTimeoutMs?: number
+  useShm?: boolean
   maxBlockFrames?: number
   state?: string
   inventory?: Inventory
@@ -562,6 +570,7 @@ export interface PluginDevice extends Device {
   setParam(name: string, value: number): void
   process(left: Float32Array, right: Float32Array, context?: DeviceContext): void
   telemetry(): Record<string, number>
+  reset(): void
   describeParams(): PluginParamInfo[]
   saveState(): string
   loadState(state: string): void
@@ -625,6 +634,7 @@ export function createPluginDevice(
     timeoutMs: opts.timeoutMs ?? 2000,
     startupTimeoutMs: opts.startupTimeoutMs,
     trustedRoots: opts.trustedRoots ?? [dirname(verified.path)],
+    useShm: opts.useShm,
   })
   let disposed = false
   try {
@@ -816,7 +826,13 @@ export function createPluginDevice(
           frames: stats.frames,
           blocks: stats.blocks,
           params: paramList.length,
+          shmActive: worker.shmActive ? 1 : 0, // B5: real SHM attachment, not requested
         }
+      },
+      reset(): void {
+        if (disposed) return
+        pending.clear()
+        worker.reset()
       },
       describeParams(): PluginParamInfo[] {
         return paramList.map((spec) => ({ ...spec, current: spec.current }))

@@ -1,5 +1,5 @@
 import { assert, choice, g, generated, host, test, type Choice } from "@anomaly/tear/mbt"
-import { analyzeTapMetrics, analyzeTaps, bounceDetailed } from "./bounce.ts"
+import { analyzeTapMetrics, analyzeTaps, bounceDetailed, localCeilingTrim } from "./bounce.ts"
 import { tapMetrics, truePeakAmplitude, TRUE_PEAK_BEHIND, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, type TapMetrics } from "./perception.ts"
 import type { Score } from "./types.ts"
 
@@ -40,6 +40,8 @@ interface Result {
   rawInteriorPeakDbtp: number | null
   expectedGain: number
   pcmError: number
+  /** Max |exported - raw| over samples the localized trim left at unity gain. */
+  untouchedDiff: number
   needsTrim: boolean
   trimDb: number
   lookaheadMs: number
@@ -194,10 +196,20 @@ const rig = host<App, Act, Result, Result | null>({
     const rawPeakDb = rawPeak > 0 ? ampToDb(rawPeak) : null
     const needsTrim = lookFrames >= 1 && rawPeak > dbToAmp(CEILING_DBTP)
     const expectedGain = needsTrim ? dbToAmp(CEILING_DBTP - TRIM_HEADROOM_DB) / rawPeak : 1
+    // The retained trim is now a localized per-sample envelope, not a scalar:
+    // recompute it on a copy of the raw window, gated exactly like
+    // retainedLimiterCeilingDb (zero lookahead keeps its sample-only
+    // contract), and pin the export against it.
+    const trim: { gain: Float32Array } = a.lookaheadMs >= 1
+      ? localCeilingTrim([Float32Array.from(raw[0]), Float32Array.from(raw[1])], SR, CEILING_DBTP)
+      : { gain: new Float32Array(a.frames).fill(1) }
     let pcmError = 0
+    let untouchedDiff = 0
     for (let ch = 0; ch < 2; ch++)
-      for (let i = 0; i < a.frames; i++)
-        pcmError = Math.max(pcmError, Math.abs(rendered.channels[ch]![i]! - Math.fround(raw[ch]![i]! * expectedGain)))
+      for (let i = 0; i < a.frames; i++) {
+        pcmError = Math.max(pcmError, Math.abs(rendered.channels[ch]![i]! - Math.fround(raw[ch]![i]! * trim.gain[i]!)))
+        if (trim.gain[i] === 1) untouchedDiff = Math.max(untouchedDiff, Math.abs(rendered.channels[ch]![i]! - raw[ch]![i]!))
+      }
     const interiorPeak = interiorPeakAmplitude(raw, 16)
     const result: Result = {
       streamed: view(streamed.taps.master),
@@ -207,6 +219,7 @@ const rig = host<App, Act, Result, Result | null>({
       rawInteriorPeakDbtp: interiorPeak > 0 ? ampToDb(interiorPeak) : null,
       expectedGain,
       pcmError,
+      untouchedDiff,
       needsTrim,
       trimDb: needsTrim && rawPeakDb !== null ? Math.max(0, rawPeakDb - CEILING_DBTP) : 0,
       lookaheadMs: a.lookaheadMs,
@@ -255,8 +268,16 @@ export default test<Act, undefined, { rig: typeof rig }>({
       "streaming-matches-export", `${s.streamed.truePeakDbtp} vs ${s.exported.truePeakDbtp} dBTP`)
     assert(sameMetrics(s.streamed, s.exported), "streaming-metrics-match-pcm",
       `streamed=${JSON.stringify(s.streamed)} exported=${JSON.stringify(s.exported)}`)
-    assert(s.pcmError <= 1e-6, "retained-window-trim-matches-raw-scaling",
-      `raw ${s.rawPeakDbtp} dBTP, expected gain ${s.expectedGain}, PCM error ${s.pcmError}`)
+    assert(s.pcmError <= 1e-6, "retained-window-trim-matches-local-envelope",
+      `raw ${s.rawPeakDbtp} dBTP, scalar gain ${s.expectedGain}, PCM error ${s.pcmError}`)
+    // The localized trim leaves every sample it does not dip bit-identical.
+    assert(s.untouchedDiff === 0, "retained-trim-leaves-interior-untouched",
+      `unity-gain samples differ from raw by ${s.untouchedDiff}`)
+    // An isolated overshoot barely moves integrated LUFS (< 0.05 LU).
+    if (s.exported.lufsValue !== null && s.raw.lufsValue !== null) {
+      assert(Math.abs(s.exported.lufsValue - s.raw.lufsValue) < 0.05, "trim-lufs-shift-bounded",
+        `raw ${s.raw.lufsValue} LUFS, trimmed ${s.exported.lufsValue} LUFS`)
+    }
     if (s.needsTrim) {
       assert(s.trimDb <= 1.0, "limiter-required-trim-bounded",
         `raw window peak ${s.rawPeakDbtp} dBTP needs ${s.trimDb} dB trim (ceiling ${CEILING_DBTP})`)

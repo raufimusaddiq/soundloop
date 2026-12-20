@@ -4,7 +4,7 @@ import { BUILTIN_PRESETS } from "./sfz.ts"
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, delimiter, join, resolve } from "node:path"
-import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterCacheUnsupported, masterFinish, type BounceOptions } from "./bounce.ts"
+import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, bounceToWav, masterCacheUnsupported, masterFinish, type BounceOptions, type NonFiniteFinding } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { BlockCache } from "./block-cache.ts"
 import { resolveKernelMode } from "./dsp/kernels.ts"
@@ -26,7 +26,7 @@ import { convolverInputs, importAsset, instrumentInputs, library, liveChainDevic
 import { AudioPreview, ImagePreview, type McpTool } from "./mcp.ts"
 import * as listening from "./listening.ts"
 import { encodeMidi } from "./midi.ts"
-import { compileGraph, describe, deviceKind, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
+import { compileGraph, describe, deviceKind, paramError, resolveParams, validateMixReport, STOCK_TYPES } from "./mixer.ts"
 import { Packages, type Registry } from "./packages.ts"
 import { buildPlugins, hasPluginCompiler, hostPathFor, PLUGIN_SOURCE_DIR } from "./plugins/build.ts"
 import { createPluginDevice } from "./plugins/client.ts"
@@ -193,6 +193,17 @@ const audioClipSchema = {
         targetTicks: { type: "integer", minimum: 1, maximum: MAX_TICK, description: "stretch the selection to exactly this many ticks (tempoMap aware)" },
         pitchSt: { type: "number", minimum: -24, maximum: 24 },
         formantPreserve: { type: "boolean", description: "vocal defaults true; poly false; ignored by repitch/beats" },
+        warpMarkers: {
+          type: "array", maxItems: 4096,
+          description: "tempo-locked anchors: sourceSec (from selection start) lands on beat (quarter notes from clip start); beats derived from tempoMap when omitted and targetTicks crosses a tempo change",
+          items: {
+            type: "object", additionalProperties: false, required: ["sourceSec", "beat"],
+            properties: {
+              sourceSec: { type: "number", minimum: 0 },
+              beat: { type: "number", minimum: 0 },
+            },
+          },
+        },
       },
     },
     lane: { type: "integer", minimum: 0, maximum: 255, description: "comping take lane (default 0)" },
@@ -539,6 +550,7 @@ const mixTool: McpTool = {
     type: "object", additionalProperties: false,
     properties: {
       monoTones: { type: "boolean" },
+      verifyTails: { type: "boolean" },
       session: { type: "string" }, revision: { type: "string" },
       fromFrame: { type: "integer", minimum: 0 }, untilFrame: { type: "integer", minimum: 0 },
     },
@@ -579,7 +591,7 @@ const critiqueTool: McpTool = {
   },
 }
 const masterTool: McpTool = {
-  description: "Loudness assist: ensures the master chain ends with stock.limiter, solves limiter inputGainDb over multiple measurement passes for targetLufs within ±0.3 LU, commits one revision and reports GR (gainReduction.dynamics: per-window reduction, trigger times, peak clusters) and premaster→master centroid shift. mastering carries advisory evidence from the same render: alignment check, crest and transient loss, monoTones before and after mastering, sustained limiting/compression, each with its rule threshold; warnings never block the commit. Multi-pass renders require every live plugin to be certified deterministic — scanning alone does not certify. On NONDETERMINISTIC_MULTIPASS, freeze the affected tracks (including keyed compression) or retry with maxIterations: 1 for a single measurement.",
+  description: "Loudness assist: ensures the master chain ends with stock.limiter, solves limiter inputGainDb over multiple measurement passes for targetLufs within ±0.3 LU, commits one revision and reports lraLu (EBU Tech 3342), GR (gainReduction.dynamics: per-window reduction, trigger times, peak clusters) and premaster→master centroid shift. Optional midSideEq (stock.eq params, M/S bands) and multiband (\"gentle\"/\"glue\" preset or stock.multiband params) insert pre-limiter stages committed with the master; omitted stages leave the master unchanged. mastering carries advisory evidence from the same render: alignment check, crest and transient loss, monoTones before and after mastering, sustained limiting/compression, each with its rule threshold; warnings never block the commit. Multi-pass renders require every live plugin to be certified deterministic — scanning alone does not certify. On NONDETERMINISTIC_MULTIPASS, freeze the affected tracks (including keyed compression) or retry with maxIterations: 1 for a single measurement.",
   inputSchema: {
     type: "object", additionalProperties: false,
     properties: {
@@ -589,6 +601,35 @@ const masterTool: McpTool = {
       maxIterations: {
         type: "integer", minimum: 1, maximum: 12, default: 4,
         description: "measurement passes; >1 (default) requires deterministic live plugins, 1 renders once and skips that guard",
+      },
+      midSideEq: {
+        type: "object", additionalProperties: false,
+        description: "Optional M/S EQ before the limiter (stock.eq band1..8 params, Channel mid/side/stereo); inserted then committed with the master",
+        properties: {
+          band1Type: { type: "string" }, band1Hz: { type: "number" }, band1GainDb: { type: "number" }, band1Q: { type: "number" }, band1Channel: { type: "string" }, band1Slope: { type: "string" },
+          band2Type: { type: "string" }, band2Hz: { type: "number" }, band2GainDb: { type: "number" }, band2Q: { type: "number" }, band2Channel: { type: "string" }, band2Slope: { type: "string" },
+          band3Type: { type: "string" }, band3Hz: { type: "number" }, band3GainDb: { type: "number" }, band3Q: { type: "number" }, band3Channel: { type: "string" }, band3Slope: { type: "string" },
+          band4Type: { type: "string" }, band4Hz: { type: "number" }, band4GainDb: { type: "number" }, band4Q: { type: "number" }, band4Channel: { type: "string" }, band4Slope: { type: "string" },
+          band5Type: { type: "string" }, band5Hz: { type: "number" }, band5GainDb: { type: "number" }, band5Q: { type: "number" }, band5Channel: { type: "string" }, band5Slope: { type: "string" },
+          band6Type: { type: "string" }, band6Hz: { type: "number" }, band6GainDb: { type: "number" }, band6Q: { type: "number" }, band6Channel: { type: "string" }, band6Slope: { type: "string" },
+          band7Type: { type: "string" }, band7Hz: { type: "number" }, band7GainDb: { type: "number" }, band7Q: { type: "number" }, band7Channel: { type: "string" }, band7Slope: { type: "string" },
+          band8Type: { type: "string" }, band8Hz: { type: "number" }, band8GainDb: { type: "number" }, band8Q: { type: "number" }, band8Channel: { type: "string" }, band8Slope: { type: "string" },
+        },
+      },
+      multiband: {
+        oneOf: [
+          { type: "string", enum: ["gentle", "glue"] },
+          { type: "object", additionalProperties: false,
+            description: "stock.multiband params (bands/lowHz/midHz/highHz/mix + per-band threshold/ratio/attack/release/makeup/bypass)",
+            properties: {
+              bands: { type: "string" }, lowHz: { type: "number" }, midHz: { type: "number" }, highHz: { type: "number" }, mix: { type: "number" },
+              band1ThresholdDb: { type: "number" }, band1Ratio: { type: "number" }, band1AttackMs: { type: "number" }, band1ReleaseMs: { type: "number" }, band1MakeupDb: { type: "number" }, band1Bypass: { type: "boolean" },
+              band2ThresholdDb: { type: "number" }, band2Ratio: { type: "number" }, band2AttackMs: { type: "number" }, band2ReleaseMs: { type: "number" }, band2MakeupDb: { type: "number" }, band2Bypass: { type: "boolean" },
+              band3ThresholdDb: { type: "number" }, band3Ratio: { type: "number" }, band3AttackMs: { type: "number" }, band3ReleaseMs: { type: "number" }, band3MakeupDb: { type: "number" }, band3Bypass: { type: "boolean" },
+              band4ThresholdDb: { type: "number" }, band4Ratio: { type: "number" }, band4AttackMs: { type: "number" }, band4ReleaseMs: { type: "number" }, band4MakeupDb: { type: "number" }, band4Bypass: { type: "boolean" },
+            } },
+        ],
+        description: "Optional stock.multiband before the limiter: preset \"gentle\"/\"glue\" or full params object; inserted then committed with the master",
       },
     },
     required: ["session", "base", "requestId", "targetLufs"],
@@ -660,7 +701,7 @@ export const tools: Record<string, McpTool> = {
     ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "array", "sectionIntents?": "object",
   }),
   arrangement: tool("Compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Use intent sustain for deliberate continuation.", { ...bars, againstBar: "integer", "intent?": "string" }),
-  bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.", { ...range, "format?": "string", "maxSeconds?": "number", "verifyCache?": "boolean" }),
+  bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. onNonFinite \"abort\" (default) throws on any NaN/Infinity; \"contain\" zeroes the offending block, resets the device, keeps rendering and reports nonFinite findings. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.", { ...range, "format?": "string", "maxSeconds?": "number", "verifyCache?": "boolean", "onNonFinite?": "string" }),
   diagnose: tool("Inspect a WAV or asset ID for clipping, DC, noise floor and tonal interference. Includes evidence, thresholds and Welch metadata by default; raw Welch psdDbfs bins are omitted unless includeSpectrum:true. Evidence is advisory: sustained musical notes may resemble hum.", { ...input, "includeSpectrum?": "boolean" }),
   denoise: tool("Adaptive spectral noise reduction on a mono/stereo WAV or asset. Returns a new float32 WAV ID; the source and score stay intact. strength 0..1 (0 bypasses); floorDb limits attenuation. Diagnosis fields concern the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Raw Welch psdDbfs bins require includeSpectrum:true. Compare before adopting.", { ...input, "strength?": "number", "floorDb?": "number", "includeSpectrum?": "boolean" }),
   "asset.adopt": tool("Add an exported WAV ID from this session to its sample library as a new asset. Use after comparing a denoised take. Existing clips are not replaced. Idempotent for the same base and requestId.", { ...change, audio: "string" }),
@@ -782,7 +823,10 @@ function check(name: string, args: Args) {
     }
     const t = properties[k]?.type
     if (!(t === "integer" ? Number.isSafeInteger(v)
-      : t === "array" ? Array.isArray(v) : v !== null && !Array.isArray(v) && typeof v === t))
+      : t === "array" ? Array.isArray(v)
+      : t === "object" ? (typeof v === "object" && v !== null && !Array.isArray(v))
+      : t === undefined ? (typeof v === "string" || (typeof v === "object" && v !== null && !Array.isArray(v)))
+      : v !== null && !Array.isArray(v) && typeof v === t))
       throw recoverable("INVALID_ARGUMENT", `Invalid argument ${k}`, {
         entity: { kind: "argument", id: k, tool: name }, expected: t, actual: typeOf(v),
         ...(properties[k]?.description ? { description: properties[k].description } : {}),
@@ -1094,18 +1138,23 @@ function restorationReport<T extends object>(report: T, includeSpectrum: boolean
   return { ...report, welch: metadata } as T
 }
 
-async function wavBytes(p: Project, id: string, exportedOnly = false) {
+// The delivery gate (verify/review/deliver) reads the full master, including
+// long renders past the 128 MiB analysis limit.
+// ponytail: full decode; a streaming verify is the upgrade path if it hurts.
+const DELIVER_MAX_BYTES = 1024 * 1024 ** 2
+
+async function wavBytes(p: Project, id: string, exportedOnly = false, maxBytes = 128 * 1024 ** 2) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw badAudio(id)
   const wav = Bun.file(join(p.dir, "exports", `${id}.wav`))
   const file = exportedOnly || await wav.exists() ? wav : Bun.file(join(p.dir, "assets", id))
-  if (file.size > 128 * 1024 ** 2) throw Error("Analyze a shorter range (128 MiB limit)")
+  if (file.size > maxBytes) throw Error(`Analyze a shorter range (${maxBytes / 1024 ** 2} MiB limit)`)
   const bytes = await file.bytes()
   if (digest(bytes) !== id) throw Error("Audio digest mismatch")
   return bytes
 }
 
-async function audio(p: Project, id: string) {
-  return decodeWav(await wavBytes(p, id))
+async function audio(p: Project, id: string, maxBytes?: number) {
+  return decodeWav(await wavBytes(p, id, false, maxBytes))
 }
 
 function trackError(message: string, score: Score, ids: string[]) {
@@ -1696,6 +1745,42 @@ export class Soundloop {
     const maxIterations = a.maxIterations === undefined ? 4 : a.maxIterations as number
     if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 12)
       throw Error(`master: maxIterations must be an integer in 1..12, got ${String(maxIterations)}`)
+    const MB_PRESETS: Record<string, Record<string, number | string | boolean>> = {
+      gentle: { bands: "3", lowHz: 150, highHz: 5000, mix: 1,
+        band1ThresholdDb: -24, band1Ratio: 2, band1AttackMs: 20, band1ReleaseMs: 150, band1MakeupDb: 0,
+        band2ThresholdDb: -24, band2Ratio: 2, band2AttackMs: 20, band2ReleaseMs: 150, band2MakeupDb: 0,
+        band3ThresholdDb: -24, band3Ratio: 2, band3AttackMs: 20, band3ReleaseMs: 150, band3MakeupDb: 0 },
+      glue: { bands: "3", lowHz: 120, highHz: 6000, mix: 1,
+        band1ThresholdDb: -20, band1Ratio: 3, band1AttackMs: 30, band1ReleaseMs: 200, band1MakeupDb: 0,
+        band2ThresholdDb: -20, band2Ratio: 3, band2AttackMs: 30, band2ReleaseMs: 200, band2MakeupDb: 0,
+        band3ThresholdDb: -20, band3Ratio: 2, band3AttackMs: 10, band3ReleaseMs: 120, band3MakeupDb: 0 },
+    }
+    const msEqParams = a.midSideEq === undefined ? undefined : a.midSideEq as Record<string, number | string | boolean>
+    if (msEqParams !== undefined && (typeof msEqParams !== "object" || msEqParams === null || Array.isArray(msEqParams)))
+      throw Error(`master: midSideEq must be an object of stock.eq band params, got ${String(a.midSideEq)}`)
+    const mbRaw = a.multiband
+    const mbParams: Record<string, number | string | boolean> | undefined =
+      mbRaw === undefined ? undefined
+      : typeof mbRaw === "string" ? MB_PRESETS[mbRaw]
+      : (typeof mbRaw === "object" && mbRaw !== null && !Array.isArray(mbRaw) ? mbRaw as Record<string, number | string | boolean> : undefined)
+    if (mbRaw !== undefined && mbParams === undefined)
+      throw Error(`master: multiband must be "gentle", "glue" or a stock.multiband params object, got ${JSON.stringify(mbRaw)}`)
+    // resolveParams silently defaults invalid values, so validate stage params first and
+    // reject anything describe() would not accept instead of committing silent defaults.
+    const validateStage = (type: string, params: Record<string, number | string | boolean> | undefined, arg: string): void => {
+      if (params === undefined) return
+      const spec = describe(type)?.params ?? []
+      const known = new Map(spec.map((s) => [s.name, s]))
+      for (const [k, v] of Object.entries(params)) {
+        const s = known.get(k)
+        const err = s ? paramError(s, v, 120) : `${k} is not a ${type} parameter`
+        if (err !== undefined) throw recoverable("INVALID_ARGUMENT", `master: ${arg}.${k}: ${err}`, {
+          entity: { kind: "argument", id: arg, tool: "master" }, expected: s ? `${s.name} (${s.min}..${s.max}${s.unit ? ` ${s.unit}` : ""})` : Object.keys(Object.fromEntries(spec.map((x) => [x.name, x]))).join(", "),
+          actual: v, suggestions: [`Remove ${arg}.${k} or send a valid ${type} value.`] })
+      }
+    }
+    validateStage("stock.eq", msEqParams, "midSideEq")
+    validateStage("stock.multiband", mbParams, "multiband")
     const score = p.read(base)
     const devices = score.devices ?? []
     const chains = score.chains ?? []
@@ -1725,6 +1810,34 @@ export class Soundloop {
       for (let i = 2; usedChainIds.has(chainId); i++) chainId = `master-rack-${i}`
       chainOrder = [limiterId]
     }
+    // Optional pre-limiter stages (default off: the chain stays bit-identical).
+    // Re-running master with stages appends fresh IDs (master-ms-eq-2, ...); existing
+    // stage devices are left in place rather than replaced.
+    // Inserted after any existing master devices except a trailing limiter, so
+    // the premaster cache (bouncePremaster strips only the final limiter) still
+    // renders them once and the LUFS solver iterates only the limiter stage.
+    const stageDevices: Device[] = []
+    const stageIds: string[] = []
+    const freshId = (baseId: string): string => {
+      let id = baseId
+      for (let i = 2; usedDeviceIds.has(id) || stageIds.includes(id); i++) id = `${baseId}-${i}`
+      return id
+    }
+    if (msEqParams !== undefined) {
+      const id = freshId("master-ms-eq")
+      stageDevices.push({ id, type: "stock.eq", params: resolveParams("stock.eq", msEqParams) })
+      stageIds.push(id)
+    }
+    if (mbParams !== undefined) {
+      const id = freshId("master-multiband")
+      stageDevices.push({ id, type: "stock.multiband", params: resolveParams("stock.multiband", mbParams) })
+      stageIds.push(id)
+    }
+    if (stageIds.length) {
+      const limAt = chainOrder.lastIndexOf(limiterId)
+      if (limAt === chainOrder.length - 1) chainOrder.splice(limAt, 0, ...stageIds)
+      else chainOrder.push(...stageIds)
+    }
     const chain = { id: chainId, owner: "master", order: chainOrder }
     const initialParams = resolveParams("stock.limiter", limiter?.params ?? { ceilingDbtp: ceilingDbtp })
     const initialGain = Math.max(-24, Math.min(24, typeof initialParams.inputGainDb === "number" ? initialParams.inputGainDb : 0))
@@ -1733,7 +1846,7 @@ export class Soundloop {
       params: { ...(limiter?.params ?? {}), ceilingDbtp, inputGainDb: Math.round(gainDb * 1000) / 1000 },
     })
     const makeScore = (gainDb: number): Score => {
-      const nextDevices = [...devices]
+      const nextDevices = [...devices, ...stageDevices]
       const nextChains = [...chains]
       const dev = limiterAt(gainDb)
       const di = nextDevices.findIndex((d) => d.id === limiterId)
@@ -1828,6 +1941,7 @@ export class Soundloop {
       ? { cached: true, predicted }
       : { cached: false, reason: cacheReason, predicted }
     const lufs = finalMetrics.lufs.value ?? null
+    const lraLu = finalMetrics.lraLu
     const truePeakDbtp = finalMetrics.truePeakDbtp.value ?? null
     const failures: string[] = []
     if (lufs === null || Math.abs(lufs - targetLufs) > toleranceLu)
@@ -1853,7 +1967,7 @@ export class Soundloop {
     const postCentroid = perception.spectralCentroidHz(final.rendered.taps.get("master")!, sr)
     const ratio = preCentroid !== null && postCentroid !== null && preCentroid > 0 ? postCentroid / preCentroid : null
     const masterDevices = [...chains.filter(c => c.owner === "premaster"), chain].flatMap(c => c.order)
-      .map(id => ({ id, type: id === limiterId ? "stock.limiter" : devices.find(d => d.id === id)?.type ?? "" }))
+      .map(id => ({ id, type: id === limiterId ? "stock.limiter" : stageDevices.find(d => d.id === id)?.type ?? devices.find(d => d.id === id)?.type ?? "" }))
     const mastering = masteringEvidence(final.rendered.taps.get("premaster")!, final.rendered.taps.get("master")!, sr,
       limiterId, final.rendered.telemetry, masterDevices, ratio)
     if (failures.length > 0) {
@@ -1868,10 +1982,10 @@ export class Soundloop {
         iterations: history.length,
         converged: false,
         targetLufs, ceilingDbtp, toleranceLu,
-        lufs, truePeakDbtp,
+        lufs, lraLu, truePeakDbtp,
         finalLufs: lufs,
         finalTruePeakDbtp: truePeakDbtp,
-        final: { lufs, truePeakDbtp, peakDbfs: finalMetrics.samplePeakDbfs, clip: finalMetrics.clip },
+        final: { lufs, lraLu, truePeakDbtp, peakDbfs: finalMetrics.samplePeakDbfs, clip: finalMetrics.clip },
         failures,
         limiter: limiterInfo,
         gainReduction,
@@ -1885,6 +1999,7 @@ export class Soundloop {
     const revision = p.edit({
       base, requestId,
       replace: [
+        ...stageDevices.map((d) => ({ kind: "device", ...d })),
         { kind: "device", ...finalLimiter },
         { kind: "chain", ...chain },
       ] as EditInput["replace"],
@@ -1901,10 +2016,11 @@ export class Soundloop {
       targetLufs,
       ceilingDbtp,
       lufs,
+      lraLu,
       truePeakDbtp,
       finalLufs: lufs,
       finalTruePeakDbtp: truePeakDbtp,
-      final: { lufs, truePeakDbtp, peakDbfs: finalMetrics.samplePeakDbfs, clip: finalMetrics.clip },
+      final: { lufs, lraLu, truePeakDbtp, peakDbfs: finalMetrics.samplePeakDbfs, clip: finalMetrics.clip },
       limiter: limiterInfo,
       gainReduction,
       centroid: {
@@ -2216,7 +2332,7 @@ export class Soundloop {
         const status = progress.status(audioId)
         if (!status.ready) return status
         const master = progress.read("bounce", audioId)!
-        const { channels, sampleRate } = await audio(p, audioId)
+        const { channels, sampleRate } = await audio(p, audioId, DELIVER_MAX_BYTES)
         const verdicts = perception.verify(channels, status.verify!.limits, { sampleRate })
         const signal = integrity(channels, sampleRate)
         if (signal.railWindows)
@@ -2444,7 +2560,7 @@ export class Soundloop {
       }
       case "verify": {
         const audioId = a.audio as string
-        const { channels, sampleRate } = await audio(p, audioId)
+        const { channels, sampleRate } = await audio(p, audioId, DELIVER_MAX_BYTES)
         const limits = a.limits as perception.Limits
         const verdicts = perception.verify(channels, limits, { sampleRate })
         progress.record("verify", { limits, verdicts, truePeakVersion: perception.TRUE_PEAK_VERSION }, audioId)
@@ -2452,7 +2568,7 @@ export class Soundloop {
       }
       case "sheet": case "review": {
         const audioId = a.audio as string
-        const { channels, sampleRate } = await audio(p, audioId)
+        const { channels, sampleRate } = await audio(p, audioId, DELIVER_MAX_BYTES)
         if (!channels[0].length || channels.length > 2) throw Error("Review requires nonempty mono or stereo audio")
         const reviewScore = p.read(revision)
         const score = reviewScore
@@ -2636,6 +2752,7 @@ export class Soundloop {
       const options: BounceOptions = {
         fromFrame: a.fromFrame as number | undefined,
         untilFrame: a.untilFrame as number | undefined,
+        verifyTails: a.verifyTails === true,
         ...this.renderInputs(p, revision, 48000),
         cache: this.stems,
         blockCache: this.blocks,
@@ -2684,6 +2801,7 @@ export class Soundloop {
         ...(rendered.monoTones ? { monoTones: rendered.monoTones.get("master"), monoToneMethod: MONO_TONE_METHOD } : {}),
         nodes, bandLeaders, devices: Object.fromEntries(Object.entries(rendered.telemetry).map(([k, t]) => [k, withoutWindows(t)])),
         ...(dynamics ? { dynamics } : {}),
+        ...(a.verifyTails === true ? { tailFindings: rendered.tailFindings } : {}),
         bandMethod: "Estimated post-fader band RMS from 4096-sample Hann power shares. Taps are not additive. Check overlap with masking and master impact with contribution.",
         ...(report.warnings.length ? { warnings: report.warnings } : {}),
       }
@@ -2789,9 +2907,13 @@ export class Soundloop {
     if (name === "midi") return { revision, ...publish(p, encodeMidi(score), "mid") }
     if (name === "film") return this.filmArchive(p, revision, a)
     if (name === "dawproject") return this.dawproject(p, revision, a)
+    const onNonFinite = a.onNonFinite
+    if (onNonFinite !== undefined && onNonFinite !== "abort" && onNonFinite !== "contain")
+      throw Error(`Expected onNonFinite to be abort or contain, got ${String(onNonFinite)}`)
     const options: BounceOptions = {
       tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,
       plugins: this.pluginRuntime(p),
+      ...(onNonFinite !== undefined ? { onNonFinite } : {}),
     }
     // Resolve only live chains: frozen originals must not affect planning.
     // A custom impulse can be shorter or longer than its fallback preset.
@@ -2819,17 +2941,38 @@ export class Soundloop {
     // Older immutable projects can still name library patches. Match the
     // resolved source in the stem cache before reusing an entire WAV.
     const key = digest(canonical({ id, score: pinScore(score), kernels, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
-    const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
-      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...inputs, cache: this.stems, blockCache: this.blocks })
-      return encodeWav(channels, plan.sampleRate, format)
-    } })
+    const nonFiniteKey = `nonFinite:${key}`
+    // Long renders that overflow the retained-output budget stream straight to
+    // a staging file instead of allocating full-window outL/outR arrays.
+    const staging = join(p.dir, "exports", `.stream-${crypto.randomUUID()}.wav.tmp`)
+    const renderWav = async (extra: BounceOptions, record: boolean): Promise<Uint8Array> => {
+      const opts: BounceOptions = { ...options, untilFrame: plan.untilFrame, ...extra }
+      try {
+        const rendered = await bounceDetailed(score, opts)
+        if (record) this.analysesSet(nonFiniteKey, rendered.nonFinite)
+        return encodeWav(rendered.channels, plan.sampleRate, format)
+      } catch (error) {
+        if ((error as { code?: string }).code !== "RENDER_MEMORY") throw error
+        // publish() creates exports/ lazily; the staging file needs it now.
+        mkdirSync(join(p.dir, "exports"), { recursive: true })
+        // bounceToWav inside try/finally: a failed/aborted render must not
+        // leak the partial .stream-*.wav.tmp staging file.
+        try {
+          const streamed = await bounceToWav(score, { ...opts, path: staging, format })
+          if (record) this.analysesSet(nonFiniteKey, streamed.nonFinite)
+          return await Bun.file(staging).bytes()
+        } finally { try { unlinkSync(staging) } catch {} }
+      }
+    }
+    const job = this.jobs.submit({ key, revision, frames: plan.frames, run: () => renderWav({ ...inputs, cache: this.stems, blockCache: this.blocks }, true) })
     const artifact = await job.done
     if (!artifact) throw Error("Cancelled")
+    const nonFinite = this.analysesGet(nonFiniteKey) as NonFiniteFinding[] | undefined
     let verification
     if (a.verifyCache === true) {
       // Deliberately bypass the scheduler, stem cache and block cache on every check.
-      const cold = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...this.renderInputs(p, revision, plan.sampleRate) })
-      const coldId = digest(encodeWav(cold, plan.sampleRate, format))
+      const cold = await renderWav(this.renderInputs(p, revision, plan.sampleRate), false)
+      const coldId = digest(cold)
       const warmId = digest(artifact.data)
       if (coldId !== warmId) throw recoverable("RENDER_MISMATCH", "Cached and fresh WAVs disagree; export withheld.", {
         expected: coldId, actual: warmId, suggestions: ["Retry in a new host and check plugin determinism."],
@@ -2850,6 +2993,7 @@ export class Soundloop {
       durationMs: Math.round((plan.frames / plan.sampleRate) * 1000),
       tailFrames: plan.tailFrames,
       tailNote: "Estimated release/effect allowance after the last scheduled note. frames already includes any rendered tail; untilFrame sets an explicit end.",
+      ...(nonFinite?.length ? { nonFinite } : {}),
       ...(warning ? { warning } : {}),
       ...(report.warnings.length ? { warnings: report.warnings } : {}),
       ...wav,

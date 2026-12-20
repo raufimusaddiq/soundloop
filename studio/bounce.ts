@@ -2,7 +2,8 @@
 // Score → compileGraph order → createDevice DSP, rendered in 256-frame blocks
 // with device state kept across blocks. The render always starts at frame 0 so
 // taps and sub-range outputs carry history; the output window is
-// [fromFrame, untilFrame). No files, no playback: returns a planar Float32 pair.
+// [fromFrame, untilFrame). No playback: returns a planar Float32 pair, or
+// `bounceToWav` streams the blocks straight to a WAV file on disk.
 //
 // HOST INTEGRATION (G5 render memory):
 // - `mix`: call `analyzeTapMetrics(score, options, ids)` → `{ taps, telemetry, plan }`.
@@ -16,16 +17,20 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
-import { buildChokeBus, createDevice, createScoreDevice, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
-import { automatedMax, compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, slowestBpm, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
+//   Long renders past that budget go through `bounceToWav`: blocks stream to
+//   disk (StreamingWavWriter) and TapMetrics accumulate blockwise, so no
+//   full-window output arrays are ever allocated.
+import { buildChokeBus, convolverAllocationBytes, createDevice, createScoreDevice, multibandAllocationBytes, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
+import { closeSync, openSync } from "node:fs"
+import { automatedMax, compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, graphLevels, paramError, resolveParams, slowestBpm, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
-import { kWeightingCoefficients, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
+import { kWeightingCoefficients, lraFromPowers, tapMetrics, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_AHEAD, TRUE_PEAK_BEHIND, TRUE_PEAK_GAIN_BOUND, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
 import { renderTempo, barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
-import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type Score, type Track } from "./types.ts"
+import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type OnNonFinite, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import {
   BLOCK_CACHE_FRAMES, BLOCK_CACHE_MIN_BLOCK_BYTES, BLOCK_CACHE_SAMPLE_BYTES, BLOCK_CACHE_TRANSIENT_BYTES, BlockCache,
@@ -33,15 +38,18 @@ import {
   type BlockOutputEntry, type BlockStateEntry, type BlockTelemetryAcc, type BlockTelemetryTrack,
 } from "./block-cache.ts"
 import type { TableBinding } from "./dsp/tables.ts"
-import { audioKey, audioTrackEnd, renderAudioTrack, type AudioPcm } from "./audioclip.ts"
+import { audioKey, audioTrackEnd, clipSpan, createAudioTrackStreamer, type AudioPcm, type AudioTrackStreamer } from "./audioclip.ts"
 import { MonoToneMeter } from "./mono-tones.ts"
 import { BandMeter } from "./spectral.ts"
 import { multisamplerInstrument, planTriggers, type Instrument } from "./sfz.ts"
 import { DynamicsWindows, dynamicsPlan, type DynamicsTelemetry } from "./dynamics.ts"
+import { StreamingWavWriter, type WavFormat } from "./wav.ts"
 
 export const BLOCK_FRAMES = 256
 const DEFAULT_SAMPLE_RATE = 48000
-const MAX_SECONDS = 600 // ponytail: fixed wall bound on the render window
+// ponytail: default safety bound on the render window, not a memory guard —
+// planRenderMemory/planMemory stay the real bound on retained taps.
+const DEFAULT_MAX_SECONDS = 7200
 const MAX_OUTPUT_BYTES = 512 * 1024 * 1024 // aggregate render memory budget (outputs + cache + delays)
 const YIELD_MS = 16 // yield by wall time (~16 ms), not block count: Windows setTimeout(0) costs ~1.5 ms
 
@@ -50,8 +58,68 @@ const msToFrames = (ms: number, sr: number): number => Math.max(0, Math.round((m
 
 type Lane = NonNullable<Score["automation"]>[number]
 
+/** Residual past a device's declared tail exceeding -80 dBFS (item 105). */
+export interface TailFinding {
+  node: string
+  device: string
+  declaredTailS: number
+  residualPeakDbfs: number
+  residualRmsDbfs: number
+}
+
+/** Opt-in post-tail silence verification accumulator (item 105). */
+export class TailVerifier {
+  private readonly acc = new Map<string, { node: string; device: string; declaredTailS: number; peak: number; sumSq: number; count: number }>()
+  constructor(
+    private readonly plan: BouncePlan,
+    private readonly graph: CompiledGraph,
+    private readonly sr: number,
+  ) {}
+  /** Frame window [from, until) past scoreEnd+tailFrames (post-tail), in the
+   *  latency-aligned output (plan) timeline: `frame` is the aligned song frame
+   *  of l[0]. Latency-bearing devices (e.g. linear-phase EQ, 1536 frames) must
+   *  not leak their delayed-but-in-tail audio into the post-tail window. */
+  push(nodeId: string, deviceId: string, deviceType: string, frame: number, l: Float32Array, r: Float32Array): void {
+    void deviceType
+    const start = this.plan.scoreEndFrame + this.plan.tailFrames
+    const lo = Math.max(0, start - frame)
+    const hi = Math.min(l.length, start + 2 * this.sr - frame)
+    if (lo >= hi) return
+    const node = this.graph.nodes.find((n) => n.id === nodeId)!
+    const gd = node?.inserts.find((g) => g.id === deviceId)
+    const declaredTailS = gd ? gd.tailMs / 1000 : 0
+    const key = `${nodeId}\u0000${deviceId}`
+    let a = this.acc.get(key)
+    if (!a) { a = { node: nodeId, device: deviceId, declaredTailS, peak: 0, sumSq: 0, count: 0 }; this.acc.set(key, a) }
+    for (let i = lo; i < hi; i++) {
+      const x = l[i]!, y = r[i]!
+      const p = Math.max(Math.abs(x), Math.abs(y))
+      if (p > a.peak) a.peak = p
+      a.sumSq += x * x + y * y; a.count += 2
+    }
+  }
+  findings(): TailFinding[] {
+    const out: TailFinding[] = []
+    for (const a of this.acc.values()) {
+      if (a.count === 0) continue
+      const peakDb = a.peak > 0 ? 20 * Math.log10(a.peak) : -Infinity
+      if (peakDb > -80) {
+        const rms = Math.sqrt(a.sumSq / a.count)
+        out.push({
+          node: a.node, device: a.device, declaredTailS: a.declaredTailS,
+          residualPeakDbfs: +peakDb.toFixed(3),
+          residualRmsDbfs: rms > 0 ? +((20 * Math.log10(rms))).toFixed(3) : -Infinity,
+        })
+      }
+    }
+    return out
+  }
+}
+
 export interface BounceOptions {
   sampleRate?: number // integer 1..384000; default 48000
+  /** Opt-in: measure residual energy 2 s past declared tail; findings on BounceDetailed/findings helpers. Default false = zero overhead. */
+  verifyTails?: boolean
   fromFrame?: number // output window start; the render still starts at 0 (history)
   untilFrame?: number // output window end, exclusive; default last note end + tails
   tap?: string // node id to capture; default "master"
@@ -65,6 +133,31 @@ export interface BounceOptions {
   instruments?: Map<string, Instrument> // stock.multisampler decoded packs/SFZ assets by device id (built-in presets and inline SFZ need none)
   tables?: Map<string, Record<string, TableBinding>> // dsl wavetables by device id (library.tableInputs); built-in and literal tables need none
   plugins?: PluginRuntimeOptions // inventory/host/objects for plugin devices (from host)
+  /** Non-finite output policy: "abort" throws NON_FINITE_AUDIO (default, legacy); "contain" zeroes the
+   *  offending block, resets the device, records a finding and keeps rendering. */
+  onNonFinite?: OnNonFinite
+  /** Render-window bound in seconds (default 7200). untilFrame may not exceed it;
+   *  planRenderMemory remains the real guard on in-memory retained taps. */
+  maxSeconds?: number
+  /** Output streams blockwise (disk/consumer) instead of retained RAM: the
+   *  retained-output budget then bounds fixed memory only, not the window. */
+  streamOutput?: boolean
+  /** Dependency-level parallel track rendering: false = serial (default);
+   *  true = auto worker count when >=4 independent tracks and a long enough
+   *  window; number = exact worker count (explicit request, tiny renders
+   *  still bypass). Output is bit-identical to serial. */
+  parallel?: boolean | number
+  /** @internal telemetry meter window for worker sub-renders (B10): devices
+   *  still process the full render range, but telemetry/dynamics are metered
+   *  strictly over this window so they match the serial requested window. */
+  meterWindow?: { fromFrame: number; untilFrame: number }
+  /** @internal dynamics-int window length override (worker parity). */
+  dynamicsFrames?: number
+  /** @internal project assets root forwarded to workers (convolver IR lookup). */
+  projectDir?: string
+  /** @internal test hook: when true, parallel worker failure throws instead
+   *  of silently falling back to serial (B8 non-fallback assertion). */
+  strictParallel?: boolean
 }
 
 function checkPlugins(score: Score, plugins?: PluginRuntimeOptions): void {
@@ -230,16 +323,23 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   const latencyFrames = msToFrames(nodeById.get(tap)!.pathMs, sampleRate)
 
   const fromFrame = options.fromFrame ?? 0
-  const untilFrame = options.untilFrame ?? scoreEnd + tailFrames
+  // verifyTails extends the default window by the 2 s measurement window (item 105); explicit windows never grow.
+  let untilFrame = options.untilFrame ?? scoreEnd + tailFrames
+  if (options.verifyTails && options.untilFrame === undefined) untilFrame += 2 * sampleRate
   if (!Number.isInteger(fromFrame) || fromFrame < 0)
     throw new RangeError(`fromFrame must be a non-negative integer, got ${String(fromFrame)}`)
   if (!Number.isInteger(untilFrame) || untilFrame < 0)
     throw new RangeError(`untilFrame must be a non-negative integer, got ${String(untilFrame)}`)
   if (fromFrame > untilFrame) throw new RangeError(`fromFrame ${fromFrame} exceeds untilFrame ${untilFrame}`)
-  if (untilFrame > MAX_SECONDS * sampleRate)
-    throw new RangeError(`untilFrame ${untilFrame} exceeds the ${MAX_SECONDS}s bound`)
+  const maxSeconds = options.maxSeconds ?? DEFAULT_MAX_SECONDS
+  if (!Number.isFinite(maxSeconds) || maxSeconds <= 0)
+    throw new RangeError(`maxSeconds must be a finite number > 0, got ${String(maxSeconds)}`)
+  if (untilFrame > maxSeconds * sampleRate)
+    throw new RangeError(`untilFrame ${untilFrame} exceeds the ${maxSeconds}s maxSeconds bound`)
   const frames = untilFrame - fromFrame
-  if (frames * 8 > MAX_OUTPUT_BYTES)
+  // Retained-output budget: only retained paths pay it; streamOutput writes
+  // blocks past RAM, so planRenderMemory's fixed-memory check guards instead.
+  if (frames * 8 > MAX_OUTPUT_BYTES && !options.streamOutput)
     throw renderMemoryError(`output ${frames} frames exceeds the ${MAX_OUTPUT_BYTES / 1024 / 1024} MB stereo budget`)
 
   return {
@@ -405,7 +505,7 @@ interface NodeState {
   sourceDelay: number
   pathFrames: number
   sample: [Float32Array, Float32Array] | undefined
-  audio: { start: number; left: Float32Array; right: Float32Array } | undefined // rendered AudioClip layer, delay-aligned
+  audio: AudioTrackStreamer | undefined // rendered AudioClip layer (lazy per-block), delay-aligned
   bufL: Float32Array
   bufR: Float32Array // working buffer; post-insert signal after the pipeline
   postL: Float32Array
@@ -552,12 +652,13 @@ function resolveSample(
   return undefined
 }
 
-// shortcut: a soloed-out/muted track drops its audio layer (no detector-only copy for sidechain keys), unlike MIDI sources.
-function audioLayer(node: GraphNode, score: Score, sr: number, samples: BounceOptions["samples"], delay: number): NodeState["audio"] {
-  const track = node.kind === "track" && !node.silent ? score.tracks.find((t) => t.id === node.id) : undefined
+// A soloed-out track still feeds its sidechain key: MIDI notes render into a detector-only buffer,
+// and an audio track keeps its streamer live for the detector path (A4) — only its audible output
+// stays silent. Without a key consumer the layer is dropped entirely.
+function audioLayer(node: GraphNode, score: Score, sr: number, samples: BounceOptions["samples"], delay: number, feedsKey: boolean): AudioTrackStreamer | undefined {
+  const track = node.kind === "track" && (!node.silent || feedsKey) ? score.tracks.find((t) => t.id === node.id) : undefined
   if (track?.audioClips?.length === undefined) return undefined
-  const r = renderAudioTrack(score, track, sr, (asset) => samples?.get(audioKey(asset)) as AudioPcm | undefined)
-  return r && { start: r.start + delay, left: r.left, right: r.right }
+  return createAudioTrackStreamer(score, track, sr, (asset) => samples?.get(audioKey(asset)) as AudioPcm | undefined, delay)
 }
 
 function disposeDevice(dev: Device | undefined): void {
@@ -575,6 +676,7 @@ function buildStates(
   optionsIrAssets?: Map<string, [Float32Array, Float32Array]>,
   instruments?: Map<string, Instrument>,
   tables?: Map<string, Record<string, TableBinding>>,
+  projectDir?: string,
 ): Map<string, NodeState> {
   const notesByTrack = new Map(expandScore(score).map((et): [string, ExpandedNote[]] => [et.id, et.notes]))
   const sideByNode = new Map<string, GraphEdge[]>()
@@ -640,11 +742,14 @@ function buildStates(
     if (chainInst?.type === "plugin" && notes.some(n => n.bendCents || n.expression))
       throw Error(`Track ${node.id}: plugin instruments do not support per-note ramps. Use a DSP or stock instrument.`)
     // A soloed-out track still feeds its sidechain key: its local notes render
-    // into a detector-only buffer instead of the audible one. Without a key
+    // into a detector-only buffer instead of the audible one; an audio track
+    // keeps its streamer live for the detector path (A4). Without a key
     // consumer the notes are dropped entirely.
     const feedsKey = graph.edges.some((e) => e.via === "sidechain" && e.from === node.id && e.active)
+    const track = node.kind === "track" ? score.tracks.find((t) => t.id === node.id) : undefined
+    const hasAudio = (track?.audioClips ?? []).some((c) => !c.muted)
     const runsSource = hasNotes && (!node.silent || feedsKey)
-    const detSrc = hasNotes && node.silent && feedsKey
+    const detSrc = (hasNotes || hasAudio) && node.silent && feedsKey
     const pipeline: PipelineEntry[] = []
     const upstreamFrames = msToFrames(Math.max(0, node.pathMs - node.latencyMs), sr)
     let insertLatencyMs = 0
@@ -666,7 +771,7 @@ function buildStates(
         : gd.type === "stock.tape" ? { tapeLatencyMs: gd.latencyMs } : undefined
       const irCh = gd.type === "stock.convolver" ? (optionsIrAssets?.get(gd.id)) : undefined
       const msOpts = gd.type === "stock.multisampler" ? { instrument: instrumentFor.get(gd.id) ?? instruments?.get(gd.id), chokeBus } : undefined
-      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts, tables: tables?.get(gd.id) })
+      const dev = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, ...msOpts, tables: tables?.get(gd.id), projectDir })
       register(dev)
       const kind = deviceKind(gd, plugins)
       let specs: ParamSpec[]
@@ -700,7 +805,7 @@ function buildStates(
       const isSrc = hasNotes && gd === chainInst && runsSource
       let detectorEffect: Device | undefined
       if (detSrc && kind === "effect") {
-        detectorEffect = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, tables: tables?.get(gd.id) })
+        detectorEffect = createScoreDevice(gd, sr, plugins, { ...delayHint, irChannels: irCh, tables: tables?.get(gd.id), projectDir })
         register(detectorEffect)
       }
       pipeline.push({
@@ -748,7 +853,7 @@ function buildStates(
       sourceDelay,
       pathFrames,
       sample: resolveSample(node.id, gdIds, samples),
-      audio: audioLayer(node, score, sr, samples, sourceDelay),
+      audio: audioLayer(node, score, sr, samples, sourceDelay, feedsKey),
       bufL: new Float32Array(BLOCK_FRAMES),
       bufR: new Float32Array(BLOCK_FRAMES),
       postL: new Float32Array(BLOCK_FRAMES),
@@ -774,11 +879,22 @@ export interface DeviceTelemetry {
   /** Per-window gain reduction for compressors/limiters (latency-aligned, bounded); see dynamics.ts. */
   windows?: DynamicsTelemetry
 }
+/** One contained non-finite device output (deduplicated per node/device, first offending frame). */
+export interface NonFiniteFinding { node: string; device: string; frame: number }
 export interface BounceDetailed {
   channels: [Float32Array, Float32Array]
   taps: Map<string, [Float32Array, Float32Array]>
   telemetry: Record<string, DeviceTelemetry>
   plan: BouncePlan
+  nonFinite: NonFiniteFinding[]
+  /** Opt-in tail findings (item 105); empty unless verifyTails. */
+  tailFindings: TailFinding[]
+  /** @internal per-node telemetry accumulators (parallel merge); populated by bounceDetailed. */
+  nodeTelemetry?: Map<string, Map<string, TelemetryAcc>>
+  /** @internal per-device dynamics windows (parallel merge); populated by bounceDetailed. */
+  dynamicsWindows?: Map<string, DynamicsTelemetry>
+  /** @internal raw global telemetry accumulators (parallel merge); populated by bounceDetailed. */
+  telemetryAcc?: Map<string, TelemetryAcc>
 }
 
 export interface TelemetryAcc {
@@ -829,12 +945,14 @@ function nodeFaderAt(st: NodeState, frame: number): [number, number] {
  *  refresh() in stock devices (eq/delay/reverb/compressor). */
 function deviceParamEvents(
   pe: PipelineEntry, blockStart: number, n: number,
+  skipParam?: (parameter: string) => boolean,
 ): ParamEvent[] | undefined {
   if (pe.lanes.length === 0) return undefined
   const events: ParamEvent[] = []
   for (const ls of pe.lanes) {
     const parameter = ls.lane.parameter
     if (parameter === undefined) continue
+    if (skipParam?.(parameter)) continue // live override active: tweak sticks (B4)
     let prev: number | undefined
     for (let i = 0; i < n; i++) {
       const v = evalLane(ls, blockStart + i - pe.laneOffsetFrames)
@@ -876,6 +994,11 @@ function processWithParamEvents(
     let next = n
     if (k < paramEvents.length) next = Math.min(n, Math.max(pos + 1, paramEvents[k]!.offset))
     const sub: DeviceContext = { ...ctx }
+    // Tempo ramp endpoints follow the sub-block so per-sample interpolation stays split-safe.
+    if (typeof ctx.bpm === "number" && typeof ctx.bpmEnd === "number" && n > 0) {
+      sub.bpm = ctx.bpm + (ctx.bpmEnd - ctx.bpm) * (pos / n)
+      sub.bpmEnd = ctx.bpm + (ctx.bpmEnd - ctx.bpm) * (next / n)
+    }
     const record = ctx.meter?.reduction
     if (ctx.meter) sub.meter = {
       from: ctx.meter.from - pos, until: ctx.meter.until - pos, values: ctx.meter.values,
@@ -918,10 +1041,18 @@ export interface RenderMemoryPlan {
   delayBytes: number
   stateBytes: number
   sampleBytes: number
+  /** Streaming audio-clip state: distinct warped clip bodies the render references. */
+  warpBytes: number
   streamBytes: number
   dslBytes: number
   pluginBytes: number
   effectBytes: number
+  /** stock.convolver spectral heaps (IR-partitioned FFT state). */
+  convolverBytes: number
+  /** stock.multiband MultibandCore heaps. */
+  multibandBytes: number
+  /** Decoded stock.multisampler instrument samples. */
+  multisamplerBytes: number
   deviceBytes: number
   dynamicsBytes: number
   fixedBytes: number
@@ -991,13 +1122,14 @@ function estimateSampleBytes(samples: Map<string, [Float32Array, Float32Array]> 
   return bytes
 }
 
-/** Per-tap residency: two channel rings, FFT input windows and block powers. */
-function estimateTapMetricsBytes(tapCount: number, sr: number, frames: number): number {
+/** Per-tap residency: two channel rings, FFT input windows and block powers.
+ *  Trimmed taps also retain a full stereo window (frames*8 bytes each). */
+function estimateTapMetricsBytes(tapCount: number, sr: number, frames: number, trimmedTapCount = 0): number {
   if (tapCount <= 0) return 0
   const lufsBlock = Math.max(1, Math.floor(0.4 * sr))
   const lufsHop = Math.max(1, Math.floor(lufsBlock / 4))
   const powers = frames >= lufsBlock ? Math.floor((frames - lufsBlock) / lufsHop) + 1 : 0
-  return tapCount * (2 * (TRUE_PEAK_TAPS * 4 + lufsBlock * 8 + TONE_WIN * 4) + powers * 8)
+  return tapCount * (2 * (TRUE_PEAK_TAPS * 4 + lufsBlock * 8 + TONE_WIN * 4) + powers * 8) + trimmedTapCount * frames * 8
 }
 
 function delayTimeMs(value: unknown, bpm: number): number {
@@ -1052,17 +1184,62 @@ function stockEffectBytes(
   }
 }
 
+/** Distinct decoded sample buffers a multisampler instrument references (regions share samples).
+ *  `seen` dedupes across devices too: the preset cache hands one Instrument to every same-preset device. */
+function instrumentBytes(gd: { id: string; preset?: string; pack?: string; sfz?: string; asset?: string }, instruments: Map<string, Instrument> | undefined, sr: number, seen: Set<ArrayBufferLike>): number {
+  const inst = instruments?.get(gd.id) ?? multisamplerInstrument({ id: gd.id, preset: gd.preset, sfz: gd.sfz, pack: gd.pack, asset: gd.asset }, sr)
+  let bytes = 0
+  for (const r of inst.regions)
+    for (const ch of r.data)
+      if (!seen.has(ch.buffer)) { seen.add(ch.buffer); bytes += ch.buffer.byteLength }
+  return bytes
+}
+
+/** Streaming audio-clip state (N3): the distinct warped bodies this render references, as stereo
+ *  float32. Unwarped clips are views into the sample PCM (already counted as `sampleBytes`), and
+ *  identical warp requests share one warp-cache body. Tracks whose layer never builds (mute/solo-out
+ *  without a key consumer) contribute nothing.
+ *  ponytail: warp-marker maps that differ only in knot positions fold into one entry — add a map
+ *  digest to the key if per-marker bodies ever start to matter. */
+function estimateWarpBytes(score: Score, graph: CompiledGraph, samples: BounceOptions["samples"], sr: number): number {
+  const anySolo = score.tracks.some((t) => t.solo)
+  const seen = new Set<string>()
+  let bytes = 0
+  for (const track of score.tracks) {
+    const silent = !!(track.mute || (anySolo && !track.solo))
+    const feedsKey = graph.edges.some((e) => e.via === "sidechain" && e.from === track.id && e.active)
+    if (silent && !feedsKey) continue
+    for (const c of track.audioClips ?? []) {
+      if (c.muted) continue
+      const w = c.warp
+      if (w === undefined || w.mode === "none") continue
+      const span = clipSpan(score, c, sr, audioInfo(samples, c.asset, sr, track.id))
+      const key = `${c.asset}|${span.srcFrom}|${span.srcTo}|${w.mode}|${span.outFrames}|${w.pitchSt ?? 0}|${w.formantPreserve ?? w.mode === "vocal"}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      bytes += Math.max(1, span.outFrames) * 8
+    }
+  }
+  return bytes
+}
+
 function estimateDeviceMemory(
   graph: CompiledGraph,
   sr: number,
   bpm: number,
   plugins: PluginRuntimeOptions | undefined,
-): { dslBytes: number; pluginBytes: number; effectBytes: number; deviceBytes: number } {
+  irAssets?: Map<string, [Float32Array, Float32Array]>,
+  instruments?: Map<string, Instrument>,
+): { dslBytes: number; pluginBytes: number; effectBytes: number; deviceBytes: number; convolverBytes: number; multibandBytes: number; multisamplerBytes: number } {
   let dslBytes = 0
   let pluginBytes = 0
   let effectBytes = 0
+  let convolverBytes = 0
+  let multibandBytes = 0
+  let multisamplerBytes = 0
+  const instBuffers = new Set<ArrayBufferLike>()
   const add = (
-    gd: { type: string; params: Record<string, unknown>; source?: string; patch?: string; automation?: readonly Lane[] },
+    gd: { id: string; type: string; params: Record<string, unknown>; source?: string; patch?: string; preset?: string; pack?: string; sfz?: string; asset?: string; automation?: readonly Lane[] },
     factor: number,
   ): void => {
     if (gd.type === "dsl") {
@@ -1076,6 +1253,18 @@ function estimateDeviceMemory(
       pluginBytes += SAB_BYTES * factor
       return
     }
+    if (gd.type === "stock.convolver") {
+      convolverBytes += convolverAllocationBytes(irAssets?.get(gd.id)?.[0]?.length ?? 0) * factor
+      return
+    }
+    if (gd.type === "stock.multiband") {
+      multibandBytes += multibandAllocationBytes() * factor
+      return
+    }
+    if (gd.type === "stock.multisampler") {
+      multisamplerBytes += instrumentBytes(gd, instruments, sr, instBuffers) * factor
+      return
+    }
     effectBytes += stockEffectBytes(gd.type, gd.params, sr, bpm, gd.automation) * factor
   }
   for (const node of graph.nodes) {
@@ -1087,7 +1276,7 @@ function estimateDeviceMemory(
       if (feedsKey && kind === "effect") add(gd, 1)
     }
   }
-  return { dslBytes, pluginBytes, effectBytes, deviceBytes: dslBytes + pluginBytes + effectBytes }
+  return { dslBytes, pluginBytes, effectBytes, deviceBytes: dslBytes + pluginBytes + effectBytes, convolverBytes, multibandBytes, multisamplerBytes }
 }
 
 function planMemory(
@@ -1100,11 +1289,15 @@ function planMemory(
   plugins: PluginRuntimeOptions | undefined,
   retainTaps = true,
   samples?: Map<string, [Float32Array, Float32Array]>,
+  score?: Score,
+  irAssets?: Map<string, [Float32Array, Float32Array]>,
+  instruments?: Map<string, Instrument>,
   streamMetrics = false,
   blockCache?: BlockCache,
   blockCacheNodes = 0,
   blockCacheInserts = 0,
   syncBpm = plan.bpm,
+  trimmedTapCount = 0,
 ): RenderMemoryPlan {
   const perTapBytes = plan.frames * 8
   const cacheResidentBytes = cache?.residentBytes ?? 0
@@ -1120,20 +1313,24 @@ function planMemory(
   const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
   const sampleBytes = estimateSampleBytes(samples)
-  const streamBytes = streamMetrics ? estimateTapMetricsBytes(tapIds.length, plan.sampleRate, plan.frames) : 0
-  const devices = estimateDeviceMemory(graph, plan.sampleRate, syncBpm, plugins)
+  const warpBytes = score === undefined ? 0 : estimateWarpBytes(score, graph, samples, plan.sampleRate)
+  const streamBytes = streamMetrics ? estimateTapMetricsBytes(tapIds.length, plan.sampleRate, plan.frames, trimmedTapCount) : 0
+  const devices = estimateDeviceMemory(graph, plan.sampleRate, syncBpm, plugins, irAssets, instruments)
   // Per-window dynamics telemetry: a few bytes per window for every compressor/limiter insert.
   const dynamicsDevices = graph.nodes.reduce((n, node) => n + node.inserts.filter(gd => gd.type === "stock.compressor" || gd.type === "stock.limiter").length, 0)
   const dynamicsBytes = dynamicsDevices * DynamicsWindows.bytes(dynamicsPlan(plan.frames, plan.sampleRate))
   const fixedBytes = cacheResidentBytes + cachePendingBytes + blockCacheResidentBytes + blockCacheTransientBytes +
-    delayBytes + stateBytes + sampleBytes + streamBytes + devices.deviceBytes + dynamicsBytes
+    delayBytes + stateBytes + sampleBytes + warpBytes + streamBytes + devices.deviceBytes +
+    devices.convolverBytes + devices.multibandBytes + devices.multisamplerBytes + dynamicsBytes
   const tapBytes = tapIds.length * perTapBytes
   const totalBytes = fixedBytes + (retainTaps ? tapBytes : 0)
   const breakdown =
     `output ${perTapBytes}, cache resident ${cacheResidentBytes} + pending ${cachePendingBytes}, ` +
     `block cache resident ${blockCacheResidentBytes} + transient ${blockCacheTransientBytes}, ` +
-    `delay lines ${delayBytes}, state ${stateBytes}, samples ${sampleBytes}, streaming ${streamBytes}, ` +
-    `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}, dynamics windows ${dynamicsBytes}`
+    `delay lines ${delayBytes}, state ${stateBytes}, samples ${sampleBytes}, warp bodies ${warpBytes}, streaming ${streamBytes}, ` +
+    `dsl ${devices.dslBytes}, plugin SAB ${devices.pluginBytes}, stock effect buffers ${devices.effectBytes}, ` +
+    `convolver heaps ${devices.convolverBytes}, multiband cores ${devices.multibandBytes}, multisampler instruments ${devices.multisamplerBytes}, ` +
+    `dynamics windows ${dynamicsBytes}`
   if (tapIds.length > 0 && fixedBytes > MAX_OUTPUT_BYTES) {
     throw renderMemoryError(
       `render memory budget exceeded: fixed render memory ${fixedBytes} bytes (${breakdown}) > ${MAX_OUTPUT_BYTES} bytes`,
@@ -1171,10 +1368,14 @@ function planMemory(
     delayBytes,
     stateBytes,
     sampleBytes,
+    warpBytes,
     streamBytes,
     dslBytes: devices.dslBytes,
     pluginBytes: devices.pluginBytes,
     effectBytes: devices.effectBytes,
+    convolverBytes: devices.convolverBytes,
+    multibandBytes: devices.multibandBytes,
+    multisamplerBytes: devices.multisamplerBytes,
     deviceBytes: devices.deviceBytes,
     dynamicsBytes,
     fixedBytes,
@@ -1261,8 +1462,9 @@ function prepareRender(
   }
   const syncBpm = slowestBpm(score)
   const memoryFor = (bc: BlockCache | undefined): RenderMemoryPlan => planMemory(
-    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics, bc,
+    graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, score, options.irAssets, options.instruments, streamMetrics, bc,
     blockCacheNodes, blockCacheInserts, syncBpm,
+    streamMetrics && !options.streamOutput && tapIds.includes("master") && graph.nodes.some((n) => n.id === "master" && n.live && n.inserts[n.inserts.length - 1]?.type === "stock.limiter") ? 1 : 0,
   )
   const bypassBlockCache = (bc: BlockCache): RenderMemoryPlan => {
     const fallback = memoryFor(undefined)
@@ -1303,12 +1505,37 @@ export type TapBlockConsumer = (
   offset: number,
 ) => void
 
-function checkOutput(node: string, device: string, start: number, n: number, left: Float32Array, right: Float32Array) {
+interface NonFinitePolicy {
+  mode: OnNonFinite
+  report(node: string, device: string, frame: number): void
+}
+
+const MAX_NON_FINITE_FINDINGS = 256
+
+function checkOutput(
+  policy: NonFinitePolicy,
+  node: string,
+  device: string,
+  start: number,
+  n: number,
+  left: Float32Array,
+  right: Float32Array,
+  reset?: () => void,
+) {
   for (let i = 0; i < n; i++) {
     if (!Number.isFinite(left[i]) || !Number.isFinite(right[i])) {
-      const channel = !Number.isFinite(left[i]) ? "left" : "right"
-      throw Object.assign(Error(`Non-finite ${channel} sample at frame ${start + i} on node ${node}, device ${device}`),
-        { code: "NON_FINITE_AUDIO" })
+      if (policy.mode !== "contain") {
+        const channel = !Number.isFinite(left[i]) ? "left" : "right"
+        throw Object.assign(Error(`Non-finite ${channel} sample at frame ${start + i} on node ${node}, device ${device}`),
+          { code: "NON_FINITE_AUDIO" })
+      }
+      // Contain: zero the whole offending block so NaN/Inf never reaches downstream buses/master,
+      // clear poisoned device state, then record the first offending frame.
+      left.fill(0, 0, n)
+      right.fill(0, 0, n)
+      try { reset?.() } catch { /* containment must not fail the render because reset threw */ }
+      policy.report(node, device, start + i)
+      return
     }
   }
 }
@@ -1345,19 +1572,84 @@ interface BlockChunkPlan {
 }
 interface NodeBlockPlan { chunks: BlockChunkPlan[] }
 
-async function runRender(
+interface RenderOutcome {
+  telemetry: Record<string, DeviceTelemetry>
+  nonFinite: NonFiniteFinding[]
+  tailFindings: TailFinding[]
+  nodeTelemetry?: Map<string, Map<string, TelemetryAcc>>
+  dynamicsWindows?: Map<string, DynamicsTelemetry>
+  /** Raw global accumulators (exact sums, before mean rounding). */
+  telemetryAcc?: Map<string, TelemetryAcc>
+}
+
+/** Live-tweak hooks for the resumable render (openLiveRender): parameter
+ *  overrides applied once devices exist, plus a device lookup for later
+ *  tweaks. Shared across resets so a rewound render re-applies them. */
+interface LiveRenderHooks {
+  overrides: Map<string, [string, string, string, number]> // key -> [nodeId, deviceId, param, value]
+  ready?: (getDevice: (nodeId: string, deviceId: string) => Device | undefined) => void
+  /** True when an override is active for (node, device, param): automation
+   *  lane events for it are skipped so the live tweak actually sticks (B4). */
+  isOverridden?: (nodeId: string, deviceId: string, param: string) => boolean
+}
+
+/** The render pass bounceDetailed runs, as a resumable generator: yields after
+ *  every rendered block so a live host can interleave parameter tweaks, seeks
+ *  and loop wraps. Draining it to completion is exactly runRender. */
+async function* renderBlocks(
   prep: RenderPrep,
   consumer?: TapBlockConsumer,
-): Promise<Record<string, DeviceTelemetry>> {
+  preseed?: Preseed,
+  live?: LiveRenderHooks,
+): AsyncGenerator<void, RenderOutcome | undefined, void> {
   const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds, auxTaps } = prep
   const sr = basePlan.sampleRate
+  const tailVerifier = options.verifyTails ? new TailVerifier(plan, graph, sr) : undefined
+  const nonFinite: NonFiniteFinding[] = []
+  const nonFiniteSeen = new Set<string>()
+  // Nodes that ever faulted under "contain": never commit their output/state to caches,
+  // so a later abort-mode render cannot replay a zeroed buffer instead of throwing.
+  const faultedNodes = new Set<string>()
+  const pending = new Map<string, [Float32Array, Float32Array]>()
+  const nonFinitePolicy: NonFinitePolicy = {
+    mode: options.onNonFinite ?? "abort",
+    report(node, device, frame) {
+      faultedNodes.add(node)
+      pending.delete(node)
+      const key = `${node}\u0000${device}`
+      if (nonFiniteSeen.has(key) || nonFinite.length >= MAX_NON_FINITE_FINDINGS) return
+      nonFiniteSeen.add(key)
+      nonFinite.push({ node, device, frame })
+    },
+  }
+  // Parallel preseed (Item 103): worker-rendered level-0 tracks contribute
+  // buffers verbatim; their findings/counters merge before serial telemetry
+  // so ordering stays graph.order. Faulted nodes stay quarantined.
+  if (preseed) {
+    for (const f of preseed.nonFinite) {
+      faultedNodes.add(f.node)
+      pending.delete(f.node)
+      const key = `${f.node}\u0000${f.device}`
+      if (nonFiniteSeen.has(key) || nonFinite.length >= MAX_NON_FINITE_FINDINGS) continue
+      nonFiniteSeen.add(key)
+      nonFinite.push(f)
+    }
+  }
   const bpm = score.bpm
   const tempoAt = renderTempo(score, sr)
   const disposables: Device[] = []
   const register = (dev: Device): void => { disposables.push(dev) }
   try {
     options.signal?.throwIfAborted()
-    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments, options.tables)
+    const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments, options.tables, options.projectDir)
+    if (live) {
+      const getDevice = (nodeId: string, deviceId: string): Device | undefined => {
+        const st = states.get(nodeId)
+        return st?.pipeline.find((pe) => pe.deviceId === deviceId)?.dev
+      }
+      for (const [nodeId, deviceId, param, value] of live.overrides.values()) getDevice(nodeId, deviceId)?.setParam(param, value)
+      live.ready?.(getDevice)
+    }
     // Aux output buffers for multi-out plugins, one stereo block per requested bus.
     const auxBufs = new Map<string, Map<number, [Float32Array, Float32Array]>>()
     for (const a of auxTaps.values()) {
@@ -1368,11 +1660,12 @@ async function runRender(
     }
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
+    // B11: with verifyTails, cache READS are skipped so every insert runs
+    // live through TailVerifier (writes below still refresh warm caches).
     const hits = new Map<string, [Float32Array, Float32Array]>()
-    const pending = new Map<string, [Float32Array, Float32Array]>()
     let budget = cache ? Math.max(0, cache.budget - cache.residentBytes) : 0
     for (const [id, key] of keys) {
-      const hit = cache!.get(key)
+      const hit = options.verifyTails ? undefined : cache!.get(key)
       if (hit) hits.set(id, hit)
       else if (end * 8 <= budget) {
         pending.set(id, [new Float32Array(end), new Float32Array(end)])
@@ -1381,10 +1674,15 @@ async function runRender(
     }
     const tapSet = new Set(tapIds)
     const telemetryAcc = new Map<string, TelemetryAcc>()
-    const dynamicsPlanned = dynamicsPlan(plan.frames, sr)
+    const dynamicsPlanned = dynamicsPlan(options.dynamicsFrames ?? plan.frames, sr)
     const dynamicsById = new Map<string, DynamicsWindows>()
     const cachedWindows = new Map<string, DynamicsTelemetry>()
     const nodeTelemetryAcc = new Map<string, Map<string, TelemetryAcc>>()
+    if (preseed) {
+      for (const [devId, acc] of preseed.telemetryAcc) telemetryAcc.set(devId, { type: acc.type, blocks: acc.blocks, activeBlocks: acc.activeBlocks, max: { ...acc.max }, sum: { ...acc.sum } })
+      for (const [nodeId, inner] of preseed.nodeTelemetry) nodeTelemetryAcc.set(nodeId, new Map(inner))
+      for (const [devId, w] of preseed.dynamicsWindows) cachedWindows.set(devId, w)
+    }
     const sampleTelemetry = (nodeId: string, id: string, dev: Device, values: Record<string, number>, local?: Map<string, PendingBlockTelemetryTrack>): void => {
       const t = { ...dev.telemetry(), ...values }
       let acc = telemetryAcc.get(id)
@@ -1504,6 +1802,9 @@ async function runRender(
     }
     if (blockCache && options.omitAudioFrom === undefined) {
       const chunkCount = Math.ceil(end / BLOCK_CACHE_FRAMES)
+      // The layer streams per block, so the digest renders each chunk's slice into scratch first.
+      const digestL = new Float32Array(BLOCK_CACHE_FRAMES)
+      const digestR = new Float32Array(BLOCK_CACHE_FRAMES)
       for (const id of graph.order) {
         const node = graph.nodes.find((n) => n.id === id)!
         if (node.kind !== "track") continue
@@ -1522,7 +1823,14 @@ async function runRender(
           const frames = Math.min(BLOCK_CACHE_FRAMES, end - start)
           if (frames <= 0) break
           const prefixBefore = prefix
-          prefix = nextBlockPrefix(prefix, blockSourceDigest(st.audio, start, frames))
+          let source: { start: number; left: Float32Array; right: Float32Array } | undefined
+          if (st.audio !== undefined) {
+            const dl = digestL.subarray(0, frames), dr = digestR.subarray(0, frames)
+            dl.fill(0); dr.fill(0)
+            st.audio.render(start, frames, dl, dr)
+            source = { start, left: dl, right: dr }
+          }
+          prefix = nextBlockPrefix(prefix, blockSourceDigest(source, start, frames))
           const entry = blockCache.peekBlock(prefix)
           const hit = entry !== undefined && entry.windowKey === blockWindowKey ? entry : undefined
           chunks.push({ frames, prefixBefore, prefixAfter: prefix, ...(hit ? { hit } : {}) })
@@ -1574,7 +1882,7 @@ async function runRender(
         const R = st.bufR.subarray(0, n)
         const cached = hits.get(id)
         const chunk = blockPlans.get(id)?.chunks[chunkIndex]
-        const chunkHit = chunk?.hit
+        const chunkHit = options.verifyTails ? undefined : chunk?.hit // B11: no BlockCache reads under verifyTails
         const chunkFirst = chunk !== undefined && blockStart === chunkStart
         const chunkLast = chunk !== undefined && blockStart + n >= chunkStart + chunk.frames
         if (chunk !== undefined && chunkFirst) {
@@ -1593,9 +1901,14 @@ async function runRender(
             chunk.samples = new Map()
           }
         }
+        const preseededBuf = preseed?.buf.get(id)
+        const preseededPost = preseed?.post.get(id)
         if (cached) {
           L.set(cached[0].subarray(blockStart, blockStart + n))
           R.set(cached[1].subarray(blockStart, blockStart + n))
+        } else if (preseededBuf !== undefined) {
+          L.set(preseededBuf[0].subarray(blockStart, blockStart + n))
+          R.set(preseededBuf[1].subarray(blockStart, blockStart + n))
         } else if (chunkHit !== undefined) {
           const off = blockStart - chunkStart
           L.set(chunkHit.pair[0].subarray(off, off + n))
@@ -1603,6 +1916,42 @@ async function runRender(
         } else {
           L.fill(0)
           R.fill(0)
+        }
+        // Worker-rendered level-0 nodes: buffers already final; skip the
+        // device pipeline and take the post-fader stream verbatim. The
+        // detector (detL/detR) is also seeded for silent key sources.
+        if (preseededBuf !== undefined || preseededPost !== undefined) {
+          if (preseededPost !== undefined) {
+            st.postL.set(preseededPost[0].subarray(blockStart, blockStart + n))
+            st.postR.set(preseededPost[1].subarray(blockStart, blockStart + n))
+          } else if (preseededBuf !== undefined) {
+            for (let i = 0; i < n; i++) { st.postL[i] = L[i]! * st.faderL; st.postR[i] = R[i]! * st.faderR }
+          }
+          if (!cached) {
+            const target = pending.get(id)
+            if (target) { target[0].set(L, blockStart); target[1].set(R, blockStart) }
+          }
+          if (consumer) {
+            for (const [tid, a] of auxTaps) {
+              if (a.node !== id) continue
+              const first = firstByTap.get(tid)!
+              const lo = Math.max(blockStart, first)
+              const hi = Math.min(blockStart + n, first + plan.frames)
+              const [al, ar] = auxBufs.get(a.device)!.get(a.bus)!
+              if (lo < hi) consumer(tid, [al.subarray(lo - blockStart, hi - blockStart), ar.subarray(lo - blockStart, hi - blockStart)], lo - first)
+            }
+          }
+          if (consumer && tapSet.has(id)) {
+            const first = firstByTap.get(id)!
+            const lo = Math.max(blockStart, first)
+            const hi = Math.min(blockStart + n, first + plan.frames)
+            if (lo < hi) {
+              const a = lo - blockStart
+              const b = hi - blockStart
+              consumer(id, [st.postL.subarray(a, b), st.postR.subarray(a, b)], lo - first)
+            }
+          }
+          continue
         }
         // Inputs, send gains and strip fader/pan are evaluated per sample.
         // Pipeline devices run independently on the whole block (device lanes
@@ -1651,25 +2000,26 @@ async function runRender(
               }
             }
           }
-          if (st.audio !== undefined) {
-            const a = st.audio, hi = Math.min(blockStart + n, a.start + a.left.length)
-            for (let f = Math.max(blockStart, a.start); f < hi; f++) {
-              L[f - blockStart] += a.left[f - a.start]!
-              R[f - blockStart] += a.right[f - a.start]!
-            }
-          }
+          if (st.audio !== undefined && !st.detSrc) st.audio.render(blockStart, n, L, R)
+          // Incoming edges and audio-clip layers can carry non-finite samples too.
+          checkOutput(nonFinitePolicy, id, "input", blockStart, n, L, R)
           if (st.detSrc) {
             for (let i = 0; i < n; i++) {
               st.detL[i] = L[i]!
               st.detR[i] = R[i]!
             }
+            // A4: a soloed-out audio track feeds its sidechain key through the detector buffer.
+            if (st.audio !== undefined) st.audio.render(blockStart, n, st.detL, st.detR)
+            // Detector carry must be finite-checked too: a NaN in a soloed-out
+            // audio clip would otherwise poison downstream sidechains unchecked.
+            checkOutput(nonFinitePolicy, id, "input", blockStart, n, st.detL, st.detR)
           }
           const chunkSamples = chunk !== undefined && chunkHit === undefined ? chunk.samples : undefined
           for (const pe of st.pipeline) {
-            const paramEvents = deviceParamEvents(pe, blockStart, n)
+            const paramEvents = deviceParamEvents(pe, blockStart, n, live ? (p) => live.isOverridden?.(id, pe.deviceId, p) ?? false : undefined)
             // Insert input time: block start minus upstream/insert latency alignment.
             const deviceFrame = Math.max(0, blockStart - pe.laneOffsetFrames)
-            const ctx: DeviceContext = { bpm: tempoAt(deviceFrame), sample: st.sample }
+            const ctx: DeviceContext = { bpm: tempoAt(deviceFrame), bpmEnd: tempoAt(deviceFrame + n), sample: st.sample }
             if (pe.dev.type === "plugin") ctx.transport = blockTransport(score, sr, deviceFrame)
             if (pe.aux) ctx.aux = pe.aux
             if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
@@ -1723,8 +2073,10 @@ async function runRender(
             // the requested, latency-aligned output of each insert.
             const process = (dev: Device, left: Float32Array, right: Float32Array, audible = false) => {
               const offset = pe.laneOffsetFrames + dev.latency - blockStart
-              const from = Math.max(0, plan.fromFrame + offset)
-              const until = Math.min(n, plan.untilFrame + offset)
+              const meterFrom = options.meterWindow?.fromFrame ?? plan.fromFrame
+              const meterUntil = options.meterWindow?.untilFrame ?? plan.untilFrame
+              const from = Math.max(0, meterFrom + offset)
+              const until = Math.min(n, meterUntil + offset)
               ctx.meter = !pe.isSource && !pe.detOnly && from < until ? { from, until, values: {} } : undefined
               if (ctx.meter && audible && (dev.type === "stock.compressor" || dev.type === "stock.limiter")) {
                 // One block can cover two windows, including a partial final
@@ -1735,11 +2087,21 @@ async function runRender(
                     windows = new DynamicsWindows(dynamicsPlanned, pe.sidechain?.active ? pe.sidechain.keyNode : undefined)
                     dynamicsById.set(pe.deviceId, windows)
                   }
-                  windows.record(db, frame - offset - plan.fromFrame, blockStart + trigger - pe.laneOffsetFrames - plan.fromFrame)
+                  windows.record(db, frame - offset - meterFrom, blockStart + trigger - pe.laneOffsetFrames - meterFrom)
                 }
               }
               processWithParamEvents(dev, left, right, ctx, paramEvents)
-              checkOutput(id, pe.deviceId, blockStart, n, left, right)
+              checkOutput(nonFinitePolicy, id, pe.deviceId, blockStart, n, left, right, () => dev.reset?.())
+              // Aligned song frame of left[0]: buffer index i maps to frame i - offset
+              // (same `offset` as the metering window above), so index 0 is -offset.
+              // Without this, a latency-bearing device (linear EQ: 1536 frames) leaks
+              // its still-in-tail delayed audio into the post-tail window.
+              tailVerifier?.push(id, pe.deviceId, dev.type, -offset, left, right)
+              if (dev === pe.dev && pe.aux) {
+                // Multi-out plugin auxiliary buses must stay finite independently of the main output.
+                for (const [, [auxL, auxR]] of pe.aux)
+                  checkOutput(nonFinitePolicy, id, pe.deviceId, blockStart, n, auxL, auxR, () => dev.reset?.())
+              }
               if (ctx.meter) {
                 sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values, chunkSamples)
               }
@@ -1766,7 +2128,7 @@ async function runRender(
             st.postR[i] = R[i]! * fr
           }
         }
-        checkOutput(id, "fader", blockStart, n, st.postL, st.postR)
+        checkOutput(nonFinitePolicy, id, "fader", blockStart, n, st.postL, st.postR)
         if (!cached) {
           const target = pending.get(id)
           if (target) {
@@ -1775,20 +2137,24 @@ async function runRender(
           }
         }
         if (chunk !== undefined && chunkHit === undefined) {
-          chunk.pendingL!.set(L, blockStart - chunkStart)
-          chunk.pendingR!.set(R, blockStart - chunkStart)
+          if (!faultedNodes.has(id)) {
+            chunk.pendingL!.set(L, blockStart - chunkStart)
+            chunk.pendingR!.set(R, blockStart - chunkStart)
+          }
           if (chunkLast) {
-            const snapshots = st.pipeline.map((pe) => pe.dev.captureState!())
-            const tracks: BlockTelemetryTrack[] = []
-            for (const sample of chunk.samples?.values() ?? [])
-              tracks.push({
-                deviceId: sample.deviceId, type: sample.type, keys: sample.keys,
-                columns: sample.columns.map((column) => Float64Array.from(column)), blocks: sample.blocks,
+            if (!faultedNodes.has(id)) {
+              const snapshots = st.pipeline.map((pe) => pe.dev.captureState!())
+              const tracks: BlockTelemetryTrack[] = []
+              for (const sample of chunk.samples?.values() ?? [])
+                tracks.push({
+                  deviceId: sample.deviceId, type: sample.type, keys: sample.keys,
+                  columns: sample.columns.map((column) => Float64Array.from(column)), blocks: sample.blocks,
+                })
+              blockCache!.putState(chunk.prefixAfter, snapshots)
+              blockCache!.putBlock(chunk.prefixAfter, {
+                pair: [chunk.pendingL!, chunk.pendingR!], tracks, windowKey: blockWindowKey,
               })
-            blockCache!.putState(chunk.prefixAfter, snapshots)
-            blockCache!.putBlock(chunk.prefixAfter, {
-              pair: [chunk.pendingL!, chunk.pendingR!], tracks, windowKey: blockWindowKey,
-            })
+            }
             chunk.pendingL = undefined
             chunk.pendingR = undefined
             chunk.samples = undefined
@@ -1816,6 +2182,20 @@ async function runRender(
           }
         }
       }
+      // One full 256-frame block rendered and delivered: hand control back so a
+      // live host can interleave setParam / seek / loop wraps before the next.
+      yield
+    }
+    // Contain: downstream nodes fed by a faulted node carry the zeroed dropout;
+    // propagate faultedNodes transitively along active edges and skip those.
+    if (faultedNodes.size > 0) {
+      const reach = new Set(faultedNodes)
+      let grew = true
+      while (grew) {
+        grew = false
+        for (const e of graph.edges) if (e.active && reach.has(e.from) && !reach.has(e.to)) { reach.add(e.to); grew = true }
+      }
+      for (const id of [...pending.keys()]) if (reach.has(id)) pending.delete(id)
     }
     for (const [id, pair] of pending) {
       const key = keys.get(id)!
@@ -1828,9 +2208,108 @@ async function runRender(
     }
     const telemetry: Record<string, DeviceTelemetry> = {}
     for (const [id, acc] of telemetryAcc) telemetry[id] = finishTelemetry(acc, id)
-    return telemetry
+    const dynamicsWindows = new Map<string, DynamicsTelemetry>()
+    for (const [id, windows] of dynamicsById) dynamicsWindows.set(id, windows.toJSON())
+    for (const [id, windows] of cachedWindows) if (!dynamicsWindows.has(id)) dynamicsWindows.set(id, windows)
+    return { telemetry, nonFinite, tailFindings: tailVerifier ? tailVerifier.findings() : [], nodeTelemetry: nodeTelemetryAcc, dynamicsWindows, telemetryAcc }
   } finally {
     for (const dev of disposables) disposeDevice(dev)
+  }
+}
+
+/** Drain the resumable render to completion: exactly the pre-P3 runRender. */
+async function runRender(
+  prep: RenderPrep,
+  consumer?: TapBlockConsumer,
+  preseed?: Preseed,
+): Promise<RenderOutcome> {
+  const it = renderBlocks(prep, consumer, preseed)[Symbol.asyncIterator]()
+  for (;;) {
+    const r = await it.next()
+    if (r.done) return r.value!
+  }
+}
+
+/** A resumable handle on the offline render pass (openLiveRender). */
+export interface LiveRender {
+  /** Plan of the render window (the plan's tap, default "master"). */
+  readonly plan: BouncePlan
+  /** Song frame of the first sample the consumer receives. */
+  readonly firstFrame: number
+  /** Render one 256-frame block, delivering tap blocks to the consumer.
+   *  Resolves false when this call completes the window. */
+  next(): Promise<boolean>
+  /** Live parameter tweak for one device: validated against the graph and
+   *  the device descriptor (unknown node/device/param, non-finite or
+   *  out-of-range values, and `auto: false` structural params are rejected
+   *  with false and never poison the override store). On success it is
+   *  stored for the next (re)build, applied to the live device immediately
+   *  when it exists, and matching automation lane events are skipped so
+   *  the tweak sticks. Stock/DSL devices smooth the change internally. */
+  setParam(nodeId: string, deviceId: string, param: string, value: number): boolean
+  /** Rewind to fresh device state (seek / loop wrap): the next render restarts
+   *  from frame 0; overrides re-apply on rebuild. */
+  reset(): Promise<void>
+  /** Release all device state; the handle is dead afterwards. */
+  dispose(): void
+}
+
+/** Open the resumable block renderer for the live monitor: the same graph
+ *  pass bounceDetailed runs, yielding after every block. Output is
+ *  bit-identical to bounceDetailed for the same score/options while no live
+ *  tweak is applied. Out-of-process plugin devices are the caller's fallback
+ *  signal (see live-monitor.ts); this path assumes an in-process graph. */
+export function openLiveRender(score: Score, options: BounceOptions, consumer: TapBlockConsumer): LiveRender {
+  const prep = prepareRender(score, options, [], false)
+  const tap = prep.basePlan.tap
+  const overrides = new Map<string, [string, string, string, number]>()
+  let getDevice: ((nodeId: string, deviceId: string) => Device | undefined) | undefined
+  const live: LiveRenderHooks = {
+    overrides,
+    ready: (get) => { getDevice = get },
+    isOverridden: (nodeId, deviceId, param) => overrides.has(`${nodeId}\u0000${deviceId}\u0000${param}`),
+  }
+  const deliver: TapBlockConsumer = (t, channels, offset) => { if (t === tap) consumer(t, channels, offset) }
+  const open = (): AsyncGenerator<void, RenderOutcome | undefined, void> => renderBlocks(prep, deliver, undefined, live)
+  let it = open()
+  let disposed = false
+  return {
+    plan: prep.plan,
+    // B3: consumer offsets are 0-based in the latency-aligned output window
+    // starting at plan.fromFrame; firstByTap (fromFrame + tapLatency) would
+    // shift every song-frame calculation by the master-path latency.
+    firstFrame: prep.plan.fromFrame,
+    async next() { return !(await it.next()).done },
+    setParam(nodeId, deviceId, param, value) {
+      // B4: validate BEFORE committing anything (an invalid call must not
+      // poison `overrides` and explode on the next rebuild).
+      const node = prep.graph.nodes.find((n) => n.id === nodeId)
+      const gd = node?.inserts.find((g) => g.id === deviceId)
+      if (!gd) return false
+      if (!Number.isFinite(value)) return false
+      const desc = deviceDescriptor({ ...gd } as unknown as Device, prep.pluginOpts)
+      const spec = desc?.params.find((p) => p.name === param)
+      if (desc && !spec) return false // unknown param
+      if (spec?.auto === false) return false // structural (latency/topology): static only
+      if (spec && paramError(spec, value, prep.plan.bpm) !== undefined) return false
+      const dev = getDevice?.(nodeId, deviceId)
+      if (dev) {
+        try { dev.setParam(param, value) } catch { return false }
+      }
+      overrides.set(`${nodeId}\u0000${deviceId}\u0000${param}`, [nodeId, deviceId, param, value])
+      return true
+    },
+    async reset() {
+      if (disposed) return
+      await it.return(undefined)
+      getDevice = undefined
+      it = open()
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      void it.return(undefined)
+    },
   }
 }
 
@@ -1838,6 +2317,8 @@ export interface TapAnalysis {
   telemetry: Record<string, DeviceTelemetry>
   plan: BouncePlan
   memory: RenderMemoryPlan
+  nonFinite: NonFiniteFinding[]
+  tailFindings: TailFinding[]
 }
 
 /** Single-pass streaming render: all requested taps are delivered blockwise to
@@ -1853,8 +2334,57 @@ export async function analyzeTaps(
 ): Promise<TapAnalysis> {
   options.signal?.throwIfAborted()
   const prep = prepareRender(score, options, taps, false)
-  const telemetry = await runRender(prep, consumer)
-  return { telemetry, plan: prep.plan, memory: prep.memory }
+  const preseed = await tryParallelPreseed(prep)
+  const { telemetry, nonFinite, tailFindings } = await runRender(prep, consumer, preseed)
+  return { telemetry, plan: prep.plan, memory: prep.memory, nonFinite, tailFindings }
+}
+
+
+/** Worker preseed for streaming consumers (analyzeTaps/bounceToWav):
+ *  undefined = serial. Abort-mode faults surface exactly like serial;
+ *  infra failures fall back to serial. */
+async function tryParallelPreseed(prep: RenderPrep): Promise<Preseed | undefined> {
+  const { options } = prep
+  if (options.parallel === undefined || options.parallel === false) return undefined
+  try {
+    const jobs = parallelEligibleTracks(prep)
+    const workers = resolveParallelWorkers(options.parallel, new Set(jobs.map((j) => j.trackId)).size, prep.end - prep.plan.fromFrame)
+    if (workers <= 0 || jobs.length === 0) return undefined
+    // B11: preseed buffers (2ch x per job) must fit the retained-output
+    // budget — streaming callers stream serially instead of silently
+    // retaining full-window RAM.
+    const preseedBytes = jobs.length * prep.end * 8
+    if (preseedBytes + prep.memory.fixedBytes > prep.memory.budgetBytes) return undefined
+    const collected = await collectParallelResults(prep, jobs, workers)
+    let complete = true
+    for (const j of jobs) {
+      const entry = collected.get(j.trackId)
+      if (!entry?.[j.variant]) { complete = false; break }
+    }
+    if (!complete) {
+      if (options.strictParallel) throw Object.assign(Error("parallel worker failed (strictParallel)"), { code: "PARALLEL_WORKER_FAILED" })
+      return undefined
+    }
+    // Abort-mode parity: first fault in graph.order throws.
+    if ((options.onNonFinite ?? "abort") !== "contain") {
+      for (const id of prep.graph.order) {
+        const entry = collected.get(id)
+        if (!entry) continue
+        for (const variant of ["post", "buf"] as const) {
+          const data = entry[variant]
+          if (data && data.nonFinite.length > 0) {
+            const f = data.nonFinite[0]!
+            throw Object.assign(Error(`Non-finite ${findNonFiniteChannel(data, variant)} sample at frame ${f.frame} on node ${f.node}, device ${f.device}`), { code: "NON_FINITE_AUDIO" })
+          }
+        }
+      }
+    }
+    return buildPreseed(prep, collected)
+  } catch (error) {
+    if ((error as { code?: string }).code === "NON_FINITE_AUDIO" || (error as { code?: string }).code === "PARALLEL_WORKER_FAILED") throw error
+    // ponytail: worker infra failure falls back to the serial stream.
+    return undefined
+  }
 }
 
 export async function bounce(score: Score, options: BounceOptions = {}): Promise<[Float32Array, Float32Array]> {
@@ -1877,6 +2407,7 @@ export async function bouncePremaster(score: Score, options: BounceOptions = {})
   premaster: [Float32Array, Float32Array]
   plan: BouncePlan
   telemetry: Record<string, DeviceTelemetry>
+  nonFinite: NonFiniteFinding[]
 } | null> {
   const devices = score.devices ?? []
   const chain = (score.chains ?? []).find((c) => c.owner === "master")
@@ -1890,25 +2421,29 @@ export async function bouncePremaster(score: Score, options: BounceOptions = {})
   const stripped: Score = { ...score, chains: (score.chains ?? []).map((c) => c === chain ? { ...c, order: pre } : c) }
   if (!finalLimiter) {
     const rendered = await bounceDetailed(stripped, { ...options, tap: "master" }, ["master", "premaster"])
-    return { channels: rendered.taps.get("master")!, premaster: rendered.taps.get("premaster")!, plan: rendered.plan, telemetry: rendered.telemetry }
+    return { channels: rendered.taps.get("master")!, premaster: rendered.taps.get("premaster")!, plan: rendered.plan, telemetry: rendered.telemetry, nonFinite: rendered.nonFinite }
   }
   // The full bounce's window (the limiter's tail may lengthen the default
   // untilFrame) plus the limiter lookahead of source beyond it, so the cached
-  // finish sees exactly the input the delivered limiter sees.
+  // finish sees exactly the input the delivered limiter sees. The lookahead
+  // flush is never silently dropped: it fits the maxSeconds bound or throws.
   const full = bouncePlan(score, { ...options, tap: "master" })
   const look = limiterLatencyFrames(resolveParams("stock.limiter", last!.params).lookaheadMs, full.sampleRate)
-  const extend = full.untilFrame + look <= MAX_SECONDS * full.sampleRate ? look : 0
+  const bound = (options.maxSeconds ?? DEFAULT_MAX_SECONDS) * full.sampleRate
+  if (full.untilFrame + look > bound)
+    throw new RangeError(`limiter lookahead (${look} frames) does not fit the ${options.maxSeconds ?? DEFAULT_MAX_SECONDS}s maxSeconds bound; raise maxSeconds or trim untilFrame`)
   const rendered = await bounceDetailed(stripped,
-    { ...options, tap: "master", fromFrame: full.fromFrame, untilFrame: full.untilFrame + extend }, ["master", "premaster"])
+    { ...options, tap: "master", fromFrame: full.fromFrame, untilFrame: full.untilFrame + look }, ["master", "premaster"])
   const n = full.frames
   const m = rendered.taps.get("master")!
   const p = rendered.taps.get("premaster")!
   return {
     channels: [m[0].subarray(0, n), m[1].subarray(0, n)],
-    ...(extend > 0 ? { continuation: [m[0].subarray(n), m[1].subarray(n)] as [Float32Array, Float32Array] } : {}),
+    ...(look > 0 ? { continuation: [m[0].subarray(n), m[1].subarray(n)] as [Float32Array, Float32Array] } : {}),
     premaster: [p[0].subarray(0, n), p[1].subarray(0, n)],
     plan: { ...rendered.plan, untilFrame: full.untilFrame, frames: n },
     telemetry: rendered.telemetry,
+    nonFinite: rendered.nonFinite,
   }
 }
 
@@ -1993,23 +2528,13 @@ function applyLimiterStage(l: Float32Array, r: Float32Array, sr: number, gainDb:
 }
 function clampNum(v: number, lo: number, hi: number): number { return Math.min(hi, Math.max(lo, v)) }
 
-/** TPDF dither for PCM export (16/24-bit). Deterministic LCG. */
-export function ditherTpdf(channels: [Float32Array, Float32Array], bits: 16 | 24 = 24): void {
-  let seed = 0x12345678
-  const rnd = (): number => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296 }
-  const step = 1 / (2 ** (bits - 1))
-  for (const ch of channels) for (let i = 0; i < ch.length; i++) {
-    const d = (rnd() + rnd() - 1) * step
-    ch[i] = clampNum(ch[i]! + d, -1, 1 - step)
-  }
-}
-
 export interface MasterFinishResult {
   channels: [Float32Array, Float32Array]
   maxGainReductionDb: number
   meanGainReductionDb: number
   latencyFrames: number
-  /** Retained-window ceiling trim applied after the limiter (1 = none), as bounceDetailed does. */
+  /** Peak (minimum) gain applied by the localized ceiling trim after the
+   *  limiter (1 = none): the trim dips only offending true-peak windows. */
   trimGain: number
   /** Per-window gain reduction (see dynamics.ts), aligned to the premaster timeline. */
   windows?: DynamicsTelemetry
@@ -2046,8 +2571,7 @@ export function masterFinish(premaster: [Float32Array, Float32Array], sr: number
   const outL = l.slice(latencyFrames, latencyFrames + frames), outR = r.slice(latencyFrames, latencyFrames + frames)
   let trimGain = 1
   if ((opts.retainedTrim ?? true) && latencyFrames >= 1 && frames > 0) {
-    trimGain = windowGain(truePeakAmplitude([outL, outR]), opts.ceilingDbtp)
-    if (trimGain !== 1) for (let i = 0; i < frames; i++) { outL[i] *= trimGain; outR[i] *= trimGain }
+    trimGain = localCeilingTrim([outL, outR], sr, opts.ceilingDbtp).trimGain
   }
   return { channels: [outL, outR], maxGainReductionDb: gr.maxGrDb, meanGainReductionDb: gr.meanGrDb, latencyFrames, trimGain,
     ...(windows ? { windows: windows.toJSON() } : {}) }
@@ -2079,10 +2603,143 @@ function windowGain(peak: number, ceilingDb?: number): number {
     : 1
 }
 
+/** Attack/release half-width of the localized ceiling-trim ramp (~5 ms). */
+const TRIM_RAMP_MS = 5
+
+/** Fills `need[c]` (meter centre c, 0..n inclusive — the meter zero-pads both
+ *  ends, so a centre past the last sample can be the offender) with
+ *  target / localPeak(c) wherever the 4x-interpolated peak exceeds `target`.
+ *  Centres whose 32-sample window cannot reach target are skipped with the
+ *  same l1 bound the streaming meter uses, so the exact FIR only runs for
+ *  candidate centres. */
+function offenderNeed(x: Float32Array, target: number, need: Float32Array): void {
+  const n = x.length
+  const T = TRUE_PEAK_TAPS, B = TRUE_PEAK_BEHIND
+  const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
+  const bound = TRUE_PEAK_GAIN_BOUND
+  // Aligned block maxima of |x|: a conservative window maximum for the skip.
+  const nb = Math.ceil(n / T)
+  const bmax = new Float32Array(nb)
+  for (let b = 0; b < nb; b++) {
+    let m = 0
+    const end = Math.min(n, (b + 1) * T)
+    for (let i = b * T; i < end; i++) { const a = Math.abs(x[i]!); if (a > m) m = a }
+    bmax[b] = m
+  }
+  for (let c = 0; c <= n; c++) {
+    const lo = Math.max(0, c - B), hi = Math.min(n - 1, c + T - 1 - B)
+    let wmax = 0
+    if (lo <= hi) for (let b = Math.floor(lo / T); b <= Math.floor(hi / T); b++) if (bmax[b]! > wmax) wmax = bmax[b]!
+    if (wmax * bound <= target) continue
+    let y1 = 0, y2 = 0, y3 = 0
+    for (let j = 0; j < T; j++) {
+      const idx = c + j - B
+      const v = idx < 0 || idx >= n ? 0 : x[idx]!
+      y1 += p1[j]! * v; y2 += p2[j]! * v; y3 += p3[j]! * v
+    }
+    let peak = c < n ? Math.abs(x[c]!) : 0
+    const a1 = y1 < 0 ? -y1 : y1, a2 = y2 < 0 ? -y2 : y2, a3 = y3 < 0 ? -y3 : y3
+    if (a1 > peak) peak = a1
+    if (a2 > peak) peak = a2
+    if (a3 > peak) peak = a3
+    if (peak > target) need[c] = Math.min(need[c]!, target / peak)
+  }
+}
+
+/** Localized ceiling trim for a retained window: instead of scaling the whole
+ *  file by one scalar (which drags integrated LUFS for a single residual
+ *  overshoot), attenuates only each offending true-peak window down to the
+ *  ceiling through a ~5 ms raised-cosine gain envelope, leaving the rest of
+ *  the programme at unity. Each dip's plateau covers the full 4x FIR support
+ *  of its offending centres, so those centres scale by exactly the gain they
+ *  need; runs whose ramps touch or overlap merge into one clean dip. A
+ *  bounded whole-file scalar fallback re-applies while the measured true peak
+ *  is still above target, so compliance is guaranteed even where ramp-edge
+ *  cancellation defeats the envelope. Mutates `ch` in place; returns the
+ *  per-sample gains applied (all <= 1, 1 = untouched) and their minimum (the
+ *  trim gain, 1 = none). */
+export function localCeilingTrim(
+  ch: [Float32Array, Float32Array], sr: number, ceilingDb: number,
+): { gain: Float32Array; trimGain: number } {
+  const n = ch[0].length
+  const gain = new Float32Array(n).fill(1)
+  if (n === 0) return { gain, trimGain: 1 }
+  // Trigger and landing level match windowGain: trim when the window peak is
+  // above the ceiling, and bring offending centres to db(ceiling - 0.001)
+  // (headroom for Float32 rounding).
+  const trigger = db(ceilingDb)
+  const target = db(ceilingDb - 0.001)
+  if (truePeakAmplitude(ch) <= trigger) return { gain, trimGain: 1 }
+  // 1. Required gain per meter centre, worst channel.
+  const need = new Float32Array(n + 1).fill(1)
+  for (const x of ch) offenderNeed(x, target, need)
+  // 2. Contiguous offender runs -> dips covering the runs' FIR support.
+  const runs: { lo: number; hi: number; gain: number }[] = []
+  let c = 0
+  while (c <= n) {
+    if (need[c]! >= 1) { c++; continue }
+    const lo = c
+    let gm = need[c]!
+    while (c <= n && need[c]! < 1) { if (need[c]! < gm) gm = need[c]!; c++ }
+    runs.push({ lo, hi: c - 1, gain: gm })
+  }
+  const span = (r: { lo: number; hi: number }): [number, number] =>
+    [Math.max(0, r.lo - TRUE_PEAK_BEHIND), Math.min(n - 1, r.hi + TRUE_PEAK_AHEAD)]
+  const ramp = Math.max(1, Math.round((TRIM_RAMP_MS * sr) / 1000))
+  // Merge runs whose ramp spans touch or overlap (overlapping/adjacent
+  // offender windows become one dip).
+  const merged: { lo: number; hi: number; gain: number }[] = []
+  for (const r of runs) {
+    const last = merged[merged.length - 1]
+    if (last) {
+      const [, lb] = span(last)
+      const [a] = span(r)
+      if (a - ramp <= lb + ramp) {
+        last.hi = Math.max(last.hi, r.hi)
+        last.gain = Math.min(last.gain, r.gain)
+        continue
+      }
+    }
+    merged.push({ ...r })
+  }
+  // 3. Paint the envelope: plateau at the dip's required gain, raised-cosine
+  //    attack/release over `ramp` samples (C1 at both ends — no steps).
+  let trimGain = 1
+  for (const r of merged) {
+    const [a, b] = span(r)
+    const at = Math.max(0, a - ramp)
+    // Anchor to the unclipped ramp start so a near-frame-0 dip keeps C1 slope.
+    const attackStart = a - ramp
+    const rel = Math.min(n - 1, b + ramp)
+    for (let i = a; i <= b; i++) gain[i] = r.gain
+    for (let i = at; i < a; i++)
+      gain[i] = 1 - (1 - r.gain) * (0.5 - 0.5 * Math.cos((Math.PI * (i - attackStart)) / ramp))
+    for (let i = b + 1; i <= rel; i++)
+      gain[i] = r.gain + (1 - r.gain) * (0.5 - 0.5 * Math.cos((Math.PI * (i - b)) / ramp))
+    if (r.gain < trimGain) trimGain = r.gain
+  }
+  // 4. Apply, then the bounded scalar fallback: ramp-edge cancellation can
+  //    leave residual overshoot, so re-scale the whole window while the
+  //    measured peak is still above target (and fold it into `gain`).
+  for (const x of ch) for (let i = 0; i < n; i++) x[i] = x[i]! * gain[i]!
+  let tp = truePeakAmplitude(ch)
+  for (let k = 0; k < 4 && tp > target; k++) {
+    const s = windowGain(tp, ceilingDb)
+    if (s === 1) break
+    for (const x of ch) for (let i = 0; i < n; i++) x[i] = x[i]! * s
+    for (let i = 0; i < n; i++) gain[i] = gain[i]! * s
+    trimGain *= s
+    tp = truePeakAmplitude(ch)
+  }
+  return { gain, trimGain }
+}
+
 /** The master limiter sees source audio past untilFrame, while delivery meters
  *  zero-pad the finished window; correct only the delivery master's retained
- *  window so its measured true peak stays under the final limiter ceiling.
- *  Every other tap keeps its unmodified contribution. */
+ *  window so its measured true peak stays under the final limiter ceiling —
+ *  through a localized ~5 ms envelope around each offending window, leaving
+ *  the rest of the programme at unity. Every other tap keeps its unmodified
+ *  contribution. */
 function enforceRetainedLimiterCeiling(
   prep: RenderPrep,
   retained: Map<string, [Float32Array, Float32Array]>,
@@ -2092,9 +2749,7 @@ function enforceRetainedLimiterCeiling(
     if (ceilingDb === undefined) continue
     const channels = retained.get(id)
     if (!channels || channels[0].length === 0) continue
-    const gain = windowGain(truePeakAmplitude(channels), ceilingDb)
-    if (gain === 1) continue
-    for (const ch of channels) for (let i = 0; i < ch.length; i++) ch[i] *= gain
+    localCeilingTrim(channels, prep.basePlan.sampleRate, ceilingDb)
   }
 }
 
@@ -2114,6 +2769,17 @@ export async function bounceDetailed(
       `> ${prep.memory.budgetBytes} bytes; use analyzeTapMetrics/analyzeTaps for streaming metrics`,
     )
   }
+  if (options.parallel !== undefined && options.parallel !== false) {
+    try {
+      const parallel = await bounceDetailedParallel(score, options, taps, prep)
+      if (parallel) return parallel
+    } catch (error) {
+      // Abort-mode non-finite (or any deterministic worker fault) must
+      // surface exactly like serial; infra failures fall back to serial.
+      if ((error as { code?: string }).code === "NON_FINITE_AUDIO" || (error as { code?: string }).code === "RENDER_MEMORY") throw error
+      // ponytail: fall through to the serial render on worker infra failure.
+    }
+  }
   const outL = new Map<string, Float32Array>()
   const outR = new Map<string, Float32Array>()
   for (const id of prep.tapIds) {
@@ -2124,12 +2790,484 @@ export async function bounceDetailed(
     outL.get(id)!.set(l, offset)
     outR.get(id)!.set(r, offset)
   }
-  const telemetry = await runRender(prep, consumer)
+  const { telemetry, nonFinite, tailFindings, nodeTelemetry, dynamicsWindows, telemetryAcc } = await runRender(prep, consumer)
   const retained = new Map<string, [Float32Array, Float32Array]>()
   for (const id of prep.tapIds) retained.set(id, [outL.get(id)!, outR.get(id)!])
   enforceRetainedLimiterCeiling(prep, retained)
-  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan }
+  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan, nonFinite, tailFindings, nodeTelemetry, dynamicsWindows, telemetryAcc }
 }
+
+export interface BounceToWavOptions extends BounceOptions {
+  /** Destination WAV file; created/truncated by this render. */
+  path: string
+  /** float32 (default) or pcm24. */
+  format?: WavFormat
+}
+
+export interface BounceToWavResult {
+  frames: number
+  sampleRate: number
+  /** Total file bytes: 44-byte header + frame-aligned data (+ word-align pad). */
+  bytes: number
+  plan: BouncePlan
+  telemetry: Record<string, DeviceTelemetry>
+  nonFinite: NonFiniteFinding[]
+  /** Opt-in tail findings (item 105, minor #5); empty unless verifyTails. */
+  tailFindings: TailFinding[]
+  /** Per-tap metrics measured on the streamed window. Untrimmed: streamed
+   *  blocks cannot revisit the retained-window ceiling correction, so the
+   *  metrics describe the file exactly as written. */
+  metrics: Record<string, TapMetrics>
+}
+
+/** Streaming render to disk: every block goes straight to a StreamingWavWriter
+ *  while TapMetricsAccumulator measures each tap blockwise — no full-window
+ *  outL/outR arrays, so long renders (20+ minutes) stay inside MAX_OUTPUT_BYTES.
+ *  Unlike bounceDetailed, the delivered file carries no retained-window ceiling
+ *  trim; a torn render (abort/error) still leaves a valid partial WAV. */
+export async function bounceToWav(score: Score, options: BounceToWavOptions): Promise<BounceToWavResult> {
+  options.signal?.throwIfAborted()
+  const { path, format = "float32", ...rest } = options
+  const prep = prepareRender(score, { ...rest, streamOutput: true }, [], false, true)
+  const sr = prep.plan.sampleRate
+  // Untrimmed accumulators: no trim ceiling means no retained PCM (the
+  // streaming path cannot apply the localized ceiling correction anyway).
+  const accumulators = new Map<string, TapMetricsAccumulator>()
+  const accOf = (tap: string): TapMetricsAccumulator => {
+    let acc = accumulators.get(tap)
+    if (!acc) { acc = new TapMetricsAccumulator(sr); accumulators.set(tap, acc) }
+    return acc
+  }
+  const fd = openSync(path, "w")
+  let writer: StreamingWavWriter
+  try {
+    writer = new StreamingWavWriter(fd, 2, sr, format)
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
+  try {
+    const preseed = await tryParallelPreseed(prep)
+    const { telemetry, nonFinite, tailFindings } = await runRender(prep, (tap, channels) => {
+      writer.write(channels)
+      accOf(tap).push(channels)
+    }, preseed)
+    const metrics: Record<string, TapMetrics> = {}
+    for (const id of prep.tapIds) metrics[id] = accOf(id).finish()
+    writer.close()
+    return { frames: writer.frames, sampleRate: sr, bytes: writer.bytes, plan: prep.plan, telemetry, nonFinite, tailFindings, metrics }
+  } catch (error) {
+    writer.close()
+    throw error
+  }
+}
+
+/** Serial render returning per-node telemetry accumulators and dynamics
+ *  windows alongside the stream outcome. runRender's normal return carries
+ *  only the merged telemetry; the parallel path needs the per-node pieces
+ *  to reproduce it exactly. */
+export interface RawRenderOutcome extends RenderOutcome {
+  nodeTelemetry: Map<string, Map<string, TelemetryAcc>>
+  dynamicsWindows: Map<string, DynamicsTelemetry>
+  telemetryAcc: Map<string, TelemetryAcc>
+}
+
+export interface BounceDetailedRawResult {
+  channels: [Float32Array, Float32Array]
+  plan: BouncePlan
+  telemetry: Record<string, DeviceTelemetry>
+  telemetryAcc: Record<string, TelemetryAcc>
+  nodeTelemetry: Map<string, Map<string, TelemetryAcc>>
+  dynamicsWindows: Map<string, DynamicsTelemetry>
+  nonFinite: NonFiniteFinding[]
+}
+
+/** One-shot render of a single track's sub-score through the serial path,
+ *  returning raw accumulators (used by render workers; tap = "master" of
+ *  the sub-score, i.e. the track's post-fader stream for variant "post"). */
+/** @internal diagnostics: parallel worker job outcomes (tests assert no
+ *  silent serial fallback via strictParallel + these counters). */
+export const parallelWorkerStats = { submitted: 0, succeeded: 0, failed: 0 }
+
+export async function bounceDetailedRaw(
+  score: Score,
+  options: BounceOptions = {},
+): Promise<BounceDetailedRawResult> {
+  const detailed = await bounceDetailed(score, options)
+  const nodeTelemetry = detailed.nodeTelemetry ?? new Map<string, Map<string, TelemetryAcc>>()
+  const dynamicsWindows = detailed.dynamicsWindows ?? new Map<string, DynamicsTelemetry>()
+  const telemetryAcc: Record<string, TelemetryAcc> = {}
+  for (const [id, acc] of detailed.telemetryAcc ?? new Map<string, TelemetryAcc>()) telemetryAcc[id] = acc
+  return {
+    channels: detailed.channels, plan: detailed.plan, telemetry: detailed.telemetry,
+    telemetryAcc, nodeTelemetry, dynamicsWindows, nonFinite: detailed.nonFinite,
+  }
+}
+
+// ---- dependency-level parallel rendering (Item 103) ------------------------
+// Level-0 tracks (no incoming edge of any kind) render independently in
+// workers; everything else runs on the main thread through the serial
+// path with worker buffers pre-seeded exactly where the serial loop would
+// have written them. Summation into downstream nodes follows the serial
+// per-edge order inside runRender, and per-node telemetry merges in
+// graph.order, so output/findings/telemetry are bit-identical to serial.
+
+type ParallelVariant = "post" | "buf"
+interface ParallelJobPlan { trackId: string; variant: ParallelVariant }
+
+const AUTO_PARALLEL_MIN_TRACKS = 4
+const AUTO_PARALLEL_MIN_FRAMES = 8192 // ~171 ms @48k: amortizes spawn/transfer
+
+function autoWorkerCount(): number {
+  const hc = typeof navigator !== "undefined" && navigator.hardwareConcurrency > 0
+    ? navigator.hardwareConcurrency
+    : 4
+  return Math.min(Math.max(1, hc - 1), 8)
+}
+
+/** Worker count for a render, or 0 for serial. parallel:false/undefined and
+ *  tiny renders return 0 so unit tests never spawn workers. */
+export function resolveParallelWorkers(parallel: boolean | number | undefined, independentTracks: number, frames: number): number {
+  if (parallel === undefined || parallel === false) return 0
+  if (numericParallelWorkers(parallel) <= 0) return 0
+  if (parallel === true) {
+    if (independentTracks < AUTO_PARALLEL_MIN_TRACKS || frames < AUTO_PARALLEL_MIN_FRAMES) return 0
+    return autoWorkerCount()
+  }
+  // explicit number: >=1 worker requested; still bypass trivial renders
+  if (frames < 512) return 0
+  return Math.min(8, Math.max(1, Math.floor(parallel)))
+}
+
+function numericParallelWorkers(parallel: boolean | number): number {
+  return typeof parallel === "number" ? parallel : parallel ? autoWorkerCount() : 0
+}
+
+/**
+ * Level-0 tracks eligible for a worker. Exclusions (exact parity):
+ * plugin inserts, stem-cached, silent key sources (detector seeding), live
+ * tracks with instrument overrides in options.instruments, and — when a
+ * BlockCache is active — block-cache-eligible tracks (preseed skips cache
+ * writes). Live tracks with postInsert outgoing edges co-render buf.
+ */
+function parallelEligibleTracks(prep: RenderPrep): ParallelJobPlan[] {
+  const { graph, score, options } = prep
+  // B11: preseeded nodes skip the device pipeline, so TailVerifier never
+  // measures them. verifyTails forces a fully serial, cache-read-free render.
+  if (options.verifyTails) return []
+  if (options.omitAudioFrom !== undefined) return []
+  const levels = graphLevels(graph)
+  const level0 = new Set(levels[0] ?? [])
+  const incoming = new Set(graph.edges.map((e) => e.to))
+  const keyConsumed = new Set(graph.edges.filter((e) => e.via === "sidechain" && e.active).map((e) => e.from))
+  const postInsertSrc = new Set(graph.edges.filter((e) => e.active && e.tap === "postInsert").map((e) => e.from))
+  const jobs: ParallelJobPlan[] = []
+  for (const id of graph.order) {
+    if (!level0.has(id)) continue
+    const node = prep.nodeById.get(id)!
+    if (node.kind !== "track") continue
+    if (incoming.has(id)) continue
+    if (node.inserts.some((d) => d.type === "plugin")) continue
+    if (prep.keys.has(id)) continue
+    // Silent key sources render serially: preseed cannot seed detL/detR
+    // without leaking audible audio onto the silent tap (B9).
+    if (node.silent && keyConsumed.has(id)) continue
+    if (!node.live && !keyConsumed.has(id)) continue
+    // Host-resolved instruments are not transferable: keep serial (B11).
+    if (node.inserts.some((d) => options.instruments?.has(d.id))) continue
+    // postInsert outgoing edges read the pre-fader buffer, which no tap
+    // exposes exactly (premaster tap is post-fader): keep serial (B9).
+    if (postInsertSrc.has(id)) continue
+    // BlockCache-eligible tracks must keep serial cache writes (minor #4).
+    if (prep.blockCache && blockCacheScope(score, graph, id, prep.plan.sampleRate).ok) continue
+    jobs.push({ trackId: id, variant: "post" })
+  }
+  // Main-thread eligibility guard: tracks carrying sidechain-keyed inserts
+  // keep serial rendering (their keys may come from any node).
+  const keyedOwners = new Set<string>()
+  for (const node of graph.nodes) for (const d of node.inserts) if (d.key !== undefined) keyedOwners.add(node.id)
+  return jobs.filter((j) => !keyedOwners.has(j.trackId))
+}
+
+type TrackRenderDataT = import("./render-pool.ts").TrackRenderData
+type TrackRenderJobT = import("./render-pool.ts").TrackRenderJob
+type TrackRenderResultT = import("./render-pool.ts").TrackRenderResult
+
+async function collectParallelResults(
+  prep: RenderPrep,
+  jobs: ParallelJobPlan[],
+  maxWorkers: number,
+): Promise<Map<string, { post: TrackRenderDataT | null; buf: TrackRenderDataT | null }>> {
+  const { runRenderJobs } = await import("./render-pool.ts")
+  const { score, options, basePlan, plan } = prep
+  const envKernels = process.env.SOUNDLOOP_KERNELS
+  const plain: TrackRenderJobT[] = jobs.map((j) => {
+    const latencyFrames = msToFrames(prep.nodeById.get(j.trackId)!.pathMs, basePlan.sampleRate)
+    return {
+      trackId: j.trackId, variant: j.variant,
+      score: subScoreForWorker(score, j.trackId, j.variant),
+      sampleRate: basePlan.sampleRate,
+      // B10: render the full range [0, end-latency) so [0,from) pre-roll and
+      // the [until,end) downstream lookahead tail reach workers complete;
+      // telemetry is metered over the serial window via meterWindow.
+      fromFrame: 0,
+      untilFrame: Math.max(0, prep.end - latencyFrames),
+      end: prep.end,
+      latencyFrames,
+      meterWindow: { fromFrame: plan.fromFrame, untilFrame: plan.untilFrame },
+      dynamicsFrames: plan.frames,
+      onNonFinite: options.onNonFinite ?? "abort",
+      samples: samplesForWorker(prep, j.trackId),
+      irAssets: irAssetsForWorker(prep, j.trackId),
+      tables: tablesForWorker(prep, j.trackId),
+      ...(envKernels !== undefined ? { envKernels } : {}),
+      ...(options.projectDir !== undefined ? { projectDir: options.projectDir } : {}),
+      ...(options.maxSeconds !== undefined ? { maxSeconds: options.maxSeconds } : {}),
+    }
+  })
+  parallelWorkerStats.submitted += plain.length
+  const results = await runRenderJobs(plain, maxWorkers)
+  const byKey = new Map<string, TrackRenderResultT>()
+  for (const r of results) {
+    byKey.set(`${r.trackId} ${r.variant}`, r)
+    if (r.ok) parallelWorkerStats.succeeded++
+    else parallelWorkerStats.failed++
+  }
+  const out = new Map<string, { post: TrackRenderDataT | null; buf: TrackRenderDataT | null }>()
+  for (const j of jobs) {
+    const entry = out.get(j.trackId) ?? { post: null, buf: null }
+    const r = byKey.get(`${j.trackId} ${j.variant}`)
+    if (r?.ok && r.data) entry[j.variant] = r.data
+    out.set(j.trackId, entry)
+  }
+  return out
+}
+
+function subScoreForWorker(score: Score, trackId: string, variant: ParallelVariant): Score {
+  const track = score.tracks.find((t) => t.id === trackId)!
+  const chains = (score.chains ?? []).filter((c) => c.owner === trackId)
+  const chainIds = new Set(chains.flatMap((c) => c.order))
+  // B8: keep only automation targeting this track (gainDb/pan excluded for
+  // the buf variant, whose fader is zeroed) or devices in this chain;
+  // anything else references nodes the sub-score drops.
+  const automation = (score.automation ?? []).filter((lane) => {
+    if (lane.device !== undefined && chainIds.has(lane.device)) return true
+    const tgt = lane.target
+    if (!tgt || tgt.kind !== "track" || tgt.id !== trackId) return false
+    if (variant === "buf" && (tgt.parameter === "gainDb" || tgt.parameter === "pan")) return false
+    return true
+  })
+  return {
+    ...score,
+    tracks: [{ ...track, output: "premaster", gainDb: variant === "buf" ? 0 : track.gainDb, pan: variant === "buf" ? 0 : track.pan }],
+    buses: [],
+    returns: [],
+    devices: (score.devices ?? []).filter((d) => chainIds.has(d.id)),
+    chains,
+    sends: [],
+    patterns: score.patterns.filter((p) => track.clips.some((c) => c.pattern === p.id)),
+    automation: automation.length ? automation : undefined,
+  }
+}
+
+function samplesForWorker(prep: RenderPrep, trackId: string): Record<string, [Float32Array, Float32Array]> {
+  const out: Record<string, [Float32Array, Float32Array]> = {}
+  const track = prep.score.tracks.find((t) => t.id === trackId)
+  if (prep.options.samples) {
+    for (const c of track?.audioClips ?? []) {
+      const pcm = prep.options.samples.get(audioKey(c.asset))
+      if (pcm) out[audioKey(c.asset)] = pcm
+    }
+    // Sampler PCM keyed by track/device id.
+    const byTrack = prep.options.samples.get(trackId)
+    if (byTrack) out[trackId] = byTrack
+    const node = prep.nodeById.get(trackId)
+    for (const gd of node?.inserts ?? []) {
+      const s = prep.options.samples.get(gd.id)
+      if (s) out[gd.id] = s
+    }
+  }
+  return out
+}
+
+function irAssetsForWorker(prep: RenderPrep, trackId: string): Record<string, [Float32Array, Float32Array]> {
+  const out: Record<string, [Float32Array, Float32Array]> = {}
+  const node = prep.nodeById.get(trackId)
+  for (const gd of node?.inserts ?? []) {
+    if (gd.type !== "stock.convolver") continue
+    const ir = prep.options.irAssets?.get(gd.id)
+    if (ir) out[gd.id] = ir
+  }
+  return out
+}
+
+function tablesForWorker(prep: RenderPrep, trackId: string): Record<string, Record<string, import("./dsp/tables.ts").TableBinding>> {
+  const out: Record<string, Record<string, import("./dsp/tables.ts").TableBinding>> = {}
+  const node = prep.nodeById.get(trackId)
+  for (const gd of node?.inserts ?? []) {
+    const t = prep.options.tables?.get(gd.id)
+    if (t) out[gd.id] = t as Record<string, import("./dsp/tables.ts").TableBinding>
+  }
+  return out
+}
+
+type TrackRenderDataImport = import("./render-pool.ts").TrackRenderData
+type TrackRenderJobImport = import("./render-pool.ts").TrackRenderJob
+type TrackRenderResultImport = import("./render-pool.ts").TrackRenderResult
+
+/** Finish a parallel bounce: render eligible level-0 tracks in workers,
+ *  then run the serial path with those nodes pre-seeded. Falls back to
+ *  the plain serial render when nothing is eligible or workers fail. */
+async function bounceDetailedParallel(
+  score: Score,
+  options: BounceOptions,
+  taps: string[],
+  prep: RenderPrep,
+): Promise<BounceDetailed | null> {
+  const jobs = parallelEligibleTracks(prep)
+  if (jobs.length === 0) return null
+  const workers = resolveParallelWorkers(options.parallel, new Set(jobs.map((j) => j.trackId)).size, prep.end - prep.plan.fromFrame)
+  if (workers <= 0) return null
+  const collected = await collectParallelResults(prep, jobs, workers)
+  // Any missing track (worker failure) → serial fallback for correctness,
+  // unless strictParallel (tests) demands worker execution.
+  let complete = true
+  for (const j of jobs) {
+    const entry = collected.get(j.trackId)
+    if (!entry || !entry[j.variant]) { complete = false; break }
+  }
+  if (!complete) {
+    if (options.strictParallel) throw Object.assign(Error("parallel worker failed (strictParallel)"), { code: "PARALLEL_WORKER_FAILED" })
+    return null
+  }
+  return runSerialWithPreseed(prep, collected)
+}
+
+/** Serial render with level-0 track buffers replaced by worker results.
+ *  Implemented by running the normal serial path but with pre-rendered
+ *  node outputs injected via a render-scoped override (see runRender
+ *  preseed plumbing below). Telemetry/windows/non-finite merge in
+ *  graph.order so every observable equals the serial render. */
+async function runSerialWithPreseed(
+  prep: RenderPrep,
+  collected: Map<string, { post: TrackRenderDataImport | null; buf: TrackRenderDataImport | null }>,
+): Promise<BounceDetailed> {
+  const { score, options } = prep
+  // Abort-mode errors from workers must surface exactly like serial: the
+  // first faulting node in graph.order throws before any output returns.
+  const mode = options.onNonFinite ?? "abort"
+  if (mode === "abort") {
+    for (const id of prep.graph.order) {
+      const entry = collected.get(id)
+      if (!entry) continue
+      for (const variant of ["post", "buf"] as const) {
+        const data = entry[variant]
+        if (data && data.nonFinite.length > 0) {
+          const f = data.nonFinite[0]!
+          const channel = findNonFiniteChannel(data, variant)
+          throw Object.assign(Error(`Non-finite ${channel} sample at frame ${f.frame} on node ${f.node}, device ${f.device}`), { code: "NON_FINITE_AUDIO" })
+        }
+      }
+    }
+  }
+  const preseed = buildPreseed(prep, collected)
+  const detailed = await bounceDetailedPreseeded(score, options, prep, preseed)
+  return detailed
+}
+
+function findNonFiniteChannel(data: TrackRenderDataImport, variant: ParallelVariant): string {
+  void variant
+  // Worker post buffers are zeroed on contain; under abort they threw.
+  // Re-derive the channel from the first non-finite sample.
+  for (let i = 0; i < data.postL.length; i++) {
+    if (!Number.isFinite(data.postL[i])) return "left"
+    if (!Number.isFinite(data.postR[i])) return "right"
+  }
+  return "left"
+}
+
+interface Preseed {
+  /** Per-track pre-fader (buf) stream, length end. */
+  buf: Map<string, [Float32Array, Float32Array]>
+  /** Per-track post-fader (post) stream, length end. */
+  post: Map<string, [Float32Array, Float32Array]>
+  /** Per-track merged telemetry accumulators + windows + findings. */
+  telemetryAcc: Map<string, TelemetryAcc>
+  nodeTelemetry: Map<string, Map<string, TelemetryAcc>>
+  dynamicsWindows: Map<string, DynamicsTelemetry>
+  nonFinite: NonFiniteFinding[]
+}
+
+function buildPreseed(
+  prep: RenderPrep,
+  collected: Map<string, { post: TrackRenderDataImport | null; buf: TrackRenderDataImport | null }>,
+): Preseed {
+  const buf = new Map<string, [Float32Array, Float32Array]>()
+  const post = new Map<string, [Float32Array, Float32Array]>()
+  const telemetryAcc = new Map<string, TelemetryAcc>()
+  const nodeTelemetry = new Map<string, Map<string, TelemetryAcc>>()
+  const dynamicsWindows = new Map<string, DynamicsTelemetry>()
+  const nonFinite: NonFiniteFinding[] = []
+  const seenFindings = new Set<string>()
+  for (const id of prep.graph.order) {
+    const entry = collected.get(id)
+    if (!entry) continue
+    const data = entry.post ?? entry.buf
+    if (entry.buf) buf.set(id, [entry.buf.postL, entry.buf.postR])
+    if (entry.post) post.set(id, [entry.post.postL, entry.post.postR])
+    if (!data) continue
+    for (const [devId, acc] of Object.entries(data.telemetryAcc)) {
+      const cur = telemetryAcc.get(devId) ?? newTelemetryAcc(acc.type)
+      mergeAccInto(cur, acc)
+      telemetryAcc.set(devId, cur)
+    }
+    const inner = new Map<string, TelemetryAcc>()
+    for (const [devId, acc] of Object.entries(data.nodeTelemetry[id] ?? {})) inner.set(devId, acc)
+    nodeTelemetry.set(id, inner)
+    for (const [devId, w] of Object.entries(data.windows)) dynamicsWindows.set(devId, w)
+    for (const f of data.nonFinite) {
+      const key = `${f.node}\u0000${f.device}`
+      if (seenFindings.has(key)) continue
+      seenFindings.add(key)
+      nonFinite.push(f)
+    }
+  }
+  return { buf, post, telemetryAcc, nodeTelemetry, dynamicsWindows, nonFinite }
+}
+
+function mergeAccInto(dst: TelemetryAcc, src: { blocks: number; activeBlocks: number; max: Record<string, number>; sum: Record<string, number> }): void {
+  dst.blocks += src.blocks
+  dst.activeBlocks += src.activeBlocks
+  for (const [k, v] of Object.entries(src.max)) dst.max[k] = dst.max[k] === undefined ? v : Math.max(dst.max[k]!, v)
+  for (const [k, v] of Object.entries(src.sum)) dst.sum[k] = (dst.sum[k] ?? 0) + v
+}
+
+/** Serial render honoring a preseed: level-0 worker nodes skip device
+ *  processing and contribute their buffers/counters verbatim. Reuses the
+ *  full serial pipeline (taps, ceiling trim, caches) via runRender. */
+async function bounceDetailedPreseeded(
+  score: Score,
+  options: BounceOptions,
+  prep: RenderPrep,
+  preseed: Preseed,
+): Promise<BounceDetailed> {
+  const outL = new Map<string, Float32Array>()
+  const outR = new Map<string, Float32Array>()
+  for (const id of prep.tapIds) {
+    outL.set(id, new Float32Array(prep.plan.frames))
+    outR.set(id, new Float32Array(prep.plan.frames))
+  }
+  const consumer: TapBlockConsumer = (id, [l, r], offset) => {
+    outL.get(id)!.set(l, offset)
+    outR.get(id)!.set(r, offset)
+  }
+  const { telemetry, nonFinite, tailFindings, nodeTelemetry, dynamicsWindows, telemetryAcc } = await runRender(prep, consumer, preseed)
+  const retained = new Map<string, [Float32Array, Float32Array]>()
+  for (const id of prep.tapIds) retained.set(id, [outL.get(id)!, outR.get(id)!])
+  enforceRetainedLimiterCeiling(prep, retained)
+  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan, nonFinite, tailFindings, nodeTelemetry, dynamicsWindows, telemetryAcc }
+}
+
 
 // ---- streaming per-tap metrics (mix) --------------------------------------
 
@@ -2159,6 +3297,9 @@ interface ChannelMetricsState {
   readonly hp?: BiquadStream
   readonly ring: Float64Array
   windowSum: number
+  // EBU Tech 3342 short-term (3 s) ring: same sliding-sum trick over the K output.
+  readonly stRing: Float64Array
+  stSum: number
 }
 
 /** Blockwise equivalent of perception.tapMetrics. */
@@ -2166,6 +3307,7 @@ export class TapMetricsAccumulator {
   readonly sampleRate: number
   private readonly channels: ChannelMetricsState[] = []
   private readonly powers: number[] = []
+  private readonly stPowers: number[] = []
   private sumSquares = 0
   private sampleCount = 0
   private samplePeak = 0
@@ -2173,17 +3315,39 @@ export class TapMetricsAccumulator {
   private clipCount = 0
   private readonly lufsBlock: number
   private readonly lufsHop: number
+  private readonly stBlock: number
+  private readonly stHop: number
   private readonly kWeighting: KWeightingCoefficients | null
   private finished: TapMetrics | undefined
   private trimDb = 0
+  // Retained window for the localized trim: the streaming path otherwise keeps
+  // no PCM, but the envelope's energy/peak effects are exact only on the
+  // samples themselves, and only trimmed taps (master behind a live stock
+  // limiter) pay for it.
+  // ponytail: full-window PCM per trimmed tap; swap for per-block energy
+  // summaries if long mixes hurt.
+  private readonly trimCeilingDb: number | undefined
+  private retained: Float32Array[] | undefined
+  private retainedFill = 0
 
-  constructor(sampleRate = 48000) {
+  constructor(sampleRate = 48000, trimCeilingDb?: number, retainFrames = 0) {
     if (typeof sampleRate !== "number" || !Number.isFinite(sampleRate) || sampleRate <= 0)
       throw new TypeError(`sampleRate must be a finite number > 0, got ${String(sampleRate)}`)
     this.sampleRate = sampleRate
     this.lufsBlock = Math.max(1, Math.floor(0.4 * sampleRate))
     this.lufsHop = Math.max(1, Math.floor(this.lufsBlock / 4))
+    this.stBlock = Math.max(1, Math.round(3 * sampleRate))
+    this.stHop = Math.max(1, Math.round(0.1 * sampleRate))
     this.kWeighting = kWeightingCoefficients(sampleRate)
+    this.trimCeilingDb = trimCeilingDb
+    if (trimCeilingDb !== undefined && retainFrames > 0) this.retained = [new Float32Array(retainFrames), new Float32Array(retainFrames)]
+  }
+
+  /** Locally-trimmed stereo window (valid after finish()); undefined when untrimmed. */
+  trimmedWindow(): [Float32Array, Float32Array] | undefined {
+    return this.retained && this.trimCeilingDb !== undefined
+      ? this.retained.map((c) => c.subarray(0, this.retainedFill)) as [Float32Array, Float32Array]
+      : undefined
   }
 
   private state(ci: number): ChannelMetricsState {
@@ -2199,6 +3363,8 @@ export class TapMetricsAccumulator {
         } : {}),
         ring: new Float64Array(this.lufsBlock),
         windowSum: 0,
+        stRing: new Float64Array(this.stBlock),
+        stSum: 0,
       }
       this.channels[ci] = s
     }
@@ -2220,6 +3386,16 @@ export class TapMetricsAccumulator {
       states.push(s)
     }
     for (let ci = 0; ci < channels.length; ci++) states[ci]!.tp.push(channels[ci]!)
+    if (this.trimCeilingDb !== undefined) {
+      const need = this.retainedFill + frames
+      if (!this.retained) this.retained = channels.map(() => new Float32Array(need))
+      else if (this.retained[0]!.length < need) {
+        const cap = Math.max(need, this.retained[0]!.length * 2)
+        this.retained = this.retained.map((c) => { const grown = new Float32Array(cap); grown.set(c); return grown })
+      }
+      for (let ci = 0; ci < channels.length; ci++) this.retained[ci]!.set(channels[ci]!, this.retainedFill)
+      this.retainedFill += frames
+    }
     const block = this.lufsBlock
     const hop = this.lufsHop
     const baseCount = states[0]!.count
@@ -2242,12 +3418,20 @@ export class TapMetricsAccumulator {
           const slot = k % block
           s.windowSum += sq - s.ring[slot]!
           s.ring[slot] = sq
+          const stSlot = k % this.stBlock
+          s.stSum += sq - s.stRing[stSlot]!
+          s.stRing[stSlot] = sq
         }
       }
       if (this.kWeighting && k + 1 >= block && (k + 1 - block) % hop === 0) {
         let p = 0
         for (const s of states) p += s.windowSum / block
         this.powers.push(p)
+      }
+      if (this.kWeighting && k + 1 >= this.stBlock && (k + 1 - this.stBlock) % this.stHop === 0) {
+        let p = 0
+        for (const s of states) p += s.stSum / this.stBlock
+        this.stPowers.push(p)
       }
       for (const s of states) s.count = k + 1
     }
@@ -2262,6 +3446,17 @@ export class TapMetricsAccumulator {
     if (this.finished) return this.finished
     const n = this.channels[0]?.count ?? 0
     for (const s of this.channels) this.truePeak = Math.max(this.truePeak, s.tp.finish())
+    if (this.retained && this.trimCeilingDb !== undefined) {
+      // Exact parity with bounceDetailed: the same localized envelope on the
+      // retained window, measured by the same whole-buffer kernel. The
+      // construction-time ceiling is the trim this tap gets; ceilingDb is the
+      // same value analyzeTapMetrics passes here.
+      const win = this.retained.map((c) => c.subarray(0, this.retainedFill)) as [Float32Array, Float32Array]
+      const { trimGain } = localCeilingTrim(win, this.sampleRate, this.trimCeilingDb)
+      this.trimDb = trimGain === 1 ? 0 : 20 * Math.log10(trimGain)
+      this.finished = tapMetrics(win, this.sampleRate)
+      return this.finished
+    }
     // A common window trim scales energy quadratically. Apply it before the
     // absolute LUFS gate, without retaining or re-rendering the PCM.
     const gain = windowGain(this.truePeak, ceilingDb)
@@ -2271,6 +3466,7 @@ export class TapMetricsAccumulator {
       this.samplePeak *= gain
       this.sumSquares *= gain * gain
       for (let i = 0; i < this.powers.length; i++) this.powers[i] *= gain * gain
+      for (let i = 0; i < this.stPowers.length; i++) this.stPowers[i] *= gain * gain
       this.clipCount = 0 // limiter ceilings are <= 0 dBTP
     }
     let lufs: Measure<number>
@@ -2310,6 +3506,7 @@ export class TapMetricsAccumulator {
       crestDb: rmsDbfs !== undefined && peakDb !== undefined
         ? { kind: "measured", value: r3(peakDb - rmsDbfs), unit: "dB", method: "sample peak minus RMS" }
         : kUnknown("silence"),
+      lraLu: this.stPowers.length ? lraFromPowers(this.stPowers) : 0,
       samplePeakDbfs: this.samplePeak > 0 ? r3(20 * Math.log10(this.samplePeak)) : null,
       clip: this.clipCount > 0,
       clipCount: this.clipCount,
@@ -2342,10 +3539,14 @@ export async function analyzeTapMetrics(
   const tones = new Map<string, MonoToneMeter>()
   options.signal?.throwIfAborted()
   const prep = prepareRender(score, options, taps, false, true)
-  const telemetry = await runRender(prep, (tap, channels) => {
+  // Trimmed taps (master behind a live stock limiter) keep their window so
+  // finish() can apply the same localized envelope bounceDetailed applies.
+  const trimCeilings = new Map(prep.tapIds.map((id): [string, number | undefined] => [id, retainedLimiterCeilingDb(prep, id)]))
+  const preseed = await tryParallelPreseed(prep)
+  const { telemetry, nonFinite, tailFindings } = await runRender(prep, (tap, channels) => {
     let acc = accumulators.get(tap)
     if (!acc) {
-      acc = new TapMetricsAccumulator(sr)
+      acc = new TapMetricsAccumulator(sr, trimCeilings.get(tap), prep.plan.frames)
       accumulators.set(tap, acc)
       meters.set(tap, new BandMeter(sr))
       if (measureTones) tones.set(tap, new MonoToneMeter(sr, prep.plan.fromFrame))
@@ -2353,21 +3554,33 @@ export async function analyzeTapMetrics(
     acc.push(channels)
     meters.get(tap)!.push(channels)
     tones.get(tap)?.push(channels)
-  })
+  }, preseed)
   const metrics: Record<string, TapMetrics> = {}
   for (const id of prep.tapIds) {
     let acc = accumulators.get(id)
     if (!acc) {
-      acc = new TapMetricsAccumulator(sr)
+      acc = new TapMetricsAccumulator(sr, trimCeilings.get(id), prep.plan.frames)
       accumulators.set(id, acc)
     }
     metrics[id] = acc.finish(retainedLimiterCeilingDb(prep, id))
   }
   const trimOf = (id: string) => accumulators.get(id)!.trimGainDb
-  const spectra = new Map([...meters].map(([id, meter]) => [id, meter.finish(trimOf(id))]))
-  return { plan: prep.plan, memory: prep.memory, telemetry, taps: metrics, spectra,
-    ...(measureTones ? { monoTones: new Map([...tones].map(([id, meter]) =>
-      [id, meter.report(undefined, trimOf(id))])) } : {}) }
+  // Trimmed taps: feed the locally-trimmed window to fresh meters (0 shift) for
+  // exact spectra/monoTones parity; untrimmed taps keep the streaming scalar shift.
+  const spectra = new Map<string, ReturnType<BandMeter["finish"]>>()
+  for (const id of prep.tapIds) {
+    const win = accumulators.get(id)!.trimmedWindow()
+    if (win) { const m = new BandMeter(sr); m.push(win); spectra.set(id, m.finish(0)) }
+    else spectra.set(id, meters.get(id)?.finish(trimOf(id)) ?? new BandMeter(sr).finish(trimOf(id)))
+  }
+  const monoTonesOut = measureTones ? new Map<string, ReturnType<MonoToneMeter["report"]>>() : undefined
+  if (measureTones) for (const id of prep.tapIds) {
+    const win = accumulators.get(id)!.trimmedWindow()
+    if (win) { const t = new MonoToneMeter(sr, prep.plan.fromFrame); t.push(win); monoTonesOut!.set(id, t.report(undefined, 0)) }
+    else monoTonesOut!.set(id, tones.get(id)?.report(undefined, trimOf(id)) ?? new MonoToneMeter(sr, prep.plan.fromFrame).report(undefined, trimOf(id)))
+  }
+  return { plan: prep.plan, memory: prep.memory, telemetry, nonFinite, tailFindings, taps: metrics, spectra,
+    ...(measureTones ? { monoTones: monoTonesOut } : {}) }
 }
 
 function pluginDeterminism(entry: unknown): "deterministic" | "nondeterministic" | "unknown" {
@@ -2413,6 +3626,11 @@ export function assertMultiPassDeterministic(score: Score, options: BounceOption
   const sampleRate = options.sampleRate ?? DEFAULT_SAMPLE_RATE
   const pluginOpts = options.plugins ? { ...options.plugins, sampleRate } : undefined
   assertMultiPassPluginsDeterministic(compileGraph(score, pluginOpts), pluginOpts)
+}
+
+/** Opt-in post-tail verification (item 105): renders with verifyTails and returns findings. */
+export async function verifyRenderTails(score: Score, options: BounceOptions = {}): Promise<TailFinding[]> {
+  return (await bounceDetailed(score, { ...options, verifyTails: true })).tailFindings
 }
 
 /** Whole-signal per-tap helper for consumers that cannot stream (timbre

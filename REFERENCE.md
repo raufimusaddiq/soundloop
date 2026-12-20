@@ -785,6 +785,11 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   `master` reuses a pre-limiter capture to propose a gain when safe.
   A full render of the candidate revision decides compliance and supplies
   the reported dynamics. An automated limiter skips the optimization.
+  `master` reports `lraLu` (EBU Tech 3342 Loudness Range: p95 − p10 of gated
+  3 s short-term loudness). Optional `midSideEq` (stock.eq band params with
+  `mid`/`side` channels) and `multiband` (`"gentle"`/`"glue"` or
+  stock.multiband params) insert pre-limiter stages committed with the
+  master; omitted, the default master is unchanged.
   Always verify the exported WAV. `tempoMap`, `meterMap` and `sections` describe timing and
   structure on scores of up to 128 tracks. `device {}` lists stock processors,
   including `stock.filter`, `stock.flanger`, `stock.phaser` and
@@ -902,11 +907,18 @@ converted to the session rate with the windowed-sinc SRC used by the sampler).
   rotation across channels, so the stereo image survives; `formantPreserve`
   default false). `targetTicks` makes the clip exactly that long under the
   tempo map; stretch ratios are limited to 0.1..10, `pitchSt` to ±24.
+- `warp.warpMarkers`: tempo-locked anchors `{sourceSec, beat}` — the source
+  position (seconds from the selection start) lands exactly on that beat
+  (quarter notes from the clip start). Between markers the stretch follows
+  the piecewise rate, so a clip spanning a tempoMap ramp/step keeps its
+  transients on the beat grid. When omitted and `targetTicks` crosses a
+  tempoMap change, anchors are derived from the tempoMap automatically.
 - The warp engine is `studio/warp.ts`: pure TypeScript, deterministic,
   content-addressed result cache keyed on asset, source range, mode, ratio,
-  pitch, formant flag and sample rate. It is **not** Signalsmith Stretch (no
-  upstream headers are vendored); `setWarpBackend` lets a native build replace
-  the kernels without touching callers.
+  pitch, formant flag, sample rate and warp map. It is **not** Signalsmith
+  Stretch (no upstream headers are vendored — see THIRD_PARTY.md);
+  `setWarpBackend` lets a native build replace the kernels without touching
+  callers.
 - `consolidate {track}` bounces the track's AudioClip layer (comp, crossfades,
   warp, reverse, gain, fades) into one float32 WAV asset and replaces the clips
   with a single frame-anchored clip. Inserts and fader stay. The baked clip no

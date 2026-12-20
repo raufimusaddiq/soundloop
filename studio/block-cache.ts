@@ -142,6 +142,8 @@ export function blockCacheScope(
     if (e.via === "output" && e.to === nodeId) return { ok: false, reason: "incoming output edge" }
   }
   for (const gd of node.inserts) {
+    if (gd.type === "stock.eq" && (gd.params as { phaseMode?: unknown }).phaseMode === "linear")
+      return { ok: false, reason: `unsupported insert ${gd.id} phaseMode linear` }
     if (!BLOCK_CACHE_EFFECTS.has(gd.type)) return { ok: false, reason: `unsupported insert ${gd.type}` }
     if (gd.key !== undefined) return { ok: false, reason: `sidechain key on ${gd.id}` }
     if (gd.automation.length > 0) return { ok: false, reason: `automation on ${gd.id}` }
