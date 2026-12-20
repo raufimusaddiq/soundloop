@@ -2,7 +2,8 @@
 // Score → compileGraph order → createDevice DSP, rendered in 256-frame blocks
 // with device state kept across blocks. The render always starts at frame 0 so
 // taps and sub-range outputs carry history; the output window is
-// [fromFrame, untilFrame). No files, no playback: returns a planar Float32 pair.
+// [fromFrame, untilFrame). No playback: returns a planar Float32 pair, or
+// `bounceToWav` streams the blocks straight to a WAV file on disk.
 //
 // HOST INTEGRATION (G5 render memory):
 // - `mix`: call `analyzeTapMetrics(score, options, ids)` → `{ taps, telemetry, plan }`.
@@ -16,7 +17,11 @@
 //   single graph pass covers all taps.
 // - `master`/small multi-tap reads can keep using `bounceDetailed`, which now
 //   rejects with code RENDER_MEMORY when aggregate retained outputs exceed budget.
+//   Long renders past that budget go through `bounceToWav`: blocks stream to
+//   disk (StreamingWavWriter) and TapMetrics accumulate blockwise, so no
+//   full-window output arrays are ever allocated.
 import { buildChokeBus, convolverAllocationBytes, createDevice, createScoreDevice, multibandAllocationBytes, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
+import { openSync } from "node:fs"
 import { automatedMax, compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, resolveParams, slowestBpm, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
@@ -38,10 +43,13 @@ import { MonoToneMeter } from "./mono-tones.ts"
 import { BandMeter } from "./spectral.ts"
 import { multisamplerInstrument, planTriggers, type Instrument } from "./sfz.ts"
 import { DynamicsWindows, dynamicsPlan, type DynamicsTelemetry } from "./dynamics.ts"
+import { StreamingWavWriter, type WavFormat } from "./wav.ts"
 
 export const BLOCK_FRAMES = 256
 const DEFAULT_SAMPLE_RATE = 48000
-const MAX_SECONDS = 600 // ponytail: fixed wall bound on the render window
+// ponytail: default safety bound on the render window, not a memory guard —
+// planRenderMemory/planMemory stay the real bound on retained taps.
+const DEFAULT_MAX_SECONDS = 7200
 const MAX_OUTPUT_BYTES = 512 * 1024 * 1024 // aggregate render memory budget (outputs + cache + delays)
 const YIELD_MS = 16 // yield by wall time (~16 ms), not block count: Windows setTimeout(0) costs ~1.5 ms
 
@@ -68,6 +76,12 @@ export interface BounceOptions {
   /** Non-finite output policy: "abort" throws NON_FINITE_AUDIO (default, legacy); "contain" zeroes the
    *  offending block, resets the device, records a finding and keeps rendering. */
   onNonFinite?: OnNonFinite
+  /** Render-window bound in seconds (default 7200). untilFrame may not exceed it;
+   *  planRenderMemory remains the real guard on in-memory retained taps. */
+  maxSeconds?: number
+  /** Output streams blockwise (disk/consumer) instead of retained RAM: the
+   *  retained-output budget then bounds fixed memory only, not the window. */
+  streamOutput?: boolean
 }
 
 function checkPlugins(score: Score, plugins?: PluginRuntimeOptions): void {
@@ -239,10 +253,15 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   if (!Number.isInteger(untilFrame) || untilFrame < 0)
     throw new RangeError(`untilFrame must be a non-negative integer, got ${String(untilFrame)}`)
   if (fromFrame > untilFrame) throw new RangeError(`fromFrame ${fromFrame} exceeds untilFrame ${untilFrame}`)
-  if (untilFrame > MAX_SECONDS * sampleRate)
-    throw new RangeError(`untilFrame ${untilFrame} exceeds the ${MAX_SECONDS}s bound`)
+  const maxSeconds = options.maxSeconds ?? DEFAULT_MAX_SECONDS
+  if (!Number.isFinite(maxSeconds) || maxSeconds <= 0)
+    throw new RangeError(`maxSeconds must be a finite number > 0, got ${String(maxSeconds)}`)
+  if (untilFrame > maxSeconds * sampleRate)
+    throw new RangeError(`untilFrame ${untilFrame} exceeds the ${maxSeconds}s maxSeconds bound`)
   const frames = untilFrame - fromFrame
-  if (frames * 8 > MAX_OUTPUT_BYTES)
+  // Retained-output budget: only retained paths pay it; streamOutput writes
+  // blocks past RAM, so planRenderMemory's fixed-memory check guards instead.
+  if (frames * 8 > MAX_OUTPUT_BYTES && !options.streamOutput)
     throw renderMemoryError(`output ${frames} frames exceeds the ${MAX_OUTPUT_BYTES / 1024 / 1024} MB stereo budget`)
 
   return {
@@ -2064,18 +2083,21 @@ export async function bouncePremaster(score: Score, options: BounceOptions = {})
   }
   // The full bounce's window (the limiter's tail may lengthen the default
   // untilFrame) plus the limiter lookahead of source beyond it, so the cached
-  // finish sees exactly the input the delivered limiter sees.
+  // finish sees exactly the input the delivered limiter sees. The lookahead
+  // flush is never silently dropped: it fits the maxSeconds bound or throws.
   const full = bouncePlan(score, { ...options, tap: "master" })
   const look = limiterLatencyFrames(resolveParams("stock.limiter", last!.params).lookaheadMs, full.sampleRate)
-  const extend = full.untilFrame + look <= MAX_SECONDS * full.sampleRate ? look : 0
+  const bound = (options.maxSeconds ?? DEFAULT_MAX_SECONDS) * full.sampleRate
+  if (full.untilFrame + look > bound)
+    throw new RangeError(`limiter lookahead (${look} frames) does not fit the ${options.maxSeconds ?? DEFAULT_MAX_SECONDS}s maxSeconds bound; raise maxSeconds or trim untilFrame`)
   const rendered = await bounceDetailed(stripped,
-    { ...options, tap: "master", fromFrame: full.fromFrame, untilFrame: full.untilFrame + extend }, ["master", "premaster"])
+    { ...options, tap: "master", fromFrame: full.fromFrame, untilFrame: full.untilFrame + look }, ["master", "premaster"])
   const n = full.frames
   const m = rendered.taps.get("master")!
   const p = rendered.taps.get("premaster")!
   return {
     channels: [m[0].subarray(0, n), m[1].subarray(0, n)],
-    ...(extend > 0 ? { continuation: [m[0].subarray(n), m[1].subarray(n)] as [Float32Array, Float32Array] } : {}),
+    ...(look > 0 ? { continuation: [m[0].subarray(n), m[1].subarray(n)] as [Float32Array, Float32Array] } : {}),
     premaster: [p[0].subarray(0, n), p[1].subarray(0, n)],
     plan: { ...rendered.plan, untilFrame: full.untilFrame, frames: n },
     telemetry: rendered.telemetry,
@@ -2420,6 +2442,62 @@ export async function bounceDetailed(
   for (const id of prep.tapIds) retained.set(id, [outL.get(id)!, outR.get(id)!])
   enforceRetainedLimiterCeiling(prep, retained)
   return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan, nonFinite }
+}
+
+export interface BounceToWavOptions extends BounceOptions {
+  /** Destination WAV file; created/truncated by this render. */
+  path: string
+  /** float32 (default) or pcm24. */
+  format?: WavFormat
+}
+
+export interface BounceToWavResult {
+  frames: number
+  sampleRate: number
+  /** Total file bytes: 44-byte header + frame-aligned data (+ word-align pad). */
+  bytes: number
+  plan: BouncePlan
+  telemetry: Record<string, DeviceTelemetry>
+  nonFinite: NonFiniteFinding[]
+  /** Per-tap metrics measured on the streamed window. Untrimmed: streamed
+   *  blocks cannot revisit the retained-window ceiling correction, so the
+   *  metrics describe the file exactly as written. */
+  metrics: Record<string, TapMetrics>
+}
+
+/** Streaming render to disk: every block goes straight to a StreamingWavWriter
+ *  while TapMetricsAccumulator measures each tap blockwise — no full-window
+ *  outL/outR arrays, so long renders (20+ minutes) stay inside MAX_OUTPUT_BYTES.
+ *  Unlike bounceDetailed, the delivered file carries no retained-window ceiling
+ *  trim; a torn render (abort/error) still leaves a valid partial WAV. */
+export async function bounceToWav(score: Score, options: BounceToWavOptions): Promise<BounceToWavResult> {
+  options.signal?.throwIfAborted()
+  const { path, format = "float32", ...rest } = options
+  const prep = prepareRender(score, { ...rest, streamOutput: true }, [], false, true)
+  const sr = prep.plan.sampleRate
+  // Untrimmed accumulators: no trim ceiling means no retained PCM (the
+  // streaming path cannot apply the localized ceiling correction anyway).
+  const accumulators = new Map<string, TapMetricsAccumulator>()
+  const accOf = (tap: string): TapMetricsAccumulator => {
+    let acc = accumulators.get(tap)
+    if (!acc) { acc = new TapMetricsAccumulator(sr); accumulators.set(tap, acc) }
+    return acc
+  }
+  const fd = openSync(path, "w")
+  const writer = new StreamingWavWriter(fd, 2, sr, format)
+  try {
+    const { telemetry, nonFinite } = await runRender(prep, (tap, channels) => {
+      writer.write(channels)
+      accOf(tap).push(channels)
+    })
+    const metrics: Record<string, TapMetrics> = {}
+    for (const id of prep.tapIds) metrics[id] = accOf(id).finish()
+    writer.close()
+    return { frames: writer.frames, sampleRate: sr, bytes: writer.bytes, plan: prep.plan, telemetry, nonFinite, metrics }
+  } catch (error) {
+    writer.close()
+    throw error
+  }
 }
 
 // ---- streaming per-tap metrics (mix) --------------------------------------
