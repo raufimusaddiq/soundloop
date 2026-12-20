@@ -1389,9 +1389,15 @@ async function runRender(
   const sr = basePlan.sampleRate
   const nonFinite: NonFiniteFinding[] = []
   const nonFiniteSeen = new Set<string>()
+  // Nodes that ever faulted under "contain": never commit their output/state to caches,
+  // so a later abort-mode render cannot replay a zeroed buffer instead of throwing.
+  const faultedNodes = new Set<string>()
+  const pending = new Map<string, [Float32Array, Float32Array]>()
   const nonFinitePolicy: NonFinitePolicy = {
     mode: options.onNonFinite ?? "abort",
     report(node, device, frame) {
+      faultedNodes.add(node)
+      pending.delete(node)
       const key = `${node}\u0000${device}`
       if (nonFiniteSeen.has(key) || nonFinite.length >= MAX_NON_FINITE_FINDINGS) return
       nonFiniteSeen.add(key)
@@ -1416,7 +1422,6 @@ async function runRender(
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
     const hits = new Map<string, [Float32Array, Float32Array]>()
-    const pending = new Map<string, [Float32Array, Float32Array]>()
     let budget = cache ? Math.max(0, cache.budget - cache.residentBytes) : 0
     for (const [id, key] of keys) {
       const hit = cache!.get(key)
@@ -1705,6 +1710,8 @@ async function runRender(
               R[f - blockStart] += a.right[f - a.start]!
             }
           }
+          // Incoming edges and audio-clip layers can carry non-finite samples too.
+          checkOutput(nonFinitePolicy, id, "input", blockStart, n, L, R)
           if (st.detSrc) {
             for (let i = 0; i < n; i++) {
               st.detL[i] = L[i]!
@@ -1787,6 +1794,11 @@ async function runRender(
               }
               processWithParamEvents(dev, left, right, ctx, paramEvents)
               checkOutput(nonFinitePolicy, id, pe.deviceId, blockStart, n, left, right, () => dev.reset?.())
+              if (dev === pe.dev && pe.aux) {
+                // Multi-out plugin auxiliary buses must stay finite independently of the main output.
+                for (const [, [auxL, auxR]] of pe.aux)
+                  checkOutput(nonFinitePolicy, id, pe.deviceId, blockStart, n, auxL, auxR, () => dev.reset?.())
+              }
               if (ctx.meter) {
                 sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values, chunkSamples)
               }
@@ -1822,20 +1834,24 @@ async function runRender(
           }
         }
         if (chunk !== undefined && chunkHit === undefined) {
-          chunk.pendingL!.set(L, blockStart - chunkStart)
-          chunk.pendingR!.set(R, blockStart - chunkStart)
+          if (!faultedNodes.has(id)) {
+            chunk.pendingL!.set(L, blockStart - chunkStart)
+            chunk.pendingR!.set(R, blockStart - chunkStart)
+          }
           if (chunkLast) {
-            const snapshots = st.pipeline.map((pe) => pe.dev.captureState!())
-            const tracks: BlockTelemetryTrack[] = []
-            for (const sample of chunk.samples?.values() ?? [])
-              tracks.push({
-                deviceId: sample.deviceId, type: sample.type, keys: sample.keys,
-                columns: sample.columns.map((column) => Float64Array.from(column)), blocks: sample.blocks,
+            if (!faultedNodes.has(id)) {
+              const snapshots = st.pipeline.map((pe) => pe.dev.captureState!())
+              const tracks: BlockTelemetryTrack[] = []
+              for (const sample of chunk.samples?.values() ?? [])
+                tracks.push({
+                  deviceId: sample.deviceId, type: sample.type, keys: sample.keys,
+                  columns: sample.columns.map((column) => Float64Array.from(column)), blocks: sample.blocks,
+                })
+              blockCache!.putState(chunk.prefixAfter, snapshots)
+              blockCache!.putBlock(chunk.prefixAfter, {
+                pair: [chunk.pendingL!, chunk.pendingR!], tracks, windowKey: blockWindowKey,
               })
-            blockCache!.putState(chunk.prefixAfter, snapshots)
-            blockCache!.putBlock(chunk.prefixAfter, {
-              pair: [chunk.pendingL!, chunk.pendingR!], tracks, windowKey: blockWindowKey,
-            })
+            }
             chunk.pendingL = undefined
             chunk.pendingR = undefined
             chunk.samples = undefined

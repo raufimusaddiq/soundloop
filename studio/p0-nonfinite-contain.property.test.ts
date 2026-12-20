@@ -5,8 +5,11 @@ import { expect } from "bun:test"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import { bounceDetailed } from "./bounce.ts"
+import { BlockCache } from "./block-cache.ts"
+import { audioKey } from "./audioclip.ts"
+import { StemCache } from "./cache.ts"
 import { createDevice } from "./devices.ts"
-import { STOCK_TYPES } from "./mixer.ts"
+import { CONVOLVER_PART, STOCK_TYPES } from "./mixer.ts"
 import { createDslDevice } from "./dsp/device.ts"
 import type { Score } from "./types.ts"
 
@@ -119,20 +122,121 @@ propTest("stock Device.reset clears poisoned state cleanly", { maxRuns: 3 }, pro
     }
   }))
 
-propTest("dsl device reset clears effect state and restores fixed controls", { maxRuns: 8 }, property(
+propTest("contain never poisons StemCache for a later abort render", { maxRuns: 4 }, property(
+  gen.int({ min: 1000, max: 1200 }), async frame => {
+    const cache = new StemCache()
+    const s = score(poisonSource(frame))
+    const contained = await bounceDetailed(s, { cache, untilFrame: UNTIL, onNonFinite: "contain" })
+    expect(contained.nonFinite).toEqual([{ node: "keys", device: "signal", frame }])
+    expect(allFinite(contained.channels)).toBe(true)
+
+    let thrown: unknown
+    try { await bounceDetailed(s, { cache, untilFrame: UNTIL }) } catch (error) { thrown = error }
+    expect((thrown as { code?: string })?.code).toBe("NON_FINITE_AUDIO")
+    expect((thrown as Error)?.message).toBe(`Non-finite left sample at frame ${frame} on node keys, device signal`)
+  }))
+
+propTest("contain never poisons BlockCache for a later abort render", { maxRuns: 4 }, property(
+  gen.int({ min: 1, max: 180 }), async badFrame => {
+    const asset = "b".repeat(64)
+    const left = new Float32Array(1024)
+    const right = new Float32Array(1024)
+    for (let i = 0; i < 1024; i++) {
+      left[i] = 0.1 * Math.sin(i * 0.1)
+      right[i] = 0.1 * Math.cos(i * 0.1)
+    }
+    left[badFrame] = NaN
+    const samples = new Map([[audioKey(asset), [left, right] as [Float32Array, Float32Array]]])
+    const s: Score = {
+      version: 1, bpm: 120, patterns: [],
+      tracks: [{ id: "a", name: "A", clips: [], audioClips: [{ id: "clip", asset, anchor: { frame: 0 } }] }],
+      devices: [{ id: "g", type: "stock.gain", params: { trimDb: 0 } }],
+      chains: [{ id: "ch", owner: "a", order: ["g"] }],
+    }
+    const blockCache = new BlockCache(16 * 1024 * 1024)
+    const contained = await bounceDetailed(s, {
+      untilFrame: 1024, samples, blockCache, onNonFinite: "contain",
+    })
+    expect(contained.nonFinite).toEqual([{ node: "a", device: "input", frame: badFrame }])
+    expect(allFinite(contained.channels)).toBe(true)
+    expect(blockCache.stats.cachedBlocks).toBe(0)
+    expect(blockCache.stats.cachedStates).toBe(0)
+
+    let thrown: unknown
+    try { await bounceDetailed(s, { untilFrame: 1024, samples, blockCache }) } catch (error) { thrown = error }
+    expect((thrown as { code?: string })?.code).toBe("NON_FINITE_AUDIO")
+    expect((thrown as Error)?.message).toBe(`Non-finite left sample at frame ${badFrame} on node a, device input`)
+  }))
+
+propTest("stock.multiband processes normal audio after reset (coefficients rebuilt)", { maxRuns: 4 }, property(
+  gen.int({ min: 100, max: 2000 }), hz => {
+    const params = { bands: "3", band1ThresholdDb: -24, band2ThresholdDb: -24, band3ThresholdDb: -24 }
+    const dev = createDevice("stock.multiband", params, SR)
+    const fresh = createDevice("stock.multiband", params, SR)
+    try {
+      const warmL = new Float32Array(2048), warmR = new Float32Array(2048)
+      warmL.fill(NaN); warmR.fill(Infinity)
+      dev.process(warmL, warmR)
+      dev.reset!()
+      const inL = new Float32Array(2048), inR = new Float32Array(2048)
+      for (let i = 0; i < 2048; i++) {
+        inL[i] = 0.4 * Math.sin((2 * Math.PI * hz * i) / SR)
+        inR[i] = 0.4 * Math.cos((2 * Math.PI * hz * i) / SR)
+      }
+      const gotL = inL.slice(), gotR = inR.slice()
+      const refL = inL.slice(), refR = inR.slice()
+      dev.process(gotL, gotR)
+      fresh.process(refL, refR)
+      expect(allFinite([gotL, gotR])).toBe(true)
+      expect(Array.from(gotL)).toEqual(Array.from(refL))
+      expect(Array.from(gotR)).toEqual(Array.from(refR))
+      let peak = 0
+      for (let i = 0; i < gotL.length; i++) peak = Math.max(peak, Math.abs(gotL[i]!))
+      expect(peak).toBeGreaterThan(0.05)
+    } finally {
+      dev.dispose?.()
+      fresh.dispose?.()
+    }
+  }))
+
+propTest("stock.convolver propagates non-finite wet output and reset clears it", { maxRuns: 4 }, property(
+  gen.int({ min: 0, max: 1 }), kernelPick => {
+    const kernels = kernelPick === 0 ? "wasm" as const : "ts" as const
+    const ir = Float32Array.from([1, -1])
+    const dev = createDevice("stock.convolver", { mix: 1, preDelayMs: 0, width: 0 }, SR, {
+      irChannels: [ir, ir], kernels,
+    })
+    try {
+      const n = CONVOLVER_PART + 32
+      const badL = new Float32Array(n), badR = new Float32Array(n)
+      badL[0] = NaN
+      dev.process(badL, badR)
+      expect(Array.from(badL.subarray(CONVOLVER_PART)).some(v => !Number.isFinite(v))).toBe(true)
+      dev.reset!()
+      const outL = new Float32Array(n), outR = new Float32Array(n)
+      dev.process(outL, outR)
+      expect(allFinite([outL, outR])).toBe(true)
+    } finally {
+      dev.dispose?.()
+    }
+  }))
+
+propTest("dsl device reset clears effect state and preserves tables, sr and params", { maxRuns: 8 }, property(
   gen.int({ min: 1, max: 512 }), frames => {
     const dev = createDslDevice({
-      source: `const params = { gain: { default: 1, min: 0, max: 2 } }
+      source: `const tables = { st: [0, 1, 0, -1] }
+const params = { gain: { default: 1, min: 0, max: 2 } }
 const state = { x: 0 }
-function process(inL, inR, p, s, d, ctx) {
+function process(inL, inR, p, s, d, ctx, t) {
   s.x = s.x + 1
-  return [s.x * p.gain, inR]
+  return [readTable(t.st, 0.25) * p.gain + ctx.sr / 1e9, s.x * p.gain]
 }`,
     }, SR)
     dev.setParam("gain", 0.5)
     const aL = new Float32Array(frames), aR = new Float32Array(frames)
     dev.process(aL, aR)
-    expect(aL[frames - 1]).toBeCloseTo(frames * 0.5, 5)
+    expect(aL[frames - 1]).toBeCloseTo(0.5 + SR / 1e9, 5)
+    expect(aR[frames - 1]).toBeCloseTo(frames * 0.5, 5)
     dev.reset()
     const bL = new Float32Array(frames), bR = new Float32Array(frames)
     dev.process(bL, bR)

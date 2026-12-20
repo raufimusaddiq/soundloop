@@ -2199,9 +2199,7 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
         inL[fill] = xL; inR[fill] = xR; fill++
         const wp = wetPos % PART
         wetPos++
-        let wL = wetL[wp]!, wR = wetR[wp]!
-        if (!Number.isFinite(wL)) wL = 0
-        if (!Number.isFinite(wR)) wR = 0
+        const wL = wetL[wp]!, wR = wetR[wp]!
         const m = (wL + wR) / 2, s = ((wL - wR) / 2) * width
         const oL = (dryL * (1 - mix) + mix * (m + s)) * outG
         const oR = (dryR * (1 - mix) + mix * (m - s)) * outG

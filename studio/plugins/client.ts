@@ -418,7 +418,7 @@ export class PluginWorker {
 
   /** Load a discovered native preset via CLAP_EXT_PRESET_LOAD `from_location`. */
   loadPreset(p: { kind?: number; location?: string; loadKey: string }): void {
-    this.call("load_preset", { kind: p.kind ?? 1, location: p.location, loadKey: p.loadKey })
+    this.call("load_preset", { kind: p.kind ?? 1, location: p.location, loadKey: p.loadKey }, undefined, this.startupTimeoutMs)
   }
 
   private removeStateDir(): void {
@@ -446,7 +446,7 @@ export class PluginWorker {
     const bytes = Buffer.byteLength(state, "base64")
     if (bytes > STATE_MAX_BYTES) this.fail("STATE_TOO_LARGE", `plugin state ${bytes} bytes exceeds ${STATE_MAX_BYTES}`)
     if (bytes <= STATE_INLINE_MAX) {
-      this.call("load_state", { state })
+      this.call("load_state", { state }, undefined, this.startupTimeoutMs)
     } else {
       mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       const name = `load-${this.stateSeq++}.bin`

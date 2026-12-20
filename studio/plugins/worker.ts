@@ -393,8 +393,8 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
   const reqStartMs = Date.now()
   const sentLo = Atomics.load(ctrl, C_SENT_AT) >>> 0
   const sinceSend = sentLo === 0 ? 0 : (((reqStartMs >>> 0) - sentLo) >>> 0)
-  // State ops can move up to 64 MiB through a temp file: startup-sized budget.
-  const baseTimeout = (op === "init" || op === "activate" || op === "save_state" || op === "load_state")
+  // State/preset ops can move up to 64 MiB through a temp file: startup-sized budget.
+  const baseTimeout = (op === "init" || op === "activate" || op === "save_state" || op === "load_state" || op === "load_preset")
     ? (wd.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS)
     : wd.timeoutMs
   const requestTimeoutMs = Math.max(1, baseTimeout - Math.min(sinceSend, baseTimeout - 1))
