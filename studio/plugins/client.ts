@@ -49,6 +49,8 @@ export interface PluginWorkerOptions {
   timeoutMs?: number
   startupTimeoutMs?: number
   trustedRoots?: string[]
+  /** Opt-in shared-memory audio transport between worker and host child (pipe fallback when unavailable). */
+  useShm?: boolean
   /** Max ms a worker thread may take to start serving, measured from construction (default 10000). */
   workerBootMs?: number
   /** Max ms a started worker may show no heartbeat while a request is in flight (default 5000). */
@@ -117,6 +119,7 @@ export class PluginWorker {
       workerData: {
         sab: this.bridge.sab, hostPath, timeoutMs: this.timeoutMs,
         startupTimeoutMs: this.startupTimeoutMs, trustedRoots: opts.trustedRoots, stateDir: this.stateDir,
+        useShm: opts.useShm ?? process.env.SOUNDLOOP_PLUGIN_SHM === "1",
       },
     })
     try { this.worker.unref() } catch { /* older Bun */ }
@@ -543,6 +546,7 @@ export interface PluginDeviceOptions {
   hostPath?: string
   timeoutMs?: number
   startupTimeoutMs?: number
+  useShm?: boolean
   maxBlockFrames?: number
   state?: string
   inventory?: Inventory
@@ -626,6 +630,7 @@ export function createPluginDevice(
     timeoutMs: opts.timeoutMs ?? 2000,
     startupTimeoutMs: opts.startupTimeoutMs,
     trustedRoots: opts.trustedRoots ?? [dirname(verified.path)],
+    useShm: opts.useShm,
   })
   let disposed = false
   try {
