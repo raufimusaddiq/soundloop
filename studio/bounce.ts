@@ -23,7 +23,7 @@ import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
-import { kWeightingCoefficients, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
+import { kWeightingCoefficients, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_AHEAD, TRUE_PEAK_BEHIND, TRUE_PEAK_GAIN_BOUND, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
 import { renderTempo, barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
 import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type OnNonFinite, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
@@ -2059,23 +2059,13 @@ function applyLimiterStage(l: Float32Array, r: Float32Array, sr: number, gainDb:
 }
 function clampNum(v: number, lo: number, hi: number): number { return Math.min(hi, Math.max(lo, v)) }
 
-/** TPDF dither for PCM export (16/24-bit). Deterministic LCG. */
-export function ditherTpdf(channels: [Float32Array, Float32Array], bits: 16 | 24 = 24): void {
-  let seed = 0x12345678
-  const rnd = (): number => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296 }
-  const step = 1 / (2 ** (bits - 1))
-  for (const ch of channels) for (let i = 0; i < ch.length; i++) {
-    const d = (rnd() + rnd() - 1) * step
-    ch[i] = clampNum(ch[i]! + d, -1, 1 - step)
-  }
-}
-
 export interface MasterFinishResult {
   channels: [Float32Array, Float32Array]
   maxGainReductionDb: number
   meanGainReductionDb: number
   latencyFrames: number
-  /** Retained-window ceiling trim applied after the limiter (1 = none), as bounceDetailed does. */
+  /** Peak (minimum) gain applied by the localized ceiling trim after the
+   *  limiter (1 = none): the trim dips only offending true-peak windows. */
   trimGain: number
   /** Per-window gain reduction (see dynamics.ts), aligned to the premaster timeline. */
   windows?: DynamicsTelemetry
@@ -2112,8 +2102,7 @@ export function masterFinish(premaster: [Float32Array, Float32Array], sr: number
   const outL = l.slice(latencyFrames, latencyFrames + frames), outR = r.slice(latencyFrames, latencyFrames + frames)
   let trimGain = 1
   if ((opts.retainedTrim ?? true) && latencyFrames >= 1 && frames > 0) {
-    trimGain = windowGain(truePeakAmplitude([outL, outR]), opts.ceilingDbtp)
-    if (trimGain !== 1) for (let i = 0; i < frames; i++) { outL[i] *= trimGain; outR[i] *= trimGain }
+    trimGain = localCeilingTrim([outL, outR], sr, opts.ceilingDbtp).trimGain
   }
   return { channels: [outL, outR], maxGainReductionDb: gr.maxGrDb, meanGainReductionDb: gr.meanGrDb, latencyFrames, trimGain,
     ...(windows ? { windows: windows.toJSON() } : {}) }
@@ -2145,10 +2134,140 @@ function windowGain(peak: number, ceilingDb?: number): number {
     : 1
 }
 
+/** Attack/release half-width of the localized ceiling-trim ramp (~5 ms). */
+const TRIM_RAMP_MS = 5
+
+/** Fills `need[c]` (meter centre c, 0..n inclusive — the meter zero-pads both
+ *  ends, so a centre past the last sample can be the offender) with
+ *  target / localPeak(c) wherever the 4x-interpolated peak exceeds `target`.
+ *  Centres whose 32-sample window cannot reach target are skipped with the
+ *  same l1 bound the streaming meter uses, so the exact FIR only runs for
+ *  candidate centres. */
+function offenderNeed(x: Float32Array, target: number, need: Float32Array): void {
+  const n = x.length
+  const T = TRUE_PEAK_TAPS, B = TRUE_PEAK_BEHIND
+  const p1 = TRUE_PEAK_PHASES[1]!, p2 = TRUE_PEAK_PHASES[2]!, p3 = TRUE_PEAK_PHASES[3]!
+  const bound = TRUE_PEAK_GAIN_BOUND
+  // Aligned block maxima of |x|: a conservative window maximum for the skip.
+  const nb = Math.ceil(n / T)
+  const bmax = new Float32Array(nb)
+  for (let b = 0; b < nb; b++) {
+    let m = 0
+    const end = Math.min(n, (b + 1) * T)
+    for (let i = b * T; i < end; i++) { const a = Math.abs(x[i]!); if (a > m) m = a }
+    bmax[b] = m
+  }
+  for (let c = 0; c <= n; c++) {
+    const lo = Math.max(0, c - B), hi = Math.min(n - 1, c + T - 1 - B)
+    let wmax = 0
+    if (lo <= hi) for (let b = Math.floor(lo / T); b <= Math.floor(hi / T); b++) if (bmax[b]! > wmax) wmax = bmax[b]!
+    if (wmax * bound <= target) continue
+    let y1 = 0, y2 = 0, y3 = 0
+    for (let j = 0; j < T; j++) {
+      const idx = c + j - B
+      const v = idx < 0 || idx >= n ? 0 : x[idx]!
+      y1 += p1[j]! * v; y2 += p2[j]! * v; y3 += p3[j]! * v
+    }
+    let peak = c < n ? Math.abs(x[c]!) : 0
+    const a1 = y1 < 0 ? -y1 : y1, a2 = y2 < 0 ? -y2 : y2, a3 = y3 < 0 ? -y3 : y3
+    if (a1 > peak) peak = a1
+    if (a2 > peak) peak = a2
+    if (a3 > peak) peak = a3
+    if (peak > target) need[c] = Math.min(need[c]!, target / peak)
+  }
+}
+
+/** Localized ceiling trim for a retained window: instead of scaling the whole
+ *  file by one scalar (which drags integrated LUFS for a single residual
+ *  overshoot), attenuates only each offending true-peak window down to the
+ *  ceiling through a ~5 ms raised-cosine gain envelope, leaving the rest of
+ *  the programme at unity. Each dip's plateau covers the full 4x FIR support
+ *  of its offending centres, so those centres scale by exactly the gain they
+ *  need; runs whose ramps touch or overlap merge into one clean dip. A
+ *  bounded whole-file scalar fallback re-applies while the measured true peak
+ *  is still above target, so compliance is guaranteed even where ramp-edge
+ *  cancellation defeats the envelope. Mutates `ch` in place; returns the
+ *  per-sample gains applied (all <= 1, 1 = untouched) and their minimum (the
+ *  trim gain, 1 = none). */
+export function localCeilingTrim(
+  ch: [Float32Array, Float32Array], sr: number, ceilingDb: number,
+): { gain: Float32Array; trimGain: number } {
+  const n = ch[0].length
+  const gain = new Float32Array(n).fill(1)
+  if (n === 0) return { gain, trimGain: 1 }
+  // Trigger and landing level match windowGain: trim when the window peak is
+  // above the ceiling, and bring offending centres to db(ceiling - 0.001)
+  // (headroom for Float32 rounding).
+  const trigger = db(ceilingDb)
+  const target = db(ceilingDb - 0.001)
+  if (truePeakAmplitude(ch) <= trigger) return { gain, trimGain: 1 }
+  // 1. Required gain per meter centre, worst channel.
+  const need = new Float32Array(n + 1).fill(1)
+  for (const x of ch) offenderNeed(x, target, need)
+  // 2. Contiguous offender runs -> dips covering the runs' FIR support.
+  const runs: { lo: number; hi: number; gain: number }[] = []
+  let c = 0
+  while (c <= n) {
+    if (need[c]! >= 1) { c++; continue }
+    const lo = c
+    let gm = need[c]!
+    while (c <= n && need[c]! < 1) { if (need[c]! < gm) gm = need[c]!; c++ }
+    runs.push({ lo, hi: c - 1, gain: gm })
+  }
+  const span = (r: { lo: number; hi: number }): [number, number] =>
+    [Math.max(0, r.lo - TRUE_PEAK_BEHIND), Math.min(n - 1, r.hi + TRUE_PEAK_AHEAD)]
+  const ramp = Math.max(1, Math.round((TRIM_RAMP_MS * sr) / 1000))
+  // Merge runs whose ramp spans touch or overlap (overlapping/adjacent
+  // offender windows become one dip).
+  const merged: { lo: number; hi: number; gain: number }[] = []
+  for (const r of runs) {
+    const last = merged[merged.length - 1]
+    if (last) {
+      const [, lb] = span(last)
+      const [a] = span(r)
+      if (a - ramp <= lb + ramp) {
+        last.hi = Math.max(last.hi, r.hi)
+        last.gain = Math.min(last.gain, r.gain)
+        continue
+      }
+    }
+    merged.push({ ...r })
+  }
+  // 3. Paint the envelope: plateau at the dip's required gain, raised-cosine
+  //    attack/release over `ramp` samples (C1 at both ends — no steps).
+  let trimGain = 1
+  for (const r of merged) {
+    const [a, b] = span(r)
+    const at = Math.max(0, a - ramp)
+    const rel = Math.min(n - 1, b + ramp)
+    for (let i = a; i <= b; i++) gain[i] = r.gain
+    for (let i = at; i < a; i++)
+      gain[i] = 1 - (1 - r.gain) * (0.5 - 0.5 * Math.cos((Math.PI * (i - at)) / ramp))
+    for (let i = b + 1; i <= rel; i++)
+      gain[i] = r.gain + (1 - r.gain) * (0.5 - 0.5 * Math.cos((Math.PI * (i - b)) / ramp))
+    if (r.gain < trimGain) trimGain = r.gain
+  }
+  // 4. Apply, then the bounded scalar fallback: ramp-edge cancellation can
+  //    leave residual overshoot, so re-scale the whole window while the
+  //    measured peak is still above target (and fold it into `gain`).
+  for (const x of ch) for (let i = 0; i < n; i++) x[i] = x[i]! * gain[i]!
+  let tp = truePeakAmplitude(ch)
+  for (let k = 0; k < 3 && tp > target; k++) {
+    const s = windowGain(tp, ceilingDb)
+    for (const x of ch) for (let i = 0; i < n; i++) x[i] = x[i]! * s
+    for (let i = 0; i < n; i++) gain[i] = gain[i]! * s
+    if (s < trimGain) trimGain = s
+    tp = truePeakAmplitude(ch)
+  }
+  return { gain, trimGain }
+}
+
 /** The master limiter sees source audio past untilFrame, while delivery meters
  *  zero-pad the finished window; correct only the delivery master's retained
- *  window so its measured true peak stays under the final limiter ceiling.
- *  Every other tap keeps its unmodified contribution. */
+ *  window so its measured true peak stays under the final limiter ceiling —
+ *  through a localized ~5 ms envelope around each offending window, leaving
+ *  the rest of the programme at unity. Every other tap keeps its unmodified
+ *  contribution. */
 function enforceRetainedLimiterCeiling(
   prep: RenderPrep,
   retained: Map<string, [Float32Array, Float32Array]>,
@@ -2158,9 +2277,7 @@ function enforceRetainedLimiterCeiling(
     if (ceilingDb === undefined) continue
     const channels = retained.get(id)
     if (!channels || channels[0].length === 0) continue
-    const gain = windowGain(truePeakAmplitude(channels), ceilingDb)
-    if (gain === 1) continue
-    for (const ch of channels) for (let i = 0; i < ch.length; i++) ch[i] *= gain
+    localCeilingTrim(channels, prep.basePlan.sampleRate, ceilingDb)
   }
 }
 
