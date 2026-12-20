@@ -152,6 +152,51 @@ describe("P0 voice cap", () => {
     }
   })
 
+  test("R2-1/R2-2 legato, chokeGroup and dead-voice pruning are block-invariant", () => {
+    const runCustom = (type: string, params: Record<string, number | string>, evs: DeviceEvent[], frames: number, bs: number) => {
+      const dev = createDevice(type, params, SR)
+      const l = new Float32Array(frames), r = new Float32Array(frames)
+      for (let o = 0; o < frames; o += bs) {
+        const n = Math.min(bs, frames - o)
+        const block = evs.filter(e => e.offset >= o && e.offset < o + n).map(e => ({ ...e, offset: e.offset - o }))
+        dev.process(l.subarray(o, o + n), r.subarray(o, o + n), type === "stock.sampler" ? { events: block, sample: [sample, sample] } : { events: block })
+      }
+      dev.dispose?.()
+      return { dev, l, r }
+    }
+    // Legato mid-block: dur 150, legato at 100 (R2-1 double-count bug).
+    const legEvs: DeviceEvent[] = [
+      { offset: 0, pitch: 60, velocity: 100, durationFrames: 150 } as DeviceEvent,
+      { offset: 100, pitch: 67, velocity: 100, durationFrames: 1000, legato: true } as DeviceEvent,
+    ]
+    const la = runCustom("stock.synth", { waveform: "saw", attackS: 0.005, decayS: 0.1, sustain: 0.9, releaseS: 0.1, cutoffHz: 4000 }, legEvs, 1024, 100)
+    const lb = runCustom("stock.synth", { waveform: "saw", attackS: 0.005, decayS: 0.1, sustain: 0.9, releaseS: 0.1, cutoffHz: 4000 }, legEvs, 1024, 256)
+    expect(maxDiff(la.l, lb.l), "legato bs100v256").toBe(0)
+    // ChokeGroup mid-block on sampler.
+    const chEvs: DeviceEvent[] = [
+      { offset: 0, pitch: 60, velocity: 100, durationFrames: 2000 } as DeviceEvent,
+      { offset: 100, pitch: 62, velocity: 100, durationFrames: 2000 } as DeviceEvent,
+    ]
+    const ca = runCustom("stock.sampler", { chokeGroup: 1, rootPitch: 60 }, chEvs, 1024, 100)
+    const cb = runCustom("stock.sampler", { chokeGroup: 1, rootPitch: 60 }, chEvs, 1024, 256)
+    expect(maxDiff(ca.l, cb.l), "choke bs100v256").toBe(0)
+    // R2-2: short note dies at 10, next at 100 with cap 1 must not steal the corpse.
+    for (const type of ["stock.synth", "stock.sampler"]) {
+      const evs: DeviceEvent[] = [
+        { offset: 0, pitch: 60, velocity: 100, durationFrames: 10 } as DeviceEvent,
+        { offset: 100, pitch: 62, velocity: 100, durationFrames: 900 } as DeviceEvent,
+      ]
+      const pp: Record<string, number | string> = type === "stock.sampler"
+        ? { maxVoices: 1, releaseMs: 0 }
+        : { maxVoices: 1, waveform: "sine", attackS: 0, decayS: 0.001, sustain: 1, releaseS: 0.0001 }
+      const a2 = runCustom(type, pp, evs, 1024, 64)
+      const b2 = runCustom(type, pp, evs, 1024, 256)
+      expect(a2.dev.telemetry().voiceSteals ?? 0, `${type} bs64 steals`).toBe(0)
+      expect(b2.dev.telemetry().voiceSteals ?? 0, `${type} bs256 steals`).toBe(0)
+      expect(maxDiff(a2.l, b2.l), `${type} prune maxDiff`).toBe(0)
+    }
+  })
+
   test("drum/sampler stealing is block-size invariant", () => {
     const hits: Hit[] = [
       { at: 0, pitch: 60, velocity: 100, dur: 3000 },

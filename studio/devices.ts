@@ -57,6 +57,18 @@ export interface PitchBendEvent { offset: number; pitchBend: number }
 export type DeviceEvent = NoteEvent | CcEvent | PitchBendEvent | NoteExpressionEvent
 /** Type guard for note events (stock DSP and DSL voices are note-driven). */
 export const isNoteEvent = (ev: DeviceEvent): ev is NoteEvent => "pitch" in ev
+/** Note events sorted by offset (copies only when out of order, else the input). */
+const sortedNoteEvents = (events: DeviceEvent[] | undefined): NoteEvent[] => {
+  const out: NoteEvent[] = []
+  let sorted = true, prev = -Infinity
+  for (const ev of events ?? []) {
+    if (!isNoteEvent(ev)) continue
+    if (ev.offset < prev) sorted = false
+    prev = ev.offset
+    out.push(ev)
+  }
+  return sorted ? out : out.sort((a, b) => a.offset - b.offset)
+}
 /** Timed parameter change; `offset` is frames from block start (applied before that sample). */
 export interface ParamEvent { offset: number; parameter: string; value: number }
 /** Musical transport block metadata: song position derived from the render timeline. */
@@ -1009,6 +1021,9 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
     const fc = clamp(20000 * 10 ** (-dampingDb / 20), 200, 20000)
     return dampingDb <= 0 ? 1 : clamp(1 - Math.exp((-2 * Math.PI * fc) / sr), 0.001, 1)
   }
+  // Static engagement settles at t=0; live 20000 -> target automation ramps below.
+  { const initHiCut = clamp(num(p, "highCutHz", 20000), 1000, 20000)
+    if (initHiCut < 20000) { hiCutHz = initHiCut; hiCut[0].set("lp", initHiCut, 0.707, 0, sr); hiCut[1].set("lp", initHiCut, 0.707, 0, sr) } }
   return {
     id: "stock.reverb", type: "stock.reverb", params: p, latency: 0, // pre-delay and tail are musical
     reset() {
@@ -1031,13 +1046,10 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
       // filtered and raw output, or resuming stale state, would click.
       const trackHiCut = highCut < 20000 || hiCutHz !== -1
       if (trackHiCut && highCut !== hiCutHz) {
-        const firstEngage = hiCutHz === -1
-        // First engagement from the 20000 default ramps over fHiCut in processWithParamEvents
-        // automation; a static build-time engagement snaps (bit-identical legacy path).
-        const frames = firstEngage ? (options.smooth === "none" ? 0 : fHiCut) : fHiCut
+        // Live engagement from 20000 ramps over fHiCut (build-time init snaps above).
         hiCutHz = highCut
-        hiCut[0].setSmoothed("lp", highCut, 0.707, 0, sr, frames)
-        hiCut[1].setSmoothed("lp", highCut, 0.707, 0, sr, frames)
+        hiCut[0].setSmoothed("lp", highCut, 0.707, 0, sr, fHiCut)
+        hiCut[1].setSmoothed("lp", highCut, 0.707, 0, sr, fHiCut)
       }
       smMix.setTarget(clamp(num(p, "mix", 1), 0, 1), fMix)
       smWidth.setTarget(clamp(num(p, "width", 1), 0, 2), fWidth)
@@ -1731,9 +1743,11 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           v.lastL = outL; v.lastR = outR
           l[i] += outL; r[i] += outR
           }
-          v.age = age; v.start = 0; v.pend.length = 0; v.pi = 0
+          v.age = age; v.start = 0
+          if (v.pi > 0) { v.pend = v.pend.slice(v.pi); v.pi = 0 }
         }
         for (let i = a; i < b; i++) declick.apply(frame, i, l, r)
+        pruneDead()
       }
       const spawnSynth = (ev: NoteEvent): void => {
         const start = Math.round(ev.offset)
@@ -1768,7 +1782,7 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         if (ev.legato) {
           for (let k = voices.length - 1; k >= 0; k--) {
             const pv = voices[k]!
-            const pvAge = pv.age + start - pv.start
+            const pvAge = pv.age
             if (pvAge < pv.dur) { legatoFrom = pv; pv.dur = Math.max(0, pvAge); pv.rF = Math.min(pv.rF, 0.005 * sr); pv.life = pv.dur + pv.rF; break }
           }
         }
@@ -1803,12 +1817,20 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         lastHz = f0
       }
       let cur = 0
+      const segEvs: DeviceEvent[] = []
+      let segSorted = true, segPrev = -Infinity
       for (const ev of ctx.events ?? []) {
         if (!isNoteEvent(ev) && !("expr" in ev)) continue
+        if (ev.offset < segPrev) segSorted = false
+        segPrev = ev.offset
+        segEvs.push(ev)
+      }
+      if (!segSorted) segEvs.sort((a, b) => a.offset - b.offset)
+      for (const ev of segEvs) {
         const off = Math.max(0, Math.min(l.length, Math.round(ev.offset)))
         if (off > cur) { render(cur, off); cur = off }
         if (isNoteEvent(ev)) spawnSynth(ev)
-        else applyExpr(ev)
+        else if ("expr" in ev) applyExpr(ev)
       }
       render(cur, l.length)
       pruneDead()
@@ -1928,10 +1950,11 @@ const drumDevice = (p: Params, sr: number): Built => {
         v.age = age; v.start = 0
       }
       for (let i = a; i < b; i++) declick.apply(frame, i, l, r)
+      voices = voices.filter((v) => v.age < v.life)
       }
       let cur = 0
-      for (const ev of ctx.events ?? []) {
-        if (!isNoteEvent(ev)) continue
+      const evs = sortedNoteEvents(ctx.events)
+      for (const ev of evs) {
         const off = Math.max(0, Math.min(l.length, Math.round(ev.offset)))
         if (off > cur) { render(cur, off); cur = off }
         spawnDrum(ev)
@@ -1994,7 +2017,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
         const start = Math.round(ev.offset)
         if (start >= l.length) return
         if (group > 0) for (const w of voices)
-          w.life = Math.min(w.life, w.age + Math.max(0, start - w.start))
+          w.life = Math.min(w.life, w.age)
         const age = Math.max(0, -start)
         const speed = 2 ** ((clamp(ev.pitch, 0, 127) - rootPitch + tuningSt) / 12)
         const vel = clamp(ev.velocity, 1, 127) / 127
@@ -2048,8 +2071,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
         // No sample: in-flight voices age by the whole block; new spawns discarded.
         for (const v of voices.slice(0, n0)) v.age += l.length
         let cur = 0
-        for (const ev of ctx.events ?? []) {
-          if (!isNoteEvent(ev)) continue
+        for (const ev of sortedNoteEvents(ctx.events)) {
           const off = Math.max(0, Math.min(l.length, Math.round(ev.offset)))
           if (off > cur) { for (let i = cur; i < off; i++) declick.apply(frame, i, l, r); cur = off }
           spawnSampler(ev)
@@ -2109,10 +2131,11 @@ const samplerDevice = (p: Params, sr: number): Built => {
         v.age = age; v.start = 0
       }
       for (let i = a; i < b; i++) declick.apply(frame, i, l, r)
+      voices = voices.filter((v) => v.age < v.life)
       }
       let cur = 0
-      for (const ev of ctx.events ?? []) {
-        if (!isNoteEvent(ev)) continue
+      const evs = sortedNoteEvents(ctx.events)
+      for (const ev of evs) {
         const off = Math.max(0, Math.min(l.length, Math.round(ev.offset)))
         if (off > cur) { render(cur, off); cur = off }
         spawnSampler(ev)

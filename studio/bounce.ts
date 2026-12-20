@@ -997,13 +997,14 @@ function estimateSampleBytes(samples: Map<string, [Float32Array, Float32Array]> 
   return bytes
 }
 
-/** Per-tap residency: two channel rings, FFT input windows and block powers. */
-function estimateTapMetricsBytes(tapCount: number, sr: number, frames: number): number {
+/** Per-tap residency: two channel rings, FFT input windows and block powers.
+ *  Trimmed taps also retain a full stereo window (frames*8 bytes each). */
+function estimateTapMetricsBytes(tapCount: number, sr: number, frames: number, trimmedTapCount = 0): number {
   if (tapCount <= 0) return 0
   const lufsBlock = Math.max(1, Math.floor(0.4 * sr))
   const lufsHop = Math.max(1, Math.floor(lufsBlock / 4))
   const powers = frames >= lufsBlock ? Math.floor((frames - lufsBlock) / lufsHop) + 1 : 0
-  return tapCount * (2 * (TRUE_PEAK_TAPS * 4 + lufsBlock * 8 + TONE_WIN * 4) + powers * 8)
+  return tapCount * (2 * (TRUE_PEAK_TAPS * 4 + lufsBlock * 8 + TONE_WIN * 4) + powers * 8) + trimmedTapCount * frames * 8
 }
 
 function delayTimeMs(value: unknown, bpm: number): number {
@@ -1111,6 +1112,7 @@ function planMemory(
   blockCacheNodes = 0,
   blockCacheInserts = 0,
   syncBpm = plan.bpm,
+  trimmedTapCount = 0,
 ): RenderMemoryPlan {
   const perTapBytes = plan.frames * 8
   const cacheResidentBytes = cache?.residentBytes ?? 0
@@ -1126,7 +1128,7 @@ function planMemory(
   const delayBytes = estimateDelayBytes(graph, plan.sampleRate)
   const stateBytes = graph.nodes.length * BLOCK_FRAMES * 4 * 8
   const sampleBytes = estimateSampleBytes(samples)
-  const streamBytes = streamMetrics ? estimateTapMetricsBytes(tapIds.length, plan.sampleRate, plan.frames) : 0
+  const streamBytes = streamMetrics ? estimateTapMetricsBytes(tapIds.length, plan.sampleRate, plan.frames, trimmedTapCount) : 0
   const devices = estimateDeviceMemory(graph, plan.sampleRate, syncBpm, plugins)
   // Per-window dynamics telemetry: a few bytes per window for every compressor/limiter insert.
   const dynamicsDevices = graph.nodes.reduce((n, node) => n + node.inserts.filter(gd => gd.type === "stock.compressor" || gd.type === "stock.limiter").length, 0)
@@ -1269,6 +1271,7 @@ function prepareRender(
   const memoryFor = (bc: BlockCache | undefined): RenderMemoryPlan => planMemory(
     graph, plan, tapIds, end, keys, options.cache, pluginOpts, retainTaps, options.samples, streamMetrics, bc,
     blockCacheNodes, blockCacheInserts, syncBpm,
+    streamMetrics && tapIds.includes("master") && graph.nodes.some((n) => n.id === "master" && n.live && n.inserts[n.inserts.length - 1]?.type === "stock.limiter") ? 1 : 0,
   )
   const bypassBlockCache = (bc: BlockCache): RenderMemoryPlan => {
     const fallback = memoryFor(undefined)
@@ -2383,7 +2386,7 @@ export class TapMetricsAccumulator {
   private retained: Float32Array[] | undefined
   private retainedFill = 0
 
-  constructor(sampleRate = 48000, trimCeilingDb?: number) {
+  constructor(sampleRate = 48000, trimCeilingDb?: number, retainFrames = 0) {
     if (typeof sampleRate !== "number" || !Number.isFinite(sampleRate) || sampleRate <= 0)
       throw new TypeError(`sampleRate must be a finite number > 0, got ${String(sampleRate)}`)
     this.sampleRate = sampleRate
@@ -2391,6 +2394,14 @@ export class TapMetricsAccumulator {
     this.lufsHop = Math.max(1, Math.floor(this.lufsBlock / 4))
     this.kWeighting = kWeightingCoefficients(sampleRate)
     this.trimCeilingDb = trimCeilingDb
+    if (trimCeilingDb !== undefined && retainFrames > 0) this.retained = [new Float32Array(retainFrames), new Float32Array(retainFrames)]
+  }
+
+  /** Locally-trimmed stereo window (valid after finish()); undefined when untrimmed. */
+  trimmedWindow(): [Float32Array, Float32Array] | undefined {
+    return this.retained && this.trimCeilingDb !== undefined
+      ? this.retained.map((c) => c.subarray(0, this.retainedFill)) as [Float32Array, Float32Array]
+      : undefined
   }
 
   private state(ci: number): ChannelMetricsState {
@@ -2576,7 +2587,7 @@ export async function analyzeTapMetrics(
   const { telemetry, nonFinite } = await runRender(prep, (tap, channels) => {
     let acc = accumulators.get(tap)
     if (!acc) {
-      acc = new TapMetricsAccumulator(sr, trimCeilings.get(tap))
+      acc = new TapMetricsAccumulator(sr, trimCeilings.get(tap), prep.plan.frames)
       accumulators.set(tap, acc)
       meters.set(tap, new BandMeter(sr))
       if (measureTones) tones.set(tap, new MonoToneMeter(sr, prep.plan.fromFrame))
@@ -2589,16 +2600,28 @@ export async function analyzeTapMetrics(
   for (const id of prep.tapIds) {
     let acc = accumulators.get(id)
     if (!acc) {
-      acc = new TapMetricsAccumulator(sr, trimCeilings.get(id))
+      acc = new TapMetricsAccumulator(sr, trimCeilings.get(id), prep.plan.frames)
       accumulators.set(id, acc)
     }
     metrics[id] = acc.finish(retainedLimiterCeilingDb(prep, id))
   }
   const trimOf = (id: string) => accumulators.get(id)!.trimGainDb
-  const spectra = new Map([...meters].map(([id, meter]) => [id, meter.finish(trimOf(id))]))
+  // Trimmed taps: feed the locally-trimmed window to fresh meters (0 shift) for
+  // exact spectra/monoTones parity; untrimmed taps keep the streaming scalar shift.
+  const spectra = new Map<string, ReturnType<BandMeter["finish"]>>()
+  for (const id of prep.tapIds) {
+    const win = accumulators.get(id)!.trimmedWindow()
+    if (win) { const m = new BandMeter(sr); m.push(win); spectra.set(id, m.finish(0)) }
+    else spectra.set(id, meters.get(id)?.finish(trimOf(id)) ?? new BandMeter(sr).finish(trimOf(id)))
+  }
+  const monoTonesOut = measureTones ? new Map<string, ReturnType<MonoToneMeter["report"]>>() : undefined
+  if (measureTones) for (const id of prep.tapIds) {
+    const win = accumulators.get(id)!.trimmedWindow()
+    if (win) { const t = new MonoToneMeter(sr, prep.plan.fromFrame); t.push(win); monoTonesOut!.set(id, t.report(undefined, 0)) }
+    else monoTonesOut!.set(id, tones.get(id)?.report(undefined, trimOf(id)) ?? new MonoToneMeter(sr, prep.plan.fromFrame).report(undefined, trimOf(id)))
+  }
   return { plan: prep.plan, memory: prep.memory, telemetry, nonFinite, taps: metrics, spectra,
-    ...(measureTones ? { monoTones: new Map([...tones].map(([id, meter]) =>
-      [id, meter.report(undefined, trimOf(id))])) } : {}) }
+    ...(measureTones ? { monoTones: monoTonesOut } : {}) }
 }
 
 function pluginDeterminism(entry: unknown): "deterministic" | "nondeterministic" | "unknown" {

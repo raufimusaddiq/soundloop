@@ -140,6 +140,33 @@ describe("B3 Biq.reset mid-ramp", () => {
   })
 })
 
+describe("R2-3 reverb highCut init", () => {
+  const runRev = (opts: { smooth?: "none" | number }, liveRamp: boolean): Float32Array => {
+    const dev = createDevice("stock.reverb", { highCutHz: liveRamp ? 20000 : 4000, mix: 1, decayS: 1.5, preDelayMs: 0 }, SR, opts)
+    const N = 4096
+    const l = new Float32Array(N), r = new Float32Array(N)
+    for (let i = 0; i < N; i++) { const v = 0.5 * Math.sin((2 * Math.PI * 3000 * i) / SR); l[i] = v; r[i] = v }
+    if (liveRamp) { dev.process(l.subarray(0, 256), r.subarray(0, 256)); dev.setParam("highCutHz", 4000); dev.process(l.subarray(256), r.subarray(256)) }
+    else dev.process(l, r)
+    dev.dispose?.()
+    return l
+  }
+  test("static highCutHz<20000 settled at t=0 matches smooth none", () => {
+    const a = runRev({}, false), b = runRev({ smooth: "none" }, false)
+    let m = 0
+    for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i]! - b[i]!))
+    expect(m, `static maxDiff ${m}`).toBe(0)
+  })
+  test("live 20000->4000 automation ramps (differs from snap early)", () => {
+    const a = runRev({}, true), b = runRev({ smooth: "none" }, true)
+    let early = 0, late = 0
+    for (let i = 256; i < 1200; i++) early = Math.max(early, Math.abs(a[i]! - b[i]!))
+    for (let i = 3000; i < 4096; i++) late = Math.max(late, Math.abs(a[i]! - b[i]!))
+    expect(early, "live ramp early diff").toBeGreaterThan(0)
+    expect(late, "live ramp settles").toBeLessThan(early)
+  })
+})
+
 describe("RBJ symmetric bell (F4)", () => {
   test("+6 dB then -6 dB bells cancel below -100 dB residual", () => {
     const n = 96000

@@ -45,25 +45,18 @@ test("streamed partial-render tones and bands track the locally trimmed bounce",
   const directMeter = new BandMeter(SR)
   directMeter.push(channels)
   const directBands = directMeter.finish()
-  // The retained trim is localized: the delivered tone keeps its level (the old
-  // whole-file scalar trim dragged it ~1 dB down for an edge-only overshoot),
-  // while the streaming metrics path still reports the whole-window scalar
-  // approximation. Pin both facts; share parity survives because the dip is
-  // spectrally neutral.
   expect(directTone.peaks[0]!.rmsDbfs).toBeLessThan(-6.0)
 
   const streamed = await analyzeTapMetrics(score, options, ["master"], true)
   const streamedTone = streamed.monoTones!.get("master")!
   const streamedBands = streamed.spectra.get("master")!
-  // The accumulator keeps the trimmed window, so its headline metrics equal
-  // the delivered PCM's (exact parity with bounceDetailed).
+  // Exact parity: headline taps, spectra and monoTones all measure the same
+  // locally-trimmed window bounceDetailed delivered.
   expect(streamed.taps.master.rmsDbfs.value).toBeCloseTo(tapMetrics(channels, SR).rmsDbfs.value!, 1)
-  expect(directTone.peaks[0]!.rmsDbfs).toBeGreaterThan(streamedTone.peaks[0]!.rmsDbfs! + 0.5)
+  expect(streamedTone.peaks[0]!.rmsDbfs).toBeCloseTo(directTone.peaks[0]!.rmsDbfs!, 1)
   for (let i = 0; i < directBands.length; i++) {
     expect(streamedBands[i]!.share).toBeCloseTo(directBands[i]!.share!, 4)
-    // The scalar approximation drags every band at least as far as the local
-    // dip does: streamed level never exceeds the authoritative PCM's.
-    expect(streamedBands[i]!.rmsDbfs).toBeLessThan(directBands[i]!.rmsDbfs! + 0.01)
+    expect(streamedBands[i]!.rmsDbfs).toBeCloseTo(directBands[i]!.rmsDbfs!, 1)
   }
 })
 
