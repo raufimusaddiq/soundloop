@@ -75,21 +75,23 @@ export class TailVerifier {
     private readonly graph: CompiledGraph,
     private readonly sr: number,
   ) {}
-  /** Frame window [from, until) past scoreEnd+tailFrames (post-tail). Accessors use process-frame timeline. */
-  private inWindow(frame: number): boolean {
-    const start = this.plan.scoreEndFrame + this.plan.tailFrames
-    return frame >= start && frame < start + 2 * this.sr
-  }
+  /** Frame window [from, until) past scoreEnd+tailFrames (post-tail), in the
+   *  latency-aligned output (plan) timeline: `frame` is the aligned song frame
+   *  of l[0]. Latency-bearing devices (e.g. linear-phase EQ, 1536 frames) must
+   *  not leak their delayed-but-in-tail audio into the post-tail window. */
   push(nodeId: string, deviceId: string, deviceType: string, frame: number, l: Float32Array, r: Float32Array): void {
     void deviceType
-    if (!this.inWindow(frame)) return
+    const start = this.plan.scoreEndFrame + this.plan.tailFrames
+    const lo = Math.max(0, start - frame)
+    const hi = Math.min(l.length, start + 2 * this.sr - frame)
+    if (lo >= hi) return
     const node = this.graph.nodes.find((n) => n.id === nodeId)!
     const gd = node?.inserts.find((g) => g.id === deviceId)
     const declaredTailS = gd ? gd.tailMs / 1000 : 0
     const key = `${nodeId}\u0000${deviceId}`
     let a = this.acc.get(key)
     if (!a) { a = { node: nodeId, device: deviceId, declaredTailS, peak: 0, sumSq: 0, count: 0 }; this.acc.set(key, a) }
-    for (let i = 0; i < l.length; i++) {
+    for (let i = lo; i < hi; i++) {
       const x = l[i]!, y = r[i]!
       const p = Math.max(Math.abs(x), Math.abs(y))
       if (p > a.peak) a.peak = p
@@ -2083,7 +2085,11 @@ async function* renderBlocks(
               }
               processWithParamEvents(dev, left, right, ctx, paramEvents)
               checkOutput(nonFinitePolicy, id, pe.deviceId, blockStart, n, left, right, () => dev.reset?.())
-              tailVerifier?.push(id, pe.deviceId, dev.type, blockStart, left, right)
+              // Aligned song frame of left[0]: buffer index i maps to frame i - offset
+              // (same `offset` as the metering window above), so index 0 is -offset.
+              // Without this, a latency-bearing device (linear EQ: 1536 frames) leaks
+              // its still-in-tail delayed audio into the post-tail window.
+              tailVerifier?.push(id, pe.deviceId, dev.type, -offset, left, right)
               if (dev === pe.dev && pe.aux) {
                 // Multi-out plugin auxiliary buses must stay finite independently of the main output.
                 for (const [, [auxL, auxR]] of pe.aux)
