@@ -444,6 +444,7 @@ function normalizeMap(map: readonly Knot[] | undefined, inLen: number, outFrames
   let prevSrc = -Infinity, prevDst = -Infinity
   for (const k of map) {
     if (!Number.isFinite(k.src) || !Number.isFinite(k.dst)) throw Error("warp map knots must be finite")
+    if (k.src < 0 || k.src > inLen || k.dst < 0 || k.dst > outFrames) throw Error("warp map knots out of range")
     if (k.src <= prevSrc || k.dst <= prevDst) throw Error("warp map knots must strictly increase")
     prevSrc = k.src; prevDst = k.dst
   }

@@ -25,15 +25,13 @@ export interface TrackRenderJob {
   variant: "post" | "buf"
   score: Score
   sampleRate: number
-  /** Meter window in sub-score coordinates: [fromFrame, untilFrame) =
-   *  serial [from, until) shifted by the track latency, so sub-score
-   *  telemetry meters exactly the serial window. */
+  /** Render window in sub-score coordinates: the serial [from, until)
+   *  verbatim — the sub-score tap trim aligns telemetry/output itself. */
   fromFrame: number
   untilFrame: number
   /** Full stream length to render/return (plan.untilFrame + maxLatency). */
   end: number
-  /** Track latency in the ORIGINAL graph: sub tap is trimmed by this much;
-   *  the worker re-bases the stream onto the original timeline. */
+  /** Track path latency: worker places trimmed channels at fromFrame + this. */
   latencyFrames: number
   /** Serial plan.frames for dynamics binning parity. */
   dynamicsFrames: number

@@ -59,12 +59,13 @@ async function renderJob(job: TrackRenderJob): Promise<TrackRenderData> {
   }
   const windows: TrackRenderData["windows"] = {}
   for (const [devId, w] of r.dynamicsWindows) windows[devId] = w
-  // Sub-score tap delivers [fromFrame, untilFrame) (latency-trimmed);
-  // re-base onto the original timeline by shifting right by latency.
+  // Sub-score tap delivers the latency-trimmed window [fromFrame, untilFrame);
+  // re-base onto render coordinates: trimmed frame i sits at render frame
+  // fromFrame + latencyFrames + i. Preseed buffers are render-indexed. 
   const postL = new Float32Array(job.end)
   const postR = new Float32Array(job.end)
-  postL.set(r.channels[0], job.fromFrame - job.latencyFrames)
-  postR.set(r.channels[1], job.fromFrame - job.latencyFrames)
+  postL.set(r.channels[0], job.fromFrame + job.latencyFrames)
+  postR.set(r.channels[1], job.fromFrame + job.latencyFrames)
   return {
     postL, postR,
     telemetryAcc: r.telemetryAcc, nodeTelemetry, windows,

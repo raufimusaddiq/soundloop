@@ -2767,8 +2767,13 @@ async function collectParallelResults(
     trackId: j.trackId, variant: j.variant,
     score: subScoreForWorker(score, j.trackId, j.variant),
     sampleRate: basePlan.sampleRate,
-    fromFrame: plan.fromFrame + msToFrames(prep.nodeById.get(j.trackId)!.pathMs, basePlan.sampleRate),
-    untilFrame: plan.untilFrame + msToFrames(prep.nodeById.get(j.trackId)!.pathMs, basePlan.sampleRate),
+    // Sub-score render uses the serial window unshifted (its tap trim aligns
+    // telemetry/output windows itself); the worker re-bases the trimmed
+    // channels onto render coordinates at fromFrame + latencyFrames, where
+    // latencyFrames is the track path latency. (Shifting the window instead
+    // double-applies latency — invisible at 0, wrong for latent chains.)
+    fromFrame: plan.fromFrame,
+    untilFrame: plan.untilFrame,
     end: prep.end,
     latencyFrames: msToFrames(prep.nodeById.get(j.trackId)!.pathMs, basePlan.sampleRate),
     dynamicsFrames: plan.frames,

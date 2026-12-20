@@ -291,6 +291,23 @@ describe("parallel == serial (bit-identical)", () => {
     }
   }, 300000)
 
+  test("latent level-0 chains (limiter lookahead) match serial", async () => {
+    const ids = ["lead", "pad", "bass", "arp"]
+    const score: Score = {
+      version: 1, bpm: 120,
+      patterns: ids.map((id, i) => ({
+        id: `p-${id}`, length: 3840,
+        notes: [NOTE(0, 48 + i * 3, 100), NOTE(960, 52 + i * 2, 90)],
+      })),
+      tracks: ids.map((id) => ({ id, name: id, gainDb: -3, pan: 0, clips: [{ pattern: `p-${id}`, at: 0, repeats: 2, transpose: 0 }] })),
+      devices: ids.map((id) => ({ id: `lim-${id}`, type: "stock.limiter" as const, params: { inputGainDb: 6, ceilingDbtp: -1, lookaheadMs: 4, releaseMs: 100 } })),
+      chains: ids.map((id) => ({ id: `c-${id}`, owner: id, order: [`lim-${id}`] })),
+    }
+    const serial = await bounceDetailed(score, { untilFrame: 24000, parallel: false }, [...ids])
+    const parallel = await bounceDetailed(score, { untilFrame: 24000, parallel: true }, [...ids])
+    expectBitIdentical(serial, parallel, "latent-limiter")
+  }, 300000)
+
   propTest("randomized multi-track scores stay bit-identical", { maxRuns: 3 }, property(
     gen.int({ min: 100, max: 140 }), bpm => (async () => {
       const score = richScore(bpm)

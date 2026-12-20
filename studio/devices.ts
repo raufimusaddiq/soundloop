@@ -3824,9 +3824,10 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
         }
         for (const h of trig.noteOff(e.pitch, e.vel, (atFrame - e.start) / sr)) {
           if (h.region.group > 0) chokeBy(h.region.group, atFrame)
-          // A note-off due in this block for a note that also started in this block's
-          // pre-roll gap (raw negative offset): its release is already spent.
-          if (firstBlock && e.start < frame && e.dur !== undefined && e.start === atFrame - e.dur) continue
+          // Block-0 guard (P1-review R2): a note that started in the pre-roll
+          // gap before frame 0 was never attacked in-window, so its release
+          // trigger is already spent — never spawn it at block 0.
+          if (firstBlock && e.start < frame) continue
           startVoice(h.region, e.note, e.pitch, e.vel, h.gain, atFrame, true, quality)
         }
       }
