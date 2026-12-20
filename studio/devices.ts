@@ -1192,6 +1192,8 @@ const HB_C = ((): Float64Array => {
 class HbUp {
   private h = new Float64Array(64); private w = 0
   reset(): void { this.h.fill(0); this.w = 0 }
+  /** Constant-fill history so mid-voice engagement starts at the current sample, not zero (no dropout). */
+  seed(v: number): void { this.h.fill(v) }
   flushDenormals(): void { for (let i = 0; i < this.h.length; i++) this.h[i] = flush(this.h[i]!) }
   push(x: number, out: Float64Array, o: number): void {
     this.w = (this.w + 1) & 63; this.h[this.w] = x
@@ -1206,6 +1208,7 @@ class HbUp {
 class HbDown {
   private h = new Float64Array(128); private w = 0
   reset(): void { this.h.fill(0); this.w = 0 }
+  seed(v: number): void { this.h.fill(v) }
   flushDenormals(): void { for (let i = 0; i < this.h.length; i++) this.h[i] = flush(this.h[i]!) }
   push(a: number, b: number): number {
     this.w = (this.w + 1) & 127; this.h[this.w] = a
@@ -1465,7 +1468,7 @@ interface SynthVoice extends Gesture, AllocatedVoice {
   lfoPhase: number; lfoHold: number; lfoSeed: number
   filtL: Biq; filtR: Biq
   /** 2x half-band filter-drive state; allocated lazily per voice while the drive stage is engaged (item 95). */
-  hb?: { upL: HbUp; upR: HbUp; dnL: HbDown; dnR: HbDown }
+  hb?: { upL: HbUp; upR: HbUp; dnL: HbDown; dnR: HbDown; seeded: boolean }
   /** Velocity cutoff factor (velCutoff is per-voice constant): target = device cutoff x factor. */
   velFactor: number
   /** Last coefficients actually applied to the per-voice filters. */
@@ -1736,7 +1739,7 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           const voiceUnison = v.ph1.length
           const unisonNorm = voiceUnison > 1 ? 1 / Math.sqrt(voiceUnison) : 1
           // Half-band drive state lives on the voice: allocated on first engaged sample, cleared with it.
-          const hb = driveOs2 ? (v.hb ??= { upL: new HbUp(), upR: new HbUp(), dnL: new HbDown(), dnR: new HbDown() }) : undefined
+          const hb = driveOs2 ? (v.hb ??= { upL: new HbUp(), upR: new HbUp(), dnL: new HbDown(), dnR: new HbDown(), seeded: false }) : undefined
           let age = v.age
           for (let i = Math.max(a, v.start); i < b; i++, age++) {
           // CC64: a note reaching note-off with the pedal down keeps sounding until the pedal lifts.
@@ -1885,6 +1888,7 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
             // delay (SAT_HALFBAND_M frames) is internal to the generator; device latency stays 0.
             // driveSat applies the N9 0..3 dB unity crossfade per 2x sample inside the
             // oversampled path, so both filterOversample modes are click-free at 0 dB.
+            if (!hb.seeded) { hb.seeded = true; hb.upL.seed(rawL); hb.upR.seed(rawR); const sL = driveSat(rawL, filterDrive, filterDriveNorm, filterDriveDb), sR = driveSat(rawR, filterDrive, filterDriveNorm, filterDriveDb); hb.dnL.seed(sL); hb.dnR.seed(sR) }
             hb.upL.push(rawL, hbA, 0); hb.upR.push(rawR, hbB, 0)
             rawL = hb.dnL.push(driveSat(hbA[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbA[1]!, filterDrive, filterDriveNorm, filterDriveDb))
             rawR = hb.dnR.push(driveSat(hbB[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbB[1]!, filterDrive, filterDriveNorm, filterDriveDb))
