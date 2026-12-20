@@ -201,6 +201,39 @@ describe("stock.synth filter smoothing (S2)", () => {
     for (let i = n1 + 4800; i < n1 + n2; i++) swingAfter = Math.max(swingAfter, Math.abs(smooth[i]! - smooth[i - 1]!))
     expect(swingAfter).toBeGreaterThan(0.025)
   })
+  test("mid-note cutoffHz automation audibly opens the filter (N2 velCut regression)", () => {
+    const run = (automate: boolean): Float32Array => {
+      const dev = createDevice("stock.synth", {
+        waveform: "saw", cutoffHz: 200, resonance: 0.2, filterMode: "lp",
+        attackS: 0.005, decayS: 0.1, sustain: 0.9, releaseS: 0.1,
+      }, SR)
+      const n1 = 4800, n2 = 14400
+      const l = new Float32Array(n1 + n2), r = new Float32Array(n1 + n2)
+      dev.process(l.subarray(0, n1), r.subarray(0, n1), {
+        events: [{ offset: 0, pitch: 69, velocity: 110, durationFrames: n1 + n2 }],
+      })
+      if (automate) dev.setParam("cutoffHz", 15000)
+      dev.process(l.subarray(n1), r.subarray(n1))
+      dev.dispose?.()
+      return l
+    }
+    const hf = (x: Float32Array, from: number, to: number): number => {
+      let s = 0
+      for (let i = from + 1; i < to; i++) { const d = x[i]! - x[i - 1]!; s += d * d }
+      return s
+    }
+    const flat = run(false)
+    const swept = run(true)
+    const total = 4800 + 14400
+    // After settling past the 5 ms ramp, the swept note must carry far more HF.
+    const eFlat = hf(flat, total - 4800, total)
+    const eSwept = hf(swept, total - 4800, total)
+    expect(eSwept, `HF ratio ${eSwept / eFlat}`).toBeGreaterThan(eFlat * 5)
+    // And mid-transition it must differ at all (frozen velCut would give 0).
+    let diff = 0
+    for (let i = 4800; i < total; i++) diff = Math.max(diff, Math.abs(flat[i]! - swept[i]!))
+    expect(diff).toBeGreaterThan(0.05)
+  })
   test("fast filter-envelope sweep has no 1% stepping spikes", () => {
     const run = (options: { smooth?: "none" | number }): number => {
       const dev = createDevice("stock.synth", {

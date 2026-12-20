@@ -88,12 +88,12 @@ const STOCK: Record<string, DeviceDescriptor> = {
   "stock.saturation": dev("stock.saturation", "effect", 2,
     [S("mode", ["soft", "hard", "tape", "tube", "softClip", "hardClip"]), P("driveDb", "dB", -12, 24, 6, 5),
       P("toneHz", "Hz", 100, 20000, 5000, 5),
-      P("oversample", "x", 1, 4, 1, "none"), // quantised to 1 | 2 | 4 (linear-phase half-band FIR, reports latency)
+      { ...P("oversample", "x", 1, 4, 1, "none"), auto: false }, // quantised 1|2|4; latency-changing, not automatable (N4)
       P("outputDb", "dB", -24, 24, 0, 5), P("mix", "", 0, 1, 1, 5)],
     { meters: ["harmonics"] }),
   "stock.limiter": dev("stock.limiter", "effect", 2,
     [P("inputGainDb", "dB", -24, 24, 0), P("ceilingDbtp", "dBTP", -12, 0, -1),
-      P("lookaheadMs", "ms", 0, 10, 4), P("releaseMs", "ms", 10, 1000, 100)],
+      { ...P("lookaheadMs", "ms", 0, 10, 4, "none"), auto: false }, P("releaseMs", "ms", 10, 1000, 100)],
     { meters: ["reduction", "truePeak"] }),
   "stock.synth": dev("stock.synth", "instrument", 2,
     [S("waveform", ["sine", "saw", "square", "triangle", "pulse"]), P("cutoffHz", "Hz", 20, 20000, 4000, 5),
@@ -999,7 +999,7 @@ export function validateMixReport(
       if (!p) { errors.push(`automation ${l.id}: unknown parameter ${l.parameter} on ${d.type}`); continue }
       if (l.unit !== "normalized" && l.unit !== p.unit)
         errors.push(`automation ${l.id}: unit ${l.unit} != ${p.unit}`)
-      if (l.parameter === "lookaheadMs") errors.push(`automation ${l.id}: cannot change processing latency`)
+      if (p.auto === false) errors.push(`automation ${l.id}: parameter ${l.parameter} is not automatable (latency-changing)`)
       stepOnly = p.auto === "step"
       if (l.unit !== "normalized") { lo = p.min; hi = p.max }
     }
