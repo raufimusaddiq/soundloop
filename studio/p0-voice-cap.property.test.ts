@@ -31,36 +31,47 @@ function render(type: string, params: Record<string, number | string>, hits: Hit
 const overlapping = (count: number, spacing = 2): Hit[] =>
   Array.from({ length: count }, (_, i) => ({ at: i * spacing, pitch: 60, velocity: 80, dur: 900 }))
 
+const burst = (count: number): Hit[] =>
+  Array.from({ length: count }, () => ({ at: 0, pitch: 60, velocity: 80, dur: 900 }))
+
 const maxDiff = (a: Float32Array, b: Float32Array): number => {
   let m = 0
   for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i]! - b[i]!))
   return m
 }
 
-const voice = (order: number, level: number, releasing = false) => ({ order, level, releasing, fade: 0, fadeFrom: -1 })
+const voice = (order: number, level: number, born = 0, releasing = false) => ({ born, order, level, releasing })
 
 describe("P0 voice cap", () => {
-  test("allocator prefers release, then quietest, then oldest; fade is 3-6 ms", () => {
-    const a = new VoiceAllocator(2, FADE_FRAMES)
+  test("allocator prefers release, then quietest, then oldest; same-frame bursts may reuse any slot", () => {
+    const a = new VoiceAllocator(2)
     const active = voice(0, 0.8)
     const quiet = voice(1, 0.1)
-    const releasing = voice(2, 0.7, true)
+    const releasing = voice(2, 0.7, 0, true)
     expect(a.steal([active, quiet, releasing])).toBe(releasing)
-    expect(releasing.fade).toBe(FADE_FRAMES)
-    expect(releasing.fadeFrom).toBe(0)
     expect(a.stolenVoices).toBe(1)
 
-    const b = new VoiceAllocator(2, FADE_FRAMES)
+    const b = new VoiceAllocator(2)
     const loud = voice(3, 0.9)
     const quietOld = voice(4, 0.2)
     const quietNew = voice(5, 0.2)
     expect(b.steal([loud, quietOld, quietNew])).toBe(quietOld)
     expect(b.steal([voice(6, 0.1)])).toBeUndefined()
+
+    const c = new VoiceAllocator(2)
+    const old = voice(7, 0.8, 0)
+    const same = voice(8, 0.1, 100)
+    expect(c.steal([old, same], undefined, 100)).toBe(old)
+
+    const d = new VoiceAllocator(2)
+    const frameOld = voice(9, 0.8, 100)
+    const frameQuiet = voice(10, 0.2, 100)
+    expect(d.steal([frameOld, frameQuiet], undefined, 100)).toBe(frameQuiet)
   })
 
-  propTest("500 overlapping notes never exceed the cap and stay finite", { maxRuns: 3 }, property(
+  propTest("500 notes on sample 0 never exceed the cap and stay finite", { maxRuns: 3 }, property(
     gen.int({ min: 1, max: 16 }), maxVoices => {
-      const hits = overlapping(500)
+      const hits = burst(500)
       for (const [type, params] of [
         ["stock.synth", { maxVoices }],
         ["stock.drum", { maxVoices }],
@@ -91,7 +102,17 @@ describe("P0 voice cap", () => {
     }
   })
 
-  test("a stolen voice fades linearly across the steal window", () => {
+  test("mid-note unisonVoices 1->4 automation stays finite", () => {
+    const dev = createDevice("stock.synth", { maxVoices: 4, unisonVoices: 1 }, SR)
+    const l = new Float32Array(600), r = new Float32Array(600)
+    dev.process(l, r, { events: [{ offset: 0, pitch: 60, velocity: 100, durationFrames: 500 }] })
+    dev.setParam("unisonVoices", 4)
+    dev.process(l.subarray(256), r.subarray(256))
+    expect(l.every(Number.isFinite)).toBe(true)
+    expect(r.every(Number.isFinite)).toBe(true)
+  })
+
+  test("a stolen voice declicks across the steal window", () => {
     const hits: Hit[] = [
       { at: 0, pitch: 60, velocity: 60, dur: 800 },
       { at: 80, pitch: 60, velocity: 60, dur: 800 },
@@ -100,8 +121,8 @@ describe("P0 voice cap", () => {
     const { l } = render("stock.synth", {
       maxVoices: 2, waveform: "sine", attackS: 0, decayS: 0.1, sustain: 1, releaseS: 0.2, cutoffHz: 8000,
     }, hits, 900)
-    // The third note steals the oldest equal-level voice. Its contribution falls linearly
-    // over FADE_FRAMES, so the local sample slope stays far below a hard cut.
+    // The third note steals the oldest equal-level voice. Its last sample is folded into
+    // a 4 ms exponential de-click tail, so the local sample slope stays far below a hard cut.
     let step = 0
     for (let i = 161; i < 160 + FADE_FRAMES; i++) step = Math.max(step, Math.abs(l[i]! - l[i - 1]!))
     expect(step).toBeLessThan(0.02)
