@@ -4,7 +4,7 @@ import { BUILTIN_PRESETS } from "./sfz.ts"
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, delimiter, join, resolve } from "node:path"
-import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterCacheUnsupported, masterFinish, type BounceOptions, type NonFiniteFinding } from "./bounce.ts"
+import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, bounceToWav, masterCacheUnsupported, masterFinish, type BounceOptions, type NonFiniteFinding } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { BlockCache } from "./block-cache.ts"
 import { resolveKernelMode } from "./dsp/kernels.ts"
@@ -1137,18 +1137,23 @@ function restorationReport<T extends object>(report: T, includeSpectrum: boolean
   return { ...report, welch: metadata } as T
 }
 
-async function wavBytes(p: Project, id: string, exportedOnly = false) {
+// The delivery gate (verify/review/deliver) reads the full master, including
+// long renders past the 128 MiB analysis limit.
+// ponytail: full decode; a streaming verify is the upgrade path if it hurts.
+const DELIVER_MAX_BYTES = 1024 * 1024 ** 2
+
+async function wavBytes(p: Project, id: string, exportedOnly = false, maxBytes = 128 * 1024 ** 2) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw badAudio(id)
   const wav = Bun.file(join(p.dir, "exports", `${id}.wav`))
   const file = exportedOnly || await wav.exists() ? wav : Bun.file(join(p.dir, "assets", id))
-  if (file.size > 128 * 1024 ** 2) throw Error("Analyze a shorter range (128 MiB limit)")
+  if (file.size > maxBytes) throw Error(`Analyze a shorter range (${maxBytes / 1024 ** 2} MiB limit)`)
   const bytes = await file.bytes()
   if (digest(bytes) !== id) throw Error("Audio digest mismatch")
   return bytes
 }
 
-async function audio(p: Project, id: string) {
-  return decodeWav(await wavBytes(p, id))
+async function audio(p: Project, id: string, maxBytes?: number) {
+  return decodeWav(await wavBytes(p, id, false, maxBytes))
 }
 
 function trackError(message: string, score: Score, ids: string[]) {
@@ -2326,7 +2331,7 @@ export class Soundloop {
         const status = progress.status(audioId)
         if (!status.ready) return status
         const master = progress.read("bounce", audioId)!
-        const { channels, sampleRate } = await audio(p, audioId)
+        const { channels, sampleRate } = await audio(p, audioId, DELIVER_MAX_BYTES)
         const verdicts = perception.verify(channels, status.verify!.limits, { sampleRate })
         const signal = integrity(channels, sampleRate)
         if (signal.railWindows)
@@ -2554,7 +2559,7 @@ export class Soundloop {
       }
       case "verify": {
         const audioId = a.audio as string
-        const { channels, sampleRate } = await audio(p, audioId)
+        const { channels, sampleRate } = await audio(p, audioId, DELIVER_MAX_BYTES)
         const limits = a.limits as perception.Limits
         const verdicts = perception.verify(channels, limits, { sampleRate })
         progress.record("verify", { limits, verdicts, truePeakVersion: perception.TRUE_PEAK_VERSION }, audioId)
@@ -2562,7 +2567,7 @@ export class Soundloop {
       }
       case "sheet": case "review": {
         const audioId = a.audio as string
-        const { channels, sampleRate } = await audio(p, audioId)
+        const { channels, sampleRate } = await audio(p, audioId, DELIVER_MAX_BYTES)
         if (!channels[0].length || channels.length > 2) throw Error("Review requires nonempty mono or stereo audio")
         const reviewScore = p.read(revision)
         const score = reviewScore
@@ -2934,19 +2939,33 @@ export class Soundloop {
     // resolved source in the stem cache before reusing an entire WAV.
     const key = digest(canonical({ id, score: pinScore(score), kernels, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
     const nonFiniteKey = `nonFinite:${key}`
-    const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
-      const rendered = await bounceDetailed(score, { ...options, untilFrame: plan.untilFrame, ...inputs, cache: this.stems, blockCache: this.blocks })
-      this.analysesSet(nonFiniteKey, rendered.nonFinite)
-      return encodeWav(rendered.channels, plan.sampleRate, format)
-    } })
+    // Long renders that overflow the retained-output budget stream straight to
+    // a staging file instead of allocating full-window outL/outR arrays.
+    const staging = join(p.dir, "exports", `.stream-${crypto.randomUUID()}.wav.tmp`)
+    const renderWav = async (extra: BounceOptions, record: boolean): Promise<Uint8Array> => {
+      const opts: BounceOptions = { ...options, untilFrame: plan.untilFrame, ...extra }
+      try {
+        const rendered = await bounceDetailed(score, opts)
+        if (record) this.analysesSet(nonFiniteKey, rendered.nonFinite)
+        return encodeWav(rendered.channels, plan.sampleRate, format)
+      } catch (error) {
+        if ((error as { code?: string }).code !== "RENDER_MEMORY") throw error
+        // publish() creates exports/ lazily; the staging file needs it now.
+        mkdirSync(join(p.dir, "exports"), { recursive: true })
+        const streamed = await bounceToWav(score, { ...opts, path: staging, format })
+        if (record) this.analysesSet(nonFiniteKey, streamed.nonFinite)
+        try { return await Bun.file(staging).bytes() } finally { try { unlinkSync(staging) } catch {} }
+      }
+    }
+    const job = this.jobs.submit({ key, revision, frames: plan.frames, run: () => renderWav({ ...inputs, cache: this.stems, blockCache: this.blocks }, true) })
     const artifact = await job.done
     if (!artifact) throw Error("Cancelled")
     const nonFinite = this.analysesGet(nonFiniteKey) as NonFiniteFinding[] | undefined
     let verification
     if (a.verifyCache === true) {
       // Deliberately bypass the scheduler, stem cache and block cache on every check.
-      const cold = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...this.renderInputs(p, revision, plan.sampleRate) })
-      const coldId = digest(encodeWav(cold, plan.sampleRate, format))
+      const cold = await renderWav(this.renderInputs(p, revision, plan.sampleRate), false)
+      const coldId = digest(cold)
       const warmId = digest(artifact.data)
       if (coldId !== warmId) throw recoverable("RENDER_MISMATCH", "Cached and fresh WAVs disagree; export withheld.", {
         expected: coldId, actual: warmId, suggestions: ["Retry in a new host and check plugin determinism."],

@@ -2656,6 +2656,16 @@ function fft2(re: Float64Array, im: Float64Array, plan: Fft2Plan, inverse: boole
 }
 
 const PART = CONVOLVER_PART // partition size (frames); FFT size = 2*PART (overlap-save, linear conv per partition)
+
+/** Spectral heap bytes for a `irFrames`-frame IR: twiddles + block/acc scratch + partitioned
+ *  spectra and input history (the PartitionedConvolver Layout, 8-aligned, header included).
+ *  Unknown IR length (projectDir resolution at build time) plans the minimum one partition. */
+export const convolverAllocationBytes = (irFrames: number): number => {
+  const sz = PART * 2
+  const big = Math.max(1, Math.ceil(Math.max(0, irFrames) / PART)) * sz * 2
+  return 8 + 44 * sz + 32 * big
+}
+
 class PartitionedConvolver {
   readonly nParts: number
   readonly irFrames: number
@@ -3103,6 +3113,10 @@ class Lr4 {
 }
 
 const MB_CH = 512 // frames per multiband kernel call
+
+/** MultibandCore heap bytes: biquad/envelope state + stereo IO scratch (Layout, header included). */
+export const multibandAllocationBytes = (): number => 8 + MB_STATE_BYTES + 3 * MB_CH * 8
+
 /** Wasm multiband: biquad/envelope state lives in a Heap; coefficients come from the same Biq.set design as the TS reference. */
 class MultibandCore {
   private readonly heap: Heap
