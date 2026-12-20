@@ -1,0 +1,182 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for a manual build (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+      publish:
+        description: "Publish a GitHub Release (leave false for a dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BUN_VERSION: "1.4.5"
+  RUSTUP_TOOLCHAIN: "1.93.1"
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: ${{ matrix.platform }} (${{ matrix.compiler }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            compiler: msvc
+          - os: ubuntu-latest
+            platform: linux
+            compiler: gcc
+          - os: macos-latest
+            platform: macos
+            compiler: clang
+    env:
+      SOUNDLOOP_COMPILER: ${{ matrix.compiler }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Linux toolchain (gcc) and temp dir
+        if: runner.os == 'Linux'
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          if ! command -v gcc >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc libc6-dev
+          fi
+          gcc --version | head -n1
+
+      - name: Install pinned Rust compiler for the native hosts
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version --verbose
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build standalone CLI
+        run: bun run build:cli
+
+      - name: Stage release bundle
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          ARCH=$(bun -e 'process.stdout.write(process.arch === "x64" ? "x64" : process.arch)')
+          BUNDLE="soundloop-${VERSION}-${{ matrix.platform }}-${ARCH}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "ARCH=$ARCH" >> "$GITHUB_ENV"
+          echo "BUNDLE=$BUNDLE" >> "$GITHUB_ENV"
+          bun .github/scripts/release.ts stage "${{ matrix.platform }}" "$VERSION"
+
+      - name: Package archive
+        run: |
+          cd artifacts
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            if command -v 7z >/dev/null 2>&1; then
+              7z a -tzip "${BUNDLE}.zip" "$BUNDLE" >/dev/null
+            else
+              powershell -NoProfile -Command "Compress-Archive -Path '${BUNDLE}' -DestinationPath '${BUNDLE}.zip' -Force"
+            fi
+            ARC="${BUNDLE}.zip"
+          else
+            tar -czf "${BUNDLE}.tar.gz" "$BUNDLE"
+            ARC="${BUNDLE}.tar.gz"
+          fi
+          echo "ARCHIVE=$ARC" >> "$GITHUB_ENV"
+          ls -lh "$ARC"
+
+      - name: Smoke-test extracted archive
+        run: |
+          mkdir -p "smoke/${BUNDLE}"
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            if command -v 7z >/dev/null 2>&1; then
+              7z x -y -o"smoke/${BUNDLE}" "artifacts/${ARCHIVE}" >/dev/null
+            else
+              powershell -NoProfile -Command "Expand-Archive -Path 'artifacts/${ARCHIVE}' -DestinationPath 'smoke/${BUNDLE}' -Force"
+            fi
+          else
+            tar -xzf "artifacts/${ARCHIVE}" -C "smoke/${BUNDLE}"
+          fi
+          bun .github/scripts/release.ts smoke "smoke/${BUNDLE}/${BUNDLE}"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ env.BUNDLE }}
+          path: artifacts/${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: checksums and publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: downloaded
+          pattern: soundloop-*
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          mkdir -p dist
+          find downloaded -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} dist/ \;
+          ls -lh dist
+          cd dist
+          sha256sum soundloop-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soundloop-SHA256SUMS
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Soundloop $TAG" --generate-notes
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Soundloop $TAG" --generate-notes
+          fi

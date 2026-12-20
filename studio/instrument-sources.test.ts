@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, join, resolve } from "node:path"
 import { getPatch } from "./dsp/patches.ts"
 import { classifyDevice, emptyCounts, formatText, run, scanHome, scanHomes } from "./instrument-sources.ts"
 
@@ -74,6 +74,6 @@ describe("instrument-sources", () => {
   test("CLI rejects unknown flags and keeps commas in SOUNDLOOP_HOMES paths", () => {
     expect(() => run(["--bogus"])).toThrow(/unknown flag: --bogus/)
     const report = run([], { SOUNDLOOP_HOMES: join("/tmp", "a,b") + delimiter + join("/tmp", "c") })
-    expect(report.homes.map((h) => h.home)).toEqual([join("/tmp", "a,b"), join("/tmp", "c")])
+    expect(report.homes.map((h) => h.home)).toEqual([resolve(join("/tmp", "a,b")), resolve(join("/tmp", "c"))])
   })
 })
