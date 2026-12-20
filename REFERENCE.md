@@ -785,6 +785,11 @@ replaced by `<home>`, `<repo>` or `<tmp>` in every message and detail.
   `master` reuses a pre-limiter capture to propose a gain when safe.
   A full render of the candidate revision decides compliance and supplies
   the reported dynamics. An automated limiter skips the optimization.
+  `master` reports `lraLu` (EBU Tech 3342 Loudness Range: p95 − p10 of gated
+  3 s short-term loudness). Optional `midSideEq` (stock.eq band params with
+  `mid`/`side` channels) and `multiband` (`"gentle"`/`"glue"` or
+  stock.multiband params) insert pre-limiter stages committed with the
+  master; omitted, the default master is unchanged.
   Always verify the exported WAV. `tempoMap`, `meterMap` and `sections` describe timing and
   structure on scores of up to 128 tracks. `device {}` lists stock processors,
   including `stock.filter`, `stock.flanger`, `stock.phaser` and

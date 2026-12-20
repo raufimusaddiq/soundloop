@@ -4,7 +4,7 @@
 // `hearing`; adds only the band integration. Relative cues, not a target curve.
 import { hearing } from "./hearing.ts"
 import { referenceFindings, type Finding } from "./findings.ts"
-import { inspect, lufsOf, magnitudes } from "./perception.ts"
+import { inspect, lraOf, lufsOf, magnitudes } from "./perception.ts"
 import { disclose, RULES, rulesFor, triggers } from "./rules.ts"
 import { BandMeter } from "./spectral.ts"
 
@@ -76,7 +76,8 @@ function stereoZones(ch: Float32Array[], sr: number) {
   })
 }
 
-/** Short-term (3 s) gated loudness series and EBU R128-style range (p95 - p10). */
+/** Short-term (3 s) loudness series for the arc; LRA is the shared EBU Tech
+ *  3342 `lraOf` (returns 0 when unmeasurable, mapped to null here). */
 function loudnessSeries(ch: Float32Array[], sr: number) {
   const n = ch[0].length, win = Math.min(3 * sr, n >> 2), hop = Math.max(1, Math.floor(win / 3))
   const shortTerm: { atMs: number; lufs: number }[] = []
@@ -84,11 +85,8 @@ function loudnessSeries(ch: Float32Array[], sr: number) {
     const v = lufsOf(ch.map(c => c.subarray(s, s + win)), sr).value
     if (v !== undefined) shortTerm.push({ atMs: Math.round((s + win / 2) * 1000 / sr), lufs: v })
   }
-  const abs = shortTerm.filter(x => x.lufs > -70)
-  const meanDb = abs.length ? db(abs.reduce((a, x) => a + 10 ** (x.lufs / 10), 0) / abs.length) : 0
-  const gated = abs.filter(x => x.lufs >= meanDb - 20).map(x => x.lufs).sort((a, b) => a - b)
-  const at = (q: number) => gated[Math.min(gated.length - 1, Math.floor(q * gated.length))]
-  return { shortTerm, lraLu: gated.length >= 2 ? r2(at(0.95) - at(0.1)) : null }
+  const lra = lraOf(ch, sr)
+  return { shortTerm, lraLu: lra > 0 ? lra : null }
 }
 
 const POINTS = 16
@@ -195,7 +193,7 @@ function measureReference(mix: Float32Array[], ref: Float32Array[], opts: Refere
       eqHints: eqHints(bands), coarseBands: coarse, ...(opts.summaryOnly ? {} : { bands }) },
     dynamics, stereo: { zones, subMono: { mixCorrelation: zones[0].correlation, refCorrelation: zones[0].refCorrelation } },
     arc, timbre: { mixCenterErb: tm ?? null, refCenterErb: tr ?? null, deltaErb: diffOf(tm, tr) },
-    method: "Mix minus reference. Tone: long-term Hann power in 28 ISO 1/3-octave bands (31.5 Hz-16 kHz), each spectrum normalized to its own total power (loudness-independent), 3-tap smoothed for hints. PLR = true peak - integrated LUFS. LRA = p95-p10 of gated 3 s loudness. Stereo: per-zone correlation Re(LR*)/sqrt(PL*PR) and side/mid dB. Arc: 16-point normalized-time short-term loudness. Relative cues only; a reference is a comparison, not a target." }
+    method: "Mix minus reference. Tone: long-term Hann power in 28 ISO 1/3-octave bands (31.5 Hz-16 kHz), each spectrum normalized to its own total power (loudness-independent), 3-tap smoothed for hints. PLR = true peak - integrated LUFS. LRA = EBU Tech 3342 p95-p10 of gated 3 s short-term loudness (100 ms hop). Stereo: per-zone correlation Re(LR*)/sqrt(PL*PR) and side/mid dB. Arc: 16-point normalized-time short-term loudness. Relative cues only; a reference is a comparison, not a target." }
   return result
 }
 

@@ -23,7 +23,7 @@ import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
-import { kWeightingCoefficients, tapMetrics, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_AHEAD, TRUE_PEAK_BEHIND, TRUE_PEAK_GAIN_BOUND, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
+import { kWeightingCoefficients, lraFromPowers, tapMetrics, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_AHEAD, TRUE_PEAK_BEHIND, TRUE_PEAK_GAIN_BOUND, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
 import { renderTempo, barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
 import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type OnNonFinite, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
@@ -2359,6 +2359,9 @@ interface ChannelMetricsState {
   readonly hp?: BiquadStream
   readonly ring: Float64Array
   windowSum: number
+  // EBU Tech 3342 short-term (3 s) ring: same sliding-sum trick over the K output.
+  readonly stRing: Float64Array
+  stSum: number
 }
 
 /** Blockwise equivalent of perception.tapMetrics. */
@@ -2366,6 +2369,7 @@ export class TapMetricsAccumulator {
   readonly sampleRate: number
   private readonly channels: ChannelMetricsState[] = []
   private readonly powers: number[] = []
+  private readonly stPowers: number[] = []
   private sumSquares = 0
   private sampleCount = 0
   private samplePeak = 0
@@ -2373,6 +2377,8 @@ export class TapMetricsAccumulator {
   private clipCount = 0
   private readonly lufsBlock: number
   private readonly lufsHop: number
+  private readonly stBlock: number
+  private readonly stHop: number
   private readonly kWeighting: KWeightingCoefficients | null
   private finished: TapMetrics | undefined
   private trimDb = 0
@@ -2392,6 +2398,8 @@ export class TapMetricsAccumulator {
     this.sampleRate = sampleRate
     this.lufsBlock = Math.max(1, Math.floor(0.4 * sampleRate))
     this.lufsHop = Math.max(1, Math.floor(this.lufsBlock / 4))
+    this.stBlock = Math.max(1, Math.round(3 * sampleRate))
+    this.stHop = Math.max(1, Math.round(0.1 * sampleRate))
     this.kWeighting = kWeightingCoefficients(sampleRate)
     this.trimCeilingDb = trimCeilingDb
     if (trimCeilingDb !== undefined && retainFrames > 0) this.retained = [new Float32Array(retainFrames), new Float32Array(retainFrames)]
@@ -2417,6 +2425,8 @@ export class TapMetricsAccumulator {
         } : {}),
         ring: new Float64Array(this.lufsBlock),
         windowSum: 0,
+        stRing: new Float64Array(this.stBlock),
+        stSum: 0,
       }
       this.channels[ci] = s
     }
@@ -2470,12 +2480,20 @@ export class TapMetricsAccumulator {
           const slot = k % block
           s.windowSum += sq - s.ring[slot]!
           s.ring[slot] = sq
+          const stSlot = k % this.stBlock
+          s.stSum += sq - s.stRing[stSlot]!
+          s.stRing[stSlot] = sq
         }
       }
       if (this.kWeighting && k + 1 >= block && (k + 1 - block) % hop === 0) {
         let p = 0
         for (const s of states) p += s.windowSum / block
         this.powers.push(p)
+      }
+      if (this.kWeighting && k + 1 >= this.stBlock && (k + 1 - this.stBlock) % this.stHop === 0) {
+        let p = 0
+        for (const s of states) p += s.stSum / this.stBlock
+        this.stPowers.push(p)
       }
       for (const s of states) s.count = k + 1
     }
@@ -2510,6 +2528,7 @@ export class TapMetricsAccumulator {
       this.samplePeak *= gain
       this.sumSquares *= gain * gain
       for (let i = 0; i < this.powers.length; i++) this.powers[i] *= gain * gain
+      for (let i = 0; i < this.stPowers.length; i++) this.stPowers[i] *= gain * gain
       this.clipCount = 0 // limiter ceilings are <= 0 dBTP
     }
     let lufs: Measure<number>
@@ -2549,6 +2568,7 @@ export class TapMetricsAccumulator {
       crestDb: rmsDbfs !== undefined && peakDb !== undefined
         ? { kind: "measured", value: r3(peakDb - rmsDbfs), unit: "dB", method: "sample peak minus RMS" }
         : kUnknown("silence"),
+      lraLu: this.stPowers.length ? lraFromPowers(this.stPowers) : 0,
       samplePeakDbfs: this.samplePeak > 0 ? r3(20 * Math.log10(this.samplePeak)) : null,
       clip: this.clipCount > 0,
       clipCount: this.clipCount,
