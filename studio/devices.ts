@@ -3,7 +3,7 @@
 // (resolveParams/describe/divisionMs); DSP reads them live so setParam
 // automates without resetting filter/buffer/voice state.
 import type { Device as ScoreDevice, Params } from "./types.ts"
-import { CONVOLVER_PART, describe, divisionMs, resolveParams, satLatencyFrames, satOversample, SAT_HALFBAND_M, tapeLatencyMs, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
+import { CONVOLVER_PART, describe, divisionMs, EQ_LINPHASE_LATENCY, EQ_LINPHASE_M, resolveParams, satLatencyFrames, satOversample, SAT_HALFBAND_M, tapeLatencyMs, type DeviceDescriptor, type ParamSpec } from "./mixer.ts"
 import { createDslDevice, resolveDeviceSource } from "./dsp/device.ts"
 import type { TableBinding } from "./dsp/tables.ts"
 import { normalizeNewlines } from "./dsp/compiler.ts"
@@ -537,6 +537,111 @@ const gainDevice = (p: Params): Built => {
   }
 }
 
+// RBJ magnitude (linear) of one biquad design at normalised angular freq w.
+function biqMag(type: string, hz: number, q: number, gainDb: number, sr: number, w: number): number {
+  const wc = (2 * Math.PI * clamp(hz, 10, sr * 0.49)) / sr
+  const c = Math.cos(wc), al = Math.sin(wc) / (2 * Math.max(q, 0.05))
+  let b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0
+  if (type === "hp") { b0 = b2 = (1 + c) / 2; b1 = -(1 + c) }
+  else if (type === "lp") { b0 = b2 = (1 - c) / 2; b1 = 1 - c }
+  else if (type === "bp") { b0 = al; b2 = -al }
+  else if (type === "notch") { b0 = 1; b1 = -2 * c; b2 = 1 }
+  else if (type === "lowShelf" || type === "highShelf") {
+    const A = db(gainDb), As = Math.sqrt(A), sq = Math.sqrt(As), t = 2 * sq * al
+    let a0 = 0
+    if (type === "lowShelf") {
+      b0 = As * ((As + 1) - (As - 1) * c + t); b1 = 2 * As * ((As - 1) - (As + 1) * c)
+      b2 = As * ((As + 1) - (As - 1) * c - t); a0 = (As + 1) + (As - 1) * c + t
+      a1 = -2 * ((As - 1) + (As + 1) * c); a2 = (As + 1) + (As - 1) * c - t
+    } else {
+      b0 = As * ((As + 1) + (As - 1) * c + t); b1 = -2 * As * ((As - 1) + (As + 1) * c)
+      b2 = As * ((As + 1) + (As - 1) * c - t); a0 = (As + 1) - (As - 1) * c + t
+      a1 = 2 * ((As - 1) - (As + 1) * c); a2 = (As + 1) - (As - 1) * c - t
+    }
+    b0 /= a0; b1 /= a0; b2 /= a0; a1 /= a0; a2 /= a0
+  } else {
+    const A = 10 ** (gainDb / 40)
+    b0 = 1 + al * A; b1 = -2 * c; b2 = 1 - al * A
+    const a0 = 1 + al / A
+    b0 /= a0; b1 /= a0; b2 /= a0; a1 = (-2 * c) / a0; a2 = (1 - al / A) / a0
+  }
+  if (type === "hp" || type === "lp" || type === "bp" || type === "notch") {
+    const a0 = 1 + al
+    b0 /= a0; b1 /= a0; b2 /= a0; a1 = (-2 * c) / a0; a2 = (1 - al) / a0
+  }
+  const cw = Math.cos(w), c2 = Math.cos(2 * w), s1 = Math.sin(w), s2 = Math.sin(2 * w)
+  const nr = b0 + b1 * cw + b2 * c2, ni = -(b1 * s1 + b2 * s2)
+  const dr = 1 + a1 * cw + a2 * c2, di = -(a1 * s1 + a2 * s2)
+  const dn = dr * dr + di * di
+  return dn > 0 ? Math.sqrt((nr * nr + ni * ni) / dn) : 0
+}
+
+/** Kaiser window (beta=8.6, ~-86 dB sidelobes); I0 via series. */
+function kaiser(n: number, N: number): number {
+  const beta = 8.6, x = (2 * n) / (N - 1) - 1, bx = (beta * x) * (beta * x)
+  const i0 = (v: number): number => {
+    let s = 1, term = 1
+    for (let k = 1; k < 30; k++) { term *= (v * v / 4) / (k * k); s += term; if (term < 1e-14 * s) break }
+    return s
+  }
+  return i0(beta * Math.sqrt(Math.max(0, 1 - x * x))) / i0(beta)
+}
+
+const EQ_FIR_N = 2 * EQ_LINPHASE_M + 1
+const EQ_FIR_BINS = 8192
+/** Symmetric zero-phase FIR (2M+1 taps) sampling the composite magnitude response.
+ *  One kernel per channel class: 0 = stereo+mid, 1 = side. M/S bands use separate kernels (item 105). */
+function eqFirKernel(p: Params, sr: number, side: boolean): Float64Array {
+  const mag = new Float64Array(EQ_FIR_BINS + 1)
+  const hpOn = num(p, "hpHz", 20) > 20 || num(p, "hpSlope", 12) >= 24
+  const lpOn = num(p, "lpHz", 20000) < 20000 || num(p, "lpSlope", 12) >= 24
+  const useMid = num(p, "midGainDb", 0) !== 0
+  const bHz = useMid ? num(p, "midHz", 1000) : num(p, "bellHz", 1000)
+  const bQ = useMid ? num(p, "midQ", 1) : num(p, "bellQ", 1)
+  const bG = useMid ? num(p, "midGainDb", 0) : num(p, "bellGainDb", 0)
+  const stages: [string, number, number, number][] = []
+  if (hpOn) { stages.push(["hp", num(p, "hpHz", 20), 0.707, 0]); if (num(p, "hpSlope", 12) >= 24) stages.push(["hp", num(p, "hpHz", 20), 0.707, 0]) }
+  if (bG !== 0) stages.push(["bell", bHz, bQ, bG])
+  for (let i = 0; i < 8; i++) {
+    const type = str(p, `band${i + 1}Type`, "off")
+    if (type === "off") continue
+    const ch = str(p, `band${i + 1}Channel`, "stereo")
+    const isSide = ch === "side", isMid = ch === "mid"
+    if (side ? !isSide : isSide) continue
+    void isMid
+    const hz = num(p, `band${i + 1}Hz`, 1000), g = num(p, `band${i + 1}GainDb`, 0), q = num(p, `band${i + 1}Q`, 0.707)
+    const s24 = str(p, `band${i + 1}Slope`, "12") === "24"
+    if (type === "tilt") { stages.push(["lowShelf", hz, q, -g / 2]); stages.push(["highShelf", hz, q, g / 2]) }
+    else if ((type === "hp" || type === "lp") && s24) { stages.push([type, hz, 0.707, 0]); stages.push([type, hz, 0.707, 0]) }
+    else stages.push([type === "bell" ? "bell" : type, hz, q, g])
+  }
+  if (lpOn) { stages.push(["lp", num(p, "lpHz", 20000), 0.707, 0]); if (num(p, "lpSlope", 12) >= 24) stages.push(["lp", num(p, "lpHz", 20000), 0.707, 0]) }
+  for (let b = 0; b <= EQ_FIR_BINS; b++) {
+    const f = (b / EQ_FIR_BINS) * (sr / 2)
+    const w = 2 * Math.PI * f / sr
+    let m = 1
+    for (const [t, hz, q, g] of stages) m *= biqMag(t, hz, q, g, sr, w)
+    mag[b] = m
+  }
+  const h = new Float64Array(EQ_FIR_N)
+  const M = EQ_LINPHASE_M
+  // Symmetric: h[M-k] = h[M+k]; compute k=0..M then mirror. Trapezoidal integral
+  // of M(f)cos(2*pi*f*k/sr) over 0..Nyq (bin b at f=b*sr/(2*BINS), endpoints half-weight).
+  const half = new Float64Array(M + 1)
+  for (let k = 0; k <= M; k++) {
+    let s = 0.5 * mag[0]!
+    for (let b = 1; b < EQ_FIR_BINS; b++) s += mag[b]! * Math.cos(Math.PI * b * k / EQ_FIR_BINS)
+    s += 0.5 * mag[EQ_FIR_BINS]! * Math.cos(Math.PI * k)
+    half[k] = (2 * s * ((sr / 2) / EQ_FIR_BINS) / sr)
+  }
+  for (let k = 0; k <= M; k++) { h[M - k] = half[k]! * kaiser(M - k, EQ_FIR_N); h[M + k] = half[k]! * kaiser(M + k, EQ_FIR_N) }
+  // Renormalise DC to the sampled response (window + truncation loss).
+  let dc = 0; for (let n = 0; n < EQ_FIR_N; n++) dc += h[n]!
+  if (Math.abs(dc) > 1e-9 && mag[0]! > 1e-9) { const s = mag[0]! / dc; for (let n = 0; n < EQ_FIR_N; n++) h[n] = h[n]! * s }
+  for (let n = 0; n < EQ_FIR_N; n++) h[n] = flush(h[n]!)
+  return h
+}
+
 const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   const sFr = smoothFramesFor("stock.eq", options, sr)
   // ponytail: 8 bands x 2 cascaded biquads x (L/R-or-M/S slot). Tilt uses lowShelf+highShelf; 24 dB/oct HP/LP cascades both stages.
@@ -559,9 +664,9 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
   let appliedVersion = -1
   let snapInit = false
   let eqBuilt = false
-  const NUMS = 42
+  const NUMS = 43
   const snapN = new Float64Array(NUMS)
-  const snapS: string[] = Array(24).fill("")
+  const snapS: string[] = Array(25).fill("")
   const readSnap = (intoN: Float64Array, intoS: string[]): boolean => {
     let dirty = !snapInit
     let kN = 0, kS = 0
@@ -575,6 +680,7 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
       chkN(num(p, `band${i + 1}Q`, 0.707)); chkN(num(p, `band${i + 1}DynRangeDb`, 0))
       chkS(str(p, `band${i + 1}Type`, "off")); chkS(str(p, `band${i + 1}Slope`, "12")); chkS(str(p, `band${i + 1}Channel`, "stereo"))
     }
+    chkS(str(p, "phaseMode", "minimum"))
     return dirty
   }
   const refresh = (): void => {
@@ -622,14 +728,41 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
   const dynBuf: { i: number; thr: number; range: number; atk: number; rel: number; sc: boolean }[] =
     Array.from({ length: 8 }, () => ({ i: 0, thr: 0, range: 0, atk: 0, rel: 0, sc: false }))
   refreshIfDirty()
+  // Linear-phase FIR path (item 105): lazily built PartitionedConvolvers, rebuilt
+  // only when the structural phaseMode or any EQ param version changes. The
+  // minimum-phase biquad path above stays bit-identical (default).
+  let linConv: PartitionedConvolver | null = null
+  let linSide: PartitionedConvolver | null = null
+  let linVersion = -1
+  let linMode = str(p, "phaseMode", "minimum")
+  const linOn = (): boolean => str(p, "phaseMode", "minimum") === "linear"
+  const ensureLin = (): void => {
+    if (!linOn()) return
+    if (linConv !== null && linVersion === paramVersion && linMode === "linear") return
+    linConv?.dispose(); linSide?.dispose()
+    linConv = new PartitionedConvolver(eqFirKernel(p, sr, false), eqFirKernel(p, sr, false), options.kernels)
+    linSide = new PartitionedConvolver(eqFirKernel(p, sr, true), eqFirKernel(p, sr, true), options.kernels)
+    linVersion = paramVersion; linMode = "linear"
+  }
+  if (linOn()) ensureLin()
   const eqBiquads: Biq[] = []
   for (const band of bandBiquads) for (const pair of band) for (const b of pair) eqBiquads.push(b)
   for (const group of [hp, lp]) for (const pair of group) for (const b of pair) eqBiquads.push(b)
   for (const b of bell) eqBiquads.push(b)
   for (const pair of det) for (const b of pair) eqBiquads.push(b)
+  const linInL = new Float32Array(PART), linInR = new Float32Array(PART)
+  const linWetL = new Float32Array(PART), linWetR = new Float32Array(PART)
+  const linSideInL = new Float32Array(PART), linSideInR = new Float32Array(PART)
+  const linSideWetL = new Float32Array(PART), linSideWetR = new Float32Array(PART)
+  const linDryS = new Float32Array(PART) // side signal delayed by PART to match wet read timing
+  let linDryPos = 0
+  let linFill = 0
   return {
-    id: "stock.eq", type: "stock.eq", params: p, latency: 0,
+    id: "stock.eq", type: "stock.eq", params: p, latency: linOn() ? EQ_LINPHASE_LATENCY : 0,
     reset() {
+      linConv?.reset(); linSide?.reset(); linFill = 0; linDryPos = 0
+      linInL.fill(0); linInR.fill(0); linWetL.fill(0); linWetR.fill(0)
+      linSideInL.fill(0); linSideInR.fill(0); linSideWetL.fill(0); linSideWetR.fill(0); linDryS.fill(0)
       for (const b of eqBiquads) b.reset()
       dEnv.fill(0); dRed.fill(0); dApplied.fill(NaN); tick = 0
       // Dynamic bands: snap back to static configured gain (no post-reset ramp).
@@ -646,6 +779,7 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
       }
     },
     captureState() {
+      if (linOn()) return new Float64Array(0) // convolver history not serialisable; block-cache excluded via scope (linear checks params)
       const out = new Float64Array(eqBiquads.length * BIQ_STATE_LEN + 8 * 3 + 1)
       let o = 0
       for (const b of eqBiquads) o = b.writeState(out, o)
@@ -656,6 +790,7 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
       return out
     },
     restoreState(s) {
+      if (linOn()) { if (s.length === 0) return; throw new Error("stock.eq: invalid state snapshot") }
       if (s.length !== eqBiquads.length * BIQ_STATE_LEN + 8 * 3 + 1) throw new Error("stock.eq: invalid state snapshot")
       let o = 0
       for (const b of eqBiquads) o = b.readState(s, o)
@@ -673,6 +808,32 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
     },
     process(l, r, ctx = {}) {
       refreshIfDirty()
+      if (linOn()) {
+        ensureLin()
+        // Linear-phase path: dynamic bands fall back to static gains (kernel built from static params).
+        // Stereo/mid bands run on L/R via linConv; side bands add (linSide(S)-S) on top, so L/R stay exact
+        // when no side band exists and M/S routing matches the minimum-phase device.
+        for (let i = 0; i < l.length; i++) {
+          const inpL = l[i]!, inpR = r[i]!
+          const wp = linFill
+          const side = (inpL - inpR) / 2
+          const dryS = linDryS[linDryPos]!
+          linDryS[linDryPos] = side
+          if (++linDryPos === PART) linDryPos = 0
+          linInL[wp] = inpL; linInR[wp] = inpR
+          linSideInL[wp] = side; linSideInR[wp] = side
+          const wL = linWetL[wp]!, wR = linWetR[wp]!
+          const delta = linSideWetL[wp]! - dryS
+          l[i] = flush(wL + delta); r[i] = flush(wR - delta)
+          if (++linFill === PART) {
+            linConv!.processBlock(linInL, linInR, linWetL, linWetR)
+            linSide!.processBlock(linSideInL, linSideInR, linSideWetL, linSideWetR)
+            linInL.fill(0); linInR.fill(0); linSideInL.fill(0); linSideInR.fill(0)
+            linFill = 0
+          }
+        }
+        return
+      }
       const hp24 = num(p, "hpSlope", 12) >= 24, lp24 = num(p, "lpSlope", 12) >= 24
       let nActive = 0
       for (let i = 0; i < 8; i++) {
@@ -745,6 +906,7 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
       for (let i = 0; i < 8; i++) dEnv[i] = flush(dEnv[i]!)
     },
     telemetry: () => ({ dynReductionDb: Math.max(...dRed) }),
+    dispose: () => { linConv?.dispose(); linSide?.dispose(); linConv = null; linSide = null },
   }
 }
 

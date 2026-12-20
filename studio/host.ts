@@ -550,6 +550,7 @@ const mixTool: McpTool = {
     type: "object", additionalProperties: false,
     properties: {
       monoTones: { type: "boolean" },
+      verifyTails: { type: "boolean" },
       session: { type: "string" }, revision: { type: "string" },
       fromFrame: { type: "integer", minimum: 0 }, untilFrame: { type: "integer", minimum: 0 },
     },
@@ -2751,6 +2752,7 @@ export class Soundloop {
       const options: BounceOptions = {
         fromFrame: a.fromFrame as number | undefined,
         untilFrame: a.untilFrame as number | undefined,
+        verifyTails: a.verifyTails === true,
         ...this.renderInputs(p, revision, 48000),
         cache: this.stems,
         blockCache: this.blocks,
@@ -2799,6 +2801,7 @@ export class Soundloop {
         ...(rendered.monoTones ? { monoTones: rendered.monoTones.get("master"), monoToneMethod: MONO_TONE_METHOD } : {}),
         nodes, bandLeaders, devices: Object.fromEntries(Object.entries(rendered.telemetry).map(([k, t]) => [k, withoutWindows(t)])),
         ...(dynamics ? { dynamics } : {}),
+        ...(a.verifyTails === true ? { tailFindings: rendered.tailFindings } : {}),
         bandMethod: "Estimated post-fader band RMS from 4096-sample Hann power shares. Taps are not additive. Check overlap with masking and master impact with contribution.",
         ...(report.warnings.length ? { warnings: report.warnings } : {}),
       }

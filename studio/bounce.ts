@@ -58,8 +58,66 @@ const msToFrames = (ms: number, sr: number): number => Math.max(0, Math.round((m
 
 type Lane = NonNullable<Score["automation"]>[number]
 
+/** Residual past a device's declared tail exceeding -80 dBFS (item 105). */
+export interface TailFinding {
+  node: string
+  device: string
+  declaredTailS: number
+  residualPeakDbfs: number
+  residualRmsDbfs: number
+}
+
+/** Opt-in post-tail silence verification accumulator (item 105). */
+export class TailVerifier {
+  private readonly acc = new Map<string, { node: string; device: string; declaredTailS: number; peak: number; sumSq: number; count: number }>()
+  constructor(
+    private readonly plan: BouncePlan,
+    private readonly graph: CompiledGraph,
+    private readonly sr: number,
+  ) {}
+  /** Frame window [from, until) past scoreEnd+tailFrames (post-tail). Accessors use process-frame timeline. */
+  private inWindow(frame: number): boolean {
+    const start = this.plan.scoreEndFrame + this.plan.tailFrames
+    return frame >= start && frame < start + 2 * this.sr
+  }
+  push(nodeId: string, deviceId: string, deviceType: string, frame: number, l: Float32Array, r: Float32Array): void {
+    void deviceType
+    if (!this.inWindow(frame)) return
+    const node = this.graph.nodes.find((n) => n.id === nodeId)!
+    const gd = node?.inserts.find((g) => g.id === deviceId)
+    const declaredTailS = gd ? gd.tailMs / 1000 : 0
+    const key = `${nodeId}\u0000${deviceId}`
+    let a = this.acc.get(key)
+    if (!a) { a = { node: nodeId, device: deviceId, declaredTailS, peak: 0, sumSq: 0, count: 0 }; this.acc.set(key, a) }
+    for (let i = 0; i < l.length; i++) {
+      const x = l[i]!, y = r[i]!
+      const p = Math.max(Math.abs(x), Math.abs(y))
+      if (p > a.peak) a.peak = p
+      a.sumSq += x * x + y * y; a.count += 2
+    }
+  }
+  findings(): TailFinding[] {
+    const out: TailFinding[] = []
+    for (const a of this.acc.values()) {
+      if (a.count === 0) continue
+      const peakDb = a.peak > 0 ? 20 * Math.log10(a.peak) : -Infinity
+      if (peakDb > -80) {
+        const rms = Math.sqrt(a.sumSq / a.count)
+        out.push({
+          node: a.node, device: a.device, declaredTailS: a.declaredTailS,
+          residualPeakDbfs: +peakDb.toFixed(3),
+          residualRmsDbfs: rms > 0 ? +((20 * Math.log10(rms))).toFixed(3) : -Infinity,
+        })
+      }
+    }
+    return out
+  }
+}
+
 export interface BounceOptions {
   sampleRate?: number // integer 1..384000; default 48000
+  /** Opt-in: measure residual energy 2 s past declared tail; findings on BounceDetailed/findings helpers. Default false = zero overhead. */
+  verifyTails?: boolean
   fromFrame?: number // output window start; the render still starts at 0 (history)
   untilFrame?: number // output window end, exclusive; default last note end + tails
   tap?: string // node id to capture; default "master"
@@ -263,7 +321,9 @@ export function bouncePlan(score: Score, options: BounceOptions = {}): BouncePla
   const latencyFrames = msToFrames(nodeById.get(tap)!.pathMs, sampleRate)
 
   const fromFrame = options.fromFrame ?? 0
-  const untilFrame = options.untilFrame ?? scoreEnd + tailFrames
+  // verifyTails extends the default window by the 2 s measurement window (item 105); explicit windows never grow.
+  let untilFrame = options.untilFrame ?? scoreEnd + tailFrames
+  if (options.verifyTails && options.untilFrame === undefined) untilFrame += 2 * sampleRate
   if (!Number.isInteger(fromFrame) || fromFrame < 0)
     throw new RangeError(`fromFrame must be a non-negative integer, got ${String(fromFrame)}`)
   if (!Number.isInteger(untilFrame) || untilFrame < 0)
@@ -825,6 +885,8 @@ export interface BounceDetailed {
   telemetry: Record<string, DeviceTelemetry>
   plan: BouncePlan
   nonFinite: NonFiniteFinding[]
+  /** Opt-in tail findings (item 105); empty unless verifyTails. */
+  tailFindings: TailFinding[]
   /** @internal per-node telemetry accumulators (parallel merge); populated by bounceDetailed. */
   nodeTelemetry?: Map<string, Map<string, TelemetryAcc>>
   /** @internal per-device dynamics windows (parallel merge); populated by bounceDetailed. */
@@ -1509,6 +1571,7 @@ interface NodeBlockPlan { chunks: BlockChunkPlan[] }
 interface RenderOutcome {
   telemetry: Record<string, DeviceTelemetry>
   nonFinite: NonFiniteFinding[]
+  tailFindings: TailFinding[]
   nodeTelemetry?: Map<string, Map<string, TelemetryAcc>>
   dynamicsWindows?: Map<string, DynamicsTelemetry>
   /** Raw global accumulators (exact sums, before mean rounding). */
@@ -1522,6 +1585,7 @@ async function runRender(
 ): Promise<RenderOutcome> {
   const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds, auxTaps } = prep
   const sr = basePlan.sampleRate
+  const tailVerifier = options.verifyTails ? new TailVerifier(plan, graph, sr) : undefined
   const nonFinite: NonFiniteFinding[] = []
   const nonFiniteSeen = new Set<string>()
   // Nodes that ever faulted under "contain": never commit their output/state to caches,
@@ -1999,6 +2063,7 @@ async function runRender(
               }
               processWithParamEvents(dev, left, right, ctx, paramEvents)
               checkOutput(nonFinitePolicy, id, pe.deviceId, blockStart, n, left, right, () => dev.reset?.())
+              tailVerifier?.push(id, pe.deviceId, dev.type, blockStart, left, right)
               if (dev === pe.dev && pe.aux) {
                 // Multi-out plugin auxiliary buses must stay finite independently of the main output.
                 for (const [, [auxL, auxR]] of pe.aux)
@@ -2110,7 +2175,7 @@ async function runRender(
     const dynamicsWindows = new Map<string, DynamicsTelemetry>()
     for (const [id, windows] of dynamicsById) dynamicsWindows.set(id, windows.toJSON())
     for (const [id, windows] of cachedWindows) if (!dynamicsWindows.has(id)) dynamicsWindows.set(id, windows)
-    return { telemetry, nonFinite, nodeTelemetry: nodeTelemetryAcc, dynamicsWindows, telemetryAcc }
+    return { telemetry, nonFinite, tailFindings: tailVerifier ? tailVerifier.findings() : [], nodeTelemetry: nodeTelemetryAcc, dynamicsWindows, telemetryAcc }
   } finally {
     for (const dev of disposables) disposeDevice(dev)
   }
@@ -2121,6 +2186,7 @@ export interface TapAnalysis {
   plan: BouncePlan
   memory: RenderMemoryPlan
   nonFinite: NonFiniteFinding[]
+  tailFindings: TailFinding[]
 }
 
 /** Single-pass streaming render: all requested taps are delivered blockwise to
@@ -2137,8 +2203,8 @@ export async function analyzeTaps(
   options.signal?.throwIfAborted()
   const prep = prepareRender(score, options, taps, false)
   const preseed = await tryParallelPreseed(prep)
-  const { telemetry, nonFinite } = await runRender(prep, consumer, preseed)
-  return { telemetry, plan: prep.plan, memory: prep.memory, nonFinite }
+  const { telemetry, nonFinite, tailFindings } = await runRender(prep, consumer, preseed)
+  return { telemetry, plan: prep.plan, memory: prep.memory, nonFinite, tailFindings }
 }
 
 
@@ -2592,11 +2658,11 @@ export async function bounceDetailed(
     outL.get(id)!.set(l, offset)
     outR.get(id)!.set(r, offset)
   }
-  const { telemetry, nonFinite, nodeTelemetry, dynamicsWindows, telemetryAcc } = await runRender(prep, consumer)
+  const { telemetry, nonFinite, tailFindings, nodeTelemetry, dynamicsWindows, telemetryAcc } = await runRender(prep, consumer)
   const retained = new Map<string, [Float32Array, Float32Array]>()
   for (const id of prep.tapIds) retained.set(id, [outL.get(id)!, outR.get(id)!])
   enforceRetainedLimiterCeiling(prep, retained)
-  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan, nonFinite, nodeTelemetry, dynamicsWindows, telemetryAcc }
+  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan, nonFinite, tailFindings, nodeTelemetry, dynamicsWindows, telemetryAcc }
 }
 
 export interface BounceToWavOptions extends BounceOptions {
@@ -3058,11 +3124,11 @@ async function bounceDetailedPreseeded(
     outL.get(id)!.set(l, offset)
     outR.get(id)!.set(r, offset)
   }
-  const { telemetry, nonFinite, nodeTelemetry, dynamicsWindows, telemetryAcc } = await runRender(prep, consumer, preseed)
+  const { telemetry, nonFinite, tailFindings, nodeTelemetry, dynamicsWindows, telemetryAcc } = await runRender(prep, consumer, preseed)
   const retained = new Map<string, [Float32Array, Float32Array]>()
   for (const id of prep.tapIds) retained.set(id, [outL.get(id)!, outR.get(id)!])
   enforceRetainedLimiterCeiling(prep, retained)
-  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan, nonFinite, nodeTelemetry, dynamicsWindows, telemetryAcc }
+  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan, nonFinite, tailFindings, nodeTelemetry, dynamicsWindows, telemetryAcc }
 }
 
 
@@ -3340,7 +3406,7 @@ export async function analyzeTapMetrics(
   // finish() can apply the same localized envelope bounceDetailed applies.
   const trimCeilings = new Map(prep.tapIds.map((id): [string, number | undefined] => [id, retainedLimiterCeilingDb(prep, id)]))
   const preseed = await tryParallelPreseed(prep)
-  const { telemetry, nonFinite } = await runRender(prep, (tap, channels) => {
+  const { telemetry, nonFinite, tailFindings } = await runRender(prep, (tap, channels) => {
     let acc = accumulators.get(tap)
     if (!acc) {
       acc = new TapMetricsAccumulator(sr, trimCeilings.get(tap), prep.plan.frames)
@@ -3376,7 +3442,7 @@ export async function analyzeTapMetrics(
     if (win) { const t = new MonoToneMeter(sr, prep.plan.fromFrame); t.push(win); monoTonesOut!.set(id, t.report(undefined, 0)) }
     else monoTonesOut!.set(id, tones.get(id)?.report(undefined, trimOf(id)) ?? new MonoToneMeter(sr, prep.plan.fromFrame).report(undefined, trimOf(id)))
   }
-  return { plan: prep.plan, memory: prep.memory, telemetry, nonFinite, taps: metrics, spectra,
+  return { plan: prep.plan, memory: prep.memory, telemetry, nonFinite, tailFindings, taps: metrics, spectra,
     ...(measureTones ? { monoTones: monoTonesOut } : {}) }
 }
 
@@ -3423,6 +3489,11 @@ export function assertMultiPassDeterministic(score: Score, options: BounceOption
   const sampleRate = options.sampleRate ?? DEFAULT_SAMPLE_RATE
   const pluginOpts = options.plugins ? { ...options.plugins, sampleRate } : undefined
   assertMultiPassPluginsDeterministic(compileGraph(score, pluginOpts), pluginOpts)
+}
+
+/** Opt-in post-tail verification (item 105): renders with verifyTails and returns findings. */
+export async function verifyRenderTails(score: Score, options: BounceOptions = {}): Promise<TailFinding[]> {
+  return (await bounceDetailed(score, { ...options, verifyTails: true })).tailFindings
 }
 
 /** Whole-signal per-tap helper for consumers that cannot stream (timbre

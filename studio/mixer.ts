@@ -43,7 +43,9 @@ const STOCK: Record<string, DeviceDescriptor> = {
     [P("trimDb", "dB", -24, 24, 0), P("fadeDb", "dB", -96, 0, 0), P("width", "x", 0, 2, 1), B("mono"), B("invertL"), B("invertR")],
     { meters: ["peak", "correlation"] }),
   "stock.eq": dev("stock.eq", "effect", 2,
-    [P("hpHz", "Hz", 20, 20000, 20, 5), P("lpHz", "Hz", 20, 20000, 20000, 5),
+    // phaseMode: latency-changing structural switch (item 105); never automatable so static PDC stays valid.
+    [{ ...S("phaseMode", ["minimum", "linear"]), auto: false },
+      P("hpHz", "Hz", 20, 20000, 20, 5), P("lpHz", "Hz", 20, 20000, 20000, 5),
       P("hpSlope", "dB/oct", 12, 24, 12, "none"), P("lpSlope", "dB/oct", 12, 24, 12, "none"),
       P("bellGainDb", "dB", -24, 24, 0, 5), P("bellHz", "Hz", 20, 20000, 1000, 5), P("bellQ", "", 0.1, 10, 1, 5),
       // mid* are aliases of the legacy bell (kept for scores written against the older naming).
@@ -259,7 +261,7 @@ export function paramError(p: ParamSpec, value: number | string | boolean | unde
   if (p.name === "oversample" && typeof value === "boolean") return undefined // legacy bool: true -> 2x, false -> 1x
   if (p.unit === "bool")
     return typeof value === "boolean" ? undefined : `${p.name} ${String(value)} is not bool`
-  if (p.auto === "step" && p.unit !== "bool") {
+  if (p.unit.includes("|") && p.min === 0 && p.max === 0 && !p.unit.endsWith("|division")) {
     const ok = typeof value === "string" && p.unit.split("|").includes(value)
     return ok ? undefined : `${p.name} ${String(value)} not in ${p.unit}`
   }
@@ -272,10 +274,12 @@ export function paramError(p: ParamSpec, value: number | string | boolean | unde
     : `${p.name} ${String(value)} out of ${p.min}..${p.max}`
 }
 
+const isChoiceSpec = (p: ParamSpec): boolean => p.unit.includes("|") && p.min === 0 && p.max === 0 && p.unit !== "bool"
+
 /** Spec default: bool → boolean, choice → its name, number → number. */
 function defaultOf(p: ParamSpec): number | string | boolean {
   if (p.unit === "bool") return p.def !== 0
-  if (p.auto === "step" && p.unit !== "bool") return p.unit.split("|")[p.def]
+  if (isChoiceSpec(p)) return p.unit.split("|")[p.def]
   return p.def
 }
 
@@ -325,6 +329,8 @@ function latencyOf(d: Device, plugins?: PluginRuntimeOptions, automation: readon
     return satLatencyFrames(satOversample(d.params.oversample)) * 1000 / (plugins?.sampleRate ?? 48000)
   if (d.type === "stock.convolver")
     return CONVOLVER_PART * 1000 / (plugins?.sampleRate ?? 48000)
+  if (d.type === "stock.eq" && eqPhaseMode(d.params.phaseMode) === "linear")
+    return EQ_LINPHASE_LATENCY * 1000 / (plugins?.sampleRate ?? 48000)
   if (d.type === "plugin") {
     const entry = plugins?.inventory?.plugins.find((p) => p.id === d.plugin)
     return ((entry?.latency ?? 0) * 1000) / (plugins?.sampleRate ?? 48000)
@@ -374,6 +380,10 @@ const feedbackEchoes = (feedback: number): number =>
   feedback > 0 ? Math.ceil(Math.log(0.001) / Math.log(feedback)) : 1
 
 export const CONVOLVER_PART = 512
+/** stock.eq linear-phase FIR: 2049 taps, exact centre tap M=1024 (item 105). Latency = M + PART. */
+export const EQ_LINPHASE_M = 1024
+export const EQ_LINPHASE_LATENCY = EQ_LINPHASE_M + CONVOLVER_PART
+const eqPhaseMode = (v: unknown): string => typeof v === "string" ? v : "minimum"
 
 function tailOf(d: Device, bpm: number, automation: readonly AutomationLane[], sr: number, irFrames?: number): number {
   const p = d.params
