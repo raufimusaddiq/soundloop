@@ -8,7 +8,8 @@
 // C_EXIT_CODE) and wakes the main thread when it dies; see announceExit().
 import { workerData } from "node:worker_threads"
 import { rmSync } from "node:fs"
-import { dirname } from "node:path"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import { assertTrustedBinary } from "./scan.ts"
 import {
   C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
@@ -16,6 +17,7 @@ import {
   CTRL_WORDS, DEFAULT_STARTUP_TIMEOUT_MS,
   MAX_BLOCK_FRAMES, MAX_OUT_BUSES, PAIR_BYTES, RESP_MAX, REQ_MAX,
   OFFSET_REQ, OFFSET_RESP, OFFSET_AUDIO,
+  SHM_BYTES, SHM_HEADER_BYTES, SHM_MAGIC, SHM_PAIR_BYTES, SHM_VERSION,
 } from "./protocol.ts"
 
 interface WorkerData {
@@ -25,6 +27,8 @@ interface WorkerData {
   startupTimeoutMs?: number
   trustedRoots?: string[]
   stateDir?: string
+  /** Opt-in shared-memory audio transport (default off; pipe fallback always). */
+  useShm?: boolean
 }
 
 const wd = workerData as WorkerData
@@ -142,6 +146,117 @@ let childExitDone: Promise<void> = Promise.resolve()
 let resolveChildExit: (() => void) | null = null
 let lastChildPid = 0
 
+// ---- shared-memory audio transport (opt-in per host instance) --------------
+// Bun.mmap is unavailable on Windows ("mmapFile is not supported on
+// Windows"), so map via kernel32 CreateFileMapping/MapViewOfFile through
+// bun:ffi (POSIX: libc mmap). Any failure leaves shm === null and every
+// block rides the pipe exactly as before.
+interface ShmHandle {
+  view: Uint8Array
+  path: string
+  close: () => void
+}
+let shm: ShmHandle | null = null
+let shmFailed = false
+const kern32: any = (() => {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi")
+    return dlopen("kernel32", {
+      CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "ptr" },
+      CreateFileMappingW: { args: ["ptr", "ptr", "u32", "u32", "u32", "ptr"], returns: "ptr" },
+      MapViewOfFile: { args: ["ptr", "u32", "u32", "u32", "u64"], returns: "ptr" },
+      UnmapViewOfFile: { args: ["ptr"], returns: "i32" },
+      CloseHandle: { args: ["ptr"], returns: "i32" },
+      GetLastError: { args: [], returns: "u32" },
+    })
+  } catch { return null }
+})()
+
+function widePath(s: string): Uint8Array {
+  const b = new Uint16Array(s.length + 1)
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i)
+  return new Uint8Array(b.buffer)
+}
+
+function openShm(path: string): ShmHandle | null {
+  if (process.platform === "win32") {
+    if (!kern32) return null
+    const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000
+    const fh = kern32.symbols.CreateFileW(widePath(path), GENERIC_READ | GENERIC_WRITE, 7, null, 2, 0x80, null)
+    if (fh == null || fh === -1 || fh === 0xffffffff) return null
+    const map = kern32.symbols.CreateFileMappingW(fh, null, 0x04, 0, SHM_BYTES, null)
+    if (!map) { try { kern32.symbols.CloseHandle(fh) } catch {} return null }
+    const view = kern32.symbols.MapViewOfFile(map, 0xF001E, 0, 0, BigInt(SHM_BYTES))
+    if (!view) {
+      try { kern32.symbols.CloseHandle(map); kern32.symbols.CloseHandle(fh) } catch {}
+      return null
+    }
+    let ab: ArrayBuffer
+    try {
+      // bun:ffi toArrayBuffer accepts the native pointer number.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { toArrayBuffer } = require("bun:ffi") as typeof import("bun:ffi")
+      ab = toArrayBuffer(view as never, 0, SHM_BYTES)
+    } catch { return null }
+    const u = new Uint8Array(ab)
+    const dv = new DataView(ab)
+    dv.setUint32(0, SHM_MAGIC, true)
+    dv.setUint32(4, SHM_VERSION, true)
+    dv.setUint32(8, MAX_BLOCK_FRAMES, true)
+    dv.setUint32(12, 10, true)
+    return {
+      view: u, path,
+      close: () => {
+        try { kern32.symbols.UnmapViewOfFile(view) } catch {}
+        try { kern32.symbols.CloseHandle(map) } catch {}
+        try { kern32.symbols.CloseHandle(fh) } catch {}
+        try { rmSync(path, { force: true }) } catch {}
+      },
+    }
+  }
+  // POSIX: libc mmap over a temp file (Bun.mmap file-backed works here too,
+  // but libc is uniform). Best effort: failure => pipe fallback.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { dlopen, toArrayBuffer } = require("bun:ffi") as typeof import("bun:ffi")
+    const libc = dlopen("libc.so.6", {
+      open: { args: ["ptr", "i32", "i32"], returns: "i32" },
+      ftruncate: { args: ["i32", "i64"], returns: "i32" },
+      mmap: { args: ["ptr", "u64", "i32", "i32", "i32", "i64"], returns: "ptr" },
+      munmap: { args: ["ptr", "u64"], returns: "i32" },
+      close: { args: ["i32"], returns: "i32" },
+    } as never)
+    const enc2 = new TextEncoder()
+    const fd = (libc.symbols as any).open(enc2.encode(path + "\0"), 0x2 | 0x40, 0o600)
+    if (fd < 0) return null
+    if ((libc.symbols as any).ftruncate(fd, BigInt(SHM_BYTES)) !== 0) { (libc.symbols as any).close(fd); return null }
+    const view = (libc.symbols as any).mmap(null, BigInt(SHM_BYTES), 3, 1, fd, 0n)
+    if (!view || view === -1) { (libc.symbols as any).close(fd); return null }
+    const ab = toArrayBuffer(view as never, 0, SHM_BYTES)
+    const dv = new DataView(ab)
+    dv.setUint32(0, SHM_MAGIC, true); dv.setUint32(4, SHM_VERSION, true)
+    dv.setUint32(8, MAX_BLOCK_FRAMES, true); dv.setUint32(12, 10, true)
+    return {
+      view: new Uint8Array(ab), path,
+      close: () => {
+        try { (libc.symbols as any).munmap(view, BigInt(SHM_BYTES)) } catch {}
+        try { (libc.symbols as any).close(fd) } catch {}
+        try { rmSync(path, { force: true }) } catch {}
+      },
+    }
+  } catch { return null }
+}
+
+function closeShm(): void {
+  if (shm) { try { shm.close() } catch {} shm = null }
+}
+
+function shmPair(pair: number, ch: 0 | 1): Uint8Array {
+  const off = SHM_HEADER_BYTES + (pair * 2 + ch) * SHM_PAIR_BYTES
+  return shm!.view.subarray(off, off + SHM_PAIR_BYTES)
+}
+
 function heartbeat(): void { Atomics.add(ctrl, C_HEARTBEAT, 1) }
 // Progress marker for the main thread's stall detector: every phase change counts.
 function setPhase(n: number): void { Atomics.store(ctrl, C_PHASE, n); Atomics.store(ctrl, C_PHASE_AT, Date.now() | 0); Atomics.store(ctrl, C_PHASE_AT_BASE + (n & 7), Date.now() | 0); heartbeat() }
@@ -193,6 +308,7 @@ function spawnHost(): void {
   childExitDone = new Promise<void>((resolve) => { doneResolve = resolve })
   resolveChildExit = doneResolve
   setPhase(1)
+  closeShm()
   try {
     // The host only reads/writes large state files inside this private dir.
     const env = wd.stateDir ? { ...process.env, SOUNDLOOP_STATE_DIR: wd.stateDir } : process.env
@@ -207,6 +323,19 @@ function spawnHost(): void {
     c.exited.then((code) => handleChildExit(c, code, c.signalCode ?? null))
       .catch(() => handleChildExit(c, null, null))
     setPhase(0)
+    // Opt-in SHM negotiation: create mapping, ask host to attach. Any failure
+    // is silent — audio keeps riding the pipe (older binaries included).
+    if (wd.useShm && !shmFailed) {
+      try {
+        const dir = wd.stateDir ?? tmpdir()
+        const p = join(dir, `shm-${process.pid}-${c.pid ?? 0}-${Math.random().toString(36).slice(2, 10)}.bin`)
+        const h = openShm(p)
+        if (h) {
+          shm = h
+          void attachShm()
+        }
+      } catch { shmFailed = true; closeShm() }
+    }
   } catch (e) {
     child = null
     reader = null
@@ -231,6 +360,22 @@ async function flushChild(): Promise<void> {
   if (!child || !child.stdin) throw new Error("no child")
   const f = child.stdin.flush()
   if (f && typeof (f as Promise<number>).then === "function") await (f as unknown as Promise<number>)
+}
+
+let shmAttachDone: Promise<void> | null = null
+function attachShm(): Promise<void> {
+  if (shmAttachDone) return shmAttachDone
+  shmAttachDone = (async () => {
+    try {
+      if (!child || !shm) return
+      await writeAll(enc.encode(JSON.stringify({ op: "shm_attach", path: shm.path }) + "\n"))
+      await flushChild()
+      const line = await reader!.readLine(RESP_MAX)
+      const parsed = JSON.parse(line) as { ok?: unknown }
+      if (parsed.ok !== true) { shmFailed = true; closeShm() }
+    } catch { shmFailed = true; closeShm() }
+  })()
+  return shmAttachDone
 }
 
 function killChildSync(): void {
@@ -292,8 +437,8 @@ function announceExit(code: number): void {
   } catch { /* nothing left to do on the way out */ }
 }
 
-process.on("exit", (code) => { announceExit(code); killChildSync(); removeStateDir() })
-process.on("uncaughtException", (e) => { noteFatal("uncaught exception", e); killChildSync(); removeStateDir(); process.exit(1) })
+process.on("exit", (code) => { announceExit(code); killChildSync(); closeShm(); removeStateDir() })
+process.on("uncaughtException", (e) => { noteFatal("uncaught exception", e); killChildSync(); closeShm(); removeStateDir(); process.exit(1) })
 process.on("unhandledRejection", () => { /* reported through request paths */ })
 
 const TIMEOUT_MARK = "__TIMEOUT__"
@@ -321,6 +466,7 @@ function sanitizePaths(text: string): string {
 
 async function shutdownChild(): Promise<void> {
   const c = child
+  closeShm()
   if (!c) return
   if (!childExited) {
     try {
@@ -402,9 +548,20 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
   let writeMs = 0
   let waitStart = reqStartMs
 
+  const useShmBlock = op === "process" && !!shm && !shmFailed
   const run = async (): Promise<{ ok: boolean; json: unknown }> => {
     const writeStart = Date.now()
-    if (op === "process") {
+    if (op === "process" && useShmBlock) {
+      // Copy audio into the mapping, send ONLY the JSON control line.
+      const chBytes = frames * 4
+      for (let b = 0; b < inBuses; b++) {
+        shmPair(b, 0).set(audioBytes(b, 0).subarray(0, chBytes), 0)
+        shmPair(b, 1).set(audioBytes(b, 1).subarray(0, chBytes), 0)
+      }
+      const obj = JSON.parse(reqText) as Record<string, unknown>
+      obj.op = "process_shm"
+      await writeAll(enc.encode(JSON.stringify(obj) + "\n"))
+    } else if (op === "process") {
       // Coalesce JSON line + length header + audio into one write.
       const line = enc.encode(reqText + "\n")
       const chBytes = frames * 4
@@ -431,7 +588,13 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
     try { parsed = JSON.parse(respLine) as Record<string, unknown> } catch {
       throw new Error("PROTOCOL:invalid host response")
     }
-    if (parsed.ok === true && op === "process") {
+    if (parsed.ok === true && op === "process" && useShmBlock) {
+      const chBytes = frames * 4
+      for (let b = 0; b < outBuses; b++) {
+        audioBytes(b, 0).set(shmPair(b, 0).subarray(0, chBytes), 0)
+        audioBytes(b, 1).set(shmPair(b, 1).subarray(0, chBytes), 0)
+      }
+    } else if (parsed.ok === true && op === "process") {
       const len = await reader!.readU32()
       if (len !== frames * 8 * outBuses) {
         throw new Error(`PROTOCOL:bad audio frame length ${len}`)
@@ -504,6 +667,7 @@ async function main(): Promise<void> {
   heartbeat()
   Atomics.store(ctrl, C_WORKER_STATE, WS_READY)
   spawnHost()
+  if (shmAttachDone) await shmAttachDone
   for (;;) {
     // Wait only on the observed status word; if it changed, loop and re-read.
     for (;;) {

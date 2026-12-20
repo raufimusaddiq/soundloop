@@ -331,6 +331,7 @@ struct HostState {
     tr: ClapEventTransport,
     tr_playing: bool,
     state_dir: Option<PathBuf>,
+    shm: Option<ShmMap>,
 }
 
 impl HostState {
@@ -387,6 +388,7 @@ impl HostState {
             tr,
             tr_playing: false,
             state_dir,
+            shm: None,
         }
     }
 
@@ -1490,14 +1492,43 @@ impl HostState {
     }
 
     /// Returns false when the binary stream hit EOF mid-frame (host should exit).
+    fn op_shm_attach(&mut self, req: &Json) {
+        let Some(path) = jstr(req, "path") else {
+            write_err("BAD_REQUEST", "missing shm path");
+            return;
+        };
+        match ShmMap::open(path) {
+            Ok(m) => {
+                let bytes = m.bytes();
+                self.shm = Some(m);
+                write_json_line(
+                    format!("{{\"ok\":true,\"shm\":true,\"bytes\":{},\"pairFrames\":{}}}", bytes, SHM_PAIR_FRAMES)
+                        .as_bytes(),
+                );
+            }
+            Err(e) => write_err("SHM_UNAVAILABLE", &e),
+        }
+    }
+
     fn op_process<R: BufRead>(&mut self, req: &Json, reader: &mut Reader<R>) -> bool {
+        self.op_process_inner(req, reader, false)
+    }
+
+    fn op_process_shm(&mut self, req: &Json) -> bool {
+        // No pipe audio: input/output ride the mapping. Reader unused.
+        let mut dummy = stdin_reader();
+        self.op_process_inner(req, &mut dummy, true)
+    }
+
+    fn op_process_inner<R: BufRead>(&mut self, req: &Json, reader: &mut Reader<R>, shm: bool) -> bool {
         if self.plugin.is_null() || !self.active {
+            if !shm { Self::drain_audio(reader); }
             write_err("NOT_ACTIVE", "plugin not active");
             return true;
         }
         let frames = jnum(req, "frames", 0.0) as u32;
         if frames < 1 || frames > self.max_frames || frames as usize > MAX_FRAMES_CAP {
-            Self::drain_audio(reader);
+            if !shm { Self::drain_audio(reader); }
             write_err("BAD_REQUEST", "invalid frame count");
             return true;
         }
@@ -1506,7 +1537,7 @@ impl HostState {
         if (sc && self.audio_in_ports < 2)
             || !(nout_d >= 1.0 && nout_d <= self.audio_out_ports as f64)
         {
-            Self::drain_audio(reader);
+            if !shm { Self::drain_audio(reader); }
             write_err("BAD_REQUEST", "invalid audio bus request");
             return true;
         }
@@ -1523,6 +1554,34 @@ impl HostState {
             out_ptrs[b][0] = unsafe { base.add((2 * MAX_IN_BUSES + 2 * b) * mf) };
             out_ptrs[b][1] = unsafe { base.add((2 * MAX_IN_BUSES + 2 * b + 1) * mf) };
         }
+        let frames_usize = frames as usize;
+        if shm {
+            if self.shm.is_none() {
+                write_err("SHM_UNAVAILABLE", "shm not attached");
+                return true;
+            }
+            // Copy in: pair 0 = main, pair 1 = sidechain (when requested).
+            let map = self.shm.as_ref().unwrap();
+            unsafe {
+                for ch in 0..2 {
+                    let dst = std::slice::from_raw_parts_mut(in_ptrs[0][ch], frames_usize);
+                    let src = std::slice::from_raw_parts(map.channel(0, ch, frames_usize), frames_usize);
+                    dst.copy_from_slice(src);
+                }
+                if sc {
+                    for ch in 0..2 {
+                        let dst = std::slice::from_raw_parts_mut(in_ptrs[1][ch], frames_usize);
+                        let src = std::slice::from_raw_parts(map.channel(1, ch, frames_usize), frames_usize);
+                        dst.copy_from_slice(src);
+                    }
+                } else if self.audio_in_ports >= 2 {
+                    for ch in 0..2 {
+                        let s = std::slice::from_raw_parts_mut(in_ptrs[1][ch], frames_usize);
+                        s.fill(0.0);
+                    }
+                }
+            }
+        } else {
         let Some(len) = reader.read_u32() else { return false };
         let expected = frames.wrapping_mul(8).wrapping_mul(if sc { 2 } else { 1 });
         if len != expected {
@@ -1533,7 +1592,6 @@ impl HostState {
             write_err("BAD_REQUEST", "bad audio frame length");
             return true;
         }
-        let frames_usize = frames as usize;
         unsafe {
             let s = std::slice::from_raw_parts_mut(in_ptrs[0][0], frames_usize);
             if !read_f32_slice(s, reader) { return false; }
@@ -1550,6 +1608,7 @@ impl HostState {
                 let s = std::slice::from_raw_parts_mut(in_ptrs[1][1], frames_usize);
                 s.fill(0.0);
             }
+        }
         }
 
         let params_req = req.get("params");
@@ -1901,6 +1960,24 @@ impl HostState {
             write_err("PROCESS_FAILED", "plugin process returned error");
             return true;
         }
+        if shm {
+            // Copy out into the mapping; only the JSON line crosses the pipe.
+            let map = self.shm.as_ref().unwrap();
+            unsafe {
+                for b in 0..nout as usize {
+                    if self.out_ch[b] == 1 {
+                        std::ptr::copy_nonoverlapping(out_ptrs[b][0], out_ptrs[b][1], frames_usize);
+                    }
+                    for ch in 0..2 {
+                        let src = std::slice::from_raw_parts(out_ptrs[b][ch], frames_usize);
+                        let dst = std::slice::from_raw_parts_mut(map.channel(b, ch, frames_usize), frames_usize);
+                        dst.copy_from_slice(src);
+                    }
+                }
+            }
+            write_json_line(b"{\"ok\":true}");
+            return true;
+        }
         let mut out = Vec::new();
         out.extend_from_slice(b"{\"ok\":true}\n");
         let olen = frames.wrapping_mul(8).wrapping_mul(nout);
@@ -2003,6 +2080,12 @@ fn main() {
                     break;
                 }
             }
+            "process_shm" => {
+                if !host.op_process_shm(&req) {
+                    break;
+                }
+            }
+            "shm_attach" => host.op_shm_attach(&req),
             "list" => host.op_list(&req),
             "init" => host.op_init(&req),
             "activate" => host.op_activate(&req),
