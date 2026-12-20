@@ -55,7 +55,8 @@ const KEYS = {
   clip: ["pattern", "at", "repeats", "transpose"],
   audioClip: ["id", "asset", "anchor", "sourceStartFrame", "sourceEndFrame", "gainDb", "fadeInFrames", "fadeOutFrames", "fadeCurve", "reverse", "warp", "lane", "muted"],
   "audioClip.anchor": ["tick", "frame"],
-  "audioClip.warp": ["mode", "targetTicks", "pitchSt", "formantPreserve"],
+  "audioClip.warp": ["mode", "targetTicks", "pitchSt", "formantPreserve", "warpMarkers"],
+  "audioClip.warpMarker": ["sourceSec", "beat"],
   device: ["id", "type", "asset", "source", "patch", "preset", "pack", "sfz", "tables", "plugin", "version", "state", "binaryDigest", "params", "key"],
   "device.key": ["track", "bus", "return", "tap"],
   chain: ["id", "owner", "order"],
@@ -136,6 +137,9 @@ export function checkKnownKeys(score: unknown): void {
       checkKeys(c, KEYS.audioClip, at)
       checkKeys(c.anchor, KEYS["audioClip.anchor"], `anchor of ${at}`)
       checkKeys(c.warp, KEYS["audioClip.warp"], `warp of ${at}`)
+      if (typeof c.warp === "object" && c.warp !== null)
+        for (const m of objects((c.warp as Record<string, unknown>).warpMarkers))
+          checkKeys(m, KEYS["audioClip.warpMarker"], `warpMarker of ${at}`)
     })
   }
   for (const d of objects(s.devices)) {
@@ -757,6 +761,19 @@ function checkAudioClips(track: Track): void {
     if (w.pitchSt !== undefined && (typeof w.pitchSt !== "number" || !Number.isFinite(w.pitchSt) || Math.abs(w.pitchSt) > 24))
       throw Error(`${where}: warp.pitchSt must be a number in -24..24`)
     if (w.formantPreserve !== undefined && typeof w.formantPreserve !== "boolean") throw Error(`${where}: warp.formantPreserve must be a boolean`)
+    if (w.warpMarkers !== undefined) {
+      if (!Array.isArray(w.warpMarkers) || w.warpMarkers.length > 4096) throw Error(`${where}: warp.warpMarkers must be an array of at most 4096 markers`)
+      let lastSrc = -Infinity, lastBeat = -Infinity
+      for (const m of w.warpMarkers) {
+        if (typeof m !== "object" || m === null) throw Error(`${where}: warp.warpMarkers entries must be objects`)
+        const mk = m as { sourceSec?: unknown; beat?: unknown }
+        if (typeof mk.sourceSec !== "number" || !Number.isFinite(mk.sourceSec) || mk.sourceSec < 0) throw Error(`${where}: warpMarkers.sourceSec must be a number >= 0`)
+        if (typeof mk.beat !== "number" || !Number.isFinite(mk.beat) || mk.beat < 0) throw Error(`${where}: warpMarkers.beat must be a number >= 0`)
+        if (mk.sourceSec <= lastSrc || mk.beat <= lastBeat) throw Error(`${where}: warpMarkers must strictly increase in sourceSec and beat`)
+        lastSrc = mk.sourceSec; lastBeat = mk.beat
+      }
+    }
+    if (w.warpMarkers !== undefined && w.mode === "none") throw Error(`${where}: warpMarkers need a warp mode; drop them for mode none`)
     if (w.mode === "none" && (w.targetTicks !== undefined || (w.pitchSt ?? 0) !== 0)) throw Error(`${where}: warp.mode none cannot stretch or pitch-shift; use repitch, beats, vocal or poly`)
     if (w.mode === "repitch" && w.targetTicks !== undefined && (w.pitchSt ?? 0) !== 0) throw Error(`${where}: repitch derives pitch from targetTicks; drop pitchSt or targetTicks`)
   }

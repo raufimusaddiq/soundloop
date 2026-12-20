@@ -36,6 +36,11 @@ export type FadeCurve = "linear" | "equalPower" | "exp"
 /** Render policy when a device emits NaN/Infinity: "abort" throws NON_FINITE_AUDIO (default); "contain" zeroes the block, resets the device and records a finding. */
 export type OnNonFinite = "abort" | "contain"
 export type WarpMode = "none" | "repitch" | "beats" | "vocal" | "poly"
+/** One tempo-locked warp anchor: a source position (seconds from the trimmed selection start)
+ *  lands exactly on a score beat (quarter notes from the clip start tick). Segment rates between
+ *  consecutive markers (and the clip endpoints) follow the map piecewise, so transients stay on
+ *  the beat grid across tempoMap ramps/steps. */
+export interface WarpMarker { sourceSec: number; beat: number }
 /** Timeline audio region. Content-addressed `asset` (WAV 8/16/24/32/float or FLAC) is converted to the session rate at render. */
 export interface AudioClip {
   id: string
@@ -60,6 +65,9 @@ export interface AudioClip {
     pitchSt?: number
     /** Keep the spectral envelope when pitch-shifting (vocal defaults true, poly false; ignored by repitch/beats). */
     formantPreserve?: boolean
+    /** Tempo-locked anchors (sourceSec from selection start → beat from clip start). When omitted
+     *  and `targetTicks` crosses a tempoMap change, beats are derived from the tempoMap. */
+    warpMarkers?: WarpMarker[]
   }
   /** Comping take lane, 0..255 (default 0). Higher lanes win over lower ones where takes overlap. */
   lane?: number

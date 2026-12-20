@@ -1,9 +1,49 @@
 // studio/audioclip.ts — timeline AudioClip engine: placement (tempoMap-aware), trim, warp, reverse,
 // gain, explicit fades, comp-lane priority and automatic overlap crossfades. Renders one track's audio
 // layer to stereo at the session rate; bounce.ts feeds it ahead of the track's insert chain.
-import { scoreFrameToTick, scoreTickToFrame } from "./score.ts"
+import { PPQ, scoreFrameToTick, scoreTickToFrame, tempoSegments } from "./score.ts"
 import type { AudioClip, FadeCurve, Score, Track } from "./types.ts"
 import { warpCached, type WarpRequest } from "./warp.ts"
+
+type Knot = { src: number; dst: number }
+
+/** Piecewise source→output frame map for a clip: explicit warpMarkers win; otherwise, when the
+ *  clip is tempo-synced (targetTicks) and the tempoMap changes inside it, knots are derived at
+ *  every tempo breakpoint the clip crosses. Undefined = uniform ratio (legacy bit-identical path). */
+export function clipWarpMap(score: Score, clip: AudioClip, sr: number, span: ClipSpan): Knot[] | undefined {
+  const w = clip.warp
+  if (!w || w.mode === "none") return undefined
+  const inLen = span.srcTo - span.srcFrom, outFrames = span.outFrames
+  const markers = w.warpMarkers
+  if (markers?.length) {
+    const knots: Knot[] = [{ src: 0, dst: 0 }]
+    for (const m of [...markers].sort((a, b) => a.sourceSec - b.sourceSec)) {
+      const src = Math.round(m.sourceSec * sr)
+      if (src <= 0 || src >= inLen) continue
+      const tick0 = "tick" in clip.anchor ? clip.anchor.tick : scoreFrameToTick(span.startFrame, score, sr)
+      const dst = scoreTickToFrame(tick0 + Math.round(m.beat * PPQ), score, sr) - span.startFrame
+      const prev = knots[knots.length - 1]!
+      if (src > prev.src && dst > prev.dst && dst < outFrames) knots.push({ src, dst })
+    }
+    knots.push({ src: inLen, dst: outFrames })
+    return knots.length > 2 ? knots : undefined
+  }
+  if (w.targetTicks === undefined) return undefined
+  const segs = tempoSegments(score)
+  if (segs.length < 2) return undefined
+  const tick0 = "tick" in clip.anchor ? clip.anchor.tick : scoreFrameToTick(span.startFrame, score, sr)
+  const knots: Knot[] = [{ src: 0, dst: 0 }]
+  for (const p of segs) {
+    if (p.atTick <= tick0 || p.atTick >= tick0 + w.targetTicks) continue
+    const dst = scoreTickToFrame(p.atTick, score, sr) - span.startFrame
+    // source position of this tick: linear in ticks across the clip (the clip spans targetTicks)
+    const src = Math.round((inLen * (p.atTick - tick0)) / w.targetTicks)
+    const prev = knots[knots.length - 1]!
+    if (src > prev.src && dst > prev.dst && dst < outFrames) knots.push({ src, dst: Math.min(outFrames - 1, dst) })
+  }
+  knots.push({ src: inLen, dst: outFrames })
+  return knots.length > 2 ? knots : undefined
+}
 
 /** Session-rate stereo PCM plus the asset's native rate (trim bounds are native frames). */
 export type AudioPcm = [Float32Array, Float32Array] & { sourceRate?: number }
@@ -122,7 +162,7 @@ export function renderAudioTrack(score: Score, track: Track, sr: number, lookup:
     let body: Float32Array[]
     if (w === undefined || w.mode === "none") body = slice.map((x) => x.slice())
     else {
-      const req: WarpRequest = { mode: w.mode, outFrames: span.outFrames, pitchSt: w.pitchSt ?? 0, formantPreserve: w.formantPreserve ?? w.mode === "vocal" }
+      const req: WarpRequest = { mode: w.mode, outFrames: span.outFrames, pitchSt: w.pitchSt ?? 0, formantPreserve: w.formantPreserve ?? w.mode === "vocal", map: clipWarpMap(score, clip, sr, span) }
       body = warpCached(clip.asset, [span.srcFrom, span.srcTo], slice, sr, req).map((x) => x.slice())
     }
     if (clip.reverse) for (const x of body) x.reverse()

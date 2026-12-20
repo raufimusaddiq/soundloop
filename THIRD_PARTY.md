@@ -7,6 +7,19 @@ download a plugin at build time.
 | --- | --- | --- |
 | [miniaudio.h](studio/audio/vendor/miniaudio.h) | [miniaudio 0.11.26](https://github.com/mackron/miniaudio/blob/877ea4a7c2601c7b0f2a44e83dfac42e6470fea6/miniaudio.h) by David Reid | MIT-0 option, license at the end of the header. Git blob `b8f61372d97c88b54b97227a5d1d60902726b8e4` |
 
+## Signalsmith Stretch (not vendored)
+
+[Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch)
+is a header-only C++ time-stretcher (MIT). It is **not** vendored in this
+tree: building it to deterministic WASM needs a C++→WASM toolchain
+(emscripten, or clang/zig with a wasm target), none of which is available
+in the offline build environment (only `rustc` is on PATH, and the engine
+must stay bit-identical across runs). `studio/warp.ts` therefore implements
+its own variable-rate phase-locked vocoder behind the `setWarpBackend`
+hook; a future native Signalsmith build can replace the built-in kernels
+through that hook without touching callers, and would be pinned here with
+its upstream revision and MIT license text at that point.
+
 The plugin host/test ABI declarations ([clap_abi.rs](studio/plugins/host/clap_abi.rs)
 and [vst3_abi.rs](studio/plugins/host/vst3_abi.rs)) are Cargo-free Rust
 declarations matching the published CLAP 1.2.6 binary headers and a clean-room
