@@ -99,6 +99,7 @@ const STOCK: Record<string, DeviceDescriptor> = {
     [S("waveform", ["sine", "saw", "square", "triangle", "pulse"]), P("cutoffHz", "Hz", 20, 20000, 4000, 5),
       P("resonance", "", 0, 1.5, 0.2, 5), S("filterMode", ["lp", "hp", "bp", "lp24"]),
       P("filterDriveDb", "dB", 0, 24, 0, "none"),
+      { ...P("filterOversample", "x", 1, 2, 2, "none"), auto: false }, // quantised 1|2 for the filter-drive tanh (item 95); shifts internal group delay, not automatable
       P("attackS", "s", 0, 5, 0.01, "none"), P("decayS", "s", 0, 5, 0.1, "none"),
       P("sustain", "", 0, 1, 0.7, "none"), P("releaseS", "s", 0, 10, 0.3, "none"), P("glideMs", "ms", 0, 500, 0, "none"),
       S("osc2Wave", ["off", "sine", "saw", "square", "triangle", "pulse"]),

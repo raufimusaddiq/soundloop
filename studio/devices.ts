@@ -1184,11 +1184,11 @@ class HbUp {
   reset(): void { this.h.fill(0); this.w = 0 }
   push(x: number, out: Float64Array, o: number): void {
     this.w = (this.w + 1) & 63; this.h[this.w] = x
-    const g = (k: number): number => this.h[(this.w - k) & 63]!
-    const half = HB_M / 2
+    // Inlined ring reads (no per-push closure): same tap order => bit-identical output.
+    const h = this.h, w = this.w, half = HB_M / 2
     let acc = 0
-    for (let j = 0; j < half; j++) acc += HB_C[j]! * (g(half + j) + g(half - j - 1))
-    out[o] = g(half); out[o + 1] = 2 * acc
+    for (let j = 0; j < half; j++) acc += HB_C[j]! * (h[(w - half - j) & 63]! + h[(w - half + j + 1) & 63]!)
+    out[o] = h[(w - half) & 63]!; out[o + 1] = 2 * acc
   }
 }
 /** 2 samples in (time order) -> 1 out; delay HB_M input samples. */
@@ -1198,10 +1198,10 @@ class HbDown {
   push(a: number, b: number): number {
     this.w = (this.w + 1) & 127; this.h[this.w] = a
     this.w = (this.w + 1) & 127; this.h[this.w] = b
-    const g = (k: number): number => this.h[(this.w - k) & 127]!
+    const h = this.h, w = this.w
     let acc = 0
-    for (let j = 0; j < HB_M / 2; j++) acc += HB_C[j]! * (g(HB_M + 2 + 2 * j) + g(HB_M - 2 * j))
-    return 0.5 * g(HB_M + 1) + acc
+    for (let j = 0; j < HB_M / 2; j++) acc += HB_C[j]! * (h[(w - HB_M - 2 - 2 * j) & 127]! + h[(w - HB_M + 2 * j) & 127]!)
+    return 0.5 * h[(w - HB_M - 1) & 127]! + acc
   }
 }
 
@@ -1452,6 +1452,8 @@ interface SynthVoice extends Gesture, AllocatedVoice {
   detune: Float64Array; panL: Float64Array; panR: Float64Array
   lfoPhase: number; lfoHold: number; lfoSeed: number
   filtL: Biq; filtR: Biq
+  /** 2x half-band filter-drive state; allocated lazily per voice while the drive stage is engaged (item 95). */
+  hb?: { upL: HbUp; upR: HbUp; dnL: HbDown; dnR: HbDown }
   /** Velocity cutoff factor (velCutoff is per-voice constant): target = device cutoff x factor. */
   velFactor: number
   /** Last coefficients actually applied to the per-voice filters. */
@@ -1563,6 +1565,8 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
   let voiceSteals = 0
   let frame = 0
   const declick = new DeClick(deClickDecay(sr))
+  // Scratch for the 2x filter-drive stage: HbUp emits 2 samples, HbDown consumes a pair (item 95).
+  const hbA = new Float64Array(2), hbB = new Float64Array(2)
   // Reused controller scratch (no per-block filter/sort alloc) and unison-array pool.
   const ctlScratch: (CcEvent | PitchBendEvent)[] = []
   const arrayPool: { detune: Float64Array; panL: Float64Array; panR: Float64Array; ph1: Float64Array; ph2: Float64Array }[] = []
@@ -1604,6 +1608,9 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
       const filterDriveDb = clamp(num(p, "filterDriveDb", 0), 0, 24)
       const filterDrive = db(filterDriveDb)
       const filterDriveNorm = Math.tanh(Math.min(filterDrive, 4))
+      // 2x half-band oversampling of the drive tanh (item 95); oversample 1 keeps the P0 per-sample path.
+      const driveOs2 = filterDriveDb > 0 && num(p, "filterOversample", 2) >= 1.5
+      const filterDriveInv = 1 / filterDriveNorm // os2 path: multiply instead of divide (P0 divide stays on the os1 path)
       const tau = (num(p, "glideMs", 0) / 1000) * sr
       const osc2Wave = str(p, "osc2Wave", "off")
       const osc2Detune = num(p, "osc2DetuneCents", 0)
@@ -1674,6 +1681,8 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         for (const v of voices) {
           const voiceUnison = v.ph1.length
           const unisonNorm = voiceUnison > 1 ? 1 / Math.sqrt(voiceUnison) : 1
+          // Half-band drive state lives on the voice: allocated on first engaged sample, cleared with it.
+          const hb = driveOs2 ? (v.hb ??= { upL: new HbUp(), upR: new HbUp(), dnL: new HbDown(), dnR: new HbDown() }) : undefined
           let age = v.age
           for (let i = Math.max(a, v.start); i < b; i++, age++) {
           // CC64: a note reaching note-off with the pedal down keeps sounding until the pedal lifts.
@@ -1759,7 +1768,13 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
             rawL += n; rawR += n
           }
           rawL *= unisonNorm; rawR *= unisonNorm
-          if (filterDriveDb > 0) {
+          if (hb) {
+            // 2x rate: upsample L/R, saturate both half-band samples, decimate. The pair's group
+            // delay (SAT_HALFBAND_M frames) is internal to the generator; device latency stays 0.
+            hb.upL.push(rawL, hbA, 0); hb.upR.push(rawR, hbB, 0)
+            rawL = hb.dnL.push(Math.tanh(hbA[0]! * filterDrive) * filterDriveInv, Math.tanh(hbA[1]! * filterDrive) * filterDriveInv)
+            rawR = hb.dnR.push(Math.tanh(hbB[0]! * filterDrive) * filterDriveInv, Math.tanh(hbB[1]! * filterDrive) * filterDriveInv)
+          } else if (filterDriveDb > 0) {
             rawL = Math.tanh(rawL * filterDrive) / filterDriveNorm
             rawR = Math.tanh(rawR * filterDrive) / filterDriveNorm
           }
