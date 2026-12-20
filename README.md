@@ -68,8 +68,14 @@ synthesis techniques (FM, additive, modal, Karplus-Strong, formant,
 wavefolding, granular-style delay clouds): read them, then adapt character,
 envelope and partials in your own voice instead of dropping one in unchanged.
 Use stock FX (`stock.eq`, `stock.compressor`, `stock.saturation`,
-`stock.reverb`, `stock.delay` and the rest of `device {}`) for mix and
-master.
+`stock.reverb`, `stock.delay` and the rest of `device {}`) for mix and master.
+Every delivery must meet the studio-quality bar across all five pillars:
+designed, layered timbres; purposeful, gain-staged, musically timed FX chains
+free of mud, clicks and aliasing; clean mixing with frequency separation,
+sub/low-end discipline, dynamic contrast, headroom and masking clarity;
+mastering to target loudness (LUFS)/LRA under a true-peak ceiling with
+verified exports and translation; and intentional stereo image, front-to-back
+depth and verified mono compatibility.
 
 Generated SFZ presets on `stock.multisampler` — `stock.keys`, `stock.kit`,
 `stock.strings`, `stock.winds`, `stock.brass` — and inline SFZ using

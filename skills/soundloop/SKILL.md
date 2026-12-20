@@ -148,6 +148,29 @@ takes IDs; local `new`, `import`, `unpack`, `scan-plugins` and
 Use `soundfont-list` and `soundfont-import` locally for SF2/SF3 conversion.
 Use `sfz.import` with project hashes or generated names over MCP.
 
+## Studio-quality bar (non-negotiable)
+
+Every deliverable is finished studio work, not a demo. All five pillars must be
+addressed before `deliver`:
+
+1. **Sound design:** intentional, layered, brief-specific timbre. Author or
+   adapt crafted synthesis with expressive articulation, velocity/register
+   response and texture; no generic raw defaults or untouched presets as a
+   signature sound.
+2. **Effects:** purposeful, gain-staged, musically timed FX chains. Saturation,
+   modulation, EQ shaping and dynamics serve the arrangement, with no mud,
+   clicks, ringing, aliasing or uncontrolled noise.
+3. **Mixing:** clean frequency separation, disciplined sub/low end, dynamic
+   contrast, headroom, sidechain/masking clarity and a clear stem hierarchy.
+   Fix gain staging and sources before limiting.
+4. **Mastering:** hit the brief's target loudness (LUFS) and loudness range
+   (LRA), obey the true-peak ceiling with margin, keep tonal balance
+   translating across playback systems, and verify the exact delivered WAV.
+5. **Spatial & stereo spacing:** intentional stereo image, front-to-back depth
+   (direct sound, early reflections, reverb/delay tail separation), crisp pan
+   placement and verified mono compatibility. Keep sub/low end centered and
+   measure width, correlation and mono fold-down loss.
+
 ## Working loop
 
 1. Inspect before editing: head revision, inventory, previous renders.

@@ -123,6 +123,11 @@ sound, probing it before arranging.
   them, not by habit.
 - Preserve section dynamics through mastering. `master {targetLufs}` sets limiter drive;
   check the tonal-shift warning it returns.
+- **Studio-quality bar:** finished work must satisfy all five pillars — designed,
+  layered timbres; purposeful, gain-staged, timed FX chains free of mud, clicks and
+  aliasing; clean frequency separation and headroom with disciplined low end;
+  loudness (LUFS)/LRA targets under a true-peak ceiling verified on the export; and
+  intentional stereo image, front-to-back depth and verified mono compatibility.
 
 ## 9. Pre-delivery checklist
 
@@ -138,6 +143,10 @@ sound, probing it before arranging.
       competing parts with `masking`, then compare `translation` profiles.
       `audition` provides actual audio. Report if nobody listened.
 - [ ] Mix: no clipping, controlled tails, mono low end (`mix`, `inspect`).
+- [ ] Effects are purposeful, gain-staged and temporally clean (no clicks, mud,
+      ringing or aliasing); stereo width, depth and mono fold-down were checked.
+- [ ] Mastering hits the loudness (LUFS) and LRA targets under the true-peak
+      ceiling on the exported file; tonal balance translates across profiles.
 - [ ] Delivery limits pass on the exported file (`verify`).
 
 ## 10. A/B by taste (keep both)

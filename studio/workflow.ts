@@ -19,15 +19,15 @@ export const stages = [
 // A creative loop distinct from the four mandatory evidence markers.
 export const productionLoop = [
   { topic: "brief", tools: ["guide", "schema"] },
-  { topic: "design", tools: ["guide", "patches", "dsl", "lab", "generate", "probe"], note: "design playbook: skills/soundloop/references/taste-and-sound-identity.md" },
+  { topic: "design", tools: ["guide", "patches", "dsl", "lab", "generate", "probe"], note: "design playbook: skills/soundloop/references/taste-and-sound-identity.md; studio bar: layered intentional sound design, purposeful gain-staged FX" },
   { topic: "synthesis", tools: ["lab", "dsl", "probe"] },
   { topic: "instruments", tools: ["capabilities", "device", "patches", "packages", "probe"] },
   { topic: "performance", tools: ["create", "script", "edit"] },
   { topic: "layering", tools: ["layers", "preflight"] },
-  { topic: "spatial", tools: ["bounce", "sheet", "contribution"] },
-  { topic: "mixing", tools: ["mix", "timbre", "palette", "masking", "phase", "audibility", "vocalSpace", "translation"] },
+  { topic: "spatial", tools: ["bounce", "sheet", "contribution"], note: "studio bar: intentional stereo image, front-to-back depth and verified mono compatibility" },
+  { topic: "mixing", tools: ["mix", "timbre", "palette", "masking", "phase", "audibility", "vocalSpace", "translation"], note: "studio bar: frequency separation, sub/low-end discipline, dynamics, headroom, masking clarity and stem hierarchy" },
   { topic: "evaluation", tools: ["review", "audition", "compare"], revise: "Return to the cause before mastering." },
-  { topic: "delivery", tools: ["master", "preflight", "bounce", "review", "verify", "deliver"] },
+  { topic: "delivery", tools: ["master", "preflight", "bounce", "review", "verify", "deliver"], note: "studio bar: target LUFS and LRA, true-peak ceiling compliance, tonal translation and verified export" },
 ]
 
 type Master = { audio: string; frames: number; format: string; afterPreflight: boolean }

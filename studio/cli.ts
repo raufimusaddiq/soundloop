@@ -16,6 +16,7 @@ import { diff, inspect, verify } from "./perception.ts"
 import { compareReference } from "./reference.ts"
 import { analyzeVocal } from "./vocal.ts"
 import { closest, publicError } from "./errors.ts"
+import pkg from "../package.json"
 
 function usage(message: string): Error {
   return Object.assign(new Error(message), { code: "USAGE" })
@@ -33,6 +34,7 @@ const local = [
   "inspect-file <file.wav>", "verify-file <file.wav> <limits-json>",
   "compare-files <a.wav> <b.wav>", "reference-file <mix.wav> <reference.wav> [--summary]",
   "vocal-file <vocal.wav> [bed.wav]", "audition <json> [--play|--stdout]",
+  "version [--json]",
 ]
 // CLI-only conveniences. MCP clients always send JSON arguments and never paths.
 /** Tools that accept one bare word instead of JSON, e.g. device stock.eq. */
@@ -60,6 +62,7 @@ Instrument design: capabilities → guide instruments / guide design → dsl / d
 Production: new → ${stages.map(s => s.tool).join(" → ")}. Run status to resume.
 new always starts a separate session. Use script or edit to revise an existing one.
 Review includes sheet (waveform + spectrogram). Use --stdout for PNG.
+Version: soundloop --version, soundloop -V or soundloop version prints ${pkg.version} (add --json for JSON).
 Local commands:
   ${local.join("\n  ")}
 Session tools:
@@ -183,6 +186,11 @@ async function play(path: string) {
 
 async function main() {
   const [, , command = "describe", arg, path, end] = Bun.argv
+  if (command === "--version" || command === "-V" || command === "version") {
+    if (arg === "--json") return { name: "soundloop", version: pkg.version }
+    console.log(`soundloop ${pkg.version}`)
+    return
+  }
   if (["help", "--help", "-h"].includes(command) || arg === "--help") {
     const name = arg === "--help" ? command : arg
     if (!name) { console.log(help); return }
