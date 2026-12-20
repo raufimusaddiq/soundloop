@@ -1,11 +1,14 @@
-import { expect, test } from "bun:test"
-import { existsSync, readFileSync } from "node:fs"
+import { afterAll, expect, test } from "bun:test"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import pkg from "../package.json"
 
 const root = join(import.meta.dir, "..")
+const home = mkdtempSync(join(tmpdir(), "soundloop-version-test-"))
+afterAll(() => rmSync(home, { recursive: true, force: true }))
 const cli = (...args: string[]) => Bun.spawnSync([process.execPath, join(import.meta.dir, "cli.ts"), ...args], {
-  env: { ...process.env, SOUNDLOOP_HOME: join(root, ".soundloop-test-version"), SOUNDLOOP_PLUGIN_PATH: "", SOUNDLOOP_REGISTRY: "" },
+  env: { ...process.env, SOUNDLOOP_HOME: home, SOUNDLOOP_PLUGIN_PATH: "", SOUNDLOOP_REGISTRY: "" },
 })
 
 test("package metadata and CLI version flags stay aligned", () => {
@@ -18,6 +21,13 @@ test("package metadata and CLI version flags stay aligned", () => {
   const json = cli("version", "--json")
   expect(json.exitCode).toBe(0)
   expect(JSON.parse(json.stdout.toString())).toEqual({ name: "soundloop", version: pkg.version })
+  const versionHelp = cli("version", "--help")
+  expect(versionHelp.exitCode).toBe(0)
+  expect(versionHelp.stdout.toString().trim()).toBe("soundloop version [--json]")
+  const bogus = cli("version", "--bogus")
+  expect(bogus.exitCode).toBe(1)
+  expect(bogus.stderr.toString()).toContain("Usage: soundloop version [--json]")
+  expect(JSON.parse(bogus.stderr.toString()).code).toBe("USAGE")
 })
 
 test("help documents version and release docs cover the studio-quality bar", () => {

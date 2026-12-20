@@ -1,14 +1,15 @@
 // .github/scripts/release.ts — stage and smoke-test the cross-platform release bundle. Usage:
 //   bun .github/scripts/release.ts stage <windows|linux|macos> <version>
-//   bun .github/scripts/release.ts smoke <extracted-bundle-dir>
+//   bun .github/scripts/release.ts smoke <extracted-bundle-dir> [<version>]
 //
 // The CLI itself is built first with `bun run build:cli` (artifacts/soundloop[.exe]).
 // Hosts are Cargo-free Rust (rustc --edition 2024); monitor-daemon stays on C.
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs"
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { buildDaemon, DAEMON_BINARY_NAME } from "../../studio/audio/build.ts"
 import { buildPlugins, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME } from "../../studio/plugins/build.ts"
+import pkg from "../../package.json"
 
 const [mode, ...rest] = process.argv.slice(2)
 
@@ -25,6 +26,7 @@ function currentPlatform(): "windows" | "linux" | "macos" {
 function stage(platform: string, version: string): void {
   if (platform !== currentPlatform()) fail(`cannot stage ${platform} on ${currentPlatform()}`)
   if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) fail(`invalid release version "${version}"`)
+  if (version !== pkg.version) fail(`release version "${version}" does not match package.json version "${pkg.version}"`)
   const repo = resolve(import.meta.dir, "..", "..")
   const arch = process.arch === "x64" ? "x64" : process.arch
   const ext = platform === "windows" ? ".exe" : ""
@@ -50,6 +52,9 @@ function stage(platform: string, version: string): void {
     if (!existsSync(src)) fail(`missing release file ${rel}`)
     copyFileSync(src, join(out, rel))
   }
+  const references = join("skills", "soundloop", "references")
+  if (!existsSync(join(repo, references))) fail(`missing release directory ${references}`)
+  cpSync(join(repo, references), join(out, references), { recursive: true })
   if (platform !== "windows") {
     for (const bin of [`soundloop${ext}`, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME, DAEMON_BINARY_NAME]) {
       chmodSync(join(out, bin), 0o755)
@@ -75,7 +80,8 @@ function smoke(dirArg: string, versionArg?: string): void {
   if (!expectedVersion) fail(`cannot determine expected version from bundle path ${dir}; pass <version> or name the directory soundloop-<version>-<platform>-<arch>`)
   const expected = [
     `soundloop${ext}`, HOST_BINARY_NAME, VST3_HOST_BINARY_NAME, DAEMON_BINARY_NAME,
-    "LICENSE", "THIRD_PARTY.md", "README.md", "CHANGELOG.md", join("skills", "soundloop", "SKILL.md"),
+    "LICENSE", "THIRD_PARTY.md", "README.md", "CHANGELOG.md",
+    join("skills", "soundloop", "SKILL.md"), join("skills", "soundloop", "references", "sound-design.md"),
   ]
   for (const rel of expected) {
     const p = join(dir, rel)

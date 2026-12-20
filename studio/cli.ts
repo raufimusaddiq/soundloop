@@ -187,7 +187,9 @@ async function play(path: string) {
 async function main() {
   const [, , command = "describe", arg, path, end] = Bun.argv
   if (command === "--version" || command === "-V" || command === "version") {
-    if (arg === "--json") return { name: "soundloop", version: pkg.version }
+    if (arg === "--help") { console.log("soundloop version [--json]"); return }
+    if (arg === "--json" && !path) return { name: "soundloop", version: pkg.version }
+    if (arg !== undefined) throw usage("Usage: soundloop version [--json]")
     console.log(`soundloop ${pkg.version}`)
     return
   }

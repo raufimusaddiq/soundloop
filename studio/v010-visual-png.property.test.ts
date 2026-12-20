@@ -137,6 +137,17 @@ describe("v0.1.0 contact-sheet PNG (pure-TS rasterizer)", () => {
     expect(d.count([18, 87, 125])).toBeGreaterThan(0) // waveform stroke
   })
 
+  test("SVG edge cases: negative rect skipped, scientific notation and trailing odd args stay finite", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect x="0" y="0" width="20" height="20" fill="#ffffff"/><rect x="0" y="0" width="-10" height="20" fill="#ff0000"/><rect x="5" y="5" width="10" height="0" fill="#00ff00"/><path d="M1e1 5L1.5e1 5M2 2" stroke="#0000ff" stroke-width="2" fill="none"/><path d="M10" stroke="#ff00ff" stroke-width="2" fill="none"/></svg>`
+    const d = decodePng(renderPng(svg))
+    expect([d.width, d.height]).toEqual([40, 40])
+    expect(d.count([255, 255, 255])).toBeGreaterThan(0)
+    expect(d.count([255, 0, 0])).toBe(0)
+    expect(d.count([0, 255, 0])).toBe(0)
+    expect(d.count([0, 0, 255])).toBeGreaterThan(0)
+    expect(d.count([255, 0, 255])).toBe(0)
+  })
+
   test("renderSheet stays in the millisecond range", async () => {
     for (let i = 0; i < 3; i++) {
       const t0 = performance.now()

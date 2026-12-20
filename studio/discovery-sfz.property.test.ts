@@ -113,7 +113,7 @@ describe("SFZ import asset mapping", () => {
       writeFileSync(outsideSfz, `<region> sample=${outside}`)
       const trySymlink = (target: string, path: string): boolean => {
         try { symlinkSync(target, path); return true } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === "EPERM") return false
+          if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") return false
           throw err
         }
       }

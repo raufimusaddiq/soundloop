@@ -174,7 +174,7 @@ interface SubPath { pts: [number, number][]; closed: boolean }
 /** M/L/H/V/Z (+ lowercase) path parser; implicit lineto after M pairs. */
 function parsePathD(d: string): SubPath[] {
   const subs: SubPath[] = []
-  const re = /([MmLlHhVvZz])|([-+]?(?:\d+\.?\d*|\.\d+))/g
+  const re = /([MmLlHhVvZz])|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)/g
   let cur: SubPath = { pts: [], closed: false }
   let cx = 0, cy = 0, sx = 0, sy = 0
   let cmd = "", args: number[] = [], mFirst = false
@@ -183,6 +183,8 @@ function parsePathD(d: string): SubPath[] {
     if (!cmd) return
     const c = cmd.toUpperCase(), rel = cmd !== c
     if (c === "Z") { if (cur.pts.length) { cur.closed = true; cx = sx; cy = sy } return }
+    const arity = c === "H" || c === "V" ? 1 : 2
+    if (args.length < arity) return
     if (c === "H") { lineTo(rel ? cx + args[0] : args[0], cy); return }
     if (c === "V") { lineTo(cx, rel ? cy + args[0] : args[0]); return }
     const x = rel ? cx + args[0] : args[0], y = rel ? cy + args[1] : args[1]
@@ -272,6 +274,7 @@ function paintRect(buf: Uint8Array, w: number, h: number, a: Attrs, mat: Mat): v
   const c = parseColor(a.fill ?? "#000")
   if (!c) return
   const x = num(a.x), y = num(a.y), rw = num(a.width), rh = num(a.height)
+  if (!(rw > 0 && rh > 0)) return
   const [x0, y0] = xform(mat, x, y), [x1, y1] = xform(mat, x + rw, y + rh)
   fillRect(buf, w, h, Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1), c, opacity(a))
 }
