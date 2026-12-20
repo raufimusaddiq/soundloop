@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { BlockCache } from "./block-cache.ts"
+import { StemCache } from "./cache.ts"
 import { bounce, bounceDetailed, bouncePlan, verifyRenderTails } from "./bounce.ts"
 import { createDevice } from "./devices.ts"
 import { compileGraph, describe as describeDevice, EQ_LINPHASE_LATENCY, EQ_LINPHASE_M } from "./mixer.ts"
@@ -127,10 +129,99 @@ describe("stock.eq linear phase (item 105)", () => {
     for (let i = 0; i < n; i += 256) d.process(l.subarray(i, Math.min(n, i + 256)), r.subarray(i, Math.min(n, i + 256)))
     const { idx, val } = peakAt(l)
     expect(idx).toBe(100 + EQ_LINPHASE_LATENCY)
-    expect(val).toBeGreaterThan(1.5) // +6 dB side boost on unit side
+    // Impulse peak through a +6 dB bell kernel is ~1.05 (kernel shape, not
+    // sine gain); B9's sine-gain checks below prove exact routing. The old
+    // scheme LOOKED boosted here only because delta doubled the side.
+    expect(val).toBeGreaterThan(1.0)
+    expect(val).toBeLessThan(1.2)
     expect(Math.abs(l[idx]! + r[idx]!)).toBeLessThan(1e-6) // mid stays 0
+    // B9 regression: no -100% pre-echo at t+512.
+    expect(Math.abs(l[100 + 512]!)).toBeLessThan(1e-4)
+    expect(Math.abs(r[100 + 512]!)).toBeLessThan(1e-4)
+  })
+
+  // B9: the old dual-convolver + linDryS scheme corrupted EVERY stereo signal.
+  test("B9 flat stereo: L=1,R=0 -> unity at t+1536, silence at t+512", () => {
+    const { l, r } = runEqStereo({ phaseMode: "linear" }, 100)
+    expect(l[100 + EQ_LINPHASE_LATENCY]).toBeCloseTo(1, 3)
+    expect(r[100 + EQ_LINPHASE_LATENCY]).toBeCloseTo(0, 3)
+    expect(Math.abs(l[100 + 512]!)).toBeLessThan(1e-4) // was -0.5 pre-echo
+    expect(Math.abs(r[100 + 512]!)).toBeLessThan(1e-4) // was +0.5 pre-echo
+  })
+
+  test("B9 pure side: L=1,R=-1 -> exact +1/-1 at t+1536, silence at t+512", () => {
+    const d = createDevice("stock.eq", { phaseMode: "linear" } as never, SR)
+    const n = 16384
+    const l = new Float32Array(n), r = new Float32Array(n)
+    l[100] = 1; r[100] = -1
+    for (let i = 0; i < n; i += 256) d.process(l.subarray(i, Math.min(n, i + 256)), r.subarray(i, Math.min(n, i + 256)))
+    const at = 100 + EQ_LINPHASE_LATENCY
+    expect(l[at]).toBeCloseTo(1, 3) // was +2.0 (+6 dB error)
+    expect(r[at]).toBeCloseTo(-1, 3)
+    expect(Math.abs(l[100 + 512]!)).toBeLessThan(1e-4) // was -1.0 pre-echo
+    expect(Math.abs(r[100 + 512]!)).toBeLessThan(1e-4)
+  })
+
+  test("B9 mid-only +6 dB bell leaves pure side at 0.00 dB", () => {
+    const gainDb = (params: Record<string, number | string>): number => {
+      const d = createDevice("stock.eq", params as never, SR)
+      const n = 16384, hz = 1000
+      const l = new Float32Array(n), r = new Float32Array(n)
+      for (let i = 0; i < n; i++) { const v = Math.sin(2 * Math.PI * hz * i / SR) * 0.5; l[i] = v; r[i] = -v } // pure side
+      for (let i = 0; i < n; i += 256) d.process(l.subarray(i, Math.min(n, i + 256)), r.subarray(i, Math.min(n, i + 256)))
+      let s = 0
+      for (let i = n - 4096; i < n; i++) s += l[i]! * l[i]!
+      return 20 * Math.log10(Math.sqrt(s / 4096) / (0.5 / Math.SQRT2))
+    }
+    const g = gainDb({ phaseMode: "linear", band1Type: "bell", band1Hz: 1000, band1GainDb: 6, band1Q: 1, band1Channel: "mid" })
+    expect(Math.abs(g)).toBeLessThanOrEqual(0.05) // was +11.12 dB
+  })
+
+  test("B9 side-only +6 dB bell leaves pure mid at 0.00 dB", () => {
+    const gainDb = (params: Record<string, number | string>): number => {
+      const d = createDevice("stock.eq", params as never, SR)
+      const n = 16384, hz = 1000
+      const l = new Float32Array(n), r = new Float32Array(n)
+      for (let i = 0; i < n; i++) { const v = Math.sin(2 * Math.PI * hz * i / SR) * 0.5; l[i] = v; r[i] = v } // pure mid
+      for (let i = 0; i < n; i += 256) d.process(l.subarray(i, Math.min(n, i + 256)), r.subarray(i, Math.min(n, i + 256)))
+      let s = 0
+      for (let i = n - 4096; i < n; i++) s += l[i]! * l[i]!
+      return 20 * Math.log10(Math.sqrt(s / 4096) / (0.5 / Math.SQRT2))
+    }
+    const g = gainDb({ phaseMode: "linear", band1Type: "bell", band1Hz: 1000, band1GainDb: 6, band1Q: 1, band1Channel: "side" })
+    expect(Math.abs(g)).toBeLessThanOrEqual(0.05)
+  })
+
+  test("B9 mixed stereo+mid+side bands: impulses stay separated", () => {
+    const params = {
+      phaseMode: "linear", bellGainDb: 6, bellHz: 1000, bellQ: 1,
+      band1Type: "bell", band1Hz: 500, band1GainDb: 6, band1Q: 1, band1Channel: "mid",
+      band2Type: "bell", band2Hz: 2000, band2GainDb: -6, band2Q: 1, band2Channel: "side",
+    }
+    const d = createDevice("stock.eq", params as never, SR)
+    const n = 16384
+    const l = new Float32Array(n), r = new Float32Array(n)
+    l[100] = 1; r[100] = 0 // M=0.5, S=0.5
+    for (let i = 0; i < n; i += 256) d.process(l.subarray(i, Math.min(n, i + 256)), r.subarray(i, Math.min(n, i + 256)))
+    const at = 100 + EQ_LINPHASE_LATENCY
+    // Both components pass through finite, distinct kernels: no pre-echo,
+    // no NaN, mid stays separable from side.
+    expect(Number.isFinite(l[at])).toBe(true)
+    expect(Math.abs(l[100 + 512]!)).toBeLessThan(0.05)
+    expect(Math.abs(r[100 + 512]!)).toBeLessThan(0.05)
+    expect(l[at]).not.toBeCloseTo(0, 1)
   })
 })
+
+/** Impulse L-only through a fresh EQ (B9 helper). */
+function runEqStereo(params: Record<string, number | string>, pos = 100): { l: Float32Array; r: Float32Array } {
+  const d = createDevice("stock.eq", params as never, SR)
+  const n = 16384
+  const l = new Float32Array(n), r = new Float32Array(n)
+  l[pos] = 1
+  for (let i = 0; i < n; i += 256) d.process(l.subarray(i, Math.min(n, i + 256)), r.subarray(i, Math.min(n, i + 256)))
+  return { l, r }
+}
 
 describe("automated tail verification (item 105)", () => {
   const cleanScore = (): Score => ({
@@ -163,6 +254,44 @@ describe("automated tail verification (item 105)", () => {
     expect(f!.declaredTailS).toBe(270)
     expect(f!.residualPeakDbfs).toBeGreaterThan(-80)
     expect(Number.isFinite(f!.residualRmsDbfs)).toBe(true)
+  })
+
+  test("B10: gated DSL tone + linear EQ (+12 dB) yields no false-positive findings", async () => {
+    const gated: Score = {
+      version: 1, bpm: 120,
+      patterns: [{ id: "p", length: 480, notes: [{ id: "n", at: 0, duration: 480, pitch: 69, velocity: 100 }] }],
+      tracks: [{ id: "t", name: "T", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] }],
+      devices: [
+        // Gated (single-frame) source: all post-note energy is FIR ringing.
+        { id: "syn", type: "dsl", params: {}, source: "function voice(v,p,s,d){return v.age===0?0.5:0}" },
+        { id: "eq", type: "stock.eq", params: { phaseMode: "linear", bellGainDb: 12, bellHz: 1000, bellQ: 2 } },
+      ],
+      chains: [{ id: "c", owner: "t", order: ["syn", "eq"] }],
+    }
+    // tailOf now declares the FIR's 1024-sample post-ring, so the plan tail
+    // covers it and TailVerifier sees silence. (Was: -34.5 dBFS false positive.)
+    expect(await verifyRenderTails(gated, { sampleRate: 8000 })).toEqual([])
+    const findings = await verifyRenderTails(longTail(), { sampleRate: 8000 })
+    expect(findings.find((x) => x.device === "dl")).toBeTruthy() // genuine tails still flag
+  })
+
+  test("B11: verifyTails catches long tail identically under parallel + warm caches", async () => {
+    const s = longTail()
+    const serial = await verifyRenderTails(s, { sampleRate: 8000 })
+    expect(serial.find((x) => x.device === "dl")).toBeTruthy()
+    // Parallel preseed must be disabled (preseeded nodes skip TailVerifier).
+    const par = await bounceDetailed(s, { sampleRate: 8000, verifyTails: true, parallel: 2 })
+    expect(par.tailFindings.find((x) => x.device === "dl")).toBeTruthy()
+    // Warm StemCache: first (cold) pass populates, second must still measure.
+    const stems = new StemCache(64 * 1024 * 1024)
+    await bounceDetailed(s, { sampleRate: 8000, cache: stems })
+    const warmStem = await bounceDetailed(s, { sampleRate: 8000, verifyTails: true, cache: stems })
+    expect(warmStem.tailFindings.find((x) => x.device === "dl")).toBeTruthy()
+    // Warm BlockCache: same guarantee.
+    const blocks = new BlockCache(64 * 1024 * 1024)
+    await bounceDetailed(s, { sampleRate: 8000, blockCache: blocks })
+    const warmBlock = await bounceDetailed(s, { sampleRate: 8000, verifyTails: true, blockCache: blocks })
+    expect(warmBlock.tailFindings.find((x) => x.device === "dl")).toBeTruthy()
   })
 
   test("default renders unaffected: verifyTails unset gives empty findings, same plan length as before", async () => {

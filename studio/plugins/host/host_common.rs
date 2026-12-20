@@ -937,20 +937,21 @@ impl ShmMap {
         }
         #[cfg(not(windows))]
         {
-            use std::os::unix::ffi::OsStrExt;
-            let cpath = CString::new(std::path::Path::new(path).as_os_str().as_bytes())
-                .map_err(|_| "shm path invalid".to_string())?;
-            const O_RDWR: c_int = 0x0002;
-            const O_CREAT: c_int = 0x0040;
-            let fd = unsafe { shm_open(cpath.as_ptr(), O_RDWR | O_CREAT, 0o600) };
-            if fd < 0 {
-                // Fall back to a plain temp file so file-backed hosts still negotiate.
-                let fd2 = unsafe { open(cpath.as_ptr(), O_RDWR | O_CREAT, 0o600) };
-                if fd2 < 0 {
-                    return Err("shm_open/open failed".to_string());
-                }
-                return Self::finish_posix(fd2);
-            }
+            // B7: open the plain file the worker created via std::fs (no shared
+            // `shm_open` namespace mismatch, no hardcoded Linux O_CREAT).
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|e| format!("shm open failed: {e}"))?;
+            // Keep the File alive for the mapping's lifetime: store it in a
+            // leaked handle via fd ownership; finish_posix owns the fd and
+            //Drop closes it. Prevent double-close by forgetting the File.
+            let fd = file.as_raw_fd();
+            std::mem::forget(file);
             Self::finish_posix(fd)
         }
     }
@@ -1014,12 +1015,31 @@ impl ShmMap {
         self.ptr
     }
 
-    /// Raw channel buffer for `frames` samples, or null when out of range.
-    pub fn channel(&self, pair: usize, ch: usize, frames: usize) -> *mut f32 {
-        if pair >= SHM_MAX_PAIRS || ch > 1 || frames > SHM_PAIR_FRAMES {
-            return std::ptr::null_mut();
+    /// Checked channel slice for `frames` samples (B6): None when out of
+    /// range — never a null pointer a caller could feed to from_raw_parts
+    /// (UB, and LLVM elides surrounding guards in release builds).
+    pub fn channel(&self, pair: usize, ch: usize, frames: usize) -> Option<&[f32]> {
+        let off = Self::checked_offset(pair, ch, frames)?;
+        if off.checked_add(frames.checked_mul(4)?)? > self.bytes {
+            return None;
         }
-        unsafe { self.ptr.add(Self::pair_offset(pair, ch)) as *mut f32 }
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.add(off) as *const f32, frames) })
+    }
+
+    /// Mutable variant of `channel` (B6).
+    pub fn channel_mut(&mut self, pair: usize, ch: usize, frames: usize) -> Option<&mut [f32]> {
+        let off = Self::checked_offset(pair, ch, frames)?;
+        if off.checked_add(frames.checked_mul(4)?)? > self.bytes {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(off) as *mut f32, frames) })
+    }
+
+    fn checked_offset(pair: usize, ch: usize, frames: usize) -> Option<usize> {
+        if pair >= SHM_MAX_PAIRS || ch > 1 || frames > SHM_PAIR_FRAMES {
+            return None;
+        }
+        SHM_HEADER_BYTES.checked_add(pair.checked_mul(2)?.checked_add(ch)?.checked_mul(SHM_PAIR_BYTES)?)
     }
 
     pub fn bytes(&self) -> usize {
@@ -1060,8 +1080,6 @@ impl Drop for ShmMap {
 
 #[cfg(not(windows))]
 unsafe extern "C" {
-    fn shm_open(name: *const c_char, oflag: c_int, mode: u32) -> c_int;
-    fn open(path: *const c_char, oflag: c_int, mode: u32) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn ftruncate(fd: c_int, len: i64) -> c_int;
     fn mmap(addr: *mut c_void, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;

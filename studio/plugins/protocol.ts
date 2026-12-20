@@ -65,6 +65,7 @@ export const DEFAULT_STARTUP_TIMEOUT_MS = 30000 // generous child spawn/dlopen/i
 export const C_WORKER_STATE = 16 // WS_BOOTING -> WS_READY -> WS_EXITED (written by the worker)
 export const C_HEARTBEAT = 17 // counter the worker bumps on every phase change and every WORKER_HEARTBEAT_MS
 export const C_EXIT_CODE = 18 // process exit code the worker reported with WS_EXITED
+export const C_SHM_ACTIVE = 19 // 1 while the worker's SHM audio transport is genuinely attached (B5)
 /** Worker module not running yet (also: never loaded, e.g. a missing bundled worker entry). */
 export const WS_BOOTING = 0
 /** Worker event loop is up and serving requests. */

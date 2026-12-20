@@ -23,7 +23,7 @@ import { dirname, join } from "node:path"
 import type { Device, DeviceContext, DeviceEvent } from "../devices.ts"
 import type { Params } from "../types.ts"
 import {
-  createBridge, C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
+  createBridge, C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE, C_SHM_ACTIVE,
   C_WORKER_STATE, C_HEARTBEAT, C_EXIT_CODE, WS_BOOTING, WS_READY, WS_EXITED,
   DEFAULT_WORKER_BOOT_MS, DEFAULT_WORKER_STALL_MS, LIVENESS_SLICE_MS,
   DEFAULT_STARTUP_TIMEOUT_MS,
@@ -150,6 +150,10 @@ export class PluginWorker {
   }
 
   private childPid(): number { return Atomics.load(this.bridge.ctrl, C_CHILD_PID) | 0 }
+
+  /** True only when the worker thread reports the host genuinely attached the
+   *  SHM mapping (B5: never silently test pipe-vs-pipe). */
+  get shmActive(): boolean { return Atomics.load(this.bridge.ctrl, C_SHM_ACTIVE) === 1 }
 
   private childEvidence(): { alive: boolean; text: string; pid: number } {
     const pid = this.childPid()
@@ -822,6 +826,7 @@ export function createPluginDevice(
           frames: stats.frames,
           blocks: stats.blocks,
           params: paramList.length,
+          shmActive: worker.shmActive ? 1 : 0, // B5: real SHM attachment, not requested
         }
       },
       reset(): void {

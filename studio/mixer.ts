@@ -451,6 +451,11 @@ function tailOf(d: Device, bpm: number, automation: readonly AutomationLane[], s
       return max("releaseMs", num(p.releaseMs, 200))
     case "stock.multisampler":
       return 1500 // longest built-in release; packs with longer tails are measured by the bounce window
+    case "stock.eq":
+      // Linear-phase FIR (2M+1 taps, centre M): M samples of legitimate ringing
+      // remain after the latency-aligned centre tap; declare it so the bounce
+      // window and TailVerifier post-tail window start after it (B10).
+      return eqPhaseMode(p.phaseMode) === "linear" ? (EQ_LINPHASE_M * 1000) / sr : 0
     default:
       return 0
   }

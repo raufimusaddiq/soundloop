@@ -7,12 +7,12 @@
 // reports its own lifecycle in shared memory (C_WORKER_STATE / C_HEARTBEAT /
 // C_EXIT_CODE) and wakes the main thread when it dies; see announceExit().
 import { workerData } from "node:worker_threads"
-import { rmSync } from "node:fs"
+import { mkdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { assertTrustedBinary } from "./scan.ts"
 import {
-  C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE,
+  C_REQ_LEN, C_RESP_LEN, C_STATUS, C_SENT_AT, C_CHILD_PID, C_PHASE, C_PHASE_AT, C_PHASE_AT_BASE, C_SHM_ACTIVE,
   C_WORKER_STATE, C_HEARTBEAT, C_EXIT_CODE, WS_READY, WS_EXITED, WORKER_HEARTBEAT_MS,
   CTRL_WORDS, DEFAULT_STARTUP_TIMEOUT_MS,
   MAX_BLOCK_FRAMES, MAX_OUT_BUSES, PAIR_BYTES, RESP_MAX, REQ_MAX,
@@ -183,12 +183,20 @@ function openShm(path: string): ShmHandle | null {
   if (process.platform === "win32") {
     if (!kern32) return null
     const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000
+    // B5: spawnHost maps before stateDir exists (created lazily on first
+    // saveState); CreateFileW then fails ERROR_PATH_NOT_FOUND. Ensure it.
+    try { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }) } catch { return null }
     const fh = kern32.symbols.CreateFileW(widePath(path), GENERIC_READ | GENERIC_WRITE, 7, null, 2, 0x80, null)
-    if (fh == null || fh === -1 || fh === 0xffffffff) return null
+    // B5: bun:ffi returns handles as BigInt; INVALID_HANDLE_VALUE is -1u64.
+    // The old `fh === -1 || fh === 0xffffffff` checks never matched, so a
+    // failed CreateFileW fell through to an anonymous mapping that the host
+    // could not attach — silent pipe fallback on every run.
+    if (fh == null || BigInt(fh) === 0xffffffffffffffffn || BigInt(fh) === 0n) return null
     const map = kern32.symbols.CreateFileMappingW(fh, null, 0x04, 0, SHM_BYTES, null)
-    if (!map) { try { kern32.symbols.CloseHandle(fh) } catch {} return null }
-    const view = kern32.symbols.MapViewOfFile(map, 0xF001E, 0, 0, BigInt(SHM_BYTES))
-    if (!view) {
+    if (!map || BigInt(map) === 0n) { try { kern32.symbols.CloseHandle(fh) } catch {} return null }
+    // FILE_MAP_READ | FILE_MAP_WRITE = 0x0006 (0xF001E was FILE_MAP_ALL_ACCESS-ish garbage).
+    const view = kern32.symbols.MapViewOfFile(map, 0x0006, 0, 0, BigInt(SHM_BYTES))
+    if (!view || BigInt(view) === 0n) {
       try { kern32.symbols.CloseHandle(map); kern32.symbols.CloseHandle(fh) } catch {}
       return null
     }
@@ -198,7 +206,13 @@ function openShm(path: string): ShmHandle | null {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { toArrayBuffer } = require("bun:ffi") as typeof import("bun:ffi")
       ab = toArrayBuffer(view as never, 0, SHM_BYTES)
-    } catch { return null }
+    } catch {
+      // B5: close view/map/fh so a failed header write never leaks handles.
+      try { kern32.symbols.UnmapViewOfFile(view) } catch {}
+      try { kern32.symbols.CloseHandle(map) } catch {}
+      try { kern32.symbols.CloseHandle(fh) } catch {}
+      return null
+    }
     const u = new Uint8Array(ab)
     const dv = new DataView(ab)
     dv.setUint32(0, SHM_MAGIC, true)
@@ -215,24 +229,28 @@ function openShm(path: string): ShmHandle | null {
       },
     }
   }
-  // POSIX: libc mmap over a temp file (Bun.mmap file-backed works here too,
-  // but libc is uniform). Best effort: failure => pipe fallback.
+  // POSIX: libc mmap over a temp file. B7: libc.so.6 does not exist on macOS
+  // (libSystem.B.dylib) and O_CREAT differs (Linux 0x40, macOS 0x0200).
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { dlopen, toArrayBuffer } = require("bun:ffi") as typeof import("bun:ffi")
-    const libc = dlopen("libc.so.6", {
+    const libcPath = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6"
+    const O_CREAT = process.platform === "darwin" ? 0x0200 : 0x40
+    const libc = dlopen(libcPath, {
       open: { args: ["ptr", "i32", "i32"], returns: "i32" },
       ftruncate: { args: ["i32", "i64"], returns: "i32" },
       mmap: { args: ["ptr", "u64", "i32", "i32", "i32", "i64"], returns: "ptr" },
       munmap: { args: ["ptr", "u64"], returns: "i32" },
       close: { args: ["i32"], returns: "i32" },
     } as never)
+    try { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }) } catch { return null }
     const enc2 = new TextEncoder()
-    const fd = (libc.symbols as any).open(enc2.encode(path + "\0"), 0x2 | 0x40, 0o600)
+    const fd = (libc.symbols as any).open(enc2.encode(path + "\0"), 0x2 | O_CREAT, 0o600)
     if (fd < 0) return null
     if ((libc.symbols as any).ftruncate(fd, BigInt(SHM_BYTES)) !== 0) { (libc.symbols as any).close(fd); return null }
     const view = (libc.symbols as any).mmap(null, BigInt(SHM_BYTES), 3, 1, fd, 0n)
-    if (!view || view === -1) { (libc.symbols as any).close(fd); return null }
+    // B7: MAP_FAILED is (void*)-1; bun:ffi returns it as BigInt 0xffff...ff.
+    if (!view || BigInt(view) === 0xffffffffffffffffn || BigInt(view) === 0n) { (libc.symbols as any).close(fd); return null }
     const ab = toArrayBuffer(view as never, 0, SHM_BYTES)
     const dv = new DataView(ab)
     dv.setUint32(0, SHM_MAGIC, true); dv.setUint32(4, SHM_VERSION, true)
@@ -249,6 +267,7 @@ function openShm(path: string): ShmHandle | null {
 }
 
 function closeShm(): void {
+  Atomics.store(ctrl, C_SHM_ACTIVE, 0)
   if (shm) { try { shm.close() } catch {} shm = null }
 }
 
@@ -368,11 +387,13 @@ function attachShm(): Promise<void> {
   shmAttachDone = (async () => {
     try {
       if (!child || !shm) return
-      await writeAll(enc.encode(JSON.stringify({ op: "shm_attach", path: shm.path }) + "\n"))
+      // B6: host containment accepts only a basename inside its state dir.
+      await writeAll(enc.encode(JSON.stringify({ op: "shm_attach", path: basename(shm.path) }) + "\n"))
       await flushChild()
       const line = await reader!.readLine(RESP_MAX)
       const parsed = JSON.parse(line) as { ok?: unknown }
       if (parsed.ok !== true) { shmFailed = true; closeShm() }
+      else Atomics.store(ctrl, C_SHM_ACTIVE, 1) // B5: host truly attached the mapping
     } catch { shmFailed = true; closeShm() }
   })()
   return shmAttachDone
@@ -466,8 +487,7 @@ function sanitizePaths(text: string): string {
 
 async function shutdownChild(): Promise<void> {
   const c = child
-  closeShm()
-  if (!c) return
+  if (!c) { closeShm(); return }
   if (!childExited) {
     try {
       await writeAll(enc.encode(JSON.stringify({ op: "quit" }) + "\n"))
@@ -476,6 +496,10 @@ async function shutdownChild(): Promise<void> {
     await withTimeout(childExitDone, 500).catch(() => {})
   }
   await killAndReap()
+  // Minor #3: close the mapping only AFTER the child is reaped — on Windows
+  // the host still holds the file open, so an earlier close/rmSync leaks the
+  // shm-*.bin file.
+  closeShm()
   Atomics.store(ctrl, C_CHILD_PID, 0)
   childExitError = null
   exitWaiters.clear()
@@ -621,6 +645,8 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
     if (msg === TIMEOUT_MARK) {
       killChildSync()
       await killAndReap()
+      closeShm() // minor #3: reap first, then unmap/unlink (Windows)
+      removeStateDir()
       const detail = `plugin did not respond within ${requestTimeoutMs}ms (phase=${phase}; ${observedBefore}, killed; bridge status=1; elapsedMs=${totalMs}; phase writeMs=${writeMs}; phase awaitMs=${waitMs})`
       dead = { code: "PLUGIN_TIMEOUT", message: detail }
       return { ok: false, json: { ok: false, code: "PLUGIN_TIMEOUT", error: detail } }
@@ -634,6 +660,8 @@ async function handleOnce(): Promise<{ ok: boolean; json: unknown }> {
     const evidence = childEvidence()
     if (!exited) killChildSync()
     await killAndReap()
+    closeShm() // minor #3: child reaped; safe to unmap + unlink shm file
+    removeStateDir()
     let detail: string
     if (msg.startsWith("HOST_EXIT:")) {
       const [, code, sig] = msg.split(":")
@@ -689,6 +717,7 @@ async function main(): Promise<void> {
       // serving loop die with a request in flight and the main thread waiting.
       killChildSync()
       await killAndReap().catch(() => {})
+      closeShm(); removeStateDir() // minor #3: reap first, then unmap/unlink
       const text = e instanceof Error ? e.message : String(e)
       const message = `plugin worker internal error: ${sanitizePaths(text).slice(0, 300)} (phase=worker-internal; bridge status=1)`
       dead = { code: "PLUGIN_CRASHED", message }

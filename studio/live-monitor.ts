@@ -273,11 +273,20 @@ export class LiveMonitorEngine {
   }
 
   private deliver(offset: number, channels: [Float32Array, Float32Array]): void {
+    // Trim to [skipTo, loopEndW) so non-256-aligned seeks/loops are
+    // sample-accurate (minor #1): a block straddling the boundary delivers
+    // only its in-range tail/head instead of the full 256 frames.
+    let lo = offset
+    let hi = offset + channels[0].length
     if (this.skipTo !== null) {
-      if (offset < this.skipTo) return // history block: discard
+      if (hi <= this.skipTo) return // history block: discard
+      lo = Math.max(lo, this.skipTo)
       this.skipTo = null
     }
-    this.pending = { frame: offset, l: channels[0].slice(), r: channels[1].slice() }
+    if (this.loopOn) hi = Math.min(hi, this.loopEndW)
+    if (lo >= hi) return
+    const a = lo - offset, b = hi - offset
+    this.pending = { frame: lo, l: channels[0].slice(a, b), r: channels[1].slice(a, b) }
   }
 
   private noteUnderruns(): void {

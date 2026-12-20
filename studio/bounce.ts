@@ -22,7 +22,7 @@
 //   full-window output arrays are ever allocated.
 import { buildChokeBus, convolverAllocationBytes, createDevice, createScoreDevice, multibandAllocationBytes, reverbAllocationBytes, type BlockTransport, type Device, type DeviceContext, type DeviceEvent, type FrameRamp, type NoteEvent, type NoteExpressionKind, type ParamEvent } from "./devices.ts"
 import { closeSync, openSync } from "node:fs"
-import { automatedMax, compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, graphLevels, resolveParams, slowestBpm, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
+import { automatedMax, compileGraph, describe, deviceDescriptor, deviceKind, divisionMs, graphLevels, paramError, resolveParams, slowestBpm, validateMix, type CompiledGraph, type GraphEdge, type GraphNode, type ParamSpec } from "./mixer.ts"
 import { compileDsl, normalizeNewlines } from "./dsp/compiler.ts"
 import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
@@ -945,12 +945,14 @@ function nodeFaderAt(st: NodeState, frame: number): [number, number] {
  *  refresh() in stock devices (eq/delay/reverb/compressor). */
 function deviceParamEvents(
   pe: PipelineEntry, blockStart: number, n: number,
+  skipParam?: (parameter: string) => boolean,
 ): ParamEvent[] | undefined {
   if (pe.lanes.length === 0) return undefined
   const events: ParamEvent[] = []
   for (const ls of pe.lanes) {
     const parameter = ls.lane.parameter
     if (parameter === undefined) continue
+    if (skipParam?.(parameter)) continue // live override active: tweak sticks (B4)
     let prev: number | undefined
     for (let i = 0; i < n; i++) {
       const v = evalLane(ls, blockStart + i - pe.laneOffsetFrames)
@@ -1586,6 +1588,9 @@ interface RenderOutcome {
 interface LiveRenderHooks {
   overrides: Map<string, [string, string, string, number]> // key -> [nodeId, deviceId, param, value]
   ready?: (getDevice: (nodeId: string, deviceId: string) => Device | undefined) => void
+  /** True when an override is active for (node, device, param): automation
+   *  lane events for it are skipped so the live tweak actually sticks (B4). */
+  isOverridden?: (nodeId: string, deviceId: string, param: string) => boolean
 }
 
 /** The render pass bounceDetailed runs, as a resumable generator: yields after
@@ -1655,10 +1660,12 @@ async function* renderBlocks(
     }
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
+    // B11: with verifyTails, cache READS are skipped so every insert runs
+    // live through TailVerifier (writes below still refresh warm caches).
     const hits = new Map<string, [Float32Array, Float32Array]>()
     let budget = cache ? Math.max(0, cache.budget - cache.residentBytes) : 0
     for (const [id, key] of keys) {
-      const hit = cache!.get(key)
+      const hit = options.verifyTails ? undefined : cache!.get(key)
       if (hit) hits.set(id, hit)
       else if (end * 8 <= budget) {
         pending.set(id, [new Float32Array(end), new Float32Array(end)])
@@ -1875,7 +1882,7 @@ async function* renderBlocks(
         const R = st.bufR.subarray(0, n)
         const cached = hits.get(id)
         const chunk = blockPlans.get(id)?.chunks[chunkIndex]
-        const chunkHit = chunk?.hit
+        const chunkHit = options.verifyTails ? undefined : chunk?.hit // B11: no BlockCache reads under verifyTails
         const chunkFirst = chunk !== undefined && blockStart === chunkStart
         const chunkLast = chunk !== undefined && blockStart + n >= chunkStart + chunk.frames
         if (chunk !== undefined && chunkFirst) {
@@ -2009,7 +2016,7 @@ async function* renderBlocks(
           }
           const chunkSamples = chunk !== undefined && chunkHit === undefined ? chunk.samples : undefined
           for (const pe of st.pipeline) {
-            const paramEvents = deviceParamEvents(pe, blockStart, n)
+            const paramEvents = deviceParamEvents(pe, blockStart, n, live ? (p) => live.isOverridden?.(id, pe.deviceId, p) ?? false : undefined)
             // Insert input time: block start minus upstream/insert latency alignment.
             const deviceFrame = Math.max(0, blockStart - pe.laneOffsetFrames)
             const ctx: DeviceContext = { bpm: tempoAt(deviceFrame), bpmEnd: tempoAt(deviceFrame + n), sample: st.sample }
@@ -2232,10 +2239,13 @@ export interface LiveRender {
   /** Render one 256-frame block, delivering tap blocks to the consumer.
    *  Resolves false when this call completes the window. */
   next(): Promise<boolean>
-  /** Live parameter tweak for one device: stored for the next (re)build and
-   *  applied to the live device immediately when it exists. Stock/DSL devices
-   *  smooth the change internally, so it is audible on the next rendered
-   *  block. False when the device is unknown after the first build. */
+  /** Live parameter tweak for one device: validated against the graph and
+   *  the device descriptor (unknown node/device/param, non-finite or
+   *  out-of-range values, and `auto: false` structural params are rejected
+   *  with false and never poison the override store). On success it is
+   *  stored for the next (re)build, applied to the live device immediately
+   *  when it exists, and matching automation lane events are skipped so
+   *  the tweak sticks. Stock/DSL devices smooth the change internally. */
   setParam(nodeId: string, deviceId: string, param: string, value: number): boolean
   /** Rewind to fresh device state (seek / loop wrap): the next render restarts
    *  from frame 0; overrides re-apply on rebuild. */
@@ -2254,20 +2264,40 @@ export function openLiveRender(score: Score, options: BounceOptions, consumer: T
   const tap = prep.basePlan.tap
   const overrides = new Map<string, [string, string, string, number]>()
   let getDevice: ((nodeId: string, deviceId: string) => Device | undefined) | undefined
-  const live: LiveRenderHooks = { overrides, ready: (get) => { getDevice = get } }
+  const live: LiveRenderHooks = {
+    overrides,
+    ready: (get) => { getDevice = get },
+    isOverridden: (nodeId, deviceId, param) => overrides.has(`${nodeId}\u0000${deviceId}\u0000${param}`),
+  }
   const deliver: TapBlockConsumer = (t, channels, offset) => { if (t === tap) consumer(t, channels, offset) }
   const open = (): AsyncGenerator<void, RenderOutcome | undefined, void> => renderBlocks(prep, deliver, undefined, live)
   let it = open()
   let disposed = false
   return {
     plan: prep.plan,
-    firstFrame: prep.firstByTap.get(tap)!,
+    // B3: consumer offsets are 0-based in the latency-aligned output window
+    // starting at plan.fromFrame; firstByTap (fromFrame + tapLatency) would
+    // shift every song-frame calculation by the master-path latency.
+    firstFrame: prep.plan.fromFrame,
     async next() { return !(await it.next()).done },
     setParam(nodeId, deviceId, param, value) {
-      overrides.set(`${nodeId}\u0000${deviceId}\u0000${param}`, [nodeId, deviceId, param, value])
+      // B4: validate BEFORE committing anything (an invalid call must not
+      // poison `overrides` and explode on the next rebuild).
+      const node = prep.graph.nodes.find((n) => n.id === nodeId)
+      const gd = node?.inserts.find((g) => g.id === deviceId)
+      if (!gd) return false
+      if (!Number.isFinite(value)) return false
+      const desc = deviceDescriptor({ ...gd } as unknown as Device, prep.pluginOpts)
+      const spec = desc?.params.find((p) => p.name === param)
+      if (desc && !spec) return false // unknown param
+      if (spec?.auto === false) return false // structural (latency/topology): static only
+      if (spec && paramError(spec, value, prep.plan.bpm) !== undefined) return false
       const dev = getDevice?.(nodeId, deviceId)
-      if (dev) dev.setParam(param, value)
-      return dev !== undefined || getDevice === undefined
+      if (dev) {
+        try { dev.setParam(param, value) } catch { return false }
+      }
+      overrides.set(`${nodeId}\u0000${deviceId}\u0000${param}`, [nodeId, deviceId, param, value])
+      return true
     },
     async reset() {
       if (disposed) return
@@ -2782,6 +2812,8 @@ export interface BounceToWavResult {
   plan: BouncePlan
   telemetry: Record<string, DeviceTelemetry>
   nonFinite: NonFiniteFinding[]
+  /** Opt-in tail findings (item 105, minor #5); empty unless verifyTails. */
+  tailFindings: TailFinding[]
   /** Per-tap metrics measured on the streamed window. Untrimmed: streamed
    *  blocks cannot revisit the retained-window ceiling correction, so the
    *  metrics describe the file exactly as written. */
@@ -2816,14 +2848,14 @@ export async function bounceToWav(score: Score, options: BounceToWavOptions): Pr
   }
   try {
     const preseed = await tryParallelPreseed(prep)
-    const { telemetry, nonFinite } = await runRender(prep, (tap, channels) => {
+    const { telemetry, nonFinite, tailFindings } = await runRender(prep, (tap, channels) => {
       writer.write(channels)
       accOf(tap).push(channels)
     }, preseed)
     const metrics: Record<string, TapMetrics> = {}
     for (const id of prep.tapIds) metrics[id] = accOf(id).finish()
     writer.close()
-    return { frames: writer.frames, sampleRate: sr, bytes: writer.bytes, plan: prep.plan, telemetry, nonFinite, metrics }
+    return { frames: writer.frames, sampleRate: sr, bytes: writer.bytes, plan: prep.plan, telemetry, nonFinite, tailFindings, metrics }
   } catch (error) {
     writer.close()
     throw error
@@ -2920,6 +2952,9 @@ function numericParallelWorkers(parallel: boolean | number): number {
  */
 function parallelEligibleTracks(prep: RenderPrep): ParallelJobPlan[] {
   const { graph, score, options } = prep
+  // B11: preseeded nodes skip the device pipeline, so TailVerifier never
+  // measures them. verifyTails forces a fully serial, cache-read-free render.
+  if (options.verifyTails) return []
   if (options.omitAudioFrom !== undefined) return []
   const levels = graphLevels(graph)
   const level0 = new Set(levels[0] ?? [])

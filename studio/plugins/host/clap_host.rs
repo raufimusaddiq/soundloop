@@ -1497,7 +1497,22 @@ impl HostState {
             write_err("BAD_REQUEST", "missing shm path");
             return;
         };
-        match ShmMap::open(path) {
+        // B6: containment — only a plain basename inside stateDir may be
+        // opened (matching read_state_file/write_state_file; no arbitrary or
+        // traversal paths). The worker sends the basename.
+        let base = std::path::Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        if base != path {
+            write_err("BAD_REQUEST", "shm path outside state dir");
+            return;
+        }
+        let Some(resolved) = state_path(self.state_dir.as_deref(), &base) else {
+            write_err("BAD_REQUEST", "shm path outside state dir");
+            return;
+        };
+        match ShmMap::open(&resolved.to_string_lossy()) {
             Ok(m) => {
                 let bytes = m.bytes();
                 self.shm = Some(m);
@@ -1511,24 +1526,24 @@ impl HostState {
     }
 
     fn op_process<R: BufRead>(&mut self, req: &Json, reader: &mut Reader<R>) -> bool {
-        self.op_process_inner(req, reader, false)
+        self.op_process_inner(req, Some(reader), false)
     }
 
     fn op_process_shm(&mut self, req: &Json) -> bool {
-        // No pipe audio: input/output ride the mapping. Reader unused.
-        let mut dummy = stdin_reader();
-        self.op_process_inner(req, &mut dummy, true)
+        // No pipe audio: input/output ride the mapping (B6 minor #2: no dummy
+        // 64 KiB BufReader allocated per audio block).
+        self.op_process_inner::<std::io::BufReader<std::io::Stdin>>(req, None, true)
     }
 
-    fn op_process_inner<R: BufRead>(&mut self, req: &Json, reader: &mut Reader<R>, shm: bool) -> bool {
+    fn op_process_inner<R: BufRead>(&mut self, req: &Json, reader: Option<&mut Reader<R>>, shm: bool) -> bool {
         if self.plugin.is_null() || !self.active {
-            if !shm { Self::drain_audio(reader); }
+            if !shm { if let Some(r) = reader { Self::drain_audio(r); } }
             write_err("NOT_ACTIVE", "plugin not active");
             return true;
         }
         let frames = jnum(req, "frames", 0.0) as u32;
         if frames < 1 || frames > self.max_frames || frames as usize > MAX_FRAMES_CAP {
-            if !shm { Self::drain_audio(reader); }
+            if !shm { if let Some(r) = reader { Self::drain_audio(r); } }
             write_err("BAD_REQUEST", "invalid frame count");
             return true;
         }
@@ -1537,8 +1552,14 @@ impl HostState {
         if (sc && self.audio_in_ports < 2)
             || !(nout_d >= 1.0 && nout_d <= self.audio_out_ports as f64)
         {
-            if !shm { Self::drain_audio(reader); }
+            if !shm { if let Some(r) = reader { Self::drain_audio(r); } }
             write_err("BAD_REQUEST", "invalid audio bus request");
+            return true;
+        }
+        // B6: SHM pairs hold at most SHM_PAIR_FRAMES over at most SHM_MAX_PAIRS
+        // buses. Reject up front — never index the mapping out of bounds.
+        if shm && (frames as usize > SHM_PAIR_FRAMES || nout_d as usize > SHM_MAX_PAIRS) {
+            write_err("BAD_REQUEST", "shm block exceeds mapping");
             return true;
         }
         let nout = nout_d as u32;
@@ -1561,27 +1582,38 @@ impl HostState {
                 return true;
             }
             // Copy in: pair 0 = main, pair 1 = sidechain (when requested).
+            // B6: checked slices only (None => BAD_REQUEST, never UB).
             let map = self.shm.as_ref().unwrap();
+            let mut ok = true;
             unsafe {
                 for ch in 0..2 {
                     let dst = std::slice::from_raw_parts_mut(in_ptrs[0][ch], frames_usize);
-                    let src = std::slice::from_raw_parts(map.channel(0, ch, frames_usize), frames_usize);
-                    dst.copy_from_slice(src);
+                    match map.channel(0, ch, frames_usize) {
+                        Some(src) => dst.copy_from_slice(src),
+                        None => { ok = false; break; }
+                    }
                 }
-                if sc {
+                if ok && sc {
                     for ch in 0..2 {
                         let dst = std::slice::from_raw_parts_mut(in_ptrs[1][ch], frames_usize);
-                        let src = std::slice::from_raw_parts(map.channel(1, ch, frames_usize), frames_usize);
-                        dst.copy_from_slice(src);
+                        match map.channel(1, ch, frames_usize) {
+                            Some(src) => dst.copy_from_slice(src),
+                            None => { ok = false; break; }
+                        }
                     }
-                } else if self.audio_in_ports >= 2 {
+                } else if ok && self.audio_in_ports >= 2 {
                     for ch in 0..2 {
                         let s = std::slice::from_raw_parts_mut(in_ptrs[1][ch], frames_usize);
                         s.fill(0.0);
                     }
                 }
             }
+            if !ok {
+                write_err("BAD_REQUEST", "shm channel out of range");
+                return true;
+            }
         } else {
+        let reader = reader.expect("pipe process requires a reader");
         let Some(len) = reader.read_u32() else { return false };
         let expected = frames.wrapping_mul(8).wrapping_mul(if sc { 2 } else { 1 });
         if len != expected {
@@ -1962,7 +1994,8 @@ impl HostState {
         }
         if shm {
             // Copy out into the mapping; only the JSON line crosses the pipe.
-            let map = self.shm.as_ref().unwrap();
+            let map = self.shm.as_mut().unwrap();
+            let mut ok = true;
             unsafe {
                 for b in 0..nout as usize {
                     if self.out_ch[b] == 1 {
@@ -1970,10 +2003,17 @@ impl HostState {
                     }
                     for ch in 0..2 {
                         let src = std::slice::from_raw_parts(out_ptrs[b][ch], frames_usize);
-                        let dst = std::slice::from_raw_parts_mut(map.channel(b, ch, frames_usize), frames_usize);
-                        dst.copy_from_slice(src);
+                        match map.channel_mut(b, ch, frames_usize) {
+                            Some(dst) => dst.copy_from_slice(src),
+                            None => { ok = false; break; }
+                        }
                     }
+                    if !ok { break; }
                 }
+            }
+            if !ok {
+                write_err("BAD_REQUEST", "shm channel out of range");
+                return true;
             }
             write_json_line(b"{\"ok\":true}");
             return true;

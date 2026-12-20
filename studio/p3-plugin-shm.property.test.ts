@@ -6,7 +6,7 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { buildPlugins, hasPluginCompiler, type BuildResult, type Vst3Build } from "./plugins/build.ts"
 import { PluginWorker } from "./plugins/client.ts"
 import { SHM_BYTES } from "./plugins/protocol.ts"
@@ -61,6 +61,9 @@ function renderGain(hostPath: string, pluginPath: string, pluginId: string, useS
   try {
     w.open(pluginPath, pluginId)
     w.activate(SR, 4096)
+    // B5: prove SHM genuinely attached (worker thread ctrl word) — a silent
+    // pipe fallback must fail the test, never pass as "SHM".
+    if (useShm) expect(w.shmActive).toBe(true)
     const N = blocks.reduce((a, b) => a + b, 0)
     const L = new Float32Array(N), R = new Float32Array(N)
     for (let i = 0; i < N; i++) { L[i] = 0.5 * Math.sin(i / 7); R[i] = -0.25 * Math.cos(i / 11) }
@@ -90,6 +93,10 @@ function renderGain(hostPath: string, pluginPath: string, pluginId: string, useS
 function shmFilesIn(stateDir: string): string[] {
   try { return readdirSync(stateDir).filter((f) => f.startsWith("shm-")) } catch { return [] }
 }
+
+// Minor #4: build hosts once in beforeAll — a cold rustc build inside the
+// first test blew the 5 s default timeout (review baseline failure).
+beforeAll(() => { if (have) builtAll() }, 120_000)
 
 describe("P3-B shared-memory audio transport", () => {
   vtest("CLAP gain: SHM bit-identical to pipe (multi-block + automation)", () => {
@@ -133,6 +140,7 @@ describe("P3-B shared-memory audio transport", () => {
       try {
         w.open(b.plugins.testmulti, CLAP_MULTI)
         w.activate(SR, 4096)
+        if (useShm) expect(w.shmActive).toBe(true) // B5: real attachment
         const L = new Float32Array(256).fill(0.4), R = new Float32Array(256).fill(0.4)
         const scL = new Float32Array(256).fill(0.5), scR = new Float32Array(256).fill(0.5)
         const aux1L = new Float32Array(256), aux1R = new Float32Array(256)
@@ -233,6 +241,56 @@ describe("P3-B shared-memory audio transport", () => {
     expect(shmFilesIn(okDir)).toEqual([])
   })
 
+  vtest("B6: oversize process_shm rejected cleanly; shm_attach traversal rejected (no crash)", async () => {
+    const { built: b } = builtAll()
+    const stateDir = tempDir("soundloop-shm-b6-")
+    const proc = Bun.spawn([b.host], {
+      stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, SOUNDLOOP_STATE_DIR: stateDir },
+    })
+    const write = (obj: unknown) => { proc.stdin.write(JSON.stringify(obj) + "\n"); void proc.stdin.flush() }
+    const reader = proc.stdout.getReader()
+    const dec = new TextDecoder()
+    let buf = ""
+    const readLine = async (): Promise<string> => {
+      for (;;) {
+        const i = buf.indexOf("\n")
+        if (i >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); return line }
+        const part = await reader.read()
+        if (part.done) throw new Error("host EOF")
+        buf += dec.decode(part.value, { stream: true })
+      }
+    }
+    try {
+      // Traversal: absolute path outside stateDir must be rejected.
+      write({ op: "shm_attach", path: "../outside.bin" })
+      const trav = JSON.parse(await readLine()) as { ok?: unknown; code?: string }
+      expect(trav.ok).toBe(false)
+      expect(trav.code).toBe("BAD_REQUEST")
+      // Attach a real mapping (host creates it inside stateDir).
+      write({ op: "shm_attach", path: "shm-direct.bin" })
+      const att = JSON.parse(await readLine()) as { ok?: unknown }
+      expect(att.ok).toBe(true)
+      write({ op: "init", path: b.plugins.testmulti, pluginId: CLAP_MULTI })
+      JSON.parse(await readLine())
+      write({ op: "activate", sampleRate: SR, maxFrames: 65536 })
+      const act = JSON.parse(await readLine()) as { ok?: unknown }
+      expect(act.ok).toBe(true)
+      // Oversize SHM block: must be BAD_REQUEST, host stays alive.
+      write({ op: "process_shm", frames: 65536, outBuses: 1 })
+      const big = JSON.parse(await readLine()) as { ok?: unknown; code?: string }
+      expect(big.ok).toBe(false)
+      expect(big.code).toBe("BAD_REQUEST")
+      expect(proc.exitCode).toBeNull()
+      write({ op: "ping" })
+      const ping = JSON.parse(await readLine()) as { ok?: unknown }
+      expect(ping.ok).toBe(true)
+    } finally {
+      try { proc.kill() } catch { /* gone */ }
+      await proc.exited.catch(() => {})
+    }
+  }, 30_000)
+
   vtest("pipe vs SHM benchmark (informational, SHM file present during run)", () => {
     const { built: b, vst3 } = builtAll()
     const bench = (hostPath: string, pluginPath: string, pluginId: string, useShm: boolean): number => {
@@ -240,6 +298,9 @@ describe("P3-B shared-memory audio transport", () => {
       try {
         w.open(pluginPath, pluginId)
         w.activate(SR, 4096)
+        // B5: bench is meaningless (and previously was pipe-vs-pipe) unless
+        // the mapping is really attached on the SHM side.
+        if (useShm) expect(w.shmActive).toBe(true)
         const L = new Float32Array(4096).fill(0.25), R = new Float32Array(4096).fill(0.25)
         const N = 200
         const t0 = performance.now()

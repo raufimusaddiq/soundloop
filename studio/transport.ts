@@ -289,6 +289,9 @@ export class NativeTransport {
    *  overrun flips it to false for good (the caller hot-swaps pre-rendered audio). */
   private liveActive = false
   private feeding = false
+  /** feedLoop's completion promise; awaited before seek/stop mutate the
+   *  generator or close/reopen the stream, so no in-flight step/push races (B4). */
+  private feedingDone: Promise<void> | null = null
   private seekPaused = false
   /** Song frame the pending seek resumes at: the sink only un-pauses the
    *  daemon once the engine delivers at or past it (a stale pre-seek block
@@ -420,6 +423,7 @@ export class NativeTransport {
       e.pause()
       await this.call({ cmd: "pause" })
     } else if (c.op === "stop") {
+      await this.quiesceFeed() // B4: settle in-flight pushes before close
       e.stop()
       await this.call({ cmd: "pause" })
       await this.closeLiveStream()
@@ -438,6 +442,7 @@ export class NativeTransport {
    *  seek point. */
   private async engineSeek(frame: number): Promise<void> {
     const e = this.engine!
+    await this.quiesceFeed() // B4: no in-flight step/push while the generator resets
     const wasOpen = this.streamOpen
     this.seekTarget = frame
     this.seekPaused = true
@@ -452,7 +457,18 @@ export class NativeTransport {
     this.feeding = true
     // Best-effort: a daemon rejection mid-step ends the loop quietly; status
     // and the underrun counters surface what happened.
-    void this.feedLoop().catch(() => {})
+    this.feedingDone = this.feedLoop().catch(() => {})
+  }
+
+  /** Stop the feed loop and wait for any in-flight step/push to settle. Must
+   *  run before seek/stop mutate the engine or close/reopen the stream (B4):
+   *  the generator reset already discards stale blocks, but a sink push to a
+   *  closed stream would otherwise reject and kill the loop. */
+  private async quiesceFeed(): Promise<void> {
+    this.feeding = false
+    const done = this.feedingDone
+    this.feedingDone = null
+    if (done) await done
   }
 
   private async feedLoop(): Promise<void> {
@@ -494,7 +510,9 @@ export class NativeTransport {
     await this.refresh()
     const paused = this.transport.pause()
     await this.flush()
-    this.transport.align(this.tickOf(this.last.frame))
+    // B4: in live mode the engine owns the playhead (daemon frame is
+    // stream-relative and snaps the playhead back by the lookahead).
+    this.transport.align(this.liveActive ? this.engineTick() : this.tickOf(this.last.frame))
     return paused
   }
 
@@ -506,6 +524,19 @@ export class NativeTransport {
 
   /** Seek to an absolute audio frame or song tick. */
   async seek(pos: { frame: number } | { tick: number }): Promise<void> {
+    if (this.liveActive && "frame" in pos) {
+      // B4: never send a raw daemon seek to the streaming ring (it would
+      // corrupt the stream). Route the exact buffer frame through the
+      // engine (engine seek takes song frames: buffer frame + originFrame,
+      // the same space songFrameOf(tick) produces). SeekPaused makes the
+      // sink hold the daemon paused until the engine delivers at/past it;
+      // engineSeek itself quiesces feedLoop first.
+      await this.refresh()
+      this.transport.seek(this.tickOf(pos.frame))
+      this.transport.drain() // queued tick-seek superseded by the exact-frame engine seek
+      await this.engineSeek(pos.frame + this.originFrame)
+      return
+    }
     const tick = "frame" in pos ? this.tickOf(pos.frame) : pos.tick
     await this.refresh()
     this.transport.seek(tick)

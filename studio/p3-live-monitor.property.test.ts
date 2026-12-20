@@ -188,17 +188,17 @@ describe("P3-A live monitor engine (pure TS, no daemon)", () => {
     for (let i = wrapAt + 2; i < seq.length; i++) expect(seq[i]!.frame).toBeGreaterThan(seq[i - 1]!.frame)
     for (const b of seq) for (let j = 0; j < b.l.length; j++) expect(Number.isFinite(b.l[j])).toBe(true)
 
-    // Seek mid-window: playback resumes at the next block boundary at or after
-    // the seek point and matches the unbroken render bit-for-bit (the history
-    // re-render is deterministic).
+    // Seek mid-window: with Minor #1 trimming, delivery starts exactly at
+    // the seek point (sample-accurate, not block-aligned) and matches the
+    // unbroken render bit-for-bit at that offset.
     await engine.seek(150_000)
     expect(await engine.step()).toBe(true)
     const after = seq[seq.length - 1]!
-    expect(after.frame).toBeGreaterThanOrEqual(150_000)
-    expect(after.frame).toBeLessThan(150_000 + 256)
-    const refBlock = refBlocks.get(after.frame)
+    expect(after.frame).toBe(150_000)
+    const refAligned = Math.floor(after.frame / 256) * 256
+    const refBlock = refBlocks.get(refAligned)
     expect(refBlock).toBeDefined()
-    for (let i = 0; i < after.l.length; i++) expect(after.l[i]).toBe(refBlock![i])
+    for (let i = 0; i < after.l.length; i++) expect(after.l[i]).toBe(refBlock![after.frame - refAligned + i])
 
     // stop() then step() is clean, and dispose is idempotent.
     engine.stop()
@@ -206,6 +206,120 @@ describe("P3-A live monitor engine (pure TS, no daemon)", () => {
     engine.dispose()
     engine.dispose()
     expect(await engine.step()).toBe(false)
+  })
+
+  test("B3 latent graph: firstFrame excludes tapLatency (limiter lookahead)", async () => {
+    const s: Score = {
+      version: 1, bpm: BPM,
+      patterns: [{ id: "p", length: 3840, notes: [{ id: "n", at: 0, pitch: 69, velocity: 100, duration: 1920 }] }],
+      tracks: [{ id: "lead", name: "Lead", clips: [{ pattern: "p", at: 0, repeats: 2, transpose: 0 }] }],
+      devices: [
+        { id: "syn", type: "stock.synth", params: { waveform: "sine", cutoffHz: 2000 } },
+        { id: "lim", type: "stock.limiter", params: { lookaheadMs: 4, ceilingDbtp: -1 } },
+      ],
+      chains: [{ id: "c", owner: "lead", order: ["syn", "lim"] }],
+    }
+    const opts = { sampleRate: SR, fromFrame: 0, untilFrame: WINDOW }
+    const expected = await bounceDetailed(s, opts)
+    expect(expected.plan.latencyFrames).toBeGreaterThan(0) // 192 @ 48 kHz
+    const engine = LiveMonitorEngine.open(s, opts)
+    expect(engine.firstFrame).toBe(0) // was 192 (tapLatency) — B3
+    const seen: { frame: number; l: Float32Array }[] = []
+    engine.onBlock((frame, l) => seen.push({ frame, l: l.slice() }))
+    await engine.renderAll()
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen[0]!.frame).toBe(0)
+    // Full parity with bounceDetailed (latency-aligned window).
+    let covered = 0
+    for (const b of seen) { expect(b.frame).toBe(covered); covered += b.l.length }
+    expect(covered).toBe(expected.channels[0].length)
+    // Seek lands at the exact song frame (was off by latency).
+    const seq: { frame: number; l: Float32Array }[] = []
+    engine.onBlock((frame, l) => seq.push({ frame, l: l.slice() }))
+    await engine.seek(20000)
+    engine.play()
+    expect(await engine.step()).toBe(true)
+    const first = seq[seq.length - 1]!
+    expect(first.frame).toBeGreaterThanOrEqual(20000)
+    expect(first.frame).toBeLessThan(20000 + 256)
+    const refSlice = expected.channels[0].subarray(first.frame, first.frame + first.l.length)
+    for (let i = 0; i < first.l.length; i++) expect(first.l[i]).toBe(refSlice[i])
+    // Loop from 0 must not truncate by the latency.
+    engine.setLoop(0, 10000)
+    expect(engine.frame).toBeGreaterThanOrEqual(0)
+    engine.clearLoop()
+    engine.dispose()
+  })
+
+  test("B4 setParam validation: unknown/structural/invalid rejected, never poisons overrides", async () => {
+    const engine = LiveMonitorEngine.open(score(), engineOpts())
+    engine.play()
+    // Before first build: unknown node/device must be false (was true).
+    expect(engine.setParam("bogus", "nope", "x", 1)).toBe(false)
+    expect(engine.setParam("lead", "nope", "bellGainDb", 1)).toBe(false)
+    // Unknown param on a real device: false, and does NOT poison (was: throw now + on every seek).
+    expect(engine.setParam("lead", "eq", "bogusParam", 1)).toBe(false)
+    // Non-finite / out-of-range: false.
+    expect(engine.setParam("lead", "eq", "bellGainDb", Number.NaN)).toBe(false)
+    expect(engine.setParam("lead", "eq", "bellGainDb", 999)).toBe(false)
+    await engine.step()
+    await engine.seek(1000) // must not throw the poisoned bogusParam error
+    expect(await engine.step()).toBe(true)
+    // Valid tweak still works after the invalid attempts.
+    expect(engine.setParam("lead", "eq", "bellGainDb", 6)).toBe(true)
+    engine.dispose()
+  })
+
+  test("B4 auto:false structural params rejected (limiter lookaheadMs, eq phaseMode)", async () => {
+    const s: Score = {
+      version: 1, bpm: BPM,
+      patterns: [{ id: "p", length: 3840, notes: [{ id: "n", at: 0, pitch: 69, velocity: 100, duration: 1920 }] }],
+      tracks: [{ id: "lead", name: "Lead", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] }],
+      devices: [
+        { id: "syn", type: "stock.synth", params: { waveform: "sine" } },
+        { id: "eq", type: "stock.eq", params: { bellGainDb: 0 } },
+        { id: "lim", type: "stock.limiter", params: { lookaheadMs: 2 } },
+      ],
+      chains: [{ id: "c", owner: "lead", order: ["syn", "eq", "lim"] }],
+    }
+    const engine = LiveMonitorEngine.open(s, engineOpts())
+    engine.play()
+    await engine.step() // build devices
+    expect(engine.setParam("lead", "lim", "lookaheadMs", 10)).toBe(false) // structural latency
+    expect(engine.setParam("lead", "eq", "phaseMode", 1)).toBe(false) // structural enum (numeric also invalid)
+    expect(engine.setParam("lead", "eq", "bellGainDb", 3)).toBe(true)
+    engine.dispose()
+  })
+
+  test("B4 automated param: live override sticks (lane events skipped)", async () => {
+    const s = score()
+    // Automate the EQ bell from -12 to +12 across the window.
+    s.automation = [{
+      id: "a1", device: "eq", parameter: "bellGainDb", curve: "linear", unit: "dB",
+      points: [{ tick: 0, value: -12 }, { tick: 3840, value: 12 }],
+    }] as never
+    const opts = engineOpts()
+    const ref = LiveMonitorEngine.open(s, opts)
+    const refBlocks = await renderAllBlocks(ref)
+    ref.dispose()
+    const engine = LiveMonitorEngine.open(s, opts)
+    const seen: { frame: number; l: Float32Array }[] = []
+    engine.onBlock((frame, l) => seen.push({ frame, l: l.slice() }))
+    engine.play()
+    for (let i = 0; i < 40; i++) expect(await engine.step()).toBe(true)
+    expect(engine.setParam("lead", "eq", "bellGainDb", -12)).toBe(true)
+    let guard = 0
+    while (guard++ < 2000 && await engine.step()) { /* drain */ }
+    // Post-tweak audio must differ from the automated reference (the lane
+    // would otherwise overwrite the tweak on the very next block).
+    let differs = false
+    for (let i = 40; i < seen.length && i < refBlocks.length; i++) {
+      const a = seen[i]!.l, b = refBlocks[i]!.l
+      for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) { differs = true; break }
+      if (differs) break
+    }
+    expect(differs).toBe(true)
+    engine.dispose()
   })
 
   test("plugin graphs fall back to the pre-rendered path", async () => {
@@ -333,6 +447,37 @@ run("P3-A streaming daemon protocol + NativeTransport live wiring", () => {
     expect(strayDaemons()).toBe(strayBefore.n)
   }, 60_000)
 
+  test("B1: mid-push ring wrap-around copies sample-exact (cap=1024, 600+600)", async () => {
+    const d = await MonitorDaemon.start({ bin, device: "offline", sampleRate: SR, bufferFrames: 256 })
+    const pushPath = join(dir, "wrap.f32")
+    try {
+      await d.streamOpen(1024)
+      await d.call({ cmd: "play" })
+      // Advance head/tail mid-ring (600), then push 600 more: the second push
+      // wraps at frame 424 of the ring. The old byte-offset bug copied from
+      // raw + n1*g_ch (1/4 the byte offset) instead of raw + n1*stride.
+      const zeros = new Float32Array(600 * 2)
+      writeFileSync(pushPath, new Uint8Array(zeros.buffer))
+      await d.streamPush(pushPath)
+      await d.call({ cmd: "pump", frames: 600 })
+      const ramp = new Float32Array(600 * 2)
+      for (let i = 0; i < 600; i++) { ramp[2 * i] = 0.001 * i; ramp[2 * i + 1] = 0.001 * i }
+      writeFileSync(pushPath, new Uint8Array(ramp.buffer))
+      await d.streamPush(pushPath)
+      const out = join(dir, "wrap-out.f32")
+      const st = await d.call({ cmd: "pump", frames: 600, out })
+      expect(st.stream.consumed).toBe(1200)
+      const got = f32(out)
+      let mismatches = 0
+      for (let i = 0; i < 600; i++) {
+        if (got[2 * i] !== ramp[2 * i] || got[2 * i + 1] !== ramp[2 * i + 1]) mismatches++
+      }
+      expect(mismatches).toBe(0)
+      // Non-power-of-two capacity rejected (keeps % cap aligned over 2^32 frames).
+      expect((await fails(d.streamOpen(1000))).message).toMatch(/power of two/)
+    } finally { await d.close() }
+  }, 60_000)
+
   test("NativeTransport live mode: streams blocks through the daemon, loops on the bar, stops cleanly", async () => {
     const nt = await NativeTransport.open({
       bpm: BPM, fromBar: 1, device: "offline", bin, bufferFrames: 256,
@@ -390,6 +535,34 @@ run("P3-A streaming daemon protocol + NativeTransport live wiring", () => {
       st = await nt.status()
       expect([st.playing, st.frame > 0]).toEqual([true, true])
       expect(st.live!.fallback).toBeNull()
+    } finally { await nt.close() }
+    expect(strayDaemons()).toBe(strayBefore.n)
+  }, 120_000)
+
+  test("B4 NativeTransport: live seek(frame) + pause keep the engine playhead", async () => {
+    const nt = await NativeTransport.open({
+      bpm: BPM, fromBar: 1, device: "offline", bin, bufferFrames: 256,
+      live: { score: score(), options: { ...engineOpts(), lookaheadBlocks: 4, maxUnderruns: 1000 } },
+    })
+    try {
+      await nt.play()
+      for (let i = 0; i < 15; i++) { await nt.daemon.call({ cmd: "pump", frames: 512 }); await sleep(5) }
+      // Exact-frame seek in live mode: must go through the engine (no raw
+      // daemon seek into the streaming ring) and keep playing.
+      await nt.seek({ frame: 48000 })
+      for (let i = 0; i < 15; i++) { await nt.daemon.call({ cmd: "pump", frames: 512 }); await sleep(5) }
+      let st = await nt.status()
+      expect(st.mode).toBe("live")
+      expect(st.playing).toBe(true)
+      expect(nt.liveEngine!.frame).toBeGreaterThanOrEqual(48000)
+      const tickBefore = st.playheadTick
+      expect(tickBefore).toBeGreaterThanOrEqual(1920) // 48000 frames = 1920 ticks @120bpm
+      // Pause must align to the ENGINE playhead, not snap back to the
+      // daemon's stream-relative frame (was: 1966 -> 1920 snap).
+      await nt.pause()
+      st = await nt.status()
+      expect(st.playheadTick).toBeGreaterThanOrEqual(tickBefore - 1)
+      expect(st.playing).toBe(false)
     } finally { await nt.close() }
     expect(strayDaemons()).toBe(strayBefore.n)
   }, 120_000)

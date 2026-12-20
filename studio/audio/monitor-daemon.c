@@ -45,7 +45,7 @@
 #define MAX_PUMP_FRAMES (48000 * 3600)
 #define STREAM_CAP_DEFAULT 4096
 #define STREAM_CAP_MIN 256
-#define STREAM_CAP_MAX (1 << 19)
+#define STREAM_CAP_MAX (1 << 19) /* power of two: head/cap stays aligned for 2^32 frames (minor #7) */
 
 typedef long long i64;
 
@@ -84,6 +84,8 @@ typedef struct {
 static Stream S;
 static float *g_str_ring;   /* ring staged by stream_open, taken by apply() */
 static ma_uint32 g_str_cap;
+static float *g_str_retired; /* previous ring retired by apply(); control thread frees it */
+static float *g_str_pending_site; /* ring staged for a stream_open that has not applied yet */
 static ma_uint64 P_str_underruns, P_str_pushed, P_str_consumed;
 
 static ma_context g_ctx;
@@ -174,20 +176,21 @@ static void apply(const Cmd *c) {
     case C_MUTE: E.muted = c->flag; break;
     case C_STALL: E.stall_us = (ma_uint32)c->a; break;
     case C_STREAM_OPEN: {
-        float *old = S.ring;
+        /* RT thread: swap pointers only. The retired ring is published for the
+         * control thread to free (free() must never run on the audio thread). */
+        g_str_retired = S.ring;
         S.ring = g_str_ring; S.cap = g_str_cap;
         g_str_ring = NULL;
         ma_atomic_exchange_32(&S.head, 0);
         ma_atomic_exchange_32(&S.tail, 0);
         S.on = 1;
         E.frame = 0; E.pend = -1; E.pend_armed = 0; E.g_on = 0;
-        if (old) free(old);
         break;
     }
     case C_STREAM_CLOSE: {
+        /* RT thread: swap pointers only (see C_STREAM_OPEN). */
         S.on = 0;
-        float *old = S.ring; S.ring = NULL; S.cap = 0;
-        if (old) free(old);
+        g_str_retired = S.ring; S.ring = NULL; S.cap = 0;
         if (E.active < 0) E.playing = 0; /* no slot source left: playback ends */
         break;
     }
@@ -546,17 +549,40 @@ static void do_load(void) {
     reply_status(NULL, NULL);
 }
 
+/* Control thread only: free the ring the audio thread retired in apply().
+ * Called after submit() confirms (return 1) that apply() already ran, so the
+ * RT thread no longer references the retired buffer. */
+static void free_retired(void) {
+    float *r = g_str_retired;
+    g_str_retired = NULL;
+    free(r);
+}
+
 static void do_stream_open(void) {
     i64 cap = STREAM_CAP_DEFAULT;
     if (!need_int("capacity", STREAM_CAP_MIN, STREAM_CAP_MAX, &cap)) {
         if (get("capacity", 1)) FAIL("stream capacity must be 256..524288");
     }
+    if (cap & (cap - 1)) FAIL("stream capacity must be a power of two");
+    if (g_str_pending_site) FAIL("previous stream_open still in flight");
     float *ring = (float *)malloc((size_t)cap * (size_t)g_ch * sizeof(float));
     if (!ring) FAIL("out of memory");
+    /* Zero it: the ring is consumed via head/tail counts, but do_stream_push
+     * indexes it by head % cap, so a fresh ring must not alias stale samples. */
+    memset(ring, 0, (size_t)cap * (size_t)g_ch * sizeof(float));
     g_str_ring = ring; /* apply() publishes it to the audio thread */
     g_str_cap = (ma_uint32)cap;
+    g_str_pending_site = ring;
     Cmd k = {C_STREAM_OPEN};
-    submit(k);
+    if (!submit(k)) {
+        /* apply() has not run: the audio thread still owns the previous state.
+         * Retract the staged ring; do NOT free it while an in-flight command
+         * may still reference it, and do NOT touch S.ring. */
+        if (g_str_ring == ring) { g_str_ring = NULL; g_str_cap = 0; g_str_pending_site = NULL; }
+        FAIL("stream_open was not applied by the audio thread");
+    }
+    g_str_pending_site = NULL;
+    free_retired(); /* previous ring: apply() swapped it out, RT no longer references it */
     reply_status(NULL, NULL);
 }
 
@@ -583,7 +609,7 @@ static void do_stream_push(void) {
     ma_uint32 n1 = S.cap - off;
     if (n1 > (ma_uint32)frames) n1 = (ma_uint32)frames;
     memcpy(S.ring + (size_t)off * g_ch, raw, (size_t)n1 * stride);
-    if ((ma_uint32)frames > n1) memcpy(S.ring, raw + (size_t)n1 * g_ch, ((size_t)frames - n1) * stride);
+    if ((ma_uint32)frames > n1) memcpy(S.ring, raw + (size_t)n1 * stride, ((size_t)frames - n1) * stride);
     ma_atomic_exchange_32(&S.head, h + (ma_uint32)frames);
     ma_atomic_fetch_add_64(&P_str_pushed, (ma_uint64)frames);
     free(raw);
@@ -592,7 +618,8 @@ static void do_stream_push(void) {
 
 static void do_stream_close(void) {
     Cmd k = {C_STREAM_CLOSE};
-    submit(k);
+    if (!submit(k)) FAIL("stream_close was not applied by the audio thread");
+    free_retired(); /* ring was swapped out by apply(); safe to free here */
     reply_status(NULL, NULL);
 }
 
@@ -700,5 +727,7 @@ int main(int argc, char **argv) {
     shutdown_audio(); /* EOF on stdin (parent gone) lands here too: no stray daemon */
     for (int i = 0; i < MAX_SLOTS; i++) free(g_slot[i].data);
     free(S.ring);
+    free(g_str_ring);     /* staged but never applied */
+    free(g_str_retired);  /* retired but not yet reaped by the control thread */
     return 0;
 }

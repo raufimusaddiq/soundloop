@@ -578,7 +578,7 @@ function biqMag(type: string, hz: number, q: number, gainDb: number, sr: number,
 
 /** Kaiser window (beta=8.6, ~-86 dB sidelobes); I0 via series. */
 function kaiser(n: number, N: number): number {
-  const beta = 8.6, x = (2 * n) / (N - 1) - 1, bx = (beta * x) * (beta * x)
+  const beta = 8.6, x = (2 * n) / (N - 1) - 1
   const i0 = (v: number): number => {
     let s = 1, term = 1
     for (let k = 1; k < 30; k++) { term *= (v * v / 4) / (k * k); s += term; if (term < 1e-14 * s) break }
@@ -590,8 +590,9 @@ function kaiser(n: number, N: number): number {
 const EQ_FIR_N = 2 * EQ_LINPHASE_M + 1
 const EQ_FIR_BINS = 8192
 /** Symmetric zero-phase FIR (2M+1 taps) sampling the composite magnitude response.
- *  One kernel per channel class: 0 = stereo+mid, 1 = side. M/S bands use separate kernels (item 105). */
-function eqFirKernel(p: Params, sr: number, side: boolean): Float64Array {
+ *  One kernel per M/S class: "mid" = global hp/bell/lp + stereo bands + mid bands;
+ *  "side" = global hp/bell/lp + stereo bands + side bands (item 105, B9). */
+function eqFirKernel(p: Params, sr: number, cls: "mid" | "side"): Float64Array {
   const mag = new Float64Array(EQ_FIR_BINS + 1)
   const hpOn = num(p, "hpHz", 20) > 20 || num(p, "hpSlope", 12) >= 24
   const lpOn = num(p, "lpHz", 20000) < 20000 || num(p, "lpSlope", 12) >= 24
@@ -606,9 +607,8 @@ function eqFirKernel(p: Params, sr: number, side: boolean): Float64Array {
     const type = str(p, `band${i + 1}Type`, "off")
     if (type === "off") continue
     const ch = str(p, `band${i + 1}Channel`, "stereo")
-    const isSide = ch === "side", isMid = ch === "mid"
-    if (side ? !isSide : isSide) continue
-    void isMid
+    // Stereo bands apply to both classes; mid/side bands only to their own.
+    if (cls === "side" ? ch === "mid" : ch === "side") continue
     const hz = num(p, `band${i + 1}Hz`, 1000), g = num(p, `band${i + 1}GainDb`, 0), q = num(p, `band${i + 1}Q`, 0.707)
     const s24 = str(p, `band${i + 1}Slope`, "12") === "24"
     if (type === "tilt") { stages.push(["lowShelf", hz, q, -g / 2]); stages.push(["highShelf", hz, q, g / 2]) }
@@ -664,7 +664,7 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
   let appliedVersion = -1
   let snapInit = false
   let eqBuilt = false
-  const NUMS = 43
+  const NUMS = 42
   const snapN = new Float64Array(NUMS)
   const snapS: string[] = Array(25).fill("")
   const readSnap = (intoN: Float64Array, intoS: string[]): boolean => {
@@ -732,16 +732,26 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
   // only when the structural phaseMode or any EQ param version changes. The
   // minimum-phase biquad path above stays bit-identical (default).
   let linConv: PartitionedConvolver | null = null
-  let linSide: PartitionedConvolver | null = null
   let linVersion = -1
   let linMode = str(p, "phaseMode", "minimum")
+  // Any mid/side band active? Then the single convolver runs on (M, S) with
+  // separate kernels; otherwise it runs on (L, R) with the mid(=stereo) kernel
+  // on both channels (B9: the old dual-convolver + linDryS scheme corrupted
+  // every stereo signal, even at flat 0 dB).
+  let linMS = false
   const linOn = (): boolean => str(p, "phaseMode", "minimum") === "linear"
   const ensureLin = (): void => {
     if (!linOn()) return
     if (linConv !== null && linVersion === paramVersion && linMode === "linear") return
-    linConv?.dispose(); linSide?.dispose()
-    linConv = new PartitionedConvolver(eqFirKernel(p, sr, false), eqFirKernel(p, sr, false), options.kernels)
-    linSide = new PartitionedConvolver(eqFirKernel(p, sr, true), eqFirKernel(p, sr, true), options.kernels)
+    linMS = false
+    for (let i = 0; i < 8; i++) {
+      if (str(p, `band${i + 1}Type`, "off") === "off") continue
+      const ch = str(p, `band${i + 1}Channel`, "stereo")
+      if (ch === "mid" || ch === "side") { linMS = true; break }
+    }
+    linConv?.dispose()
+    const midK = eqFirKernel(p, sr, "mid")
+    linConv = new PartitionedConvolver(midK, linMS ? eqFirKernel(p, sr, "side") : midK, options.kernels)
     linVersion = paramVersion; linMode = "linear"
   }
   if (linOn()) ensureLin()
@@ -752,17 +762,12 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
   for (const pair of det) for (const b of pair) eqBiquads.push(b)
   const linInL = new Float32Array(PART), linInR = new Float32Array(PART)
   const linWetL = new Float32Array(PART), linWetR = new Float32Array(PART)
-  const linSideInL = new Float32Array(PART), linSideInR = new Float32Array(PART)
-  const linSideWetL = new Float32Array(PART), linSideWetR = new Float32Array(PART)
-  const linDryS = new Float32Array(PART) // side signal delayed by PART to match wet read timing
-  let linDryPos = 0
   let linFill = 0
   return {
     id: "stock.eq", type: "stock.eq", params: p, latency: linOn() ? EQ_LINPHASE_LATENCY : 0,
     reset() {
-      linConv?.reset(); linSide?.reset(); linFill = 0; linDryPos = 0
+      linConv?.reset(); linFill = 0
       linInL.fill(0); linInR.fill(0); linWetL.fill(0); linWetR.fill(0)
-      linSideInL.fill(0); linSideInR.fill(0); linSideWetL.fill(0); linSideWetR.fill(0); linDryS.fill(0)
       for (const b of eqBiquads) b.reset()
       dEnv.fill(0); dRed.fill(0); dApplied.fill(NaN); tick = 0
       // Dynamic bands: snap back to static configured gain (no post-reset ramp).
@@ -811,24 +816,27 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
       if (linOn()) {
         ensureLin()
         // Linear-phase path: dynamic bands fall back to static gains (kernel built from static params).
-        // Stereo/mid bands run on L/R via linConv; side bands add (linSide(S)-S) on top, so L/R stay exact
-        // when no side band exists and M/S routing matches the minimum-phase device.
+        // One convolver: on (L, R) with the stereo kernel, or on (M, S) with
+        // mid/side kernels when any mid/side band is active (B9). Mid-stream
+        // param changes rebuild the convolver with zeroed overlap-add history
+        // (documented discontinuity; phaseMode is structural, auto: false).
         for (let i = 0; i < l.length; i++) {
           const inpL = l[i]!, inpR = r[i]!
           const wp = linFill
-          const side = (inpL - inpR) / 2
-          const dryS = linDryS[linDryPos]!
-          linDryS[linDryPos] = side
-          if (++linDryPos === PART) linDryPos = 0
-          linInL[wp] = inpL; linInR[wp] = inpR
-          linSideInL[wp] = side; linSideInR[wp] = side
+          if (linMS) {
+            linInL[wp] = (inpL + inpR) / 2; linInR[wp] = (inpL - inpR) / 2
+          } else {
+            linInL[wp] = inpL; linInR[wp] = inpR
+          }
           const wL = linWetL[wp]!, wR = linWetR[wp]!
-          const delta = linSideWetL[wp]! - dryS
-          l[i] = flush(wL + delta); r[i] = flush(wR - delta)
+          if (linMS) {
+            l[i] = flush(wL + wR); r[i] = flush(wL - wR)
+          } else {
+            l[i] = flush(wL); r[i] = flush(wR)
+          }
           if (++linFill === PART) {
             linConv!.processBlock(linInL, linInR, linWetL, linWetR)
-            linSide!.processBlock(linSideInL, linSideInR, linSideWetL, linSideWetR)
-            linInL.fill(0); linInR.fill(0); linSideInL.fill(0); linSideInR.fill(0)
+            linInL.fill(0); linInR.fill(0)
             linFill = 0
           }
         }
@@ -906,7 +914,7 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
       for (let i = 0; i < 8; i++) dEnv[i] = flush(dEnv[i]!)
     },
     telemetry: () => ({ dynReductionDb: Math.max(...dRed) }),
-    dispose: () => { linConv?.dispose(); linSide?.dispose(); linConv = null; linSide = null },
+    dispose: () => { linConv?.dispose(); linConv = null },
   }
 }
 
