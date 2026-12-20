@@ -33,6 +33,7 @@ export interface DslDeviceOptions {
 export interface DslDevice extends Device {
   description: DslDescription
   memoryBytes: number
+  reset(): void
 }
 
 const MATH_IMPORTS = {
@@ -151,9 +152,9 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
   const { compiled, tables } = compileWithTables(options.source, options.tables)
   const L = compiled.layout
   const mode = L.mode
-  const inst = makeInstance(compiled)
-  const memory = inst.exports.memory as WebAssembly.Memory
-  const run = inst.exports.process as (frames: number) => void
+  let inst = makeInstance(compiled)
+  let memory = inst.exports.memory as WebAssembly.Memory
+  let run = inst.exports.process as (frames: number) => void
   const processFn = (frames: number) => {
     try { run(frames) }
     catch (error) {
@@ -163,21 +164,14 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
       throw error
     }
   }
-  const buf = memory.buffer
-  const dv = new DataView(buf)
-  const f64 = new Float64Array(buf)
+  let f64 = new Float64Array(memory.buffer)
   const writeRamp = (base: number, ramp: FrameRamp | undefined, fallback: number) => {
     f64[base] = ramp?.from ?? fallback
     f64[base + 1] = ramp ? ramp.to - ramp.from : 0
     f64[base + 2] = ramp?.start ?? 0
     f64[base + 3] = ramp ? 1 / Math.max(1, ramp.frames) : 0
   }
-  const i32 = new Int32Array(buf)
-  for (const t of L.tables) {
-    const data = tables[t.name]!.data
-    const at = t.offset >> 3
-    for (let i = 0; i < data.length; i++) f64[at + i] = data[i]!
-  }
+  let i32 = new Int32Array(memory.buffer)
   const params = resolveValues(compiled, options.params)
   const pSpecs = new Map<string, DslParam>(L.params.map((p) => [p.name, p]))
   const id = options.id ?? "dsl"
@@ -190,14 +184,23 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
   let activeVoices = 0
   let calls = 0
 
-  f64[L.srOffset >> 3] = sampleRate
-  f64[CONTROL_SLOT.expr >> 3] = 1 // CC11 default: full expression
-  f64[CONTROL_SLOT.bright >> 3] = 0.5 // CC74 default
-  writeParams()
-
   function writeParams(): void {
     for (const p of L.params) f64[L.paramOffsets[p.name]! >> 3] = params[p.name] as number
   }
+  function initMemory(): void {
+    f64 = new Float64Array(memory.buffer)
+    i32 = new Int32Array(memory.buffer)
+    for (const t of L.tables) {
+      const data = tables[t.name]!.data
+      const at = t.offset >> 3
+      for (let i = 0; i < data.length; i++) f64[at + i] = data[i]!
+    }
+    f64[L.srOffset >> 3] = sampleRate
+    f64[CONTROL_SLOT.expr >> 3] = 1 // CC11 default: full expression
+    f64[CONTROL_SLOT.bright >> 3] = 0.5 // CC74 default
+    writeParams()
+  }
+  initMemory()
 
 
   function countVoices(): number {
@@ -221,6 +224,14 @@ export function createDslDevice(options: DslDeviceOptions, sampleRate: number): 
       if (!s) throw new Error(`dsl: unknown param ${name}`)
       if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`dsl: ${name} must be a finite number`)
       params[name] = Math.min(s.max, Math.max(s.min, value))
+    },
+    reset(): void {
+      // Fresh WASM instance clears all state/delay/voice memory; restore fixed inputs (tables, sr, params).
+      inst = makeInstance(compiled)
+      memory = inst.exports.memory as WebAssembly.Memory
+      run = inst.exports.process as (frames: number) => void
+      initMemory()
+      lastCpuRatio = 0; peakCpuRatio = 0; budgetExceeded = 0; peak = 0; activeVoices = 0; calls = 0
     },
     process(left: Float32Array, right: Float32Array, context: DeviceContext = {}): void {
       const n = left.length

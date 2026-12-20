@@ -4,7 +4,7 @@ import { BUILTIN_PRESETS } from "./sfz.ts"
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, delimiter, join, resolve } from "node:path"
-import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterCacheUnsupported, masterFinish, type BounceOptions } from "./bounce.ts"
+import { analyzeEachTap, analyzeTapMetrics, assertMultiPassDeterministic, bounce, bounceDetailed, bouncePlan, bouncePremaster, masterCacheUnsupported, masterFinish, type BounceOptions, type NonFiniteFinding } from "./bounce.ts"
 import { StemCache } from "./cache.ts"
 import { BlockCache } from "./block-cache.ts"
 import { resolveKernelMode } from "./dsp/kernels.ts"
@@ -660,7 +660,7 @@ export const tools: Record<string, McpTool> = {
     ...revision, "source?": "string", "fromBar?": "integer", "untilBar?": "integer", "againstBar?": "integer", "sectionBars?": "array", "sectionIntents?": "object",
   }),
   arrangement: tool("Compare expanded parts in [fromBar,untilBar) against the same length starting at againstBar. Use intent sustain for deliberate continuation.", { ...bars, againstBar: "integer", "intent?": "string" }),
-  bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.", { ...range, "format?": "string", "maxSeconds?": "number", "verifyCache?": "boolean" }),
+  bounce: tool("Render after preflight. Default length includes tails. For exact duration set untilFrame (seconds × 48000 from frame zero). Default float32; optionally pcm24. onNonFinite \"abort\" (default) throws on any NaN/Infinity; \"contain\" zeroes the offending block, resets the device, keeps rendering and reports nonFinite findings. verifyCache:true checks the output bytes against an independent render with no scheduler, stem or block cache before publishing (deterministic devices only). blockCache reports cumulative host-lifetime block-cache stats, not per-render counts. Next run review.", { ...range, "format?": "string", "maxSeconds?": "number", "verifyCache?": "boolean", "onNonFinite?": "string" }),
   diagnose: tool("Inspect a WAV or asset ID for clipping, DC, noise floor and tonal interference. Includes evidence, thresholds and Welch metadata by default; raw Welch psdDbfs bins are omitted unless includeSpectrum:true. Evidence is advisory: sustained musical notes may resemble hum.", { ...input, "includeSpectrum?": "boolean" }),
   denoise: tool("Adaptive spectral noise reduction on a mono/stereo WAV or asset. Returns a new float32 WAV ID; the source and score stay intact. strength 0..1 (0 bypasses); floorDb limits attenuation. Diagnosis fields concern the INPUT and processing reports changes; run diagnose on the new output for after diagnostics. Raw Welch psdDbfs bins require includeSpectrum:true. Compare before adopting.", { ...input, "strength?": "number", "floorDb?": "number", "includeSpectrum?": "boolean" }),
   "asset.adopt": tool("Add an exported WAV ID from this session to its sample library as a new asset. Use after comparing a denoised take. Existing clips are not replaced. Idempotent for the same base and requestId.", { ...change, audio: "string" }),
@@ -2789,9 +2789,13 @@ export class Soundloop {
     if (name === "midi") return { revision, ...publish(p, encodeMidi(score), "mid") }
     if (name === "film") return this.filmArchive(p, revision, a)
     if (name === "dawproject") return this.dawproject(p, revision, a)
+    const onNonFinite = a.onNonFinite
+    if (onNonFinite !== undefined && onNonFinite !== "abort" && onNonFinite !== "contain")
+      throw Error(`Expected onNonFinite to be abort or contain, got ${String(onNonFinite)}`)
     const options: BounceOptions = {
       tap: a.tap as string, fromFrame: a.fromFrame as number, untilFrame: a.untilFrame as number,
       plugins: this.pluginRuntime(p),
+      ...(onNonFinite !== undefined ? { onNonFinite } : {}),
     }
     // Resolve only live chains: frozen originals must not affect planning.
     // A custom impulse can be shorter or longer than its fallback preset.
@@ -2819,12 +2823,15 @@ export class Soundloop {
     // Older immutable projects can still name library patches. Match the
     // resolved source in the stem cache before reusing an entire WAV.
     const key = digest(canonical({ id, score: pinScore(score), kernels, options, format, maxSeconds: a.maxSeconds, untilFrame: plan.untilFrame }))
+    const nonFiniteKey = `nonFinite:${key}`
     const job = this.jobs.submit({ key, revision, frames: plan.frames, run: async () => {
-      const channels = await bounce(score, { ...options, untilFrame: plan.untilFrame, ...inputs, cache: this.stems, blockCache: this.blocks })
-      return encodeWav(channels, plan.sampleRate, format)
+      const rendered = await bounceDetailed(score, { ...options, untilFrame: plan.untilFrame, ...inputs, cache: this.stems, blockCache: this.blocks })
+      this.analysesSet(nonFiniteKey, rendered.nonFinite)
+      return encodeWav(rendered.channels, plan.sampleRate, format)
     } })
     const artifact = await job.done
     if (!artifact) throw Error("Cancelled")
+    const nonFinite = this.analysesGet(nonFiniteKey) as NonFiniteFinding[] | undefined
     let verification
     if (a.verifyCache === true) {
       // Deliberately bypass the scheduler, stem cache and block cache on every check.
@@ -2850,6 +2857,7 @@ export class Soundloop {
       durationMs: Math.round((plan.frames / plan.sampleRate) * 1000),
       tailFrames: plan.tailFrames,
       tailNote: "Estimated release/effect allowance after the last scheduled note. frames already includes any rendered tail; untilFrame sets an explicit end.",
+      ...(nonFinite?.length ? { nonFinite } : {}),
       ...(warning ? { warning } : {}),
       ...(report.warnings.length ? { warnings: report.warnings } : {}),
       ...wav,

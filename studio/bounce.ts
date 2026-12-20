@@ -25,7 +25,7 @@ import type { PluginDevice } from "./plugins/client.ts"
 import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
 import { kWeightingCoefficients, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
 import { renderTempo, barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
-import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type Score, type Track } from "./types.ts"
+import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type OnNonFinite, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
 import {
   BLOCK_CACHE_FRAMES, BLOCK_CACHE_MIN_BLOCK_BYTES, BLOCK_CACHE_SAMPLE_BYTES, BLOCK_CACHE_TRANSIENT_BYTES, BlockCache,
@@ -65,6 +65,9 @@ export interface BounceOptions {
   instruments?: Map<string, Instrument> // stock.multisampler decoded packs/SFZ assets by device id (built-in presets and inline SFZ need none)
   tables?: Map<string, Record<string, TableBinding>> // dsl wavetables by device id (library.tableInputs); built-in and literal tables need none
   plugins?: PluginRuntimeOptions // inventory/host/objects for plugin devices (from host)
+  /** Non-finite output policy: "abort" throws NON_FINITE_AUDIO (default, legacy); "contain" zeroes the
+   *  offending block, resets the device, records a finding and keeps rendering. */
+  onNonFinite?: OnNonFinite
 }
 
 function checkPlugins(score: Score, plugins?: PluginRuntimeOptions): void {
@@ -774,11 +777,14 @@ export interface DeviceTelemetry {
   /** Per-window gain reduction for compressors/limiters (latency-aligned, bounded); see dynamics.ts. */
   windows?: DynamicsTelemetry
 }
+/** One contained non-finite device output (deduplicated per node/device, first offending frame). */
+export interface NonFiniteFinding { node: string; device: string; frame: number }
 export interface BounceDetailed {
   channels: [Float32Array, Float32Array]
   taps: Map<string, [Float32Array, Float32Array]>
   telemetry: Record<string, DeviceTelemetry>
   plan: BouncePlan
+  nonFinite: NonFiniteFinding[]
 }
 
 export interface TelemetryAcc {
@@ -1303,12 +1309,37 @@ export type TapBlockConsumer = (
   offset: number,
 ) => void
 
-function checkOutput(node: string, device: string, start: number, n: number, left: Float32Array, right: Float32Array) {
+interface NonFinitePolicy {
+  mode: OnNonFinite
+  report(node: string, device: string, frame: number): void
+}
+
+const MAX_NON_FINITE_FINDINGS = 256
+
+function checkOutput(
+  policy: NonFinitePolicy,
+  node: string,
+  device: string,
+  start: number,
+  n: number,
+  left: Float32Array,
+  right: Float32Array,
+  reset?: () => void,
+) {
   for (let i = 0; i < n; i++) {
     if (!Number.isFinite(left[i]) || !Number.isFinite(right[i])) {
-      const channel = !Number.isFinite(left[i]) ? "left" : "right"
-      throw Object.assign(Error(`Non-finite ${channel} sample at frame ${start + i} on node ${node}, device ${device}`),
-        { code: "NON_FINITE_AUDIO" })
+      if (policy.mode !== "contain") {
+        const channel = !Number.isFinite(left[i]) ? "left" : "right"
+        throw Object.assign(Error(`Non-finite ${channel} sample at frame ${start + i} on node ${node}, device ${device}`),
+          { code: "NON_FINITE_AUDIO" })
+      }
+      // Contain: zero the whole offending block so NaN/Inf never reaches downstream buses/master,
+      // clear poisoned device state, then record the first offending frame.
+      left.fill(0, 0, n)
+      right.fill(0, 0, n)
+      try { reset?.() } catch { /* containment must not fail the render because reset threw */ }
+      policy.report(node, device, start + i)
+      return
     }
   }
 }
@@ -1345,12 +1376,34 @@ interface BlockChunkPlan {
 }
 interface NodeBlockPlan { chunks: BlockChunkPlan[] }
 
+interface RenderOutcome {
+  telemetry: Record<string, DeviceTelemetry>
+  nonFinite: NonFiniteFinding[]
+}
+
 async function runRender(
   prep: RenderPrep,
   consumer?: TapBlockConsumer,
-): Promise<Record<string, DeviceTelemetry>> {
+): Promise<RenderOutcome> {
   const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds, auxTaps } = prep
   const sr = basePlan.sampleRate
+  const nonFinite: NonFiniteFinding[] = []
+  const nonFiniteSeen = new Set<string>()
+  // Nodes that ever faulted under "contain": never commit their output/state to caches,
+  // so a later abort-mode render cannot replay a zeroed buffer instead of throwing.
+  const faultedNodes = new Set<string>()
+  const pending = new Map<string, [Float32Array, Float32Array]>()
+  const nonFinitePolicy: NonFinitePolicy = {
+    mode: options.onNonFinite ?? "abort",
+    report(node, device, frame) {
+      faultedNodes.add(node)
+      pending.delete(node)
+      const key = `${node}\u0000${device}`
+      if (nonFiniteSeen.has(key) || nonFinite.length >= MAX_NON_FINITE_FINDINGS) return
+      nonFiniteSeen.add(key)
+      nonFinite.push({ node, device, frame })
+    },
+  }
   const bpm = score.bpm
   const tempoAt = renderTempo(score, sr)
   const disposables: Device[] = []
@@ -1369,7 +1422,6 @@ async function runRender(
     const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
     const cache = options.cache
     const hits = new Map<string, [Float32Array, Float32Array]>()
-    const pending = new Map<string, [Float32Array, Float32Array]>()
     let budget = cache ? Math.max(0, cache.budget - cache.residentBytes) : 0
     for (const [id, key] of keys) {
       const hit = cache!.get(key)
@@ -1658,6 +1710,8 @@ async function runRender(
               R[f - blockStart] += a.right[f - a.start]!
             }
           }
+          // Incoming edges and audio-clip layers can carry non-finite samples too.
+          checkOutput(nonFinitePolicy, id, "input", blockStart, n, L, R)
           if (st.detSrc) {
             for (let i = 0; i < n; i++) {
               st.detL[i] = L[i]!
@@ -1739,7 +1793,12 @@ async function runRender(
                 }
               }
               processWithParamEvents(dev, left, right, ctx, paramEvents)
-              checkOutput(id, pe.deviceId, blockStart, n, left, right)
+              checkOutput(nonFinitePolicy, id, pe.deviceId, blockStart, n, left, right, () => dev.reset?.())
+              if (dev === pe.dev && pe.aux) {
+                // Multi-out plugin auxiliary buses must stay finite independently of the main output.
+                for (const [, [auxL, auxR]] of pe.aux)
+                  checkOutput(nonFinitePolicy, id, pe.deviceId, blockStart, n, auxL, auxR, () => dev.reset?.())
+              }
               if (ctx.meter) {
                 sampleTelemetry(id, pe.deviceId, dev, ctx.meter.values, chunkSamples)
               }
@@ -1766,7 +1825,7 @@ async function runRender(
             st.postR[i] = R[i]! * fr
           }
         }
-        checkOutput(id, "fader", blockStart, n, st.postL, st.postR)
+        checkOutput(nonFinitePolicy, id, "fader", blockStart, n, st.postL, st.postR)
         if (!cached) {
           const target = pending.get(id)
           if (target) {
@@ -1775,20 +1834,24 @@ async function runRender(
           }
         }
         if (chunk !== undefined && chunkHit === undefined) {
-          chunk.pendingL!.set(L, blockStart - chunkStart)
-          chunk.pendingR!.set(R, blockStart - chunkStart)
+          if (!faultedNodes.has(id)) {
+            chunk.pendingL!.set(L, blockStart - chunkStart)
+            chunk.pendingR!.set(R, blockStart - chunkStart)
+          }
           if (chunkLast) {
-            const snapshots = st.pipeline.map((pe) => pe.dev.captureState!())
-            const tracks: BlockTelemetryTrack[] = []
-            for (const sample of chunk.samples?.values() ?? [])
-              tracks.push({
-                deviceId: sample.deviceId, type: sample.type, keys: sample.keys,
-                columns: sample.columns.map((column) => Float64Array.from(column)), blocks: sample.blocks,
+            if (!faultedNodes.has(id)) {
+              const snapshots = st.pipeline.map((pe) => pe.dev.captureState!())
+              const tracks: BlockTelemetryTrack[] = []
+              for (const sample of chunk.samples?.values() ?? [])
+                tracks.push({
+                  deviceId: sample.deviceId, type: sample.type, keys: sample.keys,
+                  columns: sample.columns.map((column) => Float64Array.from(column)), blocks: sample.blocks,
+                })
+              blockCache!.putState(chunk.prefixAfter, snapshots)
+              blockCache!.putBlock(chunk.prefixAfter, {
+                pair: [chunk.pendingL!, chunk.pendingR!], tracks, windowKey: blockWindowKey,
               })
-            blockCache!.putState(chunk.prefixAfter, snapshots)
-            blockCache!.putBlock(chunk.prefixAfter, {
-              pair: [chunk.pendingL!, chunk.pendingR!], tracks, windowKey: blockWindowKey,
-            })
+            }
             chunk.pendingL = undefined
             chunk.pendingR = undefined
             chunk.samples = undefined
@@ -1828,7 +1891,7 @@ async function runRender(
     }
     const telemetry: Record<string, DeviceTelemetry> = {}
     for (const [id, acc] of telemetryAcc) telemetry[id] = finishTelemetry(acc, id)
-    return telemetry
+    return { telemetry, nonFinite }
   } finally {
     for (const dev of disposables) disposeDevice(dev)
   }
@@ -1838,6 +1901,7 @@ export interface TapAnalysis {
   telemetry: Record<string, DeviceTelemetry>
   plan: BouncePlan
   memory: RenderMemoryPlan
+  nonFinite: NonFiniteFinding[]
 }
 
 /** Single-pass streaming render: all requested taps are delivered blockwise to
@@ -1853,8 +1917,8 @@ export async function analyzeTaps(
 ): Promise<TapAnalysis> {
   options.signal?.throwIfAborted()
   const prep = prepareRender(score, options, taps, false)
-  const telemetry = await runRender(prep, consumer)
-  return { telemetry, plan: prep.plan, memory: prep.memory }
+  const { telemetry, nonFinite } = await runRender(prep, consumer)
+  return { telemetry, plan: prep.plan, memory: prep.memory, nonFinite }
 }
 
 export async function bounce(score: Score, options: BounceOptions = {}): Promise<[Float32Array, Float32Array]> {
@@ -1877,6 +1941,7 @@ export async function bouncePremaster(score: Score, options: BounceOptions = {})
   premaster: [Float32Array, Float32Array]
   plan: BouncePlan
   telemetry: Record<string, DeviceTelemetry>
+  nonFinite: NonFiniteFinding[]
 } | null> {
   const devices = score.devices ?? []
   const chain = (score.chains ?? []).find((c) => c.owner === "master")
@@ -1890,7 +1955,7 @@ export async function bouncePremaster(score: Score, options: BounceOptions = {})
   const stripped: Score = { ...score, chains: (score.chains ?? []).map((c) => c === chain ? { ...c, order: pre } : c) }
   if (!finalLimiter) {
     const rendered = await bounceDetailed(stripped, { ...options, tap: "master" }, ["master", "premaster"])
-    return { channels: rendered.taps.get("master")!, premaster: rendered.taps.get("premaster")!, plan: rendered.plan, telemetry: rendered.telemetry }
+    return { channels: rendered.taps.get("master")!, premaster: rendered.taps.get("premaster")!, plan: rendered.plan, telemetry: rendered.telemetry, nonFinite: rendered.nonFinite }
   }
   // The full bounce's window (the limiter's tail may lengthen the default
   // untilFrame) plus the limiter lookahead of source beyond it, so the cached
@@ -1909,6 +1974,7 @@ export async function bouncePremaster(score: Score, options: BounceOptions = {})
     premaster: [p[0].subarray(0, n), p[1].subarray(0, n)],
     plan: { ...rendered.plan, untilFrame: full.untilFrame, frames: n },
     telemetry: rendered.telemetry,
+    nonFinite: rendered.nonFinite,
   }
 }
 
@@ -2124,11 +2190,11 @@ export async function bounceDetailed(
     outL.get(id)!.set(l, offset)
     outR.get(id)!.set(r, offset)
   }
-  const telemetry = await runRender(prep, consumer)
+  const { telemetry, nonFinite } = await runRender(prep, consumer)
   const retained = new Map<string, [Float32Array, Float32Array]>()
   for (const id of prep.tapIds) retained.set(id, [outL.get(id)!, outR.get(id)!])
   enforceRetainedLimiterCeiling(prep, retained)
-  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan }
+  return { channels: retained.get(prep.basePlan.tap)!, taps: retained, telemetry, plan: prep.plan, nonFinite }
 }
 
 // ---- streaming per-tap metrics (mix) --------------------------------------
@@ -2342,7 +2408,7 @@ export async function analyzeTapMetrics(
   const tones = new Map<string, MonoToneMeter>()
   options.signal?.throwIfAborted()
   const prep = prepareRender(score, options, taps, false, true)
-  const telemetry = await runRender(prep, (tap, channels) => {
+  const { telemetry, nonFinite } = await runRender(prep, (tap, channels) => {
     let acc = accumulators.get(tap)
     if (!acc) {
       acc = new TapMetricsAccumulator(sr)
@@ -2365,7 +2431,7 @@ export async function analyzeTapMetrics(
   }
   const trimOf = (id: string) => accumulators.get(id)!.trimGainDb
   const spectra = new Map([...meters].map(([id, meter]) => [id, meter.finish(trimOf(id))]))
-  return { plan: prep.plan, memory: prep.memory, telemetry, taps: metrics, spectra,
+  return { plan: prep.plan, memory: prep.memory, telemetry, nonFinite, taps: metrics, spectra,
     ...(measureTones ? { monoTones: new Map([...tones].map(([id, meter]) =>
       [id, meter.report(undefined, trimOf(id))])) } : {}) }
 }

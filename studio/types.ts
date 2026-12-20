@@ -33,6 +33,8 @@ export interface Note {
 export interface Pattern { id: string; length: number; notes: Note[]; allowOverlap?: boolean }
 export interface Clip { pattern: string; at: number; repeats: number; transpose: number }
 export type FadeCurve = "linear" | "equalPower" | "exp"
+/** Render policy when a device emits NaN/Infinity: "abort" throws NON_FINITE_AUDIO (default); "contain" zeroes the block, resets the device and records a finding. */
+export type OnNonFinite = "abort" | "contain"
 export type WarpMode = "none" | "repitch" | "beats" | "vocal" | "poly"
 /** Timeline audio region. Content-addressed `asset` (WAV 8/16/24/32/float or FLAC) is converted to the session rate at render. */
 export interface AudioClip {

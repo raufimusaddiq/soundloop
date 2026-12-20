@@ -100,6 +100,8 @@ export interface Device {
   /** Optional exact internal state snapshot for stateful block-cache reuse. */
   captureState?(): Float64Array
   restoreState?(state: Float64Array): void
+  /** Clear internal DSP state (filters, buffers, envelopes, voices) without rebuilding. */
+  reset?(): void
   dispose?(): void
 }
 type Built = Omit<Device, "setParam">
@@ -229,6 +231,8 @@ class Biq {
   coeffs(): number[] { return [this.b0, this.b1, this.b2, this.a1, this.a2] }
   /** Copy coefficients from a twin retuned with identical params (synth L/R share). */
   copyCoeffsFrom(o: Biq): void { this.b0 = o.b0; this.b1 = o.b1; this.b2 = o.b2; this.a1 = o.a1; this.a2 = o.a2 }
+  /** Clear delay-line state, keeping coefficients. */
+  reset(): void { this.x1 = 0; this.x2 = 0; this.y1 = 0; this.y2 = 0 }
   writeState(out: Float64Array, o: number): number {
     out[o] = this.b0; out[o + 1] = this.b1; out[o + 2] = this.b2; out[o + 3] = this.a1; out[o + 4] = this.a2
     out[o + 5] = this.x1; out[o + 6] = this.x2; out[o + 7] = this.y1; out[o + 8] = this.y2
@@ -258,6 +262,7 @@ class Comb {
     const n = Math.max(2, Math.min(this.buf.length, Math.round(len)))
     if (n !== this.len) { this.len = n; this.i = 0; this.low = 0; this.buf.fill(0) }
   }
+  reset(): void { this.i = 0; this.low = 0; this.buf.fill(0) }
   run(x: number): number {
     const y = this.buf[this.i]!
     this.low += this.damp * (y - this.low)
@@ -277,6 +282,7 @@ class Allpass {
     const n = Math.max(2, Math.min(this.buf.length, Math.round(len)))
     if (n !== this.len) { this.len = n; this.i = 0; this.buf.fill(0) }
   }
+  reset(): void { this.i = 0; this.buf.fill(0) }
   run(x: number): number {
     const d = this.buf[this.i]!
     const out = d - this.g * x
@@ -329,6 +335,7 @@ class Compressor {
     this.gr = red
     return red
   }
+  reset(): void { this.env = 0; this.dcl = 0; this.dcr = 0; this.gr = 0; this.detDb = -120 }
 }
 
 const gainDevice = (p: Params): Built => {
@@ -337,6 +344,7 @@ const gainDevice = (p: Params): Built => {
     id: "stock.gain", type: "stock.gain", params: p, latency: 0,
     captureState: () => Float64Array.of(peak),
     restoreState: (s) => { peak = s[0]! },
+    reset: () => { peak = 0 },
     process(l, r, { meter } = {}) {
       const trimDb = num(p, "trimDb", 0) + num(p, "fadeDb", 0)
       const trim = db(trimDb)
@@ -427,6 +435,10 @@ const eqDevice = (p: Params, sr: number): Built => {
   for (const pair of det) for (const b of pair) eqBiquads.push(b)
   return {
     id: "stock.eq", type: "stock.eq", params: p, latency: 0,
+    reset() {
+      for (const b of eqBiquads) b.reset()
+      dEnv.fill(0); dRed.fill(0); dApplied.fill(NaN); tick = 0
+    },
     captureState() {
       const out = new Float64Array(eqBiquads.length * 9 + 8 * 3 + 1)
       let o = 0
@@ -523,6 +535,7 @@ const compDevice = (p: Params, sr: number): Built => {
   let compKey = ""
   return {
     id: "stock.compressor", type: "stock.compressor", params: p, latency: 0,
+    reset: () => comp.reset(),
     process(l, r, ctx = {}) {
       const ckey = `${num(p, "thresholdDbfs", -18)}|${num(p, "ratio", 4)}|${num(p, "kneeDb", 0)}|${num(p, "detectorHpHz", 0)}|${num(p, "attackMs", 10)}|${num(p, "releaseMs", 120)}|${sr}`
       if (ckey !== compKey) { compKey = ckey; comp.refresh(p, sr) }
@@ -591,6 +604,10 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
   const pingInput = (x: number, y: number) => (x + y) * .5
   return {
     id: "stock.delay", type: "stock.delay", params: p, latency: 0, // echo is musical, not latency
+    reset() {
+      bufL.fill(0); bufR.fill(0); wp = 0; started = false; currentDelay = 0; filtKey = ""
+      hp[0].reset(); hp[1].reset(); lp[0].reset(); lp[1].reset()
+    },
     process(l, r, ctx = {}) {
       const ms = msOf(p.time, ctx.bpm ?? 120)
       echoMs = ms
@@ -712,6 +729,12 @@ class FdnCore {
     this.lineBase = ptr(this.lines[0]!)
   }
   private readonly lineBase: number
+  reset(): void {
+    for (const line of this.lines) line.fill(0)
+    this.lp.fill(0); this.d.fill(0)
+    for (let k = 0; k < 8; k++) this.phase[k] = k / 8
+    this.mid.fill(0); this.side.fill(0); this.outL.fill(0); this.outR.fill(0)
+  }
   dispose(): void { this.heap.dispose() }
   /** Run n <= FDN_CH samples from write position wp; returns the new write position. */
   run(n: number, wp: number, damp: number, modInc: number, modDepth: number): number {
@@ -766,6 +789,13 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
   let revKey = ""; let erKey = ""; let wetNorm = 1
   return {
     id: "stock.reverb", type: "stock.reverb", params: p, latency: 0, // pre-delay and tail are musical
+    reset() {
+      core.reset(); wp = 0
+      erDL.fill(0); erDR.fill(0)
+      ringL.fill(0); ringR.fill(0); rp = 0
+      erLp.fill(0); dcX.fill(0); dcY.fill(0)
+      cut[0].reset(); cut[1].reset(); hiCut[0].reset(); hiCut[1].reset()
+    },
     process(l, r) {
       const decay = clamp(num(p, "decayS", 1.5), 0.05, 30)
       const dampingDb = clamp(num(p, "dampingDb", 6), 0, 24)
@@ -877,6 +907,7 @@ const HB_C = ((): Float64Array => {
 /** 1 sample in -> 2 out (gain 2 folded in); delay HB_M/2 input samples. */
 class HbUp {
   private h = new Float64Array(64); private w = 0
+  reset(): void { this.h.fill(0); this.w = 0 }
   push(x: number, out: Float64Array, o: number): void {
     this.w = (this.w + 1) & 63; this.h[this.w] = x
     const g = (k: number): number => this.h[(this.w - k) & 63]!
@@ -889,6 +920,7 @@ class HbUp {
 /** 2 samples in (time order) -> 1 out; delay HB_M input samples. */
 class HbDown {
   private h = new Float64Array(128); private w = 0
+  reset(): void { this.h.fill(0); this.w = 0 }
   push(a: number, b: number): number {
     this.w = (this.w + 1) & 127; this.h[this.w] = a
     this.w = (this.w + 1) & 127; this.h[this.w] = b
@@ -921,6 +953,12 @@ const satDevice = (p: Params, sr: number): Built => {
   const a = new Float64Array(2), b = new Float64Array(2)
   return {
     id: "stock.saturation", type: "stock.saturation", params: p, latency,
+    reset() {
+      tone.fill(0); dcx.fill(0); dcy.fill(0); w = 0
+      for (const b of dry) b.fill(0)
+      for (const b of wet) b.fill(0)
+      for (const list of [up2, dn2, upA, upB, dnA, dnB]) for (const h of list) h.reset()
+    },
     process(l, r) {
       const drive = db(clamp(num(p, "driveDb", 6), -12, 24))
       const outG = db(num(p, "outputDb", 0))
@@ -1030,6 +1068,10 @@ const limiterDevice = (p: Params, sr: number): Built => {
   }
   return {
     id: "stock.limiter", type: "stock.limiter", params: p,
+    reset() {
+      ringL.fill(0); ringR.fill(0); dqIdx.length = 0; dqVal.length = 0
+      dqHead = 0; nAbs = 0; gEnv = 1; gr = 0; grPeak = 0; trigC = -1
+    },
     get latency(): number { return Math.round((clamp(num(p, "lookaheadMs", 4), 0, 10) * sr) / 1000) },
     process(l, r, { meter } = {}) {
       const inG = db(num(p, "inputGainDb", 0))
@@ -1231,6 +1273,10 @@ const synthDevice = (p: Params, sr: number): Built => {
   }
   return {
     id: "stock.synth", type: "stock.synth", params: p, latency: 0,
+    reset() {
+      voices = []; exprV = 1; modV = 0; sustainOn = false; bendV = 0; lastHz = 0; noiseSeed = 12345
+      exprA = new Float64Array(0); modA = exprA; susA = exprA; bendA = exprA
+    },
     process(l, r, ctx = {}) {
       const wave = str(p, "waveform", "sine")
       const cutoff = clamp(num(p, "cutoffHz", 4000), 20, sr * 0.49)
@@ -1515,6 +1561,7 @@ const drumDevice = (p: Params, sr: number): Built => {
   let nextSeed = 7
   return {
     id: "stock.drum", type: "stock.drum", params: p, latency: 0,
+    reset() { voices = []; nextSeed = 7 },
     process(l, r, ctx = {}) {
       const pdF = Math.max(1, (num(p, "pitchDecayMs", 40) * sr) / 1000)
       const bodyF = Math.max(1, (num(p, "bodyDecayMs", 80) * sr) / 1000)
@@ -1630,6 +1677,7 @@ const samplerDevice = (p: Params, sr: number): Built => {
   const declick = new DeClick(deClickDecay(sr))
   return {
     id: "stock.sampler", type: "stock.sampler", params: p, latency: 0,
+    reset() { voices = [] },
     process(l, r, ctx = {}) {
       const buf = ctx.sample?.[0]
       const right = ctx.sample?.[1] ?? buf
@@ -1791,6 +1839,7 @@ const gateDevice = (p: Params, sr: number): Built => {
       if (s.length !== 4) throw new Error("stock.gate: invalid state snapshot")
       env = s[0]!; hold = s[1]!; gr = s[2]!; grPeak = s[3]!
     },
+    reset() { env = 0; hold = 0; gr = 0; grPeak = 0 },
     process(l, r, ctx = {}) {
       const thr = num(p, "thresholdDbfs", -40)
       const atkC = coef(num(p, "attackMs", 1), sr)
@@ -1843,6 +1892,7 @@ const chorusDevice = (p: Params, sr: number): Built => {
   let ph = 0
   return {
     id: "stock.chorus", type: "stock.chorus", params: p, latency: 0,
+    reset() { bufL.fill(0); bufR.fill(0); wp = 0; ph = 0 },
     process(l, r) {
       const rate = clamp(num(p, "rateHz", 0.5), 0.05, 10)
       const depth = clamp(num(p, "depthMs", 3), 0, 20)
@@ -1887,6 +1937,10 @@ const tapeDevice = (p: Params, sr: number, options?: DeviceBuildOptions): Built 
   let seedR = 0x89abcdef
   return {
     id: "stock.tape", type: "stock.tape", params: p,
+    reset() {
+      bufL.fill(0); bufR.fill(0); wp = 0; wowPh = 0; flutPh = 0; lpL = 0; lpR = 0
+      seedL = 0x1234567; seedR = 0x89abcdef
+    },
     get latency() {
       const ms = options?.tapeLatencyMs ?? tapeLatencyMs(p)
       return Math.round((ms * sr) / 1000)
@@ -2125,6 +2179,12 @@ class PartitionedConvolver {
     this.fillSpectrum(1, irR)
   }
   dispose(): void { this.heap.dispose() }
+  reset(): void {
+    this.prevL.fill(0); this.prevR.fill(0)
+    for (const h of this.inHist) h.fill(0)
+    this.blockRe.fill(0); this.blockIm.fill(0); this.accRe.fill(0); this.accIm.fill(0)
+    this.histPos = 0; this.histFilled = 0
+  }
   /** In-place FFT of (re, im): wasm kernel, or the pure-TS reference with identical twiddles. */
   private fft(re: Float64Array, im: Float64Array, inverse: boolean): void {
     const k = this.heap.k
@@ -2237,6 +2297,12 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
   let peak = 0
   return {
     id: "stock.convolver", type: "stock.convolver", params: p, latency: PART,
+    reset() {
+      conv.reset(); hp[0].reset(); hp[1].reset(); lp[0].reset(); lp[1].reset()
+      preL.fill(0); preR.fill(0); preWp = 0
+      inL.fill(0); inR.fill(0); wetL.fill(0); wetR.fill(0)
+      dryLatL.fill(0); dryLatR.fill(0); dryLatPos = 0; fill = 0; wetPos = 0; peak = 0
+    },
     process(l, r) {
       const mix = clamp(num(p, "mix", 1), 0, 1)
       const width = clamp(num(p, "width", 1), 0, 2)
@@ -2259,9 +2325,7 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
         inL[fill] = xL; inR[fill] = xR; fill++
         const wp = wetPos % PART
         wetPos++
-        let wL = wetL[wp]!, wR = wetR[wp]!
-        if (!Number.isFinite(wL)) wL = 0
-        if (!Number.isFinite(wR)) wR = 0
+        const wL = wetL[wp]!, wR = wetR[wp]!
         const m = (wL + wR) / 2, s = ((wL - wR) / 2) * width
         const oL = (dryL * (1 - mix) + mix * (m + s)) * outG
         const oR = (dryR * (1 - mix) + mix * (m - s)) * outG
@@ -2288,6 +2352,7 @@ const bitcrusherDevice = (p: Params, sr: number): Built => {
   let holdL = 0; let holdR = 0; let count = 0
   return {
     id: "stock.bitcrusher", type: "stock.bitcrusher", params: p, latency: 0,
+    reset() { holdL = 0; holdR = 0; count = 0 },
     captureState: () => Float64Array.of(holdL, holdR, count),
     restoreState: (s) => {
       if (s.length !== 3) throw new Error("stock.bitcrusher: invalid state snapshot")
@@ -2320,6 +2385,7 @@ const filterDevice = (p: Params, sr: number): Built => {
   let lfoPh = 0
   return {
     id: "stock.filter", type: "stock.filter", params: p, latency: 0,
+    reset() { for (const b of [bL[0]!, bL[1]!, bR[0]!, bR[1]!]) b.reset(); lfoPh = 0 },
     captureState() {
       const out = new Float64Array(4 * 9 + 1)
       let o = 0
@@ -2380,6 +2446,7 @@ const flangerDevice = (p: Params, sr: number): Built => {
   let ph = 0
   return {
     id: "stock.flanger", type: "stock.flanger", params: p, latency: 0,
+    reset() { bufL.fill(0); bufR.fill(0); wp = 0; ph = 0 },
     process(l, r) {
       const rate = clamp(num(p, "rateHz", 0.5), 0.05, 10)
       const depth = clamp(num(p, "depthMs", 3), 0, 10)
@@ -2418,6 +2485,7 @@ const phaserDevice = (p: Params, sr: number): Built => {
   let ph = 0
   return {
     id: "stock.phaser", type: "stock.phaser", params: p, latency: 0,
+    reset() { stX.fill(0); stY.fill(0); wetL = 0; wetR = 0; ph = 0 },
     process(l, r) {
       const rate = clamp(num(p, "rateHz", 0.5), 0.05, 10)
       const depth = clamp(num(p, "depth", 0.5), 0, 1)
@@ -2470,6 +2538,7 @@ class Lr4 {
   high(x: number): number { return this.hi[1]!.run(this.hi[0]!.run(x)) }
   /** low + high of the same input: LR4 sums to an all-pass (flat magnitude). */
   allpass(x: number): number { return this.low(x) + this.high(x) }
+  reset(): void { for (const f of [...this.lo, ...this.hi]) f.reset() }
 }
 
 const MB_CH = 512 // frames per multiband kernel call
@@ -2487,6 +2556,10 @@ class MultibandCore {
     this.l = this.heap.f64(oIo, MB_CH); this.r = this.heap.f64(oIo + MB_CH * 8, MB_CH); this.worst = this.heap.f64(oIo + 2 * MB_CH * 8, MB_CH)
   }
   get active(): boolean { return this.heap.k !== null }
+  reset(): void {
+    // Coefficients live in the same state block; callers re-run setCrossover/setBand after reset.
+    this.st.fill(0); this.l.fill(0); this.r.fill(0); this.worst.fill(0)
+  }
   dispose(): void { this.heap.dispose() }
   /** Crossover j retuned (state kept): every Lr4 that uses it, on both channels. */
   setCrossover(j: number, nxo: number, hz: number, sr: number): void {
@@ -2526,6 +2599,15 @@ const multibandDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
   const mbCore = new MultibandCore(options.kernels)
   return {
     id: "stock.multiband", type: "stock.multiband", params: p, latency: 0,
+    reset() {
+      for (let c = 0; c < 2; c++) {
+        for (let j = 0; j < 3; j++) xo[c]![j]!.reset()
+        for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) ap[c]![i]![j]!.reset()
+      }
+      for (const comp of comps) comp.reset()
+      red.fill(0); band.fill(0); fKey = ""; cKey = ""
+      mbCore.reset()
+    },
     process(l, r, ctx = {}) {
       const nb = str(p, "bands", "3") === "4" ? 4 : 3
       const xs = nb === 4 ? [num(p, "lowHz", 150), num(p, "midHz", 1000), num(p, "highHz", 5000)]
@@ -2604,6 +2686,7 @@ const deesserDevice = (p: Params, sr: number): Built => {
   let env = 0; let gr = 0; let fKey = ""
   return {
     id: "stock.deesser", type: "stock.deesser", params: p, latency: 0,
+    reset() { bp[0].reset(); bp[1].reset(); env = 0; gr = 0; fKey = "" },
     process(l, r, ctx = {}) {
       const fk = `${num(p, "freqHz", 6500)}|${num(p, "bandwidthQ", 2)}`
       if (fk !== fKey) {
@@ -2638,6 +2721,7 @@ const transientDevice = (p: Params, sr: number): Built => {
   let eF = 0; let eS = 0; let g = 1; let gDb = 0
   return {
     id: "stock.transient", type: "stock.transient", params: p, latency: 0,
+    reset() { eF = 0; eS = 0; g = 1; gDb = 0 },
     process(l, r, ctx = {}) {
       const aMs = num(p, "attackMs", 10); const rMs = num(p, "releaseMs", 150)
       const fa = coef(Math.max(0.02, aMs / 10), sr); const fr = coef(Math.max(0.2, rMs / 10), sr)
@@ -2827,6 +2911,12 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
 
   return {
     id: "stock.multisampler", type: "stock.multisampler", params: p, latency: 0,
+    reset() {
+      voices = []; frame = 0; seq = 0; exprV = 1; bendSemi = 0; pedal = false
+      held.length = 0; pending.length = 0; busPtr.clear()
+      roomBuf.fill(0); roomPos = 0; roomLpL = 0; roomLpR = 0
+      wl = new Float64Array(0); wr = new Float64Array(0); trig.reset()
+    },
     process(l, r, ctx = {}) {
       const n = l.length
       if (wl.length < n) { wl = new Float64Array(n); wr = new Float64Array(n) }
