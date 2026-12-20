@@ -113,6 +113,15 @@ const STOCK: Record<string, DeviceDescriptor> = {
       P("filterReleaseS", "s", 0, 10, 0.2, "none"),
       P("lfoRate", "Hz|division", 0.05, 40, 5, "none"), S("lfoShape", ["sine", "tri", "square", "s&h"]),
       S("lfoDest", ["off", "pitch", "cutoff", "amp", "pulseWidth"]), P("lfoAmount", "cents", 0, 4800, 0, "none"),
+      P("lfo2Rate", "Hz|division", 0.05, 40, 5, "none"), S("lfo2Shape", ["sine", "tri", "square", "s&h"]),
+      S("lfo2Dest", ["off", "pitch", "cutoff", "amp", "pulseWidth"]), P("lfo2Depth", "cents", 0, 4800, 0, "none"),
+      // Fixed mod matrix (4 slots): src none|lfo1|lfo2|env|velocity|pressure|brightness|modWheel ->
+      // dst none|cutoff|resonance|amp|pitch|pan|pulseWidth|lfo1Depth; amt -1..1, 0 = slot off.
+      ...Array.from({ length: 4 }, (_, i): ParamSpec[] => [
+        S(`mod${i + 1}Src`, ["none", "lfo1", "lfo2", "env", "velocity", "pressure", "brightness", "modWheel"]),
+        S(`mod${i + 1}Dst`, ["none", "cutoff", "resonance", "amp", "pitch", "pan", "pulseWidth", "lfo1Depth"]),
+        P(`mod${i + 1}Amt`, "", -1, 1, 0, "none"),
+      ]).flat(),
       P("velCutoff", "cents", 0, 4800, 0, "none"),
       P("pitchEnvAmount", "st", -48, 48, 0, "none"), P("pitchEnvDecayMs", "ms", 1, 2000, 100, "none"),
       P("maxVoices", "", 1, 256, 64, "none")]),

@@ -104,6 +104,7 @@ export interface DeviceContext {
   events?: DeviceEvent[]
   paramEvents?: ParamEvent[]                   // per-sample automation within one process block
   bpm?: number                               // delay division sync; defaults 120
+  bpmEnd?: number                            // tempo at this block's end; tempo-synced rates interpolate bpm->bpmEnd per sample (defaults to bpm)
   transport?: BlockTransport                  // musical transport for CLAP instruments
   sample?: [Float32Array, Float32Array]      // sampler source; L channel used
 }
@@ -1466,6 +1467,10 @@ interface SynthVoice extends Gesture, AllocatedVoice {
   qSm: Smoother
   /** Note expression (P1): key addresses events; tune in semitones; gl/gr per-note pan gains. */
   key: number; tune: number; gl: number; gr: number; modPhase: number
+  /** Per-note pressure (0..1, default 0) and brightness (0..1, default 0.5, DSL/CC74 centre). */
+  pres: number; bright: number; presSm: Smoother; brightSm: Smoother
+  /** LFO2 (free-running per voice, same law as LFO1). */
+  lfo2Phase: number; lfo2Hold: number; lfo2Seed: number
   pend: { offset: number; expr: NoteExpressionKind; value: number }[]; pi: number
   // Second stage for lp24 only (cascaded 4-pole); idles when filterMode is not lp24.
   filt2L: Biq; filt2R: Biq
@@ -1555,7 +1560,14 @@ const notePanGains = (pan: number): [number, number] => {
 const applyVoiceExpr = (v: SynthVoice, expr: NoteExpressionKind, value: number): void => {
   if (expr === "tuning") v.tune = value
   else if (expr === "pan") [v.gl, v.gr] = notePanGains(value)
+  else if (expr === "pressure") v.pres = clamp(value, 0, 1)
+  else v.bright = clamp(value, 0, 1)
 }
+
+/** Mod-matrix destination scale (cents for log-domain targets, unit for amp/pan/pulseWidth). */
+const MOD_CENTS = 4800
+/** Envelope source value for the mod matrix (amp ADSR, 0..1). */
+const modEnv = (v: SynthVoice, age: number): number => synthEnv(age, v)
 
 const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   const sFr = smoothFramesFor("stock.synth", options, sr)
@@ -1632,12 +1644,44 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         const ms = divisionMs(lfoRateParam, ctx.bpm ?? 120)
         lfoRate = ms > 0 ? 1000 / ms : 5
       } else if (typeof lfoRateParam === "number" && Number.isFinite(lfoRateParam)) lfoRate = lfoRateParam
+      const lfo2Dest = str(p, "lfo2Dest", "off")
+      const lfo2Shape = str(p, "lfo2Shape", "sine")
+      const lfo2Depth = num(p, "lfo2Depth", 0)
+      const lfo2RateParam = p.lfo2Rate
+      let lfo2Rate = 5
+      if (typeof lfo2RateParam === "string") {
+        const ms = divisionMs(lfo2RateParam, ctx.bpm ?? 120)
+        lfo2Rate = ms > 0 ? 1000 / ms : 5
+      } else if (typeof lfo2RateParam === "number" && Number.isFinite(lfo2RateParam)) lfo2Rate = lfo2RateParam
+      // Per-sample tempo ramp for division-synced LFOs only. bpmEnd === bpm (or
+      // absent) keeps the legacy block-constant rate bit-identical.
+      const frames = l.length
+      const bpm0 = ctx.bpm ?? 120
+      const bpm1 = typeof ctx.bpmEnd === "number" && ctx.bpmEnd > 0 ? ctx.bpmEnd : bpm0
+      const tempoRamp = bpm1 !== bpm0 && frames > 0
+      // ponytail: tempoAt is a linear whole-block approximation; upgrade to the
+      // exact renderTempo curve per sample if a tempo segment boundary inside a
+      // 256-frame block ever needs sub-block exactness.
+      const tempoAt = (i: number): number => bpm0 + (bpm1 - bpm0) * ((i + 0.5) / frames)
+      const syncedRate = (param: unknown, fallback: number, i: number): number => {
+        if (typeof param !== "string") return fallback
+        const ms = divisionMs(param, tempoAt(i))
+        return ms > 0 ? 1000 / ms : 5
+      }
+      // Fixed mod matrix: pre-decoded per block (enum strings + amounts).
+      const modSrc: string[] = [], modDst: string[] = [], modAmt: number[] = []
+      let anyMod = false
+      for (let m = 1; m <= 4; m++) {
+        const src = str(p, `mod${m}Src`, "none"), dst = str(p, `mod${m}Dst`, "none"), amt = num(p, `mod${m}Amt`, 0)
+        modSrc.push(src); modDst.push(dst); modAmt.push(amt)
+        if (amt !== 0 && src !== "none" && dst !== "none") anyMod = true
+      }
+      const lfo1Active = (lfoDest !== "off" && lfoAmount !== 0) || anyMod
       const velCutoff = num(p, "velCutoff", 0)
       const pitchEnvAmount = num(p, "pitchEnvAmount", 0)
       const pitchEnvDecayF = Math.max(1, (num(p, "pitchEnvDecayMs", 100) * sr) / 1000)
       const osc2Ratio = 2 ** (osc2Detune / 1200)
       // Sample-accurate controller timelines for this block.
-      const frames = l.length
       const allocator = new VoiceAllocator(voiceCap(p, 64))
       if (exprA.length < frames) { exprA = new Float64Array(frames); modA = new Float64Array(frames); susA = new Float64Array(frames); bendA = new Float64Array(frames) }
       ctlScratch.length = 0
@@ -1691,14 +1735,20 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
             v.life = v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0)
           }
           while (v.pi < v.pend.length && v.pend[v.pi]!.offset <= i) { const e = v.pend[v.pi++]!; applyVoiceExpr(v, e.expr, e.value) }
+          // Per-note pressure/brightness glide: ponytail: fixed 5 ms linear (240 @48k) Smoother; parameterise if a curve needs a different glide.
+          v.presSm.setTarget(v.pres, 240)
+          v.brightSm.setTarget(v.bright, 240)
           if (age >= v.life) break
           let baseF = v.tau > 0 ? v.f0 + (v.fg - v.f0) * Math.exp(-age / v.tau) : v.f0
           baseF *= tuning(v, age)
           if (pitchEnvAmount !== 0) baseF *= 2 ** ((pitchEnvAmount * Math.exp(-age / pitchEnvDecayF)) / 12)
-          // LFO
-          let lfo = 0
-          if (lfoDest !== "off" && lfoAmount !== 0) {
-            v.lfoPhase += lfoRate / sr
+          // LFOs: phase advances once per sample (block-split invariant); division
+          // rates interpolate bpm per sample when the block straddles a tempo ramp.
+          const r1 = tempoRamp ? syncedRate(lfoRateParam, lfoRate, i) : lfoRate
+          const r2 = tempoRamp ? syncedRate(lfo2RateParam, lfo2Rate, i) : lfo2Rate
+          let lfo = 0, lfo2 = 0
+          if (lfo1Active) {
+            v.lfoPhase += r1 / sr
             if (v.lfoPhase >= 1) {
               v.lfoPhase -= Math.floor(v.lfoPhase)
               v.lfoSeed = (Math.imul(v.lfoSeed, 1664525) + 1013904223) >>> 0
@@ -1706,35 +1756,87 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
             }
             lfo = lfoValue(lfoShape, v.lfoPhase, v.lfoHold)
           }
+          if ((lfo2Dest !== "off" && lfo2Depth !== 0) || anyMod) {
+            v.lfo2Phase += r2 / sr
+            if (v.lfo2Phase >= 1) {
+              v.lfo2Phase -= Math.floor(v.lfo2Phase)
+              v.lfo2Seed = (Math.imul(v.lfo2Seed, 1664525) + 1013904223) >>> 0
+              v.lfo2Hold = v.lfo2Seed / 2147483648 - 1
+            }
+            lfo2 = lfoValue(lfo2Shape, v.lfo2Phase, v.lfo2Hold)
+          }
+          // Fixed mod matrix: zero-overhead short-circuit when no slot is live.
+          let mCut = 0, mRes = 0, mAmp = 0, mPitch = 0, mPan = 0, mPw = 0, mLfo1 = 0
+          if (anyMod) {
+            const pres = v.presSm.next(), bright = v.brightSm.next()
+            for (let m = 0; m < 4; m++) {
+              const amt = modAmt[m]!
+              if (amt === 0) continue
+              const src = modSrc[m]!, dst = modDst[m]!
+              let sv = 0
+              if (src === "lfo1") sv = lfo
+              else if (src === "lfo2") sv = lfo2
+              else if (src === "env") sv = modEnv(v, age)
+              else if (src === "velocity") sv = v.velNorm
+              else if (src === "pressure") sv = pres
+              else if (src === "brightness") sv = bright
+              else if (src === "modWheel") sv = modA[i]!
+              const c = sv * amt
+              if (dst === "cutoff") mCut += c
+              else if (dst === "resonance") mRes += c
+              else if (dst === "amp") mAmp += c
+              else if (dst === "pitch") mPitch += c
+              else if (dst === "pan") mPan += c
+              else if (dst === "pulseWidth") mPw += c
+              else if (dst === "lfo1Depth") mLfo1 += c
+            }
+          } else { v.presSm.next(); v.brightSm.next() }
+          const effLfoAmount = lfoAmount * (1 + mLfo1)
           let pitchMul = 1
           const semis = bendA[i]! + v.tune
           if (semis !== 0) pitchMul *= 2 ** (semis / 12)
           if (modA[i]! > 0) { // mod wheel: up to ±50 cents of vibrato at the LFO rate
-            v.modPhase = (v.modPhase + lfoRate / sr) % 1
+            v.modPhase = (v.modPhase + r1 / sr) % 1
             pitchMul *= 2 ** ((Math.sin(2 * Math.PI * v.modPhase) * modA[i]! * 50) / 1200)
           }
-          if (lfoDest === "pitch" && lfoAmount !== 0) pitchMul *= 2 ** ((lfo * lfoAmount) / 1200)
+          if (mPitch !== 0) pitchMul *= 2 ** ((mPitch * MOD_CENTS) / 1200)
+          if (lfoDest === "pitch" && lfoAmount !== 0) pitchMul *= 2 ** ((lfo * effLfoAmount) / 1200)
+          if (lfo2Dest === "pitch" && lfo2Depth !== 0) pitchMul *= 2 ** ((lfo2 * lfo2Depth) / 1200)
           let ampMod = 1
           if (lfoDest === "amp" && lfoAmount !== 0) {
-            const depth = clamp(lfoAmount / 1200, 0, 1)
+            const depth = clamp(effLfoAmount / 1200, 0, 1)
             ampMod = 1 - depth * (0.5 - 0.5 * lfo)
           }
+          if (lfo2Dest === "amp" && lfo2Depth !== 0) {
+            const depth2 = clamp(lfo2Depth / 1200, 0, 1)
+            ampMod *= 1 - depth2 * (0.5 - 0.5 * lfo2)
+          }
+          if (mAmp !== 0) ampMod *= Math.max(0, 1 + mAmp)
           let pw = pulseWidth
           if (lfoDest === "pulseWidth" && lfoAmount !== 0)
-            pw = clamp(pulseWidth + (lfoAmount / 1200) * lfo * 0.45, 0.05, 0.95)
+            pw = clamp(pulseWidth + (effLfoAmount / 1200) * lfo * 0.45, 0.05, 0.95)
+          if (lfo2Dest === "pulseWidth" && lfo2Depth !== 0)
+            pw = clamp(pw + (lfo2Depth / 1200) * lfo2 * 0.45, 0.05, 0.95)
+          if (mPw !== 0) pw = clamp(pw + mPw * 0.45, 0.05, 0.95)
+          // Matrix pan composes with per-note pan gains (unity at mPan 0).
+          let pgl = 1, pgr = 1
+          if (mPan !== 0) [pgl, pgr] = notePanGains(clamp(mPan, -1, 1))
           // Filter: per-sample smoothed cutoff/resonance (device cutoff x velocity
           // factor, modulated by filter env / cutoff LFO); retune only when the
           // smoothed value actually moved, so steady voices cost no trig.
           {
             let cutT = clamp(cutoff * v.velFactor, 20, sr * 0.49)
-            if (lfoDest === "cutoff" && lfoAmount !== 0) cutT *= 2 ** ((lfo * lfoAmount) / 1200)
+            if (lfoDest === "cutoff" && lfoAmount !== 0) cutT *= 2 ** ((lfo * effLfoAmount) / 1200)
+            if (lfo2Dest === "cutoff" && lfo2Depth !== 0) cutT *= 2 ** ((lfo2 * lfo2Depth) / 1200)
+            if (mCut !== 0) cutT *= 2 ** ((mCut * MOD_CENTS) / 1200)
             if (filterEnvAmount !== 0) {
               const fenv = synthEnvAt(age, v.dur, v.fA, v.fD, v.fSus, v.fR)
               cutT += filterEnvAmount * fenv
             }
             cutT = clamp(cutT, 20, sr * 0.49)
+            const qT = clamp(q * (mRes !== 0 ? 2 ** ((mRes * MOD_CENTS) / 1200) : 1), 0.05, 40)
             v.cutSm.setTarget(Math.log2(cutT), fCut)
-            v.qSm.setTarget(Math.log2(q), fQ)
+            v.qSm.setTarget(Math.log2(qT), fQ)
             const cutCur = 2 ** v.cutSm.next()
             const qCur = 2 ** v.qSm.next()
             if (cutCur !== v.lastCut || qCur !== v.lastQ || stageType !== v.lastStage || lp24 !== v.lastLp24) {
@@ -1782,8 +1884,8 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           v.releasing = age >= v.dur
           const env = synthEnv(age, v) * v.amp * ampMod * exprA[i]! * expression(v, age)
           v.level = env
-          const outL = (lp24 ? v.filt2L.run(fl) : fl) * env * v.gl
-          const outR = (lp24 ? v.filt2R.run(fr) : fr) * env * v.gr
+          const outL = (lp24 ? v.filt2L.run(fl) : fl) * env * v.gl * pgl
+          const outR = (lp24 ? v.filt2R.run(fr) : fr) * env * v.gr * pgr
           v.lastL = outL; v.lastR = outR
           l[i] += outL; r[i] += outR
           }
@@ -1846,6 +1948,9 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           velFactor, lastCut: velCut, lastQ: q, lastStage: stageType, lastLp24: lp24,
           cutSm: new Smoother(Math.log2(velCut)), qSm: new Smoother(Math.log2(q)),
           key: ev.pitch, tune: 0, gl: 1, gr: 1, modPhase: 0, pend: [], pi: 0,
+          pres: 0, bright: 0.5, presSm: new Smoother(0), brightSm: new Smoother(0.5),
+          lfo2Phase: 0, lfo2Seed: (0x85ebca6b ^ (start + 1)) >>> 0,
+          lfo2Hold: ((0x85ebca6b ^ (start + 1)) >>> 0) / 2147483648 - 1,
           born: frame + start, order: order++, level: 0, releasing: false,
           lastL: 0, lastR: 0, choking: false,
         }

@@ -882,6 +882,11 @@ function processWithParamEvents(
     let next = n
     if (k < paramEvents.length) next = Math.min(n, Math.max(pos + 1, paramEvents[k]!.offset))
     const sub: DeviceContext = { ...ctx }
+    // Tempo ramp endpoints follow the sub-block so per-sample interpolation stays split-safe.
+    if (typeof ctx.bpm === "number" && typeof ctx.bpmEnd === "number" && n > 0) {
+      sub.bpm = ctx.bpm + (ctx.bpmEnd - ctx.bpm) * (pos / n)
+      sub.bpmEnd = ctx.bpm + (ctx.bpmEnd - ctx.bpm) * (next / n)
+    }
     const record = ctx.meter?.reduction
     if (ctx.meter) sub.meter = {
       from: ctx.meter.from - pos, until: ctx.meter.until - pos, values: ctx.meter.values,
@@ -1726,7 +1731,7 @@ async function runRender(
             const paramEvents = deviceParamEvents(pe, blockStart, n)
             // Insert input time: block start minus upstream/insert latency alignment.
             const deviceFrame = Math.max(0, blockStart - pe.laneOffsetFrames)
-            const ctx: DeviceContext = { bpm: tempoAt(deviceFrame), sample: st.sample }
+            const ctx: DeviceContext = { bpm: tempoAt(deviceFrame), bpmEnd: tempoAt(deviceFrame + n), sample: st.sample }
             if (pe.dev.type === "plugin") ctx.transport = blockTransport(score, sr, deviceFrame)
             if (pe.aux) ctx.aux = pe.aux
             if (pe.isSource) ctx.events = collectEvents(st, blockStart, n)
