@@ -51,6 +51,8 @@ for (const r of [
   benchDevice("stock.convolver concert_hall (partitioned FFT)", "stock.convolver", { preset: "concert_hall", mix: 1 }),
   benchDevice("stock.reverb v2 (8x8 Hadamard FDN)", "stock.reverb", { mix: 1, decayS: 2.2 }),
   benchDevice("stock.multiband (LR4 tree + envelopes)", "stock.multiband", { band1ThresholdDb: -30, band2ThresholdDb: -30, band3ThresholdDb: -30 }),
+  benchDevice("stock.limiter (true-peak lookahead)", "stock.limiter", { inputGainDb: 6, ceilingDbtp: -1, lookaheadMs: 4, releaseMs: 100 }),
+  benchDevice("stock.compressor (detector + knee)", "stock.compressor", { thresholdDbfs: -18, ratio: 4, attackMs: 10, releaseMs: 120, kneeDb: 6, makeupDb: 3 }),
 ]) console.log(formatRow(r))
 console.log("\n64-track mixed stress:")
 console.log(formatRow(benchFxChain()))

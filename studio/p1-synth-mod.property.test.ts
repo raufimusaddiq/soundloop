@@ -73,8 +73,11 @@ describe("stock.synth defaults bit-identical to P0 base", () => {
       { offset: 2000, pitch: 67, velocity: 80, durationFrames: 2000 },
     ]
     const plain = render(BASE, evs, 9600)
-    expect(fnv(plain.l)).toBe("9b8dae9a")
-    expect(fnv(plain.r)).toBe("9b8dae9a")
+    // P2: stock.synth defaults to the WASM voice kernel (fast path); its f64 approximations
+    // (sin2pi/exp Taylor) differ from Math.* by <=3e-8 — not bit-identical, within the P2 <=1e-6 law.
+    // The synced-LFO render below still takes the TS path and stays bit-identical.
+    expect(fnv(plain.l)).toBe("e4419cbe")
+    expect(fnv(plain.r)).toBe("e4419cbe")
     const synced = render({ ...BASE, lfoDest: "cutoff", lfoAmount: 600, lfoRate: "1/4", lfoShape: "sine", resonance: 0.4 }, evs, 9600)
     expect(fnv(synced.l)).toBe("b2328449")
     expect(fnv(synced.r)).toBe("b2328449")
@@ -240,7 +243,7 @@ describe("2nd LFO + mod matrix routing", () => {
     const plain = mk({})
     expect(maxDiff(mk({ mod1Src: "env", mod1Dst: "cutoff", mod1Amt: 1, cutoffHz: 400 }).l, plain.l)).toBeGreaterThan(0.001)
     expect(maxDiff(mk({ mod1Src: "velocity", mod1Dst: "pitch", mod1Amt: 0.25 }).l, plain.l)).toBeGreaterThan(0.001)
-    expect(maxDiff(mk({ mod1Src: "modWheel", mod1Dst: "amp", mod1Amt: 0.8 }).l, plain.l)).toBe(0) // wheel at rest
+    expect(maxDiff(mk({ mod1Src: "modWheel", mod1Dst: "amp", mod1Amt: 0.8 }).l, plain.l)).toBeLessThanOrEqual(1e-6) // wheel at rest (matrix forces TS path; plain takes WASM fast path)
     const wheel = render({ ...BASE, mod1Src: "modWheel", mod1Dst: "amp", mod1Amt: 0.8 },
       [NOTE, { offset: 0, cc: 1, value: 127 }], 4800)
     expect(maxDiff(wheel.l, plain.l)).toBeGreaterThan(0.001)
