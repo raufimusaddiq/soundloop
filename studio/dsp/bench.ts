@@ -44,13 +44,15 @@ export interface StressScenarioOptions {
   bounceRuns?: number
 }
 
-/** Scenario 1: 64-track stress full bounce plus the compiled kernel table (convolver, reverb, multiband). */
+/** Scenario 1: 64-track stress full bounce plus the compiled kernel table (convolver, reverb, multiband, limiter, compressor). */
 export async function stressScenario(opts: StressScenarioOptions = {}): Promise<BenchScenarioResult[]> {
   const { kernelSeconds = 2, kernelRuns = 3, tracks = 64, bars = 1, bounceRuns = 1 } = opts
   const kernels: BenchScenarioResult[] = [
     rowFromKernel("kernel-convolver", benchDevice("stock.convolver concert_hall (partitioned FFT)", "stock.convolver", { preset: "concert_hall", mix: 1 }, kernelSeconds, kernelRuns)),
     rowFromKernel("kernel-reverb", benchDevice("stock.reverb v2 (8x8 Hadamard FDN)", "stock.reverb", { mix: 1, decayS: 2.2 }, kernelSeconds, kernelRuns)),
     rowFromKernel("kernel-multiband", benchDevice("stock.multiband (LR4 tree + envelopes)", "stock.multiband", { band1ThresholdDb: -30, band2ThresholdDb: -30, band3ThresholdDb: -30 }, kernelSeconds, kernelRuns)),
+    rowFromKernel("kernel-limiter", benchDevice("stock.limiter (true-peak lookahead)", "stock.limiter", { inputGainDb: 6, ceilingDbtp: -1, lookaheadMs: 4, releaseMs: 100 }, kernelSeconds, kernelRuns)),
+    rowFromKernel("kernel-compressor", benchDevice("stock.compressor (detector + knee)", "stock.compressor", { thresholdDbfs: -18, ratio: 4, attackMs: 10, releaseMs: 120, kneeDb: 6, makeupDb: 3 }, kernelSeconds, kernelRuns)),
   ]
   const stress = await benchStressBounce(tracks, bars, bounceRuns)
   if (!Number.isFinite(stress.peak)) throw new Error(`${tracks}-track stress render produced non-finite samples`)

@@ -317,7 +317,7 @@ describe("P3-C compiled kernels", () => {
     expect(WebAssembly.validate(a as BufferSource)).toBe(true)
     const heap = new Heap(new Layout().reserve(64) ? (() => { const l = new Layout(); l.reserve(64); return l })() : new Layout())
     expect(heap.mode).toBe("wasm")
-    expect(Object.keys(heap.k!).sort()).toEqual(["fdn", "fft", "mac", "mb3", "mb4"])
+    expect(Object.keys(heap.k!).sort()).toEqual(["comp", "fdn", "fft", "lim", "mac", "mb3", "mb4", "synth"])
     heap.dispose()
     expect(new Heap(new Layout(), "ts").k).toBeNull()
   })

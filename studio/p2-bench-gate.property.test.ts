@@ -118,7 +118,7 @@ describe("JSON report schema and committed baseline", () => {
     expect(baseline.environment.bun.length).toBeGreaterThan(0)
     const ids = baseline.scenarios.map((s) => s.id).sort()
     expect(ids).toEqual([
-      "audioclip-render", "kernel-convolver", "kernel-multiband", "kernel-reverb", "mastering-loop", "stress-full-bounce",
+      "audioclip-render", "kernel-compressor", "kernel-convolver", "kernel-limiter", "kernel-multiband", "kernel-reverb", "mastering-loop", "stress-full-bounce",
     ])
     for (const s of baseline.scenarios) {
       expect(Number.isFinite(s.rtf) && s.rtf > 0, s.id).toBe(true)
@@ -131,7 +131,7 @@ describe("JSON report schema and committed baseline", () => {
 describe("deterministic bench scenarios", () => {
   test("all scenarios produce finite positive RTFs (reduced-scale run)", async () => {
     const stress = await stressScenario({ kernelSeconds: 0.25, kernelRuns: 1, tracks: 4, bars: 1, bounceRuns: 1 })
-    expect(stress.map((s) => s.id)).toEqual(["stress-full-bounce", "kernel-convolver", "kernel-reverb", "kernel-multiband"])
+    expect(stress.map((s) => s.id)).toEqual(["stress-full-bounce", "kernel-convolver", "kernel-reverb", "kernel-multiband", "kernel-limiter", "kernel-compressor"])
     for (const s of stress) {
       expect(Number.isFinite(s.rtf) && s.rtf > 0, s.id).toBe(true)
       expect(Number.isFinite(s.speedup!) && s.speedup! > 0, s.id).toBe(true)

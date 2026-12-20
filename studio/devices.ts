@@ -12,7 +12,7 @@ import { createPluginDevice } from "./plugins/client.ts"
 import { readStateObjectSync, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import { decodeWav } from "./wav.ts"
 import { SfzTrigger, multisamplerInstrument, sincWeights, type Instrument, type LoadedRegion } from "./sfz.ts"
-import { Heap, Layout, FDN_GAIN, FDN_IN_M, FDN_IN_S, FDN_LEN, FDN_LP, FDN_OUT_L, FDN_OUT_R, FDN_PHASE, FDN_STATE_BYTES, MB_BAND, MB_RED, MB_STATE_BYTES, mbApId, mbBiq, ptr, type KernelMode } from "./dsp/kernels.ts"
+import { Heap, Layout, FDN_GAIN, FDN_IN_M, FDN_IN_S, FDN_LEN, FDN_LP, FDN_OUT_L, FDN_OUT_R, FDN_PHASE, FDN_STATE_BYTES, MB_BAND, MB_RED, MB_STATE_BYTES, mbApId, mbBiq, limLayout, LIM_DQ_CAP, COMP_OFF, COMP_STATE_BYTES, SYNTH_OFF, SYNTH_VSTRIDE, ptr, type KernelMode } from "./dsp/kernels.ts"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -748,9 +748,65 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
   }
 }
 
+const COMP_CH = 2048
+/** stock.compressor hot loop in one Heap: detector/envelope/gain computer + smoothers (wasm), TS reference otherwise. */
+class CompCore {
+  readonly heap: Heap
+  private readonly st: Float64Array
+  private readonly l: Float64Array; private readonly r: Float64Array
+  private readonly kl: Float64Array; private readonly kr: Float64Array
+  readonly red: Float64Array; readonly det: Float64Array
+  constructor(mode?: KernelMode) {
+    const lay = new Layout()
+    const oSt = lay.reserve(COMP_STATE_BYTES), oIo = lay.reserve(6 * COMP_CH * 8)
+    this.heap = new Heap(lay, mode)
+    this.st = this.heap.f64(oSt, COMP_STATE_BYTES / 8)
+    const io = (i: number): Float64Array => this.heap.f64(oIo + i * COMP_CH * 8, COMP_CH)
+    this.l = io(0); this.r = io(1); this.kl = io(2); this.kr = io(3); this.red = io(4); this.det = io(5)
+  }
+  get active(): boolean { return this.heap.k !== null }
+  get state(): Float64Array { return this.st }
+  reset(): void { this.st.fill(0); this.st[COMP_OFF.detDb] = -120; this.l.fill(0); this.r.fill(0); this.kl.fill(0); this.kr.fill(0); this.red.fill(0); this.det.fill(0) }
+  dispose(): void { this.heap.dispose() }
+  /** Smoother.setTarget law applied directly to state slots [cur,tgt,step,remain]. */
+  setTarget(base: number, v: number, frames: number): void {
+    const st = this.st
+    if (frames <= 0) { st[base] = v; st[base + 1] = v; st[base + 2] = 0; st[base + 3] = 0; return }
+    if (v === st[base + 1]) return
+    if (v === st[base]) { st[base + 1] = v; st[base + 3] = 0; st[base + 2] = 0; return }
+    st[base + 1] = v; st[base + 3] = frames; st[base + 2] = (v - st[base]!) / frames
+  }
+  snap(base: number): void { const st = this.st; st[base] = st[base + 1]!; st[base + 2] = 0; st[base + 3] = 0 }
+  setStatics(dk: number, atk: number, rel: number): void { this.st[COMP_OFF.dk] = dk; this.st[COMP_OFF.atk] = atk; this.st[COMP_OFF.rel] = rel }
+  syncSmoothersFrom(src: { cur: number; tgt: number }[], keys: number[]): void {
+    for (let kI = 0; kI < keys.length; kI++) { const b = keys[kI]!; this.st[b] = src[kI]!.cur; this.st[b + 1] = src[kI]!.tgt; this.st[b + 2] = 0; this.st[b + 3] = 0 }
+  }
+  /** One chunk in place; gr/detDb read back into `comp` by caller. */
+  run(l: Float32Array, r: Float32Array, keyL: Float32Array, keyR: Float32Array, off: number, n: number, fastLin = 0): void {
+    this.l.set(l.subarray(off, off + n)); this.r.set(r.subarray(off, off + n))
+    const kLp = keyL === l ? ptr(this.l) : ptr(this.kl)
+    const kRp = keyR === r ? ptr(this.r) : ptr(this.kr)
+    if (keyL !== l) this.kl.set(keyL.subarray(off, off + n))
+    if (keyR !== r) this.kr.set(keyR.subarray(off, off + n))
+    this.heap.k!.comp(ptr(this.st), ptr(this.l), ptr(this.r), kLp, kRp, n, ptr(this.red), ptr(this.det), fastLin)
+    l.subarray(off, off + n).set(this.l.subarray(0, n)); r.subarray(off, off + n).set(this.r.subarray(0, n))
+  }
+  /** Linear fast-lane threshold when thr/knee smoothers are settled: env below this => reduction exactly 0. */
+  fastLin(): number {
+    const st = this.st
+    if (st[COMP_OFF.smThr + 3]! > 0 || st[COMP_OFF.smKnee + 3]! > 0) return 0
+    return 10 ** ((st[COMP_OFF.smThr]! - Math.max(0, st[COMP_OFF.smKnee]!) / 2 - 1) / 20)
+  }
+}
+
 const compDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   const sFr = smoothFramesFor("stock.compressor", options, sr)
   const comp = new Compressor(p, sr)
+  // ponytail: comp WASM kernel measured 0.58x vs JIT TS (Math.log10/pow intrinsics beat polynomial
+  // helpers in this transcendental-bound loop) — default TS, opt in with kernels:"wasm".
+  // Upgrade path: SIMD/vectorized log+pow, or fastLin-style skip when bounce signals sit quiet.
+  const core = new CompCore(options.kernels ?? "ts")
+  const SM_BASES = [COMP_OFF.smThr, COMP_OFF.smRatio, COMP_OFF.smKnee, COMP_OFF.smMakeup, COMP_OFF.smMix]
   // Numeric dirty-version snapshot for the snapping params (attack/release/detector HP).
   let paramVersion = 0
   let appliedVersion = -1
@@ -764,11 +820,26 @@ const compDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Bu
   const smMix = new Smoother(clamp(num(p, "mix", 1), 0, 1))
   const fThr = sFr("thresholdDbfs"), fRatio = sFr("ratio"), fKnee = sFr("kneeDb")
   const fMakeup = sFr("makeupDb"), fMix = sFr("mix")
+  // Init Heap smoother/statics from the JS smoothers + compressor design.
+  {
+    const sms = [smThr, smRatio, smKnee, smMakeup, smMix]
+    core.syncSmoothersFrom(sms, SM_BASES)
+    const cc = comp as unknown as { dk: number; atkC: number; relC: number }
+    core.setStatics(cc.dk, cc.atkC, cc.relC)
+    core.state[COMP_OFF.detDb] = -120
+  }
   return {
     id: "stock.compressor", type: "stock.compressor", params: p, latency: 0,
     reset() {
       comp.reset()
       for (const sm of [smThr, smRatio, smKnee, smMakeup, smMix]) sm.snap(sm.tgt)
+      if (core.active) {
+        const c = comp as unknown as { dk: number; atkC: number; relC: number }
+        const tgts = SM_BASES.map((b) => core.state[b + 1]!)
+        core.reset()
+        for (let kI = 0; kI < SM_BASES.length; kI++) { const b = SM_BASES[kI]!; core.state[b] = tgts[kI]!; core.state[b + 1] = tgts[kI]!; core.state[b + 2] = 0; core.state[b + 3] = 0 }
+        core.setStatics(c.dk, c.atkC, c.relC)
+      }
     },
     process(l, r, ctx = {}) {
       let dirty = !snapInit
@@ -781,12 +852,42 @@ const compDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Bu
         paramVersion++
         if (paramVersion !== appliedVersion) { appliedVersion = paramVersion; comp.refresh(p, sr) }
       }
-      smThr.setTarget(vThr, fThr); smRatio.setTarget(vRatio, fRatio); smKnee.setTarget(vKnee, fKnee)
-      smMakeup.setTarget(num(p, "makeupDb", 0), fMakeup)
-      smMix.setTarget(clamp(num(p, "mix", 1), 0, 1), fMix)
+      const vMakeup = num(p, "makeupDb", 0), vMix = clamp(num(p, "mix", 1), 0, 1)
       const key = ctx.sidechain?.[0] ?? l
       const keyR = ctx.sidechain?.[1] ?? r
       let keyPeak = -1, keyAt = 0 // loudest detector sample so far in this block: what the reduction answers to
+      if (core.active) {
+        // WASM mode: smoothers live in the Heap only (mode is fixed at build; reset snaps Heap-side).
+        const c2 = comp as unknown as { dk: number; atkC: number; relC: number; env: number; dcl: number; dcr: number; gr: number; detDb: number; thr: number; ratio: number; knee: number }
+        core.setStatics(c2.dk, c2.atkC, c2.relC)
+        core.setTarget(COMP_OFF.smThr, vThr, fThr); core.setTarget(COMP_OFF.smRatio, vRatio, fRatio)
+        core.setTarget(COMP_OFF.smKnee, vKnee, fKnee); core.setTarget(COMP_OFF.smMakeup, vMakeup, fMakeup)
+        core.setTarget(COMP_OFF.smMix, vMix, fMix)
+        const meter = ctx.meter
+        const flin = meter ? 0 : core.fastLin()
+        for (let o = 0; o < l.length; o += COMP_CH) {
+          const n = Math.min(COMP_CH, l.length - o)
+          core.run(l, r, key, keyR, o, n, flin)
+          if (meter) for (let i = Math.max(o, meter.from); i < Math.min(o + n, meter.until); i++) {
+            const red = core.red[i - o]!
+            meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, red)
+            meter.values.detectorDb = Math.max(meter.values.detectorDb ?? -Infinity, core.det[i - o]!)
+            const rd = meter.reduction
+            if (rd) {
+              const a = Math.max(Math.abs(key[i]!), Math.abs(keyR[i]!))
+              if (a > keyPeak) { keyPeak = a; keyAt = i }
+              if (red > 0) rd(red, i, keyAt)
+            }
+          }
+        }
+        const st = core.state
+        c2.env = st[COMP_OFF.env]!; c2.dcl = st[COMP_OFF.dcl]!; c2.dcr = st[COMP_OFF.dcr]!
+        c2.gr = st[COMP_OFF.gr]!; c2.detDb = st[COMP_OFF.detDb]!
+        return
+      }
+      smThr.setTarget(vThr, fThr); smRatio.setTarget(vRatio, fRatio); smKnee.setTarget(vKnee, fKnee)
+      smMakeup.setTarget(vMakeup, fMakeup)
+      smMix.setTarget(vMix, fMix)
       for (let i = 0; i < l.length; i++) {
         comp.applyGainParams(smThr.next(), smRatio.next(), smKnee.next())
         const makeup = db(smMakeup.next())
@@ -810,6 +911,7 @@ const compDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Bu
       comp.flushDenormals()
     },
     telemetry: () => ({ gainReductionDb: comp.gr, detectorDb: comp.detDb }),
+    dispose: () => core.dispose(),
   }
 }
 
@@ -1313,7 +1415,8 @@ const satDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Bui
   }
 }
 
-const limiterDevice = (p: Params, sr: number): Built => {
+const LIM_CH = 512
+const limiterDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   const maxLook = Math.round((10 * sr) / 1000) // schema bound: lookaheadMs <= 10
   const half = TRUE_PEAK_BEHIND // 16 samples behind, 15 ahead
   const size = maxLook + 2 * TRUE_PEAK_TAPS + 16
@@ -1327,6 +1430,28 @@ const limiterDevice = (p: Params, sr: number): Built => {
   let gr = 0 // last block peak reduction, positive dB
   let grPeak = 0 // device lifetime peak reduction, positive dB
   let trigC = -1 // absolute input index of the meter centre that last pulled the envelope down
+  // WASM core: ring + polyphase kernels + deque + gain envelope in one Heap (TS reference above otherwise).
+  const ll = limLayout(size)
+  const lay = new Layout()
+  const oSt = lay.reserve(ll.bytes)
+  const oDqI = lay.reserve(LIM_DQ_CAP * 4)
+  const oDqV = lay.reserve(LIM_DQ_CAP * 8)
+  const oIo = lay.reserve(4 * LIM_CH * 8)
+  const oScr = lay.reserve((LIM_CH + LIM_CH) * 8 + LIM_CH * 4)
+  const limHeap = new Heap(lay, options.kernels)
+  const limSt = limHeap.f64(oSt, ll.bytes / 8)
+  const limDqI = limHeap.u32(oDqI, LIM_DQ_CAP)
+  const limDqV = limHeap.f64(oDqV, LIM_DQ_CAP)
+  const limL = limHeap.f64(oIo, LIM_CH); const limR = limHeap.f64(oIo + LIM_CH * 8, LIM_CH)
+  const limRed = limHeap.f64(oScr, LIM_CH); const limTrig = limHeap.u32(oScr + LIM_CH * 8, LIM_CH)
+  // NOTE: red f64[LIM_CH] follows io in oScr; trig i32 after. (offsets below use these views directly.)
+  limSt[ll.gb] = TRUE_PEAK_GAIN_BOUND
+  {
+    const cp = (dst: number, src: Float64Array): void => { for (let j = 0; j < 32; j++) limSt[dst + j] = src[j]! }
+    cp(ll.k1, TRUE_PEAK_PHASES[1]!); cp(ll.k2, TRUE_PEAK_PHASES[2]!); cp(ll.k3, TRUE_PEAK_PHASES[3]!)
+  }
+  limSt[ll.st + 0] = 1 // gEnv
+  limSt[ll.st + 2] = -1 // trigC
   const sampleAt = (ring: Float32Array, idx: number): number => {
     if (idx < 0) return 0
     let q = idx % size
@@ -1376,6 +1501,15 @@ const limiterDevice = (p: Params, sr: number): Built => {
     reset() {
       ringL.fill(0); ringR.fill(0); dqIdx.length = 0; dqVal.length = 0
       dqHead = 0; nAbs = 0; gEnv = 1; gr = 0; grPeak = 0; trigC = -1
+      if (limHeap.k) {
+        const keepGb = limSt[ll.gb]!
+        for (let j = 0; j < 32; j++) { } // kernels/gb preserved below via saved copies
+        const k1 = limSt.slice(ll.k1, ll.k1 + 32), k2 = limSt.slice(ll.k2, ll.k2 + 32), k3 = limSt.slice(ll.k3, ll.k3 + 32)
+        limSt.fill(0)
+        limSt[ll.gb] = keepGb
+        limSt.set(k1, ll.k1); limSt.set(k2, ll.k2); limSt.set(k3, ll.k3)
+        limSt[ll.st] = 1; limSt[ll.st + 2] = -1
+      }
     },
     get latency(): number { return Math.round((clamp(num(p, "lookaheadMs", 4), 0, 10) * sr) / 1000) },
     process(l, r, { meter } = {}) {
@@ -1398,6 +1532,32 @@ const limiterDevice = (p: Params, sr: number): Built => {
       const atkC = look === 0 || lead <= 0 ? 1 : 1 - Math.exp(-8 / lead)
       let blockGr = 0
       const base = nAbs
+      if (limHeap.k) {
+        const k = limHeap.k
+        for (let o = 0; o < l.length; o += LIM_CH) {
+          const n = Math.min(LIM_CH, l.length - o)
+          limL.set(l.subarray(o, o + n)); limR.set(r.subarray(o, o + n))
+          const chunkGr = k.lim(ptr(limSt), ptr(limL), ptr(limR), ptr(limDqI), ptr(limDqV), n, size, look, inG, ceiling, atkC, relC, ptr(limRed), ptr(limTrig))
+          l.subarray(o, o + n).set(limL.subarray(0, n)); r.subarray(o, o + n).set(limR.subarray(0, n))
+          // TS blockGr semantics: peak red over meter window-or-all, tracked per chunk.
+          if (meter) {
+            for (let i = Math.max(o, meter.from); i < Math.min(o + n, meter.until); i++) {
+              const red = limRed[i - o]!
+              if (red > blockGr) blockGr = red
+              const rd = meter.reduction
+              if (rd && red > 0) rd(red, i, limTrig[i - o]! - base)
+            }
+          } else if (chunkGr > blockGr) blockGr = chunkGr
+        }
+        nAbs = limSt[ll.st + 1]!
+        gEnv = limSt[ll.st]!
+        trigC = limSt[ll.st + 2]!
+        gr = blockGr
+        if (meter) meter.values.gainReductionDb = meter.values.peakGainReductionDb =
+          Math.max(meter.values.gainReductionDb ?? 0, gr)
+        if (blockGr > grPeak) grPeak = blockGr
+        return
+      }
       for (let i = 0; i < l.length; i++) {
         const xL = l[i]! * inG; const xR = r[i]! * inG
         const slot = nAbs % size
@@ -1451,6 +1611,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
       if (blockGr > grPeak) grPeak = blockGr
     },
     telemetry: () => ({ gainReductionDb: gr, peakGainReductionDb: grPeak, ceilingDbtp: num(p, "ceilingDbtp", -1) }),
+    dispose: () => limHeap.dispose(),
   }
 }
 
@@ -1582,6 +1743,8 @@ const MOD_CENTS = 4800
 /** Envelope source value for the mod matrix (amp ADSR, 0..1). */
 const modEnv = (v: SynthVoice, age: number): number => synthEnv(age, v)
 
+const SYNTH_CH = 512
+const WAVE_CODE: Record<string, number> = { sine: 0, saw: 1, square: 2, pulse: 3, triangle: 4 }
 const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Built => {
   const sFr = smoothFramesFor("stock.synth", options, sr)
   const fCut = sFr("cutoffHz"), fQ = sFr("resonance")
@@ -1590,6 +1753,22 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
   let voiceSteals = 0
   let frame = 0
   const declick = new DeClick(deClickDecay(sr))
+  // WASM fast-path core: one reusable voice block + per-block controller/output scratch in a single Heap.
+  const slay = new Layout()
+  const sVoiceOff = slay.reserve(SYNTH_VSTRIDE * 8)
+  const sIoOff = slay.reserve(2 * SYNTH_CH * 8)
+  const sCtlOff = slay.reserve(4 * SYNTH_CH * 8)
+  const sHeap = new Heap(slay, options.kernels)
+  const sVoice = sHeap.f64(sVoiceOff, SYNTH_VSTRIDE)
+  const sVoiceI = sHeap.u32(sVoiceOff, SYNTH_VSTRIDE * 2)
+  const sOutL = sHeap.f64(sIoOff, SYNTH_CH); const sOutR = sHeap.f64(sIoOff + SYNTH_CH * 8, SYNTH_CH)
+  const sBend = sHeap.f64(sCtlOff, SYNTH_CH)
+  const sExpr = sHeap.f64(sCtlOff + SYNTH_CH * 8, SYNTH_CH)
+  const sMod = sHeap.f64(sCtlOff + 2 * SYNTH_CH * 8, SYNTH_CH)
+  const sSus = sHeap.f64(sCtlOff + 3 * SYNTH_CH * 8, SYNTH_CH)
+  const biqSlots = (bq: Biq): number[] => { const c = bq.coeffs(); return [c[0]!, c[1]!, c[2]!, c[3]!, c[4]!, bq.x1, bq.x2, bq.y1, bq.y2] }
+  const writeBiq = (base: number, bq: Biq): void => { const s = biqSlots(bq); for (let j = 0; j < 9; j++) sVoice[base + j] = s[j]! }
+  const readBiq = (base: number, bq: Biq): void => { bq.x1 = sVoice[base + 5]!; bq.x2 = sVoice[base + 6]!; bq.y1 = sVoice[base + 7]!; bq.y2 = sVoice[base + 8]! }
   // Scratch for the 2x filter-drive stage: HbUp emits 2 samples, HbDown consumes a pair (item 95).
   const hbA = new Float64Array(2), hbB = new Float64Array(2)
   // Reused controller scratch (no per-block filter/sort alloc) and unison-array pool.
@@ -1739,8 +1918,68 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         for (const v of voices) { if (v.age < v.life) keep.push(v); else releaseUnisonArrays(v) }
         voices = keep
       }
+      // WASM fast path (common patches): whole per-voice loop in the synth kernel; eligibility is
+      // evaluated per voice per segment, everything else falls through to the TS loop below bit-identically.
+      const synthFastOk = (v: SynthVoice): boolean =>
+        !!sHeap.k && !anyMod && !lfo1Active && !(lfo2Dest !== "off" && lfo2Depth !== 0) && filterEnvAmount === 0 &&
+        !(filterDriveDb > 0 && osEnabled) && !tempoRamp && !v.hb && !v.bendCents && !v.expression &&
+        v.pi >= v.pend.length && !v.cutSm.active && !v.qSm.active && !v.presSm.active && !v.brightSm.active &&
+        v.pend.length === 0
+      const renderFast = (v: SynthVoice, a: number, b: number): boolean => {
+        if (!synthFastOk(v)) return false
+        const start = Math.max(a, v.start)
+        const segN = b - start
+        if (segN <= 0) return true
+        if (segN > SYNTH_CH) return false // scratch bound; TS path renders the segment
+        const O = SYNTH_OFF
+        const sv = sVoice
+        sv.fill(0)
+        sv[O.f0] = v.f0; sv[O.fg] = v.fg; sv[O.tau] = v.tau; sv[O.amp] = v.amp
+        sv[O.gl] = v.gl; sv[O.gr] = v.gr
+        sv[O.aF] = v.aF; sv[O.dF] = v.dF; sv[O.sus] = v.sus; sv[O.rF] = v.rF
+        sv[O.dur] = v.dur; sv[O.life] = v.life; sv[O.age] = v.age
+        sv[O.tuneSemis] = v.tune; sv[O.pw] = pulseWidth
+        sv[O.pitchEnvAmt] = pitchEnvAmount; sv[O.pitchEnvDecayF] = pitchEnvDecayF
+        sv[O.driveGain] = filterDrive; sv[O.driveNorm] = filterDriveNorm; sv[O.driveDb] = filterDriveDb
+        sv[O.subLevel] = subLevel; sv[O.noiseLevel] = noiseLevel
+        sv[O.osc2Ratio] = osc2Ratio; sv[O.osc2Level] = osc2Level
+        sv[O.unisonNorm] = v.ph1.length > 1 ? 1 / Math.sqrt(v.ph1.length) : 1
+        sv[O.lfoRate] = lfoRate
+        sv[O.wave] = WAVE_CODE[wave] ?? 0
+        sv[O.osc2Wave] = osc2Wave === "off" ? 0 : (WAVE_CODE[osc2Wave] ?? 0) + 1
+        sv[O.unisonN] = v.ph1.length; sv[O.lp24] = lp24 ? 1 : 0
+        sv[O.driveMode] = filterDriveDb > 0 ? 1 : 0
+        sv[O.startI] = 0 // scratch arrays are segment-relative
+        sv[O.hbOn] = osEnabled ? 1 : 0
+        for (let u = 0; u < v.ph1.length; u++) {
+          sv[O.ph1 + u] = v.ph1[u]!; sv[O.ph2 + u] = v.ph2[u]!
+          sv[O.detune + u] = v.detune[u]!; sv[O.panL + u] = v.panL[u]!; sv[O.panR + u] = v.panR[u]!
+        }
+        sv[O.phSub] = v.phSub; sv[O.modPhase] = v.modPhase
+        sVoiceI[O.noiseSeed * 2] = noiseSeed >>> 0 // u32 bit pattern read as i32 by the kernel
+        if (v.hbHist) { sv.set(v.hbHist.l, O.hbL); sv.set(v.hbHist.r, O.hbR); sv[O.hbW] = v.hbHist.w; sv[O.hbN] = v.hbHist.n }
+        writeBiq(O.fL0, v.filtL); writeBiq(O.fR0, v.filtR); writeBiq(O.f2L0, v.filt2L); writeBiq(O.f2R0, v.filt2R)
+        // Controller/output scratch for this segment (frame-absolute indices).
+        sOutL.fill(0); sOutR.fill(0)
+        sBend.set(bendA.subarray(start, b)); sExpr.set(exprA.subarray(start, b))
+        sMod.set(modA.subarray(start, b)); sSus.set(susA.subarray(start, b))
+        sHeap.k!.synth(ptr(sv), ptr(sOutL), ptr(sOutR), segN, sr, ptr(sBend), ptr(sExpr), ptr(sMod), ptr(sSus))
+        for (let i = 0; i < segN; i++) { l[start + i] += sOutL[i]!; r[start + i] += sOutR[i]! }
+        for (let u = 0; u < v.ph1.length; u++) { v.ph1[u] = sv[O.ph1 + u]!; v.ph2[u] = sv[O.ph2 + u]! }
+        v.phSub = sv[O.phSub]!; v.modPhase = sv[O.modPhase]!
+        v.dur = sv[O.dur]!; v.life = sv[O.life]!
+        v.age = sv[O.ageOut]!
+        v.level = sv[O.level]!; v.releasing = sv[O.releasing] !== 0
+        v.lastL = sv[O.lastL]!; v.lastR = sv[O.lastR]!
+        noiseSeed = sVoiceI[O.noiseSeed * 2]! | 0
+        if (v.hbHist) { v.hbHist.l.set(sv.subarray(O.hbL, O.hbL + 64)); v.hbHist.r.set(sv.subarray(O.hbR, O.hbR + 64)); v.hbHist.w = sv[O.hbW]!; v.hbHist.n = sv[O.hbN]! }
+        readBiq(O.fL0, v.filtL); readBiq(O.fR0, v.filtR); readBiq(O.f2L0, v.filt2L); readBiq(O.f2R0, v.filt2R)
+        v.start = 0
+        return true
+      }
       const render = (a: number, b: number): void => {
         for (const v of voices) {
+          if (renderFast(v, a, b)) continue
           const voiceUnison = v.ph1.length
           const unisonNorm = voiceUnison > 1 ? 1 / Math.sqrt(voiceUnison) : 1
           // Half-band drive state lives on the voice: allocated on first engaged sample, cleared with it.
@@ -2033,6 +2272,7 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
       frame += frames
     },
     telemetry: () => ({ voices: voices.length, voiceSteals }),
+    dispose: () => sHeap.dispose(),
   }
 }
 
