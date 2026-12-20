@@ -35,15 +35,13 @@ interface MetricsView {
 interface Result {
   streamed: MetricsView
   exported: MetricsView
-  /** TapMetrics view of the raw window scaled by the whole-file scalar gain:
-   *  the ground truth the streaming metrics path (TapMetricsAccumulator)
-   *  implements, now that the exported PCM carries the localized envelope. */
-  scalar: MetricsView
   raw: MetricsView
   rawPeakDbtp: number | null
   rawInteriorPeakDbtp: number | null
   expectedGain: number
   pcmError: number
+  /** Max |exported - raw| over samples the localized trim left at unity gain. */
+  untouchedDiff: number
   needsTrim: boolean
   trimDb: number
   lookaheadMs: number
@@ -206,20 +204,22 @@ const rig = host<App, Act, Result, Result | null>({
       ? localCeilingTrim([Float32Array.from(raw[0]), Float32Array.from(raw[1])], SR, CEILING_DBTP)
       : { gain: new Float32Array(a.frames).fill(1) }
     let pcmError = 0
+    let untouchedDiff = 0
     for (let ch = 0; ch < 2; ch++)
-      for (let i = 0; i < a.frames; i++)
+      for (let i = 0; i < a.frames; i++) {
         pcmError = Math.max(pcmError, Math.abs(rendered.channels[ch]![i]! - Math.fround(raw[ch]![i]! * trim.gain[i]!)))
+        if (trim.gain[i] === 1) untouchedDiff = Math.max(untouchedDiff, Math.abs(rendered.channels[ch]![i]! - raw[ch]![i]!))
+      }
     const interiorPeak = interiorPeakAmplitude(raw, 16)
-    const scalarPcm: [Float32Array, Float32Array] = [raw[0].map(v => v * expectedGain), raw[1].map(v => v * expectedGain)]
     const result: Result = {
       streamed: view(streamed.taps.master),
       exported: view(tapMetrics(rendered.channels, SR)),
-      scalar: view(tapMetrics(scalarPcm, SR)),
       raw: view(tapMetrics(raw, SR)),
       rawPeakDbtp: rawPeakDb,
       rawInteriorPeakDbtp: interiorPeak > 0 ? ampToDb(interiorPeak) : null,
       expectedGain,
       pcmError,
+      untouchedDiff,
       needsTrim,
       trimDb: needsTrim && rawPeakDb !== null ? Math.max(0, rawPeakDb - CEILING_DBTP) : 0,
       lookaheadMs: a.lookaheadMs,
@@ -266,10 +266,18 @@ export default test<Act, undefined, { rig: typeof rig }>({
     assert(s.streamed.truePeakDbtp !== null && s.exported.truePeakDbtp !== null &&
       Math.abs(s.streamed.truePeakDbtp - s.exported.truePeakDbtp) < 0.0011,
       "streaming-matches-export", `${s.streamed.truePeakDbtp} vs ${s.exported.truePeakDbtp} dBTP`)
-    assert(sameMetrics(s.streamed, s.scalar), "streaming-metrics-match-scalar-truth",
-      `streamed=${JSON.stringify(s.streamed)} scalar=${JSON.stringify(s.scalar)}`)
+    assert(sameMetrics(s.streamed, s.exported), "streaming-metrics-match-pcm",
+      `streamed=${JSON.stringify(s.streamed)} exported=${JSON.stringify(s.exported)}`)
     assert(s.pcmError <= 1e-6, "retained-window-trim-matches-local-envelope",
       `raw ${s.rawPeakDbtp} dBTP, scalar gain ${s.expectedGain}, PCM error ${s.pcmError}`)
+    // The localized trim leaves every sample it does not dip bit-identical.
+    assert(s.untouchedDiff === 0, "retained-trim-leaves-interior-untouched",
+      `unity-gain samples differ from raw by ${s.untouchedDiff}`)
+    // An isolated overshoot barely moves integrated LUFS (< 0.05 LU).
+    if (s.exported.lufsValue !== null && s.raw.lufsValue !== null) {
+      assert(Math.abs(s.exported.lufsValue - s.raw.lufsValue) < 0.05, "trim-lufs-shift-bounded",
+        `raw ${s.raw.lufsValue} LUFS, trimmed ${s.exported.lufsValue} LUFS`)
+    }
     if (s.needsTrim) {
       assert(s.trimDb <= 1.0, "limiter-required-trim-bounded",
         `raw window peak ${s.rawPeakDbtp} dBTP needs ${s.trimDb} dB trim (ceiling ${CEILING_DBTP})`)
@@ -431,23 +439,11 @@ function staticNodeScore(): Score {
   }
 }
 
-/** The streaming metrics path trims with the whole-window scalar approximation
- *  (TapMetricsAccumulator.finish(ceiling)): anchor the master view to the
- *  scalar-trimmed raw window — the contract it actually implements — since the
- *  exported PCM now carries the localized envelope. */
-function scalarMasterView(rawMaster: [Float32Array, Float32Array], trimmed: boolean): MetricsView {
-  const pk = truePeakAmplitude(rawMaster)
-  const g = trimmed && pk > dbToAmp(CEILING_DBTP) ? dbToAmp(CEILING_DBTP - TRIM_HEADROOM_DB) / pk : 1
-  const scalar: [Float32Array, Float32Array] = [rawMaster[0].map(v => v * g), rawMaster[1].map(v => v * g)]
-  return view(tapMetrics(scalar, SR))
-}
-
 async function compareStem(
   song: Score,
   options: Parameters<typeof bounceDetailed>[1],
   frames: number,
   withMaster: boolean,
-  masterTrimmed: boolean,
 ): Promise<StemResult> {
   const taps = withMaster ? ["master", "t"] : ["t"]
   const rendered = await bounceDetailed(song, options, taps)
@@ -467,7 +463,7 @@ async function compareStem(
     stemPeakDbtp: stemMetrics.truePeakDbtp.value ?? null,
     rawStemPeakDbtp: rawStemMetrics.truePeakDbtp.value ?? null,
     masterPeakDbtp: master ? tapMetrics(master, SR).truePeakDbtp.value ?? null : null,
-    masterStreamMatchesPcm: !withMaster || sameMetrics(view(streamed.taps.master!), scalarMasterView(rawMaster!, masterTrimmed)),
+    masterStreamMatchesPcm: !withMaster || sameMetrics(view(streamed.taps.master!), view(tapMetrics(master!, SR))),
     stemStreamMatchesPcm: sameMetrics(view(streamed.taps.t!), view(stemMetrics)),
   }
 }
@@ -490,8 +486,7 @@ const stemRig = host<StemApp, StemAct, StemReply, StemReply | null>({
         for (const id of taps) {
           const exp = rendered.taps.get(id)!
           unaltered[id] = pcmDiff(exp, raw.get(id)!)
-          const truth = id === "master" ? scalarMasterView(raw.get("master")!, true) : view(tapMetrics(exp, SR))
-          if (!sameMetrics(view(streamed.taps[id]!), truth)) streamMatchesPcm = false
+          if (!sameMetrics(view(streamed.taps[id]!), view(tapMetrics(exp, SR)))) streamMatchesPcm = false
         }
         return {
           unaltered,
@@ -531,7 +526,6 @@ const stemRig = host<StemApp, StemAct, StemReply, StemReply | null>({
         frameOptions,
         a.frames,
         true,
-        masterLimiter,
       )
     })()
     app.last = result

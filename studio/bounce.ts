@@ -23,7 +23,7 @@ import { resolveDeviceSource } from "./dsp/device.ts"
 import { requirePluginDevice, requirePluginEntry, type PluginRuntimeOptions } from "./plugins/resolve.ts"
 import type { PluginDevice } from "./plugins/client.ts"
 import { MAX_OUT_BUSES, SAB_BYTES } from "./plugins/protocol.ts"
-import { kWeightingCoefficients, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_AHEAD, TRUE_PEAK_BEHIND, TRUE_PEAK_GAIN_BOUND, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
+import { kWeightingCoefficients, tapMetrics, truePeakAmplitude, TruePeakMeter, TRUE_PEAK_AHEAD, TRUE_PEAK_BEHIND, TRUE_PEAK_GAIN_BOUND, TRUE_PEAK_METHOD, TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TONE_WIN, type KWeightingCoefficients, type Measure, type TapMetrics } from "./perception.ts"
 import { renderTempo, barAtTick, barStartTick, bpmAtTick, CONTROL_SPEC, controlValue, expandScore, isTrackControl, meterAtTick, scoreFrameToTick, scoreTickToFrame, scoreTickToSeconds, tickToFrame, type ExpandedNote, type TimingLike } from "./score.ts"
 import { isNoteRamp, keyNodeId, type NoteExpression, type NoteRamp, type OnNonFinite, type Score, type Track } from "./types.ts"
 import { StemCache, stemKeys } from "./cache.ts"
@@ -2252,7 +2252,7 @@ export function localCeilingTrim(
   //    measured peak is still above target (and fold it into `gain`).
   for (const x of ch) for (let i = 0; i < n; i++) x[i] = x[i]! * gain[i]!
   let tp = truePeakAmplitude(ch)
-  for (let k = 0; k < 3 && tp > target; k++) {
+  for (let k = 0; k < 4 && tp > target; k++) {
     const s = windowGain(tp, ceilingDb)
     for (const x of ch) for (let i = 0; i < n; i++) x[i] = x[i]! * s
     for (let i = 0; i < n; i++) gain[i] = gain[i]! * s
@@ -2359,14 +2359,24 @@ export class TapMetricsAccumulator {
   private readonly kWeighting: KWeightingCoefficients | null
   private finished: TapMetrics | undefined
   private trimDb = 0
+  // Retained window for the localized trim: the streaming path otherwise keeps
+  // no PCM, but the envelope's energy/peak effects are exact only on the
+  // samples themselves, and only trimmed taps (master behind a live stock
+  // limiter) pay for it.
+  // ponytail: full-window PCM per trimmed tap; swap for per-block energy
+  // summaries if long mixes hurt.
+  private readonly trimCeilingDb: number | undefined
+  private retained: Float32Array[] | undefined
+  private retainedFill = 0
 
-  constructor(sampleRate = 48000) {
+  constructor(sampleRate = 48000, trimCeilingDb?: number) {
     if (typeof sampleRate !== "number" || !Number.isFinite(sampleRate) || sampleRate <= 0)
       throw new TypeError(`sampleRate must be a finite number > 0, got ${String(sampleRate)}`)
     this.sampleRate = sampleRate
     this.lufsBlock = Math.max(1, Math.floor(0.4 * sampleRate))
     this.lufsHop = Math.max(1, Math.floor(this.lufsBlock / 4))
     this.kWeighting = kWeightingCoefficients(sampleRate)
+    this.trimCeilingDb = trimCeilingDb
   }
 
   private state(ci: number): ChannelMetricsState {
@@ -2403,6 +2413,16 @@ export class TapMetricsAccumulator {
       states.push(s)
     }
     for (let ci = 0; ci < channels.length; ci++) states[ci]!.tp.push(channels[ci]!)
+    if (this.trimCeilingDb !== undefined) {
+      const need = this.retainedFill + frames
+      if (!this.retained) this.retained = channels.map(() => new Float32Array(need))
+      else if (this.retained[0]!.length < need) {
+        const cap = Math.max(need, this.retained[0]!.length * 2)
+        this.retained = this.retained.map((c) => { const grown = new Float32Array(cap); grown.set(c); return grown })
+      }
+      for (let ci = 0; ci < channels.length; ci++) this.retained[ci]!.set(channels[ci]!, this.retainedFill)
+      this.retainedFill += frames
+    }
     const block = this.lufsBlock
     const hop = this.lufsHop
     const baseCount = states[0]!.count
@@ -2445,6 +2465,17 @@ export class TapMetricsAccumulator {
     if (this.finished) return this.finished
     const n = this.channels[0]?.count ?? 0
     for (const s of this.channels) this.truePeak = Math.max(this.truePeak, s.tp.finish())
+    if (this.retained && this.trimCeilingDb !== undefined) {
+      // Exact parity with bounceDetailed: the same localized envelope on the
+      // retained window, measured by the same whole-buffer kernel. The
+      // construction-time ceiling is the trim this tap gets; ceilingDb is the
+      // same value analyzeTapMetrics passes here.
+      const win = this.retained.map((c) => c.subarray(0, this.retainedFill)) as [Float32Array, Float32Array]
+      const { trimGain } = localCeilingTrim(win, this.sampleRate, this.trimCeilingDb)
+      this.trimDb = trimGain === 1 ? 0 : 20 * Math.log10(trimGain)
+      this.finished = tapMetrics(win, this.sampleRate)
+      return this.finished
+    }
     // A common window trim scales energy quadratically. Apply it before the
     // absolute LUFS gate, without retaining or re-rendering the PCM.
     const gain = windowGain(this.truePeak, ceilingDb)
@@ -2525,10 +2556,13 @@ export async function analyzeTapMetrics(
   const tones = new Map<string, MonoToneMeter>()
   options.signal?.throwIfAborted()
   const prep = prepareRender(score, options, taps, false, true)
+  // Trimmed taps (master behind a live stock limiter) keep their window so
+  // finish() can apply the same localized envelope bounceDetailed applies.
+  const trimCeilings = new Map(prep.tapIds.map((id): [string, number | undefined] => [id, retainedLimiterCeilingDb(prep, id)]))
   const { telemetry, nonFinite } = await runRender(prep, (tap, channels) => {
     let acc = accumulators.get(tap)
     if (!acc) {
-      acc = new TapMetricsAccumulator(sr)
+      acc = new TapMetricsAccumulator(sr, trimCeilings.get(tap))
       accumulators.set(tap, acc)
       meters.set(tap, new BandMeter(sr))
       if (measureTones) tones.set(tap, new MonoToneMeter(sr, prep.plan.fromFrame))
@@ -2541,7 +2575,7 @@ export async function analyzeTapMetrics(
   for (const id of prep.tapIds) {
     let acc = accumulators.get(id)
     if (!acc) {
-      acc = new TapMetricsAccumulator(sr)
+      acc = new TapMetricsAccumulator(sr, trimCeilings.get(id))
       accumulators.set(id, acc)
     }
     metrics[id] = acc.finish(retainedLimiterCeilingDb(prep, id))

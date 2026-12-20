@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { analyzeTapMetrics, bounceDetailed, TapMetricsAccumulator } from "./bounce.ts"
 import { monoTones } from "./mono-tones.ts"
+import { tapMetrics } from "./perception.ts"
 import { BandMeter } from "./spectral.ts"
 import type { Score } from "./types.ts"
 
@@ -54,7 +55,9 @@ test("streamed partial-render tones and bands track the locally trimmed bounce",
   const streamed = await analyzeTapMetrics(score, options, ["master"], true)
   const streamedTone = streamed.monoTones!.get("master")!
   const streamedBands = streamed.spectra.get("master")!
-  expect(streamed.taps.master.rmsDbfs.value).toBeCloseTo(-7.04, 1)
+  // The accumulator keeps the trimmed window, so its headline metrics equal
+  // the delivered PCM's (exact parity with bounceDetailed).
+  expect(streamed.taps.master.rmsDbfs.value).toBeCloseTo(tapMetrics(channels, SR).rmsDbfs.value!, 1)
   expect(directTone.peaks[0]!.rmsDbfs).toBeGreaterThan(streamedTone.peaks[0]!.rmsDbfs! + 0.5)
   for (let i = 0; i < directBands.length; i++) {
     expect(streamedBands[i]!.share).toBeCloseTo(directBands[i]!.share!, 4)
