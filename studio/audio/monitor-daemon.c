@@ -11,9 +11,11 @@
  * "offline" (no device: the same mixer is driven by `pump`, deterministic CI).
  * `--null` forces the null device whatever init asks for.
  *
- * Commands: init load play pause seek loop swap gain mute status pump stall quit
+ * Commands: init load play pause seek loop swap gain mute status pump stall
+ * stream_open stream_push stream_close quit
  * Click-free: swap/seek/pause/play crossfade through a short "ghost" voice.
- * Underrun = an audio callback that took longer than its own buffer duration.
+ * Underrun = an audio callback that took longer than its own buffer duration,
+ * or a streaming period that found the PCM ring dry (the playhead stalls).
  */
 #define MA_NO_DECODING
 #define MA_NO_ENCODING
@@ -41,6 +43,9 @@
 #define FADE_FRAMES 128 /* declick / crossfade length (~2.7 ms @ 48 kHz) */
 #define LINE_MAX_BYTES 16384
 #define MAX_PUMP_FRAMES (48000 * 3600)
+#define STREAM_CAP_DEFAULT 4096
+#define STREAM_CAP_MIN 256
+#define STREAM_CAP_MAX (1 << 19)
 
 typedef long long i64;
 
@@ -61,8 +66,25 @@ static double now_ns(void) {
 
 /* ---- state ---------------------------------------------------------------- */
 typedef struct { float *data; i64 frames; double barFrames; int bars; } Slot;
-enum { C_PLAY = 1, C_PAUSE, C_SEEK, C_LOOP, C_SWAP, C_GAIN, C_MUTE, C_STALL };
+enum { C_PLAY = 1, C_PAUSE, C_SEEK, C_LOOP, C_SWAP, C_GAIN, C_MUTE, C_STALL, C_STREAM_OPEN, C_STREAM_CLOSE };
 typedef struct { int type, slot, flag; i64 a, b; double d; } Cmd;
+
+/* ---- streaming slot: continuous PCM feed (stream_open/push/close) ----------
+ * The live monitor renders the graph block-by-block ahead of playback and
+ * pushes raw interleaved float32 chunks into a bounded ring. The audio thread
+ * only pulls from it (never allocates, locks or does I/O); a dry ring stalls
+ * the playhead, outputs silence and counts one underrun per period. Loops and
+ * seeks belong to the producer: it re-pushes from the loop start / seek point. */
+typedef struct {
+    float *ring;            /* cap * g_ch interleaved; published by C_STREAM_OPEN */
+    ma_uint32 cap;
+    ma_uint32 head, tail;   /* head: control producer; tail: audio consumer */
+    int on;
+} Stream;
+static Stream S;
+static float *g_str_ring;   /* ring staged by stream_open, taken by apply() */
+static ma_uint32 g_str_cap;
+static ma_uint64 P_str_underruns, P_str_pushed, P_str_consumed;
 
 static ma_context g_ctx;
 static ma_device g_dev;
@@ -151,6 +173,24 @@ static void apply(const Cmd *c) {
     case C_GAIN: g_gain_db_target = c->d; break;
     case C_MUTE: E.muted = c->flag; break;
     case C_STALL: E.stall_us = (ma_uint32)c->a; break;
+    case C_STREAM_OPEN: {
+        float *old = S.ring;
+        S.ring = g_str_ring; S.cap = g_str_cap;
+        g_str_ring = NULL;
+        ma_atomic_exchange_32(&S.head, 0);
+        ma_atomic_exchange_32(&S.tail, 0);
+        S.on = 1;
+        E.frame = 0; E.pend = -1; E.pend_armed = 0; E.g_on = 0;
+        if (old) free(old);
+        break;
+    }
+    case C_STREAM_CLOSE: {
+        S.on = 0;
+        float *old = S.ring; S.ring = NULL; S.cap = 0;
+        if (old) free(old);
+        if (E.active < 0) E.playing = 0; /* no slot source left: playback ends */
+        break;
+    }
     }
 }
 
@@ -167,24 +207,61 @@ static void drain(void) {
     publish();
 }
 
+/* Burst-pull up to n frames of the streaming ring into dst (interleaved).
+ * Returns the frames pulled; the tail advances only for pulled frames, so a
+ * dry ring stalls the playhead instead of skipping audio. */
+static int stream_pull(float *dst, ma_uint32 n) {
+    ma_uint32 q = ma_atomic_load_32(&S.head) - ma_atomic_load_32(&S.tail);
+    ma_uint32 m = q < n ? q : n;
+    if (!m) return 0;
+    ma_uint32 t = ma_atomic_load_32(&S.tail);
+    ma_uint32 off = t % S.cap;
+    ma_uint32 n1 = S.cap - off;
+    if (n1 > m) n1 = m;
+    memcpy(dst, S.ring + (size_t)off * g_ch, (size_t)n1 * g_ch * sizeof(float));
+    if (m > n1) memcpy(dst + (size_t)n1 * g_ch, S.ring, (size_t)(m - n1) * g_ch * sizeof(float));
+    ma_atomic_exchange_32(&S.tail, t + m);
+    ma_atomic_fetch_add_64(&P_str_consumed, (ma_uint64)m);
+    return (int)m;
+}
+
 static void mix(float *out, ma_uint32 n) {
     const double coef = 1.0 - exp(-1.0 / (0.005 * g_sr));
+    int stream_got = 0;
+    if (E.playing && S.on) {
+        stream_got = stream_pull(out, n);
+        if ((ma_uint32)stream_got < n) ma_atomic_fetch_add_64(&P_str_underruns, 1);
+    }
     for (ma_uint32 i = 0; i < n; i++) {
         float *o = out + (size_t)i * g_ch;
         double s[MAX_CH] = {0};
         E.gain_c += (E.gain_t - E.gain_c) * coef;
-        if (E.playing && E.active >= 0) {
-            if (E.pend_armed && E.frame >= E.pend_at) do_swap();
-            const Slot *a = &g_slot[E.active];
-            double mg = main_gain();
-            for (int c = 0; c < g_ch; c++) s[c] += mg * slot_at(a, E.frame, c);
-            if (E.fade_n < FADE_FRAMES) E.fade_n++;
-            E.frame++;
-            if (E.loop_on && (E.frame >= E.loop_e || E.frame >= a->frames)) { /* a loop end past the audio wraps at the audio end */
-                E.frame = E.loop_s; E.loops++;
-                if (E.pend_armed) do_swap();
-            } else if (E.frame >= a->frames) {
-                E.frame = a->frames; E.playing = 0;
+        if (E.playing) {
+            if (S.on) {
+                /* Streaming source: stream_pull already burst-filled `out` with
+                 * this period's frames. A dry ring outputs silence and stalls
+                 * the playhead; loop wraps are the producer's job (it re-pushes
+                 * from the loop start), so no wrap happens here. */
+                if ((ma_uint32)i < (ma_uint32)stream_got) {
+                    if (E.pend_armed && E.frame >= E.pend_at) do_swap();
+                    const double mg = main_gain();
+                    for (int c = 0; c < g_ch; c++) s[c] += mg * (double)o[c];
+                    if (E.fade_n < FADE_FRAMES) E.fade_n++;
+                    E.frame++;
+                }
+            } else if (E.active >= 0) {
+                if (E.pend_armed && E.frame >= E.pend_at) do_swap();
+                const Slot *a = &g_slot[E.active];
+                double mg = main_gain();
+                for (int c = 0; c < g_ch; c++) s[c] += mg * slot_at(a, E.frame, c);
+                if (E.fade_n < FADE_FRAMES) E.fade_n++;
+                E.frame++;
+                if (E.loop_on && (E.frame >= E.loop_e || E.frame >= a->frames)) { /* a loop end past the audio wraps at the audio end */
+                    E.frame = E.loop_s; E.loops++;
+                    if (E.pend_armed) do_swap();
+                } else if (E.frame >= a->frames) {
+                    E.frame = a->frames; E.playing = 0;
+                }
             }
         }
         if (E.g_on) {
@@ -248,6 +325,13 @@ static void reply_status(const char *err, const char *extra) {
            (unsigned long long)ma_atomic_load_64(&P_swaps), (unsigned long long)ma_atomic_load_64(&P_loops),
            ma_atomic_load_32(&P_busy), g_gain_db_target, E.muted ? "true" : "false",
            E.loop_s, E.loop_e, E.loop_on ? "true" : "false", g_sr, g_ch, g_buf, g_backend);
+    printf(",\"stream\":{\"on\":%s,\"queued\":%u,\"capacity\":%u,\"underruns\":%llu,\"pushed\":%llu,\"consumed\":%llu}",
+           S.on ? "true" : "false",
+           ma_atomic_load_32(&S.head) - ma_atomic_load_32(&S.tail),
+           S.cap,
+           (unsigned long long)ma_atomic_load_64(&P_str_underruns),
+           (unsigned long long)ma_atomic_load_64(&P_str_pushed),
+           (unsigned long long)ma_atomic_load_64(&P_str_consumed));
     printf(",\"slots\":[");
     for (int i = 0; i < MAX_SLOTS; i++) printf("%s%lld", i ? "," : "", g_slot[i].data ? g_slot[i].frames : -1LL);
     printf("]%s}\n", extra ? extra : "");
@@ -462,6 +546,56 @@ static void do_load(void) {
     reply_status(NULL, NULL);
 }
 
+static void do_stream_open(void) {
+    i64 cap = STREAM_CAP_DEFAULT;
+    if (!need_int("capacity", STREAM_CAP_MIN, STREAM_CAP_MAX, &cap)) {
+        if (get("capacity", 1)) FAIL("stream capacity must be 256..524288");
+    }
+    float *ring = (float *)malloc((size_t)cap * (size_t)g_ch * sizeof(float));
+    if (!ring) FAIL("out of memory");
+    g_str_ring = ring; /* apply() publishes it to the audio thread */
+    g_str_cap = (ma_uint32)cap;
+    Cmd k = {C_STREAM_OPEN};
+    submit(k);
+    reply_status(NULL, NULL);
+}
+
+static void do_stream_push(void) {
+    const KV *p = get("path", 2);
+    if (!p) FAIL("stream_push needs path");
+    if (!S.on) FAIL("stream not open");
+    size_t len;
+    unsigned char *raw = read_file(p->str, &len);
+    if (!raw) FAIL("cannot read file");
+    const size_t stride = sizeof(float) * (size_t)g_ch;
+    i64 frames = (i64)(len / stride);
+    if (frames <= 0 || (size_t)frames * stride != len) { free(raw); FAIL("stream_push needs whole interleaved float32 frames"); }
+    if (frames > (i64)S.cap) { free(raw); FAIL("stream_push larger than the stream capacity"); }
+    /* Bounded backpressure: wait for the audio thread to drain room. */
+    for (int w = 0; !g_offline && w < 3000; w++) {
+        if (S.cap - (ma_atomic_load_32(&S.head) - ma_atomic_load_32(&S.tail)) >= (ma_uint32)frames) break;
+        ma_sleep(1);
+    }
+    ma_uint32 freef = S.cap - (ma_atomic_load_32(&S.head) - ma_atomic_load_32(&S.tail));
+    if (freef < (ma_uint32)frames) { free(raw); FAIL("stream ring full"); }
+    ma_uint32 h = ma_atomic_load_32(&S.head);
+    ma_uint32 off = h % S.cap;
+    ma_uint32 n1 = S.cap - off;
+    if (n1 > (ma_uint32)frames) n1 = (ma_uint32)frames;
+    memcpy(S.ring + (size_t)off * g_ch, raw, (size_t)n1 * stride);
+    if ((ma_uint32)frames > n1) memcpy(S.ring, raw + (size_t)n1 * g_ch, ((size_t)frames - n1) * stride);
+    ma_atomic_exchange_32(&S.head, h + (ma_uint32)frames);
+    ma_atomic_fetch_add_64(&P_str_pushed, (ma_uint64)frames);
+    free(raw);
+    reply_status(NULL, NULL);
+}
+
+static void do_stream_close(void) {
+    Cmd k = {C_STREAM_CLOSE};
+    submit(k);
+    reply_status(NULL, NULL);
+}
+
 static void do_pump(void) {
     i64 frames;
     const KV *out = get("out", 2);
@@ -505,7 +639,7 @@ static int handle(const char *line) {
     else if (!strcmp(c, "load")) do_load();
     else if (!strcmp(c, "pump")) do_pump();
     else if (!strcmp(c, "play")) {
-        if (ma_atomic_load_32(&P_active) == 0) reply_status("no audio loaded", NULL);
+        if (ma_atomic_load_32(&P_active) == 0 && !S.on) reply_status("no audio loaded", NULL);
         else { Cmd k = {C_PLAY}; submit(k); reply_status(NULL, NULL); }
     } else if (!strcmp(c, "pause")) { Cmd k = {C_PAUSE}; submit(k); reply_status(NULL, NULL); }
     else if (!strcmp(c, "seek")) {
@@ -520,7 +654,10 @@ static int handle(const char *line) {
         const KV *q = get("atBar", 3);
         if (!need_int("slot", 0, MAX_SLOTS - 1, &a) || !g_slot[a].data) reply_status("swap needs a loaded slot", NULL);
         else { Cmd k = {C_SWAP, (int)a, q ? (int)q->num : 0}; submit(k); reply_status(NULL, NULL); }
-    } else if (!strcmp(c, "gain")) {
+    } else if (!strcmp(c, "stream_open")) do_stream_open();
+    else if (!strcmp(c, "stream_push")) do_stream_push();
+    else if (!strcmp(c, "stream_close")) do_stream_close();
+    else if (!strcmp(c, "gain")) {
         const KV *db = get("db", 1);
         if (!db || db->num < -120 || db->num > 12) reply_status("gain needs db in -120..12", NULL);
         else { Cmd k = {C_GAIN}; k.d = db->num; submit(k); reply_status(NULL, NULL); }
@@ -562,5 +699,6 @@ int main(int argc, char **argv) {
     }
     shutdown_audio(); /* EOF on stdin (parent gone) lands here too: no stray daemon */
     for (int i = 0; i < MAX_SLOTS; i++) free(g_slot[i].data);
+    free(S.ring);
     return 0;
 }

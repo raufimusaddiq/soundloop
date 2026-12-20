@@ -7,6 +7,18 @@ import { buildDaemon, builtDaemon } from "./build.ts"
 
 export type MonitorDevice = "default" | "null" | "offline"
 
+/** Streaming PCM ring (stream_open/push/close): the live monitor's block feed. */
+export interface DaemonStreamStatus {
+  on: boolean
+  /** Frames queued in the ring (capacity - free). */
+  queued: number
+  capacity: number
+  /** Periods that found the ring dry (the playhead stalled on silence). */
+  underruns: number
+  pushed: number
+  consumed: number
+}
+
 export interface DaemonStatus {
   ok: true
   frame: number
@@ -25,6 +37,7 @@ export interface DaemonStatus {
   bufferFrames: number
   device: string
   slots: number[] // frames per slot, -1 when empty
+  stream: DaemonStreamStatus
   peak?: number // pump only
   maxStep?: number // pump only: largest sample-to-sample jump
 }
@@ -72,6 +85,17 @@ export class MonitorDaemon {
   }
 
   get pid(): number { return this.proc.pid }
+
+  /** Open (or re-open) the streaming PCM ring; capacity in frames (256..524288,
+   *  default 4096). Re-opening resets the ring and the playhead frame. */
+  streamOpen(capacity?: number): Promise<DaemonStatus> {
+    return this.call(capacity === undefined ? { cmd: "stream_open" } : { cmd: "stream_open", capacity })
+  }
+  /** Push one raw interleaved-float32 file's frames into the ring (the file is
+   *  read synchronously, so one scratch path can be reused). */
+  streamPush(path: string): Promise<DaemonStatus> { return this.call({ cmd: "stream_push", path }) }
+  /** Free the ring; with no loaded slot, playback ends. */
+  streamClose(): Promise<DaemonStatus> { return this.call({ cmd: "stream_close" }) }
 
   /** One request, one reply, in order. Rejects with the daemon's error text. */
   call(command: DaemonCommand): Promise<DaemonStatus> {

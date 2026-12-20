@@ -1515,11 +1515,23 @@ interface RenderOutcome {
   telemetryAcc?: Map<string, TelemetryAcc>
 }
 
-async function runRender(
+/** Live-tweak hooks for the resumable render (openLiveRender): parameter
+ *  overrides applied once devices exist, plus a device lookup for later
+ *  tweaks. Shared across resets so a rewound render re-applies them. */
+interface LiveRenderHooks {
+  overrides: Map<string, [string, string, string, number]> // key -> [nodeId, deviceId, param, value]
+  ready?: (getDevice: (nodeId: string, deviceId: string) => Device | undefined) => void
+}
+
+/** The render pass bounceDetailed runs, as a resumable generator: yields after
+ *  every rendered block so a live host can interleave parameter tweaks, seeks
+ *  and loop wraps. Draining it to completion is exactly runRender. */
+async function* renderBlocks(
   prep: RenderPrep,
   consumer?: TapBlockConsumer,
   preseed?: Preseed,
-): Promise<RenderOutcome> {
+  live?: LiveRenderHooks,
+): AsyncGenerator<void, RenderOutcome | undefined, void> {
   const { score, options, graph, basePlan, plan, pluginOpts, keys, end, firstByTap, tapIds, auxTaps } = prep
   const sr = basePlan.sampleRate
   const nonFinite: NonFiniteFinding[] = []
@@ -1559,6 +1571,14 @@ async function runRender(
   try {
     options.signal?.throwIfAborted()
     const states = buildStates(graph, score, sr, bpm, options.samples, pluginOpts, register, options.irAssets, options.instruments, options.tables, options.projectDir)
+    if (live) {
+      const getDevice = (nodeId: string, deviceId: string): Device | undefined => {
+        const st = states.get(nodeId)
+        return st?.pipeline.find((pe) => pe.deviceId === deviceId)?.dev
+      }
+      for (const [nodeId, deviceId, param, value] of live.overrides.values()) getDevice(nodeId, deviceId)?.setParam(param, value)
+      live.ready?.(getDevice)
+    }
     // Aux output buffers for multi-out plugins, one stereo block per requested bus.
     const auxBufs = new Map<string, Map<number, [Float32Array, Float32Array]>>()
     for (const a of auxTaps.values()) {
@@ -2084,6 +2104,9 @@ async function runRender(
           }
         }
       }
+      // One full 256-frame block rendered and delivered: hand control back so a
+      // live host can interleave setParam / seek / loop wraps before the next.
+      yield
     }
     // Contain: downstream nodes fed by a faulted node carry the zeroed dropout;
     // propagate faultedNodes transitively along active edges and skip those.
@@ -2113,6 +2136,79 @@ async function runRender(
     return { telemetry, nonFinite, nodeTelemetry: nodeTelemetryAcc, dynamicsWindows, telemetryAcc }
   } finally {
     for (const dev of disposables) disposeDevice(dev)
+  }
+}
+
+/** Drain the resumable render to completion: exactly the pre-P3 runRender. */
+async function runRender(
+  prep: RenderPrep,
+  consumer?: TapBlockConsumer,
+  preseed?: Preseed,
+): Promise<RenderOutcome> {
+  const it = renderBlocks(prep, consumer, preseed)[Symbol.asyncIterator]()
+  for (;;) {
+    const r = await it.next()
+    if (r.done) return r.value!
+  }
+}
+
+/** A resumable handle on the offline render pass (openLiveRender). */
+export interface LiveRender {
+  /** Plan of the render window (the plan's tap, default "master"). */
+  readonly plan: BouncePlan
+  /** Song frame of the first sample the consumer receives. */
+  readonly firstFrame: number
+  /** Render one 256-frame block, delivering tap blocks to the consumer.
+   *  Resolves false when this call completes the window. */
+  next(): Promise<boolean>
+  /** Live parameter tweak for one device: stored for the next (re)build and
+   *  applied to the live device immediately when it exists. Stock/DSL devices
+   *  smooth the change internally, so it is audible on the next rendered
+   *  block. False when the device is unknown after the first build. */
+  setParam(nodeId: string, deviceId: string, param: string, value: number): boolean
+  /** Rewind to fresh device state (seek / loop wrap): the next render restarts
+   *  from frame 0; overrides re-apply on rebuild. */
+  reset(): Promise<void>
+  /** Release all device state; the handle is dead afterwards. */
+  dispose(): void
+}
+
+/** Open the resumable block renderer for the live monitor: the same graph
+ *  pass bounceDetailed runs, yielding after every block. Output is
+ *  bit-identical to bounceDetailed for the same score/options while no live
+ *  tweak is applied. Out-of-process plugin devices are the caller's fallback
+ *  signal (see live-monitor.ts); this path assumes an in-process graph. */
+export function openLiveRender(score: Score, options: BounceOptions, consumer: TapBlockConsumer): LiveRender {
+  const prep = prepareRender(score, options, [], false)
+  const tap = prep.basePlan.tap
+  const overrides = new Map<string, [string, string, string, number]>()
+  let getDevice: ((nodeId: string, deviceId: string) => Device | undefined) | undefined
+  const live: LiveRenderHooks = { overrides, ready: (get) => { getDevice = get } }
+  const deliver: TapBlockConsumer = (t, channels, offset) => { if (t === tap) consumer(t, channels, offset) }
+  const open = (): AsyncGenerator<void, RenderOutcome | undefined, void> => renderBlocks(prep, deliver, undefined, live)
+  let it = open()
+  let disposed = false
+  return {
+    plan: prep.plan,
+    firstFrame: prep.firstByTap.get(tap)!,
+    async next() { return !(await it.next()).done },
+    setParam(nodeId, deviceId, param, value) {
+      overrides.set(`${nodeId}\u0000${deviceId}\u0000${param}`, [nodeId, deviceId, param, value])
+      const dev = getDevice?.(nodeId, deviceId)
+      if (dev) dev.setParam(param, value)
+      return dev !== undefined || getDevice === undefined
+    },
+    async reset() {
+      if (disposed) return
+      await it.return(undefined)
+      getDevice = undefined
+      it = open()
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      void it.return(undefined)
+    },
   }
 }
 
