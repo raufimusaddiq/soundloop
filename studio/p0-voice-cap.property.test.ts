@@ -1,0 +1,109 @@
+// studio/p0-voice-cap.property.test.ts — bounded stock-synth/drum/sampler/multisampler polyphony.
+import { describe, expect, test } from "bun:test"
+import { gen, property } from "@anomaly/tear/pbt"
+import { propTest } from "@anomaly/tear/pbt/bun"
+import { createDevice, VoiceAllocator, type Device, type DeviceEvent } from "./devices.ts"
+
+const SR = 48000
+const FADE_FRAMES = Math.round(0.006 * SR)
+const sample = Float32Array.from({ length: 9600 }, (_, i) => 0.5 * Math.sin((2 * Math.PI * 440 * i) / SR))
+
+interface Hit { at: number; pitch: number; velocity: number; dur: number }
+
+function render(type: string, params: Record<string, number | string>, hits: Hit[], frames: number,
+    blocks: number[] = [256]): { dev: Device; l: Float32Array; r: Float32Array } {
+  const dev = createDevice(type, params, SR, type === "stock.multisampler" ? { preset: "stock.keys", id: "ms" } : {})
+  const cap = typeof params.maxVoices === "number" ? params.maxVoices : type === "stock.multisampler" ? 128 : 64
+  const l = new Float32Array(frames), r = new Float32Array(frames)
+  let o = 0, k = 0
+  while (o < frames) {
+    const n = Math.min(blocks[k++ % blocks.length]!, frames - o)
+    const events: DeviceEvent[] = hits.filter(h => h.at >= o && h.at < o + n)
+      .map(h => ({ offset: h.at - o, pitch: h.pitch, velocity: h.velocity, durationFrames: h.dur }))
+    dev.process(l.subarray(o, o + n), r.subarray(o, o + n),
+      type === "stock.sampler" ? { events, sample: [sample, sample] } : { events })
+    expect(dev.telemetry().voices ?? 0, `${type} voices after block ${o}`).toBeLessThanOrEqual(cap)
+    o += n
+  }
+  return { dev, l, r }
+}
+
+const overlapping = (count: number, spacing = 2): Hit[] =>
+  Array.from({ length: count }, (_, i) => ({ at: i * spacing, pitch: 60, velocity: 80, dur: 900 }))
+
+const maxDiff = (a: Float32Array, b: Float32Array): number => {
+  let m = 0
+  for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i]! - b[i]!))
+  return m
+}
+
+const voice = (order: number, level: number, releasing = false) => ({ order, level, releasing, fade: 0, fadeFrom: -1 })
+
+describe("P0 voice cap", () => {
+  test("allocator prefers release, then quietest, then oldest; fade is 3-6 ms", () => {
+    const a = new VoiceAllocator(2, FADE_FRAMES)
+    const active = voice(0, 0.8)
+    const quiet = voice(1, 0.1)
+    const releasing = voice(2, 0.7, true)
+    expect(a.steal([active, quiet, releasing])).toBe(releasing)
+    expect(releasing.fade).toBe(FADE_FRAMES)
+    expect(releasing.fadeFrom).toBe(0)
+    expect(a.stolenVoices).toBe(1)
+
+    const b = new VoiceAllocator(2, FADE_FRAMES)
+    const loud = voice(3, 0.9)
+    const quietOld = voice(4, 0.2)
+    const quietNew = voice(5, 0.2)
+    expect(b.steal([loud, quietOld, quietNew])).toBe(quietOld)
+    expect(b.steal([voice(6, 0.1)])).toBeUndefined()
+  })
+
+  propTest("500 overlapping notes never exceed the cap and stay finite", { maxRuns: 3 }, property(
+    gen.int({ min: 1, max: 16 }), maxVoices => {
+      const hits = overlapping(500)
+      for (const [type, params] of [
+        ["stock.synth", { maxVoices }],
+        ["stock.drum", { maxVoices }],
+        ["stock.sampler", { maxVoices }],
+        ["stock.multisampler", { maxVoices }],
+      ] as const) {
+        const { dev, l, r } = render(type, params, hits, 1200)
+        expect((dev.telemetry().voices ?? 0), type).toBeLessThanOrEqual(maxVoices)
+        expect(dev.telemetry().voiceSteals ?? 0, type).toBeGreaterThan(0)
+        expect(l.every(Number.isFinite), `${type} L`).toBe(true)
+        expect(r.every(Number.isFinite), `${type} R`).toBe(true)
+      }
+    }))
+
+  test("sub-cap scores are bit-identical when maxVoices never binds", () => {
+    const hits = overlapping(60, 3)
+    for (const [type, params] of [
+      ["stock.synth", {}],
+      ["stock.drum", {}],
+      ["stock.sampler", {}],
+      ["stock.multisampler", {}],
+    ] as const) {
+      const a = render(type, params, hits, 900)
+      const b = render(type, { ...params, maxVoices: 256 }, hits, 900)
+      expect(maxDiff(a.l, b.l), `${type} L`).toBe(0)
+      expect(maxDiff(a.r, b.r), `${type} R`).toBe(0)
+      expect(a.dev.telemetry().voiceSteals ?? 0).toBe(0)
+    }
+  })
+
+  test("a stolen voice fades linearly across the steal window", () => {
+    const hits: Hit[] = [
+      { at: 0, pitch: 60, velocity: 60, dur: 800 },
+      { at: 80, pitch: 60, velocity: 60, dur: 800 },
+      { at: 160, pitch: 60, velocity: 60, dur: 800 },
+    ]
+    const { l } = render("stock.synth", {
+      maxVoices: 2, waveform: "sine", attackS: 0, decayS: 0.1, sustain: 1, releaseS: 0.2, cutoffHz: 8000,
+    }, hits, 900)
+    // The third note steals the oldest equal-level voice. Its contribution falls linearly
+    // over FADE_FRAMES, so the local sample slope stays far below a hard cut.
+    let step = 0
+    for (let i = 161; i < 160 + FADE_FRAMES; i++) step = Math.max(step, Math.abs(l[i]! - l[i - 1]!))
+    expect(step).toBeLessThan(0.02)
+  })
+})

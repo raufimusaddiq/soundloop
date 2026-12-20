@@ -204,7 +204,7 @@ describe("P1-A stock.multisampler DSP", () => {
   test("registered everywhere; params and defaults", () => {
     const spec = describeStock("stock.multisampler")!
     expect(spec.kind).toBe("instrument")
-    expect(spec.params.map(p => p.name)).toEqual(["velCurve", "releaseVolDb", "roomMicDb", "width", "outputGainDb", "quality"])
+    expect(spec.params.map(p => p.name)).toEqual(["velCurve", "releaseVolDb", "roomMicDb", "width", "outputGainDb", "quality", "maxVoices"])
     expect(Object.keys(BUILTIN_PRESETS)).toEqual(["stock.keys", "stock.kit", "stock.strings", "stock.winds", "stock.brass"])
   })
   test("bit-deterministic for hermite and sinc", () => {

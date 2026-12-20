@@ -104,6 +104,58 @@ export interface Device {
 }
 type Built = Omit<Device, "setParam">
 
+/** Voice state shared by every stock polyphonic device. */
+export interface AllocatedVoice {
+  /** Monotonic trigger order: equal levels steal the oldest voice first. */
+  order: number
+  /** Latest linear output amplitude, used for quietest-first selection. */
+  level: number
+  /** True once the voice has entered its release phase. */
+  releasing: boolean
+  /** Remaining linear steal fade-out frames. */
+  fade: number
+  /** Block-relative frame the fade started; < 0 means the voice still owns its slot. */
+  fadeFrom: number
+}
+
+/** Bounded polyphony with release-first, quietest-first stealing and a short linear fade. */
+export class VoiceAllocator {
+  private steals = 0
+  constructor(readonly maxVoices: number, readonly fadeFrames: number) {}
+  get stolenVoices(): number { return this.steals }
+  activeVoices<T extends AllocatedVoice>(voices: readonly T[]): number {
+    let n = 0
+    for (const v of voices) if (v.fadeFrom < 0) n++
+    return n
+  }
+  /** Mark a victim when full; it keeps rendering until `fade` reaches zero. */
+  steal<T extends AllocatedVoice>(voices: readonly T[], eligible: (v: T) => boolean = () => true, atFrame = 0): T | undefined {
+    if (this.activeVoices(voices) < this.maxVoices) return undefined
+    let victim: T | undefined
+    for (const v of voices) {
+      if (v.fadeFrom >= 0 || !eligible(v)) continue
+      if (!victim || VoiceAllocator.better(v, victim)) victim = v
+    }
+    if (!victim) for (const v of voices) {
+      if (v.fadeFrom >= 0) continue
+      if (!victim || VoiceAllocator.better(v, victim)) victim = v
+    }
+    if (!victim) return undefined
+    victim.fade = Math.max(1, this.fadeFrames)
+    victim.fadeFrom = Math.max(0, Math.round(atFrame))
+    this.steals++
+    return victim
+  }
+  private static better<T extends AllocatedVoice>(a: T, b: T): boolean {
+    return a.releasing !== b.releasing ? a.releasing
+      : a.level !== b.level ? a.level < b.level : a.order < b.order
+  }
+}
+
+const VOICE_STEAL_FADE_MS = 6 // ponytail: fixed 3-6 ms band ceiling; parameterise if a device needs a different fade.
+const voiceCap = (p: Params, def: number): number => clamp(Math.round(num(p, "maxVoices", def)), 1, 256)
+const voiceFadeFrames = (sr: number): number => Math.max(1, Math.round((VOICE_STEAL_FADE_MS / 1000) * sr))
+
 const db = (d: number): number => 10 ** (d / 20)
 const coef = (ms: number, sr: number): number => (ms <= 0 ? 1 : 1 - Math.exp(-1000 / (ms * sr)))
 const num = (p: Params, k: string, d: number): number => (typeof p[k] === "number" ? (p[k] as number) : d)
@@ -1042,7 +1094,7 @@ const limiterDevice = (p: Params, sr: number): Built => {
   }
 }
 
-interface SynthVoice extends Gesture {
+interface SynthVoice extends Gesture, AllocatedVoice {
   start: number; age: number; life: number
   dur: number; amp: number; velNorm: number
   f0: number; fg: number; tau: number
@@ -1149,6 +1201,8 @@ const applyVoiceExpr = (v: SynthVoice, expr: NoteExpressionKind, value: number):
 
 const synthDevice = (p: Params, sr: number): Built => {
   let voices: SynthVoice[] = []
+  let order = 0
+  let voiceSteals = 0
   // Track controllers (CC1 mod wheel, CC11 expression, CC64 sustain, pitch bend) persist across blocks.
   let exprV = 1, modV = 0, sustainOn = false, bendV = 0
   let exprA = new Float64Array(0), modA = exprA, susA = exprA, bendA = exprA
@@ -1199,6 +1253,8 @@ const synthDevice = (p: Params, sr: number): Built => {
       const osc2Ratio = 2 ** (osc2Detune / 1200)
       // Sample-accurate controller timelines for this block.
       const frames = l.length
+      const fadeFrames = voiceFadeFrames(sr)
+      const allocator = new VoiceAllocator(voiceCap(p, 64), fadeFrames)
       if (exprA.length < frames) { exprA = new Float64Array(frames); modA = new Float64Array(frames); susA = new Float64Array(frames); bendA = new Float64Array(frames) }
       const ctl = (ctx.events ?? []).filter(ev => "cc" in ev || "pitchBend" in ev).sort((a, b) => a.offset - b.offset)
       for (let i = 0, k = 0; i < frames; i++) {
@@ -1278,11 +1334,15 @@ const synthDevice = (p: Params, sr: number): Built => {
           filt2R: new Biq("lp", velCut, q, 0, sr),
           velCut, lastCut: velCut, ctrlCountdown: 0,
           key: ev.pitch, tune: 0, gl: 1, gr: 1, modPhase: 0, pend: [], pi: 0,
+          order: order++, level: 0, releasing: false, fade: 0, fadeFrom: -1,
         }
         v.life = Math.max(1, v.dur + Math.max(v.rF, filterEnvAmount !== 0 ? v.fR : 0))
+        const victim = allocator.steal(voices, undefined, start)
+        if (victim) victim.life = Math.max(victim.life, victim.age + victim.fadeFrom + fadeFrames)
         voices.push(v)
         lastHz = f0
       }
+      voiceSteals += allocator.stolenVoices
       // Per-note expression (tuning, pan): applied at the note start, else timed within this block.
       for (const ev of ctx.events ?? []) {
         if (!("expr" in ev)) continue
@@ -1393,22 +1453,28 @@ const synthDevice = (p: Params, sr: number): Built => {
             rawR = Math.tanh(rawR * filterDrive) / filterDriveNorm
           }
           const fl = v.filtL.run(rawL); const fr = v.filtR.run(rawR)
+          const stealing = v.fade > 0 && i >= v.fadeFrom
+          const fadeGain = stealing ? v.fade / fadeFrames : 1
+          v.releasing = age >= v.dur
           const env = synthEnv(age, v) * v.amp * ampMod * exprA[i]! * expression(v, age)
-          l[i] += (lp24 ? v.filt2L.run(fl) : fl) * env * v.gl
-          r[i] += (lp24 ? v.filt2R.run(fr) : fr) * env * v.gr
+          v.level = env
+          l[i] += (lp24 ? v.filt2L.run(fl) : fl) * env * fadeGain * v.gl
+          r[i] += (lp24 ? v.filt2R.run(fr) : fr) * env * fadeGain * v.gr
+          if (stealing && --v.fade <= 0) break
         }
         v.age = age
         v.start = 0
         v.pend.length = 0; v.pi = 0
-        if (age < v.life) keep.push(v)
+        if (v.fade > 0) v.fadeFrom = 0
+        if (age < v.life && (v.fadeFrom < 0 || v.fade > 0)) keep.push(v)
       }
       voices = keep
     },
-    telemetry: () => ({ voices: voices.length }),
+    telemetry: () => ({ voices: voices.filter((v) => v.fadeFrom < 0).length, voiceSteals }),
   }
 }
 
-interface DrumVoice extends Gesture {
+interface DrumVoice extends Gesture, AllocatedVoice {
   start: number; age: number; life: number; f0: number; amp: number; ph: number
   mode: string; phases: Float64Array | null; tone: Biq | null; velNorm: number; noiseSeed: number
 }
@@ -1418,6 +1484,8 @@ const DRUM_CLAP_BURSTS = [0, 0.009, 0.019, 0.030]
 
 const drumDevice = (p: Params, sr: number): Built => {
   let voices: DrumVoice[] = []
+  let order = 0
+  let voiceSteals = 0
   // Seed by hit order, then advance independently of other voices' block sizes.
   let nextSeed = 7
   return {
@@ -1432,6 +1500,8 @@ const drumDevice = (p: Params, sr: number): Built => {
       const velDecay = num(p, "velDecay", 0)
       const dec = Math.max(pdF, bodyF, ndF)
       const life = Math.max(8, Math.ceil(3 * dec)) + 1
+      const fadeFrames = voiceFadeFrames(sr)
+      const allocator = new VoiceAllocator(voiceCap(p, 64), fadeFrames)
       for (const ev of ctx.events ?? []) {
         if (!isNoteEvent(ev)) continue
         const start = Math.round(ev.offset)
@@ -1452,9 +1522,13 @@ const drumDevice = (p: Params, sr: number): Built => {
           start, age, life, f0, amp: velNorm, ph: ((age * f0) / sr) % 1,
           bendCents: ev.bendCents, expression: ev.expression,
           mode, phases, tone, velNorm, noiseSeed: nextSeed,
+          order: order++, level: 0, releasing: false, fade: 0, fadeFrom: -1,
         })
+        const victim = allocator.steal(voices, undefined, start)
+        if (victim) victim.life = Math.max(victim.life, victim.age + victim.fadeFrom + fadeFrames)
         nextSeed = (nextSeed + 0x9e3779b9) >>> 0
       }
+      voiceSteals += allocator.stolenVoices
       const keep: DrumVoice[] = []
       const clapTau = Math.max(1, 0.008 * sr)
       for (const v of voices) {
@@ -1497,19 +1571,25 @@ const drumDevice = (p: Params, sr: number): Built => {
               + noiseAmt * fn * Math.exp((-3 * age) / nF)
           }
           s *= v.amp * expression(v, age)
+          const stealing = v.fade > 0 && i >= v.fadeFrom
+          const fadeGain = stealing ? v.fade / fadeFrames : 1
+          v.level = Math.abs(s)
+          s *= fadeGain
           l[i] += s; r[i] += s
+          if (stealing && --v.fade <= 0) break
         }
         v.age = age
         v.start = 0
-        if (age < v.life) keep.push(v)
+        if (v.fade > 0) v.fadeFrom = 0
+        if (age < v.life && (v.fadeFrom < 0 || v.fade > 0)) keep.push(v)
       }
       voices = keep
     },
-    telemetry: () => ({ voices: voices.length }),
+    telemetry: () => ({ voices: voices.filter((v) => v.fadeFrom < 0).length, voiceSteals }),
   }
 }
 
-interface SamplerVoice extends Gesture {
+interface SamplerVoice extends Gesture, AllocatedVoice {
   start: number; age: number; life: number; pos: number; speed: number; amp: number
   aF: number; dur: number; rF: number; dir: number; loop: boolean
   loopStart: number; loopEnd: number; startFrame: number; endFrame: number; gain: number
@@ -1518,6 +1598,8 @@ interface SamplerVoice extends Gesture {
 
 const samplerDevice = (p: Params, sr: number): Built => {
   let voices: SamplerVoice[] = []
+  let order = 0
+  let voiceSteals = 0
   return {
     id: "stock.sampler", type: "stock.sampler", params: p, latency: 0,
     process(l, r, ctx = {}) {
@@ -1535,6 +1617,8 @@ const samplerDevice = (p: Params, sr: number): Built => {
       const reverse = bool(p, "reverse", false)
       const gain = db(num(p, "gainDb", 0))
       const curve = clamp(num(p, "velocityCurve", 1), 0.01, 8)
+      const fadeFrames = voiceFadeFrames(sr)
+      const allocator = new VoiceAllocator(voiceCap(p, 64), fadeFrames)
       const n0 = voices.length
       let startFrame = 0
       let endFrame = buf ? buf.length : 0
@@ -1593,8 +1677,12 @@ const samplerDevice = (p: Params, sr: number): Built => {
           bendCents: ev.bendCents, expression: ev.expression,
           dur: Math.max(0, Math.round(ev.durationFrames)), rF, dir, loop,
           loopStart, loopEnd, startFrame, endFrame, gain, enteredLoop,
+          order: order++, level: 0, releasing: false, fade: 0, fadeFrom: -1,
         })
+        const victim = allocator.steal(voices, undefined, start)
+        if (victim) victim.life = Math.max(victim.life, victim.age + victim.fadeFrom + fadeFrames)
       }
+      voiceSteals += allocator.stolenVoices
       if (!buf || buf.length === 0) {
         for (let k = 0; k < n0; k++) voices[k]!.age += l.length // no sample this block: in-flight voices age
         voices = voices.slice(0, n0).filter((v) => v.age < v.life)
@@ -1639,17 +1727,23 @@ const samplerDevice = (p: Params, sr: number): Built => {
           const attack = v.aF > 0 ? Math.min(1, Math.min(age, v.dur) / v.aF) : 1
           const release = age < v.dur ? 1 : v.rF > 0 ? 1 - (age - v.dur) / v.rF : 0
           const g = v.amp * attack * release * v.gain * expression(v, age)
-          l[i] += (buf[idx]! * (1 - frac) + buf[next]! * frac) * g
-          r[i] += (rbuf[idx]! * (1 - frac) + rbuf[next]! * frac) * g
+          const stealing = v.fade > 0 && i >= v.fadeFrom
+          const fadeGain = stealing ? v.fade / fadeFrames : 1
+          v.releasing = age >= v.dur
+          v.level = Math.abs(g)
+          l[i] += (buf[idx]! * (1 - frac) + buf[next]! * frac) * g * fadeGain
+          r[i] += (rbuf[idx]! * (1 - frac) + rbuf[next]! * frac) * g * fadeGain
           v.pos += v.dir * v.speed * tuning(v, age)
+          if (stealing && --v.fade <= 0) break
         }
         v.age = age
         v.start = 0
-        if (age < v.life) keep.push(v)
+        if (v.fade > 0) v.fadeFrom = 0
+        if (age < v.life && (v.fadeFrom < 0 || v.fade > 0)) keep.push(v)
       }
       voices = keep
     },
-    telemetry: () => ({ voices: voices.length }),
+    telemetry: () => ({ voices: voices.filter((v) => v.fadeFrom < 0).length, voiceSteals }),
   }
 }
 
@@ -2551,7 +2645,6 @@ export function buildChokeBus(plans: ReadonlyMap<string, readonly { frame: numbe
   return bus
 }
 
-const MS_MAX_VOICES = 128
 const MS_SINC_HALF = 8
 const MS_SINC_PHASES = 512
 const sincTables = new Map<number, Float32Array>()
@@ -2567,7 +2660,7 @@ function sincTable(fcIdx: number): Float32Array {
   return t
 }
 
-interface MsVoice {
+interface MsVoice extends AllocatedVoice {
   r: LoadedRegion; note: number; pitch: number; start: number; pos: number; speed: number; gain: number; gl: number; gr: number
   baseSpeed: number; tune: number; pl: number; pr: number // tune: per-note semitones (detune/tuning expression); pl/pr: per-note pan gains
   delay: number; stage: 0 | 1 | 2 | 3 | 4 // attack, hold, decay, sustain, release
@@ -2589,6 +2682,10 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
   let voices: MsVoice[] = []
   let frame = 0
   let seq = 0
+  let order = 0
+  let voiceSteals = 0
+  const fadeFrames = voiceFadeFrames(sr)
+  let allocator = new VoiceAllocator(voiceCap(p, 128), fadeFrames)
   // Track controllers persist across blocks: CC11 expression gain, CC64 sustain pedal, pitch bend (semitones).
   let exprV = 1, bendSemi = 0, pedal = false
   const held: { pitch: number; vel: number; start: number; note: number }[] = [] // note-offs deferred by the pedal
@@ -2619,6 +2716,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       relMul: Math.exp(-9.21 / Math.max(eg.release, 0.002) / sr),
       oneShot, looping: r.loopMode === "loop_continuous" || r.loopMode === "loop_sustain",
       released: false, choke: 1, chokeStep: 0, fcIdx: Math.max(1, Math.min(32, Math.floor(32 / Math.max(1, speed)))), fl: null, fr: null,
+      order: order++, level: 0, releasing: false, fade: 0, fadeFrom: -1,
     }
     if (r.cutoff !== undefined) {
       const type = r.filType.startsWith("lpf") ? "lp" : r.filType.startsWith("hpf") ? "hp" : r.filType.startsWith("bpf") ? "bp" : "notch"
@@ -2626,7 +2724,8 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       v.fl = new Biq(type, r.cutoff, q, 0, sr); v.fr = new Biq(type, r.cutoff, q, 0, sr)
     }
     if (v.stage === 3 && sustain < 1 && dN <= 0) v.env = sustain
-    if (voices.length >= MS_MAX_VOICES) { const old = voices.find((x) => x.chokeStep === 0); if (old) { old.chokeStep = 1 / Math.max(1, 0.006 * sr) } }
+    const victim = allocator.steal(voices, (w) => w.chokeStep === 0, atFrame - frame)
+    if (victim) voiceSteals++
     voices.push(v)
   }
   const chokeBy = (group: number, atFrame: number) => {
@@ -2675,10 +2774,15 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
           sl = al; sr2 = dl === dr ? al : ar
         }
         if (v.fl) { sl = v.fl.run(sl); sr2 = v.fr!.run(sr2) }
-        let g = v.gain * v.env * v.choke * exprV
+        const stealing = v.fade > 0 && i >= v.fadeFrom
+        const fadeGain = stealing ? v.fade / fadeFrames : 1
+        v.releasing = v.released || v.stage === 4
+        v.level = Math.abs(v.gain * v.env * v.choke * exprV)
+        let g = v.gain * v.env * v.choke * exprV * fadeGain
         if (!v.looping && r.endF - v.pos < 64) g *= (r.endF - v.pos) / 64
         wl[i] += sl * g * v.gl * v.pl; wr[i] += sr2 * g * v.gr * v.pr
         v.pos += v.speed
+        if (stealing && --v.fade <= 0) break
       }
     }
   }
@@ -2690,6 +2794,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       if (wl.length < n) { wl = new Float64Array(n); wr = new Float64Array(n) }
       wl.fill(0, 0, n); wr.fill(0, 0, n)
       const quality = str(p, "quality", "hermite") === "sinc" ? 1 : 0
+      allocator = new VoiceAllocator(voiceCap(p, 128), fadeFrames)
       const ctl: { frame: number; ev: DeviceEvent }[] = []
       for (const ev of ctx.events ?? []) {
         const at = frame + Math.max(0, Math.min(n - 1, Math.round(ev.offset)))
@@ -2721,7 +2826,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       const retune = (w: MsVoice) => { w.speed = w.baseSpeed * 2 ** ((w.tune + bendSemi) / 12) }
       const release = (e: { pitch: number; vel: number; start: number; note: number }, atFrame: number) => {
         for (const w of voices) if (w.note === e.note && !w.released && !w.oneShot && w.chokeStep === 0) {
-          w.released = true; w.looping = false; w.stage = 4
+          w.released = true; w.releasing = true; w.looping = false; w.stage = 4
         }
         for (const h of trig.noteOff(e.pitch, e.vel, (atFrame - e.start) / sr)) {
           if (h.region.group > 0) chokeBy(h.region.group, atFrame)
@@ -2764,7 +2869,8 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
         else release(e, it.frame)
       }
       render(pos, n, quality)
-      voices = voices.filter((v) => v.choke > 0 && v.pos < v.r.endF + 1)
+      for (const v of voices) if (v.fade > 0) v.fadeFrom = 0
+      voices = voices.filter((v) => v.choke > 0 && v.pos < v.r.endF + 1 && (v.fadeFrom < 0 || v.fade > 0))
       // output stage: width, room mic, output gain (all per-sample recurrences)
       const width = clamp(num(p, "width", 1), 0, 2)
       const roomG = num(p, "roomMicDb", -60) <= -59.9 ? 0 : db(num(p, "roomMicDb", -60))
@@ -2782,7 +2888,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       }
       frame = end
     },
-    telemetry: () => ({ voices: voices.length }),
+    telemetry: () => ({ voices: voices.filter((v) => v.fadeFrom < 0).length, voiceSteals }),
   }
 }
 
