@@ -22,6 +22,7 @@ export interface KernelExports {
 const ADD = 0x6a, SUB = 0x6b, MUL = 0x6c, DIVU = 0x6e, SHL = 0x74, SHRU = 0x76
 const EQZ = 0x45, EQ = 0x46, LTS = 0x48, GTU = 0x4b, GEU = 0x4f, GES = 0x4e, LTU = 0x49
 const SELECT = 0x1b, TRUNC = 0x9d
+const FLUSH = 1e-25 // -500 dBFS block-end denormal flush threshold (shared by all kernels)
 
 /** Small i32/f64 stack-code helpers over Asm. Addresses are byte offsets into the heap. */
 class Gen {
@@ -258,6 +259,18 @@ function emitFdn(b: WasmBuilder, sin2pi: number): number {
     g.if(() => { g.get(WP); g.get(N); g.op(GEU) }, () => { g.i(0); g.set(WP) })
     g.inc(i)
   })
+  // block-end flush: lp states and delay-line taps below -500 dBFS become exact 0 (no subnormal tails)
+  for (const k of K) {
+    g.get(lp[k]!); a.fabs(); g.f(FLUSH); a.fcmp("<"); a.if(); g.f(0); g.set(lp[k]!); a.end()
+    g.i(0); g.set(i)
+    g.loop("fl" + k, () => { g.get(i); g.get(N); g.op(GEU) }, () => {
+      g.get(base[k]!); g.get(i); g.i(3); g.op(SHL); g.op(ADD); a.loadF64(0); g.set(t0)
+      g.get(t0); a.fabs(); g.f(FLUSH); a.fcmp("<"); a.if()
+      g.get(base[k]!); g.get(i); g.i(3); g.op(SHL); g.op(ADD); g.f(0); a.storeF64(0)
+      a.end()
+      g.inc(i)
+    })
+  }
   for (const k of K) {
     g.get(STATE); g.get(ph[k]!); a.storeF64(FDN_PHASE + k * 8)
     g.get(STATE); g.get(lp[k]!); a.storeF64(FDN_LP + k * 8)
@@ -383,6 +396,19 @@ function emitMultiband(b: WasmBuilder, nb: 3 | 4, log10: number, pow10: number):
     g.st(LP, i, () => g.get(outL)); g.st(RP, i, () => g.get(outR)); g.st(WORST, i, () => g.get(worst))
     g.inc(i)
   })
+  // block-end flush: 48 biquad delay slots (x1 x2 y1 y2) and 4 band envelope followers
+  for (let q = 0; q < 48; q++) for (let slot = 5; slot <= 8; slot++) {
+    const off = (q * 9 + slot) * 8
+    g.get(ST); a.loadF64(off); a.fabs(); g.f(FLUSH); a.fcmp("<"); a.if()
+    g.get(ST); g.f(0); a.storeF64(off)
+    a.end()
+  }
+  for (let k = 0; k < 4; k++) {
+    const off = (MB_BAND + k * 8 + 4) * 8
+    g.get(ST); a.loadF64(off); a.fabs(); g.f(FLUSH); a.fcmp("<"); a.if()
+    g.get(ST); g.f(0); a.storeF64(off)
+    a.end()
+  }
   return b.addFunc(b.typeIdx([I32, I32, I32, I32, I32, F64], []), [I32, I32, I32, I32, I32, F64], a)
 }
 

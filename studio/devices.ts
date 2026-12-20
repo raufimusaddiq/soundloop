@@ -16,6 +16,11 @@ import { Heap, Layout, FDN_GAIN, FDN_IN_M, FDN_IN_S, FDN_LEN, FDN_LP, FDN_OUT_L,
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
+export const DENORMAL_FLUSH = 1e-25 // -500 dBFS: inaudible, far below any -120 dBFS audio state
+
+/** Zero a state value that has decayed below the flush threshold; `-0` becomes `0`. */
+const flush = (v: number): number => (Math.abs(v) < DENORMAL_FLUSH ? 0 : v)
+
 export interface DeviceBuildOptions {
   binaryDigest?: string
   id?: string
@@ -388,6 +393,10 @@ class Biq {
     this.x2 = this.x1; this.x1 = x; this.y2 = this.y1; this.y1 = y
     return y
   }
+  /** Flush DF-I state below -500 dBFS; called once per block, never per sample. */
+  flushDenormals(): void {
+    this.x1 = flush(this.x1); this.x2 = flush(this.x2); this.y1 = flush(this.y1); this.y2 = flush(this.y2)
+  }
 }
 
 class Comb {
@@ -432,7 +441,7 @@ class Allpass {
   }
 }
 
-class Compressor {
+export class Compressor {
   private env = 0
   private dcl = 0
   private dcr = 0
@@ -482,6 +491,8 @@ class Compressor {
     return red
   }
   reset(): void { this.env = 0; this.dcl = 0; this.dcr = 0; this.gr = 0; this.detDb = -120 }
+  /** Flush envelope / detector DC-blocker state once per block. */
+  flushDenormals(): void { this.env = flush(this.env); this.dcl = flush(this.dcl); this.dcr = flush(this.dcr) }
 }
 
 const gainDevice = (p: Params): Built => {
@@ -720,6 +731,8 @@ const eqDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Buil
         }
         l[i] = x; r[i] = y
       }
+      for (const b of eqBiquads) b.flushDenormals()
+      for (let i = 0; i < 8; i++) dEnv[i] = flush(dEnv[i]!)
     },
     telemetry: () => ({ dynReductionDb: Math.max(...dRed) }),
   }
@@ -784,6 +797,7 @@ const compDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): Bu
         l[i] += (l[i] * g - l[i]) * mix
         r[i] += (r[i] * g - r[i]) * mix
       }
+      comp.flushDenormals()
     },
     telemetry: () => ({ gainReductionDb: comp.gr, detectorDb: comp.detDb }),
   }
@@ -868,6 +882,7 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           if (++q >= cap) q = 0
           if (++wp >= cap) wp = 0
         }
+        for (const f of [...hp, ...lp]) f.flushDenormals()
         return
       }
       for (let i = 0; i < l.length; i++) {
@@ -900,6 +915,7 @@ const delayDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
         r[i] = y * (1 - mix) + mix * dr
         if (++wp >= cap) wp = 0
       }
+      for (const f of [...hp, ...lp]) f.flushDenormals()
     },
     telemetry: () => ({ echoMs }),
   }
@@ -959,6 +975,14 @@ class FdnCore {
     this.mid.fill(0); this.side.fill(0); this.outL.fill(0); this.outR.fill(0)
   }
   dispose(): void { this.heap.dispose() }
+  /** TS-reference block-end flush matching the WASM kernel's. */
+  private flushDenormals(): void {
+    for (let j = 0; j < 8; j++) {
+      this.lp[j] = flush(this.lp[j]!)
+      const line = this.lines[j]!
+      for (let i = 0; i < line.length; i++) line[i] = flush(line[i]!)
+    }
+  }
   /** Run n <= FDN_CH samples from write position wp; returns the new write position. */
   run(n: number, wp: number, damp: number, modInc: number, modDepth: number): number {
     const k = this.heap.k
@@ -990,6 +1014,7 @@ class FdnCore {
       wp = wp + 1 >= N ? 0 : wp + 1
       this.outL[i] = wL; this.outR[i] = wR
     }
+    this.flushDenormals()
     return wp
   }
 }
@@ -1127,6 +1152,10 @@ const reverbDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
           r[o + i] = dryR * (1 - mix) + mix * (m - sd)
         }
         o += n
+      }
+      for (const f of [cut[0], cut[1], hiCut[0], hiCut[1]]) f.flushDenormals()
+      for (let c = 0; c < 2; c++) {
+        erLp[c] = flush(erLp[c]!); dcX[c] = flush(dcX[c]!); dcY[c] = flush(dcY[c]!)
       }
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 20) + num(p, "decayS", 1.5) * 1000 }),
@@ -1834,6 +1863,7 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
       }
       render(cur, l.length)
       pruneDead()
+      for (const v of voices) { v.filtL.flushDenormals(); v.filtR.flushDenormals(); v.filt2L.flushDenormals(); v.filt2R.flushDenormals() }
       frame += frames
     },
     telemetry: () => ({ voices: voices.length, voiceSteals }),
@@ -1961,6 +1991,7 @@ const drumDevice = (p: Params, sr: number): Built => {
       }
       render(cur, l.length)
       voices = voices.filter((v) => v.age < v.life)
+      for (const v of voices) v.tone?.flushDenormals()
       frame += l.length
     },
     telemetry: () => ({ voices: voices.length, voiceSteals }),
@@ -2662,6 +2693,7 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
           inL.fill(0); inR.fill(0)
         }
       }
+      for (const f of [...hp, ...lp]) f.flushDenormals()
     },
     telemetry: () => ({ tailMs: num(p, "preDelayMs", 10) + irFrames * 1000 / sr, peak }),
     dispose: () => conv.dispose(),
@@ -2780,6 +2812,7 @@ const filterDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
         lfoPh += rate / sr
         if (lfoPh >= 1) lfoPh -= Math.floor(lfoPh)
       }
+      for (const b of [bL[0]!, bL[1]!, bR[0]!, bR[1]!]) b.flushDenormals()
     },
     telemetry: () => ({}),
   }
@@ -2890,6 +2923,7 @@ class Lr4 {
   /** low + high of the same input: LR4 sums to an all-pass (flat magnitude). */
   allpass(x: number): number { return this.low(x) + this.high(x) }
   reset(): void { for (const f of [...this.lo, ...this.hi]) f.reset() }
+  flushDenormals(): void { for (const f of [...this.lo, ...this.hi]) f.flushDenormals() }
 }
 
 const MB_CH = 512 // frames per multiband kernel call
@@ -3026,6 +3060,11 @@ const multibandDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
           meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, worst)
         worst = 0
       }
+      for (let c = 0; c < 2; c++) for (let j = 0; j < 3; j++) {
+        xo[c]![j]!.flushDenormals()
+        for (let i = 0; i < 3; i++) ap[c]![i]![j]!.flushDenormals()
+      }
+      for (const comp of comps) comp.flushDenormals()
     },
     telemetry: () => ({ gainReductionDb: Math.max(...red), band1Db: red[0]!, band2Db: red[1]!, band3Db: red[2]!, band4Db: red[3]! }),
     dispose: () => mbCore.dispose(),
@@ -3062,6 +3101,7 @@ const deesserDevice = (p: Params, sr: number): Built => {
         const meter = ctx.meter
         if (meter && i >= meter.from && i < meter.until) meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, gr)
       }
+      bp[0].flushDenormals(); bp[1].flushDenormals(); env = flush(env)
     },
     telemetry: () => ({ gainReductionDb: gr }),
   }
@@ -3092,6 +3132,7 @@ const transientDevice = (p: Params, sr: number): Built => {
         const meter = ctx.meter
         if (meter && i >= meter.from && i < meter.until) meter.values.gainReductionDb = Math.max(meter.values.gainReductionDb ?? 0, -gDb)
       }
+      eF = flush(eF); eS = flush(eS)
     },
     telemetry: () => ({ gainDb: gDb }),
   }
