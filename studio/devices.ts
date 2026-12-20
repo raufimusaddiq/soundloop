@@ -192,6 +192,15 @@ const str = (p: Params, k: string, d: string): string => (typeof p[k] === "strin
 const bool = (p: Params, k: string, d: boolean): boolean =>
   (typeof p[k] === "boolean" ? (p[k] as boolean) : typeof p[k] === "number" ? p[k] !== 0 : d)
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
+/** Normalized tanh drive with a unity small-signal crossfade over 0..3 dB:
+ *  0 dB is exact unity bypass, >=3 dB keeps the legacy normalized tanh curve. */
+const driveSat = (x: number, drive: number, norm: number, driveDb: number): number => {
+  if (!(driveDb > 0)) return x
+  const y = Math.tanh(x * drive) / norm
+  if (driveDb >= 3) return y
+  const t = driveDb / 3
+  return x + (y - x) * (t * t * (3 - 2 * t)) // ponytail: fixed 3 dB blend; widen if low-drive tone needs more range
+}
 
 /** Deterministic parameter smoother: linear ramp to target over `frames` samples
  *  with exact snap on completion. Retargeting mid-ramp restarts from the current
@@ -1731,8 +1740,8 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
           }
           rawL *= unisonNorm; rawR *= unisonNorm
           if (filterDriveDb > 0) {
-            rawL = Math.tanh(rawL * filterDrive) / filterDriveNorm
-            rawR = Math.tanh(rawR * filterDrive) / filterDriveNorm
+            rawL = driveSat(rawL, filterDrive, filterDriveNorm, filterDriveDb)
+            rawR = driveSat(rawR, filterDrive, filterDriveNorm, filterDriveDb)
           }
           const fl = v.filtL.run(rawL); const fr = v.filtR.run(rawR)
           v.releasing = age >= v.dur
@@ -2284,8 +2293,8 @@ const tapeDevice = (p: Params, sr: number, options?: DeviceBuildOptions): Built 
       for (let i = 0; i < l.length; i++) {
         let xL = l[i]!; let xR = r[i]!
         if (driveDb > 0) {
-          xL = Math.tanh(xL * drive) / norm
-          xR = Math.tanh(xR * drive) / norm
+          xL = driveSat(xL, drive, norm, driveDb)
+          xR = driveSat(xR, drive, norm, driveDb)
         }
         if (idle) {
           // Keep delay history/phase coherent for later automation, but output without the fixed delay.
@@ -2593,10 +2602,20 @@ const convolverDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}
     const apply = (src: Float64Array): Float64Array => {
       const out = new Float64Array(Math.min(target, src.length))
       for (let i = 0; i < out.length; i++) out[i] = src[i]!
+      const trimmed = out.length < src.length
+      const fadeLen = trimmed ? Math.max(1, Math.round(out.length * 0.2)) : 0
+      const expK = trimmed ? 3 * (1 / trim - 1) : 0
+      const fade = (i: number): number => {
+        const k = i - (out.length - fadeLen)
+        if (k < 0) return 1
+        return 0.5 * (1 + Math.cos(Math.PI * (fadeLen <= 1 ? 1 : k / (fadeLen - 1))))
+      }
+      if (trimmed) for (let i = 0; i < out.length; i++) out[i] = out[i]! * Math.exp((-expK * i) / out.length) * fade(i)
       let e = 0; for (let i = 0; i < out.length; i++) e += out[i]! * out[i]!
       const n = e > 0 ? 1 / Math.sqrt(e) : 0
       let sum = 0; for (let i = 0; i < out.length; i++) { out[i] = out[i]! * n; sum += out[i]! }
       const m = sum / out.length; for (let i = 0; i < out.length; i++) out[i] -= m
+      if (trimmed) for (let i = out.length - fadeLen; i < out.length; i++) out[i] = out[i]! * fade(i)
       return out
     }
     irL = apply(irL as Float64Array); irR = apply(irR as Float64Array); irFrames = irL.length
@@ -2762,8 +2781,8 @@ const filterDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): 
         if (driveDb > 0) {
           const drive = db(driveDb)
           const driveNorm = Math.tanh(Math.min(drive, 4))
-          xL = Math.tanh(xL * drive) / driveNorm
-          xR = Math.tanh(xR * drive) / driveNorm
+          xL = driveSat(xL, drive, driveNorm, driveDb)
+          xR = driveSat(xR, drive, driveNorm, driveDb)
         }
         const lfo = depth > 0 ? Math.sin(2 * Math.PI * lfoPh) : 0
         const cut = clamp(cutoff * 2 ** (depth * lfo), 20, sr * 0.49)
@@ -3164,7 +3183,55 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
   const roomTaps = ROOM_TAPS.map(([s, g, ch]) => ({ d: Math.round(s * sr), g, ch }))
   let wl = new Float64Array(0), wr = new Float64Array(0)
 
-  const startVoice = (r: LoadedRegion, note: number, pitch: number, vel: number, gain: number, atFrame: number, releaseTrigger: boolean) => {
+  const sampleVoice = (v: MsVoice, quality: number): [number, number] => {
+    const { r } = v
+    const [dl, dr] = r.data
+    const len = r.loopEndF - r.loopStartF
+    const idx = Math.floor(v.pos), x = v.pos - idx
+    const wrap = v.looping && len > 1
+    const tap = (buf: Float32Array, k: number): number => {
+      if (k >= r.endF || (wrap && k >= r.loopEndF)) { if (wrap) k = r.loopStartF + ((k - r.loopStartF) % len); else return 0 }
+      return k < 0 ? 0 : buf[k]!
+    }
+    let sl: number, sr2: number
+    if (quality === 0) {
+      const hermite = (buf: Float32Array): number => {
+        const ym = tap(buf, idx - 1), y0 = tap(buf, idx), y1 = tap(buf, idx + 1), y2 = tap(buf, idx + 2)
+        const c1 = 0.5 * (y1 - ym), c2 = ym - 2.5 * y0 + 2 * y1 - 0.5 * y2, c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
+        return ((c3 * x + c2) * x + c1) * x + y0
+      }
+      sl = hermite(dl); sr2 = dl === dr ? sl : hermite(dr)
+    } else {
+      const t = sincTable(v.fcIdx), base = Math.round(x * MS_SINC_PHASES) * 2 * MS_SINC_HALF
+      let al = 0, ar = 0
+      for (let k = 0; k < 2 * MS_SINC_HALF; k++) {
+        const w = t[base + k]!, j = idx + k + 1 - MS_SINC_HALF
+        al += tap(dl, j) * w
+        if (dl !== dr) ar += tap(dr, j) * w
+      }
+      sl = al; sr2 = dl === dr ? al : ar
+    }
+    if (v.fl) { sl = v.fl.run(sl); sr2 = v.fr!.run(sr2) }
+    return [sl, sr2]
+  }
+  const advanceVoice = (v: MsVoice, frames: number, quality: number): void => {
+    const { r } = v
+    const len = r.loopEndF - r.loopStartF
+    for (let k = 0; k < frames; k++) {
+      if (v.delay > 0) { v.delay--; continue }
+      const eg = r.ampeg
+      if (v.stage === 0) { v.env += (1.0067 - v.env) * v.aC; if (v.env >= 1) { v.env = 1; v.stage = eg.hold > 0 ? 1 : eg.decay > 0 && eg.sustain < 1 ? 2 : 3; if (v.stage === 3) v.env = eg.sustain } }
+      else if (v.stage === 1) { if (--v.hold <= 0) v.stage = eg.decay > 0 && eg.sustain < 1 ? 2 : 3; if (v.stage === 3) v.env = eg.sustain }
+      else if (v.stage === 2) { v.env += (eg.sustain - v.env) * v.dC; if (v.env - eg.sustain < 1e-4) { v.env = eg.sustain; v.stage = 3 } }
+      else if (v.stage === 4) { v.env *= v.relMul; if (v.env < 1e-4) { v.choke = 0; break } }
+      if (v.chokeStep > 0) { v.choke -= v.chokeStep; if (v.choke <= 0) { v.choke = 0; break } }
+      if (v.looping && len > 1 && v.pos >= r.loopEndF) v.pos -= len * Math.ceil((v.pos - r.loopEndF + 1) / len)
+      if (v.pos >= r.endF) { v.choke = 0; break }
+      sampleVoice(v, quality)
+      v.pos += v.speed
+    }
+  }
+  const startVoice = (r: LoadedRegion, note: number, pitch: number, vel: number, gain: number, atFrame: number, releaseTrigger: boolean, quality: number, offFrames?: number) => {
     const cents = (pitch - r.keycenter) * r.keytrack + r.tune + r.transpose * 100
     const speed = 2 ** (cents / 1200)
     const velNorm = vel / 127
@@ -3192,6 +3259,17 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       v.fl = new Biq(type, r.cutoff, q, 0, sr); v.fr = new Biq(type, r.cutoff, q, 0, sr)
     }
     if (v.stage === 3 && sustain < 1 && dN <= 0) v.env = sustain
+    // A note may have started in an earlier block (negative offset): advance its
+    // sample position/envelope/filter to the current block start like stock.synth.
+    const preroll = frame - atFrame
+    if (preroll > 0) {
+      if (!oneShot && offFrames !== undefined && atFrame + offFrames <= frame) {
+        const before = Math.min(preroll, Math.max(0, Math.round(offFrames)))
+        advanceVoice(v, before, quality)
+        v.released = true; v.releasing = true; v.looping = false; v.stage = 4
+        advanceVoice(v, preroll - before, quality)
+      } else advanceVoice(v, preroll, quality)
+    }
     const victim = allocator.steal(voices, (w) => w.chokeStep === 0, atFrame)
     if (victim) {
       declick.fold(victim.lastL, victim.lastR, atFrame)
@@ -3208,7 +3286,6 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
     for (let i = a; i < b; i++) declick.apply(frame, i, wl, wr)
     for (const v of voices) {
       const { r } = v
-      const [dl, dr] = r.data
       const len = r.loopEndF - r.loopStartF
       for (let i = a; i < b; i++) {
         if (v.delay > 0) { v.delay--; continue }
@@ -3222,31 +3299,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
         // looping
         if (v.looping && len > 1 && v.pos >= r.loopEndF) v.pos -= len * Math.ceil((v.pos - r.loopEndF + 1) / len)
         if (v.pos >= r.endF) { v.choke = 0; break }
-        const idx = Math.floor(v.pos), x = v.pos - idx
-        const wrap = v.looping && len > 1
-        const tap = (buf: Float32Array, k: number): number => {
-          if (k >= r.endF || (wrap && k >= r.loopEndF)) { if (wrap) k = r.loopStartF + ((k - r.loopStartF) % len); else return 0 }
-          return k < 0 ? 0 : buf[k]!
-        }
-        let sl: number, sr2: number
-        if (quality === 0) {
-          const hermite = (buf: Float32Array): number => {
-            const ym = tap(buf, idx - 1), y0 = tap(buf, idx), y1 = tap(buf, idx + 1), y2 = tap(buf, idx + 2)
-            const c1 = 0.5 * (y1 - ym), c2 = ym - 2.5 * y0 + 2 * y1 - 0.5 * y2, c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
-            return ((c3 * x + c2) * x + c1) * x + y0
-          }
-          sl = hermite(dl); sr2 = dl === dr ? sl : hermite(dr)
-        } else {
-          const t = sincTable(v.fcIdx), base = Math.round(x * MS_SINC_PHASES) * 2 * MS_SINC_HALF
-          let al = 0, ar = 0
-          for (let k = 0; k < 2 * MS_SINC_HALF; k++) {
-            const w = t[base + k]!, j = idx + k + 1 - MS_SINC_HALF
-            al += tap(dl, j) * w
-            if (dl !== dr) ar += tap(dr, j) * w
-          }
-          sl = al; sr2 = dl === dr ? al : ar
-        }
-        if (v.fl) { sl = v.fl.run(sl); sr2 = v.fr!.run(sr2) }
+        const [sl, sr2] = sampleVoice(v, quality)
         v.releasing = v.released || v.stage === 4
         v.level = Math.abs(v.gain * v.env * v.choke * exprV)
         let g = v.gain * v.env * v.choke * exprV
@@ -3277,7 +3330,8 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
       allocator = new VoiceAllocator(voiceCap(p, 128))
       const ctl: { frame: number; ev: DeviceEvent }[] = []
       for (const ev of ctx.events ?? []) {
-        const at = frame + Math.max(0, Math.min(n - 1, Math.round(ev.offset)))
+        const offF = Math.round(ev.offset)
+        const at = frame + (isNoteEvent(ev) ? Math.min(n - 1, offF) : Math.max(0, Math.min(n - 1, offF)))
         if (!isNoteEvent(ev)) { ctl.push({ frame: at, ev }); continue }
         const dur = Math.max(0, Math.round(ev.durationFrames))
         const note = seq++
@@ -3310,7 +3364,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
         }
         for (const h of trig.noteOff(e.pitch, e.vel, (atFrame - e.start) / sr)) {
           if (h.region.group > 0) chokeBy(h.region.group, atFrame)
-          startVoice(h.region, e.note, e.pitch, e.vel, h.gain, atFrame, true)
+          startVoice(h.region, e.note, e.pitch, e.vel, h.gain, atFrame, true, quality)
         }
       }
       let pos = 0
@@ -3343,7 +3397,7 @@ const multisamplerDevice = (p: Params, sr: number, o: DeviceBuildOptions = {}): 
           if (e.art) trig.articulate(e.art)
           for (const h of trig.noteOn(e.pitch, e.vel)) {
             if (h.region.group > 0) chokeBy(h.region.group, it.frame)
-            startVoice(h.region, e.note, e.pitch, e.vel, h.gain, it.frame, false)
+            startVoice(h.region, e.note, e.pitch, e.vel, h.gain, it.frame, false, quality, e.dur)
           }
         } else if (pedal) held.push(e)
         else release(e, it.frame)
