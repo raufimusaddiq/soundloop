@@ -1,6 +1,7 @@
 import { analyzeTapMetrics } from "./bounce.ts"
 import type { Score } from "./types.ts"
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { MONO_TONE_METHOD, MonoToneMeter, monoTones } from "./mono-tones.ts"
 import { translation, translationAsync } from "./listening.ts"
 import { masteringEvidence } from "./mastering.ts"
@@ -11,7 +12,7 @@ import { integrity } from "./lab.ts"
 const tone = (sr: number, hz: number, amplitude = .25) =>
   Float32Array.from({ length: sr }, (_, i) => amplitude * Math.sin(2 * Math.PI * hz * i / sr))
 
-test("persistent mono peaks recover RMS, frequency and offsets across streaming boundaries", () => {
+exampleTest("persistent mono peaks recover RMS, frequency and offsets across streaming boundaries", () => {
   for (const sr of [8000, 44100, 48000, 96000, 192000]) {
     const x = tone(sr, 1318.51)
     const whole = monoTones([x], sr, sr)
@@ -30,7 +31,7 @@ test("persistent mono peaks recover RMS, frequency and offsets across streaming 
   }
 })
 
-test("silence, opposite channels, short input and an isolated attack do not establish persistence", () => {
+exampleTest("silence, opposite channels, short input and an isolated attack do not establish persistence", () => {
   const sr = 48000, x = tone(sr, 1850)
   const click = new Float32Array(sr)
   click[6200] = 1
@@ -41,7 +42,7 @@ test("silence, opposite channels, short input and an isolated attack do not esta
   }
 })
 
-test("a short exposed note in a long mix is localized even when filtered loss passes", () => {
+exampleTest("a short exposed note in a long mix is localized even when filtered loss passes", () => {
   const sr = 48000, x = new Float32Array(sr * 10)
   x.set(tone(sr, 2200).subarray(0, sr / 2), 8 * sr - 12000)
   const t = translation([x], sr, 0, x.length)
@@ -55,7 +56,7 @@ test("a short exposed note in a long mix is localized even when filtered loss pa
   expect(finding?.priority).toBe("context")
 })
 
-test("mastering reports absolute pre/post levels without inferring a limiter fault", () => {
+exampleTest("mastering reports absolute pre/post levels without inferring a limiter fault", () => {
   const sr = 48000
   const m = masteringEvidence([tone(sr, 1175, .08)], [tone(sr, 1175, .24)], sr, "lim", {}, [], 1)
   expect(m.monoTones.premaster.evidence.status).toBe("pass")
@@ -63,7 +64,7 @@ test("mastering reports absolute pre/post levels without inferring a limiter fau
   expect(m.advisory).toBe(true)
 })
 
-test("vibrato crossing a bin is tracked; sub-bass is excluded", () => {
+exampleTest("vibrato crossing a bin is tracked; sub-bass is excluded", () => {
   const sr = 48000
   const vibrato = Float32Array.from({ length: sr }, (_, i) =>
     .25 * Math.sin(2 * Math.PI * 1177.73 * i / sr + .9 * Math.sin(2 * Math.PI * 5 * i / sr)))
@@ -71,7 +72,7 @@ test("vibrato crossing a bin is tracked; sub-bass is excluded", () => {
   expect(monoTones([tone(sr, 55)], sr).evidence.status).not.toBe("warn")
 })
 
-test("filtered phone peaks exclude lead-in, retain the WAV origin and span internal chunks", () => {
+exampleTest("filtered phone peaks exclude lead-in, retain the WAV origin and span internal chunks", () => {
   const sr = 48000, x = new Float32Array(sr * 10)
   x[0] = .9
   x.set(tone(sr, 1318).subarray(0, sr / 2), sr * 8.75)
@@ -86,7 +87,7 @@ test("filtered phone peaks exclude lead-in, retain the WAV origin and span inter
   expect(silence.crestDb).toBeNull()
 })
 
-test("detailed profiles measure both channels after filtering, independently of mono cancellation", () => {
+exampleTest("detailed profiles measure both channels after filtering, independently of mono cancellation", () => {
   const sr = 48000, x = tone(sr, 1500)
   const t = translation([x, x.map(v => -v)], sr, 0, sr, true)
   for (const p of t.profiles) {
@@ -103,7 +104,7 @@ test("detailed profiles measure both channels after filtering, independently of 
   }
 })
 
-test("default translation is light and runs one mono tone analysis reused by original", () => {
+exampleTest("default translation is light and runs one mono tone analysis reused by original", () => {
   const sr = 48000, x = tone(sr, 1500)
   const t = translation([x, x], sr, 0, sr)
   expect(t.monoToneMethod).toBe(MONO_TONE_METHOD)
@@ -124,7 +125,7 @@ test("default translation is light and runs one mono tone analysis reused by ori
   }
 })
 
-test("detailed stereo profiles expose channel tones for hard-panned sources", () => {
+exampleTest("detailed stereo profiles expose channel tones for hard-panned sources", () => {
   const sr = 48000, x = tone(sr, 1500)
   const input = [x, new Float32Array(sr)]
   const laptop = translation(input, sr, 0, sr, true).profiles.find(p => p.name === "laptop")!
@@ -137,7 +138,7 @@ test("detailed stereo profiles expose channel tones for hard-panned sources", ()
   expect(original.monoTones!.channels!.right.peaks).toEqual([])
 })
 
-test("mix tone measurements are opt-in and use absolute frames for partial renders", async () => {
+exampleTest("mix tone measurements are opt-in and use absolute frames for partial renders", async () => {
   const score: Score = {
     version: 1, bpm: 120, patterns: [{ id: "p", length: 3840, notes: [{ id: "n", pitch: 60, velocity: 80, at: 0, duration: 3000 }] }],
     tracks: [{ id: "lead", name: "Lead", clips: [{ pattern: "p", at: 0, repeats: 1, transpose: 0 }] }],
@@ -157,7 +158,7 @@ test("mix tone measurements are opt-in and use absolute frames for partial rende
   }
 })
 
-test("detailed review surfaces hard-panned and intermittent cues as context", () => {
+exampleTest("detailed review surfaces hard-panned and intermittent cues as context", () => {
   const sr = 48000, left = tone(sr, 1500), right = new Float32Array(sr)
   const ch = [left, right]
   const review = () => findings(inspect(ch), integrity(ch, sr), translation(ch, sr, 0, sr, true), [], [])
@@ -170,7 +171,7 @@ test("detailed review surfaces hard-panned and intermittent cues as context", ()
   expect(short?.observation).toContain("Intermittent")
 })
 
-test("chunked host translation yields and matches synchronous DSP at an eight-second boundary", async () => {
+exampleTest("chunked host translation yields and matches synchronous DSP at an eight-second boundary", async () => {
   const sr = 8000, x = new Float32Array(9 * sr)
   x.set(tone(sr, 1500).subarray(0, sr / 2), sr * 7.75)
   const expected = translation([x], sr, 0, x.length, true)

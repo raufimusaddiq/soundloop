@@ -1,5 +1,6 @@
 // Focused checklist for studio/soundfont.ts synthetic SF2/SF3 fixtures.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { soundFontInstrument, soundFontPresets } from "./soundfont.ts"
 import { decodeAudio, loadInstrument, parseSfz } from "./sfz.ts"
 import { wavInfo } from "./wav.ts"
@@ -168,8 +169,8 @@ function basicSpec(zones: ZoneSpec[]): BankSpec {
 }
 
 
-describe("soundfont round2 blockers", () => {
-  test("warns once per unsupported nonzero generator in the selected preset only", async () => {
+describe("SoundFont generators and sample decoding", () => {
+  exampleTest("warns once per unsupported nonzero generator in the selected preset only", async () => {
     const modLfoToPitch = 5, vibLfoToPitch = 6, modEnvToPitch = 7, modLfoToVolume = 13
     const modEnvToFilterFc = 11, chorusEffectsSend = 15
     const spec: BankSpec = {
@@ -203,7 +204,7 @@ describe("soundfont round2 blockers", () => {
     expect(unsupported.some((w) => w.includes("chorusEffectsSend") || w.includes("modLfoToPitch"))).toBe(false)
   })
 
-  test("local offset generators override global fine/coarse independently and preset adds", async () => {
+  exampleTest("local offset generators override global fine/coarse independently and preset adds", async () => {
     const frames = 33000
     const pcm = new Array<number>(frames).fill(0)
     pcm[6] = 123; pcm[32774] = 234
@@ -261,7 +262,7 @@ describe("soundfont round2 blockers", () => {
     expect(Math.round(wav1.channels[0]![1]! * 32768)).toBe(234)
   })
 
-  test("accepts padded sm24 for odd sample count and ignores true mismatch with warning", async () => {
+  exampleTest("accepts padded sm24 for odd sample count and ignores true mismatch with warning", async () => {
     const padded = buildBank({
       samples: [{ name: "odd", pcm: [1, -2, 3], sm24: new Uint8Array([0x34, 0x99, 0x77, 0x00]), sampleRate: 8000 }],
       instruments: [{ zones: [{ gens: [[G.sampleID, 0]] }] }],
@@ -297,7 +298,7 @@ const findAscii = (bytes: Uint8Array, id: string): number => {
 }
 
 describe("soundfont SF2 extraction", () => {
-  test("lists presets sorted and selects bank/program", async () => {
+  exampleTest("lists presets sorted and selects bank/program", async () => {
     const spec = basicSpec([{ gens: [[G.sampleID, 0]] }])
     spec.presets = [
       { name: "Violin", bank: 0, program: 40, zones: [{ gens: [[G.instrument, 0]] }] },
@@ -323,7 +324,7 @@ describe("soundfont SF2 extraction", () => {
     await expect(soundFontInstrument(bytes, 0, 1.5)).rejects.toThrow(/program/)
   })
 
-  test("honours regions, pitch, filters, loops, envelopes, velocity and merging", async () => {
+  exampleTest("honours regions, pitch, filters, loops, envelopes, velocity and merging", async () => {
     const bytes = buildBank({
       samples: [{
         name: "rich", pcm: [0, 1000, -1000, 2000, -2000, 3000, -3000, 0], sampleRate: 8000,
@@ -393,7 +394,7 @@ describe("soundfont SF2 extraction", () => {
     expect(loaded.regions[0]!.data[0][7]).toBeCloseTo(0, 6)
   })
 
-  test("applies global zones, sample offsets, sustain loops and 24-bit sm24", async () => {
+  exampleTest("applies global zones, sample offsets, sustain loops and 24-bit sm24", async () => {
     const pcm = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
     const bytes = buildBank({
       samples: [{ name: "off", pcm, sampleRate: 8000, originalPitch: 64, loops: { start: 3, end: 7 } }],
@@ -445,7 +446,7 @@ describe("soundfont SF2 extraction", () => {
     expect(Array.from(waveBytes.subarray(44, 50))).toEqual([0x34, 0x01, 0x00, 0x99, 0xfe, 0xff])
   })
 
-  test("warns and skips invalid offset regions; duplicate preset picks first with warning", async () => {
+  exampleTest("warns and skips invalid offset regions; duplicate preset picks first with warning", async () => {
     const spec = basicSpec([])
     spec.instruments = [{
       zones: [
@@ -470,7 +471,7 @@ describe("soundfont SF2 extraction", () => {
 })
 
 describe("soundfont validation and bounds", () => {
-  test("rejects malformed RIFF, lengths, hydra and references", async () => {
+  exampleTest("rejects malformed RIFF, lengths, hydra and references", async () => {
     const good = buildBank(basicSpec([{ gens: [[G.sampleID, 0]] }]))
     const badArray = new Uint8Array(10)
     expect(() => soundFontPresets(badArray)).toThrow(/truncated RIFF/)
@@ -500,7 +501,7 @@ describe("soundfont validation and bounds", () => {
     expect(() => soundFontPresets(nonMono)).toThrow(/monotonic|first bag/)
   })
 
-  test("rejects invalid generator references/ranges and sample bounds", async () => {
+  exampleTest("rejects invalid generator references/ranges and sample bounds", async () => {
     const badRef = buildBank({
       samples: [{ pcm: [1, 2, 3, 4] }],
       instruments: [{ zones: [{ gens: [[G.sampleID, 5]] }] }],
@@ -533,7 +534,7 @@ describe("soundfont validation and bounds", () => {
     await expect(soundFontInstrument(zeroRate, 0, 0)).rejects.toThrow(/sample rate/)
   })
 
-  test("rejects region expansion bombs before extracting samples", async () => {
+  exampleTest("rejects region expansion bombs before extracting samples", async () => {
     const sampleZones: ZoneSpec[] = Array.from({ length: 65 }, () => ({ gens: [[G.sampleID, 0]] as Gen[] }))
     const presetZones: ZoneSpec[] = Array.from({ length: 65 }, () => ({ gens: [[G.instrument, 0]] as Gen[] }))
     const bytes = buildBank({
@@ -544,7 +545,7 @@ describe("soundfont validation and bounds", () => {
     await expect(soundFontInstrument(bytes, 0, 0)).rejects.toThrow(/region expansion exceeds limit/)
   })
 
-  test("rejects compressed samples with missing/broken Ogg and remote ffmpeg paths", async () => {
+  exampleTest("rejects compressed samples with missing/broken Ogg and remote ffmpeg paths", async () => {
     const noMagic = buildBank({
       samples: [{ ogg: ascii("NOPE...."), sampleType: 0x0010, sampleRate: 8000 }],
       instruments: [{ zones: [{ gens: [[G.sampleID, 0]] }] }],
@@ -570,7 +571,7 @@ describe("soundfont validation and bounds", () => {
 })
 
 describe("soundfont SF3 Ogg decode", () => {
-  test("decodes embedded Ogg Vorbis through bounded ffmpeg stdin/stdout", async () => {
+  exampleTest("decodes embedded Ogg Vorbis through bounded ffmpeg stdin/stdout", async () => {
     if (!Bun.which("ffmpeg")) return
     const frames = 800, rate = 8000
     const signal = new Float32Array(frames)

@@ -2,7 +2,8 @@
 // source it resolves to when a device is committed, so revisions, frozen chains, presets and cached stems do not
 // follow later changes to the patch library. Revisions written before this are immutable: they keep their
 // reference, still open, validate and render, and their stem identity follows the text the reference resolves to.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import { createHash } from "node:crypto"
@@ -88,7 +89,7 @@ describe("committing a device pins the built-in it names", () => {
       expect(new Set(heads).size).toBe(1)
     }))
 
-  test("project creation pins the devices of the initial score; params, chain and ids are untouched", () => {
+  exampleTest("project creation pins the devices of the initial score; params, chain and ids are untouched", () => {
     const params = Object.fromEntries(describeDsl(getPatch("rhodes_tine").source).params.map((q) => [q.name, q.default]))
     const base = scoreWith([{ ...legacyDevice("prefixed"), params }])
     const p = Project.create(dirOf(), { ...base, devices: [...base.devices!, legacyDevice("bare", "organ", "o")] }) // "o" is detached
@@ -98,7 +99,7 @@ describe("committing a device pins the built-in it names", () => {
     expect(s.chains).toEqual([{ id: "c", owner: "lead", order: ["d"] }])
   })
 
-  test("inline source, stock devices and tables are never rewritten; precedence matches rendering (patch wins)", () => {
+  exampleTest("inline source, stock devices and tables are never rewritten; precedence matches rendering (patch wins)", () => {
     const inline: Device = { id: "i", type: "dsl", params: {}, source: UPDATED }
     const stock: Device = { id: "g", type: "stock.gain", params: { trimDb: -3 } }
     expect(pinPatchRef(inline)).toBe(inline)
@@ -111,7 +112,7 @@ describe("committing a device pins the built-in it names", () => {
     expect(tabled.tables).toEqual({ wt: "builtin:analog_morph" })
   })
 
-  test("an unknown built-in is rejected as before: head unmoved, the same message, no pinning", () => {
+  exampleTest("an unknown built-in is rejected as before: head unmoved, the same message, no pinning", () => {
     const p = Project.create(dirOf(), scoreWith())
     const head = p.head()
     for (const [how, name] of [["patch", "nope_nope"], ["prefixed", "nope_nope"]] as const) {
@@ -124,7 +125,7 @@ describe("committing a device pins the built-in it names", () => {
     expect(p.head()).toBe(head)
   })
 
-  test("re-sending a pinned device is a no-op, a replayed request id returns the same revision, a stale base is refused", () => {
+  exampleTest("re-sending a pinned device is a no-op, a replayed request id returns the same revision, a stale base is refused", () => {
     const p = Project.create(dirOf(), scoreWith())
     const base = p.head()
     const first = p.edit({ base, requestId: "a", replace: [entity(legacyDevice("prefixed"))] })
@@ -135,7 +136,7 @@ describe("committing a device pins the built-in it names", () => {
     expect(thrown(() => p.edit({ base, requestId: "d", replace: [entity(legacyDevice())] })).code).toBe("STALE_REVISION")
   })
 
-  test("a saved preset carries the exact source of a legacy reference", () => {
+  exampleTest("a saved preset carries the exact source of a legacy reference", () => {
     const presets = dirOf()
     const legacy = legacyProject(scoreWith([{ ...legacyDevice("patch"), source: UPDATED }])) // patch wins over source when rendering
     const saved = savePreset(legacy, presets, "d", "keys")
@@ -144,7 +145,7 @@ describe("committing a device pins the built-in it names", () => {
     expect(loadPreset(presets, "keys").device.source).toBe(saved.device.source)
   })
 
-  test("applying a preset written with a reference commits the exact source", () => {
+  exampleTest("applying a preset written with a reference commits the exact source", () => {
     const presets = dirOf()
     const device = { type: "dsl", params: {}, patch: "rhodes_tine" }
     writeFileSync(join(presets, "old.json"), JSON.stringify({ format: 1, name: "old", digest: sha(canonical(device)), device }))
@@ -157,7 +158,7 @@ describe("committing a device pins the built-in it names", () => {
 })
 
 describe("a committed device does not follow the built-in library", () => {
-  test("pinned: sound is stable; legacy reference: follows the library, and its stem keys and warm cache follow it too", async () => {
+  exampleTest("pinned: sound is stable; legacy reference: follows the library, and its stem keys and warm cache follow it too", async () => {
     const pinned = Project.create(dirOf(), scoreWith([legacyDevice("patch")])).read()
     const legacy = legacyProject(scoreWith([legacyDevice("patch")])).read()
     expect(pinned.devices![0]!.patch).toBeUndefined()
@@ -197,7 +198,7 @@ describe("a committed device does not follow the built-in library", () => {
       expect(keysOf(ref).get("lead")).toBe(refBefore.get("lead")) // restored library, same identity
     }))
 
-  test("a reference to a removed built-in has a stable, unresolvable identity instead of throwing", () => {
+  exampleTest("a reference to a removed built-in has a stable, unresolvable identity instead of throwing", () => {
     const restore = overridePatchForTests("organ", undefined)
     try {
       const keys = keysOf(scoreWith([legacyDevice("patch", "organ")]))
@@ -205,7 +206,7 @@ describe("a committed device does not follow the built-in library", () => {
     } finally { restore() }
   })
 
-  test("legacy projects open, edit and bundle untouched; only writing the device again pins it", async () => {
+  exampleTest("legacy projects open, edit and bundle untouched; only writing the device again pins it", async () => {
     const p = legacyProject(scoreWith([legacyDevice("prefixed")]))
     const head = p.head()
     const bpm = p.edit({ base: head, requestId: "bpm", bpm: 100 })
@@ -222,13 +223,13 @@ describe("a committed device does not follow the built-in library", () => {
     expect(device_(p, pinned).patch).toBeUndefined()
   })
 
-  test("critique recognises a library patch by what it renders, however the device names it", () => {
+  exampleTest("critique recognises a library patch by what it renders, however the device names it", () => {
     const evidence = (d: Device) => critiqueScore(scoreWith([d])).find((c) => c.id === "signatureSound")!.evidence
     for (const d of [legacyDevice("patch"), legacyDevice("prefixed"), legacyDevice("bare"), pinPatchRef(legacyDevice("patch"))])
       expect(evidence(d)).toContain("library patch rhodes_tine at defaults")
   })
 
-  test("layers: a legacy reference, another spelling and committed text are one source; a different patch is not", () => {
+  exampleTest("layers: a legacy reference, another spelling and committed text are one source; a different patch is not", () => {
     const track = (id: string) => ({ ...lead, id, name: id })
     const s = (...ds: Device[]): Score => ({
       ...scoreWith(ds.map((d, i) => ({ ...d, id: `d${i}` }))),
@@ -255,7 +256,7 @@ describe("frozen tracks", () => {
   const call = async (sl: Soundloop, op: "freeze" | "thaw", session: string, base: string, track = "lead") =>
     (await sl.call(op, { session, base, requestId: `${op}-${base.slice(0, 8)}`, track }) as { revision: string }).revision
 
-  test("whole-WAV cache follows legacy patch updates and separates DSP backends", async () => {
+  exampleTest("whole-WAV cache follows legacy patch updates and separates DSP backends", async () => {
     const { sl, id } = legacySession(scoreWith([legacyDevice("patch"), { id: "fx", type: "stock.reverb", params: {} }]))
     const render = () => sl.call("bounce", { session: id, untilFrame: 12000 }) as Promise<{ id: string; job: string; kernels: string }>
     const previous = process.env.SOUNDLOOP_KERNELS
@@ -274,7 +275,7 @@ describe("frozen tracks", () => {
     }
   })
 
-  test("freezing a legacy chain pins what was baked; thawing after a library update restores that sound", async () => {
+  exampleTest("freezing a legacy chain pins what was baked; thawing after a library update restores that sound", async () => {
     const { sl, p, id } = legacySession(scoreWith([legacyDevice("patch")]))
     const original = p.read()
     const text = getPatch("rhodes_tine").source
@@ -294,7 +295,7 @@ describe("frozen tracks", () => {
     })
   }, 60000)
 
-  test("a chain frozen before pinning existed is pinned when it thaws", async () => {
+  exampleTest("a chain frozen before pinning existed is pinned when it thaws", async () => {
     const first = legacySession(scoreWith([legacyDevice("patch")]), "s-first")
         const baked = first.p.read(await call(first.sl, "freeze", first.id, first.p.head()))
     // what an older build left behind: a frozen track whose detached chain device still names the built-in
@@ -304,7 +305,7 @@ describe("frozen tracks", () => {
     expect(old.p.read(thawed).devices!.map((d) => [d.id, d.patch, d.source])).toEqual([["d", undefined, getPatch("rhodes_tine").source]])
   }, 60000)
 
-  test("freeze then thaw of a chain authored through the host restores devices and chain exactly", async () => {
+  exampleTest("freeze then thaw of a chain authored through the host restores devices and chain exactly", async () => {
     const root = dirOf()
     const sl = new Soundloop(root)
     const created = await sl.call("create", {}) as { session: string; revision: string }

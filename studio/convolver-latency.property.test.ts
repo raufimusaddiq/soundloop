@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { bounce, bouncePlan } from "./bounce.ts"
 import { createDevice } from "./devices.ts"
 import { compileGraph, CONVOLVER_PART } from "./mixer.ts"
@@ -47,7 +48,7 @@ const impulseScore = (convMix: number): Score => ({
 })
 
 describe("stock.convolver latency + alignment", () => {
-  test("device and graph report the same PART-frame latency", () => {
+  exampleTest("device and graph report the same PART-frame latency", () => {
     const dev = createDevice("stock.convolver", { preset: "studio_room" }, SR)
     expect(dev.latency).toBe(CONVOLVER_PART)
     const score: Score = {
@@ -67,7 +68,7 @@ describe("stock.convolver latency + alignment", () => {
     expect(bouncePlan(score, { sampleRate: SR }).latencyFrames).toBe(CONVOLVER_PART)
   })
 
-  test("mix:1 impulse after latency compensation arrives at the direct/dry time", () => {
+  exampleTest("mix:1 impulse after latency compensation arrives at the direct/dry time", () => {
     const wet = runImpulse({ mix: 1 })
     expect(maxAbs(wet.subarray(0, CONVOLVER_PART))).toBeLessThan(1e-6)
     expect(firstAbove(wet)).toBe(CONVOLVER_PART)
@@ -78,7 +79,7 @@ describe("stock.convolver latency + alignment", () => {
     expect(firstAbove(dry.subarray(CONVOLVER_PART))).toBe(0)
   })
 
-  test("mix:0.5 dry and wet start aligned and mix linearly", () => {
+  exampleTest("mix:0.5 dry and wet start aligned and mix linearly", () => {
     const dry = runImpulse({ mix: 0 })
     const wet = runImpulse({ mix: 1 })
     const mixed = runImpulse({ mix: 0.5 })
@@ -91,7 +92,7 @@ describe("stock.convolver latency + alignment", () => {
     }
   })
 
-  test("bounce aligns a convolver track with a dry track and trims its latency", async () => {
+  exampleTest("bounce aligns a convolver track with a dry track and trims its latency", async () => {
     const score = impulseScore(1)
     const ir = deltaIr()
     const opts = { sampleRate: SR, irAssets: new Map<string, [Float32Array, Float32Array]>([["cv", ir]]) }

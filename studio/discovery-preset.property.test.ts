@@ -1,5 +1,6 @@
 // studio/discovery-preset.property.test.ts — preset round trips for stock samplers, asset-backed instruments/packs and DSL tables.
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { createHash } from "node:crypto"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -37,7 +38,7 @@ const sampleBytes = encodeWav([Float32Array.from({ length: 512 }, (_, i) => 0.2 
 const sampleHash = sha(sampleBytes)
 
 describe("multisampler preset round trips", () => {
-  test("built-in preset selector saves and replaces the old selector", () => {
+  exampleTest("built-in preset selector saves and replaces the old selector", () => {
     const presets = dir()
     const p = project()
     const saved = savePreset(p, presets, "d", "keys")
@@ -51,7 +52,7 @@ describe("multisampler preset round trips", () => {
     expect(target.read(revision).devices![0]).toMatchObject({ preset: "stock.keys" })
   })
 
-  test("inline SFZ selector round-trips; a missing built-in sample fails atomically", () => {
+  exampleTest("inline SFZ selector round-trips; a missing built-in sample fails atomically", () => {
     const presets = dir()
     const sfz = "<region> sample=gen/kick_v0_rr1.wav"
     const p = project()
@@ -72,7 +73,7 @@ describe("multisampler preset round trips", () => {
     expect(target.head()).toBe(head)
   })
 
-  test("SFZ asset selector round-trips and rejects missing samples or SFZ assets atomically", () => {
+  exampleTest("SFZ asset selector round-trips and rejects missing samples or SFZ assets atomically", () => {
     const presets = dir()
     const sfz = `<region> sample=${sampleHash}.wav`
     const sfzBytes = new TextEncoder().encode(sfz)
@@ -103,7 +104,7 @@ describe("multisampler preset round trips", () => {
     expect(noSfz.head()).toBe(h2)
   })
 
-  test("pack selector round-trips with a verifier and rejects missing lock/artifact atomically", () => {
+  exampleTest("pack selector round-trips with a verifier and rejects missing lock/artifact atomically", () => {
     const presets = dir()
     const pack = encodePack(`<region> sample=sample.wav`, { "sample.wav": sampleBytes })
     const lock = { id: "pk", version: "1.0.0", hash: `sha256-${sha(pack)}` }
@@ -134,7 +135,7 @@ describe("multisampler preset round trips", () => {
     expect(noVerifier.head()).toBe(h3)
   })
 
-  test("one-selector validation rejects forged multi-selector presets atomically", () => {
+  exampleTest("one-selector validation rejects forged multi-selector presets atomically", () => {
     const presets = dir()
     const p = project()
     const forged = { type: "stock.multisampler", params: {}, preset: "stock.keys", sfz: "<region> sample=gen/kick_v0_rr1.wav</region>" }
@@ -147,7 +148,7 @@ describe("multisampler preset round trips", () => {
 })
 
 describe("sampler asset and DSL table selectors", () => {
-  test("stock.sampler asset round-trips and missing sampler asset fails atomically", () => {
+  exampleTest("stock.sampler asset round-trips and missing sampler asset fails atomically", () => {
     const presets = dir()
     const source = project()
     importAsset(source, sampleBytes, { source: "s.wav" }, source.head(), "s")
@@ -166,7 +167,7 @@ describe("sampler asset and DSL table selectors", () => {
     expect(noAsset.head()).toBe(head)
   })
 
-  test("dsl table bindings round-trip and missing table assets fail atomically", () => {
+  exampleTest("dsl table bindings round-trip and missing table assets fail atomically", () => {
     const presets = dir()
     const source = `const tables = { wt: { frames: 2 } }
 function voice(v, p, s, d, t) { return readTable2D(t.wt, 0.5, 0.1) }`
@@ -190,7 +191,7 @@ function voice(v, p, s, d, t) { return readTable2D(t.wt, 0.5, 0.1) }`
   })
 })
 
-test("digest-valid mapping text is not a playable sample; failed recall leaves the revision unchanged", () => {
+exampleTest("digest-valid mapping text is not a playable sample; failed recall leaves the revision unchanged", () => {
   const presets = dir(), target = project()
   const bytes = new TextEncoder().encode("<region> sample=gen/key_60_mid.wav")
   importAsset(target, bytes, { role: "sfz" }, target.head(), "mapping")
@@ -202,7 +203,7 @@ test("digest-valid mapping text is not a playable sample; failed recall leaves t
   expect(target.head()).toBe(base)
 })
 
-test("recall rejects a locked instrument pack with an undecodable sample", () => {
+exampleTest("recall rejects a locked instrument pack with an undecodable sample", () => {
   const presets = dir()
   const pack = encodePack("<region> sample=tone.wav", { "tone.wav": new Uint8Array([1,2,3,4]) })
   const packages = [{ id: "bank", version: "1.0.0", hash: `sha256-${sha(pack)}` }]

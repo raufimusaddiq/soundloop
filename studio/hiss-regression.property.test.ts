@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { createDevice } from "./devices.ts"
 import { createDslDevice } from "./dsp/device.ts"
 import { getPatch } from "./dsp/patches.ts"
@@ -29,7 +30,7 @@ const highBandDbfs = (x: Float32Array, hz: number, sampleRate = sr): number => {
 
 describe("stock.convolver block seam (hiss regression)", () => {
   for (const preset of ["tight_chamber", "warm_plate", "concert_hall"]) {
-    test(`${preset}: 440 Hz sine keeps >9 kHz energy below -80 dBFS`, () => {
+    exampleTest(`${preset}: 440 Hz sine keeps >9 kHz energy below -80 dBFS`, () => {
       const dev = createDevice("stock.convolver", { preset, mix: 1, preDelayMs: 10 }, sr)
       const n = sr * 3
       const l = Float32Array.from({ length: n }, (_, i) => 0.5 * Math.sin((2 * Math.PI * 440 * i) / sr))
@@ -41,7 +42,7 @@ describe("stock.convolver block seam (hiss regression)", () => {
 })
 
 describe("shimmer_pad hiss regression", () => {
-  test("default cloud: clean 8-20 kHz on a sustained Dm9 chord, still ~-20 LUFS at velocity 100", () => {
+  exampleTest("default cloud: clean 8-20 kHz on a sustained Dm9 chord, still ~-20 LUFS at velocity 100", () => {
     const n = sr * 4
     const L = new Float32Array(n), R = new Float32Array(n)
     const events = [50, 53, 57, 60, 64].map((pitch) => ({ offset: 0, pitch, velocity: 100, durationFrames: Math.round(3.8 * sr) }))

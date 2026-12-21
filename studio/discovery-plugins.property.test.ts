@@ -2,7 +2,8 @@ import { createHash } from "node:crypto"
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { HOST_BINARY_NAME, VST3_HOST_BINARY_NAME } from "./plugins/build.ts"
 import type { Inventory, PluginInventoryEntry } from "./plugins/scan.ts"
 import { inventoryForHome } from "./plugins/resolve.ts"
@@ -56,7 +57,7 @@ function fixture() {
 }
 
 describe("pluginReadiness", () => {
-  test("unscanned home reports no inventory and path-free defaults", () => {
+  exampleTest("unscanned home reports no inventory and path-free defaults", () => {
     const f = fixture()
     const r = pluginReadiness(f.home)
     expect(r).toEqual({
@@ -66,7 +67,7 @@ describe("pluginReadiness", () => {
     expect(pluginReadiness("")).toEqual(r)
   })
 
-  test("malformed inventory is distinguished from unscanned", () => {
+  exampleTest("malformed inventory is distinguished from unscanned", () => {
     const f = fixture()
     mkdirSync(dirname(f.cfg.inventoryPath), { recursive: true })
     writeFileSync(f.cfg.inventoryPath, "{not json")
@@ -79,7 +80,7 @@ describe("pluginReadiness", () => {
     expect(r.entries).toEqual([])
   })
 
-  test("usable hosts vs missing, empty, text, or non-executable hosts", () => {
+  exampleTest("usable hosts vs missing, empty, text, or non-executable hosts", () => {
     const f = fixture()
     f.writeExec(f.cfg.hostPath)
     let r = pluginReadiness(f.home)
@@ -98,7 +99,7 @@ describe("pluginReadiness", () => {
     expect(pluginReadiness(f.home).installed.vst3).toBe(process.platform === "win32")
   })
 
-  test("verified ok entry, unsupported, LV2 detection-only, and counts", () => {
+  exampleTest("verified ok entry, unsupported, LV2 detection-only, and counts", () => {
     const f = fixture()
     f.writeExec(f.cfg.hostPath)
     f.writeExec(join(dirname(f.cfg.hostPath), VST3_HOST_BINARY_NAME))
@@ -125,7 +126,7 @@ describe("pluginReadiness", () => {
     expect(byId["vst3:discovered"].status).toBe("detection-only")
   })
 
-  test("host unusable overrides ok entries; missing VST3 host makes VST3 discovery-only", () => {
+  exampleTest("host unusable overrides ok entries; missing VST3 host makes VST3 discovery-only", () => {
     const f = fixture()
     f.writeExec(f.cfg.hostPath)
     const clap = f.entry({ id: "clap:one" })
@@ -144,7 +145,7 @@ describe("pluginReadiness", () => {
     expect(r.supportedEntries).toBe(0)
   })
 
-  test("missing digest, stale digest, and missing binary are distinct from verified", () => {
+  exampleTest("missing digest, stale digest, and missing binary are distinct from verified", () => {
     const f = fixture()
     f.writeExec(f.cfg.hostPath)
     const noDigest = f.entry({ id: "clap:no-digest", binaryDigest: undefined })
@@ -168,7 +169,7 @@ describe("pluginReadiness", () => {
     expect(r.supportedEntries).toBe(0)
   })
 
-  test("untrusted paths and invalid digests never verify and reasons leak no paths", () => {
+  exampleTest("untrusted paths and invalid digests never verify and reasons leak no paths", () => {
     const f = fixture()
     f.writeExec(f.cfg.hostPath)
     const outside = join(f.base, "outside.bin")
@@ -203,7 +204,7 @@ describe("pluginReadiness", () => {
     expect(ok.scannedAt).toBe("2026-12-19T01:02:03.000Z")
   })
 
-  test("readiness performs no writes and never executes the host or plugin", () => {
+  exampleTest("readiness performs no writes and never executes the host or plugin", () => {
     const f = fixture()
     // Executable host that would leave a marker if ever run.
     const marker = join(f.base, "executed.marker")

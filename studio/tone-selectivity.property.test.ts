@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { MONO_TONE_METHOD, MonoToneMeter, monoTones } from "./mono-tones.ts"
 import { RULES, type RuleEvidence } from "./rules.ts"
 
@@ -21,7 +22,7 @@ const noise = (seed: number, amp: number, dur = 1) => {
   })
 }
 
-test("realistic vibrato is tracked across windows instead of reporting leakage", () => {
+exampleTest("realistic vibrato is tracked across windows instead of reporting leakage", () => {
   for (const hz of [1200, 2500])
     for (const cents of [15, 30, 50]) {
       const report = monoTones([vibrato(hz, cents)], sr)
@@ -33,7 +34,7 @@ test("realistic vibrato is tracked across windows instead of reporting leakage",
     }
 })
 
-test("leakage floor keeps numeric FFT residue out of peaks", () => {
+exampleTest("leakage floor keeps numeric FFT residue out of peaks", () => {
   const report = monoTones([sine(1250.7)], sr)
   expect(report.peaks.length).toBeGreaterThan(0)
   for (const p of report.peaks) {
@@ -45,7 +46,7 @@ test("leakage floor keeps numeric FFT residue out of peaks", () => {
   expect(quiet.evidence.status).toBe("unknown")
 })
 
-test("intermittent and repeated short notes return unknown, not pass", () => {
+exampleTest("intermittent and repeated short notes return unknown, not pass", () => {
   const single = new Float32Array(sr)
   const note = sine(2200, rmsAmp(-15), .1)
   single.set(note, 10000)
@@ -61,7 +62,7 @@ test("intermittent and repeated short notes return unknown, not pass", () => {
   expect(b.evidence.note).toContain("Intermittent")
 })
 
-test("dense noise and dense chords do not trigger the warning", () => {
+exampleTest("dense noise and dense chords do not trigger the warning", () => {
   const n = noise(7, Math.sqrt(3) * 10 ** (-15 / 20))
   const nr = monoTones([n], sr)
   expect(nr.evidence.status).not.toBe("warn")
@@ -76,7 +77,7 @@ test("dense noise and dense chords do not trigger the warning", () => {
   for (const p of cr.peaks) expect(typeof p.prominenceDb).toBe("number")
 })
 
-test("local prominence gate requires a peak over its surrounding spectrum", () => {
+exampleTest("local prominence gate requires a peak over its surrounding spectrum", () => {
   const gate = RULES["translation.monoTone"].minimumProminenceDb!
   expect(gate).toBeGreaterThan(0)
   const dense = new Float32Array(sr)
@@ -92,7 +93,7 @@ test("local prominence gate requires a peak over its surrounding spectrum", () =
   expect(Math.abs(result.peaks[0].hz - 2600)).toBeLessThan(12)
 })
 
-test("report input label, shared method, trim gain and evidence shape", () => {
+exampleTest("report input label, shared method, trim gain and evidence shape", () => {
   const meter = new MonoToneMeter(sr)
   meter.push([sine(1200)])
   const base = meter.report()
@@ -116,14 +117,14 @@ test("report input label, shared method, trim gain and evidence shape", () => {
   expect(trimmed.peaks[0].prominenceDb).toBe(base.peaks[0].prominenceDb)
 })
 
-test("a quiet sustained note cannot hide an intermittent note", () => {
+exampleTest("a quiet sustained note cannot hide an intermittent note", () => {
   const x = sine(1200, rmsAmp(-21))
   const stab = sine(2200, rmsAmp(-18), .1)
   for (let i = 0; i < stab.length; i++) x[10000 + i] += stab[i]
   expect(monoTones([x], sr).evidence.status).toBe("unknown")
 })
 
-test("neighbouring loud notes cannot be hidden by an unrelated quiet peak", () => {
+exampleTest("neighbouring loud notes cannot be hidden by an unrelated quiet peak", () => {
   for (const rate of [8000, 16000, 44100, 48000, 96000]) {
     const x = Float32Array.from({ length: rate }, (_, i) => {
       const t = i * 2 * Math.PI / rate
@@ -138,7 +139,7 @@ test("neighbouring loud notes cannot be hidden by an unrelated quiet peak", () =
   }
 })
 
-test("short ascending and descending semitone runs are not one sustained pitch", () => {
+exampleTest("short ascending and descending semitone runs are not one sustained pitch", () => {
   for (const rate of [8000, 16000, 44100, 48000, 96000]) {
     for (const base of [420, 500, 600, 1200]) {
       for (const ms of [45, 60, 80, 90, 100]) {

@@ -1,6 +1,7 @@
 // End-to-end CLI coverage for the SoundFont adapter. All samples are synthesized
 // in this test; no external library or network access is required.
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -33,7 +34,7 @@ function bank(vorbis: boolean) {
 
 for (const ext of ["sf2", "sf3"]) {
   const run = ext === "sf2" || (Bun.which("ffmpeg") && Bun.spawnSync(["ffmpeg", "-hide_banner", "-encoders"]).stdout.toString().includes("libvorbis"))
-    ? test : test.skip
+    ? exampleTest : exampleTest.skip
   run(`local ${ext} import selects the bank and program, then plays without the source`, () => {
     const home = mkdtempSync(join(tmpdir(), "sl-bank-"))
     const cli = (op: string, ...args: string[]) => {

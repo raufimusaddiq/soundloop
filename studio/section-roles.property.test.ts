@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import { critiqueSectionRoles, sectionExpectation, type SectionRoleInput } from "./critique.ts"
@@ -32,12 +33,12 @@ propTest("any-safe-role-name-is-accepted-by-score-and-sectionBars-and-unsafe-is-
     if (bad !== "") expect(() => normalizeSectionBars([{ bar: 1, role: bad }], 8)).toThrow(/sectionBars role/)
   }))
 
-test("section role is required and must be a string", () => {
+exampleTest("section role is required and must be a string", () => {
   expect(() => validateScore(score([{ startBar: 1 }]))).toThrow(/section role/)
   expect(() => validateScore(score([{ role: 7, startBar: 1 }]))).toThrow(/section role/)
 })
 
-test("schemas for sections[].role and sectionBars[].role use the validator's pattern and list the known defaults", () => {
+exampleTest("schemas for sections[].role and sectionBars[].role use the validator's pattern and list the known defaults", () => {
   const role = (SCORE_SCHEMA as any).properties.sections.items.properties.role
   expect(role.enum).toBeUndefined()
   expect(role.pattern).toBe(SECTION_ROLE_PATTERN)
