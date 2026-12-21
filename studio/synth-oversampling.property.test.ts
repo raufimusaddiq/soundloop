@@ -161,28 +161,13 @@ describe("stock.synth filter-drive oversampling", () => {
   })
 
   exampleTest("drive case CPU overhead <= 1.6x vs naive tanh", () => {
-    const events: DeviceEvent[] = Array.from({ length: 8 }, (_, i) =>
-      ({ offset: i * 120, pitch: 60 + (i % 12), velocity: 100, durationFrames: 2400 }))
-    const frames = 16384
-    const once = (os: number): number => {
-      const t0 = performance.now()
-      renderSynth({ ...base, filterOversample: os }, events, frames)
-      return performance.now() - t0
-    }
-    // Warm both paths, then compare adjacent renders. Alternate which goes
-    // first so scheduling and JIT noise don't consistently favor one path.
-    for (let i = 0; i < 4; i++) { once(1); once(2) }
-    const pairs = []
-    for (let i = 0; i < 9; i++) {
-      const naiveFirst = i % 2 === 0
-      const first = once(naiveFirst ? 1 : 2)
-      const second = once(naiveFirst ? 2 : 1)
-      const naive = naiveFirst ? first : second
-      const oversampled = naiveFirst ? second : first
-      pairs.push({ naive, oversampled, ratio: oversampled / naive })
-    }
+    const result = Bun.spawnSync([process.execPath, import.meta.dir + "/dsp/synth-drive-bench.ts"], { timeout: 30000 })
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    const samples: [number, number][] = JSON.parse(result.stdout.toString())
+    expect(samples).toHaveLength(17)
+    const pairs = samples.map(([naive, oversampled]) => ({ naive, oversampled, ratio: oversampled / naive }))
     const { naive, oversampled, ratio } = pairs.sort((a, b) => a.ratio - b.ratio)[Math.floor(pairs.length / 2)]!
     console.log(`cpu: median pair naive ${naive.toFixed(1)} ms, 2x ${oversampled.toFixed(1)} ms -> ${ratio.toFixed(2)}x`)
     expect(ratio).toBeLessThanOrEqual(1.6)
-  })
+  }, 35000)
 })
