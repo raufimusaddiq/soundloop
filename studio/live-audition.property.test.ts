@@ -1,7 +1,8 @@
 // live.prepare audition overrides layer over authored mute/solo (clearing restores them); the native
 // monitor opens its transport before rendering (no duplicate render on open failure) and a timing
 // restart carries the solo/mute audition over and re-establishes loop + play.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -29,15 +30,15 @@ const score = (extra: Partial<Score> = {}): Score => ({
 
 describe("applyAudition (pure)", () => {
   const authored = { tracks: [{ id: "a", mute: true }, { id: "b", solo: true }, { id: "c" }] }
-  test("no override returns the authored score untouched", () => {
+  exampleTest("no override returns the authored score untouched", () => {
     expect(applyAudition(authored)).toBe(authored)
     expect(applyAudition(authored, { solo: [], mute: [] })).toBe(authored)
   })
-  test("audition mute adds to authored mute and never lifts it; authored solo survives a mute-only audition", () => {
+  exampleTest("audition mute adds to authored mute and never lifts it; authored solo survives a mute-only audition", () => {
     const out = applyAudition(authored, { solo: [], mute: ["c"] })
     expect(out.tracks).toEqual([{ id: "a", mute: true }, { id: "b", solo: true }, { id: "c", mute: true }])
   })
-  test("audition solo is the focus: suspends authored solos, keeps authored mutes, strips stale false flags", () => {
+  exampleTest("audition solo is the focus: suspends authored solos, keeps authored mutes, strips stale false flags", () => {
     const out = applyAudition(authored, { solo: ["c"], mute: [] })
     expect(out.tracks).toEqual([{ id: "a", mute: true }, { id: "b" }, { id: "c", solo: true }])
     expect(authored.tracks[1]).toEqual({ id: "b", solo: true }) // input not mutated
@@ -50,7 +51,7 @@ describe("live.prepare audition over a real project", () => {
   afterAll(() => { rmSync(dir, { recursive: true, force: true }) })
   const sig = () => new AbortController().signal
 
-  test("authored mute/solo are preserved under audition and clearing restores the original render", async () => {
+  exampleTest("authored mute/solo are preserved under audition and clearing restores the original render", async () => {
     const p = Project.create(join(dir, "p1"), score({ tracks: [track("a", 60, { mute: true }), track("b", 67), track("c", 74)] }))
     const rev = p.head()
     const original = await prepare(p, rev, 1, 2, sig())
@@ -84,7 +85,7 @@ run("native monitor", () => {
   beforeAll(() => { dir = mkdtempSync(join(tmpdir(), "soundloop-live-mon-")) })
   afterAll(() => { rmSync(dir, { recursive: true, force: true }) })
 
-  test("a failed native open renders once (fallback only), not twice", async () => {
+  exampleTest("a failed native open renders once (fallback only), not twice", async () => {
     const p = Project.create(join(dir, "open-fail"), score())
     let renders = 0
     const inputs: typeof renderInputs = (...a) => { renders++; return renderInputs(...a) }
@@ -107,7 +108,7 @@ run("native monitor", () => {
     } finally { process.env.PATH = savedPath }
   }, 30_000)
 
-  test("same-timing head hot-swaps keep the audition; a tempo change restarts with audition, loop and play intact", async () => {
+  exampleTest("same-timing head hot-swaps keep the audition; a tempo change restarts with audition, loop and play intact", async () => {
     const p = Project.create(join(dir, "restart"), score())
     const rev1 = p.head()
     const ac = new AbortController()

@@ -1,7 +1,8 @@
 // Shared timeline semantics: every consumer of tempoMap/meterMap (live preview, native
 // transport, planBounce, masking selection, MIDI export, compose helpers, stem cache)
 // agrees with the authoritative score.ts mapper, including 3/4 and linear tempo ramps.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import { buildDaemon } from "./audio/build.ts"
@@ -86,7 +87,7 @@ describe("compose and helper timing equals the authoritative mapper", () => {
     expect(bpm).toBeLessThanOrEqual(Math.max(...tempoSegments(t).map(s => s.bpm)) + 1e-9)
   }))
 
-  test("constant bpm keeps the legacy helper results", () => {
+  exampleTest("constant bpm keeps the legacy helper results", () => {
     expect(music.tickToFrame(960, 120, 48000)).toBe(24000)
     expect(music.frameToTick(24000, 120, 48000)).toBe(960)
     expect(music.tickToFrame(3840, [{ atTick: 0, bpm: 120 }, { atTick: 1920, bpm: 60 }], 48000)).toBe(48000 + 96000)
@@ -110,7 +111,7 @@ describe("bar ranges, live preview windows and planBounce tails follow tempoMap 
       if (listed) expect(listed.find(f => f >= frame)).toBe(next)
     }))
 
-  test("planBounce tail warning measures from the real last bar end in 3/4 with a linear ramp", () => {
+  exampleTest("planBounce tail warning measures from the real last bar end in 3/4 with a linear ramp", () => {
     const t: TimingLike = { bpm: 90, tempoMap: [{ atTick: 0, bpm: 90, curve: "linear" }, { atTick: 2880 * 2, bpm: 150 }], meterMap: [{ atTick: 0, numerator: 3, denominator: 4 }] }
     // Last note ends exactly on the downbeat of bar 3 (3/4): no partial bar.
     const s = score(t, {
@@ -128,7 +129,7 @@ describe("bar ranges, live preview windows and planBounce tails follow tempoMap 
 })
 
 describe("transport bar boundaries follow the meterMap", () => {
-  test("revision swaps flush on 3/4 bar lines, not on the 4/4 grid", () => {
+  exampleTest("revision swaps flush on 3/4 bar lines, not on the 4/4 grid", () => {
     const t = new Transport({ meterMap: [{ atTick: 0, numerator: 3, denominator: 4 }] })
     t.setRevision("a")
     t.play()
@@ -144,7 +145,7 @@ describe("transport bar boundaries follow the meterMap", () => {
     expect(t.status().revision).toBe("c")
   })
 
-  test("default Transport keeps the 4/4 grid", () => {
+  exampleTest("default Transport keeps the 4/4 grid", () => {
     const t = new Transport()
     t.setRevision("a"); t.play(); t.setRevision("b")
     t.advance(2880)
@@ -180,7 +181,7 @@ describe("MIDI export approximates linear tempo with bounded, exact-at-boundary 
     }
   }))
 
-  test("a linear ramp is no longer exported as a single step", () => {
+  exampleTest("a linear ramp is no longer exported as a single step", () => {
     const s = score({ bpm: 60, tempoMap: [{ atTick: 0, bpm: 60, curve: "linear" }, { atTick: 3840, bpm: 180 }] })
     const events = midiTempoEvents(s)
     expect(events.length).toBeGreaterThan(2)
@@ -190,7 +191,7 @@ describe("MIDI export approximates linear tempo with bounded, exact-at-boundary 
     expect(setTempo).toBe(events.length)
   })
 
-  test("a map needing too many tempo events is rejected with guidance", () => {
+  exampleTest("a map needing too many tempo events is rejected with guidance", () => {
     const tempoMap: TempoPoint[] = []
     for (let i = 0; i < 200; i++) tempoMap.push({ atTick: i * 3840 * 4, bpm: i % 2 ? 180 : 60, curve: "linear" })
     let err: (Error & { code?: string; details?: { suggestions?: string[] } }) | undefined
@@ -215,7 +216,7 @@ describe("masking default selection uses mapped frames and audio clips", () => {
     return s
   }
 
-  test("tracks are selected by the score's tempo map, not a constant bpm", () => {
+  exampleTest("tracks are selected by the score's tempo map, not a constant bpm", () => {
     // Bar 2 starts at 2 s under 120 bpm; at 60 bpm from tick 0 it starts at 4 s. A note at bar 41 never sounds.
     const t: TimingLike = { bpm: 120, tempoMap: [{ atTick: 0, bpm: 60 }] }
     const s = many(t)
@@ -226,7 +227,7 @@ describe("masking default selection uses mapped frames and audio clips", () => {
     expect(soundingTracksInFrames(s, bar2.fromFrame, bar2.untilFrame, SR)).toEqual(["t3"])
   })
 
-  test("audio clips count as sounding (known length, unknown length conservatively)", () => {
+  exampleTest("audio clips count as sounding (known length, unknown length conservatively)", () => {
     const t: TimingLike = { bpm: 100, meterMap: [{ atTick: 0, numerator: 3, denominator: 4 }] }
     const s = many(t, { tick: 2880 }) // bar 2 in 3/4
     const bar2 = scoreBarFrames(s, 2, 3, SR)
@@ -255,7 +256,7 @@ describe("stem cache keys fold in timing and other sound-changing state", () => 
     for (const [id, k] of ka) expect(k === kb.get(id)).toBe(same)
   }))
 
-  test("meter-only changes (4/4 -> 3/4) and requested aux buses change keys", () => {
+  exampleTest("meter-only changes (4/4 -> 3/4) and requested aux buses change keys", () => {
     const s = score({ bpm: 120 })
     const m = score({ bpm: 120, meterMap: [{ atTick: 0, numerator: 3, denominator: 4 }] })
     expect(keysOf(s).get("lead")).not.toBe(keysOf(m).get("lead"))
@@ -264,7 +265,7 @@ describe("stem cache keys fold in timing and other sound-changing state", () => 
     expect(keysOf(s).get("master")).not.toBe(keysOf(s, aux).get("master")) // downstream inherits through input keys
   })
 
-  test("cross-track choke peers fold in node state (mute) and frozen track state", () => {
+  exampleTest("cross-track choke peers fold in node state (mute) and frozen track state", () => {
     const ms = (id: string) => ({ id, type: "stock.multisampler", preset: "stock.keys", params: {} })
     const base = score({ bpm: 120 }, {
       tracks: [
@@ -282,7 +283,7 @@ describe("stem cache keys fold in timing and other sound-changing state", () => 
     expect(keysOf(base).get("a")).not.toBe(keysOf(overlap).get("a"))
   })
 
-  test("warm StemCache never replays a stale stem after a tempo change at a fixed end (regression)", async () => {
+  exampleTest("warm StemCache never replays a stale stem after a tempo change at a fixed end (regression)", async () => {
     const s = score({ bpm: 120 })
     const cache = new StemCache()
     const opts = { sampleRate: SR, untilFrame: SR }
@@ -309,7 +310,7 @@ run("NativeTransport places bars with the score mapper", () => {
   }
   const fails = async (p: Promise<unknown>): Promise<Error & { code?: string }> => { try { await p } catch (e) { return e as Error } throw new Error("expected rejection") }
 
-  test("3/4 at constant tempo: ticks/frames match score.ts and swaps quantize per 3/4 bar", async () => {
+  exampleTest("3/4 at constant tempo: ticks/frames match score.ts and swaps quantize per 3/4 bar", async () => {
     const bin = buildDaemon().bin
     const timing: TimingLike = { bpm: 120, meterMap: [{ atTick: 0, numerator: 3, denominator: 4 }] }
     const nt = await NativeTransport.open({ bpm: 120, timing, fromBar: 2, device: "offline", bin, bufferFrames: 512 })
@@ -335,7 +336,7 @@ run("NativeTransport places bars with the score mapper", () => {
     } finally { await nt.close() }
   }, 60_000)
 
-  test("linear tempo: unequal bars swap on the loop wrap, and without a loop a quantized swap is refused", async () => {
+  exampleTest("linear tempo: unequal bars swap on the loop wrap, and without a loop a quantized swap is refused", async () => {
     const bin = buildDaemon().bin
     const timing: TimingLike = { bpm: 90, tempoMap: [{ atTick: 0, bpm: 90, curve: "linear" }, { atTick: 2880 * 3, bpm: 180 }], meterMap: [{ atTick: 0, numerator: 3, denominator: 4 }] }
     const nt = await NativeTransport.open({ bpm: 90, timing, device: "offline", bin, bufferFrames: 512 })

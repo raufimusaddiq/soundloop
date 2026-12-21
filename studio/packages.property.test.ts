@@ -12,7 +12,8 @@ import { lstat, readdir, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { Packages, removeLink, type PointerStyle, type Registry } from "./packages.ts"
 
 const here = import.meta.dir
@@ -38,7 +39,7 @@ const objects = (cache: string): string[] => readdirSync(join(cache, ".objects")
 const objectBytes = (cache: string, payload: Uint8Array): string => readFileSync(join(cache, ".objects", sha(payload), "artifact"), "utf8")
 
 describe("removeLink: removes the pointer, never what it points at", () => {
-  test("a link to a populated directory is removed and the directory survives untouched", async () => {
+  exampleTest("a link to a populated directory is removed and the directory survives untouched", async () => {
     const root = tmp("rl")
     const target = join(root, "object")
     mkdirSync(join(target, "nested", "deeper"), { recursive: true })
@@ -56,11 +57,11 @@ describe("removeLink: removes the pointer, never what it points at", () => {
     expect(readFileSync(join(target, "nested", "deeper", "leaf.bin"), "utf8")).toBe("leaf")
   })
 
-  test("a missing path is not an error", async () => {
+  exampleTest("a missing path is not an error", async () => {
     await removeLink(join(tmp("rl-missing"), "nope"))
   })
 
-  test("a real directory (even an empty one) or file is refused and left intact", async () => {
+  exampleTest("a real directory (even an empty one) or file is refused and left intact", async () => {
     const root = tmp("rl-real")
     const dir = join(root, "dir")
     mkdirSync(join(dir, "sub"), { recursive: true })
@@ -92,7 +93,7 @@ for (const style of STYLES) {
     }
     const V1 = enc("artifact-one"), V2 = enc("artifact-two")
 
-    test("re-pointing swaps the version, keeps every object, and leaves no staging debris", async () => {
+    exampleTest("re-pointing swaps the version, keeps every object, and leaves no staging debris", async () => {
       const cache = tmp("repoint")
       // `sibling@1.0.0` shares V1's object with `pack@1.0.0`: deleting it through the old pointer would break both.
       await mk(cache, "sibling", "1.0.0", V1).pkgs.install("sibling")
@@ -115,7 +116,7 @@ for (const style of STYLES) {
       expect(staging(cache)).toEqual([])
     })
 
-    test("activating a digest that is already active never swaps (no gap), even when installs race", async () => {
+    exampleTest("activating a digest that is already active never swaps (no gap), even when installs race", async () => {
       const cache = tmp("same")
       let gaps = 0
       const { pkgs } = mk(cache, "pack", "1.0.0", V1, { onRetargetGap: () => { gaps++ } })
@@ -127,7 +128,7 @@ for (const style of STYLES) {
       expect(objects(cache)).toEqual([sha(V1)])
     })
 
-    test("installers with different pinned digests racing for one id@version all settle on a whole pointer", async () => {
+    exampleTest("installers with different pinned digests racing for one id@version all settle on a whole pointer", async () => {
       const cache = tmp("race")
       await mk(cache, "pack", "1.0.0", V1).pkgs.install("pack")
       const a = mk(cache, "pack", "1.0.0", V1).pkgs
@@ -144,7 +145,7 @@ for (const style of STYLES) {
       expect(objectBytes(cache, V2)).toBe("artifact-two")
     })
 
-    test("a real directory at the pointer path is never replaced or deleted", async () => {
+    exampleTest("a real directory at the pointer path is never replaced or deleted", async () => {
       const cache = tmp("legacy")
       const legacy = join(cache, "pack", "1.0.0")
       mkdirSync(join(legacy, "inner"), { recursive: true })
@@ -161,7 +162,7 @@ for (const style of STYLES) {
 }
 
 describe("pointer kind per platform", () => {
-  test("default pointers are junctions on Windows (absolute) and relative symlinks elsewhere", async () => {
+  exampleTest("default pointers are junctions on Windows (absolute) and relative symlinks elsewhere", async () => {
     const cache = tmp("default")
     const payload = enc("kind-check")
     const pkgs = new Packages({ cacheDir: cache, registry: registry("kind", "1.0.0", payload), fetch: async () => payload })
@@ -176,7 +177,7 @@ describe("pointer kind per platform", () => {
     expect(readFileSync(join(cache, "kind", "1.0.0", "artifact"))).toEqual(Buffer.from(payload))
   })
 
-  test("rejects unknown pointer styles", () => {
+  exampleTest("rejects unknown pointer styles", () => {
     expect(() => new Packages({ cacheDir: tmp("style"), registry: {}, pointers: "hardlink" as PointerStyle })).toThrow(/pointer style/)
   })
 })
@@ -195,7 +196,7 @@ describe("junction re-point: readers, crashes and recovery", () => {
   const ptr = (cache: string): string => join(cache, "pack", "1.0.0")
   const parked = (cache: string): string[] => staging(cache).filter(n => n.startsWith("old-"))
 
-  test("a failed second step restores the previous pointer and cleans up; one transient failure is retried", async () => {
+  exampleTest("a failed second step restores the previous pointer and cleans up; one transient failure is retried", async () => {
     const cache = tmp("rollback")
     await mk(cache, V1).pkgs.install("pack")
 
@@ -215,7 +216,7 @@ describe("junction re-point: readers, crashes and recovery", () => {
     expect(objects(cache)).toEqual([sha(V1), sha(V2)].sort())
   }, 20_000)
 
-  test("async readers wait out the gap instead of reporting the package missing", async () => {
+  exampleTest("async readers wait out the gap instead of reporting the package missing", async () => {
     const cache = tmp("gap-async")
     await mk(cache, V1).pkgs.install("pack")
 
@@ -252,7 +253,7 @@ describe("junction re-point: readers, crashes and recovery", () => {
     expect(staging(cache)).toEqual([])
   })
 
-  test("sync read() in another process blocks through the gap and returns the new bytes", async () => {
+  exampleTest("sync read() in another process blocks through the gap and returns the new bytes", async () => {
     const cache = tmp("gap-sync")
     await mk(cache, V1).pkgs.install("pack")
     const script = join(tmp("gap-sync-script"), "swap.ts")
@@ -304,7 +305,7 @@ describe("junction re-point: readers, crashes and recovery", () => {
     await rename(ptr(cache), join(cache, ".staging", `old-${Date.now() - ageMs}-${randomUUID()}`))
   }
 
-  test("after a crash in the gap: reads fail boundedly, install() rebuilds the pointer without downloading", async () => {
+  exampleTest("after a crash in the gap: reads fail boundedly, install() rebuilds the pointer without downloading", async () => {
     const cache = tmp("crash-fresh")
     await crashInGap(cache, 0)
     const pkgs = mk(cache, V1)
@@ -321,7 +322,7 @@ describe("junction re-point: readers, crashes and recovery", () => {
     expect(objectBytes(cache, V1)).toBe("artifact-one")
   }, 20_000)
 
-  test("a stale parked pointer is ignored by readers and swept by the next activation", async () => {
+  exampleTest("a stale parked pointer is ignored by readers and swept by the next activation", async () => {
     const cache = tmp("crash-stale")
     await crashInGap(cache, 60_000)
     const pkgs = mk(cache, V1)
@@ -338,7 +339,7 @@ describe("junction re-point: readers, crashes and recovery", () => {
     expect(pkgs.pkgs.read(lockOf("pack", "1.0.0", V1))).toEqual(V1)
   })
 
-  test("a live swap's parked pointer is not swept by an unrelated activation", async () => {
+  exampleTest("a live swap's parked pointer is not swept by an unrelated activation", async () => {
     const cache = tmp("crash-live")
     await mk(cache, V1).pkgs.install("pack")
     let sweepProbe: Promise<unknown> | undefined
@@ -360,7 +361,7 @@ describe("junction re-point: readers, crashes and recovery", () => {
 })
 
 describe("package cache listing", () => {
-  test("directories under dot-names and pointers into the store are the only things listed", async () => {
+  exampleTest("directories under dot-names and pointers into the store are the only things listed", async () => {
     const cache = tmp("list")
     const payload = enc("listed")
     const pkgs = new Packages({ cacheDir: cache, registry: registry("listed", "1.2.3", payload), fetch: async () => payload })

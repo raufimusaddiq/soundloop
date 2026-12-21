@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "../tear-example.ts"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import {
@@ -272,7 +273,7 @@ function voice(v, p, s, d) {
     expect(peak, `${p.name} peak`).toBeGreaterThan(0)
   }
 
-  test("missing returns fail before WASM validation with source locations", () => {
+  exampleTest("missing returns fail before WASM validation with source locations", () => {
     const voice = compileDsl("function voice(v, p, s, d) {\n  const x = v.freq\n}")
     expect(voice.ok).toBe(false)
     if (!voice.ok) {
@@ -293,7 +294,7 @@ function voice(v, p, s, d) {
     }
   })
 
-  test("specific compiler errors surface before missing-return diagnostics", () => {
+  exampleTest("specific compiler errors surface before missing-return diagnostics", () => {
     for (const [source, pattern] of [
       ["function voice(v, p, s, d) {\n  while (v.gate > 0) { return 0.5 }\n}", /while loops are not allowed/],
       ["function voice(v, p, s, d) {\n  switch (p.mode) { case 1: return 0.5; default: return 0.1 }\n}", /switch is not allowed/],
@@ -311,7 +312,7 @@ function voice(v, p, s, d) {
     }
   })
 
-  test("partial branch returns report actionable errors", () => {
+  exampleTest("partial branch returns report actionable errors", () => {
     for (const source of [
       "function voice(v, p, s, d) {\n  if (v.gate > 0) return 0.5\n}",
       "function process(inL, inR, p, s, d, ctx) {\n  if (inL > 0) return [inL, inR]\n}",
@@ -329,7 +330,7 @@ function voice(v, p, s, d) {
     }
   })
 
-  test("valid early-return and branch patterns still compile and execute", () => {
+  exampleTest("valid early-return and branch patterns still compile and execute", () => {
     const valid = [
       "function voice(v, p, s, d) {\n  if (v.gate > 0) { return 0.2 } else { return 0.8 }\n}",
       "function voice(v, p, s, d) {\n  if (v.gate > 0) return 0.2\n  return 0.8\n}",

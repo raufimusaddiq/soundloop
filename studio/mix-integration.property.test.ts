@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { bounceDetailed } from "./bounce.ts"
 import { renderTempo, scoreTickToFrame } from "./score.ts"
 import { slowestBpm } from "./mixer.ts"
@@ -21,7 +22,7 @@ function echo(bpm: number): Score {
   }
 }
 
-test("tempo, ping-pong, tape and automated feedback agree on timing across cached renders", async () => {
+exampleTest("tempo, ping-pong, tape and automated feedback agree on timing across cached renders", async () => {
   const cache = new StemCache()
   await bounceDetailed(echo(120), { untilFrame: 110000, cache })
   const s = echo(60)
@@ -41,7 +42,7 @@ test("tempo, ping-pong, tape and automated feedback agree on timing across cache
   }
 })
 
-test("automated tape stays aligned before, during and after a drive change", async () => {
+exampleTest("automated tape stays aligned before, during and after a drive change", async () => {
   for (const rate of [44100, 48000]) {
     const s = echo(120)
     s.devices = s.devices!.slice(0, 2)
@@ -60,7 +61,7 @@ test("automated tape stays aligned before, during and after a drive change", asy
   }
 })
 
-test("the tempo step is not rounded to an earlier tick and tick zero replaces the base BPM", () => {
+exampleTest("the tempo step is not rounded to an earlier tick and tick zero replaces the base BPM", () => {
   const s = echo(180)
   s.bpm = 30
   expect(slowestBpm(s)).toBe(180)

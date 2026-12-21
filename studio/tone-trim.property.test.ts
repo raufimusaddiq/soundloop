@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { analyzeTapMetrics, bounceDetailed, TapMetricsAccumulator } from "./bounce.ts"
 import { monoTones } from "./mono-tones.ts"
 import { tapMetrics } from "./perception.ts"
@@ -22,7 +23,7 @@ const toneScore = (): Score => ({
   ],
 })
 
-test("TapMetricsAccumulator exposes a nonzero retained-window trim", () => {
+exampleTest("TapMetricsAccumulator exposes a nonzero retained-window trim", () => {
   const acc = new TapMetricsAccumulator(SR)
   const x = Float32Array.from({ length: SR }, (_, i) => 0.9 * Math.sin(2 * Math.PI * 1200 * i / SR))
   acc.push([x, x])
@@ -36,7 +37,7 @@ test("TapMetricsAccumulator exposes a nonzero retained-window trim", () => {
   expect(plain.finish()).toEqual(plain.finish())
 })
 
-test("streamed partial-render tones and bands track the locally trimmed bounce", async () => {
+exampleTest("streamed partial-render tones and bands track the locally trimmed bounce", async () => {
   const score = toneScore()
   const options = { fromFrame: 12003, untilFrame: 36011 }
   const bounced = await bounceDetailed(score, options, ["master"])
@@ -60,7 +61,7 @@ test("streamed partial-render tones and bands track the locally trimmed bounce",
   }
 })
 
-test("untrimmed band meters keep their default scaling", () => {
+exampleTest("untrimmed band meters keep their default scaling", () => {
   const x = Float32Array.from({ length: SR }, (_, i) => 0.25 * Math.sin(2 * Math.PI * 1200 * i / SR))
   const a = new BandMeter(SR)
   a.push([x])

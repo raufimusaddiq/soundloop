@@ -1,10 +1,11 @@
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { join } from "node:path"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { encodeWav } from "./wav.ts"
 
-test("cold CLI: discover from musical intent, import an SFZ, recall the preset and probe it offline", () => {
+exampleTest("cold CLI: discover from musical intent, import an SFZ, recall the preset and probe it offline", () => {
   const home = mkdtempSync(join(tmpdir(), "sl-first-use-"))
   const cli = (op: string, ...args: (string | object)[]) => {
     const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "cli.ts"), op,

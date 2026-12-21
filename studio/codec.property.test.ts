@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
@@ -14,9 +15,9 @@ const external = !!configured && (configured.includes("/") || configured.include
 const ffmpegAvailable = configured
   ? (external ? existsSync(configured) : Bun.which(configured) !== null)
   : Bun.which("ffmpeg") !== null
-const realTest = ffmpegAvailable ? test : test.skip
+const realTest = ffmpegAvailable ? exampleTest : exampleTest.skip
 const realProp: typeof propTest = ffmpegAvailable ? propTest : (propTest.skip as typeof propTest)
-const posixTest = process.platform === "win32" ? test.skip : test
+const posixTest = process.platform === "win32" ? exampleTest.skip : exampleTest
 
 const SR = 48000
 const opts = (over: Partial<EncodeVerifiedOptions> = {}): EncodeVerifiedOptions =>
@@ -135,7 +136,7 @@ function expectNoFalseTiming(report: Record<string, any>): void {
   }
 }
 
-test("synthetic silence, periodic and unrelated signals are ambiguous, not shifted", () => {
+exampleTest("synthetic silence, periodic and unrelated signals are ambiguous, not shifted", () => {
   const n = SR
   const silent = measureAlignment([new Float32Array(n)], [new Float32Array(n + 500)], SR)
   expect(silent).toMatchObject({
@@ -158,7 +159,7 @@ test("synthetic silence, periodic and unrelated signals are ambiguous, not shift
   expect(measureAlignment([unrelated.subarray(0, 32)], [unrelated.subarray(0, 32)], SR).reason).toBe("too_short")
 })
 
-test("confident ±1 and ±2 frame broadband shifts remain detected", () => {
+exampleTest("confident ±1 and ±2 frame broadband shifts remain detected", () => {
   const frames = SR * 2 + 137
   const source = nonPeriodic(frames, 0.25, 0x1234)
   for (const lag of [-2, -1, 1, 2]) {
@@ -176,7 +177,7 @@ test("confident ±1 and ±2 frame broadband shifts remain detected", () => {
   }
 })
 
-test("near-tied zero on smooth material is not falsely rejected as shifted", () => {
+exampleTest("near-tied zero on smooth material is not falsely rejected as shifted", () => {
   const frames = SR * 2 + 137
   let s = 0x5a17
   const next = (): number => {
@@ -224,7 +225,7 @@ propTest("synthetic known lags are measured with confidence and flagged when shi
     expect(a.reason).toBe(lag === 0 ? null : "signal_shifted")
   }))
 
-test("validates inputs and options without ffmpeg", async () => {
+exampleTest("validates inputs and options without ffmpeg", async () => {
   const ok = mono(128, 0.1)
   expect((await rejection(encodeVerified([], SR, opts()))).code).toBe("BAD_CHANNELS")
   expect((await rejection(encodeVerified([ok, new Float32Array(127)], SR, opts()))).code).toBe("BAD_CHANNELS")
@@ -261,7 +262,7 @@ test("validates inputs and options without ffmpeg", async () => {
   expect((await rejection(encodeVerified([ok], SR, opts({ format: "mp3", bitrateKbps: 321 })))).code).toBe("BAD_CODEC_OPTIONS")
 })
 
-test("missing configured ffmpeg is a recoverable error and leaves no temp files", async () => {
+exampleTest("missing configured ffmpeg is a recoverable error and leaves no temp files", async () => {
   const previous = process.env.SOUNDLOOP_FFMPEG
   const before = codecTemps()
   process.env.SOUNDLOOP_FFMPEG = join(tmpdir(), `soundloop-codec-missing-${process.pid}`)
@@ -435,7 +436,7 @@ realTest("untenable -8 LUFS loudness fails CODEC_LIMITS_UNMET without false timi
 })
 
 const ffmpegAvailablePosix = ffmpegAvailable && process.platform !== "win32"
-const realShiftTest = ffmpegAvailablePosix ? test : test.skip
+const realShiftTest = ffmpegAvailablePosix ? exampleTest : exampleTest.skip
 
 realShiftTest("reliably shifted decoded audio fails timing without publishing for AAC and MP3", async () => {
   const configuredBin = process.env.SOUNDLOOP_FFMPEG?.trim()

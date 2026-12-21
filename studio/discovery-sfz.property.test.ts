@@ -1,6 +1,7 @@
 // studio/discovery-sfz.property.test.ts — local CLI SFZ import: asset rewriting,
 // containment, bounded/validated bytes, built-in gen/ refs, and no MCP path tool.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -25,7 +26,7 @@ async function withTemp<T>(fn: (dir: string) => T | Promise<T>): Promise<T> {
 }
 
 describe("SFZ import asset mapping", () => {
-  test("local CLI maps default_path, spaced names, FLAC and gen/ atomically", async () => {
+  exampleTest("local CLI maps default_path, spaced names, FLAC and gen/ atomically", async () => {
     await withTemp(async (dir) => {
       const home = join(dir, "home")
       const bank = join(dir, "bank")
@@ -87,7 +88,7 @@ describe("SFZ import asset mapping", () => {
     })
   }, 30000)
 
-  test("gen/-only SFZ imports without files and renders built-ins", async () => {
+  exampleTest("gen/-only SFZ imports without files and renders built-ins", async () => {
     await withTemp((dir) => {
       const p = Project.create(join(dir, "p"), EMPTY_SCORE)
       const sfzPath = join(dir, "gen.sfz")
@@ -100,7 +101,7 @@ describe("SFZ import asset mapping", () => {
     })
   })
 
-  test("rejects traversal, absolute paths, unsafe symlinks, include and bad bytes atomically", async () => {
+  exampleTest("rejects traversal, absolute paths, unsafe symlinks, include and bad bytes atomically", async () => {
     await withTemp((dir) => {
       const p = Project.create(join(dir, "p"), EMPTY_SCORE)
       const bank = join(dir, "bank")
@@ -138,7 +139,7 @@ describe("SFZ import asset mapping", () => {
     })
   })
 
-  test("bounded inputs reject oversized SFZ, sample, total, count and mapped output", async () => {
+  exampleTest("bounded inputs reject oversized SFZ, sample, total, count and mapped output", async () => {
     await withTemp((dir) => {
       const p = Project.create(join(dir, "p"), EMPTY_SCORE)
       const bank = join(dir, "bank")
@@ -162,7 +163,7 @@ describe("SFZ import asset mapping", () => {
     })
   })
 
-  test("MCP tools expose no local import/path command", async () => {
+  exampleTest("MCP tools expose no local import/path command", async () => {
     expect(Object.hasOwn(tools, "import")).toBe(false)
     const response = await dispatch(
       JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), tools,

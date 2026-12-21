@@ -2,7 +2,8 @@ import { createHash } from "node:crypto"
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join, sep } from "node:path"
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { classifyApply, classifyScan } from "./engine.ts"
 import { Soundloop } from "./host.ts"
 import { Packages, type Registry } from "./packages.ts"
@@ -15,7 +16,7 @@ import { renderSheet } from "./visual.ts"
 const sha256 = (data: Uint8Array | string): string => createHash("sha256").update(data).digest("hex")
 
 describe("cross-platform host, locking, packages, and native CLAP support", () => {
-  test("project locking, stale-lock reclamation, and manual fallback work on current OS", () => {
+  exampleTest("project locking, stale-lock reclamation, and manual fallback work on current OS", () => {
     const dir = mkdtempSync(join(tmpdir(), "soundloop-platform-lock-"))
     try {
       const p = Project.create(dir, {
@@ -61,7 +62,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   })
 
-  test("session bundle import succeeds into both new and pre-existing empty directories", () => {
+  exampleTest("session bundle import succeeds into both new and pre-existing empty directories", () => {
     const root = mkdtempSync(join(tmpdir(), "soundloop-platform-bundle-"))
     try {
       const srcDir = join(root, "src")
@@ -85,7 +86,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   })
 
-  test("package cache installs, re-activates, and resolves offline across platforms", async () => {
+  exampleTest("package cache installs, re-activates, and resolves offline across platforms", async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), "soundloop-platform-pkg-"))
     try {
       const payloadV1 = new TextEncoder().encode("soundloop-test-artifact-v1")
@@ -147,7 +148,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   })
 
-  test("plugin environment paths split with platform delimiter and default dirs are populated", () => {
+  exampleTest("plugin environment paths split with platform delimiter and default dirs are populated", () => {
     const prevClap = process.env.CLAP_PATH
     const prevLv2 = process.env.LV2_PATH
     try {
@@ -170,7 +171,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   })
 
-  test("Soundloop redacts host paths across separators and splits SOUNDLOOP_PLUGIN_PATH with delimiter", () => {
+  exampleTest("Soundloop redacts host paths across separators and splits SOUNDLOOP_PLUGIN_PATH with delimiter", () => {
     const root = mkdtempSync(join(tmpdir(), "soundloop-platform-redact-"))
     const p1 = join(root, "plug-a")
     const p2 = join(root, "plug-b")
@@ -193,7 +194,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   })
 
-  test("engine classifiers handle CRLF output and renderSheet produces valid PNG", async () => {
+  exampleTest("engine classifiers handle CRLF output and renderSheet produces valid PNG", async () => {
     const apply = classifyApply({
       exitCode: 0,
       stdout: "",
@@ -225,7 +226,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     expect([...sheet.png.subarray(0, 4)]).toEqual([0x89, 0x50, 0x4e, 0x47])
   })
 
-  test("native CLAP/VST3 Rust host build, scan containment, and protocol-test pass on current OS", async () => {
+  exampleTest("native CLAP/VST3 Rust host build, scan containment, and protocol-test pass on current OS", async () => {
     if (!hasPluginCompiler()) return
     const dir = mkdtempSync(join(tmpdir(), "soundloop-platform-clap-"))
     try {
@@ -280,7 +281,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   })
 
-  test("Rust host unit tests: sparse CLAP callbacks and Unicode paths/parameters", () => {
+  exampleTest("Rust host unit tests: sparse CLAP callbacks and Unicode paths/parameters", () => {
     const tc = detectRustCompiler()
     if (!tc) return
     const root = mkdtempSync(join(tmpdir(), "sl-rust-unit-"))
@@ -299,7 +300,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
   // off macOS; `--cfg soundloop_macos_check` swaps it in for a metadata-only
   // type-check on Linux. Skipped elsewhere: it uses std::os::unix (absent on
   // Windows), and on macOS the real code is compiled by the native build.
-  test.skipIf(process.platform !== "linux")("macOS VST3 module-entry code type-checks off macOS", () => {
+  exampleTest.skipIf(process.platform !== "linux")("macOS VST3 module-entry code type-checks off macOS", () => {
     const tc = detectRustCompiler()
     if (!tc) return
     const root = mkdtempSync(join(tmpdir(), "sl-rust-maccheck-"))
@@ -321,7 +322,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     } finally { rmSync(root, { recursive: true, force: true }) }
   }, 60_000)
 
-  test("a prebuilt CLAP host scans without Rust while VST3 is discovery-only", async () => {
+  exampleTest("a prebuilt CLAP host scans without Rust while VST3 is discovery-only", async () => {
     if (!hasPluginCompiler()) return
     const dir = mkdtempSync(join(tmpdir(), "sl-clap-only-"))
     const saved = process.env.SOUNDLOOP_RUSTC
@@ -348,7 +349,7 @@ describe("cross-platform host, locking, packages, and native CLAP support", () =
     }
   }, 120_000)
 
-  test("VST3 Rust build failures are not cached and are retried; CLAP keeps working", () => {
+  exampleTest("VST3 Rust build failures are not cached and are retried; CLAP keeps working", () => {
     if (!hasPluginCompiler() || process.platform === "win32") return // fake rustc wrapper is a POSIX shell script
     const root = mkdtempSync(join(tmpdir(), "soundloop-platform-rustc-"))
     const saved = { TMPDIR: process.env.TMPDIR, SOUNDLOOP_RUSTC: process.env.SOUNDLOOP_RUSTC }

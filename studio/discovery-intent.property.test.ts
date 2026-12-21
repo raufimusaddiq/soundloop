@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { listPatches, matchesInstrument } from "./dsp/patches.ts"
 
 const names = (query?: string) => listPatches(query).map((p) => p.name).sort()
@@ -11,19 +12,19 @@ const LIBRARY = [
 ]
 
 describe("patch discovery intent", () => {
-  test("no query keeps the complete stable list", () => {
+  exampleTest("no query keeps the complete stable list", () => {
     expect(listPatches().map((p) => p.name)).toEqual(LIBRARY)
     expect(listPatches("").map((p) => p.name)).toEqual(LIBRARY)
   })
 
-  test("exact name and metadata searches still work", () => {
+  exampleTest("exact name and metadata searches still work", () => {
     expect(names("bowed_string")).toEqual(["bowed_string"])
     expect(names("chamber music")).toEqual(["bowed_string"])
     expect(names("neo-soul")).toEqual(["fm_ep", "rhodes_tine"])
     expect(names("acid techno")).toEqual(["wavefold_bass"])
   })
 
-  test("instrument synonyms find the modeled families", () => {
+  exampleTest("instrument synonyms find the modeled families", () => {
     expect(names("violin")).toEqual(["bowed_string"])
     expect(names("cello")).toEqual(["bowed_string"])
     expect(names("woodwinds")).toEqual(["blown_flute"])
@@ -35,7 +36,7 @@ describe("patch discovery intent", () => {
     }
   })
 
-  test("intent searches do not drag in unrelated patches", () => {
+  exampleTest("intent searches do not drag in unrelated patches", () => {
     expect(names("violin")).not.toContain("nylon_guitar")
     expect(names("violin")).not.toContain("ks_pluck")
     expect(names("woodwinds")).not.toContain("pwm_brass")
@@ -48,7 +49,7 @@ describe("patch discovery intent", () => {
     }
   })
 
-  test("matchesInstrument is reusable for preset summaries and boundary-safe", () => {
+  exampleTest("matchesInstrument is reusable for preset summaries and boundary-safe", () => {
     expect(matchesInstrument("violin", "Solo Cello")).toBe(true)
     expect(matchesInstrument("cello", "Bowed Strings")).toBe(true)
     expect(matchesInstrument("woodwinds", "Concert Flute")).toBe(true)

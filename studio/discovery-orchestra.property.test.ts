@@ -1,7 +1,8 @@
 // studio/discovery-orchestra.property.test.ts — native procedural orchestral bank:
 // registration, non-silence, determinism, velocity layers, loop/release smoothness and
 // pitch/timbre quality across the whole register. Focused checks only.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { createDevice, type DeviceEvent } from "./devices.ts"
 import {
   BUILTIN_PRESETS, SfzTrigger, builtinInstrument, builtinSample,
@@ -78,7 +79,7 @@ function spectral(L: Float32Array, start: number, size = 8192): { centroid: numb
 }
 
 describe("orchestral bank registration and voice layout", () => {
-  test("stock.strings, stock.winds, stock.brass are BUILTIN_PRESETS with meaningful descriptions", () => {
+  exampleTest("stock.strings, stock.winds, stock.brass are BUILTIN_PRESETS with meaningful descriptions", () => {
     expect(Object.keys(BUILTIN_PRESETS)).toEqual([
       "stock.keys", "stock.kit", "stock.strings", "stock.winds", "stock.brass",
     ])
@@ -105,7 +106,7 @@ describe("orchestral bank registration and voice layout", () => {
     }
   })
 
-  test("original names resolve through builtinSample; the bank stays within a bounded memory budget", () => {
+  exampleTest("original names resolve through builtinSample; the bank stays within a bounded memory budget", () => {
     let samples = 0
     for (const family of FAMILIES) {
       for (const zone of ORCHESTRA[family].zones) {
@@ -129,7 +130,7 @@ describe("orchestral bank registration and voice layout", () => {
 })
 
 describe("non-silence, determinism and velocity layers", () => {
-  test("all three presets sound across low, middle and high register, finite and below rails", () => {
+  exampleTest("all three presets sound across low, middle and high register, finite and below rails", () => {
     for (const family of FAMILIES) {
       const preset = PRESETS[family]
       const zones = ORCHESTRA[family].zones
@@ -156,7 +157,7 @@ describe("non-silence, determinism and velocity layers", () => {
     }
   })
 
-  test("sample generator and device playback are bit-deterministic", () => {
+  exampleTest("sample generator and device playback are bit-deterministic", () => {
     for (const family of FAMILIES) {
       const zone = ORCHESTRA[family].zones[1]!
       const name = orchestraSampleName(family, zone.center, "mid")
@@ -173,7 +174,7 @@ describe("non-silence, determinism and velocity layers", () => {
     }
   })
 
-  test("three realistic velocity layers switch and crossfade with equal-power gains", () => {
+  exampleTest("three realistic velocity layers switch and crossfade with equal-power gains", () => {
     for (const family of FAMILIES) {
       const inst = builtinInstrument(PRESETS[family], SR)
       const zone = ORCHESTRA[family].zones[1]!
@@ -197,7 +198,7 @@ describe("non-silence, determinism and velocity layers", () => {
 })
 
 describe("quality over the register, seamless loop and natural release", () => {
-  test("register: strong fundamental pitch, controlled spectral centroid, brighter harder layers", () => {
+  exampleTest("register: strong fundamental pitch, controlled spectral centroid, brighter harder layers", () => {
     for (const family of FAMILIES) {
       const preset = PRESETS[family]
       const zones = ORCHESTRA[family].zones
@@ -218,7 +219,7 @@ describe("quality over the register, seamless loop and natural release", () => {
     }
   })
 
-  test("sustain loops are continuous at the wrap point for every sample", () => {
+  exampleTest("sustain loops are continuous at the wrap point for every sample", () => {
     for (const family of FAMILIES) {
       for (const zone of ORCHESTRA[family].zones) {
         for (const layer of ORCHESTRA_LAYERS) {
@@ -242,7 +243,7 @@ describe("quality over the register, seamless loop and natural release", () => {
     }
   })
 
-  test("release: note-off decays smoothly to silence without an abrupt cliff", () => {
+  exampleTest("release: note-off decays smoothly to silence without an abrupt cliff", () => {
     for (const family of FAMILIES) {
       const preset = PRESETS[family]
       const pitch = ORCHESTRA[family].zones[1]!.center

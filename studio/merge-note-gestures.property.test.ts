@@ -1,6 +1,7 @@
 // Reconciliation of the two Note.expression shapes: upstream amplitude ramps {from,to,ticks,at?}
-// and P1 curves {bend,pressure,brightness}, plus bendCents ramps, in one score.
-import { expect, test } from "bun:test"
+// and expression curves {bend,pressure,brightness}, plus bendCents ramps, in one score.
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { bounce } from "./bounce.ts"
 import { encodeMidi } from "./midi.ts"
 import { expandScore, validateScore } from "./score.ts"
@@ -15,7 +16,7 @@ const score = (notes: unknown[]): Score => ({
 const ramp = { id: "a", at: 0, duration: 960, pitch: 60, velocity: 100, bendCents: { from: -100, to: 0, ticks: 120 }, expression: { from: 1, to: 0.5, ticks: 480 } }
 const curves = { id: "b", at: 960, duration: 960, pitch: 64, velocity: 100, expression: { bend: [{ offsetTick: 0, semitones: 0 }, { offsetTick: 480, semitones: 1 }] } }
 
-test("ramp and curve expression coexist: validate, expand, bounce", async () => {
+exampleTest("ramp and curve expression coexist: validate, expand, bounce", async () => {
   const s = validateScore(score([ramp, curves]))
   const [t] = expandScore(s)
   expect(t!.notes[0]).toMatchObject({ bendCents: ramp.bendCents, expression: ramp.expression })
@@ -24,7 +25,7 @@ test("ramp and curve expression coexist: validate, expand, bounce", async () => 
   expect(out[0]!.some(x => x !== 0)).toBe(true)
 })
 
-test("bad ramp keys and ranges are rejected; MIDI export refuses ramps but exports curves", () => {
+exampleTest("bad ramp keys and ranges are rejected; MIDI export refuses ramps but exports curves", () => {
   expect(() => validateScore(score([{ ...ramp, expression: { from: 1, to: 2, ticks: 10 } }]))).toThrow()
   expect(() => validateScore(score([{ ...ramp, expression: { from: 1, to: 0.5, ticks: 10, extra: 1 } }]))).toThrow()
   expect(() => encodeMidi(validateScore(score([ramp])))).toThrow(/ramps/)

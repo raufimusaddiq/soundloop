@@ -35,7 +35,7 @@
 //  * A real directory (or file) at <id>/<version> is never replaced, on any platform.
 import { createHash, randomUUID } from "node:crypto"
 import { readFileSync, readdirSync } from "node:fs"
-import { mkdir, mkdtemp, stat, readFile, readlink, readdir, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, stat, readFile, readlink, readdir, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import { basename, dirname, join, relative, resolve } from "node:path"
 
 export interface PackageVersion {
@@ -394,7 +394,14 @@ export class Packages {
   async #pointerHex(ptr: string): Promise<string | null> {
     try { return basename(await readlink(ptr)) } catch (e) {
       if (errCode(e) === "ENOENT") return null
-      if (errCode(e) === "EINVAL") throw new NotAPointer(`refusing to replace ${ptr}: not a package pointer`)
+      if (errCode(e) === "EINVAL") {
+        // A concurrent rename can invalidate readlink on macOS. Only a confirmed
+        // non-link is permanent; let the swap loop retry a changed pointer.
+        if (!(await lstat(ptr)).isSymbolicLink()) {
+          throw new NotAPointer(`refusing to replace ${ptr}: not a package pointer`)
+        }
+        return basename(await readlink(ptr))
+      }
       throw e
     }
   }

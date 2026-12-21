@@ -1,5 +1,5 @@
 // studio/dsp/bench-gate.ts — pure RTF report / baseline comparison / Markdown table helpers
-// (shared by `bun run bench` and studio/p2-bench-gate.property.test.ts).
+// (shared by `bun run bench` and studio/bench-gate.property.test.ts).
 export interface BenchScenarioResult {
   id: string
   name: string

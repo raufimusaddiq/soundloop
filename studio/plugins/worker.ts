@@ -7,7 +7,7 @@
 // reports its own lifecycle in shared memory (C_WORKER_STATE / C_HEARTBEAT /
 // C_EXIT_CODE) and wakes the main thread when it dies; see announceExit().
 import { workerData } from "node:worker_threads"
-import { mkdirSync, rmSync } from "node:fs"
+import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { assertTrustedBinary } from "./scan.ts"
@@ -149,7 +149,7 @@ let lastChildPid = 0
 // ---- shared-memory audio transport (opt-in per host instance) --------------
 // Bun.mmap is unavailable on Windows ("mmapFile is not supported on
 // Windows"), so map via kernel32 CreateFileMapping/MapViewOfFile through
-// bun:ffi (POSIX: libc mmap). Any failure leaves shm === null and every
+// bun:ffi (POSIX: Bun.mmap). Any failure leaves shm === null and every
 // block rides the pipe exactly as before.
 interface ShmHandle {
   view: Uint8Array
@@ -229,41 +229,23 @@ function openShm(path: string): ShmHandle | null {
       },
     }
   }
-  // POSIX: libc mmap over a temp file. B7: libc.so.6 does not exist on macOS
-  // (libSystem.B.dylib) and O_CREAT differs (Linux 0x40, macOS 0x0200).
+  // Let the runtime handle POSIX open flags and the variadic open(2) ABI,
+  // which differs on Apple Silicon. Bun owns the mapping until the view dies.
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const fd = openSync(path, "wx+", 0o600)
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { dlopen, toArrayBuffer } = require("bun:ffi") as typeof import("bun:ffi")
-    const libcPath = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6"
-    const O_CREAT = process.platform === "darwin" ? 0x0200 : 0x40
-    const libc = dlopen(libcPath, {
-      open: { args: ["ptr", "i32", "i32"], returns: "i32" },
-      ftruncate: { args: ["i32", "i64"], returns: "i32" },
-      mmap: { args: ["ptr", "u64", "i32", "i32", "i32", "i64"], returns: "ptr" },
-      munmap: { args: ["ptr", "u64"], returns: "i32" },
-      close: { args: ["i32"], returns: "i32" },
-    } as never)
-    try { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }) } catch { return null }
-    const enc2 = new TextEncoder()
-    const fd = (libc.symbols as any).open(enc2.encode(path + "\0"), 0x2 | O_CREAT, 0o600)
-    if (fd < 0) return null
-    if ((libc.symbols as any).ftruncate(fd, BigInt(SHM_BYTES)) !== 0) { (libc.symbols as any).close(fd); return null }
-    const view = (libc.symbols as any).mmap(null, BigInt(SHM_BYTES), 3, 1, fd, 0n)
-    // B7: MAP_FAILED is (void*)-1; bun:ffi returns it as BigInt 0xffff...ff.
-    if (!view || BigInt(view) === 0xffffffffffffffffn || BigInt(view) === 0n) { (libc.symbols as any).close(fd); return null }
-    const ab = toArrayBuffer(view as never, 0, SHM_BYTES)
-    const dv = new DataView(ab)
-    dv.setUint32(0, SHM_MAGIC, true); dv.setUint32(4, SHM_VERSION, true)
-    dv.setUint32(8, MAX_BLOCK_FRAMES, true); dv.setUint32(12, 10, true)
-    return {
-      view: new Uint8Array(ab), path,
-      close: () => {
-        try { (libc.symbols as any).munmap(view, BigInt(SHM_BYTES)) } catch {}
-        try { (libc.symbols as any).close(fd) } catch {}
-        try { rmSync(path, { force: true }) } catch {}
-      },
-    }
-  } catch { return null }
+    try { ftruncateSync(fd, SHM_BYTES) } finally { closeSync(fd) }
+    const view = Bun.mmap(path, { shared: true })
+    const dv = new DataView(view.buffer, view.byteOffset, view.byteLength)
+    dv.setUint32(0, SHM_MAGIC, true)
+    dv.setUint32(4, SHM_VERSION, true)
+    dv.setUint32(8, MAX_BLOCK_FRAMES, true)
+    dv.setUint32(12, 10, true)
+    return { view, path, close: () => rmSync(path, { force: true }) }
+  } catch {
+    rmSync(path, { force: true })
+    return null
+  }
 }
 
 function closeShm(): void {

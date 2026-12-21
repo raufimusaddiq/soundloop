@@ -1,6 +1,7 @@
 // studio/discovery-inline.property.test.ts — focused coverage for host-resolved inline SFZ,
 // SFZ asset sample aliasing, referenced-only asset reads, sfzAssets availability, and pack preservation.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { createHash } from "node:crypto"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -46,7 +47,7 @@ const inlineSfz = (wavHash: string, flacHash: string): string => [
 ].join("\n")
 
 describe("discovery inline SFZ", () => {
-  test("inline SFZ resolves project ids/hashes with .wav/.flac aliases and keeps gen/ samples; unreferenced corrupt assets are not read", () => {
+  exampleTest("inline SFZ resolves project ids/hashes with .wav/.flac aliases and keeps gen/ samples; unreferenced corrupt assets are not read", () => {
     withProject({ id: "ms", type: "stock.multisampler", sfz: "<region> sample=gen/kick_v0_rr1.wav", params: {} }, (p) => {
       const wav = pcm(440), flac = b64(FLAC_ST16)
       const wh = sha(wav), fh = sha(flac)
@@ -77,7 +78,7 @@ describe("discovery inline SFZ", () => {
     })
   })
 
-  test("SFZ asset resolves referenced sample aliases and ignores unreferenced corrupt assets", () => {
+  exampleTest("SFZ asset resolves referenced sample aliases and ignores unreferenced corrupt assets", () => {
     const wav = pcm(330), flac = b64(FLAC_ST16)
     const wh = sha(wav), fh = sha(flac)
     const sfz = [
@@ -108,7 +109,7 @@ describe("discovery inline SFZ", () => {
     })
   })
 
-  test("sfzAssets reports id/hash/available only, for valid, missing, corrupt and non-SFZ assets", () => {
+  exampleTest("sfzAssets reports id/hash/available only, for valid, missing, corrupt and non-SFZ assets", () => {
     const sfzBytes = new TextEncoder().encode("<region> sample=gen/kick_v0_rr1.wav")
     const sfzh = sha(sfzBytes)
     withProject({ id: "ms", type: "stock.multisampler", preset: "stock.keys", params: {} }, (p) => {
@@ -135,7 +136,7 @@ describe("discovery inline SFZ", () => {
     })
   })
 
-  test("locked packs still resolve through the pack cache unchanged", () => {
+  exampleTest("locked packs still resolve through the pack cache unchanged", () => {
     const wav = pcm(440)
     const artifact = encodePack("<region> sample=tone.wav", { "tone.wav": wav })
     const lockHash = `sha256-${sha(artifact)}`

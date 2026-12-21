@@ -1,6 +1,7 @@
 // studio/film.property.test.ts — exact rational 48 kHz frame/sample math, SMPTE
 // drop/non-drop timecode, and the editor-neutral film manifest/cue sheet.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import {
@@ -41,7 +42,7 @@ function fixture(): Score {
 }
 
 describe("exact rational frame/sample conversions", () => {
-  test("matches rounded 48 kHz anchors, including NTSC rates", () => {
+  exampleTest("matches rounded 48 kHz anchors, including NTSC rates", () => {
     expect(parseRate()).toEqual({ num: 24, den: 1 })
     expect(parseRate("48000/2002")).toEqual({ num: 24000, den: 1001 })
     expect(frameToSample(1, "24/1")).toBe(2000)
@@ -60,7 +61,7 @@ describe("exact rational frame/sample conversions", () => {
     expect(frameToSample(0, "24000/1001")).toBe(0)
   })
 
-  test("rejects invalid rates and out-of-range inputs", () => {
+  exampleTest("rejects invalid rates and out-of-range inputs", () => {
     for (const bad of ["24", "0/1", "24/0", "-24/1", "24/-1", "23.976/1", "24/1x", "1/2"])
       expect(() => parseRate(bad), bad).toThrow()
     expect(parseRate("300/1")).toEqual({ num: 300, den: 1 })
@@ -94,7 +95,7 @@ describe("exact rational frame/sample conversions", () => {
 })
 
 describe("SMPTE drop/non-drop timecode", () => {
-  test("known drop-frame boundaries and separators", () => {
+  exampleTest("known drop-frame boundaries and separators", () => {
     expect(formatTimecode(0, "30000/1001", true)).toBe("00:00:00;00")
     expect(formatTimecode(1799, "30000/1001", true)).toBe("00:00:59;29")
     expect(formatTimecode(1800, "30000/1001", true)).toBe("00:01:00;02")
@@ -126,7 +127,7 @@ describe("SMPTE drop/non-drop timecode", () => {
     expect(shiftTimecode("00:01:00;02", -1800, "30000/1001")).toBe("00:00:00;00")
   })
 
-  test("validates and formats near midnight without adding or dropping a frame", () => {
+  exampleTest("validates and formats near midnight without adding or dropping a frame", () => {
     const day24 = 24 * 86_400
     const last24 = day24 - 1
     expect(parseTimecode("23:59:59:23", "24/1")).toMatchObject({ frames: last24, dropFrame: false })
@@ -142,7 +143,7 @@ describe("SMPTE drop/non-drop timecode", () => {
     expect(() => parseTimecode("23:59:60;00", "30000/1001")).toThrow(/out of range/)
   })
 
-  test("SMPTE labels are reversible through 2-digit nominal rates and reject nominal >100", () => {
+  exampleTest("SMPTE labels are reversible through 2-digit nominal rates and reject nominal >100", () => {
     expect(formatTimecode(99, "100/1")).toBe("00:00:00:99")
     expect(timecodeToFrames("00:00:00:99", "100/1")).toBe(99)
     expect(formatTimecode(100, "100/1")).toBe("00:00:01:00")
@@ -192,7 +193,7 @@ describe("SMPTE drop/non-drop timecode", () => {
 })
 
 describe("filmManifest", () => {
-  test("master default preserves exact audio sample count and derives picture span by rational ceil", () => {
+  exampleTest("master default preserves exact audio sample count and derives picture span by rational ceil", () => {
     const score = fixture()
     const out = filmManifest(score, "rev-1", ["master"], 48_001, {})
     expect(out).toMatchObject({
@@ -215,7 +216,7 @@ describe("filmManifest", () => {
     expect(out.cues).toEqual(out.markers)
   })
 
-  test("partial last picture frame is covered with exact rational ceil across rates", () => {
+  exampleTest("partial last picture frame is covered with exact rational ceil across rates", () => {
     const score = fixture()
     const cases: [string, number, number][] = [
       ["24/1", 1, 1],
@@ -238,7 +239,7 @@ describe("filmManifest", () => {
     }
   })
 
-  test("selected tracks keep input order, stable IDs, role default/overrides and safe unique files", () => {
+  exampleTest("selected tracks keep input order, stable IDs, role default/overrides and safe unique files", () => {
     const score = fixture()
     const a = filmManifest(score, "rev-1", ["bass", "lead"], 96_000, { roles: { lead: "dialogue" } })
     const b = filmManifest(score, "rev-1", ["bass", "lead"], 96_000, { roles: { lead: "dialogue" } })
@@ -262,7 +263,7 @@ describe("filmManifest", () => {
     expect(changed.files.every((f, i) => f !== a.files[i])).toBe(true)
   })
 
-  test("unsafe track IDs/revisions still yield safe filenames and stable unique stem IDs", () => {
+  exampleTest("unsafe track IDs/revisions still yield safe filenames and stable unique stem IDs", () => {
     const score = fixture()
     score.tracks = [
       { id: "a/b", name: "Slash", clips: [] },
@@ -283,7 +284,7 @@ describe("filmManifest", () => {
     expect(out.stems[2]!.id).toBe("safe.track_1")
   })
 
-  test("startTimecode places sample zero: stem at and cue sample/frame/timecode include placement once", () => {
+  exampleTest("startTimecode places sample zero: stem at and cue sample/frame/timecode include placement once", () => {
     const score = fixture()
     const out = filmManifest(score, "r", ["master"], 192_001, { fps: "24/1", startTimecode: "00:00:05:00" })
     expect(out.stems[0]!.at).toBe(240_000)
@@ -311,7 +312,7 @@ describe("filmManifest", () => {
     expect(out.cues.some((c) => c.id === "section-4")).toBe(false)
   })
 
-  test("drop-frame 30000/1001 placement includes start once and filters exclusive WAV end", () => {
+  exampleTest("drop-frame 30000/1001 placement includes start once and filters exclusive WAV end", () => {
     const score = fixture()
     const fps = "30000/1001"
     const start = "01:00:00;00"
@@ -338,7 +339,7 @@ describe("filmManifest", () => {
     expect(oneMore.frames).toBe(ceilSpan(192_001, "30000/1001"))
   })
 
-  test("Markers only include sections inside the actual WAV, exclusive end", () => {
+  exampleTest("Markers only include sections inside the actual WAV, exclusive end", () => {
     const score = fixture()
     const cuesAt = (samples: number) => filmManifest(score, "r", ["master"], samples, {}).cues.map((c) => c.startBar)
     expect(cuesAt(95_999)).toEqual([1])
@@ -350,7 +351,7 @@ describe("filmManifest", () => {
     expect(cuesAt(320_532)).toEqual([1, 2, 3, 5])
   })
 
-  test("near-midnight startTimecode validates and wraps end/cues without double-adding placement", () => {
+  exampleTest("near-midnight startTimecode validates and wraps end/cues without double-adding placement", () => {
     const score = fixture()
     const out = filmManifest(score, "r", ["master"], 96_001, { fps: "24/1", startTimecode: "23:59:59:23" })
     const day = 24 * 86_400
@@ -366,7 +367,7 @@ describe("filmManifest", () => {
     expect(df.endTimecode).toBe("00:00:00;29")
   })
 
-  test("roles are free non-empty labels and default to music", () => {
+  exampleTest("roles are free non-empty labels and default to music", () => {
     const score = fixture()
     const custom = filmManifest(score, "r", ["lead", "bass"], 96_001, {
       roles: { lead: "narrator", bass: "foley booth" },
@@ -379,7 +380,7 @@ describe("filmManifest", () => {
     expect(() => filmManifest(score, "r", ["missing"], 48_001, {})).toThrow(/unknown track ID/)
   })
 
-  test("long placements and durations retain exact sample placement and picture spans", () => {
+  exampleTest("long placements and durations retain exact sample placement and picture spans", () => {
     const score = fixture()
     const options = { fps: "24/1", startTimecode: "06:00:00:00" }
     const manifest = filmManifest(score, "r", ["master"], 192_001, options)
@@ -411,7 +412,7 @@ describe("filmManifest", () => {
     expect(near.stems[0]!.at).toBe(691_198_000)
   })
 
-  test("roles override default music and malformed args/ids/frames/timecode are rejected", () => {
+  exampleTest("roles override default music and malformed args/ids/frames/timecode are rejected", () => {
     const score = fixture()
     const roles = filmManifest(score, "r", ["master"], 24, { roles: { master: "sfx" } })
     expect(roles.stems[0]!.role).toBe("sfx")

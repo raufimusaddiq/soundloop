@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import { tmpdir } from "node:os"
@@ -128,7 +129,7 @@ propTest("fresh-vs-cached-WAV-and-restored-take-through-MCP", { maxRuns: 3 }, pr
     } finally { cleanup() }
   }))
 
-test("film ZIP carries aligned float stems, verified cues and never reuses older paths", async () => {
+exampleTest("film ZIP carries aligned float stems, verified cues and never reuses older paths", async () => {
   const { root, call, project, revision, cleanup } = await sessionForTest(stemScore)
   try {
     const args = { tracks: ["music", "dialogue"], roles: { dialogue: "dialogue" },
@@ -228,7 +229,7 @@ test("film ZIP carries aligned float stems, verified cues and never reuses older
   } finally { cleanup() }
 }, 60000)
 
-test("film ZIP is self-contained and accepts arbitrary role labels", async () => {
+exampleTest("film ZIP is self-contained and accepts arbitrary role labels", async () => {
   const { call, project, revision, cleanup } = await sessionForTest(stemScore)
   try {
     const args = { tracks: ["music", "dialogue"], roles: { music: "score", dialogue: "voiceover" },
@@ -286,7 +287,7 @@ test("film ZIP is self-contained and accepts arbitrary role labels", async () =>
   } finally { cleanup() }
 }, 60000)
 
-test("film cue sheet uses absolute 24/1 placement and emits nonempty section cues", async () => {
+exampleTest("film cue sheet uses absolute 24/1 placement and emits nonempty section cues", async () => {
   const source = `return {
     version:1,bpm:300,
     sections:[{startBar:1,role:"intro",name:"Open"},{startBar:2,role:"hook"}],
@@ -317,7 +318,7 @@ test("film cue sheet uses absolute 24/1 placement and emits nonempty section cue
   } finally { cleanup() }
 }, 60000)
 
-test("artifact-path resolves compressed and handoff extensions only for safe IDs", async () => {
+exampleTest("artifact-path resolves compressed and handoff extensions only for safe IDs", async () => {
   const { root, session, project, cleanup } = await sessionForTest()
   try {
     const cases = [["a".repeat(64), "m4a"], ["b".repeat(64), "mp3"], ["c".repeat(64), "zip"]] as const
@@ -337,7 +338,7 @@ test("artifact-path resolves compressed and handoff extensions only for safe IDs
 })
 
 const ffmpeg = process.env.SOUNDLOOP_FFMPEG || Bun.which("ffmpeg")
-const encodeTest = ffmpeg ? test : test.skip
+const encodeTest = ffmpeg ? exampleTest : exampleTest.skip
 
 encodeTest("encode publishes verified m4a/mp3 artifacts with source IDs and resolvable paths", async () => {
   const { root, session, call, project, cleanup } = await sessionForTest()
@@ -373,7 +374,7 @@ encodeTest("encode publishes verified m4a/mp3 artifacts with source IDs and reso
   } finally { cleanup() }
 }, 60000)
 
-test("host block cache reuses prefixes, restores state after late edit and stays out of verifyCache cold", async () => {
+exampleTest("host block cache reuses prefixes, restores state after late edit and stays out of verifyCache cold", async () => {
   const { host, call, project, revision, cleanup } = await sessionForTest(`return {
     version:1,bpm:120,patterns:[],tracks:[{id:"main",name:"Main",clips:[]}]
   }`)
@@ -432,7 +433,7 @@ test("host block cache reuses prefixes, restores state after late edit and stays
   } finally { cleanup() }
 }, 60000)
 
-test("invalid delivery requests fail before publishing files or moving head", async () => {
+exampleTest("invalid delivery requests fail before publishing files or moving head", async () => {
   const { call, project, revision, cleanup } = await sessionForTest()
   try {
     const { id: audio } = await call("bounce", { untilFrame: 48000 })
@@ -457,7 +458,7 @@ test("invalid delivery requests fail before publishing files or moving head", as
   } finally { cleanup() }
 })
 
-test("mix, master, translation and review expose tone checks through MCP", async () => {
+exampleTest("mix, master, translation and review expose tone checks through MCP", async () => {
   const { call, revision, cleanup } = await sessionForTest(`return {
     version:1,bpm:120,tracks:[{id:"lead",name:"Lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}],
     patterns:[{id:"p",length:3840,notes:[{id:"n",at:0,duration:3500,pitch:84,velocity:100}]}],
@@ -485,7 +486,7 @@ test("mix, master, translation and review expose tone checks through MCP", async
   }
 })
 
-test("host plan and default bounce retain the final tap of a long custom impulse", async () => {
+exampleTest("host plan and default bounce retain the final tap of a long custom impulse", async () => {
   const root = mkdtempSync(join(tmpdir(), "sl-custom-ir-"))
   try {
     const sl = new Soundloop(root)

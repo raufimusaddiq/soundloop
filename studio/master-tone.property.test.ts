@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { masteringEvidence } from "./mastering.ts"
 
 const sr = 48000
@@ -7,7 +8,7 @@ const sine = (hz: number, amplitude: number) =>
 const mix = (...parts: Float32Array[]) =>
   parts[0].map((_, i) => parts.reduce((sum, part) => sum + part[i], 0))
 
-test("master tone warning names frequency/time, stays contextual and matches overall gain", () => {
+exampleTest("master tone warning names frequency/time, stays contextual and matches overall gain", () => {
   const pre = mix(sine(1175, .08), sine(300, .2), sine(1318, .05))
   const post = pre.map(v => v * 2) // +6 dB uniform gain only
   const m = masteringEvidence([pre], [post], sr, "lim", {}, [], 1)
@@ -28,7 +29,7 @@ test("master tone warning names frequency/time, stays contextual and matches ove
   expect(m.monoTones.matched?.matchedDeltaDb).toBeCloseTo(0, 1)
 })
 
-test("matched comparison measures the master frequency/time even when another premaster note dominates the band", () => {
+exampleTest("matched comparison measures the master frequency/time even when another premaster note dominates the band", () => {
   const pre = mix(sine(1175, .05), sine(1318, .1), sine(300, .1))
   const post = mix(sine(1175, .25), sine(1318, .1), sine(300, .1))
   const m = masteringEvidence([pre], [post], sr, "lim", {}, [], 1)
@@ -44,7 +45,7 @@ test("matched comparison measures the master frequency/time even when another pr
   expect(m.warnings.some(w => w.includes(`${peak.hz} Hz`) && w.includes(`${peak.atMs} ms`) && w.toLowerCase().includes("matched same-frequency/time change"))).toBe(true)
 })
 
-test("master tone warning degrades cleanly when premaster has no measurable programme", () => {
+exampleTest("master tone warning degrades cleanly when premaster has no measurable programme", () => {
   const post = sine(1175, .25)
   const m = masteringEvidence([new Float32Array(sr)], [post], sr, "lim", {}, [], 1)
   expect(m.monoTones.master.evidence.status).toBe("warn")
@@ -52,7 +53,7 @@ test("master tone warning degrades cleanly when premaster has no measurable prog
   expect(m.warnings.some(w => w.includes(`${m.monoTones.master.peaks[0].hz} Hz`) && w.includes("comparison unavailable"))).toBe(true)
 })
 
-test("matched tone uses the measured lag and preserves intermittent context", () => {
+exampleTest("matched tone uses the measured lag and preserves intermittent context", () => {
   const pre = sine(1200, .08)
   for (let i = 10000; i < 14800; i++) pre[i] += .24 * Math.sin(2 * Math.PI * 2200 * i / sr)
   pre.fill(0, sr - 512)

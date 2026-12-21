@@ -10,7 +10,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, wr
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 
 const buildUrl = pathToFileURL(join(import.meta.dir, "plugins", "build.ts")).href
 const root = mkdtempSync(join(tmpdir(), "soundloop-detect-"))
@@ -60,21 +61,21 @@ describe.skipIf(process.platform === "win32")("detection order and overrides (fa
   const env = (...dirs: string[]): Record<string, string> => ({ PATH: dirs.join(delimiter), HOME: root })
   const kindAndName = (d: Detected): [string, string] | null => (d.c ? [d.c.kind, basename(d.c.bin)] : null)
 
-  test("default order is gcc, then clang, then plain cc (reported as gcc)", () => {
+  exampleTest("default order is gcc, then clang, then plain cc (reported as gcc)", () => {
     expect(kindAndName(detect(env(bin(["gcc", "clang", "cc"]))))).toEqual(["gcc", "gcc"])
     expect(kindAndName(detect(env(bin(["clang", "cc"]))))).toEqual(["clang", "clang"])
     expect(kindAndName(detect(env(bin(["cc"]))))).toEqual(["gcc", "cc"])
     expect(detect(env(bin([])))).toEqual({ c: null, x: null })
   })
 
-  test("SOUNDLOOP_COMPILER prefers an available toolchain (trimmed, case-insensitive)", () => {
+  exampleTest("SOUNDLOOP_COMPILER prefers an available toolchain (trimmed, case-insensitive)", () => {
     const both = env(bin(["gcc", "clang"]))
     expect(kindAndName(detect(both, { SOUNDLOOP_COMPILER: "clang" }))).toEqual(["clang", "clang"])
     expect(kindAndName(detect(both, { SOUNDLOOP_COMPILER: "  CLANG " }))).toEqual(["clang", "clang"])
     expect(kindAndName(detect(both, { SOUNDLOOP_COMPILER: "gcc" }))).toEqual(["gcc", "gcc"])
   })
 
-  test("an unavailable or unknown preference falls back to the default order instead of failing", () => {
+  exampleTest("an unavailable or unknown preference falls back to the default order instead of failing", () => {
     const gccOnly = env(bin(["gcc"]))
     expect(kindAndName(detect(gccOnly, { SOUNDLOOP_COMPILER: "clang" }))).toEqual(["gcc", "gcc"])
     expect(kindAndName(detect(gccOnly, { SOUNDLOOP_COMPILER: "msvc" }))).toEqual(["gcc", "gcc"]) // MSVC only exists on Windows
@@ -82,7 +83,7 @@ describe.skipIf(process.platform === "win32")("detection order and overrides (fa
     expect(kindAndName(detect(gccOnly, { SOUNDLOOP_COMPILER: "" }))).toEqual(["gcc", "gcc"])
   })
 
-  test("C++ driver: sibling of the C compiler first, then g++ / c++ / clang++, skipping drivers that cannot compile", () => {
+  exampleTest("C++ driver: sibling of the C compiler first, then g++ / c++ / clang++, skipping drivers that cannot compile", () => {
     const a = bin(["gcc", "g++"])
     const b = bin(["g++"])
     const sibling = detect(env(a, b))
@@ -100,7 +101,7 @@ describe.skipIf(process.platform === "win32")("detection order and overrides (fa
     expect(detect(env(bin(["gcc"]))).x).toBeNull()
   })
 
-  test("SOUNDLOOP_CXX=none disables C++; a named driver is pinned and never replaced by another", () => {
+  exampleTest("SOUNDLOOP_CXX=none disables C++; a named driver is pinned and never replaced by another", () => {
     const dir = bin({ gcc: OK, "g++": OK, "my-c++": OK, "bad-c++": BROKEN })
     const e = env(dir)
     expect(detect(e, { SOUNDLOOP_CXX: "none" }).x).toBeNull()
@@ -128,14 +129,14 @@ describe.skipIf(process.platform !== "win32")("detection on a Windows runner (re
     return ok
   }
 
-  test("SOUNDLOOP_COMPILER=msvc finds cl.exe through vswhere/vcvars and uses it for C and C++", () => {
+  exampleTest("SOUNDLOOP_COMPILER=msvc finds cl.exe through vswhere/vcvars and uses it for C and C++", () => {
     if (!msvcAvailable()) return
     const d = detect(base, { ...clean, SOUNDLOOP_COMPILER: "msvc" })
     expect(basename(d.c!.bin).toLowerCase()).toBe("cl.exe")
     expect(d.x).toEqual({ kind: "msvc", bin: d.c!.bin }) // one toolchain, one environment
   }, 120_000)
 
-  test("without an override the default order is MinGW gcc when it is on PATH, otherwise MSVC", () => {
+  exampleTest("without an override the default order is MinGW gcc when it is on PATH, otherwise MSVC", () => {
     const d = detect(base, clean)
     if (Bun.which("gcc")) {
       expect(d.c?.kind).toBe("gcc")
@@ -144,14 +145,14 @@ describe.skipIf(process.platform !== "win32")("detection on a Windows runner (re
     }
   }, 120_000)
 
-  test("with gcc removed from PATH the default is MSVC (the usual developer machine)", () => {
+  exampleTest("with gcc removed from PATH the default is MSVC (the usual developer machine)", () => {
     if (!msvcAvailable()) return
     const d = detect(base, { ...clean, [pathKey]: withoutGcc() })
     expect(d.c?.kind).toBe("msvc")
     expect(d.x?.kind).toBe("msvc")
   }, 120_000)
 
-  test("preferring gcc picks it when present; SOUNDLOOP_CXX=none drops C++ but keeps C", () => {
+  exampleTest("preferring gcc picks it when present; SOUNDLOOP_CXX=none drops C++ but keeps C", () => {
     if (Bun.which("gcc")) expect(detect(base, { ...clean, SOUNDLOOP_COMPILER: "gcc" }).c?.kind).toBe("gcc")
     if (!msvcAvailable()) return
     const d = detect(base, { ...clean, SOUNDLOOP_COMPILER: "msvc", SOUNDLOOP_CXX: "none" })

@@ -3,7 +3,8 @@
 // bar line); mid-bar changes are rejected with the nearest valid ticks, and the renderer's
 // plugin transport, live transport, MIDI and DAWproject all read the same validated grid in
 // O(log meter points) instead of walking every bar.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { gen, property } from "@anomaly/tear/pbt"
 import { propTest } from "@anomaly/tear/pbt/bun"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -106,7 +107,7 @@ describe("one bar grid for aligned meter maps", () => {
     expect(barAtTick(lastStart + (far - lastBar) * tpb + tpb - 1, score)).toBe(far)
   }))
 
-  test("a thousand lookups two million bars into a mixed-meter score finish in milliseconds", () => {
+  exampleTest("a thousand lookups two million bars into a mixed-meter score finish in milliseconds", () => {
     // The old sequential walk is O(bars) per call (~2M steps each: minutes in total); the grid is O(log points).
     const map: MeterPoint[] = [{ atTick: 0, numerator: 3, denominator: 4 }, { atTick: 6 * 2880, numerator: 7, denominator: 8 }, { atTick: 6 * 2880 + 4 * 3360, numerator: 1, denominator: 32 }]
     const score = { meterMap: map }
@@ -120,7 +121,7 @@ describe("one bar grid for aligned meter maps", () => {
     expect(performance.now() - started).toBeLessThan(5000)
   })
 
-  test("in-place edits to a meterMap are never served from a stale grid", () => {
+  exampleTest("in-place edits to a meterMap are never served from a stale grid", () => {
     const map: MeterPoint[] = [{ atTick: 0, numerator: 3, denominator: 4 }, { atTick: 3 * 2880, numerator: 4, denominator: 4 }]
     const score = { meterMap: map }
     expect(barStartTick(5, score)).toBe(3 * 2880 + BAR44)
@@ -200,7 +201,7 @@ describe("mid-bar meter changes are rejected with the nearest valid tick", () =>
     }
   }))
 
-  test("a first point after tick 0 must sit on a bar line of the default 4/4", () => {
+  exampleTest("a first point after tick 0 must sit on a bar line of the default 4/4", () => {
     const err = caught(() => validateScore(scoreOf([{ atTick: 1000, numerator: 3, denominator: 4 }])))
     expect(err.code).toBe("METER_NOT_ON_BAR_LINE")
     expect(err.details).toMatchObject({ entity: { index: 0 }, expected: { atTick: 0, bar: 1 }, barLines: { before: { atTick: 0 }, after: { atTick: BAR44, bar: 2 } } })
@@ -208,18 +209,18 @@ describe("mid-bar meter changes are rejected with the nearest valid tick", () =>
     expect(() => validateScore(scoreOf([{ atTick: 2 * BAR44, numerator: 3, denominator: 4 }]))).not.toThrow()
   })
 
-  test("6/8 then 3/4 at tick 7680 names bar line 8640 (the old sequential rule silently used it)", () => {
+  exampleTest("6/8 then 3/4 at tick 7680 names bar line 8640 (the old sequential rule silently used it)", () => {
     const err = caught(() => validateScore(scoreOf([{ atTick: 0, numerator: 6, denominator: 8 }, { atTick: 7680, numerator: 3, denominator: 4 }])))
     expect(err.details).toMatchObject({ expected: { atTick: 8640, bar: 4 }, barLines: { before: { atTick: 5760, bar: 3 }, after: { atTick: 8640, bar: 4 } } })
     expect(err.message).toContain("spans ticks 5760..8640 (2880 ticks per bar)")
   })
 
-  test("the suggested tick does not duplicate the previous meter change", () => {
+  exampleTest("the suggested tick does not duplicate the previous meter change", () => {
     const map = [{ atTick: 0, numerator: 4, denominator: 4 }, { atTick: 1, numerator: 3, denominator: 4 }]
     expect(caught(() => validateScore(scoreOf(map))).details?.expected.atTick).toBe(3840)
   })
 
-  test("a score saved with a mid-bar change is repaired by one meterMap edit using the suggested tick", () => {
+  exampleTest("a score saved with a mid-bar change is repaired by one meterMap edit using the suggested tick", () => {
     // Revisions are read without validation, so an old session loads; only use of the grid (or the next write) rejects it.
     const old = scoreOf([{ atTick: 0, numerator: 6, denominator: 8 }, { atTick: 7680, numerator: 3, denominator: 4 }])
     const err = caught(() => validateProject(old))
@@ -229,7 +230,7 @@ describe("mid-bar meter changes are rejected with the nearest valid tick", () =>
     expect(barStartTick(5, repaired)).toBe(3 * 2880 + 2880)
   })
 
-  test("the host edit path rejects a mid-bar change with recovery details and leaves the head alone", async () => {
+  exampleTest("the host edit path rejects a mid-bar change with recovery details and leaves the head alone", async () => {
     const root = mkdtempSync(join(tmpdir(), "sl-meter-grid-"))
     try {
       const host = new Soundloop(root)

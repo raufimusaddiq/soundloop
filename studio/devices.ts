@@ -2324,15 +2324,24 @@ const synthDevice = (p: Params, sr: number, options: DeviceBuildOptions = {}): B
                 const hk = Math.min(hh.n - 1, 32) // excludes the current sample, pushed below
                 for (let k = hk; k >= 1; k--) {
                   const idx = (hh.w - 1 - k) & 63
-                  hb.upL.push(hh.l[idx]!, hbA, 0); hb.upR.push(hh.r[idx]!, hbB, 0)
+                  hb.upL.push(hh.l[idx]!, hbA, 0)
                   hb.dnL.push(driveSat(hbA[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbA[1]!, filterDrive, filterDriveNorm, filterDriveDb))
-                  hb.dnR.push(driveSat(hbB[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbB[1]!, filterDrive, filterDriveNorm, filterDriveDb))
+                  if (voiceUnison > 1) {
+                    hb.upR.push(hh.r[idx]!, hbB, 0)
+                    hb.dnR.push(driveSat(hbB[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbB[1]!, filterDrive, filterDriveNorm, filterDriveDb))
+                  }
                 }
               }
             }
-            hb.upL.push(rawL, hbA, 0); hb.upR.push(rawR, hbB, 0)
+            // A single oscillator has unity L/R gains for the voice's lifetime.
+            // Its pre-drive history is mono; stereo note panning happens below.
+            hb.upL.push(rawL, hbA, 0)
             rawL = hb.dnL.push(driveSat(hbA[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbA[1]!, filterDrive, filterDriveNorm, filterDriveDb))
-            rawR = hb.dnR.push(driveSat(hbB[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbB[1]!, filterDrive, filterDriveNorm, filterDriveDb))
+            if (voiceUnison === 1) rawR = rawL
+            else {
+              hb.upR.push(rawR, hbB, 0)
+              rawR = hb.dnR.push(driveSat(hbB[0]!, filterDrive, filterDriveNorm, filterDriveDb), driveSat(hbB[1]!, filterDrive, filterDriveNorm, filterDriveDb))
+            }
             // Engagement crossfade: the HB pair carries ~24 samples of group delay, so blend
             // from the un-delayed dry signal over ~1 ms instead of jumping phase (or freezing).
             if (hb.fade < HB_FADE) {

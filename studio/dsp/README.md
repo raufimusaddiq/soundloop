@@ -98,7 +98,7 @@ function voice(v, p, s, d, t) {
   sample data. Tables cannot be read as values, assigned, or used inside helpers (pass the phase in).
 - Interpreter reference: provide `readTable`/`readTable2D` globals over the same data (see
   `readTableRef`/`readTable2DRef` in `tables.ts`) and pass `t` as an object of table handles.
-  `p2-wavetable-dsl-v3.property.test.ts` asserts compiled output matches it within 1e-6.
+  `wavetable-dsl-v3.property.test.ts` asserts compiled output matches it within 1e-6.
 ## Independent note gestures and DSP arrays
 
 Use per-note ramps instead of a shared pitch lane when notes overlap. For

@@ -11,7 +11,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Worker } from "node:worker_threads"
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect } from "bun:test"
+import { exampleTest } from "./tear-example.ts"
 import { PluginError, PluginWorker } from "./plugins/client.ts"
 import { buildPlugins, hasPluginCompiler, type BuildResult } from "./plugins/build.ts"
 import { C_CHILD_PID, C_HEARTBEAT, C_WORKER_STATE, WS_EXITED, WS_READY } from "./plugins/protocol.ts"
@@ -20,7 +21,7 @@ const SR = 48000
 const FAULT_WORKER = fileURLToPath(new URL("./plugins/test-workers/fault-worker.ts", import.meta.url))
 const FAULT_ARM_WORD = 23 // keep in sync with fault-worker.ts (which must not be imported here)
 const NO_HOST = "/nonexistent-soundloop-host"
-const ntest = hasPluginCompiler() ? test : test.skip
+const ntest = hasPluginCompiler() ? exampleTest : exampleTest.skip
 
 let dir = ""
 let built: BuildResult | undefined
@@ -42,6 +43,11 @@ async function waitFor(pred: () => boolean, ms: number): Promise<boolean> {
 /** Gone or an unreaped zombie (a SIGKILLed child of a dead worker thread may stay a zombie). */
 function gone(pid: number): boolean {
   try { process.kill(pid, 0) } catch { return true }
+  if (process.platform === "darwin") {
+    // macOS has no /proc. A zombie still answers kill(pid, 0).
+    const ps = Bun.spawnSync(["ps", "-p", String(pid), "-o", "stat="])
+    return ps.exitCode === 0 && /^[ZX]/.test(ps.stdout.toString().trim())
+  }
   try { return /^\d+ \(.*\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")) } catch { return false }
 }
 /** Run `fn` with the fault mode visible to workers created inside it. */
@@ -62,7 +68,7 @@ function thrown(fn: () => unknown): { err: PluginError; ms: number } {
 const block = () => ({ l: new Float32Array(64), r: new Float32Array(64) })
 
 describe("worker-thread death is detected while the main thread is parked in Atomics.wait (no native build)", () => {
-  test("a worker entry that never loads fails at the boot deadline, not after the 30 s startup budget", () => {
+  exampleTest("a worker entry that never loads fails at the boot deadline, not after the 30 s startup budget", () => {
     const w = new PluginWorker({
       workerFile: join(tmpdir(), "soundloop-no-such-worker.ts"), hostPath: NO_HOST,
       workerBootMs: 300, startupTimeoutMs: 30000, deviceId: "dev-missing", pluginId: "p",
@@ -86,7 +92,7 @@ describe("worker-thread death is detected while the main thread is parked in Ato
     }
   }, 20000)
 
-  test("boot deadline is measured from construction: a slow start inside the window is tolerated, one outside it is not", async () => {
+  exampleTest("boot deadline is measured from construction: a slow start inside the window is tolerated, one outside it is not", async () => {
     await withFault("slow-boot", () => {
       // inside: the worker starts after ~800 ms and answers (with its own spawn failure, since there is no host)
       const ok = new PluginWorker({ workerFile: FAULT_WORKER, hostPath: NO_HOST, workerBootMs: 10000, startupTimeoutMs: 30000 })
@@ -108,7 +114,7 @@ describe("worker-thread death is detected while the main thread is parked in Ato
   }, 30000)
 
   for (const mode of ["wedge", "silent-exit"] as const) {
-    test(`a worker that goes silent (${mode}) is declared unresponsive by the heartbeat, not at the 32 s deadline`, async () => {
+    exampleTest(`a worker that goes silent (${mode}) is declared unresponsive by the heartbeat, not at the 32 s deadline`, async () => {
       await withFault(mode, () => {
         // wedge: event loop blocked. silent-exit: thread ends without any announcement,
         // and its "exit" event cannot be delivered while this thread is blocked.
@@ -132,7 +138,7 @@ describe("worker-thread death is detected while the main thread is parked in Ato
     }, 20000)
   }
 
-  test("a worker whose exit event was already delivered is refused before anything is sent", async () => {
+  exampleTest("a worker whose exit event was already delivered is refused before anything is sent", async () => {
     const w = new PluginWorker({ hostPath: NO_HOST, startupTimeoutMs: 30000 })
     try {
       expect(await waitFor(() => Atomics.load(w.bridge.ctrl, C_WORKER_STATE) === WS_READY, 5000)).toBe(true)
