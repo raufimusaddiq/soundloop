@@ -43,6 +43,11 @@ async function waitFor(pred: () => boolean, ms: number): Promise<boolean> {
 /** Gone or an unreaped zombie (a SIGKILLed child of a dead worker thread may stay a zombie). */
 function gone(pid: number): boolean {
   try { process.kill(pid, 0) } catch { return true }
+  if (process.platform === "darwin") {
+    // macOS has no /proc. A zombie still answers kill(pid, 0).
+    const ps = Bun.spawnSync(["ps", "-p", String(pid), "-o", "stat="])
+    return ps.exitCode === 0 && /^[ZX]/.test(ps.stdout.toString().trim())
+  }
   try { return /^\d+ \(.*\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")) } catch { return false }
 }
 /** Run `fn` with the fault mode visible to workers created inside it. */

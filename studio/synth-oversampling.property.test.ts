@@ -2,8 +2,6 @@
 // stock.synth filterDriveDb tanh stage (HbUp/HbDown, shared with stock.saturation).
 import { describe, expect } from "bun:test"
 import { exampleTest } from "./tear-example.ts"
-import { join } from "node:path"
-import { rmSync } from "node:fs"
 import { createDevice, type DeviceEvent } from "./devices.ts"
 
 const SR = 48000
@@ -122,27 +120,14 @@ describe("stock.synth filter-drive oversampling", () => {
     console.log(`alias: dominant component ${peakDropDb.toFixed(1)} dB (bin ${peakBin}), all non-harmonic bins ${sumDropDb.toFixed(1)} dB`)
   })
 
-  exampleTest("filterDriveDb 0 is bit-identical to the baseline (a158074)", async () => {
-    // Materialise the base-commit device next to this file so its relative imports resolve.
-    const p0Path = join(import.meta.dir, ".p0-devices.ts")
-    const src = Bun.spawnSync(["git", "show", "a158074:studio/devices.ts"], { cwd: join(import.meta.dir, "..") }).stdout.toString()
-    expect(src.length).toBeGreaterThan(0)
-    await Bun.write(p0Path, src)
-    try {
-      const p0PathRel = "./.p0-devices.ts"
-      const p0 = (await import(p0PathRel)) as { createDevice: typeof createDevice }
-      const params = { waveform: "saw", cutoffHz: 4000, attackS: 0.002, decayS: 0.05, sustain: 0.7, releaseS: 0.1 }
-      const events: DeviceEvent[] = [{ offset: 0, pitch: 60, velocity: 100, durationFrames: 120 }]
-      const run = (cd: typeof createDevice): Float32Array => {
-        const dev = cd("stock.synth", params, SR)
-        const l = new Float32Array(512), r = new Float32Array(512)
-        dev.process(l, r, { events })
-        return l
-      }
-      expect(Array.from(run(createDevice))).toEqual(Array.from(run(p0.createDevice)))
-    } finally {
-      rmSync(p0Path, { force: true })
-    }
+  exampleTest("filterDriveDb 0 is bit-identical to the baseline (a158074)", () => {
+    // SHA-256 of the two Float32 channels (left then right) rendered by
+    // a158074:studio/devices.ts. Works in shallow checkouts and source archives.
+    const params = { waveform: "saw", cutoffHz: 4000, attackS: 0.002, decayS: 0.05, sustain: 0.7, releaseS: 0.1 }
+    const events = [{ offset: 0, pitch: 60, velocity: 100, durationFrames: 120 }]
+    const { l, r } = renderSynth(params, events, 512)
+    expect(new Bun.CryptoHasher("sha256").update(l).update(r).digest("hex"))
+      .toBe("01c8223bb0ecb5a5a1356748e2ca5d3f34a8c3e69075ddccbd1384ab51aa322e")
   })
 
   exampleTest("filterDriveDb 12 is block-subdivision invariant (64 vs 256 frames)", () => {

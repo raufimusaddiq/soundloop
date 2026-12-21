@@ -2,7 +2,7 @@
 // hosting through the unified plugin runtime (scan -> resolve/pin -> PluginWorker
 // -> vst3-host), native build + fault isolation, mixed CLAP+VST3 bounce.
 import { createHash } from "node:crypto"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { afterAll, describe, expect } from "bun:test"
@@ -28,7 +28,7 @@ const ctest = have ? exampleTest : exampleTest.skip
 
 const tempDirs: string[] = []
 function tempDir(prefix: string): string {
-  const d = mkdtempSync(join(tmpdir(), prefix))
+  const d = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
   tempDirs.push(d)
   return d
 }
@@ -109,8 +109,10 @@ function vst3HostCount(): number {
   }
   // Count only this suite's vst3-host (spawned by absolute path) so concurrent test processes don't skew it.
   const pattern = `^${built().vst3.host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}( |$)`
-  const r = Bun.spawnSync(["pgrep", "-c", "-f", pattern], { stdout: "pipe" })
-  return Number(new TextDecoder().decode(r.stdout).trim() || 0)
+  const r = Bun.spawnSync(["pgrep", "-f", pattern], { stdout: "pipe" })
+  // BSD pgrep has no -c. Exit 1 means no matches; other errors must fail the check.
+  if (r.exitCode !== 0 && r.exitCode !== 1) throw new Error(r.stderr.toString())
+  return r.stdout.toString().split(/\r?\n/).filter(Boolean).length
 }
 
 describe("out-of-process VST3 hosting", () => {
