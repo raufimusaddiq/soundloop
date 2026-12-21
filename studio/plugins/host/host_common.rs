@@ -706,32 +706,8 @@ impl<R: BufRead> Reader<R> {
                 break;
             }
             if too_long {
-                loop {
-                    let mut drain_n = 0usize;
-                    let mut found = false;
-                    {
-                        let buf = match self.inner.fill_buf() {
-                            Ok(b) => b,
-                            Err(_) => break,
-                        };
-                        if buf.is_empty() {
-                            break;
-                        }
-                        if let Some(pos) = buf.iter().position(|&x| x == b'\n') {
-                            drain_n = pos + 1;
-                            found = true;
-                        } else {
-                            drain_n = buf.len();
-                        }
-                    }
-                    if drain_n == 0 {
-                        break;
-                    }
-                    self.inner.consume(drain_n);
-                    if found {
-                        break;
-                    }
-                }
+                // Discard the rest of this request without buffering an unbounded line.
+                let _ = self.inner.skip_until(b'\n');
                 self.line.clear();
                 return Line::TooLong;
             }
