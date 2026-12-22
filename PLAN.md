@@ -1,5 +1,8 @@
 # Soundloop: an agent-native audio workstation
 
+See [Rewriting Soundloop in Blood](BLOODYSOUND.md) for the proposed host
+migration, compatibility tests and release criteria. The current host uses Bun.
+
 **Goal:** Give a coding agent a persistent, editable music project it can
 compose, render, critique, revise and hand to a producer. The first demo is
 a 16-bar house groove at 128 BPM with two alternative drops. A listener
