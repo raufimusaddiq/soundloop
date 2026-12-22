@@ -1,0 +1,47 @@
+name: Blood source checks
+
+on:
+  workflow_call:
+  push:
+    branches: [feat/bloodysound]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require documentation cleanup when the Bun CLI is retired
+        run: |
+          if [[ ! -f studio/cli.ts ]]; then
+            docs=$(git ls-files -- ':(icase)*.md' ':(icase)*.markdown' \
+              ':(exclude,top)THIRD_PARTY.md' ':(exclude,top)blood/vendor/**')
+            if [[ -n "$docs" ]]; then
+              printf 'Move remaining guidance into executable help and tests, then remove:\n%s\n' "$docs" >&2
+              exit 1
+            fi
+          fi
+      - name: Install Blood 0.0.19
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+          echo '1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tar.gz' | sha256sum -c -
+          mkdir blood
+          tar -xzf blood.tar.gz -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          printf '%s\n' '#!/bin/sh' 'exec clang -fuse-ld=lld "$@"' > blood-cc
+          chmod +x blood-cc
+          echo "BLOOD_CC=$RUNNER_TEMP/blood-cc" >> "$GITHUB_ENV"
+      - name: Test the comment checker
+        working-directory: tools/no-comments
+        run: |
+          blood test --engine native
+          blood check
+          blood lint
+      - name: Reject comments in Soundloop Blood sources
+        run: tools/lint-blood
