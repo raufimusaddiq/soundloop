@@ -86,5 +86,5 @@ All 22 [stock descriptors](studio/mixer.ts) have [device factories](studio/devic
 Test the following with both configured and absent values. Keep host paths out of MCP messages.
 
 - [Local setup](studio/cli.ts#L225): `SOUNDLOOP_HOME`, `SOUNDLOOP_REGISTRY`; [plugin lookup](studio/plugins/scan.ts): `SOUNDLOOP_PLUGIN_PATH`, `CLAP_PATH`, `VST3_PATH`, `LV2_PATH`. Check `SOUNDLOOP_PLUGIN_SHM`, `SOUNDLOOP_MONITOR_DEVICE`, `SOUNDLOOP_NATIVE_MONITOR`, `SOUNDLOOP_FFMPEG` and `SOUNDLOOP_FFMPEG_TIMEOUT_MS`.
-- [Source builds](studio/host.ts#L1371) may build missing plugin helpers; the [monitor](studio/audio/build.ts) caches a local binary. Test the standalone bundle separately with no build tools installed. Keep Rust and C compiler selection in the build scripts.
+- [Source builds](studio/host.ts#L1371) may build missing plugin helpers; the [monitor](studio/audio/build.ts) caches a local binary. Test the standalone bundle separately with no build tools installed. Keep compiler selection in the legacy build scripts only. Verify that the candidate never tries to invoke `rustc` or Bun on first use.
 - For reference comparisons, record the effective [kernel mode](studio/dsp/kernels.ts#L1125) and `SOUNDLOOP_KERNELS`. Run opt-in benchmark cases on idle hardware and inventory conditional skips. Document removal of any TypeScript-only switch before retiring that backend.
