@@ -637,6 +637,7 @@ pub fn host_load_preset(host: Host, req: std.json.Value) -> str needs { ClapCall
 
 @derive(Copy)
 priv struct EvRec {
+    immediate: bool = false,
     time: u32,
     kind: u16,
     i0: i32,
@@ -740,8 +741,14 @@ priv fn emit_ev(evs: buf<EvRec>, n: u64, addr: u64) needs { std.Unsafe } {
     }
 }
 
+priv fn event_rank(event: EvRec) -> u16 {
+    if event.kind == CLAP_EVENT_NOTE_OFF && !event.immediate { return 0 }
+    if event.kind == CLAP_EVENT_NOTE_ON || event.kind == CLAP_EVENT_NOTE_OFF { return 1 }
+    event.kind
+}
+
 priv fn ev_less(a: EvRec, b: EvRec) -> bool {
-    if a.time != b.time { a.time < b.time } else { a.kind < b.kind }
+    if a.time != b.time { a.time < b.time } else { event_rank(a) < event_rank(b) }
 }
 
 priv fn sort_evs(mut evs: buf<EvRec>) {

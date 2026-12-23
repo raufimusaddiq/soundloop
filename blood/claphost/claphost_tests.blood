@@ -185,3 +185,33 @@ test "native-descriptor-json-reads-c-strings" {
         ClapSys.free(base)
     }
 }
+
+test "native-clap-pan-converts-bipolar-values-and-clamps" {
+    let host = Host.new()
+    let events: buf<EvRec> = std.buf.new<EvRec>()
+    let request = std.json.Value.parse(r#"{"events":[{"noteExpr":"pan","pitch":60,"value":-1.5},{"noteExpr":"pan","pitch":60,"value":0},{"noteExpr":"pan","pitch":60,"value":0.5},{"noteExpr":"pan","pitch":60,"value":1.5}]}"#)?
+    assert build_request_events(mut host, request, mut events, 256).is_none()
+    assert events.len() == 4
+    let expected: [f64; 4] = [0.0, 0.5, 0.75, 1.0]
+    for i in 0..4 {
+        assert events[i].kind == CLAP_EVENT_NOTE_EXPRESSION
+        assert events[i].i0 == CLAP_NOTE_EXPRESSION_PAN
+        assert events[i].val == expected[i]
+    }
+}
+
+test "native-clap-release-before-retrigger-and-zero-duration-after-start" {
+    let host = Host.new()
+    let events: buf<EvRec> = std.buf.new<EvRec>()
+    let request = std.json.Value.parse(r#"{"events":[{"pitch":60,"offset":0,"durationFrames":128},{"pitch":60,"offset":128,"durationFrames":0},{"pitch":60,"offset":128,"durationFrames":32}]}"#)?
+    assert build_request_events(mut host, request, mut events, 256).is_none()
+    sort_evs(mut events)
+    assert events.len() == 6
+    for i in 0..3 {
+        assert events[2 * i].kind == CLAP_EVENT_NOTE_ON
+        assert events[2 * i + 1].kind == CLAP_EVENT_NOTE_OFF
+        assert events[2 * i].i0 == events[2 * i + 1].i0
+    }
+    assert events[1].time == 128 && events[3].time == 128
+    assert events[5].time == 160
+}
