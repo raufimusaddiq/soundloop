@@ -62,6 +62,20 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
     .Err(errors.project("UNKNOWN_COMMAND: Unknown command $name", ""))
 }
 
+priv fn recover(home: str, name: str, args: std.json.Value, error: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if !recovery.needs_score(error) { return recovery.enrich(error, name, args, .Null) }
+    let session = (args.get("session") ?? .Null).as_str() ?? ""
+    let head: str = match store.head(home, session) {
+        .Ok(revision) => revision,
+        .Err(_) => return error.clone(),
+    }
+    let revision = (args.get("revision") ?? .Null).as_str() ?? head
+    match store.read(home, session, revision) {
+        .Ok(score) => recovery.enrich(error, name, args, score),
+        .Err(_) => error.clone(),
+    }
+}
+
 priv fn add_root(mut roots: Vec<errors.Root>, path: str, label: str) needs { std.sys.Fs } {
     if path.is_empty() { return }
     roots.push(errors.root(path, label))
@@ -98,11 +112,11 @@ priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std
         if cwd.is_empty() { return .Err(errors.project("IO_ERROR: Cannot resolve the current directory", "")) }
         let home = root(cwd, std.sys.Env.var("SOUNDLOOP_HOME") ?? "")
         let outcome = state.with_mutex(|mut current: Studio| -> Result<std.json.Value, std.json.Value> {
-            dispatch(home, name, args, mut current)
+            dispatch(home, name, args.clone(), mut current)
         })
         match outcome {
             .Ok(result) => .Ok(result),
-            .Err(error) => .Err(safe_error(error, home, cwd)),
+            .Err(error) => .Err(safe_error(recover(home, name, args, error), home, cwd)),
         }
     }
 }

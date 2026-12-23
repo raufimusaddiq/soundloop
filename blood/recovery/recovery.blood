@@ -1,0 +1,170 @@
+namespace recovery
+
+priv const PROFILES: [str; 5] = ["original", "mono", "phone", "laptop", "bassLight"]
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn texts(items: Vec<str>, limit: u64) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..std.num.min<u64>(items.len(), limit) { out.push(text(items[i].clone())) }
+    .List { items: out }
+}
+
+priv fn known_tracks(score: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let tracks = score.get("tracks") ?? .Null
+    if !tracks.is_array() { return out }
+    for i in 0..tracks.len() {
+        out.push(((tracks.at(i) ?? .Null).get("id") ?? .Null).as_str() ?? "")
+    }
+    out
+}
+
+priv fn requested(args: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let listed = args.get("tracks") ?? .Null
+    if listed.is_array() {
+        for i in 0..std.num.min<u64>(listed.len(), 20) {
+            let item = listed.at(i) ?? .Null
+            out.push(item.as_str() ?? item.encode())
+        }
+        return out
+    }
+    for key in ["a", "b"] {
+        if (args.get(key) ?? .Null).as_str() is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn track_entity(id: str, problem: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", text("track"))
+    out.push("id", text(id))
+    if !problem.is_empty() { out.push("problem", text(problem)) }
+    out.finish()
+}
+
+priv fn track_details(message: str, args: std.json.Value, score: std.json.Value) -> std.json.Value {
+    let known = known_tracks(score)
+    let out = std.json.object()
+    if message.starts_with("Unknown track: ") {
+        let id = message[15..message.len()]
+        out.push("entity", track_entity(id, ""))
+        out.push("expected", texts(known.clone(), 32))
+        let hint = match protocol.closest(id, known) {
+            .Some(name) => "Use track $name.",
+            .None => "Pass a track id from read.",
+        }
+        out.push("suggestions", texts([hint], 1))
+        return out.finish()
+    }
+    let ids = requested(args)
+    let entities: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let suggestions: Vec<str> = []
+    for id in ids {
+        if known.contains(id) { continue }
+        entities.push(track_entity(id.clone(), "unknown"))
+        suggestions.push(match protocol.closest(id, known) {
+            .Some(name) => "Use track $name instead of $id.",
+            .None => "Track $id does not exist.",
+        })
+    }
+    let duplicated = false
+    for i in 0..ids.len() {
+        let repeated = false
+        for j in 0..i { if ids[j] == ids[i] { repeated = true } }
+        if repeated {
+            duplicated = true
+            entities.push(track_entity(ids[i].clone(), "duplicate"))
+        }
+    }
+    if duplicated { suggestions.push("List each track once.") }
+    out.push("entities", .List { items: entities })
+    out.push("expected", texts(known.clone(), 32))
+    out.push("total", std.json.Value.from_u64(known.len()))
+    out.push("suggestions", texts(suggestions, 8))
+    out.finish()
+}
+
+priv fn bar_details(name: str, message: str, args: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if message.starts_with("Requested bars must fit") {
+        out.push("suggestions", texts(["Choose earlier bars, set audioStartBar for an excerpt, or bounce the full master."], 1))
+        return out.finish()
+    }
+    let single = name == "phase"
+    let from = args.get(if single { "bar" } else { "fromBar" }) ?? .Null
+    let first = from.as_f64() ?? 0.0
+    let until = if single { std.json.Value.from_f64(first + 1.0) } else { args.get("untilBar") ?? .Null }
+    let entity = std.json.object()
+    entity.push("kind", text("bars"))
+    if !from.is_null() { entity.push("fromBar", from.clone()) }
+    if single && first == std.f64.floor(first) && std.f64.abs(first) < 9007199254740991.0 {
+        entity.push("untilBar", std.json.Value.from_i64(first.to_i64() + 1))
+    } else if !until.is_null() { entity.push("untilBar", until) }
+    out.push("entity", entity.finish())
+    if message.starts_with("Requested bars precede") {
+        out.push("suggestions", texts(["Check audioStartBar: it names the bar at frame 0 of this WAV."], 1))
+        return out.finish()
+    }
+    out.push("expected", text("integers with 1 <= fromBar < untilBar"))
+    let hint = match from.as_u64() {
+        .Some(bar) if bar >= 1 && bar < 9007199254740991 => "For one bar use fromBar $bar, untilBar ${bar + 1}.",
+        _ => "Bars start at 1.",
+    }
+    out.push("suggestions", texts([hint], 1))
+    out.finish()
+}
+
+priv fn argument(id: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", text("argument"))
+    out.push("id", text(id))
+    out.finish()
+}
+
+priv fn profile_details(args: std.json.Value) -> std.json.Value {
+    let names: Vec<str> = []
+    for name in PROFILES { names.push(name.clone()) }
+    let actual = args.get("profile") ?? .Null
+    let out = std.json.object()
+    out.push("entity", argument("profile"))
+    out.push("expected", texts(names.clone(), 32))
+    out.push("actual", actual.clone())
+    let hint = match protocol.closest(actual.as_str() ?? "", names) {
+        .Some(name) => "Use profile $name.",
+        .None => "Omit profile for original.",
+    }
+    out.push("suggestions", texts([hint], 1))
+    out.finish()
+}
+
+priv fn audio_details(args: std.json.Value) -> std.json.Value {
+    let field = "audio"
+    let audio = (args.get("audio") ?? .Null).as_str() ?? ""
+    if paths.valid_digest(audio) && args.get_view("other").is_some() { field = "other" }
+    let out = std.json.object()
+    out.push("entity", argument(field))
+    out.push("expected", text("64-character lowercase sha256 hex of a WAV export or asset"))
+    out.push("actual", args.get(field) ?? .Null)
+    out.push("suggestions", texts(["Use the id returned by bounce, audition or contribution (not a path or file name)."], 1))
+    out.finish()
+}
+
+pub fn needs_score(error: std.json.Value) -> bool {
+    error.get_view("suggestions").is_none() && (error.get("code") ?? .Null).as_str() == .Some("BAD_TRACKS")
+}
+
+pub fn enrich(error: std.json.Value, name: str, args: std.json.Value, score: std.json.Value) -> std.json.Value {
+    if error.get_view("suggestions").is_some() { return error.clone() }
+    let code = (error.get("code") ?? .Null).as_str() ?? ""
+    let message = (error.get("message") ?? .Null).as_str() ?? ""
+    let details: std.json.Value = match code {
+        "BAD_TRACKS" => track_details(message, args, score),
+        "BAD_BAR_RANGE" => bar_details(name, message, args),
+        "BAD_PROFILE" => profile_details(args),
+        "BAD_AUDIO_ID" => audio_details(args),
+        _ => return error.clone(),
+    }
+    errors.public_error(code, message, (error.get("head") ?? .Null).as_str() ?? "", details)
+}
