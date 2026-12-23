@@ -284,7 +284,7 @@ test "native-render-reference-stereo-seek-expression-automation-and-tap" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let data = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/render.json")?)?
         let rows = data.get("rows")?
-        assert rows.len() == 8
+        assert rows.len() == 10
         let stereo = rows.at(5)?
         let tap = rows.at(6)?
         assert stereo.get("score")? == tap.get("score")?
@@ -322,7 +322,7 @@ test "native-render-reference-stereo-seek-expression-automation-and-tap" {
             let wasm = row.get("wasm")?
             assert ts.get("actual")?.as_str() == .Some("ts")
             assert wasm.get("actual")?.as_str() == .Some("wasm")
-            assert ts.get("id")? == wasm.get("id")?
+            if wasm.get_view("pcm").is_none() { assert ts.get("id")? == wasm.get("id")? }
             if i >= 5 {
                 assert ts.get("pcm")?.at(0)? != ts.get("pcm")?.at(1)?
                 assert frames > (plan.get("scoreEndFrame")?.as_u64() ?? frames)
@@ -334,6 +334,10 @@ test "native-render-reference-stereo-seek-expression-automation-and-tap" {
                 let bytes = std.enc.base64_decode_vec(text, .Standard)?
                 assert bytes.len() == frames * 4
                 compare_samples(name, wave.view_of(), ch, bytes.view_of(), limit)
+                if (wasm.get("pcm") ?? .Null) is .List { items } {
+                    let alternate = std.enc.base64_decode_vec(items[ch].as_str() ?? "", .Standard)?
+                    compare_samples("$name wasm", wave.view_of(), ch, alternate.view_of(), limit)
+                }
             }
         }
     }

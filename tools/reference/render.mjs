@@ -31,6 +31,14 @@ const bus={
   ],
   chains:[{id:"insert",owner:"aux",order:["trim"]},{id:"output",owner:"master",order:["control"]}]
 }
+const fine=structuredClone(stereo)
+fine.patterns[0].notes[0].detuneCents=10
+const tape={
+  ...stereo,
+  devices:[{id:"motion",type:"stock.tape",params:{wowRateHz:3}}],
+  automation:[{id:"depth",device:"motion",parameter:"wowDepthMs",unit:"ms",curve:"linear",points:[{tick:0,value:0},{tick:32,value:10}]}],
+  chains:[{id:"mastering",owner:"master",order:["motion"]}]
+}
 const inputs = [
   ["synth",score("lead"),master],
   ["kick",score("kick"),master],
@@ -39,7 +47,9 @@ const inputs = [
   ["track-automation",fade,master],
   ["stereo",stereo,extended],
   ["tap",stereo,{...extended,tap:"lead"}],
-  ["insert-send-latency",bus,extended]
+  ["insert-send-latency",bus,extended],
+  ["fine-tuning",fine,extended],
+  ["tape-automation",tape,extended]
 ]
 const rows=[]
 for(const [name,project,args] of inputs){
