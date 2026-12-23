@@ -1145,6 +1145,89 @@ priv fn tool_state(home: str, args: std.json.Value, env_roots: Vec<str>) -> Resu
     .Ok(out.finish())
 }
 
+priv fn find_opt_text(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find_from(s, needle, 0u64)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn error_value(reason: str, name: str) -> std.json.Value {
+    let sep: Option<u64> = try {
+        .Some(reason.find(": ")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let mut_code: str = "ERROR"
+    let mut_message: str = reason.clone()
+    match sep {
+        .Some(i) => {
+            mut_code = reason[0..i].clone()
+            mut_message = reason[i + 2u64..reason.len()].clone()
+        },
+        .None => (),
+    }
+    let details: std.json.ObjectBuilder = std.json.object()
+    let mut_device: str = ""
+    let mut_plugin: str = ""
+    let mut_has_device: bool = false
+    if mut_message.starts_with("[") {
+        if find_opt_text(mut_message.clone(), "] ") is .Some(close) {
+            let tag: str = mut_message[1u64..close].clone()
+            if tag.starts_with("device ") {
+                if find_opt_text(tag.clone(), ", plugin ") is .Some(pi) {
+                    mut_device = tag[7u64..pi].clone()
+                    mut_plugin = tag[pi + 9u64..tag.len()].clone()
+                    mut_has_device = true
+                } else {
+                    mut_device = tag[7u64..tag.len()].clone()
+                    mut_has_device = true
+                }
+            } else if tag.starts_with("plugin ") {
+                mut_plugin = tag[7u64..tag.len()].clone()
+            }
+        }
+    }
+    if mut_plugin.len() > 0u64 && !mut_has_device && !mut_plugin.contains(":") && name != "plugins.list" {
+        mut_has_device = true
+        mut_device = ""
+    }
+    if mut_has_device { details.push("device", sval(mut_device.clone())) }
+    if mut_plugin.len() > 0u64 { details.push("plugin", sval(mut_plugin.clone())) }
+    if mut_code == "PLUGIN_MISMATCH" {
+        if find_opt_text(mut_message.clone(), "expected ") is .Some(ei) {
+            let rest: str = mut_message[ei + 9u64..mut_message.len()].clone()
+            if find_opt_text(rest.clone(), ", actual ") is .Some(ai) {
+                details.push("expected", sval(rest[0..ai].clone()))
+                details.push("actual", sval(rest[ai + 9u64..rest.len()].clone()))
+            }
+        }
+    }
+    errors.public_error(mut_code, mut_message, "", details.finish())
+}
+
+pub fn call_value(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if name == "plugins.scan" {
+        return match scanhost.call(home, args, false) {
+            .Ok(v) => .Ok(v),
+            .Err(e) => {
+                let code: str = text(e.clone(), "code")
+                let message: str = text(e, "message")
+                if code.len() == 0u64 || code == "PLUGIN_ROOT_NOT_FOUND" || code == "PLUGIN_ROOT_NOT_DIRECTORY" {
+                    .Err(errors.public_error("ERROR", message, "", .Null))
+                } else {
+                    .Err(e)
+                }
+            },
+        }
+    }
+    match call(home, name, args.clone()) {
+        .Ok(v) => .Ok(v),
+        .Err(reason) => .Err(error_value(reason, name)),
+    }
+}
+
 pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
     if !handles(name.clone()) {
         return .Err("UNKNOWN_COMMAND: Unknown command ${name.clone()}")

@@ -8,12 +8,94 @@ priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn build_base() -> str needs { std.sys.Fs } {
-    "../../../tmp/pluginhost-build"
+priv fn assets_root() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.temp_dir(), "soundloop-pluginhost-test-assets")
 }
 
-priv fn fix_base() -> str needs { std.sys.Fs } {
-    "../../../tmp/pluginhost-fixtures"
+priv fn build_base() -> str needs { std.sys.Env } {
+    std.path.join(assets_root(), "build")
+}
+
+priv fn fix_base() -> str needs { std.sys.Env } {
+    std.path.join(assets_root(), "fixtures")
+}
+
+priv const RECORDED_FIXTURE_ROOT: str = "/home/ubuntu/soundloop/artifacts/blood-rewrite/tmp/pluginhost-fixtures"
+
+priv fn rebase_fixtures(v: std.json.Value) -> std.json.Value needs { std.sys.Env, std.test.Asserts } {
+    let recorded: str = RECORDED_FIXTURE_ROOT
+    let actual: str = fix_base()
+    if actual == recorded { return v.clone() }
+    let text: str = v.encode().replace(actual, recorded)
+    json(text)
+}
+
+priv fn is_system_plugin_dir(path: str) -> bool {
+    for root in ["/usr/lib/clap", "/usr/local/lib/clap", "/usr/lib/vst3", "/usr/local/lib/vst3", "/usr/lib/lv2", "/usr/local/lib/lv2", "/Library/Audio/Plug-Ins/CLAP", "/Library/Audio/Plug-Ins/VST3", "/Library/Audio/Plug-Ins/LV2"] {
+        if path == root || path.starts_with("${root.clone()}/") { return true }
+    }
+    false
+}
+
+priv layer NoSystemPluginsFs: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if is_system_plugin_dir(path.clone()) { fail std.sys.io(std.sys.IoKind.NotFound, path) }
+        std.sys.Fs.resolve(path)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if is_system_plugin_dir(path.clone()) { fail std.sys.io(std.sys.IoKind.NotFound, path) }
+        std.sys.Fs.stat(path)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if is_system_plugin_dir(path.clone()) { return false }
+        std.sys.Fs.exists(path)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if is_system_plugin_dir(dir.clone()) { fail std.sys.io(std.sys.IoKind.NotFound, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+priv fn prepare_assets() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } {
+    let root: str = assets_root()
+    let cmd = std.sys.command("/bin/bash")
+    std.sys.arg(mut cmd, "pluginhost/prepare-assets.sh")
+    std.sys.arg(mut cmd, root)
+    let out = try {
+        std.sys.run_bytes(cmd, 65536u64)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 && code != 3u8 { std.test.fail_msg("building the test plugins failed with exit code ${code}") }
+            code == 0u8
+        },
+        _ => {
+            std.test.fail_msg("building the test plugins was interrupted")
+            false
+        },
+    }
+}
+
+priv fn built_digest(recorded: str, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
+    if !std.text.ends_with(path, ".binaryDigest") { return recorded.clone() }
+    let table: str = try {
+        std.sys.Fs.read_text(std.path.join(assets_root(), "digests"))?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("missing digests of the built test plugins")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.test.fail_msg("malformed digests of the built test plugins")
+            ""
+        },
+    }
+    let at: u64 = table.find("${recorded} ") ?? table.len()
+    if at + 129u64 > table.len() { return recorded.clone() }
+    table[at + 65u64..at + 129u64].clone()
 }
 
 priv fn rec_base() -> str needs { std.sys.Fs } {
@@ -93,7 +175,8 @@ priv fn assert_num(actual: f64, expected: f64, path: str) needs { std.test.Asser
     }
 }
 
-priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: str) needs { std.test.Asserts } {
+priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
+    let actual: std.json.Value = rebase_fixtures(actual)
     match expected {
         .Null => match actual {
             .Null => (),
@@ -104,7 +187,10 @@ priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: st
             _ => std.test.fail_msg("expected bool at ${path}, got ${actual.encode()}"),
         },
         .Str { value } => match actual {
-            .Str { value: av } => if av != value { std.test.fail_msg("string mismatch at ${path}: actual ${av} expected ${value}") },
+            .Str { value: av } => {
+                let wanted: str = built_digest(value, path)
+                if av != wanted { std.test.fail_msg("string mismatch at ${path}: actual ${av} expected ${wanted}") }
+            },
             _ => std.test.fail_msg("expected string at ${path}, got ${actual.encode()}"),
         },
         .Number { .. } => match actual.as_f64() {
@@ -145,7 +231,8 @@ priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: st
     }
 }
 
-priv fn compare_no_field(actual: std.json.Value, expected: std.json.Value, key: str, path: str) needs { std.test.Asserts } {
+priv fn compare_no_field(actual: std.json.Value, expected: std.json.Value, key: str, path: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
+    let actual: std.json.Value = rebase_fixtures(actual)
     let a: std.json.Value = field(actual.clone(), key)
     let av: str = match a {
         .Str { value } => value.clone(),
@@ -212,7 +299,7 @@ priv fn install_host(src: str, dst: str) needs { std.sys.Fs, std.test.Asserts } 
     std.sys.close_quiet(move fd)
 }
 
-priv fn setup_hosts(home: str) needs { std.sys.Fs, std.test.Asserts } {
+priv fn setup_hosts(home: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
     let dir: str = std.path.join(home, "plugins-build")
     try {
         std.sys.Fs.make_dir_all(dir.clone())?
@@ -282,7 +369,7 @@ priv fn read_inventory_json(home: str) -> std.json.Value needs { std.sys.Fs, std
     json(raw)
 }
 
-priv fn fixture_roots(first: str, second: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+priv fn fixture_roots(first: str, second: str) -> str needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
     let a: str = try {
         std.sys.Fs.resolve(std.path.join(fix_base(), first))?
     } catch {
@@ -327,6 +414,10 @@ test "native-pluginhost-handles" {
 
 test "native-pluginhost-scan-empty-directory" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -341,6 +432,10 @@ test "native-pluginhost-scan-empty-directory" {
 }
 test "native-pluginhost-scan-clap-vst3-fixtures" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -355,6 +450,10 @@ test "native-pluginhost-scan-clap-vst3-fixtures" {
 
 test "native-pluginhost-list-and-describe-match-legacy" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -395,6 +494,10 @@ test "native-pluginhost-list-and-describe-match-legacy" {
 
 test "native-pluginhost-scan-corrupt-file" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -422,6 +525,10 @@ test "native-pluginhost-scan-corrupt-file" {
 
 test "native-pluginhost-scan-crashing-plugin" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -443,6 +550,10 @@ priv fn create_session(home: str, session: str, score: std.json.Value) needs { s
 
 test "native-pluginhost-state-round-trip" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -487,6 +598,10 @@ test "native-pluginhost-state-round-trip" {
 
 test "native-pluginhost-scan-hanging-plugin-timeout" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -501,6 +616,11 @@ test "native-pluginhost-scan-hanging-plugin-timeout" {
 
 test "native-pluginhost-env-var-plugin-dirs" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
+        provide { NoSystemPluginsFs } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -514,11 +634,16 @@ test "native-pluginhost-env-var-plugin-dirs" {
         compare_no_field(actual, record("envdirs/scan.out"), "updatedAt", "scan")
         let inv_actual: std.json.Value = read_inventory_json(home.clone())
         compare_no_field(inv_actual, record("envdirs/inventory.json"), "updatedAt", "inventory")
+        }
     }
 }
 
 test "native-pluginhost-changed-path-readiness" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -533,6 +658,10 @@ test "native-pluginhost-changed-path-readiness" {
 
 test "native-pluginhost-missing-host-typed-error" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -542,8 +671,52 @@ test "native-pluginhost-missing-host-typed-error" {
     }
 }
 
+test "native-pluginhost-scan-without-vst3-host-matches-legacy" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        let dir: str = std.path.join(home.clone(), "plugins-build")
+        std.sys.Fs.make_dir_all(dir.clone())?
+        install_host(std.path.join(build_base(), "clap-host"), std.path.join(dir, "clap-host"))
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", "vst3-valid"))
+        let actual: std.json.Value = ok_json(pluginhost.call(home, "plugins.scan", json("{}")))
+        compare_no_field(actual, record("missing/scan-novst3.json"), "updatedAt", "scanNoVst3")
+    }
+}
+
+test "native-pluginhost-no-hosts-is-a-typed-error" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", ""))
+        let error: std.json.Value = match pluginhost.call_value(temp.path(), "plugins.scan", json("{}")) {
+            .Ok(v) => {
+                std.test.fail_msg("expected error, got ${v.encode()}")
+                .Null
+            },
+            .Err(e) => e.clone(),
+        }
+        let recorded: std.json.Value = record("missing/nohost.json")
+        compare_value(error.clone(), recorded, "noHost")
+        assert ((error.get("code") ?? .Null).as_str() ?? "") == "MISSING_NATIVE_HOST"
+    }
+}
+
 test "native-pluginhost-large-state-file-round-trip" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()
@@ -569,6 +742,10 @@ test "native-pluginhost-large-state-file-round-trip" {
 
 test "native-pluginhost-vst3-state-round-trip" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() {
+            dbg("skipping: no Rust compiler to build test plugins")
+            return
+        }
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home: str = temp.path()

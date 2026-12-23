@@ -12,7 +12,14 @@ tools/lint-blood
 out="$PWD/artifacts"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/build.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+hostwork=$(mktemp -d "$out/hosts.XXXXXXXX")
+trap 'rm -rf -- "$stage" "$hostwork"' EXIT
 (cd blood && blood build application.main "${mode[@]}" -o "$stage/soundloop")
+mkdir -p "$hostwork/blood"
+cp -a blood/claphost blood/vsthost "$hostwork/blood/"
+printf 'Workspace { members: ["claphost", "vsthost"] }\n' > "$hostwork/blood/workspace.blood"
+(cd "$hostwork/blood" && blood build claphost "${mode[@]}" -o "$stage/clap-host" && blood build vsthost "${mode[@]}" -o "$stage/vst3-host")
 "$stage/soundloop" version --json
 mv -f "$stage/soundloop" "$out/soundloop-blood"
+mv -f "$stage/clap-host" "$out/clap-host"
+mv -f "$stage/vst3-host" "$out/vst3-host"

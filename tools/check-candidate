@@ -8,6 +8,15 @@ export BLOOD_NO_VERDICT_CACHE=1
 digest=$(sha256sum "$SOUNDLOOP_BIN")
 echo "$digest"
 [[ $(PATH= "$SOUNDLOOP_BIN" --build-info) == '{"engine":"blood","toolchain":"0.0.19"}' ]]
+for host in clap-host vst3-host; do
+  [[ -x "$(dirname "$SOUNDLOOP_BIN")/$host" && ! -L "$(dirname "$SOUNDLOOP_BIN")/$host" ]]
+done
+empty_home=$(mktemp -d "$PWD/artifacts/candidate-home.XXXXXXXX")
+empty_roots=$(mktemp -d "$PWD/artifacts/candidate-roots.XXXXXXXX")
+trap 'rm -rf -- "$empty_home" "$empty_roots"' EXIT
+[[ $(SOUNDLOOP_HOME="$empty_home" SOUNDLOOP_PLUGIN_PATH="$empty_roots" PATH= "$SOUNDLOOP_BIN" plugins.scan '{}' | grep -c '"total":0') == 1 ]]
+rm -rf -- "$empty_home" "$empty_roots"
+trap - EXIT
 (cd tools/acceptance && blood test --engine native && blood check && blood lint)
 if [[ -n ${SOUNDLOOP_PEER:-} ]]; then
   export SOUNDLOOP_PEER
