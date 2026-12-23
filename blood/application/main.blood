@@ -23,7 +23,7 @@ priv fn renders(name: str) -> bool {
 }
 
 priv fn accepts(name: str) -> bool {
-    builtin(name) || renders(name) || name == "dsl" || perceptionhost.handles(name) || transporthost.handles(name) || freezehost.handles(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
+    builtin(name) || renders(name) || name == "dsl" || perceptionhost.handles(name) || deliverhost.handles(name) || transporthost.handles(name) || freezehost.handles(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
 }
 
 priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
@@ -57,6 +57,12 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
     }
     if freezehost.handles(name) {
         return match freezehost.call(mut runtime.jobs, home, name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, current_head(home, args, reason))),
+        }
+    }
+    if deliverhost.handles(name) {
+        return match deliverhost.call(mut runtime.jobs, home, name, args) {
             .Ok(value) => .Ok(value),
             .Err(reason) => .Err(errors.project(reason, current_head(home, args, reason))),
         }

@@ -548,3 +548,28 @@ test "native-deliverhost-sampler-asset-cases" {
         compare_value(master_result, smp.get("master") ?? .Null, "masterSampler")
     }
 }
+
+test "native-deliverhost-film-without-tracks-exports-the-master" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\"}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "film", args))
+        let expected: std.json.Value = fx.get("filmMaster") ?? .Null
+        for key in ["revision", "frames", "sampleRate", "next"] {
+            compare_value(result.get(key) ?? .Null, expected.get(key) ?? .Null, "filmMaster.${key}")
+        }
+        let stems: std.json.Value = result.get("stems") ?? .Null
+        assert stems.len() == 1u64
+        let stem: std.json.Value = stems.at(0) ?? .Null
+        let expected_stems: std.json.Value = expected.get("stems") ?? .Null
+        let wanted: std.json.Value = expected_stems.at(0) ?? .Null
+        for key in ["id", "tap", "role", "at", "sourceIn", "samples", "pictureFrames", "timecode"] {
+            compare_value(stem.get(key) ?? .Null, wanted.get(key) ?? .Null, "filmMaster.stem.${key}")
+        }
+    }
+}
