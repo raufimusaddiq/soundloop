@@ -11,35 +11,8 @@ priv fn checked<T>(move result: Result<T, str>) -> Result<T, std.json.Value> {
     }
 }
 
-priv fn invalid_mix(message: str) -> std.json.Value {
-    let issues = message.split("; ")
-    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for i in 0..std.num.min(issues.len(), 20) { rows.push(.Str { value: issues[i].clone() }) }
-    let details = std.json.object()
-    details.push("entities", .List { items: rows })
-    details.push("total", std.json.Value.from_u64(issues.len()))
-    details.push("truncated", .Bool { value: issues.len() > 20 })
-    details.push("suggestions", std.json.Value.parse(r#"["Fix every listed problem in one edit; the commit is all-or-nothing and the head did not move.","Run device {type} for parameter ranges and graph for routing."]"#) ?? .Null)
-    errors.public_error("INVALID_MIX", message, "", details.finish())
-}
-
 pub fn validate(value: std.json.Value) -> Result<(), std.json.Value> {
-    if score.validate_detailed(value) is .Err((reason, details)) {
-        return .Err(errors.project_details(reason, "", details))
-    }
-    let _ = checked(timing.parse(value))?
-    let assets = value.get("assets") ?? .Null
-    if assets.is_array() {
-        for i in 0..assets.len() {
-            if !paths.valid_digest(text(assets.at(i) ?? .Null, "hash")) {
-                return .Err(errors.project("Invalid asset digest", ""))
-            }
-        }
-    }
-    match routing.graph(value) {
-        .Ok(_) => .Ok(()),
-        .Err(reason) => .Err(invalid_mix(reason)),
-    }
+    guardmix.validate(value)
 }
 
 pub fn pin(value: std.json.Value) -> Result<std.json.Value, std.json.Value> {

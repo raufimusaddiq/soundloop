@@ -141,27 +141,15 @@ priv fn device_id(device: std.json.Value) -> str {
 }
 
 priv fn validate_score(value: std.json.Value) -> Result<(), str> {
-    match score.validate(value) {
-        .Ok(()) => {},
-        .Err(e) => return .Err(e),
+    match guardmix.validate(value) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => {
+            let code = (e.get("code") ?? .Null).as_str() ?? "ERROR"
+            let message = (e.get("message") ?? .Null).as_str() ?? "Invalid score"
+            if code == "ERROR" { return .Err(message) }
+            .Err("$code: $message")
+        },
     }
-    match timing.parse(value) {
-        .Ok(_) => {},
-        .Err(e) => return .Err(e),
-    }
-    let assets: std.json.Value = value.get("assets") ?? .Null;
-    if assets.is_array() {
-        for i in 0..assets.len() {
-            let item: std.json.Value = assets.at(i) ?? .Null;
-            let hash: str = (item.get("hash") ?? .Null).as_str() ?? "";
-            if !paths.valid_digest(hash) { return .Err("Invalid asset digest") }
-        }
-    }
-    match routing.graph(value) {
-        .Ok(_) => {},
-        .Err(e) => return .Err(e),
-    }
-    .Ok(())
 }
 
 priv fn add_hex_candidates(node: std.json.Value, mut candidates: Map<str, bool>) {

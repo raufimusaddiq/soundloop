@@ -44,7 +44,7 @@ test "native-transaction-replays-and-retains-byte-exact-manifests" {
                 .Ok(_) => std.test.fail_msg("unexpected commit: $name"),
                 .Err(e) => {
                     std.test.assert_eq(name, text(e, "code"), text(row.get("error")?, "code"))
-                    if name == "invalidGrid" || name == "unknownField" { assert e == row.get("error")? }
+                    if name == "invalidGrid" || name == "unknownField" || name == "invalidMix" { assert e == row.get("error")? }
                     if name == "stale" || name == "conflict" {
                         assert text(e, "head") == text(versions.at(5)?, "revision")
                     }
@@ -104,5 +104,19 @@ test "native-snapshot-restore-preserves-historical-notation-and-retry-identity" 
         assert replay == saved
         let .Ok(head) = store.head(home, "session") else { assert false; return }
         assert head == latest
+    }
+}
+
+test "native-transaction-rejects-unresolved-patch-and-invalid-parameters-before-create" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for device in [r#"{"id":"d","type":"dsl","patch":"typo","params":{}}"#, r#"{"id":"d","type":"stock.gain","params":{"trimDb":100}}"#] {
+            let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[$device]}")?
+            let .Err(reason) = create(home, "rejected", score) else { assert false; return }
+            assert text(reason, "code") == "INVALID_MIX"
+            assert !std.sys.Fs.exists("$home/sessions/rejected")?
+        }
     }
 }

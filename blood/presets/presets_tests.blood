@@ -30,6 +30,12 @@ priv fn create(home: str, id: str, score: std.json.Value) -> str needs { std.sys
     }
 }
 
+priv fn seed_invalid_legacy_project(home: str, id: str, value: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    let .Err(error) = transaction.create(home, id, value) else { std.test.fail_msg("invalid project accepted: $id"); return }
+    assert (error.get("code") ?? .Null).as_str() == .Some("INVALID_MIX")
+    assert store.create(home, id, value).is_ok()
+}
+
 priv fn param_f64(score: std.json.Value, id: str, name: str) -> Option<f64> {
     let dev: std.json.Value = device_of(score, id) ?? .Null
     let params: std.json.Value = member(dev, "params") ?? .Null
@@ -142,13 +148,13 @@ test "native-presets-validation-plugin-reject-and-name-safety" {
         assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s1","device":"fx","name":"ok","extra":1}"#)?)) == "UNKNOWN_ARGUMENT"
         assert !std.sys.Fs.exists(std.path.join(home, "presets"))?
 
-        let _r1 = create(home, "range", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":99}"))?)
+        seed_invalid_legacy_project(home, "range", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":99}"))?)
         assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"range","device":"fx","name":"ok"}"#)?)) == "INVALID_PARAMS"
-        let _r2 = create(home, "unknown_param", std.json.Value.parse(base_json("fx", "stock.gain", "{\"bogus\":1}"))?)
+        seed_invalid_legacy_project(home, "unknown_param", std.json.Value.parse(base_json("fx", "stock.gain", "{\"bogus\":1}"))?)
         assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"unknown_param","device":"fx","name":"ok"}"#)?)) == "INVALID_PARAMS"
-        let _r3 = create(home, "bad_type", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":\"loud\"}"))?)
+        seed_invalid_legacy_project(home, "bad_type", std.json.Value.parse(base_json("fx", "stock.gain", "{\"trimDb\":\"loud\"}"))?)
         assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"bad_type","device":"fx","name":"ok"}"#)?)) == "INVALID_PARAMS"
-        let _r4 = create(home, "bad_choice", std.json.Value.parse(base_json("fx", "stock.eq", "{\"phaseMode\":\"nope\"}"))?)
+        seed_invalid_legacy_project(home, "bad_choice", std.json.Value.parse(base_json("fx", "stock.eq", "{\"phaseMode\":\"nope\"}"))?)
         assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"bad_choice","device":"fx","name":"ok"}"#)?)) == "INVALID_PARAMS"
         let div_dev = std.json.object()
         div_dev.push("type", sval("stock.delay"))
@@ -363,7 +369,7 @@ test "native-presets-assets-pack-and-multisampler-selectors" {
         assert !has_member(msdev, "sfz")
 
         let unknown_ms = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{},\"preset\":\"nope\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"ms\"]}]}"
-        let _r5 = create(home, "s5", std.json.Value.parse(unknown_ms)?)
+        seed_invalid_legacy_project(home, "s5", std.json.Value.parse(unknown_ms)?)
         assert err_code_of(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s5","device":"ms","name":"nope"}"#)?)) == "UNKNOWN_PRESET"
 
         let forged_dev = std.json.object()
@@ -386,7 +392,13 @@ test "native-presets-assets-pack-and-multisampler-selectors" {
         let pack_source = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"packages\":[{\"id\":\"pk\",\"version\":\"1.0.0\",\"hash\":\"${pk_hash}\"}],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{},\"pack\":\"pk\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"ms\"]}]}"
         let _r6 = create(home, "s6", std.json.Value.parse(pack_source)?)
         ok(call(home, "preset.save", std.json.Value.parse(r#"{"session":"s6","device":"ms","name":"packp"}"#)?))
-        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s4\",\"base\":\"${h4b}\",\"requestId\":\"a6\",\"device\":\"ms\",\"name\":\"packp\"}")?)) == "MISSING_PACKAGE"
+        let .Err(failed_pack) = call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s4\",\"base\":\"${h4b}\",\"requestId\":\"a6\",\"device\":\"ms\",\"name\":\"packp\"}")?) else { assert false; return }
+        assert text_of(failed_pack, "code") == "INVALID_MIX"
+        assert text_of(failed_pack, "message").contains("pack \"pk\" is not in score.packages")
+        assert head_of(home, "s4") == h4b
+        let missing = verify_dependencies(home, "s4", std.json.Value.parse(ms_target)?, std.json.Value.parse(r#"{"type":"stock.multisampler","pack":"pk"}"#)?)
+        let .Err(missing_error) = missing else { assert false; return }
+        assert text_of(missing_error, "code") == "MISSING_PACKAGE"
 
         let pack_target = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"packages\":[{\"id\":\"pk\",\"version\":\"1.0.0\",\"hash\":\"${pk_hash}\"}],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{},\"preset\":\"stock.keys\"}],\"chains\":[{\"id\":\"chain\",\"owner\":\"main\",\"order\":[\"ms\"]}]}"
         let _r7 = create(home, "s7", std.json.Value.parse(pack_target)?)

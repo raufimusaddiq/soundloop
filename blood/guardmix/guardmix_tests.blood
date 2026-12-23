@@ -1,0 +1,305 @@
+namespace guardmix
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    jget(v, key).as_str() ?? ""
+}
+
+priv fn jint(v: std.json.Value, key: str) -> u64 {
+    jget(v, key).as_u64() ?? 0
+}
+
+priv fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match jget(v, key) {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn first(rows: Vec<std.json.Value>) -> std.json.Value {
+    if rows.len() == 0 { return std.json.Value.Null }
+    rows[0].clone()
+}
+
+priv fn base_score(devices: str, extra: str) -> std.json.Value {
+    let text = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":${devices}${extra}}"
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn expect_err(score: std.json.Value) -> std.json.Value needs { std.test.Asserts } {
+    match validate(score) {
+        .Err(e) => e,
+        .Ok(_) => {
+            std.test.fail_msg("validate accepted an invalid mix")
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn expect_ok(score: std.json.Value) needs { std.test.Asserts } {
+    match validate(score) {
+        .Ok(_) => {},
+        .Err(e) => std.test.fail_msg(e.encode()),
+    }
+}
+
+priv fn has_message(err: std.json.Value, part: str) -> bool {
+    jstr(err, "message").contains(part)
+}
+
+test "native-guardmix-fixture-invalid-mix-matches-reference" {
+    provide { std.sys.SystemFs } {
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/storage.json")?)?
+        let rejected = jlist(fixture, "rejected")
+        let row = loop (i: u64 = 0) {
+            if i >= rejected.len() { std.test.fail_msg("invalidMix fixture row missing"); break std.json.Value.Null }
+            if jstr(rejected[i].clone(), "name") == "invalidMix" { break rejected[i].clone() }
+            continue(i + 1)
+        }
+        let input = jget(row, "input")
+        let entity = first(jlist(input, "replace"))
+        let entity_id = jstr(entity, "id")
+        let base = first(jlist(fixture, "versions"))
+        let score_in = jget(base, "request")
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        match score_in {
+            .Object { keys: in_keys, values: in_values } => {
+                for i in 0..std.num.min<u64>(in_keys.len(), in_values.len()) {
+                    let k = in_keys.get(i).clone()
+                    keys.push(k.clone())
+                    if k == "tracks" {
+                        let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        let replaced = entity_no_kind(entity)
+                        match in_values.get(i) {
+                            .List { items } => {
+                                for j in 0..items.len() {
+                                    let track = items.get(j).clone()
+                                    if jstr(track, "id") == entity_id { rows.push(replaced.clone()) }
+                                    else { rows.push(track) }
+                                }
+                            },
+                            _ => {},
+                        }
+                        values.push(.List { items: rows })
+                    } else {
+                        values.push(in_values.get(i).clone())
+                    }
+                }
+            },
+            _ => std.test.fail_msg("fixture source missing"),
+        }
+        let score: std.json.Value = .Object { keys: move keys, values: move values }
+        let got = expect_err(score)
+        let expected = jget(row, "error")
+        assert got == expected
+        assert jstr(got, "code") == "INVALID_MIX"
+        assert jint(got, "total") == 2
+        assert jget(got, "truncated") is .Bool { value: false }
+        let entities = jlist(got, "entities")
+        assert entities.len() == 2
+        let expect_row = "track kick output: missing node missing-bus"
+        for i in 0..entities.len() {
+            match entities[i].clone() {
+                .Str { value } => assert value == expect_row,
+                _ => std.test.fail_msg("entity not a string"),
+            }
+        }
+    }
+}
+
+priv fn entity_no_kind(entity: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match entity {
+        .Object { keys: in_keys, values: in_values } => {
+            for i in 0..std.num.min<u64>(in_keys.len(), in_values.len()) {
+                let k = in_keys.get(i).clone()
+                if k != "kind" {
+                    keys.push(k)
+                    values.push(in_values.get(i).clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    .Object { keys: keys, values: values }
+}
+
+test "native-guardmix-pinned-projects-validate" {
+    provide { std.sys.SystemFs } {
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/projects.json")?)?
+        let projects = jlist(fixture, "projects")
+        assert projects.len() == 2
+        for i in 0..projects.len() {
+            let score = jget(projects[i].clone(), "score")
+            expect_ok(score)
+        }
+    }
+}
+
+priv fn param_object(detail: std.json.Value, use_max: bool) -> std.json.Value {
+    let out = std.json.object()
+    let params = jlist(detail, "params")
+    for i in 0..params.len() {
+        let p = params[i].clone()
+        let name = jstr(p, "name")
+        let unit = jstr(p, "unit")
+        if unit == "bool" {
+            out.push(name, .Bool { value: use_max })
+            continue
+        }
+        let choice = unit.contains("|") && jget(p, "min") is .Null && unit != "bool"
+        if choice {
+            let choices = jlist(p, "choices")
+            if choices.len() > 0 {
+                let idx = if use_max { choices.len() - 1 } else { 0 }
+                match choices[idx].clone() {
+                    .Str { value } => out.push(name, .Str { value: value }),
+                    _ => {},
+                }
+                continue
+            }
+        }
+        let x = if use_max { jget(p, "max").as_f64() ?? 0.0 } else { jget(p, "min").as_f64() ?? 0.0 }
+        out.push(name, std.json.Value.from_f64(x))
+    }
+    out.finish()
+}
+
+priv fn device_text(typ: str, params: std.json.Value) -> str {
+    let extra = if typ == "stock.multisampler" { ",\"preset\":\"stock.keys\"" } else { "" }
+    "{\"id\":\"d\",\"type\":\"${typ}\",\"params\":${params.encode()}${extra}}"
+}
+
+test "native-guardmix-stock-parameter-edges" {
+    let listed = match catalog.query("device", .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            std.json.Value.Null
+        },
+    }
+    let rows = match listed {
+        .List { items } => items,
+        _ => std.buf.new<std.json.Value>(),
+    }
+    let checked: u64 = 0
+    for i in 0..rows.len() {
+        let typ = jstr(rows.get(i).clone(), "type")
+        if typ == "dsl" || typ == "plugin" { continue }
+        let args = std.json.object()
+        args.push("type", .Str { value: typ.clone() })
+        let detail = match catalog.query("device", args.finish()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.test.fail_msg("device detail missing for ${typ}")
+                std.json.Value.Null
+            },
+        }
+        let dmin = device_text(typ.clone(), param_object(detail.clone(), false))
+        expect_ok(base_score("[${dmin}]", ""))
+        let dmax = device_text(typ.clone(), param_object(detail.clone(), true))
+        expect_ok(base_score("[${dmax}]", ""))
+        checked += 1
+    }
+    assert checked == 22
+    let low = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{\"trimDb\":-25}}]", ""))
+    assert has_message(low, "device d: trimDb -25 out of -24..24")
+    let high = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{\"feedback\":0.96}}]", ""))
+    assert has_message(high, "device d: feedback 0.96 out of 0..0.95")
+    let bad_bool = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{\"mono\":1}}]", ""))
+    assert has_message(bad_bool, "device d: mono 1 is not bool")
+    let bad_choice = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.filter\",\"params\":{\"mode\":\"bogus\"}}]", ""))
+    assert has_message(bad_choice, "device d: mode bogus not in lp|hp|bp|notch|lp24")
+    let bad_division = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{\"time\":\"1/0\"}}]", ""))
+    assert has_message(bad_division, "device d: bad division 1/0")
+    expect_ok(base_score("[{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{\"time\":\"1/8.\"}}]", ""))
+    expect_ok(base_score("[{\"id\":\"d\",\"type\":\"stock.saturation\",\"params\":{\"oversample\":true}}]", ""))
+    expect_ok(base_score("[{\"id\":\"d\",\"type\":\"stock.saturation\",\"params\":{\"oversample\":false}}]", ""))
+    let unknown_param = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{\"mystery\":1}}]", ""))
+    assert has_message(unknown_param, "device d: unknown param mystery")
+}
+
+test "native-guardmix-chains-routes-and-dsl-refs" {
+    let dup_owner = expect_err(base_score("[]", ",\"chains\":[{\"id\":\"c1\",\"owner\":\"main\",\"order\":[]},{\"id\":\"c2\",\"owner\":\"main\",\"order\":[]}]"))
+    assert has_message(dup_owner, "chain c1: owner main has multiple chains")
+    assert has_message(dup_owner, "chain c2: owner main has multiple chains")
+    let two_chains = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{}}]", ",\"chains\":[{\"id\":\"c1\",\"owner\":\"main\",\"order\":[\"d\"]},{\"id\":\"c2\",\"owner\":\"main2\",\"order\":[\"d\"]}],\"buses\":[{\"id\":\"main2\",\"output\":\"premaster\"}]"))
+    assert has_message(two_chains, "device d is in 2 chains")
+    let cycle = expect_err(base_score("[]", ",\"buses\":[{\"id\":\"b1\",\"output\":\"b2\"},{\"id\":\"b2\",\"output\":\"b1\"}]"))
+    assert has_message(cycle, "routing cycle")
+    let missing_bus = expect_err(base_score("[]", ",\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[],\"output\":\"nope\"}]"))
+    assert has_message(missing_bus, "track main output: missing node nope")
+    let patch_ref = expect_err(base_score("[{\"id\":\"d\",\"type\":\"dsl\",\"patch\":\"nope\"}]", ""))
+    assert has_message(patch_ref, "device d: unknown built-in patch \"nope\"; see patches")
+    let source_ref = expect_err(base_score("[{\"id\":\"d\",\"type\":\"dsl\",\"source\":\"patch:nope\"}]", ""))
+    assert has_message(source_ref, "device d: unknown built-in patch \"nope\"; see patches")
+    let no_source = expect_err(base_score("[{\"id\":\"d\",\"type\":\"dsl\"}]", ""))
+    assert has_message(no_source, "dsl requires source")
+    let dup_device = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{}}]", ",\"chains\":[{\"id\":\"c1\",\"owner\":\"main\",\"order\":[\"d\",\"d\"]}]"))
+    assert has_message(dup_device, "chain c1: duplicate device d")
+    let missing_device = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{}}]", ",\"chains\":[{\"id\":\"c1\",\"owner\":\"main\",\"order\":[\"d\",\"gone\"]}]"))
+    assert has_message(missing_device, "chain c1: missing device gone")
+    let bad_send = expect_err(base_score("[]", ",\"sends\":[{\"id\":\"s\",\"from\":\"main\",\"to\":\"main\",\"tap\":\"postFader\",\"gainDb\":0}]"))
+    assert has_message(bad_send, "send s: self-loop")
+}
+
+test "native-guardmix-error-cap-is-twenty" {
+    let body: str = ""
+    for i in 0..25 {
+        if i > 0 { body.push(",") }
+        body.push("{\"id\":\"d${i}\",\"type\":\"stock.gain\",\"params\":{\"trimDb\":99}}")
+    }
+    let err = expect_err(base_score("[${body}]", ""))
+    assert jint(err, "total") == 25
+    assert jget(err, "truncated") is .Bool { value: true }
+    assert jlist(err, "entities").len() == 20
+    assert jstr(err, "code") == "INVALID_MIX"
+}
+
+test "native-guardmix-automation-keys-and-plugin" {
+    let valid_auto = base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{}}]", ",\"automation\":[{\"id\":\"a\",\"device\":\"d\",\"parameter\":\"trimDb\",\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-24},{\"tick\":960,\"value\":24}]}]")
+    expect_ok(valid_auto)
+    let out_of_range = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{}}]", ",\"automation\":[{\"id\":\"a\",\"device\":\"d\",\"parameter\":\"trimDb\",\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":30}]}]"))
+    assert has_message(out_of_range, "automation a: value 30 out of -24..24")
+    let bad_unit = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{}}]", ",\"automation\":[{\"id\":\"a\",\"device\":\"d\",\"parameter\":\"trimDb\",\"unit\":\"Hz\",\"curve\":\"linear\",\"points\":[]}]"))
+    assert has_message(bad_unit, "automation a: unit Hz != dB")
+    let not_auto = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.limiter\",\"params\":{}}]", ",\"automation\":[{\"id\":\"a\",\"device\":\"d\",\"parameter\":\"lookaheadMs\",\"unit\":\"ms\",\"curve\":\"step\",\"points\":[]}]"))
+    assert has_message(not_auto, "automation a: parameter lookaheadMs is not automatable (latency-changing)")
+    let step_req = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{}}]", ",\"automation\":[{\"id\":\"a\",\"device\":\"d\",\"parameter\":\"mono\",\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[]}]"))
+    assert has_message(step_req, "automation a: requires step curve")
+    let bad_curve = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{}}]", ",\"automation\":[{\"id\":\"a\",\"device\":\"d\",\"parameter\":\"trimDb\",\"unit\":\"dB\",\"curve\":\"bogus\",\"points\":[]}]"))
+    assert has_message(bad_curve, "automation a: bad curve")
+    let track_gain = expect_err(base_score("[]", ",\"automation\":[{\"id\":\"a\",\"target\":{\"kind\":\"track\",\"id\":\"main\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":25}]}]"))
+    assert has_message(track_gain, "automation a: value 25 out of -96..24")
+    let missing_target = expect_err(base_score("[]", ",\"automation\":[{\"id\":\"a\",\"target\":{\"kind\":\"track\",\"id\":\"nope\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[]}]"))
+    assert has_message(missing_target, "automation a: target track missing nope")
+    let missing_device = expect_err(base_score("[]", ",\"automation\":[{\"id\":\"a\",\"device\":\"gone\",\"parameter\":\"x\",\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[]}]"))
+    assert has_message(missing_device, "automation a: device missing gone")
+    let valid_key = base_score("[{\"id\":\"d\",\"type\":\"stock.compressor\",\"params\":{},\"key\":{\"track\":\"main\",\"tap\":\"postFader\"}}]", ",\"buses\":[{\"id\":\"b\",\"output\":\"premaster\"}],\"chains\":[{\"id\":\"c\",\"owner\":\"b\",\"order\":[\"d\"]}]")
+    expect_ok(valid_key)
+    let unsupported_key = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{},\"key\":{\"track\":\"main\",\"tap\":\"postFader\"}}]", ""))
+    assert has_message(unsupported_key, "device d: unsupported sidechain")
+    let missing_key_node = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.compressor\",\"params\":{},\"key\":{\"track\":\"nope\",\"tap\":\"postFader\"}}]", ""))
+    assert has_message(missing_key_node, "device d: key track missing nope")
+    let bad_key_tap = expect_err(base_score("[{\"id\":\"d\",\"type\":\"stock.compressor\",\"params\":{},\"key\":{\"track\":\"main\",\"tap\":\"sideways\"}}]", ""))
+    assert has_message(bad_key_tap, "device d: bad key tap sideways")
+    let bad_plugin = expect_err(base_score("[{\"id\":\"p\",\"type\":\"plugin\",\"plugin\":\"bogus\"}]", ""))
+    assert has_message(bad_plugin, "device p: plugin must be \"<format>:<plugin id>\" (clap/vst3/lv2), got \"bogus\"")
+    let unknown_field = expect_err(base_score("[{\"id\":\"p\",\"type\":\"plugin\",\"plugin\":\"clap:x\",\"source\":\"x\"}]", ""))
+    assert has_message(unknown_field, "device p: unknown field \"source\"")
+    let bus_to_track = expect_err(base_score("[]", ",\"buses\":[{\"id\":\"b\",\"output\":\"main\"}]"))
+    assert has_message(bus_to_track, "bus b: output must be premaster or a bus, got main")
+    let dup_node = expect_err(base_score("[]", ",\"buses\":[{\"id\":\"main\",\"output\":\"premaster\"}]"))
+    assert has_message(dup_node, "duplicate node id: main (track and bus)")
+}

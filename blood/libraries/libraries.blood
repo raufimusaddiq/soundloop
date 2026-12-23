@@ -792,13 +792,15 @@ priv fn read_export_wav(project_dir: str, id: str) -> Result<std.bytes.Bytes, st
     .Ok(data)
 }
 
-priv fn read_asset_bytes(project_dir: str, id: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+pub fn read_asset(project_dir: str, id: str, limit: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    check_project_dir(project_dir)?
+    if !valid_digest(id) { return .Err("BAD_ASSET: invalid asset digest") }
     let dir: str = match storage_dir(project_dir, "assets", "asset storage", false)? {
         .Some(d) => d,
         .None => return .Err("MISSING: audio asset was not found"),
     };
     let path: str = std.path.join(dir, id);
-    let data: std.bytes.Bytes = read_regular(path, "audio asset", MAX_MEDIA_BYTES)?;
+    let data: std.bytes.Bytes = read_regular(path, "audio asset", std.num.min(limit, MAX_MEDIA_BYTES))?;
     if identity.digest(data.view_of()) != id { return .Err("CORRUPT: audio does not match its digest"); }
     .Ok(data)
 }
@@ -829,10 +831,10 @@ pub fn read_audio(project_dir: str, id: str) -> Result<wav.Audio, str> needs { s
             let path: str = std.path.join(dir, "${id}.wav");
             match lstat_opt(path)? {
                 .Some(_) => read_export_wav(project_dir, id)?,
-                .None => read_asset_bytes(project_dir, id)?,
+                .None => read_asset(project_dir, id, MAX_MEDIA_BYTES)?,
             }
         },
-        .None => read_asset_bytes(project_dir, id)?,
+        .None => read_asset(project_dir, id, MAX_MEDIA_BYTES)?,
     };
     decode_audio(data.view_of())
 }
