@@ -1,0 +1,768 @@
+namespace transporthost
+
+priv const SAMPLE_RATE: u64 = 48000
+priv const BUFFER_FRAMES: u64 = 512
+priv const SLOTS: u64 = 8
+priv const MAX_TICK: i64 = 268435455
+priv const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+priv const MAX_BAR_STARTS: u64 = 65536
+
+priv struct Entry {
+    session_id: str
+    engine: monitor.Engine
+    transport: control.Transport
+    timing: timing.Timing
+    timing_key: str
+    from_bar: u64
+    until_bar: u64
+    revision: str
+    slot_revisions: Vec<Option<str>>
+    slot_quantum: Vec<Option<control.SwapQuantum>>
+    last_underruns: u64
+}
+
+pub struct Session {
+    priv entries: Vec<Entry>
+}
+
+pub fn Session.new() -> Session {
+    Session { entries: Vec.new<Entry>() }
+}
+
+pub fn handles(name: str) -> bool {
+    name == "transport.status" || name == "transport.play" || name == "transport.seek" || name == "transport.loop" || name == "transport.swap"
+}
+
+priv fn sv(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn uv(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn iv(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn bv(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn has_code(reason: str) -> bool {
+    let b: [u8] = reason
+    if b.len() == 0u64 { return false }
+    if !(b[0] >= 65u8 && b[0] <= 90u8) { return false }
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 58u8 {
+            return i + 1u64 < b.len() && b[i + 1u64] == 32u8
+        }
+        if !((c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) { return false }
+        i += 1u64
+    }
+    false
+}
+
+priv fn with_code(reason: str) -> str {
+    if has_code(reason) { reason.clone() } else { "ERROR: ${reason}" }
+}
+
+priv fn scrub(home: str, reason: str) -> str needs { std.sys.Fs } {
+    if home.len() == 0u64 { return reason.clone() }
+    let out: str = reason.replace(home, "<home>")
+    let real: str = try {
+        std.sys.Fs.resolve(home)?
+    } catch {
+        std.sys.IoError { .. } => home.clone(),
+    }
+    if real.len() > 0u64 && real != home {
+        return out.replace(real, "<home>")
+    }
+    out
+}
+
+priv fn safe_integer_value(v: std.json.Value) -> bool {
+    match v.as_f64() {
+        .Some(x) => std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= -MAX_SAFE_INTEGER && x <= MAX_SAFE_INTEGER,
+        .None => false,
+    }
+}
+
+priv fn arg_allowed(name: str, key: str) -> bool {
+    if key == "session" { return true }
+    if name == "transport.play" { return key == "playing" }
+    if name == "transport.seek" { return key == "bar" || key == "tick" || key == "frame" }
+    if name == "transport.loop" { return key == "startBar" || key == "endBar" || key == "clear" }
+    if name == "transport.swap" { return key == "revision" || key == "fromBar" || key == "untilBar" || key == "atBar" || key == "device" }
+    false
+}
+
+priv fn arg_type_ok(name: str, key: str, v: std.json.Value) -> bool {
+    if key == "session" || key == "revision" || key == "device" {
+        return v.is_str()
+    }
+    if (name == "transport.play" && key == "playing") || (name == "transport.swap" && key == "atBar") || (name == "transport.loop" && key == "clear") {
+        return v.is_bool()
+    }
+    if (name == "transport.seek" && (key == "bar" || key == "tick" || key == "frame"))
+        || (name == "transport.loop" && (key == "startBar" || key == "endBar"))
+        || (name == "transport.swap" && (key == "fromBar" || key == "untilBar")) {
+        return safe_integer_value(v)
+    }
+    false
+}
+
+priv fn validate_args(name: str, args: std.json.Value) -> Result<(), str> {
+    if !args.is_object() { return .Err("BAD_ARGUMENTS: Expected a JSON object") }
+    if args.get_view("session").is_none() { return .Err("MISSING_ARGUMENT: Missing session") }
+    if name == "transport.play" && args.get_view("playing").is_none() { return .Err("MISSING_ARGUMENT: Missing playing") }
+    if name == "transport.swap" {
+        if args.get_view("fromBar").is_none() { return .Err("MISSING_ARGUMENT: Missing fromBar") }
+        if args.get_view("untilBar").is_none() { return .Err("MISSING_ARGUMENT: Missing untilBar") }
+    }
+    match args {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key: str = keys.get(i).clone()
+                let value: std.json.Value = values.get(i).clone()
+                if !arg_allowed(name, key) { return .Err("UNKNOWN_ARGUMENT: Invalid argument ${key}") }
+                if !arg_type_ok(name, key, value) { return .Err("INVALID_ARGUMENT: Invalid argument ${key}") }
+            }
+        },
+        _ => return .Err("BAD_ARGUMENTS: Expected a JSON object"),
+    }
+    .Ok(())
+}
+
+priv fn opt_str(args: std.json.Value, key: str) -> Option<str> {
+    match args.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn opt_bool(args: std.json.Value, key: str) -> Option<bool> {
+    match args.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn opt_int(args: std.json.Value, key: str) -> Option<i64> {
+    match args.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(x) => .Some(x.to_i64()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn req_str(args: std.json.Value, key: str) -> str {
+    opt_str(args, key) ?? ""
+}
+
+priv fn engine_command(mut engine: monitor.Engine, cmd: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+    let reply: monitor.Reply = engine.handle_line(cmd.encode())
+    if !reply.ok {
+        match reply.error {
+            .Some(error) => return .Err("ERROR: monitor-daemon: ${monitor.Error.message(error)}"),
+            .None => return .Err("ERROR: monitor-daemon: command failed"),
+        }
+    }
+    let parsed: Result<std.json.Value, std.json.Value> = try {
+        .Ok(std.json.Value.parse(reply.json)?)
+    } catch {
+        std.json.Bad { .. } => .Err(.Null),
+    }
+    match parsed {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err("ERROR: monitor-daemon: invalid JSON reply"),
+    }
+}
+
+priv fn status_field(status: std.json.Value, key: str) -> std.json.Value {
+    status.get(key) ?? .Null
+}
+
+priv fn u64_field(status: std.json.Value, key: str) -> u64 {
+    status_field(status, key).as_u64() ?? 0u64
+}
+
+priv fn i64_field(status: std.json.Value, key: str) -> i64 {
+    match status_field(status, key).as_i64() {
+        .Some(n) => n,
+        .None => match status_field(status, key).as_u64() {
+            .Some(n) => n.to_i64(),
+            .None => -1i64,
+        },
+    }
+}
+
+priv fn bool_field(status: std.json.Value, key: str) -> bool {
+    status_field(status, key).as_bool() ?? false
+}
+
+priv fn str_field(status: std.json.Value, key: str) -> str {
+    status_field(status, key).as_str() ?? ""
+}
+
+priv fn origin_tick(tm: timing.Timing, from_bar: u64) -> u64 {
+    timing.bar_start(tm, from_bar)
+}
+
+priv fn tick_of(tm: timing.Timing, from_bar: u64, frame: u64) -> u64 {
+    let origin: u64 = origin_tick(tm, from_bar)
+    let origin_frame: u64 = timing.frame_at(tm, origin, SAMPLE_RATE)
+    let absolute: u64 = frame + origin_frame
+    let tick: u64 = timing.tick_at(tm, absolute, SAMPLE_RATE)
+    if tick < origin { origin } else { tick }
+}
+
+priv fn frame_of(tm: timing.Timing, from_bar: u64, tick: u64) -> u64 {
+    let origin: u64 = origin_tick(tm, from_bar)
+    let origin_frame: u64 = timing.frame_at(tm, origin, SAMPLE_RATE)
+    let use_tick: u64 = if tick < origin { origin } else { tick }
+    timing.frame_at(tm, use_tick, SAMPLE_RATE) - origin_frame
+}
+
+priv fn slot_revision_json(entry: Entry, slot: i64) -> std.json.Value {
+    if slot < 0 || slot >= SLOTS.to_i64() { return .Null }
+    let idx: u64 = slot.to_u64()
+    if idx >= entry.slot_revisions.len() { return .Null }
+    let value: Option<str> = entry.slot_revisions.get(idx) ?? .None
+    match value {
+        .Some(text) => sv(text),
+        .None => .Null,
+    }
+}
+
+priv fn slot_quantum_json(entry: Entry, slot: i64) -> std.json.Value {
+    if slot < 0 || slot >= SLOTS.to_i64() { return .Null }
+    let idx: u64 = slot.to_u64()
+    if idx >= entry.slot_quantum.len() { return .Null }
+    match entry.slot_quantum[idx] {
+        .Some(q) => match q {
+            .Bar => sv("bar"),
+            .Loop => sv("loop"),
+        },
+        .None => .Null,
+    }
+}
+
+priv fn state_text(state: control.TransportState) -> str {
+    match state {
+        .Stopped => "stopped",
+        .Playing => "playing",
+        .Paused => "paused",
+    }
+}
+
+priv fn refresh(mut entry: Entry) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+    let cmd: std.json.ObjectBuilder = std.json.object()
+    cmd.push("cmd", sv("status"))
+    let status: std.json.Value = engine_command(mut entry.engine, cmd.finish())?
+    let frame: u64 = u64_field(status, "frame")
+    let tick: u64 = tick_of(entry.timing, entry.from_bar, frame)
+    entry.transport.align(tick)
+    let underruns: u64 = u64_field(status, "underruns")
+    if underruns > entry.last_underruns {
+        entry.transport.note_underrun(underruns - entry.last_underruns)
+    }
+    entry.last_underruns = underruns
+    .Ok(status)
+}
+
+priv fn build_status(entry: Entry, status: std.json.Value, open: bool) -> std.json.Value {
+    let ts: control.TransportStatus = entry.transport.status()
+    let out: std.json.ObjectBuilder = std.json.object()
+    if open { out.push("open", bv(true)) }
+    out.push("state", sv(state_text(ts.state)))
+    out.push("playheadTick", uv(ts.playhead_tick))
+    match ts.revision {
+        .Some(text) => out.push("revision", sv(text)),
+        .None => out.push("revision", .Null),
+    }
+    let pending_slot: i64 = i64_field(status, "pendingSlot")
+    let active_slot: i64 = i64_field(status, "activeSlot")
+    out.push("pendingRevision", slot_revision_json(entry, pending_slot))
+    match ts.r#loop {
+        .Some(span) => {
+            let loop_obj: std.json.ObjectBuilder = std.json.object()
+            loop_obj.push("start", uv(span.start))
+            loop_obj.push("end", uv(span.end))
+            out.push("loop", loop_obj.finish())
+        },
+        .None => out.push("loop", .Null),
+    }
+    match ts.duration_ticks {
+        .Some(ticks) => out.push("durationTicks", uv(ticks)),
+        .None => out.push("durationTicks", .Null),
+    }
+    out.push("loops", uv(ts.loops))
+    out.push("sampleRate", uv(ts.sample_rate))
+    out.push("bufferSize", uv(ts.buffer_size))
+    out.push("underruns", uv(u64_field(status, "underruns")))
+    out.push("pendingCommands", uv(ts.pending_commands))
+    out.push("frame", uv(u64_field(status, "frame")))
+    out.push("playing", bv(bool_field(status, "playing")))
+    out.push("activeSlot", iv(active_slot))
+    out.push("activeRevision", slot_revision_json(entry, active_slot))
+    out.push("swapCount", uv(u64_field(status, "swapCount")))
+    out.push("device", sv(str_field(status, "device")))
+    out.push("solo", .List { items: std.buf.new<std.json.Value>() })
+    out.push("mute", .List { items: std.buf.new<std.json.Value>() })
+    out.push("swapQuantum", slot_quantum_json(entry, active_slot))
+    out.push("mode", sv("prerendered"))
+    out.push("live", .Null)
+    out.finish()
+}
+
+priv fn entry_status(mut entry: Entry, open: bool) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+    let status: std.json.Value = refresh(mut entry)?
+    .Ok(build_status(entry, status, open))
+}
+
+priv fn find_entry(session: Session, id: str) -> Option<u64> {
+    for i in 0..session.entries.len() {
+        if session.entries[i].session_id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn resolve_device(args: std.json.Value) -> Result<str, str> needs { std.sys.Env } {
+    let device: str = match opt_str(args, "device") {
+        .Some(text) => text,
+        .None => match std.sys.Env.var("SOUNDLOOP_MONITOR_DEVICE") {
+            .Some(text) => text,
+            .None => "default",
+        },
+    }
+    if device != "default" && device != "null" && device != "offline" {
+        return .Err("ERROR: device must be default, null or offline")
+    }
+    if device == "default" {
+        return .Err("AUDIO_UNAVAILABLE: native audio hardware is unavailable; use device offline or null")
+    }
+    .Ok(device)
+}
+
+priv fn open_entry(id: str, tm: timing.Timing, key: str, from_bar: u64, until_bar: u64, revision: str, device: str) -> Result<Entry, str> needs { std.sys.Fs, std.sys.Clock } {
+    let engine: monitor.Engine = monitor.Engine.new(false)
+    let init_cmd: std.json.ObjectBuilder = std.json.object()
+    init_cmd.push("cmd", sv("init"))
+    init_cmd.push("sampleRate", uv(SAMPLE_RATE))
+    init_cmd.push("channels", uv(2u64))
+    init_cmd.push("bufferFrames", uv(BUFFER_FRAMES))
+    init_cmd.push("device", sv(device))
+    let _ = engine_command(mut engine, init_cmd.finish())?
+    let meter_map: Vec<control.MeterPoint> = Vec.new<control.MeterPoint>()
+    let meters: Vec<timing.MeterPoint> = timing.meter_segments(tm)
+    for i in 0..meters.len() {
+        let m: timing.MeterPoint = meters[i]
+        meter_map.push(control.MeterPoint { at_tick: m.at_tick, numerator: m.numerator, denominator: m.denominator })
+    }
+    let options: control.TransportOptions = control.TransportOptions {
+        sample_rate: SAMPLE_RATE,
+        buffer_size: BUFFER_FRAMES,
+        meter_map: meter_map,
+    }
+    let transport: control.Transport = match control.Transport.new(options) {
+        .Ok(t) => t,
+        .Err(reason) => return .Err(with_code(reason)),
+    }
+    let slot_revisions: Vec<Option<str>> = Vec.new<Option<str>>()
+    let slot_quantum: Vec<Option<control.SwapQuantum>> = Vec.new<Option<control.SwapQuantum>>()
+    for _ in 0..SLOTS {
+        slot_revisions.push(.None)
+        slot_quantum.push(.None)
+    }
+    .Ok(Entry {
+        session_id: id.clone(),
+        engine: engine,
+        transport: transport,
+        timing: tm.clone(),
+        timing_key: key.clone(),
+        from_bar: from_bar,
+        until_bar: until_bar,
+        revision: revision.clone(),
+        slot_revisions: slot_revisions,
+        slot_quantum: slot_quantum,
+        last_underruns: 0u64,
+    })
+}
+
+priv fn interleave(audio: wav.Audio) -> Result<Vec<u8>, str> {
+    if audio.channels.len() < 2u64 { return .Err("ERROR: hotSwapRevision needs two equal-length, non-empty channels") }
+    let left: Vec<f32> = audio.channels[0].clone()
+    let right: Vec<f32> = audio.channels[1].clone()
+    if left.len() == 0u64 || left.len() != right.len() {
+        return .Err("ERROR: hotSwapRevision needs two equal-length, non-empty channels")
+    }
+    let frames: u64 = left.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(frames * 8u64)
+    for i in 0..frames {
+        out.push_u32_le(left[i].to_bits())
+        out.push_u32_le(right[i].to_bits())
+    }
+    .Ok(out)
+}
+
+priv fn render_window(home: str, dir: str, score: std.json.Value, from: u64, until: u64) -> Result<wav.Audio, str> needs { std.sys.Fs } {
+    let opts: std.json.ObjectBuilder = std.json.object()
+    opts.push("sampleRate", uv(SAMPLE_RATE))
+    opts.push("fromFrame", uv(from))
+    opts.push("untilFrame", uv(until))
+    let plan: std.json.Value = match planner.bounce_plan(score, opts.finish()) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(with_code(reason)),
+    }
+    let inputs: std.json.Value = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
+    match renderer.render(score, plan, inputs) {
+        .Ok(audio) => .Ok(audio),
+        .Err(reason) => .Err(with_code(reason)),
+    }
+}
+
+priv fn swap_grid(tm: timing.Timing, from_bar: u64, frames: u64) -> control.SwapGrid {
+    let starts: Vec<u64> = Vec.new<u64>()
+    let origin: u64 = timing.bar_start(tm, from_bar)
+    let origin_frame: u64 = timing.frame_at(tm, origin, SAMPLE_RATE)
+    loop (bar: u64 = from_bar) {
+        let tick: u64 = timing.bar_start(tm, bar)
+        let f: u64 = timing.frame_at(tm, tick, SAMPLE_RATE) - origin_frame
+        starts.push(f)
+        if f >= frames || starts.len() > MAX_BAR_STARTS || bar >= timing.MAX_TICK { break }
+        continue(bar + 1u64)
+    }
+    control.swap_grid(frames, starts.view_of())
+}
+
+priv fn first_free_slot(busy_mask: u64) -> Option<u64> {
+    for i in 0..SLOTS {
+        if (busy_mask & (1u64 << i)) == 0u64 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn temp_audio_path(seed: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let raw_root: str = std.sys.temp_dir_for(flavor)
+    let root: str = try {
+        std.sys.Fs.resolve(raw_root)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("ERROR: Could not resolve temporary directory"),
+    }
+    let pair: (i32, u64) = std.sys.Fs.temp_seed("soundloop-transport")
+    let leaf: str = std.os.temp_name("", "soundloop-transport", pair.0, std.u64.wrapping_add(pair.1, seed))
+    .Ok(std.path.join(root, leaf))
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn hot_swap(mut entry: Entry, home: str, dir: str, revision: str, audio: wav.Audio, quantize: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let st: std.json.Value = refresh(mut entry)?
+    let frames: u64 = audio.channels[0].len()
+    let grid: control.SwapGrid = swap_grid(entry.timing, entry.from_bar, frames)
+    let active_slot: i64 = i64_field(st, "activeSlot")
+    let playing: bool = bool_field(st, "playing")
+    let active_quantum: Option<control.SwapQuantum> = if active_slot >= 0 && active_slot < SLOTS.to_i64() {
+        entry.slot_quantum[active_slot.to_u64()]
+    } else { .None }
+    let has_loop: bool = entry.transport.status().r#loop is .Some(_)
+    let _schedule: control.SwapSchedule = match control.schedule_swap(quantize, playing, active_quantum, has_loop) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(reason),
+    }
+    let busy_mask: u64 = u64_field(st, "busyMask")
+    let slot: u64 = match first_free_slot(busy_mask) {
+        .Some(value) => value,
+        .None => return .Err("ERROR: no free monitor slot (previous swaps still crossfading)"),
+    }
+    let pcm: Vec<u8> = interleave(audio)?
+    let path: str = temp_audio_path(slot)?
+    let wrote: bool = try {
+        std.sys.Fs.write(path, pcm)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        remove_quiet(path)
+        return .Err("ERROR: Could not write transport audio")
+    }
+    let load_cmd: std.json.ObjectBuilder = std.json.object()
+    load_cmd.push("cmd", sv("load"))
+    load_cmd.push("slot", uv(slot))
+    load_cmd.push("shmPath", sv(path))
+    load_cmd.push("bars", uv(grid.bars))
+    load_cmd.push("barFrames", std.json.Value.from_f64(grid.bar_frames))
+    let loaded: Result<std.json.Value, str> = engine_command(mut entry.engine, load_cmd.finish())
+    remove_quiet(path)
+    let _ = loaded?
+    entry.slot_revisions[slot] = .Some(revision.clone())
+    entry.slot_quantum[slot] = .Some(grid.quantum)
+    let swap_cmd: std.json.ObjectBuilder = std.json.object()
+    swap_cmd.push("cmd", sv("swap"))
+    swap_cmd.push("slot", uv(slot))
+    swap_cmd.push("atBar", bv(quantize))
+    let _ = engine_command(mut entry.engine, swap_cmd.finish())?
+    let duration: u64 = tick_of(entry.timing, entry.from_bar, frames)
+    entry.transport.set_duration(.Some(duration))
+    .Ok(())
+}
+
+priv fn swap(mut session: Session, home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let id: str = req_str(args, "session")
+    let head: str = store.head(home, id)?
+    let revision: str = opt_str(args, "revision") ?? head
+    let from_raw: i64 = opt_int(args, "fromBar") ?? 0i64
+    let until_raw: i64 = opt_int(args, "untilBar") ?? 0i64
+    if until_raw <= from_raw { return .Err("ERROR: untilBar must be after fromBar") }
+    if from_raw < 1i64 || from_raw > MAX_TICK { return .Err("ERROR: fromBar must be an integer in 1..268435455") }
+    if until_raw < 1i64 || until_raw > MAX_TICK { return .Err("ERROR: untilBar must be an integer in 1..268435455") }
+    if !paths.valid_digest(revision) { return .Err("BAD_REVISION: revision ${revision} is not a digest") }
+    let score: std.json.Value = store.read(home, id, revision)?
+    let tm: timing.Timing = match timing.parse(score) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(with_code(reason)),
+    }
+    let from_bar: u64 = from_raw.to_u64()
+    let until_bar: u64 = until_raw.to_u64()
+    let bf: timing.BarFrames = match timing.bar_frames(tm, from_bar, until_bar, SAMPLE_RATE) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(with_code(reason)),
+    }
+    let dir: str = paths.session_dir(std.path.join(home, "sessions"), id)?
+    let audio: wav.Audio = render_window(home, dir, score, bf.from_frame, bf.until_frame)?
+    let key: str = timing.timing_key(tm)
+    let existing: Option<u64> = find_entry(session, id)
+    match existing {
+        .Some(index) => {
+            if session.entries[index].from_bar != from_bar || session.entries[index].timing_key != key {
+                let _old = session.entries.try_remove(index)
+            }
+        },
+        .None => {},
+    }
+    let found: Option<u64> = find_entry(session, id)
+    match found {
+        .None => {
+            let device: str = resolve_device(args)?
+            let created: Entry = open_entry(id, tm, key, from_bar, until_bar, revision, device)?
+            session.entries.push(created)
+        },
+        .Some(_) => {},
+    }
+    let index: u64 = match find_entry(session, id) {
+        .Some(value) => value,
+        .None => return .Err("ERROR: No native transport for this session: call transport.swap first"),
+    }
+    let quantize: bool = opt_bool(args, "atBar") ?? true
+    let result: Result<(), str> = hot_swap(mut session.entries[index], home, dir, revision.clone(), audio, quantize)
+    let _ = result?
+    session.entries[index].revision = revision
+    session.entries[index].until_bar = until_bar
+    let out: std.json.Value = entry_status(mut session.entries[index], false)?
+    .Ok(out)
+}
+
+priv fn play(mut session: Session, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+    let id: str = req_str(args, "session")
+    let index: u64 = match find_entry(session, id) {
+        .Some(value) => value,
+        .None => return .Err("ERROR: No native transport for this session: call transport.swap first"),
+    }
+    let _ = refresh(mut session.entries[index])?
+    let playing: bool = opt_bool(args, "playing") ?? false
+    if playing {
+        let _ = session.entries[index].transport.play()
+    } else {
+        let _ = session.entries[index].transport.pause()
+    }
+    let _ = flush(mut session.entries[index])?
+    entry_status(mut session.entries[index], false)
+}
+
+priv fn seek(mut session: Session, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+    let id: str = req_str(args, "session")
+    let index: u64 = match find_entry(session, id) {
+        .Some(value) => value,
+        .None => return .Err("ERROR: No native transport for this session: call transport.swap first"),
+    }
+    let has_bar: bool = args.get_view("bar").is_some()
+    let has_tick: bool = args.get_view("tick").is_some()
+    let has_frame: bool = args.get_view("frame").is_some()
+    let given: u64 = (if has_bar { 1u64 } else { 0u64 }) + (if has_tick { 1u64 } else { 0u64 }) + (if has_frame { 1u64 } else { 0u64 })
+    if given != 1u64 {
+        return .Err("ERROR: transport.seek needs exactly one of bar, tick, frame")
+    }
+    if has_bar {
+        let raw: i64 = opt_int(args, "bar") ?? 0i64
+        if raw < 1i64 || raw > MAX_TICK { return .Err("ERROR: bar must be an integer in 1..268435455") }
+    }
+    if has_tick {
+        let raw: i64 = opt_int(args, "tick") ?? 0i64
+        if raw < 0i64 { return .Err("ERROR: seek tick must be a non-negative integer, got ${raw}") }
+    }
+    let tm: timing.Timing = session.entries[index].timing.clone()
+    let from_bar: u64 = session.entries[index].from_bar
+    let _ = refresh(mut session.entries[index])?
+    let tick: u64 = if has_frame {
+        let frame_raw: i64 = opt_int(args, "frame") ?? 0i64
+        let frame: u64 = if frame_raw < 0i64 { 0u64 } else { frame_raw.to_u64() }
+        tick_of(tm, from_bar, frame)
+    } else if has_bar {
+        let bar: u64 = (opt_int(args, "bar") ?? 0i64).to_u64()
+        timing.bar_start(tm, bar)
+    } else {
+        (opt_int(args, "tick") ?? 0i64).to_u64()
+    }
+    match session.entries[index].transport.seek(tick) {
+        .Ok(_) => {},
+        .Err(reason) => return .Err(with_code(reason)),
+    }
+    let _ = flush(mut session.entries[index])?
+    if has_frame {
+        let frame_raw: i64 = opt_int(args, "frame") ?? 0i64
+        let seek_cmd: std.json.ObjectBuilder = std.json.object()
+        seek_cmd.push("cmd", sv("seek"))
+        seek_cmd.push("frame", iv(frame_raw))
+        let _ = engine_command(mut session.entries[index].engine, seek_cmd.finish())?
+    }
+    entry_status(mut session.entries[index], false)
+}
+
+priv fn set_loop(mut session: Session, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+    let id: str = req_str(args, "session")
+    let index: u64 = match find_entry(session, id) {
+        .Some(value) => value,
+        .None => return .Err("ERROR: No native transport for this session: call transport.swap first"),
+    }
+    let _ = refresh(mut session.entries[index])?
+    let clear: bool = opt_bool(args, "clear") ?? false
+    if clear {
+        let _ = session.entries[index].transport.clear_loop()
+    } else {
+        match (opt_int(args, "startBar"), opt_int(args, "endBar")) {
+            (.Some(start_raw), .Some(end_raw)) => {
+                let from_bar: i64 = session.entries[index].from_bar.to_i64()
+                if start_raw < from_bar || end_raw <= start_raw {
+                    return .Err("ERROR: loop bars must be integers with ${from_bar} (fromBar) <= startBar < endBar, got ${start_raw}..${end_raw}")
+                }
+                let tm: timing.Timing = session.entries[index].timing.clone()
+                let start_tick: u64 = timing.bar_start(tm, start_raw.to_u64())
+                let end_tick: u64 = timing.bar_start(tm, end_raw.to_u64())
+                match session.entries[index].transport.set_loop(start_tick, end_tick) {
+                    .Ok(_) => {},
+                    .Err(reason) => return .Err(with_code(reason)),
+                }
+            },
+            _ => return .Err("ERROR: transport.loop needs startBar and endBar, or clear:true"),
+        }
+    }
+    let _ = flush(mut session.entries[index])?
+    entry_status(mut session.entries[index], false)
+}
+
+priv fn flush(mut entry: Entry) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let cur: std.json.Value = refresh(mut entry)?
+    let cur_frame: u64 = u64_field(cur, "frame")
+    let commands: Vec<control.WorkerCommand> = entry.transport.drain()
+    for i in 0..commands.len() {
+        let command: control.WorkerCommand = commands[i]
+        match command {
+            .Revision { .. } => {},
+            .Play { tick } => {
+                let want: u64 = tick_of(entry.timing, entry.from_bar, cur_frame)
+                if tick != want {
+                    let target: u64 = frame_of(entry.timing, entry.from_bar, tick)
+                    let cmd: std.json.ObjectBuilder = std.json.object()
+                    cmd.push("cmd", sv("seek"))
+                    cmd.push("frame", uv(target))
+                    let _ = engine_command(mut entry.engine, cmd.finish())?
+                }
+                let play_cmd: std.json.ObjectBuilder = std.json.object()
+                play_cmd.push("cmd", sv("play"))
+                let _ = engine_command(mut entry.engine, play_cmd.finish())?
+            },
+            .Pause => {
+                let cmd: std.json.ObjectBuilder = std.json.object()
+                cmd.push("cmd", sv("pause"))
+                let _ = engine_command(mut entry.engine, cmd.finish())?
+            },
+            .Stop => {
+                let cmd: std.json.ObjectBuilder = std.json.object()
+                cmd.push("cmd", sv("pause"))
+                let _ = engine_command(mut entry.engine, cmd.finish())?
+                let head_tick: u64 = entry.transport.status().playhead_tick
+                let target: u64 = frame_of(entry.timing, entry.from_bar, head_tick)
+                let cmd2: std.json.ObjectBuilder = std.json.object()
+                cmd2.push("cmd", sv("seek"))
+                cmd2.push("frame", uv(target))
+                let _ = engine_command(mut entry.engine, cmd2.finish())?
+            },
+            .Seek { tick } => {
+                let target: u64 = frame_of(entry.timing, entry.from_bar, tick)
+                let cmd: std.json.ObjectBuilder = std.json.object()
+                cmd.push("cmd", sv("seek"))
+                cmd.push("frame", uv(target))
+                let _ = engine_command(mut entry.engine, cmd.finish())?
+            },
+            .Loop { r#region } => {
+                let cmd: std.json.ObjectBuilder = std.json.object()
+                cmd.push("cmd", sv("loop"))
+                match r#region {
+                    .Some(span) => {
+                        cmd.push("startFrame", uv(frame_of(entry.timing, entry.from_bar, span.start)))
+                        cmd.push("endFrame", uv(frame_of(entry.timing, entry.from_bar, span.end)))
+                        cmd.push("enabled", bv(true))
+                    },
+                    .None => {
+                        cmd.push("startFrame", uv(0u64))
+                        cmd.push("endFrame", uv(1u64))
+                        cmd.push("enabled", bv(false))
+                    },
+                }
+                let _ = engine_command(mut entry.engine, cmd.finish())?
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn dispatch(mut session: Session, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    match validate_args(name, args) {
+        .Ok(_) => {},
+        .Err(reason) => return .Err(reason),
+    }
+    if name == "transport.status" {
+        let id: str = req_str(args, "session")
+        match find_entry(session, id) {
+            .None => {
+                let closed: std.json.ObjectBuilder = std.json.object()
+                closed.push("open", bv(false))
+                .Ok(closed.finish())
+            },
+            .Some(index) => entry_status(mut session.entries[index], true),
+        }
+    } else if name == "transport.play" {
+        play(mut session, args)
+    } else if name == "transport.seek" {
+        seek(mut session, args)
+    } else if name == "transport.loop" {
+        set_loop(mut session, args)
+    } else if name == "transport.swap" {
+        swap(mut session, home, args)
+    } else {
+        .Err("UNKNOWN_COMMAND: Unknown command ${name}")
+    }
+}
+
+pub fn call(mut session: Session, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
+    let outcome: Result<std.json.Value, str> = dispatch(mut session, home, name, args)
+    match outcome {
+        .Ok(value) => .Ok(value),
+        .Err(reason) => .Err(scrub(home, reason)),
+    }
+}

@@ -123,6 +123,7 @@ test "native-plan-window-history-latency-and-defaults" {
 }
 
 test "native-plan-kick-default-tail-and-instrument-chain" {
+    assert default_instrument("LeadKiCK_2") == "stock.drum"
     let kick = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":36,\"duration\":48,\"velocity\":100}]}],\"tracks\":[{\"id\":\"kick\",\"name\":\"kick\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
     let p = ok_plan(kick, parse("{\"untilFrame\":1031}"))
     assert num(p, "tapTailMs") == 240.0
@@ -160,8 +161,9 @@ test "native-plan-tail-propagation-through-send-return" {
 
 test "native-plan-maxseconds-and-memory-gates" {
     let score = parse(synth_score())
-    let bound = err_plan(score, parse("{\"untilFrame\":2000,\"maxSeconds\":0.01}"))
-    assert bound == "untilFrame 2000 exceeds the 0.01s maxSeconds bound"
+    let capped = ok_plan(score, parse("{\"untilFrame\":2000,\"maxSeconds\":0.01}"))
+    assert capped.get("untilFrame")?.as_u64() == .Some(480)
+    assert capped.get("frames")?.as_u64() == .Some(480)
     assert err_plan(score, parse("{\"maxSeconds\":0}")).contains("finite number > 0")
     assert err_plan(score, parse("{\"maxSeconds\":-5}")).contains("finite number > 0")
     let ok_cap = ok_plan(score, parse("{\"untilFrame\":480,\"maxSeconds\":0.01}"))
@@ -200,6 +202,25 @@ test "native-plan-audio-clip-extent-and-errors" {
     let supplied = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${a}\",\"anchor\":{\"tick\":0},\"sourceEndFrame\":4800}]}]}"
     let pargs = ok_plan(parse(supplied), parse("{\"assets\":{\"${a}\":{\"frames\":9600,\"sourceRate\":48000}}}"))
     assert pargs.get("scoreEndFrame")?.as_u64() == .Some(4800)
+}
+
+test "native-plan-bounce-maxseconds-cap-and-warning" {
+    let text = "{\"version\":1,\"bpm\":300,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":3840,\"velocity\":100}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let score = parse(text)
+    let plan = ok_plan(score, parse("{\"maxSeconds\":0.9}"))
+    assert plan.get("untilFrame")?.as_u64() == .Some(43200)
+    let bp = match bounce_plan(score, parse("{\"maxSeconds\":0.9}")) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg(e); std.json.Value.Null },
+    }
+    assert bp.get("untilFrame")?.as_u64() == .Some(43200)
+    assert bp.get("frames")?.as_u64() == .Some(43200)
+    assert bp.get("warning")?.as_str() == .Some("default tail extends the render 0.100s beyond the last bar; pass maxSeconds or untilFrame to trim")
+    let no_warn = match bounce_plan(score, parse("{\"untilFrame\":24000}")) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg(e); std.json.Value.Null },
+    }
+    assert no_warn.get_view("warning").is_none()
 }
 
 test "native-plan-unsupported-devices-and-frozen-clamp" {

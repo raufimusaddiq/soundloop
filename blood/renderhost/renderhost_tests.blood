@@ -1,0 +1,164 @@
+namespace renderhost
+
+priv fn strip_revision(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "revision" { o.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    o.finish()
+}
+
+priv fn with_session(args: std.json.Value, session: str, drop_max: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("session", .Str { value: session.clone() })
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if drop_max && keys[i] == "maxSeconds" { continue }
+            out.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    out.finish()
+}
+
+test "native-renderhost-matches-legacy-renderinputs-bounces" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/renderinputs.json")?)?
+        let cases = fixture.get("cases")?
+        assert cases.len() == 10
+        let errors: Vec<str> = []
+        for ci in 0..cases.len() {
+            let row = cases.at(ci)?
+            let name = row.get("name")?.as_str() ?? ""
+            let temp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let home = temp.path()
+            match store.create(home, name, row.get("score")?) {
+                .Ok(_) => {},
+                .Err(e) => { errors.push("${name}: create: ${e}"); continue },
+            }
+            let dir = std.path.join(std.path.join(home, "sessions"), name)
+            let assets_dir = std.path.join(dir, "assets")
+            std.sys.Fs.make_dir_all(assets_dir)?
+            let files = row.get("files")?
+            if files is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let bytes = std.enc.base64_decode_vec(values[i].as_str() ?? "", .Standard)?
+                    std.sys.Fs.write(std.path.join(assets_dir, keys[i].clone()), bytes)?
+                }
+            }
+            let pack = row.get("pack")?
+            if pack.is_object() {
+                let pid = (pack.get("id") ?? .Null).as_str() ?? ""
+                let version = (pack.get("version") ?? .Null).as_str() ?? ""
+                let artifact = std.enc.base64_decode_vec((pack.get("artifact") ?? .Null).as_str() ?? "", .Standard)?
+                let pdir = std.path.join(std.path.join(std.path.join(home, "packages"), pid), version)
+                std.sys.Fs.make_dir_all(pdir)?
+                std.sys.Fs.write(std.path.join(pdir, "artifact"), artifact)?
+            }
+            let args = row.get("args")?
+            let plan_req = with_session(args, name, true)
+            let plan_host = publication.Host.new()
+            let plan_result = match call(mut plan_host, home, "plan", plan_req, cache.BlockCache.default()) {
+                .Ok(v) => v,
+                .Err(e) => { errors.push("${name}: plan: ${e}"); continue },
+            }
+            let expected_plan = strip_revision(row.get("plan")?)
+            let actual_plan = strip_revision(plan_result)
+            if actual_plan.encode() != expected_plan.encode() {
+                errors.push("${name}: plan mismatch actual=${actual_plan.encode()}")
+                continue
+            }
+            let bounce_req = with_session(args, name, false)
+            let bounce_host = publication.Host.new()
+            let bounce_result = match call(mut bounce_host, home, "bounce", bounce_req, cache.BlockCache.default()) {
+                .Ok(v) => v,
+                .Err(e) => { errors.push("${name}: bounce: ${e}"); continue },
+            }
+            let expected_bounce = row.get("bounce")?
+            let expected_frames = expected_bounce.get("frames")?.as_u64() ?? 0u64
+            if bounce_result.get("frames")?.as_u64() != .Some(expected_frames) {
+                errors.push("${name}: frames ${bounce_result.get("frames")?.as_u64() ?? 0u64} != ${expected_frames}")
+                continue
+            }
+            let expected_warning = expected_bounce.get("warning")?.as_str()
+            match expected_warning {
+                .Some(w) => if bounce_result.get("warning")?.as_str() != .Some(w) {
+                    errors.push("${name}: warning mismatch")
+                },
+                .None => if bounce_result.get_view("warning").is_some() {
+                    errors.push("${name}: unexpected warning")
+                },
+            }
+            let wav_path = std.path.join(dir, bounce_result.get("name")?.as_str() ?? "")
+            let wav_bytes = std.sys.Fs.read(wav_path)?
+            let audio = match wav.decode(wav_bytes.view_of()) {
+                .Ok(v) => v,
+                .Err(e) => { errors.push("${name}: decode: ${e}"); continue },
+            }
+            if audio.rate != 48000u64 || audio.channels.len() != 2u64 {
+                errors.push("${name}: bad output shape")
+                continue
+            }
+            for ch in 0..2u64 {
+                let expected_bytes = std.enc.base64_decode_vec(expected_bounce.get("pcm")?.at(ch)?.as_str() ?? "", .Standard)?
+                if expected_bytes.len() != expected_frames * 4u64 || audio.channels[ch].len() != expected_frames {
+                    errors.push("${name}: channel ${ch} length mismatch")
+                    continue
+                }
+                let peak: f64 = 0.0
+                let first: u64 = expected_frames
+                for i in 0..expected_frames {
+                    let actual = audio.channels[ch][i].to_f64()
+                    let target = std.f32.from_bits(std.bytes.load_u32_le(expected_bytes.view_of(), i * 4u64)).to_f64()
+                    let delta = std.f64.abs(target - actual)
+                    if delta > peak { peak = delta }
+                    if delta != 0.0 && first == expected_frames { first = i }
+                }
+                if peak > 0.000001 {
+                    errors.push("${name} channel=${ch} first=${first} peak=${peak}")
+                }
+            }
+        }
+        if !errors.is_empty() {
+            for e in errors { std.test.fail_msg(e) }
+        }
+    }
+}
+
+test "native-renderhost-phase-uses-renderinputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/renderinputs.json")?)?
+        let row = fixture.get("cases")?.at(0)?
+        let old_score = row.get("score")?
+        let hash = (old_score.get("assets")?.at(0)?.get("hash") ?? .Null).as_str() ?? ""
+        let score_text = "{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{\"role\":\"sample\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"ca\",\"asset\":\"${hash}\",\"anchor\":{\"frame\":0}}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"cb\",\"asset\":\"${hash}\",\"anchor\":{\"frame\":0}}]}]}"
+        let score = std.json.Value.parse(score_text)?
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let name = "phase44"
+        match store.create(home, name, score) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let dir = std.path.join(std.path.join(home, "sessions"), name)
+        let assets = std.path.join(dir, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let b64 = (row.get("files")?.get(hash) ?? .Null).as_str() ?? ""
+        let bytes = std.enc.base64_decode_vec(b64, .Standard)?
+        std.sys.Fs.write(std.path.join(assets, hash), bytes)?
+        let args = std.json.Value.parse("{\"session\":\"${name}\",\"a\":\"a\",\"b\":\"b\",\"bar\":1}")?
+        let host = publication.Host.new()
+        let result = match call(mut host, home, "phase", args, cache.BlockCache.default()) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert result.get("a")?.as_str() == .Some("a")
+        assert result.get("b")?.as_str() == .Some("b")
+        assert result.get("before")?.is_null()
+        assert result.get("onset")?.get("correlation")?.as_f64().is_some()
+        assert result.get("lowPassHz")?.as_u64() == .Some(120u64)
+    }
+}

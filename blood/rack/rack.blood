@@ -571,3 +571,41 @@ pub fn schedule_choke(mut d: Device, frame: u64, group: u64) -> Result<(), str> 
     d.smp = .Some(dev)
     res
 }
+
+pub struct PlanNote {
+    pub start: u64,
+    pub end: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+    pub articulation: str,
+}
+
+@derive(Copy)
+pub struct GroupTrigger {
+    pub frame: u64,
+    pub group: u64,
+}
+
+pub fn plan_triggers(mut d: Device, notes: Vec<PlanNote>) -> Result<Vec<GroupTrigger>, str> {
+    if d.kind != "stock.multisampler" {
+        return .Err("rack.plan_triggers: device is not stock.multisampler")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.plan_triggers: missing multisampler state"),
+    }
+    let input: Vec<sampler.PlanNote> = Vec.with_capacity<sampler.PlanNote>(notes.len())
+    for i in 0..notes.len() {
+        let n_opt = notes.get_view(i)
+        let .Some(n) = n_opt else { continue }
+        input.push(sampler.PlanNote { start: n.start, end: n.end, pitch: n.pitch, velocity: n.velocity, articulation: n.articulation.clone() })
+    }
+    let res = sampler.plan_triggers(mut dev, input)
+    d.smp = .Some(dev)
+    let hits = res?
+    let out: Vec<GroupTrigger> = Vec.with_capacity<GroupTrigger>(hits.len())
+    for i in 0..hits.len() {
+        out.push(GroupTrigger { frame: hits[i].frame, group: hits[i].group })
+    }
+    .Ok(out)
+}

@@ -29,6 +29,12 @@ priv fn num_text(x: f64) -> str {
     std.json.encode(x)
 }
 
+priv fn fixed3(x: f64) -> str {
+    let s: str = ""
+    s.push_f64(x, 3u8)
+    s
+}
+
 priv fn value_text(v: std.json.Value) -> str {
     match v {
         .Null => "null",
@@ -116,7 +122,8 @@ priv fn bool_field(v: std.json.Value, name: str) -> bool {
 }
 
 priv fn default_instrument(id: str) -> str {
-    if id.contains("kick") { return "stock.drum" }
+    let lower = std.text.lower(id)
+    if lower.contains("kick") { return "stock.drum" }
     "stock.synth"
 }
 
@@ -314,10 +321,25 @@ priv fn collect_audio_info(score_value: std.json.Value, args_value: std.json.Val
     }
     let arg_assets = key(args_value, "assets")
     if arg_assets is .Object { keys, values } {
+        let score_assets = key(score_value, "assets")
         for i in 0..keys.len() {
             let item = values[i]
             match make_audio_info(item, sr) {
-                .Some(info) => out.insert(keys[i].clone(), info),
+                .Some(info) => {
+                    let k = keys[i].clone()
+                    out.insert(k.clone(), info)
+                    if score_assets.is_array() {
+                        for ai in 0..score_assets.len() {
+                            let a = score_assets.at(ai) ?? .Null
+                            let aid = str_field(a, "id") ?? ""
+                            let ahash = str_field(a, "hash") ?? ""
+                            if (aid.len() > 0 && aid == k) || (ahash.len() > 0 && ahash == k) {
+                                if aid.len() > 0 { out.insert(aid, info) }
+                                if ahash.len() > 0 { out.insert(ahash, info) }
+                            }
+                        }
+                    }
+                },
                 .None => {},
             }
         }
@@ -432,11 +454,30 @@ priv fn frozen_end_tick(raw_track: std.json.Value, patterns: std.json.Value, pat
 }
 
 pub fn plan(score_value: std.json.Value, args_value: std.json.Value) -> Result<std.json.Value, str> {
+    build_plan(score_value, args_value, false)
+}
+
+pub fn bounce_plan(score_value: std.json.Value, args_value: std.json.Value) -> Result<std.json.Value, str> {
+    build_plan(score_value, args_value, true)
+}
+
+priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, with_warning: bool) -> Result<std.json.Value, str> {
     let args: PlanArgs = parse_args(args_value)?
     score.validate(score_value)?
     check_devices(score_value)?
     let tm: timing.Timing = timing.parse(score_value)?
-    let ropts = routing.Options { sample_rate: args.sample_rate.to_f64(), plugins: [], ir_frames: [] }
+    let ir_frames: Vec<routing.IrFrames> = Vec.new<routing.IrFrames>()
+    let arg_ir = key(args_value, "ir")
+    if arg_ir is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if ((values[i].get("builtin") ?? .Null).as_bool() ?? false) { continue }
+            let frames: u64 = (values[i].get("left") ?? .Null).len()
+            if frames > 0u64 {
+                ir_frames.push(routing.IrFrames { device: keys[i].clone(), frames: frames })
+            }
+        }
+    }
+    let ropts = routing.Options { sample_rate: args.sample_rate.to_f64(), plugins: [], ir_frames: ir_frames }
     let graph: std.json.Value = routing.graph_with(score_value, ropts)?
     let nodes = key(graph, "nodes")
     let edges = key(graph, "edges")
@@ -592,11 +633,23 @@ pub fn plan(score_value: std.json.Value, args_value: std.json.Value) -> Result<s
     }
     let until_frame: u64 = mut_until
     if from_frame > until_frame { return .Err("fromFrame ${from_frame} exceeds untilFrame ${until_frame}") }
-    let max_seconds: f64 = args.max_seconds ?? DEFAULT_MAX_SECONDS
-    let max_seconds_text: str = if args.max_seconds is .Some(_) { args.max_seconds_text } else { "7200" }
-    if until_frame.to_f64() > max_seconds * sr.to_f64() {
-        return .Err("untilFrame ${until_frame} exceeds the ${max_seconds_text}s maxSeconds bound")
+    if until_frame.to_f64() > DEFAULT_MAX_SECONDS * sr.to_f64() {
+        return .Err("untilFrame ${until_frame} exceeds the 7200s maxSeconds bound")
     }
+    let bounded_until: u64 = match args.max_seconds {
+        .Some(ms) => {
+            let cap_f: f64 = std.f64.floor(from_frame.to_f64() + ms * sr.to_f64())
+            if cap_f < 0.0 {
+                0u64
+            } else {
+                let cap: u64 = cap_f.to_u64()
+                if cap < until_frame { cap } else { until_frame }
+            }
+        },
+        .None => until_frame,
+    }
+    let until_frame: u64 = bounded_until
+    if from_frame > until_frame { return .Err("fromFrame ${from_frame} exceeds untilFrame ${until_frame}") }
     let frames: u64 = until_frame - from_frame
     if frames > MAX_OUTPUT_BYTES / 8u64 && !args.stream_output {
         return .Err("RENDER_MEMORY: output ${frames} frames exceeds the 512 MB stereo budget")
@@ -638,5 +691,15 @@ pub fn plan(score_value: std.json.Value, args_value: std.json.Value) -> Result<s
     out.push("latencyFrames", u_val(latency_frames))
     out.push("tracks", .List { items: move tracks_out })
     out.push("edges", .List { items: move edges_out })
+    if with_warning && args.until_frame is .None {
+        let last_bar_end: u64 = match timing.bar_start_at_or_after(tm, score_end, sr) {
+            .Ok(v) => v,
+            .Err(_) => score_end,
+        }
+        if until_frame > last_bar_end {
+            let extra: u64 = until_frame - last_bar_end
+            out.push("warning", s_val("default tail extends the render ${fixed3(extra.to_f64() / sr.to_f64())}s beyond the last bar; pass maxSeconds or untilFrame to trim"))
+        }
+    }
     .Ok(out.finish())
 }

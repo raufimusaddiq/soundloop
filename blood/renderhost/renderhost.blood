@@ -8,42 +8,18 @@ priv fn text(v: std.json.Value, key: str) -> str {
     value(v, key).as_str() ?? ""
 }
 
-priv fn asset_digest(score: std.json.Value, id: str) -> Result<str, str> {
-    let assets = value(score, "assets")
-    if assets.is_array() {
-        for i in 0..assets.len() {
-            let item = assets.at(i) ?? .Null
-            let hash = text(item, "hash")
-            if text(item, "id") == id || hash == id {
-                if paths.valid_digest(hash) { return .Ok(hash) }
-                return .Err("Invalid asset digest")
-            }
-        }
+priv fn plan_args(args: std.json.Value, inputs: std.json.Value) -> std.json.Value {
+    let options = std.json.object()
+    for key in ["tap", "fromFrame", "untilFrame", "maxSeconds"] {
+        if args.get_view(key).is_some() { options.push(key, value(args, key)) }
     }
-    .Err("MISSING: Missing audio asset $id")
-}
-
-priv fn inputs(dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
-    let seen: Set<str> = Set.new()
-    let tracks = value(score, "tracks")
-    let remaining: u64 = 134_217_728
-    let assets = std.json.object()
-    for i in 0..tracks.len() {
-        let clips = value(tracks.at(i) ?? .Null, "audioClips")
-        if !clips.is_array() { continue }
-        for j in 0..clips.len() {
-            let id = text(clips.at(j) ?? .Null, "asset")
-            let hash = asset_digest(score, id)?
-            if seen.contains(hash) { continue }
-            let bytes = libraries.read_asset(dir, hash, remaining)?
-            remaining -= bytes.len()
-            let _ = seen.insert(hash.clone())
-            assets.push(hash, .Str { value: std.enc.base64_str(bytes.view_of(), .Standard) })
-        }
-    }
-    let out = std.json.object()
-    if seen.len() > 0 { out.push("assets", assets.finish()) }
-    .Ok(out.finish())
+    let assets = value(inputs, "assets")
+    if !assets.is_null() { options.push("assets", assets) }
+    let samples = value(inputs, "samples")
+    if !samples.is_null() { options.push("samples", samples) }
+    let ir = value(inputs, "ir")
+    if !ir.is_null() { options.push("ir", ir) }
+    options.finish()
 }
 
 priv fn merge(key: str, first: std.json.Value, object: std.json.Value) -> std.json.Value {
@@ -65,21 +41,20 @@ pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Val
     if !paths.valid_digest(revision) { return .Err("BAD_REVISION: revision is not a 64-character lowercase sha256 digest") }
     let score = store.read(home, session, revision)?
     let dir = paths.session_dir(std.path.join(home, "sessions"), session)?
+    let inputs = renderinputs.collect(home, dir, score, 48000)?
     if name == "phase" {
         let bar = value(args, "bar").as_u64() ?? 0
-        let result = offline.phase(score, revision, inputs(dir, score)?, text(args, "a"), text(args, "b"), bar)?
+        let result = offline.phase(score, revision, inputs, text(args, "a"), text(args, "b"), bar)?
         progress.record(dir, revision, .None, "phase", .Bool { value: true })?
         return .Ok(result)
     }
-    let options = std.json.object()
-    for key in ["tap", "fromFrame", "untilFrame", "maxSeconds"] {
-        if args.get_view(key).is_some() { options.push(key, value(args, key)) }
-    }
-    let plan = planner.plan(score, options.finish())?
+    let options = plan_args(args, inputs)
     if name == "plan" {
+        let plan = planner.plan(score, options)?
         progress.record(dir, revision, .None, "plan", .Bool { value: true })?
         return .Ok(merge("revision", .Str { value: revision }, plan))
     }
-    let result = offline.bounce(mut host, dir, revision, score, plan, args, inputs(dir, score)?)?
+    let plan = planner.bounce_plan(score, options)?
+    let result = offline.bounce(mut host, dir, revision, score, plan, args, inputs)?
     .Ok(merge("blockCache", cataloghost.block_stats(blocks), result))
 }

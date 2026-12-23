@@ -328,6 +328,7 @@ pub struct Device {
     m_voices: Vec<MVoice>,
     pending: Vec<PendingOff>,
     scheduled_chokes: Vec<ChokeMark>,
+    choke_cursor: u64,
     declick_active: bool,
     declick_l: f64,
     declick_r: f64,
@@ -934,6 +935,13 @@ pub fn schedule_choke(mut d: Device, frame: u64, group: u64) -> Result<(), str> 
         return .Err("sampler.schedule_choke: frame is in the past")
     }
     d.scheduled_chokes.push(ChokeMark { frame: frame, group: group })
+    let idx = d.scheduled_chokes.len() - 1
+    while idx > 0 && d.scheduled_chokes.items[idx - 1].frame > frame {
+        let prev = d.scheduled_chokes.items[idx - 1]
+        d.scheduled_chokes.items.set(idx - 1, ChokeMark { frame: frame, group: group })
+        d.scheduled_chokes.items.set(idx, prev)
+        idx -= 1
+    }
     .Ok(())
 }
 
@@ -1166,6 +1174,7 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
         m_voices: Vec.with_capacity<MVoice>(max_voices),
         pending: Vec.with_capacity<PendingOff>(if is_ms { max_voices } else { 0 }),
         scheduled_chokes: [],
+        choke_cursor: 0,
         declick_active: false,
         declick_l: 0.0,
         declick_r: 0.0,
@@ -1246,6 +1255,7 @@ pub fn reset(mut d: Device) {
     d.m_voices.clear()
     d.pending.clear()
     d.scheduled_chokes.clear()
+    d.choke_cursor = 0
     d.counters.clear()
     d.has_sw_last = false
     d.sw_last = 0
@@ -1879,7 +1889,14 @@ priv fn start_mvoice(mut d: Device, reg_idx: u64, note_id: u64, pitch: u8, vel: 
     d.m_voices.push(nv)
 }
 
-priv fn trigger_spawn(mut d: Device, release_trigger: bool, pitch: u8, vel: u8, note_id: u64, at_frame: u64, held_sec: f64, expr: Ramp, bend: Ramp, detune: f64, pan: f64) {
+@derive(Copy)
+priv struct SelectedRegion {
+    reg_idx: u64,
+    gain: f64,
+}
+
+priv fn select_regions(mut d: Device, release_trigger: bool, pitch: u8, vel: u8) -> Vec<SelectedRegion> {
+    let hits: Vec<SelectedRegion> = Vec.new<SelectedRegion>()
     let nreg = d.regions.len()
     let pf = pitch.to_f64()
     let vf = vel.to_f64()
@@ -1899,14 +1916,8 @@ priv fn trigger_spawn(mut d: Device, release_trigger: bool, pitch: u8, vel: u8, 
         gain *= xf_at(vf, r.has_xfout_lovel, r.xfout_lovel, r.has_xfout_hivel, r.xfout_hivel, false, r.xf_gain)
         gain *= xf_at(pf, r.has_xfin_lokey, r.xfin_lokey.to_f64(), r.has_xfin_hikey, r.xfin_hikey.to_f64(), true, r.xf_gain)
         gain *= xf_at(pf, r.has_xfout_lokey, r.xfout_lokey.to_f64(), r.has_xfout_hikey, r.xfout_hikey.to_f64(), false, r.xf_gain)
-        if release_trigger && r.rt_decay != 0.0 {
-            gain *= std.f64.pow(10.0, (-r.rt_decay * std.num.max<f64>(0.0, held_sec)) / 20.0)
-        }
         if gain <= 0.0 { continue }
-        if r.group > 0 {
-            choke_by(mut d, r.group, at_frame)
-        }
-        start_mvoice(mut d, ri, note_id, pitch, vel, gain, at_frame, release_trigger, expr, bend, detune, pan)
+        hits.push(SelectedRegion { reg_idx: ri, gain: gain })
     }
     for ci in 0..d.counters.len() {
         let c = d.counters.items[ci]
@@ -1917,6 +1928,116 @@ priv fn trigger_spawn(mut d: Device, release_trigger: bool, pitch: u8, vel: u8, 
             d.counters.items.set(ci, c2)
         }
     }
+    hits
+}
+
+priv fn trigger_spawn(mut d: Device, release_trigger: bool, pitch: u8, vel: u8, note_id: u64, at_frame: u64, held_sec: f64, expr: Ramp, bend: Ramp, detune: f64, pan: f64) {
+    let hits = select_regions(mut d, release_trigger, pitch, vel)
+    for hi in 0..hits.len() {
+        let h = hits[hi]
+        let r = d.regions.items[h.reg_idx]
+        let gain = if release_trigger && r.rt_decay != 0.0 {
+            h.gain * std.f64.pow(10.0, (-r.rt_decay * std.num.max<f64>(0.0, held_sec)) / 20.0)
+        } else {
+            h.gain
+        }
+        if r.group > 0 {
+            choke_by(mut d, r.group, at_frame)
+        }
+        start_mvoice(mut d, h.reg_idx, note_id, pitch, vel, gain, at_frame, release_trigger, expr, bend, detune, pan)
+    }
+}
+
+priv fn apply_keyswitch(mut d: Device, pitch: u8) {
+    for ri in 0..d.regions.len() {
+        let r = d.regions.items[ri]
+        if r.has_sw_lokey && r.has_sw_hikey && pitch >= r.sw_lokey && pitch <= r.sw_hikey {
+            d.has_sw_last = true
+            d.sw_last = pitch
+        }
+    }
+}
+
+pub struct PlanNote {
+    pub start: u64,
+    pub end: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+    pub articulation: str,
+}
+
+@derive(Copy)
+pub struct GroupTrigger {
+    pub frame: u64,
+    pub group: u64,
+}
+
+@derive(Copy)
+priv struct PlanEvent {
+    frame: u64,
+    on: bool,
+    index: u64,
+}
+
+priv fn reset_selector(mut d: Device) {
+    d.counters.clear()
+    d.has_sw_last = false
+    d.sw_last = 0
+    for i in 0..d.regions.len() {
+        let r = d.regions.items[i]
+        if r.has_sw_default {
+            d.has_sw_last = true
+            d.sw_last = r.sw_default
+            break
+        }
+    }
+}
+
+pub fn plan_triggers(mut d: Device, notes: Vec<PlanNote>) -> Result<Vec<GroupTrigger>, str> {
+    if d.kind != KIND_MULTISAMPLER {
+        return .Err("sampler.plan_triggers: device is not stock.multisampler")
+    }
+    reset_selector(mut d)
+    let events: Vec<PlanEvent> = Vec.with_capacity<PlanEvent>(notes.len() * 2)
+    for i in 0..notes.len() {
+        let n = notes.get_view(i)
+        let .Some(nv) = n else { continue }
+        events.push(PlanEvent { frame: nv.start, on: true, index: i })
+        events.push(PlanEvent { frame: nv.end, on: false, index: i })
+    }
+    events.sort_by({ (a: PlanEvent, b: PlanEvent) -> std.Ordering =>
+        if a.frame < b.frame { .Less }
+        else if a.frame > b.frame { .Greater }
+        else if a.on != b.on { if a.on { .Greater } else { .Less } }
+        else if a.index < b.index { .Less }
+        else if a.index > b.index { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<GroupTrigger> = Vec.new<GroupTrigger>()
+    for ei in 0..events.len() {
+        let e = events[ei]
+        let n_opt = notes.get_view(e.index)
+        let .Some(n) = n_opt else { continue }
+        if e.on {
+            if n.articulation.len() > 0 {
+                articulate(mut d, n.articulation)
+            }
+            apply_keyswitch(mut d, n.pitch)
+            let hits = select_regions(mut d, false, n.pitch, n.velocity)
+            for hi in 0..hits.len() {
+                let r = d.regions.items[hits[hi].reg_idx]
+                if r.group > 0 { out.push(GroupTrigger { frame: e.frame, group: r.group }) }
+            }
+        } else {
+            let hits = select_regions(mut d, true, n.pitch, n.velocity)
+            for hi in 0..hits.len() {
+                let r = d.regions.items[hits[hi].reg_idx]
+                if r.group > 0 { out.push(GroupTrigger { frame: e.frame, group: r.group }) }
+            }
+        }
+    }
+    reset_selector(mut d)
+    .Ok(out)
 }
 
 priv fn release_note(mut d: Device, note_id: u64, pitch: u8, vel: u8, start_abs: u64, at_abs: u64, dur: u64, expr: Ramp, bend: Ramp, detune: f64, pan: f64) {
@@ -2358,7 +2479,7 @@ priv fn render_ms_frame(mut d: Device, mut block: signal.Block, i: u64) {
     let ol = m + side
     let orr = m - side
     let rlen = d.room_buf.len()
-    if d.room_mic_gain != 0.0 && rlen > 0 {
+    if rlen > 0 {
         d.room_buf.items.set(d.room_pos, m)
         let d0 = js_round(0.0071 * sr).to_u64() % rlen
         let d1 = js_round(0.0113 * sr).to_u64() % rlen
@@ -2446,31 +2567,18 @@ priv fn process_multisampler(mut d: Device, mut block: signal.Block, ctx: signal
             if nt.articulation.len() > 0 {
                 articulate(mut d, nt.articulation)
             }
-            for ri in 0..d.regions.len() {
-                let r = d.regions.items[ri]
-                if r.has_sw_lokey && r.has_sw_hikey && nt.pitch >= r.sw_lokey && nt.pitch <= r.sw_hikey {
-                    d.has_sw_last = true
-                    d.sw_last = nt.pitch
-                }
-            }
+            apply_keyswitch(mut d, nt.pitch)
             trigger_spawn(mut d, false, nt.pitch, vel, base_seq + k, abs, 0.0, expr, bend, nt.detune, nt.pan)
         }
-        let si: u64 = 0
-        while si < d.scheduled_chokes.len() {
-            let m = d.scheduled_chokes.items[si]
+        while d.choke_cursor < d.scheduled_chokes.len() {
+            let m = d.scheduled_chokes.items[d.choke_cursor]
             if m.frame == abs {
                 choke_by(mut d, m.group, abs)
-                let j = si
-                while j + 1 < d.scheduled_chokes.len() {
-                    let x = d.scheduled_chokes.items[j + 1]
-                    d.scheduled_chokes.items.set(j, x)
-                    j += 1
-                }
-                d.scheduled_chokes.truncate(d.scheduled_chokes.len() - 1)
+                d.choke_cursor += 1
             } else if m.frame < abs {
                 return .Err("stock.multisampler: scheduled choke frame is in the past")
             } else {
-                si += 1
+                break
             }
         }
         apply_events_at(mut d, ctx, i, n)

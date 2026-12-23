@@ -17,6 +17,7 @@ priv struct IrInput {
     id: str,
     left: Vec<f32>,
     right: Vec<f32>,
+    builtin: bool,
 }
 
 priv struct Inputs {
@@ -66,12 +67,12 @@ priv struct Plan {
     tap: str,
 }
 
-@derive(Copy)
 priv struct NodeNote {
     start: u64,
     end: u64,
-    pitch: u64,
-    velocity: u64,
+    pitch: u8,
+    velocity: u8,
+    articulation: str,
 }
 
 priv struct NodeNotes {
@@ -88,7 +89,6 @@ priv struct ChokeTrigger {
 priv struct ChokePlan {
     node_idx: u64,
     slot_idx: u64,
-    offset_frames: u64,
     off_by: Vec<u64>,
     triggers: Vec<ChokeTrigger>,
 }
@@ -410,7 +410,7 @@ priv fn parse_ir_entry(v: view std.json.Value, where: str, budget: u64) -> Resul
     if mem > budget {
         return .Err(mem_error(where))
     }
-    .Ok((IrInput { id: get_str(v, "id", ""), left: left, right: right }, mem))
+    .Ok((IrInput { id: get_str(v, "id", ""), left: left, right: right, builtin: get_bool(v, "builtin", false) }, mem))
 }
 
 priv fn parse_inputs(args: std.json.Value, rate: u64, budget: u64) -> Result<Inputs, str> {
@@ -816,9 +816,11 @@ priv fn open_device(kind: str, params: std.json.Value, rate: u64, id: str, input
             .Some(x) => x,
             .None => return .Err("MISSING_INPUT: convolver device ${id} has no decoded impulse response bound"),
         }
-        let left = clone_f32(inputs.irs[ii].left)
-        let right = clone_f32(inputs.irs[ii].right)
-        rack.set_ir(mut mdev, left, right)?
+        if !inputs.irs[ii].builtin {
+            let left = clone_f32(inputs.irs[ii].left)
+            let right = clone_f32(inputs.irs[ii].right)
+            rack.set_ir(mut mdev, left, right)?
+        }
     }
     .Ok(mdev)
 }
@@ -1018,58 +1020,36 @@ priv fn region_u64(r: view std.json.Value, key: str, fallback: u64) -> u64 {
     }
 }
 
-priv fn plan_region_groups(regions: view std.json.Value, notes: [NodeNote]) -> (Vec<u64>, Vec<ChokeTrigger>) {
+priv fn region_off_by(regions: view std.json.Value) -> Vec<u64> {
     let groups: Vec<u64> = []
-    let triggers: Vec<ChokeTrigger> = []
     match regions {
         .List { items } => {
             for i in 0..items.len() {
                 let rv = items.get(i)
                 let off_by = region_u64(rv, "offBy", 0)
                 if off_by > 0 && !groups.contains(off_by) { groups.push(off_by) }
-                let group = region_u64(rv, "group", 0)
-                if group == 0 { continue }
-                let lokey = region_u64(rv, "lokey", 0)
-                let hikey = region_u64(rv, "hikey", 127)
-                let lovel = region_u64(rv, "lovel", 0)
-                let hivel = region_u64(rv, "hivel", 127)
-                let release = get_str(rv, "trigger", "attack") == "release"
-                for k in 0..notes.len() {
-                    if notes[k].pitch < lokey || notes[k].pitch > hikey { continue }
-                    if notes[k].velocity < lovel || notes[k].velocity > hivel { continue }
-                    let frame = if release { notes[k].end } else { notes[k].start }
-                    let dup = false
-                    for t in 0..triggers.len() {
-                        if triggers[t].frame == frame && triggers[t].group == group { dup = true }
-                    }
-                    if !dup { triggers.push(ChokeTrigger { frame: frame, group: group }) }
-                }
             }
         },
         _ => {},
-    };
-    (groups, triggers)
+    }
+    groups
 }
 
-priv fn push_mark(mut marks: Vec<ChokeTrigger>, frame: u64, group: u64) {
+priv fn sort_unique_marks(mut marks: Vec<ChokeTrigger>) -> Vec<ChokeTrigger> {
+    marks.sort_by({ (a: ChokeTrigger, b: ChokeTrigger) -> std.Ordering =>
+        if a.frame < b.frame { .Less }
+        else if a.frame > b.frame { .Greater }
+        else if a.group < b.group { .Less }
+        else if a.group > b.group { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<ChokeTrigger> = Vec.with_capacity<ChokeTrigger>(marks.len())
     for i in 0..marks.len() {
-        if marks[i].frame == frame && marks[i].group == group { return }
-    }
-    marks.push(ChokeTrigger { frame: frame, group: group })
-    let k = marks.len() - 1
-    while k > 0 {
-        let pf = marks[k - 1].frame
-        let pg = marks[k - 1].group
-        let cf = marks[k].frame
-        let cg = marks[k].group
-        if pf > cf || (pf == cf && pg > cg) {
-            marks.items.set(k - 1, ChokeTrigger { frame: cf, group: cg })
-            marks.items.set(k, ChokeTrigger { frame: pf, group: pg })
-            k -= 1
-        } else {
-            break
+        if i == 0 || marks[i].frame != marks[i - 1].frame || marks[i].group != marks[i - 1].group {
+            out.push(ChokeTrigger { frame: marks[i].frame, group: marks[i].group })
         }
     }
+    out
 }
 
 pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.Value) -> Result<wav.Audio, str> {
@@ -1146,13 +1126,18 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
                     match find_item_by_id(expanded, id) {
                         .Some(et) => match schedule.compile_notes(tm, et, rate) {
                             .Ok(s) => {
+                                let path_ms = get_f64(node, "pathMs", 0.0)
+                                let latency_ms = get_f64(node, "latencyMs", 0.0)
+                                let upstream_ms = if path_ms > latency_ms { path_ms - latency_ms } else { 0.0 }
+                                let upstream_frames = ms_to_frames(upstream_ms, rate)
                                 let list: Vec<NodeNote> = Vec.with_capacity<NodeNote>(s.notes.len())
                                 for k in 0..s.notes.len() {
                                     list.push(NodeNote {
-                                        start: s.notes[k].start_frame,
-                                        end: s.notes[k].end_frame,
-                                        pitch: s.notes[k].pitch.to_u64(),
-                                        velocity: s.notes[k].velocity.to_u64(),
+                                        start: s.notes[k].start_frame + upstream_frames,
+                                        end: s.notes[k].end_frame + upstream_frames,
+                                        pitch: s.notes[k].pitch,
+                                        velocity: s.notes[k].velocity,
+                                        articulation: s.notes[k].articulation.clone(),
                                     })
                                 }
                                 plan_notes.push(NodeNotes { id: id.clone(), notes: list })
@@ -1184,14 +1169,31 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
             let mut_plan = ChokePlan {
                 node_idx: ni,
                 slot_idx: si,
-                offset_frames: nodes[ni].slots[si].offset_frames,
                 off_by: groups,
                 triggers: triggers,
             }
             match find_sample(inputs, slot_id) {
                 .Some(x) => match inputs.samples[x].regions {
                     .Some(r) => {
-                        let (groups, triggers) = plan_region_groups(r, notes_view)
+                        let groups = region_off_by(r)
+                        let plan_notes_vec: Vec<rack.PlanNote> = Vec.with_capacity<rack.PlanNote>(notes_view.len())
+                        for k in 0..notes_view.len() {
+                            plan_notes_vec.push(rack.PlanNote {
+                                start: notes_view[k].start,
+                                end: notes_view[k].end,
+                                pitch: notes_view[k].pitch,
+                                velocity: notes_view[k].velocity,
+                                articulation: notes_view[k].articulation.clone(),
+                            })
+                        }
+                        let hits = match rack.plan_triggers(mut nodes[ni].slots[si].dev, plan_notes_vec) {
+                            .Ok(h) => h,
+                            .Err(e) => return .Err("SAMPLER: ${e}"),
+                        }
+                        let triggers: Vec<ChokeTrigger> = Vec.with_capacity<ChokeTrigger>(hits.len())
+                        for hi in 0..hits.len() {
+                            triggers.push(ChokeTrigger { frame: hits[hi].frame, group: hits[hi].group })
+                        }
                         mut_plan.off_by = groups
                         mut_plan.triggers = triggers
                     },
@@ -1214,15 +1216,14 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
                     if choke_plans[i].off_by[gi] == tr.group { wanted = true }
                 }
                 if !wanted { continue }
-                let src = tr.frame + choke_plans[j].offset_frames
-                if src < choke_plans[i].offset_frames { continue }
-                push_mark(mut marks, src - choke_plans[i].offset_frames, tr.group)
+                marks.push(ChokeTrigger { frame: tr.frame, group: tr.group })
             }
         }
-        for mi in 0..marks.len() {
-            let node_i = choke_plans[i].node_idx
-            let slot_i = choke_plans[i].slot_idx
-            let mk = marks[mi]
+        let unique = sort_unique_marks(mut marks)
+        let node_i = choke_plans[i].node_idx
+        let slot_i = choke_plans[i].slot_idx
+        for mi in 0..unique.len() {
+            let mk = unique[mi]
             rack.schedule_choke(mut nodes[node_i].slots[slot_i].dev, mk.frame, mk.group)?
         }
     }
