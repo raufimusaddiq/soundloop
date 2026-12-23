@@ -23,6 +23,14 @@ priv struct EvalResult {
     is_pair: bool,
 }
 
+@derive(Copy)
+priv struct VoiceRamp {
+    from: f64,
+    delta: f64,
+    start: f64,
+    inv: f64,
+}
+
 priv struct VoiceState {
     active: bool,
     age: f64,
@@ -44,6 +52,10 @@ priv struct VoiceState {
     delay_bufs: Vec<Vec<f64>>,
     noise: u64,
     pink: Vec<f64>,
+    key: f64,
+    unbent_hz: f64,
+    bend_ramp: VoiceRamp,
+    expr_ramp: VoiceRamp,
 }
 
 pub struct Instance {
@@ -106,6 +118,10 @@ priv fn make_voice_state(program: Program) -> VoiceState {
         delay_bufs: bufs,
         noise: 12345,
         pink: pink,
+        key: 0.0,
+        unbent_hz: 0.0,
+        bend_ramp: VoiceRamp { from: 0.0, delta: 0.0, start: 0.0, inv: 0.0 },
+        expr_ramp: VoiceRamp { from: 1.0, delta: 0.0, start: 0.0, inv: 0.0 },
     }
 }
 
@@ -128,6 +144,18 @@ priv fn reset_voice(mut v: VoiceState, program: Program, seed: u64) {
     }
     for p in mut v.pink { p = 0.0 }
     v.noise = seed
+}
+
+priv fn voice_ramp(r: Ramp) -> VoiceRamp {
+    let frames = if r.frames < 1u64 { 1u64 } else { r.frames }
+    VoiceRamp { from: r.from, delta: r.to - r.from, start: r.start.to_f64(), inv: 1.0 / frames.to_f64() }
+}
+
+priv fn ramp_value(r: VoiceRamp, age_frames: f64) -> f64 {
+    let t = (age_frames - r.start) * r.inv
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    r.from + t * r.delta
 }
 
 priv fn find_param_index(program: Program, name: str) -> Option<u64> {
@@ -544,7 +572,7 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
         fail lim_err("event count exceeds ${MAX_EVENTS}")
     }
     for i in 0..events.len() {
-        if events[i].kind != EVENT_NOTE && events[i].kind != EVENT_CC && events[i].kind != EVENT_PITCH_BEND {
+        if events[i].kind != EVENT_NOTE && events[i].kind != EVENT_CC && events[i].kind != EVENT_PITCH_BEND && events[i].kind != EVENT_NOTE_EXPRESSION {
             fail inv_err("unknown event kind ${events[i].kind}")
         }
         if !std.f64.is_finite(events[i].a) || !std.f64.is_finite(events[i].b) {
@@ -558,9 +586,12 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
     let params = inst.params.clone()
     let sr = inst.sample_rate
     let bpm = inst.bpm
-    let out_l: Vec<f64> = []
-    let out_r: Vec<f64> = []
+    let out_l: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let out_r: Vec<f64> = Vec.with_capacity<f64>(frames)
     let budget = Budget { steps: 0, limit: MAX_SAMPLE_OPS * frames }
+    let frame_count = program.functions.len()
+    let stack: Vec<f64> = Vec.filled<f64>(frame_count * MAX_STACK + 1, 0.0)
+    let slots: Vec<f64> = Vec.filled<f64>(frame_count * MAX_LOCALS, 0.0)
     let chunk_start: u64 = 0
     while chunk_start < frames {
         let chunk_len = std.num.min<u64>(MAX_BLOCK, frames - chunk_start)
@@ -591,9 +622,7 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
             let controls = inst.controls
             let sc_l: f64 = if side_left.len() == frames { side_left[i] } else { 0.0 }
             let sc_r: f64 = if side_right.len() == frames { side_right[i] } else { 0.0 }
-            let out = eval_function(program, program.entry, [], params, mut inst.main, sr, bpm, left[i], right[i], sc_l, sc_r, controls, mut budget, 0)?
-            let res = out.0
-            inst.main = out.1
+            let res = eval_function(program, program.entry, 0, params, mut inst.main, sr, bpm, left[i], right[i], sc_l, sc_r, controls, mut budget, mut stack, mut slots, 0)?
             if res.is_pair {
                 out_l.push(res.left)
                 out_r.push(res.right)
@@ -632,10 +661,14 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
                         if controls.sustain >= 0.5 && age + inv_sr >= dur && age <= dur + inv_sr {
                             inst.voices[vi].duration = age + 2.0 * inv_sr
                         }
-                        let out = eval_function(program, program.entry, [], params, mut inst.voices[vi], sr, bpm, 0.0, 0.0, 0.0, 0.0, controls, mut budget, 0)?
-                        let res = out.0
-                        inst.voices[vi] = out.1
-                        let gain = inst.voices[vi].gain
+                        let age_frames = age * sr
+                        let bend_cents = ramp_value(inst.voices[vi].bend_ramp, age_frames)
+                        let gain = ramp_value(inst.voices[vi].expr_ramp, age_frames)
+                        let hz = if bend_cents != 0.0 { std.f64.pow(2.0, bend_cents / 1200.0) } else { 1.0 }
+                        inst.voices[vi].bend_cents = bend_cents
+                        inst.voices[vi].freq = inst.voices[vi].unbent_hz * hz
+                        inst.voices[vi].gain = gain
+                        let res = eval_function(program, program.entry, 0, params, mut inst.voices[vi], sr, bpm, 0.0, 0.0, 0.0, 0.0, controls, mut budget, mut stack, mut slots, 0)?
                         if res.is_pair {
                             sum_l += res.left * gain
                             sum_r += res.right * gain
@@ -672,6 +705,26 @@ priv fn apply_event(mut inst: Instance, program: Program, ev: Event, frame: u64)
         inst.controls.bend = ev.b
         return
     }
+    if ev.kind == EVENT_NOTE_EXPRESSION {
+        let found: bool = false
+        let best: u64 = 0
+        let best_age: f64 = 1e300
+        for vi in 0..inst.voices.len() {
+            if inst.voices[vi].active && inst.voices[vi].key == ev.a && inst.voices[vi].age < best_age {
+                found = true
+                best_age = inst.voices[vi].age
+                best = vi
+            }
+        }
+        if found {
+            let typ = ev.c.to_u64()
+            if typ == EXPR_TUNING { inst.voices[best].bend = ev.b }
+            else if typ == EXPR_PAN { inst.voices[best].pan = ev.b }
+            else if typ == EXPR_PRESSURE { inst.voices[best].pressure = ev.b }
+            else if typ == EXPR_BRIGHTNESS { inst.voices[best].bright = ev.b }
+        }
+        return
+    }
     if ev.kind != EVENT_NOTE {
         fail inv_err("unknown event kind ${ev.kind}")
     }
@@ -698,7 +751,9 @@ priv fn apply_event(mut inst: Instance, program: Program, ev: Event, frame: u64)
     inst.voices[chosen].active = true
     inst.voices[chosen].age = 0.0
     inst.voices[chosen].duration = ev.duration_frames.to_f64() / inst.sample_rate
-    inst.voices[chosen].freq = 440.0 * std.f64.pow(2.0, (ev.a - 69.0) / 12.0)
+    let base_hz = 440.0 * std.f64.pow(2.0, (ev.a - 69.0) / 12.0)
+    inst.voices[chosen].freq = base_hz
+    inst.voices[chosen].unbent_hz = base_hz
     inst.voices[chosen].pitch = ev.a
     inst.voices[chosen].vel = ev.b / 127.0
     inst.voices[chosen].release = 2.0
@@ -710,25 +765,34 @@ priv fn apply_event(mut inst: Instance, program: Program, ev: Event, frame: u64)
     inst.voices[chosen].bright = inst.controls.bright
     inst.voices[chosen].pan = 0.0
     inst.voices[chosen].legato = if ev.legato { 1.0 } else { 0.0 }
+    inst.voices[chosen].key = ev.a
+    inst.voices[chosen].bend_ramp = voice_ramp(ev.bend_ramp)
+    inst.voices[chosen].expr_ramp = voice_ramp(ev.expression_ramp)
     inst.voices[chosen].age = if frame > ev.offset { (frame - ev.offset).to_f64() / inst.sample_rate } else { 0.0 }
 }
 
 priv fn spop(mut stack: Vec<f64>) -> f64 fails { Error } {
-    try { stack.pop()? } catch { std.NotFound { .. } => fail rt_err("DSP stack underflow") }
+    let n = stack.len()
+    if n == 0 { fail rt_err("DSP stack underflow") }
+    let x = stack[n - 1]
+    stack.truncate(n - 1)
+    x
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn voice_field(v: VoiceState, field: u64, sr: f64, bpm: f64, controls: Controls) -> f64 {
     if field == VF_FREQ { return v.freq }
+    if field == VF_AGE { return v.age }
+    if field == VF_VEL { return v.vel }
+    if field == VF_SR { return sr }
+    if field == VF_GATE { return if v.age < v.duration { 1.0 } else { 0.0 } }
     if field == VF_PITCH { return v.pitch }
     if field == VF_BEND_CENTS { return v.bend_cents }
-    if field == VF_EXPRESSION { return controls.expr }
-    if field == VF_GATE { return if v.age < v.duration { 1.0 } else { 0.0 } }
-    if field == VF_VEL { return v.vel }
-    if field == VF_AGE { return v.age }
+    if field == VF_EXPRESSION { return v.gain }
     if field == VF_DURATION { return v.duration }
     if field == VF_RELEASE_AGE { let r = v.age - v.duration; if r > 0.0 { return r }; return 0.0 }
     if field == VF_VOICE_ID { return v.voice_id }
-    if field == VF_SR { return sr }
     if field == VF_BPM { return bpm }
     if field == VF_BEND { return v.bend + controls.bend }
     if field == VF_EXPR { return controls.expr }
@@ -741,6 +805,8 @@ priv fn voice_field(v: VoiceState, field: u64, sr: f64, bpm: f64, controls: Cont
     0.0
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn math_apply(id: u64, a: f64, b: f64) -> f64 {
     if id == MATH_SIN { return std.f64.sin(a) }
     if id == MATH_COS { return std.f64.cos(a) }
@@ -764,6 +830,8 @@ priv fn math_apply(id: u64, a: f64, b: f64) -> f64 {
     0.0 / 0.0
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn polyblep(p: f64, d: f64) -> f64 {
     let res: f64 = 0.0
     if d > 0.0 {
@@ -778,6 +846,8 @@ priv fn polyblep(p: f64, d: f64) -> f64 {
     res
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn osc_apply(id: u64, p: f64, d: f64) -> f64 {
     if id == BUILTIN_SAW {
         return 2.0 * p - 1.0 - polyblep(p, d)
@@ -793,6 +863,8 @@ priv fn osc_apply(id: u64, p: f64, d: f64) -> f64 {
     1.0 - 4.0 * std.f64.abs(p2 - 0.5)
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn adsr_env(age: f64, dur: f64, a: f64, d: f64, sus: f64, r: f64) -> f64 {
     let val: f64 = 0.0
     if age < dur {
@@ -829,6 +901,8 @@ priv fn fall_curve(x: f64) -> f64 {
     (e - std.f64.exp(-4.0)) / (1.0 - std.f64.exp(-4.0))
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn exp_adsr_env(age: f64, dur: f64, a: f64, d: f64, sus: f64, r: f64) -> f64 {
     let val: f64 = 0.0
     if age < dur {
@@ -856,6 +930,8 @@ priv fn exp_adsr_env(age: f64, dur: f64, a: f64, d: f64, sus: f64, r: f64) -> f6
     val
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn table_frame(tbl: TableSpec, frame: u64, phase: f64) -> f64 {
     let frames = tbl.frames
     let len = tbl.data.len() / frames
@@ -880,6 +956,8 @@ priv fn table_frame(tbl: TableSpec, frame: u64, phase: f64) -> f64 {
     ((c3 * f + c2) * f + c1) * f + y1
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn read_table(tbl: TableSpec, morph: f64, phase: f64) -> f64 {
     let frames = tbl.frames
     if frames <= 1 { return table_frame(tbl, 0, phase) }
@@ -894,6 +972,8 @@ priv fn read_table(tbl: TableSpec, morph: f64, phase: f64) -> f64 {
     a + (b - a) * (mp - fa)
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn write_delay(mut v: VoiceState, idx: u64, x: f64) fails { Error } {
     if idx >= v.delay_bufs.len() { fail rt_err("delay index out of bounds") }
     let max = v.delay_bufs[idx].len()
@@ -906,6 +986,8 @@ priv fn write_delay(mut v: VoiceState, idx: u64, x: f64) fails { Error } {
     v.delay_ptrs[idx] = next
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn read_delay(v: VoiceState, idx: u64, s: f64) -> f64 fails { Error } {
     if idx >= v.delay_bufs.len() { fail rt_err("delay index out of bounds") }
     let max = v.delay_bufs[idx].len()
@@ -953,14 +1035,14 @@ priv fn model_pole(voice: VoiceState, idx: u64, back: f64, frequency: f64, decay
     (real, imag)
 }
 
-priv fn model_apply(mut voice: VoiceState, model: u64, didx: u64, args: Vec<f64>, sr: f64) -> (f64, VoiceState) fails { Error } {
+priv fn model_apply(mut voice: VoiceState, model: u64, didx: u64, args: [f64], sr: f64) -> f64 fails { Error } {
     if model == MODEL_REFLECT {
         let meters = args[0]
         let coefficient = args[1]
         let samples = std.f64.maximum(meters * sr / 343.0, 1.0)
         let x = read_delay(voice, didx, samples)?
         let denom = std.f64.maximum(meters, 1.0)
-        return (x * coefficient / denom, voice.clone())
+        return x * coefficient / denom
     }
     if didx >= voice.delay_bufs.len() { fail rt_err("delay index out of bounds") }
     if voice.delay_bufs[didx].len() == 0 { fail rt_err("delay line has zero length") }
@@ -984,7 +1066,7 @@ priv fn model_apply(mut voice: VoiceState, model: u64, didx: u64, args: Vec<f64>
         write_delay(mut voice, didx, lp)?
         write_delay(mut voice, didx, hp)?
         let ret: f64 = if mode < 0.5 { lp } else if mode < 1.5 { hp } else if mode < 2.5 { bp } else { notch }
-        return (ret, voice.clone())
+        return ret
     }
     if model == MODEL_LADDER {
         let input = args[0]
@@ -1010,7 +1092,7 @@ priv fn model_apply(mut voice: VoiceState, model: u64, didx: u64, args: Vec<f64>
         write_delay(mut voice, didx, n2)?
         write_delay(mut voice, didx, n3)?
         write_delay(mut voice, didx, lp)?
-        return (lp, voice.clone())
+        return lp
     }
     if model == MODEL_WAVEGUIDE {
         let input = args[0]
@@ -1026,7 +1108,7 @@ priv fn model_apply(mut voice: VoiceState, model: u64, didx: u64, args: Vec<f64>
         let filtered = center + (side - center) * clampf(damping, 0.0, 1.0) * 0.5
         let next = filtered * clampf(feedback, -0.99999, 0.99999) + input
         write_delay(mut voice, didx, next)?
-        return (next, voice.clone())
+        return next
     }
     if model == MODEL_COUPLED_BODY {
         let drive = args[0]
@@ -1050,7 +1132,7 @@ priv fn model_apply(mut voice: VoiceState, model: u64, didx: u64, args: Vec<f64>
         write_delay(mut voice, didx, y1)?
         write_delay(mut voice, didx, x2)?
         write_delay(mut voice, didx, y2)?
-        return (y2, voice.clone())
+        return y2
     }
     let input = args[0]
     let hz = args[1]
@@ -1058,13 +1140,39 @@ priv fn model_apply(mut voice: VoiceState, model: u64, didx: u64, args: Vec<f64>
     let r = model_pole(voice, didx, 2.0, hz, decay, true, input, false, 0.0, sr)?
     write_delay(mut voice, didx, r.0)?
     write_delay(mut voice, didx, r.1)?
-    (r.1, voice.clone())
+    r.1
 }
 
+priv const LOAD_MASK: u64 = 1152921504606846975
+priv const LOAD_IDX_MASK: u64 = 72057594037927935
+
+@overflow(wrap)
+@inline(always)
+priv fn load_source(spec: u64, slots: Vec<f64>, lbase: u64, params: Vec<f64>, voice: VoiceState, sr: f64, bpm: f64, in_l: f64, in_r: f64, side_l: f64, side_r: f64, controls: Controls) -> f64 {
+    let kind = (spec >> 56) & 15
+    let idx = spec & LOAD_IDX_MASK
+    if kind == 0 { return slots[lbase + idx] }
+    if kind == 1 { return voice.state[idx] }
+    if kind == 2 { return params[idx] }
+    if kind == 3 { return voice_field(voice, idx, sr, bpm, controls) }
+    if kind == 4 {
+        if idx == CTX_SR { return sr }
+        if idx == CTX_BPM { return bpm }
+        if idx == CTX_SIDECHAIN_L { return side_l }
+        if idx == CTX_SIDECHAIN_R { return side_r }
+        return 0.0
+    }
+    if kind == 5 { return in_l }
+    if kind == 6 { return in_r }
+    0.0
+}
+
+@overflow(wrap)
+@inline(always)
 priv fn eval_function(
     program: Program,
     fn_index: u64,
-    call_args: Vec<f64>,
+    arg_base: u64,
     params: Vec<f64>,
     mut voice: VoiceState,
     sr: f64,
@@ -1075,55 +1183,68 @@ priv fn eval_function(
     side_r: f64,
     controls: Controls,
     mut budget: Budget,
+    mut stack: Vec<f64>,
+    mut slots: Vec<f64>,
     depth: u64,
-) -> (EvalResult, VoiceState) fails { Error } {
+) -> EvalResult fails { Error } {
     if depth > MAX_DEPTH { fail lim_err("DSP call depth exceeds ${MAX_DEPTH}") }
     if fn_index >= program.functions.len() { fail rt_err("invalid DSP function index") }
     let func = program.functions[fn_index]
-    let locals: Vec<f64> = []
-    for i in 0..func.local_count { locals.push(0.0) }
-    if call_args.len() != func.param_count {
-        fail rt_err("DSP helper argument count mismatch")
+    let local_count = func.local_count
+    let param_count = func.param_count
+    let lbase = depth * MAX_LOCALS
+    let sbase = depth * MAX_STACK
+    for i in 0..local_count { slots[lbase + i] = 0.0 }
+    if param_count > 0 {
+        if arg_base + param_count > stack.len() {
+            fail rt_err("DSP helper argument count mismatch")
+        }
+        for i in 0..param_count { slots[lbase + i] = stack[arg_base + i] }
     }
-    for i in 0..call_args.len() { locals[i] = call_args[i] }
-    let stack: Vec<f64> = []
+    let sp: u64 = 0
     let pc: u64 = 0
     let code_len = func.code.len()
     while pc < code_len {
-        budget.steps += 1
-        if budget.steps > budget.limit { fail lim_err("DSP execution exceeded work limit") }
+        if sp > MAX_STACK - 2 { fail lim_err("DSP operand stack exceeded $MAX_STACK") }
         let op = func.code[pc]
         pc += 1
         match op {
-            .Const(x) => { stack.push(x) },
+            .Const(x) => {
+                stack[sbase + sp] = x
+                sp += 1
+            },
             .LoadLocal(slot) => {
-                if slot >= locals.len() { fail rt_err("local index out of bounds") }
-                stack.push(locals[slot])
+                stack[sbase + sp] = slots[lbase + slot]
+                sp += 1
             },
             .StoreLocal(slot) => {
-                if slot >= locals.len() { fail rt_err("local index out of bounds") }
-                locals[slot] = spop(mut stack)?
+                sp -= 1
+                slots[lbase + slot] = stack[sbase + sp]
             },
             .LoadState(idx) => {
-                if idx >= voice.state.len() { fail rt_err("state index out of bounds") }
-                stack.push(voice.state[idx])
+                stack[sbase + sp] = voice.state[idx]
+                sp += 1
             },
             .StoreState(idx) => {
-                if idx >= voice.state.len() { fail rt_err("state index out of bounds") }
-                voice.state[idx] = spop(mut stack)?
+                sp -= 1
+                voice.state[idx] = stack[sbase + sp]
             },
             .LoadStateAt(base, len) => {
-                let x = spop(mut stack)?
+                sp -= 1
+                let x = stack[sbase + sp]
                 if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 0.0 || x >= len.to_f64() {
                     fail rt_err("DSP state array index out of bounds")
                 }
                 let i = base + x.to_u64()
                 if i >= voice.state.len() { fail rt_err("state index out of bounds") }
-                stack.push(voice.state[i])
+                stack[sbase + sp] = voice.state[i]
+                sp += 1
             },
             .StoreStateAt(base, len) => {
-                let val = spop(mut stack)?
-                let x = spop(mut stack)?
+                sp -= 1
+                let val = stack[sbase + sp]
+                sp -= 1
+                let x = stack[sbase + sp]
                 if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 0.0 || x >= len.to_f64() {
                     fail rt_err("DSP state array index out of bounds")
                 }
@@ -1132,136 +1253,227 @@ priv fn eval_function(
                 voice.state[i] = val
             },
             .LoadParam(idx) => {
-                if idx >= params.len() { fail rt_err("param index out of bounds") }
-                stack.push(params[idx])
+                stack[sbase + sp] = params[idx]
+                sp += 1
             },
             .LoadVoice(field) => {
-                stack.push(voice_field(voice, field, sr, bpm, controls))
+                stack[sbase + sp] = voice_field(voice, field, sr, bpm, controls)
+                sp += 1
             },
             .LoadCtx(field) => {
-                if field == CTX_SR { stack.push(sr) }
-                else if field == CTX_BPM { stack.push(bpm) }
-                else if field == CTX_SIDECHAIN_L { stack.push(side_l) }
-                else if field == CTX_SIDECHAIN_R { stack.push(side_r) }
-                else { stack.push(0.0) }
+                let val: f64 = if field == CTX_SR { sr }
+                    else if field == CTX_BPM { bpm }
+                    else if field == CTX_SIDECHAIN_L { side_l }
+                    else if field == CTX_SIDECHAIN_R { side_r }
+                    else { 0.0 }
+                stack[sbase + sp] = val
+                sp += 1
             },
-            .LoadInL => { stack.push(in_l) },
-            .LoadInR => { stack.push(in_r) },
+            .LoadInL => {
+                stack[sbase + sp] = in_l
+                sp += 1
+            },
+            .LoadInR => {
+                stack[sbase + sp] = in_r
+                sp += 1
+            },
             .Add => {
-                let b = spop(mut stack)?
-                let a = spop(mut stack)?
-                stack.push(a + b)
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] + b
+                sp += 1
             },
             .Sub => {
-                let b = spop(mut stack)?
-                let a = spop(mut stack)?
-                stack.push(a - b)
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] - b
+                sp += 1
             },
             .Mul => {
-                let b = spop(mut stack)?
-                let a = spop(mut stack)?
-                stack.push(a * b)
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] * b
+                sp += 1
             },
             .Div => {
-                let b = spop(mut stack)?
-                let a = spop(mut stack)?
-                stack.push(a / b)
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] / b
+                sp += 1
             },
             .Mod => {
-                let b = spop(mut stack)?
-                let a = spop(mut stack)?
-                stack.push(a % b)
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = stack[sbase + sp] % b
+                sp += 1
             },
             .Pow => {
-                let b = spop(mut stack)?
-                let a = spop(mut stack)?
-                stack.push(std.f64.pow(a, b))
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                stack[sbase + sp] = std.f64.pow(stack[sbase + sp], b)
             },
             .Neg => {
-                let a = spop(mut stack)?
-                stack.push(-a)
+                stack[sbase + sp - 1] = -stack[sbase + sp - 1]
             },
             .Not => {
-                let a = spop(mut stack)?
-                stack.push(if a == 0.0 { 1.0 } else { 0.0 })
+                let a = stack[sbase + sp - 1]
+                stack[sbase + sp - 1] = if a == 0.0 { 1.0 } else { 0.0 }
             },
-            .Lt => { let b = spop(mut stack)?; let a = spop(mut stack)?; stack.push(if a < b { 1.0 } else { 0.0 }) },
-            .Le => { let b = spop(mut stack)?; let a = spop(mut stack)?; stack.push(if a <= b { 1.0 } else { 0.0 }) },
-            .Gt => { let b = spop(mut stack)?; let a = spop(mut stack)?; stack.push(if a > b { 1.0 } else { 0.0 }) },
-            .Ge => { let b = spop(mut stack)?; let a = spop(mut stack)?; stack.push(if a >= b { 1.0 } else { 0.0 }) },
-            .Eq => { let b = spop(mut stack)?; let a = spop(mut stack)?; stack.push(if a == b { 1.0 } else { 0.0 }) },
-            .Ne => { let b = spop(mut stack)?; let a = spop(mut stack)?; stack.push(if a != b { 1.0 } else { 0.0 }) },
-            .StrictEq => { let b = spop(mut stack)?; let a = spop(mut stack)?; stack.push(if a == b { 1.0 } else { 0.0 }) },
-            .StrictNe => { let b = spop(mut stack)?; let a = spop(mut stack)?; stack.push(if a != b { 1.0 } else { 0.0 }) },
+            .Lt => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a < b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Le => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a <= b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Gt => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a > b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Ge => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a >= b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Eq => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a == b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .Ne => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a != b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .StrictEq => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a == b { 1.0 } else { 0.0 }
+                sp += 1
+            },
+            .StrictNe => {
+                sp -= 1
+                let b = stack[sbase + sp]
+                sp -= 1
+                let a = stack[sbase + sp]
+                stack[sbase + sp] = if a != b { 1.0 } else { 0.0 }
+                sp += 1
+            },
             .Jump(target) => {
                 if target > code_len { fail rt_err("jump target out of bounds") }
                 pc = target
             },
             .JumpIfFalse(target) => {
-                let cond = spop(mut stack)?
+                if sp == 0 { fail rt_err("DSP stack underflow") }
+                sp -= 1
+                let cond = stack[sbase + sp]
                 if target > code_len { fail rt_err("jump target out of bounds") }
                 if !(cond != 0.0) { pc = target }
             },
             .JumpIfTrue(target) => {
-                let cond = spop(mut stack)?
+                if sp == 0 { fail rt_err("DSP stack underflow") }
+                sp -= 1
+                let cond = stack[sbase + sp]
                 if target > code_len { fail rt_err("jump target out of bounds") }
                 if cond != 0.0 { pc = target }
             },
             .CallHelper(idx) => {
                 if idx >= program.functions.len() { fail rt_err("invalid DSP function index") }
                 let pcnt = program.functions[idx].param_count
-                let hargs: Vec<f64> = []
-                for ai in 0..pcnt { hargs.push(0.0) }
-                let k = pcnt
-                while k > 0 {
-                    k -= 1
-                    hargs[k] = spop(mut stack)?
-                }
-                let res = eval_function(program, idx, hargs, params, mut voice, sr, bpm, in_l, in_r, side_l, side_r, controls, mut budget, depth + 1)?
-                stack.push(res.0.value)
-                voice = res.1
+                if sp < pcnt { fail rt_err("DSP stack underflow") }
+                let child_base = sbase + sp - pcnt
+                sp -= pcnt
+                let res = eval_function(program, idx, child_base, params, mut voice, sr, bpm, in_l, in_r, side_l, side_r, controls, mut budget, mut stack, mut slots, depth + 1)?
+                stack[sbase + sp] = res.value
+                sp += 1
             },
             .CallMath(id) => {
                 if id == MATH_POW || id == MATH_MIN || id == MATH_MAX {
-                    let b = spop(mut stack)?
-                    let a = spop(mut stack)?
-                    stack.push(math_apply(id, a, b))
+                    sp -= 1
+                    let b = stack[sbase + sp]
+                    sp -= 1
+                    let a = stack[sbase + sp]
+                    stack[sbase + sp] = math_apply(id, a, b)
+                    sp += 1
                 } else {
-                    let a = spop(mut stack)?
-                    stack.push(math_apply(id, a, 0.0))
+                    let a = stack[sbase + sp - 1]
+                    stack[sbase + sp - 1] = math_apply(id, a, 0.0)
                 }
             },
             .CallBuiltin(id) => {
                 if id == BUILTIN_FRACT {
-                    let x = spop(mut stack)?
-                    stack.push(x - std.f64.floor(x))
+                    let x = stack[sbase + sp - 1]
+                    stack[sbase + sp - 1] = x - std.f64.floor(x)
                 } else if id == BUILTIN_CLAMP {
-                    let hi = spop(mut stack)?
-                    let lo = spop(mut stack)?
-                    let x = spop(mut stack)?
+                    sp -= 1
+                    let hi = stack[sbase + sp]
+                    sp -= 1
+                    let lo = stack[sbase + sp]
+                    sp -= 1
+                    let x = stack[sbase + sp]
                     let t = std.f64.maximum(x, lo)
-                    stack.push(std.f64.minimum(t, hi))
+                    stack[sbase + sp] = std.f64.minimum(t, hi)
+                    sp += 1
                 } else if id == BUILTIN_SAW || id == BUILTIN_SQUARE || id == BUILTIN_TRI {
-                    let dt = spop(mut stack)?
-                    let ph = spop(mut stack)?
-                    stack.push(osc_apply(id, ph, dt))
+                    sp -= 1
+                    let dt = stack[sbase + sp]
+                    sp -= 1
+                    let ph = stack[sbase + sp]
+                    stack[sbase + sp] = osc_apply(id, ph, dt)
+                    sp += 1
                 } else if id == BUILTIN_NOISE || id == BUILTIN_WHITE_NOISE {
                     let seed = (voice.noise * 1664525 + 1013904223) % 4294967296
                     voice.noise = seed
                     let x = ((seed >> 1).to_f64() / (if id == BUILTIN_WHITE_NOISE { 1073741824.0 } else { 2147483648.0 })) - 1.0
-                    stack.push(x)
+                    stack[sbase + sp] = x
+                    sp += 1
                 } else if id == BUILTIN_ADSR || id == BUILTIN_EXP_ADSR {
-                    let r = spop(mut stack)?
-                    let sus = spop(mut stack)?
-                    let d = spop(mut stack)?
-                    let a = spop(mut stack)?
+                    sp -= 1
+                    let r = stack[sbase + sp]
+                    sp -= 1
+                    let sus = stack[sbase + sp]
+                    sp -= 1
+                    let d = stack[sbase + sp]
+                    sp -= 1
+                    let a = stack[sbase + sp]
                     voice.release = r
                     let val: f64 = if id == BUILTIN_ADSR {
                         adsr_env(voice.age, voice.duration, a, d, sus, r)
                     } else {
                         exp_adsr_env(voice.age, voice.duration, a, d, sus, r)
                     }
-                    stack.push(val)
+                    stack[sbase + sp] = val
+                    sp += 1
                 } else if id == BUILTIN_PINK_NOISE {
                     let seed = (voice.noise * 1664525 + 1013904223) % 4294967296
                     voice.noise = seed
@@ -1278,66 +1490,89 @@ priv fn eval_function(
                     sum += w * 0.5362
                     let out = sum * 0.25
                     voice.pink[6] = w * 0.115926
-                    stack.push(out)
+                    stack[sbase + sp] = out
+                    sp += 1
                 } else {
                     fail rt_err("unsupported DSP builtin")
                 }
             },
             .CallModel(model, didx) => {
                 let count: u64 = if model == MODEL_REFLECT { 2 } else if model == MODEL_COUPLED_BODY { 7 } else if model == MODEL_RESONATE { 3 } else { 4 }
-                let cargs: Vec<f64> = []
-                for _ in 0..count { cargs.push(0.0) }
+                let cargs: [f64; 8] = [0.0; 8]
                 let k = count
                 while k > 0 {
                     k -= 1
-                    cargs[k] = spop(mut stack)?
+                    sp -= 1
+                    cargs[k] = stack[sbase + sp]
                 }
-                let out = model_apply(mut voice, model, didx, cargs, sr)?
-                voice = out.1
-                stack.push(out.0)
+                let out = model_apply(mut voice, model, didx, cargs[0..count], sr)?
+                stack[sbase + sp] = out
+                sp += 1
             },
             .ReadDelay(idx) => {
-                let s = spop(mut stack)?
-                stack.push(read_delay(voice, idx, s)?)
+                let s = stack[sbase + sp - 1]
+                stack[sbase + sp - 1] = read_delay(voice, idx, s)?
             },
             .WriteDelay(idx) => {
-                let x = spop(mut stack)?
+                let x = stack[sbase + sp - 1]
                 write_delay(mut voice, idx, x)?
-                stack.push(x)
             },
             .ReadTable(idx) => {
                 if idx >= program.tables.len() { fail rt_err("table index out of bounds") }
-                let phase = spop(mut stack)?
+                let phase = stack[sbase + sp - 1]
                 let tbl = program.tables[idx]
-                stack.push(read_table(tbl, -1.0, phase))
+                stack[sbase + sp - 1] = read_table(tbl, -1.0, phase)
             },
             .ReadTable2D(idx) => {
                 if idx >= program.tables.len() { fail rt_err("table index out of bounds") }
-                let phase = spop(mut stack)?
-                let morph = spop(mut stack)?
+                sp -= 1
+                let phase = stack[sbase + sp]
+                sp -= 1
+                let morph = stack[sbase + sp]
                 let tbl = program.tables[idx]
-                stack.push(read_table(tbl, morph, phase))
+                stack[sbase + sp] = read_table(tbl, morph, phase)
+                sp += 1
+            },
+            .BinLoads(pa, pb) => {
+                let op = pa >> 60
+                let a = load_source(pa & LOAD_MASK, slots, lbase, params, voice, sr, bpm, in_l, in_r, side_l, side_r, controls)
+                let b = load_source(pb, slots, lbase, params, voice, sr, bpm, in_l, in_r, side_l, side_r, controls)
+                stack[sbase + sp] = bin_apply(op, a, b)
+                sp += 1
+            },
+            .LoadConstOp(pa, c) => {
+                let op = pa >> 60
+                let a = load_source(pa & LOAD_MASK, slots, lbase, params, voice, sr, bpm, in_l, in_r, side_l, side_r, controls)
+                stack[sbase + sp] = bin_apply(op, a, c)
+                sp += 1
+            },
+            .TopConstOp(c, op) => {
+                let a = stack[sbase + sp - 1]
+                stack[sbase + sp - 1] = bin_apply(op, a, c)
             },
             .Return => {
-                let x = spop(mut stack)?
-                return (EvalResult { value: x, left: x, right: x, is_pair: false }, voice.clone())
+                if sp == 0 { fail rt_err("DSP stack underflow") }
+                sp -= 1
+                let x = stack[sbase + sp]
+                return EvalResult { value: x, left: x, right: x, is_pair: false }
             },
             .ReturnPair => {
-                let r = spop(mut stack)?
-                let l = spop(mut stack)?
-                return (EvalResult { value: l, left: l, right: r, is_pair: true }, voice.clone())
+                if sp < 2 { fail rt_err("DSP stack underflow") }
+                sp -= 1
+                let r = stack[sbase + sp]
+                sp -= 1
+                let l = stack[sbase + sp]
+                return EvalResult { value: l, left: l, right: r, is_pair: true }
             },
             .Pop => {
-                let _ = spop(mut stack)?
+                sp -= 1
             },
             .Dup => {
-                if stack.len() == 0 { fail rt_err("DSP stack underflow") }
-                stack.push(stack[stack.len() - 1])
+                if sp == 0 { fail rt_err("DSP stack underflow") }
+                stack[sbase + sp] = stack[sbase + sp - 1]
+                sp += 1
             },
         }
-        if stack.len() > MAX_STACK {
-            fail lim_err("DSP operand stack exceeded ${MAX_STACK}")
-        }
     }
-    (EvalResult { value: 0.0, left: 0.0, right: 0.0, is_pair: false }, voice.clone())
+    EvalResult { value: 0.0, left: 0.0, right: 0.0, is_pair: false }
 }

@@ -80,6 +80,12 @@ pub const VF_PAN: u64 = 19
 pub const EVENT_NOTE: u64 = 0
 pub const EVENT_CC: u64 = 1
 pub const EVENT_PITCH_BEND: u64 = 2
+pub const EVENT_NOTE_EXPRESSION: u64 = 3
+
+pub const EXPR_TUNING: u64 = 0
+pub const EXPR_PAN: u64 = 1
+pub const EXPR_PRESSURE: u64 = 2
+pub const EXPR_BRIGHTNESS: u64 = 3
 
 @derive(Copy, Eq)
 pub enum ErrorKind {
@@ -209,6 +215,9 @@ pub enum Op {
     ReturnPair,
     Pop,
     Dup,
+    BinLoads(u64, u64),
+    LoadConstOp(u64, f64),
+    TopConstOp(f64, u64),
 }
 
 pub struct FunctionIr {
@@ -237,6 +246,18 @@ pub struct Program {
 }
 
 @derive(Copy)
+pub struct Ramp {
+    pub from: f64,
+    pub to: f64,
+    pub start: u64,
+    pub frames: u64,
+}
+
+pub fn Ramp.fixed(value: f64) -> Ramp {
+    Ramp { from: value, to: value, start: 0, frames: 1 }
+}
+
+@derive(Copy)
 pub struct Event {
     pub kind: u64,
     pub offset: u64,
@@ -244,22 +265,33 @@ pub struct Event {
     pub b: f64,
     pub duration_frames: u64,
     pub legato: bool,
+    pub c: f64,
+    pub bend_ramp: Ramp,
+    pub expression_ramp: Ramp,
 }
 
 pub fn Event.note(offset: u64, pitch: f64, velocity: f64, duration_frames: u64) -> Event {
-    Event { kind: EVENT_NOTE, offset: offset, a: pitch, b: velocity, duration_frames: duration_frames, legato: false }
+    Event { kind: EVENT_NOTE, offset: offset, a: pitch, b: velocity, duration_frames: duration_frames, legato: false, c: 0.0, bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
+}
+
+pub fn Event.note_with_ramps(offset: u64, pitch: f64, velocity: f64, duration_frames: u64, legato: bool, bend_ramp: Ramp, expression_ramp: Ramp) -> Event {
+    Event { kind: EVENT_NOTE, offset: offset, a: pitch, b: velocity, duration_frames: duration_frames, legato: legato, c: 0.0, bend_ramp: bend_ramp, expression_ramp: expression_ramp }
 }
 
 pub fn Event.note_legato(offset: u64, pitch: f64, velocity: f64, duration_frames: u64) -> Event {
-    Event { kind: EVENT_NOTE, offset: offset, a: pitch, b: velocity, duration_frames: duration_frames, legato: true }
+    Event { kind: EVENT_NOTE, offset: offset, a: pitch, b: velocity, duration_frames: duration_frames, legato: true, c: 0.0, bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
 }
 
 pub fn Event.cc(offset: u64, cc: f64, value: f64) -> Event {
-    Event { kind: EVENT_CC, offset: offset, a: cc, b: value, duration_frames: 0, legato: false }
+    Event { kind: EVENT_CC, offset: offset, a: cc, b: value, duration_frames: 0, legato: false, c: 0.0, bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
 }
 
 pub fn Event.pitch_bend(offset: u64, semitones: f64) -> Event {
-    Event { kind: EVENT_PITCH_BEND, offset: offset, a: 0.0, b: semitones, duration_frames: 0, legato: false }
+    Event { kind: EVENT_PITCH_BEND, offset: offset, a: 0.0, b: semitones, duration_frames: 0, legato: false, c: 0.0, bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
+}
+
+pub fn Event.note_expression(offset: u64, key: f64, expr_kind: u64, value: f64) -> Event {
+    Event { kind: EVENT_NOTE_EXPRESSION, offset: offset, a: key, b: value, duration_frames: 0, legato: false, c: expr_kind.to_f64(), bend_ramp: Ramp.fixed(0.0), expression_ramp: Ramp.fixed(1.0) }
 }
 
 pub struct Audio {

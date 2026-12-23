@@ -413,6 +413,25 @@ priv fn check_output(kind: str, block: signal.Block) -> Result<(), str> {
     .Ok(())
 }
 
+priv fn ramp_from_json(v: std.json.Value, fallback: f64) -> dspvm.Ramp {
+    if v is .Object { .. } {
+        let from = (v.get("from") ?? .Null).as_f64() ?? fallback
+        let to = (v.get("to") ?? .Null).as_f64() ?? from
+        let start = (v.get("start") ?? .Null).as_u64() ?? 0
+        let frames = (v.get("frames") ?? .Null).as_u64() ?? 1
+        return dspvm.Ramp { from: from, to: to, start: start, frames: frames }
+    }
+    dspvm.Ramp.fixed(fallback)
+}
+
+priv fn control_kind_id(kind: str) -> Option<u64> {
+    if kind == "tuning" { return .Some(dspvm.EXPR_TUNING) }
+    if kind == "pan" { return .Some(dspvm.EXPR_PAN) }
+    if kind == "pressure" { return .Some(dspvm.EXPR_PRESSURE) }
+    if kind == "brightness" { return .Some(dspvm.EXPR_BRIGHTNESS) }
+    .None
+}
+
 priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view signal.Context, instrument: bool) -> Result<(), str> {
     let n = block.left.len()
     match dspvm.Instance.set_bpm(mut inst, ctx.bpm) {
@@ -437,16 +456,28 @@ priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view
         .None => {},
     }
     let note_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
+    let expr_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
     if instrument {
         for i in 0..ctx.notes.len() {
             let off = ctx.notes[i].offset
             let pitch = ctx.notes[i].pitch.to_f64()
             let vel = ctx.notes[i].velocity.to_f64()
             let dur = ctx.notes[i].duration
-            if ctx.notes[i].legato {
-                note_events.push(dspvm.Event.note_legato(off, pitch, vel, dur))
-            } else {
-                note_events.push(dspvm.Event.note(off, pitch, vel, dur))
+            let bend = ramp_from_json(ctx.notes[i].bend, 0.0)
+            let expr = ramp_from_json(ctx.notes[i].expression, 1.0)
+            note_events.push(dspvm.Event.note_with_ramps(off, pitch, vel, dur, ctx.notes[i].legato, bend, expr))
+            if ctx.notes[i].detune != 0.0 {
+                note_events.push(dspvm.Event.note_expression(off, pitch, dspvm.EXPR_TUNING, ctx.notes[i].detune / 100.0))
+            }
+            if ctx.notes[i].pan != 0.0 {
+                note_events.push(dspvm.Event.note_expression(off, pitch, dspvm.EXPR_PAN, ctx.notes[i].pan))
+            }
+        }
+        for i in 0..ctx.controls.len() {
+            let c = ctx.controls[i]
+            match control_kind_id(c.kind) {
+                .Some(id) => expr_events.push(dspvm.Event.note_expression(c.offset, c.pitch.to_f64(), id, c.value)),
+                .None => {},
             }
         }
     }
@@ -468,17 +499,23 @@ priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view
             param_events.push(dspvm.ParamEvent { offset: off.to_f64(), parameter: par.clone(), value: val })
         }
     }
-    let events: Vec<dspvm.Event> = Vec.with_capacity<dspvm.Event>(note_events.len() + ctrl_events.len())
+    let events: Vec<dspvm.Event> = Vec.with_capacity<dspvm.Event>(note_events.len() + expr_events.len() + ctrl_events.len())
     let ia: u64 = 0
     let ib: u64 = 0
-    while ia < note_events.len() || ib < ctrl_events.len() {
-        let take_note = if ia >= note_events.len() { false } else if ib >= ctrl_events.len() { true } else { note_events[ia].offset <= ctrl_events[ib].offset }
-        if take_note {
+    let ic: u64 = 0
+    while ia < note_events.len() || ib < expr_events.len() || ic < ctrl_events.len() {
+        let no = if ia < note_events.len() { note_events[ia].offset } else { std.u64.MAX }
+        let eo = if ib < expr_events.len() { expr_events[ib].offset } else { std.u64.MAX }
+        let co = if ic < ctrl_events.len() { ctrl_events[ic].offset } else { std.u64.MAX }
+        if no <= eo && no <= co {
             events.push(note_events[ia])
             ia += 1
-        } else {
-            events.push(ctrl_events[ib])
+        } else if eo <= co {
+            events.push(expr_events[ib])
             ib += 1
+        } else {
+            events.push(ctrl_events[ic])
+            ic += 1
         }
     }
     let audio = match dspvm.Instance.process_with_sidechain(mut inst, left, right, side_left, side_right, events, param_events) {

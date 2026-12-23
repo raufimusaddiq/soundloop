@@ -1104,6 +1104,206 @@ priv fn c_expr(mut c: Compiler, node: std.json.Value) fails { Error } {
     fail node_err(node, ErrorKind.Unsupported, "unsupported expression (${ty}) in DSP code")
 }
 
+priv const BIN_ADD: u64 = 0
+priv const BIN_SUB: u64 = 1
+priv const BIN_MUL: u64 = 2
+priv const BIN_DIV: u64 = 3
+priv const BIN_MOD: u64 = 4
+priv const BIN_POW: u64 = 5
+priv const BIN_LT: u64 = 6
+priv const BIN_LE: u64 = 7
+priv const BIN_GT: u64 = 8
+priv const BIN_GE: u64 = 9
+priv const BIN_EQ: u64 = 10
+priv const BIN_NE: u64 = 11
+priv const BIN_STRICT_EQ: u64 = 12
+priv const BIN_STRICT_NE: u64 = 13
+
+@inline(always)
+priv fn bin_apply(op: u64, a: f64, b: f64) -> f64 {
+    if op == BIN_ADD { return a + b }
+    if op == BIN_SUB { return a - b }
+    if op == BIN_MUL { return a * b }
+    if op == BIN_DIV { return a / b }
+    if op == BIN_MOD { return a % b }
+    if op == BIN_POW { return std.f64.pow(a, b) }
+    if op == BIN_LT { return if a < b { 1.0 } else { 0.0 } }
+    if op == BIN_LE { return if a <= b { 1.0 } else { 0.0 } }
+    if op == BIN_GT { return if a > b { 1.0 } else { 0.0 } }
+    if op == BIN_GE { return if a >= b { 1.0 } else { 0.0 } }
+    if op == BIN_EQ { return if a == b { 1.0 } else { 0.0 } }
+    if op == BIN_NE { return if a != b { 1.0 } else { 0.0 } }
+    if op == BIN_STRICT_EQ { return if a == b { 1.0 } else { 0.0 } }
+    if op == BIN_STRICT_NE { return if a != b { 1.0 } else { 0.0 } }
+    0.0
+}
+
+priv fn const_of(op: Op) -> Option<f64> {
+    match op {
+        .Const(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+priv fn bin_id_of(op: Op) -> Option<u64> {
+    match op {
+        .Add => .Some(BIN_ADD),
+        .Sub => .Some(BIN_SUB),
+        .Mul => .Some(BIN_MUL),
+        .Div => .Some(BIN_DIV),
+        .Mod => .Some(BIN_MOD),
+        .Pow => .Some(BIN_POW),
+        .Lt => .Some(BIN_LT),
+        .Le => .Some(BIN_LE),
+        .Gt => .Some(BIN_GT),
+        .Ge => .Some(BIN_GE),
+        .Eq => .Some(BIN_EQ),
+        .Ne => .Some(BIN_NE),
+        .StrictEq => .Some(BIN_STRICT_EQ),
+        .StrictNe => .Some(BIN_STRICT_NE),
+        _ => .None,
+    }
+}
+
+priv fn load_spec_of(op: Op) -> Option<u64> {
+    match op {
+        .LoadLocal(s) => .Some(s),
+        .LoadState(s) => .Some((1u64 << 56) | s),
+        .LoadParam(s) => .Some((2u64 << 56) | s),
+        .LoadVoice(s) => .Some((3u64 << 56) | s),
+        .LoadCtx(s) => .Some((4u64 << 56) | s),
+        .LoadInL => .Some(5u64 << 56),
+        .LoadInR => .Some(6u64 << 56),
+        _ => .None,
+    }
+}
+
+priv fn peephole(code: Vec<Op>) -> Vec<Op> {
+    let n = code.len()
+    let targets: Vec<bool> = Vec.filled<bool>(n + 1, false)
+    for i in 0..n {
+        match code[i] {
+            .Jump(t) => { if t <= n { targets[t] = true } },
+            .JumpIfFalse(t) => { if t <= n { targets[t] = true } },
+            .JumpIfTrue(t) => { if t <= n { targets[t] = true } },
+            _ => {},
+        }
+    }
+    let out: Vec<Op> = Vec.with_capacity<Op>(n)
+    let remap: Vec<u64> = Vec.filled<u64>(n + 1, 0)
+    let patches: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while i < n {
+        remap[i] = out.len()
+        if i + 2 < n && !targets[i + 1] && !targets[i + 2] {
+            let c0 = const_of(code[i])
+            let c1 = const_of(code[i + 1])
+            let l0 = load_spec_of(code[i])
+            let l1 = load_spec_of(code[i + 1])
+            let bop = bin_id_of(code[i + 2])
+            if c0 is .Some(ca) {
+                if c1 is .Some(cb) {
+                    if bop is .Some(opid) {
+                        let at = out.len()
+                        out.push(Op.Const(bin_apply(opid, ca, cb)))
+                        remap[i + 1] = at
+                        remap[i + 2] = at
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            if c0 is .Some(ca) {
+                if l1 is .Some(sb) {
+                    if bop is .Some(opid) {
+                        if opid == BIN_MUL || opid == BIN_ADD {
+                            let at = out.len()
+                            out.push(Op.LoadConstOp((opid << 60) | sb, ca))
+                            remap[i + 1] = at
+                            remap[i + 2] = at
+                            i += 3
+                            continue
+                        }
+                    }
+                }
+            }
+            if l0 is .Some(sa) {
+                if l1 is .Some(sb) {
+                    if bop is .Some(opid) {
+                        let at = out.len()
+                        out.push(Op.BinLoads((opid << 60) | sa, sb))
+                        remap[i + 1] = at
+                        remap[i + 2] = at
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            if l0 is .Some(sa) {
+                if c1 is .Some(cb) {
+                    if bop is .Some(opid) {
+                        let at = out.len()
+                        out.push(Op.LoadConstOp((opid << 60) | sa, cb))
+                        remap[i + 1] = at
+                        remap[i + 2] = at
+                        i += 3
+                        continue
+                    }
+                }
+            }
+        }
+        if i + 1 < n && !targets[i + 1] {
+            let c0 = const_of(code[i])
+            if c0 is .Some(ca) {
+                if code[i + 1] is .Neg {
+                    let at = out.len()
+                    out.push(Op.Const(-ca))
+                    remap[i + 1] = at
+                    i += 2
+                    continue
+                }
+                if code[i + 1] is .Not {
+                    let at = out.len()
+                    out.push(Op.Const(if ca == 0.0 { 1.0 } else { 0.0 }))
+                    remap[i + 1] = at
+                    i += 2
+                    continue
+                }
+                let bop = bin_id_of(code[i + 1])
+                if bop is .Some(opid) {
+                    let at = out.len()
+                    out.push(Op.TopConstOp(ca, opid))
+                    remap[i + 1] = at
+                    i += 2
+                    continue
+                }
+            }
+        }
+        let at = out.len()
+        let cur = code[i]
+        out.push(cur)
+        match cur {
+            .Jump(t) => { patches.push((at, 0, t)) },
+            .JumpIfFalse(t) => { patches.push((at, 1, t)) },
+            .JumpIfTrue(t) => { patches.push((at, 2, t)) },
+            _ => {},
+        }
+        i += 1
+    }
+    remap[n] = out.len()
+    for k in 0..patches.len() {
+        let pair = patches[k]
+        let at = pair.0
+        let kind = pair.1
+        let old = pair.2
+        let nt = remap[old]
+        if kind == 0 { out[at] = Op.Jump(nt) }
+        else if kind == 1 { out[at] = Op.JumpIfFalse(nt) }
+        else { out[at] = Op.JumpIfTrue(nt) }
+    }
+    out
+}
+
 priv fn compile_function(
     f: FnDecl,
     is_entry: bool,
@@ -1171,6 +1371,6 @@ priv fn compile_function(
         name: f.name.clone(),
         param_count: if is_entry { 0 } else { f.params.len() },
         local_count: c.local_count,
-        code: c.code,
+        code: peephole(c.code),
     }
 }
