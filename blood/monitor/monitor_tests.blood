@@ -296,9 +296,8 @@ test "native-protocol-errors-and-bounded-stdin" {
         assert_err(e.handle_line("{\"cmd\":\"init\",\"sampleRate\":48000,\"channels\":3,\"bufferFrames\":16,\"device\":\"offline\"}"), "init needs")
         assert_err(e.handle_line("{\"cmd\":\"init\",\"sampleRate\":48000,\"channels\":1,\"bufferFrames\":16,\"device\":\"wasapi\"}"), "device must be")
         assert_err(e.handle_line("{\"cmd\":\"init\",\"sampleRate\":48000,\"channels\":1,\"bufferFrames\":16}"), "no audio backend")
-        assert_err(e.handle_line("{\"cmd\":\"init\",\"sampleRate\":48000,\"channels\":1,\"bufferFrames\":16,\"device\":\"null\"}"), "no audio backend")
         let forced: monitor.Engine = monitor.Engine.new(true)
-        assert_err(forced.handle_line("{\"cmd\":\"init\",\"sampleRate\":48000,\"channels\":1,\"bufferFrames\":16,\"device\":\"offline\"}"), "no audio backend")
+        assert forced.handle_line("{\"cmd\":\"init\",\"sampleRate\":48000,\"channels\":1,\"bufferFrames\":16,\"device\":\"offline\"}").ok
         assert init_offline(mut e, 48000, 2, 16).ok
         assert_err(e.handle_line("{\"cmd\":\"init\",\"sampleRate\":48000,\"channels\":1,\"bufferFrames\":16,\"device\":\"offline\"}"), "already initialized")
         assert e.handle_line("{\"cmd\":\"status\"}").ok
@@ -492,5 +491,46 @@ test "native-wav-malformed-inputs" {
         for _ in 0..40u64 { many.push_byte(0u8) }
         wav_tail("/many.wav", 1u16, 40u16, 48000u32, 8u16, 40u32, many, emp4)?
         assert_err(mono.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/many.wav\",\"barFrames\":4}"), "too many WAV channels")
+    }
+}
+
+test "native-null-clock-advances-complete-periods-without-hardware" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let e = monitor.Engine.new(false)
+        let init = e.handle_line(r#"{"cmd":"init","sampleRate":8000,"channels":1,"bufferFrames":16,"device":"null"}"#)
+        assert init.ok && field(val(init), "device").as_str() == .Some("null")
+        assert_err(e.handle_line(r#"{"cmd":"pump","frames":1}"#), "pump needs device offline")
+        let samples: Vec<f32> = Vec.filled(64, 0.5f32)
+        puts("/input.f32", samples.view_of())?
+        assert e.handle_line(r#"{"cmd":"load","slot":0,"shmPath":"/input.f32","barFrames":32}"#).ok
+        assert e.handle_line(r#"{"cmd":"play"}"#).ok
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert num(val(e.handle_line(r#"{"cmd":"status"}"#)), "frame") == 0
+        std.sys.Clock.Test.advance(std.time.millis(2))
+        assert num(val(e.handle_line(r#"{"cmd":"status"}"#)), "frame") == 16
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert num(val(e.handle_line(r#"{"cmd":"pause"}"#)), "frame") == 32
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        assert num(val(e.handle_line(r#"{"cmd":"play"}"#)), "frame") == 32
+        assert e.handle_line(r#"{"cmd":"loop","enabled":true,"startFrame":16,"endFrame":48}"#).ok
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let looping = val(e.handle_line(r#"{"cmd":"status"}"#))
+        assert num(looping, "frame") == 32 && num(looping, "loops") == 250
+        assert e.handle_line(r#"{"cmd":"loop","enabled":false,"startFrame":16,"endFrame":48}"#).ok
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        let end = val(e.handle_line(r#"{"cmd":"status"}"#))
+        assert !flag(end, "playing") && num(end, "frame") == 64
+    }
+}
+
+test "native-null-stall-increments-underruns-with-a-controlled-clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let e = monitor.Engine.new(true)
+        let init = init_offline(mut e, 8000, 1, 16)
+        assert init.ok
+        assert e.handle_line(r#"{"cmd":"stall","us":3000}"#).ok
+        std.sys.Clock.Test.advance(std.time.millis(2))
+        let reply = val(e.handle_line(r#"{"cmd":"status"}"#))
+        assert num(reply, "underruns") == 1
     }
 }

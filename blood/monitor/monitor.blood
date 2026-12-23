@@ -129,6 +129,9 @@ pub struct Engine {
     priv buf: i64
     priv backend: str
     priv force_null: bool
+    priv last_ns: u64
+    priv partial: u64
+    priv fraction: u64
     priv gain_db: f64
     priv muted: bool
     priv slots: Vec<Slot>
@@ -172,6 +175,9 @@ pub fn Engine.new(force_null: bool) -> Engine {
         buf: 0,
         backend: "none",
         force_null,
+        last_ns: 0,
+        partial: 0,
+        fraction: 0,
         gain_db: 0.0,
         muted: false,
         slots,
@@ -580,7 +586,7 @@ priv fn fs_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     }
 }
 
-priv fn cmd_init(mut e: Engine, root: std.json.Value) -> Reply {
+priv fn cmd_init(mut e: Engine, root: std.json.Value) -> Reply needs { std.sys.Clock } {
     if e.inited { return error_reply(Error.AlreadyInitialized) }
     let .Some(sr) = need_int(root, "sampleRate", 8000, 384000) else { return error_reply(Error.InitRange) }
     let .Some(ch) = need_int(root, "channels", 1, 2) else { return error_reply(Error.InitRange) }
@@ -590,12 +596,13 @@ priv fn cmd_init(mut e: Engine, root: std.json.Value) -> Reply {
     if want != "default" && want != "null" && want != "offline" {
         return error_reply(Error.BadDevice)
     }
-    if want != "offline" { return error_reply(Error.NoBackend) }
+    if want == "default" { return error_reply(Error.NoBackend) }
     e.sr = sr
     e.ch = ch
     e.buf = buf
-    e.offline = true
-    e.backend = "offline"
+    e.offline = want == "offline"
+    e.backend = want
+    e.last_ns = std.sys.Clock.now()
     e.inited = true
     e.active = -1
     e.pend = -1
@@ -792,9 +799,9 @@ priv fn mix(mut e: Engine, mut out: [f32], n: u64) {
 
 priv fn stall_wait(mut e: Engine) needs { std.sys.Clock } {
     if e.stall_us <= 0 { return }
-    let until: u64 = std.sys.Clock.now().wrapping_add(e.stall_us.to_u64() * 1000u64)
+    let delay = std.time.nanos(e.stall_us.to_u64() * 1000u64)
     e.stall_us = 0
-    while std.sys.Clock.now() < until {}
+    std.sys.Clock.sleep(delay)
 }
 
 priv fn pump_period(mut e: Engine, mut out: [f32], n: u64) needs { std.sys.Clock } {
@@ -805,6 +812,51 @@ priv fn pump_period(mut e: Engine, mut out: [f32], n: u64) needs { std.sys.Clock
     let elapsed: u64 = std.sys.Clock.now() - t0
     let deadline: f64 = n.to_f64() * 1_000_000_000.0 / e.sr.to_f64()
     if elapsed.to_f64() > deadline { e.underruns += 1 }
+}
+
+priv fn advance_null(mut e: Engine) needs { std.sys.Clock } {
+    if !e.inited || e.offline { return }
+    let now = std.sys.Clock.now()
+    let elapsed = if now > e.last_ns { now - e.last_ns } else { 0u64 }
+    e.last_ns = now
+    let rate = e.sr.to_u64()
+    let period = e.buf.to_u64()
+    let fractional = (elapsed % 1_000_000_000) * rate + e.fraction
+    let frames = (elapsed / 1_000_000_000) * rate + fractional / 1_000_000_000 + e.partial
+    e.fraction = fractional % 1_000_000_000
+    e.partial = frames % period
+    let remaining = frames - e.partial
+    if remaining == 0 { return }
+    let channel_count = e.ch.to_u64()
+    let buffer: Vec<f32> = Vec.filled(period * channel_count, 0.0f32)
+    while remaining > 0 {
+        if !e.g_on && e.stall_us == 0 {
+            if !e.playing { return }
+            if e.stream.on && e.stream.head == e.stream.tail {
+                e.str_underruns += remaining / period
+                return
+            }
+            if !e.stream.on && e.active >= 0 && !e.pend_armed && e.loop_on {
+                let end = std.num.min(e.loop_e, e.slots[e.active.to_u64()].frames)
+                if e.loop_s < end && e.frame >= e.loop_s && e.frame < end {
+                    let width = (end - e.loop_s).to_u64()
+                    let distance = (e.frame - e.loop_s).to_u64() + remaining
+                    e.loops += (distance / width).to_i64()
+                    e.frame = e.loop_s + (distance % width).to_i64()
+                    return
+                }
+            }
+            if !e.stream.on && e.active >= 0 && !e.pend_armed && !e.loop_on {
+                let end = e.slots[e.active.to_u64()].frames
+                e.frame = std.num.min(end, e.frame + remaining.to_i64())
+                e.playing = e.frame < end
+                return
+            }
+        }
+        let samples = buffer.slice_mut(0, period * channel_count)
+        pump_period(mut e, mut samples, period)
+        remaining -= period
+    }
 }
 
 pub fn Engine.handle_line(mut e: Engine, line: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
@@ -818,6 +870,7 @@ pub fn Engine.handle_line(mut e: Engine, line: str) -> Reply needs { std.sys.Fs,
     }
     if cmd == "init" { return cmd_init(mut e, root) }
     if !e.inited { return error_reply(Error.NotInitialized) }
+    advance_null(mut e)
     if cmd == "status" { return ok_reply(status_json(e, .None)) }
     if cmd == "load" { return cmd_load(mut e, root) }
     if cmd == "pump" { return cmd_pump(mut e, root) }
