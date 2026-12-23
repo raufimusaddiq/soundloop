@@ -701,7 +701,12 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
         temp.push("packages", value(score_head, "packages"))
     }
     let temp_score: std.json.Value = temp.finish()
-    score.validate(temp_score)?
+    match score.validate_detailed(temp_score) {
+        .Ok(_) => {},
+        .Err((reason, details)) => return .Err("${reason}\u{1f}${details.encode()}"),
+    }
+    let mix_errs: Vec<str> = guardmix.mix_messages(temp_score)
+    if mix_errs.len() > 0u64 { return .Err(std.text.join(mix_errs, "; ")) }
     let inputs = renderinputs.collect(home, dir, temp_score, SAMPLE_RATE)?
     let multisampler_opt: Option<std.json.Value> = multisampler_report(home, dir, score_head, temp_score, devices, note_items, bpm)?
     let until: u64 = std.f64.floor(seconds * SAMPLE_RATE.to_f64()).to_u64()

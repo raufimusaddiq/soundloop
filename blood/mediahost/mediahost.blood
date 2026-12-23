@@ -267,8 +267,11 @@ priv fn load_local_audio(home: str, path: str, max_bytes: u64) -> Result<(wav.Au
     decode_wav_bytes(home, bytes)
 }
 
-priv fn inspect_report(audio: wav.Audio, info: std.json.Value) -> std.json.Value {
-    let report: std.json.Value = analysis.inspect(audio)
+priv fn inspect_report(audio: wav.Audio, info: std.json.Value, bpm_hint: Option<f64>) -> std.json.Value {
+    let report: std.json.Value = match bpm_hint {
+        .Some(bpm) => if std.f64.is_finite(bpm) && bpm > 0.0 { analysis.inspect_with_bpm(audio, bpm) } else { analysis.inspect(audio) },
+        .None => analysis.inspect(audio),
+    }
     let out = std.json.object()
     out.push("file", info)
     match report {
@@ -353,7 +356,11 @@ priv fn tool_inspect(home: str, args: std.json.Value) -> Result<std.json.Value, 
     let revision: str = resolved.1
     check_digest(home, audio_id, "audio")?
     let loaded: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
-    let report: std.json.Value = inspect_report(loaded.0, loaded.1)
+    let bpm_hint: Option<f64> = match store.read(home, session, revision) {
+        .Ok(score) => (score.get("bpm") ?? .Null).as_f64(),
+        .Err(_) => .None,
+    }
+    let report: std.json.Value = inspect_report(loaded.0, loaded.1, bpm_hint)
     match progress.record(project_dir, revision, .Some(audio_id), "inspect", .Bool { value: true }) {
         .Ok(()) => {},
         .Err(e) => return .Err(err_value(home, e)),
@@ -721,7 +728,7 @@ priv fn tool_inspect_file(home: str, args: std.json.Value) -> Result<std.json.Va
     let path: str = need_str(home, args, "path")?
     if path.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument path")) }
     let loaded: (wav.Audio, std.json.Value) = load_local_audio(home, path, MAX_ANALYSIS_BYTES)?
-    .Ok(inspect_report(loaded.0, loaded.1))
+    .Ok(inspect_report(loaded.0, loaded.1, .None))
 }
 
 priv fn tool_compare_files(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {

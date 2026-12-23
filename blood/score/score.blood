@@ -1010,6 +1010,29 @@ priv fn parse_ramp(ramp: std.json.Value, field: str, lo: f64, hi: f64) fails { B
     }
 }
 
+priv fn note_range_details(pattern_id: str, n: std.json.Value, key: str, expected_value: str, tip: Option<str>) -> std.json.Value {
+    let entity = std.json.object()
+    entity.push("kind", .Str { value: "note" })
+    entity.push("id", n.get("id") ?? .Null)
+    entity.push("pattern", .Str { value: pattern_id.clone() })
+    entity.push("at", n.get("at") ?? .Null)
+    entity.push("duration", n.get("duration") ?? .Null)
+    let expected = std.json.object()
+    expected.push(key, .Str { value: expected_value.clone() })
+    let details = std.json.object()
+    details.push("entity", entity.finish())
+    details.push("expected", expected.finish())
+    match tip {
+        .Some(t) => {
+            let tips: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            tips.push(.Str { value: t.clone() })
+            details.push("suggestions", .List { items: tips })
+        },
+        .None => {},
+    }
+    details.finish()
+}
+
 priv fn parse_patterns(rows: Vec<std.json.Value>) -> Vec<PatternData> fails { Bad } {
     let out: Vec<PatternData> = []
     for pi in 0..rows.len() {
@@ -1039,7 +1062,8 @@ priv fn parse_patterns(rows: Vec<std.json.Value>) -> Vec<PatternData> fails { Ba
                 .None => fail Bad { msg: "${at}: note start must be an integer >= 0" },
             }
             if at_f >= length.to_f64() {
-                fail Bad { msg: "NOTE_RANGE: ${at}: starts at ${fnum(at_f)}, past pattern length ${length}" }
+                let tip = "Move the note inside the pattern, or set pattern ${std.json.encode(id.clone())} length to at least ${fnum(at_f + 1.0)}."
+                fail Bad { msg: "NOTE_RANGE: ${at}: starts at ${fnum(at_f)}, past pattern length ${length}", details: note_range_details(id, n, "at", "0..${length - 1}", .Some(tip)) }
             }
             let note_at = at_f.to_i64()
             let dur_f: f64 = match n.get_view("duration") {
@@ -1047,14 +1071,15 @@ priv fn parse_patterns(rows: Vec<std.json.Value>) -> Vec<PatternData> fails { Ba
                     .Some(v) => if v >= 1.0 && std.f64.trunc(v) == v {
                         v
                     } else {
-                        fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1" }
+                        fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) }
                     },
-                    .None => fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1" },
+                    .None => fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) },
                 },
-                .None => fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1" },
+                .None => fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) },
             }
             if at_f + dur_f > length.to_f64() {
-                fail Bad { msg: "NOTE_RANGE: ${at}: ends at ${fnum(at_f + dur_f)}, past pattern length ${length}" }
+                let tip = "Set duration to ${length - note_at} or less, or lengthen pattern ${std.json.encode(id.clone())} to ${fnum(at_f + dur_f)}."
+                fail Bad { msg: "NOTE_RANGE: ${at}: ends at ${fnum(at_f + dur_f)}, past pattern length ${length}", details: note_range_details(id, n, "duration", "1..${length - note_at}", .Some(tip)) }
             }
             let dur = dur_f.to_i64()
             integer_field(n, "pitch", 0, 127, "${at}: pitch")?

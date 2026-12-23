@@ -721,3 +721,42 @@ test "native-deliverhost-film-without-tracks-exports-the-master" {
         }
     }
 }
+
+test "native-probe-rejects-mixed-chain-and-reports-note-range-fields" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let chain_args: std.json.Value = std.json.Value.parse(r#"{"session":"test","seconds":0.1,"source":"function voice(v,p,s,d){return 0}","chain":[{"id":"drum","type":"stock.drum","params":{}}]}"#)?
+        match deliverhost.call(mut host, home, "probe", chain_args) {
+            .Err(e) => assert e == "ERROR: chain probe-chain: an instrument must be the first insert on a track",
+            .Ok(v) => {
+                std.test.fail_msg("expected chain error, got ${v.encode()}")
+                assert false
+            },
+        }
+        let note_args: std.json.Value = std.json.Value.parse(r#"{"session":"test","seconds":0.1,"source":"function voice(v,p,s,d){return 0}","notes":[{"id":"n","at":0,"duration":240,"pitch":60,"velocity":100}]}"#)?
+        let raw: str = match deliverhost.call(mut host, home, "probe", note_args) {
+            .Err(e) => e,
+            .Ok(v) => {
+                std.test.fail_msg("expected note error, got ${v.encode()}")
+                ""
+            },
+        }
+        let parts: Vec<str> = raw.split("\u{1f}")
+        assert parts.len() == 2u64
+        assert parts[0] == "NOTE_RANGE: pattern \"probe-pattern\" note \"n\": ends at 240, past pattern length 192"
+        let details: std.json.Value = std.json.Value.parse(parts[1])?
+        assert strf(details.get("entity") ?? .Null, "kind") == "note"
+        assert strf(details.get("entity") ?? .Null, "id") == "n"
+        assert strf(details.get("entity") ?? .Null, "pattern") == "probe-pattern"
+        assert (details.get("entity") ?? .Null).get("at")?.as_u64() == .Some(0u64)
+        assert (details.get("entity") ?? .Null).get("duration")?.as_u64() == .Some(240u64)
+        assert strf(details.get("expected") ?? .Null, "duration") == "1..192"
+        let tips = details.get("suggestions")?
+        assert (tips.at(0) ?? .Null).as_str() == .Some("Set duration to 192 or less, or lengthen pattern \"probe-pattern\" to 240.")
+    }
+}

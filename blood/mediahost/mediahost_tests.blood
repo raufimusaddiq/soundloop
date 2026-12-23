@@ -589,3 +589,35 @@ test "native-listening-uses-saved-meter-origin-and-validates-bounds" {
         assert txt(err(mediahost.call(home, "vocalSpace", duplicate)), "message") == "Use a separate isolated vocal WAV"
     }
 }
+
+test "native-mediahost-inspect-uses-session-bpm-hint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let rev: str = create_session(home, "tempo", "{\"bpm\":130}")
+        let dir: str = session_dir(home, "tempo")
+        let rate: u64 = 48000u64
+        let n: u64 = rate * 4u64
+        let samples: Vec<u16> = Vec.with_capacity<u16>(n)
+        for i in 0..n {
+            let t: f64 = i.to_f64() / rate.to_f64()
+            let pos: f64 = t - std.f64.floor(t / 0.25) * 0.25
+            let env: f64 = if pos < 0.08 { std.f64.exp(-pos * 30.0) } else { 0.0 }
+            let raw: f64 = std.f64.sin(2.0 * std.f64.PI * 440.0 * t) * env * 0.5
+            let q: i64 = (raw * 32767.0).to_i64()
+            let clamped: i64 = if q < -32768i64 { -32768i64 } else if q > 32767i64 { 32767i64 } else { q }
+            samples.push(((clamped + 32768i64).to_u64()).to_u16())
+        }
+        let bytes: Vec<u8> = mono_wav(rate, samples.view_of())
+        let id: str = identity.digest(bytes.view_of())
+        mkdir("$dir/exports")
+        write_bytes("$dir/exports/$id.wav", bytes.view_of())
+        let report: std.json.Value = ok(mediahost.call(home, "inspect", json("{\"session\":\"tempo\",\"audio\":\"$id\"}")))
+        let tempo: std.json.Value = field(report, "tempo")
+        assert txt(tempo, "method") == "flux-autocorrelation with bpmHint prior"
+        assert (field(tempo, "value").as_f64() ?? 0.0) == 119.681
+        assert (field(field(report, "uncertainty"), "tempoBpm").as_f64() ?? 0.0) == 0.637
+        assert rev.len() > 0u64
+    }
+}
