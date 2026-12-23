@@ -175,6 +175,31 @@ test "native-canonical-text-slash-surrogates" {
     assert canon_text("\"\\ud83d\\ude00\\/\\u00e9\"") == "\"\u{1f600}/\u{e9}\""
 }
 
+test "native-canonical-text-preserves-lone-surrogates" {
+    assert canon_text("\"\\ud800\"") == "\"\\ud800\""
+    assert canon_text("\"\\udfff\\ud800\"") == "\"\\udfff\\ud800\""
+    assert canon_text("[\"\\ud800x\\udc00\\ud83d\\ude00\"]") == "[\"\\ud800x\\udc00\u{1f600}\"]"
+}
+
+test "native-canonical-text-rejects-deep-arrays" {
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2000 { deep.push_byte('[') }
+    deep.push_str("0")
+    for _ in 0..2000 { deep.push_byte(']') }
+    match identity.canonical_text(deep.into_str() ?? "") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "invalid JSON: nesting too deep",
+    }
+    let ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..200 { ok.push_byte('[') }
+    ok.push_str("1")
+    for _ in 0..200 { ok.push_byte(']') }
+    match identity.canonical_text(ok.into_str() ?? "") {
+        .Ok(v) => assert v.len == 401,
+        .Err(_) => assert false,
+    }
+}
+
 test "native-canonical-array-index-order" {
     assert canon("{\"2\":\"y\",\"10\":\"x\",\"z\":null,\"n\":0,\"x\":1e-7}")? == "{\"2\":\"y\",\"10\":\"x\",\"n\":0,\"x\":1e-7,\"z\":null}"
 }

@@ -12,6 +12,7 @@ priv enum TokKind {
 
 priv struct Tok {
     kind: TokKind,
+    next_pos: u64,
     text: str,
     num: f64,
     raw: str,
@@ -27,6 +28,7 @@ priv struct Tok {
 priv fn tok_dummy() -> Tok {
     Tok {
         kind: TokKind.Eof,
+        next_pos: 0,
         text: "",
         num: 0.0,
         raw: "",
@@ -52,6 +54,22 @@ priv fn is_bin_digit(b: u8) -> bool {
     b == '0' || b == '1'
 }
 
+priv fn utf16_width(c: u8) -> u64 {
+    if (c & 0xC0) == 0x80 { 0 }
+    else if c >= 0xF0 { 2 }
+    else { 1 }
+}
+
+priv fn utf16_span(src: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = from
+    while i < to {
+        n += utf16_width(src.byte(i))
+        i += 1
+    }
+    n
+}
+
 priv fn is_keyword(s: str) -> bool {
     if s == "const" || s == "let" || s == "var" || s == "function" || s == "return" { return true }
     if s == "if" || s == "else" || s == "for" || s == "while" || s == "do" { return true }
@@ -64,7 +82,7 @@ priv fn is_keyword(s: str) -> bool {
     false
 }
 
-priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFail } {
+priv fn next_token(src: str, at: u64, line: u64, col: u64, u_at: u64) -> Tok fails { DslFail } {
     let pos: u64 = at
     let ln: u64 = line
     let cl: u64 = col
@@ -83,7 +101,7 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
             pos += 2
             cl += 2
             while pos < src.len() && src.byte(pos) != 10 {
-                if (src.byte(pos) & 0xC0) != 0x80 { cl += 1 }
+                cl += utf16_width(src.byte(pos))
                 pos += 1
             }
         } else if b == 47 && pos + 1 < src.len() && src.byte(pos + 1) == 42 {
@@ -106,7 +124,7 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
                     cl = 0
                     nl = true
                 } else {
-                    if (c & 0xC0) != 0x80 { cl += 1 }
+                    cl += utf16_width(c)
                     pos += 1
                 }
             }
@@ -116,16 +134,18 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
         }
     }
     let tstart = pos
+    let ustart = u_at + utf16_span(src, at, tstart)
     let tline = ln
     let tcol = cl
     if pos >= src.len() {
         return Tok {
             kind: TokKind.Eof,
+            next_pos: pos,
             text: "",
             num: 0.0,
             raw: "",
-            start: tstart,
-            end: tstart,
+            start: ustart,
+            end: ustart,
             line: tline,
             col: tcol,
             end_line: tline,
@@ -148,8 +168,9 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
             raw: text.clone(),
             text: text,
             num: 0.0,
-            start: tstart,
-            end: pos,
+            start: ustart,
+            end: ustart + utf16_span(src, tstart, pos),
+            next_pos: pos,
             line: tline,
             col: tcol,
             end_line: ln,
@@ -184,11 +205,12 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
             if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
             return Tok {
                 kind: TokKind.Number,
+                next_pos: pos,
                 text: raw.clone(),
                 num: val,
                 raw: raw,
-                start: tstart,
-                end: pos,
+                start: ustart,
+                end: ustart + utf16_span(src, tstart, pos),
                 line: tline,
                 col: tcol,
                 end_line: ln,
@@ -221,11 +243,12 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
             if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
             return Tok {
                 kind: TokKind.Number,
+                next_pos: pos,
                 text: raw.clone(),
                 num: val,
                 raw: raw,
-                start: tstart,
-                end: pos,
+                start: ustart,
+                end: ustart + utf16_span(src, tstart, pos),
                 line: tline,
                 col: tcol,
                 end_line: ln,
@@ -274,11 +297,12 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
         if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
         return Tok {
             kind: TokKind.Number,
+            next_pos: pos,
             text: raw.clone(),
             num: val,
             raw: raw,
-            start: tstart,
-            end: pos,
+            start: ustart,
+            end: ustart + utf16_span(src, tstart, pos),
             line: tline,
             col: tcol,
             end_line: ln,
@@ -348,13 +372,13 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
                     pos += 4
                     cl += 4
                 } else {
-                    if (e & 0xC0) != 0x80 { cl += 1 }
+                    cl += utf16_width(e)
                     bytes.push(e)
                     pos += 1
                 }
             } else {
                 bytes.push(c)
-                if (c & 0xC0) != 0x80 { cl += 1 }
+                cl += utf16_width(c)
                 pos += 1
             }
         }
@@ -363,11 +387,12 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
         let raw = src[tstart..pos].clone()
         return Tok {
             kind: TokKind.Str,
+            next_pos: pos,
             text: text,
             num: 0.0,
             raw: raw,
-            start: tstart,
-            end: pos,
+            start: ustart,
+            end: ustart + utf16_span(src, tstart, pos),
             line: tline,
             col: tcol,
             end_line: ln,
@@ -384,11 +409,12 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
             cl += op.len()
             return Tok {
                 kind: TokKind.Punct,
+                next_pos: pos,
                 text: op.clone(),
                 num: 0.0,
                 raw: op.clone(),
-                start: tstart,
-                end: pos,
+                start: ustart,
+                end: ustart + utf16_span(src, tstart, pos),
                 line: tline,
                 col: tcol,
                 end_line: ln,
@@ -407,11 +433,12 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
             cl += 2
             return Tok {
                 kind: TokKind.Punct,
+                next_pos: pos,
                 text: op.clone(),
                 num: 0.0,
                 raw: op.clone(),
-                start: tstart,
-                end: pos,
+                start: ustart,
+                end: ustart + utf16_span(src, tstart, pos),
                 line: tline,
                 col: tcol,
                 end_line: ln,
@@ -434,11 +461,12 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
     let text = src[tstart..pos].clone()
     Tok {
         kind: TokKind.Punct,
+        next_pos: pos,
         text: text.clone(),
         num: 0.0,
         raw: text,
-        start: tstart,
-        end: pos,
+        start: ustart,
+        end: ustart + utf16_span(src, tstart, pos),
         line: tline,
         col: tcol,
         end_line: ln,

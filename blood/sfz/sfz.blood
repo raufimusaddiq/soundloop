@@ -219,38 +219,36 @@ priv fn fail_msg(msg: str) -> Fail {
     Fail.Msg { text: msg.clone() }
 }
 
+priv fn hash_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x53, 0x46, 0x5a, 0x00, 0x31, 0x32, 0x33, 0x34, 0x9e, 0x37, 0x79, 0xb9, 0x7f, 0x4a, 0x7c, 0x15])
+}
+
 priv struct Scope {
-    keys: Vec<str>,
-    vals: Vec<str>,
+    entries: std.SecureMap<str, str>,
 }
 
 priv fn Scope.new() -> Scope {
-    Scope { keys: Vec.new<str>(), vals: Vec.new<str>() }
+    let entries: std.SecureMap<str, str> = std.SecureMap.with_key(hash_key())
+    Scope { entries }
 }
 
 priv fn Scope.get(s: Scope, k: str) -> Option<str> {
-    for i in 0..s.keys.len() {
-        if s.keys[i] == k {
-            return Option.Some(s.vals[i].clone())
-        }
-    }
-    Option.None
+    s.entries.get_cloned_str(k)
 }
 
 priv fn Scope.set(mut s: Scope, k: str, v: str) {
-    for i in 0..s.keys.len() {
-        if s.keys[i] == k {
-            s.vals[i] = v.clone()
-            return
-        }
-    }
-    s.keys.push(k.clone())
-    s.vals.push(v.clone())
+    s.entries.insert(k.clone(), v.clone())
+}
+
+priv fn Scope.keys_view(s: Scope) -> [str] {
+    s.entries.keys_view()
 }
 
 priv fn merge_scope(mut dst: Scope, src: Scope) {
-    for i in 0..src.keys.len() {
-        dst.set(src.keys[i].clone(), src.vals[i].clone())
+    let keys = src.entries.keys_view()
+    let vals = src.entries.values_view()
+    for i in 0..keys.len() {
+        dst.set(keys[i], vals[i])
     }
 }
 
@@ -570,11 +568,18 @@ priv fn known_opcode(k: str) -> bool {
     false
 }
 
-priv fn add_warn(mut ws: Vec<str>, w: str) {
-    for i in 0..ws.len() {
-        if ws[i] == w { return }
-    }
-    ws.push(w.clone())
+priv struct Warnings {
+    seen: std.SecureMap<str, bool>,
+}
+
+priv fn Warnings.new() -> Warnings {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(hash_key())
+    Warnings { seen }
+}
+
+priv fn add_warn(mut ws: Warnings, w: str) {
+    if ws.seen.contains_str(w) { return }
+    ws.seen.insert(w.clone(), true)
 }
 
 priv fn digit_val(b: u8) -> u64 {
@@ -852,9 +857,10 @@ priv fn parse_fil_type(ft: str) -> Option<FilType> fails { Fail } {
     fail fail_msg(msg)
 }
 
-priv fn region_from(op: Scope, default_path: str, mut warnings: Vec<str>) -> Option<Region> fails { Fail } {
-    for i in 0..op.keys.len() {
-        let k: str = op.keys[i].clone()
+priv fn region_from(op: Scope, default_path: str, mut warnings: Warnings) -> Option<Region> fails { Fail } {
+    let op_keys = op.keys_view()
+    for i in 0..op_keys.len() {
+        let k: str = op_keys[i].clone()
         if !known_opcode(k) {
             let w: str = "unsupported opcode "
             w.push(k)
@@ -894,7 +900,7 @@ priv fn region_from(op: Scope, default_path: str, mut warnings: Vec<str>) -> Opt
     let trig: str = str_default(op, "trigger", "attack")
     if trig != "attack" && trig != "release" && trig != "release_key" {
         let w: str = "trigger="
-        w.push(trig.clone())
+        w.push(trig)
         w.push(" treated as attack")
         add_warn(mut warnings, w)
     }
@@ -1029,7 +1035,7 @@ priv fn region_from(op: Scope, default_path: str, mut warnings: Vec<str>) -> Opt
 priv fn parse_impl(source: str) -> Instrument fails { Fail } {
     let max_text: u64 = 4194304
     if source.len() > max_text { fail fail_msg("SFZ: mapping exceeds 4 Mi characters") }
-    let warnings: Vec<str> = []
+    let warnings: Warnings = Warnings.new()
     let normalized = normalize_newlines(source)
     let uncommented = strip_comments(normalized)
     let extracted = extract_defines(uncommented)
@@ -1039,7 +1045,7 @@ priv fn parse_impl(source: str) -> Instrument fails { Fail } {
     let text = expand_defines(text0, defs)?
     let headers = find_headers(text)
     if headers.len() == 0 {
-        if std.text.trim(text.clone()) != "" { fail fail_msg("SFZ: no <region> headers found") }
+        if std.text.trim(text) != "" { fail fail_msg("SFZ: no <region> headers found") }
         fail fail_msg("SFZ: no playable <region> found")
     }
     let prefix = std.text.trim(text[0..headers[0].start].clone())
@@ -1059,7 +1065,7 @@ priv fn parse_impl(source: str) -> Instrument fails { Fail } {
         for oi in 0..ops.len() {
             let raw: str = ops[oi].0.clone()
             let value: str = ops[oi].1.clone()
-            let name = canonical_opcode(raw.clone())
+            let name = canonical_opcode(raw)
             if name == "" {
                 let w: str = "unsupported opcode "
                 w.push(raw)
@@ -1102,13 +1108,13 @@ priv fn parse_impl(source: str) -> Instrument fails { Fail } {
         merge_scope(mut merged, master)
         merge_scope(mut merged, group)
         merge_scope(mut merged, scope)
-        match region_from(merged, default_path.clone(), mut warnings)? {
+        match region_from(merged, default_path, mut warnings)? {
             .Some(r) => regions.push(r),
             .None => {},
         }
     }
     if regions.len() == 0 { fail fail_msg("SFZ: no playable <region> found") }
-    Instrument { regions, warnings }
+    Instrument { regions, warnings: warnings.seen.keys() }
 }
 
 pub fn parse(source: str) -> Result<Instrument, str> {
@@ -1159,7 +1165,7 @@ priv fn SfzTrigger.counter_set(mut s: SfzTrigger, key: str, val: u64) {
     s.counter_vals.push(val)
 }
 
-priv fn seq_key(trigger: TriggerKind, pitch: u64, r: Region) -> str {
+priv fn seq_key(trigger: TriggerKind, pitch: u64, r: view Region) -> str {
     let k: str = match trigger {
         .Attack => "attack",
         .Release => "release",
@@ -1221,7 +1227,11 @@ priv fn SfzTrigger.select(mut s: SfzTrigger, trigger: TriggerKind, pitch: u64, v
     let set_keys: Vec<str> = []
     let set_vals: Vec<u64> = []
     for i in 0..s.regions.len() {
-        let r = s.regions[i].clone()
+        let rv = s.regions.get_view(i)
+        let r = match rv {
+            .Some(v) => v,
+            .None => continue,
+        }
         let trig_ok: bool = match r.trigger {
             .Attack => match trigger { .Attack => true, .Release => false },
             .Release => match trigger { .Attack => false, .Release => true },
@@ -1237,7 +1247,7 @@ priv fn SfzTrigger.select(mut s: SfzTrigger, trigger: TriggerKind, pitch: u64, v
             .None => {},
         }
         if r.seq_length > 1 {
-            let k = seq_key(trigger, pitch, r.clone())
+            let k = seq_key(trigger, pitch, r)
             let found: bool = false
             let set_idx: u64 = 0
             for si in 0..set_keys.len() {
@@ -1248,7 +1258,7 @@ priv fn SfzTrigger.select(mut s: SfzTrigger, trigger: TriggerKind, pitch: u64, v
                 }
             }
             if !found {
-                let cur = s.counter_get(k.clone())
+                let cur = s.counter_get(k)
                 set_keys.push(k.clone())
                 set_vals.push(cur)
                 set_idx = set_keys.len() - 1
@@ -1261,7 +1271,7 @@ priv fn SfzTrigger.select(mut s: SfzTrigger, trigger: TriggerKind, pitch: u64, v
         let g4: f64 = xfade(pitch.to_f64(), r.xfout_lokey, r.xfout_hikey, false, r.xf_curve)
         let gain: f64 = g1 * g2 * g3 * g4
         if gain > 0.0 {
-            hits.push(Hit { r#region: r.clone(), index: i, gain })
+            hits.push(Hit { r#region: r.to_owned(), index: i, gain })
         }
     }
     for si in 0..set_keys.len() {

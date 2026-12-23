@@ -695,8 +695,16 @@ priv fn unescape_text(s: str) -> str {
             if starts_at(s, i, "&quot;") { out = "${out}\""; i += 6u64; continue }
             if starts_at(s, i, "&amp;") { out = "${out}&"; i += 5u64; continue }
         }
-        out = "${out}${s[i..i + 1u64]}"
-        i += 1u64
+        if s.byte(i) < 128u8 {
+            out = "${out}${s[i..i + 1u64]}"
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char_bounded(s, i, n)
+            let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+            let cp: u32 = d.c
+            out = "${out}${std.text.from_scalar(cp)}"
+            i = std.num.min<u64>(i + step, n)
+        }
     }
     out
 }
@@ -890,25 +898,33 @@ priv fn paint_text(mut buf: Vec<u8>, w: u64, h: u64, a: Attrs, mat: Mat, content
     let x0: f64 = js_num(a.x, 0.0)
     let y0: f64 = js_num(a.y, 0.0)
     let xcur: f64 = x0
-    for i in 0..content.len() {
-        let ch: u8 = content.byte(i)
-        let uc: u8 = if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch }
-        let rows: str = glyph(uc)
-        if rows.len() == 7u64 {
-            for r in 0..7u64 {
-                let row: i32 = hex_digit(rows.byte(r))
-                if row > 0i32 {
-                    for j in 0..4u64 {
-                        if (row & (8i32 >> j.to_i32())) != 0i32 {
-                            let p0: Point = xform(mat, xcur + j.to_f64(), y0 - 7.0 + r.to_f64())
-                            let p1: Point = xform(mat, xcur + j.to_f64() + 1.0, y0 - 6.0 + r.to_f64())
-                            fill_rect(mut buf, w, h, std.f64.min(p0.x, p1.x), std.f64.min(p0.y, p1.y), std.f64.max(p0.x, p1.x), std.f64.max(p0.y, p1.y), c, op)
+    let upper: str = std.text.upper(content)
+    let n: u64 = upper.len()
+    let i: u64 = 0
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(upper, i, n)
+        let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+        if step == 1u64 {
+            let ch: u8 = upper.byte(i)
+            let uc: u8 = if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch }
+            let rows: str = glyph(uc)
+            if rows.len() == 7u64 {
+                for r in 0..7u64 {
+                    let row: i32 = hex_digit(rows.byte(r))
+                    if row > 0i32 {
+                        for j in 0..4u64 {
+                            if (row & (8i32 >> j.to_i32())) != 0i32 {
+                                let p0: Point = xform(mat, xcur + j.to_f64(), y0 - 7.0 + r.to_f64())
+                                let p1: Point = xform(mat, xcur + j.to_f64() + 1.0, y0 - 6.0 + r.to_f64())
+                                fill_rect(mut buf, w, h, std.f64.min(p0.x, p1.x), std.f64.min(p0.y, p1.y), std.f64.max(p0.x, p1.x), std.f64.max(p0.y, p1.y), c, op)
+                            }
                         }
                     }
                 }
             }
         }
         xcur += 6.0
+        i = std.num.min<u64>(i + step, n)
     }
 }
 

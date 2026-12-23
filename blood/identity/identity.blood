@@ -47,15 +47,13 @@ priv fn write_canonical(v: std.json.Value, mut out: std.bytes.Bytes) {
         .Object { keys, values } => {
             out.push_byte('{')
             let n: u64 = std.num.min<u64>(keys.len(), values.len())
-            let order: Vec<u64> = Vec.new<u64>()
+            let last: Map<str, u64> = Map.new<str, u64>()
             for i in 0..n {
-                let key: str = keys.get(i)
-                let duplicate: bool = loop (j: u64 = i + 1) {
-                    if j >= n { break false }
-                    else if keys.get(j) == key { break true }
-                    else { continue(j + 1) }
-                }
-                if !duplicate { order.push(i) }
+                last.insert(keys.get(i).clone(), i)
+            }
+            let order: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                if (last.lookup(keys.get(i)) ?? n) == i { order.push(i) }
             }
             let m: u64 = order.len()
             let ord: [u64] = order.slice_mut(0, m)
@@ -248,9 +246,12 @@ priv fn utf16_units(s: str) -> Vec<u16> {
     out
 }
 
+priv const RAW_MAX_DEPTH: u64 = 256u64
+
 priv struct RawCursor {
     src: str,
     at: u64,
+    depth: u64,
 }
 
 priv struct RawEntry {
@@ -260,7 +261,7 @@ priv struct RawEntry {
 }
 
 pub fn canonical_text(text: str) -> Result<str, str> {
-    let c: RawCursor = RawCursor { src: text.clone(), at: 0 }
+    let c: RawCursor = RawCursor { src: text.clone(), at: 0, depth: 0 }
     raw_skip_ws(mut c)
     if c.at >= c.src.len { return .Err("invalid JSON: empty input") }
     let out: str = raw_parse_value(mut c)?
@@ -297,8 +298,13 @@ priv fn raw_parse_value(mut c: RawCursor) -> Result<str, str> {
     raw_skip_ws(mut c)
     if c.at >= c.src.len { return .Err("invalid JSON: unexpected end") }
     let b: u8 = c.src.byte(c.at)
-    if b == '{' { return raw_parse_object(mut c) }
-    if b == '[' { return raw_parse_array(mut c) }
+    if b == '{' || b == '[' {
+        if c.depth >= RAW_MAX_DEPTH { return .Err("invalid JSON: nesting too deep") }
+        c.depth += 1
+        let r: Result<str, str> = if b == '{' { raw_parse_object(mut c) } else { raw_parse_array(mut c) }
+        c.depth -= 1
+        return r
+    }
     if b == '"' { return raw_parse_string(mut c) }
     if b == '-' || raw_is_digit(b) { return raw_parse_number(mut c) }
     if b == 't' {
@@ -538,7 +544,9 @@ priv fn raw_push_u16_escape(mut out: std.bytes.Bytes, u: u16) {
 }
 
 priv fn raw_push_json_cp(mut out: std.bytes.Bytes, cp: u32) {
-    if cp == 0x22u32 { out.push_str("\\\"") }
+    if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+        raw_push_u16_escape(mut out, cp.to_u16())
+    } else if cp == 0x22u32 { out.push_str("\\\"") }
     else if cp == 0x5cu32 { out.push_str("\\\\") }
     else if cp == 0x08u32 { out.push_str("\\b") }
     else if cp == 0x09u32 { out.push_str("\\t") }

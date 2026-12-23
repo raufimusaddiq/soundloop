@@ -62,9 +62,9 @@ test "native-blocked-assessment-json" {
 
 test "native-section-intents-aliases-and-input-forms" {
     let aliases = expect_ok(intents(j("{\"21\":\"breakdown\",\"3\":\" Lift \",\"4\":\"CONTRAST\",\"5\":\"Reduction\",\"6\":\"sustain\",\"7\":\"RELEASE\"}")))
-    assert aliases.encode() == "{\"21\":\"reduction\",\"3\":\"lift\",\"4\":\"contrast\",\"5\":\"reduction\",\"6\":\"sustain\",\"7\":\"release\"}"
+    assert aliases.encode() == "{\"3\":\"lift\",\"4\":\"contrast\",\"5\":\"reduction\",\"6\":\"sustain\",\"7\":\"release\",\"21\":\"reduction\"}"
     let array = expect_ok(intents(j("[{\"bar\":5,\"intent\":\"sustain\"},{\"bar\":3,\"intent\":\"breakdown\"},{\"bar\":\"02\",\"intent\":\"lift\"},{\"bar\":2.0,\"intent\":\"contrast\"}]")))
-    assert array.encode() == "{\"5\":\"sustain\",\"3\":\"reduction\",\"2\":\"contrast\"}"
+    assert array.encode() == "{\"2\":\"contrast\",\"3\":\"reduction\",\"5\":\"sustain\"}"
     let wrapped = expect_ok(intents(j("{\"session\":\"s\",\"revision\":\"r\",\"sectionIntents\":{\"9\":\"release\"}}")))
     assert wrapped.encode() == "{\"9\":\"release\"}"
     let absent = expect_ok(intents(j("{\"session\":\"s\",\"sectionBars\":[1,5]}")))
@@ -72,13 +72,36 @@ test "native-section-intents-aliases-and-input-forms" {
     assert expect_ok(intents(j("[]"))).encode() == "{}"
     assert expect_ok(intents(j("{}"))).encode() == "{}"
     let leading = expect_ok(intents(j("{\"03\":\"breakdown\",\"3\":\"sustain\"}")))
-    assert leading.encode() == "{\"3\":\"sustain\"}"
+    assert leading.encode() == "{\"3\":\"reduction\"}"
     let duplicate_object = expect_ok(intents(j("{\"5\":\"lift\",\"3\":\"sustain\",\"5\":\"contrast\"}")))
-    assert duplicate_object.encode() == "{\"5\":\"contrast\",\"3\":\"sustain\"}"
+    assert duplicate_object.encode() == "{\"3\":\"sustain\",\"5\":\"contrast\"}"
     let duplicate_array = expect_ok(intents(j("[{\"bar\":5,\"intent\":\"lift\"},{\"bar\":5,\"intent\":\"sustain\"}]")))
     assert duplicate_array.encode() == "{\"5\":\"sustain\"}"
     let wrapper_alias = expect_ok(intents(j("{\"sectionIntents\":[{\"bar\":4,\"intent\":\" breakdown \"}]}")))
     assert wrapper_alias.encode() == "{\"4\":\"reduction\"}"
+    let duplicate_numeric_like = expect_ok(intents(j("{\"10\":\"lift\",\"02\":\"sustain\",\"2\":\"contrast\",\"10\":\"release\"}")))
+    assert duplicate_numeric_like.encode() == "{\"2\":\"sustain\",\"10\":\"release\"}"
+    let noncanonical_order = expect_ok(intents(j("{\"010\":\"lift\",\"2\":\"contrast\",\"0002\":\"release\"}")))
+    assert noncanonical_order.encode() == "{\"2\":\"release\",\"10\":\"lift\"}"
+    let duplicate_noncanonical = expect_ok(intents(j("{\"03\":\"lift\",\"0003\":\"sustain\"}")))
+    assert duplicate_noncanonical.encode() == "{\"3\":\"sustain\"}"
+}
+
+test "native-section-intents-media-fixture" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("../fixtures/blood/media.json")?
+        let root: std.json.Value = std.json.Value.parse(text) ?? .Null
+        let cases: std.json.Value = fld(root, "intents")
+        let count: u64 = cases.len()
+        assert count == 3
+        for i in 0..count {
+            let row: std.json.Value = at(cases, i)
+            let input: str = fld(row, "input").as_str() ?? ""
+            let expected: str = fld(row, "result").as_str() ?? ""
+            let got: std.json.Value = expect_ok(intents(j(input)))
+            assert got.encode() == expected
+        }
+    }
 }
 
 test "native-section-intents-validation-errors" {

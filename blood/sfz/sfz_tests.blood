@@ -160,7 +160,7 @@ test "native-sfz-defines-macros-and-header-edge-cases" {
 test "native-sfz-velocity-crossfade-and-round-robin" {
     let src = "<region> sample=soft.wav lokey=60 hikey=60 lovel=1 hivel=60 xfout_lovel=40 xfout_hivel=60\n<region> sample=mid.wav lokey=60 hikey=60 lovel=40 hivel=100 xfin_lovel=40 xfin_hivel=60\n"
     let inst = parse_ok(src)
-    let trig = sfz.SfzTrigger.new(inst.regions.clone())
+    let trig = sfz.SfzTrigger.new(inst.regions)
     let low = trig.note_on(60, 20)
     assert low.len() == 1 && low[0].r#region.sample == "soft.wav"
     let high = trig.note_on(60, 120)
@@ -173,7 +173,7 @@ test "native-sfz-velocity-crossfade-and-round-robin" {
     assert g0 > g1
     let kit = "<region> sample=k1.wav lokey=38 hikey=38 seq_length=2 seq_position=1\n<region> sample=k2.wav lokey=38 hikey=38 seq_length=2 seq_position=2\n<region> sample=s.wav lokey=36 hikey=36 seq_length=2 seq_position=1\n<region> sample=t.wav lokey=36 hikey=36 seq_length=2 seq_position=2\n"
     let kinst = parse_ok(kit)
-    let t2 = sfz.SfzTrigger.new(kinst.regions.clone())
+    let t2 = sfz.SfzTrigger.new(kinst.regions)
     assert t2.note_on(38, 100)[0].r#region.sample == "k1.wav"
     assert t2.note_on(38, 100)[0].r#region.sample == "k2.wav"
     assert t2.note_on(38, 100)[0].r#region.sample == "k1.wav"
@@ -186,7 +186,7 @@ test "native-sfz-velocity-crossfade-and-round-robin" {
 test "native-sfz-release-keyswitch-and-articulation" {
     let src = "<group> sw_lokey=24 sw_hikey=25 sw_default=24 sw_last=24 sw_label=sustain lokey=26 hikey=127\n<region> sample=sus.wav\n<group> sw_lokey=24 sw_hikey=25 sw_last=25 sw_label=staccato lokey=26 hikey=127 ampeg_sustain=0\n<region> sample=stac.wav\n<group> trigger=release rt_decay=6 volume=-14\n<region> sample=rel.wav lokey=26 hikey=127 pitch_keytrack=0\n"
     let inst = parse_ok(src)
-    let trig = sfz.SfzTrigger.new(inst.regions.clone())
+    let trig = sfz.SfzTrigger.new(inst.regions)
     assert trig.sw_last == .Some(24)
     assert trig.note_on(60, 100)[0].r#region.sample == "sus.wav"
     assert trig.note_on(25, 100).len() == 0
@@ -216,7 +216,7 @@ test "native-sfz-chokes-plan-and-replay-order" {
         sfz.PlanNote { start: 0, dur: 100, pitch: 46, velocity: 100, articulation: .None },
         sfz.PlanNote { start: 5000, dur: 10, pitch: 42, velocity: 100, articulation: .None },
     ]
-    let plan = sfz.plan_triggers(inst.regions.clone(), notes, 48000)
+    let plan = sfz.plan_triggers(inst.regions, notes, 48000)
     assert plan.len() == 2
     assert plan[0].frame == 0 && plan[0].group == 1
     assert plan[1].frame == 5000 && plan[1].group == 2
@@ -224,14 +224,73 @@ test "native-sfz-chokes-plan-and-replay-order" {
         sfz.PlanNote { start: 0, dur: 100, pitch: 60, velocity: 100, articulation: .None },
         sfz.PlanNote { start: 100, dur: 50, pitch: 60, velocity: 100, articulation: .Some("sustain") },
     ]
-    let ev = sfz.replay_triggers(inst.regions.clone(), notes2, 48000)
+    let ev = sfz.replay_triggers(inst.regions, notes2, 48000)
     assert ev.len() == 4
     assert ev[0].frame == 0 && ev[0].on
     assert ev[1].frame == 100 && !ev[1].on && ev[1].note == 0
     assert ev[2].frame == 100 && ev[2].on && ev[2].note == 1
     assert ev[2].hits.len() == 1 && ev[2].hits[0].r#region.sample == "plain.wav"
-    let ev2 = sfz.replay_triggers(inst.regions.clone(), notes2, 48000)
+    let ev2 = sfz.replay_triggers(inst.regions, notes2, 48000)
     assert ev2[1].hits.len() == ev[1].hits.len()
+}
+
+test "native-sfz-media-fixture-note-sequence" {
+    provide { std.sys.SystemFs } {
+        let fixture_text = std.sys.Fs.read_text("../fixtures/blood/media.json")?
+        let root: std.json.Value = std.json.Value.parse(fixture_text) ?? std.json.Value.Null
+        assert root.is_object()
+        let inst = parse_ok(text(field(root, "mapping")))
+        let notes_v = field(root, "notes")
+        let note_items = match notes_v {
+            .List { items } => items,
+            _ => {
+                assert false
+                return
+            },
+        }
+        let notes: Vec<sfz.PlanNote> = []
+        for i in 0..note_items.len() {
+            let n = note_items.get(i).clone()
+            notes.push(sfz.PlanNote {
+                start: num(field(n, "start")).to_u64(),
+                dur: num(field(n, "dur")).to_u64(),
+                pitch: num(field(n, "pitch")).to_u64(),
+                velocity: num(field(n, "velocity")).to_u64(),
+                articulation: .None,
+            })
+        }
+        let events = sfz.replay_triggers(inst.regions, notes, 48000)
+        let exp_v = field(root, "events")
+        let exp_items = match exp_v {
+            .List { items } => items,
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert events.len() == exp_items.len()
+        for i in 0..events.len() {
+            let got = events[i]
+            let want = exp_items.get(i).clone()
+            assert got.frame == num(field(want, "frame")).to_u64()
+            assert got.on == (field(want, "on").as_bool() ?? false)
+            let hits_v = field(want, "hits")
+            let want_hits = match hits_v {
+                .List { items } => items,
+                _ => {
+                    assert false
+                    return
+                },
+            }
+            assert got.hits.len() == want_hits.len()
+            for hi in 0..got.hits.len() {
+                let wh = want_hits.get(hi).clone()
+                let gh = got.hits[hi]
+                assert gh.index == num(field(wh, "index")).to_u64()
+                assert close(gh.gain, num(field(wh, "gain")))
+            }
+        }
+    }
 }
 
 test "native-sfz-inspect-json-shape" {

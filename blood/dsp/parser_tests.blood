@@ -64,6 +64,19 @@ priv fn end_col_of(v: std.json.Value) -> u64 {
     }
 }
 
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c & 0xC0) != 0x80 {
+            n += if c >= 0xF0 { 2u64 } else { 1u64 }
+        }
+        i += 1u64
+    }
+    n
+}
+
 priv fn u64_of(v: std.json.Value) -> u64 {
     match v {
         .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 0u64 },
@@ -460,4 +473,120 @@ test "native-parser-rejects-deep-and-oversized-sources" {
         big.push(part)
     }
     assert err_parse(big).contains("32768 byte limit")
+}
+
+test "native-parser-accepts-ts-valid-nesting-and-chains" {
+    let nested: str = ""
+    let i: u64 = 0u64
+    while i < 50u64 {
+        nested.push("(")
+        i += 1u64
+    }
+    nested.push("0.1")
+    i = 0u64
+    while i < 50u64 {
+        nested.push(")")
+        i += 1u64
+    }
+    let np = ok_parse(nested)
+    assert list_len(member(np, "body")) == 1u64
+    let ne = member(at(member(np, "body"), 0), "expression")
+    assert ty(ne) == "Literal"
+    assert num_of(member(ne, "value")) == 0.1
+    assert text_of(member(ne, "raw")) == "0.1"
+    assert u64_of(member(np, "start")) == 0u64
+    assert u64_of(member(np, "end")) == nested.len()
+    assert u64_of(member(ne, "start")) == 50u64
+    assert u64_of(member(ne, "end")) == 53u64
+    let chain: str = "0.1"
+    i = 0u64
+    while i < 130u64 {
+        chain.push("+0.1")
+        i += 1u64
+    }
+    let cp = ok_parse(chain)
+    let ce = member(at(member(cp, "body"), 0), "expression")
+    assert ty(ce) == "BinaryExpression"
+    let terms: u64 = 1u64
+    let cur = ce.clone()
+    while ty(cur) == "BinaryExpression" {
+        assert ty(member(cur, "right")) == "Literal"
+        cur = member(cur, "left").clone()
+        terms += 1u64
+    }
+    assert ty(cur) == "Literal"
+    assert terms == 131u64
+    assert u64_of(member(ce, "start")) == 0u64
+    assert u64_of(member(ce, "end")) == chain.len()
+    assert u64_of(member(cp, "end")) == chain.len()
+}
+
+test "native-parser-bounds-right-assoc-assignment-and-conditional-chains" {
+    let pow: str = "2"
+    let i: u64 = 0u64
+    while i < 200u64 {
+        pow.push("**2")
+        i += 1u64
+    }
+    assert err_parse(pow).contains("depth limit")
+    let assign: str = "a"
+    i = 0u64
+    while i < 200u64 {
+        assign.push("=a")
+        i += 1u64
+    }
+    assert err_parse(assign).contains("depth limit")
+    let cond: str = "a"
+    i = 0u64
+    while i < 200u64 {
+        cond.push("?a:a")
+        i += 1u64
+    }
+    assert err_parse(cond).contains("depth limit")
+}
+
+test "native-parser-reference-positions-fixture" {
+    provide { std.sys.SystemFs } {
+        let root = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/positions.json")?)?
+        let examples = member(root, "examples")
+        match examples {
+            .List { items } => {
+                assert items.len() == 11u64
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let ex = items.get(i).clone()
+                    let source = text_of(member(ex, "source"))
+                    let err = member(ex, "error")
+                    match err {
+                        .Null => {
+                            let prog = ok_parse(source)
+                            let pn = at(member(ex, "nodes"), 0)
+                            let loc = member(prog, "loc")
+                            let ls = member(loc, "start")
+                            let le = member(loc, "end")
+                            assert text_of(at(pn, 0)) == "Program"
+                            assert u64_of(at(pn, 1)) == u64_of(member(prog, "start"))
+                            assert u64_of(at(pn, 2)) == u64_of(member(prog, "end"))
+                            assert u64_of(at(pn, 3)) == u64_of(member(ls, "line"))
+                            assert u64_of(at(pn, 4)) == u64_of(member(ls, "column"))
+                            assert u64_of(at(pn, 5)) == u64_of(member(le, "line"))
+                            assert u64_of(at(pn, 6)) == u64_of(member(le, "column"))
+                            assert u64_of(member(prog, "start")) == 0u64
+                            assert u64_of(member(prog, "end")) == utf16_len(source)
+                            assert u64_of(member(ls, "line")) == 1u64
+                            assert u64_of(member(ls, "column")) == 0u64
+                            assert u64_of(member(le, "line")) == source.lines().len()
+                        },
+                        _ => {
+                            let got = err_parse(source)
+                            let wanted = "${u64_of(member(err, "line"))}:${u64_of(member(err, "column"))} "
+                            assert got.starts_with(wanted)
+                        },
+                    }
+                    i += 1u64
+                }
+            },
+            _ => assert false,
+        }
+    }
 }

@@ -2,13 +2,14 @@ namespace dsp
 
 priv const MAX_SOURCE_BYTES: u64 = 32768
 priv const MAX_DEPTH: u64 = 128
-priv const MAX_CHAIN: u64 = 128
+priv const MAX_CHAIN: u64 = 160
 
 priv struct Parser {
     src: str,
     scan_pos: u64,
     scan_line: u64,
     scan_col: u64,
+    scan_u: u64,
     tok: Tok,
     prev_end: u64,
     prev_end_line: u64,
@@ -21,13 +22,14 @@ priv fn Parser.bump(mut p: Parser) fails { DslFail } {
     let pe = p.tok.end
     let pel = p.tok.end_line
     let pec = p.tok.end_col
-    let t = next_token(p.src, p.scan_pos, p.scan_line, p.scan_col)?
-    let e = t.end
+    let t = next_token(p.src, p.scan_pos, p.scan_line, p.scan_col, p.scan_u)?
+    let e = t.next_pos
     let el = t.end_line
     let ec = t.end_col
     p.scan_pos = e
     p.scan_line = el
     p.scan_col = ec
+    p.scan_u = t.end
     p.prev_end = pe
     p.prev_end_line = pel
     p.prev_end_col = pec
@@ -40,6 +42,7 @@ priv fn parser_init(src: str) -> Parser fails { DslFail } {
         scan_pos: 0,
         scan_line: 1,
         scan_col: 0,
+        scan_u: 0,
         tok: tok_dummy(),
         prev_end: 0,
         prev_end_line: 1,
@@ -152,7 +155,7 @@ priv fn make_literal_null(raw: str, start: u64, end: u64, line: u64, col: u64, e
 }
 
 priv fn parse_program(mut p: Parser) -> std.json.Value fails { DslFail } {
-    let src_end = p.src.len()
+    let src_end = utf16_span(p.src, 0, p.src.len())
     let body: buf<std.json.Value> = jlist_start()
     while !(p.tok.kind is TokKind.Eof) {
         let st = parse_stmt(mut p)?
@@ -217,7 +220,7 @@ priv fn parse_var_decl(mut p: Parser, consume_end: bool) -> std.json.Value fails
         p.bump()?
         let id_node = make_ident(nm, id_start, id_end, id_line, id_col, id_end_line, id_end_col)
         if kind == "const" && !tok_is_punct(p, "=") {
-            fail mk_fail(id_line, id_col + 1, "Missing initializer in const declaration", "")
+            fail mk_fail(id_line, id_end_col + 1, "Missing initializer in const declaration", "")
         }
         let init: std.json.Value = std.json.Value.Null
         let d_end = id_end
@@ -488,7 +491,6 @@ priv fn is_op_token(p: Parser) -> bool {
 }
 
 priv fn parse_binary(mut p: Parser, min_prec: u64) -> std.json.Value fails { DslFail } {
-    enter_depth(mut p)?
     let start = p.tok.start
     let line = p.tok.line
     let col = p.tok.col
@@ -510,7 +512,9 @@ priv fn parse_binary(mut p: Parser, min_prec: u64) -> std.json.Value fails { Dsl
             fail mk_fail(p.tok.line, p.tok.col + 1, "Cannot mix ?? with && or || without parentheses", "")
         }
         p.bump()?
+        enter_depth(mut p)?
         let right = if op == "**" { parse_binary(mut p, prec)? } else { parse_binary(mut p, prec + 1)? }
+        leave_depth(mut p)
         let right_paren = p.last_paren
         if is_log && !right_paren && jtype(right) == "LogicalExpression" {
             let rop = jstr_of(jfield(right, "operator"))
@@ -535,7 +539,6 @@ priv fn parse_binary(mut p: Parser, min_prec: u64) -> std.json.Value fails { Dsl
         if chain > MAX_CHAIN { fail depth_exceeded(p, "Expression chain exceeds depth limit") }
     }
     if built { p.last_paren = false }
-    leave_depth(mut p)
     left
 }
 

@@ -100,9 +100,11 @@ priv fn frame_header(mut w: BitOut, bs_code: u64, sr_code: u64, ch_code: u64, sz
         bw_bits(mut w, 16u64, n - 1u64)
     }
     if sr_code == 12u64 {
-        bw_bits(mut w, 8u64, 0u64)
-    } else if sr_code == 13u64 || sr_code == 14u64 {
-        bw_bits(mut w, 16u64, 0u64)
+        bw_bits(mut w, 8u64, 12u64)
+    } else if sr_code == 13u64 {
+        bw_bits(mut w, 16u64, 12000u64)
+    } else if sr_code == 14u64 {
+        bw_bits(mut w, 16u64, 1200u64)
     }
     bw_bits(mut w, 8u64, 0u64)
 }
@@ -451,4 +453,109 @@ test "native-flac-rejects-invalid-frames" {
     bw_bits(mut badpart, 4u64, 1u64)
     frame_end(mut badpart)
     assert block_err(flacdecode.decode(badpart.bytes.view_of())) == "FLAC: invalid residual partition"
+}
+
+test "native-flac-frame-sample-rate-codes" {
+    let w12: BitOut = file_begin(128u64, 1u64, 12000u64, 16u64, 1u64)
+    frame_header(mut w12, 6u64, 12u64, 0u64, 0u64, 1u64)
+    sub_const(mut w12, 16u64, 16384i64, 0u64)
+    frame_end(mut w12)
+    let b12 = val_block(flacdecode.decode(w12.bytes.view_of()))?
+    assert b12.left.len() == 1u64 && b12.left[0] == 0.5f32 && b12.right[0] == 0.5f32
+    let w13: BitOut = file_begin(128u64, 1u64, 12000u64, 16u64, 1u64)
+    frame_header(mut w13, 6u64, 13u64, 0u64, 0u64, 1u64)
+    sub_const(mut w13, 16u64, -16384i64, 0u64)
+    frame_end(mut w13)
+    let b13 = val_block(flacdecode.decode(w13.bytes.view_of()))?
+    assert b13.left.len() == 1u64 && b13.left[0] == -0.5f32 && b13.right[0] == -0.5f32
+    let w14: BitOut = file_begin(128u64, 1u64, 12000u64, 16u64, 1u64)
+    frame_header(mut w14, 6u64, 14u64, 0u64, 0u64, 1u64)
+    sub_const(mut w14, 16u64, 8192i64, 0u64)
+    frame_end(mut w14)
+    let b14 = val_block(flacdecode.decode(w14.bytes.view_of()))?
+    assert b14.left.len() == 1u64 && b14.left[0] == 0.25f32 && b14.right[0] == 0.25f32
+    let w: BitOut = file_begin(64u64, 1u64, 12000u64, 16u64, 1u64)
+    w.bytes.push_bytes([
+        0xffu8, 0xf8u8, 0x6cu8, 0x08u8, 0x00u8, 0x00u8,
+        0x0cu8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x00u8,
+        0x00u8,
+    ])
+    assert block_err(flacdecode.decode(w.bytes.view_of())) == "<ok>"
+    let b = val_block(flacdecode.decode(w.bytes.view_of()))?
+    assert b.left.len() == 1u64 && b.right.len() == 1u64
+    assert b.left[0] == 0.5f32 && b.right[0] == 0.5f32
+}
+
+priv fn media_field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn media_str(v: std.json.Value, key: str) -> str {
+    media_field(v, key).as_str() ?? ""
+}
+
+priv fn media_u64(v: std.json.Value, key: str) -> u64 {
+    media_field(v, key).as_u64() ?? 0u64
+}
+
+priv fn channel_hash(ch: [f32]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ch.len() * 4u64)
+    for i in 0..ch.len() {
+        b.push_u32_le(std.f32.to_bits(ch[i]))
+    }
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+test "native-flac-fixture-media-decodes-both-entries" {
+    provide { std.sys.SystemFs } {
+        let text: str = try {
+            std.sys.Fs.read_text("../fixtures/blood/media.json")?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => std.sys.Fs.read_text("../../fixtures/blood/media.json")?
+        }
+        let root: std.json.Value = std.json.Value.parse(text) ?? .Null
+        let entries = match media_field(root, "flac") {
+            .List { items } => items,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert entries.len() == 2u64
+        for idx in 0..2u64 {
+            let e = entries.get(idx).clone()
+            let rate = media_u64(e, "sampleRate")
+            let want_frames = media_u64(e, "frames")
+            let enc = std.bytes.of_str(media_str(e, "data"))
+            let raw: Vec<u8> = try {
+                std.enc.base64_decode_vec(enc.view_of(), std.enc.Base64.Standard)?
+            } catch {
+                std.Malformed { .. } => {
+                    assert false
+                    continue
+                }
+            }
+            assert val_rate(flacdecode.sample_rate(raw.view_of()))? == rate
+            let block = val_block(flacdecode.decode(raw.view_of()))?
+            assert block.left.len() == want_frames && block.right.len() == want_frames
+            let hashes = media_field(e, "channels")
+            match hashes {
+                .List { items } => {
+                    if idx == 0u64 {
+                        assert items.len() == 2u64
+                        assert channel_hash(block.left.view_of()) == (items.get(0u64).as_str() ?? "")
+                        assert channel_hash(block.right.view_of()) == (items.get(1u64).as_str() ?? "")
+                    } else {
+                        assert items.len() == 1u64
+                        assert channel_hash(block.left.view_of()) == (items.get(0u64).as_str() ?? "")
+                        assert block.right.len() == block.left.len()
+                        for j in 0..block.left.len() {
+                            assert block.right[j] == block.left[j]
+                        }
+                    }
+                },
+                _ => assert false,
+            }
+        }
+    }
 }

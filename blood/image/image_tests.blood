@@ -138,3 +138,69 @@ test "native-sheet-png-decodes-to-the-raster-including-repeated-rows" {
         }
     }
 }
+
+
+test "native-media-fixture-images-rgba-hash" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("../fixtures/blood/media.json")?
+        let root: std.json.Value = std.json.Value.parse(text) ?? .Null
+        let imgs: std.json.Value = root.get("images") ?? .Null
+        let n: u64 = match imgs {
+            .List { items } => items.len(),
+            _ => 0u64,
+        }
+        assert n == 2u64
+        for i in 0..n {
+            let item: std.json.Value = imgs.at(i) ?? .Null
+            let svg: str = (item.get("svg") ?? .Null).as_str() ?? ""
+            let want_w: u64 = (item.get("width") ?? .Null).as_u64() ?? 0u64
+            let want_h: u64 = (item.get("height") ?? .Null).as_u64() ?? 0u64
+            let want_hash: str = (item.get("rgba") ?? .Null).as_str() ?? ""
+            let raster: image.Raster = raster_ok(image.rasterize(svg))?
+            assert raster.width == want_w && raster.height == want_h
+            let got: str = std.enc.hex_32(std.crypto.sha256(raster.rgba.view_of()))
+            assert got == want_hash
+            let png: Vec<u8> = bytes_ok(image.renderSvg(svg))?
+            let again: Vec<u8> = bytes_ok(image.encode(raster.width, raster.height, raster.rgba.view_of()))?
+            assert png.len() == again.len()
+            for k in 0..png.len() { assert png[k] == again[k] }
+            let end: u64 = 41u64 + u32be(png, 33u64).to_u64()
+            let raw: Vec<u8> = std.compress.deflate.inflate_zlib(png.view_of()[41u64..end], std.compress.deflate.Options { max_out: raster.height * (raster.width * 4u64 + 1u64) })?
+            let stride: u64 = raster.width * 4u64 + 1u64
+            assert raw.len() == raster.height * stride
+            for y in 0..raster.height {
+                assert raw[y * stride] == 0u8
+                for x in 0..raster.width * 4u64 {
+                    assert raw[y * stride + 1u64 + x] == raster.rgba[y * raster.width * 4u64 + x]
+                }
+            }
+        }
+    }
+}
+
+priv fn same_raster(a: str, b: str) -> bool fails { NotFound } {
+    let ra: image.Raster = raster_ok(image.rasterize(a))?
+    let rb: image.Raster = raster_ok(image.rasterize(b))?
+    if ra.width != rb.width || ra.height != rb.height || ra.rgba.len() != rb.rgba.len() { return false }
+    for i in 0..ra.rgba.len() { if ra.rgba[i] != rb.rgba[i] { return false } }
+    true
+}
+
+test "native-text-unicode-astral-and-entities" {
+    let base: str = "<svg width=\"16\" height=\"8\">"
+    let end: str = "</svg>"
+    let e1: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">\u{e9}1</text>${end}"
+    let ref_shift: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\"> 1</text>${end}"
+    assert same_raster(e1, ref_shift)?
+    let astral: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">\u{1f600}A</text>${end}"
+    let ref_astral: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\"> A</text>${end}"
+    assert same_raster(astral, ref_astral)?
+    let ent: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">1&lt;2&amp;3&gt;4&quot;5</text>${end}"
+    let ref_ent: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">1 2 3 4 5</text>${end}"
+    assert same_raster(ent, ref_ent)?
+    let mixed: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">\u{e9}\u{1f600}&amp;1</text>${end}"
+    let ref_mixed: str = "${base}<text x=\"0\" y=\"7\" fill=\"#000\">    1</text>${end}"
+    assert same_raster(mixed, ref_mixed)?
+    let png: Vec<u8> = bytes_ok(image.renderSvg(e1))?
+    assert png.len() > 70u64
+}

@@ -5,6 +5,22 @@ pub struct Entry {
     pub data: Vec<u8>,
 }
 
+@derive(Copy)
+priv struct Span {
+    start: u64,
+    end: u64,
+}
+
+priv struct Meta {
+    name: str,
+    method: u16,
+    crc: u32,
+    csize: u64,
+    usize_: u64,
+    payload_start: u64,
+    payload_end: u64,
+}
+
 priv const SIG_LOCAL: u32 = 0x0403_4b50u32
 priv const SIG_CENTRAL: u32 = 0x0201_4b50u32
 priv const SIG_EOCD: u32 = 0x0605_4b50u32
@@ -14,6 +30,7 @@ priv const VERSION: u16 = 20u16
 priv const NAME_MAX: u64 = 512u64
 priv const ZIP_MAX: u64 = 0xffff_ffffu64
 priv const ENTRY_MAX: u64 = 0xffff_fffeu64
+priv const OUTPUT_MAX: u64 = 1_073_741_824u64
 
 priv fn safe_name(name: str) -> bool {
     let len: u64 = name.len()
@@ -131,9 +148,24 @@ pub fn encode(entries: Vec<Entry>) -> Result<Vec<u8>, str> {
 pub fn decode(data: [u8]) -> Result<Vec<Entry>, str> {
     let len: u64 = data.len()
     if len < 22u64 { return .Err("ZIP_TRUNCATED: archive is shorter than an end record") }
-    let eocd: u64 = len - 22u64
-    if std.bytes.load_u32_le(data, eocd) != SIG_EOCD {
-        return .Err("ZIP_BAD_EOCD: end of central directory not found")
+    let search: u64 = len - 22u64
+    let lowest: u64 = if search > 65535u64 { search - 65535u64 } else { 0u64 }
+    let eocd_at: Option<u64> = .None
+    let at: u64 = search
+    loop {
+        if std.bytes.load_u32_le(data, at) == SIG_EOCD {
+            let c: u64 = std.bytes.load_u16_le(data, at + 20u64).to_u64()
+            if at + 22u64 + c == len {
+                eocd_at = .Some(at)
+                break
+            }
+        }
+        if at == lowest { break }
+        at -= 1u64
+    }
+    let eocd: u64 = match eocd_at {
+        .Some(v) => v,
+        .None => return .Err("ZIP_BAD_EOCD: end of central directory not found"),
     }
     let disk: u64 = std.bytes.load_u16_le(data, eocd + 4u64).to_u64()
     let cd_disk: u64 = std.bytes.load_u16_le(data, eocd + 6u64).to_u64()
@@ -141,11 +173,9 @@ pub fn decode(data: [u8]) -> Result<Vec<Entry>, str> {
     let count: u64 = std.bytes.load_u16_le(data, eocd + 10u64).to_u64()
     let cd_size: u64 = std.bytes.load_u32_le(data, eocd + 12u64).to_u64()
     let cd_offset: u64 = std.bytes.load_u32_le(data, eocd + 16u64).to_u64()
-    let comment_len: u64 = std.bytes.load_u16_le(data, eocd + 20u64).to_u64()
     if disk != 0u64 || cd_disk != 0u64 || disk_count != count {
         return .Err("ZIP_UNSUPPORTED: multi-disk archives are not supported")
     }
-    if comment_len != 0u64 { return .Err("ZIP_UNSUPPORTED: archive comments are not supported") }
     if cd_size == ZIP_MAX || cd_offset == ZIP_MAX {
         return .Err("ZIP_UNSUPPORTED: ZIP64 archives are not supported")
     }
@@ -155,10 +185,10 @@ pub fn decode(data: [u8]) -> Result<Vec<Entry>, str> {
     if cd_offset > eocd || cd_size > eocd - cd_offset || cd_offset + cd_size != eocd {
         return .Err("ZIP_CORRUPT: central directory bounds are invalid")
     }
-    let out: Vec<Entry> = Vec.with_capacity<Entry>(count)
+    let metas: Vec<Meta> = Vec.with_capacity<Meta>(count)
     let seen: Set<str> = Set.new()
-    let span_starts: Vec<u64> = Vec.new()
-    let span_ends: Vec<u64> = Vec.new()
+    let spans: Vec<Span> = Vec.with_capacity<Span>(count)
+    let declared_total: u64 = 0
     let p: u64 = cd_offset
     for _ in 0..count {
         if p > eocd || eocd - p < 46u64 { return .Err("ZIP_TRUNCATED: central directory entry is incomplete") }
@@ -170,7 +200,9 @@ pub fn decode(data: [u8]) -> Result<Vec<Entry>, str> {
         let flags: u16 = std.bytes.load_u16_le(data, p + 8u64)
         if (flags & 0xf7ffu16) != 0u16 { return .Err("ZIP_UNSUPPORTED: entry flags are not supported") }
         let method: u16 = std.bytes.load_u16_le(data, p + 10u64)
-        if method != 0u16 { return .Err("ZIP_UNSUPPORTED: only stored (uncompressed) entries are supported") }
+        if method != 0u16 && method != 8u16 {
+            return .Err("ZIP_UNSUPPORTED: entry compression method is not supported")
+        }
         let crc: u32 = std.bytes.load_u32_le(data, p + 16u64)
         let csize: u64 = std.bytes.load_u32_le(data, p + 20u64).to_u64()
         let usize_: u64 = std.bytes.load_u32_le(data, p + 24u64).to_u64()
@@ -187,10 +219,16 @@ pub fn decode(data: [u8]) -> Result<Vec<Entry>, str> {
         let rec_len: u64 = 46u64 + nlen + xlen + clen
         if rec_len > eocd - p { return .Err("ZIP_TRUNCATED: central directory entry is incomplete") }
         if nlen == 0u64 || nlen > NAME_MAX { return .Err("ZIP_BAD_NAME: entry name is empty or unsafe") }
-        if csize != usize_ { return .Err("ZIP_SIZE_MISMATCH: stored entry sizes differ") }
         if csize > ENTRY_MAX || usize_ > ENTRY_MAX {
             return .Err("ZIP_TOO_LARGE: entry data exceeds the ZIP32 limit")
         }
+        if method == 0u16 && csize != usize_ {
+            return .Err("ZIP_SIZE_MISMATCH: stored entry sizes differ")
+        }
+        if usize_ > OUTPUT_MAX || usize_ > OUTPUT_MAX - declared_total {
+            return .Err("ZIP_TOO_LARGE: archive output exceeds the decompression limit")
+        }
+        declared_total += usize_
         let name_start: u64 = p + 46u64
         let name: str = try {
             std.text.from_utf8_slice(data[name_start..name_start + nlen])?
@@ -231,21 +269,52 @@ pub fn decode(data: [u8]) -> Result<Vec<Entry>, str> {
             return .Err("ZIP_TRUNCATED: entry data exceeds the entry area")
         }
         let payload_end: u64 = payload_start + csize
-        for j in 0..span_starts.len() {
-            if local < span_ends[j] && span_starts[j] < payload_end {
-                return .Err("ZIP_OVERLAP: entries overlap in the archive")
-            }
-        }
-        span_starts.push(local)
-        span_ends.push(payload_end)
-        let raw: [u8] = data[payload_start..payload_end]
-        if std.hash.crc32(raw) != crc {
-            return .Err("ZIP_CRC_MISMATCH: entry checksum does not match data")
-        }
-        let payload: Vec<u8> = Vec.with_capacity<u8>(csize)
-        payload.push_bytes(raw)
-        out.push(Entry { name: name, data: payload })
+        spans.push(Span { start: local, end: payload_end })
+        metas.push(Meta {
+            name: name,
+            method: method,
+            crc: crc,
+            csize: csize,
+            usize_: usize_,
+            payload_start: payload_start,
+            payload_end: payload_end,
+        })
     }
     if p != eocd { return .Err("ZIP_CORRUPT: central directory size mismatch") }
+    spans.sort_by(|a: Span, b: Span| -> std.Ordering {
+        if a.start < b.start { std.Ordering.Less }
+        else if a.start > b.start { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    for i in 1..spans.len() {
+        if spans[i].start < spans[i - 1u64].end {
+            return .Err("ZIP_OVERLAP: entries overlap in the archive")
+        }
+    }
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(metas.len())
+    for i in 0..metas.len() {
+        let raw: [u8] = data[metas[i].payload_start..metas[i].payload_end]
+        let payload: Vec<u8> = if metas[i].method == 0u16 {
+            let v: Vec<u8> = Vec.with_capacity<u8>(metas[i].csize)
+            v.push_bytes(raw)
+            v
+        } else {
+            let inflated: Vec<u8> = try {
+                std.compress.deflate.inflate_raw(raw, metas[i].usize_)?
+            } catch {
+                std.compress.deflate.Error.OutputTooLarge => return .Err("ZIP_SIZE_MISMATCH: deflated entry exceeds its declared size"),
+                std.compress.deflate.Error.Truncated => return .Err("ZIP_TRUNCATED: deflated entry is truncated"),
+                _ => return .Err("ZIP_CORRUPT: deflated entry is malformed"),
+            }
+            if inflated.len() != metas[i].usize_ {
+                return .Err("ZIP_SIZE_MISMATCH: deflated entry size differs from header")
+            }
+            inflated
+        }
+        if std.hash.crc32(payload.view_of()) != metas[i].crc {
+            return .Err("ZIP_CRC_MISMATCH: entry checksum does not match data")
+        }
+        out.push(Entry { name: metas[i].name.clone(), data: payload })
+    }
     .Ok(out)
 }

@@ -319,7 +319,35 @@ priv fn set_intent(mut bars: Vec<u64>, mut intents: Vec<str>, bar: u64, intent: 
     intents.push(intent.clone())
 }
 
-priv fn intents_json(bars: Vec<u64>, intents: Vec<str>) -> std.json.Value {
+priv fn js_array_index(key: str) -> Option<u64> {
+    if key.len() == 0 { return .None }
+    if key.len() > 1 && key.byte(0) == 48u8 { return .None }
+    match parse_digits(key) {
+        .Some(n) => if n <= 4294967294u64 { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn intents_json(mut bars: Vec<u64>, mut intents: Vec<str>) -> std.json.Value {
+    let n: u64 = bars.len()
+    let a: u64 = 1
+    while a < n {
+        let b: u64 = a
+        while b > 0 {
+            if bars[b - 1] > bars[b] {
+                let tmp_bar: u64 = bars[b - 1]
+                bars[b - 1] = bars[b]
+                bars[b] = tmp_bar
+                let tmp_intent: str = intents[b - 1].clone()
+                intents[b - 1] = intents[b].clone()
+                intents[b] = tmp_intent
+                b -= 1
+            } else {
+                break
+            }
+        }
+        a += 1
+    }
     let out = std.json.object()
     for i in 0..bars.len() {
         let key: str = "${bars[i]}"
@@ -359,7 +387,7 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
                 let intent: str = parse_intent_value(intent_opt, where)?
                 set_intent(mut bars, mut intents, bar_num, intent)
             }
-            .Ok(intents_json(bars, intents))
+            .Ok(intents_json(mut bars, mut intents))
         },
         .Object { keys, values } => {
             let n: u64 = std.num.min<u64>(keys.len(), values.len())
@@ -384,8 +412,36 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
             if ukeys.len() > MAX_INTENTS { return .Err("BAD_INTENT: sectionIntents accepts at most 256 bars") }
             let bars: Vec<u64> = []
             let intents: Vec<str> = []
+            let idx_values: Vec<u64> = []
+            let idx_pos: Vec<u64> = []
+            let rest_pos: Vec<u64> = []
             for i in 0..ukeys.len() {
                 let k: str = ukeys[i].clone()
+                match js_array_index(k) {
+                    .Some(idx) => {
+                        idx_values.push(idx)
+                        idx_pos.push(i)
+                        let a: u64 = idx_values.len() - 1
+                        let b: u64 = a
+                        while b > 0 {
+                            if idx_values[b - 1] > idx_values[b] {
+                                idx_values.swap(b - 1, b)
+                                idx_pos.swap(b - 1, b)
+                                b -= 1
+                            } else {
+                                break
+                            }
+                        }
+                    },
+                    .None => rest_pos.push(i),
+                }
+            }
+            let order: Vec<u64> = idx_pos
+            for p in rest_pos {
+                order.push(p)
+            }
+            for p in order {
+                let k: str = ukeys[p].clone()
                 let shown: str = quoted_str(k.clone())
                 let parsed: Option<u64> = parse_digits(k.clone())
                 let bar_num: u64 = match parsed {
@@ -395,10 +451,10 @@ priv fn parse_intents_value(value: std.json.Value) -> Result<std.json.Value, str
                     .None => return .Err("BAD_INTENT: sectionIntents bar ${shown} must be an integer >= 2 (a transition into that bar)"),
                 }
                 let where: str = "sectionIntents[${bar_num}]"
-                let intent: str = parse_intent_value(.Some(uvals[i].clone()), where)?
+                let intent: str = parse_intent_value(.Some(uvals[p].clone()), where)?
                 set_intent(mut bars, mut intents, bar_num, intent)
             }
-            .Ok(intents_json(bars, intents))
+            .Ok(intents_json(mut bars, mut intents))
         },
         _ => .Err("BAD_INTENT: sectionIntents must be an object like {\"21\":\"breakdown\"}"),
     }
