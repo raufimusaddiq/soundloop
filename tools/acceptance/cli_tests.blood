@@ -223,3 +223,34 @@ test "native-pinned-patch-identity" {
         }
     }
 }
+
+test "native-script-authority-retry-and-rejection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let created = run(home, ["create"])?
+        let session = created.get("session")?.encode()
+        let base = created.get("revision")?.encode()
+        assert created.get("revision")?.as_str() == .Some("b59fb763f997739f9fbfb543b4276fb003d86584c7b007d6e9d468187c037309")
+        let request = "{\"session\":$session,\"base\":$base,\"requestId\":\"own\",\"source\":\"return {bpm:score.bpm+2,session:'alien',base:'bogus',requestId:'other'}\"}"
+        let first = run(home, ["script", request.clone()])?
+        assert first.get("revision")?.as_str() == .Some("6ae02567236a0dded19c084f482107b7e308fc95ea900b57decf44ec63545fc1")
+        let retry = run(home, ["script", request])?
+        assert first == retry
+        let next = first.get("revision")?.encode()
+        for source in ["return []", "return {typo:1}", "throw Error('abort')"] {
+            let bad = "{\"session\":$session,\"base\":$next,\"requestId\":\"bad\",\"source\":${std.json.encode(source)}}"
+            let failure = command(home, ["script", bad], "")?
+            assert failure.status == std.sys.Exit.Code { code: 1 }
+            assert failure.stdout.is_empty()
+            assert std.json.Value.parse(failure.stderr)?.get("message")?.as_str().is_some()
+        }
+        let head = run(home, ["read", "{\"session\":$session}"])?
+        assert head.get("revision")? == first.get("revision")?
+        assert head.get("score")?.get("bpm")?.as_u64() == .Some(130)
+        let listing = run(home, ["list"])?
+        assert listing.len() == 1
+        assert listing.at(0)?.encode() == session
+    }
+}
