@@ -29,6 +29,8 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 - Audio must match legacy within 1e-6 per sample. Do not loosen the tolerance.
 - Test the hard case: audible audio, real note details, and the path a user takes through the tool, not only the inner function.
 - Measure time and peak memory beside legacy when you change rendering or loading.
+- Native must use no more CPU time and no more peak memory than legacy on the same work. Name every case that does; it is unfinished, not an accepted gap.
+- Check `origin/main` for new legacy changes before calling a feature complete, and port what changed.
 - Keep test audio short and synthetic. Never play sound, and never load plugins installed on the machine.
 - Finish with `blood test`, `blood check` and `blood lint`, with no lint warnings.
 
