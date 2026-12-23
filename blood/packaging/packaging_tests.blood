@@ -1,0 +1,174 @@
+namespace packaging_tests
+
+priv fn parse(text: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn fixture_score() -> std.json.Value {
+    parse(r####"
+{"version":1,"bpm":100,
+ "tempoMap":[{"atTick":0,"bpm":100},{"atTick":7680,"bpm":140,"curve":"linear"}],
+ "meterMap":[{"atTick":0,"numerator":4,"denominator":4},{"atTick":15360,"numerator":3,"denominator":4}],
+ "sections":[{"id":"a","name":"Intro <&> \"one\"","role":"intro","startBar":1},{"role":"chorus","startBar":3}],
+ "patterns":[{"id":"lead","length":3840,"notes":[{"id":"n1","at":0,"duration":960,"pitch":72,"velocity":100},{"id":"n2","at":960,"duration":480,"pitch":74,"velocity":64}]}],
+ "tracks":[
+  {"id":"lead","name":"Lead <1> & \"x\"","output":"busA","gainDb":-3,"pan":0.25,"clips":[{"pattern":"lead","at":0,"repeats":2,"transpose":0}]},
+  {"id":"direct","name":"Direct","clips":[{"pattern":"lead","at":3840,"repeats":1,"transpose":12}]}
+ ],
+ "buses":[{"id":"busA","name":"Bus & <A>","output":"premaster","gainDb":1}],
+ "returns":[{"id":"verb","output":"premaster","gainDb":-2}],
+ "devices":[{"id":"rv","type":"stock.reverb","params":{}},{"id":"syn","type":"stock.synth","params":{}}],
+ "chains":[{"id":"c1","owner":"verb","order":["rv"]},{"id":"c2","owner":"lead","order":["syn"]}],
+ "sends":[{"id":"s1","from":"lead","to":"verb","tap":"postFader","gainDb":-9}],
+ "automation":[
+  {"id":"cc1","target":{"kind":"track","id":"lead","parameter":"cc1"},"unit":"cc","curve":"linear","points":[{"tick":0,"value":0},{"tick":1920,"value":127}]},
+  {"id":"pb","target":{"kind":"track","id":"lead","parameter":"pitchBend"},"unit":"semitones","curve":"linear","points":[{"tick":0,"value":0},{"tick":480,"value":2}]},
+  {"id":"gain","target":{"kind":"track","id":"lead","parameter":"gainDb"},"unit":"dB","curve":"linear","points":[{"tick":0,"value":-6},{"tick":3840,"value":0}]},
+  {"id":"send","target":{"kind":"send","id":"s1","parameter":"gainDb"},"unit":"dB","curve":"linear","points":[{"tick":0,"value":-20},{"tick":960,"value":-9}]},
+  {"id":"dev","device":"rv","parameter":"mix","unit":"normalized","curve":"linear","points":[{"tick":0,"value":0},{"tick":960,"value":1}]}
+ ]
+}
+"####)
+}
+
+priv fn fixture_args() -> std.json.Value {
+    parse("{\"title\":\"T & <title>\",\"artist\":\"Me\",\"revision\":\"r1\",\"comment\":\"CC BY\"}")
+}
+
+priv fn export(score: std.json.Value, args: std.json.Value) -> Vec<u8> needs { std.test.Asserts } {
+    match packaging.dawproject(score, args) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            Vec.new()
+        }
+    }
+}
+
+priv fn err_of(score: std.json.Value, args: std.json.Value) -> str {
+    match packaging.dawproject(score, args) {
+        .Ok(_) => "OK",
+        .Err(e) => e,
+    }
+}
+
+priv fn entries_of(bytes: Vec<u8>) -> Vec<nativezip.Entry> needs { std.test.Asserts } {
+    match nativezip.decode(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            Vec.new()
+        }
+    }
+}
+
+priv fn entry_text(entries: Vec<nativezip.Entry>, name: str) -> str {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return std.text.from_utf8_lossy(entries[i].data.view_of())
+        }
+    }
+    ""
+}
+
+test "native-dawproject-zip-metadata-notes-and-project" {
+    let bytes = export(fixture_score(), fixture_args())
+    assert bytes.len() > 0u64
+    let entries = entries_of(bytes)
+    assert entries.len() == 2u64
+    assert entries[0].name == "metadata.xml"
+    assert entries[1].name == "project.xml"
+    let meta = entry_text(entries, "metadata.xml")
+    let project = entry_text(entries, "project.xml")
+    assert meta.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MetaData>")
+    assert meta.contains("<Title>T &amp; &lt;title&gt;</Title>")
+    assert meta.contains("<Artist>Me</Artist>")
+    assert meta.contains("<Comment>Exported by Soundloop; revision r1; CC BY</Comment>")
+    assert project.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Project version=\"1.0\">")
+    assert project.contains("<Application name=\"Soundloop\" version=\"1.0\"/>")
+    assert project.contains("<Tempo id=\"id")
+    assert project.contains("unit=\"bpm\" min=\"30\" max=\"300\" value=\"100\"/>")
+    assert project.contains("numerator=\"4\" denominator=\"4\"/>")
+    assert project.contains("name=\"Lead &lt;1&gt; &amp; &quot;x&quot;\"")
+    assert project.contains("name=\"Bus &amp; &lt;A&gt;\"")
+    assert project.contains("<Marker time=\"0\" name=\"Intro &lt;&amp;&gt; &quot;one&quot;\" comment=\"intro\"/>")
+    assert project.contains("<Marker time=\"8\" name=\"chorus 2\" comment=\"chorus\"/>")
+    assert project.contains("<RealPoint time=\"0\" value=\"100\" interpolation=\"hold\"/>")
+    assert project.contains("<RealPoint time=\"8\" value=\"140\" interpolation=\"linear\"/>")
+    assert project.contains("<TimeSignaturePoint time=\"16\" numerator=\"3\" denominator=\"4\"/>")
+    assert project.contains("<Clip time=\"0\" duration=\"8\" name=\"lead\">")
+    assert project.contains("<Clip time=\"4\" duration=\"4\" name=\"lead\">")
+    assert project.contains("<Note time=\"0\" duration=\"1\" channel=\"0\" key=\"72\" vel=\"0.787401575\" rel=\"0.5\"/>")
+    assert project.contains("<Note time=\"0\" duration=\"1\" channel=\"1\" key=\"84\" vel=\"0.787401575\" rel=\"0.5\"/>")
+    assert std.text.count(project, "<Note ") == 6u64
+    assert project.contains("<Channel id=\"id3\" role=\"submix\" audioChannels=\"2\" destination=\"id1\" solo=\"false\">")
+    assert project.contains("<Channel id=\"id7\" role=\"regular\" audioChannels=\"2\" destination=\"id3\" solo=\"false\">")
+    assert project.contains("<Channel id=\"id9\" role=\"regular\" audioChannels=\"2\" destination=\"id1\" solo=\"false\">")
+    assert project.contains("<Send id=\"id20\" destination=\"id5\" type=\"post\" unit=\"linear\" min=\"0\" max=\"4\" value=\"0.354813389\" name=\"s1\"/>")
+    assert project.contains("deviceRole=\"instrument\" deviceName=\"stock.synth\"")
+    assert project.contains("deviceRole=\"audioFX\" deviceName=\"stock.reverb\"")
+    assert project.contains("<Target expression=\"channelController\" controller=\"1\"/>")
+    assert project.contains("<Target expression=\"pitchBend\"/>")
+    assert project.contains("<Target parameter=\"id16\"/>")
+    assert project.contains("<Target parameter=\"id20\"/>")
+    assert project.contains("contentType=\"tracks\"")
+    assert std.text.count(project, "<Track ") == 5u64
+}
+
+test "native-dawproject-deterministic-bytes" {
+    let a = export(fixture_score(), fixture_args())
+    let b = export(fixture_score(), fixture_args())
+    assert a == b
+}
+
+test "native-dawproject-eased-controller-sampling" {
+    let score = parse(r####"
+{"version":1,"bpm":120,
+ "patterns":[{"id":"p","length":960,"notes":[{"id":"n","at":0,"duration":480,"pitch":60,"velocity":100}]}],
+ "tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],
+ "automation":[{"id":"cc11","target":{"kind":"track","id":"t","parameter":"cc11"},"unit":"cc","curve":"scurve","points":[{"tick":0,"value":127},{"tick":960,"value":0}]}]
+}
+"####)
+    let bytes = export(score, parse("{}"))
+    let entries = entries_of(bytes)
+    let project = entry_text(entries, "project.xml")
+    assert project.contains("<Target expression=\"channelController\" controller=\"11\"/>")
+    assert std.text.count(project, "<RealPoint ") == 18u64
+    assert project.contains("<RealPoint time=\"0\" value=\"1\" interpolation=\"linear\"/>")
+    assert project.contains("<RealPoint time=\"1\" value=\"0\" interpolation=\"linear\"/>")
+    let step_score = parse(r####"
+{"version":1,"bpm":120,
+ "patterns":[{"id":"p","length":960,"notes":[{"id":"n","at":0,"duration":480,"pitch":60,"velocity":100}]}],
+ "tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],
+ "automation":[{"id":"cc64","target":{"kind":"track","id":"t","parameter":"cc64"},"unit":"cc","curve":"step","points":[{"tick":0,"value":127},{"tick":1920,"value":0}]}]
+}
+"####)
+    let step_project = entry_text(entries_of(export(step_score, parse("{}"))), "project.xml")
+    assert std.text.count(step_project, "<RealPoint ") == 3u64
+    assert step_project.contains("<RealPoint time=\"0\" value=\"1\" interpolation=\"hold\"/>")
+    assert step_project.contains("<RealPoint time=\"2\" value=\"0\" interpolation=\"hold\"/>")
+}
+
+test "native-dawproject-defaults-and-errors" {
+    let minimal = parse(r####"
+{"version":1,"bpm":120,
+ "patterns":[{"id":"p","length":960,"notes":[{"id":"n","at":0,"duration":480,"pitch":60,"velocity":100}]}],
+ "tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]
+}
+"####)
+    let bytes = export(minimal, parse("null"))
+    let entries = entries_of(bytes)
+    let meta = entry_text(entries, "metadata.xml")
+    assert meta.contains("<Title>Soundloop project</Title>")
+    assert meta.contains("<Artist>Soundloop</Artist>")
+    assert meta.contains("<Comment>Exported by Soundloop</Comment>")
+    let bad_score = parse("{\"version\":1,\"bpm\":10,\"patterns\":[],\"tracks\":[]}")
+    assert err_of(bad_score, parse("{}")).contains("INVALID_SCORE")
+    assert err_of(minimal, parse("{\"bogus\":1}")).contains("UNSUPPORTED_ARGUMENT")
+    assert err_of(minimal, parse("{\"includeStems\":true}")).contains("STEMS_UNSUPPORTED")
+    assert err_of(minimal, parse("{\"title\":5}")).contains("INVALID_ARGUMENT")
+}

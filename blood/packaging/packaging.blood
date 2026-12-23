@@ -1,0 +1,1285 @@
+namespace packaging
+
+priv struct Bad { msg: str }
+
+priv const PPQ: u64 = 960
+priv const CONTROL_STEP: u64 = 60
+priv const MAX_TICK: u64 = 0x0fff_ffff
+
+priv const PALETTE: [str; 10] = [
+    "#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4",
+    "#46f0f0", "#f032e6", "#bcf60c", "#008080", "#9a6324",
+]
+
+@derive(Copy)
+priv struct IdGen {
+    next: u64,
+}
+
+@derive(Copy)
+priv struct NoteData {
+    at: u64,
+    duration: u64,
+    pitch: i64,
+    velocity: u64,
+}
+
+priv struct PatternData {
+    id: str,
+    length: u64,
+    notes: Vec<NoteData>,
+}
+
+priv struct ClipData {
+    pattern: str,
+    at: u64,
+    repeats: u64,
+    transpose: i64,
+}
+
+priv struct Node {
+    id: str,
+    name: str,
+    kind: u8,
+    output: Option<str>,
+    gain_db: f64,
+    pan: f64,
+    mute: bool,
+    solo: bool,
+    clips: Vec<ClipData>,
+    track_pos: u64,
+}
+
+priv struct Send {
+    id: str,
+    from: str,
+    to: str,
+    post: bool,
+    gain_db: f64,
+}
+
+priv struct Device {
+    id: str,
+    typ: str,
+}
+
+priv struct Chain {
+    owner: str,
+    order: Vec<str>,
+}
+
+@derive(Copy)
+priv struct LanePoint {
+    tick: u64,
+    value: f64,
+}
+
+priv struct Lane {
+    has_target: bool,
+    kind: str,
+    target_id: str,
+    parameter: str,
+    unit: str,
+    curve: str,
+    points: Vec<LanePoint>,
+}
+
+priv struct Section {
+    name: Option<str>,
+    id: Option<str>,
+    role: str,
+    start_bar: u64,
+}
+
+priv struct Ctx {
+    nodes: Vec<Node>,
+    patterns: Vec<PatternData>,
+    pattern_index: Map<str, u64>,
+    devices: Vec<Device>,
+    chains: Vec<Chain>,
+    sends: Vec<Send>,
+    lanes: Vec<Lane>,
+    sections: Vec<Section>,
+    track_ids: Map<str, str>,
+    channel_ids: Map<str, str>,
+    vol_ids: Map<str, str>,
+    pan_ids: Map<str, str>,
+    send_ids: Map<str, str>,
+    master_track: str,
+    master_channel: str,
+    gen: IdGen,
+}
+
+priv fn esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn dec_u64(x: u64) -> str {
+    let s: str = ""
+    s.push_u64(x)
+    s
+}
+
+priv fn js_num(x: f64) -> str {
+    if !std.f64.is_finite(x) {
+        return "0"
+    }
+    let raw: str = std.text.fmt_f64_fixed(x, 9u64)
+    let end: u64 = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '0' {
+        end -= 1u64
+    }
+    if end > 0u64 && raw.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    let out: str = raw[0..end].clone()
+    if out == "-0" || out == "" {
+        return "0"
+    }
+    out
+}
+
+priv fn attr(mut a: str, key: str, value: str) {
+    a.push(" ")
+    a.push(key)
+    a.push("=\"")
+    a.push(esc(value))
+    a.push("\"")
+}
+
+priv fn attr_u64(mut a: str, key: str, value: u64) {
+    attr(mut a, key, dec_u64(value))
+}
+
+priv fn attr_i64(mut a: str, key: str, value: i64) {
+    let s: str = ""
+    s.push_i64(value)
+    attr(mut a, key, s)
+}
+
+priv fn attr_num(mut a: str, key: str, value: f64) {
+    attr(mut a, key, js_num(value))
+}
+
+priv fn attr_bool(mut a: str, key: str, value: bool) {
+    attr(mut a, key, if value { "true" } else { "false" })
+}
+
+priv fn push_indented(mut out: str, k: str) {
+    let lines = k.split("\n")
+    for i in 0..lines.len() {
+        out.push("  ")
+        out.push(lines[i].clone())
+        if i + 1 < lines.len() {
+            out.push("\n")
+        }
+    }
+}
+
+priv fn el(name: str, attrs: str, kids: Vec<str>) -> str {
+    let out: str = ""
+    out.push("<")
+    out.push(name)
+    out.push(attrs)
+    if kids.len() == 0 {
+        out.push("/>")
+        return out
+    }
+    out.push(">\n")
+    for i in 0..kids.len() {
+        let k: str = kids[i].clone()
+        push_indented(mut out, k)
+        out.push("\n")
+    }
+    out.push("</")
+    out.push(name)
+    out.push(">")
+    out
+}
+
+priv fn text_el(name: str, body: str) -> str {
+    "<${name}>${esc(body)}</${name}>"
+}
+
+priv fn xml_doc(body: str) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push(body)
+    out.push("\n")
+    out
+}
+
+priv fn get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn req_str_field(v: std.json.Value, key: str, label: str) -> str fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be a string" },
+        },
+        .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} is required" },
+    }
+}
+
+priv fn opt_str_field(v: std.json.Value, key: str, label: str) -> Option<str> fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => if x.is_null() {
+            .None
+        } else {
+            match x.as_str() {
+                .Some(s) => .Some(s),
+                .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be a string" },
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn req_f64_field(v: std.json.Value, key: str, label: str) -> f64 fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => match x.as_f64() {
+            .Some(f) => if std.f64.is_finite(f) {
+                f
+            } else {
+                fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be a finite number" }
+            },
+            .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be a number" },
+        },
+        .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} is required" },
+    }
+}
+
+priv fn opt_f64_field(v: std.json.Value, key: str, def: f64, label: str) -> f64 fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => if x.is_null() {
+            def
+        } else {
+            match x.as_f64() {
+                .Some(f) => if std.f64.is_finite(f) {
+                    f
+                } else {
+                    fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be a finite number" }
+                },
+                .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be a number" },
+            }
+        },
+        .None => def,
+    }
+}
+
+priv fn opt_bool_field(v: std.json.Value, key: str, def: bool, label: str) -> bool fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => if x.is_null() {
+            def
+        } else {
+            match x.as_bool() {
+                .Some(b) => b,
+                .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be a boolean" },
+            }
+        },
+        .None => def,
+    }
+}
+
+priv fn req_uint_field(v: std.json.Value, key: str, min: u64, max: u64, label: str) -> u64 fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => match x.as_f64() {
+            .Some(f) => {
+                if !std.f64.is_finite(f) || std.f64.trunc(f) != f || f < min.to_f64() || f > max.to_f64() {
+                    fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be an integer in ${min}..${max}" }
+                }
+                f.to_u64()
+            },
+            .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be an integer in ${min}..${max}" },
+        },
+        .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} is required" },
+    }
+}
+
+priv fn req_int_field(v: std.json.Value, key: str, min: i64, max: i64, label: str) -> i64 fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => match x.as_f64() {
+            .Some(f) => {
+                if !std.f64.is_finite(f) || std.f64.trunc(f) != f || f < min.to_f64() || f > max.to_f64() {
+                    fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be an integer in ${min}..${max}" }
+                }
+                f.to_i64()
+            },
+            .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be an integer in ${min}..${max}" },
+        },
+        .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} is required" },
+    }
+}
+
+priv fn opt_int_field(v: std.json.Value, key: str, def: i64, min: i64, max: i64, label: str) -> i64 fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => if x.is_null() {
+            def
+        } else {
+            match x.as_f64() {
+                .Some(f) => {
+                    if !std.f64.is_finite(f) || std.f64.trunc(f) != f || f < min.to_f64() || f > max.to_f64() {
+                        fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be an integer in ${min}..${max}" }
+                    }
+                    f.to_i64()
+                },
+                .None => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be an integer in ${min}..${max}" },
+            }
+        },
+        .None => def,
+    }
+}
+
+priv fn list_field(v: std.json.Value, key: str, label: str) -> Vec<std.json.Value> fails { Bad } {
+    match get_opt(v, key) {
+        .Some(x) => if x.is_null() {
+            []
+        } else {
+            match x {
+                .List { items } => {
+                    let out: Vec<std.json.Value> = []
+                    for i in 0..items.len() {
+                        out.push(items[i].clone())
+                    }
+                    out
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail Bad { msg: "INVALID_SCORE: ${label}.${key} must be an array" },
+            }
+        },
+        .None => [],
+    }
+}
+
+priv fn value_str(v: std.json.Value, label: str) -> str fails { Bad } {
+    match v.as_str() {
+        .Some(s) => s,
+        .None => fail Bad { msg: "INVALID_SCORE: ${label} must be a string" },
+    }
+}
+
+priv fn parse_ctx(score: std.json.Value) -> Ctx fails { Bad } {
+    let patterns: Vec<PatternData> = []
+    let pattern_index: Map<str, u64> = Map.new()
+    let prows = list_field(score, "patterns", "score")?
+    for i in 0..prows.len() {
+        let row = prows[i]
+        let label = "patterns[${i}]"
+        let id = req_str_field(row, "id", label)?
+        let length = req_uint_field(row, "length", 1u64, MAX_TICK, label)?
+        let notes: Vec<NoteData> = []
+        let nrows = list_field(row, "notes", label)?
+        for j in 0..nrows.len() {
+            let nr = nrows[j]
+            let nl = "${label}.notes[${j}]"
+            notes.push(NoteData {
+                at: req_uint_field(nr, "at", 0u64, MAX_TICK, nl)?
+                duration: req_uint_field(nr, "duration", 1u64, MAX_TICK, nl)?
+                pitch: req_int_field(nr, "pitch", 0i64, 127i64, nl)?
+                velocity: req_uint_field(nr, "velocity", 1u64, 127u64, nl)?
+            })
+        }
+        pattern_index.insert(id.clone(), patterns.len())
+        patterns.push(PatternData { id, length, notes })
+    }
+
+    let nodes: Vec<Node> = []
+    let bus_rows = list_field(score, "buses", "score")?
+    for i in 0..bus_rows.len() {
+        let row = bus_rows[i]
+        let label = "buses[${i}]"
+        let id = req_str_field(row, "id", label)?
+        let name = opt_str_field(row, "name", label)? ?? id.clone()
+        nodes.push(Node {
+            id: id.clone(),
+            name,
+            kind: 1u8,
+            output: opt_str_field(row, "output", label)?
+            gain_db: opt_f64_field(row, "gainDb", 0.0, label)?
+            pan: opt_f64_field(row, "pan", 0.0, label)?
+            mute: false,
+            solo: false,
+            clips: [],
+            track_pos: 0u64,
+        })
+    }
+    let ret_rows = list_field(score, "returns", "score")?
+    for i in 0..ret_rows.len() {
+        let row = ret_rows[i]
+        let label = "returns[${i}]"
+        let id = req_str_field(row, "id", label)?
+        nodes.push(Node {
+            id: id.clone(),
+            name: id.clone(),
+            kind: 2u8,
+            output: opt_str_field(row, "output", label)?
+            gain_db: opt_f64_field(row, "gainDb", 0.0, label)?
+            pan: opt_f64_field(row, "pan", 0.0, label)?
+            mute: false,
+            solo: false,
+            clips: [],
+            track_pos: 0u64,
+        })
+    }
+    let track_rows = list_field(score, "tracks", "score")?
+    for i in 0..track_rows.len() {
+        let row = track_rows[i]
+        let label = "tracks[${i}]"
+        let id = req_str_field(row, "id", label)?
+        let name = req_str_field(row, "name", label)?
+        let clips: Vec<ClipData> = []
+        let crows = list_field(row, "clips", label)?
+        for j in 0..crows.len() {
+            let cr = crows[j]
+            let cl = "${label}.clips[${j}]"
+            clips.push(ClipData {
+                pattern: req_str_field(cr, "pattern", cl)?
+                at: req_uint_field(cr, "at", 0u64, MAX_TICK, cl)?
+                repeats: req_uint_field(cr, "repeats", 1u64, MAX_TICK, cl)?
+                transpose: opt_int_field(cr, "transpose", 0i64, -127i64, 127i64, cl)?
+            })
+        }
+        nodes.push(Node {
+            id: id.clone(),
+            name,
+            kind: 0u8,
+            output: opt_str_field(row, "output", label)?
+            gain_db: opt_f64_field(row, "gainDb", 0.0, label)?
+            pan: opt_f64_field(row, "pan", 0.0, label)?
+            mute: opt_bool_field(row, "mute", false, label)?
+            solo: opt_bool_field(row, "solo", false, label)?
+            clips,
+            track_pos: i,
+        })
+    }
+
+    let devices: Vec<Device> = []
+    let drow = list_field(score, "devices", "score")?
+    for i in 0..drow.len() {
+        let row = drow[i]
+        let label = "devices[${i}]"
+        devices.push(Device { id: req_str_field(row, "id", label)?, typ: req_str_field(row, "type", label)? })
+    }
+
+    let chains: Vec<Chain> = []
+    let chrow = list_field(score, "chains", "score")?
+    for i in 0..chrow.len() {
+        let row = chrow[i]
+        let label = "chains[${i}]"
+        let owner = req_str_field(row, "owner", label)?
+        let order: Vec<str> = []
+        let orders = list_field(row, "order", label)?
+        for j in 0..orders.len() {
+            order.push(value_str(orders[j], "${label}.order[${j}]")?)
+        }
+        chains.push(Chain { owner, order })
+    }
+
+    let sends: Vec<Send> = []
+    let srows = list_field(score, "sends", "score")?
+    for i in 0..srows.len() {
+        let row = srows[i]
+        let label = "sends[${i}]"
+        let tap = req_str_field(row, "tap", label)?
+        if tap != "postFader" && tap != "postInsert" {
+            fail Bad { msg: "INVALID_SCORE: ${label}.tap must be \"postFader\" or \"postInsert\"" }
+        }
+        sends.push(Send {
+            id: req_str_field(row, "id", label)?
+            from: req_str_field(row, "from", label)?
+            to: req_str_field(row, "to", label)?
+            post: tap == "postFader",
+            gain_db: req_f64_field(row, "gainDb", label)?
+        })
+    }
+
+    let lanes: Vec<Lane> = []
+    let lrows = list_field(score, "automation", "score")?
+    for i in 0..lrows.len() {
+        let row = lrows[i]
+        let label = "automation[${i}]"
+        let has_target = false
+        let kind: str = ""
+        let target_id: str = ""
+        let parameter: str = ""
+        match get_opt(row, "target") {
+            .Some(tv) => if !tv.is_null() {
+                has_target = true
+                kind = opt_str_field(tv, "kind", "${label}.target")? ?? ""
+                target_id = opt_str_field(tv, "id", "${label}.target")? ?? ""
+                parameter = opt_str_field(tv, "parameter", "${label}.target")? ?? ""
+            },
+            .None => {},
+        }
+        let unit = opt_str_field(row, "unit", label)? ?? ""
+        let curve = opt_str_field(row, "curve", label)? ?? ""
+        let points: Vec<LanePoint> = []
+        let prows2 = list_field(row, "points", label)?
+        for j in 0..prows2.len() {
+            let p = prows2[j]
+            let pl = "${label}.points[${j}]"
+            points.push(LanePoint {
+                tick: req_uint_field(p, "tick", 0u64, MAX_TICK, pl)?
+                value: req_f64_field(p, "value", pl)?
+            })
+        }
+        lanes.push(Lane {
+            has_target,
+            kind,
+            target_id,
+            parameter,
+            unit,
+            curve,
+            points,
+        })
+    }
+
+    let sections: Vec<Section> = []
+    let secrows = list_field(score, "sections", "score")?
+    for i in 0..secrows.len() {
+        let row = secrows[i]
+        let label = "sections[${i}]"
+        sections.push(Section {
+            name: opt_str_field(row, "name", label)?
+            id: opt_str_field(row, "id", label)?
+            role: req_str_field(row, "role", label)?
+            start_bar: req_uint_field(row, "startBar", 1u64, MAX_TICK, label)?
+        })
+    }
+
+    Ctx {
+        nodes,
+        patterns,
+        pattern_index,
+        devices,
+        chains,
+        sends,
+        lanes,
+        sections,
+        track_ids: Map.new<str, str>(),
+        channel_ids: Map.new<str, str>(),
+        vol_ids: Map.new<str, str>(),
+        pan_ids: Map.new<str, str>(),
+        send_ids: Map.new<str, str>(),
+        master_track: "",
+        master_channel: "",
+        gen: IdGen { next: 0u64 },
+    }
+}
+
+priv fn nid(mut c: Ctx) -> str {
+    let s: str = "id"
+    s.push_u64(c.gen.next)
+    c.gen.next += 1u64
+    s
+}
+
+priv fn map_str(m: Map<str, str>, key: str, fallback: str) -> str {
+    match m.lookup_str(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn beats(tick: u64) -> f64 {
+    tick.to_f64() / PPQ.to_f64()
+}
+
+priv fn db(x: f64) -> f64 {
+    std.f64.pow(10.0, x / 20.0)
+}
+
+priv fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn kind_name(k: u8) -> str {
+    if k == 0u8 {
+        "track"
+    } else if k == 1u8 {
+        "bus"
+    } else {
+        "return"
+    }
+}
+
+priv fn is_instrument(typ: str) -> bool {
+    typ == "stock.synth" || typ == "stock.drum" || typ == "stock.sampler" || typ == "stock.multisampler" || typ == "dsl" || typ == "clap" || typ == "plugin"
+}
+
+priv fn is_control(p: str) -> bool {
+    p == "cc1" || p == "cc11" || p == "cc64" || p == "pitchBend"
+}
+
+priv fn control_min(p: str) -> f64 {
+    if p == "pitchBend" {
+        -12.0
+    } else {
+        0.0
+    }
+}
+
+priv fn control_max(p: str) -> f64 {
+    if p == "pitchBend" {
+        12.0
+    } else {
+        127.0
+    }
+}
+
+priv fn control_value(p: str, unit: str, v: f64) -> f64 {
+    let lo = control_min(p)
+    let hi = control_max(p)
+    if unit == "normalized" {
+        lo + v * (hi - lo)
+    } else {
+        v
+    }
+}
+
+priv fn range_of(unit: str, v: f64, lo: f64, hi: f64) -> f64 {
+    if unit == "normalized" {
+        lo + v * (hi - lo)
+    } else {
+        v
+    }
+}
+
+priv fn curve_u(curve: str, t: f64) -> f64 {
+    if curve == "scurve" {
+        t * t * (3.0 - 2.0 * t)
+    } else if curve == "exp" {
+        (std.f64.exp(4.0 * t) - 1.0) / (std.f64.exp(4.0) - 1.0)
+    } else if curve == "log" {
+        std.f64.log1p(15.0 * t) / std.f64.ln(16.0)
+    } else {
+        t
+    }
+}
+
+priv fn lane_at(lane: Lane, tick: u64) -> f64 {
+    let pts = lane.points
+    let k: u64 = 0u64
+    while k + 1u64 < pts.len() && pts[k + 1u64].tick <= tick {
+        k += 1u64
+    }
+    let a = pts[k]
+    if k + 1u64 >= pts.len() || tick <= a.tick || lane.curve == "step" || lane.curve == "hold" {
+        return a.value
+    }
+    let b = pts[k + 1u64]
+    let t = (tick - a.tick).to_f64() / (b.tick - a.tick).to_f64()
+    a.value + (b.value - a.value) * curve_u(lane.curve, t)
+}
+
+priv fn map_lane_value(mode: u8, parameter: str, unit: str, v: f64) -> f64 {
+    if mode == 0u8 {
+        let lo = control_min(parameter)
+        let hi = control_max(parameter)
+        clamp(control_value(parameter, unit, v), lo, hi) / 127.0
+    } else if mode == 1u8 {
+        let lo = control_min(parameter)
+        let hi = control_max(parameter)
+        clamp(control_value(parameter, unit, v), lo, hi)
+    } else if mode == 2u8 {
+        db(range_of(unit, v, -96.0, 24.0))
+    } else {
+        (range_of(unit, v, -1.0, 1.0) + 1.0) / 2.0
+    }
+}
+
+priv fn dest(c: Ctx, output: Option<str>) -> str {
+    let key: str = match output {
+        .Some(o) => o,
+        .None => "premaster",
+    }
+    match c.channel_ids.lookup_str(key) {
+        .Some(v) => v,
+        .None => c.master_channel.clone(),
+    }
+}
+
+priv fn devices_el(mut c: Ctx, key: str) -> Option<str> {
+    let kids: Vec<str> = []
+    for ci in 0..c.chains.len() {
+        let chain = c.chains[ci]
+        let applies = if key == "master" {
+            chain.owner == "premaster" || chain.owner == "master"
+        } else {
+            chain.owner == key
+        }
+        if applies {
+            for oi in 0..chain.order.len() {
+                let did = chain.order[oi]
+                let found = false
+                for di in 0..c.devices.len() {
+                    if c.devices[di].id == did {
+                        let d = c.devices[di]
+                        let a: str = ""
+                        attr(mut a, "deviceRole", if is_instrument(d.typ) { "instrument" } else { "audioFX" })
+                        attr(mut a, "deviceName", d.typ)
+                        attr(mut a, "name", d.id)
+                        attr_bool(mut a, "loaded", true)
+                        attr(mut a, "id", nid(mut c))
+                        kids.push(el("BuiltinDevice", a, []))
+                        found = true
+                    }
+                }
+                if !found {
+                    continue
+                }
+            }
+        }
+    }
+    if kids.len() == 0 {
+        .None
+    } else {
+        .Some(el("Devices", "", kids))
+    }
+}
+
+priv fn channel_el(mut c: Ctx, key: str, role: str, gain_db: f64, pan: f64, mute: bool, solo: bool, output: Option<str>) -> str {
+    let kids: Vec<str> = []
+    match devices_el(mut c, key) {
+        .Some(x) => kids.push(x),
+        .None => {},
+    }
+    let ma: str = ""
+    attr_bool(mut ma, "value", mute)
+    kids.push(el("Mute", ma, []))
+    let pa: str = ""
+    attr(mut pa, "id", map_str(c.pan_ids, key, ""))
+    attr(mut pa, "unit", "normalized")
+    attr_u64(mut pa, "min", 0u64)
+    attr_u64(mut pa, "max", 1u64)
+    attr_num(mut pa, "value", (clamp(pan, -1.0, 1.0) + 1.0) / 2.0)
+    kids.push(el("Pan", pa, []))
+    let send_kids: Vec<str> = []
+    for si in 0..c.sends.len() {
+        let s = c.sends[si]
+        if s.from == key {
+            let sa: str = ""
+            attr(mut sa, "id", map_str(c.send_ids, s.id, ""))
+            attr(mut sa, "destination", dest(c, .Some(s.to.clone())))
+            attr(mut sa, "type", if s.post { "post" } else { "pre" })
+            attr(mut sa, "unit", "linear")
+            attr_u64(mut sa, "min", 0u64)
+            attr_u64(mut sa, "max", 4u64)
+            attr_num(mut sa, "value", db(s.gain_db))
+            attr(mut sa, "name", s.id)
+            send_kids.push(el("Send", sa, []))
+        }
+    }
+    if send_kids.len() > 0 {
+        kids.push(el("Sends", "", send_kids))
+    }
+    let gain = db(gain_db)
+    let va: str = ""
+    attr(mut va, "id", map_str(c.vol_ids, key, ""))
+    attr(mut va, "unit", "linear")
+    attr_u64(mut va, "min", 0u64)
+    attr_num(mut va, "max", std.f64.max(4.0, gain))
+    attr_num(mut va, "value", gain)
+    kids.push(el("Volume", va, []))
+    let ca: str = ""
+    attr(mut ca, "id", map_str(c.channel_ids, key, ""))
+    attr(mut ca, "role", role)
+    attr_u64(mut ca, "audioChannels", 2u64)
+    if role != "master" {
+        attr(mut ca, "destination", dest(c, output))
+    }
+    attr_bool(mut ca, "solo", solo)
+    el("Channel", ca, kids)
+}
+
+priv fn has_kids(c: Ctx, bus_id: str) -> bool {
+    for i in 0..c.nodes.len() {
+        let y = c.nodes[i]
+        if y.kind != 2u8 {
+            match y.output {
+                .Some(o) => if o == bus_id {
+                    return true
+                },
+                .None => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn root_of(c: Ctx, ni: u64) -> bool {
+    let x = c.nodes[ni]
+    if x.kind == 2u8 {
+        return true
+    }
+    match x.output {
+        .None => true,
+        .Some(o) => {
+            if o == "premaster" || o == "master" {
+                return true
+            }
+            for j in 0..c.nodes.len() {
+                let b = c.nodes[j]
+                if b.kind == 1u8 && b.id == o {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn track_el(mut c: Ctx, ni: u64) -> str {
+    let x = c.nodes[ni]
+    let role = if x.kind == 0u8 {
+        "regular"
+    } else if x.kind == 1u8 {
+        "submix"
+    } else {
+        "effect"
+    }
+    let kids: Vec<str> = []
+    kids.push(channel_el(mut c, x.id.clone(), role, x.gain_db, x.pan, x.mute, x.solo, x.output.clone()))
+    if x.kind == 1u8 {
+        for j in 0..c.nodes.len() {
+            let y = c.nodes[j]
+            if y.kind != 2u8 {
+                match y.output {
+                    .Some(o) => if o == x.id {
+                        kids.push(track_el(mut c, j))
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    let a: str = ""
+    attr(mut a, "id", map_str(c.track_ids, x.id, ""))
+    attr(mut a, "name", x.name)
+    attr_bool(mut a, "loaded", true)
+    attr(mut a, "color", PALETTE[ni % 10u64])
+    let content = if x.kind == 0u8 {
+        "notes"
+    } else if x.kind == 1u8 && has_kids(c, x.id) {
+        "tracks"
+    } else {
+        "audio"
+    }
+    attr(mut a, "contentType", content)
+    el("Track", a, kids)
+}
+
+priv fn find_pattern(c: Ctx, id: str) -> PatternData fails { Bad } {
+    match c.pattern_index.lookup_str(id) {
+        .Some(i) => c.patterns[i].clone(),
+        .None => fail Bad { msg: "INVALID_SCORE: clip references unknown pattern ${id}" },
+    }
+}
+
+priv fn points_el(mut c: Ctx, lane: Lane, unit: str, target_attrs: str, mode: u8) -> str {
+    let ticks: Vec<u64> = []
+    for i in 0..lane.points.len() {
+        ticks.push(lane.points[i].tick)
+    }
+    let hold = lane.curve == "step" || lane.curve == "hold"
+    let eased = !hold && lane.curve != "linear"
+    if eased {
+        for i in 0..lane.points.len() {
+            if i + 1u64 < lane.points.len() {
+                let start = lane.points[i].tick
+                let end = lane.points[i + 1u64].tick
+                if end > start {
+                    let k: u64 = start + CONTROL_STEP
+                    while k < end {
+                        ticks.push(k)
+                        k += CONTROL_STEP
+                    }
+                }
+            }
+        }
+    }
+    ticks.sort()
+    let uniq: Vec<u64> = []
+    for i in 0..ticks.len() {
+        if i == 0u64 || ticks[i] != ticks[i - 1u64] {
+            uniq.push(ticks[i])
+        }
+    }
+    let kids: Vec<str> = []
+    kids.push(el("Target", target_attrs, []))
+    for i in 0..uniq.len() {
+        let tick = uniq[i]
+        let mapped = map_lane_value(mode, lane.parameter, lane.unit, lane_at(lane, tick))
+        let ra: str = ""
+        attr_num(mut ra, "time", beats(tick))
+        attr_num(mut ra, "value", mapped)
+        attr(mut ra, "interpolation", if hold { "hold" } else { "linear" })
+        kids.push(el("RealPoint", ra, []))
+    }
+    let pa: str = ""
+    attr(mut pa, "id", nid(mut c))
+    attr(mut pa, "unit", unit)
+    el("Points", pa, kids)
+}
+
+priv fn node_lanes_el(mut c: Ctx, ni: u64) -> Option<str> fails { Bad } {
+    let x = c.nodes[ni]
+    let clip_els: Vec<str> = []
+    if x.kind == 0u8 {
+        for ci in 0..x.clips.len() {
+            let clip = x.clips[ci]
+            let p = find_pattern(c, clip.pattern)?
+            let note_els: Vec<str> = []
+            for r in 0..clip.repeats {
+                let base = r * p.length
+                for j in 0..p.notes.len() {
+                    let nn = p.notes[j]
+                    let na: str = ""
+                    attr_num(mut na, "time", beats(base + nn.at))
+                    attr_num(mut na, "duration", beats(nn.duration))
+                    attr_u64(mut na, "channel", x.track_pos % 16u64)
+                    attr_i64(mut na, "key", nn.pitch + clip.transpose)
+                    attr_num(mut na, "vel", nn.velocity.to_f64() / 127.0)
+                    attr_num(mut na, "rel", 0.5)
+                    note_els.push(el("Note", na, []))
+                }
+            }
+            let notes_a: str = ""
+            attr(mut notes_a, "id", nid(mut c))
+            let notes_xml = el("Notes", notes_a, note_els)
+            let ca: str = ""
+            attr_num(mut ca, "time", beats(clip.at))
+            attr_num(mut ca, "duration", beats(p.length * clip.repeats))
+            attr(mut ca, "name", p.id)
+            let ckids: Vec<str> = []
+            ckids.push(notes_xml)
+            clip_els.push(el("Clip", ca, ckids))
+        }
+    }
+    let autos: Vec<str> = []
+    for li in 0..c.lanes.len() {
+        let l = c.lanes[li]
+        if !l.has_target || l.points.len() == 0 {
+            continue
+        }
+        if l.kind != kind_name(x.kind) || l.target_id != x.id {
+            continue
+        }
+        let par = l.parameter
+        if is_control(par) {
+            let ta: str = ""
+            if par == "pitchBend" {
+                attr(mut ta, "expression", "pitchBend")
+                autos.push(points_el(mut c, l, "semitones", ta, 1u8))
+            } else {
+                attr(mut ta, "expression", "channelController")
+                let cc = if par == "cc1" {
+                    1u64
+                } else if par == "cc11" {
+                    11u64
+                } else {
+                    64u64
+                }
+                attr_u64(mut ta, "controller", cc)
+                autos.push(points_el(mut c, l, "normalized", ta, 0u8))
+            }
+        } else if par == "gainDb" {
+            let ta: str = ""
+            attr(mut ta, "parameter", map_str(c.vol_ids, x.id, ""))
+            autos.push(points_el(mut c, l, "linear", ta, 2u8))
+        } else if par == "pan" {
+            let ta: str = ""
+            attr(mut ta, "parameter", map_str(c.pan_ids, x.id, ""))
+            autos.push(points_el(mut c, l, "normalized", ta, 3u8))
+        }
+    }
+    for li in 0..c.lanes.len() {
+        let l = c.lanes[li]
+        if !l.has_target || l.points.len() == 0 || l.kind != "send" {
+            continue
+        }
+        let from_ok = false
+        for si in 0..c.sends.len() {
+            let s = c.sends[si]
+            if s.id == l.target_id && s.from == x.id {
+                from_ok = true
+            }
+        }
+        if from_ok {
+            let ta: str = ""
+            attr(mut ta, "parameter", map_str(c.send_ids, l.target_id, ""))
+            autos.push(points_el(mut c, l, "linear", ta, 2u8))
+        }
+    }
+    if clip_els.len() == 0 && autos.len() == 0 {
+        return .None
+    }
+    let la: str = ""
+    attr(mut la, "track", map_str(c.track_ids, x.id, ""))
+    attr(mut la, "id", nid(mut c))
+    let kids: Vec<str> = []
+    if clip_els.len() > 0 {
+        let ca: str = ""
+        attr(mut ca, "id", nid(mut c))
+        kids.push(el("Clips", ca, clip_els))
+    }
+    for i in 0..autos.len() {
+        kids.push(autos[i].clone())
+    }
+    .Some(el("Lanes", la, kids))
+}
+
+priv fn validate_args(args: std.json.Value) fails { Bad } {
+    match args {
+        .Null => {},
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys[i].clone()
+                if k == "includeStems" {
+                    match values[i].as_bool() {
+                        .Some(b) => if b {
+                            fail Bad { msg: "STEMS_UNSUPPORTED: includeStems requires rendered audio and is not supported by native dawproject export" }
+                        },
+                        .None => fail Bad { msg: "INVALID_ARGUMENT: includeStems must be a boolean" },
+                    }
+                } else if k != "title" && k != "artist" && k != "comment" && k != "revision" {
+                    fail Bad { msg: "UNSUPPORTED_ARGUMENT: args.${k} is not a dawproject argument" }
+                }
+            }
+        },
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => fail Bad { msg: "INVALID_ARGUMENT: args must be an object" },
+    }
+    let arg_keys: [str; 4] = ["title", "artist", "comment", "revision"]
+    for i in 0..4 {
+        match get_opt(args, arg_keys[i]) {
+            .Some(x) => if !x.is_null() && x.as_str() is .None {
+                fail Bad { msg: "INVALID_ARGUMENT: args.${arg_keys[i]} must be a string" }
+            },
+            .None => {},
+        }
+    }
+}
+
+pub fn dawproject(sc: std.json.Value, args: std.json.Value) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(dawproject_bytes(sc, args)?)
+    } catch {
+        Bad { msg } => .Err(msg),
+    }
+}
+
+priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fails { Bad } {
+    validate_args(args)?
+    let _expanded = match score.expand(sc) {
+        .Ok(v) => v,
+        .Err(e) => fail Bad { msg: "INVALID_SCORE: ${e}" },
+    }
+    let tm = match timing.parse(sc) {
+        .Ok(v) => v,
+        .Err(e) => fail Bad { msg: "INVALID_SCORE: ${e}" },
+    }
+    let c = parse_ctx(sc)?
+    let mt = nid(mut c)
+    c.master_track = mt
+    let mc = nid(mut c)
+    c.master_channel = mc
+    for i in 0..c.nodes.len() {
+        let id = c.nodes[i].id.clone()
+        let tid = nid(mut c)
+        c.track_ids.insert(id.clone(), tid)
+        let cid = nid(mut c)
+        c.channel_ids.insert(id, cid)
+    }
+    let premaster = c.master_channel.clone()
+    let masterchan = c.master_channel.clone()
+    c.channel_ids.insert("premaster", premaster)
+    c.channel_ids.insert("master", masterchan)
+    for i in 0..c.nodes.len() + 1u64 {
+        let key: str = if i == 0u64 {
+            "master"
+        } else {
+            c.nodes[i - 1u64].id.clone()
+        }
+        let vid = nid(mut c)
+        c.vol_ids.insert(key.clone(), vid)
+        let pid = nid(mut c)
+        c.pan_ids.insert(key, pid)
+    }
+    for i in 0..c.sends.len() {
+        let sid = c.sends[i].id.clone()
+        let gid = nid(mut c)
+        c.send_ids.insert(sid, gid)
+    }
+
+    let structure: Vec<str> = []
+    for ni in 0..c.nodes.len() {
+        if root_of(c, ni) {
+            structure.push(track_el(mut c, ni))
+        }
+    }
+
+    let master_kids: Vec<str> = []
+    master_kids.push(channel_el(mut c, "master", "master", 0.0, 0.0, false, false, .None))
+    let master_a: str = ""
+    attr(mut master_a, "id", c.master_track)
+    attr(mut master_a, "name", "Master")
+    attr_bool(mut master_a, "loaded", true)
+    attr(mut master_a, "contentType", "audio")
+    attr(mut master_a, "color", "#808080")
+    let master_el = el("Track", master_a, master_kids)
+
+    let tempos = timing.tempo_segments(tm)
+    let meters = timing.meter_segments(tm)
+    let first_tempo = tempos[0]
+    let first_meter = meters[0]
+
+    let tempo_auto_a: str = ""
+    attr(mut tempo_auto_a, "unit", "bpm")
+    attr(mut tempo_auto_a, "id", nid(mut c))
+    let tempo_points: Vec<str> = []
+    for i in 0..tempos.len() {
+        let p = tempos[i]
+        let is_linear = match p.curve {
+            .Some(x) => x is timing.TempoCurve.Linear,
+            .None => false,
+        }
+        let a: str = ""
+        attr_num(mut a, "time", beats(p.at_tick))
+        attr_u64(mut a, "value", p.bpm)
+        attr(mut a, "interpolation", if is_linear { "linear" } else { "hold" })
+        tempo_points.push(el("RealPoint", a, []))
+    }
+    let tempo_auto = el("TempoAutomation", tempo_auto_a, tempo_points)
+
+    let meter_auto_a: str = ""
+    attr(mut meter_auto_a, "id", nid(mut c))
+    let meter_points: Vec<str> = []
+    for i in 0..meters.len() {
+        let m = meters[i]
+        let a: str = ""
+        attr_num(mut a, "time", beats(m.at_tick))
+        attr_u64(mut a, "numerator", m.numerator)
+        attr_u64(mut a, "denominator", m.denominator)
+        meter_points.push(el("TimeSignaturePoint", a, []))
+    }
+    let meter_auto = el("TimeSignatureAutomation", meter_auto_a, meter_points)
+
+    let markers: Vec<str> = []
+    for i in 0..c.sections.len() {
+        let s = c.sections[i]
+        let tick = timing.bar_start(tm, s.start_bar)
+        let name: str = match s.name {
+            .Some(nm) => nm.clone(),
+            .None => match s.id {
+                .Some(sid) => sid.clone(),
+                .None => "${s.role} ${i + 1u64}",
+            },
+        }
+        let a: str = ""
+        attr_num(mut a, "time", beats(tick))
+        attr(mut a, "name", name)
+        attr(mut a, "comment", s.role)
+        markers.push(el("Marker", a, []))
+    }
+
+    let lane_els: Vec<str> = []
+    for ni in 0..c.nodes.len() {
+        match node_lanes_el(mut c, ni)? {
+            .Some(x) => lane_els.push(x),
+            .None => {},
+        }
+    }
+
+    let arr_kids: Vec<str> = []
+    arr_kids.push(tempo_auto)
+    arr_kids.push(meter_auto)
+    if markers.len() > 0 {
+        let ma: str = ""
+        attr(mut ma, "id", nid(mut c))
+        arr_kids.push(el("Markers", ma, markers))
+    }
+    let la: str = ""
+    attr(mut la, "timeUnit", "beats")
+    attr(mut la, "id", nid(mut c))
+    arr_kids.push(el("Lanes", la, lane_els))
+    let aa: str = ""
+    attr(mut aa, "id", nid(mut c))
+    let arrangement = el("Arrangement", aa, arr_kids)
+
+    let proj_kids: Vec<str> = []
+    let app_a: str = ""
+    attr(mut app_a, "name", "Soundloop")
+    attr(mut app_a, "version", "1.0")
+    proj_kids.push(el("Application", app_a, []))
+
+    let transport_kids: Vec<str> = []
+    let ta: str = ""
+    attr(mut ta, "id", nid(mut c))
+    attr(mut ta, "unit", "bpm")
+    attr_u64(mut ta, "min", 30u64)
+    attr_u64(mut ta, "max", 300u64)
+    attr_u64(mut ta, "value", first_tempo.bpm)
+    transport_kids.push(el("Tempo", ta, []))
+    let tsa: str = ""
+    attr(mut tsa, "id", nid(mut c))
+    attr_u64(mut tsa, "numerator", first_meter.numerator)
+    attr_u64(mut tsa, "denominator", first_meter.denominator)
+    transport_kids.push(el("TimeSignature", tsa, []))
+    proj_kids.push(el("Transport", "", transport_kids))
+
+    let structure_kids: Vec<str> = []
+    for i in 0..structure.len() {
+        structure_kids.push(structure[i].clone())
+    }
+    structure_kids.push(master_el)
+    proj_kids.push(el("Structure", "", structure_kids))
+    proj_kids.push(arrangement)
+
+    let pa: str = ""
+    attr(mut pa, "version", "1.0")
+    let project = el("Project", pa, proj_kids)
+
+    let title: str = opt_str_field(args, "title", "args")? ?? "Soundloop project"
+    let artist: str = opt_str_field(args, "artist", "args")? ?? "Soundloop"
+    let revision = opt_str_field(args, "revision", "args")?
+    let user_comment = opt_str_field(args, "comment", "args")?
+    let attribution: str = "Exported by Soundloop"
+    match revision {
+        .Some(r) => if r.len() > 0 {
+            attribution.push("; revision ")
+            attribution.push(r)
+        },
+        .None => {},
+    }
+    match user_comment {
+        .Some(cm) => if cm.len() > 0 {
+            attribution.push("; ")
+            attribution.push(cm)
+        },
+        .None => {},
+    }
+    let meta_kids: Vec<str> = []
+    meta_kids.push(text_el("Title", title))
+    meta_kids.push(text_el("Artist", artist))
+    meta_kids.push(text_el("Comment", attribution))
+    let metadata = el("MetaData", "", meta_kids)
+
+    let entries: Vec<nativezip.Entry> = []
+    entries.push(nativezip.Entry { name: "metadata.xml", data: std.bytes.of_str(xml_doc(metadata)) })
+    entries.push(nativezip.Entry { name: "project.xml", data: std.bytes.of_str(xml_doc(project)) })
+    match nativezip.encode(entries) {
+        .Ok(v) => v,
+        .Err(e) => fail Bad { msg: "ZIP_ENCODE_FAILED: ${e}" },
+    }
+}
