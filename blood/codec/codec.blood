@@ -1,0 +1,1379 @@
+namespace codec
+
+pub const LUFS_TOLERANCE: f64 = 0.5
+pub const MAX_CODEC_ATTEMPTS: u64 = 6
+pub const FFMPEG_TIMEOUT_MS: u64 = 15000
+pub const AAC_SAMPLE_RATES: [u64; 13] = [7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000]
+pub const MP3_SAMPLE_RATES: [u64; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
+pub const MAX_ALIGNMENT_LAG_FRAMES: u64 = 4096
+pub const ALIGNMENT_WINDOW_FRAMES: u64 = 4096
+pub const ALIGNMENT_MAX_WINDOWS: u64 = 4
+pub const ALIGNMENT_MIN_CORRELATION: f64 = 0.5
+pub const ALIGNMENT_MIN_ZERO_MARGIN: f64 = 0.001
+
+priv const PRIMARY_ATTEMPTS: u64 = 4
+priv const MAX_ALTERNATES: u64 = 2
+priv const DEFAULT_BITRATE_KBPS: u64 = 192
+priv const PEAK_RETRY_MARGIN_DB: f64 = 0.1
+priv const MAX_PEAK_RETRY_MARGIN_DB: f64 = 1.0
+priv const PEAK_RETRY_MARGIN_GROWTH: f64 = 4.0
+priv const LOUDNESS_ABSOLUTE_GATE_LUFS: f64 = -70.0
+priv const MIN_GAIN_DB: f64 = -120.0
+priv const MAX_GAIN_DB: f64 = 60.0
+priv const MAX_PADDING_AAC: u64 = 2048
+priv const MAX_PADDING_MP3: u64 = 2304
+priv const MAX_REPORTED_STDERR_CHARS: u64 = 500
+priv const ALIGNMENT_AMBIGUITY_TOLERANCE: f64 = 0.03
+priv const ALIGNMENT_MIN_RMS: f64 = 0.0001
+priv const ALIGNMENT_METHOD: str = "FFT normalized cross-correlation of up to 4 active source windows against decoded PCM over ±lag; ambiguous on silence, weak correlation, competing periodic peaks or near-zero correlation margins"
+
+priv fn sval(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn nval(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+priv fn uval(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+priv fn ival(x: i64) -> std.json.Value {
+    std.json.Value.from_i64(x)
+}
+
+priv fn bval(x: bool) -> std.json.Value {
+    std.json.Value.Bool { value: x }
+}
+
+priv fn oval(x: Option<f64>) -> std.json.Value {
+    match x {
+        .Some(v) => nval(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn oval_i64(x: Option<i64>) -> std.json.Value {
+    match x {
+        .Some(v) => ival(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn oval_bool(x: Option<bool>) -> std.json.Value {
+    match x {
+        .Some(v) => bval(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn oval_str(x: Option<str>) -> std.json.Value {
+    match x {
+        .Some(v) => sval(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn abs_i64(x: i64) -> i64 {
+    if x < 0i64 { -x } else { x }
+}
+
+priv fn r4(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    if std.f64.abs(x) >= 1e21 { return x }
+    std.num.parse_f64(std.text.fmt_f64_fixed(x, 4u64)) ?? x
+}
+
+priv fn r3(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    if std.f64.abs(x) >= 1e21 { return x }
+    std.num.parse_f64(std.text.fmt_f64_fixed(x, 3u64)) ?? x
+}
+
+pub fn sample_rate_supported(format: str, rate: u64) -> bool {
+    if format == "aac" {
+        let found: bool = false
+        for i in 0..AAC_SAMPLE_RATES.len() {
+            if AAC_SAMPLE_RATES[i] == rate { found = true }
+        }
+        found
+    } else if format == "mp3" {
+        let found: bool = false
+        for i in 0..MP3_SAMPLE_RATES.len() {
+            if MP3_SAMPLE_RATES[i] == rate { found = true }
+        }
+        found
+    } else {
+        false
+    }
+}
+
+priv struct Config {
+    format: str
+    extension: str
+    ceiling_dbtp: f64
+    target_lufs: Option<f64>
+    bitrate_kbps: u64
+    frames: u64
+}
+
+priv fn validate(audio: wav.Audio, args: std.json.Value) -> Result<Config, str> {
+    let channel_count: u64 = audio.channels.len()
+    if channel_count < 1 || channel_count > 2 {
+        return .Err("BAD_CHANNELS: encode supports mono or stereo (1 or 2 channels)")
+    }
+    let frames: u64 = audio.channels[0].len()
+    if frames == 0 {
+        return .Err("BAD_CHANNELS: Channels must be non-empty Float32Array instances")
+    }
+    for c in 0..channel_count {
+        let ch = audio.channels[c]
+        if ch.len() != frames {
+            return .Err("BAD_CHANNELS: Channel length mismatch")
+        }
+        for i in 0..ch.len() {
+            if !std.f64.is_finite(ch[i].to_f64()) {
+                return .Err("BAD_AUDIO_SAMPLES: Non-finite sample in channel ${c} at frame ${i}")
+            }
+        }
+    }
+    if audio.rate < 1u64 || audio.rate > 0xffffffffu64 {
+        return .Err("BAD_SAMPLE_RATE: sampleRate must be a positive integer")
+    }
+    if !args.is_object() {
+        return .Err("BAD_CODEC_OPTIONS: options must be an object")
+    }
+    let format_opt: Option<str> = match opt_field(args, "format") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let format: str = match format_opt {
+        .Some(f) => f,
+        .None => return .Err("BAD_CODEC_OPTIONS: format must be 'aac' or 'mp3'"),
+    }
+    if format != "aac" && format != "mp3" {
+        return .Err("BAD_CODEC_OPTIONS: format must be 'aac' or 'mp3'")
+    }
+    if !sample_rate_supported(format, audio.rate) {
+        return .Err("BAD_SAMPLE_RATE: ${format} does not support sampleRate ${audio.rate}")
+    }
+    let ceiling_opt: Option<f64> = match opt_field(args, "ceilingDbtp") {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+    let ceiling_dbtp: f64 = match ceiling_opt {
+        .Some(v) => if v < -120.0 || v > 24.0 {
+            return .Err("BAD_CODEC_OPTIONS: ceilingDbtp must be a finite number between -120 and 24")
+        } else { v },
+        .None => return .Err("BAD_CODEC_OPTIONS: ceilingDbtp must be a finite number between -120 and 24"),
+    }
+    let target_lufs: Option<f64> = match opt_field(args, "targetLufs") {
+        .Some(v) => match v.as_f64() {
+            .Some(t) => if t < -70.0 || t > 0.0 {
+                return .Err("BAD_CODEC_OPTIONS: targetLufs must be a finite number between -70 and 0")
+            } else { .Some(t) },
+            .None => return .Err("BAD_CODEC_OPTIONS: targetLufs must be a finite number between -70 and 0"),
+        },
+        .None => .None,
+    }
+    let max_bitrate: u64 = if format == "mp3" { 320 } else { 512 }
+    let bitrate_kbps: u64 = match opt_field(args, "bitrateKbps") {
+        .Some(v) => match v.as_f64() {
+            .Some(b) => if !std.f64.is_finite(b) || std.f64.floor(b) != b || b < 8.0 || b > max_bitrate.to_f64() {
+                return .Err("BAD_CODEC_OPTIONS: bitrateKbps must be an integer between 8 and ${max_bitrate}")
+            } else { b.to_u64() },
+            .None => return .Err("BAD_CODEC_OPTIONS: bitrateKbps must be an integer between 8 and ${max_bitrate}"),
+        },
+        .None => DEFAULT_BITRATE_KBPS,
+    }
+    let extension: str = if format == "aac" { "m4a" } else { "mp3" }
+    .Ok(Config {
+        format,
+        extension,
+        ceiling_dbtp,
+        target_lufs,
+        bitrate_kbps,
+        frames,
+    })
+}
+
+pub fn ffmpeg_timeout_ms() -> u64 needs { std.sys.Env } {
+    let raw = match std.sys.Env.var("SOUNDLOOP_FFMPEG_TIMEOUT_MS") {
+        .Some(v) => v.trim(),
+        .None => return FFMPEG_TIMEOUT_MS,
+    }
+    if raw.len == 0 { return FFMPEG_TIMEOUT_MS }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n && n >= 50.0 && n <= 300000.0 {
+            n.to_u64()
+        } else {
+            FFMPEG_TIMEOUT_MS
+        },
+        .None => FFMPEG_TIMEOUT_MS,
+    }
+}
+
+priv fn resolve_ffmpeg() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("SOUNDLOOP_FFMPEG") {
+        .Some(raw) => {
+            let configured = raw.trim()
+            if configured.len > 0 {
+                return std.sys.which(configured, std.sys.WhichMode.BinaryOnly)
+            }
+            std.sys.which("ffmpeg", std.sys.WhichMode.BinaryOnly)
+        },
+        .None => std.sys.which("ffmpeg", std.sys.WhichMode.BinaryOnly),
+    }
+}
+
+priv fn sanitize_stderr(raw: str, temp_dir: str) -> str {
+    let replaced = raw.replace(temp_dir, "<tmp>")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(replaced.len + 8u64)
+    let n: u64 = replaced.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = replaced.byte(i)
+        let is_alpha: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let drive: bool = is_alpha && i + 2u64 < n && replaced.byte(i + 1u64) == ':' && (replaced.byte(i + 2u64) == '/' || replaced.byte(i + 2u64) == '\\')
+        let unc: bool = b == '\\' && i + 1u64 < n && replaced.byte(i + 1u64) == '\\'
+        if b == '/' || drive || unc {
+            let slash_rule: bool = b == '/'
+            let j: u64 = i
+            let stop: bool = false
+            while j < n && !stop {
+                let c: u8 = replaced.byte(j)
+                if j == i {
+                    if slash_rule { j += 1 } else if drive { j += 3 } else { j += 1 }
+                } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0b || c == 0x0c || c == '"' || c == '\'' || c == ',' || c == ';' || c == ')' || c == ']' || c == '}' || (slash_rule && (c == ':' || c == '`')) {
+                    stop = true
+                } else {
+                    j += 1
+                }
+            }
+            out.push_str("<path>")
+            i = j
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let clean = std.text.trim(out.to_str() ?? "")
+    let cut = std.text.floor_char_boundary(clean, MAX_REPORTED_STDERR_CHARS)
+    clean[0..cut].clone()
+}
+
+priv fn make_temp_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let raw_root: str = std.sys.temp_dir_for(flavor)
+    let root: str = try {
+        std.sys.Fs.resolve(raw_root)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification"),
+    }
+    let root_st: std.sys.Stat = try {
+        std.sys.Fs.stat(root)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification"),
+    }
+    if !(root_st.kind is std.sys.FileKind.Dir) {
+        return .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification")
+    }
+    let seed_pair = std.sys.Fs.temp_seed("soundloop-codec")
+    let pid: i32 = seed_pair.0
+    let seed: u64 = seed_pair.1
+    for attempt in 0..64u64 {
+        let candidate: str = std.os.temp_name(root, "soundloop-codec", pid, std.u64.wrapping_add(seed, attempt))
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(candidate, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.Exists { false } else {
+                return .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification")
+            },
+        }
+        if made {
+            let canon: str = try {
+                std.sys.Fs.resolve(candidate)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    remove_tree_quiet(candidate)
+                    return .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification")
+                },
+            }
+            if canon != candidate || !std.path.is_abs_in(flavor, candidate) || !std.path.is_under_in(flavor, candidate, root) {
+                remove_tree_quiet(candidate)
+                return .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification")
+            }
+            return .Ok(candidate)
+        }
+    }
+    .Err("CODEC_TEMP_FAILED: Could not create a private temporary directory for codec verification")
+}
+
+pub fn measure_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: f64) -> std.json.Value {
+    let a = compute_alignment(source, decoded, sample_rate)
+    alignment_to_json(a)
+}
+
+pub fn measure_timing(source_frames: u64, sample_rate: u64, channel_count: u64, decoded: wav.Audio, format: str) -> std.json.Value {
+    let t = compute_timing(source_frames, sample_rate, channel_count, decoded, format)
+    timing_to_json(t)
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let failure: str = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message()
+    }
+    if failure.len == 0u64 { () }
+}
+
+pub fn estimate_below_gate_lufs(channels: Vec<Vec<f32>>, sample_rate: u64, source_peak_db: Option<f64>) -> Option<f64> {
+    if channels.len() < 1u64 { return .None }
+    let min_samples = std.f64.ceil(0.4 * sample_rate.to_f64()).to_u64()
+    if channels[0].len() < min_samples { return .None }
+    let boost_db: f64 = match source_peak_db {
+        .Some(p) => std.f64.max(0.0, -p),
+        .None => return .None,
+    }
+    if !(boost_db > 0.0) || !std.f64.is_finite(boost_db) { return .None }
+    let gain: f64 = signal.db(boost_db)
+    let boosted: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(channels.len())
+    for ci in 0..channels.len() {
+        let src = channels[ci]
+        let out: Vec<f32> = Vec.with_capacity<f32>(src.len())
+        for i in 0..src.len() {
+            out.push((src[i].to_f64() * gain).to_f32())
+        }
+        boosted.push(out)
+    }
+    match measure_lufs(boosted, sample_rate) {
+        .Some(scaled) => {
+            let value = scaled - boost_db
+            if std.f64.is_finite(value) { .Some(value) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+pub fn encode(audio: wav.Audio, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg: Config = validate(audio, args)?
+    let ffmpeg: str = match resolve_ffmpeg() {
+        .Some(bin) => bin,
+        .None => return .Err("FFMPEG_UNAVAILABLE: No ffmpeg binary available for codec delivery verification"),
+    }
+    let timeout_ms: u64 = ffmpeg_timeout_ms()
+    let temp_dir: str = match make_temp_dir() {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    defer remove_tree_quiet(temp_dir)
+    let input_path: str = std.path.join(temp_dir, "input.wav")
+    let output_path: str = std.path.join(temp_dir, "deliverable.${cfg.extension}")
+    let decoded_path: str = std.path.join(temp_dir, "decoded.wav")
+    let channel_count: u64 = audio.channels.len()
+    let sample_rate: u64 = audio.rate
+    let channels: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(channel_count)
+    for ci in 0..channel_count {
+        channels.push(audio.channels[ci].clone())
+    }
+    let history: Vec<Attempt> = Vec.new<Attempt>()
+    let retry: RetryState = RetryState.new()
+    let has_loudness_block: bool = cfg.frames >= std.f64.ceil(0.4 * sample_rate.to_f64()).to_u64()
+    let source_peak_amp: f64 = true_peak_amp(channels)
+    let source_peak_db: Option<f64> = if source_peak_amp > 0.0 {
+        let db = 20.0 * std.f64.log10(source_peak_amp)
+        if std.f64.is_finite(db) { .Some(db) } else { .None }
+    } else { .None }
+    let preattenuation_floor_db = std.f64.min(-1.0, cfg.ceiling_dbtp - PEAK_RETRY_MARGIN_DB)
+    let preattenuation_gain_db: f64 = match source_peak_db {
+        .Some(spdb) => if source_peak_amp > 1.0 {
+            std.f64.max(MIN_GAIN_DB, std.f64.min(MAX_GAIN_DB, preattenuation_floor_db - spdb))
+        } else { 0.0 },
+        .None => 0.0,
+    }
+    let max_staged_gain_db: f64 = match source_peak_db {
+        .None => 0.0,
+        .Some(spdb) => if source_peak_amp > 1.0 {
+            preattenuation_gain_db
+        } else {
+            std.f64.max(0.0, std.f64.min(MAX_GAIN_DB, -spdb))
+        },
+    }
+    let initial_gain_db: f64 = if source_peak_amp > 1.0 { preattenuation_gain_db } else { 0.0 }
+    retry.gain_db = initial_gain_db
+    for attempt in 1..=MAX_CODEC_ATTEMPTS {
+        let attempted_gain: f64 = retry.gain_db
+        retry.attempted_gains.push(attempted_gain)
+        let source_channels: Vec<Vec<f32>> = apply_gain(channels, attempted_gain)?
+        let stage_audio: wav.Audio = wav.Audio { rate: sample_rate, channels: source_channels.clone() }
+        let input_bytes: Vec<u8> = match wav.encode(stage_audio, "float32") {
+            .Ok(b) => b,
+            .Err(e) => return .Err("CODEC_ENCODE_FAILED: Could not stage input audio for encoding (${e})"),
+        }
+        try {
+            std.sys.Fs.write(input_path, input_bytes)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("CODEC_ENCODE_FAILED: Could not stage input audio for encoding"),
+        }
+        remove_if_exists(output_path)?
+        remove_if_exists(decoded_path)?
+        let enc_run: FfmpegRun = run_ffmpeg(ffmpeg, encode_args(cfg.format, cfg.bitrate_kbps, sample_rate, channel_count, input_path, output_path), temp_dir, timeout_ms)?
+        if enc_run.timed_out {
+            return .Err("FFMPEG_TIMEOUT: ffmpeg timed out while encoding ${cfg.format} after ${timeout_ms} ms")
+        }
+        if !enc_run.ok {
+            return .Err("CODEC_ENCODE_FAILED: ffmpeg failed to encode ${cfg.format}${stderr_suffix(enc_run.stderr)}")
+        }
+        let bytes: Vec<u8> = try {
+            std.sys.Fs.read(output_path)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("CODEC_ENCODE_FAILED: Encoded deliverable could not be read"),
+        }
+        if bytes.len() == 0u64 {
+            return .Err("CODEC_ENCODE_FAILED: ffmpeg produced an empty deliverable")
+        }
+        let dec_run: FfmpegRun = run_ffmpeg(ffmpeg, decode_args(output_path, decoded_path), temp_dir, timeout_ms)?
+        if dec_run.timed_out {
+            return .Err("FFMPEG_TIMEOUT: ffmpeg timed out while decoding ${cfg.format} after ${timeout_ms} ms")
+        }
+        if !dec_run.ok {
+            return .Err("CODEC_DECODE_FAILED: Could not decode encoded ${cfg.format} for delivery verification${stderr_suffix(dec_run.stderr)}")
+        }
+        let decoded_bytes: Vec<u8> = try {
+            std.sys.Fs.read(decoded_path)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("CODEC_DECODE_FAILED: Decoded PCM WAV could not be read"),
+        }
+        let decoded: wav.Audio = match wav.decode(decoded_bytes) {
+            .Ok(a) => a,
+            .Err(e) => return .Err("CODEC_DECODE_FAILED: Decoded PCM WAV could not be parsed (${e})"),
+        }
+        for c in 0..decoded.channels.len() {
+            let ch = decoded.channels[c]
+            for i in 0..ch.len() {
+                if !std.f64.is_finite(ch[i].to_f64()) {
+                    return .Err("CODEC_DECODED_NONFINITE: Decoded audio contains non-finite samples")
+                }
+            }
+        }
+        let timing: Timing = compute_timing(cfg.frames, sample_rate, channel_count, decoded, cfg.format)
+        let source_views: Vec<[f32]> = slice_views(source_channels)
+        let decoded_views: Vec<[f32]> = slice_views(decoded.channels)
+        let alignment: Alignment = compute_alignment(source_views, decoded_views, sample_rate.to_f64())
+        let integrated_lufs: Option<f64> = if has_loudness_block { measure_lufs(decoded.channels, decoded.rate) } else { .None }
+        let peak_amp: f64 = true_peak_amp(decoded.channels)
+        let true_peak_raw: Option<f64> = if peak_amp > 0.0 {
+            let db = 20.0 * std.f64.log10(peak_amp)
+            if std.f64.is_finite(db) { .Some(db) } else { .None }
+        } else { .None }
+        let true_peak_ok: bool = match true_peak_raw {
+            .Some(db) => db <= cfg.ceiling_dbtp,
+            .None => true,
+        }
+        let loudness_ok: bool = match cfg.target_lufs {
+            .Some(target) => match integrated_lufs {
+                .Some(l) => std.f64.abs(l - target) <= LUFS_TOLERANCE,
+                .None => false,
+            },
+            .None => true,
+        }
+        history.push(Attempt {
+            attempt,
+            gain_db: r3(attempted_gain),
+            decoded_frames: timing.decoded_frames,
+            integrated_lufs,
+            true_peak_dbtp: match true_peak_raw { .Some(v) => .Some(r3(v)), .None => .None },
+            timing_ok: timing.ok,
+            alignment_ok: alignment.ok,
+            loudness_ok,
+            true_peak_ok,
+        })
+        if !timing.ok {
+            return .Err("CODEC_TIMING_MISMATCH: Decoded ${cfg.format} timing or padding is outside codec bounds")
+        }
+        let estimated_lufs: Option<f64> = if cfg.target_lufs is .Some(_) && integrated_lufs is .None {
+            compute_estimated_lufs(has_loudness_block, source_peak_db, attempted_gain, channels, decoded.channels, sample_rate, true_peak_raw)
+        } else { .None }
+        if cfg.target_lufs is .Some(_) && integrated_lufs is .None && estimated_lufs is .None {
+            return .Err("CODEC_LUFS_UNMEASURABLE: Decoded audio loudness is unmeasurable (silent or too short)")
+        }
+        if alignment.ok && true_peak_ok && loudness_ok {
+            let report: std.json.Value = build_report(cfg, sample_rate, channel_count, bytes.len(), integrated_lufs, true_peak_raw, timing, alignment, history, true_peak_ok, loudness_ok, attempted_gain)
+            return .Ok((bytes, report))
+        }
+        if !alignment.ok && true_peak_ok && loudness_ok {
+            return .Err("CODEC_TIMING_MISMATCH: Decoded ${cfg.format} signal is shifted relative to the source")
+        }
+        if attempt >= PRIMARY_ATTEMPTS {
+            let probe: Option<f64> = first_untried(retry.alternates.view_of(), retry.attempted_gains.view_of())
+            match probe {
+                .Some(g) => {
+                    if attempt == MAX_CODEC_ATTEMPTS { break }
+                    retry.gain_db = g
+                    continue
+                },
+                .None => break,
+            }
+        }
+        let obs: RetryAttempt = RetryAttempt { attempt, ceiling_dbtp: cfg.ceiling_dbtp, max_staged_gain_db, target_lufs: cfg.target_lufs, integrated_lufs, estimated_lufs, true_peak_dbtp: true_peak_raw, true_peak_ok, loudness_ok }
+        let next: Option<f64> = retry.plan(obs)
+        match next {
+            .Some(g) => retry.gain_db = g,
+            .None => break,
+        }
+    }
+    let attempts_count: u64 = history.len()
+    let final_integrated: Option<f64> = .None
+    for i in 0..history.len() {
+        final_integrated = history[i].integrated_lufs
+    }
+    if cfg.target_lufs is .Some(_) && final_integrated is .None {
+        return .Err("CODEC_LUFS_UNMEASURABLE: Decoded ${cfg.format} loudness remained unmeasurable after ${attempts_count} attempt(s)")
+    }
+    let exhausted: str = if retry.exhausted_gain_range { " (feasible gain range exhausted)" } else { "" }
+    .Err("CODEC_LIMITS_UNMET: Encoded ${cfg.format} did not meet requested delivery limits after ${attempts_count} attempt(s)${exhausted}")
+}
+
+priv fn stderr_suffix(stderr: str) -> str {
+    if stderr.len == 0u64 { "" } else { ": ${stderr}" }
+}
+
+priv fn slice_views(channels: Vec<Vec<f32>>) -> Vec<[f32]> {
+    let out: Vec<[f32]> = Vec.with_capacity<[f32]>(channels.len())
+    for i in 0..channels.len() {
+        out.push(channels[i].view_of())
+    }
+    out
+}
+
+priv fn measure_lufs(channels: Vec<Vec<f32>>, sample_rate: u64) -> Option<f64> {
+    if channels.len() == 0u64 || channels.len() > 2u64 { return .None }
+    let empty: [f32] = []
+    if channels.len() == 1u64 {
+        levels.lufs(channels[0].view_of(), empty, sample_rate)
+    } else {
+        levels.lufs(channels[0].view_of(), channels[1].view_of(), sample_rate)
+    }
+}
+
+priv fn true_peak_amp(channels: Vec<Vec<f32>>) -> f64 {
+    let peak: f64 = 0.0
+    let empty: [f32] = []
+    for c in 0..channels.len() {
+        let pr = levels.true_peak(channels[c].view_of(), empty)
+        if pr > peak { peak = pr }
+    }
+    peak
+}
+
+priv fn apply_gain(channels: Vec<Vec<f32>>, gain_db: f64) -> Result<Vec<Vec<f32>>, str> {
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(channels.len())
+    if gain_db == 0.0 {
+        for c in 0..channels.len() {
+            out.push(channels[c].clone())
+        }
+        return .Ok(out)
+    }
+    let gain: f64 = signal.db(gain_db)
+    let bad: bool = false
+    for c in 0..channels.len() {
+        let src = channels[c]
+        let dst: Vec<f32> = Vec.with_capacity<f32>(src.len())
+        for i in 0..src.len() {
+            let x: f32 = (src[i].to_f64() * gain).to_f32()
+            if !std.f64.is_finite(x.to_f64()) { bad = true } else { dst.push(x) }
+        }
+        out.push(dst)
+    }
+    if bad {
+        return .Err("CODEC_ENCODE_FAILED: Gain correction produced non-finite samples")
+    }
+    .Ok(out)
+}
+
+priv fn remove_if_exists(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Ok(()),
+    }
+    if !present { return .Ok(()) }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { return .Ok(()) } else {
+            return .Err("CODEC_ENCODE_FAILED: Could not clear temporary codec file")
+        },
+    }
+    .Ok(())
+}
+
+pub fn encode_args(format: str, bitrate_kbps: u64, sample_rate: u64, channels: u64, input_path: str, output_path: str) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity<str>(24)
+    args.push("-hide_banner")
+    args.push("-nostdin")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-f")
+    args.push("wav")
+    args.push("-i")
+    args.push(input_path.clone())
+    args.push("-map_metadata")
+    args.push("-1")
+    args.push("-vn")
+    args.push("-sn")
+    args.push("-dn")
+    args.push("-c:a")
+    args.push(if format == "aac" { "aac" } else { "libmp3lame" })
+    args.push("-b:a")
+    args.push("${bitrate_kbps}k")
+    args.push("-ar")
+    args.push("${sample_rate}")
+    args.push("-ac")
+    args.push("${channels}")
+    args.push("-f")
+    args.push(if format == "aac" { "ipod" } else { "mp3" })
+    args.push(output_path.clone())
+    args
+}
+
+pub fn decode_args(input_path: str, decoded_path: str) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity<str>(18)
+    args.push("-hide_banner")
+    args.push("-nostdin")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-i")
+    args.push(input_path.clone())
+    args.push("-map")
+    args.push("0:a:0")
+    args.push("-vn")
+    args.push("-sn")
+    args.push("-dn")
+    args.push("-f")
+    args.push("wav")
+    args.push("-c:a")
+    args.push("pcm_f32le")
+    args.push(decoded_path.clone())
+    args
+}
+
+pub fn build_command(bin: str, args: Vec<str>, cwd: str, timeout_ms: u64) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(bin)
+    cmd.stdout = std.sys.Stream.Null
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, timeout_ms * 1000000u64)
+    cmd
+}
+
+priv struct FfmpegRun {
+    ok: bool
+    stderr: str
+    timed_out: bool
+    timeout_ms: u64
+}
+
+priv fn run_ffmpeg(bin: str, args: Vec<str>, temp_dir: str, timeout_ms: u64) -> Result<FfmpegRun, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = build_command(bin, args, temp_dir, timeout_ms)
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.TimedOut {
+                return .Ok(FfmpegRun { ok: false, stderr: "", timed_out: true, timeout_ms })
+            }
+            return .Err("FFMPEG_UNAVAILABLE: Could not launch ffmpeg for codec delivery verification")
+        },
+    }
+    let stderr: str = sanitize_stderr(out.stderr, temp_dir)
+    let zero: bool = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    .Ok(FfmpegRun { ok: (!out.timed_out) && zero, stderr, timed_out: out.timed_out, timeout_ms })
+}
+
+@derive(Copy)
+priv struct Attempt {
+    attempt: u64
+    gain_db: f64
+    decoded_frames: u64
+    integrated_lufs: Option<f64>
+    true_peak_dbtp: Option<f64>
+    timing_ok: bool
+    alignment_ok: bool
+    loudness_ok: bool
+    true_peak_ok: bool
+}
+
+pub struct RetryState {
+    pub gain_db: f64
+    pub attempted_gains: Vec<f64>
+    pub alternates: Vec<f64>
+    pub peak_miss_streak: u64
+    pub null_loudness_miss_streak: u64
+    pub loud_min_gain_db: f64
+    pub loud_max_gain_db: f64
+    pub peak_fail_max_gain_db: f64
+    pub boost_floor_db: Option<f64>
+    pub exhausted_gain_range: bool
+}
+
+pub fn RetryState.new() -> RetryState {
+    RetryState {
+        gain_db: 0.0,
+        attempted_gains: Vec.new<f64>(),
+        alternates: Vec.new<f64>(),
+        peak_miss_streak: 0u64,
+        null_loudness_miss_streak: 0u64,
+        loud_min_gain_db: MIN_GAIN_DB,
+        loud_max_gain_db: MAX_GAIN_DB,
+        peak_fail_max_gain_db: MAX_GAIN_DB,
+        boost_floor_db: .None,
+        exhausted_gain_range: false,
+    }
+}
+
+pub fn already_tried(gains: [f64], gain: f64) -> bool {
+    for i in 0..gains.len() {
+        if r3(gains[i]) == r3(gain) { return true }
+    }
+    false
+}
+
+pub fn first_untried(candidates: [f64], attempted: [f64]) -> Option<f64> {
+    for i in 0..candidates.len() {
+        if !already_tried(attempted, candidates[i]) { return .Some(candidates[i]) }
+    }
+    .None
+}
+
+pub struct RetryAttempt {
+    pub attempt: u64
+    pub ceiling_dbtp: f64
+    pub max_staged_gain_db: f64
+    pub target_lufs: Option<f64>
+    pub integrated_lufs: Option<f64>
+    pub estimated_lufs: Option<f64>
+    pub true_peak_dbtp: Option<f64>
+    pub true_peak_ok: bool
+    pub loudness_ok: bool
+}
+
+pub fn RetryState.plan(mut state: RetryState, input: RetryAttempt) -> Option<f64> {
+    let attempt: u64 = input.attempt
+    let ceiling_dbtp: f64 = input.ceiling_dbtp
+    let max_staged_gain_db: f64 = input.max_staged_gain_db
+    let target_lufs: Option<f64> = input.target_lufs
+    let integrated_lufs: Option<f64> = input.integrated_lufs
+    let estimated_lufs: Option<f64> = input.estimated_lufs
+    let true_peak_dbtp: Option<f64> = input.true_peak_dbtp
+    let true_peak_ok: bool = input.true_peak_ok
+    let loudness_ok: bool = input.loudness_ok
+    let has_target: bool = target_lufs is .Some(_)
+    let target_value: f64 = target_lufs ?? 0.0
+    let integrated_value: Option<f64> = integrated_lufs
+    if !true_peak_ok {
+        state.peak_miss_streak += 1u64
+        state.peak_fail_max_gain_db = std.f64.min(state.peak_fail_max_gain_db, state.gain_db)
+    } else {
+        state.peak_miss_streak = 0u64
+    }
+    if has_target && integrated_lufs is .None {
+        state.null_loudness_miss_streak += 1u64
+        state.loud_min_gain_db = std.f64.max(state.loud_min_gain_db, state.gain_db)
+    } else {
+        state.null_loudness_miss_streak = 0u64
+    }
+    if has_target && !loudness_ok {
+        match integrated_value {
+            .Some(il) => {
+                if il > target_value + LUFS_TOLERANCE {
+                    state.loud_max_gain_db = std.f64.min(state.loud_max_gain_db, state.gain_db)
+                } else if il < target_value - LUFS_TOLERANCE {
+                    state.loud_min_gain_db = std.f64.max(state.loud_min_gain_db, state.gain_db)
+                }
+            },
+            .None => {},
+        }
+    }
+    let margin_exp: u64 = if state.peak_miss_streak > 1u64 { state.peak_miss_streak - 1u64 } else { 0u64 }
+    let retry_margin: f64 = std.f64.min(MAX_PEAK_RETRY_MARGIN_DB, PEAK_RETRY_MARGIN_DB * std.f64.pow(PEAK_RETRY_MARGIN_GROWTH, margin_exp.to_f64()))
+    let peak_cut: f64 = match true_peak_dbtp {
+        .Some(tp) => if !true_peak_ok { (tp - ceiling_dbtp) + retry_margin } else { 0.0 },
+        .None => 0.0,
+    }
+    let conflict_boost: f64 = if attempt == 1u64 && peak_cut > 0.0 && has_target && integrated_value is .Some(_) {
+        match integrated_value {
+            .Some(il) => target_value - il,
+            .None => 0.0,
+        }
+    } else { 0.0 }
+    let next_gain_db: f64 = state.gain_db
+    if conflict_boost > LUFS_TOLERANCE && state.gain_db + conflict_boost - LUFS_TOLERANCE < max_staged_gain_db {
+        state.boost_floor_db = .Some(state.gain_db + conflict_boost - LUFS_TOLERANCE)
+        next_gain_db = std.f64.min(max_staged_gain_db, state.gain_db + conflict_boost)
+    } else if peak_cut > 0.0 {
+        let loudness_cut: f64 = if has_target && !loudness_ok {
+            match integrated_value {
+                .Some(il) => target_value - il,
+                .None => 0.0,
+            }
+        } else { 0.0 }
+        let adjustment: f64 = std.f64.min(loudness_cut, -peak_cut)
+        next_gain_db = std.f64.min(state.gain_db + adjustment, max_staged_gain_db)
+        match state.boost_floor_db {
+            .Some(floor) => if state.gain_db > floor {
+                let midpoint = (floor + state.gain_db) / 2.0
+                if next_gain_db <= floor {
+                    next_gain_db = midpoint
+                } else if state.alternates.len() < MAX_ALTERNATES {
+                    state.alternates.push(midpoint)
+                }
+            },
+            .None => {},
+        }
+    } else {
+        let decoded_headroom_cap_db: f64 = match true_peak_dbtp {
+            .Some(tp) => state.gain_db + ceiling_dbtp - tp,
+            .None => max_staged_gain_db,
+        }
+        let lo: f64 = std.f64.max(MIN_GAIN_DB, state.loud_min_gain_db)
+        let hi: f64 = std.f64.min(std.f64.min(max_staged_gain_db, decoded_headroom_cap_db), std.f64.min(state.loud_max_gain_db, state.peak_fail_max_gain_db))
+        if lo > hi + 1e-9 {
+            state.exhausted_gain_range = true
+            return .None
+        }
+        let current: Option<f64> = match integrated_lufs {
+            .Some(v) => .Some(v),
+            .None => estimated_lufs,
+        }
+        if !has_target { return .None }
+        match current {
+            .None => return .None,
+            .Some(cur) => {
+                let center = state.gain_db + target_value - cur
+                let low = std.f64.max(std.f64.max(lo, center - LUFS_TOLERANCE), state.gain_db + LOUDNESS_ABSOLUTE_GATE_LUFS - cur)
+                let high = std.f64.min(hi, center + LUFS_TOLERANCE)
+                let proposed: f64 = center
+                if low <= high && (center <= low || center >= high) {
+                    proposed = (low + high) / 2.0
+                }
+                if state.null_loudness_miss_streak > 1u64 {
+                    proposed = std.f64.max(proposed, state.gain_db + 1.0)
+                }
+                next_gain_db = std.f64.max(lo, std.f64.min(hi, proposed))
+                match integrated_lufs {
+                    .Some(_) => state.boost_floor_db = if next_gain_db > state.gain_db && low < next_gain_db { .Some(low) } else { .None },
+                    .None => state.boost_floor_db = .None,
+                }
+            }
+        }
+    }
+    let bounded_gain: f64 = std.f64.max(MIN_GAIN_DB, std.f64.min(max_staged_gain_db, next_gain_db))
+    if !std.f64.is_finite(bounded_gain) || already_tried(state.attempted_gains.view_of(), bounded_gain) {
+        state.exhausted_gain_range = true
+        return .None
+    }
+    .Some(bounded_gain)
+}
+
+priv fn compute_estimated_lufs(
+    has_loudness_block: bool,
+    source_peak_db: Option<f64>,
+    gain_db: f64,
+    original_channels: Vec<Vec<f32>>,
+    decoded_channels: Vec<Vec<f32>>,
+    sample_rate: u64,
+    true_peak_dbtp: Option<f64>,
+) -> Option<f64> {
+    if !has_loudness_block || source_peak_db is .None { return .None }
+    let estimated = estimate_below_gate_lufs(decoded_channels, sample_rate, true_peak_dbtp)
+    if estimated is .Some(v) { return .Some(v) }
+    match estimate_below_gate_lufs(original_channels, sample_rate, source_peak_db) {
+        .Some(original) => .Some(original + gain_db),
+        .None => .None,
+    }
+}
+
+priv struct Timing {
+    expected_frames: u64
+    decoded_frames: u64
+    delta_frames: i64
+    padding_frames: u64
+    delta_ms: f64
+    max_padding_frames: u64
+    expected_sample_rate: u64
+    decoded_sample_rate: u64
+    expected_channels: u64
+    decoded_channels: u64
+    sample_rate_ok: bool
+    channels_ok: bool
+    ok: bool
+}
+
+priv fn compute_timing(source_frames: u64, sample_rate: u64, channel_count: u64, decoded: wav.Audio, format: str) -> Timing {
+    let decoded_channels: u64 = decoded.channels.len()
+    let decoded_frames: u64 = if decoded_channels > 0u64 { decoded.channels[0].len() } else { 0u64 }
+    let delta_frames: i64 = decoded_frames.to_i64() - source_frames.to_i64()
+    let max_padding_frames: u64 = if format == "aac" { MAX_PADDING_AAC } else { MAX_PADDING_MP3 }
+    let sample_rate_ok: bool = decoded.rate == sample_rate
+    let channels_ok: bool = decoded_channels == channel_count
+    let padding_ok: bool = delta_frames >= 0i64 && delta_frames <= max_padding_frames.to_i64()
+    let delta_ms: f64 = if sample_rate > 0u64 { r3(delta_frames.to_f64() / sample_rate.to_f64() * 1000.0) } else { 0.0 }
+    Timing {
+        expected_frames: source_frames,
+        decoded_frames,
+        delta_frames,
+        padding_frames: if delta_frames > 0i64 { delta_frames.to_u64() } else { 0u64 },
+        delta_ms,
+        max_padding_frames,
+        expected_sample_rate: sample_rate,
+        decoded_sample_rate: decoded.rate,
+        expected_channels: channel_count,
+        decoded_channels,
+        sample_rate_ok,
+        channels_ok,
+        ok: sample_rate_ok && channels_ok && padding_ok,
+    }
+}
+
+priv fn timing_to_json(t: Timing) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("expectedFrames", uval(t.expected_frames))
+    o.push("decodedFrames", uval(t.decoded_frames))
+    o.push("deltaFrames", ival(t.delta_frames))
+    o.push("paddingFrames", uval(t.padding_frames))
+    o.push("deltaMs", nval(t.delta_ms))
+    o.push("maxPaddingFrames", uval(t.max_padding_frames))
+    o.push("expectedSampleRate", uval(t.expected_sample_rate))
+    o.push("decodedSampleRate", uval(t.decoded_sample_rate))
+    o.push("expectedChannels", uval(t.expected_channels))
+    o.push("decodedChannels", uval(t.decoded_channels))
+    o.push("sampleRateOk", bval(t.sample_rate_ok))
+    o.push("channelsOk", bval(t.channels_ok))
+    o.push("ok", bval(t.ok))
+    o.finish()
+}
+
+priv struct Alignment {
+    status: str
+    measurable: bool
+    ambiguous: bool
+    aligned: Option<bool>
+    ok: bool
+    lag_frames: Option<i64>
+    lag_ms: Option<f64>
+    confidence: Option<f64>
+    zero_lag_correlation: Option<f64>
+    runner_up_correlation: Option<f64>
+    max_lag_frames: u64
+    window_frames: u64
+    windows_analyzed: u64
+    reason: Option<str>
+    method: str
+}
+
+priv fn ambiguous_alignment(reason: str, max_lag_frames: u64, window_frames: u64, windows_analyzed: u64, zero_lag_correlation: Option<f64>) -> Alignment {
+    Alignment {
+        status: "ambiguous",
+        measurable: false,
+        ambiguous: true,
+        aligned: .None,
+        ok: true,
+        lag_frames: .None,
+        lag_ms: .None,
+        confidence: .None,
+        zero_lag_correlation: match zero_lag_correlation { .Some(v) => .Some(r4(v)), .None => .None },
+        runner_up_correlation: .None,
+        max_lag_frames,
+        window_frames,
+        windows_analyzed,
+        reason: .Some(reason.clone()),
+        method: ALIGNMENT_METHOD,
+    }
+}
+
+priv fn alignment_to_json(a: Alignment) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("status", sval(a.status))
+    o.push("measurable", bval(a.measurable))
+    o.push("ambiguous", bval(a.ambiguous))
+    o.push("aligned", oval_bool(a.aligned))
+    o.push("ok", bval(a.ok))
+    o.push("lagFrames", oval_i64(a.lag_frames))
+    o.push("lagMs", oval(a.lag_ms))
+    o.push("confidence", oval(a.confidence))
+    o.push("zeroLagCorrelation", oval(a.zero_lag_correlation))
+    o.push("runnerUpCorrelation", oval(a.runner_up_correlation))
+    o.push("maxLagFrames", uval(a.max_lag_frames))
+    o.push("windowFrames", uval(a.window_frames))
+    o.push("windowsAnalyzed", uval(a.windows_analyzed))
+    o.push("reason", oval_str(a.reason))
+    o.push("method", sval(a.method))
+    o.finish()
+}
+
+@derive(Copy)
+priv struct Candidate {
+    start: u64
+    energy: f64
+}
+
+priv fn next_power_of_two(n: u64) -> u64 {
+    let p: u64 = 1u64
+    while p < n { p <<= 1 }
+    p
+}
+
+priv fn fft(mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n: u64 = re.len()
+    let j: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let bit: u64 = n >> 1
+        while (j & bit) != 0u64 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+        i += 1
+    }
+    let len: u64 = 2u64
+    while len <= n {
+        let angle = (-2.0 * std.f64.PI) / len.to_f64()
+        let w_re = std.f64.cos(angle)
+        let w_im = std.f64.sin(angle)
+        let half = len >> 1
+        let base: u64 = 0u64
+        while base < n {
+            let cur_re: f64 = 1.0
+            let cur_im: f64 = 0.0
+            for jj in 0..half {
+                let a = base + jj
+                let b = a + half
+                let v_re = re[b] * cur_re - im[b] * cur_im
+                let v_im = re[b] * cur_im + im[b] * cur_re
+                let ar = re[a]
+                let ai = im[a]
+                re[b] = ar - v_re
+                im[b] = ai - v_im
+                re[a] = ar + v_re
+                im[a] = ai + v_im
+                let next_re = cur_re * w_re - cur_im * w_im
+                cur_im = cur_re * w_im + cur_im * w_re
+                cur_re = next_re
+            }
+            base += len
+        }
+        len <<= 1
+    }
+}
+
+priv fn ifft(mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n: u64 = re.len()
+    for i in 0..n { im[i] = -im[i] }
+    fft(mut re, mut im)
+    let inv: f64 = n.to_f64()
+    for i in 0..n {
+        re[i] = re[i] / inv
+        im[i] = -im[i] / inv
+    }
+}
+
+priv fn compute_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: f64) -> Alignment {
+    let channel_count: u64 = std.num.min(source.len(), decoded.len())
+    if !std.f64.is_finite(sample_rate) || sample_rate <= 0.0 || channel_count < 1u64 {
+        return ambiguous_alignment("invalid_input", 0u64, 0u64, 0u64, .None)
+    }
+    let n: u64 = source[0].len()
+    for c in 1..channel_count {
+        let sl = source[c].len()
+        if sl < n { n = sl }
+    }
+    for c in 0..channel_count {
+        let dl = decoded[c].len()
+        if dl < n { n = dl }
+    }
+    if n < 64u64 {
+        return ambiguous_alignment("too_short", 0u64, 0u64, 0u64, .None)
+    }
+    let max_lag_frames: u64 = std.num.min(MAX_ALIGNMENT_LAG_FRAMES, (n - 64u64) / 2u64)
+    let window_frames: u64 = std.num.min(ALIGNMENT_WINDOW_FRAMES, n - 2u64 * max_lag_frames)
+    if max_lag_frames < 1u64 || window_frames < 16u64 {
+        return ambiguous_alignment("too_short", max_lag_frames, 0u64, 0u64, .None)
+    }
+    let min_start: u64 = max_lag_frames
+    let max_start: u64 = n - max_lag_frames - window_frames
+    let min_energy: f64 = ALIGNMENT_MIN_RMS * ALIGNMENT_MIN_RMS * window_frames.to_f64() * channel_count.to_f64()
+    let candidates: Vec<Candidate> = Vec.new<Candidate>()
+    let start: u64 = min_start
+    while start <= max_start {
+        let energy: f64 = 0.0
+        for c in 0..channel_count {
+            let ch: [f32] = source[c]
+            for i in start..start + window_frames {
+                let v = ch[i].to_f64()
+                energy += v * v
+            }
+        }
+        candidates.push(Candidate { start, energy })
+        if max_start - start < window_frames { break }
+        start += window_frames
+    }
+    if candidates.len() == 0u64 {
+        return ambiguous_alignment("too_short", max_lag_frames, window_frames, 0u64, .None)
+    }
+    candidates.sort_by(|a: Candidate, b: Candidate| -> Ordering {
+        if a.energy > b.energy { Ordering.Less }
+        else if a.energy < b.energy { Ordering.Greater }
+        else if a.start < b.start { Ordering.Less }
+        else if a.start > b.start { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let selected: Vec<Candidate> = Vec.with_capacity<Candidate>(std.num.min(ALIGNMENT_MAX_WINDOWS, candidates.len()))
+    for i in 0..std.num.min(ALIGNMENT_MAX_WINDOWS, candidates.len()) {
+        let cand = candidates[i]
+        selected.push(Candidate { start: cand.start, energy: cand.energy })
+    }
+    let any_active: bool = false
+    for i in 0..selected.len() {
+        if selected[i].energy > min_energy { any_active = true }
+    }
+    if !any_active {
+        return ambiguous_alignment("silence_or_too_quiet", max_lag_frames, window_frames, selected.len(), .None)
+    }
+    let active: Vec<Candidate> = Vec.with_capacity<Candidate>(selected.len())
+    for i in 0..selected.len() {
+        if selected[i].energy > min_energy {
+            let cand = selected[i]
+            active.push(Candidate { start: cand.start, energy: cand.energy })
+        }
+    }
+    active.sort_by(|a: Candidate, b: Candidate| -> Ordering {
+        if a.start < b.start { Ordering.Less }
+        else if a.start > b.start { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let lag_count: u64 = 2u64 * max_lag_frames + 1u64
+    let m: u64 = window_frames + 2u64 * max_lag_frames
+    let fft_size: u64 = next_power_of_two(window_frames + m - 1u64)
+    let sum_xy: Vec<f64> = Vec.filled(lag_count, 0.0)
+    let sum_yy: Vec<f64> = Vec.filled(lag_count, 0.0)
+    let total_xx: f64 = 0.0
+    for wi in 0..active.len() {
+        let win_start: u64 = active[wi].start
+        let acc_re: Vec<f64> = Vec.filled(fft_size, 0.0)
+        let acc_im: Vec<f64> = Vec.filled(fft_size, 0.0)
+        let window_xx: f64 = 0.0
+        for c in 0..channel_count {
+            let x_re: Vec<f64> = Vec.filled(fft_size, 0.0)
+            let x_im: Vec<f64> = Vec.filled(fft_size, 0.0)
+            let z_re: Vec<f64> = Vec.filled(fft_size, 0.0)
+            let z_im: Vec<f64> = Vec.filled(fft_size, 0.0)
+            let src: [f32] = source[c]
+            for i in 0..window_frames {
+                let v = src[win_start + i].to_f64()
+                x_re[i] = v
+                window_xx += v * v
+            }
+            let dec: [f32] = decoded[c]
+            let z_start: u64 = win_start - max_lag_frames
+            let prefix: Vec<f64> = Vec.filled(m + 1u64, 0.0)
+            for j in 0..m {
+                let v = dec[z_start + j].to_f64()
+                z_re[j] = v
+                prefix[j + 1u64] = prefix[j] + v * v
+            }
+            for li in 0..lag_count {
+                sum_yy[li] = sum_yy[li] + (prefix[li + window_frames] - prefix[li])
+            }
+            fft(mut x_re, mut x_im)
+            fft(mut z_re, mut z_im)
+            for k in 0..fft_size {
+                let xr = x_re[k]
+                let xi = x_im[k]
+                let zr = z_re[k]
+                let zi = z_im[k]
+                acc_re[k] = acc_re[k] + (xr * zr + xi * zi)
+                acc_im[k] = acc_im[k] + (xr * zi - xi * zr)
+            }
+        }
+        total_xx += window_xx
+        ifft(mut acc_re, mut acc_im)
+        for li in 0..lag_count {
+            sum_xy[li] = sum_xy[li] + acc_re[li]
+        }
+    }
+    let corr: Vec<f64> = Vec.filled(lag_count, 0.0)
+    for li in 0..lag_count {
+        let denom = std.f64.sqrt(total_xx * sum_yy[li])
+        let cval = if denom > 1e-12 { sum_xy[li] / denom } else { 0.0 }
+        if std.f64.is_finite(cval) {
+            corr[li] = std.f64.max(-1.0, std.f64.min(1.0, cval))
+        } else {
+            corr[li] = 0.0
+        }
+    }
+    let best_index: u64 = 0u64
+    for li in 1..lag_count {
+        let cval = corr[li]
+        let best = corr[best_index]
+        if cval > best + 1e-12 {
+            best_index = li
+        } else if std.f64.abs(cval - best) <= 1e-12 {
+            let lag = li.to_i64() - max_lag_frames.to_i64()
+            let best_lag = best_index.to_i64() - max_lag_frames.to_i64()
+            if abs_i64(lag) < abs_i64(best_lag) { best_index = li }
+        }
+    }
+    let best_corr: f64 = corr[best_index]
+    let zero_lag: f64 = corr[max_lag_frames]
+    let best_lag_frames: i64 = best_index.to_i64() - max_lag_frames.to_i64()
+    let runner_up: Option<f64> = .None
+    for li in 0..lag_count {
+        let lag: i64 = li.to_i64() - max_lag_frames.to_i64()
+        if abs_i64(lag - best_lag_frames) < 2i64 { continue }
+        let cval = corr[li]
+        let prev = if li > 0u64 { corr[li - 1u64] } else { -1.0e308 }
+        let next = if li + 1u64 < lag_count { corr[li + 1u64] } else { -1.0e308 }
+        if cval >= prev && cval >= next {
+            match runner_up {
+                .Some(v) => if cval > v { runner_up = .Some(cval) },
+                .None => runner_up = .Some(cval),
+            }
+        }
+    }
+    if best_corr < ALIGNMENT_MIN_CORRELATION {
+        return ambiguous_alignment("low_correlation", max_lag_frames, window_frames, active.len(), .Some(zero_lag))
+    }
+    match runner_up {
+        .Some(ru) => if ru >= best_corr - ALIGNMENT_AMBIGUITY_TOLERANCE {
+            return ambiguous_alignment("periodic_or_competing_peaks", max_lag_frames, window_frames, active.len(), .Some(zero_lag))
+        },
+        .None => {},
+    }
+    if best_lag_frames != 0i64 && best_corr - zero_lag < ALIGNMENT_MIN_ZERO_MARGIN {
+        return ambiguous_alignment("near_zero_tie", max_lag_frames, window_frames, active.len(), .Some(zero_lag))
+    }
+    let aligned: bool = best_lag_frames == 0i64
+    Alignment {
+        status: "measured",
+        measurable: true,
+        ambiguous: false,
+        aligned: .Some(aligned),
+        ok: aligned,
+        lag_frames: .Some(best_lag_frames),
+        lag_ms: .Some(r3(best_lag_frames.to_f64() / sample_rate * 1000.0)),
+        confidence: .Some(r4(best_corr)),
+        zero_lag_correlation: .Some(r4(zero_lag)),
+        runner_up_correlation: match runner_up { .Some(v) => .Some(r4(v)), .None => .None },
+        max_lag_frames,
+        window_frames,
+        windows_analyzed: active.len(),
+        reason: if aligned { .None } else { .Some("signal_shifted") },
+        method: ALIGNMENT_METHOD,
+    }
+}
+
+priv fn build_report(
+    cfg: Config,
+    sample_rate: u64,
+    channel_count: u64,
+    byte_length: u64,
+    integrated_lufs: Option<f64>,
+    true_peak_raw: Option<f64>,
+    timing: Timing,
+    alignment: Alignment,
+    history: Vec<Attempt>,
+    true_peak_ok: bool,
+    loudness_ok: bool,
+    final_gain_db: f64,
+) -> std.json.Value {
+    let rounded_peak: Option<f64> = match true_peak_raw { .Some(v) => .Some(r3(v)), .None => .None }
+    let lufs_delta: Option<f64> = match cfg.target_lufs {
+        .Some(target) => match integrated_lufs {
+            .Some(il) => .Some(r3(il - target)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let headroom: Option<f64> = match rounded_peak {
+        .Some(tp) => .Some(r3(cfg.ceiling_dbtp - tp)),
+        .None => .None,
+    }
+    let checks_timing: bool = timing.ok && alignment.ok
+    let passed: bool = true_peak_ok && loudness_ok && checks_timing
+    let checks: std.json.ObjectBuilder = std.json.object()
+    checks.push("truePeak", bval(true_peak_ok))
+    checks.push("loudness", bval(loudness_ok))
+    checks.push("timing", bval(checks_timing))
+    let hist_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..history.len() {
+        let h = history[i]
+        let ho: std.json.ObjectBuilder = std.json.object()
+        ho.push("attempt", uval(h.attempt))
+        ho.push("gainDb", nval(h.gain_db))
+        ho.push("decodedFrames", uval(h.decoded_frames))
+        ho.push("integratedLufs", oval(h.integrated_lufs))
+        ho.push("truePeakDbtp", oval(h.true_peak_dbtp))
+        ho.push("timingOk", bval(h.timing_ok))
+        ho.push("alignmentOk", bval(h.alignment_ok))
+        ho.push("loudnessOk", bval(h.loudness_ok))
+        ho.push("truePeakOk", bval(h.true_peak_ok))
+        hist_values.push(ho.finish())
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("format", sval(cfg.format))
+    o.push("extension", sval(cfg.extension))
+    o.push("bitrateKbps", uval(cfg.bitrate_kbps))
+    o.push("sampleRate", uval(sample_rate))
+    o.push("channels", uval(channel_count))
+    o.push("byteLength", uval(byte_length))
+    o.push("passed", bval(passed))
+    o.push("attempts", uval(history.len()))
+    o.push("gainDb", nval(r3(final_gain_db)))
+    o.push("integratedLufs", oval(integrated_lufs))
+    o.push("targetLufs", match cfg.target_lufs { .Some(v) => nval(v), .None => std.json.Value.Null })
+    o.push("lufsDelta", oval(lufs_delta))
+    o.push("lufsToleranceLu", nval(LUFS_TOLERANCE))
+    o.push("truePeakDbtp", oval(rounded_peak))
+    o.push("ceilingDbtp", nval(cfg.ceiling_dbtp))
+    o.push("truePeakHeadroomDb", oval(headroom))
+    o.push("timing", timing_to_json(timing))
+    o.push("alignment", alignment_to_json(alignment))
+    o.push("checks", checks.finish())
+    o.push("history", std.json.Value.List { items: hist_values })
+    o.finish()
+}

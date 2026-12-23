@@ -1,0 +1,199 @@
+namespace discovery.tests
+
+priv fn json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => assert false }
+}
+
+priv fn okv(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            .Null
+        },
+    }
+}
+
+priv fn errv(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            std.test.fail_msg("expected error")
+            ""
+        },
+    }
+}
+
+priv fn f(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn fs(v: std.json.Value, key: str) -> str {
+    match f(v, key) {
+        .Str { value } => value,
+        _ => "",
+    }
+}
+
+priv fn fu(v: std.json.Value, key: str) -> u64 {
+    match f(v, key).as_u64() {
+        .Some(x) => x,
+        .None => 999999,
+    }
+}
+
+priv fn fb(v: std.json.Value, key: str) -> bool {
+    match f(v, key) {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn names(v: std.json.Value, key: str, sub: str) -> str {
+    let out: str = ""
+    match f(v, key) {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if i > 0 { out.push(",") }
+                out.push(fs(item, sub))
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn has_named(v: std.json.Value, key: str, sub: str, wanted: str) -> bool {
+    match f(v, key) {
+        .List { items } => {
+            for i in 0..items.len() {
+                if fs(items.get(i).clone(), sub) == wanted { return true }
+            }
+        },
+        _ => {}
+    }
+    false
+}
+
+test "native-discovery-sources-classify-and-count" {
+    assert discovery.classify_device(json("{\"type\":\"dsl\",\"source\":\"const x = 1\"}")) == "dslCustom"
+    assert discovery.classify_device(json("{\"type\":\"dsl\",\"patch\":\"rhodes_tine\"}")) == "dslPatch"
+    assert discovery.classify_device(json("{\"type\":\"dsl\",\"source\":\"patch:rhodes_tine\"}")) == "dslPatch"
+    assert discovery.classify_device(json("{\"type\":\"dsl\",\"source\":\"  \"}")) == "missingEmpty"
+    assert discovery.classify_device(json("{\"type\":\"dsl\",\"source\":\"rhodes_tine\"}")) == "dslPatch"
+    assert discovery.classify_device(json("{\"type\":\"dsl\",\"source\":\"not_a_real_patch\"}")) == "dslCustom"
+    let p = okv(catalog.query("patch", json("{\"name\":\"rhodes_tine\"}")))
+    let src = fs(p, "source")
+    let dev: std.json.ObjectBuilder = std.json.object()
+    dev.push("type", .Str { value: "dsl" })
+    dev.push("source", .Str { value: src.clone() })
+    assert discovery.classify_device(dev.finish()) == "dslPatch"
+    let dev_crlf: std.json.ObjectBuilder = std.json.object()
+    dev_crlf.push("type", .Str { value: "dsl" })
+    let crlf: str = src.replace("\n", "\r\n").clone()
+    crlf.push("\n")
+    dev_crlf.push("source", .Str { value: crlf })
+    assert discovery.classify_device(dev_crlf.finish()) == "dslPatch"
+    assert discovery.classify_device(json("{\"type\":\"stock.multisampler\",\"preset\":\"stock.keys\"}")) == "multisamplerPreset"
+    assert discovery.classify_device(json("{\"type\":\"stock.multisampler\",\"preset\":\"custom\"}")) == "multisamplerPreset"
+    assert discovery.classify_device(json("{\"type\":\"stock.multisampler\",\"sfz\":\"<region>\"}")) == "multisamplerSfz"
+    assert discovery.classify_device(json("{\"type\":\"stock.multisampler\",\"pack\":\"piano\"}")) == "multisamplerPackAsset"
+    assert discovery.classify_device(json("{\"type\":\"stock.multisampler\",\"asset\":\"abc\"}")) == "multisamplerPackAsset"
+    assert discovery.classify_device(json("{\"type\":\"stock.multisampler\"}")) == "missingEmpty"
+    assert discovery.classify_device(json("{\"type\":\"stock.synth\"}")) == "stockSynth"
+    assert discovery.classify_device(json("{\"type\":\"stock.drum\"}")) == "stockDrum"
+    assert discovery.classify_device(json("{\"type\":\"stock.sampler\",\"asset\":\"abc\"}")) == "stockSampler"
+    assert discovery.classify_device(json("{\"type\":\"stock.sampler\"}")) == "missingEmpty"
+    assert discovery.classify_device(json("{\"type\":\"stock.eq\"}")) == "mix"
+    assert discovery.classify_device(json("{\"type\":\"plugin\",\"plugin\":\"x\"}")) == "plugin"
+    assert discovery.classify_device(json("{\"type\":\"mystery\"}")) == "other"
+    let c = discovery.count_devices(json("[{\"type\":\"dsl\",\"source\":\"voice()\"},{\"type\":\"stock.multisampler\",\"preset\":\"stock.keys\"},{\"type\":\"stock.eq\"}]"))
+    assert fu(c, "devices") == 3
+    assert fu(c, "mixDevices") == 1
+    assert fu(c, "authoredDsl") == 1
+    assert fu(f(c, "sources"), "dslCustom") == 1
+    assert fu(f(c, "sources"), "multisamplerPreset") == 1
+    let rep = discovery.count_store(json("[{\"devices\":[{\"type\":\"dsl\",\"source\":\"x()\"}]},null,{\"devices\":[{\"type\":\"dsl\",\"patch\":\"clap\"}]}]"))
+    assert fu(rep, "sessionsScanned") == 3
+    assert fu(rep, "invalidSessions") == 1
+    assert fu(rep, "sessionsWithAuthoredDsl") == 1
+    assert fu(rep, "devices") == 2
+    assert fu(f(rep, "sources"), "dslPatch") == 1
+}
+
+test "native-discovery-capabilities-ranked-metadata-and-project" {
+    let r = okv(discovery.capabilities(json("{\"query\":\"  Orchestra \"}"), .Null, .Null, .Null, .Null))
+    assert fs(r, "query") == "orchestra"
+    assert f(r, "project").is_null()
+    assert has_named(f(r, "builtins"), "presets", "preset", "stock.strings")
+    assert has_named(f(r, "builtins"), "patches", "name", "bowed_string")
+    assert has_named(f(r, "builtins"), "patches", "name", "bowed_string")
+    assert fb(f(r, "plugins"), "scanned") == false
+    assert fs(f(r, "plugins"), "inventoryState") == "unscanned"
+    let all = okv(discovery.capabilities(json("{}"), .Null, .Null, .Null, .Null))
+    assert has_named(f(all, "builtins"), "presets", "preset", "stock.keys")
+    assert has_named(f(all, "builtins"), "presets", "preset", "stock.kit")
+    assert has_named(f(all, "builtins"), "presets", "preset", "stock.strings")
+    assert has_named(f(all, "builtins"), "presets", "preset", "stock.winds")
+    assert has_named(f(all, "builtins"), "presets", "preset", "stock.brass")
+    let no_probe: bool = match f(all, "probe") { .Null => true, _ => false }
+    assert no_probe
+    let inv = json("{\"inventoryState\":\"scanned\",\"scanned\":true,\"scannedAt\":\"now\",\"installed\":{\"clap\":true,\"vst3\":false},\"supportedEntries\":1,\"inventoryEntries\":1,\"entries\":[{\"id\":\"x.tremolo\",\"name\":\"Tremolo\",\"vendor\":\"V\",\"format\":\"clap\",\"kind\":\"effect\",\"status\":\"verified\"}]}")
+    let reg = json("[{\"id\":\"piano-pack\",\"versions\":[{\"version\":\"1.0.0\",\"kind\":\"instrument-pack\",\"integrity\":\"sha256-abc\",\"summary\":\"Piano samples\",\"license\":\"CC0\"},{\"version\":\"2.0.0\",\"kind\":\"code\"}]}]")
+    let inst = json("[{\"id\":\"piano-pack\",\"version\":\"1.0.0\",\"hash\":\"sha256-abc\"}]")
+    let found = okv(discovery.capabilities(json("{\"query\":\"piano\",\"session\":\"s1\"}"), json("{\"session\":\"s1\",\"revision\":\"r2\",\"score\":{\"assets\":[{\"id\":\"sf1\",\"hash\":\"h1\",\"meta\":{\"role\":\"sfz\"},\"available\":true},{\"id\":\"wav1\",\"hash\":\"h2\",\"meta\":{\"role\":\"audio\"}}],\"packages\":[{\"id\":\"piano-pack\",\"version\":\"1.0.0\",\"hash\":\"sha256-abc\"}]}}"), inv, reg, inst))
+    assert fs(f(found, "project"), "revision") == "r2"
+    assert fu(f(found, "project"), "sfzCount") == 1
+    assert fu(f(found, "project"), "audioAssets") == 1
+    assert fs(f(found, "project"), "session") == "s1"
+    assert fb(f(found, "plugins"), "scanned") == true
+    assert fs(f(found, "plugins"), "inventoryState") == "scanned"
+    assert fu(f(found, "plugins"), "matches") == 0
+    let plg = okv(discovery.capabilities(json("{\"query\":\"tremolo\"}"), .Null, inv, .Null, .Null))
+    assert fu(f(plg, "plugins"), "matches") == 1
+    assert fu(f(found, "packs"), "matchingVersions") == 1
+    assert fu(f(found, "packs"), "installedCount") == 1
+    assert fs(f(found, "probe"), "revision") == "r2"
+    assert fs(f(found, "probe"), "session") == "s1"
+    let perc = okv(discovery.capabilities(json("{\"query\":\"snare\"}"), .Null, .Null, .Null, .Null))
+    let note = f(f(perc, "probe"), "notes").at(0) ?? .Null
+    assert fu(note, "pitch") == 38
+}
+
+test "native-discovery-capabilities-errors" {
+    assert errv(discovery.capabilities(json("{\"revision\":\"r\"}"), .Null, .Null, .Null, .Null)).contains("revision requires a session")
+    assert errv(discovery.capabilities(.Null, .Null, .Null, .Null, .Null)) == "BAD_ARGUMENTS: Expected a JSON object"
+    assert errv(discovery.capabilities(json("{\"bogus\":1}"), .Null, .Null, .Null, .Null)) == "UNKNOWN_ARGUMENT: Invalid argument bogus"
+    assert errv(discovery.capabilities(json("{\"query\":5}"), .Null, .Null, .Null, .Null)) == "INVALID_ARGUMENT: Invalid argument query"
+    assert errv(discovery.capabilities(json("{}"), json("[1]"), .Null, .Null, .Null)) == "INVALID_PROJECT: project must be an object or null"
+    assert errv(discovery.capabilities(json("{}"), .Null, .Null, json("{}"), .Null)) == "INVALID_INPUT: registry must be an array"
+    assert errv(discovery.capabilities(json("{}"), .Null, json("[]"), .Null, .Null)) == "INVALID_INPUT: inventory must be an object"
+    assert errv(discovery.capabilities(json("{\"session\":\"s\"}"), .Null, .Null, .Null, .Null)).contains("MISSING_PROJECT")
+}
+
+test "native-discovery-lab-dynamic" {
+    let avail = json("{\"inventoryState\":\"scanned\",\"scanned\":true,\"scannedAt\":\"t\",\"installed\":{\"clap\":true,\"vst3\":false},\"supportedEntries\":2,\"inventoryEntries\":3,\"entries\":[],\"blockCache\":{\"lifetime\":\"host\",\"budget\":16}}")
+    let lab = discovery.lab(avail)
+    assert f(lab, "modeling").is_object()
+    assert f(f(lab, "modeling"), "excitation").is_object()
+    assert f(lab, "music").is_array()
+    assert (f(lab, "devices").len()) == 24
+    assert fs(f(lab, "plugins"), "inventoryState") == "scanned"
+    assert fs(f(lab, "plugins"), "host") == "CLAP+VST3"
+    assert fb(f(lab, "plugins"), "nativeHostInstalled") == true
+    let det = f(f(lab, "plugins"), "detectionOnly")
+    assert (det.len()) == 2
+    assert (det.at(0)?.as_str() ?? "") == "VST3"
+    assert (det.at(1)?.as_str() ?? "") == "LV2"
+    assert fu(f(lab, "blockCache"), "budget") == 16
+    assert (f(lab, "next").len()) == 11
+    let cold = discovery.lab(.Null)
+    assert fs(f(cold, "plugins"), "inventoryState") == "unscanned"
+    assert fb(f(cold, "plugins"), "scanned") == false
+    assert (f(f(cold, "plugins"), "detectionOnly").len()) == 3
+    assert fb(f(cold, "plugins"), "nativeHostInstalled") == false
+}

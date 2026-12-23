@@ -1,0 +1,445 @@
+namespace discovery
+
+priv struct SearchFields {
+    id: str,
+    name: str,
+    kind: str,
+    role: str,
+    detail: str,
+    tags: str,
+}
+
+priv struct SearchPart {
+    raw: str,
+    token: u64,
+    family: u64,
+    identifier: bool,
+    family_match: bool,
+}
+
+priv fn norm_token_list(s: str) -> Vec<str> {
+    let bytes: [u8] = s
+    let raw: Vec<str> = []
+    let cur: str = ""
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        let low: u8 = std.text.ascii_lower(b)
+        let alnum: bool = (low >= 'a' && low <= 'z') || (low >= '0' && low <= '9')
+        if alnum && low < 128u8 {
+            cur.push_byte(low)
+        } else if cur.len() > 0 {
+            raw.push(cur.clone())
+            cur = ""
+        }
+    }
+    if cur.len() > 0 { raw.push(cur.clone()) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let w: str = raw.get_cloned(i) ?? ""
+        if w == "hihat" {
+            out.push("hi")
+            out.push("hat")
+            i += 1
+        } else if w == "hihats" {
+            out.push("hi")
+            out.push("hats")
+            i += 1
+        } else if w == "bass" {
+            let next: str = if i + 1 < raw.len() { raw.get_cloned(i + 1) ?? "" } else { "" }
+            if next == "drum" || next == "drums" {
+                out.push("kick")
+                i += 2
+            } else if next == "synth" || next == "synthesizer" {
+                out.push("bass")
+                i += 2
+            } else {
+                out.push("bass")
+                i += 1
+            }
+        } else if w == "synth" || w == "synthesizer" {
+            let next: str = if i + 1 < raw.len() { raw.get_cloned(i + 1) ?? "" } else { "" }
+            if next == "bass" {
+                out.push("bass")
+                i += 2
+            } else {
+                out.push(w)
+                i += 1
+            }
+        } else {
+            out.push(w)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn norm_tokens(s: str) -> str {
+    std.text.join(norm_token_list(s), " ")
+}
+
+priv fn field_text(raw: str) -> str {
+    let tokens = norm_token_list(raw)
+    let kept: Vec<str> = []
+    for i in 0..tokens.len() {
+        let t: str = tokens.get_cloned(i) ?? ""
+        if t != "voice" && t != "voices" {
+            kept.push(t)
+        }
+    }
+    std.text.join(kept, " ")
+}
+
+priv fn has_word(text: str, word: str) -> bool {
+    if text.len() == 0 { return false }
+    let padded: str = " ${text} "
+    let needle: str = " ${word} "
+    padded.contains(needle)
+}
+
+priv fn has_words(text: str, words: [str]) -> bool {
+    for w in words {
+        if has_word(text, w) { return true }
+    }
+    false
+}
+
+priv fn has_prefix(text: str, prefix: str) -> bool {
+    let toks = text.split(" ")
+    for i in 0..toks.len() {
+        let w: str = toks.get_cloned(i) ?? ""
+        if w.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn has_prefixes(text: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if has_prefix(text, p) { return true }
+    }
+    false
+}
+
+priv fn family_matches(idx: u64, text: str, candidate: bool) -> bool {
+    if idx == 0 {
+        return has_words(text, [
+            "violin", "violins", "viola", "violas", "cello", "cellos",
+            "violoncello", "violoncellos", "fiddle", "fiddles",
+            "contrabass", "contrabasses", "strings",
+            "double bass", "double basses", "bowed string", "bowed strings",
+            "string section", "strings section", "string ensemble", "strings ensemble",
+            "string quartet", "strings quartet",
+        ])
+    }
+    if idx == 1 {
+        return has_words(text, [
+            "woodwind", "woodwinds", "winds", "wood wind", "wood winds",
+            "flute", "flutes", "piccolo", "piccolos", "oboe", "oboes",
+            "clarinet", "clarinets", "bassoon", "bassoons",
+            "sax", "saxes", "saxophone", "saxophones",
+        ])
+    }
+    if idx == 2 {
+        return has_words(text, [
+            "brass", "horn", "horns", "trumpet", "trumpets", "trombone", "trombones",
+            "tuba", "tubas", "cornet", "cornets",
+        ])
+    }
+    if idx == 3 {
+        if has_words(text, ["drum", "drums", "percussion"]) { return true }
+        if candidate {
+            return has_words(text, [
+                "kick", "kicks", "snare", "snares", "clap", "claps",
+                "hihat", "hihats", "hi hat", "hi hats", "hat", "hats",
+                "cymbal", "cymbals",
+            ])
+        }
+        return false
+    }
+    if idx == 4 {
+        return has_words(text, ["kick", "kicks", "808", "808s", "bass drum", "bass drums"])
+    }
+    if idx == 5 {
+        return has_words(text, ["snare", "snares"])
+    }
+    if idx == 6 {
+        return has_words(text, ["clap", "claps", "handclap", "handclaps", "hand clap", "hand claps"])
+    }
+    if idx == 7 {
+        if has_words(text, ["hihat", "hihats", "hi hat", "hi hats", "hat", "hats", "cymbal", "cymbals"]) {
+            return true
+        }
+        if !candidate {
+            return has_words(text, ["metallic hat", "metallic hats"])
+        }
+        return false
+    }
+    if idx == 8 {
+        return has_words(text, [
+            "piano", "pianos", "keys", "keyboard", "keyboards", "rhodes",
+            "electric piano", "ep",
+        ])
+    }
+    if idx == 9 {
+        return has_words(text, [
+            "bass", "basses", "bassline", "basslines", "sub", "subbass", "808", "reese",
+        ])
+    }
+    if idx == 10 {
+        return has_words(text, [
+            "pad", "pads", "soundscape", "soundscapes", "atmosphere", "atmospheres",
+            "ambient layer", "ambient layers",
+        ])
+    }
+    if idx == 11 {
+        return has_words(text, [
+            "pluck", "plucks", "plucked", "plucking", "guitar", "guitars",
+            "harp", "harps", "pizzicato",
+        ])
+    }
+    if idx == 12 {
+        if candidate {
+            return has_words(text, ["vox", "choir", "choirs"]) || has_prefixes(text, ["vocal", "formant"])
+        }
+        return has_words(text, [
+            "vocal", "vocals", "voice", "voices", "choir", "choirs",
+            "vox", "formant", "formants", "singer", "singers",
+        ])
+    }
+    if idx == 13 {
+        return has_words(text, [
+            "bell", "bells", "mallet", "mallets", "marimba", "marimbas",
+            "vibraphone", "vibraphones",
+        ])
+    }
+    if idx == 14 {
+        return has_words(text, ["echo", "echoes", "delay", "delays", "delayed"])
+    }
+    if idx == 15 {
+        return has_words(text, [
+            "room", "rooms", "hall", "halls", "reverb", "reverbs",
+            "reverberation", "ambience", "convolver", "convolvers",
+        ])
+    }
+    if idx == 16 {
+        if candidate {
+            return has_words(text, ["piano", "flute", "marimba", "nylon guitar", "bowed string"])
+        }
+        return has_word(text, "acoustic")
+    }
+    if idx == 17 {
+        return has_words(text, ["effect", "effects", "sfx", "fx"])
+    }
+    if idx == 18 {
+        if candidate {
+            return has_words(text, ["multiband", "dynamic", "dynamics"]) || has_prefixes(text, ["compress", "limit"])
+        }
+        return has_words(text, [
+            "compress", "compression", "compressor", "compressors", "compressed", "compressing",
+            "dynamic", "dynamics", "limit", "limiter", "limiting", "limited",
+        ])
+    }
+    if idx == 19 {
+        return has_words(text, ["fuzz", "drive"]) || has_prefixes(text, ["distort", "overdriv", "saturat", "waveshap"])
+    }
+    if idx == 20 {
+        if candidate {
+            return has_word(text, "pwm analog") || has_words(text, ["synthesizer", "synthesiser"]) || has_prefix(text, "synth")
+        }
+        return has_words(text, [
+            "electronic", "synth", "synths", "synthesizer", "synthesizers",
+            "synthesise", "synthesize",
+        ])
+    }
+    false
+}
+
+priv fn low_strings(q: str) -> bool {
+    return has_words(q, ["double bass", "double basses", "contrabass", "contrabasses"])
+}
+
+priv fn bass_modifier(q: str) -> bool {
+    let toks = q.split(" ")
+    for i in 0..toks.len() {
+        if i + 1 >= toks.len() { continue }
+        let first: str = toks.get_cloned(i) ?? ""
+        if first != "bass" { continue }
+        let second: str = toks.get_cloned(i + 1) ?? ""
+        if has_words(second, [
+            "clarinet", "clarinets", "flute", "flutes", "sax", "saxs",
+            "saxophone", "saxophones", "trombone", "trombones", "guitar", "guitars",
+            "brass", "trumpet", "trumpets", "tuba", "tubas", "horn", "horns",
+            "choir", "choirs", "voice", "voices", "vocal", "vocals",
+            "singer", "singers",
+        ]) { return true }
+    }
+    false
+}
+
+priv fn ensemble_match(q: str) -> bool {
+    return has_words(q, [
+        "orchestra", "orchestras", "orchestral", "symphonic", "symphonies",
+        "symphony", "philharmonic", "classical", "baroque", "concerto", "concertos",
+    ])
+}
+
+priv fn active_families(q: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if low_strings(q) {
+        out.push(0)
+        return out
+    }
+    let modifier: bool = bass_modifier(q)
+    let ens: bool = ensemble_match(q)
+    for i in 0..21 {
+        if modifier && i == 9 { continue }
+        if family_matches(i, q, false) || (i < 3 && ens) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn split_unique(q: str) -> Vec<str> {
+    let parts = q.split(" ")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let p: str = parts.get_cloned(i) ?? ""
+        let found: bool = false
+        for j in 0..out.len() {
+            if (out.get_cloned(j) ?? "") == p { found = true }
+        }
+        if !found { out.push(p) }
+    }
+    out
+}
+
+priv fn search_score(query: str, f: SearchFields) -> u64 {
+    let q = norm_tokens(query)
+    if q.len() == 0 { return 0 }
+    let q_tokens = split_unique(q)
+    let active = active_families(q)
+    let suppress_bass: bool = low_strings(q) || bass_modifier(q)
+    let parts: Vec<SearchPart> = []
+    parts.push(SearchPart { raw: f.id.clone(), token: 200, family: 50, identifier: true, family_match: true })
+    parts.push(SearchPart { raw: f.name.clone(), token: 200, family: 50, identifier: true, family_match: true })
+    parts.push(SearchPart { raw: f.kind.clone(), token: 30, family: 15, identifier: false, family_match: true })
+    parts.push(SearchPart { raw: f.role.clone(), token: 60, family: 30, identifier: false, family_match: true })
+    parts.push(SearchPart { raw: f.detail.clone(), token: 10, family: 5, identifier: false, family_match: true })
+    parts.push(SearchPart { raw: f.tags.clone(), token: 4, family: 0, identifier: false, family_match: false })
+    let seen: Vec<str> = []
+    let score: u64 = 0
+    let exact: bool = false
+    let eligible: bool = false
+    for pi in 0..parts.len() {
+        let p: SearchPart = parts[pi]
+        let text: str = field_text(p.raw)
+        if text.len() == 0 { continue }
+        if !p.family_match && active.len() > 0 { continue }
+        let prefix: str = if p.identifier { "id" } else { "f" }
+        let key: str = "${prefix}:${p.token}:${text}"
+        let dup: bool = false
+        for si in 0..seen.len() {
+            if (seen.get_cloned(si) ?? "") == key { dup = true }
+        }
+        if dup { continue }
+        seen.push(key)
+        if p.identifier && (text == q || text == "stock ${q}") {
+            exact = true
+            eligible = true
+        }
+        if (" ${text} ").contains(" ${q} ") {
+            eligible = true
+        }
+        let words = text.split(" ")
+        for qi in 0..q_tokens.len() {
+            let token: str = q_tokens.get_cloned(qi) ?? ""
+            let present: bool = false
+            for wi in 0..words.len() {
+                if (words.get_cloned(wi) ?? "") == token { present = true }
+            }
+            if present && !(suppress_bass && token == "bass") {
+                score += p.token
+            }
+        }
+        let family_hit: bool = for fi in 0..active.len() {
+            let idx: u64 = active[fi]
+            if family_matches(idx, text, true) { break true }
+        } else { false }
+        if p.family_match && family_hit {
+            eligible = true
+            score += p.family
+        }
+    }
+    if !eligible { return 0 }
+    if exact { return score + 10000 }
+    score
+}
+
+priv fn sort_scores_desc(values: Vec<std.json.Value>, scores: Vec<u64>) -> (Vec<std.json.Value>, Vec<u64>) {
+    let out_values: Vec<std.json.Value> = []
+    let out_scores: Vec<u64> = []
+    let used: Vec<bool> = []
+    for i in 0..values.len() { used.push(false) }
+    for _ in 0..values.len() {
+        let best: u64 = 0
+        let have: bool = false
+        for i in 0..values.len() {
+            if !used[i] {
+                if !have || scores[i] > scores[best] {
+                    best = i
+                    have = true
+                }
+            }
+        }
+        if have {
+            used[best] = true
+            out_values.push(values.get_cloned(best) ?? .Null)
+            out_scores.push(scores[best])
+        }
+    }
+    (out_values, out_scores)
+}
+
+priv fn score_patch(q: str, item: std.json.Value) -> u64 {
+    let name: str = jget(item, "name").as_str() ?? ""
+    let kind: str = jget(item, "kind").as_str() ?? ""
+    let desc: str = jget(item, "description").as_str() ?? ""
+    let character: str = jget(item, "character").as_str() ?? ""
+    let colon: u64 = try { desc.find(":")? } catch { NotFound {} => desc.len() }
+    let role: str = ""
+    let detail: str = ""
+    if colon < desc.len() {
+        role = desc[0..colon].trim().clone()
+        detail = desc[colon + 1..desc.len()].trim().clone()
+    } else {
+        role = desc.trim().clone()
+    }
+    let combined: str = if detail.len() > 0 && character.len() > 0 { "${detail} ${character}" } else if detail.len() > 0 { detail } else { character }
+    let tags: str = genres_join(item)
+    search_score(q, SearchFields { id: name, name: "", kind, role, detail: combined, tags })
+}
+
+priv fn genres_join(v: std.json.Value) -> str {
+    let out: str = ""
+    match v.get_view("genres") {
+        .Some(g) => match g {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.get(i).clone()
+                    let text: str = match item {
+                        .Str { value } => value,
+                        _ => "",
+                    }
+                    if text.len() > 0 {
+                        if out.len() > 0 { out.push(" ") }
+                        out.push(text)
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    out
+}

@@ -1,0 +1,319 @@
+namespace visual
+
+priv fn ok_svg(r: Result<str, str>) -> str {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => { assert false; "" }
+    }
+}
+
+priv fn err_svg(r: Result<str, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn ok_spectrum(r: Result<LogSpectrum, str>) -> LogSpectrum {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; LogSpectrum { columns: Vec.new(), axis: LogAxis { rows: 0u64, columns: 0u64, lowHz: 0.0, highHz: 0.0, floorDb: 0.0, binHz: 0.0, durationMs: 0.0, silent: true } } }
+    }
+}
+
+priv fn ok_sheet(r: Result<(str, Vec<u8>), str>) -> (str, Vec<u8>) {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; ("", Vec.new()) }
+    }
+}
+
+priv fn err_sheet(r: Result<(str, Vec<u8>), str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn json(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => { assert false; .Null } }
+}
+
+priv fn u32be(b: [u8], o: u64) -> u32 {
+    (b[o].to_u32() << 24) | (b[o + 1u64].to_u32() << 16) | (b[o + 2u64].to_u32() << 8) | b[o + 3u64].to_u32()
+}
+
+priv fn empty_channels() -> Vec<Vec<f32>> {
+    Vec.new()
+}
+
+priv fn tone_audio(stereo: bool) -> wav.Audio {
+    let n: u64 = 4096u64
+    let rate: u64 = 48000u64
+    let l: Vec<f32> = Vec.with_capacity(n)
+    let r: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s: f64 = 0.25 * std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / rate.to_f64())
+        l.push(s.to_f32())
+        if stereo {
+            r.push((s * 0.5).to_f32())
+        } else {
+            r.push(s.to_f32())
+        }
+    }
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(l)
+    if stereo { chans.push(r) }
+    wav.Audio { rate, channels: chans }
+}
+
+priv fn silence_audio(frames: u64) -> wav.Audio {
+    let l: Vec<f32> = Vec.filled(frames, 0.0f32)
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(l)
+    wav.Audio { rate: 48000u64, channels: chans }
+}
+
+test "native-visual-svg-primitives-and-markers" {
+    assert fixed(2.0 / 3.0, 2u64) == "0.67"
+    assert fixed(43.0, 1u64) == "43.0"
+    assert fixed(-1.25, 2u64) == "-1.25"
+    assert escape_svg("a&b<c>") == "a&amp;b&lt;c&gt;"
+    assert jnum(1.0) == "1" && jnum(-80.0) == "-80" && jnum(0.0) == "0"
+    assert time_label(0.0) == "0S"
+    assert time_label(0.11) == "0.11S"
+    assert time_label(1.1) == "1.1S"
+    assert frequency_label(440.0) == "440"
+    assert frequency_label(1000.0) == "1K"
+    assert frequency_label(16000.0) == "16K"
+    assert section_marker(.Some(3u64), 0u64) == "B3"
+    assert section_marker(.Some(0u64), 0u64) == "S1"
+    assert section_marker(.None, 4u64) == "S5"
+    let lbl: str = svg_label(8.0, 7.0, "A & B", "#253647")
+    assert lbl.starts_with("<path aria-label=\"A &amp; B\" fill=\"#253647\" d=\"")
+    assert lbl.contains("M9 7h1v1h-1Z")
+    assert lbl.ends_with("\"/>")
+    let lbl2: str = svg_label(0.0, 0.0, "0", "#fff")
+    assert lbl2.contains("M1 0h1v1h-1Z")
+    assert lbl2.contains("M0 1h1v1h-1Z")
+    assert lbl2.contains("fill=\"#fff\"")
+}
+
+test "native-visual-contact-sheet-golden" {
+    let c0: Vec<f64> = [0.0, 1.0]
+    let c1: Vec<f64> = [2.0, 0.5]
+    let cols: Vec<Vec<f64>> = Vec.new()
+    cols.push(c0)
+    cols.push(c1)
+    let wmin: Vec<f64> = [-0.5, 0.2, -0.1]
+    let wmax: Vec<f64> = [0.5, 0.4, 0.3]
+    let notes: Vec<ScoreNote> = Vec.new()
+    notes.push(ScoreNote { at: 10.0, duration: 20.0, pitch: 60u64, velocity: 100u64 })
+    let secs: Vec<SectionBand> = Vec.new()
+    secs.push(SectionBand { label: "A", start: 0.0, end: 50.0, energy: 1.0 })
+    let data: ContactSheetData = ContactSheetData {
+        title: .Some("T 1"),
+        from: 0.0,
+        to: 100.0,
+        waveform: .Some(Waveform { min: wmin, max: wmax }),
+        spectrogram: .Some(Spectrogram { columns: cols, axis: .None }),
+        scope: .None,
+        notes,
+        sections: secs,
+    }
+    let svg: str = ok_svg(contact_sheet(data))
+    let golden: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"512\" font-family=\"monospace\" font-size=\"11\"><text x=\"8\" y=\"20\">T 1</text><g transform=\"translate(0 32)\"><text x=\"8\" y=\"14\" fill=\"#666\">Waveform</text><rect x=\"8\" y=\"20\" width=\"704\" height=\"92\" fill=\"#f5f5f5\"/><path d=\"M125.3 43.0V89.0M360.0 47.6V56.8M594.7 52.2V70.6\" stroke=\"#12577d\" stroke-width=\"1.2\" fill=\"none\"/></g><g transform=\"translate(0 152)\"><text x=\"8\" y=\"14\" fill=\"#666\">Spectrogram</text><rect x=\"8\" y=\"20\" width=\"704\" height=\"92\" fill=\"#f5f5f5\"/><rect x=\"8.0\" y=\"20.0\" width=\"352.0\" height=\"46.0\" fill=\"#222\" opacity=\"0.500\"/><rect x=\"360.0\" y=\"66.0\" width=\"352.0\" height=\"46.0\" fill=\"#222\" opacity=\"1.000\"/><rect x=\"360.0\" y=\"20.0\" width=\"352.0\" height=\"46.0\" fill=\"#222\" opacity=\"0.250\"/></g><g transform=\"translate(0 272)\"><text x=\"8\" y=\"14\" fill=\"#666\">Piano roll</text><rect x=\"8\" y=\"20\" width=\"704\" height=\"92\" fill=\"#f5f5f5\"/><rect x=\"78.4\" y=\"67.5\" width=\"140.8\" height=\"2\" fill=\"#333\" opacity=\"0.84\"/></g><g transform=\"translate(0 392)\"><text x=\"8\" y=\"14\" fill=\"#666\">Sections</text><rect x=\"8\" y=\"20\" width=\"704\" height=\"92\" fill=\"#f5f5f5\"/><rect x=\"8.0\" y=\"20.0\" width=\"352.0\" height=\"92.0\" fill=\"#4a7\" opacity=\"0.75\"/><text x=\"10.0\" y=\"30\" fill=\"#333\">A</text></g></svg>"
+    assert svg == golden
+}
+
+test "native-visual-contact-sheet-log-scope-and-validation" {
+    let c0: Vec<f64> = [-80.0, -50.0]
+    let c1: Vec<f64> = [0.0, -20.0]
+    let cols: Vec<Vec<f64>> = Vec.new()
+    cols.push(c0)
+    cols.push(c1)
+    let sc_l: Vec<f64> = [0.5, -0.5, 0.0]
+    let sc_r: Vec<f64> = [0.25, -0.25, 0.0]
+    let secs: Vec<SectionBand> = Vec.new()
+    secs.push(SectionBand { label: "INTRO", start: 0.0, end: 50.0, energy: 0.5 })
+    let axis: LogAxis = LogAxis { rows: 2u64, columns: 2u64, lowHz: 20.0, highHz: 20000.0, floorDb: -80.0, binHz: 5.859, durationMs: 1000.0, silent: false }
+    let data: ContactSheetData = ContactSheetData {
+        title: .Some("LOG"),
+        from: 0.0,
+        to: 100.0,
+        waveform: .None,
+        spectrogram: .Some(Spectrogram { columns: cols, axis: .Some(axis) }),
+        scope: .Some(Scope { left: sc_l, right: sc_r }),
+        notes: Vec.new(),
+        sections: secs,
+    }
+    let svg: str = ok_svg(contact_sheet(data))
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"")
+    assert svg.contains("Spectrogram / log Hz / relative peak")
+    assert svg.contains("<rect x=\"8\" y=\"20\" width=\"704\" height=\"208\" fill=\"#10192e\"/>")
+    assert svg.contains("scale(352 104)")
+    assert svg.contains("#fff8cf")
+    assert svg.contains("stroke=\"#444\"")
+    assert svg.contains("aria-label=\"8K\"")
+    assert svg.contains("aria-label=\"0.5S\"")
+    assert svg.contains("aria-label=\"INTRO\"")
+    assert !svg.contains("<text")
+    let empty: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .None, spectrogram: .None, scope: .None, notes: Vec.new(), sections: Vec.new() }
+    let plain: str = ok_svg(contact_sheet(empty))
+    assert plain == "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"8\" font-family=\"monospace\" font-size=\"11\"></svg>"
+    let bad_range: ContactSheetData = ContactSheetData { title: .None, from: 5.0, to: 5.0, waveform: .None, spectrogram: .None, scope: .None, notes: Vec.new(), sections: Vec.new() }
+    assert err_svg(contact_sheet(bad_range)) == "range.from must be < range.to"
+    let empty_wave: Vec<f64> = Vec.new()
+    let bad_wave: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .Some(Waveform { min: empty_wave.clone(), max: empty_wave }), spectrogram: .None, scope: .None, notes: Vec.new(), sections: Vec.new() }
+    assert err_svg(contact_sheet(bad_wave)) == "waveform.min: empty"
+    let w1: Vec<f64> = [0.5]
+    let w2: Vec<f64> = [-0.5]
+    let bad_wave2: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .Some(Waveform { min: w1, max: w2 }), spectrogram: .None, scope: .None, notes: Vec.new(), sections: Vec.new() }
+    assert err_svg(contact_sheet(bad_wave2)) == "waveform.min[0] exceeds max"
+    let empty_cols: Vec<Vec<f64>> = Vec.new()
+    let bad_spec: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .None, spectrogram: .Some(Spectrogram { columns: empty_cols, axis: .None }), scope: .None, notes: Vec.new(), sections: Vec.new() }
+    assert err_svg(contact_sheet(bad_spec)) == "spectrogram.columns: empty"
+    let zero_bins: Vec<f64> = Vec.new()
+    let zero_cols: Vec<Vec<f64>> = Vec.new()
+    zero_cols.push(zero_bins)
+    let bad_spec2: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .None, spectrogram: .Some(Spectrogram { columns: zero_cols, axis: .None }), scope: .None, notes: Vec.new(), sections: Vec.new() }
+    assert err_svg(contact_sheet(bad_spec2)) == "spectrogram: zero bins"
+    let bad_scope_left: Vec<f64> = [0.1]
+    let bad_scope_right: Vec<f64> = [0.1, 0.2]
+    let bad_scope: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .None, spectrogram: .None, scope: .Some(Scope { left: bad_scope_left, right: bad_scope_right }), notes: Vec.new(), sections: Vec.new() }
+    assert err_svg(contact_sheet(bad_scope)) == "scope.left/right length mismatch"
+    let bad_notes: Vec<ScoreNote> = Vec.new()
+    bad_notes.push(ScoreNote { at: 0.0, duration: 1.0, pitch: 128u64, velocity: 100u64 })
+    let bad_note_data: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .None, spectrogram: .None, scope: .None, notes: bad_notes, sections: Vec.new() }
+    assert err_svg(contact_sheet(bad_note_data)) == "notes[0].pitch must be integer 0..127"
+    let bad_secs: Vec<SectionBand> = Vec.new()
+    bad_secs.push(SectionBand { label: "X", start: 5.0, end: 5.0, energy: 1.0 })
+    let bad_sec_data: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .None, spectrogram: .None, scope: .None, notes: Vec.new(), sections: bad_secs }
+    assert err_svg(contact_sheet(bad_sec_data)) == "sections[0].end must be > start"
+}
+
+test "native-visual-spectrum-silence-and-tone" {
+    let silent: wav.Audio = silence_audio(8u64)
+    let sp: LogSpectrum = ok_spectrum(log_spectrum(silent))
+    assert sp.axis.rows == 112u64 && sp.axis.columns == 1u64
+    assert sp.columns.len() == 1u64 && sp.columns[0].len() == 112u64
+    assert sp.axis.floorDb == -80.0 && sp.axis.silent
+    assert sp.axis.lowHz == 20.0 && sp.axis.highHz == 20000.0
+    assert fixed(sp.axis.durationMs, 3u64) == "0.167"
+    for j in 0..112u64 { assert sp.columns[0][j] == -80.0 }
+    let tone: wav.Audio = tone_audio(false)
+    let st: LogSpectrum = ok_spectrum(log_spectrum(tone))
+    assert st.axis.rows == 112u64 && st.axis.columns == 2u64
+    assert st.columns.len() == 2u64 && st.columns[0].len() == 112u64
+    assert !st.axis.silent
+    assert fixed(st.axis.durationMs, 3u64) == "85.333"
+    assert fixed(st.axis.binHz, 3u64) == "5.859"
+    let hot: u64 = 0u64
+    for i in 0..st.columns.len() {
+        for j in 0..112u64 {
+            if st.columns[i][j] > -80.0 { hot += 1u64 }
+            assert st.columns[i][j] <= 0.0 && st.columns[i][j] >= -80.0
+        }
+    }
+    assert hot > 0u64
+}
+
+test "native-visual-sheet-mono-stereo-renderer" {
+    let mono: wav.Audio = tone_audio(false)
+    let args: std.json.Value = .Null
+    let res: (str, Vec<u8>) = ok_sheet(sheet(mono, args))
+    let svg: str = res.0
+    let png: Vec<u8> = res.1
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"400\"")
+    assert svg.contains("0.085 s  /  48000 Hz  /  mono")
+    assert svg.contains("Waveform")
+    assert svg.contains("Spectrogram / log Hz / relative peak")
+    assert !svg.contains("Scope")
+    assert !svg.contains("Sections")
+    assert png.len() > 100u64
+    let sig: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    for i in 0..8u64 { assert png[i] == sig[i] }
+    assert u32be(png, 16u64) == 1440u32
+    assert u32be(png, 20u64) == 800u32
+    let again: (str, Vec<u8>) = ok_sheet(sheet(tone_audio(false), args))
+    assert again.0 == svg
+    assert again.1.len() == png.len()
+    for i in 0..png.len() { assert png[i] == again.1[i] }
+    let raster: image.Raster = match image.rasterize(svg) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; image.Raster { width: 0u64, height: 0u64, rgba: Vec.new() } }
+    }
+    assert raster.width == 1440u64 && raster.height == 800u64
+    let bg: u64 = 0u64
+    let wave_col: u64 = 0u64
+    let log_bg: u64 = 0u64
+    let max_cell: u64 = 0u64
+    let legend: u64 = 0u64
+    for i in 0..raster.rgba.len() / 4u64 {
+        let o: u64 = i * 4u64
+        let r: u8 = raster.rgba[o]
+        let g: u8 = raster.rgba[o + 1u64]
+        let b: u8 = raster.rgba[o + 2u64]
+        if r == 245u8 && g == 245u8 && b == 245u8 { bg += 1u64 }
+        if r == 18u8 && g == 87u8 && b == 125u8 { wave_col += 1u64 }
+        if r == 16u8 && g == 25u8 && b == 46u8 { log_bg += 1u64 }
+        if r == 255u8 && g == 248u8 && b == 207u8 { max_cell += 1u64 }
+        if r == 255u8 && g == 174u8 && b == 76u8 { legend += 1u64 }
+    }
+    assert bg > 1000u64
+    assert wave_col > 0u64
+    assert log_bg > 1000u64
+    assert max_cell > 0u64
+    assert legend > 0u64
+    let stereo: wav.Audio = tone_audio(true)
+    let args2: std.json.Value = json("{\"sections\":[{\"fromMs\":0,\"toMs\":85.33333333333333,\"fromBar\":1,\"energyShare\":1}]}")
+    let res2: (str, Vec<u8>) = ok_sheet(sheet(stereo, args2))
+    assert res2.0.contains("0.085 s  /  48000 Hz  /  stereo")
+    assert res2.0.contains("Scope")
+    assert res2.0.contains("<polyline points=\"")
+    assert res2.0.contains("Sections")
+    assert res2.0.contains("aria-label=\"B1\"")
+    assert res2.0.contains("height=\"640\"")
+    assert u32be(res2.1, 16u64) == 1440u32
+    assert u32be(res2.1, 20u64) == 1280u32
+    let wrapped: std.json.Value = json("{\"title\":\"MY <SHEET>\",\"notes\":[{\"at\":10,\"duration\":20,\"pitch\":60,\"velocity\":100}],\"sections\":[{\"label\":\"A&B\",\"start\":0,\"end\":2000,\"energy\":1}]}")
+    let res3: (str, Vec<u8>) = ok_sheet(sheet(tone_audio(false), wrapped))
+    assert res3.0.contains("MY &lt;SHEET&gt;")
+    assert res3.0.contains("A&amp;B")
+    assert res3.0.contains("Piano roll")
+    assert res3.1.len() > 100u64
+}
+
+test "native-visual-sheet-rejects-malformed-inputs" {
+    assert err_sheet(sheet(wav.Audio { rate: 48000u64, channels: empty_channels() }, .Null)) == "Sheet requires nonempty mono or stereo audio"
+    let one: Vec<f32> = [0.0, 0.25]
+    let three: Vec<Vec<f32>> = Vec.new()
+    three.push(one.clone())
+    three.push(one.clone())
+    three.push(one.clone())
+    assert err_sheet(sheet(wav.Audio { rate: 48000u64, channels: three }, .Null)) == "Sheet requires nonempty mono or stereo audio"
+    let two_a: Vec<Vec<f32>> = Vec.new()
+    two_a.push(one.clone())
+    two_a.push(one.clone())
+    assert err_sheet(sheet(wav.Audio { rate: 0u64, channels: two_a }, .Null)) == "sampleRate must be in 1..=4000000"
+    let short: Vec<f32> = [0.0]
+    let ragged: Vec<Vec<f32>> = Vec.new()
+    ragged.push(one)
+    ragged.push(short)
+    assert err_sheet(sheet(wav.Audio { rate: 48000u64, channels: ragged }, .Null)) == "channels must have equal length"
+    let bad_sample: Vec<f32> = [0.0, std.f32.from_bits(0x7fc0_0000u32)]
+    let bad_ch: Vec<Vec<f32>> = Vec.new()
+    bad_ch.push(bad_sample)
+    assert err_sheet(sheet(wav.Audio { rate: 48000u64, channels: bad_ch }, .Null)) == "audio samples must be finite"
+    let tone: wav.Audio = tone_audio(false)
+    assert err_sheet(sheet(tone, json("[1,2]"))) == "args: expected an object"
+    assert err_sheet(sheet(tone, json("{\"sections\":{}}"))) == "sections: expected an array"
+    assert err_sheet(sheet(tone, json("{\"sections\":[{}]}"))) == "sections[0].energyShare: expected finite number"
+    assert err_sheet(sheet(tone, json("{\"sections\":[{\"fromMs\":0,\"toMs\":10,\"energyShare\":-1}]}"))) == "sections[0].energy must be >= 0"
+    assert err_sheet(sheet(tone, json("{\"sections\":[{\"fromMs\":10,\"toMs\":10,\"energyShare\":1}]}"))) == "sections[0].end must be > start"
+    assert err_sheet(sheet(tone, json("{\"sections\":[{\"label\":\"A\",\"start\":0,\"end\":10}]}"))) == "sections[0].energyShare: expected finite number"
+    assert err_sheet(sheet(tone, json("{\"notes\":[{\"at\":0,\"duration\":1,\"pitch\":128,\"velocity\":1}]}"))) == "notes[0].pitch must be integer 0..127"
+    assert err_sheet(sheet(tone, json("{\"notes\":[{\"at\":0,\"duration\":1,\"pitch\":60,\"velocity\":0}]}"))) == "notes[0].velocity must be integer 1..127"
+    assert err_sheet(sheet(tone, json("{\"notes\":[{\"at\":0,\"duration\":0,\"pitch\":60,\"velocity\":1}]}"))) == "notes[0].duration must be > 0"
+    assert err_sheet(sheet(tone, json("{\"title\":5}"))) == "title: expected string"
+}
