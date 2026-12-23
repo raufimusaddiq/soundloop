@@ -1,0 +1,85 @@
+namespace acceptance
+
+priv fn command(home: str, args: Vec<str>, stdin: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let program = std.sys.Env.var("SOUNDLOOP_BIN") ?? "../../artifacts/soundloop-blood"
+    let cmd = std.sys.command(std.sys.Fs.resolve(program)?)
+    cmd.cwd = home.clone()
+    cmd.env = .Some(["SOUNDLOOP_HOME=$home", "HOME=$home", "TMPDIR=$home", "PATH="])
+    cmd.timeout_ns = 15_000_000_000
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let child = std.sys.spawn_stdin(cmd)?
+    if !stdin.is_empty() {
+        try { child.write_all(stdin)? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.PipeChild.abort(move child)
+                fail std.sys.io(kind, path)
+            }
+        }
+    }
+    std.sys.PipeChild.close(move child)?
+}
+
+priv fn run(home: str, args: Vec<str>) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let out = command(home, args, "")?
+    assert out.stderr == ""
+    assert out.status == std.sys.Exit.Code { code: 0 }
+    std.json.Value.parse(out.stdout)?
+}
+
+test "native-fresh-process-release-discovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let version = run(home, ["version", "--json"])?
+        assert version.get("name")?.as_str() == .Some("soundloop")
+        let catalog = run(home, ["describe"])?
+        let tools = catalog.get("tools")?
+        assert tools.len() > 0
+        let out = command(home, ["mcp"], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")?
+        assert out.stderr == ""
+        assert out.status == std.sys.Exit.Code { code: 0 }
+        let frame = std.json.Value.parse(out.stdout)?
+        assert frame.get("id")?.as_u64() == .Some(1)
+        let entries = frame.get("result")?.get("tools")?
+        assert entries.len() == tools.len()
+        for i in 0..entries.len() {
+            let tool = entries.at(i)?
+            let name = tool.get("name")?.as_str() ?? ""
+            let cli = tools.get(name)?
+            assert cli.get("inputSchema")? == tool.get("inputSchema")?
+            assert cli.get("description")? == tool.get("description")?
+        }
+    }
+}
+
+test "native-two-scores-survive-process-restart-edit-retry-and-restore" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let projects = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/projects.json")?)?.get("projects")?
+        assert projects.len() == 2
+        for i in 0..projects.len() {
+            let p = projects.at(i)?
+            let created = run(home, ["create", p.get("source")?.as_str() ?? ""])?
+            let id = created.get("session")?
+            let rev = created.get("revision")?
+            assert rev == p.get("revision")?
+            let session = id.encode()
+            let read = run(home, ["read", "{\"session\":$session}"])?
+            assert read.get("revision")? == rev
+            let snap = run(home, ["snapshot", "{\"session\":$session,\"name\":\"original\"}"])?
+            assert snap.get("revision")? == rev
+            let args = p.get("mutation")?
+            let edit = "{\"session\":$session,\"base\":${rev.encode()},\"requestId\":${args.get("requestId")?.encode()},\"bpm\":107}"
+            let first = run(home, ["edit", edit.clone()])?
+            let replay = run(home, ["edit", edit])?
+            assert first.get("revision")? == p.get("next")?
+            assert replay.get("revision")? == p.get("replay")?
+            let undo = "{\"session\":$session,\"base\":${p.get("next")?.encode()},\"requestId\":\"undo\",\"name\":\"original\"}"
+            let restored = run(home, ["restore", undo])?
+            assert restored.get("revision")? == p.get("restored")?
+        }
+    }
+}
