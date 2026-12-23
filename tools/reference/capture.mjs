@@ -31,6 +31,15 @@ for (const src of [
  const r=compileDsl(src)
  if(!r.ok)invalid.push({source:src,...r.error});else console.log("accepted prior",src)
 }
+const raw = [
+  '{"n":-0,"x":1.0,"large":1e21}',
+  '{"k":1,"k":2,"nested":{"x":null,"x":"last"}}',
+  '{"lone":"\\ud800","low":"\\udfff"}',
+  '{"10":1,"9":2,"first":"a","𝄞":"b","\\ue000":"c"}'
+].map(input=>{
+  const text=canonical(JSON.parse(input))
+  return {input,text,hash:sha(text)}
+})
 const identity=[]
 for (const value of [
  {z:0,a:1,foo:[null,true,"🎵\t\n"]},
@@ -42,5 +51,5 @@ for (const value of [
  const text=canonical(value);identity.push({value,text,hash:sha(text)})
 }
 await Bun.write("fixtures/blood/dsp.json",JSON.stringify({...head,patches,invalid},null,2)+"\n")
-await Bun.write("fixtures/blood/identity.json",JSON.stringify({...head,identity},null,2)+"\n")
+await Bun.write("fixtures/blood/identity.json",JSON.stringify({...head,identity,raw},null,2)+"\n")
 console.log({compiled:patches.length,invalid:invalid.length,identity:identity.length})
