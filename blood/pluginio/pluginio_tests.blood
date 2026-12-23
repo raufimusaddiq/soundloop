@@ -30,6 +30,16 @@ priv fn one_frame(kind: ErrorKind, code: str) -> bool {
     e.code == code && e.kind == kind
 }
 
+priv fn valid_utf8_text(s: str) -> bool {
+    let raw: Vec<u8> = str_to_vec(s)
+    try {
+        std.bytes.validate_utf8(raw.view_of())?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
 test "native-protocol-constants-and-layout" {
     assert CTRL_WORDS == 24u64
     assert CTRL_BYTES == 96u64
@@ -358,4 +368,139 @@ test "native-private-state-dir-under-memfs" {
         let gone = sd.dir()
         assert gone.len() > 0u64
     }
+}
+
+test "native-request-timeout-per-op-budget" {
+    assert op_timeout_ms("init", 30000u64, 2000u64) == 30000u64
+    assert op_timeout_ms("activate", 30000u64, 2000u64) == 30000u64
+    assert op_timeout_ms("save_state", 30000u64, 2000u64) == 30000u64
+    assert op_timeout_ms("load_state", 30000u64, 2000u64) == 30000u64
+    assert op_timeout_ms("load_preset", 30000u64, 2000u64) == 30000u64
+    assert op_timeout_ms("process", 30000u64, 2000u64) == 2000u64
+    assert op_timeout_ms("reset", 30000u64, 2000u64) == 2000u64
+    assert request_timeout_ms("init", 30000u64, 2000u64, 0u64) == 30000u64
+    assert request_timeout_ms("process", 30000u64, 2000u64, 0u64) == 2000u64
+    assert request_timeout_ms("init", 30000u64, 2000u64, 77u64) == 77u64
+    assert request_timeout_ms("process", 30000u64, 2000u64, 77u64) == 77u64
+    let cfg: HostConfig = HostConfig.new("host", "/tmp")
+    assert cfg.timeout_ms == 2000u64
+    assert cfg.startup_timeout_ms == 30000u64
+    assert cfg.trusted_roots.len() == 0u64
+}
+
+test "native-init-path-trust-validation-fails-closed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/plugins", 448u32)?
+        std.sys.Fs.create_dir_mode("/elsewhere", 448u32)?
+        std.sys.Fs.write("/plugins/ok.clap", str_to_vec("x"))?
+        std.sys.Fs.write("/elsewhere/evil.clap", str_to_vec("x"))?
+        std.sys.Fs.symlink("/plugins/ok.clap", "/plugins/link-inside.clap")?
+        std.sys.Fs.symlink("/elsewhere/evil.clap", "/plugins/link-outside.clap")?
+        std.sys.Fs.symlink("/plugins", "/rootlink")?
+        let roots: [str; 1] = ["/plugins"]
+        match validate_trusted_binary("/plugins/ok.clap", roots) {
+            .Ok(p) => assert p == "/plugins/ok.clap",
+            .Err(_) => assert false,
+        }
+        match validate_trusted_binary("/plugins/link-inside.clap", roots) {
+            .Ok(p) => assert p == "/plugins/ok.clap",
+            .Err(_) => assert false,
+        }
+        let wire = init_wire(b"{\"op\":\"init\",\"path\":\"/plugins/link-inside.clap\",\"rate\":48000}", roots)?
+        let payload = std.json.Value.parse(wire)?
+        assert payload.get("path")?.as_str() == .Some("/plugins/ok.clap")
+        assert payload.get("rate")?.as_u64() == .Some(48000)
+        assert payload.get("op")?.as_str() == .Some("init")
+        assert init_wire(b"{\"op\":\"init\",\"path\":\"/plugins/link-outside.clap\"}", roots).is_err()
+        assert parse_request(b"{\"op\":\"init\",\"op\":\"quit\",\"path\":\"/plugins/ok.clap\"}").is_err()
+        let slash_roots: [str; 1] = ["/plugins/"]
+        assert validate_trusted_binary("/plugins/ok.clap", slash_roots).is_ok()
+        let link_roots: [str; 1] = ["/rootlink"]
+        assert validate_trusted_binary("/plugins/ok.clap", link_roots).is_ok()
+        let no_roots: Vec<str> = Vec.with_capacity<str>(0)
+        assert rcode(validate_trusted_binary("/plugins/ok.clap", no_roots.view_of())) == "PLUGIN_UNTRUSTED"
+        assert rcode(validate_trusted_binary("/plugins/link-outside.clap", roots)) == "PLUGIN_UNTRUSTED"
+        assert rcode(validate_trusted_binary("/elsewhere/evil.clap", roots)) == "PLUGIN_UNTRUSTED"
+        assert rcode(validate_trusted_binary("/plugins/../elsewhere/evil.clap", roots)) == "PLUGIN_UNTRUSTED"
+        assert rcode(validate_trusted_binary("/plugins/missing.clap", roots)) == "PLUGIN_UNTRUSTED"
+        assert rcode(validate_trusted_binary("/plugins", roots)) == "PLUGIN_UNTRUSTED"
+        let file_roots: [str; 1] = ["/plugins/ok.clap"]
+        assert rcode(validate_trusted_binary("/plugins/ok.clap", file_roots)) == "PLUGIN_UNTRUSTED"
+        let esc: Result<str, PluginError> = validate_trusted_binary("/elsewhere/evil.clap", roots)
+        match esc {
+            .Err(e) => {
+                assert e.kind is ErrorKind.Untrusted
+                assert e.code == "PLUGIN_UNTRUSTED"
+                assert !e.message.contains("/")
+                assert !e.message.contains("elsewhere")
+                assert !e.message.contains("plugins")
+            },
+            .Ok(_) => assert false,
+        }
+        match parse_init_path(b"{\"op\":\"init\",\"path\":\"/plugins/ok.clap\"}") {
+            .Ok(.Some(p)) => assert p == "/plugins/ok.clap",
+            _ => assert false,
+        }
+        match parse_init_path(b"{\"op\":\"quit\"}") {
+            .Ok(.None) => assert true,
+            _ => assert false,
+        }
+        assert rcode(parse_init_path(b"{\"op\":\"init\"}")) == "BAD_REQUEST"
+    }
+}
+
+test "native-stderr-tail-bounded-utf8-safe" {
+    assert STDERR_TAIL_MAX == 2048u64
+    let small: [u8; 3] = [97u8, 98u8, 99u8]
+    assert append_stderr_tail("", small) == "abc"
+    let big: Vec<u8> = str_to_vec(std.text.repeat("a", 3000u64))
+    let tail: str = append_stderr_tail("", big.view_of())
+    assert tail.len == 2048u64
+    assert valid_utf8_text(tail)
+    assert tail == std.text.repeat("a", 2048u64)
+    let multibyte: Vec<u8> = str_to_vec("\u{e9}${std.text.repeat("a", 2047u64)}")
+    let mb_tail: str = append_stderr_tail("", multibyte.view_of())
+    assert mb_tail.len <= 2048u64
+    assert valid_utf8_text(mb_tail)
+    assert mb_tail == std.text.repeat("a", 2047u64)
+    let invalid: [u8; 3] = [255u8, 97u8, 98u8]
+    let lossy: str = append_stderr_tail("", invalid)
+    assert valid_utf8_text(lossy)
+    assert lossy.ends_with("ab")
+    let acc: str = ""
+    let chunk: Vec<u8> = str_to_vec(std.text.repeat("z", 500u64))
+    for _ in 0..10u64 {
+        acc = append_stderr_tail(acc, chunk.view_of())
+    }
+    assert acc.len == 2048u64
+    assert valid_utf8_text(acc)
+    assert acc == std.text.repeat("z", 2048u64)
+    let empty: [u8] = []
+    assert append_stderr_tail("tail", empty) == "tail"
+}
+
+test "native-private-child-diagnostics-not-in-public-error" {
+    let e: PluginError = PluginError.make(.Crashed, "host closed its output at /secret/plugin")
+    e.child_exit_code = .Some(42)
+    e.child_stderr_tail = "private tail /secret/plugin\n"
+    assert PluginError.child_exit_code_of(e) == .Some(42)
+    assert PluginError.child_stderr_tail_of(e) == "private tail /secret/plugin\n"
+    let c: PluginError = error_clone(e)
+    assert PluginError.child_exit_code_of(c) == .Some(42)
+    assert PluginError.child_stderr_tail_of(c) == "private tail /secret/plugin\n"
+    let public: str = error_reply_json(e)
+    assert public.contains("PLUGIN_CRASHED")
+    assert !public.contains("private tail")
+    assert !public.contains("/secret")
+    let parsed: ReplyMeta = match parse_reply(str_to_vec(public).view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; ReplyMeta { ok: false, code: .None, error: .None, value: .Null } },
+    }
+    assert !parsed.ok
+    let re: PluginError = reply_error(parsed)
+    assert re.code == "PLUGIN_CRASHED"
+    let from_untrusted: ReplyMeta = ReplyMeta { ok: false, code: .Some("PLUGIN_UNTRUSTED"), error: .Some("no trusted plugin roots tuned"), value: .Null }
+    let ue: PluginError = reply_error(from_untrusted)
+    assert ue.kind is ErrorKind.Untrusted && ue.code == "PLUGIN_UNTRUSTED"
+    assert one_frame(.Untrusted, "PLUGIN_UNTRUSTED")
 }

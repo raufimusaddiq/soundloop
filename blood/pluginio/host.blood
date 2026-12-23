@@ -152,6 +152,7 @@ pub struct HostConfig {
     pub startup_timeout_ms: u64,
     pub state_parent: str,
     pub extra_env: Vec<(str, str)>,
+    pub trusted_roots: Vec<str>,
 }
 
 pub fn HostConfig.new(program: str, state_parent: str) -> HostConfig {
@@ -161,6 +162,7 @@ pub fn HostConfig.new(program: str, state_parent: str) -> HostConfig {
         startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
         state_parent: state_parent.clone(),
         extra_env: Vec.with_capacity<(str, str)>(0),
+        trusted_roots: Vec.with_capacity<str>(0),
     }
 }
 
@@ -233,14 +235,130 @@ pub struct PluginHost {
     priv state_seq: u64,
 }
 
-priv fn append_stderr_tail(tail: str, chunk: [u8]) -> str {
-    let text: str = std.text.from_utf8_lossy(chunk)
-    let joined: str = "${tail}${text}"
-    if joined.len() > 2048u64 {
-        let at: u64 = std.text.floor_char_boundary(joined, joined.len() - 2048u64)
-        return joined[at..joined.len()].clone()
+const STDERR_TAIL_MAX: u64 = 2048
+const STDERR_DRAIN_MAX_READS: u64 = 8
+const STDERR_DRAIN_TIMEOUT_NS: u64 = 0
+const CHILD_CRASH_EXIT_WAIT_NS: u64 = 50_000_000
+
+priv fn trim_utf8_tail(text: str) -> str {
+    if text.len <= STDERR_TAIL_MAX {
+        return text.clone()
     }
-    joined
+    let i: u64 = text.len - STDERR_TAIL_MAX
+    while i < text.len && !text.is_char_boundary(i) {
+        i += 1
+    }
+    text[i..text.len].clone()
+}
+
+pub fn append_stderr_tail(tail: str, chunk: [u8]) -> str {
+    let text: str = std.text.from_utf8_lossy(chunk)
+    let a: str = trim_utf8_tail(tail)
+    let b: str = trim_utf8_tail(text)
+    if a.len == 0 { return b }
+    if b.len == 0 { return a }
+    trim_utf8_tail("${a}${b}")
+}
+
+priv fn drain_stderr(mut child: std.sys.IoChild, mut tail: str) {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    let reads: u64 = 0
+    while reads < STDERR_DRAIN_MAX_READS {
+        buf.clear()
+        let n: u64 = try {
+            child.read_stderr_within(mut buf, STDERR_DRAIN_TIMEOUT_NS)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 { break }
+        tail = append_stderr_tail(tail, buf.view_of())
+        reads += 1
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StdoutRead {
+    Data,
+    Eof,
+    Timeout,
+    Error,
+}
+
+priv fn read_stdout_step(mut child: std.sys.IoChild, mut host: PluginHost, timeout_ns: u64) -> StdoutRead {
+    let outcome: StdoutRead = try {
+        let n: u64 = child.read_stdout_within(mut host.pending, timeout_ns)?
+        if n == 0u64 { StdoutRead.Eof } else { StdoutRead.Data }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { StdoutRead.Timeout } else { StdoutRead.Error },
+    }
+    drain_stderr(mut child, mut host.stderr_tail)
+    outcome
+}
+
+priv fn has_dotdot_segment(path: str) -> bool {
+    let n: u64 = path.len
+    let i: u64 = 0
+    while i < n {
+        if path.byte(i) == '.' && i + 1 < n && path.byte(i + 1) == '.' {
+            let before: bool = i == 0 || path.byte(i - 1) == '/' || path.byte(i - 1) == '\\'
+            let after: bool = i + 2 == n || path.byte(i + 2) == '/' || path.byte(i + 2) == '\\'
+            if before && after { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn resolve_and_stat(path: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    let resolved: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some((resolved, st))
+}
+
+pub fn validate_trusted_binary(path: str, roots: [str]) -> Result<str, PluginError> needs { std.sys.Fs } {
+    if path.len == 0 || str_has_nul(path) || has_dotdot_segment(path) {
+        return .Err(PluginError.make(.Untrusted, "invalid plugin binary path"))
+    }
+    if roots.len() == 0 {
+        return .Err(PluginError.make(.Untrusted, "no trusted plugin roots configured"))
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let canonical_roots: Vec<str> = Vec.with_capacity<str>(roots.len())
+    for root in roots {
+        if root.len == 0 || str_has_nul(root) || has_dotdot_segment(root) { continue }
+        match resolve_and_stat(root) {
+            .Some((resolved, st)) => if st.kind is std.sys.FileKind.Dir {
+                canonical_roots.push(resolved)
+            },
+            .None => (),
+        }
+    }
+    if canonical_roots.len() == 0 {
+        return .Err(PluginError.make(.Untrusted, "no valid trusted plugin roots"))
+    }
+    let binary: (str, std.sys.Stat) = match resolve_and_stat(path) {
+        .Some(v) => v,
+        .None => return .Err(PluginError.make(.Untrusted, "plugin binary not found or inaccessible")),
+    }
+    let resolved: str = binary.0
+    if !(binary.1.kind is std.sys.FileKind.File) {
+        return .Err(PluginError.make(.Untrusted, "plugin binary is not a regular file"))
+    }
+    let inside: bool = for root in canonical_roots {
+        if std.path.is_under_in(flavor, resolved, root) { break true }
+    } else { false }
+    if !inside {
+        return .Err(PluginError.make(.Untrusted, "plugin binary escapes trusted plugin roots"))
+    }
+    .Ok(resolved)
 }
 
 pub fn PluginHost.start(move cfg: HostConfig) -> Result<PluginHost, PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } {
@@ -294,6 +412,22 @@ pub fn PluginHost.request(mut host: PluginHost, line: [u8], move audio: Option<V
     host.request_timeout(line, move audio, 0u64)
 }
 
+priv fn init_wire(line: [u8], roots: [str]) -> Result<str, PluginError> needs { std.sys.Fs } {
+    let request = parse_request_json(line)?
+    let path = json_get(request, "path").as_str() ?? ""
+    let resolved = validate_trusted_binary(path, roots)?
+    let msg = std.json.object()
+    if request is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "path" { msg.push(keys[i], values[i]) }
+        }
+    }
+    msg.push("path", .Str { value: resolved })
+    let text = msg.finish().encode()
+    validate_request_size(text)?
+    .Ok(text)
+}
+
 pub fn PluginHost.request_timeout(
     mut host: PluginHost,
     line: [u8],
@@ -307,6 +441,7 @@ pub fn PluginHost.request_timeout(
         .Ok(m) => m,
         .Err(e) => return .Err(e),
     }
+    let init = if meta.op == "init" { init_wire(line, host.config.trusted_roots.view_of())? } else { "" }
     let audio_buses: Vec<StereoFrames> = if meta.is_process {
         match audio {
             .Some(v) => v,
@@ -331,14 +466,14 @@ pub fn PluginHost.request_timeout(
         Vec.with_capacity<u8>(0)
     }
     let wire: Vec<u8> = Vec.with_capacity<u8>(line.len() + 1 + if meta.is_process { payload.len() + 4 } else { 0 })
-    wire.push_bytes(line)
+    if init.is_empty() { wire.push_bytes(line) } else { wire.push_bytes(init) }
     wire.push(10u8)
     if meta.is_process {
         let len_bytes: Vec<u8> = encode_u32_le(payload.len().to_u32())
         wire.push_bytes(len_bytes.view_of())
         wire.push_bytes(payload.view_of())
     }
-    let base_timeout: u64 = if timeout_override_ms == 0 { host.config.timeout_ms } else { timeout_override_ms }
+    let base_timeout: u64 = request_timeout_ms(meta.op, host.config.startup_timeout_ms, host.config.timeout_ms, timeout_override_ms)
     let effective_ms: u64 = worker_request_timeout_ms(base_timeout, 0u64)
     let start_ns: u64 = std.sys.Clock.now()
     let deadline: Deadline = Deadline.new(start_ns, effective_ms)
@@ -383,20 +518,7 @@ pub fn PluginHost.request_timeout(
                     }
                 },
                 .None => {
-                    let errbuf: std.bytes.Bytes = std.bytes.Bytes.new()
-                    let _e0: Option<u64> = try {
-                        .Some(child.read_stderr_within(mut errbuf, 0u64)?)
-                    } catch {
-                        std.sys.IoError { .. } => .None,
-                    }
-                    if errbuf.len() > 0u64 {
-                        host.stderr_tail = append_stderr_tail(host.stderr_tail, errbuf.view_of())
-                    }
-                    let _e1: Option<u64> = try {
-                        .Some(child.read_stdout_within(mut host.pending, 0u64)?)
-                    } catch {
-                        std.sys.IoError { .. } => .None,
-                    }
+                    let _out: StdoutRead = read_stdout_step(mut child, mut host, 0u64)
                     std.sys.Clock.sleep(std.time.millis(1))
                 },
             }
@@ -414,19 +536,11 @@ pub fn PluginHost.request_timeout(
                     if rem == 0u64 {
                         fail PluginError.make(.Timeout, "host request timed out")
                     }
-                    let n: u64 = try {
-                        child.read_stdout_within(mut host.pending, rem)?
-                    } catch {
-                        std.sys.IoError { kind, .. } => {
-                            if kind is std.sys.IoKind.TimedOut {
-                                fail PluginError.make(.Timeout, "host request timed out")
-                            } else {
-                                fail PluginError.make(.Crashed, "host read failed")
-                            }
-                        },
-                    }
-                    if n == 0u64 {
-                        fail PluginError.make(.Crashed, "host closed its output")
+                    match read_stdout_step(mut child, mut host, rem) {
+                        .Data => (),
+                        .Timeout => fail PluginError.make(.Timeout, "host request timed out"),
+                        .Eof => fail PluginError.make(.Crashed, "host closed its output"),
+                        .Error => fail PluginError.make(.Crashed, "host read failed"),
                     }
                 },
                 .Err(e) => fail e,
@@ -444,19 +558,11 @@ pub fn PluginHost.request_timeout(
                 if rem == 0u64 {
                     fail PluginError.make(.Timeout, "host request timed out")
                 }
-                let n: u64 = try {
-                    child.read_stdout_within(mut host.pending, rem)?
-                } catch {
-                    std.sys.IoError { kind, .. } => {
-                        if kind is std.sys.IoKind.TimedOut {
-                            fail PluginError.make(.Timeout, "host request timed out")
-                        } else {
-                            fail PluginError.make(.Crashed, "host read failed")
-                        }
-                    },
-                }
-                if n == 0u64 {
-                    fail PluginError.make(.Crashed, "host closed its output")
+                match read_stdout_step(mut child, mut host, rem) {
+                    .Data => (),
+                    .Timeout => fail PluginError.make(.Timeout, "host request timed out"),
+                    .Eof => fail PluginError.make(.Crashed, "host closed its output"),
+                    .Error => fail PluginError.make(.Crashed, "host read failed"),
                 }
             }
             let header: [u8] = host.pending.view_of()
@@ -475,19 +581,11 @@ pub fn PluginHost.request_timeout(
                 if rem == 0u64 {
                     fail PluginError.make(.Timeout, "host request timed out")
                 }
-                let n: u64 = try {
-                    child.read_stdout_within(mut host.pending, rem)?
-                } catch {
-                    std.sys.IoError { kind, .. } => {
-                        if kind is std.sys.IoKind.TimedOut {
-                            fail PluginError.make(.Timeout, "host request timed out")
-                        } else {
-                            fail PluginError.make(.Crashed, "host read failed")
-                        }
-                    },
-                }
-                if n == 0u64 {
-                    fail PluginError.make(.Crashed, "host closed its output")
+                match read_stdout_step(mut child, mut host, rem) {
+                    .Data => (),
+                    .Timeout => fail PluginError.make(.Timeout, "host request timed out"),
+                    .Eof => fail PluginError.make(.Crashed, "host closed its output"),
+                    .Error => fail PluginError.make(.Crashed, "host read failed"),
                 }
             }
             let payload_view: [u8] = host.pending.view_of()
@@ -501,8 +599,25 @@ pub fn PluginHost.request_timeout(
             audio_out = .Some(decoded)
         }
     } catch {
-        PluginError { kind, code, message } => {
-            let err: PluginError = PluginError { kind, code, message }
+        PluginError { kind, code, message, .. } => {
+            let wait_ns: u64 = if kind is ErrorKind.Crashed { CHILD_CRASH_EXIT_WAIT_NS } else { 0u64 }
+            let exit_status: Option<std.sys.Exit> = try {
+                child.wait_within(wait_ns)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            drain_stderr(mut child, mut host.stderr_tail)
+            let exit_code: Option<i64> = match exit_status {
+                .Some(std.sys.Exit.Code { code: c }) => .Some(c.to_i64()),
+                _ => .None,
+            }
+            let err: PluginError = PluginError {
+                kind,
+                code,
+                message,
+                child_exit_code: exit_code,
+                child_stderr_tail: host.stderr_tail.clone(),
+            }
             let saved: PluginError = error_clone(err)
             std.sys.IoChild.abort(move child)
             let _ = host.state.remove()
@@ -523,7 +638,14 @@ pub fn PluginHost.request_timeout(
             .Ok(r) => r,
             .Err(_) => ReplyMeta { ok: false, code: .Some("PLUGIN_CRASHED"), error: .Some("plugin host failed"), value: reply_value },
         }
-        return .Err(reply_error(meta_reply))
+        let re: PluginError = reply_error(meta_reply)
+        return .Err(PluginError {
+            kind: re.kind,
+            code: re.code,
+            message: re.message,
+            child_exit_code: .None,
+            child_stderr_tail: host.stderr_tail.clone(),
+        })
     }
     .Ok(CallResult { reply: reply_value, audio: audio_out })
 }

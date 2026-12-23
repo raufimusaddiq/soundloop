@@ -58,6 +58,7 @@ pub enum ErrorKind {
     StateFailed,
     Unsupported,
     Missing,
+    Untrusted,
     NotLoaded,
     Io,
 }
@@ -67,6 +68,8 @@ pub struct PluginError {
     pub kind: ErrorKind,
     pub code: str,
     pub message: str,
+    priv child_exit_code: Option<i64> = .None,
+    priv child_stderr_tail: str = "",
 }
 
 @derive(Copy, Eq)
@@ -85,6 +88,7 @@ pub fn PluginError.code_of(kind: ErrorKind) -> str {
         .StateFailed => "STATE_FAILED",
         .Unsupported => "UNSUPPORTED",
         .Missing => "PLUGIN_MISSING",
+        .Untrusted => "PLUGIN_UNTRUSTED",
         .NotLoaded => "NOT_LOADED",
         .Io => "PLUGIN_CRASHED",
     }
@@ -94,8 +98,22 @@ pub fn PluginError.make(kind: ErrorKind, message: str) -> PluginError {
     PluginError { kind, code: PluginError.code_of(kind), message: sanitize_paths(message) }
 }
 
+pub fn PluginError.child_exit_code_of(e: PluginError) -> Option<i64> {
+    e.child_exit_code
+}
+
+pub fn PluginError.child_stderr_tail_of(e: PluginError) -> str {
+    e.child_stderr_tail.clone()
+}
+
 pub fn error_clone(e: PluginError) -> PluginError {
-    PluginError { kind: e.kind, code: e.code.clone(), message: e.message.clone() }
+    PluginError {
+        kind: e.kind,
+        code: e.code.clone(),
+        message: e.message.clone(),
+        child_exit_code: e.child_exit_code,
+        child_stderr_tail: e.child_stderr_tail.clone(),
+    }
 }
 
 impl std.Show for PluginError {
@@ -426,7 +444,7 @@ pub fn json_uint_bound(v: std.json.Value, lo: u64, hi: u64) -> Option<u64> {
     }
 }
 
-pub fn parse_request(line: [u8]) -> Result<RequestMeta, PluginError> {
+priv fn parse_request_json(line: [u8]) -> Result<std.json.Value, PluginError> {
     match validate_request_size(line) {
         .Err(e) => return .Err(e),
         .Ok(_) => (),
@@ -441,6 +459,52 @@ pub fn parse_request(line: [u8]) -> Result<RequestMeta, PluginError> {
     }
     if !value.is_object() {
         return .Err(PluginError.make(.BadRequest, "request must be an object"))
+    }
+    if value is .Object { keys, .. } {
+        let ops: u64 = 0
+        let paths: u64 = 0
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key == "op" { ops += 1 }
+            if key == "path" { paths += 1 }
+        }
+        if ops > 1 || paths > 1 {
+            return .Err(PluginError.make(.BadRequest, "duplicate operation or path"))
+        }
+    }
+    .Ok(value)
+}
+
+pub fn parse_init_path(line: [u8]) -> Result<Option<str>, PluginError> {
+    let value: std.json.Value = match parse_request_json(line) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let op_val: std.json.Value = json_get(value, "op")
+    let op: str = match op_val.as_str() {
+        .Some(s) => s,
+        .None => {
+            if op_val.is_null() { "" } else { return .Err(PluginError.make(.BadRequest, "op must be a string")) }
+        },
+    }
+    if op != "init" {
+        return .Ok(.None)
+    }
+    let p: std.json.Value = json_get(value, "path")
+    match p.as_str() {
+        .Some(s) => if s.len() == 0 {
+            .Err(PluginError.make(.BadRequest, "missing path"))
+        } else {
+            .Ok(.Some(s.clone()))
+        },
+        .None => .Err(PluginError.make(.BadRequest, "missing path")),
+    }
+}
+
+pub fn parse_request(line: [u8]) -> Result<RequestMeta, PluginError> {
+    let value: std.json.Value = match parse_request_json(line) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
     }
     let op_val: std.json.Value = json_get(value, "op")
     let op: str = match op_val.as_str() {
@@ -529,6 +593,7 @@ pub fn kind_from_code(code: str) -> ErrorKind {
     else if code == "STATE_FAILED" { .StateFailed }
     else if code == "UNSUPPORTED" { .Unsupported }
     else if code == "PLUGIN_MISSING" { .Missing }
+    else if code == "PLUGIN_UNTRUSTED" { .Untrusted }
     else if code == "NOT_LOADED" { .NotLoaded }
     else { .Io }
 }
@@ -669,6 +734,22 @@ pub fn shm_pair_offset(pair: u64, channel: u64, frames: u64) -> Result<u64, Plug
 pub struct Deadline {
     pub start_ns: u64,
     pub budget_ns: u64,
+}
+
+pub fn op_timeout_ms(op: str, startup_ms: u64, runtime_ms: u64) -> u64 {
+    if op == "init" || op == "activate" || op == "save_state" || op == "load_state" || op == "load_preset" {
+        startup_ms
+    } else {
+        runtime_ms
+    }
+}
+
+pub fn request_timeout_ms(op: str, startup_ms: u64, runtime_ms: u64, override_ms: u64) -> u64 {
+    if override_ms != 0u64 {
+        override_ms
+    } else {
+        op_timeout_ms(op, startup_ms, runtime_ms)
+    }
 }
 
 pub fn worker_request_timeout_ms(base_timeout_ms: u64, elapsed_ms: u64) -> u64 {
