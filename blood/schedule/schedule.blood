@@ -695,24 +695,22 @@ priv fn parse_lane(t: timing.Timing, row: std.json.Value, index: u64, rate: u64)
         return .Err(Fail.Msg { text: "${id}: bad curve ${curve}" })
     }
     let unit = need_str(row, "unit", id)?
-    if mut_target_kind == "device" {
-        if unit.trim().is_empty() {
-            return .Err(Fail.Msg { text: "${id}: unit must not be empty" })
-        }
-    } else if is_track_control(mut_parameter) {
-        if mut_target_kind == "track" {
-            let cu = control_unit(mut_parameter)
-            if unit != "normalized" && unit != cu {
-                return .Err(Fail.Msg { text: "${id}: unit ${unit} != ${cu}" })
+    if mut_target_kind != "device" {
+        if is_track_control(mut_parameter) {
+            if mut_target_kind == "track" {
+                let cu = control_unit(mut_parameter)
+                if unit != "normalized" && unit != cu {
+                    return .Err(Fail.Msg { text: "${id}: unit ${unit} != ${cu}" })
+                }
             }
-        }
-    } else if mut_parameter == "gainDb" {
-        if unit != "normalized" && unit != "dB" {
-            return .Err(Fail.Msg { text: "${id}: unit ${unit} != dB" })
-        }
-    } else if mut_parameter == "pan" {
-        if unit != "normalized" && unit != "pan" {
-            return .Err(Fail.Msg { text: "${id}: unit ${unit} != pan" })
+        } else if mut_parameter == "gainDb" {
+            if unit != "normalized" && unit != "dB" {
+                return .Err(Fail.Msg { text: "${id}: unit ${unit} != dB" })
+            }
+        } else if mut_parameter == "pan" {
+            if unit != "normalized" && unit != "pan" {
+                return .Err(Fail.Msg { text: "${id}: unit ${unit} != pan" })
+            }
         }
     }
     let points_val = need(row, "points", id)?

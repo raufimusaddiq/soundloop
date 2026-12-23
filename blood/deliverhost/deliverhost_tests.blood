@@ -1,0 +1,550 @@
+namespace deliverhost.tests
+
+priv fn strf(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn ok_of(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn err_of(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(v) => {
+            std.test.fail_msg("expected error, got ${v.encode()}")
+            ""
+        }
+    }
+}
+
+priv fn fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    let text: str = try {
+        std.sys.Fs.read_text("../fixtures/blood/deliverhost.json")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.test.fail_msg("failed to read deliverhost fixture")
+            "{}"
+        },
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid deliverhost fixture")
+            std.json.Value.Null
+        },
+    }
+    if !parsed.is_object() {
+        std.test.fail_msg("invalid deliverhost fixture")
+        return std.json.Value.Null
+    }
+    parsed
+}
+
+priv fn create_score(home: str, score: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    match store.create(home, "test", score) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.test.fail_msg("create failed: ${e}")
+            ""
+        }
+    }
+}
+
+priv fn ok_wav(r: Result<Vec<u8>, str>) -> Vec<u8> needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg(e)
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn ok_publish(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg(e)
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn assert_num(actual: f64, expected: f64, path: str) needs { std.test.Asserts } {
+    let diff: f64 = if actual > expected { actual - expected } else { expected - actual }
+    let mag: f64 = if expected < 0.0 { -expected } else { expected }
+    let tol: f64 = if mag > 1e-12 { mag * 1e-6 } else { 1e-6 }
+    if diff > tol {
+        std.test.fail_msg("number mismatch at ${path}: actual ${actual} expected ${expected}")
+    }
+}
+
+priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: str) needs { std.test.Asserts } {
+    match expected {
+        .Null => match actual {
+            .Null => (),
+            _ => std.test.fail_msg("expected null at ${path}, got ${actual.encode()}"),
+        },
+        .Bool { value } => match actual {
+            .Bool { value: av } => if av != value { std.test.fail_msg("bool mismatch at ${path}") },
+            _ => std.test.fail_msg("expected bool at ${path}, got ${actual.encode()}"),
+        },
+        .Str { value } => match actual {
+            .Str { value: av } => if av != value { std.test.fail_msg("string mismatch at ${path}: actual ${av} expected ${value}") },
+            _ => std.test.fail_msg("expected string at ${path}, got ${actual.encode()}"),
+        },
+        .Number { .. } => match actual.as_f64() {
+            .Some(av) => assert_num(av, expected.as_f64() ?? 0.0, path),
+            .None => std.test.fail_msg("expected number at ${path}, got ${actual.encode()}"),
+        },
+        .List { items } => match actual {
+            .List { items: actual_items } => {
+                if actual_items.len() != items.len() {
+                    std.test.fail_msg("array length mismatch at ${path}: actual ${actual_items.len()} expected ${items.len()}")
+                }
+                for i in 0..items.len() {
+                    compare_value(actual_items.get(i).clone(), items.get(i).clone(), "${path}[${i}]")
+                }
+            },
+            _ => std.test.fail_msg("expected array at ${path}, got ${actual.encode()}"),
+        },
+        .Object { keys, values } => match actual {
+            .Object { keys: akeys, values: avalues } => {
+                if akeys.len() != keys.len() {
+                    std.test.fail_msg("object key count mismatch at ${path}: actual ${akeys.len()} expected ${keys.len()}")
+                }
+                for i in 0..keys.len() {
+                    let k: str = keys.get(i)
+                    if akeys.get(i) != k {
+                        std.test.fail_msg("object key order mismatch at ${path}[${i}]: actual ${akeys.get(i)} expected ${k}")
+                    }
+                    compare_value(avalues.get(i).clone(), values.get(i).clone(), "${path}.${k}")
+                }
+            },
+            _ => std.test.fail_msg("expected object at ${path}, got ${actual.encode()}"),
+        },
+    }
+}
+
+priv fn max_diff(a: wav.Audio, b: wav.Audio) -> f64 {
+    let maxd: f64 = 0.0
+    let nch: u64 = std.num.min<u64>(a.channels.len(), b.channels.len())
+    for k in 0..nch {
+        let n: u64 = std.num.min<u64>(a.channels[k].len(), b.channels[k].len())
+        for i in 0..n {
+            let d: f64 = std.f64.abs(a.channels[k][i].to_f64() - b.channels[k][i].to_f64())
+            if d > maxd { maxd = d }
+        }
+    }
+    maxd
+}
+
+priv fn render_film_stem(score: std.json.Value, inputs: renderinputs.Inputs, tap: str, until: u64) -> Result<wav.Audio, str> {
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(48000u64))
+    pa.push("tap", .Str { value: tap.clone() })
+    pa.push("untilFrame", std.json.Value.from_u64(until))
+    let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
+    renderer.render(score, plan, inputs)
+}
+
+test "native-deliverhost-handles" {
+    assert deliverhost.handles("master")
+    assert deliverhost.handles("deliver")
+    assert deliverhost.handles("film")
+    assert deliverhost.handles("probe")
+    assert deliverhost.handles("contribution")
+    assert deliverhost.handles("audibility")
+    assert !deliverhost.handles("bounce")
+    assert !deliverhost.handles("")
+}
+
+test "native-deliverhost-rejects-unknown-and-bad-session" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let errors_v: std.json.Value = fx.get("errors") ?? .Null
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{}")?
+        let unknown: str = err_of(deliverhost.call(mut host, home, "bounce", args))
+        assert unknown == strf(errors_v, "unknownCommand")
+        let missing_args: std.json.Value = std.json.Value.parse("{\"session\":\"missing\"}")?
+        let missing: str = err_of(deliverhost.call(mut host, home, "film", missing_args))
+        assert missing.contains("missing")
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let bad_rev: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"revision\":\"short\"}")?
+        let rev_err: str = err_of(deliverhost.call(mut host, home, "film", bad_rev))
+        assert rev_err == strf(errors_v, "badRevision")
+    }
+}
+
+test "native-deliverhost-deliver-matches-oracle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let revision: str = create_score(home.clone(), fx.get("score") ?? .Null)
+        assert revision == strf(fx, "revision")
+        let dir: str = "${home}/sessions/test"
+        let samples: Vec<f32> = Vec.with_capacity<f32>(480)
+        for _ in 0..480u64 { samples.push(0.25f32) }
+        let chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        chans.push(samples.clone())
+        chans.push(samples.clone())
+        let encoded: Vec<u8> = ok_wav(wav.encode(wav.Audio { rate: 48000, channels: chans }, "float32"))
+        let art: std.json.Value = ok_publish(libraries.publish(dir, encoded.view_of(), "wav"))
+        let audio_id: str = strf(art, "id")
+        let png_bytes: Vec<u8> = std.bytes.of_str("png")
+        let png: std.json.Value = ok_publish(libraries.publish(dir, png_bytes.view_of(), "png"))
+        let png_id: str = strf(png, "id")
+        let pre: std.json.Value = std.json.Value.parse("{\"blocked\":false}")?
+        assert progress.record(dir, revision, .None, "preflight", pre).is_ok()
+        assert progress.master(dir, revision, audio_id, 480u64, "float32", true).is_ok()
+        let review_args: std.json.Value = std.json.Value.parse("{\"png\":\"${png_id}\",\"railWindows\":0}")?
+        assert progress.record(dir, revision, .Some(audio_id.clone()), "review", review_args).is_ok()
+        let verify_args: std.json.Value = std.json.Value.parse("{\"limits\":{\"maxTruePeakDbtp\":0},\"verdicts\":[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}],\"truePeakVersion\":2}")?
+        assert progress.record(dir, revision, .Some(audio_id.clone()), "verify", verify_args).is_ok()
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"${audio_id}\"}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "deliver", args))
+        compare_value(result.clone(), fx.get("deliver") ?? .Null, "deliver")
+        assert !result.encode().contains(home)
+        let early: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}")?
+        let early_result: std.json.Value = ok_of(deliverhost.call(mut host, home, "deliver", early))
+        assert (early_result.get("ready") ?? .Null).as_bool() == .Some(false)
+    }
+}
+
+test "native-deliverhost-film-matches-oracle-metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let errors_v: std.json.Value = fx.get("errors") ?? .Null
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"tracks\":[\"lead\"]}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "film", args))
+        let expected: std.json.Value = fx.get("film") ?? .Null
+        let id: str = strf(result, "id")
+        assert id.len() == 64u64
+        let projection: std.json.ObjectBuilder = std.json.object()
+        projection.push("revision", .Str { value: strf(result, "revision") })
+        projection.push("frames", result.get("frames") ?? .Null)
+        projection.push("sampleRate", result.get("sampleRate") ?? .Null)
+        projection.push("next", .Str { value: strf(result, "next") })
+        let files: std.json.Value = result.get("files") ?? .Null
+        assert files.len() == 1u64
+        let stems: std.json.Value = result.get("stems") ?? .Null
+        assert stems.len() == 1u64
+        let stem0: std.json.Value = stems.at(0) ?? .Null
+        let expected_stems: std.json.Value = expected.get("stems") ?? .Null
+        let expected0: std.json.Value = expected_stems.at(0) ?? .Null
+        let sp: std.json.ObjectBuilder = std.json.object()
+        for key in ["id", "tap", "role", "at", "sourceIn", "samples", "pictureFrames", "timecode"] {
+            sp.push(key, stem0.get(key) ?? .Null)
+        }
+        let ep: std.json.ObjectBuilder = std.json.object()
+        for key in ["id", "tap", "role", "at", "sourceIn", "samples", "pictureFrames", "timecode"] {
+            ep.push(key, expected0.get(key) ?? .Null)
+        }
+        compare_value(sp.finish(), ep.finish(), "film.stem")
+        let expected_projection: std.json.ObjectBuilder = std.json.object()
+        expected_projection.push("revision", expected.get("revision") ?? .Null)
+        expected_projection.push("frames", expected.get("frames") ?? .Null)
+        expected_projection.push("sampleRate", expected.get("sampleRate") ?? .Null)
+        expected_projection.push("next", expected.get("next") ?? .Null)
+        compare_value(projection.finish(), expected_projection.finish(), "film")
+        let name: str = strf(result, "name")
+        let bytes = std.sys.Fs.read(std.path.join("${home}/sessions/test", name))?
+        assert identity.digest(bytes.view_of()) == id
+        let bad_tracks: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"tracks\":[\"lead\",\"lead\"]}")?
+        assert err_of(deliverhost.call(mut host, home, "film", bad_tracks)) == strf(errors_v, "badTracks")
+    }
+}
+
+test "native-deliverhost-probe-matches-oracle-core-and-options" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let errors_v: std.json.Value = fx.get("errors") ?? .Null
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"seconds\":0.1,\"chain\":[{\"id\":\"syn\",\"type\":\"stock.synth\",\"params\":{}}]}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
+        let expected: std.json.Value = fx.get("probe") ?? .Null
+        let keys: [str] = ["revision", "stimulus", "bpm", "seconds", "levels", "tone", "stereo", "hearing", "impulseResponse", "harmonics", "peaks", "integrity", "warnings", "measurements", "guide", "sampleRate", "gainDb", "durationMs"]
+        let ap: std.json.ObjectBuilder = std.json.object()
+        for key in keys { ap.push(key, result.get(key) ?? .Null) }
+        let ep: std.json.ObjectBuilder = std.json.object()
+        for key in keys { ep.push(key, expected.get(key) ?? .Null) }
+        compare_value(ap.finish(), ep.finish(), "probe")
+        let short: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"seconds\":0.01,\"source\":\"x\"}")?
+        assert err_of(deliverhost.call(mut host, home, "probe", short)) == strf(errors_v, "probeDuration")
+        let empty: std.json.Value = std.json.Value.parse("{\"session\":\"test\"}")?
+        assert err_of(deliverhost.call(mut host, home, "probe", empty)) == strf(errors_v, "probeEmpty")
+        let params: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"params\":{}}")?
+        assert err_of(deliverhost.call(mut host, home, "probe", params)) == strf(errors_v, "probeParams")
+        let too_many: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"chain\":[{\"id\":\"1\",\"type\":\"stock.gain\"},{\"id\":\"2\",\"type\":\"stock.gain\"},{\"id\":\"3\",\"type\":\"stock.gain\"},{\"id\":\"4\",\"type\":\"stock.gain\"},{\"id\":\"5\",\"type\":\"stock.gain\"},{\"id\":\"6\",\"type\":\"stock.gain\"},{\"id\":\"7\",\"type\":\"stock.gain\"},{\"id\":\"8\",\"type\":\"stock.gain\"},{\"id\":\"9\",\"type\":\"stock.gain\"},{\"id\":\"10\",\"type\":\"stock.gain\"},{\"id\":\"11\",\"type\":\"stock.gain\"},{\"id\":\"12\",\"type\":\"stock.gain\"},{\"id\":\"13\",\"type\":\"stock.gain\"},{\"id\":\"14\",\"type\":\"stock.gain\"},{\"id\":\"15\",\"type\":\"stock.gain\"},{\"id\":\"16\",\"type\":\"stock.gain\"},{\"id\":\"17\",\"type\":\"stock.gain\"}]}")?
+        assert err_of(deliverhost.call(mut host, home, "probe", too_many)) == strf(errors_v, "probeChain")
+    }
+}
+
+test "native-deliverhost-contribution-matches-oracle-core" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let errors_v: std.json.Value = fx.get("errors") ?? .Null
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2,\"node\":\"lead\"}")?
+        let contribution: std.json.Value = ok_of(deliverhost.call(mut host, home, "contribution", args))
+        let expected_c: std.json.Value = fx.get("contribution") ?? .Null
+        let ckeys: [str] = ["revision", "node", "fromFrame", "untilFrame", "fullRmsDbfs", "withoutRmsDbfs", "hearing", "differenceRmsDbfs", "differenceVsFullDb", "identical", "secondStartsMs", "method", "sampleRate", "gainDb", "durationMs"]
+        let acp: std.json.ObjectBuilder = std.json.object()
+        for key in ckeys { acp.push(key, contribution.get(key) ?? .Null) }
+        let ecp: std.json.ObjectBuilder = std.json.object()
+        for key in ckeys { ecp.push(key, expected_c.get(key) ?? .Null) }
+        compare_value(acp.finish(), ecp.finish(), "contribution")
+        let audibility_out: std.json.Value = ok_of(deliverhost.call(mut host, home, "audibility", args))
+        let expected_a: std.json.Value = fx.get("audibility") ?? .Null
+        let akeys: [str] = ["revision", "node", "fromFrame", "untilFrame", "fullRmsDbfs", "withoutRmsDbfs", "hearing", "differenceRmsDbfs", "differenceVsFullDb", "identical", "secondStartsMs", "method"]
+        let aap: std.json.ObjectBuilder = std.json.object()
+        for key in akeys { aap.push(key, audibility_out.get(key) ?? .Null) }
+        let eap: std.json.ObjectBuilder = std.json.object()
+        for key in akeys { eap.push(key, expected_a.get(key) ?? .Null) }
+        compare_value(aap.finish(), eap.finish(), "audibility")
+        let neither: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2}")?
+        assert err_of(deliverhost.call(mut host, home, "contribution", neither)) == strf(errors_v, "contributionOne")
+        let both: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2,\"node\":\"lead\",\"effect\":\"syn\"}")?
+        assert err_of(deliverhost.call(mut host, home, "contribution", both)) == strf(errors_v, "contributionOne")
+        let missing_node: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2,\"node\":\"nope\"}")?
+        assert err_of(deliverhost.call(mut host, home, "contribution", missing_node)) == strf(errors_v, "contributionNode")
+        let missing_effect: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2,\"effect\":\"nope\"}")?
+        assert err_of(deliverhost.call(mut host, home, "audibility", missing_effect)) == strf(errors_v, "contributionEffect")
+    }
+}
+
+test "native-deliverhost-master-matches-oracle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let revision: str = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"m1\",\"targetLufs\":-14}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "master", args))
+        compare_value(result.clone(), fx.get("master") ?? .Null, "master")
+        match store.head(home, "test") {
+            .Ok(head) => assert head == strf(result, "revision"),
+            .Err(e) => std.test.fail_msg(e),
+        }
+    }
+}
+
+test "native-deliverhost-master-validates-and-reports-noncompliance" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let errors_v: std.json.Value = fx.get("errors") ?? .Null
+        let revision: str = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let missing_target: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"r1\"}")?
+        let mt: str = err_of(deliverhost.call(mut host, home, "master", missing_target))
+        assert mt.starts_with("ERROR: master: targetLufs must be finite, got undefined")
+        let bad_ceiling: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"r1\",\"targetLufs\":-14,\"ceilingDbtp\":1}")?
+        assert err_of(deliverhost.call(mut host, home, "master", bad_ceiling)) == strf(errors_v, "masterCeiling")
+        let bad_iter: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"r1\",\"targetLufs\":-14,\"maxIterations\":0}")?
+        assert err_of(deliverhost.call(mut host, home, "master", bad_iter)) == strf(errors_v, "masterIterations")
+        let bad_mb: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"r1\",\"targetLufs\":-14,\"multiband\":\"soft\"}")?
+        assert err_of(deliverhost.call(mut host, home, "master", bad_mb)).contains("master: multiband must be")
+        let bad_eq: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"r1\",\"targetLufs\":-14,\"midSideEq\":1}")?
+        assert err_of(deliverhost.call(mut host, home, "master", bad_eq)).contains("master: midSideEq must be an object")
+        let impossible: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"r2\",\"targetLufs\":-60,\"ceilingDbtp\":-1,\"maxIterations\":1}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "master", impossible))
+        assert (result.get("ok") ?? .Null).as_bool() == .Some(false)
+        assert strf(result, "code") == "MASTER_NOT_COMPLIANT"
+        assert (result.get("committed") ?? .Null).as_bool() == .Some(false)
+        assert (result.get("revision") ?? .Null) is .Null
+        assert (result.get("failures") ?? .Null).is_array()
+        assert (result.get("history") ?? .Null).is_array()
+        match store.head(home, "test") {
+            .Ok(head) => assert head == revision,
+            .Err(e) => std.test.fail_msg(e),
+        }
+    }
+}
+
+
+test "native-deliverhost-master-limiter-active-and-idle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let revision: str = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let loud_args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"loud1\",\"targetLufs\":-8,\"ceilingDbtp\":-6}")?
+        let loud: std.json.Value = ok_of(deliverhost.call(mut host, home, "master", loud_args))
+        compare_value(loud.clone(), fx.get("masterLoud") ?? .Null, "masterLoud")
+        assert (loud.get("ok") ?? .Null).as_bool() == .Some(true)
+        let loud_gr: std.json.Value = loud.get("gainReduction") ?? .Null
+        assert ((loud_gr.get("maxDb") ?? .Null).as_f64() ?? 0.0) > 0.5
+        assert ((loud_gr.get("activeShare") ?? .Null).as_f64() ?? 0.0) > 0.0
+        let dyn: std.json.Value = loud_gr.get("dynamics") ?? .Null
+        assert dyn.is_object()
+        let idle_gr: std.json.Value = (fx.get("master") ?? .Null).get("gainReduction") ?? .Null
+        assert ((idle_gr.get("maxDb") ?? .Null).as_f64() ?? 1.0) == 0.0
+        assert ((idle_gr.get("activeShare") ?? .Null).as_f64() ?? 1.0) == 0.0
+    }
+}
+
+test "native-deliverhost-master-partial-stages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let revision: str = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"st1\",\"targetLufs\":-14,\"ceilingDbtp\":-1,\"midSideEq\":{\"band1Type\":\"highShelf\",\"band1Hz\":2000,\"band1GainDb\":3,\"band1Channel\":\"mid\"},\"multiband\":{\"lowHz\":200,\"mix\":0.5,\"band1Bypass\":true}}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "master", args))
+        compare_value(result.clone(), fx.get("masterStages") ?? .Null, "masterStages")
+        let errs: std.json.Value = fx.get("masterStageErrors") ?? .Null
+        let ekeys: [str] = ["msUnknown", "msBadType", "msBadRange", "mbUnknown", "mbBadChoice", "mbBadType"]
+        let bad_args: [str] = [
+            "{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"e0\",\"targetLufs\":-14,\"midSideEq\":{\"nope\":1}}",
+            "{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"e1\",\"targetLufs\":-14,\"midSideEq\":{\"band1Type\":\"bogus\"}}",
+            "{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"e2\",\"targetLufs\":-14,\"midSideEq\":{\"bellGainDb\":99}}",
+            "{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"e3\",\"targetLufs\":-14,\"multiband\":{\"nope\":1}}",
+            "{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"e4\",\"targetLufs\":-14,\"multiband\":{\"bands\":\"5\"}}",
+            "{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"e5\",\"targetLufs\":-14,\"multiband\":{\"bands\":true}}",
+        ]
+        for i in 0..ekeys.len() {
+            let bad: std.json.Value = std.json.Value.parse(bad_args[i])?
+            assert err_of(deliverhost.call(mut host, home, "master", bad)) == strf(errs, ekeys[i])
+        }
+    }
+}
+
+test "native-deliverhost-probe-source-and-harmonics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"source\":\"function voice(v,p,s,d){return v.age < 0.5/v.sr ? 0.5 : 0}\",\"seconds\":0.1}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
+        let expected: std.json.Value = fx.get("probeSource") ?? .Null
+        let keys: [str] = ["revision", "stimulus", "bpm", "seconds", "levels", "tone", "stereo", "hearing", "impulseResponse", "harmonics", "peaks", "integrity", "warnings", "measurements", "guide", "sampleRate", "gainDb", "durationMs"]
+        let ap: std.json.ObjectBuilder = std.json.object()
+        for key in keys { ap.push(key, result.get(key) ?? .Null) }
+        let ep: std.json.ObjectBuilder = std.json.object()
+        for key in keys { ep.push(key, expected.get(key) ?? .Null) }
+        compare_value(ap.finish(), ep.finish(), "probeSource")
+        let bad: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"source\":\"function voice( {\",\"seconds\":0.1}")?
+        assert err_of(deliverhost.call(mut host, home, "probe", bad)).starts_with("ERROR:")
+    }
+}
+
+test "native-deliverhost-contribution-audibility-bands" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2,\"node\":\"lead\"}")?
+        let c: std.json.Value = ok_of(deliverhost.call(mut host, home, "contribution", args))
+        let ec: std.json.Value = fx.get("contribution") ?? .Null
+        compare_value(c.get("audibility") ?? .Null, ec.get("audibility") ?? .Null, "contribution.audibility")
+        compare_value(c.get("bands") ?? .Null, ec.get("bands") ?? .Null, "contribution.bands")
+        let a: std.json.Value = ok_of(deliverhost.call(mut host, home, "audibility", args))
+        let ea: std.json.Value = fx.get("audibility") ?? .Null
+        compare_value(a.get("audibility") ?? .Null, ea.get("audibility") ?? .Null, "audibility.audibility")
+        compare_value(a.get("bands") ?? .Null, ea.get("bands") ?? .Null, "audibility.bands")
+    }
+}
+
+test "native-deliverhost-film-stem-audio-matches-oracle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let dir: str = "${home}/sessions/test"
+        let score: std.json.Value = fx.get("score") ?? .Null
+        let inputs = match renderinputs.collect(home, dir, score, 48000u64) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); renderinputs.empty() } }
+        let pa0: std.json.ObjectBuilder = std.json.object()
+        pa0.push("sampleRate", std.json.Value.from_u64(48000u64))
+        pa0.push("tap", .Str { value: "lead" })
+        let plan0: std.json.Value = match planner.plan(score, pa0.finish(), inputs) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); std.json.Value.Null } }
+        let until: u64 = (plan0.get("untilFrame") ?? .Null).as_u64() ?? 0
+        let fa: std.json.Value = fx.get("filmAudio") ?? .Null
+        let lead_bytes = std.enc.base64_decode_vec(strf(fa, "leadWavB64"), std.enc.Base64.Standard)?
+        let lead_ref: wav.Audio = match wav.decode(lead_bytes.view_of()) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
+        let master_bytes = std.enc.base64_decode_vec(strf(fa, "masterWavB64"), std.enc.Base64.Standard)?
+        let master_ref: wav.Audio = match wav.decode(master_bytes.view_of()) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
+        let lead: wav.Audio = match render_film_stem(score, inputs, "lead", until) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
+        let max: f64 = max_diff(lead, lead_ref)
+        assert max <= 1e-6
+        let master: wav.Audio = match render_film_stem(score, inputs, "master", until) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() } } }
+        let maxm: f64 = max_diff(master, master_ref)
+        assert maxm <= 1e-6
+    }
+}
+
+test "native-deliverhost-sampler-asset-cases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let smp: std.json.Value = fx.get("sampler") ?? .Null
+        let score: std.json.Value = smp.get("score") ?? .Null
+        let revision: str = create_score(home, score)
+        let dir: str = "${home}/sessions/test"
+        let asset_dir: str = "${dir}/assets"
+        std.sys.Fs.make_dir_all(asset_dir)?
+        let asset_bytes = std.enc.base64_decode_vec(strf(smp, "assetWavB64"), std.enc.Base64.Standard)?
+        std.sys.Fs.write(std.path.join(asset_dir, strf(smp, "assetHash")), asset_bytes)?
+        let host: publication.Host = publication.Host.new()
+        let film_args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"tracks\":[\"lead\"]}")?
+        let film_result: std.json.Value = ok_of(deliverhost.call(mut host, home, "film", film_args))
+        let expected_film: std.json.Value = smp.get("film") ?? .Null
+        assert strf(film_result, "revision") == strf(expected_film, "revision")
+        assert (film_result.get("frames") ?? .Null).as_u64() == (expected_film.get("frames") ?? .Null).as_u64()
+        let stems: std.json.Value = film_result.get("stems") ?? .Null
+        let exp_stems: std.json.Value = expected_film.get("stems") ?? .Null
+        let s0: std.json.Value = stems.at(0) ?? .Null
+        for key in ["id", "tap", "role", "at", "sourceIn", "samples", "pictureFrames", "timecode"] {
+            assert (s0.get(key) ?? .Null).encode() == ((exp_stems.at(0) ?? .Null).get(key) ?? .Null).encode()
+        }
+        let master_args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"smp1\",\"targetLufs\":-20,\"ceilingDbtp\":-1}")?
+        let master_result: std.json.Value = ok_of(deliverhost.call(mut host, home, "master", master_args))
+        compare_value(master_result, smp.get("master") ?? .Null, "masterSampler")
+    }
+}

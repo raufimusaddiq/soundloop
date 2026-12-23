@@ -243,3 +243,41 @@ test "native-transporthost-validation" {
         check_error(mut session, "/h", "transport.swap", parse_json("{\"session\":\"nope\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}"), "UNKNOWN_SESSION: no session nope")
     }
 }
+
+test "native-transporthost-swap-with-audio-clip-and-close" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/inputs_e2e.json")?)?
+        let cases = fixture.get("cases")?
+        let row: std.json.Value = .Null
+        for i in 0..cases.len() {
+            let item = cases.at(i)?
+            if item.get("name")?.as_str() == .Some("clip-transport") { row = item }
+        }
+        assert !row.is_null()
+        let name = "clip-transport"
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        match store.create(home, name, row.get("score")?) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let dir = std.path.join(std.path.join(home, "sessions"), name)
+        let assets_dir = std.path.join(dir, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        let files = row.get("files")?
+        if files is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let bytes = std.enc.base64_decode_vec(values[i].as_str() ?? "", .Standard)?
+                std.sys.Fs.write(std.path.join(assets_dir, keys[i].clone()), bytes)?
+            }
+        }
+        let session: Session = Session.new()
+        let swap_args = parse_json("{\"session\":\"${name}\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}")
+        check(mut session, home, "transport.swap", swap_args, row.get("swap")?)
+        let open_status: std.json.Value = ok_call(mut session, home, "transport.status", parse_json("{\"session\":\"${name}\"}"))
+        assert (open_status.get("open") ?? .Null).as_bool() == .Some(true)
+        close(mut session, name)
+        check(mut session, home, "transport.status", parse_json("{\"session\":\"${name}\"}"), parse_json("{\"open\":false}"))
+    }
+}

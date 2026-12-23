@@ -405,11 +405,11 @@ priv fn render_window(home: str, dir: str, score: std.json.Value, from: u64, unt
     opts.push("sampleRate", uv(SAMPLE_RATE))
     opts.push("fromFrame", uv(from))
     opts.push("untilFrame", uv(until))
-    let plan: std.json.Value = match planner.bounce_plan(score, opts.finish()) {
+    let inputs: renderinputs.Inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
+    let plan: std.json.Value = match planner.bounce_plan(score, opts.finish(), inputs) {
         .Ok(value) => value,
         .Err(reason) => return .Err(with_code(reason)),
     }
-    let inputs: std.json.Value = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
     match renderer.render(score, plan, inputs) {
         .Ok(audio) => .Ok(audio),
         .Err(reason) => .Err(with_code(reason)),
@@ -755,6 +755,15 @@ priv fn dispatch(mut session: Session, home: str, name: str, args: std.json.Valu
         swap(mut session, home, args)
     } else {
         .Err("UNKNOWN_COMMAND: Unknown command ${name}")
+    }
+}
+
+pub fn close(mut session: Session, id: str) {
+    match find_entry(session, id) {
+        .Some(index) => {
+            let _dropped: Option<Entry> = session.entries.try_remove(index)
+        },
+        .None => {},
     }
 }
 

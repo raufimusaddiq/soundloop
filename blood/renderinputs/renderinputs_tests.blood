@@ -19,6 +19,27 @@ priv fn digest(bytes: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(bytes))
 }
 
+priv fn sample_index(inputs: renderinputs.Inputs, id: str) -> Option<u64> {
+    for i in 0..inputs.samples.len() {
+        if inputs.samples[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ir_index(inputs: renderinputs.Inputs, id: str) -> Option<u64> {
+    for i in 0..inputs.irs.len() {
+        if inputs.irs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn asset_meta_index(inputs: renderinputs.Inputs, hash: str) -> Option<u64> {
+    for i in 0..inputs.asset_meta.len() {
+        if inputs.asset_meta[i].hash == hash { return .Some(i) }
+    }
+    .None
+}
+
 priv fn put_asset(dir: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let hash = digest(bytes)
     let assets = std.path.join(dir, "assets")
@@ -49,28 +70,40 @@ test "native-renderinputs-collect-and-asset-info" {
         let meta = info.get("assets")?.get("${clip_hash}")?
         assert meta.get("frames")?.as_u64() == .Some(4u64)
         assert meta.get("rate")?.as_u64() == .Some(44100u64)
-        let collected = match collect(dir, dir, score, 48000u64) {
+        let collected: renderinputs.Inputs = match collect(dir, dir, score, 48000u64) {
             .Ok(v) => v,
-            .Err(e) => { std.test.fail_msg(e); std.json.Value.Null },
+            .Err(e) => { std.test.fail_msg(e); renderinputs.empty() },
         }
-        assert collected.get("assets")?.get("${clip_hash}")?.get("frames")?.as_u64() == .Some(4u64)
-        assert collected.get("assets")?.get("${clip_hash}")?.get("sourceRate")?.as_u64() == .Some(44100u64)
-        assert collected.get("assets")?.get("${clip_hash}")?.get("base64")?.as_str().is_some()
-        let smp = collected.get("samples")?.get("smp")?
-        assert smp.get("rate")?.as_u64() == .Some(48000u64)
-        assert smp.get("left")?.len() == 4u64
-        assert smp.get("right")?.len() == 4u64
-        let ms = collected.get("samples")?.get("ms")?
-        assert ms.get("name")?.as_str() == .Some(sample_hash.clone())
-        assert ms.get("rate")?.as_u64() == .Some(48000u64)
-        assert ms.get("regions")?.len() == 1u64
-        assert ms.get("regions")?.at(0)?.get("sample")?.as_str() == .Some(sample_hash.clone())
-        assert ms.get("left")?.len() == 4u64
-        let ir = collected.get("ir")?
-        assert ir.get("conv")?.get("left")?.len() == 4u64
-        assert ir.get("conv")?.get("right")?.len() == 4u64
-        assert ir.get("hall")?.get("left")?.len() == 86400u64
-        assert ir.get("hall")?.get("builtin")?.as_bool() == .Some(true)
+        let cai = asset_meta_index(collected, clip_hash) ?? 999u64
+        assert cai < collected.asset_meta.len()
+        assert collected.asset_meta[cai].frames == 4u64
+        assert collected.asset_meta[cai].source_rate == 44100u64
+        assert collected.assets.len() == 1u64
+        let capcm = collected.pcms[collected.assets[0].pcm]
+        assert capcm.left.len() == 4u64
+        let smp_i = sample_index(collected, "smp") ?? 999u64
+        assert smp_i < collected.samples.len()
+        assert collected.samples[smp_i].rate == 48000u64
+        let smp = collected.pcms[collected.samples[smp_i].pcm]
+        assert smp.left.len() == 4u64
+        assert smp.right.len() == 4u64
+        let ms_i = sample_index(collected, "ms") ?? 999u64
+        assert ms_i < collected.samples.len()
+        assert collected.samples[ms_i].name == sample_hash.clone()
+        assert collected.samples[ms_i].rate == 48000u64
+        let ms_regions = collected.samples[ms_i].regions ?? .Null
+        assert ms_regions.len() == 1u64
+        assert ms_regions.at(0)?.get("sample")?.as_str() == .Some(sample_hash.clone())
+        assert collected.pcms[collected.samples[ms_i].pcm].left.len() == 4u64
+        let conv_i = ir_index(collected, "conv") ?? 999u64
+        assert conv_i < collected.irs.len()
+        assert collected.pcms[collected.irs[conv_i].pcm].left.len() == 4u64
+        assert collected.pcms[collected.irs[conv_i].pcm].right.len() == 4u64
+        assert collected.irs[conv_i].builtin == false
+        let hall_i = ir_index(collected, "hall") ?? 999u64
+        assert hall_i < collected.irs.len()
+        assert collected.pcms[collected.irs[hall_i].pcm].left.len() == 86400u64
+        assert collected.irs[hall_i].builtin == true
         assert collect(dir, dir, score, 0u64).is_err()
     }
 }
@@ -227,18 +260,85 @@ test "native-renderinputs-inline-gen-sample-and-regions" {
         let dir = temp.path()
         let sfz_text = "<region> sample=gen/key_60_hard.wav lokey=60 hikey=60 loop_mode=loop_continuous loop_start=10 loop_end=100"
         let score = parse("{\"version\":1,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"sfz\":\"${sfz_text}\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"ms\"]}]}")
-        let collected = match collect(dir, dir, score, 48000u64) {
+        let collected: renderinputs.Inputs = match collect(dir, dir, score, 48000u64) {
             .Ok(v) => v,
-            .Err(e) => { std.test.fail_msg(e); std.json.Value.Null },
+            .Err(e) => { std.test.fail_msg(e); renderinputs.empty() },
         }
-        let ms = collected.get("samples")?.get("ms")?
-        assert ms.get("name")?.as_str() == .Some("gen/key_60_hard.wav")
-        assert ms.get("rate")?.as_u64() == .Some(48000u64)
-        assert ms.get("left")?.len() == 105600u64
-        assert ms.get("right")?.len() == 105600u64
-        let reg = ms.get("regions")?.at(0)?
+        let ms_i = sample_index(collected, "ms") ?? 999u64
+        assert ms_i < collected.samples.len()
+        assert collected.samples[ms_i].name == "gen/key_60_hard.wav"
+        assert collected.samples[ms_i].rate == 48000u64
+        let mspcm = collected.pcms[collected.samples[ms_i].pcm]
+        assert mspcm.left.len() == 105600u64
+        assert mspcm.right.len() == 105600u64
+        let reg = (collected.samples[ms_i].regions ?? .Null).at(0)?
         assert reg.get("sample")?.as_str() == .Some("gen/key_60_hard.wav")
         assert reg.get("loopStart")?.as_u64() == .Some(11u64)
         assert reg.get("loopEnd")?.as_u64() == .Some(109u64)
+    }
+}
+
+test "native-renderinputs-typed-metadata-and-unique-budget" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let sample_bytes = mono_wav(48000u64, 0.25f32, 4u64)
+        let hash = put_asset(dir, sample_bytes.view_of()) ?? ""
+        let score = parse("{\"version\":1,\"patterns\":[],\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{\"role\":\"sample\"}}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"s1\",\"type\":\"stock.sampler\",\"asset\":\"${hash}\",\"params\":{}},{\"id\":\"s2\",\"type\":\"stock.sampler\",\"asset\":\"${hash}\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"s1\",\"s2\"]}]}")
+        let meta: Inputs = match metadata(dir, dir, score, 48000u64) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); empty() },
+        }
+        assert meta.pcms.len() == 0u64
+        assert meta.samples.len() == 0u64
+        assert meta.assets.len() == 0u64
+        assert meta.asset_meta.len() == 1u64
+        assert meta.asset_meta[0].frames == 4u64
+        assert meta.asset_meta[0].source_rate == 48000u64
+        assert meta.sample_meta.len() == 2u64
+        assert meta.sample_meta[0].frames == 4u64
+        let full: Inputs = match collect(dir, dir, score, 48000u64) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); empty() },
+        }
+        assert full.pcms.len() == 1u64
+        assert full.samples.len() == 2u64
+        assert full.samples[0].pcm == full.samples[1].pcm
+        assert full.memory_bytes == 32u64
+        assert MAX_INPUT_BYTES == 536870912u64
+        let keys_score = parse("{\"version\":1,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"ms\"]}]}")
+        let keys_meta: Inputs = match metadata(dir, dir, keys_score, 48000u64) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); empty() },
+        }
+        assert keys_meta.pcms.len() == 0u64
+        assert keys_meta.sample_meta.len() == 1u64
+        assert keys_meta.sample_meta[0].frames > 0u64
+    }
+}
+
+test "native-renderinputs-dsl-table-assets-collected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let table_bytes = mono_wav(48000u64, 0.5f32, 4u64)
+        let hash = put_asset(dir, table_bytes.view_of()) ?? ""
+        let src = "const tables = { w: \\\"asset:${hash}\\\" }\\nfunction voice(v, p, s, d, t) { return readTable(t.w, fract(v.age * 440)) * v.vel }"
+        let score = parse("{\"version\":1,\"patterns\":[],\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{\"role\":\"sample\"}}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"source\":\"${src}\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}")
+        let collected: Inputs = match collect(dir, dir, score.clone(), 48000u64) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); empty() },
+        }
+        assert collected.tables.len() == 1u64
+        assert collected.tables[0].hash == hash
+        assert collected.pcms[collected.tables[0].pcm].left.len() == 4u64
+        let bound = parse("{\"version\":1,\"patterns\":[],\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{\"role\":\"sample\"}}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"source\":\"const tables = { w: { frames: 1 } }\\nfunction voice(v, p, s, d, t) { return readTable(t.w, fract(v.age * 440)) * v.vel }\",\"tables\":{\"w\":\"asset:${hash}\"},\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}")
+        let collected2: Inputs = match collect(dir, dir, bound, 48000u64) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); empty() },
+        }
+        assert collected2.tables.len() == 1u64
     }
 }

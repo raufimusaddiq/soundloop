@@ -313,7 +313,15 @@ priv fn make_audio_info(v: std.json.Value, sr: u64) -> Option<clips.AudioSourceI
     .Some(clips.AudioSourceInfo { frames: session.to_i64(), rate: rate.to_i64() })
 }
 
-priv fn collect_audio_info(score_value: std.json.Value, args_value: std.json.Value, sr: u64) -> Map<str, clips.AudioSourceInfo> {
+priv fn make_info(frames: f64, rate: f64, sr: u64) -> Option<clips.AudioSourceInfo> {
+    if !std.f64.is_finite(frames) || frames < 0.0 || frames > MAX_SAFE_INTEGER { return .None }
+    if !std.f64.is_finite(rate) || rate < 1.0 || rate > 384000.0 { return .None }
+    let session = std.f64.floor(frames * sr.to_f64() / rate)
+    if session < 0.0 || session > MAX_SAFE_INTEGER { return .None }
+    .Some(clips.AudioSourceInfo { frames: session.to_i64(), rate: rate.to_i64() })
+}
+
+priv fn collect_audio_info(score_value: std.json.Value, inputs: renderinputs.Inputs, sr: u64) -> Map<str, clips.AudioSourceInfo> {
     let out: Map<str, clips.AudioSourceInfo> = Map.new()
     let assets = key(score_value, "assets")
     for i in 0..assets.len() {
@@ -332,44 +340,40 @@ priv fn collect_audio_info(score_value: std.json.Value, args_value: std.json.Val
             .None => {},
         }
     }
-    let arg_assets = key(args_value, "assets")
-    if arg_assets is .Object { keys, values } {
-        let score_assets = key(score_value, "assets")
-        for i in 0..keys.len() {
-            let item = values[i]
-            match make_audio_info(item, sr) {
-                .Some(info) => {
-                    let k = keys[i].clone()
-                    out.insert(k.clone(), info)
-                    if score_assets.is_array() {
-                        for ai in 0..score_assets.len() {
-                            let a = score_assets.at(ai) ?? .Null
-                            let aid = str_field(a, "id") ?? ""
-                            let ahash = str_field(a, "hash") ?? ""
-                            if (aid.len() > 0 && aid == k) || (ahash.len() > 0 && ahash == k) {
-                                if aid.len() > 0 { out.insert(aid, info) }
-                                if ahash.len() > 0 { out.insert(ahash, info) }
-                            }
+    let score_assets = key(score_value, "assets")
+    for i in 0..inputs.asset_meta.len() {
+        let meta = inputs.asset_meta[i]
+        match make_info(meta.frames.to_f64(), meta.source_rate.to_f64(), sr) {
+            .Some(info) => {
+                let k = meta.hash.clone()
+                out.insert(k.clone(), info)
+                if score_assets.is_array() {
+                    for ai in 0..score_assets.len() {
+                        let a = score_assets.at(ai) ?? .Null
+                        let aid = str_field(a, "id") ?? ""
+                        let ahash = str_field(a, "hash") ?? ""
+                        if (aid.len() > 0 && aid == k) || (ahash.len() > 0 && ahash == k) {
+                            if aid.len() > 0 { out.insert(aid, info) }
+                            if ahash.len() > 0 { out.insert(ahash, info) }
                         }
                     }
-                },
-                .None => {},
-            }
+                }
+            },
+            .None => {},
         }
     }
-    let arg_samples = key(args_value, "samples")
-    if arg_samples is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let item = values[i]
-            match make_audio_info(item, sr) {
-                .Some(info) => {
-                    let k = keys[i].clone()
-                    let bare = if k.starts_with("audio:") { k[6..].clone() } else { k.clone() }
-                    out.insert(bare, info)
-                    out.insert(k, info)
-                },
-                .None => {},
-            }
+    for i in 0..inputs.sample_meta.len() {
+        let sm = inputs.sample_meta[i]
+        let frames = sm.frames.to_f64()
+        let rate = sm.rate.to_f64()
+        match make_info(frames, rate, sr) {
+            .Some(info) => {
+                let k = sm.id.clone()
+                let bare = if k.starts_with("audio:") { k[6..].clone() } else { k.clone() }
+                out.insert(bare, info)
+                out.insert(k, info)
+            },
+            .None => {},
         }
     }
     out
@@ -466,28 +470,25 @@ priv fn frozen_end_tick(raw_track: std.json.Value, patterns: std.json.Value, pat
     end_tick
 }
 
-pub fn plan(score_value: std.json.Value, args_value: std.json.Value) -> Result<std.json.Value, str> {
-    build_plan(score_value, args_value, false)
+pub fn plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> {
+    build_plan(score_value, args_value, inputs, false)
 }
 
-pub fn bounce_plan(score_value: std.json.Value, args_value: std.json.Value) -> Result<std.json.Value, str> {
-    build_plan(score_value, args_value, true)
+pub fn bounce_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> {
+    build_plan(score_value, args_value, inputs, true)
 }
 
-priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, with_warning: bool) -> Result<std.json.Value, str> {
+priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs, with_warning: bool) -> Result<std.json.Value, str> {
     let args: PlanArgs = parse_args(args_value)?
     score.validate(score_value)?
     check_devices(score_value)?
     let tm: timing.Timing = timing.parse(score_value)?
     let ir_frames: Vec<routing.IrFrames> = Vec.new<routing.IrFrames>()
-    let arg_ir = key(args_value, "ir")
-    if arg_ir is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if ((values[i].get("builtin") ?? .Null).as_bool() ?? false) { continue }
-            let frames: u64 = (values[i].get("left") ?? .Null).len()
-            if frames > 0u64 {
-                ir_frames.push(routing.IrFrames { device: keys[i].clone(), frames: frames })
-            }
+    for i in 0..inputs.ir_meta.len() {
+        let im = inputs.ir_meta[i]
+        if im.builtin { continue }
+        if im.frames > 0u64 {
+            ir_frames.push(routing.IrFrames { device: im.id.clone(), frames: im.frames })
         }
     }
     let ropts = routing.Options { sample_rate: args.sample_rate.to_f64(), plugins: [], ir_frames: ir_frames }
@@ -512,7 +513,7 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, with
         let p = patterns.at(i) ?? .Null
         pattern_index.insert(str_field(p, "id") ?? "", i)
     }
-    let audio_info = collect_audio_info(score_value, args_value, args.sample_rate)
+    let audio_info = collect_audio_info(score_value, inputs, args.sample_rate)
     let sr: u64 = args.sample_rate
     let baked_tail: Map<str, f64> = Map.new()
     let implicit_tail: Map<str, f64> = Map.new()

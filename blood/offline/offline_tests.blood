@@ -14,7 +14,7 @@ test "native-offline-wav-published-with-repeatable-cache-and-cold-verification" 
             let score = row.get("score")?
             let plan = row.get("plan")?
             let args = std.json.Value.parse("{\"verifyCache\":true,\"tap\":${plan.get("tap")?.encode()}}")?
-            let first = match bounce(mut jobs, project, revision, score, plan, args, .Null) {
+            let first = match bounce(mut jobs, project, revision, score, plan, args, renderinputs.empty()) {
                 .Ok(value) => value,
                 .Err(reason) => { std.test.fail_msg(reason); return },
             }
@@ -23,10 +23,10 @@ test "native-offline-wav-published-with-repeatable-cache-and-cold-verification" 
             assert first.get("verification")?.get("warmId")?.as_str() == .Some(id.clone())
             let data = std.sys.Fs.read(std.path.join(project, first.get("name")?.as_str() ?? ""))?
             assert std.enc.hex_32(std.crypto.sha256(data.view_of())) == id
-            let .Ok(second) = bounce(mut jobs, project, revision, score, plan, args, .Null) else { assert false; return }
+            let .Ok(second) = bounce(mut jobs, project, revision, score, plan, args, renderinputs.empty()) else { assert false; return }
             assert second == first
-            assert bounce(mut jobs, project, "other", score, plan, args, .Null).is_err()
-            assert bounce(mut jobs, project, revision, score, plan, std.json.Value.parse("{\"tap\":\"other\"}")?, .Null).is_err()
+            assert bounce(mut jobs, project, "other", score, plan, args, renderinputs.empty()).is_err()
+            assert bounce(mut jobs, project, revision, score, plan, std.json.Value.parse("{\"tap\":\"other\"}")?, renderinputs.empty()).is_err()
         }
     }
 }
@@ -37,12 +37,12 @@ test "native-offline-phase-aligned-post-fader-taps" {
         let row = rows.at(5)?
         let score = row.get("score")?
         let rev = row.get("revision")?.as_str() ?? ""
-        let .Ok(response) = phase(score, rev, .Null, "lead", "echo", 1) else { assert false; return }
+        let .Ok(response) = phase(score, rev, renderinputs.empty(), "lead", "echo", 1) else { assert false; return }
         assert response.get("before")?.is_null()
         assert response.get("onset")?.get("correlation")?.as_f64().is_some()
         assert response.get("lowPassHz")?.as_u64() == .Some(120)
-        assert phase(score, rev, .Null, "lead", "lead", 1).is_err()
-        assert phase(score, rev, .Null, "lead", "absent", 1).is_err()
-        assert phase(score, rev, .Null, "lead", "echo", 0).is_err()
+        assert phase(score, rev, renderinputs.empty(), "lead", "lead", 1).is_err()
+        assert phase(score, rev, renderinputs.empty(), "lead", "absent", 1).is_err()
+        assert phase(score, rev, renderinputs.empty(), "lead", "echo", 0).is_err()
     }
 }

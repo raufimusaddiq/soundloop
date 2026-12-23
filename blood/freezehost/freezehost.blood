@@ -321,13 +321,9 @@ priv fn frozen_pattern_ticks(frames: u64, score: std.json.Value) -> Result<u64, 
     .Ok(ticks)
 }
 
-priv fn plan_inputs(args: std.json.Value, inputs: std.json.Value, extra: str) -> std.json.Value {
+priv fn plan_inputs(args: std.json.Value, extra: str) -> std.json.Value {
     let out: std.json.ObjectBuilder = std.json.object()
     out.push("tap", sval(extra))
-    for key in ["assets", "samples", "ir"] {
-        let v: std.json.Value = inputs.get(key) ?? .Null
-        if !v.is_null() { out.push(key, v.clone()) }
-    }
     let _ = args
     out.finish()
 }
@@ -536,10 +532,10 @@ priv fn freeze_track(home: str, args: std.json.Value) -> Result<std.json.Value, 
         }
     }
     let dir: str = session_dir(home.clone(), session.clone())?
-    let inputs: std.json.Value = renderinputs.collect(home.clone(), dir.clone(), score.clone(), SAMPLE_RATE)?
+    let inputs: renderinputs.Inputs = renderinputs.collect(home.clone(), dir.clone(), score.clone(), SAMPLE_RATE)?
     let rscore: std.json.Value = render_score(score.clone(), track_id.clone())
-    let plan_args: std.json.Value = plan_inputs(args.clone(), inputs.clone(), track_id.clone())
-    let plan: std.json.Value = planner.bounce_plan(rscore.clone(), plan_args)?
+    let plan_args: std.json.Value = plan_inputs(args.clone(), track_id.clone())
+    let plan: std.json.Value = planner.bounce_plan(rscore.clone(), plan_args, inputs)?
     let end_tick: u64 = (plan.get("tapEndTick") ?? .Null).as_u64() ?? 0u64
     let baked_tail_ms: f64 = (plan.get("tapTailMs") ?? .Null).as_f64() ?? 0.0
     let audio: wav.Audio = renderer.render(rscore, plan, inputs)?

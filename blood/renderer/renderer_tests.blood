@@ -13,19 +13,204 @@ priv fn plan_json(from: u64, until: u64) -> str {
     "{\"sampleRate\":48000,\"bpm\":120,\"fromFrame\":${from},\"untilFrame\":${until},\"frames\":${frames},\"blockFrames\":256,\"tap\":\"master\",\"latencyFrames\":0}"
 }
 
-priv fn render_ok(score_text: str, plan_text: str, args_text: str) -> wav.Audio {
-    match render(parse(score_text), parse(plan_text), parse(args_text)) {
+priv fn f32_list_of(v: std.json.Value) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new<f32>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let x: f64 = (items.slice(i, i + 1)[0]).as_f64() ?? 0.0
+                out.push(x.to_f32())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn u8_list_of(v: std.json.Value) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let x: u64 = (items.slice(i, i + 1)[0]).as_u64() ?? 0u64
+                out.push(x.to_u8())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn addr_pcm(mut inputs: renderinputs.Inputs, move left: Vec<f32>, move right: Vec<f32>, rate: u64) -> u64 {
+    let idx: u64 = inputs.pcms.len()
+    inputs.pcms.push(renderinputs.Pcm {
+        key: "test:${idx}",
+        left: left,
+        right: right,
+        rate: rate,
+        source_rate: rate,
+        source_frames: 0u64,
+        name: "",
+        regions: .None,
+    })
+    inputs.memory_bytes += 1024u64
+    idx
+}
+
+priv fn args_inputs(args: std.json.Value, rate: u64) -> renderinputs.Inputs {
+    let inputs: renderinputs.Inputs = renderinputs.empty()
+    let assets = args.get("assets") ?? .Null
+    match assets {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let val = values.get(i)
+                let (left, right, arate) = match val {
+                    .Str { value } => {
+                        let bytes = std.enc.base64_decode_vec(value, .Standard) ?? Vec.new<u8>()
+                        match wav.decode(bytes.view_of()) {
+                            .Ok(a) => {
+                                let l = if a.channels.len() > 0u64 { a.channels[0].clone() } else { Vec.new<f32>() }
+                                let r = if a.channels.len() > 1u64 { a.channels[1].clone() } else { clone_f32(l) }
+                                (l, r, a.rate)
+                            },
+                            .Err(_) => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                        }
+                    },
+                    .Object { .. } => {
+                        match val.get_view("bytes") {
+                            .Some(_) => {
+                                let bytes = u8_list_of(val.get("bytes") ?? .Null)
+                                match wav.decode(bytes.view_of()) {
+                                    .Ok(a) => {
+                                        let l = if a.channels.len() > 0u64 { a.channels[0].clone() } else { Vec.new<f32>() }
+                                        let r = if a.channels.len() > 1u64 { a.channels[1].clone() } else { clone_f32(l) }
+                                        (l, r, a.rate)
+                                    },
+                                    .Err(_) => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                                }
+                            },
+                            .None => {
+                                match val.get_view("base64") {
+                                    .Some(_) => {
+                                        let bytes = std.enc.base64_decode_vec((val.get("base64") ?? .Null).as_str() ?? "", .Standard) ?? Vec.new<u8>()
+                                        match wav.decode(bytes.view_of()) {
+                                            .Ok(a) => {
+                                                let l = if a.channels.len() > 0u64 { a.channels[0].clone() } else { Vec.new<f32>() }
+                                                let r = if a.channels.len() > 1u64 { a.channels[1].clone() } else { clone_f32(l) }
+                                                (l, r, a.rate)
+                                            },
+                                            .Err(_) => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                                        }
+                                    },
+                                    .None => {
+                                        let l = f32_list_of(val.get("left") ?? .Null)
+                                        let r = f32_list_of(val.get("right") ?? .Null)
+                                        if r.len() == 0u64 { (l, clone_f32(l), rate) } else { (l, r, rate) }
+                                    },
+                                }
+                            },
+                        }
+                    },
+                    _ => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                }
+                let pidx = addr_pcm(mut inputs, move left, move right, arate)
+                inputs.tables.push(renderinputs.TableBuf { hash: key.clone(), pcm: pidx })
+                inputs.assets.push(renderinputs.AssetBuf { hash: key.clone(), frames: inputs.pcms[pidx].left.len(), source_rate: arate, pcm: pidx })
+                inputs.asset_meta.push(renderinputs.AssetMeta { hash: key, frames: inputs.pcms[pidx].left.len(), source_rate: arate })
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.slice(i, i + 1)[0]
+                let key = (item.get("key") ?? .Null).as_str() ?? ""
+                let bytes = u8_list_of(item.get("bytes") ?? .Null)
+                let (left, right, arate) = match wav.decode(bytes.view_of()) {
+                    .Ok(a) => {
+                        let l = if a.channels.len() > 0u64 { a.channels[0].clone() } else { Vec.new<f32>() }
+                        let r = if a.channels.len() > 1u64 { a.channels[1].clone() } else { clone_f32(l) }
+                        (l, r, a.rate)
+                    },
+                    .Err(_) => (Vec.new<f32>(), Vec.new<f32>(), rate),
+                }
+                let pidx = addr_pcm(mut inputs, move left, move right, arate)
+                inputs.tables.push(renderinputs.TableBuf { hash: key.clone(), pcm: pidx })
+                inputs.assets.push(renderinputs.AssetBuf { hash: key.clone(), frames: inputs.pcms[pidx].left.len(), source_rate: arate, pcm: pidx })
+                inputs.asset_meta.push(renderinputs.AssetMeta { hash: key, frames: inputs.pcms[pidx].left.len(), source_rate: arate })
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+    }
+    let samples = args.get("samples") ?? .Null
+    match samples {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let item = values.get(i)
+                let left = f32_list_of(item.get("left") ?? .Null)
+                let right = f32_list_of(item.get("right") ?? .Null)
+                let srate = (item.get("rate") ?? .Null).as_u64() ?? rate
+                let name = (item.get("name") ?? .Null).as_str() ?? ""
+                let regions: Option<std.json.Value> = match item.get_view("regions") {
+                    .Some(_) => .Some(item.get("regions") ?? .Null),
+                    .None => .None,
+                }
+                let pidx = addr_pcm(mut inputs, move left, move right, srate)
+                inputs.samples.push(renderinputs.Sample { id: key, pcm: pidx, name: name, rate: srate, regions: regions })
+            }
+        },
+        _ => {},
+    }
+    let regions = args.get("regions") ?? .Null
+    match regions {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let r = values.get(i).clone()
+                for si in 0..inputs.samples.len() {
+                    if inputs.samples[si].id == key { inputs.samples[si].regions = .Some(r.clone()) }
+                }
+            }
+        },
+        _ => {},
+    }
+    let irs = args.get("ir") ?? .Null
+    match irs {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let item = values.get(i).clone()
+                let left = f32_list_of(item.get("left") ?? .Null)
+                let right = f32_list_of(item.get("right") ?? .Null)
+                if right.len() == 0u64 { right = clone_f32(left) }
+                let builtin = ((item.get("builtin") ?? .Null).as_bool()) ?? false
+                let pidx = addr_pcm(mut inputs, move left, move right, rate)
+                inputs.irs.push(renderinputs.Ir { id: key.clone(), pcm: pidx, builtin: builtin })
+                inputs.ir_meta.push(renderinputs.IrMeta { id: key, frames: inputs.pcms[pidx].left.len(), builtin: builtin })
+            }
+        },
+        _ => {},
+    }
+    inputs
+}
+
+priv fn render_ok(score_text: str, plan_text: str, args_text: str) -> wav.Audio needs { std.test.Asserts } {
+    let pl = parse(plan_text)
+    let rate = (pl.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+    match render(parse(score_text), pl, args_inputs(parse(args_text), rate)) {
         .Ok(a) => a,
-        .Err(_) => {
-            assert false
+        .Err(e) => {
+            std.test.fail_msg(e)
             let ch: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
             wav.Audio { rate: 0, channels: ch }
         },
     }
 }
 
-priv fn render_err(score_text: str, plan_text: str, args_text: str) -> str {
-    match render(parse(score_text), parse(plan_text), parse(args_text)) {
+priv fn render_err(score_text: str, plan_text: str, args_text: str) -> str needs { std.test.Asserts } {
+    let pl = parse(plan_text)
+    let rate = (pl.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+    match render(parse(score_text), pl, args_inputs(parse(args_text), rate)) {
         .Ok(_) => {
             assert false
             ""
@@ -177,7 +362,7 @@ test "native-empty-project-renders-silence" {
 }
 
 test "native-refusals-and-memory-guard" {
-    let plugin = render_err("{\"devices\":[{\"id\":\"d\",\"type\":\"plugin\",\"params\":{},\"plugin\":\"p\"}]}", plan_json(0, 256), "{}")
+    let plugin = render_err("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"plugin\",\"params\":{},\"plugin\":\"p\"}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}", plan_json(0, 256), "{}")
     assert plugin.contains("plugin")
     let dsl_prefix = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{}"
     let dsl_suffix = "}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
@@ -273,7 +458,8 @@ test "native-dsl-render-matches-reference-cli" {
             let plan = row.get("plan")?
             let frames = plan.get("frames")?.as_u64() ?? 0
             let args = row.get("args")?
-            let audio = match render(row.get("score")?, plan, args) {
+            let rate = (plan.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+            let audio = match render(row.get("score")?, plan, args_inputs(args, rate)) {
                 .Ok(output) => output,
                 .Err(reason) => {
                     errors.push("${name}: ${reason}")
@@ -365,7 +551,8 @@ test "native-choke-planning-matches-legacy" {
             let name = row.get("name")?.as_str() ?? ""
             let plan = row.get("plan")?
             let frames = plan.get("frames")?.as_u64() ?? 0
-            let audio = match render(row.get("score")?, plan, row.get("args")?) {
+            let rate = (plan.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+            let audio = match render(row.get("score")?, plan, args_inputs(row.get("args")?, rate)) {
                 .Ok(output) => output,
                 .Err(reason) => {
                     errors.push("${name}: ${reason}")
@@ -529,10 +716,12 @@ test "native-render-with-telemetry-matches-reference-cli" {
             let args = row.get("args")?
             let expected_devices = row.get("devices")?
             let expected_dyn_row = row.get("dynamics")?
-            let result = render_with_telemetry(score, plan, args)
+            let rate = (plan.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+            let typed = args_inputs(args, rate)
+            let result = render_with_telemetry(score, plan, typed)
             let tel = match result {
                 .Ok(pair) => {
-                    match render(score, plan, args) {
+                    match render(score, plan, typed) {
                         .Ok(plain) => {
                             let same = plain.rate == pair.0.rate && plain.channels.len() == pair.0.channels.len() && plain.channels[0].len() == pair.0.channels[0].len()
                             if !same {
@@ -645,4 +834,71 @@ test "native-render-with-telemetry-matches-reference-cli" {
             for e in errors { std.test.fail_msg(e) }
         }
     }
+}
+
+test "native-dsl-note-expressions-match-reference-cli" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/dsl_expression.json") ?? ""
+        assert text.len() > 1000u64
+        let data = parse(text)
+        let rows = data.get("rows") ?? .Null
+        assert rows.len() == 6u64
+        let errors: Vec<str> = []
+        for index in 0..rows.len() {
+            let row = rows.at(index)?
+            let name = row.get("name")?.as_str() ?? ""
+            let plan = row.get("plan")?
+            let frames = plan.get("frames")?.as_u64() ?? 0
+            let args = row.get("args")?
+            let audio = match render(row.get("score")?, plan, args_inputs(args, 48000)) {
+                .Ok(output) => output,
+                .Err(reason) => {
+                    errors.push("${name}: ${reason}")
+                    continue
+                },
+            }
+            assert audio.channels.len() == 2
+            assert audio.rate == 48000
+            let reference = row.get("pcm")?
+            for ch in 0..2 {
+                let expected = std.enc.base64_decode_vec(reference.at(ch)?.as_str() ?? "", .Standard)?
+                assert frames > 0 && expected.len() == frames * 4 && audio.channels[ch].len() == frames
+                let peak: f64 = 0.0
+                let first = frames
+                for i in 0..frames {
+                    let sample = audio.channels[ch][i]
+                    assert std.f32.is_finite(sample)
+                    let actual = sample.to_f64()
+                    let target = std.f32.from_bits(std.bytes.load_u32_le(expected.view_of(), i * 4)).to_f64()
+                    let delta = std.f64.abs(target - actual)
+                    if delta > peak { peak = delta }
+                    if delta != 0.0 && first == frames { first = i }
+                }
+                if peak > 0.000001 {
+                    errors.push("${name} channel=${ch} first=${first} peak=${peak}")
+                }
+            }
+        }
+        if !errors.is_empty() {
+            for fault in errors {
+                std.test.fail_msg(fault)
+            }
+        }
+    }
+}
+
+test "native-dsl-total-memory-limit" {
+    let src = "const polyphony = 32\\nconst delays = { d: 65180 }\\nfunction voice(v, p, s, d) { return 0 }"
+    let devs = "["
+    let order = "["
+    for i in 0..33u64 {
+        if i > 0 { devs.push(","); order.push(",") }
+        devs.push("{\"id\":\"d${i}\",\"type\":\"dsl\",\"source\":\"${src}\",\"params\":{}}")
+        order.push("\"d${i}\"")
+    }
+    devs.push("]")
+    order.push("]")
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":96,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":${devs},\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":${order}}]}"
+    let err = render_err(score, plan_json(0, 256), "{}")
+    assert err.contains("RENDER_MEMORY")
 }

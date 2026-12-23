@@ -75,7 +75,14 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
     }
     if presets.handles(name) { return presets.call(home, name, args) }
     if sessions.handles(name) { return sessions.call(home, name, args) }
-    if notation.handles(name) { return notation.call(home, name, args) }
+    if notation.handles(name) {
+        let outcome = notation.call(home, name, args)
+        if name == "close" && outcome.is_ok() {
+            let id: str = (args.get("session") ?? .Null).as_str() ?? ""
+            transporthost.close(mut runtime.transport, id)
+        }
+        return outcome
+    }
     if name == "encode" { return encodehost.call(home, args) }
     if mediahost.handles(name) { return mediahost.call(home, name, args) }
     if builtin(name) {

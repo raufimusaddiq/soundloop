@@ -1,0 +1,316 @@
+namespace deliverhost
+
+priv const DYN_MAX_DEVICES: u64 = 12u64
+priv const DYN_MAX_ROWS: u64 = 24u64
+priv const DYN_MAX_CLUSTERS: u64 = 12u64
+priv const DYN_METHOD: str = "Windows partition the selection (<=64, >=100 ms). grDb is the strongest reduction in the window, atMs the output moment that carried it and triggerMs the input moment that demanded it (limiter: the inter-sample peak centre; compressor: loudest detector sample in that block), all latency-aligned to the score timeline relative to the selection start. Only windows above 0.1 dB are listed."
+
+priv fn round1(x: f64) -> f64 {
+    std.f64.floor(x * 10.0 + 0.5) / 10.0
+}
+
+priv struct DynWindows {
+    duration_ms: f64,
+    window_ms: f64,
+    windows: u64,
+    key: Option<str>,
+    rows: Vec<std.json.Value>,
+}
+
+priv struct DynInput {
+    id: str,
+    node: str,
+    type_name: str,
+    windows: Option<DynWindows>,
+}
+
+priv fn parse_dyn_windows(v: std.json.Value) -> Result<DynWindows, str> {
+    let dur: Option<f64> = value(v, "durationMs").as_f64()
+    let wms: Option<f64> = value(v, "windowMs").as_f64()
+    let wcount: Option<u64> = value(v, "windows").as_u64()
+    let rows_v: std.json.Value = value(v, "rows")
+    if dur is .None || wms is .None || wcount is .None || !rows_v.is_array() {
+        return .Err("INTERNAL: malformed dynamics telemetry")
+    }
+    let key_opt: Option<str> = value(v, "key").as_str()
+    let rows: Vec<std.json.Value> = items_of(rows_v)
+    .Ok(DynWindows {
+        duration_ms: dur ?? 0.0,
+        window_ms: wms ?? 0.0,
+        windows: wcount ?? 0u64,
+        key: key_opt,
+        rows: rows,
+    })
+}
+
+priv fn dynamics_inputs(telemetry: std.json.Value, node_of: std.json.Value) -> Result<Vec<DynInput>, str> {
+    let out: Vec<DynInput> = Vec.new<DynInput>()
+    match telemetry {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let id: str = keys[i].clone()
+                let node_raw: Option<str> = match node_of.get_view(id) {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => .Some(s.clone()),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                let node: str = match node_raw {
+                    .Some(s) => s,
+                    .None => continue,
+                }
+                let tel: std.json.Value = values[i].clone()
+                let typ: str = text(tel, "type")
+                let win_opt: Option<DynWindows> = match tel.get_view("windows") {
+                    .Some(_) => .Some(parse_dyn_windows(value(tel, "windows"))?),
+                    .None => .None,
+                }
+                out.push(DynInput { id: id, node: node, type_name: typ, windows: win_opt })
+            }
+        }
+        _ => {}
+    }
+    .Ok(out)
+}
+
+priv fn row_num(row: std.json.Value, idx: u64) -> f64 {
+    match row {
+        .List { items } => if idx < items.len() { items.get(idx).as_f64() ?? 0.0 } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+priv fn dyn_max_db(rows: Vec<std.json.Value>) -> f64 {
+    let best: f64 = 0.0
+    for i in 0..rows.len() {
+        let d: f64 = row_num(rows[i].clone(), 1u64)
+        if d > best { best = d }
+    }
+    best
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let n: u64 = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let ab: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ab != bb { return ab < bb }
+    }
+    a.len() < b.len()
+}
+
+priv struct DynCluster {
+    from_ms: f64,
+    until_ms: f64,
+    max_db: f64,
+    device: str,
+    at_ms: f64,
+    trigger_ms: f64,
+}
+
+priv fn sorted_rows_for_output(all: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let chosen: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if all.len() > DYN_MAX_ROWS {
+        let order: Vec<u64> = Vec.with_capacity<u64>(all.len())
+        for i in 0..all.len() { order.push(i) }
+        order.sort_by(|a: u64, b: u64| -> std.Ordering {
+            let da: f64 = row_num(all[a].clone(), 1u64)
+            let db: f64 = row_num(all[b].clone(), 1u64)
+            if da > db { std.Ordering.Less }
+            else if da < db { std.Ordering.Greater }
+            else {
+                let sa: f64 = row_num(all[a].clone(), 0u64)
+                let sb: f64 = row_num(all[b].clone(), 0u64)
+                if sa < sb { std.Ordering.Less } else if sa > sb { std.Ordering.Greater } else { std.Ordering.Equal }
+            }
+        })
+        for k in 0..DYN_MAX_ROWS { chosen.push(all[order[k]].clone()) }
+        chosen.sort_by(|a: std.json.Value, b: std.json.Value| -> std.Ordering {
+            let sa: f64 = row_num(a, 0u64)
+            let sb: f64 = row_num(b, 0u64)
+            if sa < sb { std.Ordering.Less } else if sa > sb { std.Ordering.Greater } else { std.Ordering.Equal }
+        })
+    } else {
+        for i in 0..all.len() { chosen.push(all[i].clone()) }
+    }
+    chosen
+}
+
+priv fn find_start(starts: Vec<f64>, x: f64) -> Option<u64> {
+    for i in 0..starts.len() {
+        if starts[i] == x { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dynamics_report(inputs: Vec<DynInput>, focus: Set<str>) -> Result<Option<std.json.Value>, str> {
+    let active: Vec<DynInput> = Vec.new<DynInput>()
+    for i in 0..inputs.len() {
+        match inputs[i].windows {
+            .Some(dw) => if dw.rows.len() > 0u64 { active.push(inputs[i].clone()) },
+            .None => {}
+        }
+    }
+    if active.len() == 0u64 { return .Ok(.None) }
+    let maxes: Vec<f64> = Vec.with_capacity<f64>(active.len())
+    for i in 0..active.len() {
+        let rows: Vec<std.json.Value> = match active[i].windows.clone() { .Some(dw) => dw.rows, .None => Vec.new<std.json.Value>() }
+        maxes.push(dyn_max_db(rows))
+    }
+    let ranked: Vec<u64> = Vec.with_capacity<u64>(active.len())
+    for i in 0..active.len() { ranked.push(i) }
+    ranked.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if maxes[a] > maxes[b] { std.Ordering.Less }
+        else if maxes[a] < maxes[b] { std.Ordering.Greater }
+        else if str_less(active[a].id, active[b].id) { std.Ordering.Less }
+        else if str_less(active[b].id, active[a].id) { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let first_win: DynWindows = match active[ranked[0]].windows.clone() {
+        .Some(dw) => dw,
+        .None => return .Err("INTERNAL: missing dynamics windows"),
+    }
+    let dev_count: u64 = std.num.min<u64>(DYN_MAX_DEVICES, ranked.len())
+    let devices_out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(dev_count)
+    for ri in 0..dev_count {
+        let idx: u64 = ranked[ri]
+        let dw: DynWindows = match active[idx].windows.clone() {
+            .Some(x) => x,
+            .None => return .Err("INTERNAL: missing dynamics windows"),
+        }
+        let all: Vec<std.json.Value> = dw.rows
+        let chosen: Vec<std.json.Value> = sorted_rows_for_output(all)
+        let dev_obj: std.json.ObjectBuilder = std.json.object()
+        dev_obj.push("id", .Str { value: active[idx].id.clone() })
+        dev_obj.push("node", .Str { value: active[idx].node.clone() })
+        dev_obj.push("type", .Str { value: active[idx].type_name.clone() })
+        match dw.key.clone() {
+            .Some(k) => dev_obj.push("key", .Str { value: k }),
+            .None => {}
+        }
+        dev_obj.push("maxDb", num_value(maxes[idx]))
+        dev_obj.push("activeWindows", std.json.Value.from_u64(all.len()))
+        if chosen.len() < all.len() { dev_obj.push("truncated", .Bool { value: true }) }
+        dev_obj.push("rows", json_list(chosen))
+        devices_out.push(dev_obj.finish())
+    }
+    let report: std.json.ObjectBuilder = std.json.object()
+    report.push("method", .Str { value: DYN_METHOD.clone() })
+    let fields: Vec<str> = Vec.new<str>()
+    fields.push("startMs")
+    fields.push("grDb")
+    fields.push("atMs")
+    fields.push("triggerMs")
+    report.push("fields", str_list(fields))
+    report.push("windowMs", num_value(first_win.window_ms))
+    report.push("windows", std.json.Value.from_u64(first_win.windows))
+    report.push("devices", json_list(devices_out))
+    if ranked.len() > dev_count {
+        report.push("omittedDevices", std.json.Value.from_u64(ranked.len() - dev_count))
+    }
+    let best_starts: Vec<f64> = Vec.new<f64>()
+    let best_db: Vec<f64> = Vec.new<f64>()
+    let best_device: Vec<str> = Vec.new<str>()
+    let best_at: Vec<f64> = Vec.new<f64>()
+    let best_trigger: Vec<f64> = Vec.new<f64>()
+    for ai in 0..active.len() {
+        if !focus.contains(active[ai].id) { continue }
+        let dw: DynWindows = match active[ai].windows.clone() { .Some(x) => x, .None => continue }
+        for ri in 0..dw.rows.len() {
+            let row: std.json.Value = dw.rows[ri].clone()
+            let start: f64 = row_num(row, 0u64)
+            let dbv: f64 = row_num(row, 1u64)
+            let atv: f64 = row_num(row, 2u64)
+            let trigv: f64 = row_num(row, 3u64)
+            match find_start(best_starts, start) {
+                .None => {
+                    best_starts.push(start)
+                    best_db.push(dbv)
+                    best_device.push(active[ai].id.clone())
+                    best_at.push(atv)
+                    best_trigger.push(trigv)
+                }
+                .Some(bi) => if dbv > best_db[bi] {
+                    best_db[bi] = dbv
+                    best_device[bi] = active[ai].id.clone()
+                    best_at[bi] = atv
+                    best_trigger[bi] = trigv
+                },
+            }
+        }
+    }
+    let starts_order: Vec<u64> = Vec.with_capacity<u64>(best_starts.len())
+    for i in 0..best_starts.len() { starts_order.push(i) }
+    starts_order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if best_starts[a] < best_starts[b] { std.Ordering.Less }
+        else if best_starts[a] > best_starts[b] { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let clusters: Vec<DynCluster> = Vec.new<DynCluster>()
+    let has_open: bool = false
+    let open_idx: u64 = 0u64
+    let last: f64 = -1.7976931348623157e308
+    for si in 0..starts_order.len() {
+        let bi: u64 = starts_order[si]
+        let start: f64 = best_starts[bi]
+        let until_ms: f64 = std.f64.min(first_win.duration_ms, round1(start + first_win.window_ms))
+        if has_open && start - last <= first_win.window_ms + 0.11 {
+            clusters[open_idx].until_ms = until_ms
+            if best_db[bi] > clusters[open_idx].max_db {
+                clusters[open_idx].max_db = best_db[bi]
+                clusters[open_idx].device = best_device[bi].clone()
+                clusters[open_idx].at_ms = best_at[bi]
+                clusters[open_idx].trigger_ms = best_trigger[bi]
+            }
+        } else {
+            clusters.push(DynCluster {
+                from_ms: start, until_ms: until_ms, max_db: best_db[bi],
+                device: best_device[bi].clone(), at_ms: best_at[bi], trigger_ms: best_trigger[bi],
+            })
+            open_idx = clusters.len() - 1u64
+            has_open = true
+        }
+        last = start
+    }
+    if clusters.len() > 0u64 {
+        clusters.sort_by(|a: DynCluster, b: DynCluster| -> std.Ordering {
+            if a.max_db > b.max_db { std.Ordering.Less }
+            else if a.max_db < b.max_db { std.Ordering.Greater }
+            else if a.from_ms < b.from_ms { std.Ordering.Less }
+            else if a.from_ms > b.from_ms { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        let count: u64 = std.num.min<u64>(DYN_MAX_CLUSTERS, clusters.len())
+        let cl_list: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(count)
+        for i in 0..count {
+            let o: std.json.ObjectBuilder = std.json.object()
+            o.push("fromMs", num_value(clusters[i].from_ms))
+            o.push("untilMs", num_value(clusters[i].until_ms))
+            o.push("maxDb", num_value(clusters[i].max_db))
+            o.push("device", .Str { value: clusters[i].device.clone() })
+            o.push("atMs", num_value(clusters[i].at_ms))
+            o.push("triggerMs", num_value(clusters[i].trigger_ms))
+            cl_list.push(o.finish())
+        }
+        report.push("clusters", json_list(cl_list))
+    }
+    .Ok(.Some(report.finish()))
+}
+
+priv fn without_windows(t: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    match t {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] != "windows" {
+                    o.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    o.finish()
+}

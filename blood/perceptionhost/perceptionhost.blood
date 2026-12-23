@@ -305,17 +305,11 @@ pub fn layer_assets(dir: str, score: std.json.Value) -> std.json.Value needs { s
     out.finish()
 }
 
-priv fn plan_args(args: std.json.Value, inputs: std.json.Value) -> std.json.Value {
+priv fn plan_args(args: std.json.Value) -> std.json.Value {
     let options = std.json.object()
     for key in ["sampleRate", "tap", "fromFrame", "untilFrame", "maxSeconds"] {
         if args.get_view(key).is_some() { options.push(key, (args.get(key) ?? .Null)) }
     }
-    let assets = (inputs.get("assets") ?? .Null)
-    if !assets.is_null() { options.push("assets", assets) }
-    let samples = (inputs.get("samples") ?? .Null)
-    if !samples.is_null() { options.push("samples", samples) }
-    let ir = (inputs.get("ir") ?? .Null)
-    if !ir.is_null() { options.push("ir", ir) }
     options.finish()
 }
 
@@ -325,8 +319,8 @@ priv fn render_window(home: str, dir: str, score: std.json.Value, tap: str, from
     opts.push("tap", sv(tap))
     match from { .Some(v) => opts.push("fromFrame", uv(v)), .None => {} }
     match until { .Some(v) => opts.push("untilFrame", uv(v)), .None => {} }
-    let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
-    let plan = planner.plan(score, plan_args(opts.finish(), inputs))?
+    let inputs: renderinputs.Inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
+    let plan = planner.plan(score, plan_args(opts.finish()), inputs)?
     renderer.render(score, plan, inputs)
 }
 
@@ -1109,7 +1103,7 @@ priv fn harmonic_hz_at(c: HarmonicCandidate, sr: u64, tm: timing.Timing, frame_s
     c.hz * std.f64.pow(2.0, (c.bend_from + t * (c.bend_to - c.bend_from)) / 1200.0)
 }
 
-pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio) -> Result<std.json.Value, str> {
+pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio, limit: u64) -> Result<std.json.Value, str> {
     let sr = audio.rate
     let tm = timing.parse(score)?
     let expanded = expand_score(score)?
@@ -1151,14 +1145,14 @@ pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio) 
         let raw = std.f64.max(1024.0, std.f64.max(6.0 * sr.to_f64() / min_hz, std.f64.min(4096.0, (end - start).to_f64() / 2.0)))
         let exponent = std.f64.ceil(std.f64.log2(raw))
         let win = std.f64.pow(2.0, exponent).to_u64()
-        if win > 16384 || win > (end - start).to_u64() || max_hz >= sr.to_f64() / 2.0 {
+        if win > 16384 || win.to_i64() > end - start || max_hz >= sr.to_f64() / 2.0 {
             short += 1
             continue
         }
         candidates.push(HarmonicCandidate { pitch, velocity, hz, start, end, win, has_bend, bend_from, bend_to, bend_at, bend_ticks, note_at: at })
     }
     let eligible = candidates.len()
-    let count = std.num.min<u64>(4, eligible)
+    let count = std.num.min<u64>(limit, eligible)
     let block = audio_block(audio.channels)
     let observations: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let seed_hz: Vec<f64> = Vec.new()
@@ -1264,7 +1258,7 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
         let audio = render_window(home, dir, score, id, .None, .None)?
         let fp = timbre.fingerprint(audio, .Null)?
         let cues = hearing.hearing(audio)?
-        let harmonics: std.json.Value = if track_frozen(score, id) { .Null } else { harmonic_profile(score, id, audio)? }
+        let harmonics: std.json.Value = if track_frozen(score, id) { .Null } else { harmonic_profile(score, id, audio, 4)? }
         let row = std.json.object()
         row.push("id", sv(id))
         row.push("fingerprint", fp)

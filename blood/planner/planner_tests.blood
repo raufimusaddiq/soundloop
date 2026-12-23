@@ -17,7 +17,7 @@ priv fn strip_revision(v: std.json.Value) -> std.json.Value {
 }
 
 priv fn ok_plan(score: std.json.Value, args: std.json.Value) -> std.json.Value needs { std.test.Asserts } {
-    match plan(score, args) {
+    match plan(score, args, renderinputs.empty()) {
         .Ok(v) => v,
         .Err(e) => {
             std.test.fail_msg(e)
@@ -27,7 +27,7 @@ priv fn ok_plan(score: std.json.Value, args: std.json.Value) -> std.json.Value n
 }
 
 priv fn err_plan(score: std.json.Value, args: std.json.Value) -> str needs { std.test.Asserts } {
-    match plan(score, args) {
+    match plan(score, args, renderinputs.empty()) {
         .Ok(_) => {
             assert false
             ""
@@ -200,7 +200,12 @@ test "native-plan-audio-clip-extent-and-errors" {
     assert pmeta.get("scoreEndFrame")?.as_u64() == .Some(9600)
     assert pmeta.get("tapEndTick")?.as_u64() == .Some(384)
     let supplied = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${a}\",\"anchor\":{\"tick\":0},\"sourceEndFrame\":4800}]}]}"
-    let pargs = ok_plan(parse(supplied), parse("{\"assets\":{\"${a}\":{\"frames\":9600,\"sourceRate\":48000}}}"))
+    let pinputs: renderinputs.Inputs = renderinputs.empty()
+    pinputs.asset_meta.push(renderinputs.AssetMeta { hash: a.clone(), frames: 9600u64, source_rate: 48000u64 })
+    let pargs: std.json.Value = match plan(parse(supplied), parse("{}"), pinputs) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg(e); .Null },
+    }
     assert pargs.get("scoreEndFrame")?.as_u64() == .Some(4800)
 }
 
@@ -209,14 +214,14 @@ test "native-plan-bounce-maxseconds-cap-and-warning" {
     let score = parse(text)
     let plan = ok_plan(score, parse("{\"maxSeconds\":0.9}"))
     assert plan.get("untilFrame")?.as_u64() == .Some(43200)
-    let bp = match bounce_plan(score, parse("{\"maxSeconds\":0.9}")) {
+    let bp = match bounce_plan(score, parse("{\"maxSeconds\":0.9}"), renderinputs.empty()) {
         .Ok(v) => v,
         .Err(e) => { std.test.fail_msg(e); std.json.Value.Null },
     }
     assert bp.get("untilFrame")?.as_u64() == .Some(43200)
     assert bp.get("frames")?.as_u64() == .Some(43200)
     assert bp.get("warning")?.as_str() == .Some("default tail extends the render 0.100s beyond the last bar; pass maxSeconds or untilFrame to trim")
-    let no_warn = match bounce_plan(score, parse("{\"untilFrame\":24000}")) {
+    let no_warn = match bounce_plan(score, parse("{\"untilFrame\":24000}"), renderinputs.empty()) {
         .Ok(v) => v,
         .Err(e) => { std.test.fail_msg(e); std.json.Value.Null },
     }
