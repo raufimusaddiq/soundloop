@@ -93,7 +93,7 @@ SOFTWARE.
 ## Vendored Blood sources
 
 `tools/blood-deps` stages the native rewrite's third-party Blood packages into
-the ignored `blood/vendor/` directory with `git archive`; no npm or Rust build
+the ignored `blood/pkg/` directory with `git archive`; no npm or Rust build
 is involved. Use `tools/blood-deps --fetch` once, then `tools/blood-deps --check` offline.
 Local Git repositories can also be supplied as positional arguments in the
 order PsychoScript, Blood. The script compares staged files to the two pinned
@@ -101,10 +101,10 @@ commits and refuses to overwrite changed or extra files.
 
 | Staged path | Upstream repository and commit | Upstream path | Git object |
 | --- | --- | --- | --- |
-| `blood/vendor/psychoscript/src` | [anomalyco/psychoscript `02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/tree/02a954549d25e0fe9feaaa66fe1cdd1566300155) | `blood/psychoscript/src` | tree `7db376474200e9414c8fe3cb35c36c0aefd713cd` |
-| `blood/vendor/psychoscript/package.blood` | same | `blood/psychoscript/package.blood` | blob `a5d2cca25e09b9a5eef96c026e5274cb234bc488` |
-| `blood/vendor/regex` | [anomalyco/blood `2d107f137191b2c89b36998034017627a48fbf34`](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34) | `pkg/regex` | tree `c87643b4f2772dbf4c928a82b9e4355684978153` |
-| `blood/vendor/verify` | same | `pkg/verify` | tree `8a8cd1ef41d54563e61b5dd858da4a4bfaa32afd` |
+| `blood/pkg/psychoscript/src` | [anomalyco/psychoscript `02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/tree/02a954549d25e0fe9feaaa66fe1cdd1566300155) | `blood/psychoscript/src` | tree `7db376474200e9414c8fe3cb35c36c0aefd713cd` |
+| `blood/pkg/psychoscript/package.blood` | same | `blood/psychoscript/package.blood` | blob `a5d2cca25e09b9a5eef96c026e5274cb234bc488` |
+| `blood/pkg/regex` | [anomalyco/blood `2d107f137191b2c89b36998034017627a48fbf34`](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34) | `pkg/regex` | tree `c87643b4f2772dbf4c928a82b9e4355684978153` |
+| `blood/pkg/verify` | same | `pkg/verify` | tree `8a8cd1ef41d54563e61b5dd858da4a4bfaa32afd` |
 
 Both upstream repositories license these files under MIT (Copyright (c) 2026
 Anomaly) via the same `LICENSE` blob

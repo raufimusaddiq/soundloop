@@ -24,7 +24,7 @@ Generate the coverage list from the current tree in CI. Give each operation a su
 
 ## Source policy (effective now)
 
-Run `tools/lint-blood` from the repository root. The native [no-comments checker](tools/no-comments) runs on pull requests and before release builds. It covers tracked and new non-ignored `.blood` files, including manifests and tests. Reserve `blood/vendor/` for byte-identical upstream packages only; check provenance before accepting anything there. Keep behavior discoverable through names, types, validation, examples and executable tests. Use `blood lint` alongside this repository rule.
+Run `tools/lint-blood` from the repository root. The native [no-comments checker](tools/no-comments) runs on pull requests and before release builds. It covers tracked and new non-ignored `.blood` files, including manifests and tests. Reserve `blood/pkg/` for byte-identical upstream packages only; check provenance before accepting anything there. Keep behavior discoverable through names, types, validation, examples and executable tests. Use `blood lint` alongside this repository rule.
 
 ## M0 · First three pull requests
 
@@ -174,7 +174,7 @@ Retire the Bun host only after every supported target passes the drill and the f
 
 ### Final step · Remove hand-maintained documentation
 
-The rewrite is complete only after this step. Keep the temporary planning documents while the migration and rollback checks are in progress. Retire `studio/cli.ts` in the cleanup commit. Once it is absent, [CI and release builds](.github/workflows/blood.yml) reject tracked Markdown outside `THIRD_PARTY.md` and `blood/vendor/`.
+The rewrite is complete only after this step. Keep the temporary planning documents while the migration and rollback checks are in progress. Retire `studio/cli.ts` in the cleanup commit. Once it is absent, [CI and release builds](.github/workflows/blood.yml) reject tracked Markdown outside `THIRD_PARTY.md` and `blood/pkg/`.
 
 1. Derive `describe`, `help`, MCP `tools/list`, schemas, defaults, parameter ranges, capabilities and rule thresholds from the same definitions that dispatch and validate requests. Keep `guide` and `workflow` usable offline. Check examples against the executable and reject unknown operations. Cover every feature in the migration inventory with Blood tests before deleting the inventory.
 2. Replace release file checks in `.github/scripts/release.ts` and the documentation assertions in `studio/cli-version.property.test.ts` with executable discovery, version and clean-archive tests. Remove links from guidance to deleted playbooks. If the agent client still needs a skill manifest, generate a minimal entry point from the shipped CLI at packaging time. Keep procedures and feature lists out of that manifest.
