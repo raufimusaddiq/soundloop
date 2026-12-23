@@ -151,24 +151,72 @@ priv fn audio_details(args: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
-priv fn device_details(message: str, args: std.json.Value) -> std.json.Value {
-    let kind = (args.get("type") ?? .Null).as_str() ?? ""
-    let valid: Vec<str> = []
-    let parts = message.split("valid types: ")
-    if parts.len() == 2 { for name in parts[1].split(", ") { valid.push(name.clone()) } }
+priv fn choice_details(kind: str, id: str, valid: Vec<str>, hint: Option<str>, use: str, fallback: str) -> std.json.Value {
     let entity = std.json.object()
-    entity.push("kind", text("device type"))
-    entity.push("id", text(kind))
+    entity.push("kind", text(kind))
+    entity.push("id", text(id))
     let out = std.json.object()
     out.push("entity", entity.finish())
-    out.push("expected", texts(valid, 64))
-    let direct = protocol.closest(kind, valid)
-    let hint = if direct.is_some() { direct } else { protocol.closest("stock.$kind", valid) }
-    out.push("suggestions", texts([match hint {
-        .Some(name) => "Use $name.",
-        .None => "Run device with no type for the catalog.",
-    }], 1))
+    out.push("expected", texts(valid, 256))
+    let advice = match hint {
+        .Some(name) => "$use $name.",
+        .None => fallback.clone(),
+    }
+    out.push("suggestions", texts([advice], 1))
     out.finish()
+}
+
+priv fn listed(message: str, marker: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = message.split(marker)
+    if parts.len() == 2 { for name in parts[1].split(", ") { out.push(name.clone()) } }
+    out
+}
+
+priv fn argument_text(args: std.json.Value, key: str) -> str {
+    (args.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn device_details(message: str, args: std.json.Value) -> std.json.Value {
+    let id = argument_text(args, "type")
+    let valid = listed(message, "valid types: ")
+    let direct = protocol.closest(id, valid)
+    let hint = if direct.is_some() { direct } else { protocol.closest("stock.$id", valid) }
+    choice_details("device type", id, valid, hint, "Use", "Run device with no type for the catalog.")
+}
+
+priv fn patch_details(message: str, args: std.json.Value) -> std.json.Value {
+    let id = argument_text(args, "name")
+    let valid = listed(message, "; available: ")
+    choice_details("patch", id, valid, protocol.closest(id, valid), "Use patch", "Run patches <query> to search by character or genre.")
+}
+
+priv fn topic_details(message: str, args: std.json.Value) -> std.json.Value {
+    let id = argument_text(args, "topic")
+    let valid = listed(message, "Choose a guide topic: ")
+    choice_details("topic", id, valid, protocol.closest(id, valid), "Use guide", "Run guide with no topic.")
+}
+
+priv fn rule_details(args: std.json.Value) -> std.json.Value {
+    let id = argument_text(args, "tool")
+    let valid: Vec<str> = []
+    let book = match catalog.query("rules", std.json.object().finish()) {
+        .Ok(value) => value,
+        .Err(_) => std.json.Value.Null,
+    }
+    let rows = book.get("rules") ?? .Null
+    if rows.is_array() {
+        for i in 0..rows.len() {
+            let names = (rows.at(i) ?? .Null).get("tools") ?? .Null
+            if !names.is_array() { continue }
+            for k in 0..names.len() {
+                let name = (names.at(k) ?? .Null).as_str() ?? ""
+                if !valid.contains(name) { valid.push(name) }
+            }
+        }
+    }
+    valid.sort()
+    choice_details("tool", id, valid, protocol.closest(id, valid), "Use tool", "Omit tool for every rule.")
 }
 
 pub fn needs_score(error: std.json.Value) -> bool {
@@ -184,6 +232,9 @@ pub fn enrich(error: std.json.Value, name: str, args: std.json.Value, score: std
         "BAD_BAR_RANGE" => bar_details(name, message, args),
         "BAD_PROFILE" => profile_details(args),
         "BAD_AUDIO_ID" => audio_details(args),
+        "UNKNOWN_PATCH" => patch_details(message, args),
+        "UNKNOWN_TOPIC" => topic_details(message, args),
+        "UNKNOWN_RULE_TOOL" => rule_details(args),
         "UNKNOWN_DEVICE" => return errors.public_error(code, "UNKNOWN_DEVICE: $message", "", device_details(message, args)),
         _ => return error.clone(),
     }
