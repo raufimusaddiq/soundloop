@@ -1,0 +1,38 @@
+# Working in this repository
+
+These rules apply to every agent and subagent. When you start a subagent, tell it to read this file first.
+
+## Before writing Blood
+
+1. Load the `blood` skill and read its language, traps and errors references.
+2. Before changing speed, memory or ownership code, also run `blood guide perf` and `blood guide ownership`. For processes, layers and plugin hosts, run `blood guide effects` and `blood guide ffi`.
+3. If the skill is not available, use `blood guide` and say so in your report.
+
+## The product is native Blood
+
+- Everything the app ships or starts is written in Blood, including the CLAP and VST3 hosts. It never calls Bun, Node, TypeScript, Rust or Wasm.
+- PsychoScript is Blood too: scripts run on `blood/pkg/psychoscript`, and custom instruments and effects run on `blood/dspvm`.
+- Do not modify `blood/pkg`; it holds pinned upstream packages.
+- `studio/` is the legacy app. Use it to read behaviour and record expected results. Leave it unchanged until the cutover in `BLOODYSOUND.md`.
+
+## Code
+
+- No comments in new `.blood` files.
+- Pass audio as typed `f32` buffers. Never turn samples into JSON numbers or base64.
+- Do not decode audio when only its length or sample rate is needed, and keep one copy of identical audio.
+- Unsupported or missing input returns a typed error. Never fill in a made-up zero, null or empty result.
+
+## Tests
+
+- Use Blood's own tests, with names that start with `native-`.
+- Record expected values from the legacy app. Never invent them or edit them to make a test pass.
+- Audio must match legacy within 1e-6 per sample. Do not loosen the tolerance.
+- Test the hard case: audible audio, real note details, and the path a user takes through the tool, not only the inner function.
+- Measure time and peak memory beside legacy when you change rendering or loading.
+- Keep test audio short and synthetic. Never play sound, and never load plugins installed on the machine.
+- Finish with `blood test`, `blood check` and `blood lint`, with no lint warnings.
+
+## Reporting
+
+- Say that you loaded the `blood` skill, and list anything in your work that is not native Blood.
+- List every gap, skipped case and mismatch with its measured size.
