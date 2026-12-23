@@ -1,0 +1,464 @@
+namespace libraries.tests;
+
+priv fn vec_u8(xs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>();
+    for i in 0..xs.len() { v.push(xs[i]); }
+    v
+}
+
+priv fn vec_f32(xs: [f32]) -> Vec<f32> {
+    let v: Vec<f32> = Vec.new<f32>();
+    for i in 0..xs.len() { v.push(xs[i]); }
+    v
+}
+
+priv fn push_ascii(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() { b.push_byte(s.byte(i)); }
+}
+
+priv fn float_wav(rate: u64, samples: Vec<f32>) -> Vec<u8> needs { std.test.Asserts } {
+    let channels: Vec<Vec<f32>> = Vec.new<Vec<f32>>();
+    channels.push(samples.clone());
+    let audio: wav.Audio = wav.Audio { rate: rate, channels: channels };
+    match wav.encode(audio, "float32") {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg("encode failed: ${e}"); Vec.new<u8>() },
+    }
+}
+
+priv fn flac_header(rate: u64, channels: u64, bits: u64, frames: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(42u64);
+    push_ascii(mut b, "fLaC");
+    b.push_byte(0x00u8);
+    b.push_byte(0u8);
+    b.push_byte(0u8);
+    b.push_byte(34u8);
+    for i in 0..10u64 { b.push_byte(0u8); }
+    let packed: u64 = (rate << 44u64) | ((channels - 1u64) << 41u64) | ((bits - 1u64) << 36u64) | (frames & 0xfffffffffu64);
+    let shifts: [u64; 8] = [56u64, 48u64, 40u64, 32u64, 24u64, 16u64, 8u64, 0u64];
+    for i in 0..8u64 { b.push_byte(((packed >> shifts[i]) & 255u64).to_u8()); }
+    for i in 0..16u64 { b.push_byte(0u8); }
+    b.into_vec()
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    match field(v, key).as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn u64_of(v: std.json.Value, key: str) -> u64 {
+    field(v, key).as_u64() ?? 0u64
+}
+
+priv fn f64_of(v: std.json.Value, key: str) -> f64 {
+    field(v, key).as_f64() ?? -1.0
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn item_at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .List { items } => if i < items.len() { items.get(i).clone() } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn parse_json(text: str) -> std.json.Value needs { std.test.Asserts } {
+    let out: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => { std.test.fail_msg("invalid test JSON"); .Null },
+    };
+    out
+}
+
+priv fn value_ok(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e.clone()}"); .Null },
+    }
+}
+
+priv fn value_err(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(_) => { std.test.fail_msg("expected error"); "" },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn str_ok(r: Result<str, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e.clone()}"); "" },
+    }
+}
+
+priv fn str_err(r: Result<str, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(_) => { std.test.fail_msg("expected error"); "" },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn audio_ok(r: Result<wav.Audio, str>) -> wav.Audio needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e.clone()}"); wav.Audio { rate: 0u64, channels: Vec.new<Vec<f32>>() } },
+    }
+}
+
+priv fn audio_err(r: Result<wav.Audio, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(_) => { std.test.fail_msg("expected error"); "" },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.make_dir_all(path)?;
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("mkdir failed: ${kind.message()}"),
+    }
+}
+
+priv fn write_file(path: str, data: [u8]) needs { std.sys.Fs, std.test.Asserts } {
+    let v: Vec<u8> = Vec.new<u8>();
+    for i in 0..data.len() { v.push(data[i]); }
+    try {
+        std.sys.Fs.write(path, v)?;
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("write failed: ${kind.message()}"),
+    }
+}
+
+priv fn seed(dir: str, name: str, data: [u8]) needs { std.sys.Fs, std.test.Asserts } {
+    mkdir(dir);
+    write_file(std.path.join(dir, name), data);
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.test.Asserts } {
+    let out: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => { std.test.fail_msg("read failed: ${kind.message()}"); Vec.new<u8>() },
+    };
+    out
+}
+
+priv fn find_by_hash(list: std.json.Value, hash: str) -> Option<std.json.Value> {
+    match list {
+        .List { items } => {
+            for i in 0..items.len() {
+                let rec: std.json.Value = items.get(i).clone();
+                if text_of(rec.clone(), "hash") == hash { return .Some(rec); }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn symlink_ok(target: str, link: str) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.symlink(target, link)?;
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("symlink failed: ${kind.message()}"),
+    }
+}
+
+test "native-inspect-reads-wav-and-flac-headers-and-rejects-malformed" {
+    let wav_bytes: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.5f32, -0.5f32]));
+    let wi: std.json.Value = value_ok(libraries.inspect(wav_bytes.view_of()));
+    assert text_of(wi.clone(), "container") == "RIFF/WAVE";
+    assert text_of(wi.clone(), "encoding") == "float";
+    assert text_of(wi.clone(), "format") == "float32";
+    assert u64_of(wi.clone(), "bitDepth") == 32u64;
+    assert u64_of(wi.clone(), "channels") == 1u64;
+    assert u64_of(wi.clone(), "sampleRate") == 8000u64;
+    assert u64_of(wi.clone(), "frames") == 3u64;
+    assert f64_of(wi.clone(), "durationMs") == 0.375f64;
+    assert u64_of(wi, "fileBytes") == wav_bytes.len();
+    let flac: Vec<u8> = flac_header(48000u64, 2u64, 16u64, 96000u64);
+    let fi: std.json.Value = value_ok(libraries.inspect(flac.view_of()));
+    assert text_of(fi.clone(), "container") == "FLAC";
+    assert text_of(fi.clone(), "format") == "flac";
+    assert u64_of(fi.clone(), "bitDepth") == 16u64;
+    assert u64_of(fi.clone(), "channels") == 2u64;
+    assert u64_of(fi.clone(), "sampleRate") == 48000u64;
+    assert u64_of(fi.clone(), "frames") == 96000u64;
+    assert f64_of(fi.clone(), "durationMs") == 2000.0f64;
+    assert u64_of(fi, "fileBytes") == 42u64;
+    assert value_err(libraries.inspect([])).contains("Media too short");
+    assert value_err(libraries.inspect([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])).contains("Unsupported format");
+    assert value_err(libraries.inspect(wav_bytes.view_of()[0..20])).contains("Not a RIFF/WAVE");
+    let bad_rate: Vec<u8> = flac_header(0u64, 2u64, 16u64, 10u64);
+    assert value_err(libraries.inspect(bad_rate.view_of())) == "Bad FLAC sample rate";
+    let bad_len: Vec<u8> = flac_header(48000u64, 2u64, 16u64, 10u64);
+    bad_len[7] = 33u8;
+    assert value_err(libraries.inspect(bad_len.view_of())) == "Bad STREAMINFO length";
+    let bad_first: Vec<u8> = flac_header(48000u64, 2u64, 16u64, 10u64);
+    bad_first[4] = 1u8;
+    assert value_err(libraries.inspect(bad_first.view_of())) == "STREAMINFO must be the first metadata block";
+    assert value_err(libraries.inspect([102u8, 76, 97, 67])).contains("Media too short");
+    let short_flac: Vec<u8> = vec_u8([102u8, 76, 97, 67, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert value_err(libraries.inspect(short_flac.view_of())).contains("Not a FLAC file");
+}
+
+test "native-samples-reads-verified-assets-merges-metadata-and-filters" {
+    provide { std.sys.MemFs } {
+        let wav1: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.5f32, -0.5f32]));
+        let wav2: Vec<u8> = float_wav(8000u64, vec_f32([0.25f32]));
+        let flac: Vec<u8> = flac_header(48000u64, 2u64, 16u64, 96000u64);
+        let h1: str = identity.digest(wav1.view_of());
+        let h2: str = identity.digest(wav2.view_of());
+        let hf: str = identity.digest(flac.view_of());
+        let missing: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        seed("/proj/assets", h1, wav1.view_of());
+        seed("/proj/assets", h2, wav2.view_of());
+        seed("/proj/assets", hf, flac.view_of());
+        seed("/outside", h1, wav1.view_of());
+        let score_text: str = "{\"version\":1,\"assets\":[{\"id\":\"a\",\"hash\":\"${h1}\",\"meta\":{\"source\":\"kick.wav\",\"tags\":[\"drums\",\"raw\",3],\"bpm\":120,\"key\":\"C\",\"role\":\"kick\",\"features\":{\"attackMs\":5,\"centroidHz\":1000},\"junk\":\"drop\"}},{\"id\":\"sfz\",\"hash\":\"${h2}\",\"meta\":{\"role\":\"sfz\"}},{\"id\":\"missing\",\"hash\":\"${missing}\",\"meta\":{\"source\":\"gone\"}},{\"id\":\"flac\",\"hash\":\"${hf}\",\"meta\":{\"source\":\"pad.flac\",\"tags\":[\"pad\"],\"bpm\":90.5,\"role\":\"pad\",\"features\":{\"decayMs\":300}}},{\"id\":\"dup\",\"hash\":\"${h1}\",\"meta\":{\"tags\":[\"drums\",\"extra\"],\"bpm\":128,\"features\":{\"centroidHz\":1200,\"decayMs\":50},\"key\":\"D\"}}]}";
+        let score: std.json.Value = parse_json(score_text);
+        let before: str = score.encode();
+        let all: std.json.Value = value_ok(libraries.samples("/proj", score.clone(), .Null));
+        assert list_len(all.clone()) == 2u64;
+        assert score.encode() == before;
+        let kick: std.json.Value = match find_by_hash(all.clone(), h1) {
+            .Some(v) => v,
+            .None => { std.test.fail_msg("missing wav record"); .Null },
+        };
+        assert text_of(kick.clone(), "id") == h1;
+        assert text_of(kick.clone(), "source") == "kick.wav";
+        assert text_of(kick.clone(), "format") == "wav";
+        assert u64_of(kick.clone(), "frames") == 3u64;
+        assert u64_of(kick.clone(), "channels") == 1u64;
+        assert u64_of(kick.clone(), "sampleRate") == 8000u64;
+        assert u64_of(kick.clone(), "bitDepth") == 32u64;
+        assert u64_of(kick.clone(), "bytes") == wav1.len();
+        assert f64_of(kick.clone(), "durationSec") == 0.000375f64;
+        assert u64_of(kick.clone(), "bpm") == 128u64;
+        assert text_of(kick.clone(), "key") == "D";
+        assert text_of(kick.clone(), "role") == "kick";
+        assert field(kick.clone(), "junk").is_null();
+        let tags: std.json.Value = field(kick.clone(), "tags");
+        assert list_len(tags.clone()) == 3u64;
+        assert text_of(item_at(tags.clone(), 0u64), "x") == "";
+        assert (item_at(tags, 0u64).as_str() ?? "") == "drums";
+        let features: std.json.Value = field(kick, "features");
+        assert u64_of(features.clone(), "attackMs") == 5u64;
+        assert u64_of(features.clone(), "centroidHz") == 1200u64;
+        assert u64_of(features, "decayMs") == 50u64;
+        let pad: std.json.Value = match find_by_hash(all.clone(), hf) {
+            .Some(v) => v,
+            .None => { std.test.fail_msg("missing flac record"); .Null },
+        };
+        assert text_of(pad.clone(), "source") == "pad.flac";
+        assert text_of(pad.clone(), "format") == "flac";
+        assert u64_of(pad.clone(), "frames") == 96000u64;
+        assert u64_of(pad.clone(), "channels") == 2u64;
+        assert f64_of(pad, "bpm") == 90.5f64;
+        let q_tags: std.json.Value = parse_json("{\"tags\":[\"drums\",\"extra\"]}");
+        let only_kick: std.json.Value = value_ok(libraries.samples("/proj", score.clone(), q_tags));
+        assert list_len(only_kick.clone()) == 1u64;
+        assert text_of(item_at(only_kick, 0u64), "hash") == h1;
+        let q_pad: std.json.Value = parse_json("{\"tags\":[\"pad\"]}");
+        let only_pad: std.json.Value = value_ok(libraries.samples("/proj", score.clone(), q_pad));
+        assert list_len(only_pad.clone()) == 1u64;
+        assert text_of(item_at(only_pad, 0u64), "hash") == hf;
+        let q_bpm: std.json.Value = parse_json("{\"bpm\":{\"min\":90,\"max\":100}}");
+        let by_bpm: std.json.Value = value_ok(libraries.samples("/proj", score.clone(), q_bpm));
+        assert list_len(by_bpm.clone()) == 1u64;
+        assert text_of(item_at(by_bpm, 0u64), "hash") == hf;
+        let q_frames: std.json.Value = parse_json("{\"frames\":{\"min\":4},\"channels\":2,\"format\":\"flac\",\"role\":\"pad\",\"key\":\"C\"}");
+        let none_by_key: std.json.Value = value_ok(libraries.samples("/proj", score.clone(), q_frames.clone()));
+        assert list_len(none_by_key) == 0u64;
+        let q_pad2: std.json.Value = parse_json("{\"frames\":{\"min\":4},\"channels\":2,\"format\":\"flac\",\"role\":\"pad\",\"source\":\"pad.flac\"}");
+        let by_pad: std.json.Value = value_ok(libraries.samples("/proj", score.clone(), q_pad2));
+        assert list_len(by_pad.clone()) == 1u64;
+        assert text_of(item_at(by_pad, 0u64), "hash") == hf;
+        let q_missing: std.json.Value = parse_json("{\"source\":\"gone\"}");
+        let by_missing: std.json.Value = value_ok(libraries.samples("/proj", score.clone(), q_missing));
+        assert list_len(by_missing) == 0u64;
+        assert value_err(libraries.samples("/proj", score.clone(), parse_json("[]"))).contains("INVALID_QUERY");
+        assert value_err(libraries.samples("/proj", score.clone(), parse_json("{\"tags\":\"x\"}"))).contains("INVALID_QUERY");
+        assert value_err(libraries.samples("/proj", parse_json("{\"assets\":\"x\"}"), .Null)).contains("INVALID_SCORE");
+        assert value_err(libraries.samples("/proj", parse_json("{\"assets\":[{\"id\":\"bad\",\"hash\":\"x\"}]}"), .Null)) == "Invalid asset digest";
+        assert value_err(libraries.samples("/proj", parse_json("{\"assets\":[{\"id\":\"x\",\"hash\":\"${h2}\",\"meta\":5}]}"), .Null)).contains("INVALID_ASSET");
+        assert value_err(libraries.samples("", score.clone(), .Null)).contains("INVALID_ARGUMENT");
+        let empty: std.json.Value = value_ok(libraries.samples("/absent", score, .Null));
+        assert list_len(empty) == 0u64;
+    }
+}
+
+test "native-samples-fails-closed-on-corrupt-and-symlinked-assets" {
+    provide { std.sys.MemFs } {
+        let wav1: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.5f32]));
+        let h1: str = identity.digest(wav1.view_of());
+        seed("/p/assets", h1, [1u8, 2, 3]);
+        let score: std.json.Value = parse_json("{\"assets\":[{\"id\":\"${h1}\",\"hash\":\"${h1}\",\"meta\":{}}]}");
+        let corrupt: str = value_err(libraries.samples("/p", score.clone(), .Null));
+        assert corrupt.contains("does not match its bytes");
+        assert !corrupt.contains("/p");
+        seed("/outside", h1, wav1.view_of());
+        mkdir("/q");
+        symlink_ok("/outside/${h1}", "/q/target");
+        mkdir("/q/assets");
+        symlink_ok("/outside/${h1}", "/q/assets/${h1}");
+        let linked: str = value_err(libraries.samples("/q", score.clone(), .Null));
+        assert linked.contains("SYMLINK");
+        assert !linked.contains("/q");
+        assert !linked.contains("/outside");
+        symlink_ok("/outside", "/r-assets");
+        mkdir("/r");
+        symlink_ok("/outside", "/r/assets");
+        let dir_link: str = value_err(libraries.samples("/r", score, .Null));
+        assert dir_link.contains("SYMLINK");
+        assert !dir_link.contains("/r");
+    }
+}
+
+test "native-publish-and-artifact-path-enforce-extension-allowlist-and-containment" {
+    provide { std.sys.MemFs } {
+        let data: Vec<u8> = vec_u8([82u8, 73, 70, 70, 1, 2, 3]);
+        let id: str = identity.digest(data.view_of());
+        let pub: std.json.Value = value_ok(libraries.publish("/p", data.view_of(), "wav"));
+        assert text_of(pub.clone(), "id") == id;
+        assert text_of(pub.clone(), "name") == "exports/${id}.wav";
+        let got: Vec<u8> = read_file("/p/exports/${id}.wav");
+        assert got.len() == data.len();
+        assert got[0] == 82u8;
+        assert got[6] == 3u8;
+        let json_data: Vec<u8> = vec_u8([123u8, 125]);
+        let jid: str = identity.digest(json_data.view_of());
+        let pj: std.json.Value = value_ok(libraries.publish("/p", json_data.view_of(), "json"));
+        assert text_of(pj, "name") == "exports/${jid}.json";
+        assert str_ok(libraries.artifact_path("/p", id.clone())) == "/p/exports/${id}.wav";
+        assert str_ok(libraries.artifact_path("/p", jid.clone())) == "/p/exports/${jid}.json";
+        assert str_err(libraries.artifact_path("/p", "abc")).contains("INVALID_ARGUMENT");
+        let unknown: str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert str_err(libraries.artifact_path("/p", unknown.clone())).contains("NOT_FOUND");
+        seed("/p/exports", "${unknown}.txt", [1u8]);
+        assert str_err(libraries.artifact_path("/p", unknown)).contains("NOT_FOUND");
+        assert value_err(libraries.publish("/p", data.view_of(), "WAV")).contains("INVALID_ARGUMENT");
+        assert value_err(libraries.publish("/p", data.view_of(), "a/b")).contains("INVALID_ARGUMENT");
+        assert value_err(libraries.publish("/p", data.view_of(), "")).contains("INVALID_ARGUMENT");
+        assert value_err(libraries.publish("/p", data.view_of(), "x.y")).contains("INVALID_ARGUMENT");
+        let long_ext: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert value_err(libraries.publish("/p", data.view_of(), long_ext)).contains("INVALID_ARGUMENT");
+        mkdir("/p2");
+        mkdir("/outside");
+        symlink_ok("/outside", "/p2/exports");
+        let linked_pub: str = value_err(libraries.publish("/p2", data.view_of(), "wav"));
+        assert linked_pub.contains("SYMLINK");
+        assert !linked_pub.contains("/p2");
+        assert !std.sys.Fs.exists("/outside/${id}.wav")?;
+        mkdir("/p3/exports");
+        symlink_ok("/outside/x", "/p3/exports/${id}.wav");
+        let linked_art: str = str_err(libraries.artifact_path("/p3", id.clone()));
+        assert linked_art.contains("SYMLINK");
+        assert !linked_art.contains("/p3");
+        mkdir("/p4");
+        symlink_ok("/outside", "/p4/exports");
+        let dir_art: str = str_err(libraries.artifact_path("/p4", id));
+        assert dir_art.contains("SYMLINK");
+        assert !dir_art.contains("/p4");
+    }
+}
+
+test "native-read-audio-verifies-export-and-asset-bytes-and-reports-unsupported-flac" {
+    provide { std.sys.MemFs } {
+        let wav1: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.25f32, -0.5f32]));
+        let h1: str = identity.digest(wav1.view_of());
+        seed("/p/exports", "${h1}.wav", wav1.view_of());
+        let a: wav.Audio = audio_ok(libraries.read_audio("/p", h1.clone()));
+        assert a.rate == 8000u64;
+        assert a.channels.len() == 1u64;
+        assert a.channels[0].len() == 3u64;
+        assert a.channels[0][0] == 0.0f32;
+        assert a.channels[0][1] == 0.25f32;
+        assert a.channels[0][2] == -0.5f32;
+        std.sys.Fs.remove("/p/exports/${h1}.wav")?;
+        seed("/p/assets", h1, wav1.view_of());
+        let b: wav.Audio = audio_ok(libraries.read_audio("/p", h1.clone()));
+        assert b.channels[0][1] == 0.25f32;
+        seed("/p/exports", "${h1}.wav", [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let corrupt: str = audio_err(libraries.read_audio("/p", h1.clone()));
+        assert corrupt.contains("CORRUPT");
+        assert !corrupt.contains("/p");
+        let invalid: str = audio_err(libraries.read_audio("/p", "xyz"));
+        assert invalid == "INVALID_AUDIO: Expected audio digest";
+        let unknown: str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let missing: str = audio_err(libraries.read_audio("/p", unknown.clone()));
+        assert missing.contains("MISSING");
+        assert !missing.contains("/p");
+        let flac: Vec<u8> = flac_header(48000u64, 2u64, 16u64, 100u64);
+        let hf: str = identity.digest(flac.view_of());
+        seed("/p/assets", hf, flac.view_of());
+        let unsupported: str = audio_err(libraries.read_audio("/p", hf));
+        assert unsupported.contains("UNSUPPORTED");
+        assert unsupported.contains("FLAC");
+        mkdir("/s");
+        mkdir("/outside");
+        symlink_ok("/outside/x", "/s/exports");
+        let linked: str = audio_err(libraries.read_audio("/s", unknown));
+        assert linked.contains("SYMLINK");
+        assert !linked.contains("/s");
+    }
+}
+
+test "native-adopt-proposes-assets-without-mutating-score-and-rejects-duplicates" {
+    provide { std.sys.MemFs } {
+        let wav1: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.5f32]));
+        let h1: str = identity.digest(wav1.view_of());
+        seed("/p/exports", "${h1}.wav", wav1.view_of());
+        seed("/p/assets", h1, wav1.view_of());
+        let other: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let score_text: str = "{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${other}\",\"hash\":\"${other}\",\"meta\":{\"source\":\"old\"}}]}";
+        let score: std.json.Value = parse_json(score_text);
+        let before: str = score.encode();
+        let next: std.json.Value = value_ok(libraries.adopt("/p", score.clone(), h1.clone()));
+        assert score.encode() == before;
+        assert u64_of(next.clone(), "bpm") == 120u64;
+        let assets: std.json.Value = field(next.clone(), "assets");
+        assert list_len(assets.clone()) == 2u64;
+        assert text_of(item_at(assets.clone(), 0u64), "id") == other;
+        let added: std.json.Value = item_at(assets, 1u64);
+        assert text_of(added.clone(), "id") == h1;
+        assert text_of(added.clone(), "hash") == h1;
+        let meta: std.json.Value = field(added, "meta");
+        assert text_of(meta.clone(), "source") == "soundloop-export";
+        let tags: std.json.Value = field(meta, "tags");
+        assert list_len(tags.clone()) == 1u64;
+        assert (item_at(tags, 0u64).as_str() ?? "") == "rendered";
+        let dup: str = value_err(libraries.adopt("/p", next.clone(), h1.clone()));
+        assert dup.contains("CONFLICT");
+        assert dup.contains("already in the library");
+        let minimal: std.json.Value = value_ok(libraries.adopt("/p", parse_json("{\"version\":1}"), h1.clone()));
+        assert list_len(field(minimal, "assets")) == 1u64;
+        seed("/p/assets", "${other}", wav1.view_of());
+        let no_export: str = value_err(libraries.adopt("/p", parse_json("{}"), other.clone()));
+        assert no_export.contains("MISSING");
+        assert !no_export.contains("/p");
+        let bad: str = value_err(libraries.adopt("/p", parse_json("{}"), "abc"));
+        assert bad == "INVALID_AUDIO: Expected audio digest";
+        let flac: Vec<u8> = flac_header(48000u64, 1u64, 16u64, 10u64);
+        let hf: str = identity.digest(flac.view_of());
+        seed("/p/exports", "${hf}.wav", flac.view_of());
+        let unsupported: str = value_err(libraries.adopt("/p", parse_json("{}"), hf));
+        assert unsupported.contains("UNSUPPORTED");
+        let dup_other: str = value_err(libraries.adopt("/p", parse_json("{\"assets\":[{\"id\":\"x\",\"hash\":\"${h1}\",\"meta\":{}}]}"), h1));
+        assert dup_other.contains("CONFLICT");
+    }
+}

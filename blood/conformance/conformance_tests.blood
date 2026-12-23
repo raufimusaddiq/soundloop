@@ -1,0 +1,805 @@
+namespace conformance
+priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/${name}.json")?)?
+}
+priv fn json_text(text: str) -> std.json.Value {
+    let out: std.json.Value = .Null
+    try { out = std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { out = .Null } }
+    out
+}
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    jget(v, key).as_str() ?? ""
+}
+priv fn jint(v: std.json.Value, key: str) -> u64 {
+    jget(v, key).as_u64() ?? 0
+}
+priv fn jlimit(v: std.json.Value, key: str) -> Option<u64> {
+    jget(v, key).as_u64()
+}
+priv fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match jget(v, key) {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+priv fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+priv fn item_at(items: view Vec<std.json.Value>, i: u64) -> std.json.Value {
+    match items.get_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+priv fn str_at(items: view Vec<str>, i: u64) -> str {
+    match items.get_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => "",
+    }
+}
+priv fn obj_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, .. } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                out.push(keys[i].clone())
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value } => match b {
+            .Bool { value: bv } => value == bv,
+            _ => false,
+        },
+        .Number { .. } => match b {
+            .Number { .. } => match (a.as_f64(), b.as_f64()) {
+                (.Some(x), .Some(y)) => x == y,
+                _ => false,
+            },
+            _ => false,
+        },
+        .Str { value } => match b {
+            .Str { value: bv } => value == bv,
+            _ => false,
+        },
+        .List { .. } => match b {
+            .List { .. } => {
+                let ai = list_items(a)
+                let bi = list_items(b)
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() {
+                    if !json_eq(item_at(ai, i), item_at(bi, i)) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Object { keys, .. } => match b {
+            .Object { keys: bk, .. } => {
+                if keys.len() != bk.len() { return false }
+                for i in 0..keys.len() {
+                    let k: str = keys[i].clone()
+                    match b.get_view(k) {
+                        .Some(x) => {
+                            if !json_eq(jget(a, k), x.to_owned()) { return false }
+                        }
+                        .None => return false,
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+priv fn check_eq(label: str, got: str, want: str) needs { std.test.Asserts } {
+    if got != want {
+        std.test.fail_msg("${label}: got ${got} want ${want}")
+    }
+    assert got == want
+}
+priv fn check_json(label: str, got: std.json.Value, want: std.json.Value) needs { std.test.Asserts } {
+    if !json_eq(got, want) {
+        std.test.fail_msg("${label}: got ${got.encode()} want ${want.encode()}")
+    }
+    assert json_eq(got, want)
+}
+priv fn err_text(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            std.test.fail_msg("expected error")
+            ""
+        },
+    }
+}
+priv fn ok_val(r: Result<std.json.Value, str>, label: str) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("${label}: unexpected error ${e}")
+            .Null
+        },
+    }
+}
+priv fn parse_ok(text: str) -> std.json.Value needs { std.test.Asserts } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("failed to parse fixed JSON")
+            .Null
+        }
+    }
+}
+priv fn parse_fails(text: str) -> bool {
+    let r: Option<std.json.Value> = .None
+    try { r = .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => { r = .None } }
+    r.is_none()
+}
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+priv fn reply_of(req: protocol.Request, label: str) -> str needs { std.test.Asserts } {
+    match req {
+        .Reply { text } => text.clone(),
+        .Silent => {
+            std.test.fail_msg("${label}: expected reply got silent")
+            ""
+        },
+        .Call { .. } => {
+            std.test.fail_msg("${label}: expected reply got call")
+            ""
+        },
+    }
+}
+test "native-conformance-identity-fixture" {
+    provide { std.sys.SystemFs } {
+        let root = fixture("identity")?
+        assert root.is_object()
+        let items = jlist(root, "identity")
+        assert items.len() == 5
+        for i in 0..items.len() {
+            let row = item_at(items, i)
+            let value = jget(row, "value")
+            let text: str = identity.canonical(value)
+            check_eq("identity text ${i}", text, jstr(row, "text"))
+            check_eq("identity hash ${i}", identity.hash(value), jstr(row, "hash"))
+            check_eq("identity digest ${i}", identity.digest(text), jstr(row, "hash"))
+        }
+        let raws = jlist(root, "raw")
+        assert raws.len() == 4
+        for i in 0..raws.len() {
+            let row = item_at(raws, i)
+            let input = jstr(row, "input")
+            let text = match identity.canonical_text(input) {
+                .Ok(v) => v,
+                .Err(reason) => { std.test.fail_msg(reason); "" },
+            }
+            check_eq("raw canonical ${i}", text, jstr(row, "text"))
+            check_eq("raw hash ${i}", identity.digest(text), jstr(row, "hash"))
+        }
+        let bads: [str] = ["", "{", "{\"a\":}", "[1,]", "tru", "01", "\"unterminated", "{\"a\":1} trailing"]
+        for i in 0..bads.len() {
+            assert parse_fails(bads[i])
+        }
+        let neg_zero = parse_ok("-0")
+        check_eq("negative zero canonical", identity.canonical(neg_zero), "0")
+        let huge = parse_ok("1e400")
+        check_eq("overflow number canonical", identity.canonical(huge), "null")
+    }
+}
+test "native-conformance-timing-fixture" {
+    provide { std.sys.SystemFs } {
+        let root = fixture("timing")?
+        let rows = jlist(root, "rows")
+        assert rows.len() == 7
+        for i in 0..rows.len() {
+            let row = item_at(rows, i)
+            let spec = jget(row, "timing")
+            let t = match timing.parse(spec) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    std.test.fail_msg("timing row ${i} parse failed: ${e}")
+                    timing.Timing.constant(120)
+                }
+            }
+            let rate = jint(row, "rate")
+            let base_bpm = jint(spec, "bpm")
+            let samples = jlist(row, "samples")
+            for j in 0..samples.len() {
+                let sample = list_items(item_at(samples, j))
+                assert sample.len() == 8
+                let tick = item_at(sample, 0).as_u64() ?? 999999999
+                let frame = item_at(sample, 1).as_u64() ?? 999999999
+                let inverse = item_at(sample, 2).as_u64() ?? 999999999
+                let bar = item_at(sample, 3).as_u64() ?? 999999999
+                let bar_tick = item_at(sample, 4).as_u64() ?? 999999999
+                let bpm = item_at(sample, 5).as_f64() ?? -1.0
+                let seconds = item_at(sample, 6).as_f64() ?? -1.0
+                let legacy = item_at(sample, 7).as_u64() ?? 999999999
+                assert timing.frame_at(t, tick, rate) == frame
+                assert timing.tick_at(t, frame, rate) == inverse
+                assert timing.bar_at(t, tick) == bar
+                assert timing.bar_start(t, bar) == bar_tick
+                assert abs_f64(timing.bpm_at(t, tick) - bpm) <= 1e-9
+                assert abs_f64(timing.seconds_at(t, tick) - seconds) <= 1e-9
+                assert timing.tick_to_frame(tick, base_bpm, rate) == legacy
+            }
+        }
+        let errors = jlist(root, "errors")
+        assert errors.len() == 2
+        for i in 0..errors.len() {
+            let row = item_at(errors, i)
+            let err = jget(row, "error")
+            let expected = "${jstr(err, "code")}: ${jstr(err, "message")}"
+            match timing.parse(jget(row, "timing")) {
+                .Err(e) => check_eq("timing error ${i}", e, expected),
+                .Ok(_) => std.test.fail_msg("timing error ${i} accepted"),
+            }
+        }
+        assert timing.parse(.Str { value: "bad" }).is_err()
+        assert timing.parse(.Null).is_err()
+    }
+}
+test "native-conformance-music-fixture" {
+    provide { std.sys.SystemFs } {
+        let root = fixture("music")?
+        let cases = jlist(root, "cases")
+        assert cases.len() == 23
+        for i in 0..cases.len() {
+            let row = item_at(cases, i)
+            let fn_name = jstr(row, "fn")
+            let args = jget(row, "args")
+            let expected = jget(row, "result")
+            if fn_name == "barTick" || fn_name == "barAt" || fn_name == "seconds" || fn_name == "frameToTick" || fn_name == "bpmAt" {
+                let a = list_items(args)
+                let spec = item_at(a, 1)
+                let t = match timing.parse(spec) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        std.test.fail_msg("music timing parse failed ${e}")
+                        timing.Timing.constant(120)
+                    }
+                }
+                if fn_name == "barTick" {
+                    assert timing.bar_start(t, item_at(a, 0).as_u64() ?? 0) == (expected.as_u64() ?? 999999999)
+                } else if fn_name == "barAt" {
+                    assert timing.bar_at(t, item_at(a, 0).as_u64() ?? 0) == (expected.as_u64() ?? 999999999)
+                } else if fn_name == "seconds" {
+                    assert abs_f64(timing.seconds_at(t, item_at(a, 0).as_u64() ?? 0) - (expected.as_f64() ?? -1.0)) <= 1e-9
+                } else if fn_name == "frameToTick" {
+                    assert timing.tick_at(t, item_at(a, 0).as_u64() ?? 0, 48000u64) == (expected.as_u64() ?? 999999999)
+                } else {
+                    assert abs_f64(timing.bpm_at(t, item_at(a, 0).as_u64() ?? 0) - (expected.as_f64() ?? -1.0)) <= 1e-9
+                }
+            } else if fn_name == "tickToFrame" {
+                let a = list_items(args)
+                let tick = item_at(a, 0).as_u64() ?? 0
+                let bpm = item_at(a, 1).as_u64() ?? 0
+                let rate = item_at(a, 2).as_u64() ?? 0
+                let t = timing.Timing.constant(bpm)
+                assert timing.frame_at(t, tick, rate) == (expected.as_u64() ?? 999999999)
+            } else {
+                let got = ok_val(music.call(fn_name, args), "music ${fn_name} ${i}")
+                check_json("music ${fn_name} ${i}", got, expected)
+            }
+        }
+        let bounds = fixture("boundaries")?
+        let scripts = jlist(bounds, "scripts")
+        assert scripts.len() == 10
+        let chord_row = item_at(scripts, 4)
+        let chord_val = ok_val(music.call("chord", json_text("[\"Fm7\",null]")), "boundary chord")
+        check_json("boundary chord", chord_val, jget(chord_row, "value"))
+        let note_row = item_at(scripts, 9)
+        let note_val = ok_val(music.call("note", json_text("[\"C4\",null]")), "boundary note")
+        check_json("boundary note", note_val, jget(note_row, "value"))
+        let bar_row = item_at(scripts, 3)
+        let bar_val = ok_val(music.call("bar", json_text("[9]")), "boundary bar")
+        let bar_pair = list_items(jget(bar_row, "value"))
+        assert bar_pair.len() == 2
+        check_json("boundary bar", bar_val, item_at(bar_pair, 0))
+    }
+}
+test "native-conformance-music-failures" {
+    provide { std.sys.SystemFs } {
+        let bounds = fixture("boundaries")?
+        let scripts = jlist(bounds, "scripts")
+        assert scripts.len() == 10
+        let bad_num = jget(jget(item_at(scripts, 1), "error"), "message").as_str() ?? ""
+        assert bad_num.starts_with("Error: Invalid note name: 60; expected e.g. C4, F#3 or Bb2")
+        check_eq("music note number failure", err_text(music.call("note", json_text("[60]"))), "Invalid note name: 60; expected e.g. C4, F#3 or Bb2")
+        let bad_name = jget(jget(item_at(scripts, 6), "error"), "message").as_str() ?? ""
+        assert bad_name.starts_with("Error: Invalid note name: H4; expected e.g. C4, F#3 or Bb2")
+        check_eq("music note name failure", err_text(music.call("note", json_text("[\"H4\"]"))), "Invalid note name: H4; expected e.g. C4, F#3 or Bb2")
+        let bad_bar = jget(jget(item_at(scripts, 7), "error"), "message").as_str() ?? ""
+        assert bad_bar.starts_with("Error: bar must be an integer in 1..268435455")
+        check_eq("music bar failure", err_text(music.call("bar", json_text("[0]"))), "bar must be an integer in 1..268435455")
+        check_eq("music missing helper", err_text(music.call("nope", json_text("[]"))), "Unknown music helper: nope")
+        check_eq("music non-array args", err_text(music.call("note", .Null)), "arguments must be a JSON array")
+        let string_bar = ok_val(music.call("bar", json_text("[\"2\"]")), "music string bar")
+        check_json("music string coercion", string_bar, parse_ok("3840"))
+    }
+}
+test "native-conformance-projects-hashes" {
+    provide { std.sys.SystemFs } {
+        let root = fixture("projects")?
+        let projects = jlist(root, "projects")
+        assert projects.len() == 2
+        for i in 0..projects.len() {
+            let p = item_at(projects, i)
+            let name = jstr(p, "name")
+            let score_val = jget(p, "score")
+            assert score.validate(score_val).is_ok()
+            let object_hash = identity.hash(score_val)
+            check_eq("${name} objectHash", object_hash, jstr(p, "objectHash"))
+            check_eq("${name} revision", identity.revision(.None, object_hash), jstr(p, "revision"))
+            let expanded = ok_val(score.expand(score_val), "${name} expand")
+            check_eq("${name} expandedHash", identity.hash(expanded), jstr(p, "expandedHash"))
+            let midi_bytes = match midi.encode(score_val, expanded) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    std.test.fail_msg("${name} midi encode failed ${e}")
+                    []
+                }
+            }
+            assert midi_bytes.len() == jint(p, "midiBytes")
+            check_eq("${name} midiHash", identity.digest(midi_bytes.view_of()), jstr(p, "midiHash"))
+            let restored = identity.revision(.Some(jstr(p, "next")), object_hash)
+            check_eq("${name} restored", restored, jstr(p, "restored"))
+        }
+    }
+}
+test "native-conformance-projects-graph" {
+    provide { std.sys.SystemFs } {
+        let root = fixture("projects")?
+        let projects = jlist(root, "projects")
+        assert projects.len() == 2
+        for i in 0..projects.len() {
+            let p = item_at(projects, i)
+            let name = jstr(p, "name")
+            let graph = ok_val(routing.graph(jget(p, "score")), "${name} graph")
+            let expected_graph = jget(p, "graph")
+            check_json("${name} graph nodes", jget(graph, "nodes"), jget(expected_graph, "nodes"))
+            check_json("${name} graph edges", jget(graph, "edges"), jget(expected_graph, "edges"))
+            check_eq("${name} graph order", jget(graph, "order").encode(), jget(expected_graph, "order").encode())
+        }
+    }
+}
+test "native-conformance-projects-changes" {
+    provide { std.sys.SystemFs } {
+        let root = fixture("projects")?
+        let projects = jlist(root, "projects")
+        assert projects.len() == 2
+        for i in 0..projects.len() {
+            let p = item_at(projects, i)
+            let name = jstr(p, "name")
+            let score_val = jget(p, "score")
+            let mutation = jget(p, "mutation")
+            let base = jstr(p, "revision")
+            let next_score = ok_val(changes.apply(score_val, mutation), "${name} apply")
+            assert score.validate(next_score).is_ok()
+            let next_obj = identity.hash(next_score)
+            let next_rev = identity.revision(.Some(base.clone()), next_obj)
+            check_eq("${name} next", next_rev, jstr(p, "next"))
+            let replay_score = ok_val(changes.apply(score_val, mutation), "${name} replay apply")
+            let replay_rev = identity.revision(.Some(base.clone()), identity.hash(replay_score))
+            check_eq("${name} replay", replay_rev, jstr(p, "replay"))
+            let diff = changes.diff(score_val, next_score)
+            let expected_diff = jget(p, "diff")
+            check_eq("${name} diff bytes", diff.encode(), expected_diff.encode())
+        }
+    }
+}
+test "native-conformance-dsp-fixture" {
+    provide { std.sys.SystemFs } {
+        let root = fixture("dsp")?
+        let patches = jlist(root, "patches")
+        assert patches.len() == 26
+        for i in 0..patches.len() {
+            let p = item_at(patches, i)
+            let name = jstr(p, "name")
+            let source = match catalog.patch_source(name) {
+                .Some(s) => s,
+                .None => {
+                    std.test.fail_msg("missing patch source ${name}")
+                    ""
+                }
+            }
+            check_eq("patch sourceHash ${name}", identity.digest(source), jstr(p, "sourceHash"))
+        }
+        let listed = ok_val(catalog.query("patches", parse_ok("{}")), "patch list")
+        let listed_items = list_items(listed)
+        assert listed_items.len() == 26
+        for i in 0..26 {
+            check_eq("patch order ${i}", jstr(item_at(listed_items, i), "name"), jstr(item_at(patches, i), "name"))
+        }
+        let invalid = jlist(root, "invalid")
+        assert invalid.len() == 12
+        let syntax = item_at(invalid, 2)
+        match dsp.parse(jstr(syntax, "source")) {
+            .Err(e) => {
+                assert e.starts_with("1:25 while loops are not allowed in DSP code")
+                assert e.contains(jstr(syntax, "hint"))
+            }
+            .Ok(_) => std.test.fail_msg("dsp syntax fixture accepted"),
+        }
+        let malformed: [str] = ["function", "function voice(", "function voice(v,p,s,d){ return 1 + }", "function voice(v,p,s,d){ return [1, 2 }"]
+        for i in 0..malformed.len() {
+            match dsp.parse(malformed[i]) {
+                .Err(e) => assert e.len() > 0,
+                .Ok(_) => std.test.fail_msg("malformed dsp accepted ${i}"),
+            }
+        }
+        let big: str = std.text.repeat("a", 40000u64)
+        assert dsp.parse(big).is_err()
+    }
+}
+test "native-conformance-contracts-catalog" {
+    provide { std.sys.SystemFs } {
+        let contracts = fixture("contracts")?
+        let discovery = fixture("discovery")?
+        let desc = catalog.describe()
+        let tools = jget(desc, "tools")
+        let fixture_tools = jget(discovery, "tools")
+        assert tools.len() == 82
+        let tool_keys = obj_keys(tools)
+        let fixture_keys = obj_keys(fixture_tools)
+        assert tool_keys.len() == fixture_keys.len()
+        for i in 0..tool_keys.len() {
+            check_eq("tool key order ${i}", str_at(tool_keys, i), str_at(fixture_keys, i))
+        }
+        check_eq("discovery tools bytes", tools.encode(), fixture_tools.encode())
+        let schemas = jlist(contracts, "schemas")
+        assert schemas.len() == 82
+        for i in 0..schemas.len() {
+            let row = item_at(schemas, i)
+            let name = jstr(row, "name")
+            check_eq("schema order ${i}", str_at(tool_keys, i), name)
+            let tool = jget(tools, name)
+            check_eq("schema hash ${name}", identity.hash(tool), jstr(row, "sha256"))
+        }
+        let device_list = ok_val(catalog.query("device", parse_ok("{}")), "device list")
+        let devices = list_items(device_list)
+        assert devices.len() == 24
+        let stock = list_items(jget(contracts, "stock"))
+        assert stock.len() == 22
+        let device_rows = jlist(contracts, "devices")
+        assert device_rows.len() == 24
+        for i in 0..devices.len() {
+            let d = item_at(devices, i)
+            let row = item_at(device_rows, i)
+            check_eq("device order ${i}", jstr(d, "type"), jstr(row, "name"))
+            check_eq("device hash ${i}", identity.hash(d), jstr(row, "sha256"))
+            if i < stock.len() {
+                check_eq("stock order ${i}", jstr(d, "type"), item_at(stock, i).as_str() ?? "")
+            }
+        }
+        let music_rows = list_items(jget(contracts, "music"))
+        let desc_music = list_items(jget(desc, "music"))
+        assert music_rows.len() == 18
+        assert desc_music.len() == 18
+        for i in 0..18 {
+            check_eq("music order ${i}", jstr(item_at(desc_music, i), "name"), item_at(music_rows, i).as_str() ?? "")
+        }
+        let descriptors = jlist(discovery, "descriptors")
+        assert descriptors.len() == 22
+        for i in 0..descriptors.len() {
+            let want = item_at(descriptors, i)
+            let id = jstr(want, "id")
+            let args = json_text("{\"type\":\"${id}\"}")
+            let got = ok_val(catalog.query("device", args), "device ${id}")
+            check_eq("descriptor keys ${id}", std.text.join(obj_keys(got), ","), std.text.join(obj_keys(want), ","))
+            check_eq("descriptor bytes ${id}", got.encode(), want.encode())
+        }
+    }
+}
+test "native-conformance-protocol-wire" {
+    provide { std.sys.SystemFs } {
+        let contracts = fixture("contracts")?
+        let tools = jget(catalog.describe(), "tools")
+        let wire = jlist(contracts, "wire")
+        assert wire.len() == 8
+        for i in 0..wire.len() {
+            let row = item_at(wire, i)
+            let input = jget(row, "input")
+            let expected = jget(row, "outcome")
+            let line = input.encode()
+            let method = jstr(input, "method")
+            if method == "tools/call" {
+                let params = jget(input, "params")
+                let tool_name = jstr(params, "name")
+                match protocol.request(line, tools, "0.1.0") {
+                    .Call { id, name, args, modern } => {
+                        check_eq("wire tool name ${i}", name, tool_name)
+                        match protocol.validate(name, args, tools) {
+                            .Err(err) => {
+                                let text = protocol.respond(id, modern, .Err(err))
+                                check_eq("wire response ${i}", text, expected.encode())
+                            }
+                            .Ok(_) => {
+                                std.test.fail_msg("wire row ${i} expected validation failure")
+                                assert false
+                            }
+                        }
+                    }
+                    .Reply { text } => check_eq("wire response ${i}", text, expected.encode()),
+                    .Silent => {
+                        std.test.fail_msg("wire row ${i} unexpected silent")
+                        assert false
+                    }
+                }
+            } else {
+                let text = reply_of(protocol.request(line, tools, "0.1.0"), "wire ${i}")
+                check_eq("wire response ${i}", text, expected.encode())
+            }
+        }
+    }
+}
+test "native-conformance-protocol-boundaries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let projects = fixture("projects")?
+        let input = jget(item_at(jlist(projects, "projects"), 0), "score")
+        assert store.create(home, "source", input).is_ok()
+        let bounds = fixture("boundaries")?
+        let tools = jget(catalog.describe(), "tools")
+        let rpc = jlist(bounds, "rpc")
+        assert rpc.len() == 13
+        let matched: u64 = 0
+        for i in 0..rpc.len() {
+            let row = item_at(rpc, i)
+            let line = jstr(row, "line")
+            let expected = jget(row, "response")
+            match protocol.request(line, tools, "0.1.0") {
+                .Silent => {
+                    assert expected.is_null()
+                    matched += 1
+                }
+                .Reply { text } => {
+                    check_eq("rpc reply ${i}", text, expected.encode())
+                    matched += 1
+                }
+                .Call { id, name, args, modern } => {
+                    if name == "list" {
+                        let ids = match store.list(home) {
+                            .Ok(v) => v,
+                            .Err(e) => { std.test.fail_msg(e); [] },
+                        }
+                        let result = parse_ok(std.json.encode(ids))
+                        let text = protocol.respond(id, modern, .Ok(result))
+                        check_eq("rpc list response", text, expected.encode())
+                        matched += 1
+                    } else if name == "read" {
+                        let session = jstr(args, "session")
+                        let sessions_root = std.path.join(home, "sessions")
+                        let e = match paths.session_dir(sessions_root, session) {
+                            .Err(x) => x,
+                            .Ok(_) => {
+                                std.test.fail_msg("read fixture session accepted ${i}")
+                                ""
+                            }
+                        }
+                        let projected = errors.project(e, "")
+                        let text = protocol.respond(id, modern, .Err(projected))
+                        check_eq("rpc read response ${i}", text, expected.encode())
+                        matched += 1
+                    } else {
+                        match protocol.validate(name, args, tools) {
+                            .Err(err) => {
+                                let text = protocol.respond(id, modern, .Err(err))
+                                check_eq("rpc validation response ${i}", text, expected.encode())
+                                matched += 1
+                            }
+                            .Ok(valid) => {
+                                if name == "device" {
+                                    let result = ok_val(catalog.query("device", valid), "rpc device ${i}")
+                                    let text = protocol.respond(id, modern, .Ok(result))
+                                    check_eq("rpc device response ${i}", text, expected.encode())
+                                    matched += 1
+                                } else {
+                                    std.test.fail_msg("unexpected rpc call ${i} ${name}")
+                                    assert false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert matched == 13
+        let oversized = std.text.repeat(" ", protocol.MAX_LINE_BYTES + 1)
+        let got = reply_of(protocol.request(oversized, tools, "0.1.0"), "oversized")
+        check_eq("oversized response", got, jget(bounds, "oversized").encode())
+    }
+}
+test "native-conformance-storage-validation" {
+    provide { std.sys.SystemFs } {
+        let storage = fixture("storage")?
+        let projects = fixture("projects")?
+        let source = jget(item_at(jlist(projects, "projects"), 0), "score")
+        let bad_scores = jlist(storage, "badScores")
+        assert bad_scores.len() == 4
+        for i in 0..bad_scores.len() {
+            let row = item_at(bad_scores, i)
+            let expected = jget(row, "error")
+            let e = match score.validate(jget(row, "data")) {
+                .Err(x) => x,
+                .Ok(_) => {
+                    std.test.fail_msg("bad score accepted ${i}")
+                    ""
+                }
+            }
+            let projected = errors.project(e, "")
+            check_eq("bad score error code ${i}", jstr(projected, "code"), jstr(expected, "code"))
+            check_eq("bad score error message ${i}", jstr(projected, "message"), jstr(expected, "message"))
+        }
+        let rejected = jlist(storage, "rejected")
+        assert rejected.len() == 10
+        let applied: u64 = 0
+        let projected_only: u64 = 0
+        for i in 0..rejected.len() {
+            let row = item_at(rejected, i)
+            let name = jstr(row, "name")
+            let input = jget(row, "input")
+            let expected = jget(row, "error")
+            if name == "invalidTempo" || name == "badOrder" || name == "unknownEntity" || name == "badKind" {
+                let e = err_text(changes.apply(source, input))
+                let projected = errors.project(e, "")
+                check_eq("rejected code ${name}", jstr(projected, "code"), jstr(expected, "code"))
+                check_eq("rejected message ${name}", jstr(projected, "message"), jstr(expected, "message"))
+                if name == "badOrder" || name == "unknownEntity" || name == "badKind" {
+                    check_json("rejected ${name}", projected, expected)
+                }
+                applied += 1
+            } else if name == "unknownField" || name == "invalidGrid" {
+                let next = ok_val(changes.apply(source, input), "unknownField apply")
+                let e = match score.validate(next) {
+                    .Err(x) => x,
+                    .Ok(_) => {
+                        std.test.fail_msg("unknownField edit accepted")
+                        ""
+                    }
+                }
+                let projected = errors.project(e, "")
+                check_eq("rejected code ${name}", jstr(projected, "code"), jstr(expected, "code"))
+                check_eq("rejected message ${name}", jstr(projected, "message"), jstr(expected, "message"))
+                applied += 1
+            } else {
+                let code = jstr(expected, "code")
+                let msg = jstr(expected, "message")
+                let reason = if code == "ERROR" { msg.clone() } else { "${code}: ${msg}" }
+                let projected = errors.project(reason, jstr(expected, "head"))
+                check_eq("rejected projection code ${name}", jstr(projected, "code"), jstr(expected, "code"))
+                check_eq("rejected projection message ${name}", jstr(projected, "message"), jstr(expected, "message"))
+                projected_only += 1
+            }
+        }
+        assert applied == 6
+        assert projected_only == 4
+        let mix_input = jget(item_at(rejected, 6), "input")
+        let mix_next = ok_val(changes.apply(source, mix_input), "invalidMix apply")
+        match routing.graph(mix_next) {
+            .Err(e) => assert e.contains("missing node missing-bus"),
+            .Ok(_) => std.test.fail_msg("invalid mix routing accepted"),
+        }
+    }
+}
+priv fn error_details(err: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    match err {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys[i].clone()
+                if k != "code" && k != "message" && k != "head" {
+                    out.push(k, values[i].clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out.finish()
+}
+priv fn check_full_error(label: str, err: std.json.Value) needs { std.test.Asserts } {
+    let code = jstr(err, "code")
+    let msg = jstr(err, "message")
+    let head = jstr(err, "head")
+    let got = errors.public_error(code, msg, head, error_details(err))
+    check_json(label, got, err)
+}
+test "native-conformance-error-fixtures" {
+    provide { std.sys.SystemFs } {
+        let storage = fixture("storage")?
+        let rejected = jlist(storage, "rejected")
+        assert rejected.len() == 10
+        for i in 0..rejected.len() {
+            let err = jget(item_at(rejected, i), "error")
+            check_full_error("rejected full error ${i}", err)
+            let code = jstr(err, "code")
+            let msg = jstr(err, "message")
+            let head = jstr(err, "head")
+            let expected_code = if code == "ERROR" { msg.clone() } else { "${code}: ${msg}" }
+            let projected = errors.project(expected_code, head)
+            check_eq("rejected projection code ${i}", jstr(projected, "code"), code)
+            check_eq("rejected projection message ${i}", jstr(projected, "message"), msg)
+            check_eq("rejected projection head ${i}", jstr(projected, "head"), head)
+        }
+        let bad = jlist(storage, "badScores")
+        assert bad.len() == 4
+        for i in 0..bad.len() {
+            let err = jget(item_at(bad, i), "error")
+            check_full_error("bad score full error ${i}", err)
+            let msg = jstr(err, "message")
+            let code = jstr(err, "code")
+            let reason = if code == "ERROR" { msg.clone() } else { "${code}: ${msg}" }
+            let projected = errors.project(reason, "")
+            check_eq("bad score projection code ${i}", jstr(projected, "code"), code)
+            check_eq("bad score projection message ${i}", jstr(projected, "message"), msg)
+        }
+        let missing = jget(storage, "missingBlob")
+        let damaged = jget(storage, "damagedRevision")
+        check_full_error("missing blob full error", missing)
+        check_full_error("damaged revision full error", damaged)
+        let missing_code = jstr(missing, "code")
+        let missing_msg = jstr(missing, "message")
+        let missing_reason = if missing_code == "ERROR" { missing_msg.clone() } else { "${missing_code}: ${missing_msg}" }
+        check_eq("missing blob code", jstr(errors.project(missing_reason, ""), "code"), missing_code)
+        let damaged_code = jstr(damaged, "code")
+        let damaged_msg = jstr(damaged, "message")
+        let damaged_reason = if damaged_code == "ERROR" { damaged_msg.clone() } else { "${damaged_code}: ${damaged_msg}" }
+        check_eq("damaged revision code", jstr(errors.project(damaged_reason, ""), "code"), damaged_code)
+    }
+}
+test "native-corrupt-bundle-error-projection" {
+    provide { std.sys.SystemFs } {
+        let storage = fixture("storage")?
+        let corrupt = jlist(storage, "corrupt")
+        assert corrupt.len() == 8
+        for i in 0..corrupt.len() {
+            let row = item_at(corrupt, i)
+            let err = jget(row, "error")
+            check_full_error("corrupt full error ${i}", err)
+            let code = jstr(err, "code")
+            let msg = jstr(err, "message")
+            let reason = if code == "ERROR" { msg.clone() } else { "${code}: ${msg}" }
+            let projected = errors.project(reason, "")
+            check_eq("corrupt code ${i}", jstr(projected, "code"), code)
+            check_eq("corrupt message ${i}", jstr(projected, "message"), msg)
+        }
+    }
+}

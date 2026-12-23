@@ -1,0 +1,920 @@
+namespace libraries;
+
+pub const MAX_MEDIA_BYTES: u64 = 134217728u64;
+
+priv struct Media {
+    info: std.json.Value,
+    format: str,
+    frames: u64,
+    channels: u64,
+    sample_rate: u64,
+    bit_depth: u64,
+}
+
+priv struct AssetMeta {
+    source: Option<str>,
+    tags: Vec<str>,
+    bpm: Option<std.json.Value>,
+    key: Option<str>,
+    role: Option<str>,
+    features: Option<std.json.Value>,
+}
+
+priv struct Record {
+    id: str,
+    hash: str,
+    source: str,
+    format: str,
+    frames: u64,
+    channels: u64,
+    sample_rate: u64,
+    bit_depth: u64,
+    duration_sec: f64,
+    size: u64,
+    tags: Vec<str>,
+    bpm: Option<std.json.Value>,
+    key: Option<str>,
+    role: Option<str>,
+    features: std.json.Value,
+}
+
+priv struct Query {
+    source: Option<str>,
+    format: Option<str>,
+    role: Option<str>,
+    key: Option<str>,
+    channels: Option<f64>,
+    bpm_min: Option<f64>,
+    bpm_max: Option<f64>,
+    frames_min: Option<f64>,
+    frames_max: Option<f64>,
+    tags: Option<Vec<str>>,
+}
+
+priv fn empty_object() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>();
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    .Object { keys: keys, values: values }
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true; }
+    }
+    false
+}
+
+priv fn valid_digest(s: str) -> bool {
+    if s.len() != 64u64 { return false; }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i);
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false; }
+    }
+    true
+}
+
+priv fn check_project_dir(project_dir: str) -> Result<(), str> {
+    if project_dir.len() == 0u64 { return .Err("INVALID_ARGUMENT: project_dir is required"); }
+    if has_nul(project_dir) { return .Err("INVALID_ARGUMENT: project_dir contains NUL"); }
+    .Ok(())
+}
+
+priv fn io_error(prefix: str, kind: std.sys.IoKind) -> str {
+    "${prefix}: ${kind.message()}"
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            let out: Option<std.json.Value> = .None;
+            for i in 0..n {
+                if keys.get(i) == key { out = .Some(values.get(i).clone()); }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn lstat_opt(path: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.lstat(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .Ok(.None) }
+            else { .Err(io_error("IO_ERROR: project storage could not be inspected", kind)) }
+        },
+    }
+}
+
+priv fn storage_dir(project_dir: str, name: str, label: str, create: bool) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let path: str = std.path.join(project_dir, name);
+    let st_opt: Option<std.sys.Stat> = lstat_opt(path)?;
+    match st_opt {
+        .None => {
+            if !create { return .Ok(.None); }
+            try {
+                std.sys.Fs.make_dir_all(path)?;
+            } catch {
+                std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: could not prepare ${label}", kind)),
+            }
+            match lstat_opt(path)? {
+                .None => return .Err("IO_ERROR: ${label} could not be created"),
+                .Some(st) => {
+                    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: ${label} must not be a symbolic link"); }
+                    if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: ${label} is not a directory"); }
+                    .Ok(.Some(path))
+                },
+            }
+        },
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: ${label} must not be a symbolic link"); }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: ${label} is not a directory"); }
+            .Ok(.Some(path))
+        },
+    }
+}
+
+priv fn read_regular(path: str, label: str, max_bytes: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = match lstat_opt(path)? {
+        .None => return .Err("MISSING: ${label} was not found"),
+        .Some(s) => s,
+    };
+    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: ${label} must not be a symbolic link"); }
+    if !(st.kind is std.sys.FileKind.File) { return .Err("NOT_FILE: ${label} is not a regular file"); }
+    if st.len > max_bytes { return .Err("TOO_LARGE: ${label} exceeds the size limit"); }
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: could not read ${label}", kind)),
+    };
+    .Ok(data)
+}
+
+priv fn parse_flac(bytes: [u8]) -> Result<Media, str> {
+    let len: u64 = bytes.len();
+    if len < 42u64 || bytes[0] != 'f' || bytes[1] != 'L' || bytes[2] != 'a' || bytes[3] != 'C' {
+        return .Err("Not a FLAC file");
+    }
+    if (bytes[4] & 0x7fu8) != 0u8 { return .Err("STREAMINFO must be the first metadata block"); }
+    let block_len: u64 = (bytes[5].to_u64() << 16u64) | (bytes[6].to_u64() << 8u64) | bytes[7].to_u64();
+    if block_len != 34u64 { return .Err("Bad STREAMINFO length"); }
+    let b18: u64 = bytes[18].to_u64();
+    let b19: u64 = bytes[19].to_u64();
+    let b20: u64 = bytes[20].to_u64();
+    let b21: u64 = bytes[21].to_u64();
+    let b22: u64 = bytes[22].to_u64();
+    let b23: u64 = bytes[23].to_u64();
+    let b24: u64 = bytes[24].to_u64();
+    let b25: u64 = bytes[25].to_u64();
+    let rate: u64 = (b18 << 12u64) | (b19 << 4u64) | (b20 >> 4u64);
+    let channels: u64 = ((b20 >> 1u64) & 7u64) + 1u64;
+    let bit_depth: u64 = (((b20 & 1u64) << 4u64) | (b21 >> 4u64)) + 1u64;
+    let frames: u64 = ((b21 & 15u64) << 32u64) | (b22 << 24u64) | (b23 << 16u64) | (b24 << 8u64) | b25;
+    if rate < 1u64 || rate > 384000u64 { return .Err("Bad FLAC sample rate"); }
+    let duration: f64 = frames.to_f64() * 1000.0 / rate.to_f64();
+    let info: std.json.ObjectBuilder = std.json.object();
+    info.push("container", .Str { value: "FLAC" });
+    info.push("encoding", .Str { value: "flac" });
+    info.push("format", .Str { value: "flac" });
+    info.push("bitDepth", std.json.Value.from_u64(bit_depth));
+    info.push("channels", std.json.Value.from_u64(channels));
+    info.push("sampleRate", std.json.Value.from_u64(rate));
+    info.push("frames", std.json.Value.from_u64(frames));
+    info.push("durationMs", std.json.Value.from_f64(duration));
+    info.push("fileBytes", std.json.Value.from_u64(len));
+    .Ok(Media {
+        info: info.finish(),
+        format: "flac",
+        frames: frames,
+        channels: channels,
+        sample_rate: rate,
+        bit_depth: bit_depth,
+    })
+}
+
+priv fn parse_media(bytes: [u8]) -> Result<Media, str> {
+    let len: u64 = bytes.len();
+    if len < 12u64 { return .Err("Media too short"); }
+    if bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' {
+        let info: std.json.Value = match wav.info(bytes) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        };
+        let frames: u64 = (info.get("frames") ?? .Null).as_u64() ?? 0u64;
+        let channels: u64 = (info.get("channels") ?? .Null).as_u64() ?? 0u64;
+        let rate: u64 = (info.get("sampleRate") ?? .Null).as_u64() ?? 0u64;
+        let bits: u64 = (info.get("bitDepth") ?? .Null).as_u64() ?? 0u64;
+        return .Ok(Media {
+            info: info,
+            format: "wav",
+            frames: frames,
+            channels: channels,
+            sample_rate: rate,
+            bit_depth: bits,
+        });
+    }
+    if bytes[0] == 'f' && bytes[1] == 'L' && bytes[2] == 'a' && bytes[3] == 'C' {
+        return parse_flac(bytes);
+    }
+    .Err("Unsupported format: expected RIFF/WAVE or FLAC")
+}
+
+pub fn inspect(bytes: [u8]) -> Result<std.json.Value, str> {
+    let media: Media = parse_media(bytes)?;
+    .Ok(media.info)
+}
+
+priv fn parse_meta(asset: std.json.Value) -> Result<AssetMeta, str> {
+    let meta: AssetMeta = AssetMeta {
+        source: .None,
+        tags: Vec.new<str>(),
+        bpm: .None,
+        key: .None,
+        role: .None,
+        features: .None,
+    };
+    let raw: Option<std.json.Value> = member(asset, "meta");
+    match raw {
+        .None => return .Ok(meta),
+        .Some(v) => match v {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len());
+                for i in 0..n {
+                    let k: str = keys.get(i);
+                    let val: std.json.Value = values.get(i).clone();
+                    if k == "source" {
+                        match val.as_str() {
+                            .Some(s) => meta.source = .Some(s),
+                            .None => {},
+                        }
+                    } else if k == "tags" {
+                        match val {
+                            .List { items } => {
+                                let tags: Vec<str> = Vec.new<str>();
+                                for j in 0..items.len() {
+                                    match items.get(j).as_str() {
+                                        .Some(s) => tags.push(s),
+                                        .None => {},
+                                    }
+                                }
+                                meta.tags = tags;
+                            },
+                            _ => {},
+                        }
+                    } else if k == "bpm" {
+                        if val.is_number() { meta.bpm = .Some(val); }
+                    } else if k == "key" {
+                        match val.as_str() {
+                            .Some(s) => meta.key = .Some(s),
+                            .None => {},
+                        }
+                    } else if k == "role" {
+                        match val.as_str() {
+                            .Some(s) => meta.role = .Some(s),
+                            .None => {},
+                        }
+                    } else if k == "features" {
+                        if val.is_object() { meta.features = .Some(val); }
+                    }
+                }
+                .Ok(meta)
+            },
+            _ => .Err("INVALID_ASSET: asset meta must be an object"),
+        },
+    }
+}
+
+priv fn raw_role_is_sfz(asset: std.json.Value) -> bool {
+    match member(asset, "meta") {
+        .Some(m) => match member(m, "role") {
+            .Some(rv) => match rv.as_str() {
+                .Some(r) => r == "sfz",
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn vec_has_tag(items: Vec<str>, tag: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == tag { return true; }
+    }
+    false
+}
+
+priv fn merge_features(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let out_keys: buf<str> = std.buf.new<str>();
+    let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    match base {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            for i in 0..n {
+                let key: str = keys.get(i).clone();
+                let val: std.json.Value = values.get(i).clone();
+                let found: bool = loop (j: u64 = out_keys.len()) {
+                    if j == 0u64 { break false; }
+                    else if out_keys.get(j - 1u64) == key { out_vals.set(j - 1u64, val.clone()); break true; }
+                    else { continue(j - 1u64); }
+                };
+                if !found {
+                    out_keys.push(key);
+                    out_vals.push(val);
+                }
+            }
+        },
+        _ => {},
+    }
+    match extra {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            for i in 0..n {
+                let key: str = keys.get(i).clone();
+                let val: std.json.Value = values.get(i).clone();
+                let found: bool = loop (j: u64 = out_keys.len()) {
+                    if j == 0u64 { break false; }
+                    else if out_keys.get(j - 1u64) == key { out_vals.set(j - 1u64, val.clone()); break true; }
+                    else { continue(j - 1u64); }
+                };
+                if !found {
+                    out_keys.push(key);
+                    out_vals.push(val);
+                }
+            }
+        },
+        _ => {},
+    }
+    .Object { keys: out_keys, values: out_vals }
+}
+
+priv fn merge_record(move old: Record, move meta: AssetMeta) -> Record {
+    let source: str = match meta.source { .Some(s) => s, .None => old.source };
+    let tags: Vec<str> = old.tags;
+    for i in 0..meta.tags.len() {
+        let t: str = meta.tags[i].clone();
+        if !vec_has_tag(tags, t) { tags.push(t); }
+    }
+    let bpm: Option<std.json.Value> = match meta.bpm { .Some(v) => .Some(v), .None => old.bpm };
+    let key: Option<str> = match meta.key { .Some(v) => .Some(v), .None => old.key };
+    let role: Option<str> = match meta.role { .Some(v) => .Some(v), .None => old.role };
+    let features: std.json.Value = match meta.features {
+        .Some(v) => merge_features(old.features, v),
+        .None => old.features,
+    };
+    Record {
+        id: old.id,
+        hash: old.hash,
+        source: source,
+        format: old.format,
+        frames: old.frames,
+        channels: old.channels,
+        sample_rate: old.sample_rate,
+        bit_depth: old.bit_depth,
+        duration_sec: old.duration_sec,
+        size: old.size,
+        tags: tags,
+        bpm: bpm,
+        key: key,
+        role: role,
+        features: features,
+    }
+}
+
+priv fn newest_record(move hash: str, move media: Media, size: u64, move meta: AssetMeta) -> Record {
+    let source: str = match meta.source { .Some(s) => s, .None => "local" };
+    let features: std.json.Value = match meta.features { .Some(v) => v, .None => empty_object() };
+    Record {
+        id: hash.clone(),
+        hash: hash,
+        source: source,
+        format: media.format,
+        frames: media.frames,
+        channels: media.channels,
+        sample_rate: media.sample_rate,
+        bit_depth: media.bit_depth,
+        duration_sec: media.frames.to_f64() / media.sample_rate.to_f64(),
+        size: size,
+        tags: meta.tags,
+        bpm: meta.bpm,
+        key: meta.key,
+        role: meta.role,
+        features: features,
+    }
+}
+
+priv fn parse_optional_bound(obj: std.json.Value, key: str, label: str) -> Result<Option<f64>, str> {
+    match member(obj, key) {
+        .None => .Ok(.None),
+        .Some(x) => match x.as_f64() {
+            .Some(n) => {
+                if !std.f64.is_finite(n) { return .Err("INVALID_QUERY: ${label} must be finite"); }
+                .Ok(.Some(n))
+            },
+            .None => .Err("INVALID_QUERY: ${label} must be a number"),
+        },
+    }
+}
+
+priv fn parse_query(query: std.json.Value) -> Result<Query, str> {
+    let q: Query = Query {
+        source: .None,
+        format: .None,
+        role: .None,
+        key: .None,
+        channels: .None,
+        bpm_min: .None,
+        bpm_max: .None,
+        frames_min: .None,
+        frames_max: .None,
+        tags: .None,
+    };
+    match query {
+        .Null => return .Ok(q),
+        .Object { .. } => {},
+        _ => return .Err("INVALID_QUERY: query must be an object"),
+    }
+    match member(query, "source") {
+        .Some(v) => match v.as_str() { .Some(s) => q.source = .Some(s), .None => return .Err("INVALID_QUERY: source must be a string") },
+        .None => {},
+    }
+    match member(query, "format") {
+        .Some(v) => match v.as_str() { .Some(s) => q.format = .Some(s), .None => return .Err("INVALID_QUERY: format must be a string") },
+        .None => {},
+    }
+    match member(query, "role") {
+        .Some(v) => match v.as_str() { .Some(s) => q.role = .Some(s), .None => return .Err("INVALID_QUERY: role must be a string") },
+        .None => {},
+    }
+    match member(query, "key") {
+        .Some(v) => match v.as_str() { .Some(s) => q.key = .Some(s), .None => return .Err("INVALID_QUERY: key must be a string") },
+        .None => {},
+    }
+    match member(query, "channels") {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => {
+                if !std.f64.is_finite(n) { return .Err("INVALID_QUERY: channels must be finite"); }
+                q.channels = .Some(n);
+            },
+            .None => return .Err("INVALID_QUERY: channels must be a number"),
+        },
+        .None => {},
+    }
+    match member(query, "bpm") {
+        .Some(v) => {
+            match v {
+                .Object { .. } => {},
+                _ => return .Err("INVALID_QUERY: bpm must be an object"),
+            }
+            q.bpm_min = parse_optional_bound(v, "min", "bpm.min")?;
+            q.bpm_max = parse_optional_bound(v, "max", "bpm.max")?;
+        },
+        .None => {},
+    }
+    match member(query, "frames") {
+        .Some(v) => {
+            match v {
+                .Object { .. } => {},
+                _ => return .Err("INVALID_QUERY: frames must be an object"),
+            }
+            q.frames_min = parse_optional_bound(v, "min", "frames.min")?;
+            q.frames_max = parse_optional_bound(v, "max", "frames.max")?;
+        },
+        .None => {},
+    }
+    match member(query, "tags") {
+        .Some(v) => match v {
+            .List { items } => {
+                let tags: Vec<str> = Vec.new<str>();
+                for i in 0..items.len() {
+                    match items.get(i).as_str() {
+                        .Some(s) => tags.push(s),
+                        .None => return .Err("INVALID_QUERY: tags must contain strings"),
+                    }
+                }
+                q.tags = .Some(tags);
+            },
+            _ => return .Err("INVALID_QUERY: tags must be an array"),
+        },
+        .None => {},
+    }
+    .Ok(q)
+}
+
+priv fn record_bpm(rec: Record) -> Option<f64> {
+    match rec.bpm {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn record_matches(rec: Record, q: Query) -> bool {
+    match q.source {
+        .Some(s) => if rec.source != s { return false; },
+        .None => {},
+    }
+    match q.format {
+        .Some(s) => if rec.format != s { return false; },
+        .None => {},
+    }
+    match q.role {
+        .Some(s) => match rec.role {
+            .Some(r) => if r != s { return false; },
+            .None => return false,
+        },
+        .None => {},
+    }
+    match q.key {
+        .Some(s) => match rec.key {
+            .Some(k) => if k != s { return false; },
+            .None => return false,
+        },
+        .None => {},
+    }
+    match q.channels {
+        .Some(n) => if rec.channels.to_f64() != n { return false; },
+        .None => {},
+    }
+    if q.bpm_min is .Some(_) || q.bpm_max is .Some(_) {
+        let bpm: f64 = match record_bpm(rec) {
+            .Some(v) => v,
+            .None => return false,
+        };
+        match q.bpm_min {
+            .Some(lo) => if bpm < lo { return false; },
+            .None => {},
+        }
+        match q.bpm_max {
+            .Some(hi) => if bpm > hi { return false; },
+            .None => {},
+        }
+    }
+    match q.frames_min {
+        .Some(lo) => if rec.frames.to_f64() < lo { return false; },
+        .None => {},
+    }
+    match q.frames_max {
+        .Some(hi) => if rec.frames.to_f64() > hi { return false; },
+        .None => {},
+    }
+    match q.tags {
+        .Some(tags) => {
+            for i in 0..tags.len() {
+                if !vec_has_tag(rec.tags, tags[i].clone()) { return false; }
+            }
+        },
+        .None => {},
+    }
+    true
+}
+
+priv fn tags_value(move tags: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    for i in 0..tags.len() {
+        items.push(.Str { value: tags[i].clone() });
+    }
+    .List { items: items }
+}
+
+priv fn record_json(move rec: Record) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    o.push("id", .Str { value: rec.id });
+    o.push("hash", .Str { value: rec.hash });
+    o.push("source", .Str { value: rec.source });
+    o.push("format", .Str { value: rec.format });
+    o.push("frames", std.json.Value.from_u64(rec.frames));
+    o.push("channels", std.json.Value.from_u64(rec.channels));
+    o.push("sampleRate", std.json.Value.from_u64(rec.sample_rate));
+    o.push("bitDepth", std.json.Value.from_u64(rec.bit_depth));
+    o.push("durationSec", std.json.Value.from_f64(rec.duration_sec));
+    o.push("bytes", std.json.Value.from_u64(rec.size));
+    o.push("tags", tags_value(rec.tags));
+    match rec.bpm {
+        .Some(v) => o.push("bpm", v),
+        .None => {},
+    }
+    match rec.key {
+        .Some(v) => o.push("key", .Str { value: v }),
+        .None => {},
+    }
+    match rec.role {
+        .Some(v) => o.push("role", .Str { value: v }),
+        .None => {},
+    }
+    o.push("features", rec.features);
+    o.finish()
+}
+
+pub fn samples(project_dir: str, score: std.json.Value, query: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    check_project_dir(project_dir)?;
+    let q: Query = parse_query(query)?;
+    match score {
+        .Object { .. } => {},
+        _ => return .Err("INVALID_SCORE: score must be an object"),
+    }
+    match member(score, "assets") {
+        .None | .Some(.Null) => .Ok(.List { items: std.buf.new<std.json.Value>() }),
+        .Some(v) => {
+            match v {
+                .List { items } => {
+                    let assets_dir_opt: Option<str> = storage_dir(project_dir, "assets", "asset storage", false)?;
+                    let recs: Vec<Record> = Vec.new<Record>();
+                    let index: Map<str, u64> = Map.new<str, u64>();
+                    for i in 0..items.len() {
+                        let asset: std.json.Value = items.get(i).clone();
+                        let hash: str = match member(asset, "hash") {
+                            .Some(h) => match h.as_str() {
+                                .Some(s) => s,
+                                .None => return .Err("INVALID_ASSET: asset hash must be a string"),
+                            },
+                            .None => return .Err("INVALID_ASSET: asset hash is required"),
+                        };
+                        if !valid_digest(hash) { return .Err("Invalid asset digest"); }
+                        let assets_dir: str = match assets_dir_opt {
+                            .Some(d) => d.clone(),
+                            .None => continue,
+                        };
+                        if raw_role_is_sfz(asset) { continue; }
+                        let path: str = std.path.join(assets_dir, hash);
+                        let st_opt: Option<std.sys.Stat> = lstat_opt(path)?;
+                        match st_opt {
+                            .None => continue,
+                            .Some(st) => {
+                                if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: asset must not be a symbolic link"); }
+                                if !(st.kind is std.sys.FileKind.File) { return .Err("NOT_FILE: asset is not a regular file"); }
+                                if st.len > MAX_MEDIA_BYTES { return .Err("TOO_LARGE: asset exceeds the size limit"); }
+                            },
+                        }
+                        let meta: AssetMeta = parse_meta(asset)?;
+                        let data: std.bytes.Bytes = try {
+                            std.sys.Fs.read_regular_bounded_nofollow(path, MAX_MEDIA_BYTES)?
+                        } catch {
+                            std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: could not read asset", kind)),
+                        };
+                        if identity.digest(data.view_of()) != hash {
+                            return .Err("asset ${hash} does not match its bytes");
+                        }
+                        let media: Media = match parse_media(data.view_of()) {
+                            .Ok(m) => m,
+                            .Err(e) => return .Err(e),
+                        };
+                        match index.lookup(hash) {
+                            .Some(idx) => {
+                                let old: Record = recs[idx].clone();
+                                let updated: Record = merge_record(move old, move meta);
+                                try {
+                                    recs.set(idx, move updated)?;
+                                } catch {
+                                    std.NotFound { .. } => return .Err("INTERNAL: record index missing"),
+                                }
+                            },
+                            .None => {
+                                let idx: u64 = recs.len();
+                                let rec: Record = newest_record(move hash.clone(), move media, data.len(), move meta);
+                                recs.push(move rec);
+                                index.insert(hash, idx);
+                            },
+                        }
+                    }
+                    recs.sort_by(|a: Record, b: Record| -> std.Ordering { std.text.cmp(a.id, b.id) });
+                    let out: buf<std.json.Value> = std.buf.new<std.json.Value>();
+                    for i in 0..recs.len() {
+                        let rec: Record = recs[i].clone();
+                        if record_matches(rec, q) {
+                            out.push(record_json(move rec));
+                        }
+                    }
+                    .Ok(.List { items: out })
+                },
+                _ => .Err("INVALID_SCORE: assets must be an array"),
+            }
+        },
+    }
+}
+
+priv fn valid_ext(ext: str) -> bool {
+    if ext.len() == 0u64 || ext.len() > 64u64 { return false; }
+    for i in 0..ext.len() {
+        let b: u8 = ext.byte(i);
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false; }
+    }
+    true
+}
+
+pub fn publish(project_dir: str, data: [u8], ext: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    check_project_dir(project_dir)?;
+    if !valid_ext(ext) { return .Err("INVALID_ARGUMENT: artifact extension must be lowercase letters and digits"); }
+    let dir: str = match storage_dir(project_dir, "exports", "export storage", true)? {
+        .Some(d) => d,
+        .None => return .Err("IO_ERROR: export storage could not be created"),
+    };
+    let id: str = identity.digest(data);
+    let name: str = "${id}.${ext}";
+    let path: str = std.path.join(dir, name);
+    match lstat_opt(path)? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: export path must not be a symbolic link"); }
+            if st.kind is std.sys.FileKind.Dir { return .Err("NOT_FILE: export path is a directory"); }
+        },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.write_atomic(path, data)?;
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: could not write export", kind)),
+    }
+    let out: std.json.ObjectBuilder = std.json.object();
+    out.push("id", .Str { value: id });
+    out.push("name", .Str { value: "exports/${name}" });
+    .Ok(out.finish())
+}
+
+priv fn artifact_ext_allowed(ext: str) -> bool {
+    for allowed in ["wav", "mid", "svg", "png", "json", "dawproject", "m4a", "mp3", "zip"] {
+        if ext == allowed { return true; }
+    }
+    false
+}
+
+pub fn artifact_path(project_dir: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
+    check_project_dir(project_dir)?;
+    if !valid_digest(id) { return .Err("INVALID_ARGUMENT: artifact id must be a 64-character lowercase sha256 digest"); }
+    let dir: str = match storage_dir(project_dir, "exports", "export storage", false)? {
+        .Some(d) => d,
+        .None => return .Err("NOT_FOUND: artifact not found"),
+    };
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: could not list exports", kind)),
+    };
+    let best: Option<str> = .None;
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone();
+        if name.len() <= 65u64 { continue; }
+        if name.byte(64u64) != '.' { continue; }
+        let matches_id: bool = loop (j: u64 = 0u64) {
+            if j == 64u64 { break true; }
+            if name.byte(j) != id.byte(j) { break false; }
+            continue(j + 1u64);
+        };
+        if !matches_id { continue; }
+        let ext: str = name[65..name.len()].clone();
+        if !artifact_ext_allowed(ext) { continue; }
+        match best {
+            .None => best = .Some(name),
+            .Some(cur) => {
+                if std.text.cmp(name, cur) is .Less { best = .Some(name); }
+            },
+        }
+    }
+    let name: str = match best {
+        .Some(n) => n,
+        .None => return .Err("NOT_FOUND: artifact not found"),
+    };
+    let path: str = std.path.join(dir, name);
+    let st: std.sys.Stat = match lstat_opt(path)? {
+        .None => return .Err("NOT_FOUND: artifact not found"),
+        .Some(s) => s,
+    };
+    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: artifact must not be a symbolic link"); }
+    if !(st.kind is std.sys.FileKind.File) { return .Err("NOT_FILE: artifact is not a regular file"); }
+    .Ok(path)
+}
+
+priv fn read_export_wav(project_dir: str, id: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let dir: str = match storage_dir(project_dir, "exports", "export storage", false)? {
+        .Some(d) => d,
+        .None => return .Err("MISSING: exported audio was not found"),
+    };
+    let path: str = std.path.join(dir, "${id}.wav");
+    let data: std.bytes.Bytes = read_regular(path, "exported audio", MAX_MEDIA_BYTES)?;
+    if identity.digest(data.view_of()) != id { return .Err("CORRUPT: audio does not match its digest"); }
+    .Ok(data)
+}
+
+priv fn read_asset_bytes(project_dir: str, id: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let dir: str = match storage_dir(project_dir, "assets", "asset storage", false)? {
+        .Some(d) => d,
+        .None => return .Err("MISSING: audio asset was not found"),
+    };
+    let path: str = std.path.join(dir, id);
+    let data: std.bytes.Bytes = read_regular(path, "audio asset", MAX_MEDIA_BYTES)?;
+    if identity.digest(data.view_of()) != id { return .Err("CORRUPT: audio does not match its digest"); }
+    .Ok(data)
+}
+
+pub fn read_audio(project_dir: str, id: str) -> Result<wav.Audio, str> needs { std.sys.Fs } {
+    check_project_dir(project_dir)?;
+    if !valid_digest(id) { return .Err("INVALID_AUDIO: Expected audio digest"); }
+    let export_dir: Option<str> = storage_dir(project_dir, "exports", "export storage", false)?;
+    let data: std.bytes.Bytes = match export_dir {
+        .Some(dir) => {
+            let path: str = std.path.join(dir, "${id}.wav");
+            match lstat_opt(path)? {
+                .Some(_) => read_export_wav(project_dir, id)?,
+                .None => read_asset_bytes(project_dir, id)?,
+            }
+        },
+        .None => read_asset_bytes(project_dir, id)?,
+    };
+    let bytes: [u8] = data.view_of();
+    if bytes.len() >= 4u64 && bytes[0] == 'f' && bytes[1] == 'L' && bytes[2] == 'a' && bytes[3] == 'C' {
+        return .Err("UNSUPPORTED: FLAC audio decoding is not available");
+    }
+    match wav.decode(bytes) {
+        .Ok(a) => .Ok(a),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn adopt(project_dir: str, score: std.json.Value, audio: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    check_project_dir(project_dir)?;
+    if !valid_digest(audio) { return .Err("INVALID_AUDIO: Expected audio digest"); }
+    match score {
+        .Object { .. } => {},
+        _ => return .Err("INVALID_SCORE: score must be an object"),
+    }
+    let data: std.bytes.Bytes = read_export_wav(project_dir, audio)?;
+    let media: Media = match parse_media(data.view_of()) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    };
+    if media.format != "wav" { return .Err("UNSUPPORTED: asset.adopt requires an exported WAV"); }
+    let old_items: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    match member(score, "assets") {
+        .None | .Some(.Null) => {},
+        .Some(v) => match v {
+            .List { items } => {
+                for j in 0..items.len() {
+                    let item: std.json.Value = items.get(j).clone();
+                    match item {
+                        .Object { .. } => {},
+                        _ => return .Err("INVALID_SCORE: assets must contain objects"),
+                    }
+                    match member(item, "hash") {
+                        .Some(hv) => match hv.as_str() {
+                            .Some(h) => if h == audio {
+                                return .Err("CONFLICT: This WAV is already in the library; use its existing asset ID");
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    old_items.push(item);
+                }
+            },
+            _ => return .Err("INVALID_SCORE: assets must be an array"),
+        },
+    }
+    let meta: std.json.ObjectBuilder = std.json.object();
+    meta.push("source", .Str { value: "soundloop-export" });
+    let tags: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    tags.push(.Str { value: "rendered" });
+    meta.push("tags", .List { items: tags });
+    let asset: std.json.ObjectBuilder = std.json.object();
+    asset.push("id", .Str { value: audio.clone() });
+    asset.push("hash", .Str { value: audio.clone() });
+    asset.push("meta", meta.finish());
+    let new_asset: std.json.Value = asset.finish();
+    let updated: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    let replaced: bool = false;
+    for i in 0..old_items.len() {
+        let item: std.json.Value = old_items.get(i).clone();
+        let same_id: bool = match member(item, "id") {
+            .Some(idv) => match idv.as_str() {
+                .Some(id) => id == audio,
+                .None => false,
+            },
+            .None => false,
+        };
+        if same_id && !replaced {
+            updated.push(new_asset.clone());
+            replaced = true;
+        } else {
+            updated.push(item);
+        }
+    }
+    if !replaced { updated.push(new_asset); }
+    let out: std.json.ObjectBuilder = std.json.object();
+    let wrote_assets: bool = false;
+    match score {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len());
+            for i in 0..n {
+                let key: str = keys.get(i);
+                if key == "assets" && !wrote_assets {
+                    out.push(key, .List { items: updated.clone() });
+                    wrote_assets = true;
+                } else {
+                    out.push(key.clone(), values.get(i).clone());
+                }
+            }
+        },
+        _ => {},
+    }
+    if !wrote_assets { out.push("assets", .List { items: updated }); }
+    .Ok(out.finish())
+}

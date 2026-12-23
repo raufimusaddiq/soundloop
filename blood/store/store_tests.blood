@@ -1,0 +1,328 @@
+namespace store;
+
+priv fn jv(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn getv(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn atv(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn txt(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+priv fn okstr(r: Result<str, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => { std.test.fail_msg(e); "" },
+    }
+}
+
+priv fn okunit(r: Result<(), str>) needs { std.test.Asserts } {
+    match r {
+        .Ok(()) => {},
+        .Err(e) => std.test.fail_msg(e),
+    }
+}
+
+priv fn errstr(r: Result<str, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn errval(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn session_path(root: str, session: str) -> str {
+    std.path.join(std.path.join(root, "sessions"), session)
+}
+
+priv fn manifest_at(root: str, session: str) -> str needs { std.sys.Fs } {
+    let path: str = std.path.join(session_path(root, session), "project.json")
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "<unreadable manifest>",
+    }
+}
+
+priv fn storage_fixture() -> std.json.Value needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text("../fixtures/blood/storage.json")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "<missing storage fixture>",
+    };
+    jv(text)
+}
+
+priv fn fixture_manifest(storage: std.json.Value, i: u64) -> str {
+    txt(getv(atv(getv(storage, "versions"), i), "manifest"))
+}
+
+priv fn fixture_revision(storage: std.json.Value, i: u64) -> str {
+    txt(getv(atv(getv(storage, "versions"), i), "revision"))
+}
+
+priv fn fixture_request(storage: std.json.Value, i: u64) -> std.json.Value {
+    getv(atv(getv(storage, "versions"), i), "request")
+}
+
+priv fn fixture_score(storage: std.json.Value, hash: str) -> std.json.Value {
+    let objects: std.json.Value = getv(getv(storage, "goodBundle"), "objects")
+    jv(txt(getv(objects, hash)))
+}
+
+priv fn make_root() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("store")?
+}
+
+test "native-fixture-create-snapshot-edit-noop-restore-exact-manifests" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let storage: std.json.Value = storage_fixture()
+        let create_req: std.json.Value = fixture_request(storage, 0u64)
+        let base: str = fixture_revision(storage, 0u64)
+        let rev0: str = okstr(store.create(root, "fixture", create_req))
+        assert rev0 == base
+        assert manifest_at(root, "fixture") == fixture_manifest(storage, 0u64)
+        let snap_rev: str = okstr(store.snapshot(root, "fixture", "original"))
+        assert snap_rev == base
+        assert manifest_at(root, "fixture") == fixture_manifest(storage, 1u64)
+        let edit_payload: std.json.Value = fixture_request(storage, 2u64)
+        let edited: std.json.Value = fixture_score(storage, "17aa3b80fb070e0d74c88593dab50344f56573f9d90ef8ca4da3f3ca2c65b0b6")
+        let rev1: str = okstr(store.commit(root, "fixture", base, "x", edit_payload, edited))
+        assert rev1 == fixture_revision(storage, 2u64)
+        assert manifest_at(root, "fixture") == fixture_manifest(storage, 2u64)
+        let replay: str = okstr(store.commit(root, "fixture", base, "x", edit_payload, edited))
+        assert replay == rev1
+        assert manifest_at(root, "fixture") == fixture_manifest(storage, 3u64)
+        let noop_payload: std.json.Value = fixture_request(storage, 4u64)
+        let noop: str = okstr(store.commit(root, "fixture", rev1, "noop", noop_payload, edited))
+        assert noop == rev1
+        assert manifest_at(root, "fixture") == fixture_manifest(storage, 4u64)
+        let original: std.json.Value = fixture_score(storage, "2f5e2e92969bdfa66f6794f2d12157aee639a1ed5c027a8877082c7f6a21cdf5")
+        let restore_payload: std.json.Value = jv("{\"base\":\"${rev1}\",\"snapshot\":\"original\"}")
+        let rev2: str = okstr(store.commit(root, "fixture", rev1, "return", restore_payload, original))
+        assert rev2 == fixture_revision(storage, 5u64)
+        assert manifest_at(root, "fixture") == fixture_manifest(storage, 5u64)
+        assert okstr(store.head(root, "fixture")) == rev2
+        let read_head: std.json.Value = match store.read(root, "fixture", "") {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); .Null },
+        }
+        assert identity.canonical(read_head) == identity.canonical(original)
+        let read_old: std.json.Value = match store.read(root, "fixture", rev1) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); .Null },
+        }
+        assert identity.canonical(read_old) == identity.canonical(edited)
+        assert okstr(store.snapshot_revision(root, "fixture", "original")) == base
+        let listed: Vec<str> = match store.list(root) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); Vec.new<str>() },
+        }
+        assert listed.len() == 1u64
+        assert listed[0] == "fixture"
+    }
+}
+
+priv fn synthetic_score() -> std.json.Value {
+    jv("{\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}]}")
+}
+
+test "native-idempotency-before-stale-conflict-and-failure-leaves-disk-unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let score: std.json.Value = synthetic_score()
+        let rev: str = okstr(store.create(root, "s1", score))
+        let payload: std.json.Value = jv("{\"base\":\"${rev}\",\"bpm\":120}")
+        let before: str = manifest_at(root, "s1")
+        let same: str = okstr(store.commit(root, "s1", rev, "noop", payload, score))
+        assert same == rev
+        assert manifest_at(root, "s1") != before
+        let after_noop: str = manifest_at(root, "s1")
+        let replay: str = okstr(store.commit(root, "s1", "0000000000000000000000000000000000000000000000000000000000000000", "noop", payload, score))
+        assert replay == rev
+        assert manifest_at(root, "s1") == after_noop
+        let conflict: str = errstr(store.commit(root, "s1", rev, "noop", jv("{\"base\":\"${rev}\",\"bpm\":121}"), score))
+        assert conflict.starts_with("CONFLICT:")
+        assert manifest_at(root, "s1") == after_noop
+        let stale_payload: std.json.Value = jv("{\"base\":\"${rev}\",\"bpm\":122}")
+        let stale: str = errstr(store.commit(root, "s1", "0000000000000000000000000000000000000000000000000000000000000000", "new-request", stale_payload, score))
+        assert stale.starts_with("STALE_REVISION:")
+        assert manifest_at(root, "s1") == after_noop
+        let bad_next: str = errstr(store.commit(root, "s1", rev, "bad-next", payload, .Null))
+        assert bad_next.starts_with("ERROR:")
+        assert manifest_at(root, "s1") == after_noop
+        let bad_req: str = errstr(store.commit(root, "s1", rev, "   ", payload, score))
+        assert bad_req.starts_with("BAD_REQUEST_ID:")
+        assert manifest_at(root, "s1") == after_noop
+        assert okstr(store.head(root, "s1")) == rev
+    }
+}
+
+priv fn current_token() -> str {
+    let token: str = ""
+    std.text.push_u64(mut token, std.os.current_pid().to_u64())
+    token.push("-store")
+    token
+}
+
+test "native-lock-honors-live-legacy-token-and-reclaims-dead-or-empty-token" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let score: std.json.Value = synthetic_score()
+        let rev: str = okstr(store.create(root, "locked", score))
+        let payload: std.json.Value = jv("{\"base\":\"${rev}\",\"bpm\":120}")
+        let lock_path: str = std.path.join(session_path(root, "locked"), ".lock")
+        let before: str = manifest_at(root, "locked")
+        std.sys.write_text(lock_path, current_token())?
+        let locked: str = errstr(store.commit(root, "locked", rev, "blocked", payload, score))
+        assert locked.starts_with("LOCKED:")
+        assert manifest_at(root, "locked") == before
+        std.sys.Fs.remove(lock_path)?
+        std.sys.write_text(lock_path, "")?
+        let empty: str = okstr(store.commit(root, "locked", rev, "empty-lock", payload, score))
+        assert empty == rev
+        std.sys.write_text(lock_path, "999999999-dead")?
+        let dead: str = okstr(store.commit(root, "locked", rev, "dead-lock", payload, score))
+        assert dead == rev
+    }
+}
+
+test "native-read-corruption-bad-ids-and-missing-session-are-explicit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let score: std.json.Value = synthetic_score()
+        let rev: str = okstr(store.create(root, "corrupt", score))
+        let bad_rev: str = errval(store.read(root, "corrupt", "abc"))
+        assert bad_rev.starts_with("BAD_REVISION:")
+        let unknown: str = errval(store.read(root, "corrupt", "1111111111111111111111111111111111111111111111111111111111111111"))
+        assert unknown.starts_with("UNKNOWN_REVISION:")
+        let rev_file: str = std.path.join(std.path.join(session_path(root, "corrupt"), "revisions"), "${rev}.json")
+        std.sys.write_text(rev_file, "{}")?
+        let damaged: str = errval(store.read(root, "corrupt", rev))
+        assert damaged.starts_with("CORRUPT:")
+        let manifest_path: str = std.path.join(session_path(root, "corrupt"), "project.json")
+        std.sys.write_text(manifest_path, "{")?
+        let corrupt_manifest: str = errstr(store.head(root, "corrupt"))
+        assert corrupt_manifest.starts_with("CORRUPT:")
+        std.sys.Fs.remove(manifest_path)?
+        let missing: str = errstr(store.head(root, "corrupt"))
+        assert missing.starts_with("NO_PROJECT:")
+        let bad_id: str = errstr(store.head(root, "a/b"))
+        assert bad_id.starts_with("BAD_ID:")
+        let unknown_session: str = errstr(store.head(root, "missing"))
+        assert unknown_session.starts_with("UNKNOWN_SESSION:")
+        let bad_snapshot: str = errstr(store.snapshot_revision(root, "corrupt", "nope"))
+        assert bad_snapshot.starts_with("NO_PROJECT:") || bad_snapshot.starts_with("UNKNOWN_SNAPSHOT:")
+        let empty_name: str = errstr(store.snapshot(root, "corrupt", "  "))
+        assert empty_name.starts_with("BAD_NAME:")
+        let no_root: str = errstr(store.head("", "corrupt"))
+        assert no_root.starts_with("INVALID_ROOT:")
+        let nul_root: str = errstr(store.head("a\u{0}b", "corrupt"))
+        assert nul_root.starts_with("INVALID_ROOT:")
+    }
+}
+
+test "native-list-ignores-non-project-directories-and-sorts-ids" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let score: std.json.Value = synthetic_score()
+        let _ = okstr(store.create(root, "zeta", score))
+        let _ = okstr(store.create(root, "alpha", score))
+        let sessions: str = std.path.join(root, "sessions")
+        let _ = std.sys.Fs.make_dir_all(std.path.join(sessions, "empty"))?
+        let listed: Vec<str> = match store.list(root) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); Vec.new<str>() },
+        }
+        assert listed.len() == 2u64
+        assert listed[0] == "alpha"
+        assert listed[1] == "zeta"
+        let empty_root: str = std.path.join(root, "missing")
+        let none: Vec<str> = match store.list(empty_root) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); Vec.new<str>() },
+        }
+        assert none.len() == 0u64
+    }
+}
+
+test "native-request-pruning-preserves-js-integer-like-property-order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let score: std.json.Value = synthetic_score()
+        let rev: str = okstr(store.create(root, "prune", score))
+        let dir: str = session_path(root, "prune")
+        let m: Manifest = match load_manifest(dir) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); Manifest { head: rev.clone(), snap_keys: Vec.new<str>(), snap_vals: Vec.new<str>(), req_keys: Vec.new<str>(), req_hashes: Vec.new<str>(), req_revs: Vec.new<str>() } },
+        };
+        let zero: str = "0000000000000000000000000000000000000000000000000000000000000000"
+        req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, "1", zero, rev)
+        req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, "5", zero, rev)
+        req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, "3", zero, rev)
+        for i in 0..1000u64 {
+            let key: str = "r${i}"
+            req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, key, zero, rev)
+        }
+        okunit(save_manifest(dir, m))
+        let payload: std.json.Value = jv("{\"base\":\"${rev}\"}")
+        let final_rev: str = okstr(store.commit(root, "prune", rev, "final", payload, score))
+        assert final_rev == rev
+        let after: Manifest = match load_manifest(dir) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); m },
+        };
+        assert after.req_keys.len() == MAX_REQUESTS
+        assert after.req_keys[0] == "r1"
+        assert at_str(after.req_keys, after.req_keys.len() - 1u64) == "final"
+        assert !after.req_keys.contains("r0")
+        assert !after.req_keys.contains("1")
+        assert !after.req_keys.contains("3")
+        assert !after.req_keys.contains("5")
+    }
+}
+
+
+test "native-create-builds-root-and-rejects-duplicate-or-file-root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = std.path.join(td.path(), "home")
+        let score: std.json.Value = synthetic_score()
+        let rev: str = okstr(store.create(root, "one", score))
+        assert rev.len == 64u64
+        assert okstr(store.head(root, "one")) == rev
+        let again: str = errstr(store.create(root, "one", score))
+        assert again.starts_with("EXISTS:")
+        let file_root: str = std.path.join(td.path(), "file-root")
+        std.sys.write_text(file_root, "x")?
+        let bad: str = errstr(store.create(file_root, "two", score))
+        assert bad.starts_with("INVALID_ROOT:")
+    }
+}

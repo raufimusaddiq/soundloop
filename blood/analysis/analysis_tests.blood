@@ -1,0 +1,474 @@
+namespace analysis
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn jparse(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    (field(v, key)).as_f64() ?? -999.0
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    (field(v, key)).as_str() ?? ""
+}
+
+priv fn boolean(v: std.json.Value, key: str) -> bool {
+    (field(v, key)).as_bool() ?? false
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => 0,
+    }
+}
+
+priv fn idx(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? std.json.Value.Null
+}
+
+priv fn tone_vec(sr: u64, hz: f64, amp: f64, n: u64, phase: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t + phase)).to_f32())
+    }
+    out
+}
+
+priv fn stereo_audio(sr: u64, left: Vec<f32>, right: Vec<f32>) -> wav.Audio {
+    let ch: Vec<Vec<f32>> = Vec.with_capacity(2)
+    ch.push(left.clone())
+    ch.push(right.clone())
+    wav.Audio { rate: sr, channels: ch }
+}
+
+priv fn mono_audio(sr: u64, samples: Vec<f32>) -> wav.Audio {
+    let ch: Vec<Vec<f32>> = Vec.with_capacity(1)
+    ch.push(samples.clone())
+    wav.Audio { rate: sr, channels: ch }
+}
+
+priv fn pair_audio(sr: u64, samples: Vec<f32>) -> wav.Audio {
+    stereo_audio(sr, samples.clone(), samples)
+}
+
+priv fn find_verdict(verdicts: std.json.Value, check: str) -> std.json.Value {
+    match verdicts {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                if text(item, "check") == check { return item }
+            }
+            std.json.Value.Null
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn chord_vec(freqs: [f64], sr: u64, seconds: f64, amp: f64) -> Vec<f32> {
+    let n = std.f64.floor(sr.to_f64() * seconds + 0.5).to_u64()
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    for fi in 0..freqs.len() {
+        let f = freqs[fi]
+        for i in 0..n {
+            let t = i.to_f64() / sr.to_f64()
+            out[i] = (out[i].to_f64() + amp * std.f64.sin(2.0 * std.f64.PI * f * t)).to_f32()
+        }
+    }
+    out
+}
+
+priv fn clicks_vec(sr: u64, seconds: f64, bpm: f64) -> Vec<f32> {
+    let n = std.f64.floor(sr.to_f64() * seconds + 0.5).to_u64()
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    let period = 60.0 / bpm
+    let count = std.f64.ceil(seconds / period).to_u64()
+    for k in 0..count {
+        let start = std.f64.floor(k.to_f64() * period * sr.to_f64() + 0.5).to_u64()
+        let click_len = std.f64.floor(0.03 * sr.to_f64() + 0.5).to_u64()
+        for j in 0..click_len {
+            let pos = start + j
+            if pos >= n { break }
+            let decay = std.f64.exp(-(j.to_f64()) / (0.005 * sr.to_f64()))
+            let s = decay * std.f64.sin(2.0 * std.f64.PI * 1000.0 * j.to_f64() / sr.to_f64()) * 0.8
+            out[pos] = (out[pos].to_f64() + s).to_f32()
+        }
+    }
+    out
+}
+
+test "native-inspect-silence-empty-and-schema" {
+    let zeros = Vec.filled(4000, 0.0f32)
+    let audio = stereo_audio(8000, zeros.clone(), zeros.clone())
+    let r = inspect(audio)
+    assert text(r, "analyzer") == "dsp-v2"
+    assert num(r, "sampleRate") == 8000.0
+    assert num(r, "channels") == 2.0
+    assert close(num(r, "durationMs"), 500.0, 1e-9)
+    let lv = field(r, "levels")
+    assert text(field(lv, "lufs"), "kind") == "unknown"
+    assert text(field(lv, "lufs"), "reason") == "below_gate"
+    assert text(field(lv, "truePeakDbtp"), "kind") == "unknown"
+    assert text(field(lv, "truePeakDbtp"), "reason") == "silence"
+    assert text(field(lv, "rmsDbfs"), "reason") == "silence"
+    assert text(field(lv, "crestDb"), "reason") == "silence"
+    let st = field(r, "stereo")
+    assert text(field(st, "correlation"), "kind") == "unknown"
+    assert text(field(st, "correlation"), "reason") == "constant"
+    assert text(field(st, "midSideDb"), "reason") == "no_side_energy"
+    let tone = field(r, "tone")
+    assert text(field(tone, "centroidHz"), "kind") == "unknown"
+    assert text(field(tone, "centroidHz"), "reason") == "silence"
+    assert list_len(field(tone, "bandFractions")) == 5
+    assert text(idx(field(tone, "bandFractions"), 0), "kind") == "unknown"
+    let bands = field(tone, "bands")
+    assert list_len(bands) == 5
+    assert num(idx(bands, 0), "loHz") == 0.0
+    assert num(idx(bands, 0), "hiHz") == 60.0
+    assert num(idx(bands, 4), "loHz") == 6000.0
+    assert num(idx(bands, 4), "hiHz") == 4000.0
+    assert (field(idx(bands, 4), "fraction")) is .Null
+    assert list_len(field(field(r, "timing"), "onsetsMs")) == 0
+    assert num(field(r, "timing"), "onsetCount") == 0.0
+    assert text(field(r, "tempo"), "kind") == "unknown"
+    assert text(field(r, "tempo"), "reason") == "insufficient_onsets"
+    assert list_len(field(field(r, "chroma"), "profile")) == 12
+    assert text(field(field(r, "chroma"), "key"), "reason") == "silence"
+    let secs = field(field(r, "structure"), "sectionsMs")
+    assert list_len(secs) == 1
+    assert num(idx(idx(secs, 0), 0), "") == -999.0
+    assert close((idx(idx(secs, 0), 0)).as_f64() ?? -1.0, 0.0, 1e-9)
+    assert close((idx(idx(secs, 0), 1)).as_f64() ?? -1.0, 500.0, 1e-9)
+    let unc = field(r, "uncertainty")
+    assert close(num(unc, "onsetMs"), 16.0, 1e-9)
+    assert num(unc, "tempoBpm") == 0.0
+    assert close(num(unc, "sectionMs"), 1024.0, 1e-9)
+    let empty_ch: Vec<Vec<f32>> = Vec.new()
+    let empty = wav.Audio { rate: 48000, channels: empty_ch }
+    let re = inspect(empty)
+    assert num(re, "channels") == 0.0
+    assert num(re, "durationMs") == 0.0
+    assert text(field(field(re, "levels"), "lufs"), "reason") == "no_samples"
+    assert text(field(field(re, "levels"), "truePeakDbtp"), "reason") == "no_samples"
+    assert text(field(field(re, "stereo"), "correlation"), "reason") == "no_channels"
+    assert text(field(re, "tempo"), "reason") == "too_short"
+    assert text(field(field(re, "chroma"), "key"), "reason") == "silence"
+}
+
+test "native-inspect-tone-levels-spectrum-and-stereo" {
+    let sr: u64 = 48000
+    let n: u64 = 19200
+    let x = tone_vec(sr, 1000.0, 0.5, n, std.f64.PI / 2.0)
+    let audio = stereo_audio(sr, x.clone(), x.clone())
+    let r = inspect(audio)
+    let lv = field(r, "levels")
+    let expect_lufs = levels.lufs(x.view_of(), x.view_of(), sr) ?? 0.0
+    let expect_tp = levels.true_peak_dbtp(x.view_of(), x.view_of()) ?? 0.0
+    let expect_rms = levels.rms_dbfs(x.view_of(), x.view_of()) ?? 0.0
+    let expect_crest = levels.crest_db(x.view_of(), x.view_of()) ?? 0.0
+    assert text(field(lv, "lufs"), "kind") == "measured"
+    assert num(field(lv, "lufs"), "value") == expect_lufs
+    assert close(num(field(lv, "lufs"), "value"), -6.021, 0.02)
+    assert num(field(lv, "lufs"), "evidence") == 1.0
+    assert text(field(lv, "lufs"), "unit") == "LUFS"
+    assert close(num(field(lv, "truePeakDbtp"), "value"), expect_tp, 1e-9)
+    assert text(field(lv, "truePeakDbtp"), "unit") == "dBTP"
+    assert close(num(field(lv, "rmsDbfs"), "value"), expect_rms, 1e-9)
+    assert close(num(field(lv, "rmsDbfs"), "value"), -9.031, 0.02)
+    assert close(num(field(lv, "crestDb"), "value"), expect_crest, 1e-9)
+    assert close(num(field(lv, "crestDb"), "value"), 3.01, 0.03)
+    let st = field(r, "stereo")
+    assert close(num(field(st, "correlation"), "value"), 1.0, 1e-9)
+    assert text(field(st, "correlation"), "method") == "Pearson L/R"
+    assert (field(st, "correlation")) is .Object { .. }
+    assert text(field(st, "midSideDb"), "reason") == "no_side_energy"
+    let tone = field(r, "tone")
+    let cent = field(tone, "centroidHz")
+    assert text(cent, "kind") == "measured"
+    assert close(num(cent, "value"), 1000.0, 3.0)
+    assert text(cent, "unit") == "Hz"
+    let fracs = field(tone, "bandFractions")
+    let mid_frac = num(idx(fracs, 2), "value")
+    assert mid_frac > 0.99
+    let short = tone_vec(sr, 1000.0, 0.5, 4608, std.f64.PI / 4.0)
+    let rs = inspect(pair_audio(sr, short))
+    assert text(field(field(rs, "levels"), "lufs"), "reason") == "too_short"
+    let high = tone_vec(sr, 12000.0, 1.0, 4608, std.f64.PI / 4.0)
+    let rh = inspect(pair_audio(sr, high.clone()))
+    let expected_high = levels.true_peak_dbtp(high.view_of(), high.view_of()) ?? -99.0
+    assert close(num(field(field(rh, "levels"), "truePeakDbtp"), "value"), expected_high, 1e-9)
+    let sample_peak = levels.sample_peak(high.view_of(), high.view_of())
+    assert levels.true_peak(high.view_of(), high.view_of()) > sample_peak
+    assert num(field(field(rh, "levels"), "truePeakDbtp"), "value") > -1.0
+}
+
+test "native-inspect-polarity-stereo-and-multichannel-ragged" {
+    let sr: u64 = 48000
+    let n: u64 = 4608
+    let mono = tone_vec(sr, 1000.0, 0.5, n, 0.0)
+    let inv: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { inv.push(-mono[i]) }
+    let r = inspect(stereo_audio(sr, mono.clone(), inv))
+    let st = field(r, "stereo")
+    assert text(field(st, "correlation"), "kind") == "measured"
+    assert close(num(field(st, "correlation"), "value"), -1.0, 1e-9)
+    assert text(field(st, "midSideDb"), "kind") == "unknown"
+    assert text(field(st, "midSideDb"), "reason") == "no_mid_energy"
+    let ch: Vec<Vec<f32>> = Vec.with_capacity(3)
+    ch.push(mono.clone())
+    ch.push(mono.clone())
+    ch.push(mono.clone())
+    let three = wav.Audio { rate: sr, channels: ch }
+    let r3v = inspect(three)
+    assert text(field(field(r3v, "levels"), "lufs"), "kind") == "unknown"
+    assert text(field(field(r3v, "levels"), "lufs"), "reason") == "channel_layout_required"
+    assert text(field(field(r3v, "levels"), "truePeakDbtp"), "kind") == "measured"
+    assert text(field(field(r3v, "stereo"), "correlation"), "kind") == "measured"
+    let ragged: Vec<Vec<f32>> = Vec.with_capacity(2)
+    ragged.push(tone_vec(sr, 1000.0, 0.5, 2000, 0.0))
+    ragged.push(tone_vec(sr, 1000.0, 0.5, 1000, 0.0))
+    let rr = inspect(wav.Audio { rate: sr, channels: ragged })
+    assert close(num(rr, "durationMs"), r3(1000.0 / 48000.0 * 1000.0), 1e-9)
+    assert num(rr, "channels") == 2.0
+}
+
+test "native-inspect-key-and-tempo" {
+    let sr: u64 = 8000
+    let c_major = chord_vec([261.63, 329.63, 392.0], sr, 0.6, 0.15)
+    let rc = inspect(pair_audio(sr, c_major))
+    let ck = field(field(rc, "chroma"), "key")
+    assert text(ck, "kind") == "estimate"
+    assert text(ck, "value") == "C major"
+    let f_minor = chord_vec([87.31, 174.61, 207.65, 261.63, 311.13], sr, 0.6, 0.15)
+    let rf = inspect(pair_audio(sr, f_minor))
+    let fk = field(field(rf, "chroma"), "key")
+    assert text(fk, "kind") == "estimate"
+    assert text(fk, "value") == "F minor"
+    let clicks = clicks_vec(sr, 2.5, 120.0)
+    let rt = inspect(mono_audio(sr, clicks))
+    let tempo = field(rt, "tempo")
+    assert text(tempo, "kind") == "estimate"
+    assert text(tempo, "unit") == "BPM"
+    let bpm_val = num(tempo, "value")
+    assert bpm_val > 55.0 && bpm_val < 130.0
+    assert ((field(field(rt, "timing"), "onsetCount")).as_f64() ?? -1.0) >= 4.0
+    assert list_len(field(tempo, "candidates")) >= 1
+}
+
+test "native-verify-verdicts-limits-and-unmeasurable" {
+    let sr: u64 = 48000
+    let n: u64 = 19200
+    let x = tone_vec(sr, 1000.0, 0.5, n, std.f64.PI / 2.0)
+    let audio = pair_audio(sr, x)
+    let limits = jparse("{\"maxTruePeakDbtp\":-4.5,\"minLufs\":-10,\"maxLufs\":-5,\"maxSamplePeakDbfs\":-5,\"minDurationMs\":399,\"maxDurationMs\":401,\"maxTailMs\":0,\"maxEndPeakDbfs\":-5}")
+    let verdicts = match verify(audio, limits) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; std.json.Value.Null }
+    }
+    assert list_len(verdicts) == 8
+    assert text(idx(verdicts, 0), "check") == "lufsMin"
+    assert text(find_verdict(verdicts, "lufsMin"), "status") == "pass"
+    assert text(find_verdict(verdicts, "lufsMax"), "status") == "pass"
+    assert text(find_verdict(verdicts, "truePeakDbtp"), "status") == "pass"
+    assert text(find_verdict(verdicts, "samplePeakDbfs"), "status") == "pass"
+    assert text(find_verdict(verdicts, "durationMin"), "status") == "pass"
+    assert text(find_verdict(verdicts, "durationMax"), "status") == "pass"
+    let tail = find_verdict(verdicts, "tail")
+    assert text(tail, "status") == "pass"
+    assert num(tail, "value") == 0.0
+    assert text(tail, "unit") == "ms"
+    assert text(tail, "reason") == "Consecutive trailing time at or below -60 dBFS on all channels; zero limit forbids silence"
+    assert text(find_verdict(verdicts, "endPeakDbfs"), "status") == "pass"
+    let strict = jparse("{\"minLufs\":-12,\"maxLufs\":-9.5,\"maxTruePeakDbtp\":-10,\"maxSamplePeakDbfs\":-7,\"minDurationMs\":401,\"maxDurationMs\":399,\"maxTrailingSilenceMs\":0,\"maxEndPeakDbfs\":-10}")
+    let sv = match verify(audio, strict) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; std.json.Value.Null }
+    }
+    assert text(find_verdict(sv, "lufsMin"), "status") == "pass"
+    assert text(find_verdict(sv, "lufsMax"), "status") == "fail"
+    assert text(find_verdict(sv, "truePeakDbtp"), "status") == "fail"
+    assert text(find_verdict(sv, "samplePeakDbfs"), "status") == "fail"
+    assert text(find_verdict(sv, "durationMin"), "status") == "fail"
+    assert text(find_verdict(sv, "durationMax"), "status") == "fail"
+    assert text(find_verdict(sv, "trailingSilenceMs"), "status") == "pass"
+    assert text(find_verdict(sv, "endPeakDbfs"), "status") == "fail"
+    let tol_fail = match verify(audio, jparse("{\"minLufs\":-6}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert text(idx(tol_fail, 0), "status") == "fail"
+    let tol_pass = match verify(audio, jparse("{\"minLufs\":-6,\"lufsTolerance\":0.1}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert text(idx(tol_pass, 0), "status") == "pass"
+    let zeros = Vec.filled(4000, 0.0f32)
+    let rz = match verify(pair_audio(8000, zeros), jparse("{\"minLufs\":-60,\"maxTruePeakDbtp\":-1,\"maxSamplePeakDbfs\":-1,\"maxEndPeakDbfs\":-60}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert list_len(rz) == 4
+    let zl = find_verdict(rz, "lufsMin")
+    assert text(zl, "status") == "unknown"
+    assert text(zl, "reason") == "below_gate"
+    assert (field(zl, "value")) is .Null
+    let ztp = find_verdict(rz, "truePeakDbtp")
+    assert text(ztp, "status") == "unknown"
+    assert text(ztp, "reason") == "silence"
+    let zsp = find_verdict(rz, "samplePeakDbfs")
+    assert text(zsp, "status") == "unknown"
+    assert text(zsp, "reason") == "silence"
+    let zep = find_verdict(rz, "endPeakDbfs")
+    assert text(zep, "status") == "pass"
+    assert text(zep, "reason") == "Final 20 ms are digitally silent"
+    assert (field(zep, "value")) is .Null
+    let empty_ch: Vec<Vec<f32>> = Vec.new()
+    let empty = wav.Audio { rate: 48000, channels: empty_ch }
+    let re = match verify(empty, jparse("{\"maxEndPeakDbfs\":-1}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    let eep = find_verdict(re, "endPeakDbfs")
+    assert text(eep, "status") == "unknown"
+    assert text(eep, "reason") == "no_samples"
+}
+
+priv fn verify_err(audio: wav.Audio, limits: std.json.Value) -> str {
+    match verify(audio, limits) {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+}
+
+test "native-verify-and-compare-validation-errors" {
+    let sr: u64 = 48000
+    let x = tone_vec(sr, 1000.0, 0.5, 1000, 0.0)
+    let audio = pair_audio(sr, x.clone())
+    assert verify_err(audio, std.json.Value.Null) == "limits must be an object with keys: minLufs, maxLufs, maxTruePeakDbtp, maxSamplePeakDbfs, minDurationMs, maxDurationMs, maxTailMs, maxTrailingSilenceMs, maxEndPeakDbfs, lufsTolerance"
+    assert verify_err(audio, jparse("[1]")) != ""
+    assert (verify_err(audio, jparse("{\"bogus\":1}"))).contains("Unknown limit key")
+    assert (verify_err(audio, jparse("{\"minLufs\":\"bad\",\"bogus\":1}"))).contains("Unknown limit key")
+    let empty_v = match verify(audio, jparse("{}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert list_len(empty_v) == 0
+    let low_v = match verify(pair_audio(7999, tone_vec(7999, 500.0, 0.5, 1000, 0.0)), jparse("{\"minLufs\":-60}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert text(idx(low_v, 0), "status") == "unknown"
+    assert text(idx(low_v, 0), "reason") == "sample_rate_too_low"
+    assert (verify_err(audio, jparse("{\"minLufs\":\"bad\"}"))).contains("must be a finite number")
+    assert (verify_err(audio, jparse("{\"maxLufs\":1e400}"))).contains("must be a finite number")
+    assert (verify_err(audio, jparse("{\"lufsTolerance\":-0.1}"))).contains(">= 0")
+    assert verify_err(audio, jparse("{\"maxTailMs\":0,\"maxTrailingSilenceMs\":0}")) == "Use only maxTrailingSilenceMs or its alias maxTailMs"
+    assert verify_err(audio, jparse("{\"maxTrailingSilenceMs\":-1}")) == "Maximum trailing silence must be non-negative"
+    let bad_samples: Vec<f32> = Vec.with_capacity(4)
+    bad_samples.push(0.0)
+    bad_samples.push(std.f32.from_bits(0x7fc00000u32))
+    let bad = mono_audio(sr, bad_samples)
+    assert (verify_err(bad, jparse("{}"))).contains("must be finite")
+    let rbad = inspect(bad)
+    assert (field(rbad, "error")).as_str() is .Some(_)
+    let rate_zero = wav.Audio { rate: 0, channels: audio.channels.clone() }
+    assert (verify_err(rate_zero, jparse("{}"))).contains("sampleRate")
+    assert (field(inspect(rate_zero), "error")).as_str() is .Some(_)
+}
+
+test "native-compare-diff-match-alignment-summary" {
+    let sr: u64 = 48000
+    let n: u64 = 19200
+    let a = pair_audio(sr, tone_vec(sr, 1000.0, 0.25, n, 0.0))
+    let b = pair_audio(sr, tone_vec(sr, 1000.0, 0.5, n, 0.0))
+    let raw = match compare(a, b, std.json.Value.parse("{}") ?? std.json.Value.Null) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert boolean(raw, "matched")
+    assert text(field(raw, "applied"), "gainDb") == ""
+    assert (field(field(raw, "applied"), "gainDb")) is .Null
+    assert close(num(field(raw, "applied"), "alignMs"), 0.0, 1e-9)
+    let rd = num(field(raw, "delta"), "rmsDbfs")
+    assert close(rd, 6.021, 0.003)
+    assert list_len(field(field(raw, "raw"), "lufs")) == 2
+    let env = field(raw, "envelope")
+    assert close(num(env, "windowMs"), 50.0, 1e-9)
+    assert list_len(field(env, "frames")) == 8
+    assert close(num(env, "correlation"), 1.0, 1e-9)
+    assert close(num(env, "maxAbsDiffDb"), 6.021, 0.003)
+    assert (field(raw, "pumping")) is .Null
+    assert list_len(field(raw, "onsetCount")) == 2
+    assert list_len(field(raw, "unknown")) == 0
+    let matched = match compare(a, b, jparse("{\"match\":\"integrated-loudness\"}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    let gain = num(field(matched, "applied"), "gainDb")
+    assert close(gain, -6.021, 0.01)
+    assert close(num(field(matched, "delta"), "rmsDbfs"), 0.0, 0.01)
+    assert close(num(field(matched, "envelope"), "maxAbsDiffDb"), 0.0, 0.01)
+    assert list_len(field(matched, "unknown")) == 0
+    let summary = match compare(a, b, jparse("{\"match\":\"integrated-loudness\",\"summaryOnly\":true}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    let se = field(summary, "envelope")
+    assert list_len(field(se, "frames")) == 0
+    assert num(se, "frameCount") == 8.0
+    assert boolean(se, "summaryOnly")
+    assert close(num(se, "maxAbsDiffDb"), 0.0, 0.01)
+    let shorter = pair_audio(sr, tone_vec(sr, 1000.0, 0.5, 4800, 0.0))
+    let aligned = match compare(a, shorter, jparse("{\"alignMs\":100,\"bpm\":120}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert close(num(field(aligned, "applied"), "alignMs"), 100.0, 1e-9)
+    assert list_len(field(field(aligned, "envelope"), "frames")) == 2
+    let dur = field(aligned, "durationMs")
+    assert close((idx(dur, 0)).as_f64() ?? -1.0, 400.0, 1e-9)
+    assert close((idx(dur, 1)).as_f64() ?? -1.0, 100.0, 1e-9)
+    let pump = field(aligned, "pumping")
+    assert text(pump, "method") == "envelope beat-rate sinusoid fit"
+    assert text(pump, "reason") == "insufficient_envelope"
+    assert (field(pump, "depthDb")) is .Null
+    assert close(num(pump, "bpm"), 120.0, 1e-9)
+    assert close(num(pump, "beatPeriodMs"), 500.0, 1e-9)
+    let bp = match compare(a, b, jparse("{\"match\":\"integrated-loudness\",\"bpm\":120}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    let pump2 = field(bp, "pumping")
+    assert text(pump2, "method") == "envelope beat-rate sinusoid fit (peak-to-trough dB)"
+    assert close(num(pump2, "bpm"), 120.0, 1e-9)
+    assert close(num(pump2, "beatPeriodMs"), 500.0, 1e-9)
+    assert (field(pump2, "depthDb")) is .Number { .. }
+    let huge = match compare(a, b, jparse("{\"alignMs\":1e308}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert huge is .Object { .. }
+    assert list_len(field(huge, "unknown")) == 5
+    assert list_len(field(field(huge, "envelope"), "frames")) == 0
+    let neg = match compare(a, b, jparse("{\"alignMs\":-100}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert neg is .Object { .. }
+    assert close(num(field(neg, "applied"), "alignMs"), -100.0, 1e-9)
+    assert list_len(field(field(neg, "envelope"), "frames")) == 6
+    assert list_len(field(neg, "unknown")) == 1
+    assert (field(field(neg, "delta"), "lufs")) is .Null
+    let null_args = match compare(a, b, std.json.Value.Null) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert null_args is .Object { .. }
+    let empty_ch: Vec<Vec<f32>> = Vec.new()
+    let ea = wav.Audio { rate: 48000, channels: empty_ch.clone() }
+    let eb = wav.Audio { rate: 48000, channels: empty_ch }
+    let empty_diff = match compare(ea, eb, std.json.Value.parse("{}") ?? std.json.Value.Null) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert list_len(field(empty_diff, "unknown")) == 5
+    assert list_len(field(field(empty_diff, "raw"), "lufs")) == 2
+
+}
+
+priv fn compare_err(a: wav.Audio, b: wav.Audio, args: std.json.Value) -> str {
+    match compare(a, b, args) {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+}
+
+test "native-compare-validation-errors" {
+    let sr: u64 = 48000
+    let x = tone_vec(sr, 1000.0, 0.5, 1000, 0.0)
+    let a = pair_audio(sr, x.clone())
+    let b = pair_audio(sr, x.clone())
+    assert compare_err(a, pair_audio(44100, x.clone()), jparse("{}")) == "Comparison requires matching sample rates"
+    assert compare_err(a, mono_audio(sr, x.clone()), jparse("{}")) == "Comparison requires matching channel counts"
+    assert (compare_err(a, b, jparse("[]"))).contains("options must be an object")
+    assert (compare_err(a, b, jparse("{\"match\":\"bad\"}"))).contains("match must be")
+    assert (compare_err(a, b, jparse("{\"alignMs\":\"x\"}"))).contains("alignMs must be a finite number")
+    assert (compare_err(a, b, jparse("{\"bpm\":0}"))).contains("bpm must be a finite number > 0")
+    assert (compare_err(a, b, jparse("{\"envelopeWindowMs\":0}"))).contains("envelopeWindowMs must be a finite number > 0")
+    assert (compare_err(a, b, jparse("{\"summaryOnly\":1}"))).contains("summaryOnly must be a boolean")
+    assert (compare_err(a, b, jparse("{\"sampleRate\":44100}"))).contains("sampleRate must be a finite number > 0")
+    let bad_samples: Vec<f32> = Vec.with_capacity(2)
+    bad_samples.push(0.0)
+    bad_samples.push(std.f32.from_bits(0x7f800000u32))
+    let bad = mono_audio(sr, bad_samples)
+    assert (compare_err(bad, bad, jparse("{}"))).contains("must be finite")
+    let norm = match compare(a, b, jparse("{\"alignMs\":999999}")) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+    assert norm is .Object { .. }
+    assert list_len(field(norm, "unknown")) == 5
+    assert (field(field(norm, "delta"), "lufs")) is .Null
+}
