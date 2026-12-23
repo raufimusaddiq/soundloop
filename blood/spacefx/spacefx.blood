@@ -56,6 +56,8 @@ pub struct Device {
     priv d_ping: bool = false,
     priv d_mix: f64 = 1.0,
     priv d_smooth: f64 = 0.0,
+    priv d_hp_hz: f64 = 20.0,
+    priv d_lp_hz: f64 = 20000.0,
     priv r_lines: Vec<f64> = [],
     priv r_phase: Vec<f64> = [],
     priv r_lp: Vec<f64> = [],
@@ -71,10 +73,14 @@ pub struct Device {
     priv r_pre: u64 = 0,
     priv r_pre_ms: f64 = 20.0,
     priv r_decay: f64 = 1.5,
-    priv r_damp: f64 = 0.0,
+    priv r_damp_db: f64 = 6.0,
     priv r_low_cut: f64 = 200.0,
     priv r_high_cut: f64 = 20000.0,
     priv r_track_hc: bool = false,
+    priv r_plate: bool = false,
+    priv r_room: f64 = 1.0,
+    priv r_hc_hz: f64 = -1.0,
+    priv r_sm: Vec<f64> = [],
     priv r_mix: f64 = 1.0,
     priv r_width: f64 = 1.0,
     priv r_er_mix: f64 = 0.3,
@@ -174,6 +180,96 @@ priv fn js_round(x: f64) -> f64 {
 
 priv fn flush(x: f64) -> f64 {
     if x.abs() < DENORMAL { 0.0 } else { x }
+}
+
+priv fn smooth_frames(rate: u64) -> u64 {
+    let n = js_round((5.0 * rate.to_f64()) / 1000.0)
+    if n < 1.0 { 1 } else { n.to_u64() }
+}
+
+priv fn sm_snap(mut st: Vec<f64>, o: u64, v: f64) {
+    st[o] = v
+    st[o + 1] = v
+    st[o + 2] = 0.0
+    st[o + 3] = 0.0
+}
+
+priv fn sm_set_target(mut st: Vec<f64>, o: u64, v: f64, frames: u64) {
+    if frames == 0 {
+        sm_snap(mut st, o, v)
+        return
+    }
+    if v == st[o + 1] { return }
+    if v == st[o] {
+        sm_snap(mut st, o, v)
+        return
+    }
+    let n = frames.to_f64()
+    st[o + 1] = v
+    st[o + 3] = n
+    st[o + 2] = (v - st[o]) / n
+}
+
+priv fn sm_next(mut st: Vec<f64>, o: u64) -> f64 {
+    let rem = st[o + 3]
+    if rem > 0.0 {
+        let nx = st[o] + st[o + 2]
+        let left = rem - 1.0
+        if left <= 0.0 {
+            st[o] = st[o + 1]
+            st[o + 3] = 0.0
+            st[o]
+        } else {
+            st[o] = nx
+            st[o + 3] = left
+            nx
+        }
+    } else {
+        st[o]
+    }
+}
+
+priv fn sm_active(st: Vec<f64>, o: u64) -> bool {
+    st[o + 3] > 0.0
+}
+
+priv fn need_finite(name: str, value: f64) -> Result<(), str> {
+    if !std.f64.is_finite(value) {
+        return .Err("INVALID_INPUT: ${name} must be a finite number")
+    }
+    .Ok(())
+}
+
+priv fn check_range(name: str, value: f64, lo: f64, hi: f64) -> Result<(), str> {
+    need_finite(name, value)?
+    if value < lo || value > hi {
+        return .Err("INVALID_INPUT: ${name} out of range")
+    }
+    .Ok(())
+}
+
+priv fn check_bool(name: str, value: f64) -> Result<bool, str> {
+    need_finite(name, value)?
+    if value == 0.0 {
+        .Ok(false)
+    } else if value == 1.0 {
+        .Ok(true)
+    } else {
+        .Err("INVALID_INPUT: ${name} must be 0 or 1")
+    }
+}
+
+priv fn check_choice(name: str, value: f64, count: u64) -> Result<u64, str> {
+    need_finite(name, value)?
+    if value < 0.0 || value > (count - 1).to_f64() || js_round(value) != value {
+        return .Err("INVALID_INPUT: ${name} must be a choice index 0..${count - 1}")
+    }
+    .Ok(value.to_u64())
+}
+
+priv fn damp_of(db: f64, sr: f64) -> f64 {
+    let fc = clamp(20000.0 * std.f64.pow(10.0, -db / 20.0), 200.0, 20000.0)
+    if db <= 0.0 { 1.0 } else { clamp(1.0 - std.f64.exp((-2.0 * PI * fc) / sr), 0.001, 1.0) }
 }
 
 priv fn pnum(params: std.json.Value, key: str, def: f64, lo: f64, hi: f64) -> f64 {
@@ -342,6 +438,8 @@ priv fn open_delay(rate: u64, params: std.json.Value) -> Device {
     d.d_buf_l = [0.0f32 for _ in 0..cap]
     d.d_buf_r = [0.0f32 for _ in 0..cap]
     d.d_smooth = 1.0 - std.f64.exp(-1.0 / (0.005 * sr.to_f64()))
+    d.d_hp_hz = hp
+    d.d_lp_hz = lp
     d.hp_l.set(1, hp, 0.707, sr)
     d.hp_r.set(1, hp, 0.707, sr)
     d.lp_l.set(0, lp, 0.707, sr)
@@ -571,25 +669,52 @@ priv fn next_prime(n: f64, mut used: Vec<u64>) -> u64 {
     3
 }
 
+priv fn reverb_layout(mut d: Device) {
+    let sf = d.rate.to_f64()
+    let sr = d.rate
+    let ms = fdn_ms()
+    let used: Vec<u64> = []
+    let g2 = 0.0
+    let g_ref = 0.0
+    let scale = if d.r_plate { 0.75 } else { 1.0 }
+    for k in 0..8 {
+        let len = next_prime((ms[k] * sf * d.r_room * scale) / 1000.0, mut used)
+        let len_f = len.to_f64()
+        d.r_len[k] = len_f
+        let gain = std.f64.pow(10.0, (-3.0 * (len_f / sf)) / d.r_decay)
+        d.r_gain[k] = gain
+        g2 += 1.0 - gain * gain
+        let gref = std.f64.pow(10.0, (-3.0 * (len_f / sf)) / 1.5)
+        g_ref += 1.0 - gref * gref
+    }
+    d.r_wet_norm = std.f64.pow(g2 / g_ref, 0.5)
+    let tap_l = er_ms_l()
+    let tap_r = er_ms_r()
+    for j in 0..8 {
+        d.r_er_tap_l[j] = js_round((tap_l[j] * sf * d.r_room) / 1000.0).to_u64()
+        d.r_er_tap_r[j] = js_round((tap_r[j] * sf * d.r_room) / 1000.0).to_u64()
+    }
+    d.hp_l.set(1, d.r_low_cut, 0.707, sr)
+    d.hp_r.set(1, d.r_low_cut, 0.707, sr)
+}
+
 priv fn open_reverb(rate: u64, params: std.json.Value) -> Device {
     let d = Device { kind: .Reverb, rate }
     let sr = rate
     let sf = sr.to_f64()
     let algorithm = pstr(params, "algorithm", "room")
-    let plate = algorithm == "plate"
+    d.r_plate = algorithm == "plate"
     d.r_decay = clamp(pnum(params, "decayS", 1.5, 0.05, 30.0), 0.05, 30.0)
     d.r_pre_ms = pnum(params, "preDelayMs", 20.0, 0.0, 500.0)
-    let damp_db = clamp(pnum(params, "dampingDb", 6.0, 0.0, 24.0), 0.0, 24.0)
+    d.r_damp_db = clamp(pnum(params, "dampingDb", 6.0, 0.0, 24.0), 0.0, 24.0)
     d.r_low_cut = clamp(pnum(params, "lowCutHz", 200.0, 20.0, 2000.0), 20.0, 2000.0)
     d.r_high_cut = clamp(pnum(params, "highCutHz", 20000.0, 1000.0, 20000.0), 1000.0, 20000.0)
     d.r_mix = clamp(pnum(params, "mix", 1.0, 0.0, 1.0), 0.0, 1.0)
     d.r_width = clamp(pnum(params, "width", 1.0, 0.0, 2.0), 0.0, 2.0)
     d.r_er_mix = clamp(pnum(params, "erMix", 0.3, 0.0, 1.0), 0.0, 1.0)
-    let room = clamp(pnum(params, "roomSize", 1.0, 0.5, 2.0), 0.5, 2.0)
+    d.r_room = clamp(pnum(params, "roomSize", 1.0, 0.5, 2.0), 0.5, 2.0)
     let mod_rate = clamp(pnum(params, "modRateHz", 0.6, 0.05, 5.0), 0.05, 5.0)
     let mod_depth_ms = clamp(pnum(params, "modDepthMs", 0.4, 0.0, 5.0), 0.0, 5.0)
-    let fc = clamp(20000.0 * std.f64.pow(10.0, -damp_db / 20.0), 200.0, 20000.0)
-    d.r_damp = if damp_db <= 0.0 { 1.0 } else { clamp(1.0 - std.f64.exp((-2.0 * PI * fc) / sf), 0.001, 1.0) }
     let n = std.f64.ceil(0.16 * sf).to_u64() + 16
     d.r_n = n
     let ring = js_round(0.62 * sf).to_u64() + 4
@@ -604,32 +729,12 @@ priv fn open_reverb(rate: u64, params: std.json.Value) -> Device {
     d.r_ring_r = [0.0f32 for _ in 0..ring]
     d.r_er_tap_l = [0u64 for _ in 0..8]
     d.r_er_tap_r = [0u64 for _ in 0..8]
-    let ms = fdn_ms()
-    let used: Vec<u64> = []
-    let g2 = 0.0
-    let g_ref = 0.0
-    let scale = if plate { 0.75 } else { 1.0 }
     for k in 0..8 {
-        let len = next_prime((ms[k] * sf * room * scale) / 1000.0, mut used)
-        let len_f = len.to_f64()
-        d.r_len[k] = len_f
-        let gain = std.f64.pow(10.0, (-3.0 * (len_f / sf)) / d.r_decay)
-        d.r_gain[k] = gain
-        g2 += 1.0 - gain * gain
-        let gref = std.f64.pow(10.0, (-3.0 * (len_f / sf)) / 1.5)
-        g_ref += 1.0 - gref * gref
         d.r_phase[k] = k.to_f64() / 8.0
     }
-    d.r_wet_norm = std.f64.pow(g2 / g_ref, 0.5)
-    let tap_l = er_ms_l()
-    let tap_r = er_ms_r()
-    for j in 0..8 {
-        d.r_er_tap_l[j] = js_round((tap_l[j] * sf * room) / 1000.0).to_u64()
-        d.r_er_tap_r[j] = js_round((tap_r[j] * sf * room) / 1000.0).to_u64()
-    }
-    d.hp_l.set(1, d.r_low_cut, 0.707, sr)
-    d.hp_r.set(1, d.r_low_cut, 0.707, sr)
+    reverb_layout(mut d)
     d.r_track_hc = d.r_high_cut < 20000.0
+    d.r_hc_hz = if d.r_track_hc { d.r_high_cut } else { -1.0 }
     if d.r_track_hc {
         d.hc_l.set(0, d.r_high_cut, 0.707, sr)
         d.hc_r.set(0, d.r_high_cut, 0.707, sr)
@@ -638,6 +743,18 @@ priv fn open_reverb(rate: u64, params: std.json.Value) -> Device {
     d.r_mod_depth = (mod_depth_ms * sf) / 1000.0
     let pre_max = js_round(0.5 * sf)
     d.r_pre = clamp(js_round((d.r_pre_ms * sf) / 1000.0), 0.0, pre_max).to_u64()
+    d.r_sm = [0.0f64 for _ in 0..20]
+    sm_snap(mut d.r_sm, 0, d.r_mix)
+    sm_snap(mut d.r_sm, 4, d.r_width)
+    sm_snap(mut d.r_sm, 8, d.r_er_mix)
+    sm_snap(mut d.r_sm, 12, d.r_damp_db)
+    let hc_init = if d.r_track_hc { d.r_high_cut } else { 20000.0 }
+    let hc_cl = clamp(hc_init, 10.0, sf * 0.49)
+    sm_snap(mut d.r_sm, 16, std.f64.log2(hc_cl))
+    if !d.r_track_hc {
+        d.hc_l.set(0, 20000.0, 0.707, sr)
+        d.hc_r.set(0, 20000.0, 0.707, sr)
+    }
     d.latency_frames = 0
     d
 }
@@ -662,6 +779,16 @@ priv fn reverb_reset(mut d: Device) {
     d.r_dc_x_r = 0.0
     d.r_dc_y_l = 0.0
     d.r_dc_y_r = 0.0
+    for o in [0u64, 4, 8, 12, 16] {
+        d.r_sm[o] = d.r_sm[o + 1]
+        d.r_sm[o + 2] = 0.0
+        d.r_sm[o + 3] = 0.0
+    }
+    if d.r_track_hc {
+        let hz = std.f64.pow(2.0, d.r_sm[16])
+        d.hc_l.set(0, hz, 0.707, d.rate)
+        d.hc_r.set(0, hz, 0.707, d.rate)
+    }
     d.hp_l.reset()
     d.hp_r.reset()
     d.hc_l.reset()
@@ -677,13 +804,10 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
     let n = block.left.len()
     let n_f = d.r_n
     let sr = d.r_ring_size
+    let sf = d.rate.to_f64()
     let pre = d.r_pre
-    let damp = d.r_damp
     let mod_inc = d.r_mod_inc
     let mod_depth = d.r_mod_depth
-    let mix = d.r_mix
-    let width = d.r_width
-    let er_mix = d.r_er_mix
     let wet_norm = d.r_wet_norm
     let track_hc = d.r_track_hc
     let rp = d.r_rp
@@ -695,6 +819,7 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
         d.r_ring_r[rp] = block.right[i]
         let xl = d.r_ring_l[ring_idx(rp, pre, sr)].to_f64()
         let xr = d.r_ring_r[ring_idx(rp, pre, sr)].to_f64()
+        let damp = damp_of(sm_next(mut d.r_sm, 12), sf)
         let e_l = 0.0
         let e_r = 0.0
         for j in 0..8 {
@@ -754,11 +879,19 @@ priv fn reverb_process(mut d: Device, mut block: signal.Block) -> Result<(), str
         }
         wp += 1
         if wp >= n_f { wp = 0 }
+        let er_mix = sm_next(mut d.r_sm, 8)
+        let width = sm_next(mut d.r_sm, 4)
+        let mix = sm_next(mut d.r_sm, 0)
         let wl0 = w_l * 0.7071 * wet_norm + er_mix * dl
         let wr0 = w_r * 0.7071 * wet_norm + er_mix * dr
         let wlc = d.hp_l.tick(wl0)
         let wrc = d.hp_r.tick(wr0)
         if track_hc {
+            if sm_active(d.r_sm, 16) {
+                let hz = std.f64.pow(2.0, sm_next(mut d.r_sm, 16))
+                d.hc_l.set(0, hz, 0.707, d.rate)
+                d.hc_r.set(0, hz, 0.707, d.rate)
+            }
             wlc = d.hc_l.tick(wlc)
             wrc = d.hc_r.tick(wrc)
         }
@@ -1474,6 +1607,230 @@ priv fn phaser_process(mut d: Device, mut block: signal.Block) -> Result<(), str
     d.ph_wet_l = wet_l
     d.ph_wet_r = wet_r
     .Ok(())
+}
+
+priv fn set_delay_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "time" {
+        check_range(name, value, 0.0, 2000.0)?
+        d.d_time = TimeSpec { kind: 0, ms: value }
+    } else if name == "feedback" {
+        check_range(name, value, 0.0, 0.95)?
+        d.d_feedback = value
+    } else if name == "pingPong" {
+        d.d_ping = check_bool(name, value)?
+    } else if name == "hpHz" {
+        check_range(name, value, 20.0, 20000.0)?
+        d.d_hp_hz = value
+        d.hp_l.set(1, value, 0.707, d.rate)
+        d.hp_r.set(1, value, 0.707, d.rate)
+    } else if name == "lpHz" {
+        check_range(name, value, 200.0, 20000.0)?
+        d.d_lp_hz = value
+        d.lp_l.set(0, value, 0.707, d.rate)
+        d.lp_r.set(0, value, 0.707, d.rate)
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.d_mix = value
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.delay")
+    }
+    .Ok(())
+}
+
+priv fn set_reverb_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    let frames = smooth_frames(d.rate)
+    if name == "algorithm" {
+        let idx = check_choice(name, value, 2)?
+        let plate = idx == 1
+        if plate != d.r_plate {
+            d.r_plate = plate
+            reverb_layout(mut d)
+        }
+    } else if name == "preDelayMs" {
+        check_range(name, value, 0.0, 500.0)?
+        let sf = d.rate.to_f64()
+        d.r_pre_ms = value
+        d.r_pre = clamp(js_round((value * sf) / 1000.0), 0.0, js_round(0.5 * sf)).to_u64()
+    } else if name == "decayS" {
+        check_range(name, value, 0.05, 30.0)?
+        if value != d.r_decay {
+            d.r_decay = value
+            reverb_layout(mut d)
+        }
+    } else if name == "dampingDb" {
+        check_range(name, value, 0.0, 24.0)?
+        d.r_damp_db = value
+        sm_set_target(mut d.r_sm, 12, value, frames)
+    } else if name == "lowCutHz" {
+        check_range(name, value, 20.0, 2000.0)?
+        if value != d.r_low_cut {
+            d.r_low_cut = value
+            reverb_layout(mut d)
+        }
+    } else if name == "highCutHz" {
+        check_range(name, value, 1000.0, 20000.0)?
+        d.r_high_cut = value
+        if d.r_track_hc || value < 20000.0 {
+            d.r_track_hc = true
+            if value != d.r_hc_hz {
+                d.r_hc_hz = value
+                let nyq = d.rate.to_f64() * 0.49
+                let hz = clamp(value, 10.0, nyq)
+                sm_set_target(mut d.r_sm, 16, std.f64.log2(hz), frames)
+                if !sm_active(d.r_sm, 16) {
+                    let cur = std.f64.pow(2.0, d.r_sm[16])
+                    d.hc_l.set(0, cur, 0.707, d.rate)
+                    d.hc_r.set(0, cur, 0.707, d.rate)
+                }
+            }
+        }
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.r_mix = value
+        sm_set_target(mut d.r_sm, 0, value, frames)
+    } else if name == "width" {
+        check_range(name, value, 0.0, 2.0)?
+        d.r_width = value
+        sm_set_target(mut d.r_sm, 4, value, frames)
+    } else if name == "erMix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.r_er_mix = value
+        sm_set_target(mut d.r_sm, 8, value, frames)
+    } else if name == "roomSize" {
+        check_range(name, value, 0.5, 2.0)?
+        if value != d.r_room {
+            d.r_room = value
+            reverb_layout(mut d)
+        }
+    } else if name == "modRateHz" {
+        check_range(name, value, 0.05, 5.0)?
+        d.r_mod_inc = value / d.rate.to_f64()
+    } else if name == "modDepthMs" {
+        check_range(name, value, 0.0, 5.0)?
+        d.r_mod_depth = (value * d.rate.to_f64()) / 1000.0
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.reverb")
+    }
+    .Ok(())
+}
+
+priv fn set_convolver_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "preset" || name == "decayTrimS" {
+        return .Err("UNSUPPORTED: parameter ${name} requires rebuilding the convolver IR")
+    } else if name == "preDelayMs" {
+        check_range(name, value, 0.0, 500.0)?
+        let sf = d.rate.to_f64()
+        d.c_pre_ms = value
+        d.c_pre_frames = clamp(js_round((value * sf) / 1000.0), 0.0, (d.c_max_pre - 2).to_f64()).to_u64()
+    } else if name == "hpHz" {
+        check_range(name, value, 20.0, 20000.0)?
+        d.c_hp_hz = value
+        d.hp_l.set(1, value, 0.707, d.rate)
+        d.hp_r.set(1, value, 0.707, d.rate)
+    } else if name == "lpHz" {
+        check_range(name, value, 20.0, 20000.0)?
+        d.c_lp_hz = value
+        d.lp_l.set(0, value, 0.707, d.rate)
+        d.lp_r.set(0, value, 0.707, d.rate)
+    } else if name == "width" {
+        check_range(name, value, 0.0, 2.0)?
+        d.c_width = value
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.c_mix = value
+    } else if name == "outputGainDb" {
+        check_range(name, value, -24.0, 24.0)?
+        d.c_out_gain = std.f64.pow(10.0, value / 20.0)
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.convolver")
+    }
+    .Ok(())
+}
+
+priv fn set_chorus_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "rateHz" {
+        check_range(name, value, 0.05, 10.0)?
+        d.ch_rate = value
+    } else if name == "depthMs" {
+        check_range(name, value, 0.0, 20.0)?
+        d.ch_depth = value
+    } else if name == "voices" {
+        check_range(name, value, 1.0, 4.0)?
+        d.ch_voices = clamp(js_round(value), 1.0, 4.0).to_u64()
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.ch_mix = value
+    } else if name == "stereo" {
+        d.ch_stereo = check_bool(name, value)?
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.chorus")
+    }
+    .Ok(())
+}
+
+priv fn set_flanger_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "rateHz" {
+        check_range(name, value, 0.05, 10.0)?
+        d.fl_rate = value
+    } else if name == "depthMs" {
+        check_range(name, value, 0.0, 10.0)?
+        d.fl_depth = value
+    } else if name == "delayMs" {
+        check_range(name, value, 0.0, 20.0)?
+        d.fl_base = value
+    } else if name == "feedback" {
+        check_range(name, value, 0.0, 0.95)?
+        d.fl_fb = value
+    } else if name == "stereoPhase" {
+        check_range(name, value, 0.0, 1.0)?
+        d.fl_st = value
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.fl_mix = value
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.flanger")
+    }
+    .Ok(())
+}
+
+priv fn set_phaser_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "rateHz" {
+        check_range(name, value, 0.05, 10.0)?
+        d.ph_rate = value
+    } else if name == "depth" {
+        check_range(name, value, 0.0, 1.0)?
+        d.ph_depth = value
+    } else if name == "centerHz" {
+        check_range(name, value, 20.0, 20000.0)?
+        d.ph_center = clamp(value, 20.0, d.rate.to_f64() * 0.49)
+    } else if name == "feedback" {
+        check_range(name, value, 0.0, 0.95)?
+        d.ph_fb = value
+    } else if name == "stages" {
+        let idx = if value == 4.0 { 0.0 } else if value == 6.0 { 1.0 } else if value == 8.0 { 2.0 } else { value }
+        let c = check_choice(name, idx, 3)?
+        d.ph_stages = if c == 0 { 4 } else if c == 1 { 6 } else { 8 }
+    } else if name == "stereoPhase" {
+        check_range(name, value, 0.0, 1.0)?
+        d.ph_st = value
+    } else if name == "mix" {
+        check_range(name, value, 0.0, 1.0)?
+        d.ph_mix = value
+    } else {
+        return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.phaser")
+    }
+    .Ok(())
+}
+
+pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    match d.kind {
+        .Delay => set_delay_param(mut d, name, value),
+        .Reverb => set_reverb_param(mut d, name, value),
+        .Convolver => set_convolver_param(mut d, name, value),
+        .Chorus => set_chorus_param(mut d, name, value),
+        .Flanger => set_flanger_param(mut d, name, value),
+        .Phaser => set_phaser_param(mut d, name, value),
+    }
 }
 
 pub fn set_ir(mut d: Device, left: Vec<f32>, right: Vec<f32>) -> Result<(), str> {

@@ -22,6 +22,42 @@ priv fn close(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps
 }
 
+priv fn ok_planned(kind: str, json: str, rate: u64, ms: f64) -> Device {
+    let p = std.json.Value.parse(json) ?? .Null
+    match open_with_latency(kind, p, rate, ms) {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            Device { kind: 0, rate: rate, p: Vec.new(), st: Vec.new(), dl: Vec.new(), dr: Vec.new(), fir: Vec.new(), flags: 0 }
+        }
+    }
+}
+
+priv fn eq_energy_events(mut d: Device, freq_hz: f64, n: u64, move events: Vec<signal.Automation>) -> f64 {
+    let b = signal.silence(n)
+    for i in 0..n {
+        let v = (std.f64.sin(2.0 * std.f64.PI * freq_hz * i.to_f64() / 48000.0) * 0.5).to_f32()
+        b.left[i] = v
+        b.right[i] = v
+    }
+    match process(mut d, mut b, signal.Context { events: events }) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let start = n / 2
+    let mut_e = 0.0
+    for i in start..n {
+        let x = b.left[i].to_f64()
+        mut_e += x * x
+    }
+    mut_e
+}
+
+priv fn eq_energy(mut d: Device, freq_hz: f64, n: u64) -> f64 {
+    let ev = Vec.with_capacity<signal.Automation>(0)
+    eq_energy_events(mut d, freq_hz, n, move ev)
+}
+
 test "native-errors-and-param-defaults" {
     let bad = std.json.Value.parse("{}") ?? .Null
     assert open("stock.nope", bad, 48000).is_err()
@@ -579,4 +615,135 @@ test "native-saturation-oversampling-phase-and-split" {
         let got = if i < 73u64 { a.left[i] } else { c.left[i - 73u64] }
         assert close(w.left[i].to_f64(), got.to_f64(), 1e-6)
     }
+}
+
+test "native-eq-slope-numeric-response-and-automation" {
+    let hp12 = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":12}", 48000)
+    let hp24 = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":24}", 48000)
+    let hp_str = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":\"24\"}", 48000)
+    let e_hp12 = eq_energy(mut hp12, 250.0, 2048)
+    let e_hp24 = eq_energy(mut hp24, 250.0, 2048)
+    let e_hp_str = eq_energy(mut hp_str, 250.0, 2048)
+    assert e_hp24 < e_hp12 * 0.25
+    assert close(e_hp_str, e_hp12, e_hp12 * 1e-6)
+
+    let lp12 = ok_device("stock.eq", "{\"lpHz\":2000,\"lpSlope\":12}", 48000)
+    let lp24 = ok_device("stock.eq", "{\"lpHz\":2000,\"lpSlope\":24}", 48000)
+    let e_lp12 = eq_energy(mut lp12, 6000.0, 2048)
+    let e_lp24 = eq_energy(mut lp24, 6000.0, 2048)
+    assert e_lp24 < e_lp12 * 0.25
+
+    let hp_a = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":12}", 48000)
+    let hp_ev12 = Vec.with_capacity<signal.Automation>(1)
+    hp_ev12.push(signal.Automation { offset: 0, parameter: "hpSlope", value: 12.0 })
+    let e_hp_ev12 = eq_energy_events(mut hp_a, 250.0, 2048, move hp_ev12)
+    assert close(e_hp_ev12, e_hp12, e_hp12 * 1e-6)
+    let hp_b = ok_device("stock.eq", "{\"hpHz\":1000,\"hpSlope\":12}", 48000)
+    let hp_ev24 = Vec.with_capacity<signal.Automation>(1)
+    hp_ev24.push(signal.Automation { offset: 0, parameter: "hpSlope", value: 24.0 })
+    let e_hp_ev24 = eq_energy_events(mut hp_b, 250.0, 2048, move hp_ev24)
+    assert e_hp_ev24 < e_hp12 * 0.25
+
+    let lp_a = ok_device("stock.eq", "{\"lpHz\":2000,\"lpSlope\":24}", 48000)
+    let lp_ev12 = Vec.with_capacity<signal.Automation>(1)
+    lp_ev12.push(signal.Automation { offset: 0, parameter: "lpSlope", value: 12.0 })
+    let e_lp_ev12 = eq_energy_events(mut lp_a, 6000.0, 2048, move lp_ev12)
+    assert e_lp_ev12 > e_lp24 * 4.0
+    let lp_b = ok_device("stock.eq", "{\"lpHz\":2000,\"lpSlope\":12}", 48000)
+    let lp_ev24 = Vec.with_capacity<signal.Automation>(1)
+    lp_ev24.push(signal.Automation { offset: 0, parameter: "lpSlope", value: 24.0 })
+    let e_lp_ev24 = eq_energy_events(mut lp_b, 6000.0, 2048, move lp_ev24)
+    assert e_lp_ev24 < e_lp12 * 0.25
+
+    let band12 = ok_device("stock.eq", "{\"band1Type\":\"lp\",\"band1Hz\":2000,\"band1Slope\":\"12\"}", 48000)
+    let band24 = ok_device("stock.eq", "{\"band1Type\":\"lp\",\"band1Hz\":2000,\"band1Slope\":\"24\"}", 48000)
+    let band_num = ok_device("stock.eq", "{\"band1Type\":\"lp\",\"band1Hz\":2000,\"band1Slope\":24}", 48000)
+    let e_b12 = eq_energy(mut band12, 6000.0, 2048)
+    let e_b24 = eq_energy(mut band24, 6000.0, 2048)
+    let e_bnum = eq_energy(mut band_num, 6000.0, 2048)
+    assert e_b24 < e_b12 * 0.25
+    assert close(e_bnum, e_b12, e_b12 * 1e-6)
+}
+
+test "native-eq-linear-unchanged-events-keep-delay-history" {
+    let params = "{\"phaseMode\":\"linear\",\"hpSlope\":24,\"bellGainDb\":6,\"bellHz\":1000,\"bellQ\":1,\"band1Type\":\"bell\",\"band1Hz\":2000,\"band1GainDb\":3,\"band1Q\":1.2,\"band1DynThresholdDb\":-30,\"band1DynRangeDb\":6,\"band1DynAttackMs\":10,\"band1DynReleaseMs\":120,\"band1DynSidechain\":false}"
+    let d_ref = ok_device("stock.eq", params, 48000)
+    let d_ev = ok_device("stock.eq", params, 48000)
+    assert latency(d_ref) == 1536
+    let first_ref = signal.silence(600)
+    first_ref.left[0] = 1.0
+    first_ref.right[0] = -0.5
+    let first_ev = signal.silence(600)
+    first_ev.left[0] = 1.0
+    first_ev.right[0] = -0.5
+    must(process(mut d_ref, mut first_ref, signal.Context {}))
+    must(process(mut d_ev, mut first_ev, signal.Context {}))
+    let both = Vec.with_capacity<signal.Automation>(10)
+    both.push(signal.Automation { offset: 300, parameter: "bellGainDb", value: 6.0 })
+    both.push(signal.Automation { offset: 300, parameter: "bellHz", value: 1000.0 })
+    both.push(signal.Automation { offset: 300, parameter: "hpSlope", value: 24.0 })
+    both.push(signal.Automation { offset: 300, parameter: "lpSlope", value: 12.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1GainDb", value: 3.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynThresholdDb", value: -30.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynRangeDb", value: 6.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynAttackMs", value: 10.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynReleaseMs", value: 120.0 })
+    both.push(signal.Automation { offset: 300, parameter: "band1DynSidechain", value: 0.0 })
+    let second_ref = signal.silence(1024)
+    let second_ev = signal.silence(1024)
+    second_ref.left[50] = 0.25
+    second_ref.right[50] = -0.25
+    second_ev.left[50] = 0.25
+    second_ev.right[50] = -0.25
+    must(process(mut d_ref, mut second_ref, signal.Context {}))
+    must(process(mut d_ev, mut second_ev, signal.Context { events: both }))
+    for i in 0..1024u64 {
+        assert close(second_ev.left[i].to_f64(), second_ref.left[i].to_f64(), 1e-7)
+        assert close(second_ev.right[i].to_f64(), second_ref.right[i].to_f64(), 1e-7)
+    }
+}
+
+test "native-tape-fixed-latency-hint-and-set-param" {
+    let fixed = ok_device("stock.tape", "{\"wowDepthMs\":2,\"wowRateHz\":0.05,\"toneHz\":20000}", 48000)
+    assert latency(fixed) == 192
+    must(set_param(mut fixed, "wowDepthMs", 4.0))
+    assert latency(fixed) == 192
+    let b = signal.silence(340)
+    b.left[0] = 1.0
+    b.right[0] = 1.0
+    must(process(mut fixed, mut b, signal.Context {}))
+    let mut_pk = 0.0
+    let mut_at = 0u64
+    for i in 0..340u64 {
+        let v = std.f64.abs(b.left[i].to_f64())
+        if v > mut_pk { mut_pk = v; mut_at = i }
+    }
+    assert mut_at >= 190u64 && mut_at <= 194u64
+    assert mut_pk > 0.5
+
+    let planned = ok_planned("stock.tape", "{\"wowRateHz\":0.05}", 48000, 9.0)
+    assert latency(planned) == 432
+    must(set_param(mut planned, "wowDepthMs", 3.0))
+    assert latency(planned) == 432
+    let p = signal.silence(512)
+    p.left[0] = 1.0
+    p.right[0] = 1.0
+    must(process(mut planned, mut p, signal.Context {}))
+    let mut_pk2 = 0.0
+    let mut_at2 = 0u64
+    for i in 0..512u64 {
+        let v = std.f64.abs(p.left[i].to_f64())
+        if v > mut_pk2 { mut_pk2 = v; mut_at2 = i }
+    }
+    assert mut_at2 >= 430u64 && mut_at2 <= 434u64
+    assert mut_pk2 > 0.5
+
+    let base_json = std.json.Value.parse("{}") ?? .Null
+    assert open_with_latency("stock.tape", base_json, 48000, -1.0).is_err()
+    assert open_with_latency("stock.tape", base_json, 48000, std.f64.NAN).is_err()
+    assert set_param(mut fixed, "wowDepthMs", std.f64.INFINITY).is_err()
+    assert set_param(mut fixed, "notAParam", 1.0).is_err()
+    let g = ok_device("stock.gain", "{}", 48000)
+    assert set_param(mut g, "trimDb", 6.0).is_ok()
+    assert set_param(mut g, "trimDb", std.f64.NAN).is_err()
 }

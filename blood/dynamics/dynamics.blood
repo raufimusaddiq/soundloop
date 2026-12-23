@@ -36,9 +36,12 @@ priv fn round_u64(x: f64) -> u64 {
     if !(r > 0.0) { 0u64 } else if r > 1000000000000.0 { 1000000000000u64 } else { r.to_u64() }
 }
 
-priv fn param_num(params: std.json.Value, key: str, fallback: f64) -> f64 {
+priv fn param_num(params: std.json.Value, key: str, lo: f64, hi: f64, fallback: f64) -> f64 {
     match params.get_view(key) {
-        .Some(v) => v.as_f64() ?? fallback,
+        .Some(v) => match v.as_f64() {
+            .Some(n) => if std.f64.is_finite(n) && n >= lo && n <= hi { n } else { fallback },
+            .None => fallback,
+        },
         .None => fallback,
     }
 }
@@ -46,10 +49,7 @@ priv fn param_bool(params: std.json.Value, key: str, fallback: bool) -> bool {
     match params.get_view(key) {
         .Some(v) => match v.as_bool() {
             .Some(b) => b,
-            .None => match v.as_f64() {
-                .Some(n) => n != 0.0,
-                .None => fallback,
-            },
+            .None => fallback,
         },
         .None => fallback,
     }
@@ -90,6 +90,11 @@ priv struct Cfg {
     l_bound: f64,
     m_nb: u64,
     m_mix: f64,
+    m_low_ctrl: f64,
+    m_mid_ctrl: f64,
+    m_high_ctrl: f64,
+    d_hz: f64,
+    d_q: f64,
     d_thr: f64,
     d_ratio: f64,
     d_max_red: f64,
@@ -147,7 +152,8 @@ priv fn zero_cfg() -> Cfg {
         g_thr: -40.0, g_atk: 1.0, g_rel: 1.0, g_hold: 0u64, g_closed: 0.0,
         l_in_g: 1.0, l_ceiling: 1.0, l_ceiling_param: -1.0, l_rel: 1.0, l_atk: 1.0,
         l_look: 0u64, l_latency: 0u64, l_size: 80u64, l_dq_cap: 128u64, l_bound: 1.0,
-        m_nb: 3u64, m_mix: 1.0,
+        m_nb: 3u64, m_mix: 1.0, m_low_ctrl: 150.0, m_mid_ctrl: 1000.0, m_high_ctrl: 5000.0,
+        d_hz: 6500.0, d_q: 2.0,
         d_thr: -30.0, d_ratio: 4.0, d_max_red: 12.0, d_atk: 1.0, d_rel: 1.0,
         d_listen: false, d_wide: false,
         t_atk_db: 0.0, t_sus_db: 0.0, t_out: 1.0, t_mix: 1.0,
@@ -247,6 +253,31 @@ priv fn mb_ap_slot(i: u64, j: u64) -> u64 {
     else { 5u64 }
 }
 priv fn mb_lr_base(c: u64, slot: u64) -> u64 { (c * 6u64 + slot) * LR4_STRIDE }
+priv fn mb_configure(mut buf: Vec<f64>, sr: f64, nb: u64, low: f64, mid: f64, high: f64) {
+    let xs0 = clamp(low, 20.0, sr * 0.45)
+    let xs1: f64 = 0.0
+    let xs2: f64 = 0.0
+    if nb == 4u64 {
+        xs1 = clamp(mid, xs0 * 1.2, sr * 0.45)
+        xs2 = clamp(high, xs1 * 1.2, sr * 0.45)
+    } else {
+        xs1 = clamp(high, xs0 * 1.2, sr * 0.45)
+        xs2 = sr * 0.45
+    }
+    let nxc = nb - 1u64
+    for c in 0..2u64 {
+        lr4_set(mut buf, mb_lr_base(c, 0u64), xs0, sr)
+        if nxc >= 2u64 {
+            lr4_set(mut buf, mb_lr_base(c, 1u64), xs1, sr)
+            lr4_set(mut buf, mb_lr_base(c, 3u64), xs1, sr)
+        }
+        if nxc >= 3u64 {
+            lr4_set(mut buf, mb_lr_base(c, 2u64), xs2, sr)
+            lr4_set(mut buf, mb_lr_base(c, 4u64), xs2, sr)
+            lr4_set(mut buf, mb_lr_base(c, 5u64), xs2, sr)
+        }
+    }
+}
 
 priv fn lim_centred_peak(
     mut buf: Vec<f64>,
@@ -303,33 +334,31 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
     let k: u8 = 0u8
     if kind == "stock.compressor" {
         k = COMP
-        cfg.c_thr = param_num(params, "thresholdDbfs", -18.0)
-        let rr = param_num(params, "ratio", 4.0)
-        cfg.c_ratio = if rr < 1.0 { 1.0 } else { rr }
-        let kn = param_num(params, "kneeDb", 0.0)
-        cfg.c_knee = if kn < 0.0 { 0.0 } else { kn }
-        cfg.c_makeup = db(param_num(params, "makeupDb", 0.0))
-        cfg.c_mix = clamp(param_num(params, "mix", 1.0), 0.0, 1.0)
-        let hp = param_num(params, "detectorHpHz", 0.0)
+        cfg.c_thr = param_num(params, "thresholdDbfs", -60.0, 0.0, -18.0)
+        cfg.c_ratio = param_num(params, "ratio", 1.0, 20.0, 4.0)
+        cfg.c_knee = param_num(params, "kneeDb", 0.0, 24.0, 0.0)
+        cfg.c_makeup = db(param_num(params, "makeupDb", -24.0, 24.0, 0.0))
+        cfg.c_mix = param_num(params, "mix", 0.0, 1.0, 1.0)
+        let hp = param_num(params, "detectorHpHz", 0.0, 2000.0, 0.0)
         cfg.c_dk = if hp > 0.0 { 1.0 - std.f64.exp((-2.0 * std.f64.PI * hp) / sr) } else { 0.0 }
-        cfg.c_atk = coef(param_num(params, "attackMs", 10.0), sr)
-        cfg.c_rel = coef(param_num(params, "releaseMs", 120.0), sr)
+        cfg.c_atk = coef(param_num(params, "attackMs", 0.0, 200.0, 10.0), sr)
+        cfg.c_rel = coef(param_num(params, "releaseMs", 1.0, 2000.0, 120.0), sr)
     } else if kind == "stock.gate" {
         k = GATE
-        cfg.g_thr = param_num(params, "thresholdDbfs", -40.0)
-        cfg.g_atk = coef(param_num(params, "attackMs", 1.0), sr)
-        cfg.g_rel = coef(param_num(params, "releaseMs", 100.0), sr)
-        let hold_ms = param_num(params, "holdMs", 50.0)
-        cfg.g_hold = round_u64(max_f64(0.0, (hold_ms * sr) / 1000.0))
+        cfg.g_thr = param_num(params, "thresholdDbfs", -60.0, 0.0, -40.0)
+        cfg.g_atk = coef(param_num(params, "attackMs", 0.0, 200.0, 1.0), sr)
+        cfg.g_rel = coef(param_num(params, "releaseMs", 1.0, 2000.0, 100.0), sr)
+        let hold_ms = param_num(params, "holdMs", 0.0, 1000.0, 50.0)
+        cfg.g_hold = round_u64((hold_ms * sr) / 1000.0)
         if cfg.g_hold > MAX_HOLD_FRAMES { cfg.g_hold = MAX_HOLD_FRAMES }
-        cfg.g_closed = db(clamp(param_num(params, "rangeDb", -80.0), -100.0, 0.0))
+        cfg.g_closed = db(param_num(params, "rangeDb", -100.0, 0.0, -80.0))
     } else if kind == "stock.limiter" {
         k = LIMITER
-        cfg.l_in_g = db(param_num(params, "inputGainDb", 0.0))
-        cfg.l_ceiling_param = param_num(params, "ceilingDbtp", -1.0)
+        cfg.l_in_g = db(param_num(params, "inputGainDb", -24.0, 24.0, 0.0))
+        cfg.l_ceiling_param = param_num(params, "ceilingDbtp", -12.0, 0.0, -1.0)
         cfg.l_ceiling = db(cfg.l_ceiling_param - 0.03)
-        cfg.l_rel = coef(param_num(params, "releaseMs", 100.0), sr)
-        let la_ms = param_num(params, "lookaheadMs", 4.0)
+        cfg.l_rel = coef(param_num(params, "releaseMs", 10.0, 1000.0, 100.0), sr)
+        let la_ms = param_num(params, "lookaheadMs", 0.0, 10.0, 4.0)
         let max_look = round_u64(js_round((10.0 * sr) / 1000.0))
         let l_round = js_round((la_ms * sr) / 1000.0)
         let l_clamped = clamp(l_round, 0.0, max_look.to_f64())
@@ -384,41 +413,21 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
     } else if kind == "stock.multiband" {
         k = MULTIBAND
         cfg.m_nb = if param_is(params, "bands", "4") { 4u64 } else { 3u64 }
-        cfg.m_mix = clamp(param_num(params, "mix", 1.0), 0.0, 1.0)
+        cfg.m_mix = param_num(params, "mix", 0.0, 1.0, 1.0)
+        cfg.m_low_ctrl = param_num(params, "lowHz", 20.0, 2000.0, 150.0)
+        cfg.m_mid_ctrl = param_num(params, "midHz", 100.0, 8000.0, 1000.0)
+        cfg.m_high_ctrl = param_num(params, "highHz", 500.0, 20000.0, 5000.0)
         buf = Vec.filled(MB_BUF_LEN, 0.0)
-        let xs0 = clamp(param_num(params, "lowHz", 150.0), 20.0, sr * 0.45)
-        let xs1: f64 = 0.0
-        let xs2: f64 = 0.0
-        if cfg.m_nb == 4u64 {
-            xs1 = clamp(param_num(params, "midHz", 1000.0), xs0 * 1.2, sr * 0.45)
-            xs2 = clamp(param_num(params, "highHz", 5000.0), xs1 * 1.2, sr * 0.45)
-        } else {
-            xs1 = clamp(param_num(params, "highHz", 5000.0), xs0 * 1.2, sr * 0.45)
-            xs2 = sr * 0.45
-        }
-        let nxc = cfg.m_nb - 1u64
-        for c in 0..2u64 {
-            lr4_set(mut buf, mb_lr_base(c, 0u64), xs0, sr)
-            if nxc >= 2u64 {
-                lr4_set(mut buf, mb_lr_base(c, 1u64), xs1, sr)
-                lr4_set(mut buf, mb_lr_base(c, 3u64), xs1, sr)
-            }
-            if nxc >= 3u64 {
-                lr4_set(mut buf, mb_lr_base(c, 2u64), xs2, sr)
-                lr4_set(mut buf, mb_lr_base(c, 4u64), xs2, sr)
-                lr4_set(mut buf, mb_lr_base(c, 5u64), xs2, sr)
-            }
-        }
+        mb_configure(mut buf, sr, cfg.m_nb, cfg.m_low_ctrl, cfg.m_mid_ctrl, cfg.m_high_ctrl)
         for i in 0..4u64 {
             let base = MB_BAND + i * 8u64
             if i < cfg.m_nb {
                 let bn = i + 1u64
-                let thr = param_num(params, "band${bn}ThresholdDb", -24.0)
-                let ratio_raw = param_num(params, "band${bn}Ratio", 2.0)
-                let ratio = if ratio_raw < 1.0 { 1.0 } else { ratio_raw }
-                let atk_c = coef(param_num(params, "band${bn}AttackMs", 20.0), sr)
-                let rel_c = coef(param_num(params, "band${bn}ReleaseMs", 150.0), sr)
-                let makeup = db(param_num(params, "band${bn}MakeupDb", 0.0))
+                let thr = param_num(params, "band${bn}ThresholdDb", -60.0, 0.0, -24.0)
+                let ratio = param_num(params, "band${bn}Ratio", 1.0, 20.0, 2.0)
+                let atk_c = coef(param_num(params, "band${bn}AttackMs", 0.0, 200.0, 20.0), sr)
+                let rel_c = coef(param_num(params, "band${bn}ReleaseMs", 1.0, 2000.0, 150.0), sr)
+                let makeup = db(param_num(params, "band${bn}MakeupDb", -24.0, 24.0, 0.0))
                 let bypass = param_bool(params, "band${bn}Bypass", false)
                 buf[base] = thr
                 buf[base + 1u64] = ratio
@@ -433,31 +442,30 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
     } else if kind == "stock.deesser" {
         k = DEESSER
         buf = Vec.filled(18u64, 0.0)
-        let hz = clamp(param_num(params, "freqHz", 6500.0), 3000.0, sr * 0.45)
-        let q = clamp(param_num(params, "bandwidthQ", 2.0), 0.3, 10.0)
-        biq_set_kind(mut buf, 0u64, 2u8, hz, q, sr)
-        biq_set_kind(mut buf, 9u64, 2u8, hz, q, sr)
-        cfg.d_thr = param_num(params, "thresholdDb", -30.0)
-        let rr = param_num(params, "ratio", 4.0)
-        cfg.d_ratio = if rr < 1.0 { 1.0 } else { rr }
-        cfg.d_max_red = clamp(param_num(params, "maxReductionDb", 12.0), 0.0, 24.0)
-        cfg.d_atk = coef(param_num(params, "attackMs", 0.5), sr)
-        cfg.d_rel = coef(param_num(params, "releaseMs", 40.0), sr)
+        cfg.d_hz = param_num(params, "freqHz", 3000.0, 12000.0, 6500.0)
+        cfg.d_q = param_num(params, "bandwidthQ", 0.3, 10.0, 2.0)
+        biq_set_kind(mut buf, 0u64, 2u8, clamp(cfg.d_hz, 3000.0, sr * 0.45), cfg.d_q, sr)
+        biq_set_kind(mut buf, 9u64, 2u8, clamp(cfg.d_hz, 3000.0, sr * 0.45), cfg.d_q, sr)
+        cfg.d_thr = param_num(params, "thresholdDb", -60.0, 0.0, -30.0)
+        cfg.d_ratio = param_num(params, "ratio", 1.0, 20.0, 4.0)
+        cfg.d_max_red = param_num(params, "maxReductionDb", 0.0, 24.0, 12.0)
+        cfg.d_atk = coef(param_num(params, "attackMs", 0.05, 50.0, 0.5), sr)
+        cfg.d_rel = coef(param_num(params, "releaseMs", 1.0, 500.0, 40.0), sr)
         cfg.d_listen = param_bool(params, "listen", false)
         cfg.d_wide = param_is(params, "mode", "wide")
     } else if kind == "stock.transient" {
         k = TRANSIENT
-        let a_ms = param_num(params, "attackMs", 10.0)
-        let r_ms = param_num(params, "releaseMs", 150.0)
+        let a_ms = param_num(params, "attackMs", 0.5, 50.0, 10.0)
+        let r_ms = param_num(params, "releaseMs", 10.0, 1000.0, 150.0)
         cfg.t_fa = coef(max_f64(0.02, a_ms / 10.0), sr)
         cfg.t_fr = coef(max_f64(0.2, r_ms / 10.0), sr)
         cfg.t_sa = coef(a_ms, sr)
         cfg.t_srel = coef(r_ms, sr)
         cfg.t_sm = coef(0.5, sr)
-        cfg.t_atk_db = param_num(params, "attackDb", 0.0)
-        cfg.t_sus_db = param_num(params, "sustainDb", 0.0)
-        cfg.t_out = db(param_num(params, "outputGainDb", 0.0))
-        cfg.t_mix = clamp(param_num(params, "mix", 1.0), 0.0, 1.0)
+        cfg.t_atk_db = param_num(params, "attackDb", -12.0, 12.0, 0.0)
+        cfg.t_sus_db = param_num(params, "sustainDb", -12.0, 12.0, 0.0)
+        cfg.t_out = db(param_num(params, "outputGainDb", -24.0, 24.0, 0.0))
+        cfg.t_mix = param_num(params, "mix", 0.0, 1.0, 1.0)
     } else {
         return .Err("UNSUPPORTED: dynamics device ${kind}")
     }
@@ -840,6 +848,217 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
     if d.kind == MULTIBAND { return multiband_process(mut d, mut block, ctx) }
     if d.kind == DEESSER { return deesser_process(mut d, mut block, ctx) }
     if d.kind == TRANSIENT { return transient_process(mut d, mut block, ctx) }
+    .Err("UNSUPPORTED: unknown dynamics device")
+}
+
+priv fn check_range(name: str, value: f64, lo: f64, hi: f64) -> Result<(), str> {
+    if !std.f64.is_finite(value) {
+        return .Err("INVALID_INPUT: ${name} must be a finite number")
+    }
+    if value < lo || value > hi {
+        return .Err("INVALID_INPUT: ${name} out of range")
+    }
+    .Ok(())
+}
+priv fn check_unit(name: str, value: f64) -> Result<(), str> {
+    if !std.f64.is_finite(value) || (value != 0.0 && value != 1.0) {
+        return .Err("INVALID_INPUT: ${name} must be 0 or 1")
+    }
+    .Ok(())
+}
+
+pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    let sr = d.rate.to_f64()
+    if d.kind == COMP {
+        if name == "thresholdDbfs" {
+            check_range(name, value, -60.0, 0.0)?
+            d.cfg.c_thr = value
+        } else if name == "ratio" {
+            check_range(name, value, 1.0, 20.0)?
+            d.cfg.c_ratio = value
+        } else if name == "kneeDb" {
+            check_range(name, value, 0.0, 24.0)?
+            d.cfg.c_knee = value
+        } else if name == "attackMs" {
+            check_range(name, value, 0.0, 200.0)?
+            d.cfg.c_atk = coef(value, sr)
+        } else if name == "releaseMs" {
+            check_range(name, value, 1.0, 2000.0)?
+            d.cfg.c_rel = coef(value, sr)
+        } else if name == "makeupDb" {
+            check_range(name, value, -24.0, 24.0)?
+            d.cfg.c_makeup = db(value)
+        } else if name == "detectorHpHz" {
+            check_range(name, value, 0.0, 2000.0)?
+            d.cfg.c_dk = if value > 0.0 { 1.0 - std.f64.exp((-2.0 * std.f64.PI * value) / sr) } else { 0.0 }
+        } else if name == "mix" {
+            check_range(name, value, 0.0, 1.0)?
+            d.cfg.c_mix = value
+        } else {
+            return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.compressor")
+        }
+        return .Ok(())
+    }
+    if d.kind == GATE {
+        if name == "thresholdDbfs" {
+            check_range(name, value, -60.0, 0.0)?
+            d.cfg.g_thr = value
+        } else if name == "attackMs" {
+            check_range(name, value, 0.0, 200.0)?
+            d.cfg.g_atk = coef(value, sr)
+        } else if name == "holdMs" {
+            check_range(name, value, 0.0, 1000.0)?
+            let frames = round_u64((value * sr) / 1000.0)
+            d.cfg.g_hold = if frames > MAX_HOLD_FRAMES { MAX_HOLD_FRAMES } else { frames }
+        } else if name == "releaseMs" {
+            check_range(name, value, 1.0, 2000.0)?
+            d.cfg.g_rel = coef(value, sr)
+        } else if name == "rangeDb" {
+            check_range(name, value, -100.0, 0.0)?
+            d.cfg.g_closed = db(value)
+        } else {
+            return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.gate")
+        }
+        return .Ok(())
+    }
+    if d.kind == LIMITER {
+        if name == "lookaheadMs" {
+            return .Err("UNSUPPORTED: parameter lookaheadMs changes latency")
+        } else if name == "inputGainDb" {
+            check_range(name, value, -24.0, 24.0)?
+            d.cfg.l_in_g = db(value)
+        } else if name == "ceilingDbtp" {
+            check_range(name, value, -12.0, 0.0)?
+            d.cfg.l_ceiling_param = value
+            d.cfg.l_ceiling = db(value - 0.03)
+        } else if name == "releaseMs" {
+            check_range(name, value, 10.0, 1000.0)?
+            d.cfg.l_rel = coef(value, sr)
+        } else {
+            return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.limiter")
+        }
+        return .Ok(())
+    }
+    if d.kind == MULTIBAND {
+        if name == "bands" {
+            return .Err("UNSUPPORTED: parameter bands changes topology")
+        } else if name == "lowHz" {
+            check_range(name, value, 20.0, 2000.0)?
+            d.cfg.m_low_ctrl = value
+            mb_configure(mut d.buf, sr, d.cfg.m_nb, d.cfg.m_low_ctrl, d.cfg.m_mid_ctrl, d.cfg.m_high_ctrl)
+        } else if name == "midHz" {
+            if d.cfg.m_nb != 4u64 {
+                return .Err("UNSUPPORTED: parameter midHz requires 4 bands")
+            }
+            check_range(name, value, 100.0, 8000.0)?
+            d.cfg.m_mid_ctrl = value
+            mb_configure(mut d.buf, sr, d.cfg.m_nb, d.cfg.m_low_ctrl, d.cfg.m_mid_ctrl, d.cfg.m_high_ctrl)
+        } else if name == "highHz" {
+            check_range(name, value, 500.0, 20000.0)?
+            d.cfg.m_high_ctrl = value
+            mb_configure(mut d.buf, sr, d.cfg.m_nb, d.cfg.m_low_ctrl, d.cfg.m_mid_ctrl, d.cfg.m_high_ctrl)
+        } else if name == "mix" {
+            check_range(name, value, 0.0, 1.0)?
+            d.cfg.m_mix = value
+        } else {
+            for i in 0..4u64 {
+                let bn = i + 1u64
+                if name == "band${bn}ThresholdDb" || name == "band${bn}Ratio" || name == "band${bn}AttackMs" || name == "band${bn}ReleaseMs" || name == "band${bn}MakeupDb" || name == "band${bn}Bypass" {
+                    if i >= d.cfg.m_nb {
+                        return .Err("UNSUPPORTED: parameter ${name} is not active for this band count")
+                    }
+                    let base = MB_BAND + i * 8u64
+                    if name == "band${bn}ThresholdDb" {
+                        check_range(name, value, -60.0, 0.0)?
+                        d.buf[base] = value
+                    } else if name == "band${bn}Ratio" {
+                        check_range(name, value, 1.0, 20.0)?
+                        d.buf[base + 1u64] = value
+                    } else if name == "band${bn}AttackMs" {
+                        check_range(name, value, 0.0, 200.0)?
+                        d.buf[base + 2u64] = coef(value, sr)
+                    } else if name == "band${bn}ReleaseMs" {
+                        check_range(name, value, 1.0, 2000.0)?
+                        d.buf[base + 3u64] = coef(value, sr)
+                    } else if name == "band${bn}MakeupDb" {
+                        check_range(name, value, -24.0, 24.0)?
+                        d.buf[base + 4u64] = db(value)
+                    } else {
+                        check_unit(name, value)?
+                        d.buf[base + 5u64] = if value == 1.0 { 0.0 } else { 1.0 }
+                    }
+                    return .Ok(())
+                }
+            }
+            return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.multiband")
+        }
+        return .Ok(())
+    }
+    if d.kind == DEESSER {
+        if name == "mode" {
+            check_unit(name, value)?
+            d.cfg.d_wide = value == 1.0
+        } else if name == "freqHz" {
+            check_range(name, value, 3000.0, 12000.0)?
+            d.cfg.d_hz = value
+            let hz = clamp(value, 3000.0, sr * 0.45)
+            biq_set_kind(mut d.buf, 0u64, 2u8, hz, d.cfg.d_q, sr)
+            biq_set_kind(mut d.buf, 9u64, 2u8, hz, d.cfg.d_q, sr)
+        } else if name == "bandwidthQ" {
+            check_range(name, value, 0.3, 10.0)?
+            d.cfg.d_q = value
+            let hz = clamp(d.cfg.d_hz, 3000.0, sr * 0.45)
+            biq_set_kind(mut d.buf, 0u64, 2u8, hz, value, sr)
+            biq_set_kind(mut d.buf, 9u64, 2u8, hz, value, sr)
+        } else if name == "thresholdDb" {
+            check_range(name, value, -60.0, 0.0)?
+            d.cfg.d_thr = value
+        } else if name == "ratio" {
+            check_range(name, value, 1.0, 20.0)?
+            d.cfg.d_ratio = value
+        } else if name == "maxReductionDb" {
+            check_range(name, value, 0.0, 24.0)?
+            d.cfg.d_max_red = value
+        } else if name == "attackMs" {
+            check_range(name, value, 0.05, 50.0)?
+            d.cfg.d_atk = coef(value, sr)
+        } else if name == "releaseMs" {
+            check_range(name, value, 1.0, 500.0)?
+            d.cfg.d_rel = coef(value, sr)
+        } else if name == "listen" {
+            check_unit(name, value)?
+            d.cfg.d_listen = value == 1.0
+        } else {
+            return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.deesser")
+        }
+        return .Ok(())
+    }
+    if d.kind == TRANSIENT {
+        if name == "attackDb" {
+            check_range(name, value, -12.0, 12.0)?
+            d.cfg.t_atk_db = value
+        } else if name == "sustainDb" {
+            check_range(name, value, -12.0, 12.0)?
+            d.cfg.t_sus_db = value
+        } else if name == "attackMs" {
+            check_range(name, value, 0.5, 50.0)?
+            d.cfg.t_fa = coef(max_f64(0.02, value / 10.0), sr)
+            d.cfg.t_sa = coef(value, sr)
+        } else if name == "releaseMs" {
+            check_range(name, value, 10.0, 1000.0)?
+            d.cfg.t_fr = coef(max_f64(0.2, value / 10.0), sr)
+            d.cfg.t_srel = coef(value, sr)
+        } else if name == "outputGainDb" {
+            check_range(name, value, -24.0, 24.0)?
+            d.cfg.t_out = db(value)
+        } else if name == "mix" {
+            check_range(name, value, 0.0, 1.0)?
+            d.cfg.t_mix = value
+        } else {
+            return .Err("UNSUPPORTED: parameter ${name} is not supported by stock.transient")
+        }
+        return .Ok(())
+    }
     .Err("UNSUPPORTED: unknown dynamics device")
 }
 

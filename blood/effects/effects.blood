@@ -246,6 +246,17 @@ priv fn drive_sat(x: f64, drive: f64, norm: f64, drive_db: f64) -> f64 {
 }
 
 pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    open_impl(kind, params, rate, .None)
+}
+
+pub fn open_with_latency(kind: str, params: std.json.Value, rate: u64, max_latency_ms: f64) -> Result<Device, str> {
+    if !std.f64.is_finite(max_latency_ms) || max_latency_ms < 0.0 {
+        return .Err("INVALID_INPUT: max latency must be a finite non-negative number")
+    }
+    open_impl(kind, params, rate, .Some(max_latency_ms))
+}
+
+priv fn open_impl(kind: str, params: std.json.Value, rate: u64, max_latency_ms: Option<f64>) -> Result<Device, str> {
     if rate == 0 { return .Err("INVALID_INPUT: sample rate must be positive") }
     let k = if kind == "stock.gain" { 1u8 }
         else if kind == "stock.eq" { 2u8 }
@@ -304,7 +315,7 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
         return .Ok(sat_open(params, rate))
     }
     if k == 4 {
-        return .Ok(tape_open(params, rate))
+        return .Ok(tape_open(params, rate, max_latency_ms))
     }
     if k == 2 {
         return .Ok(eq_open(params, rate))
@@ -558,6 +569,10 @@ priv fn apply_param(mut d: Device, param: str, value: f64) -> Result<(), str> {
     .Err("UNSUPPORTED: device not implemented")
 }
 
+pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    apply_param(mut d, name, value)
+}
+
 pub fn reset(mut d: Device) {
     if d.kind == 1 {
         d.st[0] = 0.0
@@ -599,11 +614,8 @@ pub fn reset(mut d: Device) {
 }
 
 pub fn latency(d: Device) -> u64 {
-    if d.kind == 6 { d.flags }
-    else if d.kind == 4 {
-        let sr = d.rate.to_f64()
-        js_round(tape_latency_ms(d) * sr / 1000.0).to_u64()
-    } else if d.kind == 2 {
+    if d.kind == 6 || d.kind == 4 { d.flags }
+    else if d.kind == 2 {
         d.flags >> 8
     } else { 0 }
 }
@@ -807,7 +819,7 @@ priv fn sat_process_range(mut d: Device, mut block: signal.Block, from: u64, to:
     d.st[22] = mut_w.to_f64()
 }
 
-priv fn tape_open(params: std.json.Value, rate: u64) -> Device {
+priv fn tape_open(params: std.json.Value, rate: u64, max_latency_ms: Option<f64>) -> Device {
     let p = Vec.with_capacity<f64>(7)
     p.push(resolve_num(params, "driveDb", 0.0, 0.0, 36.0))
     p.push(resolve_num(params, "wowDepthMs", 0.0, 0.0, 10.0))
@@ -816,6 +828,13 @@ priv fn tape_open(params: std.json.Value, rate: u64) -> Device {
     p.push(resolve_num(params, "flutterRateHz", 8.0, 1.0, 20.0))
     p.push(resolve_num(params, "hissLevel", 0.0, 0.0, 1.0))
     p.push(resolve_num(params, "toneHz", 20000.0, 500.0, 20000.0))
+    let depth = p[1] + p[3]
+    let computed_ms = if depth != 0.0 || p[0] != 0.0 || p[5] != 0.0 { 2.0 + depth } else { 0.0 }
+    let fixed_ms = match max_latency_ms {
+        .Some(v) => if v > computed_ms { v } else { computed_ms }
+        .None => computed_ms
+    }
+    let frames = js_round(fixed_ms * rate.to_f64() / 1000.0).to_u64()
     let size = std.f64.ceil((32.0 * rate.to_f64()) / 1000.0).to_u64() + 8
     let dl = Vec.with_capacity<f32>(size)
     let dr = Vec.with_capacity<f32>(size)
@@ -826,12 +845,7 @@ priv fn tape_open(params: std.json.Value, rate: u64) -> Device {
     let st = zeros(7)
     st[5] = 19088743.0
     st[6] = 2309737967.0
-    Device { kind: 4, rate: rate, p: p, st: st, dl: dl, dr: dr, fir: [], flags: 0 }
-}
-
-priv fn tape_latency_ms(d: Device) -> f64 {
-    let depth = d.p[1] + d.p[3]
-    if depth != 0.0 || d.p[0] != 0.0 || d.p[5] != 0.0 { 2.0 + depth } else { 0.0 }
+    Device { kind: 4, rate: rate, p: p, st: st, dl: dl, dr: dr, fir: [], flags: frames }
 }
 
 priv fn chorus_read(read: Vec<f32>, pos: f64, size: f64) -> f64 {
@@ -856,7 +870,7 @@ priv fn tape_process_range(mut d: Device, mut block: signal.Block, from: u64, to
     let hiss = clampf(d.p[5], 0.0, 1.0)
     let tone_hz = clampf(d.p[6], 500.0, 20000.0)
     let tk = 1.0 - std.f64.exp((-2.0 * std.f64.PI * tone_hz) / sr)
-    let base_ms = js_round(tape_latency_ms(d) * sr / 1000.0) * 1000.0 / sr
+    let base_ms = d.flags.to_f64() * 1000.0 / sr
     let idle = base_ms == 0.0
     let size = d.dl.len()
     let sizef = size.to_f64()
@@ -1055,9 +1069,9 @@ priv fn eq_open(params: std.json.Value, rate: u64) -> Device {
     let p = Vec.with_capacity<f64>(99)
     p.push(phase.to_f64())
     p.push(resolve_num(params, "hpHz", 20.0, 20.0, 20000.0))
-    p.push(resolve_choice(params, "hpSlope", ["12", "24"], 0).to_f64())
+    p.push(if resolve_num(params, "hpSlope", 12.0, 12.0, 24.0) >= 24.0 { 1.0 } else { 0.0 })
     p.push(resolve_num(params, "lpHz", 20000.0, 20.0, 20000.0))
-    p.push(resolve_choice(params, "lpSlope", ["12", "24"], 0).to_f64())
+    p.push(if resolve_num(params, "lpSlope", 12.0, 12.0, 24.0) >= 24.0 { 1.0 } else { 0.0 })
     p.push(resolve_num(params, "bellHz", 1000.0, 20.0, 20000.0))
     p.push(resolve_num(params, "bellQ", 1.0, 0.1, 10.0))
     p.push(resolve_num(params, "bellGainDb", 0.0, -24.0, 24.0))
@@ -1696,42 +1710,72 @@ priv fn eq_reset(mut d: Device) {
     }
 }
 
+priv fn eq_set(mut d: Device, idx: u64, v: f64) -> bool {
+    if d.p[idx] == v { return false }
+    d.p[idx] = v
+    true
+}
+
 priv fn eq_apply_param(mut d: Device, param: str, value: f64) -> Result<(), str> {
     if param == "phaseMode" {
         let v = clampf(js_round(value), 0.0, 1.0)
         if v != d.p[0] { return .Err("UNSUPPORTED: stock.eq phaseMode is fixed at open") }
         return .Ok(())
     }
+    let mut_changed = false
     let mut_handled = true
-    if param == "hpHz" { d.p[1] = clampf(value, 20.0, 20000.0) }
-    else if param == "hpSlope" { d.p[2] = clampf(js_round(value), 0.0, 1.0) }
-    else if param == "lpHz" { d.p[3] = clampf(value, 20.0, 20000.0) }
-    else if param == "lpSlope" { d.p[4] = clampf(js_round(value), 0.0, 1.0) }
-    else if param == "bellHz" { d.p[5] = clampf(value, 20.0, 20000.0) }
-    else if param == "bellQ" { d.p[6] = clampf(value, 0.1, 10.0) }
-    else if param == "bellGainDb" { d.p[7] = clampf(value, -24.0, 24.0) }
-    else if param == "midHz" { d.p[8] = clampf(value, 20.0, 20000.0) }
-    else if param == "midQ" { d.p[9] = clampf(value, 0.1, 10.0) }
-    else if param == "midGainDb" { d.p[10] = clampf(value, -24.0, 24.0) }
+    if param == "hpHz" { if eq_set(mut d, 1, clampf(value, 20.0, 20000.0)) { mut_changed = true } }
+    else if param == "hpSlope" { if eq_set(mut d, 2, if value >= 24.0 { 1.0 } else { 0.0 }) { mut_changed = true } }
+    else if param == "lpHz" { if eq_set(mut d, 3, clampf(value, 20.0, 20000.0)) { mut_changed = true } }
+    else if param == "lpSlope" { if eq_set(mut d, 4, if value >= 24.0 { 1.0 } else { 0.0 }) { mut_changed = true } }
+    else if param == "bellHz" { if eq_set(mut d, 5, clampf(value, 20.0, 20000.0)) { mut_changed = true } }
+    else if param == "bellQ" { if eq_set(mut d, 6, clampf(value, 0.1, 10.0)) { mut_changed = true } }
+    else if param == "bellGainDb" { if eq_set(mut d, 7, clampf(value, -24.0, 24.0)) { mut_changed = true } }
+    else if param == "midHz" { if eq_set(mut d, 8, clampf(value, 20.0, 20000.0)) { mut_changed = true } }
+    else if param == "midQ" { if eq_set(mut d, 9, clampf(value, 0.1, 10.0)) { mut_changed = true } }
+    else if param == "midGainDb" { if eq_set(mut d, 10, clampf(value, -24.0, 24.0)) { mut_changed = true } }
     else {
         mut_handled = false
         for i in 1..=8u64 {
             let pre = "band${i}"
             let base = 11 + (i - 1) * 11
-            if param == "${pre}Type" { d.p[base] = clampf(js_round(value), 0.0, 7.0); mut_handled = true }
-            else if param == "${pre}Hz" { d.p[base + 1] = clampf(value, 20.0, 20000.0); mut_handled = true }
-            else if param == "${pre}GainDb" { d.p[base + 2] = clampf(value, -24.0, 24.0); mut_handled = true }
-            else if param == "${pre}Q" { d.p[base + 3] = clampf(value, 0.1, 10.0); mut_handled = true }
-            else if param == "${pre}Slope" { d.p[base + 4] = clampf(js_round(value), 0.0, 1.0); mut_handled = true }
-            else if param == "${pre}Channel" { d.p[base + 5] = clampf(js_round(value), 0.0, 2.0); mut_handled = true }
-            else if param == "${pre}DynThresholdDb" { d.p[base + 6] = clampf(value, -80.0, 0.0); mut_handled = true }
-            else if param == "${pre}DynRangeDb" { d.p[base + 7] = clampf(value, 0.0, 24.0); mut_handled = true }
-            else if param == "${pre}DynAttackMs" { d.p[base + 8] = clampf(value, 0.1, 500.0); mut_handled = true }
-            else if param == "${pre}DynReleaseMs" { d.p[base + 9] = clampf(value, 1.0, 5000.0); mut_handled = true }
-            else if param == "${pre}DynSidechain" { d.p[base + 10] = if value != 0.0 { 1.0 } else { 0.0 }; mut_handled = true }
+            if param == "${pre}Type" {
+                mut_handled = true
+                if eq_set(mut d, base, clampf(js_round(value), 0.0, 7.0)) { mut_changed = true }
+            } else if param == "${pre}Hz" {
+                mut_handled = true
+                if eq_set(mut d, base + 1, clampf(value, 20.0, 20000.0)) { mut_changed = true }
+            } else if param == "${pre}GainDb" {
+                mut_handled = true
+                if eq_set(mut d, base + 2, clampf(value, -24.0, 24.0)) { mut_changed = true }
+            } else if param == "${pre}Q" {
+                mut_handled = true
+                if eq_set(mut d, base + 3, clampf(value, 0.1, 10.0)) { mut_changed = true }
+            } else if param == "${pre}Slope" {
+                mut_handled = true
+                if eq_set(mut d, base + 4, clampf(js_round(value), 0.0, 1.0)) { mut_changed = true }
+            } else if param == "${pre}Channel" {
+                mut_handled = true
+                if eq_set(mut d, base + 5, clampf(js_round(value), 0.0, 2.0)) { mut_changed = true }
+            } else if param == "${pre}DynThresholdDb" {
+                mut_handled = true
+                if eq_set(mut d, base + 6, clampf(value, -80.0, 0.0)) { mut_changed = true }
+            } else if param == "${pre}DynRangeDb" {
+                mut_handled = true
+                if eq_set(mut d, base + 7, clampf(value, 0.0, 24.0)) { mut_changed = true }
+            } else if param == "${pre}DynAttackMs" {
+                mut_handled = true
+                if eq_set(mut d, base + 8, clampf(value, 0.1, 500.0)) { mut_changed = true }
+            } else if param == "${pre}DynReleaseMs" {
+                mut_handled = true
+                if eq_set(mut d, base + 9, clampf(value, 1.0, 5000.0)) { mut_changed = true }
+            } else if param == "${pre}DynSidechain" {
+                mut_handled = true
+                if eq_set(mut d, base + 10, if value != 0.0 { 1.0 } else { 0.0 }) { mut_changed = true }
+            }
         }
     }
     if !mut_handled { return .Err("INVALID_INPUT: unknown parameter ${param}") }
-    d.flags = d.flags | 1u64
+    if mut_changed { d.flags = d.flags | 1u64 }
     .Ok(())
 }
