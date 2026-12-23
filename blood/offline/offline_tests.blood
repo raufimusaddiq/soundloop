@@ -46,3 +46,34 @@ test "native-offline-phase-aligned-post-fader-taps" {
         assert phase(score, rev, renderinputs.empty(), "lead", "echo", 0).is_err()
     }
 }
+
+test "native-offline-parallel-bounce-publishes-the-same-bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let first_temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move first_temp)
+        let second_temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move second_temp)
+        let rows = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?
+        let jobs = publication.Host.new()
+        let other = publication.Host.new()
+        assert rows.len() == 10
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let revision = row.get("revision")?.as_str() ?? ""
+            let score = row.get("score")?
+            let plan = row.get("plan")?
+            let args = std.json.Value.parse("{\"tap\":${plan.get("tap")?.encode()}}")?
+            let one = match bounce(mut jobs, first_temp.path(), revision, score, plan, args, renderinputs.empty()) {
+                .Ok(value) => value,
+                .Err(reason) => { std.test.fail_msg(reason); return },
+            }
+            let many = match bounce_parallel(mut other, second_temp.path(), revision, score, plan, args, renderinputs.empty()) {
+                .Ok(value) => value,
+                .Err(reason) => { std.test.fail_msg(reason); return },
+            }
+            assert one.get("id")?.as_str().is_some()
+            assert one.get("id")?.as_str() == many.get("id")?.as_str()
+            assert bounce_parallel(mut other, second_temp.path(), "other", score, plan, args, renderinputs.empty()).is_err()
+        }
+    }
+}

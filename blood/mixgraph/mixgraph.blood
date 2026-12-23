@@ -748,8 +748,10 @@ pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> 
         let src_idx = m.edges[ei].from_idx
         let post_insert = m.edges[ei].tap_post_insert
         let local = copy_delay(m.edges[ei].delay)
+        let automated = m.edges[ei].send_lane_ids.len() > 0
+        let fixed = if automated { 0.0 } else { edge_gain(m, ei, 0) }
         for i in 0..frames {
-            let gain = edge_gain(m, ei, i)
+            let gain = if automated { edge_gain(m, ei, i) } else { fixed }
             let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
             let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
             let (dx, dy) = delay_step(mut local, sx * gain, sy * gain)
@@ -769,8 +771,10 @@ pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> 
         if m.edges[ei].delay.frames == 0 { continue }
         let src_idx = m.edges[ei].from_idx
         let post_insert = m.edges[ei].tap_post_insert
+        let automated = m.edges[ei].send_lane_ids.len() > 0
+        let fixed = if automated { 0.0 } else { edge_gain(m, ei, 0) }
         for i in 0..frames {
-            let gain = edge_gain(m, ei, i)
+            let gain = if automated { edge_gain(m, ei, i) } else { fixed }
             let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
             let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
             let (_, _) = delay_step(mut m.edges[ei].delay, sx * gain, sy * gain)
@@ -1031,6 +1035,26 @@ pub fn nodes(m: Mixer) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(m.nodes.len())
     for i in 0..m.nodes.len() {
         out.push(m.nodes[i].id.clone())
+    }
+    out
+}
+
+pub fn levels(m: Mixer) -> Vec<u64> {
+    let of_node: Vec<u64> = Vec.filled(m.nodes.len(), 0u64)
+    let out: Vec<u64> = Vec.with_capacity(m.order.len())
+    let top = 0u64
+    for oi in 0..m.order.len() {
+        let .Some(idx) = find_node(m, m.order[oi]) else { continue }
+        let level = 0u64
+        for ei in 0..m.edges.len() {
+            if m.edges[ei].to_idx == idx && of_node[m.edges[ei].from_idx] + 1 > level {
+                level = of_node[m.edges[ei].from_idx] + 1
+            }
+        }
+        if idx == m.last_idx && oi > 0 && level <= top { level = top + 1 }
+        if level > top { top = level }
+        of_node[idx] = level
+        out.push(level)
     }
     out
 }

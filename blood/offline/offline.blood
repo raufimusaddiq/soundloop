@@ -10,14 +10,36 @@ priv layer Engine(move inputs: renderinputs.Inputs): publication.Render {
     }
 }
 
-pub fn bounce(mut jobs: publication.Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, move inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+priv layer ParallelEngine(move inputs: renderinputs.Inputs): publication.Render needs { std.tasks.Tasks } {
+    fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value, _pass: publication.Pass) -> Result<publication.Rendered, str> {
+        if (args.get("onNonFinite") ?? .Null).as_str() == .Some("contain") {
+            return .Err("UNSUPPORTED: Fault containment is unavailable in this renderer")
+        }
+        let audio = renderer.render_parallel(score, plan, inputs)?
+        .Ok(publication.Rendered { audio })
+    }
+}
+
+priv fn admit(revision: str, plan: std.json.Value, args: std.json.Value) -> Result<(), str> {
     if plan.get_view("revision").is_some() && (plan.get("revision") ?? .Null).as_str() != .Some(revision.clone()) {
         return .Err("STALE_REVISION: plan belongs to a different revision")
     }
     if args.get_view("tap").is_some() && (args.get("tap") ?? .Null) != (plan.get("tap") ?? .Null) {
         return .Err("INVALID_PLAN: planned tap does not match the request")
     }
+    .Ok(())
+}
+
+pub fn bounce(mut jobs: publication.Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, move inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    admit(revision, plan, args)?
     provide { Engine(move inputs) } {
+        jobs.bounce(project, revision, score, plan, args)
+    }
+}
+
+pub fn bounce_parallel(mut jobs: publication.Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, move inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    admit(revision, plan, args)?
+    provide { ParallelEngine(move inputs) } {
         jobs.bounce(project, revision, score, plan, args)
     }
 }
