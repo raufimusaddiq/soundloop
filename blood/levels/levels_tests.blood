@@ -231,3 +231,95 @@ test "native-tap-clip-count-and-inspection-levels" {
     assert levels.sample_peak_dbfs(x, empty) is .Some(_)
     assert levels.true_peak_dbtp(ok, empty) is .Some(_)
 }
+
+test "native-r3-matches-js-tofixed-near-ties-and-limits" {
+    assert r3(0.0055) == 0.005
+    assert r3(-0.0055) == -0.005
+    assert r3(0.0065) == 0.006
+    assert r3(-0.0065) == -0.006
+    assert r3(0.0051) == 0.005
+    assert r3(-0.0051) == -0.005
+    assert r3(0.0005) == 0.001
+    assert r3(-0.0005) == -0.001
+    assert r3(0.0004) == 0.0
+    assert r3(-0.0004).to_bits() == std.f64.SIGN
+    assert r3(123.4565) == 123.457
+    assert r3(-123.4565) == -123.457
+    assert r3(0.0).to_bits() == 0u64
+    assert r3(-0.0).to_bits() == 0u64
+    assert r3(1e20) == 1e20
+    assert r3(-1e20) == -1e20
+    assert r3(1e21) == 1e21
+    assert r3(-1e21) == -1e21
+    assert r3(1e30) == 1e30
+    assert r3(-1e30) == -1e30
+    assert std.f64.is_nan(r3(std.f64.NAN))
+    assert r3(std.f64.INFINITY) == std.f64.INFINITY
+    assert r3(std.f64.NEG_INFINITY) == std.f64.NEG_INFINITY
+}
+
+test "native-k-weighting-8k-and-192k-reference" {
+    let k8 = levels.k_weighting_coefficients(8000) ?? KWeightingCoefficients {
+        shelf: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+        hp: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+    }
+    assert close(k8.shelf.b0, 1.3216235689299776, 1e-9)
+    assert close(k8.shelf.b1, -0.7262554913156911, 1e-9)
+    assert close(k8.shelf.b2, 0.2981262460162007, 1e-9)
+    assert close(k8.shelf.a1, -0.2933807824149212, 1e-9)
+    assert close(k8.shelf.a2, 0.18687510604540827, 1e-9)
+    assert close(k8.hp.a1, -1.9410133428292178, 1e-9)
+    assert close(k8.hp.a2, 0.9418843041685022, 1e-9)
+    let k192 = levels.k_weighting_coefficients(192000) ?? KWeightingCoefficients {
+        shelf: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+        hp: KWeightingStage { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
+    }
+    assert close(k192.shelf.b0, 1.572227215091279, 1e-9)
+    assert close(k192.shelf.b1, -3.0472830515615508, 1e-9)
+    assert close(k192.shelf.b2, 1.4779713409796094, 1e-9)
+    assert close(k192.shelf.a1, -1.9222022306074886, 1e-9)
+    assert close(k192.shelf.a2, 0.9251177351168259, 1e-9)
+    assert close(k192.hp.a1, -1.9975072228407, 1e-9)
+    assert close(k192.hp.a2, 0.9975087783555097, 1e-9)
+}
+
+test "native-true-peak-streaming-short-end-boundaries" {
+    let empty: [f32] = []
+    let one: [f32] = [1.0]
+    let one_whole = levels.true_peak(one, empty)
+    assert one_whole == 1.0
+    assert close(levels.true_peak_stream_chunks(one, empty, 1), one_whole, 1e-12)
+    for n in [1u64, 2u64, 3u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 47u64, 48u64] {
+        let left: Vec<f32> = Vec.with_capacity(n)
+        let right: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let t = i.to_f64()
+            left.push(((std.f64.sin(0.37 * t) * 0.8) + (if i + 1 == n { 0.25 } else { 0.0 })).to_f32())
+            right.push(((std.f64.cos(0.19 * t) * 0.6) - (if i == 0 { 0.2 } else { 0.0 })).to_f32())
+        }
+        let mono_whole = levels.true_peak(left.view_of(), empty)
+        let right_whole = levels.true_peak(right.view_of(), empty)
+        let stereo_whole = levels.true_peak(left.view_of(), right.view_of())
+        for chunk in [1u64, 15u64, 16u64, 31u64, 32u64, 48u64, 1000u64] {
+            assert close(levels.true_peak_stream_chunks(left.view_of(), empty, chunk), mono_whole, 1e-12)
+            assert close(levels.true_peak_stream_chunks(left.view_of(), right.view_of(), chunk), stereo_whole, 1e-12)
+        }
+        let meter_l = levels.TruePeakMeter.new()
+        let meter_r = levels.TruePeakMeter.new()
+        for i in 0..n {
+            let _ = meter_l.push(left[i..i + 1]) ?? ()
+            let _ = meter_r.push(right[i..i + 1]) ?? ()
+        }
+        assert meter_l.frames() == n
+        assert meter_r.frames() == n
+        let fl = meter_l.finish()
+        let fl2 = meter_l.finish()
+        let fr = meter_r.finish()
+        let fr2 = meter_r.finish()
+        assert fl == fl2
+        assert fr == fr2
+        assert close(fl, mono_whole, 1e-12)
+        assert close(fr, right_whole, 1e-12)
+        assert close(stereo_whole, if mono_whole > right_whole { mono_whole } else { right_whole }, 1e-12)
+    }
+}

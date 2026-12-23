@@ -218,8 +218,8 @@ test "native-shape-and-capacity-errors" {
     assert err_of(validate(parse("[]"))) == "Expected score object"
     assert err_of(validate(parse("{\"version\":2,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}"))) == "Expected score version 1"
     assert err_of(validate(parse("{\"version\":1,\"bpm\":29,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}"))) == "bpm must be an integer in 30..300"
-    assert err_of(validate(parse("{\"version\":1,\"bpm\":120}"))) == "Expected patterns array"
-    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[]}"))) == "Expected tracks array"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120}"))) == "Expected pattern array"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[]}"))) == "Expected track array"
     assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]}"))) == "track count must be an integer in 1..128"
     assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]},{\"id\":\"t\",\"name\":\"U\",\"clips\":[]}]}"))) == "Invalid or duplicate track ID: t"
     assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\" \",\"clips\":[]}]}"))) == "Invalid name for t"
@@ -321,6 +321,29 @@ test "native-expand-number-formatting" {
         .Err(_) => std.json.Value.Null,
     }
     assert std.json.encode<std.json.Value>(out) == "[{\"id\":\"t\",\"name\":\"T\",\"notes\":[{\"at\":0,\"duration\":10,\"pitch\":60,\"velocity\":100,\"detuneCents\":0.00001,\"pan\":0.000001},{\"at\":0,\"duration\":10,\"pitch\":62,\"velocity\":100,\"detuneCents\":1e-7,\"pan\":-1e-7}],\"allowOverlap\":false}]"
+}
+
+test "native-utf16-name-limits" {
+    let c256 = std.text.repeat("音", 256u64)
+    let c257 = std.text.repeat("音", 257u64)
+    let e128 = std.text.repeat("😀", 128u64)
+    let e129 = std.text.repeat("😀", 129u64)
+    let a64 = std.text.repeat("音", 64u64)
+    let a65 = std.text.repeat("音", 65u64)
+    let ae32 = std.text.repeat("😀", 32u64)
+    let ae33 = std.text.repeat("😀", 33u64)
+    let track_json = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"NAME\",\"clips\":[]}]}"
+    assert validate(parse(track_json.replace("NAME", c256))).is_ok()
+    assert err_of(validate(parse(track_json.replace("NAME", c257)))) == "Invalid name for t"
+    assert validate(parse(track_json.replace("NAME", e128))).is_ok()
+    assert err_of(validate(parse(track_json.replace("NAME", e129)))) == "Invalid name for t"
+    assert validate(fields_score("", "", ",\"sections\":[{\"role\":\"intro\",\"startBar\":1,\"id\":\"${e128}\",\"name\":\"${c256}\"}]")).is_ok()
+    assert err_of(validate(fields_score("", "", ",\"sections\":[{\"role\":\"intro\",\"startBar\":1,\"name\":\"${c257}\"}]"))) == "section name must be a non-empty string up to 256 chars"
+    assert err_of(validate(fields_score("", "", ",\"sections\":[{\"role\":\"intro\",\"startBar\":1,\"id\":\"${e129}\"}]"))) == "section id must be a non-empty string up to 256 chars"
+    assert validate(note_extra(",\"articulation\":\"${a64}\"")).is_ok()
+    assert err_of(validate(note_extra(",\"articulation\":\"${a65}\""))) == "pattern \"p\" note \"n\": articulation must be a non-empty string up to 64 chars"
+    assert validate(note_extra(",\"articulation\":\"${ae32}\"")).is_ok()
+    assert err_of(validate(note_extra(",\"articulation\":\"${ae33}\""))) == "pattern \"p\" note \"n\": articulation must be a non-empty string up to 64 chars"
 }
 
 test "native-expand-propagates-validation-error" {

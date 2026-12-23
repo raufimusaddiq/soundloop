@@ -48,6 +48,10 @@ priv fn is_hex_digit(b: u8) -> bool {
     (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
+priv fn is_bin_digit(b: u8) -> bool {
+    b == '0' || b == '1'
+}
+
 priv fn is_keyword(s: str) -> bool {
     if s == "const" || s == "let" || s == "var" || s == "function" || s == "return" { return true }
     if s == "if" || s == "else" || s == "for" || s == "while" || s == "do" { return true }
@@ -158,18 +162,23 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
             pos += 2
             cl += 2
             let hs = pos
-            while pos < src.len() && is_hex_digit(src.byte(pos)) {
-                pos += 1
-                cl += 1
+            let digits: u64 = 0u64
+            while pos < src.len() {
+                let c: u8 = src.byte(pos)
+                if is_hex_digit(c) { digits += 1; pos += 1; cl += 1 }
+                else if c == 95 && digits > 0 && pos + 1 < src.len() && is_hex_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+                else { break }
             }
-            if pos == hs { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+            if digits == 0 { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
             let raw = src[tstart..pos].clone()
             let val: f64 = 0.0
             let i: u64 = hs
             while i < pos {
                 let c: u8 = src.byte(i)
-                let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { (c - 'A').to_u64() + 10 }
-                val = val * 16.0 + d.to_f64()
+                if c != 95 {
+                    let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { (c - 'A').to_u64() + 10 }
+                    val = val * 16.0 + d.to_f64()
+                }
                 i += 1
             }
             if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
@@ -187,24 +196,79 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64) -> Tok fails { DslFai
                 nl_before: nl,
             }
         }
-        while pos < src.len() && is_digit(src.byte(pos)) { pos += 1; cl += 1 }
+        if b == 48 && pos + 1 < src.len() && (src.byte(pos + 1) == 98 || src.byte(pos + 1) == 66) {
+            pos += 2
+            cl += 2
+            let bs = pos
+            let digits: u64 = 0u64
+            while pos < src.len() {
+                let c: u8 = src.byte(pos)
+                if is_bin_digit(c) { digits += 1; pos += 1; cl += 1 }
+                else if c == 95 && digits > 0 && pos + 1 < src.len() && is_bin_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+                else { break }
+            }
+            if digits == 0 { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+            let raw = src[tstart..pos].clone()
+            let val: f64 = 0.0
+            let i: u64 = bs
+            while i < pos {
+                let c: u8 = src.byte(i)
+                if c != 95 {
+                    val = val * 2.0 + if c == '1' { 1.0 } else { 0.0 }
+                }
+                i += 1
+            }
+            if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+            return Tok {
+                kind: TokKind.Number,
+                text: raw.clone(),
+                num: val,
+                raw: raw,
+                start: tstart,
+                end: pos,
+                line: tline,
+                col: tcol,
+                end_line: ln,
+                end_col: cl,
+                nl_before: nl,
+            }
+        }
+        while pos < src.len() {
+            let c: u8 = src.byte(pos)
+            if is_digit(c) { pos += 1; cl += 1 }
+            else if c == 95 && pos > tstart && pos + 1 < src.len() && is_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+            else { break }
+        }
         if pos < src.len() && src.byte(pos) == 46 {
             pos += 1
             cl += 1
-            while pos < src.len() && is_digit(src.byte(pos)) { pos += 1; cl += 1 }
+            let frac_digits: u64 = 0u64
+            while pos < src.len() {
+                let c: u8 = src.byte(pos)
+                if is_digit(c) { frac_digits += 1; pos += 1; cl += 1 }
+                else if c == 95 && frac_digits > 0 && pos + 1 < src.len() && is_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+                else { break }
+            }
         }
         if pos < src.len() && (src.byte(pos) == 101 || src.byte(pos) == 69) {
             pos += 1
             cl += 1
             if pos < src.len() && (src.byte(pos) == 43 || src.byte(pos) == 45) { pos += 1; cl += 1 }
             let ds = pos
-            while pos < src.len() && is_digit(src.byte(pos)) { pos += 1; cl += 1 }
-            if pos == ds { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
+            let exp_digits: u64 = 0u64
+            while pos < src.len() {
+                let c: u8 = src.byte(pos)
+                if is_digit(c) { exp_digits += 1; pos += 1; cl += 1 }
+                else if c == 95 && exp_digits > 0 && pos + 1 < src.len() && is_digit(src.byte(pos + 1)) { pos += 1; cl += 1 }
+                else { break }
+            }
+            if pos == ds || exp_digits == 0 { fail mk_fail(tline, tcol + 1, "Invalid number", "") }
         }
         let raw = src[tstart..pos].clone()
+        let clean = raw.replace("_", "")
         let norm: str = ""
         if raw.byte(0) == 46 { norm.push("0") }
-        norm.push(raw)
+        norm.push(clean)
         if raw.ends_with(".") { norm.push("0") }
         let val: f64 = try { std.num.parse_f64(norm)? } catch { std.Malformed { .. } => fail mk_fail(tline, tcol + 1, "Invalid number", "") }
         if !std.f64.is_finite(val) { fail mk_fail(tline, tcol + 1, "Invalid number", "") }

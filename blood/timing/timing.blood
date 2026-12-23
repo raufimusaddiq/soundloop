@@ -232,8 +232,34 @@ pub fn seconds_at(t: Timing, tick: u64) -> f64 requires tick <= MAX_TICK {
     }
 }
 
-pub fn bar_to_frame(t: Timing, bar: u64, rate: u64) -> u64 requires bar >= 1 && bar <= MAX_TICK && rate >= MIN_RATE && rate <= MAX_RATE {
-    frame_at(t, bar_start(t, bar), rate)
+priv fn bar_tick_checked(t: Timing, bar: u64) -> Result<u64, str> {
+    if bar < 1 || bar > MAX_TICK {
+        return .Err("bar must be an integer in 1..268435455")
+    }
+    let r = meter_run_at(t.meters, false, bar)
+    if r.at_tick > MAX_TICK {
+        return .Err("tick must be an integer in 0..268435455")
+    }
+    if r.ticks_per_bar == 0 {
+        return .Err("tick must be an integer in 0..268435455")
+    }
+    let span = bar - r.start_bar
+    let room = MAX_TICK - r.at_tick
+    if span > room / r.ticks_per_bar {
+        return .Err("tick must be an integer in 0..268435455")
+    }
+    .Ok(r.at_tick + span * r.ticks_per_bar)
+}
+
+pub fn bar_to_frame(t: Timing, bar: u64, rate: u64) -> Result<u64, str> {
+    let tick = match bar_tick_checked(t, bar) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if rate < MIN_RATE || rate > MAX_RATE {
+        return .Err("sampleRate must be an integer in 1..384000")
+    }
+    .Ok(frame_at(t, tick, rate))
 }
 
 pub fn bar_frames(t: Timing, from_bar: u64, until_bar: u64, rate: u64) -> Result<BarFrames, str> {
@@ -246,11 +272,17 @@ pub fn bar_frames(t: Timing, from_bar: u64, until_bar: u64, rate: u64) -> Result
     if until_bar <= from_bar {
         return .Err("untilBar ${until_bar} must be after fromBar ${from_bar}")
     }
+    let from_tick = match bar_tick_checked(t, from_bar) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
     if rate < MIN_RATE || rate > MAX_RATE {
         return .Err("sampleRate must be an integer in 1..384000")
     }
-    let from_tick = bar_start(t, from_bar)
-    let until_tick = bar_start(t, until_bar)
+    let until_tick = match bar_tick_checked(t, until_bar) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
     .Ok(BarFrames {
         from_tick,
         until_tick,
@@ -259,29 +291,52 @@ pub fn bar_frames(t: Timing, from_bar: u64, until_bar: u64, rate: u64) -> Result
     })
 }
 
-pub fn bar_start_frames(t: Timing, rate: u64, total_frames: u64) -> Option<Vec<u64>> requires rate >= MIN_RATE && rate <= MAX_RATE {
-    if !t.has_tempo_map && !t.has_meter_map { return .None }
+pub fn bar_start_frames(t: Timing, rate: u64, total_frames: u64) -> Result<Option<Vec<u64>>, str> {
+    if !t.has_tempo_map && !t.has_meter_map { return .Ok(.None) }
+    if rate < MIN_RATE || rate > MAX_RATE {
+        return .Err("sampleRate must be an integer in 1..384000")
+    }
     let out: Vec<u64> = []
     loop (bar: u64 = 1) {
-        let f = frame_at(t, bar_start(t, bar), rate)
+        let tick = match bar_tick_checked(t, bar) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let f = frame_at(t, tick, rate)
         out.push(f)
         if f < total_frames && out.len() < MAX_BAR_START_FRAMES {
             continue(bar + 1)
         }
         break
     }
-    return .Some(out)
+    return .Ok(.Some(out))
 }
 
-pub fn bar_start_at_or_after(t: Timing, frame: u64, rate: u64) -> u64 requires frame <= MAX_SAFE_INTEGER && rate >= MIN_RATE && rate <= MAX_RATE {
-    if frame == 0 { return 0 }
-    let tick = tick_at(t, frame, rate)
+pub fn bar_start_at_or_after(t: Timing, frame: u64, rate: u64) -> Result<u64, str> {
+    if frame > MAX_SAFE_INTEGER {
+        return .Err("frame must be an integer in 0..9007199254740991")
+    }
+    if frame == 0 { return .Ok(0) }
+    if rate < MIN_RATE || rate > MAX_RATE {
+        return .Err("sampleRate must be an integer in 1..384000")
+    }
+    let max_frame = frame_at(t, MAX_TICK, rate)
+    let tick = if frame > max_frame { MAX_TICK } else { tick_at(t, frame, rate) }
     let clamped = if tick < MAX_TICK { tick } else { MAX_TICK }
     let first_bar = bar_at(t, clamped)
-    loop (bar: u64 = first_bar) {
-        let at = bar_to_frame(t, bar, rate)
-        if at >= frame { break at }
-        continue(bar + 1)
+    loop (bar: u64 = first_bar, steps: u64 = 0) {
+        if bar < 1 || bar > MAX_TICK {
+            return .Err("bar must be an integer in 1..268435455")
+        }
+        if steps >= MAX_TICK {
+            return .Err("tick must be an integer in 0..268435455")
+        }
+        let at = match bar_to_frame(t, bar, rate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if at >= frame { break .Ok(at) }
+        continue(bar + 1, steps + 1)
     }
 }
 

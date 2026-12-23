@@ -260,6 +260,93 @@ test "native-changes-apply-timeline-and-frozen" {
     assert field_list(f, "sections").len() == 0
 }
 
+test "native-changes-apply-invalid-tempo" {
+    let frozen = jp("""
+{"version":1,"bpm":120,"tempoMap":[{"atTick":0,"bpm":120}],"tracks":[{"id":"t1","name":"T1","clips":[],"frozen":true}]}
+""")?
+    let ordinary = jp("""
+{"version":1,"bpm":120,"tempoMap":[{"atTick":0,"bpm":120}],"tracks":[{"id":"t1","name":"T1","clips":[],"frozen":false}]}
+""")?
+    let low = jp("""
+{"bpm":20}
+""")?
+    assert err_of(apply(frozen, low)) == "bpm must be an integer in 30..300"
+    assert err_of(apply(ordinary, low)) == "bpm must be an integer in 30..300"
+    let high = jp("""
+{"bpm":301}
+""")?
+    assert err_of(apply(frozen, high)) == "bpm must be an integer in 30..300"
+    assert err_of(apply(ordinary, high)) == "bpm must be an integer in 30..300"
+    assert err_of(apply(frozen, jp("""
+{"bpm":120.5}
+""")?)) == "bpm must be an integer in 30..300"
+    assert err_of(apply(ordinary, jp("""
+{"bpm":"120"}
+""")?)) == "bpm must be an integer in 30..300"
+    assert err_of(apply(frozen, jp("""
+{"bpm":null}
+""")?)) == "bpm must be an integer in 30..300"
+    let bad_point = jp("""
+{"tempoMap":[{"atTick":0,"bpm":999}]}
+""")?
+    assert err_of(apply(frozen, bad_point)) == "tempoMap bpm must be an integer in 30..300"
+    assert err_of(apply(ordinary, bad_point)) == "tempoMap bpm must be an integer in 30..300"
+    assert err_of(apply(frozen, jp("""
+{"tempoMap":"bad"}
+""")?)) == "Expected tempoMap array"
+    assert err_of(apply(ordinary, jp("""
+{"tempoMap":[null]}
+""")?)) == "Expected tempoMap point object"
+    assert err_of(apply(frozen, jp("""
+{"tempoMap":[{"atTick":10,"bpm":120},{"atTick":10,"bpm":130}]}
+""")?)) == "tempoMap atTick must increase"
+    assert err_of(apply(ordinary, jp("""
+{"tempoMap":[{"atTick":0,"bpm":120,"curve":"exp"}]}
+""")?)) == "tempoMap curve must be \"step\" or \"linear\", got \"exp\""
+    let same = val(apply(frozen, jp("""
+{"bpm":120}
+""")?))?
+    assert std.json.Value.encode(field(same, "bpm") ?? .Null) == "120"
+    let ok = val(apply(ordinary, jp("""
+{"bpm":130}
+""")?))?
+    assert std.json.Value.encode(field(ok, "bpm") ?? .Null) == "130"
+}
+
+test "native-changes-apply-invalid-shapes" {
+    let score = jp("""
+{"version":1,"bpm":120,"patterns":[{"id":"p1","name":"A","notes":[]}],"tracks":[{"id":"t1","name":"T1","clips":[]}]}
+""")?
+    assert err_of(apply(score, jp("""
+{"remove":{}}
+""")?)) == "Expected remove array"
+    assert err_of(apply(score, jp("""
+{"remove":null}
+""")?)) == "Expected remove array"
+    assert err_of(apply(score, jp("""
+{"remove":"p1"}
+""")?)) == "Expected remove array"
+    assert err_of(apply(score, jp("""
+{"remove":7}
+""")?)) == "Expected remove array"
+    assert err_of(apply(score, jp("""
+{"replace":{}}
+""")?)) == "Expected replace array"
+    assert err_of(apply(score, jp("""
+{"replace":null}
+""")?)) == "Expected replace array"
+    assert err_of(apply(score, jp("""
+{"replace":false}
+""")?)) == "Expected replace array"
+    assert err_of(apply(score, jp("""
+{"remove":{"kind":"pattern","id":"p1"}}
+""")?)) == "Expected remove array"
+    let ok = val(apply(score, jp("""
+{"remove":[],"replace":[]}
+""")?))?
+    assert field_list(ok, "patterns").len() == 1
+}
+
 test "native-changes-diff-complex-structure-and-order" {
     let before = jp("""
 {"version":1,"bpm":120,"tempoMap":[{"atTick":0,"bpm":120}],"meterMap":[],"sections":[{"bar":1}],"patterns":[{"id":"p1","name":"A","notes":[{"at":0,"pitch":60}]},{"id":"p2","name":"B","notes":[]},{"id":"p3","name":"C","notes":[]}],"tracks":[{"id":"t1","name":"One","clips":[{"pattern":"p1","at":0}]},{"id":"t2","name":"Two","clips":[{"pattern":"p2","at":0}]}]}

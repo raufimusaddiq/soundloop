@@ -1,5 +1,9 @@
 namespace dsp
 
+priv const MAX_SOURCE_BYTES: u64 = 32768
+priv const MAX_DEPTH: u64 = 128
+priv const MAX_CHAIN: u64 = 128
+
 priv struct Parser {
     src: str,
     scan_pos: u64,
@@ -9,9 +13,14 @@ priv struct Parser {
     prev_end: u64,
     prev_end_line: u64,
     prev_end_col: u64,
+    depth: u64,
+    last_paren: bool,
 }
 
 priv fn Parser.bump(mut p: Parser) fails { DslFail } {
+    let pe = p.tok.end
+    let pel = p.tok.end_line
+    let pec = p.tok.end_col
     let t = next_token(p.src, p.scan_pos, p.scan_line, p.scan_col)?
     let e = t.end
     let el = t.end_line
@@ -19,9 +28,9 @@ priv fn Parser.bump(mut p: Parser) fails { DslFail } {
     p.scan_pos = e
     p.scan_line = el
     p.scan_col = ec
-    p.prev_end = e
-    p.prev_end_line = el
-    p.prev_end_col = ec
+    p.prev_end = pe
+    p.prev_end_line = pel
+    p.prev_end_col = pec
     p.tok = t
 }
 
@@ -35,9 +44,26 @@ priv fn parser_init(src: str) -> Parser fails { DslFail } {
         prev_end: 0,
         prev_end_line: 1,
         prev_end_col: 0,
+        depth: 0,
+        last_paren: false,
     }
     p.bump()?
     p
+}
+
+priv fn depth_exceeded(p: Parser, message: str) -> DslFail {
+    mk_fail(p.tok.line, p.tok.col + 1, message, "")
+}
+
+priv fn enter_depth(mut p: Parser) fails { DslFail } {
+    if p.depth >= MAX_DEPTH {
+        fail depth_exceeded(p, "Syntax nesting exceeds depth limit")
+    }
+    p.depth += 1
+}
+
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0 { p.depth -= 1 }
 }
 
 priv fn tok_is_punct(p: Parser, s: str) -> bool {
@@ -190,6 +216,9 @@ priv fn parse_var_decl(mut p: Parser, consume_end: bool) -> std.json.Value fails
         let nm = p.tok.text.clone()
         p.bump()?
         let id_node = make_ident(nm, id_start, id_end, id_line, id_col, id_end_line, id_end_col)
+        if kind == "const" && !tok_is_punct(p, "=") {
+            fail mk_fail(id_line, id_col + 1, "Missing initializer in const declaration", "")
+        }
         let init: std.json.Value = std.json.Value.Null
         let d_end = id_end
         let d_end_line = id_end_line
@@ -375,6 +404,13 @@ priv fn parse_for(mut p: Parser) -> std.json.Value fails { DslFail } {
 }
 
 priv fn parse_stmt(mut p: Parser) -> std.json.Value fails { DslFail } {
+    enter_depth(mut p)?
+    let st = parse_stmt_inner(mut p)?
+    leave_depth(mut p)
+    st
+}
+
+priv fn parse_stmt_inner(mut p: Parser) -> std.json.Value fails { DslFail } {
     if tok_is_punct(p, "{") { return parse_block(mut p)? }
     if tok_is_punct(p, ";") {
         let start = p.tok.start
@@ -452,27 +488,54 @@ priv fn is_op_token(p: Parser) -> bool {
 }
 
 priv fn parse_binary(mut p: Parser, min_prec: u64) -> std.json.Value fails { DslFail } {
+    enter_depth(mut p)?
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
+    let starts_unary = tok_is_punct(p, "+") || tok_is_punct(p, "-") || tok_is_punct(p, "!") || tok_is_punct(p, "~") || tok_is_kw(p, "typeof") || tok_is_kw(p, "void") || tok_is_kw(p, "delete") || tok_is_punct(p, "++") || tok_is_punct(p, "--")
     let left = parse_unary(mut p)?
+    let logical_fam: u8 = 0u8
+    let built: bool = false
+    let chain: u64 = 0u64
     while is_op_token(p) {
         let op = p.tok.text.clone()
         let prec = binary_prec(op)
         if prec < min_prec { break }
+        if op == "**" && starts_unary {
+            fail mk_fail(p.tok.line, p.tok.col + 1, "Unary expression cannot be the left operand of ** without parentheses", "")
+        }
+        let is_log = op == "&&" || op == "||" || op == "??"
+        let op_fam: u8 = if op == "??" { 2u8 } else { 1u8 }
+        if is_log && logical_fam != 0u8 && logical_fam != op_fam {
+            fail mk_fail(p.tok.line, p.tok.col + 1, "Cannot mix ?? with && or || without parentheses", "")
+        }
         p.bump()?
         let right = if op == "**" { parse_binary(mut p, prec)? } else { parse_binary(mut p, prec + 1)? }
-        let start = match std.json.Value.as_u64(jfield(left, "start")) { .Some(x) => x, .None => 0u64 }
-        let line = jloc_line(left)
-        let col = jloc_col(left) - 1
+        let right_paren = p.last_paren
+        if is_log && !right_paren && jtype(right) == "LogicalExpression" {
+            let rop = jstr_of(jfield(right, "operator"))
+            let rfam: u8 = if rop == "??" { 2u8 } else { 1u8 }
+            if rfam != op_fam {
+                fail mk_fail(p.tok.line, p.tok.col + 1, "Cannot mix ?? with && or || without parentheses", "")
+            }
+        }
         let end = p.prev_end
         let end_line = p.prev_end_line
         let end_col = p.prev_end_col
-        let is_log = op == "&&" || op == "||" || op == "??"
         let ty: str = if is_log { "LogicalExpression" } else { "BinaryExpression" }
         let o = node_header(ty, start, line, col, end, end_line, end_col)
         o.push("left", left)
         o.push("operator", jstr(op))
         o.push("right", right)
         left = o.finish()
+        if is_log { logical_fam = op_fam } else { logical_fam = 0u8 }
+        built = true
+        starts_unary = false
+        chain += 1
+        if chain > MAX_CHAIN { fail depth_exceeded(p, "Expression chain exceeds depth limit") }
     }
+    if built { p.last_paren = false }
+    leave_depth(mut p)
     left
 }
 
@@ -621,6 +684,7 @@ priv fn parse_array_literal(mut p: Parser) -> std.json.Value fails { DslFail } {
 priv fn parse_postfix(mut p: Parser) -> std.json.Value fails { DslFail } {
     let out: std.json.Value = parse_primary(mut p)?
     let updating: bool = true
+    let chain: u64 = 0u64
     while updating {
         if tok_is_punct(p, ".") {
             p.bump()?
@@ -642,6 +706,9 @@ priv fn parse_postfix(mut p: Parser) -> std.json.Value fails { DslFail } {
             o.push("computed", jbool(false))
             o.push("optional", jbool(false))
             out = o.finish()
+            p.last_paren = false
+            chain += 1
+            if chain > MAX_CHAIN { fail depth_exceeded(p, "Postfix chain exceeds depth limit") }
         } else if tok_is_punct(p, "[") {
             p.bump()?
             let prop = parse_assignment(mut p)?
@@ -655,6 +722,9 @@ priv fn parse_postfix(mut p: Parser) -> std.json.Value fails { DslFail } {
             o.push("computed", jbool(true))
             o.push("optional", jbool(false))
             out = o.finish()
+            p.last_paren = false
+            chain += 1
+            if chain > MAX_CHAIN { fail depth_exceeded(p, "Postfix chain exceeds depth limit") }
         } else if tok_is_punct(p, "(") {
             p.bump()?
             let args: buf<std.json.Value> = jlist_start()
@@ -680,6 +750,9 @@ priv fn parse_postfix(mut p: Parser) -> std.json.Value fails { DslFail } {
             o.push("arguments", jlist_finish(move args))
             o.push("optional", jbool(false))
             out = o.finish()
+            p.last_paren = false
+            chain += 1
+            if chain > MAX_CHAIN { fail depth_exceeded(p, "Postfix chain exceeds depth limit") }
         } else if (tok_is_punct(p, "++") || tok_is_punct(p, "--")) && !p.tok.nl_before {
             let op = p.tok.text.clone()
             let end = p.tok.end
@@ -694,6 +767,9 @@ priv fn parse_postfix(mut p: Parser) -> std.json.Value fails { DslFail } {
             o.push("argument", out)
             o.push("prefix", jbool(false))
             out = o.finish()
+            p.last_paren = false
+            chain += 1
+            if chain > MAX_CHAIN { fail depth_exceeded(p, "Postfix chain exceeds depth limit") }
         } else if tok_is_punct(p, "?.") {
             fail mk_fail(p.tok.line, p.tok.col + 1, "optional calls are not allowed in DSP code", "")
         } else {
@@ -704,6 +780,7 @@ priv fn parse_postfix(mut p: Parser) -> std.json.Value fails { DslFail } {
 }
 
 priv fn parse_primary(mut p: Parser) -> std.json.Value fails { DslFail } {
+    p.last_paren = false
     if p.tok.kind is TokKind.Number {
         let val = p.tok.num
         let raw = p.tok.raw.clone()
@@ -768,6 +845,7 @@ priv fn parse_primary(mut p: Parser) -> std.json.Value fails { DslFail } {
         let inner = parse_assignment(mut p)?
         expect_punct(mut p, ")")?
         if tok_is_punct(p, "=>") { fail closure_fail(p) }
+        p.last_paren = true
         return inner
     }
     if tok_is_punct(p, "[") { return parse_array_literal(mut p)? }
@@ -779,6 +857,13 @@ priv fn parse_primary(mut p: Parser) -> std.json.Value fails { DslFail } {
 }
 
 priv fn parse_unary(mut p: Parser) -> std.json.Value fails { DslFail } {
+    enter_depth(mut p)?
+    let node = parse_unary_inner(mut p)?
+    leave_depth(mut p)
+    node
+}
+
+priv fn parse_unary_inner(mut p: Parser) -> std.json.Value fails { DslFail } {
     let is_update = tok_is_punct(p, "++") || tok_is_punct(p, "--")
     let is_unary = tok_is_punct(p, "+") || tok_is_punct(p, "-") || tok_is_punct(p, "!") || tok_is_punct(p, "~") || tok_is_kw(p, "typeof") || tok_is_kw(p, "void") || tok_is_kw(p, "delete")
     if is_unary {
@@ -795,6 +880,7 @@ priv fn parse_unary(mut p: Parser) -> std.json.Value fails { DslFail } {
         o.push("operator", jstr(op))
         o.push("prefix", jbool(true))
         o.push("argument", arg)
+        p.last_paren = false
         return o.finish()
     }
     if is_update {
@@ -814,12 +900,16 @@ priv fn parse_unary(mut p: Parser) -> std.json.Value fails { DslFail } {
         o.push("operator", jstr(op))
         o.push("argument", arg)
         o.push("prefix", jbool(true))
+        p.last_paren = false
         return o.finish()
     }
     parse_postfix(mut p)?
 }
 
 priv fn parse_conditional(mut p: Parser) -> std.json.Value fails { DslFail } {
+    let start = p.tok.start
+    let line = p.tok.line
+    let col = p.tok.col
     let test_node = parse_binary(mut p, 1)?
     if !tok_is_punct(p, "?") { return test_node }
     p.bump()?
@@ -829,14 +919,22 @@ priv fn parse_conditional(mut p: Parser) -> std.json.Value fails { DslFail } {
     let end = node_end(alternate)
     let end_line = node_end_line(alternate)
     let end_col = node_end_col(alternate)
-    let o = node_header("ConditionalExpression", node_start(test_node), node_line(test_node), node_col(test_node), end, end_line, end_col)
+    let o = node_header("ConditionalExpression", start, line, col, end, end_line, end_col)
     o.push("test", test_node)
     o.push("consequent", consequent)
     o.push("alternate", alternate)
+    p.last_paren = false
     o.finish()
 }
 
 priv fn parse_assignment(mut p: Parser) -> std.json.Value fails { DslFail } {
+    enter_depth(mut p)?
+    let node = parse_assignment_inner(mut p)?
+    leave_depth(mut p)
+    node
+}
+
+priv fn parse_assignment_inner(mut p: Parser) -> std.json.Value fails { DslFail } {
     let left = parse_conditional(mut p)?
     if tok_is_punct(p, "=>") { fail closure_fail(p) }
     if !is_assign_op(p) { return left }
@@ -853,10 +951,14 @@ priv fn parse_assignment(mut p: Parser) -> std.json.Value fails { DslFail } {
     o.push("operator", jstr(op))
     o.push("left", left)
     o.push("right", right)
+    p.last_paren = false
     o.finish()
 }
 
 pub fn parse(source: str) -> Result<std.json.Value, str> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return .Err(render_fail(mk_fail(1, 1, "Source exceeds 32768 byte limit", "")))
+    }
     let src = source.replace("\r\n", "\n").replace("\r", "\n")
     try {
         let p = parser_init(src)?

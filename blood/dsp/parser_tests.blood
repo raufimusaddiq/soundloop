@@ -64,6 +64,20 @@ priv fn end_col_of(v: std.json.Value) -> u64 {
     }
 }
 
+priv fn u64_of(v: std.json.Value) -> u64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 0u64 },
+        _ => 0u64,
+    }
+}
+
+priv fn num_of(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => -1.0 },
+        _ => -1.0,
+    }
+}
+
 priv fn ok_parse(source: str) -> std.json.Value needs { std.test.Asserts } {
     match dsp.parse(source) {
         .Ok(v) => v.clone(),
@@ -313,4 +327,137 @@ test "native-parse-state-arrays-inline-tables-and-empty-blocks" {
     assert ty(arr) == "ArrayExpression" && list_len(member(arr, "elements")) == 2u64
     let bad = ok_parse("function voice(v,p,s,d) { if (true) {} return 0 }")
     assert ty(bad) == "Program"
+}
+
+test "native-parser-bump-ends-newlines-and-paren-starts" {
+    let prog = ok_parse("a + b;")
+    let stmt = at(member(prog, "body"), 0)
+    let expr = member(stmt, "expression")
+    assert ty(expr) == "BinaryExpression"
+    assert u64_of(member(expr, "start")) == 0u64
+    assert u64_of(member(expr, "end")) == 5u64
+    let nl = ok_parse("const a = 1\nconst b = 2\n")
+    let first = at(member(nl, "body"), 0)
+    let second = at(member(nl, "body"), 1)
+    assert u64_of(member(first, "end")) == 11u64
+    assert line_of(second) == 2u64
+    assert u64_of(member(second, "end")) == 23u64
+    let par = ok_parse("(a + b) * c;")
+    let pexpr = member(at(member(par, "body"), 0), "expression")
+    assert ty(pexpr) == "BinaryExpression"
+    assert text_of(member(pexpr, "operator")) == "*"
+    assert u64_of(member(pexpr, "start")) == 0u64
+    assert col_of(pexpr) == 0u64
+    let pl = member(pexpr, "left")
+    assert ty(pl) == "BinaryExpression"
+    assert u64_of(member(pl, "start")) == 1u64
+}
+
+test "native-parser-operator-syntax-restrictions" {
+    assert err_parse("let x = -2 ** 2").contains("left operand of **")
+    assert err_parse("let x = -a ** 2 ** 3").contains("left operand of **")
+    assert err_parse("let x = 1 ?? 2 || 3").contains("Cannot mix ??")
+    assert err_parse("let x = 1 ?? 2 && 3").contains("Cannot mix ??")
+    assert err_parse("let x = 1 || 2 ?? 3").contains("Cannot mix ??")
+    assert err_parse("let x = 1 && 2 ?? 3").contains("Cannot mix ??")
+    assert err_parse("let x = 1 ?? 2 ?? 3 || 4").contains("Cannot mix ??")
+    let p1 = ok_parse("(-2) ** 2")
+    let e1 = member(at(member(p1, "body"), 0), "expression")
+    assert text_of(member(e1, "operator")) == "**"
+    let p2 = ok_parse("2 ** -2")
+    let e2 = member(at(member(p2, "body"), 0), "expression")
+    assert text_of(member(e2, "operator")) == "**"
+    assert ty(member(e2, "right")) == "UnaryExpression"
+    let p3 = ok_parse("(1 ?? 2) || 3")
+    let e3 = member(at(member(p3, "body"), 0), "expression")
+    assert text_of(member(e3, "operator")) == "||"
+    let p4 = ok_parse("1 ?? (2 && 3)")
+    let e4 = member(at(member(p4, "body"), 0), "expression")
+    assert text_of(member(e4, "operator")) == "??"
+    let p5 = ok_parse("1 && 2 || 3")
+    let e5 = member(at(member(p5, "body"), 0), "expression")
+    assert text_of(member(e5, "operator")) == "||"
+}
+
+test "native-parser-const-initializers-and-numeric-literals" {
+    assert err_parse("const a;").contains("Missing initializer in const declaration")
+    assert err_parse("const a = 1, b;").contains("Missing initializer in const declaration")
+    assert err_parse("for (const i; i < 2; i++) {}").contains("Missing initializer in const declaration")
+    let ok_let = ok_parse("let a;")
+    assert ty(at(member(ok_let, "body"), 0)) == "VariableDeclaration"
+    let sep = ok_parse("let a = 1_000")
+    let sep_decl = at(member(at(member(sep, "body"), 0), "declarations"), 0)
+    let sep_init = member(sep_decl, "init")
+    assert num_of(member(sep_init, "value")) == 1000.0
+    assert text_of(member(sep_init, "raw")) == "1_000"
+    let bin = ok_parse("let b = 0b101")
+    let bin_init = member(at(member(at(member(bin, "body"), 0), "declarations"), 0), "init")
+    assert num_of(member(bin_init, "value")) == 5.0
+    assert text_of(member(bin_init, "raw")) == "0b101"
+    let bsep = ok_parse("let c = 0b1_010")
+    let bsep_init = member(at(member(at(member(bsep, "body"), 0), "declarations"), 0), "init")
+    assert num_of(member(bsep_init, "value")) == 10.0
+    let hexsep = ok_parse("let d = 0x1_F")
+    let hex_init = member(at(member(at(member(hexsep, "body"), 0), "declarations"), 0), "init")
+    assert num_of(member(hex_init, "value")) == 31.0
+    let flt = ok_parse("let e = 1_0.5_0e1_0")
+    let flt_init = member(at(member(at(member(flt, "body"), 0), "declarations"), 0), "init")
+    assert num_of(member(flt_init, "value")) > 0.0
+    assert err_parse("let a = 1__0").contains("1:")
+    assert err_parse("let a = 1_").contains("1:")
+    assert err_parse("let a = 1._5").contains("1:")
+    assert err_parse("let a = 1e_2").contains("Invalid number")
+    assert err_parse("let a = 0x_1").contains("Invalid number")
+    assert err_parse("let a = 0b").contains("Invalid number")
+    assert err_parse("let a = 0b102").contains("1:")
+}
+
+test "native-parser-rejects-deep-and-oversized-sources" {
+    let deep: str = ""
+    let i: u64 = 0u64
+    while i < 200u64 {
+        deep.push("(")
+        i += 1u64
+    }
+    deep.push("1")
+    i = 0u64
+    while i < 200u64 {
+        deep.push(")")
+        i += 1u64
+    }
+    assert err_parse(deep).contains("depth limit")
+    let unary: str = ""
+    i = 0u64
+    while i < 200u64 {
+        unary.push("!")
+        i += 1u64
+    }
+    unary.push("1")
+    assert err_parse(unary).contains("depth limit")
+    let chain: str = "1"
+    i = 0u64
+    while i < 200u64 {
+        chain.push("+1")
+        i += 1u64
+    }
+    assert err_parse(chain).contains("depth limit")
+    let arrs: str = ""
+    i = 0u64
+    while i < 200u64 {
+        arrs.push("[")
+        i += 1u64
+    }
+    arrs.push("1")
+    i = 0u64
+    while i < 200u64 {
+        arrs.push("]")
+        i += 1u64
+    }
+    assert err_parse(arrs).contains("depth limit")
+    let big: str = "a"
+    while big.len() <= 32768u64 {
+        let part = big.clone()
+        big.push(part)
+    }
+    assert err_parse(big).contains("32768 byte limit")
 }

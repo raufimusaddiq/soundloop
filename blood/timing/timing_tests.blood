@@ -253,18 +253,30 @@ test "native-meter-grid-and-bars" {
     assert m.at_tick == 30720 && m.numerator == 1 && m.denominator == 32
     assert meter_ticks_per_bar(MeterPoint { at_tick: 0, numerator: 6, denominator: 8 }) == 2880.0
     let three = parse_ok("{\"bpm\":120,\"meterMap\":[{\"atTick\":3840,\"numerator\":3,\"denominator\":4}]}")
-    assert bar_to_frame(three, 2, 48000) == 96000
-    assert bar_start_at_or_after(three, 0, 48000) == 0
-    assert bar_start_at_or_after(three, 96001, 48000) == 168000
-    assert bar_start_frames(parse_ok("{\"bpm\":120}"), 48000, 100000) is .None
+    match bar_to_frame(three, 2, 48000) {
+        .Ok(v) => assert v == 96000,
+        .Err(_) => assert false,
+    }
+    match bar_start_at_or_after(three, 0, 48000) {
+        .Ok(v) => assert v == 0,
+        .Err(_) => assert false,
+    }
+    match bar_start_at_or_after(three, 96001, 48000) {
+        .Ok(v) => assert v == 168000,
+        .Err(_) => assert false,
+    }
+    match bar_start_frames(parse_ok("{\"bpm\":120}"), 48000, 100000) {
+        .Ok(.None) => {}
+        _ => assert false,
+    }
     match bar_start_frames(three, 48000, 100000) {
-        .Some(frames) => {
+        .Ok(.Some(frames)) => {
             assert frames.len() == 3
             assert frames[0] == 0
             assert frames[1] == 96000
             assert frames[2] == 168000
         }
-        .None => assert false,
+        _ => assert false,
     }
     match bar_frames(three, 3, 3, 48000) {
         .Err(e) => assert e == "untilBar 3 must be after fromBar 3",
@@ -272,6 +284,22 @@ test "native-meter-grid-and-bars" {
     }
     match bar_frames(three, 0, 2, 48000) {
         .Err(e) => assert e == "fromBar must be an integer in 1..268435455",
+        .Ok(_) => assert false,
+    }
+    match bar_frames(Timing.constant(120), 1, 100000, 48000) {
+        .Err(e) => assert e == "tick must be an integer in 0..268435455",
+        .Ok(_) => assert false,
+    }
+    match bar_to_frame(Timing.constant(120), 100000, 48000) {
+        .Err(e) => assert e == "tick must be an integer in 0..268435455",
+        .Ok(_) => assert false,
+    }
+    match bar_start_frames(parse_ok("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":32,\"denominator\":1}]}"), 48000, MAX_SAFE_INTEGER) {
+        .Err(e) => assert e == "tick must be an integer in 0..268435455",
+        .Ok(_) => assert false,
+    }
+    match bar_start_at_or_after(Timing.constant(120), MAX_SAFE_INTEGER, 1) {
+        .Err(e) => assert e == "tick must be an integer in 0..268435455",
         .Ok(_) => assert false,
     }
 }
@@ -401,6 +429,8 @@ test "timing-generated" (seed: u64, mut t: std.Tape) {
     let s_here = seconds_at(timing, tick)
     let s_next = seconds_at(timing, next_tick)
     assert s_next >= s_here
-    let bar_start_frame = bar_to_frame(timing, expected_bar, 48000)
-    assert bar_start_frame <= f_here
+    match bar_to_frame(timing, expected_bar, 48000) {
+        .Ok(bar_start_frame) => assert bar_start_frame <= f_here,
+        .Err(_) => assert false,
+    }
 }

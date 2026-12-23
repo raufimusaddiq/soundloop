@@ -334,6 +334,18 @@ priv fn is_pkg_hash(s: str) -> bool {
     s.len() == 71 && s.starts_with("sha256-") && is_hex_lower(s[7..71])
 }
 
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b & 192u8) != 128u8 {
+            n += 1
+            if b >= 240u8 { n += 1 }
+        }
+    }
+    n
+}
+
 priv fn join_allowed(allowed: [str]) -> str {
     let out: str = ""
     let first: bool = true
@@ -750,7 +762,7 @@ priv fn validate_sections(score: std.json.Value) fails { Bad } {
                         let k = if j == 0 { "id" } else { "name" }
                         match p.get_view(k) {
                             .Some(x) => match x.as_str() {
-                                .Some(s) => if s.trim().len() == 0 || s.len() > 256 {
+                                .Some(s) => if s.trim().len() == 0 || utf16_len(s) > 256 {
                                     fail Bad { msg: "section ${k} must be a non-empty string up to 256 chars" }
                                 },
                                 .None => fail Bad { msg: "section ${k} must be a non-empty string up to 256 chars" },
@@ -817,7 +829,7 @@ priv fn check_count(n: u64, min: i64, max: i64, label: str) fails { Bad } {
 priv fn check_expressive(n: std.json.Value, at: str, duration: i64) fails { Bad } {
     match n.get_view("articulation") {
         .Some(x) => match x.as_str() {
-            .Some(s) => if s.trim().len() == 0 || s.len() > 64 {
+            .Some(s) => if s.trim().len() == 0 || utf16_len(s) > 64 {
                 fail Bad { msg: "${at}: articulation must be a non-empty string up to 64 chars" }
             },
             .None => fail Bad { msg: "${at}: articulation must be a non-empty string up to 64 chars" },
@@ -1295,7 +1307,7 @@ priv fn validate_track(
     let tid = field_str(track, "id") ?? ""
     check_audio_clips(track, tid)?
     let name = match field_str(track, "name") {
-        .Some(s) => if s.trim().len() == 0 || s.len() > 256 {
+        .Some(s) => if s.trim().len() == 0 || utf16_len(s) > 256 {
             fail Bad { msg: "Invalid name for ${tid}" }
         } else { s },
         .None => fail Bad { msg: "Invalid name for ${tid}" },
@@ -1566,12 +1578,12 @@ priv fn inspect(score: std.json.Value) -> ScoreData fails { Bad } {
 
     let pattern_value = match score.get_view("patterns") {
         .Some(v) => v,
-        .None => fail Bad { msg: "Expected patterns array" },
+        .None => fail Bad { msg: "Expected pattern array" },
     }
     let pattern_rows = indexed_rows(pattern_value, "pattern")?
     let track_value = match score.get_view("tracks") {
         .Some(v) => v,
-        .None => fail Bad { msg: "Expected tracks array" },
+        .None => fail Bad { msg: "Expected track array" },
     }
     let track_rows = indexed_rows(track_value, "track")?
     check_count(track_rows.len(), 1, MAX_TRACKS, "track count")?

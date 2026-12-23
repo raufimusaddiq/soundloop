@@ -422,14 +422,77 @@ priv fn has_frozen_track(score: std.json.Value) -> bool {
     false
 }
 
+priv fn int_in_range(v: Option<std.json.Value>, min: f64, max: f64) -> Option<f64> {
+    match v {
+        .Some(.Number { value }) => match parse_num(value.text) {
+            .Some(f) => if std.f64.is_finite(f) && f.trunc() == f && f >= min && f <= max {
+                .Some(f)
+            } else {
+                .None
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn validate_tempo(score: std.json.Value, touching: bool) -> Result<(), str> {
+    if touching || field(score, "bpm").is_some() {
+        if int_in_range(field(score, "bpm"), 30.0, 300.0).is_none() {
+            return .Err("bpm must be an integer in 30..300")
+        }
+    }
+    match field(score, "tempoMap") {
+        .None => .Ok(()),
+        .Some(.List { items }) => {
+            if items.len() > 1024u64 {
+                return .Err("tempoMap count must be an integer in 0..1024")
+            }
+            let last: f64 = -1.0
+            let i: u64 = 0u64
+            while i < items.len() {
+                let raw = items[i]
+                match raw {
+                    .Object { .. } => {},
+                    _ => return .Err("Expected tempoMap point object"),
+                }
+                let at = match int_in_range(field(raw, "atTick"), 0.0, 268435455.0) {
+                    .Some(f) => f,
+                    .None => return .Err("tempoMap atTick must be an integer in 0..268435455"),
+                }
+                if at <= last {
+                    return .Err("tempoMap atTick must increase")
+                }
+                last = at
+                if int_in_range(field(raw, "bpm"), 30.0, 300.0).is_none() {
+                    return .Err("tempoMap bpm must be an integer in 30..300")
+                }
+                match field(raw, "curve") {
+                    .Some(c) => match value_str(c) {
+                        .Some(s) => if s != "step" && s != "linear" {
+                            return .Err("tempoMap curve must be \"step\" or \"linear\", got ${std.json.Value.encode(c)}")
+                        },
+                        .None => return .Err("tempoMap curve must be \"step\" or \"linear\", got ${std.json.Value.encode(c)}"),
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+            .Ok(())
+        }
+        .Some(_) => .Err("Expected tempoMap array"),
+    }
+}
+
 priv fn with_timeline(score: std.json.Value, edit: std.json.Value) -> Result<std.json.Value, str> {
     let next = score.clone()
     let bpm_present = field(edit, "bpm")
+    let tempo_present = field(edit, "tempoMap")
     match bpm_present.clone() {
         .Some(v) => next = set_field(next, "bpm", v),
         .None => {}
     }
-    match field(edit, "tempoMap") {
+    match tempo_present.clone() {
         .Some(v) => next = set_field(next, "tempoMap", v),
         .None => {}
     }
@@ -441,7 +504,12 @@ priv fn with_timeline(score: std.json.Value, edit: std.json.Value) -> Result<std
         .Some(v) => next = set_field(next, "sections", v),
         .None => {}
     }
-    if bpm_present.is_some() || field(edit, "tempoMap").is_some() {
+    let touching: bool = bpm_present.is_some() || tempo_present.is_some()
+    match validate_tempo(next, touching) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    if touching {
         if has_frozen_track(score) {
             if !canonical_eq_value(tempo_segments_value(next), tempo_segments_value(score)) {
                 return .Err("FROZEN_TIMELINE: Thaw frozen tracks before changing tempo.")
@@ -473,6 +541,7 @@ priv fn apply_order(score: std.json.Value, raw_kind: str, ids_value: Option<std.
     if ids.len() != rows.len() {
         return .Err("BAD_ORDER: order for ${kind} must list all ${rows.len()} ids")
     }
+    let rows_map = build_rows_map(rows)
     let seen: Vec<std.json.Value> = []
     let ordered: Vec<std.json.Value> = []
     let i: u64 = 0u64
@@ -494,7 +563,7 @@ priv fn apply_order(score: std.json.Value, raw_kind: str, ids_value: Option<std.
             .Some(s) => s,
             .None => return .Err("BAD_ORDER: order for ${kind} must contain each current id once"),
         }
-        let row = assoc_get(build_rows_map(rows), idstr)
+        let row = assoc_get(rows_map, idstr)
         match row {
             .Some(x) => ordered.push(x),
             .None => return .Err("BAD_ORDER: order for ${kind} must contain each current id once"),
@@ -504,9 +573,31 @@ priv fn apply_order(score: std.json.Value, raw_kind: str, ids_value: Option<std.
     .Ok(set_field(score, fname, list_value(ordered)))
 }
 
+priv fn edit_rows(edit: std.json.Value, key: str) -> Result<Vec<std.json.Value>, str> {
+    match field(edit, key) {
+        .None => {
+            let empty: Vec<std.json.Value> = []
+            .Ok(empty)
+        }
+        .Some(.List { items }) => {
+            let rows: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                rows.push(items[i].clone())
+                i += 1u64
+            }
+            .Ok(rows)
+        }
+        .Some(_) => .Err("Expected ${key} array"),
+    }
+}
+
 pub fn apply(score: std.json.Value, edit: std.json.Value) -> Result<std.json.Value, str> {
     let next: std.json.Value = score.clone()
-    let removes = field_list(edit, "remove")
+    let removes = match edit_rows(edit, "remove") {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
     let i: u64 = 0u64
     while i < removes.len() {
         match apply_removal(next, removes[i]) {
@@ -515,7 +606,10 @@ pub fn apply(score: std.json.Value, edit: std.json.Value) -> Result<std.json.Val
         }
         i += 1u64
     }
-    let replaces = field_list(edit, "replace")
+    let replaces = match edit_rows(edit, "replace") {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
     let j: u64 = 0u64
     while j < replaces.len() {
         match apply_entity(next, replaces[j]) {

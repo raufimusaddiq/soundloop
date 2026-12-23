@@ -14,10 +14,10 @@ struct Extra {
 
 struct Note {
     id: str,
-    at: i64,
-    duration: i64,
-    pitch: i64,
-    velocity: i64,
+    at: f64,
+    duration: f64,
+    pitch: f64,
+    velocity: f64,
     extras: Vec<Extra>,
 }
 
@@ -168,6 +168,12 @@ fn js_mod(a: i64, b: i64) -> i64 {
     a % b
 }
 
+fn js_mod_f(a: f64, b: f64) -> f64 {
+    let q: f64 = a / b
+    let t: f64 = if q < 0.0 { std.f64.ceil(q) } else { std.f64.floor(q) }
+    a - t * b
+}
+
 fn fmin(a: f64, b: f64) -> f64 {
     if a < b { a } else { b }
 }
@@ -177,6 +183,10 @@ fn fmax(a: f64, b: f64) -> f64 {
 }
 
 fn clamp_i(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 {
     if x < lo { lo } else if x > hi { hi } else { x }
 }
 
@@ -205,10 +215,10 @@ fn empty_obj() -> std.json.Value {
 fn note_to_value(n: Note) -> std.json.Value {
     let o = std.json.object()
     o.push("id", jstr(n.id))
-    o.push("at", jint(n.at))
-    o.push("duration", jint(n.duration))
-    o.push("pitch", jint(n.pitch))
-    o.push("velocity", jint(n.velocity))
+    o.push("at", jnum(n.at))
+    o.push("duration", jnum(n.duration))
+    o.push("pitch", jnum(n.pitch))
+    o.push("velocity", jnum(n.velocity))
     for e in n.extras { o.push(e.key, e.value) }
     o.finish()
 }
@@ -223,10 +233,10 @@ fn is_core_key(k: str) -> bool {
     k == "id" || k == "at" || k == "duration" || k == "pitch" || k == "velocity"
 }
 
-fn raw_note_i64(v: std.json.Value, key: str) -> Result<i64, str> {
+fn raw_note_num(v: std.json.Value, key: str) -> Result<f64, str> {
     match field(v, key) {
         .Some(x) => match x.as_f64() {
-            .Some(n) => .Ok(n.to_i64()),
+            .Some(n) => .Ok(n),
             .None => .Err("invalid note"),
         },
         .None => .Err("invalid note"),
@@ -238,10 +248,10 @@ fn parse_note(v: std.json.Value) -> Result<Note, str> {
         .Some(x) => match x.as_str() { .Some(s) => s, .None => "" },
         .None => "",
     }
-    let at: i64 = raw_note_i64(v, "at")?
-    let duration: i64 = raw_note_i64(v, "duration")?
-    let pitch: i64 = raw_note_i64(v, "pitch")?
-    let velocity: i64 = raw_note_i64(v, "velocity")?
+    let at: f64 = raw_note_num(v, "at")?
+    let duration: f64 = raw_note_num(v, "duration")?
+    let pitch: f64 = raw_note_num(v, "pitch")?
+    let velocity: f64 = raw_note_num(v, "velocity")?
     let extras: Vec<Extra> = []
     match v {
         .Object { keys, values } => {
@@ -271,7 +281,7 @@ fn parse_notes(v: std.json.Value) -> Result<Vec<Note>, str> {
     .Ok(out)
 }
 
-fn note_with(n: Note, id: str, at: i64, duration: i64, pitch: i64, velocity: i64) -> Note {
+fn note_with(n: Note, id: str, at: f64, duration: f64, pitch: f64, velocity: f64) -> Note {
     Note { id: id.clone(), at, duration, pitch, velocity, extras: n.extras.clone() }
 }
 
@@ -299,10 +309,27 @@ fn set_pair(mut pairs: Vec<(i64, u64)>, key: i64, value: u64) {
     pairs.push((key, value))
 }
 
+fn find_pair_f64(pairs: Vec<(f64, u64)>, key: f64) -> Option<u64> {
+    for p in pairs {
+        if p.0 == key { return .Some(p.1) }
+    }
+    .None
+}
+
+fn set_pair_f64(mut pairs: Vec<(f64, u64)>, key: f64, value: u64) {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i].1 = value
+            return
+        }
+    }
+    pairs.push((key, value))
+}
+
 fn sorted_at_keys(notes: Vec<Note>) -> Vec<u64> {
-    let keys: Vec<(i64, u64)> = []
+    let keys: Vec<(f64, u64)> = []
     for i in 0..notes.len() { keys.push((notes[i].at, i)) }
-    keys.sort_by(|a: (i64, u64), b: (i64, u64)| -> std.Ordering {
+    keys.sort_by(|a: (f64, u64), b: (f64, u64)| -> std.Ordering {
         if a.0 < b.0 { std.Ordering.Less }
         else if a.0 > b.0 { std.Ordering.Greater }
         else if a.1 < b.1 { std.Ordering.Less }
@@ -316,32 +343,32 @@ fn sorted_at_keys(notes: Vec<Note>) -> Vec<u64> {
 
 fn fix_overlaps(mut notes: Vec<Note>, length: Option<i64>) -> Vec<Note> {
     let n: u64 = notes.len()
-    let keys: Vec<(i64, u64)> = []
+    let keys: Vec<(f64, u64)> = []
     for i in 0..n { keys.push((notes[i].at, i)) }
-    keys.sort_by(|a: (i64, u64), b: (i64, u64)| -> std.Ordering {
+    keys.sort_by(|a: (f64, u64), b: (f64, u64)| -> std.Ordering {
         if a.0 < b.0 { std.Ordering.Less }
         else if a.0 > b.0 { std.Ordering.Greater }
         else if a.1 < b.1 { std.Ordering.Less }
         else if a.1 > b.1 { std.Ordering.Greater }
         else { std.Ordering.Equal }
     })
-    let prev: Vec<(i64, u64)> = []
+    let prev: Vec<(f64, u64)> = []
     for k in keys {
         let i: u64 = k.1
-        let pitch: i64 = notes[i].pitch
-        match find_pair(prev, pitch) {
+        let pitch: f64 = notes[i].pitch
+        match find_pair_f64(prev, pitch) {
             .Some(pi) => {
-                if notes[i].at < notes[pi].at + 1 {
-                    notes[i].at = notes[pi].at + 1
+                if notes[i].at < notes[pi].at + 1.0 {
+                    notes[i].at = notes[pi].at + 1.0
                 }
-                let gap: i64 = notes[i].at - notes[pi].at
-                let d: i64 = notes[pi].duration
+                let gap: f64 = notes[i].at - notes[pi].at
+                let d: f64 = notes[pi].duration
                 if gap < d { d = gap }
-                if d < 1 { d = 1 }
+                if d < 1.0 { d = 1.0 }
                 notes[pi].duration = d
-                set_pair(mut prev, pitch, i)
+                set_pair_f64(mut prev, pitch, i)
             },
-            .None => set_pair(mut prev, pitch, i),
+            .None => set_pair_f64(mut prev, pitch, i),
         }
     }
     match length {
@@ -349,10 +376,10 @@ fn fix_overlaps(mut notes: Vec<Note>, length: Option<i64>) -> Vec<Note> {
         .Some(len) => {
             let out: Vec<Note> = []
             for i in 0..n {
-                if notes[i].at >= len { continue }
-                let d: i64 = notes[i].duration
-                if len - notes[i].at < d { d = len - notes[i].at }
-                if d >= 1 {
+                if notes[i].at >= len.to_f64() { continue }
+                let d: f64 = notes[i].duration
+                if len.to_f64() - notes[i].at < d { d = len.to_f64() - notes[i].at }
+                if d >= 1.0 {
                     notes[i].duration = d
                     out.push(notes[i].clone())
                 }
@@ -605,7 +632,7 @@ fn call_note(args: std.json.Value) -> Result<std.json.Value, str> {
         .Some(v) => extras.push(Extra { key: "expression", value: v }),
         .None => {},
     }
-    let n = Note { id: "n0", at: 0, duration, pitch, velocity, extras }
+    let n = Note { id: "n0", at: 0.0, duration: duration.to_f64(), pitch: pitch.to_f64(), velocity: velocity.to_f64(), extras }
     .Ok(note_to_value(n))
 }
 
@@ -677,7 +704,7 @@ fn call_chord(args: std.json.Value) -> Result<std.json.Value, str> {
     }
     let notes: Vec<Note> = []
     for i in 0..pitches.len() {
-        notes.push(Note { id: "c${i}", at: 0, duration, pitch: pitches[i], velocity: 100, extras: [] })
+        notes.push(Note { id: "c${i}", at: 0.0, duration: duration.to_f64(), pitch: pitches[i].to_f64(), velocity: 100.0, extras: [] })
     }
     .Ok(notes_to_json(notes))
 }
@@ -716,8 +743,8 @@ fn call_scale(args: std.json.Value) -> Result<std.json.Value, str> {
             return .Err("Scale starting at pitch $root exceeds MIDI range 0..127")
         }
         notes.push(Note {
-            id: "s${i}", at: (i.to_i64()) * EIGHTH, duration: EIGHTH,
-            pitch, velocity: 100, extras: [],
+            id: "s${i}", at: ((i.to_i64()) * EIGHTH).to_f64(), duration: EIGHTH.to_f64(),
+            pitch: pitch.to_f64(), velocity: 100.0, extras: [],
         })
     }
     .Ok(notes_to_json(notes))
@@ -742,18 +769,19 @@ fn call_swing(args: std.json.Value) -> Result<std.json.Value, str> {
         .None => empty_obj(),
     }
     let clamp: Option<i64> = clamp_from_options(opts_val, numeric_opt, "swing clampToLength must be a positive integer tick boundary")?
-    let delay: i64 = js_round(ratio * 480.0).to_i64()
+    let delay: f64 = js_round(ratio * 480.0)
     let out: Vec<Note> = []
     for n in notes {
-        let at: i64 = n.at
-        if js_mod(n.at, PPQ) == EIGHTH { at = n.at + delay }
-        let dur: i64 = n.duration
+        let at: f64 = n.at
+        if js_mod_f(n.at, PPQ.to_f64()) == EIGHTH.to_f64() { at = n.at + delay }
+        let dur: f64 = n.duration
         match clamp {
             .Some(c) => {
-                if at >= c { continue }
-                let room: i64 = c - at
+                let cf: f64 = c.to_f64()
+                if at >= cf { continue }
+                let room: f64 = cf - at
                 if room < dur { dur = room }
-                if dur < 1 { continue }
+                if dur < 1.0 { continue }
             },
             .None => {},
         }
@@ -795,13 +823,14 @@ fn call_groove(args: std.json.Value) -> Result<std.json.Value, str> {
     }
     let out: Vec<Note> = []
     for n in notes {
-        let rem: i64 = js_mod(n.at, BAR)
-        let step: u64 = (js_mod(floor_i((rem + STEP / 2).to_f64() / STEP.to_f64()), 16)).to_u64()
-        let tdelta: i64 = js_round(timing[step].to_f64() * amount).to_i64()
-        let new_at: i64 = n.at + tdelta
-        if new_at < 0 { new_at = 0 }
-        let vf: f64 = n.velocity.to_f64() * (1.0 + (vels[step].to_f64() * amount) / 100.0)
-        let new_vel: i64 = clamp_i(js_round(vf).to_i64(), 1, 127)
+        let rem: f64 = js_mod_f(n.at, BAR.to_f64())
+        let step_i: i64 = js_mod(floor_i((rem + (STEP / 2).to_f64()) / STEP.to_f64()), 16)
+        let step: u64 = step_i.to_u64()
+        let tdelta: f64 = js_round(timing[step].to_f64() * amount)
+        let new_at: f64 = n.at + tdelta
+        if new_at < 0.0 { new_at = 0.0 }
+        let vf: f64 = n.velocity * (1.0 + (vels[step].to_f64() * amount) / 100.0)
+        let new_vel: f64 = clamp_f(js_round(vf), 1.0, 127.0)
         out.push(note_with(n, n.id, new_at, n.duration, n.pitch, new_vel))
     }
     .Ok(notes_to_json(fix_overlaps(mut out, clamp)))
@@ -826,11 +855,11 @@ fn call_humanize(args: std.json.Value) -> Result<std.json.Value, str> {
     let rand = rng_new(seed.to_u32())
     let out: Vec<Note> = []
     for n in notes {
-        let s1: i64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * at_ticks.to_f64()).to_i64()
-        let s2: i64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * vel_bound.to_f64()).to_i64()
-        let new_at: i64 = n.at + s1
-        if new_at < 0 { new_at = 0 }
-        let new_vel: i64 = clamp_i(n.velocity + s2, 1, 127)
+        let s1: f64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * at_ticks.to_f64())
+        let s2: f64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * vel_bound.to_f64())
+        let new_at: f64 = n.at + s1
+        if new_at < 0.0 { new_at = 0.0 }
+        let new_vel: f64 = clamp_f(n.velocity + s2, 1.0, 127.0)
         out.push(note_with(n, n.id, new_at, n.duration, n.pitch, new_vel))
     }
     .Ok(notes_to_json(out))
@@ -868,7 +897,7 @@ fn note_from_validated(raw: std.json.Value, id: str, at: i64, duration: i64, pit
         },
         .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
     }
-    Note { id: id.clone(), at, duration, pitch, velocity, extras }
+    Note { id: id.clone(), at: at.to_f64(), duration: duration.to_f64(), pitch: pitch.to_f64(), velocity: velocity.to_f64(), extras }
 }
 
 fn call_players(args: std.json.Value) -> Result<std.json.Value, str> {
@@ -948,12 +977,12 @@ fn call_players(args: std.json.Value) -> Result<std.json.Value, str> {
         let tuning: f64 = (rng_next(mut rand) * 2.0 - 1.0) * cents
         let played: Vec<Note> = []
         for n in notes {
-            let d_at: i64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * timing.to_f64()).to_i64()
-            let d_dur: i64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * duration_bound.to_f64()).to_i64()
-            let d_vel: i64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * velocity_bound.to_f64()).to_i64()
-            let pat: i64 = clamp_i(n.at + d_at, 0, length - 1)
-            let pdur: i64 = max_i(1, n.duration + d_dur)
-            let pvel: i64 = clamp_i(n.velocity + d_vel, 1, 127)
+            let d_at: f64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * timing.to_f64())
+            let d_dur: f64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * duration_bound.to_f64())
+            let d_vel: f64 = js_round((rng_next(mut rand) * 2.0 - 1.0) * velocity_bound.to_f64())
+            let pat: f64 = clamp_f(n.at + d_at, 0.0, (length - 1).to_f64())
+            let pdur: f64 = fmax(1.0, n.duration + d_dur)
+            let pvel: f64 = clamp_f(n.velocity + d_vel, 1.0, 127.0)
             played.push(note_with(n, n.id, pat, pdur, n.pitch, pvel))
         }
         let nexts: Vec<(i64, i64)> = []
@@ -961,33 +990,33 @@ fn call_players(args: std.json.Value) -> Result<std.json.Value, str> {
         loop {
             if ri < 0 { break }
             let i: u64 = ri.to_u64()
-            let pitch: i64 = played[i].pitch
+            let pitch: i64 = played[i].pitch.to_i64()
             let end: i64 = match find_i64(nexts, pitch) {
                 .Some(e) => e,
                 .None => length,
             }
-            if played[i].at > end - 1 { played[i].at = end - 1 }
-            set_pair_i64(mut nexts, pitch, played[i].at)
+            if played[i].at > (end - 1).to_f64() { played[i].at = (end - 1).to_f64() }
+            set_pair_i64(mut nexts, pitch, played[i].at.to_i64())
             ri -= 1
         }
         let previous: Vec<(i64, u64)> = []
         for i in 0..played.len() {
-            let pitch: i64 = played[i].pitch
+            let pitch: i64 = played[i].pitch.to_i64()
             match find_pair(previous, pitch) {
                 .Some(pi) => {
                     let piu: u64 = pi
-                    let pat: i64 = played[piu].at
-                    if played[i].at < pat + 1 { played[i].at = pat + 1 }
-                    let gap: i64 = played[i].at - pat
+                    let pat: f64 = played[piu].at
+                    if played[i].at < pat + 1.0 { played[i].at = pat + 1.0 }
+                    let gap: f64 = played[i].at - pat
                     if gap < played[piu].duration { played[piu].duration = gap }
                     set_pair(mut previous, pitch, i)
                 },
                 .None => {
-                    if played[i].at < 0 { played[i].at = 0 }
+                    if played[i].at < 0.0 { played[i].at = 0.0 }
                     set_pair(mut previous, pitch, i)
                 },
             }
-            let room: i64 = length - played[i].at
+            let room: f64 = length.to_f64() - played[i].at
             if room < played[i].duration { played[i].duration = room }
         }
         let order: Vec<u64> = sorted_at_keys(played)
@@ -1168,21 +1197,21 @@ fn call_strum(args: std.json.Value) -> Result<std.json.Value, str> {
     }
     if !(tilt >= -1.0 && tilt <= 1.0) { return .Err("velTilt must be within -1..1") }
     if !(curve > 0.0 && curve <= 8.0) { return .Err("curve must be within (0, 8]") }
-    let starts: Vec<i64> = []
+    let starts: Vec<f64> = []
     for n in chord_notes {
         if !starts.contains(n.at) { starts.push(n.at) }
     }
     starts.sort()
     let out: Vec<Note> = []
     for g in 0..starts.len() {
-        let at0: i64 = starts[g]
+        let at0: f64 = starts[g]
         let group: Vec<Note> = []
         for n in chord_notes {
             if n.at == at0 { group.push(n.clone()) }
         }
-        let keys: Vec<(i64, str, u64)> = []
+        let keys: Vec<(f64, str, u64)> = []
         for i in 0..group.len() { keys.push((group[i].pitch, group[i].id.clone(), i)) }
-        keys.sort_by(|a: (i64, str, u64), b: (i64, str, u64)| -> std.Ordering {
+        keys.sort_by(|a: (f64, str, u64), b: (f64, str, u64)| -> std.Ordering {
             if a.0 < b.0 { std.Ordering.Less }
             else if a.0 > b.0 { std.Ordering.Greater }
             else {
@@ -1202,45 +1231,51 @@ fn call_strum(args: std.json.Value) -> Result<std.json.Value, str> {
         for i in 0..sorted.len() {
             let n: Note = sorted[i].clone()
             let u: f64 = (i.to_f64()) / last
-            let offset: i64 = js_round(spread.to_f64() * std.f64.pow(u, curve)).to_i64()
-            if n.duration - 1 < offset { offset = n.duration - 1 }
-            let vf: f64 = n.velocity.to_f64() * (1.0 + tilt * (u - 0.5))
-            let new_vel: i64 = clamp_i(js_round(vf).to_i64(), 1, 127)
+            let offset: f64 = js_round(spread.to_f64() * std.f64.pow(u, curve))
+            if n.duration - 1.0 < offset { offset = n.duration - 1.0 }
+            let vf: f64 = n.velocity * (1.0 + tilt * (u - 0.5))
+            let new_vel: f64 = clamp_f(js_round(vf), 1.0, 127.0)
             out.push(note_with(n, n.id, n.at + offset, n.duration - offset, n.pitch, new_vel))
         }
     }
     .Ok(notes_to_json(out))
 }
 
-fn voice_movement(a: Vec<i64>, b: Vec<i64>) -> i64 {
-    let x: Vec<i64> = a.clone()
-    let y: Vec<i64> = b.clone()
+fn vec_i64_to_f64(v: Vec<i64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in v { out.push(x.to_f64()) }
+    out
+}
+
+fn voice_movement(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let x: Vec<f64> = a.clone()
+    let y: Vec<f64> = b.clone()
     x.sort()
     y.sort()
     if x.len() == y.len() {
-        let sum: i64 = 0
+        let sum: f64 = 0.0
         for i in 0..x.len() {
-            let d: i64 = x[i] - y[i]
-            sum += if d < 0 { -d } else { d }
+            let d: f64 = x[i] - y[i]
+            sum += if d < 0.0 { -d } else { d }
         }
         return sum
     }
-    let sum: i64 = 0
+    let sum: f64 = 0.0
     for p in x {
-        let best: i64 = -1
+        let best: f64 = -1.0
         for q in y {
-            let d: i64 = p - q
-            let ad: i64 = if d < 0 { -d } else { d }
-            if best < 0 || ad < best { best = ad }
+            let d: f64 = p - q
+            let ad: f64 = if d < 0.0 { -d } else { d }
+            if best < 0.0 || ad < best { best = ad }
         }
         sum += best
     }
     for q in y {
-        let best: i64 = -1
+        let best: f64 = -1.0
         for p in x {
-            let d: i64 = q - p
-            let ad: i64 = if d < 0 { -d } else { d }
-            if best < 0 || ad < best { best = ad }
+            let d: f64 = q - p
+            let ad: f64 = if d < 0.0 { -d } else { d }
+            if best < 0.0 || ad < best { best = ad }
         }
         sum += best
     }
@@ -1361,7 +1396,7 @@ fn call_voice_lead(args: std.json.Value) -> Result<std.json.Value, str> {
                 let avg: f64 = sum / (v.len().to_f64())
                 (avg - centre).abs()
             } else {
-                voice_movement(prior[ci - 1], v).to_f64() + 0.001 * (v[v.len() - 1] - v[0]).to_f64()
+                voice_movement(vec_i64_to_f64(prior[ci - 1]), vec_i64_to_f64(v)) + 0.001 * (v[v.len() - 1] - v[0]).to_f64()
             }
             if vi == 0 {
                 best_idx = 0
@@ -1373,23 +1408,23 @@ fn call_voice_lead(args: std.json.Value) -> Result<std.json.Value, str> {
         }
         let best: Vec<i64> = candidates[best_idx].clone()
         prior.push(best.clone())
-        let at_val: i64 = match field(spec, "at") {
-            .Some(v) => if v.is_null() { 0 } else { match v.as_f64() { .Some(f) => f.to_i64(), .None => 0 } },
-            .None => 0,
+        let at_val: f64 = match field(spec, "at") {
+            .Some(v) => if v.is_null() { 0.0 } else { match v.as_f64() { .Some(f) => f, .None => 0.0 } },
+            .None => 0.0,
         }
-        let dur_val: i64 = match field(spec, "duration") {
-            .Some(v) => if v.is_null() { PPQ } else { match v.as_f64() { .Some(f) => f.to_i64(), .None => PPQ } },
-            .None => PPQ,
+        let dur_val: f64 = match field(spec, "duration") {
+            .Some(v) => if v.is_null() { PPQ.to_f64() } else { match v.as_f64() { .Some(f) => f, .None => PPQ.to_f64() } },
+            .None => PPQ.to_f64(),
         }
-        let vel_val: i64 = match field(spec, "velocity") {
-            .Some(v) => if v.is_null() { 100 } else { match v.as_f64() { .Some(f) => f.to_i64(), .None => 100 } },
-            .None => 100,
+        let vel_val: f64 = match field(spec, "velocity") {
+            .Some(v) => if v.is_null() { 100.0 } else { match v.as_f64() { .Some(f) => f, .None => 100.0 } },
+            .None => 100.0,
         }
         let voicing_notes: Vec<Note> = []
         for pi in 0..best.len() {
             voicing_notes.push(Note {
                 id: "c${pi}", at: at_val, duration: dur_val,
-                pitch: best[pi], velocity: vel_val, extras: [],
+                pitch: best[pi].to_f64(), velocity: vel_val, extras: [],
             })
         }
         out.push(notes_to_json(voicing_notes))
@@ -1442,12 +1477,12 @@ fn call_phrase(args: std.json.Value) -> Result<std.json.Value, str> {
     let breathe: i64 = int_or_field(options, "breatheTicks", 0, 0, MAX_TICK, "breatheTicks")?
     if notes.len() == 0 { return .Ok(json_list([])) }
     let order: Vec<u64> = sorted_at_keys(notes)
-    let t0: i64 = notes[order[0]].at
-    let t1: i64 = notes[0].at + notes[0].duration
+    let t0: f64 = notes[order[0]].at
+    let t1: f64 = notes[0].at + notes[0].duration
     for n in notes {
         if n.at + n.duration > t1 { t1 = n.at + n.duration }
     }
-    let span: f64 = if t1 - t0 < 1 { 1.0 } else { (t1 - t0).to_f64() }
+    let span: f64 = if t1 - t0 < 1.0 { 1.0 } else { t1 - t0 }
     let has_seed: bool = false
     let seed: i64 = 0
     match field(options, "seed") {
@@ -1464,9 +1499,9 @@ fn call_phrase(args: std.json.Value) -> Result<std.json.Value, str> {
     let dv: f64 = 0.0
     for k in order {
         let idx: u64 = k
-        let at0: i64 = out[idx].at
-        let u: f64 = (at0 - t0).to_f64() / span
-        let beat: i64 = floor_i(js_mod(at0, BAR).to_f64() / PPQ.to_f64()) + 1
+        let at0: f64 = out[idx].at
+        let u: f64 = (at0 - t0) / span
+        let beat: f64 = std.f64.floor(js_mod_f(at0, BAR.to_f64()) / PPQ.to_f64()) + 1.0
         let sh: f64 = if arc == "crescendo" {
             0.82 + 0.36 * u
         } else if arc == "decrescendo" {
@@ -1479,27 +1514,27 @@ fn call_phrase(args: std.json.Value) -> Result<std.json.Value, str> {
         } else {
             0.88 + 0.24 * std.f64.sin(PI * u)
         }
-        let v: f64 = out[idx].velocity.to_f64() * sh
+        let v: f64 = out[idx].velocity * sh
         let accented: bool = false
         for a in accents {
-            if a == beat.to_f64() { accented = true }
+            if a == beat { accented = true }
         }
-        if js_mod(at0, PPQ) == 0 && accented { v += 8.0 }
+        if js_mod_f(at0, PPQ.to_f64()) == 0.0 && accented { v += 8.0 }
         if has_seed {
             dt = 0.85 * dt + (rng_next(mut rand) * 2.0 - 1.0) * 3.0
             dv = 0.8 * dv + (rng_next(mut rand) * 2.0 - 1.0) * 2.0
             let d: f64 = fmax(-10.0, fmin(10.0, dt))
-            let nat: i64 = out[idx].at + js_round(d).to_i64()
-            if nat < 0 { nat = 0 }
+            let nat: f64 = out[idx].at + js_round(d)
+            if nat < 0.0 { nat = 0.0 }
             out[idx].at = nat
             v += dv
         }
-        out[idx].velocity = clamp_i(js_round(v).to_i64(), 1, 127)
+        out[idx].velocity = clamp_f(js_round(v), 1.0, 127.0)
     }
     if breathe != 0 {
         let last_idx: u64 = order[order.len() - 1]
-        let d: i64 = out[last_idx].duration - breathe
-        if d < 1 { d = 1 }
+        let d: f64 = out[last_idx].duration - breathe.to_f64()
+        if d < 1.0 { d = 1.0 }
         out[last_idx].duration = d
     }
     .Ok(notes_to_json(fix_overlaps(mut out, .None)))
@@ -1522,19 +1557,19 @@ pub fn call(name: str, args: std.json.Value) -> Result<std.json.Value, str> {
     if name == "voiceMovement" {
         let a_val: std.json.Value = match arg_at(args, 0) { .Some(v) => v, .None => std.json.Value.Null }
         let b_val: std.json.Value = match arg_at(args, 1) { .Some(v) => v, .None => std.json.Value.Null }
-        let a: Vec<i64> = []
-        let b: Vec<i64> = []
+        let a: Vec<f64> = []
+        let b: Vec<f64> = []
         if a_val.is_array() {
             for i in 0..a_val.len() {
-                match arg_at(a_val, i) { .Some(x) => match x.as_f64() { .Some(f) => a.push(f.to_i64()), .None => {} }, .None => {} }
+                match arg_at(a_val, i) { .Some(x) => match x.as_f64() { .Some(f) => a.push(f), .None => {} }, .None => {} }
             }
         }
         if b_val.is_array() {
             for i in 0..b_val.len() {
-                match arg_at(b_val, i) { .Some(x) => match x.as_f64() { .Some(f) => b.push(f.to_i64()), .None => {} }, .None => {} }
+                match arg_at(b_val, i) { .Some(x) => match x.as_f64() { .Some(f) => b.push(f), .None => {} }, .None => {} }
             }
         }
-        return .Ok(jint(voice_movement(a, b)))
+        return .Ok(jnum(voice_movement(a, b)))
     }
     .Err("Unknown music helper: $name")
 }

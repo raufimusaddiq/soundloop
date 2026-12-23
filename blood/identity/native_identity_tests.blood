@@ -4,6 +4,16 @@ priv fn canon(text: str) -> str fails { std.json.Bad } {
     identity.canonical(std.json.Value.parse(text)?)
 }
 
+priv fn canon_text(text: str) -> str {
+    match identity.canonical_text(text) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
 priv fn obj(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
     let kb: buf<str> = std.buf.new<str>()
     for i in 0..keys.len() { kb.push(keys[i].clone()) }
@@ -116,4 +126,55 @@ test "native-revision parent null and digest" {
     assert identity.revision(.None, "abc123") == "45c3417cfba8df0666f5cbfff776fdbd9dd5a8d77e17d06e20f19ff7617e87e5"
     let zero: str = "0000000000000000000000000000000000000000000000000000000000000000"
     assert identity.revision(.Some(zero), "abc123") == "0bdb1a50faf0083812ae7af91c450f0e9d8ad654c8facb18934148a26380ce00"
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn jtxt(v: std.json.Value, key: str) -> str {
+    match jget(v, key).as_str() {
+        .Some(x) => x,
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "native-canonical-text-raw-fixture" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("../fixtures/blood/identity.json")?
+        let root: std.json.Value = std.json.Value.parse(text) ?? std.json.Value.Null
+        match jget(root, "raw") {
+            .List { items } => {
+                assert items.len() == 4
+                for i in 0..items.len() {
+                    let row = items.get(i).clone()
+                    let input: str = jtxt(row, "input")
+                    let expected: str = jtxt(row, "text")
+                    let wanted_hash: str = jtxt(row, "hash")
+                    let got: str = match identity.canonical_text(input) {
+                        .Ok(v) => v,
+                        .Err(_) => {
+                            assert false
+                            ""
+                        }
+                    }
+                    assert got == expected
+                    assert identity.digest(got) == wanted_hash
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "native-canonical-text-slash-surrogates" {
+    assert canon_text("{\"s\":\"\\/\\ud800x\\udc00\\/\"}") == "{\"s\":\"/\\ud800x\\udc00/\"}"
+    assert canon_text("\"\\ud83d\\ude00\\/\\u00e9\"") == "\"\u{1f600}/\u{e9}\""
+}
+
+test "native-canonical-array-index-order" {
+    assert canon("{\"2\":\"y\",\"10\":\"x\",\"z\":null,\"n\":0,\"x\":1e-7}")? == "{\"2\":\"y\",\"10\":\"x\",\"n\":0,\"x\":1e-7,\"z\":null}"
 }

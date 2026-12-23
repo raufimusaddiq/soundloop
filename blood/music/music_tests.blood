@@ -432,3 +432,52 @@ test "native-voice-lead-phrase-and-dispatch-behavior" {
     assert errmsg(call("nope", jparse("[]"))) == "Unknown music helper: nope"
     assert errmsg(call("chord", jparse("{}"))) == "arguments must be a JSON array"
 }
+
+priv fn is_nontiming(fn_name: str) -> bool {
+    fn_name == "humanize" || fn_name == "swing" || fn_name == "modulate" || fn_name == "phrase" || fn_name == "groove" || fn_name == "voiceLead" || fn_name == "players" || fn_name == "strum" || fn_name == "note" || fn_name == "chord" || fn_name == "scale" || fn_name == "bar"
+}
+
+test "native-music-fixture-replay-nontiming-helpers" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/music.json")?
+        let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { assert false; return } }
+        let cases = match field(root, "cases") {
+            .Some(v) => v,
+            .None => { assert false; return }
+        }
+        let replayed: u64 = 0
+        for i in 0..cases.len() {
+            let c = jidx(cases, i)
+            let fn_name = tstr(jget(c, "fn"))
+            if is_nontiming(fn_name) {
+                let args = jget(c, "args")
+                let expected = jget(c, "result")
+                let got = okval(call(fn_name, args))
+                assert json_eq(got, expected)
+                replayed += 1
+            }
+        }
+        assert replayed == 17
+    }
+}
+
+test "native-music-preserve-fractional-note-fields" {
+    let frac = "[{\"id\":\"b\",\"at\":480.5,\"duration\":240,\"pitch\":64,\"velocity\":99.6}]"
+    let s = okval(call("swing", jparse("[${frac}]")))
+    let sm = jget(jidx(s, 0), "at")
+    let sd = jget(jidx(s, 0), "duration")
+    let sp = jget(jidx(s, 0), "pitch")
+    let sv = jget(jidx(s, 0), "velocity")
+    assert fnum(sm) == 480.5 && fnum(sd) == 240.0 && fnum(sp) == 64.0 && fnum(sv) == 99.6
+    assert json_eq(s, jparse(frac))
+    let clamped = okval(call("swing", jparse("[${frac},0.3,{\"clampToLength\":120}]")))
+    assert clamped.len() == 0
+    let h = okval(call("humanize", jparse("[[{\"id\":\"x\",\"at\":0.5,\"duration\":100.25,\"pitch\":60.5,\"velocity\":99.6}],0,{\"atTicks\":0,\"velocity\":0}]")))
+    let hn = jidx(h, 0)
+    assert fnum(jget(hn, "at")) == 0.5 && fnum(jget(hn, "duration")) == 100.25 && fnum(jget(hn, "pitch")) == 60.5 && fnum(jget(hn, "velocity")) == 99.6
+    let vl = okval(call("voiceLead", jparse("[[{\"symbol\":\"C\",\"at\":1.5,\"duration\":240.25,\"velocity\":80.5}]]")))
+    let vn = jidx(jidx(vl, 0), 0)
+    assert fnum(jget(vn, "at")) == 1.5 && fnum(jget(vn, "duration")) == 240.25 && fnum(jget(vn, "velocity")) == 80.5
+    let p = okval(call("phrase", jparse("[[{\"id\":\"x\",\"at\":0.5,\"duration\":100.25,\"pitch\":60,\"velocity\":100}],{\"breatheTicks\":0}]")))
+    assert fnum(jget(jidx(p, 0), "at")) == 0.5 && fnum(jget(jidx(p, 0), "duration")) == 100.25
+}
