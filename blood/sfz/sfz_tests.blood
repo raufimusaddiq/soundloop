@@ -1,0 +1,263 @@
+namespace sfz_tests
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)? } catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    try { v.at(i)? } catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+priv fn text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn num(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 },
+        _ => 0.0,
+    }
+}
+
+priv fn err_of(r: Result<sfz.Instrument, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn parse_ok(source: str) -> sfz.Instrument {
+    match sfz.parse(source) {
+        .Ok(i) => i,
+        .Err(_) => {
+            assert false
+            sfz.Instrument { regions: [], warnings: [] }
+        },
+    }
+}
+
+priv fn close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 1e-9
+}
+
+test "native-sfz-parses-headers-defines-comments-aliases" {
+    assert sfz.opcodes().len() == 50 && sfz.OPCODE_COUNT == 50
+    let src = "\n// comment\n#define $$LO 36\n#define $$VEL_SPLIT 64\n<control> default_path=samples\\\n<global> loop_mode=one_shot ampeg_release=0.2 /* block */\n<master> volume=-3\n<group> lokey=$$LO hikey=c#3 pitch_keycenter=c3 lovel=1 hivel=$$VEL_SPLIT\n  <region> sample=a b.wav\n  <region> sample=hi.wav lovel=65 hivel=127 tune=-12 pan=-50 seq_length=2 seq_position=2 foo_bar=1\n<group> key=g4 trigger=release rt_decay=3\n<region> sample=rel.wav loopmode=loop_sustain loopstart=100 loopend=900 cutoff=2000 resonance=6 filtype=hpf_2p pitch=7\n"
+    let inst = parse_ok(src)
+    assert inst.regions.len() == 3
+    assert inst.warnings.len() == 1
+    assert inst.warnings[0] == "unsupported opcode foo_bar"
+    let a = inst.regions[0].clone()
+    assert a.sample == "samples/a b.wav"
+    assert a.lokey == 36 && a.hikey == 49 && a.keycenter == 48 && a.lovel == 1 && a.hivel == 64
+    assert a.loop_mode is .OneShot
+    assert a.volume_db == -3.0
+    assert a.ampeg.release == 0.2
+    let b = inst.regions[1].clone()
+    assert b.lovel == 65 && b.hivel == 127 && b.tune == -12.0 && b.pan == -50.0
+    assert b.seq_length == 2 && b.seq_position == 2
+    let c = inst.regions[2].clone()
+    assert c.lokey == 67 && c.hikey == 67 && c.keycenter == 67
+    assert c.trigger is .Release && c.rt_decay == 3.0
+    assert c.loop_mode is .LoopSustain && c.loop_start == .Some(100) && c.loop_end == .Some(900)
+    assert c.cutoff == .Some(2000.0) && c.resonance_db == 6.0 && c.fil_type is .Hpf2p && c.tune == 7.0
+}
+
+test "native-sfz-note-names-and-numbers" {
+    assert sfz.note_number("c4") == .Ok(60)
+    assert sfz.note_number("C#4") == .Ok(61)
+    assert sfz.note_number("db4") == .Ok(61)
+    assert sfz.note_number("a-1") == .Ok(9)
+    assert sfz.note_number("g9") == .Ok(127)
+    assert sfz.note_number("60") == .Ok(60)
+    assert sfz.note_number("60.0") == .Ok(60)
+    assert sfz.note_number("0x3c") == .Ok(60)
+    assert sfz.note_number("1e2") == .Ok(100)
+    assert sfz.note_number("") == .Ok(0)
+    assert sfz.note_number("c10").is_err()
+    assert sfz.note_number("128").is_err()
+    assert sfz.note_number("foo").is_err()
+    let e = match sfz.note_number("c10") { .Err(x) => x, .Ok(_) => "" }
+    assert e == "SFZ: note out of range: c10"
+    let e2 = match sfz.note_number("abc") { .Err(x) => x, .Ok(_) => "" }
+    assert e2 == "SFZ: bad key value: abc"
+}
+
+test "native-sfz-rejects-malformed-inputs" {
+    assert err_of(sfz.parse("<region> sample=a.wav lokey=70 hikey=60")) == "SFZ: lokey 70 > hikey 60"
+    assert err_of(sfz.parse("<region> sample=a.wav lovel=70 hivel=60")) == "SFZ: lovel 70 > hivel 60"
+    assert err_of(sfz.parse("<region> sample=a.wav seq_length=2 seq_position=3")).contains("seq_position 3 > seq_length 2")
+    assert err_of(sfz.parse("<region> sample=a.wav loop_mode=bounce")).contains("unsupported loop_mode bounce")
+    assert err_of(sfz.parse("<region> sample=a.wav fil_type=xxx")).contains("unsupported fil_type xxx")
+    assert err_of(sfz.parse("#include \"x.sfz\"\n<region> sample=a.wav")).contains("#include")
+    assert err_of(sfz.parse("<group> volume=1")) == "SFZ: no playable <region> found"
+    assert err_of(sfz.parse("foo")) == "SFZ: no <region> headers found"
+    assert err_of(sfz.parse("")) == "SFZ: no playable <region> found"
+    assert err_of(sfz.parse("<region> sample=a.wav lovel=abc")) == "SFZ: lovel must be a number, got \"abc\""
+    assert err_of(sfz.parse("<region> sample=a.wav lovel=1.5")) == "SFZ: lovel must be an integer 0..127, got 1.5"
+    assert err_of(sfz.parse("<region> sample=a.wav volume=abc")).contains("volume must be a number, got \"abc\"")
+    assert err_of(sfz.parse("<region> sample=a.wav pan=Infinity")).contains("pan must be a number")
+    assert err_of(sfz.parse("<region> sample=a.wav seq_length=0")).contains("seq_length must be an integer 1..128")
+    let lor = parse_ok("<region> sample=a.wav lorand=0.5 hirand=0.2")
+    assert lor.warnings.len() == 2
+    assert lor.warnings[0] == "unsupported opcode lorand"
+    assert lor.warnings[1] == "unsupported opcode hirand"
+}
+
+test "native-sfz-warnings-and-all-opcodes" {
+    let src = "orphan=1\n<control> default_path=dir\\sub/\n<curve> foo=bar\n<global> volume=0\n<region> sample=x.wav key=60 lokey=0 hikey=127 pitch_keycenter=60 pitch_keytrack=100 tune=1 transpose=1 lovel=1 hivel=127 xfin_lovel=1 xfin_hivel=10 xfout_lovel=100 xfout_hivel=127 amp_veltrack=50 volume=-1 pan=10 seq_length=2 seq_position=1 trigger=attack group=1 off_by=2 sw_lokey=0 sw_hikey=10 sw_last=3 sw_default=3 offset=0 end=100 loop_mode=no_loop loop_start=1 loop_end=50 ampeg_attack=0.1 ampeg_decay=0.1 ampeg_sustain=50 ampeg_release=0.1 cutoff=1000 resonance=2 fil_type=lpf_2p off_time=0.01 rt_decay=1 ampeg_hold=0.1 ampeg_delay=0.1 xf_velcurve=gain xfin_lokey=0 xfin_hikey=10 xfout_lokey=0 xfout_hikey=10 sw_label= Sustain \n<region> sample=skip.wav trigger=weird feet=3\n<region> no_sample=1\n"
+    let inst = parse_ok(src)
+    assert inst.regions.len() == 2
+    let r = inst.regions[0].clone()
+    assert r.sample == "dir/sub/x.wav"
+    assert r.lokey == 0 && r.hikey == 127 && r.lovel == 1 && r.hivel == 127
+    assert r.keycenter == 60 && r.keytrack == 100.0 && r.tune == 1.0 && r.transpose == 1.0
+    assert r.amp_veltrack == 0.5 && r.volume_db == -1.0 && r.pan == 10.0
+    assert r.xfin_lovel == .Some(1) && r.xfin_hivel == .Some(10)
+    assert r.xfout_lovel == .Some(100) && r.xfout_hivel == .Some(127)
+    assert r.xfin_lokey == .Some(0) && r.xfin_hikey == .Some(10)
+    assert r.xfout_lokey == .Some(0) && r.xfout_hikey == .Some(10)
+    assert r.xf_curve is .Gain
+    assert r.seq_length == 2 && r.seq_position == 1
+    assert r.trigger is .Attack && r.group == 1 && r.off_by == 2 && close(r.off_time, 0.01)
+    assert r.sw_lokey == .Some(0) && r.sw_hikey == .Some(10) && r.sw_last == .Some(3) && r.sw_default == .Some(3)
+    assert r.sw_label == .Some("sustain")
+    assert r.offset == 0 && r.end == .Some(100)
+    assert r.loop_mode is .NoLoop && r.loop_start == .Some(1) && r.loop_end == .Some(50)
+    assert close(r.ampeg.delay, 0.1) && close(r.ampeg.attack, 0.1) && close(r.ampeg.hold, 0.1) && close(r.ampeg.decay, 0.1)
+    assert close(r.ampeg.sustain, 0.5) && close(r.ampeg.release, 0.1)
+    assert r.cutoff == .Some(1000.0) && r.resonance_db == 2.0 && r.fil_type is .Lpf2p && r.rt_decay == 1.0
+    assert inst.warnings.len() == 6
+    assert inst.warnings[0] == "opcodes before the first header ignored"
+    assert inst.warnings[1] == "unsupported header <curve>"
+    assert inst.warnings[2] == "unsupported opcode feet"
+    assert inst.warnings[3] == "trigger=weird treated as attack"
+    assert inst.warnings[4] == "unsupported opcode no_sample"
+    assert inst.warnings[5] == "region without sample skipped"
+}
+
+test "native-sfz-defines-macros-and-header-edge-cases" {
+    let src = "#define $$A $$Bx\n#define $$B loud\n#define $$LONG 100\n<region> sample=$$A.wav volume=-$$LONG\n"
+    let inst = parse_ok(src)
+    assert inst.regions[0].sample == "loudx.wav"
+    assert inst.regions[0].volume_db == -100.0
+    let inc = "#define $$X include\n<region> sample=a.wav\n#included\n<region> sample=b.wav"
+    assert err_of(sfz.parse(inc)).contains("#include")
+    let trig = parse_ok("<region> sample=a.wav trigger=release_key loop_mode=loop_continuous ampeg_sustain=150 pan=999 amp_veltrack=-5 cutoff=1 off_time=0")
+    let r = trig.regions[0].clone()
+    assert r.trigger is .Release
+    assert r.loop_mode is .LoopContinuous
+    assert r.ampeg.sustain == 1.0
+    assert r.pan == 100.0
+    assert r.amp_veltrack == 0.0
+    assert r.cutoff == .Some(10.0)
+    assert r.off_time == 0.001
+}
+
+test "native-sfz-velocity-crossfade-and-round-robin" {
+    let src = "<region> sample=soft.wav lokey=60 hikey=60 lovel=1 hivel=60 xfout_lovel=40 xfout_hivel=60\n<region> sample=mid.wav lokey=60 hikey=60 lovel=40 hivel=100 xfin_lovel=40 xfin_hivel=60\n"
+    let inst = parse_ok(src)
+    let trig = sfz.SfzTrigger.new(inst.regions.clone())
+    let low = trig.note_on(60, 20)
+    assert low.len() == 1 && low[0].r#region.sample == "soft.wav"
+    let high = trig.note_on(60, 120)
+    assert high.len() == 0
+    let mid = trig.note_on(60, 45)
+    assert mid.len() == 2
+    let g0 = mid[0].gain
+    let g1 = mid[1].gain
+    assert close(g0 * g0 + g1 * g1, 1.0)
+    assert g0 > g1
+    let kit = "<region> sample=k1.wav lokey=38 hikey=38 seq_length=2 seq_position=1\n<region> sample=k2.wav lokey=38 hikey=38 seq_length=2 seq_position=2\n<region> sample=s.wav lokey=36 hikey=36 seq_length=2 seq_position=1\n<region> sample=t.wav lokey=36 hikey=36 seq_length=2 seq_position=2\n"
+    let kinst = parse_ok(kit)
+    let t2 = sfz.SfzTrigger.new(kinst.regions.clone())
+    assert t2.note_on(38, 100)[0].r#region.sample == "k1.wav"
+    assert t2.note_on(38, 100)[0].r#region.sample == "k2.wav"
+    assert t2.note_on(38, 100)[0].r#region.sample == "k1.wav"
+    assert t2.note_on(36, 100)[0].r#region.sample == "s.wav"
+    assert t2.note_on(38, 100)[0].r#region.sample == "k2.wav"
+    t2.reset()
+    assert t2.note_on(38, 100)[0].r#region.sample == "k1.wav"
+}
+
+test "native-sfz-release-keyswitch-and-articulation" {
+    let src = "<group> sw_lokey=24 sw_hikey=25 sw_default=24 sw_last=24 sw_label=sustain lokey=26 hikey=127\n<region> sample=sus.wav\n<group> sw_lokey=24 sw_hikey=25 sw_last=25 sw_label=staccato lokey=26 hikey=127 ampeg_sustain=0\n<region> sample=stac.wav\n<group> trigger=release rt_decay=6 volume=-14\n<region> sample=rel.wav lokey=26 hikey=127 pitch_keytrack=0\n"
+    let inst = parse_ok(src)
+    let trig = sfz.SfzTrigger.new(inst.regions.clone())
+    assert trig.sw_last == .Some(24)
+    assert trig.note_on(60, 100)[0].r#region.sample == "sus.wav"
+    assert trig.note_on(25, 100).len() == 0
+    assert trig.sw_last == .Some(25)
+    assert trig.note_on(60, 100)[0].r#region.sample == "stac.wav"
+    trig.articulate("SUSTAIN")
+    assert trig.sw_last == .Some(24)
+    assert trig.note_on(60, 100)[0].r#region.sample == "sus.wav"
+    trig.articulate("c#1")
+    assert trig.sw_last == .Some(25)
+    trig.articulate("nope")
+    assert trig.sw_last == .Some(25)
+    let quick = trig.note_off(60, 100, 0.1)
+    let long = trig.note_off(60, 100, 4.0)
+    assert quick.len() == 1 && long.len() == 1
+    assert quick[0].r#region.sample == "rel.wav"
+    assert long[0].gain < quick[0].gain
+    assert close(quick[0].gain / long[0].gain, std.f64.pow(10.0, 6.0 * 3.9 / 20.0))
+    trig.reset()
+    assert trig.sw_last == .Some(24)
+}
+
+test "native-sfz-chokes-plan-and-replay-order" {
+    let src = "<region> sample=oh.wav lokey=46 hikey=46 group=1 off_by=2 off_time=0.01\n<region> sample=ch.wav lokey=42 hikey=42 group=2\n<region> sample=plain.wav lokey=60 hikey=60\n"
+    let inst = parse_ok(src)
+    let notes: Vec<sfz.PlanNote> = [
+        sfz.PlanNote { start: 0, dur: 100, pitch: 46, velocity: 100, articulation: .None },
+        sfz.PlanNote { start: 5000, dur: 10, pitch: 42, velocity: 100, articulation: .None },
+    ]
+    let plan = sfz.plan_triggers(inst.regions.clone(), notes, 48000)
+    assert plan.len() == 2
+    assert plan[0].frame == 0 && plan[0].group == 1
+    assert plan[1].frame == 5000 && plan[1].group == 2
+    let notes2: Vec<sfz.PlanNote> = [
+        sfz.PlanNote { start: 0, dur: 100, pitch: 60, velocity: 100, articulation: .None },
+        sfz.PlanNote { start: 100, dur: 50, pitch: 60, velocity: 100, articulation: .Some("sustain") },
+    ]
+    let ev = sfz.replay_triggers(inst.regions.clone(), notes2, 48000)
+    assert ev.len() == 4
+    assert ev[0].frame == 0 && ev[0].on
+    assert ev[1].frame == 100 && !ev[1].on && ev[1].note == 0
+    assert ev[2].frame == 100 && ev[2].on && ev[2].note == 1
+    assert ev[2].hits.len() == 1 && ev[2].hits[0].r#region.sample == "plain.wav"
+    let ev2 = sfz.replay_triggers(inst.regions.clone(), notes2, 48000)
+    assert ev2[1].hits.len() == ev[1].hits.len()
+}
+
+test "native-sfz-inspect-json-shape" {
+    let src = "#define $$K 60\n<region> sample=a.wav key=$$K lovel=1 hivel=50 xfin_lovel=20 xfin_hivel=40 seq_length=2 seq_position=1 trigger=attack sw_label=Legato ampeg_sustain=50 foo=1\n<region> sample=b.wav key=64\n"
+    match sfz.inspect(src) {
+        .Ok(v) => {
+            let rs = field(v, "regions")
+            let ws = field(v, "warnings")
+            assert match ws { .List { items } => items.len() == 1, _ => false }
+            assert text(at(ws, 0)) == "unsupported opcode foo"
+            let r0 = at(rs, 0)
+            assert text(field(r0, "sample")) == "a.wav"
+            assert num(field(r0, "lokey")) == 60.0
+            assert num(field(r0, "hikey")) == 60.0
+            assert num(field(r0, "xfinLovel")) == 20.0
+            assert text(field(r0, "trigger")) == "attack"
+            assert text(field(r0, "loopMode")) == "no_loop"
+            assert text(field(r0, "filType")) == "lpf_2p"
+            assert text(field(r0, "swLabel")) == "legato"
+            let amp = field(r0, "ampeg")
+            assert num(field(amp, "sustain")) == 0.5
+            assert field(r0, "cutoff") is .Null
+            assert field(r0, "end") is .Null
+            let r1 = at(rs, 1)
+            assert text(field(r1, "sample")) == "b.wav"
+        },
+        .Err(_) => assert false,
+    }
+}

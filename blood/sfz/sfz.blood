@@ -1,0 +1,1528 @@
+namespace sfz
+
+pub const OPCODE_COUNT: u64 = 50
+
+pub fn opcodes() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("sample")
+    out.push("default_path")
+    out.push("key")
+    out.push("lokey")
+    out.push("hikey")
+    out.push("pitch_keycenter")
+    out.push("pitch_keytrack")
+    out.push("tune")
+    out.push("transpose")
+    out.push("lovel")
+    out.push("hivel")
+    out.push("xfin_lokey")
+    out.push("xfin_hikey")
+    out.push("xfout_lokey")
+    out.push("xfout_hikey")
+    out.push("xfin_lovel")
+    out.push("xfin_hivel")
+    out.push("xfout_lovel")
+    out.push("xfout_hivel")
+    out.push("xf_keycurve")
+    out.push("xf_velcurve")
+    out.push("amp_veltrack")
+    out.push("volume")
+    out.push("pan")
+    out.push("seq_length")
+    out.push("seq_position")
+    out.push("trigger")
+    out.push("rt_decay")
+    out.push("group")
+    out.push("off_by")
+    out.push("off_time")
+    out.push("sw_lokey")
+    out.push("sw_hikey")
+    out.push("sw_last")
+    out.push("sw_default")
+    out.push("sw_label")
+    out.push("offset")
+    out.push("end")
+    out.push("loop_mode")
+    out.push("loop_start")
+    out.push("loop_end")
+    out.push("ampeg_delay")
+    out.push("ampeg_attack")
+    out.push("ampeg_hold")
+    out.push("ampeg_decay")
+    out.push("ampeg_sustain")
+    out.push("ampeg_release")
+    out.push("cutoff")
+    out.push("resonance")
+    out.push("fil_type")
+    out
+}
+
+@derive(Copy, Eq)
+pub enum TriggerKind {
+    Attack,
+    Release,
+}
+
+@derive(Copy, Eq)
+pub enum LoopMode {
+    NoLoop,
+    OneShot,
+    LoopContinuous,
+    LoopSustain,
+}
+
+@derive(Copy, Eq)
+pub enum FilType {
+    Lpf1p,
+    Lpf2p,
+    Hpf1p,
+    Hpf2p,
+    Bpf2p,
+    Brf2p,
+}
+
+@derive(Copy, Eq)
+pub enum XfCurve {
+    Power,
+    Gain,
+}
+
+pub fn TriggerKind.as_str(k: TriggerKind) -> str {
+    match k {
+        .Attack => "attack",
+        .Release => "release",
+    }
+}
+
+pub fn LoopMode.as_str(m: LoopMode) -> str {
+    match m {
+        .NoLoop => "no_loop",
+        .OneShot => "one_shot",
+        .LoopContinuous => "loop_continuous",
+        .LoopSustain => "loop_sustain",
+    }
+}
+
+pub fn FilType.as_str(f: FilType) -> str {
+    match f {
+        .Lpf1p => "lpf_1p",
+        .Lpf2p => "lpf_2p",
+        .Hpf1p => "hpf_1p",
+        .Hpf2p => "hpf_2p",
+        .Bpf2p => "bpf_2p",
+        .Brf2p => "brf_2p",
+    }
+}
+
+pub fn XfCurve.as_str(c: XfCurve) -> str {
+    match c {
+        .Power => "power",
+        .Gain => "gain",
+    }
+}
+
+@derive(Copy)
+pub struct Ampeg {
+    pub delay: f64,
+    pub attack: f64,
+    pub hold: f64,
+    pub decay: f64,
+    pub sustain: f64,
+    pub release: f64,
+}
+
+pub struct Region {
+    pub sample: str,
+    pub lokey: u64,
+    pub hikey: u64,
+    pub lovel: u64,
+    pub hivel: u64,
+    pub keycenter: u64,
+    pub keytrack: f64,
+    pub tune: f64,
+    pub transpose: f64,
+    pub volume_db: f64,
+    pub pan: f64,
+    pub amp_veltrack: f64,
+    pub xfin_lokey: Option<u64>,
+    pub xfin_hikey: Option<u64>,
+    pub xfout_lokey: Option<u64>,
+    pub xfout_hikey: Option<u64>,
+    pub xfin_lovel: Option<u64>,
+    pub xfin_hivel: Option<u64>,
+    pub xfout_lovel: Option<u64>,
+    pub xfout_hivel: Option<u64>,
+    pub xf_curve: XfCurve,
+    pub seq_length: u64,
+    pub seq_position: u64,
+    pub trigger: TriggerKind,
+    pub group: u64,
+    pub off_by: u64,
+    pub off_time: f64,
+    pub sw_lokey: Option<u64>,
+    pub sw_hikey: Option<u64>,
+    pub sw_last: Option<u64>,
+    pub sw_default: Option<u64>,
+    pub sw_label: Option<str>,
+    pub offset: u64,
+    pub end: Option<u64>,
+    pub loop_mode: LoopMode,
+    pub loop_start: Option<u64>,
+    pub loop_end: Option<u64>,
+    pub ampeg: Ampeg,
+    pub cutoff: Option<f64>,
+    pub resonance_db: f64,
+    pub fil_type: FilType,
+    pub rt_decay: f64,
+}
+
+pub struct Instrument {
+    pub regions: Vec<Region>,
+    pub warnings: Vec<str>,
+}
+
+pub struct Hit {
+    pub r#region: Region,
+    pub index: u64,
+    pub gain: f64,
+}
+
+pub struct PlanNote {
+    pub start: u64,
+    pub dur: u64,
+    pub pitch: u64,
+    pub velocity: u64,
+    pub articulation: Option<str>,
+}
+
+pub struct TriggerEvent {
+    pub frame: u64,
+    pub on: bool,
+    pub note: u64,
+    pub pitch: u64,
+    pub velocity: u64,
+    pub sw_last: Option<u64>,
+    pub hits: Vec<Hit>,
+}
+
+@derive(Copy)
+pub struct PlannedGroup {
+    pub frame: u64,
+    pub group: u64,
+}
+
+priv enum Fail {
+    Msg { text: str },
+}
+
+priv fn fail_msg(msg: str) -> Fail {
+    Fail.Msg { text: msg.clone() }
+}
+
+priv struct Scope {
+    keys: Vec<str>,
+    vals: Vec<str>,
+}
+
+priv fn Scope.new() -> Scope {
+    Scope { keys: Vec.new<str>(), vals: Vec.new<str>() }
+}
+
+priv fn Scope.get(s: Scope, k: str) -> Option<str> {
+    for i in 0..s.keys.len() {
+        if s.keys[i] == k {
+            return Option.Some(s.vals[i].clone())
+        }
+    }
+    Option.None
+}
+
+priv fn Scope.set(mut s: Scope, k: str, v: str) {
+    for i in 0..s.keys.len() {
+        if s.keys[i] == k {
+            s.vals[i] = v.clone()
+            return
+        }
+    }
+    s.keys.push(k.clone())
+    s.vals.push(v.clone())
+}
+
+priv fn merge_scope(mut dst: Scope, src: Scope) {
+    for i in 0..src.keys.len() {
+        dst.set(src.keys[i].clone(), src.vals[i].clone())
+    }
+}
+
+priv struct Def {
+    key: str,
+    val: str,
+}
+
+priv struct HeaderPos {
+    name: str,
+    start: u64,
+    after: u64,
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+priv fn is_alnum_us(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn find_sub_from(s: str, needle: str, from: u64) -> u64 {
+    std.text.find_sub_in(s, from, s.len(), needle) ?? s.len()
+}
+
+priv fn match_lit(s: str, at: u64, lit: str) -> bool {
+    let n: u64 = s.len()
+    let m: u64 = lit.len()
+    if at + m > n { return false }
+    for k in 0..m {
+        if s.byte(at + k) != lit.byte(k) { return false }
+    }
+    true
+}
+
+priv fn normalize_newlines(s: str) -> str {
+    let a = std.text.replace(s, "\r\n", "\n")
+    std.text.replace(a, "\r", "\n")
+}
+
+priv fn strip_comments(input: str) -> str {
+    let n: u64 = input.len()
+    let out: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        if input.byte(i) == 47 && input.byte(i + 1) == 42 {
+            let close = find_sub_from(input, "*/", i + 2)
+            if close < n {
+                out.push(input[start..i].clone())
+                out.push(" ")
+                i = close + 2
+                start = i
+                continue
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+    out.push(input[start..n].clone())
+    let n2: u64 = out.len()
+    let res: str = ""
+    let start2: u64 = 0
+    let j: u64 = 0
+    while j + 1 < n2 {
+        if out.byte(j) == 47 && out.byte(j + 1) == 47 {
+            res.push(out[start2..j].clone())
+            let nl = std.text.find_byte_in(out, j + 2, n2, 10)
+            if nl >= n2 {
+                start2 = n2
+                j = n2
+                break
+            }
+            start2 = nl
+            j = nl
+            continue
+        }
+        j += 1
+    }
+    res.push(out[start2..n2].clone())
+    res
+}
+
+priv fn parse_define_line(line: str) -> Option<(str, str)> {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+    if i + 7 > n { return Option.None }
+    if !(line.byte(i) == 35 && line.byte(i + 1) == 100 && line.byte(i + 2) == 101 && line.byte(i + 3) == 102 && line.byte(i + 4) == 105 && line.byte(i + 5) == 110 && line.byte(i + 6) == 101) {
+        return Option.None
+    }
+    i += 7
+    let ws: u64 = i
+    while i < n && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+    if i == ws || i >= n { return Option.None }
+    if line.byte(i) != 36 { return Option.None }
+    i += 1
+    let key_start: u64 = i
+    while i < n && is_alnum_us(line.byte(i)) { i += 1 }
+    if i == key_start { return Option.None }
+    let key = line[key_start - 1..i].clone()
+    if i >= n || !(line.byte(i) == 32 || line.byte(i) == 9) { return Option.None }
+    while i < n && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+    let value = std.text.trim(line[i..n].clone())
+    Option.Some((key, value))
+}
+
+priv fn line_has_include(line: str) -> bool {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+    if i + 8 > n { return false }
+    line.byte(i) == 35 && line.byte(i + 1) == 105 && line.byte(i + 2) == 110 && line.byte(i + 3) == 99 && line.byte(i + 4) == 108 && line.byte(i + 5) == 117 && line.byte(i + 6) == 100 && line.byte(i + 7) == 101
+}
+
+priv fn extract_defines(text: str) -> (str, Vec<Def>) {
+    let defs: Vec<Def> = []
+    let out: str = ""
+    let n: u64 = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || text.byte(i) == 10 {
+            let line = text[start..i].clone()
+            match parse_define_line(line) {
+                .Some(pair) => defs.push(Def { key: pair.0, val: pair.1 }),
+                .None => out.push(line),
+            }
+            if i < n { out.push("\n") }
+            i += 1
+            start = i
+            continue
+        }
+        i += 1
+    }
+    (out, defs)
+}
+
+priv fn text_has_include(text: str) -> bool {
+    let n: u64 = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || text.byte(i) == 10 {
+            if line_has_include(text[start..i].clone()) { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sorted_def_order(defs: Vec<Def>) -> Vec<u64> {
+    let n: u64 = defs.len()
+    let used: Vec<bool> = []
+    for i in 0..n { used.push(false) }
+    let order: Vec<u64> = []
+    while order.len() < n {
+        let best: u64 = 0
+        let has: bool = false
+        let best_len: u64 = 0
+        for i in 0..n {
+            if !used[i] {
+                let l: u64 = defs[i].key.len()
+                if !has || l > best_len {
+                    best = i
+                    best_len = l
+                    has = true
+                }
+            }
+        }
+        used[best] = true
+        order.push(best)
+    }
+    order
+}
+
+priv fn count_sub(s: str, needle: str) -> u64 {
+    let n: u64 = s.len()
+    let m: u64 = needle.len()
+    if m == 0 || m > n { return 0 }
+    let count: u64 = 0
+    let at: u64 = 0
+    while at + m <= n {
+        match std.text.find_sub_in(s, at, n, needle) {
+            .Some(hit) => {
+                count += 1
+                at = hit + m
+            },
+            .None => break,
+        }
+    }
+    count
+}
+
+priv fn expand_defines(text: str, defs: Vec<Def>) -> str fails { Fail } {
+    let max_text: i64 = 4194304
+    let scan_budget: i64 = 67108864
+    let order = sorted_def_order(defs)
+    let current: str = text.clone()
+    let cur_len: i64 = current.len().to_i64()
+    for oi in 0..order.len() {
+        let idx: u64 = order[oi]
+        scan_budget -= cur_len
+        if scan_budget < 0 { fail fail_msg("SFZ: too much macro expansion work") }
+        let key: str = defs[idx].key.clone()
+        let val: str = defs[idx].val.clone()
+        let occ: u64 = count_sub(current, key)
+        if occ > 0 {
+            let delta: i64 = val.len().to_i64() - key.len().to_i64()
+            let projected: i64 = cur_len + delta * occ.to_i64()
+            if projected > max_text { fail fail_msg("SFZ: expanded mapping exceeds 4 Mi characters") }
+            current = std.text.replace(current, key, val)
+            cur_len = projected
+        }
+    }
+    current
+}
+
+priv fn header_at(s: str, i: u64) -> Option<(str, u64)> {
+    if s.byte(i) != 60 { return Option.None }
+    if match_lit(s, i, "<control>") { return Option.Some(("control", i + 9)) }
+    if match_lit(s, i, "<global>") { return Option.Some(("global", i + 8)) }
+    if match_lit(s, i, "<master>") { return Option.Some(("master", i + 8)) }
+    if match_lit(s, i, "<group>") { return Option.Some(("group", i + 7)) }
+    if match_lit(s, i, "<region>") { return Option.Some(("region", i + 8)) }
+    if match_lit(s, i, "<curve>") { return Option.Some(("curve", i + 7)) }
+    if match_lit(s, i, "<effect>") { return Option.Some(("effect", i + 8)) }
+    if match_lit(s, i, "<midi>") { return Option.Some(("midi", i + 6)) }
+    if match_lit(s, i, "<sample>") { return Option.Some(("sample", i + 8)) }
+    Option.None
+}
+
+priv fn find_headers(text: str) -> Vec<HeaderPos> {
+    let out: Vec<HeaderPos> = []
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == 60 {
+            match header_at(text, i) {
+                .Some(hit) => {
+                    out.push(HeaderPos { name: hit.0, start: i, after: hit.1 })
+                    i = hit.1
+                    continue
+                },
+                .None => {},
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_opcodes(body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n: u64 = body.len()
+    let i: u64 = 0
+    let has_prev: bool = false
+    let pname: str = ""
+    let pstart: u64 = 0
+    while i < n {
+        let b: u8 = body.byte(i)
+        if is_ident_start(b) {
+            let j: u64 = i + 1
+            while j < n && is_ident_cont(body.byte(j)) { j += 1 }
+            if j < n && body.byte(j) == 61 {
+                if has_prev {
+                    let value = std.text.trim(body[pstart..i].clone())
+                    out.push((pname.clone(), value))
+                }
+                pname = body[i..j].clone()
+                pstart = j + 1
+                has_prev = true
+                i = j + 1
+                continue
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    if has_prev {
+        let value = std.text.trim(body[pstart..n].clone())
+        out.push((pname, value))
+    }
+    out
+}
+
+priv fn canonical_opcode(raw: str) -> str {
+    if raw == "loopmode" { return "loop_mode" }
+    if raw == "loopstart" { return "loop_start" }
+    if raw == "loopend" { return "loop_end" }
+    if raw == "filtype" { return "fil_type" }
+    if raw == "pitch" { return "tune" }
+    if raw == "lorand" || raw == "hirand" { return "" }
+    raw.clone()
+}
+
+priv fn known_opcode(k: str) -> bool {
+    if k == "sample" || k == "default_path" || k == "key" || k == "lokey" || k == "hikey" { return true }
+    if k == "pitch_keycenter" || k == "pitch_keytrack" || k == "tune" || k == "transpose" { return true }
+    if k == "lovel" || k == "hivel" || k == "xfin_lokey" || k == "xfin_hikey" { return true }
+    if k == "xfout_lokey" || k == "xfout_hikey" || k == "xfin_lovel" || k == "xfin_hivel" { return true }
+    if k == "xfout_lovel" || k == "xfout_hivel" || k == "xf_keycurve" || k == "xf_velcurve" { return true }
+    if k == "amp_veltrack" || k == "volume" || k == "pan" || k == "seq_length" || k == "seq_position" { return true }
+    if k == "trigger" || k == "rt_decay" || k == "group" || k == "off_by" || k == "off_time" { return true }
+    if k == "sw_lokey" || k == "sw_hikey" || k == "sw_last" || k == "sw_default" || k == "sw_label" { return true }
+    if k == "offset" || k == "end" || k == "loop_mode" || k == "loop_start" || k == "loop_end" { return true }
+    if k == "ampeg_delay" || k == "ampeg_attack" || k == "ampeg_hold" || k == "ampeg_decay" { return true }
+    if k == "ampeg_sustain" || k == "ampeg_release" || k == "cutoff" || k == "resonance" || k == "fil_type" { return true }
+    false
+}
+
+priv fn add_warn(mut ws: Vec<str>, w: str) {
+    for i in 0..ws.len() {
+        if ws[i] == w { return }
+    }
+    ws.push(w.clone())
+}
+
+priv fn digit_val(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { return b.to_u64() - 48 }
+    if b >= 97 && b <= 102 { return b.to_u64() - 87 }
+    if b >= 65 && b <= 70 { return b.to_u64() - 55 }
+    99
+}
+
+priv fn js_radix_num(t: str, radix: u64) -> Option<f64> {
+    let n: u64 = t.len()
+    if n <= 2 { return Option.None }
+    let acc: f64 = 0.0
+    for i in 2..n {
+        let d: u64 = digit_val(t.byte(i))
+        if d >= radix { return Option.None }
+        acc = acc * radix.to_f64() + d.to_f64()
+    }
+    Option.Some(acc)
+}
+
+priv fn js_parse_num(v: str) -> Option<f64> {
+    let t = std.text.trim(v)
+    let n: u64 = t.len()
+    if n == 0 { return Option.Some(0.0) }
+    let b0: u8 = t.byte(0)
+    if n >= 2 && b0 == 48 {
+        let b1: u8 = t.byte(1)
+        if b1 == 120 || b1 == 88 { return js_radix_num(t, 16) }
+        if b1 == 98 || b1 == 66 { return js_radix_num(t, 2) }
+        if b1 == 111 || b1 == 79 { return js_radix_num(t, 8) }
+    }
+    let i: u64 = 0
+    let neg: bool = false
+    if b0 == 43 || b0 == 45 {
+        neg = b0 == 45
+        i += 1
+    }
+    let int_start: u64 = i
+    while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+    let int_end: u64 = i
+    let dot: bool = false
+    let fs: u64 = i
+    let fe: u64 = i
+    if i < n && t.byte(i) == 46 {
+        dot = true
+        i += 1
+        let sp: u64 = i
+        while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+        fs = sp
+        fe = i
+    }
+    if int_end == int_start && (!dot || fe == fs) { return Option.None }
+    let exp: bool = false
+    let exp_start: u64 = i
+    if i < n && (t.byte(i) == 101 || t.byte(i) == 69) {
+        exp = true
+        i += 1
+        if i < n && (t.byte(i) == 43 || t.byte(i) == 45) { i += 1 }
+        let es: u64 = i
+        while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+        if i == es { return Option.None }
+    }
+    if i != n { return Option.None }
+    let out: str = ""
+    if neg { out.push("-") }
+    if int_end > int_start { out.push(t[int_start..int_end].clone()) } else { out.push("0") }
+    if dot {
+        out.push(".")
+        if fe > fs { out.push(t[fs..fe].clone()) } else { out.push("0") }
+    }
+    if exp { out.push(t[exp_start..n].clone()) }
+    try {
+        let x = std.num.parse_f64(out)?
+        Option.Some(x)
+    } catch { std.Malformed { .. } => Option.None }
+}
+
+priv fn num_error(name: str, v: str) -> Fail {
+    let q: str = std.json.Value.Str { value: v.clone() }.encode()
+    let msg: str = "SFZ: "
+    msg.push(name)
+    msg.push(" must be a number, got ")
+    msg.push(q)
+    fail_msg(msg)
+}
+
+priv fn int_error(name: str, v: str, lo: u64, hi: u64) -> Fail {
+    let msg: str = "SFZ: "
+    msg.push(name)
+    msg.push(" must be an integer ")
+    msg.push_u64(lo)
+    msg.push("..")
+    msg.push_u64(hi)
+    msg.push(", got ")
+    msg.push(v)
+    fail_msg(msg)
+}
+
+priv fn parse_num(name: str, v: str) -> f64 fails { Fail } {
+    match js_parse_num(v) {
+        .Some(x) => {
+            if std.f64.is_finite(x) { x } else { fail num_error(name, v) }
+        },
+        .None => fail num_error(name, v),
+    }
+}
+
+priv fn parse_int(name: str, v: str, lo: u64, hi: u64) -> u64 fails { Fail } {
+    let x = parse_num(name, v)?
+    if !(std.f64.is_finite(x) && std.f64.trunc(x) == x && x >= lo.to_f64() && x <= hi.to_f64()) {
+        fail int_error(name, v, lo, hi)
+    }
+    x.to_u64()
+}
+
+priv fn note_out_error(v: str) -> Fail {
+    let msg: str = "SFZ: note out of range: "
+    msg.push(v)
+    fail_msg(msg)
+}
+
+priv fn bad_key_error(v: str) -> Fail {
+    let msg: str = "SFZ: bad key value: "
+    msg.push(v)
+    fail_msg(msg)
+}
+
+priv fn semi_of(b: u8) -> i64 {
+    let l: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+    if l == 99 { return 0 }
+    if l == 100 { return 2 }
+    if l == 101 { return 4 }
+    if l == 102 { return 5 }
+    if l == 103 { return 7 }
+    if l == 97 { return 9 }
+    if l == 98 { return 11 }
+    -1
+}
+
+priv fn note_number_fail(v: str) -> u64 fails { Fail } {
+    let t = std.text.trim(v)
+    let n: u64 = t.len()
+    if n >= 2 {
+        let first: u8 = t.byte(0)
+        let semi: i64 = semi_of(first)
+        if semi >= 0 {
+            let i: u64 = 1
+            let acc: bool = false
+            let flat: bool = false
+            if i < n {
+                let b: u8 = t.byte(i)
+                if b == 35 { acc = true; i += 1 }
+                else if b == 98 { flat = true; i += 1 }
+            }
+            let neg: bool = false
+            if i < n && t.byte(i) == 45 { neg = true; i += 1 }
+            let ds: u64 = i
+            let oct: i64 = 0
+            let too_big: bool = false
+            while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 {
+                if oct > 1000000 { too_big = true } else { oct = oct * 10 + (t.byte(i).to_u64() - 48).to_i64() }
+                i += 1
+            }
+            if i > ds && i == n {
+                if too_big { fail note_out_error(v) }
+                if neg { oct = -oct }
+                let nn: i64 = (oct + 1) * 12 + semi
+                if acc { nn += 1 }
+                if flat { nn -= 1 }
+                if nn < 0 || nn > 127 { fail note_out_error(v) }
+                return nn.to_u64()
+            }
+        }
+    }
+    match js_parse_num(v) {
+        .Some(x) => {
+            if std.f64.is_finite(x) && std.f64.trunc(x) == x && x >= 0.0 && x <= 127.0 {
+                x.to_u64()
+            } else {
+                fail bad_key_error(v)
+            }
+        },
+        .None => fail bad_key_error(v),
+    }
+}
+
+pub fn note_number(v: str) -> Result<u64, str> {
+    try { .Ok(note_number_fail(v)?) } catch { Fail.Msg { text } => .Err(text) }
+}
+
+priv fn get_key(op: Scope, k: str) -> Option<u64> fails { Fail } {
+    match op.get(k) {
+        .Some(v) => Option.Some(note_number_fail(v)?),
+        .None => Option.None,
+    }
+}
+
+priv fn get_opt_int(op: Scope, k: str, lo: u64, hi: u64) -> Option<u64> fails { Fail } {
+    match op.get(k) {
+        .Some(v) => Option.Some(parse_int(k, v, lo, hi)?),
+        .None => Option.None,
+    }
+}
+
+priv fn opt_key_u(a: Option<u64>, b: Option<u64>, d: u64) -> u64 {
+    match a {
+        .Some(v) => v,
+        .None => match b {
+            .Some(v) => v,
+            .None => d,
+        },
+    }
+}
+
+priv fn num_or(op: Scope, k: str, d: f64) -> f64 fails { Fail } {
+    match op.get(k) {
+        .Some(v) => parse_num(k, v)?,
+        .None => d,
+    }
+}
+
+priv fn int_or(op: Scope, k: str, d: u64, lo: u64, hi: u64) -> u64 fails { Fail } {
+    match op.get(k) {
+        .Some(v) => parse_int(k, v, lo, hi)?,
+        .None => d,
+    }
+}
+
+priv fn str_default(op: Scope, k: str, d: str) -> str {
+    match op.get(k) {
+        .Some(v) => v,
+        .None => d.clone(),
+    }
+}
+
+priv fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn max_f(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn parse_keycurve(op: Scope, k: str) -> XfCurve {
+    match op.get(k) {
+        .Some(v) => if v == "gain" { .Gain } else { .Power },
+        .None => .Power,
+    }
+}
+
+priv fn parse_loop_mode(lm: str) -> Option<LoopMode> fails { Fail } {
+    if lm == "no_loop" { return Option.Some(.NoLoop) }
+    if lm == "one_shot" { return Option.Some(.OneShot) }
+    if lm == "loop_continuous" { return Option.Some(.LoopContinuous) }
+    if lm == "loop_sustain" { return Option.Some(.LoopSustain) }
+    let msg: str = "SFZ: unsupported loop_mode "
+    msg.push(lm)
+    fail fail_msg(msg)
+}
+
+priv fn parse_fil_type(ft: str) -> Option<FilType> fails { Fail } {
+    if ft == "lpf_1p" { return Option.Some(.Lpf1p) }
+    if ft == "lpf_2p" { return Option.Some(.Lpf2p) }
+    if ft == "hpf_1p" { return Option.Some(.Hpf1p) }
+    if ft == "hpf_2p" { return Option.Some(.Hpf2p) }
+    if ft == "bpf_2p" { return Option.Some(.Bpf2p) }
+    if ft == "brf_2p" { return Option.Some(.Brf2p) }
+    let msg: str = "SFZ: unsupported fil_type "
+    msg.push(ft)
+    fail fail_msg(msg)
+}
+
+priv fn region_from(op: Scope, default_path: str, mut warnings: Vec<str>) -> Option<Region> fails { Fail } {
+    for i in 0..op.keys.len() {
+        let k: str = op.keys[i].clone()
+        if !known_opcode(k) {
+            let w: str = "unsupported opcode "
+            w.push(k)
+            add_warn(mut warnings, w)
+        }
+    }
+    let sample: str = match op.get("sample") {
+        .Some(v) => v,
+        .None => {
+            add_warn(mut warnings, "region without sample skipped")
+            return Option.None
+        },
+    }
+    if sample == "" {
+        add_warn(mut warnings, "region without sample skipped")
+        return Option.None
+    }
+    let single: Option<u64> = get_key(op, "key")?
+    let lokey: u64 = opt_key_u(get_key(op, "lokey")?, single, 0)
+    let hikey: u64 = opt_key_u(get_key(op, "hikey")?, single, 127)
+    if lokey > hikey {
+        let msg: str = "SFZ: lokey "
+        msg.push_u64(lokey)
+        msg.push(" > hikey ")
+        msg.push_u64(hikey)
+        fail fail_msg(msg)
+    }
+    let lovel: u64 = int_or(op, "lovel", 0, 0, 127)?
+    let hivel: u64 = int_or(op, "hivel", 127, 0, 127)?
+    if lovel > hivel {
+        let msg: str = "SFZ: lovel "
+        msg.push_u64(lovel)
+        msg.push(" > hivel ")
+        msg.push_u64(hivel)
+        fail fail_msg(msg)
+    }
+    let trig: str = str_default(op, "trigger", "attack")
+    if trig != "attack" && trig != "release" && trig != "release_key" {
+        let w: str = "trigger="
+        w.push(trig.clone())
+        w.push(" treated as attack")
+        add_warn(mut warnings, w)
+    }
+    let is_release: bool = trig == "release" || trig == "release_key"
+    let lm_s: str = str_default(op, "loop_mode", "no_loop")
+    let lm: LoopMode = match parse_loop_mode(lm_s)? {
+        .Some(v) => v,
+        .None => .NoLoop,
+    }
+    let ft_s: str = str_default(op, "fil_type", "lpf_2p")
+    let ft: FilType = match parse_fil_type(ft_s)? {
+        .Some(v) => v,
+        .None => .Lpf2p,
+    }
+    let xf_curve: XfCurve = if parse_keycurve(op, "xf_velcurve") is .Gain || parse_keycurve(op, "xf_keycurve") is .Gain { .Gain } else { .Power }
+    let seq_length: u64 = int_or(op, "seq_length", 1, 1, 128)?
+    let seq_position: u64 = int_or(op, "seq_position", 1, 1, 128)?
+    if seq_position > seq_length {
+        let msg: str = "SFZ: seq_position "
+        msg.push_u64(seq_position)
+        msg.push(" > seq_length ")
+        msg.push_u64(seq_length)
+        fail fail_msg(msg)
+    }
+    let sustain_raw: f64 = num_or(op, "ampeg_sustain", 100.0)?
+    let sustain: f64 = clamp_f(sustain_raw / 100.0, 0.0, 1.0)
+    let path: str = default_path.clone()
+    path.push(sample)
+    let normalized = std.text.replace(path, "\\", "/")
+    let sample_path: str = if normalized.starts_with("./") { normalized[2..normalized.len()].clone() } else { normalized }
+    let keycenter: u64 = opt_key_u(get_key(op, "pitch_keycenter")?, single, 60)
+    let keytrack: f64 = num_or(op, "pitch_keytrack", 100.0)?
+    let tune: f64 = num_or(op, "tune", 0.0)?
+    let transpose: f64 = num_or(op, "transpose", 0.0)?
+    let volume_db: f64 = num_or(op, "volume", 0.0)?
+    let pan: f64 = clamp_f(num_or(op, "pan", 0.0)?, -100.0, 100.0)
+    let amp_veltrack: f64 = clamp_f(num_or(op, "amp_veltrack", 100.0)? / 100.0, 0.0, 1.0)
+    let xfin_lokey: Option<u64> = get_key(op, "xfin_lokey")?
+    let xfin_hikey: Option<u64> = get_key(op, "xfin_hikey")?
+    let xfout_lokey: Option<u64> = get_key(op, "xfout_lokey")?
+    let xfout_hikey: Option<u64> = get_key(op, "xfout_hikey")?
+    let xfin_lovel: Option<u64> = get_opt_int(op, "xfin_lovel", 0, 127)?
+    let xfin_hivel: Option<u64> = get_opt_int(op, "xfin_hivel", 0, 127)?
+    let xfout_lovel: Option<u64> = get_opt_int(op, "xfout_lovel", 0, 127)?
+    let xfout_hivel: Option<u64> = get_opt_int(op, "xfout_hivel", 0, 127)?
+    let trigger: TriggerKind = if is_release { .Release } else { .Attack }
+    let group: u64 = int_or(op, "group", 0, 0, 2147483648)?
+    let off_by: u64 = int_or(op, "off_by", 0, 0, 2147483648)?
+    let off_time: f64 = max_f(0.001, num_or(op, "off_time", 0.006)?)
+    let sw_lokey: Option<u64> = get_key(op, "sw_lokey")?
+    let sw_hikey: Option<u64> = get_key(op, "sw_hikey")?
+    let sw_last: Option<u64> = get_key(op, "sw_last")?
+    let sw_default: Option<u64> = get_key(op, "sw_default")?
+    let sw_label: Option<str> = match op.get("sw_label") {
+        .Some(v) => {
+            let l = std.text.trim(v).lower()
+            if l == "" { Option.None } else { Option.Some(l) }
+        },
+        .None => Option.None,
+    }
+    let offset: u64 = match get_opt_int(op, "offset", 0, 2147483648)? {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let end_opt: Option<u64> = get_opt_int(op, "end", 0, 2147483648)?
+    let loop_start: Option<u64> = get_opt_int(op, "loop_start", 0, 2147483648)?
+    let loop_end: Option<u64> = get_opt_int(op, "loop_end", 0, 2147483648)?
+    let ampeg_delay: f64 = max_f(0.0, num_or(op, "ampeg_delay", 0.0)?)
+    let ampeg_attack: f64 = max_f(0.0, num_or(op, "ampeg_attack", 0.0)?)
+    let ampeg_hold: f64 = max_f(0.0, num_or(op, "ampeg_hold", 0.0)?)
+    let ampeg_decay: f64 = max_f(0.0, num_or(op, "ampeg_decay", 0.0)?)
+    let ampeg_release: f64 = max_f(0.0, num_or(op, "ampeg_release", 0.0)?)
+    let cutoff: Option<f64> = match op.get("cutoff") {
+        .Some(v) => Option.Some(max_f(10.0, parse_num("cutoff", v)?)),
+        .None => Option.None,
+    }
+    let resonance_db: f64 = num_or(op, "resonance", 0.0)?
+    let rt_decay: f64 = max_f(0.0, num_or(op, "rt_decay", 0.0)?)
+    Option.Some(Region {
+        sample: sample_path,
+        lokey,
+        hikey,
+        lovel,
+        hivel,
+        keycenter,
+        keytrack,
+        tune,
+        transpose,
+        volume_db,
+        pan,
+        amp_veltrack,
+        xfin_lokey,
+        xfin_hikey,
+        xfout_lokey,
+        xfout_hikey,
+        xfin_lovel,
+        xfin_hivel,
+        xfout_lovel,
+        xfout_hivel,
+        xf_curve,
+        seq_length,
+        seq_position,
+        trigger,
+        group,
+        off_by,
+        off_time,
+        sw_lokey,
+        sw_hikey,
+        sw_last,
+        sw_default,
+        sw_label,
+        offset,
+        end: end_opt,
+        loop_mode: lm,
+        loop_start,
+        loop_end,
+        ampeg: Ampeg {
+            delay: ampeg_delay,
+            attack: ampeg_attack,
+            hold: ampeg_hold,
+            decay: ampeg_decay,
+            sustain,
+            release: ampeg_release,
+        },
+        cutoff,
+        resonance_db,
+        fil_type: ft,
+        rt_decay,
+    })
+}
+
+priv fn parse_impl(source: str) -> Instrument fails { Fail } {
+    let max_text: u64 = 4194304
+    if source.len() > max_text { fail fail_msg("SFZ: mapping exceeds 4 Mi characters") }
+    let warnings: Vec<str> = []
+    let normalized = normalize_newlines(source)
+    let uncommented = strip_comments(normalized)
+    let extracted = extract_defines(uncommented)
+    let text0: str = extracted.0
+    let defs: Vec<Def> = extracted.1
+    if text_has_include(text0) { fail fail_msg("SFZ: #include is not supported (inline the file)") }
+    let text = expand_defines(text0, defs)?
+    let headers = find_headers(text)
+    if headers.len() == 0 {
+        if std.text.trim(text.clone()) != "" { fail fail_msg("SFZ: no <region> headers found") }
+        fail fail_msg("SFZ: no playable <region> found")
+    }
+    let prefix = std.text.trim(text[0..headers[0].start].clone())
+    if prefix != "" { add_warn(mut warnings, "opcodes before the first header ignored") }
+    let global: Scope = Scope.new()
+    let master: Scope = Scope.new()
+    let group: Scope = Scope.new()
+    let default_path: str = ""
+    let regions: Vec<Region> = []
+    for hi in 0..headers.len() {
+        let header: str = headers[hi].name.clone()
+        let body_start: u64 = headers[hi].after
+        let body_end: u64 = if hi + 1 < headers.len() { headers[hi + 1].start } else { text.len() }
+        let body = text[body_start..body_end].clone()
+        let scope: Scope = Scope.new()
+        let ops = parse_opcodes(body)
+        for oi in 0..ops.len() {
+            let raw: str = ops[oi].0.clone()
+            let value: str = ops[oi].1.clone()
+            let name = canonical_opcode(raw.clone())
+            if name == "" {
+                let w: str = "unsupported opcode "
+                w.push(raw)
+                add_warn(mut warnings, w)
+                continue
+            }
+            scope.set(name, value)
+        }
+        if header == "control" {
+            match scope.get("default_path") {
+                .Some(v) => default_path = std.text.replace(v, "\\", "/"),
+                .None => default_path = "",
+            }
+            continue
+        }
+        if header == "global" {
+            global = scope.clone()
+            master = Scope.new()
+            group = Scope.new()
+            continue
+        }
+        if header == "master" {
+            master = scope.clone()
+            group = Scope.new()
+            continue
+        }
+        if header == "group" {
+            group = scope.clone()
+            continue
+        }
+        if header != "region" {
+            let w: str = "unsupported header <"
+            w.push(header)
+            w.push(">")
+            add_warn(mut warnings, w)
+            continue
+        }
+        let merged: Scope = Scope.new()
+        merge_scope(mut merged, global)
+        merge_scope(mut merged, master)
+        merge_scope(mut merged, group)
+        merge_scope(mut merged, scope)
+        match region_from(merged, default_path.clone(), mut warnings)? {
+            .Some(r) => regions.push(r),
+            .None => {},
+        }
+    }
+    if regions.len() == 0 { fail fail_msg("SFZ: no playable <region> found") }
+    Instrument { regions, warnings }
+}
+
+pub fn parse(source: str) -> Result<Instrument, str> {
+    try { .Ok(parse_impl(source)?) } catch { Fail.Msg { text } => .Err(text) }
+}
+
+pub struct SfzTrigger {
+    pub sw_last: Option<u64>,
+    regions: Vec<Region>,
+    sw_ranges: Vec<(u64, u64)>,
+    counter_keys: Vec<str>,
+    counter_vals: Vec<u64>,
+}
+
+priv fn xfade(x: f64, a: Option<u64>, b: Option<u64>, dir_in: bool, curve: XfCurve) -> f64 {
+    let av: f64 = match a {
+        .Some(v) => v.to_f64(),
+        .None => return 1.0,
+    }
+    let bv: f64 = match b {
+        .Some(v) => v.to_f64(),
+        .None => return 1.0,
+    }
+    if av == bv { return 1.0 }
+    let t: f64 = clamp_f((x - av) / (bv - av), 0.0, 1.0)
+    let u: f64 = if dir_in { t } else { 1.0 - t }
+    match curve {
+        .Power => std.f64.sqrt(u),
+        .Gain => u,
+    }
+}
+
+priv fn SfzTrigger.counter_get(s: SfzTrigger, key: str) -> u64 {
+    for i in 0..s.counter_keys.len() {
+        if s.counter_keys[i] == key { return s.counter_vals[i] }
+    }
+    0
+}
+
+priv fn SfzTrigger.counter_set(mut s: SfzTrigger, key: str, val: u64) {
+    for i in 0..s.counter_keys.len() {
+        if s.counter_keys[i] == key {
+            s.counter_vals[i] = val
+            return
+        }
+    }
+    s.counter_keys.push(key.clone())
+    s.counter_vals.push(val)
+}
+
+priv fn seq_key(trigger: TriggerKind, pitch: u64, r: Region) -> str {
+    let k: str = match trigger {
+        .Attack => "attack",
+        .Release => "release",
+    }
+    k.push("|")
+    k.push_u64(pitch)
+    k.push("|")
+    k.push_u64(r.lokey)
+    k.push("|")
+    k.push_u64(r.hikey)
+    k.push("|")
+    k.push_u64(r.lovel)
+    k.push("|")
+    k.push_u64(r.hivel)
+    k.push("|")
+    k.push_u64(r.seq_length)
+    k.push("|")
+    match r.sw_last {
+        .Some(v) => k.push_u64(v),
+        .None => {},
+    }
+    k
+}
+
+pub fn SfzTrigger.new(regions: Vec<Region>) -> SfzTrigger {
+    let sw_last: Option<u64> = Option.None
+    let sw_ranges: Vec<(u64, u64)> = []
+    let found_default: bool = false
+    for i in 0..regions.len() {
+        let r = regions[i].clone()
+        if !found_default {
+            match r.sw_default {
+                .Some(v) => {
+                    sw_last = Option.Some(v)
+                    found_default = true
+                },
+                .None => {},
+            }
+        }
+        match r.sw_lokey {
+            .Some(lo) => match r.sw_hikey {
+                .Some(hi) => sw_ranges.push((lo, hi)),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    SfzTrigger {
+        sw_last,
+        regions: regions.clone(),
+        sw_ranges,
+        counter_keys: Vec.new<str>(),
+        counter_vals: Vec.new<u64>(),
+    }
+}
+
+priv fn SfzTrigger.select(mut s: SfzTrigger, trigger: TriggerKind, pitch: u64, vel: u64) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let set_keys: Vec<str> = []
+    let set_vals: Vec<u64> = []
+    for i in 0..s.regions.len() {
+        let r = s.regions[i].clone()
+        let trig_ok: bool = match r.trigger {
+            .Attack => match trigger { .Attack => true, .Release => false },
+            .Release => match trigger { .Attack => false, .Release => true },
+        }
+        if !trig_ok { continue }
+        if pitch < r.lokey || pitch > r.hikey { continue }
+        if vel < r.lovel || vel > r.hivel { continue }
+        match r.sw_last {
+            .Some(rsl) => match s.sw_last {
+                .Some(sl) => if rsl != sl { continue },
+                .None => continue,
+            },
+            .None => {},
+        }
+        if r.seq_length > 1 {
+            let k = seq_key(trigger, pitch, r.clone())
+            let found: bool = false
+            let set_idx: u64 = 0
+            for si in 0..set_keys.len() {
+                if set_keys[si] == k {
+                    found = true
+                    set_idx = si
+                    break
+                }
+            }
+            if !found {
+                let cur = s.counter_get(k.clone())
+                set_keys.push(k.clone())
+                set_vals.push(cur)
+                set_idx = set_keys.len() - 1
+            }
+            if (set_vals[set_idx] % r.seq_length) + 1 != r.seq_position { continue }
+        }
+        let g1: f64 = xfade(vel.to_f64(), r.xfin_lovel, r.xfin_hivel, true, r.xf_curve)
+        let g2: f64 = xfade(vel.to_f64(), r.xfout_lovel, r.xfout_hivel, false, r.xf_curve)
+        let g3: f64 = xfade(pitch.to_f64(), r.xfin_lokey, r.xfin_hikey, true, r.xf_curve)
+        let g4: f64 = xfade(pitch.to_f64(), r.xfout_lokey, r.xfout_hikey, false, r.xf_curve)
+        let gain: f64 = g1 * g2 * g3 * g4
+        if gain > 0.0 {
+            hits.push(Hit { r#region: r.clone(), index: i, gain })
+        }
+    }
+    for si in 0..set_keys.len() {
+        let k: str = set_keys[si].clone()
+        let c: u64 = set_vals[si]
+        s.counter_set(k, c + 1)
+    }
+    hits
+}
+
+pub fn SfzTrigger.articulate(mut s: SfzTrigger, name: str) {
+    let n = std.text.trim(name).lower()
+    let key: Option<u64> = Option.None
+    for i in 0..s.regions.len() {
+        match s.regions[i].sw_label {
+            .Some(lbl) => {
+                if lbl == n {
+                    match s.regions[i].sw_last {
+                        .Some(v) => {
+                            key = Option.Some(v)
+                            break
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    match key {
+        .None => {
+            match note_number(n) {
+                .Ok(v) => key = Option.Some(v),
+                .Err(_) => return,
+            }
+        },
+        .Some(_) => {},
+    }
+    match key {
+        .Some(k) => {
+            for i in 0..s.sw_ranges.len() {
+                let lo = s.sw_ranges[i].0
+                let hi = s.sw_ranges[i].1
+                if k >= lo && k <= hi {
+                    s.sw_last = Option.Some(k)
+                    return
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn SfzTrigger.reset(mut s: SfzTrigger) {
+    s.sw_last = Option.None
+    for i in 0..s.regions.len() {
+        match s.regions[i].sw_default {
+            .Some(v) => {
+                s.sw_last = Option.Some(v)
+                break
+            },
+            .None => {},
+        }
+    }
+    s.counter_keys = Vec.new<str>()
+    s.counter_vals = Vec.new<u64>()
+}
+
+pub fn SfzTrigger.note_on(mut s: SfzTrigger, pitch: u64, vel: u64) -> Vec<Hit> {
+    for i in 0..s.sw_ranges.len() {
+        let lo = s.sw_ranges[i].0
+        let hi = s.sw_ranges[i].1
+        if pitch >= lo && pitch <= hi {
+            s.sw_last = Option.Some(pitch)
+            break
+        }
+    }
+    s.select(.Attack, pitch, vel)
+}
+
+pub fn SfzTrigger.note_off(mut s: SfzTrigger, pitch: u64, vel: u64, held_seconds: f64) -> Vec<Hit> {
+    let hits = s.select(.Release, pitch, vel)
+    let held: f64 = if held_seconds < 0.0 { 0.0 } else { held_seconds }
+    for hit in mut hits {
+        let rt: f64 = hit.r#region.rt_decay
+        let factor: f64 = std.f64.pow(10.0, -rt * held / 20.0)
+        hit.gain = hit.gain * factor
+    }
+    hits
+}
+
+@derive(Copy)
+priv struct ReplayEvent {
+    frame: u64,
+    on: bool,
+    idx: u64,
+}
+
+priv fn cmp_replay(a: ReplayEvent, b: ReplayEvent) -> i8 {
+    if a.frame < b.frame { return -1 }
+    if a.frame > b.frame { return 1 }
+    if a.on != b.on {
+        if a.on { return 1 } else { return -1 }
+    }
+    if a.idx < b.idx { return -1 }
+    if a.idx > b.idx { return 1 }
+    0
+}
+
+pub fn replay_triggers(regions: Vec<Region>, notes: Vec<PlanNote>, sample_rate: u64) -> Vec<TriggerEvent> {
+    let trig = SfzTrigger.new(regions)
+    let events: Vec<ReplayEvent> = []
+    for i in 0..notes.len() {
+        let n = notes[i].clone()
+        events.push(ReplayEvent { frame: n.start, on: true, idx: i })
+        events.push(ReplayEvent { frame: n.start + n.dur, on: false, idx: i })
+    }
+    for i in 1..events.len() {
+        let cur = events[i]
+        let j: u64 = i
+        while j > 0 && cmp_replay(cur, events[j - 1]) < 0 {
+            events[j] = events[j - 1]
+            j -= 1
+        }
+        events[j] = cur
+    }
+    let out: Vec<TriggerEvent> = []
+    for ei in 0..events.len() {
+        let e = events[ei]
+        let n = notes[e.idx].clone()
+        if e.on {
+            match n.articulation {
+                .Some(a) => trig.articulate(a),
+                .None => {},
+            }
+        }
+        let hits: Vec<Hit> = if e.on {
+            trig.note_on(n.pitch, n.velocity)
+        } else {
+            let held: f64 = n.dur.to_f64() / sample_rate.to_f64()
+            trig.note_off(n.pitch, n.velocity, held)
+        }
+        out.push(TriggerEvent {
+            frame: e.frame,
+            on: e.on,
+            note: e.idx,
+            pitch: n.pitch,
+            velocity: n.velocity,
+            sw_last: trig.sw_last,
+            hits,
+        })
+    }
+    out
+}
+
+pub fn plan_triggers(regions: Vec<Region>, notes: Vec<PlanNote>, sample_rate: u64) -> Vec<PlannedGroup> {
+    let events = replay_triggers(regions, notes, sample_rate)
+    let out: Vec<PlannedGroup> = []
+    for ei in 0..events.len() {
+        let e = events[ei].clone()
+        for hi in 0..e.hits.len() {
+            let g: u64 = e.hits[hi].r#region.group
+            if g > 0 {
+                out.push(PlannedGroup { frame: e.frame, group: g })
+            }
+        }
+    }
+    out
+}
+
+priv fn j_opt_u(v: Option<u64>) -> std.json.Value {
+    match v {
+        .Some(x) => std.json.Value.from_u64(x),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn j_opt_f(v: Option<f64>) -> std.json.Value {
+    match v {
+        .Some(x) => std.json.Value.from_f64(x),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn j_opt_s(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(x) => std.json.Value.Str { value: x.clone() },
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn region_json(r: Region) -> std.json.Value {
+    let o = std.json.object()
+    o.push("sample", .Str { value: r.sample.clone() })
+    o.push("lokey", .from_u64(r.lokey))
+    o.push("hikey", .from_u64(r.hikey))
+    o.push("lovel", .from_u64(r.lovel))
+    o.push("hivel", .from_u64(r.hivel))
+    o.push("keycenter", .from_u64(r.keycenter))
+    o.push("keytrack", .from_f64(r.keytrack))
+    o.push("tune", .from_f64(r.tune))
+    o.push("transpose", .from_f64(r.transpose))
+    o.push("volumeDb", .from_f64(r.volume_db))
+    o.push("pan", .from_f64(r.pan))
+    o.push("ampVeltrack", .from_f64(r.amp_veltrack))
+    o.push("xfinLokey", j_opt_u(r.xfin_lokey))
+    o.push("xfinHikey", j_opt_u(r.xfin_hikey))
+    o.push("xfoutLokey", j_opt_u(r.xfout_lokey))
+    o.push("xfoutHikey", j_opt_u(r.xfout_hikey))
+    o.push("xfinLovel", j_opt_u(r.xfin_lovel))
+    o.push("xfinHivel", j_opt_u(r.xfin_hivel))
+    o.push("xfoutLovel", j_opt_u(r.xfout_lovel))
+    o.push("xfoutHivel", j_opt_u(r.xfout_hivel))
+    o.push("xfCurve", .Str { value: r.xf_curve.as_str() })
+    o.push("seqLength", .from_u64(r.seq_length))
+    o.push("seqPosition", .from_u64(r.seq_position))
+    o.push("trigger", .Str { value: r.trigger.as_str() })
+    o.push("group", .from_u64(r.group))
+    o.push("offBy", .from_u64(r.off_by))
+    o.push("offTime", .from_f64(r.off_time))
+    o.push("swLokey", j_opt_u(r.sw_lokey))
+    o.push("swHikey", j_opt_u(r.sw_hikey))
+    o.push("swLast", j_opt_u(r.sw_last))
+    o.push("swDefault", j_opt_u(r.sw_default))
+    o.push("swLabel", j_opt_s(r.sw_label))
+    o.push("offset", .from_u64(r.offset))
+    o.push("end", j_opt_u(r.end))
+    o.push("loopMode", .Str { value: r.loop_mode.as_str() })
+    o.push("loopStart", j_opt_u(r.loop_start))
+    o.push("loopEnd", j_opt_u(r.loop_end))
+    let a = std.json.object()
+    a.push("delay", .from_f64(r.ampeg.delay))
+    a.push("attack", .from_f64(r.ampeg.attack))
+    a.push("hold", .from_f64(r.ampeg.hold))
+    a.push("decay", .from_f64(r.ampeg.decay))
+    a.push("sustain", .from_f64(r.ampeg.sustain))
+    a.push("release", .from_f64(r.ampeg.release))
+    o.push("ampeg", a.finish())
+    o.push("cutoff", j_opt_f(r.cutoff))
+    o.push("resonanceDb", .from_f64(r.resonance_db))
+    o.push("filType", .Str { value: r.fil_type.as_str() })
+    o.push("rtDecay", .from_f64(r.rt_decay))
+    o.finish()
+}
+
+pub fn inspect(source: str) -> Result<std.json.Value, str> {
+    match parse(source) {
+        .Ok(inst) => {
+            let regions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..inst.regions.len() {
+                regions.push(region_json(inst.regions[i].clone()))
+            }
+            let warnings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..inst.warnings.len() {
+                warnings.push(.Str { value: inst.warnings[i].clone() })
+            }
+            let root = std.json.object()
+            root.push("regions", .List { items: regions })
+            root.push("warnings", .List { items: warnings })
+            .Ok(root.finish())
+        },
+        .Err(e) => .Err(e),
+    }
+}

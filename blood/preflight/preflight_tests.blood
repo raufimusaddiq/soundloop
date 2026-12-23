@@ -1,0 +1,204 @@
+namespace preflight
+
+priv fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn fld(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+priv fn at(value: std.json.Value, index: u64) -> std.json.Value {
+    value.at(index) ?? .Null
+}
+
+priv fn expect_ok(result: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(err) => {
+            std.test.fail_msg("unexpected error: ${err}")
+            .Null
+        }
+    }
+}
+
+priv fn expect_err(result: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match result {
+        .Err(err) => err.clone(),
+        .Ok(_) => {
+            std.test.fail_msg("expected error")
+            ""
+        }
+    }
+}
+
+priv fn find_rule(all: std.json.Value, id: str) -> std.json.Value {
+    for i in 0..all.len() {
+        let row: std.json.Value = at(all, i)
+        if (fld(row, "id").as_str() ?? "") == id {
+            return row
+        }
+    }
+    .Null
+}
+
+test "native-blocked-assessment-json" {
+    assert blocked(.Bool { value: false })
+    assert !blocked(.Bool { value: true })
+    assert blocked(j("{\"ok\":false}"))
+    assert blocked(j("{\"pass\":false}"))
+    assert blocked(j("{\"ok\":false,\"pass\":true}"))
+    assert blocked(j("{\"ok\":true,\"pass\":false}"))
+    assert !blocked(j("{\"ok\":true}"))
+    assert !blocked(j("{\"pass\":true}"))
+    assert !blocked(j("{\"report\":{\"ok\":false}}"))
+    assert !blocked(j("{\"ok\":0}"))
+    assert !blocked(j("{\"ok\":\"false\"}"))
+    assert !blocked(j("[false]"))
+    assert !blocked(.Null)
+    assert blocked(j("{\"ok\":true,\"ok\":false}"))
+    assert !blocked(j("{\"ok\":false,\"ok\":true}"))
+}
+
+test "native-section-intents-aliases-and-input-forms" {
+    let aliases = expect_ok(intents(j("{\"21\":\"breakdown\",\"3\":\" Lift \",\"4\":\"CONTRAST\",\"5\":\"Reduction\",\"6\":\"sustain\",\"7\":\"RELEASE\"}")))
+    assert aliases.encode() == "{\"21\":\"reduction\",\"3\":\"lift\",\"4\":\"contrast\",\"5\":\"reduction\",\"6\":\"sustain\",\"7\":\"release\"}"
+    let array = expect_ok(intents(j("[{\"bar\":5,\"intent\":\"sustain\"},{\"bar\":3,\"intent\":\"breakdown\"},{\"bar\":\"02\",\"intent\":\"lift\"},{\"bar\":2.0,\"intent\":\"contrast\"}]")))
+    assert array.encode() == "{\"5\":\"sustain\",\"3\":\"reduction\",\"2\":\"contrast\"}"
+    let wrapped = expect_ok(intents(j("{\"session\":\"s\",\"revision\":\"r\",\"sectionIntents\":{\"9\":\"release\"}}")))
+    assert wrapped.encode() == "{\"9\":\"release\"}"
+    let absent = expect_ok(intents(j("{\"session\":\"s\",\"sectionBars\":[1,5]}")))
+    assert absent.encode() == "{}"
+    assert expect_ok(intents(j("[]"))).encode() == "{}"
+    assert expect_ok(intents(j("{}"))).encode() == "{}"
+    let leading = expect_ok(intents(j("{\"03\":\"breakdown\",\"3\":\"sustain\"}")))
+    assert leading.encode() == "{\"3\":\"sustain\"}"
+    let duplicate_object = expect_ok(intents(j("{\"5\":\"lift\",\"3\":\"sustain\",\"5\":\"contrast\"}")))
+    assert duplicate_object.encode() == "{\"5\":\"contrast\",\"3\":\"sustain\"}"
+    let duplicate_array = expect_ok(intents(j("[{\"bar\":5,\"intent\":\"lift\"},{\"bar\":5,\"intent\":\"sustain\"}]")))
+    assert duplicate_array.encode() == "{\"5\":\"sustain\"}"
+    let wrapper_alias = expect_ok(intents(j("{\"sectionIntents\":[{\"bar\":4,\"intent\":\" breakdown \"}]}")))
+    assert wrapper_alias.encode() == "{\"4\":\"reduction\"}"
+}
+
+test "native-section-intents-validation-errors" {
+    assert expect_err(intents(j("null"))) == "BAD_INTENT: sectionIntents must be an object like {\"21\":\"breakdown\"}"
+    assert expect_err(intents(j("\"lift\""))) == "BAD_INTENT: sectionIntents must be an object like {\"21\":\"breakdown\"}"
+    assert expect_err(intents(j("42"))) == "BAD_INTENT: sectionIntents must be an object like {\"21\":\"breakdown\"}"
+    assert expect_err(intents(j("{\"1\":\"lift\"}"))) == "BAD_INTENT: sectionIntents bar \"1\" must be an integer >= 2 (a transition into that bar)"
+    assert expect_err(intents(j("{\"x\":\"lift\"}"))) == "BAD_INTENT: sectionIntents bar \"x\" must be an integer >= 2 (a transition into that bar)"
+    assert expect_err(intents(j("{\"2.0\":\"lift\"}"))) == "BAD_INTENT: sectionIntents bar \"2.0\" must be an integer >= 2 (a transition into that bar)"
+    assert expect_err(intents(j("[{\"bar\":1,\"intent\":\"lift\"}]"))) == "BAD_INTENT: sectionIntents bar 1 must be an integer >= 2 (a transition into that bar)"
+    assert expect_err(intents(j("[{\"bar\":1.5,\"intent\":\"lift\"}]"))) == "BAD_INTENT: sectionIntents bar 1.5 must be an integer >= 2 (a transition into that bar)"
+    assert expect_err(intents(j("[{\"intent\":\"lift\"}]"))) == "BAD_INTENT: sectionIntents bar undefined must be an integer >= 2 (a transition into that bar)"
+    assert expect_err(intents(j("[5]"))) == "BAD_INTENT: sectionIntents bar undefined must be an integer >= 2 (a transition into that bar)"
+    assert expect_err(intents(j("{\"21\":\"wide\"}"))) == "BAD_INTENT: sectionIntents[21] must be one of lift, contrast, reduction, sustain, release, breakdown; got \"wide\""
+    assert expect_err(intents(j("[{\"bar\":2}]"))) == "BAD_INTENT: sectionIntents[2] must be one of lift, contrast, reduction, sustain, release, breakdown; got undefined"
+    assert expect_err(intents(j("{\"2\":null}"))) == "BAD_INTENT: sectionIntents[2] must be one of lift, contrast, reduction, sustain, release, breakdown; got null"
+    assert expect_err(intents(j("{\"2\":3}"))) == "BAD_INTENT: sectionIntents[2] must be one of lift, contrast, reduction, sustain, release, breakdown; got 3"
+    assert expect_err(intents(j("{\"sectionIntents\":null}"))) == "BAD_INTENT: sectionIntents must be an object like {\"21\":\"breakdown\"}"
+    assert expect_err(intents(j("{\"sectionIntents\":{\"4\":\"lift\"},\"5\":\"lift\"}"))) == "BAD_INTENT: sectionIntents cannot mix a sectionIntents field with bar keys"
+    let many = "{"
+    for i in 0..257 {
+        if i > 0 { many.push(",") }
+        many.push("\"${i + 2}\":\"lift\"")
+    }
+    many.push("}")
+    assert expect_err(intents(j(many))) == "BAD_INTENT: sectionIntents accepts at most 256 bars"
+    let many_rows = "["
+    for i in 0..257 {
+        if i > 0 { many_rows.push(",") }
+        many_rows.push("{\"bar\":${i + 2},\"intent\":\"lift\"}")
+    }
+    many_rows.push("]")
+    assert expect_err(intents(j(many_rows))) == "BAD_INTENT: sectionIntents accepts at most 256 bars"
+}
+
+test "native-rules-disclosure-and-filters" {
+    let all = expect_ok(rules(.Null))
+    assert all.len() == 54
+    assert expect_ok(rules(.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })).len() == 54
+    assert expect_ok(rules(j("\"review\""))).len() == 44
+    assert expect_ok(rules(j("{\"tool\":\"review\"}"))).len() == 44
+    assert expect_ok(rules(j("{\"tool\":\"master\"}"))).len() == 7
+    assert expect_ok(rules(j("{\"tool\":\"impact\"}"))).len() == 12
+    assert expect_ok(rules(j("{\"tool\":\"preflight\"}"))).len() == 0
+    assert expect_ok(rules(j("{\"tool\":\"unknown\"}"))).len() == 0
+    assert expect_ok(rules(j("{\"tool\":\"\"}"))).len() == 54
+    let gap = find_rule(all, "impact.gap")
+    assert (fld(gap, "threshold").as_u64() ?? 0) == 50
+    assert (fld(fld(gap, "tools"), "0") is .Null)
+    let gap_tools = at(fld(gap, "tools"), 0)
+    assert (gap_tools.as_str() ?? "") == "impact"
+    let baseline = find_rule(all, "impact.noBaseline")
+    assert fld(baseline, "threshold") is .Null
+    assert (fld(baseline, "condition").as_str() ?? "") == "no measurable signal"
+    let mono_bass = find_rule(all, "translation.monoBass")
+    assert (fld(mono_bass, "minimumRelativeDb").as_i64() ?? 0) == -30
+    assert (fld(mono_bass, "minimumSignalDbfs").as_i64() ?? 0) == -60
+    let mono_tone = find_rule(all, "translation.monoTone")
+    assert (fld(mono_tone, "minimumProminenceDb").as_i64() ?? 0) == 12
+    assert fld(mono_tone, "minimumMeanDb") is .Null
+    let limiting = find_rule(all, "master.sustainedLimiting")
+    assert (fld(limiting, "minimumMeanDb").as_i64() ?? 0) == 2
+    let dc = find_rule(all, "review.dcOffset")
+    assert fld(dc, "threshold").encode() == "0.005"
+    assert fld(mono_bass, "threshold").encode() == "-6"
+    assert (fld(gap, "comparison").as_str() ?? "") == ">="
+    assert (fld(gap, "reason").as_str() ?? "").len() > 10
+    assert expect_err(rules(j("{\"tool\":5}"))) == "INVALID_ARGUMENT: rules tool must be a string"
+    assert expect_err(rules(j("{\"other\":\"review\"}"))) == "INVALID_ARGUMENT: rules accepts only the optional tool field"
+    assert expect_err(rules(j("7"))) == "INVALID_ARGUMENT: rules accepts optional tool string"
+}
+
+test "native-section-ranges-normalization" {
+    let ranges = expect_ok(section_ranges(j("{\"totalBars\":16,\"sectionBars\":[1,5,{\"bar\":9,\"role\":\"chorus\"}]}")))
+    assert ranges.encode() == "[{\"fromBar\":1,\"untilBar\":5},{\"fromBar\":5,\"untilBar\":9},{\"fromBar\":9,\"untilBar\":17,\"role\":\"chorus\"}]"
+    let alias = expect_ok(section_ranges(j("{\"totalBars\":8,\"bars\":[1,{\"bar\":5,\"role\":\"prechorus\"}]}")))
+    assert alias.encode() == "[{\"fromBar\":1,\"untilBar\":5},{\"fromBar\":5,\"untilBar\":9,\"role\":\"prechorus\"}]"
+    let direct = expect_ok(section_ranges(j("[1,4]")))
+    assert fld(at(direct, 0), "untilBar").as_u64() == .Some(4)
+    let ignored_role = expect_ok(section_ranges(j("{\"totalBars\":8,\"sectionBars\":[1,{\"bar\":5,\"role\":7}]}")))
+    assert fld(at(ignored_role, 1), "role") is .Null
+    assert expect_err(section_ranges(j("{\"totalBars\":8,\"sectionBars\":[]}"))) == "sectionBars must start at 1 and increase through bar 8 (max 1024 starts)"
+    assert expect_err(section_ranges(j("{\"totalBars\":8,\"sectionBars\":[2,5]}"))) == "sectionBars must start at 1 and increase through bar 8 (max 1024 starts)"
+    assert expect_err(section_ranges(j("{\"totalBars\":8,\"sectionBars\":[1,5,5]}"))) == "sectionBars must start at 1 and increase through bar 8 (max 1024 starts)"
+    assert expect_err(section_ranges(j("{\"totalBars\":8,\"sectionBars\":[1,9]}"))) == "sectionBars must start at 1 and increase through bar 8 (max 1024 starts)"
+    assert expect_err(section_ranges(j("{\"totalBars\":8,\"sectionBars\":\"nope\"}"))) == "sectionBars must start at 1 and increase through bar 8 (max 1024 starts)"
+    assert expect_err(section_ranges(j("{\"totalBars\":8,\"sectionBars\":[1,{\"bar\":5,\"role\":\"Bad\"}]}"))) == "sectionBars role must match ^[a-z][a-z0-9-]{0,63}$, got \"Bad\""
+    assert expect_err(section_ranges(j("{\"totalBars\":0,\"sectionBars\":[1]}"))) == "INVALID_ARGUMENT: totalBars must be an integer in 1..268435455"
+    assert expect_err(section_ranges(j("{\"totalBars\":8}"))) == "INVALID_ARGUMENT: sectionBars is required"
+    assert expect_err(section_ranges(j("{\"totalBars\":8,\"sectionBars\":[1],\"bars\":[1]}"))) == "CONFLICT: provide sectionBars or bars, not both"
+    assert expect_err(section_ranges(j("5"))) == "INVALID_ARGUMENT: section_ranges expects sectionBars list or args object"
+}
+
+test "native-findings-ranking-and-nested-reports" {
+    let base = expect_ok(rank(j("[{\"id\":\"c\",\"priority\":\"context\",\"evidence\":{\"nested\":{\"v\":1}}},{\"id\":\"r1\",\"priority\":\"repair\"},{\"id\":\"i\",\"priority\":\"investigate\"},{\"id\":\"r2\",\"priority\":\"repair\"}]")))
+    assert base.encode() == "[{\"id\":\"r1\",\"priority\":\"repair\"},{\"id\":\"r2\",\"priority\":\"repair\"},{\"id\":\"i\",\"priority\":\"investigate\"},{\"id\":\"c\",\"priority\":\"context\",\"evidence\":{\"nested\":{\"v\":1}}}]"
+    let nested_lists = expect_ok(rank(j("[[{\"id\":\"b\",\"priority\":\"context\"}],[{\"id\":\"a\",\"priority\":\"repair\"}]]")))
+    assert nested_lists.encode() == "[{\"id\":\"a\",\"priority\":\"repair\"},{\"id\":\"b\",\"priority\":\"context\"}]"
+    let report = expect_ok(rank(j("{\"findings\":[{\"id\":\"m-c\",\"priority\":\"context\"},{\"id\":\"m-i\",\"priority\":\"investigate\"}],\"reference\":{\"findings\":[{\"id\":\"ref-r\",\"priority\":\"repair\",\"evidence\":{\"rule\":\"x\"}},{\"id\":\"ref-c\",\"priority\":\"context\"}],\"rules\":[]},\"vocal\":{\"findings\":[{\"id\":\"voc-r\",\"priority\":\"repair\"}]},\"sheet\":{\"id\":\"s\"}}")))
+    assert report.encode() == "[{\"id\":\"ref-r\",\"priority\":\"repair\",\"evidence\":{\"rule\":\"x\"}},{\"id\":\"voc-r\",\"priority\":\"repair\"},{\"id\":\"m-i\",\"priority\":\"investigate\"},{\"id\":\"m-c\",\"priority\":\"context\"},{\"id\":\"ref-c\",\"priority\":\"context\"}]"
+    let nested_report = expect_ok(rank(j("{\"report\":{\"findings\":[{\"id\":\"inner\",\"priority\":\"repair\"}]},\"lists\":[[{\"id\":\"outer\",\"priority\":\"context\"}]]}")))
+    assert nested_report.encode() == "[{\"id\":\"inner\",\"priority\":\"repair\"},{\"id\":\"outer\",\"priority\":\"context\"}]"
+    let nested_list_reference = expect_ok(rank(j("{\"reference\":[{\"id\":\"r\",\"priority\":\"repair\"}],\"vocal\":{\"findings\":[{\"id\":\"v\",\"priority\":\"investigate\"}]}}")))
+    assert nested_list_reference.encode() == "[{\"id\":\"r\",\"priority\":\"repair\"},{\"id\":\"v\",\"priority\":\"investigate\"}]"
+    let single = expect_ok(rank(j("{\"id\":\"one\",\"priority\":\"repair\"}")))
+    assert single.encode() == "[{\"id\":\"one\",\"priority\":\"repair\"}]"
+    let empty = expect_ok(rank(j("[]")))
+    assert empty.encode() == "[]"
+    assert expect_ok(rank(j("{\"findings\":[]}"))).encode() == "[]"
+}
+
+test "native-findings-ranking-validation-errors" {
+    assert expect_err(rank(j("null"))) == "INVALID_ARGUMENT: rank expects a findings list or a report object"
+    assert expect_err(rank(j("5"))) == "INVALID_ARGUMENT: rank expects a findings list or a report object"
+    assert expect_err(rank(j("[5]"))) == "BAD_FINDING: finding must be an object with priority"
+    assert expect_err(rank(j("[{\"id\":\"x\"}]"))) == "BAD_FINDING: finding priority must be repair, investigate or context; got undefined"
+    assert expect_err(rank(j("[{\"id\":\"x\",\"priority\":\"urgent\"}]"))) == "BAD_FINDING: finding priority must be repair, investigate or context; got \"urgent\""
+    assert expect_err(rank(j("[{\"id\":\"x\",\"priority\":null}]"))) == "BAD_FINDING: finding priority must be repair, investigate or context; got null"
+    assert expect_err(rank(j("{\"findings\":{}}"))) == "INVALID_ARGUMENT: report findings must be a list"
+    assert expect_err(rank(j("{}"))) == "INVALID_ARGUMENT: rank expects a findings list or a report with findings"
+    assert expect_err(rank(j("{\"reference\":5}"))) == "INVALID_ARGUMENT: nested report must hold findings"
+    assert expect_err(rank(j("{\"lists\":{}}"))) == "INVALID_ARGUMENT: report lists must be a list"
+}

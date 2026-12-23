@@ -1,0 +1,224 @@
+namespace nativezip_tests
+
+priv fn vec_u8(xs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    v.push_bytes(xs)
+    v
+}
+
+priv fn entry(name: str, data: [u8]) -> nativezip.Entry {
+    nativezip.Entry { name: name.clone(), data: vec_u8(data) }
+}
+
+priv fn entry0(name: str) -> nativezip.Entry {
+    nativezip.Entry { name: name.clone(), data: Vec.new() }
+}
+
+priv fn one(e: nativezip.Entry) -> Vec<nativezip.Entry> {
+    let v: Vec<nativezip.Entry> = Vec.new()
+    v.push(nativezip.Entry { name: e.name.clone(), data: e.data.clone() })
+    v
+}
+
+priv fn enc(entries: Vec<nativezip.Entry>) -> Vec<u8> needs { std.test.Asserts } {
+    match nativezip.encode(entries) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            Vec.new()
+        }
+    }
+}
+
+priv fn dec(data: [u8]) -> Vec<nativezip.Entry> needs { std.test.Asserts } {
+    match nativezip.decode(data) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            Vec.new()
+        }
+    }
+}
+
+priv fn encode_err(entries: Vec<nativezip.Entry>) -> str {
+    match nativezip.encode(entries) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => e,
+    }
+}
+
+priv fn decode_err(data: [u8]) -> str {
+    match nativezip.decode(data) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => e,
+    }
+}
+
+priv fn repeat_ascii(c: u8, n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { b.push_byte(c) }
+    b.into_str() ?? ""
+}
+
+test "native-golden-matches-ts-writezip-stored-output" {
+    let empty: Vec<nativezip.Entry> = Vec.new()
+    let got_empty: Vec<u8> = enc(empty)
+    let want_empty: [u8; 22] = [80, 75, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert got_empty.len() == 22u64
+    for i in 0..22u64 { assert got_empty[i] == want_empty[i] }
+
+    let entries: Vec<nativezip.Entry> = Vec.new()
+    entries.push(entry("a.txt", [104u8, 105u8]))
+    entries.push(entry0("dir/b.bin"))
+    let got: Vec<u8> = enc(entries)
+    let want: [u8; 204] = [
+        80, 75, 3, 4, 20, 0, 0, 8, 0, 0, 0, 0, 33, 0, 172, 42, 147, 216, 2, 0,
+        0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 97, 46, 116, 120, 116, 104, 105, 80, 75, 3,
+        4, 20, 0, 0, 8, 0, 0, 0, 0, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 9, 0, 0, 0, 100, 105, 114, 47, 98, 46, 98, 105, 110, 80, 75, 1, 2,
+        20, 0, 20, 0, 0, 8, 0, 0, 0, 0, 33, 0, 172, 42, 147, 216, 2, 0, 0, 0,
+        2, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 97, 46, 116, 120, 116, 80, 75, 1, 2, 20, 0, 20, 0, 0, 8, 0, 0, 0,
+        0, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 37, 0, 0, 0, 100, 105, 114, 47, 98, 46, 98,
+        105, 110, 80, 75, 5, 6, 0, 0, 0, 0, 2, 0, 2, 0, 106, 0, 0, 0, 76, 0,
+        0, 0, 0, 0,
+    ]
+    assert got.len() == 204u64
+    for i in 0..204u64 { assert got[i] == want[i] }
+
+    let back: Vec<nativezip.Entry> = dec(got.view_of())
+    assert back.len() == 2u64
+    assert back[0].name == "a.txt"
+    assert back[0].data.len() == 2u64
+    assert back[0].data[0] == 104u8 && back[0].data[1] == 105u8
+    assert back[1].name == "dir/b.bin"
+    assert back[1].data.len() == 0u64
+}
+
+test "native-roundtrip-crc-determinism-and-order" {
+    let entries: Vec<nativezip.Entry> = Vec.new()
+    entries.push(entry0("project.xml"))
+    entries.push(entry("audio/a.wav", [0u8, 1u8, 2u8, 255u8, 128u8]))
+    entries.push(entry0("audio/é.wav"))
+    let a: Vec<u8> = enc(entries)
+    let b: Vec<u8> = enc(entries)
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i] == b[i] }
+    let back: Vec<nativezip.Entry> = dec(a.view_of())
+    assert back.len() == 3u64
+    assert back[0].name == "project.xml"
+    assert back[0].data.len() == 0u64
+    assert back[1].name == "audio/a.wav"
+    assert back[1].data.len() == 5u64
+    assert back[1].data[0] == 0u8 && back[1].data[1] == 1u8 && back[1].data[2] == 2u8
+    assert back[1].data[3] == 255u8 && back[1].data[4] == 128u8
+    assert back[2].name == "audio/é.wav"
+
+    let crc_entry: Vec<nativezip.Entry> = one(entry("123456789", [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]))
+    let z: Vec<u8> = enc(crc_entry)
+    assert z[14] == 0x26u8 && z[15] == 0x39u8 && z[16] == 0xf4u8 && z[17] == 0xcbu8
+    let back_crc: Vec<nativezip.Entry> = dec(z.view_of())
+    assert back_crc[0].name == "123456789"
+    assert std.hash.crc32(back_crc[0].data.view_of()) == 0xcbf4_3926u32
+}
+
+test "native-rejects-unsafe-and-duplicate-names" {
+    assert encode_err(one(entry0(""))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("/abs"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("a/../b"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("a/./b"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("a//b"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("a/"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("a\\b"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("C:/x"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("c:file"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("a\nb"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0("a\0b"))).starts_with("ZIP_BAD_NAME")
+    assert encode_err(one(entry0(repeat_ascii(97u8, 513u64)))).starts_with("ZIP_BAD_NAME")
+
+    let max_name: str = repeat_ascii(97u8, 512u64)
+    let max_ok: Vec<nativezip.Entry> = one(entry0(max_name))
+    let max_bytes: Vec<u8> = enc(max_ok)
+    let max_back: Vec<nativezip.Entry> = dec(max_bytes.view_of())
+    assert max_back[0].name.len() == 512u64
+
+    let dup: Vec<nativezip.Entry> = Vec.new()
+    dup.push(entry("a", [1u8]))
+    dup.push(entry("a", [2u8]))
+    assert encode_err(dup).starts_with("ZIP_DUPLICATE_NAME")
+}
+
+test "native-decode-rejects-corruption-tampering-and-unsupported-forms" {
+    let empty_slice: [u8] = []
+    assert decode_err(empty_slice).starts_with("ZIP_TRUNCATED")
+    let valid: Vec<u8> = enc(one(entry("a", [1u8, 2u8])))
+    assert valid.len() == 102u64
+    assert decode_err(valid.view_of()[0..10]).starts_with("ZIP_TRUNCATED")
+    assert decode_err(valid.view_of()[0..101]).starts_with("ZIP_BAD_EOCD")
+
+    let bad_crc: Vec<u8> = enc(one(entry("a", [1u8, 2u8])))
+    bad_crc[31] = 99u8
+    assert decode_err(bad_crc.view_of()).starts_with("ZIP_CRC_MISMATCH")
+
+    let bad_central_crc: Vec<u8> = enc(one(entry("a", [1u8, 2u8])))
+    bad_central_crc[33 + 16] = 0u8
+    assert decode_err(bad_central_crc.view_of()).starts_with("ZIP_CORRUPT")
+
+    let bad_sizes: Vec<u8> = enc(one(entry("a", [1u8, 2u8])))
+    bad_sizes[33 + 24] = 3u8
+    assert decode_err(bad_sizes.view_of()).starts_with("ZIP_SIZE_MISMATCH")
+
+    let bad_method: Vec<u8> = enc(one(entry("a", [1u8, 2u8])))
+    bad_method[8] = 8u8
+    bad_method[33 + 10] = 8u8
+    assert decode_err(bad_method.view_of()).starts_with("ZIP_UNSUPPORTED")
+
+    let bad_flags: Vec<u8> = enc(one(entry("a", [1u8, 2u8])))
+    bad_flags[6] = 1u8
+    bad_flags[33 + 8] = 1u8
+    assert decode_err(bad_flags.view_of()).starts_with("ZIP_UNSUPPORTED")
+
+    let no_flags: Vec<u8> = enc(one(entry("a", [1u8, 2u8])))
+    no_flags[6] = 0u8
+    no_flags[7] = 0u8
+    no_flags[33 + 8] = 0u8
+    no_flags[33 + 9] = 0u8
+    let no_flags_back: Vec<nativezip.Entry> = dec(no_flags.view_of())
+    assert no_flags_back.len() == 1u64 && no_flags_back[0].name == "a"
+
+    let bad_name: Vec<u8> = enc(one(entry0("abcde")))
+    bad_name[30] = 46u8
+    bad_name[31] = 46u8
+    bad_name[32] = 47u8
+    bad_name[33] = 120u8
+    bad_name[34] = 121u8
+    bad_name[35 + 46] = 46u8
+    bad_name[35 + 47] = 46u8
+    bad_name[35 + 48] = 47u8
+    bad_name[35 + 49] = 120u8
+    bad_name[35 + 50] = 121u8
+    assert decode_err(bad_name.view_of()).starts_with("ZIP_BAD_NAME")
+
+    let dup_bytes: Vec<nativezip.Entry> = Vec.new()
+    dup_bytes.push(entry0("a"))
+    dup_bytes.push(entry0("b"))
+    let dup_zip: Vec<u8> = enc(dup_bytes)
+    assert dup_zip.len() == 178u64
+    dup_zip[31] = 97u8
+    dup_zip[109 + 46] = 97u8
+    assert decode_err(dup_zip.view_of()).starts_with("ZIP_DUPLICATE_NAME")
+
+    let local_name: Vec<u8> = enc(one(entry("a", [1u8, 2u8])))
+    local_name[30] = 98u8
+    assert decode_err(local_name.view_of()).starts_with("ZIP_CORRUPT")
+
+    let msg: str = decode_err(empty_slice)
+    assert !msg.contains("/home") && !msg.contains("\\\\")
+}
