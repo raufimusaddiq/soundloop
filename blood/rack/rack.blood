@@ -226,10 +226,6 @@ pub fn validate_block(block: signal.Block) -> Result<(), str> {
     .Ok(())
 }
 
-priv fn voice_ctl(name: str) -> bool {
-    name == "pitchBend" || name == "cc1" || name == "modWheel" || name == "cc11" || name == "cc64" || name == "sustain"
-}
-
 priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Result<(), str> {
     if !std.f64.is_finite(ctx.bpm) || ctx.bpm <= 0.0 {
         return .Err("rack.process: bpm must be finite and positive")
@@ -252,7 +248,6 @@ priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Resul
             return .Err("rack.process: invalid per-note control type")
         }
     }
-    let fam = family(kind)?
     let ne = ctx.events.len()
     for i in 0..ne {
         let eopt = ctx.events.get_view(i)
@@ -262,9 +257,6 @@ priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Resul
         }
         if i > 0 && e.offset < ctx.events[i - 1u64].offset {
             return .Err("rack.process: automation events must be sorted by offset")
-        }
-        if fam == VC && !voice_ctl(e.parameter) {
-            return .Err("rack.process: automation parameter ${e.parameter} is unsupported for ${kind}")
         }
     }
     if ctx.sidechain is .Some(sc) {
@@ -470,6 +462,15 @@ pub fn telemetry(d: Device) -> std.json.Value {
 }
 
 pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if d.tag == VC {
+        let dev = match std.mem.replace<Option<voices.Device>>(mut d.vc, .None) {
+            .Some(value) => value,
+            .None => return .Err("rack.set_param: missing voice device state"),
+        }
+        let status = voices.set_param(mut dev, name, value)
+        d.vc = .Some(dev)
+        return status
+    }
     if !param_allowed(d.kind, name) {
         return .Err("rack.set_param: unsupported parameter ${name} for ${d.kind}")
     }

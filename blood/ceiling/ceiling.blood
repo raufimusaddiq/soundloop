@@ -1,0 +1,392 @@
+namespace ceiling
+
+priv const TRUE_PEAK_TAPS: u64 = 32
+priv const TRUE_PEAK_BEHIND: u64 = 16
+priv const TRUE_PEAK_AHEAD: u64 = 15
+priv const TRIM_RAMP_MS: f64 = 5.0
+priv const TRIM_MARGIN_DB: f64 = 0.001
+priv const MIN_CEILING_DB: f64 = -120.0
+priv const MAX_CEILING_DB: f64 = 24.0
+priv const MAX_SAMPLE_RATE: u64 = 384000
+priv const LIMITER_MIN_CEILING_DB: f64 = -12.0
+priv const LIMITER_MAX_CEILING_DB: f64 = 0.0
+priv const LIMITER_DEFAULT_CEILING_DB: f64 = -1.0
+priv const LIMITER_MIN_LOOKAHEAD_MS: f64 = 0.0
+priv const LIMITER_MAX_LOOKAHEAD_MS: f64 = 10.0
+priv const LIMITER_DEFAULT_LOOKAHEAD_MS: f64 = 4.0
+priv const DEFAULT_SAMPLE_RATE: f64 = 48000.0
+priv const FALLBACK_PASSES: u64 = 4
+
+@derive(Copy)
+priv struct Run {
+    lo: u64,
+    hi: u64,
+    gain: f32,
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn db(v: f64) -> f64 {
+    std.f64.pow(10.0, v / 20.0)
+}
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let s: f64 = 1.0
+    let t: f64 = 1.0
+    let x2 = x * x
+    for k in 1..60u64 {
+        let kf = k.to_f64()
+        t *= x2 / (4.0 * kf * kf)
+        s += t
+    }
+    s
+}
+
+priv fn true_peak_phases() -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(128, 0.0)
+    let beta = 8.0
+    let half = 16.0
+    let i0b = bessel_i0(beta)
+    let pi = std.f64.PI
+    for p in 0..4u64 {
+        let base = p * 32u64
+        let pf = p.to_f64()
+        let sum: f64 = 0.0
+        for j in 0..32u64 {
+            let d = -pf / 4.0 - (j.to_f64() - 16.0)
+            let sinc = if d == 0.0 { 1.0 } else { std.f64.sin(pi * d) / (pi * d) }
+            let r = d / half
+            let ar = abs_f64(r)
+            let win = if ar <= 1.0 {
+                bessel_i0(beta * std.f64.sqrt(1.0 - r * r)) / i0b
+            } else { 0.0 }
+            let h = sinc * win
+            out[base + j] = h
+            sum += h
+        }
+        for j in 0..32u64 { out[base + j] /= sum }
+    }
+    out
+}
+
+priv fn gain_bound(phases: [f64]) -> f64 {
+    let best: f64 = 0.0
+    for p in 0..4u64 {
+        let base = p * 32u64
+        let sum: f64 = 0.0
+        for j in 0..32u64 { sum += abs_f64(phases[base + j]) }
+        if sum > best { best = sum }
+    }
+    1e-9 + best
+}
+
+priv fn offender_need(x: [f32], target: f64, phases: [f64], bound: f64, mut need: Vec<f32>) {
+    let n = x.len()
+    if n == 0u64 { return }
+    let t = TRUE_PEAK_TAPS
+    let b = TRUE_PEAK_BEHIND
+    let nb = (n + t - 1u64) / t
+    let bmax: Vec<f32> = Vec.filled(nb, 0.0f32)
+    for blk in 0..nb {
+        let m: f32 = 0.0f32
+        let start = blk * t
+        let cand = (blk + 1u64) * t
+        let end = if cand < n { cand } else { n }
+        for i in start..end {
+            let a = abs_f32(x[i])
+            if a > m { m = a }
+        }
+        bmax[blk] = m
+    }
+    let c: u64 = 0
+    while c <= n {
+        let lo = if c > b { c - b } else { 0u64 }
+        let hi_cand = c + t - 1u64 - b
+        let hi = if hi_cand < n { hi_cand } else { n - 1u64 }
+        let wmax: f32 = 0.0f32
+        if lo <= hi {
+            let b0 = lo / t
+            let b1 = hi / t
+            let blk = b0
+            while blk <= b1 {
+                if bmax[blk] > wmax { wmax = bmax[blk] }
+                blk += 1
+            }
+        }
+        let skip = wmax.to_f64() * bound <= target
+        if !skip {
+            let y1: f64 = 0.0
+            let y2: f64 = 0.0
+            let y3: f64 = 0.0
+            for j in 0..t {
+                let pos = c + j
+                if pos >= b {
+                    let src = pos - b
+                    if src < n {
+                        let v = x[src].to_f64()
+                        y1 += phases[t + j] * v
+                        y2 += phases[2u64 * t + j] * v
+                        y3 += phases[3u64 * t + j] * v
+                    }
+                }
+            }
+            let peak = if c < n { abs_f64(x[c].to_f64()) } else { 0.0 }
+            let a1 = abs_f64(y1)
+            let a2 = abs_f64(y2)
+            let a3 = abs_f64(y3)
+            if a1 > peak { peak = a1 }
+            if a2 > peak { peak = a2 }
+            if a3 > peak { peak = a3 }
+            if peak > target {
+                let cand_gain = (target / peak).to_f32()
+                if cand_gain < need[c] { need[c] = cand_gain }
+            }
+        }
+        c += 1
+    }
+}
+
+priv fn span_of(lo: u64, hi: u64, n: u64) -> (u64, u64) {
+    let a = if lo > TRUE_PEAK_BEHIND { lo - TRUE_PEAK_BEHIND } else { 0u64 }
+    let hi_cand = hi + TRUE_PEAK_AHEAD
+    let b = if hi_cand > n - 1u64 { n - 1u64 } else { hi_cand }
+    (a, b)
+}
+
+priv fn measure_true_peak(audio: wav.Audio) -> f64 {
+    let empty: [f32] = []
+    if audio.channels.len() == 1u64 {
+        levels.true_peak(audio.channels[0].view_of(), empty)
+    } else if audio.channels.len() >= 2u64 {
+        levels.true_peak(audio.channels[0].view_of(), audio.channels[1].view_of())
+    } else { 0.0 }
+}
+
+pub fn trim(mut audio: wav.Audio, ceiling_db: f64) -> Result<(), str> {
+    if !std.f64.is_finite(ceiling_db) {
+        return .Err("INVALID_INPUT: ceiling_db must be finite")
+    }
+    if ceiling_db < MIN_CEILING_DB || ceiling_db > MAX_CEILING_DB {
+        return .Err("INVALID_INPUT: ceiling_db out of range")
+    }
+    if audio.rate < 1u64 || audio.rate > MAX_SAMPLE_RATE {
+        return .Err("INVALID_INPUT: sampleRate must be in 1..384000")
+    }
+    let nch = audio.channels.len()
+    if nch == 0u64 {
+        return .Err("INVALID_INPUT: audio has no channels")
+    }
+    if nch > 2u64 {
+        return .Err("UNSUPPORTED: ceiling trim requires mono or stereo audio")
+    }
+    let n = audio.channels[0].len()
+    for c in 0..nch {
+        if audio.channels[c].len() != n {
+            return .Err("INVALID_INPUT: audio channels must have equal length")
+        }
+    }
+    for c in 0..nch {
+        for i in 0..n {
+            if !std.f32.is_finite(audio.channels[c][i]) {
+                return .Err("INVALID_INPUT: audio samples must be finite")
+            }
+        }
+    }
+    if n == 0u64 { return .Ok(()) }
+    let trigger = db(ceiling_db)
+    let target = db(ceiling_db - TRIM_MARGIN_DB)
+    let initial = measure_true_peak(audio)
+    if initial <= trigger { return .Ok(()) }
+    let phases = true_peak_phases()
+    let bound = gain_bound(phases.view_of())
+    let need: Vec<f32> = Vec.filled(n + 1u64, 1.0f32)
+    for c in 0..nch {
+        offender_need(audio.channels[c].view_of(), target, phases.view_of(), bound, mut need)
+    }
+    let runs: Vec<Run> = Vec.new()
+    let c: u64 = 0
+    while c <= n {
+        if need[c] >= 1.0f32 {
+            c += 1
+        } else {
+            let lo = c
+            let g = need[c]
+            while c <= n && need[c] < 1.0f32 {
+                if need[c] < g { g = need[c] }
+                c += 1
+            }
+            runs.push(Run { lo: lo, hi: c - 1u64, gain: g })
+        }
+    }
+    let ramp_raw = js_round((TRIM_RAMP_MS * audio.rate.to_f64()) / 1000.0)
+    let ramp = if ramp_raw < 1.0 { 1u64 } else { ramp_raw.to_u64() }
+    let merged: Vec<Run> = Vec.new()
+    for ri in 0..runs.len() {
+        let r = runs[ri]
+        let did_merge = false
+        if merged.len() > 0u64 {
+            let li = merged.len() - 1u64
+            let last = merged[li]
+            let (_, lb) = span_of(last.lo, last.hi, n)
+            let (ra, _) = span_of(r.lo, r.hi, n)
+            if ra <= lb + 2u64 * ramp {
+                let nhi = if r.hi > last.hi { r.hi } else { last.hi }
+                let ng = if r.gain < last.gain { r.gain } else { last.gain }
+                merged[li] = Run { lo: last.lo, hi: nhi, gain: ng }
+                did_merge = true
+            }
+        }
+        if !did_merge { merged.push(r) }
+    }
+    let gain: Vec<f32> = Vec.filled(n, 1.0f32)
+    let trim_gain: f64 = 1.0
+    let ramp_f = ramp.to_f64()
+    for ri in 0..merged.len() {
+        let r = merged[ri]
+        let (a, b) = span_of(r.lo, r.hi, n)
+        let at = if a > ramp { a - ramp } else { 0u64 }
+        let attack_start = a.to_f64() - ramp_f
+        let rel_cand = b + ramp
+        let rel = if rel_cand < n - 1u64 { rel_cand } else { n - 1u64 }
+        let i = a
+        while i <= b {
+            gain[i] = r.gain
+            i += 1
+        }
+        let i = at
+        while i < a {
+            let ang = std.f64.PI * (i.to_f64() - attack_start) / ramp_f
+            let v = 1.0 - (1.0 - r.gain.to_f64()) * (0.5 - 0.5 * std.f64.cos(ang))
+            gain[i] = v.to_f32()
+            i += 1
+        }
+        let i = b + 1u64
+        while i <= rel {
+            let ang = std.f64.PI * (i - b).to_f64() / ramp_f
+            let v = r.gain.to_f64() + (1.0 - r.gain.to_f64()) * (0.5 - 0.5 * std.f64.cos(ang))
+            gain[i] = v.to_f32()
+            i += 1
+        }
+        if r.gain.to_f64() < trim_gain { trim_gain = r.gain.to_f64() }
+    }
+    for c in 0..nch {
+        for i in 0..n {
+            if gain[i] != 1.0f32 {
+                let v = (audio.channels[c][i].to_f64() * gain[i].to_f64()).to_f32()
+                audio.channels[c][i] = v
+            }
+        }
+    }
+    let tp: f64 = measure_true_peak(audio)
+    let k: u64 = 0
+    while k < FALLBACK_PASSES && tp > target {
+        let s = if tp > trigger { target / tp } else { 1.0 }
+        if s == 1.0 { break }
+        for c in 0..nch {
+            for i in 0..n {
+                let v = (audio.channels[c][i].to_f64() * s).to_f32()
+                audio.channels[c][i] = v
+            }
+        }
+        for i in 0..n {
+            gain[i] = (gain[i].to_f64() * s).to_f32()
+        }
+        trim_gain *= s
+        tp = measure_true_peak(audio)
+        k += 1
+    }
+    .Ok(())
+}
+
+priv fn empty_object() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+priv fn param_in_range(params: std.json.Value, key: str, lo: f64, hi: f64, fallback: f64) -> f64 {
+    match params.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => if std.f64.is_finite(n) && n >= lo && n <= hi { n } else { fallback },
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn retained(score: std.json.Value, graph: std.json.Value, tap: str) -> Option<f64> {
+    let rate = (graph.get("sampleRate") ?? .Null).as_u64() ?? (score.get("sampleRate") ?? .Null).as_u64() ?? 0
+    retained_at(graph, tap, rate)
+}
+
+pub fn retained_at(graph: std.json.Value, tap: str, rate: u64) -> Option<f64> {
+    if tap != "master" { return .None }
+    let nodes_v = match graph.get_view("nodes") {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let items = match nodes_v {
+        .List { items } => items,
+        _ => return .None,
+    }
+    let node_val: std.json.Value = .Null
+    let found = false
+    let ni: u64 = 0
+    while ni < items.len() && !found {
+        let candidate: std.json.Value = items.get(ni).clone()
+        let id = match candidate.get_view("id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if id == tap {
+            node_val = candidate
+            found = true
+        }
+        ni += 1
+    }
+    if !found { return .None }
+    let live = match node_val.get_view("live") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if !live { return .None }
+    let kind = match node_val.get_view("kind") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if kind != "master" { return .None }
+    let inserts_v = match node_val.get_view("inserts") {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let ins = match inserts_v {
+        .List { items } => items,
+        _ => return .None,
+    }
+    if ins.len() == 0u64 { return .None }
+    let last: std.json.Value = ins.get(ins.len() - 1u64).clone()
+    let typ = match last.get_view("type") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if typ != "stock.limiter" { return .None }
+    let params: std.json.Value = match last.get_view("params") {
+        .Some(p) => p.to_owned(),
+        .None => empty_object(),
+    }
+    let ceiling = param_in_range(params, "ceilingDbtp", LIMITER_MIN_CEILING_DB, LIMITER_MAX_CEILING_DB, LIMITER_DEFAULT_CEILING_DB)
+    let lookahead = param_in_range(params, "lookaheadMs", LIMITER_MIN_LOOKAHEAD_MS, LIMITER_MAX_LOOKAHEAD_MS, LIMITER_DEFAULT_LOOKAHEAD_MS)
+    if rate == 0 && (last.get("latencyMs") ?? .Null).as_f64() == .Some(0.0) { return .None }
+    let actual_rate = if rate == 0 { DEFAULT_SAMPLE_RATE } else { rate.to_f64() }
+    if js_round(lookahead * actual_rate / 1000.0) < 1.0 { return .None }
+    .Some(ceiling)
+}

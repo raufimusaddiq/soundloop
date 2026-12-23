@@ -1,0 +1,1263 @@
+namespace renderer
+
+pub const BLOCK_FRAMES: u64 = 256
+pub const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024
+const MAX_SAFE: u64 = 9007199254740991
+
+priv struct SampleInput {
+    id: str,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    rate: u64,
+    name: str,
+    regions: Option<std.json.Value>,
+}
+
+priv struct IrInput {
+    id: str,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+priv struct Inputs {
+    assets: Vec<audioinput.AssetEntry>,
+    samples: Vec<SampleInput>,
+    irs: Vec<IrInput>,
+    memory_bytes: u64,
+}
+
+priv struct Slot {
+    id: str,
+    kind: str,
+    is_source: bool,
+    keyed: bool,
+    has_auto: bool,
+    offset_frames: u64,
+    dev: rack.Device,
+    det_dev: Option<rack.Device>,
+}
+
+priv struct NodeState {
+    id: str,
+    kind: str,
+    silent: bool,
+    det_src: bool,
+    upstream_frames: u64,
+    has_notes: bool,
+    notes: Option<schedule.NoteSchedule>,
+    has_controls: bool,
+    audio: Option<audioinput.AudioTrackStreamer>,
+    slots: Vec<Slot>,
+}
+
+priv struct InsertDef {
+    id: str,
+    kind: str,
+    params: std.json.Value,
+    keyed: bool,
+    latency_ms: f64,
+}
+
+priv struct Plan {
+    rate: u64,
+    from: u64,
+    until: u64,
+    frames: u64,
+    tap: str,
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn ms_to_frames(ms: f64, rate: u64) -> u64 {
+    let raw = js_round((ms * rate.to_f64()) / 1000.0)
+    if raw <= 0.0 { 0 } else { raw.to_u64() }
+}
+
+priv fn val_u64(v: view std.json.Value) -> Option<u64> {
+    match v.as_u64() {
+        .Some(n) => .Some(n),
+        .None => match v.as_f64() {
+            .Some(f) => if std.f64.is_finite(f) && f >= 0.0 && f == std.f64.floor(f) && f <= 9007199254740991.0 { .Some(f.to_u64()) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
+priv fn get_str(v: view std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => fallback.clone(),
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn get_f64(v: view std.json.Value, key: str, fallback: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_f64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn get_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn opt_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => val_u64(x),
+        .None => .None,
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+priv fn clone_f32(src: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_block(b: signal.Block) -> signal.Block {
+    let out_l: Vec<f32> = Vec.with_capacity<f32>(b.left.len())
+    let out_r: Vec<f32> = Vec.with_capacity<f32>(b.right.len())
+    for i in 0..b.left.len() {
+        out_l.push(b.left[i])
+        out_r.push(b.right[i])
+    }
+    signal.Block { left: out_l, right: out_r }
+}
+
+priv fn clone_option_block(b: Option<signal.Block>) -> Option<signal.Block> {
+    match b {
+        .Some(x) => .Some(clone_block(x)),
+        .None => .None,
+    }
+}
+
+priv fn clone_automations(src: Vec<signal.Automation>) -> Vec<signal.Automation> {
+    let out: Vec<signal.Automation> = Vec.with_capacity<signal.Automation>(src.len())
+    for i in 0..src.len() {
+        out.push(signal.Automation { offset: src[i].offset, parameter: src[i].parameter.clone(), value: src[i].value })
+    }
+    out
+}
+
+priv fn is_voice_control(p: str) -> bool {
+    p == "pitchBend" || p == "cc1" || p == "modWheel" || p == "cc11" || p == "cc64" || p == "sustain"
+}
+
+priv fn default_instrument(id: str) -> str {
+    if std.text.lower(id).contains("kick") { "stock.drum" } else { "stock.synth" }
+}
+
+priv fn mem_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn mem_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { 0u64 }
+    else if a > std.u64.MAX / b { std.u64.MAX }
+    else { a * b }
+}
+
+priv fn mem_error(where: str) -> str {
+    "RENDER_MEMORY: ${where} exceeds the 512 MiB render memory budget"
+}
+
+priv fn parse_f32_list(v: view std.json.Value, where: str, limit_bytes: u64) -> Result<Vec<f32>, str> {
+    match v {
+        .List { items } => {
+            if mem_mul(items.len(), 4u64) > limit_bytes {
+                return .Err(mem_error(where))
+            }
+            let out: Vec<f32> = Vec.with_capacity<f32>(items.len())
+            for i in 0..items.len() {
+                let item = items.slice(i, i + 1)[0]
+                match item.as_f64() {
+                    .Some(x) => {
+                        if !std.f64.is_finite(x) {
+                            return .Err("INVALID_ARGS: ${where}[${i}] must be a finite number")
+                        }
+                        let f = x.to_f32()
+                        if !std.f32.is_finite(f) {
+                            return .Err("INVALID_ARGS: ${where}[${i}] is out of float32 range")
+                        }
+                        out.push(f)
+                    },
+                    .None => return .Err("INVALID_ARGS: ${where}[${i}] must be a number"),
+                }
+            }
+            .Ok(out)
+        },
+        _ => .Err("INVALID_ARGS: ${where} must be an array of numbers"),
+    }
+}
+
+priv fn parse_u8_list(v: view std.json.Value, where: str, limit_bytes: u64) -> Result<Vec<u8>, str> {
+    match v {
+        .List { items } => {
+            if items.len() > limit_bytes {
+                return .Err(mem_error(where))
+            }
+            let out: Vec<u8> = Vec.with_capacity<u8>(items.len())
+            for i in 0..items.len() {
+                let item = items.slice(i, i + 1)[0]
+                match val_u64(item) {
+                    .Some(n) => if n <= 255u64 {
+                        out.push(n.to_u8())
+                    } else {
+                        return .Err("INVALID_ARGS: ${where}[${i}] must be a byte")
+                    },
+                    .None => return .Err("INVALID_ARGS: ${where}[${i}] must be a byte"),
+                }
+            }
+            .Ok(out)
+        },
+        _ => .Err("INVALID_ARGS: ${where} must be an array of bytes"),
+    }
+}
+
+priv fn decode_asset_base64(text: str, where: str, limit_bytes: u64) -> Result<Vec<u8>, str> {
+    let max_b64 = std.enc.base64_encoded_len(limit_bytes, std.enc.Base64.Standard)
+    if text.len() > max_b64 {
+        return .Err(mem_error(where))
+    }
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(text, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return .Err("INVALID_ARGS: ${where} is not valid base64"),
+    }
+    if bytes.len() > audioinput.MAX_ASSET_BYTES {
+        return .Err("INVALID_ARGS: ${where} exceeds ${audioinput.MAX_ASSET_BYTES} bytes")
+    }
+    .Ok(bytes)
+}
+
+priv fn asset_entry_from_bytes(key: str, move bytes: Vec<u8>, where: str, budget: u64) -> Result<(audioinput.AssetEntry, u64), str> {
+    let mem = mem_mul(bytes.len(), 2u64)
+    if mem > budget {
+        return .Err(mem_error(where))
+    }
+    .Ok((audioinput.AssetEntry { key: key.clone(), bytes: bytes }, mem))
+}
+
+priv fn parse_asset_entry(v: view std.json.Value, key: str, where: str, rate: u64, budget: u64) -> Result<(audioinput.AssetEntry, u64), str> {
+    match v.as_str() {
+        .Some(text) => {
+            let bytes = decode_asset_base64(text, where, budget / 2u64)?
+            return asset_entry_from_bytes(key, move bytes, where, budget)
+        },
+        .None => {},
+    }
+    if v.is_object() {
+        match v.get_view("base64") {
+            .Some(bv) => match bv.as_str() {
+                .Some(text) => {
+                    let bytes = decode_asset_base64(text, "${where}.base64", budget / 2u64)?
+                    return asset_entry_from_bytes(key, move bytes, where, budget)
+                },
+                .None => return .Err("INVALID_ARGS: ${where}.base64 must be a string"),
+            },
+            .None => {},
+        }
+        match v.get_view("bytes") {
+            .Some(bv) => {
+                let bytes = match bv.as_str() {
+                    .Some(text) => decode_asset_base64(text, "${where}.bytes", budget / 2u64)?,
+                    .None => parse_u8_list(bv, "${where}.bytes", budget / 2u64)?,
+                }
+                return asset_entry_from_bytes(key, move bytes, where, budget)
+            },
+            .None => {},
+        }
+    }
+    let left = match v.get_view("left") {
+        .Some(x) => parse_f32_list(x, "${where}.left", budget / 6u64)?,
+        .None => return .Err("INVALID_ARGS: ${where}.left is missing"),
+    }
+    if left.len() == 0 {
+        return .Err("INVALID_ARGS: ${where}.left must not be empty")
+    }
+    let right_opt: Option<Vec<f32>> = match v.get_view("right") {
+        .Some(x) => .Some(parse_f32_list(x, "${where}.right", budget / 6u64)?),
+        .None => .None,
+    }
+    let right = match right_opt {
+        .Some(r) => if r.len() == 0 { clone_f32(left) } else { r },
+        .None => clone_f32(left),
+    }
+    if right.len() != left.len() {
+        return .Err("INVALID_ARGS: ${where}.right length must match left")
+    }
+    let source_rate = opt_u64(v, "sourceRate") ?? rate
+    if source_rate < timing.MIN_RATE || source_rate > timing.MAX_RATE {
+        return .Err("INVALID_ARGS: ${where}.sourceRate must be in 1..384000")
+    }
+    let pcm_bytes = mem_mul(mem_add(left.len(), right.len()), 4u64)
+    let estimate = mem_add(pcm_bytes, mem_mul(mem_add(pcm_bytes, 44u64), 2u64))
+    if estimate > budget {
+        return .Err(mem_error(where))
+    }
+    let channels: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2)
+    channels.push(left)
+    channels.push(right)
+    let encoded = match wav.encode(wav.Audio { rate: source_rate, channels: channels }, "float32") {
+        .Ok(b) => b,
+        .Err(e) => return .Err("INVALID_ARGS: ${where}: ${e}"),
+    }
+    let mem = mem_add(pcm_bytes, mem_mul(encoded.len(), 2u64))
+    if mem > budget {
+        return .Err(mem_error(where))
+    }
+    .Ok((audioinput.AssetEntry { key: key.clone(), bytes: encoded }, mem))
+}
+
+priv fn parse_sample_entry(v: view std.json.Value, id: str, rate: u64, budget: u64) -> Result<(SampleInput, u64), str> {
+    let where = "args.samples.${id}"
+    let left = match v.get_view("left") {
+        .Some(x) => parse_f32_list(x, "${where}.left", budget / 4u64)?,
+        .None => return .Err("INVALID_ARGS: ${where}.left is missing"),
+    }
+    if left.len() == 0 {
+        return .Err("INVALID_ARGS: ${where}.left must not be empty")
+    }
+    let right: Vec<f32> = match v.get_view("right") {
+        .Some(x) => parse_f32_list(x, "${where}.right", budget / 4u64)?,
+        .None => Vec.new<f32>(),
+    }
+    if right.len() != 0 && right.len() != left.len() {
+        return .Err("INVALID_ARGS: ${where}.right length must match left")
+    }
+    let srate = opt_u64(v, "rate") ?? rate
+    if srate < 1u64 || srate > 384000u64 {
+        return .Err("INVALID_ARGS: ${where}.rate must be in 1..384000")
+    }
+    let mem = mem_mul(mem_add(left.len(), right.len()), 8u64)
+    if mem > budget {
+        return .Err(mem_error(where))
+    }
+    let regions: Option<std.json.Value> = match v.get_view("regions") {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+    .Ok((SampleInput {
+        id: id.clone(),
+        left: left,
+        right: right,
+        rate: srate,
+        name: get_str(v, "name", ""),
+        regions: regions,
+    }, mem))
+}
+
+priv fn parse_ir_entry(v: view std.json.Value, where: str, budget: u64) -> Result<(IrInput, u64), str> {
+    let left = match v.get_view("left") {
+        .Some(x) => parse_f32_list(x, "${where}.left", budget / 4u64)?,
+        .None => return .Err("INVALID_ARGS: ${where}.left is missing"),
+    }
+    if left.len() == 0 {
+        return .Err("INVALID_ARGS: ${where}.left must not be empty")
+    }
+    let right_opt: Option<Vec<f32>> = match v.get_view("right") {
+        .Some(x) => .Some(parse_f32_list(x, "${where}.right", budget / 4u64)?),
+        .None => .None,
+    }
+    let right = match right_opt {
+        .Some(r) => if r.len() == 0 { clone_f32(left) } else { r },
+        .None => clone_f32(left),
+    }
+    if right.len() != left.len() {
+        return .Err("INVALID_ARGS: ${where}.right length must match left")
+    }
+    let mem = mem_mul(mem_add(left.len(), right.len()), 8u64)
+    if mem > budget {
+        return .Err(mem_error(where))
+    }
+    .Ok((IrInput { id: get_str(v, "id", ""), left: left, right: right }, mem))
+}
+
+priv fn parse_inputs(args: std.json.Value, rate: u64, budget: u64) -> Result<Inputs, str> {
+    let assets: Vec<audioinput.AssetEntry> = Vec.new<audioinput.AssetEntry>()
+    let samples: Vec<SampleInput> = Vec.new<SampleInput>()
+    let irs: Vec<IrInput> = Vec.new<IrInput>()
+    let used: u64 = 0u64
+    if args.is_null() {
+        return .Ok(Inputs { assets: assets, samples: samples, irs: irs, memory_bytes: 0u64 })
+    }
+    if !args.is_object() {
+        return .Err("INVALID_ARGS: args must be a JSON object")
+    }
+    match args {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                if k != "assets" && k != "samples" && k != "ir" && k != "regions" {
+                    return .Err("INVALID_ARGS: unknown arg ${k}")
+                }
+            }
+        },
+        _ => {},
+    }
+    match args.get_view("assets") {
+        .Some(av) => match av {
+            .Object { keys, values } => {
+                if keys.len() > audioinput.MAX_ASSETS {
+                    return .Err("INVALID_ARGS: args.assets has more than ${audioinput.MAX_ASSETS} entries")
+                }
+                for i in 0..keys.len() {
+                    let key: str = keys.get(i).clone()
+                    if key.is_empty() {
+                        return .Err("INVALID_ARGS: args.assets keys must be non-empty")
+                    }
+                    let remaining = if used >= budget { 0u64 } else { budget - used }
+                    let item = values.get(i)
+                    let parsed = parse_asset_entry(item, key, "args.assets.${key}", rate, remaining)?
+                    assets.push(parsed.0)
+                    used = mem_add(used, parsed.1)
+                }
+            },
+            .List { items } => {
+                if items.len() > audioinput.MAX_ASSETS {
+                    return .Err("INVALID_ARGS: args.assets has more than ${audioinput.MAX_ASSETS} entries")
+                }
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1)[0]
+                    let key = get_str(item, "key", "")
+                    if key.is_empty() {
+                        return .Err("INVALID_ARGS: args.assets[${i}].key must be non-empty")
+                    }
+                    let remaining = if used >= budget { 0u64 } else { budget - used }
+                    let parsed = parse_asset_entry(item, key, "args.assets[${i}]", rate, remaining)?
+                    assets.push(parsed.0)
+                    used = mem_add(used, parsed.1)
+                }
+            },
+            _ => return .Err("INVALID_ARGS: args.assets must be an object"),
+        },
+        .None => {},
+    }
+    match args.get_view("samples") {
+        .Some(sv) => match sv {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let key: str = keys.get(i).clone()
+                    let item = values.get(i)
+                    let remaining = if used >= budget { 0u64 } else { budget - used }
+                    let parsed = parse_sample_entry(item, key, rate, remaining)?
+                    samples.push(parsed.0)
+                    used = mem_add(used, parsed.1)
+                }
+            },
+            _ => return .Err("INVALID_ARGS: args.samples must be an object"),
+        },
+        .None => {},
+    }
+    match args.get_view("ir") {
+        .Some(iv) => match iv {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let key: str = keys.get(i).clone()
+                    let item = values.get(i)
+                    let remaining = if used >= budget { 0u64 } else { budget - used }
+                    let parsed = parse_ir_entry(item, "args.ir.${key}", remaining)?
+                    let mut_ir = parsed.0
+                    mut_ir.id = key
+                    irs.push(mut_ir)
+                    used = mem_add(used, parsed.1)
+                }
+            },
+            _ => return .Err("INVALID_ARGS: args.ir must be an object"),
+        },
+        .None => {},
+    }
+    match args.get_view("regions") {
+        .Some(rv) => match rv {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let key: str = keys.get(i).clone()
+                    let item = values.get(i)
+                    for si in 0..samples.len() {
+                        if samples[si].id == key {
+                            samples[si].regions = .Some(item.clone())
+                        }
+                    }
+                }
+            },
+            _ => return .Err("INVALID_ARGS: args.regions must be an object"),
+        },
+        .None => {},
+    }
+    if used > budget {
+        return .Err(mem_error("args"))
+    }
+    .Ok(Inputs { assets: assets, samples: samples, irs: irs, memory_bytes: used })
+}
+
+priv fn find_sample(inputs: Inputs, id: str) -> Option<u64> {
+    for i in 0..inputs.samples.len() {
+        if inputs.samples[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_ir(inputs: Inputs, id: str) -> Option<u64> {
+    for i in 0..inputs.irs.len() {
+        if inputs.irs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_plan(plan: std.json.Value) -> Result<Plan, str> {
+    if !plan.is_object() {
+        return .Err("INVALID_PLAN: plan must be a JSON object")
+    }
+    let rate = match opt_u64(plan, "sampleRate") {
+        .Some(x) => x,
+        .None => return .Err("INVALID_PLAN: plan.sampleRate is missing or not an integer"),
+    }
+    if rate < timing.MIN_RATE || rate > timing.MAX_RATE {
+        return .Err("INVALID_PLAN: plan.sampleRate must be in 1..384000")
+    }
+    let from = match opt_u64(plan, "fromFrame") {
+        .Some(x) => x,
+        .None => return .Err("INVALID_PLAN: plan.fromFrame is missing or not an integer"),
+    }
+    let until = match opt_u64(plan, "untilFrame") {
+        .Some(x) => x,
+        .None => return .Err("INVALID_PLAN: plan.untilFrame is missing or not an integer"),
+    }
+    if until < from {
+        return .Err("INVALID_PLAN: plan.fromFrame exceeds plan.untilFrame")
+    }
+    let frames = until - from
+    match plan.get_view("frames") {
+        .Some(fv) => match val_u64(fv) {
+            .Some(f) => if f != frames {
+                return .Err("INVALID_PLAN: plan.frames does not match untilFrame - fromFrame")
+            },
+            .None => return .Err("INVALID_PLAN: plan.frames must be an integer"),
+        },
+        .None => {},
+    }
+    match plan.get_view("blockFrames") {
+        .Some(bv) => match val_u64(bv) {
+            .Some(x) => if x != BLOCK_FRAMES {
+                return .Err("UNSUPPORTED: plan.blockFrames must be 256")
+            },
+            .None => return .Err("INVALID_PLAN: plan.blockFrames must be 256"),
+        },
+        .None => {},
+    }
+    let tap = get_str(plan, "tap", "master")
+    if tap.is_empty() {
+        return .Err("INVALID_PLAN: plan.tap must not be empty")
+    }
+    if frames * 8u64 > MAX_OUTPUT_BYTES {
+        return .Err("RENDER_MEMORY: output ${frames} frames exceeds the 512 MiB stereo budget")
+    }
+    if until > MAX_SAFE / 2u64 {
+        return .Err("INVALID_PLAN: render window is too large")
+    }
+    .Ok(Plan { rate: rate, from: from, until: until, frames: frames, tap: tap })
+}
+
+priv fn validate_device_kind(kind: str, ins: view std.json.Value, id: str) -> Result<(), str> {
+    if kind == "plugin" || ins.get_view("plugin").is_some() {
+        return .Err("UNSUPPORTED: plugin device ${id} is not supported")
+    }
+    if kind == "dsl" || ins.get_view("source").is_some() || ins.get_view("patch").is_some() {
+        return .Err("UNSUPPORTED: custom DSL device ${id} is not supported")
+    }
+    if !kind.starts_with("stock.") {
+        return .Err("UNSUPPORTED: device type ${kind} is not supported")
+    }
+    if ins.get_view("tables").is_some() {
+        return .Err("UNSUPPORTED: custom device tables on ${id} are not supported")
+    }
+    .Ok(())
+}
+
+priv fn validate_score_devices(score: view std.json.Value) -> Result<(), str> {
+    match score.get_view("devices") {
+        .Some(dv) => match dv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let d = items.slice(i, i + 1)[0]
+                    let id = get_str(d, "id", "${i}")
+                    let typ = get_str(d, "type", "")
+                    validate_device_kind(typ, d, id)?
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+priv fn validate_automation(score: view std.json.Value) -> Result<(), str> {
+    match score.get_view("automation") {
+        .Some(av) => match av {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row = items.slice(i, i + 1)[0]
+                    match row.get_view("device") {
+                        .Some(_) => {
+                            if get_str(row, "unit", "") == "normalized" {
+                                return .Err("UNSUPPORTED: normalized device automation on ${get_str(row, "id", "${i}")} requires parameter metadata")
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+priv fn device_has_automation(score: view std.json.Value, device_id: str) -> bool {
+    match score.get_view("automation") {
+        .Some(av) => match av {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row = items.slice(i, i + 1)[0]
+                    if get_str(row, "device", "") == device_id { return true }
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn track_has_controls(score: view std.json.Value, track_id: str) -> bool {
+    match score.get_view("automation") {
+        .Some(av) => match av {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row = items.slice(i, i + 1)[0]
+                    match row.get_view("target") {
+                        .Some(tv) => {
+                            let kind = get_str(tv, "kind", "")
+                            let id = get_str(tv, "id", "")
+                            let parameter = get_str(tv, "parameter", "")
+                            if kind == "track" && id == track_id && (parameter == "cc1" || parameter == "cc11" || parameter == "cc64" || parameter == "pitchBend") {
+                                return true
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn node_has_active_sidechain(graph: view std.json.Value, node_id: str) -> bool {
+    match graph.get_view("edges") {
+        .Some(ev) => match ev {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let e = items.slice(i, i + 1)[0]
+                    if get_str(e, "via", "") == "sidechain" && get_bool(e, "active", false) && get_str(e, "from", "") == node_id {
+                        return true
+                    }
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn find_item_by_id(list_v: view std.json.Value, id: str) -> Option<std.json.Value> {
+    match list_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.slice(i, i + 1)[0]
+                if get_str(item, "id", "") == id {
+                    return .Some(item.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn compile_track_audio(track: std.json.Value, score: std.json.Value, rate: u64, entries: [audioinput.AssetEntry]) -> Result<Option<audioinput.AudioTrackStreamer>, str> {
+    match audioinput.compile_assets(track, score, rate, entries) {
+        .Ok(x) => .Ok(x),
+        .Err(e) => {
+            if e.starts_with("Missing audio asset") {
+                return .Err("MISSING_INPUT: ${e} is unbound")
+            }
+            .Err("AUDIO: ${e}")
+        },
+    }
+}
+
+priv fn parse_inserts(node: view std.json.Value) -> Result<Vec<InsertDef>, str> {
+    let out: Vec<InsertDef> = Vec.new<InsertDef>()
+    match node.get_view("inserts") {
+        .Some(iv) => match iv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let ins = items.slice(i, i + 1)[0]
+                    let id = get_str(ins, "id", "")
+                    let kind = get_str(ins, "type", "")
+                    validate_device_kind(kind, ins, id)?
+                    let params = match ins.get_view("params") {
+                        .Some(p) => p.to_owned(),
+                        .None => empty_object(),
+                    }
+                    let keyed = match ins.get_view("key") { .Some(_) => true, .None => false }
+                    out.push(InsertDef {
+                        id: id,
+                        kind: kind,
+                        params: params,
+                        keyed: keyed,
+                        latency_ms: get_f64(ins, "latencyMs", 0.0),
+                    })
+                }
+            },
+            _ => return .Err("renderer: graph node inserts must be a list"),
+        },
+        .None => {},
+    }
+    .Ok(out)
+}
+
+priv fn default_regions(name: str) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    let r = std.json.object()
+    r.push("sample", std.json.Value.Str { value: name.clone() })
+    r.push("lokey", std.json.Value.from_u64(0))
+    r.push("hikey", std.json.Value.from_u64(127))
+    items.push(r.finish())
+    .List { items: items }
+}
+
+priv fn open_device(kind: str, params: std.json.Value, rate: u64, id: str, inputs: Inputs, latency: u64) -> Result<rack.Device, str> {
+    let dev = rack.open_with_latency(kind, params, rate, latency)?
+    let mdev = dev
+    if kind == "stock.sampler" || kind == "stock.multisampler" {
+        let si = match find_sample(inputs, id) {
+            .Some(x) => x,
+            .None => return .Err("MISSING_INPUT: device ${id} has no decoded sample bound"),
+        }
+        if kind == "stock.sampler" {
+            if inputs.samples[si].rate != rate {
+                return .Err("UNSUPPORTED: stock.sampler ${id} sample rate must match session rate")
+            }
+            let left = clone_f32(inputs.samples[si].left)
+            let right = clone_f32(inputs.samples[si].right)
+            rack.set_sample(mut mdev, move left, move right)?
+        } else {
+            let name = if inputs.samples[si].name.is_empty() { "sample" } else { inputs.samples[si].name.clone() }
+            let left = clone_f32(inputs.samples[si].left)
+            let right = clone_f32(inputs.samples[si].right)
+            let srate = inputs.samples[si].rate
+            rack.add_sample(mut mdev, name, move left, move right, srate)?
+            let regions = match inputs.samples[si].regions {
+                .Some(v) => v.clone(),
+                .None => default_regions(name),
+            }
+            rack.set_regions_json(mut mdev, regions)?
+        }
+    }
+    if kind == "stock.convolver" {
+        let ii = match find_ir(inputs, id) {
+            .Some(x) => x,
+            .None => return .Err("MISSING_INPUT: convolver device ${id} has no decoded impulse response bound"),
+        }
+        let left = clone_f32(inputs.irs[ii].left)
+        let right = clone_f32(inputs.irs[ii].right)
+        rack.set_ir(mut mdev, left, right)?
+    }
+    .Ok(mdev)
+}
+
+priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: Inputs) -> Result<NodeState, str> {
+    let nodes_v = match graph.get_view("nodes") { .Some(x) => x, .None => return .Err("renderer: graph has no nodes") }
+    let node = match find_item_by_id(nodes_v, id) {
+        .Some(x) => x,
+        .None => return .Err("renderer: graph node ${id} is missing"),
+    }
+    let kind = get_str(node, "kind", "")
+    let silent = get_bool(node, "silent", false)
+    let path_ms = get_f64(node, "pathMs", 0.0)
+    let latency_ms = get_f64(node, "latencyMs", 0.0)
+    let upstream_ms = if path_ms > latency_ms { path_ms - latency_ms } else { 0.0 }
+    let upstream_frames = ms_to_frames(upstream_ms, rate)
+    let det_src = silent && node_has_active_sidechain(graph, id)
+    let mut_note_count: u64 = 0
+    let notes: Option<schedule.NoteSchedule> = .None
+    let mut_notes = notes
+    if kind == "track" {
+        match find_item_by_id(expanded, id) {
+            .Some(et) => {
+                mut_note_count = match et.get_view("notes") {
+                    .Some(nv) => match nv { .List { items } => items.len(), _ => 0u64 },
+                    .None => 0u64,
+                }
+                let runs_source = mut_note_count > 0 && (!silent || det_src)
+                if runs_source {
+                    match schedule.compile_notes(tm, et, rate) {
+                        .Ok(s) => mut_notes = .Some(s),
+                        .Err(e) => return .Err("SCHEDULE: ${e}"),
+                    }
+                }
+            },
+            .None => return .Err("renderer: expanded track ${id} is missing"),
+        }
+    }
+    let mut_audio: Option<audioinput.AudioTrackStreamer> = .None
+    if kind == "track" {
+        match score.get_view("tracks") {
+            .Some(tracks_v) => match find_item_by_id(tracks_v, id) {
+                .Some(track) => {
+                    mut_audio = compile_track_audio(track, score, rate, inputs.assets.view_of())?
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    let inserts = parse_inserts(node)?
+    let mut_has_instrument = false
+    for i in 0..inserts.len() {
+        if rack.is_instrument(inserts[i].kind) { mut_has_instrument = true }
+    }
+    let runs_source2 = mut_note_count > 0 && (!silent || det_src)
+    let slots: Vec<Slot> = Vec.new<Slot>()
+    let mut_source_assigned = false
+    if runs_source2 && !mut_has_instrument {
+        let ikind = default_instrument(id)
+        let dev = open_device(ikind, empty_object(), rate, "${id}:default", inputs, 0)?
+        slots.push(Slot {
+            id: "${id}:default",
+            kind: ikind,
+            is_source: true,
+            keyed: false,
+            has_auto: false,
+            offset_frames: upstream_frames,
+            dev: dev,
+            det_dev: .None,
+        })
+        mut_source_assigned = true
+    }
+    let mut_cum_latency: f64 = 0.0
+    for i in 0..inserts.len() {
+        let ins = inserts[i]
+        let is_src = runs_source2 && !mut_source_assigned && rack.is_instrument(ins.kind)
+        if is_src { mut_source_assigned = true }
+        let dev = open_device(ins.kind, ins.params, rate, ins.id, inputs, ms_to_frames(ins.latency_ms, rate))?
+        let det_dev: Option<rack.Device> = if det_src && !rack.is_instrument(ins.kind) {
+            .Some(open_device(ins.kind, ins.params, rate, ins.id, inputs, ms_to_frames(ins.latency_ms, rate))?)
+        } else {
+            .None
+        }
+        let off_ms = upstream_ms + mut_cum_latency
+        let offset_frames = ms_to_frames(off_ms, rate)
+        slots.push(Slot {
+            id: ins.id,
+            kind: ins.kind,
+            is_source: is_src,
+            keyed: ins.keyed,
+            has_auto: device_has_automation(score, ins.id),
+            offset_frames: offset_frames,
+            dev: dev,
+            det_dev: det_dev,
+        })
+        mut_cum_latency += ins.latency_ms
+    }
+    let has_controls = kind == "track" && track_has_controls(score, id)
+    .Ok(NodeState {
+        id: id.clone(),
+        kind: kind,
+        silent: silent,
+        det_src: det_src,
+        upstream_frames: upstream_frames,
+        has_notes: runs_source2,
+        notes: mut_notes,
+        has_controls: has_controls,
+        audio: mut_audio,
+        slots: slots,
+    })
+}
+
+priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: Inputs) -> Result<Vec<NodeState>, str> {
+    let out: Vec<NodeState> = Vec.with_capacity<NodeState>(order.len())
+    for i in 0..order.len() {
+        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs)?
+        out.push(node)
+    }
+    .Ok(out)
+}
+
+priv fn add_track_audio(mut block: signal.Block, streamer: audioinput.AudioTrackStreamer, block_start: u64, n: u64, delay: u64) -> Result<(), str> {
+    let block_end = block_start + n
+    if block_end <= delay { return .Ok(()) }
+    let local_off = if block_start < delay { delay - block_start } else { 0u64 }
+    if local_off >= n { return .Ok(()) }
+    let avail = n - local_off
+    let src_from = if block_start > delay { block_start - delay } else { 0u64 }
+    let src_until = src_from + avail
+    let audio = match audioinput.AudioTrackStreamer.read(streamer, src_from, src_until) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("AUDIO: ${e}"),
+    }
+    if audio.left.len() != avail || audio.right.len() != avail {
+        return .Err("renderer: audio clip block length mismatch")
+    }
+    for i in 0..avail {
+        let j = local_off + i
+        block.left[j] = (block.left[j].to_f64() + audio.left[i].to_f64()).to_f32()
+        block.right[j] = (block.right[j].to_f64() + audio.right[i].to_f64()).to_f32()
+    }
+    .Ok(())
+}
+
+priv fn merge_automations(a: Vec<signal.Automation>, b: Vec<signal.Automation>) -> Vec<signal.Automation> {
+    let out: Vec<signal.Automation> = Vec.with_capacity<signal.Automation>(a.len() + b.len())
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < a.len() || ib < b.len() {
+        let take_a = if ia >= a.len() { false } else if ib >= b.len() { true } else { a[ia].offset <= b[ib].offset }
+        if take_a {
+            out.push(signal.Automation { offset: a[ia].offset, parameter: a[ia].parameter.clone(), value: a[ia].value })
+            ia += 1
+        } else {
+            out.push(signal.Automation { offset: b[ib].offset, parameter: b[ib].parameter.clone(), value: b[ib].value })
+            ib += 1
+        }
+    }
+    out
+}
+
+priv fn query_shifted_events(mut es: schedule.EventSchedule, target: str, shift: u64, block_start: u64, n: u64, controls_only: bool) -> Result<Vec<signal.Automation>, str> {
+    let out: Vec<signal.Automation> = Vec.new<signal.Automation>()
+    let qfrom = if block_start > shift { block_start - shift } else { 0u64 }
+    let raw_end = block_start + n
+    let quntil = if raw_end > shift { raw_end - shift } else { 0u64 }
+    let base = qfrom + shift - block_start
+    if quntil > qfrom {
+        let events = if controls_only {
+            es.query_instrument(target, qfrom, quntil)
+        } else {
+            es.query_device(target, qfrom, quntil)
+        }
+        match events {
+            .Ok(rows) => {
+                for i in 0..rows.len() {
+                    let off = rows[i].offset + base
+                    if off < n && (!controls_only || is_voice_control(rows[i].parameter)) {
+                        out.push(signal.Automation { offset: off, parameter: rows[i].parameter.clone(), value: rows[i].value })
+                    }
+                }
+            },
+            .Err(e) => return .Err("SCHEDULE: ${e}"),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.Value) -> Result<wav.Audio, str> {
+    let pl = parse_plan(plan)?
+    let rate = pl.rate
+    let frames = pl.frames
+    let output_bytes = frames * 8u64
+    let budget = if output_bytes > MAX_OUTPUT_BYTES { 0u64 } else { MAX_OUTPUT_BYTES - output_bytes }
+    let inputs = parse_inputs(args, rate, budget)?
+    if mem_add(output_bytes, inputs.memory_bytes) > MAX_OUTPUT_BYTES {
+        return .Err(mem_error("render"))
+    }
+    validate_score_devices(score_value)?
+    validate_automation(score_value)?
+    let expanded = match score.expand(score_value) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("SCORE: ${e}"),
+    }
+    let tm = match timing.parse(score_value) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("TIMING: ${e}"),
+    }
+    let options = routing.Options { sample_rate: rate.to_f64(), plugins: [], ir_frames: [] }
+    let graph = match routing.graph_with(score_value, options) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("ROUTING: ${e}"),
+    }
+    let m = match mixgraph.prepare(graph, score_value, rate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("MIX: ${e}"),
+    }
+    let mut_m = m
+    let mut_ev = match schedule.compile_events(tm, score_value, rate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("SCHEDULE: ${e}"),
+    }
+    match graph.get_view("nodes") {
+        .Some(nv) => match find_item_by_id(nv, pl.tap) {
+            .Some(_) => {},
+            .None => return .Err("INVALID_PLAN: plan.tap ${pl.tap} is not a graph node"),
+        },
+        .None => return .Err("renderer: graph has no nodes"),
+    }
+    let tap_node = match graph.get_view("nodes") {
+        .Some(nv) => match find_item_by_id(nv, pl.tap) {
+            .Some(x) => x,
+            .None => return .Err("INVALID_PLAN: plan.tap ${pl.tap} is not a graph node"),
+        },
+        .None => return .Err("renderer: graph has no nodes"),
+    }
+    let tap_path_ms = get_f64(tap_node, "pathMs", 0.0)
+    let tap_latency = ms_to_frames(tap_path_ms, rate)
+    let order = mixgraph.order(mut_m)
+    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs)?
+    let out_l: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let out_r: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let first_raw = pl.from + tap_latency
+    let end = pl.until + tap_latency
+    let block_start: u64 = 0
+    while block_start < end {
+        let rem = end - block_start
+        let n = if rem > BLOCK_FRAMES { BLOCK_FRAMES } else { rem }
+        let tap_block: Option<signal.Block> = .None
+        let mut_tap = tap_block
+        for ni in 0..nodes.len() {
+            let node_id = nodes[ni].id.clone()
+            let block = match mixgraph.input(mut mut_m, node_id, n) {
+                .Ok(v) => v,
+                .Err(e) => return .Err("MIX: ${e}"),
+            }
+            let det_src = nodes[ni].det_src
+            let det_block = signal.silence(n)
+            if det_src {
+                for i in 0..n {
+                    det_block.left[i] = block.left[i]
+                    det_block.right[i] = block.right[i]
+                }
+            }
+            if nodes[ni].kind == "track" {
+                let audio_opt = std.mem.replace<Option<audioinput.AudioTrackStreamer>>(mut nodes[ni].audio, .None)
+                match audio_opt {
+                    .Some(st) => {
+                        let delay = nodes[ni].upstream_frames
+                        let res = if det_src {
+                            add_track_audio(mut det_block, st, block_start, n, delay)
+                        } else {
+                            add_track_audio(mut block, st, block_start, n, delay)
+                        }
+                        nodes[ni].audio = .Some(st)
+                        match res {
+                            .Ok(_) => {},
+                            .Err(e) => return .Err(e),
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            let note_ctx = signal.Context {}
+            if nodes[ni].has_notes {
+                let upstream = nodes[ni].upstream_frames
+                let qfrom = if block_start > upstream { block_start - upstream } else { 0u64 }
+                let raw_end = block_start + n
+                let quntil = if raw_end > upstream { raw_end - upstream } else { 0u64 }
+                let base = qfrom + upstream - block_start
+                if quntil > qfrom {
+                    let ns_opt = std.mem.replace<Option<schedule.NoteSchedule>>(mut nodes[ni].notes, .None)
+                    let ns = match ns_opt {
+                        .Some(x) => x,
+                        .None => return .Err("renderer: notes state missing for ${node_id}"),
+                    }
+                    let result = ns.attach(mut note_ctx, qfrom, quntil)
+                    nodes[ni].notes = .Some(ns)
+                    if result is .Err(reason) { return .Err("SCHEDULE: $reason") }
+                    for note in mut note_ctx.notes { note.offset += base }
+                    for ctrl in mut note_ctx.controls { ctrl.offset += base }
+                }
+            }
+            let mut_controls: Vec<signal.Automation> = Vec.new<signal.Automation>()
+            if nodes[ni].has_notes && nodes[ni].has_controls && nodes[ni].kind == "track" {
+                match query_shifted_events(mut mut_ev, node_id, nodes[ni].upstream_frames, block_start, n, true) {
+                    .Ok(res) => {
+                        mut_controls = res
+                    },
+                    .Err(e) => return .Err(e),
+                }
+            }
+            for si in 0..nodes[ni].slots.len() {
+                let slot_id = nodes[ni].slots[si].id.clone()
+                let is_source = nodes[ni].slots[si].is_source
+                if is_source && nodes[ni].slots[si].kind == "stock.synth" {
+                    for i in 0..note_ctx.notes.len() { note_ctx.notes[i].detune /= 100.0 }
+                }
+                let keyed = nodes[ni].slots[si].keyed
+                let has_auto = nodes[ni].slots[si].has_auto
+                let offset_frames = nodes[ni].slots[si].offset_frames
+                let mut_dev_events: Vec<signal.Automation> = Vec.new<signal.Automation>()
+                if has_auto {
+                    match query_shifted_events(mut mut_ev, slot_id, offset_frames, block_start, n, false) {
+                        .Ok(res) => {
+                            mut_dev_events = res
+                        },
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                let mut_sc: Option<signal.Block> = .None
+                if keyed {
+                    match mixgraph.sidechain(mut mut_m, slot_id, n) {
+                        .Ok(opt) => match opt {
+                            .Some(b) => mut_sc = .Some(b),
+                            .None => mut_sc = .Some(signal.silence(n)),
+                        },
+                        .Err(e) => return .Err("MIX: ${e}"),
+                    }
+                }
+                let device_frame = if block_start > offset_frames { block_start - offset_frames } else { 0u64 }
+                let bpm = timing.tempo_at_frame(tm, device_frame, rate)
+                let bpm_end = timing.tempo_at_frame(tm, device_frame + n, rate)
+                let slot_events = if is_source && nodes[ni].kind == "track" {
+                    merge_automations(clone_automations(mut_controls), mut_dev_events)
+                } else {
+                    mut_dev_events
+                }
+                if !det_src {
+                    let ctx = signal.Context {
+                        frame: device_frame,
+                        bpm: bpm,
+                        bpm_end: bpm_end,
+                        notes: if is_source { note_ctx.notes.clone() } else { [] },
+                        controls: if is_source { note_ctx.controls.clone() } else { [] },
+                        events: slot_events,
+                        sidechain: clone_option_block(mut_sc),
+                    }
+                    match rack.process(mut nodes[ni].slots[si].dev, mut block, ctx) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err("DEVICE: ${e}"),
+                    }
+                } else {
+                    if is_source {
+                        let ctx = signal.Context {
+                            frame: device_frame,
+                            bpm: bpm,
+                            bpm_end: bpm_end,
+                            notes: note_ctx.notes.clone(),
+                            controls: note_ctx.controls.clone(),
+                            events: slot_events,
+                            sidechain: clone_option_block(mut_sc),
+                        }
+                        match rack.process(mut nodes[ni].slots[si].dev, mut det_block, ctx) {
+                            .Ok(_) => {},
+                            .Err(e) => return .Err("DEVICE: ${e}"),
+                        }
+                    } else {
+                        let det_opt = std.mem.replace<Option<rack.Device>>(mut nodes[ni].slots[si].det_dev, .None)
+                        let ddev = match det_opt {
+                            .Some(x) => x,
+                            .None => return .Err("renderer: missing detector device state for ${slot_id}"),
+                        }
+                        let det_ctx = signal.Context {
+                            frame: device_frame,
+                            bpm: bpm,
+                            bpm_end: bpm_end,
+                            notes: Vec.new<signal.Note>(),
+                            events: clone_automations(slot_events),
+                            sidechain: clone_option_block(mut_sc),
+                        }
+                        let dres = rack.process(mut ddev, mut det_block, det_ctx)
+                        nodes[ni].slots[si].det_dev = .Some(ddev)
+                        match dres {
+                            .Ok(_) => {},
+                            .Err(e) => return .Err("DEVICE: ${e}"),
+                        }
+                        let ctx = signal.Context {
+                            frame: device_frame,
+                            bpm: bpm,
+                            bpm_end: bpm_end,
+                            notes: Vec.new<signal.Note>(),
+                            events: slot_events,
+                            sidechain: mut_sc,
+                        }
+                        match rack.process(mut nodes[ni].slots[si].dev, mut block, ctx) {
+                            .Ok(_) => {},
+                            .Err(e) => return .Err("DEVICE: ${e}"),
+                        }
+                    }
+                }
+            }
+            match signal.first_invalid(block) {
+                .Some(fi) => return .Err("renderer: non-finite output in node ${node_id} at frame ${block_start + fi}"),
+                .None => {},
+            }
+            if det_src {
+                match signal.first_invalid(det_block) {
+                    .Some(fi) => return .Err("renderer: non-finite detector output in node ${node_id} at frame ${block_start + fi}"),
+                    .None => {},
+                }
+                match mixgraph.detector(mut mut_m, node_id, det_block) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err("MIX: ${e}"),
+                }
+            }
+            match mixgraph.post(mut mut_m, node_id, block) {
+                .Ok(_) => {},
+                .Err(e) => return .Err("MIX: ${e}"),
+            }
+            if node_id == pl.tap {
+                match mixgraph.output(mut_m, node_id) {
+                    .Ok(ob) => {
+                        mut_tap = .Some(ob)
+                    },
+                    .Err(e) => return .Err("MIX: ${e}"),
+                }
+            }
+        }
+        let tb = match mut_tap {
+            .Some(x) => x,
+            .None => return .Err("renderer: tap ${pl.tap} was not posted"),
+        }
+        let win_hi_limit = first_raw + frames
+        let win_lo = if block_start > first_raw { block_start } else { first_raw }
+        let win_hi = if block_start + n < win_hi_limit { block_start + n } else { win_hi_limit }
+        if win_lo < win_hi {
+            let start_i = win_lo - block_start
+            let count = win_hi - win_lo
+            for k in 0..count {
+                out_l.push(tb.left[start_i + k])
+                out_r.push(tb.right[start_i + k])
+            }
+        }
+        block_start += n
+    }
+    if out_l.len() != frames {
+        return .Err("renderer: output length mismatch")
+    }
+    let channels: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2)
+    channels.push(out_l)
+    channels.push(out_r)
+    let audio = wav.Audio { rate, channels }
+    if ceiling.retained_at(graph, pl.tap, rate) is .Some(limit) {
+        ceiling.trim(mut audio, limit)?
+    }
+    .Ok(audio)
+}

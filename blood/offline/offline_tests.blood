@@ -1,0 +1,32 @@
+namespace offline
+
+test "native-offline-wav-published-with-repeatable-cache-and-cold-verification" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let project = temp.path()
+        let rows = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?
+        let jobs = publication.Host.new()
+        assert rows.len() == 10
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let revision = row.get("revision")?.as_str() ?? ""
+            let score = row.get("score")?
+            let plan = row.get("plan")?
+            let args = std.json.Value.parse("{\"verifyCache\":true,\"tap\":${plan.get("tap")?.encode()}}")?
+            let first = match bounce(mut jobs, project, revision, score, plan, args, .Null) {
+                .Ok(value) => value,
+                .Err(reason) => { std.test.fail_msg(reason); return },
+            }
+            let id = first.get("id")?.as_str() ?? ""
+            assert first.get("verification")?.get("coldId")?.as_str() == .Some(id.clone())
+            assert first.get("verification")?.get("warmId")?.as_str() == .Some(id.clone())
+            let data = std.sys.Fs.read(std.path.join(project, first.get("name")?.as_str() ?? ""))?
+            assert std.enc.hex_32(std.crypto.sha256(data.view_of())) == id
+            let .Ok(second) = bounce(mut jobs, project, revision, score, plan, args, .Null) else { assert false; return }
+            assert second == first
+            assert bounce(mut jobs, project, "other", score, plan, args, .Null).is_err()
+            assert bounce(mut jobs, project, revision, score, plan, std.json.Value.parse("{\"tap\":\"other\"}")?, .Null).is_err()
+        }
+    }
+}

@@ -19,7 +19,9 @@ priv const S_DC_R: u64 = 11
 priv const S_DC_FROM: u64 = 12
 priv const S_DC_HAS: u64 = 13
 priv const S_DC_DECAY: u64 = 14
-priv const S_LEN: u64 = 16
+priv const S_PRES_V: u64 = 15
+priv const S_BRIGHT_V: u64 = 16
+priv const S_LEN: u64 = 18
 
 priv const PS_WAVE: u64 = 0
 priv const PS_CUTOFF: u64 = 1
@@ -152,7 +154,12 @@ priv const V_DN_R: u64 = 397
 priv const V_DN_R_W: u64 = 525
 priv const V_HIST_L: u64 = 526
 priv const V_HIST_R: u64 = 590
-priv const V_STRIDE: u64 = 656
+priv const V_PRES_SM: u64 = 654
+priv const V_BRIGHT_SM: u64 = 658
+priv const V_KEY: u64 = 662
+priv const V_NOTE_PRESSURE: u64 = 663
+priv const V_NOTE_BRIGHTNESS: u64 = 664
+priv const V_STRIDE: u64 = 665
 
 priv const D_START: u64 = 0
 priv const D_AGE: u64 = 1
@@ -281,7 +288,7 @@ priv fn parse_div_quarters(input: str) -> Option<f64> {
         v2 = v2 * 10u64 + d.to_u64()
         tail += 1
     }
-    if v1 == 0 || v2 == 0 { return .None }
+    if v1 == 0 || v2 == 0 || v1 > v2 { return .None }
     let q = (4.0 * v1.to_f64()) / v2.to_f64()
     if end_num < n {
         if last == '.' { q *= 1.5 } else { q *= 2.0 / 3.0 }
@@ -303,6 +310,127 @@ priv fn resolve_rate_param(params: std.json.Value, key: str) -> (f64, f64) {
         if p is .Some(q) { return (1.0, q) }
     }
     (0.0, 5.0)
+}
+
+priv fn param_known(kind: u8, name: str) -> bool {
+    if kind == 1 {
+        if name == "waveform" || name == "cutoffHz" || name == "resonance" ||
+            name == "filterMode" || name == "filterDriveDb" || name == "filterOversample" ||
+            name == "attackS" || name == "decayS" || name == "sustain" || name == "releaseS" ||
+            name == "glideMs" || name == "osc2Wave" || name == "osc2DetuneCents" ||
+            name == "osc2Level" || name == "unisonVoices" || name == "unisonDetuneCents" ||
+            name == "unisonSpread" || name == "unisonPhaseSeed" || name == "subLevel" ||
+            name == "noiseLevel" || name == "pulseWidth" || name == "filterEnvAmount" ||
+            name == "filterAttackS" || name == "filterDecayS" || name == "filterSustain" ||
+            name == "filterReleaseS" || name == "lfoRate" || name == "lfoShape" ||
+            name == "lfoDest" || name == "lfoAmount" || name == "lfo2Rate" ||
+            name == "lfo2Shape" || name == "lfo2Dest" || name == "lfo2Depth" ||
+            name == "velCutoff" || name == "pitchEnvAmount" || name == "pitchEnvDecayMs" ||
+            name == "maxVoices" {
+            return true
+        }
+        for m in 1..=4 {
+            if name == "mod${m}Src" || name == "mod${m}Dst" || name == "mod${m}Amt" {
+                return true
+            }
+        }
+        return false
+    }
+    if kind == 2 {
+        return name == "pitchHz" || name == "pitchDecayMs" || name == "bodyDecayMs" ||
+            name == "noise" || name == "noiseDecayMs" || name == "toneHz" ||
+            name == "mode" || name == "velPitch" || name == "velDecay" || name == "maxVoices"
+    }
+    false
+}
+
+priv fn choice_idx(v: f64, n: u64) -> f64 {
+    clampf(js_round(v), 0.0, (n - 1).to_f64())
+}
+
+priv fn synth_set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "waveform" { d.p[PS_WAVE] = choice_idx(value, 5) }
+    else if name == "cutoffHz" { d.p[PS_CUTOFF] = clampf(value, 20.0, 20000.0) }
+    else if name == "resonance" { d.p[PS_RES] = clampf(value, 0.0, 1.5) }
+    else if name == "filterMode" { d.p[PS_FMODE] = choice_idx(value, 4) }
+    else if name == "filterDriveDb" { d.p[PS_DRIVE_DB] = clampf(value, 0.0, 24.0) }
+    else if name == "filterOversample" { d.p[PS_OVERSAMPLE] = clampf(value, 1.0, 2.0) }
+    else if name == "attackS" { d.p[PS_ATTACK] = clampf(value, 0.0, 5.0) }
+    else if name == "decayS" { d.p[PS_DECAY] = clampf(value, 0.0, 5.0) }
+    else if name == "sustain" { d.p[PS_SUSTAIN] = clampf(value, 0.0, 1.0) }
+    else if name == "releaseS" { d.p[PS_RELEASE] = clampf(value, 0.0, 10.0) }
+    else if name == "glideMs" { d.p[PS_GLIDE_MS] = clampf(value, 0.0, 500.0) }
+    else if name == "osc2Wave" { d.p[PS_OSC2_WAVE] = choice_idx(value, 6) }
+    else if name == "osc2DetuneCents" { d.p[PS_OSC2_DETUNE] = clampf(value, -2400.0, 2400.0) }
+    else if name == "osc2Level" { d.p[PS_OSC2_LEVEL] = clampf(value, 0.0, 1.0) }
+    else if name == "unisonVoices" { d.p[PS_UNISON] = clampf(value, 1.0, 7.0) }
+    else if name == "unisonDetuneCents" { d.p[PS_UNI_DETUNE] = clampf(value, 0.0, 100.0) }
+    else if name == "unisonSpread" { d.p[PS_UNI_SPREAD] = clampf(value, 0.0, 1.0) }
+    else if name == "unisonPhaseSeed" { d.p[PS_UNI_SEED] = clampf(value, 0.0, 1000.0) }
+    else if name == "subLevel" { d.p[PS_SUB] = clampf(value, 0.0, 1.0) }
+    else if name == "noiseLevel" { d.p[PS_NOISE] = clampf(value, 0.0, 1.0) }
+    else if name == "pulseWidth" { d.p[PS_PW] = clampf(value, 0.05, 0.95) }
+    else if name == "filterEnvAmount" { d.p[PS_FENV_AMT] = clampf(value, -8000.0, 16000.0) }
+    else if name == "filterAttackS" { d.p[PS_FATTACK] = clampf(value, 0.0, 5.0) }
+    else if name == "filterDecayS" { d.p[PS_FDECAY] = clampf(value, 0.0, 5.0) }
+    else if name == "filterSustain" { d.p[PS_FSUS] = clampf(value, 0.0, 1.0) }
+    else if name == "filterReleaseS" { d.p[PS_FRELEASE] = clampf(value, 0.0, 10.0) }
+    else if name == "lfoRate" {
+        d.p[PS_LFO_DIV] = 0.0
+        d.p[PS_LFO_VAL] = clampf(value, 0.05, 40.0)
+    }
+    else if name == "lfoShape" { d.p[PS_LFO_SHAPE] = choice_idx(value, 4) }
+    else if name == "lfoDest" { d.p[PS_LFO_DEST] = choice_idx(value, 5) }
+    else if name == "lfoAmount" { d.p[PS_LFO_AMT] = clampf(value, 0.0, 4800.0) }
+    else if name == "lfo2Rate" {
+        d.p[PS_LFO2_DIV] = 0.0
+        d.p[PS_LFO2_VAL] = clampf(value, 0.05, 40.0)
+    }
+    else if name == "lfo2Shape" { d.p[PS_LFO2_SHAPE] = choice_idx(value, 4) }
+    else if name == "lfo2Dest" { d.p[PS_LFO2_DEST] = choice_idx(value, 5) }
+    else if name == "lfo2Depth" { d.p[PS_LFO2_DEPTH] = clampf(value, 0.0, 4800.0) }
+    else if name == "velCutoff" { d.p[PS_VEL_CUTOFF] = clampf(value, 0.0, 4800.0) }
+    else if name == "pitchEnvAmount" { d.p[PS_PENV_AMT] = clampf(value, -48.0, 48.0) }
+    else if name == "pitchEnvDecayMs" { d.p[PS_PENV_DECAY] = clampf(value, 1.0, 2000.0) }
+    else if name == "maxVoices" { d.p[PS_MAX_VOICES] = clampf(value, 1.0, 256.0) }
+    else {
+        let hit = false
+        for m in 1..=4 {
+            let base = PS_MOD + (m - 1) * 3
+            if name == "mod${m}Src" { d.p[base] = choice_idx(value, 8); hit = true }
+            else if name == "mod${m}Dst" { d.p[base + 1] = choice_idx(value, 8); hit = true }
+            else if name == "mod${m}Amt" { d.p[base + 2] = clampf(value, -1.0, 1.0); hit = true }
+        }
+        if !hit { return .Err("voices.set_param: unsupported parameter ${name}") }
+    }
+    .Ok(())
+}
+
+priv fn drum_set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if name == "pitchHz" { d.p[PD_PITCH_HZ] = clampf(value, 20.0, 12000.0) }
+    else if name == "pitchDecayMs" { d.p[PD_PITCH_DECAY] = clampf(value, 0.0, 500.0) }
+    else if name == "bodyDecayMs" { d.p[PD_BODY_DECAY] = clampf(value, 0.0, 2000.0) }
+    else if name == "noise" { d.p[PD_NOISE] = clampf(value, 0.0, 1.0) }
+    else if name == "noiseDecayMs" { d.p[PD_NOISE_DECAY] = clampf(value, 0.0, 500.0) }
+    else if name == "toneHz" { d.p[PD_TONE_HZ] = clampf(value, 0.0, 20000.0) }
+    else if name == "mode" { d.p[PD_MODE] = choice_idx(value, 5) }
+    else if name == "velPitch" { d.p[PD_VEL_PITCH] = clampf(value, 0.0, 24.0) }
+    else if name == "velDecay" { d.p[PD_VEL_DECAY] = clampf(value, 0.0, 1.0) }
+    else if name == "maxVoices" { d.p[PD_MAX_VOICES] = clampf(value, 1.0, 256.0) }
+    else { return .Err("voices.set_param: unsupported parameter ${name}") }
+    .Ok(())
+}
+
+pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if !std.f64.is_finite(value) {
+        return .Err("voices.set_param: ${name} must be a finite number")
+    }
+    if !param_known(d.kind, name) {
+        return .Err("voices.set_param: unsupported parameter ${name}")
+    }
+    if d.kind == 1 { return synth_set_param(mut d, name, value) }
+    if d.kind == 2 { return drum_set_param(mut d, name, value) }
+    .Err("voices.set_param: unsupported device")
 }
 
 priv fn ramp_value(r: Ramp, age: f64) -> f64 {
@@ -613,10 +741,13 @@ pub struct Device {
     priv hb: Vec<f64>
     priv srt: Vec<u64>
     priv evs: Vec<u64>
+    priv pev: Vec<u64>
     priv ex: Vec<f64>
     priv mo: Vec<f64>
     priv be: Vec<f64>
     priv su: Vec<f64>
+    priv pr: Vec<f64>
+    priv br: Vec<f64>
 }
 
 pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
@@ -683,9 +814,11 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
         st[S_NOISE] = 12345.0
         st[S_NEXT_SEED] = 7.0
         st[S_EXPR_V] = 1.0
+        st[S_PRES_V] = 0.0
+        st[S_BRIGHT_V] = 0.5
         st[S_DC_DECAY] = std.f64.exp(-1.0 / std.f64.max(1.0, js_round(4.0 * rate.to_f64() / 1000.0)))
         return .Ok(Device { kind: 1, rate: rate, p: p, st: st, v: Vec.new<f64>(), hb: hb,
-            srt: Vec.new<u64>(), evs: Vec.new<u64>(), ex: Vec.new<f64>(), mo: Vec.new<f64>(), be: Vec.new<f64>(), su: Vec.new<f64>() })
+            srt: Vec.new<u64>(), evs: Vec.new<u64>(), pev: Vec.new<u64>(), ex: Vec.new<f64>(), mo: Vec.new<f64>(), be: Vec.new<f64>(), su: Vec.new<f64>(), pr: Vec.new<f64>(), br: Vec.new<f64>() })
     }
     p.reserve(PD_LEN)
     p.push(resolve_num(params, "pitchHz", 60.0, 20.0, 12000.0))
@@ -699,25 +832,32 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
     p.push(resolve_num(params, "velDecay", 0.0, 0.0, 1.0))
     p.push(resolve_num(params, "maxVoices", 64.0, 1.0, 256.0))
     st[S_NEXT_SEED] = 7.0
+    st[S_PRES_V] = 0.0
+    st[S_BRIGHT_V] = 0.5
     st[S_DC_DECAY] = std.f64.exp(-1.0 / std.f64.max(1.0, js_round(4.0 * rate.to_f64() / 1000.0)))
     .Ok(Device { kind: 2, rate: rate, p: p, st: st, v: Vec.new<f64>(), hb: hb,
-        srt: Vec.new<u64>(), evs: Vec.new<u64>(), ex: Vec.new<f64>(), mo: Vec.new<f64>(), be: Vec.new<f64>(), su: Vec.new<f64>() })
+        srt: Vec.new<u64>(), evs: Vec.new<u64>(), pev: Vec.new<u64>(), ex: Vec.new<f64>(), mo: Vec.new<f64>(), be: Vec.new<f64>(), su: Vec.new<f64>(), pr: Vec.new<f64>(), br: Vec.new<f64>() })
 }
 
 pub fn reset(mut d: Device) {
     d.v.clear()
     d.srt.clear()
     d.evs.clear()
+    d.pev.clear()
     d.ex.clear()
     d.mo.clear()
     d.be.clear()
     d.su.clear()
+    d.pr.clear()
+    d.br.clear()
     for i in 0..S_LEN {
         d.st[i] = 0.0
     }
     d.st[S_NOISE] = 12345.0
     d.st[S_NEXT_SEED] = 7.0
     d.st[S_EXPR_V] = 1.0
+    d.st[S_PRES_V] = 0.0
+    d.st[S_BRIGHT_V] = 0.5
     d.st[S_DC_DECAY] = std.f64.exp(-1.0 / std.f64.max(1.0, js_round(4.0 * d.rate.to_f64() / 1000.0)))
 }
 
@@ -774,7 +914,8 @@ priv fn sort_note_order(mut srt: Vec<u64>, ctx: signal.Context) {
 
 priv fn is_ctl(name: str) -> bool {
     name == "pitchBend" || name == "cc1" || name == "modWheel" ||
-    name == "cc11" || name == "cc64" || name == "sustain"
+    name == "cc11" || name == "cc64" || name == "sustain" ||
+    name == "pressure" || name == "cc74" || name == "brightness"
 }
 
 priv fn prepare_controls(mut d: Device, ctx: signal.Context, frames: u64) -> Result<(), str> {
@@ -804,11 +945,15 @@ priv fn prepare_controls(mut d: Device, ctx: signal.Context, frames: u64) -> Res
     d.mo.clear()
     d.be.clear()
     d.su.clear()
+    d.pr.clear()
+    d.br.clear()
     let k: u64 = 0
     let expr_v = d.st[S_EXPR_V]
     let mod_v = d.st[S_MOD_V]
     let sus_on = d.st[S_SUS_ON]
     let bend_v = d.st[S_BEND_V]
+    let pres_v = d.st[S_PRES_V]
+    let bright_v = d.st[S_BRIGHT_V]
     let at: u64 = 0
     while at < frames {
         while k < ne && ctx.events[d.evs[k]].offset <= at {
@@ -821,8 +966,14 @@ priv fn prepare_controls(mut d: Device, ctx: signal.Context, frames: u64) -> Res
                 mod_v = clampf(val, 0.0, 127.0) / 127.0
             } else if par == "cc11" {
                 expr_v = clampf(val, 0.0, 127.0) / 127.0
-            } else {
+            } else if par == "cc64" || par == "sustain" {
                 sus_on = if val >= 64.0 { 1.0 } else { 0.0 }
+            } else if par == "pressure" {
+                pres_v = clampf(val, 0.0, 1.0)
+            } else if par == "cc74" {
+                bright_v = clampf(val, 0.0, 127.0) / 127.0
+            } else {
+                bright_v = clampf(val, 0.0, 1.0)
             }
             k += 1
         }
@@ -830,12 +981,44 @@ priv fn prepare_controls(mut d: Device, ctx: signal.Context, frames: u64) -> Res
         d.mo.push(mod_v)
         d.be.push(bend_v)
         d.su.push(sus_on)
+        d.pr.push(pres_v)
+        d.br.push(bright_v)
         at += 1
     }
     d.st[S_EXPR_V] = expr_v
     d.st[S_MOD_V] = mod_v
     d.st[S_SUS_ON] = sus_on
     d.st[S_BEND_V] = bend_v
+    d.st[S_PRES_V] = pres_v
+    d.st[S_BRIGHT_V] = bright_v
+    .Ok(())
+}
+
+priv fn prepare_params(mut d: Device, ctx: signal.Context) -> Result<(), str> {
+    d.pev.clear()
+    for i in 0..ctx.events.len() {
+        let par = ctx.events[i].parameter
+        if is_ctl(par) { continue }
+        if !param_known(d.kind, par) {
+            return .Err("voices.process: unsupported parameter ${par}")
+        }
+        if !std.f64.is_finite(ctx.events[i].value) {
+            return .Err("voices.process: parameter ${par} value must be finite")
+        }
+        d.pev.push(i)
+    }
+    let ne = d.pev.len()
+    let i: u64 = 1
+    while i < ne {
+        let cur = d.pev[i]
+        let j = i
+        while j > 0 && ctx.events[d.pev[j - 1]].offset > ctx.events[cur].offset {
+            d.pev[j] = d.pev[j - 1]
+            j -= 1
+        }
+        d.pev[j] = cur
+        i += 1
+    }
     .Ok(())
 }
 
@@ -1124,8 +1307,13 @@ priv fn synth_spawn(mut d: Device, note: signal.Note, start: u64, base_frame: u6
     d.v[base + V_LAST_LP24] = if lp24 { 1.0 } else { 0.0 }
     sm_snap(mut d.v, base + V_CUT_SM, std.f64.log2(vel_cut))
     sm_snap(mut d.v, base + V_Q_SM, std.f64.log2(q))
+    sm_snap(mut d.v, base + V_PRES_SM, d.pr[start])
+    sm_snap(mut d.v, base + V_BRIGHT_SM, d.br[start])
     d.v[base + V_VEL_FACTOR] = vel_factor
     d.v[base + V_TUNE] = note.detune
+    d.v[base + V_KEY] = note.pitch.to_f64()
+    d.v[base + V_NOTE_PRESSURE] = -1.0
+    d.v[base + V_NOTE_BRIGHTNESS] = -1.0
     d.v[base + V_GL] = gl
     d.v[base + V_GR] = gr
     d.v[base + V_MOD_PH] = 0.0
@@ -1246,6 +1434,7 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
     let pitch_env_decay_f = std.f64.max(1.0, (d.p[PS_PENV_DECAY] * sr) / 1000.0)
     let cut_frames = smooth_frames(d.rate)
     let q_frames = smooth_frames(d.rate)
+    let pres_frames = smooth_frames(d.rate)
     let count = d.v.len() / V_STRIDE
     let vi: u64 = 0
     while vi < count {
@@ -1259,6 +1448,12 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                     d.v[vb + V_DUR] = age + 2.0
                     d.v[vb + V_LIFE] = d.v[vb + V_DUR] + std.f64.max(d.v[vb + V_RF], if filter_env_amount != 0.0 { d.v[vb + V_FR] } else { 0.0 })
                 }
+                let pressure = d.v[vb + V_NOTE_PRESSURE]
+                let brightness = d.v[vb + V_NOTE_BRIGHTNESS]
+                sm_set_target(mut d.v, vb + V_PRES_SM, if pressure >= 0.0 { pressure } else { d.pr[i] }, pres_frames)
+                sm_set_target(mut d.v, vb + V_BRIGHT_SM, if brightness >= 0.0 { brightness } else { d.br[i] }, pres_frames)
+                let pres_v = sm_next(mut d.v, vb + V_PRES_SM)
+                let bright_v = sm_next(mut d.v, vb + V_BRIGHT_SM)
                 if age >= d.v[vb + V_LIFE] { break }
                 let bmp = if tempo_ramp { bpm0 + (bpm1 - bpm0) * ((i.to_f64() + 0.5) / frames_total.to_f64()) } else { bpm0 }
                 let r1 = if tempo_ramp && lfo_div { bmp / (60.0 * lfo_val) } else { lfo_rate0 }
@@ -1317,8 +1512,8 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                             else if src == 2 { sv = lfo2 }
                             else if src == 3 { sv = menv }
                             else if src == 4 { sv = d.v[vb + V_VELNOR] }
-                            else if src == 5 { sv = 0.0 }
-                            else if src == 6 { sv = 0.5 }
+                            else if src == 5 { sv = pres_v }
+                            else if src == 6 { sv = bright_v }
                             else if src == 7 { sv = d.mo[i] }
                             let c = sv * amt
                             if dst == 1 { m_cut += c }
@@ -1512,31 +1707,78 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
     synth_prune(mut d)
 }
 
+priv fn apply_note_control(mut d: Device, control: signal.NoteControl, frame: u64) {
+    let slot = d.v.len()
+    while slot > 0 {
+        slot -= V_STRIDE
+        if d.v[slot + V_KEY] != control.pitch.to_f64() || d.v[slot + V_BORN] > frame.to_f64() { continue }
+        if control.kind == "tuning" {
+            d.v[slot + V_TUNE] = control.value
+        } else if control.kind == "pan" {
+            let (left, right) = note_pan_gains(control.value)
+            d.v[slot + V_GL] = left
+            d.v[slot + V_GR] = right
+        } else {
+            let pressure = control.kind == "pressure"
+            let target = if pressure { V_NOTE_PRESSURE } else { V_NOTE_BRIGHTNESS }
+            let smoother = if pressure { V_PRES_SM } else { V_BRIGHT_SM }
+            let value = clampf(control.value, 0.0, 1.0)
+            d.v[slot + target] = value
+            if d.v[slot + V_BORN] == frame.to_f64() { sm_snap(mut d.v, slot + smoother, value) }
+        }
+        break
+    }
+}
+
 priv fn synth_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
     for i in 0..ctx.notes.len() {
         validate_note(ctx.notes[i])?
     }
+    prepare_params(mut d, ctx)?
     prepare_controls(mut d, ctx, block.left.len())?
     sort_note_order(mut d.srt, ctx)
     let frames = block.left.len()
     let base_frame = d.st[S_FRAME].to_u64()
     let bpm0 = if ctx.bpm > 0.0 { ctx.bpm } else { 120.0 }
     let bpm1 = if ctx.bpm_end > 0.0 { ctx.bpm_end } else { bpm0 }
+    let ncount = d.srt.len()
+    let pcount = d.pev.len()
+    let ci: u64 = 0
     let cur: u64 = 0
-    for oi in 0..d.srt.len() {
-        let ni = d.srt[oi]
-        let off = ctx.notes[ni].offset
-        let off_c = if off > frames { frames } else { off }
-        if off_c > cur {
-            synth_render(mut d, mut block, cur, off_c, base_frame, bpm0, bpm1, frames)
-            cur = off_c
+    let fi: u64 = 0
+    let pi: u64 = 0
+    while cur < frames {
+        while pi < pcount && ctx.events[d.pev[pi]].offset <= cur {
+            let ev = ctx.events[d.pev[pi]]
+            set_param(mut d, ev.parameter, ev.value)?
+            pi += 1
         }
-        if off < frames {
-            synth_spawn(mut d, ctx.notes[ni], off, base_frame)?
+        while fi < ncount && ctx.notes[d.srt[fi]].offset <= cur {
+            let ni = d.srt[fi]
+            let off = ctx.notes[ni].offset
+            if off < frames { synth_spawn(mut d, ctx.notes[ni], off, base_frame)? }
+            fi += 1
         }
-    }
-    if cur < frames {
-        synth_render(mut d, mut block, cur, frames, base_frame, bpm0, bpm1, frames)
+        while ci < ctx.controls.len() && ctx.controls[ci].offset <= cur {
+            apply_note_control(mut d, ctx.controls[ci], base_frame + cur)
+            ci += 1
+        }
+        let nxt = frames
+        if ci < ctx.controls.len() { nxt = std.num.min(nxt, ctx.controls[ci].offset) }
+        if fi < ncount {
+            let noff = ctx.notes[d.srt[fi]].offset
+            if noff < nxt { nxt = noff }
+        }
+        if pi < pcount {
+            let poff = ctx.events[d.pev[pi]].offset
+            if poff < nxt { nxt = poff }
+        }
+        if nxt > cur {
+            synth_render(mut d, mut block, cur, nxt, base_frame, bpm0, bpm1, frames)
+            cur = nxt
+        } else {
+            cur = frames
+        }
     }
     synth_prune(mut d)
     let count = d.v.len() / V_STRIDE
@@ -1766,33 +2008,51 @@ priv fn drum_process_impl(mut d: Device, mut block: signal.Block, ctx: signal.Co
     for i in 0..ctx.notes.len() {
         validate_note(ctx.notes[i])?
     }
+    prepare_params(mut d, ctx)?
     sort_note_order(mut d.srt, ctx)
     let sr = d.rate.to_f64()
-    let pdF = std.f64.max(1.0, (d.p[PD_PITCH_DECAY] * sr) / 1000.0)
-    let bodyF = std.f64.max(1.0, (d.p[PD_BODY_DECAY] * sr) / 1000.0)
-    let ndF = std.f64.max(1.0, (d.p[PD_NOISE_DECAY] * sr) / 1000.0)
-    let noise_amt = clampf(d.p[PD_NOISE], 0.0, 1.0)
-    let vel_decay = d.p[PD_VEL_DECAY]
-    let dec = std.f64.max(pdF, std.f64.max(bodyF, ndF))
-    let life = std.f64.max(8.0, std.f64.ceil(3.0 * dec)) + 1.0
     let clap_tau = std.f64.max(1.0, 0.008 * sr)
     let frames = block.left.len()
     let base_frame = d.st[S_FRAME].to_u64()
+    let ncount = d.srt.len()
+    let pcount = d.pev.len()
     let cur: u64 = 0
-    for oi in 0..d.srt.len() {
-        let ni = d.srt[oi]
-        let off = ctx.notes[ni].offset
-        let off_c = if off > frames { frames } else { off }
-        if off_c > cur {
-            drum_render(mut d, mut block, cur, off_c, base_frame, pdF, bodyF, ndF, noise_amt, vel_decay, clap_tau)
-            cur = off_c
+    let fi: u64 = 0
+    let pi: u64 = 0
+    while cur < frames {
+        while pi < pcount && ctx.events[d.pev[pi]].offset <= cur {
+            let ev = ctx.events[d.pev[pi]]
+            set_param(mut d, ev.parameter, ev.value)?
+            pi += 1
         }
-        if off < frames {
-            drum_spawn(mut d, ctx.notes[ni], off, base_frame, life, clap_tau)?
+        let pdF = std.f64.max(1.0, (d.p[PD_PITCH_DECAY] * sr) / 1000.0)
+        let bodyF = std.f64.max(1.0, (d.p[PD_BODY_DECAY] * sr) / 1000.0)
+        let ndF = std.f64.max(1.0, (d.p[PD_NOISE_DECAY] * sr) / 1000.0)
+        let noise_amt = clampf(d.p[PD_NOISE], 0.0, 1.0)
+        let vel_decay = d.p[PD_VEL_DECAY]
+        let dec = std.f64.max(pdF, std.f64.max(bodyF, ndF))
+        let life = std.f64.max(8.0, std.f64.ceil(3.0 * dec)) + 1.0
+        while fi < ncount && ctx.notes[d.srt[fi]].offset <= cur {
+            let ni = d.srt[fi]
+            let off = ctx.notes[ni].offset
+            if off < frames { drum_spawn(mut d, ctx.notes[ni], off, base_frame, life, clap_tau)? }
+            fi += 1
         }
-    }
-    if cur < frames {
-        drum_render(mut d, mut block, cur, frames, base_frame, pdF, bodyF, ndF, noise_amt, vel_decay, clap_tau)
+        let nxt = frames
+        if fi < ncount {
+            let noff = ctx.notes[d.srt[fi]].offset
+            if noff < nxt { nxt = noff }
+        }
+        if pi < pcount {
+            let poff = ctx.events[d.pev[pi]].offset
+            if poff < nxt { nxt = poff }
+        }
+        if nxt > cur {
+            drum_render(mut d, mut block, cur, nxt, base_frame, pdF, bodyF, ndF, noise_amt, vel_decay, clap_tau)
+            cur = nxt
+        } else {
+            cur = frames
+        }
     }
     drum_prune(mut d)
     let count = d.v.len() / D_STRIDE

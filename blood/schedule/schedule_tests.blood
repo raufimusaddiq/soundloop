@@ -46,7 +46,7 @@ priv fn ok_compile_notes(t: timing.Timing, track: std.json.Value, rate: u64) -> 
             assert false
             return match compile_notes(t, std.json.Value.parse("{\"notes\":[]}") ?? std.json.Value.Null, rate) {
                 .Ok(v) => v,
-                .Err(_) => NoteSchedule { notes: [], rate, cursor: 0, last_until: 0, has_window: false },
+                .Err(_) => NoteSchedule { notes: [], gestures: [], rate, cursor: 0, last_until: 0, has_window: false },
             }
         }
     }
@@ -406,4 +406,21 @@ test "native-events-instrument-vs-device-identical-ids" {
         .Ok(_) => assert false
     }
     assert ok_query_instrument(mut bs, "x", 0, 10).len() == 0
+}
+
+test "native-controls-index-overlap-forward-and-reverse" {
+    let track = j(r#"{"notes":[{"at":0,"duration":600,"pitch":42,"velocity":100,"expression":{"pressure":[{"offsetTick":0,"value":0},{"offsetTick":480,"value":1}]}},{"at":1,"duration":60,"pitch":61,"velocity":88},{"at":2,"duration":60,"pitch":71,"velocity":80,"expression":{"bend":[{"offsetTick":0,"semitones":-1},{"offsetTick":50,"semitones":2}]}},{"at":960,"duration":16,"pitch":80,"velocity":80,"expression":{"brightness":[{"offsetTick":0,"value":0.75}]}}]}"#)
+    let schedule = ok_compile_notes(t120(), track, 48000)
+    assert schedule.gestures.len() == 3
+    assert first_gesture(schedule.gestures, 12001) == 2
+    assert first_gesture(schedule.gestures, 24001) == 3
+    let .Ok(late) = schedule.query_controls(24000, 24001) else { assert false; return }
+    assert late.len() == 1 && late[0].pitch == 80 && late[0].value == 0.75
+    let .Ok(held) = schedule.query_controls(4096, 4097) else { assert false; return }
+    assert held.len() == 1 && held[0].pitch == 42
+    assert close(held[0].value, 4096.0 / 12000.0, 1e-12)
+    let .Ok(early) = schedule.query_controls(0, 51) else { assert false; return }
+    assert early.len() == 2 && early[0].pitch == 42 && early[1].pitch == 71
+    let .Ok(gap) = schedule.query_controls(12001, 24000) else { assert false; return }
+    assert gap.is_empty()
 }

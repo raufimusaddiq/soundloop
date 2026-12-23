@@ -10,7 +10,7 @@ priv fn expect_ok(move r: Result<Device, str>) -> Device {
         .Ok(d) => d,
         .Err(_) => {
             assert false
-            Device { kind: 1, rate: 0, p: Vec.new<f64>(), st: Vec.new<f64>(), v: Vec.new<f64>(), hb: Vec.new<f64>(), srt: Vec.new<u64>(), evs: Vec.new<u64>(), ex: Vec.new<f64>(), mo: Vec.new<f64>(), be: Vec.new<f64>(), su: Vec.new<f64>() }
+            Device { kind: 1, rate: 0, p: Vec.new<f64>(), st: Vec.new<f64>(), v: Vec.new<f64>(), hb: Vec.new<f64>(), srt: Vec.new<u64>(), evs: Vec.new<u64>(), pev: Vec.new<u64>(), ex: Vec.new<f64>(), mo: Vec.new<f64>(), be: Vec.new<f64>(), su: Vec.new<f64>(), pr: Vec.new<f64>(), br: Vec.new<f64>() }
         },
     }
 }
@@ -217,4 +217,147 @@ test "native-drum-tom-vector-and-block-split" {
         assert close(l2[i].to_f64(), b1.left[i].to_f64(), 1e-7)
         assert close(r2[i].to_f64(), b1.right[i].to_f64(), 1e-7)
     }
+}
+
+test "native-set-param-routes-and-validates" {
+    let d = expect_ok(open("stock.synth", std.json.Value.parse(r#"{"waveform":"sine","cutoffHz":4000,"resonance":0,"attackS":0.01,"decayS":0,"sustain":1,"releaseS":0,"lfoDest":"amp","lfoShape":"sine","lfoAmount":1200,"lfoRate":"1/4"}"#)?, 48000))
+    assert set_param(mut d, "waveform", 1.0) is .Ok(_)
+    assert set_param(mut d, "cutoffHz", 999999.0) is .Ok(_)
+    assert set_param(mut d, "attackS", -5.0) is .Ok(_)
+    assert set_param(mut d, "filterMode", 99.0) is .Ok(_)
+    assert set_param(mut d, "lfoRate", 8.0) is .Ok(_)
+    assert set_param(mut d, "bogus", 1.0) is .Err(_)
+    assert set_param(mut d, "cutoffHz", std.f64.NAN) is .Err(_)
+    assert set_param(mut d, "cutoffHz", std.f64.INFINITY) is .Err(_)
+    let ref = expect_ok(open("stock.synth", std.json.Value.parse(r#"{"waveform":"saw","cutoffHz":20000,"resonance":0,"attackS":0,"decayS":0,"sustain":1,"releaseS":0,"filterMode":"lp24","lfoDest":"amp","lfoShape":"sine","lfoAmount":1200,"lfoRate":8}"#)?, 48000))
+    let b = signal.silence(16)
+    let rb = signal.silence(16)
+    assert process(mut d, mut b, ctx_one(0, 60, 100, 100)) is .Ok(_)
+    assert process(mut ref, mut rb, ctx_one(0, 60, 100, 100)) is .Ok(_)
+    for i in 0..16 {
+        assert close(b.left[i].to_f64(), rb.left[i].to_f64(), 1e-7)
+        assert close(b.right[i].to_f64(), rb.right[i].to_f64(), 1e-7)
+    }
+    let dr = expect_ok(open("stock.drum", std.json.Value.parse(r#"{"mode":"kick","pitchHz":60,"noise":0.3}"#)?, 48000))
+    assert set_param(mut dr, "mode", 1.0) is .Ok(_)
+    assert set_param(mut dr, "pitchHz", 10.0) is .Ok(_)
+    assert set_param(mut dr, "noise", 9.0) is .Ok(_)
+    assert set_param(mut dr, "bogus", 1.0) is .Err(_)
+    assert set_param(mut dr, "mode", std.f64.NAN) is .Err(_)
+    let refd = expect_ok(open("stock.drum", std.json.Value.parse(r#"{"mode":"snare","pitchHz":20,"noise":1}"#)?, 48000))
+    let db = signal.silence(4)
+    let rdb = signal.silence(4)
+    assert process(mut dr, mut db, ctx_one(0, 36, 110, 900)) is .Ok(_)
+    assert process(mut refd, mut rdb, ctx_one(0, 36, 110, 900)) is .Ok(_)
+    for i in 0..4 {
+        assert close(db.left[i].to_f64(), rdb.left[i].to_f64(), 1e-7)
+    }
+}
+
+test "native-synth-pressure-brightness-mod-routing" {
+    let json = r#"{"waveform":"saw","cutoffHz":20000,"resonance":0,"attackS":0,"decayS":0,"sustain":1,"releaseS":0,"mod1Src":"pressure","mod1Dst":"amp","mod1Amt":1,"mod2Src":"brightness","mod2Dst":"amp","mod2Amt":1}"#
+    let base = expect_ok(open("stock.synth", std.json.Value.parse(json)?, 1000))
+    let b0 = signal.silence(8)
+    assert process(mut base, mut b0, ctx_one(0, 60, 100, 100)) is .Ok(_)
+    let d1 = expect_ok(open("stock.synth", std.json.Value.parse(json)?, 1000))
+    let b1 = signal.silence(8)
+    let es = Vec.new<signal.Automation>()
+    es.push(signal.Automation { offset: 0, parameter: "pressure", value: 1.0 })
+    es.push(signal.Automation { offset: 0, parameter: "brightness", value: 1.0 })
+    assert process(mut d1, mut b1, signal.Context { notes: ctx_one(0, 60, 100, 100).notes, events: es }) is .Ok(_)
+    for i in 0..8 {
+        assert close(b1.left[i].to_f64(), b0.left[i].to_f64() * 2.0, 1e-6)
+        assert close(b1.right[i].to_f64(), b0.right[i].to_f64() * 2.0, 1e-6)
+    }
+}
+
+test "native-synth-pressure-brightness-per-frame" {
+    let json = r#"{"waveform":"saw","cutoffHz":20000,"resonance":0,"attackS":0,"decayS":0,"sustain":1,"releaseS":0,"mod1Src":"brightness","mod1Dst":"amp","mod1Amt":1}"#
+    let base = expect_ok(open("stock.synth", std.json.Value.parse(json)?, 1000))
+    let b0 = signal.silence(12)
+    assert process(mut base, mut b0, ctx_one(0, 60, 100, 100)) is .Ok(_)
+    let d1 = expect_ok(open("stock.synth", std.json.Value.parse(json)?, 1000))
+    let b1 = signal.silence(12)
+    let es = Vec.new<signal.Automation>()
+    es.push(signal.Automation { offset: 4, parameter: "cc74", value: 0.0 })
+    assert process(mut d1, mut b1, signal.Context { notes: ctx_one(0, 60, 100, 100).notes, events: es }) is .Ok(_)
+    for i in 0..4 {
+        assert b1.left[i].to_f64() == b0.left[i].to_f64()
+    }
+    assert b1.left[4].to_f64() != b0.left[4].to_f64()
+    assert b1.left[7].to_f64() != b0.left[7].to_f64()
+}
+
+test "native-synth-invalid-lfo-division-falls-back" {
+    let bad = r#"{"waveform":"sine","cutoffHz":20000,"resonance":0,"attackS":0,"decayS":0,"sustain":1,"releaseS":0,"lfoDest":"amp","lfoShape":"sine","lfoAmount":1200,"lfoRate":"3/2"}"#
+    let good = r#"{"waveform":"sine","cutoffHz":20000,"resonance":0,"attackS":0,"decayS":0,"sustain":1,"releaseS":0,"lfoDest":"amp","lfoShape":"sine","lfoAmount":1200,"lfoRate":5}"#
+    let dg = expect_ok(open("stock.synth", std.json.Value.parse(good)?, 48000))
+    let bg = signal.silence(128)
+    let nsg = Vec.new<signal.Note>()
+    nsg.push(signal.Note { offset: 0, pitch: 69, velocity: 127, duration: 200 })
+    assert process(mut dg, mut bg, signal.Context { notes: nsg, bpm: 120.0, bpm_end: 120.0 }) is .Ok(_)
+    let db = expect_ok(open("stock.synth", std.json.Value.parse(bad)?, 48000))
+    let bb = signal.silence(128)
+    let nsb = Vec.new<signal.Note>()
+    nsb.push(signal.Note { offset: 0, pitch: 69, velocity: 127, duration: 200 })
+    assert process(mut db, mut bb, signal.Context { notes: nsb, bpm: 120.0, bpm_end: 120.0 }) is .Ok(_)
+    let db2 = expect_ok(open("stock.synth", std.json.Value.parse(bad)?, 48000))
+    let bb2 = signal.silence(128)
+    let nsb2 = Vec.new<signal.Note>()
+    nsb2.push(signal.Note { offset: 0, pitch: 69, velocity: 127, duration: 200 })
+    assert process(mut db2, mut bb2, signal.Context { notes: nsb2, bpm: 180.0, bpm_end: 180.0 }) is .Ok(_)
+    for i in 0..128 {
+        assert close(bb.left[i].to_f64(), bg.left[i].to_f64(), 1e-7)
+        assert close(bb2.left[i].to_f64(), bg.left[i].to_f64(), 1e-7)
+    }
+}
+
+test "native-synth-parameter-events-at-offset" {
+    let json = r#"{"waveform":"saw","cutoffHz":4000,"resonance":0,"attackS":0,"decayS":0,"sustain":1,"releaseS":0}"#
+    let base = expect_ok(open("stock.synth", std.json.Value.parse(json)?, 48000))
+    let b0 = signal.silence(8)
+    assert process(mut base, mut b0, ctx_one(0, 60, 100, 100)) is .Ok(_)
+    let d1 = expect_ok(open("stock.synth", std.json.Value.parse(json)?, 48000))
+    let b1 = signal.silence(8)
+    let es = Vec.new<signal.Automation>()
+    es.push(signal.Automation { offset: 2, parameter: "cutoffHz", value: 20000.0 })
+    assert process(mut d1, mut b1, signal.Context { notes: ctx_one(0, 60, 100, 100).notes, events: es }) is .Ok(_)
+    for i in 0..2 {
+        assert b1.left[i].to_f64() == b0.left[i].to_f64()
+    }
+    assert b1.left[7].to_f64() != b0.left[7].to_f64()
+    let d2 = expect_ok(open("stock.synth", std.json.Value.parse(json)?, 48000))
+    let bad = Vec.new<signal.Automation>()
+    bad.push(signal.Automation { offset: 0, parameter: "bogus", value: 1.0 })
+    assert process(mut d2, mut signal.silence(4), signal.Context { notes: ctx_one(0, 60, 100, 100).notes, events: bad }) is .Err(_)
+}
+
+test "native-keyed-expression-is-local-and-survives-blocks" {
+    let params = std.json.Value.parse(r#"{"waveform":"saw","cutoffHz":20000,"attackS":0,"decayS":0,"sustain":1,"mod1Src":"pressure","mod1Dst":"amp","mod1Amt":1,"mod2Src":"brightness","mod2Dst":"amp","mod2Amt":1}"#)?
+    let device = expect_ok(open("stock.synth", params, 48000))
+    let notes: Vec<signal.Note> = [
+        signal.Note { offset: 0, pitch: 60, velocity: 100, duration: 2000 }
+        signal.Note { offset: 0, pitch: 63, velocity: 100, duration: 2000 }
+        signal.Note { offset: 4, pitch: 60, velocity: 100, duration: 2000 }
+    ]
+    let controls: Vec<signal.NoteControl> = [
+        signal.NoteControl { offset: 0, pitch: 63, kind: "pressure", value: 0.8 }
+        signal.NoteControl { offset: 4, pitch: 60, kind: "tuning", value: 0.75 }
+        signal.NoteControl { offset: 5, pitch: 63, kind: "brightness", value: 0.9 }
+        signal.NoteControl { offset: 6, pitch: 72, kind: "pan", value: 1.0 }
+    ]
+    let block = signal.silence(16)
+    assert process(mut device, mut block, signal.Context { notes, controls }).is_ok()
+    assert device.v.len() == 3 * V_STRIDE
+    assert device.v[V_TUNE] == 0.0
+    assert device.v[2 * V_STRIDE + V_TUNE] == 0.75
+    assert device.v[V_STRIDE + V_PRES_SM] == 0.8
+    assert device.v[V_STRIDE + V_BRIGHT_SM] > 0.5 && device.v[V_STRIDE + V_BRIGHT_SM] < 0.9
+    let tail = signal.silence(256)
+    assert process(mut device, mut tail, signal.Context { frame: 16 }).is_ok()
+    assert device.v[V_STRIDE + V_BRIGHT_SM] == 0.9
+    assert device.v[V_BRIGHT_SM] == 0.5
+    assert device.v[2 * V_STRIDE + V_TUNE] == 0.75
+    assert device.v[2 * V_STRIDE + V_PRES_SM] == 0.0
+    assert signal.first_invalid(tail).is_none()
 }

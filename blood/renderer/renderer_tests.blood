@@ -1,0 +1,265 @@
+namespace renderer
+
+priv const A64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const B64: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const K64: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+priv fn parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn plan_json(from: u64, until: u64) -> str {
+    let frames = until - from
+    "{\"sampleRate\":48000,\"bpm\":120,\"fromFrame\":${from},\"untilFrame\":${until},\"frames\":${frames},\"blockFrames\":256,\"tap\":\"master\",\"latencyFrames\":0}"
+}
+
+priv fn render_ok(score_text: str, plan_text: str, args_text: str) -> wav.Audio {
+    match render(parse(score_text), parse(plan_text), parse(args_text)) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            let ch: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+            wav.Audio { rate: 0, channels: ch }
+        },
+    }
+}
+
+priv fn render_err(score_text: str, plan_text: str, args_text: str) -> str {
+    match render(parse(score_text), parse(plan_text), parse(args_text)) {
+        .Ok(_) => {
+            assert false
+            ""
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn synth_score() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+}
+
+test "native-synth-render-and-window-equality" {
+    let full = render_ok(synth_score(), plan_json(0, 768), "{}")
+    assert full.rate == 48000
+    assert full.channels.len() == 2
+    assert full.channels[0].len() == 768
+    assert full.channels[1].len() == 768
+    let energy: f64 = 0.0
+    for i in 0..768u64 {
+        assert std.f32.is_finite(full.channels[0][i])
+        assert std.f32.is_finite(full.channels[1][i])
+        energy += std.f64.abs(full.channels[0][i].to_f64())
+    }
+    assert energy > 0.0
+    let prefix = render_ok(synth_score(), plan_json(0, 512), "{}")
+    assert prefix.channels[0].len() == 512
+    for i in 0..512u64 {
+        assert prefix.channels[0][i] == full.channels[0][i]
+        assert prefix.channels[1][i] == full.channels[1][i]
+    }
+    let trim = render_ok(synth_score(), plan_json(256, 512), "{}")
+    assert trim.channels[0].len() == 256
+    for i in 0..256u64 {
+        assert trim.channels[0][i] == full.channels[0][256u64 + i]
+        assert trim.channels[1][i] == full.channels[1][256u64 + i]
+    }
+}
+
+test "native-midi-implicit-synth-and-kick" {
+    assert default_instrument("BassKiCK_2") == "stock.drum"
+    assert default_instrument("key") == "stock.synth"
+    let kick = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":36,\"velocity\":110}]}],\"tracks\":[{\"id\":\"kick\",\"name\":\"Kick\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let lead = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":110}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let k = render_ok(kick, plan_json(0, 512), "{}")
+    let l = render_ok(lead, plan_json(0, 512), "{}")
+    let ke: f64 = 0.0
+    let le: f64 = 0.0
+    let differs = false
+    for i in 0..512u64 {
+        assert std.f32.is_finite(k.channels[0][i])
+        assert std.f32.is_finite(l.channels[0][i])
+        ke += std.f64.abs(k.channels[0][i].to_f64())
+        le += std.f64.abs(l.channels[0][i].to_f64())
+        if k.channels[0][i] != l.channels[0][i] { differs = true }
+    }
+    assert ke > 0.0
+    assert le > 0.0
+    assert differs
+}
+
+test "native-audio-clip-input-gain-pan-fades" {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}]}"
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[0.5,0.25,-0.5,0.25],\"right\":[1.0,-1.0,0.5,0.0]}}}"
+    let out = render_ok(score, plan_json(0, 4), args)
+    assert out.channels.len() == 2
+    assert out.channels[0].len() == 4
+    assert out.channels[1].len() == 4
+    assert out.channels[0][0] == 0.5f32
+    assert out.channels[0][1] == 0.25f32
+    assert out.channels[0][2] == -0.5f32
+    assert out.channels[0][3] == 0.25f32
+    assert out.channels[1][0] == 1.0f32
+    assert out.channels[1][1] == -1.0f32
+    assert out.channels[1][2] == 0.5f32
+    assert out.channels[1][3] == 0.0f32
+    let score2 = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"gainDb\":-6,\"pan\":0.5,\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0},\"fadeInFrames\":2,\"fadeOutFrames\":2,\"fadeCurve\":\"linear\"}]}]}"
+    let out2 = render_ok(score2, plan_json(0, 4), args)
+    let gain = std.f64.pow(10.0, -6.0 / 20.0)
+    let envs: [f64; 4] = [0.0, 0.5, 0.5, 0.0]
+    let lefts: [f64; 4] = [0.5, 0.25, -0.5, 0.25]
+    let rights: [f64; 4] = [1.0, -1.0, 0.5, 0.0]
+    for i in 0..4u64 {
+        let el = lefts[i] * envs[i] * gain * 0.5
+        let er = rights[i] * envs[i] * gain * 1.0
+        assert std.f64.abs(out2.channels[0][i].to_f64() - el) < 1e-6
+        assert std.f64.abs(out2.channels[1][i].to_f64() - er) < 1e-6
+    }
+}
+
+test "native-stateful-delay-across-blocks-and-trim" {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.delay\",\"params\":{\"time\":6,\"feedback\":0.5,\"pingPong\":false,\"hpHz\":20,\"lpHz\":20000,\"mix\":1.0}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[1.0],\"right\":[1.0]}}}"
+    let full = render_ok(score, plan_json(0, 512), args)
+    assert full.channels[0].len() == 512
+    let early: f64 = 0.0
+    for i in 0..256u64 { early += std.f64.abs(full.channels[0][i].to_f64()) }
+    assert early == 0.0
+    assert std.f64.abs(full.channels[0][288].to_f64()) > 1e-4
+    let trim = render_ok(score, plan_json(256, 512), args)
+    assert trim.channels[0].len() == 256
+    for i in 0..256u64 {
+        assert trim.channels[0][i] == full.channels[0][256u64 + i]
+        assert trim.channels[1][i] == full.channels[1][256u64 + i]
+    }
+}
+
+test "native-limiter-latency-compensation" {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.limiter\",\"params\":{\"lookaheadMs\":4}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[1.0],\"right\":[1.0]}}}"
+    let out = render_ok(score, plan_json(0, 512), args)
+    assert out.channels[0].len() == 512
+    assert std.f64.abs(out.channels[0][0].to_f64()) > 0.0
+    let tail: f64 = 0.0
+    for i in 1..512u64 { tail += std.f64.abs(out.channels[0][i].to_f64()) }
+    assert tail == 0.0
+}
+
+test "native-sampler-and-ir-input-seams" {
+    let sampler_score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"s\",\"type\":\"stock.sampler\",\"params\":{}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"t\",\"order\":[\"s\"]}]}"
+    let sargs = "{\"samples\":{\"s\":{\"left\":[0.5,-0.5,0.5,-0.5],\"right\":[0.25,-0.25,0.25,-0.25]}}}"
+    let sout = render_ok(sampler_score, plan_json(0, 256), sargs)
+    assert sout.channels[0].len() == 256
+    let se: f64 = 0.0
+    for i in 0..256u64 { se += std.f64.abs(sout.channels[0][i].to_f64()) }
+    assert se > 0.0
+    let missing = render_err(sampler_score, plan_json(0, 256), "{}")
+    assert missing.contains("no decoded sample bound")
+    let conv_score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.convolver\",\"params\":{\"preDelayMs\":0,\"mix\":1}}],\"chains\":[{\"id\":\"ch\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    let cargs = "{\"assets\":{\"${A64}\":{\"left\":[1.0],\"right\":[1.0]}},\"ir\":{\"d\":{\"left\":[1.0,-1.0],\"right\":[1.0,-1.0]}}}"
+    let cout = render_ok(conv_score, plan_json(0, 2048), cargs)
+    let ce: f64 = 0.0
+    for i in 0..2048u64 { ce += std.f64.abs(cout.channels[0][i].to_f64()) }
+    assert ce > 0.0
+    let cmiss = render_err(conv_score, plan_json(0, 2048), "{\"assets\":{\"${A64}\":{\"left\":[1.0],\"right\":[1.0]}}}")
+    assert cmiss.contains("convolver")
+}
+
+test "native-empty-project-renders-silence" {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}"
+    let out = render_ok(score, plan_json(0, 256), "{}")
+    assert out.rate == 48000
+    assert out.channels.len() == 2
+    assert out.channels[0].len() == 256
+    for i in 0..256u64 {
+        assert out.channels[0][i] == 0.0f32
+        assert out.channels[1][i] == 0.0f32
+    }
+}
+
+test "native-refusals-and-memory-guard" {
+    let plugin = render_err("{\"devices\":[{\"id\":\"d\",\"type\":\"plugin\",\"params\":{},\"plugin\":\"p\"}]}", plan_json(0, 256), "{}")
+    assert plugin.contains("plugin")
+    let dsl = render_err("{\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"source\":\"0\"}]}", plan_json(0, 256), "{}")
+    assert dsl.contains("custom DSL")
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}]}"
+    let unbound = render_err(score, plan_json(0, 256), "{}")
+    assert unbound.contains("unbound")
+    let huge = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":67108865,\"frames\":67108865,\"blockFrames\":256,\"tap\":\"master\"}"
+    let mem = render_err("{}", huge, "{}")
+    assert mem.contains("RENDER_MEMORY")
+}
+
+test "native-audio-clip-sidechain-latency-delay" {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"key\",\"name\":\"Key\",\"clips\":[],\"audioClips\":[{\"id\":\"kc\",\"asset\":\"${K64}\",\"anchor\":{\"frame\":0}}]},{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}],\"devices\":[{\"id\":\"ktape\",\"type\":\"stock.tape\",\"params\":{\"wowDepthMs\":2}},{\"id\":\"g\",\"type\":\"stock.compressor\",\"params\":{\"mix\":0},\"key\":{\"track\":\"key\",\"tap\":\"postInsert\"}}],\"chains\":[{\"id\":\"ck\",\"owner\":\"key\",\"order\":[\"ktape\"]},{\"id\":\"ct\",\"owner\":\"t\",\"order\":[\"g\"]}]}"
+    let args = "{\"assets\":{\"${K64}\":{\"left\":[0.0,0.0,0.0,0.0]},\"${A64}\":{\"left\":[1.0,2.0,3.0,4.0]}}}"
+    let out = render_ok(score, plan_json(0, 256), args)
+    assert out.channels[0].len() == 256
+    assert std.f64.abs(out.channels[0][0].to_f64() - 1.0) < 1e-6
+    assert std.f64.abs(out.channels[0][1].to_f64() - 2.0) < 1e-6
+    assert std.f64.abs(out.channels[0][2].to_f64() - 3.0) < 1e-6
+    assert std.f64.abs(out.channels[0][3].to_f64() - 4.0) < 1e-6
+    for i in 4..256u64 {
+        assert std.f64.abs(out.channels[0][i].to_f64()) < 1e-6
+        assert std.f64.abs(out.channels[1][i].to_f64()) < 1e-6
+    }
+}
+
+test "native-audio-clip-comp-lanes" {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c1\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":8},{\"id\":\"c2\",\"asset\":\"${B64}\",\"anchor\":{\"frame\":2},\"sourceEndFrame\":4,\"lane\":1}]}]}"
+    let args = "{\"assets\":{\"${A64}\":{\"left\":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]},\"${B64}\":{\"left\":[2.0,2.0,2.0,2.0]}}}"
+    let plan = "{\"sampleRate\":100,\"bpm\":120,\"fromFrame\":0,\"untilFrame\":8,\"frames\":8,\"blockFrames\":256,\"tap\":\"master\",\"latencyFrames\":0}"
+    let out = render_ok(score, plan, args)
+    let e = std.f64.sin(std.f64.PI / 4.0)
+    let expected: [f64; 8] = [1.0, 1.0, e * 3.0, 2.0, 2.0, e * 3.0, 1.0, 1.0]
+    for i in 0..8u64 {
+        assert std.f64.abs(out.channels[0][i].to_f64() - expected[i]) < 1e-5
+        assert std.f64.abs(out.channels[1][i].to_f64() - expected[i]) < 1e-5
+    }
+}
+
+test "native-audio-clip-base64-asset" {
+    let l: Vec<f32> = [0.5f32, -0.5]
+    let r: Vec<f32> = [-0.25f32, 0.25]
+    let chans: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+    chans.push(l)
+    chans.push(r)
+    let bytes = match wav.encode(wav.Audio { rate: 48000u64, channels: chans }, "float32") {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${B64}\",\"anchor\":{\"frame\":0}}]}]}"
+    let args = "{\"assets\":{\"${B64}\":\"${b64}\"}}"
+    let out = render_ok(score, plan_json(0, 2), args)
+    assert out.channels[0][0] == 0.5f32
+    assert out.channels[0][1] == -0.5f32
+    assert out.channels[1][0] == -0.25f32
+    assert out.channels[1][1] == 0.25f32
+    let bt = ""
+    for i in 0..bytes.len() {
+        if i > 0u64 { bt.push(",") }
+        bt.push_u64(bytes[i].to_u64())
+    }
+    let args2 = "{\"assets\":{\"${B64}\":{\"bytes\":[${bt}]}}}"
+    let out2 = render_ok(score, plan_json(0, 2), args2)
+    assert out2.channels[0][0] == 0.5f32
+    assert out2.channels[1][1] == 0.25f32
+    let args3 = "{\"assets\":[{\"key\":\"${B64}\",\"bytes\":[${bt}]}]}"
+    let out3 = render_ok(score, plan_json(0, 2), args3)
+    assert out3.channels[0][1] == -0.5f32
+    assert out3.channels[1][0] == -0.25f32
+}
+
+test "native-memory-guard-covers-inputs" {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}]}"
+    let near = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":67108863,\"frames\":67108863,\"blockFrames\":256,\"tap\":\"master\"}"
+    let asset_mem = render_err(score, near, "{\"assets\":{\"${A64}\":{\"left\":[1.0]}}}")
+    assert asset_mem.contains("RENDER_MEMORY")
+    let sample_mem = render_err("{}", near, "{\"samples\":{\"s\":{\"left\":[1.0]}}}")
+    assert sample_mem.contains("RENDER_MEMORY")
+    let ir_mem = render_err("{}", near, "{\"ir\":{\"d\":{\"left\":[1.0]}}}")
+    assert ir_mem.contains("RENDER_MEMORY")
+}

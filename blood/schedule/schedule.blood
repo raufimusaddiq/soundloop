@@ -50,7 +50,14 @@ pub struct CompiledNote {
     pub curves: Vec<GestureCurve>
 }
 
+@derive(Copy)
+priv struct GestureIndex {
+    note: u64
+    through: u64
+}
+
 pub struct NoteSchedule {
+    priv gestures: Vec<GestureIndex>
     pub notes: Vec<CompiledNote>
     pub rate: u64
     priv cursor: u64
@@ -404,7 +411,18 @@ priv fn compile_notes_fail(t: timing.Timing, expanded_track: std.json.Value, rat
         else if a.start_frame > b.start_frame { .Greater }
         else { .Equal }
     })
-    .Ok(NoteSchedule { notes, rate, cursor: 0, last_until: 0, has_window: false })
+    let gestures: Vec<GestureIndex> = []
+    let through: u64 = 0
+    for i in 0..notes.len() {
+        if notes[i].curves.is_empty() { continue }
+        for curve in notes[i].curves {
+            if !curve.points.is_empty() {
+                through = std.num.max(through, curve.points[curve.points.len() - 1].frame)
+            }
+        }
+        gestures.push(GestureIndex { note: i, through })
+    }
+    .Ok(NoteSchedule { notes, gestures, rate, cursor: 0, last_until: 0, has_window: false })
 }
 
 priv fn lower_bound_notes(notes: Vec<CompiledNote>, frame: u64) -> u64 {
@@ -501,12 +519,24 @@ priv fn curve_frames(points: Vec<GesturePoint>, from: u64, until: u64) -> Vec<u6
     out
 }
 
+priv fn first_gesture(index: Vec<GestureIndex>, frame: u64) -> u64 {
+    let low: u64 = 0
+    let high = index.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if index[mid].through < frame { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
 priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<signal.NoteControl>, Fail> {
     validate_window(from, until)?
     let out: Vec<signal.NoteControl> = []
-    let notes = s.notes
-    for ni in 0..notes.len() {
-        let note = notes[ni]
+    for index in first_gesture(s.gestures, from)..s.gestures.len() {
+        let ni = s.gestures[index].note
+        if ni >= s.notes.len() { break }
+        let note = s.notes[ni]
+        if note.start_frame >= until { break }
         for ci in 0..note.curves.len() {
             let curve = note.curves[ci]
             let pts = curve.points
