@@ -110,7 +110,7 @@ test "native-visual-contact-sheet-golden" {
     let notes: Vec<ScoreNote> = Vec.new()
     notes.push(ScoreNote { at: 10.0, duration: 20.0, pitch: 60u64, velocity: 100u64 })
     let secs: Vec<SectionBand> = Vec.new()
-    secs.push(SectionBand { label: "A", start: 0.0, end: 50.0, energy: 1.0 })
+    secs.push(SectionBand { label: "A", start: 0.0, end: 50.0, energy: 1.0, fromBar: .None })
     let data: ContactSheetData = ContactSheetData {
         title: .Some("T 1"),
         from: 0.0,
@@ -135,7 +135,7 @@ test "native-visual-contact-sheet-log-scope-and-validation" {
     let sc_l: Vec<f64> = [0.5, -0.5, 0.0]
     let sc_r: Vec<f64> = [0.25, -0.25, 0.0]
     let secs: Vec<SectionBand> = Vec.new()
-    secs.push(SectionBand { label: "INTRO", start: 0.0, end: 50.0, energy: 0.5 })
+    secs.push(SectionBand { label: "INTRO", start: 0.0, end: 50.0, energy: 0.5, fromBar: .None })
     let axis: LogAxis = LogAxis { rows: 2u64, columns: 2u64, lowHz: 20.0, highHz: 20000.0, floorDb: -80.0, binHz: 5.859, durationMs: 1000.0, silent: false }
     let data: ContactSheetData = ContactSheetData {
         title: .Some("LOG"),
@@ -187,7 +187,7 @@ test "native-visual-contact-sheet-log-scope-and-validation" {
     let bad_note_data: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .None, spectrogram: .None, scope: .None, notes: bad_notes, sections: Vec.new() }
     assert err_svg(contact_sheet(bad_note_data)) == "notes[0].pitch must be integer 0..127"
     let bad_secs: Vec<SectionBand> = Vec.new()
-    bad_secs.push(SectionBand { label: "X", start: 5.0, end: 5.0, energy: 1.0 })
+    bad_secs.push(SectionBand { label: "X", start: 5.0, end: 5.0, energy: 1.0, fromBar: .None })
     let bad_sec_data: ContactSheetData = ContactSheetData { title: .None, from: 0.0, to: 10.0, waveform: .None, spectrogram: .None, scope: .None, notes: Vec.new(), sections: bad_secs }
     assert err_svg(contact_sheet(bad_sec_data)) == "sections[0].end must be > start"
 }
@@ -316,4 +316,141 @@ test "native-visual-sheet-rejects-malformed-inputs" {
     assert err_sheet(sheet(tone, json("{\"notes\":[{\"at\":0,\"duration\":1,\"pitch\":60,\"velocity\":0}]}"))) == "notes[0].velocity must be integer 1..127"
     assert err_sheet(sheet(tone, json("{\"notes\":[{\"at\":0,\"duration\":0,\"pitch\":60,\"velocity\":1}]}"))) == "notes[0].duration must be > 0"
     assert err_sheet(sheet(tone, json("{\"title\":5}"))) == "title: expected string"
+}
+
+priv fn ok_report(r: Result<std.json.Value, str>) -> std.json.Value {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false; .Null }
+    }
+}
+
+priv fn err_report(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    (v.get(key) ?? .Null).clone()
+}
+
+priv fn jnum_at(v: std.json.Value, key: str) -> f64 {
+    match jget(v, key).as_f64() {
+        .Some(x) => x,
+        .None => { assert false; 0.0 }
+    }
+}
+
+priv fn ju64_at(v: std.json.Value, key: str) -> u64 {
+    match jget(v, key).as_u64() {
+        .Some(x) => x,
+        .None => { assert false; 0u64 }
+    }
+}
+
+priv fn jstr_at(v: std.json.Value, key: str) -> str {
+    match jget(v, key).as_str() {
+        .Some(x) => x,
+        .None => { assert false; "" }
+    }
+}
+
+priv fn jitem(v: std.json.Value, i: u64) -> std.json.Value {
+    (v.at(i) ?? .Null).clone()
+}
+
+priv fn jnum_item(v: std.json.Value, i: u64) -> f64 {
+    match jitem(v, i).as_f64() {
+        .Some(x) => x,
+        .None => { assert false; 0.0 }
+    }
+}
+
+priv fn jlist_at(v: std.json.Value, key: str) -> std.json.Value {
+    jget(v, key)
+}
+
+test "native-visual-report-silence-sections-and-markers" {
+    let silent: wav.Audio = silence_audio(8u64)
+    let args: std.json.Value = json("{\"sections\":[{\"fromMs\":0,\"toMs\":0.125,\"fromBar\":2,\"energyShare\":1},{\"label\":\"OUT\",\"start\":0,\"end\":8,\"energy\":0.5}]}")
+    let rep: std.json.Value = ok_report(report(silent, args))
+    let wf: std.json.Value = jget(rep, "waveform")
+    assert ju64_at(wf, "frames") == 8u64
+    assert ju64_at(wf, "sampleRate") == 48000u64
+    assert jstr_at(wf, "unit") == "linear amplitude"
+    assert fixed(jnum_at(wf, "binMs"), 5u64) == "0.16667"
+    let peaks: std.json.Value = jlist_at(wf, "peaks")
+    let rms: std.json.Value = jlist_at(wf, "rms")
+    assert peaks.encode() == "[0.0]"
+    assert rms.encode() == "[0.0]"
+    let sp: std.json.Value = jget(rep, "spectrogram")
+    assert jnum_at(sp, "lowHz") == 20.0 && jnum_at(sp, "highHz") == 20000.0
+    assert jnum_at(sp, "floorDb") == -80.0
+    assert ju64_at(sp, "rows") == 112u64 && ju64_at(sp, "columns") == 1u64
+    assert jnum_at(sp, "binHz") == 5.859
+    assert jget(sp, "bandEdgesHz").encode() == "[20.0,60.0,250.0,2000.0,6000.0,20000.0]"
+    assert jstr_at(sp, "method") == "Log frequency, peak Hann power per cell, dB relative to peak visible bin. Not loudness."
+    assert jget(sp, "silent") is .Bool { value: true }
+    assert jnum_at(sp, "durationMs") == 0.167
+    let timeline: std.json.Value = jget(sp, "timeline")
+    assert timeline.encode() == "[{\"fromMs\":0.0,\"toMs\":0.167,\"peakDb\":[-80.0,-80.0,-80.0,-80.0,-80.0]}]"
+    let secs: std.json.Value = jget(rep, "sections")
+    let s0: std.json.Value = jitem(secs, 0u64)
+    let s1: std.json.Value = jitem(secs, 1u64)
+    assert jstr_at(s0, "label") == "B2"
+    assert ju64_at(s0, "fromBar") == 2u64
+    assert jnum_at(s0, "start") == 0.0 && jnum_at(s0, "end") == 6.0
+    assert jnum_at(s0, "fromMs") == 0.0 && jnum_at(s0, "toMs") == 0.125
+    assert jnum_at(s0, "energy") == 1.0
+    assert jstr_at(s1, "label") == "OUT"
+    assert jget(s1, "fromBar") is .Null
+    assert jnum_at(s1, "toMs") == 0.167
+    assert jnum_at(s1, "energy") == 0.5
+    let plain: std.json.Value = ok_report(report(silent, .Null))
+    assert jget(plain, "sections").encode() == "[]"
+}
+
+test "native-visual-report-tone-envelope-limits-and-errors" {
+    let mono: wav.Audio = tone_audio(false)
+    let stereo: wav.Audio = tone_audio(true)
+    let rep: std.json.Value = ok_report(report(mono, .Null))
+    let wf: std.json.Value = jget(rep, "waveform")
+    assert ju64_at(wf, "frames") == 4096u64
+    assert jnum_at(wf, "binMs") == 4096.0 * 1000.0 / 48000.0 / 64.0
+    let peaks: std.json.Value = jget(wf, "peaks")
+    let rms: std.json.Value = jget(wf, "rms")
+    let count: u64 = 0u64
+    let hot: u64 = 0u64
+    let max_peak: f64 = 0.0
+    for i in 0..64u64 {
+        let p: f64 = jnum_item(peaks, i)
+        let r: f64 = jnum_item(rms, i)
+        assert p >= 0.0 && p <= 1.0
+        assert r >= 0.0 && r <= p + 0.00001
+        if p > 0.05 { hot += 1u64 }
+        if p > max_peak { max_peak = p }
+        count += 1u64
+    }
+    assert count == 64u64 && hot > 0u64
+    assert fixed(max_peak, 5u64) == "0.25000"
+    assert jitem(peaks, 64u64) is .Null
+    let sp: std.json.Value = jget(rep, "spectrogram")
+    assert ju64_at(sp, "columns") == 2u64
+    let timeline: std.json.Value = jget(sp, "timeline")
+    let t0: std.json.Value = jitem(timeline, 0u64)
+    let t1: std.json.Value = jitem(timeline, 1u64)
+    assert jnum_at(t0, "toMs") == 42.667 && jnum_at(t1, "fromMs") == 42.667
+    let t0_peak: std.json.Value = jget(t0, "peakDb")
+    assert jnum_item(t0_peak, 2u64) > -80.0
+    assert jitem(t0_peak, 5u64) is .Null
+    let stereo_rep: std.json.Value = ok_report(report(stereo, .Null))
+    let stereo_wf: std.json.Value = jget(stereo_rep, "waveform")
+    assert jget(stereo_wf, "peaks").encode() == peaks.encode()
+    assert jnum_item(jget(stereo_wf, "rms"), 0u64) < jnum_item(rms, 0u64)
+    assert err_report(report(wav.Audio { rate: 48000u64, channels: empty_channels() }, .Null)) == "Report requires nonempty mono or stereo audio"
+    assert err_report(report(mono, json("[1,2]"))) == "args: expected an object"
+    assert err_report(report(mono, json("{\"sections\":{}}"))) == "sections: expected an array"
+    assert err_report(report(mono, json("{\"sections\":[{\"fromMs\":0,\"toMs\":10,\"energyShare\":-1}]}"))) == "sections[0].energy must be >= 0"
 }

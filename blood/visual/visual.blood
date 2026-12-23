@@ -45,6 +45,7 @@ pub struct SectionBand {
     pub start: f64,
     pub end: f64,
     pub energy: f64,
+    pub fromBar: Option<u64>,
 }
 
 pub struct ContactSheetData {
@@ -647,6 +648,18 @@ priv fn require_int(v: std.json.Value, what: str) -> Result<u64, str> {
     .Ok(x.to_u64())
 }
 
+priv fn from_bar_of(item: std.json.Value, index: u64) -> Result<Option<u64>, str> {
+    let bar_v: std.json.Value = field(item, "fromBar")
+    if bar_v is .Null {
+        return .Ok(.None)
+    }
+    let bar_num: f64 = require_num(bar_v, "sections[${index}].fromBar")?
+    if bar_num > 0.0 && std.f64.floor(bar_num) == bar_num {
+        return .Ok(.Some(bar_num.to_u64()))
+    }
+    .Ok(.None)
+}
+
 priv fn parse_sections(args: std.json.Value, rate: f64) -> Result<Vec<SectionBand>, str> {
     let raw: std.json.Value = field(args, "sections")
     if raw is .Null {
@@ -668,6 +681,7 @@ priv fn parse_sections(args: std.json.Value, rate: f64) -> Result<Vec<SectionBan
             .Str { value } => .Some(value),
             _ => return .Err("sections[${i}].label: expected string"),
         }
+        let from_bar: Option<u64> = from_bar_of(item, i)?
         let from_ms_v: std.json.Value = field(item, "fromMs")
         let to_ms_v: std.json.Value = field(item, "toMs")
         let start_v: std.json.Value = field(item, "start")
@@ -716,7 +730,7 @@ priv fn parse_sections(args: std.json.Value, rate: f64) -> Result<Vec<SectionBan
         if end <= start {
             return .Err("sections[${i}].end must be > start")
         }
-        out.push(SectionBand { label, start, end, energy })
+        out.push(SectionBand { label, start, end, energy, fromBar: from_bar })
     }
     .Ok(out)
 }
@@ -754,17 +768,29 @@ priv fn parse_notes(args: std.json.Value) -> Result<Vec<ScoreNote>, str> {
     .Ok(out)
 }
 
-pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), str> {
-    if !(args is .Null) && !(args is .Object { .. }) {
-        return .Err("args: expected an object")
-    }
+priv struct Envelope {
+    min: Vec<f64>,
+    max: Vec<f64>,
+    scopeLeft: Vec<f64>,
+    scopeRight: Vec<f64>,
+    peaks: Vec<f64>,
+    rms: Vec<f64>,
+    binMs: f64,
+}
+
+priv fn r5(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    std.f64.round(x * 100000.0) / 100000.0
+}
+
+priv fn check_audio(audio: wav.Audio, what: str) -> Result<f64, str> {
     let nch: u64 = audio.channels.len()
     if nch == 0u64 || nch > 2u64 {
-        return .Err("Sheet requires nonempty mono or stereo audio")
+        return .Err("${what} requires nonempty mono or stereo audio")
     }
     let frames: u64 = audio.channels[0].len()
     if frames == 0u64 {
-        return .Err("Sheet requires nonempty mono or stereo audio")
+        return .Err("${what} requires nonempty mono or stereo audio")
     }
     if frames > 268_435_456u64 {
         return .Err("audio exceeds maximum frame count")
@@ -783,8 +809,13 @@ pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), s
     if audio.rate == 0u64 || audio.rate > 4_000_000u64 {
         return .Err("sampleRate must be in 1..=4000000")
     }
+    .Ok(audio.rate.to_f64())
+}
+
+priv fn envelope(audio: wav.Audio, stereo: bool) -> Envelope {
+    let nch: u64 = audio.channels.len()
+    let frames: u64 = audio.channels[0].len()
     let rate: f64 = audio.rate.to_f64()
-    let stereo: bool = nch == 2u64
     let left = audio.channels[0]
     let right = if stereo { audio.channels[1] } else { audio.channels[0] }
     let bins: u64 = std.num.min<u64>(frames, 640u64)
@@ -792,6 +823,11 @@ pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), s
     let wmax: Vec<f64> = Vec.with_capacity(bins)
     let sl: Vec<f64> = Vec.with_capacity(if stereo { bins } else { 0u64 })
     let sr: Vec<f64> = Vec.with_capacity(if stereo { bins } else { 0u64 })
+    let peaks: Vec<f64> = Vec.with_capacity(64u64)
+    let rms: Vec<f64> = Vec.with_capacity(64u64)
+    let energy: f64 = 0.0
+    let count: u64 = 0u64
+    let peak: f64 = 0.0
     for i in 0..bins {
         let start: u64 = (i * frames) / bins
         let end: u64 = ((i + 1u64) * frames) / bins
@@ -803,15 +839,164 @@ pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), s
                 let x: f64 = ch[j].to_f64()
                 lo = std.f64.min(lo, x)
                 hi = std.f64.max(hi, x)
+                energy += x * x
+                count += 1u64
             }
         }
         wmin.push(lo)
         wmax.push(hi)
+        peak = std.f64.max(peak, std.f64.max(-lo, hi))
         if stereo {
             sl.push(left[start].to_f64())
             sr.push(right[start].to_f64())
         }
+        if (i + 1u64) % 10u64 == 0u64 || i == bins - 1u64 {
+            peaks.push(r5(peak))
+            rms.push(r5(std.f64.sqrt(energy / count.to_f64())))
+            energy = 0.0
+            count = 0u64
+            peak = 0.0
+        }
     }
+    Envelope {
+        min: wmin,
+        max: wmax,
+        scopeLeft: sl,
+        scopeRight: sr,
+        peaks,
+        rms,
+        binMs: frames.to_f64() * 1000.0 / rate / peaks.len().to_f64(),
+    }
+}
+
+priv fn jval_f(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+priv fn jval_u(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+priv fn jval_s(x: str) -> std.json.Value {
+    std.json.Value.Str { value: x.clone() }
+}
+
+priv fn jval_list(xs: [f64]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() {
+        items.push(jval_f(xs[i]))
+    }
+    .List { items }
+}
+
+priv const BAND_EDGES_HZ: [f64; 4] = [60.0, 250.0, 2000.0, 6000.0]
+priv const SPECTRUM_METHOD: str = "Log frequency, peak Hann power per cell, dB relative to peak visible bin. Not loudness."
+
+pub fn log_axis_json(sp: LogSpectrum, frames: u64, rate: f64) -> std.json.Value {
+    let axis: LogAxis = sp.axis
+    let bands: Vec<f64> = Vec.with_capacity(6u64)
+    bands.push(axis.lowHz)
+    for i in 0..4u64 {
+        let hz: f64 = BAND_EDGES_HZ[i]
+        if axis.lowHz < hz && hz < axis.highHz {
+            bands.push(hz)
+        }
+    }
+    bands.push(axis.highHz)
+    let slices: u64 = std.num.min<u64>(axis.columns, 16u64)
+    let timeline: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for index in 0..slices {
+        let start: u64 = (index * axis.columns) / slices
+        let end: u64 = ((index + 1u64) * axis.columns) / slices
+        let peakDb: Vec<f64> = Vec.filled(bands.len() - 1u64, axis.floorDb)
+        for row in 0..axis.rows {
+            let frac: f64 = (row.to_f64() + 0.5) / axis.rows.to_f64()
+            let hz: f64 = axis.lowHz * std.f64.pow(axis.highHz / axis.lowHz, frac)
+            let band: u64 = 0u64
+            for bi in 0..bands.len() {
+                if bands[bi] > hz {
+                    band = bi - 1u64
+                    break
+                }
+            }
+            for i in start..end {
+                let v: f64 = sp.columns[i][row]
+                if v > peakDb[band] {
+                    peakDb[band] = v
+                }
+            }
+        }
+        let entry: std.json.ObjectBuilder = std.json.object()
+        entry.push("fromMs", jval_f(r3(start.to_f64() * frames.to_f64() * 1000.0 / (rate * axis.columns.to_f64()))))
+        entry.push("toMs", jval_f(r3(end.to_f64() * frames.to_f64() * 1000.0 / (rate * axis.columns.to_f64()))))
+        entry.push("peakDb", jval_list(peakDb))
+        timeline.push(entry.finish())
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("lowHz", jval_f(axis.lowHz))
+    o.push("highHz", jval_f(axis.highHz))
+    o.push("floorDb", jval_f(axis.floorDb))
+    o.push("rows", jval_u(axis.rows))
+    o.push("columns", jval_u(axis.columns))
+    o.push("binHz", jval_f(axis.binHz))
+    o.push("bandEdgesHz", jval_list(bands))
+    o.push("timeline", .List { items: timeline })
+    o.push("silent", std.json.Value.Bool { value: axis.silent })
+    o.push("durationMs", jval_f(axis.durationMs))
+    o.push("method", jval_s(SPECTRUM_METHOD))
+    o.finish()
+}
+
+priv fn section_json(s: SectionBand, rate: f64) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("label", jval_s(s.label))
+    o.push("start", jval_f(s.start))
+    o.push("end", jval_f(s.end))
+    o.push("energy", jval_f(s.energy))
+    o.push("fromMs", jval_f(r3(s.start * 1000.0 / rate)))
+    o.push("toMs", jval_f(r3(s.end * 1000.0 / rate)))
+    if s.fromBar is .Some(bar) {
+        o.push("fromBar", jval_u(bar))
+    }
+    o.finish()
+}
+
+pub fn report(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
+    if !(args is .Null) && !(args is .Object { .. }) {
+        return .Err("args: expected an object")
+    }
+    let rate: f64 = check_audio(audio, "Report")?
+    let frames: u64 = audio.channels[0].len()
+    let stereo: bool = audio.channels.len() == 2u64
+    let env: Envelope = envelope(audio, stereo)
+    let spec: LogSpectrum = log_spectrum(audio)?
+    let sections: Vec<SectionBand> = parse_sections(args, rate)?
+    let waveform: std.json.ObjectBuilder = std.json.object()
+    waveform.push("frames", jval_u(frames))
+    waveform.push("sampleRate", jval_u(audio.rate))
+    waveform.push("unit", jval_s("linear amplitude"))
+    waveform.push("binMs", jval_f(env.binMs))
+    waveform.push("peaks", jval_list(env.peaks))
+    waveform.push("rms", jval_list(env.rms))
+    let section_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..sections.len() {
+        section_list.push(section_json(sections[i], rate))
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("waveform", waveform.finish())
+    out.push("spectrogram", log_axis_json(spec, frames, rate))
+    out.push("sections", .List { items: section_list })
+    .Ok(out.finish())
+}
+
+pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), str> {
+    if !(args is .Null) && !(args is .Object { .. }) {
+        return .Err("args: expected an object")
+    }
+    let rate: f64 = check_audio(audio, "Sheet")?
+    let frames: u64 = audio.channels[0].len()
+    let stereo: bool = audio.channels.len() == 2u64
+    let env: Envelope = envelope(audio, stereo)
     let spec: LogSpectrum = log_spectrum(audio)?
     let title_v: std.json.Value = field(args, "title")
     let title_opt: Option<str> = match title_v {
@@ -830,9 +1015,9 @@ pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), s
         title: .Some(title),
         from: 0.0,
         to: frames.to_f64(),
-        waveform: .Some(Waveform { min: wmin, max: wmax }),
+        waveform: .Some(Waveform { min: env.min, max: env.max }),
         spectrogram: .Some(Spectrogram { columns: spec.columns, axis: .Some(spec.axis) }),
-        scope: if stereo { .Some(Scope { left: sl, right: sr }) } else { .None },
+        scope: if stereo { .Some(Scope { left: env.scopeLeft, right: env.scopeRight }) } else { .None },
         notes,
         sections,
     }

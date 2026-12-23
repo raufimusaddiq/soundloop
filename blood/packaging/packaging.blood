@@ -1283,3 +1283,603 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fa
         .Err(e) => fail Bad { msg: "ZIP_ENCODE_FAILED: ${e}" },
     }
 }
+
+
+priv const XML_MAX_DEPTH: u64 = 256
+priv const XML_MAX_NODES: u64 = 1_000_000
+priv const XML_MAX_ATTRS: u64 = 4096
+
+priv struct XNode {
+    name: str,
+    attrs: Vec<(str, str)>,
+    kids: Vec<u64>,
+    text: str,
+}
+
+priv struct XmlDoc {
+    nodes: Vec<XNode>,
+    root: u64,
+}
+
+priv fn xml_name_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn xml_name_part(b: u8) -> bool {
+    xml_name_start(b) || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':'
+}
+
+priv fn xml_tag_part(b: u8) -> bool {
+    xml_name_start(b) || (b >= '0' && b <= '9') || b == '.' || b == '-'
+}
+
+priv fn xml_unescape(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+priv fn find_text_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() {
+        return .None
+    }
+    try {
+        .Some(std.text.find_from(s, needle, from)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn parse_xml(src: str) -> Result<XmlDoc, str> {
+    let nodes: Vec<XNode> = []
+    let stack: Vec<u64> = []
+    let root: Option<u64> = .None
+    let len: u64 = src.len()
+    let i: u64 = 0
+    while i < len {
+        if src.byte(i) != '<' {
+            let start: u64 = i
+            while i < len && src.byte(i) != '<' {
+                i += 1u64
+            }
+            let chunk: str = src[start..i].trim()
+            if chunk.len() > 0u64 {
+                if stack.len() == 0u64 {
+                    return .Err("xml: text outside root")
+                }
+                let top: u64 = stack[stack.len() - 1u64]
+                let decoded: str = xml_unescape(chunk)
+                nodes[top].text.push(decoded)
+            }
+            continue
+        }
+        if i + 1u64 >= len {
+            return .Err("xml: stray '<' at ${i}")
+        }
+        if src.byte(i + 1u64) == '?' {
+            match find_text_from(src, "?>", i + 2u64) {
+                .Some(v) => i = v + 2u64,
+                .None => return .Err("xml: stray '<' at ${i}"),
+            }
+            continue
+        }
+        if src.byte(i + 1u64) == '!' {
+            if i + 3u64 < len && src.byte(i + 2u64) == '-' && src.byte(i + 3u64) == '-' {
+                match find_text_from(src, "-->", i + 4u64) {
+                    .Some(v) => i = v + 3u64,
+                    .None => return .Err("xml: stray '<' at ${i}"),
+                }
+                continue
+            }
+            return .Err("xml: stray '<' at ${i}")
+        }
+        if src.byte(i + 1u64) == '/' {
+            let name_start: u64 = i + 2u64
+            if name_start >= len || !xml_name_start(src.byte(name_start)) {
+                return .Err("xml: stray '<' at ${i}")
+            }
+            let j: u64 = name_start + 1u64
+            while j < len && xml_tag_part(src.byte(j)) {
+                j += 1u64
+            }
+            let name: str = src[name_start..j].clone()
+            while j < len && std.text.is_ascii_space(src.byte(j)) {
+                j += 1u64
+            }
+            if j >= len || src.byte(j) != '>' {
+                return .Err("xml: stray '<' at ${i}")
+            }
+            if stack.len() == 0u64 {
+                return .Err("xml: mismatched </${name}>")
+            }
+            let top: u64 = stack[stack.len() - 1u64]
+            if nodes[top].name != name {
+                return .Err("xml: mismatched </${name}>")
+            }
+            match stack.try_pop() {
+                .Some(_) => {},
+                .None => return .Err("xml: mismatched </${name}>"),
+            }
+            i = j + 1u64
+            continue
+        }
+        let name_start: u64 = i + 1u64
+        if !xml_name_start(src.byte(name_start)) {
+            return .Err("xml: stray '<' at ${i}")
+        }
+        let j: u64 = name_start + 1u64
+        while j < len && xml_tag_part(src.byte(j)) {
+            j += 1u64
+        }
+        let name: str = src[name_start..j].clone()
+        let attrs: Vec<(str, str)> = []
+        let self_close: bool = false
+        loop {
+            while j < len && std.text.is_ascii_space(src.byte(j)) {
+                j += 1u64
+            }
+            if j >= len {
+                return .Err("xml: stray '<' at ${i}")
+            }
+            if src.byte(j) == '>' {
+                j += 1u64
+                break
+            }
+            if src.byte(j) == '/' {
+                if j + 1u64 < len && src.byte(j + 1u64) == '>' {
+                    self_close = true
+                    j += 2u64
+                    break
+                }
+                return .Err("xml: stray '<' at ${i}")
+            }
+            if !xml_name_start(src.byte(j)) {
+                return .Err("xml: stray '<' at ${i}")
+            }
+            let a_start: u64 = j
+            j += 1u64
+            while j < len && xml_name_part(src.byte(j)) {
+                j += 1u64
+            }
+            let a_name: str = src[a_start..j].clone()
+            if j >= len || src.byte(j) != '=' {
+                return .Err("xml: stray '<' at ${i}")
+            }
+            j += 1u64
+            if j >= len || src.byte(j) != '"' {
+                return .Err("xml: stray '<' at ${i}")
+            }
+            j += 1u64
+            let v_start: u64 = j
+            while j < len && src.byte(j) != '"' {
+                if src.byte(j) == '<' {
+                    return .Err("xml: stray '<' at ${i}")
+                }
+                j += 1u64
+            }
+            if j >= len {
+                return .Err("xml: stray '<' at ${i}")
+            }
+            let a_val: str = xml_unescape(src[v_start..j].clone())
+            j += 1u64
+            let dup: bool = false
+            for ai in 0..attrs.len() {
+                if attrs[ai].0 == a_name {
+                    dup = true
+                }
+            }
+            if dup {
+                return .Err("xml: duplicate attribute ${a_name} on <${name}>")
+            }
+            if attrs.len() >= XML_MAX_ATTRS {
+                return .Err("xml: attribute limit exceeded")
+            }
+            attrs.push((a_name.clone(), a_val.clone()))
+        }
+        if nodes.len() >= XML_MAX_NODES {
+            return .Err("xml: node limit exceeded")
+        }
+        let idx: u64 = nodes.len()
+        nodes.push(XNode { name: name.clone(), attrs: attrs.clone(), kids: [], text: "" })
+        if stack.len() == 0u64 {
+            match root {
+                .Some(_) => return .Err("xml: multiple roots"),
+                .None => root = .Some(idx),
+            }
+        } else {
+            let parent: u64 = stack[stack.len() - 1u64]
+            nodes[parent].kids.push(idx)
+        }
+        if !self_close {
+            if stack.len() >= XML_MAX_DEPTH {
+                return .Err("xml: nesting limit exceeded")
+            }
+            stack.push(idx)
+        }
+        i = j
+    }
+    if stack.len() != 0u64 {
+        let top: u64 = stack[stack.len() - 1u64]
+        return .Err("xml: unclosed <${nodes[top].name}>")
+    }
+    match root {
+        .Some(r) => .Ok(XmlDoc { nodes, root: r }),
+        .None => .Err("xml: empty document"),
+    }
+}
+
+priv fn x_child(doc: XmlDoc, parent: u64, name: str) -> Option<u64> {
+    let kids = doc.nodes[parent].kids
+    for i in 0..kids.len() {
+        if doc.nodes[kids[i]].name == name {
+            return .Some(kids[i])
+        }
+    }
+    .None
+}
+
+priv fn x_path_exists(doc: XmlDoc, a: str, b: str) -> bool {
+    match x_child(doc, doc.root, a) {
+        .Some(x) => x_child(doc, x, b) is .Some { .. },
+        .None => false,
+    }
+}
+
+priv fn x_attr(doc: XmlDoc, idx: u64, key: str) -> Option<str> {
+    let attrs = doc.nodes[idx].attrs
+    for i in 0..attrs.len() {
+        if attrs[i].0 == key {
+            return .Some(attrs[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn x_collect(doc: XmlDoc, idx: u64, name: str, mut out: Vec<u64>) {
+    if doc.nodes[idx].name == name {
+        out.push(idx)
+    }
+    let kids = doc.nodes[idx].kids
+    for i in 0..kids.len() {
+        x_collect(doc, kids[i], name, mut out)
+    }
+}
+
+priv fn x_all(doc: XmlDoc, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    x_collect(doc, doc.root, name, mut out)
+    out
+}
+
+priv fn x_walk_ids(doc: XmlDoc, idx: u64, mut ids: Set<str>, mut errors: Vec<str>) {
+    match x_attr(doc, idx, "id") {
+        .Some(id) => {
+            if !ids.insert(id.clone()) {
+                errors.push("duplicate id ${id}")
+            }
+        },
+        .None => {},
+    }
+    let kids = doc.nodes[idx].kids
+    for i in 0..kids.len() {
+        x_walk_ids(doc, kids[i], mut ids, mut errors)
+    }
+}
+
+priv fn find_entry(entries: Vec<nativezip.Entry>, name: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn j_str_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(.Str { value: items[i].clone() })
+    }
+    .List { items: out }
+}
+
+pub fn verify(data: [u8]) -> std.json.Value {
+    let errors: Vec<str> = []
+    let entries: Vec<nativezip.Entry> = []
+    match nativezip.decode(data) {
+        .Ok(v) => entries = v,
+        .Err(e) => errors.push(e),
+    }
+    match find_entry(entries, "metadata.xml") {
+        .Some(ei) => {
+            let decoded: str = std.text.from_utf8_lossy(entries[ei].data.view_of())
+            match parse_xml(decoded) {
+                .Ok(doc) => {
+                    let root_name: str = doc.nodes[doc.root].name.clone()
+                    if root_name != "MetaData" {
+                        errors.push("metadata.xml: root is <${root_name}>, expected <MetaData>")
+                    }
+                },
+                .Err(e) => errors.push("metadata.xml: ${e}"),
+            }
+        },
+        .None => errors.push("missing metadata.xml"),
+    }
+    let project_doc: Option<XmlDoc> = .None
+    match find_entry(entries, "project.xml") {
+        .Some(ei) => {
+            let decoded: str = std.text.from_utf8_lossy(entries[ei].data.view_of())
+            match parse_xml(decoded) {
+                .Ok(doc) => {
+                    let root_name: str = doc.nodes[doc.root].name.clone()
+                    if root_name != "Project" {
+                        errors.push("project.xml: root is <${root_name}>, expected <Project>")
+                    }
+                    project_doc = .Some(doc)
+                },
+                .Err(e) => errors.push("project.xml: ${e}"),
+            }
+        },
+        .None => errors.push("missing project.xml"),
+    }
+    let tracks: u64 = 0
+    let clips: u64 = 0
+    let notes: u64 = 0
+    let markers: u64 = 0
+    let points: u64 = 0
+    let stems: u64 = 0
+    match project_doc {
+        .Some(doc) => {
+            if !x_path_exists(doc, "Transport", "Tempo") {
+                errors.push("project.xml: missing Transport/Tempo")
+            }
+            if !x_path_exists(doc, "Transport", "TimeSignature") {
+                errors.push("project.xml: missing Transport/TimeSignature")
+            }
+            if x_child(doc, doc.root, "Structure") is .None {
+                errors.push("project.xml: missing Structure")
+            }
+            match x_child(doc, doc.root, "Arrangement") {
+                .Some(arr) => if x_child(doc, arr, "Lanes") is .None {
+                    errors.push("project.xml: missing Arrangement/Lanes")
+                },
+                .None => errors.push("project.xml: missing Arrangement/Lanes"),
+            }
+            let ids: Set<str> = Set.new()
+            x_walk_ids(doc, doc.root, mut ids, mut errors)
+            let channel_nodes: Vec<u64> = x_all(doc, "Channel")
+            let channels: Set<str> = Set.new()
+            for ci in 0..channel_nodes.len() {
+                match x_attr(doc, channel_nodes[ci], "id") {
+                    .Some(id) => {
+                        let _inserted: bool = channels.insert(id.clone())
+                    },
+                    .None => {},
+                }
+            }
+            for ci in 0..channel_nodes.len() {
+                match x_attr(doc, channel_nodes[ci], "destination") {
+                    .Some(dest) => if dest.len() > 0u64 && !channels.contains(dest.clone()) {
+                        let cid: str = x_attr(doc, channel_nodes[ci], "id") ?? ""
+                        errors.push("Channel ${cid}: unknown destination ${dest}")
+                    },
+                    .None => {},
+                }
+            }
+            let send_nodes: Vec<u64> = x_all(doc, "Send")
+            for si in 0..send_nodes.len() {
+                let dest: str = x_attr(doc, send_nodes[si], "destination") ?? ""
+                if !channels.contains(dest.clone()) {
+                    let sid: str = x_attr(doc, send_nodes[si], "id") ?? ""
+                    errors.push("Send ${sid}: unknown destination")
+                }
+            }
+            let track_nodes: Vec<u64> = x_all(doc, "Track")
+            let track_ids: Set<str> = Set.new()
+            for ti in 0..track_nodes.len() {
+                match x_attr(doc, track_nodes[ti], "id") {
+                    .Some(id) => {
+                        let _inserted: bool = track_ids.insert(id.clone())
+                    },
+                    .None => {},
+                }
+            }
+            let lanes_nodes: Vec<u64> = x_all(doc, "Lanes")
+            for li in 0..lanes_nodes.len() {
+                match x_attr(doc, lanes_nodes[li], "track") {
+                    .Some(tr) => if !track_ids.contains(tr.clone()) {
+                        errors.push("Lanes: unknown track ${tr}")
+                    },
+                    .None => {},
+                }
+            }
+            let target_nodes: Vec<u64> = x_all(doc, "Target")
+            for ti in 0..target_nodes.len() {
+                match x_attr(doc, target_nodes[ti], "parameter") {
+                    .Some(param) => if !ids.contains(param.clone()) {
+                        errors.push("Target: unknown parameter ${param}")
+                    },
+                    .None => {},
+                }
+            }
+            let file_nodes: Vec<u64> = x_all(doc, "File")
+            stems = file_nodes.len()
+            for fi in 0..file_nodes.len() {
+                let path: str = x_attr(doc, file_nodes[fi], "path") ?? ""
+                match find_entry(entries, path) {
+                    .Some(ei) => {
+                        let d = entries[ei].data
+                        let is_wav: bool = d.len() >= 44u64 && d[0u64] == 82u8 && d[1u64] == 73u8 && d[2u64] == 70u8 && d[3u64] == 70u8
+                        if !is_wav {
+                            errors.push("File ${path}: not a WAV")
+                        }
+                    },
+                    .None => errors.push("File ${path}: missing from archive"),
+                }
+            }
+            tracks = track_ids.len()
+            clips = x_all(doc, "Clip").len()
+            notes = x_all(doc, "Note").len()
+            markers = x_all(doc, "Marker").len()
+            points = x_all(doc, "Points").len()
+        },
+        .None => {},
+    }
+    let entry_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..entries.len() {
+        let ob = std.json.object()
+        ob.push("name", .Str { value: entries[i].name.clone() })
+        ob.push("bytes", std.json.Value.from_u64(entries[i].data.len()))
+        entry_items.push(ob.finish())
+    }
+    let valid: bool = errors.len() == 0u64
+    let out = std.json.object()
+    out.push("valid", .Bool { value: valid })
+    out.push("errors", j_str_list(errors))
+    out.push("entries", .List { items: entry_items })
+    out.push("tracks", std.json.Value.from_u64(tracks))
+    out.push("clips", std.json.Value.from_u64(clips))
+    out.push("notes", std.json.Value.from_u64(notes))
+    out.push("markers", std.json.Value.from_u64(markers))
+    out.push("points", std.json.Value.from_u64(points))
+    out.push("stems", std.json.Value.from_u64(stems))
+    out.finish()
+}
+
+priv fn score_node_exists(sc: std.json.Value, kind: str, id: str) -> bool fails { Bad } {
+    if kind == "send" {
+        return true
+    }
+    let key: str = if kind == "bus" {
+        "buses"
+    } else if kind == "return" {
+        "returns"
+    } else if kind == "track" {
+        "tracks"
+    } else {
+        return false
+    }
+    let rows = list_field(sc, key, "score")?
+    for i in 0..rows.len() {
+        let rid: str = req_str_field(rows[i], "id", "${key}[${i}]")?
+        if rid == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn skipped_lane_ids(sc: std.json.Value) -> Vec<str> fails { Bad } {
+    let out: Vec<str> = []
+    let rows = list_field(sc, "automation", "score")?
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let label = "automation[${i}]"
+        let lid: str = opt_str_field(row, "id", label)? ?? ""
+        let has_target: bool = false
+        let kind: str = ""
+        let tid: str = ""
+        match get_opt(row, "target") {
+            .Some(tv) => if !tv.is_null() {
+                has_target = true
+                kind = opt_str_field(tv, "kind", "${label}.target")? ?? ""
+                tid = opt_str_field(tv, "id", "${label}.target")? ?? ""
+            },
+            .None => {},
+        }
+        if !has_target {
+            out.push(lid)
+        } else if kind != "send" && !score_node_exists(sc, kind, tid)? {
+            out.push(lid)
+        }
+    }
+    out
+}
+
+priv fn audio_clip_track_ids(sc: std.json.Value) -> Vec<str> fails { Bad } {
+    let out: Vec<str> = []
+    let rows = list_field(sc, "tracks", "score")?
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let has_audio: bool = false
+        match get_opt(row, "audioClips") {
+            .Some(av) => match av {
+                .List { items } => if items.len() > 0u64 {
+                    has_audio = true
+                },
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+            },
+            .None => {},
+        }
+        if has_audio {
+            out.push(req_str_field(row, "id", "tracks[${i}]")?)
+        }
+    }
+    out
+}
+
+priv fn verification_errors_text(v: std.json.Value) -> str {
+    let out: str = ""
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    out.push("; ")
+                }
+                match items.get(i).as_str() {
+                    .Some(s) => out.push(s),
+                    .None => {},
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+    }
+    if out.len() == 0u64 {
+        out.push("verification failed")
+    }
+    out
+}
+
+pub fn export(sc: std.json.Value, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> {
+    try {
+        .Ok(export_checked(sc, args)?)
+    } catch {
+        Bad { msg } => .Err(msg),
+    }
+}
+
+priv fn export_checked(sc: std.json.Value, args: std.json.Value) -> (Vec<u8>, std.json.Value) fails { Bad } {
+    let bytes: Vec<u8> = dawproject_bytes(sc, args)?
+    let verification: std.json.Value = verify(bytes.view_of())
+    let valid: bool = (verification.get("valid") ?? .Null).as_bool() ?? false
+    if !valid {
+        let errs: std.json.Value = verification.get("errors") ?? .Null
+        fail Bad { msg: "DAWPROJECT_UNVERIFIABLE: ${verification_errors_text(errs)}" }
+    }
+    let tm = match timing.parse(sc) {
+        .Ok(v) => v,
+        .Err(e) => fail Bad { msg: "INVALID_SCORE: ${e}" },
+    }
+    let tempo_points: u64 = timing.tempo_segments(tm).len()
+    let meter_points: u64 = timing.meter_segments(tm).len()
+    let skipped: Vec<str> = skipped_lane_ids(sc)?
+    let audio_clips: Vec<str> = audio_clip_track_ids(sc)?
+    let entry_names: [str; 2] = ["metadata.xml", "project.xml"]
+    let entry_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..2u64 {
+        entry_items.push(.Str { value: entry_names[i].clone() })
+    }
+    let out = std.json.object()
+    out.push("bytes", std.json.Value.from_u64(bytes.len()))
+    out.push("entries", .List { items: entry_items })
+    out.push("tracks", verification.get("tracks") ?? .Null)
+    out.push("clips", verification.get("clips") ?? .Null)
+    out.push("notes", verification.get("notes") ?? .Null)
+    out.push("markers", verification.get("markers") ?? .Null)
+    out.push("automationLanes", verification.get("points") ?? .Null)
+    out.push("tempoPoints", std.json.Value.from_u64(tempo_points))
+    out.push("meterPoints", std.json.Value.from_u64(meter_points))
+    out.push("stems", std.json.Value.from_u64(0u64))
+    out.push("skippedLanes", j_str_list(skipped))
+    out.push("audioClipTracks", j_str_list(audio_clips))
+    out.push("verification", verification)
+    (bytes, out.finish())
+}

@@ -172,3 +172,138 @@ test "native-dawproject-defaults-and-errors" {
     assert err_of(minimal, parse("{\"includeStems\":true}")).contains("STEMS_UNSUPPORTED")
     assert err_of(minimal, parse("{\"title\":5}")).contains("INVALID_ARGUMENT")
 }
+
+priv fn json_u64(v: std.json.Value, key: str) -> u64 {
+    (v.get(key) ?? .Null).as_u64() ?? 0u64
+}
+
+priv fn json_list_len(v: std.json.Value, key: str) -> u64 {
+    match v.get(key) ?? .Null {
+        .List { items } => items.len(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => 0u64,
+    }
+}
+
+priv fn json_list_str(v: std.json.Value, key: str, idx: u64) -> str {
+    match v.get(key) ?? .Null {
+        .List { items } => if idx < items.len() {
+            items.get(idx).clone().as_str() ?? ""
+        } else {
+            ""
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => "",
+    }
+}
+
+priv fn encode_entries(entries: Vec<nativezip.Entry>) -> Vec<u8> needs { std.test.Asserts } {
+    match nativezip.encode(entries) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            Vec.new()
+        }
+    }
+}
+
+test "native-dawproject-verify-notes-and-escaped-xml" {
+    let bytes = export(fixture_score(), fixture_args())
+    let v = packaging.verify(bytes.view_of())
+    assert (v.get("valid") ?? .Null).as_bool() == .Some(true)
+    assert json_list_len(v, "errors") == 0u64
+    assert json_u64(v, "tracks") == 5u64
+    assert json_u64(v, "clips") == 2u64
+    assert json_u64(v, "notes") == 6u64
+    assert json_u64(v, "markers") == 2u64
+    assert json_u64(v, "points") == 4u64
+    assert json_u64(v, "stems") == 0u64
+    assert json_list_len(v, "entries") == 2u64
+    let entries = entries_of(bytes)
+    let project = entry_text(entries, "project.xml")
+    assert project.contains("name=\"Lead &lt;1&gt; &amp; &quot;x&quot;\"")
+    assert project.contains("name=\"Bus &amp; &lt;A&gt;\"")
+    assert project.contains("<Note time=\"0\" duration=\"1\" channel=\"0\" key=\"72\" vel=\"0.787401575\" rel=\"0.5\"/>")
+    assert std.text.count(project, "<Note ") == 6u64
+}
+
+test "native-dawproject-export-summary-and-verification" {
+    let result = match packaging.export(fixture_score(), fixture_args()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            (Vec.new<u8>(), std.json.Value.Null)
+        }
+    }
+    let bytes = result.0
+    let summary = result.1
+    assert bytes.len() > 0u64
+    assert json_u64(summary, "bytes") == bytes.len()
+    assert json_list_len(summary, "entries") == 2u64
+    assert json_list_str(summary, "entries", 0u64) == "metadata.xml"
+    assert json_list_str(summary, "entries", 1u64) == "project.xml"
+    assert json_u64(summary, "tracks") == 5u64
+    assert json_u64(summary, "clips") == 2u64
+    assert json_u64(summary, "notes") == 6u64
+    assert json_u64(summary, "markers") == 2u64
+    assert json_u64(summary, "automationLanes") == 4u64
+    assert json_u64(summary, "tempoPoints") == 2u64
+    assert json_u64(summary, "meterPoints") == 2u64
+    assert json_u64(summary, "stems") == 0u64
+    assert json_list_len(summary, "skippedLanes") == 1u64
+    assert json_list_str(summary, "skippedLanes", 0u64) == "dev"
+    assert json_list_len(summary, "audioClipTracks") == 0u64
+    let verification: std.json.Value = summary.get("verification") ?? .Null
+    assert (verification.get("valid") ?? .Null).as_bool() == .Some(true)
+    assert json_u64(verification, "tracks") == 5u64
+    assert json_u64(verification, "clips") == 2u64
+    assert json_u64(verification, "notes") == 6u64
+    assert json_u64(verification, "markers") == 2u64
+    assert json_u64(verification, "points") == 4u64
+    assert json_u64(verification, "stems") == 0u64
+    assert json_list_len(verification, "errors") == 0u64
+    assert json_list_len(verification, "entries") == 2u64
+    let direct = packaging.verify(bytes.view_of())
+    assert std.json.encode(verification) == std.json.encode(direct)
+}
+
+test "native-dawproject-verify-rejects-corrupt-zip" {
+    let bytes = export(fixture_score(), fixture_args())
+    let bad: Vec<u8> = Vec.new()
+    bad.push_bytes(bytes.view_of())
+    bad.push_byte(0u8)
+    let v = packaging.verify(bad.view_of())
+    assert (v.get("valid") ?? .Null).as_bool() == .Some(false)
+    assert json_list_len(v, "errors") > 0u64
+    assert json_list_len(v, "entries") == 0u64
+    let truncated: Vec<u8> = Vec.new()
+    truncated.push_bytes(bytes.view_of()[0u64..16u64])
+    let vt = packaging.verify(truncated.view_of())
+    assert (vt.get("valid") ?? .Null).as_bool() == .Some(false)
+    assert json_list_len(vt, "errors") > 0u64
+    let bad_xml_entries: Vec<nativezip.Entry> = []
+    bad_xml_entries.push(nativezip.Entry { name: "metadata.xml", data: std.bytes.of_str("<MetaData/>") })
+    bad_xml_entries.push(nativezip.Entry { name: "project.xml", data: std.bytes.of_str("<Project><Transport></Project>") })
+    let bad_xml = encode_entries(bad_xml_entries)
+    let vx = packaging.verify(bad_xml.view_of())
+    assert (vx.get("valid") ?? .Null).as_bool() == .Some(false)
+    assert std.json.encode(vx).contains("project.xml: xml: mismatched </Project>")
+}
+
+test "native-dawproject-verify-rejects-missing-references" {
+    let meta = "<MetaData><Title>T</Title><Artist>A</Artist><Comment>C</Comment></MetaData>"
+    let project = "<Project version=\"1.0\"><Application name=\"Soundloop\" version=\"1.0\"/><Transport><Tempo id=\"t\" unit=\"bpm\" min=\"30\" max=\"300\" value=\"120\"/><TimeSignature id=\"ts\" numerator=\"4\" denominator=\"4\"/></Transport><Structure><Track id=\"tr\" name=\"T\" loaded=\"true\" contentType=\"notes\"><Channel id=\"ch\" role=\"regular\" audioChannels=\"2\" destination=\"missing\" solo=\"false\"><Send id=\"snd\" destination=\"ghostchan\" type=\"post\" unit=\"linear\" min=\"0\" max=\"4\" value=\"1\" name=\"s\"/><Mute value=\"false\"/><Pan id=\"pan\" unit=\"normalized\" min=\"0\" max=\"1\" value=\"0.5\"/><Volume id=\"vol\" unit=\"linear\" min=\"0\" max=\"4\" value=\"1\"/></Channel></Track><Track id=\"tr\" name=\"Dup\" loaded=\"true\" contentType=\"notes\"><Channel id=\"ch2\" role=\"regular\" audioChannels=\"2\" destination=\"ch\" solo=\"false\"/></Track><Track id=\"master\" name=\"Master\" loaded=\"true\" contentType=\"audio\"><Channel id=\"mc\" role=\"master\" audioChannels=\"2\" solo=\"false\"/></Track></Structure><Arrangement id=\"arr\"><TempoAutomation unit=\"bpm\" id=\"ta\"><RealPoint time=\"0\" value=\"120\" interpolation=\"hold\"/></TempoAutomation><TimeSignatureAutomation id=\"tsa\"><TimeSignaturePoint time=\"0\" numerator=\"4\" denominator=\"4\"/></TimeSignatureAutomation><Lanes timeUnit=\"beats\" id=\"alllanes\"><Lanes track=\"ghost\" id=\"l1\"><Clips id=\"cs\"><Clip time=\"0\" duration=\"1\" name=\"p\"><Notes id=\"ns\"><Note time=\"0\" duration=\"1\" channel=\"0\" key=\"60\" vel=\"1\" rel=\"0.5\"/></Notes></Clip></Clips><Points id=\"pts\" unit=\"normalized\"><Target parameter=\"missingparam\"/><RealPoint time=\"0\" value=\"0\" interpolation=\"linear\"/></Points></Lanes><Lanes track=\"tr\" id=\"l2\"><Clips id=\"cs2\"><Clip time=\"0\" duration=\"1\" name=\"p\"><Audio sampleRate=\"48000\" channels=\"2\" duration=\"1\"><File path=\"audio/x.wav\"/></Audio></Clip></Clips></Lanes></Lanes></Arrangement></Project>"
+    let entries: Vec<nativezip.Entry> = []
+    entries.push(nativezip.Entry { name: "metadata.xml", data: std.bytes.of_str(meta) })
+    entries.push(nativezip.Entry { name: "project.xml", data: std.bytes.of_str(project) })
+    let archive = encode_entries(entries)
+    let v = packaging.verify(archive.view_of())
+    assert (v.get("valid") ?? .Null).as_bool() == .Some(false)
+    let encoded = std.json.encode(v)
+    assert encoded.contains("duplicate id tr")
+    assert encoded.contains("Channel ch: unknown destination missing")
+    assert encoded.contains("Send snd: unknown destination")
+    assert encoded.contains("Lanes: unknown track ghost")
+    assert encoded.contains("Target: unknown parameter missingparam")
+    assert encoded.contains("File audio/x.wav: missing from archive")
+    assert json_u64(v, "stems") == 1u64
+    assert json_u64(v, "notes") == 1u64
+}
