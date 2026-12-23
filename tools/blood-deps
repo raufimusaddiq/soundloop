@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ps=02a954549d25e0fe9feaaa66fe1cdd1566300155
+bl=2d107f137191b2c89b36998034017627a48fbf34
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/soundloop/sources
+export GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
+
+die() { printf 'blood-deps: %s\n' "$*" >&2; exit 1; }
+
+mode=stage
+case ${1:-} in
+  --check) mode=check; shift ;;
+  --fetch) mode=fetch; shift ;;
+  --help|-h) echo 'Usage: tools/blood-deps [--fetch | --check] [PSYCHOSCRIPT_REPO BLOOD_REPO]'; exit 0 ;;
+esac
+[[ $# == 0 || $# == 2 ]] || die 'supply both Git repositories, or use --fetch to populate the cache'
+ps_repo=${1:-${BLOOD_DEPS_PSYCHOSCRIPT_REPO:-$cache/psychoscript.git}}
+bl_repo=${2:-${BLOOD_DEPS_BLOOD_REPO:-$cache/blood.git}}
+
+source_repo() {
+  local name=$1 repo=$2 commit=$3
+  if ! git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null; then
+    [[ $mode == fetch && $repo == "$cache/$name.git" ]] ||
+      die "missing pinned $name commit; use --fetch or supply an offline repository"
+    if [[ ! -e $repo ]]; then git init --quiet --bare "$repo"; fi
+    git -C "$repo" fetch --quiet --no-tags --depth=1 "https://github.com/anomalyco/$name.git" "$commit"
+  fi
+  [[ $(git -C "$repo" rev-parse --verify "$commit^{commit}") == "$commit" ]] || die "invalid $name commit"
+}
+
+source_repo psychoscript "$ps_repo" "$ps"
+source_repo blood "$bl_repo" "$bl"
+
+vendor=blood/vendor
+[[ -d blood && ! -L blood && ! -L $vendor ]] || die 'expected a real blood/ directory'
+[[ -z $(git ls-files -- "$vendor") ]] || die 'no tracked files permitted under blood/vendor'
+stage=$(mktemp -d blood/.vendor.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage/out/psychoscript"
+git -C "$ps_repo" archive "$ps" blood/psychoscript/package.blood blood/psychoscript/src |
+  tar -xf - -C "$stage/out/psychoscript" --strip-components=2
+git -C "$ps_repo" show "$ps:LICENSE" > "$stage/out/psychoscript/LICENSE"
+git -C "$bl_repo" archive "$bl" pkg/regex pkg/verify | tar -xf - -C "$stage/out" --strip-components=1
+for pkg in regex verify; do git -C "$bl_repo" show "$bl:LICENSE" > "$stage/out/$pkg/LICENSE"; done
+
+if [[ -e $vendor ]]; then
+  [[ -d $vendor ]] || die 'unexpected vendor path'
+  [[ -z $(find "$vendor" ! -type f ! -type d -print -quit) ]] || die 'non-regular file in vendor tree'
+  diff -qr "$stage/out" "$vendor" || die 'vendor differs from pinned upstream; refusing to overwrite'
+elif [[ $mode == check ]]; then
+  die 'dependencies have not been staged'
+else
+  mv "$stage/out" "$vendor"
+fi
+printf 'Verified PsychoScript %.12s and Blood %.12s\n' "$ps" "$bl"

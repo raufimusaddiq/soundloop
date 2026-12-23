@@ -90,6 +90,50 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Vendored Blood sources
+
+`tools/blood-deps` stages the native rewrite's third-party Blood packages into
+the ignored `blood/vendor/` directory with `git archive`; no npm or Rust build
+is involved. Use `tools/blood-deps --fetch` once, then `tools/blood-deps --check` offline.
+Local Git repositories can also be supplied as positional arguments in the
+order PsychoScript, Blood. The script compares staged files to the two pinned
+commits and refuses to overwrite changed or extra files.
+
+| Staged path | Upstream repository and commit | Upstream path | Git object |
+| --- | --- | --- | --- |
+| `blood/vendor/psychoscript/src` | [anomalyco/psychoscript `02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/tree/02a954549d25e0fe9feaaa66fe1cdd1566300155) | `blood/psychoscript/src` | tree `7db376474200e9414c8fe3cb35c36c0aefd713cd` |
+| `blood/vendor/psychoscript/package.blood` | same | `blood/psychoscript/package.blood` | blob `a5d2cca25e09b9a5eef96c026e5274cb234bc488` |
+| `blood/vendor/regex` | [anomalyco/blood `2d107f137191b2c89b36998034017627a48fbf34`](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34) | `pkg/regex` | tree `c87643b4f2772dbf4c928a82b9e4355684978153` |
+| `blood/vendor/verify` | same | `pkg/verify` | tree `8a8cd1ef41d54563e61b5dd858da4a4bfaa32afd` |
+
+Both upstream repositories license these files under MIT (Copyright (c) 2026
+Anomaly) via the same `LICENSE` blob
+`66aed1269d38e8aa2c090fbe20c52775e0fa9b32`. The script copies that unmodified
+`LICENSE` into each staged directory. Only the pure sources are staged; FFI,
+host, and CLI packages are excluded.
+
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## Verifying the native sources
 
 To check the pinned content, compare the following Git object ID with the table
