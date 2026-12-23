@@ -1,0 +1,1807 @@
+namespace voices
+
+const FLUSH: f64 = 1e-25
+const TWO_PI: f64 = 6.28318530717958647692
+const U32_MASK: u64 = 0xffffffff
+
+priv const S_FRAME: u64 = 0
+priv const S_ORDER: u64 = 1
+priv const S_STEALS: u64 = 2
+priv const S_NOISE: u64 = 3
+priv const S_LAST_HZ: u64 = 4
+priv const S_NEXT_SEED: u64 = 5
+priv const S_EXPR_V: u64 = 6
+priv const S_MOD_V: u64 = 7
+priv const S_SUS_ON: u64 = 8
+priv const S_BEND_V: u64 = 9
+priv const S_DC_L: u64 = 10
+priv const S_DC_R: u64 = 11
+priv const S_DC_FROM: u64 = 12
+priv const S_DC_HAS: u64 = 13
+priv const S_DC_DECAY: u64 = 14
+priv const S_LEN: u64 = 16
+
+priv const PS_WAVE: u64 = 0
+priv const PS_CUTOFF: u64 = 1
+priv const PS_RES: u64 = 2
+priv const PS_FMODE: u64 = 3
+priv const PS_DRIVE_DB: u64 = 4
+priv const PS_OVERSAMPLE: u64 = 5
+priv const PS_ATTACK: u64 = 6
+priv const PS_DECAY: u64 = 7
+priv const PS_SUSTAIN: u64 = 8
+priv const PS_RELEASE: u64 = 9
+priv const PS_GLIDE_MS: u64 = 10
+priv const PS_OSC2_WAVE: u64 = 11
+priv const PS_OSC2_DETUNE: u64 = 12
+priv const PS_OSC2_LEVEL: u64 = 13
+priv const PS_UNISON: u64 = 14
+priv const PS_UNI_DETUNE: u64 = 15
+priv const PS_UNI_SPREAD: u64 = 16
+priv const PS_UNI_SEED: u64 = 17
+priv const PS_SUB: u64 = 18
+priv const PS_NOISE: u64 = 19
+priv const PS_PW: u64 = 20
+priv const PS_FENV_AMT: u64 = 21
+priv const PS_FATTACK: u64 = 22
+priv const PS_FDECAY: u64 = 23
+priv const PS_FSUS: u64 = 24
+priv const PS_FRELEASE: u64 = 25
+priv const PS_LFO_DIV: u64 = 26
+priv const PS_LFO_VAL: u64 = 27
+priv const PS_LFO_SHAPE: u64 = 28
+priv const PS_LFO_DEST: u64 = 29
+priv const PS_LFO_AMT: u64 = 30
+priv const PS_LFO2_DIV: u64 = 31
+priv const PS_LFO2_VAL: u64 = 32
+priv const PS_LFO2_SHAPE: u64 = 33
+priv const PS_LFO2_DEST: u64 = 34
+priv const PS_LFO2_DEPTH: u64 = 35
+priv const PS_MOD: u64 = 36
+priv const PS_VEL_CUTOFF: u64 = 48
+priv const PS_PENV_AMT: u64 = 49
+priv const PS_PENV_DECAY: u64 = 50
+priv const PS_MAX_VOICES: u64 = 51
+priv const PS_LEN: u64 = 52
+
+priv const PD_PITCH_HZ: u64 = 0
+priv const PD_PITCH_DECAY: u64 = 1
+priv const PD_BODY_DECAY: u64 = 2
+priv const PD_NOISE: u64 = 3
+priv const PD_NOISE_DECAY: u64 = 4
+priv const PD_TONE_HZ: u64 = 5
+priv const PD_MODE: u64 = 6
+priv const PD_VEL_PITCH: u64 = 7
+priv const PD_VEL_DECAY: u64 = 8
+priv const PD_MAX_VOICES: u64 = 9
+priv const PD_LEN: u64 = 10
+
+priv const V_START: u64 = 0
+priv const V_AGE: u64 = 1
+priv const V_LIFE: u64 = 2
+priv const V_DUR: u64 = 3
+priv const V_AMP: u64 = 4
+priv const V_VELNOR: u64 = 5
+priv const V_F0: u64 = 6
+priv const V_FG: u64 = 7
+priv const V_TAU: u64 = 8
+priv const V_AF: u64 = 9
+priv const V_DF: u64 = 10
+priv const V_SUS: u64 = 11
+priv const V_RF: u64 = 12
+priv const V_FA: u64 = 13
+priv const V_FD: u64 = 14
+priv const V_FSUS: u64 = 15
+priv const V_FR: u64 = 16
+priv const V_PHSUB: u64 = 17
+priv const V_LFO_PH: u64 = 18
+priv const V_LFO_HOLD: u64 = 19
+priv const V_LFO_SEED: u64 = 20
+priv const V_LFO2_PH: u64 = 21
+priv const V_LFO2_HOLD: u64 = 22
+priv const V_LFO2_SEED: u64 = 23
+priv const V_LAST_CUT: u64 = 24
+priv const V_LAST_Q: u64 = 25
+priv const V_LAST_STAGE: u64 = 26
+priv const V_LAST_LP24: u64 = 27
+priv const V_CUT_SM: u64 = 28
+priv const V_Q_SM: u64 = 32
+priv const V_VEL_FACTOR: u64 = 36
+priv const V_TUNE: u64 = 37
+priv const V_GL: u64 = 38
+priv const V_GR: u64 = 39
+priv const V_MOD_PH: u64 = 40
+priv const V_BORN: u64 = 41
+priv const V_ORDER: u64 = 42
+priv const V_LEVEL: u64 = 43
+priv const V_RELEASING: u64 = 44
+priv const V_LAST_L: u64 = 45
+priv const V_LAST_R: u64 = 46
+priv const V_BEND_ACT: u64 = 47
+priv const V_BEND_FROM: u64 = 48
+priv const V_BEND_TO: u64 = 49
+priv const V_BEND_START: u64 = 50
+priv const V_BEND_FRAMES: u64 = 51
+priv const V_EXPR_ACT: u64 = 52
+priv const V_EXPR_FROM: u64 = 53
+priv const V_EXPR_TO: u64 = 54
+priv const V_EXPR_START: u64 = 55
+priv const V_EXPR_FRAMES: u64 = 56
+priv const V_HB_ACTIVE: u64 = 57
+priv const V_HB_WARM: u64 = 58
+priv const V_HB_FADE: u64 = 59
+priv const V_HB_HW: u64 = 60
+priv const V_HB_HN: u64 = 61
+priv const V_UNISON: u64 = 62
+priv const V_DET: u64 = 66
+priv const V_PANL: u64 = 73
+priv const V_PANR: u64 = 80
+priv const V_PH1: u64 = 87
+priv const V_PH2: u64 = 94
+priv const V_FILT_L: u64 = 102
+priv const V_FILT_R: u64 = 111
+priv const V_FILT2_L: u64 = 120
+priv const V_FILT2_R: u64 = 129
+priv const V_UP_L: u64 = 138
+priv const V_UP_L_W: u64 = 202
+priv const V_UP_R: u64 = 203
+priv const V_UP_R_W: u64 = 267
+priv const V_DN_L: u64 = 268
+priv const V_DN_L_W: u64 = 396
+priv const V_DN_R: u64 = 397
+priv const V_DN_R_W: u64 = 525
+priv const V_HIST_L: u64 = 526
+priv const V_HIST_R: u64 = 590
+priv const V_STRIDE: u64 = 656
+
+priv const D_START: u64 = 0
+priv const D_AGE: u64 = 1
+priv const D_LIFE: u64 = 2
+priv const D_F0: u64 = 3
+priv const D_AMP: u64 = 4
+priv const D_PH: u64 = 5
+priv const D_MODE: u64 = 6
+priv const D_TONE_ON: u64 = 7
+priv const D_VELNOR: u64 = 8
+priv const D_SEED: u64 = 9
+priv const D_BORN: u64 = 10
+priv const D_ORDER: u64 = 11
+priv const D_LEVEL: u64 = 12
+priv const D_LAST_L: u64 = 13
+priv const D_LAST_R: u64 = 14
+priv const D_RELEASING: u64 = 15
+priv const D_BEND_ACT: u64 = 16
+priv const D_BEND_FROM: u64 = 17
+priv const D_BEND_TO: u64 = 18
+priv const D_BEND_START: u64 = 19
+priv const D_BEND_FRAMES: u64 = 20
+priv const D_EXPR_ACT: u64 = 21
+priv const D_EXPR_FROM: u64 = 22
+priv const D_EXPR_TO: u64 = 23
+priv const D_EXPR_START: u64 = 24
+priv const D_EXPR_FRAMES: u64 = 25
+priv const D_PHASES: u64 = 26
+priv const D_TONE: u64 = 32
+priv const D_STRIDE: u64 = 44
+
+@derive(Copy)
+priv struct Ramp {
+    active: bool
+    from: f64
+    to: f64
+    start: f64
+    frames: f64
+}
+
+priv fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn absf(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn dbv(v: f64) -> f64 {
+    std.f64.pow(10.0, v / 20.0)
+}
+
+priv fn fract(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+priv fn js_round(x: f64) -> f64 {
+    let f = std.f64.floor(x)
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+priv fn flushv(v: f64) -> f64 {
+    if absf(v) < FLUSH { 0.0 } else { v }
+}
+
+priv fn num_of(params: std.json.Value, key: str, def: f64) -> f64 {
+    let .Some(v) = params.get_view(key) else { return def }
+    v.as_f64() ?? def
+}
+
+priv fn resolve_num(params: std.json.Value, key: str, def: f64, lo: f64, hi: f64) -> f64 {
+    let x = num_of(params, key, def)
+    if !std.f64.is_finite(x) || x < lo || x > hi { def } else { x }
+}
+
+priv fn resolve_choice(params: std.json.Value, key: str, choices: [str], def_idx: u64) -> u64 {
+    let .Some(v) = params.get_view(key) else { return def_idx }
+    let .Some(s) = v.as_str_view() else { return def_idx }
+    for i in 0..choices.len() {
+        if s == choices[i] { return i }
+    }
+    def_idx
+}
+
+priv fn note_hz(pitch: u8) -> f64 {
+    let p = clampf(pitch.to_f64(), 0.0, 127.0)
+    440.0 * std.f64.pow(2.0, (p - 69.0) / 12.0)
+}
+
+priv fn parse_div_quarters(input: str) -> Option<f64> {
+    let t_in = std.text.trim(input)
+    let t = t_in.clone()
+    let n = t.len
+    if n == 0 { return .None }
+    let end_num = n
+    let last = t.byte(n - 1)
+    if last == '.' || last == 't' { end_num = n - 1 }
+    if end_num == 0 { return .None }
+    let slash: u64 = end_num
+    let k: u64 = 0
+    while k < end_num {
+        let b = t.byte(k)
+        if b == '/' {
+            if slash != end_num { return .None }
+            slash = k
+        } else if b < '0' || b > '9' {
+            return .None
+        }
+        k += 1
+    }
+    if slash == end_num || slash == 0 || slash + 1 >= end_num { return .None }
+    let v1: u64 = 0
+    k = 0
+    while k < slash {
+        let d = t.byte(k) - '0'
+        if v1 > (9_007_199_254_740_991u64 - d.to_u64()) / 10u64 { return .None }
+        v1 = v1 * 10u64 + d.to_u64()
+        k += 1
+    }
+    let v2: u64 = 0
+    let tail: u64 = slash + 1
+    while tail < end_num {
+        let b = t.byte(tail)
+        let d = b - '0'
+        if v2 > (9_007_199_254_740_991u64 - d.to_u64()) / 10u64 { return .None }
+        v2 = v2 * 10u64 + d.to_u64()
+        tail += 1
+    }
+    if v1 == 0 || v2 == 0 { return .None }
+    let q = (4.0 * v1.to_f64()) / v2.to_f64()
+    if end_num < n {
+        if last == '.' { q *= 1.5 } else { q *= 2.0 / 3.0 }
+    }
+    if !std.f64.is_finite(q) || q <= 0.0 { return .None }
+    .Some(q)
+}
+
+priv fn resolve_rate_param(params: std.json.Value, key: str) -> (f64, f64) {
+    let .Some(v) = params.get_view(key) else { return (0.0, 5.0) }
+    let n = v.as_f64()
+    if n is .Some(x) {
+        if std.f64.is_finite(x) && x >= 0.05 && x <= 40.0 { return (0.0, x) }
+        return (0.0, 5.0)
+    }
+    let s = v.as_str_view()
+    if s is .Some(t) {
+        let p = parse_div_quarters(t)
+        if p is .Some(q) { return (1.0, q) }
+    }
+    (0.0, 5.0)
+}
+
+priv fn ramp_value(r: Ramp, age: f64) -> f64 {
+    let x = (age - r.start) / r.frames
+    let t = clampf(x, 0.0, 1.0)
+    r.from + t * (r.to - r.from)
+}
+
+priv fn ramp_tuning(r: Ramp, age: f64) -> f64 {
+    if !r.active { 1.0 } else { std.f64.pow(2.0, ramp_value(r, age) / 1200.0) }
+}
+
+priv fn ramp_expr(r: Ramp, age: f64) -> f64 {
+    if !r.active { 1.0 } else { ramp_value(r, age) }
+}
+
+priv fn parse_ramp(v: std.json.Value, label: str) -> Result<Ramp, str> {
+    match v {
+        .Null => .Ok(Ramp { active: false, from: 0.0, to: 0.0, start: 0.0, frames: 1.0 }),
+        .Number { .. } => {
+            let x = v.as_f64() ?? std.f64.NAN
+            if !std.f64.is_finite(x) { return .Err("voices.process: note ${label} must be finite") }
+            .Ok(Ramp { active: true, from: x, to: x, start: 0.0, frames: 1.0 })
+        },
+        .Object { .. } => {
+            let from = 0.0
+            let to = 0.0
+            let start = 0.0
+            let frames = 1.0
+            if v.get_view("from") is .Some(f) {
+                from = f.as_f64() ?? std.f64.NAN
+            }
+            if v.get_view("to") is .Some(t) {
+                to = t.as_f64() ?? std.f64.NAN
+            } else {
+                to = from
+            }
+            if v.get_view("start") is .Some(s) {
+                start = s.as_f64() ?? std.f64.NAN
+            }
+            if v.get_view("frames") is .Some(fr) {
+                frames = fr.as_f64() ?? std.f64.NAN
+            }
+            if !std.f64.is_finite(from) || !std.f64.is_finite(to) ||
+                !std.f64.is_finite(start) || !std.f64.is_finite(frames) ||
+                frames <= 0.0 {
+                return .Err("voices.process: note ${label} ramp must have finite values and positive frames")
+            }
+            .Ok(Ramp { active: true, from: from, to: to, start: start, frames: frames })
+        },
+        .Bool { .. } | .Str { .. } | .List { .. } => .Err("voices.process: note ${label} must be a number, ramp object or null"),
+    }
+}
+
+priv fn sm_snap(mut st: Vec<f64>, o: u64, v: f64) {
+    st[o] = v
+    st[o + 1] = v
+    st[o + 2] = 0.0
+    st[o + 3] = 0.0
+}
+
+priv fn sm_set_target(mut st: Vec<f64>, o: u64, v: f64, frames: u64) {
+    if frames == 0 {
+        sm_snap(mut st, o, v)
+        return
+    }
+    if v == st[o + 1] { return }
+    if v == st[o] {
+        sm_snap(mut st, o, v)
+        return
+    }
+    let n = frames.to_f64()
+    st[o + 1] = v
+    st[o + 3] = n
+    st[o + 2] = (v - st[o]) / n
+}
+
+priv fn sm_next(mut st: Vec<f64>, o: u64) -> f64 {
+    let rem = st[o + 3]
+    if rem > 0.0 {
+        let next = st[o] + st[o + 2]
+        let left = rem - 1.0
+        if left <= 0.0 {
+            st[o] = st[o + 1]
+            st[o + 3] = 0.0
+            st[o]
+        } else {
+            st[o] = next
+            st[o + 3] = left
+            next
+        }
+    } else {
+        st[o]
+    }
+}
+
+priv fn smooth_frames(rate: u64) -> u64 {
+    let n = js_round(5.0 * rate.to_f64() / 1000.0)
+    if n < 1.0 { 1 } else { n.to_u64() }
+}
+
+priv fn biq_design(typ: u64, hz: f64, q: f64, gain_db: f64, sr: f64, mut out: Vec<f64>, o: u64) {
+    let w = TWO_PI * clampf(hz, 10.0, sr * 0.49) / sr
+    let c = std.f64.cos(w)
+    let al = std.f64.sin(w) / (2.0 * std.f64.max(q, 0.05))
+    if typ == 1 {
+        let b0 = (1.0 + c) / 2.0
+        let b1 = -(1.0 + c)
+        let a0 = 1.0 + al
+        out[o] = b0 / a0
+        out[o + 1] = b1 / a0
+        out[o + 2] = b0 / a0
+        out[o + 3] = (-2.0 * c) / a0
+        out[o + 4] = (1.0 - al) / a0
+        return
+    }
+    if typ == 0 {
+        let b0 = (1.0 - c) / 2.0
+        let b1 = 1.0 - c
+        let a0 = 1.0 + al
+        out[o] = b0 / a0
+        out[o + 1] = b1 / a0
+        out[o + 2] = b0 / a0
+        out[o + 3] = (-2.0 * c) / a0
+        out[o + 4] = (1.0 - al) / a0
+        return
+    }
+    if typ == 2 {
+        let a0 = 1.0 + al
+        out[o] = al / a0
+        out[o + 1] = 0.0
+        out[o + 2] = -al / a0
+        out[o + 3] = (-2.0 * c) / a0
+        out[o + 4] = (1.0 - al) / a0
+        return
+    }
+    if typ == 3 {
+        let a0 = 1.0 + al
+        out[o] = 1.0 / a0
+        out[o + 1] = (-2.0 * c) / a0
+        out[o + 2] = 1.0 / a0
+        out[o + 3] = (-2.0 * c) / a0
+        out[o + 4] = (1.0 - al) / a0
+        return
+    }
+    if typ == 5 || typ == 6 {
+        let A = dbv(gain_db)
+        let As = std.f64.sqrt(A)
+        let sq = std.f64.sqrt(As)
+        let t = 2.0 * sq * al
+        if typ == 5 {
+            let b0 = As * ((As + 1.0) - (As - 1.0) * c + t)
+            let b1 = 2.0 * As * ((As - 1.0) - (As + 1.0) * c)
+            let b2 = As * ((As + 1.0) - (As - 1.0) * c - t)
+            let a0 = (As + 1.0) + (As - 1.0) * c + t
+            let a1 = -2.0 * ((As - 1.0) + (As + 1.0) * c)
+            let a2 = (As + 1.0) + (As - 1.0) * c - t
+            out[o] = b0 / a0
+            out[o + 1] = b1 / a0
+            out[o + 2] = b2 / a0
+            out[o + 3] = a1 / a0
+            out[o + 4] = a2 / a0
+        } else {
+            let b0 = As * ((As + 1.0) + (As - 1.0) * c + t)
+            let b1 = -2.0 * As * ((As - 1.0) + (As + 1.0) * c)
+            let b2 = As * ((As + 1.0) + (As - 1.0) * c - t)
+            let a0 = (As + 1.0) - (As - 1.0) * c + t
+            let a1 = 2.0 * ((As - 1.0) - (As + 1.0) * c)
+            let a2 = (As + 1.0) - (As - 1.0) * c - t
+            out[o] = b0 / a0
+            out[o + 1] = b1 / a0
+            out[o + 2] = b2 / a0
+            out[o + 3] = a1 / a0
+            out[o + 4] = a2 / a0
+        }
+        return
+    }
+    let A = std.f64.pow(10.0, gain_db / 40.0)
+    let b0 = 1.0 + al * A
+    let b1 = -2.0 * c
+    let b2 = 1.0 - al * A
+    let a0 = 1.0 + al / A
+    out[o] = b0 / a0
+    out[o + 1] = b1 / a0
+    out[o + 2] = b2 / a0
+    out[o + 3] = (-2.0 * c) / a0
+    out[o + 4] = (1.0 - al / A) / a0
+}
+
+priv fn biq_set(mut st: Vec<f64>, o: u64, typ: u64, hz: f64, q: f64, gain_db: f64, sr: f64) {
+    biq_design(typ, hz, q, gain_db, sr, mut st, o)
+}
+
+priv fn biq_copy_coeffs(mut st: Vec<f64>, dst: u64, src: u64) {
+    st[dst] = st[src]
+    st[dst + 1] = st[src + 1]
+    st[dst + 2] = st[src + 2]
+    st[dst + 3] = st[src + 3]
+    st[dst + 4] = st[src + 4]
+}
+
+priv fn biq_run(mut st: Vec<f64>, o: u64, x: f64) -> f64 {
+    let y = st[o] * x + st[o + 1] * st[o + 5] + st[o + 2] * st[o + 6] - st[o + 3] * st[o + 7] - st[o + 4] * st[o + 8]
+    st[o + 6] = st[o + 5]
+    st[o + 5] = x
+    st[o + 8] = st[o + 7]
+    st[o + 7] = y
+    y
+}
+
+priv fn biq_flush(mut st: Vec<f64>, o: u64) {
+    st[o + 5] = flushv(st[o + 5])
+    st[o + 6] = flushv(st[o + 6])
+    st[o + 7] = flushv(st[o + 7])
+    st[o + 8] = flushv(st[o + 8])
+}
+
+priv fn drive_sat(x: f64, drive: f64, norm: f64, drive_db: f64) -> f64 {
+    if !(drive_db > 0.0) { return x }
+    let y = std.f64.tanh(x * drive) / norm
+    if drive_db >= 3.0 { return y }
+    let t = drive_db / 3.0
+    x + (y - x) * (t * t * (3.0 - 2.0 * t))
+}
+
+priv fn i0_series(x: f64) -> f64 {
+    let s = 1.0
+    let t = 1.0
+    let k: u64 = 1
+    while k < 40 {
+        let q = x / (2.0 * k.to_f64())
+        t *= q * q
+        s += t
+        k += 1
+    }
+    s
+}
+
+priv fn hb_make_coeffs() -> Vec<f64> {
+    let c = Vec.with_capacity<f64>(12)
+    for _ in 0..12 { c.push(0.0) }
+    let beta = 7.0
+    let i0b = i0_series(beta)
+    let sum = 0.0
+    for j in 0..12 {
+        let nn = 2 * j + 1
+        let ratio = nn.to_f64() / 24.0
+        let v = 1.0 - ratio * ratio
+        let inner = std.f64.sqrt(if v < 0.0 { 0.0 } else { v })
+        let sign = if nn % 4 == 1 { 1.0 } else { -1.0 }
+        let val = (sign / (std.f64.PI * nn.to_f64())) * (i0_series(beta * inner) / i0b)
+        c[j] = val
+        sum += val
+    }
+    let scale = 0.25 / sum
+    for j in 0..12 {
+        c[j] = c[j] * scale
+    }
+    c
+}
+
+priv fn hb_up_push(mut st: Vec<f64>, h_off: u64, w_off: u64, x: f64, coeff: Vec<f64>) -> (f64, f64) {
+    let w = (st[w_off].to_u64() + 1) & 63
+    st[w_off] = w.to_f64()
+    st[h_off + w] = x
+    let acc = 0.0
+    let j: u64 = 0
+    while j < 12 {
+        let i1 = (w + 116 - j) & 63
+        let i2 = (w + j + 53) & 63
+        acc += coeff[j] * (st[h_off + i1] + st[h_off + i2])
+        j += 1
+    }
+    let o0 = st[h_off + ((w + 52) & 63)]
+    (o0, 2.0 * acc)
+}
+
+priv fn hb_down_push(mut st: Vec<f64>, h_off: u64, w_off: u64, a: f64, b: f64, coeff: Vec<f64>) -> f64 {
+    let w = (st[w_off].to_u64() + 1) & 127
+    st[w_off] = w.to_f64()
+    st[h_off + w] = a
+    w = (w + 1) & 127
+    st[w_off] = w.to_f64()
+    st[h_off + w] = b
+    let acc = 0.0
+    let j: u64 = 0
+    while j < 12 {
+        let i1 = (w + 102 - 2 * j) & 127
+        let i2 = (w + 104 + 2 * j) & 127
+        acc += coeff[j] * (st[h_off + i1] + st[h_off + i2])
+        j += 1
+    }
+    0.5 * st[h_off + ((w + 103) & 127)] + acc
+}
+
+priv fn hb_flush_vec(mut st: Vec<f64>, o: u64, n: u64) {
+    for i in 0..n {
+        st[o + i] = flushv(st[o + i])
+    }
+}
+
+pub struct Device {
+    priv kind: u8
+    priv rate: u64
+    priv p: Vec<f64>
+    priv st: Vec<f64>
+    priv v: Vec<f64>
+    priv hb: Vec<f64>
+    priv srt: Vec<u64>
+    priv evs: Vec<u64>
+    priv ex: Vec<f64>
+    priv mo: Vec<f64>
+    priv be: Vec<f64>
+    priv su: Vec<f64>
+}
+
+pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    if rate == 0 { return .Err("voices.open: sample rate must be positive") }
+    let k = if kind == "stock.synth" { 1u8 } else if kind == "stock.drum" { 2u8 } else { 0u8 }
+    if k == 0 { return .Err("voices.open: unsupported device kind ${kind}") }
+    let params_ok = params.is_null() || params.is_object()
+    if !params_ok { return .Err("voices.open: params must be an object or null") }
+    let p = Vec.new<f64>()
+    let st = Vec.with_capacity<f64>(S_LEN)
+    for _ in 0..S_LEN { st.push(0.0) }
+    let hb = hb_make_coeffs()
+    if k == 1 {
+        p.reserve(PS_LEN)
+        p.push(resolve_choice(params, "waveform", ["sine", "saw", "square", "triangle", "pulse"], 0).to_f64())
+        p.push(resolve_num(params, "cutoffHz", 4000.0, 20.0, 20000.0))
+        p.push(resolve_num(params, "resonance", 0.2, 0.0, 1.5))
+        p.push(resolve_choice(params, "filterMode", ["lp", "hp", "bp", "lp24"], 0).to_f64())
+        p.push(resolve_num(params, "filterDriveDb", 0.0, 0.0, 24.0))
+        p.push(resolve_num(params, "filterOversample", 2.0, 1.0, 2.0))
+        p.push(resolve_num(params, "attackS", 0.01, 0.0, 5.0))
+        p.push(resolve_num(params, "decayS", 0.1, 0.0, 5.0))
+        p.push(resolve_num(params, "sustain", 0.7, 0.0, 1.0))
+        p.push(resolve_num(params, "releaseS", 0.3, 0.0, 10.0))
+        p.push(resolve_num(params, "glideMs", 0.0, 0.0, 500.0))
+        p.push(resolve_choice(params, "osc2Wave", ["off", "sine", "saw", "square", "triangle", "pulse"], 0).to_f64())
+        p.push(resolve_num(params, "osc2DetuneCents", 0.0, -2400.0, 2400.0))
+        p.push(resolve_num(params, "osc2Level", 0.0, 0.0, 1.0))
+        p.push(resolve_num(params, "unisonVoices", 1.0, 1.0, 7.0))
+        p.push(resolve_num(params, "unisonDetuneCents", 12.0, 0.0, 100.0))
+        p.push(resolve_num(params, "unisonSpread", 0.0, 0.0, 1.0))
+        p.push(resolve_num(params, "unisonPhaseSeed", 0.0, 0.0, 1000.0))
+        p.push(resolve_num(params, "subLevel", 0.0, 0.0, 1.0))
+        p.push(resolve_num(params, "noiseLevel", 0.0, 0.0, 1.0))
+        p.push(resolve_num(params, "pulseWidth", 0.5, 0.05, 0.95))
+        p.push(resolve_num(params, "filterEnvAmount", 0.0, -8000.0, 16000.0))
+        p.push(resolve_num(params, "filterAttackS", 0.0, 0.0, 5.0))
+        p.push(resolve_num(params, "filterDecayS", 0.1, 0.0, 5.0))
+        p.push(resolve_num(params, "filterSustain", 0.0, 0.0, 1.0))
+        p.push(resolve_num(params, "filterReleaseS", 0.2, 0.0, 10.0))
+        let r1 = resolve_rate_param(params, "lfoRate")
+        p.push(r1.0)
+        p.push(r1.1)
+        p.push(resolve_choice(params, "lfoShape", ["sine", "tri", "square", "s&h"], 0).to_f64())
+        p.push(resolve_choice(params, "lfoDest", ["off", "pitch", "cutoff", "amp", "pulseWidth"], 0).to_f64())
+        p.push(resolve_num(params, "lfoAmount", 0.0, 0.0, 4800.0))
+        let r2 = resolve_rate_param(params, "lfo2Rate")
+        p.push(r2.0)
+        p.push(r2.1)
+        p.push(resolve_choice(params, "lfo2Shape", ["sine", "tri", "square", "s&h"], 0).to_f64())
+        p.push(resolve_choice(params, "lfo2Dest", ["off", "pitch", "cutoff", "amp", "pulseWidth"], 0).to_f64())
+        p.push(resolve_num(params, "lfo2Depth", 0.0, 0.0, 4800.0))
+        for m in 1..=4 {
+            let sk = "mod${m}Src"
+            let dk = "mod${m}Dst"
+            p.push(resolve_choice(params, sk, ["none", "lfo1", "lfo2", "env", "velocity", "pressure", "brightness", "modWheel"], 0).to_f64())
+            p.push(resolve_choice(params, dk, ["none", "cutoff", "resonance", "amp", "pitch", "pan", "pulseWidth", "lfo1Depth"], 0).to_f64())
+            p.push(resolve_num(params, "mod${m}Amt", 0.0, -1.0, 1.0))
+        }
+        p.push(resolve_num(params, "velCutoff", 0.0, 0.0, 4800.0))
+        p.push(resolve_num(params, "pitchEnvAmount", 0.0, -48.0, 48.0))
+        p.push(resolve_num(params, "pitchEnvDecayMs", 100.0, 1.0, 2000.0))
+        p.push(resolve_num(params, "maxVoices", 64.0, 1.0, 256.0))
+        st[S_NOISE] = 12345.0
+        st[S_NEXT_SEED] = 7.0
+        st[S_EXPR_V] = 1.0
+        st[S_DC_DECAY] = std.f64.exp(-1.0 / std.f64.max(1.0, js_round(4.0 * rate.to_f64() / 1000.0)))
+        return .Ok(Device { kind: 1, rate: rate, p: p, st: st, v: Vec.new<f64>(), hb: hb,
+            srt: Vec.new<u64>(), evs: Vec.new<u64>(), ex: Vec.new<f64>(), mo: Vec.new<f64>(), be: Vec.new<f64>(), su: Vec.new<f64>() })
+    }
+    p.reserve(PD_LEN)
+    p.push(resolve_num(params, "pitchHz", 60.0, 20.0, 12000.0))
+    p.push(resolve_num(params, "pitchDecayMs", 40.0, 0.0, 500.0))
+    p.push(resolve_num(params, "bodyDecayMs", 80.0, 0.0, 2000.0))
+    p.push(resolve_num(params, "noise", 0.3, 0.0, 1.0))
+    p.push(resolve_num(params, "noiseDecayMs", 80.0, 0.0, 500.0))
+    p.push(resolve_num(params, "toneHz", 0.0, 0.0, 20000.0))
+    p.push(resolve_choice(params, "mode", ["kick", "snare", "clap", "hat", "tom"], 0).to_f64())
+    p.push(resolve_num(params, "velPitch", 0.0, 0.0, 24.0))
+    p.push(resolve_num(params, "velDecay", 0.0, 0.0, 1.0))
+    p.push(resolve_num(params, "maxVoices", 64.0, 1.0, 256.0))
+    st[S_NEXT_SEED] = 7.0
+    st[S_DC_DECAY] = std.f64.exp(-1.0 / std.f64.max(1.0, js_round(4.0 * rate.to_f64() / 1000.0)))
+    .Ok(Device { kind: 2, rate: rate, p: p, st: st, v: Vec.new<f64>(), hb: hb,
+        srt: Vec.new<u64>(), evs: Vec.new<u64>(), ex: Vec.new<f64>(), mo: Vec.new<f64>(), be: Vec.new<f64>(), su: Vec.new<f64>() })
+}
+
+pub fn reset(mut d: Device) {
+    d.v.clear()
+    d.srt.clear()
+    d.evs.clear()
+    d.ex.clear()
+    d.mo.clear()
+    d.be.clear()
+    d.su.clear()
+    for i in 0..S_LEN {
+        d.st[i] = 0.0
+    }
+    d.st[S_NOISE] = 12345.0
+    d.st[S_NEXT_SEED] = 7.0
+    d.st[S_EXPR_V] = 1.0
+    d.st[S_DC_DECAY] = std.f64.exp(-1.0 / std.f64.max(1.0, js_round(4.0 * d.rate.to_f64() / 1000.0)))
+}
+
+pub fn latency(d: Device) -> u64 { 0 }
+
+pub fn telemetry(d: Device) -> std.json.Value {
+    let stride = if d.kind == 1 { V_STRIDE } else { D_STRIDE }
+    let count = if d.v.len() >= stride { d.v.len() / stride } else { 0 }
+    let b = std.json.object()
+    b.push("voices", std.json.Value.from_u64(count))
+    b.push("voiceSteals", std.json.Value.from_u64(d.st[S_STEALS].to_u64()))
+    b.finish()
+}
+
+pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    if block.right.len() != n {
+        return .Err("voices.process: block channel lengths differ")
+    }
+    if n == 0 { return .Ok(()) }
+    if d.kind == 1 {
+        synth_process(mut d, mut block, ctx)
+    } else {
+        drum_process(mut d, mut block, ctx)
+    }
+}
+
+priv fn validate_note(note: signal.Note) -> Result<(), str> {
+    if !std.f64.is_finite(note.detune) { return .Err("voices.process: note detune must be finite") }
+    if !std.f64.is_finite(note.pan) { return .Err("voices.process: note pan must be finite") }
+    let _b = parse_ramp(note.bend, "bend")?
+    let _e = parse_ramp(note.expression, "expression")?
+    .Ok(())
+}
+
+priv fn sort_note_order(mut srt: Vec<u64>, ctx: signal.Context) {
+    srt.clear()
+    for i in 0..ctx.notes.len() {
+        srt.push(i)
+    }
+    let n = srt.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = srt[i]
+        let j = i
+        while j > 0 && ctx.notes[srt[j - 1]].offset > ctx.notes[cur].offset {
+            srt[j] = srt[j - 1]
+            j -= 1
+        }
+        srt[j] = cur
+        i += 1
+    }
+}
+
+priv fn is_ctl(name: str) -> bool {
+    name == "pitchBend" || name == "cc1" || name == "modWheel" ||
+    name == "cc11" || name == "cc64" || name == "sustain"
+}
+
+priv fn prepare_controls(mut d: Device, ctx: signal.Context, frames: u64) -> Result<(), str> {
+    d.evs.clear()
+    for i in 0..ctx.events.len() {
+        let par = ctx.events[i].parameter
+        if is_ctl(par) {
+            if !std.f64.is_finite(ctx.events[i].value) {
+                return .Err("voices.process: control value must be finite")
+            }
+            d.evs.push(i)
+        }
+    }
+    let ne = d.evs.len()
+    let i: u64 = 1
+    while i < ne {
+        let cur = d.evs[i]
+        let j = i
+        while j > 0 && ctx.events[d.evs[j - 1]].offset > ctx.events[cur].offset {
+            d.evs[j] = d.evs[j - 1]
+            j -= 1
+        }
+        d.evs[j] = cur
+        i += 1
+    }
+    d.ex.clear()
+    d.mo.clear()
+    d.be.clear()
+    d.su.clear()
+    let k: u64 = 0
+    let expr_v = d.st[S_EXPR_V]
+    let mod_v = d.st[S_MOD_V]
+    let sus_on = d.st[S_SUS_ON]
+    let bend_v = d.st[S_BEND_V]
+    let at: u64 = 0
+    while at < frames {
+        while k < ne && ctx.events[d.evs[k]].offset <= at {
+            let evi = d.evs[k]
+            let par = ctx.events[evi].parameter
+            let val = ctx.events[evi].value
+            if par == "pitchBend" {
+                bend_v = clampf(val, -12.0, 12.0)
+            } else if par == "cc1" || par == "modWheel" {
+                mod_v = clampf(val, 0.0, 127.0) / 127.0
+            } else if par == "cc11" {
+                expr_v = clampf(val, 0.0, 127.0) / 127.0
+            } else {
+                sus_on = if val >= 64.0 { 1.0 } else { 0.0 }
+            }
+            k += 1
+        }
+        d.ex.push(expr_v)
+        d.mo.push(mod_v)
+        d.be.push(bend_v)
+        d.su.push(sus_on)
+        at += 1
+    }
+    d.st[S_EXPR_V] = expr_v
+    d.st[S_MOD_V] = mod_v
+    d.st[S_SUS_ON] = sus_on
+    d.st[S_BEND_V] = bend_v
+    .Ok(())
+}
+
+const ENV_E4: f64 = 0.01831563888873418
+
+priv fn env_rise(x: f64) -> f64 {
+    if x <= 0.0 { 0.0 }
+    else if x >= 1.0 { 1.0 }
+    else { (1.0 - std.f64.exp(-4.0 * x)) / (1.0 - ENV_E4) }
+}
+
+priv fn env_fall(x: f64) -> f64 {
+    if x <= 0.0 { 1.0 }
+    else if x >= 1.0 { 0.0 }
+    else { (std.f64.exp(-4.0 * x) - ENV_E4) / (1.0 - ENV_E4) }
+}
+
+priv fn synth_held(age: f64, aF: f64, dF: f64, sus: f64) -> f64 {
+    if age < aF { return env_rise(if aF > 0.0 { age / aF } else { 1.0 }) }
+    if dF > 0.0 && age < aF + dF { return sus + (1.0 - sus) * env_fall((age - aF) / dF) }
+    sus
+}
+
+priv fn synth_env_at(age: f64, dur: f64, aF: f64, dF: f64, sus: f64, rF: f64) -> f64 {
+    if age < dur { return synth_held(age, aF, dF, sus) }
+    let v = if rF > 0.0 { synth_held(dur, aF, dF, sus) * env_fall((age - dur) / rF) } else { 0.0 }
+    if v < 1e-6 { 0.0 } else { v }
+}
+
+priv fn voice_bend_factor(st: Vec<f64>, b: u64, age: f64, acts: u64, from: u64) -> f64 {
+    if st[b + acts] == 0.0 { return 1.0 }
+    let x = (age - st[b + from + 2]) / st[b + from + 3]
+    let t = clampf(x, 0.0, 1.0)
+    let cents = st[b + from] + t * (st[b + from + 1] - st[b + from])
+    std.f64.pow(2.0, cents / 1200.0)
+}
+
+priv fn voice_expr_factor(st: Vec<f64>, b: u64, age: f64, acts: u64, from: u64) -> f64 {
+    if st[b + acts] == 0.0 { return 1.0 }
+    let x = (age - st[b + from + 2]) / st[b + from + 3]
+    let t = clampf(x, 0.0, 1.0)
+    st[b + from] + t * (st[b + from + 1] - st[b + from])
+}
+
+priv fn poly_blep(t: f64, dt: f64) -> f64 {
+    if dt <= 0.0 { return 0.0 }
+    if t < dt {
+        let x = t / dt
+        return x + x - x * x - 1.0
+    }
+    if t > 1.0 - dt {
+        let x = (t - 1.0) / dt
+        return x * x + x + x + 1.0
+    }
+    0.0
+}
+
+priv fn osc_wave(wave: u64, ph: f64, dt: f64, pw: f64) -> f64 {
+    if wave == 0 { return std.f64.sin(TWO_PI * ph) }
+    if wave == 2 {
+        let y = if ph < 0.5 { 1.0 } else { -1.0 }
+        y += poly_blep(ph, dt)
+        let p2 = if ph + 0.5 >= 1.0 { ph - 0.5 } else { ph + 0.5 }
+        y -= poly_blep(p2, dt)
+        return y
+    }
+    if wave == 4 {
+        let w = clampf(pw, 0.05, 0.95)
+        let y = if ph < w { 1.0 } else { -1.0 }
+        y += poly_blep(ph, dt)
+        let p2 = ph + (1.0 - w)
+        y -= poly_blep(if p2 >= 1.0 { p2 - 1.0 } else { p2 }, dt)
+        return y
+    }
+    if wave == 3 {
+        return 1.0 - 4.0 * absf(js_round(ph) - ph)
+    }
+    2.0 * ph - 1.0 - poly_blep(ph, dt)
+}
+
+priv fn lfo_value(shape: u64, ph: f64, hold: f64) -> f64 {
+    if shape == 1 { return 1.0 - 4.0 * absf(js_round(ph) - ph) }
+    if shape == 2 { return if ph < 0.5 { 1.0 } else { -1.0 } }
+    if shape == 3 { return hold }
+    std.f64.sin(TWO_PI * ph)
+}
+
+priv fn note_pan_gains(pan: f64) -> (f64, f64) {
+    let a = (clampf(pan, -1.0, 1.0) + 1.0) * (std.f64.PI / 4.0)
+    (1.4142135623730951 * std.f64.cos(a), 1.4142135623730951 * std.f64.sin(a))
+}
+
+priv fn lcg_step(s: f64) -> f64 {
+    let v = ((s.to_u64() * 1664525u64 + 1013904223u64) & U32_MASK).to_f64()
+    v
+}
+
+priv fn unison_phase_offset(seed: f64, u: u64) -> f64 {
+    let s = seed.to_u64() & U32_MASK
+    let h = (((s + 0x9e3779b9u64) & U32_MASK) * 0x85ebca6bu64) & U32_MASK
+    let b = ((u + 1u64) * 0xc2b2ae35u64) & U32_MASK
+    h = (h ^ b) & U32_MASK
+    h = ((h ^ (h >> 13)) * 0xc2b2ae35u64) & U32_MASK
+    h = (h ^ (h >> 16)) & U32_MASK
+    h.to_f64() / 4294967296.0
+}
+
+priv fn declick_fold(mut st: Vec<f64>, l: f64, r: f64, frame: u64) {
+    st[S_DC_L] += l
+    st[S_DC_R] += r
+    let f = frame.to_f64()
+    if st[S_DC_HAS] == 0.0 {
+        st[S_DC_FROM] = f
+        st[S_DC_HAS] = 1.0
+    } else if f > st[S_DC_FROM] {
+        st[S_DC_FROM] = f
+    }
+}
+
+priv fn declick_apply(mut d: Device, frame: u64, i: u64, mut block: signal.Block) {
+    if d.st[S_DC_HAS] == 0.0 { return }
+    if frame + i < d.st[S_DC_FROM].to_u64() { return }
+    d.st[S_DC_L] *= d.st[S_DC_DECAY]
+    d.st[S_DC_R] *= d.st[S_DC_DECAY]
+    let ol = block.left[i].to_f64()
+    let or = block.right[i].to_f64()
+    block.left[i] = (ol + d.st[S_DC_L]).to_f32()
+    block.right[i] = (or + d.st[S_DC_R]).to_f32()
+    if absf(d.st[S_DC_L]) < 1e-7 && absf(d.st[S_DC_R]) < 1e-7 {
+        d.st[S_DC_L] = 0.0
+        d.st[S_DC_R] = 0.0
+        d.st[S_DC_HAS] = 0.0
+    }
+}
+
+priv fn synth_remove(mut d: Device, idx: u64) {
+    let count = d.v.len() / V_STRIDE
+    if idx >= count { return }
+    let row = idx
+    while row + 1 < count {
+        let dst = row * V_STRIDE
+        let src = (row + 1) * V_STRIDE
+        for k in 0..V_STRIDE {
+            d.v[dst + k] = d.v[src + k]
+        }
+        row += 1
+    }
+    d.v.truncate((count - 1) * V_STRIDE)
+}
+
+priv fn synth_better(d: Device, a: u64, b: u64) -> bool {
+    let ba = a * V_STRIDE
+    let bb = b * V_STRIDE
+    let ra = d.v[ba + V_RELEASING] != 0.0
+    let rb = d.v[bb + V_RELEASING] != 0.0
+    if ra != rb { return ra }
+    let la = d.v[ba + V_LEVEL]
+    let lb = d.v[bb + V_LEVEL]
+    if la != lb { return la < lb }
+    d.v[ba + V_ORDER] < d.v[bb + V_ORDER]
+}
+
+priv fn synth_steal_index(d: Device, at: u64) -> Option<u64> {
+    let count = d.v.len() / V_STRIDE
+    let maxv = clampf(js_round(d.p[PS_MAX_VOICES]), 1.0, 256.0).to_u64()
+    if count < maxv { return .None }
+    let same = true
+    for i in 0..count {
+        if d.v[i * V_STRIDE + V_BORN].to_u64() != at { same = false }
+    }
+    let vic = count
+    for i in 0..count {
+        if !same && d.v[i * V_STRIDE + V_BORN].to_u64() == at { }
+        else {
+            if vic == count { vic = i }
+            else if synth_better(d, i, vic) { vic = i }
+        }
+    }
+    if vic == count {
+        for i in 0..count {
+            if vic == count { vic = i }
+            else if synth_better(d, i, vic) { vic = i }
+        }
+    }
+    if vic == count { .None } else { .Some(vic) }
+}
+
+priv fn synth_spawn(mut d: Device, note: signal.Note, start: u64, base_frame: u64) -> Result<(), str> {
+    let bend = parse_ramp(note.bend, "bend")?
+    let expr = parse_ramp(note.expression, "expression")?
+    let sr = d.rate.to_f64()
+    let f0 = note_hz(note.pitch)
+    let dur = note.duration.to_f64()
+    let vel_norm = clampf(note.velocity.to_f64(), 1.0, 127.0) / 127.0
+    let amp = vel_norm * vel_norm
+    let unison = clampf(js_round(d.p[PS_UNISON]), 1.0, 7.0).to_u64()
+    let spread = clampf(d.p[PS_UNI_SPREAD], 0.0, 1.0)
+    let uni_det = d.p[PS_UNI_DETUNE]
+    let seed = d.p[PS_UNI_SEED]
+    let legato_from = false
+    if note.legato {
+        let count = d.v.len() / V_STRIDE
+        let idx = count
+        while idx > 0 {
+            idx -= 1
+            let pb = idx * V_STRIDE
+            let pv_age = d.v[pb + V_AGE]
+            if pv_age < d.v[pb + V_DUR] {
+                legato_from = true
+                d.v[pb + V_DUR] = if pv_age > 0.0 { pv_age } else { 0.0 }
+                let short_rf = 0.005 * sr
+                if short_rf < d.v[pb + V_RF] { d.v[pb + V_RF] = short_rf }
+                d.v[pb + V_LIFE] = d.v[pb + V_DUR] + d.v[pb + V_RF]
+                break
+            }
+        }
+    }
+    let tau = (d.p[PS_GLIDE_MS] / 1000.0) * sr
+    let vel_cutoff = d.p[PS_VEL_CUTOFF]
+    let vel_factor = if vel_cutoff != 0.0 { std.f64.pow(2.0, (vel_cutoff * (vel_norm - 1.0)) / 1200.0) } else { 1.0 }
+    let cutoff_base = clampf(d.p[PS_CUTOFF], 20.0, sr * 0.49)
+    let vel_cut = clampf(cutoff_base * vel_factor, 20.0, sr * 0.49)
+    let q = 0.707 + clampf(d.p[PS_RES], 0.0, 1.5)
+    let fmode = d.p[PS_FMODE].to_u64()
+    let lp24 = fmode == 3
+    let stage_type = if lp24 { 0u64 } else { fmode }
+    let glide_tau = if legato_from { std.f64.max(tau, 0.03 * sr) } else { tau }
+    let last_hz = d.st[S_LAST_HZ]
+    let fg = if glide_tau >= 1.0 && last_hz > 0.0 { last_hz } else { f0 }
+    let tau_store = if glide_tau >= 1.0 { glide_tau } else { 0.0 }
+    let aF_real = std.f64.max(0.0, d.p[PS_ATTACK] * sr)
+    let dF_real = std.f64.max(0.0, d.p[PS_DECAY] * sr)
+    let sus = clampf(d.p[PS_SUSTAIN], 0.0, 1.0)
+    let rF = std.f64.max(0.0, d.p[PS_RELEASE] * sr)
+    let fA = std.f64.max(0.0, d.p[PS_FATTACK] * sr)
+    let fD = std.f64.max(0.0, d.p[PS_FDECAY] * sr)
+    let fSus = clampf(d.p[PS_FSUS], 0.0, 1.0)
+    let fR = std.f64.max(0.0, d.p[PS_FRELEASE] * sr)
+    let aF = if legato_from { 0.0 } else { aF_real }
+    let dF = if legato_from { 0.0 } else { dF_real }
+    let life = std.f64.max(1.0, dur + std.f64.max(rF, if d.p[PS_FENV_AMT] != 0.0 { fR } else { 0.0 }))
+    let born = base_frame + start
+    let order = d.st[S_ORDER]
+    d.st[S_ORDER] = order + 1.0
+    let (gl, gr) = note_pan_gains(note.pan)
+    let victim = synth_steal_index(d, born)
+    if victim is .Some(vi) {
+        let vb = vi * V_STRIDE
+        let vl = d.v[vb + V_LAST_L]
+        let vr = d.v[vb + V_LAST_R]
+        declick_fold(mut d.st, vl, vr, born)
+        synth_remove(mut d, vi)
+        d.st[S_STEALS] += 1.0
+    }
+    let base = d.v.len()
+    for _ in 0..V_STRIDE { d.v.push(0.0) }
+    let lfo_seed = ((0x9e3779b9u64 ^ ((born + 1) & U32_MASK)) & U32_MASK).to_f64()
+    let lfo2_seed = ((0x85ebca6bu64 ^ ((born + 1) & U32_MASK)) & U32_MASK).to_f64()
+    d.v[base + V_START] = start.to_f64()
+    d.v[base + V_AGE] = 0.0
+    d.v[base + V_LIFE] = life
+    d.v[base + V_DUR] = dur
+    d.v[base + V_AMP] = amp
+    d.v[base + V_VELNOR] = vel_norm
+    d.v[base + V_F0] = f0
+    d.v[base + V_FG] = fg
+    d.v[base + V_TAU] = tau_store
+    d.v[base + V_AF] = aF
+    d.v[base + V_DF] = dF
+    d.v[base + V_SUS] = sus
+    d.v[base + V_RF] = rF
+    d.v[base + V_FA] = fA
+    d.v[base + V_FD] = fD
+    d.v[base + V_FSUS] = fSus
+    d.v[base + V_FR] = fR
+    d.v[base + V_PHSUB] = 0.0
+    d.v[base + V_LFO_PH] = 0.0
+    d.v[base + V_LFO_HOLD] = lfo_seed / 2147483648.0 - 1.0
+    d.v[base + V_LFO_SEED] = lfo_seed
+    d.v[base + V_LFO2_PH] = 0.0
+    d.v[base + V_LFO2_HOLD] = lfo2_seed / 2147483648.0 - 1.0
+    d.v[base + V_LFO2_SEED] = lfo2_seed
+    d.v[base + V_LAST_CUT] = vel_cut
+    d.v[base + V_LAST_Q] = q
+    d.v[base + V_LAST_STAGE] = stage_type.to_f64()
+    d.v[base + V_LAST_LP24] = if lp24 { 1.0 } else { 0.0 }
+    sm_snap(mut d.v, base + V_CUT_SM, std.f64.log2(vel_cut))
+    sm_snap(mut d.v, base + V_Q_SM, std.f64.log2(q))
+    d.v[base + V_VEL_FACTOR] = vel_factor
+    d.v[base + V_TUNE] = note.detune
+    d.v[base + V_GL] = gl
+    d.v[base + V_GR] = gr
+    d.v[base + V_MOD_PH] = 0.0
+    d.v[base + V_BORN] = born.to_f64()
+    d.v[base + V_ORDER] = order
+    d.v[base + V_UNISON] = unison.to_f64()
+    let u: u64 = 0
+    let phase_seed = seed
+    while u < unison {
+        let pos = if unison > 1 { (u.to_f64() / (unison - 1).to_f64()) * 2.0 - 1.0 } else { 0.0 }
+        let det = if unison > 1 { std.f64.pow(2.0, (((u.to_f64() / (unison - 1).to_f64()) - 0.5) * uni_det) / 1200.0) } else { 1.0 }
+        let pl = 1.0
+        let pr = 1.0
+        if spread > 0.0 && unison > 1 {
+            let angle = ((pos * spread) + 1.0) * (std.f64.PI / 4.0)
+            pl = 1.4142135623730951 * std.f64.cos(angle)
+            pr = 1.4142135623730951 * std.f64.sin(angle)
+        }
+        d.v[base + V_DET + u] = det
+        d.v[base + V_PANL + u] = pl
+        d.v[base + V_PANR + u] = pr
+        let poff = unison_phase_offset(phase_seed, u)
+        d.v[base + V_PH1 + u] = fract(poff)
+        d.v[base + V_PH2 + u] = fract(poff)
+        u += 1
+    }
+    d.v[base + V_BEND_ACT] = if bend.active { 1.0 } else { 0.0 }
+    d.v[base + V_BEND_FROM] = bend.from
+    d.v[base + V_BEND_TO] = bend.to
+    d.v[base + V_BEND_START] = bend.start
+    d.v[base + V_BEND_FRAMES] = bend.frames
+    d.v[base + V_EXPR_ACT] = if expr.active { 1.0 } else { 0.0 }
+    d.v[base + V_EXPR_FROM] = expr.from
+    d.v[base + V_EXPR_TO] = expr.to
+    d.v[base + V_EXPR_START] = expr.start
+    d.v[base + V_EXPR_FRAMES] = expr.frames
+    biq_design(stage_type, vel_cut, q, 0.0, sr, mut d.v, base + V_FILT_L)
+    biq_copy_coeffs(mut d.v, base + V_FILT_R, base + V_FILT_L)
+    biq_design(0u64, vel_cut, q, 0.0, sr, mut d.v, base + V_FILT2_L)
+    biq_copy_coeffs(mut d.v, base + V_FILT2_R, base + V_FILT2_L)
+    d.st[S_LAST_HZ] = f0
+    .Ok(())
+}
+
+priv fn synth_mod_uses(d: Device, src: u64) -> bool {
+    for m in 0..4 {
+        let base = PS_MOD + m * 3
+        if d.p[base].to_u64() == src && d.p[base + 2] != 0.0 && d.p[base + 1].to_u64() != 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn synth_any_mod(d: Device) -> bool {
+    for m in 0..4 {
+        let base = PS_MOD + m * 3
+        if d.p[base + 2] != 0.0 && d.p[base].to_u64() != 0 && d.p[base + 1].to_u64() != 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn synth_prune(mut d: Device) {
+    let count = d.v.len() / V_STRIDE
+    let idx: u64 = 0
+    while idx < count {
+        let b = idx * V_STRIDE
+        if d.v[b + V_AGE] < d.v[b + V_LIFE] {
+            idx += 1
+        } else {
+            synth_remove(mut d, idx)
+            return synth_prune(mut d)
+        }
+    }
+}
+
+priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, base_frame: u64, bpm0: f64, bpm1: f64, frames_total: u64) {
+    if a >= b_end { return }
+    let sr = d.rate.to_f64()
+    let wave = d.p[PS_WAVE].to_u64()
+    let cutoff_base = clampf(d.p[PS_CUTOFF], 20.0, sr * 0.49)
+    let q_raw = 0.707 + clampf(d.p[PS_RES], 0.0, 1.5)
+    let fmode = d.p[PS_FMODE].to_u64()
+    let lp24 = fmode == 3
+    let stage_type = if lp24 { 0u64 } else { fmode }
+    let filter_env_amount = d.p[PS_FENV_AMT]
+    let drive_db = clampf(d.p[PS_DRIVE_DB], 0.0, 24.0)
+    let drive = dbv(drive_db)
+    let drive_norm = std.f64.tanh(std.f64.min(drive, 4.0))
+    let os_enabled = d.p[PS_OVERSAMPLE] >= 1.5
+    let drive_os2 = drive_db > 0.0 && os_enabled
+    let hb_fade_max = std.f64.max(1.0, js_round(0.002 * sr))
+    let osc2_wave = d.p[PS_OSC2_WAVE].to_u64()
+    let osc2_level = clampf(d.p[PS_OSC2_LEVEL], 0.0, 1.0)
+    let osc2_ratio = std.f64.pow(2.0, d.p[PS_OSC2_DETUNE] / 1200.0)
+    let sub_level = clampf(d.p[PS_SUB], 0.0, 1.0)
+    let noise_level = clampf(d.p[PS_NOISE], 0.0, 1.0)
+    let pw_base = clampf(d.p[PS_PW], 0.05, 0.95)
+    let lfo_dest = d.p[PS_LFO_DEST].to_u64()
+    let lfo_shape = d.p[PS_LFO_SHAPE].to_u64()
+    let lfo_amount = d.p[PS_LFO_AMT]
+    let lfo2_dest = d.p[PS_LFO2_DEST].to_u64()
+    let lfo2_shape = d.p[PS_LFO2_SHAPE].to_u64()
+    let lfo2_depth = d.p[PS_LFO2_DEPTH]
+    let lfo_div = d.p[PS_LFO_DIV] != 0.0
+    let lfo_val = d.p[PS_LFO_VAL]
+    let lfo2_div = d.p[PS_LFO2_DIV] != 0.0
+    let lfo2_val = d.p[PS_LFO2_VAL]
+    let lfo_rate0 = if lfo_div { bpm0 / (60.0 * lfo_val) } else { lfo_val }
+    let lfo2_rate0 = if lfo2_div { bpm0 / (60.0 * lfo2_val) } else { lfo2_val }
+    let tempo_ramp = bpm1 != bpm0 && frames_total > 0
+    let any_mod = synth_any_mod(d)
+    let lfo1_active = (lfo_dest != 0 && lfo_amount != 0.0) || synth_mod_uses(d, 1)
+    let lfo2_active = (lfo2_dest != 0 && lfo2_depth != 0.0) || synth_mod_uses(d, 2)
+    let pitch_env_amount = d.p[PS_PENV_AMT]
+    let pitch_env_decay_f = std.f64.max(1.0, (d.p[PS_PENV_DECAY] * sr) / 1000.0)
+    let cut_frames = smooth_frames(d.rate)
+    let q_frames = smooth_frames(d.rate)
+    let count = d.v.len() / V_STRIDE
+    let vi: u64 = 0
+    while vi < count {
+        let vb = vi * V_STRIDE
+        let age = d.v[vb + V_AGE]
+        let i = std.f64.max(a.to_f64(), d.v[vb + V_START]).to_u64()
+        let life_start = d.v[vb + V_LIFE]
+        if age < life_start {
+            while i < b_end {
+                if d.su[i] != 0.0 && age + 1.0 >= d.v[vb + V_DUR] && age <= d.v[vb + V_DUR] + 1.0 {
+                    d.v[vb + V_DUR] = age + 2.0
+                    d.v[vb + V_LIFE] = d.v[vb + V_DUR] + std.f64.max(d.v[vb + V_RF], if filter_env_amount != 0.0 { d.v[vb + V_FR] } else { 0.0 })
+                }
+                if age >= d.v[vb + V_LIFE] { break }
+                let bmp = if tempo_ramp { bpm0 + (bpm1 - bpm0) * ((i.to_f64() + 0.5) / frames_total.to_f64()) } else { bpm0 }
+                let r1 = if tempo_ramp && lfo_div { bmp / (60.0 * lfo_val) } else { lfo_rate0 }
+                let r2 = if tempo_ramp && lfo2_div { bmp / (60.0 * lfo2_val) } else { lfo2_rate0 }
+                let base_f = if d.v[vb + V_TAU] > 0.0 {
+                    d.v[vb + V_F0] + (d.v[vb + V_FG] - d.v[vb + V_F0]) * std.f64.exp(-age / d.v[vb + V_TAU])
+                } else { d.v[vb + V_F0] }
+                base_f *= voice_bend_factor(d.v, vb, age, V_BEND_ACT, V_BEND_FROM)
+                if pitch_env_amount != 0.0 {
+                    base_f *= std.f64.pow(2.0, (pitch_env_amount * std.f64.exp(-age / pitch_env_decay_f)) / 12.0)
+                }
+                let lfo = 0.0
+                if lfo1_active {
+                    let nph = d.v[vb + V_LFO_PH] + r1 / sr
+                    if nph >= 1.0 {
+                        d.v[vb + V_LFO_PH] = nph - std.f64.floor(nph)
+                        let ns = lcg_step(d.v[vb + V_LFO_SEED])
+                        d.v[vb + V_LFO_SEED] = ns
+                        d.v[vb + V_LFO_HOLD] = ns / 2147483648.0 - 1.0
+                    } else {
+                        d.v[vb + V_LFO_PH] = nph
+                    }
+                    lfo = lfo_value(lfo_shape, d.v[vb + V_LFO_PH], d.v[vb + V_LFO_HOLD])
+                }
+                let lfo2 = 0.0
+                if lfo2_active {
+                    let nph2 = d.v[vb + V_LFO2_PH] + r2 / sr
+                    if nph2 >= 1.0 {
+                        d.v[vb + V_LFO2_PH] = nph2 - std.f64.floor(nph2)
+                        let ns2 = lcg_step(d.v[vb + V_LFO2_SEED])
+                        d.v[vb + V_LFO2_SEED] = ns2
+                        d.v[vb + V_LFO2_HOLD] = ns2 / 2147483648.0 - 1.0
+                    } else {
+                        d.v[vb + V_LFO2_PH] = nph2
+                    }
+                    lfo2 = lfo_value(lfo2_shape, d.v[vb + V_LFO2_PH], d.v[vb + V_LFO2_HOLD])
+                }
+                let m_cut = 0.0
+                let m_res = 0.0
+                let m_amp = 0.0
+                let m_pitch = 0.0
+                let m_pan = 0.0
+                let m_pw = 0.0
+                let m_lfo1 = 0.0
+                if any_mod {
+                    let menv = synth_env_at(age, d.v[vb + V_DUR], d.v[vb + V_AF], d.v[vb + V_DF], d.v[vb + V_SUS], d.v[vb + V_RF])
+                    for m in 0..4 {
+                        let mb = PS_MOD + m * 3
+                        let amt = d.p[mb + 2]
+                        if amt == 0.0 { }
+                        else {
+                            let src = d.p[mb].to_u64()
+                            let dst = d.p[mb + 1].to_u64()
+                            let sv = 0.0
+                            if src == 1 { sv = lfo }
+                            else if src == 2 { sv = lfo2 }
+                            else if src == 3 { sv = menv }
+                            else if src == 4 { sv = d.v[vb + V_VELNOR] }
+                            else if src == 5 { sv = 0.0 }
+                            else if src == 6 { sv = 0.5 }
+                            else if src == 7 { sv = d.mo[i] }
+                            let c = sv * amt
+                            if dst == 1 { m_cut += c }
+                            else if dst == 2 { m_res += c }
+                            else if dst == 3 { m_amp += c }
+                            else if dst == 4 { m_pitch += c }
+                            else if dst == 5 { m_pan += c }
+                            else if dst == 6 { m_pw += c }
+                            else if dst == 7 { m_lfo1 += c }
+                        }
+                    }
+                }
+                let eff_lfo_amount = lfo_amount * (1.0 + m_lfo1)
+                let pitch_mul = 1.0
+                let semis = d.be[i] + d.v[vb + V_TUNE]
+                if semis != 0.0 { pitch_mul *= std.f64.pow(2.0, semis / 12.0) }
+                if d.mo[i] > 0.0 {
+                    d.v[vb + V_MOD_PH] = fract(d.v[vb + V_MOD_PH] + r1 / sr)
+                    pitch_mul *= std.f64.pow(2.0, (std.f64.sin(TWO_PI * d.v[vb + V_MOD_PH]) * d.mo[i] * 50.0) / 1200.0)
+                }
+                if m_pitch != 0.0 { pitch_mul *= std.f64.pow(2.0, (m_pitch * 4800.0) / 1200.0) }
+                if lfo_dest == 1 && lfo_amount != 0.0 { pitch_mul *= std.f64.pow(2.0, (lfo * eff_lfo_amount) / 1200.0) }
+                if lfo2_dest == 1 && lfo2_depth != 0.0 { pitch_mul *= std.f64.pow(2.0, (lfo2 * lfo2_depth) / 1200.0) }
+                let amp_mod = 1.0
+                if lfo_dest == 3 && lfo_amount != 0.0 {
+                    let depth = clampf(eff_lfo_amount / 1200.0, 0.0, 1.0)
+                    amp_mod = 1.0 - depth * (0.5 - 0.5 * lfo)
+                }
+                if lfo2_dest == 3 && lfo2_depth != 0.0 {
+                    let depth2 = clampf(lfo2_depth / 1200.0, 0.0, 1.0)
+                    amp_mod *= 1.0 - depth2 * (0.5 - 0.5 * lfo2)
+                }
+                if m_amp != 0.0 { amp_mod *= std.f64.max(0.0, 1.0 + m_amp) }
+                let pw = pw_base
+                if lfo_dest == 4 && lfo_amount != 0.0 {
+                    pw = clampf(pw_base + (eff_lfo_amount / 1200.0) * lfo * 0.45, 0.05, 0.95)
+                }
+                if lfo2_dest == 4 && lfo2_depth != 0.0 {
+                    pw = clampf(pw + (lfo2_depth / 1200.0) * lfo2 * 0.45, 0.05, 0.95)
+                }
+                if m_pw != 0.0 { pw = clampf(pw + m_pw * 0.45, 0.05, 0.95) }
+                let pgl = 1.0
+                let pgr = 1.0
+                if m_pan != 0.0 {
+                    let (a1, a2) = note_pan_gains(clampf(m_pan, -1.0, 1.0))
+                    pgl = a1
+                    pgr = a2
+                }
+                let cut_t = clampf(cutoff_base * d.v[vb + V_VEL_FACTOR], 20.0, sr * 0.49)
+                if lfo_dest == 2 && lfo_amount != 0.0 { cut_t *= std.f64.pow(2.0, (lfo * eff_lfo_amount) / 1200.0) }
+                if lfo2_dest == 2 && lfo2_depth != 0.0 { cut_t *= std.f64.pow(2.0, (lfo2 * lfo2_depth) / 1200.0) }
+                if m_cut != 0.0 { cut_t *= std.f64.pow(2.0, (m_cut * 4800.0) / 1200.0) }
+                if filter_env_amount != 0.0 {
+                    let fenv = synth_env_at(age, d.v[vb + V_DUR], d.v[vb + V_FA], d.v[vb + V_FD], d.v[vb + V_FSUS], d.v[vb + V_FR])
+                    cut_t += filter_env_amount * fenv
+                }
+                cut_t = clampf(cut_t, 20.0, sr * 0.49)
+                let q_mul = if m_res != 0.0 { std.f64.pow(2.0, (m_res * 4800.0) / 1200.0) } else { 1.0 }
+                let q_t = clampf(q_raw * q_mul, 0.05, 40.0)
+                sm_set_target(mut d.v, vb + V_CUT_SM, std.f64.log2(cut_t), cut_frames)
+                sm_set_target(mut d.v, vb + V_Q_SM, std.f64.log2(q_t), q_frames)
+                let cut_cur = std.f64.pow(2.0, sm_next(mut d.v, vb + V_CUT_SM))
+                let q_cur = std.f64.pow(2.0, sm_next(mut d.v, vb + V_Q_SM))
+                let stage_f = stage_type.to_f64()
+                let lp_f = if lp24 { 1.0 } else { 0.0 }
+                if cut_cur != d.v[vb + V_LAST_CUT] || q_cur != d.v[vb + V_LAST_Q] ||
+                    stage_f != d.v[vb + V_LAST_STAGE] || lp_f != d.v[vb + V_LAST_LP24] {
+                    d.v[vb + V_LAST_CUT] = cut_cur
+                    d.v[vb + V_LAST_Q] = q_cur
+                    d.v[vb + V_LAST_STAGE] = stage_f
+                    d.v[vb + V_LAST_LP24] = lp_f
+                    biq_design(stage_type, cut_cur, q_cur, 0.0, sr, mut d.v, vb + V_FILT_L)
+                    biq_copy_coeffs(mut d.v, vb + V_FILT_R, vb + V_FILT_L)
+                    if lp24 {
+                        biq_design(0u64, cut_cur, q_cur, 0.0, sr, mut d.v, vb + V_FILT2_L)
+                        biq_copy_coeffs(mut d.v, vb + V_FILT2_R, vb + V_FILT2_L)
+                    }
+                }
+                let raw_l = 0.0
+                let raw_r = 0.0
+                let unison_n = d.v[vb + V_UNISON].to_u64()
+                let sub_inc = (base_f * 0.5 * pitch_mul) / sr
+                d.v[vb + V_PHSUB] = fract(d.v[vb + V_PHSUB] + sub_inc)
+                let sub_sig = if sub_level != 0.0 { std.f64.sin(TWO_PI * d.v[vb + V_PHSUB]) * sub_level } else { 0.0 }
+                let u: u64 = 0
+                while u < unison_n {
+                    let freq = base_f * pitch_mul * d.v[vb + V_DET + u]
+                    let dt = clampf(freq / sr, 1e-9, 0.4999)
+                    d.v[vb + V_PH1 + u] = fract(d.v[vb + V_PH1 + u] + dt)
+                    let sig = osc_wave(wave, d.v[vb + V_PH1 + u], dt, pw)
+                    if osc2_wave != 0 {
+                        let dt2 = clampf((freq * osc2_ratio) / sr, 1e-9, 0.4999)
+                        d.v[vb + V_PH2 + u] = fract(d.v[vb + V_PH2 + u] + dt2)
+                        sig += osc_wave(osc2_wave - 1, d.v[vb + V_PH2 + u], dt2, pw) * osc2_level
+                    }
+                    raw_l += sig * d.v[vb + V_PANL + u]
+                    raw_r += sig * d.v[vb + V_PANR + u]
+                    u += 1
+                }
+                if sub_level != 0.0 {
+                    raw_l += sub_sig
+                    raw_r += sub_sig
+                }
+                if noise_level != 0.0 {
+                    let ns = lcg_step(d.st[S_NOISE])
+                    d.st[S_NOISE] = ns
+                    let nz = (ns / 2147483648.0 - 1.0) * noise_level
+                    raw_l += nz
+                    raw_r += nz
+                }
+                let unorm = if unison_n > 1 { 1.0 / std.f64.sqrt(unison_n.to_f64()) } else { 1.0 }
+                raw_l *= unorm
+                raw_r *= unorm
+                if os_enabled {
+                    let hw = d.v[vb + V_HB_HW].to_u64()
+                    d.v[vb + V_HIST_L + hw] = raw_l
+                    d.v[vb + V_HIST_R + hw] = raw_r
+                    d.v[vb + V_HB_HW] = ((hw + 1) & 63).to_f64()
+                    let hn = d.v[vb + V_HB_HN].to_u64()
+                    d.v[vb + V_HB_HN] = if hn < 64 { (hn + 1).to_f64() } else { 64.0 }
+                }
+                let hb_on = os_enabled && (drive_os2 || d.v[vb + V_HB_ACTIVE] != 0.0)
+                if hb_on {
+                    d.v[vb + V_HB_ACTIVE] = 1.0
+                    let dry_l = raw_l
+                    let dry_r = raw_r
+                    if d.v[vb + V_HB_WARM] == 0.0 {
+                        d.v[vb + V_HB_WARM] = 1.0
+                        let hn = d.v[vb + V_HB_HN].to_u64()
+                        let hw = d.v[vb + V_HB_HW].to_u64()
+                        let hk = if hn >= 1 { std.num.min<u64>(hn - 1, 32) } else { 0 }
+                        let kk = hk
+                        while kk > 0 {
+                            let idx = (hw + 63 - kk) & 63
+                            let hxl = d.v[vb + V_HIST_L + idx]
+                            let hxr = d.v[vb + V_HIST_R + idx]
+                            let (a0, a1) = hb_up_push(mut d.v, vb + V_UP_L, vb + V_UP_L_W, hxl, d.hb)
+                            let _dl = hb_down_push(mut d.v, vb + V_DN_L, vb + V_DN_L_W, drive_sat(a0, drive, drive_norm, drive_db), drive_sat(a1, drive, drive_norm, drive_db), d.hb)
+                            if unison_n > 1 {
+                                let (c0, c1) = hb_up_push(mut d.v, vb + V_UP_R, vb + V_UP_R_W, hxr, d.hb)
+                                let _dr = hb_down_push(mut d.v, vb + V_DN_R, vb + V_DN_R_W, drive_sat(c0, drive, drive_norm, drive_db), drive_sat(c1, drive, drive_norm, drive_db), d.hb)
+                            }
+                            kk -= 1
+                        }
+                    }
+                    let (a0, a1) = hb_up_push(mut d.v, vb + V_UP_L, vb + V_UP_L_W, raw_l, d.hb)
+                    raw_l = hb_down_push(mut d.v, vb + V_DN_L, vb + V_DN_L_W, drive_sat(a0, drive, drive_norm, drive_db), drive_sat(a1, drive, drive_norm, drive_db), d.hb)
+                    if unison_n == 1 {
+                        raw_r = raw_l
+                    } else {
+                        let (c0, c1) = hb_up_push(mut d.v, vb + V_UP_R, vb + V_UP_R_W, raw_r, d.hb)
+                        raw_r = hb_down_push(mut d.v, vb + V_DN_R, vb + V_DN_R_W, drive_sat(c0, drive, drive_norm, drive_db), drive_sat(c1, drive, drive_norm, drive_db), d.hb)
+                    }
+                    let fade = d.v[vb + V_HB_FADE]
+                    if fade < hb_fade_max {
+                        let s = std.f64.min(1.0, (fade + 1.0) / hb_fade_max)
+                        let tt = s * s * (3.0 - 2.0 * s)
+                        raw_l = dry_l + (raw_l - dry_l) * tt
+                        raw_r = dry_r + (raw_r - dry_r) * tt
+                        d.v[vb + V_HB_FADE] = fade + 1.0
+                    }
+                } else if drive_db > 0.0 {
+                    raw_l = drive_sat(raw_l, drive, drive_norm, drive_db)
+                    raw_r = drive_sat(raw_r, drive, drive_norm, drive_db)
+                }
+                let fl = biq_run(mut d.v, vb + V_FILT_L, raw_l)
+                let fr = biq_run(mut d.v, vb + V_FILT_R, raw_r)
+                d.v[vb + V_RELEASING] = if age >= d.v[vb + V_DUR] { 1.0 } else { 0.0 }
+                let env = synth_env_at(age, d.v[vb + V_DUR], d.v[vb + V_AF], d.v[vb + V_DF], d.v[vb + V_SUS], d.v[vb + V_RF]) *
+                    d.v[vb + V_AMP] * amp_mod * d.ex[i] * voice_expr_factor(d.v, vb, age, V_EXPR_ACT, V_EXPR_FROM)
+                let out_l = (if lp24 { biq_run(mut d.v, vb + V_FILT2_L, fl) } else { fl }) * env * d.v[vb + V_GL] * pgl
+                let out_r = (if lp24 { biq_run(mut d.v, vb + V_FILT2_R, fr) } else { fr }) * env * d.v[vb + V_GR] * pgr
+                d.v[vb + V_LEVEL] = env
+                d.v[vb + V_LAST_L] = out_l
+                d.v[vb + V_LAST_R] = out_r
+                let ol = block.left[i].to_f64()
+                let or = block.right[i].to_f64()
+                block.left[i] = (ol + out_l).to_f32()
+                block.right[i] = (or + out_r).to_f32()
+                age += 1.0
+                i += 1
+            }
+        }
+        d.v[vb + V_AGE] = age
+        d.v[vb + V_START] = 0.0
+        vi += 1
+    }
+    for i in a..b_end {
+        declick_apply(mut d, base_frame, i, mut block)
+    }
+    synth_prune(mut d)
+}
+
+priv fn synth_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    for i in 0..ctx.notes.len() {
+        validate_note(ctx.notes[i])?
+    }
+    prepare_controls(mut d, ctx, block.left.len())?
+    sort_note_order(mut d.srt, ctx)
+    let frames = block.left.len()
+    let base_frame = d.st[S_FRAME].to_u64()
+    let bpm0 = if ctx.bpm > 0.0 { ctx.bpm } else { 120.0 }
+    let bpm1 = if ctx.bpm_end > 0.0 { ctx.bpm_end } else { bpm0 }
+    let cur: u64 = 0
+    for oi in 0..d.srt.len() {
+        let ni = d.srt[oi]
+        let off = ctx.notes[ni].offset
+        let off_c = if off > frames { frames } else { off }
+        if off_c > cur {
+            synth_render(mut d, mut block, cur, off_c, base_frame, bpm0, bpm1, frames)
+            cur = off_c
+        }
+        if off < frames {
+            synth_spawn(mut d, ctx.notes[ni], off, base_frame)?
+        }
+    }
+    if cur < frames {
+        synth_render(mut d, mut block, cur, frames, base_frame, bpm0, bpm1, frames)
+    }
+    synth_prune(mut d)
+    let count = d.v.len() / V_STRIDE
+    for vi in 0..count {
+        let vb = vi * V_STRIDE
+        biq_flush(mut d.v, vb + V_FILT_L)
+        biq_flush(mut d.v, vb + V_FILT_R)
+        biq_flush(mut d.v, vb + V_FILT2_L)
+        biq_flush(mut d.v, vb + V_FILT2_R)
+        if d.v[vb + V_HB_ACTIVE] != 0.0 || d.v[vb + V_HB_HW] > 0.0 {
+            hb_flush_vec(mut d.v, vb + V_UP_L, 64)
+            hb_flush_vec(mut d.v, vb + V_DN_L, 128)
+            if d.v[vb + V_UNISON] > 1.0 {
+                hb_flush_vec(mut d.v, vb + V_UP_R, 64)
+                hb_flush_vec(mut d.v, vb + V_DN_R, 128)
+            }
+        }
+    }
+    d.st[S_FRAME] = (base_frame + frames).to_f64()
+    .Ok(())
+}
+
+priv fn drum_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    drum_process_impl(mut d, mut block, ctx)
+}
+
+priv fn drum_remove(mut d: Device, idx: u64) {
+    let count = d.v.len() / D_STRIDE
+    if idx >= count { return }
+    let row = idx
+    while row + 1 < count {
+        let dst = row * D_STRIDE
+        let src = (row + 1) * D_STRIDE
+        for k in 0..D_STRIDE {
+            d.v[dst + k] = d.v[src + k]
+        }
+        row += 1
+    }
+    d.v.truncate((count - 1) * D_STRIDE)
+}
+
+priv fn drum_better(d: Device, a: u64, b: u64) -> bool {
+    let ba = a * D_STRIDE
+    let bb = b * D_STRIDE
+    let ra = d.v[ba + D_RELEASING] != 0.0
+    let rb = d.v[bb + D_RELEASING] != 0.0
+    if ra != rb { return ra }
+    let la = d.v[ba + D_LEVEL]
+    let lb = d.v[bb + D_LEVEL]
+    if la != lb { return la < lb }
+    d.v[ba + D_ORDER] < d.v[bb + D_ORDER]
+}
+
+priv fn drum_steal_index(d: Device, at: u64) -> Option<u64> {
+    let count = d.v.len() / D_STRIDE
+    let maxv = clampf(js_round(d.p[PD_MAX_VOICES]), 1.0, 256.0).to_u64()
+    if count < maxv { return .None }
+    let same = true
+    for i in 0..count {
+        if d.v[i * D_STRIDE + D_BORN].to_u64() != at { same = false }
+    }
+    let vic = count
+    for i in 0..count {
+        if !same && d.v[i * D_STRIDE + D_BORN].to_u64() == at { }
+        else {
+            if vic == count { vic = i }
+            else if drum_better(d, i, vic) { vic = i }
+        }
+    }
+    if vic == count {
+        for i in 0..count {
+            if vic == count { vic = i }
+            else if drum_better(d, i, vic) { vic = i }
+        }
+    }
+    if vic == count { .None } else { .Some(vic) }
+}
+
+priv fn drum_prune(mut d: Device) {
+    let count = d.v.len() / D_STRIDE
+    let idx: u64 = 0
+    while idx < count {
+        let b = idx * D_STRIDE
+        if d.v[b + D_AGE] < d.v[b + D_LIFE] {
+            idx += 1
+        } else {
+            drum_remove(mut d, idx)
+            return drum_prune(mut d)
+        }
+    }
+}
+
+priv fn drum_spawn(mut d: Device, note: signal.Note, start: u64, base_frame: u64, life: f64, clap_tau: f64) -> Result<(), str> {
+    let bend = parse_ramp(note.bend, "bend")?
+    let expr = parse_ramp(note.expression, "expression")?
+    let sr = d.rate.to_f64()
+    let vel_norm = clampf(note.velocity.to_f64(), 1.0, 127.0) / 127.0
+    let mode = d.p[PD_MODE].to_u64()
+    let vel_pitch = d.p[PD_VEL_PITCH]
+    let f0 = d.p[PD_PITCH_HZ] * std.f64.pow(2.0, (clampf(note.pitch.to_f64(), 0.0, 127.0) - 36.0) / 12.0)
+    if vel_pitch != 0.0 { f0 *= std.f64.pow(2.0, (vel_pitch * (vel_norm - 1.0)) / 12.0) }
+    let tone_hz = clampf(d.p[PD_TONE_HZ], 0.0, 20000.0)
+    let tone_on = tone_hz > 0.0
+    let seed = d.st[S_NEXT_SEED]
+    d.st[S_NEXT_SEED] = (((seed.to_u64() + 0x9e3779b9u64) & U32_MASK)).to_f64()
+    let order = d.st[S_ORDER]
+    d.st[S_ORDER] = order + 1.0
+    let born = base_frame + start
+    let victim = drum_steal_index(d, born)
+    if victim is .Some(vi) {
+        let vb = vi * D_STRIDE
+        let vl = d.v[vb + D_LAST_L]
+        let vr = d.v[vb + D_LAST_R]
+        declick_fold(mut d.st, vl, vr, born)
+        drum_remove(mut d, vi)
+        d.st[S_STEALS] += 1.0
+    }
+    let base = d.v.len()
+    for _ in 0..D_STRIDE { d.v.push(0.0) }
+    d.v[base + D_START] = start.to_f64()
+    d.v[base + D_AGE] = 0.0
+    d.v[base + D_LIFE] = life
+    d.v[base + D_F0] = f0
+    d.v[base + D_AMP] = vel_norm
+    d.v[base + D_PH] = 0.0
+    d.v[base + D_MODE] = mode.to_f64()
+    d.v[base + D_TONE_ON] = if tone_on { 1.0 } else { 0.0 }
+    d.v[base + D_VELNOR] = vel_norm
+    d.v[base + D_SEED] = seed
+    d.v[base + D_BORN] = born.to_f64()
+    d.v[base + D_ORDER] = order
+    d.v[base + D_RELEASING] = 0.0
+    d.v[base + D_BEND_ACT] = if bend.active { 1.0 } else { 0.0 }
+    d.v[base + D_BEND_FROM] = bend.from
+    d.v[base + D_BEND_TO] = bend.to
+    d.v[base + D_BEND_START] = bend.start
+    d.v[base + D_BEND_FRAMES] = bend.frames
+    d.v[base + D_EXPR_ACT] = if expr.active { 1.0 } else { 0.0 }
+    d.v[base + D_EXPR_FROM] = expr.from
+    d.v[base + D_EXPR_TO] = expr.to
+    d.v[base + D_EXPR_START] = expr.start
+    d.v[base + D_EXPR_FRAMES] = expr.frames
+    if tone_on {
+        biq_design(2u64, tone_hz, 1.2, 0.0, sr, mut d.v, base + D_TONE)
+    }
+    .Ok(())
+}
+
+priv fn drum_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64, base_frame: u64,
+    pdF: f64, bodyF: f64, ndF: f64, noise_amt: f64, vel_decay: f64, clap_tau: f64) {
+    if a >= b_end { return }
+    let sr = d.rate.to_f64()
+    let ratios: [f64; 6] = [2.0, 3.01, 4.17, 5.43, 6.79, 8.21]
+    let bursts: [f64; 4] = [0.0, 0.009, 0.019, 0.030]
+    let count = d.v.len() / D_STRIDE
+    let vi: u64 = 0
+    while vi < count {
+        let vb = vi * D_STRIDE
+        let age = d.v[vb + D_AGE]
+        let i = std.f64.max(a.to_f64(), d.v[vb + D_START]).to_u64()
+        let life = d.v[vb + D_LIFE]
+        let decay_scale = if vel_decay != 0.0 { std.f64.max(0.05, 1.0 + vel_decay * (d.v[vb + D_VELNOR] - 1.0)) } else { 1.0 }
+        let bF = bodyF * decay_scale
+        let nF = ndF * decay_scale
+        let mode = d.v[vb + D_MODE].to_u64()
+        while i < b_end && age < life {
+            let ns = lcg_step(d.v[vb + D_SEED])
+            d.v[vb + D_SEED] = ns
+            let n = ns / 2147483648.0 - 1.0
+            let s = 0.0
+            if mode == 2 {
+                let env = 0.0
+                for k in 0..4 {
+                    let t = bursts[k] * sr
+                    if age >= t {
+                        env += (1.0 - k.to_f64() * 0.15) * std.f64.exp(-(age - t) / clap_tau)
+                    }
+                }
+                let fnv = if d.v[vb + D_TONE_ON] != 0.0 { biq_run(mut d.v, vb + D_TONE, n) } else { n }
+                s = noise_amt * fnv * env
+            } else if mode == 3 {
+                let tune = voice_bend_factor(d.v, vb, age, D_BEND_ACT, D_BEND_FROM)
+                let base = d.v[vb + D_F0] * 3.0 * tune
+                let metal = 0.0
+                for k in 0..6 {
+                    let ph = d.v[vb + D_PHASES + k] + (base * ratios[k]) / sr
+                    let ph2 = if ph >= 1.0 { ph - std.f64.floor(ph) } else { ph }
+                    d.v[vb + D_PHASES + k] = ph2
+                    metal += if ph2 < 0.5 { 1.0f64 } else { -1.0f64 }
+                }
+                metal /= 6.0
+                let fnv = if d.v[vb + D_TONE_ON] != 0.0 { biq_run(mut d.v, vb + D_TONE, n) } else { n }
+                s = (metal * 0.7 + noise_amt * fnv) * std.f64.exp((-3.0 * age) / nF)
+            } else {
+                let sweep = if mode == 1 { 0.4 } else if mode == 4 { 0.5 } else { 1.0 }
+                let tune = voice_bend_factor(d.v, vb, age, D_BEND_ACT, D_BEND_FROM)
+                let f = d.v[vb + D_F0] * (1.0 + sweep * std.f64.exp(-age / pdF)) * tune
+                let ph = fract(d.v[vb + D_PH] + f / sr)
+                d.v[vb + D_PH] = ph
+                let body_decay = if mode == 1 { bF * 0.6 } else { bF }
+                let fnv = if d.v[vb + D_TONE_ON] != 0.0 { biq_run(mut d.v, vb + D_TONE, n) } else { n }
+                s = std.f64.sin(TWO_PI * ph) * std.f64.exp((-3.0 * age) / body_decay) +
+                    noise_amt * fnv * std.f64.exp((-3.0 * age) / nF)
+            }
+            s *= d.v[vb + D_AMP] * voice_expr_factor(d.v, vb, age, D_EXPR_ACT, D_EXPR_FROM)
+            d.v[vb + D_LEVEL] = absf(s)
+            d.v[vb + D_LAST_L] = s
+            d.v[vb + D_LAST_R] = s
+            let ol = block.left[i].to_f64()
+            let or = block.right[i].to_f64()
+            block.left[i] = (ol + s).to_f32()
+            block.right[i] = (or + s).to_f32()
+            age += 1.0
+            i += 1
+        }
+        d.v[vb + D_AGE] = age
+        d.v[vb + D_START] = 0.0
+        vi += 1
+    }
+    for i in a..b_end {
+        declick_apply(mut d, base_frame, i, mut block)
+    }
+    drum_prune(mut d)
+}
+
+priv fn drum_process_impl(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    for i in 0..ctx.notes.len() {
+        validate_note(ctx.notes[i])?
+    }
+    sort_note_order(mut d.srt, ctx)
+    let sr = d.rate.to_f64()
+    let pdF = std.f64.max(1.0, (d.p[PD_PITCH_DECAY] * sr) / 1000.0)
+    let bodyF = std.f64.max(1.0, (d.p[PD_BODY_DECAY] * sr) / 1000.0)
+    let ndF = std.f64.max(1.0, (d.p[PD_NOISE_DECAY] * sr) / 1000.0)
+    let noise_amt = clampf(d.p[PD_NOISE], 0.0, 1.0)
+    let vel_decay = d.p[PD_VEL_DECAY]
+    let dec = std.f64.max(pdF, std.f64.max(bodyF, ndF))
+    let life = std.f64.max(8.0, std.f64.ceil(3.0 * dec)) + 1.0
+    let clap_tau = std.f64.max(1.0, 0.008 * sr)
+    let frames = block.left.len()
+    let base_frame = d.st[S_FRAME].to_u64()
+    let cur: u64 = 0
+    for oi in 0..d.srt.len() {
+        let ni = d.srt[oi]
+        let off = ctx.notes[ni].offset
+        let off_c = if off > frames { frames } else { off }
+        if off_c > cur {
+            drum_render(mut d, mut block, cur, off_c, base_frame, pdF, bodyF, ndF, noise_amt, vel_decay, clap_tau)
+            cur = off_c
+        }
+        if off < frames {
+            drum_spawn(mut d, ctx.notes[ni], off, base_frame, life, clap_tau)?
+        }
+    }
+    if cur < frames {
+        drum_render(mut d, mut block, cur, frames, base_frame, pdF, bodyF, ndF, noise_amt, vel_decay, clap_tau)
+    }
+    drum_prune(mut d)
+    let count = d.v.len() / D_STRIDE
+    for vi in 0..count {
+        let vb = vi * D_STRIDE
+        if d.v[vb + D_TONE_ON] != 0.0 {
+            biq_flush(mut d.v, vb + D_TONE)
+        }
+    }
+    d.st[S_FRAME] = (base_frame + frames).to_f64()
+    .Ok(())
+}

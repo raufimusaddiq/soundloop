@@ -1,0 +1,916 @@
+namespace dynamics
+
+const COMP: u8 = 1
+const GATE: u8 = 2
+const LIMITER: u8 = 3
+const MULTIBAND: u8 = 4
+const DEESSER: u8 = 5
+const TRANSIENT: u8 = 6
+const DENORMAL_FLUSH: f64 = 1e-25
+const BIQ_STRIDE: u64 = 9
+const LR4_STRIDE: u64 = 36
+const MB_BIQ_TOTAL: u64 = 432
+const MB_BAND: u64 = 432
+const MB_SCR: u64 = 464
+const MB_BUF_LEN: u64 = 472
+const MAX_RATE: u64 = 1000000
+const MAX_HOLD_FRAMES: u64 = 1000000000000
+
+priv fn abs_f64(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+priv fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    let x = if v < lo { lo } else { v }
+    if x > hi { hi } else { x }
+}
+priv fn db(v: f64) -> f64 { std.f64.pow(10.0, v / 20.0) }
+priv fn coef(ms: f64, sr: f64) -> f64 {
+    if ms <= 0.0 { 1.0 } else { 1.0 - std.f64.exp(-1000.0 / (ms * sr)) }
+}
+priv fn flush(v: f64) -> f64 { if abs_f64(v) < DENORMAL_FLUSH { 0.0 } else { v } }
+priv fn js_round(x: f64) -> f64 {
+    if x >= 0.0 { std.f64.floor(x + 0.5) } else { 0.0 - std.f64.floor(0.0 - x + 0.5) }
+}
+priv fn round_u64(x: f64) -> u64 {
+    let r = js_round(x)
+    if !(r > 0.0) { 0u64 } else if r > 1000000000000.0 { 1000000000000u64 } else { r.to_u64() }
+}
+
+priv fn param_num(params: std.json.Value, key: str, fallback: f64) -> f64 {
+    match params.get_view(key) {
+        .Some(v) => v.as_f64() ?? fallback,
+        .None => fallback,
+    }
+}
+priv fn param_bool(params: std.json.Value, key: str, fallback: bool) -> bool {
+    match params.get_view(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => match v.as_f64() {
+                .Some(n) => n != 0.0,
+                .None => fallback,
+            },
+        },
+        .None => fallback,
+    }
+}
+priv fn param_is(params: std.json.Value, key: str, want: str) -> bool {
+    match params.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s == want,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv struct Cfg {
+    c_thr: f64,
+    c_ratio: f64,
+    c_knee: f64,
+    c_makeup: f64,
+    c_mix: f64,
+    c_dk: f64,
+    c_atk: f64,
+    c_rel: f64,
+    g_thr: f64,
+    g_atk: f64,
+    g_rel: f64,
+    g_hold: u64,
+    g_closed: f64,
+    l_in_g: f64,
+    l_ceiling: f64,
+    l_ceiling_param: f64,
+    l_rel: f64,
+    l_atk: f64,
+    l_look: u64,
+    l_latency: u64,
+    l_size: u64,
+    l_dq_cap: u64,
+    l_bound: f64,
+    m_nb: u64,
+    m_mix: f64,
+    d_thr: f64,
+    d_ratio: f64,
+    d_max_red: f64,
+    d_atk: f64,
+    d_rel: f64,
+    d_listen: bool,
+    d_wide: bool,
+    t_atk_db: f64,
+    t_sus_db: f64,
+    t_out: f64,
+    t_mix: f64,
+    t_fa: f64,
+    t_fr: f64,
+    t_sa: f64,
+    t_srel: f64,
+    t_sm: f64,
+}
+
+priv struct St {
+    c_env: f64,
+    c_dcl: f64,
+    c_dcr: f64,
+    c_gr: f64,
+    c_det_db: f64,
+    g_env: f64,
+    g_hold: u64,
+    g_gr: f64,
+    g_peak: f64,
+    l_n_abs: u64,
+    l_g_env: f64,
+    l_gr: f64,
+    l_peak: f64,
+    l_dq_head: u64,
+    l_dq_count: u64,
+    d_env: f64,
+    d_gr: f64,
+    t_ef: f64,
+    t_es: f64,
+    t_g: f64,
+    t_g_db: f64,
+}
+
+pub struct Device {
+    priv kind: u8,
+    priv rate: u64,
+    priv cfg: Cfg,
+    priv st: St,
+    priv buf: Vec<f64>,
+}
+
+priv fn zero_cfg() -> Cfg {
+    Cfg {
+        c_thr: -18.0, c_ratio: 4.0, c_knee: 0.0, c_makeup: 0.0, c_mix: 1.0,
+        c_dk: 0.0, c_atk: 1.0, c_rel: 1.0,
+        g_thr: -40.0, g_atk: 1.0, g_rel: 1.0, g_hold: 0u64, g_closed: 0.0,
+        l_in_g: 1.0, l_ceiling: 1.0, l_ceiling_param: -1.0, l_rel: 1.0, l_atk: 1.0,
+        l_look: 0u64, l_latency: 0u64, l_size: 80u64, l_dq_cap: 128u64, l_bound: 1.0,
+        m_nb: 3u64, m_mix: 1.0,
+        d_thr: -30.0, d_ratio: 4.0, d_max_red: 12.0, d_atk: 1.0, d_rel: 1.0,
+        d_listen: false, d_wide: false,
+        t_atk_db: 0.0, t_sus_db: 0.0, t_out: 1.0, t_mix: 1.0,
+        t_fa: 1.0, t_fr: 1.0, t_sa: 1.0, t_srel: 1.0, t_sm: 1.0,
+    }
+}
+priv fn zero_st() -> St {
+    St {
+        c_env: 0.0, c_dcl: 0.0, c_dcr: 0.0, c_gr: 0.0, c_det_db: -120.0,
+        g_env: 0.0, g_hold: 0u64, g_gr: 0.0, g_peak: 0.0,
+        l_n_abs: 0u64, l_g_env: 1.0, l_gr: 0.0, l_peak: 0.0, l_dq_head: 0u64, l_dq_count: 0u64,
+        d_env: 0.0, d_gr: 0.0,
+        t_ef: 0.0, t_es: 0.0, t_g: 1.0, t_g_db: 0.0,
+    }
+}
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let s = 1.0
+    let t = 1.0
+    for k in 1..60u64 {
+        let kf = k.to_f64()
+        t *= (x * x) / (4.0 * kf * kf)
+        s += t
+    }
+    s
+}
+
+priv fn biq_run(mut buf: Vec<f64>, base: u64, x: f64) -> f64 {
+    let b0 = buf[base]
+    let b1 = buf[base + 1u64]
+    let b2 = buf[base + 2u64]
+    let a1 = buf[base + 3u64]
+    let a2 = buf[base + 4u64]
+    let x1 = buf[base + 5u64]
+    let x2 = buf[base + 6u64]
+    let y1 = buf[base + 7u64]
+    let y2 = buf[base + 8u64]
+    let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+    buf[base + 6u64] = x1
+    buf[base + 5u64] = x
+    buf[base + 8u64] = y1
+    buf[base + 7u64] = y
+    y
+}
+
+priv fn biq_set_kind(mut buf: Vec<f64>, base: u64, kind: u8, hz: f64, q: f64, sr: f64) -> () {
+    let w = (2.0 * std.f64.PI * clamp(hz, 10.0, sr * 0.49)) / sr
+    let c = std.f64.cos(w)
+    let al = std.f64.sin(w) / (2.0 * max_f64(q, 0.05))
+    let a0 = 1.0 + al
+    if kind == 0u8 {
+        buf[base] = ((1.0 - c) / 2.0) / a0
+        buf[base + 1u64] = (1.0 - c) / a0
+        buf[base + 2u64] = ((1.0 - c) / 2.0) / a0
+        buf[base + 3u64] = (-2.0 * c) / a0
+        buf[base + 4u64] = (1.0 - al) / a0
+    } else if kind == 1u8 {
+        buf[base] = ((1.0 + c) / 2.0) / a0
+        buf[base + 1u64] = -(1.0 + c) / a0
+        buf[base + 2u64] = ((1.0 + c) / 2.0) / a0
+        buf[base + 3u64] = (-2.0 * c) / a0
+        buf[base + 4u64] = (1.0 - al) / a0
+    } else {
+        buf[base] = al / a0
+        buf[base + 1u64] = 0.0
+        buf[base + 2u64] = (-al) / a0
+        buf[base + 3u64] = (-2.0 * c) / a0
+        buf[base + 4u64] = (1.0 - al) / a0
+    }
+}
+
+priv fn lr4_set(mut buf: Vec<f64>, base: u64, hz: f64, sr: f64) -> () {
+    let q = std.f64.sqrt(0.5)
+    biq_set_kind(mut buf, base, 0u8, hz, q, sr)
+    biq_set_kind(mut buf, base + 9u64, 0u8, hz, q, sr)
+    biq_set_kind(mut buf, base + 18u64, 1u8, hz, q, sr)
+    biq_set_kind(mut buf, base + 27u64, 1u8, hz, q, sr)
+}
+
+priv fn lr4_run_low(mut buf: Vec<f64>, base: u64, x: f64) -> f64 {
+    let a = biq_run(mut buf, base, x)
+    biq_run(mut buf, base + 9u64, a)
+}
+priv fn lr4_run_high(mut buf: Vec<f64>, base: u64, x: f64) -> f64 {
+    let a = biq_run(mut buf, base + 18u64, x)
+    biq_run(mut buf, base + 27u64, a)
+}
+priv fn lr4_run_allpass(mut buf: Vec<f64>, base: u64, x: f64) -> f64 {
+    let lo = lr4_run_low(mut buf, base, x)
+    let hi = lr4_run_high(mut buf, base, x)
+    lo + hi
+}
+
+priv fn mb_ap_slot(i: u64, j: u64) -> u64 {
+    if i == 0u64 && j == 1u64 { 3u64 }
+    else if i == 0u64 && j == 2u64 { 4u64 }
+    else { 5u64 }
+}
+priv fn mb_lr_base(c: u64, slot: u64) -> u64 { (c * 6u64 + slot) * LR4_STRIDE }
+
+priv fn lim_centred_peak(
+    mut buf: Vec<f64>,
+    ring_l: u64, ring_r: u64, phase: u64, win: u64,
+    size: u64, i: u64, floor: f64, bound: f64,
+) -> f64 {
+    let pk = 0.0
+    let ii = i.to_i64()
+    for ch in 0..2u64 {
+        let ring = if ch == 0u64 { ring_l } else { ring_r }
+        let wmax = 0.0
+        for j in 0..32u64 {
+            let idx = ii + j.to_i64() - 16i64
+            let v = if idx < 0i64 { 0.0 } else {
+                let q = idx.to_u64() % size
+                buf[ring + q]
+            }
+            buf[win + j] = v
+            let a = abs_f64(v)
+            if a > wmax { wmax = a }
+        }
+        let centre = abs_f64(buf[win + 16u64])
+        if centre > pk { pk = centre }
+        if wmax * bound <= floor {
+            if wmax > pk { pk = wmax }
+        } else {
+            for ph in 1..4u64 {
+                let ker = phase + ph * 32u64
+                let sum = 0.0
+                for j in 0..32u64 {
+                    sum += buf[win + j] * buf[ker + j]
+                }
+                let a = abs_f64(sum)
+                if a > pk { pk = a }
+            }
+        }
+    }
+    pk
+}
+
+pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    if !(params is .Object { .. }) {
+        return .Err("INVALID_INPUT: dynamics params must be a JSON object")
+    }
+    if rate == 0u64 {
+        return .Err("INVALID_INPUT: dynamics sample rate must be positive")
+    }
+    if rate > MAX_RATE {
+        return .Err("INVALID_INPUT: dynamics sample rate exceeds supported maximum")
+    }
+    let sr = rate.to_f64()
+    let cfg = zero_cfg()
+    let buf: Vec<f64> = Vec.new()
+    let k: u8 = 0u8
+    if kind == "stock.compressor" {
+        k = COMP
+        cfg.c_thr = param_num(params, "thresholdDbfs", -18.0)
+        let rr = param_num(params, "ratio", 4.0)
+        cfg.c_ratio = if rr < 1.0 { 1.0 } else { rr }
+        let kn = param_num(params, "kneeDb", 0.0)
+        cfg.c_knee = if kn < 0.0 { 0.0 } else { kn }
+        cfg.c_makeup = db(param_num(params, "makeupDb", 0.0))
+        cfg.c_mix = clamp(param_num(params, "mix", 1.0), 0.0, 1.0)
+        let hp = param_num(params, "detectorHpHz", 0.0)
+        cfg.c_dk = if hp > 0.0 { 1.0 - std.f64.exp((-2.0 * std.f64.PI * hp) / sr) } else { 0.0 }
+        cfg.c_atk = coef(param_num(params, "attackMs", 10.0), sr)
+        cfg.c_rel = coef(param_num(params, "releaseMs", 120.0), sr)
+    } else if kind == "stock.gate" {
+        k = GATE
+        cfg.g_thr = param_num(params, "thresholdDbfs", -40.0)
+        cfg.g_atk = coef(param_num(params, "attackMs", 1.0), sr)
+        cfg.g_rel = coef(param_num(params, "releaseMs", 100.0), sr)
+        let hold_ms = param_num(params, "holdMs", 50.0)
+        cfg.g_hold = round_u64(max_f64(0.0, (hold_ms * sr) / 1000.0))
+        if cfg.g_hold > MAX_HOLD_FRAMES { cfg.g_hold = MAX_HOLD_FRAMES }
+        cfg.g_closed = db(clamp(param_num(params, "rangeDb", -80.0), -100.0, 0.0))
+    } else if kind == "stock.limiter" {
+        k = LIMITER
+        cfg.l_in_g = db(param_num(params, "inputGainDb", 0.0))
+        cfg.l_ceiling_param = param_num(params, "ceilingDbtp", -1.0)
+        cfg.l_ceiling = db(cfg.l_ceiling_param - 0.03)
+        cfg.l_rel = coef(param_num(params, "releaseMs", 100.0), sr)
+        let la_ms = param_num(params, "lookaheadMs", 4.0)
+        let max_look = round_u64(js_round((10.0 * sr) / 1000.0))
+        let l_round = js_round((la_ms * sr) / 1000.0)
+        let l_clamped = clamp(l_round, 0.0, max_look.to_f64())
+        cfg.l_look = l_clamped.to_u64()
+        let lat_round = js_round((clamp(la_ms, 0.0, 10.0) * sr) / 1000.0)
+        cfg.l_latency = clamp(lat_round, 0.0, max_look.to_f64()).to_u64()
+        cfg.l_size = max_look + 80u64
+        cfg.l_dq_cap = max_look + 128u64
+        let lead = cfg.l_look.to_i64() - 31i64
+        cfg.l_atk = if cfg.l_look == 0u64 || lead <= 0i64 { 1.0 } else {
+            1.0 - std.f64.exp(-8.0 / lead.to_f64())
+        }
+        let size = cfg.l_size
+        let dq_cap = cfg.l_dq_cap
+        let phase_off = 2u64 * size
+        let dq_i_off = phase_off + 128u64
+        let dq_v_off = dq_i_off + dq_cap
+        let win_off = dq_v_off + dq_cap
+        let total = win_off + 32u64
+        buf = Vec.filled(total, 0.0)
+        let i0b = bessel_i0(8.0)
+        let max_sum = 0.0
+        for p in 0..4u64 {
+            let pf = p.to_f64()
+            let sum = 0.0
+            for j in 0..32u64 {
+                let d = 0.0 - pf / 4.0 - (j.to_f64() - 16.0)
+                let sinc = if d == 0.0 { 1.0 } else {
+                    std.f64.sin(std.f64.PI * d) / (std.f64.PI * d)
+                }
+                let r = d / 16.0
+                let ar = abs_f64(r)
+                let window = if ar <= 1.0 {
+                    let rad = 1.0 - r * r
+                    let qv = if rad < 0.0 { 0.0 } else { rad }
+                    bessel_i0(8.0 * std.f64.sqrt(qv)) / i0b
+                } else { 0.0 }
+                let h = sinc * window
+                buf[phase_off + p * 32u64 + j] = h
+                sum += h
+            }
+            let asum = 0.0
+            for j in 0..32u64 {
+                let h = buf[phase_off + p * 32u64 + j] / sum
+                buf[phase_off + p * 32u64 + j] = h
+                asum += abs_f64(h)
+            }
+            if asum > max_sum { max_sum = asum }
+        }
+        cfg.l_bound = 1e-9 + max_sum
+        let _size_check = dq_v_off + win_off
+    } else if kind == "stock.multiband" {
+        k = MULTIBAND
+        cfg.m_nb = if param_is(params, "bands", "4") { 4u64 } else { 3u64 }
+        cfg.m_mix = clamp(param_num(params, "mix", 1.0), 0.0, 1.0)
+        buf = Vec.filled(MB_BUF_LEN, 0.0)
+        let xs0 = clamp(param_num(params, "lowHz", 150.0), 20.0, sr * 0.45)
+        let xs1: f64 = 0.0
+        let xs2: f64 = 0.0
+        if cfg.m_nb == 4u64 {
+            xs1 = clamp(param_num(params, "midHz", 1000.0), xs0 * 1.2, sr * 0.45)
+            xs2 = clamp(param_num(params, "highHz", 5000.0), xs1 * 1.2, sr * 0.45)
+        } else {
+            xs1 = clamp(param_num(params, "highHz", 5000.0), xs0 * 1.2, sr * 0.45)
+            xs2 = sr * 0.45
+        }
+        let nxc = cfg.m_nb - 1u64
+        for c in 0..2u64 {
+            lr4_set(mut buf, mb_lr_base(c, 0u64), xs0, sr)
+            if nxc >= 2u64 {
+                lr4_set(mut buf, mb_lr_base(c, 1u64), xs1, sr)
+                lr4_set(mut buf, mb_lr_base(c, 3u64), xs1, sr)
+            }
+            if nxc >= 3u64 {
+                lr4_set(mut buf, mb_lr_base(c, 2u64), xs2, sr)
+                lr4_set(mut buf, mb_lr_base(c, 4u64), xs2, sr)
+                lr4_set(mut buf, mb_lr_base(c, 5u64), xs2, sr)
+            }
+        }
+        for i in 0..4u64 {
+            let base = MB_BAND + i * 8u64
+            if i < cfg.m_nb {
+                let bn = i + 1u64
+                let thr = param_num(params, "band${bn}ThresholdDb", -24.0)
+                let ratio_raw = param_num(params, "band${bn}Ratio", 2.0)
+                let ratio = if ratio_raw < 1.0 { 1.0 } else { ratio_raw }
+                let atk_c = coef(param_num(params, "band${bn}AttackMs", 20.0), sr)
+                let rel_c = coef(param_num(params, "band${bn}ReleaseMs", 150.0), sr)
+                let makeup = db(param_num(params, "band${bn}MakeupDb", 0.0))
+                let bypass = param_bool(params, "band${bn}Bypass", false)
+                buf[base] = thr
+                buf[base + 1u64] = ratio
+                buf[base + 2u64] = atk_c
+                buf[base + 3u64] = rel_c
+                buf[base + 4u64] = makeup
+                buf[base + 5u64] = if bypass { 0.0 } else { 1.0 }
+                buf[base + 6u64] = 0.0
+                buf[base + 7u64] = 0.0
+            }
+        }
+    } else if kind == "stock.deesser" {
+        k = DEESSER
+        buf = Vec.filled(18u64, 0.0)
+        let hz = clamp(param_num(params, "freqHz", 6500.0), 3000.0, sr * 0.45)
+        let q = clamp(param_num(params, "bandwidthQ", 2.0), 0.3, 10.0)
+        biq_set_kind(mut buf, 0u64, 2u8, hz, q, sr)
+        biq_set_kind(mut buf, 9u64, 2u8, hz, q, sr)
+        cfg.d_thr = param_num(params, "thresholdDb", -30.0)
+        let rr = param_num(params, "ratio", 4.0)
+        cfg.d_ratio = if rr < 1.0 { 1.0 } else { rr }
+        cfg.d_max_red = clamp(param_num(params, "maxReductionDb", 12.0), 0.0, 24.0)
+        cfg.d_atk = coef(param_num(params, "attackMs", 0.5), sr)
+        cfg.d_rel = coef(param_num(params, "releaseMs", 40.0), sr)
+        cfg.d_listen = param_bool(params, "listen", false)
+        cfg.d_wide = param_is(params, "mode", "wide")
+    } else if kind == "stock.transient" {
+        k = TRANSIENT
+        let a_ms = param_num(params, "attackMs", 10.0)
+        let r_ms = param_num(params, "releaseMs", 150.0)
+        cfg.t_fa = coef(max_f64(0.02, a_ms / 10.0), sr)
+        cfg.t_fr = coef(max_f64(0.2, r_ms / 10.0), sr)
+        cfg.t_sa = coef(a_ms, sr)
+        cfg.t_srel = coef(r_ms, sr)
+        cfg.t_sm = coef(0.5, sr)
+        cfg.t_atk_db = param_num(params, "attackDb", 0.0)
+        cfg.t_sus_db = param_num(params, "sustainDb", 0.0)
+        cfg.t_out = db(param_num(params, "outputGainDb", 0.0))
+        cfg.t_mix = clamp(param_num(params, "mix", 1.0), 0.0, 1.0)
+    } else {
+        return .Err("UNSUPPORTED: dynamics device ${kind}")
+    }
+    .Ok(Device { kind: k, rate: rate, cfg: cfg, st: zero_st(), buf: buf })
+}
+
+priv fn comp_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    if ctx.sidechain is .Some(sc) {
+        if sc.left.len() != n || sc.right.len() != n {
+            return .Err("INVALID_INPUT: sidechain length differs from audio block")
+        }
+    }
+    let thr = d.cfg.c_thr
+    let ratio = d.cfg.c_ratio
+    let knee = d.cfg.c_knee
+    let makeup = d.cfg.c_makeup
+    let mix = d.cfg.c_mix
+    let dk = d.cfg.c_dk
+    let atk = d.cfg.c_atk
+    let rel = d.cfg.c_rel
+    let env = d.st.c_env
+    let dcl = d.st.c_dcl
+    let dcr = d.st.c_dcr
+    let detdb = d.st.c_det_db
+    let gr = d.st.c_gr
+    for i in 0..n {
+        let xl0 = block.left[i].to_f64()
+        let xr0 = block.right[i].to_f64()
+        let kx = if ctx.sidechain is .Some(sc) { sc.left[i].to_f64() } else { xl0 }
+        let kxr = if ctx.sidechain is .Some(sc) { sc.right[i].to_f64() } else { xr0 }
+        let x = kx
+        let xr = kxr
+        if dk > 0.0 {
+            dcl += dk * (x - dcl)
+            dcr += dk * (xr - dcr)
+            x -= dcl
+            xr -= dcr
+        }
+        let a = max_f64(abs_f64(x), abs_f64(xr))
+        env += (a - env) * (if a > env { atk } else { rel })
+        detdb = 20.0 * std.f64.log10(max_f64(env, 1e-6))
+        let over = detdb - thr
+        let red = 0.0
+        if knee == 0.0 {
+            if over > 0.0 { red = over * (1.0 - 1.0 / ratio) }
+        } else if over > knee / 2.0 {
+            red = over * (1.0 - 1.0 / ratio)
+        } else if over > -knee / 2.0 {
+            let t = over + knee / 2.0
+            red = ((1.0 - 1.0 / ratio) * t * t) / (2.0 * knee)
+        }
+        gr = red
+        let g = db(-red) * makeup
+        block.left[i] = (xl0 + (xl0 * g - xl0) * mix).to_f32()
+        block.right[i] = (xr0 + (xr0 * g - xr0) * mix).to_f32()
+    }
+    d.st.c_env = flush(env)
+    d.st.c_dcl = flush(dcl)
+    d.st.c_dcr = flush(dcr)
+    d.st.c_det_db = detdb
+    d.st.c_gr = gr
+    .Ok(())
+}
+
+priv fn gate_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    if ctx.sidechain is .Some(sc) {
+        if sc.left.len() != n || sc.right.len() != n {
+            return .Err("INVALID_INPUT: sidechain length differs from audio block")
+        }
+    }
+    let thr = d.cfg.g_thr
+    let atk = d.cfg.g_atk
+    let rel = d.cfg.g_rel
+    let hold_frames = d.cfg.g_hold
+    let closed = d.cfg.g_closed
+    let env = d.st.g_env
+    let hold = d.st.g_hold
+    let block_gr = 0.0
+    for i in 0..n {
+        let xl0 = block.left[i].to_f64()
+        let xr0 = block.right[i].to_f64()
+        let kx = if ctx.sidechain is .Some(sc) { sc.left[i].to_f64() } else { xl0 }
+        let kxr = if ctx.sidechain is .Some(sc) { sc.right[i].to_f64() } else { xr0 }
+        let a = max_f64(abs_f64(kx), abs_f64(kxr))
+        let det_db = 20.0 * std.f64.log10(max_f64(a, 1e-6))
+        let target: f64 = 0.0
+        if det_db >= thr {
+            hold = hold_frames
+            target = 1.0
+        } else if hold > 0u64 {
+            hold = hold - 1u64
+            target = 1.0
+        } else {
+            hold = 0u64
+            target = 0.0
+        }
+        env += (target - env) * (if target > env { atk } else { rel })
+        let g = closed + (1.0 - closed) * env
+        block.left[i] = (xl0 * g).to_f32()
+        block.right[i] = (xr0 * g).to_f32()
+        let red = max_f64(0.0, -20.0 * std.f64.log10(max_f64(g, 1e-6)))
+        if red > block_gr { block_gr = red }
+    }
+    d.st.g_env = env
+    d.st.g_hold = hold
+    d.st.g_gr = block_gr
+    if block_gr > d.st.g_peak { d.st.g_peak = block_gr }
+    .Ok(())
+}
+
+priv fn limiter_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    let in_g = d.cfg.l_in_g
+    let ceiling = d.cfg.l_ceiling
+    let rel_c = d.cfg.l_rel
+    let atk_c = d.cfg.l_atk
+    let look = d.cfg.l_look
+    let size = d.cfg.l_size
+    let dq_cap = d.cfg.l_dq_cap
+    let bound = d.cfg.l_bound
+    let ring_l = 0u64
+    let ring_r = size
+    let phase = 2u64 * size
+    let dq_i = phase + 128u64
+    let dq_v = dq_i + dq_cap
+    let win = dq_v + dq_cap
+    let n_abs = d.st.l_n_abs
+    let g_env = d.st.l_g_env
+    let head = d.st.l_dq_head
+    let count = d.st.l_dq_count
+    let block_gr = 0.0
+    let max_look_i = look.to_i64()
+    for i in 0..n {
+        let xl = block.left[i].to_f64() * in_g
+        let xr = block.right[i].to_f64() * in_g
+        let slot = n_abs % size
+        d.buf[ring_l + slot] = xl.to_f32().to_f64()
+        d.buf[ring_r + slot] = xr.to_f32().to_f64()
+        if look > 0u64 {
+            let i_new_i = n_abs.to_i64() - 15i64
+            if i_new_i >= 0i64 {
+                let i_new = i_new_i.to_u64()
+                let pk = lim_centred_peak(mut d.buf, ring_l, ring_r, phase, win, size, i_new, ceiling, bound)
+                let need = if pk > ceiling { ceiling / pk } else { 1.0 }
+                while count > 0u64 {
+                    let last = head + count - 1u64
+                    if d.buf[dq_v + last] >= need {
+                        count -= 1u64
+                    } else { break }
+                }
+                let tail = head + count
+                if tail >= dq_cap {
+                    for k in 0..count {
+                        d.buf[dq_i + k] = d.buf[dq_i + head + k]
+                        d.buf[dq_v + k] = d.buf[dq_v + head + k]
+                    }
+                    head = 0u64
+                    tail = count
+                }
+                d.buf[dq_i + tail] = i_new_i.to_f64()
+                d.buf[dq_v + tail] = need
+                count += 1u64
+            }
+            let m_i = n_abs.to_i64() - max_look_i
+            let min_idx = m_i - 15i64
+            while count > 0u64 && d.buf[dq_i + head] < min_idx.to_f64() {
+                head += 1u64
+                count -= 1u64
+            }
+            let active = if count > 0u64 { d.buf[dq_v + head] } else { 1.0 }
+            if active < g_env {
+                g_env += (active - g_env) * atk_c
+            } else if active > g_env {
+                g_env += (active - g_env) * rel_c
+            }
+            if g_env < 0.0 { g_env = 0.0 }
+            if g_env > 1.0 { g_env = 1.0 }
+            if m_i >= 0i64 {
+                let q = m_i.to_u64() % size
+                let sl = d.buf[ring_l + q]
+                let sr = d.buf[ring_r + q]
+                block.left[i] = (sl * g_env).to_f32()
+                block.right[i] = (sr * g_env).to_f32()
+                let red = if g_env < 0.999999 {
+                    max_f64(0.0, -20.0 * std.f64.log10(max_f64(g_env, 1e-6)))
+                } else { 0.0 }
+                if red > block_gr { block_gr = red }
+            } else {
+                block.left[i] = 0.0f32
+                block.right[i] = 0.0f32
+            }
+        } else {
+            let pk = max_f64(abs_f64(xl), abs_f64(xr))
+            let target = if pk > ceiling { ceiling / pk } else { 1.0 }
+            if target < g_env { g_env = target }
+            else if target > g_env { g_env += (target - g_env) * rel_c }
+            block.left[i] = (xl * g_env).to_f32()
+            block.right[i] = (xr * g_env).to_f32()
+            let red = if g_env < 0.999999 {
+                max_f64(0.0, -20.0 * std.f64.log10(max_f64(g_env, 1e-6)))
+            } else { 0.0 }
+            if red > block_gr { block_gr = red }
+        }
+        n_abs += 1u64
+    }
+    d.st.l_n_abs = n_abs
+    d.st.l_g_env = g_env
+    d.st.l_dq_head = head
+    d.st.l_dq_count = count
+    d.st.l_gr = block_gr
+    if block_gr > d.st.l_peak { d.st.l_peak = block_gr }
+    .Ok(())
+}
+
+priv fn multiband_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    let nb = d.cfg.m_nb
+    let mix = d.cfg.m_mix
+    for s in 0..n {
+        for c in 0..2u64 {
+            let rest = if c == 0u64 { block.left[s].to_f64() } else { block.right[s].to_f64() }
+            for k in 0..nb {
+                let y: f64 = 0.0
+                if k < nb - 1u64 {
+                    let base_xo = mb_lr_base(c, k)
+                    y = lr4_run_low(mut d.buf, base_xo, rest)
+                    let hi = lr4_run_high(mut d.buf, base_xo, rest)
+                    rest = hi
+                    let j = k + 1u64
+                    while j < nb - 1u64 {
+                        let slot = mb_ap_slot(k, j)
+                        y = lr4_run_allpass(mut d.buf, mb_lr_base(c, slot), y)
+                        j += 1u64
+                    }
+                } else {
+                    y = rest
+                }
+                d.buf[MB_SCR + c * 4u64 + k] = y
+            }
+        }
+        let out_l = 0.0
+        let out_r = 0.0
+        let worst = 0.0
+        for k in 0..nb {
+            let base = MB_BAND + k * 8u64
+            let bl = d.buf[MB_SCR + k]
+            let br = d.buf[MB_SCR + 4u64 + k]
+            let red = 0.0
+            let gain = 1.0
+            let live = d.buf[base + 5u64]
+            if live != 0.0 {
+                let a = max_f64(abs_f64(bl), abs_f64(br))
+                let env = d.buf[base + 6u64]
+                let thr = d.buf[base]
+                let ratio = d.buf[base + 1u64]
+                let atk = d.buf[base + 2u64]
+                let rel = d.buf[base + 3u64]
+                let makeup = d.buf[base + 4u64]
+                env += (a - env) * (if a > env { atk } else { rel })
+                d.buf[base + 6u64] = env
+                let over = 20.0 * std.f64.log10(max_f64(env, 1e-6)) - thr
+                if over > 0.0 {
+                    red = over * (1.0 - 1.0 / ratio)
+                    gain = db(-red) * makeup
+                } else {
+                    red = 0.0
+                    gain = makeup
+                }
+            }
+            d.buf[base + 7u64] = red
+            let gg = 1.0 - mix + mix * gain
+            out_l += bl * gg
+            out_r += br * gg
+            if red > worst { worst = red }
+        }
+        block.left[s] = out_l.to_f32()
+        block.right[s] = out_r.to_f32()
+    }
+    for q in 0..48u64 {
+        for slot in 5..9u64 {
+            let idx = q * 9u64 + slot
+            d.buf[idx] = flush(d.buf[idx])
+        }
+    }
+    for k in 0..4u64 {
+        let idx = MB_BAND + k * 8u64 + 6u64
+        d.buf[idx] = flush(d.buf[idx])
+    }
+    .Ok(())
+}
+
+priv fn deesser_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    let thr = d.cfg.d_thr
+    let ratio = d.cfg.d_ratio
+    let max_red = d.cfg.d_max_red
+    let atk = d.cfg.d_atk
+    let rel = d.cfg.d_rel
+    let listen = d.cfg.d_listen
+    let wide = d.cfg.d_wide
+    let env = d.st.d_env
+    let gr = d.st.d_gr
+    for i in 0..n {
+        let xl = block.left[i].to_f64()
+        let xr = block.right[i].to_f64()
+        let bl = biq_run(mut d.buf, 0u64, xl)
+        let br = biq_run(mut d.buf, 9u64, xr)
+        let a = max_f64(abs_f64(bl), abs_f64(br))
+        env += (a - env) * (if a > env { atk } else { rel })
+        let over = 20.0 * std.f64.log10(max_f64(env, 1e-6)) - thr
+        gr = if over > 0.0 { min_f64(max_red, over * (1.0 - 1.0 / ratio)) } else { 0.0 }
+        let g = db(-gr)
+        if listen {
+            block.left[i] = bl.to_f32()
+            block.right[i] = br.to_f32()
+        } else if wide {
+            block.left[i] = (xl * g).to_f32()
+            block.right[i] = (xr * g).to_f32()
+        } else {
+            block.left[i] = (xl + (g - 1.0) * bl).to_f32()
+            block.right[i] = (xr + (g - 1.0) * br).to_f32()
+        }
+    }
+    for base in 1..3u64 {
+        let off = (base - 1u64) * 9u64
+        for slot in 5..9u64 {
+            d.buf[off + slot] = flush(d.buf[off + slot])
+        }
+    }
+    d.st.d_env = flush(env)
+    d.st.d_gr = gr
+    .Ok(())
+}
+
+priv fn transient_process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    let fa = d.cfg.t_fa
+    let fr = d.cfg.t_fr
+    let sa = d.cfg.t_sa
+    let srel = d.cfg.t_srel
+    let sm = d.cfg.t_sm
+    let atk_db = d.cfg.t_atk_db
+    let sus_db = d.cfg.t_sus_db
+    let out = d.cfg.t_out
+    let mix = d.cfg.t_mix
+    let ef = d.st.t_ef
+    let es = d.st.t_es
+    let g = d.st.t_g
+    let g_db = d.st.t_g_db
+    for i in 0..n {
+        let xl = block.left[i].to_f64()
+        let xr = block.right[i].to_f64()
+        let a = max_f64(abs_f64(xl), abs_f64(xr))
+        ef += (a - ef) * (if a > ef { fa } else { fr })
+        es += (a - es) * (if a > es { sa } else { srel })
+        let diff = 20.0 * std.f64.log10(max_f64(ef, 1e-5) / max_f64(es, 1e-5))
+        let wa = clamp((diff - 1.5) / 4.5, 0.0, 1.0)
+        g_db = wa * atk_db + (1.0 - wa) * sus_db
+        g += (db(g_db) - g) * sm
+        let k = (1.0 - mix + mix * g) * out
+        block.left[i] = (xl * k).to_f32()
+        block.right[i] = (xr * k).to_f32()
+    }
+    d.st.t_ef = flush(ef)
+    d.st.t_es = flush(es)
+    d.st.t_g = g
+    d.st.t_g_db = g_db
+    .Ok(())
+}
+
+pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    if block.left.len() != block.right.len() {
+        return .Err("INVALID_INPUT: stereo channel lengths differ")
+    }
+    if d.kind == COMP { return comp_process(mut d, mut block, ctx) }
+    if d.kind == GATE { return gate_process(mut d, mut block, ctx) }
+    if d.kind == LIMITER { return limiter_process(mut d, mut block, ctx) }
+    if d.kind == MULTIBAND { return multiband_process(mut d, mut block, ctx) }
+    if d.kind == DEESSER { return deesser_process(mut d, mut block, ctx) }
+    if d.kind == TRANSIENT { return transient_process(mut d, mut block, ctx) }
+    .Err("UNSUPPORTED: unknown dynamics device")
+}
+
+pub fn reset(mut d: Device) {
+    d.st = zero_st()
+    if d.kind == LIMITER {
+        let size = d.cfg.l_size
+        let dq_cap = d.cfg.l_dq_cap
+        let phase = 2u64 * size
+        let dq_i = phase + 128u64
+        let dq_v = dq_i + dq_cap
+        for i in 0..size {
+            d.buf[i] = 0.0
+            d.buf[size + i] = 0.0
+        }
+        for i in 0..dq_cap {
+            d.buf[dq_i + i] = 0.0
+            d.buf[dq_v + i] = 0.0
+        }
+    } else if d.kind == MULTIBAND {
+        for q in 0..48u64 {
+            for slot in 5..9u64 {
+                d.buf[q * 9u64 + slot] = 0.0
+            }
+        }
+        for k in 0..4u64 {
+            let base = MB_BAND + k * 8u64
+            d.buf[base + 6u64] = 0.0
+            d.buf[base + 7u64] = 0.0
+        }
+    } else if d.kind == DEESSER {
+        for base in 0..2u64 {
+            let off = base * 9u64
+            for slot in 5..9u64 {
+                d.buf[off + slot] = 0.0
+            }
+        }
+    }
+}
+
+pub fn latency(d: Device) -> u64 {
+    if d.kind == LIMITER { d.cfg.l_latency } else { 0u64 }
+}
+
+pub fn telemetry(d: Device) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    if d.kind == COMP {
+        o.push("gainReductionDb", std.json.Value.from_f64(d.st.c_gr))
+        o.push("detectorDb", std.json.Value.from_f64(d.st.c_det_db))
+    } else if d.kind == GATE {
+        o.push("gainReductionDb", std.json.Value.from_f64(d.st.g_gr))
+        o.push("peakGainReductionDb", std.json.Value.from_f64(d.st.g_peak))
+    } else if d.kind == LIMITER {
+        o.push("gainReductionDb", std.json.Value.from_f64(d.st.l_gr))
+        o.push("peakGainReductionDb", std.json.Value.from_f64(d.st.l_peak))
+        o.push("ceilingDbtp", std.json.Value.from_f64(d.cfg.l_ceiling_param))
+    } else if d.kind == MULTIBAND {
+        let r0 = d.buf[MB_BAND + 7u64]
+        let r1 = d.buf[MB_BAND + 8u64 + 7u64]
+        let r2 = d.buf[MB_BAND + 16u64 + 7u64]
+        let r3 = d.buf[MB_BAND + 24u64 + 7u64]
+        let w = max_f64(max_f64(r0, r1), max_f64(r2, r3))
+        o.push("gainReductionDb", std.json.Value.from_f64(w))
+        o.push("band1Db", std.json.Value.from_f64(r0))
+        o.push("band2Db", std.json.Value.from_f64(r1))
+        o.push("band3Db", std.json.Value.from_f64(r2))
+        o.push("band4Db", std.json.Value.from_f64(r3))
+    } else if d.kind == DEESSER {
+        o.push("gainReductionDb", std.json.Value.from_f64(d.st.d_gr))
+    } else if d.kind == TRANSIENT {
+        o.push("gainDb", std.json.Value.from_f64(d.st.t_g_db))
+    }
+    o.finish()
+}

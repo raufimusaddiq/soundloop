@@ -1,0 +1,263 @@
+namespace spacefx
+
+priv fn json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn open_ok(kind: str, params: std.json.Value, rate: u64) -> Device fails { NotFound } {
+    match open(kind, params, rate) {
+        .Ok(d) => d,
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn open_err(kind: str, params: std.json.Value, rate: u64) -> bool {
+    match open(kind, params, rate) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+priv fn run_ok(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> bool {
+    match process(mut d, mut block, ctx) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn run_err(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> bool {
+    match process(mut d, mut block, ctx) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+priv fn set_ir_ok(mut d: Device, left: Vec<f32>, right: Vec<f32>) -> bool {
+    match set_ir(mut d, left, right) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn set_ir_err(mut d: Device, left: Vec<f32>, right: Vec<f32>) -> bool {
+    match set_ir(mut d, left, right) {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+priv fn max_abs(block: signal.Block, from: u64, until: u64) -> f32 {
+    let m: f32 = 0.0
+    for i in from..until {
+        let a = block.left[i].abs()
+        let b = block.right[i].abs()
+        if a > m { m = a }
+        if b > m { m = b }
+    }
+    m
+}
+
+priv fn jazz_f64(v: std.json.Value, key: str) -> f64 {
+    let x = v.get(key) ?? .Null
+    x.as_f64() ?? 0.0
+}
+
+test "native-open-validates-kind-rate-and-params" {
+    let empty = json("{}")
+    assert open_err("stock.unknown", empty, 8000)
+    assert open_err("stock.delay", empty, 0)
+    assert open_err("stock.delay", json("[]"), 8000)
+    let d = open_ok("stock.delay", empty, 8000)?
+    assert latency(d) == 0
+    let t = telemetry(d)
+    assert (t.get("echoMs") ?? .Null).as_f64() == .Some(250.0)
+}
+
+test "native-delay-echo-feedback-and-pingpong" {
+    let params = json("{\"time\":10,\"feedback\":0.5,\"pingPong\":false,\"hpHz\":20,\"lpHz\":20000,\"mix\":1}")
+    let d = open_ok("stock.delay", params, 8000)?
+    let block = signal.silence(260)
+    block.left[0] = 1.0
+    assert run_ok(mut d, mut block, signal.Context {})
+    assert block.left[0].abs() < 1e-6
+    assert block.left[80] > 0.5
+    assert block.left[160].abs() > 0.15
+    assert block.left[160].abs() < block.left[80].abs()
+    assert block.right[80].abs() < 1e-4
+    let tele = telemetry(d)
+    assert (jazz_f64(tele, "echoMs") - 10.0).abs() < 1e-9
+
+    let ping = open_ok("stock.delay", json("{\"time\":10,\"feedback\":0.5,\"pingPong\":true,\"hpHz\":20,\"lpHz\":20000,\"mix\":1}"), 8000)?
+    let pblock = signal.silence(260)
+    pblock.left[0] = 1.0
+    pblock.right[0] = 1.0
+    assert run_ok(mut ping, mut pblock, signal.Context {})
+    assert pblock.left[80] > 0.4
+    assert pblock.right[80].abs() < 1e-3
+    assert pblock.right[160] > 0.1
+    assert pblock.left[160].abs() < 0.01
+}
+
+test "native-delay-division-tempo-change-and-reset" {
+    let params = json("{\"time\":\"1/4\",\"feedback\":0,\"pingPong\":false,\"hpHz\":20,\"lpHz\":20000,\"mix\":1}")
+    let d = open_ok("stock.delay", params, 8000)?
+    let block = signal.silence(2100)
+    block.left[0] = 1.0
+    assert run_ok(mut d, mut block, signal.Context { bpm: 240.0, bpm_end: 240.0 })
+    assert block.left[1999].abs() < 1e-5
+    assert block.left[2000] > 0.5
+    let tele = telemetry(d)
+    assert (jazz_f64(tele, "echoMs") - 250.0).abs() < 1e-9
+    assert run_err(mut d, mut block.clone(), signal.Context { bpm: 0.0 })
+    let d2 = open_ok("stock.delay", params, 8000)?
+    let b2 = signal.silence(300)
+    b2.left[0] = 1.0
+    assert run_ok(mut d2, mut b2, signal.Context {})
+    reset(mut d2)
+    let b3 = signal.silence(300)
+    assert run_ok(mut d2, mut b3, signal.Context {})
+    assert max_abs(b3, 0, 300) == 0.0
+    let unequal = signal.Block { left: [0.0f32, 0.0f32], right: [0.0f32] }
+    assert run_err(mut d2, mut unequal, signal.Context {})
+    let bad = signal.silence(4)
+    bad.left[2] = std.f32.NAN
+    assert run_err(mut d2, mut bad, signal.Context {})
+}
+
+test "native-reverb-early-field-damping-and-reset" {
+    let params = json("{\"mix\":1,\"preDelayMs\":0,\"decayS\":0.5,\"erMix\":1,\"dampingDb\":0,\"lowCutHz\":20,\"width\":1,\"roomSize\":0.5,\"modRateHz\":0.05,\"modDepthMs\":0,\"highCutHz\":20000}")
+    let d = open_ok("stock.reverb", params, 8000)?
+    assert latency(d) == 0
+    let block = signal.silence(1600)
+    block.left[0] = 1.0
+    block.right[0] = 1.0
+    assert run_ok(mut d, mut block, signal.Context {})
+    assert signal.first_invalid(block) == .None
+    assert max_abs(block, 0, 60) > 1e-4
+    assert max_abs(block, 300, 1200) > 1e-4
+    let tele = telemetry(d)
+    assert (jazz_f64(tele, "tailMs") - 500.0).abs() < 1e-9
+    reset(mut d)
+    let zero = signal.silence(1000)
+    assert run_ok(mut d, mut zero, signal.Context {})
+    assert max_abs(zero, 0, 1000) == 0.0
+
+    let bright = open_ok("stock.reverb", json("{\"mix\":1,\"preDelayMs\":0,\"decayS\":0.5,\"erMix\":0,\"dampingDb\":0,\"lowCutHz\":20,\"roomSize\":0.5,\"modDepthMs\":0}"), 8000)?
+    let dark = open_ok("stock.reverb", json("{\"mix\":1,\"preDelayMs\":0,\"decayS\":0.5,\"erMix\":0,\"dampingDb\":24,\"lowCutHz\":20,\"roomSize\":0.5,\"modDepthMs\":0}"), 8000)?
+    let bb = signal.silence(1400)
+    let db = signal.silence(1400)
+    bb.left[0] = 1.0
+    db.left[0] = 1.0
+    assert run_ok(mut bright, mut bb, signal.Context {})
+    assert run_ok(mut dark, mut db, signal.Context {})
+    let eb = 0.0
+    let ed = 0.0
+    for i in 250..1200 {
+        eb += bb.left[i].to_f64() * bb.left[i].to_f64()
+        ed += db.left[i].to_f64() * db.left[i].to_f64()
+    }
+    assert eb > 0.0
+    assert ed < eb
+}
+
+test "native-convolver-latency-seam-and-reset" {
+    let params = json("{\"preDelayMs\":0,\"hpHz\":20,\"lpHz\":20000,\"mix\":1,\"width\":0,\"outputGainDb\":0,\"decayTrimS\":1}")
+    let d = open_ok("stock.convolver", params, 8000)?
+    assert latency(d) == 512
+    let ir: Vec<f32> = [1.0, -1.0]
+    assert set_ir_ok(mut d, ir, ir)
+    let block = signal.silence(1200)
+    block.left[0] = 1.0
+    block.right[0] = 1.0
+    assert run_ok(mut d, mut block, signal.Context {})
+    assert max_abs(block, 0, 512) < 1e-6
+    assert block.left[512] > 0.3
+    assert block.left[513] < -0.1
+    let tele = telemetry(d)
+    assert (jazz_f64(tele, "tailMs") - 0.25).abs() < 1e-9
+    assert jazz_f64(tele, "peak") > 0.3
+    reset(mut d)
+    let zero = signal.silence(1200)
+    assert run_ok(mut d, mut zero, signal.Context {})
+    assert max_abs(zero, 0, 1200) == 0.0
+    let preset = open_ok("stock.convolver", json("{\"preset\":\"tight_chamber\"}"), 8000)?
+    assert latency(preset) == 512
+    let ptele = telemetry(preset)
+    assert (jazz_f64(ptele, "tailMs") - 710.0).abs() < 1e-6
+    let pblock = signal.silence(1200)
+    pblock.left[0] = 1.0
+    assert run_ok(mut preset, mut pblock, signal.Context {})
+    assert max_abs(pblock, 0, 1200) > 0.0
+    assert open_err("stock.convolver", json("{\"asset\":\"abc\"}"), 8000)
+    let d2 = open_ok("stock.convolver", json("{}"), 8000)?
+    let empty: Vec<f32> = []
+    assert set_ir_err(mut d2, empty, empty)
+    let a: Vec<f32> = [1.0, 0.0]
+    let b: Vec<f32> = [1.0]
+    assert set_ir_err(mut d2, a, b)
+    let bad: Vec<f32> = [std.f32.NAN]
+    assert set_ir_err(mut d2, bad, bad)
+    let delay = open_ok("stock.delay", json("{}"), 8000)?
+    assert set_ir_err(mut delay, a, b)
+}
+
+test "native-chorus-flanger-phaser-vectors" {
+    let chorus = open_ok("stock.chorus", json("{\"rateHz\":0.5,\"depthMs\":0,\"voices\":1,\"mix\":1,\"stereo\":false}"), 8000)?
+    let cb = signal.silence(100)
+    cb.left[0] = 1.0
+    cb.right[0] = 1.0
+    assert run_ok(mut chorus, mut cb, signal.Context {})
+    assert cb.left[0].abs() < 1e-5
+    assert cb.left[15].abs() < 1e-4
+    assert cb.left[16] > 0.9
+    reset(mut chorus)
+    let cz = signal.silence(80)
+    assert run_ok(mut chorus, mut cz, signal.Context {})
+    assert max_abs(cz, 0, 80) == 0.0
+
+    let chorus_dry = open_ok("stock.chorus", json("{\"mix\":0,\"depthMs\":0,\"voices\":1}"), 8000)?
+    let cd = signal.silence(40)
+    cd.left[3] = 0.5
+    cd.right[4] = -0.25
+    assert run_ok(mut chorus_dry, mut cd, signal.Context {})
+    assert cd.left[3] == 0.5
+    assert cd.right[4] == -0.25
+
+    let flanger = open_ok("stock.flanger", json("{\"rateHz\":0.5,\"depthMs\":0,\"delayMs\":5,\"feedback\":0.5,\"stereoPhase\":0,\"mix\":1}"), 8000)?
+    let fb = signal.silence(200)
+    fb.left[0] = 1.0
+    fb.right[0] = 1.0
+    assert run_ok(mut flanger, mut fb, signal.Context {})
+    assert fb.left[0].abs() < 1e-6
+    assert fb.left[40] > 0.9
+    assert (fb.left[80] - 0.5).abs() < 0.05
+    assert (fb.left[120] - 0.25).abs() < 0.05
+    reset(mut flanger)
+    let fz = signal.silence(160)
+    assert run_ok(mut flanger, mut fz, signal.Context {})
+    assert max_abs(fz, 0, 160) == 0.0
+
+    let phaser = open_ok("stock.phaser", json("{\"rateHz\":0.5,\"depth\":0,\"centerHz\":800,\"feedback\":0.4,\"stages\":\"4\",\"stereoPhase\":0,\"mix\":1}"), 8000)?
+    let pb = signal.silence(200)
+    pb.left[0] = 1.0
+    pb.right[0] = 1.0
+    assert run_ok(mut phaser, mut pb, signal.Context {})
+    assert signal.first_invalid(pb) == .None
+    assert pb.left[0].abs() > 0.001
+    let tail = 0.0
+    for i in 1..200 {
+        let a = pb.left[i].abs()
+        if a > tail { tail = a }
+    }
+    assert tail > 1e-5
+    reset(mut phaser)
+    let pz = signal.silence(100)
+    assert run_ok(mut phaser, mut pz, signal.Context {})
+    assert max_abs(pz, 0, 100) == 0.0
+
+    let phaser_dry = open_ok("stock.phaser", json("{\"mix\":0,\"stages\":\"8\"}"), 8000)?
+    let pd = signal.silence(20)
+    pd.left[2] = 0.25
+    assert run_ok(mut phaser_dry, mut pd, signal.Context {})
+    assert pd.left[2] == 0.25
+}

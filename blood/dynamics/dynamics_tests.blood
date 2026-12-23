@@ -1,0 +1,259 @@
+namespace dynamics
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+priv fn vecf(vals: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..vals.len() { out.push(vals[i]) }
+    out
+}
+priv fn stereo(left: [f32], right: [f32]) -> signal.Block {
+    signal.Block { left: vecf(left), right: vecf(right) }
+}
+priv fn repeat_block(n: u64, v: f32) -> signal.Block {
+    let b = signal.silence(n)
+    for i in 0..n {
+        b.left[i] = v
+        b.right[i] = v
+    }
+    b
+}
+priv fn tf(t: std.json.Value, key: str) -> f64 {
+    match t.get_view(key) {
+        .Some(v) => v.as_f64() ?? 999.0,
+        .None => 999.0,
+    }
+}
+
+test "native-open-validation-and-latency" {
+    let empty = std.json.Value.parse("{}")?
+    let list = std.json.Value.parse("[]")?
+    assert open("stock.unknown", empty, 48000u64).is_err()
+    match open("stock.unknown", empty, 48000u64) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "UNSUPPORTED: dynamics device stock.unknown",
+    }
+    assert open("stock.gate", list, 48000u64).is_err()
+    assert open("stock.gate", empty, 0u64).is_err()
+    assert open("stock.gate", empty, 1000001u64).is_err()
+    let .Ok(c) = open("stock.compressor", empty, 48000u64) else { assert false; return }
+    let .Ok(g) = open("stock.gate", empty, 48000u64) else { assert false; return }
+    let .Ok(l) = open("stock.limiter", empty, 48000u64) else { assert false; return }
+    let .Ok(m) = open("stock.multiband", empty, 48000u64) else { assert false; return }
+    let .Ok(ds) = open("stock.deesser", empty, 48000u64) else { assert false; return }
+    let .Ok(tr) = open("stock.transient", empty, 48000u64) else { assert false; return }
+    assert latency(c) == 0u64 && latency(g) == 0u64 && latency(m) == 0u64
+    assert latency(ds) == 0u64 && latency(tr) == 0u64
+    assert latency(l) == 192u64
+    let p10 = std.json.Value.parse("{\"lookaheadMs\":10}")?
+    let .Ok(l10) = open("stock.limiter", p10, 48000u64) else { assert false; return }
+    assert latency(l10) == 480u64
+    let p0 = std.json.Value.parse("{\"lookaheadMs\":0}")?
+    let .Ok(l0) = open("stock.limiter", p0, 48000u64) else { assert false; return }
+    assert latency(l0) == 0u64
+    let bad = stereo([0.1f32, 0.2], [0.1f32])
+    assert process(mut c, mut bad, signal.Context {}).is_err()
+}
+
+test "native-compressor-gain-knee-sidechain-reset" {
+    let params = std.json.Value.parse("{\"thresholdDbfs\":-20,\"ratio\":4,\"attackMs\":0,\"releaseMs\":0,\"mix\":1}")?
+    let .Ok(d) = open("stock.compressor", params, 48000u64) else { assert false; return }
+    let block = stereo([1.0f32, 0.5, 0.1, 1.0], [1.0f32, 0.5, 0.1, 1.0])
+    let .Ok(_) = process(mut d, mut block, signal.Context {}) else { assert false; return }
+    assert near(block.left[0].to_f64(), 0.1778279410038923, 1e-6)
+    assert near(block.left[1].to_f64(), 0.14953487812212207, 1e-6)
+    assert near(block.left[2].to_f64(), 0.1, 1e-6)
+    assert near(block.right[3].to_f64(), 0.1778279410038923, 1e-6)
+    let tel = telemetry(d)
+    assert near(tf(tel, "gainReductionDb"), 15.0, 1e-4)
+    assert near(tf(tel, "detectorDb"), 0.0, 1e-4)
+    let audio = stereo([0.1f32, 0.1], [0.1f32, 0.1])
+    let sc = stereo([1.0f32, 1.0], [1.0f32, 1.0])
+    let ctx = signal.Context { sidechain: .Some(sc) }
+    let .Ok(_) = process(mut d, mut audio, ctx) else { assert false; return }
+    assert near(audio.left[0].to_f64(), 0.01778279410038923, 1e-6)
+    assert near(tf(telemetry(d), "gainReductionDb"), 15.0, 1e-4)
+    let mismatch = stereo([0.1f32, 0.1], [0.1f32, 0.1])
+    let sc_bad = signal.silence(1)
+    let ctx_bad = signal.Context { sidechain: .Some(sc_bad) }
+    assert process(mut d, mut mismatch, ctx_bad).is_err()
+    reset(mut d)
+    let t0 = telemetry(d)
+    assert tf(t0, "gainReductionDb") == 0.0
+    assert tf(t0, "detectorDb") == -120.0
+    let knee_params = std.json.Value.parse("{\"thresholdDbfs\":-20,\"ratio\":4,\"kneeDb\":12,\"attackMs\":0,\"releaseMs\":0}")?
+    let .Ok(kd) = open("stock.compressor", knee_params, 48000u64) else { assert false; return }
+    let kb = stereo([0.177827941f32, 0.177827941], [0.177827941f32, 0.177827941])
+    let .Ok(_) = process(mut kd, mut kb, signal.Context {}) else { assert false; return }
+    assert near(kb.left[0].to_f64(), 0.11506347873719255, 1e-6)
+    assert near(tf(telemetry(kd), "gainReductionDb"), 3.78125, 1e-4)
+}
+
+test "native-gate-hold-range-sidechain-reset" {
+    let params = std.json.Value.parse("{\"thresholdDbfs\":-40,\"attackMs\":0,\"releaseMs\":0,\"holdMs\":2,\"rangeDb\":-80}")?
+    let .Ok(d) = open("stock.gate", params, 1000u64) else { assert false; return }
+    let block = stereo([0.5f32, 0.0001, 0.0001, 0.0001, 0.0001, 0.5], [0.5f32, 0.0001, 0.0001, 0.0001, 0.0001, 0.5])
+    let .Ok(_) = process(mut d, mut block, signal.Context {}) else { assert false; return }
+    assert near(block.left[0].to_f64(), 0.5, 1e-6)
+    assert near(block.left[1].to_f64(), 0.0001, 1e-9)
+    assert near(block.left[2].to_f64(), 0.0001, 1e-9)
+    assert near(block.left[3].to_f64(), 1e-8, 1e-10)
+    assert near(block.left[4].to_f64(), 1e-8, 1e-10)
+    assert near(block.left[5].to_f64(), 0.5, 1e-6)
+    let tel = telemetry(d)
+    assert near(tf(tel, "gainReductionDb"), 80.0, 1e-4)
+    assert near(tf(tel, "peakGainReductionDb"), 80.0, 1e-4)
+    reset(mut d)
+    assert tf(telemetry(d), "peakGainReductionDb") == 0.0
+    let sc_params = std.json.Value.parse("{\"thresholdDbfs\":-40,\"attackMs\":0,\"releaseMs\":0,\"holdMs\":0,\"rangeDb\":-80}")?
+    let .Ok(gd) = open("stock.gate", sc_params, 1000u64) else { assert false; return }
+    let audio = stereo([0.0001f32, 0.0001, 0.0001], [0.0001f32, 0.0001, 0.0001])
+    let sc = stereo([0.5f32, 0.0, 0.0], [0.5f32, 0.0, 0.0])
+    let .Ok(_) = process(mut gd, mut audio, signal.Context { sidechain: .Some(sc) }) else { assert false; return }
+    assert near(audio.left[0].to_f64(), 0.0001, 1e-9)
+    assert near(audio.left[1].to_f64(), 1e-8, 1e-10)
+    let bad = stereo([0.1f32], [0.1f32])
+    let ctx_bad = signal.Context { sidechain: .Some(signal.silence(2)) }
+    assert process(mut gd, mut bad, ctx_bad).is_err()
+}
+
+test "native-limiter-causal-lookahead-reset" {
+    let p0 = std.json.Value.parse("{\"lookaheadMs\":0,\"ceilingDbtp\":-1}")?
+    let .Ok(d) = open("stock.limiter", p0, 48000u64) else { assert false; return }
+    assert latency(d) == 0u64
+    let block = stereo([0.5f32, 1.0, -1.0, 0.2], [0.5f32, 1.0, -1.0, 0.2])
+    let .Ok(_) = process(mut d, mut block, signal.Context {}) else { assert false; return }
+    let ceil = 0.8881779763192479
+    assert near(block.left[0].to_f64(), 0.5, 1e-6)
+    assert near(block.left[1].to_f64(), ceil, 1e-6)
+    assert near(block.left[2].to_f64(), -ceil, 1e-6)
+    assert near(block.left[3].to_f64(), 0.17764025402953135, 1e-6)
+    let tel = telemetry(d)
+    assert near(tf(tel, "gainReductionDb"), 1.03, 1e-4)
+    assert near(tf(tel, "peakGainReductionDb"), 1.03, 1e-4)
+    assert near(tf(tel, "ceilingDbtp"), -1.0, 1e-9)
+    reset(mut d)
+    assert tf(telemetry(d), "peakGainReductionDb") == 0.0
+    let again = stereo([0.5f32, 1.0, -1.0, 0.2], [0.5f32, 1.0, -1.0, 0.2])
+    let .Ok(_) = process(mut d, mut again, signal.Context {}) else { assert false; return }
+    assert near(again.left[3].to_f64(), 0.17764025402953135, 1e-6)
+
+    let p1 = std.json.Value.parse("{\"lookaheadMs\":1,\"ceilingDbtp\":-1}")?
+    let .Ok(ld) = open("stock.limiter", p1, 48000u64) else { assert false; return }
+    assert latency(ld) == 48u64
+    let silent = signal.silence(100)
+    silent.left[10] = 1.0
+    silent.right[10] = 1.0
+    let .Ok(_) = process(mut ld, mut silent, signal.Context {}) else { assert false; return }
+    let mut_i: u64 = 0
+    while mut_i < 57u64 {
+        assert silent.left[mut_i] == 0.0f32
+        mut_i += 1u64
+    }
+    assert near(silent.left[58].to_f64(), 0.8881779889031589, 1e-5)
+    assert near(silent.left[58].to_f64(), silent.right[58].to_f64(), 1e-7)
+    let ltel = telemetry(ld)
+    assert tf(ltel, "peakGainReductionDb") > 1.0
+    let first = signal.silence(50)
+    first.left[10] = 1.5
+    first.right[10] = 1.5
+    let second = signal.silence(50)
+    let .Ok(ld2) = open("stock.limiter", p1, 48000u64) else { assert false; return }
+    let whole = signal.silence(100)
+    whole.left[10] = 1.5
+    whole.right[10] = 1.5
+    let .Ok(_) = process(mut ld2, mut whole, signal.Context {}) else { assert false; return }
+    let .Ok(ld3) = open("stock.limiter", p1, 48000u64) else { assert false; return }
+    let .Ok(_) = process(mut ld3, mut first, signal.Context {}) else { assert false; return }
+    let .Ok(_) = process(mut ld3, mut second, signal.Context {}) else { assert false; return }
+    for i in 0..50u64 {
+        assert near(first.left[i].to_f64(), whole.left[i].to_f64(), 1e-7)
+        assert near(second.left[i].to_f64(), whole.left[50u64 + i].to_f64(), 1e-7)
+    }
+}
+
+test "native-multiband-bypass-band-compression-reset" {
+    let pby = std.json.Value.parse("{\"bands\":\"3\",\"lowHz\":100,\"highHz\":300,\"band1Bypass\":true,\"band2Bypass\":true,\"band3Bypass\":true}")?
+    let .Ok(by) = open("stock.multiband", pby, 1000u64) else { assert false; return }
+    let b1 = repeat_block(128u64, 1.0f32)
+    let .Ok(_) = process(mut by, mut b1, signal.Context {}) else { assert false; return }
+    assert near(b1.left[127].to_f64(), 1.0, 1e-3)
+    assert near(b1.right[127].to_f64(), 1.0, 1e-3)
+    let p1 = std.json.Value.parse("{\"bands\":\"3\",\"lowHz\":100,\"highHz\":300,\"band1ThresholdDb\":-30,\"band1Ratio\":2,\"band1AttackMs\":0,\"band1ReleaseMs\":0,\"band2Bypass\":true,\"band3Bypass\":true}")?
+    let .Ok(mb) = open("stock.multiband", p1, 1000u64) else { assert false; return }
+    let b2 = repeat_block(128u64, 1.0f32)
+    let .Ok(_) = process(mut mb, mut b2, signal.Context {}) else { assert false; return }
+    assert near(b2.left[127].to_f64(), 0.1778279410038923, 1e-3)
+    let tel = telemetry(mb)
+    assert near(tf(tel, "band1Db"), 15.0, 1e-2)
+    assert tf(tel, "band2Db") == 0.0
+    assert tf(tel, "band3Db") == 0.0
+    assert tf(tel, "band4Db") == 0.0
+    assert near(tf(tel, "gainReductionDb"), 15.0, 1e-2)
+    reset(mut mb)
+    assert tf(telemetry(mb), "band1Db") == 0.0
+    assert tf(telemetry(mb), "gainReductionDb") == 0.0
+    let p4 = std.json.Value.parse("{\"bands\":\"4\",\"lowHz\":100,\"midHz\":200,\"highHz\":300,\"band1Bypass\":true,\"band2Bypass\":true,\"band3Bypass\":true,\"band4ThresholdDb\":-40,\"band4Ratio\":4,\"band4AttackMs\":0,\"band4ReleaseMs\":0}")?
+    let .Ok(m4) = open("stock.multiband", p4, 1000u64) else { assert false; return }
+    let alt = signal.silence(128)
+    for i in 0..128u64 {
+        let v = if i % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+        alt.left[i] = v
+        alt.right[i] = v
+    }
+    let .Ok(_) = process(mut m4, mut alt, signal.Context {}) else { assert false; return }
+    let t4 = telemetry(m4)
+    assert tf(t4, "band4Db") > 10.0
+    assert tf(t4, "band1Db") == 0.0 && tf(t4, "band2Db") == 0.0 && tf(t4, "band3Db") == 0.0
+    reset(mut m4)
+    assert tf(telemetry(m4), "band4Db") == 0.0
+}
+
+test "native-deesser-listen-split-wide-reset" {
+    let pl = std.json.Value.parse("{\"listen\":true}")?
+    let .Ok(ld) = open("stock.deesser", pl, 48000u64) else { assert false; return }
+    let b = stereo([1.0f32, 0.0, 0.0, 0.0, 0.0], [1.0f32, 0.0, 0.0, 0.0, 0.0])
+    let .Ok(_) = process(mut ld, mut b, signal.Context {}) else { assert false; return }
+    let ir: [f64] = [0.15822078141094903, 0.17563253697395784, -0.07141352382291892, -0.19932748536957118, -0.1724476022789714]
+    for i in 0..5u64 {
+        assert near(b.left[i].to_f64(), ir[i], 1e-5)
+        assert near(b.right[i].to_f64(), ir[i], 1e-5)
+    }
+    reset(mut ld)
+    let b2 = stereo([1.0f32, 0.0, 0.0, 0.0, 0.0], [1.0f32, 0.0, 0.0, 0.0, 0.0])
+    let .Ok(_) = process(mut ld, mut b2, signal.Context {}) else { assert false; return }
+    assert near(b2.left[0].to_f64(), ir[0], 1e-5)
+
+    let ps = std.json.Value.parse("{\"thresholdDb\":-30,\"ratio\":4,\"maxReductionDb\":12,\"attackMs\":0,\"releaseMs\":0,\"mode\":\"split\"}")?
+    let .Ok(sd) = open("stock.deesser", ps, 48000u64) else { assert false; return }
+    let bs = stereo([1.0f32], [1.0f32])
+    let .Ok(_) = process(mut sd, mut bs, signal.Context {}) else { assert false; return }
+    assert near(bs.left[0].to_f64(), 0.8890742895334474, 1e-5)
+    assert near(tf(telemetry(sd), "gainReductionDb"), 10.488952875734029, 1e-4)
+    reset(mut sd)
+    assert tf(telemetry(sd), "gainReductionDb") == 0.0
+    let pw = std.json.Value.parse("{\"thresholdDb\":-30,\"ratio\":4,\"maxReductionDb\":12,\"attackMs\":0,\"releaseMs\":0,\"mode\":\"wide\"}")?
+    let .Ok(wd) = open("stock.deesser", pw, 48000u64) else { assert false; return }
+    let bw = stereo([1.0f32], [1.0f32])
+    let .Ok(_) = process(mut wd, mut bw, signal.Context {}) else { assert false; return }
+    assert near(bw.left[0].to_f64(), 0.2989181984985665, 1e-5)
+}
+
+test "native-transient-envelope-reset" {
+    let params = std.json.Value.parse("{\"attackDb\":6,\"sustainDb\":-6,\"attackMs\":10,\"releaseMs\":150,\"outputGainDb\":0,\"mix\":1}")?
+    let .Ok(d) = open("stock.transient", params, 48000u64) else { assert false; return }
+    let block = stereo([1.0f32, 0.5, 0.25, 0.125], [1.0f32, 0.5, 0.25, 0.125])
+    let .Ok(_) = process(mut d, mut block, signal.Context {}) else { assert false; return }
+    assert near(block.left[0].to_f64(), 1.040617195392696, 1e-5)
+    assert near(block.left[1].to_f64(), 0.5397883904953559, 1e-5)
+    assert near(block.left[2].to_f64(), 0.2792366011874174, 1e-5)
+    assert near(block.right[3].to_f64(), 0.1440988692344246, 1e-5)
+    assert near(tf(telemetry(d), "gainDb"), 6.0, 1e-4)
+    reset(mut d)
+    assert tf(telemetry(d), "gainDb") == 0.0
+    let again = stereo([1.0f32, 0.5], [1.0f32, 0.5])
+    let .Ok(_) = process(mut d, mut again, signal.Context {}) else { assert false; return }
+    assert near(again.left[0].to_f64(), 1.040617195392696, 1e-5)
+}
