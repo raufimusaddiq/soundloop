@@ -338,3 +338,47 @@ test "native-render-reference-stereo-seek-expression-automation-and-tap" {
         }
     }
 }
+
+test "native-adopt-and-portable-bundle-survive-restarts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bytes = std.enc.base64_decode_vec("UklGRiwAAABXQVZFZm10IBAAAAABAAIAgLsAAADuAgAEABAAZGF0YQgAAAAAAABAAEAAAA==", .Standard)?
+        let audio = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        let initial = run(home, ["create"])?
+        let session = initial.get("session")?.as_str() ?? ""
+        let base = initial.get("revision")?.encode()
+        let path = std.path.join(home, "sessions/$session")
+        std.sys.Fs.make_dir_all("$path/exports")?
+        std.sys.Fs.write("$path/exports/$audio.wav", bytes)?
+        assert !std.sys.Fs.exists("$path/assets/$audio")?
+        let request = "{\"session\":\"$session\",\"base\":$base,\"requestId\":\"adopt-one\",\"audio\":\"$audio\"}"
+        let adopted = run(home, ["asset.adopt", request.clone()])?
+        assert adopted.get("asset")?.as_str() == .Some(audio.clone())
+        assert std.sys.Fs.read("$path/assets/$audio")? == bytes
+        assert run(home, ["asset.adopt", request])? == adopted
+        std.sys.Fs.remove("$path/exports/$audio.wav")?
+        let query = "{\"session\":\"$session\"}"
+        let samples = run(home, ["samples", query.clone()])?
+        assert samples.len() == 1
+        assert samples.at(0)?.get("id")?.as_str() == .Some(audio.clone())
+        let packed = run(home, ["pack", query])?
+        let file = std.path.join(path, packed.get("name")?.as_str() ?? "")
+        let exported = std.sys.Fs.read_text(file)?
+        assert packed.get("id")?.as_str() == .Some(std.enc.hex_32(std.crypto.sha256(exported)))
+        let imported = run(home, ["unpack", file])?
+        let copy = imported.get("session")?.as_str() ?? ""
+        assert copy != session
+        assert imported.get("revision")? == adopted.get("revision")?
+        assert std.sys.Fs.read("$home/sessions/$copy/assets/$audio")? == bytes
+        assert run(home, ["samples", "{\"session\":\"$copy\"}"])? == samples
+        let before = run(home, ["list"])?
+        let broken = exported.replace("UklGRiwA", "UklGRixA")
+        assert broken != exported
+        std.sys.write_text("$home/broken.json", broken)?
+        let refused = command(home, ["unpack", "$home/broken.json"], "")?
+        assert refused.status == std.sys.Exit.Code { code: 1 }
+        assert run(home, ["list"])? == before
+    }
+}
