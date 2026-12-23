@@ -17,13 +17,29 @@ fade.automation = [
   {id:"gain",target:{kind:"track",id:"lead",parameter:"gainDb"},unit:"dB",curve:"linear",points:[{tick:0,value:-12},{tick:32,value:-3}]},
   {id:"cc",target:{kind:"track",id:"lead",parameter:"cc11"},unit:"cc",curve:"linear",points:[{tick:0,value:127},{tick:32,value:100}]}
 ]
+const stereo=score("lead")
+stereo.tracks[0].pan=-0.65
+stereo.tracks.push({id:"echo",name:"Echo",pan:0.7,gainDb:-6,clips:[{pattern:"p",at:5,repeats:1,transpose:7}]})
+const extended={fromFrame:0,untilFrame:2053}
+const bus={
+  ...stereo,
+  sends:[{id:"parallel",from:"lead",to:"aux",tap:"postFader",gainDb:-10}],
+  returns:[{id:"aux",output:"premaster",gainDb:-2}],
+  devices:[
+    {id:"trim",type:"stock.gain",params:{trimDb:-3}},
+    {id:"control",type:"stock.limiter",params:{ceilingDbtp:-1,lookaheadMs:4}}
+  ],
+  chains:[{id:"insert",owner:"aux",order:["trim"]},{id:"output",owner:"master",order:["control"]}]
+}
 const inputs = [
   ["synth",score("lead"),master],
   ["kick",score("kick"),master],
   ["seek",score("lead"),{fromFrame:257,untilFrame:1031}],
   ["expression",bent,master],
   ["track-automation",fade,master],
-  ["tap",score("lead"),{...master,tap:"lead"}]
+  ["stereo",stereo,extended],
+  ["tap",stereo,{...extended,tap:"lead"}],
+  ["insert-send-latency",bus,extended]
 ]
 const rows=[]
 for(const [name,project,args] of inputs){

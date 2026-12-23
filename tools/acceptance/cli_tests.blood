@@ -284,7 +284,11 @@ test "native-render-reference-stereo-seek-expression-automation-and-tap" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let data = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/render.json")?)?
         let rows = data.get("rows")?
-        assert rows.len() == 6
+        assert rows.len() == 8
+        let stereo = rows.at(5)?
+        let tap = rows.at(6)?
+        assert stereo.get("score")? == tap.get("score")?
+        assert stereo.get("ts")?.get("id")? != tap.get("ts")?.get("id")?
         for i in 0..rows.len() {
             let row = rows.at(i)?
             let name = row.get("name")?.as_str() ?? ""
@@ -316,7 +320,14 @@ test "native-render-reference-stereo-seek-expression-automation-and-tap" {
             assert std.bytes.load_u16_le(wave.view_of(), 22) == 2
             let ts = row.get("ts")?
             let wasm = row.get("wasm")?
+            assert ts.get("actual")?.as_str() == .Some("ts")
+            assert wasm.get("actual")?.as_str() == .Some("wasm")
             assert ts.get("id")? == wasm.get("id")?
+            if i >= 5 {
+                assert ts.get("pcm")?.at(0)? != ts.get("pcm")?.at(1)?
+                assert frames > (plan.get("scoreEndFrame")?.as_u64() ?? frames)
+            }
+            if name == "insert-send-latency" { assert plan.get("latencyFrames")?.as_u64() == .Some(192) }
             let limit = if name == "kick" { 0.0 } else { 0.000001 }
             for ch in 0..2 {
                 let text = ts.get("pcm")?.at(ch)?.as_str() ?? ""
