@@ -650,34 +650,30 @@ pub fn PluginHost.request_timeout(
     .Ok(CallResult { reply: reply_value, audio: audio_out })
 }
 
-pub fn PluginHost.abort(mut host: PluginHost) needs { std.sys.Process, std.sys.Fs } {
-    match std.mem.replace<std.Option<std.sys.IoChild>>(mut host.child, .None) {
-        .Some(c) => std.sys.IoChild.abort(move c),
-        .None => (),
-    }
-    let _ = host.state.remove()
-}
-
-pub fn PluginHost.dispose(mut host: PluginHost) needs { std.sys.Process, std.sys.Fs } {
-    match std.mem.replace<std.Option<std.sys.IoChild>>(mut host.child, .None) {
+priv fn stop(move host: PluginHost, graceful: bool) needs { std.sys.Process, std.sys.Fs } {
+    let PluginHost { config: _, state, child, pending: _, stderr_tail: _, dead: _, state_seq: _ } = move host
+    match move child {
         .Some(c) => {
-            let _: bool = try {
-                c.write_all(b"{\"op\":\"quit\"}\n")?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            let _: Option<std.sys.Exit> = try {
-                c.wait_within(500_000_000u64)?
-            } catch {
-                std.sys.IoError { .. } => .None,
+            if graceful {
+                let command: [u8] = b"{\"op\":\"quit\"}\n"
+                let written = c.write_some(command) ?? 0
+                if written == command.len() {
+                    let _: Option<std.sys.Exit> = c.wait_within(500_000_000u64) ?? .None
+                }
             }
             std.sys.IoChild.abort(move c)
         },
         .None => (),
     }
-    let _ = host.state.remove()
-    host.dead = .Some(PluginError.make(.Crashed, "host disposed"))
+    let _ = state.remove()
+}
+
+pub fn PluginHost.abort(move host: PluginHost) needs { std.sys.Process, std.sys.Fs } {
+    stop(move host, false)
+}
+
+pub fn PluginHost.dispose(move host: PluginHost) needs { std.sys.Process, std.sys.Fs } {
+    stop(move host, true)
 }
 
 pub fn PluginHost.save_state(mut host: PluginHost) -> Result<str, PluginError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {

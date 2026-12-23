@@ -504,3 +504,244 @@ test "native-private-child-diagnostics-not-in-public-error" {
     assert ue.kind is ErrorKind.Untrusted && ue.code == "PLUGIN_UNTRUSTED"
     assert one_frame(.Untrusted, "PLUGIN_UNTRUSTED")
 }
+
+
+priv fn fs_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_fake_worker(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = std.path.join(dir, "fake-worker.sh")
+    let script: str = """
+#!/bin/sh
+IFS= read -r line
+case "$$FAKE_MODE" in
+  stall)
+    while IFS= read -r line; do :; done
+    exit 99
+    ;;
+  crash)
+    printf 'crash-stderr-marker\\n' >&2
+    exit 42
+    ;;
+  flood)
+    i=0
+    while [ "$$i" -lt 180 ]; do
+      printf '0123456789abcdef0123456789abcdef\\n' >&2
+      i=$$((i + 1))
+    done
+    printf 'FLOOD-TAIL-END\\n' >&2
+    printf '{"ok":true,"stream":"clean"}\\n'
+    exit 0
+    ;;
+  quit)
+    printf 'boot-stderr-marker\\n' >&2
+    printf '{"ok":true,"init":true}\\n'
+    while IFS= read -r line; do
+      case "$$line" in
+        *'"op":"quit"'*)
+          printf 'quit-seen\\n' > "$$FAKE_MARK"
+          printf '{"ok":true,"quit":true}\\n'
+          exit 0
+          ;;
+        *)
+          printf '{"ok":true}\\n'
+          ;;
+      esac
+    done
+    exit 1
+    ;;
+  *)
+    exit 3
+    ;;
+esac
+"""
+    let bytes: Vec<u8> = str_to_vec(script)
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(std.path.join(dir, "fake-worker.sh"), 493u32)?
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes.view_of())?
+        Option.None
+    } catch {
+        e => Option.Some { value: e },
+    }
+    match write_err {
+        Option.Some { value: e } => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+        Option.None {} => (),
+    }
+    std.sys.AtomicFile.commit(move staged)?
+    path
+}
+
+priv fn fake_config(program: str, root: str, mode: str) -> HostConfig {
+    let cfg: HostConfig = HostConfig.new(program, root)
+    cfg.trusted_roots.push(root.clone())
+    cfg.extra_env.push(("FAKE_MODE", mode.clone()))
+    cfg
+}
+
+test "native-plugin-host-process-start-init-quit-and-cleanup" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pluginio-host")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let worker: str = write_fake_worker(root)?
+        let marker: str = std.path.join(root, "quit.marker")
+        let cfg: HostConfig = fake_config(worker, root, "quit")
+        cfg.timeout_ms = 1500u64
+        cfg.startup_timeout_ms = 1500u64
+        cfg.extra_env.push(("FAKE_MARK", marker.clone()))
+        let host: PluginHost = PluginHost.start(cfg)?
+        assert PluginHost.is_alive(host)
+        let state_dir: str = host.state_dir()
+        assert std.path.is_under_in(std.path.host_flavor(), state_dir, root)
+        let init_line: Vec<u8> = str_to_vec("{\"op\":\"init\",\"path\":\"${worker}\"}")
+        match host.request(init_line.view_of(), .None) {
+            .Ok(res) => {
+                assert json_get(res.reply, "init").as_bool() == .Some(true)
+            },
+            .Err(_) => assert false,
+        }
+        let reset_line: Vec<u8> = str_to_vec("{\"op\":\"reset\"}")
+        match host.request(reset_line.view_of(), .None) {
+            .Ok(res) => assert json_get(res.reply, "ok").as_bool() == .Some(true),
+            .Err(_) => assert false,
+        }
+        assert PluginHost.is_alive(host)
+        PluginHost.dispose(move host)
+        assert fs_path_exists(marker)
+        assert !fs_path_exists(state_dir)
+    }
+}
+
+test "native-plugin-host-process-startup-runtime-timeout-budgets" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pluginio-timeout")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let worker: str = write_fake_worker(root)?
+        let cfg: HostConfig = fake_config(worker, root, "stall")
+        cfg.timeout_ms = 60u64
+        cfg.startup_timeout_ms = 900u64
+        let host: PluginHost = PluginHost.start(cfg)?
+        let state_dir: str = host.state_dir()
+        let audio: Vec<StereoFrames> = Vec.with_capacity<StereoFrames>(1)
+        audio.push(stereo([0.0f32], [0.0f32]))
+        let process_line: Vec<u8> = str_to_vec("{\"op\":\"process\",\"frames\":1}")
+        let t0: u64 = std.sys.Clock.now()
+        let result: Result<CallResult, PluginError> = host.request(process_line.view_of(), .Some(move audio))
+        let runtime_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        match result {
+            .Err(e) => {
+                assert e.kind is ErrorKind.Timeout
+                assert e.code == "PLUGIN_TIMEOUT"
+            },
+            .Ok(_) => assert false,
+        }
+        assert runtime_ms < 500u64
+        assert !PluginHost.is_alive(host)
+        assert !fs_path_exists(state_dir)
+        PluginHost.abort(move host)
+
+        let cfg2: HostConfig = fake_config(worker, root, "stall")
+        cfg2.timeout_ms = 1500u64
+        cfg2.startup_timeout_ms = 180u64
+        let host2: PluginHost = PluginHost.start(cfg2)?
+        let state_dir2: str = host2.state_dir()
+        let init_line: Vec<u8> = str_to_vec("{\"op\":\"init\",\"path\":\"${worker}\"}")
+        let t1: u64 = std.sys.Clock.now()
+        let result2: Result<CallResult, PluginError> = host2.request(init_line.view_of(), .None)
+        let startup_ms: u64 = (std.sys.Clock.now() - t1) / 1_000_000u64
+        match result2 {
+            .Err(e) => {
+                assert e.kind is ErrorKind.Timeout
+                assert e.code == "PLUGIN_TIMEOUT"
+            },
+            .Ok(_) => assert false,
+        }
+        assert startup_ms >= 120u64
+        assert startup_ms < 1200u64
+        assert !PluginHost.is_alive(host2)
+        assert !fs_path_exists(state_dir2)
+        PluginHost.abort(move host2)
+    }
+}
+
+test "native-plugin-host-process-crash-stderr-drain" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pluginio-crash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let worker: str = write_fake_worker(root)?
+        let cfg: HostConfig = fake_config(worker, root, "crash")
+        cfg.timeout_ms = 1500u64
+        cfg.startup_timeout_ms = 1500u64
+        let host: PluginHost = PluginHost.start(cfg)?
+        let state_dir: str = host.state_dir()
+        let line: Vec<u8> = str_to_vec("{\"op\":\"reset\"}")
+        let result: Result<CallResult, PluginError> = host.request(line.view_of(), .None)
+        match result {
+            .Err(e) => {
+                assert e.kind is ErrorKind.Crashed
+                assert e.code == "PLUGIN_CRASHED"
+                assert PluginError.child_exit_code_of(e) == .Some(42i64)
+                let tail: str = PluginError.child_stderr_tail_of(e)
+                assert tail.contains("crash-stderr-marker")
+                assert !e.message.contains("crash-stderr-marker")
+            },
+            .Ok(_) => assert false,
+        }
+        assert !PluginHost.is_alive(host)
+        assert !fs_path_exists(state_dir)
+        PluginHost.abort(move host)
+    }
+}
+
+test "native-plugin-host-process-stderr-flood-then-stdout-and-exit" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pluginio-flood")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let worker: str = write_fake_worker(root)?
+        let cfg: HostConfig = fake_config(worker, root, "flood")
+        cfg.timeout_ms = 2000u64
+        cfg.startup_timeout_ms = 2000u64
+        let host: PluginHost = PluginHost.start(cfg)?
+        let state_dir: str = host.state_dir()
+        let init_line: Vec<u8> = str_to_vec("{\"op\":\"init\",\"path\":\"${worker}\"}")
+        match host.request(init_line.view_of(), .None) {
+            .Ok(res) => {
+                assert json_get(res.reply, "stream").as_str() == .Some("clean")
+            },
+            .Err(_) => assert false,
+        }
+        let next_line: Vec<u8> = str_to_vec("{\"op\":\"reset\"}")
+        let result: Result<CallResult, PluginError> = host.request(next_line.view_of(), .None)
+        match result {
+            .Err(e) => {
+                assert e.kind is ErrorKind.Crashed
+                assert e.code == "PLUGIN_CRASHED"
+                assert PluginError.child_exit_code_of(e) == .Some(0i64)
+                let tail: str = PluginError.child_stderr_tail_of(e)
+                assert tail.len == STDERR_TAIL_MAX
+                assert tail.ends_with("FLOOD-TAIL-END\n")
+                assert !e.message.contains("FLOOD-TAIL-END")
+            },
+            .Ok(_) => assert false,
+        }
+        assert !PluginHost.is_alive(host)
+        assert !fs_path_exists(state_dir)
+        PluginHost.abort(move host)
+    }
+}
