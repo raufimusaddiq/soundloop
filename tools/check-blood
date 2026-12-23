@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tools/blood-deps --check
+tools/lint-blood
+cd blood
+export BLOOD_NO_VERDICT_CACHE=1
+targets=()
+for manifest in */package.blood; do
+  [[ -f "$manifest" ]] && targets+=("${manifest%package.blood}")
+done
+((${#targets[@]} > 0)) || { echo 'No first-party Blood packages found.' >&2; exit 1; }
+blood test --list "${targets[@]}"
+blood test "${targets[@]}"
+blood test --release -k native- "${targets[@]}"
+blood check "${targets[@]}"
+blood lint "${targets[@]}"

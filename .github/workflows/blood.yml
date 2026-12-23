@@ -40,12 +40,17 @@ jobs:
       - name: Verify unmodified Blood dependencies
         run: |
           tools/blood-deps --fetch
-          tools/blood-deps --check
       - name: Test the comment checker
         working-directory: tools/no-comments
         run: |
           blood test --engine native
           blood check
           blood lint
-      - name: Reject comments in Soundloop Blood sources
-        run: tools/lint-blood
+      - name: Test and lint first-party Blood packages
+        run: |
+          mkdir "$RUNNER_TEMP/native-path"
+          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc realpath pwd clang ld.lld; do
+            ln -s "$(type -P "$tool")" "$RUNNER_TEMP/native-path/$tool"
+          done
+          export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
+          tools/check-blood
