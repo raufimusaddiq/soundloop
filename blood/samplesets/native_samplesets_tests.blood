@@ -475,6 +475,38 @@ test "native-activation-repoints-preserves-objects-and-refuses-real-directories"
     }
 }
 
+test "native-activation-replaces-broken-same-leaf-pointer-and-keeps-nonlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("samplesets-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        let cache: str = std.path.join(home, "packages")
+        let payload: str = "stale-leaf"
+        let hex: str = sha_text(payload)
+        let hash: str = "sha256-${hex}"
+        let obj_dir: str = std.path.join(std.path.join(cache, ".objects"), hex)
+        make_dirs(obj_dir)
+        text_file(std.path.join(obj_dir, "artifact"), payload)
+        make_dirs(std.path.join(cache, "pack"))
+        let ptr: str = std.path.join(std.path.join(cache, "pack"), "1.0.0")
+        std.sys.Fs.symlink("/missing/${hex}", ptr)?
+        let entry: std.json.Value = make_entry("1.0.0", hash, "MIT", .None, .None, "any", "https://example.invalid/stale", .None)
+        let reg: std.json.Value = registry_one("pack", entry)
+        let res: std.json.Value = ok_val(samplesets.install(home, reg, "pack", .None))
+        assert bool_of(res, "fromCache")
+        assert std.sys.Fs.read_link(ptr)? == "../.objects/${hex}"
+        assert bytes_text(ok_bytes(samplesets.read(home, make_lock("pack", "1.0.0", hash)))) == payload
+        make_dirs(std.path.join(cache, "file"))
+        let fptr: str = std.path.join(std.path.join(cache, "file"), "1.0.0")
+        text_file(fptr, "keep")
+        let fentry: std.json.Value = make_entry("1.0.0", "sha256-${hex}", "MIT", .None, .None, "any", "https://example.invalid/file", .None)
+        assert err_val(samplesets.install(home, registry_one("file", fentry), "file", .None)).contains("NOT_A_POINTER")
+        assert read_ok_text(fptr) == "keep"
+        let st: std.sys.Stat = std.sys.Fs.lstat(fptr)?
+        assert st.kind is std.sys.FileKind.File
+    }
+}
+
 test "native-ensure-verifies-locks-activates-cached-objects-and-reports-missing-offline" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("samplesets-ensure")?

@@ -118,13 +118,13 @@ pub fn sample_rate_supported(format: str, rate: u64) -> bool {
     }
 }
 
-priv struct Config {
-    format: str
-    extension: str
-    ceiling_dbtp: f64
-    target_lufs: Option<f64>
-    bitrate_kbps: u64
-    frames: u64
+pub struct Config {
+    pub format: str
+    pub extension: str
+    pub ceiling_dbtp: f64
+    pub target_lufs: Option<f64>
+    pub bitrate_kbps: u64
+    pub frames: u64
 }
 
 priv fn validate(audio: wav.Audio, args: std.json.Value) -> Result<Config, str> {
@@ -373,16 +373,147 @@ pub fn estimate_below_gate_lufs(channels: Vec<Vec<f32>>, sample_rate: u64, sourc
     }
 }
 
+priv fn plain_error(code: str, message: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("code", sval(code))
+    o.push("message", sval(message))
+    o.finish()
+}
+
+priv fn text_error(text: str) -> std.json.Value {
+    let sep: u64 = try {
+        text.find(": ")?
+    } catch {
+        NotFound {} => text.len(),
+    }
+    if sep >= text.len() {
+        return plain_error("ERROR", text)
+    }
+    plain_error(text[0..sep].clone(), text[sep + 2u64..text.len()].clone())
+}
+
+priv fn string_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(sval(items[i]))
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn verification_error(code: str, message: str, expected: std.json.Value, actual: std.json.Value, report: std.json.Value, suggestions: Vec<str>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("code", sval(code))
+    o.push("message", sval(message))
+    o.push("expected", expected)
+    o.push("actual", actual)
+    o.push("report", report)
+    o.push("suggestions", string_list(suggestions))
+    o.finish()
+}
+
+priv fn f64_js_text(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let s: str = ""
+    s.push_f64_shortest_compact(x)
+    s
+}
+
+priv fn lufs_expected_text(cfg: Config) -> str {
+    let target: f64 = cfg.target_lufs ?? 0.0
+    "integrated loudness within ±${LUFS_TOLERANCE} LU of ${f64_js_text(target)} LUFS"
+}
+
+pub fn timing_mismatch_error(cfg: Config, sample_rate: u64, channel_count: u64, timing: Timing, report: std.json.Value) -> std.json.Value {
+    let expected: std.json.ObjectBuilder = std.json.object()
+    expected.push("sampleRate", uval(sample_rate))
+    expected.push("channels", uval(channel_count))
+    let frames: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    frames.push(uval(cfg.frames))
+    frames.push(uval(cfg.frames + timing.max_padding_frames))
+    expected.push("frames", std.json.Value.List { items: frames })
+    let actual: std.json.ObjectBuilder = std.json.object()
+    actual.push("sampleRate", uval(timing.decoded_sample_rate))
+    actual.push("channels", uval(timing.decoded_channels))
+    actual.push("frames", uval(timing.decoded_frames))
+    let suggestions: Vec<str> = ["Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."]
+    verification_error("CODEC_TIMING_MISMATCH", "Decoded ${cfg.format} timing or padding is outside codec bounds", expected.finish(), actual.finish(), report, suggestions)
+}
+
+pub fn lufs_unmeasurable_error(cfg: Config, report: std.json.Value) -> std.json.Value {
+    let suggestions: Vec<str> = ["Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs."]
+    verification_error("CODEC_LUFS_UNMEASURABLE", "Decoded audio loudness is unmeasurable (silent or too short)", sval(lufs_expected_text(cfg)), sval("unmeasurable"), report, suggestions)
+}
+
+pub fn alignment_mismatch_error(cfg: Config, alignment: Alignment, report: std.json.Value) -> std.json.Value {
+    let expected: std.json.ObjectBuilder = std.json.object()
+    expected.push("lagFrames", uval(0u64))
+    let actual: std.json.ObjectBuilder = std.json.object()
+    actual.push("lagFrames", oval_i64(alignment.lag_frames))
+    actual.push("lagMs", oval(alignment.lag_ms))
+    actual.push("confidence", oval(alignment.confidence))
+    actual.push("maxLagFrames", uval(alignment.max_lag_frames))
+    let suggestions: Vec<str> = ["Check the codec encoder/decoder delay handling; do not publish shifted audio."]
+    verification_error("CODEC_TIMING_MISMATCH", "Decoded ${cfg.format} signal is shifted relative to the source", expected.finish(), actual.finish(), report, suggestions)
+}
+
+pub fn lufs_remained_error(cfg: Config, report: std.json.Value) -> std.json.Value {
+    let attempts: u64 = (report.get("attempts") ?? std.json.Value.Null).as_u64() ?? 0u64
+    let plural: str = if attempts == 1u64 { "" } else { "s" }
+    let suggestions: Vec<str> = [
+        "Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs.",
+        "If the source is very quiet, master it louder before encoding or check the codec/bitrate.",
+    ]
+    verification_error("CODEC_LUFS_UNMEASURABLE", "Decoded ${cfg.format} loudness remained unmeasurable after ${attempts} attempt${plural}", sval(lufs_expected_text(cfg)), sval("unmeasurable"), report, suggestions)
+}
+
+pub fn limits_unmet_error(cfg: Config, report: std.json.Value, exhausted_gain_range: bool) -> std.json.Value {
+    let attempts: u64 = (report.get("attempts") ?? std.json.Value.Null).as_u64() ?? 0u64
+    let plural: str = if attempts == 1u64 { "" } else { "s" }
+    let exhausted: str = if exhausted_gain_range { " (feasible gain range exhausted)" } else { "" }
+    let expected: std.json.ObjectBuilder = std.json.object()
+    expected.push("maxTruePeakDbtp", nval(cfg.ceiling_dbtp))
+    match cfg.target_lufs {
+        .Some(t) => {
+            expected.push("targetLufs", nval(t))
+            expected.push("lufsToleranceLu", nval(LUFS_TOLERANCE))
+        },
+        .None => {},
+    }
+    let actual: std.json.ObjectBuilder = std.json.object()
+    actual.push("truePeakDbtp", report.get("truePeakDbtp") ?? std.json.Value.Null)
+    actual.push("integratedLufs", report.get("integratedLufs") ?? std.json.Value.Null)
+    actual.push("lufsDelta", report.get("lufsDelta") ?? std.json.Value.Null)
+    let suggestions: Vec<str> = [
+        "Lower the loudness target, loosen ceilingDbtp, or master/limit the source before encoding.",
+        "Do not publish the deliverable: no verified bytes were returned.",
+    ]
+    verification_error("CODEC_LIMITS_UNMET", "Encoded ${cfg.format} did not meet requested delivery limits after ${attempts} attempt${plural}${exhausted}", expected.finish(), actual.finish(), report, suggestions)
+}
+
 pub fn encode(audio: wav.Audio, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let cfg: Config = validate(audio, args)?
+    match encode_detailed(audio, args) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            let code: str = (e.get("code") ?? std.json.Value.Null).as_str() ?? "ERROR"
+            let message: str = (e.get("message") ?? std.json.Value.Null).as_str() ?? ""
+            .Err("${code}: ${message}")
+        },
+    }
+}
+
+pub fn encode_detailed(audio: wav.Audio, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg: Config = match validate(audio, args) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(text_error(e)),
+    }
     let ffmpeg: str = match resolve_ffmpeg() {
         .Some(bin) => bin,
-        .None => return .Err("FFMPEG_UNAVAILABLE: No ffmpeg binary available for codec delivery verification"),
+        .None => return .Err(plain_error("FFMPEG_UNAVAILABLE", "No ffmpeg binary available for codec delivery verification")),
     }
     let timeout_ms: u64 = ffmpeg_timeout_ms()
     let temp_dir: str = match make_temp_dir() {
         .Ok(d) => d,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(text_error(e)),
     }
     defer remove_tree_quiet(temp_dir)
     let input_path: str = std.path.join(temp_dir, "input.wav")
@@ -419,58 +550,74 @@ pub fn encode(audio: wav.Audio, args: std.json.Value) -> Result<(Vec<u8>, std.js
     }
     let initial_gain_db: f64 = if source_peak_amp > 1.0 { preattenuation_gain_db } else { 0.0 }
     retry.gain_db = initial_gain_db
+    let last_report: std.json.Value = std.json.Value.Null
     for attempt in 1..=MAX_CODEC_ATTEMPTS {
         let attempted_gain: f64 = retry.gain_db
         retry.attempted_gains.push(attempted_gain)
-        let source_channels: Vec<Vec<f32>> = apply_gain(channels, attempted_gain)?
+        let source_channels: Vec<Vec<f32>> = match apply_gain(channels, attempted_gain) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(text_error(e)),
+        }
         let stage_audio: wav.Audio = wav.Audio { rate: sample_rate, channels: source_channels.clone() }
         let input_bytes: Vec<u8> = match wav.encode(stage_audio, "float32") {
             .Ok(b) => b,
-            .Err(e) => return .Err("CODEC_ENCODE_FAILED: Could not stage input audio for encoding (${e})"),
+            .Err(e) => return .Err(plain_error("CODEC_ENCODE_FAILED", "Could not stage input audio for encoding (${e})")),
         }
         try {
             std.sys.Fs.write(input_path, input_bytes)?
         } catch {
-            std.sys.IoError { .. } => return .Err("CODEC_ENCODE_FAILED: Could not stage input audio for encoding"),
+            std.sys.IoError { .. } => return .Err(plain_error("CODEC_ENCODE_FAILED", "Could not stage input audio for encoding")),
         }
-        remove_if_exists(output_path)?
-        remove_if_exists(decoded_path)?
-        let enc_run: FfmpegRun = run_ffmpeg(ffmpeg, encode_args(cfg.format, cfg.bitrate_kbps, sample_rate, channel_count, input_path, output_path), temp_dir, timeout_ms)?
+        match remove_if_exists(output_path) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(text_error(e)),
+        }
+        match remove_if_exists(decoded_path) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(text_error(e)),
+        }
+        let enc_run: FfmpegRun = match run_ffmpeg(ffmpeg, encode_args(cfg.format, cfg.bitrate_kbps, sample_rate, channel_count, input_path, output_path), temp_dir, timeout_ms) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(text_error(e)),
+        }
         if enc_run.timed_out {
-            return .Err("FFMPEG_TIMEOUT: ffmpeg timed out while encoding ${cfg.format} after ${timeout_ms} ms")
+            return .Err(plain_error("FFMPEG_TIMEOUT", "ffmpeg timed out while encoding ${cfg.format} after ${timeout_ms} ms"))
         }
         if !enc_run.ok {
-            return .Err("CODEC_ENCODE_FAILED: ffmpeg failed to encode ${cfg.format}${stderr_suffix(enc_run.stderr)}")
+            return .Err(plain_error("CODEC_ENCODE_FAILED", "ffmpeg failed to encode ${cfg.format}${stderr_suffix(enc_run.stderr)}"))
         }
         let bytes: Vec<u8> = try {
             std.sys.Fs.read(output_path)?
         } catch {
-            std.sys.IoError { .. } => return .Err("CODEC_ENCODE_FAILED: Encoded deliverable could not be read"),
+            std.sys.IoError { .. } => return .Err(plain_error("CODEC_ENCODE_FAILED", "Encoded deliverable could not be read")),
         }
         if bytes.len() == 0u64 {
-            return .Err("CODEC_ENCODE_FAILED: ffmpeg produced an empty deliverable")
+            return .Err(plain_error("CODEC_ENCODE_FAILED", "ffmpeg produced an empty deliverable"))
         }
-        let dec_run: FfmpegRun = run_ffmpeg(ffmpeg, decode_args(output_path, decoded_path), temp_dir, timeout_ms)?
+        let dec_run: FfmpegRun = match run_ffmpeg(ffmpeg, decode_args(output_path, decoded_path), temp_dir, timeout_ms) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(text_error(e)),
+        }
         if dec_run.timed_out {
-            return .Err("FFMPEG_TIMEOUT: ffmpeg timed out while decoding ${cfg.format} after ${timeout_ms} ms")
+            return .Err(plain_error("FFMPEG_TIMEOUT", "ffmpeg timed out while decoding ${cfg.format} after ${timeout_ms} ms"))
         }
         if !dec_run.ok {
-            return .Err("CODEC_DECODE_FAILED: Could not decode encoded ${cfg.format} for delivery verification${stderr_suffix(dec_run.stderr)}")
+            return .Err(plain_error("CODEC_DECODE_FAILED", "Could not decode encoded ${cfg.format} for delivery verification${stderr_suffix(dec_run.stderr)}"))
         }
         let decoded_bytes: Vec<u8> = try {
             std.sys.Fs.read(decoded_path)?
         } catch {
-            std.sys.IoError { .. } => return .Err("CODEC_DECODE_FAILED: Decoded PCM WAV could not be read"),
+            std.sys.IoError { .. } => return .Err(plain_error("CODEC_DECODE_FAILED", "Decoded PCM WAV could not be read")),
         }
         let decoded: wav.Audio = match wav.decode(decoded_bytes) {
             .Ok(a) => a,
-            .Err(e) => return .Err("CODEC_DECODE_FAILED: Decoded PCM WAV could not be parsed (${e})"),
+            .Err(e) => return .Err(plain_error("CODEC_DECODE_FAILED", "Decoded PCM WAV could not be parsed (${e})")),
         }
         for c in 0..decoded.channels.len() {
             let ch = decoded.channels[c]
             for i in 0..ch.len() {
                 if !std.f64.is_finite(ch[i].to_f64()) {
-                    return .Err("CODEC_DECODED_NONFINITE: Decoded audio contains non-finite samples")
+                    return .Err(plain_error("CODEC_DECODED_NONFINITE", "Decoded audio contains non-finite samples"))
                 }
             }
         }
@@ -506,21 +653,21 @@ pub fn encode(audio: wav.Audio, args: std.json.Value) -> Result<(Vec<u8>, std.js
             loudness_ok,
             true_peak_ok,
         })
+        last_report = build_report(cfg, sample_rate, channel_count, bytes.len(), integrated_lufs, true_peak_raw, timing, alignment, history, ReportFlags { true_peak_ok, loudness_ok, final_gain_db: attempted_gain })
         if !timing.ok {
-            return .Err("CODEC_TIMING_MISMATCH: Decoded ${cfg.format} timing or padding is outside codec bounds")
+            return .Err(timing_mismatch_error(cfg, sample_rate, channel_count, timing, last_report))
         }
         let estimated_lufs: Option<f64> = if cfg.target_lufs is .Some(_) && integrated_lufs is .None {
             compute_estimated_lufs(has_loudness_block, source_peak_db, attempted_gain, channels, decoded.channels, sample_rate, true_peak_raw)
         } else { .None }
         if cfg.target_lufs is .Some(_) && integrated_lufs is .None && estimated_lufs is .None {
-            return .Err("CODEC_LUFS_UNMEASURABLE: Decoded audio loudness is unmeasurable (silent or too short)")
+            return .Err(lufs_unmeasurable_error(cfg, last_report))
         }
         if alignment.ok && true_peak_ok && loudness_ok {
-            let report: std.json.Value = build_report(cfg, sample_rate, channel_count, bytes.len(), integrated_lufs, true_peak_raw, timing, alignment, history, true_peak_ok, loudness_ok, attempted_gain)
-            return .Ok((bytes, report))
+            return .Ok((bytes, last_report))
         }
         if !alignment.ok && true_peak_ok && loudness_ok {
-            return .Err("CODEC_TIMING_MISMATCH: Decoded ${cfg.format} signal is shifted relative to the source")
+            return .Err(alignment_mismatch_error(cfg, alignment, last_report))
         }
         if attempt >= PRIMARY_ATTEMPTS {
             let probe: Option<f64> = first_untried(retry.alternates.view_of(), retry.attempted_gains.view_of())
@@ -540,16 +687,14 @@ pub fn encode(audio: wav.Audio, args: std.json.Value) -> Result<(Vec<u8>, std.js
             .None => break,
         }
     }
-    let attempts_count: u64 = history.len()
     let final_integrated: Option<f64> = .None
     for i in 0..history.len() {
         final_integrated = history[i].integrated_lufs
     }
     if cfg.target_lufs is .Some(_) && final_integrated is .None {
-        return .Err("CODEC_LUFS_UNMEASURABLE: Decoded ${cfg.format} loudness remained unmeasurable after ${attempts_count} attempt(s)")
+        return .Err(lufs_remained_error(cfg, last_report))
     }
-    let exhausted: str = if retry.exhausted_gain_range { " (feasible gain range exhausted)" } else { "" }
-    .Err("CODEC_LIMITS_UNMET: Encoded ${cfg.format} did not meet requested delivery limits after ${attempts_count} attempt(s)${exhausted}")
+    .Err(limits_unmet_error(cfg, last_report, retry.exhausted_gain_range))
 }
 
 priv fn stderr_suffix(stderr: str) -> str {
@@ -717,16 +862,16 @@ priv fn run_ffmpeg(bin: str, args: Vec<str>, temp_dir: str, timeout_ms: u64) -> 
 }
 
 @derive(Copy)
-priv struct Attempt {
-    attempt: u64
-    gain_db: f64
-    decoded_frames: u64
-    integrated_lufs: Option<f64>
-    true_peak_dbtp: Option<f64>
-    timing_ok: bool
-    alignment_ok: bool
-    loudness_ok: bool
-    true_peak_ok: bool
+pub struct Attempt {
+    pub attempt: u64
+    pub gain_db: f64
+    pub decoded_frames: u64
+    pub integrated_lufs: Option<f64>
+    pub true_peak_dbtp: Option<f64>
+    pub timing_ok: bool
+    pub alignment_ok: bool
+    pub loudness_ok: bool
+    pub true_peak_ok: bool
 }
 
 pub struct RetryState {
@@ -919,23 +1064,23 @@ priv fn compute_estimated_lufs(
     }
 }
 
-priv struct Timing {
-    expected_frames: u64
-    decoded_frames: u64
-    delta_frames: i64
-    padding_frames: u64
-    delta_ms: f64
-    max_padding_frames: u64
-    expected_sample_rate: u64
-    decoded_sample_rate: u64
-    expected_channels: u64
-    decoded_channels: u64
-    sample_rate_ok: bool
-    channels_ok: bool
-    ok: bool
+pub struct Timing {
+    pub expected_frames: u64
+    pub decoded_frames: u64
+    pub delta_frames: i64
+    pub padding_frames: u64
+    pub delta_ms: f64
+    pub max_padding_frames: u64
+    pub expected_sample_rate: u64
+    pub decoded_sample_rate: u64
+    pub expected_channels: u64
+    pub decoded_channels: u64
+    pub sample_rate_ok: bool
+    pub channels_ok: bool
+    pub ok: bool
 }
 
-priv fn compute_timing(source_frames: u64, sample_rate: u64, channel_count: u64, decoded: wav.Audio, format: str) -> Timing {
+pub fn compute_timing(source_frames: u64, sample_rate: u64, channel_count: u64, decoded: wav.Audio, format: str) -> Timing {
     let decoded_channels: u64 = decoded.channels.len()
     let decoded_frames: u64 = if decoded_channels > 0u64 { decoded.channels[0].len() } else { 0u64 }
     let delta_frames: i64 = decoded_frames.to_i64() - source_frames.to_i64()
@@ -979,22 +1124,22 @@ priv fn timing_to_json(t: Timing) -> std.json.Value {
     o.finish()
 }
 
-priv struct Alignment {
-    status: str
-    measurable: bool
-    ambiguous: bool
-    aligned: Option<bool>
-    ok: bool
-    lag_frames: Option<i64>
-    lag_ms: Option<f64>
-    confidence: Option<f64>
-    zero_lag_correlation: Option<f64>
-    runner_up_correlation: Option<f64>
-    max_lag_frames: u64
-    window_frames: u64
-    windows_analyzed: u64
-    reason: Option<str>
-    method: str
+pub struct Alignment {
+    pub status: str
+    pub measurable: bool
+    pub ambiguous: bool
+    pub aligned: Option<bool>
+    pub ok: bool
+    pub lag_frames: Option<i64>
+    pub lag_ms: Option<f64>
+    pub confidence: Option<f64>
+    pub zero_lag_correlation: Option<f64>
+    pub runner_up_correlation: Option<f64>
+    pub max_lag_frames: u64
+    pub window_frames: u64
+    pub windows_analyzed: u64
+    pub reason: Option<str>
+    pub method: str
 }
 
 priv fn ambiguous_alignment(reason: str, max_lag_frames: u64, window_frames: u64, windows_analyzed: u64, zero_lag_correlation: Option<f64>) -> Alignment {
@@ -1112,7 +1257,7 @@ priv fn ifft(mut re: Vec<f64>, mut im: Vec<f64>) {
     }
 }
 
-priv fn compute_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: f64) -> Alignment {
+pub fn compute_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: f64) -> Alignment {
     let channel_count: u64 = std.num.min(source.len(), decoded.len())
     if !std.f64.is_finite(sample_rate) || sample_rate <= 0.0 || channel_count < 1u64 {
         return ambiguous_alignment("invalid_input", 0u64, 0u64, 0u64, .None)
@@ -1307,7 +1452,14 @@ priv fn compute_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: 
     }
 }
 
-priv fn build_report(
+@derive(Copy)
+pub struct ReportFlags {
+    pub true_peak_ok: bool,
+    pub loudness_ok: bool,
+    pub final_gain_db: f64,
+}
+
+pub fn build_report(
     cfg: Config,
     sample_rate: u64,
     channel_count: u64,
@@ -1317,10 +1469,11 @@ priv fn build_report(
     timing: Timing,
     alignment: Alignment,
     history: Vec<Attempt>,
-    true_peak_ok: bool,
-    loudness_ok: bool,
-    final_gain_db: f64,
+    flags: ReportFlags,
 ) -> std.json.Value {
+    let true_peak_ok: bool = flags.true_peak_ok
+    let loudness_ok: bool = flags.loudness_ok
+    let final_gain_db: f64 = flags.final_gain_db
     let rounded_peak: Option<f64> = match true_peak_raw { .Some(v) => .Some(r3(v)), .None => .None }
     let lufs_delta: Option<f64> = match cfg.target_lufs {
         .Some(target) => match integrated_lufs {

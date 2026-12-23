@@ -1443,6 +1443,10 @@ pub fn analyze(audio: wav.Audio, bed: Option<wav.Audio>, args: std.json.Value) -
         .Some(v) => v,
         .None => -6.0,
     }
+    match bed {
+        .Some(b) => if b.rate != audio.rate { return .Err("Vocal and bed require matching sample rates") },
+        .None => (),
+    }
     if audio.channels.len() == 0 || audio.channels[0].len() == 0 {
         return .Err("Expected nonempty vocal audio")
     }
@@ -1717,6 +1721,10 @@ pub fn space(audio: wav.Audio, vocal: Option<wav.Audio>, args: std.json.Value) -
     let parsed_args = match parse_args_object(args) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
+    }
+    match vocal {
+        .Some(v) => if v.rate != audio.rate { return .Err("Vocal and instrumental WAV sample rates must match") },
+        .None => (),
     }
     let low_opt = match arg_number(parsed_args, "lowHz") {
         .Ok(v) => v,

@@ -180,6 +180,61 @@ test "native-reference-different-spectrum-findings" {
     assert list_len(field(v, "rules")) == 11
 }
 
+test "native-reference-tilt-uses-delta-db-at-edge-band" {
+    let sr = 48000u64
+    let frames = 19200u64
+    let mix = two_tone_mono(sr, frames, 12500.0, 0.4, 16000.0, 0.4)
+    let ref_audio = two_tone_mono(sr, frames, 12500.0, 0.4, 16000.0, 0.01)
+    let v = ok(compare(mix, ref_audio, j("{}")))
+    let tone = field(v, "tone")
+    let bands = field(tone, "bands")
+    let edge = item(bands, 27)
+    assert num(edge, "deltaDb") > 3.0
+    assert !close(num(edge, "deltaDb"), num(edge, "smoothedDeltaDb"), 0.1)
+    let xs: Vec<f64> = Vec.new()
+    let yd: Vec<f64> = Vec.new()
+    let ys: Vec<f64> = Vec.new()
+    let saw_diff = false
+    for i in 0..28u64 {
+        let band = item(bands, i)
+        let sm = field(band, "smoothedDeltaDb")
+        let de = field(band, "deltaDb")
+        if !(sm is .Null) && !(de is .Null) {
+            let c = field(band, "centerHz")
+            let cf = c.as_f64() ?? 1.0
+            xs.push(std.f64.log2(cf))
+            yd.push(num(band, "deltaDb"))
+            ys.push(num(band, "smoothedDeltaDb"))
+            if !close(num(band, "deltaDb"), num(band, "smoothedDeltaDb"), 1e-9) { saw_diff = true }
+        }
+    }
+    assert saw_diff
+    let n = xs.len()
+    assert n > 1
+    let mx = 0.0
+    for i in 0..n { mx += xs[i] }
+    mx /= n.to_f64()
+    let myd = 0.0
+    let mys = 0.0
+    for i in 0..n { myd += yd[i]; mys += ys[i] }
+    myd /= n.to_f64()
+    mys /= n.to_f64()
+    let sxx = 0.0
+    let sxd = 0.0
+    let sxs = 0.0
+    for i in 0..n {
+        let dx = xs[i] - mx
+        sxx += dx * dx
+        sxd += dx * (yd[i] - myd)
+        sxs += dx * (ys[i] - mys)
+    }
+    let sd = sxd / sxx
+    let ss = sxs / sxx
+    let tilt = num(tone, "tiltDeltaDbPerOctave")
+    assert close(tilt, sd, 0.006)
+    assert !close(sd, ss, 0.01)
+}
+
 test "native-reference-stereo-width-and-sections" {
     let sr = 48000u64
     let frames = 19200u64

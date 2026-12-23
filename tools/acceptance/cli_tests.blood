@@ -429,3 +429,28 @@ test "native-open-legacy-project-without-rewriting-manifest" {
         assert std.sys.Fs.read_text("$project/project.json")? == manifest
     }
 }
+
+test "native-release-entire-tool-catalog" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let catalog = run(home, ["describe"])?
+        let reference = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/discovery.json")?)?
+        let expected = reference.get("tools")?
+        let actual = catalog.get("tools")?
+        assert expected.len() == 82
+        assert actual.len() == expected.len()
+        assert actual.encode() == expected.encode()
+        let forms = catalog.get("local")?
+        assert forms.len() == 21
+        let descriptors = reference.get("descriptors")?
+        assert descriptors.len() == 22
+        for i in 0..descriptors.len() {
+            let descriptor = descriptors.at(i)?
+            let kind = descriptor.get("id")?.as_str() ?? ""
+            let tool = run(home, ["device", kind.clone()])?
+            std.test.assert_eq(kind, tool.encode(), descriptor.encode())
+        }
+    }
+}

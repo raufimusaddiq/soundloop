@@ -434,3 +434,161 @@ test "native-codec-below-gate-loudness-estimate-requires-block-and-boost" {
         .None => assert false,
     }
 }
+
+priv fn jstr_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match jfield(v, key) {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).as_str() ?? "")
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+test "native-codec-structured-errors-preserve-evidence-and-exact-messages" {
+    let cfg_aac = codec.Config { format: "aac", extension: "m4a", ceiling_dbtp: -1.0, target_lufs: .None, bitrate_kbps: 192u64, frames: 1000u64 }
+    let decoded_over = codec.zeros_audio(48000u64, 1u64, 3049u64)
+    let timing_bad = codec.compute_timing(1000u64, 48000u64, 1u64, decoded_over, "aac")
+    let silent: Vec<Vec<f32>> = codec.one(Vec.filled<f32>(512u64, 0.0f32))
+    let alignment_silent = codec.compute_alignment(codec.views(silent), codec.views(silent), 48000.0)
+    let hist_timing: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_timing.push(codec.Attempt { attempt: 1u64, gain_db: 0.0, decoded_frames: 3049u64, integrated_lufs: .Some(-20.0), true_peak_dbtp: .Some(-2.5), timing_ok: false, alignment_ok: true, loudness_ok: true, true_peak_ok: true })
+    let report_timing = codec.build_report(cfg_aac, 48000u64, 1u64, 4096u64, .Some(-20.0), .Some(-2.5), timing_bad, alignment_silent, hist_timing, codec.ReportFlags { true_peak_ok: true, loudness_ok: true, final_gain_db: 0.0 })
+    let timing_err = codec.timing_mismatch_error(cfg_aac, 48000u64, 1u64, timing_bad, report_timing)
+    assert jstr(timing_err, "code") == "CODEC_TIMING_MISMATCH"
+    assert jstr(timing_err, "message") == "Decoded aac timing or padding is outside codec bounds"
+    let texp = jfield(timing_err, "expected")
+    let tact = jfield(timing_err, "actual")
+    assert ju64(texp, "sampleRate") == 48000u64
+    assert ju64(texp, "channels") == 1u64
+    match jfield(texp, "frames") {
+        .List { items } => {
+            assert items.len() == 2u64
+            assert items.get(0u64).as_u64() == .Some(1000u64)
+            assert items.get(1u64).as_u64() == .Some(3048u64)
+        },
+        _ => assert false,
+    }
+    assert ju64(tact, "sampleRate") == 48000u64
+    assert ju64(tact, "channels") == 1u64
+    assert ju64(tact, "frames") == 3049u64
+    let trep = jfield(timing_err, "report")
+    assert !jbool(trep, "passed")
+    assert !jbool(jfield(trep, "checks"), "timing")
+    assert ju64(trep, "byteLength") == 4096u64
+    assert jfield(trep, "history").len() == 1u64
+    assert jstr(trep, "integratedLufs") == ""
+    assert jnum(trep, "integratedLufs") == -20.0
+    let tsug = jstr_list(timing_err, "suggestions")
+    assert tsug.len() == 1u64
+    assert tsug[0] == "Check the codec encoder/decoder version and retry with a supported sample rate and channel layout."
+
+    let src_data = codec.noise(1024u64, 0.25f64, 1234u64)
+    let src: Vec<Vec<f32>> = codec.one(src_data)
+    let shifted = codec.one(codec.lagged(src_data.view_of(), 3i64, 128u64))
+    let alignment_shift = codec.compute_alignment(codec.views(src), codec.views(shifted), 48000.0)
+    let decoded_shift = codec.zeros_audio(48000u64, 1u64, 1152u64)
+    let timing_ok = codec.compute_timing(1024u64, 48000u64, 1u64, decoded_shift, "aac")
+    let hist_shift: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_shift.push(codec.Attempt { attempt: 1u64, gain_db: 0.0, decoded_frames: 1152u64, integrated_lufs: .Some(-16.0), true_peak_dbtp: .Some(-2.0), timing_ok: true, alignment_ok: false, loudness_ok: true, true_peak_ok: true })
+    let report_shift = codec.build_report(cfg_aac, 48000u64, 1u64, 2048u64, .Some(-16.0), .Some(-2.0), timing_ok, alignment_shift, hist_shift, codec.ReportFlags { true_peak_ok: true, loudness_ok: true, final_gain_db: 0.0 })
+    let shift_err = codec.alignment_mismatch_error(cfg_aac, alignment_shift, report_shift)
+    assert jstr(shift_err, "code") == "CODEC_TIMING_MISMATCH"
+    assert jstr(shift_err, "message") == "Decoded aac signal is shifted relative to the source"
+    assert ji64(jfield(shift_err, "expected"), "lagFrames") == 0i64
+    let sact = jfield(shift_err, "actual")
+    assert ji64(sact, "lagFrames") == 3i64
+    assert jnum(sact, "lagMs") > 0.0
+    assert jnum(sact, "confidence") > 0.9
+    assert ju64(sact, "maxLagFrames") > 0u64
+    let srep = jfield(shift_err, "report")
+    assert !jbool(srep, "passed")
+    assert !jbool(jfield(srep, "checks"), "timing")
+    assert jstr(jfield(srep, "alignment"), "reason") == "signal_shifted"
+    assert jfield(srep, "history").len() == 1u64
+    let ssug = jstr_list(shift_err, "suggestions")
+    assert ssug.len() == 1u64
+    assert ssug[0] == "Check the codec encoder/decoder delay handling; do not publish shifted audio."
+
+    let cfg_lufs = codec.Config { format: "mp3", extension: "mp3", ceiling_dbtp: -1.0, target_lufs: .Some(-14.0), bitrate_kbps: 128u64, frames: 9600u64 }
+    let short_decoded = codec.zeros_audio(48000u64, 1u64, 9600u64)
+    let timing_short = codec.compute_timing(9600u64, 48000u64, 1u64, short_decoded, "mp3")
+    let hist_short: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_short.push(codec.Attempt { attempt: 1u64, gain_db: 0.0, decoded_frames: 9600u64, integrated_lufs: .None, true_peak_dbtp: .None, timing_ok: true, alignment_ok: true, loudness_ok: false, true_peak_ok: true })
+    let report_short = codec.build_report(cfg_lufs, 48000u64, 1u64, 1024u64, .None, .None, timing_short, alignment_silent, hist_short, codec.ReportFlags { true_peak_ok: true, loudness_ok: false, final_gain_db: 0.0 })
+    let short_err = codec.lufs_unmeasurable_error(cfg_lufs, report_short)
+    assert jstr(short_err, "code") == "CODEC_LUFS_UNMEASURABLE"
+    assert jstr(short_err, "message") == "Decoded audio loudness is unmeasurable (silent or too short)"
+    assert jstr(short_err, "expected") == "integrated loudness within ±0.5 LU of -14 LUFS"
+    assert jstr(short_err, "actual") == "unmeasurable"
+    assert !jbool(jfield(short_err, "report"), "passed")
+    assert jnull(jfield(short_err, "report"), "integratedLufs")
+    let shsug = jstr_list(short_err, "suggestions")
+    assert shsug.len() == 1u64
+    assert shsug[0] == "Supply at least one 400 ms block of audible mono/stereo audio or omit targetLufs."
+    let hist_two: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_two.push(codec.Attempt { attempt: 1u64, gain_db: 0.0, decoded_frames: 9600u64, integrated_lufs: .None, true_peak_dbtp: .None, timing_ok: true, alignment_ok: true, loudness_ok: false, true_peak_ok: true })
+    hist_two.push(codec.Attempt { attempt: 2u64, gain_db: 6.0, decoded_frames: 9600u64, integrated_lufs: .None, true_peak_dbtp: .None, timing_ok: true, alignment_ok: true, loudness_ok: false, true_peak_ok: true })
+    let report_two = codec.build_report(cfg_lufs, 48000u64, 1u64, 1024u64, .None, .None, timing_short, alignment_silent, hist_two, codec.ReportFlags { true_peak_ok: true, loudness_ok: false, final_gain_db: 6.0 })
+    let remained_err = codec.lufs_remained_error(cfg_lufs, report_two)
+    assert jstr(remained_err, "message") == "Decoded mp3 loudness remained unmeasurable after 2 attempts"
+    assert jfield(jfield(remained_err, "report"), "history").len() == 2u64
+    let rsug = jstr_list(remained_err, "suggestions")
+    assert rsug.len() == 2u64
+    assert rsug[1] == "If the source is very quiet, master it louder before encoding or check the codec/bitrate."
+    let report_one = codec.build_report(cfg_lufs, 48000u64, 1u64, 1024u64, .None, .None, timing_short, alignment_silent, hist_short, codec.ReportFlags { true_peak_ok: true, loudness_ok: false, final_gain_db: 0.0 })
+    let remained_one = codec.lufs_remained_error(cfg_lufs, report_one)
+    assert jstr(remained_one, "message") == "Decoded mp3 loudness remained unmeasurable after 1 attempt"
+
+    let cfg_ceiling = codec.Config { format: "mp3", extension: "mp3", ceiling_dbtp: -20.0, target_lufs: .None, bitrate_kbps: 128u64, frames: 1000u64 }
+    let hist_limit: Vec<codec.Attempt> = Vec.new<codec.Attempt>()
+    hist_limit.push(codec.Attempt { attempt: 1u64, gain_db: -12.0, decoded_frames: 1000u64, integrated_lufs: .Some(-18.0), true_peak_dbtp: .Some(-8.0), timing_ok: true, alignment_ok: true, loudness_ok: true, true_peak_ok: false })
+    let timing_limit = codec.compute_timing(1000u64, 48000u64, 1u64, codec.zeros_audio(48000u64, 1u64, 1000u64), "mp3")
+    let report_limit = codec.build_report(cfg_ceiling, 48000u64, 1u64, 2048u64, .Some(-18.0), .Some(-8.0), timing_limit, alignment_silent, hist_limit, codec.ReportFlags { true_peak_ok: false, loudness_ok: true, final_gain_db: -12.0 })
+    let ceiling_err = codec.limits_unmet_error(cfg_ceiling, report_limit, false)
+    assert jstr(ceiling_err, "code") == "CODEC_LIMITS_UNMET"
+    assert jstr(ceiling_err, "message") == "Encoded mp3 did not meet requested delivery limits after 1 attempt"
+    assert jnum(jfield(ceiling_err, "expected"), "maxTruePeakDbtp") == -20.0
+    assert jstr(jfield(ceiling_err, "expected"), "targetLufs") == ""
+    assert jnum(jfield(ceiling_err, "actual"), "truePeakDbtp") == -8.0
+    assert jnum(jfield(ceiling_err, "actual"), "integratedLufs") == -18.0
+    assert !jbool(jfield(ceiling_err, "report"), "passed")
+    assert !jbool(jfield(jfield(ceiling_err, "report"), "checks"), "truePeak")
+    let csug = jstr_list(ceiling_err, "suggestions")
+    assert csug.len() == 2u64
+    assert csug[1] == "Do not publish the deliverable: no verified bytes were returned."
+    let lufs_limit_err = codec.limits_unmet_error(cfg_lufs, report_two, true)
+    assert jstr(lufs_limit_err, "message") == "Encoded mp3 did not meet requested delivery limits after 2 attempts (feasible gain range exhausted)"
+    let lexp = jfield(lufs_limit_err, "expected")
+    assert jnum(lexp, "targetLufs") == -14.0
+    assert jnum(lexp, "lufsToleranceLu") == 0.5
+    let lact = jfield(lufs_limit_err, "actual")
+    assert jnull(lact, "truePeakDbtp")
+    assert jnull(lact, "integratedLufs")
+    assert jnull(lact, "lufsDelta")
+    assert jfield(jfield(lufs_limit_err, "report"), "history").len() == 2u64
+}
+
+test "native-codec-encode-detailed-validation-errors-are-structured" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let audio = mono(48000u64, vec_f32([0.1f32]))
+        let opts = parse("{\"format\":\"ogg\",\"ceilingDbtp\":-1}")
+        let detailed = match codec.encode_detailed(audio, opts) {
+            .Err(e) => e,
+            .Ok(_) => std.json.Value.Null,
+        }
+        assert jstr(detailed, "code") == "BAD_CODEC_OPTIONS"
+        assert jstr(detailed, "message") == "format must be 'aac' or 'mp3'"
+        assert enc_err(audio, opts).starts_with("BAD_CODEC_OPTIONS: format must be 'aac' or 'mp3'")
+        let unavailable = parse("{\"format\":\"aac\",\"ceilingDbtp\":-1}")
+        let err = match codec.encode_detailed(audio, unavailable) {
+            .Err(e) => e,
+            .Ok(_) => std.json.Value.Null,
+        }
+        assert jstr(err, "code") == "FFMPEG_UNAVAILABLE"
+        assert jstr(err, "message") == "No ffmpeg binary available for codec delivery verification"
+    }
+}
