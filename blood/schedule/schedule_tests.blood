@@ -85,6 +85,26 @@ priv fn ok_query_events(mut s: EventSchedule, target: str, from: u64, until: u64
     }
 }
 
+priv fn ok_query_instrument(mut s: EventSchedule, target: str, from: u64, until: u64) -> Vec<signal.Automation> {
+    match s.query_instrument(target, from, until) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<signal.Automation>()
+        }
+    }
+}
+
+priv fn ok_query_device(mut s: EventSchedule, target: str, from: u64, until: u64) -> Vec<signal.Automation> {
+    match s.query_device(target, from, until) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<signal.Automation>()
+        }
+    }
+}
+
 priv fn vfield(v: std.json.Value, key: str) -> std.json.Value {
     match v.get_view(key) {
         .Some(x) => x.to_owned(),
@@ -171,9 +191,10 @@ test "native-notes-envelope-preserved-and-compiled-curves" {
     let out = ok_notes(t120(), j(track), 48000, 0, 1000)
     assert out.len() == 1
     assert out[0].bend is .Null
-    assert out[0].expression.encode().contains("offsetTick")
+    assert out[0].expression is .Null
     let s = ok_compile_notes(t120(), j(track), 48000)
     assert s.notes.len() == 1
+    assert s.notes[0].expression is .Null
     assert s.notes[0].curves.len() == 2
     assert s.notes[0].curves[0].kind == "tuning"
     assert s.notes[0].curves[0].points.len() == 2
@@ -184,6 +205,56 @@ test "native-notes-envelope-preserved-and-compiled-curves" {
     assert s.notes[0].curves[1].kind == "pressure"
     assert s.notes[0].curves[1].points[0].frame == 3000
     assert close(s.notes[0].curves[1].points[0].value, 0.5, 1e-12)
+    let ctl = match s.query_controls(0, 130) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<NoteControl>()
+        }
+    }
+    assert ctl.len() == 2
+    assert ctl[0].offset == 0 && ctl[0].kind == "tuning" && ctl[0].pitch == 60 && close(ctl[0].value, 0.2, 1e-12)
+    assert ctl[1].offset == 128 && ctl[1].kind == "tuning" && close(ctl[1].value, 0.2 + 2.0 * (128.0 / 12000.0), 1e-12)
+    let pr = match s.query_controls(3000, 3001) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<NoteControl>()
+        }
+    }
+    assert pr.len() == 1 && pr[0].offset == 0 && pr[0].kind == "pressure" && close(pr[0].value, 0.5, 1e-12)
+    let mid = match s.query_controls(3001, 13000) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<NoteControl>()
+        }
+    }
+    assert mid.len() > 0
+    for k in 0..mid.len() {
+        assert mid[k].kind == "tuning"
+        assert mid[k].offset <= 8999
+    }
+    assert mid[mid.len() - 1].offset == 8999
+    assert close(mid[mid.len() - 1].value, 2.2, 1e-12)
+}
+
+test "native-notes-missing-and-gain-expression" {
+    let absent = ok_notes(t120(), j("{\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}"), 48000, 0, 1000)
+    assert absent.len() == 1
+    assert absent[0].expression is .Null
+    assert absent[0].bend is .Null
+    let gain_track = "{\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"expression\":{\"from\":0.5,\"to\":1,\"ticks\":480}}]}"
+    let g = ok_notes(t120(), j(gain_track), 48000, 0, 1000)
+    assert g.len() == 1
+    assert close(vfield(g[0].expression, "from").as_f64() ?? 99.0, 0.5, 1e-12)
+    assert close(vfield(g[0].expression, "to").as_f64() ?? 99.0, 1.0, 1e-12)
+    assert close(vfield(g[0].expression, "from").as_f64() ?? 0.0, 0.5, 1e-12)
+    let gs = ok_compile_notes(t120(), j(gain_track), 48000)
+    assert gs.notes[0].curves.len() == 0
+    let quiet = ok_notes(t120(), j("{\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"expression\":{\"from\":0,\"to\":0,\"ticks\":480}}]}"), 48000, 0, 1000)
+    assert quiet.len() == 1
+    assert close(vfield(quiet[0].expression, "from").as_f64() ?? 99.0, 0.0, 1e-12)
 }
 
 test "native-notes-compiled-cursor-and-errors" {
@@ -290,4 +361,37 @@ test "native-events-errors-and-missing-target" {
     assert event_err(t120(), normdev, "fx", 48000, 0, 10).contains("parameter metadata")
     let range = "{\"automation\":[{\"id\":\"a\",\"target\":{\"kind\":\"track\",\"id\":\"t\",\"parameter\":\"cc1\"},\"unit\":\"cc\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":200}]}]}"
     assert event_err(t120(), range, "t", 48000, 0, 10).contains("out of")
+}
+
+test "native-events-instrument-vs-device-identical-ids" {
+    let score = "{\"automation\":[{\"id\":\"c\",\"target\":{\"kind\":\"track\",\"id\":\"x\",\"parameter\":\"cc11\"},\"unit\":\"cc\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":64}]},{\"id\":\"b\",\"target\":{\"kind\":\"track\",\"id\":\"x\",\"parameter\":\"pitchBend\"},\"unit\":\"semitones\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":1.5}]},{\"id\":\"g\",\"target\":{\"kind\":\"track\",\"id\":\"x\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-6}]},{\"id\":\"p\",\"target\":{\"kind\":\"track\",\"id\":\"x\",\"parameter\":\"pan\"},\"unit\":\"pan\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0.5}]},{\"id\":\"d\",\"device\":\"x\",\"parameter\":\"mix\",\"unit\":\"x\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0.25}]},{\"id\":\"o\",\"target\":{\"kind\":\"bus\",\"id\":\"x\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-3}]}]}"
+    let s = ok_compile_events(t120(), j(score), 48000)
+    let inst = ok_query_instrument(mut s, "x", 0, 10)
+    assert inst.len() == 2
+    assert inst[0].parameter == "cc11" && inst[0].value == 64.0
+    assert inst[1].parameter == "pitchBend" && inst[1].value == 1.5
+    let dev = ok_query_device(mut s, "x", 0, 10)
+    assert dev.len() == 1
+    assert dev[0].parameter == "mix" && dev[0].value == 0.25
+    let all = ok_query_events(mut s, "x", 0, 10)
+    assert all.len() == 6
+    assert ok_query_instrument(mut s, "none", 0, 10).len() == 0
+    assert ok_query_device(mut s, "none", 0, 10).len() == 0
+    let cc = ok_query_instrument(mut s, "x", 0, 10)
+    assert cc[0].offset == 0
+    assert ok_query_device(mut s, "x", 10, 10).len() == 0
+    let empty = ok_compile_events(t120(), j("{}"), 48000)
+    assert ok_query_instrument(mut empty, "x", 0, 10).len() == 0
+    assert ok_query_device(mut empty, "x", 0, 10).len() == 0
+    match s.query_instrument("", 0, 10) {
+        .Err(e) => assert e.contains("target_id"),
+        .Ok(_) => assert false
+    }
+    let bad = "{\"automation\":[{\"id\":\"d\",\"device\":\"x\",\"parameter\":\"mix\",\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0.5}]}]}"
+    let bs = ok_compile_events(t120(), j(bad), 48000)
+    match bs.query_device("x", 0, 10) {
+        .Err(e) => assert e.contains("parameter metadata"),
+        .Ok(_) => assert false
+    }
+    assert ok_query_instrument(mut bs, "x", 0, 10).len() == 0
 }

@@ -18,6 +18,16 @@ priv fn open_ok(kind: str, params: str, rate: u64) -> Device {
     }
 }
 
+priv fn open_lat_ok(kind: str, params: str, rate: u64, lat: u64) -> Device {
+    match open_with_latency(kind, std.json.Value.parse(params) ?? .Null, rate, lat) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            empty_device()
+        },
+    }
+}
+
 priv fn mono(vals: [f32]) -> Vec<f32> {
     let out: Vec<f32> = []
     for i in 0..vals.len() { out.push(vals[i]) }
@@ -122,13 +132,13 @@ test "native-rack-open-validation-and-unknown-controls" {
     assert process(mut d, mut signal.silence(4), bad_ev).is_err()
     let comp = open_ok("stock.compressor", "{}", 48000)
     let comp_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "thresholdDbfs", value: -20.0 }] }
-    assert process(mut comp, mut signal.silence(4), comp_ev).is_err()
+    assert process(mut comp, mut signal.silence(4), comp_ev).is_ok()
     let sc = signal.silence(4)
     assert process(mut comp, mut signal.silence(4), signal.Context { sidechain: .Some(sc) }).is_ok()
     assert process(mut comp, mut signal.silence(4), signal.Context { sidechain: .Some(signal.silence(2)) }).is_err()
     let delay = open_ok("stock.delay", r#"{"time":1,"feedback":0.5,"mix":1}"#, 48000)
     let delay_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "feedback", value: 0.2 }] }
-    assert process(mut delay, mut signal.silence(4), delay_ev).is_err()
+    assert process(mut delay, mut signal.silence(4), delay_ev).is_ok()
     let synth = open_ok("stock.synth", "{}", 48000)
     let bad_synth_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "bogus", value: 1.0 }] }
     assert process(mut synth, mut signal.silence(4), bad_synth_ev).is_err()
@@ -199,4 +209,186 @@ test "native-rack-setters-and-reset-preserve-state" {
         assert close(second.left[i].to_f64(), 0.0, 1e-7)
         assert close(second.right[i].to_f64(), 0.0, 1e-7)
     }
+}
+
+test "native-rack-open-with-latency-tape" {
+    let d = open_lat_ok("stock.tape", "{}", 48000, 576)
+    assert latency(d) == 576
+    let imp = signal.silence(1024)
+    imp.left[0] = 1.0
+    imp.right[0] = 1.0
+    assert process(mut d, mut imp, signal.Context {}).is_ok()
+    let first = 0u64
+    let found = false
+    for i in 0..1024u64 {
+        if std.f32.abs(imp.left[i]) > 1e-6 {
+            first = i
+            found = true
+            break
+        }
+    }
+    assert found && first == 576
+    let plain = open_ok("stock.tape", "{}", 48000)
+    assert latency(plain) == 0
+    let deep = open_ok("stock.tape", r#"{"wowDepthMs":4}"#, 48000)
+    assert latency(deep) == 288
+    let zero = open_lat_ok("stock.tape", "{}", 48000, 0)
+    assert latency(zero) == 0
+    let hinted = open_lat_ok("stock.gain", "{}", 48000, 576)
+    assert latency(hinted) == 0
+    assert open_with_latency("stock.nope", std.json.Value.parse("{}")?, 48000, 1).is_err()
+    assert open_with_latency("stock.tape", std.json.Value.parse("[]")?, 48000, 1).is_err()
+    assert open_with_latency("stock.tape", std.json.Value.parse("{}")?, 0, 1).is_err()
+    assert open_with_latency("stock.tape", std.json.Value.parse("{}")?, 384001, 1).is_err()
+}
+
+test "native-rack-tape-latency-automation-keeps-wow" {
+    let d = open_lat_ok("stock.tape", "{}", 48000, 576)
+    let base = open_lat_ok("stock.tape", "{}", 48000, 576)
+    let n = 4096u64
+    let a = signal.silence(n)
+    for i in 0..n {
+        let v = (std.f64.sin(2.0 * std.f64.PI * 50.0 * i.to_f64() / 48000.0) * 0.5).to_f32()
+        a.left[i] = v
+        a.right[i] = v
+    }
+    let b = signal.silence(n)
+    for i in 0..n {
+        b.left[i] = a.left[i]
+        b.right[i] = a.right[i]
+    }
+    let ctx = signal.Context { events: [
+        signal.Automation { offset: 0, parameter: "wowDepthMs", value: 0.0 },
+        signal.Automation { offset: 2048, parameter: "wowDepthMs", value: 10.0 },
+        signal.Automation { offset: 2048, parameter: "wowRateHz", value: 10.0 },
+    ] }
+    assert process(mut d, mut a, ctx).is_ok()
+    assert process(mut base, mut b, signal.Context {}).is_ok()
+    for i in 0..n {
+        assert std.f32.is_finite(a.left[i]) && std.f32.is_finite(a.right[i])
+    }
+    let diff = 0.0
+    for i in 2400..n {
+        diff += std.f64.abs(a.left[i].to_f64() - b.left[i].to_f64())
+    }
+    assert diff > 0.01
+}
+
+test "native-rack-rejects-non-finite-device-output" {
+    let d = open_ok("stock.gain", r#"{"trimDb":24}"#, 48000)
+    let b = signal.silence(2)
+    b.left[0] = 1.0e38f32
+    match process(mut d, mut b, signal.Context {}) {
+        .Ok(_) => assert false,
+        .Err(msg) => {
+            assert msg.contains("stock.gain")
+            assert msg.contains("frame 0")
+            assert msg.contains("channel left")
+        },
+    }
+    let d2 = open_ok("stock.gain", r#"{"trimDb":24}"#, 48000)
+    let b2 = signal.silence(2)
+    b2.right[1] = 1.0e38f32
+    match process(mut d2, mut b2, signal.Context {}) {
+        .Ok(_) => assert false,
+        .Err(msg) => {
+            assert msg.contains("stock.gain")
+            assert msg.contains("frame 1")
+            assert msg.contains("channel right")
+        },
+    }
+    let ok = open_ok("stock.gain", r#"{"trimDb":24}"#, 48000)
+    let small = signal.silence(2)
+    small.left[0] = 1.0
+    assert process(mut ok, mut small, signal.Context {}).is_ok()
+}
+
+test "native-rack-set-param-dispatch" {
+    let g = open_ok("stock.gain", "{}", 48000)
+    assert set_param(mut g, "trimDb", -6.0).is_ok()
+    let b = signal.silence(1)
+    b.left[0] = 1.0
+    b.right[0] = 1.0
+    assert process(mut g, mut b, signal.Context {}).is_ok()
+    assert close(b.left[0].to_f64(), 0.501187, 1e-5)
+    assert set_param(mut g, "bogus", 1.0).is_err()
+    let c = open_ok("stock.compressor", "{}", 48000)
+    assert set_param(mut c, "thresholdDbfs", -20.0).is_ok()
+    assert set_param(mut c, "bogus", 1.0).is_err()
+    let lim = open_ok("stock.limiter", "{}", 48000)
+    assert set_param(mut lim, "lookaheadMs", 8.0).is_err()
+    let rv = open_ok("stock.reverb", "{}", 48000)
+    assert set_param(mut rv, "mix", 0.5).is_ok()
+    let dl = open_ok("stock.delay", "{}", 48000)
+    assert set_param(mut dl, "feedback", 0.7).is_ok()
+    assert set_param(mut dl, "feedback", 2.0).is_err()
+    let smp = open_ok("stock.sampler", "{}", 48000)
+    assert set_param(mut smp, "tuningSt", 2.0).is_err()
+    let syn = open_ok("stock.synth", "{}", 48000)
+    assert set_param(mut syn, "cutoffHz", 1000.0).is_err()
+    assert set_param(mut syn, "bogus", 1.0).is_err()
+}
+
+test "native-rack-sample-accurate-dynamics-events" {
+    let a = open_ok("stock.compressor", r#"{"thresholdDbfs":0.0,"ratio":20.0,"attackMs":1.0,"releaseMs":10.0,"mix":1.0}"#, 48000)
+    let b = open_ok("stock.compressor", r#"{"thresholdDbfs":0.0,"ratio":20.0,"attackMs":1.0,"releaseMs":10.0,"mix":1.0}"#, 48000)
+    let full = signal.silence(64)
+    for i in 0..64u64 {
+        full.left[i] = 0.5
+        full.right[i] = 0.5
+    }
+    let ctx = signal.Context { events: [signal.Automation { offset: 16, parameter: "thresholdDbfs", value: -40.0 }] }
+    assert process(mut a, mut full, ctx).is_ok()
+    let first = signal.silence(16)
+    for i in 0..16u64 {
+        first.left[i] = 0.5
+        first.right[i] = 0.5
+    }
+    assert process(mut b, mut first, signal.Context {}).is_ok()
+    assert set_param(mut b, "thresholdDbfs", -40.0).is_ok()
+    let rest = signal.silence(48)
+    for i in 0..48u64 {
+        rest.left[i] = 0.5
+        rest.right[i] = 0.5
+    }
+    assert process(mut b, mut rest, signal.Context {}).is_ok()
+    for i in 0..16u64 {
+        assert close(full.left[i].to_f64(), first.left[i].to_f64(), 1e-9)
+        assert close(full.right[i].to_f64(), first.right[i].to_f64(), 1e-9)
+    }
+    for i in 0..48u64 {
+        assert close(full.left[16 + i].to_f64(), rest.left[i].to_f64(), 1e-9)
+        assert close(full.right[16 + i].to_f64(), rest.right[i].to_f64(), 1e-9)
+    }
+    let c = open_ok("stock.compressor", "{}", 48000)
+    let bad = signal.Context { events: [signal.Automation { offset: 0, parameter: "bogus", value: 1.0 }] }
+    assert process(mut c, mut signal.silence(4), bad).is_err()
+}
+
+test "native-rack-sample-accurate-spacefx-events" {
+    let a = open_ok("stock.delay", r#"{"time":1.0,"feedback":0.5,"mix":1.0}"#, 1000)
+    let b = open_ok("stock.delay", r#"{"time":1.0,"feedback":0.5,"mix":1.0}"#, 1000)
+    let full = signal.silence(32)
+    full.left[0] = 1.0
+    full.right[0] = 1.0
+    let ctx = signal.Context { events: [signal.Automation { offset: 16, parameter: "feedback", value: 0.1 }] }
+    assert process(mut a, mut full, ctx).is_ok()
+    let first = signal.silence(16)
+    first.left[0] = 1.0
+    first.right[0] = 1.0
+    assert process(mut b, mut first, signal.Context {}).is_ok()
+    assert set_param(mut b, "feedback", 0.1).is_ok()
+    let rest = signal.silence(16)
+    assert process(mut b, mut rest, signal.Context {}).is_ok()
+    for i in 0..16u64 {
+        assert close(full.left[i].to_f64(), first.left[i].to_f64(), 1e-9)
+        assert close(full.right[i].to_f64(), first.right[i].to_f64(), 1e-9)
+    }
+    for i in 0..16u64 {
+        assert close(full.left[16 + i].to_f64(), rest.left[i].to_f64(), 1e-9)
+        assert close(full.right[16 + i].to_f64(), rest.right[i].to_f64(), 1e-9)
+    }
+    assert set_param(mut a, "bogus", 1.0).is_err()
+    let bad = signal.Context { events: [signal.Automation { offset: 0, parameter: "bogus", value: 1.0 }] }
+    assert process(mut a, mut signal.silence(4), bad).is_err()
 }

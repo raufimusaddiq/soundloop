@@ -175,13 +175,29 @@ priv fn check_params(kind: str, params: view std.json.Value) -> Result<(), str> 
 }
 
 pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    open_inner(kind, params, rate, .None)
+}
+
+pub fn open_with_latency(kind: str, params: std.json.Value, rate: u64, latency: u64) -> Result<Device, str> {
+    let _fam = family(kind)?
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    let max_ms: Option<f64> = if latency > 0u64 { .Some(latency.to_f64() * 1000.0 / rate.to_f64()) } else { .None }
+    open_inner(kind, params, rate, max_ms)
+}
+
+priv fn open_inner(kind: str, params: std.json.Value, rate: u64, max_latency_ms: Option<f64>) -> Result<Device, str> {
     let fam = family(kind)?
     if rate < 1u64 || rate > MAX_RATE {
         return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
     }
     check_params(kind, params)?
     if fam == FX {
-        let dev = effects.open(kind, params, rate)?
+        let dev = match max_latency_ms {
+            .Some(ms) => effects.open_with_latency(kind, params, rate, ms)?,
+            .None => effects.open(kind, params, rate)?,
+        }
         return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None })
     }
     if fam == DY {
@@ -235,9 +251,6 @@ priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Resul
         if i > 0 && e.offset < ctx.events[i - 1u64].offset {
             return .Err("rack.process: automation events must be sorted by offset")
         }
-        if fam == DY || fam == SFX {
-            return .Err("rack.process: automation parameter ${e.parameter} is unsupported for ${kind}")
-        }
         if fam == VC && !voice_ctl(e.parameter) {
             return .Err("rack.process: automation parameter ${e.parameter} is unsupported for ${kind}")
         }
@@ -258,6 +271,76 @@ priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Resul
     .Ok(())
 }
 
+priv fn slice_block(block: signal.Block, from: u64, to: u64) -> signal.Block {
+    signal.Block { left: block.left.slice(from, to), right: block.right.slice(from, to) }
+}
+
+priv fn slice_ctx(ctx: signal.Context, from: u64, to: u64) -> signal.Context {
+    let sc: Option<signal.Block> = if ctx.sidechain is .Some(s) { .Some(slice_block(s, from, to)) } else { .None }
+    signal.Context { frame: ctx.frame + from, bpm: ctx.bpm, bpm_end: ctx.bpm_end, notes: [], events: [], sidechain: sc }
+}
+
+priv fn copy_back(mut block: signal.Block, sub: signal.Block, from: u64) {
+    for i in 0..sub.left.len() {
+        block.left[from + i] = sub.left[i]
+        block.right[from + i] = sub.right[i]
+    }
+}
+
+priv fn process_dynamics_events(mut dev: dynamics.Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    let ne = ctx.events.len()
+    let pos = 0
+    let k = 0
+    while pos < n {
+        while k < ne && ctx.events[k].offset <= pos {
+            let e = ctx.events[k]
+            dynamics.set_param(mut dev, e.parameter, e.value)?
+            k += 1
+        }
+        let next = if k < ne && ctx.events[k].offset < n && ctx.events[k].offset > pos { ctx.events[k].offset } else { n }
+        let sub = slice_block(block, pos, next)
+        let sctx = slice_ctx(ctx, pos, next)
+        dynamics.process(mut dev, mut sub, sctx)?
+        copy_back(mut block, sub, pos)
+        pos = next
+    }
+    .Ok(())
+}
+
+priv fn process_spacefx_events(mut dev: spacefx.Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    let n = block.left.len()
+    let ne = ctx.events.len()
+    let pos = 0
+    let k = 0
+    while pos < n {
+        while k < ne && ctx.events[k].offset <= pos {
+            let e = ctx.events[k]
+            spacefx.set_param(mut dev, e.parameter, e.value)?
+            k += 1
+        }
+        let next = if k < ne && ctx.events[k].offset < n && ctx.events[k].offset > pos { ctx.events[k].offset } else { n }
+        let sub = slice_block(block, pos, next)
+        let sctx = slice_ctx(ctx, pos, next)
+        spacefx.process(mut dev, mut sub, sctx)?
+        copy_back(mut block, sub, pos)
+        pos = next
+    }
+    .Ok(())
+}
+
+priv fn check_output(kind: str, block: signal.Block) -> Result<(), str> {
+    for i in 0..block.left.len() {
+        if !std.f32.is_finite(block.left[i]) {
+            return .Err("rack.process: non-finite output from ${kind} at frame ${i} channel left")
+        }
+        if !std.f32.is_finite(block.right[i]) {
+            return .Err("rack.process: non-finite output from ${kind} at frame ${i} channel right")
+        }
+    }
+    .Ok(())
+}
+
 pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
     validate_block(block)?
     check_context(d.kind, ctx, block.left.len())?
@@ -268,6 +351,7 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
         }
         let res = effects.process(mut dev, mut block, ctx)
         d.fx = .Some(dev)
+        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     if d.tag == DY {
@@ -275,8 +359,9 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
             .Some(x) => x,
             .None => return .Err("rack.process: missing dynamics device state"),
         }
-        let res = dynamics.process(mut dev, mut block, ctx)
+        let res = if ctx.events.is_empty() { dynamics.process(mut dev, mut block, ctx) } else { process_dynamics_events(mut dev, mut block, ctx) }
         d.dy = .Some(dev)
+        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     if d.tag == SFX {
@@ -284,8 +369,9 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
             .Some(x) => x,
             .None => return .Err("rack.process: missing spacefx device state"),
         }
-        let res = spacefx.process(mut dev, mut block, ctx)
+        let res = if ctx.events.is_empty() { spacefx.process(mut dev, mut block, ctx) } else { process_spacefx_events(mut dev, mut block, ctx) }
         d.sfx = .Some(dev)
+        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     if d.tag == SMP {
@@ -295,6 +381,7 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
         }
         let res = sampler.process(mut dev, mut block, ctx)
         d.smp = .Some(dev)
+        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     let dev = match std.mem.replace<std.Option<voices.Device>>(mut d.vc, .None) {
@@ -303,6 +390,7 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
     }
     let res = voices.process(mut dev, mut block, ctx)
     d.vc = .Some(dev)
+    if res.is_ok() { check_output(d.kind, block)? }
     res
 }
 
@@ -367,6 +455,40 @@ pub fn telemetry(d: Device) -> std.json.Value {
     if d.smp is .Some(dev) { return sampler.telemetry(dev) }
     if d.vc is .Some(dev) { return voices.telemetry(dev) }
     .Null
+}
+
+pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if !param_allowed(d.kind, name) {
+        return .Err("rack.set_param: unsupported parameter ${name} for ${d.kind}")
+    }
+    if d.tag == FX {
+        let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.set_param: missing effects device state"),
+        }
+        let res = effects.set_param(mut dev, name, value)
+        d.fx = .Some(dev)
+        return res
+    }
+    if d.tag == DY {
+        let dev = match std.mem.replace<std.Option<dynamics.Device>>(mut d.dy, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.set_param: missing dynamics device state"),
+        }
+        let res = dynamics.set_param(mut dev, name, value)
+        d.dy = .Some(dev)
+        return res
+    }
+    if d.tag == SFX {
+        let dev = match std.mem.replace<std.Option<spacefx.Device>>(mut d.sfx, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.set_param: missing spacefx device state"),
+        }
+        let res = spacefx.set_param(mut dev, name, value)
+        d.sfx = .Some(dev)
+        return res
+    }
+    .Err("rack.set_param: runtime parameters are unsupported for ${d.kind}")
 }
 
 pub fn set_sample(mut d: Device, move left: Vec<f32>, move right: Vec<f32>) -> Result<(), str> {

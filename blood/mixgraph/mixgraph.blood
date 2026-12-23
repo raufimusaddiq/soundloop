@@ -695,6 +695,27 @@ pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Resul
     })
 }
 
+priv fn copy_delay(d: Delay) -> Delay {
+    Delay { frames: d.frames, wp: d.wp, l: copy_f32(d.l), r: copy_f32(d.r) }
+}
+
+priv fn edge_gain(m: Mixer, ei: u64, i: u64) -> f64 {
+    let gain_db = m.edges[ei].gain_db
+    let lane_count = m.edges[ei].send_lane_ids.len()
+    if lane_count > 0 {
+        let src_path = m.nodes[m.edges[ei].from_idx].path_frames
+        let probe = m.frame.to_f64() + i.to_f64() - src_path.to_f64()
+        for li in 0..lane_count {
+            let lid = m.edges[ei].send_lane_ids[li]
+            match lane_eval(m.lanes[lid], probe) {
+                .Some(v) => gain_db = map_lane(m.lanes[lid], v),
+                .None => {},
+            }
+        }
+    }
+    dbv(gain_db)
+}
+
 pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> {
     let idx = match find_node(m, node) {
         .Some(i) => i,
@@ -726,29 +747,33 @@ pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> 
         }
         let src_idx = m.edges[ei].from_idx
         let post_insert = m.edges[ei].tap_post_insert
-        let src_path = m.nodes[src_idx].path_frames
-        let base_gain = m.edges[ei].gain_db
-        let lane_count = m.edges[ei].send_lane_ids.len()
+        let local = copy_delay(m.edges[ei].delay)
         for i in 0..frames {
-            let gain_db = base_gain
-            if lane_count > 0 {
-                let probe = m.frame.to_f64() + i.to_f64() - src_path.to_f64()
-                for li in 0..lane_count {
-                    let lid = m.edges[ei].send_lane_ids[li]
-                    match lane_eval(m.lanes[lid], probe) {
-                        .Some(v) => gain_db = map_lane(m.lanes[lid], v),
-                        .None => {},
-                    }
-                }
-            }
-            let gain = dbv(gain_db)
+            let gain = edge_gain(m, ei, i)
             let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
             let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
-            let x = sx * gain
-            let y = sy * gain
-            let (dx, dy) = delay_step(mut m.edges[ei].delay, x, y)
-            left[i] = (left[i].to_f64() + dx).to_f32()
-            right[i] = (right[i].to_f64() + dy).to_f32()
+            let (dx, dy) = delay_step(mut local, sx * gain, sy * gain)
+            let lv = (left[i].to_f64() + dx).to_f32()
+            let rv = (right[i].to_f64() + dy).to_f32()
+            if !std.f32.is_finite(lv) || !std.f32.is_finite(rv) {
+                return .Err("node ${node}: input sum overflow (non-finite sample) at frame ${i}")
+            }
+            left[i] = lv
+            right[i] = rv
+        }
+    }
+    for ei in 0..m.edges.len() {
+        if m.edges[ei].via == VIA_SIDECHAIN || !m.edges[ei].active || m.edges[ei].to_idx != idx {
+            continue
+        }
+        if m.edges[ei].delay.frames == 0 { continue }
+        let src_idx = m.edges[ei].from_idx
+        let post_insert = m.edges[ei].tap_post_insert
+        for i in 0..frames {
+            let gain = edge_gain(m, ei, i)
+            let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
+            let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
+            let (_, _) = delay_step(mut m.edges[ei].delay, sx * gain, sy * gain)
         }
     }
     m.nodes[idx].input_seq = m.seq
@@ -761,14 +786,12 @@ pub fn post(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
         .None => return .Err("unknown node: ${node}"),
     }
     let n = check_block(block, "post")?
+    if signal.first_invalid(block) is .Some(fi) {
+        return .Err("node ${node}: non-finite sample at frame ${fi}")
+    }
     establish_block(mut m, n)?
     if m.nodes[idx].post_seq == m.seq {
         return .Err("node ${node} already posted for this block")
-    }
-    if m.nodes[idx].det_src && m.nodes[idx].det_seq != m.seq {
-        m.nodes[idx].det_l = copy_f32(block.left)
-        m.nodes[idx].det_r = copy_f32(block.right)
-        m.nodes[idx].det_seq = m.seq
     }
     let path_frames = m.nodes[idx].path_frames
     let lane_count = m.nodes[idx].lane_ids.len()
@@ -777,16 +800,31 @@ pub fn post(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
     if lane_count == 0 {
         let (fl, fr) = node_fader(m, idx, 0.0)
         for i in 0..n {
-            post_l.push((block.left[i].to_f64() * fl).to_f32())
-            post_r.push((block.right[i].to_f64() * fr).to_f32())
+            let pl = (block.left[i].to_f64() * fl).to_f32()
+            let pr = (block.right[i].to_f64() * fr).to_f32()
+            if !std.f32.is_finite(pl) || !std.f32.is_finite(pr) {
+                return .Err("node ${node}: post-fader overflow (non-finite sample) at frame ${i}")
+            }
+            post_l.push(pl)
+            post_r.push(pr)
         }
     } else {
         for i in 0..n {
             let probe = m.frame.to_f64() + i.to_f64() - path_frames.to_f64()
             let (fl, fr) = node_fader(m, idx, probe)
-            post_l.push((block.left[i].to_f64() * fl).to_f32())
-            post_r.push((block.right[i].to_f64() * fr).to_f32())
+            let pl = (block.left[i].to_f64() * fl).to_f32()
+            let pr = (block.right[i].to_f64() * fr).to_f32()
+            if !std.f32.is_finite(pl) || !std.f32.is_finite(pr) {
+                return .Err("node ${node}: post-fader overflow (non-finite sample) at frame ${i}")
+            }
+            post_l.push(pl)
+            post_r.push(pr)
         }
+    }
+    if m.nodes[idx].det_src && m.nodes[idx].det_seq != m.seq {
+        m.nodes[idx].det_l = copy_f32(block.left)
+        m.nodes[idx].det_r = copy_f32(block.right)
+        m.nodes[idx].det_seq = m.seq
     }
     m.nodes[idx].buf_l = copy_f32(block.left)
     m.nodes[idx].buf_r = copy_f32(block.right)
@@ -808,6 +846,9 @@ pub fn detector(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str>
         .None => return .Err("unknown node: ${node}"),
     }
     let n = check_block(block, "detector")?
+    if signal.first_invalid(block) is .Some(fi) {
+        return .Err("node ${node}: non-finite detector sample at frame ${fi}")
+    }
     establish_block(mut m, n)?
     if !m.nodes[idx].det_src {
         return .Err("node ${node} is not a detector source")
@@ -862,6 +903,9 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
         }
         if post_insert {
             for i in 0..frames {
+                if !std.f32.is_finite(m.nodes[key_idx].det_l[i]) || !std.f32.is_finite(m.nodes[key_idx].det_r[i]) {
+                    return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+                }
                 base_l.push(m.nodes[key_idx].det_l[i])
                 base_r.push(m.nodes[key_idx].det_r[i])
             }
@@ -870,8 +914,13 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
             for i in 0..frames {
                 let probe = m.frame.to_f64() + i.to_f64() - key_path.to_f64()
                 let (fl, fr) = node_fader(m, key_idx, probe)
-                base_l.push((m.nodes[key_idx].det_l[i].to_f64() * fl).to_f32())
-                base_r.push((m.nodes[key_idx].det_r[i].to_f64() * fr).to_f32())
+                let vl = (m.nodes[key_idx].det_l[i].to_f64() * fl).to_f32()
+                let vr = (m.nodes[key_idx].det_r[i].to_f64() * fr).to_f32()
+                if !std.f32.is_finite(vl) || !std.f32.is_finite(vr) {
+                    return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+                }
+                base_l.push(vl)
+                base_r.push(vr)
             }
         }
     } else if post_insert {
@@ -879,6 +928,9 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
             return .Err("node ${m.nodes[key_idx].id} has not been posted for this block")
         }
         for i in 0..frames {
+            if !std.f32.is_finite(m.nodes[key_idx].buf_l[i]) || !std.f32.is_finite(m.nodes[key_idx].buf_r[i]) {
+                return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+            }
             base_l.push(m.nodes[key_idx].buf_l[i])
             base_r.push(m.nodes[key_idx].buf_r[i])
         }
@@ -887,6 +939,9 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
             return .Err("node ${m.nodes[key_idx].id} has not been posted for this block")
         }
         for i in 0..frames {
+            if !std.f32.is_finite(m.nodes[key_idx].post_l[i]) || !std.f32.is_finite(m.nodes[key_idx].post_r[i]) {
+                return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+            }
             base_l.push(m.nodes[key_idx].post_l[i])
             base_r.push(m.nodes[key_idx].post_r[i])
         }
@@ -894,13 +949,25 @@ pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal
     let out_l: Vec<f32> = Vec.with_capacity(frames)
     let out_r: Vec<f32> = Vec.with_capacity(frames)
     if m.edges[edge_idx].alignment_frames > 0 {
+        let local = copy_delay(m.edges[edge_idx].delay)
         for i in 0..frames {
-            let (ox, oy) = delay_step(mut m.edges[edge_idx].delay, base_l[i].to_f64(), base_r[i].to_f64())
-            out_l.push(ox.to_f32())
-            out_r.push(oy.to_f32())
+            let (ox, oy) = delay_step(mut local, base_l[i].to_f64(), base_r[i].to_f64())
+            let ol = ox.to_f32()
+            let or = oy.to_f32()
+            if !std.f32.is_finite(ol) || !std.f32.is_finite(or) {
+                return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+            }
+            out_l.push(ol)
+            out_r.push(or)
+        }
+        for i in 0..frames {
+            let (_, _) = delay_step(mut m.edges[edge_idx].delay, base_l[i].to_f64(), base_r[i].to_f64())
         }
     } else {
         for i in 0..frames {
+            if !std.f32.is_finite(base_l[i]) || !std.f32.is_finite(base_r[i]) {
+                return .Err("node ${m.nodes[key_idx].id}: sidechain ${device} overflow (non-finite sample) at frame ${i}")
+            }
             out_l.push(base_l[i])
             out_r.push(base_r[i])
         }
@@ -932,6 +999,11 @@ pub fn output(m: Mixer, node: str) -> Result<signal.Block, str> {
     }
     if !valid_stamp(m, m.nodes[idx].post_seq) {
         return .Err("node ${node} has not been posted for this block")
+    }
+    for i in 0..m.nodes[idx].post_l.len() {
+        if !std.f32.is_finite(m.nodes[idx].post_l[i]) || !std.f32.is_finite(m.nodes[idx].post_r[i]) {
+            return .Err("node ${node}: output overflow (non-finite sample) at frame ${i}")
+        }
     }
     .Ok(signal.Block { left: copy_f32(m.nodes[idx].post_l), right: copy_f32(m.nodes[idx].post_r) })
 }

@@ -202,3 +202,76 @@ test "native-sidechain-alignment-and-automation" {
     let premaster_before_source = input(mut m2, "premaster", 2)
     assert premaster_before_source.is_err()
 }
+
+test "native-rejects-non-finite-and-post-fader-overflow" {
+    let graph = "{\"nodes\":[{\"id\":\"t\",\"kind\":\"track\",\"gainDb\":6,\"pan\":0,\"inserts\":[]},{\"id\":\"premaster\",\"kind\":\"premaster\"},{\"id\":\"master\",\"kind\":\"master\"}],\"edges\":[{\"from\":\"t\",\"to\":\"premaster\",\"via\":\"output\",\"active\":true,\"alignmentMs\":0},{\"from\":\"premaster\",\"to\":\"master\",\"via\":\"output\",\"active\":true,\"alignmentMs\":0}],\"order\":[\"t\",\"premaster\",\"master\"]}"
+    let .Ok(m) = run_graph(graph, base_score()) else { assert false; return }
+    let .Ok(_) = input(mut m, "t", 2) else { assert false; return }
+    let nan = stereo([1.0f32, 0.0], [1.0f32, std.f32.NAN])
+    let .Err(e1) = post(mut m, "t", nan) else { assert false; return }
+    assert e1.contains("node t") && e1.contains("frame 1")
+    assert output(m, "t").is_err()
+    assert position(m) == 0u64
+    let .Ok(_) = post(mut m, "t", stereo([1.0f32, 0.0], [1.0f32, 0.0])) else { assert false; return }
+    let .Ok(pre) = input(mut m, "premaster", 2) else { assert false; return }
+    assert pre.left[0] > 1.9f32
+    let .Ok(_) = post(mut m, "premaster", pre) else { assert false; return }
+    let .Ok(m0) = input(mut m, "master", 2) else { assert false; return }
+    let .Ok(_) = post(mut m, "master", m0) else { assert false; return }
+    let big = std.f32.from_bits(0x7f7f_ffffu32)
+    let .Ok(_) = input(mut m, "t", 2) else { assert false; return }
+    let .Err(e2) = post(mut m, "t", stereo([big, 0.0], [big, 0.0])) else { assert false; return }
+    assert e2.contains("node t") && e2.contains("post-fader") && e2.contains("frame 0")
+    assert output(m, "t").is_err()
+    assert position(m) == 2u64
+    let inf = stereo([std.f32.from_bits(0x7f80_0000u32), 0.0], [0.0, 0.0])
+    let .Err(e3) = post(mut m, "t", inf) else { assert false; return }
+    assert e3.contains("node t") && e3.contains("frame 0")
+    let short = post(mut m, "t", stereo([1.0f32], [1.0f32]))
+    assert short.is_err()
+}
+
+test "native-rejects-input-and-sidechain-overflow-without-advancing-state" {
+    let graph = "{\"nodes\":[{\"id\":\"a\",\"kind\":\"track\",\"gainDb\":0,\"pan\":0,\"inserts\":[]},{\"id\":\"b\",\"kind\":\"track\",\"gainDb\":0,\"pan\":0,\"inserts\":[]},{\"id\":\"premaster\",\"kind\":\"premaster\"},{\"id\":\"master\",\"kind\":\"master\"}],\"edges\":[{\"from\":\"a\",\"to\":\"premaster\",\"via\":\"output\",\"active\":true,\"alignmentMs\":1},{\"from\":\"b\",\"to\":\"premaster\",\"via\":\"output\",\"active\":true,\"alignmentMs\":0},{\"from\":\"premaster\",\"to\":\"master\",\"via\":\"output\",\"active\":true,\"alignmentMs\":0}],\"order\":[\"a\",\"b\",\"premaster\",\"master\"]}"
+    let .Ok(m) = run_graph(graph, base_score()) else { assert false; return }
+    let big = std.f32.from_bits(0x7f7f_ffffu32)
+    let .Ok(_) = input(mut m, "a", 1) else { assert false; return }
+    let .Ok(_) = post(mut m, "a", stereo([big], [big])) else { assert false; return }
+    let .Ok(_) = input(mut m, "b", 1) else { assert false; return }
+    let .Ok(_) = post(mut m, "b", stereo([0.0f32], [0.0f32])) else { assert false; return }
+    let .Ok(pre0) = input(mut m, "premaster", 1) else { assert false; return }
+    assert pre0.left[0] == 0.0f32
+    let .Ok(_) = post(mut m, "premaster", stereo([0.0f32], [0.0f32])) else { assert false; return }
+    let .Ok(_) = input(mut m, "master", 1) else { assert false; return }
+    let .Ok(_) = post(mut m, "master", stereo([0.0f32], [0.0f32])) else { assert false; return }
+    let big2 = std.f32.from_bits(0x7f40_0000u32)
+    let .Ok(_) = input(mut m, "a", 1) else { assert false; return }
+    let .Ok(_) = post(mut m, "a", stereo([big2], [big2])) else { assert false; return }
+    let .Ok(_) = input(mut m, "b", 1) else { assert false; return }
+    let .Ok(_) = post(mut m, "b", stereo([big], [big])) else { assert false; return }
+    let .Err(e1) = input(mut m, "premaster", 1) else { assert false; return }
+    assert e1.contains("node premaster") && e1.contains("frame 0")
+    assert position(m) == 1u64
+    let .Ok(_) = post(mut m, "premaster", stereo([0.0f32], [0.0f32])) else { assert false; return }
+    let .Ok(_) = input(mut m, "master", 1) else { assert false; return }
+    let .Ok(_) = post(mut m, "master", stereo([0.0f32], [0.0f32])) else { assert false; return }
+    let .Ok(_) = input(mut m, "a", 1) else { assert false; return }
+    let .Ok(_) = post(mut m, "a", stereo([0.0f32], [0.0f32])) else { assert false; return }
+    let .Ok(_) = input(mut m, "b", 1) else { assert false; return }
+    let .Ok(_) = post(mut m, "b", stereo([0.0f32], [0.0f32])) else { assert false; return }
+    let .Ok(pre2) = input(mut m, "premaster", 1) else { assert false; return }
+    assert pre2.left[0] == big && pre2.right[0] == big
+    let sc_score = "{\"version\":1,\"bpm\":120,\"tracks\":[],\"patterns\":[],\"devices\":[{\"id\":\"c\",\"type\":\"stock.compressor\",\"params\":{}}]}"
+    let sc_graph = "{\"nodes\":[{\"id\":\"k\",\"kind\":\"track\",\"gainDb\":6,\"pan\":0,\"silent\":true,\"inserts\":[]},{\"id\":\"o\",\"kind\":\"track\",\"gainDb\":0,\"pan\":0,\"inserts\":[{\"id\":\"c\",\"type\":\"stock.compressor\"}]},{\"id\":\"premaster\",\"kind\":\"premaster\"},{\"id\":\"master\",\"kind\":\"master\"}],\"edges\":[{\"from\":\"k\",\"to\":\"premaster\",\"via\":\"output\",\"active\":true,\"alignmentMs\":0},{\"from\":\"o\",\"to\":\"premaster\",\"via\":\"output\",\"active\":true,\"alignmentMs\":0},{\"from\":\"k\",\"to\":\"o\",\"via\":\"sidechain\",\"tap\":\"postFader\",\"device\":\"c\",\"active\":true,\"alignmentMs\":1}],\"order\":[\"k\",\"o\",\"premaster\",\"master\"]}"
+    let .Ok(sm) = run_graph(sc_graph, sc_score) else { assert false; return }
+    let .Ok(_) = detector(mut sm, "k", stereo([big], [big])) else { assert false; return }
+    let .Err(e3) = sidechain(mut sm, "c", 1) else { assert false; return }
+    assert e3.contains("node k") && e3.contains("frame 0")
+    let .Ok(_) = detector(mut sm, "k", stereo([1.0f32], [1.0f32])) else { assert false; return }
+    let .Ok(sc) = sidechain(mut sm, "c", 1) else { assert false; return }
+    let .Some(b) = sc else { assert false; return }
+    assert b.left[0] == 0.0f32 && b.right[0] == 0.0f32
+    let .Ok(sc2) = sidechain(mut sm, "c", 1) else { assert false; return }
+    let .Some(b2) = sc2 else { assert false; return }
+    assert b2.left[0] == 0.0f32 && b2.right[0] == 0.0f32
+}

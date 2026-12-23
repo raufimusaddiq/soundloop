@@ -34,6 +34,13 @@ pub struct GestureCurve {
     pub points: Vec<GesturePoint>
 }
 
+pub struct NoteControl {
+    pub offset: u64
+    pub kind: str
+    pub pitch: u8
+    pub value: f64
+}
+
 pub struct CompiledNote {
     pub start_frame: u64
     pub end_frame: u64
@@ -364,7 +371,6 @@ priv fn parse_note(t: timing.Timing, n: std.json.Value, i: u64, rate: u64) -> Re
                 mut_expression_ramp = .Some(ramp)
             } else {
                 mut_curves = parse_envelope(t, ev, at, duration, detune, rate)?
-                mut_expression_val = ev
             }
         },
         .None => {}
@@ -475,6 +481,86 @@ pub fn notes(t: timing.Timing, expanded_track: std.json.Value, rate: u64, from: 
             .Err(e) => .Err(e),
         },
         .Err(e) => .Err(e),
+    }
+}
+
+priv fn curve_frames(points: Vec<GesturePoint>, from: u64, until: u64) -> Vec<u64> {
+    let frames: Vec<u64> = []
+    let base = (from / CONTROL_FRAMES) * CONTROL_FRAMES
+    let mut_f = if base < from { base + CONTROL_FRAMES } else { base }
+    while mut_f < until {
+        frames.push(mut_f)
+        mut_f += CONTROL_FRAMES
+    }
+    for i in 0..points.len() {
+        let pf = points[i].frame
+        if pf >= from && pf < until {
+            frames.push(pf)
+        }
+    }
+    frames.sort()
+    let out: Vec<u64> = []
+    for i in 0..frames.len() {
+        if i == 0 || frames[i] != frames[i - 1] {
+            out.push(frames[i])
+        }
+    }
+    out
+}
+
+priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<NoteControl>, Fail> {
+    validate_window(from, until)?
+    let out: Vec<NoteControl> = []
+    let notes = s.notes
+    for ni in 0..notes.len() {
+        let note = notes[ni]
+        for ci in 0..note.curves.len() {
+            let curve = note.curves[ci]
+            let pts = curve.points
+            let n = pts.len()
+            if n == 0 { continue }
+            let first = pts[0].frame
+            let last = pts[n - 1].frame
+            let start = if from > first { from } else { first }
+            let end = if until < last + 1 { until } else { last + 1 }
+            if start >= end { continue }
+            let frames = curve_frames(pts, start, end)
+            let mut_k: u64 = 0
+            for fi in 0..frames.len() {
+                let f = frames[fi]
+                while mut_k + 1 < n && pts[mut_k + 1].frame <= f { mut_k += 1 }
+                let a = pts[mut_k]
+                let value: f64 = if mut_k + 1 < n {
+                    let b = pts[mut_k + 1]
+                    if b.frame > a.frame {
+                        a.value + (b.value - a.value) * ((f - a.frame).to_f64() / (b.frame - a.frame).to_f64())
+                    } else {
+                        a.value
+                    }
+                } else {
+                    a.value
+                }
+                out.push(NoteControl {
+                    offset: f - from,
+                    kind: curve.kind.clone(),
+                    pitch: note.pitch,
+                    value,
+                })
+            }
+        }
+    }
+    out.sort_by({ (a: NoteControl, b: NoteControl) -> std.Ordering =>
+        if a.offset < b.offset { .Less }
+        else if a.offset > b.offset { .Greater }
+        else { .Equal }
+    })
+    .Ok(out)
+}
+
+pub fn NoteSchedule.query_controls(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<NoteControl>, str> {
+    match query_controls_fail(s, from, until) {
+        .Ok(v) => .Ok(v),
+        .Err(Fail.Msg { text }) => .Err(text),
     }
 }
 
@@ -795,7 +881,17 @@ priv fn lane_matches(lane: CompiledLane, target_id: str) -> bool {
     }
 }
 
-priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, Fail> {
+priv fn lane_in_scope(lane: CompiledLane, target_id: str, mode: str) -> bool {
+    if mode == "instrument" {
+        return is_control_lane(lane) && lane.target_id == target_id
+    }
+    if mode == "device" {
+        return lane.target_kind == "device" && lane.device == target_id
+    }
+    lane_matches(lane, target_id)
+}
+
+priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, from: u64, until: u64, mode: str) -> Result<Vec<signal.Automation>, Fail> {
     validate_window(from, until)?
     if target_id.is_empty() {
         return .Err(Fail.Msg { text: "target_id must not be empty" })
@@ -803,14 +899,14 @@ priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, from: u64
     let lanes = s.lanes
     for i in 0..lanes.len() {
         let lane = lanes[i]
-        if lane_matches(lane, target_id) && lane.target_kind == "device" && lane.unit == "normalized" {
+        if lane_in_scope(lane, target_id, mode) && lane.target_kind == "device" && lane.unit == "normalized" {
             return .Err(Fail.Msg { text: "automation ${lane.index}: normalized device lanes require parameter metadata" })
         }
     }
     let rows: Vec<Row> = []
     for i in 0..lanes.len() {
         let lane = lanes[i]
-        if !lane_matches(lane, target_id) { continue }
+        if !lane_in_scope(lane, target_id, mode) { continue }
         if is_control_lane(lane) {
             let keep = s.cc_has_end[i] && from >= s.cc_end[i]
             let mut_last: Option<f64> = if keep { s.cc_last[i] } else { .None }
@@ -882,7 +978,21 @@ pub fn compile_events(t: timing.Timing, score: std.json.Value, rate: u64) -> Res
 }
 
 pub fn EventSchedule.query(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
-    match s.query_fail(target_id, from, until) {
+    match s.query_fail(target_id, from, until, "all") {
+        .Ok(v) => .Ok(v),
+        .Err(Fail.Msg { text }) => .Err(text),
+    }
+}
+
+pub fn EventSchedule.query_instrument(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
+    match s.query_fail(target_id, from, until, "instrument") {
+        .Ok(v) => .Ok(v),
+        .Err(Fail.Msg { text }) => .Err(text),
+    }
+}
+
+pub fn EventSchedule.query_device(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
+    match s.query_fail(target_id, from, until, "device") {
         .Ok(v) => .Ok(v),
         .Err(Fail.Msg { text }) => .Err(text),
     }
