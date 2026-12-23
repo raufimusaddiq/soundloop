@@ -1,5 +1,5 @@
 import {createHash} from "node:crypto"
-import {mkdirSync,mkdtempSync,readFileSync} from "node:fs"
+import {mkdtempSync,readFileSync} from "node:fs"
 import {readScore,script} from "../../studio/compose.ts"
 import {Project,canonical} from "../../studio/project.ts"
 import {exportProject} from "../../studio/session.ts"
@@ -34,7 +34,7 @@ for(const [i,t] of inputs.entries()){
 }
 const errors=[]
 for (const t of [{bpm:120,meterMap:[{atTick:3841,numerator:3,denominator:4}]},{bpm:120,meterMap:[{atTick:0,numerator:6,denominator:8},{atTick:7680,numerator:3,denominator:4}]}]){try{score.meterSegments(t);throw new Error("accepted")}catch(err){if(err.message==="accepted")throw err; errors.push({timing:t,error:publicError(err)})}}
-const timing=JSON.stringify({...header,fields:["tick","frame","inverseTick","bar","barStartTick","bpm","seconds","legacyFrame"],rows,errors},(k,v)=>k==="samples"?v:v)
+const timing=JSON.stringify({...header,fields:["tick","frame","inverseTick","bar","barStartTick","bpm","seconds","legacyFrame"],rows,errors})
 await Bun.write("fixtures/blood/timing.json",timing+"\n")
 const host=new Soundloop(root)
 const projects=[]
@@ -75,6 +75,12 @@ for (const [fn,args] of [
 }
 await write("music",{...header,cases})
 const catalog=await host.call("device",{})
+const descriptors=[]
+for (const type of STOCK_TYPES) descriptors.push(await host.call("device",{type}))
+const listing=await dispatch(JSON.stringify({jsonrpc:"2.0",id:"list",method:"tools/list",params:{_meta:{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}),tools,host.call.bind(host))
+const ordered=listing.result.tools.map(({name,description,inputSchema})=>[name,{description,inputSchema}])
+if (JSON.stringify(Object.fromEntries(ordered))!==JSON.stringify(tools)) throw Error("reference discovery mismatch")
+await Bun.write("fixtures/blood/discovery.json",JSON.stringify({...header,tools,descriptors})+"\n")
 const wire=[]
 for (const [id,method,params] of [[1,"initialize",{}],[2,"server/discover",{}],[3,"ping",{}],[4,"tools/call",{name:"read",arguments:{}}],[5,"tools/call",{name:"xyz",arguments:{}}],[6,"tools/call",{name:"phase",arguments:{session:"bad",a:"a",b:"b",bar:1,audio:"id"}}],[7,"tools/call",{name:"compare",arguments:{session:"bad"}}],[8,"not-an-op",{}]]){
  const input={id,jsonrpc:"2.0",method,params}
