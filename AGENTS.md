@@ -41,6 +41,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 - Use Blood's own tests, with names that start with `native-`.
 - Record expected values from the legacy app. Never invent them or edit them to make a test pass.
 - Audio must match legacy within 1e-6 per sample. Do not loosen the tolerance.
+- Compare images as pixels and audio as samples. A different file id is never accepted without comparing the content.
 - Test the hard case: audible audio, real note details, and the path a user takes through the tool, not only the inner function.
 - Measure time and peak memory beside legacy when you change rendering or loading.
 - Native must use no more CPU time and no more peak memory than legacy on the same work. Name every case that does; it is unfinished, not an accepted gap.
