@@ -423,7 +423,7 @@ test "native-publish-and-artifact-path-enforce-extension-allowlist-and-containme
     }
 }
 
-test "native-read-audio-verifies-export-and-asset-bytes-and-reports-unsupported-flac" {
+test "native-read-audio-verifies-export-and-asset-bytes-and-rejects-truncated-flac" {
     provide { std.sys.MemFs } {
         let wav1: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.25f32, -0.5f32]));
         let h1: str = identity.digest(wav1.view_of());
@@ -453,7 +453,6 @@ test "native-read-audio-verifies-export-and-asset-bytes-and-reports-unsupported-
         let hf: str = identity.digest(flac.view_of());
         seed("/p/assets", hf, flac.view_of());
         let unsupported: str = audio_err(libraries.read_audio("/p", hf));
-        assert unsupported.contains("UNSUPPORTED");
         assert unsupported.contains("FLAC");
         mkdir("/s");
         mkdir("/outside");
@@ -527,5 +526,30 @@ test "native-adopt-reads-export-only-and-returns-score-patch" {
         assert text_of(meta.clone(), "source") == "soundloop-export";
         assert (item_at(field(meta, "tags"), 0u64).as_str() ?? "") == "rendered";
         assert !std.sys.Fs.exists("/export-only/assets")?;
+    }
+}
+
+test "native-library-flac-preserves-channel-layout-and-sample-identity" {
+    let rows = provide { std.sys.SystemFs } {
+        std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/media.json")?)?.get("flac")?
+    }
+    provide { std.sys.MemFs } {
+        assert rows.len() == 2
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let data = std.enc.base64_decode_vec(row.get("data")?.as_str() ?? "", .Standard)?
+            let id = identity.digest(data.view_of())
+            seed("/session/assets", id, data.view_of())
+            let audio = audio_ok(libraries.read_audio("/session", id))
+            let expected = row.get("channels")?
+            assert audio.channels.len() == expected.len()
+            assert row.get("sampleRate")?.as_u64() == .Some(audio.rate)
+            for j in 0..audio.channels.len() {
+                let bytes = std.bytes.Bytes.new()
+                for sample in audio.channels[j] { bytes.push_u32_le(std.f32.to_bits(sample)) }
+                assert row.get("frames")?.as_u64() == .Some(audio.channels[j].len())
+                assert expected.at(j)?.as_str() == .Some(identity.digest(bytes.view_of()))
+            }
+        }
     }
 }

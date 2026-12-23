@@ -803,6 +803,23 @@ priv fn read_asset_bytes(project_dir: str, id: str) -> Result<std.bytes.Bytes, s
     .Ok(data)
 }
 
+pub fn decode_audio(bytes: [u8]) -> Result<wav.Audio, str> {
+    if bytes.len() > MAX_MEDIA_BYTES { return .Err("TOO_LARGE: encoded media exceeds the size limit") }
+    if bytes.len() < 4 || bytes[0] != 'f' || bytes[1] != 'L' || bytes[2] != 'a' || bytes[3] != 'C' {
+        return wav.decode(bytes)
+    }
+    let header = parse_flac(bytes)?
+    if header.channels > 2 { return .Err("UNSUPPORTED: FLAC requires mono or stereo audio") }
+    if header.frames > MAX_MEDIA_BYTES / 8 { return .Err("TOO_LARGE: decoded FLAC exceeds the size limit") }
+    let block = flacdecode.decode(bytes)?
+    if block.left.len() != header.frames || block.right.len() != header.frames {
+        return .Err("CORRUPT: FLAC frame count does not match STREAMINFO")
+    }
+    let channels: Vec<Vec<f32>> = [block.left]
+    if header.channels == 2 { channels.push(block.right) }
+    .Ok(wav.Audio { rate: header.sample_rate, channels })
+}
+
 pub fn read_audio(project_dir: str, id: str) -> Result<wav.Audio, str> needs { std.sys.Fs } {
     check_project_dir(project_dir)?;
     if !valid_digest(id) { return .Err("INVALID_AUDIO: Expected audio digest"); }
@@ -817,14 +834,7 @@ pub fn read_audio(project_dir: str, id: str) -> Result<wav.Audio, str> needs { s
         },
         .None => read_asset_bytes(project_dir, id)?,
     };
-    let bytes: [u8] = data.view_of();
-    if bytes.len() >= 4u64 && bytes[0] == 'f' && bytes[1] == 'L' && bytes[2] == 'a' && bytes[3] == 'C' {
-        return .Err("UNSUPPORTED: FLAC audio decoding is not available");
-    }
-    match wav.decode(bytes) {
-        .Ok(a) => .Ok(a),
-        .Err(e) => .Err(e),
-    }
+    decode_audio(data.view_of())
 }
 
 pub fn adopt(project_dir: str, score: std.json.Value, audio: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
