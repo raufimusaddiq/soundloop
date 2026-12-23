@@ -361,3 +361,16 @@ test "native-keyed-expression-is-local-and-survives-blocks" {
     assert device.v[2 * V_STRIDE + V_PRES_SM] == 0.0
     assert signal.first_invalid(tail).is_none()
 }
+
+test "native-synth-allocates-nothing-after-warm-up" {
+    let (d, block) = make_synth(r#"{"waveform":"saw","unisonVoices":3,"filterEnvAmount":2000}"#, 256)?
+    let first = ctx_one(0, 60, 100, 48000)
+    assert process(mut d, mut block, first) is .Ok(_)
+    let quiet = signal.Context {}
+    assert process(mut d, mut block, quiet) is .Ok(_)
+    let before = std.perf.heap_allocs()
+    for _ in 0..8 {
+        assert process(mut d, mut block, quiet) is .Ok(_)
+    }
+    assert std.perf.heap_allocs() == before
+}

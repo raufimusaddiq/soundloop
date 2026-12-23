@@ -862,6 +862,14 @@ priv fn resample_channel(src: [f32], table: [f32], from: u64, to: u64, frames: u
     out
 }
 
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() { return false }
+    }
+    true
+}
+
 pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec<f32>, rate: u64) -> Result<(), str> {
     if d.kind != KIND_MULTISAMPLER {
         return .Err("sampler.add_sample: device is not stock.multisampler")
@@ -886,7 +894,7 @@ pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec
             return .Err("sampler.add_sample: sample contains a non-finite value")
         }
     }
-    let stereo = right.len() != 0
+    let stereo = right.len() != 0 && !same_bits(left.view_of(), right.view_of())
     let frames = if rate == d.rate { left.len() } else {
         let scaled = left.len().to_f64() * d.rate.to_f64() / rate.to_f64()
         if !std.f64.is_finite(scaled) || scaled < 1.0 || scaled > 9007199254740991.0 {
@@ -901,8 +909,8 @@ pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec
     } else {
         resample_channel(left.view_of(), table.view_of(), rate, d.rate, frames)
     }
-    let new_right: Vec<f32> = if right.len() == 0 {
-        right
+    let new_right: Vec<f32> = if !stereo {
+        []
     } else if rate == d.rate {
         right
     } else {
@@ -1304,9 +1312,9 @@ pub fn set_sample(mut d: Device, move left: Vec<f32>, move right: Vec<f32>) -> R
             return .Err("sampler.set_sample: sample contains a non-finite value")
         }
     }
-    d.stereo = right.len() != 0
+    d.stereo = right.len() != 0 && !same_bits(left.view_of(), right.view_of())
     d.sample_l = left
-    d.sample_r = right
+    d.sample_r = if d.stereo { right } else { [] }
     d.has_sample = true
     .Ok(())
 }
@@ -2306,10 +2314,23 @@ priv fn tap_channel(buf: [f32], end_f: u64, wrap: bool, ls: u64, le: u64, k: i64
 }
 
 priv fn hermite_channel(buf: [f32], end_f: u64, wrap: bool, ls: u64, le: u64, idx: i64, x: f64) -> f64 {
-    let ym = tap_channel(buf, end_f, wrap, ls, le, idx - 1)
-    let y0 = tap_channel(buf, end_f, wrap, ls, le, idx)
-    let y1 = tap_channel(buf, end_f, wrap, ls, le, idx + 1)
-    let y2 = tap_channel(buf, end_f, wrap, ls, le, idx + 2)
+    let top = std.num.min<u64>(if wrap { std.num.min<u64>(end_f, le) } else { end_f }, buf.len)
+    let ym: f64 = 0.0
+    let y0: f64 = 0.0
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    if idx >= 1 && idx.to_u64() + 2 < top {
+        let w = buf[idx.to_u64() - 1..idx.to_u64() + 3]
+        ym = w[0].to_f64()
+        y0 = w[1].to_f64()
+        y1 = w[2].to_f64()
+        y2 = w[3].to_f64()
+    } else {
+        ym = tap_channel(buf, end_f, wrap, ls, le, idx - 1)
+        y0 = tap_channel(buf, end_f, wrap, ls, le, idx)
+        y1 = tap_channel(buf, end_f, wrap, ls, le, idx + 1)
+        y2 = tap_channel(buf, end_f, wrap, ls, le, idx + 2)
+    }
     let c1 = 0.5 * (y1 - ym)
     let c2 = ym - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
     let c3 = 0.5 * (y2 - ym) + 1.5 * (y0 - y1)
@@ -2369,98 +2390,95 @@ priv fn sample_mvoice(mut d: Device, v: MVoice) -> (f64, f64) {
     (sl, sr)
 }
 
+priv fn step_voice(mut d: Device, mut v: MVoice, abs: u64) -> (f64, f64) {
+    if !v.alive { return (0.0, 0.0) }
+    if v.delay > 0 {
+        v.delay -= 1
+        return (0.0, 0.0)
+    }
+    let reg = v.reg_idx
+    if v.stage == 0 {
+        v.env += (1.0067 - v.env) * v.a_c
+        if v.env >= 1.0 {
+            v.env = 1.0
+            v.stage = if d.regions.items[reg].hold > 0.0 { 1 } else if d.regions.items[reg].decay > 0.0 && d.regions.items[reg].sustain < 1.0 { 2 } else { 3 }
+            if v.stage == 3 { v.env = d.regions.items[reg].sustain }
+        }
+    } else if v.stage == 1 {
+        if v.hold > 0 { v.hold -= 1 }
+        if v.hold == 0 {
+            v.stage = if d.regions.items[reg].decay > 0.0 && d.regions.items[reg].sustain < 1.0 { 2 } else { 3 }
+            if v.stage == 3 { v.env = d.regions.items[reg].sustain }
+        }
+    } else if v.stage == 2 {
+        v.env += (d.regions.items[reg].sustain - v.env) * v.d_c
+        if v.env - d.regions.items[reg].sustain < 1e-4 {
+            v.env = d.regions.items[reg].sustain
+            v.stage = 3
+        }
+    } else if v.stage == 4 {
+        v.env *= v.rel_mul
+        if v.env < 1e-4 {
+            v.choke = 0.0
+            v.alive = false
+        }
+    }
+    if !v.alive { return (0.0, 0.0) }
+    if v.choke_step > 0.0 {
+        v.choke -= v.choke_step
+        if v.choke <= 0.0 {
+            v.choke = 0.0
+            v.alive = false
+        }
+    }
+    if !v.alive { return (0.0, 0.0) }
+    let lenf = v.loop_end_f.to_f64() - v.loop_start_f.to_f64()
+    if v.looping && lenf > 1.0 && v.pos >= v.loop_end_f.to_f64() {
+        let rounds = std.f64.ceil((v.pos - v.loop_end_f.to_f64() + 1.0) / lenf)
+        v.pos -= lenf * rounds
+    }
+    if v.pos >= v.end_f.to_f64() {
+        v.choke = 0.0
+        v.alive = false
+        return (0.0, 0.0)
+    }
+    let sampled = sample_mvoice(mut d, v)
+    let gv = if v.has_filter { v.filter_l.tick(sampled.0) } else { sampled.0 }
+    let gr = if v.has_filter { v.filter_r.tick(sampled.1) } else { sampled.1 }
+    let age_frames = if abs >= v.start { (abs - v.start).to_f64() } else { 0.0 }
+    let expr_gain = ramp_at(v.expr, age_frames)
+    let gbase = v.gain * v.env * v.choke * d.expr_v
+    let gg = gbase * expr_gain
+    if !v.looping {
+        let rem = v.end_f.to_f64() - v.pos
+        if rem < 64.0 { gg *= rem / 64.0 }
+    }
+    let out_l = gv * gg * v.gl * v.pan_l
+    let out_r = gr * gg * v.gr * v.pan_r
+    v.releasing = v.released || v.stage == 4
+    v.level = std.f64.abs(gbase)
+    v.last_l = out_l
+    v.last_r = out_r
+    if v.bend.active {
+        v.pos += v.speed * std.f64.pow(2.0, ramp_at(v.bend, age_frames) / 1200.0)
+    } else {
+        v.pos += v.speed
+    }
+    (out_l, out_r)
+}
+
 priv fn render_ms_frame(mut d: Device, mut block: signal.Block, i: u64) {
     let abs = d.frame + i
     let sr = d.rate.to_f64()
     let ml: f64 = 0.0
     let mr: f64 = 0.0
-    for vi in 0..d.m_voices.len() {
-        let v = d.m_voices.items[vi]
-        if !v.alive { continue }
-        if v.delay > 0 {
-            v.delay -= 1
-            d.m_voices.items.set(vi, v)
-            continue
-        }
-        let r = d.regions.items[v.reg_idx]
-        if v.stage == 0 {
-            v.env += (1.0067 - v.env) * v.a_c
-            if v.env >= 1.0 {
-                v.env = 1.0
-                v.stage = if r.hold > 0.0 { 1 } else if r.decay > 0.0 && r.sustain < 1.0 { 2 } else { 3 }
-                if v.stage == 3 { v.env = r.sustain }
-            }
-        } else if v.stage == 1 {
-            if v.hold > 0 { v.hold -= 1 }
-            if v.hold == 0 {
-                v.stage = if r.decay > 0.0 && r.sustain < 1.0 { 2 } else { 3 }
-                if v.stage == 3 { v.env = r.sustain }
-            }
-        } else if v.stage == 2 {
-            v.env += (r.sustain - v.env) * v.d_c
-            if v.env - r.sustain < 1e-4 {
-                v.env = r.sustain
-                v.stage = 3
-            }
-        } else if v.stage == 4 {
-            v.env *= v.rel_mul
-            if v.env < 1e-4 {
-                v.choke = 0.0
-                v.alive = false
-            }
-        }
-        if !v.alive {
-            d.m_voices.items.set(vi, v)
-            continue
-        }
-        if v.choke_step > 0.0 {
-            v.choke -= v.choke_step
-            if v.choke <= 0.0 {
-                v.choke = 0.0
-                v.alive = false
-            }
-        }
-        if !v.alive {
-            d.m_voices.items.set(vi, v)
-            continue
-        }
-        let lenf = v.loop_end_f.to_f64() - v.loop_start_f.to_f64()
-        if v.looping && lenf > 1.0 && v.pos >= v.loop_end_f.to_f64() {
-            let rounds = std.f64.ceil((v.pos - v.loop_end_f.to_f64() + 1.0) / lenf)
-            v.pos -= lenf * rounds
-        }
-        if v.pos >= v.end_f.to_f64() {
-            v.choke = 0.0
-            v.alive = false
-            d.m_voices.items.set(vi, v)
-            continue
-        }
-        let sampled = sample_mvoice(mut d, v)
-        let gv = if v.has_filter { v.filter_l.tick(sampled.0) } else { sampled.0 }
-        let gr = if v.has_filter { v.filter_r.tick(sampled.1) } else { sampled.1 }
-        let age_frames = if abs >= v.start { (abs - v.start).to_f64() } else { 0.0 }
-        let expr_gain = ramp_at(v.expr, age_frames)
-        let gbase = v.gain * v.env * v.choke * d.expr_v
-        let gg = gbase * expr_gain
-        if !v.looping {
-            let rem = v.end_f.to_f64() - v.pos
-            if rem < 64.0 { gg *= rem / 64.0 }
-        }
-        let out_l = gv * gg * v.gl * v.pan_l
-        let out_r = gr * gg * v.gr * v.pan_r
-        v.releasing = v.released || v.stage == 4
-        v.level = std.f64.abs(gbase)
-        v.last_l = out_l
-        v.last_r = out_r
-        ml += out_l
-        mr += out_r
-        if v.bend.active {
-            v.pos += v.speed * std.f64.pow(2.0, ramp_at(v.bend, age_frames) / 1200.0)
-        } else {
-            v.pos += v.speed
-        }
-        d.m_voices.items.set(vi, v)
+    let voices = std.mem.take(mut d.m_voices)
+    for vi in 0..voices.len() {
+        let (vl, vr) = step_voice(mut d, mut voices.items[vi], abs)
+        ml += vl
+        mr += vr
     }
+    d.m_voices = voices
     if d.declick_active {
         if abs >= d.declick_from {
             d.declick_l *= d.declick_decay

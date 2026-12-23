@@ -767,16 +767,34 @@ priv fn sat_process_range(mut d: Device, mut block: signal.Block, from: u64, to:
     let mode = d.p[0].to_u64()
     let dc_r = 1.0 - (2.0 * std.f64.PI * 20.0) / sr
     let mut_w = d.st[22].to_u64()
+    let drive_in = std.f64.NAN
+    let out_in = std.f64.NAN
+    let tone_in = std.f64.NAN
+    let drive = 0.0
+    let out_g = 0.0
+    let tk = 0.0
+    let mut_norm = 1.0
     for i in from..to {
         mut_w = (mut_w + 1) & 63
         let drive_db = sm_next(mut d.st, 0)
-        let drive = dbv(drive_db)
-        let out_g = dbv(sm_next(mut d.st, 4))
+        if drive_db != drive_in {
+            drive_in = drive_db
+            drive = dbv(drive_db)
+            let dl = std.f64.min(drive, 4.0)
+            mut_norm = std.f64.max(std.f64.abs(sat_curve(mode, dl)), std.f64.abs(sat_curve(mode, -dl)))
+            if mut_norm == 0.0 || std.f64.is_nan(mut_norm) { mut_norm = 1.0 }
+        }
+        let out_db = sm_next(mut d.st, 4)
+        if out_db != out_in {
+            out_in = out_db
+            out_g = dbv(out_db)
+        }
         let mix = sm_next(mut d.st, 8)
-        let tk = 1.0 - std.f64.exp((-2.0 * std.f64.PI * std.f64.pow(2.0, sm_next(mut d.st, 12))) / sr)
-        let dl = std.f64.min(drive, 4.0)
-        let mut_norm = std.f64.max(std.f64.abs(sat_curve(mode, dl)), std.f64.abs(sat_curve(mode, -dl)))
-        if mut_norm == 0.0 || std.f64.is_nan(mut_norm) { mut_norm = 1.0 }
+        let tone_log = sm_next(mut d.st, 12)
+        if tone_log != tone_in {
+            tone_in = tone_log
+            tk = 1.0 - std.f64.exp((-2.0 * std.f64.PI * std.f64.pow(2.0, tone_log)) / sr)
+        }
         for c in 0..2u64 {
             let x = if c == 0 { block.left[i].to_f64() } else { block.right[i].to_f64() }
             let dry_o = c * 128

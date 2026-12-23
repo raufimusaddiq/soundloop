@@ -318,19 +318,91 @@ priv fn valid_code_end(reason: str) -> Option<u64> {
     .None
 }
 
+priv fn bad_audio_details(actual: str) -> std.json.Value {
+    let entity = std.json.object()
+    entity.push("kind", .Str { value: "argument" })
+    entity.push("id", .Str { value: "audio" })
+    let details = std.json.object()
+    details.push("entity", entity.finish())
+    details.push("expected", .Str { value: "64-character lowercase sha256 hex of a WAV export or asset" })
+    details.push("actual", .Str { value: actual.clone() })
+    let sugs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sugs.push(.Str { value: "Use the id returned by bounce, audition or contribution (not a path or file name)." })
+    details.push("suggestions", .List { items: sugs })
+    details.finish()
+}
+
+priv fn bad_intent_details(message: str) -> Option<std.json.Value> {
+    let marker: str = "; got "
+    let at: u64 = message.find(marker) ?? message.len()
+    if at >= message.len() {
+        let bar_marker: str = " bar "
+        let b_at: u64 = message.find(bar_marker) ?? message.len()
+        if b_at < message.len() {
+            let rest: str = message[b_at + bar_marker.len()..message.len()].clone()
+            let tail_marker: str = " must be "
+            let t_at: u64 = rest.find(tail_marker) ?? rest.len()
+            if t_at < rest.len() {
+                let raw_key: str = rest[0..t_at].clone()
+                let key: std.json.Value = try { std.json.Value.parse(raw_key.clone())? } catch {
+                    std.json.Bad { .. } => .Str { value: raw_key.clone() },
+                }
+                let entity = std.json.object()
+                entity.push("kind", .Str { value: "bar" })
+                entity.push("id", key)
+                let d = std.json.object()
+                d.push("entity", entity.finish())
+                d.push("expected", .Str { value: "integer >= 2" })
+                return .Some(d.finish())
+            }
+        }
+        return .None
+    }
+    let tail: str = message[at + marker.len()..message.len()].clone()
+    let actual: std.json.Value = try { std.json.Value.parse(tail.clone())? } catch {
+        std.json.Bad { .. } => .Str { value: tail.clone() },
+    }
+    let expected_items: [str; 6] = ["lift", "contrast", "reduction", "sustain", "release", "breakdown"]
+    let exp: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..6u64 { exp.push(.Str { value: expected_items[i].clone() }) }
+    let details = std.json.object()
+    details.push("expected", .List { items: exp })
+    details.push("actual", actual)
+    let sugs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sugs.push(.Str { value: "Use e.g. {\"21\":\"breakdown\"} or intent:\"lift\"" })
+    details.push("suggestions", .List { items: sugs })
+    .Some(details.finish())
+}
+
 pub fn project(reason: str, head: str) -> std.json.Value ensures { r => r.is_object() } {
     project_details(reason, head, .Null)
 }
 
 pub fn project_details(reason: str, head: str, details: std.json.Value) -> std.json.Value {
+    let sep: str = "\u{1f}"
+    let sep_at: u64 = reason.find(sep) ?? reason.len()
+    let body: str = if sep_at < reason.len() { reason[0..sep_at].clone() } else { reason.clone() }
+    let carried: str = if sep_at < reason.len() { reason[sep_at + 1u64..reason.len()].clone() } else { "" }
     let code: str = "ERROR"
-    let message: str = reason.clone()
-    match valid_code_end(reason) {
+    let message: str = body.clone()
+    match valid_code_end(body.clone()) {
         .Some(end) => {
-            code = reason[0..end].clone()
-            message = reason[end + 2u64..reason.len()].clone()
+            code = body[0..end].clone()
+            message = body[end + 2u64..body.len()].clone()
         },
         .None => {},
     }
-    public_error(code, message, head, details)
+    if code == "ENOENT" { message = body.clone() }
+    let resolved: std.json.Value = details.clone()
+    if resolved.is_null() {
+        if sep_at < reason.len() && code == "BAD_AUDIO_ID" {
+            resolved = bad_audio_details(carried.clone())
+        } else if code == "BAD_INTENT" {
+            match bad_intent_details(message.clone()) {
+                .Some(d) => resolved = d,
+                .None => {},
+            }
+        }
+    }
+    public_error(code, message, head, resolved)
 }

@@ -159,7 +159,15 @@ priv const V_BRIGHT_SM: u64 = 658
 priv const V_KEY: u64 = 662
 priv const V_NOTE_PRESSURE: u64 = 663
 priv const V_NOTE_BRIGHTNESS: u64 = 664
-priv const V_STRIDE: u64 = 665
+priv const V_CUT_IN: u64 = 665
+priv const V_CUT_LOG: u64 = 666
+priv const V_Q_IN: u64 = 667
+priv const V_Q_LOG: u64 = 668
+priv const V_CUT_EXP_IN: u64 = 669
+priv const V_CUT_EXP: u64 = 670
+priv const V_Q_EXP_IN: u64 = 671
+priv const V_Q_EXP: u64 = 672
+priv const V_STRIDE: u64 = 673
 
 priv const D_START: u64 = 0
 priv const D_AGE: u64 = 1
@@ -492,6 +500,7 @@ priv fn sm_snap(mut st: Vec<f64>, o: u64, v: f64) {
     st[o + 3] = 0.0
 }
 
+@inline(always)
 priv fn sm_set_target(mut st: Vec<f64>, o: u64, v: f64, frames: u64) {
     if frames == 0 {
         sm_snap(mut st, o, v)
@@ -508,6 +517,7 @@ priv fn sm_set_target(mut st: Vec<f64>, o: u64, v: f64, frames: u64) {
     st[o + 2] = (v - st[o]) / n
 }
 
+@inline(always)
 priv fn sm_next(mut st: Vec<f64>, o: u64) -> f64 {
     let rem = st[o + 3]
     if rem > 0.0 {
@@ -632,6 +642,7 @@ priv fn biq_copy_coeffs(mut st: Vec<f64>, dst: u64, src: u64) {
     st[dst + 4] = st[src + 4]
 }
 
+@inline(always)
 priv fn biq_run(mut st: Vec<f64>, o: u64, x: f64) -> f64 {
     let y = st[o] * x + st[o + 1] * st[o + 5] + st[o + 2] * st[o + 6] - st[o + 3] * st[o + 7] - st[o + 4] * st[o + 8]
     st[o + 6] = st[o + 5]
@@ -1036,12 +1047,14 @@ priv fn env_fall(x: f64) -> f64 {
     else { (std.f64.exp(-4.0 * x) - ENV_E4) / (1.0 - ENV_E4) }
 }
 
+@inline(always)
 priv fn synth_held(age: f64, aF: f64, dF: f64, sus: f64) -> f64 {
     if age < aF { return env_rise(if aF > 0.0 { age / aF } else { 1.0 }) }
     if dF > 0.0 && age < aF + dF { return sus + (1.0 - sus) * env_fall((age - aF) / dF) }
     sus
 }
 
+@inline(always)
 priv fn synth_env_at(age: f64, dur: f64, aF: f64, dF: f64, sus: f64, rF: f64) -> f64 {
     if age < dur { return synth_held(age, aF, dF, sus) }
     let v = if rF > 0.0 { synth_held(dur, aF, dF, sus) * env_fall((age - dur) / rF) } else { 0.0 }
@@ -1309,6 +1322,10 @@ priv fn synth_spawn(mut d: Device, note: signal.Note, start: u64, base_frame: u6
     sm_snap(mut d.v, base + V_Q_SM, std.f64.log2(q))
     sm_snap(mut d.v, base + V_PRES_SM, d.pr[start])
     sm_snap(mut d.v, base + V_BRIGHT_SM, d.br[start])
+    d.v[base + V_CUT_IN] = std.f64.NAN
+    d.v[base + V_Q_IN] = std.f64.NAN
+    d.v[base + V_CUT_EXP_IN] = std.f64.NAN
+    d.v[base + V_Q_EXP_IN] = std.f64.NAN
     d.v[base + V_VEL_FACTOR] = vel_factor
     d.v[base + V_TUNE] = note.detune
     d.v[base + V_KEY] = note.pitch.to_f64()
@@ -1573,10 +1590,28 @@ priv fn synth_render(mut d: Device, mut block: signal.Block, a: u64, b_end: u64,
                 cut_t = clampf(cut_t, 20.0, sr * 0.49)
                 let q_mul = if m_res != 0.0 { std.f64.pow(2.0, (m_res * 4800.0) / 1200.0) } else { 1.0 }
                 let q_t = clampf(q_raw * q_mul, 0.05, 40.0)
-                sm_set_target(mut d.v, vb + V_CUT_SM, std.f64.log2(cut_t), cut_frames)
-                sm_set_target(mut d.v, vb + V_Q_SM, std.f64.log2(q_t), q_frames)
-                let cut_cur = std.f64.pow(2.0, sm_next(mut d.v, vb + V_CUT_SM))
-                let q_cur = std.f64.pow(2.0, sm_next(mut d.v, vb + V_Q_SM))
+                if cut_t != d.v[vb + V_CUT_IN] {
+                    d.v[vb + V_CUT_IN] = cut_t
+                    d.v[vb + V_CUT_LOG] = std.f64.log2(cut_t)
+                }
+                if q_t != d.v[vb + V_Q_IN] {
+                    d.v[vb + V_Q_IN] = q_t
+                    d.v[vb + V_Q_LOG] = std.f64.log2(q_t)
+                }
+                sm_set_target(mut d.v, vb + V_CUT_SM, d.v[vb + V_CUT_LOG], cut_frames)
+                sm_set_target(mut d.v, vb + V_Q_SM, d.v[vb + V_Q_LOG], q_frames)
+                let cut_sm = sm_next(mut d.v, vb + V_CUT_SM)
+                if cut_sm != d.v[vb + V_CUT_EXP_IN] {
+                    d.v[vb + V_CUT_EXP_IN] = cut_sm
+                    d.v[vb + V_CUT_EXP] = std.f64.pow(2.0, cut_sm)
+                }
+                let q_sm = sm_next(mut d.v, vb + V_Q_SM)
+                if q_sm != d.v[vb + V_Q_EXP_IN] {
+                    d.v[vb + V_Q_EXP_IN] = q_sm
+                    d.v[vb + V_Q_EXP] = std.f64.pow(2.0, q_sm)
+                }
+                let cut_cur = d.v[vb + V_CUT_EXP]
+                let q_cur = d.v[vb + V_Q_EXP]
                 let stage_f = stage_type.to_f64()
                 let lp_f = if lp24 { 1.0 } else { 0.0 }
                 if cut_cur != d.v[vb + V_LAST_CUT] || q_cur != d.v[vb + V_LAST_Q] ||

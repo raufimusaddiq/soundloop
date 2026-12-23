@@ -747,3 +747,17 @@ test "native-tape-fixed-latency-hint-and-set-param" {
     assert set_param(mut g, "trimDb", 6.0).is_ok()
     assert set_param(mut g, "trimDb", std.f64.NAN).is_err()
 }
+
+test "native-saturation-allocates-nothing-after-warm-up" {
+    let d = ok_device("stock.saturation", "{\"oversample\":2}", 48000)
+    let b = signal.silence(256)
+    for i in 0..256 {
+        b.left[i] = 0.25
+        b.right[i] = -0.25
+    }
+    let quiet = signal.Context {}
+    must(process(mut d, mut b, quiet))
+    let before = std.perf.heap_allocs()
+    for _ in 0..8 { must(process(mut d, mut b, quiet)) }
+    assert std.perf.heap_allocs() == before
+}

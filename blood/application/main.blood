@@ -23,10 +23,10 @@ priv fn renders(name: str) -> bool {
 }
 
 priv fn accepts(name: str) -> bool {
-    builtin(name) || renders(name) || name == "dsl" || pluginhost.handles(name) || perceptionhost.handles(name) || deliverhost.handles(name) || transporthost.handles(name) || freezehost.handles(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
+    builtin(name) || renders(name) || name == "dsl" || pluginhost.handles(name) || perceptionhost.handles(name) || deliverhost.handles(name) || judgehost.handles(name) || transporthost.handles(name) || freezehost.handles(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
 }
 
-priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     runtime.image.clear()
     if name == "sheet" || name == "dawproject" {
         let result = if name == "sheet" {
@@ -38,7 +38,7 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
         }
     }
     if renders(name) {
-        return match renderhost.call(mut runtime.jobs, home, name, args, runtime.blocks) {
+        return match renderhost.call_parallel(mut runtime.jobs, home, name, args, runtime.blocks) {
             .Ok(value) => .Ok(value),
             .Err(reason) => .Err(errors.project(reason, "")),
         }
@@ -59,6 +59,12 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
         return match freezehost.call(mut runtime.jobs, home, name, args) {
             .Ok(value) => .Ok(value),
             .Err(reason) => .Err(errors.project(reason, current_head(home, args, reason))),
+        }
+    }
+    if judgehost.handles(name) {
+        return match judgehost.call(home, name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
         }
     }
     if deliverhost.handles(name) {
@@ -149,7 +155,7 @@ priv fn root(cwd: str, configured: str) -> str {
     std.path.normalize(std.path.join(cwd, raw))
 }
 
-priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
     let state: std.sync.Shared<std.sync.Mutex<Studio>> = std.sync.Shared.new_mutex<Studio>(new_runtime())
     fn attachment() -> entry.Attachment {
         state.with_mutex(|mut current: Studio| -> entry.Attachment {
@@ -174,7 +180,7 @@ priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
         let argv = std.os.args()
         if argv.len() == 1 && argv[0] == "--build-info" {
             try { std.sys.Stdio.write_out("{\"engine\":\"blood\",\"toolchain\":\"0.0.19\"}\n")? } catch {
@@ -182,6 +188,8 @@ pub fn main() -> u8 {
             }
             return 0
         }
-        provide { Operations } { entry.run() }
+        provide { std.tasks.PoolTasks } {
+            provide { Operations } { entry.run() }
+        }
     }
 }

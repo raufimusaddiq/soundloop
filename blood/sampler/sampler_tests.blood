@@ -920,3 +920,46 @@ test "native-multisampler-room-buffer-updates-at-zero-gain" {
     assert second.left.items[0] > 0.1
     assert second.right.items[0] > 0.1
 }
+
+priv fn keys_device(move left: Vec<f32>, move right: Vec<f32>) -> Result<sampler.Device, str> {
+    let d = sampler.open("stock.multisampler", std.json.Value.parse("{}") ?? .Null, 48000)?
+    sampler.add_sample(mut d, "tone", left, right, 48000)?
+    sampler.set_regions_json(mut d, std.json.Value.parse(r#"[{"sample":"tone","lokey":0,"hikey":127,"keycenter":60}]"#) ?? .Null)?
+    .Ok(d)
+}
+
+priv fn ramp_wave(n: u64, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { out.push((i % 97).to_f64().to_f32() * scale) }
+    out
+}
+
+test "native-multisampler-identical-channels-play-on-both-sides" {
+    let .Ok(a) = keys_device(ramp_wave(4096, 0.005), ramp_wave(4096, 0.005)) else { assert false; return }
+    let .Ok(b) = keys_device(ramp_wave(4096, 0.005), []) else { assert false; return }
+    let x = signal.silence(512)
+    let y = signal.silence(512)
+    assert sampler.process(mut a, mut x, signal.Context { notes: [note(0, 67, 100, 400)] }).is_ok()
+    assert sampler.process(mut b, mut y, signal.Context { notes: [note(0, 67, 100, 400)] }).is_ok()
+    let heard = false
+    for i in 0..512 {
+        assert x.left[i].to_bits() == y.left[i].to_bits()
+        assert x.right[i].to_bits() == y.right[i].to_bits()
+        assert x.left[i].to_bits() == x.right[i].to_bits()
+        if x.left[i] != 0.0 { heard = true }
+    }
+    assert heard
+}
+
+test "native-multisampler-allocates-nothing-after-warm-up" {
+    let .Ok(d) = keys_device(ramp_wave(48000, 0.005), []) else { assert false; return }
+    let block = signal.silence(256)
+    assert sampler.process(mut d, mut block, signal.Context { notes: [note(0, 60, 100, 40000)] }).is_ok()
+    let quiet = signal.Context {}
+    assert sampler.process(mut d, mut block, quiet).is_ok()
+    let before = std.perf.heap_allocs()
+    for _ in 0..8 {
+        assert sampler.process(mut d, mut block, quiet).is_ok()
+    }
+    assert std.perf.heap_allocs() == before
+}

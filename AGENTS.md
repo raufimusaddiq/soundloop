@@ -39,7 +39,8 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 
 ## Tests
 
-- Use Blood's own tests, with names that start with `native-`.
+- Test native code only with `blood test` and Blood's `verify` package, never tear. Test names start with `native-`.
+- Use `verify.property` for rules that hold for any input, `verify.compare` for a fast path beside a simple one, and `verify.spec` for state such as undo, locks and caches.
 - Record expected values from the legacy app. Never invent them or edit them to make a test pass.
 - Audio must match legacy within 1e-6 per sample. Do not loosen the tolerance.
 - Compare images as pixels and audio as samples. A different file id is never accepted without comparing the content.
@@ -47,6 +48,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 - Measure time and peak memory beside legacy when you change rendering or loading.
 - Native must use no more CPU time and no more peak memory than legacy on the same work. Name every case that does; it is unfinished, not an accepted gap.
 - Check `origin/main` for new legacy changes before calling a feature complete, and port what changed.
+- Never commit audio: no audio files, and no samples or encoded audio (base64, hex, number arrays) inside fixtures or source. Generate test audio in the test from a score or formula, and record only hashes, lengths, measurements and short spot values.
 - Keep test audio short and synthetic. Never play sound, and never load plugins installed on the machine.
 - Finish with `blood test`, `blood check` and `blood lint`, with no lint warnings.
 

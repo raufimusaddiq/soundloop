@@ -1180,7 +1180,7 @@ priv fn tone_json(ad: AnalyzeData, sr: u64) -> std.json.Value {
     to.finish()
 }
 
-priv fn inspect_checked(audio: wav.Audio) -> Result<std.json.Value, str> {
+priv fn inspect_checked(audio: wav.Audio, bpm_hint: Option<f64>) -> Result<std.json.Value, str> {
     let track = match make_track(audio) {
         .Ok(t) => t,
         .Err(e) => return .Err(e),
@@ -1193,7 +1193,7 @@ priv fn inspect_checked(audio: wav.Audio) -> Result<std.json.Value, str> {
     let profile: Vec<f64> = normalize_chroma(ad.chroma.view_of())
     for i in 0..profile.len() { profile[i] = r3(profile[i]) }
     let key_v = key_json(profile.view_of(), ad.bass_chroma.view_of(), ad.bass_pc)
-    let timing = timing_data(track, sr, .None)
+    let timing = timing_data(track, sr, bpm_hint)
     let lv = compute_levels(track, sr)
     let sections = sections_of(ad.blocks.view_of(), ad.block_count, ad.frames_per_block, sr_f, duration_ms)
     let o: std.json.ObjectBuilder = std.json.object()
@@ -1224,8 +1224,8 @@ priv fn inspect_checked(audio: wav.Audio) -> Result<std.json.Value, str> {
     .Ok(o.finish())
 }
 
-pub fn inspect(audio: wav.Audio) -> std.json.Value {
-    match inspect_checked(audio) {
+priv fn inspect_value(audio: wav.Audio, bpm_hint: Option<f64>) -> std.json.Value {
+    match inspect_checked(audio, bpm_hint) {
         .Ok(v) => v,
         .Err(e) => {
             let o: std.json.ObjectBuilder = std.json.object()
@@ -1233,6 +1233,15 @@ pub fn inspect(audio: wav.Audio) -> std.json.Value {
             o.finish()
         },
     }
+}
+
+pub fn inspect(audio: wav.Audio) -> std.json.Value {
+    inspect_value(audio, .None)
+}
+
+pub fn inspect_with_bpm(audio: wav.Audio, bpm: f64) -> std.json.Value {
+    let hint: Option<f64> = if std.f64.is_finite(bpm) && bpm > 0.0 { .Some(bpm) } else { .None }
+    inspect_value(audio, hint)
 }
 
 priv struct LimitsData {

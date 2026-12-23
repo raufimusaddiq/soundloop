@@ -1,0 +1,254 @@
+namespace judgehost.tests
+
+priv fn fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    let text: str = try {
+        std.sys.Fs.read_text("../fixtures/blood/judgehost.json")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.test.fail_msg("failed to read fixture")
+            "{}"
+        },
+    }
+    match (try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { std.test.fail_msg("invalid fixture JSON")
+            .Null } }) {
+        v => v,
+    }
+}
+
+priv fn ok(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            .Null
+        },
+    }
+}
+
+priv fn err_text(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => {
+            std.test.fail_msg("expected error, got: ${v.encode()}")
+            ""
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn assert_num(actual: f64, expected: f64, path: str) needs { std.test.Asserts } {
+    let diff: f64 = if actual > expected { actual - expected } else { expected - actual }
+    let mag: f64 = if expected < 0.0 { -expected } else { expected }
+    let tol: f64 = if mag > 1e-12 { mag * 1e-6 } else { 1e-6 }
+    if diff > tol {
+        std.test.fail_msg("number mismatch at ${path}: actual ${actual} expected ${expected}")
+    }
+}
+
+priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: str) needs { std.test.Asserts } {
+    match expected {
+        .Null => match actual {
+            .Null => (),
+            _ => std.test.fail_msg("expected null at ${path}, got ${actual.encode()}"),
+        },
+        .Bool { value } => match actual {
+            .Bool { value: av } => if av != value { std.test.fail_msg("bool mismatch at ${path}") },
+            _ => std.test.fail_msg("expected bool at ${path}, got ${actual.encode()}"),
+        },
+        .Str { value } => match actual {
+            .Str { value: av } => if av != value { std.test.fail_msg("string mismatch at ${path}: actual ${av} expected ${value}") },
+            _ => std.test.fail_msg("expected string at ${path}, got ${actual.encode()}"),
+        },
+        .Number { .. } => match actual.as_f64() {
+            .Some(av) => assert_num(av, expected.as_f64() ?? 0.0, path),
+            .None => std.test.fail_msg("expected number at ${path}, got ${actual.encode()}"),
+        },
+        .List { items } => match actual {
+            .List { items: actual_items } => {
+                if actual_items.len() != items.len() {
+                    std.test.fail_msg("array length mismatch at ${path}: actual ${actual_items.len()} expected ${items.len()}")
+                }
+                for i in 0..items.len() {
+                    compare_value(actual_items.get(i).clone(), items.get(i).clone(), "${path}[${i}]")
+                }
+            },
+            _ => std.test.fail_msg("expected array at ${path}, got ${actual.encode()}"),
+        },
+        .Object { keys, values } => match actual {
+            .Object { keys: akeys, values: avalues } => {
+                if akeys.len() != keys.len() {
+                    std.test.fail_msg("object key count mismatch at ${path}: actual ${akeys.len()} expected ${keys.len()}")
+                }
+                for i in 0..keys.len() {
+                    let k: str = keys.get(i)
+                    if akeys.get(i) != k {
+                        std.test.fail_msg("object key order mismatch at ${path}[${i}]: actual ${akeys.get(i)} expected ${k}")
+                    }
+                    compare_value(avalues.get(i).clone(), values.get(i).clone(), "${path}.${k}")
+                }
+            },
+            _ => std.test.fail_msg("expected object at ${path}, got ${actual.encode()}"),
+        },
+    }
+}
+
+priv fn strip_sheet_file_ids(sheet: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    match sheet {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == "id" || k == "name" { continue }
+                if k == "png" {
+                    let png: std.json.Value = values.get(i).clone()
+                    let p = std.json.object()
+                    match png {
+                        .Object { keys: pk, values: pv } => {
+                            let pn: u64 = std.num.min<u64>(pk.len(), pv.len())
+                            for j in 0..pn {
+                                let q: str = pk.get(j).clone()
+                                if q == "id" || q == "name" { continue }
+                                p.push(q, pv.get(j).clone())
+                            }
+                        },
+                        _ => {},
+                    }
+                    o.push(k, p.finish())
+                } else {
+                    o.push(k, values.get(i).clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    o.finish()
+}
+
+priv fn review_without_sheet(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == "sheet" { continue }
+                o.push(k, values.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    o.finish()
+}
+
+priv fn check_sheet_ids(sheet: std.json.Value) -> bool {
+    let id: str = (sheet.get("id") ?? .Null).as_str() ?? ""
+    let name: str = (sheet.get("name") ?? .Null).as_str() ?? ""
+    if !paths.valid_digest(id) { return false }
+    if !name.ends_with(".svg") || !name.contains(id) { return false }
+    let png: std.json.Value = sheet.get("png") ?? .Null
+    let pid: str = (png.get("id") ?? .Null).as_str() ?? ""
+    let pname: str = (png.get("name") ?? .Null).as_str() ?? ""
+    paths.valid_digest(pid) && pname.ends_with(".png") && pname.contains(pid)
+}
+
+priv fn compare_review_allowing_1ulp_sheet_file_ids(actual: std.json.Value, expected: std.json.Value, root: str) needs { std.test.Asserts } {
+    let asheet: std.json.Value = actual.get("sheet") ?? .Null
+    let esheet: std.json.Value = expected.get("sheet") ?? .Null
+    if !check_sheet_ids(asheet) { std.test.fail_msg("review.sheet has invalid file ids") }
+    if !check_sheet_ids(esheet) { std.test.fail_msg("expected review.sheet has invalid file ids") }
+    compare_value(review_without_sheet(actual), review_without_sheet(expected), root)
+    compare_value(strip_sheet_file_ids(asheet), strip_sheet_file_ids(esheet), "${root}.sheet")
+}
+
+priv fn synth_wav() -> Vec<u8> {
+    let samples: Vec<u16> = Vec.with_capacity(4800u64)
+    for _ in 0..1200u64 {
+        samples.push(0u16)
+        samples.push(16384u16)
+        samples.push(49152u16)
+        samples.push(16384u16)
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9644u64)
+    b.push_byte('R')
+    b.push_byte('I')
+    b.push_byte('F')
+    b.push_byte('F')
+    let data_size: u64 = samples.len() * 2u64
+    b.push_u32_le((36u64 + data_size).to_u32())
+    b.push_byte('W')
+    b.push_byte('A')
+    b.push_byte('V')
+    b.push_byte('E')
+    b.push_byte('f')
+    b.push_byte('m')
+    b.push_byte('t')
+    b.push_byte(' ')
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(96000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_byte('d')
+    b.push_byte('a')
+    b.push_byte('t')
+    b.push_byte('a')
+    b.push_u32_le(data_size.to_u32())
+    for i in 0..samples.len() {
+        b.push_u16_le(samples[i])
+    }
+    b.into_vec()
+}
+
+priv fn setup_root() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("judgehost")?
+}
+
+priv fn write_audio(home: str, session: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(std.path.join(std.path.join(home, "sessions"), session), "exports")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(std.path.join(dir, "${id}.wav"), synth_wav().view_of())?
+}
+
+test "native-judgehost-handles-and-tools" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = setup_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        assert judgehost.handles("critique")
+        assert judgehost.handles("preflight")
+        assert judgehost.handles("review")
+        assert judgehost.handles("mix")
+        assert !judgehost.handles("nope")
+        let fx: std.json.Value = fixture()
+        let score: std.json.Value = fx.get("score") ?? .Null
+        let rev: str = match store.create(home, "s-judge", score) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.test.fail_msg("store.create failed: ${e}")
+                ""
+            },
+        }
+        assert rev.len() == 64u64
+        let audio_id: str = fx.get("audioId")?.as_str() ?? ""
+        write_audio(home, "s-judge", audio_id)?
+        let critique_v: std.json.Value = ok(judgehost.call(home.clone(), "critique", std.json.Value.parse("{\"session\":\"s-judge\"}") ?? .Null))
+        compare_value(critique_v, fx.get("critique") ?? .Null, "critique")
+        let preflight_v: std.json.Value = ok(judgehost.call(home.clone(), "preflight", std.json.Value.parse("{\"session\":\"s-judge\"}") ?? .Null))
+        compare_value(preflight_v, fx.get("preflight") ?? .Null, "preflight")
+        let mix_v: std.json.Value = ok(judgehost.call(home.clone(), "mix", std.json.Value.parse("{\"session\":\"s-judge\"}") ?? .Null))
+        compare_value(mix_v, fx.get("mix") ?? .Null, "mix")
+        let review_req: str = "{\"session\":\"s-judge\",\"audio\":\"${audio_id}\",\"textOnly\":true}"
+        let review_v: std.json.Value = ok(judgehost.call(home.clone(), "review", std.json.Value.parse(review_req) ?? .Null))
+        compare_review_allowing_1ulp_sheet_file_ids(review_v, fx.get("review") ?? .Null, "review")
+        let errors_v: std.json.Value = fx.get("errors") ?? .Null
+        assert err_text(judgehost.call(home.clone(), "nope", std.json.Value.parse("{}") ?? .Null)) == (errors_v.get("unknownCommand")?.as_str() ?? "")
+        assert err_text(judgehost.call(home.clone(), "critique", std.json.Value.parse("{}") ?? .Null)) == (errors_v.get("missingSession")?.as_str() ?? "")
+        assert err_text(judgehost.call(home.clone(), "review", std.json.Value.parse("{\"session\":\"s-judge\"}") ?? .Null)) == (errors_v.get("missingAudio")?.as_str() ?? "")
+        assert err_text(judgehost.call(home.clone(), "critique", std.json.Value.parse("{\"session\":\"s-judge\",\"bogus\":1}") ?? .Null)) == (errors_v.get("unknownArgument")?.as_str() ?? "")
+        assert err_text(judgehost.call(home.clone(), "review", std.json.Value.parse("{\"session\":\"s-judge\",\"audio\":\"bad\"}") ?? .Null)) == (errors_v.get("invalidAudio")?.as_str() ?? "")
+        assert err_text(judgehost.call(home.clone(), "preflight", std.json.Value.parse("{\"session\":\"s-judge\",\"fromBar\":1}") ?? .Null)) == (errors_v.get("preflightCompare")?.as_str() ?? "")
+        assert err_text(judgehost.call(home.clone(), "critique", std.json.Value.parse("{\"session\":\"s-judge\",\"sectionIntents\":{\"1\":\"lift\"}}") ?? .Null)) == (errors_v.get("badIntent")?.as_str() ?? "")
+    }
+}
