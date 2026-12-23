@@ -191,9 +191,45 @@ priv fn map_to_json(m: Map<str, str>) -> std.json.Value {
     out.finish()
 }
 
+pub const MAX_BUNDLE_BYTES: u64 = 536_870_912
+priv const MAX_CREDITS_BYTES: u64 = 1_048_576
+
+priv fn combine_credits(dir: str, supplied: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let prior = match read_file_text(std.path.join(dir, "attributions.json"), "project credits", MAX_CREDITS_BYTES)? {
+        .Some(text) => try { std.json.Value.parse(text)? } catch {
+            std.json.Bad { .. } => return .Err("CORRUPT: project credits are invalid"),
+        },
+        .None => std.json.Value.Null,
+    }
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seen: Set<str> = Set.new()
+    for source in [prior, supplied.clone()] {
+        if checked_attributions(source)? is .Some(list) {
+            for i in 0..list.len() {
+                let row = list.at(i) ?? .Null
+                if seen.insert(identity.hash(row)) { rows.push(row) }
+            }
+        }
+    }
+    let result = std.json.Value.List { items: rows }
+    if result.encode().len() > MAX_CREDITS_BYTES { return .Err("TOO_LARGE: project credits exceed 1 MiB") }
+    .Ok(result)
+}
+
+priv fn reserve(mut remaining: u64, bytes: u64) -> Result<(), str> {
+    if bytes > remaining { return .Err("TOO_LARGE: project bundle exceeds 512 MiB") }
+    remaining -= bytes
+    .Ok(())
+}
+
 pub fn pack(project_dir: str, attributions: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let (text, _) = pack_at(project_dir, "", attributions)?
+    .Ok(text)
+}
+
+pub fn pack_at(project_dir: str, expected_head: str, attributions: std.json.Value) -> Result<(str, std.json.Value), str> needs { std.sys.Fs } {
     check_path_arg(project_dir)?
-    let attr_opt: Option<std.json.Value> = checked_attributions(attributions)?
+    let remaining = MAX_BUNDLE_BYTES
     let dir: str = std.path.normalize(project_dir);
     let root_st: std.sys.Stat = match lstat_opt(dir)? {
         .None => return .Err("no project at target"),
@@ -227,6 +263,8 @@ pub fn pack(project_dir: str, attributions: std.json.Value) -> Result<str, str> 
         },
         .None => return .Err("Expected project manifest head string"),
     };
+    if !expected_head.is_empty() && head != expected_head { return .Err("STALE_REVISION: Session changed during export") }
+    let credits = combine_credits(dir, attributions)?
     let snap_src: std.json.Value = match member(raw, "snapshots") {
         .Some(v) => v,
         .None => return .Err("Expected snapshots object"),
@@ -289,6 +327,7 @@ pub fn pack(project_dir: str, attributions: std.json.Value) -> Result<str, str> 
             },
         };
         seen.insert(id.clone(), true);
+        reserve(mut remaining, rev_text.len())?
         revisions.insert(id.clone(), rev_text);
         if !objects.contains_str(rec_score) {
             let obj_text: str = match read_file_text(std.path.join(objects_dir, rec_score), "object file", MAX_OBJECT_BYTES)? {
@@ -347,6 +386,7 @@ pub fn pack(project_dir: str, attributions: std.json.Value) -> Result<str, str> 
                 },
             }
             add_hex_candidates(score_val, mut blob_candidates);
+            reserve(mut remaining, obj_text.len())?
             objects.insert(rec_score.clone(), obj_text);
         }
         if !parent.is_empty() { queue.push(parent) }
@@ -364,6 +404,7 @@ pub fn pack(project_dir: str, attributions: std.json.Value) -> Result<str, str> 
             },
             .Some(bytes) => {
                 if identity.digest(bytes.view_of()) != h { return .Err("object ${h} does not match its bytes") }
+                reserve(mut remaining, std.enc.base64_encoded_len(bytes.len(), .Standard))?
                 blobs.insert(h, std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard));
             },
         }
@@ -378,6 +419,7 @@ pub fn pack(project_dir: str, attributions: std.json.Value) -> Result<str, str> 
             .None => {},
             .Some(bytes) => {
                 if identity.digest(bytes.view_of()) != h { return .Err("asset ${h} does not match its bytes") }
+                reserve(mut remaining, std.enc.base64_encoded_len(bytes.len(), .Standard))?
                 assets.insert(h, std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard));
             },
         }
@@ -394,11 +436,10 @@ pub fn pack(project_dir: str, attributions: std.json.Value) -> Result<str, str> 
     out.push("objects", map_to_json(objects));
     out.push("blobs", map_to_json(blobs));
     out.push("assets", map_to_json(assets));
-    match attr_opt {
-        .Some(a) => out.push("attributions", a),
-        .None => {},
-    }
-    .Ok(identity.canonical(out.finish()))
+    if credits.len() > 0 { out.push("attributions", credits) }
+    let text = identity.canonical(out.finish())
+    if text.len() > MAX_BUNDLE_BYTES { return .Err("TOO_LARGE: project bundle exceeds 512 MiB") }
+    .Ok((text, credits))
 }
 
 priv fn cleanup_stage(path: str) needs { std.sys.Fs } {
@@ -413,6 +454,7 @@ priv fn cleanup_stage(path: str) needs { std.sys.Fs } {
 priv fn populate_stage(
     stage: str,
     manifest_text: str,
+    credits: str,
     mut objects_entries: Vec<StrEntry>,
     mut rev_entries: Vec<StrEntry>,
     mut blobs: Vec<BinaryEntry>,
@@ -435,7 +477,7 @@ priv fn populate_stage(
             std.NotFound { .. } => break,
         };
         try {
-            std.sys.Fs.write(std.path.join(objects_dir, e.key), std.bytes.of_str(e.value))?;
+            std.sys.Fs.write_durable(std.path.join(objects_dir, e.key), std.bytes.of_str(e.value), std.os.SyncMode.Stable)?;
         } catch {
             std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write object", kind)),
         };
@@ -447,7 +489,7 @@ priv fn populate_stage(
             std.NotFound { .. } => break,
         };
         try {
-            std.sys.Fs.write(std.path.join(objects_dir, e.hash), e.bytes)?;
+            std.sys.Fs.write_durable(std.path.join(objects_dir, e.hash), e.bytes, std.os.SyncMode.Stable)?;
         } catch {
             std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write blob", kind)),
         };
@@ -460,7 +502,7 @@ priv fn populate_stage(
         };
         let name: str = "${e.key}.json";
         try {
-            std.sys.Fs.write(std.path.join(revisions_dir, name), std.bytes.of_str(e.value))?;
+            std.sys.Fs.write_durable(std.path.join(revisions_dir, name), std.bytes.of_str(e.value), std.os.SyncMode.Stable)?;
         } catch {
             std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write revision", kind)),
         };
@@ -472,13 +514,16 @@ priv fn populate_stage(
             std.NotFound { .. } => break,
         };
         try {
-            std.sys.Fs.write(std.path.join(assets_dir, e.hash), e.bytes)?;
+            std.sys.Fs.write_durable(std.path.join(assets_dir, e.hash), e.bytes, std.os.SyncMode.Stable)?;
         } catch {
             std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write asset", kind)),
         };
     }
     try {
-        std.sys.Fs.write(std.path.join(stage, "project.json"), std.bytes.of_str(manifest_text))?;
+        if !credits.is_empty() {
+            std.sys.Fs.write_durable(std.path.join(stage, "attributions.json"), std.bytes.of_str(credits), std.os.SyncMode.Stable)?
+        }
+        std.sys.Fs.write_durable(std.path.join(stage, "project.json"), std.bytes.of_str(manifest_text), std.os.SyncMode.Stable)?;
     } catch {
         std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write project manifest", kind)),
     };
@@ -486,6 +531,7 @@ priv fn populate_stage(
 }
 
 pub fn unpack(text: str, project_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if text.len() > MAX_BUNDLE_BYTES { return .Err("TOO_LARGE: project bundle exceeds 512 MiB") }
     check_path_arg(project_dir)?
     let raw: std.json.Value = try {
         std.json.Value.parse(text)?
@@ -537,12 +583,11 @@ pub fn unpack(text: str, project_dir: str) -> Result<str, str> needs { std.sys.F
         },
     };
     let asset_entries: Vec<StrEntry> = string_entries(asset_src, "assets")?;
-    match member(raw, "attributions") {
-        .None => {},
-        .Some(av) => {
-            let _ = checked_attributions(av)?;
-        },
+    let credits = match checked_attributions(member(raw, "attributions") ?? .Null)? {
+        .Some(attribution) => identity.canonical(attribution),
+        .None => "",
     }
+    if credits.len() > MAX_CREDITS_BYTES { return .Err("TOO_LARGE: project credits exceed 1 MiB") }
     let rev_keys: Map<str, bool> = Map.new<str, bool>();
     for i in 0..rev_entries.len() {
         let id: str = rev_entries[i].key.clone();
@@ -756,7 +801,7 @@ pub fn unpack(text: str, project_dir: str) -> Result<str, str> needs { std.sys.F
         }
     }
     if !made { return .Err("IO_ERROR: import staging directory could not be created") }
-    match populate_stage(stage, manifest_text, mut objects_entries, mut rev_entries, mut blobs, mut assets) {
+    match populate_stage(stage, manifest_text, credits, mut objects_entries, mut rev_entries, mut blobs, mut assets) {
         .Ok(()) => {},
         .Err(reason) => {
             cleanup_stage(stage);
@@ -764,6 +809,7 @@ pub fn unpack(text: str, project_dir: str) -> Result<str, str> needs { std.sys.F
         },
     }
     let published: bool = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage))?
         std.sys.Fs.rename(stage, target)?
         true
     } catch {
@@ -772,6 +818,11 @@ pub fn unpack(text: str, project_dir: str) -> Result<str, str> needs { std.sys.F
     if !published {
         cleanup_stage(stage);
         return .Err("IO_ERROR: import could not be published");
+    }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir))?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: import is visible but directory sync failed", kind)),
     }
     .Ok(head)
 }

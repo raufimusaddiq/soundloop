@@ -156,6 +156,12 @@ test "native-bundle-pack-unpack-roundtrip" {
         let attr_target: str = std.path.join(root, "attr-import");
         let attr_head: str = ok_text(unpack(with_attr, attr_target));
         assert attr_head == head;
+        assert ok_text(pack(attr_target, empty_attrs)) == with_attr
+        assert ok_text(pack(attr_target, attr)) == with_attr
+        assert pack_at(src, "wrong", attr).is_err()
+        let .Ok((exact, credits)) = pack_at(src, head, attr) else { assert false; return }
+        assert exact == with_attr
+        assert credits.len() == 1
         let empty_target: str = std.path.join(root, "empty-target");
         std.sys.Fs.make_dir_all(empty_target)?;
         let empty_head: str = ok_text(unpack(bundle_text, empty_target));

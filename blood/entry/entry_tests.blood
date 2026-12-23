@@ -290,7 +290,7 @@ test "native-cli-filtering-describe-help" {
 }
 
 test "native-cli-local-operations-and-inputs" {
-    provide { TestOps("", [], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { TestOps("", ["create"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         std.sys.write_text("/src.js", "function voice() { return 0 }")?
         let inspect: (u8, str, str) = run_cli(["inspect-file", "/a.wav"], "")
         assert inspect.0 == 0u8 && inspect.1 == "{\"path\":\"/a.wav\"}\n"
@@ -326,6 +326,9 @@ test "native-cli-local-operations-and-inputs" {
         assert scan.0 == 0u8 && scan.1 == "{\"dirs\":[\"/p1\",\"/p2\"]}\n"
         let new_inline: (u8, str, str) = run_cli(["new", "function voice() { return 0 }"], "")
         assert new_inline.0 == 0u8 && new_inline.1 == "{\"source\":\"function voice() { return 0 }\"}\n"
+        let extra = run_cli(["new", r#"{"source":"return {version:1}","bpm":90}"#], "")
+        assert extra.0 == 1 && extra.1.is_empty()
+        assert extra.2.trim() == r#"{"code":"UNKNOWN_ARGUMENT","message":"Invalid argument bpm","entity":{"kind":"argument","id":"bpm","tool":"create"},"expected":["source"],"suggestions":["Remove bpm; create accepts source."]}"#
         let new_at: (u8, str, str) = run_cli(["new", "@/src.js"], "")
         assert new_at.0 == 0u8 && new_at.1 == "{\"source\":\"function voice() { return 0 }\"}\n"
         let new_plain: (u8, str, str) = run_cli(["new", "/src.js"], "")

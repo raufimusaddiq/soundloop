@@ -1038,7 +1038,10 @@ pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.St
             emit_error(usage_error("new requires PsychoScript source; use create for an empty session"))
             return 1u8
         }
-        return run_local_op("create", args)
+        return match protocol.validate("create", args, tools) {
+            .Ok(valid) => run_local_op("create", valid),
+            .Err(reason) => { emit_error(reason); 1u8 },
+        }
     }
 
     if command == "unpack" {
