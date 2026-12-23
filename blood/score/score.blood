@@ -1,6 +1,9 @@
 namespace score
 
-priv struct Bad { msg: str }
+priv struct Bad {
+    msg: str
+    details: std.json.Value = .Null
+}
 
 priv const MAX_TICK: i64 = 268435455
 priv const MAX_SAFE: i64 = 9007199254740991
@@ -357,6 +360,68 @@ priv fn join_allowed(allowed: [str]) -> str {
     out
 }
 
+priv fn field_hint(key: str, allowed: [str]) -> Option<str> {
+    if key.len() > 512 { return .None }
+    let name: Vec<u32> = []
+    let normalized = std.text.lower(key)
+    for ch: u32 in normalized.chars() {
+        name.push(ch)
+        if ch > 65535 { name.push(ch) }
+        if name.len() > 128 { return .None }
+    }
+    let distance: u64 = 129
+    let best: Option<str> = .None
+    for field in allowed {
+        let target = std.text.lower(field)
+        let n = target.len()
+        if n > 128 { continue }
+        let costs: Vec<u64> = []
+        for j in 0..=n { costs.push(j) }
+        for i in 0..name.len() {
+            let previous = costs[0]
+            costs[0] = i + 1
+            for j in 0..n {
+                let old = costs[j + 1]
+                let substitution = if name[i] == target.byte(j).to_u32() { previous } else { previous + 1 }
+                costs[j + 1] = std.num.min(substitution, std.num.min(old, costs[j]) + 1)
+                previous = old
+            }
+        }
+        if costs[n] < distance && costs[n] <= std.num.max(1u64, std.num.max(n, name.len()) / 2) {
+            distance = costs[n]
+            best = .Some(field.clone())
+        }
+    }
+    best
+}
+
+priv fn field_error(key: str, allowed: [str], where: str) -> std.json.Value {
+    let entity = std.json.object()
+    entity.push("kind", .Str { value: "field" })
+    entity.push("id", .Str { value: key.clone() })
+    entity.push("in", .Str { value: where.clone() })
+    let keys: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for field in allowed { keys.push(.Str { value: field.clone() }) }
+    let tips: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let suggestion = match field_hint(key, allowed) {
+        .Some(hint) => "Rename ${quote(key)} to ${quote(hint)}.",
+        .None => "Remove ${quote(key)}; run schema for the full score shape.",
+    }
+    tips.push(.Str { value: suggestion })
+    let out = std.json.object()
+    out.push("entity", entity.finish())
+    out.push("expected", .List { items: keys })
+    out.push("suggestions", .List { items: tips })
+    out.finish()
+}
+
+priv fn bar_line(tick: i64, bar: i64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("atTick", std.json.Value.from_u64(tick.to_u64()))
+    out.push("bar", std.json.Value.from_u64(bar.to_u64()))
+    out.finish()
+}
+
 priv fn check_keys(v: std.json.Value, allowed: [str], where: str) fails { Bad } {
     if !(v is .Object { .. }) { return }
     match v {
@@ -368,7 +433,7 @@ priv fn check_keys(v: std.json.Value, allowed: [str], where: str) fails { Bad } 
                     if key == a { ok = true }
                 }
                 if !ok {
-                    fail Bad { msg: "UNKNOWN_FIELD: unknown field ${quote(key)} in ${where}; allowed: ${join_allowed(allowed)}" }
+                    fail Bad { details: field_error(key, allowed, where), msg: "UNKNOWN_FIELD: unknown field ${quote(key)} in ${where}; allowed: ${join_allowed(allowed)}" }
                 }
             }
         },
@@ -646,7 +711,29 @@ priv fn meter_off_grid(index: i64, at_tick: i64, prev: MeterRun, whole: i64) fai
         "the ${prev.numerator}/${prev.denominator} section that starts at tick ${prev.at_tick}"
     }
     let other = if nearest_after { before } else { after }
-    fail Bad { msg: "METER_NOT_ON_BAR_LINE: meterMap[${index}] atTick ${at_tick} is mid-bar: bar ${bar_before} of ${where} spans ticks ${before}..${after} (${prev.ticks_per_bar} ticks per bar). A meter change must start on a bar line; nearest valid atTick is ${nearest} (start of bar ${nearest_bar}); the neighbouring bar line is ${other}" }
+    let entity = std.json.object()
+    entity.push("kind", .Str { value: "meterMap" })
+    entity.push("index", std.json.Value.from_u64(index.to_u64()))
+    entity.push("atTick", std.json.Value.from_u64(at_tick.to_u64()))
+    let lines = std.json.object()
+    lines.push("before", bar_line(before, bar_before))
+    lines.push("after", bar_line(after, bar_after))
+    let suggestions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let tip = if duplicate && after > MAX_TICK {
+        "Remove meterMap[$index] or replace the preceding point; no further bar fits."
+    } else {
+        "Set meterMap[$index].atTick to $nearest (bar $nearest_bar)."
+    }
+    suggestions.push(.Str { value: tip })
+    suggestions.push(.Str { value: "Bar lines follow the meter before the change; if an earlier meterMap point changed, move the later points to its new bar lines." })
+    let details = std.json.object()
+    details.push("entity", entity.finish())
+    details.push("actual", std.json.Value.from_u64(at_tick.to_u64()))
+    details.push("expected", bar_line(nearest, nearest_bar))
+    details.push("barLines", lines.finish())
+    details.push("ticksPerBar", std.json.Value.from_u64(prev.ticks_per_bar.to_u64()))
+    details.push("suggestions", .List { items: suggestions })
+    fail Bad { details: details.finish(), msg: "METER_NOT_ON_BAR_LINE: meterMap[${index}] atTick ${at_tick} is mid-bar: bar ${bar_before} of ${where} spans ticks ${before}..${after} (${prev.ticks_per_bar} ticks per bar). A meter change must start on a bar line; nearest valid atTick is ${nearest} (start of bar ${nearest_bar}); the neighbouring bar line is ${other}" }
 }
 
 priv fn validate_meter_map(score: std.json.Value) fails { Bad } {
@@ -1630,12 +1717,21 @@ priv fn inspect(score: std.json.Value) -> ScoreData fails { Bad } {
     ScoreData { patterns: patterns, tracks: tracks }
 }
 
+pub fn validate_detailed(score: std.json.Value) -> Result<(), (str, std.json.Value)> {
+    try {
+        let _ = inspect(score)?
+        .Ok(())
+    } catch {
+        Bad { msg, details } => .Err((msg, details)),
+    }
+}
+
 pub fn validate(score: std.json.Value) -> Result<(), str> {
     try {
         let _ = inspect(score)?
         Result.Ok(())
     } catch {
-        Bad { msg } => Result.Err(msg),
+        Bad { msg, .. } => Result.Err(msg),
     }
 }
 
@@ -1712,6 +1808,6 @@ pub fn expand(score: std.json.Value) -> Result<std.json.Value, str> {
         }
         Result.Ok(std.json.Value.List { items: out_tracks })
     } catch {
-        Bad { msg } => Result.Err(msg),
+        Bad { msg, .. } => Result.Err(msg),
     }
 }

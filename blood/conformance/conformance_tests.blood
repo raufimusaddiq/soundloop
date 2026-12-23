@@ -677,14 +677,14 @@ test "native-conformance-storage-validation" {
         for i in 0..bad_scores.len() {
             let row = item_at(bad_scores, i)
             let expected = jget(row, "error")
-            let e = match score.validate(jget(row, "data")) {
-                .Err(x) => x,
+            let projected: std.json.Value = match score.validate_detailed(jget(row, "data")) {
+                .Err((reason, details)) => errors.project_details(reason, "", details),
                 .Ok(_) => {
                     std.test.fail_msg("bad score accepted ${i}")
-                    ""
+                    .Null
                 }
             }
-            let projected = errors.project(e, "")
+            check_json("bad score ${i}", projected, expected)
             check_eq("bad score error code ${i}", jstr(projected, "code"), jstr(expected, "code"))
             check_eq("bad score error message ${i}", jstr(projected, "message"), jstr(expected, "message"))
         }
