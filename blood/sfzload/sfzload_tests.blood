@@ -53,3 +53,14 @@ test "native-sfz-base64-resampling-and-failed-load-preserve-voice" {
     assert signal.first_invalid(active).is_none()
     assert std.f64.abs(active.left[6].to_f64() - 0.7387121915817261 * 10.0 / 64.0) < 1e-7
 }
+
+test "native-sfz-instrument-applies-region-filter" {
+    let device = fixture()
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("one.wav", sample_bytes(48000))
+    let source = "<region> sample=one.wav key=60 cutoff=500 fil_type=lpf_2p resonance=1"
+    if load_bytes(mut device, source, files, 48000) is .Err(reason) { std.test.fail_msg(reason) }
+    let block = strike(mut device, 60)
+    assert signal.first_invalid(block).is_none()
+    assert block.left[3] > 0.0 && block.left[3] < 0.01
+}

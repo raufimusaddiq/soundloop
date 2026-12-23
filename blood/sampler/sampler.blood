@@ -8,6 +8,20 @@ priv const LOOP_ONE_SHOT: u8 = 1
 priv const LOOP_CONTINUOUS: u8 = 2
 priv const LOOP_SUSTAIN: u8 = 3
 
+priv const SINC_PHASES: u64 = 512
+priv const SINC_TAPS: u64 = 16
+priv const SINC_HALF: u64 = 8
+priv const SINC_ROW: u64 = 8208
+
+priv const SRC_PHASES: u64 = 2048
+priv const SRC_TAPS: u64 = 32
+priv const SRC_HALF: u64 = 16
+
+priv const FIL_LP: u8 = 0
+priv const FIL_HP: u8 = 1
+priv const FIL_BP: u8 = 2
+priv const FIL_NOTCH: u8 = 3
+
 @derive(Copy)
 priv struct Ramp {
     active: bool,
@@ -126,6 +140,10 @@ priv struct Reg {
     sustain: f64,
     release: f64,
     rt_decay: f64,
+    has_cutoff: bool,
+    cutoff: f64,
+    resonance_db: f64,
+    fil_type: u8,
 }
 
 @derive(Copy)
@@ -133,6 +151,68 @@ priv struct SampleMeta {
     rate: u64,
     stereo: bool,
     frames: u64,
+    scale: f64,
+}
+
+@derive(Copy)
+priv struct Biq {
+    x1: f64 = 0.0,
+    x2: f64 = 0.0,
+    y1: f64 = 0.0,
+    y2: f64 = 0.0,
+    b0: f64 = 1.0,
+    b1: f64 = 0.0,
+    b2: f64 = 0.0,
+    a1: f64 = 0.0,
+    a2: f64 = 0.0,
+}
+
+priv fn Biq.set_kind(mut b: Biq, kind: u8, hz: f64, q: f64, sr: u64) {
+    let sf = sr.to_f64()
+    let nyq = sf * 0.49
+    let h = if nyq <= 10.0 { nyq } else { clamp(hz, 10.0, nyq) }
+    let w = (2.0 * std.f64.PI * h) / sf
+    let c = std.f64.cos(w)
+    let al = std.f64.sin(w) / (2.0 * (if q > 0.05 { q } else { 0.05 }))
+    let b0 = 1.0
+    let b1 = 0.0
+    let b2 = 0.0
+    if kind == FIL_HP {
+        b0 = (1.0 + c) * 0.5
+        b1 = -(1.0 + c)
+        b2 = b0
+    } else if kind == FIL_LP {
+        b0 = (1.0 - c) * 0.5
+        b1 = 1.0 - c
+        b2 = b0
+    } else if kind == FIL_BP {
+        b0 = al
+        b1 = 0.0
+        b2 = -al
+    } else {
+        b0 = 1.0
+        b1 = -2.0 * c
+        b2 = 1.0
+    }
+    let a0 = 1.0 + al
+    b.b0 = b0 / a0
+    b.b1 = b1 / a0
+    b.b2 = b2 / a0
+    b.a1 = (-2.0 * c) / a0
+    b.a2 = (1.0 - al) / a0
+    b.x1 = 0.0
+    b.x2 = 0.0
+    b.y1 = 0.0
+    b.y2 = 0.0
+}
+
+priv fn Biq.tick(mut b: Biq, x: f64) -> f64 {
+    let y = b.b0 * x + b.b1 * b.x1 + b.b2 * b.x2 - b.a1 * b.y1 - b.a2 * b.y2
+    b.x2 = b.x1
+    b.x1 = x
+    b.y2 = b.y1
+    b.y1 = y
+    y
 }
 
 @derive(Copy)
@@ -178,6 +258,9 @@ priv struct MVoice {
     expr: Ramp,
     bend: Ramp,
     detune: f64,
+    has_filter: bool,
+    filter_l: Biq,
+    filter_r: Biq,
 }
 
 @derive(Copy)
@@ -240,9 +323,10 @@ pub struct Device {
     sw_last: u8,
     expr_v: f64,
     bend_semi: f64,
+    pedal: bool,
+    held: Vec<PendingOff>,
     m_voices: Vec<MVoice>,
     pending: Vec<PendingOff>,
-    pending_cap: u64,
     scheduled_chokes: Vec<ChokeMark>,
     declick_active: bool,
     declick_l: f64,
@@ -310,6 +394,9 @@ pub struct Region {
     pub loop_end: Option<u64>,
     pub ampeg: Ampeg,
     pub rt_decay: f64,
+    pub cutoff: Option<f64>,
+    pub resonance_db: f64,
+    pub fil_type: str,
 }
 
 pub fn make_region(sample: str, lokey: u8, hikey: u8) -> Region {
@@ -353,6 +440,9 @@ pub fn make_region(sample: str, lokey: u8, hikey: u8) -> Region {
         loop_end: .None,
         ampeg: Ampeg { delay: 0.0, attack: 0.0, hold: 0.0, decay: 0.0, sustain: 1.0, release: 0.0 },
         rt_decay: 0.0,
+        cutoff: .None,
+        resonance_db: 0.0,
+        fil_type: "lpf_2p",
     }
 }
 
@@ -418,6 +508,16 @@ priv fn v_bool_opt(v: view std.json.Value, key: str) -> Result<Option<bool>, str
         },
         .None => .Ok(.None),
     }
+}
+
+priv fn fil_type_code(name: str) -> Option<u8> {
+    if name == "lpf_1p" { return .Some(FIL_LP) }
+    if name == "lpf_2p" { return .Some(FIL_LP) }
+    if name == "hpf_1p" { return .Some(FIL_HP) }
+    if name == "hpf_2p" { return .Some(FIL_HP) }
+    if name == "bpf_2p" { return .Some(FIL_BP) }
+    if name == "brf_2p" { return .Some(FIL_NOTCH) }
+    .None
 }
 
 priv fn parse_ampeg(v: view std.json.Value) -> Result<Ampeg, str> {
@@ -508,11 +608,13 @@ priv fn parse_region(v: view std.json.Value) -> Result<Region, str> {
     let ampeg = parse_ampeg(v)?
     let rt_raw = v_num_opt(v, "rtDecay")? ?? 0.0
     let rt_decay = std.num.max<f64>(0.0, rt_raw)
-    if v.get_view("cutoff") is .Some(cv) {
-        if !(cv is .Null) {
-            return .Err("sampler.regions: filter cutoff is not supported")
-        }
+    let cutoff: Option<f64> = match v_num_opt(v, "cutoff")? {
+        .Some(c) => .Some(std.num.max<f64>(10.0, c)),
+        .None => .None,
     }
+    let resonance_db = v_num_opt(v, "resonanceDb")? ?? 0.0
+    let fil_type_s = v_str_opt(v, "filType")? ?? "lpf_2p"
+    if fil_type_code(fil_type_s).is_none() { return .Err("sampler.regions: unsupported filType") }
     .Ok(Region {
         sample: sample,
         lokey: lokey,
@@ -553,6 +655,9 @@ priv fn parse_region(v: view std.json.Value) -> Result<Region, str> {
         loop_end: loop_end,
         ampeg: ampeg,
         rt_decay: rt_decay,
+        cutoff: cutoff,
+        resonance_db: resonance_db,
+        fil_type: fil_type_s.clone(),
     })
 }
 
@@ -615,6 +720,17 @@ pub fn set_regions(mut d: Device, move regions: Vec<Region>) -> Result<(), str> 
         if rv.sample.len() == 0 {
             return .Err("sampler.set_regions: region sample must not be empty")
         }
+        if rv.cutoff is .Some(c) {
+            if !std.f64.is_finite(c) || c < 10.0 {
+                return .Err("sampler.set_regions: cutoff out of range")
+            }
+        }
+        if !std.f64.is_finite(rv.resonance_db) {
+            return .Err("sampler.set_regions: resonance must be finite")
+        }
+        let .Some(fil_code) = fil_type_code(rv.fil_type) else {
+            return .Err("sampler.set_regions: unsupported filType")
+        }
         let reg = Reg {
             lokey: rv.lokey,
             hikey: rv.hikey,
@@ -674,6 +790,10 @@ pub fn set_regions(mut d: Device, move regions: Vec<Region>) -> Result<(), str> 
             sustain: eg.sustain,
             release: eg.release,
             rt_decay: rv.rt_decay,
+            has_cutoff: rv.cutoff.is_some(),
+            cutoff: rv.cutoff ?? 0.0,
+            resonance_db: rv.resonance_db,
+            fil_type: fil_code,
         }
         new_regs.push(reg)
         names.push(rv.sample.clone())
@@ -685,6 +805,7 @@ pub fn set_regions(mut d: Device, move regions: Vec<Region>) -> Result<(), str> 
     d.counters = Vec.with_capacity<SeqCounter>(d.regions.len() * 128)
     d.m_voices.clear()
     d.pending.clear()
+    d.held.clear()
     d.has_sw_last = false
     d.sw_last = 0
     for i in 0..d.regions.len() {
@@ -696,6 +817,48 @@ pub fn set_regions(mut d: Device, move regions: Vec<Region>) -> Result<(), str> 
         }
     }
     .Ok(())
+}
+
+priv fn resample_kernel(d: f64, fc: f64) -> f64 {
+    let a = std.f64.PI * fc * d
+    let s = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
+    s * fc * blackman_harris(d / 16.0)
+}
+
+priv fn resample_table(from: u64, to: u64) -> Vec<f32> {
+    let fc = if to < from { to.to_f64() / from.to_f64() } else { 1.0 } * 0.95
+    let table: Vec<f32> = Vec.with_capacity<f32>((SRC_PHASES + 1u64) * SRC_TAPS)
+    for p in 0..(SRC_PHASES + 1u64) {
+        let frac = p.to_f64() / SRC_PHASES.to_f64()
+        let sum: f64 = 0.0
+        for k in 0..SRC_TAPS {
+            sum += resample_kernel(k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac, fc)
+        }
+        for k in 0..SRC_TAPS {
+            let w = resample_kernel(k.to_f64() + 1.0 - SRC_HALF.to_f64() - frac, fc)
+            table.push((w / sum).to_f32())
+        }
+    }
+    table
+}
+
+priv fn resample_channel(src: [f32], table: [f32], from: u64, to: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let src_n = src.len().to_i64()
+    for j in 0..frames {
+        let t = j.to_f64() * from.to_f64() / to.to_f64()
+        let i0 = std.f64.floor(t).to_i64()
+        let base = js_round((t - i0.to_f64()) * SRC_PHASES.to_f64()).to_u64() * SRC_TAPS
+        let acc: f64 = 0.0
+        for k in 0..SRC_TAPS {
+            let idx = i0 + k.to_i64() + 1i64 - SRC_HALF.to_i64()
+            if idx >= 0 && idx < src_n {
+                acc += src[idx.to_u64()].to_f64() * table[base + k].to_f64()
+            }
+        }
+        out.push(acc.to_f32())
+    }
+    out
 }
 
 pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec<f32>, rate: u64) -> Result<(), str> {
@@ -722,19 +885,41 @@ pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec
             return .Err("sampler.add_sample: sample contains a non-finite value")
         }
     }
-    let meta = SampleMeta { rate: rate, stereo: right.len() != 0, frames: left.len() }
+    let stereo = right.len() != 0
+    let frames = if rate == d.rate { left.len() } else {
+        let scaled = left.len().to_f64() * d.rate.to_f64() / rate.to_f64()
+        if !std.f64.is_finite(scaled) || scaled < 1.0 || scaled > 9007199254740991.0 {
+            return .Err("sampler.add_sample: converted sample duration out of range")
+        }
+        std.f64.floor(scaled).to_u64()
+    }
+    let scale = d.rate.to_f64() / rate.to_f64()
+    let table: Vec<f32> = if rate == d.rate { [] } else { resample_table(rate, d.rate) }
+    let new_left: Vec<f32> = if rate == d.rate {
+        left
+    } else {
+        resample_channel(left.view_of(), table.view_of(), rate, d.rate, frames)
+    }
+    let new_right: Vec<f32> = if right.len() == 0 {
+        right
+    } else if rate == d.rate {
+        right
+    } else {
+        resample_channel(right.view_of(), table.view_of(), rate, d.rate, frames)
+    }
+    let meta = SampleMeta { rate: d.rate, stereo: stereo, frames: frames, scale: scale }
     for i in 0..d.sample_names.len() {
         if d.sample_names.items[i] == name {
             d.sample_metas.items.set(i, meta)
-            d.samples_l.items.set(i, left)
-            d.samples_r.items.set(i, right)
+            d.samples_l.items.set(i, new_left)
+            d.samples_r.items.set(i, new_right)
             return .Ok(())
         }
     }
     d.sample_names.push(name.clone())
     d.sample_metas.push(meta)
-    d.samples_l.push(left)
-    d.samples_r.push(right)
+    d.samples_l.push(new_left)
+    d.samples_r.push(new_right)
     .Ok(())
 }
 
@@ -844,26 +1029,23 @@ priv fn parse_ramp(v: view std.json.Value, default_val: f64, lo: f64, hi: f64, l
         return .Ok(Ramp { active: true, is_ramp: false, constant: n, from: n, to: n, start: 0.0, frames: 1.0 })
     }
     if v is .Object { .. } {
-        let fv = v.get_view("from")
-        let tv = v.get_view("to")
-        let kv = v.get_view("ticks")
-        if fv.is_none() || tv.is_none() || kv.is_none() {
-            return .Err("sampler.process: ${label} must be a number or ramp with from, to, ticks")
+        if v.get_view("ticks") is .Some(_) || v.get_view("at") is .Some(_) {
+            return .Err("sampler.process: ${label} ramp requires from, to, start, frames")
         }
-        let from = view_f64(v.get_view("from"), std.f64.NAN)
-        let to = view_f64(v.get_view("to"), std.f64.NAN)
-        let ticks = view_f64(v.get_view("ticks"), -1.0)
-        let at = view_f64(v.get_view("at"), 0.0)
-        if !std.f64.is_finite(from) || !std.f64.is_finite(to) || !std.f64.is_finite(ticks) || !std.f64.is_finite(at) {
+        let from = view_f64(v.get_view("from"), 0.0)
+        let to = view_f64(v.get_view("to"), from)
+        let start = view_f64(v.get_view("start"), 0.0)
+        let frames = view_f64(v.get_view("frames"), 1.0)
+        if !std.f64.is_finite(from) || !std.f64.is_finite(to) || !std.f64.is_finite(start) || !std.f64.is_finite(frames) {
             return .Err("sampler.process: ${label} ramp must be finite")
         }
         if from < lo || from > hi || to < lo || to > hi {
             return .Err("sampler.process: ${label} out of range")
         }
-        if ticks < 1.0 || ticks != std.f64.floor(ticks) || at < 0.0 || at != std.f64.floor(at) {
-            return .Err("sampler.process: ${label} ramp ticks and at must be integers")
+        if frames <= 0.0 || start < 0.0 {
+            return .Err("sampler.process: ${label} ramp start and frames must be valid")
         }
-        return .Ok(Ramp { active: true, is_ramp: true, constant: from, from: from, to: to, start: at, frames: ticks })
+        return .Ok(Ramp { active: true, is_ramp: true, constant: from, from: from, to: to, start: start, frames: frames })
     }
     .Err("sampler.process: ${label} must be a number or ramp")
 }
@@ -898,7 +1080,7 @@ priv fn validate_events(ctx: signal.Context) -> Result<(), str> {
         if !std.f64.is_finite(e.value) {
             return .Err("sampler.process: automation value must be finite")
         }
-        if e.parameter == "pitchBend" || e.parameter == "expression" || e.parameter == "gainDb" || e.parameter == "choke" || e.parameter == "chokeGroup" {
+        if e.parameter == "pitchBend" || e.parameter == "expression" || e.parameter == "gainDb" || e.parameter == "choke" || e.parameter == "chokeGroup" || e.parameter == "cc11" || e.parameter == "cc64" || e.parameter == "sustain" || e.parameter == "cc1" || e.parameter == "modWheel" {
         } else {
             return .Err("sampler.process: unsupported automation parameter ${e.parameter}")
         }
@@ -957,9 +1139,10 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
         sw_last: 0,
         expr_v: 1.0,
         bend_semi: 0.0,
+        pedal: false,
+        held: Vec.with_capacity<PendingOff>(if is_ms { max_voices } else { 0 }),
         m_voices: Vec.with_capacity<MVoice>(max_voices),
-        pending: Vec.with_capacity<PendingOff>(if is_ms { max_voices * 4 } else { 0 }),
-        pending_cap: if is_ms { max_voices * 4 } else { 0 },
+        pending: Vec.with_capacity<PendingOff>(if is_ms { max_voices } else { 0 }),
         scheduled_chokes: [],
         declick_active: false,
         declick_l: 0.0,
@@ -1017,7 +1200,7 @@ pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str>
     let room_len = std.f64.ceil(0.06 * rate.to_f64()).to_u64() + 2
     d.room_buf = [0.0f64 for _ in 0..room_len]
     if d.quality_sinc {
-        d.sinc_table = [0.0f32 for _ in 0..((513u64 * 32u64) * 33u64)]
+        d.sinc_table = [0.0f32 for _ in 0..(SINC_ROW * 33u64)]
     }
     .Ok(d)
 }
@@ -1054,6 +1237,8 @@ pub fn reset(mut d: Device) {
     }
     d.expr_v = 1.0
     d.bend_semi = 0.0
+    d.pedal = false
+    d.held.clear()
     d.declick_active = false
     d.declick_l = 0.0
     d.declick_r = 0.0
@@ -1154,7 +1339,7 @@ priv fn fold_declick(mut d: Device, l: f64, r: f64, frame: u64) {
 
 priv fn spawn_sampler(mut d: Device, at: u64, pitch: u8, velocity: u8, dur_raw: u64, expr: Ramp, bend: Ramp, detune: f64, pan: f64) {
     let n = d.sample_l.len()
-    if at >= n { return }
+    if n == 0 { return }
     if d.choke_group > 0 {
         for i in 0..d.s_voices.len() {
             let v = d.s_voices.items[i]
@@ -1210,7 +1395,6 @@ priv fn spawn_sampler(mut d: Device, at: u64, pitch: u8, velocity: u8, dur_raw: 
         }
         life = std.num.min<f64>(std.num.max<f64>(1.0, dur_f + d.release_frames), std.num.max<f64>(1.0, bound))
     }
-    let panb = clamp(pan, -1.0, 1.0)
     let nv = SVoice {
         alive: true,
         born: d.frame + at,
@@ -1237,9 +1421,9 @@ priv fn spawn_sampler(mut d: Device, at: u64, pitch: u8, velocity: u8, dur_raw: 
         last_r: 0.0,
         expr: expr,
         bend: bend,
-        detune: detune,
-        pan_l: if panb > 0.0 { 1.0 - panb } else { 1.0 },
-        pan_r: if panb < 0.0 { 1.0 + panb } else { 1.0 },
+        detune: 0.0,
+        pan_l: 1.0,
+        pan_r: 1.0,
     }
     d.order += 1
     if d.s_voices.len() >= d.max_voices {
@@ -1322,23 +1506,22 @@ priv fn render_sampler_frame(mut d: Device, mut block: signal.Block, i: u64) {
         let durf = v.dur.to_f64()
         let attack = if v.a_f > 0.0 { std.num.min<f64>(1.0, std.num.min<f64>(agef, durf) / v.a_f) } else { 1.0 }
         let release = if agef < durf { 1.0 } else if v.r_f > 0.0 { 1.0 - (agef - durf) / v.r_f } else { 0.0 }
-        let age_sec = agef / d.rate.to_f64()
-        let bend_c = ramp_at(v.bend, age_sec)
-        let expr_g = ramp_at(v.expr, age_sec)
+        let bend_c = ramp_at(v.bend, agef)
+        let expr_g = ramp_at(v.expr, agef)
         let g = v.amp * attack * release * v.gain * expr_g
         let sl = d.sample_l.items[ui].to_f64() * (1.0 - frac) + d.sample_l.items[next].to_f64() * frac
         let sr = if d.stereo {
             d.sample_r.items[ui].to_f64() * (1.0 - frac) + d.sample_r.items[next].to_f64() * frac
         } else { sl }
-        let out_l = sl * g * v.pan_l
-        let out_r = sr * g * v.pan_r
+        let out_l = sl * g
+        let out_r = sr * g
         v.releasing = agef >= durf
         v.level = std.f64.abs(g)
         v.last_l = out_l
         v.last_r = out_r
         block.left.items.set(i, (block.left.items[i].to_f64() + out_l).to_f32())
         block.right.items.set(i, (block.right.items[i].to_f64() + out_r).to_f32())
-        let tuning = std.f64.pow(2.0, (v.detune + bend_c) / 1200.0)
+        let tuning = std.f64.pow(2.0, bend_c / 1200.0)
         v.pos += v.dir.to_f64() * v.speed * tuning
         let nage = age + 1
         v.age = nage
@@ -1560,21 +1743,26 @@ priv fn start_mvoice(mut d: Device, reg_idx: u64, note_id: u64, pitch: u8, vel: 
     let meta = d.sample_metas.items[si]
     let len = meta.frames
     if len == 0 { return }
-    let offset_f = std.num.min<u64>(r.offset, len - 1)
+    let scale = meta.scale
+    let off_s = js_round(r.offset.to_f64() * scale).to_u64()
+    let end_s = js_round(r.end.to_f64() * scale).to_u64()
+    let ls_s = js_round(r.loop_start.to_f64() * scale).to_u64()
+    let le_s = js_round(r.loop_end.to_f64() * scale).to_u64()
+    let offset_f = std.num.min<u64>(off_s, len - 1)
     let end_f = if r.has_end {
-        if r.end >= len { len } else { std.num.max<u64>(offset_f + 1, r.end + 1) }
+        if end_s >= len { len } else { std.num.max<u64>(offset_f + 1, std.u64.saturating_add(end_s, 1u64)) }
     } else { len }
     let loop_start_f = if r.has_loop_start {
-        std.num.max<u64>(offset_f, std.num.min<u64>(end_f - 1, r.loop_start))
+        std.num.max<u64>(offset_f, std.num.min<u64>(end_f - 1, ls_s))
     } else { offset_f }
     let loop_end_f = if r.has_loop_end {
-        std.num.max<u64>(loop_start_f + 1, std.num.min<u64>(end_f, r.loop_end + 1))
+        std.num.max<u64>(loop_start_f + 1, std.num.min<u64>(end_f, std.u64.saturating_add(le_s, 1u64)))
     } else { end_f }
     let sr = d.rate.to_f64()
-    let cents = (pitch.to_f64() - r.keycenter.to_f64()) * r.keytrack + r.tune + r.transpose * 100.0 + detune
-    let pitch_speed = std.f64.pow(2.0, cents / 1200.0)
-    let base_speed = pitch_speed * (meta.rate.to_f64() / sr)
-    let speed = base_speed * std.f64.pow(2.0, d.bend_semi / 12.0)
+    let cents = (pitch.to_f64() - r.keycenter.to_f64()) * r.keytrack + r.tune + r.transpose * 100.0
+    let base_speed = std.f64.pow(2.0, cents / 1200.0)
+    let tune0 = detune / 100.0
+    let speed = base_speed * std.f64.pow(2.0, (tune0 + d.bend_semi) / 12.0)
     let vel_norm = vel.to_f64() / 127.0
     let vel_curve_gain = if d.ms_vel_curve == 1.0 { vel_norm } else { std.f64.pow(vel_norm, d.ms_vel_curve) }
     let vel_gain = (1.0 - r.amp_veltrack) + r.amp_veltrack * vel_curve_gain
@@ -1582,8 +1770,17 @@ priv fn start_mvoice(mut d: Device, reg_idx: u64, note_id: u64, pitch: u8, vel: 
     let gl = std.num.min<f64>(1.0, 2.0 * (1.0 - pan01))
     let gr = std.num.min<f64>(1.0, 2.0 * pan01)
     let panb = clamp(pan, -1.0, 1.0)
-    let pan_l = if panb > 0.0 { 1.0 - panb } else { 1.0 }
-    let pan_r = if panb < 0.0 { 1.0 + panb } else { 1.0 }
+    let pa = (panb + 1.0) * (std.f64.PI / 4.0)
+    let pan_l = 1.4142135623730951 * std.f64.cos(pa)
+    let pan_r = 1.4142135623730951 * std.f64.sin(pa)
+    let fl = Biq {}
+    let fr = Biq {}
+    let has_filter = r.has_cutoff
+    if has_filter {
+        let q = 0.707 * std.f64.pow(10.0, r.resonance_db / 20.0)
+        fl.set_kind(r.fil_type, r.cutoff, q, d.rate)
+        fr.set_kind(r.fil_type, r.cutoff, q, d.rate)
+    }
     let vol = r.volume_db + if release_trigger { d.release_vol_db } else { 0.0 }
     let total_gain = gain * vel_gain * signal.db(vol)
     let sustain = r.sustain
@@ -1599,7 +1796,7 @@ priv fn start_mvoice(mut d: Device, reg_idx: u64, note_id: u64, pitch: u8, vel: 
     let d_c = if d_n > 0.0 { 1.0 - std.f64.exp(-5.0 / d_n) } else { 1.0 }
     let rel_mul = std.f64.exp(-9.21 / std.num.max<f64>(r.release, 0.002) / sr)
     if stage == 3 && sustain < 1.0 && d_n <= 0.0 { env = sustain }
-    let fc_idx = clamp(std.f64.floor(32.0 / std.num.max<f64>(1.0, pitch_speed)), 1.0, 32.0).to_u64()
+    let fc_idx = clamp(std.f64.floor(32.0 / std.num.max<f64>(1.0, base_speed)), 1.0, 32.0).to_u64()
     let nv = MVoice {
         alive: true,
         reg_idx: reg_idx,
@@ -1615,7 +1812,7 @@ priv fn start_mvoice(mut d: Device, reg_idx: u64, note_id: u64, pitch: u8, vel: 
         gain: total_gain,
         gl: gl,
         gr: gr,
-        tune: 0.0,
+        tune: tune0,
         pan_l: pan_l,
         pan_r: pan_r,
         delay: delay,
@@ -1642,6 +1839,9 @@ priv fn start_mvoice(mut d: Device, reg_idx: u64, note_id: u64, pitch: u8, vel: 
         expr: expr,
         bend: bend,
         detune: 0.0,
+        has_filter: has_filter,
+        filter_l: fl,
+        filter_r: fr,
     }
     d.order += 1
     if d.m_voices.len() >= d.max_voices {
@@ -1721,14 +1921,34 @@ priv fn apply_events_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
         let off = if e.offset >= n { n - 1 } else { e.offset }
         if off != i { continue }
         if e.parameter == "pitchBend" {
-            d.bend_semi = clamp(e.value, -12.0, 12.0)
-            for vi in 0..d.m_voices.len() {
-                let v = d.m_voices.items[vi]
-                v.speed = v.base_speed * std.f64.pow(2.0, (v.tune + d.bend_semi) / 12.0)
-                d.m_voices.items.set(vi, v)
+            if d.kind == KIND_MULTISAMPLER {
+                d.bend_semi = clamp(e.value, -12.0, 12.0)
+                for vi in 0..d.m_voices.len() {
+                    let v = d.m_voices.items[vi]
+                    v.speed = v.base_speed * std.f64.pow(2.0, (v.tune + d.bend_semi) / 12.0)
+                    d.m_voices.items.set(vi, v)
+                }
             }
         } else if e.parameter == "expression" {
-            d.expr_v = clamp(e.value, 0.0, 1.0)
+            if d.kind == KIND_MULTISAMPLER {
+                d.expr_v = clamp(e.value, 0.0, 1.0)
+            }
+        } else if e.parameter == "cc11" {
+            if d.kind == KIND_MULTISAMPLER {
+                d.expr_v = clamp(e.value, 0.0, 127.0) / 127.0
+            }
+        } else if e.parameter == "cc64" || e.parameter == "sustain" {
+            if d.kind == KIND_MULTISAMPLER {
+                let down = e.value >= 64.0
+                if d.pedal && !down {
+                    for hi in 0..d.held.len() {
+                        let h = d.held.items[hi]
+                        release_note(mut d, h.note, h.pitch, h.vel, h.start, d.frame + i, h.dur, h.expr, h.bend, h.detune, h.pan)
+                    }
+                    d.held.clear()
+                }
+                d.pedal = down
+            }
         } else if e.parameter == "gainDb" {
             if d.kind == KIND_SAMPLER {
                 d.gain = signal.db(clamp(e.value, -24.0, 24.0))
@@ -1742,6 +1962,53 @@ priv fn apply_events_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
                     choke_by(mut d, g, d.frame + i)
                 }
             }
+        }
+    }
+}
+
+priv fn validate_controls(ctx: signal.Context) -> Result<(), str> {
+    for k in 0..ctx.controls.len() {
+        let copt = ctx.controls.get_view(k)
+        let .Some(c) = copt else { continue }
+        if !std.f64.is_finite(c.value) {
+            return .Err("sampler.process: note control value must be finite")
+        }
+        if c.kind != "tuning" && c.kind != "pan" && c.kind != "pressure" && c.kind != "brightness" {
+            return .Err("sampler.process: unsupported note control ${c.kind}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn apply_controls_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
+    if d.kind != KIND_MULTISAMPLER { return }
+    for k in 0..ctx.controls.len() {
+        let copt = ctx.controls.get_view(k)
+        let .Some(c) = copt else { continue }
+        let off = if c.offset >= n { n - 1 } else { c.offset }
+        if off != i { continue }
+        if c.kind != "tuning" && c.kind != "pan" { continue }
+        let target_id: i64 = -1
+        for vi in 0..d.m_voices.len() {
+            let v = d.m_voices.items[vi]
+            if !v.alive || v.choke <= 0.0 { continue }
+            if v.pitch != c.pitch { continue }
+            let nid = v.note.to_i64()
+            if nid > target_id { target_id = nid }
+        }
+        if target_id < 0 { continue }
+        for vi in 0..d.m_voices.len() {
+            let v = d.m_voices.items[vi]
+            if !v.alive || v.choke <= 0.0 || v.note.to_i64() != target_id { continue }
+            if c.kind == "tuning" {
+                v.tune = c.value
+                v.speed = v.base_speed * std.f64.pow(2.0, (v.tune + d.bend_semi) / 12.0)
+            } else {
+                let pa = (clamp(c.value, -1.0, 1.0) + 1.0) * (std.f64.PI / 4.0)
+                v.pan_l = 1.4142135623730951 * std.f64.cos(pa)
+                v.pan_r = 1.4142135623730951 * std.f64.sin(pa)
+            }
+            d.m_voices.items.set(vi, v)
         }
     }
 }
@@ -1774,23 +2041,23 @@ priv fn blackman_harris(x: f64) -> f64 {
 }
 
 priv fn fill_sinc_row(mut d: Device, fc_idx: u64) {
-    let block = fc_idx * (513u64 * 32u64)
+    let block = fc_idx * SINC_ROW
     let fc = (fc_idx.to_f64() / 32.0) * 0.97
-    for p in 0..513u64 {
-        let frac = p.to_f64() / 512.0
+    for p in 0..(SINC_PHASES + 1u64) {
+        let frac = p.to_f64() / SINC_PHASES.to_f64()
         let sum: f64 = 0.0
-        for k in 0..32u64 {
-            let dd = k.to_f64() + 1.0 - 8.0 - frac
+        for k in 0..SINC_TAPS {
+            let dd = k.to_f64() + 1.0 - SINC_HALF.to_f64() - frac
             let aa = std.f64.PI * fc * dd
             let s = if std.f64.abs(dd) < 1e-12 { 1.0 } else { std.f64.sin(aa) / aa }
-            sum += s * fc * blackman_harris(dd / 8.0)
+            sum += s * fc * blackman_harris(dd / SINC_HALF.to_f64())
         }
-        for k in 0..32u64 {
-            let dd = k.to_f64() + 1.0 - 8.0 - frac
+        for k in 0..SINC_TAPS {
+            let dd = k.to_f64() + 1.0 - SINC_HALF.to_f64() - frac
             let aa = std.f64.PI * fc * dd
             let s = if std.f64.abs(dd) < 1e-12 { 1.0 } else { std.f64.sin(aa) / aa }
-            let w = s * fc * blackman_harris(dd / 8.0)
-            d.sinc_table.items.set(block + p * 32u64 + k, (w / sum).to_f32())
+            let w = s * fc * blackman_harris(dd / SINC_HALF.to_f64())
+            d.sinc_table.items.set(block + p * SINC_TAPS + k, (w / sum).to_f32())
         }
     }
     d.sinc_built = d.sinc_built | (1u64 << fc_idx)
@@ -1828,11 +2095,11 @@ priv fn hermite_channel(buf: [f32], end_f: u64, wrap: bool, ls: u64, le: u64, id
 }
 
 priv fn sinc_channel(buf: [f32], table: [f32], row_base: u64, end_f: u64, wrap: bool, ls: u64, le: u64, idx: i64, x: f64) -> f64 {
-    let base = row_base + js_round(x * 512.0).to_u64() * 32u64
+    let base = row_base + js_round(x * SINC_PHASES.to_f64()).to_u64() * SINC_TAPS
     let acc: f64 = 0.0
-    for k in 0..32u64 {
+    for k in 0..SINC_TAPS {
         let w = table[base + k].to_f64()
-        let j = idx + k.to_i64() + 1 - 8
+        let j = idx + k.to_i64() + 1 - SINC_HALF.to_i64()
         acc += tap_channel(buf, end_f, wrap, ls, le, j) * w
     }
     acc
@@ -1858,7 +2125,7 @@ priv fn sample_mvoice(mut d: Device, v: MVoice) -> (f64, f64) {
     let sr: f64 = 0.0
     if d.quality_sinc {
         let tab = d.sinc_table.view_of()
-        let row = v.fc_idx * (513u64 * 32u64)
+        let row = v.fc_idx * SINC_ROW
         sl = sinc_channel(left, tab, row, v.end_f, wrap, v.loop_start_f, v.loop_end_f, idx, x)
         if stereo {
             let .Some(rvv) = d.samples_r.get_view(si) else { return (sl, sl) }
@@ -1947,11 +2214,10 @@ priv fn render_ms_frame(mut d: Device, mut block: signal.Block, i: u64) {
             continue
         }
         let sampled = sample_mvoice(mut d, v)
-        let gv = sampled.0
-        let gr = sampled.1
+        let gv = if v.has_filter { v.filter_l.tick(sampled.0) } else { sampled.0 }
+        let gr = if v.has_filter { v.filter_r.tick(sampled.1) } else { sampled.1 }
         let age_frames = if abs >= v.start { (abs - v.start).to_f64() } else { 0.0 }
-        let age_sec = age_frames / sr
-        let expr_gain = ramp_at(v.expr, age_sec)
+        let expr_gain = ramp_at(v.expr, age_frames)
         let gbase = v.gain * v.env * v.choke * d.expr_v
         let gg = gbase * expr_gain
         if !v.looping {
@@ -1967,7 +2233,7 @@ priv fn render_ms_frame(mut d: Device, mut block: signal.Block, i: u64) {
         ml += out_l
         mr += out_r
         if v.bend.active {
-            v.pos += v.speed * std.f64.pow(2.0, ramp_at(v.bend, age_sec) / 1200.0)
+            v.pos += v.speed * std.f64.pow(2.0, ramp_at(v.bend, age_frames) / 1200.0)
         } else {
             v.pos += v.speed
         }
@@ -2024,9 +2290,7 @@ priv fn process_multisampler(mut d: Device, mut block: signal.Block, ctx: signal
     }
     let n = block.left.len()
     if n == 0 { return .Ok(()) }
-    if d.pending.len() + ctx.notes.len() > d.pending_cap {
-        return .Err("stock.multisampler: pending note limit exceeded")
-    }
+    validate_controls(ctx)?
     let base_seq = d.next_seq
     d.next_seq += ctx.notes.len()
     for k in 0..ctx.notes.len() {
@@ -2063,7 +2327,11 @@ priv fn process_multisampler(mut d: Device, mut block: signal.Block, ctx: signal
                 j += 1
             }
             d.pending.truncate(d.pending.len() - 1)
-            release_note(mut d, p.note, p.pitch, p.vel, p.start, abs, p.dur, p.expr, p.bend, p.detune, p.pan)
+            if d.pedal {
+                d.held.push(p)
+            } else {
+                release_note(mut d, p.note, p.pitch, p.vel, p.start, abs, p.dur, p.expr, p.bend, p.detune, p.pan)
+            }
         }
         for k in 0..ctx.notes.len() {
             let nopt = ctx.notes.get_view(k)
@@ -2104,6 +2372,7 @@ priv fn process_multisampler(mut d: Device, mut block: signal.Block, ctx: signal
             }
         }
         apply_events_at(mut d, ctx, i, n)
+        apply_controls_at(mut d, ctx, i, n)
         render_ms_frame(mut d, mut block, i)
     }
     let w: u64 = 0

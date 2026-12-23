@@ -179,10 +179,7 @@ priv fn scale_frame(v: u64, scale: f64) -> u64 {
     std.f64.round(v.to_f64() * scale).to_u64()
 }
 
-priv fn convert_region(move r: sfz.Region, index: u64, info: SampleInfo) -> Result<sampler.Region, str> {
-    if r.cutoff is .Some(_) {
-        return .Err("sfzload: region ${index} cutoff filter is not supported")
-    }
+priv fn convert_region(move r: sfz.Region, info: SampleInfo) -> Result<sampler.Region, str> {
     let len: u64 = info.frames
     let scale: f64 = info.scale
     let offset_f: u64 = std.num.min<u64>(scale_frame(r.offset, scale), len - 1u64)
@@ -262,6 +259,9 @@ priv fn convert_region(move r: sfz.Region, index: u64, info: SampleInfo) -> Resu
             release: r.ampeg.release,
         },
         rt_decay: r.rt_decay,
+        cutoff: r.cutoff,
+        resonance_db: r.resonance_db,
+        fil_type: r.fil_type.as_str(),
     })
 }
 
@@ -318,7 +318,7 @@ pub fn load_bytes(mut device: sampler.Device, source: str, files: std.Map<str, V
             .Some(v) => v,
             .None => return .Err("sfzload: missing sample ${name}"),
         }
-        let converted: sampler.Region = convert_region(move r, i, info)?
+        let converted: sampler.Region = convert_region(move r, info)?
         regions.push(converted)
     }
     while prepared.len() > 0u64 {
