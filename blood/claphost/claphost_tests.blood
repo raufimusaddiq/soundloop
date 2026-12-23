@@ -1,0 +1,187 @@
+namespace claphost
+
+test "native-abi-layout-matches-clap-1-2-6" {
+    assert std.mem.size_of<ClapVersion>() == 12u64
+    assert std.mem.size_of<ClapEventHeader>() == 16u64
+    assert std.mem.size_of<ClapEventNote>() == 40u64
+    assert std.mem.size_of<ClapEventParamValue>() == 56u64
+    assert std.mem.size_of<ClapEventNoteExpression>() == 40u64
+    assert std.mem.size_of<ClapEventMidi>() == 24u64
+    assert std.mem.size_of<ClapEvent>() == 56u64
+    assert std.mem.size_of<ClapEventTransport>() == 104u64
+    assert std.mem.size_of<ClapProcess>() == 64u64
+    assert std.mem.size_of<ClapAudioBuffer>() == 32u64
+    assert std.mem.size_of<ClapParamInfo>() == 1320u64
+    assert std.mem.size_of<ClapAudioPortInfo>() == 288u64
+    assert std.mem.size_of<ClapNotePortInfo>() == 268u64
+    assert std.mem.size_of<ClapPluginDescriptor>() == 88u64
+    assert std.mem.size_of<ClapPlugin>() == 96u64
+    assert std.mem.size_of<ClapPluginEntry>() == 40u64
+    assert std.mem.size_of<ClapHost>() == 88u64
+}
+
+test "native-abi-version-and-event-constants" {
+    let v = ClapVersion.init()
+    assert v.major == 1u32 && v.minor == 2u32 && v.revision == 6u32
+    assert CLAP_CORE_EVENT_SPACE_ID == 0u16
+    assert CLAP_PROCESS_ERROR == 0i32 && CLAP_PROCESS_CONTINUE == 1i32
+    assert CLAP_EVENT_NOTE_ON == 0u16 && CLAP_EVENT_NOTE_OFF == 1u16
+    assert CLAP_EVENT_PARAM_VALUE == 5u16 && CLAP_EVENT_MIDI == 10u16
+    assert CLAP_BEATTIME_FACTOR == 2147483648i64
+    assert CLAP_PARAM_IS_STEPPED == 1u32 && CLAP_PARAM_IS_HIDDEN == 4u32
+    assert CLAP_PARAM_IS_READONLY == 8u32 && CLAP_PARAM_IS_AUTOMATABLE == 32u32
+    assert CLAP_TRANSPORT_HAS_TEMPO == 1u32 && CLAP_TRANSPORT_HAS_BEATS_TIMELINE == 2u32
+    assert CLAP_TRANSPORT_HAS_SECONDS_TIMELINE == 4u32 && CLAP_TRANSPORT_HAS_TIME_SIGNATURE == 8u32
+    assert CLAP_TRANSPORT_IS_PLAYING == 16u32
+}
+
+test "native-json-parse-rejects-malformed-and-deep" {
+    assert parse_json_line(b"{\"op\":\"ping\"}") is .Some { .. }
+    assert parse_json_line(b"{\"op\":\"ping\"} trailing") is .None
+    assert parse_json_line(b"{\"op\":\"ping\"") is .None
+    assert parse_json_line(b"[[[[[[[[[[[[[[[[[[[[") is .None
+    assert parse_json_line(b"[1,2]") is .None
+    assert parse_json_line(b"{\"s\":\"\xff\xfe\"}") is .None
+    assert parse_json_line(b"{\"op\":\"x\",\"n\":1e999}") is .None
+    assert parse_json_line(b"{\"op\":\"x\",\"n\":1234567890123456789012345678901234567890123456789012345678901234567890}") is .None
+    assert json_depth_ok(b"{\"a\":{\"b\":1}}", 2u64)
+    assert !json_depth_ok(b"{\"a\":{\"b\":{\"c\":1}}}", 2u64)
+}
+
+test "native-sanitize-hides-host-paths" {
+    assert sanitize_text("dlopen failed: /nonexistent/dir/plugin.so: cannot open") == "dlopen failed: <path>: cannot open"
+    let line: str = err_line("LOAD_FAILED", "failed /secret/plugin.so oops")
+    assert !line.contains("/secret")
+    assert line.contains("<path>")
+    assert err_line("BAD_REQUEST", "missing path").contains("BAD_REQUEST")
+}
+
+test "native-state-name-validation" {
+    assert state_name_valid("state-1.bin")
+    assert state_name_valid("abc_123")
+    assert !state_name_valid("")
+    assert !state_name_valid(".hidden")
+    assert !state_name_valid("../escape")
+    assert !state_name_valid("a/b")
+    assert !state_name_valid("a".repeat(65u64))
+}
+
+test "native-dlopen-nonexistent-library-fails" {
+    provide { ClapSys } {
+        assert dlopen_probe("/nonexistent/soundloop-claphost-missing.so") == 0u64
+    }
+}
+
+test "native-callback-address-is-nonzero" {
+    provide { ClapSys } {
+        assert callback_probe() != 0u64
+    }
+}
+
+test "native-malloc-struct-roundtrip" {
+    provide { ClapSys, std.Unsafe } {
+        let (host_data, get_ext, rev) = alloc_probe()
+        assert host_data == 0x1234u64
+        assert get_ext != 0u64
+        assert rev == 6u64
+    }
+}
+
+test "native-event-list-callbacks-read-header" {
+    provide { ClapSys, std.Unsafe } {
+        let (n, sz) = callback_evlist_probe()
+        assert n == 1u32
+        assert sz == 56u64
+    }
+}
+
+test "native-protocol-nonexistent-plugin-and-ping" {
+    provide { std.Unsafe } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
+            provide { ClapSys } {
+                provide { ClapCall } {
+        std.sys.Stdio.Capture.feed_text("{\"op\":\"ping\"}\n{\"op\":\"list\",\"path\":\"/nonexistent/missing-clap.so\"}\n{\"op\":\"shm_attach\",\"path\":\"x\"}\n{\"op\":\"get_param\",\"id\":1}\n{\"op\":\"quit\"}\n")
+        assert serve() == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"pong\":true")
+        assert out.contains("\"code\":\"LOAD_FAILED\"")
+        assert out.contains("\"code\":\"UNSUPPORTED\"")
+        assert out.contains("no params extension")
+        assert !out.contains("/nonexistent")
+                }
+            }
+        }
+    }
+}
+
+test "native-protocol-bad-lines-and-unknown-op" {
+    provide { std.Unsafe } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
+            provide { ClapSys } {
+                provide { ClapCall } {
+        std.sys.Stdio.Capture.feed_text("{\"op\":\"x\"}\nnot json\n{\"op\":\"no_such_op\"}\n{\"op\":\"list\"}\n{\"op\":\"quit\"}\n")
+        assert serve() == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert out.contains("\"code\":\"UNKNOWN_OP\"")
+                    assert out.contains("\"code\":\"BAD_REQUEST\"")
+                }
+            }
+        }
+    }
+}
+
+test "native-protocol-process-inactive-keeps-stream-sync" {
+    provide { std.Unsafe } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Fs.Empty } {
+            provide { ClapSys } {
+                provide { ClapCall } {
+                    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+                    input.push_str("{\"op\":\"process\",\"frames\":4}\n")
+                    input.push_u32_le(0u32)
+                    input.push_str("{\"op\":\"ping\"}\n{\"op\":\"quit\"}\n")
+                    std.sys.Stdio.Capture.feed(input.view_of())
+                    assert serve() == 0u8
+                    let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+                    assert out.contains("NOT_ACTIVE")
+                    assert out.contains("\"pong\":true")
+                }
+            }
+        }
+    }
+}
+
+test "native-descriptor-json-reads-c-strings" {
+    provide { ClapSys, std.Unsafe } {
+        let base: u64 = ClapSys.malloc(256u64)
+        assert base != 0u64
+        write_cstr_at(base, "com.example.gain")
+        write_cstr_at(base + 32u64, "Gain")
+        write_cstr_at(base + 64u64, "Example")
+        write_cstr_at(base + 96u64, "1.2.3")
+        write_cstr_at(base + 128u64, "gain effect")
+        let desc: ClapPluginDescriptor = ClapPluginDescriptor {
+            clap_version: ClapVersion.init(),
+            id: base,
+            name: base + 32u64,
+            vendor: base + 64u64,
+            url: 0u64,
+            manual_url: 0u64,
+            support_url: 0u64,
+            version: base + 96u64,
+            description: base + 128u64,
+            features: 0u64,
+        }
+        let dmem: u64 = ClapSys.malloc(std.mem.size_of<ClapPluginDescriptor>())
+        assert dmem != 0u64
+        std.ffi.MutPtr.from_raw<ClapPluginDescriptor>(dmem).write(desc)
+        let v: std.json.Value = desc_to_json(dmem)
+        assert ((v.get("id") ?? .Null).as_str() ?? "") == "com.example.gain"
+        assert ((v.get("name") ?? .Null).as_str() ?? "") == "Gain"
+        assert ((v.get("vendor") ?? .Null).as_str() ?? "") == "Example"
+        assert ((v.get("version") ?? .Null).as_str() ?? "") == "1.2.3"
+        assert ((v.get("description") ?? .Null).as_str() ?? "") == "gain effect"
+        assert (v.get("features") ?? .Null) is .List { .. }
+        ClapSys.free(dmem)
+        ClapSys.free(base)
+    }
+}

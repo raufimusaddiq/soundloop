@@ -1,0 +1,123 @@
+namespace claphost
+
+priv fn dispatch(mut host: Host, req: std.json.Value, mut reader: Reader) -> (bool, bool) needs { ClapCall, ClapSys, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    let opv: std.json.Value = req.get("op") ?? .Null
+    let op: Option<str> = opv.as_str()
+    match op {
+        .Some("ping") => {
+            emit("{\"ok\":true,\"pong\":true}")
+            (true, false)
+        }
+        .Some("list") => {
+            emit(host_list(mut host, req))
+            (true, false)
+        }
+        .Some("init") => {
+            emit(host_init(mut host, req))
+            (true, false)
+        }
+        .Some("activate") => {
+            emit(host_activate(mut host, req))
+            (true, false)
+        }
+        .Some("deactivate") => {
+            emit(host_deactivate(mut host))
+            (true, false)
+        }
+        .Some("reset") => {
+            emit(host_reset(mut host))
+            (true, false)
+        }
+        .Some("params") => {
+            emit(host_params(host))
+            (true, false)
+        }
+        .Some("get_param") => {
+            emit(host_get_param(host, req))
+            (true, false)
+        }
+        .Some("set_param") => {
+            emit(host_set_param(mut host, req))
+            (true, false)
+        }
+        .Some("save_state") => {
+            emit(host_save_state(mut host, req))
+            (true, false)
+        }
+        .Some("load_state") => {
+            emit(host_load_state(mut host, req))
+            (true, false)
+        }
+        .Some("list_presets") => {
+            emit(host_list_presets(host, req))
+            (true, false)
+        }
+        .Some("load_preset") => {
+            emit(host_load_preset(host, req))
+            (true, false)
+        }
+        .Some("process") => {
+            let cont: bool = host_process(mut host, req, mut reader)
+            (cont, false)
+        }
+        .Some("process_shm") => {
+            emit(err_line("UNSUPPORTED", "shared-memory audio transport is not implemented"))
+            (true, false)
+        }
+        .Some("shm_attach") => {
+            emit(err_line("UNSUPPORTED", "shared-memory audio transport is not implemented"))
+            (true, false)
+        }
+        .Some("quit") => {
+            close_binary(mut host)
+            emit("{\"ok\":true}")
+            (false, true)
+        }
+        .Some(_) => {
+            emit(err_line("UNKNOWN_OP", "unknown op"))
+            (true, false)
+        }
+        .None => {
+            emit(err_line("BAD_REQUEST", "missing op"))
+            (true, false)
+        }
+    }
+}
+
+priv fn serve() -> u8 needs { ClapCall, ClapSys, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let host: Host = Host.new()
+    host.state_dir = std.sys.Env.var("SOUNDLOOP_STATE_DIR")
+    let reader: Reader = Reader.new()
+    let running: bool = true
+    while running {
+        match reader.read_line() {
+            ReadLine.Eof => break,
+            ReadLine.TooLong => emit(err_line("BAD_REQUEST", "line too long")),
+            ReadLine.Line { bytes } => {
+                let line: [u8] = bytes.view_of()
+                if line.len == 0u64 { continue }
+                match parse_json_line(line) {
+                    .None => emit(err_line("BAD_REQUEST", "invalid JSON")),
+                    .Some(req) => {
+                        let (cont, quit): (bool, bool) = dispatch(mut host, req, mut reader)
+                        if quit || !cont { running = false }
+                    }
+                }
+            }
+        }
+    }
+    close_binary(mut host)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            provide { ClapSys } {
+                provide { ClapCall } {
+                    serve()
+                }
+            }
+        }
+    }
+}

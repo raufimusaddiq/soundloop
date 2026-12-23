@@ -1,0 +1,425 @@
+namespace claphost
+
+priv fn read_f32_le(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}
+
+priv fn write_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+fn pool_stride(host: Host) -> u64 {
+    host.pool_frames * 4u64
+}
+
+fn pool_ptr(host: Host, idx: u64) -> u64 {
+    host.pool + idx * pool_stride(host)
+}
+
+fn fill_pool_zeros(host: Host) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u8>(host.pool)
+    let total: u64 = host.pool_frames * (2u64 * MAX_IN_BUSES + 2u64 * MAX_OUT_BUSES) * 4u64
+    let i: u64 = 0u64
+    while i < total {
+        p.write_at(i, 0u8)
+        i += 1u64
+    }
+}
+
+fn read_audio_into(host: Host, bytes: std.bytes.Bytes, sc: bool, frames: u64) needs { std.Unsafe } {
+    let view: [u8] = bytes.view_of()
+    let ch_bytes: u64 = frames * 4u64
+    let total_pairs: u64 = if sc { 2u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < total_pairs {
+        let ch: u64 = 0u64
+        while ch < 2u64 {
+            let idx: u64 = i * 2u64 + ch
+            let dst = std.ffi.MutPtr.from_raw<u8>(pool_ptr(host, idx))
+            let base: u64 = idx * ch_bytes
+            let k: u64 = 0u64
+            while k < ch_bytes {
+                dst.write_at(k, view[base + k])
+                k += 1u64
+            }
+            ch += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn push_audio_out(host: Host, mut out: std.bytes.Bytes, frames: u64, nout: u64) needs { std.Unsafe } {
+    let b: u64 = 0u64
+    while b < nout {
+        let ch: u64 = 0u64
+        while ch < 2u64 {
+            let use_ch: u64 = if ch == 1u64 && host.out_ch[b] == 1u32 { 0u64 } else { ch }
+            let idx: u64 = 2u64 * MAX_IN_BUSES + 2u64 * b + use_ch
+            let src = std.ffi.Ptr.from_raw<u8>(pool_ptr(host, idx))
+            let i: u64 = 0u64
+            while i < frames {
+                let w: u32 = src.read_at(i * 4u64).to_u32()
+                    | (src.read_at(i * 4u64 + 1u64).to_u32() << 8u32)
+                    | (src.read_at(i * 4u64 + 2u64).to_u32() << 16u32)
+                    | (src.read_at(i * 4u64 + 3u64).to_u32() << 24u32)
+                out.push_u32_le(w)
+                i += 1u64
+            }
+            ch += 1u64
+        }
+        b += 1u64
+    }
+}
+
+priv fn has_transport(req: std.json.Value) -> bool {
+    let trv = req.get("transport") ?? .Null
+    trv.is_object()
+}
+
+priv fn apply_transport(mut host: Host, req: std.json.Value) {
+    let trv = req.get("transport") ?? .Null
+    if !trv.is_object() { return }
+    let bpm: f64 = req_num(trv, "bpm", 0.0f64)
+    if bpm > 0.0f64 { host.tr.tempo = bpm }
+    host.tr.song_pos_beats = llround_i64(req_num(trv, "songPosBeats", 0.0f64) * CLAP_BEATTIME_FACTOR.to_f64())
+    host.tr.song_pos_seconds = llround_i64(req_num(trv, "songPosSeconds", 0.0f64) * CLAP_SECTIME_FACTOR.to_f64())
+    host.tr.bar_start = llround_i64(req_num(trv, "barStartBeats", 0.0f64) * CLAP_BEATTIME_FACTOR.to_f64())
+    host.tr.bar_number = llround_i64(req_num(trv, "barNumber", 0.0f64)).to_i32()
+    let tn: f64 = req_num(trv, "tsigNum", 0.0f64)
+    let td: f64 = req_num(trv, "tsigDenom", 0.0f64)
+    if tn > 0.0f64 && td > 0.0f64 {
+        host.tr.tsig_num = tn.to_u16()
+        host.tr.tsig_denom = td.to_u16()
+    }
+    host.tr_playing = req_bool(trv, "playing")
+    let flags: u32 = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
+    if host.tr_playing { flags |= CLAP_TRANSPORT_IS_PLAYING }
+    host.tr.flags = flags
+}
+
+priv fn build_param_events(mut host: Host, req: std.json.Value, mut evs: buf<EvRec>, frames: u64) -> Option<HostErr> {
+    match req_array(req, "paramEvents") {
+        .Some(list) => {
+            let n: u64 = jarr_len(list)
+            let i: u64 = 0u64
+            while i < n {
+                match jarr_get(list, i) {
+                    .Some(p) => {
+                        if p.is_object() {
+                            let pid: f64 = req_num(p, "id", -1.0f64)
+                            let val: f64 = req_num(p, "value", 0.0f64)
+                            let off: f64 = req_num(p, "offset", 0.0f64)
+                            if !(off >= 0.0f64) { off = 0.0f64 }
+                            if off >= frames.to_f64() { off = frames.to_f64() - 1.0f64 }
+                            let t: u32 = llround_i64(off).to_u32()
+                            if t.to_u64() >= frames { t = (frames - 1u64).to_u32() }
+                            if pid >= 0.0f64 && pid <= 4294967295.0f64 {
+                                if evs.len() >= MAX_EVENTS {
+                                    return .Some(HostErr.make(.PluginEventLimit, "too many events in block"))
+                                }
+                                std.buf.push<EvRec>(mut evs, ev_param(t, pid.to_u32(), val))
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+                i += 1u64
+            }
+        }
+        .None => (),
+    }
+    .None
+}
+
+priv fn build_request_events(mut host: Host, req: std.json.Value, mut evs: buf<EvRec>, frames: u64) -> Option<HostErr> {
+    match req_array(req, "events") {
+        .Some(list) => {
+            let n: u64 = jarr_len(list)
+            let i: u64 = 0u64
+            while i < n {
+                match jarr_get(list, i) {
+                    .Some(e) => {
+                        if e.is_object() {
+                            let off: f64 = req_num(e, "offset", 0.0f64)
+                            if !(off >= 0.0f64) || off >= frames.to_f64() { off = if off >= frames.to_f64() { frames.to_f64() - 1.0f64 } else { 0.0f64 } }
+                            let t: u32 = llround_i64(off).to_u32()
+                            let ty: Option<str> = req_str(e, "type")
+                            let is_cc: bool = (match ty { .Some(s) => s == "cc", .None => false }) || (e.get("cc") ?? .Null).is_number()
+                            let is_bend: bool = (match ty { .Some(s) => s == "pitch_bend", .None => false }) || (e.get("pitchBend") ?? .Null).is_number()
+                            if is_cc {
+                                let cc: f64 = clamp_d(req_num(e, "cc", 0.0f64), 0.0f64, 127.0f64)
+                                let val: f64 = clamp_d(req_num(e, "value", 0.0f64), 0.0f64, 127.0f64)
+                                if evs.len() < MAX_EVENTS { std.buf.push<EvRec>(mut evs, ev_midi(t, 176u8, cc.to_u32().to_u8(), val.to_u32().to_u8())) }
+                                i += 1u64
+                                continue
+                            }
+                            if is_bend {
+                                let semis: f64 = clamp_d(req_num(e, "pitchBend", 0.0f64), -12.0f64, 12.0f64)
+                                let v14: i32 = llround_i64((semis + 12.0f64) * 16383.0f64 / 24.0f64).to_i32()
+                                let lo: u8 = (v14 & 127i32).to_u8()
+                                let hi: u8 = ((v14 >> 7i32) & 127i32).to_u8()
+                                if evs.len() < MAX_EVENTS { std.buf.push<EvRec>(mut evs, ev_midi(t, 224u8, lo, hi)) }
+                                i += 1u64
+                                continue
+                            }
+                            match req_str(e, "noteExpr") {
+                                .Some(xname) => {
+                                    let xkey: i32 = clamp_d(req_num(e, "pitch", 60.0f64), 0.0f64, 127.0f64).to_i32()
+                                    let xv: f64 = req_num(e, "value", 0.0f64)
+                                    let xid: i32 = if xname == "tuning" {
+                                        xv = clamp_d(xv, -120.0f64, 120.0f64)
+                                        CLAP_NOTE_EXPRESSION_TUNING
+                                    } else if xname == "pan" {
+                                        xv = clamp_d(xv, -1.0f64, 1.0f64)
+                                        (xv + 1.0f64) * 0.5f64
+                                        CLAP_NOTE_EXPRESSION_PAN
+                                    } else if xname == "pressure" {
+                                        xv = clamp_d(xv, 0.0f64, 1.0f64)
+                                        CLAP_NOTE_EXPRESSION_PRESSURE
+                                    } else if xname == "brightness" {
+                                        xv = clamp_d(xv, 0.0f64, 1.0f64)
+                                        CLAP_NOTE_EXPRESSION_BRIGHTNESS
+                                    } else if xname == "volume" {
+                                        xv = clamp_d(xv, 0.0f64, 4.0f64)
+                                        CLAP_NOTE_EXPRESSION_VOLUME
+                                    } else {
+                                        return .Some(HostErr.make(.BadRequest, "unknown note expression"))
+                                    }
+                                    if evs.len() < MAX_EVENTS {
+                                        let nid: i32 = host.last_note_id[xkey.to_u64()]
+                                        std.buf.push<EvRec>(mut evs, ev_expr(t, xid, nid, xkey.to_i16(), xv))
+                                    }
+                                    i += 1u64
+                                    continue
+                                }
+                                .None => (),
+                            }
+                            let key: i32 = clamp_d(req_num(e, "pitch", 60.0f64), 0.0f64, 127.0f64).to_i32()
+                            let vel: f64 = clamp_d(req_num(e, "velocity", 100.0f64) / 127.0f64, 0.0f64, 1.0f64)
+                            let is_off: bool = (match ty { .Some(s) => s == "note_off", .None => false }) || req_num(e, "kind", 0.0f64) == 1.0f64
+                            let note_id: i32 = 0i32
+                            if is_off {
+                                if host.last_note_id[key.to_u64()] >= 0i32 {
+                                    note_id = host.last_note_id[key.to_u64()]
+                                } else {
+                                    note_id = host.next_note_id
+                                    host.next_note_id += 1i32
+                                }
+                            } else {
+                                note_id = host.next_note_id
+                                host.next_note_id += 1i32
+                                host.last_note_id[key.to_u64()] = note_id
+                            }
+                            if evs.len() < MAX_EVENTS {
+                                std.buf.push<EvRec>(mut evs, ev_note(t, if is_off { CLAP_EVENT_NOTE_OFF } else { CLAP_EVENT_NOTE_ON }, note_id, key.to_i16(), vel))
+                                if !is_off {
+                                    let dur: f64 = req_num(e, "durationFrames", -1.0f64)
+                                    if dur >= 0.0f64 {
+                                        let sr: f64 = if host.sample_rate > 0.0f64 { host.sample_rate } else { 48000.0f64 }
+                                        let max_dur: f64 = sr * MAX_NOTE_DURATION_SECONDS
+                                        if !std.f64.is_finite(dur) || dur > max_dur {
+                                            return .Some(HostErr.make(.BadRequest, "note duration exceeds render limit"))
+                                        }
+                                        let block_start: i64 = host.clock
+                                        let block_end: i64 = block_start + frames.to_i64()
+                                        let abs_time: i64 = llround_i64(block_start.to_f64() + off + dur)
+                                        if abs_time < block_end {
+                                            if evs.len() < MAX_EVENTS {
+                                                let tt: i64 = abs_time - block_start
+                                                if tt < 0i64 { tt = 0i64 }
+                                                if tt >= frames.to_i64() { tt = frames.to_i64() - 1i64 }
+                                                std.buf.push<EvRec>(mut evs, ev_note(tt.to_u32(), CLAP_EVENT_NOTE_OFF, note_id, key.to_i16(), 0.0f64))
+                                            }
+                                        } else {
+                                            if host.offs.len() >= MAX_PENDING_OFFS {
+                                                return .Some(HostErr.make(.PluginEventLimit, "too many outstanding note-offs"))
+                                            }
+                                            host.offs.push(PendingOff { time: abs_time, key: key.to_i16(), velocity: 0.0f64, note_id })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+                i += 1u64
+            }
+        }
+        .None => (),
+    }
+    .None
+}
+
+pub fn host_process(mut host: Host, req: std.json.Value, mut reader: Reader) -> bool needs { ClapCall, ClapSys, std.Unsafe, std.sys.Stdio } {
+    if host.plugin == 0u64 || !host.active {
+        reader.drain_audio()
+        emit(err_line("NOT_ACTIVE", "plugin not active"))
+        return true
+    }
+    let frames_d: f64 = req_num(req, "frames", 0.0f64)
+    if !(frames_d >= 1.0f64) || frames_d > MAX_FRAMES_CAP.to_f64() || frames_d.to_u64() > host.max_frames || frames_d > host.max_frames.to_f64() {
+        reader.drain_audio()
+        emit(err_line("BAD_REQUEST", "invalid frame count"))
+        return true
+    }
+    let frames: u64 = frames_d.to_u64()
+    let sc: bool = req_num(req, "sc", 0.0f64) != 0.0f64
+    let nout_d: f64 = req_num(req, "outBuses", 1.0f64)
+    if (sc && host.in_ports < 2u64) || !(nout_d >= 1.0f64 && nout_d <= host.out_ports.to_f64()) {
+        reader.drain_audio()
+        emit(err_line("BAD_REQUEST", "invalid audio bus request"))
+        return true
+    }
+    let nout: u64 = nout_d.to_u64()
+    let incoming: u64 = arr_len_of(req, "events") + arr_len_of(req, "params") + arr_len_of(req, "paramEvents")
+    if incoming > MAX_REQUEST_EVENTS {
+        reader.drain_audio()
+        emit(err_line("PLUGIN_EVENT_LIMIT", "too many input events in process request"))
+        return true
+    }
+    let len_opt: Option<u32> = reader.read_u32()
+    let len: u32 = match len_opt {
+        .Some(l) => l,
+        .None => return false,
+    }
+    let expected: u64 = frames * 8u64 * (if sc { 2u64 } else { 1u64 })
+    if len.to_u64() != expected {
+        if len.to_u64() <= MAX_FRAMES_CAP * 8u64 * MAX_IN_BUSES {
+            let _ = reader.read_exact(len.to_u64())
+        }
+        emit(err_line("BAD_REQUEST", "bad audio frame length"))
+        return true
+    }
+    let raw_opt: Option<std.bytes.Bytes> = reader.read_exact(len.to_u64())
+    let raw: std.bytes.Bytes = match raw_opt {
+        .Some(b) => b,
+        .None => return false,
+    }
+    fill_pool_zeros(host)
+    read_audio_into(host, raw, sc, frames)
+    if !ensure_events(mut host) {
+        emit(err_line("OOM", "buffer allocation failed"))
+        return true
+    }
+    match req_array(req, "params") {
+        .Some(list) => {
+            let n: u64 = jarr_len(list)
+            let i: u64 = 0u64
+            while i < n {
+                match jarr_get(list, i) {
+                    .Some(p) => {
+                        if p.is_object() {
+                            let pid: f64 = req_num(p, "id", -1.0f64)
+                            let val: f64 = req_num(p, "value", 0.0f64)
+                            if pid >= 0.0f64 && pid <= 4294967295.0f64 {
+                                let _ = apply_param(mut host, pid.to_u32(), val)
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+                i += 1u64
+            }
+        }
+        .None => (),
+    }
+    let evs: buf<EvRec> = std.buf.new<EvRec>()
+    let block_start: i64 = host.clock
+    let block_end: i64 = block_start + frames.to_i64()
+    let kept: Vec<PendingOff> = Vec.new<PendingOff>()
+    let old_len: u64 = host.offs.len()
+    let oi: u64 = 0u64
+    while oi < old_len {
+        match host.offs.get_view(oi) {
+            .Some(po) => {
+                if po.time < block_end {
+                    if evs.len() < MAX_EVENTS {
+                        let tt0: i64 = po.time - block_start
+                        let tt: i64 = if tt0 < 0i64 { 0i64 } else { tt0 }
+                        std.buf.push<EvRec>(mut evs, ev_note(tt.to_u32(), CLAP_EVENT_NOTE_OFF, po.note_id, po.key, po.velocity))
+                    }
+                } else {
+                    kept.push(PendingOff { time: po.time, key: po.key, velocity: po.velocity, note_id: po.note_id })
+                }
+            }
+            .None => (),
+        }
+        oi += 1u64
+    }
+    host.offs = kept
+    match build_request_events(mut host, req, mut evs, frames) {
+        .Some(e) => {
+            emit(err_line(e.kind.code(), e.message))
+            return true
+        }
+        .None => (),
+    }
+    match build_param_events(mut host, req, mut evs, frames) {
+        .Some(e) => {
+            emit(err_line(e.kind.code(), e.message))
+            return true
+        }
+        .None => (),
+    }
+    if evs.len() > 1u64 { sort_evs(mut evs) }
+    let ev_slot: u64 = host.ev_slot
+    emit_ev(evs, evs.len(), ev_slot)
+    let ws: u64 = host.audio_slot
+    let in_list: EvList = EvList {
+        iface: ClapInputEvents {
+            ctx: ws + WS_INLIST,
+            size: provide { ClapSys } { ClapSys.evlist_size_fn().raw() },
+            get: provide { ClapSys } { ClapSys.evlist_get_fn().raw() },
+        },
+        evs: ev_slot,
+        count: evs.len().to_u32(),
+    }
+    std.ffi.MutPtr.from_raw<EvList>(ws + WS_INLIST).write(in_list)
+    let out_list: OutList = OutList {
+        iface: ClapOutputEvents {
+            ctx: ws + WS_OUTLIST,
+            try_push: provide { ClapSys } { ClapSys.outlist_push_fn().raw() },
+        },
+        count: 0u32,
+    }
+    std.ffi.MutPtr.from_raw<OutList>(ws + WS_OUTLIST).write(out_list)
+    if has_transport(req) { apply_transport(mut host, req) }
+    let trf: u32 = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
+    if host.tr_playing { trf |= CLAP_TRANSPORT_IS_PLAYING }
+    let trcur: ClapEventTransport = host.tr
+    trcur.flags = trf
+    host.tr = trcur
+    std.ffi.MutPtr.from_raw<ClapEventTransport>(ws + WS_TRANS).write(host.tr)
+    let n_in: u32 = host.in_ports.to_u32()
+    let n_out: u32 = host.out_ports.to_u32()
+    let inbuf_addr: u64 = ws + WS_INBUF
+    if n_in == 0u32 { inbuf_addr = 0u64 }
+    let outbuf_addr: u64 = ws + WS_OUTBUF
+    let proc: ClapProcess = ClapProcess {
+        steady_time: block_start,
+        frames_count: frames.to_u32(),
+        transport: ws + WS_TRANS,
+        audio_inputs: inbuf_addr,
+        audio_outputs: outbuf_addr,
+        audio_inputs_count: n_in,
+        audio_outputs_count: n_out,
+        in_events: ws + WS_INLIST,
+        out_events: ws + WS_OUTLIST,
+    }
+    std.ffi.MutPtr.from_raw<ClapProcess>(ws + WS_PROC).write(proc)
+    let p: ClapPlugin = std.ffi.Ptr.from_raw<ClapPlugin>(host.plugin).read()
+    let status: i32 = if p.process == 0u64 { CLAP_PROCESS_ERROR } else { ClapCall.i32_2(p.process, host.plugin, ws + WS_PROC) }
+    host.clock += frames.to_i64()
+    if status == CLAP_PROCESS_ERROR {
+        emit(err_line("PROCESS_FAILED", "plugin process returned error"))
+        return true
+    }
+    let header: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    header.push_str("{\"ok\":true}\n")
+    header.push_u32_le((frames * 8u64 * nout).to_u32())
+    push_audio_out(host, mut header, frames, nout)
+    let out_bytes: [u8] = header.view_of()
+    let _ = try { std.sys.Stdio.write_out(out_bytes)?; true } catch { std.sys.IoError { .. } => false }
+    true
+}

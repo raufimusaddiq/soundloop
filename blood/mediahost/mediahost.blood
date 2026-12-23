@@ -1,0 +1,861 @@
+namespace mediahost
+
+priv const MAX_ANALYSIS_BYTES: u64 = 134217728
+priv const MAX_DELIVER_BYTES: u64 = 1073741824
+priv const MIB: u64 = 1048576
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn err_value(home: str, reason: str) -> std.json.Value needs { std.sys.Fs } {
+    errors.scrub(errors.project(reason, ""), roots(home))
+}
+
+priv fn err_code(home: str, code: str, message: str) -> std.json.Value needs { std.sys.Fs } {
+    err_value(home, "${code}: ${message}")
+}
+
+priv fn roots(home: str) -> Vec<errors.Root> needs { std.sys.Fs } {
+    let out: Vec<errors.Root> = Vec.new<errors.Root>()
+    if home.len() > 0u64 {
+        out.push(errors.root(home, "<home>"))
+        let resolved: str = try {
+            std.sys.Fs.resolve(home)?
+        } catch {
+            std.sys.IoError { .. } => home.clone(),
+        }
+        if resolved != home { out.push(errors.root(resolved, "<home>")) }
+    }
+    out
+}
+
+priv fn scrub(home: str, value: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    errors.scrub(value, roots(home))
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Option<std.json.Value> = .None
+            for i in 0..n {
+                if keys.get(i) == key { out = .Some(values.get(i).clone()) }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn check_keys(home: str, args: std.json.Value, allowed: [str]) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    match args {
+        .Object { keys, values } => {
+            let _ = values
+            let n: u64 = keys.len()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let ok: bool = loop (j: u64 = 0u64) {
+                    if j >= allowed.len() { break false; }
+                    if allowed[j] == k { break true; }
+                    continue(j + 1u64);
+                }
+                if !ok { return .Err(err_code(home, "UNKNOWN_ARGUMENT", "Invalid argument ${k}")) }
+            }
+            .Ok(())
+        },
+        _ => .Err(err_code(home, "BAD_ARGUMENTS", "Expected a JSON object")),
+    }
+}
+
+priv fn need_str(home: str, args: std.json.Value, key: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => .Err(err_code(home, "MISSING_ARGUMENT", "Missing ${key}")),
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")),
+        },
+    }
+}
+
+priv fn opt_str(home: str, args: std.json.Value, key: str) -> Result<Option<str>, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => .Ok(.None),
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Ok(.Some(s)),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")),
+        },
+    }
+}
+
+priv fn need_object(home: str, args: std.json.Value, key: str, missing_as_invalid: bool) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => if missing_as_invalid {
+            .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}"))
+        } else {
+            .Err(err_code(home, "MISSING_ARGUMENT", "Missing ${key}"))
+        },
+        .Some(v) => if v.is_object() { .Ok(v) } else { .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")) },
+    }
+}
+
+priv fn bad_audio(home: str, actual: str, field: str) -> std.json.Value needs { std.sys.Fs } {
+    let message: str = if field == "reference" { "Expected reference audio digest" } else { "Expected audio digest" }
+    let details = std.json.object()
+    let entity = std.json.object()
+    entity.push("kind", sval("argument"))
+    entity.push("id", sval(field))
+    details.push("entity", entity.finish())
+    details.push("expected", sval("64-character lowercase sha256 hex of a WAV export or asset"))
+    details.push("actual", sval(actual))
+    let suggestions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    suggestions.push(sval("Use the id returned by bounce, audition or contribution (not a path or file name)."))
+    details.push("suggestions", .List { items: suggestions })
+    scrub(home, errors.public_error("BAD_AUDIO_ID", message, "", details.finish()))
+}
+
+priv fn check_digest(home: str, id: str, field: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    if !paths.valid_digest(id) { return .Err(bad_audio(home, id, field)) }
+    .Ok(())
+}
+
+priv fn opt_bool(home: str, args: std.json.Value, key: str) -> Result<Option<bool>, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => .Ok(.None),
+        .Some(v) => match v.as_bool() {
+            .Some(b) => .Ok(.Some(b)),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")),
+        },
+    }
+}
+
+priv fn bool_or_false(home: str, args: std.json.Value, key: str) -> Result<bool, std.json.Value> needs { std.sys.Fs } {
+    match opt_bool(home, args, key)? {
+        .Some(b) => .Ok(b),
+        .None => .Ok(false),
+    }
+}
+
+priv fn first_str(home: str, args: std.json.Value, names: [str], missing: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    for i in 0..names.len() {
+        let name: str = names[i]
+        match member(args, name) {
+            .Some(v) => match v.as_str() {
+                .Some(s) => return .Ok(s),
+                .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${name}")),
+            },
+            .None => {},
+        }
+    }
+    .Err(err_code(home, "MISSING_ARGUMENT", "Missing ${missing}"))
+}
+
+priv fn first_opt_str(home: str, args: std.json.Value, names: [str]) -> Result<Option<str>, std.json.Value> needs { std.sys.Fs } {
+    for i in 0..names.len() {
+        let name: str = names[i]
+        match member(args, name) {
+            .Some(v) => match v.as_str() {
+                .Some(s) => return .Ok(.Some(s)),
+                .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${name}")),
+            },
+            .None => {},
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn session_project(home: str, session: str) -> Result<(str, str), std.json.Value> needs { std.sys.Fs } {
+    let head: str = match store.head(home, session) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let sessions: str = std.path.join(home, "sessions")
+    let dir: str = match paths.session_dir(sessions, session) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    .Ok((dir, head))
+}
+
+priv fn lstat_opt(home: str, path: str) -> Result<Option<std.sys.Stat>, std.json.Value> needs { std.sys.Fs } {
+    let out: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .None }
+            else { return .Err(err_code(home, "IO_ERROR", "file could not be accessed")) }
+        },
+    }
+    .Ok(out)
+}
+
+priv fn project_audio_path(home: str, project_dir: str, id: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    let exports_dir: str = std.path.join(project_dir, "exports")
+    match lstat_opt(home, exports_dir)? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err(err_code(home, "SYMLINK", "export storage must not be a symbolic link")) }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err(err_code(home, "NOT_DIR", "export storage is not a directory")) }
+            let candidate: str = std.path.join(exports_dir, "${id}.wav")
+            match lstat_opt(home, candidate)? {
+                .Some(_) => return .Ok(candidate),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let assets_dir: str = std.path.join(project_dir, "assets")
+    match lstat_opt(home, assets_dir)? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err(err_code(home, "SYMLINK", "asset storage must not be a symbolic link")) }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err(err_code(home, "NOT_DIR", "asset storage is not a directory")) }
+        },
+        .None => return .Err(err_code(home, "MISSING", "audio asset was not found")),
+    }
+    .Ok(std.path.join(assets_dir, id))
+}
+
+priv fn decode_wav_bytes(home: str, bytes: std.bytes.Bytes) -> Result<(wav.Audio, std.json.Value), std.json.Value> needs { std.sys.Fs } {
+    let audio: wav.Audio = match wav.decode(bytes.view_of()) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let info: std.json.Value = match libraries.inspect(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    .Ok((audio, info))
+}
+
+priv fn load_project_audio(home: str, project_dir: str, id: str, max_bytes: u64) -> Result<(wav.Audio, std.json.Value), std.json.Value> needs { std.sys.Fs } {
+    let path: str = project_audio_path(home, project_dir, id)?
+    let st: std.sys.Stat = match lstat_opt(home, path)? {
+        .Some(s) => s,
+        .None => return .Err(err_code(home, "MISSING", "audio was not found")),
+    }
+    if st.kind is std.sys.FileKind.Symlink { return .Err(err_code(home, "SYMLINK", "audio must not be a symbolic link")) }
+    if !(st.kind is std.sys.FileKind.File) { return .Err(err_code(home, "NOT_FILE", "audio is not a regular file")) }
+    if st.len > max_bytes {
+        return .Err(err_value(home, "Analyze a shorter range (${max_bytes / MIB} MiB limit)"))
+    }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(err_value(home, "IO_ERROR: audio could not be read: ${kind.message()}")),
+    }
+    if identity.digest(bytes.view_of()) != id { return .Err(err_value(home, "Audio digest mismatch")) }
+    decode_wav_bytes(home, bytes)
+}
+
+priv fn load_local_audio(home: str, path: str, max_bytes: u64) -> Result<(wav.Audio, std.json.Value), std.json.Value> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .Err(err_code(home, "NOT_FOUND", "file not found")) }
+            return .Err(err_value(home, "IO_ERROR: file could not be read: ${kind.message()}"))
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) { return .Err(err_code(home, "INVALID_ARGUMENT", "path is not a regular file")) }
+    if st.len > max_bytes {
+        return .Err(err_value(home, "Analyze a shorter range (${max_bytes / MIB} MiB limit)"))
+    }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(err_value(home, "IO_ERROR: file could not be read: ${kind.message()}")),
+    }
+    decode_wav_bytes(home, bytes)
+}
+
+priv fn inspect_report(audio: wav.Audio, info: std.json.Value) -> std.json.Value {
+    let report: std.json.Value = analysis.inspect(audio)
+    let out = std.json.object()
+    out.push("file", info)
+    match report {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    out.finish()
+}
+
+priv fn empty_object() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .Object { keys: keys, values: values }
+}
+
+priv fn strip_key(v: std.json.Value, key: str) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => {
+            let out: std.json.ObjectBuilder = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) != key { out.push(keys.get(i).clone(), values.get(i).clone()) }
+            }
+            out.finish()
+        },
+        other => other,
+    }
+}
+
+priv fn restoration_report(report: std.json.Value, include_spectrum: bool) -> std.json.Value {
+    if include_spectrum { return report.clone() }
+    match report.clone() {
+        .Object { keys, values } => {
+            let out: std.json.ObjectBuilder = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == "welch" {
+                    let w: std.json.Value = values.get(i).clone()
+                    if w.is_object() { out.push(k, strip_key(w, "psdDbfs")) } else { out.push(k, w) }
+                } else {
+                    out.push(k, values.get(i).clone())
+                }
+            }
+            out.finish()
+        },
+        other => other,
+    }
+}
+
+priv fn reference_report(home: str, project_dir: str, audio_id: str, summary_only: bool, reference_id: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let loaded_mix: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
+    let loaded_ref: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, reference_id, MAX_ANALYSIS_BYTES)?
+    let mix: wav.Audio = loaded_mix.0
+    let ref_audio: wav.Audio = loaded_ref.0
+    if mix.rate != ref_audio.rate {
+        return .Err(err_value(home, "Reference comparison requires matching sample rates"))
+    }
+    if mix.channels.len() > 2u64 || ref_audio.channels.len() > 2u64 {
+        return .Err(err_value(home, "Reference comparison requires mono or stereo audio"))
+    }
+    let opts = std.json.object()
+    opts.push("sampleRate", std.json.Value.from_u64(mix.rate))
+    opts.push("summaryOnly", std.json.Value.Bool { value: summary_only })
+    match reference.compare(mix, ref_audio, opts.finish()) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_inspect(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_id: str = need_str(home, args, "audio")?
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    let revision: str = resolved.1
+    check_digest(home, audio_id, "audio")?
+    let loaded: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
+    let report: std.json.Value = inspect_report(loaded.0, loaded.1)
+    match progress.record(project_dir, revision, .Some(audio_id), "inspect", .Bool { value: true }) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    .Ok(report)
+}
+
+priv fn tool_verify(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio", "limits"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_id: str = need_str(home, args, "audio")?
+    let limits: std.json.Value = need_object(home, args, "limits", false)?
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    let revision: str = resolved.1
+    check_digest(home, audio_id, "audio")?
+    let loaded: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_DELIVER_BYTES)?
+    let audio: wav.Audio = loaded.0
+    let verdicts: std.json.Value = match analysis.verify(audio, limits) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let marker = std.json.object()
+    marker.push("limits", limits)
+    marker.push("verdicts", verdicts)
+    marker.push("truePeakVersion", std.json.Value.from_u64(levels.TRUE_PEAK_VERSION))
+    match progress.record(project_dir, revision, .Some(audio_id), "verify", marker.finish()) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    .Ok(verdicts)
+}
+
+priv fn tool_compare(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio", "a", "other", "b", "alignMs", "summaryOnly", "mode"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_val: Option<std.json.Value> = match member(args, "audio") {
+        .Some(v) => .Some(v),
+        .None => member(args, "a"),
+    }
+    let other_val: Option<std.json.Value> = match member(args, "other") {
+        .Some(v) => .Some(v),
+        .None => member(args, "b"),
+    }
+    let audio_id: str = match audio_val {
+        .None => return .Err(err_code(home, "MISSING_ARGUMENT", "Missing audio")),
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument audio")),
+        },
+    }
+    let other_id: str = match other_val {
+        .None => return .Err(err_code(home, "MISSING_ARGUMENT", "Missing other")),
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument other")),
+        },
+    }
+    let align_val: Option<std.json.Value> = match member(args, "alignMs") {
+        .None => .None,
+        .Some(v) => match v.as_f64() {
+            .Some(_) => .Some(v),
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument alignMs")),
+        },
+    }
+    let summary_val: Option<std.json.Value> = match member(args, "summaryOnly") {
+        .None => .None,
+        .Some(v) => match v.as_bool() {
+            .Some(_) => .Some(v),
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument summaryOnly")),
+        },
+    }
+    let mode: Option<str> = opt_str(home, args, "mode")?
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    let revision: str = resolved.1
+    check_digest(home, audio_id, "audio")?
+    check_digest(home, other_id, "other")?
+    match mode {
+        .Some(m) => {
+            if m == "reference" {
+                let summary_only: bool = match summary_val.clone() {
+                    .Some(v) => v.as_bool() ?? false,
+                    .None => false,
+                }
+                return reference_report(home, project_dir, audio_id, summary_only, other_id)
+            }
+            return .Err(err_code(home, "INVALID_ARGUMENT", "Unknown compare mode (expected reference)"))
+        },
+        .None => {},
+    }
+    let loaded_a: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
+    let loaded_b: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, other_id, MAX_ANALYSIS_BYTES)?
+    let audio_a: wav.Audio = loaded_a.0
+    let audio_b: wav.Audio = loaded_b.0
+    if audio_a.rate != audio_b.rate {
+        return .Err(err_value(home, "Comparison requires matching sample rates"))
+    }
+    let opts = std.json.object()
+    opts.push("sampleRate", std.json.Value.from_u64(audio_a.rate))
+    opts.push("match", sval("integrated-loudness"))
+    match align_val {
+        .Some(v) => opts.push("alignMs", v),
+        .None => {},
+    }
+    match summary_val {
+        .Some(v) => opts.push("summaryOnly", v),
+        .None => {},
+    }
+    let result: std.json.Value = match analysis.compare(audio_a, audio_b, opts.finish()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    match progress.record(project_dir, revision, .Some(audio_id.clone()), "compare", .Bool { value: true }) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    match progress.record(project_dir, revision, .Some(other_id), "compare", .Bool { value: true }) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    .Ok(result)
+}
+
+priv fn tool_reference(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio", "reference", "summaryOnly"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_id: str = need_str(home, args, "audio")?
+    let reference_id: str = need_str(home, args, "reference")?
+    let summary_only: bool = bool_or_false(home, args, "summaryOnly")?
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    check_digest(home, reference_id, "reference")?
+    check_digest(home, audio_id, "audio")?
+    reference_report(home, project_dir, audio_id, summary_only, reference_id)
+}
+
+priv fn tool_vocal(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio", "bed", "sibilanceThresholdDb"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_id: str = need_str(home, args, "audio")?
+    let bed_opt: Option<str> = opt_str(home, args, "bed")?
+    let threshold_val: Option<std.json.Value> = match member(args, "sibilanceThresholdDb") {
+        .None => .None,
+        .Some(v) => match v.as_f64() {
+            .Some(_) => .Some(v),
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument sibilanceThresholdDb")),
+        },
+    }
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    let revision: str = resolved.1
+    check_digest(home, audio_id, "audio")?
+    let bed_id: Option<str> = match bed_opt {
+        .Some(b) => {
+            check_digest(home, b, "bed")?
+            .Some(b)
+        },
+        .None => .None,
+    }
+    let loaded_vocal: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
+    let vocal_audio: wav.Audio = loaded_vocal.0
+    let bed_audio: Option<wav.Audio> = match bed_id {
+        .Some(b) => {
+            let loaded_bed: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, b, MAX_ANALYSIS_BYTES)?
+            .Some(loaded_bed.0)
+        },
+        .None => .None,
+    }
+    match bed_audio {
+        .Some(b) => if b.rate != vocal_audio.rate {
+            return .Err(err_value(home, "Vocal and bed require matching sample rates"))
+        },
+        .None => {},
+    }
+    if vocal_audio.channels.len() > 2u64 {
+        return .Err(err_value(home, "Vocal requires mono or stereo audio"))
+    }
+    match bed_audio {
+        .Some(b) => if b.channels.len() > 2u64 {
+            return .Err(err_value(home, "Vocal requires mono or stereo audio"))
+        },
+        .None => {},
+    }
+    let opts: std.json.ObjectBuilder = std.json.object()
+    match threshold_val {
+        .Some(v) => opts.push("sibilanceThresholdDb", v),
+        .None => {},
+    }
+    let result: std.json.Value = match vocal.analyze(vocal_audio, bed_audio, opts.finish()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    match progress.record(project_dir, revision, .Some(audio_id), "vocal", .Bool { value: true }) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    .Ok(result)
+}
+
+priv fn tool_diagnose(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio", "includeSpectrum"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_id: str = need_str(home, args, "audio")?
+    let include_spectrum: bool = bool_or_false(home, args, "includeSpectrum")?
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    check_digest(home, audio_id, "audio")?
+    let loaded: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
+    let report: std.json.Value = match restoration.diagnose(loaded.0, .Null) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("source", sval(audio_id))
+    out.push("report", restoration_report(report, include_spectrum))
+    .Ok(out.finish())
+}
+
+priv fn tool_denoise(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio", "strength", "floorDb", "includeSpectrum"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_id: str = need_str(home, args, "audio")?
+    let include_spectrum: bool = bool_or_false(home, args, "includeSpectrum")?
+    let opts: std.json.ObjectBuilder = std.json.object()
+    match member(args, "strength") {
+        .None => {},
+        .Some(v) => match v.as_f64() {
+            .Some(_) => opts.push("strength", v),
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument strength")),
+        },
+    }
+    match member(args, "floorDb") {
+        .None => {},
+        .Some(v) => match v.as_f64() {
+            .Some(_) => opts.push("floorDb", v),
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument floorDb")),
+        },
+    }
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    check_digest(home, audio_id, "audio")?
+    let loaded: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
+    let audio: wav.Audio = loaded.0
+    let ch_count: u64 = audio.channels.len()
+    let frame_count: u64 = if ch_count > 0u64 { audio.channels[0].len() } else { 0u64 }
+    if ch_count * frame_count * 4u64 + 44u64 > MAX_ANALYSIS_BYTES {
+        return .Err(err_value(home, "Select a shorter input: cleaned float32 WAV would exceed the 128 MiB analysis limit"))
+    }
+    let denoised: (wav.Audio, std.json.Value) = match restoration.denoise(audio, opts.finish()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let cleaned: wav.Audio = denoised.0
+    let raw_report: std.json.Value = denoised.1
+    let frames_out: u64 = if cleaned.channels.len() > 0u64 { cleaned.channels[0].len() } else { 0u64 }
+    let rate_out: u64 = cleaned.rate
+    let bytes: Vec<u8> = match wav.encode(cleaned, "float32") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let published: std.json.Value = match libraries.publish(project_dir, bytes.view_of(), "wav") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("source", sval(audio_id))
+    out.push("id", member(published, "id") ?? .Null)
+    out.push("name", member(published, "name") ?? .Null)
+    out.push("frames", std.json.Value.from_u64(frames_out))
+    out.push("sampleRate", std.json.Value.from_u64(rate_out))
+    out.push("report", restoration_report(raw_report, include_spectrum))
+    .Ok(out.finish())
+}
+
+priv fn tool_reference_file(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["mix", "reference", "path", "other", "a", "b", "summary", "summaryOnly"])?
+    let mix_path: str = first_str(home, args, ["mix", "path", "a"], "mix")?
+    let reference_path: str = first_str(home, args, ["reference", "other", "b"], "reference")?
+    if mix_path.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument mix")) }
+    if reference_path.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument reference")) }
+    let summary_a: bool = bool_or_false(home, args, "summary")?
+    let summary_b: bool = bool_or_false(home, args, "summaryOnly")?
+    let summary_only: bool = summary_a || summary_b
+    let loaded_a: (wav.Audio, std.json.Value) = load_local_audio(home, mix_path, MAX_ANALYSIS_BYTES)?
+    let loaded_b: (wav.Audio, std.json.Value) = load_local_audio(home, reference_path, MAX_ANALYSIS_BYTES)?
+    let mix_audio: wav.Audio = loaded_a.0
+    let ref_audio: wav.Audio = loaded_b.0
+    if mix_audio.rate != ref_audio.rate {
+        return .Err(err_value(home, "Sample rates must match"))
+    }
+    let opts: std.json.ObjectBuilder = std.json.object()
+    opts.push("sampleRate", std.json.Value.from_u64(mix_audio.rate))
+    opts.push("summaryOnly", std.json.Value.Bool { value: summary_only })
+    match reference.compare(mix_audio, ref_audio, opts.finish()) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_vocal_file(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["vocal", "path", "audio", "a", "bed", "other", "b"])?
+    let vocal_path: str = first_str(home, args, ["vocal", "path", "audio", "a"], "vocal")?
+    if vocal_path.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument vocal")) }
+    let bed_path_opt: Option<str> = first_opt_str(home, args, ["bed", "other", "b"])?
+    let loaded_vocal: (wav.Audio, std.json.Value) = load_local_audio(home, vocal_path, MAX_ANALYSIS_BYTES)?
+    let vocal_audio: wav.Audio = loaded_vocal.0
+    let bed_audio: Option<wav.Audio> = match bed_path_opt {
+        .Some(bp) => {
+            if bp.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument bed")) }
+            let loaded_bed: (wav.Audio, std.json.Value) = load_local_audio(home, bp, MAX_ANALYSIS_BYTES)?
+            .Some(loaded_bed.0)
+        },
+        .None => .None,
+    }
+    match bed_audio {
+        .Some(b) => if b.rate != vocal_audio.rate {
+            return .Err(err_value(home, "Sample rates must match"))
+        },
+        .None => {},
+    }
+    match vocal.analyze(vocal_audio, bed_audio, .Null) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_samples(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "revision", "query"])?
+    let session: str = need_str(home, args, "session")?
+    let revision_opt: Option<str> = opt_str(home, args, "revision")?
+    let query: std.json.Value = match member(args, "query") {
+        .None => empty_object(),
+        .Some(v) => if v.is_object() { v } else { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument query")) },
+    }
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    let head: str = resolved.1
+    let revision: str = match revision_opt { .Some(r) => r, .None => head }
+    let score: std.json.Value = match store.read(home, session, revision) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    match libraries.samples(project_dir, score, query) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_status(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "audio"])?
+    let session: str = need_str(home, args, "session")?
+    let audio_opt: Option<str> = opt_str(home, args, "audio")?
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    let revision: str = resolved.1
+    match progress.status(project_dir, revision, audio_opt) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_inspect_file(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["path"])?
+    let path: str = need_str(home, args, "path")?
+    if path.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument path")) }
+    let loaded: (wav.Audio, std.json.Value) = load_local_audio(home, path, MAX_ANALYSIS_BYTES)?
+    .Ok(inspect_report(loaded.0, loaded.1))
+}
+
+priv fn tool_compare_files(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["path", "other", "a", "b"])?
+    let path_opt: Option<std.json.Value> = match member(args, "path") {
+        .Some(v) => .Some(v),
+        .None => member(args, "a"),
+    }
+    let other_opt: Option<std.json.Value> = match member(args, "other") {
+        .Some(v) => .Some(v),
+        .None => member(args, "b"),
+    }
+    let path: str = match path_opt {
+        .None => return .Err(err_code(home, "MISSING_ARGUMENT", "Missing path")),
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument path")),
+        },
+    }
+    let other: str = match other_opt {
+        .None => return .Err(err_code(home, "MISSING_ARGUMENT", "Missing other")),
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument other")),
+        },
+    }
+    if path.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument path")) }
+    if other.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument other")) }
+    let loaded_a: (wav.Audio, std.json.Value) = load_local_audio(home, path, MAX_ANALYSIS_BYTES)?
+    let loaded_b: (wav.Audio, std.json.Value) = load_local_audio(home, other, MAX_ANALYSIS_BYTES)?
+    let audio_a: wav.Audio = loaded_a.0
+    let audio_b: wav.Audio = loaded_b.0
+    if audio_a.rate != audio_b.rate {
+        return .Err(err_value(home, "Comparison requires matching sample rates"))
+    }
+    let opts = std.json.object()
+    opts.push("sampleRate", std.json.Value.from_u64(audio_a.rate))
+    opts.push("match", sval("integrated-loudness"))
+    match analysis.compare(audio_a, audio_b, opts.finish()) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_verify_file(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["path", "limits"])?
+    let path: str = need_str(home, args, "path")?
+    if path.len() == 0u64 { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument path")) }
+    let raw_limits: std.json.Value = match member(args, "limits") {
+        .None => return .Err(err_code(home, "MISSING_ARGUMENT", "Missing limits")),
+        .Some(v) => v,
+    }
+    let limits: std.json.Value = match raw_limits {
+        .Str { value } => {
+            let parsed: std.json.Value = try {
+                std.json.Value.parse(value)?
+            } catch {
+                std.json.Bad { .. } => return .Err(err_code(home, "BAD_JSON", "Invalid JSON request for verify-file")),
+            }
+            parsed
+        },
+        _ => raw_limits,
+    }
+    let loaded: (wav.Audio, std.json.Value) = load_local_audio(home, path, MAX_ANALYSIS_BYTES)?
+    match analysis.verify(loaded.0, limits) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn artifact_id_arg(home: str, args: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    let names: [str] = ["artifact", "id", "artifact_id", "artifactId", "path", "audio"]
+    for i in 0..names.len() {
+        let name: str = names[i]
+        match member(args, name) {
+            .Some(v) => match v.as_str() {
+                .Some(s) => return .Ok(s),
+                .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${name}")),
+            },
+            .None => {},
+        }
+    }
+    .Err(err_code(home, "MISSING_ARGUMENT", "Missing artifact"))
+}
+
+priv fn tool_artifact_path(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    check_keys(home, args, ["session", "artifact", "id", "artifact_id", "artifactId", "path", "audio", "raw"])?
+    let session: str = need_str(home, args, "session")?
+    let id: str = artifact_id_arg(home, args)?
+    match member(args, "raw") {
+        .Some(v) => if v.as_bool() is .None { return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument raw")) },
+        .None => {},
+    }
+    let resolved: (str, str) = session_project(home, session)?
+    let project_dir: str = resolved.0
+    match libraries.artifact_path(project_dir, id) {
+        .Ok(path) => .Ok(sval(path)),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+pub fn handles(name: str) -> bool {
+    name == "translation" || name == "vocalSpace" || name == "inspect" || name == "verify" || name == "compare" || name == "samples" || name == "status" ||
+        name == "artifact-path" || name == "inspect-file" || name == "compare-files" || name == "verify-file" ||
+        name == "reference" || name == "vocal" || name == "diagnose" || name == "denoise" ||
+        name == "vocal-file" || name == "reference-file" || name == "reference-files"
+}
+
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    if !handles(name) {
+        return .Err(err_code(home, "UNKNOWN_COMMAND", "Unknown command ${name}"))
+    }
+    let result: Result<std.json.Value, std.json.Value> = match name {
+        "translation" | "vocalSpace" => tool_listen(home, name, args),
+        "inspect" => tool_inspect(home, args),
+        "verify" => tool_verify(home, args),
+        "compare" => tool_compare(home, args),
+        "samples" => tool_samples(home, args),
+        "status" => tool_status(home, args),
+        "artifact-path" => tool_artifact_path(home, args),
+        "inspect-file" => tool_inspect_file(home, args),
+        "compare-files" => tool_compare_files(home, args),
+        "verify-file" => tool_verify_file(home, args),
+        "reference" => tool_reference(home, args),
+        "vocal" => tool_vocal(home, args),
+        "diagnose" => tool_diagnose(home, args),
+        "denoise" => tool_denoise(home, args),
+        "vocal-file" => tool_vocal_file(home, args),
+        "reference-file" => tool_reference_file(home, args),
+        "reference-files" => tool_reference_file(home, args),
+        _ => .Err(err_code(home, "UNKNOWN_COMMAND", "Unknown command ${name}")),
+    }
+    match result {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(scrub(home, e)),
+    }
+}

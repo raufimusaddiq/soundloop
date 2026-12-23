@@ -1,0 +1,310 @@
+namespace encodehost.tests
+
+priv fn json(text: str) -> std.json.Value needs { std.test.Asserts } {
+    let out: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid test JSON")
+            .Null
+        },
+    }
+    out
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key { return values.get(i).clone() }
+            }
+            .Null
+        },
+        _ => .Null,
+    }
+}
+
+priv fn txt(v: std.json.Value, key: str) -> str {
+    match field(v, key).as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn ok(r: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e.encode()}")
+            .Null
+        },
+    }
+}
+
+priv fn err(r: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => {
+            std.test.fail_msg("expected error, got: ${v.encode()}")
+            .Null
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn assert_no_home(e: std.json.Value, home: str) needs { std.test.Asserts } {
+    assert !e.encode().contains(home)
+    assert txt(e, "code").len() > 0u64
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("mkdir failed: ${kind.message()}"),
+    }
+}
+
+priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("write failed: ${kind.message()}"),
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn symlink(target: str, link: str) needs { std.sys.Fs, std.test.Asserts } {
+    try {
+        std.sys.Fs.symlink(target, link)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("symlink failed: ${kind.message()}"),
+    }
+}
+
+priv fn mono_wav(rate: u64, samples: [u16]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte('R')
+    b.push_byte('I')
+    b.push_byte('F')
+    b.push_byte('F')
+    let data_size: u64 = samples.len() * 2u64
+    b.push_u32_le((36u64 + data_size).to_u32())
+    b.push_byte('W')
+    b.push_byte('A')
+    b.push_byte('V')
+    b.push_byte('E')
+    b.push_byte('f')
+    b.push_byte('m')
+    b.push_byte('t')
+    b.push_byte(' ')
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * 2u64).to_u32())
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_byte('d')
+    b.push_byte('a')
+    b.push_byte('t')
+    b.push_byte('a')
+    b.push_u32_le(data_size.to_u32())
+    for i in 0..samples.len() {
+        b.push_u16_le(samples[i])
+    }
+    b.into_vec()
+}
+
+priv fn digest(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn create_session(home: str, id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    match store.create(home, id, json("{}")) {
+        .Ok(rev) => rev,
+        .Err(e) => {
+            std.test.fail_msg("create failed: ${e}")
+            ""
+        },
+    }
+}
+
+priv fn session_dir(home: str, id: str) -> str {
+    std.path.join(std.path.join(home, "sessions"), id)
+}
+
+test "native-encodehost-validates-arguments-before-storage" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let home: str = "/nonexistent-encodehost-home"
+        let bad: std.json.Value = err(encodehost.call(home, .Null))
+        assert txt(bad, "code") == "BAD_ARGUMENTS"
+        assert txt(bad, "message") == "Expected a JSON object"
+        assert_no_home(bad, home)
+        let array: std.json.Value = err(encodehost.call(home, json("[]")))
+        assert txt(array, "code") == "BAD_ARGUMENTS"
+        let missing_session: std.json.Value = err(encodehost.call(home, json("{}")))
+        assert txt(missing_session, "code") == "MISSING_ARGUMENT"
+        assert txt(missing_session, "message") == "Missing session"
+        let missing_audio: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\"}")))
+        assert txt(missing_audio, "code") == "MISSING_ARGUMENT"
+        assert txt(missing_audio, "message") == "Missing audio"
+        let missing_format: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\"}")))
+        assert txt(missing_format, "code") == "MISSING_ARGUMENT"
+        assert txt(missing_format, "message") == "Missing format"
+        let missing_ceiling: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\",\"format\":\"aac\"}")))
+        assert txt(missing_ceiling, "code") == "MISSING_ARGUMENT"
+        assert txt(missing_ceiling, "message") == "Missing ceilingDbtp"
+        let unknown: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\",\"format\":\"aac\",\"ceilingDbtp\":-1,\"bogus\":1}")))
+        assert txt(unknown, "code") == "UNKNOWN_ARGUMENT"
+        assert txt(unknown, "message") == "Invalid argument bogus"
+        let bad_session: std.json.Value = err(encodehost.call(home, json("{\"session\":1,\"audio\":\"abc\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+        assert txt(bad_session, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_session, "message") == "Invalid argument session"
+        let bad_format_type: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\",\"format\":1,\"ceilingDbtp\":-1}")))
+        assert txt(bad_format_type, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_format_type, "message") == "Invalid argument format"
+        let bad_ceiling_type: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\",\"format\":\"aac\",\"ceilingDbtp\":\"-1\"}")))
+        assert txt(bad_ceiling_type, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_ceiling_type, "message") == "Invalid argument ceilingDbtp"
+        let bad_target: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\",\"format\":\"aac\",\"ceilingDbtp\":-1,\"targetLufs\":\"x\"}")))
+        assert txt(bad_target, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_target, "message") == "Invalid argument targetLufs"
+        let bad_bitrate: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\",\"format\":\"aac\",\"ceilingDbtp\":-1,\"bitrateKbps\":128.5}")))
+        assert txt(bad_bitrate, "code") == "INVALID_ARGUMENT"
+        assert txt(bad_bitrate, "message") == "Invalid argument bitrateKbps"
+        let bad_bitrate_type: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\",\"format\":\"aac\",\"ceilingDbtp\":-1,\"bitrateKbps\":\"128\"}")))
+        assert txt(bad_bitrate_type, "code") == "INVALID_ARGUMENT"
+        assert !exists(home)
+    }
+}
+
+test "native-encodehost-checks-session-audio-and-storage-boundaries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("encodehost")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let rev: str = create_session(home, "s1")
+        assert rev.len() == 64u64
+        let dir: str = session_dir(home, "s1")
+        let wav_bytes: Vec<u8> = mono_wav(48000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let id: str = digest(wav_bytes.view_of())
+        mkdir(std.path.join(dir, "assets"))
+        write_bytes(std.path.join(std.path.join(dir, "assets"), id), wav_bytes.view_of())
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/no/such/ffmpeg")
+            let traversal: std.json.Value = err(encodehost.call(home, json("{\"session\":\"../escape\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+            assert txt(traversal, "code") == "BAD_ID"
+            assert_no_home(traversal, home)
+            let missing_session: std.json.Value = err(encodehost.call(home, json("{\"session\":\"missing\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+            assert txt(missing_session, "code") == "UNKNOWN_SESSION"
+            assert_no_home(missing_session, home)
+            let bad_id: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"abc\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+            assert txt(bad_id, "code") == "BAD_AUDIO_ID"
+            assert txt(bad_id, "message") == "Expected audio digest"
+            assert txt(field(bad_id, "entity"), "id") == "audio"
+            assert txt(bad_id, "expected") == "64-character lowercase sha256 hex of a WAV export or asset"
+            assert txt(bad_id, "actual") == "abc"
+            assert_no_home(bad_id, home)
+            let path_id: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"../escape\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+            assert txt(path_id, "code") == "BAD_AUDIO_ID"
+            assert_no_home(path_id, home)
+            let zero_id: str = "0000000000000000000000000000000000000000000000000000000000000000"
+            let missing_audio: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${zero_id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+            assert txt(missing_audio, "code") == "MISSING"
+            assert_no_home(missing_audio, home)
+            let linked: str = std.path.join(std.path.join(home, "sessions"), "linked")
+            symlink(dir, linked)
+            let linked_err: std.json.Value = err(encodehost.call(home, json("{\"session\":\"linked\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+            assert txt(linked_err, "code") == "SYMLINK"
+            assert_no_home(linked_err, home)
+            assert !exists(std.path.join(dir, "exports"))
+            assert !exists(std.path.join(dir, "production"))
+        }
+    }
+}
+
+test "native-encodehost-preserves-codec-errors-and-does-not-publish-on-failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("encodehost")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let _rev: str = create_session(home, "s1")
+        let dir: str = session_dir(home, "s1")
+        let wav_bytes: Vec<u8> = mono_wav(48000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let id: str = digest(wav_bytes.view_of())
+        mkdir(std.path.join(dir, "assets"))
+        write_bytes(std.path.join(std.path.join(dir, "assets"), id), wav_bytes.view_of())
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/no/such/ffmpeg")
+            let bad_format: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"ogg\",\"ceilingDbtp\":-1}")))
+            assert txt(bad_format, "code") == "BAD_CODEC_OPTIONS"
+            assert txt(bad_format, "message") == "format must be 'aac' or 'mp3'"
+            assert_no_home(bad_format, home)
+            let bad_ceiling: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":30}")))
+            assert txt(bad_ceiling, "code") == "BAD_CODEC_OPTIONS"
+            assert txt(bad_ceiling, "message") == "ceilingDbtp must be a finite number between -120 and 24"
+            let bad_target: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1,\"targetLufs\":1}")))
+            assert txt(bad_target, "code") == "BAD_CODEC_OPTIONS"
+            assert txt(bad_target, "message") == "targetLufs must be a finite number between -70 and 0"
+            let bad_bitrate: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1,\"bitrateKbps\":513}")))
+            assert txt(bad_bitrate, "code") == "BAD_CODEC_OPTIONS"
+            assert txt(bad_bitrate, "message") == "bitrateKbps must be an integer between 8 and 512"
+            let unavailable: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+            assert txt(unavailable, "code") == "FFMPEG_UNAVAILABLE"
+            assert txt(unavailable, "message") == "No ffmpeg binary available for codec delivery verification"
+            assert !unavailable.encode().contains("/no/such")
+            assert_no_home(unavailable, home)
+            assert !exists(std.path.join(dir, "exports"))
+            assert !exists(std.path.join(dir, "production"))
+            let outside: str = std.path.join(home, "outside")
+            mkdir(outside)
+            symlink(outside, std.path.join(dir, "exports"))
+            let symlinked_exports: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"mp3\",\"ceilingDbtp\":-1}")))
+            assert txt(symlinked_exports, "code") == "SYMLINK"
+            assert txt(symlinked_exports, "message") == "export storage must not be a symbolic link"
+            assert_no_home(symlinked_exports, home)
+            let entries: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(outside)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.test.fail_msg("list failed: ${kind.message()}")
+                    Vec.new<std.sys.DirEntry>()
+                },
+            }
+            assert entries.len() == 0u64
+        }
+    }
+}
+
+test "native-encodehost-rejects-symlinked-assets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("encodehost")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let _rev: str = create_session(home, "s1")
+        let dir: str = session_dir(home, "s1")
+        let wav_bytes: Vec<u8> = mono_wav(48000u64, [0u16, 16384u16, 49152u16, 16384u16])
+        let id: str = digest(wav_bytes.view_of())
+        let outside_file: str = std.path.join(home, "outside.wav")
+        write_bytes(outside_file, wav_bytes.view_of())
+        mkdir(std.path.join(dir, "assets"))
+        symlink(outside_file, std.path.join(std.path.join(dir, "assets"), id))
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            std.sys.Env.Test.set("SOUNDLOOP_FFMPEG", "/no/such/ffmpeg")
+            let refused: std.json.Value = err(encodehost.call(home, json("{\"session\":\"s1\",\"audio\":\"${id}\",\"format\":\"aac\",\"ceilingDbtp\":-1}")))
+            assert txt(refused, "code") == "SYMLINK"
+            assert txt(refused, "message") == "audio asset must not be a symbolic link"
+            assert_no_home(refused, home)
+            assert !exists(std.path.join(dir, "exports"))
+            assert !exists(std.path.join(dir, "production"))
+        }
+    }
+}

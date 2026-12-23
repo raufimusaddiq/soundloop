@@ -1,0 +1,210 @@
+namespace encodehost
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn roots(home: str) -> Vec<errors.Root> needs { std.sys.Fs } {
+    let out: Vec<errors.Root> = Vec.new<errors.Root>()
+    if home.len() > 0u64 {
+        out.push(errors.root(home, "<home>"))
+        let resolved: str = try {
+            std.sys.Fs.resolve(home)?
+        } catch {
+            std.sys.IoError { .. } => home.clone(),
+        }
+        if resolved != home { out.push(errors.root(resolved, "<home>")) }
+    }
+    out
+}
+
+priv fn scrub(home: str, value: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    errors.scrub(value, roots(home))
+}
+
+priv fn err_value(home: str, reason: str) -> std.json.Value needs { std.sys.Fs } {
+    scrub(home, errors.project(reason, ""))
+}
+
+priv fn err_code(home: str, code: str, message: str) -> std.json.Value needs { std.sys.Fs } {
+    err_value(home, "${code}: ${message}")
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Option<std.json.Value> = .None
+            for i in 0..n {
+                if keys.get(i) == key { out = .Some(values.get(i).clone()) }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn check_keys(home: str, args: std.json.Value, allowed: [str]) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    match args {
+        .Object { keys, values } => {
+            let _ = values
+            let n: u64 = keys.len()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let ok: bool = loop (j: u64 = 0u64) {
+                    if j >= allowed.len() { break false }
+                    if allowed[j] == k { break true }
+                    continue(j + 1u64)
+                }
+                if !ok { return .Err(err_code(home, "UNKNOWN_ARGUMENT", "Invalid argument ${k}")) }
+            }
+            .Ok(())
+        },
+        _ => .Err(err_code(home, "BAD_ARGUMENTS", "Expected a JSON object")),
+    }
+}
+
+priv fn need_str(home: str, args: std.json.Value, key: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => .Err(err_code(home, "MISSING_ARGUMENT", "Missing ${key}")),
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")),
+        },
+    }
+}
+
+priv fn need_number(home: str, args: std.json.Value, key: str) -> Result<f64, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => .Err(err_code(home, "MISSING_ARGUMENT", "Missing ${key}")),
+        .Some(v) => match v.as_f64() {
+            .Some(x) => .Ok(x),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")),
+        },
+    }
+}
+
+priv fn safe_integer(x: f64) -> bool {
+    std.f64.is_finite(x) && std.f64.floor(x) == x && std.f64.abs(x) <= 9007199254740991.0
+}
+
+priv fn validate_args(home: str, args: std.json.Value) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    if !args.is_object() {
+        return .Err(err_code(home, "BAD_ARGUMENTS", "Expected a JSON object"));
+    }
+    let required: [str] = ["session", "audio", "format", "ceilingDbtp"]
+    for i in 0..required.len() {
+        if member(args, required[i]) is .None {
+            return .Err(err_code(home, "MISSING_ARGUMENT", "Missing ${required[i]}"));
+        }
+    }
+    check_keys(home, args, ["session", "audio", "format", "ceilingDbtp", "targetLufs", "bitrateKbps"])?;
+    let _ = need_str(home, args, "session")?;
+    let _ = need_str(home, args, "audio")?;
+    let _ = need_str(home, args, "format")?;
+    let _ = need_number(home, args, "ceilingDbtp")?;
+    match member(args, "targetLufs") {
+        .Some(v) => if v.as_f64().is_none() {
+            return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument targetLufs"));
+        },
+        .None => {},
+    }
+    match member(args, "bitrateKbps") {
+        .Some(v) => match v.as_f64() {
+            .Some(x) => if !safe_integer(x) {
+                return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument bitrateKbps"));
+            },
+            .None => return .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument bitrateKbps")),
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+priv fn session_dir(home: str, session: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match store.head(home, session) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let root: str = std.path.join(home, "sessions")
+    match paths.session_dir(root, session) {
+        .Ok(dir) => .Ok(dir),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn bad_audio(home: str, actual: str, field: str) -> std.json.Value needs { std.sys.Fs } {
+    let details = std.json.object()
+    let entity = std.json.object()
+    entity.push("kind", sval("argument"))
+    entity.push("id", sval(field))
+    details.push("entity", entity.finish())
+    details.push("expected", sval("64-character lowercase sha256 hex of a WAV export or asset"))
+    details.push("actual", sval(actual))
+    let suggestions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    suggestions.push(sval("Use the id returned by bounce, audition or contribution (not a path or file name)."))
+    details.push("suggestions", .List { items: suggestions })
+    scrub(home, errors.public_error("BAD_AUDIO_ID", "Expected audio digest", "", details.finish()))
+}
+
+priv fn tool_encode(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    validate_args(home, args)?;
+    let session: str = need_str(home, args, "session")?
+    let format: str = need_str(home, args, "format")?
+    let audio_id: str = need_str(home, args, "audio")?
+    let project_dir: str = session_dir(home, session)?
+    if !paths.valid_digest(audio_id) {
+        return .Err(bad_audio(home, audio_id, "audio"));
+    }
+    let audio = match libraries.read_audio(project_dir, audio_id) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(err_value(home, e)),
+    };
+    let (bytes, report): (Vec<u8>, std.json.Value) = match codec.encode_detailed(audio, args) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(scrub(home, e)),
+    };
+    if format != "aac" && format != "mp3" {
+        return .Err(err_code(home, "CODEC_ENCODE_FAILED", "Encoder returned unsupported format"));
+    }
+    let extension: str = match (report.get("extension") ?? std.json.Value.Null).as_str() {
+        .Some(raw) => if raw.len() > 0u64 && raw.byte(0u64) == '.' {
+            raw[1..raw.len()].clone()
+        } else {
+            raw.clone()
+        },
+        .None => "",
+    };
+    let expected_extension: str = if format == "aac" { "m4a" } else { "mp3" }
+    if extension != expected_extension {
+        return .Err(err_code(home, "CODEC_ENCODE_FAILED", "encode: unexpected output extension ${std.json.encode<str>(extension)}"));
+    }
+    let passed: bool = match (report.get("passed") ?? std.json.Value.Null).as_bool() {
+        .Some(v) => v,
+        .None => false,
+    }
+    if !passed {
+        return .Err(err_code(home, "CODEC_ENCODE_FAILED", "Encoder did not verify deliverable"));
+    }
+    if bytes.len() == 0u64 {
+        return .Err(err_code(home, "CODEC_ENCODE_FAILED", "encode: encoder returned no audio"));
+    }
+    let published: std.json.Value = match libraries.publish(project_dir, bytes.view_of(), extension) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    };
+    let out = std.json.object()
+    out.push("source", sval(audio_id))
+    out.push("id", published.get("id") ?? std.json.Value.Null)
+    out.push("name", published.get("name") ?? std.json.Value.Null)
+    out.push("size", std.json.Value.from_u64(bytes.len()))
+    out.push("report", report)
+    .Ok(out.finish())
+}
+
+pub fn call(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match tool_encode(home, args) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(scrub(home, e)),
+    }
+}
