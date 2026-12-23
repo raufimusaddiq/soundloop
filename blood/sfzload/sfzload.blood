@@ -1,0 +1,369 @@
+namespace sfzload
+
+priv const RESAMPLE_PHASES: u64 = 2048u64
+priv const RESAMPLE_HALF: u64 = 16u64
+priv const RESAMPLE_TAPS: u64 = 32u64
+priv const SAMPLE_BUDGET: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy)
+priv struct SampleInfo {
+    frames: u64,
+    scale: f64,
+}
+
+priv struct PreparedSample {
+    name: str,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+priv struct DecodedAudio {
+    source_rate: u64,
+    channels: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+priv fn blackman_harris(x: f64) -> f64 {
+    let t: f64 = std.f64.PI * (x + 1.0)
+    0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t)
+}
+
+priv fn resample_table(fc: f64) -> Vec<f32> {
+    let table: Vec<f32> = Vec.with_capacity<f32>((RESAMPLE_PHASES + 1u64) * RESAMPLE_TAPS)
+    let row: [f64; 32] = [0.0; 32]
+    for p in 0..=RESAMPLE_PHASES {
+        let frac: f64 = p.to_f64() / RESAMPLE_PHASES.to_f64()
+        let sum: f64 = 0.0
+        for k in 0..RESAMPLE_TAPS {
+            let d: f64 = k.to_f64() + 1.0 - RESAMPLE_HALF.to_f64() - frac
+            let a: f64 = std.f64.PI * fc * d
+            let sinc: f64 = if std.f64.abs(d) < 1e-12 { 1.0 } else { std.f64.sin(a) / a }
+            let w: f64 = sinc * fc * blackman_harris(d / RESAMPLE_HALF.to_f64())
+            row[k] = w
+            sum += w
+        }
+        for k in 0..RESAMPLE_TAPS {
+            table.push((row[k] / sum).to_f32())
+        }
+    }
+    table
+}
+
+priv fn resample_channel(move x: Vec<f32>, table: [f32], from: u64, to: u64) -> Vec<f32> {
+    if from == to { return x }
+    let n_f: f64 = std.f64.floor(x.len().to_f64() * to.to_f64() / from.to_f64())
+    let n: u64 = n_f.to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for j in 0..n {
+        let t: f64 = j.to_f64() * from.to_f64() / to.to_f64()
+        let i0: u64 = std.f64.floor(t).to_u64()
+        let frac: f64 = t - i0.to_f64()
+        let phase: u64 = std.f64.round(frac * RESAMPLE_PHASES.to_f64()).to_u64()
+        let base: u64 = phase * RESAMPLE_TAPS
+        let s: f64 = 0.0
+        for k in 0..RESAMPLE_TAPS {
+            let idx: i64 = i0.to_i64() + k.to_i64() + 1i64 - RESAMPLE_HALF.to_i64()
+            if idx >= 0i64 && idx.to_u64() < x.len() {
+                s += x[idx.to_u64()].to_f64() * table[base + k].to_f64()
+            }
+        }
+        out.push(s.to_f32())
+    }
+    out
+}
+
+priv fn resample_pair(move left: Vec<f32>, move right: Vec<f32>, from: u64, to: u64) -> (Vec<f32>, Vec<f32>) {
+    if from == to { return (left, right) }
+    let fc: f64 = std.f64.min(1.0, to.to_f64() / from.to_f64()) * 0.95
+    let table: Vec<f32> = resample_table(fc)
+    let l2: Vec<f32> = resample_channel(move left, table.view_of(), from, to)
+    let r2: Vec<f32> = if right.len() > 0 { resample_channel(move right, table.view_of(), from, to) } else { Vec.new<f32>() }
+    (l2, r2)
+}
+
+priv fn valid_channels(left: Vec<f32>, right: Vec<f32>) -> bool {
+    if left.len() == 0 { return false }
+    if right.len() > 0 && right.len() != left.len() { return false }
+    for i in 0..left.len() {
+        if !std.f32.is_finite(left[i]) { return false }
+    }
+    for i in 0..right.len() {
+        if !std.f32.is_finite(right[i]) { return false }
+    }
+    true
+}
+
+priv fn flac_channels(data: [u8]) -> u64 {
+    if data.len() >= 21u8.to_u64() && (data[4] & 0x7fu8) == 0u8 {
+        return ((data[20].to_u64() >> 1u64) & 7u64) + 1u64
+    }
+    2u64
+}
+
+priv fn decode_audio(name: str, bytes: [u8]) -> Result<DecodedAudio, str> {
+    if bytes.len() < 4u64 {
+        return .Err("sfzload: sample ${name}: unsupported audio container (expected WAV or FLAC)")
+    }
+    if bytes[0] == 102u8 && bytes[1] == 76u8 && bytes[2] == 97u8 && bytes[3] == 67u8 {
+        let source_rate: u64 = match flacdecode.sample_rate(bytes) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("sfzload: sample ${name}: ${e}"),
+        }
+        let block: signal.Block = match flacdecode.decode(bytes) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("sfzload: sample ${name}: ${e}"),
+        }
+        let ch: u64 = flac_channels(bytes)
+        let left: Vec<f32> = block.left
+        let right: Vec<f32> = if ch == 1u64 { Vec.new<f32>() } else { block.right }
+        if !valid_channels(left, right) {
+            return .Err("sfzload: sample ${name}: invalid audio channels")
+        }
+        if source_rate < 1u64 {
+            return .Err("sfzload: sample ${name}: invalid sample rate")
+        }
+        return .Ok(DecodedAudio { source_rate: source_rate, channels: if ch < 2u64 { 1u64 } else { 2u64 }, left: left, right: right })
+    }
+    if bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8 {
+        let audio: wav.Audio = match wav.decode(bytes) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("sfzload: sample ${name}: ${e}"),
+        }
+        let source_rate: u64 = audio.rate
+        let channels: Vec<Vec<f32>> = audio.channels
+        let nch: u64 = channels.len()
+        if nch == 0u64 {
+            return .Err("sfzload: sample ${name}: no audio channels")
+        }
+        let left: Vec<f32> = match std.Vec.try_remove(mut channels, 0) {
+            .Some(v) => v,
+            .None => return .Err("sfzload: sample ${name}: no audio channels"),
+        }
+        let right: Vec<f32> = if nch > 1u64 {
+            match std.Vec.try_remove(mut channels, 0) {
+                .Some(v) => v,
+                .None => Vec.new<f32>(),
+            }
+        } else {
+            Vec.new<f32>()
+        }
+        if !valid_channels(left, right) {
+            return .Err("sfzload: sample ${name}: invalid audio channels")
+        }
+        if source_rate < 1u64 {
+            return .Err("sfzload: sample ${name}: invalid sample rate")
+        }
+        return .Ok(DecodedAudio { source_rate: source_rate, channels: if nch < 2u64 { 1u64 } else { 2u64 }, left: left, right: right })
+    }
+    .Err("sfzload: sample ${name}: unsupported audio container (expected WAV or FLAC)")
+}
+
+priv fn key_opt(v: Option<u64>) -> Option<u8> {
+    match v {
+        .Some(x) => .Some(x.to_u8()),
+        .None => .None,
+    }
+}
+
+priv fn loop_code(m: sfz.LoopMode) -> u8 {
+    match m {
+        .NoLoop => 0u8,
+        .OneShot => 1u8,
+        .LoopContinuous => 2u8,
+        .LoopSustain => 3u8,
+    }
+}
+
+priv fn scale_frame(v: u64, scale: f64) -> u64 {
+    std.f64.round(v.to_f64() * scale).to_u64()
+}
+
+priv fn convert_region(move r: sfz.Region, index: u64, info: SampleInfo) -> Result<sampler.Region, str> {
+    if r.cutoff is .Some(_) {
+        return .Err("sfzload: region ${index} cutoff filter is not supported")
+    }
+    let len: u64 = info.frames
+    let scale: f64 = info.scale
+    let offset_f: u64 = std.num.min<u64>(scale_frame(r.offset, scale), len - 1u64)
+    let end_f: u64 = match r.end {
+        .Some(v) => std.num.max<u64>(offset_f + 1u64, std.num.min<u64>(len, scale_frame(v, scale) + 1u64)),
+        .None => len,
+    }
+    let loop_start_f: u64 = match r.loop_start {
+        .Some(v) => std.num.max<u64>(offset_f, std.num.min<u64>(end_f - 1u64, scale_frame(v, scale))),
+        .None => offset_f,
+    }
+    let loop_end_f: u64 = match r.loop_end {
+        .Some(v) => std.num.max<u64>(loop_start_f + 1u64, std.num.min<u64>(end_f, scale_frame(v, scale) + 1u64)),
+        .None => end_f,
+    }
+    let end_field: Option<u64> = match r.end {
+        .Some(_) => .Some(end_f - 1u64),
+        .None => .None,
+    }
+    let loop_start_field: Option<u64> = match r.loop_start {
+        .Some(_) => .Some(loop_start_f),
+        .None => .None,
+    }
+    let loop_end_field: Option<u64> = match r.loop_end {
+        .Some(_) => .Some(loop_end_f - 1u64),
+        .None => .None,
+    }
+    let sample_name: str = r.sample
+    let sw_label: str = match r.sw_label {
+        .Some(s) => s,
+        .None => "",
+    }
+    .Ok(sampler.Region {
+        sample: sample_name,
+        lokey: r.lokey.to_u8(),
+        hikey: r.hikey.to_u8(),
+        lovel: r.lovel.to_u8(),
+        hivel: r.hivel.to_u8(),
+        keycenter: r.keycenter.to_u8(),
+        keytrack: r.keytrack,
+        tune: r.tune,
+        transpose: r.transpose,
+        volume_db: r.volume_db,
+        pan: r.pan,
+        amp_veltrack: r.amp_veltrack,
+        xfin_lokey: key_opt(r.xfin_lokey),
+        xfin_hikey: key_opt(r.xfin_hikey),
+        xfout_lokey: key_opt(r.xfout_lokey),
+        xfout_hikey: key_opt(r.xfout_hikey),
+        xfin_lovel: key_opt(r.xfin_lovel),
+        xfin_hivel: key_opt(r.xfin_hivel),
+        xfout_lovel: key_opt(r.xfout_lovel),
+        xfout_hivel: key_opt(r.xfout_hivel),
+        xf_gain: match r.xf_curve { .Gain => true, .Power => false },
+        seq_length: r.seq_length,
+        seq_position: r.seq_position,
+        release_trigger: match r.trigger { .Release => true, .Attack => false },
+        group: r.group,
+        off_by: r.off_by,
+        off_time: r.off_time,
+        sw_lokey: key_opt(r.sw_lokey),
+        sw_hikey: key_opt(r.sw_hikey),
+        sw_last: key_opt(r.sw_last),
+        sw_default: key_opt(r.sw_default),
+        sw_label: sw_label,
+        offset: offset_f,
+        end: end_field,
+        loop_mode: loop_code(r.loop_mode),
+        loop_start: loop_start_field,
+        loop_end: loop_end_field,
+        ampeg: sampler.Ampeg {
+            delay: r.ampeg.delay,
+            attack: r.ampeg.attack,
+            hold: r.ampeg.hold,
+            decay: r.ampeg.decay,
+            sustain: r.ampeg.sustain,
+            release: r.ampeg.release,
+        },
+        rt_decay: r.rt_decay,
+    })
+}
+
+pub fn load_bytes(mut device: sampler.Device, source: str, files: std.Map<str, Vec<u8>>, rate: u64) -> Result<(), str> {
+    if rate < 1u64 || rate > 384000u64 {
+        return .Err("sfzload: rate must be between 1 and 384000")
+    }
+    let inst: sfz.Instrument = match sfz.parse(source) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let prepared: Vec<PreparedSample> = Vec.with_capacity<PreparedSample>(inst.regions.len())
+    let infos: std.Map<str, SampleInfo> = std.Map.new<str, SampleInfo>()
+    let regions: Vec<sampler.Region> = Vec.with_capacity<sampler.Region>(inst.regions.len())
+    let remaining: u64 = SAMPLE_BUDGET
+    for i in 0..inst.regions.len() {
+        let r: sfz.Region = inst.regions[i].clone()
+        let name: str = r.sample.clone()
+        if !infos.contains_str(name) {
+            let bytes: Vec<u8> = match files.lookup_str(name) {
+                .Some(v) => v,
+                .None => {
+                    if name.starts_with("gen/") {
+                        return .Err("sfzload: generated sample ${name} is not supported")
+                    }
+                    return .Err("sfzload: missing sample ${name}")
+                },
+            }
+            let decoded: DecodedAudio = decode_audio(name, bytes.view_of())?
+            let rate_f: f64 = rate.to_f64()
+            let src_f: f64 = decoded.source_rate.to_f64()
+            let frames_f: f64 = std.f64.floor(decoded.left.len().to_f64() * rate_f / src_f)
+            if !std.f64.is_finite(frames_f) || frames_f < 1.0 || frames_f > 9007199254740991.0 {
+                return .Err("sfzload: invalid sample duration for ${name}")
+            }
+            let frames: u64 = frames_f.to_u64()
+            let ch: u64 = if decoded.channels > 1u64 { 2u64 } else { 1u64 }
+            if frames > remaining / ch {
+                return .Err("sfzload: converted samples exceed 256 MiB")
+            }
+            remaining -= frames * ch
+            let scale: f64 = rate_f / src_f
+            let pair: (Vec<f32>, Vec<f32>) = resample_pair(move decoded.left, move decoded.right, decoded.source_rate, rate)
+            let left: Vec<f32> = pair.0
+            let right: Vec<f32> = pair.1
+            if left.len() == 0u64 {
+                return .Err("sfzload: invalid sample duration for ${name}")
+            }
+            let frames2: u64 = left.len()
+            prepared.push(PreparedSample { name: name.clone(), left: left, right: right })
+            infos.insert(name.clone(), SampleInfo { frames: frames2, scale: scale })
+        }
+        let info: SampleInfo = match infos.lookup_str(name) {
+            .Some(v) => v,
+            .None => return .Err("sfzload: missing sample ${name}"),
+        }
+        let converted: sampler.Region = convert_region(move r, i, info)?
+        regions.push(converted)
+    }
+    while prepared.len() > 0u64 {
+        let item: PreparedSample = match std.Vec.try_remove(mut prepared, 0) {
+            .Some(v) => v,
+            .None => break,
+        }
+        match sampler.add_sample(mut device, item.name, move item.left, move item.right, rate) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("sfzload: ${e}"),
+        }
+    }
+    match sampler.set_regions(mut device, move regions) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("sfzload: ${e}"),
+    }
+}
+
+pub fn load(mut device: sampler.Device, source: str, files: std.json.Value, rate: u64) -> Result<(), str> {
+    let map: std.Map<str, Vec<u8>> = match files {
+        .Null => std.Map.new<str, Vec<u8>>(),
+        .Object { keys, values } => {
+            let out: std.Map<str, Vec<u8>> = std.Map.new<str, Vec<u8>>()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let remaining = SAMPLE_BUDGET * 4
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let v: std.json.Value = values.get(i).clone()
+                let s: str = match v {
+                    .Str { value } => value,
+                    _ => return .Err("sfzload: files.${k} must be base64"),
+                }
+                if s.len() > (remaining + 2) / 3 * 4 { return .Err("sfzload: files exceed 256 MiB") }
+                let bytes: Vec<u8> = try {
+                    std.enc.base64_decode_vec_with(s, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
+                } catch {
+                    std.Malformed { .. } => return .Err("sfzload: files.${k} is not valid base64"),
+                }
+                if bytes.len() > remaining { return .Err("sfzload: files exceed 256 MiB") }
+                remaining -= bytes.len()
+                out.insert(k, bytes)
+            }
+            out
+        },
+        _ => return .Err("sfzload: files must be an object"),
+    }
+    load_bytes(mut device, source, map, rate)
+}

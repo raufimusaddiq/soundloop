@@ -1,0 +1,55 @@
+namespace sfzload
+
+priv fn fixture() -> sampler.Device {
+    let params = std.json.Value.parse(r#"{"quality":"hermite","outGainDb":0,"roomMicDb":-60,"width":1,"velCurve":1,"maxVoices":4}"#) ?? .Null
+    match sampler.open("stock.multisampler", params, 48000) {
+        .Ok(device) => device,
+        .Err(_) => assert false,
+    }
+}
+
+priv fn sample_bytes(rate: u64) -> Vec<u8> {
+    let channels: Vec<Vec<f32>> = [[0.0, 0.25, 0.5, 0.75, 0.5, 0.25, 0.0, 0.0]]
+    match wav.encode(wav.Audio { rate, channels }, "float32") {
+        .Ok(bytes) => bytes,
+        .Err(_) => assert false,
+    }
+}
+
+priv fn strike(mut device: sampler.Device, pitch: u8) -> signal.Block {
+    let block = signal.silence(8)
+    let context = signal.Context { notes: [signal.Note { offset: 0, pitch, velocity: 127, duration: 7 }] }
+    assert sampler.process(mut device, mut block, context).is_ok()
+    block
+}
+
+test "native-sfz-instrument-loads-and-resolves-note-regions" {
+    let device = fixture()
+    let samples: Map<str, Vec<u8>> = Map.new()
+    samples.insert("one.wav", sample_bytes(48000))
+    let source = "<region> sample=one.wav key=60 ampeg_attack=0 ampeg_release=0\n<region> sample=one.wav key=72 ampeg_attack=0 ampeg_release=0"
+    if load_bytes(mut device, source, samples, 48000) is .Err(reason) { std.test.fail_msg(reason) }
+    let missed = strike(mut device, 68)
+    for value in missed.left { assert value == 0.0 }
+    let active = strike(mut device, 60)
+    assert active.left[0] == 0.0 && active.left[3] == 0.75 * 5.0 / 64.0
+    assert active.left == active.right
+    assert strike(mut device, 72).left[2] == 0.5 * 6.0 / 64.0
+}
+
+test "native-sfz-base64-resampling-and-failed-load-preserve-voice" {
+    let device = fixture()
+    let bytes = sample_bytes(24000)
+    let mapping = std.json.object()
+    mapping.push("one.wav", .Str { value: std.enc.base64_str(bytes.view_of(), .Standard) })
+    let files = mapping.finish()
+    let source = "<region> sample=one.wav key=60 ampeg_attack=0 ampeg_release=0"
+    if load(mut device, source, files, 48000) is .Err(reason) { std.test.fail_msg(reason) }
+    assert load(mut device, "$source\n<region> sample=missing.wav key=72", files, 48000).is_err()
+    assert load(mut device, source, files, 0).is_err()
+    assert load(mut device, source, files, 384001).is_err()
+    assert load(mut device, source, std.json.Value.parse(r#"{"one.wav":"???"}"#)?, 48000).is_err()
+    let active = strike(mut device, 60)
+    assert signal.first_invalid(active).is_none()
+    assert std.f64.abs(active.left[6].to_f64() - 0.7387121915817261 * 10.0 / 64.0) < 1e-7
+}
