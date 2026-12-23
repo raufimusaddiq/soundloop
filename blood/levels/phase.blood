@@ -1,0 +1,91 @@
+namespace levels
+
+priv struct FilterMemory {
+    x1: f64 = 0.0
+    x2: f64 = 0.0
+    y1: f64 = 0.0
+    y2: f64 = 0.0
+}
+
+priv struct BandPower {
+    a: f64 = 0.0
+    b: f64 = 0.0
+    product: f64 = 0.0
+    sum: f64 = 0.0
+}
+
+priv fn low(mut memory: FilterMemory, sample: f64, b: f64, a1: f64, a2: f64) -> f64 {
+    let y = b * (sample + 2.0 * memory.x1 + memory.x2) - a1 * memory.y1 - a2 * memory.y2
+    memory.x2 = memory.x1
+    memory.x1 = sample
+    memory.y2 = memory.y1
+    memory.y1 = y
+    y.to_f32().to_f64()
+}
+
+priv fn measure(mut power: BandPower, a: f64, b: f64) {
+    power.a += a * a
+    power.b += b * b
+    power.product += a * b
+    power.sum += (a + b) * (a + b)
+}
+
+priv fn hundredth(value: f64) -> std.json.Value {
+    std.json.Value.from_f64(std.f64.floor(value * 100.0 + 0.5) / 100.0)
+}
+
+priv fn report_level(power: f64) -> std.json.Value {
+    if power < 3.552713678800501e-15 { return .Null }
+    hundredth(10.0 * std.f64.log10(power))
+}
+
+priv fn report_power(power: BandPower, count: u64) -> std.json.Value {
+    let n = count.to_f64()
+    let both = power.a / n > 1e-8 && power.b / n > 1e-8
+    let out = std.json.object()
+    out.push("aDbfs", report_level(power.a / n))
+    out.push("bDbfs", report_level(power.b / n))
+    out.push("sumDbfs", report_level(power.sum / n))
+    out.push("correlation", if both { hundredth(power.product / std.f64.sqrt(power.a * power.b)) } else { .Null })
+    out.push("interactionDb", if both && power.sum > 0.0 { hundredth(10.0 * std.f64.log10(power.sum / (power.a + power.b))) } else { .Null })
+    out.push("cancellation", if both { .Bool { value: power.sum < 0.5 * (power.a + power.b) } } else { .Null })
+    out.finish()
+}
+
+pub fn phase(a: [Vec<f32>], b: [Vec<f32>], rate: u64, at: u64) -> Result<std.json.Value, str> {
+    if rate < 8000 || rate > 192000 || a.len() < 1 || a.len() > 2 || a.len() != b.len() {
+        return .Err("Phase comparison requires aligned mono or stereo tracks at 8-192 kHz")
+    }
+    let frames = a[0].len()
+    if at > frames { return .Err("Onset must be inside the aligned audio window") }
+    let size = (rate + 5) / 10
+    let omega = 2.0 * std.f64.PI * 120.0 / rate.to_f64()
+    let cosine = std.f64.cos(omega)
+    let alpha = std.f64.sin(omega) / std.f64.sqrt(2.0)
+    let gain = (1.0 - cosine) / (2.0 * (1.0 + alpha))
+    let a1 = -2.0 * cosine / (1.0 + alpha)
+    let a2 = (1.0 - alpha) / (1.0 + alpha)
+    let before = BandPower {}
+    let onset = BandPower {}
+    for ch in 0..a.len() {
+        if frames != a[ch].len() || frames != b[ch].len() { return .Err("Phase comparison requires equal frame counts") }
+        let left = FilterMemory {}
+        let right = FilterMemory {}
+        for i in 0..std.num.min(frames, at + size) {
+            let x = low(mut left, a[ch][i].to_f64(), gain, a1, a2)
+            let y = low(mut right, b[ch][i].to_f64(), gain, a1, a2)
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .Err("Non-finite low-band sample at frame $i") }
+            if i >= at { measure(mut onset, x, y) }
+            else if i + size >= at { measure(mut before, x, y) }
+        }
+    }
+    let count = a.len() * size
+    let result = std.json.object()
+    result.push("before", if at < size { .Null } else { report_power(before, count) })
+    result.push("onset", if frames - at < size { .Null } else { report_power(onset, count) })
+    result.push("lowPassHz", std.json.Value.from_u64(120))
+    result.push("windowMs", std.json.Value.from_u64(100))
+    result.push("levelFloorDbfs", std.json.Value.from_f64(-144.49))
+    result.push("method", .Str { value: "Aligned post-fader taps. Negative interaction means destructive summation; cancellation flags >3 dB loss. Check before levels for tails. Null means insufficient signal/context, digital zero or an RMS level below the -144.49 dBFS reporting floor (levelFloorDbfs); a null level is not reported, not proof of silence." })
+    .Ok(result.finish())
+}
