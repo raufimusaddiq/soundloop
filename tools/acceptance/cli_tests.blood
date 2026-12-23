@@ -254,3 +254,76 @@ test "native-script-authority-retry-and-rejection" {
         assert listing.at(0)?.encode() == session
     }
 }
+
+priv fn compare_samples(name: str, bytes: [u8], channel: u64, reference: [u8], limit: f64) needs { std.test.Asserts } {
+    let frames = reference.len() / 4
+    assert frames > 0
+    assert bytes.len() == 44 + frames * 8
+    let first = frames
+    let peak = 0.0
+    let sum = 0.0
+    for i in 0..frames {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(bytes, 44 + i * 8 + channel * 4))
+        let expected = std.f32.from_bits(std.bytes.load_u32_le(reference, i * 4))
+        assert std.f32.is_finite(sample) && std.f32.is_finite(expected)
+        let delta = std.f64.abs(sample.to_f64() - expected.to_f64())
+        if delta != 0.0 && first == frames { first = i }
+        if delta > peak { peak = delta }
+        sum += delta * delta
+    }
+    if peak > limit {
+        let rms = std.f64.sqrt(sum / frames.to_f64())
+        std.test.fail_msg("$name channel=$channel first=$first peak=$peak rms=$rms limit=$limit")
+    }
+}
+
+test "native-render-reference-stereo-seek-expression-automation-and-tap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/render.json")?)?
+        let rows = data.get("rows")?
+        assert rows.len() == 6
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let name = row.get("name")?.as_str() ?? ""
+            let created = run(home, ["create", "return ${row.get("score")?.encode()}"])?
+            let session = created.get("session")?
+            let revision = row.get("revision")?
+            assert created.get("revision")? == revision
+            let args = with_session(row.get("args")?, session)
+            let plan = run(home, ["plan", args.clone()])?
+            let expected = row.get("plan")?
+            for key in ["revision", "fromFrame", "untilFrame", "frames", "blockFrames", "sampleRate", "tap", "latencyFrames"] {
+                std.test.assert_eq("$name plan.$key", plan.get(key)?.encode(), expected.get(key)?.encode())
+            }
+            let bounce = run(home, ["bounce", "{\"verifyCache\":true,${args[1..args.len()]}"])?
+            let id = bounce.get("id")?.as_str() ?? ""
+            assert id.len() == 64
+            assert bounce.get("revision")? == revision && bounce.get("frames")? == plan.get("frames")?
+            let verified = bounce.get("verification")?
+            assert verified.get("identical")?.as_bool() == .Some(true)
+            assert verified.get("warmId")?.as_str() == .Some(id.clone()) && verified.get("coldId")?.as_str() == .Some(id.clone())
+            let s = session.as_str() ?? ""
+            let path = std.path.join(home, "sessions/$s/exports/$id.wav")
+            let wave = std.sys.Fs.read(path)?
+            assert std.enc.hex_32(std.crypto.sha256(wave.view_of())) == id
+            let frames = plan.get("frames")?.as_u64() ?? 0
+            assert wave.len() == 44 + frames * 8
+            assert std.bytes.load_u32_le(wave.view_of(), 24) == 48000
+            assert std.bytes.load_u16_le(wave.view_of(), 20) == 3
+            assert std.bytes.load_u16_le(wave.view_of(), 22) == 2
+            let ts = row.get("ts")?
+            let wasm = row.get("wasm")?
+            assert ts.get("id")? == wasm.get("id")?
+            let limit = if name == "kick" { 0.0 } else { 0.000001 }
+            for ch in 0..2 {
+                let text = ts.get("pcm")?.at(ch)?.as_str() ?? ""
+                let bytes = std.enc.base64_decode_vec(text, .Standard)?
+                assert bytes.len() == frames * 4
+                compare_samples(name, wave.view_of(), ch, bytes.view_of(), limit)
+            }
+        }
+    }
+}
