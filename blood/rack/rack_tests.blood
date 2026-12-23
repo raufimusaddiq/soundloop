@@ -394,3 +394,12 @@ test "native-rack-sample-accurate-spacefx-events" {
     let bad = signal.Context { events: [signal.Automation { offset: 0, parameter: "bogus", value: 1.0 }] }
     assert process(mut a, mut signal.silence(4), bad).is_err()
 }
+
+test "native-rack-schedule-choke-delegates-to-multisampler" {
+    let d = open_ok("stock.multisampler", "{}", 48000)
+    assert add_sample(mut d, "tone", mono([0.5f32, 0.5, 0.5, 0.5]), [], 48000).is_ok()
+    assert schedule_choke(mut d, 4, 1).is_ok()
+    assert schedule_choke(mut d, 4, 0).is_err()
+    let g = open_ok("stock.gain", "{}", 48000)
+    assert schedule_choke(mut g, 4, 1).is_err()
+}

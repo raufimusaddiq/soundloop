@@ -1073,15 +1073,37 @@ priv fn validate_notes(ctx: signal.Context) -> Result<(), str> {
     .Ok(())
 }
 
-priv fn validate_events(ctx: signal.Context) -> Result<(), str> {
+priv fn controller_event(name: str) -> bool {
+    name == "pitchBend" || name == "expression" || name == "cc11" || name == "cc64" || name == "sustain" ||
+        name == "cc1" || name == "modWheel" || name == "choke"
+}
+
+priv fn sampler_event(name: str) -> bool {
+    name == "tuningSt" || name == "rootPitch" || name == "attackMs" || name == "releaseMs" ||
+        name == "chokeGroup" || name == "startMs" || name == "endMs" || name == "loop" ||
+        name == "loopStartMs" || name == "reverse" || name == "gainDb" || name == "velocityCurve" ||
+        name == "maxVoices"
+}
+
+priv fn ms_event(name: str) -> bool {
+    name == "velCurve" || name == "releaseVolDb" || name == "roomMicDb" || name == "width" ||
+        name == "outputGainDb" || name == "quality" || name == "maxVoices"
+}
+
+priv fn event_supported(kind: u8, name: str) -> bool {
+    if controller_event(name) { return true }
+    if kind == KIND_SAMPLER { return sampler_event(name) }
+    ms_event(name)
+}
+
+priv fn validate_events(kind: u8, ctx: signal.Context) -> Result<(), str> {
     for i in 0..ctx.events.len() {
         let eopt = ctx.events.get_view(i)
         let .Some(e) = eopt else { continue }
         if !std.f64.is_finite(e.value) {
             return .Err("sampler.process: automation value must be finite")
         }
-        if e.parameter == "pitchBend" || e.parameter == "expression" || e.parameter == "gainDb" || e.parameter == "choke" || e.parameter == "chokeGroup" || e.parameter == "cc11" || e.parameter == "cc64" || e.parameter == "sustain" || e.parameter == "cc1" || e.parameter == "modWheel" {
-        } else {
+        if !event_supported(kind, e.parameter) {
             return .Err("sampler.process: unsupported automation parameter ${e.parameter}")
         }
     }
@@ -1914,12 +1936,96 @@ priv fn release_note(mut d: Device, note_id: u64, pitch: u8, vel: u8, start_abs:
 }
 
 
+priv fn ev_bool(v: f64) -> bool {
+    v != 0.0
+}
+
+priv fn voice_cap(v: f64) -> u64 {
+    clamp(js_round(v), 1.0, 256.0).to_u64()
+}
+
+priv fn apply_event(mut d: Device, name: str, value: f64) {
+    if name == "gainDb" {
+        if d.kind == KIND_SAMPLER {
+            d.gain = signal.db(clamp(value, -24.0, 24.0))
+        } else {
+            d.out_gain = signal.db(clamp(value, -24.0, 24.0))
+        }
+        return
+    }
+    if d.kind == KIND_SAMPLER {
+        if name == "tuningSt" {
+            d.tuning_st = clamp(value, -24.0, 24.0)
+        } else if name == "rootPitch" {
+            d.root_pitch = clamp(value, 0.0, 127.0)
+        } else if name == "attackMs" {
+            d.attack_frames = (clamp(value, 0.0, 1000.0) * d.rate.to_f64()) / 1000.0
+        } else if name == "releaseMs" {
+            d.release_frames = (clamp(value, 0.0, 10000.0) * d.rate.to_f64()) / 1000.0
+        } else if name == "chokeGroup" {
+            d.choke_group = clamp(js_round(value), 0.0, 127.0).to_u64()
+        } else if name == "startMs" {
+            d.start_ms = clamp(value, 0.0, 600000.0)
+        } else if name == "endMs" {
+            d.end_ms = clamp(value, 0.0, 600000.0)
+        } else if name == "loopStartMs" {
+            d.loop_start_ms = clamp(value, 0.0, 600000.0)
+        } else if name == "loop" {
+            d.loop_on = ev_bool(value)
+        } else if name == "reverse" {
+            d.reverse = ev_bool(value)
+        } else if name == "velocityCurve" {
+            d.vel_curve = clamp(value, 0.1, 4.0)
+        } else if name == "maxVoices" {
+            d.max_voices = voice_cap(value)
+        }
+        return
+    }
+    if name == "velCurve" {
+        d.ms_vel_curve = clamp(value, 0.1, 4.0)
+    } else if name == "releaseVolDb" {
+        d.release_vol_db = clamp(value, -48.0, 12.0)
+    } else if name == "roomMicDb" {
+        let db = clamp(value, -60.0, 0.0)
+        d.room_mic_gain = if db <= -59.9 { 0.0 } else { signal.db(db) }
+    } else if name == "width" {
+        d.width = clamp(value, 0.0, 2.0)
+    } else if name == "outputGainDb" {
+        d.out_gain = signal.db(clamp(value, -24.0, 24.0))
+    } else if name == "maxVoices" {
+        d.max_voices = voice_cap(value)
+    } else if name == "quality" {
+        d.quality_sinc = js_round(value) >= 1.0
+        if d.quality_sinc && d.sinc_table.len() == 0 {
+            d.sinc_table = [0.0f32 for _ in 0..(SINC_ROW * 33u64)]
+        }
+    }
+}
+
+priv fn is_param_event(kind: u8, name: str) -> bool {
+    if controller_event(name) { return false }
+    event_supported(kind, name)
+}
+
+priv fn apply_param_events_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
+    for k in 0..ctx.events.len() {
+        let eopt = ctx.events.get_view(k)
+        let .Some(e) = eopt else { continue }
+        let off = if e.offset >= n { n - 1 } else { e.offset }
+        if off != i { continue }
+        if is_param_event(d.kind, e.parameter) {
+            apply_event(mut d, e.parameter, e.value)
+        }
+    }
+}
+
 priv fn apply_events_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
     for k in 0..ctx.events.len() {
         let eopt = ctx.events.get_view(k)
         let .Some(e) = eopt else { continue }
         let off = if e.offset >= n { n - 1 } else { e.offset }
         if off != i { continue }
+        if is_param_event(d.kind, e.parameter) { continue }
         if e.parameter == "pitchBend" {
             if d.kind == KIND_MULTISAMPLER {
                 d.bend_semi = clamp(e.value, -12.0, 12.0)
@@ -1948,12 +2054,6 @@ priv fn apply_events_at(mut d: Device, ctx: signal.Context, i: u64, n: u64) {
                     d.held.clear()
                 }
                 d.pedal = down
-            }
-        } else if e.parameter == "gainDb" {
-            if d.kind == KIND_SAMPLER {
-                d.gain = signal.db(clamp(e.value, -24.0, 24.0))
-            } else {
-                d.out_gain = signal.db(clamp(e.value, -24.0, 24.0))
             }
         } else if e.parameter == "choke" || e.parameter == "chokeGroup" {
             if d.kind == KIND_MULTISAMPLER {
@@ -2020,6 +2120,7 @@ priv fn process_sampler(mut d: Device, mut block: signal.Block, ctx: signal.Cont
     let n = block.left.len()
     if n == 0 { return .Ok(()) }
     for i in 0..n {
+        apply_param_events_at(mut d, ctx, i, n)
         for k in 0..ctx.notes.len() {
             let nopt = ctx.notes.get_view(k)
             let .Some(nt) = nopt else { continue }
@@ -2306,6 +2407,7 @@ priv fn process_multisampler(mut d: Device, mut block: signal.Block, ctx: signal
     }
     for i in 0..n {
         let abs = d.frame + i
+        apply_param_events_at(mut d, ctx, i, n)
         loop {
             let found: i64 = -1
             let min_note: u64 = 0
@@ -2394,7 +2496,7 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
         return .Err("sampler.process: stereo block channels differ in length")
     }
     validate_notes(ctx)?
-    validate_events(ctx)?
+    validate_events(d.kind, ctx)?
     if d.kind == KIND_SAMPLER {
         return process_sampler(mut d, mut block, ctx)
     }

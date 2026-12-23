@@ -263,3 +263,36 @@ test "native-memory-guard-covers-inputs" {
     let ir_mem = render_err("{}", near, "{\"ir\":{\"d\":{\"left\":[1.0]}}}")
     assert ir_mem.contains("RENDER_MEMORY")
 }
+
+priv fn choke_score(closed_pitch: u64) -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"pa\",\"length\":3840,\"notes\":[{\"id\":\"na\",\"at\":0,\"duration\":96,\"pitch\":46,\"velocity\":127}]},{\"id\":\"pb\",\"length\":3840,\"notes\":[{\"id\":\"nb\",\"at\":24,\"duration\":24,\"pitch\":${closed_pitch},\"velocity\":100}]}],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[{\"pattern\":\"pa\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[{\"pattern\":\"pb\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"oh\",\"type\":\"stock.multisampler\",\"params\":{}},{\"id\":\"ch\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"ca\",\"owner\":\"a\",\"order\":[\"oh\"]},{\"id\":\"cb\",\"owner\":\"b\",\"order\":[\"ch\"]}]}"
+}
+
+test "native-multisampler-cross-track-choke-bus-timing" {
+    let args = "{\"samples\":{\"oh\":{\"name\":\"oh\",\"left\":[0.5,0.5,0.5,0.5],\"regions\":[{\"sample\":\"oh\",\"lokey\":46,\"hikey\":46,\"offBy\":1,\"offTime\":0.001,\"loopMode\":\"loop_continuous\",\"loopStart\":1,\"loopEnd\":3}]},\"ch\":{\"name\":\"ch\",\"left\":[0.0,0.0,0.0,0.0],\"regions\":[{\"sample\":\"ch\",\"lokey\":42,\"hikey\":42,\"group\":1,\"loopMode\":\"loop_continuous\",\"loopStart\":0,\"loopEnd\":3}]}}}"
+    let out = render_ok(choke_score(42), plan_json(0, 2000), args)
+    assert out.channels[0].len() == 2000
+    let free = render_ok(choke_score(43), plan_json(0, 2000), args)
+    assert free.channels[0].len() == 2000
+    let free_energy: f64 = 0.0
+    for i in 0..600u64 {
+        assert out.channels[0][i] == free.channels[0][i]
+        free_energy += std.f64.abs(free.channels[0][i].to_f64())
+    }
+    assert free_energy > 0.0
+    assert std.f64.abs(out.channels[0][650].to_f64()) < 1e-6
+    assert std.f64.abs(free.channels[0][650].to_f64()) > 0.3
+}
+
+test "native-detector-branch-skips-unused-instrument" {
+    let score = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":240,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"key\",\"name\":\"Key\",\"clips\":[],\"audioClips\":[{\"id\":\"kc\",\"asset\":\"${K64}\",\"anchor\":{\"frame\":0}}]},{\"id\":\"t\",\"name\":\"T\",\"solo\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"us\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"comp\",\"type\":\"stock.compressor\",\"params\":{},\"key\":{\"track\":\"key\",\"tap\":\"postFader\"}}],\"chains\":[{\"id\":\"ck\",\"owner\":\"key\",\"order\":[\"us\"]},{\"id\":\"ct\",\"owner\":\"t\",\"order\":[\"comp\"]}]}"
+    let args = "{\"assets\":{\"${K64}\":{\"left\":[1.0,1.0,1.0,1.0]}}}"
+    let out = render_ok(score, plan_json(0, 256), args)
+    assert out.channels[0].len() == 256
+    let energy: f64 = 0.0
+    for i in 0..256u64 {
+        assert std.f32.is_finite(out.channels[0][i])
+        energy += std.f64.abs(out.channels[0][i].to_f64())
+    }
+    assert energy > 0.0
+}

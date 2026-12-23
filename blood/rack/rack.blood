@@ -558,3 +558,16 @@ pub fn set_regions_json(mut d: Device, value: std.json.Value) -> Result<(), str>
     d.smp = .Some(dev)
     res
 }
+
+pub fn schedule_choke(mut d: Device, frame: u64, group: u64) -> Result<(), str> {
+    if d.kind != "stock.multisampler" {
+        return .Err("rack.schedule_choke: device is not stock.multisampler")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.schedule_choke: missing multisampler state"),
+    }
+    let res = sampler.schedule_choke(mut dev, frame, group)
+    d.smp = .Some(dev)
+    res
+}

@@ -66,6 +66,33 @@ priv struct Plan {
     tap: str,
 }
 
+@derive(Copy)
+priv struct NodeNote {
+    start: u64,
+    end: u64,
+    pitch: u64,
+    velocity: u64,
+}
+
+priv struct NodeNotes {
+    id: str,
+    notes: Vec<NodeNote>,
+}
+
+@derive(Copy)
+priv struct ChokeTrigger {
+    frame: u64,
+    group: u64,
+}
+
+priv struct ChokePlan {
+    node_idx: u64,
+    slot_idx: u64,
+    offset_frames: u64,
+    off_by: Vec<u64>,
+    triggers: Vec<ChokeTrigger>,
+}
+
 priv fn js_round(x: f64) -> f64 {
     std.f64.floor(x + 0.5)
 }
@@ -981,6 +1008,70 @@ priv fn query_shifted_events(mut es: schedule.EventSchedule, target: str, shift:
     .Ok(out)
 }
 
+priv fn region_u64(r: view std.json.Value, key: str, fallback: u64) -> u64 {
+    match r.get_view(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(x) => x,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn plan_region_groups(regions: view std.json.Value, notes: [NodeNote]) -> (Vec<u64>, Vec<ChokeTrigger>) {
+    let groups: Vec<u64> = []
+    let triggers: Vec<ChokeTrigger> = []
+    match regions {
+        .List { items } => {
+            for i in 0..items.len() {
+                let rv = items.get(i)
+                let off_by = region_u64(rv, "offBy", 0)
+                if off_by > 0 && !groups.contains(off_by) { groups.push(off_by) }
+                let group = region_u64(rv, "group", 0)
+                if group == 0 { continue }
+                let lokey = region_u64(rv, "lokey", 0)
+                let hikey = region_u64(rv, "hikey", 127)
+                let lovel = region_u64(rv, "lovel", 0)
+                let hivel = region_u64(rv, "hivel", 127)
+                let release = get_str(rv, "trigger", "attack") == "release"
+                for k in 0..notes.len() {
+                    if notes[k].pitch < lokey || notes[k].pitch > hikey { continue }
+                    if notes[k].velocity < lovel || notes[k].velocity > hivel { continue }
+                    let frame = if release { notes[k].end } else { notes[k].start }
+                    let dup = false
+                    for t in 0..triggers.len() {
+                        if triggers[t].frame == frame && triggers[t].group == group { dup = true }
+                    }
+                    if !dup { triggers.push(ChokeTrigger { frame: frame, group: group }) }
+                }
+            }
+        },
+        _ => {},
+    };
+    (groups, triggers)
+}
+
+priv fn push_mark(mut marks: Vec<ChokeTrigger>, frame: u64, group: u64) {
+    for i in 0..marks.len() {
+        if marks[i].frame == frame && marks[i].group == group { return }
+    }
+    marks.push(ChokeTrigger { frame: frame, group: group })
+    let k = marks.len() - 1
+    while k > 0 {
+        let pf = marks[k - 1].frame
+        let pg = marks[k - 1].group
+        let cf = marks[k].frame
+        let cg = marks[k].group
+        if pf > cf || (pf == cf && pg > cg) {
+            marks.items.set(k - 1, ChokeTrigger { frame: cf, group: cg })
+            marks.items.set(k, ChokeTrigger { frame: pf, group: pg })
+            k -= 1
+        } else {
+            break
+        }
+    }
+}
+
 pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.Value) -> Result<wav.Audio, str> {
     let pl = parse_plan(plan)?
     let rate = pl.rate
@@ -1033,6 +1124,108 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
     let tap_latency = ms_to_frames(tap_path_ms, rate)
     let order = mixgraph.order(mut_m)
     let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs)?
+    let plan_notes: Vec<NodeNotes> = Vec.new<NodeNotes>()
+    match graph.get_view("nodes") {
+        .Some(nv) => match nv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let node = items.get(i)
+                    if get_str(node, "kind", "") != "track" { continue }
+                    let id = get_str(node, "id", "")
+                    let mut_has_ms = false
+                    match parse_inserts(node) {
+                        .Ok(ins) => {
+                            for j in 0..ins.len() {
+                                if ins[j].kind == "stock.multisampler" { mut_has_ms = true }
+                            }
+                        },
+                        .Err(_) => {},
+                    }
+                    if !mut_has_ms { continue }
+                    if get_bool(node, "silent", false) { continue }
+                    match find_item_by_id(expanded, id) {
+                        .Some(et) => match schedule.compile_notes(tm, et, rate) {
+                            .Ok(s) => {
+                                let list: Vec<NodeNote> = Vec.with_capacity<NodeNote>(s.notes.len())
+                                for k in 0..s.notes.len() {
+                                    list.push(NodeNote {
+                                        start: s.notes[k].start_frame,
+                                        end: s.notes[k].end_frame,
+                                        pitch: s.notes[k].pitch.to_u64(),
+                                        velocity: s.notes[k].velocity.to_u64(),
+                                    })
+                                }
+                                plan_notes.push(NodeNotes { id: id.clone(), notes: list })
+                            },
+                            .Err(_) => {},
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let choke_plans: Vec<ChokePlan> = Vec.new<ChokePlan>()
+    for ni in 0..nodes.len() {
+        let node_id = nodes[ni].id.clone()
+        let note_idx: u64 = 0
+        let found = false
+        for k in 0..plan_notes.len() {
+            if plan_notes[k].id == node_id { note_idx = k; found = true }
+        }
+        let notes_view: [NodeNote] = if found { plan_notes[note_idx].notes.view_of() } else { [] }
+        for si in 0..nodes[ni].slots.len() {
+            if nodes[ni].slots[si].kind != "stock.multisampler" { continue }
+            let slot_id = nodes[ni].slots[si].id.clone()
+            let groups: Vec<u64> = []
+            let triggers: Vec<ChokeTrigger> = []
+            let mut_plan = ChokePlan {
+                node_idx: ni,
+                slot_idx: si,
+                offset_frames: nodes[ni].slots[si].offset_frames,
+                off_by: groups,
+                triggers: triggers,
+            }
+            match find_sample(inputs, slot_id) {
+                .Some(x) => match inputs.samples[x].regions {
+                    .Some(r) => {
+                        let (groups, triggers) = plan_region_groups(r, notes_view)
+                        mut_plan.off_by = groups
+                        mut_plan.triggers = triggers
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+            choke_plans.push(mut_plan)
+        }
+    }
+    for i in 0..choke_plans.len() {
+        if choke_plans[i].off_by.len() == 0 { continue }
+        let marks: Vec<ChokeTrigger> = []
+        for j in 0..choke_plans.len() {
+            if i == j { continue }
+            for ti in 0..choke_plans[j].triggers.len() {
+                let tr = choke_plans[j].triggers[ti]
+                let wanted = false
+                for gi in 0..choke_plans[i].off_by.len() {
+                    if choke_plans[i].off_by[gi] == tr.group { wanted = true }
+                }
+                if !wanted { continue }
+                let src = tr.frame + choke_plans[j].offset_frames
+                if src < choke_plans[i].offset_frames { continue }
+                push_mark(mut marks, src - choke_plans[i].offset_frames, tr.group)
+            }
+        }
+        for mi in 0..marks.len() {
+            let node_i = choke_plans[i].node_idx
+            let slot_i = choke_plans[i].slot_idx
+            let mk = marks[mi]
+            rack.schedule_choke(mut nodes[node_i].slots[slot_i].dev, mk.frame, mk.group)?
+        }
+    }
     let out_l: Vec<f32> = Vec.with_capacity<f32>(frames)
     let out_r: Vec<f32> = Vec.with_capacity<f32>(frames)
     let first_raw = pl.from + tap_latency
@@ -1172,23 +1365,24 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
                         }
                     } else {
                         let det_opt = std.mem.replace<Option<rack.Device>>(mut nodes[ni].slots[si].det_dev, .None)
-                        let ddev = match det_opt {
-                            .Some(x) => x,
-                            .None => return .Err("renderer: missing detector device state for ${slot_id}"),
-                        }
-                        let det_ctx = signal.Context {
-                            frame: device_frame,
-                            bpm: bpm,
-                            bpm_end: bpm_end,
-                            notes: Vec.new<signal.Note>(),
-                            events: clone_automations(slot_events),
-                            sidechain: clone_option_block(mut_sc),
-                        }
-                        let dres = rack.process(mut ddev, mut det_block, det_ctx)
-                        nodes[ni].slots[si].det_dev = .Some(ddev)
-                        match dres {
-                            .Ok(_) => {},
-                            .Err(e) => return .Err("DEVICE: ${e}"),
+                        match det_opt {
+                            .Some(ddev) => {
+                                let det_ctx = signal.Context {
+                                    frame: device_frame,
+                                    bpm: bpm,
+                                    bpm_end: bpm_end,
+                                    notes: Vec.new<signal.Note>(),
+                                    events: clone_automations(slot_events),
+                                    sidechain: clone_option_block(mut_sc),
+                                }
+                                let dres = rack.process(mut ddev, mut det_block, det_ctx)
+                                nodes[ni].slots[si].det_dev = .Some(ddev)
+                                match dres {
+                                    .Ok(_) => {},
+                                    .Err(e) => return .Err("DEVICE: ${e}"),
+                                }
+                            },
+                            .None => {},
                         }
                         let ctx = signal.Context {
                             frame: device_frame,
