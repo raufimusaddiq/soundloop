@@ -66,6 +66,8 @@ pub struct Instance {
     controls: Controls,
     main: VoiceState,
     voices: Vec<VoiceState>,
+    columns: Columns,
+    reference: bool,
 }
 
 priv fn rt_err(message: str) -> Error {
@@ -416,7 +418,17 @@ priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails 
         controls: default_controls(),
         main: main,
         voices: voices,
+        columns: columns_for(p.plan),
+        reference: false,
     }
+}
+
+pub fn Instance.use_reference(mut inst: Instance) {
+    inst.reference = true
+}
+
+pub fn Instance.uses_columns(inst: Instance) -> bool {
+    inst.program.plan.ready && !inst.reference
 }
 
 pub fn Instance.mode(inst: Instance) -> Mode {
@@ -523,6 +535,23 @@ priv fn check_chunk_work(program: Program, frames: u64, note_count: u64) fails {
     }
 }
 
+priv fn check_work(program: Program, frames: u64, events: Vec<Event>) fails { Error } {
+    let chunk_start: u64 = 0
+    while chunk_start < frames {
+        let chunk_len = std.num.min<u64>(MAX_BLOCK, frames - chunk_start)
+        let note_count: u64 = 0
+        if program.mode == .Instrument {
+            for ei in 0..events.len() {
+                if events[ei].kind == EVENT_NOTE && events[ei].offset >= chunk_start && events[ei].offset < chunk_start + chunk_len {
+                    note_count += 1
+                }
+            }
+        }
+        check_chunk_work(program, chunk_len, note_count)?
+        chunk_start += MAX_BLOCK
+    }
+}
+
 priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>, events: Vec<Event>, automation: Vec<ParamEvent>) -> Audio fails { Error } {
     if left.len() != right.len() {
         fail inv_err("left and right buffers must have the same length")
@@ -582,6 +611,10 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
             fail inv_err("event offset out of range")
         }
     }
+    check_work(inst.program, frames, events)?
+    if inst.program.plan.ready && !inst.reference {
+        return column_block(mut inst, left, right, side_left, side_right, events, auto_events)?
+    }
     let program = inst.program.clone()
     let params = inst.params.clone()
     let sr = inst.sample_rate
@@ -592,20 +625,6 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
     let frame_count = program.functions.len()
     let stack: Vec<f64> = Vec.filled<f64>(frame_count * MAX_STACK + 1, 0.0)
     let slots: Vec<f64> = Vec.filled<f64>(frame_count * MAX_LOCALS, 0.0)
-    let chunk_start: u64 = 0
-    while chunk_start < frames {
-        let chunk_len = std.num.min<u64>(MAX_BLOCK, frames - chunk_start)
-        let note_count: u64 = 0
-        if program.mode == .Instrument {
-            for ei in 0..events.len() {
-                if events[ei].kind == EVENT_NOTE && events[ei].offset >= chunk_start && events[ei].offset < chunk_start + chunk_len {
-                    note_count += 1
-                }
-            }
-        }
-        check_chunk_work(program, chunk_len, note_count)?
-        chunk_start += MAX_BLOCK
-    }
     if program.mode == .Effect {
         if events.len() > 0 {
             fail inv_err("events are not used by effect programs")
@@ -643,7 +662,7 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
             }
             for ei in 0..events.len() {
                 if events[ei].offset == i {
-                    apply_event(mut inst, program, events[ei], i)?
+                    apply_event(mut inst, events[ei], i)?
                 }
             }
             let controls = inst.controls
@@ -687,7 +706,7 @@ priv fn process_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_
     Audio { left: out_l, right: out_r }
 }
 
-priv fn apply_event(mut inst: Instance, program: Program, ev: Event, frame: u64) fails { Error } {
+priv fn apply_event(mut inst: Instance, ev: Event, frame: u64) fails { Error } {
     if ev.kind == EVENT_CC {
         let value = ev.b
         if ev.a == 1.0 { inst.controls.mod = value / 127.0 }
@@ -747,7 +766,7 @@ priv fn apply_event(mut inst: Instance, program: Program, ev: Event, frame: u64)
         chosen = oldest
     }
     let seed = ((chosen + 1) * 2654435761) % 4294967296
-    reset_voice(mut inst.voices[chosen], program, seed)
+    reset_voice(mut inst.voices[chosen], inst.program, seed)
     inst.voices[chosen].active = true
     inst.voices[chosen].age = 0.0
     inst.voices[chosen].duration = ev.duration_frames.to_f64() / inst.sample_rate
@@ -1317,6 +1336,7 @@ priv fn eval_function(
                 let b = stack[sbase + sp]
                 sp -= 1
                 stack[sbase + sp] = std.f64.pow(stack[sbase + sp], b)
+                sp += 1
             },
             .Neg => {
                 stack[sbase + sp - 1] = -stack[sbase + sp - 1]

@@ -1,0 +1,411 @@
+namespace dspvm_tests
+
+priv fn same(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a != a && b != b)
+}
+
+priv fn roll(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 1664525 + 1013904223) % 4294967296
+    (seed >> 8) % n
+}
+
+priv fn signal(n: u64, salt: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let seed: u64 = salt
+    for i in 0..n {
+        let r = roll(mut seed, 2001).to_f64()
+        out.push((r - 1000.0) * 0.0004)
+    }
+    out
+}
+
+priv fn events_for(mut seed: u64, frames: u64, block: u64) -> Vec<dspvm.Event> {
+    let out: Vec<dspvm.Event> = []
+    if block == 0 {
+        for i in 0..4 {
+            out.push(dspvm.Event.note(i * 7, 48.0 + (i * 5).to_f64(), 100.0, frames * 2))
+        }
+    }
+    let count = roll(mut seed, 6)
+    for i in 0..count {
+        let at = roll(mut seed, frames)
+        let kind = roll(mut seed, 9)
+        let pitch = 36.0 + roll(mut seed, 48).to_f64()
+        let dur = 1 + roll(mut seed, 3000)
+        if kind == 0 {
+            out.push(dspvm.Event.note(at, pitch, 1.0 + roll(mut seed, 126).to_f64(), dur))
+        } else if kind == 1 {
+            let bend = dspvm.Ramp { from: -100.0, to: 300.0, start: roll(mut seed, 200), frames: 1 + roll(mut seed, 900) }
+            let level = dspvm.Ramp { from: 0.2, to: 1.0, start: roll(mut seed, 100), frames: 1 + roll(mut seed, 900) }
+            out.push(dspvm.Event.note_with_ramps(at, pitch, 90.0, dur, roll(mut seed, 2) == 1, bend, level))
+        } else if kind == 2 {
+            out.push(dspvm.Event.cc(at, 64.0, roll(mut seed, 128).to_f64()))
+        } else if kind == 3 {
+            out.push(dspvm.Event.cc(at, 1.0, roll(mut seed, 128).to_f64()))
+        } else if kind == 4 {
+            out.push(dspvm.Event.cc(at, 11.0, roll(mut seed, 128).to_f64()))
+        } else if kind == 5 {
+            out.push(dspvm.Event.cc(at, 74.0, roll(mut seed, 128).to_f64()))
+        } else if kind == 6 {
+            out.push(dspvm.Event.pitch_bend(at, roll(mut seed, 9).to_f64() * 0.25 - 1.0))
+        } else if kind == 7 {
+            out.push(dspvm.Event.note_expression(at, 48.0, roll(mut seed, 4), roll(mut seed, 100).to_f64() * 0.01))
+        } else {
+            out.push(dspvm.Event.note(at, pitch, 110.0, 1))
+        }
+    }
+    out
+}
+
+priv fn auto_copy(xs: Vec<dspvm.ParamEvent>) -> Vec<dspvm.ParamEvent> {
+    let out: Vec<dspvm.ParamEvent> = []
+    for i in 0..xs.len() {
+        out.push(dspvm.ParamEvent { offset: xs[i].offset, parameter: xs[i].parameter.clone(), value: xs[i].value })
+    }
+    out
+}
+
+priv fn differ(label: str, source: str, salt: u64, blocks: u64, must_columns: bool) -> str {
+    let prog = match dspvm.compile(source) {
+        .Ok(p) => p,
+        .Err(e) => return "$label: compile ${dspvm.Error.text(e)}\n",
+    }
+    let a = match dspvm.Program.instantiate(prog, .Null) {
+        .Ok(i) => i,
+        .Err(e) => return "$label: instantiate ${dspvm.Error.text(e)}\n",
+    }
+    let b = match dspvm.Program.instantiate(prog, .Null) {
+        .Ok(i) => i,
+        .Err(e) => return "$label: instantiate ${dspvm.Error.text(e)}\n",
+    }
+    dspvm.Instance.use_reference(mut b)
+    if must_columns && !dspvm.Instance.uses_columns(a) { return "$label: not columnar\n" }
+    let instrument = dspvm.Instance.mode(a) == dspvm.Mode.Instrument
+    let specs = dspvm.Instance.param_specs(a)
+    let seed = salt
+    for block in 0..blocks {
+        let frames = 1 + roll(mut seed, 1500)
+        let left = signal(frames, seed + 1)
+        let right = signal(frames, seed + 2)
+        let side: Vec<f64> = if instrument || roll(mut seed, 2) == 0 { [] } else { signal(frames, seed + 3) }
+        let events: Vec<dspvm.Event> = if instrument { events_for(mut seed, frames, block) } else { [] }
+        let automation: Vec<dspvm.ParamEvent> = []
+        if specs.len() > 0 {
+            for i in 0..roll(mut seed, 4) {
+                let k = roll(mut seed, specs.len())
+                let part = roll(mut seed, 101).to_f64() * 0.01
+                let value = specs[k].min + (specs[k].max - specs[k].min) * part
+                automation.push(dspvm.ParamEvent { offset: roll(mut seed, frames).to_f64(), parameter: specs[k].name.clone(), value: value })
+            }
+        }
+        let x = dspvm.Instance.process_with_sidechain(mut a, left, right, side, side, events, auto_copy(automation))
+        let y = dspvm.Instance.process_with_sidechain(mut b, left, right, side, side, events, automation)
+        match x {
+            .Ok(u) => {
+                match y {
+                    .Ok(v) => {
+                        if u.left.len() != v.left.len() || u.right.len() != v.right.len() { return "$label: block $block length\n" }
+                        for f in 0..u.left.len() {
+                            if !same(u.left[f], v.left[f]) || !same(u.right[f], v.right[f]) {
+                                return "$label: block $block frame $f of $frames: ${u.left[f]} ${u.right[f]} expected ${v.left[f]} ${v.right[f]}\n"
+                            }
+                        }
+                        if dspvm.Instance.active_voices(a) != dspvm.Instance.active_voices(b) { return "$label: block $block voices\n" }
+                    },
+                    .Err(e) => return "$label: reference only failed ${dspvm.Error.text(e)}\n",
+                }
+            },
+            .Err(e) => {
+                match y {
+                    .Ok(_) => return "$label: columns only failed ${dspvm.Error.text(e)}\n",
+                    .Err(e2) => {
+                        if dspvm.Error.text(e) != dspvm.Error.text(e2) { return "$label: errors differ\n" }
+                    },
+                }
+            },
+        }
+    }
+    ""
+}
+
+priv fn patches_from(first: u64) -> str needs { std.sys.Fs } {
+    let dir = "../studio/dsp/patches"
+    let files = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for f in files {
+        if f.name.ends_with(".js") { names.push(f.name.clone()) }
+    }
+    names.sort()
+    if names.len() != 26 { return "${names.len()} patches" }
+    let report = ""
+    let i = first
+    while i < names.len() {
+        let source = std.sys.Fs.read_text("$dir/${names[i]}") ?? ""
+        for salt in 0..2 {
+            report.push(differ("${names[i]} salt $salt", source, salt * 977 + 11, 6, true))
+        }
+        i += 9
+    }
+    report
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-0" {
+    provide { std.sys.SystemFs } { assert patches_from(0) == "" }
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-1" {
+    provide { std.sys.SystemFs } { assert patches_from(1) == "" }
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-2" {
+    provide { std.sys.SystemFs } { assert patches_from(2) == "" }
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-3" {
+    provide { std.sys.SystemFs } { assert patches_from(3) == "" }
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-4" {
+    provide { std.sys.SystemFs } { assert patches_from(4) == "" }
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-5" {
+    provide { std.sys.SystemFs } { assert patches_from(5) == "" }
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-6" {
+    provide { std.sys.SystemFs } { assert patches_from(6) == "" }
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-7" {
+    provide { std.sys.SystemFs } { assert patches_from(7) == "" }
+}
+
+test "native-dspvm-columns-match-reference-on-patch-group-8" {
+    provide { std.sys.SystemFs } { assert patches_from(8) == "" }
+}
+
+priv fn pick(mut seed: u64, names: Vec<str>) -> str {
+    names[roll(mut seed, names.len())].clone()
+}
+
+priv fn expr(mut seed: u64, names: Vec<str>, depth: u64) -> str {
+    if depth == 0 || roll(mut seed, 4) == 0 {
+        if roll(mut seed, 5) == 0 {
+            let n = roll(mut seed, 200)
+            return "$n * 0.013"
+        }
+        return pick(mut seed, names)
+    }
+    let kind = roll(mut seed, 32)
+    let a = expr(mut seed, names, depth - 1)
+    let b = expr(mut seed, names, depth - 1)
+    let c = expr(mut seed, names, depth - 1)
+    if kind == 0 { return "($a + $b)" }
+    if kind == 1 { return "($a - $b)" }
+    if kind == 2 { return "($a * $b)" }
+    if kind == 3 { return "($a / (Math.abs($b) + 0.5))" }
+    if kind == 4 { return "($a % 1.7)" }
+    if kind == 5 { return "Math.sin($a)" }
+    if kind == 6 { return "Math.tanh($a)" }
+    if kind == 7 { return "fract($a)" }
+    if kind == 8 { return "clamp($a, -1, $b)" }
+    if kind == 9 { return "($a > $b ? $c : $a)" }
+    if kind == 10 { return "(($a > 0 && $b < 0.5) ? 1 : $c)" }
+    if kind == 11 { return "(($a > 0 || $b > 0) ? $c : 0)" }
+    if kind == 12 { return "Math.max($a, $b, $c)" }
+    if kind == 13 { return "saw(fract($a), 0.01)" }
+    if kind == 14 { return "Math.exp(-Math.abs($a))" }
+    if kind == 15 { return "shape($a, $b)" }
+    if kind == 16 { return "($a >= $b)" }
+    if kind == 17 { return "Math.cos($a) * Math.pow(Math.abs($b) + 0.1, 0.7)" }
+    if kind == 18 { return "(!($a > 0))" }
+    if kind == 20 { return "(Math.tan($a * 0.3) + Math.sign($b))" }
+    if kind == 21 { return "Math.log(Math.abs($a) + 0.2)" }
+    if kind == 22 { return "Math.sqrt(Math.abs($a))" }
+    if kind == 23 { return "(Math.floor($a) + Math.ceil($b) + Math.min($a, $c))" }
+    if kind == 24 { return "tri(fract($a), 0.02)" }
+    if kind == 25 { return "square(fract($a), 0.02)" }
+    if kind == 26 { return "((Math.abs($a) + 0.1) ** (Math.abs($b) * 0.5))" }
+    if kind == 27 { return "((($a <= $b) + ($a == $c) + ($b != $c)) * 0.3)" }
+    if kind == 28 { return "(-$a)" }
+    if kind == 29 { return "readTable(t.one, $a)" }
+    if kind == 30 { return "readTable2D(t.two, $a, $b)" }
+    if kind == 31 { return "(whiteNoise() * $a)" }
+    "Math.round($a * 4) / 4"
+}
+
+priv fn statement(mut seed: u64, mut names: Vec<str>, depth: u64, id: u64) -> str {
+    let kind = roll(mut seed, 17)
+    let x = expr(mut seed, names, 2)
+    let y = expr(mut seed, names, 2)
+    if kind == 0 { return "s.a = fract(s.a + $x * 0.01)\n" }
+    if kind == 1 { return "s.b += ($x - s.b) * 0.2\n" }
+    if kind == 2 { return "s.c = $x\n" }
+    if kind == 3 && depth > 0 {
+        let inner = statement(mut seed, mut names, 0, id + 100)
+        let other = statement(mut seed, mut names, 0, id + 200)
+        return "if ($x > $y) {\n$inner} else {\n$other}\n"
+    }
+    if kind == 4 { return "writeDelay(d.short, clamp($x, -2, 2))\n" }
+    if depth > 0 {
+        if kind == 5 {
+            names.push("x$id")
+            return "const x$id = readDelay(d.short, 1 + Math.abs($x))\n"
+        }
+        if kind == 6 {
+            names.push("y$id")
+            return "const y$id = readDelay(d.long, 2000 + $x)\nwriteDelay(d.long, $y + y$id * 0.3)\n"
+        }
+        if kind == 7 {
+            names.push("n$id")
+            return "const n$id = noise() * 0.3 + pinkNoise()\n"
+        }
+        if kind == 8 {
+            names.push("t$id")
+            return "let t$id = $x\nfor (let i = 0; i < 3; i++) { t$id += i * $y }\n"
+        }
+        if kind == 9 {
+            names.push("r$id")
+            return "const r$id = resonate(d.res, $x * 0.1, 440, 0.2)\n"
+        }
+        if kind == 10 {
+            names.push("w$id")
+            return "const w$id = waveguide(d.wg, $x * 0.1, 220, 0.9, 0.4)\n"
+        }
+        if kind == 11 {
+            names.push("u$id")
+            return "const u$id = svf(d.sv, $x, 900, 0.4, 2) + ladder(d.ld, $y, 700, 0.3, 1.5)\n"
+        }
+    }
+    if kind == 15 && depth > 0 && !names.contains("inL") { return "s.a = adsr(v, 0.001, 0.002 + Math.abs(s.a) * 0.001, 0.5, 0.01)\n" }
+    if kind == 12 { return "if ($x > 0.3) { s.c = s.c + 1\nwriteDelay(d.short, s.c * 0.001 + noise()) }\n" }
+    if kind == 13 { return "s.b = s.a\ns.a = $x\n" }
+    if depth == 0 { return "s.c += 0.25\n" }
+    names.push("v$id")
+    "const v$id = $x\n"
+}
+
+priv fn program(start: u64, effect: bool) -> str {
+    let seed = start
+    let names: Vec<str> = if effect { ["inL", "inR", "p.g", "ctx.sidechainL", "s.a", "s.b", "s.c", "0.5"] } else { ["v.age", "v.freq", "v.vel", "v.gate", "p.g", "s.a", "s.b", "s.c", "v.releaseAge"] }
+    let body = ""
+    let count = 2 + roll(mut seed, 8)
+    for i in 0..count { body.push(statement(mut seed, mut names, 1, i)) }
+    let out = expr(mut seed, names, 3)
+    let tables = "const tables = { one: \"builtin:analog_morph\", two: \"builtin:analog_morph\" }\n"
+    let head = "const params = { g: { default: 0.7, min: 0, max: 2 } }\nconst state = { a: 0.1, b: 0, c: 0 }\nconst delays = { short: 33, long: 4000, res: 8, wg: 600, sv: 4, ld: 5 }\nfunction shape(x, k) {\n  if (x > k) { return k + Math.tanh(x - k) }\n  return x * 0.5\n}\n"
+    if effect {
+        return "${tables}${head}function process(inL, inR, p, s, d, ctx, t) {\n${body}return [$out, s.b]\n}\n"
+    }
+    let env = if roll(mut seed, 2) == 0 { "adsr(v, 0.001, 0.002, 0.7, 0.01)" } else { "expAdsr(v, 0.001, 0.003, 0.6, p.g * 0.01)" }
+    "${tables}${head}function voice(v, p, s, d, t) {\n${body}return ($out) * $env\n}\n"
+}
+
+test "native-dspvm-columns-steal-voices-like-reference" {
+    let source = "const polyphony = 3\nconst delays = { line: 64 }\nfunction voice(v, p, s, d) {\n  writeDelay(d.line, noise() * 0.2 + Math.sin(v.age * v.freq * 6.28))\n  return readDelay(d.line, 7) * adsr(v, 0.001, 0.002, 0.7, 0.02) * v.vel\n}\n"
+    let report = ""
+    for salt in 0..20 {
+        report.push(differ("steal $salt", source, salt * 31 + 1, 20, true))
+    }
+    assert report == ""
+}
+
+test "native-dspvm-power-operator-on-computed-operands" {
+    let source = "function voice(v, p, s, d) {\n  return (v.age * 40 + 0.5) ** (v.vel * 2) - Math.pow(v.age * 40 + 0.5, v.vel * 2)\n}\n"
+    assert differ("power", source, 5, 4, true) == ""
+    let prog = match dspvm.compile(source) {
+        .Ok(p) => p,
+        .Err(e) => {
+            assert dspvm.Error.text(e) == ""
+            return
+        },
+    }
+    let inst = match dspvm.Program.instantiate(prog, .Null) {
+        .Ok(i) => i,
+        .Err(e) => {
+            assert dspvm.Error.text(e) == ""
+            return
+        },
+    }
+    dspvm.Instance.use_reference(mut inst)
+    let zero: Vec<f64> = Vec.filled<f64>(32, 0.0)
+    match dspvm.Instance.process(mut inst, zero, zero, [dspvm.Event.note(0, 60.0, 90.0, 400)]) {
+        .Ok(a) => for f in 0..32 { assert a.left[f] == 0.0 },
+        .Err(e) => assert dspvm.Error.text(e) == "",
+    }
+}
+
+priv fn generated(first: u64, last: u64) -> str {
+    let report = ""
+    for i in first..last {
+        let source = program(i * 7919 + 3, i % 5 == 0)
+        match dspvm.compile(source) {
+            .Ok(prog) => {
+                match dspvm.Program.instantiate(prog, .Null) {
+                    .Ok(inst) => {
+                        if !dspvm.Instance.uses_columns(inst) { report.push("program $i: not columnar\n") }
+                    },
+                    .Err(e) => report.push("program $i: ${dspvm.Error.text(e)}\n"),
+                }
+                let one = differ("program $i", source, i + 5, 4, false)
+                if one != "" && report.len() < 3000 {
+                    report.push(one)
+                    report.push(source)
+                }
+            },
+            .Err(e) => {
+                if report.len() < 3000 { report.push("program $i: ${dspvm.Error.text(e)}\n$source") }
+            },
+        }
+    }
+    report
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-0" {
+    assert generated(0, 12) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-1" {
+    assert generated(12, 24) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-2" {
+    assert generated(24, 36) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-3" {
+    assert generated(36, 48) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-4" {
+    assert generated(48, 60) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-5" {
+    assert generated(60, 72) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-6" {
+    assert generated(72, 84) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-7" {
+    assert generated(84, 96) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-8" {
+    assert generated(96, 108) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-9" {
+    assert generated(108, 120) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-10" {
+    assert generated(120, 132) == ""
+}
+
+test "native-dspvm-columns-match-reference-on-generated-batch-11" {
+    assert generated(132, 144) == ""
+}
