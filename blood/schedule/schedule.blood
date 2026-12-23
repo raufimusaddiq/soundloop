@@ -34,13 +34,6 @@ pub struct GestureCurve {
     pub points: Vec<GesturePoint>
 }
 
-pub struct NoteControl {
-    pub offset: u64
-    pub kind: str
-    pub pitch: u8
-    pub value: f64
-}
-
 pub struct CompiledNote {
     pub start_frame: u64
     pub end_frame: u64
@@ -508,9 +501,9 @@ priv fn curve_frames(points: Vec<GesturePoint>, from: u64, until: u64) -> Vec<u6
     out
 }
 
-priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<NoteControl>, Fail> {
+priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<signal.NoteControl>, Fail> {
     validate_window(from, until)?
-    let out: Vec<NoteControl> = []
+    let out: Vec<signal.NoteControl> = []
     let notes = s.notes
     for ni in 0..notes.len() {
         let note = notes[ni]
@@ -540,7 +533,7 @@ priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Ve
                 } else {
                     a.value
                 }
-                out.push(NoteControl {
+                out.push(signal.NoteControl {
                     offset: f - from,
                     kind: curve.kind.clone(),
                     pitch: note.pitch,
@@ -549,7 +542,7 @@ priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Ve
             }
         }
     }
-    out.sort_by({ (a: NoteControl, b: NoteControl) -> std.Ordering =>
+    out.sort_by({ (a: signal.NoteControl, b: signal.NoteControl) -> std.Ordering =>
         if a.offset < b.offset { .Less }
         else if a.offset > b.offset { .Greater }
         else { .Equal }
@@ -557,7 +550,15 @@ priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Ve
     .Ok(out)
 }
 
-pub fn NoteSchedule.query_controls(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<NoteControl>, str> {
+pub fn NoteSchedule.attach(mut s: NoteSchedule, mut context: signal.Context, from: u64, until: u64) -> Result<(), str> {
+    let controls = s.query_controls(from, until)?
+    let notes = s.query(from, until)?
+    context.notes = notes
+    context.controls = controls
+    .Ok(())
+}
+
+pub fn NoteSchedule.query_controls(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<signal.NoteControl>, str> {
     match query_controls_fail(s, from, until) {
         .Ok(v) => .Ok(v),
         .Err(Fail.Msg { text }) => .Err(text),

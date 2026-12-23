@@ -209,17 +209,29 @@ test "native-notes-envelope-preserved-and-compiled-curves" {
         .Ok(v) => v,
         .Err(_) => {
             assert false
-            Vec.new<NoteControl>()
+            Vec.new<signal.NoteControl>()
         }
     }
     assert ctl.len() == 2
+    let context = signal.Context {}
+    assert s.attach(mut context, 0, 130).is_ok()
+    assert context.notes.len() == 1 && context.controls.len() == 2
+    assert context.controls[0].pitch == context.notes[0].pitch
+    assert s.attach(mut context, 130, 0).is_err()
+    assert context.controls.len() == 2
+    assert s.attach(mut context, 130, 256).is_ok()
+    assert context.notes.is_empty()
+    assert s.attach(mut context, 256, 257).is_ok()
+    assert context.controls[0].offset == 0
+    assert context.controls[0].pitch == 60
+    assert context.controls[0].kind == "tuning"
     assert ctl[0].offset == 0 && ctl[0].kind == "tuning" && ctl[0].pitch == 60 && close(ctl[0].value, 0.2, 1e-12)
     assert ctl[1].offset == 128 && ctl[1].kind == "tuning" && close(ctl[1].value, 0.2 + 2.0 * (128.0 / 12000.0), 1e-12)
     let pr = match s.query_controls(3000, 3001) {
         .Ok(v) => v,
         .Err(_) => {
             assert false
-            Vec.new<NoteControl>()
+            Vec.new<signal.NoteControl>()
         }
     }
     assert pr.len() == 1 && pr[0].offset == 0 && pr[0].kind == "pressure" && close(pr[0].value, 0.5, 1e-12)
@@ -227,7 +239,7 @@ test "native-notes-envelope-preserved-and-compiled-curves" {
         .Ok(v) => v,
         .Err(_) => {
             assert false
-            Vec.new<NoteControl>()
+            Vec.new<signal.NoteControl>()
         }
     }
     assert mid.len() > 0

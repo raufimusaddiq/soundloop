@@ -237,8 +237,20 @@ priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Resul
     if !std.f64.is_finite(ctx.bpm_end) || ctx.bpm_end <= 0.0 {
         return .Err("rack.process: bpm_end must be finite and positive")
     }
-    if !is_instrument(kind) && ctx.notes.len() > 0 {
+    if !is_instrument(kind) && (!ctx.notes.is_empty() || !ctx.controls.is_empty()) {
         return .Err("rack.process: note input is unsupported for ${kind}")
+    }
+    for i in 0..ctx.controls.len() {
+        let control = ctx.controls[i]
+        if control.pitch > 127 || !std.f64.is_finite(control.value) || control.offset >= frames {
+            return .Err("rack.process: invalid per-note control")
+        }
+        if i > 0 && control.offset < ctx.controls[i - 1].offset {
+            return .Err("rack.process: per-note controls must be sorted by offset")
+        }
+        if control.kind != "tuning" && control.kind != "pressure" && control.kind != "brightness" && control.kind != "pan" {
+            return .Err("rack.process: invalid per-note control type")
+        }
     }
     let fam = family(kind)?
     let ne = ctx.events.len()
