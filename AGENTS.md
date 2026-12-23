@@ -15,6 +15,13 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 2. Before changing speed, memory or ownership code, also run `blood guide perf` and `blood guide ownership`. For processes, layers and plugin hosts, run `blood guide effects` and `blood guide ffi`.
 3. If the skill is not available, use `blood guide` and say so in your report.
 
+## Use Blood first
+
+- Before writing code, look for it in Blood: the language, `std`, then the upstream packages at our pinned version. Search with `blood map --sig` and the package sources. Use what is there; write new code only for what is missing, and say what you searched.
+- Do not translate TypeScript line by line. The legacy app defines what the result must be, not how the code is built. Design for Blood: typed data, ownership and borrowing, reused buffers, whole-block processing, tasks and SIMD, with no JSON inside the engine.
+- Use an upstream part only when results stay within the audio tolerance and it is no slower. Otherwise keep ours and record the measured reason.
+- Take upstream code only from its default branch, unmodified. Improvements go in our packages.
+
 ## The product is native Blood
 
 - Everything the app ships or starts is written in Blood, including the CLAP and VST3 hosts. It never calls Bun, Node, TypeScript, Rust or Wasm.
