@@ -968,7 +968,7 @@ priv fn sections_of(blocks: [f64], block_count: u64, frames_per_block: u64, sr: 
         for i in 0..block_count {
             let ni = norms[i]
             if ni > 0.0 {
-                let inv = 1.0 / ni
+                let inv = 1.0 / std.f64.sqrt(ni)
                 let base = i * 17
                 for k in 0..17 { sum_unit[k] = sum_unit[k] + blocks[base + k] * inv }
             } else {
@@ -984,8 +984,9 @@ priv fn sections_of(blocks: [f64], block_count: u64, frames_per_block: u64, sr: 
                 let base = i * 17
                 let dot: f64 = 0.0
                 for k in 0..17 { dot += blocks[base + k] * sum_unit[k] }
-                let sum_cos = dot / ni - 1.0
-                nov.push((denom - sum_cos) / denom)
+                let sum_cos = dot / std.f64.sqrt(ni) - 1.0
+                let nv = (denom - sum_cos) / denom
+                if nv < 0.0 { nov.push(0.0) } else if nv > 1.0 { nov.push(1.0) } else { nov.push(nv) }
             }
         }
     } else {
@@ -997,7 +998,8 @@ priv fn sections_of(blocks: [f64], block_count: u64, frames_per_block: u64, sr: 
                     s += 1.0 - block_cos(blocks, i, ni, j, norms[j])
                 }
             }
-            nov.push(s / (block_count - 1).to_f64())
+            let nv = s / (block_count - 1).to_f64()
+            if nv < 0.0 { nov.push(0.0) } else if nv > 1.0 { nov.push(1.0) } else { nov.push(nv) }
         }
     }
     let order: Vec<u64> = Vec.with_capacity(block_count)

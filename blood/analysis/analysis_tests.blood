@@ -441,6 +441,46 @@ test "native-compare-diff-match-alignment-summary" {
 
 }
 
+priv fn uniform_blocks(count: u64) -> Vec<f64> {
+    let blocks: Vec<f64> = Vec.with_capacity(count * 17)
+    for i in 0..count {
+        let amp = 0.01 + (i % 37).to_f64() * 0.5
+        for k in 0..17 {
+            let v = if k == 0 { 1.0 } else if k % 2 == 0 { 0.5 } else { -0.25 }
+            blocks.push(v * amp)
+        }
+    }
+    blocks
+}
+
+test "native-sections-uniform-amplitude-regression" {
+    let b600 = uniform_blocks(600)
+    let s600 = sections_of(b600.view_of(), 600, 1, 48000.0, 1000.0)
+    assert s600.len() == 1
+    assert close(s600[0].0, 0.0, 1e-12)
+    assert close(s600[0].1, 1000.0, 1e-12)
+    let b512 = uniform_blocks(512)
+    let s512 = sections_of(b512.view_of(), 512, 1, 48000.0, 1000.0)
+    assert s512.len() == 1
+    assert close(s512[0].0, 0.0, 1e-12)
+    assert close(s512[0].1, 1000.0, 1e-12)
+}
+
+test "native-sections-fast-path-boundary-and-silence" {
+    let blocks = uniform_blocks(600)
+    for k in 0..17 { blocks[300 * 17 + k] = blocks[300 * 17 + k] * -1.0 + if k == 0 { 0.0 } else { 3.0 * k.to_f64() } }
+    let secs = sections_of(blocks.view_of(), 600, 1, 48000.0, 20000.0)
+    assert secs.len() == 2
+    assert close(secs[0].0, 0.0, 1e-12)
+    assert close(secs[0].1, 6400.0, 1e-9)
+    assert close(secs[1].0, 6400.0, 1e-9)
+    assert close(secs[1].1, 20000.0, 1e-12)
+    let zeros: Vec<f64> = Vec.filled(600 * 17, 0.0)
+    let z = sections_of(zeros.view_of(), 600, 1, 48000.0, 1000.0)
+    assert z.len() == 1
+    assert close(z[0].1, 1000.0, 1e-12)
+}
+
 priv fn compare_err(a: wav.Audio, b: wav.Audio, args: std.json.Value) -> str {
     match compare(a, b, args) {
         .Ok(_) => "",

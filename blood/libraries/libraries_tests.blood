@@ -26,6 +26,25 @@ priv fn float_wav(rate: u64, samples: Vec<f32>) -> Vec<u8> needs { std.test.Asse
     }
 }
 
+priv fn pcm16_stereo_wav(data: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    push_ascii(mut b, "RIFF");
+    b.push_u32_le((36u32 + data.len().to_u32()));
+    push_ascii(mut b, "WAVE");
+    push_ascii(mut b, "fmt ");
+    b.push_u32_le(16u32);
+    b.push_u16_le(1u16);
+    b.push_u16_le(2u16);
+    b.push_u32_le(8000u32);
+    b.push_u32_le(32000u32);
+    b.push_u16_le(4u16);
+    b.push_u16_le(16u16);
+    push_ascii(mut b, "data");
+    b.push_u32_le(data.len().to_u32());
+    for i in 0..data.len() { b.push_byte(data[i]); }
+    b.into_vec()
+}
+
 priv fn flac_header(rate: u64, channels: u64, bits: u64, frames: u64) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(42u64);
     push_ascii(mut b, "fLaC");
@@ -302,6 +321,33 @@ test "native-samples-reads-verified-assets-merges-metadata-and-filters" {
     }
 }
 
+test "native-partial-wav-frame-floors-for-listing-and-inspection" {
+    provide { std.sys.MemFs } {
+        let partial: Vec<u8> = pcm16_stereo_wav(vec_u8([0u8, 1, 2, 3, 4, 5]));
+        let hp: str = identity.digest(partial.view_of());
+        let valid: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.25f32]));
+        let hv: str = identity.digest(valid.view_of());
+        let inspected: std.json.Value = value_ok(libraries.inspect(partial.view_of()));
+        assert u64_of(inspected.clone(), "frames") == 1u64;
+        assert u64_of(inspected.clone(), "channels") == 2u64;
+        assert u64_of(inspected.clone(), "bitDepth") == 16u64;
+        assert u64_of(inspected, "dataBytes") == 6u64;
+        seed("/proj/assets", hp, partial.view_of());
+        seed("/proj/assets", hv, valid.view_of());
+        let score: std.json.Value = parse_json("{\"assets\":[{\"id\":\"p\",\"hash\":\"${hp}\",\"meta\":{}},{\"id\":\"v\",\"hash\":\"${hv}\",\"meta\":{}}]}");
+        let all: std.json.Value = value_ok(libraries.samples("/proj", score.clone(), .Null));
+        assert list_len(all.clone()) == 2u64;
+        let rec: std.json.Value = match find_by_hash(all, hp) {
+            .Some(v) => v,
+            .None => { std.test.fail_msg("missing partial wav record"); .Null },
+        };
+        assert u64_of(rec.clone(), "frames") == 1u64;
+        assert u64_of(rec, "channels") == 2u64;
+        let bad: str = audio_err(libraries.read_audio("/proj", hp.clone()));
+        assert bad.contains("frame-aligned");
+    }
+}
+
 test "native-samples-fails-closed-on-corrupt-and-symlinked-assets" {
     provide { std.sys.MemFs } {
         let wav1: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.5f32]));
@@ -460,5 +506,26 @@ test "native-adopt-proposes-assets-without-mutating-score-and-rejects-duplicates
         assert unsupported.contains("UNSUPPORTED");
         let dup_other: str = value_err(libraries.adopt("/p", parse_json("{\"assets\":[{\"id\":\"x\",\"hash\":\"${h1}\",\"meta\":{}}]}"), h1));
         assert dup_other.contains("CONFLICT");
+    }
+}
+
+test "native-adopt-reads-export-only-and-returns-score-patch" {
+    provide { std.sys.MemFs } {
+        let wav1: Vec<u8> = float_wav(8000u64, vec_f32([0.0f32, 0.5f32]));
+        let h1: str = identity.digest(wav1.view_of());
+        seed("/export-only/exports", "${h1}.wav", wav1.view_of());
+        let score: std.json.Value = parse_json("{\"version\":1}");
+        let next: std.json.Value = value_ok(libraries.adopt("/export-only", score.clone(), h1.clone()));
+        assert score.encode() == "{\"version\":1}";
+        assert u64_of(next.clone(), "version") == 1u64;
+        let assets: std.json.Value = field(next, "assets");
+        assert list_len(assets.clone()) == 1u64;
+        let added: std.json.Value = item_at(assets, 0u64);
+        assert text_of(added.clone(), "id") == h1;
+        assert text_of(added.clone(), "hash") == h1;
+        let meta: std.json.Value = field(added, "meta");
+        assert text_of(meta.clone(), "source") == "soundloop-export";
+        assert (item_at(field(meta, "tags"), 0u64).as_str() ?? "") == "rendered";
+        assert !std.sys.Fs.exists("/export-only/assets")?;
     }
 }

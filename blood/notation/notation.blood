@@ -1,0 +1,299 @@
+namespace notation
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn roots(home: str) -> Vec<errors.Root> needs { std.sys.Fs } {
+    let out: Vec<errors.Root> = Vec.new<errors.Root>()
+    if home.len() > 0u64 {
+        out.push(errors.root(home, "<home>"))
+        let resolved: str = try {
+            std.sys.Fs.resolve(home)?
+        } catch {
+            std.sys.IoError { .. } => home.clone(),
+        }
+        if resolved != home { out.push(errors.root(resolved, "<home>")) }
+    }
+    out
+}
+
+priv fn err_value(home: str, reason: str) -> std.json.Value needs { std.sys.Fs } {
+    errors.scrub(errors.project(reason, ""), roots(home))
+}
+
+priv fn err_with_head(home: str, reason: str, head: str) -> std.json.Value needs { std.sys.Fs } {
+    errors.scrub(errors.project(reason, head), roots(home))
+}
+
+priv fn err_code(home: str, code: str, message: str) -> std.json.Value needs { std.sys.Fs } {
+    err_value(home, "${code}: ${message}")
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Option<std.json.Value> = .None
+            for i in 0..n {
+                if keys.get(i) == key { out = .Some(values.get(i).clone()) }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn check_keys(home: str, args: std.json.Value, allowed: [str]) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    match args {
+        .Object { keys, values } => {
+            let _ = values
+            let n: u64 = keys.len()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let ok: bool = loop (j: u64 = 0u64) {
+                    if j >= allowed.len() { break false }
+                    if allowed[j] == k { break true }
+                    continue(j + 1u64)
+                }
+                if !ok { return .Err(err_code(home, "UNKNOWN_ARGUMENT", "Invalid argument ${k}")) }
+            }
+            .Ok(())
+        },
+        _ => .Err(err_code(home, "BAD_ARGUMENTS", "Expected a JSON object")),
+    }
+}
+
+priv fn need_str(home: str, args: std.json.Value, key: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => .Err(err_code(home, "MISSING_ARGUMENT", "Missing ${key}")),
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")),
+        },
+    }
+}
+
+priv fn opt_str(home: str, args: std.json.Value, key: str) -> Result<Option<str>, std.json.Value> needs { std.sys.Fs } {
+    match member(args, key) {
+        .None => .Ok(.None),
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Ok(.Some(s)),
+            .None => .Err(err_code(home, "INVALID_ARGUMENT", "Invalid argument ${key}")),
+        },
+    }
+}
+
+priv fn sessions_dir(home: str) -> str {
+    std.path.join(home, "sessions")
+}
+
+priv fn project_dir(home: str, session: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match paths.session_dir(sessions_dir(home), session) {
+        .Ok(dir) => .Ok(dir),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+pub fn session_dir(home: str, session: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    project_dir(home, session)
+}
+
+priv fn attach(home: str, session: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match store.head(home, session) {
+        .Ok(head) => .Ok(head),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv struct Selected {
+    revision: str,
+    score: std.json.Value,
+    dir: str,
+}
+
+priv fn select(home: str, args: std.json.Value) -> Result<Selected, std.json.Value> needs { std.sys.Fs } {
+    let session: str = need_str(home, args, "session")?
+    let revision_opt: Option<str> = opt_str(home, args, "revision")?
+    let snapshot_opt: Option<str> = opt_str(home, args, "snapshot")?
+    let head: str = attach(home, session)?
+    let dir: str = project_dir(home, session)?
+    if snapshot_opt is .Some(_) && revision_opt is .Some(_) {
+        return .Err(err_value(home, "Choose snapshot or revision, not both"))
+    }
+    let revision: str = match snapshot_opt {
+        .Some(snap) => match store.snapshot_revision(home, session, snap) {
+            .Ok(r) => r,
+            .Err(e) => {
+                let head_for_err: str = if e.starts_with("UNKNOWN_SNAPSHOT:") { head.clone() } else { "" }
+                return .Err(err_with_head(home, e, head_for_err))
+            },
+        },
+        .None => match revision_opt {
+            .Some(rev) => {
+                if rev.len == 0u64 {
+                    return .Err(err_value(home, "BAD_REVISION: revision is not a 64-character lowercase sha256 digest"))
+                }
+                rev
+            },
+            .None => head.clone(),
+        },
+    }
+    let score: std.json.Value = match store.read(home, session, revision) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    .Ok(Selected { revision, score, dir })
+}
+
+priv fn read_revision(home: str, session: str, revision: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    if revision.len == 0u64 {
+        return .Err(err_value(home, "BAD_REVISION: revision is not a 64-character lowercase sha256 digest"))
+    }
+    match store.read(home, session, revision) {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_list(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let none: [str] = []
+    check_keys(home, args, none)?
+    match store.list(home) {
+        .Ok(ids) => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..ids.len() { items.push(sval(ids[i])) }
+            .Ok(.List { items: items })
+        },
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_close(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let allowed: [str] = ["session"]
+    check_keys(home, args, allowed)?
+    let session: str = need_str(home, args, "session")?
+    let _head: str = attach(home, session)?
+    let out = std.json.object()
+    out.push("closed", sval(session))
+    .Ok(out.finish())
+}
+
+priv fn tool_read(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let allowed: [str] = ["session", "revision", "snapshot"]
+    check_keys(home, args, allowed)?
+    let selected: Selected = select(home, args)?
+    let out = std.json.object()
+    out.push("revision", sval(selected.revision))
+    out.push("score", selected.score)
+    .Ok(out.finish())
+}
+
+priv fn tool_snapshot(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let allowed: [str] = ["session", "name"]
+    check_keys(home, args, allowed)?
+    let session: str = need_str(home, args, "session")?
+    let name: str = need_str(home, args, "name")?
+    let _head: str = attach(home, session)?
+    match store.snapshot(home, session, name) {
+        .Ok(rev) => {
+            let out = std.json.object()
+            out.push("revision", sval(rev))
+            .Ok(out.finish())
+        },
+        .Err(e) => .Err(err_value(home, e)),
+    }
+}
+
+priv fn tool_diff(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let allowed: [str] = ["session", "before", "after"]
+    check_keys(home, args, allowed)?
+    let session: str = need_str(home, args, "session")?
+    let before_id: str = need_str(home, args, "before")?
+    let after_id: str = need_str(home, args, "after")?
+    let _head: str = attach(home, session)?
+    let before: std.json.Value = read_revision(home, session, before_id)?
+    let after: std.json.Value = read_revision(home, session, after_id)?
+    .Ok(changes.diff(before, after))
+}
+
+priv fn tool_graph(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let allowed: [str] = ["session", "revision"]
+    check_keys(home, args, allowed)?
+    let selected: Selected = select(home, args)?
+    let graph: std.json.Value = match routing.graph(selected.score) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let inventory: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    let offline: bool = try {
+        !std.sys.Fs.exists(inventory)?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    let out = std.json.object()
+    match graph {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        },
+        _ => return .Err(err_code(home, "INTERNAL", "graph result must be an object")),
+    }
+    if offline {
+        out.push("offline", .Bool { value: true })
+        let warnings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        warnings.push(sval("offline: no plugin inventory; plugin metadata not verified"))
+        out.push("warnings", .List { items: warnings })
+    }
+    .Ok(out.finish())
+}
+
+priv fn tool_midi(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+    let allowed: [str] = ["session", "revision"]
+    check_keys(home, args, allowed)?
+    let selected: Selected = select(home, args)?
+    let expanded: std.json.Value = match score.expand(selected.score) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let bytes: Vec<u8> = match midi.encode(selected.score, expanded) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let published: std.json.Value = match libraries.publish(selected.dir, bytes.view_of(), "mid") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_value(home, e)),
+    }
+    let out = std.json.object()
+    out.push("revision", sval(selected.revision))
+    out.push("id", published.get("id") ?? .Null)
+    out.push("name", published.get("name") ?? .Null)
+    .Ok(out.finish())
+}
+
+pub fn handles(name: str) -> bool {
+    name == "list" || name == "close" || name == "read" || name == "snapshot" || name == "diff" ||
+        name == "graph" || name == "midi"
+}
+
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !handles(name) {
+        return .Err(err_code(home, "UNKNOWN_COMMAND", "Unknown command ${name}"))
+    }
+    let result: Result<std.json.Value, std.json.Value> = match name {
+        "list" => tool_list(home, args),
+        "close" => tool_close(home, args),
+        "read" => tool_read(home, args),
+        "snapshot" => tool_snapshot(home, args),
+        "diff" => tool_diff(home, args),
+        "graph" => tool_graph(home, args),
+        "midi" => tool_midi(home, args),
+        _ => .Err(err_code(home, "UNKNOWN_COMMAND", "Unknown command ${name}")),
+    }
+    match result {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(errors.scrub(e, roots(home))),
+    }
+}

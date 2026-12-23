@@ -73,7 +73,7 @@ priv fn build_info(code: u16, channels: u64, rate: u64, align: u64, bits: u64, e
     obj.finish()
 }
 
-priv fn parse(data: [u8]) -> Result<Parsed, str> {
+priv fn parse(data: [u8], partial_frame: bool) -> Result<Parsed, str> {
     let len: u64 = data.len()
     if len < 44 || !tag_is(data, 0, 'R', 'I', 'F', 'F') || !tag_is(data, 8, 'W', 'A', 'V', 'E') {
         return .Err("Not a RIFF/WAVE file")
@@ -136,7 +136,7 @@ priv fn parse(data: [u8]) -> Result<Parsed, str> {
     if fmt.align != (fmt.channels * fmt.bits) / 8 {
         return .Err("WAV blockAlign mismatch")
     }
-    if data_size % fmt.align != 0 {
+    if !partial_frame && data_size % fmt.align != 0 {
         return .Err("WAV data chunk is not frame-aligned")
     }
     let frames: u64 = data_size / fmt.align
@@ -177,7 +177,7 @@ priv fn sample_at(data: [u8], at: u64, code: u16, bits: u64) -> f32 {
 }
 
 pub fn decode(data: [u8]) -> Result<Audio, str> {
-    let parsed: Parsed = match parse(data) {
+    let parsed: Parsed = match parse(data, false) {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
     }
@@ -195,8 +195,13 @@ pub fn decode(data: [u8]) -> Result<Audio, str> {
     .Ok(Audio { rate: parsed.rate, channels: out })
 }
 
+pub fn whole_frame_info(data: [u8]) -> Result<std.json.Value, str> {
+    let header = parse(data, true)?
+    .Ok(header.info)
+}
+
 pub fn info(data: [u8]) -> Result<std.json.Value, str> {
-    match parse(data) {
+    match parse(data, false) {
         .Ok(p) => .Ok(p.info),
         .Err(e) => .Err(e),
     }

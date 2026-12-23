@@ -88,7 +88,7 @@ priv fn make_root() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fail
 }
 
 test "native-fixture-create-snapshot-edit-noop-restore-exact-manifests" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path()
@@ -144,7 +144,7 @@ priv fn synthetic_score() -> std.json.Value {
 }
 
 test "native-idempotency-before-stale-conflict-and-failure-leaves-disk-unchanged" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path()
@@ -183,8 +183,20 @@ priv fn current_token() -> str {
     token
 }
 
+priv fn age_lock(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 0i64 } })?
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
 test "native-lock-honors-live-legacy-token-and-reclaims-dead-or-empty-token" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path()
@@ -197,18 +209,42 @@ test "native-lock-honors-live-legacy-token-and-reclaims-dead-or-empty-token" {
         let locked: str = errstr(store.commit(root, "locked", rev, "blocked", payload, score))
         assert locked.starts_with("LOCKED:")
         assert manifest_at(root, "locked") == before
+        age_lock(lock_path)?
+        let live_aged: str = errstr(store.commit(root, "locked", rev, "aged-live", payload, score))
+        assert live_aged.starts_with("LOCKED:")
+        assert manifest_at(root, "locked") == before
         std.sys.Fs.remove(lock_path)?
+        std.sys.write_text(lock_path, "unknown-token")?
+        let fresh_unknown: str = errstr(store.commit(root, "locked", rev, "fresh-unknown", payload, score))
+        assert fresh_unknown.starts_with("LOCKED:")
+        assert manifest_at(root, "locked") == before
+        assert std.sys.Fs.read_text(lock_path)? == "unknown-token"
+        age_lock(lock_path)?
+        let aged_unknown: str = okstr(store.commit(root, "locked", rev, "aged-unknown", payload, score))
+        assert aged_unknown == rev
+        let after_unknown: str = manifest_at(root, "locked")
+        assert !std.sys.Fs.exists(lock_path)?
         std.sys.write_text(lock_path, "")?
+        let fresh_empty: str = errstr(store.commit(root, "locked", rev, "fresh-empty", payload, score))
+        assert fresh_empty.starts_with("LOCKED:")
+        assert manifest_at(root, "locked") == after_unknown
+        age_lock(lock_path)?
         let empty: str = okstr(store.commit(root, "locked", rev, "empty-lock", payload, score))
         assert empty == rev
+        let after_empty: str = manifest_at(root, "locked")
+        assert !std.sys.Fs.exists(lock_path)?
         std.sys.write_text(lock_path, "999999999-dead")?
+        let fresh_dead: str = errstr(store.commit(root, "locked", rev, "fresh-dead", payload, score))
+        assert fresh_dead.starts_with("LOCKED:")
+        assert manifest_at(root, "locked") == after_empty
+        age_lock(lock_path)?
         let dead: str = okstr(store.commit(root, "locked", rev, "dead-lock", payload, score))
         assert dead == rev
     }
 }
 
 test "native-read-corruption-bad-ids-and-missing-session-are-explicit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path()
@@ -245,7 +281,7 @@ test "native-read-corruption-bad-ids-and-missing-session-are-explicit" {
 }
 
 test "native-list-ignores-non-project-directories-and-sorts-ids" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path()
@@ -271,7 +307,7 @@ test "native-list-ignores-non-project-directories-and-sorts-ids" {
 }
 
 test "native-request-pruning-preserves-js-integer-like-property-order" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = td.path()
@@ -310,7 +346,7 @@ test "native-request-pruning-preserves-js-integer-like-property-order" {
 
 
 test "native-create-builds-root-and-rejects-duplicate-or-file-root" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root: str = std.path.join(td.path(), "home")
@@ -324,5 +360,109 @@ test "native-create-builds-root-and-rejects-duplicate-or-file-root" {
         std.sys.write_text(file_root, "x")?
         let bad: str = errstr(store.create(file_root, "two", score))
         assert bad.starts_with("INVALID_ROOT:")
+    }
+}
+
+test "native-commit-asset-publishes-cas-and-verifies-next" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let score: std.json.Value = synthetic_score()
+        let rev: str = okstr(store.create(root, "assets", score))
+        let data: [u8] = [1u8, 2u8, 3u8, 4u8]
+        let hash: str = identity.digest(data)
+        let next: std.json.Value = jv("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{}}]}")
+        let payload: std.json.Value = jv("{\"base\":\"${rev}\",\"asset\":\"${hash}\"}")
+        let rev1: str = okstr(store.commit_asset(root, "assets", rev, "add-asset", payload, next, data))
+        assert rev1 != rev
+        assert okstr(store.head(root, "assets")) == rev1
+        let asset_path: str = std.path.join(std.path.join(session_path(root, "assets"), "assets"), hash)
+        let stored: Vec<u8> = std.sys.Fs.read(asset_path)?
+        assert bytes_eq(stored.view_of(), data)
+        let replay: str = okstr(store.commit_asset(root, "assets", rev, "add-asset", payload, next.clone(), data))
+        assert replay == rev1
+        let bad_data: [u8] = [9u8, 8u8, 7u8]
+        let bad_hash: str = identity.digest(bad_data)
+        let bad_next: std.json.Value = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{}}]}")
+        let bad_payload: std.json.Value = jv("{\"base\":\"${rev1}\",\"asset\":\"${bad_hash}\"}")
+        let bad: str = errstr(store.commit_asset(root, "assets", rev1, "missing-hash", bad_payload, bad_next, bad_data))
+        assert bad.starts_with("BAD_ASSET:")
+        assert okstr(store.head(root, "assets")) == rev1
+        let bad_path: str = std.path.join(std.path.join(session_path(root, "assets"), "assets"), bad_hash)
+        assert !std.sys.Fs.exists(bad_path)?
+    }
+}
+
+test "native-commit-asset-failed-cas-and-late-cleanup-preserve-head" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let score: std.json.Value = synthetic_score()
+        let rev: str = okstr(store.create(root, "cas", score))
+        let dir: str = session_path(root, "cas")
+        let assets_dir: str = std.path.join(dir, "assets")
+        let _ = std.sys.Fs.make_dir_all(assets_dir)?
+        let data1: [u8] = [7u8, 7u8, 7u8]
+        let hash1: str = identity.digest(data1)
+        let path1: str = std.path.join(assets_dir, hash1)
+        std.sys.write_text(path1, "wrong")?
+        let next1: std.json.Value = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash1}\",\"hash\":\"${hash1}\",\"meta\":{}}]}")
+        let payload1: std.json.Value = jv("{\"base\":\"${rev}\",\"asset\":\"${hash1}\"}")
+        let before: str = manifest_at(root, "cas")
+        let cas_err: str = errstr(store.commit_asset(root, "cas", rev, "cas-bad", payload1, next1, data1))
+        assert cas_err.starts_with("CORRUPT:")
+        assert okstr(store.head(root, "cas")) == rev
+        assert manifest_at(root, "cas") == before
+        assert std.sys.Fs.read_text(path1)? == "wrong"
+        let data2: [u8] = [5u8, 6u8, 7u8, 8u8]
+        let hash2: str = identity.digest(data2)
+        let next2: std.json.Value = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash2}\",\"hash\":\"${hash2}\",\"meta\":{}}]}")
+        let payload2: std.json.Value = jv("{\"base\":\"${rev}\",\"asset\":\"${hash2}\"}")
+        let object_hash: str = identity.digest(identity.canonical(next2))
+        let corrupt_object: str = std.path.join(std.path.join(dir, "objects"), object_hash)
+        std.sys.write_text(corrupt_object, "{}")?
+        let late: str = errstr(store.commit_asset(root, "cas", rev, "late-fail", payload2, next2, data2))
+        assert late.starts_with("CORRUPT:")
+        assert okstr(store.head(root, "cas")) == rev
+        assert manifest_at(root, "cas") == before
+        let path2: str = std.path.join(assets_dir, hash2)
+        assert !std.sys.Fs.exists(path2)?
+        assert std.sys.Fs.exists(path1)?
+        assert std.sys.Fs.read_text(corrupt_object)? == "{}"
+    }
+}
+
+test "native-session-symlinks-are-refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        let score: std.json.Value = synthetic_score()
+        let rev: str = okstr(store.create(root, "real", score))
+        if std.os.linux() {
+            let sessions: str = std.path.join(root, "sessions")
+            let link: str = std.path.join(sessions, "alias")
+            std.sys.Fs.symlink(std.path.join(sessions, "real"), link)?
+            let head_err: str = errstr(store.head(root, "alias"))
+            assert head_err.starts_with("SYMLINK:")
+            let read_err: str = errval(store.read(root, "alias", ""))
+            assert read_err.starts_with("SYMLINK:")
+            let snap_err: str = errstr(store.snapshot(root, "alias", "s"))
+            assert snap_err.starts_with("SYMLINK:")
+            let create_err: str = errstr(store.create(root, "alias", synthetic_score()))
+            assert create_err.starts_with("SYMLINK:")
+            assert okstr(store.head(root, "real")) == rev
+            let data: [u8] = [1u8, 1u8]
+            let hash: str = identity.digest(data)
+            let assets_link: str = std.path.join(session_path(root, "real"), "assets")
+            std.sys.Fs.symlink(std.path.join(td.path(), "outside"), assets_link)?
+            let next: std.json.Value = jv("{\"version\":1,\"assets\":[{\"id\":\"${hash}\",\"hash\":\"${hash}\",\"meta\":{}}]}")
+            let payload: std.json.Value = jv("{\"base\":\"${rev}\"}")
+            let asset_err: str = errstr(store.commit_asset(root, "real", rev, "sym-asset", payload, next, data))
+            assert asset_err.starts_with("SYMLINK:")
+            assert !std.sys.Fs.exists(std.path.join(td.path(), "outside"))?
+        }
     }
 }

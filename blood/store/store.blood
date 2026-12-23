@@ -5,6 +5,7 @@ pub const MAX_MANIFEST_BYTES: u64 = 16777216u64;
 pub const MAX_RECORD_BYTES: u64 = 65536u64;
 pub const MAX_OBJECT_BYTES: u64 = 67108864u64;
 priv const MAX_LOCK_BYTES: u64 = 4096u64;
+priv const LOCK_STALE_NS: i64 = 5_000_000_000i64;
 
 priv struct Manifest {
     head: str,
@@ -13,6 +14,11 @@ priv struct Manifest {
     req_keys: Vec<str>,
     req_hashes: Vec<str>,
     req_revs: Vec<str>,
+}
+
+priv struct AssetPublish {
+    hash: str,
+    data: Vec<u8>,
 }
 
 priv fn has_nul(s: str) -> bool {
@@ -83,15 +89,6 @@ priv fn remove_quiet(path: str) needs { std.sys.Fs } {
     };
 }
 
-priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
-    let _ = try {
-        std.sys.Fs.remove_tree(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    };
-}
-
 priv fn remove_file(path: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove(path)?
@@ -140,16 +137,19 @@ priv fn parse_lock_pid(text: str) -> Option<u64> {
     .Some(value)
 }
 
-priv fn pid_is_alive(pid: u64) -> bool needs { std.sys.Fs } {
-    if pid == 0u64 { return false }
+priv fn lock_is_stale(st: std.sys.Stat) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    now > 5_000_000_000 && st.modified.ns < now - 5_000_000_000
+}
+
+priv fn pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
     if pid == std.os.current_pid().to_u64() { return true }
-    if !std.os.linux() { return true }
-    let path: str = "/proc/${pid}"
     try {
-        let _st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        std.sys.Process.kill(pid, 0)?
         true
     } catch {
-        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { false } else { true },
+        std.os.Errno { code } => code != std.os.ESRCH,
     }
 }
 
@@ -160,21 +160,26 @@ priv fn make_lock_token() -> str {
     token
 }
 
-priv fn claim_lock(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn claim_lock(dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let lock_path: str = std.path.join(dir, ".lock")
     let existing: Option<std.sys.Stat> = lstat_opt(lock_path)?
     if existing is .Some(st) {
         if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: project lock must not be a symbolic link") }
         if !(st.kind is std.sys.FileKind.File) { return .Err("CORRUPT: project lock is not a regular file") }
+        if !lock_is_stale(st) { return .Err("LOCKED: project is locked by another writer") }
         let held: Option<str> = read_regular_text(lock_path, "project lock", MAX_LOCK_BYTES)?
-        let live: bool = false
         if held is .Some(text) {
             match parse_lock_pid(text) {
-                .Some(pid) => live = pid_is_alive(pid),
-                .None => live = false,
+                .Some(pid) => if pid_is_alive(pid) { return .Err("LOCKED: project is locked by another writer") },
+                .None => {},
             }
         }
-        if live { return .Err("LOCKED: project is locked by another writer") }
+        let current = lstat_opt(lock_path)?
+        let .Some(latest) = current else { return .Err("LOCKED: project lock changed") }
+        if latest.inode != st.inode || latest.dev != st.dev || latest.modified.ns != st.modified.ns ||
+            read_regular_text(lock_path, "project lock", MAX_LOCK_BYTES)? != held {
+            return .Err("LOCKED: project lock changed")
+        }
         remove_file(lock_path, "project lock")?
     };
     let token: str = make_lock_token()
@@ -491,6 +496,165 @@ priv fn write_cas(path: str, content: str, label: str, max_bytes: u64) -> Result
     .Ok(true)
 }
 
+priv fn contains_exact_hash(v: std.json.Value, hash: str) -> bool {
+    match v {
+        .Str { value } => value == hash,
+        .List { items } => {
+            for i in 0..items.len() {
+                if contains_exact_hash(items.get(i).clone(), hash) { return true }
+            }
+            false
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i).clone() == hash { return true }
+                if contains_exact_hash(values.get(i).clone(), hash) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn verify_existing_asset(path: str, hash: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = match lstat_opt(path)? {
+        .Some(s) => s,
+        .None => return .Err("CORRUPT: asset ${hash} exists with different bytes"),
+    };
+    if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: asset must not be a symbolic link") }
+    if !(st.kind is std.sys.FileKind.File) { return .Err("NOT_FILE: asset must be a regular file") }
+    if st.len != data.len { return .Err("CORRUPT: asset ${hash} exists with different bytes") }
+    let got: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, data.len)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.Invalid { return .Err("CORRUPT: asset ${hash} exists with different bytes") }
+            return .Err(io_msg("IO_ERROR: could not read asset", kind))
+        },
+    };
+    if !std.bytes.eq(got.view_of(), data) { return .Err("CORRUPT: asset ${hash} exists with different bytes") }
+    .Ok(())
+}
+
+priv fn publish_asset(dir: str, hash: str, data: [u8]) -> Result<bool, str> needs { std.sys.Fs } {
+    if !paths.valid_digest(hash) { return .Err("BAD_ASSET: invalid asset digest") }
+    let assets_path: str = std.path.join(dir, "assets")
+    let existed: bool = match lstat_opt(assets_path)? {
+        .None => false,
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: assets directory must not be a symbolic link") }
+            if !(st.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: assets directory is not a directory") }
+            true
+        },
+    };
+    let assets_dir: str = ensure_child_dir(dir, "assets", "assets directory")?
+    if !existed {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not sync project directory", kind)),
+        };
+    }
+    let target: str = std.path.join(assets_dir, hash)
+    if lstat_opt(target)? is .Some(_) {
+        verify_existing_asset(target, hash, data)?
+        return .Ok(false)
+    }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(hash)
+    let tmp: str = std.path.join(assets_dir, ".${hash}.${pid}-${nonce}.tmp")
+    defer remove_quiet(tmp)
+    let write_kind: Option<std.sys.IoKind> = try {
+        std.sys.Fs.write_durable(tmp, data, std.os.SyncMode.Stable)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some { value: kind },
+    };
+    if write_kind is .Some(kind) { return .Err(io_msg("IO_ERROR: could not write asset", kind)) }
+    let link_kind: Option<std.sys.IoKind> = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(target))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some { value: kind },
+    };
+    if link_kind is .Some(kind) {
+        if kind is std.sys.IoKind.Exists {
+            verify_existing_asset(target, hash, data)?
+            return .Ok(false)
+        }
+        return .Err(io_msg("IO_ERROR: could not publish asset", kind))
+    }
+    let sync_kind: Option<std.sys.IoKind> = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(assets_dir))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some { value: kind },
+    };
+    if sync_kind is .Some(kind) {
+        remove_quiet(target)
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(assets_dir));
+        return .Err(io_msg("IO_ERROR: could not sync asset directory", kind))
+    }
+    .Ok(true)
+}
+
+priv fn asset_referenced_by_any_revision(dir: str, hash: str) -> bool needs { std.sys.Fs } {
+    let revisions_dir: str = std.path.join(dir, "revisions")
+    let st: std.sys.Stat = match lstat_opt(revisions_dir) {
+        .Ok(.Some(s)) => s,
+        _ => return true,
+    };
+    if st.kind is std.sys.FileKind.Symlink { return true }
+    if !(st.kind is std.sys.FileKind.Dir) { return true }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(revisions_dir)?
+    } catch {
+        std.sys.IoError { .. } => return true,
+    };
+    let objects_dir: str = std.path.join(dir, "objects")
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if !name.ends_with(".json") { continue }
+        if !(entries[i].kind is std.sys.FileKind.File) { return true }
+        let path: str = std.path.join(revisions_dir, name)
+        let text: str = match read_regular_text(path, "revision", MAX_RECORD_BYTES) {
+            .Ok(.Some(s)) => s,
+            _ => return true,
+        };
+        let rec: std.json.Value = try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => return true,
+        };
+        let score_hash: str = match field_opt(rec, "score") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => return true,
+            },
+            .None => return true,
+        };
+        if !paths.valid_digest(score_hash) { return true }
+        let obj_path: str = std.path.join(objects_dir, score_hash)
+        let obj_text: str = match read_regular_text(obj_path, "object", MAX_OBJECT_BYTES) {
+            .Ok(.Some(s)) => s,
+            _ => return true,
+        };
+        if obj_text.contains(hash) { return true }
+    }
+    false
+}
+
+priv fn cleanup_new_asset(dir: str, asset_hash: Option<str>) needs { std.sys.Fs } {
+    match asset_hash {
+        .Some(hash) => {
+            if !asset_referenced_by_any_revision(dir, hash) {
+                remove_quiet(std.path.join(std.path.join(dir, "assets"), hash))
+            }
+        },
+        .None => {},
+    }
+}
+
 priv fn ensure_child_dir(parent: str, name: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
     let path: str = std.path.join(parent, name)
     match lstat_opt(path)? {
@@ -633,7 +797,7 @@ priv fn existing_session_dir(root: str, session: str) -> Result<str, str> needs 
     }
 }
 
-pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     valid_root_string(root)?
     if !paths.valid_id(session) || session.len > 256u64 { return .Err(session_id_error(session)) }
     if !(score is .Object { .. }) { return .Err("ERROR: score must be a JSON object") }
@@ -695,7 +859,10 @@ pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str
     let keep: bool = false
     defer {
         if !keep {
-            remove_tree_quiet(dir)
+            match lstat_opt(dir) {
+                .Ok(.Some(st)) => if st.kind is std.sys.FileKind.Dir { remove_quiet(dir) },
+                _ => {},
+            }
             if made_sessions { remove_quiet(sessions) }
         }
     }
@@ -705,6 +872,18 @@ pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str
     defer { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock); }
     let token: str = claim_lock(dir)?
     defer release_lock(dir, token)
+    let obj_path_created: str = ""
+    let obj_was_created: bool = false
+    let rev_path_created: str = ""
+    let rev_was_created: bool = false
+    defer {
+        if !keep {
+            if rev_was_created { remove_quiet(rev_path_created) }
+            if obj_was_created { remove_quiet(obj_path_created) }
+            remove_quiet(std.path.join(dir, "revisions"))
+            remove_quiet(std.path.join(dir, "objects"))
+        }
+    }
     let manifest_path: str = std.path.join(dir, "project.json")
     if lstat_opt(manifest_path)? is .Some(_) {
         keep = true
@@ -718,8 +897,10 @@ pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str
     let revision: str = identity.digest(rev_text)
     let obj_path: str = std.path.join(objects_dir, object_hash)
     let rev_path: str = std.path.join(revisions_dir, "${revision}.json")
-    let _ = write_cas(obj_path, canonical_score, "object", MAX_OBJECT_BYTES)?
-    let _ = write_cas(rev_path, rev_text, "revision", MAX_RECORD_BYTES)?
+    obj_path_created = obj_path.clone()
+    obj_was_created = write_cas(obj_path, canonical_score, "object", MAX_OBJECT_BYTES)?
+    rev_path_created = rev_path.clone()
+    rev_was_created = write_cas(rev_path, rev_text, "revision", MAX_RECORD_BYTES)?
     let initial: Manifest = Manifest {
         head: revision.clone(),
         snap_keys: Vec.new<str>(),
@@ -728,9 +909,24 @@ pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str
         req_hashes: Vec.new<str>(),
         req_revs: Vec.new<str>(),
     };
-    save_manifest(dir, initial)?
-    keep = true
-    .Ok(revision)
+    match save_manifest(dir, initial) {
+        .Ok(()) => {
+            keep = true
+            .Ok(revision)
+        },
+        .Err(e) => {
+            match load_manifest(dir) {
+                .Ok(check) => {
+                    if check.head == revision {
+                        keep = true
+                        return .Ok(revision)
+                    }
+                },
+                .Err(_) => {},
+            }
+            .Err(e)
+        },
+    }
 }
 
 pub fn read(root: str, session: str, revision: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
@@ -792,7 +988,7 @@ pub fn list(root: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     .Ok(out)
 }
 
-pub fn snapshot(root: str, session: str, name: str) -> Result<str, str> needs { std.sys.Fs } {
+pub fn snapshot(root: str, session: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if name.trim().len == 0u64 { return .Err("BAD_NAME: invalid snapshot name") }
     let dir: str = existing_session_dir(root, session)?
     let fd: std.os.Fd = open_dir(dir)?
@@ -827,7 +1023,34 @@ pub fn commit(
     request_id: str,
     payload: std.json.Value,
     next: std.json.Value,
-) -> Result<str, str> needs { std.sys.Fs } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    commit_with_asset(root, session, base, request_id, payload, next, .None)
+}
+
+pub fn commit_asset(
+    root: str,
+    session: str,
+    base: str,
+    request_id: str,
+    payload: std.json.Value,
+    next: std.json.Value,
+    data: [u8],
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let hash: str = identity.digest(data)
+    let owned: Vec<u8> = Vec.new<u8>()
+    owned.push_bytes(data)
+    commit_with_asset(root, session, base, request_id, payload, next, .Some(AssetPublish { hash: hash, data: owned }))
+}
+
+priv fn commit_with_asset(
+    root: str,
+    session: str,
+    base: str,
+    request_id: str,
+    payload: std.json.Value,
+    next: std.json.Value,
+    asset: Option<AssetPublish>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if request_id.trim().len == 0u64 { return .Err("BAD_REQUEST_ID: requestId must be non-empty") }
     if !(next is .Object { .. }) { return .Err("ERROR: score must be a JSON object") }
     let dir: str = existing_session_dir(root, session)?
@@ -856,24 +1079,59 @@ pub fn commit(
     let current: std.json.Value = read_revision_in_dir(dir, base)?
     let canonical_next: str = identity.canonical(next)
     let canonical_current: str = identity.canonical(current)
+    let created_asset: Option<str> = .None
+    match asset {
+        .Some(a) => {
+            if !contains_exact_hash(next, a.hash) {
+                return .Err("BAD_ASSET: next score does not reference asset ${a.hash}")
+            };
+            let created: bool = publish_asset(dir, a.hash.clone(), a.data.view_of())?
+            if created { created_asset = .Some(a.hash.clone()) }
+        },
+        .None => {},
+    }
     if canonical_next == canonical_current {
         req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, request_id, hash, base)
         prune_requests(mut m)
-        save_manifest(dir, m)?
-        return .Ok(base.clone())
+        match save_manifest(dir, m) {
+            .Ok(()) => return .Ok(base.clone()),
+            .Err(e) => {
+                cleanup_new_asset(dir, created_asset)
+                return .Err(e)
+            },
+        }
     }
-    let objects_dir: str = ensure_child_dir(dir, "objects", "objects directory")?
-    let revisions_dir: str = ensure_child_dir(dir, "revisions", "revisions directory")?
+    let objects_dir: str = match ensure_child_dir(dir, "objects", "objects directory") {
+        .Ok(v) => v,
+        .Err(e) => {
+            cleanup_new_asset(dir, created_asset)
+            return .Err(e)
+        },
+    }
+    let revisions_dir: str = match ensure_child_dir(dir, "revisions", "revisions directory") {
+        .Ok(v) => v,
+        .Err(e) => {
+            cleanup_new_asset(dir, created_asset)
+            return .Err(e)
+        },
+    }
     let object_hash: str = identity.digest(canonical_next)
     let rev_text: str = revision_record(.Some(base.clone()), object_hash)
     let revision: str = identity.digest(rev_text)
     let obj_path: str = std.path.join(objects_dir, object_hash)
     let rev_path: str = std.path.join(revisions_dir, "${revision}.json")
-    let obj_created: bool = write_cas(obj_path, canonical_next, "object", MAX_OBJECT_BYTES)?
+    let obj_created: bool = match write_cas(obj_path, canonical_next, "object", MAX_OBJECT_BYTES) {
+        .Ok(v) => v,
+        .Err(e) => {
+            cleanup_new_asset(dir, created_asset)
+            return .Err(e)
+        },
+    }
     let rev_created: bool = match write_cas(rev_path, rev_text, "revision", MAX_RECORD_BYTES) {
         .Ok(v) => v,
         .Err(e) => {
             if obj_created { remove_quiet(obj_path) }
+            cleanup_new_asset(dir, created_asset)
             return .Err(e)
         },
     };
@@ -905,6 +1163,7 @@ pub fn commit(
             if rev_created { remove_quiet(rev_path) }
             if obj_created { remove_quiet(obj_path) }
         }
+        cleanup_new_asset(dir, created_asset)
         if save_error.len > 0u64 { return .Err(save_error) }
         return .Err("IO_ERROR: could not save project manifest")
     }
