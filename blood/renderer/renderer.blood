@@ -36,6 +36,9 @@ priv struct Slot {
     offset_frames: u64,
     dev: rack.Device,
     det_dev: Option<rack.Device>,
+    params: std.json.Value,
+    key_node: Option<str>,
+    key_active: bool,
 }
 
 priv struct NodeState {
@@ -94,6 +97,58 @@ priv struct ChokePlan {
     slot_idx: u64,
     off_by: Vec<u64>,
     triggers: Vec<ChokeTrigger>,
+}
+
+@derive(Copy)
+priv struct MeterCtx {
+    rate: u64,
+    block_start: u64,
+    plan_from: u64,
+    plan_until: u64,
+    plan_frames: u64,
+    want: bool,
+}
+
+priv struct DynTel {
+    frames: u64,
+    window_frames: u64,
+    count: u64,
+    rate: u64,
+    key: Option<str>,
+    db: Vec<f32>,
+    at: Vec<i64>,
+    trig: Vec<i64>,
+}
+
+priv struct TelAcc {
+    id: str,
+    kind: str,
+    blocks: u64,
+    active_blocks: u64,
+    keys: Vec<str>,
+    max_vals: Vec<f64>,
+    sum_vals: Vec<f64>,
+    dyn_tel: Option<DynTel>,
+}
+
+priv struct LimState {
+    ring_l: Vec<f64>,
+    ring_r: Vec<f64>,
+    kernels: Vec<f64>,
+    dq_i: Vec<f64>,
+    dq_v: Vec<f64>,
+    size: u64,
+    look: u64,
+    ceiling: f64,
+    in_g: f64,
+    rel_c: f64,
+    atk_c: f64,
+    bound: f64,
+    n_abs: u64,
+    g_env: f64,
+    head: u64,
+    count: u64,
+    trig_c: i64,
 }
 
 priv fn js_round(x: f64) -> f64 {
@@ -753,6 +808,24 @@ priv fn node_has_active_sidechain(graph: view std.json.Value, node_id: str) -> b
     }
 }
 
+priv fn sidechain_edge_info(graph: view std.json.Value, device_id: str) -> (Option<str>, bool) {
+    match graph.get_view("edges") {
+        .Some(ev) => match ev {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let e = items.slice(i, i + 1)[0]
+                    if get_str(e, "via", "") == "sidechain" && get_str(e, "device", "") == device_id {
+                        return (.Some(get_str(e, "from", "")), get_bool(e, "active", false))
+                    }
+                }
+                (.None, false)
+            },
+            _ => (.None, false),
+        },
+        .None => (.None, false),
+    }
+}
+
 priv fn find_item_by_id(list_v: view std.json.Value, id: str) -> Option<std.json.Value> {
     match list_v {
         .List { items } => {
@@ -1174,6 +1247,9 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
             offset_frames: upstream_frames,
             dev: dev,
             det_dev: .None,
+            params: empty_object(),
+            key_node: .None,
+            key_active: false,
         })
         mut_source_assigned = true
     }
@@ -1193,6 +1269,13 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         }
         let off_ms = upstream_ms + mut_cum_latency
         let offset_frames = ms_to_frames(off_ms, rate)
+        let ins_key_node: Option<str> = .None
+        let ins_key_active = false
+        if ins.keyed {
+            let pair = sidechain_edge_info(graph, ins.id)
+            ins_key_node = pair.0
+            ins_key_active = pair.1
+        }
         slots.push(Slot {
             id: ins.id,
             kind: ins.kind,
@@ -1202,6 +1285,9 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
             offset_frames: offset_frames,
             dev: dev,
             det_dev: det_dev,
+            params: ins.params.clone(),
+            key_node: ins_key_node,
+            key_active: ins_key_active,
         })
         mut_cum_latency += ins.latency_ms
     }
@@ -1473,7 +1559,662 @@ priv fn sort_unique_marks(mut marks: Vec<ChokeTrigger>) -> Vec<ChokeTrigger> {
     out
 }
 
+
+priv fn meter_range(slot_offset: u64, dev_latency: u64, block_start: u64, n: u64, plan_from: u64, plan_until: u64) -> Option<(u64, u64)> {
+    let offset = slot_offset.to_i64() + dev_latency.to_i64() - block_start.to_i64()
+    let from_i = plan_from.to_i64() + offset
+    let until_i = plan_until.to_i64() + offset
+    let n_i = n.to_i64()
+    if from_i >= n_i || until_i <= 0i64 { return .None }
+    let mut_from = if from_i > 0i64 { from_i.to_u64() } else { 0u64 }
+    let mut_until = if until_i > n_i { n } else { until_i.to_u64() }
+    if mut_from >= mut_until { return .None }
+    .Some((mut_from, mut_until))
+}
+
+priv fn tel_r1(x: f64) -> f64 { js_round(x * 10.0) / 10.0 }
+
+priv fn tel_r2(x: f64) -> f64 { js_round(x * 100.0) / 100.0 }
+
+priv fn tel_r3(x: f64) -> f64 { js_round(x * 1000.0) / 1000.0 }
+
+priv fn dyn_plan_info(frames: u64, rate: u64) -> (u64, u64) {
+    let min_f = js_round((100.0 * rate.to_f64()) / 1000.0)
+    let min_frames = if min_f > 1.0 { min_f.to_u64() } else { 1u64 }
+    let q = (frames + 63u64) / 64u64
+    let cw = if q == 0u64 { 1u64 } else { q }
+    let wf = if cw > min_frames { cw } else { min_frames }
+    let count = if frames == 0u64 { 0u64 } else { (frames + wf - 1u64) / wf }
+    (wf, count)
+}
+
+priv fn make_dyn_tel(frames: u64, rate: u64, key: Option<str>) -> DynTel {
+    let (wf, count) = dyn_plan_info(frames, rate)
+    let db: Vec<f32> = Vec.new<f32>()
+    let at: Vec<i64> = Vec.new<i64>()
+    let trig: Vec<i64> = Vec.new<i64>()
+    for _ in 0..count {
+        db.push(0.0f32)
+        at.push(0i64)
+        trig.push(0i64)
+    }
+    DynTel { frames: frames, window_frames: wf, count: count, rate: rate, key: key.clone(), db: db, at: at, trig: trig }
+}
+
+priv fn record_dyn_tel(mut dt: DynTel, db: f64, at: i64, trig: i64) {
+    if !(db > 0.0) || at < 0i64 { return }
+    let at_u = at.to_u64()
+    if at_u >= dt.frames || dt.window_frames == 0u64 { return }
+    let w = at_u / dt.window_frames
+    if w >= dt.count { return }
+    let cur = dt.db[w].to_f64()
+    if db <= cur { return }
+    dt.db[w] = db.to_f32()
+    dt.at[w] = at
+    dt.trig[w] = trig
+}
+
+priv fn tel_acc_index(mut accs: Vec<TelAcc>, id: str, kind: str) -> u64 {
+    for i in 0..accs.len() {
+        if accs[i].id == id { return i }
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let max_vals: Vec<f64> = Vec.new<f64>()
+    let sum_vals: Vec<f64> = Vec.new<f64>()
+    accs.push(TelAcc {
+        id: id.clone(), kind: kind.clone(), blocks: 0u64, active_blocks: 0u64,
+        keys: keys, max_vals: max_vals, sum_vals: sum_vals, dyn_tel: .None,
+    })
+    accs.len() - 1u64
+}
+
+priv fn tel_set(mut keys: Vec<str>, mut vals: Vec<f64>, key: str, v: f64) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            vals[i] = v
+            return
+        }
+    }
+    keys.push(key.clone())
+    vals.push(v)
+}
+
+priv fn tel_add_block(mut acc: TelAcc, keys: Vec<str>, vals: Vec<f64>) {
+    acc.blocks += 1u64
+    let active = false
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v = vals[i]
+        if !std.f64.is_finite(v) { continue }
+        let found = 0u64
+        let hit = false
+        for j in 0..acc.keys.len() {
+            if acc.keys[j] == k { found = j; hit = true; break }
+        }
+        if hit {
+            if v > acc.max_vals[found] { acc.max_vals[found] = v }
+            acc.sum_vals[found] += v
+        } else {
+            acc.keys.push(k.clone())
+            acc.max_vals.push(v)
+            acc.sum_vals.push(v)
+        }
+        if k == "gainReductionDb" && v > 0.1 { active = true }
+    }
+    if active { acc.active_blocks += 1u64 }
+}
+
+priv fn tel_block_values(tel: std.json.Value) -> (Vec<str>, Vec<f64>) {
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<f64> = Vec.new<f64>()
+    match tel {
+        .Object { keys: ks, values: vs } => {
+            let n = std.num.min<u64>(ks.len(), vs.len())
+            for i in 0..n {
+                match vs[i].as_f64() {
+                    .Some(v) => {
+                        if std.f64.is_finite(v) {
+                            keys.push(ks[i].clone())
+                            vals.push(v)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    (keys, vals)
+}
+
+priv fn tel_num(tel: std.json.Value, key: str) -> Option<f64> {
+    match tel.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn dyn_ms_i64(frames: i64, rate: u64) -> f64 {
+    tel_r1((frames.to_f64() * 1000.0) / rate.to_f64())
+}
+
+priv fn finish_dyn(dt: DynTel) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("durationMs", std.json.Value.from_f64(dyn_ms_i64(dt.frames.to_i64(), dt.rate)))
+    o.push("windowMs", std.json.Value.from_f64(dyn_ms_i64(dt.window_frames.to_i64(), dt.rate)))
+    o.push("windows", std.json.Value.from_u64(dt.count))
+    match dt.key {
+        .Some(k) => o.push("key", .Str { value: k.clone() }),
+        .None => {},
+    }
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for w in 0..dt.count {
+        let dbv = dt.db[w].to_f64()
+        if dbv < 0.1 { continue }
+        let row_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let start_f = (w * dt.window_frames).to_i64()
+        row_items.push(std.json.Value.from_f64(dyn_ms_i64(start_f, dt.rate)))
+        row_items.push(std.json.Value.from_f64(tel_r2(dbv)))
+        row_items.push(std.json.Value.from_f64(dyn_ms_i64(dt.at[w], dt.rate)))
+        row_items.push(std.json.Value.from_f64(dyn_ms_i64(dt.trig[w], dt.rate)))
+        rows.push(.List { items: row_items })
+    }
+    o.push("rows", .List { items: rows })
+    o.finish()
+}
+
+priv fn finish_tel(acc: TelAcc) -> std.json.Value {
+    let max_b: std.json.ObjectBuilder = std.json.object()
+    let mean_b: std.json.ObjectBuilder = std.json.object()
+    let denom = if acc.blocks > 0u64 { acc.blocks.to_f64() } else { 1.0 }
+    for i in 0..acc.keys.len() {
+        max_b.push(acc.keys[i].clone(), std.json.Value.from_f64(acc.max_vals[i]))
+        mean_b.push(acc.keys[i].clone(), std.json.Value.from_f64(tel_r3(acc.sum_vals[i] / denom)))
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("type", .Str { value: acc.kind.clone() })
+    o.push("blocks", std.json.Value.from_u64(acc.blocks))
+    o.push("activeBlocks", std.json.Value.from_u64(acc.active_blocks))
+    let share = if acc.blocks > 0u64 { tel_r3(acc.active_blocks.to_f64() / acc.blocks.to_f64()) } else { 0.0 }
+    o.push("activeShare", std.json.Value.from_f64(share))
+    o.push("max", max_b.finish())
+    o.push("mean", mean_b.finish())
+    match acc.dyn_tel {
+        .Some(dt) => o.push("windows", finish_dyn(dt)),
+        .None => {},
+    }
+    o.finish()
+}
+
+priv fn is_dynamics_kind(kind: str) -> bool {
+    kind == "stock.compressor" || kind == "stock.gate" || kind == "stock.limiter" || kind == "stock.multiband" || kind == "stock.deesser" || kind == "stock.transient"
+}
+
+priv fn tel_param_num(params: view std.json.Value, key: str, lo: f64, hi: f64, def: f64) -> f64 {
+    match params.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => if std.f64.is_finite(n) && n >= lo && n <= hi { n } else { def },
+            .None => def,
+        },
+        .None => def,
+    }
+}
+
+priv fn tel_param_flag(params: view std.json.Value, key: str, def: bool) -> bool {
+    match params.get_view(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => def,
+        },
+        .None => def,
+    }
+}
+
+priv fn tel_db(v: f64) -> f64 { std.f64.pow(10.0, v / 20.0) }
+
+priv fn tel_coef(ms: f64, sr: f64) -> f64 {
+    if ms <= 0.0 { 1.0 } else { 1.0 - std.f64.exp(-1000.0 / (ms * sr)) }
+}
+
+priv fn tel_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    let x = if v < lo { lo } else { v }
+    if x > hi { hi } else { x }
+}
+
+priv fn gain_peak_range(block: signal.Block, params: view std.json.Value, from: u64, until: u64) -> f64 {
+    let trim_db = tel_param_num(params, "trimDb", -24.0, 24.0, 0.0) + tel_param_num(params, "fadeDb", -96.0, 0.0, 0.0)
+    let trim = tel_db(trim_db)
+    let width = tel_param_num(params, "width", 0.0, 2.0, 1.0)
+    let mono = tel_param_flag(params, "mono", false)
+    let inv_l = tel_param_flag(params, "invertL", false)
+    let inv_r = tel_param_flag(params, "invertR", false)
+    let peak = 0.0
+    for i in from..until {
+        let x = block.left[i].to_f64()
+        let y = block.right[i].to_f64()
+        let ox = if mono { (x + y) / 2.0 } else if width != 1.0 { let m = (x + y) / 2.0; let s = ((x - y) / 2.0) * width; m + s } else { x }
+        let oy = if mono { (x + y) / 2.0 } else if width != 1.0 { let m = (x + y) / 2.0; let s = ((x - y) / 2.0) * width; m - s } else { y }
+        let lx = if inv_l { -ox } else { ox } * trim
+        let ly = if inv_r { -oy } else { oy } * trim
+        let a = std.f64.max(std.f64.abs(lx), std.f64.abs(ly))
+        if a > peak { peak = a }
+    }
+    peak
+}
+
+priv fn sidechain_at(sc: Option<signal.Block>, i: u64) -> Option<signal.Block> {
+    match sc {
+        .Some(b) => {
+            let l: Vec<f32> = Vec.with_capacity<f32>(1)
+            let r: Vec<f32> = Vec.with_capacity<f32>(1)
+            l.push(b.left[i])
+            r.push(b.right[i])
+            .Some(signal.Block { left: l, right: r })
+        },
+        .None => .None,
+    }
+}
+
+priv fn sidechain_vals(sc: Option<signal.Block>, i: u64, fl: f64, fr: f64) -> (f64, f64) {
+    match sc {
+        .Some(b) => (b.left[i].to_f64(), b.right[i].to_f64()),
+        .None => (fl, fr),
+    }
+}
+
+priv fn events_at(events: Vec<signal.Automation>, i: u64) -> Vec<signal.Automation> {
+    let out: Vec<signal.Automation> = Vec.new<signal.Automation>()
+    for e in 0..events.len() {
+        if events[e].offset == i {
+            out.push(signal.Automation { offset: 0u64, parameter: events[e].parameter.clone(), value: events[e].value })
+        }
+    }
+    out
+}
+
+priv fn single_block(l: f32, r: f32) -> signal.Block {
+    let lv: Vec<f32> = Vec.with_capacity<f32>(1)
+    let rv: Vec<f32> = Vec.with_capacity<f32>(1)
+    lv.push(l)
+    rv.push(r)
+    signal.Block { left: lv, right: rv }
+}
+
+priv fn lim_bessel_i0(x: f64) -> f64 {
+    let s = 1.0
+    let t = 1.0
+    for k in 1..60u64 {
+        let kf = k.to_f64()
+        t *= (x * x) / (4.0 * kf * kf)
+        s += t
+    }
+    s
+}
+
+priv fn lim_dummy() -> LimState {
+    LimState {
+        ring_l: Vec.new<f64>(), ring_r: Vec.new<f64>(), kernels: Vec.new<f64>(), dq_i: Vec.new<f64>(), dq_v: Vec.new<f64>(), size: 0u64, look: 0u64,
+        ceiling: 1.0, in_g: 1.0, rel_c: 1.0, atk_c: 1.0, bound: 1.0, n_abs: 0u64,
+        g_env: 1.0, head: 0u64, count: 0u64, trig_c: -1i64,
+    }
+}
+
+priv fn lim_open(params: view std.json.Value, rate: u64) -> LimState {
+    let sr = rate.to_f64()
+    let in_g = tel_db(tel_param_num(params, "inputGainDb", -24.0, 24.0, 0.0))
+    let ceil_param = tel_param_num(params, "ceilingDbtp", -12.0, 0.0, -1.0)
+    let ceiling = tel_db(ceil_param - 0.03)
+    let rel_c = tel_coef(tel_param_num(params, "releaseMs", 10.0, 1000.0, 100.0), sr)
+    let la_ms = tel_param_num(params, "lookaheadMs", 0.0, 10.0, 4.0)
+    let max_look = js_round((10.0 * sr) / 1000.0).to_u64()
+    let l_round = js_round((la_ms * sr) / 1000.0)
+    let l_clamped = tel_clamp(l_round, 0.0, max_look.to_f64())
+    let look = l_clamped.to_u64()
+    let size = max_look + 80u64
+    let dq_cap = max_look + 128u64
+    let lead = look.to_i64() - 31i64
+    let atk_c = if look == 0u64 || lead <= 0i64 { 1.0 } else { 1.0 - std.f64.exp(-8.0 / lead.to_f64()) }
+    let ring_l: Vec<f64> = Vec.new<f64>()
+    let ring_r: Vec<f64> = Vec.new<f64>()
+    for _ in 0..size { ring_l.push(0.0); ring_r.push(0.0) }
+    let kernels: Vec<f64> = Vec.new<f64>()
+    for _ in 0..128u64 { kernels.push(0.0) }
+    let i0b = lim_bessel_i0(8.0)
+    let max_sum = 0.0
+    for p in 0..4u64 {
+        let pf = p.to_f64()
+        let sum = 0.0
+        for j in 0..32u64 {
+            let d = 0.0 - pf / 4.0 - (j.to_f64() - 16.0)
+            let sinc = if d == 0.0 { 1.0 } else { std.f64.sin(std.f64.PI * d) / (std.f64.PI * d) }
+            let r = d / 16.0
+            let ar = std.f64.abs(r)
+            let window = if ar <= 1.0 {
+                let rad = 1.0 - r * r
+                let qv = if rad < 0.0 { 0.0 } else { rad }
+                lim_bessel_i0(8.0 * std.f64.sqrt(qv)) / i0b
+            } else { 0.0 }
+            let h = sinc * window
+            kernels[p * 32u64 + j] = h
+            sum += h
+        }
+        let asum = 0.0
+        for j in 0..32u64 {
+            let idx = p * 32u64 + j
+            let h = kernels[idx] / sum
+            kernels[idx] = h
+            asum += std.f64.abs(h)
+        }
+        if asum > max_sum { max_sum = asum }
+    }
+    let dq_i: Vec<f64> = Vec.new<f64>()
+    let dq_v: Vec<f64> = Vec.new<f64>()
+    for _ in 0..dq_cap { dq_i.push(0.0); dq_v.push(0.0) }
+    LimState {
+        ring_l: ring_l, ring_r: ring_r, kernels: kernels, dq_i: dq_i, dq_v: dq_v,
+        size: size, look: look, ceiling: ceiling, in_g: in_g, rel_c: rel_c, atk_c: atk_c,
+        bound: 1e-9 + max_sum, n_abs: 0u64, g_env: 1.0, head: 0u64, count: 0u64, trig_c: -1i64,
+    }
+}
+
+priv fn lim_centred_peak(obs: view LimState, i: u64, floor: f64) -> f64 {
+    let pk = 0.0
+    let ii = i.to_i64()
+    let size = obs.size
+    for ch in 0..2u64 {
+        let wmax = 0.0
+        let win: Vec<f64> = Vec.with_capacity<f64>(33)
+        for j in 0..32u64 {
+            let idx = ii + j.to_i64() - 16i64
+            let v = if idx < 0i64 { 0.0 } else {
+                let q = idx.to_u64() % size
+                if ch == 0u64 { obs.ring_l[q] } else { obs.ring_r[q] }
+            }
+            win.push(v)
+            let a = std.f64.abs(v)
+            if a > wmax { wmax = a }
+        }
+        let centre = std.f64.abs(win[16])
+        if centre > pk { pk = centre }
+        if wmax * obs.bound <= floor {
+            if wmax > pk { pk = wmax }
+        } else {
+            for ph in 1..4u64 {
+                let sum = 0.0
+                for j in 0..32u64 {
+                    sum += win[j] * obs.kernels[ph * 32u64 + j]
+                }
+                let a = std.f64.abs(sum)
+                if a > pk { pk = a }
+            }
+        }
+    }
+    pk
+}
+
+priv fn lim_apply_events(mut st: LimState, events: Vec<signal.Automation>, i: u64, rate: u64) {
+    for e in 0..events.len() {
+        if events[e].offset != i { continue }
+        let name = events[e].parameter.clone()
+        let val = events[e].value
+        if !std.f64.is_finite(val) { continue }
+        if name == "inputGainDb" && val >= -24.0 && val <= 24.0 {
+            st.in_g = tel_db(val)
+        } else if name == "ceilingDbtp" && val >= -12.0 && val <= 0.0 {
+            st.ceiling = tel_db(val - 0.03)
+        } else if name == "releaseMs" && val >= 10.0 && val <= 1000.0 {
+            st.rel_c = tel_coef(val, rate.to_f64())
+        }
+    }
+}
+
+priv fn lim_obs_step(mut st: LimState, xl0: f64, xr0: f64) {
+    let xl = xl0 * st.in_g
+    let xr = xr0 * st.in_g
+    let slot = st.n_abs % st.size
+    st.ring_l[slot] = xl.to_f32().to_f64()
+    st.ring_r[slot] = xr.to_f32().to_f64()
+    let n_abs_i = st.n_abs.to_i64()
+    if st.look > 0u64 {
+        let i_new_i = n_abs_i - 15i64
+        if i_new_i >= 0i64 {
+            let pk = lim_centred_peak(st, i_new_i.to_u64(), st.ceiling)
+            let need = if pk > st.ceiling { st.ceiling / pk } else { 1.0 }
+            while st.count > 0u64 {
+                let last = st.head + st.count - 1u64
+                if st.dq_v[last] >= need { st.count -= 1u64 } else { break }
+            }
+            let mut_tail = st.head + st.count
+            let cap = st.dq_i.len()
+            if mut_tail >= cap {
+                for k in 0..st.count {
+                    st.dq_i[k] = st.dq_i[st.head + k]
+                    st.dq_v[k] = st.dq_v[st.head + k]
+                }
+                st.head = 0u64
+                mut_tail = st.count
+            }
+            st.dq_i[mut_tail] = i_new_i.to_f64()
+            st.dq_v[mut_tail] = need
+            st.count += 1u64
+        }
+        let m_i = n_abs_i - st.look.to_i64()
+        let min_idx = m_i - 15i64
+        while st.count > 0u64 && st.dq_i[st.head] < min_idx.to_f64() {
+            st.head += 1u64
+            st.count -= 1u64
+        }
+        let active = if st.count > 0u64 { st.dq_v[st.head] } else { 1.0 }
+        if active < st.g_env {
+            st.g_env += (active - st.g_env) * st.atk_c
+            st.trig_c = st.dq_i[st.head].to_i64()
+        } else if active > st.g_env {
+            st.g_env += (active - st.g_env) * st.rel_c
+        }
+        if st.g_env < 0.0 { st.g_env = 0.0 }
+        if st.g_env > 1.0 { st.g_env = 1.0 }
+    } else {
+        let pk = std.f64.max(std.f64.abs(xl), std.f64.abs(xr))
+        let target = if pk > st.ceiling { st.ceiling / pk } else { 1.0 }
+        if target < st.g_env { st.g_env = target } else if target > st.g_env { st.g_env += (target - st.g_env) * st.rel_c }
+    }
+    st.n_abs += 1u64
+}
+
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn process_slot(
+    mut dev: rack.Device,
+    mut block: signal.Block,
+    ctx: signal.Context,
+    slot_id: str,
+    kind: str,
+    params: std.json.Value,
+    key_node: Option<str>,
+    key_active: bool,
+    is_source: bool,
+    slot_offset: u64,
+    mc: MeterCtx,
+    mut accs: Vec<TelAcc>,
+    mut lim_states: Vec<Option<LimState>>,
+    slot_idx: u64,
+) -> Result<(), str> {
+    let n = block.left.len()
+    let meter_from = 0u64
+    let meter_until = 0u64
+    let meter_active = false
+    let dev_latency = 0u64
+    if mc.want && !is_source {
+        dev_latency = rack.latency(dev)
+        match meter_range(slot_offset, dev_latency, mc.block_start, n, mc.plan_from, mc.plan_until) {
+            .Some(pair) => {
+                meter_from = pair.0
+                meter_until = pair.1
+                meter_active = true
+            },
+            .None => {},
+        }
+    }
+    let split = mc.want && !is_source && is_dynamics_kind(kind) && (meter_active || kind == "stock.limiter")
+    if split {
+        let acc_idx = 0u64
+        if meter_active {
+            acc_idx = tel_acc_index(mut accs, slot_id, kind)
+        }
+        let lim_obs = lim_dummy()
+        if kind == "stock.limiter" {
+            let prev = std.mem.replace<Option<LimState>>(mut lim_states[slot_idx], .None)
+            lim_obs = match prev {
+                .Some(s) => s,
+                .None => lim_open(params, mc.rate),
+            }
+        }
+        let dyn_key: Option<str> = if key_active { clone_opt_str(key_node) } else { .None }
+        let max_gr = 0.0
+        let max_det = -1.0e300
+        let max_tr_red = 0.0
+        let key_peak = -1.0
+        let key_at = 0i64
+        for i in 0..n {
+            let orig_l = block.left[i]
+            let orig_r = block.right[i]
+            if kind == "stock.limiter" {
+                lim_apply_events(mut lim_obs, ctx.events, i, mc.rate)
+                lim_obs_step(mut lim_obs, orig_l.to_f64(), orig_r.to_f64())
+            }
+            let in_meter = meter_active && i >= meter_from && i < meter_until
+            if in_meter && kind == "stock.compressor" {
+                let (kl, kr) = sidechain_vals(ctx.sidechain, i, orig_l.to_f64(), orig_r.to_f64())
+                let a = std.f64.max(std.f64.abs(kl), std.f64.abs(kr))
+                if a > key_peak {
+                    key_peak = a
+                    key_at = i.to_i64()
+                }
+            }
+            let bl = single_block(orig_l, orig_r)
+            let sub_ctx = signal.Context {
+                frame: ctx.frame + i,
+                bpm: ctx.bpm,
+                bpm_end: ctx.bpm_end,
+                notes: Vec.new<signal.Note>(),
+                controls: Vec.new<signal.NoteControl>(),
+                events: events_at(ctx.events, i),
+                sidechain: sidechain_at(ctx.sidechain, i),
+            }
+            rack.process(mut dev, mut bl, sub_ctx)?
+            block.left[i] = bl.left[0]
+            block.right[i] = bl.right[0]
+            if in_meter {
+                let tv = rack.telemetry(dev)
+                if kind == "stock.compressor" {
+                    let gr = tel_num(tv, "gainReductionDb") ?? 0.0
+                    let det = tel_num(tv, "detectorDb") ?? -120.0
+                    if gr > max_gr { max_gr = gr }
+                    if det > max_det { max_det = det }
+                    if gr > 0.0 {
+                        let at_i = mc.block_start.to_i64() + i.to_i64() - slot_offset.to_i64() - dev_latency.to_i64() - mc.plan_from.to_i64()
+                        let trig_i = mc.block_start.to_i64() + key_at - slot_offset.to_i64() - mc.plan_from.to_i64()
+                        let prev_dt = std.mem.replace<Option<DynTel>>(mut accs[acc_idx].dyn_tel, .None)
+                        let mut_dt = match prev_dt {
+                            .Some(d) => d,
+                            .None => make_dyn_tel(mc.plan_frames, mc.rate, clone_opt_str(dyn_key)),
+                        }
+                        record_dyn_tel(mut mut_dt, gr, at_i, trig_i)
+                        accs[acc_idx].dyn_tel = .Some(mut_dt)
+                    }
+                } else if kind == "stock.limiter" {
+                    let gr = tel_num(tv, "gainReductionDb") ?? 0.0
+                    if gr > max_gr { max_gr = gr }
+                    if gr > 0.0 {
+                        let at_i = mc.block_start.to_i64() + i.to_i64() - slot_offset.to_i64() - dev_latency.to_i64() - mc.plan_from.to_i64()
+                        let tg = if lim_obs.look == 0u64 { mc.block_start.to_i64() + i.to_i64() } else { lim_obs.trig_c }
+                        let trig_i = tg - slot_offset.to_i64() - mc.plan_from.to_i64()
+                        let prev_dt = std.mem.replace<Option<DynTel>>(mut accs[acc_idx].dyn_tel, .None)
+                        let mut_dt = match prev_dt {
+                            .Some(d) => d,
+                            .None => make_dyn_tel(mc.plan_frames, mc.rate, clone_opt_str(dyn_key)),
+                        }
+                        record_dyn_tel(mut mut_dt, gr, at_i, trig_i)
+                        accs[acc_idx].dyn_tel = .Some(mut_dt)
+                    }
+                } else if kind == "stock.transient" {
+                    let gdb = tel_num(tv, "gainDb") ?? 0.0
+                    let red = if -gdb > 0.0 { -gdb } else { 0.0 }
+                    if red > max_tr_red { max_tr_red = red }
+                } else {
+                    let gr = tel_num(tv, "gainReductionDb") ?? 0.0
+                    if gr > max_gr { max_gr = gr }
+                }
+            }
+        }
+        if kind == "stock.limiter" {
+            lim_states[slot_idx] = .Some(lim_obs)
+        }
+        if meter_active {
+            let tv_final = rack.telemetry(dev)
+            let (keys_raw, vals_raw) = tel_block_values(tv_final)
+            let keys = keys_raw
+            let vals = vals_raw
+            if kind == "stock.compressor" {
+                tel_set(mut keys, mut vals, "gainReductionDb", max_gr)
+                tel_set(mut keys, mut vals, "detectorDb", max_det)
+            } else if kind == "stock.gate" {
+                tel_set(mut keys, mut vals, "gainReductionDb", max_gr)
+                tel_set(mut keys, mut vals, "peakGainReductionDb", max_gr)
+            } else if kind == "stock.limiter" {
+                tel_set(mut keys, mut vals, "gainReductionDb", max_gr)
+                tel_set(mut keys, mut vals, "peakGainReductionDb", max_gr)
+            } else if kind == "stock.multiband" {
+                tel_set(mut keys, mut vals, "gainReductionDb", max_gr)
+            } else if kind == "stock.deesser" {
+                tel_set(mut keys, mut vals, "gainReductionDb", max_gr)
+            } else if kind == "stock.transient" {
+                tel_set(mut keys, mut vals, "gainReductionDb", max_tr_red)
+            }
+            tel_add_block(mut accs[acc_idx], keys, vals)
+        }
+        return .Ok(())
+    }
+    let gain_peak = 0.0
+    if meter_active && kind == "stock.gain" {
+        gain_peak = gain_peak_range(block, params, meter_from, meter_until)
+    }
+    rack.process(mut dev, mut block, ctx)?
+    if mc.want && !is_source && meter_active {
+        let acc_idx = tel_acc_index(mut accs, slot_id, kind)
+        let tv_final = rack.telemetry(dev)
+        let (keys_raw, vals_raw) = tel_block_values(tv_final)
+        let keys = keys_raw
+        let vals = vals_raw
+        if kind == "stock.gain" {
+            tel_set(mut keys, mut vals, "peak", gain_peak)
+        }
+        tel_add_block(mut accs[acc_idx], keys, vals)
+    }
+    .Ok(())
+}
+
+pub fn render_with_telemetry(score_value: std.json.Value, plan: std.json.Value, args: std.json.Value) -> Result<(wav.Audio, std.json.Value), str> {
+    render_inner(score_value, plan, args, true)
+}
+
 pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.Value) -> Result<wav.Audio, str> {
+    match render_inner(score_value, plan, args, false) {
+        .Ok(pair) => .Ok(pair.0),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn render_inner(score_value: std.json.Value, plan: std.json.Value, args: std.json.Value, want_tel: bool) -> Result<(wav.Audio, std.json.Value), str> {
     let pl = parse_plan(plan)?
     let rate = pl.rate
     let frames = pl.frames
@@ -1651,12 +2392,24 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
     }
     let out_l: Vec<f32> = Vec.with_capacity<f32>(frames)
     let out_r: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let tel_accs: Vec<TelAcc> = Vec.new<TelAcc>()
+    let lim_states: Vec<Option<LimState>> = Vec.new<Option<LimState>>()
+    if want_tel {
+        let mut_total = 0u64
+        for ni in 0..nodes.len() { mut_total += nodes[ni].slots.len() }
+        for _ in 0..mut_total { lim_states.push(.None) }
+    }
     let first_raw = pl.from + tap_latency
     let end = pl.until + tap_latency
     let block_start: u64 = 0
     while block_start < end {
         let rem = end - block_start
         let n = if rem > BLOCK_FRAMES { BLOCK_FRAMES } else { rem }
+        let mc = MeterCtx {
+            rate: rate, block_start: block_start, plan_from: pl.from,
+            plan_until: pl.until, plan_frames: frames, want: want_tel,
+        }
+        let slot_linear = 0u64
         let tap_block: Option<signal.Block> = .None
         let mut_tap = tap_block
         for ni in 0..nodes.len() {
@@ -1722,7 +2475,13 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
                 }
             }
             for si in 0..nodes[ni].slots.len() {
+                let slot_idx = slot_linear
+                slot_linear += 1u64
                 let slot_id = nodes[ni].slots[si].id.clone()
+                let slot_kind = nodes[ni].slots[si].kind.clone()
+                let slot_params: std.json.Value = if want_tel { nodes[ni].slots[si].params.clone() } else { .Null }
+                let slot_key_node: Option<str> = if want_tel { clone_opt_str(nodes[ni].slots[si].key_node) } else { .None }
+                let slot_key_active = if want_tel { nodes[ni].slots[si].key_active } else { false }
                 let is_source = nodes[ni].slots[si].is_source
                 if is_source && nodes[ni].slots[si].kind == "stock.synth" {
                     for i in 0..note_ctx.notes.len() { note_ctx.notes[i].detune /= 100.0 }
@@ -1767,7 +2526,7 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
                         events: slot_events,
                         sidechain: clone_option_block(mut_sc),
                     }
-                    match rack.process(mut nodes[ni].slots[si].dev, mut block, ctx) {
+                    match process_slot(mut nodes[ni].slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut tel_accs, mut lim_states, slot_idx) {
                         .Ok(_) => {},
                         .Err(e) => return .Err("DEVICE: ${e}"),
                     }
@@ -1815,7 +2574,7 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
                             events: slot_events,
                             sidechain: mut_sc,
                         }
-                        match rack.process(mut nodes[ni].slots[si].dev, mut block, ctx) {
+                        match process_slot(mut nodes[ni].slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut tel_accs, mut lim_states, slot_idx) {
                             .Ok(_) => {},
                             .Err(e) => return .Err("DEVICE: ${e}"),
                         }
@@ -1876,5 +2635,14 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
     if ceiling.retained_at(graph, pl.tap, rate) is .Some(limit) {
         ceiling.trim(mut audio, limit)?
     }
-    .Ok(audio)
+    let tel_out: std.json.ObjectBuilder = std.json.object()
+    for i in 0..tel_accs.len() {
+        let dummy = TelAcc {
+            id: "", kind: "", blocks: 0u64, active_blocks: 0u64,
+            keys: Vec.new<str>(), max_vals: Vec.new<f64>(), sum_vals: Vec.new<f64>(), dyn_tel: .None,
+        }
+        let acc = std.mem.replace<TelAcc>(mut tel_accs[i], dummy)
+        tel_out.push(acc.id, finish_tel(acc))
+    }
+    .Ok((audio, tel_out.finish()))
 }

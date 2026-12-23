@@ -399,3 +399,250 @@ test "native-choke-planning-matches-legacy" {
         }
     }
 }
+priv fn obj_lookup(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key { return .Some(values.get(i).clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn strip_windows(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == "windows" { continue }
+                o.push(keys.get(i).clone(), values.get(i).clone())
+            }
+            o.finish()
+        },
+        _ => v,
+    }
+}
+
+priv fn json_diff(path: str, expected: std.json.Value, actual: std.json.Value) -> Option<str> {
+    if expected.is_object() {
+        if !actual.is_object() { return .Some("${path}: expected object, got ${actual.encode()}") }
+        match expected {
+            .Object { keys: ek, values: ev } => match actual {
+                .Object { keys: ak, values: av } => {
+                    if ek.len() != ak.len() {
+                        return .Some("${path}: keys ${ek.len()} != ${ak.len()} expected=${expected.encode()} actual=${actual.encode()}")
+                    }
+                    for i in 0..ek.len() {
+                        if ek.get(i) != ak.get(i) {
+                            return .Some("${path}: key[${i}] ${ek.get(i)} != ${ak.get(i)}")
+                        }
+                        match json_diff("${path}.${ek.get(i)}", ev.get(i), av.get(i)) {
+                            .Some(m) => return .Some(m),
+                            .None => {},
+                        }
+                    }
+                    .None
+                },
+                _ => .None,
+            },
+            _ => .None,
+        }
+    } else if expected.is_array() {
+        if !actual.is_array() { return .Some("${path}: expected array, got ${actual.encode()}") }
+        match expected {
+            .List { items: ei } => match actual {
+                .List { items: ai } => {
+                    if ei.len() != ai.len() { return .Some("${path}: array len ${ei.len()} != ${ai.len()} expected=${expected.encode()} actual=${actual.encode()}") }
+                    for i in 0..ei.len() {
+                        match json_diff("${path}[${i}]", ei.get(i), ai.get(i)) {
+                            .Some(m) => return .Some(m),
+                            .None => {},
+                        }
+                    }
+                    .None
+                },
+                _ => .None,
+            },
+            _ => .None,
+        }
+    } else if expected.is_str() {
+        let es = expected.as_str() ?? ""
+        let as_ = actual.as_str() ?? ""
+        if es != as_ { return .Some("${path}: \"${es}\" != \"${as_}\"") }
+        .None
+    } else if expected.is_bool() {
+        if expected.as_bool() != actual.as_bool() { return .Some("${path}: ${expected.encode()} != ${actual.encode()}") }
+        .None
+    } else if expected.is_null() {
+        if !actual.is_null() { return .Some("${path}: expected null got ${actual.encode()}") }
+        .None
+    } else {
+        match expected.as_f64() {
+            .Some(ef) => match actual.as_f64() {
+                .Some(af) => if std.f64.abs(ef - af) <= 1.0e-5 * std.f64.max(1.0, std.f64.abs(ef)) { .None } else { .Some("${path}: ${ef} != ${af}") },
+                .None => .Some("${path}: expected number ${ef}, got ${actual.encode()}"),
+            },
+            .None => if expected.encode() == actual.encode() { .None } else { .Some("${path}: ${expected.encode()} != ${actual.encode()}") },
+        }
+    }
+}
+
+priv fn dyn_has_device(dynv: std.json.Value, id: str) -> bool {
+    match dynv {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) != "devices" { continue }
+                match values.get(i) {
+                    .List { items: di } => {
+                        for j in 0..di.len() {
+                            let de = di.get(j)
+                            let did_v = obj_lookup(de, "id") ?? .Null
+                            let did = did_v.as_str() ?? ""
+                            if did == id { return true }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+test "native-render-with-telemetry-matches-reference-cli" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/render_telemetry.json") ?? ""
+        assert text.len() > 1000u64
+        let data = std.json.Value.parse(text)?
+        let rows = data.get("rows")?
+        let errors: Vec<str> = []
+        for index in 0..rows.len() {
+            let row = rows.at(index)?
+            let name = row.get("name")?.as_str() ?? ""
+            let score = row.get("score")?
+            let plan = row.get("plan")?
+            let args = row.get("args")?
+            let expected_devices = row.get("devices")?
+            let expected_dyn_row = row.get("dynamics")?
+            let result = render_with_telemetry(score, plan, args)
+            let tel = match result {
+                .Ok(pair) => {
+                    match render(score, plan, args) {
+                        .Ok(plain) => {
+                            let same = plain.rate == pair.0.rate && plain.channels.len() == pair.0.channels.len() && plain.channels[0].len() == pair.0.channels[0].len()
+                            if !same {
+                                errors.push("${name}: audio shape differs from render")
+                            } else {
+                                let first: i64 = -1i64
+                                for ch in 0..plain.channels.len() {
+                                    for i in 0..plain.channels[ch].len() {
+                                        if first < 0i64 && plain.channels[ch][i].to_bits() != pair.0.channels[ch][i].to_bits() { first = i.to_i64() }
+                                    }
+                                }
+                                if first >= 0i64 {
+                                    errors.push("${name}: audio differs from render at frame ${first}")
+                                }
+                            }
+                        },
+                        .Err(reason) => errors.push("${name}: render error ${reason}"),
+                    }
+                    pair.1
+                },
+                .Err(reason) => {
+                    errors.push("${name}: render error ${reason}")
+                    continue
+                },
+            }
+            match expected_devices {
+                .Object { keys: ek, .. } => match tel {
+                    .Object { keys: ak, .. } => {
+                        let expected_order = ""
+                        let actual_order = ""
+                        for i in 0..ek.len() { expected_order.push(ek.get(i).clone()); if i + 1u64 < ek.len() { expected_order.push(",") } }
+                        for i in 0..ak.len() { actual_order.push(ak.get(i).clone()); if i + 1u64 < ak.len() { actual_order.push(",") } }
+                        if expected_order != actual_order {
+                            errors.push("${name}: device order [${expected_order}] != [${actual_order}]")
+                        }
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+            match expected_devices {
+                .Object { keys: ek, .. } => {
+                    for i in 0..ek.len() {
+                        let id = ek.get(i).clone()
+                        let exp = obj_lookup(expected_devices, id) ?? .Null
+                        let act_raw = obj_lookup(tel, id) ?? .Null
+                        let act = strip_windows(act_raw)
+                        match json_diff("${name}.devices.${id}", exp, act) {
+                            .Some(m) => errors.push(m),
+                            .None => {},
+                        }
+                        let expect_win = dyn_has_device(expected_dyn_row, id)
+                        let has_win = match obj_lookup(act_raw, "windows") { .Some(_) => true, .None => false }
+                        if expect_win != has_win {
+                            errors.push("${name}.devices.${id}: windows presence ${has_win} != expected ${expect_win}")
+                        }
+                    }
+                },
+                _ => {},
+            }
+            let expected_dyn = row.get("dynamics")?
+            if !expected_dyn.is_null() {
+                match expected_dyn {
+                    .Object { keys: dk, values: dv } => {
+                        for i in 0..dk.len() {
+                            if dk.get(i) != "devices" { continue }
+                            let dyn_devs = dv.get(i)
+                            match dyn_devs {
+                                .List { items: di } => {
+                                    for j in 0..di.len() {
+                                        let de = di.get(j)
+                                        let did = de.get("id")?.as_str() ?? ""
+                                        let exp_rows = de.get("rows")?
+                                        let act_dev = obj_lookup(tel, did) ?? .Null
+                                        let act_windows = obj_lookup(act_dev, "windows") ?? .Null
+                                        let act_rows = obj_lookup(act_windows, "rows") ?? .Null
+                                        match json_diff("${name}.dynamics.${did}.rows", exp_rows, act_rows) {
+                                            .Some(m) => errors.push(m),
+                                            .None => {},
+                                        }
+                                        let exp_wms = obj_lookup(expected_dyn, "windowMs") ?? .Null
+                                        let exp_wc = obj_lookup(expected_dyn, "windows") ?? .Null
+                                        match json_diff("${name}.dynamics.${did}.windowMs", exp_wms, obj_lookup(act_windows, "windowMs") ?? .Null) {
+                                            .Some(m) => errors.push(m),
+                                            .None => {},
+                                        }
+                                        match json_diff("${name}.dynamics.${did}.windows", exp_wc, obj_lookup(act_windows, "windows") ?? .Null) {
+                                            .Some(m) => errors.push(m),
+                                            .None => {},
+                                        }
+                                        let exp_key = obj_lookup(de, "key") ?? .Null
+                                        let act_key = obj_lookup(act_windows, "key") ?? .Null
+                                        if !exp_key.is_null() {
+                                            match json_diff("${name}.dynamics.${did}.key", exp_key, act_key) {
+                                                .Some(m) => errors.push(m),
+                                                .None => {},
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !errors.is_empty() {
+            for e in errors { std.test.fail_msg(e) }
+        }
+    }
+}
