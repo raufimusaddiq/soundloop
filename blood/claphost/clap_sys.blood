@@ -141,6 +141,20 @@ priv shareable extern service ClapSys {
     @c_symbol("claphost_outlist_push") fn outlist_push_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
     @c_symbol("claphost_ostream_write") fn ostream_write_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>
     @c_symbol("claphost_istream_read") fn istream_read_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>
+    @c_symbol("claphost_ix_declare_filetype") fn ix_declare_filetype_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
+    @c_symbol("claphost_ix_declare_location") fn ix_declare_location_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
+    @c_symbol("claphost_ix_declare_soundpack") fn ix_declare_soundpack_fn() -> std.ffi.CFn<fn(u64, u64) -> u8>
+    @c_symbol("claphost_ix_get_extension") fn ix_get_extension_fn() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("claphost_rec_on_error") fn rec_on_error_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("claphost_rec_begin_preset") fn rec_begin_preset_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> u8>
+    @c_symbol("claphost_rec_add_plugin_id") fn rec_add_plugin_id_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_set_soundpack_id") fn rec_set_soundpack_id_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_set_flags") fn rec_set_flags_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_add_creator") fn rec_add_creator_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_set_description") fn rec_set_description_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_set_timestamps") fn rec_set_timestamps_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("claphost_rec_add_feature") fn rec_add_feature_fn() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("claphost_rec_add_extra_info") fn rec_add_extra_info_fn() -> std.ffi.CFn<fn(u64, u64, u64)>
 }
 
 priv fn dlopen_probe(path: str) -> u64 needs { ClapSys } {
@@ -206,3 +220,132 @@ priv fn callback_evlist_probe() -> (u32, u64) needs { ClapSys, std.Unsafe } {
     ClapSys.free(evs_addr)
     (n, hdr.size.to_u64())
 }
+
+priv fn raw_ld_u32(addr: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(addr).read() }
+priv fn raw_ld_u64(addr: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(addr).read() }
+priv fn raw_st_u32(addr: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(addr).write(v) }
+priv fn raw_st_u64(addr: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(addr).write(v) }
+
+priv const PRESET_STATE_LOCS: u64 = 16u64
+priv const PRESET_STATE_ITEMS: u64 = 144u64
+priv const PRESET_STATE_STRPOS: u64 = 8336u64
+priv const PRESET_STATE_STREND: u64 = 131072u64
+priv const PRESET_ITEM_SIZE: u64 = 32u64
+priv const PRESET_LOC_SIZE: u64 = 16u64
+
+priv fn copy_cstr_to_state(state: u64, src: u64) -> u64 needs { std.Unsafe } {
+    if src == 0u64 { return 0u64 }
+    let pos: u64 = raw_ld_u64(state + PRESET_STATE_STRPOS)
+    let mut_at: u64 = if pos < 8344u64 { 8344u64 } else { pos }
+    let start: u64 = mut_at
+    let sp = std.ffi.Ptr.from_raw<u8>(src)
+    let dp = std.ffi.MutPtr.from_raw<u8>(state + mut_at)
+    let i: u64 = 0u64
+    while mut_at + 1u64 < PRESET_STATE_STREND {
+        let b: u8 = sp.read_at(i)
+        dp.write_at(mut_at - start, b)
+        mut_at += 1u64
+        if b == 0u8 { break }
+        i += 1u64
+    }
+    raw_st_u64(state + PRESET_STATE_STRPOS, mut_at)
+    state + start
+}
+
+@c_fn("claphost_ix_declare_filetype")
+priv fn cb_ix_declare_filetype(_i: u64, _f: u64) -> u8 { 1u8 }
+
+@c_fn("claphost_ix_declare_soundpack")
+priv fn cb_ix_declare_soundpack(_i: u64, _s: u64) -> u8 { 1u8 }
+
+@c_fn("claphost_ix_get_extension")
+priv fn cb_ix_get_extension(_i: u64, _id: u64) -> u64 { 0u64 }
+
+@c_fn("claphost_ix_declare_location")
+priv fn cb_ix_declare_location(i: u64, loc: u64) -> u8 {
+    provide { std.Unsafe } {
+        if i == 0u64 || loc == 0u64 { return 0u8 }
+        let state: u64 = raw_ld_u64(i + 48u64)
+        if state == 0u64 { return 0u8 }
+        let count: u64 = raw_ld_u64(state)
+        if count >= 8u64 { return 0u8 }
+        let kind: u32 = raw_ld_u32(loc + 16u64)
+        let loc_in: u64 = raw_ld_u64(loc + 24u64)
+        let loc_out: u64 = copy_cstr_to_state(state, loc_in)
+        let at: u64 = state + PRESET_STATE_LOCS + count * PRESET_LOC_SIZE
+        raw_st_u32(at, kind)
+        raw_st_u32(at + 4u64, 0u32)
+        raw_st_u64(at + 8u64, loc_out)
+        raw_st_u64(state, count + 1u64)
+        return 1u8
+    }
+}
+
+@c_fn("claphost_rec_on_error")
+priv fn cb_rec_on_error(_r: u64, _e: u64, _m: u64) {}
+
+@c_fn("claphost_rec_begin_preset")
+priv fn cb_rec_begin_preset(r: u64, name: u64, load_key: u64) -> u8 {
+    provide { std.Unsafe } {
+        if r == 0u64 { return 0u8 }
+        let state: u64 = raw_ld_u64(r)
+        if state == 0u64 { return 0u8 }
+        let count: u64 = raw_ld_u64(state + 8u64)
+        if count >= 256u64 { return 0u8 }
+        let name_out: u64 = copy_cstr_to_state(state, name)
+        let key_out: u64 = copy_cstr_to_state(state, load_key)
+        let at: u64 = state + PRESET_STATE_ITEMS + count * PRESET_ITEM_SIZE
+        raw_st_u64(at, name_out)
+        raw_st_u64(at + 8u64, key_out)
+        raw_st_u64(at + 16u64, 0u64)
+        raw_st_u32(at + 24u64, 0u32)
+        raw_st_u64(state + 8u64, count + 1u64)
+        return 1u8
+    }
+}
+
+@c_fn("claphost_rec_add_plugin_id")
+priv fn cb_rec_add_plugin_id(r: u64, pid: u64) {
+    provide { std.Unsafe } {
+        if r == 0u64 || pid == 0u64 { return }
+        let state: u64 = raw_ld_u64(r)
+        if state == 0u64 { return }
+        let count: u64 = raw_ld_u64(state + 8u64)
+        if count == 0u64 { return }
+        let id: u64 = raw_ld_u64(pid)
+        if id != 0u64 {
+            let id_out: u64 = copy_cstr_to_state(state, id)
+            raw_st_u64(state + PRESET_STATE_ITEMS + (count - 1u64) * PRESET_ITEM_SIZE + 16u64, id_out)
+        }
+    }
+}
+
+@c_fn("claphost_rec_set_soundpack_id")
+priv fn cb_rec_set_soundpack_id(_r: u64, _s: u64) {}
+
+@c_fn("claphost_rec_set_flags")
+priv fn cb_rec_set_flags(r: u64, flags: u64) {
+    provide { std.Unsafe } {
+        if r == 0u64 { return }
+        let state: u64 = raw_ld_u64(r)
+        if state == 0u64 { return }
+        let count: u64 = raw_ld_u64(state + 8u64)
+        if count == 0u64 { return }
+        raw_st_u32(state + PRESET_STATE_ITEMS + (count - 1u64) * PRESET_ITEM_SIZE + 24u64, flags.to_u32())
+    }
+}
+
+@c_fn("claphost_rec_add_creator")
+priv fn cb_rec_add_creator(_r: u64, _s: u64) {}
+
+@c_fn("claphost_rec_set_description")
+priv fn cb_rec_set_description(_r: u64, _s: u64) {}
+
+@c_fn("claphost_rec_set_timestamps")
+priv fn cb_rec_set_timestamps(_r: u64, _c: u64, _m: u64) {}
+
+@c_fn("claphost_rec_add_feature")
+priv fn cb_rec_add_feature(_r: u64, _s: u64) {}
+
+@c_fn("claphost_rec_add_extra_info")
+priv fn cb_rec_add_extra_info(_r: u64, _k: u64, _v: u64) {}

@@ -594,18 +594,128 @@ pub fn host_load_state(mut host: Host, req: std.json.Value) -> str needs { ClapC
     "{\"ok\":true}"
 }
 
+priv fn presets_empty() -> str {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("ok", nv_bool(true))
+    o.push("supported", nv_bool(false))
+    o.push("presets", .List { items: std.buf.new<std.json.Value>() })
+    o.finish().encode()
+}
+
 pub fn host_list_presets(host: Host, req: std.json.Value) -> str needs { ClapCall, ClapSys, std.Unsafe } {
     if host.entry == 0u64 { return err_line("NOT_LOADED", "no plugin binary loaded") }
     let e: ClapPluginEntry = std.ffi.Ptr.from_raw<ClapPluginEntry>(host.entry).read()
     let f: u64 = call_entry_factory(e.get_factory, CLAP_PRESET_DISCOVERY_FACTORY_ID)
-    if f == 0u64 {
-        let o: std.json.ObjectBuilder = std.json.object()
-        o.push("ok", nv_bool(true))
-        o.push("supported", nv_bool(false))
-        o.push("presets", .List { items: std.buf.new<std.json.Value>() })
-        return o.finish().encode()
+    if f == 0u64 { return presets_empty() }
+    let count_fp: u64 = raw_ld_u64(f)
+    if count_fp == 0u64 { return presets_empty() }
+    let np: u32 = ClapCall.u32_1(count_fp, f)
+    if np == 0u32 { return presets_empty() }
+    let ix: u64 = ClapSys.calloc(1u64, 128u64)
+    let rc: u64 = ClapSys.calloc(1u64, 128u64)
+    let state: u64 = ClapSys.calloc(1u64, 131072u64)
+    let name_buf: u64 = ClapSys.malloc(32u64)
+    if ix == 0u64 || rc == 0u64 || state == 0u64 || name_buf == 0u64 {
+        if ix != 0u64 { ClapSys.free(ix) }
+        if rc != 0u64 { ClapSys.free(rc) }
+        if state != 0u64 { ClapSys.free(state) }
+        if name_buf != 0u64 { ClapSys.free(name_buf) }
+        return err_line("OOM", "buffer allocation failed")
     }
-    err_line("UNSUPPORTED", "preset discovery metadata is not supported by the native Blood host")
+    write_cstr_at(name_buf, "Soundloop")
+    std.ffi.MutPtr.from_raw<u64>(state + 8336u64).write(8344u64)
+    let iface: ClapPresetDiscoveryIndexer = ClapPresetDiscoveryIndexer {
+        clap_version: ClapVersion.init(),
+        name: name_buf,
+        vendor: name_buf,
+        url: 0u64,
+        version: 0u64,
+        indexer_data: state,
+        declare_filetype: ClapSys.ix_declare_filetype_fn().raw(),
+        declare_location: ClapSys.ix_declare_location_fn().raw(),
+        declare_soundpack: ClapSys.ix_declare_soundpack_fn().raw(),
+        get_extension: ClapSys.ix_get_extension_fn().raw(),
+    }
+    std.ffi.MutPtr.from_raw<ClapPresetDiscoveryIndexer>(ix).write(iface)
+    let rec: ClapPresetDiscoveryMetadataReceiver = ClapPresetDiscoveryMetadataReceiver {
+        receiver_data: state,
+        on_error: ClapSys.rec_on_error_fn().raw(),
+        begin_preset: ClapSys.rec_begin_preset_fn().raw(),
+        add_plugin_id: ClapSys.rec_add_plugin_id_fn().raw(),
+        set_soundpack_id: ClapSys.rec_set_soundpack_id_fn().raw(),
+        set_flags: ClapSys.rec_set_flags_fn().raw(),
+        add_creator: ClapSys.rec_add_creator_fn().raw(),
+        set_description: ClapSys.rec_set_description_fn().raw(),
+        set_timestamps: ClapSys.rec_set_timestamps_fn().raw(),
+        add_feature: ClapSys.rec_add_feature_fn().raw(),
+        add_extra_info: ClapSys.rec_add_extra_info_fn().raw(),
+    }
+    std.ffi.MutPtr.from_raw<ClapPresetDiscoveryMetadataReceiver>(rc).write(rec)
+    for pi in 0..np {
+        let get_desc: u64 = raw_ld_u64(f + 8u64)
+        if get_desc == 0u64 { continue }
+        let d: u64 = ClapCall.u64_idx(get_desc, f, pi)
+        if d == 0u64 { continue }
+        let pid: u64 = raw_ld_u64(d + 16u64)
+        if pid == 0u64 { continue }
+        let create: u64 = raw_ld_u64(f + 16u64)
+        if create == 0u64 { continue }
+        let prov: u64 = ClapCall.u64_3(create, f, ix, pid)
+        if prov == 0u64 { continue }
+        let init_fp: u64 = raw_ld_u64(prov + 16u64)
+        let inited: bool = if init_fp == 0u64 { false } else { ClapCall.u8_1(init_fp, prov) != 0u8 }
+        if inited {
+            let gm: u64 = raw_ld_u64(prov + 32u64)
+            if gm != 0u64 {
+                let li: u64 = 0u64
+                let total: u64 = raw_ld_u64(state)
+                while li < total && li < 8u64 {
+                    let loc_at: u64 = state + 16u64 + li * 16u64
+                    let kind: u32 = raw_ld_u32(loc_at)
+                    let locptr: u64 = raw_ld_u64(loc_at + 8u64)
+                    let _ = ClapCall.u8_u32_u64_u64(gm, prov, kind, locptr, rc)
+                    li += 1u64
+                }
+            }
+        }
+        let destroy_fp: u64 = raw_ld_u64(prov + 24u64)
+        if destroy_fp != 0u64 {
+            let _ = destroy_fp
+            ClapCall.v_1(destroy_fp, prov)
+        }
+    }
+    let want: Option<str> = req_str(req, "plugin")
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let item_count: u64 = raw_ld_u64(state + 8u64)
+    for i in 0..item_count {
+        let at: u64 = state + PRESET_STATE_ITEMS + i * PRESET_ITEM_SIZE
+        let name_ptr: u64 = raw_ld_u64(at)
+        let key_ptr: u64 = raw_ld_u64(at + 8u64)
+        let plugin_ptr: u64 = raw_ld_u64(at + 16u64)
+        let flags: u32 = raw_ld_u32(at + 24u64)
+        let keep: bool = match want {
+            .Some(w) => {
+                if w.len == 0u64 || plugin_ptr == 0u64 { true } else { read_cstr(plugin_ptr, 4096u64) == w }
+            },
+            .None => true,
+        }
+        if !keep { continue }
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("name", nv_str(read_cstr(name_ptr, 4096u64)))
+        o.push("loadKey", nv_str(read_cstr(key_ptr, 4096u64)))
+        o.push("flags", nv_u64(flags.to_u64()))
+        o.push("plugin", nv_str(read_cstr(plugin_ptr, 4096u64)))
+        out.push(o.finish())
+    }
+    ClapSys.free(ix)
+    ClapSys.free(rc)
+    ClapSys.free(state)
+    ClapSys.free(name_buf)
+    let oo: std.json.ObjectBuilder = std.json.object()
+    oo.push("ok", nv_bool(true))
+    oo.push("supported", nv_bool(true))
+    oo.push("presets", .List { items: out })
+    oo.finish().encode()
 }
 
 pub fn host_load_preset(host: Host, req: std.json.Value) -> str needs { ClapCall, ClapSys, std.Unsafe } {

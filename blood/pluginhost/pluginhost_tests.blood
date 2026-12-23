@@ -1,0 +1,593 @@
+namespace pluginhost.tests
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn build_base() -> str needs { std.sys.Fs } {
+    "../../../tmp/pluginhost-build"
+}
+
+priv fn fix_base() -> str needs { std.sys.Fs } {
+    "../../../tmp/pluginhost-fixtures"
+}
+
+priv fn rec_base() -> str needs { std.sys.Fs } {
+    "pluginhost/testdata/record"
+}
+
+priv fn ok_json(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            .Null
+        },
+    }
+}
+
+priv fn err_str(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => {
+            std.test.fail_msg("expected error, got ${v.encode()}")
+            ""
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn json(text: str) -> std.json.Value needs { std.test.Asserts } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("bad JSON literal: ${text}")
+            .Null
+        },
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items.get(i).clone()) }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn without_field(base: std.json.Value, key: str) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    match base {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) != key { out.push(keys.get(i).clone(), values.get(i).clone()) }
+            }
+        },
+        _ => (),
+    }
+    out.finish()
+}
+
+priv fn assert_num(actual: f64, expected: f64, path: str) needs { std.test.Asserts } {
+    let diff: f64 = if actual > expected { actual - expected } else { expected - actual }
+    let mag: f64 = if expected < 0.0 { -expected } else { expected }
+    let tol: f64 = if mag > 1e-12 { mag * 1e-9 } else { 1e-12 }
+    if diff > tol {
+        std.test.fail_msg("number mismatch at ${path}: actual ${actual} expected ${expected}")
+    }
+}
+
+priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: str) needs { std.test.Asserts } {
+    match expected {
+        .Null => match actual {
+            .Null => (),
+            _ => std.test.fail_msg("expected null at ${path}, got ${actual.encode()}"),
+        },
+        .Bool { value } => match actual {
+            .Bool { value: av } => if av != value { std.test.fail_msg("bool mismatch at ${path}") },
+            _ => std.test.fail_msg("expected bool at ${path}, got ${actual.encode()}"),
+        },
+        .Str { value } => match actual {
+            .Str { value: av } => if av != value { std.test.fail_msg("string mismatch at ${path}: actual ${av} expected ${value}") },
+            _ => std.test.fail_msg("expected string at ${path}, got ${actual.encode()}"),
+        },
+        .Number { .. } => match actual.as_f64() {
+            .Some(av) => assert_num(av, expected.as_f64() ?? 0.0, path),
+            .None => std.test.fail_msg("expected number at ${path}, got ${actual.encode()}"),
+        },
+        .List { items } => match actual {
+            .List { items: actual_items } => {
+                if actual_items.len() != items.len() {
+                    std.test.fail_msg("array length mismatch at ${path}: actual ${actual_items.len()} expected ${items.len()}")
+                }
+                for i in 0..items.len() {
+                    compare_value(actual_items.get(i).clone(), items.get(i).clone(), "${path}[${i}]")
+                }
+            },
+            _ => std.test.fail_msg("expected array at ${path}, got ${actual.encode()}"),
+        },
+        .Object { keys, values } => match actual {
+            .Object { keys: akeys, values: avalues } => {
+                if akeys.len() != keys.len() {
+                    std.test.fail_msg("object key count mismatch at ${path}: actual ${akeys.len()} expected ${keys.len()} actual=${actual.encode()}")
+                }
+                for i in 0..keys.len() {
+                    let k: str = keys.get(i).clone()
+                    let mut_found: bool = false
+                    for j in 0..akeys.len() {
+                        if akeys.get(j) == k {
+                            compare_value(avalues.get(j).clone(), values.get(i).clone(), "${path}.${k}")
+                            mut_found = true
+                            break
+                        }
+                    }
+                    if !mut_found { std.test.fail_msg("missing key ${k} at ${path}") }
+                }
+            },
+            _ => std.test.fail_msg("expected object at ${path}, got ${actual.encode()}"),
+        },
+    }
+}
+
+priv fn compare_no_field(actual: std.json.Value, expected: std.json.Value, key: str, path: str) needs { std.test.Asserts } {
+    let a: std.json.Value = field(actual.clone(), key)
+    let av: str = match a {
+        .Str { value } => value.clone(),
+        _ => {
+            std.test.fail_msg("${path}.${key} must be a string")
+            ""
+        },
+    }
+    if av.len() < 20u64 || !std.text.ends_with(av.clone(), "Z") {
+        std.test.fail_msg("${path}.${key} is not an ISO timestamp: ${av}")
+    }
+    compare_value(without_field(actual, key.clone()), without_field(expected, key), path)
+}
+
+priv fn record(rel: str) -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    let path: str = std.path.join(rec_base(), rel.clone())
+    let raw: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("missing recorded reference ${path}")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.test.fail_msg("bad recorded reference ${path}")
+            ""
+        },
+    }
+    json(raw)
+}
+
+priv fn record_error(rel: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let e: std.json.Value = record(rel)
+    "${text(e, "code")}: ${text(e, "message")}"
+}
+
+priv fn install_host(src: str, dst: str) needs { std.sys.Fs, std.test.Asserts } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("missing built fixture host ${src}")
+            Vec.new<u8>()
+        },
+    }
+    try {
+        std.sys.Fs.write(dst, bytes)?
+    } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("failed to install fixture host ${dst}"),
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(dst, std.sys.OpenHow.WriteOnly)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("failed to open fixture host ${dst}")
+            return
+        },
+    }
+    try {
+        std.sys.set_file_mode(fd, 493u32)?
+    } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("failed to chmod fixture host ${dst}"),
+    }
+    std.sys.close_quiet(move fd)
+}
+
+priv fn setup_hosts(home: str) needs { std.sys.Fs, std.test.Asserts } {
+    let dir: str = std.path.join(home, "plugins-build")
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("failed to create plugins-build"),
+    }
+    let c: str = std.path.join(dir.clone(), "clap-host")
+    let c_bytes: Vec<u8> = try {
+        std.sys.Fs.read(std.path.join(build_base(), "clap-host"))?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("missing built fixture host")
+            Vec.new<u8>()
+        },
+    }
+    try {
+        std.sys.Fs.write(c.clone(), c_bytes)?
+    } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("failed to install clap-host"),
+    }
+    let v: str = std.path.join(dir.clone(), "vst3-host")
+    let v_bytes: Vec<u8> = try {
+        std.sys.Fs.read(std.path.join(build_base(), "vst3-host"))?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("missing built fixture host")
+            Vec.new<u8>()
+        },
+    }
+    try {
+        std.sys.Fs.write(v.clone(), v_bytes)?
+    } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("failed to install vst3-host"),
+    }
+    for target in [c, v] {
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(target.clone(), std.sys.OpenHow.WriteOnly)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.test.fail_msg("failed to open fixture host ${target}")
+                continue
+            },
+        }
+        try {
+            std.sys.set_file_mode(fd, 493u32)?
+        } catch {
+            std.sys.IoError { .. } => std.test.fail_msg("failed to chmod fixture host ${target}"),
+        }
+        std.sys.close_quiet(move fd)
+    }
+}
+
+priv fn read_inventory_json(home: str) -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    let p: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    let raw: str = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("failed to read ${p}")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.test.fail_msg("malformed ${p}")
+            ""
+        },
+    }
+    json(raw)
+}
+
+priv fn fixture_roots(first: str, second: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let a: str = try {
+        std.sys.Fs.resolve(std.path.join(fix_base(), first))?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("missing fixture root ${first}")
+            ""
+        },
+    }
+    if second.len() == 0u64 { return a }
+    let b: str = try {
+        std.sys.Fs.resolve(std.path.join(fix_base(), second))?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("missing fixture root ${second}")
+            ""
+        },
+    }
+    "${a}:${b}"
+}
+
+priv fn as_json(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    ok_json(r)
+}
+
+test "native-pluginhost-handles" {
+    assert pluginhost.handles("plugins.scan")
+    assert pluginhost.handles("plugins.list")
+    assert pluginhost.handles("plugins.describe")
+    assert pluginhost.handles("plugins.presets")
+    assert pluginhost.handles("plugins.presetLoad")
+    assert pluginhost.handles("plugins.state")
+    assert !pluginhost.handles("freeze")
+    assert !pluginhost.handles("")
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let args: std.json.Value = json("{}")
+        let err: str = err_str(pluginhost.call(temp.path(), "bounce", args))
+        assert err == "UNKNOWN_COMMAND: Unknown command bounce"
+    }
+}
+
+test "native-pluginhost-scan-empty-directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("empty", ""))
+        let actual: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        compare_no_field(actual.clone(), record("empty/scan.out"), "updatedAt", "scan")
+        let inv: std.json.Value = record("empty/inventory.json")
+        let inv_actual: std.json.Value = read_inventory_json(home.clone())
+        compare_no_field(inv_actual, inv, "updatedAt", "inventory")
+    }
+}
+test "native-pluginhost-scan-clap-vst3-fixtures" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", "vst3-valid"))
+        let actual: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        compare_no_field(actual, record("clapvst3/scan.out"), "updatedAt", "scan")
+        let inv_actual: std.json.Value = read_inventory_json(home.clone())
+        compare_no_field(inv_actual, record("clapvst3/inventory.json"), "updatedAt", "inventory")
+    }
+}
+
+test "native-pluginhost-list-and-describe-match-legacy" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", "vst3-valid"))
+        let _scan: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        let list: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.list", json("{}")))
+        compare_no_field(list, record("clapvst3/list.json"), "scannedAt", "list")
+        let list_synth: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.list", json("{\"query\":\"synth\",\"limit\":1}")))
+        compare_no_field(list_synth, record("clapvst3/list-synth.json"), "scannedAt", "listSynth")
+        let list_bad: str = err_str(pluginhost.call(home.clone(), "plugins.list", json("{\"offset\":-1}")))
+        assert list_bad == record_error("clapvst3/list-badoffset.json")
+        let desc: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.describe", json("{\"id\":\"clap:soundloop.testsynth\"}")))
+        compare_value(desc, record("clapvst3/describe-testsynth.json"), "describeSynth")
+        let desc_cut: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.describe", json("{\"id\":\"clap:soundloop.testsynth\",\"query\":\"cut\",\"limit\":1}")))
+        compare_value(desc_cut, record("clapvst3/describe-synth-cut.json"), "describeSynthCut")
+        let desc_gain: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.describe", json("{\"id\":\"clap:soundloop.testgain\"}")))
+        compare_value(desc_gain, record("clapvst3/describe-testgain.json"), "describeTestgain")
+        let desc_vst3: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.describe", json("{\"id\":\"vst3:534c5333544741494e00000100000001\"}")))
+        compare_value(desc_vst3, record("clapvst3/describe-vst3.json"), "describeVst3")
+        let desc_unknown: str = err_str(pluginhost.call(home.clone(), "plugins.describe", json("{\"id\":\"clap:nope\"}")))
+        assert desc_unknown == record_error("clapvst3/describe-unknown.json")
+        let presets: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.presets", json("{\"id\":\"clap:soundloop.testsynth\"}")))
+        compare_value(presets, record("clapvst3/presets-testsynth.json"), "presets")
+        let presets_bass: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.presets", json("{\"id\":\"clap:soundloop.testsynth\",\"query\":\"bass\"}")))
+        compare_value(presets_bass, record("clapvst3/presets-synth-bass.json"), "presetsBass")
+        let presets_gain: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.presets", json("{\"id\":\"clap:soundloop.testgain\"}")))
+        compare_value(presets_gain, record("clapvst3/presets-testgain.json"), "presetsGain")
+        let load_bass: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.presetLoad", json("{\"id\":\"clap:soundloop.testsynth\",\"loadKey\":\"deep-bass\"}")))
+        compare_value(load_bass, record("clapvst3/presetload-deep-bass.json"), "presetLoadBass")
+        let load_bright: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.presetLoad", json("{\"id\":\"clap:soundloop.testsynth\",\"loadKey\":\"bright-lead\"}")))
+        compare_value(load_bright, record("clapvst3/presetload-bright-lead.json"), "presetLoadBright")
+        let load_gain: str = err_str(pluginhost.call(home.clone(), "plugins.presetLoad", json("{\"id\":\"clap:soundloop.testgain\",\"loadKey\":\"x\"}")))
+        assert load_gain == record_error("clapvst3/presetload-testgain-error.json")
+    }
+}
+
+
+test "native-pluginhost-scan-corrupt-file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("corrupt", ""))
+        let actual: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        compare_no_field(actual, record("corrupt/scan.out"), "updatedAt", "scan")
+        let inv_actual: std.json.Value = read_inventory_json(home.clone())
+        let inv_expected: std.json.Value = record("corrupt/inventory.json")
+        assert field(inv_actual.clone(), "version").as_f64() == .Some(1.0)
+        compare_value(field(inv_actual.clone(), "trustedRoots"), field(inv_expected.clone(), "trustedRoots"), "trustedRoots")
+        compare_value(field(inv_actual.clone(), "plugins"), field(inv_expected.clone(), "plugins"), "plugins")
+        let ab: Vec<std.json.Value> = list_of(field(inv_actual.clone(), "blocklist"))
+        let eb: Vec<std.json.Value> = list_of(field(inv_expected, "blocklist"))
+        assert ab.len() == eb.len()
+        for i in 0..ab.len() {
+            compare_value(field(ab[i].clone(), "format"), field(eb[i].clone(), "format"), "blocklistFormat")
+            compare_value(field(ab[i].clone(), "binaryDigest"), field(eb[i].clone(), "binaryDigest"), "blocklistDigest")
+            assert text(ab[i].clone(), "reason").len() > 0u64
+        }
+        let listed: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.list", json("{}")))
+        assert field(listed, "total").as_f64() == .Some(0.0)
+    }
+}
+
+test "native-pluginhost-scan-crashing-plugin" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("crash", ""))
+        let actual: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        compare_no_field(actual, record("crash/scan.out"), "updatedAt", "scan")
+        let inv_actual: std.json.Value = read_inventory_json(home.clone())
+        compare_no_field(inv_actual, record("crash/inventory.json"), "updatedAt", "inventory")
+    }
+}
+
+priv fn create_session(home: str, session: str, score: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    match store.create(home, session, score) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("store.create failed: ${e}"),
+    }
+}
+
+test "native-pluginhost-state-round-trip" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", "vst3-valid"))
+        let _scan: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        let score1: str = "{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[],\"devices\":[{\"id\":\"gain\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"params\":{\"1\":6}}]}"
+        create_session(home.clone(), "s", json(score1))
+        let state1: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"s\",\"device\":\"gain\"}")))
+        compare_value(state1.clone(), record("state/state1.out"), "state1")
+        let hash: str = text(state1.clone(), "digest")
+        let obj_path: str = std.path.join(std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "s"), "objects"), hash.clone())
+        let stored: Vec<u8> = try {
+            std.sys.Fs.read(obj_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.test.fail_msg("state object not written")
+                Vec.new<u8>()
+            },
+        }
+        assert stored.len() == ((field(state1, "bytes")).as_u64() ?? 0u64)
+        let score2: str = "{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[],\"devices\":[{\"id\":\"gain2\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"state\":\"${hash.clone()}\",\"params\":{}}]}"
+        create_session(home.clone(), "rt", json(score2))
+        let rt_objects: str = std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "rt"), "objects")
+        try {
+            std.sys.Fs.make_dir_all(rt_objects.clone())?
+            std.sys.Fs.write(std.path.join(rt_objects, hash.clone()), stored.clone())?
+        } catch {
+            std.sys.IoError { .. } => std.test.fail_msg("failed to seed round-trip object store"),
+        }
+        let state2: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"rt\",\"device\":\"gain2\"}")))
+        compare_value(state2, record("state/state2.out"), "state2")
+        let score3: str = "{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[],\"devices\":[{\"id\":\"comp\",\"type\":\"stock.compressor\",\"params\":{}}]}"
+        create_session(home.clone(), "err", json(score3))
+        let missing: str = err_str(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"err\",\"device\":\"missing\"}")))
+        assert missing == record_error("state/state-nodevice.json")
+        let not_plugin: str = err_str(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"err\",\"device\":\"comp\"}")))
+        assert not_plugin == record_error("state/state-notplugin.json")
+    }
+}
+
+
+test "native-pluginhost-scan-hanging-plugin-timeout" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home)
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("hang", ""))
+        let actual: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        compare_no_field(actual, record("hang/scan.out"), "updatedAt", "scan")
+        let inv_actual: std.json.Value = read_inventory_json(home.clone())
+        compare_no_field(inv_actual, record("hang/inventory.json"), "updatedAt", "inventory")
+    }
+}
+
+test "native-pluginhost-env-var-plugin-dirs" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.unset("SOUNDLOOP_PLUGIN_PATH")
+        std.sys.Env.Test.set("HOME", home.clone())
+        std.sys.Env.Test.set("CLAP_PATH", fixture_roots("clap-valid", ""))
+        std.sys.Env.Test.set("VST3_PATH", fixture_roots("vst3-valid", ""))
+        std.sys.Env.Test.set("LV2_PATH", fixture_roots("empty", ""))
+        let actual: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        compare_no_field(actual, record("envdirs/scan.out"), "updatedAt", "scan")
+        let inv_actual: std.json.Value = read_inventory_json(home.clone())
+        compare_no_field(inv_actual, record("envdirs/inventory.json"), "updatedAt", "inventory")
+    }
+}
+
+test "native-pluginhost-changed-path-readiness" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", ""))
+        let _scan: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("empty", ""))
+        let listed: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.list", json("{}")))
+        compare_no_field(listed, record("readiness/list-changed.json"), "scannedAt", "list")
+    }
+}
+
+test "native-pluginhost-missing-host-typed-error" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", ""))
+        let err: str = err_str(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        assert err == "MISSING_NATIVE_HOST: The standalone CLI requires prebuilt plugin hosts."
+    }
+}
+
+test "native-pluginhost-large-state-file-round-trip" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", "vst3-valid"))
+        let _scan: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        let score1: str = "{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[],\"devices\":[{\"id\":\"gain2\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"params\":{\"2\":300000}}]}"
+        create_session(home.clone(), "large", json(score1))
+        let state1: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"large\",\"device\":\"gain2\"}")))
+        compare_value(state1.clone(), record("state/large-state.out"), "largeState")
+        let hash: str = text(state1, "digest")
+        let src_path: str = std.path.join(std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "large"), "objects"), hash.clone())
+        let stored: Vec<u8> = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => { std.test.fail_msg("large state object not written"); Vec.new<u8>() } }
+        assert stored.len() == 300024u64
+        let score2: str = "{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[],\"devices\":[{\"id\":\"gain2r\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"state\":\"${hash}\",\"params\":{}}]}"
+        create_session(home.clone(), "largert", json(score2))
+        let rt_objects: str = std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "largert"), "objects")
+        try { std.sys.Fs.make_dir_all(rt_objects.clone())?; std.sys.Fs.write(std.path.join(rt_objects, hash), stored.clone())? } catch { std.sys.IoError { .. } => std.test.fail_msg("failed to seed large state object") }
+        let state2: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"largert\",\"device\":\"gain2r\"}")))
+        compare_value(state2, record("state/large-state-restored.out"), "largeStateRestored")
+    }
+}
+
+test "native-pluginhost-vst3-state-round-trip" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", fixture_roots("clap-valid", "vst3-valid"))
+        let _scan: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        let score1: str = "{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[],\"devices\":[{\"id\":\"vgain\",\"type\":\"plugin\",\"plugin\":\"vst3:534c5333544741494e00000100000001\",\"params\":{\"1\":6}}]}"
+        create_session(home.clone(), "vst3", json(score1))
+        let state1: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"vst3\",\"device\":\"vgain\"}")))
+        compare_value(state1.clone(), record("state/vst3-state.out"), "vst3State")
+        let hash: str = text(state1, "digest")
+        let src_path: str = std.path.join(std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "vst3"), "objects"), hash.clone())
+        let stored: Vec<u8> = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => { std.test.fail_msg("vst3 state object not written"); Vec.new<u8>() } }
+        assert stored.len() == 24u64
+        let score2: str = "{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[],\"devices\":[{\"id\":\"vgain2\",\"type\":\"plugin\",\"plugin\":\"vst3:534c5333544741494e00000100000001\",\"state\":\"${hash}\",\"params\":{}}]}"
+        create_session(home.clone(), "vst3rt", json(score2))
+        let rt_objects: str = std.path.join(std.path.join(std.path.join(home.clone(), "sessions"), "vst3rt"), "objects")
+        try { std.sys.Fs.make_dir_all(rt_objects.clone())?; std.sys.Fs.write(std.path.join(rt_objects, hash), stored.clone())? } catch { std.sys.IoError { .. } => std.test.fail_msg("failed to seed vst3 state object") }
+        let state2: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"vst3rt\",\"device\":\"vgain2\"}")))
+        compare_value(state2, record("state/vst3-state-restored.out"), "vst3StateRestored")
+    }
+}

@@ -1,0 +1,466 @@
+namespace vsthost
+
+priv shareable extern service VstCall {
+    @indirect priv fn i32_1(fp: u64, a: u64) -> i32;
+    @indirect priv fn i32_2(fp: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn i32_3(fp: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn i32_4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn i32_5(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+    @indirect priv fn u32_1(fp: u64, a: u64) -> u32;
+    @indirect priv fn u64_0(fp: u64) -> u64;
+    @indirect priv fn u8_0(fp: u64) -> u8;
+    @indirect priv fn u8_1(fp: u64, a: u64) -> u8;
+    @indirect priv fn f64_2(fp: u64, a: u64, b: u64) -> f64;
+    @indirect priv fn f64_u64_f64(fp: u64, a: u64, b: u64, v: f64) -> f64;
+    @indirect priv fn i32_u64_f64(fp: u64, a: u64, b: u64, v: f64) -> i32;
+    @indirect priv fn i32_u64_f64_u64(fp: u64, a: u64, b: u64, v: f64, c: u64) -> i32;
+}
+
+priv shareable extern service VstSys {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+    fn dlerror() -> u64 = "dlerror"
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn realloc(p: u64, size: u64) -> u64 = "realloc"
+    fn free(p: u64) = "free"
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn memset(dst: u64, c: i32, n: u64) -> u64 = "memset"
+    @c_symbol("vsthost_app_qi") fn app_qi_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("vsthost_app_addref") fn app_addref_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_app_release") fn app_release_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_app_get_name") fn app_get_name_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("vsthost_app_create_instance") fn app_create_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("vsthost_handler_qi") fn handler_qi_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("vsthost_handler_addref") fn handler_addref_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_handler_release") fn handler_release_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_handler_begin_edit") fn handler_begin_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("vsthost_handler_perform_edit") fn handler_perform_fn() -> std.ffi.CFn<fn(u64, u64, f64) -> i32>
+    @c_symbol("vsthost_handler_end_edit") fn handler_end_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("vsthost_handler_restart") fn handler_restart_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("vsthost_stream_qi") fn stream_qi_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("vsthost_stream_addref") fn stream_addref_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_stream_release") fn stream_release_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_stream_read") fn stream_read_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("vsthost_stream_write") fn stream_write_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("vsthost_stream_seek") fn stream_seek_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("vsthost_stream_tell") fn stream_tell_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("vsthost_queue_qi") fn queue_qi_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("vsthost_queue_addref") fn queue_addref_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_queue_release") fn queue_release_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_queue_get_id") fn queue_get_id_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_queue_get_count") fn queue_get_count_fn() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("vsthost_queue_get_point") fn queue_get_point_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("vsthost_queue_add_point") fn queue_add_point_fn() -> std.ffi.CFn<fn(u64, u64, f64, u64) -> i32>
+    @c_symbol("vsthost_changes_qi") fn changes_qi_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("vsthost_changes_addref") fn changes_addref_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_changes_release") fn changes_release_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_changes_get_count") fn changes_get_count_fn() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("vsthost_changes_get_data") fn changes_get_data_fn() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("vsthost_changes_add_data") fn changes_add_data_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("vsthost_evlist_qi") fn evlist_qi_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("vsthost_evlist_addref") fn evlist_addref_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_evlist_release") fn evlist_release_fn() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vsthost_evlist_get_count") fn evlist_get_count_fn() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("vsthost_evlist_get") fn evlist_get_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("vsthost_evlist_add") fn evlist_add_fn() -> std.ffi.CFn<fn(u64, u64) -> i32>
+}
+
+priv fn ld_u8(addr: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(addr).read() }
+priv fn st_u8(addr: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(addr).write(v) }
+priv fn ld_u16(addr: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(addr).read() }
+priv fn st_u16(addr: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(addr).write(v) }
+priv fn ld_u32(addr: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(addr).read() }
+priv fn st_u32(addr: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(addr).write(v) }
+priv fn ld_i32(addr: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(addr).read() }
+priv fn st_i32(addr: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(addr).write(v) }
+priv fn ld_u64(addr: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(addr).read() }
+priv fn st_u64(addr: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(addr).write(v) }
+priv fn ld_i64(addr: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(addr).read() }
+priv fn st_i64(addr: u64, v: i64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i64>(addr).write(v) }
+priv fn ld_f32(addr: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f32>(addr).read() }
+priv fn st_f32(addr: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f32>(addr).write(v) }
+priv fn ld_f64(addr: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f64>(addr).read() }
+priv fn st_f64(addr: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(addr).write(v) }
+
+priv fn iid_eq(addr: u64, expected: [u8; 16]) -> bool needs { std.Unsafe } {
+    if addr == 0u64 { return false }
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    for i in 0..16u64 {
+        if p.read_at(i) != expected[i] { return false }
+    }
+    true
+}
+
+priv fn obj_qi(this: u64, iid: u64, obj: u64, a: [u8; 16], b: [u8; 16]) -> i32 needs { std.Unsafe } {
+    if obj == 0u64 { return K_NO_INTERFACE }
+    if iid_eq(iid, a) || iid_eq(iid, b) {
+        st_u64(obj, this)
+        K_RESULT_OK
+    } else {
+        st_u64(obj, 0u64)
+        K_NO_INTERFACE
+    }
+}
+
+@c_fn("vsthost_app_qi")
+priv fn cb_app_qi(this: u64, iid: u64, obj: u64) -> i32 {
+    provide { std.Unsafe } { obj_qi(this, iid, obj, IID_FUNKNOWN, IID_IHOSTAPPLICATION) }
+}
+
+@c_fn("vsthost_app_addref")
+priv fn cb_app_addref(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_app_release")
+priv fn cb_app_release(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_app_get_name")
+priv fn cb_app_get_name(_this: u64, name: u64) -> i32 {
+    if name == 0u64 { return K_INVALID_ARGUMENT }
+    provide { std.Unsafe } {
+        let text: str = "Soundloop VST3 Host"
+        let bytes: [u8] = text
+        let n: u64 = bytes.len
+        let lim: u64 = if n > 128u64 { 128u64 } else { n }
+        for i in 0..lim {
+            st_u16(name + i * 2u64, bytes[i].to_u16())
+        }
+        if lim < 128u64 { st_u16(name + lim * 2u64, 0u16) }
+    }
+    K_RESULT_OK
+}
+
+@c_fn("vsthost_app_create_instance")
+priv fn cb_app_create(_this: u64, _cid: u64, _iid: u64, obj: u64) -> i32 {
+    if obj != 0u64 {
+        provide { std.Unsafe } { st_u64(obj, 0u64) }
+    }
+    K_NOT_IMPLEMENTED
+}
+
+@c_fn("vsthost_handler_qi")
+priv fn cb_handler_qi(this: u64, iid: u64, obj: u64) -> i32 {
+    provide { std.Unsafe } { obj_qi(this, iid, obj, IID_FUNKNOWN, IID_ICOMPONENTHANDLER) }
+}
+
+@c_fn("vsthost_handler_addref")
+priv fn cb_handler_addref(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_handler_release")
+priv fn cb_handler_release(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_handler_begin_edit")
+priv fn cb_handler_begin(_this: u64, _id: u64) -> i32 { K_RESULT_OK }
+
+@c_fn("vsthost_handler_perform_edit")
+priv fn cb_handler_perform(_this: u64, _id: u64, _value: f64) -> i32 { K_RESULT_OK }
+
+@c_fn("vsthost_handler_end_edit")
+priv fn cb_handler_end(_this: u64, _id: u64) -> i32 { K_RESULT_OK }
+
+@c_fn("vsthost_handler_restart")
+priv fn cb_handler_restart(_this: u64, _flags: u64) -> i32 { K_RESULT_OK }
+
+priv fn stream_read_impl(this: u64, b: u64, n_raw: u64, got: u64) -> i32 needs { std.Unsafe, VstSys } {
+    let n_signed: i64 = n_raw.to_i64()
+    if this == 0u64 || n_signed < 0i64 {
+        if n_signed < 0i64 { return K_INVALID_ARGUMENT }
+        return K_NO_INTERFACE
+    }
+    let n: u64 = n_signed.to_u64()
+    let len: u64 = ld_u64(this + 16u64)
+    let pos: u64 = ld_u64(this + 24u64)
+    let avail: u64 = if pos >= len { 0u64 } else { len - pos }
+    let k: u64 = if n > avail { avail } else { n }
+    if k > 0u64 {
+        if b == 0u64 { return K_INVALID_ARGUMENT }
+        let buf: u64 = ld_u64(this + 8u64)
+        let _ = VstSys.memcpy(b, buf + pos, k)
+        st_u64(this + 24u64, pos + k)
+    }
+    if got != 0u64 { st_u32(got, k.to_u32()) }
+    K_RESULT_OK
+}
+
+priv fn stream_write_impl(this: u64, b: u64, n_raw: u64, put: u64) -> i32 needs { std.Unsafe, VstSys } {
+    if this == 0u64 { return K_NO_INTERFACE }
+    let n_signed: i64 = n_raw.to_i64()
+    let len: u64 = ld_u64(this + 16u64)
+    let pos: u64 = ld_u64(this + 24u64)
+    if n_signed < 0i64 || len > STATE_MAX_BYTES || n_signed.to_u64() > STATE_MAX_BYTES - len {
+        st_u32(this + 40u64, 1u32)
+        return K_OUT_OF_MEMORY
+    }
+    let n: u64 = n_signed.to_u64()
+    if pos > STATE_MAX_BYTES || n > STATE_MAX_BYTES - pos {
+        st_u32(this + 40u64, 1u32)
+        return K_OUT_OF_MEMORY
+    }
+    let end: u64 = pos + n
+    let cap: u64 = ld_u64(this + 32u64)
+    let buf0: u64 = ld_u64(this + 8u64)
+    if end > cap {
+        let want: u64 = if end < 65536u64 { 65536u64 } else { end }
+        let grown: u64 = VstSys.realloc(buf0, want)
+        if grown == 0u64 {
+            st_u32(this + 40u64, 1u32)
+            return K_OUT_OF_MEMORY
+        }
+        st_u64(this + 8u64, grown)
+        st_u64(this + 32u64, want)
+    }
+    let buf: u64 = ld_u64(this + 8u64)
+    if pos > len {
+        let _ = VstSys.memset(buf + len, 0i32, pos - len)
+    }
+    if n > 0u64 {
+        if b == 0u64 {
+            st_u32(this + 40u64, 1u32)
+            return K_INVALID_ARGUMENT
+        }
+        let _ = VstSys.memcpy(buf + pos, b, n)
+    }
+    st_u64(this + 24u64, end)
+    if end > len { st_u64(this + 16u64, end) }
+    if put != 0u64 { st_u32(put, n.to_u32()) }
+    K_RESULT_OK
+}
+
+priv fn stream_seek_impl(this: u64, p_raw: u64, mode: u64, res: u64) -> i32 needs { std.Unsafe } {
+    if this == 0u64 { return K_NO_INTERFACE }
+    let mode32: i32 = mode.to_i32()
+    let pos: u64 = ld_u64(this + 24u64)
+    let len: u64 = ld_u64(this + 16u64)
+    let base: i64 = if mode32 == K_IB_SEEK_SET { 0i64 } else if mode32 == K_IB_SEEK_CUR { pos.to_i64() } else if mode32 == K_IB_SEEK_END { len.to_i64() } else { -1i64 }
+    if base < 0i64 { return K_INVALID_ARGUMENT }
+    let p: i64 = p_raw.to_i64()
+    let limit: i64 = STATE_MAX_BYTES.to_i64()
+    let target: i64 = base + p
+    if target < 0i64 || target > limit { return K_INVALID_ARGUMENT }
+    st_u64(this + 24u64, target.to_u64())
+    if res != 0u64 { st_i64(res, target) }
+    K_RESULT_OK
+}
+
+@c_fn("vsthost_stream_qi")
+priv fn cb_stream_qi(this: u64, iid: u64, obj: u64) -> i32 {
+    provide { std.Unsafe } { obj_qi(this, iid, obj, IID_FUNKNOWN, IID_IBSTREAM) }
+}
+
+@c_fn("vsthost_stream_addref")
+priv fn cb_stream_addref(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_stream_release")
+priv fn cb_stream_release(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_stream_read")
+priv fn cb_stream_read(this: u64, b: u64, n: u64, got: u64) -> i32 {
+    provide { std.Unsafe, VstSys } { stream_read_impl(this, b, n, got) }
+}
+
+@c_fn("vsthost_stream_write")
+priv fn cb_stream_write(this: u64, b: u64, n: u64, put: u64) -> i32 {
+    provide { std.Unsafe, VstSys } { stream_write_impl(this, b, n, put) }
+}
+
+@c_fn("vsthost_stream_seek")
+priv fn cb_stream_seek(this: u64, p: u64, mode: u64, res: u64) -> i32 {
+    provide { std.Unsafe } { stream_seek_impl(this, p, mode, res) }
+}
+
+@c_fn("vsthost_stream_tell")
+priv fn cb_stream_tell(this: u64, p: u64) -> i32 {
+    if this == 0u64 { return K_NO_INTERFACE }
+    provide { std.Unsafe } {
+        if p != 0u64 { st_i64(p, ld_u64(this + 24u64).to_i64()) }
+    }
+    K_RESULT_OK
+}
+
+@c_fn("vsthost_queue_qi")
+priv fn cb_queue_qi(this: u64, iid: u64, obj: u64) -> i32 {
+    provide { std.Unsafe } { obj_qi(this, iid, obj, IID_FUNKNOWN, IID_IPARAMVALUEQUEUE) }
+}
+
+@c_fn("vsthost_queue_addref")
+priv fn cb_queue_addref(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_queue_release")
+priv fn cb_queue_release(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_queue_get_id")
+priv fn cb_queue_get_id(this: u64) -> u32 {
+    if this == 0u64 { return 0u32 }
+    provide { std.Unsafe } { ld_u32(this + 8u64) }
+}
+
+@c_fn("vsthost_queue_get_count")
+priv fn cb_queue_get_count(this: u64) -> i32 {
+    if this == 0u64 { return 0i32 }
+    provide { std.Unsafe } { ld_i32(this + 12u64) }
+}
+
+@c_fn("vsthost_queue_get_point")
+priv fn cb_queue_get_point(this: u64, i_raw: u64, off: u64, val: u64) -> i32 {
+    provide { std.Unsafe } {
+        if this == 0u64 { return K_RESULT_FALSE }
+        let i: i32 = i_raw.to_i32()
+        let n: i32 = ld_i32(this + 12u64)
+        let pts: u64 = ld_u64(this + 16u64)
+        if i < 0i32 || i >= n || pts == 0u64 { return K_RESULT_FALSE }
+        let base: u64 = pts + i.to_u64() * 16u64
+        if off != 0u64 { st_i32(off, ld_i32(base)) }
+        if val != 0u64 { st_f64(val, ld_f64(base + 8u64)) }
+    }
+    K_RESULT_OK
+}
+
+@c_fn("vsthost_queue_add_point")
+priv fn cb_queue_add_point(_this: u64, _off: u64, _v: f64, idx: u64) -> i32 {
+    if idx != 0u64 {
+        provide { std.Unsafe } { st_i32(idx, 0i32) }
+    }
+    K_RESULT_OK
+}
+
+@c_fn("vsthost_changes_qi")
+priv fn cb_changes_qi(this: u64, iid: u64, obj: u64) -> i32 {
+    provide { std.Unsafe } { obj_qi(this, iid, obj, IID_FUNKNOWN, IID_IPARAMETERCHANGES) }
+}
+
+@c_fn("vsthost_changes_addref")
+priv fn cb_changes_addref(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_changes_release")
+priv fn cb_changes_release(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_changes_get_count")
+priv fn cb_changes_get_count(this: u64) -> i32 {
+    provide { std.Unsafe } {
+        if this == 0u64 { return 0i32 }
+        if ld_i32(this + 20u64) != 0i32 { return 0i32 }
+        ld_i32(this + 16u64)
+    }
+}
+
+@c_fn("vsthost_changes_get_data")
+priv fn cb_changes_get_data(this: u64, i_raw: u64) -> u64 {
+    provide { std.Unsafe } {
+        if this == 0u64 { return 0u64 }
+        if ld_i32(this + 20u64) != 0i32 { return 0u64 }
+        let i: i32 = i_raw.to_i32()
+        let nq: i32 = ld_i32(this + 16u64)
+        if i < 0i32 || i >= nq { return 0u64 }
+        let queues: u64 = ld_u64(this + 8u64)
+        if queues == 0u64 { return 0u64 }
+        queues + i.to_u64() * 24u64
+    }
+}
+
+@c_fn("vsthost_changes_add_data")
+priv fn cb_changes_add_data(this: u64, id: u64, idx: u64) -> u64 {
+    provide { std.Unsafe } {
+        if this == 0u64 { return 0u64 }
+        let sink: u64 = ld_u64(this + 24u64)
+        if sink == 0u64 { return 0u64 }
+        if id != 0u64 { st_u32(sink + 8u64, ld_u32(id)) }
+        st_u64(sink + 16u64, 0u64)
+        st_i32(sink + 12u64, 0i32)
+        if idx != 0u64 { st_i32(idx, 0i32) }
+        sink
+    }
+}
+
+@c_fn("vsthost_evlist_qi")
+priv fn cb_evlist_qi(this: u64, iid: u64, obj: u64) -> i32 {
+    provide { std.Unsafe } { obj_qi(this, iid, obj, IID_FUNKNOWN, IID_IEVENTLIST) }
+}
+
+@c_fn("vsthost_evlist_addref")
+priv fn cb_evlist_addref(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_evlist_release")
+priv fn cb_evlist_release(_this: u64) -> u32 { 1u32 }
+
+@c_fn("vsthost_evlist_get_count")
+priv fn cb_evlist_get_count(this: u64) -> i32 {
+    if this == 0u64 { return 0i32 }
+    provide { std.Unsafe } { ld_i32(this + 16u64) }
+}
+
+@c_fn("vsthost_evlist_get")
+priv fn cb_evlist_get(this: u64, i_raw: u64, e: u64) -> i32 {
+    provide { std.Unsafe, VstSys } {
+        if this == 0u64 { return K_INVALID_ARGUMENT }
+        let i: i32 = i_raw.to_i32()
+        let n: i32 = ld_i32(this + 16u64)
+        let evs: u64 = ld_u64(this + 8u64)
+        if i < 0i32 || i >= n || evs == 0u64 || e == 0u64 { return K_INVALID_ARGUMENT }
+        let _ = VstSys.memcpy(e, evs + i.to_u64() * 48u64, 48u64)
+    }
+    K_RESULT_OK
+}
+
+@c_fn("vsthost_evlist_add")
+priv fn cb_evlist_add(_this: u64, _e: u64) -> i32 { K_RESULT_OK }
+
+priv fn put_slot(base: u64, slot: u64, fp: u64) needs { std.Unsafe } {
+    st_u64(base + slot * 8u64, fp)
+}
+
+pub fn init_com(base: u64) -> bool needs { VstSys, std.Unsafe } {
+    let app_vt: u64 = base + OFF_APP_VT
+    put_slot(app_vt, 0u64, VstSys.app_qi_fn().raw())
+    put_slot(app_vt, 1u64, VstSys.app_addref_fn().raw())
+    put_slot(app_vt, 2u64, VstSys.app_release_fn().raw())
+    put_slot(app_vt, 3u64, VstSys.app_get_name_fn().raw())
+    put_slot(app_vt, 4u64, VstSys.app_create_fn().raw())
+    let h_vt: u64 = base + OFF_HANDLER_VT
+    put_slot(h_vt, 0u64, VstSys.handler_qi_fn().raw())
+    put_slot(h_vt, 1u64, VstSys.handler_addref_fn().raw())
+    put_slot(h_vt, 2u64, VstSys.handler_release_fn().raw())
+    put_slot(h_vt, 3u64, VstSys.handler_begin_fn().raw())
+    put_slot(h_vt, 4u64, VstSys.handler_perform_fn().raw())
+    put_slot(h_vt, 5u64, VstSys.handler_end_fn().raw())
+    put_slot(h_vt, 6u64, VstSys.handler_restart_fn().raw())
+    let s_vt: u64 = base + OFF_STREAM_VT
+    put_slot(s_vt, 0u64, VstSys.stream_qi_fn().raw())
+    put_slot(s_vt, 1u64, VstSys.stream_addref_fn().raw())
+    put_slot(s_vt, 2u64, VstSys.stream_release_fn().raw())
+    put_slot(s_vt, 3u64, VstSys.stream_read_fn().raw())
+    put_slot(s_vt, 4u64, VstSys.stream_write_fn().raw())
+    put_slot(s_vt, 5u64, VstSys.stream_seek_fn().raw())
+    put_slot(s_vt, 6u64, VstSys.stream_tell_fn().raw())
+    let q_vt: u64 = base + OFF_QUEUE_VT
+    put_slot(q_vt, 0u64, VstSys.queue_qi_fn().raw())
+    put_slot(q_vt, 1u64, VstSys.queue_addref_fn().raw())
+    put_slot(q_vt, 2u64, VstSys.queue_release_fn().raw())
+    put_slot(q_vt, 3u64, VstSys.queue_get_id_fn().raw())
+    put_slot(q_vt, 4u64, VstSys.queue_get_count_fn().raw())
+    put_slot(q_vt, 5u64, VstSys.queue_get_point_fn().raw())
+    put_slot(q_vt, 6u64, VstSys.queue_add_point_fn().raw())
+    let c_vt: u64 = base + OFF_CHANGES_VT
+    put_slot(c_vt, 0u64, VstSys.changes_qi_fn().raw())
+    put_slot(c_vt, 1u64, VstSys.changes_addref_fn().raw())
+    put_slot(c_vt, 2u64, VstSys.changes_release_fn().raw())
+    put_slot(c_vt, 3u64, VstSys.changes_get_count_fn().raw())
+    put_slot(c_vt, 4u64, VstSys.changes_get_data_fn().raw())
+    put_slot(c_vt, 5u64, VstSys.changes_add_data_fn().raw())
+    let e_vt: u64 = base + OFF_EVLIST_VT
+    put_slot(e_vt, 0u64, VstSys.evlist_qi_fn().raw())
+    put_slot(e_vt, 1u64, VstSys.evlist_addref_fn().raw())
+    put_slot(e_vt, 2u64, VstSys.evlist_release_fn().raw())
+    put_slot(e_vt, 3u64, VstSys.evlist_get_count_fn().raw())
+    put_slot(e_vt, 4u64, VstSys.evlist_get_fn().raw())
+    put_slot(e_vt, 5u64, VstSys.evlist_add_fn().raw())
+    st_u64(base + OFF_APP_OBJ, app_vt)
+    st_u64(base + OFF_HANDLER_OBJ, h_vt)
+    st_u64(base + OFF_STREAM_OBJ, s_vt)
+    st_u64(base + OFF_CHANGES_IN, c_vt)
+    st_u64(base + OFF_CHANGES_OUT, c_vt)
+    st_u64(base + OFF_EVLIST_IN, e_vt)
+    st_u64(base + OFF_EVLIST_OUT, e_vt)
+    st_u64(base + OFF_SINK, q_vt)
+    true
+}
