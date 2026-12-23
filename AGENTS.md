@@ -2,6 +2,13 @@
 
 These rules apply to every agent and subagent. When you start a subagent, tell it to read this file first.
 
+## What Soundloop is
+
+- A headless DAW for AI agents. Its core is scoring music and understanding it: agents write a score, render it, and judge the result from files, measurements and images. There is no app window and no live playback.
+- Design every tool for an agent that cannot hear. Say where in the song something happens, on which track, how large it is and what to try next.
+- Report what was measured and what it cannot prove. Never present a measurement as a judgement of taste.
+- Keep answers small, consistent and repeatable: the same input gives the same output, and errors say how to fix the call.
+
 ## Before writing Blood
 
 1. Load the `blood` skill and read its language, traps and errors references.
