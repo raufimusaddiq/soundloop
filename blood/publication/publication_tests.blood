@@ -8,14 +8,15 @@ priv fn must<T>(move result: Result<T, str>) -> T {
 }
 
 priv layer Signal: Render {
-    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value) -> Result<wav.Audio, str> {
-        .Ok(wav.Audio { rate: 48000, channels: [[0.25, -0.5], [0.3, -0.1]] })
+    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value, _pass: Pass) -> Result<Rendered, str> {
+        .Ok(Rendered { audio: wav.Audio { rate: 48000, channels: [[0.25, -0.5], [0.3, -0.1]] } })
     }
 }
 
 priv layer Other: Render {
-    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value) -> Result<wav.Audio, str> {
-        .Ok(wav.Audio { rate: 48000, channels: [[0.25, -0.6], [0.3, -0.1]] })
+    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value, _pass: Pass) -> Result<Rendered, str> {
+        assert _pass is .Bypass
+        .Ok(Rendered { audio: wav.Audio { rate: 48000, channels: [[0.25, -0.6], [0.3, -0.1]] } })
     }
 }
 
@@ -67,5 +68,30 @@ test "native-publication-separates-taps-and-partial-masters" {
         let .Some(marker) = must(progress.read("/project", rev, .Some(text(master, "id")), "bounce")) else { assert false; return }
         assert text(marker, "format") == "pcm24"
         assert marker.get("afterPreflight")?.as_bool() == .Some(true)
+    }
+}
+
+priv layer Fault: Render {
+    fn run(_score: std.json.Value, _plan: std.json.Value, _args: std.json.Value, _pass: Pass) -> Result<Rendered, str> {
+        .Ok(Rendered {
+            audio: wav.Audio { rate: 48000, channels: [[0.0, 0.0], [0.0, 0.0]] },
+            non_finite: [Finding { node: "lead", device: "gain", frame: 1 }],
+        })
+    }
+}
+
+test "native-publication-retains-contained-findings-on-reuse" {
+    provide { std.sys.MemFs, Fault } {
+        let host = Host.new()
+        let rev = identity.digest("r")
+        let plan = window("master", 2)
+        std.sys.Fs.make_dir_all("/project")?
+        assert host.bounce("/project", rev, .Null, plan, .Null).is_err()
+        let args = std.json.Value.parse("{\"onNonFinite\":\"contain\"}")?
+        let result = must(host.bounce("/project", rev, .Null, plan, args))
+        assert result.get("nonFinite")?.at(0)?.get("node")?.as_str() == .Some("lead")
+        assert result.get("nonFinite")?.at(0)?.get("device")?.as_str() == .Some("gain")
+        assert result.get("nonFinite")?.at(0)?.get("frame")?.as_u64() == .Some(1)
+        assert result == must(host.bounce("/project", rev, .Null, plan, args))
     }
 }
