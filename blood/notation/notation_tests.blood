@@ -244,13 +244,13 @@ test "native-notation-errors-bad-ids-and-selectors" {
         let both: std.json.Value = err(call(home, "read", args3("session", name, "snapshot", "original", "revision", rev)))
         assert_err_code(both, "ERROR", "Choose snapshot or revision, not both", home)
         let e_bad_rev: std.json.Value = err(call(home, "read", args2("session", name, "revision", "abc")))
-        assert_err_code(e_bad_rev, "BAD_REVISION", "revision is not a 64-character lowercase sha256 digest", home)
+        assert_err_code(e_bad_rev, "ERROR", "Invalid revision digest", home)
         let e_no_rev: std.json.Value = err(call(home, "read", args2("session", name, "revision", zero_digest())))
         assert txt(e_no_rev, "code") == "UNKNOWN_REVISION"
         assert txt(e_no_rev, "message") == "no revision ${zero_digest()}"
         assert !e_no_rev.encode().contains(home)
         let e_empty_rev: std.json.Value = err(call(home, "read", args2("session", name, "revision", "")))
-        assert_err_code(e_empty_rev, "BAD_REVISION", "revision is not a 64-character lowercase sha256 digest", home)
+        assert_err_code(e_empty_rev, "ERROR", "Invalid revision digest", home)
         let e_no_snap: std.json.Value = err(call(home, "read", args2("session", name, "snapshot", "missing")))
         assert_err_code(e_no_snap, "UNKNOWN_SNAPSHOT", "no snapshot missing", home)
         assert txt(e_no_snap, "head") == rev
@@ -267,9 +267,9 @@ test "native-notation-errors-bad-ids-and-selectors" {
         let e_diff_unknown: std.json.Value = err(call(home, "diff", args3("session", name, "before", rev, "after", zero_digest())))
         assert txt(e_diff_unknown, "code") == "UNKNOWN_REVISION"
         let e_graph_bad: std.json.Value = err(call(home, "graph", args2("session", name, "revision", "xyz")))
-        assert txt(e_graph_bad, "code") == "BAD_REVISION"
+        assert_err_code(e_graph_bad, "ERROR", "Invalid revision digest", home)
         let e_midi_bad: std.json.Value = err(call(home, "midi", args2("session", name, "revision", "xyz")))
-        assert txt(e_midi_bad, "code") == "BAD_REVISION"
+        assert_err_code(e_midi_bad, "ERROR", "Invalid revision digest", home)
         let e_unknown_cmd: std.json.Value = err(call(home, "explode", args1("session", name)))
         assert_err_code(e_unknown_cmd, "UNKNOWN_COMMAND", "Unknown command explode", home)
         let e_dir_bad: std.json.Value = match session_dir(home, "../invalid") {

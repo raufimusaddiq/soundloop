@@ -65,6 +65,10 @@ pub fn fft_plan(n: u64) -> Result<FftPlan, str> {
     if n < 1 || n > MAX_FFT || (n & (n - 1)) != 0 {
         return .Err("FFT length must be a power of two in 1..=262144")
     }
+    .Ok(fft_plan_pow2(n))
+}
+
+pub fn fft_plan_pow2(n: u64) -> FftPlan requires n >= 1 && n <= MAX_FFT && (n & (n - 1)) == 0 {
     let bits: u64 = 0
     let t: u64 = n
     while t > 1 {
@@ -87,10 +91,10 @@ pub fn fft_plan(n: u64) -> Result<FftPlan, str> {
         cos.push(std.f64.cos(ang))
         sin.push(std.f64.sin(ang))
     }
-    .Ok(FftPlan { n, rev, cos, sin })
+    FftPlan { n, rev, cos, sin }
 }
 
-priv fn fft_exec(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, inverse: bool) {
+pub fn fft_exec(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, inverse: bool) {
     let n = plan.n
     for i in 0..n {
         let j = plan.rev[i].to_u64()
@@ -106,26 +110,30 @@ priv fn fft_exec(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, inverse: boo
     let size: u64 = 2
     while size <= n {
         let half = size >> 1
-        let step = n / size
+        let angle = (-2.0 * std.f64.PI) / size.to_f64()
+        let w_re = std.f64.cos(angle)
+        let w_im0 = std.f64.sin(angle)
+        let w_im = if inverse { -w_im0 } else { w_im0 }
         let istart: u64 = 0
         while istart < n {
+            let cur_re: f64 = 1.0
+            let cur_im: f64 = 0.0
             for k in 0..half {
-                let tw = k * step
-                let wr = plan.cos[tw]
-                let wi0 = plan.sin[tw]
-                let wi = if inverse { -wi0 } else { wi0 }
                 let a = istart + k
                 let b = a + half
                 let br = re[b]
                 let bi = im[b]
-                let xr = br * wr - bi * wi
-                let xi = br * wi + bi * wr
+                let xr = br * cur_re - bi * cur_im
+                let xi = br * cur_im + bi * cur_re
                 let ur = re[a]
                 let ui = im[a]
                 re[a] = ur + xr
                 im[a] = ui + xi
                 re[b] = ur - xr
                 im[b] = ui - xi
+                let next_re = cur_re * w_re - cur_im * w_im
+                cur_im = cur_re * w_im + cur_im * w_re
+                cur_re = next_re
             }
             istart += size
         }

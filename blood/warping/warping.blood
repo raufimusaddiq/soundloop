@@ -22,77 +22,6 @@ priv fn js_round(x: f64) -> f64 { std.f64.floor(x + 0.5) }
 priv fn round_i64(x: f64) -> i64 { js_round(x).to_i64() }
 priv fn wrap(x: f64) -> f64 { x - 2.0 * std.f64.PI * js_round(x / (2.0 * std.f64.PI)) }
 
-priv struct Plan {
-    n: u64
-    rev: Vec<u32>
-    cos: Vec<f64>
-    sin: Vec<f64>
-}
-
-priv fn plan_make(n: u64) -> Plan {
-    let bits: u64 = 0
-    let t: u64 = n
-    while t > 1 { t >>= 1; bits += 1 }
-    let rev: Vec<u32> = Vec.with_capacity(n)
-    for i in 0..n {
-        let r: u64 = 0
-        for b in 0..bits { r = (r << 1) | ((i >> b) & 1) }
-        rev.push(r.to_u32())
-    }
-    let half = n >> 1
-    let cos: Vec<f64> = Vec.with_capacity(half)
-    let sin: Vec<f64> = Vec.with_capacity(half)
-    for k in 0..half {
-        let ang = (2.0 * std.f64.PI * k.to_f64()) / n.to_f64()
-        cos.push(std.f64.cos(ang))
-        sin.push(std.f64.sin(ang))
-    }
-    Plan { n, rev, cos, sin }
-}
-
-priv fn fft(mut re: Vec<f64>, mut im: Vec<f64>, plan: Plan, inverse: bool) {
-    let n = plan.n
-    for i in 0..n {
-        let j = plan.rev[i].to_u64()
-        if j > i {
-            let a = re[i]
-            re[i] = re[j]
-            re[j] = a
-            let b = im[i]
-            im[i] = im[j]
-            im[j] = b
-        }
-    }
-    let sgn: f64 = if inverse { 1.0 } else { -1.0 }
-    let len: u64 = 2
-    while len <= n {
-        let half = len >> 1
-        let step = n / len
-        let i: u64 = 0
-        while i < n {
-            for j in 0..half {
-                let tw = j * step
-                let wr = plan.cos[tw]
-                let wi = sgn * plan.sin[tw]
-                let a = i + j
-                let b = a + half
-                let xr = re[b] * wr - im[b] * wi
-                let xi = re[b] * wi + im[b] * wr
-                re[b] = re[a] - xr
-                im[b] = im[a] - xi
-                re[a] = re[a] + xr
-                im[a] = im[a] + xi
-            }
-            i += len
-        }
-        len <<= 1
-    }
-    if inverse {
-        let inv = 1.0 / n.to_f64()
-        for i in 0..n { re[i] = re[i] * inv; im[i] = im[i] * inv }
-    }
-}
-
 priv fn hann(n: u64) -> Vec<f64> {
     let out: Vec<f64> = Vec.with_capacity(n)
     for i in 0..n {
@@ -322,7 +251,7 @@ priv fn pv_stretch(
 ) -> Pair {
     let in_len = l.len()
     let bins = PV_N / 2 + 1
-    let plan = plan_make(PV_N)
+    let plan = spectral.fft_plan_pow2(PV_N)
     let w = hann(PV_N)
     let frames = (out_len + PV_HS - 1) / PV_HS + 2
     let alen = out_len + PV_N
@@ -369,8 +298,8 @@ priv fn pv_stretch(
                 im_r[i] = 0.0
             }
         }
-        fft(mut re_l, mut im_l, plan, false)
-        fft(mut re_r, mut im_r, plan, false)
+        spectral.fft_exec(mut re_l, mut im_l, plan, false)
+        spectral.fft_exec(mut re_r, mut im_r, plan, false)
         if coherent {
             for b in 0..bins {
                 mre[b] = re_l[b] + re_r[b]
@@ -395,7 +324,7 @@ priv fn pv_stretch(
         }
         im_l[0] = 0.0
         im_l[PV_N / 2] = 0.0
-        fft(mut re_l, mut im_l, plan, true)
+        spectral.fft_exec(mut re_l, mut im_l, plan, true)
         if coherent {
             for b in 0..bins {
                 let csl = std.f64.cos(tl[b])
@@ -425,7 +354,7 @@ priv fn pv_stretch(
         }
         im_r[0] = 0.0
         im_r[PV_N / 2] = 0.0
-        fft(mut re_r, mut im_r, plan, true)
+        spectral.fft_exec(mut re_r, mut im_r, plan, true)
         let base = k * PV_HS
         for i in 0..PV_N {
             let idx = base + i
@@ -541,7 +470,7 @@ priv fn envelope(
     mut re: Vec<f64>,
     mut im: Vec<f64>,
     mut out: Vec<f64>,
-    plan: Plan,
+    plan: spectral.FftPlan,
 ) {
     let n = FC_N
     let half = n / 2
@@ -559,14 +488,14 @@ priv fn envelope(
         re[n - b] = re[b]
         im[n - b] = 0.0
     }
-    fft(mut re, mut im, plan, true)
+    spectral.fft_exec(mut re, mut im, plan, true)
     let i: u64 = lifter + 1
     while i <= n - lifter - 1 {
         re[i] = 0.0
         im[i] = 0.0
         i += 1
     }
-    fft(mut re, mut im, plan, false)
+    spectral.fft_exec(mut re, mut im, plan, false)
     for b in 0..=half { out[b] = std.f64.exp(re[b]) }
 }
 
@@ -578,7 +507,7 @@ priv fn spectrum_mag(
     coherent: bool,
     mut out_l: Vec<f64>,
     mut out_r: Vec<f64>,
-    plan: Plan,
+    plan: spectral.FftPlan,
     mut re: Vec<f64>,
     mut im: Vec<f64>,
 ) {
@@ -597,7 +526,7 @@ priv fn spectrum_mag(
             }
             im[i] = 0.0
         }
-        fft(mut re, mut im, plan, false)
+        spectral.fft_exec(mut re, mut im, plan, false)
         if coherent {
             for b in 0..=half {
                 let p = re[b] * re[b] + im[b] * im[b]
@@ -625,7 +554,7 @@ priv fn frame_gain(
     mag_s: Vec<f64>,
     lifter: u64,
     mut gain: Vec<f64>,
-    plan: Plan,
+    plan: spectral.FftPlan,
     mut er: Vec<f64>,
     mut ei: Vec<f64>,
     mut env_y: Vec<f64>,
@@ -666,7 +595,7 @@ priv fn formant_correct(
 ) -> Pair {
     let n = shifted_l.len()
     let half = FC_N / 2
-    let plan = plan_make(FC_N)
+    let plan = spectral.fft_plan_pow2(FC_N)
     let win = hann(FC_N)
     let lifter_raw = js_round(sr.to_f64() / 1000.0)
     let lifter = if lifter_raw < 8.0 { 8u64 } else { lifter_raw.to_u64() }
@@ -709,7 +638,7 @@ priv fn formant_correct(
                 if s >= 0 && s < xlen.to_i64() { re[i] = x[s.to_u64()] * win[i] } else { re[i] = 0.0 }
                 im[i] = 0.0
             }
-            fft(mut re, mut im, plan, false)
+            spectral.fft_exec(mut re, mut im, plan, false)
             let gn = if coherent || pass == 0 { gain_l } else { gain_r }
             for b in 0..=half {
                 re[b] = re[b] * gn[b]
@@ -721,7 +650,7 @@ priv fn formant_correct(
             }
             im[0] = 0.0
             im[half] = 0.0
-            fft(mut re, mut im, plan, true)
+            spectral.fft_exec(mut re, mut im, plan, true)
             for i in 0..FC_N {
                 let idx = center + i
                 if idx < alen {

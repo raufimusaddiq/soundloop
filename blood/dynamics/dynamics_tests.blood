@@ -548,3 +548,20 @@ test "native-set-param-multiband-deesser-transient-boundary" {
     assert set_param(mut ta, "outputGainDb", 3.0).is_ok()
     assert set_param(mut ta, "mix", 0.5).is_ok()
 }
+
+test "native-limiter-matches-legacy-recorded-window" {
+    let p = std.json.Value.parse("{\"inputGainDb\":6,\"ceilingDbtp\":-3,\"lookaheadMs\":4,\"releaseMs\":100}")?
+    let .Ok(d) = open("stock.limiter", p, 48000u64) else { assert false; return }
+    let block = signal.silence(320)
+    for i in 0..320u64 {
+        let fi = i.to_f64()
+        let v = (std.f64.sin(fi * 0.37) * 1.2 + (if i == 40u64 { 0.9 } else { 0.0 })).to_f32()
+        block.left[i] = v
+        block.right[i] = v * 0.9f32
+    }
+    let .Ok(_) = process(mut d, mut block, signal.Context {}) else { assert false; return }
+    let expected: [f64] = [0.16884063184261322, 0.3116954565048218, 0.41235873103141785, 0.4572084844112396, 0.4401770830154419, 0.36357197165489197, 0.23776307702064514, 0.07977914810180664, -0.08899708837270737, -0.2457229495048523, -0.3691873848438263, -0.44268152117729187, -0.4562598168849945, -0.40808624029159546, -0.304682195186615, -0.1600438803434372, 0.006252117455005646, 0.1716984361410141, 0.31390318274497986, 0.4136204123497009]
+    for i in 0..20u64 {
+        assert near(block.left[210u64 + i].to_f64(), expected[i], 1e-6)
+    }
+}

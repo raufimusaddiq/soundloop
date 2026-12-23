@@ -102,88 +102,6 @@ priv fn make_track(audio: wav.Audio) -> Result<Track, str> {
     .Ok(Track { chans, n, rate: audio.rate })
 }
 
-priv struct FftPlan {
-    n: u64,
-    rev: Vec<u32>,
-    cos: Vec<f64>,
-    sin: Vec<f64>,
-}
-
-priv fn build_fft_plan(n: u64) -> FftPlan {
-    let bits: u64 = 0
-    let t = n
-    while t > 1 {
-        t >>= 1
-        bits += 1
-    }
-    let rev: Vec<u32> = Vec.with_capacity<u32>(n)
-    for i in 0..n {
-        let r: u64 = 0
-        for b in 0..bits {
-            r = (r << 1) | ((i >> b) & 1)
-        }
-        rev.push(r.to_u32())
-    }
-    let half = n >> 1
-    let cos: Vec<f64> = Vec.with_capacity<f64>(half)
-    let sin: Vec<f64> = Vec.with_capacity<f64>(half)
-    for k in 0..half {
-        let a = (2.0 * std.f64.PI * k.to_f64()) / n.to_f64()
-        cos.push(std.f64.cos(a))
-        sin.push(std.f64.sin(a))
-    }
-    FftPlan { n, rev, cos, sin }
-}
-
-priv fn fft_exec(mut re: Vec<f64>, mut im: Vec<f64>, plan: FftPlan, inverse: bool) {
-    let n = plan.n
-    for i in 0..n {
-        let j = plan.rev[i].to_u64()
-        if i < j {
-            let tr = re[i]
-            re[i] = re[j]
-            re[j] = tr
-            let ti = im[i]
-            im[i] = im[j]
-            im[j] = ti
-        }
-    }
-    let sign: f64 = if inverse { 1.0 } else { -1.0 }
-    let size: u64 = 2
-    while size <= n {
-        let half = size >> 1
-        let step = n / size
-        let base: u64 = 0
-        while base < n {
-            for k in 0..half {
-                let tw = k * step
-                let wr = plan.cos[tw]
-                let wi = sign * plan.sin[tw]
-                let a = base + k
-                let b = a + half
-                let br = re[b]
-                let bi = im[b]
-                let xr = br * wr - bi * wi
-                let xi = br * wi + bi * wr
-                let ur = re[a]
-                let ui = im[a]
-                re[a] = ur + xr
-                im[a] = ui + xi
-                re[b] = ur - xr
-                im[b] = ui - xi
-            }
-            base += size
-        }
-        size <<= 1
-    }
-    if inverse {
-        for i in 0..n {
-            re[i] = re[i] / n.to_f64()
-            im[i] = im[i] / n.to_f64()
-        }
-    }
-}
-
 priv struct WindowSet {
     hann: Vec<f64>,
     sum_hann2: f64,
@@ -243,7 +161,7 @@ priv fn welch_psd(track: Track, sr: f64, n: u64) -> WelchInternal {
     let windows = make_windows(win)
     let hann = windows.hann
     let sum_hann2 = windows.sum_hann2
-    let plan = build_fft_plan(win)
+    let plan = spectral.fft_plan_pow2(win)
     let re: Vec<f64> = Vec.filled(win, 0.0)
     let im: Vec<f64> = Vec.filled(win, 0.0)
     let seg: Vec<f64> = Vec.filled(bins, 0.0)
@@ -282,7 +200,7 @@ priv fn welch_psd(track: Track, sr: f64, n: u64) -> WelchInternal {
                 re[j] = v
                 im[j] = 0.0
             }
-            fft_exec(mut re, mut im, plan, false)
+            spectral.fft_exec(mut re, mut im, plan, false)
             seg[0] += re[0] * re[0] + im[0] * im[0]
             seg[nyq] += re[nyq] * re[nyq] + im[nyq] * im[nyq]
             for k in 1..nyq {
@@ -1164,7 +1082,7 @@ priv fn estimate_quiet_profile(track: Track, means: Vec<f64>, n: u64, win: u64, 
     let windows = make_windows(win)
     let hann = windows.hann
     let sum_hann2 = windows.sum_hann2
-    let plan = build_fft_plan(win)
+    let plan = spectral.fft_plan_pow2(win)
     let re: Vec<f64> = Vec.filled(win, 0.0)
     let im: Vec<f64> = Vec.filled(win, 0.0)
     let power: Vec<f64> = Vec.filled(bins, 0.0)
@@ -1192,7 +1110,7 @@ priv fn estimate_quiet_profile(track: Track, means: Vec<f64>, n: u64, win: u64, 
                 re[j] = sample
                 im[j] = 0.0
             }
-            fft_exec(mut re, mut im, plan, false)
+            spectral.fft_exec(mut re, mut im, plan, false)
             power[0] += re[0] * re[0] + im[0] * im[0]
             power[half] += re[half] * re[half] + im[half] * im[half]
             for b in 1..half {
@@ -1382,7 +1300,7 @@ pub fn denoise(audio: wav.Audio, args: std.json.Value) -> Result<(wav.Audio, std
     let windows = make_windows(win)
     let hann = windows.hann
     let sum_hann2 = windows.sum_hann2
-    let plan = build_fft_plan(win)
+    let plan = spectral.fft_plan_pow2(win)
     let scale = 1.0 / (ch_count.to_f64() * win.to_f64() * sum_hann2)
     let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(ch_count)
     for ci in 0..ch_count {
@@ -1449,7 +1367,7 @@ pub fn denoise(audio: wav.Audio, args: std.json.Value) -> Result<(wav.Audio, std
                 work_re[j] = sample
                 work_im[j] = 0.0
             }
-            fft_exec(mut work_re, mut work_im, plan, false)
+            spectral.fft_exec(mut work_re, mut work_im, plan, false)
             let base = ci * win
             for j in 0..win {
                 spec_re[base + j] = work_re[j]
@@ -1571,7 +1489,7 @@ pub fn denoise(audio: wav.Audio, args: std.json.Value) -> Result<(wav.Audio, std
                     work_im[mirror] = work_im[mirror] * g
                 }
             }
-            fft_exec(mut work_re, mut work_im, plan, true)
+            spectral.fft_exec(mut work_re, mut work_im, plan, true)
             for j in 0..win {
                 let idx = (start + j) & (win - 1)
                 let w = hann[j]

@@ -131,8 +131,8 @@ priv fn select(home: str, args: std.json.Value) -> Result<Selected, std.json.Val
         },
         .None => match revision_opt {
             .Some(rev) => {
-                if rev.len == 0u64 {
-                    return .Err(err_value(home, "BAD_REVISION: revision is not a 64-character lowercase sha256 digest"))
+                if !paths.valid_digest(rev) {
+                    return .Err(err_value(home, "Invalid revision digest"))
                 }
                 rev
             },
@@ -148,7 +148,7 @@ priv fn select(home: str, args: std.json.Value) -> Result<Selected, std.json.Val
 
 priv fn read_revision(home: str, session: str, revision: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
     if revision.len == 0u64 {
-        return .Err(err_value(home, "BAD_REVISION: revision is not a 64-character lowercase sha256 digest"))
+        return .Err(err_value(home, "BAD_REVISION: revision ${revision} is not a digest"))
     }
     match store.read(home, session, revision) {
         .Ok(s) => .Ok(s),

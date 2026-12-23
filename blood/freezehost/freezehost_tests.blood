@@ -268,3 +268,33 @@ test "native-freezehost-simple-freeze-thaw-and-routing-error" {
         assert err == ((fx.get("errors")?.get("incomingRouting") ?? .Null).as_str() ?? "")
     }
 }
+
+test "native-freezehost-bad-base-matches-legacy-revision-error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let fx: std.json.Value = fixture()
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        let simple: std.json.Value = fx.get("simple")?
+        let base: str = match store.create(home, "s", simple.get("score")?) {
+            .Ok(r) => r,
+            .Err(e) => { std.test.fail_msg("create failed: ${e}"); "" },
+        }
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = change_args("s", "bad", "r1", "t")
+        let freeze_err: str = err_of(freezehost.call(mut host, home.clone(), "freeze", args.clone()))
+        assert freeze_err == "BAD_REVISION: revision bad is not a digest"
+        let cons_err: str = err_of(freezehost.call(mut host, home.clone(), "consolidate", args.clone()))
+        assert cons_err == "BAD_REVISION: revision bad is not a digest"
+        let thaw_err: str = err_of(freezehost.call(mut host, home.clone(), "thaw", args))
+        assert thaw_err == "BAD_REVISION: revision bad is not a digest"
+        let head: str = match store.head(home.clone(), "s") {
+            .Ok(h) => h,
+            .Err(e) => { std.test.fail_msg("head failed: ${e}"); "" },
+        }
+        assert head == base
+        let ensure_args: std.json.Value = std.json.Value.parse("{\"session\":\"s\",\"revision\":\"bad\"}")?
+        let ensure_err: str = err_of(freezehost.call(mut host, home, "ensure", ensure_args))
+        assert ensure_err == "ERROR: Invalid revision digest"
+    }
+}

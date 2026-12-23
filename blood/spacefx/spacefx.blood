@@ -99,11 +99,11 @@ pub struct Device {
     priv c_spec_r: Vec<f64> = [],
     priv c_hist_l: Vec<f64> = [],
     priv c_hist_r: Vec<f64> = [],
-    priv c_block: Vec<f64> = [],
-    priv c_acc: Vec<f64> = [],
-    priv c_rev: Vec<u32> = [],
-    priv c_cos: Vec<f64> = [],
-    priv c_sin: Vec<f64> = [],
+    priv c_block_re: Vec<f64> = [],
+    priv c_block_im: Vec<f64> = [],
+    priv c_acc_re: Vec<f64> = [],
+    priv c_acc_im: Vec<f64> = [],
+    priv c_plan: spectral.FftPlan = spectral.fft_plan_pow2(1),
     priv c_prev_l: Vec<f32> = [],
     priv c_prev_r: Vec<f32> = [],
     priv c_nparts: u64 = 0,
@@ -1093,62 +1093,16 @@ priv fn trim_ir(src: Vec<f32>, trim: f64) -> Vec<f64> {
     out
 }
 
-priv fn fft_run(mut buf: Vec<f64>, rev: [u32], cos: [f64], sin: [f64], n: u64, inverse: bool) {
-    for i in 0..n {
-        let j = rev[i].to_u64()
-        if i < j {
-            let a = i * 2
-            let b = j * 2
-            let tr = buf[a]
-            let ti = buf[a + 1]
-            buf[a] = buf[b]
-            buf[a + 1] = buf[b + 1]
-            buf[b] = tr
-            buf[b + 1] = ti
-        }
-    }
-    let size: u64 = 2
-    while size <= n {
-        let half = size >> 1
-        let step = n / size
-        let istart: u64 = 0
-        while istart < n {
-            for k in 0..half {
-                let tw = k * step
-                let wr = cos[tw]
-                let wi0 = sin[tw]
-                let wi = if inverse { -wi0 } else { wi0 }
-                let a = (istart + k) * 2
-                let b = (istart + k + half) * 2
-                let br = buf[b]
-                let bi = buf[b + 1]
-                let xr = br * wr - bi * wi
-                let xi = br * wi + bi * wr
-                let ur = buf[a]
-                let ui = buf[a + 1]
-                buf[a] = ur + xr
-                buf[a + 1] = ui + xi
-                buf[b] = ur - xr
-                buf[b + 1] = ui - xi
-            }
-            istart += size
-        }
-        size <<= 1
-    }
-    if inverse {
-        let inv = 1.0 / n.to_f64()
-        for i in 0..n * 2 { buf[i] = buf[i] * inv }
-    }
-}
-
 priv fn conv_clear(mut d: Device) {
     for i in 0..d.c_hist_l.len() {
         d.c_hist_l[i] = 0.0
         d.c_hist_r[i] = 0.0
     }
-    for i in 0..CONV_SIZE * 2 {
-        d.c_block[i] = 0.0
-        d.c_acc[i] = 0.0
+    for i in 0..CONV_SIZE {
+        d.c_block_re[i] = 0.0
+        d.c_block_im[i] = 0.0
+        d.c_acc_re[i] = 0.0
+        d.c_acc_im[i] = 0.0
     }
     for i in 0..CONV_PART {
         d.c_prev_l[i] = 0.0
@@ -1186,11 +1140,11 @@ priv fn build_convolver(mut d: Device, ir_l: Vec<f64>, ir_r: Vec<f64>) {
     d.c_spec_r = [0.0f64 for _ in 0..nparts * CONV_SIZE * 2]
     d.c_hist_l = [0.0f64 for _ in 0..nparts * CONV_SIZE * 2]
     d.c_hist_r = [0.0f64 for _ in 0..nparts * CONV_SIZE * 2]
-    d.c_block = [0.0f64 for _ in 0..CONV_SIZE * 2]
-    d.c_acc = [0.0f64 for _ in 0..CONV_SIZE * 2]
-    d.c_rev = [0u32 for _ in 0..CONV_SIZE]
-    d.c_cos = [0.0f64 for _ in 0..CONV_SIZE / 2]
-    d.c_sin = [0.0f64 for _ in 0..CONV_SIZE / 2]
+    d.c_block_re = [0.0f64 for _ in 0..CONV_SIZE]
+    d.c_block_im = [0.0f64 for _ in 0..CONV_SIZE]
+    d.c_acc_re = [0.0f64 for _ in 0..CONV_SIZE]
+    d.c_acc_im = [0.0f64 for _ in 0..CONV_SIZE]
+    d.c_plan = spectral.fft_plan_pow2(CONV_SIZE)
     d.c_prev_l = [0.0f32 for _ in 0..CONV_PART]
     d.c_prev_r = [0.0f32 for _ in 0..CONV_PART]
     let pre_alloc = if d.c_max_pre < 2 { 2u64 } else { d.c_max_pre }
@@ -1202,33 +1156,21 @@ priv fn build_convolver(mut d: Device, ir_l: Vec<f64>, ir_r: Vec<f64>) {
     d.c_wet_r = [0.0f32 for _ in 0..CONV_PART]
     d.c_dry_l = [0.0f32 for _ in 0..CONV_PART]
     d.c_dry_r = [0.0f32 for _ in 0..CONV_PART]
-    for i in 0..CONV_SIZE {
-        let r: u32 = 0
-        for b in 0..10u32 {
-            r = (r << 1u32) | ((i.to_u32() >> b) & 1u32)
-        }
-        d.c_rev[i] = r
-    }
-    for k in 0..CONV_SIZE / 2 {
-        let a = (-2.0 * PI * k.to_f64()) / CONV_SIZE.to_f64()
-        d.c_cos[k] = std.f64.cos(a)
-        d.c_sin[k] = std.f64.sin(a)
-    }
     for out in 0..2 {
         for part in 0..nparts {
-            for i in 0..CONV_SIZE * 2 { d.c_block[i] = 0.0 }
+            for i in 0..CONV_SIZE { d.c_block_re[i] = 0.0; d.c_block_im[i] = 0.0 }
             let start = part * CONV_PART
             for i in 0..CONV_PART {
                 if start + i < frames {
-                    d.c_block[i * 2] = if out == 0 { ir_l[start + i] } else { ir_r[start + i] }
+                    d.c_block_re[i] = if out == 0 { ir_l[start + i] } else { ir_r[start + i] }
                 }
             }
-            fft_run(mut d.c_block, d.c_rev, d.c_cos, d.c_sin, CONV_SIZE, false)
+            spectral.fft_exec(mut d.c_block_re, mut d.c_block_im, d.c_plan, false)
             let base = part * CONV_SIZE * 2
             if out == 0 {
-                for b in 0..CONV_SIZE * 2 { d.c_spec_l[base + b] = d.c_block[b] }
+                for b in 0..CONV_SIZE { d.c_spec_l[base + b * 2] = d.c_block_re[b]; d.c_spec_l[base + b * 2 + 1] = d.c_block_im[b] }
             } else {
-                for b in 0..CONV_SIZE * 2 { d.c_spec_r[base + b] = d.c_block[b] }
+                for b in 0..CONV_SIZE { d.c_spec_r[base + b * 2] = d.c_block_re[b]; d.c_spec_r[base + b * 2 + 1] = d.c_block_im[b] }
             }
         }
     }
@@ -1238,21 +1180,21 @@ priv fn build_convolver(mut d: Device, ir_l: Vec<f64>, ir_r: Vec<f64>) {
 priv fn conv_process_block(mut d: Device) {
     let nparts = d.c_nparts
     for ch in 0..2 {
-        for b in 0..CONV_SIZE * 2 { d.c_block[b] = 0.0 }
+        for b in 0..CONV_SIZE { d.c_block_re[b] = 0.0; d.c_block_im[b] = 0.0 }
         for i in 0..CONV_PART {
             let pv = if ch == 0 { d.c_prev_l[i] } else { d.c_prev_r[i] }
             let sv = if ch == 0 { d.c_in_l[i] } else { d.c_in_r[i] }
-            d.c_block[i * 2] = pv.to_f64()
-            d.c_block[(CONV_PART + i) * 2] = sv.to_f64()
+            d.c_block_re[i] = pv.to_f64()
+            d.c_block_re[CONV_PART + i] = sv.to_f64()
         }
-        fft_run(mut d.c_block, d.c_rev, d.c_cos, d.c_sin, CONV_SIZE, false)
+        spectral.fft_exec(mut d.c_block_re, mut d.c_block_im, d.c_plan, false)
         let pos = d.c_hist_pos
         let base = pos * CONV_SIZE * 2
         if ch == 0 {
-            for b in 0..CONV_SIZE * 2 { d.c_hist_l[base + b] = d.c_block[b] }
+            for b in 0..CONV_SIZE { d.c_hist_l[base + b * 2] = d.c_block_re[b]; d.c_hist_l[base + b * 2 + 1] = d.c_block_im[b] }
             for i in 0..CONV_PART { d.c_prev_l[i] = d.c_in_l[i] }
         } else {
-            for b in 0..CONV_SIZE * 2 { d.c_hist_r[base + b] = d.c_block[b] }
+            for b in 0..CONV_SIZE { d.c_hist_r[base + b * 2] = d.c_block_re[b]; d.c_hist_r[base + b * 2 + 1] = d.c_block_im[b] }
             for i in 0..CONV_PART { d.c_prev_r[i] = d.c_in_r[i] }
         }
     }
@@ -1262,7 +1204,7 @@ priv fn conv_process_block(mut d: Device) {
     if d.c_hist_filled < nparts { d.c_hist_filled += 1 }
     let filled = d.c_hist_filled
     for out in 0..2 {
-        for b in 0..CONV_SIZE * 2 { d.c_acc[b] = 0.0 }
+        for b in 0..CONV_SIZE { d.c_acc_re[b] = 0.0; d.c_acc_im[b] = 0.0 }
         for lag in 0..filled {
             let hi = (pos + nparts - 1 - lag) % nparts
             let base_h = hi * CONV_SIZE * 2
@@ -1272,13 +1214,13 @@ priv fn conv_process_block(mut d: Device) {
                 let h_i = if out == 0 { d.c_hist_l[base_h + b * 2 + 1] } else { d.c_hist_r[base_h + b * 2 + 1] }
                 let sr_re = if out == 0 { d.c_spec_l[base_s + b * 2] } else { d.c_spec_r[base_s + b * 2] }
                 let sr_im = if out == 0 { d.c_spec_l[base_s + b * 2 + 1] } else { d.c_spec_r[base_s + b * 2 + 1] }
-                d.c_acc[b * 2] = d.c_acc[b * 2] + (hr * sr_re - h_i * sr_im)
-                d.c_acc[b * 2 + 1] = d.c_acc[b * 2 + 1] + (hr * sr_im + h_i * sr_re)
+                d.c_acc_re[b] = d.c_acc_re[b] + (hr * sr_re - h_i * sr_im)
+                d.c_acc_im[b] = d.c_acc_im[b] + (hr * sr_im + h_i * sr_re)
             }
         }
-        fft_run(mut d.c_acc, d.c_rev, d.c_cos, d.c_sin, CONV_SIZE, true)
+        spectral.fft_exec(mut d.c_acc_re, mut d.c_acc_im, d.c_plan, true)
         for i in 0..CONV_PART {
-            let v = d.c_acc[(CONV_PART + i) * 2].to_f32()
+            let v = d.c_acc_re[CONV_PART + i].to_f32()
             if out == 0 { d.c_wet_l[i] = v } else { d.c_wet_r[i] = v }
         }
     }

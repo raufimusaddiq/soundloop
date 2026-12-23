@@ -48,12 +48,6 @@ priv struct Attrs {
     stroke_width: str,
 }
 
-priv struct BitWriter {
-    bytes: Vec<u8>,
-    acc: u64,
-    nbits: u32,
-}
-
 priv struct PathState {
     cmd: u8,
     args: Vec<f64>,
@@ -76,132 +70,6 @@ priv fn push_be32(mut out: Vec<u8>, v: u32) {
     out.push(v.to_u8())
 }
 
-priv fn adler32(data: [u8]) -> u32 {
-    let a: u32 = 1
-    let b: u32 = 0
-    for i in 0..data.len() {
-        a = (a + data[i].to_u32()) % 65521u32
-        b = (b + a) % 65521u32
-    }
-    (b << 16) | a
-}
-
-priv fn reverse_bits(code: u32, n: u32) -> u32 {
-    let r: u32 = 0
-    let v: u32 = code
-    let left: u32 = n
-    while left > 0u32 {
-        r = (r << 1) | (v & 1u32)
-        v = v >> 1
-        left -= 1u32
-    }
-    r
-}
-
-priv fn bw_put(mut bw: BitWriter, bits: u32, count: u32) {
-    if count == 0u32 { return }
-    let mask: u32 = (1u32 << count) - 1u32
-    bw.acc = bw.acc | ((bits & mask).to_u64() << bw.nbits)
-    bw.nbits += count
-    while bw.nbits >= 8u32 {
-        bw.bytes.push((bw.acc & 0xffu64).to_u8())
-        bw.acc = bw.acc >> 8
-        bw.nbits -= 8u32
-    }
-}
-
-priv fn bw_flush(mut bw: BitWriter) {
-    if bw.nbits > 0u32 {
-        bw.bytes.push((bw.acc & 0xffu64).to_u8())
-        bw.acc = 0
-        bw.nbits = 0u32
-    }
-}
-
-priv fn emit_litlen(mut bw: BitWriter, sym: u32) {
-    if sym <= 143u32 {
-        bw_put(mut bw, reverse_bits(0x30u32 + sym, 8u32), 8u32)
-    } else if sym <= 255u32 {
-        bw_put(mut bw, reverse_bits(0x190u32 + (sym - 144u32), 9u32), 9u32)
-    } else if sym <= 279u32 {
-        bw_put(mut bw, reverse_bits(sym - 256u32, 7u32), 7u32)
-    } else {
-        bw_put(mut bw, reverse_bits(0xc0u32 + (sym - 280u32), 8u32), 8u32)
-    }
-}
-
-priv fn emit_match(mut bw: BitWriter, len: u64, dist: u64) {
-    let len_base: [u64; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
-    let len_extra: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
-    let dist_base: [u64; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
-    let dist_extra: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
-    let li: u64 = loop (k: u64 = 0) {
-        if k >= 29u64 { break 28u64 }
-        if k == 28u64 || len < len_base[k + 1] { break k } else { continue(k + 1) }
-    }
-    let lcode: u32 = 257u32 + li.to_u32()
-    emit_litlen(mut bw, lcode)
-    bw_put(mut bw, (len - len_base[li]).to_u32(), len_extra[li])
-    let di: u64 = loop (k: u64 = 0) {
-        if k >= 30u64 { break 29u64 }
-        if k == 29u64 || dist < dist_base[k + 1] { break k } else { continue(k + 1) }
-    }
-    bw_put(mut bw, reverse_bits(di.to_u32(), 5u32), 5u32)
-    bw_put(mut bw, (dist - dist_base[di]).to_u32(), dist_extra[di])
-}
-
-priv fn deflate_fixed(data: [u8]) -> Vec<u8> {
-    let bw = BitWriter { bytes: Vec.with_capacity(data.len() + 16), acc: 0, nbits: 0u32 }
-    bw_put(mut bw, 1u32, 1u32)
-    bw_put(mut bw, 1u32, 2u32)
-    let n: u64 = data.len()
-    let head: Vec<u32> = Vec.filled(32768, 0xffff_ffffu32)
-    let i: u64 = 0
-    while i < n {
-        let best_len: u64 = 0
-        let best_dist: u64 = 0
-        if i + 3u64 <= n {
-            let b0: u32 = data[i].to_u32()
-            let b1: u32 = data[i + 1u64].to_u32()
-            let b2: u32 = data[i + 2u64].to_u32()
-            let h: u64 = ((b0 << 10) ^ (b1 << 5) ^ b2).to_u64() & 0x7fffu64
-            let prev: u32 = head[h]
-            if prev != 0xffff_ffffu32 {
-                let pd: u64 = prev.to_u64()
-                let dist: u64 = i - pd
-                if dist > 0u64 && dist <= 32768u64 {
-                    let maxl: u64 = std.num.min<u64>(258u64, n - i)
-                    let l: u64 = loop (k: u64 = 0) {
-                        if k < maxl && data[pd + k] == data[i + k] { continue(k + 1) } else { break k }
-                    }
-                    if l >= 3u64 { best_len = l; best_dist = dist }
-                }
-            }
-            head[h] = i.to_u32()
-        }
-        if best_len >= 3u64 {
-            emit_match(mut bw, best_len, best_dist)
-            let end: u64 = i + best_len
-            let j: u64 = i + 1u64
-            while j < end && j + 3u64 <= n {
-                let c0: u32 = data[j].to_u32()
-                let c1: u32 = data[j + 1u64].to_u32()
-                let c2: u32 = data[j + 2u64].to_u32()
-                let hh: u64 = ((c0 << 10) ^ (c1 << 5) ^ c2).to_u64() & 0x7fffu64
-                head[hh] = j.to_u32()
-                j += 1u64
-            }
-            i = end
-        } else {
-            emit_litlen(mut bw, data[i].to_u32())
-            i += 1u64
-        }
-    }
-    emit_litlen(mut bw, 256u32)
-    bw_flush(mut bw)
-    bw.bytes
-}
-
 pub fn encode(width: u64, height: u64, rgba: [u8]) -> Result<Vec<u8>, str> {
     if width == 0u64 || height == 0u64 { return .Err("PNG dimensions must be positive") }
     if width > MAX_DIM || height > MAX_DIM { return .Err("PNG dimensions exceed limit") }
@@ -219,12 +87,7 @@ pub fn encode(width: u64, height: u64, rgba: [u8]) -> Result<Vec<u8>, str> {
             raw[dst + 1u64 + k] = rgba[src + k]
         }
     }
-    let body: Vec<u8> = deflate_fixed(raw.view_of())
-    let idat: Vec<u8> = Vec.with_capacity(body.len() + 6u64)
-    idat.push(0x78u8)
-    idat.push(0x01u8)
-    idat.push_bytes(body.view_of())
-    push_be32(mut idat, adler32(raw.view_of()))
+    let idat: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
     let out: Vec<u8> = Vec.with_capacity(64u64 + idat.len())
     let sig: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
     for i in 0..8u64 { out.push(sig[i]) }

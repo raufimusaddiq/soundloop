@@ -120,3 +120,23 @@ test "native-transaction-rejects-unresolved-patch-and-invalid-parameters-before-
         }
     }
 }
+
+test "native-transaction-bad-base-matches-legacy-revision-error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let .Ok(head) = create(home, "bad-base", score) else { assert false; return }
+        let args = std.json.Value.parse("{\"session\":\"bad-base\",\"base\":\"bad\",\"requestId\":\"r1\"}")?
+        let .Err(error) = edit(home, args) else { assert false; return }
+        assert text(error, "code") == "BAD_REVISION"
+        assert text(error, "message") == "revision bad is not a digest"
+        let .Ok(after) = store.head(home, "bad-base") else { assert false; return }
+        assert after == head
+        let empty = std.json.Value.parse("{\"session\":\"bad-base\",\"base\":\"\",\"requestId\":\"r2\"}")?
+        let .Err(blank) = edit(home, empty) else { assert false; return }
+        assert text(blank, "code") == "BAD_REVISION"
+        assert text(blank, "message") == "revision  is not a digest"
+    }
+}

@@ -105,3 +105,27 @@ test "native-sessions-sfz-import-generated-samples" {
         assert must(store.head(home, session)) == next
     }
 }
+
+test "native-sessions-bad-base-matches-legacy-revision-error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = success(call(home, "create", std.json.object().finish()))
+        let session = field(initial, "session")
+        let script = std.json.Value.parse("{\"session\":\"$session\",\"base\":\"bad\",\"requestId\":\"r1\",\"source\":\"function edit(score){ return {} }\"}")?
+        let e1 = match call(home, "script", script) {
+            .Err(e) => e,
+            .Ok(_) => { assert false; std.json.Value.Null },
+        }
+        assert field(e1, "code") == "BAD_REVISION"
+        assert field(e1, "message") == "revision bad is not a digest"
+        let sfz = std.json.Value.parse("{\"session\":\"$session\",\"base\":\"bad\",\"requestId\":\"r2\",\"sfz\":\"<region> sample=a.wav key=60\"}")?
+        let e2 = match call(home, "sfz.import", sfz) {
+            .Err(e) => e,
+            .Ok(_) => { assert false; std.json.Value.Null },
+        }
+        assert field(e2, "code") == "BAD_REVISION"
+        assert field(e2, "message") == "revision bad is not a digest"
+    }
+}

@@ -2,22 +2,13 @@ namespace progress
 
 pub const TRUE_PEAK_VERSION: u64 = 2
 
-priv fn valid_digest(s: str) -> bool {
-    if s.len() != 64 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-    }
-    true
-}
-
 priv fn check_project(project_dir: str) -> Result<(), str> {
     if project_dir.len() == 0 { return .Err("INVALID_ARGUMENT: project_dir is required") }
     .Ok(())
 }
 
 priv fn check_revision(revision: str) -> Result<(), str> {
-    if !valid_digest(revision) { return .Err("INVALID_REVISION: Invalid revision digest") }
+    if !paths.valid_digest(revision) { return .Err("INVALID_REVISION: Invalid revision digest") }
     .Ok(())
 }
 
@@ -31,7 +22,7 @@ priv fn wav_scoped(tool: str) -> bool {
 priv fn check_audio(audio: Option<str>, tool: str) -> Result<str, str> {
     match audio {
         .Some(digest) => {
-            if !valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
+            if !paths.valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
             .Ok(digest.clone())
         },
         .None => {
@@ -278,7 +269,7 @@ priv fn partial_note(project_dir: str, revision: str) -> Result<str, str> needs 
         return .Err("INVALID_MARKER: partialBounce marker must be an object")
     }
     let partial_audio: str = need_str(partial, "audio", "partialBounce marker")?
-    if !valid_digest(partial_audio) {
+    if !paths.valid_digest(partial_audio) {
         return .Err("INVALID_MARKER: partialBounce audio must be a digest")
     }
     let frames: str = match js_number_text(get_or_null(partial, "frames")) {
@@ -360,7 +351,7 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
     let effective: str = ""
     match audio {
         .Some(candidate) => {
-            if !valid_digest(candidate) { return .Err("INVALID_AUDIO: Expected audio digest") }
+            if !paths.valid_digest(candidate) { return .Err("INVALID_AUDIO: Expected audio digest") }
             effective = candidate.clone()
         },
         .None => {
@@ -377,7 +368,7 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
                         .Some(s) => s,
                         .None => return .Err("INVALID_AUDIO: Expected audio digest"),
                     }
-                    if !valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
+                    if !paths.valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
                     effective = digest
                 },
                 .None => {},
@@ -425,7 +416,7 @@ pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std
             },
             .None => return .Err("INVALID_MARKER: review marker must have a png id"),
         }
-        if !valid_digest(png) {
+        if !paths.valid_digest(png) {
             return .Err("INVALID_MARKER: review marker png must be a digest")
         }
         match field(review_val, "railWindows") {

@@ -20,6 +20,16 @@ priv fn err_code_of(move r: Result<std.json.Value, std.json.Value>) -> str {
     }
 }
 
+priv fn err_message_of(move r: Result<std.json.Value, std.json.Value>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => match member(e, "message") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+    }
+}
+
 priv fn create(home: str, id: str, score: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
     match transaction.create(home, id, score) {
         .Ok(r) => r,
@@ -122,7 +132,10 @@ test "native-presets-stock-roundtrip-list-and-idempotent-apply" {
         assert text_of(replay, "revision") == r1
         let noop = ok(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${r1}\",\"requestId\":\"r2\",\"device\":\"fx\",\"name\":\"warm\"}")?))
         assert text_of(noop, "revision") == r1
-        assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"bad\",\"requestId\":\"r3\",\"device\":\"fx\",\"name\":\"warm\"}")?)) == "BAD_REVISION"
+        let bad_base = call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"bad\",\"requestId\":\"r3\",\"device\":\"fx\",\"name\":\"warm\"}")?)
+        assert err_code_of(bad_base) == "BAD_REVISION"
+        let bad_base2 = call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"bad\",\"requestId\":\"r3\",\"device\":\"fx\",\"name\":\"warm\"}")?)
+        assert err_message_of(bad_base2) == "revision bad is not a digest"
         assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${r1}\",\"requestId\":\"r4\",\"device\":\"missing\",\"name\":\"warm\"}")?)) == "NO_ENTITY"
         assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${r1}\",\"requestId\":\"r5\",\"device\":\"fx\",\"name\":\"missing\"}")?)) == "UNKNOWN_PRESET"
         assert err_code_of(call(home, "preset.apply", std.json.Value.parse("{\"session\":\"s2\",\"base\":\"${r1}\",\"requestId\":\"\",\"device\":\"fx\",\"name\":\"warm\"}")?)) == "BAD_REQUEST_ID"

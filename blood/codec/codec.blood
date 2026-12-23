@@ -1194,69 +1194,6 @@ priv fn next_power_of_two(n: u64) -> u64 {
     p
 }
 
-priv fn fft(mut re: Vec<f64>, mut im: Vec<f64>) {
-    let n: u64 = re.len()
-    let j: u64 = 0u64
-    let i: u64 = 1u64
-    while i < n {
-        let bit: u64 = n >> 1
-        while (j & bit) != 0u64 {
-            j ^= bit
-            bit >>= 1
-        }
-        j ^= bit
-        if i < j {
-            let tr = re[i]
-            re[i] = re[j]
-            re[j] = tr
-            let ti = im[i]
-            im[i] = im[j]
-            im[j] = ti
-        }
-        i += 1
-    }
-    let len: u64 = 2u64
-    while len <= n {
-        let angle = (-2.0 * std.f64.PI) / len.to_f64()
-        let w_re = std.f64.cos(angle)
-        let w_im = std.f64.sin(angle)
-        let half = len >> 1
-        let base: u64 = 0u64
-        while base < n {
-            let cur_re: f64 = 1.0
-            let cur_im: f64 = 0.0
-            for jj in 0..half {
-                let a = base + jj
-                let b = a + half
-                let v_re = re[b] * cur_re - im[b] * cur_im
-                let v_im = re[b] * cur_im + im[b] * cur_re
-                let ar = re[a]
-                let ai = im[a]
-                re[b] = ar - v_re
-                im[b] = ai - v_im
-                re[a] = ar + v_re
-                im[a] = ai + v_im
-                let next_re = cur_re * w_re - cur_im * w_im
-                cur_im = cur_re * w_im + cur_im * w_re
-                cur_re = next_re
-            }
-            base += len
-        }
-        len <<= 1
-    }
-}
-
-priv fn ifft(mut re: Vec<f64>, mut im: Vec<f64>) {
-    let n: u64 = re.len()
-    for i in 0..n { im[i] = -im[i] }
-    fft(mut re, mut im)
-    let inv: f64 = n.to_f64()
-    for i in 0..n {
-        re[i] = re[i] / inv
-        im[i] = -im[i] / inv
-    }
-}
-
 pub fn compute_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: f64) -> Alignment {
     let channel_count: u64 = std.num.min(source.len(), decoded.len())
     if !std.f64.is_finite(sample_rate) || sample_rate <= 0.0 || channel_count < 1u64 {
@@ -1334,6 +1271,7 @@ pub fn compute_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: f
     let lag_count: u64 = 2u64 * max_lag_frames + 1u64
     let m: u64 = window_frames + 2u64 * max_lag_frames
     let fft_size: u64 = next_power_of_two(window_frames + m - 1u64)
+    let plan: spectral.FftPlan = spectral.fft_plan_pow2(fft_size)
     let sum_xy: Vec<f64> = Vec.filled(lag_count, 0.0)
     let sum_yy: Vec<f64> = Vec.filled(lag_count, 0.0)
     let total_xx: f64 = 0.0
@@ -1364,8 +1302,8 @@ pub fn compute_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: f
             for li in 0..lag_count {
                 sum_yy[li] = sum_yy[li] + (prefix[li + window_frames] - prefix[li])
             }
-            fft(mut x_re, mut x_im)
-            fft(mut z_re, mut z_im)
+            spectral.fft_exec(mut x_re, mut x_im, plan, false)
+            spectral.fft_exec(mut z_re, mut z_im, plan, false)
             for k in 0..fft_size {
                 let xr = x_re[k]
                 let xi = x_im[k]
@@ -1376,7 +1314,7 @@ pub fn compute_alignment(source: Vec<[f32]>, decoded: Vec<[f32]>, sample_rate: f
             }
         }
         total_xx += window_xx
-        ifft(mut acc_re, mut acc_im)
+        spectral.fft_exec(mut acc_re, mut acc_im, plan, true)
         for li in 0..lag_count {
             sum_xy[li] = sum_xy[li] + acc_re[li]
         }

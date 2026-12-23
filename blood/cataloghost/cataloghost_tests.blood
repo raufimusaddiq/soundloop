@@ -53,3 +53,17 @@ test "native-cataloghost-engine-missing-and-present-on-path" {
         assert found.encode() == r#"{"apply":true,"scan":false,"app":false}"#
     }
 }
+
+test "native-cataloghost-bad-revision-matches-legacy-message" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let .Ok(_) = store.create(home, "s", score) else { assert false; return }
+        let args = std.json.Value.parse("{\"session\":\"s\",\"revision\":\"bad\"}")?
+        let blocks = cache.BlockCache.default()
+        let .Err(reason) = call(home, "capabilities", args, .Null, blocks) else { assert false; return }
+        assert reason == "BAD_REVISION: revision bad is not a digest"
+    }
+}

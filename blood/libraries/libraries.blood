@@ -64,15 +64,6 @@ priv fn has_nul(s: str) -> bool {
     false
 }
 
-priv fn valid_digest(s: str) -> bool {
-    if s.len() != 64u64 { return false; }
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i);
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false; }
-    }
-    true
-}
-
 priv fn check_project_dir(project_dir: str) -> Result<(), str> {
     if project_dir.len() == 0u64 { return .Err("INVALID_ARGUMENT: project_dir is required"); }
     if has_nul(project_dir) { return .Err("INVALID_ARGUMENT: project_dir contains NUL"); }
@@ -628,7 +619,7 @@ pub fn samples(project_dir: str, score: std.json.Value, query: std.json.Value) -
                             },
                             .None => return .Err("INVALID_ASSET: asset hash is required"),
                         };
-                        if !valid_digest(hash) { return .Err("Invalid asset digest"); }
+                        if !paths.valid_digest(hash) { return .Err("Invalid asset digest"); }
                         let assets_dir: str = match assets_dir_opt {
                             .Some(d) => d.clone(),
                             .None => continue,
@@ -737,7 +728,7 @@ priv fn artifact_ext_allowed(ext: str) -> bool {
 
 pub fn artifact_path(project_dir: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
     check_project_dir(project_dir)?;
-    if !valid_digest(id) { return .Err("INVALID_ARGUMENT: artifact id must be a 64-character lowercase sha256 digest"); }
+    if !paths.valid_digest(id) { return .Err("INVALID_ARGUMENT: artifact id must be a 64-character lowercase sha256 digest"); }
     let dir: str = match storage_dir(project_dir, "exports", "export storage", false)? {
         .Some(d) => d,
         .None => return .Err("NOT_FOUND: artifact not found"),
@@ -794,7 +785,7 @@ priv fn read_export_wav(project_dir: str, id: str) -> Result<std.bytes.Bytes, st
 
 pub fn read_asset(project_dir: str, id: str, limit: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
     check_project_dir(project_dir)?
-    if !valid_digest(id) { return .Err("BAD_ASSET: invalid asset digest") }
+    if !paths.valid_digest(id) { return .Err("BAD_ASSET: invalid asset digest") }
     let dir: str = match storage_dir(project_dir, "assets", "asset storage", false)? {
         .Some(d) => d,
         .None => return .Err("MISSING: audio asset was not found"),
@@ -824,7 +815,7 @@ pub fn decode_audio(bytes: [u8]) -> Result<wav.Audio, str> {
 
 pub fn read_audio(project_dir: str, id: str) -> Result<wav.Audio, str> needs { std.sys.Fs } {
     check_project_dir(project_dir)?;
-    if !valid_digest(id) { return .Err("INVALID_AUDIO: Expected audio digest"); }
+    if !paths.valid_digest(id) { return .Err("INVALID_AUDIO: Expected audio digest"); }
     let export_dir: Option<str> = storage_dir(project_dir, "exports", "export storage", false)?;
     let data: std.bytes.Bytes = match export_dir {
         .Some(dir) => {
@@ -841,7 +832,7 @@ pub fn read_audio(project_dir: str, id: str) -> Result<wav.Audio, str> needs { s
 
 pub fn adopt(project_dir: str, score: std.json.Value, audio: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     check_project_dir(project_dir)?;
-    if !valid_digest(audio) { return .Err("INVALID_AUDIO: Expected audio digest"); }
+    if !paths.valid_digest(audio) { return .Err("INVALID_AUDIO: Expected audio digest"); }
     match score {
         .Object { .. } => {},
         _ => return .Err("INVALID_SCORE: score must be an object"),
