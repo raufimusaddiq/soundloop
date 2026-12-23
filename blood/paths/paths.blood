@@ -1,0 +1,114 @@
+namespace paths;
+
+pub const MAX_LOCAL_INPUT: u64 = 8_388_608
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.len() == 0 { return false }
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        let alpha: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if i == 0 {
+            if !alpha { return false }
+        } else {
+            if !(alpha || b == '_' || b == '-') { return false }
+        }
+    }
+    true
+}
+
+pub fn valid_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn new_id() -> Result<str, str> needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(6u64)?
+    } catch {
+        std.os.Errno { .. } => return .Err("RANDOM_FAILED: secure random bytes are unavailable"),
+    }
+    if raw.len() < 6u64 { return .Err("RANDOM_FAILED: secure random source returned too few bytes") }
+    let id: str = "s-"
+    std.enc.push_hex(mut id, raw.view_of(), 6u64)
+    .Ok(id)
+}
+
+pub fn local_input_text(bytes: [u8], cap: u64) -> Result<str, str> {
+    if bytes.len() > cap { return .Err("INPUT_TOO_LARGE: local input exceeds byte cap") }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err("INVALID_INPUT: local input is not valid UTF-8"),
+    }
+    .Ok(text)
+}
+
+pub fn clip_utf8(text: str, cap: u64) -> str {
+    let at: u64 = std.text.floor_char_boundary(text, cap)
+    text[0..at].clone()
+}
+
+pub fn session_dir(root: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
+    if root.len() == 0 { return .Err("INVALID_ROOT: root directory is required") }
+    if has_nul(root) { return .Err("INVALID_ROOT: root directory contains NUL") }
+    if !valid_id(id) { return .Err("BAD_ID: session id is not a path-safe word") }
+    let base: str = try {
+        std.sys.Fs.resolve(root)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .Err("INVALID_ROOT: root directory does not exist") }
+            if kind is std.sys.IoKind.Invalid { return .Err("INVALID_ROOT: root directory is invalid") }
+            return .Err("INVALID_ROOT: root directory is not accessible")
+        },
+    }
+    let base_stat: std.sys.Stat = try {
+        std.sys.Fs.lstat(base)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .Err("INVALID_ROOT: root directory does not exist") }
+            return .Err("INVALID_ROOT: root directory is not accessible")
+        },
+    }
+    if base_stat.kind is std.sys.FileKind.Symlink { return .Err("INVALID_ROOT: root directory is a symbolic link") }
+    if !(base_stat.kind is std.sys.FileKind.Dir) { return .Err("INVALID_ROOT: root is not a directory") }
+    let dir: str = std.path.join(base, id)
+    let entry: std.sys.Stat = try {
+        std.sys.Fs.lstat(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .Err("UNKNOWN_SESSION: no session exists") }
+            if kind is std.sys.IoKind.NotDir { return .Err("INVALID_ROOT: root is not a directory") }
+            return .Err("IO_ERROR: session directory could not be read")
+        },
+    }
+    if entry.kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: session directory is a symbolic link") }
+    if !(entry.kind is std.sys.FileKind.Dir) { return .Err("NOT_DIR: session path is not a directory") }
+    let manifest: str = std.path.join(dir, "project.json")
+    let manifest_kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(manifest)?.kind)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { .None }
+            else { return .Err("IO_ERROR: project manifest could not be read") }
+        },
+    }
+    match manifest_kind {
+        .None => {},
+        .Some(kind) => {
+            if kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: project manifest is a symbolic link") }
+            if !(kind is std.sys.FileKind.File) { return .Err("NOT_FILE: project manifest is not a regular file") }
+        },
+    }
+    .Ok(dir)
+}

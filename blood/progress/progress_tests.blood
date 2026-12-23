@@ -1,0 +1,369 @@
+namespace progress.tests
+
+priv fn val(text: str) -> std.json.Value {
+    let out: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+    out
+}
+
+priv fn ok(r: Result<(), str>) needs { std.test.Asserts } {
+    match r {
+        .Ok(_) => {},
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e}"); () },
+    }
+}
+
+priv fn record_ok(project_dir: str, revision: str, audio: str, tool: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    ok(progress.record(project_dir, revision, audio, tool, val(text)))
+}
+
+priv fn status_ok(project_dir: str, revision: str, audio: str) -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    match progress.status(project_dir, revision, audio) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg("status failed: ${e}"); .Null },
+    }
+}
+
+priv fn status_err(project_dir: str, revision: str, audio: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    match progress.status(project_dir, revision, audio) {
+        .Err(e) => e.clone(),
+        .Ok(_) => { std.test.fail_msg("expected error"); "" },
+    }
+}
+
+priv fn seed_export(project_dir: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(project_dir, "exports")
+    std.sys.Fs.make_dir_all(dir)?
+    let path: str = std.path.join(dir, name)
+    std.sys.write_text(path, "x")?
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    match progress_field(v, key) {
+        .Some(x) => x,
+        .None => .Null,
+    }
+}
+
+priv fn progress_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Option<std.json.Value> = .None
+            for i in 0..n {
+                if keys.get(i) == key { out = .Some(values.get(i).clone()) }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn has_key(v: std.json.Value, key: str) -> bool {
+    progress_field(v, key) is .Some(_)
+}
+
+priv fn text_of(v: std.json.Value) -> str {
+    match v.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn list_has(v: std.json.Value, needle: str) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if text_of(items.get(i).clone()) == needle { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv const REV_A: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const REV_B: str = "2222222222222222222222222222222222222222222222222222222222222222"
+priv const AUDIO: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const AUDIO2: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const PNG: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+priv fn full_prerequisites(project_dir: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    record_ok(project_dir, REV_A, "", "preflight", "{\"blocked\":false}")
+    ok(progress.master(project_dir, REV_A, AUDIO, 96000, "pcm24", true))
+    seed_export(project_dir, "${AUDIO}.wav")?
+    seed_export(project_dir, "${PNG}.png")?
+}
+
+test "native-markers-record-read-replace-and-input-errors" {
+    provide { std.sys.MemFs } {
+        record_ok("/p", REV_A, "", "preflight", "{\"blocked\":false}")
+        let got: std.json.Value = match progress.read("/p", REV_A, "", "preflight") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => { std.test.fail_msg("missing marker"); .Null },
+            .Err(e) => { std.test.fail_msg("read failed: ${e}"); .Null },
+        }
+        assert member(got, "blocked").as_bool() == .Some(false)
+        record_ok("/p", REV_A, "", "preflight", "{\"blocked\":true}")
+        let replaced: std.json.Value = match progress.read("/p", REV_A, "", "preflight") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => { std.test.fail_msg("missing marker"); .Null },
+            .Err(e) => { std.test.fail_msg("read failed: ${e}"); .Null },
+        }
+        assert member(replaced, "blocked").as_bool() == .Some(true)
+        match progress.read("/p", REV_A, "", "verify") {
+            .Ok(.None) => {},
+            .Ok(.Some(_)) => std.test.fail_msg("expected missing marker"),
+            .Err(e) => std.test.fail_msg("unexpected read error: ${e}"),
+        }
+        assert status_err("", REV_A, "").contains("INVALID_ARGUMENT")
+        assert status_err("/p", "zz", "").contains("INVALID_REVISION")
+        assert status_err("/p", REV_A, "xyz").contains("INVALID_AUDIO")
+        match progress.record("/p", REV_A, "", "../escape", val("{}")) {
+            .Err(e) => assert e.contains("INVALID_ARGUMENT"),
+            .Ok(_) => assert false,
+        }
+        let dir: str = "/p/production/v1/${REV_B}/score"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "plan.json"), "{bad")?
+        match progress.read("/p", REV_B, "", "plan") {
+            .Err(e) => {
+                assert e.contains("INVALID_MARKER")
+                assert !e.contains("/p")
+                assert !e.contains("plan.json")
+            },
+            .Ok(_) => assert false,
+        }
+        ok(progress.record("/p", REV_A, AUDIO, "compare", val("true")))
+        let audio_marker: std.json.Value = match progress.read("/p", REV_A, AUDIO, "compare") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => { std.test.fail_msg("missing audio marker"); .Null },
+            .Err(e) => { std.test.fail_msg("read failed: ${e}"); .Null },
+        }
+        assert audio_marker.as_bool() == .Some(true)
+    }
+}
+
+test "native-full-delivery-evidence-order-and-latest-resolution" {
+    provide { std.sys.MemFs } {
+        full_prerequisites("/p")?
+        for name in ["plan", "arrangement", "critique", "mix", "masking", "phase", "layers", "contribution", "audibility"] {
+            record_ok("/p", REV_A, "", name, "true")
+        }
+        for name in ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocal", "vocalSpace"] {
+            record_ok("/p", REV_A, AUDIO, name, "true")
+        }
+        record_ok("/p", REV_A, AUDIO, "review", "{\"sheet\":\"s\",\"png\":\"${PNG}\",\"warnings\":[],\"railWindows\":0,\"rubricRun\":true,\"findingIds\":[\"F1\"]}")
+        record_ok("/p", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":-1},\"verdicts\":[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"},{\"check\":\"lufs\",\"status\":\"pass\"}],\"truePeakVersion\":2}")
+        let s: std.json.Value = status_ok("/p", REV_A, "")
+        assert text_of(member(s, "revision")) == REV_A
+        assert text_of(member(s, "audio")) == AUDIO
+        assert member(s, "ready").as_bool() == .Some(true)
+        assert text_of(member(s, "next")) == "deliver"
+        assert member(s, "missing").encode() == "[]"
+        assert member(s, "blockers").encode() == "[]"
+        assert member(s, "completed").encode() == "[\"plan\",\"arrangement\",\"critique\",\"mix\",\"masking\",\"phase\",\"layers\",\"contribution\",\"audibility\",\"preflight\",\"bounce\",\"sheet\",\"inspect\",\"fingerprint\",\"translation\",\"impact\",\"transients\",\"audition\",\"compare\",\"vocal\",\"vocalSpace\",\"review\",\"verify\"]"
+        assert !has_key(s, "bounceNote")
+        assert has_key(s, "review")
+        assert has_key(s, "verify")
+        assert text_of(member(member(s, "review"), "png")) == PNG
+        assert member(member(s, "review"), "findingIds").encode() == "[\"F1\"]"
+        assert member(member(s, "verify"), "truePeakVersion").as_f64() == .Some(2.0)
+        assert member(member(s, "creative"), "rubricRun").as_bool() == .Some(true)
+        assert text_of(member(member(s, "creative"), "listening")) == "unknown"
+        assert text_of(member(member(s, "creative"), "approval")) == "not assessed"
+        assert text_of(member(s, "readinessScope")) == "Technical checks only. Findings and custom review assessments are advisory."
+        assert text_of(member(s, "listening")) == "Audio and images supplied by tools do not establish that anyone listened."
+        let again: std.json.Value = status_ok("/p", REV_A, AUDIO)
+        assert s.encode() == again.encode()
+    }
+}
+
+test "native-blockers-preflight-rail-and-verify-verdicts" {
+    provide { std.sys.MemFs } {
+        record_ok("/b1", REV_A, "", "preflight", "{\"blocked\":true}")
+        let s1: std.json.Value = status_ok("/b1", REV_A, AUDIO)
+        assert member(s1, "ready").as_bool() == .Some(false)
+        assert text_of(member(s1, "next")) == "preflight"
+        assert member(s1, "blockers").encode() == "[\"Preflight rubric rejected the score\"]"
+        assert member(s1, "completed").encode() == "[\"preflight\"]"
+        assert list_has(member(s1, "missing"), "bounce")
+        assert !has_key(s1, "review")
+        assert !has_key(s1, "verify")
+        full_prerequisites("/b2")?
+        record_ok("/b2", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\",\"railWindows\":2}")
+        record_ok("/b2", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":-1},\"verdicts\":[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}],\"truePeakVersion\":2}")
+        let s2: std.json.Value = status_ok("/b2", REV_A, AUDIO)
+        assert member(s2, "ready").as_bool() == .Some(false)
+        assert text_of(member(s2, "next")) == "review"
+        assert member(s2, "blockers").encode() == "[\"Sustained DC rail in master; inspect review.integrity and repair the source\"]"
+        assert member(s2, "missing").encode() == "[]"
+        assert list_has(member(s2, "completed"), "review")
+        record_ok("/b2", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\",\"railWindows\":0}")
+        let s2b: std.json.Value = status_ok("/b2", REV_A, AUDIO)
+        assert member(s2b, "ready").as_bool() == .Some(true)
+        assert member(member(s2b, "creative"), "rubricRun").as_bool() == .Some(false)
+        full_prerequisites("/b3")?
+        record_ok("/b3", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\"}")
+        record_ok("/b3", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":-1},\"verdicts\":[{\"check\":\"lufs\",\"status\":\"pass\"},{\"check\":\"truePeakDbtp\",\"status\":\"fail\"},{\"check\":\"samplePeakDbfs\",\"status\":\"warn\"}],\"truePeakVersion\":2}")
+        let s3: std.json.Value = status_ok("/b3", REV_A, AUDIO)
+        assert member(s3, "ready").as_bool() == .Some(false)
+        assert text_of(member(s3, "next")) == "verify"
+        assert member(s3, "blockers").encode() == "[\"truePeakDbtp: fail\",\"samplePeakDbfs: warn\"]"
+        assert member(s3, "missing").encode() == "[]"
+        record_ok("/b3", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":-1},\"verdicts\":[{\"check\":\"lufs\",\"status\":\"pass\"}],\"truePeakVersion\":2}")
+        let s3b: std.json.Value = status_ok("/b3", REV_A, AUDIO)
+        assert member(s3b, "blockers").encode() == "[\"Verify with maxTruePeakDbtp or maxSamplePeakDbfs\"]"
+        assert text_of(member(s3b, "next")) == "verify"
+        record_ok("/b3", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":-1},\"verdicts\":[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}],\"truePeakVersion\":1}")
+        let s3c: std.json.Value = status_ok("/b3", REV_A, AUDIO)
+        assert member(s3c, "missing").encode() == "[\"verify\"]"
+        assert member(s3c, "blockers").encode() == "[\"True-peak meter changed. Run verify again on the exact WAV.\"]"
+        assert !has_key(s3c, "verify")
+        assert text_of(member(s3c, "next")) == "verify"
+        assert !list_has(member(s3c, "completed"), "verify")
+        record_ok("/b3", REV_A, AUDIO, "verify", "{\"limits\":{\"maxSamplePeakDbfs\":0},\"verdicts\":[{\"check\":\"samplePeakDbfs\",\"status\":\"pass\"}],\"truePeakVersion\":1}")
+        let s3d: std.json.Value = status_ok("/b3", REV_A, AUDIO)
+        assert member(s3d, "ready").as_bool() == .Some(true)
+        assert text_of(member(s3d, "next")) == "deliver"
+        assert has_key(s3d, "verify")
+    }
+}
+
+test "native-partial-bounce-note-and-review-without-png" {
+    provide { std.sys.MemFs } {
+        record_ok("/p4", REV_A, "", "preflight", "{\"blocked\":false}")
+        record_ok("/p4", REV_A, "", "partialBounce", "{\"audio\":\"${AUDIO}\",\"frames\":100,\"scoreEndFrame\":480}")
+        let s: std.json.Value = status_ok("/p4", REV_A, AUDIO)
+        assert member(s, "missing").encode() == "[\"bounce\",\"review\",\"verify\"]"
+        assert text_of(member(s, "bounceNote")) == "Only a partial bounce exists (100 of 480 frames; untilFrame ended before the score's last bar). Bounce again without untilFrame, or past the end"
+        assert text_of(member(s, "next")) == "bounce"
+        ok(progress.master("/p4", REV_A, AUDIO, 480, "float32", false))
+        let s2: std.json.Value = status_ok("/p4", REV_A, AUDIO)
+        assert list_has(member(s2, "missing"), "bounce")
+        assert text_of(member(s2, "bounceNote")).contains("Only a partial bounce exists")
+        ok(progress.master("/p4", REV_A, AUDIO, 480, "float32", true))
+        seed_export("/p4", "${AUDIO}.wav")?
+        record_ok("/p4", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\"}")
+        let s3: std.json.Value = status_ok("/p4", REV_A, AUDIO)
+        assert !list_has(member(s3, "missing"), "bounce")
+        assert !has_key(s3, "bounceNote")
+        assert list_has(member(s3, "missing"), "review")
+        assert has_key(s3, "review")
+        assert text_of(member(s3, "next")) == "review"
+        record_ok("/p5", REV_A, "", "preflight", "{\"blocked\":false}")
+        let s4: std.json.Value = status_ok("/p5", REV_A, AUDIO)
+        assert text_of(member(s4, "bounceNote")) == "No bounce exists for this revision"
+        assert member(s4, "audio").as_str() == .Some(AUDIO)
+    }
+}
+
+test "native-stale-head-evidence-is-isolated" {
+    provide { std.sys.MemFs } {
+        full_prerequisites("/p")?
+        record_ok("/p", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\"}")
+        record_ok("/p", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":-1},\"verdicts\":[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}],\"truePeakVersion\":2}")
+        let stale: std.json.Value = status_ok("/p", REV_B, "")
+        assert text_of(member(stale, "revision")) == REV_B
+        assert member(stale, "audio").is_null()
+        assert member(stale, "ready").as_bool() == .Some(false)
+        assert text_of(member(stale, "next")) == "preflight"
+        assert member(stale, "completed").encode() == "[]"
+        assert member(stale, "missing").encode() == "[\"preflight\",\"bounce\",\"review\",\"verify\"]"
+        assert text_of(member(stale, "bounceNote")) == "No bounce exists for this revision"
+        assert !has_key(stale, "review")
+        assert !has_key(stale, "verify")
+        let stale2: std.json.Value = status_ok("/p", REV_B, AUDIO)
+        assert text_of(member(stale2, "audio")) == AUDIO
+        assert member(stale2, "missing").encode() == "[\"preflight\",\"bounce\",\"review\",\"verify\"]"
+        assert member(stale2, "completed").encode() == "[]"
+        record_ok("/p", REV_B, "", "preflight", "{\"blocked\":false}")
+        let next: std.json.Value = status_ok("/p", REV_B, AUDIO)
+        assert member(next, "missing").encode() == "[\"bounce\",\"review\",\"verify\"]"
+        assert text_of(member(next, "next")) == "bounce"
+        assert member(next, "completed").encode() == "[\"preflight\"]"
+    }
+}
+
+test "native-malformed-markers-rejected" {
+    provide { std.sys.MemFs } {
+        record_ok("/m", REV_A, "", "preflight", "{\"blocked\":\"false\"}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, "", "preflight", "{}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, "", "preflight", "{\"blocked\":false}")
+        record_ok("/m", REV_A, AUDIO, "bounce", "{\"afterPreflight\":\"true\"}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "bounce", "{\"afterPreflight\":true}")
+        record_ok("/m", REV_A, AUDIO, "review", "{\"png\":\"../escape\"}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\",\"railWindows\":\"2\"}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\",\"railWindows\":-1}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\",\"railWindows\":true}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\",\"railWindows\":0}")
+        record_ok("/m", REV_A, "", "latest", "{\"audio\":\"short\"}")
+        assert status_err("/m", REV_A, "").contains("INVALID_AUDIO")
+        record_ok("/m", REV_A, "", "latest", "{}")
+        assert status_err("/m", REV_A, "").contains("INVALID_MARKER")
+        record_ok("/m", REV_A, "", "latest", "\"x\"")
+        assert status_err("/m", REV_A, "").contains("INVALID_MARKER")
+        record_ok("/m", REV_A, "", "latest", "{\"audio\":\"${AUDIO}\"}")
+        record_ok("/m", REV_A, "", "partialBounce", "{\"audio\":\"${AUDIO}\",\"frames\":10}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, "", "partialBounce", "{\"frames\":10,\"scoreEndFrame\":20}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, "", "partialBounce", "false")
+        record_ok("/m", REV_A, AUDIO, "verify", "{\"limits\":\"bad\",\"verdicts\":[]}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "verify", "{\"limits\":{\"bogus\":1},\"verdicts\":[]}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":\"x\"},\"verdicts\":[]}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "verify", "{\"limits\":{},\"verdicts\":\"no\"}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+        record_ok("/m", REV_A, AUDIO, "verify", "{\"limits\":{},\"verdicts\":[{\"check\":\"lufs\",\"status\":1}]}")
+        assert status_err("/m", REV_A, AUDIO).contains("INVALID_MARKER")
+    }
+}
+
+test "native-symlink-evidence-and-exports-rejected" {
+    provide { std.sys.MemFs } {
+        full_prerequisites("/p")?
+        record_ok("/p", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\"}")
+        record_ok("/p", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":-1},\"verdicts\":[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}],\"truePeakVersion\":2}")
+        assert member(status_ok("/p", REV_A, AUDIO), "ready").as_bool() == .Some(true)
+        record_ok("/s", REV_A, "", "preflight", "{\"blocked\":false}")
+        ok(progress.master("/s", REV_A, AUDIO, 10, "pcm24", true))
+        record_ok("/s", REV_A, AUDIO, "review", "{\"png\":\"${PNG}\"}")
+        record_ok("/s", REV_A, AUDIO, "verify", "{\"limits\":{\"maxTruePeakDbtp\":-1},\"verdicts\":[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"}],\"truePeakVersion\":2}")
+        std.sys.Fs.make_dir_all("/target_exports")?
+        std.sys.write_text("/target_exports/${AUDIO}.wav", "x")?
+        std.sys.write_text("/target_exports/${PNG}.png", "x")?
+        std.sys.Fs.symlink("/target_exports", "/s/exports")?
+        assert status_err("/s", REV_A, AUDIO).contains("INVALID_PATH")
+        record_ok("/e", REV_A, "", "preflight", "{\"blocked\":false}")
+        std.sys.Fs.remove_tree("/e/production/v1")?
+        std.sys.Fs.make_dir_all("/realv1")?
+        std.sys.Fs.symlink("/realv1", "/e/production/v1")?
+        assert status_err("/e", REV_A, AUDIO).contains("INVALID_PATH")
+        match progress.record("/e", REV_A, "", "plan", val("true")) {
+            .Err(e) => assert e.contains("INVALID_PATH"),
+            .Ok(_) => assert false,
+        }
+        record_ok("/f", REV_A, "", "preflight", "{\"blocked\":false}")
+        let dir: str = "/f/production/v1/${REV_A}/score"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("/target_marker.json", "{\"blocked\":true}")?
+        std.sys.Fs.symlink("/target_marker.json", std.path.join(dir, "verify.json"))?
+        match progress.read("/f", REV_A, "", "verify") {
+            .Err(e) => assert e.contains("INVALID_PATH"),
+            .Ok(_) => assert false,
+        }
+    }
+}

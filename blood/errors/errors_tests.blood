@@ -1,0 +1,117 @@
+namespace errors.tests
+
+priv fn val(text: str) -> std.json.Value {
+    let out: std.json.Value = .Null
+    try {
+        out = std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => { out = .Null }
+    }
+    out
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn txt(v: std.json.Value, key: str) -> str {
+    let x: std.json.Value = field(v, key)
+    match x.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn is_str(v: std.json.Value, want: str) -> bool {
+    match v.as_str() {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0,
+    }
+}
+
+test "native-errors-project-splits-code-message-head-and-fallbacks" {
+    let plain: std.json.Value = errors.project("INVALID_ARGUMENT: Invalid argument bar: bar", "")
+    assert std.json.Value.encode(plain) == "{\"code\":\"INVALID_ARGUMENT\",\"message\":\"Invalid argument bar: bar\"}"
+    let stale: std.json.Value = errors.project("STALE_REVISION: base old is not head new", "newhead")
+    assert std.json.Value.encode(stale) == "{\"code\":\"STALE_REVISION\",\"message\":\"base old is not head new\",\"head\":\"newhead\",\"expected\":{\"base\":\"newhead\"},\"suggestions\":[\"Read the head (status or read), reapply the change to it, then retry with that base and a new requestId.\"]}"
+    let stale_no_head: std.json.Value = errors.project("STALE_REVISION: base old is not head new", "")
+    assert std.json.Value.encode(stale_no_head) == "{\"code\":\"STALE_REVISION\",\"message\":\"base old is not head new\",\"expected\":\"base equal to the current head\",\"suggestions\":[\"Read the head (status or read), reapply the change to it, then retry with that base and a new requestId.\"]}"
+    let kind: std.json.Value = errors.project("BAD_KIND: bad", "")
+    assert std.json.Value.encode(field(kind, "expected")) == "[\"pattern\",\"track\",\"device\",\"chain\",\"send\",\"return\",\"bus\",\"automation\",\"asset\",\"package\"]"
+    assert list_len(field(kind, "suggestions")) == 1
+    let bad_rev: std.json.Value = errors.project("BAD_REVISION: nope", "")
+    assert is_str(field(bad_rev, "expected"), "64-character lowercase sha256 hex")
+    let conflicted: std.json.Value = errors.project("CONFLICT: requestId reused", "")
+    assert is_str(field(conflicted, "suggestions"), "") == false
+    assert list_len(field(conflicted, "suggestions")) == 1
+    let note: std.json.Value = errors.project("NOTE_RANGE: note ends", "")
+    assert std.json.Value.encode(note) == "{\"code\":\"NOTE_RANGE\",\"message\":\"note ends\"}"
+    let plain_no_colon: std.json.Value = errors.project("oops", "")
+    assert std.json.Value.encode(plain_no_colon) == "{\"code\":\"ERROR\",\"message\":\"oops\"}"
+    let empty: std.json.Value = errors.project("", "")
+    assert txt(empty, "code") == "ERROR" && txt(empty, "message") == ""
+    let empty_message: std.json.Value = errors.project("LOCKED:", "")
+    assert txt(empty_message, "code") == "LOCKED" && txt(empty_message, "message") == ""
+}
+
+test "native-errors-project-every-fallback-code" {
+    let codes: [str] = ["CONFLICT", "NO_ENTITY", "UNKNOWN_SESSION", "UNKNOWN_REVISION", "UNKNOWN_SNAPSHOT", "LOCKED", "DISK_FULL", "NONDETERMINISTIC_MULTIPASS"]
+    for i in 0..codes.len {
+        let e: std.json.Value = errors.project("${codes[i]}: detail", "")
+        assert txt(e, "code") == codes[i]
+        assert txt(e, "message") == "detail"
+        assert list_len(field(e, "suggestions")) == 1
+        assert field(e, "head") is .Null
+    }
+    let locked: std.json.Value = errors.project("LOCKED: busy", "h")
+    assert txt(locked, "code") == "LOCKED" && txt(locked, "head") == "h"
+}
+
+test "native-errors-sanitize-nested-values-longest-root" {
+    let input: std.json.Value = val("{\"a\":[\"/home/u/repo/x\",\"/home/u/y\",\"/tmp/z\",1,true,null],\"b\":{\"c\":\"/home/u/repo\"}}")
+    let out: std.json.Value = errors.sanitize(input, "/home/u", "/home/u/repo", "/tmp")
+    assert std.json.Value.encode(out) == "{\"a\":[\"<repo>/x\",\"<home>/y\",\"<tmp>/z\",1,true,null],\"b\":{\"c\":\"<repo>\"}}"
+    let repeated: std.json.Value = errors.sanitize(val("\"/home/u/a /home/u/a\""), "/home/u/", "/other", "")
+    assert repeated.is_str() && repeated.encode() == "\"<home>/a <home>/a\""
+}
+
+test "native-errors-sanitize-spaces-and-skipped-roots" {
+    let home: str = "/home/User Name/Sound Loop"
+    let cwd: str = "/home/User Name/Sound Loop/repo"
+    let input: std.json.Value = val("\"see /home/User Name/Sound Loop/repo/a b and /home/User Name/Sound Loop/c\"")
+    let out: std.json.Value = errors.sanitize(input, home, cwd, "/var/tmp dir")
+    assert out.encode() == "\"see <repo>/a b and <home>/c\""
+    let skipped: std.json.Value = errors.sanitize(val("[\"/x\",\"a\",\"cat\"]"), "/", "a", "")
+    assert skipped.encode() == "[\"/x\",\"a\",\"cat\"]"
+}
+
+test "native-errors-sanitize-windows-variants" {
+    let home: str = "C:\\Users\\Alice"
+    let cwd: str = "C:\\Users\\Alice\\work"
+    let temp: str = "C:\\Temp\\"
+    let input: std.json.Value = val("[\"C:\\\\Users\\\\Alice\\\\work\\\\a.wav\",\"c:/users/alice/music/b.wav\",\"C:\\\\Temp\\\\t\",\"D:\\\\Temp\\\\left\",\"C:\\\\Users\\\\ALICE\\\\Mix\"]")
+    let out: std.json.Value = errors.sanitize(input, home, cwd, temp)
+    assert out.encode() == "[\"<repo>\\\\a.wav\",\"<home>/music/b.wav\",\"<tmp>\\\\t\",\"D:\\\\Temp\\\\left\",\"<home>\\\\Mix\"]"
+    let unc_home: str = "\\\\Server\\Share\\Home"
+    let unc: std.json.Value = errors.sanitize(val("[\"//server/share/home/x\",\"\\\\\\\\SERVER\\\\SHARE\\\\HOME\\\\y\"]"), unc_home, "", "")
+    assert unc.encode() == "[\"<home>/x\",\"<home>\\\\y\"]"
+    let fwd_unc: std.json.Value = errors.sanitize(val("\"C:\\\\Users\\\\Alice\\\\x\""), "//server/share/home", "", "")
+    assert fwd_unc.encode() == "\"C:\\\\Users\\\\Alice\\\\x\""
+    let fwd_unc_match: std.json.Value = errors.sanitize(val("\"\\\\\\\\SERVER\\\\SHARE\\\\HOME\\\\x\""), "//server/share/home", "", "")
+    assert fwd_unc_match.encode() == "\"<home>\\\\x\""
+}
+
+test "native-errors-sanitize-object-keys-and-number-text" {
+    let input: std.json.Value = val("{\"/home/u/x\":\"/home/u/y\",\"n\":1.2300,\"z\":-0,\"t\":false,\"nil\":null}")
+    let out: std.json.Value = errors.sanitize(input, "/home/u", "/repo", "/tmp")
+    assert out.encode() == "{\"<home>/x\":\"<home>/y\",\"n\":1.2300,\"z\":-0,\"t\":false,\"nil\":null}"
+    let scalar: std.json.Value = errors.sanitize(.Str { value: "x" }, "", "", "")
+    assert scalar.encode() == "\"x\""
+}
