@@ -1,0 +1,311 @@
+namespace integrity
+
+priv const MAX_RATE: u64 = 4_000_000
+priv const RAIL_LIMIT: u64 = 16
+
+@derive(Copy)
+priv struct Rail {
+    channel: u64
+    from: u64
+    until: u64
+}
+
+priv fn absf(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn to_fixed7(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    if absf(x) >= 1e21 { return x }
+    let s: str = std.text.fmt_f64_fixed(x, 7u64)
+    let y: f64 = std.num.parse_f64(s) ?? x
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn sval(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn uval(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn str_list(items: [str]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(sval(items[i]))
+    }
+    .List { items: out }
+}
+
+priv fn nonneg_int(v: std.json.Value, label: str) -> Result<u64, str> {
+    match v.as_f64() {
+        .Some(x) => {
+            if x < 0.0 || x != std.f64.trunc(x) || x > 9007199254740992.0 {
+                return .Err("INVALID_SIGNAL: ${label} must be a non-negative integer")
+            }
+            .Ok(x.to_u64())
+        },
+        .None => .Err("INVALID_SIGNAL: ${label} must be a non-negative integer"),
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Option<std.json.Value> = .None
+            for i in 0..n {
+                if keys.get(i) == key { out = .Some(values.get(i).clone()) }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn update_status(status: std.json.Value, updates: Vec<(str, std.json.Value)>) -> std.json.Value {
+    match status {
+        .Object { keys, values } => {
+            let used: Vec<bool> = Vec.filled(updates.len(), false)
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let found: Option<u64> = .None
+                for u in 0..updates.len() {
+                    if updates[u].0 == k { found = .Some(u) }
+                }
+                out_keys.push(k)
+                match found {
+                    .Some(u) => {
+                        out_values.push(updates[u].1.clone())
+                        used[u] = true
+                    },
+                    .None => out_values.push(values.get(i).clone()),
+                }
+            }
+            for u in 0..updates.len() {
+                if !used[u] {
+                    out_keys.push(updates[u].0.clone())
+                    out_values.push(updates[u].1.clone())
+                }
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => status,
+    }
+}
+
+pub fn inspect(audio: wav.Audio) -> Result<std.json.Value, str> {
+    if audio.rate == 0u64 || audio.rate > MAX_RATE {
+        return .Err("INVALID_AUDIO: sample rate must be in 1..=4000000")
+    }
+    if audio.channels.len() == 0u64 {
+        return .Err("INVALID_AUDIO: audio must have at least one channel")
+    }
+    let sr_f: f64 = audio.rate.to_f64()
+    let window_f: f64 = js_round(sr_f / 10.0)
+    let size: u64 = if window_f < 1.0 { 1u64 } else { window_f.to_u64() }
+    let size_f: f64 = size.to_f64()
+    let rails: Vec<Rail> = Vec.new()
+    let count: u64 = 0
+    let dc: Vec<Option<f64>> = Vec.with_capacity(audio.channels.len())
+    let non_finite: u64 = 0
+    let any_nonzero: bool = false
+    for c in 0..audio.channels.len() {
+        let len: u64 = audio.channels[c].len()
+        let sum: f64 = 0.0
+        let i: u64 = 0
+        while i < len {
+            let end: u64 = std.num.min<u64>(i + size, len)
+            let total: f64 = 0.0
+            let power: f64 = 0.0
+            for j in i..end {
+                let raw: f32 = audio.channels[c][j]
+                if !std.f32.is_finite(raw) { non_finite += 1 }
+                if raw != 0.0f32 { any_nonzero = true }
+                let v: f64 = raw.to_f64()
+                total += v
+                power += v * v
+            }
+            sum += total
+            let width: u64 = end - i
+            let mean: f64 = total / width.to_f64()
+            if width == size && absf(mean) > 0.01 && mean * mean >= 0.9999 * power / size_f {
+                count += 1
+                let last: u64 = rails.len()
+                if last > 0u64 && rails[last - 1u64].channel == c && rails[last - 1u64].until == i {
+                    rails[last - 1u64].until = end
+                } else if rails.len() < RAIL_LIMIT {
+                    rails.push(Rail { channel: c, from: i, until: end })
+                }
+            }
+            i += size
+        }
+        let raw_dc: f64 = if len > 0u64 { sum / len.to_f64() } else { 0.0 }
+        if std.f64.is_finite(raw_dc) {
+            dc.push(.Some(to_fixed7(raw_dc)))
+        } else {
+            dc.push(.None)
+        }
+    }
+    let warnings: Vec<str> = Vec.new()
+    let dc_warn: bool = false
+    for c in 0..dc.len() {
+        match dc[c] {
+            .Some(x) => if absf(x) > 0.005 { dc_warn = true },
+            .None => {},
+        }
+    }
+    if dc_warn {
+        warnings.push("DC offset exceeds 0.005. Inspect asymmetric processing and voice releases.")
+    }
+    if count > 0u64 {
+        warnings.push("Near-constant nonzero samples for at least 100 ms. Check feedback, held voices and envelope bounds.")
+    }
+    if non_finite > 0u64 {
+        warnings.push("Non-finite samples in the master cannot be delivered. Repair or re-render the source.")
+    }
+    let silent: bool = !any_nonzero
+    if silent {
+        warnings.push("Master is digitally silent. Confirm the render range and routing before delivery.")
+    }
+    let dc_json: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for c in 0..dc.len() {
+        match dc[c] {
+            .Some(x) => dc_json.push(std.json.Value.from_f64(x)),
+            .None => dc_json.push(.Null),
+        }
+    }
+    let rails_json: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for r in 0..rails.len() {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("channel", uval(rails[r].channel))
+        o.push("fromFrame", uval(rails[r].from))
+        o.push("untilFrame", uval(rails[r].until))
+        rails_json.push(o.finish())
+    }
+    let warn_json: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for w in 0..warnings.len() {
+        warn_json.push(sval(warnings[w]))
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("dc", .List { items: dc_json })
+    out.push("rails", .List { items: rails_json })
+    out.push("railWindows", uval(count))
+    out.push("warnings", .List { items: warn_json })
+    out.push("nonFinite", uval(non_finite))
+    out.push("silent", .Bool { value: silent })
+    .Ok(out.finish())
+}
+
+pub fn recheck(status: std.json.Value, signal: std.json.Value, verdicts: std.json.Value) -> Result<std.json.Value, str> {
+    if !status.is_object() {
+        return .Err("INVALID_STATUS: status must be an object")
+    }
+    let ready: bool = match field(status, "ready") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => return .Err("INVALID_STATUS: status.ready must be a boolean"),
+        },
+        .None => return .Err("INVALID_STATUS: status.ready must be a boolean"),
+    }
+    if !ready {
+        return .Ok(status.clone())
+    }
+    if !signal.is_object() {
+        return .Err("INVALID_SIGNAL: signal must be an object")
+    }
+    let rail_windows: u64 = match field(signal, "railWindows") {
+        .Some(v) => match nonneg_int(v, "signal.railWindows") {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        },
+        .None => return .Err("INVALID_SIGNAL: signal.railWindows must be a non-negative integer"),
+    }
+    let warnings: Vec<str> = Vec.new()
+    match field(signal, "warnings") {
+        .Some(v) => match v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match items.get(i).as_str() {
+                        .Some(s) => warnings.push(s),
+                        .None => return .Err("INVALID_SIGNAL: signal.warnings must contain strings"),
+                    }
+                }
+            },
+            _ => return .Err("INVALID_SIGNAL: signal.warnings must be a list of strings"),
+        },
+        .None => return .Err("INVALID_SIGNAL: signal.warnings must be a list of strings"),
+    }
+    let non_finite: u64 = match field(signal, "nonFinite") {
+        .Some(v) => match nonneg_int(v, "signal.nonFinite") {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        },
+        .None => 0u64,
+    }
+    let silent: bool = match field(signal, "silent") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => return .Err("INVALID_SIGNAL: signal.silent must be a boolean"),
+        },
+        .None => false,
+    }
+    let has_peak: bool = false
+    let all_pass: bool = true
+    match verdicts {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if !item.is_object() {
+                    return .Err("INVALID_VERDICTS: each verdict must be an object")
+                }
+                let check: str = match field(item, "check") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s,
+                        .None => return .Err("INVALID_VERDICTS: verdict check must be a string"),
+                    },
+                    .None => return .Err("INVALID_VERDICTS: verdict check must be a string"),
+                }
+                let status_text: str = match field(item, "status") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s,
+                        .None => return .Err("INVALID_VERDICTS: verdict status must be a string"),
+                    },
+                    .None => return .Err("INVALID_VERDICTS: verdict status must be a string"),
+                }
+                if check == "truePeakDbtp" || check == "samplePeakDbfs" { has_peak = true }
+                if status_text != "pass" { all_pass = false }
+            }
+        },
+        _ => return .Err("INVALID_VERDICTS: verdicts must be a list"),
+    }
+    if rail_windows > 0u64 || non_finite > 0u64 || silent {
+        let updates: Vec<(str, std.json.Value)> = Vec.new()
+        updates.push(("ready", .Bool { value: false }))
+        updates.push(("blockers", str_list(warnings.view_of())))
+        updates.push(("next", sval("review")))
+        updates.push(("integrity", signal.clone()))
+        return .Ok(update_status(status, updates))
+    }
+    if !has_peak || !all_pass {
+        let updates: Vec<(str, std.json.Value)> = Vec.new()
+        updates.push(("ready", .Bool { value: false }))
+        updates.push(("blockers", str_list(["Verification failed on recheck"])))
+        updates.push(("next", sval("verify")))
+        updates.push(("verdicts", verdicts.clone()))
+        return .Ok(update_status(status, updates))
+    }
+    let updates: Vec<(str, std.json.Value)> = Vec.new()
+    updates.push(("next", .Null))
+    updates.push(("verdicts", verdicts.clone()))
+    .Ok(update_status(status, updates))
+}

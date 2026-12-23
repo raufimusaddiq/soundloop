@@ -1,0 +1,899 @@
+namespace inventory
+
+const MAX_INVENTORY_BYTES: u64 = 16777216u64
+const MAX_BINARY_BYTES: u64 = 536870912u64
+const HOST_NAME: str = "clap-host"
+const VST3_HOST_NAME: str = "vst3-host"
+
+priv struct Inv {
+    plugins: Vec<std.json.Value>,
+    trusted_roots: Vec<str>,
+    updated_at: std.json.Value,
+}
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn bval(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+priv fn uval(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn nullval() -> std.json.Value {
+    .Null
+}
+
+priv fn empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items }
+}
+
+priv fn list_of(values: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..values.len() {
+        items.push(values.get(i) ?? .Null)
+    }
+    .List { items }
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn has_dotdot(p: str) -> bool {
+    let b: [u8] = p
+    let start: u64 = 0u64
+    for i in 0..b.len + 1u64 {
+        let sep: bool = i == b.len || b[i] == 47u8 || b[i] == 92u8
+        if sep {
+            if i - start == 2u64 && b[start] == 46u8 && b[start + 1u64] == 46u8 { return true }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn has_key(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> str {
+    match field(v, key) {
+        .Str { value } => value,
+        _ => "",
+    }
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn valid_root(root: str) -> bool {
+    root.len > 0u64 && !has_nul(root)
+}
+
+priv fn inventory_path(root: str) -> str {
+    std.path.join(std.path.join(root, "plugins"), "inventory.json")
+}
+
+priv fn valid_str_field(e: std.json.Value, key: str) -> bool {
+    match field(e, key) {
+        .Str { value } => !has_nul(value),
+        _ => false,
+    }
+}
+
+priv fn valid_entry(e: std.json.Value) -> bool {
+    if !e.is_object() { return false }
+    let format: str = str_field(e, "format")
+    if !(format == "clap" || format == "vst3" || format == "lv2") { return false }
+    let kind: str = str_field(e, "kind")
+    if !(kind == "instrument" || kind == "effect" || kind == "unknown") { return false }
+    let status: str = str_field(e, "status")
+    if !(status == "ok" || status == "unsupported") { return false }
+    if !valid_str_field(e, "id") { return false }
+    if !valid_str_field(e, "name") { return false }
+    if !valid_str_field(e, "vendor") { return false }
+    if !valid_str_field(e, "path") { return false }
+    true
+}
+
+priv fn trusted_roots_of(inv: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match field(inv, "trustedRoots") {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Str { value } => {
+                        if value.len > 0u64 && !has_nul(value) { out.push(value.clone()) }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn read_inventory(root: str) -> Result<Inv, str> needs { std.sys.Fs } {
+    if !valid_root(root) { return .Err("INVALID_ROOT: root directory is required") }
+    let path: str = inventory_path(root)
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_INVENTORY_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return .Err("INVENTORY_MISSING: no plugin inventory; run plugins.scan first")
+            }
+            return .Err("INVENTORY_INVALID: invalid plugin inventory")
+        },
+    }
+    let text: str = try {
+        raw.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err("INVENTORY_INVALID: invalid plugin inventory"),
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("INVENTORY_INVALID: invalid plugin inventory"),
+    }
+    if !parsed.is_object() { return .Err("INVENTORY_INVALID: invalid plugin inventory") }
+    let version: std.json.Value = field(parsed.clone(), "version")
+    if !version.is_number() || version.as_f64() != .Some(1.0) {
+        return .Err("INVENTORY_INVALID: invalid plugin inventory")
+    }
+    let plugins: std.json.Value = field(parsed.clone(), "plugins")
+    if !plugins.is_array() { return .Err("INVENTORY_INVALID: invalid plugin inventory") }
+    let entries: Vec<std.json.Value> = items_of(plugins.clone())
+    for i in 0..entries.len() {
+        if !valid_entry(entries.get(i) ?? .Null) {
+            return .Err("INVENTORY_INVALID: Invalid plugin inventory entry; scan plugins again")
+        }
+    }
+    let roots: Vec<str> = trusted_roots_of(parsed.clone())
+    .Ok(Inv {
+        plugins: entries,
+        trusted_roots: roots,
+        updated_at: field(parsed, "updatedAt"),
+    })
+}
+
+priv fn installed_object(clap: bool, vst3: bool) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("clap", bval(clap))
+    o.push("vst3", bval(vst3))
+    o.finish()
+}
+
+priv fn empty_readiness(state: str, clap: bool, vst3: bool) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("inventoryState", sval(state))
+    o.push("scanned", bval(false))
+    o.push("scannedAt", nullval())
+    o.push("installed", installed_object(clap, vst3))
+    o.push("supportedEntries", uval(0u64))
+    o.push("inventoryEntries", uval(0u64))
+    o.push("entries", empty_list())
+    o.finish()
+}
+
+priv fn usable_executable(path: str) -> bool needs { std.sys.Fs } {
+    let real: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(real.clone())?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !(st.kind is std.sys.FileKind.File) { return false }
+    if st.len < 64u64 { return false }
+    if (st.mode & 73u16) == 0u16 { return false }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(real, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.sys.close_quiet(move fd)
+    let fst: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !(fst.kind is std.sys.FileKind.File) { return false }
+    if fst.len < 64u64 { return false }
+    let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    let n: u64 = try {
+        std.sys.Fs.read_at(fd, 0u64, 4u64, mut into)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if n != 4u64 || into.len() != 4u64 { return false }
+    let b: [u8] = into.view_of()
+    b[0] == 0x7fu8 && b[1] == 0x45u8 && b[2] == 0x4cu8 && b[3] == 0x46u8
+}
+
+priv fn push_secret(mut out: Vec<str>, s: str) {
+    if s.len == 0u64 { return }
+    out.push(s.clone())
+}
+
+priv fn sorted_secrets(secrets: [str]) -> Vec<str> {
+    let input: Vec<str> = Vec.new<str>()
+    for i in 0..secrets.len() {
+        let s: str = secrets[i]
+        if s.len > 0u64 { input.push(s.clone()) }
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let used: Vec<bool> = Vec.filled<bool>(input.len(), false)
+    for _ in 0..input.len() {
+        let best: u64 = input.len()
+        let best_len: u64 = 0u64
+        for i in 0..input.len() {
+            if used.get(i) ?? false { continue }
+            let l: u64 = (input.get(i) ?? "").len
+            if best == input.len() || l > best_len {
+                best = i
+                best_len = l
+            }
+        }
+        if best < input.len() {
+            used.replace(best, true) ?? false
+            out.push((input.get(best) ?? "").clone())
+        }
+    }
+    out
+}
+
+priv fn scrub(text: str, secrets: [str]) -> str {
+    let raw: [u8] = text
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0..raw.len {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7fu8 { cleaned.push_byte(32u8) } else { cleaned.push_byte(c) }
+    }
+    let clean_str: str = cleaned.to_str() ?? ""
+    let limited: str = clean_str[0..std.text.floor_char_boundary(clean_str, 240u64)].clone()
+    let ordered: Vec<str> = sorted_secrets(secrets)
+    let s: str = limited
+    for i in 0..ordered.len() {
+        let secret: str = ordered.get(i) ?? ""
+        if secret.len > 0u64 && std.text.contains(s, secret) {
+            s = std.text.replace(s, secret, "<path>")
+        }
+    }
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        let drive: bool = ((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8))
+            && i + 2u64 < b.len && b[i + 1u64] == 58u8 && (b[i + 2u64] == 47u8 || b[i + 2u64] == 92u8)
+        let slash: bool = c == 47u8
+        let unc: bool = c == 92u8 && i + 1u64 < b.len && b[i + 1u64] == 92u8
+        if drive || slash || unc {
+            out.push_str("<path>")
+            let j: u64 = i
+            while j < b.len {
+                let d: u8 = b[j]
+                let stop: bool = d == 32u8 || d == 9u8 || d == 10u8 || d == 13u8 || d == 11u8 || d == 12u8
+                    || d == 34u8 || d == 39u8 || d == 96u8 || d == 41u8 || d == 93u8
+                if stop { break }
+                j += 1u64
+            }
+            i = j
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    let result: str = out.to_str() ?? ""
+    let trimmed: str = result.trim()
+    if trimmed.len == 0u64 { return "unsupported" }
+    trimmed
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    std.text.contains(std.text.lower(haystack.clone()), std.text.lower(needle.clone()))
+}
+
+priv fn within_root(canonical: str, root: str) -> bool {
+    if canonical == root { return true }
+    std.path.is_under_in(std.path.host_flavor(), canonical, root)
+}
+
+priv fn verify_binary(path: str, digest: str, roots: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    if path.len == 0u64 { return .Err("NOT_FOUND") }
+    if has_nul(path) { return .Err("UNTRUSTED") }
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return .Err("PLUGIN_MISSING") }
+    if has_dotdot(path) { return .Err("UNTRUSTED") }
+    let canonical_roots: Vec<str> = Vec.new<str>()
+    for i in 0..roots.len() {
+        let raw_root: str = roots[i]
+        if raw_root.len == 0u64 || has_nul(raw_root) || has_dotdot(raw_root) { continue }
+        let real_root: str = try {
+            std.sys.Fs.resolve(raw_root)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let rst: std.sys.Stat = try {
+            std.sys.Fs.stat(real_root)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if rst.kind is std.sys.FileKind.Dir {
+            let seen: bool = false
+            for j in 0..canonical_roots.len() {
+                if (canonical_roots.get(j) ?? "") == real_root { seen = true }
+            }
+            if !seen { canonical_roots.push(real_root) }
+        }
+    }
+    if canonical_roots.len() == 0u64 { return .Err("UNTRUSTED") }
+    let canonical: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("UNTRUSTED"),
+    }
+    let allowed: bool = false
+    for i in 0..canonical_roots.len() {
+        if within_root(canonical, canonical_roots.get(i) ?? "") { allowed = true }
+    }
+    if !allowed { return .Err("UNTRUSTED") }
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(canonical, MAX_BINARY_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("UNVERIFIED"),
+    }
+    let actual: str = identity.digest(raw.view_of())
+    if !paths.valid_digest(digest.clone()) || actual != digest { return .Err("PLUGIN_MISMATCH") }
+    .Ok(actual)
+}
+
+priv fn entry_secrets(entry: std.json.Value, base: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let p: str = str_field(entry, "path")
+    push_secret(mut out, p)
+    for i in 0..base.len() { push_secret(mut out, base[i]) }
+    out
+}
+
+priv fn entry_reason(entry: std.json.Value, base: [str]) -> Option<str> {
+    match field(entry.clone(), "reason") {
+        .Str { value } => {
+            if value.len == 0u64 {
+                .None
+            } else {
+                let secrets: Vec<str> = entry_secrets(entry.clone(), base)
+                .Some(scrub(value, secrets.view_of()))
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn readiness_entry(entry: std.json.Value, base_secrets: [str], roots: [str], clap_ok: bool, vst3_ok: bool) -> std.json.Value needs { std.sys.Fs } {
+    let secrets: Vec<str> = entry_secrets(entry.clone(), base_secrets.clone())
+    let id: str = scrub(str_field(entry.clone(), "id"), secrets.view_of())
+    let name: str = scrub(str_field(entry.clone(), "name"), secrets.view_of())
+    let raw_vendor: str = str_field(entry.clone(), "vendor")
+    let vendor: str = if raw_vendor.len == 0u64 { "" } else { scrub(raw_vendor, secrets.view_of()) }
+    let format: str = str_field(entry.clone(), "format")
+    let kind: str = str_field(entry.clone(), "kind")
+    let raw_status: str = str_field(entry.clone(), "status")
+    let host_ok: bool = if format == "clap" { clap_ok } else if format == "vst3" { vst3_ok } else { false }
+    let status: str = "unverified"
+    let reason: str = ""
+    if format == "lv2" {
+        status = "detection-only"
+        reason = "LV2 is detection only: no LV2 host is available"
+    } else if format != "clap" && format != "vst3" {
+        status = "unsupported"
+        reason = "unsupported plugin format"
+    } else if raw_status != "ok" {
+        let raw_reason: str = str_field(entry.clone(), "reason")
+        let discovery: bool = contains_ci(raw_reason.clone(), "discovery only") || contains_ci(raw_reason, "host not built")
+        if discovery {
+            status = "detection-only"
+            reason = "${std.text.ascii_upper_str(format)} detection only: host is not built"
+        } else if !host_ok {
+            status = "host-unusable"
+            reason = "${format} host is missing, empty, or not a valid executable"
+        } else {
+            status = "unsupported"
+            match entry_reason(entry.clone(), base_secrets) {
+                .Some(r) => reason = r,
+                .None => reason = "unsupported by scan",
+            }
+        }
+    } else if !host_ok {
+        status = "host-unusable"
+        reason = "${format} host is missing, empty, or not a valid executable"
+    } else {
+        let digest: str = str_field(entry.clone(), "binaryDigest")
+        if !paths.valid_digest(digest.clone()) {
+            status = "digest-missing"
+            reason = "inventory entry has no binary digest to verify; rescan before use"
+        } else {
+            match verify_binary(str_field(entry.clone(), "path"), digest, roots) {
+                .Ok(_) => {
+                    status = "verified"
+                    reason = "binary digest verified; playback not tested (readiness never executes plugins)"
+                },
+                .Err(code) => {
+                    if code == "PLUGIN_MISMATCH" {
+                        status = "digest-mismatch"
+                        reason = "binary digest differs from the scanned inventory digest; rescan before use"
+                    } else if code == "PLUGIN_MISSING" || code == "NOT_FOUND" {
+                        status = "binary-missing"
+                        reason = "plugin binary is missing or has no path; rescan or reinstall"
+                    } else if code == "UNTRUSTED" {
+                        status = "untrusted"
+                        reason = "plugin binary is missing or escapes trusted plugin roots"
+                    } else if code == "UNSUPPORTED" {
+                        status = "unsupported"
+                        match entry_reason(entry.clone(), base_secrets) {
+                            .Some(r) => reason = r,
+                            .None => reason = "unsupported by scan",
+                        }
+                    } else {
+                        status = "unverified"
+                        reason = "binary verification failed"
+                    }
+                },
+            }
+        }
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", sval(id))
+    o.push("name", sval(name))
+    o.push("vendor", sval(vendor))
+    o.push("format", sval(format))
+    o.push("kind", sval(kind))
+    o.push("status", sval(status))
+    o.push("reason", sval(reason))
+    o.finish()
+}
+
+priv fn js_iso_utc(t: std.time.Timestamp) -> str {
+    let formatted: str = std.time.format_rfc3339(t)
+    let n: u64 = formatted.len
+    if n == 0u64 || formatted.byte(n - 1u64) != 90u8 { return formatted }
+    let dot: u64 = std.text.find(formatted.clone(), ".") ?? n
+    let base: str = if dot < n { formatted[0..dot].clone() } else { formatted[0..n - 1u64].clone() }
+    let frac: str = if dot < n { formatted[dot + 1u64..n - 1u64].clone() } else { "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len + 5u64)
+    out.push_str(base)
+    out.push_byte(46u8)
+    let digits: u64 = 0u64
+    for i in 0..frac.len {
+        if digits >= 3u64 { break }
+        out.push_byte(frac.byte(i))
+        digits += 1u64
+    }
+    while digits < 3u64 {
+        out.push_byte(48u8)
+        digits += 1u64
+    }
+    out.push_byte(90u8)
+    out.to_str() ?? ""
+}
+
+priv fn scanned_at(updated: std.json.Value) -> std.json.Value {
+    match updated {
+        .Str { value } => {
+            if value.len == 0u64 { return nullval() }
+            let ts: std.time.Timestamp = try {
+                std.time.parse_rfc3339(value)?
+            } catch {
+                std.Malformed { .. } => return nullval(),
+            }
+            sval(js_iso_utc(ts))
+        },
+        _ => nullval(),
+    }
+}
+
+priv fn home_secrets(root: str, inv_roots: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    push_secret(mut out, root)
+    for i in 0..inv_roots.len() { push_secret(mut out, inv_roots.get(i) ?? "") }
+    out
+}
+
+pub fn readiness(root: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    if !valid_root(root) {
+        return .Ok(empty_readiness("unscanned", false, false))
+    }
+    let build_dir: str = std.path.join(root, "plugins-build")
+    let clap_ok: bool = usable_executable(std.path.join(build_dir.clone(), HOST_NAME))
+    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
+    let inv: Inv = match read_inventory(root) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if std.text.starts_with(e.clone(), "INVENTORY_MISSING:") {
+                return .Ok(empty_readiness("unscanned", clap_ok, vst3_ok))
+            }
+            return .Ok(empty_readiness("invalid", clap_ok, vst3_ok))
+        },
+    }
+    let roots: Vec<str> = inv.trusted_roots.clone()
+    let base: Vec<str> = home_secrets(root, inv.trusted_roots.clone())
+    let entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let supported: u64 = 0u64
+    for i in 0..inv.plugins.len() {
+        let e: std.json.Value = readiness_entry(inv.plugins.get(i) ?? .Null, base.view_of(), roots.view_of(), clap_ok, vst3_ok)
+        if str_field(e.clone(), "status") == "verified" { supported += 1u64 }
+        entries.push(e)
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("inventoryState", sval("scanned"))
+    o.push("scanned", bval(true))
+    o.push("scannedAt", scanned_at(inv.updated_at.clone()))
+    o.push("installed", installed_object(clap_ok, vst3_ok))
+    o.push("supportedEntries", uval(supported))
+    o.push("inventoryEntries", uval(entries.len()))
+    o.push("entries", list_of(entries))
+    .Ok(o.finish())
+}
+
+priv fn got_text(v: std.json.Value) -> str {
+    match v {
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        _ => v.encode(),
+    }
+}
+
+priv struct ListOpts {
+    query: str,
+    format: str,
+    kind: str,
+    has_format: bool,
+    has_kind: bool,
+    offset: u64,
+    limit: u64,
+}
+
+priv fn parse_list_args(args: std.json.Value) -> Result<ListOpts, str> {
+    let keys: Vec<str> = match args {
+        .Object { keys: ks, .. } => {
+            let out: Vec<str> = Vec.new<str>()
+            for i in 0..ks.len() { out.push(ks.get(i).clone()) }
+            out
+        },
+        _ => return .Err("BAD_ARGUMENTS: Expected a JSON object"),
+    }
+    for i in 0..keys.len() {
+        let k: str = keys.get(i) ?? ""
+        if !(k == "query" || k == "format" || k == "kind" || k == "offset" || k == "limit") {
+            return .Err("UNKNOWN_ARGUMENT: Invalid argument ${k}")
+        }
+    }
+    let query: str = ""
+    let format: str = ""
+    let kind: str = ""
+    let has_format: bool = false
+    let has_kind: bool = false
+    if has_key(args.clone(), "query") {
+        let qv: std.json.Value = field(args.clone(), "query")
+        match qv.clone() {
+            .Null => {},
+            .Str { value } => query = value,
+            _ => return .Err("INVALID_ARGUMENT: Invalid argument query"),
+        }
+    }
+    if has_key(args.clone(), "format") {
+        let fv: std.json.Value = field(args.clone(), "format")
+        match fv.clone() {
+            .Null => {},
+            .Str { value } => {
+                format = value
+                has_format = format.len > 0u64
+            },
+            _ => return .Err("INVALID_ARGUMENT: Invalid argument format"),
+        }
+    }
+    if has_key(args.clone(), "kind") {
+        let kv: std.json.Value = field(args.clone(), "kind")
+        match kv.clone() {
+            .Null => {},
+            .Str { value } => {
+                kind = value
+                has_kind = kind.len > 0u64
+            },
+            _ => return .Err("INVALID_ARGUMENT: Invalid argument kind"),
+        }
+    }
+    let offset: u64 = 0u64
+    if has_key(args.clone(), "offset") {
+        let ov: std.json.Value = field(args.clone(), "offset")
+        if !ov.is_null() {
+            match ov.clone().as_f64() {
+                .Some(x) => {
+                    if !std.f64.is_finite(x) || x < 0.0 || std.f64.floor(x) != x {
+                        return .Err("INVALID_ARGUMENT: offset must be a non-negative integer, got ${got_text(ov)}")
+                    }
+                    if x >= 18446744073709551615.0 {
+                        offset = std.u64.MAX
+                    } else {
+                        offset = x.to_u64()
+                    }
+                },
+                .None => return .Err("INVALID_ARGUMENT: offset must be a non-negative integer, got ${got_text(ov)}"),
+            }
+        }
+    }
+    let limit: u64 = 50u64
+    if has_key(args.clone(), "limit") {
+        let lv: std.json.Value = field(args.clone(), "limit")
+        if !lv.is_null() {
+            match lv.clone().as_f64() {
+                .Some(x) => {
+                    if !std.f64.is_finite(x) || x < 1.0 || x > 500.0 || std.f64.floor(x) != x {
+                        return .Err("INVALID_ARGUMENT: limit must be 1..500, got ${got_text(lv)}")
+                    }
+                    limit = x.to_u64()
+                },
+                .None => return .Err("INVALID_ARGUMENT: limit must be 1..500, got ${got_text(lv)}"),
+            }
+        }
+    }
+    .Ok(ListOpts { query, format, kind, has_format, has_kind, offset, limit })
+}
+
+priv fn matches_query(entry: std.json.Value, q: str) -> bool {
+    if q.len == 0u64 { return true }
+    let id: str = std.text.lower(str_field(entry.clone(), "id"))
+    let name: str = std.text.lower(str_field(entry.clone(), "name"))
+    let vendor: str = std.text.lower(str_field(entry, "vendor"))
+    std.text.contains(id, q.clone()) || std.text.contains(name, q.clone()) || std.text.contains(vendor, q.clone())
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.len == 0u64 { return false }
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+priv fn safe_layout_reason(raw: str) -> Option<str> {
+    let prefix: str = "unsupported audio port layout: "
+    if !std.text.starts_with(raw, prefix) { return .None }
+    let rest: str = raw[prefix.len..raw.len].clone()
+    if rest == "missing audio-ports metadata" || rest == "malformed audio-ports metadata"
+        || rest == "no audio output port" || rest == "failed to read port info" {
+        return .Some(raw.clone())
+    }
+    if std.text.ends_with(rest, " supported)") {
+        let marker_in: str = " input ports (at most "
+        let marker_out: str = " output ports (at most "
+        let idx_in: u64 = std.text.find(rest, marker_in) ?? rest.len
+        let idx_out: u64 = std.text.find(rest.clone(), marker_out) ?? rest.len
+        let idx: u64 = std.num.min<u64>(idx_in, idx_out)
+        let mlen: u64 = if idx_in <= idx_out { marker_in.len } else { marker_out.len }
+        if idx < rest.len {
+            let count: str = rest[0..idx].clone()
+            let tail_start: u64 = idx + mlen
+            if all_digits(count) && tail_start < rest.len - 11u64 {
+                let tail: str = rest[tail_start..rest.len - 11u64].clone()
+                if all_digits(tail) { return .Some(raw.clone()) }
+            }
+        }
+    }
+    let prefix_in: str = "input port has "
+    let prefix_out: str = "output port has "
+    let is_in: bool = std.text.starts_with(rest, prefix_in)
+    let is_out: bool = std.text.starts_with(rest, prefix_out)
+    if (is_in || is_out) {
+        let head_len: u64 = if is_in { prefix_in.len } else { prefix_out.len }
+        let suffix: str = " channels (only mono/stereo supported)"
+        if std.text.ends_with(rest, suffix) {
+            let body: str = rest[head_len..rest.len - suffix.len].clone()
+            if all_digits(body) { return .Some(raw.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn project_reason(raw: str) -> std.json.Value {
+    let text: str = raw.trim()
+    let o: std.json.ObjectBuilder = std.json.object()
+    let code: str = "UNSUPPORTED"
+    let message: str = "plugin is not supported"
+    if text.len == 0u64 {
+        code = "UNSUPPORTED"
+        message = "plugin is not supported"
+    } else if std.text.starts_with(text.clone(), "unsupported audio port layout") {
+        code = "UNSUPPORTED_LAYOUT"
+        match safe_layout_reason(text.clone()) {
+            .Some(r) => message = r,
+            .None => message = "unsupported audio port layout",
+        }
+    } else if std.text.starts_with(text.clone(), "VST3 host not built:") || std.text.starts_with(text.clone(), "VST3 (C++) host not compiled:") {
+        code = "UNSUPPORTED_FORMAT"
+        message = "VST3 discovery only: vst3-host is not built. Build it (buildPlugins) to process VST3 plugins."
+    } else if std.text.starts_with(text.clone(), "LV2 host not built:") {
+        code = "UNSUPPORTED_FORMAT"
+        message = "LV2 discovery only. Use a supported CLAP or VST3 device."
+    } else if text == "plugin binary is a broken symlink" {
+        code = "BROKEN_SYMLINK"
+        message = text.clone()
+    } else if text == "plugin binary escapes trusted plugin roots" || text == "plugin directory escapes trusted plugin roots" {
+        code = "UNTRUSTED_PATH"
+        message = text.clone()
+    } else if text == "path contains '..'" || text == "empty plugin binary path" || text == "invalid plugin binary path" {
+        code = "INVALID_PATH"
+        message = text.clone()
+    } else if text == "no trusted plugin roots configured" || text == "no valid trusted plugin roots" {
+        code = "NO_TRUSTED_ROOTS"
+        message = text.clone()
+    } else if text == "plugin binary not found or inaccessible" {
+        code = "NOT_ACCESSIBLE"
+        message = text.clone()
+    } else if text == "no plugin descriptors in binary" {
+        code = "NO_PLUGIN_DESCRIPTORS"
+        message = text.clone()
+    } else if text == "scan timed out" {
+        code = "SCAN_TIMEOUT"
+        message = "plugin scan timed out"
+    } else if std.text.starts_with(text.clone(), "scan crashed (signal ") {
+        code = "SCAN_CRASHED"
+        message = text.clone()
+    }
+    o.push("code", sval(code))
+    o.push("message", sval(message))
+    o.finish()
+}
+
+priv fn project_plugin_record(entry: std.json.Value, readiness_value: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    match entry {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let v: std.json.Value = values.get(i).clone()
+                if k == "path" { continue }
+                if k == "reason" {
+                    let raw: str = match v {
+                        .Str { value } => value,
+                        _ => "",
+                    }
+                    o.push("reason", project_reason(raw))
+                } else {
+                    o.push(k.clone(), v)
+                }
+            }
+        },
+        _ => {},
+    }
+    o.push("readiness", readiness_value)
+    o.finish()
+}
+
+pub fn list(root: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let opts: ListOpts = match parse_list_args(args) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let inv: Inv = match read_inventory(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let q: str = std.text.lower(opts.query.trim())
+    let all: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..inv.plugins.len() {
+        let e: std.json.Value = inv.plugins.get(i) ?? .Null
+        if opts.has_format && str_field(e.clone(), "format") != opts.format { continue }
+        if opts.has_kind && str_field(e.clone(), "kind") != opts.kind { continue }
+        if !matches_query(e.clone(), q) { continue }
+        all.push(e)
+    }
+    let total: u64 = all.len()
+    let build_dir: str = std.path.join(root, "plugins-build")
+    let clap_ok: bool = usable_executable(std.path.join(build_dir.clone(), HOST_NAME))
+    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
+    let roots: Vec<str> = inv.trusted_roots.clone()
+    let base: Vec<str> = home_secrets(root, inv.trusted_roots.clone())
+    let page: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let start: u64 = opts.offset
+    if start < total {
+        let end: u64 = std.num.min<u64>(total, start + opts.limit)
+        for i in start..end {
+            let e: std.json.Value = all.get(i) ?? .Null
+            let live: std.json.Value = readiness_entry(e.clone(), base.view_of(), roots.view_of(), clap_ok, vst3_ok)
+            page.push(project_plugin_record(e, live))
+        }
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("total", uval(total))
+    o.push("offset", uval(opts.offset))
+    o.push("limit", uval(opts.limit))
+    o.push("scannedAt", scanned_at(inv.updated_at))
+    o.push("plugins", list_of(page))
+    .Ok(o.finish())
+}
+
+pub fn describe(root: str, id: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let inv: Inv = match read_inventory(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let found: Option<std.json.Value> = .None
+    for i in 0..inv.plugins.len() {
+        let e: std.json.Value = inv.plugins.get(i) ?? .Null
+        if str_field(e.clone(), "id") == id { found = .Some(e) }
+    }
+    let entry: std.json.Value = match found {
+        .Some(e) => e,
+        .None => return .Err("NOT_FOUND: plugin not found in inventory: ${id}"),
+    }
+    let build_dir: str = std.path.join(root, "plugins-build")
+    let clap_ok: bool = usable_executable(std.path.join(build_dir.clone(), HOST_NAME))
+    let vst3_ok: bool = usable_executable(std.path.join(build_dir, VST3_HOST_NAME))
+    let roots: Vec<str> = inv.trusted_roots.clone()
+    let base: Vec<str> = home_secrets(root, inv.trusted_roots.clone())
+    let live: std.json.Value = readiness_entry(entry.clone(), base.view_of(), roots.view_of(), clap_ok, vst3_ok)
+    .Ok(project_plugin_record(entry, live))
+}
+
+pub fn read_state(objects_dir: str, hash: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !paths.valid_digest(hash.clone()) {
+        return .Err("PLUGIN_STATE_MISSING: invalid plugin state digest: ${hash}")
+    }
+    if objects_dir.len == 0u64 {
+        return .Err("PLUGIN_STATE_MISSING: plugin state ${hash} cannot be resolved without a project object store")
+    }
+    if has_nul(objects_dir) || has_dotdot(objects_dir) {
+        return .Err("PLUGIN_STATE_MISSING: invalid project object store")
+    }
+    let file: str = std.path.join(objects_dir, hash.clone())
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(file, MAX_BINARY_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("PLUGIN_STATE_MISSING: plugin state object ${hash} is missing"),
+    }
+    let actual: str = identity.digest(raw.view_of())
+    if actual != hash {
+        return .Err("PLUGIN_STATE_MISSING: plugin state object ${hash} is corrupted")
+    }
+    .Ok(std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard))
+}

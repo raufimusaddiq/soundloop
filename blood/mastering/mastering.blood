@@ -1,0 +1,1553 @@
+namespace mastering
+
+pub const MONO_TONE_METHOD: str = "Strongest persistent local FFT peak per register, minimum three-bin RMS across half-overlapped Hann windows covering at least 120 ms between first and last centers, tracked across windows within ±50 cents (rounded up to bins, 100 cents maximum total drift rounded up, 65 cents maximum net movement using interpolated peaks), with a leakage floor and minimum prominence over equal bandwidth in the surrounding ±1/3 octave. A loud single window or a loud peak below the prominence gate without a sustained warning is inconclusive. A listening cue, not a speaker distortion or safety prediction."
+
+priv const MAX_RATE: u64 = 4000000
+priv const MIN_TONE_RATE: u64 = 8000
+priv const MAX_TONE_RATE: u64 = 192000
+priv const ALIGN_METHOD: str = "normalized cross-correlation of the mono sums, 100 ms around the loudest premaster sample"
+priv const TRANSIENT_METHOD: str = "Peak-to-RMS in 100 ms windows. Picks the 8 most transient active premaster windows (RMS >= -50 dBFS) and measures the same aligned windows in the master."
+priv const MATCHED_METHOD: str = "Same frequency and time window in both taps, normalized by whole-signal programme RMS (programme gain), so a uniform level change cancels."
+priv const INTERPRETATION: str = "Advisory measurements of what mastering changed. Warnings ask for a listen; they do not reject the master or imply a loudness target."
+priv const ACTIVE_RULE: str = "block counts as active above 0.1 dB of reduction"
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn uval(x: u64) -> std.json.Value {
+    std.json.Value.from_u64(x)
+}
+
+priv fn bval(x: bool) -> std.json.Value {
+    .Bool { value: x }
+}
+
+priv fn nval(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) { return .Null }
+    if x == 0.0 { return std.json.Value.from_u64(0) }
+    if x == std.f64.floor(x) && abs_f64(x) < 9007199254740992.0 {
+        if x > 0.0 { return std.json.Value.from_u64(x.to_u64()) }
+        return std.json.Value.from_i64(x.to_i64())
+    }
+    std.json.Value.from_f64(x)
+}
+
+priv fn oval(x: Option<f64>) -> std.json.Value {
+    match x {
+        .Some(v) => nval(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn round_scale(x: f64, scale: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    let y = js_round(x * scale) / scale
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn round1(x: f64) -> f64 {
+    round_scale(x, 10.0)
+}
+
+priv fn round2(x: f64) -> f64 {
+    round_scale(x, 100.0)
+}
+
+priv fn round3(x: f64) -> f64 {
+    round_scale(x, 1000.0)
+}
+
+priv fn round4(x: f64) -> f64 {
+    round_scale(x, 10000.0)
+}
+
+priv fn to_db(x: f64) -> f64 {
+    20.0 * std.f64.log10(x)
+}
+
+priv fn num_str(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+priv fn value_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => "\"${value}\"",
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .List { .. } | .Object { .. } => v.encode(),
+    }
+}
+
+priv fn validate_audio(audio: wav.Audio) -> Result<u64, str> {
+    if audio.rate < 1 || audio.rate > MAX_RATE {
+        return .Err("sampleRate must be in 1..=4000000")
+    }
+    let nc = audio.channels.len()
+    if nc == 0 {
+        return .Err("audio must have at least one channel")
+    }
+    let n = audio.channels[0].len()
+    for c in 1..nc {
+        if audio.channels[c].len() != n {
+            return .Err("audio channels must have equal length")
+        }
+    }
+    for c in 0..nc {
+        for i in 0..n {
+            if !std.f32.is_finite(audio.channels[c][i]) {
+                return .Err("audio samples must be finite")
+            }
+        }
+    }
+    .Ok(n)
+}
+
+priv fn validate_pair(pre: wav.Audio, post: wav.Audio) -> Result<u64, str> {
+    if pre.rate != post.rate {
+        return .Err("Comparison requires matching sample rates")
+    }
+    if pre.channels.len() != post.channels.len() {
+        return .Err("Comparison requires matching channel counts")
+    }
+    let n_pre = match validate_audio(pre) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let n_post = match validate_audio(post) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(std.num.min<u64>(n_pre, n_post))
+}
+
+priv fn mono_at(channels: [Vec<f32>], i: u64) -> f64 {
+    let s: f64 = 0.0
+    for c in 0..channels.len() {
+        s += channels[c][i].to_f64()
+    }
+    s / channels.len().to_f64()
+}
+
+@derive(Copy)
+priv struct Alignment {
+    lag_frames: Option<i64>
+    correlation: Option<f64>
+    zero_lag_correlation: Option<f64>
+    max_lag_frames: i64
+    aligned: Option<bool>
+}
+
+priv fn correlation_at(channels_pre: [Vec<f32>], channels_post: [Vec<f32>], lo: i64, hi: i64, lag: i64) -> f64 {
+    let xy: f64 = 0.0
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let i = lo
+    while i < hi {
+        let x = mono_at(channels_pre, i.to_u64())
+        let y = mono_at(channels_post, (i + lag).to_u64())
+        xy += x * y
+        xx += x * x
+        yy += y * y
+        i += 1
+    }
+    if xx > 0.0 && yy > 0.0 { xy / std.f64.sqrt(xx * yy) } else { 0.0 }
+}
+
+priv fn alignment_inner(pre: wav.Audio, post: wav.Audio) -> Result<Alignment, str> {
+    let n = match validate_pair(pre, post) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let sr_f = pre.rate.to_f64()
+    let max_lag = js_round(0.012 * sr_f).to_i64()
+    let half = js_round(0.05 * sr_f).to_i64()
+    let peak_at: i64 = -1
+    let peak: f64 = 0.0
+    for i in 0..n {
+        let v = abs_f64(mono_at(pre.channels, i))
+        if v > peak {
+            peak = v
+            peak_at = i.to_i64()
+        }
+    }
+    if peak_at < 0 || peak < 1e-5 {
+        return .Ok(Alignment {
+            lag_frames: .None,
+            correlation: .None,
+            zero_lag_correlation: .None,
+            max_lag_frames: max_lag,
+            aligned: .None,
+        })
+    }
+    let n_i = n.to_i64()
+    let lo = std.num.max<i64>(max_lag, peak_at - half)
+    let hi = std.num.min<i64>(n_i - max_lag, peak_at + half)
+    let best: i64 = 0
+    let best_c: f64 = std.f64.NEG_INFINITY
+    if hi > lo {
+        let lag = -max_lag
+        while lag <= max_lag {
+            let c = correlation_at(pre.channels, post.channels, lo, hi, lag)
+            let abs_lag = if lag < 0 { -lag } else { lag }
+            let abs_best = if best < 0 { -best } else { best }
+            if c > best_c + 1e-12 || (abs_f64(c - best_c) <= 1e-12 && abs_lag < abs_best) {
+                best_c = c
+                best = lag
+            }
+            lag += 1
+        }
+    }
+    if hi > lo {
+        let zero = correlation_at(pre.channels, post.channels, lo, hi, 0)
+        return .Ok(Alignment {
+            lag_frames: .Some(best),
+            correlation: .Some(round4(best_c)),
+            zero_lag_correlation: .Some(round4(zero)),
+            max_lag_frames: max_lag,
+            aligned: .Some(best == 0),
+        })
+    }
+    .Ok(Alignment {
+        lag_frames: .None,
+        correlation: .None,
+        zero_lag_correlation: .None,
+        max_lag_frames: max_lag,
+        aligned: .None,
+    })
+}
+
+priv fn alignment_json(a: Alignment) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    match a.lag_frames {
+        .Some(v) => o.push("lagFrames", std.json.Value.from_i64(v)),
+        .None => o.push("lagFrames", std.json.Value.Null),
+    }
+    o.push("correlation", oval(a.correlation))
+    o.push("zeroLagCorrelation", oval(a.zero_lag_correlation))
+    o.push("maxLagFrames", std.json.Value.from_i64(a.max_lag_frames))
+    o.push("method", sval(ALIGN_METHOD))
+    match a.aligned {
+        .Some(v) => o.push("aligned", bval(v)),
+        .None => o.push("aligned", std.json.Value.Null),
+    }
+    o.finish()
+}
+
+pub fn alignment(pre: wav.Audio, post: wav.Audio) -> Result<std.json.Value, str> {
+    let a = match alignment_inner(pre, post) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(alignment_json(a))
+}
+
+priv struct TransientWindow {
+    order: u64
+    at_ms: f64
+    premaster_crest_db: f64
+    master_crest_db: Option<f64>
+    loss_db: Option<f64>
+    gain_db: Option<f64>
+}
+
+priv struct TransientResult {
+    window_ms: f64
+    candidates: u64
+    windows: Vec<TransientWindow>
+    median_loss_db: Option<f64>
+    max_loss_db: Option<f64>
+}
+
+priv fn window_stats(channels: [Vec<f32>], start: u64, len: u64) -> (f64, f64) {
+    let peak: f64 = 0.0
+    let power: f64 = 0.0
+    for c in 0..channels.len() {
+        for i in start..start + len {
+            let v = channels[c][i].to_f64()
+            let a = abs_f64(v)
+            if a > peak { peak = a }
+            power += v * v
+        }
+    }
+    let rms = std.f64.sqrt(power / (len * channels.len()).to_f64())
+    (peak, rms)
+}
+
+priv fn transient_loss_inner(pre: wav.Audio, post: wav.Audio, lag: i64, window_ms: f64, count: u64) -> Result<TransientResult, str> {
+    let n = match validate_pair(pre, post) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !std.f64.is_finite(window_ms) || window_ms <= 0.0 {
+        return .Err("windowMs must be a finite number > 0")
+    }
+    let sr_f = pre.rate.to_f64()
+    let len_f = js_round(window_ms * sr_f / 1000.0)
+    let len_f2 = if len_f < 1.0 { 1.0 } else { len_f }
+    let n_i = n.to_i64()
+    let no_windows = len_f2 > n.to_f64() || lag >= n_i || lag <= -n_i
+    let len: u64 = if len_f2 > n.to_f64() { 1 } else { len_f2.to_u64() }
+    let len_i: i64 = len.to_i64()
+    let floor = std.f64.pow(10.0, -50.0 / 20.0)
+    let cand_at: Vec<u64> = Vec.new<u64>()
+    let cand_crest: Vec<f64> = Vec.new<f64>()
+    let cand_rms: Vec<f64> = Vec.new<f64>()
+    if !no_windows {
+        let at_start: i64 = if lag < 0 { -lag } else { 0 }
+        let at = at_start
+        while at + len_i <= n_i && at + lag + len_i <= n_i {
+            let (peak, rms) = window_stats(pre.channels, at.to_u64(), len)
+            if !(rms < floor) && peak > 0.0 {
+                cand_at.push(at.to_u64())
+                cand_crest.push(to_db(peak / rms))
+                cand_rms.push(rms)
+            }
+            at += len_i
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity(cand_at.len())
+    for i in 0..cand_at.len() {
+        let pos = order.len()
+        let insert_at = pos
+        let c = 0u64
+        while c < order.len() {
+            let oi = order[c]
+            if cand_crest[oi] < cand_crest[i] || (cand_crest[oi] == cand_crest[i] && cand_at[oi] > cand_at[i]) {
+                insert_at = c
+                break
+            }
+            c += 1
+        }
+        if insert_at == order.len() { order.push(i) } else { let _ = order.insert(insert_at, i) ?? () }
+    }
+    let top = std.num.min<u64>(count, order.len())
+    let windows: Vec<TransientWindow> = Vec.with_capacity(top)
+    for oi in 0..top {
+        let ci = order[oi]
+        let at = cand_at[ci]
+        let crest = cand_crest[ci]
+        let pre_rms = cand_rms[ci]
+        let post_start = (at.to_i64() + lag).to_u64()
+        let (m_peak, m_rms) = window_stats(post.channels, post_start, len)
+        let post_crest: Option<f64> = if m_peak > 0.0 && m_rms > 0.0 { .Some(to_db(m_peak / m_rms)) } else { .None }
+        let loss: Option<f64> = match post_crest {
+            .Some(v) => .Some(round2(crest - v)),
+            .None => .None,
+        }
+        let gain: Option<f64> = if m_rms > 0.0 { .Some(round2(to_db(m_rms / pre_rms))) } else { .None }
+        let master_crest: Option<f64> = match post_crest {
+            .Some(v) => .Some(round2(v)),
+            .None => .None,
+        }
+        windows.push(TransientWindow {
+            order: oi,
+            at_ms: round1(at.to_f64() * 1000.0 / sr_f),
+            premaster_crest_db: round2(crest),
+            master_crest_db: master_crest,
+            loss_db: loss,
+            gain_db: gain,
+        })
+    }
+    windows.sort_by(|a: TransientWindow, b: TransientWindow| -> Ordering {
+        if a.at_ms < b.at_ms { Ordering.Less }
+        else if a.at_ms > b.at_ms { Ordering.Greater }
+        else if a.order < b.order { Ordering.Less }
+        else if a.order > b.order { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let losses: Vec<f64> = Vec.new<f64>()
+    for i in 0..windows.len() {
+        match windows[i].loss_db {
+            .Some(v) => losses.push(v),
+            .None => (),
+        }
+    }
+    losses.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let median: Option<f64> = if losses.len() > 0 {
+        let lo = losses[(losses.len() - 1) / 2]
+        let hi = losses[losses.len() / 2]
+        .Some(round2((lo + hi) / 2.0))
+    } else { .None }
+    let max_loss: Option<f64> = if losses.len() > 0 { .Some(losses[losses.len() - 1]) } else { .None }
+    .Ok(TransientResult {
+        window_ms,
+        candidates: cand_at.len(),
+        windows,
+        median_loss_db: median,
+        max_loss_db: max_loss,
+    })
+}
+
+priv fn transient_window_json(w: TransientWindow) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("atMs", nval(w.at_ms))
+    o.push("premasterCrestDb", nval(w.premaster_crest_db))
+    o.push("masterCrestDb", oval(w.master_crest_db))
+    o.push("lossDb", oval(w.loss_db))
+    o.push("gainDb", oval(w.gain_db))
+    o.finish()
+}
+
+priv fn transient_json(r: TransientResult) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("windowMs", nval(r.window_ms))
+    o.push("candidates", uval(r.candidates))
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..r.windows.len() {
+        items.push(transient_window_json(r.windows[i]))
+    }
+    o.push("windows", .List { items })
+    o.push("medianLossDb", oval(r.median_loss_db))
+    o.push("maxLossDb", oval(r.max_loss_db))
+    o.push("method", sval(TRANSIENT_METHOD))
+    o.finish()
+}
+
+pub fn transient_loss(pre: wav.Audio, post: wav.Audio, lag: i64, window_ms: f64, count: u64) -> Result<std.json.Value, str> {
+    let r = match transient_loss_inner(pre, post, lag, window_ms, count) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(transient_json(r))
+}
+
+priv struct RuleSpec {
+    id: str
+    tools: Vec<str>
+    metric: str
+    unit: str
+    comparison: str
+    threshold: Option<f64>
+    minimum_mean_db: Option<f64>
+    minimum_prominence_db: Option<f64>
+    minimum_signal_dbfs: Option<f64>
+    minimum_relative_db: Option<f64>
+    reason: str
+    check: str
+}
+
+priv fn rule_spec(id: str) -> RuleSpec {
+    let key = id.clone()
+    if key == "master.peakGainReduction" {
+        return RuleSpec { id: id.clone(), tools: ["master"], metric: "gainReduction.maxDb", unit: "dB", comparison: ">", threshold: .Some(6.0),
+            minimum_mean_db: .None, minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "The limiter's largest block gain reduction is high; peaks may flatten audibly.",
+            check: "Audition the loudest passage; lower targetLufs or reduce the peak sources before the limiter." }
+    }
+    if key == "master.sustainedLimiting" {
+        return RuleSpec { id: id.clone(), tools: ["master"], metric: "gainReduction.activeShare", unit: "share", comparison: ">=", threshold: .Some(0.5),
+            minimum_mean_db: .Some(2.0), minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "The limiter reduces gain (>0.1 dB) in at least half of all render blocks while mean reduction is at least 2 dB.",
+            check: "Compare with a lower target or with bus compression earlier; listen for pumping and lost punch." }
+    }
+    if key == "master.sustainedCompression" {
+        return RuleSpec { id: id.clone(), tools: ["master"], metric: "compressor.activeShare", unit: "share", comparison: ">=", threshold: .Some(0.5),
+            minimum_mean_db: .Some(3.0), minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "A master-chain compressor reduces gain in at least half of the blocks while mean reduction is at least 3 dB.",
+            check: "Check threshold, ratio and release; confirm the density is deliberate." }
+    }
+    if key == "master.crestLoss" {
+        return RuleSpec { id: id.clone(), tools: ["master"], metric: "crestLossDb", unit: "dB", comparison: ">=", threshold: .Some(3.0),
+            minimum_mean_db: .None, minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Whole-signal crest factor (sample peak minus RMS) fell by at least the threshold from premaster to master.",
+            check: "Audition drums and accents before and after; the loss may be acceptable for the material." }
+    }
+    if key == "master.transientLoss" {
+        return RuleSpec { id: id.clone(), tools: ["master"], metric: "transientLossDb.median", unit: "dB", comparison: ">=", threshold: .Some(2.0),
+            minimum_mean_db: .None, minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "In the most transient premaster windows, the local peak-to-RMS ratio fell by at least the threshold after mastering.",
+            check: "Audition the listed windows; lower targetLufs, raise the ceiling or shape transients before the limiter." }
+    }
+    if key == "master.tonalShift" {
+        return RuleSpec { id: id.clone(), tools: ["master"], metric: "centroid.ratio - 1", unit: "ratio", comparison: "|x|>=", threshold: .Some(0.1),
+            minimum_mean_db: .None, minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "Spectral centroid moved by at least 10% between premaster and master (|ratio - 1|).",
+            check: "Check saturation or EQ on the master chain." }
+    }
+    if key == "translation.monoTone" {
+        return RuleSpec { id: id.clone(), tools: ["mix", "master", "translation", "review"], metric: "sustainedToneDbfs", unit: "RMS dBFS", comparison: ">=", threshold: .Some(-20.0),
+            minimum_mean_db: .None, minimum_prominence_db: .Some(12.0), minimum_signal_dbfs: .None, minimum_relative_db: .None,
+            reason: "A sustained narrow peak exceeds the level and local prominence thresholds. A solo can do this intentionally.",
+            check: "Compare the named frequency and window at matched level. Check source dynamics and doubling before changing the master." }
+    }
+    RuleSpec { id: id.clone(), tools: Vec.new<str>(), metric: "", unit: "", comparison: "<", threshold: .None,
+        minimum_mean_db: .None, minimum_prominence_db: .None, minimum_signal_dbfs: .None, minimum_relative_db: .None, reason: "", check: "" }
+}
+
+priv fn triggers(spec: RuleSpec, value: f64) -> bool {
+    let t = spec.threshold ?? 0.0
+    if spec.comparison == "<" { return value < t }
+    if spec.comparison == "<=" { return value <= t }
+    if spec.comparison == ">" { return value > t }
+    if spec.comparison == ">=" { return value >= t }
+    if spec.comparison == "|x|<" { return abs_f64(value) < t }
+    if spec.comparison == "|x|>=" { return abs_f64(value) >= t }
+    false
+}
+
+priv fn judge_status_of(id: str, value_in: Option<f64>) -> str {
+    let spec = rule_spec(id)
+    let value: Option<f64> = match value_in {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        .None => .None,
+    }
+    match value {
+        .None => "unknown",
+        .Some(v) => if triggers(spec, v) { "warn" } else { "pass" },
+    }
+}
+
+priv fn evidence_parts_json(id: str, value: Option<f64>, status: str, device: Option<str>, note: Option<str>) -> std.json.Value {
+    let spec = rule_spec(id)
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("rule", sval(spec.id))
+    o.push("metric", sval(spec.metric))
+    match value {
+        .Some(v) => o.push("value", nval(round3(v))),
+        .None => o.push("value", std.json.Value.Null),
+    }
+    o.push("comparison", sval(spec.comparison))
+    match spec.threshold {
+        .Some(t) => o.push("threshold", nval(t)),
+        .None => {
+            o.push("threshold", std.json.Value.Null)
+            o.push("condition", sval("no measurable signal"))
+        },
+    }
+    o.push("unit", sval(spec.unit))
+    o.push("status", sval(status))
+    o.push("reason", sval(spec.reason))
+    o.push("check", sval(spec.check))
+    match device {
+        .Some(d) => o.push("device", sval(d)),
+        .None => (),
+    }
+    match note {
+        .Some(s) => o.push("note", sval(s)),
+        .None => (),
+    }
+    o.finish()
+}
+
+priv struct EvidenceEntry {
+    rule: str
+    value: Option<f64>
+    status: str
+    device: Option<str>
+    note: Option<str>
+}
+
+priv fn judge_entry(id: str, value_in: Option<f64>) -> EvidenceEntry {
+    let value: Option<f64> = match value_in {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        .None => .None,
+    }
+    EvidenceEntry { rule: id.clone(), value, status: judge_status_of(id, value), device: .None, note: .None }
+}
+
+priv fn evidence_entry_json(e: EvidenceEntry) -> std.json.Value {
+    evidence_parts_json(e.rule, e.value, e.status, e.device, e.note)
+}
+
+priv fn str_list(xs: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() { items.push(sval(xs[i])) }
+    .List { items }
+}
+
+priv fn rule_json(spec: RuleSpec) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", sval(spec.id))
+    o.push("tools", str_list(spec.tools))
+    o.push("metric", sval(spec.metric))
+    o.push("unit", sval(spec.unit))
+    o.push("comparison", sval(spec.comparison))
+    match spec.threshold {
+        .Some(t) => o.push("threshold", nval(t)),
+        .None => o.push("threshold", std.json.Value.Null),
+    }
+    o.push("reason", sval(spec.reason))
+    o.push("check", sval(spec.check))
+    match spec.minimum_mean_db {
+        .Some(v) => o.push("minimumMeanDb", nval(v)),
+        .None => (),
+    }
+    match spec.minimum_prominence_db {
+        .Some(v) => o.push("minimumProminenceDb", nval(v)),
+        .None => (),
+    }
+    match spec.minimum_signal_dbfs {
+        .Some(v) => o.push("minimumSignalDbfs", nval(v)),
+        .None => (),
+    }
+    match spec.minimum_relative_db {
+        .Some(v) => o.push("minimumRelativeDb", nval(v)),
+        .None => (),
+    }
+    match spec.threshold {
+        .None => o.push("condition", sval("no measurable signal")),
+        .Some(_) => (),
+    }
+    o.finish()
+}
+
+priv fn master_rule_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity(7)
+    v.push("master.peakGainReduction")
+    v.push("master.sustainedLimiting")
+    v.push("master.sustainedCompression")
+    v.push("master.crestLoss")
+    v.push("master.transientLoss")
+    v.push("master.tonalShift")
+    v.push("translation.monoTone")
+    v
+}
+
+priv fn master_rules_json() -> std.json.Value {
+    let ids = master_rule_ids()
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..ids.len() { items.push(rule_json(rule_spec(ids[i]))) }
+    .List { items }
+}
+
+priv fn warning_text(e: EvidenceEntry) -> str {
+    let spec = rule_spec(e.rule)
+    let shown = match e.value {
+        .Some(v) => "${num_str(round3(v))} ${spec.unit}",
+        .None => "unmeasurable",
+    }
+    let limit = match spec.threshold {
+        .Some(t) => "; rule ${spec.metric} ${spec.comparison} ${num_str(t)}",
+        .None => "",
+    }
+    "${spec.reason} (${spec.metric} = ${shown}${limit})"
+}
+
+priv struct ToneBand {
+    lo_hz: f64
+    hi_hz: f64
+    bin_lo: u64
+    bin_hi: u64
+    power: f64
+    bin: u64
+    start: u64
+    prominence_db: f64
+    bins: Vec<u64>
+}
+
+@derive(Copy)
+priv struct SinglePeak {
+    power: f64
+    bin: u64
+    start: u64
+    prominent: bool
+}
+
+priv struct MonoMeter {
+    sr: u64
+    origin: u64
+    n: u64
+    history: u64
+    samples: Vec<f32>
+    used: u64
+    frames: u64
+    energy: f64
+    count: u64
+    bands: Vec<ToneBand>
+    path: Vec<u64>
+    pitch: Vec<Vec<f64>>
+    contrast: Vec<Vec<f64>>
+    powers: Vec<Vec<f64>>
+    cumulative: Vec<f64>
+    single: SinglePeak
+}
+
+priv fn mono_tone_new(sr: u64, origin: u64) -> MonoMeter {
+    let sr_f = sr.to_f64()
+    let ratio = sr_f * 4096.0 / 48000.0
+    let exponent = js_round(std.f64.log2(ratio))
+    let n = std.f64.pow(2.0, exponent).to_u64()
+    let history = 1u64 + std.f64.ceil(0.120 * sr_f / (n.to_f64() / 2.0)).to_u64()
+    let bins_count = n / 2 + 1
+    let path: Vec<u64> = Vec.filled(history, 0u64)
+    let samples: Vec<f32> = Vec.filled(n, 0.0f32)
+    let powers: Vec<Vec<f64>> = Vec.with_capacity(history)
+    let pitch: Vec<Vec<f64>> = Vec.with_capacity(history)
+    let contrast: Vec<Vec<f64>> = Vec.with_capacity(history)
+    for i in 0..history {
+        powers.push(Vec.filled(bins_count, 0.0))
+        pitch.push(Vec.filled(bins_count, 0.0))
+        contrast.push(Vec.filled(bins_count, 0.0))
+    }
+    let cumulative: Vec<f64> = Vec.filled(n / 2 + 2, 0.0)
+    let edges: [f64; 5] = [400.0, 900.0, 1600.0, 4000.0, 6000.0]
+    let bands: Vec<ToneBand> = Vec.with_capacity(4)
+    let i = 1u64
+    while i < 5 {
+        if !(edges[i - 1] < sr_f / 2.0) { break }
+        let lo_hz = edges[i - 1]
+        let hi_hz = std.f64.min(edges[i], sr_f / 2.0)
+        let bin_lo = std.f64.ceil(lo_hz * n.to_f64() / sr_f).to_u64()
+        let bin_hi = std.num.min<u64>(n / 2 - 1, std.f64.ceil(hi_hz * n.to_f64() / sr_f).to_u64())
+        bands.push(ToneBand { lo_hz, hi_hz, bin_lo, bin_hi, power: 0.0, bin: 0, start: 0, prominence_db: 0.0, bins: Vec.new<u64>() })
+        i += 1
+    }
+    MonoMeter {
+        sr, origin, n, history, samples, used: 0, frames: 0, energy: 0.0, count: 0,
+        bands, path, pitch, contrast, powers, cumulative,
+        single: SinglePeak { power: 0.0, bin: 0, start: 0, prominent: false },
+    }
+}
+
+priv fn tone_power_to_db(power: f64, n: f64) -> f64 {
+    10.0 * std.f64.log10(2.0 * power / (n * (3.0 * (n - 1.0) / 8.0)))
+}
+
+priv fn tone_floor_power(n: f64) -> f64 {
+    1e-10 * n * (3.0 * (n - 1.0) / 8.0) / 2.0
+}
+
+priv fn p_tolerance() -> f64 {
+    std.f64.pow(2.0, 50.0 / 1200.0) - 1.0
+}
+
+priv fn p_total_drift() -> f64 {
+    std.f64.pow(2.0, 100.0 / 1200.0) - 1.0
+}
+
+priv fn p_prominence_ratio() -> f64 {
+    std.f64.pow(10.0, 12.0 / 10.0)
+}
+
+priv fn contrast_ratio(cumulative: [f64], k: u64, power: f64) -> f64 {
+    let third = std.f64.pow(2.0, 1.0 / 3.0)
+    let lo = std.f64.floor(k.to_f64() / third).to_u64()
+    let hi = std.num.min<u64>(cumulative.len() - 1, std.f64.ceil(k.to_f64() * third).to_u64() + 1)
+    if hi >= cumulative.len() || lo >= cumulative.len() { return 1e12 }
+    let background = cumulative[hi] - cumulative[lo] - power
+    if background <= 0.0 { return 1e12 }
+    let ratio = power * ((hi - lo).to_f64() - 3.0) / (3.0 * background)
+    std.f64.min(1e12, ratio)
+}
+
+priv fn mono_tone_push(mut meter: MonoMeter, left: [f32], right: [f32], stereo: bool) {
+    let n = meter.n
+    let history = meter.history
+    let nf = n.to_f64()
+    let zeros: Vec<f32> = Vec.filled(n, 0.0f32)
+    meter.count += left.len()
+    let count = left.len()
+    for i in 0..count {
+        let lv = left[i].to_f64()
+        let rv = if stereo { right[i].to_f64() } else { lv }
+        let x = (lv + rv) / 2.0
+        meter.energy += x * x
+        meter.samples[meter.used] = x.to_f32()
+        meter.used += 1
+        if meter.used < n { continue }
+        let block = signal.Block { left: meter.samples.clone(), right: zeros.clone() }
+        let mag = match spectral.magnitudes(block, 0, n) {
+            .Ok(v) => v,
+            .Err(_) => { meter.used = n / 2; continue },
+        }
+        let window_max = 0.0
+        for k in 1..mag.len() {
+            let p = mag[k] * mag[k]
+            meter.cumulative[k + 1] = meter.cumulative[k] + p
+            if p > window_max { window_max = p }
+        }
+        let min_floor = std.f64.max(tone_floor_power(nf), window_max * 1e-6)
+        let row_idx = meter.frames % history
+        let p_ratio = p_prominence_ratio()
+        let p_tol = p_tolerance()
+        let p_drift = p_total_drift()
+        let band_count = meter.bands.len()
+        for bi in 0..band_count {
+            let bin_lo = meter.bands[bi].bin_lo
+            let bin_hi = meter.bands[bi].bin_hi
+            let end = std.num.min<u64>(mag.len() - 2, bin_hi)
+            let mut_k = bin_lo
+            while mut_k < end {
+                let k = mut_k
+                if !(mag[k] > mag[k - 1] && mag[k] >= mag[k + 1]) {
+                    meter.powers[row_idx][k] = 0.0
+                    mut_k += 1
+                    continue
+                }
+                let power = mag[k - 1] * mag[k - 1] + mag[k] * mag[k] + mag[k + 1] * mag[k + 1]
+                let ratio = if power > min_floor { contrast_ratio(meter.cumulative, k, power) } else { 0.0 }
+                if power > min_floor && power > meter.single.power {
+                    meter.single.power = power
+                    meter.single.bin = k
+                    meter.single.start = meter.origin + meter.frames * (n / 2)
+                    meter.single.prominent = ratio >= p_ratio
+                }
+                if ratio < p_ratio {
+                    meter.powers[row_idx][k] = 0.0
+                    mut_k += 1
+                    continue
+                }
+                let kf = k.to_f64()
+                let pitch_val = kf + 2.0 * (mag[k + 1] - mag[k - 1]) / (mag[k - 1] + 2.0 * mag[k] + mag[k + 1])
+                meter.pitch[row_idx][k] = pitch_val
+                meter.powers[row_idx][k] = power
+                meter.contrast[row_idx][k] = ratio
+                if power <= meter.bands[bi].power {
+                    mut_k += 1
+                    continue
+                }
+                let floor_p = power
+                let min_ratio = ratio
+                meter.path[history - 1] = k
+                let prev = k
+                let lowest = k
+                let highest = k
+                let persisted = true
+                let w = 1u64
+                while w < history {
+                    if meter.frames < w { persisted = false; break }
+                    let prev_row = (meter.frames - w) % history
+                    let tol_raw = std.f64.ceil(prev.to_f64() * p_tol).to_u64()
+                    let tol = if tol_raw < 1 { 1u64 } else { tol_raw }
+                    let lo0 = if prev > tol { prev - tol } else { 0u64 }
+                    let lo = std.num.max<u64>(meter.bands[0].bin_lo, lo0)
+                    let hi_cap = if meter.bands[band_count - 1].bin_hi > 0 { meter.bands[band_count - 1].bin_hi - 1 } else { 0u64 }
+                    let hi = std.num.min<u64>(hi_cap, prev + tol)
+                    let best_bin: i64 = -1
+                    let best_power = 0.0
+                    let b = lo
+                    while b <= hi {
+                        if meter.powers[prev_row][b] > best_power {
+                            best_power = meter.powers[prev_row][b]
+                            best_bin = b.to_i64()
+                        }
+                        b += 1
+                    }
+                    if best_bin < 0 { persisted = false; break }
+                    let bb = best_bin.to_u64()
+                    if bb < lowest { lowest = bb }
+                    if bb > highest { highest = bb }
+                    let drift_limit = std.f64.ceil(lowest.to_f64() * p_drift).to_u64()
+                    if highest - lowest > drift_limit { persisted = false; break }
+                    if best_power < floor_p { floor_p = best_power }
+                    let cval = meter.contrast[prev_row][bb]
+                    if cval < min_ratio { min_ratio = cval }
+                    meter.path[history - w - 1] = bb
+                    prev = bb
+                    w += 1
+                }
+                if !persisted || !(floor_p > meter.bands[bi].power) {
+                    mut_k += 1
+                    continue
+                }
+                let first_idx = meter.path[0]
+                let first = meter.pitch[(meter.frames + 1) % history][first_idx]
+                if first <= 0.0 || pitch_val <= 0.0 {
+                    mut_k += 1
+                    continue
+                }
+                if abs_f64(std.f64.log2(pitch_val / first)) * 1200.0 > 65.0 {
+                    mut_k += 1
+                    continue
+                }
+                meter.bands[bi].power = floor_p
+                meter.bands[bi].bin = k
+                meter.bands[bi].bins = meter.path.clone()
+                meter.bands[bi].start = meter.origin + (meter.frames + 1 - history) * (n / 2)
+                meter.bands[bi].prominence_db = 10.0 * std.f64.log10(min_ratio)
+                mut_k += 1
+            }
+        }
+        meter.frames += 1
+        for j in 0..(n / 2) { meter.samples[j] = meter.samples[j + n / 2] }
+        meter.used = n / 2
+    }
+}
+
+priv struct TonePeak {
+    from_frame: u64
+    until_frame: u64
+    at_ms: f64
+    lo_hz: f64
+    hi_hz: f64
+    hz: f64
+    rms_dbfs: f64
+    relative_db: Option<f64>
+    prominence_db: f64
+    bins: Vec<u64>
+}
+
+@derive(Copy)
+priv struct ToneCandidate {
+    from_frame: u64
+    until_frame: u64
+    hz: f64
+    at_ms: f64
+    rms_dbfs: Option<f64>
+}
+
+priv struct ToneReport {
+    peaks: Vec<TonePeak>
+    evidence_value: Option<f64>
+    evidence_status: str
+    evidence_note: Option<str>
+    intermittent: Option<ToneCandidate>
+    masked: Option<ToneCandidate>
+    window_frames: u64
+    span_frames: u64
+    sample_rate: u64
+    windows: u64
+    input: str
+}
+
+priv fn tone_report(meter: MonoMeter) -> ToneReport {
+    let n = meter.n
+    let nf = n.to_f64()
+    let span = n + (meter.history - 1) * (n / 2)
+    let programme: Option<f64> = if meter.energy > 0.0 { .Some(10.0 * std.f64.log10(meter.energy / meter.count.to_f64())) } else { .None }
+    let order: Vec<u64> = Vec.with_capacity(meter.bands.len())
+    for bi in 0..meter.bands.len() {
+        if meter.bands[bi].power > 0.0 {
+            let v = round2(tone_power_to_db(meter.bands[bi].power, nf))
+            let pos = order.len()
+            let insert_at = pos
+            let c = 0u64
+            while c < order.len() {
+                let cv = round2(tone_power_to_db(meter.bands[order[c]].power, nf))
+                if cv < v { insert_at = c; break }
+                c += 1
+            }
+            if insert_at == order.len() { order.push(bi) } else { let _ = order.insert(insert_at, bi) ?? () }
+        }
+    }
+    let peaks: Vec<TonePeak> = Vec.with_capacity(order.len())
+    for oi in 0..order.len() {
+        let band = meter.bands[order[oi]]
+        let pdb = tone_power_to_db(band.power, nf)
+        let rel: Option<f64> = match programme {
+            .Some(p) => .Some(round2(pdb - p)),
+            .None => .None,
+        }
+        peaks.push(TonePeak {
+            from_frame: band.start,
+            until_frame: band.start + span,
+            at_ms: round2(band.start.to_f64() * 1000.0 / meter.sr.to_f64()),
+            lo_hz: band.lo_hz,
+            hi_hz: band.hi_hz,
+            hz: round2(band.bin.to_f64() * meter.sr.to_f64() / nf),
+            rms_dbfs: round2(pdb),
+            relative_db: rel,
+            prominence_db: round2(band.prominence_db),
+            bins: band.bins,
+        })
+    }
+    let first_rms: Option<f64> = if peaks.len() > 0 { .Some(peaks[0].rms_dbfs) } else { .None }
+    let evidence_status = judge_status_of("translation.monoTone", first_rms)
+    let evidence_value: Option<f64> = first_rms
+    let evidence_note: Option<str> = .None
+    let single = meter.single
+    let single_db = if single.power > 0.0 { tone_power_to_db(single.power, nf) } else { -1e300 }
+    let uncertain = evidence_status != "warn" && single.power > 0.0 && single_db >= -20.0
+    let intermittent: Option<ToneCandidate> = .None
+    let masked: Option<ToneCandidate> = .None
+    if uncertain {
+        let hz = round2(single.bin.to_f64() * meter.sr.to_f64() / nf)
+        let at_ms = round2(single.start.to_f64() * 1000.0 / meter.sr.to_f64())
+        let rms: Option<f64> = if single.power > 0.0 { .Some(round2(single_db)) } else { .None }
+        let cand = ToneCandidate { from_frame: single.start, until_frame: single.start + n, hz, at_ms, rms_dbfs: rms }
+        let reason = if single.prominent { "Intermittent narrow peak" } else { "Loud peak below the local prominence threshold" }
+        evidence_note = .Some("${reason} near ${num_str(hz)} Hz at ${num_str(at_ms)} ms.")
+        evidence_value = .None
+        evidence_status = "unknown"
+        if single.prominent { intermittent = .Some(cand) } else { masked = .Some(cand) }
+    }
+    ToneReport {
+        peaks, evidence_value, evidence_status, evidence_note, intermittent, masked,
+        window_frames: n, span_frames: span, sample_rate: meter.sr, windows: meter.frames, input: "Mono average",
+    }
+}
+
+priv fn tone_peak_json(p: TonePeak) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fromFrame", uval(p.from_frame))
+    o.push("untilFrame", uval(p.until_frame))
+    o.push("atMs", nval(p.at_ms))
+    o.push("loHz", nval(p.lo_hz))
+    o.push("hiHz", nval(p.hi_hz))
+    o.push("hz", nval(p.hz))
+    o.push("rmsDbfs", nval(p.rms_dbfs))
+    o.push("relativeToRmsDb", oval(p.relative_db))
+    o.push("prominenceDb", nval(p.prominence_db))
+    let bins: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..p.bins.len() { bins.push(uval(p.bins[i])) }
+    o.push("bins", .List { items: bins })
+    o.finish()
+}
+
+priv fn tone_candidate_json(c: ToneCandidate) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("fromFrame", uval(c.from_frame))
+    o.push("untilFrame", uval(c.until_frame))
+    o.push("hz", nval(c.hz))
+    o.push("atMs", nval(c.at_ms))
+    o.push("rmsDbfs", oval(c.rms_dbfs))
+    o.finish()
+}
+
+priv fn tone_evidence_json(r: ToneReport, extra_context: Option<str>) -> std.json.Value {
+    let note: Option<str> = .None
+    match r.evidence_note {
+        .Some(base) => match extra_context {
+            .Some(ctx) => note = .Some("${base} ${ctx}"),
+            .None => note = .Some(base.clone()),
+        },
+        .None => match extra_context {
+            .Some(ctx) => note = .Some(ctx.clone()),
+            .None => note = .None,
+        },
+    }
+    evidence_parts_json("translation.monoTone", r.evidence_value, r.evidence_status, .None, note)
+}
+
+priv fn tone_report_json(r: ToneReport, extra_context: Option<str>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..r.peaks.len() { items.push(tone_peak_json(r.peaks[i])) }
+    o.push("peaks", .List { items })
+    o.push("evidence", tone_evidence_json(r, extra_context))
+    match r.intermittent {
+        .Some(c) => o.push("intermittent", tone_candidate_json(c)),
+        .None => (),
+    }
+    match r.masked {
+        .Some(c) => o.push("maskedPeak", tone_candidate_json(c)),
+        .None => (),
+    }
+    o.push("windowFrames", uval(r.window_frames))
+    o.push("spanFrames", uval(r.span_frames))
+    o.push("sampleRate", uval(r.sample_rate))
+    o.push("windows", uval(r.windows))
+    o.push("input", sval(r.input))
+    o.finish()
+}
+
+priv fn mono_tones_inner(audio: wav.Audio, origin: u64) -> Result<ToneReport, str> {
+    if audio.rate < MIN_TONE_RATE || audio.rate > MAX_TONE_RATE {
+        return .Err("Mono tone analysis requires 8–192 kHz")
+    }
+    match validate_audio(audio) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let meter = mono_tone_new(audio.rate, origin)
+    if audio.channels.len() > 1 {
+        mono_tone_push(mut meter, audio.channels[0], audio.channels[1], true)
+    } else {
+        mono_tone_push(mut meter, audio.channels[0], audio.channels[0], false)
+    }
+    .Ok(tone_report(meter))
+}
+
+pub fn mono_tones(audio: wav.Audio, origin: u64) -> Result<std.json.Value, str> {
+    let report = match mono_tones_inner(audio, origin) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(tone_report_json(report, .None))
+}
+
+priv fn crest_db(channels: [Vec<f32>]) -> Option<f64> {
+    let peak = 0.0
+    let power = 0.0
+    let count: u64 = 0
+    for c in 0..channels.len() {
+        for i in 0..channels[c].len() {
+            let v = channels[c][i].to_f64()
+            let a = abs_f64(v)
+            if a > peak { peak = a }
+            power += v * v
+            count += 1
+        }
+    }
+    let rms = std.f64.sqrt(power / std.num.max<u64>(1, count).to_f64())
+    if peak > 0.0 && rms > 0.0 { .Some(round2(to_db(peak / rms))) } else { .None }
+}
+
+priv fn programme_rms_db(channels: [Vec<f32>]) -> Option<f64> {
+    let power = 0.0
+    let count: u64 = 0
+    for c in 0..channels.len() {
+        for i in 0..channels[c].len() {
+            let v = channels[c][i].to_f64()
+            power += v * v
+            count += 1
+        }
+    }
+    if count > 0 && power > 0.0 {
+        .Some(10.0 * std.f64.log10(power / count.to_f64()))
+    } else {
+        .None
+    }
+}
+
+priv fn tone_level_at(channels: [Vec<f32>], start: i64, bins: [u64], n: u64) -> Option<f64> {
+    if start < 0 { return .None }
+    if bins.len() == 0 { return .None }
+    let start_u = start.to_u64()
+    let span = n + (bins.len() - 1) * (n / 2)
+    for ci in 0..channels.len() {
+        let clen = channels[ci].len()
+        if start_u > clen || span > clen - start_u { return .None }
+    }
+    let samples: Vec<f32> = Vec.with_capacity(span)
+    for i in 0..span {
+        samples.push(mono_at(channels, start_u + i).to_f32())
+    }
+    let zeros: Vec<f32> = Vec.filled(span, 0.0f32)
+    let power = std.f64.INFINITY
+    for bi in 0..bins.len() {
+        let k = bins[bi]
+        if k < 1 || k + 1 >= n / 2 + 1 { return .None }
+        let block = signal.Block { left: samples.clone(), right: zeros.clone() }
+        let m = match spectral.magnitudes(block, bi * (n / 2), n) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        let p = m[k - 1] * m[k - 1] + m[k] * m[k] + m[k + 1] * m[k + 1]
+        power = std.f64.min(power, p)
+    }
+    let rms = std.f64.sqrt(2.0 * power / (n.to_f64() * (3.0 * (n.to_f64() - 1.0) / 8.0)))
+    if rms > 1e-5 { .Some(to_db(rms)) } else { .None }
+}
+
+@derive(Copy)
+priv struct MatchedTone {
+    hz: f64
+    at_ms: f64
+    premaster_dbfs: f64
+    master_dbfs: f64
+    programme_gain_db: f64
+    tone_delta_db: f64
+    matched_delta_db: f64
+}
+
+priv fn matched_tone(pre: wav.Audio, post: wav.Audio, lag: Option<i64>, report: ToneReport) -> Option<MatchedTone> {
+    if report.peaks.len() == 0 { return .None }
+    let lag_frames = match lag {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let peak = report.peaks[0]
+    let pre_db = match tone_level_at(pre.channels, peak.from_frame.to_i64() - lag_frames, peak.bins, report.window_frames) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let post_db = peak.rms_dbfs
+    let pre_prog = match programme_rms_db(pre.channels) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let post_prog = match programme_rms_db(post.channels) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let programme_gain = post_prog - pre_prog
+    let raw_delta = post_db - pre_db
+    .Some(MatchedTone {
+        hz: peak.hz,
+        at_ms: peak.at_ms,
+        premaster_dbfs: round2(pre_db),
+        master_dbfs: round2(post_db),
+        programme_gain_db: round2(programme_gain),
+        tone_delta_db: round2(raw_delta),
+        matched_delta_db: round2(raw_delta - programme_gain),
+    })
+}
+
+priv fn matched_json(m: MatchedTone) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("hz", nval(m.hz))
+    o.push("atMs", nval(m.at_ms))
+    o.push("premasterDbfs", nval(m.premaster_dbfs))
+    o.push("masterDbfs", nval(m.master_dbfs))
+    o.push("programmeGainDb", nval(m.programme_gain_db))
+    o.push("toneDeltaDb", nval(m.tone_delta_db))
+    o.push("matchedDeltaDb", nval(m.matched_delta_db))
+    o.push("method", sval(MATCHED_METHOD))
+    o.finish()
+}
+
+@derive(Copy)
+priv struct TelInfo {
+    blocks: f64
+    active_share: Option<f64>
+    max_gr: Option<f64>
+    mean_gr: Option<f64>
+}
+
+priv fn opt_number_field(obj: std.json.Value, key: str, where: str) -> Result<Option<f64>, str> {
+    let v = obj.get(key) ?? std.json.Value.Null
+    match v {
+        .Null => .Ok(.None),
+        .Number { .. } => match v.as_f64() {
+            .Some(x) => .Ok(.Some(x)),
+            .None => .Err("${where}.${key} must be a finite number, got ${value_repr(v)}"),
+        },
+        .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => .Err("${where}.${key} must be a finite number, got ${value_repr(v)}"),
+    }
+}
+
+priv fn telemetry_lookup(telemetry: std.json.Value, device: str) -> Result<Option<TelInfo>, str> {
+    let v = telemetry.get(device) ?? std.json.Value.Null
+    if v is .Null { return .Ok(.None) }
+    if !(v is .Object) {
+        return .Err("telemetry.${device} must be an object, got ${value_repr(v)}")
+    }
+    let blocks_v = v.get("blocks") ?? std.json.Value.Null
+    let blocks: f64 = match blocks_v {
+        .Null => 0.0,
+        .Number { .. } => match blocks_v.as_f64() {
+            .Some(x) => x,
+            .None => return .Err("telemetry.${device}.blocks must be a finite number, got ${value_repr(blocks_v)}"),
+        },
+        .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => return .Err("telemetry.${device}.blocks must be a finite number, got ${value_repr(blocks_v)}"),
+    }
+    let active_share = match opt_number_field(v, "activeShare", "telemetry.${device}") {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let max_obj = v.get("max") ?? std.json.Value.Null
+    let max_gr: Option<f64> = .None
+    if max_obj is .Object {
+        max_gr = match opt_number_field(max_obj, "gainReductionDb", "telemetry.${device}.max") {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+    } else if !(max_obj is .Null) {
+        return .Err("telemetry.${device}.max must be an object, got ${value_repr(max_obj)}")
+    }
+    let mean_obj = v.get("mean") ?? std.json.Value.Null
+    let mean_gr: Option<f64> = .None
+    if mean_obj is .Object {
+        mean_gr = match opt_number_field(mean_obj, "gainReductionDb", "telemetry.${device}.mean") {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+    } else if !(mean_obj is .Null) {
+        return .Err("telemetry.${device}.mean must be an object, got ${value_repr(mean_obj)}")
+    }
+    .Ok(.Some(TelInfo { blocks, active_share, max_gr, mean_gr }))
+}
+
+priv struct ChainDevice {
+    id: str
+    type: str
+}
+
+priv struct EvidenceArgs {
+    limiter_id: str
+    telemetry: std.json.Value
+    chain: Vec<ChainDevice>
+    centroid_ratio: Option<f64>
+}
+
+priv fn default_telemetry() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.finish()
+}
+
+priv fn parse_evidence_args(args: std.json.Value) -> Result<EvidenceArgs, str> {
+    let limiter_id: str = ""
+    let telemetry: std.json.Value = default_telemetry()
+    let chain: Vec<ChainDevice> = Vec.new<ChainDevice>()
+    let centroid_ratio: Option<f64> = .None
+    if args is .Null {
+        return .Ok(EvidenceArgs { limiter_id, telemetry, chain, centroid_ratio })
+    }
+    if !(args is .Object) {
+        return .Err("options must be an object, got ${value_repr(args)}")
+    }
+    match args {
+        .Object { keys, values } => {
+            let count = std.num.min(keys.len(), values.len())
+            for i in 0..count {
+                let k = keys[i]
+                let v = values[i]
+                if k == "limiterId" {
+                    match v {
+                        .Str { value } => limiter_id = value.clone(),
+                        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                            return .Err("limiterId must be a string, got ${value_repr(v)}")
+                        },
+                    }
+                } else if k == "telemetry" {
+                    if !(v is .Object) {
+                        return .Err("telemetry must be an object, got ${value_repr(v)}")
+                    }
+                    telemetry = v.clone()
+                } else if k == "chain" {
+                    match v {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                let item = items[j]
+                                if !(item is .Object) {
+                                    return .Err("chain[${j}] must be an object, got ${value_repr(item)}")
+                                }
+                                let idv = item.get("id") ?? std.json.Value.Null
+                                let typev = item.get("type") ?? std.json.Value.Null
+                                let id = match idv.as_str() {
+                                    .Some(s) => s,
+                                    .None => return .Err("chain[${j}].id must be a string, got ${value_repr(idv)}"),
+                                }
+                                let dtype = match typev.as_str() {
+                                    .Some(s) => s,
+                                    .None => return .Err("chain[${j}].type must be a string, got ${value_repr(typev)}"),
+                                }
+                                chain.push(ChainDevice { id: id.clone(), type: dtype.clone() })
+                            }
+                        },
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                            return .Err("chain must be an array, got ${value_repr(v)}")
+                        },
+                    }
+                } else if k == "centroidRatio" {
+                    match v {
+                        .Null => centroid_ratio = .None,
+                        .Number { .. } => match v.as_f64() {
+                            .Some(x) => centroid_ratio = .Some(x),
+                            .None => return .Err("centroidRatio must be a finite number or null, got ${value_repr(v)}"),
+                        },
+                        .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => {
+                            return .Err("centroidRatio must be a finite number or null, got ${value_repr(v)}")
+                        },
+                    }
+                } else {
+                    return .Err("Unknown evidence option \"${k}\". Valid options: limiterId, telemetry, chain, centroidRatio")
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    .Ok(EvidenceArgs { limiter_id, telemetry, chain, centroid_ratio })
+}
+
+priv fn judge_device_entry(id: str, value_in: Option<f64>, device: str) -> EvidenceEntry {
+    let value: Option<f64> = match value_in {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        .None => .None,
+    }
+    EvidenceEntry { rule: id.clone(), value, status: judge_status_of(id, value), device: .Some(device.clone()), note: .None }
+}
+
+priv fn sustained_entry(telemetry: std.json.Value, device: str, rule: str) -> Result<EvidenceEntry, str> {
+    let t_opt = match telemetry_lookup(telemetry, device) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let spec = rule_spec(rule)
+    let minimum = spec.minimum_mean_db ?? 0.0
+    let active: Option<f64> = match t_opt {
+        .Some(t) => t.active_share,
+        .None => .None,
+    }
+    let mean: Option<f64> = match t_opt {
+        .Some(t) => t.mean_gr,
+        .None => .None,
+    }
+    let blocks: f64 = match t_opt {
+        .Some(t) => t.blocks,
+        .None => 0.0,
+    }
+    let value: Option<f64> = match active {
+        .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+        .None => .None,
+    }
+    let base_status = judge_status_of(rule, value)
+    let status: str = match mean {
+        .None => "unknown",
+        .Some(m) => if blocks == 0.0 {
+            "unknown"
+        } else if m < minimum {
+            "pass"
+        } else {
+            base_status
+        },
+    }
+    let mean_text = match mean {
+        .Some(m) => num_str(m),
+        .None => "unknown",
+    }
+    let note = "mean gain reduction ${mean_text} dB; requires >= ${num_str(minimum)} dB"
+    .Ok(EvidenceEntry { rule: rule.clone(), value, status, device: .Some(device.clone()), note: .Some(note) })
+}
+
+pub fn evidence(pre: wav.Audio, post: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
+    let opts = match parse_evidence_args(args) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match validate_pair(pre, post) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if pre.rate < MIN_TONE_RATE || pre.rate > MAX_TONE_RATE {
+        return .Err("Mono tone analysis requires 8–192 kHz")
+    }
+    let align = match alignment_inner(pre, post) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let lag: i64 = match align.lag_frames {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let pre_crest = crest_db(pre.channels)
+    let post_crest = crest_db(post.channels)
+    let crest_loss: Option<f64> = match pre_crest {
+        .Some(a) => match post_crest {
+            .Some(b) => .Some(round2(a - b)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let trans = match transient_loss_inner(pre, post, lag, 100.0, 8) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let pre_rep = match mono_tones_inner(pre, 0) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let post_rep = match mono_tones_inner(post, 0) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let lim_opt = match telemetry_lookup(opts.telemetry, opts.limiter_id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let entries: Vec<EvidenceEntry> = Vec.with_capacity(8)
+    let lim_max: Option<f64> = match lim_opt {
+        .Some(t) => t.max_gr,
+        .None => .None,
+    }
+    entries.push(judge_device_entry("master.peakGainReduction", lim_max, opts.limiter_id))
+    let limiter_sustained = match sustained_entry(opts.telemetry, opts.limiter_id, "master.sustainedLimiting") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    entries.push(limiter_sustained)
+    for di in 0..opts.chain.len() {
+        let d = opts.chain[di]
+        if d.id == opts.limiter_id || d.type != "stock.compressor" { continue }
+        let comp = match sustained_entry(opts.telemetry, d.id, "master.sustainedCompression") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        entries.push(comp)
+    }
+    entries.push(judge_entry("master.crestLoss", crest_loss))
+    entries.push(judge_entry("master.transientLoss", trans.median_loss_db))
+    let tonal_delta: Option<f64> = match opts.centroid_ratio {
+        .Some(v) => .Some(round4(v - 1.0)),
+        .None => .None,
+    }
+    entries.push(judge_entry("master.tonalShift", tonal_delta))
+    let tone_match = matched_tone(pre, post, align.lag_frames, post_rep)
+    let context: Option<str> = match tone_match {
+        .Some(m) => .Some("Advisory context: ${num_str(m.hz)} Hz at ${num_str(m.at_ms)} ms; matched tone change ${num_str(m.matched_delta_db)} dB relative to programme RMS."),
+        .None => .None,
+    }
+    let tone_note: Option<str> = match post_rep.evidence_note {
+        .Some(base) => match context {
+            .Some(ctx) => .Some("${base} ${ctx}"),
+            .None => .Some(base.clone()),
+        },
+        .None => match context {
+            .Some(ctx) => .Some(ctx.clone()),
+            .None => .None,
+        },
+    }
+    entries.push(EvidenceEntry {
+        rule: "translation.monoTone",
+        value: post_rep.evidence_value,
+        status: post_rep.evidence_status.clone(),
+        device: .None,
+        note: tone_note,
+    })
+    let warnings: Vec<str> = Vec.new<str>()
+    for ei in 0..entries.len() {
+        let e = entries[ei]
+        if e.status != "warn" { continue }
+        let device_prefix = match e.device {
+            .Some(d) => if d == "" { "" } else { "[${d}] " },
+            .None => "",
+        }
+        if e.rule == "translation.monoTone" && post_rep.peaks.len() > 0 {
+            let tone_peak = post_rep.peaks[0]
+            let match_text = match tone_match {
+                .Some(m) => " Matched same-frequency/time change ${num_str(m.matched_delta_db)} dB relative to programme RMS (tone ${num_str(m.premaster_dbfs)} -> ${num_str(m.master_dbfs)} dBFS, programme gain ${num_str(m.programme_gain_db)} dB).",
+                .None => " Matched same-frequency/time premaster comparison unavailable.",
+            }
+            warnings.push("[context] Advisory: ${device_prefix}${warning_text(e)} Near ${num_str(tone_peak.hz)} Hz at ${num_str(tone_peak.at_ms)} ms.${match_text}")
+        } else {
+            warnings.push("${device_prefix}${warning_text(e)}")
+        }
+    }
+    if align.aligned is .Some(false) {
+        let lf = align.lag_frames ?? 0
+        warnings.push("Premaster and master differ by ${lf} frames at the loudest peak; transient windows were compared at that lag.")
+    }
+    let lim_json: std.json.Value = match lim_opt {
+        .Some(t) => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            o.push("maxDb", oval(t.max_gr))
+            o.push("meanDb", oval(t.mean_gr))
+            o.push("activeShare", oval(t.active_share))
+            o.push("blocks", nval(t.blocks))
+            o.push("activeRule", sval(ACTIVE_RULE))
+            o.finish()
+        },
+        .None => std.json.Value.Null,
+    }
+    let mt: std.json.ObjectBuilder = std.json.object()
+    mt.push("premaster", tone_report_json(pre_rep, .None))
+    mt.push("master", tone_report_json(post_rep, .None))
+    match tone_match {
+        .Some(m) => mt.push("matched", matched_json(m)),
+        .None => mt.push("matched", std.json.Value.Null),
+    }
+    mt.push("method", sval(MONO_TONE_METHOD))
+    let ev_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..entries.len() { ev_items.push(evidence_entry_json(entries[i])) }
+    let co: std.json.ObjectBuilder = std.json.object()
+    co.push("premasterDb", oval(pre_crest))
+    co.push("masterDb", oval(post_crest))
+    co.push("lossDb", oval(crest_loss))
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("advisory", bval(true))
+    o.push("alignment", alignment_json(align))
+    o.push("crest", co.finish())
+    o.push("transients", transient_json(trans))
+    o.push("monoTones", mt.finish())
+    o.push("gainReduction", lim_json)
+    o.push("evidence", .List { items: ev_items })
+    o.push("warnings", str_list(warnings))
+    o.push("rules", master_rules_json())
+    o.push("interpretation", sval(INTERPRETATION))
+    .Ok(o.finish())
+}

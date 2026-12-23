@@ -1,0 +1,222 @@
+namespace integrity
+
+priv fn tone(n: u64, rate: u64, hz: f64, amp: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t: f64 = i.to_f64() / rate.to_f64()
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+    }
+    out
+}
+
+priv fn mono(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(1u64)
+    channels.push(samples.clone())
+    wav.Audio { rate: rate, channels: channels }
+}
+
+priv fn stereo(rate: u64, left: Vec<f32>, right: Vec<f32>) -> wav.Audio {
+    let channels: Vec<Vec<f32>> = Vec.with_capacity(2u64)
+    channels.push(left.clone())
+    channels.push(right.clone())
+    wav.Audio { rate: rate, channels: channels }
+}
+
+priv fn t_ok(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => { std.test.fail_msg("unexpected error: ${e.clone()}"); std.json.Value.Null }
+    }
+}
+
+priv fn err_t_text(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => { std.test.fail_msg("expected an error"); "" }
+    }
+}
+
+priv fn t_j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn t_field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn t_num(v: std.json.Value, key: str) -> f64 {
+    t_field(v, key).as_f64() ?? -99999.0
+}
+
+priv fn t_text(v: std.json.Value, key: str) -> str {
+    t_field(v, key).as_str() ?? ""
+}
+
+priv fn t_boolean(v: std.json.Value, key: str) -> bool {
+    t_field(v, key).as_bool() ?? false
+}
+
+priv fn t_item(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? std.json.Value.Null
+}
+
+priv fn t_list_has(v: std.json.Value, needle: str) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if (items.get(i).as_str() ?? "") == needle { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn clean_signal() -> std.json.Value {
+    t_j("{\"dc\":[0],\"rails\":[],\"railWindows\":0,\"warnings\":[],\"nonFinite\":0,\"silent\":false}")
+}
+
+priv fn ready_status() -> std.json.Value {
+    t_j("{\"revision\":\"r1\",\"audio\":\"a1\",\"completed\":[\"preflight\",\"bounce\",\"review\",\"verify\"],\"missing\":[],\"blockers\":[],\"next\":\"deliver\",\"ready\":true}")
+}
+
+test "native-inspect-rail-windows-dc-and-warning-order" {
+    let left: Vec<f32> = tone(1000u64, 1000u64, 100.0, 0.25)
+    let right: Vec<f32> = Vec.filled(1000u64, 0.0f32)
+    for i in 200..500u64 { right[i] = -0.5f32 }
+    let signal: std.json.Value = t_ok(inspect(stereo(1000u64, left, right)))
+    let dc: std.json.Value = t_field(signal, "dc")
+    assert dc.len() == 2u64
+    assert (t_item(dc, 0u64).as_f64() ?? 1.0) == 0.0
+    assert (t_item(dc, 1u64).as_f64() ?? 1.0) == -0.15
+    let rails: std.json.Value = t_field(signal, "rails")
+    assert rails.len() == 1u64
+    let rail: std.json.Value = t_item(rails, 0u64)
+    assert t_num(rail, "channel") == 1.0
+    assert t_num(rail, "fromFrame") == 200.0
+    assert t_num(rail, "untilFrame") == 500.0
+    assert t_num(signal, "railWindows") == 3.0
+    assert t_num(signal, "nonFinite") == 0.0
+    assert !t_boolean(signal, "silent")
+    let warnings: std.json.Value = t_field(signal, "warnings")
+    assert warnings.len() == 2u64
+    assert (t_item(warnings, 0u64).as_str() ?? "") == "DC offset exceeds 0.005. Inspect asymmetric processing and voice releases."
+    assert (t_item(warnings, 1u64).as_str() ?? "") == "Near-constant nonzero samples for at least 100 ms. Check feedback, held voices and envelope bounds."
+    assert signal.encode().contains("\"dc\":[0.0,-0.15]")
+}
+
+test "native-inspect-silence-empty-and-partial-windows" {
+    let zeros: std.json.Value = t_ok(inspect(mono(1000u64, Vec.filled(1000u64, 0.0f32))))
+    assert (t_item(t_field(zeros, "dc"), 0u64).as_f64() ?? 1.0) == 0.0
+    assert t_field(zeros, "rails").len() == 0u64
+    assert t_num(zeros, "railWindows") == 0.0
+    assert t_boolean(zeros, "silent")
+    let zw: std.json.Value = t_field(zeros, "warnings")
+    assert zw.len() == 1u64
+    assert t_list_has(zw, "Master is digitally silent. Confirm the render range and routing before delivery.")
+    let empty_channel: std.json.Value = t_ok(inspect(mono(1000u64, Vec.new<f32>())))
+    assert (t_item(t_field(empty_channel, "dc"), 0u64).as_f64() ?? 1.0) == 0.0
+    assert t_boolean(empty_channel, "silent")
+    assert t_field(empty_channel, "rails").len() == 0u64
+    let partial: std.json.Value = t_ok(inspect(mono(1000u64, Vec.filled(150u64, 0.5f32))))
+    assert t_num(partial, "railWindows") == 1.0
+    assert t_field(partial, "rails").len() == 1u64
+    let p_rail: std.json.Value = t_item(t_field(partial, "rails"), 0u64)
+    assert t_num(p_rail, "fromFrame") == 0.0
+    assert t_num(p_rail, "untilFrame") == 100.0
+    assert t_list_has(t_field(partial, "warnings"), "Near-constant nonzero samples for at least 100 ms. Check feedback, held voices and envelope bounds.")
+    let no_channels: Vec<Vec<f32>> = Vec.new()
+    let bad_rate: str = err_t_text(inspect(wav.Audio { rate: 0u64, channels: Vec.new() }))
+    assert bad_rate.starts_with("INVALID_AUDIO")
+    let bad_channels: str = err_t_text(inspect(wav.Audio { rate: 48000u64, channels: no_channels }))
+    assert bad_channels.starts_with("INVALID_AUDIO")
+}
+
+test "native-inspect-nonfinite-samples" {
+    let x: Vec<f32> = Vec.filled(100u64, 0.0f32)
+    x[10] = std.f32.NAN
+    x[20] = std.f32.INFINITY
+    let signal: std.json.Value = t_ok(inspect(mono(1000u64, x)))
+    assert t_num(signal, "nonFinite") == 2.0
+    assert t_num(signal, "railWindows") == 0.0
+    assert !t_boolean(signal, "silent")
+    assert t_item(t_field(signal, "dc"), 0u64).is_null()
+    assert t_list_has(t_field(signal, "warnings"), "Non-finite samples in the master cannot be delivered. Repair or re-render the source.")
+    assert !t_list_has(t_field(signal, "warnings"), "Near-constant nonzero samples for at least 100 ms. Check feedback, held voices and envelope bounds.")
+}
+
+test "native-recheck-rails-nonfinite-and-silence-block" {
+    let left: Vec<f32> = tone(1000u64, 1000u64, 100.0, 0.25)
+    let right: Vec<f32> = Vec.filled(1000u64, 0.0f32)
+    for i in 200..500u64 { right[i] = -0.5f32 }
+    let rail_signal: std.json.Value = t_ok(inspect(stereo(1000u64, left, right)))
+    let verdicts: std.json.Value = t_j("[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"},{\"check\":\"samplePeakDbfs\",\"status\":\"pass\"}]")
+    let blocked: std.json.Value = t_ok(recheck(ready_status(), rail_signal, verdicts))
+    assert !t_boolean(blocked, "ready")
+    assert t_text(blocked, "next") == "review"
+    assert t_text(blocked, "revision") == "r1"
+    assert t_field(blocked, "blockers").encode() == t_field(rail_signal, "warnings").encode()
+    assert t_num(t_field(blocked, "integrity"), "railWindows") == 3.0
+    let nf_samples: Vec<f32> = Vec.filled(100u64, 0.0f32)
+    nf_samples[5] = std.f32.NAN
+    let nf_signal: std.json.Value = t_ok(inspect(mono(1000u64, nf_samples)))
+    let nf_blocked: std.json.Value = t_ok(recheck(ready_status(), nf_signal, verdicts))
+    assert !t_boolean(nf_blocked, "ready")
+    assert t_text(nf_blocked, "next") == "review"
+    assert t_list_has(t_field(nf_blocked, "blockers"), "Non-finite samples in the master cannot be delivered. Repair or re-render the source.")
+    let silent_signal: std.json.Value = t_ok(inspect(mono(1000u64, Vec.filled(100u64, 0.0f32))))
+    let silent_blocked: std.json.Value = t_ok(recheck(ready_status(), silent_signal, verdicts))
+    assert !t_boolean(silent_blocked, "ready")
+    assert t_text(silent_blocked, "next") == "review"
+    assert t_list_has(t_field(silent_blocked, "blockers"), "Master is digitally silent. Confirm the render range and routing before delivery.")
+}
+
+test "native-recheck-not-ready-returns-status-unchanged" {
+    let status: std.json.Value = t_j("{\"revision\":\"r1\",\"missing\":[\"review\"],\"blockers\":[\"Preflight rubric rejected the score\"],\"next\":\"preflight\",\"ready\":false}")
+    let out: std.json.Value = t_ok(recheck(status, .Null, .Null))
+    assert out.encode() == status.encode()
+}
+
+test "native-recheck-verdict-gates-and-success" {
+    let clean: std.json.Value = clean_signal()
+    let no_peak: std.json.Value = t_j("[{\"check\":\"lufsMin\",\"status\":\"pass\"}]")
+    let r1: std.json.Value = t_ok(recheck(ready_status(), clean, no_peak))
+    assert !t_boolean(r1, "ready")
+    assert t_text(r1, "next") == "verify"
+    assert t_field(r1, "blockers").encode() == "[\"Verification failed on recheck\"]"
+    assert t_field(r1, "verdicts").encode() == no_peak.encode()
+    let mixed: std.json.Value = t_j("[{\"check\":\"truePeakDbtp\",\"status\":\"pass\"},{\"check\":\"lufsMin\",\"status\":\"fail\"}]")
+    let r2: std.json.Value = t_ok(recheck(ready_status(), clean, mixed))
+    assert !t_boolean(r2, "ready")
+    assert t_text(r2, "next") == "verify"
+    assert t_field(r2, "blockers").encode() == "[\"Verification failed on recheck\"]"
+    let passing: std.json.Value = t_j("[{\"check\":\"samplePeakDbfs\",\"status\":\"pass\"},{\"check\":\"lufsMax\",\"status\":\"pass\"}]")
+    let r3: std.json.Value = t_ok(recheck(ready_status(), clean, passing))
+    assert t_boolean(r3, "ready")
+    assert t_field(r3, "next") == std.json.Value.Null
+    assert t_field(r3, "verdicts").encode() == passing.encode()
+    assert t_field(r3, "blockers").len() == 0u64
+    assert t_text(r3, "revision") == "r1"
+    let dc_only: std.json.Value = t_j("{\"dc\":[0.02],\"rails\":[],\"railWindows\":0,\"warnings\":[\"DC offset exceeds 0.005. Inspect asymmetric processing and voice releases.\"],\"nonFinite\":0,\"silent\":false}")
+    let r4: std.json.Value = t_ok(recheck(ready_status(), dc_only, passing))
+    assert t_boolean(r4, "ready")
+    assert t_field(r4, "next") == std.json.Value.Null
+}
+
+test "native-recheck-input-errors" {
+    assert err_t_text(recheck(.Null, clean_signal(), t_j("[]"))).starts_with("INVALID_STATUS")
+    assert err_t_text(recheck(t_j("{\"ready\":\"yes\"}"), clean_signal(), t_j("[]"))).starts_with("INVALID_STATUS")
+    let ready: std.json.Value = ready_status()
+    assert err_t_text(recheck(ready, .Null, t_j("[]"))).starts_with("INVALID_SIGNAL")
+    let bad_rail: std.json.Value = t_j("{\"railWindows\":\"0\",\"warnings\":[]}")
+    assert err_t_text(recheck(ready, bad_rail, t_j("[]"))).starts_with("INVALID_SIGNAL")
+    let bad_warn: std.json.Value = t_j("{\"railWindows\":0,\"warnings\":[1]}")
+    assert err_t_text(recheck(ready, bad_warn, t_j("[]"))).starts_with("INVALID_SIGNAL")
+    let bad_nf: std.json.Value = t_j("{\"railWindows\":0,\"warnings\":[],\"nonFinite\":-1}")
+    assert err_t_text(recheck(ready, bad_nf, t_j("[]"))).starts_with("INVALID_SIGNAL")
+    let bad_silent: std.json.Value = t_j("{\"railWindows\":0,\"warnings\":[],\"silent\":1}")
+    assert err_t_text(recheck(ready, bad_silent, t_j("[]"))).starts_with("INVALID_SIGNAL")
+    assert err_t_text(recheck(ready, clean_signal(), t_j("{}"))).starts_with("INVALID_VERDICTS")
+    let bad_verdict: std.json.Value = t_j("[{\"check\":\"truePeakDbtp\"}]")
+    assert err_t_text(recheck(ready, clean_signal(), bad_verdict)).starts_with("INVALID_VERDICTS")
+}

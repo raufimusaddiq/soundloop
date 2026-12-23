@@ -1,0 +1,855 @@
+namespace hearing
+
+priv const WIN: u64 = 2048
+priv const HOP: u64 = 1024
+priv const MASKING_METHOD: str = "Post-fader taps. Similarity is normalized spectral overlap. Directional risk is target power below a relative threshold in ERB bands: -6 dB at the masker, -10 dB/ERB upward, -20 downward. Forward trace falls 12 dB per 50 ms; time is relative to the selection. No prior history outside selection, spatial unmasking or SPL calibration. Not proof of inaudibility."
+priv const HEARING_METHOD: str = "ERB-rate bands, power^0.23, 3 kHz upper boundary. Motion = mean normalized shape change (0..1). Coherence = peak absolute interchannel correlation within ±1 ms in sampled windows. Relative cues only; not calibrated loudness, distance or listening."
+priv const IR_METHOD: str = "Impulse only. Onset -40 dB from peak. C80 early/late energy; D50 first 50 ms fraction. T60 fitted to -5..-25 dB integrated decay (R² ≥ 0.95). Wet-only paths exclude the direct source. Null for insufficient decay evidence."
+
+priv fn absf(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn r2(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    let y = js_round(x * 100.0) / 100.0
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn r3(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    let y = js_round(x * 1000.0) / 1000.0
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn r4(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    if absf(x) >= 1e21 { return x }
+    let y = std.num.parse_f64(std.text.fmt_f64_fixed(x, 4u64)) ?? x
+    if y == 0.0 { 0.0 } else { y }
+}
+
+priv fn sv(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn nv(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+priv fn ov(x: Option<f64>) -> std.json.Value {
+    match x {
+        .Some(v) => nv(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn check_audio(audio: wav.Audio) -> Result<u64, str> {
+    if audio.rate < 1 || audio.rate > spectral.MAX_RATE {
+        return .Err("INVALID_INPUT: sample rate must be in 1..=4000000")
+    }
+    let nc = audio.channels.len()
+    if nc == 0 {
+        return .Err("INVALID_INPUT: audio must have at least one channel")
+    }
+    let n = audio.channels[0].len()
+    for c in 1..nc {
+        if audio.channels[c].len() != n {
+            return .Err("INVALID_INPUT: audio channels must have equal length")
+        }
+    }
+    for c in 0..nc {
+        for i in 0..n {
+            if !std.f32.is_finite(audio.channels[c][i]) {
+                return .Err("INVALID_INPUT: audio samples must be finite")
+            }
+        }
+    }
+    .Ok(n)
+}
+
+priv fn frame_power(channels: [Vec<f32>], start: i64, win: u64) -> Result<Vec<f64>, str> {
+    let half = win >> 1
+    let out: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let block: signal.Block = signal.Block {
+        left: Vec.filled(win, 0.0f32),
+        right: Vec.filled(win, 0.0f32),
+    }
+    let nc = channels.len()
+    let c: u64 = 0
+    while c < nc {
+        let has_right = c + 1 < nc
+        let c2 = if has_right { c + 1 } else { c }
+        let n1 = channels[c].len()
+        let n2 = channels[c2].len()
+        for j in 0..win {
+            let idx = start + j.to_i64()
+            if idx >= 0 {
+                let iu = idx.to_u64()
+                if iu < n1 { block.left[j] = channels[c][iu] } else { block.left[j] = 0.0f32 }
+                if has_right {
+                    if iu < n2 { block.right[j] = channels[c2][iu] } else { block.right[j] = 0.0f32 }
+                } else {
+                    block.right[j] = 0.0f32
+                }
+            } else {
+                block.left[j] = 0.0f32
+                block.right[j] = 0.0f32
+            }
+        }
+        let mags: Vec<f64> = match spectral.magnitudes(block, 0, win) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        for k in 0..=half {
+            let v = mags[k]
+            out[k] += v * v
+        }
+        c += 2
+    }
+    .Ok(out)
+}
+
+priv fn clone_f64(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn erb_rate(hz: f64) -> f64 {
+    21.4 * std.f64.log10(1.0 + 0.00437 * hz)
+}
+
+priv fn hz_of_rate(rate: f64) -> f64 {
+    (std.f64.pow(10.0, rate / 21.4) - 1.0) / 0.00437
+}
+
+priv struct EarBank {
+    centers: Vec<f64>,
+    bin_index: Vec<i64>,
+    bin_fraction: Vec<f64>,
+}
+
+priv fn ear_bank_new(sr: f64, win: u64) -> EarBank {
+    let max_hz = std.f64.min(20000.0, sr / 2.0)
+    let count = std.f64.ceil(erb_rate(max_hz)).to_u64() + 1
+    let centers: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count {
+        centers.push(std.f64.min(max_hz, hz_of_rate(i.to_f64())))
+    }
+    let nbins = win / 2 + 1
+    let bin_index: Vec<i64> = Vec.with_capacity(nbins)
+    let bin_fraction: Vec<f64> = Vec.with_capacity(nbins)
+    for i in 0..nbins {
+        let f = i.to_f64() * sr / win.to_f64()
+        let x = erb_rate(f)
+        let fl = std.f64.floor(x)
+        if f < 20.0 || f > max_hz {
+            bin_index.push(-1)
+        } else {
+            bin_index.push(fl.to_i64())
+        }
+        bin_fraction.push(x - fl)
+    }
+    EarBank { centers, bin_index, bin_fraction }
+}
+
+priv fn ear_excitation(bank: EarBank, power: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(bank.centers.len(), 0.0)
+    let lim = std.num.min(power.len(), bank.bin_index.len())
+    for k in 0..lim {
+        let index = bank.bin_index[k]
+        if index < 0 { continue }
+        let idx = index.to_u64()
+        let p = power[k]
+        let high = p * bank.bin_fraction[k]
+        out[idx] += p - high
+        if high != 0.0 && idx + 1 < out.len() {
+            out[idx + 1] += high
+        }
+    }
+    out
+}
+
+priv struct MaskerState {
+    previous: Vec<f64>,
+    release: f64,
+}
+
+priv struct MaskedFrame {
+    target: Vec<f64>,
+    threshold: Vec<f64>,
+    simultaneous: Vec<f64>,
+}
+
+priv fn masker_new(bank: EarBank, hop_ms: f64) -> MaskerState {
+    MaskerState {
+        previous: Vec.filled(bank.centers.len(), 0.0),
+        release: std.f64.pow(10.0, -12.0 * hop_ms / 500.0),
+    }
+}
+
+priv fn MaskerState.advance(mut m: MaskerState, bank: EarBank, active: bool, power: [f64]) -> MaskedFrame {
+    let len = m.previous.len()
+    let target: Vec<f64> = if active { ear_excitation(bank, power) } else { Vec.new() }
+    let threshold: Vec<f64> = if active { clone_f64(target) } else { Vec.filled(len, 0.0) }
+    for i in 1..len {
+        threshold[i] = std.f64.max(threshold[i], 0.1 * threshold[i - 1])
+    }
+    if len >= 2 {
+        let i: i64 = len.to_i64() - 2
+        while i >= 0 {
+            let iu = i.to_u64()
+            threshold[iu] = std.f64.max(threshold[iu], 0.01 * threshold[iu + 1])
+            i -= 1
+        }
+    }
+    let sim_factor = std.f64.pow(10.0, -0.6)
+    let simultaneous: Vec<f64> = Vec.with_capacity(len)
+    for i in 0..len {
+        simultaneous.push(threshold[i] * sim_factor)
+    }
+    for i in 0..len {
+        threshold[i] = std.f64.max(simultaneous[i], m.previous[i] * m.release)
+        m.previous[i] = threshold[i]
+    }
+    MaskedFrame { target, threshold, simultaneous }
+}
+
+priv fn ratio_db4(a: f64, b: f64) -> Option<f64> {
+    if a > 0.0 && b > 0.0 { .Some(r4(10.0 * std.f64.log10(a / b))) } else { .None }
+}
+
+priv struct EvidenceState {
+    total: f64,
+    simultaneous: f64,
+    forward: f64,
+    strongest: f64,
+    has_peak: bool,
+    peak_at_ms: f64,
+    peak_near_hz: f64,
+    peak_margin: Option<f64>,
+}
+
+priv fn evidence_new() -> EvidenceState {
+    EvidenceState {
+        total: 0.0, simultaneous: 0.0, forward: 0.0, strongest: 0.0,
+        has_peak: false, peak_at_ms: 0.0, peak_near_hz: 0.0, peak_margin: .None,
+    }
+}
+
+priv fn EvidenceState.add(mut e: EvidenceState, target: [f64], masker: MaskedFrame, bank: EarBank, at_ms: f64) {
+    if target.len() == 0 { return }
+    for i in 0..target.len() {
+        let power = target[i]
+        e.total += power
+        if power == 0.0 || power > masker.threshold[i] { continue }
+        if power <= masker.simultaneous[i] { e.simultaneous += power } else { e.forward += power }
+        if power > e.strongest {
+            e.strongest = power
+            e.has_peak = true
+            e.peak_at_ms = r4(at_ms)
+            e.peak_near_hz = r4(bank.centers[i])
+            e.peak_margin = ratio_db4(power, masker.threshold[i])
+        }
+    }
+}
+
+priv fn EvidenceState.at_risk(e: EvidenceState) -> Option<f64> {
+    if e.total > 0.0 { .Some(r4((e.simultaneous + e.forward) / e.total)) } else { .None }
+}
+
+priv fn EvidenceState.report(e: EvidenceState) -> std.json.Value {
+    let at_risk = e.at_risk()
+    let sim: Option<f64> = if e.total > 0.0 { .Some(r4(e.simultaneous / e.total)) } else { .None }
+    let fwd: Option<f64> = if e.total > 0.0 { .Some(r4(e.forward / e.total)) } else { .None }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("atRiskShare", ov(at_risk))
+    o.push("simultaneousShare", ov(sim))
+    o.push("forwardOnlyShare", ov(fwd))
+    let show_peak = match at_risk {
+        .Some(v) => v != 0.0,
+        .None => false,
+    }
+    if show_peak {
+        let po: std.json.ObjectBuilder = std.json.object()
+        po.push("atMs", nv(e.peak_at_ms))
+        po.push("nearHz", nv(e.peak_near_hz))
+        po.push("marginDb", ov(e.peak_margin))
+        o.push("strongest", po.finish())
+    } else {
+        o.push("strongest", std.json.Value.Null)
+    }
+    o.finish()
+}
+
+priv struct RuleEvidence {
+    rule: str,
+    metric: str,
+    value: Option<f64>,
+    comparison: str,
+    threshold: f64,
+    unit: str,
+    status: str,
+    reason: str,
+    check: str,
+}
+
+priv fn rule_def(id: str) -> RuleEvidence {
+    if id == "masking.directional" {
+        RuleEvidence {
+            rule: id.clone(), metric: "atRiskShare", value: .None, comparison: ">=", threshold: 0.25,
+            unit: "share", status: "unknown",
+            reason: "At least a quarter of the target's ERB-band energy sits below the estimated masked threshold of the other part.",
+            check: "Check the more exposed part with contribution; consider register, timing or spectral separation.",
+        }
+    } else {
+        RuleEvidence {
+            rule: id.clone(), metric: "similarity", value: .None, comparison: ">=", threshold: 0.35,
+            unit: "0..1", status: "unknown",
+            reason: "Normalized spectral overlap while both parts sound is high.",
+            check: "Check separation by ear; overlap is not proof of masking.",
+        }
+    }
+}
+
+priv fn judge_rule(id: str, value: Option<f64>) -> RuleEvidence {
+    let base = rule_def(id)
+    let raw: Option<f64> = match value {
+        .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+        .None => .None,
+    }
+    let rounded: Option<f64> = match raw {
+        .Some(x) => .Some(r3(x)),
+        .None => .None,
+    }
+    let status: str = match raw {
+        .Some(x) => if x >= base.threshold { "warn" } else { "pass" },
+        .None => "unknown",
+    }
+    RuleEvidence {
+        rule: base.rule, metric: base.metric, value: rounded, comparison: base.comparison,
+        threshold: base.threshold, unit: base.unit, status, reason: base.reason, check: base.check,
+    }
+}
+
+priv fn rule_evidence_json(e: RuleEvidence) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("rule", sv(e.rule))
+    o.push("metric", sv(e.metric))
+    o.push("value", ov(e.value))
+    o.push("comparison", sv(e.comparison))
+    o.push("threshold", nv(e.threshold))
+    o.push("unit", sv(e.unit))
+    o.push("status", sv(e.status))
+    o.push("reason", sv(e.reason))
+    o.push("check", sv(e.check))
+    o.finish()
+}
+
+priv fn rule_disclosure(id: str) -> std.json.Value {
+    let r = rule_def(id)
+    let tools: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tools.push(sv("masking"))
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", sv(r.rule))
+    o.push("tools", std.json.Value.List { items: tools })
+    o.push("metric", sv(r.metric))
+    o.push("unit", sv(r.unit))
+    o.push("comparison", sv(r.comparison))
+    o.push("threshold", nv(r.threshold))
+    o.push("reason", sv(r.reason))
+    o.push("check", sv(r.check))
+    o.finish()
+}
+
+priv fn rules_disclosure() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(rule_disclosure("masking.directional"))
+    items.push(rule_disclosure("masking.similarity"))
+    std.json.Value.List { items }
+}
+
+priv fn spatial_frames(channels: [Vec<f32>], sr: u64) -> std.json.Value {
+    if channels.len() != 2 { return std.json.Value.Null }
+    let n = channels[0].len()
+    let sr_f = sr.to_f64()
+    let width_raw = js_round(sr_f * 0.08)
+    let width = std.num.min(n, width_raw.to_u64())
+    let lag_raw = js_round(sr_f * 0.001)
+    let lag = std.num.min(lag_raw.to_u64(), width / 8)
+    if lag == 0 || width < 16 { return std.json.Value.Null }
+    let frames = std.num.min(32, std.num.max(1, n / width))
+    let den = std.num.max(1, frames - 1)
+    let coherence = 0.0
+    let weight = 0.0
+    let lag_total = 0.0
+    let inverse = 0.0
+    let used: u64 = 0
+    for f in 0..frames {
+        let start = js_round(f.to_f64() * (n - width).to_f64() / den.to_f64()).to_u64()
+        let best = 0.0
+        let best_lag: i64 = 0
+        let energy = 0.0
+        let k: i64 = -(lag.to_i64())
+        while k <= lag.to_i64() {
+            let xy = 0.0
+            let xx = 0.0
+            let yy = 0.0
+            for i in (start + lag)..(start + width - lag) {
+                let x = channels[0][i].to_f64()
+                let yi = (i.to_i64() + k).to_u64()
+                let y = channels[1][yi].to_f64()
+                xy += x * y
+                xx += x * x
+                yy += y * y
+            }
+            if k == 0 && xx != 0.0 && yy != 0.0 { energy = xx + yy }
+            let r = if xx != 0.0 && yy != 0.0 { xy / std.f64.sqrt(xx * yy) } else { 0.0 }
+            let ar = absf(r)
+            let ab = absf(best)
+            let ak = absf(k.to_f64())
+            let abest = absf(best_lag.to_f64())
+            if ar > ab + 1e-9 || (absf(ar - ab) <= 1e-9 && ak < abest) {
+                best = r
+                best_lag = k
+            }
+            k += 1
+        }
+        if energy <= width.to_f64() * 1e-9 { continue }
+        used += 1
+        weight += energy
+        coherence += absf(best) * energy
+        lag_total += absf(best_lag.to_f64()) * energy
+        if best < 0.0 { inverse += energy }
+    }
+    if weight <= 0.0 { return std.json.Value.Null }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("coherence", nv(r4(coherence / weight)))
+    o.push("meanAbsoluteLagMs", nv(r4(lag_total * 1000.0 / (weight * sr_f))))
+    o.push("invertedShare", nv(r4(inverse / weight)))
+    o.push("windows", std.json.Value.from_u64(used))
+    o.finish()
+}
+
+pub fn impulse_response(audio: wav.Audio) -> Result<std.json.Value, str> {
+    let n: u64 = match check_audio(audio) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if n == 0 { return .Ok(std.json.Value.Null) }
+    let energy: Vec<f64> = Vec.filled(n, 0.0)
+    let peak = 0.0
+    for c in 0..audio.channels.len() {
+        for i in 0..n {
+            let v = audio.channels[c][i].to_f64()
+            energy[i] += v * v
+            if energy[i] > peak { peak = energy[i] }
+        }
+    }
+    if peak <= 0.0 { return .Ok(std.json.Value.Null) }
+    let sr_f = audio.rate.to_f64()
+    let threshold = peak * 1e-4
+    let onset: u64 = loop (i: u64 = 0) {
+        if energy[i] >= threshold { break i }
+        if i + 1 >= n { break n }
+        continue(i + 1)
+    }
+    if onset >= n { return .Ok(std.json.Value.Null) }
+    let early_end = onset + js_round(sr_f * 0.08).to_u64()
+    let sum = 0.0
+    let moment = 0.0
+    let early = 0.0
+    let first50 = 0.0
+    let idx: i64 = n.to_i64() - 1
+    while idx >= onset.to_i64() {
+        let i = idx.to_u64()
+        let e = energy[i]
+        sum += e
+        moment += (i - onset).to_f64() * e
+        if i < early_end { early += e }
+        if (i - onset).to_f64() < sr_f * 0.05 { first50 += e }
+        energy[i] = sum
+        idx -= 1
+    }
+    let a = crosses_decay(energy, onset, sum, -5.0)
+    let b = crosses_decay(energy, onset, sum, -25.0)
+    let tail_off = js_round(sr_f * 0.01).to_u64()
+    let tail_idx = if tail_off >= n { onset } else { std.num.max(onset, n - tail_off) }
+    let tail_ok = if tail_off == 0 || tail_idx >= n {
+        false
+    } else {
+        energy[tail_idx] < sum * 1e-4
+    }
+    let fit: Option<f64> = .None
+    let t60: Option<f64> = .None
+    if a >= 0 && (b - a).to_f64() >= sr_f * 0.01 && tail_ok {
+        let af = a.to_u64()
+        let bf = b.to_u64()
+        let mean = (a.to_f64() + b.to_f64() - 1.0) / 2.0
+        let xx = 0.0
+        let yy = 0.0
+        let xy = 0.0
+        let y_sum = 0.0
+        let i = af
+        while i < bf {
+            let x = (i.to_f64() - mean) / sr_f
+            let y = 10.0 * std.f64.log10(energy[i] / sum)
+            xx += x * x
+            yy += y * y
+            xy += x * y
+            y_sum += y
+            i += 1
+        }
+        let nseg = (bf - af).to_f64()
+        let variance = yy - y_sum * y_sum / nseg
+        if xx > 0.0 && variance > 1e-8 && xy < 0.0 {
+            let fval = r4(std.f64.min(1.0, xy * xy / (xx * variance)))
+            fit = .Some(fval)
+            if fval >= 0.95 { t60 = .Some(r4(-60.0 * xx / xy)) }
+        }
+    }
+    let clarity: Option<f64> = if early_end < n { ratio_db4(early, sum - early) } else { .None }
+    let definition: Option<f64> = if (n - onset).to_f64() >= sr_f * 0.05 {
+        .Some(r4(first50 / sum))
+    } else {
+        .None
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("firstArrivalMs", nv(r4(onset.to_f64() * 1000.0 / sr_f)))
+    o.push("centerTimeMs", nv(r4(moment * 1000.0 / (sum * sr_f))))
+    o.push("clarityC80Db", ov(clarity))
+    o.push("definitionD50", ov(definition))
+    o.push("estimatedT60Seconds", ov(t60))
+    o.push("decayFitR2", ov(fit))
+    o.push("method", sv(IR_METHOD))
+    .Ok(o.finish())
+}
+
+priv fn crosses_decay(energy: [f64], onset: u64, sum: f64, db: f64) -> i64 {
+    let limit = sum * std.f64.pow(10.0, db / 10.0)
+    for i in onset..energy.len() {
+        if energy[i] <= limit { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn hearing(audio: wav.Audio) -> Result<std.json.Value, str> {
+    let n: u64 = match check_audio(audio) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let sr_f = audio.rate.to_f64()
+    let bank = ear_bank_new(sr_f, WIN)
+    let nch = audio.channels.len()
+    let center = 0.0
+    let spread = 0.0
+    let high = 0.0
+    let movement = 0.0
+    let transitions: u64 = 0
+    let frames: u64 = 0
+    let has_previous = false
+    let previous: Vec<f64> = Vec.filled(bank.centers.len(), 0.0)
+    let at: u64 = 0
+    while at < n {
+        let start: i64 = at.to_i64() - HOP.to_i64()
+        let power: Vec<f64> = match frame_power(audio.channels, start, WIN) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let bands: Vec<f64> = ear_excitation(bank, power)
+        let energy = 0.0
+        for i in 0..bands.len() { energy += bands[i] }
+        if energy < 1e-8 * WIN.to_f64() * WIN.to_f64() * 0.1875 * nch.to_f64() {
+            has_previous = false
+            at += HOP
+            continue
+        }
+        let sum = 0.0
+        let mean = 0.0
+        for i in 0..bands.len() {
+            if bands[i] < energy * 1e-6 {
+                bands[i] = 0.0
+            } else {
+                bands[i] = std.f64.pow(bands[i], 0.23)
+            }
+            sum += bands[i]
+            mean += i.to_f64() * bands[i]
+        }
+        mean = mean / sum
+        let variance = 0.0
+        for i in 0..bands.len() {
+            bands[i] = bands[i] / sum
+            let d = i.to_f64() - mean
+            variance += bands[i] * d * d
+            if bank.centers[i] >= 3000.0 { high += bands[i] }
+            if has_previous { movement += absf(bands[i] - previous[i]) / 2.0 }
+        }
+        if has_previous { transitions += 1 }
+        previous = bands
+        has_previous = true
+        center += mean
+        spread += std.f64.sqrt(variance)
+        frames += 1
+        at += HOP
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("kind", sv("estimate"))
+    o.push("activeFrames", std.json.Value.from_u64(frames))
+    if frames > 0 {
+        let ff = frames.to_f64()
+        let t: std.json.ObjectBuilder = std.json.object()
+        t.push("centerErb", nv(r4(center / ff)))
+        t.push("spreadErb", nv(r4(spread / ff)))
+        t.push("upperExcitationShare", nv(r4(high / ff)))
+        if transitions > 0 {
+            t.push("motion", nv(r4(movement / transitions.to_f64())))
+        } else {
+            t.push("motion", std.json.Value.Null)
+        }
+        o.push("timbre", t.finish())
+    } else {
+        o.push("timbre", std.json.Value.Null)
+    }
+    o.push("spatial", spatial_frames(audio.channels, audio.rate))
+    o.push("method", sv(HEARING_METHOD))
+    .Ok(o.finish())
+}
+
+@derive(Copy)
+priv struct BandPower {
+    power_a: f64,
+    power_b: f64,
+    shared: f64,
+}
+
+priv struct Pair {
+    order: u64,
+    a: str,
+    b: str,
+    i: u64,
+    j: u64,
+    together: u64,
+    overlap: f64,
+    bands: Vec<BandPower>,
+    a_by_b: EvidenceState,
+    b_by_a: EvidenceState,
+    similarity: Option<f64>,
+}
+
+priv fn pair_json(p: Pair, edges: [f64], sr_f: f64) -> std.json.Value {
+    let similarity = p.similarity
+    let index: u64 = 0
+    for k in 1..p.bands.len() {
+        if p.bands[k].shared > p.bands[index].shared { index = k }
+    }
+    let strongest = p.bands[index]
+    let shared_hz: std.json.Value = if strongest.shared > 0.0 {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        items.push(nv(edges[index]))
+        items.push(nv(edges[index + 1]))
+        std.json.Value.List { items }
+    } else {
+        std.json.Value.Null
+    }
+    let b_minus_a: Option<f64> = if strongest.shared > 0.0 && strongest.power_a > 0.0 && strongest.power_b > 0.0 {
+        .Some(r2(10.0 * std.f64.log10(strongest.power_b / strongest.power_a)))
+    } else {
+        .None
+    }
+    let a_mask = p.a_by_b.report()
+    let b_mask = p.b_by_a.report()
+    let a_risk = p.a_by_b.at_risk()
+    let b_risk = p.b_by_a.at_risk()
+    let directional_value: Option<f64> = match a_risk {
+        .Some(av) => match b_risk {
+            .Some(bv) => .Some(std.f64.max(av, bv)),
+            .None => .Some(av),
+        },
+        .None => b_risk,
+    }
+    let directional = judge_rule("masking.directional", directional_value)
+    let overlap_rule = judge_rule("masking.similarity", similarity)
+    let flag: str = if directional.status == "warn" {
+        "Check the more exposed part with contribution"
+    } else if overlap_rule.status == "warn" {
+        "Check separation by ear"
+    } else {
+        ""
+    }
+    let evidence_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    evidence_items.push(rule_evidence_json(directional))
+    evidence_items.push(rule_evidence_json(overlap_rule))
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("a", sv(p.a))
+    o.push("b", sv(p.b))
+    o.push("simultaneousMs", nv(r2(p.together.to_f64() * 1000.0 / sr_f)))
+    o.push("similarity", ov(similarity))
+    o.push("sharedBandHz", shared_hz)
+    o.push("bMinusADb", ov(b_minus_a))
+    o.push("aMaskedByB", a_mask)
+    o.push("bMaskedByA", b_mask)
+    if flag.len() > 0 { o.push("flag", sv(flag)) } else { o.push("flag", std.json.Value.Null) }
+    o.push("evidence", std.json.Value.List { items: evidence_items })
+    o.finish()
+}
+
+pub fn masking(taps: Vec<wav.Audio>, ids: Vec<str>) -> Result<std.json.Value, str> {
+    if taps.len() != ids.len() {
+        return .Err("INVALID_INPUT: taps and ids must have equal length")
+    }
+    if taps.len() < 2 {
+        return .Err("INVALID_INPUT: masking requires at least two taps")
+    }
+    for i in 0..ids.len() {
+        if ids[i].len() == 0 {
+            return .Err("INVALID_INPUT: tap ids must be non-empty")
+        }
+        for j in (i + 1)..ids.len() {
+            if ids[i] == ids[j] {
+                return .Err("INVALID_INPUT: tap ids must be unique")
+            }
+        }
+    }
+    let frame_counts: Vec<u64> = Vec.with_capacity(taps.len())
+    for ti in 0..taps.len() {
+        let n: u64 = match check_audio(taps[ti]) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        frame_counts.push(n)
+    }
+    let count = frame_counts[0]
+    let sr = taps[0].rate
+    for ti in 1..taps.len() {
+        if taps[ti].rate != sr {
+            return .Err("INVALID_INPUT: masking taps must share a sample rate")
+        }
+        if frame_counts[ti] != count {
+            return .Err("INVALID_INPUT: masking taps must have equal length")
+        }
+    }
+    let sr_f = sr.to_f64()
+    let bank = ear_bank_new(sr_f, WIN)
+    let hop_ms = HOP.to_f64() * 1000.0 / sr_f
+    let maskers: Vec<MaskerState> = Vec.with_capacity(taps.len())
+    for _ in 0..taps.len() {
+        maskers.push(masker_new(bank, hop_ms))
+    }
+    let half_rate = sr_f / 2.0
+    let edges: Vec<f64> = Vec.new()
+    edges.push(0.0)
+    let candidates: [f64; 4] = [120.0, 500.0, 2500.0, 6000.0]
+    for k in 0..4 {
+        if candidates[k] < half_rate { edges.push(candidates[k]) }
+    }
+    edges.push(half_rate)
+    let band_count = edges.len() - 1
+    let band_of: Vec<u64> = Vec.with_capacity(WIN / 2 + 1)
+    for bin in 0..=(WIN / 2) {
+        let freq = bin.to_f64() * sr_f / WIN.to_f64()
+        let c: u64 = 0
+        for k in 1..(edges.len() - 1) {
+            if freq >= edges[k] { c += 1 }
+        }
+        band_of.push(c)
+    }
+    let pairs: Vec<Pair> = Vec.new()
+    for i in 0..taps.len() {
+        for j in (i + 1)..taps.len() {
+            let bands: Vec<BandPower> = Vec.with_capacity(band_count)
+            for _ in 0..band_count {
+                bands.push(BandPower { power_a: 0.0, power_b: 0.0, shared: 0.0 })
+            }
+            let order = pairs.len()
+            pairs.push(Pair {
+                order, a: ids[i].clone(), b: ids[j].clone(), i, j,
+                together: 0, overlap: 0.0, bands,
+                a_by_b: evidence_new(), b_by_a: evidence_new(), similarity: .None,
+            })
+        }
+    }
+    let start: i64 = -(HOP.to_i64())
+    let count_i = count.to_i64()
+    let win_f = WIN.to_f64()
+    let gate = 1e-6 * win_f * win_f * 0.375
+    while start < count_i {
+        let spectra_power: Vec<Vec<f64>> = Vec.with_capacity(taps.len())
+        let spectra_total: Vec<f64> = Vec.with_capacity(taps.len())
+        let spectra_active: Vec<bool> = Vec.with_capacity(taps.len())
+        for ti in 0..taps.len() {
+            let p: Vec<f64> = match frame_power(taps[ti].channels, start, WIN) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let total = 0.0
+            for k in 0..p.len() { total += p[k] }
+            spectra_power.push(p)
+            spectra_total.push(total)
+            spectra_active.push(total > gate)
+        }
+        let auditory: Vec<MaskedFrame> = Vec.with_capacity(taps.len())
+        for ti in 0..taps.len() {
+            let frame = maskers[ti].advance(bank, spectra_active[ti], spectra_power[ti])
+            auditory.push(frame)
+        }
+        let center_ms = (start + HOP.to_i64()).to_f64() * 1000.0 / sr_f
+        for pi in 0..pairs.len() {
+            let ia = pairs[pi].i
+            let ib = pairs[pi].j
+            if start + HOP.to_i64() < count_i {
+                pairs[pi].a_by_b.add(auditory[ia].target, auditory[ib], bank, center_ms)
+                pairs[pi].b_by_a.add(auditory[ib].target, auditory[ia], bank, center_ms)
+            }
+            if start < 0 { continue }
+            if !spectra_active[ia] || !spectra_active[ib] { continue }
+            let weight = std.num.min(HOP, count - start.to_u64())
+            pairs[pi].together += weight
+            let xt = spectra_total[ia]
+            let yt = spectra_total[ib]
+            let overlap = 0.0
+            for k in 0..(WIN / 2 + 1) {
+                let pa = spectra_power[ia][k]
+                let pb = spectra_power[ib][k]
+                let bi = band_of[k]
+                overlap += std.f64.min(pa / xt, pb / yt)
+                let bp: BandPower = pairs[pi].bands[bi]
+                bp.power_a += pa
+                bp.power_b += pb
+                bp.shared += std.f64.min(pa, pb)
+                pairs[pi].bands[bi] = bp
+            }
+            pairs[pi].overlap += overlap * weight.to_f64()
+        }
+        start += HOP.to_i64()
+    }
+    for pi in 0..pairs.len() {
+        if pairs[pi].together > 0 {
+            pairs[pi].similarity = .Some(r2(pairs[pi].overlap / pairs[pi].together.to_f64()))
+        }
+    }
+    pairs.sort_by({ (x: Pair, y: Pair) -> std.Ordering =>
+        let xv = match x.similarity { .Some(v) => v, .None => -1.0 }
+        let yv = match y.similarity { .Some(v) => v, .None => -1.0 }
+        if yv > xv { std.Ordering.Greater }
+        else if yv < xv { std.Ordering.Less }
+        else if x.order < y.order { std.Ordering.Less }
+        else if x.order > y.order { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let pair_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for pi in 0..pairs.len() {
+        pair_items.push(pair_json(pairs[pi], edges, sr_f))
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("kind", sv("estimate"))
+    o.push("pairs", std.json.Value.List { items: pair_items })
+    o.push("rules", rules_disclosure())
+    o.push("method", sv(MASKING_METHOD))
+    .Ok(o.finish())
+}
