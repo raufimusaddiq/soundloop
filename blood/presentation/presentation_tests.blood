@@ -1,0 +1,36 @@
+namespace presentation
+
+test "native-presentation-reopens-project-and-exports-verified-files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let project = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?.at(5)?
+        let .Ok(revision) = store.create(home, "test", project.get("score")?) else { assert false; return }
+        let dir = "$home/sessions/test"
+        let args = std.json.Value.parse(r#"{"session":"test","title":"Music & sounds"}"#)?
+        let result = match dawproject(home, args) {
+            .Ok(data) => data,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert result.get("verification")?.get("valid")?.as_bool() == .Some(true)
+        let archive = std.sys.Fs.read(std.path.join(dir, text(result, "name")))?
+        assert text(result, "id") == identity.digest(archive.view_of())
+        let samples: Vec<f32> = Vec.filled(1000, 0.0f32)
+        let .Ok(encoded) = wav.encode(wav.Audio { rate: 48000, channels: [samples] }, "float32") else { assert false; return }
+        let .Ok(file) = libraries.publish(dir, encoded.view_of(), "wav") else { assert false; return }
+        let audio = text(file, "id")
+        let req = std.json.Value.parse("{\"session\":\"test\",\"audio\":\"$audio\"}")?
+        let png: Vec<u8> = []
+        let info = match sheet(home, req, mut png) {
+            .Ok(value) => value,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert text(info, "revision") == revision
+        assert info.get("waveform")?.get("frames")?.as_u64() == .Some(1000)
+        assert png.len() > 8 && png[0] == 137
+        assert text(info.get("png")?, "id") == identity.digest(png.view_of())
+        assert sheet(home, args, mut png).is_err()
+        assert png.is_empty()
+    }
+}

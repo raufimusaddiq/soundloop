@@ -7,13 +7,32 @@ priv fn builtin(name: str) -> bool {
     }
 }
 
-priv fn accepts(name: str) -> bool {
-    builtin(name) || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
+priv struct Studio {
+    blocks: cache.BlockCache
+    image: Vec<u8>
 }
 
-priv fn dispatch(home: str, name: str, args: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+priv fn new_runtime() -> Studio {
+    Studio { blocks: cache.BlockCache.default(), image: [] }
+}
+
+priv fn accepts(name: str) -> bool {
+    builtin(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
+}
+
+priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+    runtime.image.clear()
+    if name == "sheet" || name == "dawproject" {
+        let result = if name == "sheet" {
+            presentation.sheet(home, args, mut runtime.image)
+        } else { presentation.dawproject(home, args) }
+        return match result {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
     if cataloghost.handles(name) {
-        return match cataloghost.call(home, name, args, .Null, blocks) {
+        return match cataloghost.call(home, name, args, .Null, runtime.blocks) {
             .Ok(value) => .Ok(value),
             .Err(reason) => .Err(errors.project(reason, "")),
         }
@@ -54,14 +73,23 @@ priv fn root(cwd: str, configured: str) -> str {
 }
 
 priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
-    let blocks: cache.BlockCache = cache.BlockCache.default()
+    let state: std.sync.Shared<std.sync.Mutex<Studio>> = std.sync.Shared.new_mutex<Studio>(new_runtime())
+    fn attachment() -> entry.Attachment {
+        state.with_mutex(|mut current: Studio| -> entry.Attachment {
+            if current.image.is_empty() { return .None }
+            .Image { bytes: std.mem.replace<Vec<u8>>(mut current.image, []) }
+        })
+    }
     fn enabled(name: str) -> bool { accepts(name) }
     fn home() -> str { root(std.sys.Fs.resolve(".") ?? "", std.sys.Env.var("SOUNDLOOP_HOME") ?? "") }
     fn call(name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> {
         let cwd = std.sys.Fs.resolve(".") ?? ""
         if cwd.is_empty() { return .Err(errors.project("IO_ERROR: Cannot resolve the current directory", "")) }
         let home = root(cwd, std.sys.Env.var("SOUNDLOOP_HOME") ?? "")
-        match dispatch(home, name, args, blocks) {
+        let outcome = state.with_mutex(|mut current: Studio| -> Result<std.json.Value, std.json.Value> {
+            dispatch(home, name, args, mut current)
+        })
+        match outcome {
             .Ok(result) => .Ok(result),
             .Err(error) => .Err(safe_error(error, home, cwd)),
         }

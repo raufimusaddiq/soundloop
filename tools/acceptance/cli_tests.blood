@@ -1,13 +1,17 @@
 namespace acceptance
 
-priv fn command(home: str, args: Vec<str>, stdin: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+priv fn invocation(home: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let program = std.sys.Env.var("SOUNDLOOP_BIN") ?? "../../artifacts/soundloop-blood"
     let cmd = std.sys.command(std.sys.Fs.resolve(program)?)
     cmd.cwd = home.clone()
     cmd.env = .Some(["SOUNDLOOP_HOME=$home", "HOME=$home", "TMPDIR=$home", "PATH="])
     cmd.timeout_ns = 15_000_000_000
     for arg in args { std.sys.arg(mut cmd, arg) }
-    let child = std.sys.spawn_stdin(cmd)?
+    cmd
+}
+
+priv fn command(home: str, args: Vec<str>, stdin: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(invocation(home, args)?)?
     if !stdin.is_empty() {
         try { child.write_all(stdin)? } catch {
             std.sys.IoError { kind, path } => {
@@ -530,5 +534,58 @@ test "native-mcp-script-retry-conflict-and-cli-reattach" {
         assert read.get("score")?.get("bpm")?.as_u64() == .Some(129)
         assert replies[0].get("structuredContent")?.get("revision")? == read.get("revision")?
         assert replies[3].get("structuredContent")? == read
+    }
+}
+
+test "native-generated-sample-sheet-and-dawproject" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let created = run(home, ["create"])?
+        let session = created.get("session")?.encode()
+        let base = created.get("revision")?.encode()
+        let source = "return [0,0.5,-0.5,0]"
+        let request = "{\"session\":$session,\"base\":$base,\"requestId\":\"g\",\"kind\":\"oneshot\",\"source\":${std.json.encode(source)}}"
+        let generated = run(home, ["generate", request.clone()])?
+        assert generated == run(home, ["generate", request])?
+        let audio = generated.get("asset")?
+        assert audio == generated.get("digest")?
+        assert generated.get("meta")?.get("sourceDigest")?.as_str() == .Some(std.enc.hex_32(std.crypto.sha256(source)))
+        let args = "{\"session\":$session,\"audio\":${audio.encode()}}"
+        let sheet = run(home, ["sheet", args.clone()])?
+        assert sheet.get("waveform")?.get("frames")?.as_u64() == .Some(4)
+        assert sheet.get("audio")? == audio
+        assert sheet.get("revision")? == generated.get("revision")?
+        let png = sheet.get("png")?
+        let raw = std.sys.run_bytes(invocation(home, ["sheet", args.clone(), "--stdout"])?, 8_388_608)?
+        assert raw.status == std.sys.Exit.Code { code: 0 }
+        assert raw.stderr.is_empty() && !raw.truncated && !raw.timed_out
+        assert raw.stdout.len() > 8 && raw.stdout[0] == 137
+        assert png.get("id")?.as_str() == .Some(std.enc.hex_32(std.crypto.sha256(raw.stdout.view_of())))
+        let requests = packet(1, "sheet", args)
+        requests.push(packet(2, "sheet", "{\"textOnly\":true,${args[1..args.len()]}"))
+        let output = command(home, ["mcp"], requests)?
+        assert output.stderr.is_empty() && output.status == std.sys.Exit.Code { code: 0 }
+        let lines = output.stdout.trim().lines()
+        assert lines.len() == 2
+        let full = std.json.Value.parse(lines[0])?.get("result")?
+        let text = std.json.Value.parse(lines[1])?.get("result")?
+        assert full.get("structuredContent")?.get("png")? == png
+        assert text.get("structuredContent")?.get("png")? == png
+        assert text.get("content")?.len() == 1
+        let image = full.get("content")?.at(1)?
+        assert image.get("type")?.as_str() == .Some("image")
+        assert image.get("mimeType")?.as_str() == .Some("image/png")
+        let decoded = std.enc.base64_decode_vec(image.get("data")?.as_str() ?? "", .Standard)?
+        assert decoded == raw.stdout
+        let result = run(home, ["dawproject", "{\"session\":$session,\"title\":\"Test & Track\"}"])?
+        assert result.get("verification")?.get("valid")?.as_bool() == .Some(true)
+        assert result.get("revision")? == generated.get("revision")?
+        let id = created.get("session")?.as_str() ?? ""
+        let path = std.path.join("$home/sessions/$id", result.get("name")?.as_str() ?? "")
+        let zip = std.sys.Fs.read(path)?
+        assert zip.len() > 4 && zip[0] == 80 && zip[1] == 75
+        assert std.enc.hex_32(std.crypto.sha256(zip.view_of())) == (result.get("id")?.as_str() ?? "")
     }
 }
