@@ -423,23 +423,43 @@ test "native-conformance-projects-changes" {
         }
     }
 }
+test "native-parse-all-26-dsp-patches" {
+    provide { std.sys.SystemFs } {
+        let patches = jlist(fixture("dsp")?, "patches")
+        assert patches.len() == 26
+        assert jstr(patches[0], "name") == "808"
+        assert jstr(patches[25], "name") == "wavefold_bass"
+        for patch in patches {
+            let name = jstr(patch, "name")
+            let source = catalog.patch_source(name) ?? ""
+            check_eq("patch sourceHash $name", identity.digest(source), jstr(patch, "sourceHash"))
+            let program = ok_val(dsp.parse(source), name)
+            assert jstr(program, "type") == "Program"
+            assert jstr(program, "sourceType") == "script"
+            assert program.get("end")?.as_u64().is_some()
+            let start = program.get("loc")?.get("start")?
+            assert start.get("line")?.as_u64() == .Some(1)
+            assert start.get("column")?.as_u64() == .Some(0)
+            let body = jlist(program, "body")
+            assert body.len() >= 2
+            assert jstr(body[0], "type") == "VariableDeclaration"
+            assert jstr(body[0], "kind") == "const"
+            let found = for statement in body {
+                if jstr(statement, "type") == "FunctionDeclaration" {
+                    let entry = jstr(jget(statement, "id"), "name")
+                    if entry == "voice" || entry == "process" { break true }
+                }
+            } else { false }
+            assert found
+        }
+    }
+}
+
 test "native-conformance-dsp-fixture" {
     provide { std.sys.SystemFs } {
         let root = fixture("dsp")?
         let patches = jlist(root, "patches")
         assert patches.len() == 26
-        for i in 0..patches.len() {
-            let p = item_at(patches, i)
-            let name = jstr(p, "name")
-            let source = match catalog.patch_source(name) {
-                .Some(s) => s,
-                .None => {
-                    std.test.fail_msg("missing patch source ${name}")
-                    ""
-                }
-            }
-            check_eq("patch sourceHash ${name}", identity.digest(source), jstr(p, "sourceHash"))
-        }
         let listed = ok_val(catalog.query("patches", parse_ok("{}")), "patch list")
         let listed_items = list_items(listed)
         assert listed_items.len() == 26
