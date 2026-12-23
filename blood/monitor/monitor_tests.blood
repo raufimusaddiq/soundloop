@@ -359,3 +359,138 @@ test "native-wav-load-format-rate-and-channels" {
         assert atv(field(val(e.handle_line("{\"cmd\":\"status\"}")), "slots"), 4u64).as_i64() == .Some(4)
     }
 }
+
+priv fn wav_bytes(fmt: u16, ch: u16, rate: u32, bits: u16, data_size: u32, payload: Vec<u8>, trailing: Vec<u8>) -> Vec<u8> {
+    let step: u32 = ch.to_u32() * (bits.to_u32() / 8u32)
+    let b: Vec<u8> = Vec.with_capacity<u8>(44u64 + payload.len() + trailing.len())
+    push_ascii(mut b, "RIFF")
+    b.push_u32_le((36u64 + payload.len() + trailing.len()).to_u32())
+    push_ascii(mut b, "WAVE")
+    push_ascii(mut b, "fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(fmt)
+    b.push_u16_le(ch)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * step)
+    b.push_u16_le(step.to_u16())
+    b.push_u16_le(bits)
+    push_ascii(mut b, "data")
+    b.push_u32_le(data_size)
+    for x in payload.view_of() { b.push_byte(x) }
+    for x in trailing.view_of() { b.push_byte(x) }
+    b
+}
+
+priv fn wav_chunks(chunks: Vec<u8>) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(12u64 + chunks.len())
+    push_ascii(mut b, "RIFF")
+    b.push_u32_le((4u64 + chunks.len()).to_u32())
+    push_ascii(mut b, "WAVE")
+    for x in chunks.view_of() { b.push_byte(x) }
+    b
+}
+
+priv fn vbytes(xs: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(xs.len())
+    for x in xs { b.push_byte(x) }
+    b
+}
+
+priv fn pcm16_frames(frames: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(frames * 4u64)
+    for _ in 0..frames {
+        p.push_u16_le(0x4000u16)
+        p.push_u16_le(0xc000u16)
+    }
+    p
+}
+
+priv fn wav_tail(path: str, tag: u16, ch: u16, rate: u32, bits: u16, declared: u32, payload: Vec<u8>, trailing: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, wav_bytes(tag, ch, rate, bits, declared, payload, trailing))?
+}
+
+priv fn fmt_chunk(code: u16, ch: u16, rate: u32, align: u16, bits: u16) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    push_ascii(mut b, "fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(code)
+    b.push_u16_le(ch)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * align.to_u32())
+    b.push_u16_le(align)
+    b.push_u16_le(bits)
+    b
+}
+
+test "native-wav-streaming-size-clamp-trailing-and-partial-frames" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e: monitor.Engine = monitor.Engine.new(false)
+        assert init_offline(mut e, 48000, 2, 16).ok
+        let none: Vec<u8> = Vec.new<u8>()
+        wav_tail("/stream.wav", 1u16, 2u16, 48000u32, 16u16, 0xffffffffu32, pcm16_frames(4u64), none)?
+        let ok: monitor.Reply = e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/stream.wav\",\"barFrames\":4}")
+        assert ok.ok
+        assert atv(field(val(ok), "slots"), 0u64).as_i64() == .Some(4)
+
+        let none2: Vec<u8> = Vec.new<u8>()
+        wav_tail("/clamp.wav", 1u16, 2u16, 48000u32, 16u16, 1000u32, pcm16_frames(4u64), none2)?
+        let clamp: monitor.Reply = e.handle_line("{\"cmd\":\"load\",\"slot\":1,\"wavPath\":\"/clamp.wav\",\"barFrames\":4}")
+        assert clamp.ok
+        assert atv(field(val(clamp), "slots"), 1u64).as_i64() == .Some(4)
+
+        let garbage: Vec<u8> = vbytes([0xdeu8, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03])
+        wav_tail("/trail.wav", 1u16, 2u16, 48000u32, 16u16, 16u32, pcm16_frames(4u64), garbage)?
+        let trail: monitor.Reply = e.handle_line("{\"cmd\":\"load\",\"slot\":2,\"wavPath\":\"/trail.wav\",\"barFrames\":4}")
+        assert trail.ok
+        assert atv(field(val(trail), "slots"), 2u64).as_i64() == .Some(4)
+
+        let partial: Vec<u8> = vbytes([0u8, 0x40, 0, 0xc0, 0, 0x40, 0, 0xc0, 0, 0x40, 0, 0xc0, 0, 0x40, 0, 0xc0, 0, 0x40, 0])
+        let none3: Vec<u8> = Vec.new<u8>()
+        wav_tail("/part.wav", 1u16, 2u16, 48000u32, 16u16, 19u32, partial, none3)?
+        let part: monitor.Reply = e.handle_line("{\"cmd\":\"load\",\"slot\":3,\"wavPath\":\"/part.wav\",\"barFrames\":4}")
+        assert part.ok
+        assert atv(field(val(part), "slots"), 3u64).as_i64() == .Some(4)
+    }
+}
+
+test "native-wav-malformed-inputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e: monitor.Engine = monitor.Engine.new(false)
+        assert init_offline(mut e, 48000, 2, 16).ok
+        put_raw("/bad.wav", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+        assert_err(e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/bad.wav\",\"barFrames\":4}"), "not a RIFF/WAVE file")
+
+        let data_only: Vec<u8> = vbytes([0x64u8, 0x61, 0x74, 0x61, 0u8, 0, 0, 0])
+        std.sys.Fs.write("/nofmt.wav", wav_chunks(data_only))?
+        assert_err(e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/nofmt.wav\",\"barFrames\":4}"), "WAV has no fmt/data")
+
+        std.sys.Fs.write("/nodata.wav", wav_chunks(fmt_chunk(1u16, 2u16, 48000u32, 4u16, 16u16)))?
+        assert_err(e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/nodata.wav\",\"barFrames\":4}"), "WAV has no fmt/data")
+
+        let emp: Vec<u8> = Vec.new<u8>()
+        let emp2: Vec<u8> = Vec.new<u8>()
+        let emp3: Vec<u8> = Vec.new<u8>()
+        wav_tail("/unsup.wav", 2u16, 2u16, 48000u32, 16u16, 4u32, vbytes([0u8, 0, 0, 0]), emp)?
+        assert_err(e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/unsup.wav\",\"barFrames\":4}"), "unsupported WAV sample format")
+
+        wav_tail("/rate2.wav", 1u16, 2u16, 44100u32, 16u16, 4u32, vbytes([0u8, 0, 0, 0]), emp2)?
+        assert_err(e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/rate2.wav\",\"barFrames\":4}"), "WAV sampleRate differs")
+
+        wav_tail("/ch3.wav", 1u16, 3u16, 48000u32, 16u16, 6u32, vbytes([0u8, 0, 0, 0, 0, 0]), emp3)?
+        assert_err(e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/ch3.wav\",\"barFrames\":4}"), "WAV channel count incompatible")
+
+        let all: Vec<u8> = fmt_chunk(1u16, 2u16, 48000u32, 8u16, 16u16)
+        push_ascii(mut all, "data")
+        all.push_u32_le(0u32)
+        std.sys.Fs.write("/align.wav", wav_chunks(all))?
+        assert_err(e.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/align.wav\",\"barFrames\":4}"), "unsupported WAV sample format")
+
+        let mono: monitor.Engine = monitor.Engine.new(false)
+        assert init_offline(mut mono, 48000, 1, 16).ok
+        let emp4: Vec<u8> = Vec.new<u8>()
+        let many: Vec<u8> = Vec.with_capacity<u8>(40u64)
+        for _ in 0..40u64 { many.push_byte(0u8) }
+        wav_tail("/many.wav", 1u16, 40u16, 48000u32, 8u16, 40u32, many, emp4)?
+        assert_err(mono.handle_line("{\"cmd\":\"load\",\"slot\":0,\"wavPath\":\"/many.wav\",\"barFrames\":4}"), "too many WAV channels")
+    }
+}

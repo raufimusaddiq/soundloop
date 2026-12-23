@@ -456,31 +456,115 @@ priv fn decode_shm(raw: Vec<u8>, ch: i64) -> Vec<f32> {
     out
 }
 
-priv fn decode_wav(raw: Vec<u8>, sr: i64, ch: i64) -> Result<Vec<f32>, Error> {
-    let audio: wav.Audio = match wav.decode(raw.view_of()) {
-        .Ok(a) => a,
-        .Err(e) => {
-            if e.contains("Not a RIFF/WAVE") { return .Err(Error.WavBad) }
-            if e.contains("Missing fmt") || e.contains("Missing data") || e.contains("Truncated") { return .Err(Error.WavNoData) }
-            return .Err(Error.WavUnsupported)
-        },
+priv fn wav_tag(data: [u8], o: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[o] == a && data[o + 1u64] == b && data[o + 2u64] == c && data[o + 3u64] == d
+}
+
+priv fn wav_guid_ok(data: [u8], o: u64) -> bool {
+    let want: [u8; 14] = [0x00u8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
+    for i in 0..14u64 {
+        if data[o + i] != want[i] { return false }
     }
-    if audio.rate != sr.to_u64() { return .Err(Error.WavRate) }
-    let sc: u64 = audio.channels.len()
-    if sc != ch.to_u64() && sc != 1u64 && ch != 1 { return .Err(Error.WavChannels) }
-    if sc > 32u64 { return .Err(Error.TooManyChannels) }
-    let frames: u64 = if sc > 0 { audio.channels[0].len() } else { 0u64 }
+    true
+}
+
+priv fn wav_sample(data: [u8], at: u64, fmt: u16, bits: u64) -> f32 {
+    if fmt == 3u16 {
+        if bits == 64u64 {
+            std.f64.from_bits(std.bytes.load_u64_le(data, at)).to_f32()
+        } else {
+            std.f32.from_bits(std.bytes.load_u32_le(data, at))
+        }
+    } else if bits == 8u64 {
+        ((data[at].to_f64() - 128.0) / 128.0).to_f32()
+    } else if bits == 16u64 {
+        (std.bytes.load_u16_le(data, at).to_i16().to_f64() / 32768.0).to_f32()
+    } else if bits == 24u64 {
+        let raw24: u32 = std.bytes.load_u24_le(data, at)
+        let v: i32 = if (raw24 & 0x800000u32) != 0u32 {
+            raw24.to_i32() - 0x1000000
+        } else {
+            raw24.to_i32()
+        }
+        (v.to_f64() / 8388608.0).to_f32()
+    } else {
+        (std.bytes.load_u32_le(data, at).to_i32().to_f64() / 2147483648.0).to_f32()
+    }
+}
+
+priv fn decode_wav(raw: Vec<u8>, sr: i64, ch: i64) -> Result<Vec<f32>, Error> {
+    let data: [u8] = raw.view_of()
+    let len: u64 = data.len()
+    if len < 12u64 || !wav_tag(data, 0u64, 'R', 'I', 'F', 'F') || !wav_tag(data, 8u64, 'W', 'A', 'V', 'E') {
+        return .Err(Error.WavBad)
+    }
+    let have_fmt: bool = false
+    let have_data: bool = false
+    let fmt: u16 = 0u16
+    let wch: u64 = 0u64
+    let rate: u64 = 0u64
+    let align: u64 = 0u64
+    let bits: u64 = 0u64
+    let data_off: u64 = 0u64
+    let data_len: u64 = 0u64
+    let o: u64 = 12u64
+    while o + 8u64 <= len {
+        let declared: u64 = std.bytes.load_u32_le(data, o + 4u64).to_u64()
+        let avail: u64 = len - o - 8u64
+        let size: u64 = if declared > avail { avail } else { declared }
+        if wav_tag(data, o, 'f', 'm', 't', ' ') && have_fmt {
+            return .Err(Error.WavUnsupported)
+        }
+        if wav_tag(data, o, 'f', 'm', 't', ' ') && size >= 16u64 {
+            fmt = std.bytes.load_u16_le(data, o + 8u64)
+            wch = std.bytes.load_u16_le(data, o + 10u64).to_u64()
+            rate = std.bytes.load_u32_le(data, o + 12u64).to_u64()
+            align = std.bytes.load_u16_le(data, o + 20u64).to_u64()
+            bits = std.bytes.load_u16_le(data, o + 22u64).to_u64()
+            if fmt == 0xfffeu16 {
+                if size < 40u64 || std.bytes.load_u16_le(data, o + 24u64) < 22u16 || !wav_guid_ok(data, o + 34u64) {
+                    return .Err(Error.WavUnsupported)
+                }
+                fmt = std.bytes.load_u16_le(data, o + 32u64)
+            }
+            have_fmt = true
+        } else if wav_tag(data, o, 'd', 'a', 't', 'a') {
+            data_off = o + 8u64
+            data_len = size
+            have_data = true
+            break
+        }
+        o += 8u64 + size + (size & 1u64)
+    }
+    if !have_fmt || !have_data || wch == 0u64 {
+        return .Err(Error.WavNoData)
+    }
+    if (fmt != 1u16 && fmt != 3u16) || (bits % 8u64) != 0u64 || bits < 8u64 || bits > 64u64 {
+        return .Err(Error.WavUnsupported)
+    }
+    if (fmt == 3u16 && bits != 32u64 && bits != 64u64) || (fmt == 1u16 && bits > 32u64) {
+        return .Err(Error.WavUnsupported)
+    }
+    if align != (wch * bits) / 8u64 {
+        return .Err(Error.WavUnsupported)
+    }
+    if rate != sr.to_u64() { return .Err(Error.WavRate) }
+    if wch != ch.to_u64() && wch != 1u64 && ch != 1 { return .Err(Error.WavChannels) }
+    if wch > 32u64 { return .Err(Error.TooManyChannels) }
+    let step: u64 = bits / 8u64
+    let frame_bytes: u64 = step * wch
+    let frames: u64 = if frame_bytes == 0u64 { 0u64 } else { data_len / frame_bytes }
     let out: Vec<f32> = Vec.with_capacity<f32>(frames * ch.to_u64())
     for f in 0..frames {
         for c in 0..ch.to_u64() {
-            let x: f32 = if sc == 1u64 {
-                audio.channels[0][f]
-            } else if sc == ch.to_u64() {
-                audio.channels[c][f]
-            } else if ch == 1 {
-                (audio.channels[0][f] + audio.channels[1][f]) * 0.5f32
+            let x: f32 = if wch == 1u64 {
+                wav_sample(data, data_off + f * frame_bytes, fmt, bits)
+            } else if wch == ch.to_u64() {
+                wav_sample(data, data_off + f * frame_bytes + c * step, fmt, bits)
             } else {
-                audio.channels[c][f]
+                let l: f32 = wav_sample(data, data_off + f * frame_bytes, fmt, bits)
+                let r: f32 = wav_sample(data, data_off + f * frame_bytes + step, fmt, bits)
+                (l + r) * 0.5f32
             }
             out.push(x)
         }

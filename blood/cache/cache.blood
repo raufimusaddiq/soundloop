@@ -19,6 +19,7 @@ pub enum JobStatus {
 }
 
 pub enum Error {
+    TooManySubscribers
     EmptyKey
     EmptyRevision
     InvalidBudget { value: f64 }
@@ -29,6 +30,7 @@ pub enum Error {
 
 pub fn Error.tag(err: Error) -> str {
     match err {
+        .TooManySubscribers => "TOO_MANY_SUBSCRIBERS",
         .EmptyKey => "EMPTY_KEY",
         .EmptyRevision => "EMPTY_REVISION",
         .InvalidBudget { .. } => "INVALID_BUDGET",
@@ -42,6 +44,7 @@ pub fn Error.tag(err: Error) -> str {
 pub struct JobsOptions {
     pub max_concurrent: Option<u64> = .None
     pub max_bytes: Option<u64> = .None
+    pub max_pending: u64 = 256
     pub max_history: u64 = DEFAULT_HISTORY
 }
 
@@ -73,6 +76,7 @@ priv struct JobEntry {
     pinned: bool
     status: JobStatus
     data: Option<Vec<u8>>
+    cached: bool
     slots: Vec<u64>
     touched: u64
 }
@@ -80,6 +84,7 @@ priv struct JobEntry {
 pub struct Jobs {
     priv max_concurrent: Option<u64>
     priv max_bytes: Option<u64>
+    priv max_pending: u64
     priv max_history: u64
     priv entries: Vec<JobEntry>
     priv queue: Vec<str>
@@ -130,6 +135,7 @@ pub fn Jobs.with_options(options: JobsOptions) -> Jobs {
         max_concurrent: options.max_concurrent,
         max_bytes: options.max_bytes,
         max_history: options.max_history,
+        max_pending: options.max_pending,
         entries: Vec.new<JobEntry>(),
         queue: Vec.new<str>(),
         running_count: 0,
@@ -150,7 +156,7 @@ priv fn index_by_id(jobs: Jobs, id: str) -> Option<u64> {
 priv fn cached_index(jobs: Jobs, key: str) -> Option<u64> {
     for i in 0..jobs.entries.len() {
         let e: JobEntry = jobs.entries[i]
-        if e.key == key && e.status is .Done && has_data(e) { return .Some(i) }
+        if e.key == key && e.status is .Done && e.cached && has_data(e) { return .Some(i) }
     }
     .None
 }
@@ -168,16 +174,32 @@ priv fn touch_entry(mut jobs: Jobs, i: u64) {
     jobs.entries[i].touched = jobs.clock
 }
 
+priv fn can_subscribe(jobs: Jobs) -> bool {
+    let pending: u64 = 0
+    for entry in jobs.entries {
+        pending += entry.slots.len()
+        if pending >= jobs.max_pending { return false }
+    }
+    pending < jobs.max_pending
+}
+
 priv fn new_slot(mut jobs: Jobs, i: u64) -> u64 {
     jobs.slot_seq += 1
     jobs.entries[i].slots.push(jobs.slot_seq)
     jobs.slot_seq
 }
 
-priv fn demote(mut jobs: Jobs, i: u64) {
-    jobs.entries[i].data = .None
-    jobs.entries[i].slots.clear()
+priv fn drop_delivery(mut jobs: Jobs, i: u64) {
+    if !jobs.entries[i].cached && jobs.entries[i].slots.len() == 0 {
+        jobs.entries[i].data = .None
+        jobs.entries[i].touched = 0
+    }
+}
+
+priv fn drop_uncached(mut jobs: Jobs, i: u64) {
+    jobs.entries[i].cached = false
     jobs.entries[i].touched = 0
+    drop_delivery(mut jobs, i)
 }
 
 priv fn remove_queued(mut jobs: Jobs, id: str) {
@@ -193,18 +215,20 @@ priv fn remove_queued(mut jobs: Jobs, id: str) {
 
 priv fn trim_history(mut jobs: Jobs) {
     let cap: u64 = jobs.max_history
-    let scanning: bool = true
-    while scanning && jobs.entries.len() > cap {
-        scanning = false
+    while jobs.entries.len() > cap {
+        let victim: Option<u64> = .None
         let i: u64 = 0
         while i < jobs.entries.len() {
             let e: JobEntry = jobs.entries[i]
-            if !status_live(e.status) && !has_data(e) {
-                let _ = std.Vec.try_remove(mut jobs.entries, i)
-                scanning = true
+            if !status_live(e.status) && !e.cached && !has_data(e) {
+                victim = .Some(i)
                 break
             }
             i += 1
+        }
+        match victim {
+            .Some(v) => { let _ = std.Vec.try_remove(mut jobs.entries, v) },
+            .None => break,
         }
     }
 }
@@ -237,7 +261,7 @@ priv fn eviction_victim(jobs: Jobs) -> Option<u64> {
     let best: Option<u64> = .None
     for i in 0..jobs.entries.len() {
         let e: JobEntry = jobs.entries[i]
-        if !has_data(e) || e.pinned { continue }
+        if !e.cached || e.pinned { continue }
         best = match best {
             .None => .Some(i),
             .Some(b) => if e.touched <= jobs.entries[b].touched { .Some(i) } else { .Some(b) },
@@ -253,17 +277,18 @@ priv fn publish(mut jobs: Jobs, i: u64) {
     for j in 0..jobs.entries.len() {
         if j != i {
             let e: JobEntry = jobs.entries[j]
-            if e.key == key && e.status is .Done && has_data(e) { old_cache = .Some(j) }
+            if e.key == key && e.status is .Done && e.cached && has_data(e) { old_cache = .Some(j) }
         }
     }
     match old_cache {
         .Some(j) => {
             let old_bytes: u64 = data_len(jobs.entries[j])
             jobs.total_bytes -= old_bytes
-            demote(mut jobs, j)
+            drop_uncached(mut jobs, j)
         },
         .None => {}
     }
+    jobs.entries[i].cached = true
     touch_entry(mut jobs, i)
     jobs.total_bytes += new_len
     match jobs.max_bytes {
@@ -273,7 +298,7 @@ priv fn publish(mut jobs: Jobs, i: u64) {
                     .Some(v) => {
                         let b: u64 = data_len(jobs.entries[v])
                         jobs.total_bytes -= b
-                        demote(mut jobs, v)
+                        drop_uncached(mut jobs, v)
                     },
                     .None => break,
                 }
@@ -296,10 +321,12 @@ priv fn artifact_at(jobs: Jobs, i: u64) -> Artifact {
 pub fn Jobs.submit(mut jobs: Jobs, key: str, revision: str, frames: u64, pinned: bool) -> Result<JobHandle, Error> {
     if key.len() == 0 { return .Err(.EmptyKey) }
     if revision.len() == 0 { return .Err(.EmptyRevision) }
+    if !can_subscribe(jobs) { return .Err(.TooManySubscribers) }
     match cached_index(jobs, key) {
         .Some(i) => {
             touch_entry(mut jobs, i)
-            return .Ok(JobHandle { id: jobs.entries[i].id.clone(), slot: 0 })
+            let slot = new_slot(mut jobs, i)
+            return .Ok(JobHandle { id: jobs.entries[i].id.clone(), slot })
         },
         .None => {}
     }
@@ -321,6 +348,7 @@ pub fn Jobs.submit(mut jobs: Jobs, key: str, revision: str, frames: u64, pinned:
         pinned: pinned,
         status: .Queued,
         data: .None,
+        cached: false,
         slots: Vec.new<u64>(),
         touched: 0,
     }
@@ -383,17 +411,21 @@ pub fn Jobs.running(jobs: Jobs) -> Vec<JobRef> {
     out
 }
 
+priv fn slot_pos(jobs: Jobs, idx: u64, slot: u64) -> Option<u64> {
+    for s in 0..jobs.entries[idx].slots.len() {
+        if jobs.entries[idx].slots[s] == slot { return .Some(s) }
+    }
+    .None
+}
+
 pub fn Jobs.cancel(mut jobs: Jobs, handle: JobHandle) -> bool {
     if handle.slot == 0 { return false }
     let idx: u64 = match index_by_id(jobs, handle.id) {
         .Some(i) => i,
         .None => return false,
     }
-    let found: Option<u64> = .None
-    for s in 0..jobs.entries[idx].slots.len() {
-        if jobs.entries[idx].slots[s] == handle.slot { found = .Some(s) }
-    }
-    let pos: u64 = match found {
+    if !status_live(jobs.entries[idx].status) { return false }
+    let pos: u64 = match slot_pos(jobs, idx, handle.slot) {
         .Some(p) => p,
         .None => return false,
     }
@@ -406,7 +438,50 @@ pub fn Jobs.cancel(mut jobs: Jobs, handle: JobHandle) -> bool {
     true
 }
 
+pub fn Jobs.release(mut jobs: Jobs, handle: JobHandle) -> bool {
+    if handle.slot == 0 { return false }
+    let idx: u64 = match index_by_id(jobs, handle.id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let pos: u64 = match slot_pos(jobs, idx, handle.slot) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let _ = std.Vec.try_remove(mut jobs.entries[idx].slots, pos)
+    let status: JobStatus = jobs.entries[idx].status
+    if status is .Queued && jobs.entries[idx].slots.len() == 0 {
+        jobs.entries[idx].status = .Cancelled
+        remove_queued(mut jobs, handle.id)
+        trim_history(mut jobs)
+    } else if status is .Done {
+        drop_delivery(mut jobs, idx)
+        trim_history(mut jobs)
+    }
+    true
+}
+
+pub fn Jobs.claim(mut jobs: Jobs, handle: JobHandle) -> Option<Artifact> {
+    if handle.slot == 0 { return .None }
+    let idx: u64 = match index_by_id(jobs, handle.id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if !(jobs.entries[idx].status is .Done) { return .None }
+    let pos: u64 = match slot_pos(jobs, idx, handle.slot) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !has_data(jobs.entries[idx]) { return .None }
+    let artifact: Artifact = artifact_at(jobs, idx)
+    let _ = std.Vec.try_remove(mut jobs.entries[idx].slots, pos)
+    drop_delivery(mut jobs, idx)
+    trim_history(mut jobs)
+    .Some(artifact)
+}
+
 pub fn Jobs.resume(mut jobs: Jobs, id: str) -> Option<JobHandle> {
+    if !can_subscribe(jobs) { return .None }
     let idx: u64 = match index_by_id(jobs, id) {
         .Some(i) => i,
         .None => return .None,
@@ -425,7 +500,8 @@ pub fn Jobs.resume(mut jobs: Jobs, id: str) -> Option<JobHandle> {
     match cached_index(jobs, key) {
         .Some(j) => {
             touch_entry(mut jobs, j)
-            return .Some(JobHandle { id: jobs.entries[j].id.clone(), slot: 0 })
+            let slot = new_slot(mut jobs, j)
+            return .Some(JobHandle { id: jobs.entries[j].id.clone(), slot })
         },
         .None => {}
     }
@@ -453,7 +529,7 @@ pub fn Jobs.complete(mut jobs: Jobs, id: str, move data: Vec<u8>) -> Result<Arti
     }
     jobs.entries[idx].status = .Done
     jobs.entries[idx].data = .Some(data)
-    jobs.entries[idx].slots.clear()
+    jobs.entries[idx].cached = false
     jobs.running_count -= 1
     publish(mut jobs, idx)
     trim_history(mut jobs)

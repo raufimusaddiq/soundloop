@@ -92,6 +92,7 @@ priv fn budget_tag(value: f64) -> str {
         cache.Error.MissingJob { .. } => "OTHER",
         cache.Error.InvalidTransition { .. } => "OTHER",
         cache.Error.Unsupported { .. } => "OTHER",
+        cache.Error.TooManySubscribers => "OTHER",
     }
 }
 
@@ -418,4 +419,176 @@ test "native-stem-cache-lru-telemetry-and-invalidate" {
     let zero: cache.StemCache = cache.StemCache.new(0)
     assert !zero.put("x", stereo([1.0], [1.0]), .None)
     assert zero.put("empty", stereo([], []), .None)
+}
+test "native-jobs-coalesced-delivery-eviction" {
+    let jobs: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(4),
+        max_history: 8,
+    })
+    let h1: cache.JobHandle = jobs.submit("a", "ra", 1, false)?
+    let h2: cache.JobHandle = jobs.submit("a", "ra", 1, false)?
+    assert h1.id == h2.id
+    let out: cache.Artifact = jobs.complete(h1.id, fbytes([1, 2, 3, 4, 5]))?
+    assert bytes_equal(out.data, [1, 2, 3, 4, 5])
+    assert jobs.status(h1.id) == .Some(.Done)
+    assert !jobs.has("a") && jobs.resident_bytes() == 0
+    match jobs.claim(h1) {
+        .Some(v) => assert bytes_equal(v.data, [1, 2, 3, 4, 5]),
+        .None => assert false,
+    }
+    assert jobs.claim(h1) is .None
+    match jobs.claim(h2) {
+        .Some(v) => assert bytes_equal(v.data, [1, 2, 3, 4, 5]),
+        .None => assert false,
+    }
+    assert jobs.claim(h2) is .None
+    assert jobs.status(h1.id) == .Some(.Done)
+    assert jobs.resident_bytes() == 0
+    let h3: cache.JobHandle = jobs.submit("a", "ra", 1, false)?
+    assert h3.id != h1.id
+    let out3: cache.Artifact = jobs.complete(h3.id, fbytes([6, 7, 8, 9, 10]))?
+    assert bytes_equal(out3.data, [6, 7, 8, 9, 10])
+    assert !jobs.has("a") && jobs.resident_bytes() == 0
+    match jobs.claim(h3) {
+        .Some(v) => assert bytes_equal(v.data, [6, 7, 8, 9, 10]),
+        .None => assert false,
+    }
+}
+
+test "native-jobs-coalesced-release-and-done-cancel" {
+    let jobs: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(2),
+        max_history: 8,
+    })
+    let h1: cache.JobHandle = jobs.submit("x", "rx", 1, false)?
+    let h2: cache.JobHandle = jobs.submit("x", "rx", 1, false)?
+    let _ = jobs.complete(h1.id, fbytes([7, 8, 9]))?
+    assert !jobs.cancel(h1)
+    assert jobs.release(h1)
+    assert !jobs.release(h1)
+    assert jobs.claim(h1) is .None
+    match jobs.claim(h2) {
+        .Some(v) => assert bytes_equal(v.data, [7, 8, 9]),
+        .None => assert false,
+    }
+    assert jobs.claim(h2) is .None
+    assert !jobs.release(h2)
+    assert jobs.resident_bytes() == 0
+}
+
+test "native-jobs-normal-cache-claim-and-history-pressure" {
+    let cached: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(16),
+        max_history: 8,
+    })
+    let h1: cache.JobHandle = cached.submit("k", "rk", 1, false)?
+    let h2: cache.JobHandle = cached.submit("k", "rk", 1, false)?
+    let _ = cached.complete(h1.id, fbytes([4, 5, 6, 7]))?
+    assert cached.has("k") && cached.resident_bytes() == 4
+    match cached.claim(h1) {
+        .Some(v) => assert bytes_equal(v.data, [4, 5, 6, 7]),
+        .None => assert false,
+    }
+    assert cached.claim(h1) is .None
+    match cached.claim(h2) {
+        .Some(v) => assert bytes_equal(v.data, [4, 5, 6, 7]),
+        .None => assert false,
+    }
+    assert cached.has("k") && cached.resident_bytes() == 4
+    assert cached.status(h1.id) == .Some(.Done)
+    match cached.get("k") {
+        .Some(v) => assert bytes_equal(v.data, [4, 5, 6, 7]),
+        .None => assert false,
+    }
+    let hit: cache.JobHandle = cached.submit("k", "rk", 1, false)?
+    assert hit.id == h1.id
+    assert cached.claim(hit) is .Some(_)
+    assert cached.claim(hit) is .None
+
+    let pressure: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(0),
+        max_history: 2,
+    })
+    let p1: cache.JobHandle = pressure.submit("a", "ra", 1, false)?
+    let _ = pressure.complete(p1.id, fbytes([1]))?
+    let p2: cache.JobHandle = pressure.submit("b", "rb", 1, false)?
+    let _ = pressure.complete(p2.id, fbytes([2]))?
+    assert pressure.status(p1.id) == .Some(.Done)
+    let p3: cache.JobHandle = pressure.submit("c", "rc", 1, false)?
+    assert pressure.status(p1.id) == .Some(.Done)
+    let _ = pressure.complete(p3.id, fbytes([3]))?
+    let .Some(first) = pressure.claim(p1) else { assert false; return }
+    assert bytes_equal(first.data, [1])
+    assert pressure.status(p1.id) is .None
+    match pressure.claim(p2) {
+        .Some(v) => assert bytes_equal(v.data, [2]),
+        .None => assert false,
+    }
+    match pressure.claim(p3) {
+        .Some(v) => assert bytes_equal(v.data, [3]),
+        .None => assert false,
+    }
+    assert pressure.resident_bytes() == 0
+}
+
+test "native-jobs-delivery-and-eviction-interaction" {
+    let jobs: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(4),
+        max_history: 8,
+    })
+    let a1: cache.JobHandle = jobs.submit("a", "ra", 1, false)?
+    let a2: cache.JobHandle = jobs.submit("a", "ra", 1, false)?
+    let _ = jobs.complete(a1.id, fbytes([1, 2, 3, 4, 5]))?
+    let b1: cache.JobHandle = jobs.submit("b", "rb", 1, false)?
+    let b2: cache.JobHandle = jobs.submit("b", "rb", 1, false)?
+    let _ = jobs.complete(b1.id, fbytes([6, 7, 8]))?
+    assert jobs.has("b") && jobs.resident_bytes() == 3
+    match jobs.claim(a1) {
+        .Some(v) => assert bytes_equal(v.data, [1, 2, 3, 4, 5]),
+        .None => assert false,
+    }
+    match jobs.claim(b1) {
+        .Some(v) => assert bytes_equal(v.data, [6, 7, 8]),
+        .None => assert false,
+    }
+    assert jobs.has("b") && jobs.resident_bytes() == 3
+    let c: cache.JobHandle = jobs.submit("c", "rc", 1, false)?
+    let _ = jobs.complete(c.id, fbytes([9, 10, 11, 12]))?
+    assert jobs.has("c") && !jobs.has("b")
+    assert jobs.resident_bytes() == 4
+    match jobs.claim(b2) {
+        .Some(v) => assert bytes_equal(v.data, [6, 7, 8]),
+        .None => assert false,
+    }
+    match jobs.claim(a2) {
+        .Some(v) => assert bytes_equal(v.data, [1, 2, 3, 4, 5]),
+        .None => assert false,
+    }
+    assert jobs.has("c") && jobs.resident_bytes() == 4
+    assert jobs.claim(b1) is .None
+}
+
+test "native-jobs-handle-limit-releases-on-delivery" {
+    let jobs = cache.Jobs.with_options(cache.JobsOptions { max_history: 0, max_pending: 2, max_bytes: .Some(4) })
+    let a = jobs.submit("a", "rev", 1, false)?
+    let _ = jobs.complete(a.id, fbytes([1, 2, 3, 4]))?
+    let hit = jobs.submit("a", "rev", 1, false)?
+    assert jobs.submit("b", "rev", 1, false) is .Err(.TooManySubscribers)
+    assert jobs.release(a)
+    let b = jobs.submit("b", "rev", 1, false)?
+    let _ = jobs.complete(b.id, fbytes([5, 6, 7, 8]))?
+    assert !jobs.has("a")
+    let .Some(result) = jobs.claim(hit) else { assert false; return }
+    assert bytes_equal(result.data, [1, 2, 3, 4])
+    assert jobs.status(a.id) is .None
+    assert jobs.claim(hit) is .None
+    assert jobs.release(b)
+    let c = jobs.submit("c", "rev", 1, false)?
+    let _ = jobs.fail_job(c.id)?
+    assert jobs.submit("d", "rev", 1, false).is_ok()
 }
