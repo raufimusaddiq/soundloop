@@ -1,0 +1,244 @@
+namespace generation_tests
+
+priv fn json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn ok_gen(source: str, args: str) -> (Vec<u8>, std.json.Value) needs { std.sys.Clock } {
+    match generation.generate(source, json(args)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            dbg(e.clone())
+            assert false
+            (Vec.new<u8>(), std.json.Value.Null)
+        },
+    }
+}
+
+priv fn err_gen(source: str, args: str) -> str needs { std.sys.Clock } {
+    match generation.generate(source, json(args)) {
+        .Ok(_) => {
+            assert false
+            "<ok>"
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn meta_str(meta: std.json.Value, key: str) -> str {
+    (meta.get(key) ?? std.json.Value.Null).as_str() ?? ""
+}
+
+priv fn meta_u64(meta: std.json.Value, key: str) -> u64 {
+    (meta.get(key) ?? std.json.Value.Null).as_u64() ?? 0u64
+}
+
+priv fn decode_ok(bytes: Vec<u8>) -> wav.Audio {
+    match wav.decode(bytes.view_of()) {
+        .Ok(a) => a,
+        .Err(e) => {
+            dbg(e.clone())
+            assert false
+            let ch: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+            wav.Audio { rate: 0u64, channels: ch }
+        },
+    }
+}
+
+priv fn info_ok(bytes: Vec<u8>) -> std.json.Value {
+    match wav.info(bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            dbg(e.clone())
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+test "native-generation-oneshot-stereo" {
+    provide { std.sys.Clock.Live } {
+        let source = "const n = length(); const l = [], r = []; for (let i = 0; i < n; i++) { l.push(i / n); r.push(-i / n) } return [l, r]"
+        let (bytes, meta) = ok_gen(source, "{\"kind\":\"oneshot\",\"seconds\":0.001}")
+        assert meta_str(meta, "source") == "generated"
+        assert meta_str(meta, "engine") == "psychoscript"
+        assert meta_str(meta, "sourceDigest") == identity.digest(source)
+        assert meta_str(meta, "kind") == "oneshot"
+        assert meta_str(meta, "role") == "oneshot"
+        assert meta_u64(meta, "sampleRate") == 48000u64
+        assert meta_u64(meta, "channels") == 2u64
+        assert meta_u64(meta, "frames") == 48u64
+        assert (meta.get("tags") ?? std.json.Value.Null).encode() == "[\"generated\",\"oneshot\"]"
+        let want = "{\"source\":\"generated\",\"engine\":\"psychoscript\",\"sourceDigest\":\"${identity.digest(source)}\",\"kind\":\"oneshot\",\"sampleRate\":48000,\"channels\":2,\"frames\":48,\"role\":\"oneshot\",\"tags\":[\"generated\",\"oneshot\"]}"
+        assert meta.encode() == want
+        assert bytes.len() == 44u64 + 48u64 * 2u64 * 4u64
+        let info: std.json.Value = info_ok(bytes)
+        assert (info.get("format") ?? std.json.Value.Null).as_str() == .Some("float32")
+        assert (info.get("channels") ?? std.json.Value.Null).as_u64() == .Some(2u64)
+        assert (info.get("sampleRate") ?? std.json.Value.Null).as_u64() == .Some(48000u64)
+        assert (info.get("frames") ?? std.json.Value.Null).as_u64() == .Some(48u64)
+        let dec: wav.Audio = decode_ok(bytes)
+        assert dec.rate == 48000u64
+        assert dec.channels.len() == 2u64
+        assert dec.channels[0].len() == 48u64
+        assert dec.channels[0][0] == 0.0f32
+        assert dec.channels[0][24] == 0.5f32
+        assert dec.channels[1][0] == 0.0f32
+        assert dec.channels[1][24] == -0.5f32
+        for x in dec.channels[0] { assert std.f32.is_finite(x) }
+        for x in dec.channels[1] { assert std.f32.is_finite(x) }
+    }
+}
+
+test "native-generation-defaults-and-globals" {
+    provide { std.sys.Clock.Live } {
+        let (bytes, meta) = ok_gen("return [length(), sampleRate(), length() / sampleRate()]", "{}")
+        assert meta_str(meta, "kind") == "oneshot"
+        assert meta_str(meta, "role") == "oneshot"
+        assert meta_u64(meta, "sampleRate") == 48000u64
+        assert meta_u64(meta, "channels") == 1u64
+        assert meta_u64(meta, "frames") == 3u64
+        let dec: wav.Audio = decode_ok(bytes)
+        assert dec.channels[0][0] == 48000.0f32
+        assert dec.channels[0][1] == 48000.0f32
+        assert dec.channels[0][2] == 1.0f32
+    }
+}
+
+test "native-generation-ir" {
+    provide { std.sys.Clock.Live } {
+        let source = "return [1, 0.5, -0.5]"
+        let (bytes, meta) = ok_gen(source, "{\"kind\":\"ir\",\"seconds\":0.001}")
+        assert meta_str(meta, "kind") == "ir"
+        assert meta_str(meta, "role") == "ir"
+        assert (meta.get("tags") ?? std.json.Value.Null).encode() == "[\"generated\",\"ir\"]"
+        assert meta_u64(meta, "frames") == 3u64
+        assert meta_u64(meta, "channels") == 1u64
+        let dec: wav.Audio = decode_ok(bytes)
+        assert dec.rate == 48000u64
+        assert dec.channels[0][0] == 1.0f32
+        assert dec.channels[0][1] == 0.5f32
+        assert dec.channels[0][2] == -0.5f32
+    }
+}
+
+test "native-generation-wavetable-2048" {
+    provide { std.sys.Clock.Live } {
+        let source = "const out = []; for (let i = 0; i < 2048; i++) out.push(i === 0 ? 1 : 0); return out"
+        let (bytes, meta) = ok_gen(source, "{\"kind\":\"wavetable\"}")
+        assert meta_str(meta, "kind") == "wavetable"
+        assert meta_str(meta, "role") == "wavetable"
+        assert (meta.get("tags") ?? std.json.Value.Null).encode() == "[\"generated\",\"wavetable\"]"
+        assert meta_u64(meta, "frames") == 2048u64
+        assert meta_u64(meta, "channels") == 1u64
+        assert meta_u64(meta, "sampleRate") == 48000u64
+        let wt: std.json.Value = meta.get("wavetable") ?? std.json.Value.Null
+        assert (wt.get("frameSize") ?? std.json.Value.Null).as_u64() == .Some(2048u64)
+        assert (wt.get("frames") ?? std.json.Value.Null).as_u64() == .Some(1u64)
+        let want = "{\"source\":\"generated\",\"engine\":\"psychoscript\",\"sourceDigest\":\"${identity.digest(source)}\",\"kind\":\"wavetable\",\"sampleRate\":48000,\"channels\":1,\"frames\":2048,\"wavetable\":{\"frameSize\":2048,\"frames\":1},\"role\":\"wavetable\",\"tags\":[\"generated\",\"wavetable\"]}"
+        assert meta.encode() == want
+        assert bytes.len() == 44u64 + 2048u64 * 4u64
+        let dec: wav.Audio = decode_ok(bytes)
+        assert dec.rate == 48000u64
+        assert dec.channels.len() == 1u64
+        assert dec.channels[0].len() == 2048u64
+        assert dec.channels[0][0] == 1.0f32
+        assert dec.channels[0][1] == 0.0f32
+        assert dec.channels[0][2047] == 0.0f32
+        let nested = "const a = []; for (let i = 0; i < 2048; i++) a.push(i / 2048); return [a, a]"
+        let (bytes2, meta2) = ok_gen(nested, "{\"kind\":\"wavetable\",\"frames\":2}")
+        assert meta_u64(meta2, "frames") == 4096u64
+        let wt2: std.json.Value = meta2.get("wavetable") ?? std.json.Value.Null
+        assert (wt2.get("frames") ?? std.json.Value.Null).as_u64() == .Some(2u64)
+        let dec2: wav.Audio = decode_ok(bytes2)
+        assert dec2.channels[0].len() == 4096u64
+        assert dec2.channels[0][0] == 0.0f32
+        assert dec2.channels[0][1024] == 0.5f32
+    }
+}
+
+test "native-generation-source-crlf-and-64k-utf16" {
+    provide { std.sys.Clock.Live } {
+        let lf = "const n = length();\nconst out = [];\nfor (let i = 0; i < n; i++) out.push(i / n);\nreturn out"
+        let crlf = "const n = length();\r\nconst out = [];\r\nfor (let i = 0; i < n; i++) out.push(i / n);\r\nreturn out"
+        let (wav1, meta1) = ok_gen(lf, "{\"kind\":\"oneshot\",\"seconds\":0.001}")
+        let (wav2, meta2) = ok_gen(crlf, "{\"kind\":\"oneshot\",\"seconds\":0.001}")
+        assert meta1.encode() == meta2.encode()
+        assert meta_str(meta1, "sourceDigest") == identity.digest(lf)
+        assert wav1.len() == wav2.len()
+        for i in 0..wav1.len() { assert wav1[i] == wav2[i] }
+        let exact = "//${std.text.repeat("x", 63987u64)}\nreturn [1]"
+        assert exact.len() == 64000u64
+        let (_, meta_exact) = ok_gen(exact, "{\"kind\":\"oneshot\",\"seconds\":0.001}")
+        assert meta_u64(meta_exact, "frames") == 1u64
+        let over = "//${std.text.repeat("x", 63988u64)}\nreturn [1]"
+        assert err_gen(over, "{\"kind\":\"oneshot\",\"seconds\":0.001}") == "generateAsset: source exceeds 64 KB"
+        let astral = "//${std.text.repeat("😀", 31993u64)}\nreturn [1]"
+        let (_, meta_astral) = ok_gen(astral, "{\"kind\":\"oneshot\",\"seconds\":0.001}")
+        assert meta_u64(meta_astral, "frames") == 1u64
+        let astral_over = "//${std.text.repeat("😀", 31994u64)}\nreturn [1]"
+        assert err_gen(astral_over, "{\"kind\":\"oneshot\",\"seconds\":0.001}") == "generateAsset: source exceeds 64 KB"
+        let crlf_long = "//${std.text.repeat("\r\n", 32000u64)}return [1]"
+        assert crlf_long.len() == 64012u64
+        let (_, meta_crlf) = ok_gen(crlf_long, "{\"kind\":\"oneshot\",\"seconds\":0.001}")
+        assert meta_u64(meta_crlf, "frames") == 1u64
+        assert err_gen("", "{\"kind\":\"oneshot\"}") == "generateAsset: source must be a non-empty string"
+    }
+}
+
+test "native-generation-invalid-results" {
+    provide { std.sys.Clock.Live } {
+        let a = "{\"kind\":\"oneshot\",\"seconds\":0.001}"
+        let wt = "{\"kind\":\"wavetable\"}"
+        assert err_gen("return 42", a) == "generateAsset: script must return an array of numbers or [left, right]"
+        assert err_gen("return []", a) == "generateAsset: script must return an array of numbers or [left, right]"
+        assert err_gen("return {}", a) == "generateAsset: script must return an array of numbers or [left, right]"
+        assert err_gen("return [1, \"x\"]", a) == "samples element 1 is not a finite number"
+        assert err_gen("return [1, NaN]", a) == "samples element 1 is not a finite number"
+        assert err_gen("return [1, Infinity]", a) == "samples element 1 is not a finite number"
+        assert err_gen("return [1e300]", a) == "samples element 0 is not a finite number"
+        assert err_gen("return [[1, 2], [3]]", a) == "generateAsset: channel lengths differ"
+        assert err_gen("return [[1, 2], [3, 4], [5, 6]]", a) == "generateAsset: expected mono or stereo arrays, got 3 channels"
+        assert err_gen("return [[1, 2], 3]", a) == "channel 1 must be an array of numbers"
+        assert err_gen("return [[], []]", a) == "generateAsset: script returned an empty buffer"
+        assert err_gen("return [1, 2, 3]", wt) == "generateAsset: wavetable length 3 is not a multiple of 2048"
+        assert err_gen("return [[1, 2]]", wt) == "generateAsset: wavetable frame 0 has 2 samples, expected 2048"
+        assert err_gen("return []", wt) == "generateAsset: wavetable length 0 is not a multiple of 2048"
+        let good_frame = "const a = []; for (let i = 0; i < 2048; i++) a.push(0); return [a, 3]"
+        assert err_gen(good_frame, wt) == "wavetable frame 1 must be an array of numbers"
+        let source = "const out = []; for (let i = 0; i < 2048; i++) out.push(0); return out"
+        assert err_gen(source, "{\"kind\":\"wavetable\",\"frames\":2}") == "generateAsset: script returned 1 wavetable frames, expected 2"
+        assert err_gen("return new Array(1001).fill(0)", "{\"kind\":\"oneshot\",\"seconds\":0.001,\"sampleRate\":100}") == "generateAsset: output 1001 frames exceeds 10s at 100 Hz"
+    }
+}
+
+test "native-generation-args-and-dsp-entry-errors" {
+    provide { std.sys.Clock.Live } {
+        let a = "{\"kind\":\"oneshot\",\"seconds\":0.001}"
+        let dsp = "generateAsset: unsupported engine dsp-wasm for source declaring function voice/process; the DSP interpreter host is separate"
+        assert err_gen("function voice(v, p, s, d) { return 0 }", a) == dsp
+        assert err_gen("function\tprocess(inL, inR, p, s, d, ctx) { return [0, 0] }", a) == dsp
+        assert err_gen("const x = function voice(v, p, s, d) { return 0 }; return [1]", a) == dsp
+        let (_, m1) = ok_gen("function voicex() { return [1] } return voicex()", a)
+        assert meta_u64(m1, "frames") == 1u64
+        let (_, m2) = ok_gen("const myfunction = 1; const obj = { function: 2 }; return [1]", a)
+        assert meta_u64(m2, "frames") == 1u64
+        assert err_gen("return [1]", "{\"kind\":\"bogus\"}") == "generateAsset: unknown kind bogus"
+        assert err_gen("return [1]", "{\"kind\":\"oneshot\",\"seconds\":0}") == "generateAsset: lengthS must be > 0 and <= 10"
+        assert err_gen("return [1]", "{\"kind\":\"oneshot\",\"seconds\":-1}") == "generateAsset: lengthS must be > 0 and <= 10"
+        assert err_gen("return [1]", "{\"kind\":\"oneshot\",\"seconds\":10.0001}") == "generateAsset: lengthS must be > 0 and <= 10"
+        assert err_gen("return [1]", "{\"kind\":\"oneshot\",\"seconds\":\"x\"}") == "generateAsset: lengthS must be > 0 and <= 10"
+        assert err_gen("return [1]", "{\"kind\":\"oneshot\",\"sampleRate\":0}") == "generateAsset: bad sampleRate 0"
+        assert err_gen("return [1]", "{\"kind\":\"oneshot\",\"sampleRate\":384001}") == "generateAsset: bad sampleRate 384001"
+        assert err_gen("return [1]", "{\"kind\":\"oneshot\",\"sampleRate\":1.5}") == "generateAsset: bad sampleRate 1.5"
+        assert err_gen("return [1]", "{\"kind\":\"wavetable\",\"frames\":0}") == "generateAsset: frames must be a positive integer"
+        assert err_gen("return [1]", "{\"kind\":\"wavetable\",\"frames\":1.5}") == "generateAsset: frames must be a positive integer"
+        assert err_gen("return [1]", "{\"kind\":\"wavetable\",\"sampleRate\":100}") == "generateAsset: wavetable exceeds 10s at 100 Hz"
+        assert err_gen("return [1]", "{\"kind\":\"wavetable\",\"frames\":235}") == "generateAsset: wavetable exceeds 10s at 48000 Hz"
+        let script_err = err_gen("throw new Error(\"boom\")", a)
+        assert script_err.starts_with("generateAsset psychoscript: ")
+        assert script_err.contains("boom")
+        let syntax_err = err_gen("return (", a)
+        assert syntax_err.starts_with("generateAsset psychoscript: ")
+    }
+}
