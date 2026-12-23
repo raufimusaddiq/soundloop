@@ -45,13 +45,8 @@ pub fn new_id() -> Result<str, str> needs { std.sys.Random } {
 }
 
 pub fn local_input_text(bytes: [u8], cap: u64) -> Result<str, str> {
-    if bytes.len() > cap { return .Err("INPUT_TOO_LARGE: local input exceeds byte cap") }
-    let text: str = try {
-        std.text.from_utf8_slice(bytes)?
-    } catch {
-        std.Malformed { .. } => return .Err("INVALID_INPUT: local input is not valid UTF-8"),
-    }
-    .Ok(text)
+    if bytes.len() > cap { return .Err("USAGE: Input exceeds 8 MiB") }
+    .Ok(std.text.from_utf8_lossy(bytes))
 }
 
 pub fn clip_utf8(text: str, cap: u64) -> str {
@@ -62,12 +57,12 @@ pub fn clip_utf8(text: str, cap: u64) -> str {
 pub fn session_dir(root: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
     if root.len() == 0 { return .Err("INVALID_ROOT: root directory is required") }
     if has_nul(root) { return .Err("INVALID_ROOT: root directory contains NUL") }
-    if !valid_id(id) { return .Err("BAD_ID: session id is not a path-safe word") }
+    if !valid_id(id) { return .Err("BAD_ID: session id must be one path-safe word, got ${std.json.encode<str>(id)}") }
     let base: str = try {
         std.sys.Fs.resolve(root)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind is std.sys.IoKind.NotFound { return .Err("INVALID_ROOT: root directory does not exist") }
+            if kind is std.sys.IoKind.NotFound { return .Err("UNKNOWN_SESSION: no session ${id}") }
             if kind is std.sys.IoKind.Invalid { return .Err("INVALID_ROOT: root directory is invalid") }
             return .Err("INVALID_ROOT: root directory is not accessible")
         },
@@ -76,7 +71,7 @@ pub fn session_dir(root: str, id: str) -> Result<str, str> needs { std.sys.Fs } 
         std.sys.Fs.lstat(base)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind is std.sys.IoKind.NotFound { return .Err("INVALID_ROOT: root directory does not exist") }
+            if kind is std.sys.IoKind.NotFound { return .Err("UNKNOWN_SESSION: no session ${id}") }
             return .Err("INVALID_ROOT: root directory is not accessible")
         },
     }
@@ -87,7 +82,7 @@ pub fn session_dir(root: str, id: str) -> Result<str, str> needs { std.sys.Fs } 
         std.sys.Fs.lstat(dir)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind is std.sys.IoKind.NotFound { return .Err("UNKNOWN_SESSION: no session exists") }
+            if kind is std.sys.IoKind.NotFound { return .Err("UNKNOWN_SESSION: no session ${id}") }
             if kind is std.sys.IoKind.NotDir { return .Err("INVALID_ROOT: root is not a directory") }
             return .Err("IO_ERROR: session directory could not be read")
         },
@@ -104,7 +99,7 @@ pub fn session_dir(root: str, id: str) -> Result<str, str> needs { std.sys.Fs } 
         },
     }
     match manifest_kind {
-        .None => {},
+        .None => { return .Err("NO_PROJECT: no project at ${dir}") },
         .Some(kind) => {
             if kind is std.sys.FileKind.Symlink { return .Err("SYMLINK: project manifest is a symbolic link") }
             if !(kind is std.sys.FileKind.File) { return .Err("NOT_FILE: project manifest is not a regular file") }

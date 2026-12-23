@@ -120,12 +120,12 @@ test "native-session-dir-resolves-existing-project-directory-without-creating-mi
         assert missing.starts_with("UNKNOWN_SESSION:")
         assert !std.sys.Fs.exists("/root/s-missing")?
         let no_root: str = err_of(paths.session_dir("/absent", "s-abc"))
-        assert no_root.starts_with("INVALID_ROOT:")
+        assert no_root == "UNKNOWN_SESSION: no session s-abc"
         assert !std.sys.Fs.exists("/absent")?
-        let bad_id: str = err_of(paths.session_dir("/root", "../root/s-abc"))
-        assert bad_id.starts_with("BAD_ID:")
-        assert !bad_id.contains("..")
-        assert !bad_id.contains("/root")
+        let absent_root: str = err_of(paths.session_dir("/absent", "absent"))
+        assert absent_root == "UNKNOWN_SESSION: no session absent"
+        let bad_id: str = err_of(paths.session_dir("/root", "../invalid"))
+        assert bad_id == "BAD_ID: session id must be one path-safe word, got \"../invalid\""
         let bad_root: str = err_of(paths.session_dir("", "s-abc"))
         assert bad_root.starts_with("INVALID_ROOT:")
         std.sys.write_text("/file", "x")?
@@ -137,11 +137,8 @@ test "native-session-dir-resolves-existing-project-directory-without-creating-mi
         let not_dir: str = err_of(paths.session_dir("/root", "plain"))
         assert not_dir.starts_with("NOT_DIR:")
         std.sys.Fs.make_dir_all("/root/no-manifest")?
-        let dir_only: str = match paths.session_dir("/root", "no-manifest") {
-            .Ok(p) => p,
-            .Err(e) => { std.test.fail_msg(e); "" },
-        }
-        assert dir_only == "/root/no-manifest"
+        let dir_only: str = err_of(paths.session_dir("/root", "no-manifest"))
+        assert dir_only == "NO_PROJECT: no project at /root/no-manifest"
     }
 }
 
@@ -186,13 +183,44 @@ test "native-local-input-helpers-enforce-byte-caps-and-utf8-boundaries" {
     }
     assert empty == ""
     let over: str = err_of(paths.local_input_text([97u8, 98], 1u64))
-    assert over.starts_with("INPUT_TOO_LARGE:")
-    let bad: str = err_of(paths.local_input_text([97u8, 255u8], 4u64))
-    assert bad.starts_with("INVALID_INPUT:")
+    assert over == "USAGE: Input exceeds 8 MiB"
+    let bad: str = match paths.local_input_text([97u8, 255u8], 4u64) {
+        .Ok(s) => s,
+        .Err(e) => { std.test.fail_msg(e); "" },
+    }
+    assert bad == "a\u{FFFD}"
     assert paths.clip_utf8("aé", 2u64) == "a"
     assert paths.clip_utf8("aé", 3u64) == "aé"
     assert paths.clip_utf8("aé", 0u64) == ""
     assert paths.clip_utf8("aé", 99u64) == "aé"
     assert paths.clip_utf8("😀x", 4u64) == "😀"
     assert paths.clip_utf8("😀x", 3u64) == ""
+}
+test "native-session-dir-read-errors-match-boundaries-rpc-fixture" {
+    provide { std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("../fixtures/blood/boundaries.json")?
+        let root: std.json.Value = std.json.Value.parse(text) ?? .Null
+        let rpc: std.json.Value = root.get("rpc") ?? .Null
+        let matched: u64 = 0u64
+        match rpc {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let entry: std.json.Value = items.get(i).clone()
+                    let line: str = (entry.get("line") ?? .Null).as_str() ?? ""
+                    if !line.contains("\"name\":\"read\"") { continue }
+                    let call: std.json.Value = std.json.Value.parse(line) ?? .Null
+                    let session: str = (((call.get("params") ?? .Null).get("arguments") ?? .Null).get("session") ?? .Null).as_str() ?? ""
+                    let error: std.json.Value = (((entry.get("response") ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null).get("error") ?? .Null
+                    let code: str = (error.get("code") ?? .Null).as_str() ?? ""
+                    let message: str = (error.get("message") ?? .Null).as_str() ?? ""
+                    let sessions_root: str = if session == "../invalid" { "../fixtures/blood" } else { "../fixtures/blood/no-such-sessions" }
+                    let got: str = err_of(paths.session_dir(sessions_root, session))
+                    assert got == "${code}: ${message}"
+                    matched += 1u64
+                }
+            },
+            _ => { assert false },
+        }
+        assert matched == 2u64
+    }
 }

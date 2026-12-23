@@ -1,6 +1,6 @@
 namespace errors
 
-priv struct Root {
+pub struct Root {
     priv mode: u8,
     priv text: str,
     priv label: str,
@@ -27,10 +27,32 @@ priv fn is_windows_path(p: str) -> bool {
     false
 }
 
+pub fn root(path: str, label: str) -> Root {
+    if path.len() == 0 { return Root { mode: 0u8, text: "", label: label.clone() } }
+    if is_windows_path(path) {
+        let p: str = std.path.normalize_in(std.path.PathFlavor.Windows, path)
+        Root { mode: 1u8, text: p.replace("/", "\\"), label: label.clone() }
+    } else {
+        let p: str = std.path.normalize_in(std.path.PathFlavor.Posix, path)
+        Root { mode: 0u8, text: p, label: label.clone() }
+    }
+}
+
+priv fn same_root(a: str, b: str, mode: u8) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    let fold: bool = mode == 1u8
+    for j in 0..ab.len() {
+        if !byte_eq(ab[j], bb[j], fold, fold) { return false }
+    }
+    true
+}
+
 priv fn add_root(mut roots: Vec<Root>, text: str, label: str, mode: u8) {
     if text.len() < 2 || text == "/" { return }
     for i in 0..roots.len() {
-        if roots[i].text == text { return }
+        if roots[i].mode == mode && same_root(roots[i].text, text, mode) { return }
     }
     let copy: str = text.clone()
     roots.push(Root { mode, text: copy, label: label.clone() })
@@ -40,24 +62,24 @@ priv fn add_input(mut roots: Vec<Root>, raw: str, label: str, base: str) {
     if raw.len() == 0 { return }
     if is_windows_path(raw) {
         let p: str = if std.path.is_abs_in(std.path.PathFlavor.Windows, raw) {
-            std.path.normalize_in(std.path.PathFlavor.Windows, raw)
+            raw.clone()
         } else if base.len() > 0 && is_windows_path(base) {
-            std.path.normalize_in(std.path.PathFlavor.Windows, std.path.join_in(std.path.PathFlavor.Windows, base, raw))
+            std.path.join_in(std.path.PathFlavor.Windows, base, raw)
         } else {
-            std.path.normalize_in(std.path.PathFlavor.Windows, raw)
+            raw.clone()
         }
-        let canonical: str = p.replace("/", "\\")
-        add_root(mut roots, canonical, label, 1u8)
-        add_root(mut roots, canonical.replace("\\", "/"), label, 1u8)
+        let r: Root = root(p, label)
+        add_root(mut roots, r.text, r.label, r.mode)
     } else {
         let p: str = if std.path.is_abs_in(std.path.PathFlavor.Posix, raw) {
-            std.path.normalize_in(std.path.PathFlavor.Posix, raw)
+            raw.clone()
         } else if base.len() > 0 && !is_windows_path(base) {
-            std.path.normalize_in(std.path.PathFlavor.Posix, std.path.join_in(std.path.PathFlavor.Posix, base, raw))
+            std.path.join_in(std.path.PathFlavor.Posix, base, raw)
         } else {
-            std.path.normalize_in(std.path.PathFlavor.Posix, raw)
+            raw.clone()
         }
-        add_root(mut roots, p, label, 0u8)
+        let r: Root = root(p, label)
+        add_root(mut roots, r.text, r.label, r.mode)
     }
 }
 
@@ -167,13 +189,27 @@ priv fn sanitize_value(value: std.json.Value, roots: [Root]) -> std.json.Value {
     }
 }
 
+priv fn dedup_roots(roots: Vec<Root>) -> Vec<Root> {
+    let out: Vec<Root> = Vec.new<Root>()
+    for i in 0..roots.len() {
+        let r: Root = roots[i].clone()
+        add_root(mut out, r.text, r.label, r.mode)
+    }
+    out
+}
+
+pub fn scrub(value: std.json.Value, roots: Vec<Root>) -> std.json.Value {
+    let unique: Vec<Root> = dedup_roots(roots)
+    let ordered: Vec<Root> = order_roots(unique)
+    sanitize_value(value, ordered.view_of())
+}
+
 pub fn sanitize(value: std.json.Value, home: str, cwd: str, temp: str) -> std.json.Value {
     let roots: Vec<Root> = Vec.new<Root>()
     add_input(mut roots, home, "<home>", cwd)
     add_input(mut roots, cwd, "<repo>", "")
     add_input(mut roots, temp, "<tmp>", cwd)
-    let ordered: Vec<Root> = order_roots(roots)
-    sanitize_value(value, ordered.view_of())
+    scrub(value, roots)
 }
 
 priv fn text_list(items: [str]) -> std.json.Value {
@@ -184,67 +220,113 @@ priv fn text_list(items: [str]) -> std.json.Value {
     .List { items: out }
 }
 
-priv fn add_suggestion(mut out: std.json.ObjectBuilder, text: str) {
-    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    list.push(.Str { value: text.clone() })
-    out.push("suggestions", .List { items: list })
+priv fn put_entry(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            vals[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    vals.push(value.clone())
 }
 
-priv fn add_fallback(mut out: std.json.ObjectBuilder, code: str, head: str) {
+priv fn add_fallback(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, code: str, head: str) {
     if code == "STALE_REVISION" {
         if head.len() > 0 {
             let exp: std.json.ObjectBuilder = std.json.object()
             exp.push("base", .Str { value: head.clone() })
-            out.push("expected", exp.finish())
+            put_entry(mut keys, mut vals, "expected", exp.finish())
         } else {
-            out.push("expected", .Str { value: "base equal to the current head" })
+            put_entry(mut keys, mut vals, "expected", .Str { value: "base equal to the current head" })
         }
-        add_suggestion(mut out, "Read the head (status or read), reapply the change to it, then retry with that base and a new requestId.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Read the head (status or read), reapply the change to it, then retry with that base and a new requestId."]))
     } else if code == "CONFLICT" {
-        add_suggestion(mut out, "Use a new requestId for a different payload; reuse a requestId only to retry the identical request.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Use a new requestId for a different payload; reuse a requestId only to retry the identical request."]))
     } else if code == "NO_ENTITY" {
-        add_suggestion(mut out, "Read the score and remove only existing ids; replace adds missing rows.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Read the score and remove only existing ids; replace adds missing rows."]))
     } else if code == "BAD_KIND" {
-        out.push("expected", text_list(["pattern", "track", "device", "chain", "send", "return", "bus", "automation", "asset", "package"]))
-        add_suggestion(mut out, "Give every replace/remove row an explicit kind.")
+        put_entry(mut keys, mut vals, "expected", text_list(["pattern", "track", "device", "chain", "send", "return", "bus", "automation", "asset", "package"]))
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Give every replace/remove row an explicit kind."]))
     } else if code == "UNKNOWN_SESSION" {
-        add_suggestion(mut out, "Run list for session ids, or create a new session.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Run list for session ids, or create a new session."]))
     } else if code == "UNKNOWN_REVISION" {
-        add_suggestion(mut out, "Omit revision for the head, or use a revision returned by edit, script or read.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Omit revision for the head, or use a revision returned by edit, script or read."]))
     } else if code == "BAD_REVISION" {
-        out.push("expected", .Str { value: "64-character lowercase sha256 hex" })
-        add_suggestion(mut out, "Omit revision to use the head.")
+        put_entry(mut keys, mut vals, "expected", .Str { value: "64-character lowercase sha256 hex" })
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Omit revision to use the head."]))
     } else if code == "UNKNOWN_SNAPSHOT" {
-        add_suggestion(mut out, "Name the revision first with snapshot.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Name the revision first with snapshot."]))
     } else if code == "LOCKED" {
-        add_suggestion(mut out, "Another writer holds the session; retry after it finishes.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Another writer holds the session; retry after it finishes."]))
     } else if code == "DISK_FULL" {
-        add_suggestion(mut out, "Free disk space or set SOUNDLOOP_HOME to a larger volume, then retry.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Free disk space or set SOUNDLOOP_HOME to a larger volume, then retry."]))
     } else if code == "NONDETERMINISTIC_MULTIPASS" {
-        add_suggestion(mut out, "Freeze the affected tracks, or retry master with maxIterations: 1.")
+        put_entry(mut keys, mut vals, "suggestions", text_list(["Freeze the affected tracks, or retry master with maxIterations: 1."]))
     }
 }
 
-pub fn project(reason: str, head: str) -> std.json.Value ensures { r => r.is_object() } {
-    let b: [u8] = reason
-    let code: str = "ERROR"
-    let message: str = reason.clone()
-    for i in 0..b.len() {
-        if b[i] == 58u8 {
-            if i > 0 {
-                code = reason[0..i].clone()
-                let start: u64 = if i + 1 < b.len() && b[i + 1] == 32u8 { i + 2 } else { i + 1 }
-                message = reason[start..b.len()].clone()
+priv fn add_details(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, details: std.json.Value) {
+    match details {
+        .Object { keys: dkeys, values: dvals } => {
+            let n: u64 = std.num.min<u64>(dkeys.len(), dvals.len())
+            for i in 0..n {
+                put_entry(mut keys, mut vals, dkeys.get(i).clone(), dvals.get(i).clone())
             }
-            break
-        }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
     }
+}
+
+pub fn public_error(code: str, message: str, head: str, details: std.json.Value) -> std.json.Value ensures { r => r.is_object() } {
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    add_fallback(mut keys, mut vals, code, head)
+    add_details(mut keys, mut vals, details)
     let out: std.json.ObjectBuilder = std.json.object()
     out.push("code", .Str { value: code.clone() })
     out.push("message", .Str { value: message.clone() })
-    if head.len() > 0 {
-        out.push("head", .Str { value: head.clone() })
+    if head.len() > 0 { out.push("head", .Str { value: head.clone() }) }
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        if k != "code" && k != "message" && k != "head" {
+            out.push(k, vals[i].clone())
+        }
     }
-    add_fallback(mut out, code, head)
     out.finish()
+}
+
+pub fn error(code: str, message: str, head: str, details: std.json.Value) -> std.json.Value {
+    public_error(code, message, head, details)
+}
+
+priv fn valid_code_end(reason: str) -> Option<u64> {
+    let b: [u8] = reason
+    if b.len() == 0 { return .None }
+    if !(b[0] >= 65u8 && b[0] <= 90u8) { return .None }
+    let i: u64 = 1u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 58u8 {
+            if i + 1u64 < b.len() && b[i + 1u64] == 32u8 { return .Some(i) }
+            return .None
+        }
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !ok { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn project(reason: str, head: str) -> std.json.Value ensures { r => r.is_object() } {
+    let code: str = "ERROR"
+    let message: str = reason.clone()
+    match valid_code_end(reason) {
+        .Some(end) => {
+            code = reason[0..end].clone()
+            message = reason[end + 2u64..reason.len()].clone()
+        },
+        .None => {},
+    }
+    public_error(code, message, head, .Null)
 }

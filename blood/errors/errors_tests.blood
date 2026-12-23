@@ -57,8 +57,10 @@ test "native-errors-project-splits-code-message-head-and-fallbacks" {
     assert std.json.Value.encode(plain_no_colon) == "{\"code\":\"ERROR\",\"message\":\"oops\"}"
     let empty: std.json.Value = errors.project("", "")
     assert txt(empty, "code") == "ERROR" && txt(empty, "message") == ""
-    let empty_message: std.json.Value = errors.project("LOCKED:", "")
+    let empty_message: std.json.Value = errors.project("LOCKED: ", "")
     assert txt(empty_message, "code") == "LOCKED" && txt(empty_message, "message") == ""
+    let no_space: std.json.Value = errors.project("LOCKED:", "")
+    assert txt(no_space, "code") == "ERROR" && txt(no_space, "message") == "LOCKED:"
 }
 
 test "native-errors-project-every-fallback-code" {
@@ -114,4 +116,137 @@ test "native-errors-sanitize-object-keys-and-number-text" {
     assert out.encode() == "{\"<home>/x\":\"<home>/y\",\"n\":1.2300,\"z\":-0,\"t\":false,\"nil\":null}"
     let scalar: std.json.Value = errors.sanitize(.Str { value: "x" }, "", "", "")
     assert scalar.encode() == "\"x\""
+}
+
+
+test "native-errors-project-requires-uppercase-code-and-space" {
+    let bad: [str] = ["https://example.com/a", "http://x: y", "FOO:bar", "Foo: bar", "A B: x", "A-B: x", "1A: x", "A_b: x", "_A: x", "Invalid or duplicate track ID: bass", "A:"]
+    for i in 0..bad.len {
+        let e: std.json.Value = errors.project(bad[i], "")
+        assert txt(e, "code") == "ERROR"
+        assert txt(e, "message") == bad[i]
+    }
+    let nested: std.json.Value = errors.project("A: nested: value", "")
+    assert txt(nested, "code") == "A" && txt(nested, "message") == "nested: value"
+    let digits: std.json.Value = errors.project("S3_OK: done", "")
+    assert txt(digits, "code") == "S3_OK" && txt(digits, "message") == "done"
+    let single: std.json.Value = errors.project("X: y", "")
+    assert txt(single, "code") == "X" && txt(single, "message") == "y"
+}
+
+test "native-errors-public-error-fallback-and-custom-details" {
+    let custom: std.json.Value = errors.public_error("BAD_KIND", "bad", "", val("{\"expected\":[\"x\"],\"suggestions\":[\"custom\"],\"entity\":{\"kind\":\"thing\"},\"code\":\"IGNORED\",\"message\":\"ignored\",\"head\":\"ignored\"}"))
+    assert std.json.Value.encode(custom) == "{\"code\":\"BAD_KIND\",\"message\":\"bad\",\"expected\":[\"x\"],\"suggestions\":[\"custom\"],\"entity\":{\"kind\":\"thing\"}}"
+    let stale: std.json.Value = errors.public_error("STALE_REVISION", "stale", "head1", val("{\"extra\":2}"))
+    assert std.json.Value.encode(stale) == "{\"code\":\"STALE_REVISION\",\"message\":\"stale\",\"head\":\"head1\",\"expected\":{\"base\":\"head1\"},\"suggestions\":[\"Read the head (status or read), reapply the change to it, then retry with that base and a new requestId.\"],\"extra\":2}"
+    let plain: std.json.Value = errors.error("ERROR", "plain", "", val("[1,2]"))
+    assert std.json.Value.encode(plain) == "{\"code\":\"ERROR\",\"message\":\"plain\"}"
+    let stale_empty: std.json.Value = errors.public_error("STALE_REVISION", "stale", "", .Null)
+    assert std.json.Value.encode(field(stale_empty, "expected")) == "\"base equal to the current head\""
+}
+
+test "native-errors-scrub-explicit-roots-trailing-dedup-case" {
+    let roots: Vec<errors.Root> = Vec.new<errors.Root>()
+    roots.push(errors.root("/home/u/", "<home>"))
+    roots.push(errors.root("/home/u/work/", "<repo>"))
+    roots.push(errors.root("/build/out", "<build>"))
+    roots.push(errors.root("/home/u", "<later>"))
+    let input: std.json.Value = val("{\"/home/u/key\":\"/home/u/work/x /home/u/y /build/out/z /home/USER/y\"}")
+    let out: std.json.Value = errors.scrub(input, roots)
+    assert std.json.Value.encode(out) == "{\"<home>/key\":\"<repo>/x <home>/y <build>/z /home/USER/y\"}"
+    let aliases: Vec<errors.Root> = Vec.new<errors.Root>()
+    aliases.push(errors.root("/home/u", "<home>"))
+    aliases.push(errors.root("/mnt/real/u", "<home>"))
+    let syn: std.json.Value = errors.scrub(val("[\"/home/u/a\",\"/mnt/real/u/b\"]"), aliases)
+    assert std.json.Value.encode(syn) == "[\"<home>/a\",\"<home>/b\"]"
+}
+
+priv fn error_head(err: std.json.Value) -> str {
+    match err {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == "head" {
+                    match values.get(i).as_str() {
+                        .Some(s) => return s,
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    ""
+}
+
+priv fn error_details(err: std.json.Value) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    match err {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k != "code" && k != "message" && k != "head" {
+                    out.push(k, values.get(i).clone())
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+    out.finish()
+}
+
+priv fn check_fixture_error(err: std.json.Value) {
+    let code: str = txt(err, "code")
+    let msg: str = txt(err, "message")
+    let head: str = error_head(err)
+    let got: std.json.Value = errors.public_error(code, msg, head, error_details(err))
+    assert std.json.Value.encode(got) == std.json.Value.encode(err)
+    if code == "ERROR" {
+        let legacy: std.json.Value = errors.project(msg, "")
+        assert std.json.Value.encode(legacy) == std.json.Value.encode(err)
+    } else {
+        let legacy: std.json.Value = errors.project("${code}: ${msg}", head)
+        assert txt(legacy, "code") == code
+        assert txt(legacy, "message") == msg
+        assert txt(legacy, "head") == head
+    }
+}
+
+test "native-errors-fixture-roundtrip" {
+    provide { std.sys.SystemFs } {
+        let text: str = try {
+            std.sys.Fs.read_text("../fixtures/blood/storage.json")?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => std.sys.Fs.read_text("../../fixtures/blood/storage.json")?
+        }
+        let root: std.json.Value = val(text)
+        let rejected = field(root, "rejected")
+        let bad_scores = field(root, "badScores")
+        match rejected {
+            .List { items } => {
+                assert items.len() == 10u64
+                for i in 0..items.len() {
+                    check_fixture_error(field(items.get(i).clone(), "error"))
+                }
+            },
+            _ => assert false,
+        }
+        match bad_scores {
+            .List { items } => {
+                assert items.len() == 4u64
+                for i in 0..items.len() {
+                    let err: std.json.Value = field(items.get(i).clone(), "error")
+                    check_fixture_error(err)
+                    if txt(err, "code") == "ERROR" && txt(err, "message") == "Invalid or duplicate track ID: bass" {
+                        let legacy: std.json.Value = errors.project("Invalid or duplicate track ID: bass", "")
+                        assert std.json.Value.encode(legacy) == std.json.Value.encode(err)
+                    }
+                }
+            },
+            _ => assert false,
+        }
+        check_fixture_error(field(root, "missingBlob"))
+        check_fixture_error(field(root, "damagedRevision"))
+    }
 }

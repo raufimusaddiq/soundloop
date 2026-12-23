@@ -21,9 +21,24 @@ priv fn check_revision(revision: str) -> Result<(), str> {
     .Ok(())
 }
 
-priv fn check_audio(audio: str) -> Result<(), str> {
-    if audio.len() > 0 && !valid_digest(audio) { return .Err("INVALID_AUDIO: Expected audio digest") }
-    .Ok(())
+priv fn wav_scoped(tool: str) -> bool {
+    for name in ["bounce", "review", "verify", "sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocal", "vocalSpace", "reference"] {
+        if tool == name { return true }
+    }
+    false
+}
+
+priv fn check_audio(audio: Option<str>, tool: str) -> Result<str, str> {
+    match audio {
+        .Some(digest) => {
+            if !valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
+            .Ok(digest.clone())
+        },
+        .None => {
+            if wav_scoped(tool) { return .Err("INVALID_AUDIO: Expected audio digest") }
+            .Ok("")
+        },
+    }
 }
 
 priv fn tool_known(tool: str) -> bool {
@@ -46,8 +61,7 @@ priv fn marker_dir(project_dir: str, revision: str, audio: str) -> str {
     std.path.join(c, scope)
 }
 
-priv fn marker_path(project_dir: str, revision: str, audio: str, tool: str) -> str {
-    let dir: str = marker_dir(project_dir, revision, audio)
+priv fn marker_path(dir: str, tool: str) -> str {
     std.path.join(dir, "${tool}.json")
 }
 
@@ -84,12 +98,8 @@ priv fn reject_symlink(path: str, what: str) -> Result<(), str> needs { std.sys.
     .Ok(())
 }
 
-pub fn read(project_dir: str, revision: str, audio: str, tool: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
-    check_project(project_dir)?
-    check_revision(revision)?
-    check_audio(audio)?
-    check_tool(tool)?
-    let path: str = marker_path(project_dir, revision, audio, tool)
+priv fn read_marker(dir: str, tool: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let path: str = marker_path(dir, tool)
     reject_symlink(path, "evidence path")?
     let text: str = try {
         std.sys.Fs.read_text(path)?
@@ -108,13 +118,8 @@ pub fn read(project_dir: str, revision: str, audio: str, tool: str) -> Result<Op
     .Ok(.Some(value))
 }
 
-pub fn record(project_dir: str, revision: str, audio: str, tool: str, value: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
-    check_project(project_dir)?
-    check_revision(revision)?
-    check_audio(audio)?
-    check_tool(tool)?
-    let dir: str = marker_dir(project_dir, revision, audio)
-    let path: str = marker_path(project_dir, revision, audio, tool)
+priv fn write_marker(dir: str, tool: str, value: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    let path: str = marker_path(dir, tool)
     reject_symlink(path, "evidence path")?
     let text: str = value.encode()
     let bytes: Vec<u8> = std.bytes.of_str(text)
@@ -123,12 +128,31 @@ pub fn record(project_dir: str, revision: str, audio: str, tool: str, value: std
     } catch {
         std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: Could not prepare evidence directory", kind)),
     }
+    reject_symlink(path, "evidence path")?
     try {
         std.sys.Fs.write_atomic(path, bytes.view_of())?
     } catch {
         std.sys.IoError { kind, .. } => return .Err(io_error("IO_ERROR: Could not write ${tool} marker", kind)),
     }
     .Ok(())
+}
+
+pub fn read(project_dir: str, revision: str, audio: Option<str>, tool: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    check_project(project_dir)?
+    check_revision(revision)?
+    let scope: str = check_audio(audio, tool)?
+    check_tool(tool)?
+    let dir: str = marker_dir(project_dir, revision, scope)
+    read_marker(dir, tool)
+}
+
+pub fn record(project_dir: str, revision: str, audio: Option<str>, tool: str, value: std.json.Value) -> Result<(), str> needs { std.sys.Fs } {
+    check_project(project_dir)?
+    check_revision(revision)?
+    let scope: str = check_audio(audio, tool)?
+    check_tool(tool)?
+    let dir: str = marker_dir(project_dir, revision, scope)
+    write_marker(dir, tool, value)
 }
 
 pub fn master(project_dir: str, revision: str, audio: str, frames: u64, format: str, after_preflight: bool) -> Result<(), str> needs { std.sys.Fs } {
@@ -139,10 +163,10 @@ pub fn master(project_dir: str, revision: str, audio: str, frames: u64, format: 
     bounce.push("frames", std.json.Value.from_u64(frames))
     bounce.push("format", .Str { value: format.clone() })
     bounce.push("afterPreflight", .Bool { value: after_preflight })
-    record(project_dir, revision, audio, "bounce", bounce.finish())?
+    record(project_dir, revision, .Some(audio.clone()), "bounce", bounce.finish())?
     let latest: std.json.ObjectBuilder = std.json.object()
     latest.push("audio", .Str { value: audio.clone() })
-    record(project_dir, revision, "", "latest", latest.finish())?
+    record(project_dir, revision, .None, "latest", latest.finish())?
     .Ok(())
 }
 
@@ -245,7 +269,8 @@ priv fn js_number_text(value: std.json.Value) -> Option<str> {
 }
 
 priv fn partial_note(project_dir: str, revision: str) -> Result<str, str> needs { std.sys.Fs } {
-    let partial: std.json.Value = read(project_dir, revision, "", "partialBounce")? ?? .Null
+    let score_dir: str = marker_dir(project_dir, revision, "")
+    let partial: std.json.Value = read_marker(score_dir, "partialBounce")? ?? .Null
     if !js_truthy(partial) {
         return .Ok("No bounce exists for this revision")
     }
@@ -328,35 +353,40 @@ priv fn check_verdicts(verdicts: std.json.Value) -> Result<(bool, Vec<str>), str
     .Ok((peak_check, blockers))
 }
 
-pub fn status(project_dir: str, revision: str, audio: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+pub fn status(project_dir: str, revision: str, audio: Option<str>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     check_project(project_dir)?
     check_revision(revision)?
-    check_audio(audio)?
+    let score_dir: str = marker_dir(project_dir, revision, "")
     let effective: str = ""
-    if audio.len() > 0 {
-        effective = audio.clone()
-    } else {
-        match read(project_dir, revision, "", "latest")? {
-            .Some(latest) => {
-                if !latest.is_object() {
-                    return .Err("INVALID_MARKER: latest marker must be an object")
-                }
-                let latest_audio: std.json.Value = match field(latest, "audio") {
-                    .Some(v) => v,
-                    .None => return .Err("INVALID_MARKER: latest marker must have an audio digest"),
-                }
-                let digest: str = match latest_audio.as_str() {
-                    .Some(s) => s,
-                    .None => return .Err("INVALID_AUDIO: Expected audio digest"),
-                }
-                if !valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
-                effective = digest
-            },
-            .None => {},
-        }
+    match audio {
+        .Some(candidate) => {
+            if !valid_digest(candidate) { return .Err("INVALID_AUDIO: Expected audio digest") }
+            effective = candidate.clone()
+        },
+        .None => {
+            match read_marker(score_dir, "latest")? {
+                .Some(latest) => {
+                    if !latest.is_object() {
+                        return .Err("INVALID_MARKER: latest marker must be an object")
+                    }
+                    let latest_audio: std.json.Value = match field(latest, "audio") {
+                        .Some(v) => v,
+                        .None => return .Err("INVALID_MARKER: latest marker must have an audio digest"),
+                    }
+                    let digest: str = match latest_audio.as_str() {
+                        .Some(s) => s,
+                        .None => return .Err("INVALID_AUDIO: Expected audio digest"),
+                    }
+                    if !valid_digest(digest) { return .Err("INVALID_AUDIO: Expected audio digest") }
+                    effective = digest
+                },
+                .None => {},
+            }
+        },
     }
     let has_audio: bool = effective.len() > 0
-    let preflight_val: std.json.Value = read(project_dir, revision, "", "preflight")? ?? .Null
+    let audio_dir: str = if has_audio { marker_dir(project_dir, revision, effective) } else { "" }
+    let preflight_val: std.json.Value = read_marker(score_dir, "preflight")? ?? .Null
     let has_preflight: bool = js_truthy(preflight_val)
     let preflight_blocked: bool = false
     if has_preflight {
@@ -365,7 +395,7 @@ pub fn status(project_dir: str, revision: str, audio: str) -> Result<std.json.Va
         }
         preflight_blocked = need_bool(preflight_val, "blocked", "preflight marker")?
     }
-    let master_val: std.json.Value = if has_audio { read(project_dir, revision, effective, "bounce")? ?? .Null } else { .Null }
+    let master_val: std.json.Value = if has_audio { read_marker(audio_dir, "bounce")? ?? .Null } else { .Null }
     let after_preflight: bool = false
     if js_truthy(master_val) {
         if !master_val.is_object() {
@@ -377,7 +407,7 @@ pub fn status(project_dir: str, revision: str, audio: str) -> Result<std.json.Va
     if bounce_present {
         if !export_file_exists(project_dir, "${effective}.wav")? { bounce_present = false }
     }
-    let review_opt: Option<std.json.Value> = if has_audio { read(project_dir, revision, effective, "review")? } else { .None }
+    let review_opt: Option<std.json.Value> = if has_audio { read_marker(audio_dir, "review")? } else { .None }
     let has_review_marker: bool = review_opt is .Some(_)
     let review_val: std.json.Value = review_opt ?? .Null
     let review_truthy: bool = js_truthy(review_val)
@@ -421,7 +451,7 @@ pub fn status(project_dir: str, revision: str, audio: str) -> Result<std.json.Va
         }
         review_present = export_file_exists(project_dir, "${png}.png")?
     }
-    let saved_opt: Option<std.json.Value> = if has_audio { read(project_dir, revision, effective, "verify")? } else { .None }
+    let saved_opt: Option<std.json.Value> = if has_audio { read_marker(audio_dir, "verify")? } else { .None }
     let saved_present: bool = saved_opt is .Some(_)
     let saved_val: std.json.Value = saved_opt ?? .Null
     let stale_peak: bool = false
@@ -466,10 +496,10 @@ pub fn status(project_dir: str, revision: str, audio: str) -> Result<std.json.Va
     if !has_verify { missing.push("verify") }
     if stale_peak { blockers.push("True-peak meter changed. Run verify again on the exact WAV.") }
     if has_verify {
+        if !peak_check { blockers.push("Verify with maxTruePeakDbtp or maxSamplePeakDbfs") }
         for b in verdict_blockers {
             blockers.push(b.clone())
         }
-        if !peak_check { blockers.push("Verify with maxTruePeakDbtp or maxSamplePeakDbfs") }
     }
     let bounce_note: Option<str> = .None
     if vec_has(missing.view_of(), "bounce") {
@@ -477,14 +507,14 @@ pub fn status(project_dir: str, revision: str, audio: str) -> Result<std.json.Va
     }
     let completed: Vec<str> = []
     for name in ["plan", "arrangement", "critique", "mix", "masking", "phase", "layers", "contribution", "audibility"] {
-        let marker: std.json.Value = read(project_dir, revision, "", name)? ?? .Null
+        let marker: std.json.Value = read_marker(score_dir, name)? ?? .Null
         if js_truthy(marker) { add_once(mut completed, name) }
     }
     if has_preflight { add_once(mut completed, "preflight") }
     if !vec_has(missing.view_of(), "bounce") { add_once(mut completed, "bounce") }
     if has_audio {
         for name in ["sheet", "inspect", "fingerprint", "translation", "impact", "transients", "audition", "compare", "vocal", "vocalSpace"] {
-            let marker: std.json.Value = read(project_dir, revision, effective, name)? ?? .Null
+            let marker: std.json.Value = read_marker(audio_dir, name)? ?? .Null
             if js_truthy(marker) { add_once(mut completed, name) }
         }
     }
