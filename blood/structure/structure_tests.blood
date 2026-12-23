@@ -1,0 +1,242 @@
+namespace structure
+
+priv fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn tf(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn okv(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            .Null
+        }
+    }
+}
+
+priv fn err_of(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "",
+    }
+}
+
+priv fn base_pattern(notes: str) -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[${notes}]}],\"tracks\":[{\"id\":\"A\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"B\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+}
+
+test "native-layers-basic" {
+    let score = j(base_pattern("{\"id\":\"n1\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"id\":\"n2\",\"at\":960,\"duration\":480,\"pitch\":64,\"velocity\":90}"))
+    let r = okv(layers(score, j("{}")))
+    assert tf(r, "fromBar").as_i64() == .Some(1)
+    assert tf(r, "untilBar") is .Null
+    assert tf(r, "active").as_i64() == .Some(2)
+    assert tf(r, "frozen").len() == 0
+    assert tf(r, "sectionRole") is .Null
+    let p0 = at(tf(r, "parts"), 0)
+    assert tf(p0, "id").as_str() == .Some("A")
+    assert tf(p0, "notes").as_i64() == .Some(2)
+    assert tf(p0, "attacks").as_i64() == .Some(2)
+    assert tf(p0, "low").as_i64() == .Some(60)
+    assert tf(p0, "high").as_i64() == .Some(64)
+    assert tf(p0, "minVelocity").as_i64() == .Some(90)
+    assert tf(p0, "maxVelocity").as_i64() == .Some(100)
+    assert tf(p0, "pan").as_f64() == .Some(0.0)
+    assert tf(p0, "firstDevice") is .Null
+    let pair = at(tf(r, "pairs"), 0)
+    assert tf(pair, "a").as_str() == .Some("A")
+    assert tf(pair, "b").as_str() == .Some("B")
+    assert tf(pair, "commonSource").as_bool() == .Some(false)
+    assert tf(pair, "matched").as_i64() == .Some(2)
+    assert tf(pair, "unison").as_i64() == .Some(2)
+    assert tf(pair, "sharedAttackFraction").as_f64() == .Some(1.0)
+    assert tf(pair, "sameDirection").as_i64() == .Some(1)
+    assert tf(pair, "oppositeDirection").as_i64() == .Some(0)
+    assert tf(pair, "stationary").as_i64() == .Some(0)
+    assert pair.get_view("intentionalDoubling").is_none()
+    assert tf(pair, "sharedSemitones").as_i64() == .Some(5)
+    let d = tf(r, "density")
+    assert tf(d, "peakNotes").as_i64() == .Some(2)
+    assert tf(d, "peakAtTick").as_i64() == .Some(0)
+    assert tf(d, "occupiedTicks").as_i64() == .Some(960)
+    assert tf(d, "simultaneousTicks").as_i64() == .Some(960)
+    assert tf(d, "meanNotes").as_f64() == .Some(1.33)
+    let reg = at(tf(d, "registers"), 0)
+    assert tf(reg, "lowMidi").as_i64() == .Some(60)
+    assert tf(reg, "highMidi").as_i64() == .Some(71)
+    assert tf(reg, "noteTicks").as_i64() == .Some(1920)
+    assert tf(r, "truncated").as_bool() == .Some(false)
+    assert (tf(r, "method").as_str() ?? "").len() > 0
+}
+
+test "native-layers-meter-window-and-filters" {
+    let score = j("{\"version\":1,\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":3,\"denominator\":4}],\"patterns\":[{\"id\":\"p\",\"length\":5760,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":2880,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"T1\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let bar2 = okv(layers(score, j("{\"fromBar\":2,\"untilBar\":3}")))
+    assert tf(at(tf(bar2, "parts"), 0), "notes").as_i64() == .Some(1)
+    let both = okv(layers(score, j("{\"fromBar\":1,\"untilBar\":3}")))
+    assert tf(at(tf(both, "parts"), 0), "notes").as_i64() == .Some(2)
+    let filtered = okv(layers(score, j("{\"tracks\":[\"t1\"]}")))
+    assert tf(filtered, "active").as_i64() == .Some(1)
+    assert err_of(layers(score, j("{\"tracks\":[]}"))) == "Choose 1..128 distinct track IDs"
+    assert err_of(layers(score, j("{\"tracks\":[\"nope\"]}"))) == "Choose 1..128 distinct track IDs"
+    assert err_of(layers(score, j("{\"fromBar\":0}"))) == "fromBar must be a positive integer"
+    assert err_of(layers(score, j("{\"fromBar\":2,\"untilBar\":2}"))) == "BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)"
+}
+
+test "native-layers-frozen-solo-sections-and-devices" {
+    let score = j("{\"version\":1,\"bpm\":120,\"sections\":[{\"role\":\"verse\",\"startBar\":1},{\"role\":\"chorus\",\"startBar\":2}],\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"A\",\"name\":\"A\",\"solo\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":0}]},{\"id\":\"B\",\"name\":\"B\",\"frozen\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.multisampler\",\"preset\":\"stock.keys\",\"params\":{\"mode\":\"tone\"}},{\"id\":\"e\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"A\",\"order\":[\"d\"]}]}")
+    let r = okv(layers(score, j("{\"fromBar\":1}")))
+    assert tf(r, "active").as_i64() == .Some(1)
+    assert tf(r, "sectionRole").as_str() == .Some("verse")
+    let p = at(tf(r, "parts"), 0)
+    assert tf(p, "firstDevice").as_str() == .Some("stock.multisampler")
+    assert tf(tf(p, "instrument"), "preset").as_str() == .Some("stock.keys")
+    let chorus = okv(layers(score, j("{\"fromBar\":2}")))
+    assert tf(chorus, "sectionRole").as_str() == .Some("chorus")
+    let dup = j("{\"version\":1,\"bpm\":120,\"sections\":[{\"role\":\"chorus\",\"startBar\":1}],\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"A\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"B\",\"name\":\"B\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let dr = okv(layers(dup, j("{}")))
+    assert tf(at(tf(dr, "pairs"), 0), "intentionalDoubling").as_bool() == .Some(true)
+    let solo = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"A\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"B\",\"name\":\"B\",\"solo\":true,\"frozen\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let sr = okv(layers(solo, j("{}")))
+    assert tf(sr, "active").as_i64() == .Some(0)
+    assert tf(sr, "frozen").len() == 1
+    assert at(tf(sr, "frozen"), 0).as_str() == .Some("B")
+}
+
+test "native-layers-audio-clips" {
+    let asset_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let asset_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let score = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":1920,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"keys\",\"name\":\"Keys\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"pan\":0.2,\"audioClips\":[{\"id\":\"c1\",\"asset\":\"${asset_a}\",\"anchor\":{\"tick\":0},\"sourceEndFrame\":96000},{\"id\":\"m\",\"asset\":\"${asset_a}\",\"anchor\":{\"tick\":0},\"muted\":true}]},{\"id\":\"b\",\"name\":\"B\",\"clips\":[],\"audioClips\":[{\"id\":\"c2\",\"asset\":\"${asset_a}\",\"anchor\":{\"tick\":0},\"sourceEndFrame\":48000}]}]}")
+    let r = okv(layers(score, j("{\"fromBar\":1,\"untilBar\":2}")))
+    assert tf(r, "active").as_i64() == .Some(3)
+    let a = at(tf(r, "parts"), 1)
+    assert tf(a, "id").as_str() == .Some("a")
+    assert tf(a, "notes").as_i64() == .Some(0)
+    assert tf(a, "attacks").as_i64() == .Some(0)
+    assert tf(a, "low").as_i64() == .Some(0)
+    assert tf(a, "high").as_i64() == .Some(0)
+    assert tf(a, "audioClips").as_i64() == .Some(1)
+    assert at(tf(a, "audioAssets"), 0).as_str() == .Some(asset_a.clone())
+    assert a.get_view("audioExtentUnknown").is_none()
+    assert tf(tf(r, "density"), "peakNotes").as_i64() == .Some(3)
+    let pair = at(tf(r, "pairs"), 0)
+    assert tf(pair, "a").as_str() == .Some("a")
+    assert tf(pair, "b").as_str() == .Some("b")
+    assert tf(pair, "commonSource").as_bool() == .Some(true)
+    let unknown = j("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${asset_b}\",\"anchor\":{\"tick\":0}}]}]}")
+    let ur = okv(layers(unknown, j("{\"fromBar\":1,\"untilBar\":2}")))
+    let up = at(tf(ur, "parts"), 0)
+    assert tf(up, "audioClips").as_i64() == .Some(1)
+    assert tf(up, "audioExtentUnknown").as_bool() == .Some(true)
+}
+
+test "native-arrangement-compare" {
+    let score = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n1\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"id\":\"n2\",\"at\":1920,\"duration\":480,\"pitch\":62,\"velocity\":90}]}],\"tracks\":[{\"id\":\"A\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0},{\"pattern\":\"p\",\"at\":7680,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{\"mode\":\"warm\"}}],\"chains\":[{\"id\":\"c\",\"owner\":\"A\",\"order\":[\"d\"]}]}")
+    let r = okv(arrangement(score, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":3}")))
+    assert tf(r, "fromBar").as_i64() == .Some(1)
+    assert tf(r, "untilBar").as_i64() == .Some(2)
+    assert tf(r, "againstBar").as_i64() == .Some(3)
+    assert tf(r, "length").as_i64() == .Some(1)
+    let row = at(tf(r, "tracks"), 0)
+    assert tf(row, "track").as_str() == .Some("A")
+    assert tf(row, "name").as_str() == .Some("A")
+    assert tf(row, "change").as_str() == .Some("repeated")
+    assert tf(row, "notesBefore").as_i64() == .Some(2)
+    assert tf(row, "notesAfter").as_i64() == .Some(2)
+    assert tf(row, "firstInsert").as_str() == .Some("stock.gain")
+    assert tf(row, "mode").as_str() == .Some("warm")
+    assert tf(row, "onDownbeat").as_bool() == .Some(true)
+    assert tf(row, "firstOnsetTicks").as_i64() == .Some(0)
+    assert tf(r, "warning").as_str() == .Some("All active parts repeat their notes. Check whether automation or sound design supplies the contrast.")
+    assert r.get_view("intent").is_none()
+    let sustain = okv(arrangement(score, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":3,\"intent\":\"sustain\"}")))
+    assert tf(sustain, "warning") is .Null
+    assert tf(sustain, "intent").as_str() == .Some("sustain")
+    assert tf(sustain, "note").as_str() == .Some("Repetition matches intent sustain.")
+    let breakdown = okv(arrangement(score, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":3,\"intent\":\"breakdown\"}")))
+    assert tf(breakdown, "intent").as_str() == .Some("reduction")
+    assert tf(breakdown, "warning").is_str()
+    assert breakdown.get_view("note").is_none()
+}
+
+test "arrangement-changes-entered-left-varied-frozen-and-errors" {
+    let score = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n1\",\"at\":480,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"early\",\"name\":\"Early\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"late\",\"name\":\"Late\",\"clips\":[{\"pattern\":\"p\",\"at\":7680,\"repeats\":1,\"transpose\":0}]},{\"id\":\"fr\",\"name\":\"Frozen\",\"frozen\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":0}]},{\"id\":\"muted\",\"name\":\"Muted\",\"mute\":true,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let r = okv(arrangement(score, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":3}")))
+    let rows = tf(r, "tracks")
+    assert rows.len() == 3
+    assert tf(at(rows, 0), "track").as_str() == .Some("early")
+    assert tf(at(rows, 0), "change").as_str() == .Some("entered")
+    assert tf(at(rows, 0), "notesBefore").as_i64() == .Some(0)
+    assert tf(at(rows, 0), "notesAfter").as_i64() == .Some(1)
+    assert tf(at(rows, 0), "onDownbeat").as_bool() == .Some(false)
+    assert tf(at(rows, 0), "firstOnsetTicks").as_i64() == .Some(480)
+    assert tf(at(rows, 1), "track").as_str() == .Some("late")
+    assert tf(at(rows, 1), "change").as_str() == .Some("left")
+    assert tf(at(rows, 2), "track").as_str() == .Some("fr")
+    assert tf(at(rows, 2), "change").as_str() == .Some("unknown")
+    assert tf(r, "warning") is .Null
+    assert err_of(arrangement(score, j("{\"fromBar\":1,\"untilBar\":34,\"againstBar\":40}"))) == "Compare at most 32 bars"
+    assert err_of(arrangement(score, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":1}"))) == "Compare two different section starts"
+    assert err_of(arrangement(score, j("{\"fromBar\":1,\"untilBar\":2}"))) == "MISSING_ARGUMENT: Missing againstBar"
+    assert err_of(arrangement(score, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":3,\"intent\":\"nope\"}"))) == "BAD_INTENT: intent must be one of lift, contrast, reduction, sustain, release, breakdown; got \"nope\""
+}
+
+test "native-arrangement-ramp-comparison" {
+    let score = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"bendCents\":{\"from\":0,\"to\":100,\"ticks\":480},\"expression\":{\"from\":0.2,\"to\":0.8,\"at\":120,\"ticks\":240}}]}],\"tracks\":[{\"id\":\"A\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":0}]}]}")
+    let same = okv(arrangement(score, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":2}")))
+    assert tf(at(tf(same, "tracks"), 0), "change").as_str() == .Some("repeated")
+    let other = j("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p1\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"expression\":{\"from\":0.2,\"to\":0.8,\"at\":120,\"ticks\":240}}]},{\"id\":\"p2\",\"length\":3840,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"expression\":{\"from\":0.3,\"to\":0.8,\"at\":120,\"ticks\":240}}]}],\"tracks\":[{\"id\":\"A\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p1\",\"at\":0,\"repeats\":1,\"transpose\":0},{\"pattern\":\"p2\",\"at\":7680,\"repeats\":1,\"transpose\":0}]}]}")
+    let diff = okv(arrangement(other, j("{\"fromBar\":1,\"untilBar\":2,\"againstBar\":3}")))
+    assert tf(at(tf(diff, "tracks"), 0), "change").as_str() == .Some("varied")
+}
+
+test "native-windows-and-profiles" {
+    let list = profiles()
+    assert list.len() == 5
+    assert list[0].name == "original"
+    assert list[1].name == "mono"
+    assert list[2].name == "phone"
+    assert list[3].name == "laptop"
+    assert list[4].name == "bassLight"
+    let p = match profile("phone") {
+        .Ok(x) => x,
+        .Err(_) => {
+            assert false
+            Profile { name: "", mono: false, high_pass_hz: 0, low_pass_hz: 0 }
+        }
+    }
+    assert p.mono && p.high_pass_hz == 250 && p.low_pass_hz == 8000
+    match profile("bad") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "BAD_PROFILE: Expected profile: original, mono, phone, laptop, bassLight",
+    }
+    let score = j("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]}")
+    let tm = match timing.parse(score) {
+        .Ok(t) => t,
+        .Err(_) => timing.Timing.constant(120),
+    }
+    let range = match bar_range(tm, 1, 2, 0) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            (0u64, 0u64)
+        }
+    }
+    assert range.0 == 0 && range.1 == 96000
+    match bar_range(tm, 1, 2, 48000) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "BAD_BAR_RANGE: Requested bars precede the start of the WAV",
+    }
+    match bar_range(tm, 2, 2, 0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)",
+    }
+}
