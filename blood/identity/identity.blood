@@ -1,0 +1,240 @@
+namespace identity;
+
+pub fn canonical(value: std.json.Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_canonical(value, mut out)
+    out.to_str() ?? ""
+}
+
+pub fn digest(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn hash(value: std.json.Value) -> str {
+    let text: str = canonical(value)
+    digest(text)
+}
+
+pub fn revision(parent: Option<str>, object_id: str) -> str {
+    let keys: buf<str> = std.buf.new<str>()
+    keys.push("parent")
+    keys.push("score")
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match parent {
+        .Some(p) => values.push(.Str { value: p.clone() }),
+        .None => values.push(.Null),
+    }
+    values.push(.Str { value: object_id.clone() })
+    let text: str = canonical(.Object { keys: move keys, values: move values })
+    digest(text)
+}
+
+priv fn write_canonical(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(format_number(value.text)),
+        .Str { value } => write_string(value, mut out),
+        .List { items } => {
+            out.push_byte('[')
+            let n: u64 = items.len()
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                write_canonical(items.get(i), mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let order: Vec<u64> = Vec.new<u64>()
+            for i in 0..n {
+                let key: str = keys.get(i)
+                let duplicate: bool = loop (j: u64 = i + 1) {
+                    if j >= n { break false }
+                    else if keys.get(j) == key { break true }
+                    else { continue(j + 1) }
+                }
+                if !duplicate { order.push(i) }
+            }
+            let m: u64 = order.len()
+            let ord: [u64] = order.slice_mut(0, m)
+            for i in 1..m {
+                let cur: u64 = ord[i]
+                let k: str = keys.get(cur)
+                let j: u64 = i
+                while j > 0 && key_less(k, keys.get(ord[j - 1])) {
+                    ord[j] = ord[j - 1]
+                    j -= 1
+                }
+                ord[j] = cur
+            }
+            for i in 0..m {
+                if i > 0 { out.push_byte(',') }
+                let idx: u64 = order[i]
+                write_string(keys.get(idx), mut out)
+                out.push_byte(':')
+                write_canonical(values.get(idx), mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_string(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == 0x08u8 {
+            out.push_str("\\b")
+        } else if c == 0x09u8 {
+            out.push_str("\\t")
+        } else if c == 0x0au8 {
+            out.push_str("\\n")
+        } else if c == 0x0cu8 {
+            out.push_str("\\f")
+        } else if c == 0x0du8 {
+            out.push_str("\\r")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() >> 4))
+            out.push_byte(std.enc.hex_digit_lower(c.to_u64() & 15))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn format_number(text: str) -> str {
+    let x: f64 = std.num.parse_f64(text) ?? (0.0f64 / 0.0f64)
+    if !std.f64.is_finite(x) { return "null" }
+    if (x.to_bits() & 0x7fff_ffff_ffff_ffffu64) == 0 { return "0" }
+    let buf: [u8; 64] = [0u8; 64]
+    let at: u64 = 0
+    std.json.put_f64(mut buf, mut at, x)
+    let s: str = std.text.from_utf8_slice(buf[0..at]) ?? "null"
+    layout_shortest(s)
+}
+
+priv fn layout_shortest(s: str) -> str {
+    let n: u64 = s.len
+    let raw: [u8; 64] = [0u8; 64]
+    let digits: u64 = 0
+    let frac: u64 = 0
+    let dot: bool = false
+    let negative: bool = false
+    let i: u64 = 0
+    if i < n && s.byte(i) == '-' {
+        negative = true
+        i += 1
+    }
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == 'e' || c == 'E' { i += 1; break }
+        if c == '.' { dot = true; i += 1; continue }
+        raw[digits] = c
+        digits += 1
+        if dot { frac += 1 }
+        i += 1
+    }
+    let exp: i64 = 0
+    if i < n {
+        let esign: i64 = 1
+        if s.byte(i) == '-' { esign = -1i64; i += 1 }
+        else if s.byte(i) == '+' { i += 1 }
+        let ev: i64 = 0
+        while i < n {
+            ev = ev * 10i64 + (s.byte(i) - '0').to_i64()
+            i += 1
+        }
+        exp = esign * ev
+    }
+    let point: i64 = digits.to_i64() - frac.to_i64() + exp
+    let lead: u64 = 0
+    while lead < digits && raw[lead] == '0' { lead += 1 }
+    if lead == digits { return "0" }
+    point -= lead.to_i64()
+    let mut_end: u64 = digits
+    while mut_end > lead + 1 && raw[mut_end - 1] == '0' { mut_end -= 1 }
+    let k: u64 = mut_end - lead
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if negative { out.push_byte('-') }
+    if k.to_i64() <= point && point <= 21i64 {
+        for j in 0..k { out.push_byte(raw[lead + j]) }
+        for _ in 0..(point - k.to_i64()).to_u64() { out.push_byte('0') }
+    } else if 0i64 < point && point <= 21i64 {
+        let p: u64 = point.to_u64()
+        for j in 0..p { out.push_byte(raw[lead + j]) }
+        out.push_byte('.')
+        for j in p..k { out.push_byte(raw[lead + j]) }
+    } else if -6i64 < point && point <= 0i64 {
+        out.push_str("0.")
+        for _ in 0..(-point).to_u64() { out.push_byte('0') }
+        for j in 0..k { out.push_byte(raw[lead + j]) }
+    } else {
+        out.push_byte(raw[lead])
+        if k > 1 {
+            out.push_byte('.')
+            for j in 1..k { out.push_byte(raw[lead + j]) }
+        }
+        let e: i64 = point - 1i64
+        out.push_byte('e')
+        if e >= 0i64 {
+            out.push_byte('+')
+            out.push_u64(e.to_u64())
+        } else {
+            out.push_byte('-')
+            out.push_u64((-e).to_u64())
+        }
+    }
+    out.to_str() ?? "null"
+}
+
+priv fn key_less(a: str, b: str) -> bool {
+    let ua: Vec<u16> = utf16_units(a)
+    let ub: Vec<u16> = utf16_units(b)
+    let n: u64 = std.num.min<u64>(ua.len(), ub.len())
+    for i in 0..n {
+        let x: u16 = ua[i]
+        let y: u16 = ub[i]
+        if x < y { return true }
+        if x > y { return false }
+    }
+    ua.len() < ub.len()
+}
+
+priv fn utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new<u16>()
+    let n: u64 = s.len
+    let i: u64 = 0
+    while i < n {
+        let c0: u8 = s.byte(i)
+        let cp: u32 = 0
+        let step: u64 = 1
+        if c0 < 0x80u8 {
+            cp = c0.to_u32()
+        } else if c0 < 0xe0u8 {
+            cp = ((c0 & 0x1fu8).to_u32() << 6) | (s.byte(i + 1) & 0x3fu8).to_u32()
+            step = 2
+        } else if c0 < 0xf0u8 {
+            cp = ((c0 & 0x0fu8).to_u32() << 12) | ((s.byte(i + 1) & 0x3fu8).to_u32() << 6) | (s.byte(i + 2) & 0x3fu8).to_u32()
+            step = 3
+        } else {
+            cp = ((c0 & 0x07u8).to_u32() << 18) | ((s.byte(i + 1) & 0x3fu8).to_u32() << 12) | ((s.byte(i + 2) & 0x3fu8).to_u32() << 6) | (s.byte(i + 3) & 0x3fu8).to_u32()
+            step = 4
+        }
+        if cp <= 0xffffu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v: u32 = cp - 0x10000u32
+            out.push((0xd800u32 + (v >> 10)).to_u16())
+            out.push((0xdc00u32 + (v & 0x3ffu32)).to_u16())
+        }
+        i += step
+    }
+    out
+}

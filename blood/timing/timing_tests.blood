@@ -1,0 +1,406 @@
+namespace timing
+
+priv fn parse_ok(text: str) -> Timing {
+    let raw: std.json.Value = std.json.Value.parse(text) ?? std.json.Value.Null
+    match parse(raw) {
+        .Ok(t) => t,
+        .Err(_) => {
+            assert false
+            Timing.constant(120)
+        }
+    }
+}
+
+priv fn parse_err(text: str) -> str {
+    let raw: std.json.Value = std.json.Value.parse(text) ?? std.json.Value.Null
+    match parse(raw) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn meter_choice(i: u64) -> (u64, u64) {
+    match i {
+        0 => (4, 4),
+        1 => (3, 4),
+        2 => (6, 8),
+        3 => (7, 8),
+        4 => (5, 4),
+        5 => (2, 2),
+        6 => (9, 16),
+        _ => (1, 1),
+    }
+}
+
+test "native-recorded-timing-cases" {
+    let t240 = parse_ok("{\"bpm\":240}")
+    assert frame_at(t240, 1, 48000) == 13
+    assert tick_to_frame(1, 240, 48000) == 13
+
+    let step = parse_ok("{\"bpm\":120,\"tempoMap\":[{\"atTick\":960,\"bpm\":60}]}")
+    assert frame_at(step, 959, 48000) == 23975
+    assert frame_at(step, 960, 48000) == 24000
+    assert frame_at(step, 961, 48000) == 24050
+
+    let linear = parse_ok("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":\"linear\"},{\"atTick\":960,\"bpm\":60}]}")
+    assert frame_at(linear, 959, 48000) == 33221
+    assert frame_at(linear, 960, 48000) == 33271
+    assert frame_at(linear, 961, 48000) == 33321
+
+    let three = parse_ok("{\"bpm\":120,\"meterMap\":[{\"atTick\":3840,\"numerator\":3,\"denominator\":4}]}")
+    match bar_frames(three, 2, 3, 48000) {
+        .Ok(w) => {
+            assert w.from_tick == 3840
+            assert w.until_tick == 6720
+            assert w.from_frame == 96000
+            assert w.until_frame == 168000
+        }
+        .Err(_) => assert false,
+    }
+
+    let bad = parse_err("{\"bpm\":120,\"meterMap\":[{\"atTick\":3841,\"numerator\":3,\"denominator\":4}]}")
+    assert bad == "METER_NOT_ON_BAR_LINE: meterMap[0] atTick 3841 is mid-bar: bar 2 of the default 4/4 before the first point spans ticks 3840..7680 (3840 ticks per bar). A meter change must start on a bar line; nearest valid atTick is 3840 (start of bar 2); the neighbouring bar line is 7680"
+
+    let t33 = parse_ok("{\"bpm\":33}")
+    assert tick_to_frame(22, 33, 44100) == 1838
+    assert frame_at(t33, 22, 44100) == 1837
+}
+
+test "native-tempo-segments-and-conversions" {
+    let t = parse_ok("{\"bpm\":93,\"tempoMap\":[{\"atTick\":123,\"bpm\":49,\"curve\":\"linear\"},{\"atTick\":5227,\"bpm\":231},{\"atTick\":7300,\"bpm\":88,\"curve\":\"step\"}],\"meterMap\":[{\"atTick\":3840,\"numerator\":3,\"denominator\":4},{\"atTick\":9600,\"numerator\":7,\"denominator\":8}]}")
+    let segs = tempo_segments(t)
+    assert segs.len() == 4
+    assert segs[0].at_tick == 0 && segs[0].bpm == 93 && segs[0].curve is .None
+    assert segs[1].at_tick == 123 && segs[1].bpm == 49
+    assert segs[3].curve is .Some(TempoCurve.Step)
+    let meters = meter_segments(t)
+    assert meters.len() == 3
+    assert meters[0].at_tick == 0 && meters[0].numerator == 4 && meters[0].denominator == 4
+    assert meters[1].at_tick == 3840 && meters[1].numerator == 3 && meters[1].denominator == 4
+    assert meters[2].at_tick == 9600 && meters[2].numerator == 7 && meters[2].denominator == 8
+    assert frame_at(t, 0, 48000) == 0
+    assert frame_at(t, 123, 48000) == 3968
+    assert frame_at(t, 124, 48000) == 4029
+    assert frame_at(t, 959, 48000) == 43949
+    assert frame_at(t, 960, 48000) == 43987
+    assert frame_at(t, 5227, 48000) == 134422
+    assert frame_at(t, 7300, 48000) == 161344
+    assert frame_at(t, 9600, 48000) == 239754
+    assert frame_at(t, 245760, 48000) == 8290663
+    assert tick_at(t, 3968, 48000) == 123
+    assert tick_at(t, 4029, 48000) == 124
+    assert tick_at(t, 134422, 48000) == 5227
+    assert tick_at(t, 239754, 48000) == 9600
+    assert bpm_at(t, 0) == 93.0
+    assert bpm_at(t, 122) == 93.0
+    assert bpm_at(t, 123) == 49.0
+    assert bpm_at(t, 5227) == 231.0
+    assert bpm_at(t, 7300) == 88.0
+    let mid = bpm_at(t, 124)
+    assert mid > 49.0 && mid < 50.0
+    let near33 = parse_ok("{\"bpm\":33}")
+    assert tick_to_frame(22, 33, 44100) == 1838
+    assert frame_at(near33, 22, 44100) == 1837
+    assert tick_at(near33, 1837, 44100) == 22
+    assert tick_at(near33, 1838, 44100) == 22
+    assert seconds_at(near33, 0) == 0.0
+    let linear = parse_ok("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":\"linear\"},{\"atTick\":960,\"bpm\":60}]}")
+    let sec = seconds_at(linear, 960)
+    let delta = sec - 0.6931471805599453
+    assert delta > -1e-12 && delta < 1e-12
+    assert timing_key(linear) == "[[{\"atTick\":0,\"bpm\":120,\"curve\":\"linear\"},{\"atTick\":960,\"bpm\":60}],[{\"atTick\":0,\"numerator\":4,\"denominator\":4}]]"
+    let explicit_step = parse_ok("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":\"step\"}]}")
+    assert timing_key(explicit_step) == "[[{\"atTick\":0,\"bpm\":120,\"curve\":\"step\"}],[{\"atTick\":0,\"numerator\":4,\"denominator\":4}]]"
+    let after = parse_ok("{\"bpm\":120,\"tempoMap\":[{\"atTick\":960,\"bpm\":60}]}")
+    assert tempo_segments(after)[0].at_tick == 0 && tempo_segments(after)[0].bpm == 120
+    assert tempo_segments(after)[1].at_tick == 960 && tempo_segments(after)[1].bpm == 60
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> f64 {
+    match jget(v, key).as_f64() {
+        .Some(x) => x,
+        .None => {
+            assert false
+            0.0
+        }
+    }
+}
+
+priv fn juint(v: std.json.Value, key: str) -> u64 {
+    match jget(v, key).as_u64() {
+        .Some(x) => x,
+        .None => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    match jget(v, key).as_str() {
+        .Some(x) => x,
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn jabs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+test "native-timing-fixture" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/timing.json")?
+        let root: std.json.Value = std.json.Value.parse(text) ?? std.json.Value.Null
+        let rows = match jget(root, "rows") {
+            .List { items } => items,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert rows.len() == 7
+        for i in 0..rows.len() {
+            let row = rows.get(i).clone()
+            let spec = jget(row, "timing")
+            let timing = match parse(spec) {
+                .Ok(t) => t,
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            let rate = juint(row, "rate")
+            let base_bpm = juint(spec, "bpm")
+            let samples = match jget(row, "samples") {
+                .List { items } => items,
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            for j in 0..samples.len() {
+                let sample = match samples.get(j) {
+                    .List { items } => items,
+                    _ => {
+                        assert false
+                        return
+                    }
+                }
+                assert sample.len() == 8
+                let tick = sample.get(0).as_u64() ?? 999999999
+                let frame = sample.get(1).as_u64() ?? 999999999
+                let inverse = sample.get(2).as_u64() ?? 999999999
+                let bar = sample.get(3).as_u64() ?? 999999999
+                let bar_tick = sample.get(4).as_u64() ?? 999999999
+                let bpm = sample.get(5).as_f64() ?? -1.0
+                let seconds = sample.get(6).as_f64() ?? -1.0
+                let legacy = sample.get(7).as_u64() ?? 999999999
+                assert frame_at(timing, tick, rate) == frame
+                assert tick_at(timing, frame, rate) == inverse
+                assert bar_at(timing, tick) == bar
+                assert bar_start(timing, bar) == bar_tick
+                assert jabs(bpm_at(timing, tick) - bpm) <= 1e-9
+                assert jabs(seconds_at(timing, tick) - seconds) <= 1e-9
+                assert tick_to_frame(tick, base_bpm, rate) == legacy
+            }
+        }
+        let errors = match jget(root, "errors") {
+            .List { items } => items,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert errors.len() == 2
+        for i in 0..errors.len() {
+            let row = errors.get(i).clone()
+            let err = jget(row, "error")
+            let expected = "${jstr(err, "code")}: ${jstr(err, "message")}"
+            match parse(jget(row, "timing")) {
+                .Err(e) => assert e == expected,
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "native-meter-grid-and-bars" {
+    let t = parse_ok("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":3,\"denominator\":4},{\"atTick\":17280,\"numerator\":7,\"denominator\":8},{\"atTick\":30720,\"numerator\":1,\"denominator\":32}]}")
+    assert bar_start(t, 1) == 0
+    assert bar_start(t, 2) == 2880
+    assert bar_start(t, 7) == 17280
+    assert bar_start(t, 11) == 30720
+    let far = 2_000_000
+    assert bar_start(t, far) == 30720 + (far - 11) * 120
+    assert bar_at(t, 30720 + (far - 11) * 120 + 119) == far
+    assert bar_at(t, 0) == 1
+    assert bar_at(t, 2879) == 1
+    assert bar_at(t, 2880) == 2
+    let m = meter_at_tick(t, 30720)
+    assert m.at_tick == 30720 && m.numerator == 1 && m.denominator == 32
+    assert meter_ticks_per_bar(MeterPoint { at_tick: 0, numerator: 6, denominator: 8 }) == 2880.0
+    let three = parse_ok("{\"bpm\":120,\"meterMap\":[{\"atTick\":3840,\"numerator\":3,\"denominator\":4}]}")
+    assert bar_to_frame(three, 2, 48000) == 96000
+    assert bar_start_at_or_after(three, 0, 48000) == 0
+    assert bar_start_at_or_after(three, 96001, 48000) == 168000
+    assert bar_start_frames(parse_ok("{\"bpm\":120}"), 48000, 100000) is .None
+    match bar_start_frames(three, 48000, 100000) {
+        .Some(frames) => {
+            assert frames.len() == 3
+            assert frames[0] == 0
+            assert frames[1] == 96000
+            assert frames[2] == 168000
+        }
+        .None => assert false,
+    }
+    match bar_frames(three, 3, 3, 48000) {
+        .Err(e) => assert e == "untilBar 3 must be after fromBar 3",
+        .Ok(_) => assert false,
+    }
+    match bar_frames(three, 0, 2, 48000) {
+        .Err(e) => assert e == "fromBar must be an integer in 1..268435455",
+        .Ok(_) => assert false,
+    }
+}
+
+test "native-validation-and-parse-errors" {
+    assert validate_tick(MAX_TICK).is_ok()
+    assert validate_tick(MAX_TICK + 1).err() == .Some("tick must be an integer in 0..268435455")
+    assert validate_bpm(30).is_ok()
+    assert validate_bpm(29).err() == .Some("bpm must be an integer in 30..300")
+    assert validate_bpm(301).err() == .Some("bpm must be an integer in 30..300")
+    assert validate_rate(1).is_ok()
+    assert validate_rate(0).err() == .Some("sampleRate must be an integer in 1..384000")
+    assert validate_rate(384001).err() == .Some("sampleRate must be an integer in 1..384000")
+    assert validate_frame(MAX_SAFE_INTEGER).is_ok()
+    assert validate_frame(MAX_SAFE_INTEGER + 1).err() == .Some("frame must be an integer in 0..9007199254740991")
+    assert validate_bar(1).is_ok()
+    assert validate_bar(0).err() == .Some("bar must be an integer in 1..268435455")
+    assert parse_err("[]") == "Expected score object"
+    assert parse_err("{}") == "bpm must be an integer in 30..300"
+    assert parse_err("{\"bpm\":120.5}") == "bpm must be an integer in 30..300"
+    assert parse_err("{\"bpm\":\"120\"}") == "bpm must be an integer in 30..300"
+    let t120 = parse_ok("{\"bpm\":120.0}")
+    assert frame_at(t120, 960, 48000) == 24000
+    let t120e = parse_ok("{\"bpm\":1.2e2}")
+    assert frame_at(t120e, 960, 48000) == 24000
+    assert parse_err("{\"bpm\":120,\"tempoMap\":null}") == "Expected tempoMap array"
+    let empty_tempo = parse_ok("{\"bpm\":120,\"tempoMap\":[]}")
+    assert tempo_segments(empty_tempo).len() == 1
+    assert parse_err("{\"bpm\":120,\"tempoMap\":[null]}") == "Expected tempoMap point object"
+    assert parse_err("{\"bpm\":120,\"tempoMap\":[{\"atTick\":10,\"bpm\":120},{\"atTick\":10,\"bpm\":130}]}") == "tempoMap atTick must increase"
+    assert parse_err("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":999}]}") == "tempoMap bpm must be an integer in 30..300"
+    assert parse_err("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":\"exp\"}]}") == "tempoMap curve must be \"step\" or \"linear\", got \"exp\""
+    let unknown = parse_err("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"bogus\":1}]}")
+    assert unknown == "UNKNOWN_FIELD: unknown field \"bogus\" in tempoMap; allowed: atTick, bpm, curve"
+    let unknown_score = parse_err("{\"bpm\":120,\"bogus\":1}")
+    assert unknown_score.starts_with("UNKNOWN_FIELD: unknown field \"bogus\" in score; allowed: version, bpm, tempoMap")
+    assert parse_err("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":3,\"denominator\":3}]}") == "meterMap denominator must be a power of two, got 3"
+    assert parse_err("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":0,\"denominator\":4}]}") == "meterMap numerator must be an integer in 1..32"
+    assert parse_err("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":6,\"denominator\":8},{\"atTick\":7680,\"numerator\":3,\"denominator\":4}]}") == "METER_NOT_ON_BAR_LINE: meterMap[1] atTick 7680 is mid-bar: bar 3 of the 6/8 section that starts at tick 0 spans ticks 5760..8640 (2880 ticks per bar). A meter change must start on a bar line; nearest valid atTick is 8640 (start of bar 4); the neighbouring bar line is 5760"
+    let first = parse_err("{\"bpm\":120,\"meterMap\":[{\"atTick\":1000,\"numerator\":3,\"denominator\":4}]}")
+    assert first.contains("default 4/4 before the first point")
+    assert first.contains("nearest valid atTick is 0 (start of bar 1)")
+    let dup = parse_err("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":4,\"denominator\":4},{\"atTick\":1,\"numerator\":3,\"denominator\":4}]}")
+    assert dup.contains("nearest valid atTick is 3840 (start of bar 2)")
+    assert validate(std.json.Value.parse("{\"bpm\":120}") ?? std.json.Value.Null).is_ok()
+}
+
+test "timing-generated" (seed: u64, mut t: std.Tape) {
+    let bpm = t.uint_span(40, 240)
+    let lead = t.uint_span(0, 3)
+    let first_index = t.uint_span(0, 7)
+    let change_count = t.uint_span(0, 5)
+    let map: Vec<MeterPoint> = []
+    let start_tick: u64 = lead * 3840
+    let (cur_n0, cur_d0) = meter_choice(first_index)
+    let json: str = "{\"bpm\":"
+    json.push("${bpm}")
+    json.push(",\"meterMap\":[")
+    loop (i: u64 = 0, at: u64 = start_tick, n: u64 = cur_n0, d: u64 = cur_d0) {
+        if i > 0 { json.push(",") }
+        json.push("{\"atTick\":${at},\"numerator\":${n},\"denominator\":${d}}")
+        map.push(MeterPoint { at_tick: at, numerator: n, denominator: d })
+        if i >= change_count { break }
+        let bars = t.uint_span(1, 4)
+        let next_index = t.uint_span(0, 7)
+        let next_at = at + bars * ((n * 4 * 960) / d)
+        let (nn, nd) = meter_choice(next_index)
+        continue(i + 1, next_at, nn, nd)
+    }
+    json.push("]}")
+    let raw: std.json.Value = std.json.Value.parse(json) ?? std.json.Value.Null
+    let timing = match parse(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let bars: Vec<u64> = [0]
+    for b in 1..60 {
+        let prev = bars[b - 1]
+        let active: MeterPoint = loop (i: u64 = map.len()) {
+            if i == 0 { break MeterPoint { at_tick: 0, numerator: 4, denominator: 4 } }
+            let p = map[i - 1]
+            if p.at_tick <= prev { break p }
+            continue(i - 1)
+        }
+        bars.push(prev + (active.numerator * 4 * 960) / active.denominator)
+    }
+    for b in 1..60 {
+        let start = bars[b - 1]
+        assert bar_start(timing, b) == start
+        assert bar_at(timing, start) == b
+        if b > 1 {
+            assert bar_at(timing, start - 1) == b - 1
+        }
+    }
+    let last_tick = bars[59]
+    let tick = t.uint_span(0, last_tick)
+    let expected_bar: u64 = loop (b: u64 = 1) {
+        if b < 60 && bars[b] <= tick { continue(b + 1) }
+        break b
+    }
+    assert bar_at(timing, tick) == expected_bar
+    let prev_tick = if tick > 0 { tick - 1 } else { 0 }
+    let next_tick = if tick < MAX_TICK { tick + 1 } else { tick }
+    let f_prev = frame_at(timing, prev_tick, 48000)
+    let f_here = frame_at(timing, tick, 48000)
+    let f_next = frame_at(timing, next_tick, 48000)
+    assert f_here >= f_prev
+    assert f_next >= f_here
+    let back = tick_at(timing, f_here, 48000)
+    let tick_delta = if back > tick { back - tick } else { tick - back }
+    assert tick_delta <= 1
+    let segs = tempo_segments(timing)
+    let min_bpm = loop (i: u64 = 0, lo: u64 = 1000) {
+        if i >= segs.len() { break lo }
+        continue(i + 1, if segs[i].bpm < lo { segs[i].bpm } else { lo })
+    }
+    let max_bpm = loop (i: u64 = 0, hi: u64 = 0) {
+        if i >= segs.len() { break hi }
+        continue(i + 1, if segs[i].bpm > hi { segs[i].bpm } else { hi })
+    }
+    let at_bpm = bpm_at(timing, tick)
+    assert at_bpm >= min_bpm.to_f64() - 1e-9
+    assert at_bpm <= max_bpm.to_f64() + 1e-9
+    let s_here = seconds_at(timing, tick)
+    let s_next = seconds_at(timing, next_tick)
+    assert s_next >= s_here
+    let bar_start_frame = bar_to_frame(timing, expected_bar, 48000)
+    assert bar_start_frame <= f_here
+}

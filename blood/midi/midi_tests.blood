@@ -1,0 +1,241 @@
+namespace midi;
+
+priv fn j(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn must_encode(score: std.json.Value, expanded: std.json.Value) -> Vec<u8> {
+    match encode(score, expanded) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+priv fn err_text(score: std.json.Value, expanded: std.json.Value) -> str {
+    match encode(score, expanded) {
+        .Ok(_) => "OK",
+        .Err(e) => e,
+    }
+}
+
+priv fn eq_bytes(got: Vec<u8>, want: [u8]) -> bool {
+    std.bytes.eq(got.view_of(), want)
+}
+
+priv fn simple_score(bpm: u64) -> std.json.Value {
+    j("{\"version\":1,\"bpm\":${bpm}}")
+}
+
+priv fn one_track(name: str, notes_json: str, allow: bool) -> std.json.Value {
+    let a: str = if allow { "true" } else { "false" }
+    j("[{\"id\":\"t1\",\"name\":\"${name}\",\"notes\":${notes_json},\"allowOverlap\":${a}}]")
+}
+
+priv fn const_note() -> std.json.Value {
+    one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]", false)
+}
+
+test "native-exact-constant-score-bytes" {
+    let out = must_encode(simple_score(120), const_note())
+    let want: [u8; 68] = [
+        0x4d, 0x54, 0x68, 0x64, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x02, 0x03, 0xc0,
+        0x4d, 0x54, 0x72, 0x6b, 0x00, 0x00, 0x00, 0x13,
+        0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20,
+        0x00, 0xff, 0x58, 0x04, 0x04, 0x02, 0x18, 0x08,
+        0x00, 0xff, 0x2f, 0x00,
+        0x4d, 0x54, 0x72, 0x6b, 0x00, 0x00, 0x00, 0x13,
+        0x00, 0xff, 0x03, 0x02, 0x54, 0x31,
+        0x00, 0x90, 0x3c, 0x64,
+        0x83, 0x60, 0x80, 0x3c, 0x00,
+        0x00, 0xff, 0x2f, 0x00,
+    ]
+    assert out.len() == 68u64
+    assert eq_bytes(out, want)
+}
+
+test "native-exact-cc-lane-step-bytes" {
+    let score = j("{\"bpm\":120,\"automation\":[{\"id\":\"ex\",\"target\":{\"kind\":\"track\",\"id\":\"t1\",\"parameter\":\"cc11\"},\"unit\":\"normalized\",\"curve\":\"step\",\"points\":[{\"tick\":0,\"value\":1},{\"tick\":480,\"value\":0.5}]}]}")
+    let out = must_encode(score, const_note())
+    let want: [u8; 76] = [
+        0x4d, 0x54, 0x68, 0x64, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x02, 0x03, 0xc0,
+        0x4d, 0x54, 0x72, 0x6b, 0x00, 0x00, 0x00, 0x13,
+        0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20,
+        0x00, 0xff, 0x58, 0x04, 0x04, 0x02, 0x18, 0x08,
+        0x00, 0xff, 0x2f, 0x00,
+        0x4d, 0x54, 0x72, 0x6b, 0x00, 0x00, 0x00, 0x1b,
+        0x00, 0xff, 0x03, 0x02, 0x54, 0x31,
+        0x00, 0xb0, 0x0b, 0x7f,
+        0x00, 0x90, 0x3c, 0x64,
+        0x83, 0x60, 0x80, 0x3c, 0x00,
+        0x00, 0xb0, 0x0b, 0x40,
+        0x00, 0xff, 0x2f, 0x00,
+    ]
+    assert out.len() == 76u64
+    assert eq_bytes(out, want)
+}
+
+test "native-meter-and-tempo-step-change" {
+    let score = j("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":90},{\"atTick\":2880,\"bpm\":180}],\"meterMap\":[{\"atTick\":0,\"numerator\":3,\"denominator\":4},{\"atTick\":2880,\"numerator\":6,\"denominator\":8}]}")
+    let out = must_encode(score, one_track("T1", "[]", false))
+    assert out.len() > 14u64
+    assert out[0] == 0x4du8 && out[1] == 0x54u8 && out[2] == 0x68u8 && out[3] == 0x64u8
+    assert out[10] == 0x00u8 && out[11] == 0x02u8 && out[12] == 0x03u8 && out[13] == 0xc0u8
+    let cond_start = 14u64
+    let cond_len = (out[cond_start + 4].to_u64() << 24) | (out[cond_start + 5].to_u64() << 16) | (out[cond_start + 6].to_u64() << 8) | out[cond_start + 7].to_u64()
+    assert cond_len == 35u64
+    let d = cond_start + 8
+    assert out[d] == 0x00u8 && out[d + 1] == 0xffu8 && out[d + 2] == 0x51u8 && out[d + 3] == 0x03u8
+    assert out[d + 4] == 0x0au8 && out[d + 5] == 0x2cu8 && out[d + 6] == 0x2bu8
+    let d2 = d + 7u64
+    assert out[d2] == 0x00u8 && out[d2 + 1] == 0xffu8 && out[d2 + 2] == 0x58u8 && out[d2 + 3] == 0x04u8
+    assert out[d2 + 4] == 3u8 && out[d2 + 5] == 2u8 && out[d2 + 6] == 24u8 && out[d2 + 7] == 8u8
+    let d3 = d2 + 8u64
+    assert out[d3] == 0x96u8 && out[d3 + 1] == 0x40u8
+    assert out[d3 + 2] == 0xffu8 && out[d3 + 3] == 0x51u8 && out[d3 + 4] == 0x03u8
+    assert out[d3 + 5] == 0x05u8 && out[d3 + 6] == 0x16u8 && out[d3 + 7] == 0x15u8
+    let d4 = d3 + 8u64
+    assert out[d4] == 0x00u8 && out[d4 + 1] == 0xffu8 && out[d4 + 2] == 0x58u8 && out[d4 + 3] == 0x04u8
+    assert out[d4 + 4] == 6u8 && out[d4 + 5] == 3u8 && out[d4 + 6] == 24u8 && out[d4 + 7] == 8u8
+    let d5 = d4 + 8u64
+    assert out[d5] == 0x00u8 && out[d5 + 1] == 0xffu8 && out[d5 + 2] == 0x2fu8 && out[d5 + 3] == 0x00u8
+}
+
+priv fn count_tempo_events(bytes: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    let lim = bytes.len()
+    let idx = 0u64
+    while idx + 2 < lim {
+        if bytes[idx] == 0xffu8 && bytes[idx + 1] == 0x51u8 && bytes[idx + 2] == 0x03u8 { n += 1 }
+        idx += 1
+    }
+    n
+}
+
+test "native-linear-tempo-ramp-bounded-events" {
+    let score = j("{\"bpm\":60,\"tempoMap\":[{\"atTick\":0,\"bpm\":60,\"curve\":\"linear\"},{\"atTick\":3840,\"bpm\":180}]}")
+    let out = must_encode(score, one_track("T1", "[]", false))
+    assert count_tempo_events(out) == 129u64
+}
+
+test "native-rejects-track-limit-and-bad-inputs" {
+    let score = simple_score(120)
+    let text: str = "["
+    for i in 0..17u64 {
+        if i > 0 { text.push(",") }
+        let s: str = "{\"id\":\"t"
+        s.push_u64(i)
+        s.push("\",\"name\":\"T")
+        s.push_u64(i)
+        s.push("\",\"notes\":[],\"allowOverlap\":false}")
+        text.push(s)
+    }
+    text.push("]")
+    assert err_text(score, j(text)) == "MIDI_TRACK_LIMIT: MIDI export supports at most 16 tracks (one channel each); the score has 17"
+    let ramp_note = one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"bendCents\":{\"from\":-100,\"to\":0,\"ticks\":120}}]", false)
+    let ramp_err = err_text(score, ramp_note)
+    assert ramp_err == "MIDI 1 export cannot preserve independent note ramps; bounce WAV or export a score copy without bendCents/expression ramps"
+    let expr_ramp = one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"expression\":{\"from\":1,\"to\":0.5,\"ticks\":10}}]", false)
+    assert err_text(score, expr_ramp) == ramp_err
+    let curves = one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"expression\":{\"bend\":[{\"offsetTick\":0,\"semitones\":0},{\"offsetTick\":480,\"semitones\":1}]}}]", false)
+    assert must_encode(score, curves).len() > 0u64
+    let overlap = one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"at\":240,\"duration\":240,\"pitch\":60,\"velocity\":90}]", false)
+    assert err_text(score, overlap) == "Overlapping pitch 60 on T1 at tick 240"
+    let layered = one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"at\":240,\"duration\":240,\"pitch\":60,\"velocity\":90}]", true)
+    assert must_encode(score, layered).len() > 0u64
+    assert err_text(j("{\"bpm\":400}"), const_note()) == "bpm must be an integer in 30..300"
+    assert err_text(j("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":6,\"denominator\":8},{\"atTick\":7680,\"numerator\":3,\"denominator\":4}]}"), const_note()) == "METER_NOT_ON_BAR_LINE: meterMap[1] atTick 7680 is mid-bar: bar 3 of the 6/8 section that starts at tick 0 spans ticks 5760..8640 (2880 ticks per bar). A meter change must start on a bar line; nearest valid atTick is 8640 (start of bar 4); the neighbouring bar line is 5760"
+    assert err_text(j("{\"bpm\":120,\"meterMap\":[{\"atTick\":1000,\"numerator\":3,\"denominator\":4}]}"), const_note()) == "METER_NOT_ON_BAR_LINE: meterMap[0] atTick 1000 is mid-bar: bar 1 of the default 4/4 before the first point spans ticks 0..3840 (3840 ticks per bar). A meter change must start on a bar line; nearest valid atTick is 0 (start of bar 1); the neighbouring bar line is 3840"
+    assert err_text(score, j("{}")) == "Expected expanded tracks array"
+}
+
+test "native-rejects-too-many-tempo-events" {
+    let text: str = "{\"bpm\":60,\"tempoMap\":["
+    for i in 0..66u64 {
+        if i > 0 { text.push(",") }
+        let tick = i * 15360u64
+        let bpm: u64 = if i % 2 == 0 { 60 } else { 180 }
+        text.push("{")
+        text.push("\""); text.push("atTick"); text.push("\""); text.push(":"); text.push_u64(tick); text.push(",")
+        text.push("\""); text.push("bpm"); text.push("\""); text.push(":"); text.push_u64(bpm); text.push(",")
+        text.push("\""); text.push("curve"); text.push("\""); text.push(":"); text.push("\""); text.push("linear"); text.push("\"")
+        text.push("}")
+    }
+    text.push("]"); text.push("}")
+    assert err_text(j(text), one_track("T1", "[]", false)) == "MIDI_TEMPO_EVENTS: MIDI export would need 8321 tempo events to approximate the linear tempo ramps (limit 8192)"
+}
+
+test "native-exact-implicit-tempo-and-meter-conductor" {
+    let score = j("{\"bpm\":120,\"tempoMap\":[{\"atTick\":1920,\"bpm\":60,\"curve\":\"step\"}],\"meterMap\":[{\"atTick\":3840,\"numerator\":3,\"denominator\":4}]}")
+    let out = must_encode(score, one_track("A", "[]", false))
+    let want: [u8; 75] = [
+        0x4d, 0x54, 0x68, 0x64, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x02, 0x03, 0xc0,
+        0x4d, 0x54, 0x72, 0x6b, 0x00, 0x00, 0x00, 0x24,
+        0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20,
+        0x00, 0xff, 0x58, 0x04, 0x04, 0x02, 0x18, 0x08,
+        0x8f, 0x00, 0xff, 0x51, 0x03, 0x0f, 0x42, 0x40,
+        0x8f, 0x00, 0xff, 0x58, 0x04, 0x03, 0x02, 0x18, 0x08,
+        0x00, 0xff, 0x2f, 0x00,
+        0x4d, 0x54, 0x72, 0x6b, 0x00, 0x00, 0x00, 0x09,
+        0x00, 0xff, 0x03, 0x01, 0x41, 0x00, 0xff, 0x2f, 0x00,
+    ]
+    assert out.len() == 75u64
+    assert eq_bytes(out, want)
+}
+
+test "native-multi-track-channel-assignment-and-header" {
+    let expanded = j("[{\"id\":\"t1\",\"name\":\"A\",\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}],\"allowOverlap\":false},{\"id\":\"t2\",\"name\":\"B\",\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}],\"allowOverlap\":false}]")
+    let out = must_encode(simple_score(120), expanded)
+    assert out.len() == 93u64
+    assert out[8] == 0x00u8 && out[9] == 0x01u8 && out[10] == 0x00u8 && out[11] == 0x03u8
+    assert out[12] == 0x03u8 && out[13] == 0xc0u8
+    assert out[45] == 0x00u8 && out[46] == 0x00u8 && out[47] == 0x00u8 && out[48] == 0x12u8
+    assert out[53] == 0x41u8
+    assert out[54] == 0x00u8 && out[55] == 0x90u8 && out[56] == 0x3cu8
+    assert out[58] == 0x83u8 && out[59] == 0x60u8 && out[60] == 0x80u8 && out[62] == 0x00u8
+    assert out[71] == 0x00u8 && out[72] == 0x00u8 && out[73] == 0x00u8 && out[74] == 0x12u8
+    assert out[79] == 0x42u8
+    assert out[80] == 0x00u8 && out[81] == 0x91u8 && out[82] == 0x3cu8
+    assert out[84] == 0x83u8 && out[85] == 0x60u8 && out[86] == 0x81u8 && out[88] == 0x00u8
+}
+
+test "native-note-expression-curves-and-bend-reset" {
+    let score = simple_score(120)
+    let notes = one_track("E", "[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"detuneCents\":50,\"expression\":{\"bend\":[{\"offsetTick\":0,\"semitones\":0},{\"offsetTick\":480,\"semitones\":1}],\"pressure\":[{\"offsetTick\":100,\"value\":1}],\"brightness\":[{\"offsetTick\":200,\"value\":0.5}]}}]", false)
+    let out = must_encode(score, notes)
+    let rpn: [u8; 16] = [0x00, 0xb0, 0x65, 0x00, 0x00, 0xb0, 0x64, 0x00, 0x00, 0xb0, 0x06, 0x0c, 0x00, 0xb0, 0x26, 0x00]
+    let d = 14u64 + 8u64 + 19u64 + 8u64 + 5u64
+    for i in 0..16u64 {
+        assert out[d + i] == rpn[i]
+    }
+    let tail: [u8; 7] = [0x00, 0xe0, 0x00, 0x40, 0x00, 0xff, 0x2f]
+    let start = out.len() - 8u64
+    for i in 0..7u64 {
+        assert out[start + i] == tail[i]
+    }
+    let pressure: [u8; 4] = [0x28, 0xd0, 0x7f, 0x14]
+    let found_pressure = false
+    let found_brightness = false
+    let i = 0u64
+    while i + 4 <= out.len() {
+        if out[i] == pressure[0] && out[i + 1] == pressure[1] && out[i + 2] == pressure[2] && out[i + 3] == pressure[3] {
+            found_pressure = true
+        }
+        if out[i] == 0x14u8 && out[i + 1] == 0xb0u8 && out[i + 2] == 0x4au8 && out[i + 3] == 0x40u8 {
+            found_brightness = true
+        }
+        i += 1
+    }
+    assert found_pressure
+    assert found_brightness
+}
+
+test "native-rejects-invalid-timing-fields" {
+    let score = simple_score(120)
+    assert err_text(j("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":null}]}"), const_note()) == "tempoMap curve must be \"step\" or \"linear\", got null"
+    assert err_text(j("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":\"bounce\"}]}"), const_note()) == "tempoMap curve must be \"step\" or \"linear\", got \"bounce\""
+    assert err_text(j("{\"bpm\":120,\"tempoMap\":[{\"atTick\":10,\"bpm\":120},{\"atTick\":10,\"bpm\":120}]}"), const_note()) == "tempoMap atTick must increase"
+    assert err_text(j("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":4,\"denominator\":3}]}"), const_note()) == "meterMap denominator must be a power of two, got 3"
+    assert err_text(j("{\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":4,\"denominator\":4},{\"atTick\":0,\"numerator\":3,\"denominator\":4}]}"), const_note()) == "meterMap atTick must increase"
+    assert err_text(score, one_track("T1", "[{\"at\":0,\"duration\":480,\"pitch\":128,\"velocity\":100}]", false)) == "note 0 pitch must be an integer in 0..127"
+    assert err_text(score, j("[{\"id\":\"t1\",\"name\":\"T1\",\"notes\":[],\"allowOverlap\":\"yes\"}]")) == "track 0 allowOverlap must be a boolean"
+}

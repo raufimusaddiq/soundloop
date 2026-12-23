@@ -1,0 +1,1485 @@
+namespace routing
+
+pub const CONVOLVER_PART: f64 = 512.0
+pub const EQ_LINPHASE_M: f64 = 1024.0
+pub const EQ_LINPHASE_LATENCY: f64 = 1536.0
+pub const SAT_HALFBAND_M: f64 = 24.0
+
+pub struct PluginEntry {
+    pub id: str,
+    pub latency_frames: f64,
+    pub sidechain: bool,
+}
+
+pub struct IrFrames {
+    pub device: str,
+    pub frames: u64,
+}
+
+pub struct Options {
+    pub sample_rate: f64,
+    pub plugins: Vec<PluginEntry>,
+    pub ir_frames: Vec<IrFrames>,
+}
+
+pub fn Options.new() -> Options {
+    Options { sample_rate: 48000.0, plugins: [], ir_frames: [] }
+}
+
+priv struct Key {
+    node: str,
+    tap: str,
+    has_tap: bool,
+}
+
+priv struct Track {
+    id: str,
+    output: str,
+    has_output: bool,
+    gain_db: f64,
+    pan: f64,
+    mute: bool,
+    solo: bool,
+    has_clips: bool,
+    has_audio: bool,
+    baked: Vec<str>,
+}
+
+priv struct Device {
+    id: str,
+    typ: str,
+    params: std.json.Value,
+    key: Option<Key>,
+    raw: std.json.Value,
+}
+
+priv struct Chain {
+    id: str,
+    owner: str,
+    order: Vec<str>,
+}
+
+priv struct Bus {
+    id: str,
+    output: str,
+    gain_db: f64,
+    pan: f64,
+}
+
+priv struct Return {
+    id: str,
+    output: str,
+    gain_db: f64,
+    pan: f64,
+}
+
+priv struct Send {
+    id: str,
+    has_id: bool,
+    from: str,
+    to: str,
+    tap: Option<str>,
+    gain_db: Option<f64>,
+}
+
+@derive(Copy)
+priv struct Point {
+    tick: f64,
+    value: f64,
+}
+
+priv struct Lane {
+    id: str,
+    device: Option<str>,
+    parameter: Option<str>,
+    unit: str,
+    points: Vec<Point>,
+    raw: std.json.Value,
+}
+
+priv struct ScoreModel {
+    bpm: f64,
+    has_bpm: bool,
+    tempo_points: Vec<f64>,
+    tracks: Vec<Track>,
+    devices: Vec<Device>,
+    chains: Vec<Chain>,
+    buses: Vec<Bus>,
+    returns: Vec<Return>,
+    sends: Vec<Send>,
+    lanes: Vec<Lane>,
+}
+
+priv struct GDevice {
+    id: str,
+    typ: str,
+    params: std.json.Value,
+    automation: Vec<std.json.Value>,
+    raw: std.json.Value,
+    latency_ms: f64,
+    tail_ms: f64,
+}
+
+priv struct Node {
+    id: str,
+    kind: str,
+    inserts: Vec<GDevice>,
+    output: str,
+    gain_db: f64,
+    pan: f64,
+    latency_ms: f64,
+    path_ms: f64,
+    alignment_ms: f64,
+    tail_ms: f64,
+    silent: bool,
+    live: bool,
+    track_idx: Option<u64>,
+}
+
+priv struct Edge {
+    from: str,
+    to: str,
+    via: str,
+    has_tap: bool,
+    tap: str,
+    has_gain_db: bool,
+    gain_db: f64,
+    has_device: bool,
+    device: str,
+    has_send_id: bool,
+    send_id: str,
+    alignment_ms: f64,
+    active: bool,
+    from_idx: u64,
+    to_idx: u64,
+}
+
+@derive(Copy)
+priv struct Spec {
+    min: f64,
+    max: f64,
+    choice: bool,
+}
+
+priv fn get_str(v: view std.json.Value, key: str, def: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => def.clone(),
+        },
+        .None => def.clone(),
+    }
+}
+
+priv fn opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Some(s),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn get_f64(v: view std.json.Value, key: str, def: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => n,
+            .None => def,
+        },
+        .None => def,
+    }
+}
+
+priv fn opt_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => .Some(n),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn get_bool(v: view std.json.Value, key: str, def: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => b,
+            .None => def,
+        },
+        .None => def,
+    }
+}
+
+priv fn has_key(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn list_len(v: view std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .List { items } => items.len(),
+            _ => 0,
+        },
+        .None => 0,
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn parse_track(v: view std.json.Value) -> Track {
+    let id = get_str(v, "id", "")
+    let has_output = has_key(v, "output")
+    let output = if has_output { get_str(v, "output", "undefined") } else { "premaster" }
+    let has_audio = audio_any(v)
+    let baked: Vec<str> = []
+    match v.get_view("frozen") {
+        .Some(f) => match f.get_view("chain") {
+            .Some(c) => match c.get_view("order") {
+                .Some(o) => match o {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            let item = items.slice(i, i + 1)[0]
+                            match item.as_str() {
+                                .Some(s) => baked.push(s),
+                                .None => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    Track {
+        id: id,
+        output: output,
+        has_output: has_output,
+        gain_db: get_f64(v, "gainDb", 0.0),
+        pan: get_f64(v, "pan", 0.0),
+        mute: get_bool(v, "mute", false),
+        solo: get_bool(v, "solo", false),
+        has_clips: list_len(v, "clips") > 0,
+        has_audio: has_audio,
+        baked: baked,
+    }
+}
+
+priv fn audio_any(v: view std.json.Value) -> bool {
+    match v.get_view("audioClips") {
+        .Some(a) => match a {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1)[0]
+                    if !get_bool(item, "muted", false) { return true }
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn parse_device(v: view std.json.Value) -> Device {
+    let params = match v.get_view("params") {
+        .Some(x) => x.to_owned(),
+        .None => empty_object(),
+    }
+    let key: Option<Key> = match v.get_view("key") {
+        .Some(k) => {
+            let node = if has_key(k, "track") { get_str(k, "track", "undefined") }
+                else if has_key(k, "bus") { get_str(k, "bus", "undefined") }
+                else if has_key(k, "return") { get_str(k, "return", "undefined") }
+                else { "undefined" }
+            let tap = get_str(k, "tap", "")
+            Option.Some(Key { node: node, tap: tap, has_tap: has_key(k, "tap") })
+        },
+        .None => Option.None,
+    }
+    Device {
+        id: get_str(v, "id", ""),
+        typ: get_str(v, "type", ""),
+        params: params,
+        key: key,
+        raw: v.to_owned(),
+    }
+}
+
+priv fn parse_bus(v: view std.json.Value) -> Bus {
+    Bus {
+        id: get_str(v, "id", ""),
+        output: get_str(v, "output", "undefined"),
+        gain_db: get_f64(v, "gainDb", 0.0),
+        pan: get_f64(v, "pan", 0.0),
+    }
+}
+
+priv fn parse_return(v: view std.json.Value) -> Return {
+    Return {
+        id: get_str(v, "id", ""),
+        output: get_str(v, "output", "undefined"),
+        gain_db: get_f64(v, "gainDb", 0.0),
+        pan: get_f64(v, "pan", 0.0),
+    }
+}
+
+priv fn parse_send(v: view std.json.Value) -> Send {
+    Send {
+        id: get_str(v, "id", ""),
+        has_id: has_key(v, "id"),
+        from: get_str(v, "from", "undefined"),
+        to: get_str(v, "to", "undefined"),
+        tap: opt_str(v, "tap"),
+        gain_db: opt_f64(v, "gainDb"),
+    }
+}
+
+priv fn parse_lane(v: view std.json.Value) -> Lane {
+    let points: Vec<Point> = []
+    match v.get_view("points") {
+        .Some(p) => match p {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1)[0]
+                    points.push(Point { tick: get_f64(item, "tick", 0.0), value: get_f64(item, "value", 0.0) })
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    Lane {
+        id: get_str(v, "id", ""),
+        device: opt_str(v, "device"),
+        parameter: opt_str(v, "parameter"),
+        unit: get_str(v, "unit", ""),
+        points: points,
+        raw: v.to_owned(),
+    }
+}
+
+priv fn parse_score(score: view std.json.Value) -> ScoreModel {
+    let tracks: Vec<Track> = []
+    let devices: Vec<Device> = []
+    let chains: Vec<Chain> = []
+    let buses: Vec<Bus> = []
+    let returns: Vec<Return> = []
+    let sends: Vec<Send> = []
+    let lanes: Vec<Lane> = []
+    match score.get_view("tracks") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    tracks.push(parse_track(items.slice(i, i + 1)[0]))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match score.get_view("devices") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    devices.push(parse_device(items.slice(i, i + 1)[0]))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match score.get_view("chains") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.slice(i, i + 1)[0]
+                    let order: Vec<str> = []
+                    match item.get_view("order") {
+                        .Some(o) => match o {
+                            .List { items: oi } => {
+                                for j in 0..oi.len() {
+                                    match oi.slice(j, j + 1)[0].as_str() {
+                                        .Some(s) => order.push(s),
+                                        .None => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                    chains.push(Chain {
+                        id: get_str(item, "id", ""),
+                        owner: get_str(item, "owner", "undefined"),
+                        order: order,
+                    })
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match score.get_view("buses") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    buses.push(parse_bus(items.slice(i, i + 1)[0]))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match score.get_view("returns") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    returns.push(parse_return(items.slice(i, i + 1)[0]))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match score.get_view("sends") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    sends.push(parse_send(items.slice(i, i + 1)[0]))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match score.get_view("automation") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    lanes.push(parse_lane(items.slice(i, i + 1)[0]))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let tempo_points: Vec<f64> = []
+    match score.get_view("tempoMap") {
+        .Some(x) => match x {
+            .List { items } => {
+                if items.len() > 0 {
+                    let first_at = get_f64(items.slice(0, 1)[0], "atTick", 0.0)
+                    if first_at > 0.0 { tempo_points.push(get_f64(score, "bpm", 0.0)) }
+                    for i in 0..items.len() {
+                        tempo_points.push(get_f64(items.slice(i, i + 1)[0], "bpm", 0.0))
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    ScoreModel {
+        bpm: get_f64(score, "bpm", 0.0),
+        has_bpm: has_key(score, "bpm"),
+        tempo_points: tempo_points,
+        tracks: tracks,
+        devices: devices,
+        chains: chains,
+        buses: buses,
+        returns: returns,
+        sends: sends,
+        lanes: lanes,
+    }
+}
+
+priv fn slowest_bpm(m: ScoreModel) -> Result<f64, str> {
+    let b = m.bpm
+    if !m.has_bpm || !std.f64.is_finite(b) || b != std.f64.floor(b) || b < 30.0 || b > 300.0 {
+        return .Err("bpm must be an integer in 30..300")
+    }
+    if m.tempo_points.len() == 0 { return .Ok(b) }
+    let lo = m.tempo_points[0]
+    for i in 1..m.tempo_points.len() {
+        let x = m.tempo_points[i]
+        if x < lo { lo = x }
+    }
+    .Ok(lo)
+}
+
+priv fn clamp_num(v: f64, lo: f64, hi: f64) -> f64 {
+    let x = if v < lo { lo } else { v }
+    if x > hi { hi } else { x }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn param_num(params: std.json.Value, name: str, def: f64) -> f64 {
+    match params.get_view(name) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => n,
+            .None => def,
+        },
+        .None => def,
+    }
+}
+
+priv fn param_str(params: std.json.Value, name: str, def: str) -> str {
+    match params.get_view(name) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => def.clone(),
+        },
+        .None => def.clone(),
+    }
+}
+
+priv fn spec_of(typ: str, parameter: str) -> Option<Spec> {
+    if typ == "stock.tape" {
+        if parameter == "driveDb" { return .Some(Spec { min: 0.0, max: 36.0, choice: false }) }
+        if parameter == "wowDepthMs" { return .Some(Spec { min: 0.0, max: 10.0, choice: false }) }
+        if parameter == "flutterDepthMs" { return .Some(Spec { min: 0.0, max: 3.0, choice: false }) }
+        if parameter == "hissLevel" { return .Some(Spec { min: 0.0, max: 1.0, choice: false }) }
+        if parameter == "toneHz" { return .Some(Spec { min: 500.0, max: 20000.0, choice: false }) }
+        return .None
+    }
+    if typ == "stock.limiter" {
+        if parameter == "lookaheadMs" { return .Some(Spec { min: 0.0, max: 10.0, choice: false }) }
+        return .None
+    }
+    if typ == "stock.reverb" {
+        if parameter == "roomSize" { return .Some(Spec { min: 0.5, max: 2.0, choice: false }) }
+        if parameter == "modDepthMs" { return .Some(Spec { min: 0.0, max: 5.0, choice: false }) }
+        if parameter == "preDelayMs" { return .Some(Spec { min: 0.0, max: 500.0, choice: false }) }
+        if parameter == "decayS" { return .Some(Spec { min: 0.05, max: 30.0, choice: false }) }
+        return .None
+    }
+    if typ == "stock.convolver" {
+        if parameter == "decayTrimS" { return .Some(Spec { min: 0.1, max: 4.0, choice: false }) }
+        if parameter == "preDelayMs" { return .Some(Spec { min: 0.0, max: 500.0, choice: false }) }
+        return .None
+    }
+    if typ == "stock.delay" {
+        if parameter == "time" { return .Some(Spec { min: 0.0, max: 2000.0, choice: false }) }
+        if parameter == "feedback" { return .Some(Spec { min: 0.0, max: 0.95, choice: false }) }
+        return .None
+    }
+    if typ == "stock.chorus" {
+        if parameter == "depthMs" { return .Some(Spec { min: 0.0, max: 20.0, choice: false }) }
+        return .None
+    }
+    if typ == "stock.flanger" {
+        if parameter == "feedback" { return .Some(Spec { min: 0.0, max: 0.95, choice: false }) }
+        if parameter == "delayMs" { return .Some(Spec { min: 0.0, max: 20.0, choice: false }) }
+        if parameter == "depthMs" { return .Some(Spec { min: 0.0, max: 10.0, choice: false }) }
+        return .None
+    }
+    if typ == "stock.phaser" {
+        if parameter == "feedback" { return .Some(Spec { min: 0.0, max: 0.95, choice: false }) }
+        if parameter == "depth" { return .Some(Spec { min: 0.0, max: 1.0, choice: false }) }
+        if parameter == "centerHz" { return .Some(Spec { min: 20.0, max: 20000.0, choice: false }) }
+        if parameter == "stages" { return .Some(Spec { min: 0.0, max: 0.0, choice: true }) }
+        return .None
+    }
+    if typ == "stock.synth" {
+        if parameter == "releaseS" { return .Some(Spec { min: 0.0, max: 10.0, choice: false }) }
+        return .None
+    }
+    if typ == "stock.drum" {
+        if parameter == "pitchDecayMs" { return .Some(Spec { min: 0.0, max: 500.0, choice: false }) }
+        if parameter == "bodyDecayMs" { return .Some(Spec { min: 0.0, max: 2000.0, choice: false }) }
+        if parameter == "noiseDecayMs" { return .Some(Spec { min: 0.0, max: 500.0, choice: false }) }
+        return .None
+    }
+    if typ == "stock.sampler" {
+        if parameter == "releaseMs" { return .Some(Spec { min: 0.0, max: 10000.0, choice: false }) }
+        return .None
+    }
+    .None
+}
+
+priv fn lane_param_value(spec: Option<Spec>, unit: str, raw: f64) -> f64 {
+    match spec {
+        .Some(s) => {
+            if s.choice {
+                let i = if unit == "normalized" { js_round(raw * 2.0) } else { js_round(raw) }
+                let c = clamp_num(i, 0.0, 2.0)
+                if c < 0.5 { 4.0 } else if c < 1.5 { 6.0 } else { 8.0 }
+            } else if unit == "normalized" {
+                s.min + raw * (s.max - s.min)
+            } else {
+                raw
+            }
+        },
+        .None => raw,
+    }
+}
+
+priv fn automated_range(typ: str, parameter: str, base: f64, lanes: Vec<Lane>, device_id: str) -> (f64, f64) {
+    let lo = base
+    let hi = base
+    for lane in lanes {
+        let matches_device = match lane.device {
+            .Some(d) => d == device_id,
+            .None => false,
+        }
+        if !matches_device { continue }
+        let matches_param = match lane.parameter {
+            .Some(p) => p == parameter,
+            .None => false,
+        }
+        if !matches_param { continue }
+        let spec = spec_of(typ, parameter)
+        for pt in lane.points {
+            let raw = pt.value
+            if !std.f64.is_finite(raw) { continue }
+            let v = lane_param_value(spec, lane.unit, raw)
+            if std.f64.is_finite(v) {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+priv fn automated_max(typ: str, parameter: str, base: f64, lanes: Vec<Lane>, device_id: str) -> f64 {
+    let r = automated_range(typ, parameter, base, lanes, device_id)
+    r.1
+}
+
+priv fn parse_digits(s: str, from: u64, to: u64) -> Option<i64> {
+    if from >= to { return .None }
+    let v: i64 = 0
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: i64 = (b - '0').to_i64()
+        if v > 900719925474099 { return .None }
+        v = v * 10 + d
+        if v > 9007199254740991 { return .None }
+    }
+    .Some(v)
+}
+
+priv fn division_ms(division: str, bpm: f64) -> Result<f64, str> {
+    let s = division.trim()
+    let n = s.len()
+    let mut_end: u64 = n
+    let dot = false
+    let trip = false
+    if mut_end > 0 && s.byte(mut_end - 1) == 't' {
+        trip = true
+        mut_end -= 1
+        if mut_end > 0 && s.byte(mut_end - 1) == '.' {
+            dot = true
+            mut_end -= 1
+        }
+    } else if mut_end > 0 && s.byte(mut_end - 1) == '.' {
+        dot = true
+        mut_end -= 1
+    }
+    if dot && trip {
+        return .Err("bad division: $division")
+    }
+    let slash_opt: Option<u64> = .None
+    for i in 0..mut_end {
+        if s.byte(i) == '/' {
+            if slash_opt is .Some(_) { return .Err("bad division: $division") }
+            slash_opt = .Some(i)
+        }
+    }
+    let slash = match slash_opt {
+        .Some(x) => x,
+        .None => return .Err("bad division: $division"),
+    }
+    let num_opt = parse_digits(s, 0, slash)
+    let den_opt = parse_digits(s, slash + 1, mut_end)
+    let num = match num_opt { .Some(x) => x, .None => return .Err("bad division: $division") }
+    let den = match den_opt { .Some(x) => x, .None => return .Err("bad division: $division") }
+    if num <= 0 || den <= 0 || num > den {
+        return .Err("bad division: $division")
+    }
+    if !(bpm > 0.0) {
+        return .Err("bad bpm for division: ${bpm}")
+    }
+    let base = (60000.0 / bpm) * (4.0 * num.to_f64()) / den.to_f64()
+    let dotted = if dot { 1.5 } else { 1.0 }
+    let triplet = if trip { 2.0 / 3.0 } else { 1.0 }
+    .Ok(base * dotted * triplet)
+}
+
+priv fn feedback_echoes(feedback: f64) -> f64 {
+    if feedback > 0.0 {
+        std.f64.ceil(std.f64.ln(0.001) / std.f64.ln(feedback))
+    } else {
+        1.0
+    }
+}
+
+priv fn sat_oversample(params: std.json.Value) -> u8 {
+    match params.get_view("oversample") {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => if b { 2u8 } else { 1u8 },
+            .None => match x.as_f64() {
+                .Some(v) => {
+                    if !(v >= 1.5) { 1u8 } else if v < 3.0 { 2u8 } else { 4u8 }
+                },
+                .None => 1u8,
+            },
+        },
+        .None => 1u8,
+    }
+}
+
+priv fn sat_latency_frames(os: u8) -> f64 {
+    if os == 1u8 { 0.0 } else if os == 2u8 { SAT_HALFBAND_M } else { SAT_HALFBAND_M * 1.5 }
+}
+
+priv fn eq_linear(params: std.json.Value) -> bool {
+    match params.get_view("phaseMode") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s == "linear",
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn plugin_entry(options: Options, id: str) -> Option<PluginEntry> {
+    for i in 0..options.plugins.len() {
+        if options.plugins[i].id == id { return .Some(options.plugins[i].clone()) }
+    }
+    .None
+}
+
+priv fn ir_frames_for(options: Options, device_id: str) -> Option<u64> {
+    for i in 0..options.ir_frames.len() {
+        if options.ir_frames[i].device == device_id { return .Some(options.ir_frames[i].frames) }
+    }
+    .None
+}
+
+priv fn tape_latency_ms(params: std.json.Value, lanes: Vec<Lane>, device_id: str) -> f64 {
+    let wow = automated_max("stock.tape", "wowDepthMs", param_num(params, "wowDepthMs", 0.0), lanes, device_id)
+    let flutter = automated_max("stock.tape", "flutterDepthMs", param_num(params, "flutterDepthMs", 0.0), lanes, device_id)
+    let depth = wow + flutter
+    let drive = automated_max("stock.tape", "driveDb", param_num(params, "driveDb", 0.0), lanes, device_id)
+    let hiss = automated_max("stock.tape", "hissLevel", param_num(params, "hissLevel", 0.0), lanes, device_id)
+    if depth != 0.0 || drive != 0.0 || hiss != 0.0 { 2.0 + depth } else { 0.0 }
+}
+
+pub fn tape_latency_ms_of(params_value: std.json.Value) -> f64 {
+    let lanes: Vec<Lane> = []
+    tape_latency_ms(params_value, lanes, "")
+}
+
+priv fn latency_of(d: Device, options: Options, lanes: Vec<Lane>) -> f64 {
+    let sr = options.sample_rate
+    if d.typ == "stock.limiter" {
+        let f = js_round(param_num(d.params, "lookaheadMs", 4.0) * sr / 1000.0)
+        return f * 1000.0 / sr
+    }
+    if d.typ == "stock.tape" {
+        let f = js_round(tape_latency_ms(d.params, lanes, d.id) * sr / 1000.0)
+        return f * 1000.0 / sr
+    }
+    if d.typ == "stock.saturation" {
+        return sat_latency_frames(sat_oversample(d.params)) * 1000.0 / sr
+    }
+    if d.typ == "stock.convolver" {
+        return CONVOLVER_PART * 1000.0 / sr
+    }
+    if d.typ == "stock.eq" && eq_linear(d.params) {
+        return EQ_LINPHASE_LATENCY * 1000.0 / sr
+    }
+    if d.typ == "plugin" {
+        let plugin_id = get_str(d.raw, "plugin", "")
+        match plugin_entry(options, plugin_id) {
+            .Some(e) => return e.latency_frames * 1000.0 / sr,
+            .None => {},
+        }
+    }
+    0.0
+}
+
+priv fn tail_of(d: Device, bpm: f64, lanes: Vec<Lane>, options: Options) -> Result<f64, str> {
+    let p = d.params
+    let sr = options.sample_rate
+    if d.typ == "stock.reverb" {
+        let room_base = param_num(p, "roomSize", 1.0)
+        let mod_base = param_num(p, "modDepthMs", 0.4)
+        let pre_base = param_num(p, "preDelayMs", 20.0)
+        let decay_base = param_num(p, "decayS", 1.5)
+        let room = automated_max("stock.reverb", "roomSize", room_base, lanes, d.id)
+        let modd = automated_max("stock.reverb", "modDepthMs", mod_base, lanes, d.id)
+        let pre = automated_max("stock.reverb", "preDelayMs", pre_base, lanes, d.id)
+        let decay = automated_max("stock.reverb", "decayS", decay_base, lanes, d.id)
+        let longest = 74.0 * room + modd + 12.0
+        let clamped_decay = clamp_num(decay, 0.05, 30.0) * 1000.0
+        let mm = if longest > clamped_decay { longest } else { clamped_decay }
+        return .Ok(clamp_num(pre, 0.0, 500.0) + mm)
+    }
+    if d.typ == "stock.convolver" {
+        let preset = param_str(p, "preset", "studio_room")
+        let base = if preset == "warm_plate" { 2400.0 }
+            else if preset == "concert_hall" { 3800.0 }
+            else if preset == "tight_chamber" { 700.0 }
+            else { 1800.0 }
+        let trim_base = param_num(p, "decayTrimS", 1.0)
+        let trim = clamp_num(automated_max("stock.convolver", "decayTrimS", trim_base, lanes, d.id), 0.1, 4.0)
+        let pre_base = param_num(p, "preDelayMs", 10.0)
+        let pre = clamp_num(automated_max("stock.convolver", "preDelayMs", pre_base, lanes, d.id), 0.0, 500.0)
+        let frames = match ir_frames_for(options, d.id) {
+            .Some(ir_frames) => {
+                let scaled = js_round(ir_frames.to_f64() * trim)
+                let at_least = if scaled < 16.0 { 16.0 } else { scaled }
+                if ir_frames.to_f64() < at_least { ir_frames.to_f64() } else { at_least }
+            },
+            .None => js_round(base * sr / 1000.0 * trim),
+        }
+        return .Ok(pre + frames * 1000.0 / sr)
+    }
+    if d.typ == "stock.delay" {
+        let time_base = match p.get_view("time") {
+            .Some(tv) => match tv.as_str() {
+                .Some(s) => division_ms(s, bpm)?,
+                .None => param_num(p, "time", 250.0),
+            },
+            .None => 250.0,
+        }
+        let time_ms = clamp_num(automated_max("stock.delay", "time", time_base, lanes, d.id), 0.0, 10000.0)
+        let feedback = clamp_num(automated_max("stock.delay", "feedback", param_num(p, "feedback", 0.3), lanes, d.id), 0.0, 0.95)
+        let frames = js_round(time_ms * sr / 1000.0)
+        let f = if frames < 1.0 { 1.0 } else { frames }
+        return .Ok(f * feedback_echoes(feedback) * 1000.0 / sr)
+    }
+    if d.typ == "stock.chorus" {
+        let depth = clamp_num(automated_max("stock.chorus", "depthMs", param_num(p, "depthMs", 3.0), lanes, d.id), 0.0, 20.0)
+        return .Ok(2.0 + 2.0 * depth)
+    }
+    if d.typ == "stock.flanger" {
+        let feedback = clamp_num(automated_max("stock.flanger", "feedback", param_num(p, "feedback", 0.4), lanes, d.id), 0.0, 0.95)
+        let delay = clamp_num(automated_max("stock.flanger", "delayMs", param_num(p, "delayMs", 5.0), lanes, d.id), 0.0, 20.0)
+        let depth = clamp_num(automated_max("stock.flanger", "depthMs", param_num(p, "depthMs", 3.0), lanes, d.id), 0.0, 10.0)
+        let frames = std.f64.ceil((delay + depth) * sr / 1000.0)
+        let f = if frames < 1.0 { 1.0 } else { frames }
+        return .Ok(feedback_echoes(feedback) * f * 1000.0 / sr)
+    }
+    if d.typ == "stock.phaser" {
+        let feedback = clamp_num(automated_max("stock.phaser", "feedback", param_num(p, "feedback", 0.4), lanes, d.id), 0.0, 0.95)
+        let depth = clamp_num(automated_max("stock.phaser", "depth", param_num(p, "depth", 0.5), lanes, d.id), 0.0, 1.0)
+        let center_base = param_num(p, "centerHz", 800.0)
+        let cr = automated_range("stock.phaser", "centerHz", center_base, lanes, d.id)
+        let center_min = if cr.0 < 20.0 { 20.0 } else { cr.0 }
+        let stages_base = match p.get_view("stages") {
+            .Some(sv) => match sv.as_str() {
+                .Some(s) => try { std.num.parse_f64(s)? } catch {
+                    std.Malformed { .. } => param_num(p, "stages", 4.0),
+                },
+                .None => param_num(p, "stages", 4.0),
+            },
+            .None => param_num(p, "stages", 4.0),
+        }
+        let stages = clamp_num(automated_max("stock.phaser", "stages", stages_base, lanes, d.id), 1.0, 8.0)
+        let f_min = center_min * std.f64.pow(2.0, -depth)
+        let f_min_c = if f_min < 20.0 { 20.0 } else { f_min }
+        let center_max = automated_max("stock.phaser", "centerHz", center_base, lanes, d.id)
+        let f_max_raw = center_max * std.f64.pow(2.0, (stages - 1.0) / 4.0 + depth)
+        let nyq = 0.49 * sr
+        let f_max = if f_max_raw > nyq { nyq } else { f_max_raw }
+        let edge_a = sr / 2.0 - f_max
+        let edge_b = if f_min_c < edge_a { f_min_c } else { edge_a }
+        let edge = if edge_b < 1.0 { 1.0 } else { edge_b }
+        let g_raw = 1.0 / std.f64.tan(std.f64.PI * edge / sr)
+        let group_frames = if g_raw < 1.0 { 1.0 } else { g_raw }
+        let pole = (group_frames - 1.0) / (group_frames + 1.0)
+        return .Ok((feedback_echoes(feedback) * (1.0 + stages * group_frames) + stages * feedback_echoes(pole)) * 1000.0 / sr)
+    }
+    if d.typ == "stock.tape" {
+        let wow = clamp_num(automated_max("stock.tape", "wowDepthMs", param_num(p, "wowDepthMs", 0.0), lanes, d.id), 0.0, 10.0)
+        let flutter = clamp_num(automated_max("stock.tape", "flutterDepthMs", param_num(p, "flutterDepthMs", 0.0), lanes, d.id), 0.0, 3.0)
+        let tone_base = param_num(p, "toneHz", 20000.0)
+        let tone_r = automated_range("stock.tape", "toneHz", tone_base, lanes, d.id)
+        let tone = tone_r.0
+        if tone < 20000.0 {
+            return .Ok(wow + flutter + 1000.0 * std.f64.ln(1000.0) / (2.0 * std.f64.PI * tone))
+        }
+        return .Ok(wow + flutter)
+    }
+    if d.typ == "stock.synth" {
+        let rel = automated_max("stock.synth", "releaseS", param_num(p, "releaseS", 0.3), lanes, d.id)
+        return .Ok(rel * 1000.0)
+    }
+    if d.typ == "stock.drum" {
+        let a = automated_max("stock.drum", "pitchDecayMs", param_num(p, "pitchDecayMs", 40.0), lanes, d.id)
+        let b = automated_max("stock.drum", "bodyDecayMs", param_num(p, "bodyDecayMs", 80.0), lanes, d.id)
+        let c = automated_max("stock.drum", "noiseDecayMs", param_num(p, "noiseDecayMs", 80.0), lanes, d.id)
+        let mm = if a > b { a } else { b }
+        let m2 = if mm > c { mm } else { c }
+        return .Ok(3.0 * m2)
+    }
+    if d.typ == "stock.sampler" {
+        return .Ok(automated_max("stock.sampler", "releaseMs", param_num(p, "releaseMs", 200.0), lanes, d.id))
+    }
+    if d.typ == "stock.multisampler" {
+        return .Ok(1500.0)
+    }
+    if d.typ == "stock.eq" {
+        if eq_linear(p) { return .Ok(EQ_LINPHASE_M * 1000.0 / sr) }
+        return .Ok(0.0)
+    }
+    .Ok(0.0)
+}
+
+priv fn inserts_for(owner: str, m: ScoreModel, options: Options, bpm: f64, chain_by_owner: Map<str, u64>, device_idx: Map<str, u64>) -> Result<Vec<GDevice>, str> {
+    let out: Vec<GDevice> = []
+    let ci = match chain_by_owner.lookup(owner) {
+        .Some(i) => i,
+        .None => return .Ok(out),
+    }
+    let chain = m.chains[ci]
+    for oi in 0..chain.order.len() {
+        let did = chain.order[oi]
+        let di = match device_idx.lookup(did) {
+            .Some(i) => i,
+            .None => return .Err("chain ${chain.id}: missing device $did"),
+        }
+        let d = m.devices[di]
+        let autom: Vec<std.json.Value> = []
+        for li in 0..m.lanes.len() {
+            let lane = m.lanes[li]
+            let matches = match lane.device {
+                .Some(dev) => dev == d.id,
+                .None => false,
+            }
+            if matches { autom.push(lane.raw.clone()) }
+        }
+        let lat = latency_of(d, options, m.lanes)
+        let tail = tail_of(d, bpm, m.lanes, options)?
+        out.push(GDevice {
+            id: d.id,
+            typ: d.typ,
+            params: d.params.clone(),
+            automation: autom,
+            raw: d.raw.clone(),
+            latency_ms: lat,
+            tail_ms: tail,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn node_add(mut nodes: Vec<Node>, mut node_idx: Map<str, u64>, id: str, kind: str, output: str, gain_db: f64, pan: f64, silent: bool, track_idx: Option<u64>, m: ScoreModel, options: Options, bpm: f64, chain_by_owner: Map<str, u64>, device_idx: Map<str, u64>) -> Result<(), str> {
+    let inserts = inserts_for(id, m, options, bpm, chain_by_owner, device_idx)?
+    let lat: f64 = 0.0
+    let tail: f64 = 0.0
+    for i in 0..inserts.len() {
+        lat += inserts[i].latency_ms
+        tail += inserts[i].tail_ms
+    }
+    let idx = nodes.len()
+    nodes.push(Node {
+        id: id.clone(),
+        kind: kind.clone(),
+        inserts: inserts,
+        output: output.clone(),
+        gain_db: gain_db,
+        pan: pan,
+        latency_ms: lat,
+        path_ms: 0.0,
+        alignment_ms: 0.0,
+        tail_ms: tail,
+        silent: silent,
+        live: false,
+        track_idx: track_idx,
+    })
+    node_idx.insert(id.clone(), idx)
+    .Ok(())
+}
+
+priv fn owner_of(chains: Vec<Chain>, device_id: str) -> Option<str> {
+    for i in 0..chains.len() {
+        if chains[i].order.contains(device_id) { return .Some(chains[i].owner.clone()) }
+    }
+    .None
+}
+
+priv fn add_edge(mut edges: Vec<Edge>, mut out_edges: Vec<Vec<u64>>, mut in_edges: Vec<Vec<u64>>, e: Edge) {
+    let idx = edges.len()
+    let fi = e.from_idx
+    let ti = e.to_idx
+    edges.push(e.clone())
+    out_edges[fi].push(idx)
+    in_edges[ti].push(idx)
+}
+
+priv fn visit_node(idx: u64, mut state: Vec<u8>, mut path: Vec<u64>, mut order_idx: Vec<u64>, out_edges: Vec<Vec<u64>>, mut edges: Vec<Edge>, nodes: Vec<Node>) -> Result<(), str> {
+    let s = state[idx]
+    if s == 1u8 {
+        let pos: u64 = 0
+        for i in 0..path.len() {
+            if path[i] == idx { pos = i }
+        }
+        let msg: str = "routing cycle: "
+        for i in pos..path.len() {
+            msg.push(nodes[path[i]].id)
+            msg.push(" → ")
+        }
+        msg.push(nodes[idx].id)
+        return .Err(msg)
+    }
+    if s == 2u8 { return .Ok(()) }
+    state[idx] = 1u8
+    path.push(idx)
+    let outs = out_edges[idx]
+    for i in 0..outs.len() {
+        let ei = outs[i]
+        visit_node(edges[ei].to_idx, mut state, mut path, mut order_idx, out_edges, mut edges, nodes)?
+    }
+    let _ = try { path.pop()? } catch { std.NotFound { .. } => 0u64 }
+    state[idx] = 2u8
+    order_idx.push(idx)
+    .Ok(())
+}
+
+pub fn graph(score_value: std.json.Value) -> Result<std.json.Value, str> {
+    let opts = Options.new()
+    graph_with(score_value, opts)
+}
+
+pub fn graph_with(score_value: std.json.Value, options: Options) -> Result<std.json.Value, str> {
+    let m = parse_score(score_value)
+    let chains: Map<str, u64> = Map.new()
+    for i in 0..m.chains.len() {
+        let owner = m.chains[i].owner
+        if chains.contains(owner) {
+            return .Err("duplicate chain owner: $owner")
+        }
+        chains.insert(owner.clone(), i)
+    }
+    let node_ids: Map<str, bool> = Map.new()
+    let track_by_id: Map<str, u64> = Map.new()
+    for i in 0..m.tracks.len() {
+        node_ids.insert(m.tracks[i].id.clone(), true)
+        track_by_id.insert(m.tracks[i].id.clone(), i)
+    }
+    let bus_ids: Map<str, bool> = Map.new()
+    for i in 0..m.buses.len() {
+        node_ids.insert(m.buses[i].id.clone(), true)
+        bus_ids.insert(m.buses[i].id.clone(), true)
+    }
+    for i in 0..m.returns.len() {
+        node_ids.insert(m.returns[i].id.clone(), true)
+    }
+    node_ids.insert("premaster", true)
+    node_ids.insert("master", true)
+    let device_idx: Map<str, u64> = Map.new()
+    for i in 0..m.devices.len() {
+        device_idx.insert(m.devices[i].id.clone(), i)
+    }
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.has_output && !node_ids.contains(t.output) {
+            return .Err("track ${t.id} output: missing node ${t.output}")
+        }
+    }
+    for i in 0..m.buses.len() {
+        let b = m.buses[i]
+        if !node_ids.contains(b.output) {
+            return .Err("bus ${b.id} output: missing node ${b.output}")
+        }
+        if b.output != "premaster" && !bus_ids.contains(b.output) {
+            return .Err("bus ${b.id} output must be premaster or a bus: ${b.output}")
+        }
+    }
+    for i in 0..m.returns.len() {
+        let r = m.returns[i]
+        if !node_ids.contains(r.output) {
+            return .Err("return ${r.id} output: missing node ${r.output}")
+        }
+    }
+    for i in 0..m.chains.len() {
+        let c = m.chains[i]
+        if !node_ids.contains(c.owner) {
+            return .Err("chain ${c.id} owner: missing node ${c.owner}")
+        }
+        for j in 0..c.order.len() {
+            let did = c.order[j]
+            if !device_idx.contains(did) {
+                return .Err("chain ${c.id}: missing device ${did}")
+            }
+        }
+    }
+    for i in 0..m.sends.len() {
+        let s = m.sends[i]
+        if !node_ids.contains(s.from) {
+            return .Err("send ${s.id} from: missing node ${s.from}")
+        }
+        if !node_ids.contains(s.to) {
+            return .Err("send ${s.id} to: missing node ${s.to}")
+        }
+        if s.from == s.to {
+            return .Err("send ${s.id}: self-loop")
+        }
+    }
+    let baked: Map<str, bool> = Map.new()
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        for j in 0..t.baked.len() {
+            baked.insert(t.baked[j].clone(), true)
+        }
+    }
+    for i in 0..m.devices.len() {
+        let d = m.devices[i]
+        let owner = owner_of(m.chains, d.id)
+        let is_owned = match owner { .Some(_) => true, .None => false }
+        match d.key {
+            .Some(k) => {
+                if !is_owned && !baked.contains(d.id) {
+                    return .Err("keyed device ${d.id} is not in any chain")
+                }
+                if !node_ids.contains(k.node) {
+                    return .Err("device ${d.id}: key node missing ${k.node}")
+                }
+            },
+            .None => {},
+        }
+    }
+    let any_solo = false
+    for i in 0..m.tracks.len() { if m.tracks[i].solo { any_solo = true } }
+    let bpm = slowest_bpm(m)?
+    let nodes: Vec<Node> = []
+    let node_idx: Map<str, u64> = Map.new()
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        let silent = t.mute || (any_solo && !t.solo)
+        node_add(mut nodes, mut node_idx, t.id, "track", t.output, t.gain_db, t.pan, silent, .Some(i), m, options, bpm, chains, device_idx)?
+    }
+    for i in 0..m.buses.len() {
+        let b = m.buses[i]
+        node_add(mut nodes, mut node_idx, b.id, "bus", b.output, b.gain_db, b.pan, false, .None, m, options, bpm, chains, device_idx)?
+    }
+    for i in 0..m.returns.len() {
+        let r = m.returns[i]
+        node_add(mut nodes, mut node_idx, r.id, "return", r.output, r.gain_db, r.pan, false, .None, m, options, bpm, chains, device_idx)?
+    }
+    node_add(mut nodes, mut node_idx, "premaster", "premaster", "master", 0.0, 0.0, false, .None, m, options, bpm, chains, device_idx)?
+    node_add(mut nodes, mut node_idx, "master", "master", "export", 0.0, 0.0, false, .None, m, options, bpm, chains, device_idx)?
+    let edges: Vec<Edge> = []
+    let out_edges: Vec<Vec<u64>> = []
+    let in_edges: Vec<Vec<u64>> = []
+    for i in 0..nodes.len() {
+        out_edges.push([])
+        in_edges.push([])
+    }
+    for i in 0..nodes.len() {
+        let out = nodes[i].output.clone()
+        if node_ids.contains(out) {
+            let ti = node_idx.get(out) catch { NotFound { .. } => 0 }
+            add_edge(mut edges, mut out_edges, mut in_edges, Edge {
+                from: nodes[i].id.clone(),
+                to: out.clone(),
+                via: "output",
+                has_tap: false,
+                tap: "",
+                has_gain_db: false,
+                gain_db: 0.0,
+                has_device: false,
+                device: "",
+                has_send_id: false,
+                send_id: "",
+                alignment_ms: 0.0,
+                active: false,
+                from_idx: i,
+                to_idx: ti,
+            })
+        }
+    }
+    for i in 0..m.sends.len() {
+        let s = m.sends[i]
+        let fi = node_idx.get(s.from) catch { NotFound { .. } => 0 }
+        let ti = node_idx.get(s.to) catch { NotFound { .. } => 0 }
+        let tap_str = match s.tap { .Some(x) => x.clone(), .None => "" }
+        let has_tap = match s.tap { .Some(_) => true, .None => false }
+        let gain = match s.gain_db { .Some(g) => g, .None => 0.0 }
+        let has_gain = match s.gain_db { .Some(_) => true, .None => false }
+        add_edge(mut edges, mut out_edges, mut in_edges, Edge {
+            from: s.from.clone(),
+            to: s.to.clone(),
+            via: "send",
+            has_tap: has_tap,
+            tap: tap_str.clone(),
+            has_gain_db: has_gain,
+            gain_db: gain,
+            has_device: false,
+            device: "",
+            has_send_id: s.has_id,
+            send_id: s.id.clone(),
+            alignment_ms: 0.0,
+            active: false,
+            from_idx: fi,
+            to_idx: ti,
+        })
+    }
+    for i in 0..m.devices.len() {
+        let d = m.devices[i]
+        match d.key {
+            .Some(k) => {
+                match owner_of(m.chains, d.id) {
+                    .Some(owner) => {
+                        let fi = node_idx.get(k.node) catch { NotFound { .. } => 0 }
+                        let ti = node_idx.get(owner) catch { NotFound { .. } => 0 }
+                        add_edge(mut edges, mut out_edges, mut in_edges, Edge {
+                            from: k.node.clone(),
+                            to: owner.clone(),
+                            via: "sidechain",
+                            has_tap: k.has_tap,
+                            tap: k.tap.clone(),
+                            has_gain_db: false,
+                            gain_db: 0.0,
+                            has_device: true,
+                            device: d.id.clone(),
+                            has_send_id: false,
+                            send_id: "",
+                            alignment_ms: 0.0,
+                            active: false,
+                            from_idx: fi,
+                            to_idx: ti,
+                        })
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    let state: Vec<u8> = []
+    let path: Vec<u64> = []
+    let order_idx: Vec<u64> = []
+    for i in 0..nodes.len() {
+        state.push(0u8)
+    }
+    for i in 0..nodes.len() {
+        visit_node(i, mut state, mut path, mut order_idx, out_edges, mut edges, nodes)?
+    }
+    let rev: Vec<u64> = []
+    for i in 0..order_idx.len() {
+        rev.push(order_idx[order_idx.len() - 1 - i])
+    }
+    for oi in 0..rev.len() {
+        let idx = rev[oi]
+        let kind = nodes[idx].kind.clone()
+        if kind == "premaster" || kind == "master" {
+            nodes[idx].live = true
+            let list = in_edges[idx]
+            for j in 0..list.len() {
+                let ei = list[j]
+                let e = edges[ei].clone()
+                if e.via != "sidechain" {
+                    if nodes[e.from_idx].live { edges[ei].active = true }
+                }
+            }
+        } else {
+            let t_opt = nodes[idx].track_idx
+            let is_track = match t_opt { .Some(_) => true, .None => false }
+            let passes = if is_track {
+                let ti = match t_opt { .Some(x) => x, .None => 0 }
+                !m.tracks[ti].mute
+            } else {
+                true
+            }
+            let live = false
+            if is_track {
+                let ti = match t_opt { .Some(x) => x, .None => 0 }
+                let t = m.tracks[ti]
+                live = !nodes[idx].silent && (t.has_clips || t.has_audio)
+            }
+            let list = in_edges[idx]
+            for j in 0..list.len() {
+                let ei = list[j]
+                let e = edges[ei].clone()
+                if e.via == "sidechain" { continue }
+                if !nodes[e.from_idx].live || !passes { continue }
+                live = true
+                edges[ei].active = true
+            }
+            nodes[idx].live = live
+        }
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.via != "sidechain" { continue }
+        let kt = track_by_id.lookup(e.from)
+        let act = match kt {
+            .Some(ti) => {
+                let t = m.tracks[ti]
+                !t.mute && (t.has_clips || t.has_audio) && nodes[e.to_idx].live
+            },
+            .None => nodes[e.from_idx].live && nodes[e.to_idx].live,
+        }
+        edges[i].active = act
+    }
+    let before_insert: Map<str, f64> = Map.new()
+    for i in 0..nodes.len() {
+        let delay: f64 = 0.0
+        for j in 0..nodes[i].inserts.len() {
+            let did = nodes[i].inserts[j].id
+            before_insert.insert(did.clone(), delay)
+            delay += nodes[i].inserts[j].latency_ms
+        }
+    }
+    for oi in 0..rev.len() {
+        let idx = rev[oi]
+        let list = in_edges[idx]
+        let up: f64 = 0.0
+        for j in 0..list.len() {
+            let ei = list[j]
+            let e = edges[ei].clone()
+            if e.via == "sidechain" && !e.active { continue }
+            let lead = if e.has_device {
+                match before_insert.lookup(e.device) { .Some(v) => v, .None => 0.0 }
+            } else { 0.0 }
+            let cand = nodes[e.from_idx].path_ms - lead
+            if cand > up { up = cand }
+        }
+        for j in 0..list.len() {
+            let ei = list[j]
+            let e = edges[ei].clone()
+            let lead = if e.has_device {
+                match before_insert.lookup(e.device) { .Some(v) => v, .None => 0.0 }
+            } else { 0.0 }
+            let al = up + lead - nodes[e.from_idx].path_ms
+            edges[ei].alignment_ms = if al > 0.0 { al } else { 0.0 }
+        }
+        nodes[idx].path_ms = up + nodes[idx].latency_ms
+    }
+    for i in 0..nodes.len() {
+        let out = nodes[i].output.clone()
+        let slowest = nodes[i].path_ms
+        for j in 0..nodes.len() {
+            if nodes[j].output == out && nodes[j].path_ms > slowest { slowest = nodes[j].path_ms }
+        }
+        nodes[i].alignment_ms = slowest - nodes[i].path_ms
+    }
+    let result = std.json.object()
+    let nodes_arr = std.buf.new<std.json.Value>()
+    for i in 0..nodes.len() {
+        nodes_arr.push(node_json(nodes[i]))
+    }
+    result.push("nodes", .List { items: move nodes_arr })
+    let edges_arr = std.buf.new<std.json.Value>()
+    for i in 0..edges.len() {
+        edges_arr.push(edge_json(edges[i]))
+    }
+    result.push("edges", .List { items: move edges_arr })
+    let order_arr = std.buf.new<std.json.Value>()
+    for i in 0..rev.len() {
+        order_arr.push(str_val(nodes[rev[i]].id))
+    }
+    result.push("order", .List { items: move order_arr })
+    .Ok(result.finish())
+}
+
+priv fn str_val(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn bool_val(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+priv fn num_val(x: f64) -> std.json.Value {
+    if std.f64.is_finite(x) && x == std.f64.floor(x) && x > -9007199254740992.0 && x < 9007199254740992.0 {
+        .Number { value: std.json.Number { text: int_text(x) } }
+    } else {
+        std.json.Value.from_f64(x)
+    }
+}
+
+priv fn int_text(x: f64) -> str {
+    let n = x.to_i64()
+    let s: str = ""
+    s.push_i64(n)
+    s
+}
+
+priv fn push_opt(mut o: std.json.ObjectBuilder, raw: std.json.Value, key: str) {
+    match raw.get_view(key) {
+        .Some(x) => o.push(key, x.to_owned()),
+        .None => {},
+    }
+}
+
+priv fn device_json(d: GDevice) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", str_val(d.id))
+    o.push("type", str_val(d.typ))
+    o.push("params", d.params)
+    push_opt(mut o, d.raw, "asset")
+    push_opt(mut o, d.raw, "source")
+    push_opt(mut o, d.raw, "patch")
+    push_opt(mut o, d.raw, "preset")
+    push_opt(mut o, d.raw, "pack")
+    push_opt(mut o, d.raw, "sfz")
+    push_opt(mut o, d.raw, "tables")
+    push_opt(mut o, d.raw, "plugin")
+    push_opt(mut o, d.raw, "binaryDigest")
+    push_opt(mut o, d.raw, "version")
+    push_opt(mut o, d.raw, "state")
+    o.push("latencyMs", num_val(d.latency_ms))
+    o.push("tailMs", num_val(d.tail_ms))
+    push_opt(mut o, d.raw, "key")
+    let arr = std.buf.new<std.json.Value>()
+    for i in 0..d.automation.len() {
+        arr.push(d.automation[i].clone())
+    }
+    o.push("automation", .List { items: move arr })
+    o.finish()
+}
+
+priv fn node_json(n: Node) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", str_val(n.id))
+    o.push("kind", str_val(n.kind))
+    let ins = std.buf.new<std.json.Value>()
+    for i in 0..n.inserts.len() {
+        ins.push(device_json(n.inserts[i]))
+    }
+    o.push("inserts", .List { items: move ins })
+    o.push("output", str_val(n.output))
+    o.push("gainDb", num_val(n.gain_db))
+    o.push("pan", num_val(n.pan))
+    o.push("latencyMs", num_val(n.latency_ms))
+    o.push("pathMs", num_val(n.path_ms))
+    o.push("alignmentMs", num_val(n.alignment_ms))
+    o.push("tailMs", num_val(n.tail_ms))
+    o.push("silent", bool_val(n.silent))
+    o.push("live", bool_val(n.live))
+    o.finish()
+}
+
+priv fn edge_json(e: Edge) -> std.json.Value {
+    let o = std.json.object()
+    o.push("from", str_val(e.from))
+    o.push("to", str_val(e.to))
+    o.push("via", str_val(e.via))
+    if e.has_tap { o.push("tap", str_val(e.tap)) }
+    if e.has_gain_db { o.push("gainDb", num_val(e.gain_db)) }
+    if e.has_device { o.push("device", str_val(e.device)) }
+    if e.has_send_id { o.push("sendId", str_val(e.send_id)) }
+    o.push("alignmentMs", num_val(e.alignment_ms))
+    o.push("active", bool_val(e.active))
+    o.finish()
+}

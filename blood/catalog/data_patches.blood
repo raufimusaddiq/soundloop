@@ -1,0 +1,585 @@
+namespace catalog
+
+priv const PATCHES_JSON: str = r####"[
+  {
+    "name": "808",
+    "kind": "instrument",
+    "description": "808 bass / kick voice with pitch envelope and soft clipping.",
+    "character": "deep long sine sub with a fast pitch drop and warm tape-ish saturation; boomy, round, monophonic-ish.",
+    "genres": [
+      "trap",
+      "hip-hop",
+      "modern R&B",
+      "drill",
+      "electro."
+    ],
+    "params": [
+      "outputGain",
+      "pitchDecay",
+      "pitchDrop",
+      "decay",
+      "drive"
+    ]
+  },
+  {
+    "name": "bitcrush",
+    "kind": "effect",
+    "description": "Bitcrush / sample-rate reducer effect.",
+    "character": "crunchy, aliased, retro 8-bit grit with quantized stair-step levels; aggressive digital lo-fi.",
+    "genres": [
+      "hyperpop",
+      "glitch",
+      "lofi",
+      "electro",
+      "breakcore",
+      "industrial."
+    ],
+    "params": [
+      "outputGain",
+      "bits",
+      "downsample",
+      "mix"
+    ]
+  },
+  {
+    "name": "blown_flute",
+    "kind": "instrument",
+    "description": "Blown flute: breath noise exciting a jet nonlinearity coupled to a waveguide bore, with delayed vibrato and breath expression.",
+    "character": "airy, breathy wooden flute; CC11 (v.expr) is breath pressure, pressure and brightness shape noise and tone, CC1 deepens vibrato.",
+    "genres": [
+      "world and folk leads",
+      "ambient pads",
+      "film melody",
+      "lo-fi wind layers."
+    ],
+    "params": [
+      "outputGain",
+      "breath",
+      "noise",
+      "pinkMix",
+      "opening",
+      "stiffness",
+      "brightness",
+      "attackS",
+      "releaseS",
+      "vibratoCents",
+      "vibratoHz",
+      "vibratoDelayS",
+      "jetGain",
+      "toneGain",
+      "width"
+    ]
+  },
+  {
+    "name": "bowed_string",
+    "kind": "instrument",
+    "description": "Bowed string: stick-slip bow friction on a two-segment waveguide string (bow-to-nut, bow-to-bridge) with a coupled body and delayed vibrato.",
+    "character": "rosin-edged, singing sustained strings; CC11 (v.expr) opens the bow, CC1 deepens vibrato, bend and detune retune the string.",
+    "genres": [
+      "cinematic strings",
+      "chamber music",
+      "folk fiddle",
+      "ambient drones",
+      "trailer swells."
+    ],
+    "params": [
+      "outputGain",
+      "pressure",
+      "grip",
+      "brightness",
+      "bowPosition",
+      "attackS",
+      "releaseS",
+      "vibratoCents",
+      "vibratoHz",
+      "vibratoDelayS",
+      "bodyMix",
+      "width"
+    ]
+  },
+  {
+    "name": "clap",
+    "kind": "instrument",
+    "description": "Multi-burst noise clap with bandpass and a short room tail.",
+    "character": "three quick noisy slaps followed by a diffuse hand-clap tail; bright, snappy, slightly trashy.",
+    "genres": [
+      "house",
+      "techno",
+      "breakbeat",
+      "garage",
+      "lo-fi."
+    ],
+    "params": [
+      "outputGain",
+      "cutoff",
+      "decay",
+      "spread",
+      "q"
+    ]
+  },
+  {
+    "name": "fm_ep",
+    "kind": "instrument",
+    "description": "FM electric piano (2-op, velocity-dependent modulation index).",
+    "character": "warm, slightly glassy Rhodes-style keys with a short bright \"tine\" bark on hard hits.",
+    "genres": [
+      "lo-fi hip-hop",
+      "neo-soul",
+      "jazz chords",
+      "ambient keys",
+      "bedroom pop."
+    ],
+    "params": [
+      "outputGain",
+      "index",
+      "decay",
+      "tine",
+      "bright"
+    ]
+  },
+  {
+    "name": "formant_vox",
+    "kind": "instrument",
+    "description": "Vocal-ish formant synth: glottal saw/square source through three morphing bandpass formants with breath.",
+    "character": "breathy, talking \"ah/oh/ee\" choir-ish voice that morphs vowel colour slowly; human and eerie.",
+    "genres": [
+      "house vocal chops",
+      "ambient choirs",
+      "DnB rave stabs",
+      "pop topline pads",
+      "afro-fusion hooks."
+    ],
+    "params": [
+      "outputGain",
+      "morph",
+      "morphRate",
+      "morphDepth",
+      "breath",
+      "formantQ",
+      "vibrato",
+      "attack",
+      "release"
+    ]
+  },
+  {
+    "name": "gated_reverb",
+    "kind": "effect",
+    "description": "Gated reverb-ish effect: cross-fed feedback delays through an envelope gate.",
+    "character": "big 80s snare/room wash cut off by a hard rhythmic gate; punchy, explosive, retro-pop.",
+    "genres": [
+      "synthwave",
+      "80s pop",
+      "new wave",
+      "stadium rock",
+      "retro electro."
+    ],
+    "params": [
+      "outputGain",
+      "gate",
+      "feedback",
+      "tone",
+      "mix",
+      "threshold"
+    ]
+  },
+  {
+    "name": "granular_texture",
+    "kind": "instrument",
+    "description": "Granular-ish ambient texture: sine/triangle bed smeared through a noise-modulated delay.",
+    "character": "floating, cloudy, tape-like shimmer with shifting micro-pitches and long breathing swells.",
+    "genres": [
+      "ambient",
+      "downtempo",
+      "film score",
+      "IDM",
+      "dub techno."
+    ],
+    "params": [
+      "outputGain",
+      "size",
+      "drift",
+      "tone",
+      "mix"
+    ]
+  },
+  {
+    "name": "ks_pluck",
+    "kind": "instrument",
+    "description": "Karplus-Strong plucked string / guitar.",
+    "character": "bright pick attack settling into a woody, damped string; organic and slightly noisy.",
+    "genres": [
+      "folk",
+      "indie",
+      "lo-fi boom-bap",
+      "house plucks",
+      "tropical house."
+    ],
+    "params": [
+      "outputGain",
+      "damping",
+      "decay",
+      "pick"
+    ]
+  },
+  {
+    "name": "metallic_hat",
+    "kind": "instrument",
+    "description": "Metallic hi-hat: six inharmonic square partials through a resonant bandpass.",
+    "character": "tight, bright, ringing metal cluster with a short decay; \"tss\"/\"chk\" with a robotic shimmer.",
+    "genres": [
+      "techno",
+      "electro",
+      "trap hi-hat rolls",
+      "DnB",
+      "industrial."
+    ],
+    "params": [
+      "outputGain",
+      "decay",
+      "cutoff",
+      "metal",
+      "q"
+    ]
+  },
+  {
+    "name": "morph_wavetable",
+    "kind": "instrument",
+    "description": "Hybrid wavetable synth: two detuned readTable2D oscillators (one per channel) sweep the built-in analog_morph bank, sine to triangle to saw to square, through a ladder low-pass.",
+    "character": "evolving, glassy-to-buzzy analog wavetable lead/pad; CC11 (v.expr) and CC1 (v.mod) push the morph, CC74 (v.bright) opens the filter, a slow LFO and the envelope keep it moving.",
+    "genres": [
+      "synthwave leads",
+      "ambient pads",
+      "modern pop keys",
+      "future bass stabs",
+      "cinematic arps."
+    ],
+    "params": [
+      "outputGain",
+      "morph",
+      "envDepth",
+      "lfoRate",
+      "lfoDepth",
+      "detune",
+      "cutoff",
+      "res",
+      "drive",
+      "attack",
+      "release"
+    ]
+  },
+  {
+    "name": "noise_riser",
+    "kind": "instrument",
+    "description": "Noise riser / sweep FX: resonant noise bandpass climbing exponentially into a pitched air swell.",
+    "character": "tense white-noise cyclone sweeping upward with whistling resonance and a sharp cut at the peak.",
+    "genres": [
+      "techno",
+      "house",
+      "trance",
+      "DnB",
+      "pop builds",
+      "trap drops",
+      "transitions before every drop."
+    ],
+    "params": [
+      "outputGain",
+      "rise",
+      "startHz",
+      "endHz",
+      "q",
+      "air",
+      "tail"
+    ]
+  },
+  {
+    "name": "nylon_guitar",
+    "kind": "instrument",
+    "description": "Nylon-string guitar: plucked waveguide string with pick-position comb, fingertip damping and a coupled wooden body.",
+    "character": "warm, round nylon pluck with a woody top-plate bloom; CC11 swells, pitch bend and detune retune the string, CC64 lets notes ring.",
+    "genres": [
+      "bossa nova",
+      "flamenco-pop",
+      "singer-songwriter",
+      "lo-fi guitar loops",
+      "film underscore."
+    ],
+    "params": [
+      "outputGain",
+      "brightness",
+      "pickPosition",
+      "sustainS",
+      "bodyMix",
+      "bodyHz",
+      "width"
+    ]
+  },
+  {
+    "name": "organ",
+    "kind": "instrument",
+    "description": "Tonewheel organ: additive drawbars (sub, quint, octave, tierce, upper) + key click + percussion decay.",
+    "character": "warm, woody, slightly overdriven B3-style chords with a percussive ping and clicky key attack.",
+    "genres": [
+      "house organ stabs",
+      "gospel/soul",
+      "reggae skank",
+      "afrobeat keys",
+      "pop ballads",
+      "lo-fi keys."
+    ],
+    "params": [
+      "outputGain",
+      "sub",
+      "quint",
+      "octave",
+      "tierce",
+      "upper",
+      "percussion",
+      "click",
+      "bright",
+      "drive",
+      "decay"
+    ]
+  },
+  {
+    "name": "plucked_bell",
+    "kind": "instrument",
+    "description": "Plucked / struck bell built from five inharmonic sine partials.",
+    "character": "glassy, crystalline, clangorous metallic chime with a bright strike and long ringing overtones.",
+    "genres": [
+      "ambient",
+      "trance leads",
+      "fantasy/cinematic cues",
+      "trap bells",
+      "house organ stabs."
+    ],
+    "params": [
+      "outputGain",
+      "decay",
+      "bright",
+      "inharm",
+      "strike"
+    ]
+  },
+  {
+    "name": "pwm_brass",
+    "kind": "instrument",
+    "description": "PWM analog brass: two detuned pulse waves with LFO pulse-width modulation and a filter envelope.",
+    "character": "brassy, silky, singing analog ensemble with a bright bloom on each attack and warm body.",
+    "genres": [
+      "synthwave",
+      "80s pop",
+      "city pop",
+      "new jack swing",
+      "ambient leads."
+    ],
+    "params": [
+      "outputGain",
+      "width",
+      "pwmRate",
+      "pwmDepth",
+      "detune",
+      "cutoff",
+      "envAmount",
+      "envDecay",
+      "attack",
+      "release",
+      "drive"
+    ]
+  },
+  {
+    "name": "reese",
+    "kind": "instrument",
+    "description": "Reese bass: two detuned saws, a square sub and a moving short comb.",
+    "character": "growling, grainy mono low end with a slow beat/drift; dark and aggressive.",
+    "genres": [
+      "drum & bass",
+      "jungle",
+      "dubstep",
+      "dark techno",
+      "sci-fi soundtracks."
+    ],
+    "params": [
+      "outputGain",
+      "detune",
+      "cutoff",
+      "drive",
+      "comb"
+    ]
+  },
+  {
+    "name": "reverse_swell",
+    "kind": "instrument",
+    "description": "Reverse-swell FX: harmonic choir-ish swell that grows exponentially, opens its filter, then cuts on release.",
+    "character": "sucked-in, reversed-tape-like bloom of warm overtones and air that lands right before a downbeat.",
+    "genres": [
+      "ambient",
+      "synthwave",
+      "pop ballads",
+      "DnB breakdowns",
+      "house builds",
+      "cinematic transitions."
+    ],
+    "params": [
+      "outputGain",
+      "swell",
+      "tone",
+      "air",
+      "octave",
+      "cut"
+    ]
+  },
+  {
+    "name": "rhodes_tine",
+    "kind": "instrument",
+    "description": "Rhodes-like tine keys: sine FM body plus inharmonic bell partial and mono amplitude tremolo.",
+    "character": "round, glassy, bell-bright tine attack over a warm decaying body with gentle mono amplitude tremolo.",
+    "genres": [
+      "lo-fi hip-hop",
+      "neo-soul",
+      "jazz fusion",
+      "city pop",
+      "house keys",
+      "pop ballads."
+    ],
+    "params": [
+      "outputGain",
+      "index",
+      "decay",
+      "bell",
+      "bark",
+      "tremRate",
+      "tremDepth",
+      "bright"
+    ]
+  },
+  {
+    "name": "shimmer_pad",
+    "kind": "instrument",
+    "description": "Granular-ish shimmer pad: octave-up sine/triangle partials through an LFO-modulated delay cloud.",
+    "character": "airy, glassy, slowly sparkling bed of accumulating octaves with a soft grainy halo.",
+    "genres": [
+      "ambient",
+      "cinematic",
+      "dream pop",
+      "downtempo",
+      "new age",
+      "post-rock."
+    ],
+    "params": [
+      "outputGain",
+      "shimmer",
+      "cloud",
+      "sizeMs",
+      "feedback",
+      "cutoff",
+      "attack",
+      "release"
+    ]
+  },
+  {
+    "name": "steel_marimba",
+    "kind": "instrument",
+    "description": "Modal mallet: blends wooden marimba bars into ringing steel pan / handpan partials with a soft mallet strike.",
+    "character": "woody, rounded mallet tone; turning material toward 1 adds shimmering inharmonic steel overtones.",
+    "genres": [
+      "afrobeats",
+      "tropical house",
+      "ambient bells",
+      "pop hooks",
+      "jazz-funk comping",
+      "lo-fi melodies."
+    ],
+    "params": [
+      "outputGain",
+      "material",
+      "decay",
+      "bright",
+      "strike",
+      "detune"
+    ]
+  },
+  {
+    "name": "sub_harm",
+    "kind": "instrument",
+    "description": "Small-speaker sub bass: pure sine fundamental plus saturated 2nd/3rd/4th harmonics for phone/laptop translation.",
+    "character": "round, solid sub with a warm growl in the upper bass that reads even without a subwoofer.",
+    "genres": [
+      "trap",
+      "drill",
+      "afrobeats",
+      "pop",
+      "house",
+      "R&B",
+      "hip-hop."
+    ],
+    "params": [
+      "outputGain",
+      "harmonics",
+      "drive",
+      "tone",
+      "decay",
+      "punch"
+    ]
+  },
+  {
+    "name": "supersaw_pad",
+    "kind": "instrument",
+    "description": "Supersaw / unison pad with chorus-like detune drift.",
+    "character": "lush, dense mono wall of slowly shimmering saws with soft attack and long release; airy and emotional.",
+    "genres": [
+      "trance",
+      "synthwave",
+      "cinematic pads",
+      "progressive house",
+      "ambient."
+    ],
+    "params": [
+      "outputGain",
+      "detune",
+      "cutoff",
+      "attack",
+      "release",
+      "drift"
+    ]
+  },
+  {
+    "name": "tape_wobble",
+    "kind": "effect",
+    "description": "Tape wobble effect: wow + flutter modulated delay, saturation and hiss.",
+    "character": "woozy, worn cassette warble with softened highs and a dusty noise floor; lo-fi and nostalgic.",
+    "genres": [
+      "lo-fi hip-hop",
+      "chillwave",
+      "vaporwave",
+      "vintage soul",
+      "tape-saturated ambient."
+    ],
+    "params": [
+      "outputGain",
+      "wow",
+      "flutter",
+      "drive",
+      "mix",
+      "hiss"
+    ]
+  },
+  {
+    "name": "wavefold_bass",
+    "kind": "instrument",
+    "description": "Wavefolded bass: saw + sub sine driven into a triangle wavefolder and lowpassed.",
+    "character": "rubbery, acid-like, growling mid-bass with rich odd harmonics that bloom with drive.",
+    "genres": [
+      "dubstep",
+      "bass house",
+      "neurofunk",
+      "acid techno."
+    ],
+    "params": [
+      "outputGain",
+      "drive",
+      "cutoff",
+      "fold",
+      "decay"
+    ]
+  }
+]"####

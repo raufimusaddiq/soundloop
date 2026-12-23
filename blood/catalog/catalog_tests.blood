@@ -1,0 +1,436 @@
+namespace catalog.tests
+
+priv fn json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn args(text: str) -> std.json.Value {
+    json(text)
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Option<std.json.Value> = .None
+            for i in 0..n {
+                if keys.get(i).clone() == key {
+                    out = .Some(values.get(i).clone())
+                }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn member_or(v: std.json.Value, key: str) -> std.json.Value {
+    member(v, key) ?? .Null
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .List { items } => if i < items.len() { items.get(i).clone() } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn text_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn num_of(v: std.json.Value) -> i64 {
+    match v {
+        .Number { value } => try { std.json.decode<i64>(value.text)? } catch { std.json.Bad { .. } => -999999 },
+        _ => -999999,
+    }
+}
+
+priv fn bool_of(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, .. } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn keys_joined(v: std.json.Value, sep: str) -> str {
+    std.text.join(keys_of(v), sep)
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0,
+    }
+}
+
+priv fn names_joined(v: std.json.Value, key: str) -> str {
+    let out: str = ""
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(text_of(member_or(items.get(i).clone(), key)))
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn ok_value(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected error: ${e}")
+            .Null
+        },
+    }
+}
+
+priv fn err_text(r: Result<std.json.Value, str>) -> str needs { std.test.Asserts } {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            std.test.fail_msg("expected error")
+            ""
+        },
+    }
+}
+
+priv fn has_str(list: std.json.Value, needle: str) -> bool {
+    match list {
+        .List { items } => {
+            for i in 0..items.len() {
+                if text_of(items.get(i).clone()) == needle { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn pos(s: str, needle: str) -> u64 {
+    try { s.find(needle)? } catch { NotFound {} => 999999 }
+}
+
+test "native-describe-shape-tools-guide-workflow-music-local" {
+    let d = catalog.describe()
+    assert keys_joined(d, ",") == "guide,workflow,tools,music,local"
+    let guide = member_or(d, "guide")
+    assert keys_joined(guide, ",") == "topics,use,capabilities"
+    assert list_len(member_or(guide, "topics")) == 17
+    assert text_of(member_or(guide, "use")) == "guide <topic> or guide {topic}. Follow the evidence back to any stage. Set textOnly:true to omit MCP attachments without losing numeric results."
+    let caps = member_or(guide, "capabilities")
+    assert text_of(member_or(caps, "text")) == "Measurements, time windows, rules and next tools"
+    assert text_of(member_or(caps, "image")) == "sheet or review PNG"
+    assert text_of(member_or(caps, "audio")) == "audition, probe and contribution WAV"
+    assert member_or(caps, "requiresAI") is .Bool { value: false }
+    let stages = member_or(d, "workflow")
+    assert list_len(stages) == 5
+    assert names_joined(stages, "tool") == "preflight,bounce,review,verify,deliver"
+    let tools = member_or(d, "tools")
+    assert list_len(member_or(tools, "doesnotexist")) == 0
+    assert keys_of(tools).len() == 82
+    assert text_of(member_or(member_or(tools, "guide"), "description")).contains("production decisions")
+    let device_tool = member_or(tools, "device")
+    assert keys_joined(member_or(device_tool, "inputSchema"), ",") == "type,properties,required,additionalProperties"
+    assert bool_of(member_or(member_or(device_tool, "inputSchema"), "additionalProperties")) == false
+    assert keys_of(member_or(member_or(device_tool, "inputSchema"), "properties")).len() == 1
+    assert member_or(device_tool, "inputSchema") is .Object { .. }
+    let edit_schema = member_or(member_or(tools, "edit"), "inputSchema")
+    let req = member_or(edit_schema, "required")
+    assert text_of(at(req, 0)) == "session" && text_of(at(req, 1)) == "base" && text_of(at(req, 2)) == "requestId"
+    let compare_schema = member_or(member_or(tools, "compare"), "inputSchema")
+    assert text_of(at(member_or(compare_schema, "required"), 0)) == "session"
+    assert list_len(member_or(compare_schema, "allOf")) == 2
+    let dsl_example = member_or(at(member_or(member_or(member_or(tools, "dsl"), "inputSchema"), "examples"), 0), "source")
+    assert text_of(dsl_example) == "function voice(v,p,s,d){ return 0.2 * Math.sin(2 * Math.PI * v.freq * v.age) * v.gate }"
+    let music = member_or(d, "music")
+    assert list_len(music) == 18
+    assert text_of(member_or(at(music, 0), "name")) == "players"
+    assert text_of(member_or(at(music, 17), "signature")) == "music.humanize(notes, seed, bounds?)"
+    let local = member_or(d, "local")
+    assert list_len(local) == 21
+    assert text_of(at(local, 0)) == "soundfont-list <bank.sf2|bank.sf3>"
+    assert text_of(at(local, 20)) == "version [--json]"
+    assert text_of(at(local, 2)) == "guide [topic]"
+}
+
+test "native-guide-topics-filtering-alias-and-errors" {
+    let idx = ok_value(catalog.query("guide", args("{}")))
+    assert idx.encode() == member_or(catalog.describe(), "guide").encode()
+    let topic = ok_value(catalog.query("guide", args("{\"topic\":\"instruments\"}")))
+    assert keys_joined(topic, ",") == "topic,question,actions,evidence,tools"
+    assert text_of(member_or(topic, "topic")) == "instruments"
+    let actions = member_or(topic, "actions")
+    assert list_len(actions) == 5
+    let all = topic.encode()
+    assert pos(all, "function voice") > 0 && pos(all, "function voice") < pos(all, "stock.multisampler")
+    assert has_str(member_or(topic, "tools"), "capabilities") && has_str(member_or(topic, "tools"), "dsl")
+    let design = ok_value(catalog.query("guide", args("{\"topic\":\"design\"}")))
+    assert has_str(member_or(design, "tools"), "dsl")
+    let alias = ok_value(catalog.query("guide", args("{\"topic\":\"samples\"}")))
+    assert alias.encode() == topic.encode()
+    let topics = member_or(member_or(catalog.describe(), "guide"), "topics")
+    for i in 0..list_len(topics) {
+        let name = text_of(member_or(at(topics, i), "topic"))
+        let page = ok_value(catalog.query("guide", args("{\"topic\":\"${name}\"}")))
+        assert text_of(member_or(page, "topic")) == name
+        assert text_of(member_or(page, "question")) == text_of(member_or(at(topics, i), "question"))
+        assert list_len(member_or(page, "actions")) > 0
+        assert text_of(member_or(page, "evidence")).len() > 0
+        assert member_or(page, "tools").encode() == member_or(at(topics, i), "tools").encode()
+    }
+    let unknown = err_text(catalog.query("guide", args("{\"topic\":\"nope\"}")))
+    assert unknown == "UNKNOWN_TOPIC: Choose a guide topic: instruments, design, restoration, timeline, plugins, brief, synthesis, performance, drums, vocals, layering, spatial, mixing, evaluation, delivery, film, metrics"
+    assert err_text(catalog.query("guide", args("{\"topic\":5}"))) == "INVALID_ARGUMENT: Invalid argument topic"
+    assert err_text(catalog.query("guide", args("{\"bogus\":\"x\"}"))) == "UNKNOWN_ARGUMENT: Invalid argument bogus"
+    assert err_text(catalog.query("guide", .Null)) == "BAD_ARGUMENTS: Expected a JSON object"
+    assert err_text(catalog.query("bogus", args("{}"))) == "UNKNOWN_COMMAND: Unknown command bogus"
+}
+
+test "native-schema-score-script-and-args" {
+    let schema = ok_value(catalog.query("schema", args("{}")))
+    assert keys_joined(schema, ",") == "description,score,script"
+    assert text_of(member_or(schema, "description")) == "JSON Schema for the full score and script's return value. Unknown fields are rejected."
+    let score = member_or(schema, "score")
+    assert text_of(member_or(score, "title")) == "Soundloop Score"
+    assert text_of(member_or(score, "${"$"}schema")) == "https://json-schema.org/draft/2020-12/schema"
+    let score_req = member_or(score, "required")
+    assert text_of(at(score_req, 0)) == "version"
+    assert text_of(at(score_req, 1)) == "bpm"
+    assert text_of(at(score_req, 2)) == "tracks"
+    assert text_of(at(score_req, 3)) == "patterns"
+    let props = member_or(score, "properties")
+    assert keys_of(props).len() == 15
+    let bpm = member_or(props, "bpm")
+    assert num_of(member_or(bpm, "minimum")) == 30 && num_of(member_or(bpm, "maximum")) == 300
+    let section_role = member_or(member_or(member_or(member_or(member_or(props, "sections"), "items"), "properties"), "role"), "description")
+    assert text_of(section_role).contains("known roles with default review expectations")
+    let script = member_or(schema, "script")
+    assert text_of(member_or(script, "title")) == "Soundloop script return value"
+    assert keys_joined(script, ",") == "${"$"}schema,title,description,type,additionalProperties,properties"
+    assert keys_of(member_or(script, "properties")).len() == 6
+    assert num_of(member_or(member_or(member_or(script, "properties"), "bpm"), "minimum")) == 30
+    assert err_text(catalog.query("schema", args("{\"x\":1}"))) == "UNKNOWN_ARGUMENT: Invalid argument x"
+    assert err_text(catalog.query("workflow", args("{\"x\":1}"))) == "UNKNOWN_ARGUMENT: Invalid argument x"
+}
+
+test "native-workflow-contract" {
+    let wf = ok_value(catalog.query("workflow", args("{}")))
+    assert keys_joined(wf, ",") == "stages,productionLoop,guide,scope"
+    let stages = member_or(wf, "stages")
+    assert names_joined(stages, "tool") == "preflight,bounce,review,verify,deliver"
+    assert text_of(member_or(at(stages, 0), "purpose")) == "Check the written score, layers and brief before rendering"
+    let review = at(stages, 2)
+    assert has_str(member_or(review, "includes"), "sheet")
+    assert has_str(member_or(review, "includes"), "critique")
+    assert has_str(member_or(review, "optional"), "contribution")
+    assert has_str(member_or(review, "optional"), "reference")
+    let r#loop = member_or(wf, "productionLoop")
+    assert list_len(r#loop) == 10
+    assert names_joined(r#loop, "topic") == "brief,design,synthesis,instruments,performance,layering,spatial,mixing,evaluation,delivery"
+    assert text_of(member_or(wf, "guide")) == "Use guide {topic} at any stage. Creative choices are advisory."
+    assert text_of(member_or(wf, "scope")) == "New revisions start fresh. Audio evidence is tied to the exact WAV ID. Use status after edits or mastering."
+}
+
+test "native-device-catalog-details-defaults-and-errors" {
+    let catalog_list = ok_value(catalog.query("device", args("{}")))
+    assert list_len(catalog_list) == 24
+    assert keys_joined(at(catalog_list, 0), ",") == "type,kind,summary,params"
+    assert text_of(member_or(at(catalog_list, 0), "type")) == "stock.gain"
+    assert text_of(member_or(at(catalog_list, 0), "summary")) == "trim, fadeDb attenuation (automate it for a fade), stereo width, mono fold and polarity"
+    assert names_joined(catalog_list, "type") == "stock.gain,stock.eq,stock.convolver,stock.compressor,stock.delay,stock.reverb,stock.saturation,stock.limiter,stock.synth,stock.drum,stock.sampler,stock.multisampler,stock.gate,stock.filter,stock.chorus,stock.tape,stock.bitcrusher,stock.flanger,stock.phaser,stock.multiband,stock.deesser,stock.transient,dsl,plugin"
+    let gain = ok_value(catalog.query("device", args("{\"type\":\"stock.gain\"}")))
+    assert text_of(member_or(gain, "id")) == "stock.gain"
+    assert bool_of(member_or(gain, "sidechain")) == false
+    assert has_str(member_or(gain, "meters"), "peak") && has_str(member_or(gain, "meters"), "correlation")
+    let gain_params = member_or(gain, "params")
+    assert list_len(gain_params) == 6
+    assert text_of(member_or(at(gain_params, 0), "name")) == "trimDb"
+    assert num_of(member_or(at(gain_params, 0), "default")) == 0
+    let fade = at(gain_params, 1)
+    assert text_of(member_or(fade, "name")) == "fadeDb"
+    assert num_of(member_or(fade, "min")) == -96 && num_of(member_or(fade, "max")) == 0
+    assert text_of(member_or(fade, "description")) == "Static dB attenuation; automate 0 to -96 for a fade-out."
+    assert text_of(member_or(at(gain_params, 3), "name")) == "mono"
+    assert text_of(member_or(at(gain_params, 3), "type")) == "boolean"
+    assert member_or(at(gain_params, 3), "default") is .Bool { value: false }
+    let eq = ok_value(catalog.query("device", args("{\"type\":\"stock.eq\"}")))
+    assert bool_of(member_or(eq, "sidechain")) == true
+    let eq_params = member_or(eq, "params")
+    let phase = at(eq_params, 0)
+    assert text_of(member_or(phase, "name")) == "phaseMode"
+    assert text_of(member_or(phase, "type")) == "string"
+    assert text_of(member_or(phase, "default")) == "minimum"
+    assert has_str(member_or(phase, "choices"), "minimum") && has_str(member_or(phase, "choices"), "linear")
+    let hp = at(eq_params, 1)
+    assert text_of(member_or(hp, "name")) == "hpHz"
+    assert num_of(member_or(hp, "min")) == 20 && num_of(member_or(hp, "max")) == 20000 && num_of(member_or(hp, "default")) == 20
+    assert member_or(hp, "auto") is .Bool { value: true }
+    assert num_of(member_or(hp, "smooth")) == 5
+    let ms = ok_value(catalog.query("device", args("{\"type\":\"stock.multisampler\"}")))
+    assert text_of(member_or(ms, "source")).contains("Exactly one of preset, sfz, asset, pack")
+    assert list_len(member_or(ms, "presets")) == 5
+    assert text_of(member_or(at(member_or(ms, "presets"), 0), "id")) == "stock.keys"
+    assert text_of(member_or(member_or(ms, "example"), "id")) == "keys"
+    assert text_of(member_or(member_or(ms, "example"), "type")) == "stock.multisampler"
+    let ms_examples = member_or(ms, "examples")
+    let dsl_ex = member_or(ms_examples, "dsl")
+    assert text_of(member_or(dsl_ex, "source")) == "function voice(v,p,s,d){ return 0.2 * Math.sin(2 * Math.PI * v.freq * v.age) * v.gate }"
+    let dsl = ok_value(catalog.query("device", args("{\"type\":\"dsl\"}")))
+    assert text_of(member_or(dsl, "kind")) == "instrument|effect"
+    assert bool_of(member_or(dsl, "sidechain")) == true
+    assert text_of(member_or(dsl, "summary")).contains("sandboxed WASM")
+    let plugin = ok_value(catalog.query("device", args("{\"type\":\"plugin\"}")))
+    assert bool_of(member_or(plugin, "sidechain")) == false
+    assert keys_joined(plugin, ",") == "id,kind,channels,latencyMs,tailMs,sidechain,meters,params,summary"
+    let unknown = err_text(catalog.query("device", args("{\"type\":\"stock.nope\"}")))
+    assert unknown == "UNKNOWN_DEVICE: unknown device type stock.nope; valid types: stock.gain, stock.eq, stock.convolver, stock.compressor, stock.delay, stock.reverb, stock.saturation, stock.limiter, stock.synth, stock.drum, stock.sampler, stock.multisampler, stock.gate, stock.filter, stock.chorus, stock.tape, stock.bitcrusher, stock.flanger, stock.phaser, stock.multiband, stock.deesser, stock.transient, dsl, plugin"
+    assert err_text(catalog.query("device", args("{\"type\":true}"))) == "INVALID_ARGUMENT: Invalid argument type"
+    assert err_text(catalog.query("device", args("{\"nope\":\"x\"}"))) == "UNKNOWN_ARGUMENT: Invalid argument nope"
+}
+
+test "native-rules-disclosure-filtering-and-intents" {
+    let all = ok_value(catalog.query("rules", args("{}")))
+    assert keys_joined(all, ",") == "rules,intents,comparisons,advisory"
+    let rules = member_or(all, "rules")
+    assert list_len(rules) == 54
+    let first = at(rules, 0)
+    assert keys_joined(first, ",") == "id,tools,metric,unit,comparison,threshold,reason,check"
+    assert text_of(member_or(first, "id")) == "impact.gap"
+    assert text_of(member_or(first, "metric")) == "gapMs"
+    assert text_of(member_or(first, "comparison")) == ">="
+    assert num_of(member_or(first, "threshold")) == 50
+    let baseline = at(rules, 1)
+    assert text_of(member_or(baseline, "id")) == "impact.noBaseline"
+    assert member_or(baseline, "threshold") is .Null
+    assert text_of(member_or(baseline, "condition")) == "no measurable signal"
+    let mono = at(rules, 21)
+    assert text_of(member_or(mono, "id")) == "translation.monoBass"
+    assert num_of(member_or(mono, "minimumRelativeDb")) == -30
+    assert num_of(member_or(mono, "minimumSignalDbfs")) == -60
+    let intents = member_or(all, "intents")
+    assert keys_joined(intents, ",") == "values,aliases,expectations"
+    let values = member_or(intents, "values")
+    assert text_of(at(values, 0)) == "lift"
+    assert text_of(at(values, 4)) == "release"
+    assert text_of(member_or(member_or(intents, "aliases"), "breakdown")) == "reduction"
+    assert text_of(member_or(member_or(intents, "expectations"), "lift")) == "Expect the destination bar and its attack to exceed the active baseline."
+    assert text_of(member_or(member_or(intents, "expectations"), "sustain")).contains("|bar lift| below 3 dB")
+    assert text_of(member_or(all, "comparisons")).contains("A rule warns when measured value <comparison> threshold holds")
+    assert text_of(member_or(all, "advisory")) == "Rules are engineering heuristics, not taste targets. A warning asks for a listen; it never rejects a render."
+    let impact = ok_value(catalog.query("rules", args("{\"tool\":\"impact\"}")))
+    assert names_joined(member_or(impact, "rules"), "id") == "impact.gap,impact.noBaseline,impact.silentDestination,impact.noBarLift,impact.noAttackLift,impact.noBassAttackLift,impact.liftExpected,impact.liftAttackExpected,impact.contrastExpected,impact.reductionExpected,impact.sustainExpected,impact.releaseExpected"
+    assert member_or(impact, "intents").encode() == intents.encode()
+    let masking = ok_value(catalog.query("rules", args("{\"tool\":\"masking\"}")))
+    assert names_joined(member_or(masking, "rules"), "id") == "masking.directional,masking.similarity"
+    let vocal = ok_value(catalog.query("rules", args("{\"tool\":\"vocal\"}")))
+    assert list_len(member_or(vocal, "rules")) == 7
+    let review = ok_value(catalog.query("rules", args("{\"tool\":\"review\"}")))
+    assert list_len(member_or(review, "rules")) == 44
+    let contrib = ok_value(catalog.query("rules", args("{\"tool\":\"contribution\"}")))
+    assert names_joined(member_or(contrib, "rules"), "id") == "audibility.masked,audibility.quiet"
+    assert err_text(catalog.query("rules", args("{\"tool\":\"nope\"}"))) == "UNKNOWN_RULE_TOOL: No rules for tool nope"
+    assert err_text(catalog.query("rules", args("{\"tool\":9}"))) == "INVALID_ARGUMENT: Invalid argument tool"
+}
+
+test "native-patches-catalog-and-intent-search" {
+    let empty = ok_value(catalog.query("patches", args("{}")))
+    let expected_all = "808,bitcrush,blown_flute,bowed_string,clap,fm_ep,formant_vox,gated_reverb,granular_texture,ks_pluck,metallic_hat,morph_wavetable,noise_riser,nylon_guitar,organ,plucked_bell,pwm_brass,reese,reverse_swell,rhodes_tine,shimmer_pad,steel_marimba,sub_harm,supersaw_pad,tape_wobble,wavefold_bass"
+    assert names_joined(empty, "name") == expected_all
+    assert list_len(empty) == 26
+    assert keys_joined(at(empty, 0), ",") == "name,kind,description,character,genres,params"
+    assert text_of(member_or(at(empty, 0), "kind")) == "instrument"
+    let blank = ok_value(catalog.query("patches", args("{\"query\":\"  \"}")))
+    assert names_joined(blank, "name") == expected_all
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"---\"}"))), "name") == ""
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"bowed_string\"}"))), "name") == "bowed_string"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"chamber music\"}"))), "name") == "bowed_string"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"neo-soul\"}"))), "name") == "fm_ep,rhodes_tine"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"acid techno\"}"))), "name") == "wavefold_bass"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"violin\"}"))), "name") == "bowed_string"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"cello\"}"))), "name") == "bowed_string"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"woodwinds\"}"))), "name") == "blown_flute"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"horn\"}"))), "name") == "pwm_brass"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"french horn\"}"))), "name") == "pwm_brass"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"warm cello melody\"}"))), "name") == "bowed_string"
+    for q in ["orchestra", "orchestral", "classical", "symphonic", "symphony"] {
+        assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"${q}\"}"))), "name") == "blown_flute,bowed_string,pwm_brass"
+    }
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"bass\"}"))), "name") == "wavefold_bass,sub_harm,808,reese,organ"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"warm, mellow pad\"}"))), "name") == "shimmer_pad,supersaw_pad,morph_wavetable"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"singer's voice\"}"))), "name") == "formant_vox,reverse_swell"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"drum compressor\"}"))), "name") == "clap,metallic_hat,808,gated_reverb,organ"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"bass synth\"}"))), "name") == "wavefold_bass,sub_harm,808,reese,organ"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"synth bass\"}"))), "name") == "wavefold_bass,sub_harm,808,reese,organ"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"bass synthesizer\"}"))), "name") == "wavefold_bass,sub_harm,808,reese,organ"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"sub bass\"}"))), "name") == "sub_harm,wavefold_bass,808,reese,organ"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"bass drum\"}"))), "name") == "808"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"bass clarinet\"}"))), "name") == "blown_flute"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"bass tuba\"}"))), "name") == "pwm_brass"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"hihat\"}"))), "name") == "metallic_hat"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"hi-hat\"}"))), "name") == "metallic_hat"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"metallic hat\"}"))), "name") == "metallic_hat"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"guitar\"}"))), "name") == "nylon_guitar,ks_pluck,plucked_bell"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"effects\"}"))), "name") == "bitcrush,gated_reverb,tape_wobble,noise_riser,reverse_swell"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"synth\"}"))), "name") == "formant_vox,morph_wavetable,pwm_brass"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"pluck\"}"))), "name") == "ks_pluck,nylon_guitar,plucked_bell"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"noise\"}"))), "name") == "noise_riser,clap,blown_flute,granular_texture,tape_wobble"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"piano\"}"))), "name") == "fm_ep,rhodes_tine"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"flute\"}"))), "name") == "blown_flute"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"delay\"}"))), "name") == "granular_texture,shimmer_pad,tape_wobble,blown_flute,bowed_string,gated_reverb"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"reverb\"}"))), "name") == "gated_reverb,clap"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"compressor\"}"))), "name") == ""
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"compression\"}"))), "name") == ""
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"distortion\"}"))), "name") == "808,organ,sub_harm,tape_wobble,wavefold_bass"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"bassline\"}"))), "name") == "808,reese,sub_harm,wavefold_bass,organ"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"sax\"}"))), "name") == "blown_flute"
+    assert names_joined(ok_value(catalog.query("patches", args("{\"query\":\"samples\"}"))), "name") == ""
+    assert err_text(catalog.query("patches", args("{\"query\":1}"))) == "INVALID_ARGUMENT: Invalid argument query"
+}
+
+test "native-patch-source-raw-js-and-patch-command" {
+    let list = ok_value(catalog.query("patches", args("{}")))
+    for i in 0..list_len(list) {
+        let name = text_of(member_or(at(list, i), "name"))
+        match catalog.patch_source(name) {
+            .Some(src) => {
+                assert src.contains("function ")
+                assert src.contains("const params")
+                assert !src.contains("\r")
+                let page = ok_value(catalog.query("patch", args("{\"name\":\"${name}\"}")))
+                assert keys_joined(page, ",") == "name,source"
+                assert text_of(member_or(page, "name")) == name
+                assert text_of(member_or(page, "source")) == src
+            },
+            .None => assert false,
+        }
+    }
+    assert catalog.patch_source("nope") is .None
+    let raw = catalog.patch_source("808") ?? ""
+    assert raw.len() == 998
+    assert raw.starts_with("// 808 bass / kick voice with pitch envelope and soft clipping.\n")
+    assert raw.contains("const params = {\n  outputGain: { default: 0.186, min: 0, max: 4, unit: \"x\" },")
+    assert raw.ends_with("outputGain\n}\n")
+    let unknown = err_text(catalog.query("patch", args("{\"name\":\"nope\"}")))
+    assert unknown == "UNKNOWN_PATCH: unknown patch \"nope\"; available: 808, bitcrush, blown_flute, bowed_string, clap, fm_ep, formant_vox, gated_reverb, granular_texture, ks_pluck, metallic_hat, morph_wavetable, noise_riser, nylon_guitar, organ, plucked_bell, pwm_brass, reese, reverse_swell, rhodes_tine, shimmer_pad, steel_marimba, sub_harm, supersaw_pad, tape_wobble, wavefold_bass"
+    assert err_text(catalog.query("patch", args("{}"))) == "MISSING_ARGUMENT: Missing name"
+    assert err_text(catalog.query("patch", args("{\"name\":7}"))) == "INVALID_ARGUMENT: Invalid argument name"
+    assert err_text(catalog.query("patch", args("{\"name\":\"808\",\"x\":1}"))) == "UNKNOWN_ARGUMENT: Invalid argument x"
+}

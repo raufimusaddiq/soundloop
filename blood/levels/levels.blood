@@ -1,0 +1,541 @@
+namespace levels
+
+pub const K_WEIGHTING_VERSION: u64 = 2
+pub const K_WEIGHTING_MIN_RATE: u64 = 8000
+pub const TRUE_PEAK_VERSION: u64 = 2
+pub const TRUE_PEAK_TAPS: u64 = 32
+pub const TRUE_PEAK_BEHIND: u64 = 16
+pub const TRUE_PEAK_AHEAD: u64 = 15
+
+@derive(Copy)
+pub struct KWeightingStage {
+    pub b0: f64
+    pub b1: f64
+    pub b2: f64
+    pub a1: f64
+    pub a2: f64
+}
+
+pub struct KWeightingCoefficients {
+    pub shelf: KWeightingStage
+    pub hp: KWeightingStage
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn r3(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { std.f64.round(x * 1000.0) / 1000.0 }
+}
+
+priv fn to_l(z: f64) -> f64 {
+    -0.691 + 10.0 * std.f64.log10(std.f64.max(z, 1e-30))
+}
+
+priv fn sample_length(left: [f32], right: [f32]) -> u64 {
+    if right.len() == 0 { left.len() } else { std.num.min(left.len(), right.len()) }
+}
+
+pub fn k_weighting_coefficients(rate: u64) -> Option<KWeightingCoefficients> {
+    if rate < K_WEIGHTING_MIN_RATE { return .None }
+    if rate == 48000 {
+        return .Some(KWeightingCoefficients {
+            shelf: KWeightingStage {
+                b0: 1.53512485958697,
+                b1: -2.69169618940638,
+                b2: 1.19839281075203,
+                a1: -1.69065929318241,
+                a2: 0.73248077421585,
+            },
+            hp: KWeightingStage {
+                b0: 1.0,
+                b1: -2.0,
+                b2: 1.0,
+                a1: -1.99004745483398,
+                a2: 0.99007225036621,
+            },
+        })
+    }
+    let sr = rate.to_f64()
+    let pi = std.f64.PI
+    let shelf_k = std.f64.tan((pi * 1681.974450955533) / sr)
+    let g = 3.999843853973347
+    let qs = 0.7071752369554196
+    let vh = std.f64.pow(10.0, g / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let shelf_a0 = 1.0 + shelf_k / qs + shelf_k * shelf_k
+    let shelf = KWeightingStage {
+        b0: (vh + (vb * shelf_k) / qs + shelf_k * shelf_k) / shelf_a0,
+        b1: (2.0 * (shelf_k * shelf_k - vh)) / shelf_a0,
+        b2: (vh - (vb * shelf_k) / qs + shelf_k * shelf_k) / shelf_a0,
+        a1: (2.0 * (shelf_k * shelf_k - 1.0)) / shelf_a0,
+        a2: (1.0 - shelf_k / qs + shelf_k * shelf_k) / shelf_a0,
+    }
+    let hp_k = std.f64.tan((pi * 38.13547087602444) / sr)
+    let qh = 0.5003270373238773
+    let hp_a0 = 1.0 + hp_k / qh + hp_k * hp_k
+    let hp = KWeightingStage {
+        b0: 1.0,
+        b1: -2.0,
+        b2: 1.0,
+        a1: (2.0 * (hp_k * hp_k - 1.0)) / hp_a0,
+        a2: (1.0 - hp_k / qh + hp_k * hp_k) / hp_a0,
+    }
+    .Some(KWeightingCoefficients { shelf, hp })
+}
+
+priv fn weighted_prefix(x: [f32], n: u64, kw: KWeightingCoefficients) -> Vec<f64> {
+    let prefix: Vec<f64> = Vec.with_capacity(n + 1)
+    prefix.push(0.0)
+    let shelf = kw.shelf
+    let hp = kw.hp
+    let sx1: f64 = 0.0
+    let sx2: f64 = 0.0
+    let sy1: f64 = 0.0
+    let sy2: f64 = 0.0
+    let hx1: f64 = 0.0
+    let hx2: f64 = 0.0
+    let hy1: f64 = 0.0
+    let hy2: f64 = 0.0
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let v = x[i].to_f64()
+        let s = shelf.b0 * v + shelf.b1 * sx1 + shelf.b2 * sx2 - shelf.a1 * sy1 - shelf.a2 * sy2
+        sx2 = sx1
+        sx1 = v
+        sy2 = sy1
+        sy1 = s
+        let h = hp.b0 * s + hp.b1 * hx1 + hp.b2 * hx2 - hp.a1 * hy1 - hp.a2 * hy2
+        hx2 = hx1
+        hx1 = s
+        hy2 = hy1
+        hy1 = h
+        acc += h * h
+        prefix.push(acc)
+    }
+    prefix
+}
+
+priv fn k_block_powers(left: [f32], right: [f32], rate: u64, block: u64, hop: u64) -> Option<Vec<f64>> {
+    let n = sample_length(left, right)
+    if n == 0 { return .None }
+    let kw = match k_weighting_coefficients(rate) {
+        .Some(k) => k,
+        .None => return .None,
+    }
+    let pl = weighted_prefix(left, n, kw)
+    let stereo = right.len() != 0
+    let pr = if stereo { weighted_prefix(right, n, kw) } else { Vec.filled(0, 0.0) }
+    let powers: Vec<f64> = Vec.with_capacity((n / hop) + 1)
+    let block_f = block.to_f64()
+    let s: u64 = 0
+    while s + block <= n {
+        let e = s + block
+        let p = (pl[e] - pl[s]) / block_f
+        if stereo { p += (pr[e] - pr[s]) / block_f }
+        powers.push(p)
+        s += hop
+    }
+    .Some(powers)
+}
+
+pub fn lufs(left: [f32], right: [f32], rate: u64) -> Option<f64> {
+    if k_weighting_coefficients(rate) is .None { return .None }
+    let n = sample_length(left, right)
+    if n == 0 { return .None }
+    let sr = rate.to_f64()
+    let block = std.f64.floor(0.4 * sr).to_u64()
+    if block < 1 { block = 1 }
+    let hop = block / 4
+    if hop < 1 { hop = 1 }
+    let powers = match k_block_powers(left, right, rate, block, hop) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if powers.len() == 0 { return .None }
+    let z_abs = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let kept_count: u64 = 0
+    let kept_sum: f64 = 0.0
+    for i in 0..powers.len() {
+        let p = powers[i]
+        if p >= z_abs {
+            kept_count += 1
+            kept_sum += p
+        }
+    }
+    if kept_count == 0 { return .None }
+    let mean = kept_sum / kept_count.to_f64()
+    let z_rel = std.f64.pow(10.0, (to_l(mean) - 10.0 + 0.691) / 10.0)
+    let gated_count: u64 = 0
+    let gated_sum: f64 = 0.0
+    for i in 0..powers.len() {
+        let p = powers[i]
+        if p >= z_abs && p >= z_rel {
+            gated_count += 1
+            gated_sum += p
+        }
+    }
+    if gated_count == 0 { return .None }
+    let value = to_l(gated_sum / gated_count.to_f64())
+    if !std.f64.is_finite(value) { return .None }
+    .Some(r3(value))
+}
+
+pub fn lra_from_powers(powers: [f64]) -> f64 {
+    let z_abs = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let abs_vals: Vec<f64> = Vec.with_capacity(powers.len())
+    let sum: f64 = 0.0
+    for i in 0..powers.len() {
+        let p = powers[i]
+        if std.f64.is_finite(p) && p >= z_abs {
+            abs_vals.push(p)
+            sum += p
+        }
+    }
+    if abs_vals.len() < 2 { return 0.0 }
+    let mean = sum / abs_vals.len().to_f64()
+    let rel_db = to_l(mean) - 20.0
+    let gated: Vec<f64> = Vec.with_capacity(abs_vals.len())
+    for i in 0..abs_vals.len() {
+        let l = to_l(abs_vals[i])
+        if l >= rel_db { gated.push(l) }
+    }
+    if gated.len() < 2 { return 0.0 }
+    gated.sort()
+    let len = gated.len()
+    let i10 = std.num.min(len - 1, std.f64.floor(0.1 * len.to_f64()).to_u64())
+    let i95 = std.num.min(len - 1, std.f64.floor(0.95 * len.to_f64()).to_u64())
+    let v = gated[i95] - gated[i10]
+    if v > 0.0 && std.f64.is_finite(v) { r3(v) } else { 0.0 }
+}
+
+priv fn round_pos(x: f64) -> u64 {
+    std.f64.floor(x + 0.5).to_u64()
+}
+
+pub fn lra(left: [f32], right: [f32], rate: u64) -> f64 {
+    if k_weighting_coefficients(rate) is .None { return 0.0 }
+    let sr = rate.to_f64()
+    let block = round_pos(3.0 * sr)
+    if block < 1 { block = 1 }
+    let hop = round_pos(0.1 * sr)
+    if hop < 1 { hop = 1 }
+    let powers = match k_block_powers(left, right, rate, block, hop) {
+        .Some(p) => p,
+        .None => return 0.0,
+    }
+    lra_from_powers(powers.view_of())
+}
+
+pub fn lra_or_null(left: [f32], right: [f32], rate: u64) -> Option<f64> {
+    if k_weighting_coefficients(rate) is .None { return .None }
+    let sr = rate.to_f64()
+    let block = round_pos(3.0 * sr)
+    if block < 1 { block = 1 }
+    let hop = round_pos(0.1 * sr)
+    if hop < 1 { hop = 1 }
+    let powers = match k_block_powers(left, right, rate, block, hop) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let z_abs = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let abs_count: u64 = 0
+    let sum: f64 = 0.0
+    for i in 0..powers.len() {
+        let p = powers[i]
+        if std.f64.is_finite(p) && p >= z_abs {
+            abs_count += 1
+            sum += p
+        }
+    }
+    if abs_count < 2 { return .None }
+    let mean = sum / abs_count.to_f64()
+    let rel_db = to_l(mean) - 20.0
+    let gated_count: u64 = 0
+    for i in 0..powers.len() {
+        let p = powers[i]
+        if std.f64.is_finite(p) && p >= z_abs && to_l(p) >= rel_db { gated_count += 1 }
+    }
+    if gated_count < 2 { return .None }
+    .Some(lra_from_powers(powers.view_of()))
+}
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let s: f64 = 1.0
+    let t: f64 = 1.0
+    let x2 = x * x
+    for k in 1..60u64 {
+        let kf = k.to_f64()
+        t *= x2 / (4.0 * kf * kf)
+        s += t
+    }
+    s
+}
+
+priv fn true_peak_phases() -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(128, 0.0)
+    let beta = 8.0
+    let half = 16.0
+    let i0b = bessel_i0(beta)
+    let pi = std.f64.PI
+    for p in 0..4u64 {
+        let base = p * 32
+        let pf = p.to_f64()
+        let sum: f64 = 0.0
+        for j in 0..32u64 {
+            let d = -pf / 4.0 - (j.to_f64() - 16.0)
+            let sinc = if d == 0.0 { 1.0 } else { std.f64.sin(pi * d) / (pi * d) }
+            let r = d / half
+            let ar = abs_f64(r)
+            let win = if ar <= 1.0 {
+                bessel_i0(beta * std.f64.sqrt(1.0 - r * r)) / i0b
+            } else { 0.0 }
+            let h = sinc * win
+            out[base + j] = h
+            sum += h
+        }
+        for j in 0..32u64 { out[base + j] /= sum }
+    }
+    out
+}
+
+priv fn true_peak_channel(x: [f32], n: u64) -> f64 {
+    if n == 0 { return 0.0 }
+    let peak: f64 = 0.0
+    for i in 0..n {
+        let a = abs_f64(x[i].to_f64())
+        if a > peak { peak = a }
+    }
+    let phases = true_peak_phases()
+    for p in 1..4u64 {
+        let base = p * 32
+        let c: u64 = 0
+        while c <= n {
+            let y: f64 = 0.0
+            for j in 0..32u64 {
+                let cj = c + j
+                if cj >= TRUE_PEAK_BEHIND {
+                    let idx = cj - TRUE_PEAK_BEHIND
+                    if idx < n { y += phases[base + j] * x[idx].to_f64() }
+                }
+            }
+            let a = abs_f64(y)
+            if a > peak { peak = a }
+            c += 1
+        }
+    }
+    peak
+}
+
+pub fn true_peak(left: [f32], right: [f32]) -> f64 {
+    let n = sample_length(left, right)
+    if n == 0 { return 0.0 }
+    let peak = true_peak_channel(left, n)
+    if right.len() != 0 {
+        let pr = true_peak_channel(right, n)
+        if pr > peak { peak = pr }
+    }
+    peak
+}
+
+pub fn true_peak_dbtp(left: [f32], right: [f32]) -> Option<f64> {
+    let n = sample_length(left, right)
+    if n == 0 { return .None }
+    let peak = true_peak(left, right)
+    if peak > 0.0 { .Some(r3(20.0 * std.f64.log10(peak))) } else { .None }
+}
+
+priv fn sample_peak_amp(left: [f32], right: [f32], n: u64) -> f64 {
+    let peak: f64 = 0.0
+    for i in 0..n {
+        let a = abs_f64(left[i].to_f64())
+        if a > peak { peak = a }
+    }
+    if right.len() != 0 {
+        for i in 0..n {
+            let a = abs_f64(right[i].to_f64())
+            if a > peak { peak = a }
+        }
+    }
+    peak
+}
+
+pub fn sample_peak(left: [f32], right: [f32]) -> f64 {
+    let n = sample_length(left, right)
+    sample_peak_amp(left, right, n)
+}
+
+pub fn sample_peak_dbfs(left: [f32], right: [f32]) -> Option<f64> {
+    let n = sample_length(left, right)
+    if n == 0 { return .None }
+    let peak = sample_peak_amp(left, right, n)
+    if peak > 0.0 { .Some(r3(20.0 * std.f64.log10(peak))) } else { .None }
+}
+
+priv fn rms_stats(left: [f32], right: [f32]) -> (f64, u64) {
+    let n = sample_length(left, right)
+    if n == 0 { return (0.0, 0) }
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let v = left[i].to_f64()
+        acc += v * v
+    }
+    let channels: u64 = 1
+    if right.len() != 0 {
+        channels = 2
+        for i in 0..n {
+            let v = right[i].to_f64()
+            acc += v * v
+        }
+    }
+    (acc, n * channels)
+}
+
+pub fn rms_dbfs(left: [f32], right: [f32]) -> Option<f64> {
+    let (acc, cnt) = rms_stats(left, right)
+    if cnt > 0 && acc > 0.0 {
+        .Some(r3(10.0 * std.f64.log10(acc / cnt.to_f64())))
+    } else { .None }
+}
+
+pub fn crest_db(left: [f32], right: [f32]) -> Option<f64> {
+    let n = sample_length(left, right)
+    let (acc, cnt) = rms_stats(left, right)
+    if cnt == 0 || acc <= 0.0 { return .None }
+    let peak = sample_peak_amp(left, right, n)
+    if peak <= 0.0 { return .None }
+    let rms_rounded = r3(10.0 * std.f64.log10(acc / cnt.to_f64()))
+    let peak_db = 20.0 * std.f64.log10(peak)
+    .Some(r3(peak_db - rms_rounded))
+}
+
+@derive(Copy)
+pub enum MeterError { Finished }
+
+pub struct TruePeakMeter {
+    pub peak: f64,
+    hist: Vec<f32>,
+    count: u64,
+    next_center: u64,
+    finished: bool,
+    phases: Vec<f64>,
+}
+
+pub fn TruePeakMeter.new() -> TruePeakMeter {
+    TruePeakMeter {
+        peak: 0.0,
+        hist: Vec.filled(31, 0.0f32),
+        count: 0,
+        next_center: 0,
+        finished: false,
+        phases: true_peak_phases(),
+    }
+}
+
+pub fn TruePeakMeter.frames(m: TruePeakMeter) -> u64 { m.count }
+
+pub fn TruePeakMeter.push(mut m: TruePeakMeter, x: [f32]) -> () fails { MeterError } {
+    if m.finished { fail MeterError.Finished }
+    if x.len() == 0 { return }
+    meter_run(mut m, x, true)
+}
+
+pub fn TruePeakMeter.finish(mut m: TruePeakMeter) -> f64 {
+    if !m.finished {
+        if m.count > 0 {
+            let tails: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            meter_run(mut m, tails, false)
+        }
+        m.finished = true
+    }
+    m.peak
+}
+
+priv fn meter_run(mut m: TruePeakMeter, x: [f32], real: bool) {
+    let h: u64 = 31
+    let n = x.len()
+    let total = h + n
+    let w: Vec<f32> = Vec.with_capacity(total)
+    for j in 0..h { w.push(m.hist[j]) }
+    for j in 0..n { w.push(x[j]) }
+    let after = m.count + n
+    let stop = if after > TRUE_PEAK_AHEAD { after - TRUE_PEAK_AHEAD } else { 0 }
+    let phases = m.phases
+    let c = m.next_center
+    while c < stop {
+        for p in 1..4u64 {
+            let base = p * 32
+            let y: f64 = 0.0
+            for j in 0..32u64 {
+                let cj = c + j
+                if cj >= TRUE_PEAK_BEHIND {
+                    let idx = cj - TRUE_PEAK_BEHIND
+                    if idx < after {
+                        let wi = idx + h - m.count
+                        y += phases[base + j] * w[wi].to_f64()
+                    }
+                }
+            }
+            let a = abs_f64(y)
+            if a > m.peak { m.peak = a }
+        }
+        c += 1
+    }
+    if after > TRUE_PEAK_AHEAD {
+        let next = after - TRUE_PEAK_AHEAD
+        if next > m.next_center { m.next_center = next }
+    }
+    if real {
+        for j in 0..n {
+            let a = abs_f64(x[j].to_f64())
+            if a > m.peak { m.peak = a }
+        }
+        m.count = after
+        m.hist.clear()
+        for j in 0..h { m.hist.push(w[n + j]) }
+    }
+}
+
+pub fn true_peak_stream_chunks(left: [f32], right: [f32], chunk: u64) -> f64 {
+    let n = sample_length(left, right)
+    if n == 0 { return 0.0 }
+    let step = if chunk == 0 { 1 } else { chunk }
+    let mk = TruePeakMeter.new()
+    let ml = TruePeakMeter.new()
+    let stereo = right.len() != 0
+    let start: u64 = 0
+    while start < n {
+        let end = std.num.min(n, start + step)
+        let _ = mk.push(left[start..end]) ?? ()
+        if stereo {
+            let _ = ml.push(right[start..end]) ?? ()
+        }
+        start += step
+    }
+    let pl = mk.finish()
+    if stereo {
+        let pr = ml.finish()
+        if pr > pl { pr } else { pl }
+    } else { pl }
+}
+
+pub fn clip_count(left: [f32], right: [f32]) -> u64 {
+    let n = sample_length(left, right)
+    let count: u64 = 0
+    for i in 0..n {
+        let a = abs_f64(left[i].to_f64())
+        if a > 1.0 { count += 1 }
+    }
+    if right.len() != 0 {
+        for i in 0..n {
+            let a = abs_f64(right[i].to_f64())
+            if a > 1.0 { count += 1 }
+        }
+    }
+    count
+}
+
+pub fn clipped(left: [f32], right: [f32]) -> bool {
+    clip_count(left, right) > 0
+}

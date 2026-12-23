@@ -1,0 +1,949 @@
+namespace catalog
+
+priv const PATCH_808: str = r####"// 808 bass / kick voice with pitch envelope and soft clipping.
+// Character: deep long sine sub with a fast pitch drop and warm tape-ish saturation; boomy, round, monophonic-ish.
+// Suits: trap, hip-hop, modern R&B, drill, electro.
+const params = {
+  outputGain: { default: 0.186, min: 0, max: 4, unit: "x" },
+  pitchDecay: { default: 0.045, min: 0.005, max: 0.4, unit: "s" },
+  pitchDrop:  { default: 1.8,   min: 0,     max: 6,   unit: "oct" },
+  decay:      { default: 0.5,   min: 0.05,  max: 3,   unit: "s" },
+  drive:      { default: 2.2,   min: 0,     max: 8,   unit: "x" },
+}
+const state = { phase: 0 }
+function voice(v, p, s, d) {
+  const bend = 1 + p.pitchDrop * Math.exp(-v.age / p.pitchDecay)
+  s.phase = fract(s.phase + v.freq * bend / v.sr)
+  const env = Math.exp(-v.age / p.decay) * adsr(v, 0.0008, 0.03, 1, 0.12)
+  const body = Math.sin(2 * Math.PI * s.phase) + 0.22 * Math.sin(4 * Math.PI * s.phase)
+  return Math.tanh(body * env * (1 + p.drive * 2)) * 0.9 * v.vel * p.outputGain
+}
+"####
+
+priv const PATCH_BITCRUSH: str = r####"// Bitcrush / sample-rate reducer effect.
+// Character: crunchy, aliased, retro 8-bit grit with quantized stair-step levels; aggressive digital lo-fi.
+// Suits: hyperpop, glitch, lofi, electro, breakcore, industrial.
+const params = {
+  outputGain: { default: 1, min: 0, max: 4, unit: "x" },
+  bits:       { default: 6, min: 1, max: 16, unit: "bits" },
+  downsample: { default: 5, min: 1, max: 40, unit: "x" },
+  mix:        { default: 1, min: 0, max: 1 },
+}
+const state = { count: 0, holdL: 0, holdR: 0, gain: 1 }
+function process(inL, inR, p, s, d, ctx) {
+  s.count = s.count + 1
+  if (s.count >= p.downsample) {
+    s.count = 0
+    s.gain = Math.pow(2, Math.max(1, p.bits) - 1)
+    s.holdL = Math.round(inL * s.gain) / s.gain
+    s.holdR = Math.round(inR * s.gain) / s.gain
+  }
+  return [(inL * (1 - p.mix) + s.holdL * p.mix) * p.outputGain, (inR * (1 - p.mix) + s.holdR * p.mix) * p.outputGain]
+}
+"####
+
+priv const PATCH_BLOWN_FLUTE: str = r####"// Blown flute: breath noise exciting a jet nonlinearity coupled to a waveguide bore, with delayed vibrato and breath expression.
+// Character: airy, breathy wooden flute; CC11 (v.expr) is breath pressure, pressure and brightness shape noise and tone, CC1 deepens vibrato.
+// Suits: world and folk leads, ambient pads, film melody, lo-fi wind layers.
+const params = {
+  outputGain: { default: 1, min: 0, max: 4, unit: "x" },
+  breath: { default: 0.55, min: 0.1, max: 1 },
+  noise: { default: 0.18, min: 0, max: 1 },
+  pinkMix: { default: 0.6, min: 0, max: 1 },
+  opening: { default: 0.9, min: 0.1, max: 1 },
+  stiffness: { default: 1.4, min: 0.2, max: 4 },
+  brightness: { default: 0.5, min: 0, max: 1 },
+  attackS: { default: 0.06, min: 0.005, max: 0.5, unit: "s" },
+  releaseS: { default: 0.18, min: 0.02, max: 2, unit: "s" },
+  vibratoCents: { default: 22, min: 0, max: 100, unit: "cents" },
+  vibratoHz: { default: 5.2, min: 2, max: 9, unit: "Hz" },
+  vibratoDelayS: { default: 0.45, min: 0, max: 2, unit: "s" },
+  jetGain: { default: 0.8, min: 0, max: 4 },
+  toneGain: { default: 0.26, min: 0, max: 8, unit: "x" },
+  width: { default: 0.4, min: 0, max: 1 },
+}
+const state = { ph: 0, back: 0, lp: 0, hpIn: 0, hpOut: 0, hpInR: 0, hpOutR: 0, air: 0 }
+const delays = { bore: 2400, haas: 64 }
+function voice(v, p, s, d) {
+  const rise = clamp((v.age - p.vibratoDelayS) / 0.5, 0, 1)
+  // Slow, never-repeating-looking contour (two incommensurate sines, phase set by voice slot): the breath
+  // wanders in level and pitch, and vibrato depth swells and relaxes, so long tones are not static.
+  const slot = (v.voiceId * 0.3819) % 1
+  const wa = Math.sin(2 * Math.PI * (0.17 * v.age + slot))
+  const wb = Math.sin(2 * Math.PI * (0.43 * v.age + 2.7 * slot))
+  const wander = 0.6 * wa + 0.4 * wb
+  const vib = Math.sin(2 * Math.PI * p.vibratoHz * Math.max(0, v.age - p.vibratoDelayS)) * (1 + 0.3 * wb)
+  const hz = tune(v.freq, v.bend * 100 + vib * (p.vibratoCents * rise + v.mod * 40) + 5 * wander * clamp(v.age / 0.4, 0, 1))
+  // Breath: slewed pressure from the gesture, scaled by velocity and CC11, plus shaped air noise.
+  const gesture = expAdsr(v, p.attackS, 0.08, 0.92, p.releaseS)
+  const pressure = gesture * p.breath * (0.45 + 0.55 * v.vel) * (0.35 + 0.65 * v.expr) * (1 + 0.25 * v.pressure) * (1 + 0.18 * wander)
+  const air = whiteNoise() * (1 - p.pinkMix) + pinkNoise() * 2 * p.pinkMix
+  s.air += (air - s.air) * (0.15 + 0.7 * p.brightness)
+  const breath = pressure * (1 + p.noise * s.air * 4)
+  // Jet: the edge tone locks to the bore, so it is a phase-coherent oscillation at the written pitch;
+  // reedFlow gates it like the lip opening under breath pressure, backed off by the bore's return wave.
+  s.ph = fract(s.ph + hz / v.sr)
+  const jet = Math.sin(2 * Math.PI * s.ph)
+  const flow = reedFlow(breath - 0.5 * s.back, p.opening, p.stiffness)
+  const excite = flow * (jet * (1 + p.jetGain * jet * jet) / (1 + p.jetGain) + p.noise * s.air * 2)
+  const period = v.sr / hz - (0.3 + 0.9 * Math.sqrt(261.6 / hz))
+  const bore = waveguide(d.bore, excite * 0.12, v.sr / period, 0.96, 0.3 + 0.4 * (1 - p.brightness))
+  s.back = bore
+  const tone = bore * p.toneGain * Math.pow(Math.max(1, hz / 261.6), 0.25) * (1 + 0.12 * wander * clamp(v.age / 0.4, 0, 1)) + s.air * p.noise * pressure * 0.8
+  writeDelay(d.haas, tone)
+  const toneR = readDelay(d.haas, 1 + 8 * p.width)
+  const gl = panL(clamp(v.pan - 0.08 * p.width, -1, 1))
+  const gr = panR(clamp(v.pan + 0.08 * p.width, -1, 1))
+  const l = Math.tanh(tone * gl * p.outputGain * 1.2) / 1.2
+  const r = Math.tanh(toneR * gr * p.outputGain * 1.2) / 1.2
+  const ol = dcBlock(l, s.hpIn, s.hpOut, 20, v.sr)
+  const or = dcBlock(r, s.hpInR, s.hpOutR, 20, v.sr)
+  s.hpIn = l; s.hpOut = ol; s.hpInR = r; s.hpOutR = or
+  return [ol, or]
+}
+"####
+
+priv const PATCH_BOWED_STRING: str = r####"// Bowed string: stick-slip bow friction on a two-segment waveguide string (bow-to-nut, bow-to-bridge) with a coupled body and delayed vibrato.
+// Character: rosin-edged, singing sustained strings; CC11 (v.expr) opens the bow, CC1 deepens vibrato, bend and detune retune the string.
+// Suits: cinematic strings, chamber music, folk fiddle, ambient drones, trailer swells.
+const params = {
+  outputGain: { default: 0.15, min: 0, max: 4, unit: "x" },
+  pressure: { default: 0.5, min: 0.05, max: 1 },
+  grip: { default: 3, min: 0.5, max: 12, unit: "x" },
+  brightness: { default: 0.5, min: 0, max: 1 },
+  bowPosition: { default: 0.14, min: 0.05, max: 0.5 },
+  attackS: { default: 0.09, min: 0.005, max: 0.6, unit: "s" },
+  releaseS: { default: 0.3, min: 0.02, max: 2, unit: "s" },
+  vibratoCents: { default: 18, min: 0, max: 100, unit: "cents" },
+  vibratoHz: { default: 5.4, min: 2, max: 9, unit: "Hz" },
+  vibratoDelayS: { default: 0.35, min: 0, max: 2, unit: "s" },
+  bodyMix: { default: 0.5, min: 0, max: 1 },
+  width: { default: 0.5, min: 0, max: 1 },
+}
+const state = { lp: 0, hpIn: 0, hpOut: 0, hpInR: 0, hpOutR: 0 }
+const delays = { neck: 2400, bridge: 2400, bodyA: 5, bodyB: 5, haas: 64 }
+function voice(v, p, s, d) {
+  // Delayed, gradually deepening vibrato; the mod wheel (CC1) adds depth on top.
+  const rise = clamp((v.age - p.vibratoDelayS) / 0.6, 0, 1)
+  const vib = Math.sin(2 * Math.PI * p.vibratoHz * Math.max(0, v.age - p.vibratoDelayS))
+  const hz = tune(v.freq, v.bend * 100 + vib * (p.vibratoCents * rise + v.mod * 45))
+  // Loop length: bridge + nut segments, less the reflection filter delay (fitted: it shrinks with pitch).
+  const period = v.sr / hz - (0.3 + 0.9 * Math.sqrt(261.6 / hz))
+  const nb = Math.max(2, period * p.bowPosition)
+  const nn = Math.max(2, period - nb)
+  const bridgeOut = readDelay(d.bridge, nb)
+  const neckOut = readDelay(d.neck, nn)
+  // Bridge reflection: inverting low-pass (brightness opens it); nut reflection: inverting, slightly lossy.
+  s.lp += (bridgeOut - s.lp) * (0.3 + 0.6 * p.brightness)
+  const bridgeRef = -s.lp * 0.998
+  const nutRef = -neckOut * 0.998
+  // Bow: gesture envelope x velocity x expression; friction cannot inject more than the velocity difference.
+  const gesture = expAdsr(v, p.attackS, 0.1, 0.9, p.releaseS)
+  const bowSpeed = 0.25 * gesture * (0.3 + 0.7 * v.vel) * (0.35 + 0.65 * v.expr)
+  const dv = bowSpeed - (bridgeRef + nutRef)
+  const pressure = clamp(p.pressure * (0.8 + 0.4 * v.expr) + v.pressure * 0.3, 0.05, 1)
+  const fr = bowForce(dv, pressure, p.grip * 8)
+  const lim = Math.abs(dv)
+  const inject = clamp(fr, -lim, lim)
+  writeDelay(d.neck, bridgeRef + inject)
+  writeDelay(d.bridge, nutRef + inject)
+  const string = bridgeOut * 2
+  // Body: two weakly coupled wood modes, slightly different per side.
+  const bodyA = coupledBody(d.bodyA, string * 0.015, hz * 2, 0.25, 280, 0.4, 7, 0.03)
+  const bodyB = coupledBody(d.bodyB, string * 0.015, hz * 2.02, 0.25, 300, 0.35, 8, 0.03)
+  writeDelay(d.haas, string)
+  const stringR = readDelay(d.haas, 1 + 8 * p.width)
+  const gl = panL(clamp(v.pan - 0.1 * p.width, -1, 1))
+  const gr = panR(clamp(v.pan + 0.1 * p.width, -1, 1))
+  const gain = p.outputGain * (0.4 + 0.6 * v.expr)
+  const l = Math.tanh((string * gl + bodyA * p.bodyMix) * gain * 1.2) / 1.2
+  const r = Math.tanh((stringR * gr + bodyB * p.bodyMix) * gain * 1.2) / 1.2
+  const ol = dcBlock(l, s.hpIn, s.hpOut, 20, v.sr)
+  const or = dcBlock(r, s.hpInR, s.hpOutR, 20, v.sr)
+  s.hpIn = l; s.hpOut = ol; s.hpInR = r; s.hpOutR = or
+  return [ol, or]
+}
+"####
+
+priv const PATCH_CLAP: str = r####"// Multi-burst noise clap with bandpass and a short room tail.
+// Character: three quick noisy slaps followed by a diffuse hand-clap tail; bright, snappy, slightly trashy.
+// Suits: house, techno, breakbeat, garage, lo-fi.
+const params = {
+  outputGain: { default: 3.106, min: 0, max: 4, unit: "x" },
+  cutoff: { default: 1300, min: 300, max: 5000, unit: "Hz" },
+  decay:  { default: 0.16, min: 0.03, max: 0.8, unit: "s" },
+  spread: { default: 0.011, min: 0.004, max: 0.03, unit: "s" },
+  q:      { default: 2.2, min: 0.4, max: 8 },
+}
+const state = { lp: 0, bp: 0 }
+function voice(v, p, s, d) {
+  const age = v.age
+  const b1 = Math.exp(-age * 220) * (age < 0.045 ? 1 : 0)
+  const b2 = age >= p.spread ? Math.exp(-(age - p.spread) * 200) * (age < p.spread + 0.045 ? 0.85 : 0) : 0
+  const b3 = age >= 2 * p.spread ? Math.exp(-(age - 2 * p.spread) * 170) * (age < 2 * p.spread + 0.05 ? 0.7 : 0) : 0
+  const tail = age >= 2 * p.spread ? Math.exp(-(age - 2 * p.spread) / p.decay) * 0.75 : 0
+  const env = Math.max(Math.max(b1, b2), Math.max(b3, tail))
+  const input = noise() * env
+  const f = 2 * Math.sin(Math.PI * Math.min(p.cutoff, v.sr * 0.45) / v.sr)
+  const q = 1 / p.q
+  s.lp = s.lp + f * s.bp
+  const hp = input - s.lp - q * s.bp
+  s.bp = s.bp + f * hp
+  return (s.bp + input * 0.15) * adsr(v, 0.0005, 0.02, 0.9, 0.12) * v.vel * 0.8 * p.outputGain
+}
+"####
+
+priv const PATCH_FM_EP: str = r####"// FM electric piano (2-op, velocity-dependent modulation index).
+// Character: warm, slightly glassy Rhodes-style keys with a short bright "tine" bark on hard hits.
+// Suits: lo-fi hip-hop, neo-soul, jazz chords, ambient keys, bedroom pop.
+const params = {
+  outputGain: { default: 0.847, min: 0, max: 4, unit: "x" },
+  index:  { default: 3.2,  min: 0,    max: 12, unit: "x" },
+  decay:  { default: 1.8,  min: 0.1,  max: 8,  unit: "s" },
+  tine:   { default: 0.35, min: 0,    max: 1 },
+  bright: { default: 0.8,  min: 0,    max: 2,  unit: "x" },
+}
+const state = { phase: 0, carrier: 0, tine: 0 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  s.phase = fract(s.phase + dt)
+  s.carrier = fract(s.carrier + dt * 0.5)
+  s.tine = fract(s.tine + dt * 14.0)
+  const decayEnv = Math.exp(-v.age * (2.5 / p.decay))
+  const env = decayEnv * adsr(v, 0.002, 0.08, 0.85, 0.25)
+  const idx = p.index * p.bright * (0.25 + 0.75 * v.vel) * decayEnv
+  const mod = Math.sin(2 * Math.PI * s.phase + idx * Math.sin(2 * Math.PI * s.carrier * 2.0))
+  const tine = saw(s.tine, dt * 14.0) * decayEnv * decayEnv * decayEnv * p.tine
+  const wet = (mod + tine) * 1.3
+  const soft = (wet / (1 + Math.abs(wet))) * 1.25
+  return soft * env * v.vel * 0.75 * p.outputGain
+}
+"####
+
+priv const PATCH_FORMANT_VOX: str = r####"// Vocal-ish formant synth: glottal saw/square source through three morphing bandpass formants with breath.
+// Character: breathy, talking "ah/oh/ee" choir-ish voice that morphs vowel colour slowly; human and eerie.
+// Suits: house vocal chops, ambient choirs, DnB rave stabs, pop topline pads, afro-fusion hooks.
+const params = {
+  outputGain: { default: 0.267, min: 0, max: 4, unit: "x" },
+  morph:    { default: 0.35, min: 0,    max: 1 },
+  morphRate:{ default: 0.7,  min: 0,    max: 4, unit: "Hz" },
+  morphDepth:{ default: 0.2, min: 0,    max: 0.5 },
+  breath:   { default: 0.22, min: 0,    max: 0.8 },
+  formantQ: { default: 5.5,  min: 2,    max: 12, unit: "x" },
+  vibrato:  { default: 0.008, min: 0,   max: 0.03 },
+  attack:   { default: 0.04, min: 0.004, max: 4, unit: "s" },
+  release:  { default: 0.25, min: 0.03, max: 8, unit: "s" },
+}
+const state = { ph: 0, l1: 0, b1: 0, l2: 0, b2: 0, l3: 0, b3: 0 }
+function voice(v, p, s, d) {
+  const sr = v.sr
+  const vibPitch = 1 + p.vibrato * Math.sin(v.age * 2 * Math.PI * 5.2) * clamp(v.age * 4, 0, 1)
+  const dt = v.freq * vibPitch / sr
+  s.ph = fract(s.ph + dt)
+  const w = 2 * Math.PI
+  const source = saw(s.ph, dt) * 0.55 + square(s.ph, dt) * 0.2 + noise() * p.breath * 0.35
+  const lfo = Math.sin(v.age * 2 * Math.PI * p.morphRate) * p.morphDepth
+  const m = clamp(p.morph + lfo, 0, 1)
+  const f1 = 320 + 480 * m
+  const f2 = 780 + 620 * m
+  const f3 = 2350 + 600 * (1 - m)
+  const q = p.formantQ
+  const fc1 = 2 * Math.sin(Math.PI * Math.min(f1, sr * 0.45) / sr)
+  const hp1 = source - s.l1 - s.b1 / q
+  s.b1 = s.b1 + fc1 * hp1
+  s.l1 = s.l1 + fc1 * s.b1
+  const fc2 = 2 * Math.sin(Math.PI * Math.min(f2, sr * 0.45) / sr)
+  const hp2 = source - s.l2 - s.b2 / q
+  s.b2 = s.b2 + fc2 * hp2
+  s.l2 = s.l2 + fc2 * s.b2
+  const fc3 = 2 * Math.sin(Math.PI * Math.min(f3, sr * 0.45) / sr)
+  const hp3 = source - s.l3 - s.b3 / (q * 0.7)
+  s.b3 = s.b3 + fc3 * hp3
+  s.l3 = s.l3 + fc3 * s.b3
+  const voiced = s.b1 * 1.0 + s.b2 * 0.75 + s.b3 * 0.35 + source * 0.08
+  return Math.tanh(voiced * 2.2) * adsr(v, p.attack, 0.15, 0.85, p.release) * v.vel * 0.65 * p.outputGain
+}
+"####
+
+priv const PATCH_GATED_REVERB: str = r####"// Gated reverb-ish effect: cross-fed feedback delays through an envelope gate.
+// Character: big 80s snare/room wash cut off by a hard rhythmic gate; punchy, explosive, retro-pop.
+// Suits: synthwave, 80s pop, new wave, stadium rock, retro electro.
+const params = {
+  outputGain: { default: 1, min: 0, max: 4, unit: "x" },
+  gate:     { default: 0.18, min: 0.02, max: 1.5, unit: "s" },
+  feedback: { default: 0.68, min: 0.2,  max: 0.92 },
+  tone:     { default: 0.35, min: 0.02, max: 1 },
+  mix:      { default: 0.55, min: 0,    max: 1 },
+  threshold:{ default: 0.025, min: 0.001, max: 0.3 },
+}
+const state = { lpL: 0, lpR: 0, gate: 0, open: 0 }
+const delays = { vL: 13000, vR: 14000 }
+function process(inL, inR, p, s, d, ctx) {
+  const x = 0.5 * (inL + inR)
+  const a = readDelay(d.vL, 1481)
+  const b = readDelay(d.vR, 1789)
+  s.lpL = s.lpL + p.tone * (a - s.lpL)
+  s.lpR = s.lpR + p.tone * (b - s.lpR)
+  writeDelay(d.vL, x * 0.5 + s.lpR * p.feedback)
+  writeDelay(d.vR, x * 0.5 + s.lpL * p.feedback)
+  const level = Math.abs(inL) + Math.abs(inR) + Math.abs(ctx.sidechainL) * 0.5
+  if (level > p.threshold) {
+    s.gate = p.gate * ctx.sr
+  } else if (s.gate > 0) {
+    s.gate = s.gate - 1
+  }
+  const target = s.gate > 0 ? 1 : 0
+  s.open = s.open + 0.02 * (target - s.open)
+  const wetL = s.lpL * s.open
+  const wetR = s.lpR * s.open
+  return [(inL * (1 - p.mix) + wetL * p.mix) * p.outputGain, (inR * (1 - p.mix) + wetR * p.mix) * p.outputGain]
+}
+"####
+
+priv const PATCH_GRANULAR_TEXTURE: str = r####"// Granular-ish ambient texture: sine/triangle bed smeared through a noise-modulated delay.
+// Character: floating, cloudy, tape-like shimmer with shifting micro-pitches and long breathing swells.
+// Suits: ambient, downtempo, film score, IDM, dub techno.
+const params = {
+  outputGain: { default: 1.176, min: 0, max: 4, unit: "x" },
+  size:  { default: 0.55, min: 0,   max: 1,    unit: "" },
+  drift: { default: 0.4,  min: 0,   max: 1,    unit: "" },
+  tone:  { default: 1400, min: 200, max: 6000, unit: "Hz" },
+  mix:   { default: 0.62, min: 0,   max: 1,    unit: "" },
+}
+const state = { p1: 0, p2: 0, p3: 0, lp: 0 }
+const delays = { grain: 12000 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  s.p1 = fract(s.p1 + dt)
+  s.p2 = fract(s.p2 + dt * 1.5)
+  s.p3 = fract(s.p3 + dt * 0.5)
+  const src = Math.sin(2 * Math.PI * s.p1) * 0.5 + tri(s.p2, dt * 1.5) * 0.3 + Math.sin(2 * Math.PI * s.p3) * 0.25
+  const wobble = Math.sin(v.age * 0.8) * 0.5 + 0.5
+  const grainNoise = noise() * p.drift * 0.12
+  const delaySamples = 400 + p.size * 7800 * (0.35 + 0.5 * wobble + grainNoise)
+  const previous = readDelay(d.grain, delaySamples)
+  const feedback = 0.35 + 0.25 * Math.sin(v.age * 0.31)
+  writeDelay(d.grain, src * 0.55 + previous * feedback)
+  const wet = previous * p.mix + src * (1 - p.mix)
+  const a = 1 - Math.exp(-2 * Math.PI * p.tone / v.sr)
+  s.lp = s.lp + a * (wet - s.lp)
+  return s.lp * adsr(v, 0.28, 0.5, 0.8, 1.3) * v.vel * 0.6 * p.outputGain
+}
+"####
+
+priv const PATCH_KS_PLUCK: str = r####"// Karplus-Strong plucked string / guitar.
+// Character: bright pick attack settling into a woody, damped string; organic and slightly noisy.
+// Suits: folk, indie, lo-fi boom-bap, house plucks, tropical house.
+const params = {
+  outputGain: { default: 4, min: 0, max: 8, unit: "x" },
+  damping: { default: 0.62, min: 0.1, max: 0.98 },
+  decay:   { default: 1.1,  min: 0.1, max: 4,   unit: "s" },
+  pick:    { default: 0.6,  min: 0,   max: 1 },
+}
+const state = { prev: 0, hpX: 0, hpY: 0 }
+const delays = { string: 8192 }
+function voice(v, p, s, d) {
+  const period = v.sr / v.freq
+  const old = readDelay(d.string, period)
+  // Per-period loop gain from the decay time constant: feedback amplitude falls by e^-1 per p.decay seconds.
+  const loop = Math.min(0.9999, Math.exp(-period / (v.sr * p.decay)))
+  // damping keeps its tone role: lower values blend toward the two-point averaging filter (darker, faster HF loss).
+  const avg = 0.5 * (old + s.prev)
+  const filtered = avg + (old - avg) * p.damping
+  s.prev = old
+  // One period of centered noise excites the delay; its envelope scales with the period so every pitch is bounded.
+  const burst = Math.exp(-v.age * v.sr / period * 2) * (v.age * v.sr < period ? 1 : 0)
+  const exc = whiteNoise() * burst * (0.25 + 0.75 * p.pick)
+  // DC blocker inside the loop: without it the resonator accumulates DC across recirculating periods.
+  const u = filtered * loop + exc
+  // DC-blocker pole tracks the loop period so its phase-lead stays negligible for low notes and high sample rates.
+  const y = u - s.hpX + (1 - Math.min(0.0005, 0.06 / period)) * s.hpY
+  s.hpX = u
+  s.hpY = y
+  writeDelay(d.string, y)
+  const tone = old * 0.65 + exc * 0.7
+  const out = tone * adsr(v, 0.001, 0.04, 0.95, 0.35) * v.vel * 0.9 * p.outputGain
+  return Math.tanh(out * 1.2) / 1.2
+}
+"####
+
+priv const PATCH_METALLIC_HAT: str = r####"// Metallic hi-hat: six inharmonic square partials through a resonant bandpass.
+// Character: tight, bright, ringing metal cluster with a short decay; "tss"/"chk" with a robotic shimmer.
+// Suits: techno, electro, trap hi-hat rolls, DnB, industrial.
+const params = {
+  outputGain: { default: 1.87, min: 0, max: 4, unit: "x" },
+  decay:    { default: 0.055, min: 0.01, max: 0.4, unit: "s" },
+  cutoff:   { default: 7200,  min: 1500, max: 14000, unit: "Hz" },
+  metal:    { default: 0.65,  min: 0,    max: 1 },
+  q:        { default: 1.6,   min: 0.3,  max: 6 },
+}
+const state = { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, lp: 0, bp: 0 }
+function voice(v, p, s, d) {
+  const base = v.freq * 7.0 / v.sr
+  s.p0 = fract(s.p0 + base * 1.0)
+  s.p1 = fract(s.p1 + base * 1.342)
+  s.p2 = fract(s.p2 + base * 1.771)
+  s.p3 = fract(s.p3 + base * 2.173)
+  s.p4 = fract(s.p4 + base * 2.619)
+  s.p5 = fract(s.p5 + base * 3.091)
+  const x = square(s.p0, base) + square(s.p1, base * 1.342) + square(s.p2, base * 1.771)
+    + square(s.p3, base * 2.173) + square(s.p4, base * 2.619) + square(s.p5, base * 3.091)
+  const noiseMix = noise() * (1 - p.metal) * 0.8
+  const input = (x * 0.16 + noiseMix)
+  const f = 2 * Math.sin(Math.PI * Math.min(p.cutoff, v.sr * 0.45) / v.sr)
+  const q = 1 / p.q
+  s.lp = s.lp + f * s.bp
+  const hp = input - s.lp - q * s.bp
+  s.bp = s.bp + f * hp
+  return (s.bp + s.lp * 0.35) * Math.exp(-v.age / p.decay) * adsr(v, 0.0005, 0.02, 0.7, 0.08) * v.vel * 0.55 * p.outputGain
+}
+"####
+
+priv const PATCH_MORPH_WAVETABLE: str = r####"// Hybrid wavetable synth: two detuned readTable2D oscillators (one per channel) sweep the built-in analog_morph bank, sine to triangle to saw to square, through a ladder low-pass.
+// Character: evolving, glassy-to-buzzy analog wavetable lead/pad; CC11 (v.expr) and CC1 (v.mod) push the morph, CC74 (v.bright) opens the filter, a slow LFO and the envelope keep it moving.
+// Suits: synthwave leads, ambient pads, modern pop keys, future bass stabs, cinematic arps.
+const params = {
+  outputGain: { default: 0.262, min: 0, max: 4, unit: "x" },
+  morph: { default: 0.3, min: 0, max: 1 },
+  envDepth: { default: 0.35, min: 0, max: 1 },
+  lfoRate: { default: 0.35, min: 0, max: 8, unit: "Hz" },
+  lfoDepth: { default: 0.15, min: 0, max: 0.5 },
+  detune: { default: 0.003, min: 0, max: 0.02, unit: "ratio" },
+  cutoff: { default: 2600, min: 80, max: 12000, unit: "Hz" },
+  res: { default: 0.2, min: 0, max: 0.9 },
+  drive: { default: 1.2, min: 0.2, max: 4, unit: "x" },
+  attack: { default: 0.03, min: 0.003, max: 4, unit: "s" },
+  release: { default: 0.5, min: 0.02, max: 8, unit: "s" },
+}
+const tables = { wt: "builtin:analog_morph" }
+const state = { phL: 0, phR: 0.37 }
+const delays = { fl: 8, fr: 8 }
+function voice(v, p, s, d, t) {
+  const dt = v.freq * Math.pow(2, v.bend / 12) / v.sr
+  s.phL = fract(s.phL + dt * (1 - p.detune))
+  s.phR = fract(s.phR + dt * (1 + p.detune))
+  const env = expAdsr(v, p.attack, 0.5, 0.7, p.release)
+  const lfo = Math.sin(2 * Math.PI * p.lfoRate * v.age)
+  const m = clamp(p.morph + p.lfoDepth * lfo + p.envDepth * env * v.vel + 0.4 * v.mod - 0.2 * (1 - v.expr), 0, 1)
+  const hz = clamp(p.cutoff * (0.4 + 1.2 * v.bright) * (0.5 + 0.5 * env), 40, 12000)
+  const l = ladder(d.fl, readTable2D(t.wt, m, s.phL), hz, p.res, p.drive)
+  const r = ladder(d.fr, readTable2D(t.wt, clamp(m + 0.05, 0, 1), s.phR), hz, p.res, p.drive)
+  const g = env * (0.3 + 0.7 * v.vel) * (0.3 + 0.7 * v.expr) * p.outputGain
+  return [l * g, r * g]
+}
+"####
+
+priv const PATCH_NOISE_RISER: str = r####"// Noise riser / sweep FX: resonant noise bandpass climbing exponentially into a pitched air swell.
+// Character: tense white-noise cyclone sweeping upward with whistling resonance and a sharp cut at the peak.
+// Suits: techno, house, trance, DnB, pop builds, trap drops, transitions before every drop.
+const params = {
+  outputGain: { default: 0.295, min: 0, max: 4, unit: "x" },
+  rise:    { default: 1.6,  min: 0.15, max: 6, unit: "s" },
+  startHz: { default: 240,  min: 60,   max: 2000, unit: "Hz" },
+  endHz:   { default: 4200, min: 500,  max: 12000, unit: "Hz" },
+  q:       { default: 4.5,  min: 0.7,  max: 14, unit: "x" },
+  air:     { default: 0.35, min: 0,    max: 1 },
+  tail:    { default: 0.04, min: 0.005,max: 0.2, unit: "s" },
+}
+const state = { lp: 0, bp: 0, ph: 0 }
+function voice(v, p, s, d) {
+  const pos = clamp(v.age / p.rise, 0, 1.25)
+  const cutoff = p.startHz * Math.pow(p.endHz / p.startHz, Math.min(pos, 1))
+  const f = 2 * Math.sin(Math.PI * Math.min(cutoff, v.sr * 0.45) / v.sr)
+  const noiseIn = noise() * (0.55 + 0.45 * pos) + Math.sin(2 * Math.PI * s.ph) * p.air * 0.15
+  const dt = v.freq / v.sr
+  s.ph = fract(s.ph + dt * (1 + pos * 1.5))
+  const hp = noiseIn - s.lp - s.bp / p.q
+  s.bp = s.bp + f * hp
+  s.lp = s.lp + f * s.bp
+  const swell = Math.pow(clamp(v.age / p.rise, 0, 1), 2.4)
+  const after = Math.exp(-Math.max(v.age - p.rise, 0) * 9)
+  const env = swell * after * adsr(v, 0.01, p.rise, 1, p.tail)
+  return Math.tanh((s.bp * 1.4 + noiseIn * 0.1) * 2.4) * env * v.vel * 0.64 * p.outputGain
+}
+"####
+
+priv const PATCH_NYLON_GUITAR: str = r####"// Nylon-string guitar: plucked waveguide string with pick-position comb, fingertip damping and a coupled wooden body.
+// Character: warm, round nylon pluck with a woody top-plate bloom; CC11 swells, pitch bend and detune retune the string, CC64 lets notes ring.
+// Suits: bossa nova, flamenco-pop, singer-songwriter, lo-fi guitar loops, film underscore.
+const params = {
+  outputGain: { default: 0.315, min: 0, max: 4, unit: "x" },
+  brightness: { default: 0.45, min: 0, max: 1 },
+  pickPosition: { default: 0.18, min: 0.05, max: 0.5 },
+  sustainS: { default: 2.2, min: 0.2, max: 8, unit: "s" },
+  bodyMix: { default: 0.55, min: 0, max: 1 },
+  bodyHz: { default: 190, min: 80, max: 400, unit: "Hz" },
+  width: { default: 0.3, min: 0, max: 1 },
+}
+const state = { prevL: 0, prevR: 0, hpInL: 0, hpOutL: 0, hpInR: 0, hpOutR: 0, lp: 0, pickLp: 0 }
+const delays = { string: 2400, comb: 2400, haas: 64, bodyA: 5, bodyB: 5 }
+function voice(v, p, s, d) {
+  const hz = tune(v.freq, v.bend * 100)
+  const period = v.sr / hz
+  // Per-voice pick variation (deterministic by slot, so repeated plucks rotate through slots and differ):
+  // slightly different pluck position, nail brightness and attack snap, so exposed repeats sound hand-played.
+  const vx = ((v.voiceId * 7 + 3) % 8) / 3.5 - 1
+  const vy = ((v.voiceId * 5 + 1) % 7) / 3 - 1
+  // Pluck: a few milliseconds of low-passed noise; legato (hammer-on) is a soft finger tap.
+  const burst = Math.exp(-v.age * 450 * (1 + 0.18 * vy)) * (v.legato > 0.5 ? 0.35 : 1)
+  s.pickLp += (whiteNoise() - s.pickLp) * clamp(0.25 + 0.7 * p.brightness + 0.07 * vx, 0.05, 0.98)
+  const raw = s.pickLp * burst * (0.35 + 0.65 * v.vel)
+  // Pick position: subtract the burst delayed by pos * period (comb notch).
+  const delayed = readDelay(d.comb, period * clamp(p.pickPosition * (1 + 0.15 * vx), 0.05, 0.5))
+  writeDelay(d.comb, raw)
+  const exc = raw - delayed
+  // Held notes (or the sustain pedal) ring; otherwise the finger damps the string on release.
+  const held = (v.gate > 0.5 || v.sustain >= 0.5) ? 1 : 0
+  const decayLoss = Math.pow(0.001, 1 / (hz * p.sustainS)) // per-round-trip T60
+  const fb = held > 0.5 ? decayLoss : decayLoss * 0.55
+  const damp = (0.15 + 0.6 * (1 - p.brightness)) * clamp(300 / hz, 0.2, 1)
+  const string = waveguide(d.string, exc, hz, fb, damp)
+  // Wooden body: a top-plate and an air mode, driven slightly differently per side.
+  const bodyA = coupledBody(d.bodyA, string * 0.5, p.bodyHz * 1.5, 0.12, p.bodyHz, 0.35, 9, 0.02)
+  const bodyB = coupledBody(d.bodyB, string * 0.5, p.bodyHz * 1.5 * 1.04, 0.12, p.bodyHz * 1.07, 0.3, 11, 0.02)
+  const gl = panL(clamp(v.pan - p.width * 0.35, -1, 1))
+  const gr = panR(clamp(v.pan + p.width * 0.35, -1, 1))
+  const gain = v.expr * p.outputGain * adsr(v, 0.001, 0.05, 1, 0.3) * Math.pow(261.6 / hz, 0.3)
+  // Width: the right side hears the string a fraction of a millisecond later (Haas), like a second pickup.
+  writeDelay(d.haas, string)
+  const stringR = readDelay(d.haas, 1 + 10 * p.width)
+  const l = Math.tanh((string * gl * 6 + bodyA * p.bodyMix * 1.5) * gain * 1.4) / 1.4
+  const r = Math.tanh((stringR * gr * 6 + bodyB * p.bodyMix * 1.5) * gain * 1.4) / 1.4
+  // DC rejection per channel.
+  const ol = dcBlock(l, s.hpInL, s.hpOutL, 20, v.sr)
+  const or = dcBlock(r, s.hpInR, s.hpOutR, 20, v.sr)
+  s.hpInL = l; s.hpOutL = ol; s.hpInR = r; s.hpOutR = or
+  return [ol, or]
+}
+"####
+
+priv const PATCH_ORGAN: str = r####"// Tonewheel organ: additive drawbars (sub, quint, octave, tierce, upper) + key click + percussion decay.
+// Character: warm, woody, slightly overdriven B3-style chords with a percussive ping and clicky key attack.
+// Suits: house organ stabs, gospel/soul, reggae skank, afrobeat keys, pop ballads, lo-fi keys.
+const params = {
+  outputGain: { default: 0.411, min: 0, max: 4, unit: "x" },
+  sub:      { default: 0.45, min: 0, max: 1 },
+  quint:    { default: 0.3,  min: 0, max: 1 },
+  octave:   { default: 0.5,  min: 0, max: 1 },
+  tierce:   { default: 0.32, min: 0, max: 1 },
+  upper:    { default: 0.22, min: 0, max: 1 },
+  percussion:{ default: 0.55, min: 0, max: 1 },
+  click:    { default: 0.35, min: 0, max: 1 },
+  bright:   { default: 1.0,  min: 0.2, max: 3, unit: "x" },
+  drive:    { default: 0.35, min: 0, max: 2, unit: "x" },
+  decay:    { default: 0.4,  min: 0.05, max: 3, unit: "s" },
+}
+const state = { ph: 0, half: 0 }
+function voice(v, p, s, d) {
+  const vib = 1 + 0.0035 * Math.sin(v.age * 2 * Math.PI * 6.1) * clamp(v.age * 3, 0, 1)
+  const dt = v.freq * vib / v.sr
+  s.ph = fract(s.ph + dt)
+  s.half = fract(s.half + dt * 0.5)
+  const w = 2 * Math.PI
+  const sub = Math.sin(w * s.half) * p.sub
+  const fund = Math.sin(w * s.ph) * 0.72
+  const quint = Math.sin(w * 3 * s.half) * p.quint
+  const octv = Math.sin(w * 2 * s.ph) * p.octave
+  const tierce = Math.sin(w * 3 * s.ph) * p.tierce
+  const upper = Math.sin(w * 4 * s.ph) * p.upper * 0.8 + Math.sin(w * 6 * s.ph) * p.upper * 0.35
+  const perc = Math.sin(w * 3 * s.ph) * Math.exp(-v.age * 14) * p.percussion
+  const body = sub + fund + quint + octv + tierce + upper + perc
+  const click = noise() * Math.exp(-v.age * 420) * p.click * 0.8
+  const x = Math.tanh((body * 0.55 + click) * p.bright * (1 + p.drive * 1.5))
+  return x * adsr(v, 0.004, 0.06, 0.94, 0.08) * Math.exp(-v.age * 0.08 / p.decay) * v.vel * 0.68 * p.outputGain
+}
+"####
+
+priv const PATCH_PLUCKED_BELL: str = r####"// Plucked / struck bell built from five inharmonic sine partials.
+// Character: glassy, crystalline, clangorous metallic chime with a bright strike and long ringing overtones.
+// Suits: ambient, trance leads, fantasy/cinematic cues, trap bells, house organ stabs.
+const params = {
+  outputGain: { default: 0.825, min: 0, max: 4, unit: "x" },
+  decay:  { default: 1.4,  min: 0.15, max: 6,  unit: "s" },
+  bright: { default: 1.0,  min: 0.1,  max: 2.5, unit: "x" },
+  inharm: { default: 0.12, min: 0,    max: 0.5, unit: "ratio" },
+  strike: { default: 0.5,  min: 0,    max: 1 },
+}
+const state = { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  s.p0 = fract(s.p0 + dt)
+  s.p1 = fract(s.p1 + dt * (2.756 + p.inharm))
+  s.p2 = fract(s.p2 + dt * (5.404 + p.inharm * 2))
+  s.p3 = fract(s.p3 + dt * (8.933 + p.inharm * 3))
+  s.p4 = fract(s.p4 + dt * (13.34 + p.inharm * 4))
+  const d0 = Math.exp(-v.age * 2.4 / p.decay)
+  const d1 = Math.exp(-v.age * 4.5 / p.decay)
+  const d2 = Math.exp(-v.age * 7.5 / p.decay)
+  const d3 = Math.exp(-v.age * 11.0 / p.decay)
+  const d4 = Math.exp(-v.age * 16.0 / p.decay)
+  const x = Math.sin(2 * Math.PI * s.p0) * d0
+    + Math.sin(2 * Math.PI * s.p1) * d1 * 0.6 * p.bright
+    + Math.sin(2 * Math.PI * s.p2) * d2 * 0.35 * p.bright
+    + Math.sin(2 * Math.PI * s.p3) * d3 * 0.22 * p.bright
+    + Math.sin(2 * Math.PI * s.p4) * d4 * 0.14 * p.bright
+  const strike = noise() * Math.exp(-v.age * 180) * p.strike * 0.4
+  return (x + strike) * adsr(v, 0.0015, 0.05, 0.9, 0.5) * v.vel * 0.45 * p.outputGain
+}
+"####
+
+priv const PATCH_PWM_BRASS: str = r####"// PWM analog brass: two detuned pulse waves with LFO pulse-width modulation and a filter envelope.
+// Character: brassy, silky, singing analog ensemble with a bright bloom on each attack and warm body.
+// Suits: synthwave, 80s pop, city pop, new jack swing, ambient leads.
+const params = {
+  outputGain: { default: 0.309, min: 0, max: 4, unit: "x" },
+  width:    { default: 0.35, min: 0.08, max: 0.92 },
+  pwmRate: { default: 0.6,  min: 0.05, max: 8, unit: "Hz" },
+  pwmDepth: { default: 0.22, min: 0,    max: 0.45 },
+  detune:   { default: 7,    min: 0,    max: 30, unit: "cents" },
+  cutoff:   { default: 700,  min: 80,   max: 5000, unit: "Hz" },
+  envAmount:{ default: 1800, min: 0,    max: 6000, unit: "Hz" },
+  envDecay: { default: 0.35, min: 0.03, max: 2, unit: "s" },
+  attack:   { default: 0.035, min: 0.002, max: 0.6, unit: "s" },
+  release:  { default: 0.35, min: 0.03, max: 2, unit: "s" },
+  drive:    { default: 0.5,  min: 0,    max: 2, unit: "x" },
+}
+const state = { p1: 0, p2: 0, lp1: 0, lp2: 0 }
+function pulse(phase, width, dt) {
+  const shifted = fract(phase + width)
+  return saw(phase, dt) - saw(shifted, dt)
+}
+function voice(v, p, s, d) {
+  const vib = 1 + 0.004 * Math.sin(v.age * 2 * Math.PI * 5.4) * clamp((v.age - 0.12) * 3, 0, 1)
+  const ratio = Math.pow(2, p.detune / 1200)
+  const dt1 = v.freq * vib / v.sr
+  const dt2 = v.freq * vib * ratio / v.sr
+  s.p1 = fract(s.p1 + dt1)
+  s.p2 = fract(s.p2 + dt2)
+  const lfo = Math.sin(v.age * 2 * Math.PI * p.pwmRate)
+  const w1 = clamp(p.width + lfo * p.pwmDepth, 0.05, 0.95)
+  const w2 = clamp(p.width + 0.12 - lfo * p.pwmDepth * 0.7, 0.05, 0.95)
+  const raw = pulse(s.p1, w1, dt1) * 0.55 + pulse(s.p2, w2, dt2) * 0.45
+  const sweep = p.cutoff + p.envAmount * Math.exp(-v.age / p.envDecay) * (0.5 + 0.5 * v.vel)
+  const a = 1 - Math.exp(-2 * Math.PI * Math.min(sweep, v.sr * 0.45) / v.sr)
+  s.lp1 = s.lp1 + a * (raw - s.lp1)
+  s.lp2 = s.lp2 + a * (s.lp1 - s.lp2)
+  const out = Math.tanh(s.lp2 * (0.8 + p.drive)) * 0.75
+  return out * adsr(v, p.attack, 0.25, 0.82, p.release) * v.vel * 0.93 * p.outputGain
+}
+"####
+
+priv const PATCH_REESE: str = r####"// Reese bass: two detuned saws, a square sub and a moving short comb.
+// Character: growling, grainy mono low end with a slow beat/drift; dark and aggressive.
+// Suits: drum & bass, jungle, dubstep, dark techno, sci-fi soundtracks.
+const params = {
+  outputGain: { default: 0.221, min: 0, max: 4, unit: "x" },
+  detune: { default: 0.014, min: 0,    max: 0.06, unit: "ratio" },
+  cutoff: { default: 360,   min: 40,   max: 4000, unit: "Hz" },
+  drive:  { default: 1.4,   min: 0,    max: 4,    unit: "x" },
+  comb:   { default: 26,    min: 4,    max: 220,  unit: "samples" },
+}
+const state = { p1: 0, p2: 0, sub: 0, lp1: 0, lp2: 0 }
+const delays = { comb: 1024 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  s.p1 = fract(s.p1 + dt * (1 - p.detune))
+  s.p2 = fract(s.p2 + dt * (1 + p.detune))
+  s.sub = fract(s.sub + dt * 0.5)
+  const raw = saw(s.p1, dt * (1 - p.detune)) + saw(s.p2, dt * (1 + p.detune)) + 0.65 * square(s.sub, dt * 0.5)
+  const drift = 1 + 0.18 * Math.sin(v.age * 1.1)
+  writeDelay(d.comb, raw)
+  const comb = readDelay(d.comb, p.comb * drift)
+  const mix = raw * 0.45 + comb * 0.4
+  const a = 1 - Math.exp(-2 * Math.PI * p.cutoff / v.sr)
+  s.lp1 = s.lp1 + a * (mix - s.lp1)
+  s.lp2 = s.lp2 + a * (s.lp1 - s.lp2)
+  return Math.tanh(s.lp2 * p.drive) * adsr(v, 0.004, 0.2, 0.85, 0.18) * v.vel * p.outputGain
+}
+"####
+
+priv const PATCH_REVERSE_SWELL: str = r####"// Reverse-swell FX: harmonic choir-ish swell that grows exponentially, opens its filter, then cuts on release.
+// Character: sucked-in, reversed-tape-like bloom of warm overtones and air that lands right before a downbeat.
+// Suits: ambient, synthwave, pop ballads, DnB breakdowns, house builds, cinematic transitions.
+const params = {
+  outputGain: { default: 0.231, min: 0, max: 4, unit: "x" },
+  swell:  { default: 1.2,  min: 0.1, max: 6, unit: "s" },
+  tone:   { default: 1200, min: 200, max: 7000, unit: "Hz" },
+  air:    { default: 0.4,  min: 0,   max: 1 },
+  octave: { default: 0.45, min: 0,   max: 1 },
+  cut:    { default: 0.05, min: 0.005, max: 0.3, unit: "s" },
+}
+const state = { p1: 0, p2: 0, p3: 0, lp1: 0, lp2: 0 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  const lift = Math.pow(clamp(v.age / p.swell, 0, 1), 1.8)
+  const bend = 1 + 0.02 * (1 - lift)
+  s.p1 = fract(s.p1 + dt * bend)
+  s.p2 = fract(s.p2 + dt * 2 * bend)
+  s.p3 = fract(s.p3 + dt * 3 * bend)
+  const w = 2 * Math.PI
+  const core = Math.sin(w * s.p1) * 0.55 + tri(s.p1, dt) * 0.25 + saw(s.p2, dt * 2) * 0.22 * p.octave
+  const shimmer = Math.sin(w * s.p3) * 0.16 * p.octave + noise() * p.air * 0.12 * lift
+  const raw = core + shimmer
+  const cutoff = p.tone * (0.12 + 0.88 * lift)
+  const a = 1 - Math.exp(-2 * Math.PI * Math.min(cutoff, v.sr * 0.45) / v.sr)
+  s.lp1 = s.lp1 + a * (raw - s.lp1)
+  s.lp2 = s.lp2 + a * (s.lp1 - s.lp2)
+  const env = adsr(v, p.swell, 0.01, 1, p.cut) * (0.15 + 0.85 * lift)
+  return Math.tanh(s.lp2 * 1.3) * env * v.vel * 0.86 * p.outputGain
+}
+"####
+
+priv const PATCH_RHODES_TINE: str = r####"// Rhodes-like tine keys: sine FM body plus inharmonic bell partial and mono amplitude tremolo.
+// Character: round, glassy, bell-bright tine attack over a warm decaying body with gentle mono amplitude tremolo.
+// Suits: lo-fi hip-hop, neo-soul, jazz fusion, city pop, house keys, pop ballads.
+const params = {
+  outputGain: { default: 0.911, min: 0, max: 4, unit: "x" },
+  index:    { default: 2.4,  min: 0,    max: 9, unit: "x" },
+  decay:    { default: 1.9,  min: 0.2,  max: 6, unit: "s" },
+  bell:     { default: 0.5,  min: 0,    max: 1 },
+  bark:     { default: 0.45, min: 0,    max: 1 },
+  tremRate: { default: 4.8,  min: 0.5,  max: 9, unit: "Hz" },
+  tremDepth:{ default: 0.3,  min: 0,    max: 0.8 },
+  bright:   { default: 1.0,  min: 0.2,  max: 2.5, unit: "x" },
+}
+const state = { car: 0, mod: 0, bell: 0 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  s.car = fract(s.car + dt)
+  s.mod = fract(s.mod + dt)
+  s.bell = fract(s.bell + dt * 7.02)
+  const bodyEnv = Math.exp(-v.age * 2.2 / p.decay)
+  const barkEnv = Math.exp(-v.age * 26)
+  const idx = p.index * p.bright * (0.2 + 0.8 * v.vel) * (0.35 + 0.65 * bodyEnv)
+  const car = Math.sin(2 * Math.PI * s.car + idx * Math.sin(2 * Math.PI * s.mod))
+  const bellTone = Math.sin(2 * Math.PI * s.bell) * p.bell * barkEnv * 0.8
+  const bark = Math.sin(2 * Math.PI * s.car * 2 + idx * 2 * Math.sin(2 * Math.PI * s.mod)) * p.bark * barkEnv * 0.3
+  const trem = 1 - p.tremDepth * (0.5 + 0.5 * Math.sin(2 * Math.PI * p.tremRate * v.age))
+  const env = adsr(v, 0.003, 0.12, 0.88, 0.3)
+  return Math.tanh((car * 0.65 + bellTone + bark) * 1.25) * env * bodyEnv * trem * v.vel * 0.92 * p.outputGain
+}
+"####
+
+priv const PATCH_SHIMMER_PAD: str = r####"// Granular-ish shimmer pad: octave-up sine/triangle partials through an LFO-modulated delay cloud.
+// Character: airy, glassy, slowly sparkling bed of accumulating octaves with a soft grainy halo.
+// Suits: ambient, cinematic, dream pop, downtempo, new age, post-rock.
+const params = {
+  outputGain: { default: 0.335, min: 0, max: 4, unit: "x" },
+  shimmer:  { default: 0.55, min: 0,   max: 1 },
+  cloud:    { default: 0.45, min: 0,   max: 1 },
+  sizeMs:   { default: 210,  min: 20,  max: 620, unit: "ms" },
+  feedback: { default: 0.52, min: 0.1, max: 0.82 },
+  cutoff:   { default: 2400, min: 300, max: 9000, unit: "Hz" },
+  attack:   { default: 0.9,  min: 0.05,max: 4, unit: "s" },
+  release:  { default: 2.6,  min: 0.2, max: 8, unit: "s" },
+}
+const state = { p1: 0, p2: 0, p3: 0, lp1: 0, lp2: 0 }
+const delays = { cloud: 32000 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  const drift = 1 + 0.003 * Math.sin(v.age * 0.7)
+  s.p1 = fract(s.p1 + dt * drift)
+  s.p2 = fract(s.p2 + dt * 2 * drift)
+  s.p3 = fract(s.p3 + dt * 4 * drift)
+  const base = Math.sin(2 * Math.PI * s.p1) * 0.6 + tri(s.p2, dt * 2) * 0.22 * p.shimmer
+  const sparkle = Math.sin(2 * Math.PI * s.p3 + Math.sin(v.age * 1.3)) * 0.22 * p.shimmer
+  // Slow, incommensurate LFOs (~0.4-1.1 Hz) wobble the delay time: lush chorus motion. Per-sample noise here
+  // scrambled the delay time into broadband hiss that the feedback path then recirculated.
+  const gran = (0.5 * Math.sin(v.age * 4.3) + 0.3 * Math.sin(v.age * 6.9 + 1.7) + 0.2 * Math.sin(v.age * 2.7 + 3.1)) * p.cloud * 0.005
+  const delaySamples = p.sizeMs * 0.001 * v.sr * (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(v.age * 0.43) + gran * 6))
+  const old = readDelay(d.cloud, delaySamples)
+  writeDelay(d.cloud, base + sparkle + old * p.feedback)
+  const wet = old * 0.55 + base * 0.55 + sparkle
+  const a = 1 - Math.exp(-2 * Math.PI * p.cutoff / v.sr)
+  s.lp1 = s.lp1 + a * (wet - s.lp1)
+  s.lp2 = s.lp2 + a * (s.lp1 - s.lp2)
+  return s.lp2 * adsr(v, p.attack, 0.8, 0.85, p.release) * v.vel * 0.96 * p.outputGain
+}
+"####
+
+priv const PATCH_STEEL_MARIMBA: str = r####"// Modal mallet: blends wooden marimba bars into ringing steel pan / handpan partials with a soft mallet strike.
+// Character: woody, rounded mallet tone; turning material toward 1 adds shimmering inharmonic steel overtones.
+// Suits: afrobeats, tropical house, ambient bells, pop hooks, jazz-funk comping, lo-fi melodies.
+const params = {
+  outputGain: { default: 0.75, min: 0, max: 4, unit: "x" },
+  material: { default: 0.35, min: 0,    max: 1 },
+  decay:    { default: 0.9,  min: 0.1,  max: 4, unit: "s" },
+  bright:   { default: 1.0,  min: 0.2,  max: 2.5, unit: "x" },
+  strike:   { default: 0.4,  min: 0,    max: 1 },
+  detune:   { default: 0.5,  min: 0,    max: 3, unit: "ratio" },
+}
+const state = { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  const m = p.material
+  const r1 = 3.2 + 0.75 * m + p.detune * 0.02
+  const r2 = 8.0 + 1.5 * m
+  const r3 = 2.0 + 1.01 * m
+  const r4 = 4.2 + m * 1.1
+  s.p0 = fract(s.p0 + dt)
+  s.p1 = fract(s.p1 + dt * r1)
+  s.p2 = fract(s.p2 + dt * r2)
+  s.p3 = fract(s.p3 + dt * r3)
+  s.p4 = fract(s.p4 + dt * r4)
+  const d0 = Math.exp(-v.age * (2.8 - 0.7 * m) / p.decay)
+  const d1 = Math.exp(-v.age * (9.0 - 2.5 * m) / p.decay)
+  const d2 = Math.exp(-v.age * 16 / p.decay)
+  const d3 = Math.exp(-v.age * (5.0 + 1.5 * m) / p.decay)
+  const d4 = Math.exp(-v.age * 11 / p.decay)
+  const x = Math.sin(2 * Math.PI * s.p0) * d0
+    + Math.sin(2 * Math.PI * s.p1) * d1 * (0.18 + 0.42 * m) * p.bright
+    + Math.sin(2 * Math.PI * s.p2) * d2 * 0.14 * p.bright
+    + Math.sin(2 * Math.PI * s.p3) * d3 * (0.1 + 0.35 * m) * p.bright
+    + Math.sin(2 * Math.PI * s.p4) * d4 * 0.12 * m * p.bright
+  const knock = noise() * Math.exp(-v.age * 140) * p.strike * 0.5
+  return Math.tanh((x + knock) * 1.1) * adsr(v, 0.0015, 0.04, 0.86, 0.45) * v.vel * 0.67 * p.outputGain
+}
+"####
+
+priv const PATCH_SUB_HARM: str = r####"// Small-speaker sub bass: pure sine fundamental plus saturated 2nd/3rd/4th harmonics for phone/laptop translation.
+// Character: round, solid sub with a warm growl in the upper bass that reads even without a subwoofer.
+// Suits: trap, drill, afrobeats, pop, house, R&B, hip-hop.
+const params = {
+  outputGain: { default: 0.623, min: 0, max: 4, unit: "x" },
+  harmonics: { default: 0.55, min: 0,   max: 1.5 },
+  drive:     { default: 1.3,  min: 0,   max: 5, unit: "x" },
+  tone:      { default: 900,  min: 150, max: 3500, unit: "Hz" },
+  decay:     { default: 0.7,  min: 0.08,max: 8, unit: "s" },
+  punch:     { default: 0.4,  min: 0,   max: 1 },
+}
+const state = { ph: 0, sub: 0, lp: 0 }
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  s.ph = fract(s.ph + dt)
+  s.sub = fract(s.sub + dt * 0.5)
+  const w = 2 * Math.PI
+  const fund = Math.sin(w * s.ph)
+  const h2 = Math.sin(w * 2 * s.ph)
+  const h3 = Math.sin(w * 3 * s.ph) * 0.6 + Math.sin(w * 4 * s.ph) * 0.3
+  const octave = Math.sin(w * s.sub) * 0.18
+  const blend = fund + (h2 + h3) * p.harmonics * (0.25 + 0.35 * Math.exp(-v.age * 5 / p.decay))
+  const driven = Math.tanh(blend * (0.7 + p.drive)) * 0.85 + octave
+  const a = 1 - Math.exp(-2 * Math.PI * p.tone / v.sr)
+  s.lp = s.lp + a * (driven - s.lp)
+  const env = adsr(v, 0.004, 0.12, 0.78, 0.16) * Math.exp(-v.age * 0.35 / p.decay)
+  const punch = 1 + p.punch * Math.exp(-v.age * 45) * Math.sin(w * s.ph * 1.5)
+  return s.lp * env * punch * v.vel * 0.55 * p.outputGain
+}
+"####
+
+priv const PATCH_SUPERSAW_PAD: str = r####"// Supersaw / unison pad with chorus-like detune drift.
+// Character: lush, dense mono wall of slowly shimmering saws with soft attack and long release; airy and emotional.
+// Suits: trance, synthwave, cinematic pads, progressive house, ambient.
+const params = {
+  outputGain: { default: 0.722, min: 0, max: 4, unit: "x" },
+  detune:  { default: 0.016, min: 0,   max: 0.05, unit: "ratio" },
+  cutoff:  { default: 2200,  min: 100, max: 9000, unit: "Hz" },
+  attack:  { default: 0.25,  min: 0,   max: 2,    unit: "s" },
+  release: { default: 1.0,   min: 0.05,max: 4,    unit: "s" },
+  drift:   { default: 0.004, min: 0,   max: 0.02, unit: "ratio" },
+}
+const state = { a: 0, b: 0, c: 0, d: 0, e: 0, lp1: 0 }
+function voice(v, p, s, d) {
+  const base = v.freq / v.sr
+  const lfo = Math.sin(v.age * 1.7) * p.drift
+  const d0 = base * (1 - 2.0 * p.detune + lfo)
+  const d1 = base * (1 - p.detune - lfo)
+  const d2 = base
+  const d3 = base * (1 + p.detune + lfo * 0.5)
+  const d4 = base * (1 + 2.0 * p.detune - lfo * 0.5)
+  s.a = fract(s.a + d0)
+  s.b = fract(s.b + d1)
+  s.c = fract(s.c + d2)
+  s.d = fract(s.d + d3)
+  s.e = fract(s.e + d4)
+  const x = saw(s.a, d0) + saw(s.b, d1) + saw(s.c, d2) + saw(s.d, d3) + saw(s.e, d4)
+  const a = 1 - Math.exp(-2 * Math.PI * p.cutoff / v.sr)
+  s.lp1 = s.lp1 + a * (x * 0.24 - s.lp1)
+  return s.lp1 * adsr(v, p.attack, 0.6, 0.8, p.release) * v.vel * 0.55 * p.outputGain
+}
+"####
+
+priv const PATCH_TAPE_WOBBLE: str = r####"// Tape wobble effect: wow + flutter modulated delay, saturation and hiss.
+// Character: woozy, worn cassette warble with softened highs and a dusty noise floor; lo-fi and nostalgic.
+// Suits: lo-fi hip-hop, chillwave, vaporwave, vintage soul, tape-saturated ambient.
+const params = {
+  outputGain: { default: 1, min: 0, max: 4, unit: "x" },
+  wow:     { default: 1.0,  min: 0, max: 4,   unit: "x" },
+  flutter: { default: 0.6,  min: 0, max: 4,   unit: "x" },
+  drive:   { default: 1.3,  min: 0.2, max: 4, unit: "x" },
+  mix:     { default: 0.75, min: 0, max: 1 },
+  hiss:    { default: 0.25, min: 0, max: 2 },
+}
+const state = { wow: 0, flutter: 0, lpL: 0, lpR: 0 }
+const delays = { dl: 4096, dr: 4096 }
+function process(inL, inR, p, s, d, ctx) {
+  s.wow = fract(s.wow + 0.35 / ctx.sr)
+  s.flutter = fract(s.flutter + 7.2 / ctx.sr)
+  const wob = Math.sin(2 * Math.PI * s.wow) * p.wow * 38 + Math.sin(2 * Math.PI * s.flutter) * p.flutter * 7
+  const oldL = readDelay(d.dl, 1200 + wob)
+  const oldR = readDelay(d.dr, 1240 + wob * 0.85)
+  const hissL = noise() * p.hiss * 0.015
+  const hissR = noise() * p.hiss * 0.015
+  writeDelay(d.dl, inL + oldL * 0.12)
+  writeDelay(d.dr, inR + oldR * 0.12)
+  s.lpL = s.lpL + 0.35 * (oldL - s.lpL)
+  s.lpR = s.lpR + 0.35 * (oldR - s.lpR)
+  const wetL = Math.tanh((oldL * 0.75 + s.lpL * 0.5) * p.drive) + hissL
+  const wetR = Math.tanh((oldR * 0.75 + s.lpR * 0.5) * p.drive) + hissR
+  return [(inL * (1 - p.mix) + wetL * p.mix) * p.outputGain, (inR * (1 - p.mix) + wetR * p.mix) * p.outputGain]
+}
+"####
+
+priv const PATCH_WAVEFOLD_BASS: str = r####"// Wavefolded bass: saw + sub sine driven into a triangle wavefolder and lowpassed.
+// Character: rubbery, acid-like, growling mid-bass with rich odd harmonics that bloom with drive.
+// Suits: dubstep, bass house, neurofunk, acid techno.
+const params = {
+  outputGain: { default: 0.334, min: 0, max: 4, unit: "x" },
+  drive:  { default: 1.4,  min: 0,   max: 5,    unit: "x" },
+  cutoff: { default: 850,  min: 80,  max: 6000, unit: "Hz" },
+  fold:   { default: 1.1,  min: 0.2, max: 4,    unit: "x" },
+  decay:  { default: 1.2,  min: 0.2, max: 4,    unit: "s" },
+}
+const state = { phase: 0, sub: 0, lp: 0 }
+function fold(x) {
+  return 1 - Math.abs(fract((x + 1) * 0.25) * 4 - 2)
+}
+function voice(v, p, s, d) {
+  const dt = v.freq / v.sr
+  s.phase = fract(s.phase + dt)
+  s.sub = fract(s.sub + dt * 0.5)
+  const raw = saw(s.phase, dt) * 0.75 + 0.55 * Math.sin(2 * Math.PI * s.sub) + 0.3
+  const folded = fold(raw * (0.6 + p.drive * p.fold))
+  const a = 1 - Math.exp(-2 * Math.PI * p.cutoff / v.sr)
+  s.lp = s.lp + a * (folded - s.lp)
+  return Math.tanh(s.lp * 1.5) * adsr(v, 0.003, 0.15, 0.8, 0.2) * Math.exp(-v.age * 0.25 / p.decay) * v.vel * 0.85 * p.outputGain
+}
+"####
+
+pub fn patch_source(name: str) -> Option<str> {
+    match name {
+        "808" => .Some(PATCH_808.clone()),
+        "bitcrush" => .Some(PATCH_BITCRUSH.clone()),
+        "blown_flute" => .Some(PATCH_BLOWN_FLUTE.clone()),
+        "bowed_string" => .Some(PATCH_BOWED_STRING.clone()),
+        "clap" => .Some(PATCH_CLAP.clone()),
+        "fm_ep" => .Some(PATCH_FM_EP.clone()),
+        "formant_vox" => .Some(PATCH_FORMANT_VOX.clone()),
+        "gated_reverb" => .Some(PATCH_GATED_REVERB.clone()),
+        "granular_texture" => .Some(PATCH_GRANULAR_TEXTURE.clone()),
+        "ks_pluck" => .Some(PATCH_KS_PLUCK.clone()),
+        "metallic_hat" => .Some(PATCH_METALLIC_HAT.clone()),
+        "morph_wavetable" => .Some(PATCH_MORPH_WAVETABLE.clone()),
+        "noise_riser" => .Some(PATCH_NOISE_RISER.clone()),
+        "nylon_guitar" => .Some(PATCH_NYLON_GUITAR.clone()),
+        "organ" => .Some(PATCH_ORGAN.clone()),
+        "plucked_bell" => .Some(PATCH_PLUCKED_BELL.clone()),
+        "pwm_brass" => .Some(PATCH_PWM_BRASS.clone()),
+        "reese" => .Some(PATCH_REESE.clone()),
+        "reverse_swell" => .Some(PATCH_REVERSE_SWELL.clone()),
+        "rhodes_tine" => .Some(PATCH_RHODES_TINE.clone()),
+        "shimmer_pad" => .Some(PATCH_SHIMMER_PAD.clone()),
+        "steel_marimba" => .Some(PATCH_STEEL_MARIMBA.clone()),
+        "sub_harm" => .Some(PATCH_SUB_HARM.clone()),
+        "supersaw_pad" => .Some(PATCH_SUPERSAW_PAD.clone()),
+        "tape_wobble" => .Some(PATCH_TAPE_WOBBLE.clone()),
+        "wavefold_bass" => .Some(PATCH_WAVEFOLD_BASS.clone()),
+        _ => .None,
+    }
+}

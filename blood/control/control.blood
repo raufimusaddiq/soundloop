@@ -1,0 +1,536 @@
+namespace control
+
+pub const TICKS_PER_BAR: u64 = 3840
+pub const PPQ: u64 = 960
+pub const MAX_TICK: u64 = 268_435_455
+pub const DEFAULT_SAMPLE_RATE: u64 = 48000
+pub const DEFAULT_BUFFER_SIZE: u64 = 512
+pub const MAX_SWAP_STARTS: u64 = 65_537
+
+@derive(Eq, Show, Copy)
+pub enum TransportState {
+    Stopped
+    Playing
+    Paused
+}
+
+@derive(Eq, Show, Copy)
+pub struct LoopRegion {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub enum WorkerCommand {
+    Play { tick: u64 }
+    Pause
+    Stop
+    Seek { tick: u64 }
+    Loop { r#region: Option<LoopRegion> }
+    Revision { revision: str }
+}
+
+@derive(Eq, Show)
+pub struct TransportStatus {
+    pub state: TransportState
+    pub playhead_tick: u64
+    pub revision: Option<str>
+    pub pending_revision: Option<str>
+    pub r#loop: Option<LoopRegion>
+    pub duration_ticks: Option<u64>
+    pub loops: u64
+    pub sample_rate: u64
+    pub buffer_size: u64
+    pub underruns: u64
+    pub pending_commands: u64
+}
+
+@derive(Eq, Show, Copy)
+pub struct MeterPoint {
+    pub at_tick: u64
+    pub numerator: u64
+    pub denominator: u64
+}
+
+@derive(Eq, Show, Copy)
+pub struct MeterRun {
+    pub at_tick: u64
+    pub numerator: u64
+    pub denominator: u64
+    pub ticks_per_bar: u64
+    pub start_bar: u64
+}
+
+pub struct MeterGrid {
+    priv runs: Vec<MeterRun>
+    priv explicit: bool
+}
+
+pub struct TransportOptions {
+    pub sample_rate: u64 = DEFAULT_SAMPLE_RATE
+    pub buffer_size: u64 = DEFAULT_BUFFER_SIZE
+    pub meter_map: Vec<MeterPoint> = []
+}
+
+pub fn TransportOptions.default() -> TransportOptions {
+    TransportOptions {}
+}
+
+pub fn MeterGrid.default() -> MeterGrid {
+    let runs = Vec.new<MeterRun>()
+    runs.push(MeterRun {
+        at_tick: 0,
+        numerator: 4,
+        denominator: 4,
+        ticks_per_bar: TICKS_PER_BAR,
+        start_bar: 1,
+    })
+    MeterGrid { runs: runs, explicit: false }
+}
+
+priv fn meter_off_grid(index: u64, point: MeterPoint, prev: MeterRun, whole: u64) -> str {
+    let before = prev.at_tick + whole * prev.ticks_per_bar
+    let after = before + prev.ticks_per_bar
+    let bar_before = prev.start_bar + whole
+    let bar_after = bar_before + 1
+    let duplicate = index > 0 && before == prev.at_tick
+    let nearest_after = after <= MAX_TICK && (duplicate || after - point.at_tick <= point.at_tick - before)
+    let nearest = if nearest_after { after } else { before }
+    let nearest_bar = if nearest_after { bar_after } else { bar_before }
+    let where = if prev.at_tick == 0 && index == 0 {
+        "the default 4/4 before the first point"
+    } else {
+        "the ${prev.numerator}/${prev.denominator} section that starts at tick ${prev.at_tick}"
+    }
+    let neighbour = if nearest_after { before } else { after }
+    "METER_NOT_ON_BAR_LINE: meterMap[${index}] atTick ${point.at_tick} is mid-bar: bar ${bar_before} of ${where} spans ticks ${before}..${after} (${prev.ticks_per_bar} ticks per bar). A meter change must start on a bar line; nearest valid atTick is ${nearest} (start of bar ${nearest_bar}); the neighbouring bar line is ${neighbour}"
+}
+
+pub fn MeterGrid.from_map(map: [MeterPoint]) -> Result<MeterGrid, str> {
+    if map.len() == 0 {
+        return .Ok(MeterGrid.default())
+    }
+    let points = Vec.with_capacity<MeterPoint>(map.len() + 1)
+    let lead: u64 = if map[0].at_tick > 0 {
+        points.push(MeterPoint { at_tick: 0, numerator: 4, denominator: 4 })
+        1
+    } else {
+        0
+    }
+    for p in map {
+        points.push(p)
+    }
+    let runs = Vec.with_capacity<MeterRun>(points.len())
+    let prev: Option<MeterRun> = .None
+    let count = points.len()
+    for i in 0..count {
+        let p = points[i]
+        if p.at_tick > MAX_TICK {
+            return .Err("meterMap atTick must be an integer in 0..${MAX_TICK}")
+        }
+        if p.numerator < 1 || p.numerator > 32 {
+            return .Err("meterMap numerator must be an integer in 1..32")
+        }
+        if p.denominator < 1 || p.denominator > 32 {
+            return .Err("meterMap denominator must be an integer in 1..32")
+        }
+        if p.denominator != 1 && p.denominator != 2 && p.denominator != 4 &&
+            p.denominator != 8 && p.denominator != 16 && p.denominator != 32 {
+            return .Err("meterMap denominator must be a power of two, got ${p.denominator}")
+        }
+        let ticks_per_bar = (p.numerator * 4 * PPQ) / p.denominator
+        let index = if i >= lead { i - lead } else { 0 }
+        let start_bar: u64 = match prev {
+            .Some(before) => {
+                if p.at_tick <= before.at_tick {
+                    return .Err("meterMap atTick must increase")
+                }
+                let span = p.at_tick - before.at_tick
+                let whole = span / before.ticks_per_bar
+                if span % before.ticks_per_bar != 0 {
+                    return .Err(meter_off_grid(index, p, before, whole))
+                }
+                before.start_bar + whole
+            },
+            .None => 1,
+        }
+        let run = MeterRun {
+            at_tick: p.at_tick,
+            numerator: p.numerator,
+            denominator: p.denominator,
+            ticks_per_bar: ticks_per_bar,
+            start_bar: start_bar,
+        }
+        runs.push(run)
+        prev = .Some(run)
+    }
+    .Ok(MeterGrid { runs: runs, explicit: true })
+}
+
+priv fn meter_run_at_bar(grid: MeterGrid, bar: u64) -> MeterRun {
+    let chosen = grid.runs[0]
+    for r in grid.runs {
+        if r.start_bar <= bar {
+            chosen = r
+        }
+    }
+    chosen
+}
+
+priv fn meter_run_at_tick(grid: MeterGrid, tick: u64) -> MeterRun {
+    let chosen = grid.runs[0]
+    for r in grid.runs {
+        if r.at_tick <= tick {
+            chosen = r
+        }
+    }
+    chosen
+}
+
+pub fn MeterGrid.bar_start_tick(grid: MeterGrid, bar: u64) -> Result<u64, str> {
+    if bar < 1 || bar > MAX_TICK {
+        return .Err("bar must be an integer in 1..${MAX_TICK}")
+    }
+    let r = meter_run_at_bar(grid, bar)
+    .Ok(r.at_tick + (bar - r.start_bar) * r.ticks_per_bar)
+}
+
+pub fn MeterGrid.bar_at_tick(grid: MeterGrid, tick: u64) -> Result<u64, str> {
+    if tick > MAX_TICK {
+        return .Err("tick must be an integer in 0..${MAX_TICK}")
+    }
+    let r = meter_run_at_tick(grid, tick)
+    .Ok(r.start_bar + (tick - r.at_tick) / r.ticks_per_bar)
+}
+
+priv fn bar_of(grid: MeterGrid, tick: u64) -> u64 {
+    if grid.explicit {
+        let r = meter_run_at_tick(grid, tick)
+        r.start_bar + (tick - r.at_tick) / r.ticks_per_bar
+    } else {
+        1 + tick / TICKS_PER_BAR
+    }
+}
+
+pub struct Transport {
+    priv state: TransportState
+    priv playhead: u64
+    priv revision: Option<str>
+    priv scheduled_revision: Option<str>
+    priv r#loop: Option<LoopRegion>
+    priv duration_ticks: Option<u64>
+    priv loops: u64
+    priv underruns: u64
+    priv sample_rate: u64
+    priv buffer_size: u64
+    priv meter: MeterGrid
+    priv pending: Vec<WorkerCommand>
+}
+
+pub fn Transport.new(options: TransportOptions) -> Result<Transport, str> {
+    let meter = match MeterGrid.from_map(options.meter_map.view_of()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(Transport {
+        state: .Stopped,
+        playhead: 0,
+        revision: .None,
+        scheduled_revision: .None,
+        r#loop: .None,
+        duration_ticks: .None,
+        loops: 0,
+        underruns: 0,
+        sample_rate: options.sample_rate,
+        buffer_size: options.buffer_size,
+        meter: meter,
+        pending: Vec.new<WorkerCommand>(),
+    })
+}
+
+priv fn command_key(cmd: WorkerCommand) -> u8 {
+    match cmd {
+        .Play { .. } => 0
+        .Pause => 1
+        .Stop => 2
+        .Seek { .. } => 3
+        .Loop { .. } => 4
+        .Revision { .. } => 5
+    }
+}
+
+priv fn queue(mut t: Transport, move cmd: WorkerCommand) {
+    let key = command_key(cmd)
+    let old = std.mem.replace(mut t.pending, Vec.new<WorkerCommand>())
+    for c in move old {
+        if command_key(c) != key {
+            t.pending.push(c)
+        }
+    }
+    t.pending.push(move cmd)
+}
+
+priv fn apply_revision(mut t: Transport, revision: str) {
+    t.revision = .Some(revision.clone())
+    t.scheduled_revision = .None
+    queue(mut t, WorkerCommand.Revision { revision: revision.clone() })
+}
+
+priv fn flush_revision(mut t: Transport) {
+    let pending = std.mem.take(mut t.scheduled_revision)
+    match pending {
+        .Some(rev) => apply_revision(mut t, rev)
+        .None => ()
+    }
+}
+
+pub fn Transport.play(mut t: Transport) -> bool {
+    if t.state == .Playing {
+        return false
+    }
+    match t.duration_ticks {
+        .Some(d) => if t.playhead >= d { t.playhead = 0 }
+        .None => ()
+    }
+    t.state = .Playing
+    queue(mut t, WorkerCommand.Play { tick: t.playhead })
+    true
+}
+
+pub fn Transport.pause(mut t: Transport) -> bool {
+    if t.state != .Playing {
+        return false
+    }
+    t.state = .Paused
+    queue(mut t, WorkerCommand.Pause)
+    true
+}
+
+pub fn Transport.stop(mut t: Transport) {
+    t.state = .Stopped
+    t.playhead = match t.r#loop {
+        .Some(r#region) => r#region.start
+        .None => 0
+    }
+    queue(mut t, WorkerCommand.Stop)
+    flush_revision(mut t)
+}
+
+pub fn Transport.seek(mut t: Transport, tick: u64) -> Result<(), str> {
+    match t.duration_ticks {
+        .Some(d) => if tick > d {
+            return .Err("seek tick ${tick} exceeds duration ${d}")
+        }
+        .None => ()
+    }
+    t.playhead = tick
+    queue(mut t, WorkerCommand.Seek { tick: tick })
+    .Ok(())
+}
+
+pub fn Transport.set_loop(mut t: Transport, start: u64, end: u64) -> Result<(), str> {
+    if end <= start {
+        return .Err("loop end ${end} must be after start ${start}")
+    }
+    t.r#loop = .Some(LoopRegion { start: start, end: end })
+    queue(mut t, WorkerCommand.Loop { r#region: t.r#loop })
+    if t.state != .Stopped && (t.playhead < start || t.playhead >= end) {
+        t.playhead = start
+        queue(mut t, WorkerCommand.Seek { tick: start })
+    }
+    .Ok(())
+}
+
+pub fn Transport.clear_loop(mut t: Transport) {
+    t.r#loop = .None
+    queue(mut t, WorkerCommand.Loop { r#region: .None })
+}
+
+pub fn Transport.set_duration(mut t: Transport, ticks: Option<u64>) {
+    t.duration_ticks = ticks
+}
+
+pub fn Transport.set_revision(mut t: Transport, revision: str) {
+    if t.state == .Playing {
+        t.scheduled_revision = .Some(revision.clone())
+    } else {
+        apply_revision(mut t, revision)
+    }
+}
+
+pub fn Transport.advance(mut t: Transport, ticks: u64) {
+    if t.state != .Playing || ticks == 0 {
+        return
+    }
+    let from = t.playhead
+    let raw = from + ticks
+    let crossed = bar_of(t.meter, raw) != bar_of(t.meter, from)
+    match t.r#loop {
+        .Some(r#region) => {
+            if raw >= r#region.end {
+                let span = r#region.end - r#region.start
+                t.loops += (raw - r#region.start) / span
+                t.playhead = r#region.start + ((raw - r#region.start) % span)
+                if crossed {
+                    flush_revision(mut t)
+                }
+                return
+            }
+        },
+        .None => ()
+    }
+    match t.duration_ticks {
+        .Some(d) => {
+            if raw >= d {
+                t.playhead = d
+                t.state = .Stopped
+                queue(mut t, WorkerCommand.Stop)
+                flush_revision(mut t)
+                return
+            }
+        },
+        .None => ()
+    }
+    t.playhead = raw
+    if crossed {
+        flush_revision(mut t)
+    }
+}
+
+pub fn Transport.align(mut t: Transport, tick: u64) {
+    let crossed = bar_of(t.meter, tick) != bar_of(t.meter, t.playhead)
+    t.playhead = tick
+    let stopped = match t.r#loop {
+        .Some(_) => false,
+        .None => match t.duration_ticks {
+            .Some(d) => t.state == .Playing && tick >= d,
+            .None => false,
+        },
+    }
+    if stopped {
+        t.state = .Stopped
+        flush_revision(mut t)
+    } else if crossed {
+        flush_revision(mut t)
+    }
+}
+
+pub fn Transport.note_underrun(mut t: Transport, count: u64) {
+    t.underruns += count
+}
+
+pub fn Transport.drain(mut t: Transport) -> Vec<WorkerCommand> {
+    std.mem.replace(mut t.pending, Vec.new<WorkerCommand>())
+}
+
+priv fn clone_revision(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(text.clone())
+        .None => .None
+    }
+}
+
+pub fn Transport.status(t: Transport) -> TransportStatus {
+    TransportStatus {
+        state: t.state,
+        playhead_tick: t.playhead,
+        revision: clone_revision(t.revision),
+        pending_revision: clone_revision(t.scheduled_revision),
+        r#loop: t.r#loop,
+        duration_ticks: t.duration_ticks,
+        loops: t.loops,
+        sample_rate: t.sample_rate,
+        buffer_size: t.buffer_size,
+        underruns: t.underruns,
+        pending_commands: t.pending.len(),
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum SwapQuantum {
+    Bar
+    Loop
+}
+
+@derive(Copy)
+pub struct SwapGrid {
+    pub bar_frames: f64
+    pub bars: u64
+    pub quantum: SwapQuantum
+}
+
+pub fn swap_grid(frames: u64, bar_starts: [u64]) -> SwapGrid {
+    let starts = Vec.with_capacity<u64>(bar_starts.len())
+    let i: u64 = 0
+    while i < bar_starts.len() {
+        let f = bar_starts[i]
+        starts.push(f)
+        if f >= frames || starts.len() > MAX_SWAP_STARTS - 1 {
+            break
+        }
+        i += 1
+    }
+    if starts.len() >= 2 {
+        let first = starts[0]
+        let last = starts[starts.len() - 1]
+        let bar_frames = (last - first).to_f64() / (starts.len() - 1).to_f64()
+        if bar_frames > 0.0 {
+            let ok = true
+            for k in 0..starts.len() {
+                let f = starts[k].to_f64()
+                let predicted = ((k.to_f64() * bar_frames) + 0.5).floor()
+                let diff = f - predicted
+                let abs_diff = if diff < 0.0 { -diff } else { diff }
+                if abs_diff > 1.0 {
+                    ok = false
+                }
+            }
+            if ok {
+                let rounded = ((frames.to_f64() / bar_frames) + 0.5).floor()
+                let bars = if rounded < 1.0 { 1 } else { rounded.to_u64() }
+                return SwapGrid { bar_frames: bar_frames, bars: bars, quantum: .Bar }
+            }
+        }
+    }
+    let fallback = if frames < 1 { 1.0 } else { frames.to_f64() }
+    SwapGrid { bar_frames: fallback, bars: 1, quantum: .Loop }
+}
+
+@derive(Eq, Show, Copy)
+pub enum SwapSchedule {
+    Immediate
+    AtBar
+    AtLoop
+}
+
+pub fn schedule_swap(
+    quantize: bool,
+    playing: bool,
+    quantum: Option<SwapQuantum>,
+    has_loop: bool,
+) -> Result<SwapSchedule, str> {
+    if !quantize || !playing {
+        return .Ok(.Immediate)
+    }
+    match quantum {
+        .Some(.Loop) => {
+            if !has_loop {
+                return .Err("TRANSPORT_SWAP_UNQUANTIZABLE: Bars in this window have unequal lengths (tempoMap/meterMap change), so the monitor can only swap on a loop wrap, and no loop is set")
+            }
+            .Ok(.AtLoop)
+        },
+        _ => .Ok(.AtBar)
+    }
+}
+
+pub fn Transport.swap_schedule(
+    t: Transport,
+    quantum: Option<SwapQuantum>,
+    quantize: bool,
+) -> Result<SwapSchedule, str> {
+    let has_loop = match t.r#loop {
+        .Some(_) => true
+        .None => false
+    }
+    schedule_swap(quantize, t.state == .Playing, quantum, has_loop)
+}

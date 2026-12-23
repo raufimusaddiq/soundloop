@@ -1,0 +1,486 @@
+namespace wav_tests
+
+priv fn push_ascii(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() { b.push_byte(s.byte(i)) }
+}
+
+priv fn wave(tag: u16, channels: u16, rate: u32, bits: u16, data: Vec<u8>) -> Vec<u8> {
+    let align: u16 = channels * (bits / 8u16)
+    let size: u64 = data.len()
+    let pad: u64 = size & 1
+    let total: u64 = 44 + size + pad
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    push_ascii(mut b, "RIFF")
+    b.push_u32_le((total - 8).to_u32())
+    push_ascii(mut b, "WAVE")
+    push_ascii(mut b, "fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(tag)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * align.to_u32())
+    b.push_u16_le(align)
+    b.push_u16_le(bits)
+    push_ascii(mut b, "data")
+    b.push_u32_le(size.to_u32())
+    b.push_bytes(data)
+    if pad != 0 { b.push_byte(0) }
+    b.into_vec()
+}
+
+priv fn mono_audio(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(samples.clone())
+    wav.Audio { rate: rate, channels: chans }
+}
+
+priv fn vec_u8(xs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn vec_f32(xs: [f32]) -> Vec<f32> {
+    let v: Vec<f32> = Vec.new()
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn val<T: std.Clone>(r: Result<T, str>) -> T fails { NotFound } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn decode_err(data: [u8]) -> str {
+    match wav.decode(data) {
+        .Ok(_) => "<ok>",
+        .Err(e) => e,
+    }
+}
+
+priv fn encode_err(a: wav.Audio, format: str) -> str {
+    match wav.encode(a, format) {
+        .Ok(_) => "<ok>",
+        .Err(e) => e,
+    }
+}
+
+priv fn info_err(data: [u8]) -> str {
+    match wav.info(data) {
+        .Ok(_) => "<ok>",
+        .Err(e) => e,
+    }
+}
+
+priv fn header_err(channels: u64, rate: u64, format: str) -> str {
+    match wav.encode_header(channels, rate, format) {
+        .Ok(_) => "<ok>",
+        .Err(e) => e,
+    }
+}
+
+priv fn extensible_wave(cb: u16, bad_guid: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70)
+    push_ascii(mut b, "RIFF")
+    b.push_u32_le(62u32)
+    push_ascii(mut b, "WAVE")
+    push_ascii(mut b, "fmt ")
+    b.push_u32_le(40u32)
+    b.push_u16_le(0xfffeu16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(8000u32)
+    b.push_u32_le(16000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_u16_le(cb)
+    b.push_u16_le(16u16)
+    b.push_u32_le(0u32)
+    b.push_u16_le(1u16)
+    let guid: [u8; 14] = [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]
+    for i in 0..14u64 {
+        if bad_guid && i == 0u64 { b.push_byte(0x01u8) } else { b.push_byte(guid[i]) }
+    }
+    push_ascii(mut b, "data")
+    b.push_u32_le(2u32)
+    b.push_u16_le(0x4000u16)
+    b.into_vec()
+}
+
+test "native-encode-float32-stereo-header-and-samples" {
+    let l: Vec<f32> = vec_f32([0.0, 0.5, -0.5])
+    let r: Vec<f32> = vec_f32([1.0, -1.0, 0.25])
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(l)
+    chans.push(r)
+    let a: wav.Audio = wav.Audio { rate: 8000, channels: chans }
+    let bytes: Vec<u8> = val(wav.encode(a, "float32"))?
+    assert bytes.len() == 68u64
+    let want_head: [u8; 44] = [
+        'R', 'I', 'F', 'F', 0x3c, 0x00, 0x00, 0x00,
+        'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
+        0x10, 0x00, 0x00, 0x00, 3, 0, 2, 0,
+        0x40, 0x1f, 0x00, 0x00, 0x00, 0xfa, 0x00, 0x00,
+        8, 0, 32, 0, 'd', 'a', 't', 'a', 24, 0, 0, 0,
+    ]
+    for i in 0..44u64 { assert bytes[i] == want_head[i] }
+    let want_data: [u8; 24] = [
+        0, 0, 0, 0, 0, 0, 128, 63,
+        0, 0, 0, 63, 0, 0, 128, 191,
+        0, 0, 0, 191, 0, 0, 128, 62,
+    ]
+    for i in 0..24u64 { assert bytes[44 + i] == want_data[i] }
+    let dec: wav.Audio = val(wav.decode(bytes))?
+    assert dec.rate == 8000u64
+    assert dec.channels.len() == 2u64
+    assert dec.channels[0][0] == 0.0
+    assert dec.channels[0][1] == 0.5
+    assert dec.channels[0][2] == -0.5
+    assert dec.channels[1][0] == 1.0
+    assert dec.channels[1][1] == -1.0
+    assert dec.channels[1][2] == 0.25
+    let inf: std.json.Value = val(wav.info(bytes))?
+    assert inf.get("container")?.as_str() == .Some("RIFF/WAVE")
+    assert inf.get("encoding")?.as_str() == .Some("float")
+    assert inf.get("format")?.as_str() == .Some("float32")
+    assert inf.get("formatTag")?.as_u64() == .Some(3)
+    assert inf.get("extensible")?.as_bool() == .Some(false)
+    assert inf.get("bitDepth")?.as_u64() == .Some(32)
+    assert inf.get("channels")?.as_u64() == .Some(2)
+    assert inf.get("sampleRate")?.as_u64() == .Some(8000)
+    assert inf.get("blockAlign")?.as_u64() == .Some(8)
+    assert inf.get("frames")?.as_u64() == .Some(3)
+    assert inf.get("dataBytes")?.as_u64() == .Some(24)
+    assert inf.get("durationMs")?.as_f64() == .Some(0.375)
+    assert inf.get("fileBytes")?.as_u64() == .Some(68)
+    assert inf.encode() == "{\"container\":\"RIFF/WAVE\",\"encoding\":\"float\",\"format\":\"float32\",\"formatTag\":3,\"extensible\":false,\"bitDepth\":32,\"channels\":2,\"sampleRate\":8000,\"blockAlign\":8,\"frames\":3,\"dataBytes\":24,\"durationMs\":0.375,\"fileBytes\":68}"
+}
+
+test "native-encode-pcm24-rounding-clipping-and-odd-pad" {
+    let xs: Vec<f32> = Vec.new()
+    xs.push(-1.0)
+    xs.push(0.0)
+    xs.push(1.0)
+    xs.push(0.5)
+    xs.push(-0.5)
+    xs.push(0.25)
+    xs.push(std.f32.from_bits(0x33800000u32))
+    xs.push(std.f32.from_bits(0xb3800000u32))
+    xs.push(std.f32.from_bits(0x33400000u32))
+    xs.push(std.f32.from_bits(0xb3400000u32))
+    xs.push(std.f32.NAN)
+    xs.push(std.f32.INFINITY)
+    xs.push(std.f32.NEG_INFINITY)
+    let a: wav.Audio = mono_audio(48000u64, xs)
+    let bytes: Vec<u8> = val(wav.encode(a, "pcm24"))?
+    assert bytes.len() == 44u64 + 39u64 + 1u64
+    assert bytes[20] == 1u8
+    assert bytes[34] == 24u8
+    assert bytes[32] == 3u8 && bytes[33] == 0u8
+    assert bytes[40] == 39u8 && bytes[41] == 0u8
+    let want: [u8; 39] = [
+        0, 0, 128,
+        0, 0, 0,
+        255, 255, 127,
+        0, 0, 64,
+        0, 0, 192,
+        0, 0, 32,
+        1, 0, 0,
+        0, 0, 0,
+        0, 0, 0,
+        0, 0, 0,
+        0, 0, 0,
+        255, 255, 127,
+        0, 0, 128,
+    ]
+    for i in 0..39u64 { assert bytes[44 + i] == want[i] }
+    assert bytes[83] == 0u8
+    let dec: wav.Audio = val(wav.decode(bytes))?
+    assert dec.rate == 48000u64
+    assert dec.channels[0][0] == -1.0
+    assert dec.channels[0][3] == 0.5
+    assert dec.channels[0][4] == -0.5
+    let one: wav.Audio = mono_audio(48000u64, vec_f32([0.5]))
+    let odd: Vec<u8> = val(wav.encode(one, "pcm24"))?
+    assert odd.len() == 48u64
+    assert odd[4] == 40u8 && odd[5] == 0u8
+    assert odd[40] == 3u8 && odd[41] == 0u8
+    assert odd[44] == 0u8 && odd[45] == 0u8 && odd[46] == 64u8 && odd[47] == 0u8
+    let inf: std.json.Value = val(wav.info(odd))?
+    assert inf.get("frames")?.as_u64() == .Some(1)
+    assert inf.get("dataBytes")?.as_u64() == .Some(3)
+    assert inf.get("fileBytes")?.as_u64() == .Some(48)
+}
+
+test "native-decode-pcm-and-float-bit-exact" {
+    let p8: Vec<u8> = wave(1u16, 1u16, 8000u32, 8u16, vec_u8([0x00, 0x80, 0xc0, 0x40]))
+    let a8: wav.Audio = val(wav.decode(p8))?
+    assert a8.rate == 8000u64
+    assert a8.channels.len() == 1u64
+    assert a8.channels[0][0] == -1.0
+    assert a8.channels[0][1] == 0.0
+    assert a8.channels[0][2] == 0.5
+    assert a8.channels[0][3] == -0.5
+    let p16: Vec<u8> = wave(1u16, 1u16, 8000u32, 16u16, vec_u8([0x00, 0x80, 0x00, 0x40, 0x00, 0x00, 0x00, 0xc0]))
+    let a16: wav.Audio = val(wav.decode(p16))?
+    assert a16.channels[0][0] == -1.0
+    assert a16.channels[0][1] == 0.5
+    assert a16.channels[0][2] == 0.0
+    assert a16.channels[0][3] == -0.5
+    let p24: Vec<u8> = wave(1u16, 1u16, 8000u32, 24u16, vec_u8([0x00, 0x00, 0x80, 0x00, 0x00, 0x40, 0xff, 0xff, 0x7f]))
+    let a24: wav.Audio = val(wav.decode(p24))?
+    assert a24.channels[0][0] == -1.0
+    assert a24.channels[0][1] == 0.5
+    assert a24.channels[0][2] == std.f32.from_bits(0x3f7ffffeu32)
+    let p32: Vec<u8> = wave(1u16, 1u16, 8000u32, 32u16, vec_u8([0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x40, 0xff, 0xff, 0xff, 0x7f]))
+    let a32: wav.Audio = val(wav.decode(p32))?
+    assert a32.channels[0][0] == -1.0
+    assert a32.channels[0][1] == 0.5
+    assert a32.channels[0][2] == 1.0
+    let f32b: Vec<u8> = wave(3u16, 1u16, 8000u32, 32u16, vec_u8([0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0xbe]))
+    let af32: wav.Audio = val(wav.decode(f32b))?
+    assert af32.channels[0][0] == 0.5
+    assert af32.channels[0][1] == -0.25
+    let f64b: Vec<u8> = wave(3u16, 1u16, 8000u32, 64u16, vec_u8([0x9a, 0x99, 0x99, 0x99, 0x99, 0x99, 0xb9, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xbf]))
+    let af64: wav.Audio = val(wav.decode(f64b))?
+    assert af64.channels[0][0].to_bits() == 0x3dcccccd
+    assert af64.channels[0][1] == -1.25
+}
+
+test "native-decode-interleaved-stereo-and-duration" {
+    let d: Vec<u8> = vec_u8([0x00, 0x80, 0x00, 0x40, 0x00, 0x40, 0x00, 0xc0])
+    let bytes: Vec<u8> = wave(1u16, 2u16, 44100u32, 16u16, d)
+    let a: wav.Audio = val(wav.decode(bytes))?
+    assert a.rate == 44100u64
+    assert a.channels.len() == 2u64
+    assert a.channels[0][0] == -1.0
+    assert a.channels[1][0] == 0.5
+    assert a.channels[0][1] == 0.5
+    assert a.channels[1][1] == -0.5
+    let inf: std.json.Value = val(wav.info(bytes))?
+    assert inf.get("frames")?.as_u64() == .Some(2)
+    assert inf.get("dataBytes")?.as_u64() == .Some(8)
+    assert inf.get("durationMs")?.as_f64() == .Some(2000.0 / 44100.0)
+    assert inf.get("fileBytes")?.as_u64() == .Some(52)
+}
+
+test "native-decode-extensible-subformat" {
+    let good: Vec<u8> = extensible_wave(22u16, false)
+    let inf: std.json.Value = val(wav.info(good))?
+    assert inf.get("extensible")?.as_bool() == .Some(true)
+    assert inf.get("formatTag")?.as_u64() == .Some(1)
+    assert inf.get("format")?.as_str() == .Some("pcm16")
+    assert inf.get("frames")?.as_u64() == .Some(1)
+    assert inf.get("fileBytes")?.as_u64() == .Some(70)
+    let a: wav.Audio = val(wav.decode(good))?
+    assert a.channels[0][0] == 0.5
+    let bad_cb: Vec<u8> = extensible_wave(21u16, false)
+    assert decode_err(bad_cb) == "Unsupported extensible WAV subtype"
+    assert info_err(bad_cb) == "Unsupported extensible WAV subtype"
+    let bad_guid: Vec<u8> = extensible_wave(22u16, true)
+    assert decode_err(bad_guid) == "Unsupported extensible WAV subtype"
+}
+
+test "native-decode-skips-odd-and-unknown-chunks" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70)
+    push_ascii(mut b, "RIFF")
+    b.push_u32_le(62u32)
+    push_ascii(mut b, "WAVE")
+    push_ascii(mut b, "JUNK")
+    b.push_u32_le(3u32)
+    b.push_byte('a')
+    b.push_byte('b')
+    b.push_byte('c')
+    b.push_byte(0u8)
+    push_ascii(mut b, "LIST")
+    b.push_u32_le(4u32)
+    b.push_u32_le(0u32)
+    push_ascii(mut b, "fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(8000u32)
+    b.push_u32_le(8000u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(8u16)
+    push_ascii(mut b, "data")
+    b.push_u32_le(2u32)
+    b.push_byte(0x80u8)
+    b.push_byte(0xc0u8)
+    let bytes: Vec<u8> = b.into_vec()
+    assert bytes.len() == 70u64
+    let a: wav.Audio = val(wav.decode(bytes))?
+    assert a.channels[0][0] == 0.0
+    assert a.channels[0][1] == 0.5
+    let inf: std.json.Value = val(wav.info(bytes))?
+    assert inf.get("fileBytes")?.as_u64() == .Some(70)
+    assert inf.get("dataBytes")?.as_u64() == .Some(2)
+}
+
+test "native-decode-rejects-structural-invalid-inputs" {
+    let short: Vec<u8> = vec_u8([0, 0, 0])
+    assert decode_err(short) == "Not a RIFF/WAVE file"
+    let p: Vec<u8> = wave(1u16, 1u16, 8000u32, 16u16, vec_u8([0x00, 0x40]))
+    assert decode_err(p.slice(0, 45)) == "Truncated data chunk"
+    let bad_magic: Vec<u8> = p.slice(0, 44)
+    bad_magic[0] = 'X'
+    assert decode_err(bad_magic) == "Not a RIFF/WAVE file"
+    let bad_junk: Vec<u8> = vec_u8([
+        'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E',
+        'J', 'U', 'N', 'K', 0xf0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    assert decode_err(bad_junk) == "Truncated JUNK chunk"
+    let bad_trim: Vec<u8> = vec_u8([
+        'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E',
+        'A', 'B', ' ', ' ', 0xf0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    assert decode_err(bad_trim) == "Truncated AB chunk"
+    let zero44: Vec<u8> = Vec.with_capacity<u8>(44)
+    for _ in 0..44u64 { zero44.push(0u8) }
+    assert decode_err(zero44) == "Not a RIFF/WAVE file"
+    let only_riff: Vec<u8> = vec_u8([
+        'R', 'I', 'F', 'F', 36, 0, 0, 0, 'W', 'A', 'V', 'E',
+        'd', 'a', 't', 'a', 0, 0, 0, 0,
+    ])
+    let only: Vec<u8> = Vec.with_capacity(44)
+    for x in only_riff { only.push(x) }
+    for _ in 0..24u64 { only.push(0u8) }
+    assert decode_err(only) == "Missing fmt chunk"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44)
+    push_ascii(mut b, "RIFF")
+    b.push_u32_le(36u32)
+    push_ascii(mut b, "WAVE")
+    push_ascii(mut b, "fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(8000u32)
+    b.push_u32_le(8000u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(8u16)
+    for _ in 0..8u64 { b.push_byte(0u8) }
+    let only_fmt: Vec<u8> = b.into_vec()
+    assert decode_err(only_fmt) == "Missing data chunk"
+}
+
+test "native-decode-rejects-duplicate-missing-and-bad-fields" {
+    let dup_fmt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(60)
+    push_ascii(mut dup_fmt, "RIFF")
+    dup_fmt.push_u32_le(52u32)
+    push_ascii(mut dup_fmt, "WAVE")
+    push_ascii(mut dup_fmt, "fmt ")
+    dup_fmt.push_u32_le(16u32)
+    dup_fmt.push_u16_le(1u16)
+    dup_fmt.push_u16_le(1u16)
+    dup_fmt.push_u32_le(8000u32)
+    dup_fmt.push_u32_le(8000u32)
+    dup_fmt.push_u16_le(1u16)
+    dup_fmt.push_u16_le(8u16)
+    push_ascii(mut dup_fmt, "fmt ")
+    dup_fmt.push_u32_le(16u32)
+    dup_fmt.push_u16_le(1u16)
+    dup_fmt.push_u16_le(1u16)
+    dup_fmt.push_u32_le(8000u32)
+    dup_fmt.push_u32_le(8000u32)
+    dup_fmt.push_u16_le(1u16)
+    dup_fmt.push_u16_le(8u16)
+    let df: Vec<u8> = dup_fmt.into_vec()
+    assert decode_err(df) == "Duplicate fmt chunk"
+    let dup_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(60)
+    push_ascii(mut dup_data, "RIFF")
+    dup_data.push_u32_le(52u32)
+    push_ascii(mut dup_data, "WAVE")
+    push_ascii(mut dup_data, "fmt ")
+    dup_data.push_u32_le(16u32)
+    dup_data.push_u16_le(1u16)
+    dup_data.push_u16_le(1u16)
+    dup_data.push_u32_le(8000u32)
+    dup_data.push_u32_le(8000u32)
+    dup_data.push_u16_le(1u16)
+    dup_data.push_u16_le(8u16)
+    push_ascii(mut dup_data, "data")
+    dup_data.push_u32_le(0u32)
+    push_ascii(mut dup_data, "data")
+    dup_data.push_u32_le(0u32)
+    let dd: Vec<u8> = dup_data.into_vec()
+    assert decode_err(dd) == "Duplicate data chunk"
+    let short_fmt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44)
+    push_ascii(mut short_fmt, "RIFF")
+    short_fmt.push_u32_le(36u32)
+    push_ascii(mut short_fmt, "WAVE")
+    push_ascii(mut short_fmt, "fmt ")
+    short_fmt.push_u32_le(12u32)
+    for _ in 0..24u64 { short_fmt.push_byte(0u8) }
+    assert decode_err(short_fmt.into_vec()) == "Truncated fmt chunk"
+    let short_ext: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44)
+    push_ascii(mut short_ext, "RIFF")
+    short_ext.push_u32_le(36u32)
+    push_ascii(mut short_ext, "WAVE")
+    push_ascii(mut short_ext, "fmt ")
+    short_ext.push_u32_le(24u32)
+    short_ext.push_u16_le(0xfffeu16)
+    for _ in 0..30u64 { short_ext.push_byte(0u8) }
+    assert decode_err(short_ext.into_vec()) == "Truncated extensible fmt chunk"
+    assert decode_err(wave(1u16, 0u16, 8000u32, 16u16, Vec.new())) == "WAV channel count must be >= 1"
+    assert decode_err(wave(1u16, 1u16, 0u32, 16u16, Vec.new())) == "WAV sample rate must be positive"
+    assert decode_err(wave(2u16, 1u16, 8000u32, 16u16, Vec.new())) == "Unsupported WAV format code 2"
+    assert decode_err(wave(1u16, 1u16, 8000u32, 12u16, Vec.new())) == "Unsupported PCM bit depth 12"
+    assert decode_err(wave(3u16, 1u16, 8000u32, 16u16, Vec.new())) == "Unsupported float bit depth 16"
+    let bad_align: Vec<u8> = wave(1u16, 1u16, 8000u32, 16u16, vec_u8([0, 0]))
+    bad_align[32] = 4u8
+    bad_align[33] = 0u8
+    assert decode_err(bad_align) == "WAV blockAlign mismatch"
+    assert decode_err(wave(1u16, 1u16, 8000u32, 16u16, vec_u8([0, 0, 0]))) == "WAV data chunk is not frame-aligned"
+}
+
+test "native-encode-and-header-validation-errors" {
+    let empty: Vec<Vec<f32>> = Vec.new()
+    let no_ch: wav.Audio = wav.Audio { rate: 8000, channels: empty }
+    assert encode_err(no_ch, "float32") == "encodeWav needs at least one channel"
+    let a0: wav.Audio = mono_audio(8000u64, vec_f32([0.0]))
+    assert encode_err(a0, "mp3") == "Unknown WAV format mp3"
+    let chans: Vec<Vec<f32>> = Vec.new()
+    chans.push(vec_f32([0.0]))
+    chans.push(vec_f32([0.0, 0.0]))
+    let mismatch: wav.Audio = wav.Audio { rate: 8000, channels: chans }
+    assert encode_err(mismatch, "float32") == "WAV channel length mismatch"
+    let z: wav.Audio = mono_audio(0u64, vec_f32([0.0]))
+    assert encode_err(z, "float32") == "WAV sampleRate must be a positive integer"
+    let big: wav.Audio = mono_audio(0x100000000u64, vec_f32([0.0]))
+    assert encode_err(big, "float32") == "WAV sampleRate must be a positive integer"
+    let slow: wav.Audio = mono_audio(536870912u64, vec_f32([]))
+    let chs: Vec<Vec<f32>> = Vec.new()
+    chs.push(Vec.new())
+    chs.push(Vec.new())
+    let stereo: wav.Audio = wav.Audio { rate: 536870912, channels: chs }
+    assert encode_err(stereo, "float32") == "WAV byteRate must fit in 32 bits"
+    assert encode_err(slow, "bogus") == "Unknown WAV format bogus"
+    assert header_err(0u64, 8000u64, "float32") == "StreamingWavWriter needs at least one channel"
+    assert header_err(1u64, 0u64, "pcm24") == "WAV sampleRate must be a positive integer"
+    assert header_err(1u64, 8000u64, "aiff") == "Unknown WAV format aiff"
+    assert header_err(16385u64, 8000u64, "float32") == "WAV blockAlign must fit in 16 bits"
+    assert header_err(2u64, 536870912u64, "float32") == "WAV byteRate must fit in 32 bits"
+    let head: Vec<u8> = val(wav.encode_header(1u64, 8000u64, "pcm24"))?
+    assert head.len() == 44u64
+    assert head[4] == 0u8 && head[40] == 0u8
+    let patched: Vec<u8> = val(wav.patch_header(head, 3u64))?
+    assert patched[4] == 40u8 && patched[5] == 0u8
+    assert patched[40] == 3u8 && patched[41] == 0u8
+    let sample: Vec<u8> = val(wav.encode(mono_audio(8000u64, vec_f32([0.5])), "pcm24"))?
+    for i in 0..44u64 { assert patched[i] == sample[i] }
+    let bad_len: Vec<u8> = vec_u8([1, 2])
+    match wav.patch_header(bad_len, 0u64) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "WAV header must be 44 bytes",
+    }
+    let too_big_head: Vec<u8> = val(wav.encode_header(1u64, 8000u64, "float32"))?
+    match wav.patch_header(too_big_head, 0xffffffffu64) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "WAV RIFF size must fit in 32 bits",
+    }
+}

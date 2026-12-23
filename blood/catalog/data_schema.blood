@@ -1,0 +1,2597 @@
+namespace catalog
+
+priv const SCHEMA_JSON: str = r####"{
+  "description": "JSON Schema for the full score and script's return value. Unknown fields are rejected.",
+  "score": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Soundloop Score",
+    "description": "Full score accepted by create/read/edit/script/bounce. Unknown fields are rejected.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "version",
+      "bpm",
+      "tracks",
+      "patterns"
+    ],
+    "properties": {
+      "version": {
+        "const": 1
+      },
+      "bpm": {
+        "type": "integer",
+        "minimum": 30,
+        "maximum": 300
+      },
+      "tempoMap": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "atTick",
+            "bpm"
+          ],
+          "properties": {
+            "atTick": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 268435455
+            },
+            "bpm": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 300
+            },
+            "curve": {
+              "type": "string",
+              "enum": [
+                "step",
+                "linear"
+              ],
+              "description": "bpm between this point and the next; default step"
+            }
+          }
+        }
+      },
+      "meterMap": {
+        "type": "array",
+        "maxItems": 1024,
+        "description": "Changes must land on a bar line of the preceding meter (initially 4/4).",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "atTick",
+            "numerator",
+            "denominator"
+          ],
+          "properties": {
+            "atTick": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 268435455
+            },
+            "numerator": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "denominator": {
+              "type": "integer",
+              "enum": [
+                1,
+                2,
+                4,
+                8,
+                16,
+                32
+              ]
+            }
+          }
+        }
+      },
+      "sections": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "startBar"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "role": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,63}$",
+              "description": "Free-form role name; known roles with default review expectations: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude. Other names (hook, build) carry no implicit rules."
+            },
+            "startBar": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 268435455,
+              "description": "1-based; first section should start at 1"
+            },
+            "energyTarget": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "expectLift": {
+              "type": "boolean",
+              "description": "false marks an intentional pre-drop pullback: no lift/attack-lift warnings"
+            }
+          }
+        }
+      },
+      "patterns": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "length",
+            "notes"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 268435455
+            },
+            "notes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "at",
+                  "duration",
+                  "pitch",
+                  "velocity"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "non-empty unique id"
+                  },
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "pattern-relative tick; 0..pattern.length-1"
+                  },
+                  "duration": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "ticks; 1..pattern.length-at"
+                  },
+                  "pitch": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 127,
+                    "description": "MIDI note, C4 = 60"
+                  },
+                  "velocity": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 127
+                  },
+                  "articulation": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "instrument articulation / SFZ keyswitch name"
+                  },
+                  "legato": {
+                    "type": "boolean",
+                    "description": "glide into this note without a hard re-attack"
+                  },
+                  "detuneCents": {
+                    "type": "number",
+                    "minimum": -1200,
+                    "maximum": 1200,
+                    "description": "micro-pitch offset in cents"
+                  },
+                  "pan": {
+                    "type": "number",
+                    "minimum": -1,
+                    "maximum": 1,
+                    "description": "per-note stereo placement"
+                  },
+                  "bendCents": {
+                    "type": "object",
+                    "description": "Linear per-voice pitch bend in cents for DSP and stock pitched sources",
+                    "required": [
+                      "from",
+                      "to",
+                      "ticks"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "from": {
+                        "type": "number",
+                        "minimum": -4800,
+                        "maximum": 4800
+                      },
+                      "to": {
+                        "type": "number",
+                        "minimum": -4800,
+                        "maximum": 4800
+                      },
+                      "at": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 268435455,
+                        "description": "Ticks after note onset; default zero"
+                      },
+                      "ticks": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 268435455,
+                        "description": "Ramp length in ticks; endpoints hold"
+                      }
+                    }
+                  },
+                  "expression": {
+                    "description": "either per-note curves {bend semitones, pressure, brightness}, or a linear per-voice amplitude ramp {from,to,ticks,at?} (0..1, including release; applied automatically)",
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "per-note curves (bend semitones, pressure, brightness)",
+                        "properties": {
+                          "bend": {
+                            "type": "array",
+                            "maxItems": 256,
+                            "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "offsetTick",
+                                "semitones"
+                              ],
+                              "properties": {
+                                "offsetTick": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "semitones": {
+                                  "type": "number",
+                                  "minimum": -48,
+                                  "maximum": 48
+                                }
+                              }
+                            }
+                          },
+                          "pressure": {
+                            "type": "array",
+                            "maxItems": 256,
+                            "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "offsetTick",
+                                "value"
+                              ],
+                              "properties": {
+                                "offsetTick": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "value": {
+                                  "type": "number",
+                                  "minimum": 0,
+                                  "maximum": 1
+                                }
+                              }
+                            }
+                          },
+                          "brightness": {
+                            "type": "array",
+                            "maxItems": 256,
+                            "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "offsetTick",
+                                "value"
+                              ],
+                              "properties": {
+                                "offsetTick": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "value": {
+                                  "type": "number",
+                                  "minimum": 0,
+                                  "maximum": 1
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "description": "Linear per-voice amplitude multiplier including release; applied automatically",
+                        "required": [
+                          "from",
+                          "to",
+                          "ticks"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "from": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          },
+                          "to": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          },
+                          "at": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 268435455,
+                            "description": "Ticks after note onset; default zero"
+                          },
+                          "ticks": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 268435455,
+                            "description": "Ramp length in ticks; endpoints hold"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            },
+            "allowOverlap": {
+              "type": "boolean",
+              "description": "permit same-pitch overlap (polyphonic layering); default strict"
+            }
+          }
+        }
+      },
+      "tracks": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 128,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "name",
+            "clips"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "pattern",
+                  "at",
+                  "repeats",
+                  "transpose"
+                ],
+                "properties": {
+                  "pattern": {
+                    "type": "string",
+                    "description": "id of a pattern in score.patterns"
+                  },
+                  "at": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 268435455,
+                    "description": "timeline start in ticks"
+                  },
+                  "repeats": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "positive repeats; depends on pattern length and at"
+                  },
+                  "transpose": {
+                    "type": "integer",
+                    "minimum": -127,
+                    "maximum": 127,
+                    "description": "semitones added to every note pitch"
+                  }
+                }
+              }
+            },
+            "audioClips": {
+              "type": "array",
+              "maxItems": 10000,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "asset",
+                  "anchor"
+                ],
+                "description": "timeline audio region; the track needs no instrument. Same-lane/overlapping takes crossfade; higher lane wins over a contained take; muted takes are skipped",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "non-empty unique id"
+                  },
+                  "asset": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$",
+                    "description": "sha256 id of a WAV (8/16/24/32/float) or FLAC asset; converted to the session rate"
+                  },
+                  "anchor": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "minProperties": 1,
+                    "maxProperties": 1,
+                    "description": "{tick} follows tempoMap/meterMap; {frame} is a session-rate frame that survives tempo changes",
+                    "properties": {
+                      "tick": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 268435455
+                      },
+                      "frame": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  },
+                  "sourceStartFrame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "trim start in the asset's native frames"
+                  },
+                  "sourceEndFrame": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "trim end (exclusive) in the asset's native frames"
+                  },
+                  "gainDb": {
+                    "type": "number",
+                    "minimum": -120,
+                    "maximum": 60
+                  },
+                  "fadeInFrames": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "fadeOutFrames": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "fadeCurve": {
+                    "enum": [
+                      "linear",
+                      "equalPower",
+                      "exp"
+                    ],
+                    "description": "explicit fades and overlap crossfades; default equalPower"
+                  },
+                  "reverse": {
+                    "type": "boolean"
+                  },
+                  "warp": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "mode"
+                    ],
+                    "description": "none | repitch (varispeed) | beats (transient preserving) | vocal (formant preserving) | poly (stereo-coherent phase vocoder)",
+                    "properties": {
+                      "mode": {
+                        "enum": [
+                          "none",
+                          "repitch",
+                          "beats",
+                          "vocal",
+                          "poly"
+                        ]
+                      },
+                      "targetTicks": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 268435455,
+                        "description": "stretch the selection to exactly this many ticks (tempoMap aware)"
+                      },
+                      "pitchSt": {
+                        "type": "number",
+                        "minimum": -24,
+                        "maximum": 24
+                      },
+                      "formantPreserve": {
+                        "type": "boolean",
+                        "description": "vocal defaults true; poly false; ignored by repitch/beats"
+                      },
+                      "warpMarkers": {
+                        "type": "array",
+                        "maxItems": 4096,
+                        "description": "tempo-locked anchors: sourceSec (from selection start) lands on beat (quarter notes from clip start); beats derived from tempoMap when omitted and targetTicks crosses a tempo change",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "sourceSec",
+                            "beat"
+                          ],
+                          "properties": {
+                            "sourceSec": {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            "beat": {
+                              "type": "number",
+                              "minimum": 0
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "lane": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255,
+                    "description": "comping take lane (default 0)"
+                  },
+                  "muted": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "output": {
+              "type": "string",
+              "description": "output node; default premaster"
+            },
+            "gainDb": {
+              "type": "number"
+            },
+            "pan": {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            },
+            "mute": {
+              "type": "boolean"
+            },
+            "solo": {
+              "type": "boolean"
+            },
+            "allowOverlap": {
+              "type": "boolean",
+              "description": "permit same-pitch overlap on this track (implied by a cc64 sustain lane)"
+            },
+            "frozen": {
+              "type": "object",
+              "description": "frozen track record written by freeze and consumed by thaw"
+            }
+          }
+        }
+      },
+      "devices": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "type"
+          ],
+          "description": "type \"dsl\" requires source or patch; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); type \"stock.multisampler\" needs exactly one of preset, pack, sfz or asset (an SFZ text asset); stock devices require params.",
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "type": {
+                    "const": "dsl"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              "then": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "source"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "patch"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "type": {
+                    "const": "plugin"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              "then": {
+                "required": [
+                  "plugin"
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "type": {
+                    "not": {
+                      "enum": [
+                        "dsl",
+                        "plugin"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              "then": {
+                "required": [
+                  "params"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "type": {
+              "type": "string",
+              "description": "Stock device, dsl (PsychoScript), or plugin (CLAP or VST3). Use device and plugins.list for available IDs."
+            },
+            "asset": {
+              "type": "string",
+              "description": "asset id/hash for stock.sampler, stock.convolver IR, or stock.multisampler SFZ text (use sfz.import)"
+            },
+            "preset": {
+              "type": "string",
+              "description": "stock.multisampler built-in SFZ preset ID. See capabilities or device stock.multisampler."
+            },
+            "pack": {
+              "type": "string",
+              "description": "stock.multisampler: id of an installed instrument-pack that is locked in score.packages (SHA-256 pinned)"
+            },
+            "sfz": {
+              "type": "string",
+              "maxLength": 262144,
+              "description": "stock.multisampler: inline SFZ text; custom material must reference project/imported samples (asset hashes), while inline SFZ using only built-in gen/ names is a stock placeholder"
+            },
+            "source": {
+              "type": "string",
+              "description": "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in (committed as that patch's exact source)"
+            },
+            "patch": {
+              "type": "string",
+              "description": "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source. Committing replaces it with the patch's exact source in source, so the revision keeps its sound when the library changes"
+            },
+            "plugin": {
+              "type": "string",
+              "pattern": "^(clap|vst3|lv2):\\S+$",
+              "description": "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)"
+            },
+            "version": {
+              "type": "string",
+              "description": "optional plugin version recorded with the device"
+            },
+            "state": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "description": "optional sha256 digest of a plugin state object in the project object store"
+            },
+            "binaryDigest": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "description": "optional sha256 hex digest pinning the plugin binary (record from plugins.list/plugins.describe)"
+            },
+            "tables": {
+              "type": "object",
+              "maxProperties": 16,
+              "description": "dsl const-tables bindings by table name: builtin:<analog_morph|vocal_formant|glass_bell>, an imported WAV/FLAC asset sha256 (optionally asset:-prefixed), a literal sample array (up to 8192), or { ref | data, frames } (frames = wavetable frame count)",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "maxItems": 8192
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "ref": {
+                        "type": "string"
+                      },
+                      "data": {
+                        "type": "array",
+                        "items": {
+                          "type": "number"
+                        },
+                        "maxItems": 8192
+                      },
+                      "frames": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1024
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "params": {
+              "type": "object",
+              "description": "device-specific params; dsl params come from dsl {source}, plugin params are param ID strings from plugins.describe",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              }
+            },
+            "key": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "tap"
+              ],
+              "oneOf": [
+                {
+                  "required": [
+                    "track"
+                  ]
+                },
+                {
+                  "required": [
+                    "bus"
+                  ]
+                },
+                {
+                  "required": [
+                    "return"
+                  ]
+                }
+              ],
+              "properties": {
+                "track": {
+                  "type": "string",
+                  "description": "track id to tap"
+                },
+                "bus": {
+                  "type": "string",
+                  "description": "bus id to tap"
+                },
+                "return": {
+                  "type": "string",
+                  "description": "return id to tap"
+                },
+                "tap": {
+                  "type": "string",
+                  "enum": [
+                    "postInsert",
+                    "postFader"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "chains": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "owner",
+            "order"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "owner": {
+              "type": "string",
+              "description": "track or return id, \"premaster\", or \"master\" for the master rack"
+            },
+            "order": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "ordered device ids"
+            }
+          }
+        }
+      },
+      "sends": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "from",
+            "to",
+            "tap",
+            "gainDb"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "from": {
+              "type": "string",
+              "description": "track, bus or return id, or \"premaster\" or \"master\""
+            },
+            "to": {
+              "type": "string",
+              "description": "track, bus or return id, or \"premaster\" or \"master\""
+            },
+            "tap": {
+              "type": "string",
+              "enum": [
+                "postFader",
+                "postInsert"
+              ]
+            },
+            "gainDb": {
+              "type": "number"
+            }
+          }
+        }
+      },
+      "returns": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "output"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "output": {
+              "type": "string",
+              "description": "track, bus or return id, or \"premaster\" or \"master\""
+            },
+            "gainDb": {
+              "type": "number"
+            },
+            "pan": {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            }
+          }
+        }
+      },
+      "buses": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "output"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "output": {
+              "type": "string",
+              "description": "\"premaster\" or another bus id (cycles rejected)"
+            },
+            "gainDb": {
+              "type": "number"
+            },
+            "pan": {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            }
+          }
+        }
+      },
+      "automation": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "unit",
+            "curve",
+            "points"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "device",
+                "parameter"
+              ],
+              "not": {
+                "required": [
+                  "target"
+                ]
+              }
+            },
+            {
+              "required": [
+                "target"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "device"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "parameter"
+                    ]
+                  }
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "device": {
+              "type": "string",
+              "description": "device id (device-parameter lane; mutually exclusive with target)"
+            },
+            "parameter": {
+              "type": "string",
+              "description": "param name from device {type}"
+            },
+            "target": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "parameter"
+              ],
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "kind": {
+                        "const": "send"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "parameter": {
+                        "const": "gainDb"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "bus",
+                          "return"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "parameter": {
+                        "enum": [
+                          "gainDb",
+                          "pan"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "track",
+                    "bus",
+                    "return",
+                    "send"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "parameter": {
+                  "type": "string",
+                  "enum": [
+                    "gainDb",
+                    "pan",
+                    "cc1",
+                    "cc11",
+                    "cc64",
+                    "pitchBend"
+                  ],
+                  "description": "sends support gainDb only; cc1 (mod), cc11 (expression), cc64 (sustain, unit \"cc\" 0..127) and pitchBend (unit \"semitones\" ±12) target tracks only. Build curves with music.modulate"
+                }
+              }
+            },
+            "unit": {
+              "type": "string",
+              "description": "\"normalized\" (0..1); \"dB\" for gainDb or \"pan\" (-1..1) for target lanes; the param's unit from device {type}; dsl params use their declared unit; plugin params \"normalized\" or \"native\""
+            },
+            "curve": {
+              "type": "string",
+              "enum": [
+                "linear",
+                "step",
+                "exp",
+                "log",
+                "scurve",
+                "hold"
+              ],
+              "description": "step is required for bool/choice params"
+            },
+            "points": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "tick",
+                  "value"
+                ],
+                "properties": {
+                  "tick": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 268435455,
+                    "description": "ascending, strictly increasing"
+                  },
+                  "value": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "assets": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "hash"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "description": "sha256 hex of the asset bytes"
+            },
+            "meta": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string"
+                },
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "bpm": {
+                  "type": "number"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                },
+                "engine": {
+                  "type": "string"
+                },
+                "sourceDigest": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "sampleRate": {
+                  "type": "number"
+                },
+                "channels": {
+                  "type": "number"
+                },
+                "frames": {
+                  "type": "number"
+                },
+                "wavetable": {
+                  "type": "object"
+                },
+                "features": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "attackMs": {
+                      "type": "number"
+                    },
+                    "centroidHz": {
+                      "type": "number"
+                    },
+                    "decayMs": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "packages": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "version",
+            "hash"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "version": {
+              "type": "string"
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^sha256-[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    }
+  },
+  "script": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Soundloop script return value",
+    "description": "Return entity changes and/or timeline fields. Supplied maps and sections replace those arrays. Use [] to clear.",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "replace": {
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "length",
+                "notes"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "pattern"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "length": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 268435455
+                },
+                "notes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "at",
+                      "duration",
+                      "pitch",
+                      "velocity"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "non-empty unique id"
+                      },
+                      "at": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "pattern-relative tick; 0..pattern.length-1"
+                      },
+                      "duration": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "ticks; 1..pattern.length-at"
+                      },
+                      "pitch": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 127,
+                        "description": "MIDI note, C4 = 60"
+                      },
+                      "velocity": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 127
+                      },
+                      "articulation": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "instrument articulation / SFZ keyswitch name"
+                      },
+                      "legato": {
+                        "type": "boolean",
+                        "description": "glide into this note without a hard re-attack"
+                      },
+                      "detuneCents": {
+                        "type": "number",
+                        "minimum": -1200,
+                        "maximum": 1200,
+                        "description": "micro-pitch offset in cents"
+                      },
+                      "pan": {
+                        "type": "number",
+                        "minimum": -1,
+                        "maximum": 1,
+                        "description": "per-note stereo placement"
+                      },
+                      "bendCents": {
+                        "type": "object",
+                        "description": "Linear per-voice pitch bend in cents for DSP and stock pitched sources",
+                        "required": [
+                          "from",
+                          "to",
+                          "ticks"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "from": {
+                            "type": "number",
+                            "minimum": -4800,
+                            "maximum": 4800
+                          },
+                          "to": {
+                            "type": "number",
+                            "minimum": -4800,
+                            "maximum": 4800
+                          },
+                          "at": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 268435455,
+                            "description": "Ticks after note onset; default zero"
+                          },
+                          "ticks": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 268435455,
+                            "description": "Ramp length in ticks; endpoints hold"
+                          }
+                        }
+                      },
+                      "expression": {
+                        "description": "either per-note curves {bend semitones, pressure, brightness}, or a linear per-voice amplitude ramp {from,to,ticks,at?} (0..1, including release; applied automatically)",
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "per-note curves (bend semitones, pressure, brightness)",
+                            "properties": {
+                              "bend": {
+                                "type": "array",
+                                "maxItems": 256,
+                                "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "offsetTick",
+                                    "semitones"
+                                  ],
+                                  "properties": {
+                                    "offsetTick": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "semitones": {
+                                      "type": "number",
+                                      "minimum": -48,
+                                      "maximum": 48
+                                    }
+                                  }
+                                }
+                              },
+                              "pressure": {
+                                "type": "array",
+                                "maxItems": 256,
+                                "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "offsetTick",
+                                    "value"
+                                  ],
+                                  "properties": {
+                                    "offsetTick": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "value": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    }
+                                  }
+                                }
+                              },
+                              "brightness": {
+                                "type": "array",
+                                "maxItems": 256,
+                                "description": "points relative to the note start, offsetTick increasing in 0..duration",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "offsetTick",
+                                    "value"
+                                  ],
+                                  "properties": {
+                                    "offsetTick": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "value": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "type": "object",
+                            "description": "Linear per-voice amplitude multiplier including release; applied automatically",
+                            "required": [
+                              "from",
+                              "to",
+                              "ticks"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "from": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 1
+                              },
+                              "to": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 1
+                              },
+                              "at": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 268435455,
+                                "description": "Ticks after note onset; default zero"
+                              },
+                              "ticks": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 268435455,
+                                "description": "Ramp length in ticks; endpoints hold"
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                },
+                "allowOverlap": {
+                  "type": "boolean",
+                  "description": "permit same-pitch overlap (polyphonic layering); default strict"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "name",
+                "clips"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "track"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "clips": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "pattern",
+                      "at",
+                      "repeats",
+                      "transpose"
+                    ],
+                    "properties": {
+                      "pattern": {
+                        "type": "string",
+                        "description": "id of a pattern in score.patterns"
+                      },
+                      "at": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 268435455,
+                        "description": "timeline start in ticks"
+                      },
+                      "repeats": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "positive repeats; depends on pattern length and at"
+                      },
+                      "transpose": {
+                        "type": "integer",
+                        "minimum": -127,
+                        "maximum": 127,
+                        "description": "semitones added to every note pitch"
+                      }
+                    }
+                  }
+                },
+                "audioClips": {
+                  "type": "array",
+                  "maxItems": 10000,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "asset",
+                      "anchor"
+                    ],
+                    "description": "timeline audio region; the track needs no instrument. Same-lane/overlapping takes crossfade; higher lane wins over a contained take; muted takes are skipped",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "non-empty unique id"
+                      },
+                      "asset": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$",
+                        "description": "sha256 id of a WAV (8/16/24/32/float) or FLAC asset; converted to the session rate"
+                      },
+                      "anchor": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "minProperties": 1,
+                        "maxProperties": 1,
+                        "description": "{tick} follows tempoMap/meterMap; {frame} is a session-rate frame that survives tempo changes",
+                        "properties": {
+                          "tick": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 268435455
+                          },
+                          "frame": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        }
+                      },
+                      "sourceStartFrame": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "trim start in the asset's native frames"
+                      },
+                      "sourceEndFrame": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "trim end (exclusive) in the asset's native frames"
+                      },
+                      "gainDb": {
+                        "type": "number",
+                        "minimum": -120,
+                        "maximum": 60
+                      },
+                      "fadeInFrames": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "fadeOutFrames": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "fadeCurve": {
+                        "enum": [
+                          "linear",
+                          "equalPower",
+                          "exp"
+                        ],
+                        "description": "explicit fades and overlap crossfades; default equalPower"
+                      },
+                      "reverse": {
+                        "type": "boolean"
+                      },
+                      "warp": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "mode"
+                        ],
+                        "description": "none | repitch (varispeed) | beats (transient preserving) | vocal (formant preserving) | poly (stereo-coherent phase vocoder)",
+                        "properties": {
+                          "mode": {
+                            "enum": [
+                              "none",
+                              "repitch",
+                              "beats",
+                              "vocal",
+                              "poly"
+                            ]
+                          },
+                          "targetTicks": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 268435455,
+                            "description": "stretch the selection to exactly this many ticks (tempoMap aware)"
+                          },
+                          "pitchSt": {
+                            "type": "number",
+                            "minimum": -24,
+                            "maximum": 24
+                          },
+                          "formantPreserve": {
+                            "type": "boolean",
+                            "description": "vocal defaults true; poly false; ignored by repitch/beats"
+                          },
+                          "warpMarkers": {
+                            "type": "array",
+                            "maxItems": 4096,
+                            "description": "tempo-locked anchors: sourceSec (from selection start) lands on beat (quarter notes from clip start); beats derived from tempoMap when omitted and targetTicks crosses a tempo change",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "sourceSec",
+                                "beat"
+                              ],
+                              "properties": {
+                                "sourceSec": {
+                                  "type": "number",
+                                  "minimum": 0
+                                },
+                                "beat": {
+                                  "type": "number",
+                                  "minimum": 0
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "lane": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255,
+                        "description": "comping take lane (default 0)"
+                      },
+                      "muted": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
+                },
+                "output": {
+                  "type": "string",
+                  "description": "output node; default premaster"
+                },
+                "gainDb": {
+                  "type": "number"
+                },
+                "pan": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1
+                },
+                "mute": {
+                  "type": "boolean"
+                },
+                "solo": {
+                  "type": "boolean"
+                },
+                "allowOverlap": {
+                  "type": "boolean",
+                  "description": "permit same-pitch overlap on this track (implied by a cc64 sustain lane)"
+                },
+                "frozen": {
+                  "type": "object",
+                  "description": "frozen track record written by freeze and consumed by thaw"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "type"
+              ],
+              "description": "type \"dsl\" requires source or patch; type \"plugin\" requires plugin (optionally binaryDigest to pin the exact binary); type \"stock.multisampler\" needs exactly one of preset, pack, sfz or asset (an SFZ text asset); stock devices require params.",
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "dsl"
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ]
+                  },
+                  "then": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "source"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "patch"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "plugin"
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "plugin"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "not": {
+                          "enum": [
+                            "dsl",
+                            "plugin"
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "params"
+                    ]
+                  }
+                }
+              ],
+              "properties": {
+                "kind": {
+                  "const": "device"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "type": {
+                  "type": "string",
+                  "description": "Stock device, dsl (PsychoScript), or plugin (CLAP or VST3). Use device and plugins.list for available IDs."
+                },
+                "asset": {
+                  "type": "string",
+                  "description": "asset id/hash for stock.sampler, stock.convolver IR, or stock.multisampler SFZ text (use sfz.import)"
+                },
+                "preset": {
+                  "type": "string",
+                  "description": "stock.multisampler built-in SFZ preset ID. See capabilities or device stock.multisampler."
+                },
+                "pack": {
+                  "type": "string",
+                  "description": "stock.multisampler: id of an installed instrument-pack that is locked in score.packages (SHA-256 pinned)"
+                },
+                "sfz": {
+                  "type": "string",
+                  "maxLength": 262144,
+                  "description": "stock.multisampler: inline SFZ text; custom material must reference project/imported samples (asset hashes), while inline SFZ using only built-in gen/ names is a stock placeholder"
+                },
+                "source": {
+                  "type": "string",
+                  "description": "PsychoScript DSP source for type \"dsl\" (instrument or effect chosen by source); or \"patch:<name>\" / a bare patch name for a built-in (committed as that patch's exact source)"
+                },
+                "patch": {
+                  "type": "string",
+                  "description": "built-in patch name from patches (e.g. \"rhodes_tine\") for type \"dsl\"; alternative to inline source. Committing replaces it with the patch's exact source in source, so the revision keeps its sound when the library changes"
+                },
+                "plugin": {
+                  "type": "string",
+                  "pattern": "^(clap|vst3|lv2):\\S+$",
+                  "description": "\"<format>:<plugin id>\" for type \"plugin\" (e.g. clap:soundloop.testsynth)"
+                },
+                "version": {
+                  "type": "string",
+                  "description": "optional plugin version recorded with the device"
+                },
+                "state": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "description": "optional sha256 digest of a plugin state object in the project object store"
+                },
+                "binaryDigest": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "description": "optional sha256 hex digest pinning the plugin binary (record from plugins.list/plugins.describe)"
+                },
+                "tables": {
+                  "type": "object",
+                  "maxProperties": 16,
+                  "description": "dsl const-tables bindings by table name: builtin:<analog_morph|vocal_formant|glass_bell>, an imported WAV/FLAC asset sha256 (optionally asset:-prefixed), a literal sample array (up to 8192), or { ref | data, frames } (frames = wavetable frame count)",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "number"
+                        },
+                        "maxItems": 8192
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "ref": {
+                            "type": "string"
+                          },
+                          "data": {
+                            "type": "array",
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 8192
+                          },
+                          "frames": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1024
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "params": {
+                  "type": "object",
+                  "description": "device-specific params; dsl params come from dsl {source}, plugin params are param ID strings from plugins.describe",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  }
+                },
+                "key": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "tap"
+                  ],
+                  "oneOf": [
+                    {
+                      "required": [
+                        "track"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "bus"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "return"
+                      ]
+                    }
+                  ],
+                  "properties": {
+                    "track": {
+                      "type": "string",
+                      "description": "track id to tap"
+                    },
+                    "bus": {
+                      "type": "string",
+                      "description": "bus id to tap"
+                    },
+                    "return": {
+                      "type": "string",
+                      "description": "return id to tap"
+                    },
+                    "tap": {
+                      "type": "string",
+                      "enum": [
+                        "postInsert",
+                        "postFader"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "owner",
+                "order"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "chain"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "owner": {
+                  "type": "string",
+                  "description": "track or return id, \"premaster\", or \"master\" for the master rack"
+                },
+                "order": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "ordered device ids"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "from",
+                "to",
+                "tap",
+                "gainDb"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "send"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "from": {
+                  "type": "string",
+                  "description": "track, bus or return id, or \"premaster\" or \"master\""
+                },
+                "to": {
+                  "type": "string",
+                  "description": "track, bus or return id, or \"premaster\" or \"master\""
+                },
+                "tap": {
+                  "type": "string",
+                  "enum": [
+                    "postFader",
+                    "postInsert"
+                  ]
+                },
+                "gainDb": {
+                  "type": "number"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "output"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "return"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "output": {
+                  "type": "string",
+                  "description": "track, bus or return id, or \"premaster\" or \"master\""
+                },
+                "gainDb": {
+                  "type": "number"
+                },
+                "pan": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "output"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "bus"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "output": {
+                  "type": "string",
+                  "description": "\"premaster\" or another bus id (cycles rejected)"
+                },
+                "gainDb": {
+                  "type": "number"
+                },
+                "pan": {
+                  "type": "number",
+                  "minimum": -1,
+                  "maximum": 1
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "unit",
+                "curve",
+                "points"
+              ],
+              "oneOf": [
+                {
+                  "required": [
+                    "device",
+                    "parameter"
+                  ],
+                  "not": {
+                    "required": [
+                      "target"
+                    ]
+                  }
+                },
+                {
+                  "required": [
+                    "target"
+                  ],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "device"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "parameter"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              ],
+              "properties": {
+                "kind": {
+                  "const": "automation"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "device": {
+                  "type": "string",
+                  "description": "device id (device-parameter lane; mutually exclusive with target)"
+                },
+                "parameter": {
+                  "type": "string",
+                  "description": "param name from device {type}"
+                },
+                "target": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "parameter"
+                  ],
+                  "allOf": [
+                    {
+                      "if": {
+                        "properties": {
+                          "kind": {
+                            "const": "send"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ]
+                      },
+                      "then": {
+                        "properties": {
+                          "parameter": {
+                            "const": "gainDb"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "bus",
+                              "return"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ]
+                      },
+                      "then": {
+                        "properties": {
+                          "parameter": {
+                            "enum": [
+                              "gainDb",
+                              "pan"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "track",
+                        "bus",
+                        "return",
+                        "send"
+                      ]
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "non-empty unique id"
+                    },
+                    "parameter": {
+                      "type": "string",
+                      "enum": [
+                        "gainDb",
+                        "pan",
+                        "cc1",
+                        "cc11",
+                        "cc64",
+                        "pitchBend"
+                      ],
+                      "description": "sends support gainDb only; cc1 (mod), cc11 (expression), cc64 (sustain, unit \"cc\" 0..127) and pitchBend (unit \"semitones\" ±12) target tracks only. Build curves with music.modulate"
+                    }
+                  }
+                },
+                "unit": {
+                  "type": "string",
+                  "description": "\"normalized\" (0..1); \"dB\" for gainDb or \"pan\" (-1..1) for target lanes; the param's unit from device {type}; dsl params use their declared unit; plugin params \"normalized\" or \"native\""
+                },
+                "curve": {
+                  "type": "string",
+                  "enum": [
+                    "linear",
+                    "step",
+                    "exp",
+                    "log",
+                    "scurve",
+                    "hold"
+                  ],
+                  "description": "step is required for bool/choice params"
+                },
+                "points": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "tick",
+                      "value"
+                    ],
+                    "properties": {
+                      "tick": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 268435455,
+                        "description": "ascending, strictly increasing"
+                      },
+                      "value": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "hash"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "asset"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "hash": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "description": "sha256 hex of the asset bytes"
+                },
+                "meta": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "source": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "bpm": {
+                      "type": "number"
+                    },
+                    "key": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "type": "string"
+                    },
+                    "engine": {
+                      "type": "string"
+                    },
+                    "sourceDigest": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "sampleRate": {
+                      "type": "number"
+                    },
+                    "channels": {
+                      "type": "number"
+                    },
+                    "frames": {
+                      "type": "number"
+                    },
+                    "wavetable": {
+                      "type": "object"
+                    },
+                    "features": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "attackMs": {
+                          "type": "number"
+                        },
+                        "centroidHz": {
+                          "type": "number"
+                        },
+                        "decayMs": {
+                          "type": "number"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "version",
+                "hash"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "package"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "non-empty unique id"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "hash": {
+                  "type": "string",
+                  "pattern": "^sha256-[0-9a-f]{64}$"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "remove": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pattern",
+                "track",
+                "device",
+                "chain",
+                "send",
+                "return",
+                "bus",
+                "automation",
+                "asset",
+                "package"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            }
+          }
+        }
+      },
+      "bpm": {
+        "type": "integer",
+        "minimum": 30,
+        "maximum": 300
+      },
+      "tempoMap": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "atTick",
+            "bpm"
+          ],
+          "properties": {
+            "atTick": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 268435455
+            },
+            "bpm": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 300
+            },
+            "curve": {
+              "type": "string",
+              "enum": [
+                "step",
+                "linear"
+              ],
+              "description": "bpm between this point and the next; default step"
+            }
+          }
+        }
+      },
+      "meterMap": {
+        "type": "array",
+        "maxItems": 1024,
+        "description": "Changes must land on a bar line of the preceding meter (initially 4/4).",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "atTick",
+            "numerator",
+            "denominator"
+          ],
+          "properties": {
+            "atTick": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 268435455
+            },
+            "numerator": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "denominator": {
+              "type": "integer",
+              "enum": [
+                1,
+                2,
+                4,
+                8,
+                16,
+                32
+              ]
+            }
+          }
+        }
+      },
+      "sections": {
+        "type": "array",
+        "maxItems": 1024,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "startBar"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "non-empty unique id"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "role": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,63}$",
+              "description": "Free-form role name; known roles with default review expectations: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude. Other names (hook, build) carry no implicit rules."
+            },
+            "startBar": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 268435455,
+              "description": "1-based; first section should start at 1"
+            },
+            "energyTarget": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "expectLift": {
+              "type": "boolean",
+              "description": "false marks an intentional pre-drop pullback: no lift/attack-lift warnings"
+            }
+          }
+        }
+      }
+    }
+  }
+}"####

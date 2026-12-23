@@ -1,0 +1,345 @@
+namespace protocol.tests
+
+priv const TOOLS_JSON: str = "{\"echo\":{\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"flag\":{\"type\":\"boolean\"},\"xs\":{\"type\":\"array\"},\"obj\":{\"type\":\"object\"},\"opt\":{\"type\":\"string\"}},\"required\":[\"a\"]}},\"compare\":{\"description\":\"cmp\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"audio\":{\"type\":\"string\"},\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"},\"other\":{\"type\":\"string\"}},\"required\":[\"session\"]}},\"edit\":{\"description\":\"edit\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"replace\":{\"type\":\"array\"},\"remove\":{\"type\":\"array\"}},\"required\":[]}},\"masking\":{\"description\":\"mask\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"audio\":{\"type\":\"string\"}},\"required\":[\"session\"]}},\"phase\":{\"description\":\"phase\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"audio\":{\"type\":\"string\"}},\"required\":[\"session\"]}}}"
+
+priv fn json(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => { assert false; .Null } }
+}
+
+priv fn tools() -> std.json.Value {
+    json(TOOLS_JSON)
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn sfield(v: std.json.Value, key: str) -> str {
+    match field(v, key).as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn req(line: str) -> protocol.Request {
+    protocol.request(line, tools(), "0.1.0")
+}
+
+priv fn ok_json(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+}
+
+priv fn err_json(id: str, code: str, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":\"${message}\"}}"
+}
+
+test "native-request-envelopes-and-line-cap" {
+    match req("") {
+        .Silent => assert true,
+        _ => assert false,
+    }
+    match req("   \n\t") {
+        .Silent => assert true,
+        _ => assert false,
+    }
+    match req("{") {
+        .Reply { text } => assert text == err_json("null", "-32700", "Parse error"),
+        _ => assert false,
+    }
+    match req("[]") {
+        .Reply { text } => assert text == err_json("null", "-32600", "Invalid Request"),
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"method\":\"x\"}") {
+        .Silent => assert true,
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"bogus/method\"}") {
+        .Reply { text } => assert text == err_json("\"abc\"", "-32601", "Method not found: bogus/method"),
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"1.0\",\"id\":7,\"method\":\"ping\"}") {
+        .Reply { text } => assert text == err_json("7", "-32600", "Invalid Request"),
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}") {
+        .Reply { text } => assert text == ok_json("1", "{}"),
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") {
+        .Reply { text } => assert text == ok_json("1", "{\"resultType\":\"complete\"}"),
+        _ => assert false,
+    }
+    let long: str = std.text.repeat(" ", protocol.MAX_LINE_BYTES + 1)
+    match req(long) {
+        .Reply { text } => assert text == err_json("null", "-32600", "Request line exceeds 8388608 bytes"),
+        _ => assert false,
+    }
+}
+
+test "native-request-discover-initialize-list" {
+    match req("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") {
+        .Reply { text } => {
+            let v = json(text)
+            let r = field(v, "result")
+            assert field(r, "supportedVersions").encode() == "[\"2026-07-28\",\"2025-06-18\"]"
+            assert field(r, "capabilities").encode() == "{\"tools\":{}}"
+            assert sfield(r, "instructions").contains("Start with guide")
+            assert field(r, "ttlMs").as_i64() == .Some(0)
+            assert sfield(r, "cacheScope") == "private"
+            assert sfield(r, "resultType") == "complete"
+            assert field(r, "_meta").get_view("io.modelcontextprotocol/serverInfo").is_some()
+            assert field(field(r, "_meta"), "io.modelcontextprotocol/serverInfo").encode() == "{\"name\":\"soundloop\",\"version\":\"0.1.0\"}"
+            assert !has(r, "protocolVersion")
+        },
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}") {
+        .Reply { text } => {
+            let v = json(text)
+            let r = field(v, "result")
+            assert sfield(r, "protocolVersion") == "2025-06-18"
+            assert field(r, "capabilities").encode() == "{\"tools\":{}}"
+            assert field(r, "serverInfo").encode() == "{\"name\":\"soundloop\",\"version\":\"0.1.0\"}"
+            assert sfield(r, "instructions").contains("Start with guide")
+            assert field(v, "id").as_i64() == .Some(2)
+        },
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}") {
+        .Reply { text } => {
+            let v = json(text)
+            let r = field(v, "result")
+            assert r.encode() == "{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"flag\":{\"type\":\"boolean\"},\"xs\":{\"type\":\"array\"},\"obj\":{\"type\":\"object\"},\"opt\":{\"type\":\"string\"}},\"required\":[\"a\"]}},{\"name\":\"compare\",\"description\":\"cmp\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"audio\":{\"type\":\"string\"},\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"},\"other\":{\"type\":\"string\"}},\"required\":[\"session\"]}},{\"name\":\"edit\",\"description\":\"edit\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"replace\":{\"type\":\"array\"},\"remove\":{\"type\":\"array\"}},\"required\":[]}},{\"name\":\"masking\",\"description\":\"mask\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"audio\":{\"type\":\"string\"}},\"required\":[\"session\"]}},{\"name\":\"phase\",\"description\":\"phase\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"audio\":{\"type\":\"string\"}},\"required\":[\"session\"]}}]}"
+        },
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") {
+        .Reply { text } => {
+            let v = json(text)
+            let r = field(v, "result")
+            assert field(r, "tools").len() == 5
+            assert field(r, "ttlMs").as_i64() == .Some(0)
+            assert sfield(r, "cacheScope") == "private"
+            assert sfield(r, "resultType") == "complete"
+            let modern_text: str = r.encode()
+            assert modern_text.ends_with(",\"ttlMs\":0,\"cacheScope\":\"private\",\"resultType\":\"complete\"}")
+        },
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2025-06-18\"}}}") {
+        .Reply { text } => assert text == ok_json("5", field(json(text), "result").encode()),
+        _ => assert false,
+    }
+}
+
+test "native-request-tools-call-structure" {
+    match req("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"a\":1},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") {
+        .Call { id, name, args, modern } => {
+            assert id.as_i64() == .Some(1)
+            assert name == "echo"
+            assert args.encode() == "{\"a\":1}"
+            assert modern
+        },
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}") {
+        .Call { id, name, args, modern } => {
+            assert id.as_i64() == .Some(2)
+            assert name == "echo"
+            assert args.encode() == "{}"
+            assert !modern
+        },
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{}}") {
+        .Reply { text } => assert text == err_json("3", "-32602", "Invalid params: tool name required"),
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":[1]}}") {
+        .Reply { text } => assert text == err_json("4", "-32602", "Invalid params: arguments must be an object"),
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":null}}") {
+        .Reply { text } => assert text == err_json("5", "-32602", "Invalid params: arguments must be an object"),
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}") {
+        .Reply { text } => assert text == err_json("6", "-32602", "Unknown tool: nope"),
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") {
+        .Silent => assert true,
+        _ => assert false,
+    }
+    match req("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"toString\",\"arguments\":{}}}") {
+        .Reply { text } => assert text == err_json("7", "-32602", "Unknown tool: toString"),
+        _ => assert false,
+    }
+    match req("null") {
+        .Reply { text } => assert text == err_json("null", "-32600", "Invalid Request"),
+        _ => assert false,
+    }
+}
+
+test "native-respond-success-legacy-modern-structured" {
+    let val = json("{\"a\":1}")
+    let legacy: str = protocol.respond(.Number { value: std.json.Number { text: "1" } }, false, .Ok(val.clone()))
+    assert legacy == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":1}\"}],\"structuredContent\":{\"a\":1}}}"
+    let modern: str = protocol.respond(.Str { value: "x" }, true, .Ok(val))
+    assert modern == "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":1}\"}],\"structuredContent\":{\"a\":1},\"isError\":false,\"resultType\":\"complete\"}}"
+    let scalar: str = protocol.respond(.Null, false, .Ok(.Str { value: "hello" }))
+    assert scalar == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"structuredContent\":{\"result\":\"hello\"}}}"
+    let arr: str = protocol.respond(.Null, false, .Ok(json("[]")))
+    assert arr == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"[]\"}],\"structuredContent\":{\"result\":[]}}}"
+    let med: str = protocol.respond_media(.Number { value: std.json.Number { text: "2" } }, false, .Ok(.Str { value: "clip" }), "audio/wav", "AQID", false)
+    assert med == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"clip\"},{\"type\":\"audio\",\"mimeType\":\"audio/wav\",\"data\":\"AQID\"}],\"structuredContent\":{\"result\":\"clip\"}}}"
+    let img: str = protocol.respond_media(.Number { value: std.json.Number { text: "3" } }, true, .Ok(.Str { value: "pic" }), "image/png", "AA==", false)
+    assert img == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pic\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}],\"structuredContent\":{\"result\":\"pic\"},\"isError\":false,\"resultType\":\"complete\"}}"
+    let no_media: str = protocol.respond_media(.Number { value: std.json.Number { text: "4" } }, false, .Ok(.Str { value: "clip" }), "audio/wav", "AQID", true)
+    assert no_media == "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"clip\"}],\"structuredContent\":{\"result\":\"clip\"}}}"
+}
+
+test "native-respond-error-public-projection" {
+    let err = json("{\"code\":\"VALIDATION\",\"message\":\"bad thing\",\"expected\":\"object\"}")
+    let r: str = protocol.respond(.Number { value: std.json.Number { text: "9" } }, true, .Err(err))
+    let v = json(r)
+    let res = field(v, "result")
+    assert field(res, "isError").as_bool() == .Some(true)
+    assert sfield(res, "resultType") == "complete"
+    let content = field(res, "content")
+    assert content.len() == 2
+    assert sfield(at(content, 0), "text") == "bad thing"
+    assert sfield(at(content, 1), "text") == "{\"error\":{\"code\":\"VALIDATION\",\"message\":\"bad thing\",\"expected\":\"object\"}}"
+    assert sfield(field(field(res, "structuredContent"), "error"), "expected") == "object"
+    let plain = json("{\"code\":\"ERROR\",\"message\":\"plain\"}")
+    let p = json(protocol.respond(.Null, false, .Err(plain)))
+    let pres = field(p, "result")
+    assert field(pres, "content").len() == 1
+    assert !has(pres, "resultType")
+    assert field(pres, "isError").as_bool() == .Some(true)
+}
+
+priv fn ok_args(name: str, args_json: str) -> std.json.Value {
+    let a = json(args_json)
+    match protocol.validate(name, a, tools()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert false
+            .Null
+        },
+    }
+}
+
+priv fn err_args(name: str, args_json: str) -> std.json.Value {
+    let a = json(args_json)
+    match protocol.validate(name, a, tools()) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            .Null
+        },
+    }
+}
+
+test "native-validate-success-and-compare-aliases" {
+    let ok = ok_args("echo", "{\"a\":1,\"opt\":\"x\"}")
+    assert ok.encode() == "{\"a\":1,\"opt\":\"x\"}"
+    let cmp = ok_args("compare", "{\"session\":\"s\",\"a\":\"x\",\"b\":\"y\"}")
+    assert cmp.encode() == "{\"session\":\"s\",\"audio\":\"x\",\"other\":\"y\"}"
+    let cmp2 = ok_args("compare", "{\"session\":\"s\",\"audio\":\"x\",\"a\":\"z\",\"other\":\"y\",\"b\":\"q\"}")
+    assert cmp2.encode() == "{\"session\":\"s\",\"audio\":\"x\",\"other\":\"y\"}"
+    let edit = ok_args("edit", "{\"replace\":[{\"kind\":\"device\",\"id\":\"d\"}]}")
+    assert edit.encode() == "{\"replace\":[{\"kind\":\"device\",\"id\":\"d\"}]}"
+}
+
+test "native-validate-unknown-and-arguments" {
+    let e = err_args("echox", "{}")
+    assert sfield(e, "code") == "UNKNOWN_COMMAND"
+    assert sfield(e, "message") == "Unknown command echox"
+    assert sfield(field(e, "entity"), "kind") == "command"
+    assert sfield(field(e, "entity"), "id") == "echox"
+    assert sfield(e, "expected") == "a session tool or local command (run help)"
+    assert sfield(at(field(e, "suggestions"), 0), "x") == ""
+    assert field(e, "suggestions").as_str() == .None
+    let far = err_args("zzzzzzzz", "{}")
+    assert field(far, "suggestions").encode() == "[\"Run help (CLI) or tools/list (MCP) for tool names.\"]"
+    let bad = err_args("echo", "[]")
+    assert sfield(bad, "code") == "BAD_ARGUMENTS"
+    assert sfield(bad, "message") == "Expected a JSON object"
+    assert sfield(bad, "expected") == "JSON object"
+    assert sfield(bad, "actual") == "array"
+    assert sfield(err_args("echo", "null"), "actual") == "null"
+}
+
+test "native-validate-missing-unknown-invalid" {
+    let m = err_args("echo", "{}")
+    assert sfield(m, "code") == "MISSING_ARGUMENT"
+    assert sfield(m, "message") == "Missing a"
+    assert field(m, "entity").encode() == "{\"kind\":\"argument\",\"id\":\"a\",\"tool\":\"echo\"}"
+    assert field(m, "entities").encode() == "[\"a\"]"
+    assert field(m, "expected").encode() == "{\"a\":\"integer\"}"
+    assert field(m, "suggestions").encode() == "[\"echo requires a; optional: text, flag, xs, obj, opt. Run help echo for the schema.\"]"
+    let cm = err_args("compare", "{\"session\":\"s\"}")
+    assert sfield(cm, "message") == "Missing audio"
+    assert field(cm, "entities").encode() == "[\"audio\",\"other\"]"
+    assert field(cm, "expected").encode() == "{\"audio\":\"string\",\"other\":\"string\"}"
+    assert field(cm, "suggestions").encode() == "[\"compare requires session, audio, other; optional: a, b. Run help compare for the schema.\"]"
+    let u = err_args("echo", "{\"a\":1,\"bogus\":2}")
+    assert sfield(u, "code") == "UNKNOWN_ARGUMENT"
+    assert sfield(u, "message") == "Invalid argument bogus"
+    assert sfield(field(u, "entity"), "id") == "bogus"
+    assert field(u, "expected").encode() == "[\"a\",\"text\",\"flag\",\"xs\",\"obj\",\"opt\"]"
+    assert field(u, "suggestions").encode() == "[\"Remove bogus; echo accepts a, text, flag, xs, obj, opt.\"]"
+    let ty = err_args("echo", "{\"a\":\"12\"}")
+    assert sfield(ty, "code") == "INVALID_ARGUMENT"
+    assert sfield(ty, "message") == "Invalid argument a"
+    assert sfield(ty, "expected") == "integer"
+    assert sfield(ty, "actual") == "string"
+    assert field(ty, "suggestions").encode() == "[\"Send a as a number: 12, not \\\"12\\\".\"]"
+    let ty2 = err_args("echo", "{\"a\":1.5}")
+    assert sfield(ty2, "actual") == "number"
+    assert field(ty2, "suggestions").encode() == "[\"Use a whole number for a, e.g. 2.\"]"
+    let ty3 = err_args("echo", "{\"a\":true}")
+    assert field(ty3, "suggestions").encode() == "[\"Send a as an integer.\"]"
+    let ty4 = err_args("echo", "{\"a\":1,\"text\":\"x\",\"xs\":\"oops\"}")
+    assert field(ty4, "suggestions").encode() == "[\"Wrap xs in an array: [\\\"oops\\\"].\"]"
+    let ty5 = err_args("echo", "{\"a\":1,\"flag\":\"yes\"}")
+    assert field(ty5, "suggestions").encode() == "[\"Send flag as a boolean.\"]"
+    let ty6 = err_args("echo", "{\"a\":1,\"obj\":[]}")
+    assert field(ty6, "suggestions").encode() == "[\"Send obj as a object.\"]"
+    let mask = err_args("masking", "{\"session\":\"s\",\"audio\":\"w\"}")
+    assert sfield(mask, "code") == "INVALID_ARGUMENT"
+    assert sfield(mask, "message") == "masking requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs."
+    assert field(mask, "suggestions").encode() == "[\"Remove audio; pass tracks (masking) or a and b (phase).\"]"
+    let phase = err_args("phase", "{\"session\":\"s\",\"audio\":\"w\"}")
+    assert sfield(phase, "message") == "phase requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs."
+    let hint = err_args("echo", "{\"a\":1,\"tex\":\"x\"}")
+    assert field(hint, "suggestions").encode() == "[\"Rename tex to text.\"]"
+}
+
+test "native-validate-edit-kinds" {
+    let e = err_args("edit", "{\"replace\":[{\"id\":\"x\"}]}")
+    assert sfield(e, "code") == "BAD_KIND"
+    assert sfield(e, "message") == "replace[0] id=\"x\": expected explicit kind (pattern, track, device, chain, send, return, bus, automation, asset, package)"
+    assert field(e, "expected").encode() == "[\"pattern\",\"track\",\"device\",\"chain\",\"send\",\"return\",\"bus\",\"automation\",\"asset\",\"package\"]"
+    assert field(e, "suggestions").encode() == "[\"Give every replace/remove row an explicit kind.\"]"
+    let e2 = err_args("edit", "{\"remove\":[null,5,{\"kind\":\"bogus\",\"id\":7}]}")
+    assert sfield(e2, "message") == "remove[0] id=undefined: expected explicit kind (pattern, track, device, chain, send, return, bus, automation, asset, package)"
+    let e3 = err_args("edit", "{\"remove\":[{\"kind\":\"pattern\"},{\"kind\":\"bogus\",\"id\":7}]}")
+    assert sfield(e3, "message") == "remove[1] id=7: expected explicit kind (pattern, track, device, chain, send, return, bus, automation, asset, package)"
+}

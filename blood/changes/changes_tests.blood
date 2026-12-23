@@ -1,0 +1,411 @@
+namespace changes
+
+priv fn jp(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+priv fn val(r: Result<std.json.Value, str>) -> std.json.Value fails { std.NotFound } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn err_of(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "unexpected Ok",
+    }
+}
+
+test "native-changes-projects-fixture-apply-diff" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/projects.json")?
+        let root = jp(text)?
+        let projects = match field(root, "projects") {
+            .Some(.List { items }) => items,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert projects.len() == 2
+        let i: u64 = 0u64
+        while i < projects.len() {
+            let project = projects[i].clone()
+            let score = match field(project, "score") {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            let mutation = match field(project, "mutation") {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            let expected_diff = match field(project, "diff") {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            let next = val(apply(score, mutation))?
+            let bpm = match field(mutation, "bpm") {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert std.json.Value.encode(field(next, "bpm") ?? .Null) == std.json.Value.encode(bpm)
+            assert canonical_eq_value(delete_field(next, "bpm"), delete_field(score, "bpm"))
+            let got = diff(score, next)
+            assert std.json.Value.encode(got) == std.json.Value.encode(expected_diff)
+            i += 1u64
+        }
+    }
+}
+
+test "native-changes-apply-remove-replace-errors" {
+    let score = jp("""
+{"version":1,"bpm":120,"patterns":[{"id":"p1","name":"A","notes":[]},{"id":"p2","name":"B","notes":[]}],"tracks":[{"id":"t1","name":"T1","clips":[]}]}
+""")?
+    let edit = jp("""
+{"remove":[{"kind":"pattern","id":"p1"}]}
+""")?
+    let next = val(apply(score, edit))?
+    let rows = field_list(next, "patterns")
+    assert rows.len() == 1
+    assert field_str(rows[0], "id") == .Some("p2")
+    assert field_list(score, "patterns").len() == 2
+    assert field_str(field_list(score, "patterns")[0], "id") == .Some("p1")
+
+    let no_entity = jp("""
+{"remove":[{"kind":"pattern","id":"ghost"}]}
+""")?
+    assert err_of(apply(score, no_entity)) == "NO_ENTITY: no pattern ghost"
+    let bad_kind = jp("""
+{"remove":[{"kind":"constructor","id":"x"}]}
+""")?
+    assert err_of(apply(score, bad_kind)) == "BAD_KIND: unknown entity kind: constructor"
+    let missing_kind = jp("""
+{"remove":[{"id":"x"}]}
+""")?
+    assert err_of(apply(score, missing_kind)) == "BAD_KIND: unknown entity kind: undefined"
+    let blank_id = jp("""
+{"remove":[{"kind":"pattern","id":"   "}]}
+""")?
+    assert err_of(apply(score, blank_id)) == "BAD_ID: invalid pattern id:    "
+    let number_id = jp("""
+{"remove":[{"kind":"pattern","id":7}]}
+""")?
+    assert err_of(apply(score, number_id)) == "BAD_ID: invalid pattern id: 7"
+
+    let readd = jp("""
+{"remove":[{"kind":"pattern","id":"p1"}],"replace":[{"kind":"pattern","id":"p1","name":"A2","notes":[]}]}
+""")?
+    let re = val(apply(score, readd))?
+    let rr = field_list(re, "patterns")
+    assert rr.len() == 2
+    assert field_str(rr[0], "id") == .Some("p2")
+    assert field_str(rr[1], "id") == .Some("p1")
+    assert field_str(rr[1], "name") == .Some("A2")
+    assert !has_field(rr[1], "kind")
+
+    let update = jp("""
+{"replace":[{"kind":"pattern","id":"p2","name":"B2","notes":[]},{"kind":"pattern","id":"p3","name":"C","notes":[]},{"kind":"track","id":"t1","name":"T1b","clips":[]}]}
+""")?
+    let up = val(apply(score, update))?
+    let upr = field_list(up, "patterns")
+    assert upr.len() == 3
+    assert field_str(upr[0], "id") == .Some("p1")
+    assert field_str(upr[1], "id") == .Some("p2")
+    assert field_str(upr[1], "name") == .Some("B2")
+    assert field_str(upr[2], "id") == .Some("p3")
+    assert field_str(field_list(up, "tracks")[0], "name") == .Some("T1b")
+
+    let extras = jp("""
+{"requestId":"r1","base":"abc","other":999,"remove":[{"kind":"track","id":"t1"}]}
+""")?
+    let ex = val(apply(score, extras))?
+    assert field_list(ex, "tracks").len() == 0
+}
+
+test "native-changes-apply-unset-and-order" {
+    let score = jp("""
+{"version":1,"bpm":120,"patterns":[],"tracks":[{"id":"t1","name":"T1","clips":[]},{"id":"t2","name":"T2","clips":[]}],"devices":[],"chains":[{"id":"c1","owner":"t1","order":[]}],"pending":[]}
+""")?
+    let unset1 = jp("""
+{"unset":["devices","missing","chains","tracks","pending"]}
+""")?
+    let a = val(apply(score, unset1))?
+    assert !has_field(a, "devices")
+    assert !has_field(a, "pending")
+    assert has_field(a, "chains")
+    assert field_list(a, "chains").len() == 1
+    assert field_list(a, "tracks").len() == 2
+
+    let unset2 = jp("""
+{"remove":[{"kind":"chain","id":"c1"}],"unset":["chains"]}
+""")?
+    let b = val(apply(score, unset2))?
+    assert !has_field(b, "chains")
+
+    let order = jp("""
+{"replace":[{"kind":"track","id":"t3","name":"T3","clips":[]}],"order":{"track":["t3","t1","t2"]}}
+""")?
+    let c = val(apply(score, order))?
+    let tr = field_list(c, "tracks")
+    assert tr.len() == 3
+    assert field_str(tr[0], "id") == .Some("t3")
+    assert field_str(tr[1], "id") == .Some("t1")
+    assert field_str(tr[2], "id") == .Some("t2")
+
+    let short = jp("""
+{"order":{"track":["t1"]}}
+""")?
+    assert err_of(apply(score, short)) == "BAD_ORDER: order for track must list all 2 ids"
+    let dup = jp("""
+{"order":{"track":["t1","t1"]}}
+""")?
+    assert err_of(apply(score, dup)) == "BAD_ORDER: order for track must contain each current id once"
+    let unknown = jp("""
+{"order":{"track":["t1","zzz"]}}
+""")?
+    assert err_of(apply(score, unknown)) == "BAD_ORDER: order for track must contain each current id once"
+    let nonlist = jp("""
+{"order":{"track":"t1"}}
+""")?
+    assert err_of(apply(score, nonlist)) == "BAD_ORDER: order for track must list all 2 ids"
+    let badkind = jp("""
+{"order":{"bogus":["t1","t2"]}}
+""")?
+    assert err_of(apply(score, badkind)) == "BAD_KIND: unknown entity kind: bogus"
+
+    let after_remove = jp("""
+{"remove":[{"kind":"track","id":"t2"}],"order":{"track":["t1"]}}
+""")?
+    let d = val(apply(score, after_remove))?
+    assert field_list(d, "tracks").len() == 1
+}
+
+test "native-changes-apply-timeline-and-frozen" {
+    let score = jp("""
+{"version":1,"bpm":120,"tempoMap":[{"atTick":0,"bpm":120}],"meterMap":[],"sections":[{"bar":1}],"tracks":[{"id":"t1","name":"T1","clips":[],"frozen":true}]}
+""")?
+    let bpm = jp("""
+{"bpm":130}
+""")?
+    let a3 = val(apply(score, bpm))?
+    assert std.json.Value.encode(field(a3, "bpm") ?? .Null) == "130"
+    let no_map = jp("""
+{"version":1,"bpm":120,"tracks":[{"id":"t1","name":"T1","clips":[],"frozen":true}]}
+""")?
+    assert err_of(apply(no_map, bpm)) == "FROZEN_TIMELINE: Thaw frozen tracks before changing tempo."
+    let same = jp("""
+{"bpm":120}
+""")?
+    let a = val(apply(score, same))?
+    assert std.json.Value.encode(field(a, "bpm") ?? .Null) == "120"
+    let same_map = jp("""
+{"tempoMap":[{"atTick":0,"bpm":120}]}
+""")?
+    let a2 = val(apply(score, same_map))?
+    assert field_list(a2, "tempoMap").len() == 1
+    let diff_map = jp("""
+{"tempoMap":[{"atTick":0,"bpm":121}]}
+""")?
+    assert err_of(apply(score, diff_map)) == "FROZEN_TIMELINE: Thaw frozen tracks before changing tempo."
+    let shifted = jp("""
+{"bpm":121,"tempoMap":[{"atTick":960,"bpm":120}]}
+""")?
+    assert err_of(apply(score, shifted)) == "FROZEN_TIMELINE: Thaw frozen tracks before changing tempo."
+    let sections = jp("""
+{"sections":[{"bar":1},{"bar":3}],"meterMap":[{"atTick":0,"numerator":3,"denominator":4}]}
+""")?
+    let b = val(apply(score, sections))?
+    assert field_list(b, "sections").len() == 2
+    assert field_list(b, "meterMap").len() == 1
+    let empty_map = jp("""
+{"tempoMap":[]}
+""")?
+    let c = val(apply(score, empty_map))?
+    assert field_list(c, "tempoMap").len() == 0
+    let partial = jp("""
+{"tempoMap":[{"atTick":480,"bpm":120,"curve":"linear"}]}
+""")?
+    assert err_of(apply(score, partial)) == "FROZEN_TIMELINE: Thaw frozen tracks before changing tempo."
+    assert err_of(apply(no_map, partial)) == "FROZEN_TIMELINE: Thaw frozen tracks before changing tempo."
+    let equivalent_point = jp("""
+{"tempoMap":[{"atTick":0,"bpm":120}]}
+""")?
+    let d = val(apply(no_map, equivalent_point))?
+    assert field_list(d, "tempoMap").len() == 1
+    let unfrozen = jp("""
+{"version":1,"bpm":120,"tracks":[{"id":"t1","name":"T1","clips":[],"frozen":false}]}
+""")?
+    let e = val(apply(unfrozen, bpm))?
+    assert std.json.Value.encode(field(e, "bpm") ?? .Null) == "130"
+    let no_bpm = jp("""
+{"version":1,"tracks":[{"id":"t1","frozen":true}]}
+""")?
+    let f = val(apply(no_bpm, jp("""
+{"sections":[]}
+""")?))?
+    assert field_list(f, "sections").len() == 0
+}
+
+test "native-changes-diff-complex-structure-and-order" {
+    let before = jp("""
+{"version":1,"bpm":120,"tempoMap":[{"atTick":0,"bpm":120}],"meterMap":[],"sections":[{"bar":1}],"patterns":[{"id":"p1","name":"A","notes":[{"at":0,"pitch":60}]},{"id":"p2","name":"B","notes":[]},{"id":"p3","name":"C","notes":[]}],"tracks":[{"id":"t1","name":"One","clips":[{"pattern":"p1","at":0}]},{"id":"t2","name":"Two","clips":[{"pattern":"p2","at":0}]}]}
+""")?
+    let after = jp("""
+{"version":1,"bpm":121,"tempoMap":[{"atTick":0,"bpm":130},{"atTick":4,"bpm":140}],"meterMap":[],"sections":[{"bar":1}],"patterns":[{"id":"p1","name":"A","notes":[{"at":0,"pitch":61}],"color":"red"},{"id":"p2","name":"B2","notes":[{"at":0,"pitch":64}]},{"id":"p4","name":"D","notes":[]}],"tracks":[{"id":"t1","name":"Uno","clips":[{"pattern":"p1","at":0}]},{"id":"t2","name":"Two","clips":[{"pattern":"p2","at":0}]}]}
+""")?
+    let expected = jp("""
+[{"kind":"score","id":"","path":"bpm","op":"change","from":120,"to":121},{"kind":"score","id":"","path":"tempoMap.0.bpm","op":"change","from":120,"to":130},{"kind":"score","id":"","path":"tempoMap.1","op":"change","to":{"atTick":4,"bpm":140}},{"kind":"pattern","id":"p3","path":"","op":"remove","from":{"id":"p3","name":"C","notes":[]}},{"kind":"pattern","id":"p1","path":"notes.0.pitch","op":"change","from":60,"to":61},{"kind":"pattern","id":"p1","path":"color","op":"change","to":"red"},{"kind":"pattern","id":"p2","path":"name","op":"change","from":"B","to":"B2"},{"kind":"pattern","id":"p2","path":"notes.0","op":"change","to":{"at":0,"pitch":64}},{"kind":"pattern","id":"p4","path":"","op":"add","to":{"id":"p4","name":"D","notes":[]}},{"kind":"track","id":"t1","path":"name","op":"change","from":"One","to":"Uno"}]
+""")?
+    let got = diff(before, after)
+    assert std.json.Value.encode(field(got, "changes") ?? .Null) == std.json.Value.encode(expected)
+    assert std.json.Value.encode(field(got, "affected") ?? .Null) == "[\"t1\",\"t2\",\"premaster\",\"master\"]"
+}
+
+test "native-changes-diff-named-arrays-null-and-scalars" {
+    let before = jp("""
+{"version":1,"bpm":120,"sections":[{"id":"a","x":1},{"id":"b","x":2}],"patterns":[{"id":"p1","name":null}],"tracks":[{"id":"t1","name":"T","clips":[],"gain":null}]}
+""")?
+    let after = jp("""
+{"version":1,"bpm":120,"sections":[{"id":"b","x":3},{"id":"c","x":4}],"patterns":[{"id":"p1"}],"tracks":[{"id":"t1","name":"T","clips":[]}]}
+""")?
+    let expected = jp("""
+[{"kind":"score","id":"","path":"sections.b.x","op":"change","from":2,"to":3},{"kind":"score","id":"","path":"sections.c","op":"change","to":{"id":"c","x":4}},{"kind":"score","id":"","path":"sections.a","op":"change","from":{"id":"a","x":1}}]
+""")?
+    let got = diff(before, after)
+    assert std.json.Value.encode(field(got, "changes") ?? .Null) == std.json.Value.encode(expected)
+    let empty_before = jp("""
+{"version":1,"bpm":120,"sections":[],"patterns":[],"tracks":[]}
+""")?
+    let one_after = jp("""
+{"version":1,"bpm":120,"sections":[{"id":"x","v":1}],"patterns":[],"tracks":[]}
+""")?
+    let exp2 = jp("""
+[{"kind":"score","id":"","path":"sections.x","op":"change","to":{"id":"x","v":1}}]
+""")?
+    let got2 = diff(empty_before, one_after)
+    assert std.json.Value.encode(field(got2, "changes") ?? .Null) == std.json.Value.encode(exp2)
+    let a = jp("""
+{"version":1,"bpm":120.0,"patterns":[],"tracks":[]}
+""")?
+    let b = jp("""
+{"version":1,"bpm":120,"patterns":[],"tracks":[]}
+""")?
+    let same_num = diff(a, b)
+    assert field_list(same_num, "changes").len() == 0
+    let c = jp("""
+{"version":1,"bpm":"120","patterns":[],"tracks":[]}
+""")?
+    let d = jp("""
+{"version":1,"bpm":120,"patterns":[],"tracks":[]}
+""")?
+    let type_change = diff(c, d)
+    assert std.json.Value.encode(field_list(type_change, "changes")[0]) == std.json.Value.encode(jp("""
+{"kind":"score","id":"","path":"bpm","op":"change","from":"120","to":120}
+""")?)
+}
+
+priv fn set_row_field(score: std.json.Value, fname: str, id: str, key: str, value: std.json.Value) -> std.json.Value {
+    let rows = field_list(score, fname)
+    let out: Vec<std.json.Value> = []
+    for row in rows {
+        if field_str(row, "id") == .Some(id.clone()) {
+            out.push(set_field(row, key, value))
+        } else {
+            out.push(row.clone())
+        }
+    }
+    set_field(score, fname, list_value(out))
+}
+
+priv fn affected_text(before: std.json.Value, after: std.json.Value) -> str {
+    let d = diff(before, after)
+    std.json.Value.encode(field(d, "affected") ?? .Null)
+}
+
+priv fn graph_base() -> std.json.Value fails { std.json.Bad } {
+    jp("""
+{"version":1,"bpm":120,"patterns":[{"id":"p1","name":"P1","notes":[]},{"id":"p2","name":"P2","notes":[]}],"tracks":[{"id":"t1","name":"T1","output":"b1","clips":[{"pattern":"p1","at":0}]},{"id":"t2","name":"T2","clips":[{"pattern":"p2","at":0}]}],"buses":[{"id":"b1","output":"premaster"}],"devices":[{"id":"d1","name":"D"}],"chains":[{"id":"c1","owner":"t1","order":["d1"]}],"sends":[{"id":"s1","from":"t2","to":"b1","level":1}]}
+""")?
+}
+
+test "native-changes-invalidate-tracks-patterns-solo-triggers" {
+    let base = graph_base()?
+    let rename = set_row_field(base, "tracks", "t1", "name", .Str { value: "T1x" })
+    assert affected_text(base, rename) == "[]"
+    assert field_list(diff(base, rename), "changes").len() == 1
+    let gain = set_row_field(base, "tracks", "t1", "gain", .Number { value: std.json.Number { text: "0.5" } })
+    assert affected_text(base, gain) == "[\"t1\",\"b1\",\"premaster\",\"master\"]"
+    let pat = set_row_field(base, "patterns", "p1", "name", .Str { value: "P1x" })
+    assert affected_text(base, pat) == "[\"t1\",\"b1\",\"premaster\",\"master\"]"
+    let pat2 = set_row_field(base, "patterns", "p2", "name", .Str { value: "P2x" })
+    assert affected_text(base, pat2) == "[\"t2\",\"premaster\",\"b1\",\"master\"]"
+    let solo = set_row_field(base, "tracks", "t2", "solo", .Bool { value: true })
+    assert affected_text(base, solo) == "[\"t2\",\"t1\",\"premaster\",\"b1\",\"master\"]"
+    let bpm = set_field(base, "bpm", .Number { value: std.json.Number { text: "121" } })
+    assert affected_text(base, bpm) == "[\"t1\",\"t2\",\"b1\",\"premaster\",\"master\"]"
+    let ver = set_field(base, "version", .Number { value: std.json.Number { text: "2" } })
+    assert affected_text(base, ver) == "[\"t1\",\"t2\",\"b1\",\"premaster\",\"master\"]"
+    let assets = set_field(base, "assets", list_value([]))
+    assert affected_text(base, assets) == "[\"t1\",\"t2\",\"b1\",\"premaster\",\"master\"]"
+    let same_assets = set_field(base, "assets", list_value([]))
+    assert affected_text(assets, same_assets) == "[]"
+}
+
+test "native-changes-invalidate-graph-routes-and-owners" {
+    let base = graph_base()?
+    let send_to = set_row_field(base, "sends", "s1", "to", .Str { value: "t1" })
+    assert affected_text(base, send_to) == "[\"b1\",\"t1\",\"premaster\",\"master\"]"
+    let after_removed_send = set_field(base, "sends", list_value([]))
+    assert affected_text(base, after_removed_send) == "[\"b1\",\"premaster\",\"master\"]"
+    let bus_out = set_row_field(base, "buses", "b1", "output", .Str { value: "t2" })
+    assert affected_text(base, bus_out) == "[\"b1\",\"premaster\",\"t2\",\"master\"]"
+    let dev_name = set_row_field(base, "devices", "d1", "name", .Str { value: "D2" })
+    assert affected_text(base, dev_name) == "[\"t1\",\"b1\",\"premaster\",\"master\"]"
+    let no_devices = set_field(base, "devices", list_value([]))
+    assert affected_text(base, no_devices) == "[\"t1\",\"b1\",\"premaster\",\"master\"]"
+    let chain_owner = set_row_field(base, "chains", "c1", "owner", .Str { value: "t2" })
+    assert affected_text(base, chain_owner) == "[\"t1\",\"t2\",\"b1\",\"premaster\",\"master\"]"
+    let returns = set_field(base.clone(), "returns", list_value([jp("""
+{"id":"r1","output":"t1","name":"R"}
+""")?]))
+    let returns2 = set_row_field(returns, "returns", "r1", "name", .Str { value: "R2" })
+    assert affected_text(returns, returns2) == "[\"r1\",\"t1\",\"b1\",\"premaster\",\"master\"]"
+}
+
+test "native-changes-invalidate-automation-and-empty-owners" {
+    let base = set_field(graph_base()?, "automation", list_value([jp("""
+{"id":"a1","device":"d1","target":{"kind":"send","id":"s1"},"param":1}
+""")?]))
+    let target_gone = set_row_field(base.clone(), "automation", "a1", "target", jp("""
+{"kind":"send","id":"missing"}
+""")?)
+    assert affected_text(base, target_gone) == "[\"b1\",\"t1\",\"premaster\",\"master\"]"
+    let direct = set_row_field(base.clone(), "automation", "a1", "target", jp("""
+{"id":"t2"}
+""")?)
+    assert affected_text(base, direct) == "[\"b1\",\"t2\",\"t1\",\"premaster\",\"master\"]"
+    let direct_moved = set_row_field(direct.clone(), "automation", "a1", "target", jp("""
+{"id":"t1"}
+""")?)
+    assert affected_text(direct, direct_moved) == "[\"t2\",\"t1\",\"premaster\",\"b1\",\"master\"]"
+    let no_auto = set_field(base, "automation", list_value([]))
+    assert affected_text(base, no_auto) == "[\"b1\",\"t1\",\"premaster\",\"master\"]"
+    let empty_owner = set_row_field(graph_base()?, "chains", "c1", "owner", .Str { value: "" })
+    let empty_dev = set_row_field(empty_owner, "devices", "d1", "name", .Str { value: "D2" })
+    let empty_owner2 = set_row_field(graph_base()?, "chains", "c1", "owner", .Str { value: "" })
+    assert affected_text(empty_owner2, empty_dev) == "[]"
+}

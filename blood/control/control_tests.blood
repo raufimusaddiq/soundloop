@@ -1,0 +1,625 @@
+namespace control
+
+priv fn must<T>(move result: Result<T, str>) -> T {
+    match result {
+        .Ok(value) => value
+        .Err(_) => assert false
+    }
+}
+
+priv fn test_cmd_key(cmd: WorkerCommand) -> u16 {
+    match cmd {
+        .Play { .. } => 0
+        .Pause => 1
+        .Stop => 2
+        .Seek { .. } => 3
+        .Loop { .. } => 4
+        .Revision { .. } => 5
+    }
+}
+
+priv fn opt_str_matches(value: Option<str>, expected: str) -> bool {
+    match value {
+        .Some(text) => text == expected
+        .None => false
+    }
+}
+
+priv fn check_invariants(s: TransportStatus) {
+    assert s.state == .Stopped || s.state == .Playing || s.state == .Paused
+    if s.duration_ticks is .Some(d) {
+        assert s.playhead_tick <= d
+    }
+    if s.r#loop is .Some(r#region) {
+        assert r#region.end > r#region.start && r#region.start >= 0
+    }
+    assert s.pending_commands <= 6
+}
+
+test "native-transport-state-transitions-and-commands" {
+    let t = must(Transport.new(TransportOptions.default()))
+    let s0 = t.status()
+    assert s0.state == .Stopped && s0.playhead_tick == 0
+    assert s0.revision is .None && s0.pending_revision is .None && s0.r#loop is .None && s0.duration_ticks is .None
+    assert s0.loops == 0 && s0.sample_rate == 48000 && s0.buffer_size == 512 && s0.underruns == 0 && s0.pending_commands == 0
+    check_invariants(s0)
+
+    assert !t.pause()
+    assert t.play()
+    assert !t.play()
+    let s1 = t.status()
+    assert s1.state == .Playing && s1.pending_commands == 1
+    let d1 = t.drain()
+    assert d1.len() == 1
+    match d1[0] {
+        .Play { tick } => assert tick == 0
+        _ => assert false
+    }
+    assert t.status().pending_commands == 0
+
+    assert t.pause()
+    assert !t.pause()
+    let s2 = t.status()
+    assert s2.state == .Paused
+    let d2 = t.drain()
+    assert d2.len() == 1
+    match d2[0] {
+        .Pause => ()
+        _ => assert false
+    }
+
+    assert t.play()
+    assert t.status().state == .Playing
+    t.stop()
+    let s3 = t.status()
+    assert s3.state == .Stopped && s3.playhead_tick == 0 && s3.pending_commands == 2
+    let d3 = t.drain()
+    assert d3.len() == 2
+    match d3[0] {
+        .Play { tick } => assert tick == 0
+        _ => assert false
+    }
+    match d3[1] {
+        .Stop => ()
+        _ => assert false
+    }
+
+    t.set_duration(.Some(12))
+    assert t.seek(12).is_ok()
+    assert t.status().playhead_tick == 12
+    let bad_seek = t.seek(13)
+    match bad_seek {
+        .Err(msg) => assert msg == "seek tick 13 exceeds duration 12"
+        .Ok(_) => assert false
+    }
+    assert t.status().state == .Stopped
+    assert t.play()
+    assert t.status().playhead_tick == 0
+    assert t.status().state == .Playing
+    t.stop()
+
+    assert t.seek(3).is_ok()
+    assert t.set_loop(4, 8).is_ok()
+    assert t.status().playhead_tick == 3
+    assert t.play()
+    assert t.seek(5).is_ok()
+    assert t.set_loop(2, 6).is_ok()
+    assert t.status().playhead_tick == 5
+    assert t.seek(9).is_ok()
+    assert t.set_loop(2, 6).is_ok()
+    assert t.status().playhead_tick == 2
+    assert t.status().r#loop is .Some(LoopRegion { start: 2, end: 6 })
+    let bad_loop = t.set_loop(5, 5)
+    match bad_loop {
+        .Err(msg) => assert msg == "loop end 5 must be after start 5"
+        .Ok(_) => assert false
+    }
+    let bad_loop2 = t.set_loop(7, 6)
+    match bad_loop2 {
+        .Err(msg) => assert msg == "loop end 6 must be after start 7"
+        .Ok(_) => assert false
+    }
+    t.stop()
+    assert t.status().playhead_tick == 2
+    t.clear_loop()
+    assert t.status().r#loop is .None
+    t.stop()
+    assert t.status().playhead_tick == 0
+
+    let _ = t.drain()
+    t.set_duration(.None)
+    t.set_revision("a")
+    let sr = t.status()
+    assert opt_str_matches(sr.revision, "a")
+    assert sr.pending_revision is .None
+    let dr = t.drain()
+    assert dr.len() == 1
+    match dr[0] {
+        .Revision { revision } => assert revision == "a"
+        _ => assert false
+    }
+    assert t.play()
+    let _ = t.drain()
+    t.set_revision("b")
+    let sp = t.status()
+    assert opt_str_matches(sp.revision, "a")
+    assert opt_str_matches(sp.pending_revision, "b")
+    assert sp.pending_commands == 0
+    t.advance(100)
+    let sp2 = t.status()
+    assert opt_str_matches(sp2.revision, "a")
+    assert opt_str_matches(sp2.pending_revision, "b")
+    assert sp2.playhead_tick == 100
+    t.advance(3740)
+    let sp3 = t.status()
+    assert sp3.playhead_tick == 3840
+    assert opt_str_matches(sp3.revision, "b")
+    assert sp3.pending_revision is .None
+    let dr2 = t.drain()
+    assert dr2.len() == 1
+    match dr2[0] {
+        .Revision { revision } => assert revision == "b"
+        _ => assert false
+    }
+    t.set_revision("c")
+    t.stop()
+    let sp4 = t.status()
+    assert opt_str_matches(sp4.revision, "c")
+    assert sp4.pending_revision is .None
+
+    t.note_underrun(3)
+    t.note_underrun(0)
+    t.note_underrun(2)
+    assert t.status().underruns == 5
+
+    let custom = TransportOptions {
+        sample_rate: 44100,
+        buffer_size: 256,
+        meter_map: [MeterPoint { at_tick: 0, numerator: 3, denominator: 4 }],
+    }
+    let c = must(Transport.new(custom))
+    assert c.status().sample_rate == 44100 && c.status().buffer_size == 256
+    c.align(100)
+    assert c.status().playhead_tick == 100
+    c.set_duration(.Some(50))
+    c.align(60)
+    assert c.status().playhead_tick == 60
+    assert c.play()
+    c.align(50)
+    assert c.status().state == .Stopped && c.status().playhead_tick == 50
+    assert c.drain().len() == 1
+}
+
+test "native-loop-wrap-and-duration-stop" {
+    let t = must(Transport.new(TransportOptions.default()))
+    t.set_duration(.Some(12))
+    assert t.set_loop(4, 8).is_ok()
+    assert t.play()
+    let _ = t.drain()
+    t.advance(0)
+    assert t.status().playhead_tick == 0 && t.status().loops == 0
+    t.advance(5)
+    assert t.status().playhead_tick == 5 && t.status().loops == 0 && t.status().state == .Playing
+    t.advance(7)
+    let s = t.status()
+    assert s.state == .Playing
+    assert s.playhead_tick == 4
+    assert s.loops == 2
+    t.advance(4)
+    let s2 = t.status()
+    assert s2.playhead_tick == 4 && s2.loops == 3
+    t.pause()
+    t.advance(3)
+    assert t.status().playhead_tick == 4 && t.status().loops == 3
+    t.play()
+    let _ = t.drain()
+    t.advance(10)
+    let s3 = t.status()
+    assert s3.playhead_tick == 6
+    assert s3.loops == 5
+
+    let d = must(Transport.new(TransportOptions.default()))
+    d.set_duration(.Some(12))
+    assert d.play()
+    let _ = d.drain()
+    d.advance(5)
+    assert d.status().playhead_tick == 5 && d.status().state == .Playing
+    d.advance(7)
+    let ds = d.status()
+    assert ds.state == .Stopped && ds.playhead_tick == 12 && ds.loops == 0
+    let dd = d.drain()
+    assert dd.len() == 1
+    match dd[0] {
+        .Stop => ()
+        _ => assert false
+    }
+    d.advance(5)
+    assert d.status().playhead_tick == 12 && d.status().state == .Stopped
+
+    let p = must(Transport.new(TransportOptions.default()))
+    p.set_duration(.Some(8))
+    assert p.set_loop(4, 6).is_ok()
+    assert p.play()
+    assert p.seek(4).is_ok()
+    let _ = p.drain()
+    p.advance(3)
+    let ps = p.status()
+    assert ps.state == .Playing && ps.playhead_tick == 5 && ps.loops == 1
+
+    let r = must(Transport.new(TransportOptions.default()))
+    assert r.play()
+    let _ = r.drain()
+    r.set_revision("next")
+    r.advance(3840)
+    let rs = r.status()
+    assert opt_str_matches(rs.revision, "next")
+    assert rs.pending_revision is .None
+    let rd = r.drain()
+    assert rd.len() == 1
+    match rd[0] {
+        .Revision { revision } => assert revision == "next"
+        _ => assert false
+    }
+    r.align(7680)
+    assert r.status().playhead_tick == 7680
+}
+
+test "native-meter-grid-validation-and-bars" {
+    let default_grid = MeterGrid.default()
+    assert default_grid.bar_start_tick(1).ok().unwrap_or(999) == 0
+    assert default_grid.bar_start_tick(2).ok().unwrap_or(999) == 3840
+    assert default_grid.bar_at_tick(0).ok().unwrap_or(999) == 1
+    assert default_grid.bar_at_tick(3839).ok().unwrap_or(999) == 1
+    assert default_grid.bar_at_tick(3840).ok().unwrap_or(999) == 2
+    match default_grid.bar_start_tick(0) {
+        .Err(msg) => assert msg == "bar must be an integer in 1..268435455"
+        .Ok(_) => assert false
+    }
+    match default_grid.bar_at_tick(268435456) {
+        .Err(msg) => assert msg == "tick must be an integer in 0..268435455"
+        .Ok(_) => assert false
+    }
+
+    let three_four = must(MeterGrid.from_map([MeterPoint { at_tick: 0, numerator: 3, denominator: 4 }]))
+    assert three_four.bar_start_tick(1).ok().unwrap_or(999) == 0
+    assert three_four.bar_start_tick(2).ok().unwrap_or(999) == 2880
+    assert three_four.bar_start_tick(3).ok().unwrap_or(999) == 5760
+    assert three_four.bar_at_tick(2879).ok().unwrap_or(999) == 1
+    assert three_four.bar_at_tick(2880).ok().unwrap_or(999) == 2
+    assert three_four.bar_at_tick(5759).ok().unwrap_or(999) == 2
+    assert three_four.bar_at_tick(5760).ok().unwrap_or(999) == 3
+
+    let mixed = must(MeterGrid.from_map([
+        MeterPoint { at_tick: 0, numerator: 3, denominator: 4 },
+        MeterPoint { at_tick: 5760, numerator: 4, denominator: 4 },
+    ]))
+    assert mixed.bar_start_tick(3).ok().unwrap_or(999) == 5760
+    assert mixed.bar_start_tick(4).ok().unwrap_or(999) == 9600
+    assert mixed.bar_at_tick(9599).ok().unwrap_or(999) == 3
+    assert mixed.bar_at_tick(9600).ok().unwrap_or(999) == 4
+
+    let implicit = must(MeterGrid.from_map([MeterPoint { at_tick: 3840, numerator: 3, denominator: 4 }]))
+    assert implicit.bar_start_tick(2).ok().unwrap_or(999) == 3840
+    assert implicit.bar_start_tick(3).ok().unwrap_or(999) == 6720
+
+    let bad = MeterGrid.from_map([MeterPoint { at_tick: 960, numerator: 4, denominator: 4 }])
+    match bad {
+        .Err(msg) => {
+            assert msg.starts_with("METER_NOT_ON_BAR_LINE: ")
+            assert msg.contains("meterMap[0] atTick 960 is mid-bar")
+            assert msg.contains("bar 1 of the default 4/4 before the first point")
+            assert msg.contains("spans ticks 0..3840 (3840 ticks per bar)")
+            assert msg.contains("nearest valid atTick is 0 (start of bar 1)")
+            assert msg.contains("neighbouring bar line is 3840")
+        },
+        .Ok(_) => assert false
+    }
+    let bad_near = MeterGrid.from_map([MeterPoint { at_tick: 2880, numerator: 4, denominator: 4 }])
+    match bad_near {
+        .Err(msg) => {
+            assert msg.starts_with("METER_NOT_ON_BAR_LINE: ")
+            assert msg.contains("nearest valid atTick is 3840 (start of bar 2)")
+            assert msg.contains("neighbouring bar line is 0")
+        },
+        .Ok(_) => assert false
+    }
+
+    let bad_section = MeterGrid.from_map([
+        MeterPoint { at_tick: 0, numerator: 3, denominator: 4 },
+        MeterPoint { at_tick: 5760, numerator: 4, denominator: 4 },
+        MeterPoint { at_tick: 7000, numerator: 4, denominator: 4 },
+    ])
+    match bad_section {
+        .Err(msg) => {
+            assert msg.starts_with("METER_NOT_ON_BAR_LINE: ")
+            assert msg.contains("meterMap[2] atTick 7000 is mid-bar")
+            assert msg.contains("bar 3 of the 4/4 section that starts at tick 5760")
+            assert msg.contains("spans ticks 5760..9600 (3840 ticks per bar)")
+        },
+        .Ok(_) => assert false
+    }
+
+    let bad_den = MeterGrid.from_map([MeterPoint { at_tick: 0, numerator: 4, denominator: 3 }])
+    match bad_den {
+        .Err(msg) => assert msg == "meterMap denominator must be a power of two, got 3"
+        .Ok(_) => assert false
+    }
+    let bad_den_high = MeterGrid.from_map([MeterPoint { at_tick: 0, numerator: 4, denominator: 64 }])
+    match bad_den_high {
+        .Err(msg) => assert msg == "meterMap denominator must be an integer in 1..32"
+        .Ok(_) => assert false
+    }
+    let bad_num = MeterGrid.from_map([MeterPoint { at_tick: 0, numerator: 0, denominator: 4 }])
+    match bad_num {
+        .Err(msg) => assert msg == "meterMap numerator must be an integer in 1..32"
+        .Ok(_) => assert false
+    }
+    let bad_order = MeterGrid.from_map([
+        MeterPoint { at_tick: 0, numerator: 4, denominator: 4 },
+        MeterPoint { at_tick: 0, numerator: 3, denominator: 4 },
+    ])
+    match bad_order {
+        .Err(msg) => assert msg == "meterMap atTick must increase"
+        .Ok(_) => assert false
+    }
+    let bad_tick = MeterGrid.from_map([MeterPoint { at_tick: 268435456, numerator: 4, denominator: 4 }])
+    match bad_tick {
+        .Err(msg) => assert msg == "meterMap atTick must be an integer in 0..268435455"
+        .Ok(_) => assert false
+    }
+
+    let bad_transport = Transport.new(TransportOptions {
+        sample_rate: 48000,
+        buffer_size: 512,
+        meter_map: [MeterPoint { at_tick: 960, numerator: 4, denominator: 4 }],
+    })
+    match bad_transport {
+        .Err(msg) => assert msg.starts_with("METER_NOT_ON_BAR_LINE: ")
+        .Ok(_) => assert false
+    }
+
+    let t = must(Transport.new(TransportOptions {
+        sample_rate: 48000,
+        buffer_size: 512,
+        meter_map: [MeterPoint { at_tick: 0, numerator: 3, denominator: 4 }],
+    }))
+    assert t.play()
+    t.set_revision("rev")
+    let _ = t.drain()
+    t.advance(2880)
+    let s = t.status()
+    assert opt_str_matches(s.revision, "rev")
+    assert s.pending_revision is .None
+    assert s.playhead_tick == 2880
+}
+
+test "native-swap-grid-and-quantize-failure" {
+    let four_four = swap_grid(200000, [0, 96000, 192000, 288000])
+    assert four_four.quantum == .Bar
+    assert four_four.bar_frames == 96000.0
+    assert four_four.bars == 2
+
+    let three_four = swap_grid(150000, [0, 72000, 144000, 216000])
+    assert three_four.quantum == .Bar
+    assert three_four.bar_frames == 72000.0
+    assert three_four.bars == 2
+
+    let snap_bar = swap_grid(150000, [0, 70000, 140000, 210000])
+    assert snap_bar.quantum == .Bar
+    assert snap_bar.bar_frames == 70000.0
+    assert snap_bar.bars == 2
+
+    let uneven = swap_grid(150000, [0, 72000, 145500, 220000])
+    assert uneven.quantum == .Loop
+    assert uneven.bar_frames == 150000.0
+    assert uneven.bars == 1
+
+    let tiny = swap_grid(500, [0, 100000])
+    assert tiny.quantum == .Bar
+    assert tiny.bars == 1
+    assert tiny.bar_frames == 100000.0
+
+    let zero = swap_grid(0, [0])
+    assert zero.quantum == .Loop
+    assert zero.bar_frames == 1.0 && zero.bars == 1
+
+    let empty = swap_grid(500, [])
+    assert empty.quantum == .Loop
+    assert empty.bar_frames == 500.0 && empty.bars == 1
+
+    let refused = schedule_swap(true, true, .Some(.Loop), false)
+    match refused {
+        .Err(msg) => assert msg == "TRANSPORT_SWAP_UNQUANTIZABLE: Bars in this window have unequal lengths (tempoMap/meterMap change), so the monitor can only swap on a loop wrap, and no loop is set"
+        .Ok(_) => assert false
+    }
+    let loop_ok = schedule_swap(true, true, .Some(.Loop), true)
+    match loop_ok {
+        .Ok(schedule) => assert schedule == .AtLoop
+        .Err(_) => assert false
+    }
+    let bar_ok = schedule_swap(true, true, .Some(.Bar), false)
+    match bar_ok {
+        .Ok(schedule) => assert schedule == .AtBar
+        .Err(_) => assert false
+    }
+    let unquantized = schedule_swap(false, true, .Some(.Loop), false)
+    match unquantized {
+        .Ok(schedule) => assert schedule == .Immediate
+        .Err(_) => assert false
+    }
+    let stopped = schedule_swap(true, false, .Some(.Loop), false)
+    match stopped {
+        .Ok(schedule) => assert schedule == .Immediate
+        .Err(_) => assert false
+    }
+
+    let t = must(Transport.new(TransportOptions.default()))
+    let s_stop = t.swap_schedule(.Some(.Loop), true)
+    match s_stop {
+        .Ok(schedule) => assert schedule == .Immediate
+        .Err(_) => assert false
+    }
+    assert t.play()
+    let s_play = t.swap_schedule(.Some(.Loop), true)
+    match s_play {
+        .Err(msg) => assert msg.starts_with("TRANSPORT_SWAP_UNQUANTIZABLE: ")
+        .Ok(_) => assert false
+    }
+    let s_bar = t.swap_schedule(.Some(.Bar), true)
+    match s_bar {
+        .Ok(schedule) => assert schedule == .AtBar
+        .Err(_) => assert false
+    }
+    assert t.set_loop(2, 4).is_ok()
+    let s_loop = t.swap_schedule(.Some(.Loop), true)
+    match s_loop {
+        .Ok(schedule) => assert schedule == .AtLoop
+        .Err(_) => assert false
+    }
+    assert t.pause()
+    let s_paused = t.swap_schedule(.Some(.Loop), true)
+    match s_paused {
+        .Ok(schedule) => assert schedule == .Immediate
+        .Err(_) => assert false
+    }
+    assert t.play()
+    t.clear_loop()
+    let s_cleared = t.swap_schedule(.Some(.Loop), true)
+    match s_cleared {
+        .Err(msg) => assert msg.starts_with("TRANSPORT_SWAP_UNQUANTIZABLE: ")
+        .Ok(_) => assert false
+    }
+}
+
+@overflow(wrap)
+priv fn lcg(seed: u64) -> u64 {
+    seed * 6364136223846793005 + 1442695040888963407
+}
+
+priv fn check_advance_reply(before: TransportStatus, after: TransportStatus, ticks: u64) {
+    if before.state != .Playing || ticks == 0 {
+        assert after.playhead_tick == before.playhead_tick && after.state == before.state && after.loops == before.loops
+    } else {
+        let inside = match before.r#loop {
+            .Some(r#region) => before.playhead_tick >= r#region.start && before.playhead_tick < r#region.end,
+            .None => false,
+        }
+        if inside {
+            let r#region = match before.r#loop {
+                .Some(r) => r,
+                .None => LoopRegion { start: 0, end: 1 },
+            }
+            assert after.state == .Playing
+            assert after.playhead_tick >= r#region.start && after.playhead_tick < r#region.end
+            assert after.loops >= before.loops
+        }
+        let no_loop = before.r#loop is .None
+        if no_loop {
+            match before.duration_ticks {
+                .Some(d) => {
+                    if before.playhead_tick + ticks >= d {
+                        assert after.state == .Stopped
+                        assert after.playhead_tick == d
+                    }
+                },
+                .None => ()
+            }
+        }
+    }
+}
+
+test "native-transport-model-transitions-from-tear" {
+    let seed: u64 = 0x5eed_1234
+    for round in 0..120 {
+        let t = must(Transport.new(TransportOptions.default()))
+        t.set_duration(.Some(12))
+        for step in 0..10 {
+            seed = lcg(seed)
+            let action = seed % 4
+            let before = t.status()
+            if action == 0 {
+                seed = lcg(seed)
+                let cmd = seed % 4
+                if cmd == 0 {
+                    let result = t.play()
+                    let after = t.status()
+                    assert result == (before.state != .Playing)
+                    assert after.state == .Playing
+                    match before.duration_ticks {
+                        .Some(d) => {
+                            if before.state != .Playing && before.playhead_tick >= d {
+                                assert after.playhead_tick == 0
+                            }
+                        },
+                        .None => ()
+                    }
+                } else if cmd == 1 {
+                    let result = t.pause()
+                    let after = t.status()
+                    assert result == (before.state == .Playing)
+                    if before.state == .Playing {
+                        assert after.state == .Paused
+                    } else {
+                        assert after.state == before.state
+                    }
+                } else if cmd == 2 {
+                    t.stop()
+                    let after = t.status()
+                    assert after.state == .Stopped
+                    let expected = match before.r#loop {
+                        .Some(r#region) => r#region.start,
+                        .None => 0,
+                    }
+                    assert after.playhead_tick == expected
+                } else {
+                    let commands = t.drain()
+                    let after = t.status()
+                    assert after.pending_commands == 0
+                    let seen: u16 = 0
+                    for c in move commands {
+                        let bit: u16 = 1 << test_cmd_key(c)
+                        assert seen & bit == 0
+                        seen |= bit
+                    }
+                }
+            } else if action == 1 {
+                seed = lcg(seed)
+                let tick = seed % 13
+                assert t.seek(tick).is_ok()
+                let after = t.status()
+                assert after.playhead_tick == tick
+                assert after.state == before.state
+            } else if action == 2 {
+                seed = lcg(seed)
+                if seed % 5 == 0 {
+                    t.clear_loop()
+                    assert t.status().r#loop is .None
+                } else {
+                    seed = lcg(seed)
+                    let start = seed % 6
+                    seed = lcg(seed)
+                    let length = (seed % 6) + 1
+                    let end = start + length
+                    assert t.set_loop(start, end).is_ok()
+                    let after = t.status()
+                    match after.r#loop {
+                        .Some(r#region) => assert r#region.start == start && r#region.end == end
+                        .None => assert false
+                    }
+                    if before.state != .Stopped && (before.playhead_tick < start || before.playhead_tick >= end) {
+                        assert after.playhead_tick == start
+                    }
+                }
+            } else {
+                seed = lcg(seed)
+                let ticks = seed % 11
+                t.advance(ticks)
+                let after = t.status()
+                check_advance_reply(before, after, ticks)
+            }
+            let snapshot = t.status()
+            check_invariants(snapshot)
+            assert snapshot.playhead_tick >= 0 && snapshot.loops >= 0
+        }
+    }
+}

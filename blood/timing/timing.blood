@@ -1,0 +1,737 @@
+namespace timing
+
+pub const PPQ: u64 = 960
+pub const MAX_TICK: u64 = 0x0fff_ffff
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+pub const MIN_BPM: u64 = 30
+pub const MAX_BPM: u64 = 300
+pub const MIN_RATE: u64 = 1
+pub const MAX_RATE: u64 = 384_000
+pub const MAX_TEMPO_POINTS: u64 = 1024
+pub const MAX_METER_POINTS: u64 = 1024
+pub const MAX_BAR_START_FRAMES: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum TempoCurve {
+    Step,
+    Linear,
+}
+
+@derive(Copy)
+pub struct TempoPoint {
+    pub at_tick: u64,
+    pub bpm: u64,
+    pub curve: Option<TempoCurve>,
+}
+
+@derive(Copy)
+pub struct MeterPoint {
+    pub at_tick: u64,
+    pub numerator: u64,
+    pub denominator: u64,
+}
+
+@derive(Copy)
+priv struct MeterRun {
+    at_tick: u64,
+    numerator: u64,
+    denominator: u64,
+    ticks_per_bar: u64,
+    start_bar: u64,
+}
+
+@derive(Copy)
+pub struct BarFrames {
+    pub from_tick: u64,
+    pub until_tick: u64,
+    pub from_frame: u64,
+    pub until_frame: u64,
+}
+
+pub struct Timing {
+    priv bpm: u64,
+    priv tempos: Vec<TempoPoint>,
+    priv meters: Vec<MeterRun>,
+    priv has_tempo_map: bool,
+    priv has_meter_map: bool,
+}
+
+priv enum Fail {
+    Msg { text: str },
+}
+
+pub fn validate_tick(tick: u64) -> Result<(), str> {
+    if tick > MAX_TICK { .Err("tick must be an integer in 0..268435455") } else { .Ok(()) }
+}
+
+pub fn validate_bpm(bpm: u64) -> Result<(), str> {
+    if bpm < MIN_BPM || bpm > MAX_BPM { .Err("bpm must be an integer in 30..300") } else { .Ok(()) }
+}
+
+pub fn validate_rate(rate: u64) -> Result<(), str> {
+    if rate < MIN_RATE || rate > MAX_RATE { .Err("sampleRate must be an integer in 1..384000") } else { .Ok(()) }
+}
+
+pub fn validate_frame(frame: u64) -> Result<(), str> {
+    if frame > MAX_SAFE_INTEGER { .Err("frame must be an integer in 0..9007199254740991") } else { .Ok(()) }
+}
+
+pub fn validate_bar(bar: u64) -> Result<(), str> {
+    if bar < 1 || bar > MAX_TICK { .Err("bar must be an integer in 1..268435455") } else { .Ok(()) }
+}
+
+pub fn validate(score: std.json.Value) -> Result<(), str> {
+    match parse(score) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn parse(score: std.json.Value) -> Result<Timing, str> {
+    try {
+        .Ok(parse_impl(score)?)
+    } catch {
+        Fail.Msg { text } => .Err(text),
+    }
+}
+
+pub fn tick_to_frame(tick: u64, bpm: u64, rate: u64) -> u64 requires tick <= MAX_TICK && bpm >= MIN_BPM && bpm <= MAX_BPM && rate >= MIN_RATE && rate <= MAX_RATE {
+    let frames: f64 = (tick.to_f64() * 60.0 * rate.to_f64()) / (960.0 * bpm.to_f64())
+    std.f64.round(frames).to_u64()
+}
+
+pub fn Timing.constant(bpm: u64) -> Timing requires bpm >= MIN_BPM && bpm <= MAX_BPM {
+    let tempos: Vec<TempoPoint> = []
+    tempos.push(TempoPoint { at_tick: 0, bpm, curve: .None })
+    let meters: Vec<MeterRun> = []
+    meters.push(MeterRun { at_tick: 0, numerator: 4, denominator: 4, ticks_per_bar: 3840, start_bar: 1 })
+    Timing { bpm, tempos, meters, has_tempo_map: false, has_meter_map: false }
+}
+
+pub fn tempo_segments(t: Timing) -> Vec<TempoPoint> {
+    let out: Vec<TempoPoint> = []
+    for i in 0..t.tempos.len() {
+        let p = t.tempos[i]
+        out.push(TempoPoint { at_tick: p.at_tick, bpm: p.bpm, curve: p.curve })
+    }
+    out
+}
+
+pub fn meter_segments(t: Timing) -> Vec<MeterPoint> {
+    let out: Vec<MeterPoint> = []
+    for i in 0..t.meters.len() {
+        let r = t.meters[i]
+        out.push(MeterPoint { at_tick: r.at_tick, numerator: r.numerator, denominator: r.denominator })
+    }
+    out
+}
+
+pub fn meter_ticks_per_bar(m: MeterPoint) -> f64 {
+    (m.numerator.to_f64() * 4.0 * 960.0) / m.denominator.to_f64()
+}
+
+pub fn meter_at_tick(t: Timing, tick: u64) -> MeterPoint requires tick <= MAX_TICK {
+    let r = meter_run_at(t.meters, true, tick)
+    MeterPoint { at_tick: r.at_tick, numerator: r.numerator, denominator: r.denominator }
+}
+
+pub fn frame_at(t: Timing, tick: u64, rate: u64) -> u64 requires tick <= MAX_TICK && rate >= MIN_RATE && rate <= MAX_RATE {
+    let frames = cumulative_frames(tick, t.tempos, rate)
+    std.f64.round(frames).to_u64()
+}
+
+pub fn tick_at(t: Timing, frame: u64, rate: u64) -> u64 requires frame <= MAX_SAFE_INTEGER && rate >= MIN_RATE && rate <= MAX_RATE {
+    let segs = t.tempos
+    let n = segs.len()
+    let frame_f = frame.to_f64()
+    let rate_f = rate.to_f64()
+    loop (i: u64 = 0, start_frames: f64 = 0.0) {
+        let seg = segs[i]
+        let has_next = i + 1 < n
+        let next = if has_next { segs[i + 1] } else { seg }
+        let seg_len: f64 = if has_next { (next.at_tick - seg.at_tick).to_f64() } else { std.f64.INFINITY }
+        let full: f64 = if has_next {
+            segment_frames(seg_len, seg_len, seg.bpm.to_f64(), .Some(next.bpm.to_f64()), seg.curve, rate_f)
+        } else {
+            std.f64.INFINITY
+        }
+        if frame_f < start_frames + full || i + 1 == n {
+            let within: f64 = if frame_f > start_frames { frame_f - start_frames } else { 0.0 }
+            let seg_bpm = seg.bpm.to_f64()
+            let next_bpm = next.bpm.to_f64()
+            let tau: f64 = if is_linear(seg.curve) && has_next && next.bpm != seg.bpm && seg_len > 0.0 {
+                let integral = (within / rate_f) * (960.0 / 60.0)
+                let bpm_at = seg_bpm * std.f64.exp((integral * (next_bpm - seg_bpm)) / seg_len)
+                (seg_len * (bpm_at - seg_bpm)) / (next_bpm - seg_bpm)
+            } else {
+                within / frames_per_tick(seg_bpm, rate_f)
+            }
+            break seg.at_tick + std.f64.round(tau).to_u64()
+        }
+        continue(i + 1, start_frames + full)
+    }
+}
+
+pub fn bar_start(t: Timing, bar: u64) -> u64 requires bar >= 1 && bar <= MAX_TICK {
+    let r = meter_run_at(t.meters, false, bar)
+    r.at_tick + (bar - r.start_bar) * r.ticks_per_bar
+}
+
+pub fn bar_at(t: Timing, tick: u64) -> u64 requires tick <= MAX_TICK {
+    let r = meter_run_at(t.meters, true, tick)
+    r.start_bar + (tick - r.at_tick) / r.ticks_per_bar
+}
+
+pub fn bpm_at(t: Timing, tick: u64) -> f64 requires tick <= MAX_TICK {
+    let segs = t.tempos
+    let n = segs.len()
+    let found: u64 = loop (i: u64 = 0) {
+        if i + 1 < n && segs[i + 1].at_tick <= tick { continue(i + 1) }
+        break i
+    }
+    let seg = segs[found]
+    if is_linear(seg.curve) && found + 1 < n && segs[found + 1].at_tick > seg.at_tick {
+        let next = segs[found + 1]
+        let tick_d = (tick - seg.at_tick).to_f64()
+        let span_d = (next.at_tick - seg.at_tick).to_f64()
+        seg.bpm.to_f64() + (next.bpm.to_f64() - seg.bpm.to_f64()) * (tick_d / span_d)
+    } else {
+        seg.bpm.to_f64()
+    }
+}
+
+pub fn seconds_at(t: Timing, tick: u64) -> f64 requires tick <= MAX_TICK {
+    let segs = t.tempos
+    let n = segs.len()
+    loop (i: u64 = 0, seconds: f64 = 0.0) {
+        let seg = segs[i]
+        let has_next = i + 1 < n
+        let next = if has_next { segs[i + 1] } else { seg }
+        if has_next && tick > next.at_tick {
+            let len = (next.at_tick - seg.at_tick).to_f64()
+            let b0 = seg.bpm.to_f64()
+            let b1 = next.bpm.to_f64()
+            let amount = if is_linear(seg.curve) && next.bpm != seg.bpm {
+                (60.0 / 960.0) * ((len / (b1 - b0)) * std.f64.ln(b1 / b0))
+            } else {
+                (60.0 / 960.0) * (len / b0)
+            }
+            continue(i + 1, seconds + amount)
+        }
+        let span = if tick > seg.at_tick { (tick - seg.at_tick).to_f64() } else { 0.0 }
+        let b0 = seg.bpm.to_f64()
+        let b1 = next.bpm.to_f64()
+        let amount = if is_linear(seg.curve) && has_next && next.bpm != seg.bpm {
+            let span_ticks = (next.at_tick - seg.at_tick).to_f64()
+            let bpm_at = b0 + (b1 - b0) * (span / span_ticks)
+            ((60.0 / 960.0) * (span_ticks / (b1 - b0))) * std.f64.ln(bpm_at / b0)
+        } else {
+            (60.0 / 960.0) * (span / b0)
+        }
+        break seconds + amount
+    }
+}
+
+pub fn bar_to_frame(t: Timing, bar: u64, rate: u64) -> u64 requires bar >= 1 && bar <= MAX_TICK && rate >= MIN_RATE && rate <= MAX_RATE {
+    frame_at(t, bar_start(t, bar), rate)
+}
+
+pub fn bar_frames(t: Timing, from_bar: u64, until_bar: u64, rate: u64) -> Result<BarFrames, str> {
+    if from_bar < 1 || from_bar > MAX_TICK {
+        return .Err("fromBar must be an integer in 1..268435455")
+    }
+    if until_bar < 1 || until_bar > MAX_TICK {
+        return .Err("untilBar must be an integer in 1..268435455")
+    }
+    if until_bar <= from_bar {
+        return .Err("untilBar ${until_bar} must be after fromBar ${from_bar}")
+    }
+    if rate < MIN_RATE || rate > MAX_RATE {
+        return .Err("sampleRate must be an integer in 1..384000")
+    }
+    let from_tick = bar_start(t, from_bar)
+    let until_tick = bar_start(t, until_bar)
+    .Ok(BarFrames {
+        from_tick,
+        until_tick,
+        from_frame: frame_at(t, from_tick, rate),
+        until_frame: frame_at(t, until_tick, rate),
+    })
+}
+
+pub fn bar_start_frames(t: Timing, rate: u64, total_frames: u64) -> Option<Vec<u64>> requires rate >= MIN_RATE && rate <= MAX_RATE {
+    if !t.has_tempo_map && !t.has_meter_map { return .None }
+    let out: Vec<u64> = []
+    loop (bar: u64 = 1) {
+        let f = frame_at(t, bar_start(t, bar), rate)
+        out.push(f)
+        if f < total_frames && out.len() < MAX_BAR_START_FRAMES {
+            continue(bar + 1)
+        }
+        break
+    }
+    return .Some(out)
+}
+
+pub fn bar_start_at_or_after(t: Timing, frame: u64, rate: u64) -> u64 requires frame <= MAX_SAFE_INTEGER && rate >= MIN_RATE && rate <= MAX_RATE {
+    if frame == 0 { return 0 }
+    let tick = tick_at(t, frame, rate)
+    let clamped = if tick < MAX_TICK { tick } else { MAX_TICK }
+    let first_bar = bar_at(t, clamped)
+    loop (bar: u64 = first_bar) {
+        let at = bar_to_frame(t, bar, rate)
+        if at >= frame { break at }
+        continue(bar + 1)
+    }
+}
+
+pub fn tempo_at_frame(t: Timing, frame: u64, rate: u64) -> f64 requires frame <= MAX_SAFE_INTEGER && rate >= MIN_RATE && rate <= MAX_RATE {
+    let segs = t.tempos
+    let n = segs.len()
+    if n == 1 { return segs[0].bpm.to_f64() }
+    let rate_f = rate.to_f64()
+    let grid: Vec<FrameRow> = []
+    loop (i: u64 = 0, start: f64 = 0.0) {
+        if i >= n { break }
+        let p = segs[i]
+        let has_next = i + 1 < n
+        let next = if has_next { segs[i + 1] } else { p }
+        let length = if has_next { (next.at_tick - p.at_tick).to_f64() } else { 0.0 }
+        let slope: f64 = if has_next && is_linear(p.curve) {
+            ((next.bpm.to_f64() - p.bpm.to_f64()) * 960.0) / (60.0 * rate_f * length)
+        } else { 0.0 }
+        grid.push(FrameRow { frame: std.f64.round(start).to_u64(), start, bpm: p.bpm.to_f64(), slope })
+        let next_start = if has_next {
+            start + segment_frames(length, length, p.bpm.to_f64(), .Some(next.bpm.to_f64()), p.curve, rate_f)
+        } else { start }
+        continue(i + 1, next_start)
+    }
+    let frame_f = frame.to_f64()
+    let idx: u64 = loop (i: u64 = 0) {
+        if i + 1 < n && frame >= grid[i + 1].frame { continue(i + 1) }
+        break i
+    }
+    let p = grid[idx]
+    if p.slope != 0.0 {
+        let delta = if frame_f > p.start { frame_f - p.start } else { 0.0 }
+        p.bpm * std.f64.exp(delta * p.slope)
+    } else {
+        p.bpm
+    }
+}
+
+pub fn timing_key(t: Timing) -> str {
+    let out: str = "[["
+    for i in 0..t.tempos.len() {
+        if i > 0 { out.push(",") }
+        let p = t.tempos[i]
+        out.push("{\"atTick\":")
+        out.push("${p.at_tick}")
+        out.push(",\"bpm\":")
+        out.push("${p.bpm}")
+        match p.curve {
+            .Some(c) => {
+                out.push(",\"curve\":")
+                if c is TempoCurve.Linear { out.push("\"linear\"") } else { out.push("\"step\"") }
+            }
+            .None => {}
+        }
+        out.push("}")
+    }
+    out.push("],[")
+    for i in 0..t.meters.len() {
+        if i > 0 { out.push(",") }
+        let r = t.meters[i]
+        out.push("{\"atTick\":")
+        out.push("${r.at_tick}")
+        out.push(",\"numerator\":")
+        out.push("${r.numerator}")
+        out.push(",\"denominator\":")
+        out.push("${r.denominator}")
+        out.push("}")
+    }
+    out.push("]]")
+    out
+}
+
+@derive(Copy)
+priv struct FrameRow {
+    frame: u64,
+    start: f64,
+    bpm: f64,
+    slope: f64,
+}
+
+priv fn is_linear(c: Option<TempoCurve>) -> bool {
+    match c {
+        .Some(v) => v is TempoCurve.Linear,
+        .None => false,
+    }
+}
+
+priv fn frames_per_tick(bpm_f: f64, rate_f: f64) -> f64 {
+    (60.0 * rate_f) / (960.0 * bpm_f)
+}
+
+priv fn segment_frames(span: f64, seg_len: f64, b0: f64, b1: Option<f64>, curve: Option<TempoCurve>, rate_f: f64) -> f64 {
+    if !is_linear(curve) { return span * frames_per_tick(b0, rate_f) }
+    let end: f64 = match b1 {
+        .Some(v) => v,
+        .None => return span * frames_per_tick(b0, rate_f),
+    }
+    if seg_len <= 0.0 || span <= 0.0 { return span * frames_per_tick(b0, rate_f) }
+    if end == b0 { return span * frames_per_tick(b0, rate_f) }
+    let bpm_at = b0 + (end - b0) * (span / seg_len)
+    ((rate_f * (60.0 / 960.0)) * (seg_len / (end - b0))) * std.f64.ln(bpm_at / b0)
+}
+
+priv fn cumulative_frames(tick: u64, segs: Vec<TempoPoint>, rate: u64) -> f64 {
+    let n = segs.len()
+    let rate_f = rate.to_f64()
+    loop (i: u64 = 0, frames: f64 = 0.0) {
+        let seg = segs[i]
+        let has_next = i + 1 < n
+        let next = if has_next { segs[i + 1] } else { seg }
+        if !has_next || tick <= next.at_tick {
+            let len: f64 = if has_next {
+                (next.at_tick - seg.at_tick).to_f64()
+            } else {
+                if tick > seg.at_tick { (tick - seg.at_tick).to_f64() } else { 0.0 }
+            }
+            let span: f64 = if tick > seg.at_tick { (tick - seg.at_tick).to_f64() } else { 0.0 }
+            let b1: Option<f64> = if has_next { .Some(next.bpm.to_f64()) } else { .None }
+            break frames + segment_frames(span, len, seg.bpm.to_f64(), b1, seg.curve, rate_f)
+        }
+        let full_len = (next.at_tick - seg.at_tick).to_f64()
+        let piece = segment_frames(full_len, full_len, seg.bpm.to_f64(), .Some(next.bpm.to_f64()), seg.curve, rate_f)
+        continue(i + 1, frames + piece)
+    }
+}
+
+priv fn meter_run_at(grid: Vec<MeterRun>, by_tick: bool, value: u64) -> MeterRun {
+    loop (lo: u64 = 0, hi: u64 = grid.len() - 1) {
+        if lo >= hi { break grid[lo] }
+        let mid = (lo + hi + 1) >> 1
+        let key = if by_tick { grid[mid].at_tick } else { grid[mid].start_bar }
+        if key <= value { continue(mid, hi) } else { continue(lo, mid - 1) }
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn json_quote(s: str) -> str {
+    std.json.encode<std.json.Value>(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn json_value(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(v)
+}
+
+priv fn join_allowed(allowed: [str]) -> str {
+    let out: str = ""
+    for i in 0..allowed.len() {
+        if i > 0 { out.push(", ") }
+        out.push(allowed[i])
+    }
+    out
+}
+
+priv fn closest(name: str, options: [str]) -> Option<str> {
+    if name.len() > 128 { return .None }
+    let a: str = name.lower()
+    let a_len = a.len()
+    let mut_best: Option<str> = .None
+    let mut_best_d: u64 = std.u64.MAX
+    for oi in 0..options.len() {
+        let original = options[oi]
+        if original.len() > 128 { continue }
+        let b: str = original.lower()
+        let b_len = b.len()
+        let dp: Vec<u64> = []
+        for j in 0..b_len + 1 { dp.push(j) }
+        for i in 1..a_len + 1 {
+            let mut_prev: u64 = dp[0]
+            dp[0] = i
+            for j in 1..b_len + 1 {
+                let tmp = dp[j]
+                let del = dp[j] + 1
+                let ins = dp[j - 1] + 1
+                let sub = mut_prev + if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+                let best12 = if del < ins { del } else { ins }
+                dp[j] = if sub < best12 { sub } else { best12 }
+                mut_prev = tmp
+            }
+        }
+        let d = dp[b_len]
+        let max_len = if a_len > b_len { a_len } else { b_len }
+        let half = max_len / 2
+        let limit = if half > 1 { half } else { 1 }
+        if d < mut_best_d && d <= limit {
+            mut_best_d = d
+            mut_best = .Some(original.clone())
+        }
+    }
+    mut_best
+}
+
+priv fn check_keys(v: std.json.Value, allowed: [str], where: str) fails { Fail } {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let raw_key = keys.get(i)
+                let mut_ok = false
+                for j in 0..allowed.len() {
+                    if raw_key == allowed[j] { mut_ok = true }
+                }
+                if !mut_ok {
+                    let key: str = raw_key.clone()
+                    let hint = closest(key, allowed)
+                    let _ = hint
+                    fail Fail.Msg { text: "UNKNOWN_FIELD: unknown field ${json_quote(key)} in ${where}; allowed: ${join_allowed(allowed)}" }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn point_label(kind: str, v: std.json.Value) -> str {
+    match field(v, "id") {
+        .Some(idv) => match idv.as_str() {
+            .Some(id_text) => {
+                if id_text.len() > 0 { "${kind} ${json_quote(id_text)}" } else { kind.clone() }
+            }
+            .None => kind.clone(),
+        },
+        .None => kind.clone(),
+    }
+}
+
+priv fn check_point_keys(raw: std.json.Value, kind: str, allowed: [str]) fails { Fail } {
+    match raw {
+        .List { items } => {
+            let n = items.len()
+            for i in 0..n {
+                let item: std.json.Value = items.get(i).clone()
+                match item {
+                    .Object { .. } => {
+                        let where = point_label(kind, item)
+                        check_keys(item, allowed, where)?
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn require_int(v: std.json.Value, min: u64, max: u64, label: str) -> u64 fails { Fail } {
+    let nf: f64 = match v.as_f64() {
+        .Some(x) => x,
+        .None => fail Fail.Msg { text: "${label} must be an integer in ${min}..${max}" },
+    }
+    if !nf.is_finite() || std.f64.floor(nf) != nf || nf < min.to_f64() || nf > max.to_f64() {
+        fail Fail.Msg { text: "${label} must be an integer in ${min}..${max}" }
+    }
+    nf.to_u64()
+}
+
+priv fn require_record(v: std.json.Value, label: str) fails { Fail } {
+    match v {
+        .Object { .. } => {}
+        _ => fail Fail.Msg { text: "Expected ${label} object" },
+    }
+}
+
+priv fn parse_tempo_points(raw: std.json.Value) -> Vec<TempoPoint> fails { Fail } {
+    let items: buf<std.json.Value> = match raw {
+        .List { items } => items,
+        _ => fail Fail.Msg { text: "Expected tempoMap array" },
+    }
+    if items.len() > MAX_TEMPO_POINTS {
+        fail Fail.Msg { text: "tempoMap count must be an integer in 0..1024" }
+    }
+    let out: Vec<TempoPoint> = []
+    loop (i: u64 = 0, has_last: bool = false, last: u64 = 0) {
+        if i >= items.len() { break }
+        let item: std.json.Value = items.get(i).clone()
+        require_record(item, "tempoMap point")?
+        let at_tick = require_int(field(item, "atTick") ?? std.json.Value.Null, 0, MAX_TICK, "tempoMap atTick")?
+        if has_last && at_tick <= last {
+            fail Fail.Msg { text: "tempoMap atTick must increase" }
+        }
+        let bpm = require_int(field(item, "bpm") ?? std.json.Value.Null, MIN_BPM, MAX_BPM, "tempoMap bpm")?
+        let curve: Option<TempoCurve> = match field(item, "curve") {
+            .None => .None,
+            .Some(cv) => match cv.as_str() {
+                .Some(text) => {
+                    if text == "step" { .Some(TempoCurve.Step) }
+                    else if text == "linear" { .Some(TempoCurve.Linear) }
+                    else { fail Fail.Msg { text: "tempoMap curve must be \"step\" or \"linear\", got ${json_quote(text)}" } }
+                }
+                .None => fail Fail.Msg { text: "tempoMap curve must be \"step\" or \"linear\", got ${json_value(cv)}" },
+            },
+        }
+        out.push(TempoPoint { at_tick, bpm, curve })
+        continue(i + 1, true, at_tick)
+    }
+    out
+}
+
+priv fn parse_meter_points(raw: std.json.Value) -> Vec<MeterPoint> fails { Fail } {
+    let items: buf<std.json.Value> = match raw {
+        .List { items } => items,
+        _ => fail Fail.Msg { text: "Expected meterMap array" },
+    }
+    if items.len() > MAX_METER_POINTS {
+        fail Fail.Msg { text: "meterMap count must be an integer in 0..1024" }
+    }
+    let out: Vec<MeterPoint> = []
+    loop (i: u64 = 0, has_last: bool = false, last: u64 = 0) {
+        if i >= items.len() { break }
+        let item: std.json.Value = items.get(i).clone()
+        require_record(item, "meterMap point")?
+        let at_tick = require_int(field(item, "atTick") ?? std.json.Value.Null, 0, MAX_TICK, "meterMap atTick")?
+        if has_last && at_tick <= last {
+            fail Fail.Msg { text: "meterMap atTick must increase" }
+        }
+        let numerator = require_int(field(item, "numerator") ?? std.json.Value.Null, 1, 32, "meterMap numerator")?
+        let denominator = require_int(field(item, "denominator") ?? std.json.Value.Null, 1, 32, "meterMap denominator")?
+        if !is_power_of_two_denominator(denominator) {
+            fail Fail.Msg { text: "meterMap denominator must be a power of two, got ${denominator}" }
+        }
+        let ticks = meter_ticks_per_bar(MeterPoint { at_tick, numerator, denominator })
+        if std.f64.floor(ticks) != ticks {
+            fail Fail.Msg { text: "meterMap bar length must be a whole number of ticks" }
+        }
+        out.push(MeterPoint { at_tick, numerator, denominator })
+        continue(i + 1, true, at_tick)
+    }
+    out
+}
+
+priv fn is_power_of_two_denominator(d: u64) -> bool {
+    d == 1 || d == 2 || d == 4 || d == 8 || d == 16 || d == 32
+}
+
+priv fn meter_off_grid(index: u64, at_tick: u64, prev: MeterRun, whole_bars: u64) fails { Fail } {
+    let before = prev.at_tick + whole_bars * prev.ticks_per_bar
+    let after = before + prev.ticks_per_bar
+    let bar_before = prev.start_bar + whole_bars
+    let bar_after = bar_before + 1
+    let duplicate = index > 0 && before == prev.at_tick
+    let nearest_after = after <= MAX_TICK && (duplicate || after - at_tick <= at_tick - before)
+    let nearest = if nearest_after { after } else { before }
+    let nearest_bar = if nearest_after { bar_after } else { bar_before }
+    let where = if prev.at_tick == 0 && index == 0 {
+        "the default 4/4 before the first point"
+    } else {
+        "the ${prev.numerator}/${prev.denominator} section that starts at tick ${prev.at_tick}"
+    }
+    let neighbour = if nearest_after { before } else { after }
+    let message = "meterMap[${index}] atTick ${at_tick} is mid-bar: bar ${bar_before} of ${where} spans ticks ${before}..${after} (${prev.ticks_per_bar} ticks per bar). A meter change must start on a bar line; nearest valid atTick is ${nearest} (start of bar ${nearest_bar}); the neighbouring bar line is ${neighbour}"
+    fail Fail.Msg { text: "METER_NOT_ON_BAR_LINE: ${message}" }
+}
+
+priv fn build_meter_grid(map: Vec<MeterPoint>) -> Vec<MeterRun> fails { Fail } {
+    if map.len() == 0 {
+        let def: Vec<MeterRun> = []
+        def.push(MeterRun { at_tick: 0, numerator: 4, denominator: 4, ticks_per_bar: 3840, start_bar: 1 })
+        return def
+    }
+    let lead: u64 = if map[0].at_tick > 0 { 1 } else { 0 }
+    let total = map.len() + lead
+    let runs: Vec<MeterRun> = []
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        let p: MeterPoint = if lead == 1 && i == 0 {
+            MeterPoint { at_tick: 0, numerator: 4, denominator: 4 }
+        } else {
+            let mi = if lead == 1 { i - 1 } else { i }
+            map[mi]
+        }
+        let index: u64 = if i >= lead { i - lead } else { 0 }
+        let tpb_f = meter_ticks_per_bar(p)
+        if std.f64.floor(tpb_f) != tpb_f {
+            fail Fail.Msg { text: "meterMap bar length must be a whole number of ticks" }
+        }
+        let tpb = tpb_f.to_u64()
+        let start_bar: u64 = if runs.len() == 0 {
+            1
+        } else {
+            let prev = runs[runs.len() - 1]
+            if p.at_tick <= prev.at_tick {
+                fail Fail.Msg { text: "meterMap atTick must increase" }
+            }
+            let span = p.at_tick - prev.at_tick
+            let whole = span / prev.ticks_per_bar
+            if span % prev.ticks_per_bar != 0 {
+                meter_off_grid(index, p.at_tick, prev, whole)?
+            }
+            prev.start_bar + whole
+        }
+        runs.push(MeterRun {
+            at_tick: p.at_tick,
+            numerator: p.numerator,
+            denominator: p.denominator,
+            ticks_per_bar: tpb,
+            start_bar,
+        })
+        continue(i + 1)
+    }
+    runs
+}
+
+priv fn parse_impl(score: std.json.Value) -> Timing fails { Fail } {
+    match score {
+        .Object { .. } => {}
+        _ => fail Fail.Msg { text: "Expected score object" },
+    }
+    let score_keys: [str; 15] = [
+        "version", "bpm", "tempoMap", "meterMap", "sections", "patterns", "tracks",
+        "devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages",
+    ]
+    check_keys(score, score_keys, "score")?
+    let tempo_keys: [str; 3] = ["atTick", "bpm", "curve"]
+    let meter_keys: [str; 3] = ["atTick", "numerator", "denominator"]
+    match field(score, "tempoMap") {
+        .Some(raw) => check_point_keys(raw, "tempoMap", tempo_keys)?,
+        .None => {}
+    }
+    match field(score, "meterMap") {
+        .Some(raw) => check_point_keys(raw, "meterMap", meter_keys)?,
+        .None => {}
+    }
+    let bpm = require_int(field(score, "bpm") ?? std.json.Value.Null, MIN_BPM, MAX_BPM, "bpm")?
+    let raw_tempos: Vec<TempoPoint> = match field(score, "tempoMap") {
+        .None => [],
+        .Some(raw) => parse_tempo_points(raw)?,
+    }
+    let has_tempo_map: bool = raw_tempos.len() > 0
+    let tempos: Vec<TempoPoint> = []
+    if raw_tempos.len() == 0 {
+        tempos.push(TempoPoint { at_tick: 0, bpm, curve: .None })
+    } else {
+        if raw_tempos[0].at_tick > 0 {
+            tempos.push(TempoPoint { at_tick: 0, bpm, curve: .None })
+        }
+        for i in 0..raw_tempos.len() {
+            let p = raw_tempos[i]
+            tempos.push(TempoPoint { at_tick: p.at_tick, bpm: p.bpm, curve: p.curve })
+        }
+    }
+    let raw_meters: Vec<MeterPoint> = match field(score, "meterMap") {
+        .None => [],
+        .Some(raw) => parse_meter_points(raw)?,
+    }
+    let has_meter_map: bool = raw_meters.len() > 0
+    let meters = build_meter_grid(raw_meters)?
+    Timing { bpm, tempos, meters, has_tempo_map, has_meter_map }
+}

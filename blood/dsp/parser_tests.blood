@@ -1,0 +1,316 @@
+namespace dsp_tests
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    try { std.json.Value.get(v, key)? } catch { NotFound {} => .Null }
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    try { std.json.Value.at(v, i)? } catch { NotFound {} => .Null }
+}
+
+priv fn text_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn bool_of(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0,
+    }
+}
+
+priv fn ty(v: std.json.Value) -> str {
+    text_of(member(v, "type"))
+}
+
+priv fn name_of(v: std.json.Value) -> str {
+    text_of(member(v, "name"))
+}
+
+priv fn line_of(v: std.json.Value) -> u64 {
+    let loc = member(v, "loc")
+    let start = member(loc, "start")
+    match member(start, "line") {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 0 },
+        _ => 0,
+    }
+}
+
+priv fn col_of(v: std.json.Value) -> u64 {
+    let loc = member(v, "loc")
+    let start = member(loc, "start")
+    match member(start, "column") {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 999 },
+        _ => 999,
+    }
+}
+
+priv fn end_col_of(v: std.json.Value) -> u64 {
+    let loc = member(v, "loc")
+    let end = member(loc, "end")
+    match member(end, "column") {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 999 },
+        _ => 999,
+    }
+}
+
+priv fn ok_parse(source: str) -> std.json.Value needs { std.test.Asserts } {
+    match dsp.parse(source) {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected parse error: ${e}")
+            .Null
+        },
+    }
+}
+
+priv fn err_parse(source: str) -> str needs { std.test.Asserts } {
+    match dsp.parse(source) {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            std.test.fail_msg("expected parse error")
+            ""
+        },
+    }
+}
+
+priv fn patch_dir() -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("../../studio/dsp/patches")? { return .Some("../../studio/dsp/patches") }
+    if std.sys.Fs.exists("../studio/dsp/patches")? { return .Some("../studio/dsp/patches") }
+    if std.sys.Fs.exists("studio/dsp/patches")? { return .Some("studio/dsp/patches") }
+    .None
+}
+
+priv fn has_entry(prog: std.json.Value) -> bool {
+    let body = member(prog, "body")
+    match body {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let item = items.get(i).clone()
+                if ty(item) == "FunctionDeclaration" {
+                    let nm = name_of(member(item, "id"))
+                    if nm == "voice" || nm == "process" { return true }
+                }
+                i += 1
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+test "native-parse-all-26-dsp-patches" {
+    provide { std.sys.SystemFs } {
+        let base = match patch_dir()? {
+            .Some(b) => b.clone(),
+            .None => {
+                std.test.fail_msg("studio/dsp/patches not found")
+                ""
+            },
+        }
+        let entries = std.sys.Fs.list(base)?
+        let names: Vec<str> = Vec.new()
+        for e in entries {
+            if e.name.ends_with(".js") { names.push(e.name.clone()) }
+        }
+        assert names.len() == 26u64
+        names.sort()
+        assert names.get(0)?.clone() == "808.js"
+        assert names.get(25)?.clone() == "wavefold_bass.js"
+        for nm in names {
+            let path = std.path.join(base, nm)
+            let source = std.sys.Fs.read_text(path)?
+            let prog = ok_parse(source)
+            assert ty(prog) == "Program"
+            assert text_of(member(prog, "sourceType")) == "script"
+            assert line_of(prog) == 1u64 && col_of(prog) == 0u64
+            assert list_len(member(prog, "body")) >= 2u64
+            assert has_entry(prog)
+            assert member(prog, "end") is .Number { .. }
+            let decls = member(prog, "body")
+            match decls {
+                .List { items } => {
+                    let first = at(member(prog, "body"), 0)
+                    assert ty(first) == "VariableDeclaration"
+                    assert text_of(member(first, "kind")) == "const"
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "native-ast-shapes-precedence-and-locations" {
+    let src = "const params = { cutoff: { default: 0.5, min: 0, max: 1, unit: \"Hz\" }, on: true, off: false, none: null }\nconst state = { bank: [0, 1.5, -2] }\nfunction voice(v, p, s, d) {\n  let x = 0\n  for (let i = 0; i < 4; i++) {\n    x += i * (p.cutoff > 0.25 ? 1 : -1)\n  }\n  s.bank[1] = Math.max(x, 0 - 2 ** 2 ** 3)\n  s.bank[0]++\n  return [s.bank[0], x]\n}\n"
+    let prog = ok_parse(src)
+    let body = member(prog, "body")
+    assert list_len(body) == 3u64
+    let pdecl = at(body, 0)
+    assert ty(pdecl) == "VariableDeclaration"
+    assert text_of(member(pdecl, "kind")) == "const"
+    let pinit = member(at(member(pdecl, "declarations"), 0), "init")
+    assert ty(pinit) == "ObjectExpression"
+    assert list_len(member(pinit, "properties")) == 4u64
+    let p0 = at(member(pinit, "properties"), 0)
+    assert ty(p0) == "Property"
+    assert name_of(member(p0, "key")) == "cutoff"
+    let p0v = member(p0, "value")
+    assert ty(p0v) == "ObjectExpression"
+    let dflt = at(member(p0v, "properties"), 0)
+    assert name_of(member(dflt, "key")) == "default"
+    assert text_of(member(member(dflt, "value"), "raw")) == "0.5"
+    let unit = at(member(p0v, "properties"), 3)
+    assert name_of(member(unit, "key")) == "unit"
+    assert text_of(member(member(unit, "value"), "value")) == "Hz"
+    assert text_of(member(member(unit, "value"), "raw")) == "\"Hz\""
+    let onvalue = member(at(member(pinit, "properties"), 1), "value")
+    assert ty(onvalue) == "Literal" && bool_of(member(onvalue, "value"))
+    let nullvalue = member(at(member(pinit, "properties"), 3), "value")
+    assert ty(nullvalue) == "Literal" && member(nullvalue, "value") is .Null
+    let sdecl = at(body, 1)
+    let sarr = member(at(member(sdecl, "declarations"), 0), "init")
+    let bank = at(member(sarr, "properties"), 0)
+    let arr = member(bank, "value")
+    assert ty(arr) == "ArrayExpression" && list_len(member(arr, "elements")) == 3u64
+    let fnode = at(body, 2)
+    assert ty(fnode) == "FunctionDeclaration"
+    assert name_of(member(fnode, "id")) == "voice"
+    assert line_of(member(fnode, "id")) == 3u64 && col_of(member(fnode, "id")) == 9u64
+    assert !bool_of(member(fnode, "async")) && !bool_of(member(fnode, "generator"))
+    let params = member(fnode, "params")
+    assert list_len(params) == 4u64
+    assert name_of(at(params, 0)) == "v" && name_of(at(params, 3)) == "d"
+    let fbody = member(fnode, "body")
+    assert ty(fbody) == "BlockStatement" && list_len(member(fbody, "body")) == 5u64
+    let letdecl = at(member(fbody, "body"), 0)
+    assert ty(letdecl) == "VariableDeclaration" && text_of(member(letdecl, "kind")) == "let"
+    let loopnode = at(member(fbody, "body"), 1)
+    assert ty(loopnode) == "ForStatement"
+    assert ty(member(loopnode, "init")) == "VariableDeclaration"
+    assert ty(member(loopnode, "test")) == "BinaryExpression"
+    assert ty(member(loopnode, "update")) == "UpdateExpression"
+    let loopbody = member(loopnode, "body")
+    assert ty(loopbody) == "BlockStatement"
+    let expr_stmt = at(member(loopbody, "body"), 0)
+    let assign = member(expr_stmt, "expression")
+    assert ty(assign) == "AssignmentExpression"
+    assert text_of(member(assign, "operator")) == "+="
+    let mul = member(assign, "right")
+    assert ty(mul) == "BinaryExpression" && text_of(member(mul, "operator")) == "*"
+    let tern = member(mul, "right")
+    assert ty(tern) == "ConditionalExpression"
+    assert ty(member(tern, "test")) == "BinaryExpression"
+    assert text_of(member(member(tern, "test"), "operator")) == ">"
+    let state_assign = member(at(member(fbody, "body"), 2), "expression")
+    assert ty(state_assign) == "AssignmentExpression"
+    let lhs = member(state_assign, "left")
+    assert ty(lhs) == "MemberExpression" && bool_of(member(lhs, "computed"))
+    assert ty(member(lhs, "object")) == "MemberExpression"
+    assert name_of(member(member(lhs, "object"), "object")) == "s"
+    assert ty(member(lhs, "property")) == "Literal"
+    let call = member(state_assign, "right")
+    assert ty(call) == "CallExpression"
+    assert text_of(member(member(member(call, "callee"), "property"), "name")) == "max"
+    assert list_len(member(call, "arguments")) == 2u64
+    let minus_pow = at(member(call, "arguments"), 1)
+    assert ty(minus_pow) == "BinaryExpression" && text_of(member(minus_pow, "operator")) == "-"
+    assert ty(member(minus_pow, "left")) == "Literal"
+    let pow = member(minus_pow, "right")
+    assert ty(pow) == "BinaryExpression" && text_of(member(pow, "operator")) == "**"
+    let right_pow = member(pow, "right")
+    assert ty(right_pow) == "BinaryExpression" && text_of(member(right_pow, "operator")) == "**"
+    assert ty(member(right_pow, "right")) == "Literal"
+    let upd = member(at(member(fbody, "body"), 3), "expression")
+    assert ty(upd) == "UpdateExpression" && !bool_of(member(upd, "prefix"))
+    assert text_of(member(upd, "operator")) == "++"
+    let ret = at(member(fbody, "body"), 4)
+    assert ty(ret) == "ReturnStatement"
+    let retarr = member(ret, "argument")
+    assert ty(retarr) == "ArrayExpression" && list_len(member(retarr, "elements")) == 2u64
+    assert col_of(fnode) == 0u64
+    assert end_col_of(prog) == 0u64
+}
+
+test "native-parse-operators-comments-newlines-and-crlf-like-space" {
+    let src = "// lead comment\nconst a = 1.25e2; /* block */ const b = .5;\nfunction helper(x, y) { return !(x <= y) || x === y && x !== -y }\nfunction voice(v,p,s,d) {\n let z = 1\n z **= 2\n z = z > 0 ? z - 1 : z + 1\n return z\n}\n"
+    let prog = ok_parse(src)
+    assert list_len(member(prog, "body")) == 4u64
+    let bdecl = at(member(prog, "body"), 1)
+    let bnum = member(at(member(bdecl, "declarations"), 0), "init")
+    assert text_of(member(bnum, "raw")) == ".5"
+    assert line_of(bdecl) == 2u64 && col_of(bdecl) == 30u64
+    let helper = at(member(prog, "body"), 2)
+    let hret = at(member(member(helper, "body"), "body"), 0)
+    let logical = member(hret, "argument")
+    assert ty(logical) == "LogicalExpression"
+    assert text_of(member(logical, "operator")) == "||"
+    let l = member(logical, "left")
+    assert ty(l) == "UnaryExpression" && text_of(member(l, "operator")) == "!"
+    let andexpr = member(logical, "right")
+    assert ty(andexpr) == "LogicalExpression"
+    assert text_of(member(andexpr, "operator")) == "&&"
+    let eq = member(andexpr, "left")
+    assert text_of(member(eq, "operator")) == "==="
+    let neq = member(andexpr, "right")
+    assert text_of(member(neq, "operator")) == "!=="
+    let voice_fn = at(member(prog, "body"), 3)
+    let vbody = member(member(voice_fn, "body"), "body")
+    let pow_assign = member(at(vbody, 1), "expression")
+    assert ty(pow_assign) == "AssignmentExpression"
+    assert text_of(member(pow_assign, "operator")) == "**="
+    let assign2 = member(at(vbody, 2), "expression")
+    assert ty(member(assign2, "right")) == "ConditionalExpression"
+}
+
+test "native-parse-rejects-unsupported-and-malformed-syntax" {
+    let while_err = err_parse("function voice(v,p,s,d){while(true){}return 0}")
+    assert while_err == "1:25 while loops are not allowed in DSP code — use a fixed small for loop: for (let i = 0; i < N; i++) with N <= 64"
+    let tmpl_err = err_parse("function voice(v,p,s,d){return `x`}")
+    assert tmpl_err.contains("template strings are not allowed in DSP code")
+    assert err_parse("function f(a = 1) {}") == "1:14 function parameters must be plain identifiers — defaults, destructuring and rest are not allowed"
+    assert err_parse("const {a} = x") == "1:7 declaration must bind a plain identifier — destructuring is not allowed"
+    assert err_parse("function* f() {}") == "1:1 async/generator functions are not allowed in DSP code"
+    let closure_err = err_parse("const f = (x) => x")
+    assert closure_err.contains("closures are not allowed in DSP code")
+    let malformed = err_parse("function voice(v, p, s, d) { return 1 + }")
+    assert malformed.starts_with("1:") && malformed.contains("Unexpected token }")
+    let no_semi = err_parse("function voice(v,p,s,d) { return 1 2 }")
+    assert no_semi.contains("Unexpected token 2")
+    assert err_parse("function voice(v,p,s,d) { break }").contains("break is not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { switch (1) {} }").contains("switch is not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { try { return 1 } catch (e) { return 0 } }").contains("exceptions are not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { return [1, 2 }").starts_with("1:")
+    assert err_parse("function voice(v,p,s,d) { return new Thing() }").contains("NewExpression is not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { return f(...xs) }").contains("spread arguments are not allowed in DSP code")
+    assert err_parse("function voice(v,p,s,d) { 1 = 2 }").contains("Invalid left-hand side in assignment")
+}
+
+test "native-parse-state-arrays-inline-tables-and-empty-blocks" {
+    let src = "const state = { bank: [0, 0.5, -1.25] }\nconst tables = { wt: [0, 1, 0.5, -0.5] }\nfunction process(inL, inR, p, s, d, ctx) {\n if (inL > 0) { s.bank[0] = readTable(t.wt, 0.25) } else if (inL < 0) { s.bank[1] += inR } else { s.bank[2] = 0 }\n return [inL * p.mix, inR * p.mix]\n}\n"
+    let prog = ok_parse(src)
+    assert list_len(member(prog, "body")) == 3u64
+    let proc = at(member(prog, "body"), 2)
+    assert name_of(member(proc, "id")) == "process"
+    assert list_len(member(proc, "params")) == 6u64
+    let stmt = at(member(member(proc, "body"), "body"), 0)
+    assert ty(stmt) == "IfStatement"
+    let alt = member(stmt, "alternate")
+    assert ty(alt) == "IfStatement"
+    assert ty(member(alt, "alternate")) == "BlockStatement"
+    let ret = at(member(member(proc, "body"), "body"), 1)
+    let arr = member(ret, "argument")
+    assert ty(arr) == "ArrayExpression" && list_len(member(arr, "elements")) == 2u64
+    let bad = ok_parse("function voice(v,p,s,d) { if (true) {} return 0 }")
+    assert ty(bad) == "Program"
+}

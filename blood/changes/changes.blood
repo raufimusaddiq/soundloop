@@ -1,0 +1,1536 @@
+namespace changes
+
+priv fn sval(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn ival(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn bval(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            loop (i: u64 = n) {
+                if i == 0u64 {
+                    break .None
+                } else if keys[i - 1u64] == key {
+                    break .Some(values[i - 1u64].clone())
+                } else {
+                    continue(i - 1u64)
+                }
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+priv fn has_field(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            loop (i: u64 = n) {
+                if i == 0u64 {
+                    break false
+                } else if keys[i - 1u64] == key {
+                    break true
+                } else {
+                    continue(i - 1u64)
+                }
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+    }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    match field(v, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn value_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn field_list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match field(v, key) {
+        .Some(.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn parse_num(s: str) -> Option<f64> {
+    let r: f64 = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(r)
+}
+
+priv fn num_eq_text(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    match (parse_num(a), parse_num(b)) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn js_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            match parse_num(value.text) {
+                .Some(f) => f != 0.0 && f == f,
+                .None => value.text != "0",
+            }
+        }
+        .Str { value } => !value.is_empty(),
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+priv fn js_string_opt(o: Option<std.json.Value>) -> str {
+    match o {
+        .Some(v) => js_string(v),
+        .None => "undefined",
+    }
+}
+
+priv fn js_string(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = ""
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                let item = items[i]
+                if !item.is_null() {
+                    out.push(js_string(item))
+                }
+                i += 1u64
+            }
+            out
+        }
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn field_of_kind(k: str) -> Option<str> {
+    if k == "pattern" {
+        .Some("patterns")
+    } else if k == "track" {
+        .Some("tracks")
+    } else if k == "device" {
+        .Some("devices")
+    } else if k == "chain" {
+        .Some("chains")
+    } else if k == "send" {
+        .Some("sends")
+    } else if k == "return" {
+        .Some("returns")
+    } else if k == "bus" {
+        .Some("buses")
+    } else if k == "automation" {
+        .Some("automation")
+    } else if k == "asset" {
+        .Some("assets")
+    } else if k == "package" {
+        .Some("packages")
+    } else {
+        .None
+    }
+}
+
+priv fn as_kind_opt(o: Option<std.json.Value>) -> Result<str, str> {
+    match o {
+        .Some(v) => as_kind(v),
+        .None => .Err("BAD_KIND: unknown entity kind: undefined"),
+    }
+}
+
+priv fn as_kind(v: std.json.Value) -> Result<str, str> {
+    match value_str(v) {
+        .Some(k) => {
+            if field_of_kind(k).is_some() {
+                .Ok(k)
+            } else {
+                .Err("BAD_KIND: unknown entity kind: ${k}")
+            }
+        }
+        .None => .Err("BAD_KIND: unknown entity kind: ${js_string(v)}"),
+    }
+}
+
+priv fn as_id(v: Option<std.json.Value>, what: str) -> Result<str, str> {
+    match v {
+        .Some(.Str { value }) => {
+            if !value.trim().is_empty() {
+                .Ok(value.clone())
+            } else {
+                .Err("BAD_ID: invalid ${what} id: ${value}")
+            }
+        }
+        .Some(other) => .Err("BAD_ID: invalid ${what} id: ${js_string(other)}"),
+        .None => .Err("BAD_ID: invalid ${what} id: undefined"),
+    }
+}
+
+priv fn set_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            let replaced: bool = false
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                let k: str = keys[i]
+                if k == key {
+                    if !replaced {
+                        out.push(key, value)
+                        replaced = true
+                    }
+                } else {
+                    out.push(k, values[i])
+                }
+                i += 1u64
+            }
+            if !replaced {
+                out.push(key, value)
+            }
+            out.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn delete_field(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                let k: str = keys[i]
+                if k != key {
+                    out.push(k, values[i])
+                }
+                i += 1u64
+            }
+            out.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn list_value(rows: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        items.push(rows[ri].clone())
+        ri += 1u64
+    }
+    .List { items: move items }
+}
+
+priv fn rows_of(score: std.json.Value, field_name: str) -> Vec<std.json.Value> {
+    field_list(score, field_name)
+}
+
+priv fn find_index_by_id(rows: Vec<std.json.Value>, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rows.len() {
+        match field_str(rows[i], "id") {
+            .Some(xid) => if xid == id { return .Some(i) },
+            .None => {}
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_first_by_id(rows: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    match find_index_by_id(rows, id) {
+        .Some(i) => .Some(rows[i].clone()),
+        .None => .None,
+    }
+}
+
+priv fn apply_entity(score: std.json.Value, e: std.json.Value) -> Result<std.json.Value, str> {
+    let kind = match as_kind_opt(field(e, "kind")) {
+        .Ok(k) => k,
+        .Err(err) => return .Err(err),
+    }
+    let rest = delete_field(e, "kind")
+    let id = match as_id(field(rest, "id"), kind) {
+        .Ok(x) => x,
+        .Err(err) => return .Err(err),
+    }
+    let fname = field_of_kind(kind) ?? "patterns"
+    let rows = rows_of(score, fname)
+    let out: Vec<std.json.Value> = []
+    match find_index_by_id(rows, id) {
+        .Some(at) => {
+            let i: u64 = 0u64
+            while i < rows.len() {
+                if i == at {
+                    out.push(rest.clone())
+                } else {
+                    out.push(rows[i].clone())
+                }
+                i += 1u64
+            }
+        }
+        .None => {
+            let i: u64 = 0u64
+            while i < rows.len() {
+                out.push(rows[i].clone())
+                i += 1u64
+            }
+            out.push(rest)
+        }
+    }
+    .Ok(set_field(score, fname, list_value(out)))
+}
+
+priv fn apply_removal(score: std.json.Value, rem: std.json.Value) -> Result<std.json.Value, str> {
+    let kind = match as_kind_opt(field(rem, "kind")) {
+        .Ok(k) => k,
+        .Err(err) => return .Err(err),
+    }
+    let id = match as_id(field(rem, "id"), kind) {
+        .Ok(x) => x,
+        .Err(err) => return .Err(err),
+    }
+    let fname = field_of_kind(kind) ?? "patterns"
+    let rows = rows_of(score, fname)
+    let kept: Vec<std.json.Value> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        let same = match field_str(row, "id") {
+            .Some(xid) => xid == id,
+            .None => false,
+        }
+        if !same {
+            kept.push(row.clone())
+        }
+        i += 1u64
+    }
+    if kept.len() == rows.len() {
+        return .Err("NO_ENTITY: no ${kind} ${id}")
+    }
+    .Ok(set_field(score, fname, list_value(kept)))
+}
+
+priv fn number_gt_zero(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => match parse_num(value.text) {
+            .Some(f) => f > 0.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn tempo_segments_value(score: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let map_items = field_list(score, "tempoMap")
+    let bpm_v = field(score, "bpm")
+    if map_items.is_empty() {
+        let o = std.json.object()
+        o.push("atTick", ival(0))
+        if bpm_v is .Some(b) {
+            o.push("bpm", b)
+        }
+        out.push(o.finish())
+    } else {
+        let first = map_items[0].clone()
+        let first_at = field(first, "atTick")
+        if first_at is .Some(at) && number_gt_zero(at) {
+            let o = std.json.object()
+            o.push("atTick", ival(0))
+            if bpm_v is .Some(b) {
+                o.push("bpm", b)
+            }
+            out.push(o.finish())
+        }
+        let i: u64 = 0u64
+        while i < map_items.len() {
+            let p = map_items[i]
+            let o = std.json.object()
+            match field(p, "atTick") {
+                .Some(x) => o.push("atTick", x),
+                .None => {}
+            }
+            match field(p, "bpm") {
+                .Some(x) => o.push("bpm", x),
+                .None => {}
+            }
+            match field(p, "curve") {
+                .Some(x) => {
+                    if js_truthy(x) {
+                        o.push("curve", x)
+                    }
+                }
+                .None => {}
+            }
+            out.push(o.finish())
+            i += 1u64
+        }
+    }
+    list_value(out)
+}
+
+priv fn has_frozen_track(score: std.json.Value) -> bool {
+    let tracks = field_list(score, "tracks")
+    let i: u64 = 0u64
+    while i < tracks.len() {
+        match field(tracks[i], "frozen") {
+            .Some(f) => if js_truthy(f) { return true },
+            .None => {}
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn with_timeline(score: std.json.Value, edit: std.json.Value) -> Result<std.json.Value, str> {
+    let next = score.clone()
+    let bpm_present = field(edit, "bpm")
+    match bpm_present.clone() {
+        .Some(v) => next = set_field(next, "bpm", v),
+        .None => {}
+    }
+    match field(edit, "tempoMap") {
+        .Some(v) => next = set_field(next, "tempoMap", v),
+        .None => {}
+    }
+    match field(edit, "meterMap") {
+        .Some(v) => next = set_field(next, "meterMap", v),
+        .None => {}
+    }
+    match field(edit, "sections") {
+        .Some(v) => next = set_field(next, "sections", v),
+        .None => {}
+    }
+    if bpm_present.is_some() || field(edit, "tempoMap").is_some() {
+        if has_frozen_track(score) {
+            if !canonical_eq_value(tempo_segments_value(next), tempo_segments_value(score)) {
+                return .Err("FROZEN_TIMELINE: Thaw frozen tracks before changing tempo.")
+            }
+        }
+    }
+    .Ok(next)
+}
+
+priv fn apply_order(score: std.json.Value, raw_kind: str, ids_value: Option<std.json.Value>) -> Result<std.json.Value, str> {
+    let kind = match as_kind(sval(raw_kind)) {
+        .Ok(k) => k,
+        .Err(err) => return .Err(err),
+    }
+    let fname = field_of_kind(kind) ?? "patterns"
+    let rows = rows_of(score, fname)
+    let ids: Vec<std.json.Value> = match ids_value {
+        .Some(.List { items }) => {
+            let v: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                v.push(items[i].clone())
+                i += 1u64
+            }
+            v
+        }
+        _ => return .Err("BAD_ORDER: order for ${kind} must list all ${rows.len()} ids"),
+    }
+    if ids.len() != rows.len() {
+        return .Err("BAD_ORDER: order for ${kind} must list all ${rows.len()} ids")
+    }
+    let seen: Vec<std.json.Value> = []
+    let ordered: Vec<std.json.Value> = []
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let idv = ids[i].clone()
+        let dup = false
+        let j: u64 = 0u64
+        while j < seen.len() {
+            if value_same_zero(seen[j], idv) {
+                dup = true
+            }
+            j += 1u64
+        }
+        if dup {
+            return .Err("BAD_ORDER: order for ${kind} must contain each current id once")
+        }
+        seen.push(idv.clone())
+        let idstr = match value_str(idv) {
+            .Some(s) => s,
+            .None => return .Err("BAD_ORDER: order for ${kind} must contain each current id once"),
+        }
+        let row = assoc_get(build_rows_map(rows), idstr)
+        match row {
+            .Some(x) => ordered.push(x),
+            .None => return .Err("BAD_ORDER: order for ${kind} must contain each current id once"),
+        }
+        i += 1u64
+    }
+    .Ok(set_field(score, fname, list_value(ordered)))
+}
+
+pub fn apply(score: std.json.Value, edit: std.json.Value) -> Result<std.json.Value, str> {
+    let next: std.json.Value = score.clone()
+    let removes = field_list(edit, "remove")
+    let i: u64 = 0u64
+    while i < removes.len() {
+        match apply_removal(next, removes[i]) {
+            .Ok(v) => next = v,
+            .Err(err) => return .Err(err),
+        }
+        i += 1u64
+    }
+    let replaces = field_list(edit, "replace")
+    let j: u64 = 0u64
+    while j < replaces.len() {
+        match apply_entity(next, replaces[j]) {
+            .Ok(v) => next = v,
+            .Err(err) => return .Err(err),
+        }
+        j += 1u64
+    }
+    match with_timeline(next, edit) {
+        .Ok(v) => next = v,
+        .Err(err) => return .Err(err),
+    }
+    let unsets = field_list(edit, "unset")
+    let k: u64 = 0u64
+    while k < unsets.len() {
+        match value_str(unsets[k]) {
+            .Some(key) => {
+                match field(next, key) {
+                    .Some(.List { items }) => {
+                        if items.len() == 0u64 {
+                            next = delete_field(next, key)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+        k += 1u64
+    }
+    match field(edit, "order") {
+        .Some(.Object { keys, values }) => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let m: u64 = 0u64
+            while m < n {
+                let raw_kind: str = keys[m]
+                let ids_opt: Option<std.json.Value> = .Some(values[m].clone())
+                match apply_order(next, raw_kind, ids_opt) {
+                    .Ok(v) => next = v,
+                    .Err(err) => return .Err(err),
+                }
+                m += 1u64
+            }
+        }
+        _ => {}
+    }
+    .Ok(next)
+}
+
+priv fn value_same_zero(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: av }, .Bool { value: bv }) => av == bv,
+        (.Number { value: an }, .Number { value: bn }) => num_eq_text(an.text, bn.text),
+        (.Str { value: astr }, .Str { value: bstr }) => astr == bstr,
+        _ => false,
+    }
+}
+
+priv fn object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0u64
+            while i < n {
+                let k: str = keys[i].clone()
+                if !out.contains(k) {
+                    out.push(k)
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn canonical_eq_value(x: std.json.Value, y: std.json.Value) -> bool {
+    match x {
+        .Null => y is .Null,
+        .Bool { value: xv } => match y {
+            .Bool { value: yv } => xv == yv,
+            _ => false,
+        },
+        .Number { value: xv } => match y {
+            .Number { value: yv } => num_eq_text(xv.text, yv.text),
+            _ => false,
+        },
+        .Str { value: xv } => match y {
+            .Str { value: yv } => xv == yv,
+            _ => false,
+        },
+        .List { items: xi } => match y {
+            .List { items: yi } => {
+                if xi.len() != yi.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < xi.len() {
+                    let a = xi[i]
+                    let b = yi[i]
+                    let same = canonical_eq_value(a, b)
+                    if !same {
+                        return false
+                    }
+                    i += 1u64
+                }
+                true
+            }
+            _ => false,
+        },
+        .Object { .. } => match y {
+            .Object { .. } => {
+                let xk = object_keys(x)
+                let yk = object_keys(y)
+                if xk.len() != yk.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < xk.len() {
+                    let k: str = xk[i]
+                    let xv = field(x, k)
+                    let yv = field(y, k)
+                    match (xv, yv) {
+                        (.Some(a), .Some(b)) => {
+                            if !canonical_eq_value(a, b) {
+                                return false
+                            }
+                        }
+                        _ => return false,
+                    }
+                    i += 1u64
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+priv fn opt_canon_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => canonical_eq_value(x, y),
+        (.None, .Some(y)) => y.is_null(),
+        (.Some(x), .None) => x.is_null(),
+    }
+}
+
+priv fn jobs_same_opt(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => canonical_eq_value(x, y),
+        (.None, .Some(y)) => y.is_null(),
+        (.Some(x), .None) => x.is_null(),
+    }
+}
+
+priv fn sub_path(path: str, key: str) -> str {
+    if path.is_empty() {
+        key.clone()
+    } else {
+        "${path}.${key}"
+    }
+}
+
+priv fn push_change(mut out: buf<std.json.Value>, kind: str, id: str, path: str, op: str, from: Option<std.json.Value>, to: Option<std.json.Value>) {
+    let o = std.json.object()
+    o.push("kind", sval(kind))
+    o.push("id", sval(id))
+    o.push("path", sval(path))
+    o.push("op", sval(op))
+    match from {
+        .Some(v) => o.push("from", v),
+        .None => {}
+    }
+    match to {
+        .Some(v) => o.push("to", v),
+        .None => {}
+    }
+    out.push(o.finish())
+}
+
+priv fn is_named_item(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => field_str(v, "id").is_some(),
+        _ => false,
+    }
+}
+
+priv fn all_named(items: Vec<std.json.Value>) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if !is_named_item(items[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn item_id_str(v: std.json.Value) -> str {
+    field_str(v, "id") ?? ""
+}
+
+priv fn assoc_set(mut pairs: Vec<(str, std.json.Value)>, key: str, value: std.json.Value) {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i] = (key.clone(), value.clone())
+            return
+        }
+        i += 1u64
+    }
+    pairs.push((key.clone(), value.clone()))
+}
+
+priv fn assoc_get(pairs: Vec<(str, std.json.Value)>, key: str) -> Option<std.json.Value> {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            return .Some(pairs[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn assoc_has(pairs: Vec<(str, std.json.Value)>, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn build_rows_map(rows: Vec<std.json.Value>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for row in rows {
+        match field_str(row, "id") {
+            .Some(id) => assoc_set(mut out, id, row),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn js_object_like(o: Option<std.json.Value>) -> bool {
+    match o {
+        .Some(.List { .. }) | .Some(.Object { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn is_list_opt(o: Option<std.json.Value>) -> bool {
+    match o {
+        .Some(.List { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn opt_list_items(o: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    match o {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn walk(mut out: buf<std.json.Value>, kind: str, id: str, path: str, a: Option<std.json.Value>, b: Option<std.json.Value>) {
+    if opt_canon_eq(a, b) {
+        return
+    }
+    let both_arrays = is_list_opt(a) && is_list_opt(b)
+    if both_arrays {
+        let ai = opt_list_items(a) ?? []
+        let bi = opt_list_items(b) ?? []
+        if all_named(ai) && all_named(bi) {
+            let ma: Vec<(str, std.json.Value)> = []
+            for x in ai.clone() {
+                let xid = item_id_str(x)
+                assoc_set(mut ma, xid, x)
+            }
+            let mb: Vec<str> = []
+            for x in bi.clone() {
+                let xid = item_id_str(x)
+                if !mb.contains(xid) {
+                    mb.push(xid.clone())
+                }
+                let old = assoc_get(ma, xid)
+                walk(mut out, kind, id, sub_path(path, xid), old, .Some(x.clone()))
+            }
+            for x in ai.clone() {
+                let xid = item_id_str(x)
+                if !mb.contains(xid) {
+                    walk(mut out, kind, id, sub_path(path, xid), .Some(x.clone()), .None)
+                }
+            }
+            return
+        }
+        let maxlen = std.num.max<u64>(ai.len(), bi.len())
+        let i: u64 = 0u64
+        while i < maxlen {
+            let xa: Option<std.json.Value> = if i < ai.len() { .Some(ai[i].clone()) } else { .None }
+            let xb: Option<std.json.Value> = if i < bi.len() { .Some(bi[i].clone()) } else { .None }
+            walk(mut out, kind, id, sub_path(path, "${i}"), xa, xb)
+            i += 1u64
+        }
+        return
+    }
+    if js_object_like(a) && js_object_like(b) {
+        let ak = object_or_list_keys(a)
+        let bk = object_or_list_keys(b)
+        let allk: Vec<str> = []
+        for k in ak {
+            if !allk.contains(k) {
+                allk.push(k.clone())
+            }
+        }
+        for k in bk {
+            if !allk.contains(k) {
+                allk.push(k.clone())
+            }
+        }
+        for k in allk {
+            let av = js_get_key(a, k)
+            let bv = js_get_key(b, k)
+            walk(mut out, kind, id, sub_path(path, k), av, bv)
+        }
+        return
+    }
+    push_change(mut out, kind, id, path, "change", a, b)
+}
+
+priv fn object_or_list_keys(o: Option<std.json.Value>) -> Vec<str> {
+    match o {
+        .Some(.Object { .. }) => {
+            match o {
+                .Some(v) => object_keys(v),
+                .None => []
+            }
+        }
+        .Some(.List { items }) => {
+            let out: Vec<str> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push("${i}")
+                i += 1u64
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn is_array_index(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    if key == "0" {
+        return true
+    }
+    let first: u8 = key.byte(0)
+    if first < '1' || first > '9' {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < key.len {
+        let c: u8 = key.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn js_get_key(o: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match o {
+        .Some(v) => match v {
+            .Object { .. } => field(v, key),
+            .List { items } => {
+                if !is_array_index(key) {
+                    return .None
+                }
+                let idx: u64 = try { std.num.parse_u64(key)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+                if idx < items.len() { .Some(items[idx].clone()) } else { .None }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn js_strict_eq_opt(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => match (x, y) {
+            (.Null, .Null) => true,
+            (.Bool { value: xv }, .Bool { value: yv }) => xv == yv,
+            (.Number { value: xv }, .Number { value: yv }) => num_eq_text(xv.text, yv.text),
+            (.Str { value: xv }, .Str { value: yv }) => xv == yv,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn add_unique(mut out: Vec<str>, s: str) {
+    if !out.contains(s) {
+        out.push(s.clone())
+    }
+}
+
+priv fn owns_str(owner: Option<str>) -> bool {
+    match owner {
+        .Some(s) => !s.is_empty(),
+        .None => false,
+    }
+}
+
+priv fn owners_of(score: std.json.Value) -> Vec<(str, str)> {
+    let owners: Vec<(str, str)> = []
+    let chains = field_list(score, "chains")
+    for c in chains {
+        let own = field_str(c, "owner") ?? ""
+        let order = field_list(c, "order")
+        for d in order {
+            match value_str(d) {
+                .Some(dev) => {
+                    let i: u64 = 0u64
+                    let found: bool = false
+                    while i < owners.len() {
+                        if owners[i].0 == dev {
+                            owners[i] = (dev.clone(), own.clone())
+                            found = true
+                        }
+                        i += 1u64
+                    }
+                    if !found {
+                        owners.push((dev, own.clone()))
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    owners
+}
+
+priv fn owner_lookup(owners: Vec<(str, str)>, dev: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < owners.len() {
+        if owners[i].0 == dev {
+            return .Some(owners[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn owners_merge(a: Vec<(str, str)>, b: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in a {
+        let found = false
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].0 == pair.0 {
+                out[i] = (pair.0.clone(), pair.1.clone())
+                found = true
+            }
+            i += 1u64
+        }
+        if !found {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    for pair in b {
+        let found = false
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].0 == pair.0 {
+                out[i] = (pair.0.clone(), pair.1.clone())
+                found = true
+            }
+            i += 1u64
+        }
+        if !found {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    out
+}
+
+priv fn track_solo_value(track: Option<std.json.Value>) -> std.json.Value {
+    match track {
+        .Some(t) => match field(t, "solo") {
+            .Some(v) => if v.is_null() { bval(false) } else { v },
+            .None => bval(false),
+        },
+        .None => bval(false),
+    }
+}
+
+priv fn field_output_target(track: std.json.Value, nodes: Vec<str>) -> str {
+    match field(track, "output") {
+        .Some(v) => {
+            if js_truthy(v) {
+                match value_str(v) {
+                    .Some(s) => if nodes.contains(s) { s } else { "premaster" },
+                    .None => "premaster",
+                }
+            } else {
+                "premaster"
+            }
+        }
+        .None => "premaster",
+    }
+}
+
+priv fn edge_add(mut edges: Vec<(str, Vec<str>)>, from: str, to: str) {
+    let i: u64 = 0u64
+    while i < edges.len() {
+        if edges[i].0 == from {
+            let deps = edges[i].1.clone()
+            if !deps.contains(to) {
+                let deps2 = deps
+                deps2.push(to.clone())
+                edges[i] = (from.clone(), deps2)
+            }
+            return
+        }
+        i += 1u64
+    }
+    let deps: Vec<str> = []
+    deps.push(to.clone())
+    edges.push((from.clone(), deps))
+}
+
+priv fn key_node_id(key: std.json.Value) -> Option<str> {
+    if has_field(key, "track") {
+        field_str(key, "track")
+    } else if has_field(key, "bus") {
+        field_str(key, "bus")
+    } else {
+        field_str(key, "return")
+    }
+}
+
+priv fn dependents(score: std.json.Value) -> Vec<(str, Vec<str>)> {
+    let edges: Vec<(str, Vec<str>)> = []
+    let nodes: Vec<str> = []
+    nodes.push("premaster")
+    nodes.push("master")
+    let tracks = field_list(score, "tracks")
+    let buses = field_list(score, "buses")
+    let returns = field_list(score, "returns")
+    for t in tracks.clone() {
+        match field_str(t, "id") {
+            .Some(id) => add_unique(mut nodes, id),
+            .None => {}
+        }
+    }
+    for b in buses.clone() {
+        match field_str(b, "id") {
+            .Some(id) => add_unique(mut nodes, id),
+            .None => {}
+        }
+    }
+    for r in returns.clone() {
+        match field_str(r, "id") {
+            .Some(id) => add_unique(mut nodes, id),
+            .None => {}
+        }
+    }
+    for t in tracks.clone() {
+        let tid = field_str(t, "id") ?? ""
+        let target = field_output_target(t, nodes)
+        edge_add(mut edges, tid, target)
+    }
+    let owners = owners_of(score)
+    let devices = field_list(score, "devices")
+    for d in devices {
+        let did = field_str(d, "id") ?? ""
+        let owner_opt = owner_lookup(owners, did)
+        if owns_str(owner_opt) {
+            let own = owner_opt ?? ""
+            edge_add(mut edges, did, own)
+            match field(d, "key") {
+                .Some(k) => {
+                    if js_truthy(k) {
+                        match key_node_id(k) {
+                            .Some(node) => edge_add(mut edges, node, own),
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let sends = field_list(score, "sends")
+    for s in sends {
+        let from = field_str(s, "from") ?? ""
+        let to = field_str(s, "to") ?? ""
+        edge_add(mut edges, from, to)
+    }
+    for b in field_list(score, "buses") {
+        let bid = field_str(b, "id") ?? ""
+        let out = field_str(b, "output") ?? ""
+        edge_add(mut edges, bid, out)
+    }
+    for r in field_list(score, "returns") {
+        let rid = field_str(r, "id") ?? ""
+        let target = field_output_target(r, nodes)
+        edge_add(mut edges, rid, target)
+    }
+    edge_add(mut edges, "premaster", "master")
+    edges
+}
+
+priv fn edge_deps(edges: Vec<(str, Vec<str>)>, node: str) -> Vec<str> {
+    let i: u64 = 0u64
+    while i < edges.len() {
+        if edges[i].0 == node {
+            return edges[i].1.clone()
+        }
+        i += 1u64
+    }
+    []
+}
+
+priv fn track_uses_pattern(track: std.json.Value, pat_id: str) -> bool {
+    let clips = field_list(track, "clips")
+    for c in clips {
+        match field_str(c, "pattern") {
+            .Some(pid) => if pid == pat_id { return true },
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn mark_automation_side(mut dirty: Vec<str>, score: std.json.Value, lane: std.json.Value) {
+    match field(lane, "target") {
+        .Some(target) => {
+            if !js_truthy(target) {
+                return
+            }
+            let is_send = match field_str(target, "kind") {
+                .Some(k) => k == "send",
+                .None => false,
+            }
+            if is_send {
+                match field_str(target, "id") {
+                    .Some(sid) => {
+                        let sends = field_list(score, "sends")
+                        match find_first_by_id(sends, sid) {
+                            .Some(s) => match field_str(s, "to") {
+                                .Some(t) => if !t.is_empty() { add_unique(mut dirty, t) },
+                                .None => {}
+                            },
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            } else {
+                match field_str(target, "id") {
+                    .Some(id) => if !id.is_empty() { add_unique(mut dirty, id) },
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn mark_automation(mut dirty: Vec<str>, before: std.json.Value, after: std.json.Value, o: Option<std.json.Value>, n: Option<std.json.Value>, owners: Vec<(str, str)>) {
+    match o {
+        .Some(lane) => mark_automation_side(mut dirty, before, lane),
+        .None => {}
+    }
+    match n {
+        .Some(lane) => mark_automation_side(mut dirty, after, lane),
+        .None => {}
+    }
+    match o {
+        .Some(lane) => match field_str(lane, "device") {
+            .Some(dev) => match owner_lookup(owners, dev) {
+                .Some(own) => if !own.is_empty() { add_unique(mut dirty, own) },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    match n {
+        .Some(lane) => match field_str(lane, "device") {
+            .Some(dev) => match owner_lookup(owners, dev) {
+                .Some(own) => if !own.is_empty() { add_unique(mut dirty, own) },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+}
+
+priv fn invalidate(before: std.json.Value, after: std.json.Value) -> Vec<str> {
+    let dirty: Vec<str> = []
+    let old_tracks = build_rows_map(field_list(before, "tracks"))
+    let new_tracks = build_rows_map(field_list(after, "tracks"))
+    let track_ids: Vec<str> = []
+    for pair in old_tracks.clone() {
+        add_unique(mut track_ids, pair.0)
+    }
+    for pair in new_tracks.clone() {
+        add_unique(mut track_ids, pair.0)
+    }
+    let triggers = !js_strict_eq_opt(field(before, "version"), field(after, "version"))
+        || !js_strict_eq_opt(field(before, "bpm"), field(after, "bpm"))
+        || !jobs_same_opt(field(before, "tempoMap"), field(after, "tempoMap"))
+        || !jobs_same_opt(field(before, "meterMap"), field(after, "meterMap"))
+        || !jobs_same_opt(field(before, "assets"), field(after, "assets"))
+        || !jobs_same_opt(field(before, "packages"), field(after, "packages"))
+    if triggers {
+        for tid in track_ids.clone() {
+            add_unique(mut dirty, tid)
+        }
+    }
+    let pat_ids: Vec<str> = []
+    let pats_before = field_list(before, "patterns")
+    let pats_after = field_list(after, "patterns")
+    for p in pats_before.clone() {
+        match field_str(p, "id") {
+            .Some(id) => add_unique(mut pat_ids, id),
+            .None => {}
+        }
+    }
+    for p in pats_after.clone() {
+        match field_str(p, "id") {
+            .Some(id) => add_unique(mut pat_ids, id),
+            .None => {}
+        }
+    }
+    for id in pat_ids {
+        let pb = find_first_by_id(pats_before, id)
+        let pa = find_first_by_id(pats_after, id)
+        if jobs_same_opt(pb, pa) {
+            continue
+        }
+        for pair in old_tracks {
+            if track_uses_pattern(pair.1, id) {
+                add_unique(mut dirty, pair.0)
+            }
+        }
+        for pair in new_tracks {
+            if track_uses_pattern(pair.1, id) {
+                add_unique(mut dirty, pair.0)
+            }
+        }
+    }
+    for tid in track_ids.clone() {
+        let o = assoc_get(old_tracks, tid)
+        let n = assoc_get(new_tracks, tid)
+        match (o, n) {
+            (.Some(ot), .Some(nt)) => {
+                let oo = set_field(ot, "name", sval(""))
+                let nn = set_field(nt, "name", sval(""))
+                if !canonical_eq_value(oo, nn) {
+                    add_unique(mut dirty, tid)
+                }
+            }
+            _ => add_unique(mut dirty, tid),
+        }
+    }
+    let solo_flip = false
+    for tid in track_ids.clone() {
+        let so = track_solo_value(assoc_get(old_tracks, tid))
+        let sn = track_solo_value(assoc_get(new_tracks, tid))
+        if !js_strict_eq_opt(.Some(so), .Some(sn)) {
+            solo_flip = true
+        }
+    }
+    if solo_flip {
+        for tid in track_ids.clone() {
+            add_unique(mut dirty, tid)
+        }
+    }
+    let owners = owners_merge(owners_of(before), owners_of(after))
+    let devices_a = field_list(before, "devices")
+    let devices_b = field_list(after, "devices")
+    for x in devices_b.clone() {
+        let xid = field_str(x, "id") ?? ""
+        let o = find_first_by_id(devices_a, xid)
+        if !jobs_same_opt(o, .Some(x.clone())) {
+            let id = field_str(x, "id") ?? ""
+            match owner_lookup(owners, id) {
+                .Some(own) => if !own.is_empty() { add_unique(mut dirty, own) },
+                .None => {}
+            }
+        }
+    }
+    for x in devices_a.clone() {
+        let xid = field_str(x, "id") ?? ""
+        if find_first_by_id(devices_b, xid).is_none() {
+            let id = field_str(x, "id") ?? ""
+            match owner_lookup(owners, id) {
+                .Some(own) => if !own.is_empty() { add_unique(mut dirty, own) },
+                .None => {}
+            }
+        }
+    }
+    let chains_a = field_list(before, "chains")
+    let chains_b = field_list(after, "chains")
+    let chain_ids: Vec<str> = []
+    for c in chains_a.clone() {
+        match field_str(c, "id") {
+            .Some(id) => add_unique(mut chain_ids, id),
+            .None => {}
+        }
+    }
+    for c in chains_b.clone() {
+        match field_str(c, "id") {
+            .Some(id) => add_unique(mut chain_ids, id),
+            .None => {}
+        }
+    }
+    for id in chain_ids {
+        let oc = find_first_by_id(chains_a, id)
+        let nc = find_first_by_id(chains_b, id)
+        if jobs_same_opt(oc, nc) {
+            continue
+        }
+        match oc {
+            .Some(c) => match field_str(c, "owner") {
+                .Some(own) => add_unique(mut dirty, own),
+                .None => {}
+            },
+            .None => {}
+        }
+        match nc {
+            .Some(c) => match field_str(c, "owner") {
+                .Some(own) => add_unique(mut dirty, own),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    let autos_a = field_list(before, "automation")
+    let autos_b = field_list(after, "automation")
+    for n in autos_b.clone() {
+        let nid = field_str(n, "id") ?? ""
+        let o = find_first_by_id(autos_a, nid)
+        if !jobs_same_opt(o, .Some(n.clone())) {
+            mark_automation(mut dirty, before, after, o, .Some(n.clone()), owners)
+        }
+    }
+    for o in autos_a.clone() {
+        let oid = field_str(o, "id") ?? ""
+        if find_first_by_id(autos_b, oid).is_none() {
+            mark_automation(mut dirty, before, after, .Some(o.clone()), .None, owners)
+        }
+    }
+    let sends_a = field_list(before, "sends")
+    let sends_b = field_list(after, "sends")
+    for x in sends_b.clone() {
+        let xid = field_str(x, "id") ?? ""
+        let o = find_first_by_id(sends_a, xid)
+        if !jobs_same_opt(o, .Some(x.clone())) {
+            match o {
+                .Some(ov) => match field_str(ov, "to") {
+                    .Some(t) => add_unique(mut dirty, t),
+                    .None => {}
+                },
+                .None => {}
+            }
+            match field_str(x, "to") {
+                .Some(t) => add_unique(mut dirty, t),
+                .None => {}
+            }
+        }
+    }
+    for x in sends_a.clone() {
+        let xid = field_str(x, "id") ?? ""
+        if find_first_by_id(sends_b, xid).is_none() {
+            match field_str(x, "to") {
+                .Some(t) => add_unique(mut dirty, t),
+                .None => {}
+            }
+        }
+    }
+    let returns_a = field_list(before, "returns")
+    let returns_b = field_list(after, "returns")
+    for x in returns_b.clone() {
+        let xid = field_str(x, "id") ?? ""
+        let o = find_first_by_id(returns_a, xid)
+        if !jobs_same_opt(o, .Some(x.clone())) {
+            let id = match o {
+                .Some(ov) => field_str(ov, "id") ?? "",
+                .None => field_str(x, "id") ?? "",
+            }
+            add_unique(mut dirty, id)
+        }
+    }
+    for x in returns_a.clone() {
+        let xid = field_str(x, "id") ?? ""
+        if find_first_by_id(returns_b, xid).is_none() {
+            let id = field_str(x, "id") ?? ""
+            add_unique(mut dirty, id)
+        }
+    }
+    let buses_a = field_list(before, "buses")
+    let buses_b = field_list(after, "buses")
+    for x in buses_b.clone() {
+        let xid = field_str(x, "id") ?? ""
+        let o = find_first_by_id(buses_a, xid)
+        if !jobs_same_opt(o, .Some(x.clone())) {
+            let id = match o {
+                .Some(ov) => field_str(ov, "id") ?? "",
+                .None => field_str(x, "id") ?? "",
+            }
+            add_unique(mut dirty, id)
+        }
+    }
+    for x in buses_a.clone() {
+        let xid = field_str(x, "id") ?? ""
+        if find_first_by_id(buses_b, xid).is_none() {
+            let id = field_str(x, "id") ?? ""
+            add_unique(mut dirty, id)
+        }
+    }
+    let g_before = dependents(before)
+    let g_after = dependents(after)
+    let out: Vec<str> = []
+    for d in dirty {
+        add_unique(mut out, d)
+    }
+    let grew = true
+    while grew {
+        grew = false
+        let idx = 0u64
+        while idx < out.len() {
+            let node = out[idx].clone()
+            idx += 1u64
+            let deps_before = edge_deps(g_before, node)
+            for dep in deps_before {
+                if !out.contains(dep) {
+                    out.push(dep.clone())
+                    grew = true
+                }
+            }
+            let deps_after = edge_deps(g_after, node)
+            for dep in deps_after {
+                if !out.contains(dep) {
+                    out.push(dep.clone())
+                    grew = true
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn diff(before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let bpm_a = field(before, "bpm")
+    let bpm_b = field(after, "bpm")
+    if !js_strict_eq_opt(bpm_a, bpm_b) {
+        push_change(mut out, "score", "", "bpm", "change", bpm_a, bpm_b)
+    }
+    walk(mut out, "score", "", "tempoMap", field(before, "tempoMap"), field(after, "tempoMap"))
+    walk(mut out, "score", "", "meterMap", field(before, "meterMap"), field(after, "meterMap"))
+    walk(mut out, "score", "", "sections", field(before, "sections"), field(after, "sections"))
+    let kinds: Vec<str> = ["pattern", "track", "device", "chain", "send", "return", "bus", "automation", "asset", "package"]
+    for kind in kinds {
+        let fname = field_of_kind(kind) ?? "patterns"
+        let rows_a = field_list(before, fname)
+        let rows_b = field_list(after, fname)
+        let ma = build_rows_map(rows_a)
+        let mb = build_rows_map(rows_b)
+        for pair in ma.clone() {
+            let id = pair.0
+            if !assoc_has(mb, id) {
+                push_change(mut out, kind, id, "", "remove", .Some(pair.1.clone()), .None)
+            }
+        }
+        for pair in mb {
+            let id = pair.0
+            let ea = assoc_get(ma, id)
+            match ea {
+                .None => push_change(mut out, kind, id, "", "add", .None, .Some(pair.1.clone())),
+                .Some(old) => walk(mut out, kind, id, "", .Some(old), .Some(pair.1.clone())),
+            }
+        }
+    }
+    let affected = invalidate(before, after)
+    let aff_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for node in affected {
+        aff_items.push(sval(node))
+    }
+    let result = std.json.object()
+    result.push("changes", .List { items: out })
+    result.push("affected", .List { items: aff_items })
+    result.finish()
+}

@@ -1,0 +1,440 @@
+namespace film;
+
+pub const FILM_SAMPLE_RATE: i64 = 48_000
+pub const DEFAULT_FPS: str = "24/1"
+pub const DEFAULT_START_TIMECODE: str = "00:00:00:00"
+
+priv const MAX_SAFE: i64 = 9_007_199_254_740_991
+priv const MIN_SAFE: i64 = -9_007_199_254_740_991
+
+@derive(Copy)
+pub struct FilmRate {
+    pub num: i64,
+    pub den: i64,
+}
+
+@derive(Copy)
+priv struct SmpteInfo {
+    nominalFps: i64,
+    dropFrames: i64,
+    fractional: bool,
+}
+
+@derive(Copy)
+pub struct ParsedTimecode {
+    pub frames: i64,
+    pub dropFrame: bool,
+    pub rate: FilmRate,
+    pub nominalFps: i64,
+}
+
+pub struct SectionStart {
+    pub id: Option<str>,
+    pub name: Option<str>,
+    pub role: str,
+    pub startBar: i64,
+    pub tick: i64,
+    pub scoreSample: i64,
+}
+
+pub struct FilmCue {
+    pub id: str,
+    pub name: str,
+    pub role: str,
+    pub startBar: i64,
+    pub tick: i64,
+    pub sample: i64,
+    pub frame: i64,
+    pub timecode: str,
+}
+
+priv fn max_big() -> std.bigint.BigInt {
+    std.bigint.BigInt.from_i64(MAX_SAFE)
+}
+
+priv fn min_big() -> std.bigint.BigInt {
+    std.bigint.BigInt.from_i64(MIN_SAFE)
+}
+
+priv fn b_rem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    try { a.rem(b)? } catch { std.DivByZero {} => std.bigint.BigInt.zero() }
+}
+
+priv fn b_div(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    try { a.div(b)? } catch { std.DivByZero {} => std.bigint.BigInt.zero() }
+}
+
+priv fn gcd(a0: std.bigint.BigInt, b0: std.bigint.BigInt) -> std.bigint.BigInt {
+    let a = a0.abs()
+    let b = b0.abs()
+    while !b.is_zero() {
+        let r = b_rem(a, b)
+        a = b
+        b = r
+    }
+    a
+}
+
+priv fn to_big(value: i64, label: str) -> Result<std.bigint.BigInt, str> {
+    if value > MAX_SAFE || value < MIN_SAFE {
+        return .Err("$label must be a safe integer")
+    }
+    .Ok(std.bigint.BigInt.from_i64(value))
+}
+
+priv fn big_to_i64(value: std.bigint.BigInt, label: str) -> Result<i64, str> {
+    let out = try {
+        value.to_i64_checked()?
+    } catch {
+        std.Overflow {} => return .Err("$label exceeds safe integer range")
+    }
+    .Ok(out)
+}
+
+priv fn from_big(value: std.bigint.BigInt, label: str) -> Result<i64, str> {
+    if value.cmp(max_big()) is .Greater || value.cmp(min_big()) is .Less {
+        return .Err("$label exceeds safe integer range")
+    }
+    big_to_i64(value, label)
+}
+
+priv fn div_round(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
+    let q = b_div(n, d)
+    let r = n.sub(q.mul(d))
+    let abs_r = if r.is_neg() { r.neg() } else { r }
+    let twice = abs_r.mul(std.bigint.BigInt.from_u64(2))
+    if twice.cmp(d) is .Less {
+        return q
+    }
+    if n.is_neg() {
+        q.sub(std.bigint.BigInt.one())
+    } else {
+        q.add(std.bigint.BigInt.one())
+    }
+}
+
+priv fn rate_from_big(num: std.bigint.BigInt, den: std.bigint.BigInt) -> Result<FilmRate, str> {
+    if num.is_zero() || num.is_neg() || den.is_zero() || den.is_neg() {
+        return .Err("fps must be a positive rational")
+    }
+    let g = gcd(num, den)
+    let n = b_div(num, g)
+    let d = b_div(den, g)
+    if n.cmp(d) is .Less {
+        return .Err("fps ${n.to_str()}/${d.to_str()} must be at least 1/1")
+    }
+    if n.cmp(max_big()) is .Greater || d.cmp(max_big()) is .Greater {
+        return .Err("fps exceeds safe integer range: ${n.to_str()}/${d.to_str()}")
+    }
+    let ni = big_to_i64(n, "fps")?
+    let di = big_to_i64(d, "fps")?
+    .Ok(FilmRate { num: ni, den: di })
+}
+
+pub fn parseRate(input: str) -> Result<FilmRate, str> {
+    let bad_char = false
+    let multiple = false
+    let slash: u64 = input.len
+    for i in 0..input.len {
+        let b = input.byte(i)
+        if b == '/' {
+            if slash != input.len {
+                multiple = true
+            } else {
+                slash = i
+            }
+        } else if b < '0' || b > '9' {
+            bad_char = true
+        }
+    }
+    let bad = bad_char || multiple || slash == input.len
+        || slash < 1 || slash > 32
+        || input.len - slash < 2 || input.len - slash - 1 > 32
+    if bad {
+        return .Err("fps must be a rational string \"num/den\", got ${std.json.encode<str>(input)}")
+    }
+    let left = digits_to_big(input, 0, slash)
+    let right = digits_to_big(input, slash + 1, input.len - slash - 1)
+    rate_from_big(left, right)
+}
+
+priv fn digits_to_big(s: str, from: u64, len: u64) -> std.bigint.BigInt {
+    let v = std.bigint.BigInt.zero()
+    let ten = std.bigint.BigInt.from_u64(10)
+    let i: u64 = 0
+    while i < len {
+        let digit = std.bigint.BigInt.from_u64((s.byte(from + i) - '0').to_u64())
+        v = v.mul(ten).add(digit)
+        i += 1
+    }
+    v
+}
+
+pub fn parseRateParts(num: i64, den: i64) -> Result<FilmRate, str> {
+    if num > MAX_SAFE || num < MIN_SAFE || den > MAX_SAFE || den < MIN_SAFE {
+        return .Err("fps numerator and denominator must be positive safe integers")
+    }
+    rate_from_big(std.bigint.BigInt.from_i64(num), std.bigint.BigInt.from_i64(den))
+}
+
+pub fn rateString(fps: str) -> Result<str, str> {
+    let rate = parseRate(fps)?
+    .Ok("${rate.num}/${rate.den}")
+}
+
+priv fn smpte_info(rate: FilmRate) -> Result<SmpteInfo, str> {
+    let num = std.bigint.BigInt.from_i64(rate.num)
+    let den = std.bigint.BigInt.from_i64(rate.den)
+    let fractional = false
+    let nominal_big = std.bigint.BigInt.zero()
+    if b_rem(num, den).is_zero() {
+        nominal_big = b_div(num, den)
+    } else {
+        let scaled = num.mul(std.bigint.BigInt.from_u64(1_001))
+        let divisor = den.mul(std.bigint.BigInt.from_u64(1_000))
+        if !b_rem(scaled, divisor).is_zero() {
+            return .Err("fps ${rate.num}/${rate.den} has no integer SMPTE nominal rate")
+        }
+        nominal_big = b_div(scaled, divisor)
+        fractional = true
+    }
+    let nominal = big_to_i64(nominal_big, "nominal rate")?
+    if nominal < 1 || nominal > 100 {
+        return .Err("fps ${rate.num}/${rate.den} has unsupported SMPTE nominal rate 1..100")
+    }
+    let drop_frames: i64 = if fractional && (nominal == 30 || nominal == 60) {
+        nominal / 15
+    } else {
+        0
+    }
+    .Ok(SmpteInfo { nominalFps: nominal, dropFrames: drop_frames, fractional })
+}
+
+priv fn frames_per_day(info: SmpteInfo, dropFrame: bool) -> i64 {
+    let n = info.nominalFps
+    if !dropFrame {
+        return n * 86_400
+    }
+    (n * 600 - 9 * info.dropFrames) * 144
+}
+
+pub fn frameToSample(frame: i64, fps: str, sampleRate: i64) -> Result<i64, str> {
+    let rate = parseRate(fps)?
+    if sampleRate <= 0 || sampleRate > MAX_SAFE {
+        return .Err("sampleRate must be a positive safe integer")
+    }
+    let f = to_big(frame, "frame")?
+    let n = f
+        .mul(std.bigint.BigInt.from_i64(sampleRate))
+        .mul(std.bigint.BigInt.from_i64(rate.den))
+    let d = std.bigint.BigInt.from_i64(rate.num)
+    from_big(div_round(n, d), "sample")
+}
+
+pub fn sampleToFrame(sample: i64, fps: str, sampleRate: i64) -> Result<i64, str> {
+    let rate = parseRate(fps)?
+    if sampleRate <= 0 || sampleRate > MAX_SAFE {
+        return .Err("sampleRate must be a positive safe integer")
+    }
+    let s = to_big(sample, "sample")?
+    let n = s.mul(std.bigint.BigInt.from_i64(rate.num))
+    let d = std.bigint.BigInt.from_i64(sampleRate)
+        .mul(std.bigint.BigInt.from_i64(rate.den))
+    from_big(div_round(n, d), "frame")
+}
+
+pub fn pictureFrames(samples: i64, fps: str) -> Result<i64, str> {
+    let rate = parseRate(fps)?
+    let s = to_big(samples, "samples")?
+    let num = std.bigint.BigInt.from_i64(rate.num)
+    let d = std.bigint.BigInt.from_i64(FILM_SAMPLE_RATE)
+        .mul(std.bigint.BigInt.from_i64(rate.den))
+    if s.is_neg() {
+        let q = b_div(s.neg().mul(num), d)
+        return from_big(q.neg(), "picture frames")
+    }
+    let n = s.mul(num).add(d.sub(std.bigint.BigInt.one()))
+    from_big(b_div(n, d), "picture frames")
+}
+
+priv fn pad2(n: i64) -> str {
+    let u = n.to_u64()
+    if u < 10 { "0${u}" } else { "${u}" }
+}
+
+pub fn formatTimecode(frameNumber: i64, fps: str, dropFrame: bool) -> Result<str, str> {
+    let rate = parseRate(fps)?
+    let info = smpte_info(rate)?
+    if dropFrame && info.dropFrames == 0 {
+        return .Err("drop-frame timecode needs 30000/1001 or 60000/1001, got ${rate.num}/${rate.den}")
+    }
+    if frameNumber > MAX_SAFE || frameNumber < MIN_SAFE {
+        return .Err("timecode frame must be a safe integer")
+    }
+    if frameNumber < 0 {
+        return .Err("timecode frame must be non-negative")
+    }
+    let day = frames_per_day(info, dropFrame)
+    let frames = frameNumber % day
+    let n = info.nominalFps
+    if !dropFrame {
+        let ff = frames % n
+        let total_seconds = frames / n
+        let s = total_seconds % 60
+        let total_minutes = total_seconds / 60
+        let m = total_minutes % 60
+        let h = total_minutes / 60
+        return .Ok("${pad2(h)}:${pad2(m)}:${pad2(s)}:${pad2(ff)}")
+    }
+    let drop = info.dropFrames
+    let per_minute = n * 60 - drop
+    let per_ten = n * 600 - 9 * drop
+    let f0 = frames % (per_ten * 144)
+    let ten = f0 / per_ten
+    let rem = f0 % per_ten
+    let label = f0 + drop * 9 * ten
+    if rem > drop {
+        label += drop * ((rem - drop) / per_minute)
+    }
+    let ff = label % n
+    let total_seconds = label / n
+    let s = total_seconds % 60
+    let total_minutes = total_seconds / 60
+    let m = total_minutes % 60
+    let h = total_minutes / 60
+    .Ok("${pad2(h)}:${pad2(m)}:${pad2(s)};${pad2(ff)}")
+}
+
+priv fn digit2(s: str, at: u64) -> i64 {
+    (s.byte(at) - '0').to_i64() * 10 + (s.byte(at + 1) - '0').to_i64()
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn parseTimecode(text: str, fps: str) -> Result<ParsedTimecode, str> {
+    let rate = parseRate(fps)?
+    let info = smpte_info(rate)?
+    let bad_tc = "timecode must be HH:MM:SS:FF or HH:MM:SS;FF, got ${std.json.encode<str>(text)}"
+    if text.len != 11 {
+        return .Err(bad_tc)
+    }
+    let sep = text.byte(8)
+    let shape = text.byte(2) == ':' && text.byte(5) == ':'
+        && (sep == ':' || sep == ';')
+        && is_digit(text.byte(0)) && is_digit(text.byte(1))
+        && is_digit(text.byte(3)) && is_digit(text.byte(4))
+        && is_digit(text.byte(6)) && is_digit(text.byte(7))
+        && is_digit(text.byte(9)) && is_digit(text.byte(10))
+    if !shape {
+        return .Err(bad_tc)
+    }
+    let h = digit2(text, 0)
+    let m = digit2(text, 3)
+    let s = digit2(text, 6)
+    let ff = digit2(text, 9)
+    let nominal = info.nominalFps
+    let drop = sep == ';'
+    if h > 23 || m > 59 || s > 59 || ff >= nominal {
+        return .Err("timecode out of range for ${nominal} fps: ${std.json.encode<str>(text)}")
+    }
+    if drop && info.dropFrames == 0 {
+        return .Err("drop-frame timecode needs 30000/1001 or 60000/1001, got ${rate.num}/${rate.den}")
+    }
+    let mut_frames = nominal * 3_600 * h + nominal * 60 * m + nominal * s + ff
+    if drop {
+        let total_minutes = h * 60 + m
+        mut_frames -= info.dropFrames * (total_minutes - total_minutes / 10)
+    }
+    let frames = mut_frames
+    if frames > MAX_SAFE || frames < MIN_SAFE {
+        return .Err("timecode frame exceeds safe integer range")
+    }
+    let canonical = formatTimecode(frames, fps, drop)?
+    if canonical != text {
+        let label = if drop { "drop-frame " } else { "" }
+        return .Err("invalid ${label}timecode ${std.json.encode<str>(text)}")
+    }
+    .Ok(ParsedTimecode { frames, dropFrame: drop, rate, nominalFps: nominal })
+}
+
+pub fn timecodeToFrames(text: str, fps: str) -> Result<i64, str> {
+    match parseTimecode(text, fps) {
+        .Ok(parsed) => .Ok(parsed.frames),
+        .Err(error) => .Err(error),
+    }
+}
+
+pub fn framesToTimecode(frames: i64, fps: str, dropFrame: bool) -> Result<str, str> {
+    formatTimecode(frames, fps, dropFrame)
+}
+
+pub fn shiftTimecode(startTimecode: str, offsetFrames: i64, fps: str) -> Result<str, str> {
+    let parsed = parseTimecode(startTimecode, fps)?
+    if offsetFrames > MAX_SAFE || offsetFrames < MIN_SAFE {
+        return .Err("offsetFrames must be a safe integer")
+    }
+    let info = smpte_info(parsed.rate)?
+    let day = frames_per_day(info, parsed.dropFrame)
+    let raw = parsed.frames + offsetFrames
+    let total = ((raw % day) + day) % day
+    formatTimecode(total, fps, parsed.dropFrame)
+}
+
+pub fn filmCues(
+    starts: Vec<SectionStart>,
+    samples: i64,
+    fps: str,
+    startTimecode: str,
+) -> Result<Vec<FilmCue>, str> {
+    let start = parseTimecode(startTimecode, fps)?
+    if samples <= 0 || samples > MAX_SAFE {
+        return .Err("filmManifest: frames must be a positive audio sample-frame count")
+    }
+    let placement = frameToSample(start.frames, fps, FILM_SAMPLE_RATE)?
+    let used: Set<str> = Set.new()
+    let cues: Vec<FilmCue> = Vec.new()
+    let index: u64 = 0
+    for section in starts {
+        let score_sample = section.scoreSample
+        if score_sample < samples {
+            let base = if section.id is .Some(id) {
+                id.clone()
+            } else {
+                "section-${index + 1}"
+            }
+            let mut_id = base.clone()
+            let suffix: i64 = 2
+            while used.contains(mut_id) {
+                mut_id = "${base}-${suffix}"
+                suffix += 1
+            }
+            used.insert(mut_id.clone())
+            let name = if section.name is .Some(n) {
+                n.clone()
+            } else if section.id is .Some(id) {
+                id.clone()
+            } else {
+                "${section.role} ${index + 1}"
+            }
+            let sample_big = std.bigint.BigInt.from_i64(placement)
+                .add(std.bigint.BigInt.from_i64(score_sample))
+            let sample = from_big(sample_big, "filmManifest: cue sample")?
+            let frame = sampleToFrame(sample, fps, FILM_SAMPLE_RATE)?
+            let timecode = formatTimecode(frame, fps, start.dropFrame)?
+            cues.push(FilmCue {
+                id: mut_id,
+                name,
+                role: section.role.clone(),
+                startBar: section.startBar,
+                tick: section.tick,
+                sample,
+                frame,
+                timecode,
+            })
+        }
+        index += 1
+    }
+    .Ok(cues)
+}

@@ -1,0 +1,334 @@
+namespace score
+
+priv fn parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn note_extra(fields: str) -> std.json.Value {
+    let notes = "{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100${fields}}"
+    parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[${notes}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+}
+
+priv fn fields_score(notes: str, track_extra: str, score_extra: str) -> std.json.Value {
+    parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[${notes}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]${track_extra}}]${score_extra}}")
+}
+
+priv fn err_of(r: Result<(), str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(m) => m.clone(),
+    }
+}
+
+test "native-valid-minimal-expands" {
+    let s = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":7}]}]}")
+    assert validate(s).is_ok()
+    let out = expand(s)
+    assert out.is_ok()
+    let v = match out {
+        .Ok(x) => x,
+        .Err(_) => std.json.Value.Null,
+    }
+    assert std.json.encode<std.json.Value>(v) == "[{\"id\":\"t\",\"name\":\"T\",\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":67,\"velocity\":100},{\"at\":960,\"duration\":480,\"pitch\":67,\"velocity\":100}],\"allowOverlap\":false}]"
+}
+
+test "native-expressive-note-expansion" {
+    let s = note_extra(",\"articulation\":\"pizz\",\"legato\":true,\"detuneCents\":-37.5,\"pan\":-0.4,\"bendCents\":{\"from\":-100,\"to\":0,\"ticks\":120},\"expression\":{\"bend\":[{\"offsetTick\":0,\"semitones\":0},{\"offsetTick\":480,\"semitones\":2}],\"pressure\":[{\"offsetTick\":120,\"value\":0.5}]}")
+    assert validate(s).is_ok()
+    let out = match expand(s) {
+        .Ok(x) => x,
+        .Err(_) => std.json.Value.Null,
+    }
+    let enc = std.json.encode<std.json.Value>(out)
+    assert enc.contains("\"articulation\":\"pizz\"")
+    assert enc.contains("\"legato\":true")
+    assert enc.contains("\"detuneCents\":-37.5")
+    assert enc.contains("\"pan\":-0.4")
+    assert enc.contains("\"bendCents\":{\"from\":-100,\"to\":0,\"ticks\":120}")
+    assert enc.contains("\"expression\":{\"bend\":[{\"offsetTick\":0,\"semitones\":0},{\"offsetTick\":480,\"semitones\":2}],\"pressure\":[{\"offsetTick\":120,\"value\":0.5}]}")
+    let plain = note_extra(",\"legato\":false,\"detuneCents\":0,\"pan\":0")
+    let pout = match expand(plain) {
+        .Ok(x) => x,
+        .Err(_) => std.json.Value.Null,
+    }
+    assert std.json.encode<std.json.Value>(pout) == "[{\"id\":\"t\",\"name\":\"T\",\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}],\"allowOverlap\":false}]"
+}
+
+test "native-unknown-field-diagnostics" {
+    let r = validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"bogus\":1}"))
+    assert err_of(r) == "UNKNOWN_FIELD: unknown field \"bogus\" in score; allowed: version, bpm, tempoMap, meterMap, sections, patterns, tracks, devices, chains, sends, returns, buses, automation, assets, packages"
+    let r2 = validate(note_extra(",\"expression\":{\"vibrato\":[]}"))
+    assert err_of(r2) == "UNKNOWN_FIELD: unknown field \"vibrato\" in expression of pattern \"p\" note \"n\"; allowed: bend, pressure, brightness"
+    let r3 = validate(parse("{\"version\":1,\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"bogus\":1}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}"))
+    assert err_of(r3) == "UNKNOWN_FIELD: unknown field \"bogus\" in tempoMap; allowed: atTick, bpm, curve"
+    let r4 = validate(note_extra(",\"expression\":{\"from\":1,\"to\":0.5,\"ticks\":10,\"extra\":1}"))
+    assert err_of(r4) == "UNKNOWN_FIELD: unknown field \"extra\" in expression of pattern \"p\" note \"n\"; allowed: from, to, at, ticks"
+}
+
+test "native-section-validation" {
+    let ok = parse("{\"version\":1,\"bpm\":120,\"sections\":[{\"role\":\"hook\",\"startBar\":1,\"id\":\"a\",\"name\":\"A\",\"energyTarget\":0.5,\"expectLift\":false}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    assert validate(ok).is_ok()
+    let bad_role = fields_score("", "", ",\"sections\":[{\"role\":\"Not Valid!\",\"startBar\":1}]")
+    assert err_of(validate(bad_role)) == "section role must match ^[a-z][a-z0-9-]{0,63}$ (known roles with defaults: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude), got \"Not Valid!\""
+    let missing_role = fields_score("", "", ",\"sections\":[{\"startBar\":1}]")
+    assert err_of(validate(missing_role)) == "section role must match ^[a-z][a-z0-9-]{0,63}$ (known roles with defaults: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude), got undefined"
+    let dup = fields_score("", "", ",\"sections\":[{\"role\":\"intro\",\"startBar\":1},{\"role\":\"verse\",\"startBar\":1}]")
+    assert err_of(validate(dup)) == "section startBar must increase"
+    let energy = fields_score("", "", ",\"sections\":[{\"role\":\"intro\",\"startBar\":1,\"energyTarget\":2}]")
+    assert err_of(validate(energy)) == "section energyTarget must be a number in 0..1"
+    let lift = fields_score("", "", ",\"sections\":[{\"role\":\"intro\",\"startBar\":1,\"expectLift\":\"no\"}]")
+    assert err_of(validate(lift)) == "section expectLift must be a boolean"
+    let dupid = fields_score("", "", ",\"sections\":[{\"role\":\"intro\",\"startBar\":1,\"id\":\"x\"},{\"role\":\"verse\",\"startBar\":2,\"id\":\"x\"}]")
+    assert err_of(validate(dupid)) == "duplicate section ID: x"
+    let badname = fields_score("", "", ",\"sections\":[{\"role\":\"intro\",\"startBar\":1,\"name\":\"   \"}]")
+    assert err_of(validate(badname)) == "section name must be a non-empty string up to 256 chars"
+}
+
+test "native-note-range-diagnostics" {
+    let bad_at = fields_score("{\"id\":\"n\",\"at\":3840,\"duration\":1,\"pitch\":60,\"velocity\":100}", "", "")
+    assert err_of(validate(bad_at)) == "NOTE_RANGE: pattern \"p\" note \"n\": starts at 3840, past pattern length 3840"
+    let bad_dur = fields_score("{\"id\":\"n\",\"at\":0,\"duration\":0,\"pitch\":60,\"velocity\":100}", "", "")
+    assert err_of(validate(bad_dur)) == "NOTE_RANGE: pattern \"p\" note \"n\": duration must be an integer >= 1"
+    let bad_end = fields_score("{\"id\":\"n\",\"at\":3800,\"duration\":100,\"pitch\":60,\"velocity\":100}", "", "")
+    assert err_of(validate(bad_end)) == "NOTE_RANGE: pattern \"p\" note \"n\": ends at 3900, past pattern length 3840"
+    let bad_pitch = fields_score("{\"id\":\"n\",\"at\":0,\"duration\":1,\"pitch\":128,\"velocity\":100}", "", "")
+    assert err_of(validate(bad_pitch)) == "pattern \"p\" note \"n\": pitch must be an integer in 0..127"
+    let bad_vel = fields_score("{\"id\":\"n\",\"at\":0,\"duration\":1,\"pitch\":60,\"velocity\":0}", "", "")
+    assert err_of(validate(bad_vel)) == "pattern \"p\" note \"n\": velocity must be an integer in 1..127"
+    let bad_start = fields_score("{\"id\":\"n\",\"at\":-1,\"duration\":1,\"pitch\":60,\"velocity\":100}", "", "")
+    assert err_of(validate(bad_start)) == "pattern \"p\" note \"n\": note start must be an integer >= 0"
+}
+
+test "native-gesture-validation" {
+    let ramp_hi = note_extra(",\"expression\":{\"from\":1,\"to\":2,\"ticks\":10}")
+    let r = err_of(validate(ramp_hi))
+    assert r == "NOTE_RANGE: pattern \"p\" note \"n\": expression endpoints must be within 0..1"
+    let ramp_lo = note_extra(",\"bendCents\":{\"from\":-4801,\"to\":0,\"ticks\":10}")
+    assert err_of(validate(ramp_lo)) == "NOTE_RANGE: pattern \"p\" note \"n\": bendCents endpoints must be within -4800..4800"
+    let ramp_ticks = note_extra(",\"bendCents\":{\"from\":0,\"to\":0,\"at\":268435455,\"ticks\":1}")
+    assert err_of(validate(ramp_ticks)) == "pattern \"p\" note \"n\": bendCents.ticks must be an integer in 1..0"
+    let curve = note_extra(",\"expression\":{\"bend\":[{\"offsetTick\":5,\"semitones\":0},{\"offsetTick\":5,\"semitones\":1}]}")
+    assert err_of(validate(curve)) == "pattern \"p\" note \"n\": expression.bend offsetTick must increase"
+    let curve_range = note_extra(",\"expression\":{\"pressure\":[{\"offsetTick\":10,\"value\":2}]}")
+    assert err_of(validate(curve_range)) == "pattern \"p\" note \"n\": expression.pressure value must be a number in 0..1"
+    let curve_off = note_extra(",\"expression\":{\"bend\":[{\"offsetTick\":481,\"semitones\":1}]}")
+    assert err_of(validate(curve_off)) == "pattern \"p\" note \"n\": expression.bend offsetTick must be an integer in 0..480"
+    let art = note_extra(",\"articulation\":\"\"")
+    assert err_of(validate(art)) == "pattern \"p\" note \"n\": articulation must be a non-empty string up to 64 chars"
+    let detune = note_extra(",\"detuneCents\":1201")
+    assert err_of(validate(detune)) == "pattern \"p\" note \"n\": detuneCents must be a number in -1200..1200"
+    let pan = note_extra(",\"pan\":1.5")
+    assert err_of(validate(pan)) == "pattern \"p\" note \"n\": pan must be a number in -1..1"
+}
+
+test "native-clip-diagnostics-and-limits" {
+    let base_track = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[CLIP]}]}"
+    let missing = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"zzz\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    assert err_of(validate(missing)) == "MISSING_PATTERN: Missing pattern: zzz"
+    let rep0 = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":0,\"transpose\":0}]}]}")
+    assert err_of(validate(rep0)) == "track \"t\" clip 0: repeats must be an integer >= 1"
+    let trans = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":128}]}]}")
+    assert err_of(validate(trans)) == "track \"t\" clip 0: transpose must be an integer in -127..127"
+    let tpit = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":1,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":100}]}]}")
+    assert err_of(validate(tpit)) == "track \"t\" clip 0: transposed pitch must be an integer in 0..127"
+    let ends = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":268435400,\"repeats\":2,\"transpose\":0}]}]}")
+    assert err_of(validate(ends)) == "track \"t\" clip 0: ends at 268437320, past max tick 268435455"
+    let limit = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":1,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":1,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":100001,\"transpose\":0}]}]}")
+    assert err_of(validate(limit)) == "Expanded note limit exceeded"
+    let _ = base_track
+}
+
+test "native-overlap-diagnostics" {
+    let layered = fields_score("{\"id\":\"long\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":90},{\"id\":\"short\",\"at\":100,\"duration\":5,\"pitch\":60,\"velocity\":80}", "", "")
+    assert err_of(validate(layered)) == "OVERLAPPING_NOTES: Overlapping pitch 60 on track \"t\" at tick 100: pattern \"p\" note \"long\" and pattern \"p\" note \"short\""
+    let many = fields_score("{\"id\":\"long\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":90},{\"id\":\"a\",\"at\":100,\"duration\":5,\"pitch\":60,\"velocity\":80},{\"id\":\"b\",\"at\":110,\"duration\":5,\"pitch\":60,\"velocity\":80}", "", "")
+    assert err_of(validate(many)) == "OVERLAPPING_NOTES: Overlapping pitch 60 on track \"t\" at tick 100: pattern \"p\" note \"long\" and pattern \"p\" note \"a\" (+1 more same-pitch overlap; see overlaps)"
+    let track_ok = fields_score("{\"id\":\"long\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":90},{\"id\":\"short\",\"at\":100,\"duration\":5,\"pitch\":60,\"velocity\":80}", ",\"allowOverlap\":true", "")
+    assert validate(track_ok).is_ok()
+    let pedal = fields_score("{\"id\":\"long\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":90},{\"id\":\"short\",\"at\":100,\"duration\":5,\"pitch\":60,\"velocity\":80}", "", ",\"automation\":[{\"id\":\"sus\",\"target\":{\"kind\":\"track\",\"id\":\"t\",\"parameter\":\"cc64\"},\"unit\":\"cc\",\"curve\":\"step\",\"points\":[{\"tick\":0,\"value\":127}]}]")
+    assert validate(pedal).is_ok()
+    let pout = match expand(pedal) {
+        .Ok(x) => x,
+        .Err(_) => std.json.Value.Null,
+    }
+    assert std.json.encode<std.json.Value>(pout).contains("\"allowOverlap\":true")
+    let other = fields_score("{\"id\":\"long\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":90},{\"id\":\"short\",\"at\":100,\"duration\":5,\"pitch\":60,\"velocity\":80}", "", ",\"automation\":[{\"id\":\"sus\",\"target\":{\"kind\":\"track\",\"id\":\"t2\",\"parameter\":\"cc64\"},\"unit\":\"cc\",\"curve\":\"step\",\"points\":[{\"tick\":0,\"value\":127}]}]")
+    assert err_of(validate(other)).contains("OVERLAPPING_NOTES")
+}
+
+test "native-audio-clip-validation" {
+    let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let one = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${h}\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"vocal\",\"targetTicks\":960,\"pitchSt\":-7,\"formantPreserve\":true,\"warpMarkers\":[{\"sourceSec\":0.5,\"beat\":1},{\"sourceSec\":1.0,\"beat\":2}]}}]}]}")
+    assert validate(one).is_ok()
+    let bad_asset = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"xyz\",\"anchor\":{\"tick\":0}}]}]}")
+    assert err_of(validate(bad_asset)) == "track \"a\" audio clip \"c\": asset must be a sha256 hex digest"
+    let bad_anchor = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${h}\",\"anchor\":{\"tick\":1,\"frame\":2}}]}]}")
+    assert err_of(validate(bad_anchor)) == "track \"a\" audio clip \"c\": anchor needs exactly one of tick or frame"
+    let bad_lane = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${h}\",\"anchor\":{\"tick\":0},\"lane\":256}]}]}")
+    assert err_of(validate(bad_lane)) == "track \"a\" audio clip \"c\": lane must be an integer in 0..255"
+    let bad_mode = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${h}\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"wsola\"}}]}]}")
+    assert err_of(validate(bad_mode)) == "track \"a\" audio clip \"c\": warp.mode must be one of none, repitch, beats, vocal, poly"
+    let none_shift = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${h}\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"none\",\"pitchSt\":2}}]}]}")
+    assert err_of(validate(none_shift)) == "track \"a\" audio clip \"c\": warp.mode none cannot stretch or pitch-shift; use repitch, beats, vocal or poly"
+    let repitch = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${h}\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"repitch\",\"targetTicks\":960,\"pitchSt\":2}}]}]}")
+    assert err_of(validate(repitch)) == "track \"a\" audio clip \"c\": repitch derives pitch from targetTicks; drop pitchSt or targetTicks"
+    let markers = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${h}\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"beats\",\"warpMarkers\":[{\"sourceSec\":1,\"beat\":2},{\"sourceSec\":0.5,\"beat\":1}]}}]}]}")
+    assert err_of(validate(markers)) == "track \"a\" audio clip \"c\": warpMarkers must strictly increase in sourceSec and beat"
+    let unknown = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${h}\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"beats\",\"warpMarkers\":[{\"sourceSec\":0.5,\"beat\":1,\"bogus\":1}]}}]}]}")
+    assert err_of(validate(unknown)) == "UNKNOWN_FIELD: unknown field \"bogus\" in warpMarker of track \"a\" audioClip 0; allowed: sourceSec, beat"
+}
+
+test "native-meter-grid-diagnostics" {
+    let off = parse("{\"version\":1,\"bpm\":120,\"meterMap\":[{\"atTick\":1000,\"numerator\":3,\"denominator\":4}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    let r = err_of(validate(off))
+    assert r.contains("METER_NOT_ON_BAR_LINE: meterMap[0] atTick 1000 is mid-bar: bar 1 of the default 4/4 before the first point spans ticks 0..3840 (3840 ticks per bar)")
+    assert r.contains("nearest valid atTick is 0 (start of bar 1); the neighbouring bar line is 3840")
+    let shift = parse("{\"version\":1,\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":6,\"denominator\":8},{\"atTick\":7680,\"numerator\":3,\"denominator\":4}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    let r2 = err_of(validate(shift))
+    assert r2.contains("meterMap[1] atTick 7680 is mid-bar: bar 3 of the 6/8 section that starts at tick 0 spans ticks 5760..8640 (2880 ticks per bar)")
+    assert r2.contains("nearest valid atTick is 8640 (start of bar 4); the neighbouring bar line is 5760")
+    let dup = parse("{\"version\":1,\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":4,\"denominator\":4},{\"atTick\":1,\"numerator\":3,\"denominator\":4}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(dup)).contains("nearest valid atTick is 3840")
+    let pow2 = parse("{\"version\":1,\"bpm\":120,\"meterMap\":[{\"atTick\":0,\"numerator\":3,\"denominator\":3}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(pow2)) == "meterMap denominator must be a power of two, got 3"
+    let tempo = parse("{\"version\":1,\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120},{\"atTick\":0,\"bpm\":130}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(tempo)) == "tempoMap atTick must increase"
+    let curve = parse("{\"version\":1,\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":\"exp\"}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(curve)) == "tempoMap curve must be \"step\" or \"linear\", got \"exp\""
+}
+
+test "native-devices-routing-packages" {
+    let ok = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"tables\":{\"a\":[1,2],\"b\":\"builtin:x\",\"c\":{\"ref\":\"asset:64\",\"frames\":4}}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}],\"packages\":[{\"id\":\"p\",\"version\":\"1.0.0\",\"hash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}")
+    assert validate(ok).is_ok()
+    let tables = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.gain\",\"params\":{},\"tables\":{}}]}")
+    assert err_of(validate(tables)) == "Device tables are only for type dsl"
+    let tbl_empty = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"tables\":{\"a\":{}}}]}")
+    assert err_of(validate(tbl_empty)) == "Table a needs a ref or data"
+    let params = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"stock.gain\"}]}")
+    assert err_of(validate(params)) == "Expected params object"
+    let pkg = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"packages\":[{\"id\":\"p\",\"version\":\"1\",\"hash\":\"md5-x\"}]}")
+    assert err_of(validate(pkg)) == "Invalid package lock"
+    let chain = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\"}]}")
+    assert err_of(validate(chain)) == "Expected insert order"
+    let points = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"automation\":[{\"id\":\"a\"}]}")
+    assert err_of(validate(points)) == "Expected automation points"
+}
+
+test "native-shape-and-capacity-errors" {
+    assert err_of(validate(parse("[]"))) == "Expected score object"
+    assert err_of(validate(parse("{\"version\":2,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}"))) == "Expected score version 1"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":29,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}"))) == "bpm must be an integer in 30..300"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120}"))) == "Expected patterns array"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[]}"))) == "Expected tracks array"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[]}"))) == "track count must be an integer in 1..128"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]},{\"id\":\"t\",\"name\":\"U\",\"clips\":[]}]}"))) == "Invalid or duplicate track ID: t"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\" \",\"clips\":[]}]}"))) == "Invalid name for t"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\"}]}"))) == "Expected clips for t"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":0,\"notes\":[]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}"))) == "pattern \"p\" length must be an integer in 1..268435455"
+    assert err_of(validate(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"a\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0}},{\"id\":\"a\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":1}}]}]}"))) == "track \"t\" audio clip \"a\": id must be a unique non-empty string"
+}
+test "native-multi-track-overlap-diagnostics" {
+    let s = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"long\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":90},{\"id\":\"short\",\"at\":100,\"duration\":5,\"pitch\":60,\"velocity\":80}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"One\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"t2\",\"name\":\"Two\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    assert err_of(validate(s)) == "OVERLAPPING_NOTES: Overlapping pitch 60 on track \"t1\" at tick 100: pattern \"p\" note \"long\" and pattern \"p\" note \"short\" (+1 more same-pitch overlap; see overlaps)"
+}
+
+test "native-multi-track-note-limit" {
+    let s = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":1,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":1,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t1\",\"name\":\"One\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":50000,\"transpose\":0}]},{\"id\":\"t2\",\"name\":\"Two\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":50001,\"transpose\":0}]}]}")
+    assert err_of(validate(s)) == "Expanded note limit exceeded"
+}
+
+test "native-meter-validation-order" {
+    let s = parse("{\"version\":1,\"bpm\":120,\"meterMap\":[{\"atTick\":1000,\"numerator\":3,\"denominator\":4},{\"atTick\":2000,\"numerator\":4,\"denominator\":3}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(s)) == "meterMap denominator must be a power of two, got 3"
+    let bad = parse("{\"version\":1,\"bpm\":120,\"meterMap\":[{\"atTick\":1000,\"numerator\":3,\"denominator\":4},{\"atTick\":2000,\"numerator\":0,\"denominator\":4}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(bad)) == "meterMap numerator must be an integer in 1..32"
+}
+
+test "native-note-large-values-and-id-display" {
+    let huge_at = fields_score("{\"id\":\"n\",\"at\":9007199254740992,\"duration\":1,\"pitch\":60,\"velocity\":100}", "", "")
+    assert err_of(validate(huge_at)) == "NOTE_RANGE: pattern \"p\" note \"n\": starts at 9007199254740992, past pattern length 3840"
+    let huge_dur = fields_score("{\"id\":\"n\",\"at\":0,\"duration\":9007199254740992,\"pitch\":60,\"velocity\":100}", "", "")
+    assert err_of(validate(huge_dur)) == "NOTE_RANGE: pattern \"p\" note \"n\": ends at 9007199254740992, past pattern length 3840"
+    let arr_id = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":[1,2],\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(arr_id)) == "Invalid or duplicate track ID: 1,2"
+    let obj_id = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":{\"a\":1},\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(obj_id)) == "Invalid or duplicate track ID: [object Object]"
+    let num_id = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":7,\"name\":\"T\",\"clips\":[]}]}")
+    assert err_of(validate(num_id)) == "Invalid or duplicate track ID: 7"
+}
+
+test "native-missing-pattern-display" {
+    let arr = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":[1,2],\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    assert err_of(validate(arr)) == "MISSING_PATTERN: Missing pattern: 1,2"
+    let obj = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":{\"a\":1},\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    assert err_of(validate(obj)) == "MISSING_PATTERN: Missing pattern: [object Object]"
+}
+
+test "native-expand-ordering-and-defaults" {
+    let s = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"q\",\"length\":3840,\"notes\":[{\"id\":\"b\",\"at\":0,\"duration\":200,\"pitch\":64,\"velocity\":90,\"articulation\":\"pizz\",\"detuneCents\":12,\"pan\":-0.5}]},{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":100,\"pitch\":60,\"velocity\":100,\"legato\":true,\"detuneCents\":0,\"pan\":0}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"allowOverlap\":true,\"clips\":[{\"pattern\":\"q\",\"at\":0,\"repeats\":1,\"transpose\":0},{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let out = match expand(s) {
+        .Ok(x) => x,
+        .Err(_) => std.json.Value.Null,
+    }
+    assert std.json.encode<std.json.Value>(out) == "[{\"id\":\"t\",\"name\":\"T\",\"notes\":[{\"at\":0,\"duration\":200,\"pitch\":64,\"velocity\":90,\"articulation\":\"pizz\",\"detuneCents\":12,\"pan\":-0.5},{\"at\":0,\"duration\":100,\"pitch\":60,\"velocity\":100,\"legato\":true}],\"allowOverlap\":true}]"
+}
+
+test "native-pattern-overlap-does-not-mark-track-layered" {
+    let s = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"allowOverlap\":true,\"notes\":[{\"id\":\"long\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":90},{\"id\":\"short\",\"at\":100,\"duration\":5,\"pitch\":60,\"velocity\":80}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    assert validate(s).is_ok()
+    let out = match expand(s) {
+        .Ok(x) => x,
+        .Err(_) => std.json.Value.Null,
+    }
+    assert std.json.encode<std.json.Value>(out).contains("\"allowOverlap\":false")
+}
+
+test "native-unknown-key-contexts" {
+    let track_extra = fields_score("", ",\"extra\":1", "")
+    assert err_of(validate(track_extra)) == "UNKNOWN_FIELD: unknown field \"extra\" in track \"t\"; allowed: id, name, clips, audioClips, output, gainDb, pan, mute, solo, allowOverlap, frozen"
+    let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let anchor_extra = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"a\",\"name\":\"A\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"aaa\",\"anchor\":{\"extra\":1}}]}]}")
+    assert err_of(validate(anchor_extra)) == "UNKNOWN_FIELD: unknown field \"extra\" in anchor of track \"a\" audioClip 0; allowed: tick, frame"
+    let key_extra = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"key\":{\"track\":\"t\",\"bogus\":1}}]}")
+    assert err_of(validate(key_extra)) == "UNKNOWN_FIELD: unknown field \"bogus\" in key of device \"d\"; allowed: track, bus, return, tap"
+    let _ = h
+}
+
+test "native-device-dsl-defaults-and-table-errors" {
+    let ok = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"tables\":{\"a\":{\"data\":[1,2],\"frames\":2},\"b\":\"builtin:x\"}}]}")
+    assert validate(ok).is_ok()
+    let frames = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"tables\":{\"a\":{\"data\":[1],\"frames\":1.5}}}]}")
+    assert err_of(validate(frames)) == "Expected table a frames integer"
+    let ref_bad = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"tables\":{\"a\":{\"ref\":7}}}]}")
+    assert err_of(validate(ref_bad)) == "Expected table a ref string"
+    let data_bad = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"tables\":{\"a\":[1,\"x\"]}}]}")
+    assert err_of(validate(data_bad)) == "Expected table a data: up to 8192 finite numbers"
+    let table_bad = parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"tables\":{\"a\":1}}]}")
+    assert err_of(validate(table_bad)) == "Expected table a object"
+}
+
+test "native-zero-note-large-repeats-stays-bounded" {
+    let s = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":1,\"notes\":[]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":268435455,\"transpose\":0}]}]}")
+    assert validate(s).is_ok()
+    let out = expand(s)
+    assert out.is_ok()
+}
+
+test "native-expand-number-formatting" {
+    let s = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":10,\"pitch\":60,\"velocity\":100,\"detuneCents\":0.00001,\"pan\":0.000001},{\"id\":\"b\",\"at\":0,\"duration\":10,\"pitch\":62,\"velocity\":100,\"detuneCents\":1e-7,\"pan\":-1e-7}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let out = match expand(s) {
+        .Ok(x) => x,
+        .Err(_) => std.json.Value.Null,
+    }
+    assert std.json.encode<std.json.Value>(out) == "[{\"id\":\"t\",\"name\":\"T\",\"notes\":[{\"at\":0,\"duration\":10,\"pitch\":60,\"velocity\":100,\"detuneCents\":0.00001,\"pan\":0.000001},{\"at\":0,\"duration\":10,\"pitch\":62,\"velocity\":100,\"detuneCents\":1e-7,\"pan\":-1e-7}],\"allowOverlap\":false}]"
+}
+
+test "native-expand-propagates-validation-error" {
+    let r = match expand(parse("[]")) {
+        .Ok(_) => "",
+        .Err(m) => m.clone(),
+    }
+    assert r == "Expected score object"
+    let bad = expand(parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[],\"bogus\":1}"))
+    assert bad.is_err()
+}

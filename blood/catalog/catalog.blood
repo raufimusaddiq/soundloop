@@ -1,0 +1,262 @@
+namespace catalog
+
+pub fn describe() -> std.json.Value {
+    parse_const(DESCRIBE_JSON)
+}
+
+pub fn query(name: str, args: std.json.Value) -> Result<std.json.Value, str> {
+    if name == "guide" { return query_guide(args) }
+    if name == "schema" { return query_schema(args) }
+    if name == "device" { return query_device(args) }
+    if name == "workflow" { return query_workflow(args) }
+    if name == "rules" { return query_rules(args) }
+    if name == "patch" { return query_patch(args) }
+    if name == "patches" { return query_patches(args) }
+    .Err("UNKNOWN_COMMAND: Unknown command ${name}")
+}
+
+priv fn parse_const(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn get_member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Option<std.json.Value> = .None
+            for i in 0..n {
+                if keys.get(i).clone() == key {
+                    out = .Some(values.get(i).clone())
+                }
+            }
+            out
+        },
+        _ => .None,
+    }
+}
+
+priv fn object_keys_joined(v: std.json.Value, sep: str) -> str {
+    match v {
+        .Object { keys, .. } => {
+            let out: str = ""
+            for i in 0..keys.len() {
+                if i > 0 { out.push(sep) }
+                out.push(keys.get(i).clone())
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+priv fn check_args_are(args: std.json.Value, key: str) -> Result<(), str> {
+    match args {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                if k != key {
+                    return .Err("UNKNOWN_ARGUMENT: Invalid argument ${k}")
+                }
+            }
+            .Ok(())
+        },
+        _ => .Err("BAD_ARGUMENTS: Expected a JSON object"),
+    }
+}
+
+priv fn check_no_args(args: std.json.Value) -> Result<(), str> {
+    match args {
+        .Object { keys, .. } => {
+            if keys.len() > 0 {
+                return .Err("UNKNOWN_ARGUMENT: Invalid argument ${keys.get(0).clone()}")
+            }
+            .Ok(())
+        },
+        _ => .Err("BAD_ARGUMENTS: Expected a JSON object"),
+    }
+}
+
+priv fn optional_str(args: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match get_member(args, key) {
+        .None => .Ok(.None),
+        .Some(v) => match v {
+            .Str { value } => .Ok(.Some(value)),
+            _ => .Err("INVALID_ARGUMENT: Invalid argument ${key}"),
+        },
+    }
+}
+
+priv fn required_str(args: std.json.Value, key: str) -> Result<str, str> {
+    match get_member(args, key) {
+        .None => .Err("MISSING_ARGUMENT: Missing ${key}"),
+        .Some(v) => match v {
+            .Str { value } => .Ok(value),
+            _ => .Err("INVALID_ARGUMENT: Invalid argument ${key}"),
+        },
+    }
+}
+
+priv fn query_guide(args: std.json.Value) -> Result<std.json.Value, str> {
+    check_args_are(args, "topic")?
+    let topic = optional_str(args, "topic")?
+    match topic {
+        .None => .Ok(get_member(parse_const(DESCRIBE_JSON), "guide") ?? .Null),
+        .Some(t) => {
+            let canonical: str = if t == "samples" { "instruments" } else { t.clone() }
+            let topics = parse_const(GUIDE_TOPICS_JSON)
+            match get_member(topics, canonical) {
+                .None => .Err("UNKNOWN_TOPIC: Choose a guide topic: ${object_keys_joined(topics, ", ")}"),
+                .Some(data) => topic_value(canonical, data),
+            }
+        },
+    }
+}
+
+priv fn topic_value(topic: str, data: std.json.Value) -> Result<std.json.Value, str> {
+    match data {
+        .Object { keys, values } => {
+            let out: std.json.ObjectBuilder = std.json.object()
+            out.push("topic", .Str { value: topic.clone() })
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out.push(keys.get(i).clone(), values.get(i).clone())
+            }
+            .Ok(out.finish())
+        },
+        _ => .Err("INTERNAL: malformed guide topic"),
+    }
+}
+
+priv fn query_schema(args: std.json.Value) -> Result<std.json.Value, str> {
+    check_no_args(args)?
+    .Ok(parse_const(SCHEMA_JSON))
+}
+
+priv fn query_workflow(args: std.json.Value) -> Result<std.json.Value, str> {
+    check_no_args(args)?
+    .Ok(parse_const(WORKFLOW_JSON))
+}
+
+priv fn query_device(args: std.json.Value) -> Result<std.json.Value, str> {
+    check_args_are(args, "type")?
+    let ty = optional_str(args, "type")?
+    match ty {
+        .None => .Ok(parse_const(DEVICES_CATALOG_JSON)),
+        .Some(t) => {
+            let details = parse_const(DEVICES_DETAILS_JSON)
+            match get_member(details, t) {
+                .Some(v) => .Ok(v),
+                .None => .Err("UNKNOWN_DEVICE: unknown device type ${t}; valid types: ${object_keys_joined(details, ", ")}"),
+            }
+        },
+    }
+}
+
+priv fn query_rules(args: std.json.Value) -> Result<std.json.Value, str> {
+    check_args_are(args, "tool")?
+    let tool = optional_str(args, "tool")?
+    match tool {
+        .None => .Ok(parse_const(RULES_JSON)),
+        .Some(t) => filter_rules(t),
+    }
+}
+
+priv fn rule_has_tool(rule: std.json.Value, tool: str) -> bool {
+    match get_member(rule, "tools") {
+        .Some(v) => match v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if value_is_str(items.get(i).clone(), tool) { return true }
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn value_is_str(v: std.json.Value, s: str) -> bool {
+    match v {
+        .Str { value } => value == s,
+        _ => false,
+    }
+}
+
+priv fn filter_rules(tool: str) -> Result<std.json.Value, str> {
+    let root = parse_const(RULES_JSON)
+    let matched: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match get_member(root, "rules") {
+        .Some(rules) => match rules {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.get(i).clone()
+                    if rule_has_tool(item, tool) { matched.push(item) }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    if matched.len() == 0 {
+        return .Err("UNKNOWN_RULE_TOOL: No rules for tool ${tool}")
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("rules", .List { items: matched })
+    out.push("intents", get_member(root, "intents") ?? .Null)
+    out.push("comparisons", get_member(root, "comparisons") ?? .Null)
+    out.push("advisory", get_member(root, "advisory") ?? .Null)
+    .Ok(out.finish())
+}
+
+priv fn query_patch(args: std.json.Value) -> Result<std.json.Value, str> {
+    let name = required_str(args, "name")?
+    check_args_are(args, "name")?
+    match patch_source(name) {
+        .Some(source) => {
+            let out: std.json.ObjectBuilder = std.json.object()
+            out.push("name", .Str { value: name.clone() })
+            out.push("source", .Str { value: source })
+            .Ok(out.finish())
+        },
+        .None => .Err("UNKNOWN_PATCH: unknown patch ${quote_json(name)}; available: ${patch_names_joined()}"),
+    }
+}
+
+priv fn quote_json(s: str) -> str {
+    let v: std.json.Value = .Str { value: s.clone() }
+    v.encode()
+}
+
+priv fn patch_names_joined() -> str {
+    let out: str = ""
+    match parse_const(PATCHES_JSON) {
+        .List { items } => {
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(member_str(items.get(i).clone(), "name"))
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn member_str(v: std.json.Value, key: str) -> str {
+    match get_member(v, key) {
+        .Some(x) => match x {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn query_patches(args: std.json.Value) -> Result<std.json.Value, str> {
+    check_args_are(args, "query")?
+    let q = optional_str(args, "query")?
+    let raw: str = q ?? ""
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0 { return .Ok(parse_const(PATCHES_JSON)) }
+    .Ok(search_patches(trimmed))
+}

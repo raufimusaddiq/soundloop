@@ -1,0 +1,1705 @@
+namespace score
+
+priv struct Bad { msg: str }
+
+priv const MAX_TICK: i64 = 268435455
+priv const MAX_SAFE: i64 = 9007199254740991
+priv const MAX_TRACKS: i64 = 128
+priv const MAX_NOTES: i64 = 100000
+
+@derive(Copy)
+priv struct MeterP { at_tick: i64, numerator: i64, denominator: i64 }
+
+@derive(Copy)
+priv struct MeterRun {
+    at_tick: i64,
+    numerator: i64,
+    denominator: i64,
+    ticks_per_bar: i64,
+    start_bar: i64,
+}
+
+priv struct NoteData {
+    id: str,
+    at: i64,
+    duration: i64,
+    pitch: i64,
+    velocity: i64,
+    articulation: Option<str>,
+    legato: bool,
+    detune: Option<f64>,
+    pan: Option<f64>,
+    expression: Option<std.json.Value>,
+    bend_cents: Option<std.json.Value>,
+}
+
+priv struct PatternData {
+    id: str,
+    length: i64,
+    notes: Vec<NoteData>,
+    allow_overlap: bool,
+}
+
+@derive(Copy)
+priv struct ClipData {
+    pattern: u64,
+    at: i64,
+    repeats: i64,
+    transpose: i64,
+}
+
+priv struct TrackData {
+    id: str,
+    name: str,
+    clips: Vec<ClipData>,
+    allow_overlap: bool,
+}
+
+priv struct ScoreData {
+    patterns: Vec<PatternData>,
+    tracks: Vec<TrackData>,
+}
+
+priv struct Expanded {
+    at: i64,
+    end: i64,
+    pitch: i64,
+    pattern: str,
+    note: str,
+    clip: i64,
+    repeat: i64,
+    note_at: i64,
+    overlap: bool,
+}
+
+priv struct Limits {
+    notes: i64,
+    overlaps: i64,
+    first: Option<str>,
+}
+
+priv struct ExpandedNoteVal {
+    at: i64,
+    val: std.json.Value,
+}
+
+priv fn fnum(x: f64) -> str {
+    if !std.f64.is_finite(x) {
+        if x != x { return "NaN" }
+        if x > 0.0 { return "Infinity" }
+        return "-Infinity"
+    }
+    if x == 0.0 { return "0" }
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    let ei: u64 = s.len()
+    let k: u64 = 0
+    while k < s.len() {
+        if s.byte(k) == 101 {
+            ei = k
+            break
+        }
+        k += 1
+    }
+    if ei == s.len() { return s }
+    let exp_neg: bool = false
+    let j: u64 = ei + 1
+    if j < s.len() && s.byte(j) == 45 {
+        exp_neg = true
+        j += 1
+    } else if j < s.len() && s.byte(j) == 43 {
+        j += 1
+    }
+    let ev: i64 = 0
+    while j < s.len() {
+        ev = ev * 10 + (s.byte(j).to_i64() - 48)
+        j += 1
+    }
+    let exp: i64 = if exp_neg { -ev } else { ev }
+    if exp >= -6 && exp <= 20 {
+        let neg: bool = s.byte(0) == 45
+        let mstart: u64 = if neg { 1 } else { 0 }
+        let digits: str = ""
+        let mi: u64 = mstart
+        while mi < ei {
+            if s.byte(mi) != 46 {
+                digits.push(s[mi..mi + 1].clone())
+            }
+            mi += 1
+        }
+        let out: str = ""
+        if neg { out.push("-") }
+        let pos: i64 = exp + 1
+        if pos <= 0 {
+            out.push("0.")
+            let z: i64 = -pos
+            while z > 0 {
+                out.push("0")
+                z -= 1
+            }
+            out.push(digits)
+        } else if pos >= digits.len().to_i64() {
+            out.push(digits)
+            let z: i64 = pos - digits.len().to_i64()
+            while z > 0 {
+                out.push("0")
+                z -= 1
+            }
+        } else {
+            let p: u64 = pos.to_u64()
+            out.push(digits[0..p].clone())
+            out.push(".")
+            out.push(digits[p..digits.len()].clone())
+        }
+        return out
+    }
+    if exp_neg || (ei + 1 < s.len() && s.byte(ei + 1) == 43) { return s }
+    let out: str = ""
+    let si: u64 = 0
+    while si <= ei {
+        out.push(s[si..si + 1].clone())
+        si += 1
+    }
+    out.push("+")
+    out.push(s[ei + 1..s.len()].clone())
+    out
+}
+
+priv fn jval_f64(x: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: fnum(x) } }
+}
+
+priv fn jstr(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(v)
+}
+
+priv fn quote(s: str) -> str {
+    jstr(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn js_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => jstr(x),
+        .None => "undefined",
+    }
+}
+
+priv fn js_display(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { .. } => match v.as_f64() {
+            .Some(x) => fnum(x),
+            .None => "NaN",
+        },
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                match items.get(i) {
+                    .Null => {},
+                    other => out.push(js_display(other)),
+                }
+            }
+            out
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn int_opt(v: std.json.Value, min: i64, max: i64) -> Option<i64> {
+    match v.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) && std.f64.trunc(x) == x && x >= min.to_f64() && x <= max.to_f64() {
+            .Some(x.to_i64())
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn int_any(v: std.json.Value) -> bool {
+    match v.as_f64() {
+        .Some(x) => std.f64.is_finite(x) && std.f64.trunc(x) == x,
+        .None => false,
+    }
+}
+
+priv fn num_opt(v: std.json.Value) -> Option<f64> {
+    match v.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn field_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(x) => num_opt(x),
+        .None => .None,
+    }
+}
+
+priv fn field_int(v: std.json.Value, key: str, min: i64, max: i64) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => int_opt(x, min, max),
+        .None => .None,
+    }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn integer(v: std.json.Value, min: i64, max: i64, label: str) fails { Bad } {
+    if int_opt(v, min, max) is .None {
+        fail Bad { msg: "${label} must be an integer in ${min}..${max}" }
+    }
+}
+
+priv fn integer_field(v: std.json.Value, key: str, min: i64, max: i64, label: str) fails { Bad } {
+    match v.get_view(key) {
+        .Some(x) => integer(x, min, max, label)?,
+        .None => fail Bad { msg: "${label} must be an integer in ${min}..${max}" },
+    }
+}
+
+priv fn in_range(v: std.json.Value, min: f64, max: f64, label: str) fails { Bad } {
+    let ok = match num_opt(v) {
+        .Some(x) => x >= min && x <= max,
+        .None => false,
+    }
+    if !ok {
+        fail Bad { msg: "${label} must be a number in ${fnum(min)}..${fnum(max)}" }
+    }
+}
+
+priv fn range_field(v: std.json.Value, key: str, min: f64, max: f64, label: str) fails { Bad } {
+    match v.get_view(key) {
+        .Some(x) => in_range(x, min, max, label)?,
+        .None => {},
+    }
+}
+
+priv fn require_obj(v: std.json.Value, label: str) fails { Bad } {
+    if !(v is .Object { .. }) {
+        fail Bad { msg: "Expected ${label} object" }
+    }
+}
+
+priv fn is_note_ramp(v: std.json.Value) -> bool {
+    if !(v is .Object { .. }) { return false }
+    v.get_view("from").is_some() || v.get_view("to").is_some() || v.get_view("ticks").is_some()
+}
+
+priv fn is_role_name(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 64 { return false }
+    let c0 = s.byte(0)
+    if c0 < 97 || c0 > 122 { return false }
+    let i: u64 = 1
+    while i < n {
+        let c = s.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_hex_lower(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_hex64_lower(s: str) -> bool {
+    s.len() == 64 && is_hex_lower(s)
+}
+
+priv fn is_pkg_hash(s: str) -> bool {
+    s.len() == 71 && s.starts_with("sha256-") && is_hex_lower(s[7..71])
+}
+
+priv fn join_allowed(allowed: [str]) -> str {
+    let out: str = ""
+    let first: bool = true
+    for a in allowed {
+        if !first { out.push(", ") }
+        first = false
+        out.push(a)
+    }
+    out
+}
+
+priv fn check_keys(v: std.json.Value, allowed: [str], where: str) fails { Bad } {
+    if !(v is .Object { .. }) { return }
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                let ok: bool = false
+                for a in allowed {
+                    if key == a { ok = true }
+                }
+                if !ok {
+                    fail Bad { msg: "UNKNOWN_FIELD: unknown field ${quote(key)} in ${where}; allowed: ${join_allowed(allowed)}" }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn row_label(kind: str, row: std.json.Value) -> str {
+    match row.get_view("id") {
+        .Some(x) => match x.as_str() {
+            .Some(id) => if id.len() > 0 { "${kind} ${quote(id)}" } else { kind.clone() },
+            .None => kind.clone(),
+        },
+        .None => kind.clone(),
+    }
+}
+
+priv fn check_known_keys(score: std.json.Value) fails { Bad } {
+    check_keys(score, ["version", "bpm", "tempoMap", "meterMap", "sections", "patterns", "tracks", "devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"], "score")?
+    match score.get_view("tempoMap") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let p = items.get(i)
+                check_keys(p, ["atTick", "bpm", "curve"], row_label("tempoMap", p))?
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("meterMap") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let p = items.get(i)
+                check_keys(p, ["atTick", "numerator", "denominator"], row_label("meterMap", p))?
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("sections") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let p = items.get(i)
+                check_keys(p, ["id", "name", "role", "startBar", "energyTarget", "expectLift"], row_label("section", p))?
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("patterns") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let p = items.get(i)
+                let where = row_label("pattern", p)
+                check_keys(p, ["id", "length", "notes", "allowOverlap"], where)?
+                match p.get_view("notes") {
+                    .Some(.List { items: notes }) => {
+                        for j in 0..notes.len() {
+                            let n = notes.get(j)
+                            let nwhere = "${where} ${row_label("note", n)}"
+                            check_keys(n, ["id", "at", "duration", "pitch", "velocity", "articulation", "legato", "detuneCents", "pan", "bendCents", "expression"], nwhere)?
+                            match n.get_view("expression") {
+                                .Some(e) => {
+                                    if is_note_ramp(e) {
+                                        check_keys(e, ["from", "to", "at", "ticks"], "expression of ${nwhere}")?
+                                    } else {
+                                        check_keys(e, ["bend", "pressure", "brightness"], "expression of ${nwhere}")?
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("tracks") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let t = items.get(i)
+                let where = row_label("track", t)
+                check_keys(t, ["id", "name", "clips", "audioClips", "output", "gainDb", "pan", "mute", "solo", "allowOverlap", "frozen"], where)?
+                match t.get_view("clips") {
+                    .Some(.List { items: clips }) => {
+                        let ci: u64 = 0
+                        for j in 0..clips.len() {
+                            let c = clips.get(j)
+                            if c is .Object { .. } {
+                                check_keys(c, ["pattern", "at", "repeats", "transpose"], "${where} clip ${ci}")?
+                                ci += 1
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                match t.get_view("audioClips") {
+                    .Some(.List { items: clips }) => {
+                        let ci: u64 = 0
+                        for j in 0..clips.len() {
+                            let c = clips.get(j)
+                            if c is .Object { .. } {
+                                let at = "${where} audioClip ${ci}"
+                                check_keys(c, ["id", "asset", "anchor", "sourceStartFrame", "sourceEndFrame", "gainDb", "fadeInFrames", "fadeOutFrames", "fadeCurve", "reverse", "warp", "lane", "muted"], at)?
+                                match c.get_view("anchor") {
+                                    .Some(a) => check_keys(a, ["tick", "frame"], "anchor of ${at}")?,
+                                    .None => {},
+                                }
+                                match c.get_view("warp") {
+                                    .Some(w) => {
+                                        check_keys(w, ["mode", "targetTicks", "pitchSt", "formantPreserve", "warpMarkers"], "warp of ${at}")?
+                                        match w.get_view("warpMarkers") {
+                                            .Some(.List { items: marks }) => {
+                                                for m in 0..marks.len() {
+                                                    let mk = marks.get(m)
+                                                    if mk is .Object { .. } {
+                                                        check_keys(mk, ["sourceSec", "beat"], "warpMarker of ${at}")?
+                                                    }
+                                                }
+                                            },
+                                            _ => {},
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                ci += 1
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("devices") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let d = items.get(i)
+                let where = row_label("device", d)
+                check_keys(d, ["id", "type", "asset", "source", "patch", "preset", "pack", "sfz", "tables", "plugin", "version", "state", "binaryDigest", "params", "key"], where)?
+                match d.get_view("key") {
+                    .Some(k) => check_keys(k, ["track", "bus", "return", "tap"], "key of ${where}")?,
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("chains") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let r = items.get(i)
+                check_keys(r, ["id", "owner", "order"], row_label("chain", r))?
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("sends") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let r = items.get(i)
+                check_keys(r, ["id", "from", "to", "tap", "gainDb"], row_label("send", r))?
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("returns") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let r = items.get(i)
+                check_keys(r, ["id", "output", "gainDb", "pan"], row_label("return", r))?
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("buses") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let r = items.get(i)
+                check_keys(r, ["id", "name", "output", "gainDb", "pan"], row_label("bus", r))?
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("automation") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let a = items.get(i)
+                let where = row_label("automation", a)
+                check_keys(a, ["id", "device", "parameter", "target", "unit", "curve", "points"], where)?
+                match a.get_view("target") {
+                    .Some(t) => check_keys(t, ["kind", "id", "parameter"], "target in ${where}")?,
+                    .None => {},
+                }
+                match a.get_view("points") {
+                    .Some(.List { items: pts }) => {
+                        for j in 0..pts.len() {
+                            let pt = pts.get(j)
+                            if pt is .Object { .. } {
+                                check_keys(pt, ["tick", "value"], "point in ${where}")?
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("assets") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let r = items.get(i)
+                check_keys(r, ["id", "hash", "meta"], row_label("asset", r))?
+            }
+        },
+        _ => {},
+    }
+    match score.get_view("packages") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let r = items.get(i)
+                check_keys(r, ["id", "version", "hash"], row_label("package", r))?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn validate_tempo_map(score: std.json.Value) fails { Bad } {
+    match score.get_view("tempoMap") {
+        .None => {},
+        .Some(tm) => match tm {
+            .List { items } => {
+                if items.len() > 1024 {
+                    fail Bad { msg: "tempoMap count must be an integer in 0..1024" }
+                }
+                let last: i64 = -1
+                for i in 0..items.len() {
+                    let raw = items.get(i)
+                    require_obj(raw, "tempoMap point")?
+                    integer_field(raw, "atTick", 0, MAX_TICK, "tempoMap atTick")?
+                    let at = field_int(raw, "atTick", 0, MAX_TICK) ?? 0
+                    if at <= last { fail Bad { msg: "tempoMap atTick must increase" } }
+                    last = at
+                    integer_field(raw, "bpm", 30, 300, "tempoMap bpm")?
+                    match raw.get_view("curve") {
+                        .Some(c) => match c.as_str() {
+                            .Some(s) => if s != "step" && s != "linear" {
+                                fail Bad { msg: "tempoMap curve must be \"step\" or \"linear\", got ${jstr(c)}" }
+                            },
+                            .None => fail Bad { msg: "tempoMap curve must be \"step\" or \"linear\", got ${jstr(c)}" },
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => fail Bad { msg: "Expected tempoMap array" },
+        },
+    }
+}
+
+priv fn meter_off_grid(index: i64, at_tick: i64, prev: MeterRun, whole: i64) fails { Bad } {
+    let before = prev.at_tick + whole * prev.ticks_per_bar
+    let after = before + prev.ticks_per_bar
+    let bar_before = prev.start_bar + whole
+    let bar_after = bar_before + 1
+    let duplicate = index > 0 && before == prev.at_tick
+    let nearest_after = after <= MAX_TICK && (duplicate || after - at_tick <= at_tick - before)
+    let nearest = if nearest_after { after } else { before }
+    let nearest_bar = if nearest_after { bar_after } else { bar_before }
+    let where = if prev.at_tick == 0 && index == 0 {
+        "the default 4/4 before the first point"
+    } else {
+        "the ${prev.numerator}/${prev.denominator} section that starts at tick ${prev.at_tick}"
+    }
+    let other = if nearest_after { before } else { after }
+    fail Bad { msg: "METER_NOT_ON_BAR_LINE: meterMap[${index}] atTick ${at_tick} is mid-bar: bar ${bar_before} of ${where} spans ticks ${before}..${after} (${prev.ticks_per_bar} ticks per bar). A meter change must start on a bar line; nearest valid atTick is ${nearest} (start of bar ${nearest_bar}); the neighbouring bar line is ${other}" }
+}
+
+priv fn validate_meter_map(score: std.json.Value) fails { Bad } {
+    match score.get_view("meterMap") {
+        .None => {},
+        .Some(mm) => match mm {
+            .List { items } => {
+                if items.len() > 1024 {
+                    fail Bad { msg: "meterMap count must be an integer in 0..1024" }
+                }
+                let pts: Vec<MeterP> = []
+                let last: i64 = -1
+                for i in 0..items.len() {
+                    let raw = items.get(i)
+                    require_obj(raw, "meterMap point")?
+                    integer_field(raw, "atTick", 0, MAX_TICK, "meterMap atTick")?
+                    let at = field_int(raw, "atTick", 0, MAX_TICK) ?? 0
+                    if at <= last { fail Bad { msg: "meterMap atTick must increase" } }
+                    last = at
+                    integer_field(raw, "numerator", 1, 32, "meterMap numerator")?
+                    integer_field(raw, "denominator", 1, 32, "meterMap denominator")?
+                    let num = field_int(raw, "numerator", 1, 32) ?? 1
+                    let den = field_int(raw, "denominator", 1, 32) ?? 1
+                    if !(den == 1 || den == 2 || den == 4 || den == 8 || den == 16 || den == 32) {
+                        fail Bad { msg: "meterMap denominator must be a power of two, got ${fnum(den.to_f64())}" }
+                    }
+                    if (num * 4 * 960) % den != 0 {
+                        fail Bad { msg: "meterMap bar length must be a whole number of ticks" }
+                    }
+                    pts.push(MeterP { at_tick: at, numerator: num, denominator: den })
+                }
+                if pts.len() == 0 { return }
+                let lead_implicit = pts[0].at_tick > 0
+                let all_pts: Vec<MeterP> = []
+                if lead_implicit { all_pts.push(MeterP { at_tick: 0, numerator: 4, denominator: 4 }) }
+                for i in 0..pts.len() {
+                    all_pts.push(MeterP { at_tick: pts[i].at_tick, numerator: pts[i].numerator, denominator: pts[i].denominator })
+                }
+                let lead: i64 = if lead_implicit { 1 } else { 0 }
+                let runs: Vec<MeterRun> = []
+                for i in 0..all_pts.len() {
+                    let p = all_pts[i]
+                    let mut_start: i64 = 1
+                    if i > 0 {
+                        let prev = runs[i - 1]
+                        let span = p.at_tick - prev.at_tick
+                        if span <= 0 { fail Bad { msg: "meterMap atTick must increase" } }
+                        let whole = span / prev.ticks_per_bar
+                        let rem = span - whole * prev.ticks_per_bar
+                        if rem != 0 {
+                            meter_off_grid(i.to_i64() - lead, p.at_tick, prev, whole)?
+                        }
+                        mut_start = prev.start_bar + whole
+                    }
+                    let tpb = (p.numerator * 4 * 960) / p.denominator
+                    runs.push(MeterRun {
+                        at_tick: p.at_tick,
+                        numerator: p.numerator,
+                        denominator: p.denominator,
+                        ticks_per_bar: tpb,
+                        start_bar: mut_start,
+                    })
+                }
+            },
+            _ => fail Bad { msg: "Expected meterMap array" },
+        },
+    }
+}
+
+priv fn check_section_role(raw: std.json.Value) fails { Bad } {
+    let prefix = "section role must match ^[a-z][a-z0-9-]{0,63}$ (known roles with defaults: intro, verse, prechorus, chorus, drop, bridge, breakdown, outro, interlude), got "
+    match raw.get_view("role") {
+        .Some(r) => match r.as_str() {
+            .Some(s) => if !is_role_name(s) {
+                fail Bad { msg: "${prefix}${jstr(r)}" }
+            },
+            .None => fail Bad { msg: "${prefix}${jstr(r)}" },
+        },
+        .None => fail Bad { msg: "${prefix}undefined" },
+    }
+}
+
+priv fn validate_sections(score: std.json.Value) fails { Bad } {
+    match score.get_view("sections") {
+        .None => {},
+        .Some(sec) => match sec {
+            .List { items } => {
+                if items.len() > 1024 {
+                    fail Bad { msg: "sections count must be an integer in 0..1024" }
+                }
+                let last: i64 = 0
+                let ids: Set<str> = Set.new()
+                for i in 0..items.len() {
+                    let p = items.get(i)
+                    require_obj(p, "section")?
+                    check_section_role(p)?
+                    integer_field(p, "startBar", 1, MAX_TICK, "section startBar")?
+                    let sb = field_int(p, "startBar", 1, MAX_TICK) ?? 1
+                    if sb <= last { fail Bad { msg: "section startBar must increase" } }
+                    last = sb
+                    match p.get_view("energyTarget") {
+                        .Some(x) => in_range(x, 0.0, 1.0, "section energyTarget")?,
+                        .None => {},
+                    }
+                    match p.get_view("expectLift") {
+                        .Some(x) => if x.as_bool() is .None {
+                            fail Bad { msg: "section expectLift must be a boolean" }
+                        },
+                        .None => {},
+                    }
+                    let j: u64 = 0
+                    while j < 2 {
+                        let k = if j == 0 { "id" } else { "name" }
+                        match p.get_view(k) {
+                            .Some(x) => match x.as_str() {
+                                .Some(s) => if s.trim().len() == 0 || s.len() > 256 {
+                                    fail Bad { msg: "section ${k} must be a non-empty string up to 256 chars" }
+                                },
+                                .None => fail Bad { msg: "section ${k} must be a non-empty string up to 256 chars" },
+                            },
+                            .None => {},
+                        }
+                        j += 1
+                    }
+                    match field_str(p, "id") {
+                        .Some(id) => {
+                            if !ids.insert(id.clone()) {
+                                fail Bad { msg: "duplicate section ID: ${id}" }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => fail Bad { msg: "Expected sections array" },
+        },
+    }
+}
+
+priv fn indexed_rows(value: std.json.Value, label: str) -> Vec<std.json.Value> fails { Bad } {
+    let rows: Vec<std.json.Value> = []
+    match value {
+        .List { items } => {
+            let ids: Set<str> = Set.new()
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if !(item is .Object { .. }) {
+                    fail Bad { msg: "Expected ${label} object" }
+                }
+                let id_text: str = "undefined"
+                let id_ok: bool = false
+                match item.get_view("id") {
+                    .Some(x) => match x.as_str() {
+                        .Some(s) => {
+                            id_text = s.clone()
+                            id_ok = s.trim().len() > 0
+                        },
+                        .None => { id_text = js_display(x) },
+                    },
+                    .None => {},
+                }
+                let fresh: bool = if id_ok { ids.insert(id_text.clone()) } else { false }
+                if !id_ok || !fresh {
+                    fail Bad { msg: "Invalid or duplicate ${label} ID: ${id_text}" }
+                }
+                rows.push(item.clone())
+            }
+        },
+        _ => fail Bad { msg: "Expected ${label} array" },
+    }
+    rows
+}
+
+priv fn check_count(n: u64, min: i64, max: i64, label: str) fails { Bad } {
+    if n < min.to_u64() || n > max.to_u64() {
+        fail Bad { msg: "${label} must be an integer in ${min}..${max}" }
+    }
+}
+
+priv fn check_expressive(n: std.json.Value, at: str, duration: i64) fails { Bad } {
+    match n.get_view("articulation") {
+        .Some(x) => match x.as_str() {
+            .Some(s) => if s.trim().len() == 0 || s.len() > 64 {
+                fail Bad { msg: "${at}: articulation must be a non-empty string up to 64 chars" }
+            },
+            .None => fail Bad { msg: "${at}: articulation must be a non-empty string up to 64 chars" },
+        },
+        .None => {},
+    }
+    match n.get_view("legato") {
+        .Some(x) => if x.as_bool() is .None {
+            fail Bad { msg: "${at}: legato must be a boolean" }
+        },
+        .None => {},
+    }
+    match n.get_view("detuneCents") {
+        .Some(x) => in_range(x, -1200.0, 1200.0, "${at}: detuneCents")?,
+        .None => {},
+    }
+    match n.get_view("pan") {
+        .Some(x) => in_range(x, -1.0, 1.0, "${at}: pan")?,
+        .None => {},
+    }
+    match n.get_view("expression") {
+        .None => return,
+        .Some(e) => {
+            if is_note_ramp(e) { return }
+            require_obj(e, "${at}: expression")?
+            let j: u64 = 0
+            while j < 3 {
+                let key = if j == 0 { "bend" } else if j == 1 { "pressure" } else { "brightness" }
+                let lo: f64 = if j == 0 { -48.0 } else { 0.0 }
+                let hi: f64 = if j == 0 { 48.0 } else { 1.0 }
+                let field = if j == 0 { "semitones" } else { "value" }
+                match e.get_view(key) {
+                    .Some(pts_val) => match pts_val {
+                        .List { items } => {
+                            if items.len() > 256 {
+                                fail Bad { msg: "${at}: expression.${key} must be an array of at most 256 points" }
+                            }
+                            let last: i64 = -1
+                            for k in 0..items.len() {
+                                let pt = items.get(k)
+                                integer_field(pt, "offsetTick", 0, duration, "${at}: expression.${key} offsetTick")?
+                                let ot = field_int(pt, "offsetTick", 0, duration) ?? 0
+                                if ot <= last {
+                                    fail Bad { msg: "${at}: expression.${key} offsetTick must increase" }
+                                }
+                                last = ot
+                                match pt.get_view(field) {
+                                    .Some(v) => in_range(v, lo, hi, "${at}: expression.${key} ${field}")?,
+                                    .None => fail Bad { msg: "${at}: expression.${key} ${field} must be a number in ${fnum(lo)}..${fnum(hi)}" },
+                                }
+                            }
+                        },
+                        _ => fail Bad { msg: "${at}: expression.${key} must be an array of at most 256 points" },
+                    },
+                    .None => {},
+                }
+                j += 1
+            }
+        },
+    }
+}
+
+priv fn parse_ramp(ramp: std.json.Value, field: str, lo: f64, hi: f64) fails { Bad } {
+    require_obj(ramp, field)?
+    check_keys(ramp, ["from", "to", "at", "ticks"], field)?
+    let at: i64 = match ramp.get_view("at") {
+        .Some(x) => match int_opt(x, 0, MAX_TICK) {
+            .Some(v) => v,
+            .None => fail Bad { msg: "${field}.at must be an integer in 0..${MAX_TICK}" },
+        },
+        .None => 0,
+    }
+    let max_ticks = MAX_TICK - at
+    match ramp.get_view("ticks") {
+        .Some(x) => integer(x, 1, max_ticks, "${field}.ticks")?,
+        .None => fail Bad { msg: "${field}.ticks must be an integer in 1..${max_ticks}" },
+    }
+    let j: u64 = 0
+    while j < 2 {
+        let key = if j == 0 { "from" } else { "to" }
+        match ramp.get_view(key) {
+            .Some(v) => match num_opt(v) {
+                .Some(x) => if x < lo || x > hi {
+                    fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}" }
+                },
+                .None => fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}" },
+            },
+            .None => fail Bad { msg: "NOTE_RANGE: ${field} endpoints must be within ${fnum(lo)}..${fnum(hi)}" },
+        }
+        j += 1
+    }
+}
+
+priv fn parse_patterns(rows: Vec<std.json.Value>) -> Vec<PatternData> fails { Bad } {
+    let out: Vec<PatternData> = []
+    for pi in 0..rows.len() {
+        let p = rows[pi]
+        let id = field_str(p, "id") ?? ""
+        let where = row_label("pattern", p)
+        integer_field(p, "length", 1, MAX_TICK, "${where} length")?
+        let length = field_int(p, "length", 1, MAX_TICK) ?? 1
+        let note_rows = match p.get_view("notes") {
+            .Some(nv) => indexed_rows(nv, "note")?,
+            .None => fail Bad { msg: "Expected note array" },
+        }
+        let notes: Vec<NoteData> = []
+        for ni in 0..note_rows.len() {
+            let n = note_rows[ni]
+            let nid = field_str(n, "id") ?? ""
+            let at = "${where} ${row_label("note", n)}"
+            let at_f: f64 = match n.get_view("at") {
+                .Some(x) => match num_opt(x) {
+                    .Some(v) => if v >= 0.0 && std.f64.trunc(v) == v {
+                        v
+                    } else {
+                        fail Bad { msg: "${at}: note start must be an integer >= 0" }
+                    },
+                    .None => fail Bad { msg: "${at}: note start must be an integer >= 0" },
+                },
+                .None => fail Bad { msg: "${at}: note start must be an integer >= 0" },
+            }
+            if at_f >= length.to_f64() {
+                fail Bad { msg: "NOTE_RANGE: ${at}: starts at ${fnum(at_f)}, past pattern length ${length}" }
+            }
+            let note_at = at_f.to_i64()
+            let dur_f: f64 = match n.get_view("duration") {
+                .Some(x) => match num_opt(x) {
+                    .Some(v) => if v >= 1.0 && std.f64.trunc(v) == v {
+                        v
+                    } else {
+                        fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1" }
+                    },
+                    .None => fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1" },
+                },
+                .None => fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1" },
+            }
+            if at_f + dur_f > length.to_f64() {
+                fail Bad { msg: "NOTE_RANGE: ${at}: ends at ${fnum(at_f + dur_f)}, past pattern length ${length}" }
+            }
+            let dur = dur_f.to_i64()
+            integer_field(n, "pitch", 0, 127, "${at}: pitch")?
+            integer_field(n, "velocity", 1, 127, "${at}: velocity")?
+            let pitch = field_int(n, "pitch", 0, 127) ?? 0
+            let velocity = field_int(n, "velocity", 1, 127) ?? 1
+            check_expressive(n, at, dur)?
+            match n.get_view("bendCents") {
+                .Some(ramp) => parse_ramp(ramp, "${at}: bendCents", -4800.0, 4800.0)?,
+                .None => {},
+            }
+            match n.get_view("expression") {
+                .Some(ramp) => {
+                    if is_note_ramp(ramp) {
+                        parse_ramp(ramp, "${at}: expression", 0.0, 1.0)?
+                    }
+                },
+                .None => {},
+            }
+            let allow_flag = match n.get_view("allowOverlap") {
+                .Some(_) => true,
+                .None => false,
+            }
+            let _ = allow_flag
+            let articulation = field_str(n, "articulation")
+            let legato = field_bool(n, "legato") ?? false
+            let detune = field_f64(n, "detuneCents")
+            let pan = field_f64(n, "pan")
+            let expr_val: Option<std.json.Value> = match n.get_view("expression") {
+                .Some(x) => .Some(x.to_owned()),
+                .None => .None,
+            }
+            let bend_val: Option<std.json.Value> = match n.get_view("bendCents") {
+                .Some(x) => .Some(x.to_owned()),
+                .None => .None,
+            }
+            notes.push(NoteData {
+                id: nid,
+                at: note_at,
+                duration: dur,
+                pitch: pitch,
+                velocity: velocity,
+                articulation: articulation,
+                legato: legato,
+                detune: detune,
+                pan: pan,
+                expression: expr_val,
+                bend_cents: bend_val,
+            })
+        }
+        let allow_overlap = match p.get_view("allowOverlap") {
+            .Some(x) => match x.as_bool() {
+                .Some(b) => b,
+                .None => fail Bad { msg: "${where}: allowOverlap must be a boolean" },
+            },
+            .None => false,
+        }
+        out.push(PatternData { id: id, length: length, notes: notes, allow_overlap: allow_overlap })
+    }
+    out
+}
+
+priv fn check_audio_clips(track: std.json.Value, tid: str) fails { Bad } {
+    let ac = match track.get_view("audioClips") {
+        .Some(x) => x,
+        .None => return,
+    }
+    let where_track = "track ${quote(tid)}"
+    match ac {
+        .List { items } => {
+            if items.len() > 10000 {
+                fail Bad { msg: "${where_track}: audioClips must be an array of at most 10000 clips" }
+            }
+            let ids: Set<str> = Set.new()
+            for i in 0..items.len() {
+                let raw = items.get(i)
+                require_obj(raw, "audio clip")?
+                let id_text = match raw.get_view("id") {
+                    .Some(x) => match x.as_str() {
+                        .Some(s) => s,
+                        .None => jstr(x),
+                    },
+                    .None => "undefined",
+                }
+                let where = "${where_track} audio clip ${js_field(raw, "id")}"
+                let id_ok = match field_str(raw, "id") {
+                    .Some(s) => s.trim().len() > 0 && ids.insert(s.clone()),
+                    .None => false,
+                }
+                if !id_ok {
+                    let _ = id_text
+                    fail Bad { msg: "${where}: id must be a unique non-empty string" }
+                }
+                match field_str(raw, "asset") {
+                    .Some(a) => if !is_hex64_lower(a) {
+                        fail Bad { msg: "${where}: asset must be a sha256 hex digest" }
+                    },
+                    .None => fail Bad { msg: "${where}: asset must be a sha256 hex digest" },
+                }
+                let anchor = match raw.get_view("anchor") {
+                    .Some(a) => {
+                        require_obj(a, "${where} anchor")?
+                        a
+                    },
+                    .None => fail Bad { msg: "Expected ${where} anchor object" },
+                }
+                let has_tick = anchor.get_view("tick").is_some()
+                let has_frame = anchor.get_view("frame").is_some()
+                if has_tick == has_frame {
+                    fail Bad { msg: "${where}: anchor needs exactly one of tick or frame" }
+                }
+                if has_tick {
+                    match anchor.get_view("tick") {
+                        .Some(x) => integer(x, 0, MAX_TICK, "${where}: anchor.tick")?,
+                        .None => {},
+                    }
+                } else {
+                    match anchor.get_view("frame") {
+                        .Some(x) => integer(x, 0, MAX_SAFE, "${where}: anchor.frame")?,
+                        .None => {},
+                    }
+                }
+                match raw.get_view("sourceStartFrame") {
+                    .Some(x) => integer(x, 0, MAX_SAFE, "${where}: sourceStartFrame")?,
+                    .None => {},
+                }
+                match raw.get_view("sourceEndFrame") {
+                    .Some(x) => integer(x, 1, MAX_SAFE, "${where}: sourceEndFrame")?,
+                    .None => {},
+                }
+                let s_start: f64 = match field_int(raw, "sourceStartFrame", 0, MAX_SAFE) {
+                    .Some(v) => v.to_f64(),
+                    .None => 0.0,
+                }
+                let s_end: f64 = match field_int(raw, "sourceEndFrame", 1, MAX_SAFE) {
+                    .Some(v) => v.to_f64(),
+                    .None => f64_infinity(),
+                }
+                if s_end <= s_start {
+                    fail Bad { msg: "${where}: sourceEndFrame must be greater than sourceStartFrame" }
+                }
+                match raw.get_view("gainDb") {
+                    .Some(x) => in_range(x, -120.0, 60.0, "${where}: gainDb")?,
+                    .None => {},
+                }
+                match raw.get_view("fadeInFrames") {
+                    .Some(x) => integer(x, 0, MAX_SAFE, "${where}: fadeInFrames")?,
+                    .None => {},
+                }
+                match raw.get_view("fadeOutFrames") {
+                    .Some(x) => integer(x, 0, MAX_SAFE, "${where}: fadeOutFrames")?,
+                    .None => {},
+                }
+                match raw.get_view("fadeCurve") {
+                    .Some(x) => match x.as_str() {
+                        .Some(s) => if s != "linear" && s != "equalPower" && s != "exp" {
+                            fail Bad { msg: "${where}: fadeCurve must be linear, equalPower or exp" }
+                        },
+                        .None => fail Bad { msg: "${where}: fadeCurve must be linear, equalPower or exp" },
+                    },
+                    .None => {},
+                }
+                match raw.get_view("reverse") {
+                    .Some(x) => if x.as_bool() is .None {
+                        fail Bad { msg: "${where}: reverse must be a boolean" }
+                    },
+                    .None => {},
+                }
+                match raw.get_view("muted") {
+                    .Some(x) => if x.as_bool() is .None {
+                        fail Bad { msg: "${where}: muted must be a boolean" }
+                    },
+                    .None => {},
+                }
+                match raw.get_view("lane") {
+                    .Some(x) => integer(x, 0, 255, "${where}: lane")?,
+                    .None => {},
+                }
+                let w = match raw.get_view("warp") {
+                    .Some(x) => x,
+                    .None => continue,
+                }
+                require_obj(w, "${where} warp")?
+                let mode = match field_str(w, "mode") {
+                    .Some(s) => s,
+                    .None => "",
+                }
+                if mode != "none" && mode != "repitch" && mode != "beats" && mode != "vocal" && mode != "poly" {
+                    fail Bad { msg: "${where}: warp.mode must be one of none, repitch, beats, vocal, poly" }
+                }
+                match w.get_view("targetTicks") {
+                    .Some(x) => integer(x, 1, MAX_TICK, "${where}: warp.targetTicks")?,
+                    .None => {},
+                }
+                match w.get_view("pitchSt") {
+                    .Some(x) => in_range(x, -24.0, 24.0, "${where}: warp.pitchSt")?,
+                    .None => {},
+                }
+                match w.get_view("formantPreserve") {
+                    .Some(x) => if x.as_bool() is .None {
+                        fail Bad { msg: "${where}: warp.formantPreserve must be a boolean" }
+                    },
+                    .None => {},
+                }
+                let has_markers = w.get_view("warpMarkers").is_some()
+                match w.get_view("warpMarkers") {
+                    .Some(markers) => match markers {
+                        .List { items: marks } => {
+                            if marks.len() > 4096 {
+                                fail Bad { msg: "${where}: warp.warpMarkers must be an array of at most 4096 markers" }
+                            }
+                            let last_src: f64 = -1e300
+                            let last_beat: f64 = -1e300
+                            for mi in 0..marks.len() {
+                                let m = marks.get(mi)
+                                if !(m is .Object { .. }) && !(m is .List { .. }) {
+                                    fail Bad { msg: "${where}: warp.warpMarkers entries must be objects" }
+                                }
+                                let src = match m.get_view("sourceSec") {
+                                    .Some(x) => match num_opt(x) {
+                                        .Some(v) => {
+                                            if v < 0.0 { fail Bad { msg: "${where}: warpMarkers.sourceSec must be a number >= 0" } }
+                                            v
+                                        },
+                                        .None => fail Bad { msg: "${where}: warpMarkers.sourceSec must be a number >= 0" },
+                                    },
+                                    .None => fail Bad { msg: "${where}: warpMarkers.sourceSec must be a number >= 0" },
+                                }
+                                let beat = match m.get_view("beat") {
+                                    .Some(x) => match num_opt(x) {
+                                        .Some(v) => {
+                                            if v < 0.0 { fail Bad { msg: "${where}: warpMarkers.beat must be a number >= 0" } }
+                                            v
+                                        },
+                                        .None => fail Bad { msg: "${where}: warpMarkers.beat must be a number >= 0" },
+                                    },
+                                    .None => fail Bad { msg: "${where}: warpMarkers.beat must be a number >= 0" },
+                                }
+                                if src <= last_src || beat <= last_beat {
+                                    fail Bad { msg: "${where}: warpMarkers must strictly increase in sourceSec and beat" }
+                                }
+                                last_src = src
+                                last_beat = beat
+                            }
+                        },
+                        _ => fail Bad { msg: "${where}: warp.warpMarkers must be an array of at most 4096 markers" },
+                    },
+                    .None => {},
+                }
+                if has_markers && mode == "none" {
+                    fail Bad { msg: "${where}: warpMarkers need a warp mode; drop them for mode none" }
+                }
+                let pitch_st = field_f64(w, "pitchSt") ?? 0.0
+                if mode == "none" && (w.get_view("targetTicks").is_some() || pitch_st != 0.0) {
+                    fail Bad { msg: "${where}: warp.mode none cannot stretch or pitch-shift; use repitch, beats, vocal or poly" }
+                }
+                if mode == "repitch" && w.get_view("targetTicks").is_some() && pitch_st != 0.0 {
+                    fail Bad { msg: "${where}: repitch derives pitch from targetTicks; drop pitchSt or targetTicks" }
+                }
+            }
+        },
+        _ => fail Bad { msg: "${where_track}: audioClips must be an array of at most 10000 clips" },
+    }
+}
+
+priv fn f64_infinity() -> f64 {
+    let z: f64 = 0.0
+    let one: f64 = 1.0
+    one / z
+}
+
+priv fn track_allows_overlap(track: std.json.Value, tid: str, automation: Vec<std.json.Value>) -> bool {
+    if field_bool(track, "allowOverlap") is .Some(true) { return true }
+    for li in 0..automation.len() {
+        let l = automation[li]
+        let hit = false
+        match l.get_view("target") {
+            .Some(t) => {
+                let kind_ok = field_str(t, "kind") is .Some("track")
+                let id_ok = match field_str(t, "id") { .Some(s) => s == tid, .None => false }
+                let param_ok = field_str(t, "parameter") is .Some("cc64")
+                hit = kind_ok && id_ok && param_ok
+            },
+            .None => {},
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn collect_overlaps(tid: str, mut expanded: Vec<Expanded>, mut lim: Limits) {
+    expanded.sort_by(|a: Expanded, b: Expanded| -> Ordering {
+        let k = a.at.cmp(b.at)
+        if !(k is .Equal) { k } else {
+            let k2 = a.clip.cmp(b.clip)
+            if !(k2 is .Equal) { k2 } else { a.note_at.cmp(b.note_at) }
+        }
+    })
+    let sounding: Vec<u64> = []
+    for _ in 0..128 { sounding.push(std.u64.MAX) }
+    for i in 0..expanded.len() {
+        match expanded.get_view(i) {
+            .Some(n) => {
+                let pitch = n.pitch.to_u64()
+                let prev_idx = sounding[pitch]
+                if prev_idx != std.u64.MAX {
+                    match expanded.get_view(prev_idx) {
+                        .Some(prev) => {
+                            if n.at < prev.end && !(n.overlap || prev.overlap) {
+                                lim.overlaps += 1
+                                if lim.first is .None {
+                                    lim.first = .Some("Overlapping pitch ${n.pitch} on track ${quote(tid)} at tick ${n.at}: pattern ${quote(prev.pattern)} note ${quote(prev.note)} and pattern ${quote(n.pattern)} note ${quote(n.note)}")
+                                }
+                            }
+                            if n.end > prev.end {
+                                sounding[pitch] = i
+                            }
+                        },
+                        .None => { sounding[pitch] = i },
+                    }
+                } else {
+                    sounding[pitch] = i
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn validate_track(
+    track: std.json.Value,
+    patterns: Vec<PatternData>,
+    pmap: Map<str, u64>,
+    automation: Vec<std.json.Value>,
+    mut lim: Limits,
+) -> TrackData fails { Bad } {
+    let tid = field_str(track, "id") ?? ""
+    check_audio_clips(track, tid)?
+    let name = match field_str(track, "name") {
+        .Some(s) => if s.trim().len() == 0 || s.len() > 256 {
+            fail Bad { msg: "Invalid name for ${tid}" }
+        } else { s },
+        .None => fail Bad { msg: "Invalid name for ${tid}" },
+    }
+    let clips_val = match track.get_view("clips") {
+        .Some(cv) => cv,
+        .None => fail Bad { msg: "Expected clips for ${tid}" },
+    }
+    let clip_items = match clips_val {
+        .List { items } => items,
+        _ => fail Bad { msg: "Expected clips for ${tid}" },
+    }
+    let layered = track_allows_overlap(track, tid, automation)
+    let expanded: Vec<Expanded> = []
+    let clips: Vec<ClipData> = []
+    for i in 0..clip_items.len() {
+        let clip = clip_items.get(i)
+        let where = "track ${quote(tid)} clip ${i}"
+        let pdisp = match clip.get_view("pattern") {
+            .Some(x) => js_display(x),
+            .None => "undefined",
+        }
+        let pid_opt = field_str(clip, "pattern")
+        if pid_opt is .None {
+            fail Bad { msg: "MISSING_PATTERN: Missing pattern: ${pdisp}" }
+        }
+        let pid = pid_opt ?? ""
+        let found = pmap.lookup_str(pid)
+        if found is .None {
+            fail Bad { msg: "MISSING_PATTERN: Missing pattern: ${pid}" }
+        }
+        let pi = found ?? 0
+        integer_field(clip, "at", 0, MAX_TICK, "${where}: clip start")?
+        let at = field_int(clip, "at", 0, MAX_TICK) ?? 0
+        let rep_f: f64 = 0.0
+        let rep_ok = match clip.get_view("repeats") {
+            .Some(x) => match num_opt(x) {
+                .Some(r) => if std.f64.trunc(r) == r && r >= 1.0 {
+                    rep_f = r
+                    true
+                } else { false },
+                .None => false,
+            },
+            .None => false,
+        }
+        if !rep_ok {
+            fail Bad { msg: "${where}: repeats must be an integer >= 1" }
+        }
+        match patterns.get_view(pi) {
+            .Some(pattern) => {
+                let plen = pattern.length
+                let max_repeats = (MAX_TICK - at) / plen
+                if rep_f > max_repeats.to_f64() {
+                    let ends = at.to_f64() + rep_f * plen.to_f64()
+                    fail Bad { msg: "${where}: ends at ${fnum(ends)}, past max tick ${MAX_TICK}" }
+                }
+                let rep = rep_f.to_i64()
+                integer_field(clip, "transpose", -127, 127, "${where}: transpose")?
+                let transpose = field_int(clip, "transpose", -127, 127) ?? 0
+                let ncount = pattern.notes.len()
+                let remaining: u64 = (MAX_NOTES - lim.notes).to_u64()
+                if ncount > 0 && rep.to_u64() > remaining / ncount {
+                    fail Bad { msg: "Expanded note limit exceeded" }
+                }
+                lim.notes += (rep.to_u64() * ncount).to_i64()
+                for ni in 0..ncount {
+                    match pattern.notes.get_view(ni) {
+                        .Some(nd) => integer(std.json.Value.from_i64(nd.pitch + transpose), 0, 127, "${where}: transposed pitch")?,
+                        .None => {},
+                    }
+                }
+                let pat_overlap = layered || pattern.allow_overlap
+                if ncount > 0 {
+                    let r: i64 = 0
+                    while r < rep {
+                        let start = at + r * plen
+                        for ni in 0..ncount {
+                            match pattern.notes.get_view(ni) {
+                                .Some(nd) => {
+                                    expanded.push(Expanded {
+                                        at: start + nd.at,
+                                        end: start + nd.at + nd.duration,
+                                        pitch: nd.pitch + transpose,
+                                        pattern: pattern.id.clone(),
+                                        note: nd.id.clone(),
+                                        clip: i.to_i64(),
+                                        repeat: r,
+                                        note_at: nd.at,
+                                        overlap: pat_overlap,
+                                    })
+                                },
+                                .None => {},
+                            }
+                        }
+                        r += 1
+                    }
+                }
+                clips.push(ClipData { pattern: pi, at: at, repeats: rep, transpose: transpose })
+            },
+            .None => fail Bad { msg: "MISSING_PATTERN: Missing pattern: ${pid}" },
+        }
+    }
+    collect_overlaps(tid, mut expanded, mut lim)
+    TrackData {
+        id: tid,
+        name: name,
+        clips: clips,
+        allow_overlap: layered,
+    }
+}
+
+priv fn valid_table_data(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            if items.len() > 8192 { return false }
+            for i in 0..items.len() {
+                if num_opt(items.get(i)) is .None { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn validate_device(entity: std.json.Value) fails { Bad } {
+    match entity.get_view("params") {
+        .None => {
+            let typ = field_str(entity, "type")
+            let typ_ok = match typ {
+                .Some(s) => s == "dsl" || s == "plugin",
+                .None => false,
+            }
+            if !typ_ok { fail Bad { msg: "Expected params object" } }
+        },
+        .Some(p) => require_obj(p, "params")?,
+    }
+    let typ_str = match field_str(entity, "type") {
+        .Some(s) => s,
+        .None => fail Bad { msg: "Expected device type" },
+    }
+    match entity.get_view("asset") {
+        .Some(x) => if x.as_str() is .None {
+            fail Bad { msg: "Expected asset ID" }
+        },
+        .None => {},
+    }
+    let j: u64 = 0
+    while j < 9 {
+        let k = if j == 0 { "source" } else if j == 1 { "patch" } else if j == 2 { "preset" } else if j == 3 { "pack" } else if j == 4 { "sfz" } else if j == 5 { "plugin" } else if j == 6 { "version" } else if j == 7 { "state" } else { "binaryDigest" }
+        match entity.get_view(k) {
+            .Some(x) => if x.as_str() is .None {
+                fail Bad { msg: "Expected device ${k} string" }
+            },
+            .None => {},
+        }
+        j += 1
+    }
+    match field_str(entity, "binaryDigest") {
+        .Some(s) => if !is_hex64_lower(s) {
+            fail Bad { msg: "Expected device binaryDigest sha256 hex" }
+        },
+        .None => {},
+    }
+    match entity.get_view("tables") {
+        .Some(tables) => {
+            if typ_str != "dsl" {
+                fail Bad { msg: "Device tables are only for type dsl" }
+            }
+            require_obj(tables, "tables")?
+            match tables {
+                .Object { keys, values } => {
+                    let n = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        let tname = keys.get(i)
+                        let b = values.get(i)
+                        if b is .List { .. } {
+                            if !valid_table_data(b) {
+                                fail Bad { msg: "Expected table ${tname} data: up to 8192 finite numbers" }
+                            }
+                        } else if b is .Str { .. } {
+                        } else {
+                            require_obj(b, "table ${tname}")?
+                            let ref_present = b.get_view("ref").is_some()
+                            let data_present = b.get_view("data").is_some()
+                            match b.get_view("ref") {
+                                .Some(x) => if x.as_str() is .None {
+                                    fail Bad { msg: "Expected table ${tname} ref string" }
+                                },
+                                .None => {},
+                            }
+                            match b.get_view("frames") {
+                                .Some(x) => if !int_any(x) {
+                                    fail Bad { msg: "Expected table ${tname} frames integer" }
+                                },
+                                .None => {},
+                            }
+                            match b.get_view("data") {
+                                .Some(x) => if !valid_table_data(x) {
+                                    fail Bad { msg: "Expected table ${tname} data: up to 8192 finite numbers" }
+                                },
+                                .None => {},
+                            }
+                            if !ref_present && !data_present {
+                                fail Bad { msg: "Table ${tname} needs a ref or data" }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn validate_aux_rows(key: str, rows: Vec<std.json.Value>) fails { Bad } {
+    if key == "devices" {
+        for i in 0..rows.len() {
+            validate_device(rows[i])?
+        }
+    } else if key == "chains" {
+        for i in 0..rows.len() {
+            match rows[i].get_view("order") {
+                .Some(x) => if !(x is .List { .. }) {
+                    fail Bad { msg: "Expected insert order" }
+                },
+                .None => fail Bad { msg: "Expected insert order" },
+            }
+        }
+    } else if key == "automation" {
+        for i in 0..rows.len() {
+            match rows[i].get_view("points") {
+                .Some(x) => if !(x is .List { .. }) {
+                    fail Bad { msg: "Expected automation points" }
+                },
+                .None => fail Bad { msg: "Expected automation points" },
+            }
+        }
+    } else if key == "packages" {
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let vok = field_str(r, "version") is .Some(_)
+            let hok = match field_str(r, "hash") {
+                .Some(h) => is_pkg_hash(h),
+                .None => false,
+            }
+            if !vok || !hok {
+                fail Bad { msg: "Invalid package lock" }
+            }
+        }
+    }
+}
+
+priv fn inspect(score: std.json.Value) -> ScoreData fails { Bad } {
+    require_obj(score, "score")?
+    check_known_keys(score)?
+    match score.get_view("version") {
+        .Some(v) => match num_opt(v) {
+            .Some(x) => if x != 1.0 { fail Bad { msg: "Expected score version 1" } },
+            .None => fail Bad { msg: "Expected score version 1" },
+        },
+        .None => fail Bad { msg: "Expected score version 1" },
+    }
+    integer_field(score, "bpm", 30, 300, "bpm")?
+    validate_tempo_map(score)?
+    validate_meter_map(score)?
+    validate_sections(score)?
+
+    let pattern_value = match score.get_view("patterns") {
+        .Some(v) => v,
+        .None => fail Bad { msg: "Expected patterns array" },
+    }
+    let pattern_rows = indexed_rows(pattern_value, "pattern")?
+    let track_value = match score.get_view("tracks") {
+        .Some(v) => v,
+        .None => fail Bad { msg: "Expected tracks array" },
+    }
+    let track_rows = indexed_rows(track_value, "track")?
+    check_count(track_rows.len(), 1, MAX_TRACKS, "track count")?
+
+    let automation_rows: Vec<std.json.Value> = []
+    let aux_keys: [str; 8] = ["devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"]
+    for ki in 0..8 {
+        let key = aux_keys[ki]
+        match score.get_view(key) {
+            .Some(val) => {
+                let rows = indexed_rows(val, key)?
+                check_count(rows.len(), 0, 1024, "${key} count")?
+                validate_aux_rows(key, rows)?
+                if key == "automation" {
+                    automation_rows = move rows
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let patterns = parse_patterns(pattern_rows)?
+    let pmap: Map<str, u64> = Map.new()
+    for i in 0..patterns.len() {
+        pmap.insert(patterns[i].id.clone(), i)
+    }
+
+    let lim = Limits { notes: 0, overlaps: 0, first: .None }
+    let tracks: Vec<TrackData> = []
+    for i in 0..track_rows.len() {
+        let td = validate_track(track_rows[i], patterns, pmap, automation_rows, mut lim)?
+        tracks.push(td)
+    }
+    if lim.overlaps > 0 {
+        let first = lim.first ?? ""
+        let more = if lim.overlaps > 1 {
+            let sfix = if lim.overlaps > 2 { "s" } else { "" }
+            " (+${lim.overlaps - 1} more same-pitch overlap${sfix}; see overlaps)"
+        } else {
+            ""
+        }
+        fail Bad { msg: "OVERLAPPING_NOTES: ${first}${more}" }
+    }
+    ScoreData { patterns: patterns, tracks: tracks }
+}
+
+pub fn validate(score: std.json.Value) -> Result<(), str> {
+    try {
+        let _ = inspect(score)?
+        Result.Ok(())
+    } catch {
+        Bad { msg } => Result.Err(msg),
+    }
+}
+
+pub fn expand(score: std.json.Value) -> Result<std.json.Value, str> {
+    try {
+        let data = inspect(score)?
+        let out_tracks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for ti in 0..data.tracks.len() {
+            match data.tracks.get_view(ti) {
+                .Some(track) => {
+                    let sorted: Vec<ExpandedNoteVal> = []
+                    for ci in 0..track.clips.len() {
+                        let clip = track.clips[ci]
+                        match data.patterns.get_view(clip.pattern) {
+                            .Some(pattern) => {
+                                if pattern.notes.len() == 0 { continue }
+                                let r: i64 = 0
+                                while r < clip.repeats {
+                                    let start = clip.at + r * pattern.length
+                                    for ni in 0..pattern.notes.len() {
+                                        match pattern.notes.get_view(ni) {
+                                            .Some(n) => {
+                                                let ob = std.json.object()
+                                                ob.push("at", std.json.Value.from_i64(start + n.at))
+                                                ob.push("duration", std.json.Value.from_i64(n.duration))
+                                                ob.push("pitch", std.json.Value.from_i64(n.pitch + clip.transpose))
+                                                ob.push("velocity", std.json.Value.from_i64(n.velocity))
+                                                match n.articulation {
+                                                    .Some(a) => ob.push("articulation", std.json.Value.Str { value: a.clone() }),
+                                                    .None => {},
+                                                }
+                                                if n.legato { ob.push("legato", std.json.Value.Bool { value: true }) }
+                                                match n.detune {
+                                                    .Some(d) => if d != 0.0 { ob.push("detuneCents", jval_f64(d)) },
+                                                    .None => {},
+                                                }
+                                                match n.pan {
+                                                    .Some(p) => if p != 0.0 { ob.push("pan", jval_f64(p)) },
+                                                    .None => {},
+                                                }
+                                                match n.expression {
+                                                    .Some(e) => ob.push("expression", e.clone()),
+                                                    .None => {},
+                                                }
+                                                match n.bend_cents {
+                                                    .Some(b) => ob.push("bendCents", b.clone()),
+                                                    .None => {},
+                                                }
+                                                sorted.push(ExpandedNoteVal { at: start + n.at, val: ob.finish() })
+                                            },
+                                            .None => {},
+                                        }
+                                    }
+                                    r += 1
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    sorted.sort_by(|a: ExpandedNoteVal, b: ExpandedNoteVal| -> Ordering { a.at.cmp(b.at) })
+                    let notes_buf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for ni in 0..sorted.len() {
+                        notes_buf.push(sorted[ni].val.clone())
+                    }
+                    let tob = std.json.object()
+                    tob.push("id", std.json.Value.Str { value: track.id.clone() })
+                    tob.push("name", std.json.Value.Str { value: track.name.clone() })
+                    tob.push("notes", std.json.Value.List { items: notes_buf })
+                    tob.push("allowOverlap", std.json.Value.Bool { value: track.allow_overlap })
+                    out_tracks.push(tob.finish())
+                },
+                .None => {},
+            }
+        }
+        Result.Ok(std.json.Value.List { items: out_tracks })
+    } catch {
+        Bad { msg } => Result.Err(msg),
+    }
+}

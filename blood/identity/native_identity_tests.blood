@@ -1,0 +1,119 @@
+namespace identity.native_identity_tests;
+
+priv fn canon(text: str) -> str fails { std.json.Bad } {
+    identity.canonical(std.json.Value.parse(text)?)
+}
+
+priv fn obj(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let kb: buf<str> = std.buf.new<str>()
+    for i in 0..keys.len() { kb.push(keys[i].clone()) }
+    let vb: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..values.len() { vb.push(values[i].clone()) }
+    .Object { keys: move kb, values: move vb }
+}
+
+priv fn arr(items: Vec<std.json.Value>) -> std.json.Value {
+    let ib: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { ib.push(items[i].clone()) }
+    .List { items: move ib }
+}
+
+test "native-canonical sorts keys by UTF-16 units and deduplicates last-wins" {
+    assert canon("{\"b\":1,\"a\":2,\"e\":4,\"\\u00e9\":3,\"\\ud83d\\ude00\":5}")? == "{\"a\":2,\"b\":1,\"e\":4,\"\u{e9}\":3,\"\u{1f600}\":5}"
+    assert canon("{\"\\uffff\":1,\"\\ud83d\\ude00\":2,\"\\ue000\":3,\"\":4,\"\\u007f\":5,\"z\":6}")? == "{\"\":4,\"z\":6,\"\u{7f}\":5,\"\u{1f600}\":2,\"\u{e000}\":3,\"\u{ffff}\":1}"
+    assert canon("{\"a\":1,\"a\":2,\"b\":3}")? == "{\"a\":2,\"b\":3}"
+    assert canon("{\"k\":\"\\b\\f\\n\\r\\t\\u0000\\u001f\\u007f\"}")? == "{\"k\":\"\\b\\f\\n\\r\\t\\u0000\\u001f\u{7f}\"}"
+}
+
+test "native-canonical matches ES number serialization" {
+    let cases: [(str, str)] = [
+        ("0", "0"), ("-0", "0"), ("1", "1"), ("-1", "-1"), ("1.5", "1.5"),
+        ("0.1", "0.1"), ("1e-7", "1e-7"), ("1e-6", "0.000001"), ("1e-5", "0.00001"),
+        ("0.00012", "0.00012"), ("1e15", "1000000000000000"),
+        ("1e16", "10000000000000000"), ("1e20", "100000000000000000000"),
+        ("1e21", "1e+21"), ("1e22", "1e+22"), ("5e-324", "5e-324"),
+        ("1.7976931348623157e308", "1.7976931348623157e+308"),
+        ("9007199254740992", "9007199254740992"), ("9007199254740993", "9007199254740992"),
+        ("123456789012345678901", "123456789012345680000"),
+        ("1.2345678901234567", "1.2345678901234567"),
+        ("1e400", "null"), ("-1e400", "null"),
+        ("-0.000001", "-0.000001"), ("-1e-7", "-1e-7"),
+        ("1000000000000000128", "1000000000000000100"),
+        ("8881362.866144627", "8881362.866144627"),
+        ("-0.010532368638087064", "-0.010532368638087064"),
+        ("0.0009772833104943856", "0.0009772833104943856"),
+        ("-98939721414353.7", "-98939721414353.7"),
+        ("73756857793778.19", "73756857793778.19"),
+        ("-97572926.47846043", "-97572926.47846043"),
+        ("35025917952880263000", "35025917952880263000"),
+        ("-33864055478.479713", "-33864055478.479713"),
+        ("515252350596711040", "515252350596711040"),
+        ("68083224776.20095", "68083224776.20095"),
+        ("-5634148860815913000", "-5634148860815913000"),
+        ("-5340138037689031000", "-5340138037689031000"),
+        ("620629827957600400", "620629827957600400"),
+        ("431962666870094800000", "431962666870094800000"),
+        ("234025086718611420000", "234025086718611420000"),
+        ("5.479704371886328e+22", "5.479704371886328e+22"),
+        ("7.472363830311224e-7", "7.472363830311224e-7"),
+        ("-4.338286928832531e-8", "-4.338286928832531e-8"),
+        ("-0.0000015824409185443073", "-0.0000015824409185443073"),
+        ("0.000008273251260630786", "0.000008273251260630786"),
+        ("51936923004686830", "51936923004686830"),
+        ("-1284722371026873.5", "-1284722371026873.5"),
+        ("3688897168030962.5", "3688897168030962.5"),
+    ]
+    for i in 0..cases.len() {
+        let (input, expected): (str, str) = cases[i]
+        let got: str = canon(input)?
+        assert got == expected
+    }
+}
+
+test "native-canonical escapes strings like JSON.stringify" {
+    let ks: Vec<str> = Vec.new<str>()
+    ks.push("k")
+    let vs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    vs.push(.Str { value: "a\"b\\c\u{8}\u{c}\n\r\t\u{1}\u{1f}\u{7f}\u{00e9}\u{1f600}" })
+    assert identity.canonical(obj(ks, vs)) == "{\"k\":\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001\\u001f\u{7f}\u{00e9}\u{1f600}\"}"
+}
+
+test "native-hash known object vectors" {
+    let ks: Vec<str> = Vec.new<str>()
+    ks.push("b"); ks.push("a"); ks.push("\u{e9}"); ks.push("e"); ks.push("\u{1f600}")
+    let vs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    vs.push(.Number { value: std.json.Number { text: "1" } })
+    vs.push(.Number { value: std.json.Number { text: "2" } })
+    vs.push(.Number { value: std.json.Number { text: "3" } })
+    vs.push(.Number { value: std.json.Number { text: "4" } })
+    vs.push(.Number { value: std.json.Number { text: "5" } })
+    assert identity.hash(obj(ks, vs)) == "2817cb09234585b6211940b65a11725c443fc326e39d538476d9fa2d5d64904f"
+    let b: std.json.Value = std.json.Value.parse("{\"a\":1,\"a\":2}")?
+    assert identity.hash(b) == "7e8059f495589fcd981232cc11d00b00da3802c01d688fa1cf1f6bed6e5bb33c"
+
+    let items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    items.push(.Bool { value: true })
+    items.push(.Bool { value: false })
+    items.push(.Null)
+    items.push(.Str { value: "x\\n\\t\u{1}\"\\\\\u{e9}\u{1f600}" })
+    items.push(.Number { value: std.json.Number { text: "1.0" } })
+    items.push(.Number { value: std.json.Number { text: "-0.0" } })
+    let aks: Vec<str> = Vec.new<str>()
+    aks.push("a")
+    let avs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    avs.push(arr(items))
+    let c: std.json.Value = obj(aks, avs)
+    assert identity.canonical(c) == "{\"a\":[true,false,null,\"x\\\\n\\\\t\\u0001\\\"\\\\\\\\\u{e9}\u{1f600}\",1,0]}"
+    assert identity.hash(c) == "c09a13543185e9411c44e2fbe740fa884355e89e226a3820766f73f4f73ca873"
+}
+
+test "native-digest lowercase hex SHA-256" {
+    assert identity.digest("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert identity.digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "native-revision parent null and digest" {
+    assert identity.revision(.None, "abc123") == "45c3417cfba8df0666f5cbfff776fdbd9dd5a8d77e17d06e20f19ff7617e87e5"
+    let zero: str = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert identity.revision(.Some(zero), "abc123") == "0bdb1a50faf0083812ae7af91c450f0e9d8ad654c8facb18934148a26380ce00"
+}

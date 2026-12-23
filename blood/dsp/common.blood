@@ -1,0 +1,171 @@
+namespace dsp
+
+priv struct DslFail {
+    line: u64,
+    col: u64,
+    message: str,
+    hint: str,
+}
+
+priv fn mk_fail(line: u64, col: u64, message: str, hint: str) -> DslFail {
+    DslFail { line: line, col: col, message: message.clone(), hint: hint.clone() }
+}
+
+priv fn render_fail(f: DslFail) -> str {
+    let out: str = ""
+    out.push_u64(f.line)
+    out.push(":")
+    out.push_u64(f.col)
+    out.push(" ")
+    out.push(f.message)
+    if !f.hint.is_empty() {
+        out.push(" — ")
+        out.push(f.hint)
+    }
+    out
+}
+
+priv const JVAL_NULL: u8 = 0
+
+priv fn jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn jbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn jnum_u(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn jnum_i(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn jnum_f(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+priv fn jobj_start() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+priv fn jlist_start() -> buf<std.json.Value> {
+    std.buf.new<std.json.Value>()
+}
+
+priv fn jlist_add(mut xs: buf<std.json.Value>, move v: std.json.Value) {
+    xs.push(v)
+}
+
+priv fn jlist_finish(move xs: buf<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: xs }
+}
+
+priv fn jfield(v: std.json.Value, key: str) -> std.json.Value {
+    try { std.json.Value.get(v, key)? } catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+priv fn jstr_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => "",
+    }
+}
+
+priv fn jnum_of(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 },
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => 0.0,
+    }
+}
+
+priv fn jbool_of(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        .Null | .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => false,
+    }
+}
+
+priv fn jis_null(v: std.json.Value) -> bool {
+    v is .Null
+}
+
+priv fn jtype(v: std.json.Value) -> str {
+    jstr_of(jfield(v, "type"))
+}
+
+priv fn jname(v: std.json.Value) -> str {
+    jstr_of(jfield(v, "name"))
+}
+
+priv fn jloc_line(v: std.json.Value) -> u64 {
+    let loc = jfield(v, "loc")
+    let start = jfield(loc, "start")
+    let x = jfield(start, "line")
+    match x {
+        .Number { .. } => jnum_of(x).to_u64(),
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => 1,
+    }
+}
+
+priv fn jloc_col(v: std.json.Value) -> u64 {
+    let loc = jfield(v, "loc")
+    let start = jfield(loc, "start")
+    let x = jfield(start, "column")
+    match x {
+        .Number { .. } => jnum_of(x).to_u64() + 1,
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => 1,
+    }
+}
+
+priv fn jloc_end_line(v: std.json.Value) -> u64 {
+    let loc = jfield(v, "loc")
+    let end = jfield(loc, "end")
+    let x = jfield(end, "line")
+    match x {
+        .Number { .. } => jnum_of(x).to_u64(),
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => 1,
+    }
+}
+
+priv fn jloc_end_col(v: std.json.Value) -> u64 {
+    let loc = jfield(v, "loc")
+    let end = jfield(loc, "end")
+    let x = jfield(end, "column")
+    match x {
+        .Number { .. } => jnum_of(x).to_u64(),
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => 0,
+    }
+}
+
+priv fn fail_node(node: std.json.Value, message: str, hint: str) -> DslFail {
+    mk_fail(jloc_line(node), jloc_col(node), message, hint)
+}
+
+priv fn is_ident_char(c: u8, first: bool) -> bool {
+    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' { return true }
+    if !first && c >= '0' && c <= '9' { return true }
+    false
+}
+
+priv fn ident_ok(s: str) -> bool {
+    if s.len() == 0 { return false }
+    if !is_ident_char(s.byte(0), true) { return false }
+    let i: u64 = 1
+    while i < s.len() {
+        if !is_ident_char(s.byte(i), false) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn vec_has_str(xs: Vec<str>, key: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == key { return true }
+        i += 1
+    }
+    false
+}
