@@ -161,6 +161,7 @@ priv fn id_of(v: view std.json.Value) -> str {
 }
 
 priv struct Model {
+    dsl: Map<str, std.json.Value>
     bpm: f64,
     tracks: Vec<std.json.Value>,
     buses: Vec<std.json.Value>,
@@ -189,9 +190,75 @@ priv fn build_detail(devices: Vec<std.json.Value>) -> Map<str, std.json.Value> {
     map
 }
 
+priv fn describe_dsl(devices: Vec<std.json.Value>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    for d in devices {
+        if text(d, "type", "") != "dsl" { continue }
+        let source = if has(d, "patch") { catalog.patch_source(text(d, "patch", "")) ?? "" } else {
+            match dspcheck.resolve(text(d, "source", "")) {
+                .Ok(resolved) => resolved,
+                .Err(_) => "",
+            }
+        }
+        if source.trim().is_empty() { continue }
+        match dspcheck.describe(source) {
+            .Ok(description) => { let _ = out.insert(id_of(d), description) },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+priv fn table_ref_ok(reference: str) -> bool {
+    if reference.starts_with("builtin:") {
+        let name = reference[8..reference.len()]
+        for known in TABLE_BANKS { if known == name { return true } }
+        return false
+    }
+    hex64(if reference.starts_with("asset:") { reference[6..reference.len()].clone() } else { reference.clone() })
+}
+
+priv fn check_dsl_bindings(mut errs: Vec<str>, d: std.json.Value, id: str, description: std.json.Value) {
+    let declared = rows_of(description, "tables")
+    let bound = object_of(d, "tables")
+    if bound is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let known = false
+            for t in declared { if text(t, "name", "") == keys[i] { known = true } }
+            if !known {
+                errs.push("device $id: unknown table ${keys[i]}")
+                continue
+            }
+            if values[i].is_array() { continue }
+            let reference = values[i].as_str() ?? text(values[i], "ref", "undefined")
+            if !table_ref_ok(reference) {
+                errs.push("device $id: table ${keys[i]} ref ${quoted(reference)} must be builtin:<name>, asset:<sha256> or a sha256")
+            }
+        }
+    }
+    for t in declared {
+        let name = text(t, "name", "")
+        if text(t, "kind", "") == "slot" && !has(bound, name) {
+            errs.push("device $id: table $name is not bound; set device tables: { $name: \"<sha256>\" | \"builtin:<name>\" }")
+        }
+    }
+    let params = description.get("params") ?? .Null
+    if object_of(d, "params") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match param_spec(params, keys[i]) {
+                .None => errs.push("device $id: unknown param ${keys[i]}"),
+                .Some(spec) => if numeric_range_error(spec, values[i]) is .Some(reason) { errs.push("device $id: $reason") },
+            }
+        }
+    }
+}
+
+priv const TABLE_BANKS: [str; 3] = ["analog_morph", "vocal_formant", "glass_bell"]
+
 priv fn parse_model(score: std.json.Value) -> Model {
     let devices = rows_of(score, "devices")
     Model {
+        dsl: describe_dsl(rows_of(score, "devices")),
         bpm: num_of(score, "bpm", 0.0),
         tracks: rows_of(score, "tracks"),
         buses: rows_of(score, "buses"),
@@ -707,7 +774,16 @@ priv fn check_dsl(mut errs: Vec<str>, m: Model, d: std.json.Value, id: str) {
             return
         },
     }
-    check_key(mut errs, m, d, id, true)
+    let description = m.dsl.lookup(id.clone()) ?? .Null
+    if !flag(description, "ok") {
+        let error = object_of(description, "error")
+        let hint = text(error, "hint", "")
+        let advice = if hint.is_empty() { "" } else { " (hint: $hint)" }
+        errs.push("device $id: dsl compile error at ${js_field(error, "line")}:${js_field(error, "col")}: ${text(error, "message", "")}$advice")
+        return
+    }
+    check_dsl_bindings(mut errs, d, id, description)
+    check_key(mut errs, m, d, id, text(description, "kind", "") == "effect")
 }
 
 priv fn hex64(s: str) -> bool {
@@ -1014,7 +1090,24 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model) {
         }
         let param = text(lane, "parameter", "undefined")
         let typ = text(device, "type", "undefined")
-        if typ == "dsl" { continue }
+        if typ == "dsl" {
+            let description = m.dsl.lookup(device_id.clone()) ?? .Null
+            if !flag(description, "ok") { continue }
+            let spec = match param_spec(description.get("params") ?? .Null, param.clone()) {
+                .Some(found) => found,
+                .None => {
+                    errs.push("automation ${lid}: unknown parameter ${param} on dsl")
+                    continue
+                },
+            }
+            let native_unit = text(spec, "unit", "")
+            if unit != "normalized" && unit != native_unit { errs.push("automation ${lid}: unit ${unit} != ${native_unit}") }
+            let normalized = unit == "normalized"
+            let lo = if normalized { 0.0 } else { num_of(spec, "min", 0.0) }
+            let hi = if normalized { 1.0 } else { num_of(spec, "max", 1.0) }
+            check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
+            continue
+        }
         if typ == "plugin" {
             if param.trim().len() == 0 {
                 errs.push("automation ${lid}: unknown parameter on plugin")
