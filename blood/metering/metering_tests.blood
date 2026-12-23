@@ -1,0 +1,260 @@
+namespace metering
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn at_val(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    (v.get(key) ?? .Null).as_f64() ?? -999.0
+}
+
+priv fn num_at(v: std.json.Value, i: u64) -> f64 {
+    (v.at(i) ?? .Null).as_f64() ?? -999.0
+}
+
+priv fn u64_of(v: std.json.Value, key: str) -> u64 {
+    (v.get(key) ?? .Null).as_u64() ?? 999u64
+}
+
+priv fn bool_of(v: std.json.Value, key: str) -> bool {
+    (v.get(key) ?? .Null).as_bool() ?? false
+}
+
+priv fn str_of(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn measure_kind(v: std.json.Value, key: str) -> str {
+    str_of(field(v, key), "kind")
+}
+
+priv fn measure_reason(v: std.json.Value, key: str) -> str {
+    str_of(field(v, key), "reason")
+}
+
+priv fn copy_vec(src: [f32], lo: u64, hi: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { out.push(src[i]) }
+    out
+}
+
+priv fn tone(sr: u64, hz: f64, amp: f64, seconds: f64) -> Vec<f32> {
+    let n = std.f64.floor(sr.to_f64() * seconds + 0.5).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        out.push((amp * std.f64.sin(2.0 * std.f64.PI * hz * t)).to_f32())
+    }
+    out
+}
+
+test "native-open-validation-and-empty-report" {
+    assert open(0u64).is_err()
+    assert open(1_000_001u64).is_err()
+    let .Ok(m) = open(48000u64) else { assert false; return }
+    let no_audio = signal.Block { left: Vec.new<f32>(), right: Vec.new<f32>() }
+    let .Ok(_) = push(mut m, no_audio) else { assert false; return }
+    let out = finish(mut m)
+    assert u64_of(out, "sampleRate") == 48000u64
+    assert u64_of(out, "frames") == 0u64
+    assert u64_of(out, "sampleCount") == 0u64
+    assert u64_of(out, "blocks") == 0u64
+    assert u64_of(out, "channels") == 0u64
+    assert measure_kind(out, "lufs") == "unknown"
+    assert measure_reason(out, "lufs") == "no_samples"
+    assert measure_reason(out, "truePeakDbtp") == "no_samples"
+    assert measure_reason(out, "rmsDbfs") == "silence"
+    assert measure_reason(out, "crestDb") == "silence"
+    assert num(out, "lraLu") == 0.0
+    assert field(out, "samplePeakDbfs").is_null()
+    assert !bool_of(out, "clip")
+    assert u64_of(out, "clipCount") == 0u64
+    assert field(out, "nonFinite").len() == 0u64
+    assert field(out, "errors").len() == 0u64
+    assert field(out, "telemetry").is_null()
+    assert field(out, "dynamics").is_null()
+    let again = finish(mut m)
+    assert out.encode() == again.encode()
+    assert push(mut m, signal.silence(1)).is_err()
+}
+
+test "native-streaming-chunks-match-one-shot-and-levels" {
+    let sr: u64 = 8000u64
+    let n: u64 = 32000u64
+    let left: Vec<f32> = Vec.with_capacity(n)
+    let right: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        let amp = if i < 16000u64 { 0.5 } else { 0.08 }
+        left.push((amp * std.f64.sin(2.0 * std.f64.PI * 440.0 * t)).to_f32())
+        right.push((0.6 * amp * std.f64.sin(2.0 * std.f64.PI * 660.0 * t)).to_f32())
+    }
+    let .Ok(one) = open(sr) else { assert false; return }
+    let .Ok(_) = push(mut one, signal.Block { left: left.clone(), right: right.clone() }) else { assert false; return }
+    let whole = finish(mut one)
+    let .Ok(chunked) = open(sr) else { assert false; return }
+    let sizes: [u64; 5] = [1u64, 7u64, 64u64, 997u64, 4096u64]
+    let pos: u64 = 0u64
+    let ci: u64 = 0u64
+    while pos < n {
+        let end = std.num.min<u64>(n, pos + sizes[ci % 5u64])
+        let bl = copy_vec(left.view_of(), pos, end)
+        let br = copy_vec(right.view_of(), pos, end)
+        let .Ok(_) = push(mut chunked, signal.Block { left: bl, right: br }) else { assert false; return }
+        pos = end
+        ci += 1u64
+    }
+    let parts = finish(mut chunked)
+    assert u64_of(parts, "blocks") == ci
+    assert u64_of(whole, "blocks") == 1u64
+    assert measure_reason(whole, "lufs") == measure_reason(parts, "lufs")
+    assert close(num(field(whole, "lufs"), "value"), num(field(parts, "lufs"), "value"), 1e-12)
+    assert close(num(whole, "truePeak"), num(parts, "truePeak"), 1e-12)
+    assert close(num(whole, "samplePeak"), num(parts, "samplePeak"), 1e-12)
+    assert close(num(field(whole, "truePeakDbtp"), "value"), num(field(parts, "truePeakDbtp"), "value"), 1e-12)
+    assert close(num(field(whole, "rmsDbfs"), "value"), num(field(parts, "rmsDbfs"), "value"), 1e-12)
+    assert close(num(field(whole, "crestDb"), "value"), num(field(parts, "crestDb"), "value"), 1e-12)
+    assert close(num(whole, "lraLu"), num(parts, "lraLu"), 1e-12)
+    assert u64_of(whole, "frames") == u64_of(parts, "frames")
+    assert u64_of(whole, "sampleCount") == u64_of(parts, "sampleCount")
+    assert u64_of(whole, "clipCount") == u64_of(parts, "clipCount")
+    assert u64_of(whole, "frames") == n
+    assert u64_of(whole, "sampleCount") == n * 2u64
+    let lufs_ref = levels.lufs(left.view_of(), right.view_of(), sr) ?? -999.0
+    assert close(num(field(whole, "lufs"), "value"), lufs_ref, 0.01)
+    assert close(num(whole, "truePeak"), levels.true_peak(left.view_of(), right.view_of()), 1e-12)
+    let tp_ref = levels.true_peak_dbtp(left.view_of(), right.view_of()) ?? -999.0
+    assert close(num(field(whole, "truePeakDbtp"), "value"), tp_ref, 1e-9)
+    let rms_ref = levels.rms_dbfs(left.view_of(), right.view_of()) ?? -999.0
+    assert close(num(field(whole, "rmsDbfs"), "value"), rms_ref, 1e-9)
+    let crest_ref = levels.crest_db(left.view_of(), right.view_of()) ?? -999.0
+    assert close(num(field(whole, "crestDb"), "value"), crest_ref, 1e-9)
+    let sp_ref = levels.sample_peak_dbfs(left.view_of(), right.view_of()) ?? -999.0
+    assert close(num(whole, "samplePeakDbfs"), sp_ref, 1e-9)
+    let lra_ref = levels.lra(left.view_of(), right.view_of(), sr)
+    assert close(num(whole, "lraLu"), lra_ref, 0.01)
+}
+
+test "native-clip-counters-mono-and-true-peak" {
+    let .Ok(m) = open(48000u64) else { assert false; return }
+    let left: [f32] = [0.5, 1.25, -1.5, 0.0]
+    let block = signal.Block { left: copy_vec(left, 0u64, 4u64), right: Vec.new<f32>() }
+    let .Ok(_) = push(mut m, block) else { assert false; return }
+    let out = finish(mut m)
+    assert u64_of(out, "channels") == 1u64
+    assert u64_of(out, "frames") == 4u64
+    assert u64_of(out, "sampleCount") == 4u64
+    assert bool_of(out, "clip")
+    assert u64_of(out, "clipCount") == 2u64
+    assert close(num(out, "samplePeakDbfs"), 20.0 * std.f64.log10(1.5), 1e-3)
+    assert close(num(out, "truePeak"), levels.true_peak(left, Vec.new<f32>().view_of()), 1e-12)
+    assert measure_reason(out, "lufs") == "too_short"
+}
+
+test "native-nonfinite-mismatch-layout-records" {
+    let .Ok(m) = open(48000u64) else { assert false; return }
+    let bad = signal.Block { left: Vec.filled(2, std.f32.NAN), right: Vec.filled(2, 0.0f32) }
+    let .Err(msg) = push(mut m, bad) else { assert false; return }
+    assert msg == "NON_FINITE_AUDIO: Non-finite left sample at frame 0"
+    let mismatch = signal.Block { left: Vec.filled(2, 0.1f32), right: Vec.filled(1, 0.1f32) }
+    assert push(mut m, mismatch).is_err()
+    let mono = signal.Block { left: Vec.filled(1, 0.1f32), right: Vec.new<f32>() }
+    let .Ok(_) = push(mut m, mono) else { assert false; return }
+    let stereo = signal.Block { left: Vec.filled(1, 0.1f32), right: Vec.filled(1, 0.1f32) }
+    assert push(mut m, stereo).is_err()
+    let out = finish(mut m)
+    let findings = field(out, "nonFinite")
+    assert findings.len() == 1u64
+    assert str_of(at_val(findings, 0u64), "device") == "input"
+    assert u64_of(at_val(findings, 0u64), "frame") == 0u64
+    let errors = field(out, "errors")
+    assert errors.len() == 3u64
+    assert str_of(at_val(errors, 0u64), "code") == "NON_FINITE_AUDIO"
+    assert str_of(at_val(errors, 1u64), "code") == "INVALID_INPUT"
+    assert str_of(at_val(errors, 2u64), "code") == "INVALID_INPUT"
+    assert u64_of(out, "frames") == 1u64
+    assert u64_of(out, "sampleCount") == 1u64
+    assert u64_of(out, "channels") == 1u64
+}
+
+test "native-dynamics-windows-plan-record-and-json" {
+    let .Ok(plan) = dynamics_plan(1000u64, 1000u64) else { assert false; return }
+    assert plan.frames == 1000u64
+    assert plan.window_frames == 100u64
+    assert plan.count == 10u64
+    assert plan.sample_rate == 1000u64
+    assert DynamicsWindows.bytes(plan) == 120u64
+    let w = DynamicsWindows.new(plan)
+    DynamicsWindows.record(mut w, 0.05, 50i64, 0i64)
+    DynamicsWindows.record(mut w, 3.0, 150i64, -5i64)
+    DynamicsWindows.record(mut w, 1.0, 160i64, 5i64)
+    DynamicsWindows.record(mut w, 2.5, 250i64, 10i64)
+    DynamicsWindows.record(mut w, 0.05, 350i64, 1i64)
+    DynamicsWindows.record(mut w, 5.0, 990i64, -20i64)
+    DynamicsWindows.record(mut w, 9.0, 1000i64, 0i64)
+    let j = DynamicsWindows.to_json(w)
+    assert num(j, "durationMs") == 1000.0
+    assert num(j, "windowMs") == 100.0
+    assert u64_of(j, "windows") == 10u64
+    let rows = field(j, "rows")
+    assert rows.len() == 3u64
+    let r0 = at_val(rows, 0u64)
+    assert num_at(r0, 0u64) == 100.0
+    assert num_at(r0, 1u64) == 3.0
+    assert num_at(r0, 2u64) == 150.0
+    assert num_at(r0, 3u64) == -5.0
+    let r1 = at_val(rows, 1u64)
+    assert num_at(r1, 0u64) == 200.0
+    assert num_at(r1, 1u64) == 2.5
+    assert num_at(r1, 2u64) == 250.0
+    let r2 = at_val(rows, 2u64)
+    assert num_at(r2, 0u64) == 900.0
+    assert num_at(r2, 1u64) == 5.0
+    assert num_at(r2, 3u64) == -20.0
+    let .Ok(long_plan) = dynamics_plan(1_000_000u64, 48000u64) else { assert false; return }
+    assert long_plan.count <= 64u64
+    assert long_plan.window_frames >= 4800u64
+    assert dynamics_plan(10u64, 0u64).is_err()
+}
+
+test "native-telemetry-blocks-merge-and-windows" {
+    let .Ok(m) = open(48000u64) else { assert false; return }
+    set_type(mut m, "stock.compressor")
+    let t1 = std.json.Value.parse("{\"gainReductionDb\":0.05,\"detectorDb\":-20}")?
+    let t2 = std.json.Value.parse("{\"gainReductionDb\":3.0,\"detectorDb\":-10}")?
+    let t3 = std.json.Value.parse("{\"gainReductionDb\":0.2,\"detectorDb\":-15}")?
+    let .Ok(_) = push_telemetry(mut m, t1) else { assert false; return }
+    let .Ok(_) = push_telemetry(mut m, t2) else { assert false; return }
+    let .Ok(_) = push_telemetry(mut m, t3) else { assert false; return }
+    let agg = std.json.Value.parse("{\"type\":\"stock.limiter\",\"blocks\":2,\"activeBlocks\":1,\"activeShare\":0.5,\"max\":{\"gainReductionDb\":2.0},\"mean\":{\"gainReductionDb\":1.5},\"windows\":{\"durationMs\":100.0,\"windowMs\":100.0,\"windows\":1,\"rows\":[[0.0,2.0,50.0,10.0]]}}")?
+    let .Ok(_) = push_telemetry(mut m, agg) else { assert false; return }
+    let bad = std.json.Value.parse("[]")?
+    assert push_telemetry(mut m, bad).is_err()
+    let out = finish(mut m)
+    let tel = field(out, "telemetry")
+    assert str_of(tel, "type") == "stock.compressor"
+    assert u64_of(tel, "blocks") == 5u64
+    assert u64_of(tel, "activeBlocks") == 3u64
+    assert close(num(tel, "activeShare"), 0.6, 1e-12)
+    let maxes = field(tel, "max")
+    assert num(maxes, "gainReductionDb") == 3.0
+    assert num(maxes, "detectorDb") == -10.0
+    let means = field(tel, "mean")
+    assert close(num(means, "gainReductionDb"), 1.25, 1e-12)
+    assert close(num(means, "detectorDb"), -9.0, 1e-12)
+    let dyn = field(out, "dynamics")
+    assert num(dyn, "durationMs") == 100.0
+    assert u64_of(dyn, "windows") == 1u64
+    assert field(dyn, "rows").len() == 1u64
+    assert field(out, "errors").len() == 1u64
+    assert push_telemetry(mut m, agg).is_err()
+}

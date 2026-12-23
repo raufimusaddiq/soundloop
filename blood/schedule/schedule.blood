@@ -1,0 +1,899 @@
+namespace schedule
+
+pub const CONTROL_FRAMES: u64 = 128
+
+priv const MAX_TICK: u64 = timing.MAX_TICK
+priv const MAX_SAFE: u64 = timing.MAX_SAFE_INTEGER
+
+priv enum Fail {
+    Msg { text: str },
+}
+
+@derive(Copy)
+pub struct LanePoint {
+    pub frame: u64
+    pub value: f64
+}
+
+@derive(Copy)
+pub struct CompiledRamp {
+    pub from: f64
+    pub to: f64
+    pub start: u64
+    pub frames: u64
+}
+
+@derive(Copy)
+pub struct GesturePoint {
+    pub frame: u64
+    pub value: f64
+}
+
+pub struct GestureCurve {
+    pub kind: str
+    pub points: Vec<GesturePoint>
+}
+
+pub struct CompiledNote {
+    pub start_frame: u64
+    pub end_frame: u64
+    pub pitch: u8
+    pub velocity: u8
+    pub legato: bool
+    pub detune: f64
+    pub pan: f64
+    pub articulation: str
+    pub expression: std.json.Value
+    pub bend: std.json.Value
+    pub bend_ramp: Option<CompiledRamp>
+    pub expression_ramp: Option<CompiledRamp>
+    pub curves: Vec<GestureCurve>
+}
+
+pub struct NoteSchedule {
+    pub notes: Vec<CompiledNote>
+    pub rate: u64
+    priv cursor: u64
+    priv last_until: u64
+    priv has_window: bool
+}
+
+pub struct CompiledLane {
+    pub index: u64
+    pub device: str
+    pub target_kind: str
+    pub target_id: str
+    pub parameter: str
+    pub unit: str
+    pub curve: str
+    pub points: Vec<LanePoint>
+}
+
+pub struct EventSchedule {
+    pub lanes: Vec<CompiledLane>
+    pub rate: u64
+    priv cursors: Vec<u64>
+    priv cc_last: Vec<Option<f64>>
+    priv cc_end: Vec<u64>
+    priv cc_has_end: Vec<bool>
+}
+
+@derive(Copy)
+priv struct Row {
+    offset: u64
+    lane: u64
+    value: f64
+}
+
+@derive(Copy)
+priv struct RawRamp {
+    from: f64
+    to: f64
+    at: u64
+    ticks: u64
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn need(v: std.json.Value, key: str, label: str) -> Result<std.json.Value, Fail> {
+    match field(v, key) {
+        .Some(x) => .Ok(x),
+        .None => .Err(Fail.Msg { text: "Missing ${label}.${key}" }),
+    }
+}
+
+priv fn need_str(v: std.json.Value, key: str, label: str) -> Result<str, Fail> {
+    let x = need(v, key, label)?
+    match x.as_str() {
+        .Some(s) => .Ok(s),
+        .None => .Err(Fail.Msg { text: "${label}.${key} must be a string" }),
+    }
+}
+
+priv fn as_num(v: std.json.Value, label: str) -> Result<f64, Fail> {
+    match v.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) { .Ok(x) } else { .Err(Fail.Msg { text: "${label} must be a finite number" }) },
+        .None => .Err(Fail.Msg { text: "${label} must be a number" }),
+    }
+}
+
+priv fn as_uint(v: std.json.Value, min: u64, max: u64, label: str) -> Result<u64, Fail> {
+    let x = as_num(v, label)?
+    if std.f64.trunc(x) != x || x < min.to_f64() || x > max.to_f64() {
+        return .Err(Fail.Msg { text: "${label} must be an integer in ${min}..${max}" })
+    }
+    .Ok(x.to_u64())
+}
+
+priv fn as_bool(v: std.json.Value, label: str) -> Result<bool, Fail> {
+    match v.as_bool() {
+        .Some(b) => .Ok(b),
+        .None => .Err(Fail.Msg { text: "${label} must be a boolean" }),
+    }
+}
+
+priv fn check_allowed(v: std.json.Value, allowed: [str], label: str) -> Result<(), Fail> {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let key = keys.get(i)
+                let mut_ok = false
+                for j in 0..allowed.len() {
+                    if key == allowed[j] { mut_ok = true }
+                }
+                if !mut_ok {
+                    return .Err(Fail.Msg { text: "unknown field ${key} in ${label}" })
+                }
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn validate_rate(rate: u64) -> Result<(), Fail> {
+    match timing.validate_rate(rate) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(Fail.Msg { text: e }),
+    }
+}
+
+priv fn validate_window(from: u64, until: u64) -> Result<(), Fail> {
+    if from > MAX_SAFE {
+        return .Err(Fail.Msg { text: "from frame must be an integer in 0..${MAX_SAFE}" })
+    }
+    if until > MAX_SAFE {
+        return .Err(Fail.Msg { text: "until frame must be an integer in 0..${MAX_SAFE}" })
+    }
+    if until < from {
+        return .Err(Fail.Msg { text: "until frame ${until} must be at or after from frame ${from}" })
+    }
+    .Ok(())
+}
+
+priv fn json_ramp(r: CompiledRamp) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("from", std.json.Value.from_f64(r.from))
+    ob.push("to", std.json.Value.from_f64(r.to))
+    ob.push("start", std.json.Value.from_u64(r.start))
+    ob.push("frames", std.json.Value.from_u64(r.frames))
+    ob.finish()
+}
+
+priv fn is_ramp_value(v: std.json.Value) -> bool {
+    if !(v is .Object { .. }) { return false }
+    field(v, "from").is_some() || field(v, "to").is_some() || field(v, "ticks").is_some()
+}
+
+priv fn parse_raw_ramp(v: std.json.Value, label: str, lo: f64, hi: f64) -> Result<RawRamp, Fail> {
+    if !(v is .Object { .. }) {
+        return .Err(Fail.Msg { text: "${label} must be an object" })
+    }
+    check_allowed(v, ["from", "to", "at", "ticks"], label)?
+    let from = as_num(need(v, "from", label)?, "${label}.from")?
+    let to = as_num(need(v, "to", label)?, "${label}.to")?
+    if from < lo || from > hi || to < lo || to > hi {
+        return .Err(Fail.Msg { text: "NOTE_RANGE: ${label} endpoints must be within ${lo}..${hi}" })
+    }
+    let ticks = as_uint(need(v, "ticks", label)?, 1, MAX_TICK, "${label}.ticks")?
+    let at: u64 = match field(v, "at") {
+        .Some(av) => as_uint(av, 0, MAX_TICK, "${label}.at")?,
+        .None => 0,
+    }
+    .Ok(RawRamp { from, to, at, ticks })
+}
+
+priv fn compile_ramp(t: timing.Timing, note_at: u64, raw: RawRamp, label: str, rate: u64) -> Result<CompiledRamp, Fail> {
+    if raw.at > MAX_TICK - note_at {
+        return .Err(Fail.Msg { text: "${label} starts past max tick" })
+    }
+    let abs_at = note_at + raw.at
+    if raw.ticks > MAX_TICK - abs_at {
+        return .Err(Fail.Msg { text: "${label} extends past max tick" })
+    }
+    let note_start = timing.frame_at(t, note_at, rate)
+    let start_abs = timing.frame_at(t, abs_at, rate)
+    let end_abs = timing.frame_at(t, abs_at + raw.ticks, rate)
+    let start = if start_abs >= note_start { start_abs - note_start } else { 0 }
+    let span = if end_abs >= start_abs { end_abs - start_abs } else { 0 }
+    let frames = if span > 0 { span } else { 1 }
+    .Ok(CompiledRamp { from: raw.from, to: raw.to, start, frames })
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b & 192u8) != 128u8 {
+            n += 1
+            if b >= 240u8 { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn parse_envelope(t: timing.Timing, expr: std.json.Value, note_at: u64, duration: u64, detune_cents: f64, rate: u64) -> Result<Vec<GestureCurve>, Fail> {
+    if !(expr is .Object { .. }) {
+        return .Err(Fail.Msg { text: "expression must be an object" })
+    }
+    check_allowed(expr, ["bend", "pressure", "brightness"], "expression")?
+    let curves: Vec<GestureCurve> = []
+    let keys: [str; 3] = ["bend", "pressure", "brightness"]
+    for ki in 0..3 {
+        let key = keys[ki]
+        let raw_opt = field(expr, key)
+        if raw_opt is .None { continue }
+        let raw = raw_opt ?? std.json.Value.Null
+        if raw.is_null() { continue }
+        let items: buf<std.json.Value> = match raw {
+            .List { items } => items,
+            _ => return .Err(Fail.Msg { text: "expression.${key} must be an array of at most 256 points" }),
+        }
+        if items.len() > 256 {
+            return .Err(Fail.Msg { text: "expression.${key} must be an array of at most 256 points" })
+        }
+        let pts: Vec<GesturePoint> = []
+        let mut_last: i64 = -1
+        let lo: f64 = if ki == 0 { -48.0 } else { 0.0 }
+        let hi: f64 = if ki == 0 { 48.0 } else { 1.0 }
+        let value_key = if ki == 0 { "semitones" } else { "value" }
+        for i in 0..items.len() {
+            let pt = items.get(i).clone()
+            if !(pt is .Object { .. }) {
+                return .Err(Fail.Msg { text: "expression.${key} point must be an object" })
+            }
+            check_allowed(pt, ["offsetTick", value_key.clone()], "expression.${key} point")?
+            let off = as_uint(need(pt, "offsetTick", "expression.${key}")?, 0, duration, "expression.${key} offsetTick")?
+            if off.to_i64() <= mut_last {
+                return .Err(Fail.Msg { text: "expression.${key} offsetTick must increase" })
+            }
+            mut_last = off.to_i64()
+            let value = as_num(need(pt, value_key, "expression.${key}")?, "expression.${key} ${value_key}")?
+            if value < lo || value > hi {
+                return .Err(Fail.Msg { text: "expression.${key} ${value_key} must be a number in ${lo}..${hi}" })
+            }
+            let frame = timing.frame_at(t, note_at + off, rate)
+            let v = if ki == 0 { value + detune_cents / 100.0 } else { value }
+            pts.push(GesturePoint { frame, value: v })
+        }
+        if pts.len() > 0 {
+            let kind = if ki == 0 { "tuning" } else if ki == 1 { "pressure" } else { "brightness" }
+            curves.push(GestureCurve { kind, points: pts })
+        }
+    }
+    .Ok(curves)
+}
+
+priv fn parse_note(t: timing.Timing, n: std.json.Value, i: u64, rate: u64) -> Result<CompiledNote, Fail> {
+    if !(n is .Object { .. }) {
+        return .Err(Fail.Msg { text: "track note ${i} must be an object" })
+    }
+    let label = "track note ${i}"
+    let at = as_uint(need(n, "at", label)?, 0, MAX_TICK, "${label}.at")?
+    let duration = as_uint(need(n, "duration", label)?, 1, MAX_TICK, "${label}.duration")?
+    if duration > MAX_TICK - at {
+        return .Err(Fail.Msg { text: "${label} ends past max tick" })
+    }
+    let pitch_u = as_uint(need(n, "pitch", label)?, 0, 127, "${label}.pitch")?
+    let velocity_u = as_uint(need(n, "velocity", label)?, 1, 127, "${label}.velocity")?
+    let articulation: str = match field(n, "articulation") {
+        .Some(av) => {
+            let s = match av.as_str() {
+                .Some(x) => x,
+                .None => return .Err(Fail.Msg { text: "${label}.articulation must be a non-empty string up to 64 chars" }),
+            }
+            if s.trim().is_empty() || utf16_len(s) > 64 {
+                return .Err(Fail.Msg { text: "${label}.articulation must be a non-empty string up to 64 chars" })
+            }
+            s
+        }
+        .None => "",
+    }
+    let legato: bool = match field(n, "legato") {
+        .Some(lv) => if lv.is_null() { false } else { as_bool(lv, "${label}.legato")? },
+        .None => false,
+    }
+    let detune: f64 = match field(n, "detuneCents") {
+        .Some(dv) => if dv.is_null() { 0.0 } else {
+            let d = as_num(dv, "${label}.detuneCents")?
+            if d < -1200.0 || d > 1200.0 {
+                return .Err(Fail.Msg { text: "${label}.detuneCents must be a number in -1200..1200" })
+            }
+            d
+        },
+        .None => 0.0,
+    }
+    let pan: f64 = match field(n, "pan") {
+        .Some(pv) => if pv.is_null() { 0.0 } else {
+            let p = as_num(pv, "${label}.pan")?
+            if p < -1.0 || p > 1.0 {
+                return .Err(Fail.Msg { text: "${label}.pan must be a number in -1..1" })
+            }
+            p
+        },
+        .None => 0.0,
+    }
+    let note_start = timing.frame_at(t, at, rate)
+    let note_end = timing.frame_at(t, at + duration, rate)
+    let mut_bend_val: std.json.Value = .Null
+    let mut_bend_ramp: Option<CompiledRamp> = .None
+    match field(n, "bendCents") {
+        .Some(bv) => if !bv.is_null() {
+            let raw = parse_raw_ramp(bv, "${label}.bendCents", -4800.0, 4800.0)?
+            let ramp = compile_ramp(t, at, raw, "${label}.bendCents", rate)?
+            mut_bend_val = json_ramp(ramp)
+            mut_bend_ramp = .Some(ramp)
+        },
+        .None => {}
+    }
+    let mut_expression_val: std.json.Value = .Null
+    let mut_expression_ramp: Option<CompiledRamp> = .None
+    let mut_curves: Vec<GestureCurve> = []
+    match field(n, "expression") {
+        .Some(ev) => if !ev.is_null() {
+            if is_ramp_value(ev) {
+                let raw = parse_raw_ramp(ev, "${label}.expression", 0.0, 1.0)?
+                let ramp = compile_ramp(t, at, raw, "${label}.expression", rate)?
+                mut_expression_val = json_ramp(ramp)
+                mut_expression_ramp = .Some(ramp)
+            } else {
+                mut_curves = parse_envelope(t, ev, at, duration, detune, rate)?
+                mut_expression_val = ev
+            }
+        },
+        .None => {}
+    }
+    .Ok(CompiledNote {
+        start_frame: note_start,
+        end_frame: note_end,
+        pitch: pitch_u.to_u8(),
+        velocity: velocity_u.to_u8(),
+        legato,
+        detune,
+        pan,
+        articulation,
+        expression: mut_expression_val,
+        bend: mut_bend_val,
+        bend_ramp: mut_bend_ramp,
+        expression_ramp: mut_expression_ramp,
+        curves: mut_curves,
+    })
+}
+
+priv fn compile_notes_fail(t: timing.Timing, expanded_track: std.json.Value, rate: u64) -> Result<NoteSchedule, Fail> {
+    validate_rate(rate)?
+    if !(expanded_track is .Object { .. }) {
+        return .Err(Fail.Msg { text: "Expected expanded track object" })
+    }
+    let notes_val = need(expanded_track, "notes", "expanded track")?
+    let items: buf<std.json.Value> = match notes_val {
+        .List { items } => items,
+        _ => return .Err(Fail.Msg { text: "expanded track notes must be an array" }),
+    }
+    let notes: Vec<CompiledNote> = []
+    for i in 0..items.len() {
+        notes.push(parse_note(t, items.get(i).clone(), i, rate)?)
+    }
+    notes.sort_by({ (a: CompiledNote, b: CompiledNote) -> std.Ordering =>
+        if a.start_frame < b.start_frame { .Less }
+        else if a.start_frame > b.start_frame { .Greater }
+        else { .Equal }
+    })
+    .Ok(NoteSchedule { notes, rate, cursor: 0, last_until: 0, has_window: false })
+}
+
+priv fn lower_bound_notes(notes: Vec<CompiledNote>, frame: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = notes.len()
+    loop (l: u64 = lo, h: u64 = hi) {
+        if l >= h { break l }
+        let mid = l + (h - l) / 2
+        if notes[mid].start_frame < frame { continue(mid + 1, h) } else { continue(l, mid) }
+    }
+}
+
+priv fn NoteSchedule.query_fail(mut s: NoteSchedule, from: u64, until: u64) -> Result<Vec<signal.Note>, Fail> {
+    validate_window(from, until)?
+    let notes = s.notes
+    let n = notes.len()
+    let start_idx: u64 = if s.has_window && from >= s.last_until {
+        if s.cursor <= n { s.cursor } else { n }
+    } else {
+        lower_bound_notes(notes, from)
+    }
+    let out: Vec<signal.Note> = []
+    let mut_i = start_idx
+    while mut_i < n {
+        let nt = notes[mut_i]
+        if nt.start_frame >= until { break }
+        if nt.start_frame >= from {
+            out.push(signal.Note {
+                offset: nt.start_frame - from,
+                pitch: nt.pitch,
+                velocity: nt.velocity,
+                duration: nt.end_frame - nt.start_frame,
+                legato: nt.legato,
+                detune: nt.detune,
+                pan: nt.pan,
+                articulation: nt.articulation.clone(),
+                expression: nt.expression.clone(),
+                bend: nt.bend.clone(),
+            })
+        }
+        mut_i += 1
+    }
+    s.cursor = lower_bound_notes(notes, until)
+    s.last_until = until
+    s.has_window = true
+    .Ok(out)
+}
+
+pub fn compile_notes(t: timing.Timing, expanded_track: std.json.Value, rate: u64) -> Result<NoteSchedule, str> {
+    match compile_notes_fail(t, expanded_track, rate) {
+        .Ok(s) => .Ok(s),
+        .Err(Fail.Msg { text }) => .Err(text),
+    }
+}
+
+pub fn NoteSchedule.query(mut s: NoteSchedule, from: u64, until: u64) -> Result<Vec<signal.Note>, str> {
+    match s.query_fail(from, until) {
+        .Ok(v) => .Ok(v),
+        .Err(Fail.Msg { text }) => .Err(text),
+    }
+}
+
+pub fn notes(t: timing.Timing, expanded_track: std.json.Value, rate: u64, from: u64, until: u64) -> Result<Vec<signal.Note>, str> {
+    match compile_notes(t, expanded_track, rate) {
+        .Ok(s) => match s.query(from, until) {
+            .Ok(v) => .Ok(v),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn is_track_control(p: str) -> bool {
+    p == "cc1" || p == "cc11" || p == "cc64" || p == "pitchBend"
+}
+
+priv fn is_control_lane(lane: CompiledLane) -> bool {
+    lane.target_kind == "track" && is_track_control(lane.parameter)
+}
+
+priv fn control_unit(p: str) -> str {
+    if p == "pitchBend" { "semitones" } else { "cc" }
+}
+
+priv fn control_min(p: str) -> f64 {
+    if p == "pitchBend" { -12.0 } else { 0.0 }
+}
+
+priv fn control_max(p: str) -> f64 {
+    if p == "pitchBend" { 12.0 } else { 127.0 }
+}
+
+priv fn parse_lane(t: timing.Timing, row: std.json.Value, index: u64, rate: u64) -> Result<CompiledLane, Fail> {
+    if !(row is .Object { .. }) {
+        return .Err(Fail.Msg { text: "automation ${index} must be an object" })
+    }
+    let id = match field(row, "id") {
+        .Some(iv) => match iv.as_str() {
+            .Some(s) => if s.trim().is_empty() { "automation ${index}" } else { "automation ${s}" },
+            .None => "automation ${index}",
+        },
+        .None => "automation ${index}",
+    }
+    let has_device = field(row, "device").is_some()
+    let has_target = field(row, "target").is_some()
+    if has_device && has_target {
+        return .Err(Fail.Msg { text: "${id}: use either device or target, not both" })
+    }
+    if !has_device && !has_target {
+        return .Err(Fail.Msg { text: "${id}: missing device or target" })
+    }
+    let mut_device: str = ""
+    let mut_target_kind: str = ""
+    let mut_target_id: str = ""
+    let mut_parameter: str = ""
+    if has_target {
+        let tv = need(row, "target", id)?
+        if !(tv is .Object { .. }) {
+            return .Err(Fail.Msg { text: "${id}: target must be an object" })
+        }
+        check_allowed(tv, ["kind", "id", "parameter"], "${id} target")?
+        let kind = need_str(tv, "kind", "${id} target")?
+        let tid = need_str(tv, "id", "${id} target")?
+        let param = need_str(tv, "parameter", "${id} target")?
+        if kind != "track" && kind != "bus" && kind != "return" && kind != "send" {
+            return .Err(Fail.Msg { text: "${id}: bad target kind ${kind}" })
+        }
+        if tid.trim().is_empty() {
+            return .Err(Fail.Msg { text: "${id}: target id must not be empty" })
+        }
+        if param.trim().is_empty() {
+            return .Err(Fail.Msg { text: "${id}: target parameter must not be empty" })
+        }
+        if is_track_control(param) {
+            if kind != "track" {
+                return .Err(Fail.Msg { text: "${id}: ${param} lanes target tracks" })
+            }
+        } else if param != "gainDb" && param != "pan" {
+            return .Err(Fail.Msg { text: "${id}: unknown target parameter ${param}" })
+        } else if kind == "send" && param == "pan" {
+            return .Err(Fail.Msg { text: "${id}: send cannot automate pan" })
+        }
+        mut_target_kind = kind
+        mut_target_id = tid
+        mut_parameter = param
+    } else {
+        let dv = need(row, "device", id)?
+        let param = need(row, "parameter", id)?
+        let ds = match dv.as_str() {
+            .Some(s) => s,
+            .None => return .Err(Fail.Msg { text: "${id}: device must be a string" }),
+        }
+        let ps = match param.as_str() {
+            .Some(s) => s,
+            .None => return .Err(Fail.Msg { text: "${id}: parameter must be a string" }),
+        }
+        if ds.trim().is_empty() {
+            return .Err(Fail.Msg { text: "${id}: device must not be empty" })
+        }
+        if ps.trim().is_empty() {
+            return .Err(Fail.Msg { text: "${id}: parameter must not be empty" })
+        }
+        mut_device = ds.clone()
+        mut_target_kind = "device"
+        mut_target_id = ds
+        mut_parameter = ps
+    }
+    let curve = need_str(row, "curve", id)?
+    if curve != "linear" && curve != "step" && curve != "exp" && curve != "log" && curve != "scurve" && curve != "hold" {
+        return .Err(Fail.Msg { text: "${id}: bad curve ${curve}" })
+    }
+    let unit = need_str(row, "unit", id)?
+    if mut_target_kind == "device" {
+        if unit.trim().is_empty() {
+            return .Err(Fail.Msg { text: "${id}: unit must not be empty" })
+        }
+    } else if is_track_control(mut_parameter) {
+        if mut_target_kind == "track" {
+            let cu = control_unit(mut_parameter)
+            if unit != "normalized" && unit != cu {
+                return .Err(Fail.Msg { text: "${id}: unit ${unit} != ${cu}" })
+            }
+        }
+    } else if mut_parameter == "gainDb" {
+        if unit != "normalized" && unit != "dB" {
+            return .Err(Fail.Msg { text: "${id}: unit ${unit} != dB" })
+        }
+    } else if mut_parameter == "pan" {
+        if unit != "normalized" && unit != "pan" {
+            return .Err(Fail.Msg { text: "${id}: unit ${unit} != pan" })
+        }
+    }
+    let points_val = need(row, "points", id)?
+    let point_rows: buf<std.json.Value> = match points_val {
+        .List { items } => items,
+        _ => return .Err(Fail.Msg { text: "Expected automation points" }),
+    }
+    let points: Vec<LanePoint> = []
+    let mut_last_tick: Option<u64> = .None
+    for j in 0..point_rows.len() {
+        let pt = point_rows.get(j).clone()
+        if !(pt is .Object { .. }) {
+            return .Err(Fail.Msg { text: "${id}: automation point must be an object" })
+        }
+        check_allowed(pt, ["tick", "value"], "${id} point")?
+        let tick = as_uint(need(pt, "tick", id)?, 0, MAX_TICK, "${id} point tick")?
+        let value = as_num(need(pt, "value", id)?, "${id} point value")?
+        if mut_last_tick is .Some(last) {
+            if tick <= last {
+                return .Err(Fail.Msg { text: "${id}: points not ascending at tick ${tick}" })
+            }
+        }
+        mut_last_tick = .Some(tick)
+        if mut_target_kind != "device" && !is_track_control(mut_parameter) {
+            let param = mut_parameter
+            let lo: f64 = if unit == "normalized" { 0.0 } else if param == "gainDb" { -96.0 } else { -1.0 }
+            let hi: f64 = if unit == "normalized" { 1.0 } else if param == "gainDb" { 24.0 } else { 1.0 }
+            if value < lo || value > hi {
+                return .Err(Fail.Msg { text: "${id}: value ${value} out of ${lo}..${hi}" })
+            }
+        } else if mut_target_kind == "track" && is_track_control(mut_parameter) {
+            let lo: f64 = if unit == "normalized" { 0.0 } else { control_min(mut_parameter) }
+            let hi: f64 = if unit == "normalized" { 1.0 } else { control_max(mut_parameter) }
+            if value < lo || value > hi {
+                return .Err(Fail.Msg { text: "${id}: value ${value} out of ${lo}..${hi}" })
+            }
+        }
+        let frame = timing.frame_at(t, tick, rate)
+        points.push(LanePoint { frame, value })
+    }
+    .Ok(CompiledLane {
+        index,
+        device: mut_device,
+        target_kind: mut_target_kind,
+        target_id: mut_target_id,
+        parameter: mut_parameter,
+        unit,
+        curve,
+        points,
+    })
+}
+
+priv fn compile_events_fail(t: timing.Timing, score: std.json.Value, rate: u64) -> Result<EventSchedule, Fail> {
+    validate_rate(rate)?
+    if !(score is .Object { .. }) {
+        return .Err(Fail.Msg { text: "Expected score object" })
+    }
+    let rows: Vec<std.json.Value> = match field(score, "automation") {
+        .None => [],
+        .Some(v) => match v {
+            .Null => [],
+            .List { items } => {
+                let out: Vec<std.json.Value> = []
+                for i in 0..items.len() {
+                    out.push(items.get(i).clone())
+                }
+                out
+            }
+            _ => return .Err(Fail.Msg { text: "Expected automation array" }),
+        },
+    }
+    let lanes: Vec<CompiledLane> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        lanes.push(parse_lane(t, row, i, rate)?)
+    }
+    let cursors: Vec<u64> = []
+    let cc_last: Vec<Option<f64>> = []
+    let cc_end: Vec<u64> = []
+    let cc_has_end: Vec<bool> = []
+    for _ in 0..lanes.len() {
+        cursors.push(0)
+        cc_last.push(.None)
+        cc_end.push(0)
+        cc_has_end.push(false)
+    }
+    .Ok(EventSchedule { lanes, rate, cursors, cc_last, cc_end, cc_has_end })
+}
+
+priv fn curve_u(curve: str, t: f64) -> f64 {
+    if curve == "scurve" {
+        t * t * (3.0 - 2.0 * t)
+    } else if curve == "exp" {
+        (std.f64.exp(4.0 * t) - 1.0) / (std.f64.exp(4.0) - 1.0)
+    } else if curve == "log" {
+        std.f64.log1p(15.0 * t) / std.f64.ln(16.0)
+    } else {
+        t
+    }
+}
+
+priv fn eval_lane(lane: CompiledLane, frame: u64, cur: u64) -> (Option<f64>, u64) {
+    let pts = lane.points
+    let n = pts.len()
+    if n == 0 { return (.None, 0) }
+    let first = pts[0].frame
+    if frame < first { return (.None, 0) }
+    let last_idx = n - 1
+    let last_frame = pts[last_idx].frame
+    if frame >= last_frame { return (.Some(pts[last_idx].value), last_idx) }
+    let valid_cur = cur < last_idx && frame >= pts[cur].frame && frame < pts[cur + 1].frame
+    let k: u64 = if valid_cur {
+        cur
+    } else if cur < last_idx && frame >= pts[cur + 1].frame {
+        let mut_k = cur + 1
+        while mut_k + 1 < n && frame >= pts[mut_k + 1].frame {
+            mut_k += 1
+        }
+        mut_k
+    } else {
+        loop (lo: u64 = 0, hi: u64 = last_idx) {
+            if lo >= hi { break lo }
+            let mid = lo + (hi - lo + 1) / 2
+            if pts[mid].frame <= frame { continue(mid, hi) } else { continue(lo, mid - 1) }
+        }
+    }
+    let a = pts[k]
+    if lane.curve == "step" || lane.curve == "hold" {
+        return (.Some(a.value), k)
+    }
+    let b = pts[k + 1]
+    if b.frame <= a.frame {
+        return (.Some(b.value), k)
+    }
+    let t = (frame - a.frame).to_f64() / (b.frame - a.frame).to_f64()
+    let u = curve_u(lane.curve, t)
+    (.Some(a.value + (b.value - a.value) * u), k)
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn map_control_value(lane: CompiledLane, raw: f64) -> f64 {
+    let is_bend = lane.parameter == "pitchBend"
+    let lo = control_min(lane.parameter)
+    let hi = control_max(lane.parameter)
+    let mapped = if lane.unit == "normalized" { lo + raw * (hi - lo) } else { raw }
+    if is_bend {
+        js_round(mapped * 1000.0) / 1000.0
+    } else {
+        js_round(mapped)
+    }
+}
+
+priv fn map_linear_value(lane: CompiledLane, raw: f64) -> f64 {
+    if lane.unit != "normalized" { return raw }
+    if lane.target_kind == "device" { return raw }
+    if lane.parameter == "gainDb" {
+        return -96.0 + raw * 120.0
+    }
+    if lane.parameter == "pan" {
+        return -1.0 + raw * 2.0
+    }
+    raw
+}
+
+priv fn control_frames(points: Vec<LanePoint>, from: u64, until: u64) -> Vec<u64> {
+    let frames: Vec<u64> = []
+    let base = (from / CONTROL_FRAMES) * CONTROL_FRAMES
+    let mut_f = if base < from { base + CONTROL_FRAMES } else { base }
+    while mut_f < until {
+        frames.push(mut_f)
+        mut_f += CONTROL_FRAMES
+    }
+    for i in 0..points.len() {
+        let pf = points[i].frame
+        if pf >= from && pf < until {
+            frames.push(pf)
+        }
+    }
+    frames.sort()
+    let out: Vec<u64> = []
+    for i in 0..frames.len() {
+        if i == 0 || frames[i] != frames[i - 1] {
+            out.push(frames[i])
+        }
+    }
+    out
+}
+
+priv fn lane_matches(lane: CompiledLane, target_id: str) -> bool {
+    if lane.target_kind == "device" {
+        lane.device == target_id
+    } else {
+        lane.target_id == target_id
+    }
+}
+
+priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, Fail> {
+    validate_window(from, until)?
+    if target_id.is_empty() {
+        return .Err(Fail.Msg { text: "target_id must not be empty" })
+    }
+    let lanes = s.lanes
+    for i in 0..lanes.len() {
+        let lane = lanes[i]
+        if lane_matches(lane, target_id) && lane.target_kind == "device" && lane.unit == "normalized" {
+            return .Err(Fail.Msg { text: "automation ${lane.index}: normalized device lanes require parameter metadata" })
+        }
+    }
+    let rows: Vec<Row> = []
+    for i in 0..lanes.len() {
+        let lane = lanes[i]
+        if !lane_matches(lane, target_id) { continue }
+        if is_control_lane(lane) {
+            let keep = s.cc_has_end[i] && from >= s.cc_end[i]
+            let mut_last: Option<f64> = if keep { s.cc_last[i] } else { .None }
+            let frames = control_frames(lane.points, from, until)
+            for fi in 0..frames.len() {
+                let f = frames[fi]
+                let res = eval_lane(lane, f, s.cursors[i])
+                let raw_opt = res.0
+                s.cursors[i] = res.1
+                if raw_opt is .Some(raw) {
+                    let q = map_control_value(lane, raw)
+                    let emit = if mut_last is .Some(last) { last != q } else { true }
+                    if emit {
+                        rows.push(Row { offset: f - from, lane: i, value: q })
+                        mut_last = .Some(q)
+                    }
+                }
+            }
+            s.cc_last[i] = mut_last
+            s.cc_end[i] = until
+            s.cc_has_end[i] = true
+        } else {
+            let mut_prev: Option<f64> = .None
+            let mut_f = from
+            while mut_f < until {
+                let res = eval_lane(lane, mut_f, s.cursors[i])
+                let raw_opt = res.0
+                s.cursors[i] = res.1
+                if raw_opt is .Some(raw) {
+                    let mapped = map_linear_value(lane, raw)
+                    let changed = if mut_prev is .Some(prev) { prev != mapped } else { true }
+                    if changed {
+                        rows.push(Row { offset: mut_f - from, lane: i, value: mapped })
+                        mut_prev = .Some(mapped)
+                    }
+                } else {
+                    mut_prev = .None
+                }
+                mut_f += 1
+            }
+        }
+    }
+    rows.sort_by({ (a: Row, b: Row) -> std.Ordering =>
+        if a.offset < b.offset { .Less }
+        else if a.offset > b.offset { .Greater }
+        else if a.lane < b.lane { .Less }
+        else if a.lane > b.lane { .Greater }
+        else if a.value < b.value { .Less }
+        else if a.value > b.value { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<signal.Automation> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push(signal.Automation {
+            offset: r.offset,
+            parameter: lanes[r.lane].parameter.clone(),
+            value: r.value,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn compile_events(t: timing.Timing, score: std.json.Value, rate: u64) -> Result<EventSchedule, str> {
+    match compile_events_fail(t, score, rate) {
+        .Ok(s) => .Ok(s),
+        .Err(Fail.Msg { text }) => .Err(text),
+    }
+}
+
+pub fn EventSchedule.query(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
+    match s.query_fail(target_id, from, until) {
+        .Ok(v) => .Ok(v),
+        .Err(Fail.Msg { text }) => .Err(text),
+    }
+}
+
+pub fn events(t: timing.Timing, score: std.json.Value, target_id: str, rate: u64, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
+    match compile_events(t, score, rate) {
+        .Ok(s) => match s.query(target_id, from, until) {
+            .Ok(v) => .Ok(v),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => .Err(e),
+    }
+}

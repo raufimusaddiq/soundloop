@@ -1,0 +1,425 @@
+namespace rack
+
+const FX: u8 = 1
+const DY: u8 = 2
+const SFX: u8 = 3
+const SMP: u8 = 4
+const VC: u8 = 5
+const MAX_RATE: u64 = 384000
+
+pub struct Device {
+    priv kind: str
+    priv tag: u8
+    priv fx: Option<effects.Device>
+    priv dy: Option<dynamics.Device>
+    priv sfx: Option<spacefx.Device>
+    priv smp: Option<sampler.Device>
+    priv vc: Option<voices.Device>
+}
+
+pub fn kind(d: Device) -> str {
+    d.kind.clone()
+}
+
+pub fn is_instrument(kind: str) -> bool {
+    kind == "stock.synth" || kind == "stock.drum" || kind == "stock.sampler" || kind == "stock.multisampler"
+}
+
+pub fn supports_sidechain(kind: str) -> bool {
+    kind == "stock.eq" || kind == "stock.compressor" || kind == "stock.gate"
+}
+
+priv fn family(kind: str) -> Result<u8, str> {
+    if kind == "stock.gain" || kind == "stock.eq" || kind == "stock.filter" || kind == "stock.tape" || kind == "stock.bitcrusher" || kind == "stock.saturation" {
+        return .Ok(FX)
+    }
+    if kind == "stock.compressor" || kind == "stock.gate" || kind == "stock.limiter" || kind == "stock.multiband" || kind == "stock.deesser" || kind == "stock.transient" {
+        return .Ok(DY)
+    }
+    if kind == "stock.delay" || kind == "stock.reverb" || kind == "stock.convolver" || kind == "stock.chorus" || kind == "stock.flanger" || kind == "stock.phaser" {
+        return .Ok(SFX)
+    }
+    if kind == "stock.sampler" || kind == "stock.multisampler" {
+        return .Ok(SMP)
+    }
+    if kind == "stock.synth" || kind == "stock.drum" {
+        return .Ok(VC)
+    }
+    .Err("rack.open: unsupported stock device kind ${kind}")
+}
+
+priv fn in_list(key: str, names: [str]) -> bool {
+    for i in 0..names.len() {
+        if key == names[i] { return true }
+    }
+    false
+}
+
+priv fn eq_band_key(key: str) -> bool {
+    for b in 1..=8u64 {
+        if key == "band${b}Type" || key == "band${b}Hz" || key == "band${b}GainDb" || key == "band${b}Q" ||
+           key == "band${b}Slope" || key == "band${b}Channel" || key == "band${b}DynThresholdDb" ||
+           key == "band${b}DynRangeDb" || key == "band${b}DynAttackMs" || key == "band${b}DynReleaseMs" ||
+           key == "band${b}DynSidechain" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mb_band_key(key: str) -> bool {
+    for b in 1..=4u64 {
+        if key == "band${b}ThresholdDb" || key == "band${b}Ratio" || key == "band${b}AttackMs" ||
+           key == "band${b}ReleaseMs" || key == "band${b}MakeupDb" || key == "band${b}Bypass" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mod_key(key: str) -> bool {
+    for m in 1..=4u64 {
+        if key == "mod${m}Src" || key == "mod${m}Dst" || key == "mod${m}Amt" { return true }
+    }
+    false
+}
+
+priv fn param_allowed(kind: str, key: str) -> bool {
+    if kind == "stock.gain" {
+        return in_list(key, ["trimDb", "fadeDb", "width", "mono", "invertL", "invertR"])
+    }
+    if kind == "stock.eq" {
+        if in_list(key, ["phaseMode", "hpHz", "lpHz", "hpSlope", "lpSlope", "bellGainDb", "bellHz", "bellQ", "midGainDb", "midHz", "midQ"]) {
+            return true
+        }
+        return eq_band_key(key)
+    }
+    if kind == "stock.convolver" {
+        return in_list(key, ["preset", "preDelayMs", "decayTrimS", "hpHz", "lpHz", "width", "mix", "outputGainDb"])
+    }
+    if kind == "stock.compressor" {
+        return in_list(key, ["thresholdDbfs", "ratio", "kneeDb", "attackMs", "releaseMs", "makeupDb", "detectorHpHz", "mix"])
+    }
+    if kind == "stock.delay" {
+        return in_list(key, ["time", "feedback", "pingPong", "hpHz", "lpHz", "mix"])
+    }
+    if kind == "stock.reverb" {
+        return in_list(key, ["algorithm", "preDelayMs", "decayS", "dampingDb", "lowCutHz", "width", "mix", "roomSize", "modRateHz", "modDepthMs", "erMix", "highCutHz"])
+    }
+    if kind == "stock.saturation" {
+        return in_list(key, ["mode", "driveDb", "toneHz", "oversample", "outputDb", "mix"])
+    }
+    if kind == "stock.limiter" {
+        return in_list(key, ["inputGainDb", "ceilingDbtp", "lookaheadMs", "releaseMs"])
+    }
+    if kind == "stock.synth" {
+        if in_list(key, ["waveform", "cutoffHz", "resonance", "filterMode", "filterDriveDb", "filterOversample", "attackS", "decayS", "sustain", "releaseS", "glideMs", "osc2Wave", "osc2DetuneCents", "osc2Level", "unisonVoices", "unisonDetuneCents", "unisonSpread", "unisonPhaseSeed", "subLevel", "noiseLevel", "pulseWidth", "filterEnvAmount", "filterAttackS", "filterDecayS", "filterSustain", "filterReleaseS", "lfoRate", "lfoShape", "lfoDest", "lfoAmount", "lfo2Rate", "lfo2Shape", "lfo2Dest", "lfo2Depth", "velCutoff", "pitchEnvAmount", "pitchEnvDecayMs", "maxVoices"]) {
+            return true
+        }
+        return mod_key(key)
+    }
+    if kind == "stock.drum" {
+        return in_list(key, ["pitchHz", "pitchDecayMs", "bodyDecayMs", "noise", "noiseDecayMs", "toneHz", "mode", "velPitch", "velDecay", "maxVoices"])
+    }
+    if kind == "stock.sampler" {
+        return in_list(key, ["tuningSt", "rootPitch", "attackMs", "releaseMs", "chokeGroup", "startMs", "endMs", "loop", "loopStartMs", "reverse", "gainDb", "velocityCurve", "maxVoices"])
+    }
+    if kind == "stock.multisampler" {
+        return in_list(key, ["velCurve", "releaseVolDb", "roomMicDb", "width", "outputGainDb", "quality", "maxVoices"])
+    }
+    if kind == "stock.gate" {
+        return in_list(key, ["thresholdDbfs", "attackMs", "holdMs", "releaseMs", "rangeDb"])
+    }
+    if kind == "stock.filter" {
+        return in_list(key, ["mode", "cutoffHz", "q", "driveDb", "lfoRateHz", "lfoDepth", "mix"])
+    }
+    if kind == "stock.chorus" {
+        return in_list(key, ["rateHz", "depthMs", "voices", "mix", "stereo"])
+    }
+    if kind == "stock.tape" {
+        return in_list(key, ["driveDb", "wowDepthMs", "wowRateHz", "flutterDepthMs", "flutterRateHz", "hissLevel", "toneHz"])
+    }
+    if kind == "stock.bitcrusher" {
+        return in_list(key, ["bits", "downsample", "mix"])
+    }
+    if kind == "stock.flanger" {
+        return in_list(key, ["rateHz", "depthMs", "delayMs", "feedback", "stereoPhase", "mix"])
+    }
+    if kind == "stock.phaser" {
+        return in_list(key, ["rateHz", "depth", "centerHz", "feedback", "stages", "stereoPhase", "mix"])
+    }
+    if kind == "stock.multiband" {
+        if in_list(key, ["bands", "lowHz", "midHz", "highHz", "mix"]) { return true }
+        return mb_band_key(key)
+    }
+    if kind == "stock.deesser" {
+        return in_list(key, ["mode", "freqHz", "bandwidthQ", "thresholdDb", "ratio", "maxReductionDb", "attackMs", "releaseMs", "listen"])
+    }
+    if kind == "stock.transient" {
+        return in_list(key, ["attackDb", "sustainDb", "attackMs", "releaseMs", "outputGainDb", "mix"])
+    }
+    false
+}
+
+priv fn check_params(kind: str, params: view std.json.Value) -> Result<(), str> {
+    if params is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            if !param_allowed(kind, key) {
+                return .Err("rack.open: unsupported parameter ${key} for ${kind}")
+            }
+        }
+        return .Ok(())
+    }
+    .Err("rack.open: params must be a JSON object")
+}
+
+pub fn open(kind: str, params: std.json.Value, rate: u64) -> Result<Device, str> {
+    let fam = family(kind)?
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    check_params(kind, params)?
+    if fam == FX {
+        let dev = effects.open(kind, params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None })
+    }
+    if fam == DY {
+        let dev = dynamics.open(kind, params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None })
+    }
+    if fam == SFX {
+        let dev = spacefx.open(kind, params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None })
+    }
+    if fam == SMP {
+        let dev = sampler.open(kind, params, rate)?
+        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None })
+    }
+    let dev = voices.open(kind, params, rate)?
+    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev) })
+}
+
+pub fn validate_block(block: signal.Block) -> Result<(), str> {
+    if block.left.len() != block.right.len() {
+        return .Err("rack.process: stereo block channel lengths differ")
+    }
+    if signal.first_invalid(block) is .Some(i) {
+        return .Err("rack.process: non-finite sample at frame ${i}")
+    }
+    .Ok(())
+}
+
+priv fn voice_ctl(name: str) -> bool {
+    name == "pitchBend" || name == "cc1" || name == "modWheel" || name == "cc11" || name == "cc64" || name == "sustain"
+}
+
+priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Result<(), str> {
+    if !std.f64.is_finite(ctx.bpm) || ctx.bpm <= 0.0 {
+        return .Err("rack.process: bpm must be finite and positive")
+    }
+    if !std.f64.is_finite(ctx.bpm_end) || ctx.bpm_end <= 0.0 {
+        return .Err("rack.process: bpm_end must be finite and positive")
+    }
+    if !is_instrument(kind) && ctx.notes.len() > 0 {
+        return .Err("rack.process: note input is unsupported for ${kind}")
+    }
+    let fam = family(kind)?
+    let ne = ctx.events.len()
+    for i in 0..ne {
+        let eopt = ctx.events.get_view(i)
+        let .Some(e) = eopt else { return .Err("rack.process: invalid automation event") }
+        if !std.f64.is_finite(e.value) {
+            return .Err("rack.process: automation value must be finite")
+        }
+        if i > 0 && e.offset < ctx.events[i - 1u64].offset {
+            return .Err("rack.process: automation events must be sorted by offset")
+        }
+        if fam == DY || fam == SFX {
+            return .Err("rack.process: automation parameter ${e.parameter} is unsupported for ${kind}")
+        }
+        if fam == VC && !voice_ctl(e.parameter) {
+            return .Err("rack.process: automation parameter ${e.parameter} is unsupported for ${kind}")
+        }
+    }
+    if ctx.sidechain is .Some(sc) {
+        if !supports_sidechain(kind) {
+            return .Err("rack.process: sidechain is unsupported for ${kind}")
+        }
+        if sc.left.len() != frames || sc.right.len() != frames {
+            return .Err("rack.process: sidechain length must match the audio block")
+        }
+        for i in 0..frames {
+            if !std.f32.is_finite(sc.left[i]) || !std.f32.is_finite(sc.right[i]) {
+                return .Err("rack.process: sidechain contains a non-finite sample")
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
+    validate_block(block)?
+    check_context(d.kind, ctx, block.left.len())?
+    if d.tag == FX {
+        let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing effects device state"),
+        }
+        let res = effects.process(mut dev, mut block, ctx)
+        d.fx = .Some(dev)
+        return res
+    }
+    if d.tag == DY {
+        let dev = match std.mem.replace<std.Option<dynamics.Device>>(mut d.dy, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing dynamics device state"),
+        }
+        let res = dynamics.process(mut dev, mut block, ctx)
+        d.dy = .Some(dev)
+        return res
+    }
+    if d.tag == SFX {
+        let dev = match std.mem.replace<std.Option<spacefx.Device>>(mut d.sfx, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing spacefx device state"),
+        }
+        let res = spacefx.process(mut dev, mut block, ctx)
+        d.sfx = .Some(dev)
+        return res
+    }
+    if d.tag == SMP {
+        let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing sampler device state"),
+        }
+        let res = sampler.process(mut dev, mut block, ctx)
+        d.smp = .Some(dev)
+        return res
+    }
+    let dev = match std.mem.replace<std.Option<voices.Device>>(mut d.vc, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.process: missing voices device state"),
+    }
+    let res = voices.process(mut dev, mut block, ctx)
+    d.vc = .Some(dev)
+    res
+}
+
+pub fn reset(mut d: Device) {
+    if d.tag == FX {
+        let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        effects.reset(mut dev)
+        d.fx = .Some(dev)
+        return
+    }
+    if d.tag == DY {
+        let dev = match std.mem.replace<std.Option<dynamics.Device>>(mut d.dy, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        dynamics.reset(mut dev)
+        d.dy = .Some(dev)
+        return
+    }
+    if d.tag == SFX {
+        let dev = match std.mem.replace<std.Option<spacefx.Device>>(mut d.sfx, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        spacefx.reset(mut dev)
+        d.sfx = .Some(dev)
+        return
+    }
+    if d.tag == SMP {
+        let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        sampler.reset(mut dev)
+        d.smp = .Some(dev)
+        return
+    }
+    let dev = match std.mem.replace<std.Option<voices.Device>>(mut d.vc, .None) {
+        .Some(x) => x,
+        .None => return,
+    }
+    voices.reset(mut dev)
+    d.vc = .Some(dev)
+}
+
+pub fn latency(d: Device) -> u64 {
+    if d.fx is .Some(dev) { return effects.latency(dev) }
+    if d.dy is .Some(dev) { return dynamics.latency(dev) }
+    if d.sfx is .Some(dev) { return spacefx.latency(dev) }
+    if d.smp is .Some(dev) { return sampler.latency(dev) }
+    if d.vc is .Some(dev) { return voices.latency(dev) }
+    0
+}
+
+pub fn telemetry(d: Device) -> std.json.Value {
+    if d.fx is .Some(dev) { return effects.telemetry(dev) }
+    if d.dy is .Some(dev) { return dynamics.telemetry(dev) }
+    if d.sfx is .Some(dev) { return spacefx.telemetry(dev) }
+    if d.smp is .Some(dev) { return sampler.telemetry(dev) }
+    if d.vc is .Some(dev) { return voices.telemetry(dev) }
+    .Null
+}
+
+pub fn set_sample(mut d: Device, move left: Vec<f32>, move right: Vec<f32>) -> Result<(), str> {
+    if d.kind != "stock.sampler" {
+        return .Err("rack.set_sample: device is not stock.sampler")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.set_sample: missing sampler state"),
+    }
+    let res = sampler.set_sample(mut dev, move left, move right)
+    d.smp = .Some(dev)
+    res
+}
+
+pub fn set_ir(mut d: Device, left: Vec<f32>, right: Vec<f32>) -> Result<(), str> {
+    if d.kind != "stock.convolver" {
+        return .Err("rack.set_ir: device is not stock.convolver")
+    }
+    let dev = match std.mem.replace<std.Option<spacefx.Device>>(mut d.sfx, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.set_ir: missing convolver state"),
+    }
+    let res = spacefx.set_ir(mut dev, left, right)
+    d.sfx = .Some(dev)
+    res
+}
+
+pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec<f32>, rate: u64) -> Result<(), str> {
+    if d.kind != "stock.multisampler" {
+        return .Err("rack.add_sample: device is not stock.multisampler")
+    }
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.add_sample: sample rate must be between 1 and 384000 Hz")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.add_sample: missing multisampler state"),
+    }
+    let res = sampler.add_sample(mut dev, name, move left, move right, rate)
+    d.smp = .Some(dev)
+    res
+}
+
+pub fn set_regions_json(mut d: Device, value: std.json.Value) -> Result<(), str> {
+    if d.kind != "stock.multisampler" {
+        return .Err("rack.set_regions_json: device is not stock.multisampler")
+    }
+    let dev = match std.mem.replace<std.Option<sampler.Device>>(mut d.smp, .None) {
+        .Some(x) => x,
+        .None => return .Err("rack.set_regions_json: missing multisampler state"),
+    }
+    let res = sampler.set_regions_json(mut dev, value)
+    d.smp = .Some(dev)
+    res
+}

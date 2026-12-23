@@ -1,0 +1,311 @@
+namespace restoration
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+priv fn mono(rate: u64, samples: Vec<f32>) -> wav.Audio {
+    let chs: Vec<Vec<f32>> = Vec.new()
+    chs.push(samples.clone())
+    wav.Audio { rate, channels: chs }
+}
+
+priv fn jfield(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> f64 {
+    jfield(v, key).as_f64() ?? -999.0
+}
+
+priv fn jint(v: std.json.Value, key: str) -> u64 {
+    jfield(v, key).as_u64() ?? 999999u64
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    jfield(v, key).as_bool() ?? false
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    match jfield(v, key).as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn expect_json(r: Result<std.json.Value, str>) -> std.json.Value fails { NotFound } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn expect_denoise(move r: Result<(wav.Audio, std.json.Value), str>) -> (wav.Audio, std.json.Value) fails { NotFound } {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail NotFound {},
+    }
+}
+
+priv fn jlen(v: std.json.Value, key: str) -> u64 {
+    match jfield(v, key) {
+        .List { items } => items.len(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => 0,
+    }
+}
+
+test "native-validation-errors" {
+    let empty_ch: Vec<Vec<f32>> = Vec.new()
+    let bad0 = wav.Audio { rate: 16000, channels: empty_ch }
+    assert diagnose(bad0, .Null).is_err()
+    let three: Vec<Vec<f32>> = Vec.new()
+    for c in 0..3u64 {
+        let v: Vec<f32> = [0.0f32, 0.1]
+        three.push(v)
+    }
+    assert diagnose(wav.Audio { rate: 16000, channels: three }, .Null).is_err()
+    let mis: Vec<Vec<f32>> = Vec.new()
+    let a: Vec<f32> = [0.0f32, 0.1]
+    let b: Vec<f32> = [0.0f32]
+    mis.push(a)
+    mis.push(b)
+    assert diagnose(wav.Audio { rate: 16000, channels: mis }, .Null).is_err()
+    let nan_ch: Vec<f32> = [0.0f32, std.f32.NAN]
+    assert diagnose(mono(16000, nan_ch), .Null).is_err()
+    let short: Vec<f32> = [0.1f32, 0.2]
+    assert diagnose(mono(0, short), .Null).is_err()
+    let ok = mono(16000, short)
+    let bad1 = std.json.Value.parse(r#"{"strength":-0.1}"#)?
+    let bad2 = std.json.Value.parse(r#"{"strength":1.5}"#)?
+    let bad3 = std.json.Value.parse(r#"{"floorDb":1}"#)?
+    let bad4 = std.json.Value.parse(r#"{"floorDb":-121}"#)?
+    let bad5 = std.json.Value.parse(r#"{"strength":"loud"}"#)?
+    let bad6 = std.json.Value.parse("[]")?
+    assert denoise(ok, bad1).is_err()
+    assert denoise(ok, bad2).is_err()
+    assert denoise(ok, bad3).is_err()
+    assert denoise(ok, bad4).is_err()
+    assert denoise(ok, bad5).is_err()
+    assert denoise(ok, bad6).is_err()
+    assert diagnose(ok, bad6).is_err()
+}
+
+test "native-diagnose-empty" {
+    let none: Vec<f32> = Vec.new()
+    let r = expect_json(diagnose(mono(8000, none), .Null))?
+    assert jstr(r, "analyzer") == "restoration-v1"
+    assert jbool(r, "advisory")
+    assert jint(r, "sampleRate") == 8000
+    assert jint(r, "channelCount") == 1
+    assert jint(r, "frames") == 0
+    assert close(jnum(r, "durationMs"), 0.0, 1e-12)
+    assert jfield(r, "rmsDbfs").is_null()
+    assert jfield(r, "peakDbfs").is_null()
+    let w = jfield(r, "welch")
+    assert jint(w, "windowSize") == 32
+    assert jint(w, "hopSize") == 16
+    assert jint(w, "segments") == 0
+    assert close(jnum(w, "binHz"), 250.0, 1e-9)
+    assert jlen(w, "psdDbfs") == 17
+    assert close(jnum(w, "psdFloorDbfs"), -200.0, 1e-12)
+    let nf = jfield(r, "noiseFloor")
+    assert jfield(nf, "dbfs").is_null()
+    assert jfield(nf, "snrDb").is_null()
+    assert jint(nf, "bins") == 16
+    assert close(jnum(nf, "maxHz"), 4000.0, 1e-9)
+    assert jstr(nf, "method").starts_with("Welch PSD (Hann, 50% overlap, channel-averaged; quietest up to 16 segments) in 20..4000 Hz. q=0.2 bin quantile scaled by in-band bin count; Gamma(1)-quantile bias correction (Wilson-Hilferty).")
+    let hum = jfield(r, "hum")
+    assert !jbool(hum, "detected")
+    assert jfield(hum, "frequencyHz").is_null()
+    assert jlen(hum, "candidates") == 2
+    assert jlen(hum, "harmonics") == 0
+    assert jlen(r, "evidence") == 4
+    let ev = jfield(r, "evidence")
+    let items = match ev { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    assert jstr(items[0], "id") == "restoration.dcOffset"
+    assert jstr(items[1], "id") == "restoration.clipping"
+    assert jstr(items[2], "id") == "restoration.noiseFloor"
+    assert jstr(items[3], "id") == "restoration.hum"
+    assert jstr(items[2], "status") == "unknown"
+    assert jstr(items[3], "status") == "unknown"
+}
+
+test "native-diagnose-dc-and-clipping" {
+    let l: Vec<f32> = [0.5f32, 1.25, 0.5, 0.5]
+    let rch: Vec<f32> = [0.25f32, 0.25, 0.25, 0.25]
+    let chs: Vec<Vec<f32>> = Vec.new()
+    chs.push(l)
+    chs.push(rch)
+    let report = expect_json(diagnose(wav.Audio { rate: 8000, channels: chs }, .Null))?
+    assert jint(report, "channelCount") == 2
+    assert jint(report, "frames") == 4
+    assert close(jnum(report, "durationMs"), 0.5, 1e-12)
+    assert close(jnum(report, "peakDbfs"), 1.94, 0.01)
+    let dc = jfield(report, "dc")
+    assert close(jnum(dc, "maxAbs"), 0.6875, 1e-12)
+    let per = jfield(dc, "perChannel")
+    let pitems = match per { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    assert pitems.len() == 2
+    assert pitems[0].as_f64() == .Some(0.6875)
+    assert pitems[1].as_f64() == .Some(0.25)
+    let clip = jfield(report, "clipping")
+    assert jbool(clip, "detected")
+    assert jint(clip, "clippedSamples") == 1
+    assert jint(clip, "maxRun") == 1
+    assert close(jnum(clip, "clippedShare"), 0.125, 1e-12)
+    let ev = jfield(report, "evidence")
+    let items = match ev { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    assert jstr(items[0], "status") == "warn"
+    assert jstr(items[1], "status") == "warn"
+    assert jint(items[1], "value") == 1
+}
+
+test "native-diagnose-hum-family" {
+    let sr: u64 = 8000
+    let n: u64 = 8000
+    let samples: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        let v = 0.03 * std.f64.sin(2.0 * std.f64.PI * 50.0 * t)
+            + 0.012 * std.f64.sin(2.0 * std.f64.PI * 100.0 * t)
+            + 0.006 * std.f64.sin(2.0 * std.f64.PI * 150.0 * t)
+        samples.push(v.to_f32())
+    }
+    let report = expect_json(diagnose(mono(sr, samples), .Null))?
+    let hum = jfield(report, "hum")
+    assert jbool(hum, "detected")
+    assert jnum(hum, "frequencyHz") == 50.0
+    assert jbool(hum, "fundamentalDetected")
+    assert jlen(hum, "harmonics") >= 3
+    let hs = jfield(hum, "harmonics")
+    let hitems = match hs { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    assert jbool(hitems[0], "detected")
+    assert jnum(hitems[0], "prominenceDb") >= 10.0
+    let ev = jfield(report, "evidence")
+    let items = match ev { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    assert jstr(items[3], "status") == "warn"
+}
+
+test "native-denoise-bypass-exact-and-reasons" {
+    let sr: u64 = 16000
+    let n: u64 = 1024
+    let samples: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let sign: f64 = if i % 2u64 == 0 { 1.0 } else { -1.0 }
+        samples.push((sign * ((i % 17u64).to_f64() / 32.0)).to_f32())
+    }
+    let audio_in = mono(sr, samples)
+    let before: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        before.push(audio_in.channels[0][i])
+    }
+    let p0 = std.json.Value.parse(r#"{"strength":0}"#)?
+    let (out, report) = expect_denoise(denoise(audio_in, p0))?
+    let proc = jfield(report, "processing")
+    assert jbool(proc, "bypassed")
+    assert jstr(proc, "reason") == "strength-zero"
+    assert jnum(proc, "strength") == 0.0
+    assert jnum(proc, "floorDb") == -24.0
+    assert jint(proc, "windowSize") == 512
+    assert jint(proc, "hopSize") == 128
+    assert jint(proc, "frames") == 10
+    assert jint(proc, "noiseProfileFrames") == 0
+    assert jstr(proc, "method") == "Exact copy bypass; no STFT reconstruction."
+    assert out.channels.len() == 1
+    assert out.channels[0].len() == n
+    for i in 0..n {
+        assert out.channels[0][i] == before[i]
+        assert audio_in.channels[0][i] == before[i]
+    }
+    out.channels[0][0] = 99.0f32
+    assert audio_in.channels[0][0] == before[0]
+    let none: Vec<f32> = Vec.new()
+    let (oe, re) = expect_denoise(denoise(mono(sr, none), .Null))?
+    let pe = jfield(re, "processing")
+    assert jstr(pe, "reason") == "empty"
+    assert jint(pe, "frames") == 0
+    assert oe.channels[0].len() == 0
+    let tiny: Vec<f32> = Vec.filled(32, 0.1f32)
+    let (ot, rt) = expect_denoise(denoise(mono(sr, tiny), .Null))?
+    assert jstr(jfield(rt, "processing"), "reason") == "too-short"
+    assert ot.channels[0].len() == 32
+    let sil: Vec<f32> = Vec.filled(1024, 0.0)
+    let (os, rs) = expect_denoise(denoise(mono(sr, sil), .Null))?
+    let ps = jfield(rs, "processing")
+    assert jstr(ps, "reason") == "silence"
+    assert os.channels[0][500] == 0.0
+    let dc: Vec<f32> = Vec.filled(1024, 0.25)
+    let (od, rd) = expect_denoise(denoise(mono(sr, dc), .Null))?
+    let pd = jfield(rd, "processing")
+    assert jstr(pd, "reason") == "silence"
+    assert od.channels[0][100] == 0.25
+}
+
+test "native-denoise-stereo-linked-and-tonal-guard" {
+    let sr: u64 = 8000
+    let n: u64 = 2048
+    let l: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        let v = 0.25 * std.f64.sin(2.0 * std.f64.PI * 220.0 * t)
+            + 0.03 * std.f64.sin(2.0 * std.f64.PI * 1370.0 * t)
+        l.push(v.to_f32())
+    }
+    let rch: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        rch.push((l[i].to_f64() * 0.5).to_f32())
+    }
+    let chs: Vec<Vec<f32>> = Vec.new()
+    chs.push(l)
+    chs.push(rch)
+    let opts = std.json.Value.parse(r#"{"strength":1,"floorDb":-24}"#)?
+    let (out, report) = expect_denoise(denoise(wav.Audio { rate: sr, channels: chs }, opts))?
+    let proc = jfield(report, "processing")
+    assert !jbool(proc, "bypassed")
+    assert jfield(proc, "reason").is_null()
+    assert jint(proc, "windowSize") == 256
+    assert jint(proc, "hopSize") == 64
+    assert jint(proc, "frames") == 34
+    assert jint(proc, "noiseProfileFrames") >= 2
+    assert out.channels.len() == 2
+    assert out.channels[0].len() == n
+    let max_out: f64 = 0.0
+    let max_err: f64 = 0.0
+    for i in 0..n {
+        let lv = out.channels[0][i].to_f64()
+        let rv = out.channels[1][i].to_f64()
+        let al = if lv < 0.0 { -lv } else { lv }
+        if al > max_out {
+            max_out = al
+        }
+        let err = rv - 0.5 * lv
+        let ae = if err < 0.0 { -err } else { err }
+        if ae > max_err {
+            max_err = ae
+        }
+    }
+    assert max_out > 0.01
+    assert max_err <= 1e-3 * max_out
+    let tone: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr.to_f64()
+        tone.push((0.25 * std.f64.sin(2.0 * std.f64.PI * 440.0 * t)).to_f32())
+    }
+    let (tout, trep) = expect_denoise(denoise(mono(sr, tone), opts))?
+    let tproc = jfield(trep, "processing")
+    assert jint(tproc, "tonalProtectedBins") > 0
+    let before_sq: f64 = 0.0
+    let after_sq: f64 = 0.0
+    for i in 0..n {
+        let a = tone[i].to_f64()
+        let b = tout.channels[0][i].to_f64()
+        before_sq += a * a
+        after_sq += b * b
+    }
+    let loss_db = 10.0 * std.f64.log10(before_sq / after_sq)
+    assert loss_db < 0.5 && loss_db > -0.5
+}

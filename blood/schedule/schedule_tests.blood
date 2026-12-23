@@ -1,0 +1,293 @@
+namespace schedule
+
+priv fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn t120() -> timing.Timing {
+    timing.Timing.constant(120)
+}
+
+priv fn parsed_timing(text: str) -> timing.Timing {
+    match timing.parse(j(text)) {
+        .Ok(t) => t,
+        .Err(_) => {
+            assert false
+            timing.Timing.constant(120)
+        }
+    }
+}
+
+
+priv fn ok_notes(t: timing.Timing, track: std.json.Value, rate: u64, from: u64, until: u64) -> Vec<signal.Note> {
+    match notes(t, track, rate, from, until) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<signal.Note>()
+        }
+    }
+}
+
+priv fn ok_events(t: timing.Timing, score: std.json.Value, target: str, rate: u64, from: u64, until: u64) -> Vec<signal.Automation> {
+    match events(t, score, target, rate, from, until) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<signal.Automation>()
+        }
+    }
+}
+
+priv fn ok_compile_notes(t: timing.Timing, track: std.json.Value, rate: u64) -> NoteSchedule {
+    match compile_notes(t, track, rate) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return match compile_notes(t, std.json.Value.parse("{\"notes\":[]}") ?? std.json.Value.Null, rate) {
+                .Ok(v) => v,
+                .Err(_) => NoteSchedule { notes: [], rate, cursor: 0, last_until: 0, has_window: false },
+            }
+        }
+    }
+}
+
+priv fn ok_compile_events(t: timing.Timing, score: std.json.Value, rate: u64) -> EventSchedule {
+    match compile_events(t, score, rate) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return match compile_events(t, std.json.Value.parse("{}") ?? std.json.Value.Null, rate) {
+                .Ok(v) => v,
+                .Err(_) => EventSchedule { lanes: [], rate, cursors: [], cc_last: [], cc_end: [], cc_has_end: [] },
+            }
+        }
+    }
+}
+
+priv fn ok_query_notes(mut s: NoteSchedule, from: u64, until: u64) -> Vec<signal.Note> {
+    match s.query(from, until) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<signal.Note>()
+        }
+    }
+}
+
+priv fn ok_query_events(mut s: EventSchedule, target: str, from: u64, until: u64) -> Vec<signal.Automation> {
+    match s.query(target, from, until) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<signal.Automation>()
+        }
+    }
+}
+
+priv fn vfield(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+priv fn note_err(t: timing.Timing, track: str, rate: u64, from: u64, until: u64) -> str {
+    match notes(t, j(track), rate, from, until) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn event_err(t: timing.Timing, score: str, target: str, rate: u64, from: u64, until: u64) -> str {
+    match events(t, j(score), target, rate, from, until) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "native-notes-window-half-open-and-duration" {
+    let track = "{\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"at\":960,\"duration\":960,\"pitch\":62,\"velocity\":90}]}"
+    let a = ok_notes(t120(), j(track), 48000, 0, 24000)
+    assert a.len() == 1
+    assert a[0].offset == 0
+    assert a[0].pitch == 60
+    assert a[0].velocity == 100
+    assert a[0].duration == 12000
+    assert ok_notes(t120(), j(track), 48000, 12000, 24000).len() == 0
+    let b = ok_notes(t120(), j(track), 48000, 24000, 48000)
+    assert b.len() == 1
+    assert b[0].offset == 0
+    assert b[0].pitch == 62
+    assert b[0].duration == 24000
+    let mid = ok_notes(t120(), j(track), 48000, 24001, 48000)
+    assert mid.len() == 0
+}
+
+test "native-notes-expressive-fields-and-tempo-end" {
+    let track = "{\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"articulation\":\"pizz\",\"legato\":true,\"detuneCents\":-37.5,\"pan\":-0.4}]}"
+    let out = ok_notes(t120(), j(track), 48000, 0, 1)
+    assert out.len() == 1
+    assert out[0].articulation == "pizz"
+    assert out[0].legato
+    assert close(out[0].detune, -37.5, 1e-12)
+    assert close(out[0].pan, -0.4, 1e-12)
+    let t = parsed_timing("{\"bpm\":120,\"tempoMap\":[{\"atTick\":0,\"bpm\":120,\"curve\":\"linear\"},{\"atTick\":960,\"bpm\":60}]}")
+    let cross = "{\"notes\":[{\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":100}]}"
+    let c = ok_notes(t, j(cross), 48000, 0, 40000)
+    assert c.len() == 1
+    assert c[0].duration == 33271
+}
+
+test "native-notes-legacy-ramps-to-frames" {
+    let track = "{\"notes\":[{\"at\":960,\"duration\":960,\"pitch\":60,\"velocity\":100,\"bendCents\":{\"from\":-100,\"to\":0,\"at\":120,\"ticks\":240},\"expression\":{\"from\":0.5,\"to\":1,\"ticks\":480}}]}"
+    let out = ok_notes(t120(), j(track), 48000, 0, 50000)
+    assert out.len() == 1
+    let b = out[0].bend
+    assert close(vfield(b, "from").as_f64() ?? 99.0, -100.0, 1e-12)
+    assert close(vfield(b, "to").as_f64() ?? 99.0, 0.0, 1e-12)
+    assert (vfield(b, "start").as_u64() ?? 99u64) == 3000
+    assert (vfield(b, "frames").as_u64() ?? 99u64) == 6000
+    let e = out[0].expression
+    assert close(vfield(e, "from").as_f64() ?? 99.0, 0.5, 1e-12)
+    assert close(vfield(e, "to").as_f64() ?? 99.0, 1.0, 1e-12)
+    assert (vfield(e, "start").as_u64() ?? 99u64) == 0
+    assert (vfield(e, "frames").as_u64() ?? 99u64) == 12000
+}
+
+test "native-notes-envelope-preserved-and-compiled-curves" {
+    let track = "{\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100,\"detuneCents\":20,\"expression\":{\"bend\":[{\"offsetTick\":0,\"semitones\":0},{\"offsetTick\":480,\"semitones\":2}],\"pressure\":[{\"offsetTick\":120,\"value\":0.5}]}}]}"
+    let out = ok_notes(t120(), j(track), 48000, 0, 1000)
+    assert out.len() == 1
+    assert out[0].bend is .Null
+    assert out[0].expression.encode().contains("offsetTick")
+    let s = ok_compile_notes(t120(), j(track), 48000)
+    assert s.notes.len() == 1
+    assert s.notes[0].curves.len() == 2
+    assert s.notes[0].curves[0].kind == "tuning"
+    assert s.notes[0].curves[0].points.len() == 2
+    assert s.notes[0].curves[0].points[0].frame == 0
+    assert close(s.notes[0].curves[0].points[0].value, 0.2, 1e-12)
+    assert s.notes[0].curves[0].points[1].frame == 12000
+    assert close(s.notes[0].curves[0].points[1].value, 2.2, 1e-12)
+    assert s.notes[0].curves[1].kind == "pressure"
+    assert s.notes[0].curves[1].points[0].frame == 3000
+    assert close(s.notes[0].curves[1].points[0].value, 0.5, 1e-12)
+}
+
+test "native-notes-compiled-cursor-and-errors" {
+    let track = "{\"notes\":[{\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100},{\"at\":960,\"duration\":960,\"pitch\":62,\"velocity\":90}]}"
+    let s = ok_compile_notes(t120(), j(track), 48000)
+    assert ok_query_notes(mut s, 0, 24000).len() == 1
+    let second = ok_query_notes(mut s, 24000, 48000)
+    assert second.len() == 1
+    assert second[0].pitch == 62
+    let back = ok_query_notes(mut s, 0, 24000)
+    assert back.len() == 1
+    assert back[0].pitch == 60
+    assert !note_err(t120(), track, 0, 0, 1).is_empty()
+    assert !note_err(t120(), track, 48000, 10, 5).is_empty()
+    assert !note_err(t120(), "{\"notes\":[{\"at\":0,\"duration\":0,\"pitch\":60,\"velocity\":100}]}", 48000, 0, 1).is_empty()
+    assert !note_err(t120(), "{\"notes\":[{\"at\":0,\"duration\":1,\"pitch\":128,\"velocity\":100}]}", 48000, 0, 1).is_empty()
+    assert !note_err(t120(), "{\"notes\":[{\"at\":0,\"duration\":1,\"pitch\":60,\"velocity\":100,\"bendCents\":{\"from\":-4801,\"to\":0,\"ticks\":1}}]}", 48000, 0, 1).is_empty()
+    assert !note_err(t120(), "{\"notes\":[{\"at\":0,\"duration\":1,\"pitch\":60,\"velocity\":100,\"expression\":{\"bogus\":[]}}]}", 48000, 0, 1).is_empty()
+    assert !note_err(t120(), "{}", 48000, 0, 1).is_empty()
+}
+
+test "native-events-device-ramp-curves-and-hold" {
+    let score = "{\"automation\":[{\"id\":\"a\",\"device\":\"fx\",\"parameter\":\"mix\",\"unit\":\"x\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":1,\"value\":1}]}]}"
+    let out = ok_events(t120(), j(score), "fx", 48000, 0, 3)
+    assert out.len() == 3
+    assert out[0].offset == 0 && out[0].parameter == "mix" && out[0].value == 0.0
+    assert out[1].offset == 1 && close(out[1].value, 1.0 / 25.0, 1e-12)
+    assert out[2].offset == 2 && close(out[2].value, 2.0 / 25.0, 1e-12)
+    let step = "{\"automation\":[{\"id\":\"a\",\"device\":\"fx\",\"parameter\":\"p\",\"unit\":\"x\",\"curve\":\"step\",\"points\":[{\"tick\":0,\"value\":10},{\"tick\":2,\"value\":20}]}]}"
+    let so = ok_events(t120(), j(step), "fx", 48000, 0, 53)
+    assert so.len() == 2
+    assert so[0].offset == 0 && so[0].value == 10.0
+    assert so[1].offset == 50 && so[1].value == 20.0
+    let late = "{\"automation\":[{\"id\":\"a\",\"device\":\"fx\",\"parameter\":\"p\",\"unit\":\"x\",\"curve\":\"linear\",\"points\":[{\"tick\":2,\"value\":5}]}]}"
+    assert ok_events(t120(), j(late), "fx", 48000, 0, 50).len() == 0
+    let l2 = ok_events(t120(), j(late), "fx", 48000, 0, 51)
+    assert l2.len() == 1 && l2[0].offset == 50 && l2[0].value == 5.0
+    let expo = "{\"automation\":[{\"id\":\"a\",\"device\":\"fx\",\"parameter\":\"p\",\"unit\":\"x\",\"curve\":\"exp\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":1,\"value\":1}]}]}"
+    let eo = ok_events(t120(), j(expo), "fx", 48000, 0, 2)
+    assert eo.len() == 2
+    let t = 1.0 / 25.0
+    let u = (std.f64.exp(4.0 * t) - 1.0) / (std.f64.exp(4.0) - 1.0)
+    assert eo[0].value == 0.0
+    assert close(eo[1].value, u, 1e-12)
+}
+
+test "native-events-strip-and-cc-scaling" {
+    let score = "{\"automation\":[{\"id\":\"g\",\"target\":{\"kind\":\"track\",\"id\":\"lead\",\"parameter\":\"gainDb\"},\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":1,\"value\":1}]},{\"id\":\"p\",\"target\":{\"kind\":\"bus\",\"id\":\"b\",\"parameter\":\"pan\"},\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":1}]},{\"id\":\"s\",\"target\":{\"kind\":\"send\",\"id\":\"s1\",\"parameter\":\"gainDb\"},\"unit\":\"dB\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":-12}]},{\"id\":\"c\",\"target\":{\"kind\":\"track\",\"id\":\"lead\",\"parameter\":\"cc11\"},\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":1,\"value\":1}]},{\"id\":\"b\",\"target\":{\"kind\":\"track\",\"id\":\"lead\",\"parameter\":\"pitchBend\"},\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":1,\"value\":1}]}]}"
+    let g = ok_events(t120(), j(score), "lead", 48000, 0, 3)
+    assert g.len() == 5
+    let gains = g.filter { e => e.parameter == "gainDb" }
+    assert gains.len() == 3
+    assert gains[0].offset == 0 && gains[0].value == -96.0
+    assert gains[1].offset == 1 && close(gains[1].value, -91.2, 1e-12)
+    assert gains[2].offset == 2 && close(gains[2].value, -86.4, 1e-12)
+    let g2 = ok_events(t120(), j(score), "lead", 48000, 0, 26)
+    let ccs = g2.filter { e => e.parameter == "cc11" }
+    assert ccs.len() == 2
+    assert ccs[0].offset == 0 && ccs[0].value == 0.0
+    assert ccs[1].offset == 25 && ccs[1].value == 127.0
+    let bends = g2.filter { e => e.parameter == "pitchBend" }
+    assert bends.len() == 2
+    assert bends[0].offset == 0 && bends[0].value == -12.0
+    assert bends[1].offset == 25 && bends[1].value == 12.0
+    let bp = ok_events(t120(), j(score), "b", 48000, 0, 2)
+    assert bp.len() == 1 && bp[0].parameter == "pan" && bp[0].value == 1.0
+    let sp = ok_events(t120(), j(score), "s1", 48000, 0, 2)
+    assert sp.len() == 1 && sp[0].parameter == "gainDb" && sp[0].value == -12.0
+}
+
+test "native-events-control-grid-and-compiled-cursor" {
+    let score = "{\"automation\":[{\"id\":\"c\",\"target\":{\"kind\":\"track\",\"id\":\"t\",\"parameter\":\"cc1\"},\"unit\":\"cc\",\"curve\":\"step\",\"points\":[{\"tick\":0,\"value\":64}]}]}"
+    let s = ok_compile_events(t120(), j(score), 48000)
+    let first = ok_query_events(mut s, "t", 0, 128)
+    assert first.len() == 1 && first[0].offset == 0 && first[0].value == 64.0
+    let second = ok_query_events(mut s, "t", 128, 256)
+    assert second.len() == 0
+    let back = ok_query_events(mut s, "t", 0, 128)
+    assert back.len() == 1
+    let ramp = "{\"automation\":[{\"id\":\"c\",\"target\":{\"kind\":\"track\",\"id\":\"t\",\"parameter\":\"cc11\"},\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":10,\"value\":1}]}]}"
+    let r = ok_events(t120(), j(ramp), "t", 48000, 0, 130)
+    assert r.len() == 2
+    assert r[0].offset == 0 && r[0].value == 0.0
+    assert r[1].offset == 128 && r[1].value == 65.0
+}
+
+test "native-events-errors-and-missing-target" {
+    let base = "{\"automation\":[{\"id\":\"a\",\"device\":\"fx\",\"parameter\":\"mix\",\"unit\":\"x\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0}]}]}"
+    assert ok_events(t120(), j(base), "none", 48000, 0, 10).len() == 0
+    assert !event_err(t120(), base, "", 48000, 0, 10).is_empty()
+    assert !event_err(t120(), base, "fx", 0, 0, 10).is_empty()
+    assert !event_err(t120(), base, "fx", 48000, 10, 5).is_empty()
+    assert !event_err(t120(), "[]", "fx", 48000, 0, 10).is_empty()
+    assert !event_err(t120(), "{\"automation\":5}", "fx", 48000, 0, 10).is_empty()
+    let badcurve = "{\"automation\":[{\"id\":\"a\",\"device\":\"fx\",\"parameter\":\"mix\",\"unit\":\"x\",\"curve\":\"wobble\",\"points\":[{\"tick\":0,\"value\":0}]}]}"
+    assert event_err(t120(), badcurve, "fx", 48000, 0, 10).contains("bad curve")
+    let desc = "{\"automation\":[{\"id\":\"a\",\"device\":\"fx\",\"parameter\":\"mix\",\"unit\":\"x\",\"curve\":\"linear\",\"points\":[{\"tick\":1,\"value\":0},{\"tick\":1,\"value\":1}]}]}"
+    assert event_err(t120(), desc, "fx", 48000, 0, 10).contains("ascending")
+    let sendpan = "{\"automation\":[{\"id\":\"a\",\"target\":{\"kind\":\"send\",\"id\":\"s\",\"parameter\":\"pan\"},\"unit\":\"pan\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0}]}]}"
+    assert event_err(t120(), sendpan, "s", 48000, 0, 10).contains("send cannot automate pan")
+    let ccnon = "{\"automation\":[{\"id\":\"a\",\"target\":{\"kind\":\"bus\",\"id\":\"b\",\"parameter\":\"cc1\"},\"unit\":\"cc\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0}]}]}"
+    assert event_err(t120(), ccnon, "b", 48000, 0, 10).contains("target tracks")
+    let normdev = "{\"automation\":[{\"id\":\"a\",\"device\":\"fx\",\"parameter\":\"mix\",\"unit\":\"normalized\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0.5}]}]}"
+    assert event_err(t120(), normdev, "fx", 48000, 0, 10).contains("parameter metadata")
+    let range = "{\"automation\":[{\"id\":\"a\",\"target\":{\"kind\":\"track\",\"id\":\"t\",\"parameter\":\"cc1\"},\"unit\":\"cc\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":200}]}]}"
+    assert event_err(t120(), range, "t", 48000, 0, 10).contains("out of")
+}

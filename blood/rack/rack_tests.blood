@@ -1,0 +1,202 @@
+namespace rack
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn empty_device() -> Device {
+    Device { kind: "", tag: 0, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None }
+}
+
+priv fn open_ok(kind: str, params: str, rate: u64) -> Device {
+    match open(kind, std.json.Value.parse(params) ?? .Null, rate) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            empty_device()
+        },
+    }
+}
+
+priv fn mono(vals: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..vals.len() { out.push(vals[i]) }
+    out
+}
+
+priv fn note(offset: u64, pitch: u8, velocity: u8, duration: u64) -> signal.Note {
+    signal.Note { offset: offset, pitch: pitch, velocity: velocity, duration: duration }
+}
+
+priv fn instrument_ctx() -> signal.Context {
+    signal.Context { notes: [note(0, 60, 100, 16)] }
+}
+
+test "native-rack-opens-every-stock-kind-and-processes" {
+    let kinds: [str; 22] = [
+        "stock.gain", "stock.eq", "stock.convolver", "stock.compressor", "stock.delay", "stock.reverb",
+        "stock.saturation", "stock.limiter", "stock.synth", "stock.drum", "stock.sampler", "stock.multisampler",
+        "stock.gate", "stock.filter", "stock.chorus", "stock.tape", "stock.bitcrusher", "stock.flanger",
+        "stock.phaser", "stock.multiband", "stock.deesser", "stock.transient",
+    ]
+    for ki in 0..kinds.len() {
+        let k = kinds[ki]
+        let d = open_ok(k, "{}", 48000)
+        assert kind(d) == k
+        if k == "stock.sampler" {
+            assert set_sample(mut d, mono([0.25f32, -0.25, 0.25, -0.25]), []).is_ok()
+        }
+        if k == "stock.multisampler" {
+            assert add_sample(mut d, "tone", mono([0.25f32, -0.25, 0.25, -0.25]), [], 48000).is_ok()
+            assert set_regions_json(mut d, std.json.Value.parse(r#"[{"sample":"tone","lokey":0,"hikey":127}]"#)?).is_ok()
+        }
+        let ctx = if is_instrument(k) { instrument_ctx() } else { signal.Context {} }
+        let block = signal.silence(8)
+        block.left[0] = 0.25
+        block.right[0] = -0.25
+        let first = process(mut d, mut block, ctx)
+        assert first.is_ok()
+        for i in 0..8u64 {
+            assert std.f32.is_finite(block.left[i]) && std.f32.is_finite(block.right[i])
+        }
+        let lat = latency(d)
+        if k == "stock.convolver" || k == "stock.limiter" {
+            assert lat > 0
+        }
+        let tel = telemetry(d)
+        assert tel.is_object()
+        reset(mut d)
+        let again = signal.silence(8)
+        again.left[0] = 0.25
+        again.right[0] = -0.25
+        let ctx2 = if is_instrument(k) { instrument_ctx() } else { signal.Context {} }
+        assert process(mut d, mut again, ctx2).is_ok()
+        assert latency(d) == lat
+    }
+}
+
+test "native-rack-open-validation-and-unknown-controls" {
+    assert open("stock.nope", std.json.Value.parse("{}")?, 48000).is_err()
+    assert open("stock.gain", std.json.Value.parse("{}")?, 0).is_err()
+    assert open("stock.gain", std.json.Value.parse("{}")?, 384001).is_err()
+    assert open("stock.gain", std.json.Value.parse("[]")?, 48000).is_err()
+    assert open("stock.gain", std.json.Value.parse("null")?, 48000).is_err()
+    let kinds: [str; 22] = [
+        "stock.gain", "stock.eq", "stock.convolver", "stock.compressor", "stock.delay", "stock.reverb",
+        "stock.saturation", "stock.limiter", "stock.synth", "stock.drum", "stock.sampler", "stock.multisampler",
+        "stock.gate", "stock.filter", "stock.chorus", "stock.tape", "stock.bitcrusher", "stock.flanger",
+        "stock.phaser", "stock.multiband", "stock.deesser", "stock.transient",
+    ]
+    let bad = std.json.Value.parse(r#"{"bogus":1}"#)?
+    for ki in 0..kinds.len() {
+        assert open(kinds[ki], bad, 48000).is_err()
+    }
+    let d = open_ok("stock.gain", r#"{"trimDb":0,"fadeDb":0,"width":1}"#, 48000)
+    let mism = signal.silence(2)
+    mism.left.push(0.0)
+    assert process(mut d, mut mism, signal.Context {}).is_err()
+    let nan = signal.silence(2)
+    nan.left[1] = std.f32.NAN
+    assert process(mut d, mut nan, signal.Context {}).is_err()
+    let ok = signal.silence(4)
+    ok.left[0] = 0.5
+    ok.right[0] = -0.25
+    ok.left[1] = 1.0
+    ok.right[1] = 0.5
+    assert process(mut d, mut ok, signal.Context {}).is_ok()
+    assert close(ok.left[0].to_f64(), 0.5, 1e-7)
+    assert close(ok.right[0].to_f64(), -0.25, 1e-7)
+    let tel = telemetry(d)
+    assert close(tel.get("peak")?.as_f64() ?? 0.0, 1.0, 1e-6)
+    let spoken = signal.Context { notes: [note(0, 60, 100, 4)] }
+    assert process(mut d, mut signal.silence(4), spoken).is_err()
+    let scblock = signal.silence(4)
+    assert process(mut d, mut signal.silence(4), signal.Context { sidechain: .Some(scblock) }).is_err()
+    let ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "trimDb", value: -6.0 }] }
+    let eg = signal.silence(4)
+    eg.left[0] = 1.0
+    eg.right[0] = 1.0
+    assert process(mut d, mut eg, ev).is_ok()
+    assert close(eg.left[0].to_f64(), 0.501187, 1e-5)
+    let bad_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "bogus", value: 1.0 }] }
+    assert process(mut d, mut signal.silence(4), bad_ev).is_err()
+    let comp = open_ok("stock.compressor", "{}", 48000)
+    let comp_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "thresholdDbfs", value: -20.0 }] }
+    assert process(mut comp, mut signal.silence(4), comp_ev).is_err()
+    let sc = signal.silence(4)
+    assert process(mut comp, mut signal.silence(4), signal.Context { sidechain: .Some(sc) }).is_ok()
+    assert process(mut comp, mut signal.silence(4), signal.Context { sidechain: .Some(signal.silence(2)) }).is_err()
+    let delay = open_ok("stock.delay", r#"{"time":1,"feedback":0.5,"mix":1}"#, 48000)
+    let delay_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "feedback", value: 0.2 }] }
+    assert process(mut delay, mut signal.silence(4), delay_ev).is_err()
+    let synth = open_ok("stock.synth", "{}", 48000)
+    let bad_synth_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "bogus", value: 1.0 }] }
+    assert process(mut synth, mut signal.silence(4), bad_synth_ev).is_err()
+    let sb = signal.silence(4)
+    let sbctx = signal.Context { notes: [note(0, 60, 120, 8)], events: [signal.Automation { offset: 0, parameter: "pitchBend", value: 2.0 }] }
+    assert process(mut synth, mut sb, sbctx).is_ok()
+    let unsorted = signal.Context { events: [
+        signal.Automation { offset: 2, parameter: "pitchBend", value: 1.0 },
+        signal.Automation { offset: 1, parameter: "pitchBend", value: 2.0 },
+    ] }
+    assert process(mut synth, mut signal.silence(4), unsorted).is_err()
+    let bad_bpm = signal.Context { bpm: 0.0 }
+    assert process(mut synth, mut signal.silence(4), bad_bpm).is_err()
+    let nonfinite_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "pitchBend", value: std.f64.NAN }] }
+    assert process(mut synth, mut signal.silence(4), nonfinite_ev).is_err()
+}
+
+test "native-rack-setters-and-reset-preserve-state" {
+    let smp = open_ok("stock.sampler", r#"{"rootPitch":60,"releaseMs":0}"#, 1000)
+    assert process(mut smp, mut signal.silence(4), instrument_ctx()).is_err()
+    assert set_sample(mut smp, mono([1.0f32, 0.5, 0.25, 0.125]), []).is_ok()
+    let b1 = signal.silence(4)
+    let ctx = signal.Context { notes: [note(0, 60, 127, 4)] }
+    assert process(mut smp, mut b1, ctx).is_ok()
+    assert close(b1.left[0].to_f64(), 1.0, 1e-6)
+    assert close(b1.left[1].to_f64(), 0.5, 1e-6)
+    reset(mut smp)
+    let b2 = signal.silence(4)
+    let ctx2 = signal.Context { notes: [note(0, 60, 127, 4)] }
+    assert process(mut smp, mut b2, ctx2).is_ok()
+    assert close(b2.left[0].to_f64(), 1.0, 1e-6)
+    assert set_sample(mut smp, [], []).is_err()
+    assert set_sample(mut smp, mono([1.0f32, 0.5]), mono([1.0f32])).is_err()
+    assert set_sample(mut smp, mono([1.0f32, std.f32.NAN]), []).is_err()
+    let gain = open_ok("stock.gain", "{}", 48000)
+    assert set_sample(mut gain, mono([1.0f32]), []).is_err()
+    let ms = open_ok("stock.multisampler", "{}", 48000)
+    assert process(mut ms, mut signal.silence(4), instrument_ctx()).is_err()
+    assert add_sample(mut ms, "tone", mono([0.75f32, 0.25, -0.25, -0.75]), [], 48000).is_ok()
+    assert add_sample(mut ms, "", mono([1.0f32]), [], 48000).is_err()
+    assert add_sample(mut ms, "bad", [], [], 48000).is_err()
+    assert add_sample(mut ms, "bad", mono([std.f32.NAN]), [], 48000).is_err()
+    assert add_sample(mut ms, "bad", mono([1.0f32]), [], 0).is_err()
+    assert set_regions_json(mut ms, std.json.Value.parse(r#"[{"sample":"tone"}]"#)?).is_ok()
+    let mb = signal.silence(4)
+    let mctx = signal.Context { notes: [note(0, 60, 127, 4)] }
+    assert process(mut ms, mut mb, mctx).is_ok()
+    assert mb.left[0] > 0.0 && mb.left[1] > 0.0 && mb.left[2] < 0.0 && mb.left[3] < 0.0
+    assert set_regions_json(mut ms, std.json.Value.parse(r#"[{"sample":"missing"}]"#)?).is_ok()
+    assert process(mut ms, mut signal.silence(4), instrument_ctx()).is_err()
+    assert set_regions_json(mut ms, std.json.Value.parse(r#"[{}]"#)?).is_err()
+    let conv = open_ok("stock.convolver", r#"{"preDelayMs":0,"mix":1}"#, 48000)
+    assert set_ir(mut conv, mono([1.0f32, 0.5]), mono([1.0f32, -0.5])).is_ok()
+    assert set_ir(mut conv, [], []).is_err()
+    assert set_ir(mut conv, mono([1.0f32]), mono([1.0f32, 0.0])).is_err()
+    assert set_ir(mut conv, mono([std.f32.NAN]), mono([1.0f32])).is_err()
+    assert set_ir(mut gain, mono([1.0f32]), mono([1.0f32])).is_err()
+    let dl = open_ok("stock.delay", r#"{"time":1,"feedback":0.5,"mix":1}"#, 48000)
+    let first = signal.silence(64)
+    for n in 0..64u64 {
+        if n == 0 { first.left[n] = 1.0; first.right[n] = 1.0 }
+    }
+    assert process(mut dl, mut first, signal.Context {}).is_ok()
+    reset(mut dl)
+    let second = signal.silence(64)
+    assert process(mut dl, mut second, signal.Context {}).is_ok()
+    for i in 0..64u64 {
+        assert close(second.left[i].to_f64(), 0.0, 1e-7)
+        assert close(second.right[i].to_f64(), 0.0, 1e-7)
+    }
+}

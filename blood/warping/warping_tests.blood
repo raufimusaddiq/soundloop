@@ -1,0 +1,158 @@
+namespace warping_tests
+
+
+priv fn ok(r: Result<signal.Block, str>) -> signal.Block {
+    match r {
+        .Ok(b) => b.clone(),
+        .Err(e) => {
+            assert false
+            signal.silence(0)
+        },
+    }
+}
+
+priv fn tone(frames: u64, hz: f64, rate: u64) -> signal.Block {
+    let l: Vec<f32> = Vec.with_capacity(frames)
+    let r: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let v = std.f64.sin((2.0 * std.f64.PI * hz * i.to_f64()) / rate.to_f64()) * 0.5
+        l.push(v.to_f32())
+        r.push(v.to_f32())
+    }
+    signal.Block { left: l, right: r }
+}
+
+priv fn zero_cross_rate(b: signal.Block, rate: u64) -> f64 {
+    let z = 0u64
+    for i in 1..b.left.len() {
+        let a = b.left[i - 1].to_f64()
+        let c = b.left[i].to_f64()
+        if (a <= 0.0 && c > 0.0) || (a >= 0.0 && c < 0.0) { z += 1 }
+    }
+    (z.to_f64() * rate.to_f64()) / (2.0 * b.left.len().to_f64())
+}
+
+priv fn rms(b: signal.Block) -> f64 {
+    let s = 0.0
+    for i in 0..b.left.len() {
+        let v = b.left[i].to_f64()
+        s += v * v
+    }
+    (s / b.left.len().to_f64()).sqrt()
+}
+
+priv fn absf(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+test "native-none-fits-exact" {
+    let inp = signal.Block { left: [1.0f32, 2.0, 3.0], right: [-1.0f32, 0.0, 4.0] }
+    let out = ok(warping.warp(inp, 48000, "none", 5, 7.0, true, Vec.new()))
+    assert out.left.len() == 5
+    assert out.left[0] == 1.0
+    assert out.left[1] == 2.0
+    assert out.left[2] == 3.0
+    assert out.left[3] == 0.0
+    assert out.right[2] == 4.0
+    let cut = ok(warping.warp(inp, 48000, "none", 2, 0.0, false, Vec.new()))
+    assert cut.left.len() == 2
+    assert cut.left[1] == 2.0
+}
+
+test "native-zero-frames-and-empty" {
+    let inp = tone(64, 440.0, 48000)
+    let z = ok(warping.warp(inp, 48000, "vocal", 0, 0.0, true, Vec.new()))
+    assert z.left.len() == 0
+    let e = ok(warping.warp(signal.silence(0), 48000, "repitch", 32, 0.0, false, Vec.new()))
+    assert e.left.len() == 32
+    assert e.right.len() == 32
+    assert rms(e) == 0.0
+}
+
+test "native-errors-explicit" {
+    let inp = tone(100, 440.0, 48000)
+    assert warping.warp(inp, 0, "none", 100, 0.0, false, Vec.new()).is_err()
+    assert warping.warp(inp, 48000, "bogus", 100, 0.0, false, Vec.new()).is_err()
+    assert warping.warp(inp, 48000, "vocal", 1001, 0.0, false, Vec.new()).is_err()
+    assert warping.warp(inp, 48000, "vocal", 9, 0.0, false, Vec.new()).is_err()
+    let bad_map: Vec<clips.Knot> = Vec.new()
+    bad_map.push(clips.Knot { src: 0, dst: 0 })
+    bad_map.push(clips.Knot { src: 50, dst: 50 })
+    bad_map.push(clips.Knot { src: 40, dst: 60 })
+    bad_map.push(clips.Knot { src: 100, dst: 100 })
+    assert warping.warp(inp, 48000, "vocal", 100, 0.0, false, bad_map).is_err()
+    let bad = signal.Block { left: [1.0f32], right: [1.0f32, 2.0f32] }
+    assert warping.warp(bad, 48000, "none", 1, 0.0, false, Vec.new()).is_err()
+}
+
+test "native-repitch-varispeed-pitch-and-duration" {
+    let rate = 48000u64
+    let inp = tone(4800, 1000.0, rate)
+    let out = ok(warping.warp(inp, rate, "repitch", 9600, 0.0, false, Vec.new()))
+    assert out.left.len() == 9600
+    let hz = zero_cross_rate(out, rate)
+    assert absf(hz - 500.0) < 8.0
+}
+
+test "native-vocal-pitch-shift-preserves-duration" {
+    let rate = 48000u64
+    let inp = tone(8192, 440.0, rate)
+    let out = ok(warping.warp(inp, rate, "vocal", 8192, 12.0, true, Vec.new()))
+    assert out.left.len() == 8192
+    assert out.right.len() == 8192
+    let hz = zero_cross_rate(out, rate)
+    assert absf(hz - 880.0) < 15.0
+    assert rms(out) > 0.15
+    assert rms(out) < 0.6
+}
+
+test "native-poly-formant-and-beats-stretch" {
+    let rate = 48000u64
+    let inp = tone(4096, 500.0, rate)
+    let out = ok(warping.warp(inp, rate, "poly", 8192, 0.0, false, Vec.new()))
+    assert out.left.len() == 8192
+    let hz = zero_cross_rate(out, rate)
+    assert absf(hz - 500.0) < 8.0
+    assert rms(out) > 0.15
+    let beats = ok(warping.warp(inp, rate, "beats", 6144, 0.0, false, Vec.new()))
+    assert beats.left.len() == 6144
+    let bz = zero_cross_rate(beats, rate)
+    assert absf(bz - 500.0) < 20.0
+    assert rms(beats) > 0.1
+}
+
+test "native-map-follows-knots" {
+    let rate = 48000u64
+    let inp = tone(4096, 500.0, rate)
+    let knots: Vec<clips.Knot> = Vec.new()
+    knots.push(clips.Knot { src: 0, dst: 0 })
+    knots.push(clips.Knot { src: 2048, dst: 2048 })
+    knots.push(clips.Knot { src: 4096, dst: 8192 })
+    let out = ok(warping.warp(inp, rate, "vocal", 8192, 0.0, true, knots))
+    assert out.left.len() == 8192
+    assert rms(out) > 0.1
+    let ramp_l: Vec<f32> = Vec.with_capacity(4096)
+    let ramp_r: Vec<f32> = Vec.with_capacity(4096)
+    for i in 0..4096 {
+        let v = (i.to_f64() / 4096.0).to_f32()
+        ramp_l.push(v)
+        ramp_r.push(v)
+    }
+    let ramp = signal.Block { left: ramp_l, right: ramp_r }
+    let rep = ok(warping.warp(ramp, rate, "repitch", 8192, 0.0, false, knots))
+    assert rep.left.len() == 8192
+    assert absf(rep.left[512].to_f64() - 0.125) < 0.03
+    assert absf(rep.left[2048].to_f64() - 0.5) < 0.03
+    assert absf(rep.left[6144].to_f64() - 0.8333333) < 0.03
+    assert absf(rep.left[7680].to_f64() - 0.9583333) < 0.03
+}
+
+test "native-clamps-extreme-pitch-and-formant" {
+    let rate = 48000u64
+    let inp = tone(1024, 300.0, rate)
+    let hi = ok(warping.warp(inp, rate, "vocal", 1024, 48.0, true, Vec.new()))
+    assert hi.left.len() == 1024
+    assert hi.left[100].to_f64().is_finite()
+    assert rms(hi) > 0.05
+    let poly = ok(warping.warp(inp, rate, "poly", 1024, 24.0, true, Vec.new()))
+    assert poly.left.len() == 1024
+    assert poly.left[100].to_f64().is_finite()
+}

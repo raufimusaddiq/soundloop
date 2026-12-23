@@ -1,0 +1,972 @@
+namespace mixgraph
+
+const NO_STAMP: u64 = 0xffff_ffff_ffff_ffff
+const VIA_OUTPUT: u8 = 0
+const VIA_SEND: u8 = 1
+const VIA_SIDECHAIN: u8 = 2
+
+priv struct Delay {
+    frames: u64,
+    wp: u64,
+    l: Vec<f32>,
+    r: Vec<f32>,
+}
+
+priv struct Lane {
+    parameter: u8,
+    normalized: bool,
+    curve: u8,
+    frames: Vec<f64>,
+    values: Vec<f64>,
+}
+
+priv struct Node {
+    id: str,
+    kind: str,
+    gain_db: f64,
+    pan: f64,
+    path_frames: u64,
+    silent: bool,
+    det_src: bool,
+    lane_ids: Vec<u64>,
+    input_seq: u64,
+    buf_seq: u64,
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    post_seq: u64,
+    post_l: Vec<f32>,
+    post_r: Vec<f32>,
+    det_seq: u64,
+    det_l: Vec<f32>,
+    det_r: Vec<f32>,
+}
+
+priv struct Edge {
+    from_idx: u64,
+    to_idx: u64,
+    via: u8,
+    tap_post_insert: bool,
+    gain_db: f64,
+    send_id: Option<str>,
+    device: Option<str>,
+    active: bool,
+    alignment_frames: u64,
+    delay: Delay,
+    send_lane_ids: Vec<u64>,
+    sc_seq: u64,
+    sc_l: Vec<f32>,
+    sc_r: Vec<f32>,
+}
+
+pub struct Mixer {
+    priv rate: u64,
+    priv timing: timing.Timing,
+    priv nodes: Vec<Node>,
+    priv edges: Vec<Edge>,
+    priv order: Vec<str>,
+    priv lanes: Vec<Lane>,
+    priv known_devices: Vec<str>,
+    priv frame: u64,
+    priv seq: u64,
+    priv block_frames: Option<u64>,
+    priv last_idx: u64,
+}
+
+priv fn zeros_f32(n: u64) -> Vec<f32> {
+    Vec.filled(n, 0.0f32)
+}
+
+priv fn copy_f32(src: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn check_block(block: signal.Block, what: str) -> Result<u64, str> {
+    let n = block.left.len()
+    if block.right.len() != n {
+        return .Err("${what}: left and right lengths differ")
+    }
+    if n == 0 {
+        return .Err("${what}: block is empty")
+    }
+    .Ok(n)
+}
+
+priv fn establish_block(mut m: Mixer, frames: u64) -> Result<(), str> {
+    if frames == 0 {
+        return .Err("frames must be greater than 0")
+    }
+    match m.block_frames {
+        .Some(n) => if n != frames { return .Err("block frames mismatch: expected ${n}, got ${frames}") },
+        .None => {},
+    }
+    m.block_frames = .Some(frames)
+    .Ok(())
+}
+
+priv fn dbv(value: f64) -> f64 {
+    std.f64.pow(10.0, value / 20.0)
+}
+
+priv fn pan_gains(pan: f64) -> (f64, f64) {
+    let p = if pan > 1.0 { 1.0 } else if pan < -1.0 { -1.0 } else { pan }
+    let l = if 1.0 - p > 1.0 { 1.0 } else { 1.0 - p }
+    let r = if 1.0 + p > 1.0 { 1.0 } else { 1.0 + p }
+    (l, r)
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+priv fn ms_to_frames(ms: f64, rate: u64) -> u64 {
+    let raw = js_round((ms * rate.to_f64()) / 1000.0)
+    if raw <= 0.0 { 0 } else { raw.to_u64() }
+}
+
+priv fn delay_new(frames: u64) -> Delay {
+    Delay { frames: frames, wp: 0, l: zeros_f32(frames), r: zeros_f32(frames) }
+}
+
+priv fn delay_step(mut d: Delay, x: f64, y: f64) -> (f64, f64) {
+    if d.frames == 0 {
+        return (x, y)
+    }
+    let ol = d.l[d.wp].to_f64()
+    let or = d.r[d.wp].to_f64()
+    d.l[d.wp] = x.to_f32()
+    d.r[d.wp] = y.to_f32()
+    d.wp = (d.wp + 1) % d.frames
+    (ol, or)
+}
+
+priv fn lane_eval(lane: Lane, frame: f64) -> Option<f64> {
+    let n = lane.frames.len()
+    if n == 0 { return .None }
+    if frame < lane.frames[0] { return .None }
+    if frame >= lane.frames[n - 1] { return .Some(lane.values[n - 1]) }
+    let k: u64 = 0
+    while k + 1 < n && frame >= lane.frames[k + 1] {
+        k += 1
+    }
+    if lane.curve == 1 {
+        return .Some(lane.values[k])
+    }
+    let fa = lane.frames[k]
+    let fb = lane.frames[k + 1]
+    let t = if fb > fa { (frame - fa) / (fb - fa) } else { 1.0 }
+    let u = if lane.curve == 3 {
+        t * t * (3.0 - 2.0 * t)
+    } else if lane.curve == 4 {
+        (std.f64.exp(4.0 * t) - 1.0) / (std.f64.exp(4.0) - 1.0)
+    } else if lane.curve == 5 {
+        std.f64.log1p(15.0 * t) / std.f64.ln(16.0)
+    } else {
+        t
+    }
+    let va = lane.values[k]
+    let vb = lane.values[k + 1]
+    .Some(va + (vb - va) * u)
+}
+
+priv fn map_lane(lane: Lane, raw: f64) -> f64 {
+    if !lane.normalized {
+        return raw
+    }
+    if lane.parameter == 1 {
+        -1.0 + raw * 2.0
+    } else {
+        -96.0 + raw * 120.0
+    }
+}
+
+priv fn node_fader(m: Mixer, idx: u64, frame: f64) -> (f64, f64) {
+    let gain_db = m.nodes[idx].gain_db
+    let pan = m.nodes[idx].pan
+    let count = m.nodes[idx].lane_ids.len()
+    for i in 0..count {
+        let lid = m.nodes[idx].lane_ids[i]
+        match lane_eval(m.lanes[lid], frame) {
+            .Some(v) => {
+                let mapped = map_lane(m.lanes[lid], v)
+                if m.lanes[lid].parameter == 0 {
+                    gain_db = mapped
+                } else if m.lanes[lid].parameter == 1 {
+                    pan = mapped
+                }
+            },
+            .None => {},
+        }
+    }
+    let f = dbv(gain_db)
+    let (pl, pr) = pan_gains(pan)
+    (f * pl, f * pr)
+}
+
+priv fn find_node(m: Mixer, id: str) -> Option<u64> {
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_edge(mut m: Mixer, id: str) -> Result<u64, str> {
+    match find_node(m, id) {
+        .Some(i) => .Ok(i),
+        .None => .Err("unknown node: ${id}"),
+    }
+}
+
+priv fn vec_has(xs: Vec<str>, s: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == s { return true }
+    }
+    false
+}
+
+priv fn add_known(mut xs: Vec<str>, s: str) {
+    if !vec_has(xs, s) {
+        xs.push(s.clone())
+    }
+}
+
+priv fn get_str_opt(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn req_str(v: view std.json.Value, key: str, where: str) -> Result<str, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err("${where}: ${key} must be a string"),
+        },
+        .None => .Err("${where}: missing ${key}"),
+    }
+}
+
+priv fn opt_number(v: view std.json.Value, key: str, where: str) -> Result<Option<f64>, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => if std.f64.is_finite(n) { .Ok(.Some(n)) } else { .Err("${where}: ${key} must be finite") },
+            .None => .Err("${where}: ${key} must be a number"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn opt_bool(v: view std.json.Value, key: str, where: str) -> Result<bool, str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_bool() {
+            .Some(b) => .Ok(b),
+            .None => .Err("${where}: ${key} must be a boolean"),
+        },
+        .None => .Ok(false),
+    }
+}
+
+priv fn index_of_str(xs: Vec<str>, s: str) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == s { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_node(item: view std.json.Value, idx: u64, rate: u64) -> Result<Node, str> {
+    let where = "graph.nodes[${idx}]"
+    let id = req_str(item, "id", where)?
+    if id.is_empty() {
+        return .Err("${where}: id must not be empty")
+    }
+    let kind = req_str(item, "kind", where)?
+    if kind != "track" && kind != "bus" && kind != "return" && kind != "premaster" && kind != "master" {
+        return .Err("node ${id}: unsupported kind ${kind}")
+    }
+    let gain_db = opt_number(item, "gainDb", where)? ?? 0.0
+    let pan = opt_number(item, "pan", where)? ?? 0.0
+    let path_ms = opt_number(item, "pathMs", where)? ?? 0.0
+    if path_ms < 0.0 {
+        return .Err("node ${id}: pathMs must not be negative")
+    }
+    let silent = opt_bool(item, "silent", where)?
+    let _live = opt_bool(item, "live", where)?
+    .Ok(Node {
+        id: id,
+        kind: kind,
+        gain_db: gain_db,
+        pan: pan,
+        path_frames: ms_to_frames(path_ms, rate),
+        silent: silent,
+        det_src: false,
+        lane_ids: Vec.new<u64>(),
+        input_seq: NO_STAMP,
+        buf_seq: NO_STAMP,
+        buf_l: Vec.new<f32>(),
+        buf_r: Vec.new<f32>(),
+        post_seq: NO_STAMP,
+        post_l: Vec.new<f32>(),
+        post_r: Vec.new<f32>(),
+        det_seq: NO_STAMP,
+        det_l: Vec.new<f32>(),
+        det_r: Vec.new<f32>(),
+    })
+}
+
+priv fn parse_edge(item: view std.json.Value, idx: u64, node_ids: Vec<str>, rate: u64) -> Result<Edge, str> {
+    let where = "graph.edges[${idx}]"
+    let from = req_str(item, "from", where)?
+    let to = req_str(item, "to", where)?
+    let via_text = req_str(item, "via", where)?
+    let via: u8 = if via_text == "output" {
+        VIA_OUTPUT
+    } else if via_text == "send" {
+        VIA_SEND
+    } else if via_text == "sidechain" {
+        VIA_SIDECHAIN
+    } else {
+        return .Err("${where}: unsupported via ${via_text}")
+    }
+    if from == to {
+        return .Err("${where}: self-loop on ${from}")
+    }
+    let from_idx: u64 = match index_of_str(node_ids, from) {
+        .Some(i) => i,
+        .None => return .Err("${where}: missing from node ${from}"),
+    }
+    let to_idx: u64 = match index_of_str(node_ids, to) {
+        .Some(i) => i,
+        .None => return .Err("${where}: missing to node ${to}"),
+    }
+    let tap_opt = get_str_opt(item, "tap")
+    let tap_post_insert = match tap_opt {
+        .Some(t) => {
+            if t == "postInsert" {
+                true
+            } else if t == "postFader" {
+                false
+            } else {
+                return .Err("${where}: unsupported tap ${t}")
+            }
+        },
+        .None => {
+            if via == VIA_SIDECHAIN {
+                return .Err("${where}: sidechain edge requires tap")
+            }
+            false
+        },
+    }
+    let gain_db = opt_number(item, "gainDb", where)? ?? 0.0
+    let alignment_ms = opt_number(item, "alignmentMs", where)? ?? 0.0
+    if alignment_ms < 0.0 {
+        return .Err("${where}: alignmentMs must not be negative")
+    }
+    let active = opt_bool(item, "active", where)?
+    let send_id = get_str_opt(item, "sendId")
+    let device: Option<str> = if via == VIA_SIDECHAIN {
+        match get_str_opt(item, "device") {
+            .Some(d) => {
+                if d.is_empty() { return .Err("${where}: sidechain device must not be empty") }
+                .Some(d)
+            },
+            .None => return .Err("${where}: sidechain edge requires device"),
+        }
+    } else {
+        .None
+    }
+    let af = ms_to_frames(alignment_ms, rate)
+    .Ok(Edge {
+        from_idx: from_idx,
+        to_idx: to_idx,
+        via: via,
+        tap_post_insert: tap_post_insert,
+        gain_db: gain_db,
+        send_id: send_id,
+        device: device,
+        active: active,
+        alignment_frames: af,
+        delay: delay_new(af),
+        send_lane_ids: Vec.new<u64>(),
+        sc_seq: NO_STAMP,
+        sc_l: Vec.new<f32>(),
+        sc_r: Vec.new<f32>(),
+    })
+}
+
+priv fn parse_lane_value(item: view std.json.Value, ai: u64, parameter: u8, tm: timing.Timing, rate: u64) -> Result<Lane, str> {
+    let where = "score.automation[${ai}]"
+    let unit = match get_str_opt(item, "unit") {
+        .Some(u) => u,
+        .None => "",
+    }
+    let normalized = unit == "normalized"
+    let curve_text = match get_str_opt(item, "curve") {
+        .Some(c) => c,
+        .None => "linear",
+    }
+    let curve: u8 = if curve_text == "step" || curve_text == "hold" {
+        1
+    } else if curve_text == "scurve" {
+        3
+    } else if curve_text == "exp" {
+        4
+    } else if curve_text == "log" {
+        5
+    } else {
+        0
+    }
+    let frames: Vec<f64> = Vec.new<f64>()
+    let values: Vec<f64> = Vec.new<f64>()
+    match item.get_view("points") {
+        .Some(pv) => match pv {
+            .List { items } => {
+                for pi in 0..items.len() {
+                    let p = items.slice(pi, pi + 1)[0]
+                    let tick_f = match p.get_view("tick") {
+                        .Some(t) => match t.as_f64() {
+                            .Some(v) => v,
+                            .None => return .Err("${where}.points[${pi}]: tick must be a number"),
+                        },
+                        .None => return .Err("${where}.points[${pi}]: missing tick"),
+                    }
+                    if !std.f64.is_finite(tick_f) || tick_f < 0.0 || tick_f > timing.MAX_TICK.to_f64() || tick_f != std.f64.floor(tick_f) {
+                        return .Err("${where}.points[${pi}]: tick must be an integer in 0..268435455")
+                    }
+                    let value = match p.get_view("value") {
+                        .Some(vv) => match vv.as_f64() {
+                            .Some(v) => v,
+                            .None => return .Err("${where}.points[${pi}]: value must be a number"),
+                        },
+                        .None => return .Err("${where}.points[${pi}]: missing value"),
+                    }
+                    if !std.f64.is_finite(value) {
+                        return .Err("${where}.points[${pi}]: value must be finite")
+                    }
+                    let frame = timing.frame_at(tm, tick_f.to_u64(), rate)
+                    frames.push(frame.to_f64())
+                    values.push(value)
+                }
+            },
+            _ => return .Err("${where}: points must be a list"),
+        },
+        .None => return .Err("${where}: missing points"),
+    }
+    .Ok(Lane {
+        parameter: parameter,
+        normalized: normalized,
+        curve: curve,
+        frames: frames,
+        values: values,
+    })
+}
+
+priv fn find_node_nodes(nodes: Vec<Node>, id: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn prepare(graph: std.json.Value, score: std.json.Value, rate: u64) -> Result<Mixer, str> {
+    if rate < timing.MIN_RATE || rate > timing.MAX_RATE {
+        return .Err("sampleRate must be an integer in 1..384000")
+    }
+    let tm = timing.parse(score)?
+    let nodes: Vec<Node> = Vec.new<Node>()
+    match graph.get_view("nodes") {
+        .Some(nv) => match nv {
+            .List { items } => {
+                if items.len() == 0 {
+                    return .Err("graph.nodes must not be empty")
+                }
+                for ni in 0..items.len() {
+                    let item = items.slice(ni, ni + 1)[0]
+                    let node = parse_node(item, ni, rate)?
+                    if find_node_nodes(nodes, node.id) is .Some(_) {
+                        return .Err("duplicate node: ${node.id}")
+                    }
+                    nodes.push(node)
+                }
+            },
+            _ => return .Err("graph.nodes must be a list"),
+        },
+        .None => return .Err("graph: missing nodes"),
+    }
+    let node_ids: Vec<str> = Vec.new<str>()
+    for i in 0..nodes.len() {
+        node_ids.push(nodes[i].id.clone())
+    }
+    let known_devices: Vec<str> = Vec.new<str>()
+    for ni in 0..nodes.len() {
+        let item = match graph.get_view("nodes") {
+            .Some(nv) => match nv {
+                .List { items } => items.slice(ni, ni + 1)[0],
+                _ => return .Err("graph.nodes must be a list"),
+            },
+            .None => return .Err("graph: missing nodes"),
+        }
+        match item.get_view("inserts") {
+            .Some(iv) => match iv {
+                .List { items } => {
+                    for ii in 0..items.len() {
+                        let ins = items.slice(ii, ii + 1)[0]
+                        match get_str_opt(ins, "id") {
+                            .Some(id) => add_known(mut known_devices, id),
+                            .None => {},
+                        }
+                    }
+                },
+                _ => return .Err("node ${nodes[ni].id}: inserts must be a list"),
+            },
+            .None => {},
+        }
+    }
+    match score.get_view("devices") {
+        .Some(dv) => match dv {
+            .List { items } => {
+                for di in 0..items.len() {
+                    let d = items.slice(di, di + 1)[0]
+                    match get_str_opt(d, "id") {
+                        .Some(id) => add_known(mut known_devices, id),
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let edges: Vec<Edge> = Vec.new<Edge>()
+    match graph.get_view("edges") {
+        .Some(ev) => match ev {
+            .List { items } => {
+                for ei in 0..items.len() {
+                    let item = items.slice(ei, ei + 1)[0]
+                    let edge = parse_edge(item, ei, node_ids, rate)?
+                    if edge.via == VIA_SIDECHAIN {
+                        match edge.device {
+                            .Some(d) => {
+                                add_known(mut known_devices, d)
+                                for k in 0..edges.len() {
+                                    if edges[k].via == VIA_SIDECHAIN {
+                                        match edges[k].device {
+                                            .Some(existing) => if existing == d {
+                                                return .Err("duplicate sidechain device: ${d}")
+                                            },
+                                            .None => {},
+                                        }
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    edges.push(edge)
+                }
+            },
+            _ => return .Err("graph.edges must be a list"),
+        },
+        .None => return .Err("graph: missing edges"),
+    }
+    let order: Vec<str> = Vec.new<str>()
+    match graph.get_view("order") {
+        .Some(ov) => match ov {
+            .List { items } => {
+                for oi in 0..items.len() {
+                    let item = items.slice(oi, oi + 1)[0]
+                    match item.as_str() {
+                        .Some(s) => order.push(s),
+                        .None => return .Err("graph.order[${oi}] must be a string"),
+                    }
+                }
+            },
+            _ => return .Err("graph.order must be a list"),
+        },
+        .None => return .Err("graph: missing order"),
+    }
+    if order.len() != nodes.len() {
+        return .Err("graph.order must contain every node exactly once")
+    }
+    let seen: Vec<str> = Vec.new<str>()
+    for oi in 0..order.len() {
+        if !vec_has(node_ids, order[oi]) {
+            return .Err("graph.order: unknown node ${order[oi]}")
+        }
+        if vec_has(seen, order[oi]) {
+            return .Err("graph.order: duplicate node ${order[oi]}")
+        }
+        seen.push(order[oi].clone())
+    }
+    let last_idx = match index_of_str(node_ids, order[order.len() - 1]) {
+        .Some(i) => i,
+        .None => 0,
+    }
+    let lanes: Vec<Lane> = Vec.new<Lane>()
+    match score.get_view("automation") {
+        .Some(av) => match av {
+            .List { items } => {
+                for ai in 0..items.len() {
+                    let item = items.slice(ai, ai + 1)[0]
+                    let target = match item.get_view("target") {
+                        .Some(t) => t,
+                        .None => continue,
+                    }
+                    let kind = match get_str_opt(target, "kind") { .Some(s) => s, .None => continue }
+                    let id = match get_str_opt(target, "id") { .Some(s) => s, .None => continue }
+                    let parameter = match get_str_opt(target, "parameter") { .Some(s) => s, .None => continue }
+                    let node_match: Option<u64> = .None
+                    let is_send = false
+                    if kind == "track" || kind == "bus" || kind == "return" {
+                        if parameter != "gainDb" && parameter != "pan" { continue }
+                        for ni in 0..nodes.len() {
+                            if nodes[ni].kind == kind && nodes[ni].id == id {
+                                node_match = .Some(ni)
+                                break
+                            }
+                        }
+                        if node_match is .None { continue }
+                    } else if kind == "send" {
+                        if parameter != "gainDb" { continue }
+                        let found = false
+                        for ei in 0..edges.len() {
+                            if edges[ei].via == VIA_SEND {
+                                match edges[ei].send_id {
+                                    .Some(sid) => if sid == id { found = true },
+                                    .None => {},
+                                }
+                            }
+                        }
+                        if !found { continue }
+                        is_send = true
+                    } else {
+                        continue
+                    }
+                    let lane_param: u8 = if parameter == "pan" { 1u8 } else { 0u8 }
+                    let lane = parse_lane_value(item, ai, lane_param, tm, rate)?
+                    let lid = lanes.len()
+                    lanes.push(lane)
+                    if is_send {
+                        for ei in 0..edges.len() {
+                            if edges[ei].via == VIA_SEND {
+                                match edges[ei].send_id {
+                                    .Some(sid) => if sid == id { edges[ei].send_lane_ids.push(lid) },
+                                    .None => {},
+                                }
+                            }
+                        }
+                    } else {
+                        match node_match {
+                            .Some(ni) => nodes[ni].lane_ids.push(lid),
+                            .None => {},
+                        }
+                    }
+                }
+            },
+            _ => return .Err("score.automation must be a list"),
+        },
+        .None => {},
+    }
+    for ni in 0..nodes.len() {
+        if !nodes[ni].silent { continue }
+        for ei in 0..edges.len() {
+            if edges[ei].via == VIA_SIDECHAIN && edges[ei].active && edges[ei].from_idx == ni {
+                nodes[ni].det_src = true
+            }
+        }
+    }
+    .Ok(Mixer {
+        rate: rate,
+        timing: tm,
+        nodes: nodes,
+        edges: edges,
+        order: order,
+        lanes: lanes,
+        known_devices: known_devices,
+        frame: 0,
+        seq: 0,
+        block_frames: .None,
+        last_idx: last_idx,
+    })
+}
+
+pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> {
+    let idx = match find_node(m, node) {
+        .Some(i) => i,
+        .None => return .Err("unknown node: ${node}"),
+    }
+    if m.nodes[idx].input_seq == m.seq {
+        return .Err("node ${node} input already gathered for this block")
+    }
+    establish_block(mut m, frames)?
+    for ei in 0..m.edges.len() {
+        if m.edges[ei].via == VIA_SIDECHAIN || !m.edges[ei].active || m.edges[ei].to_idx != idx {
+            continue
+        }
+        let src_idx = m.edges[ei].from_idx
+        let has_src = if m.edges[ei].tap_post_insert {
+            m.nodes[src_idx].buf_seq == m.seq
+        } else {
+            m.nodes[src_idx].post_seq == m.seq
+        }
+        if !has_src {
+            return .Err("node ${m.nodes[src_idx].id} has not been posted for this block")
+        }
+    }
+    let left = zeros_f32(frames)
+    let right = zeros_f32(frames)
+    for ei in 0..m.edges.len() {
+        if m.edges[ei].via == VIA_SIDECHAIN || !m.edges[ei].active || m.edges[ei].to_idx != idx {
+            continue
+        }
+        let src_idx = m.edges[ei].from_idx
+        let post_insert = m.edges[ei].tap_post_insert
+        let src_path = m.nodes[src_idx].path_frames
+        let base_gain = m.edges[ei].gain_db
+        let lane_count = m.edges[ei].send_lane_ids.len()
+        for i in 0..frames {
+            let gain_db = base_gain
+            if lane_count > 0 {
+                let probe = m.frame.to_f64() + i.to_f64() - src_path.to_f64()
+                for li in 0..lane_count {
+                    let lid = m.edges[ei].send_lane_ids[li]
+                    match lane_eval(m.lanes[lid], probe) {
+                        .Some(v) => gain_db = map_lane(m.lanes[lid], v),
+                        .None => {},
+                    }
+                }
+            }
+            let gain = dbv(gain_db)
+            let sx = if post_insert { m.nodes[src_idx].buf_l[i] } else { m.nodes[src_idx].post_l[i] }.to_f64()
+            let sy = if post_insert { m.nodes[src_idx].buf_r[i] } else { m.nodes[src_idx].post_r[i] }.to_f64()
+            let x = sx * gain
+            let y = sy * gain
+            let (dx, dy) = delay_step(mut m.edges[ei].delay, x, y)
+            left[i] = (left[i].to_f64() + dx).to_f32()
+            right[i] = (right[i].to_f64() + dy).to_f32()
+        }
+    }
+    m.nodes[idx].input_seq = m.seq
+    .Ok(signal.Block { left: left, right: right })
+}
+
+pub fn post(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
+    let idx = match find_node(m, node) {
+        .Some(i) => i,
+        .None => return .Err("unknown node: ${node}"),
+    }
+    let n = check_block(block, "post")?
+    establish_block(mut m, n)?
+    if m.nodes[idx].post_seq == m.seq {
+        return .Err("node ${node} already posted for this block")
+    }
+    if m.nodes[idx].det_src && m.nodes[idx].det_seq != m.seq {
+        m.nodes[idx].det_l = copy_f32(block.left)
+        m.nodes[idx].det_r = copy_f32(block.right)
+        m.nodes[idx].det_seq = m.seq
+    }
+    let path_frames = m.nodes[idx].path_frames
+    let lane_count = m.nodes[idx].lane_ids.len()
+    let post_l: Vec<f32> = Vec.with_capacity(n)
+    let post_r: Vec<f32> = Vec.with_capacity(n)
+    if lane_count == 0 {
+        let (fl, fr) = node_fader(m, idx, 0.0)
+        for i in 0..n {
+            post_l.push((block.left[i].to_f64() * fl).to_f32())
+            post_r.push((block.right[i].to_f64() * fr).to_f32())
+        }
+    } else {
+        for i in 0..n {
+            let probe = m.frame.to_f64() + i.to_f64() - path_frames.to_f64()
+            let (fl, fr) = node_fader(m, idx, probe)
+            post_l.push((block.left[i].to_f64() * fl).to_f32())
+            post_r.push((block.right[i].to_f64() * fr).to_f32())
+        }
+    }
+    m.nodes[idx].buf_l = copy_f32(block.left)
+    m.nodes[idx].buf_r = copy_f32(block.right)
+    m.nodes[idx].buf_seq = m.seq
+    m.nodes[idx].post_l = post_l
+    m.nodes[idx].post_r = post_r
+    m.nodes[idx].post_seq = m.seq
+    if idx == m.last_idx {
+        m.frame += n
+        m.seq += 1
+        m.block_frames = .None
+    }
+    .Ok(())
+}
+
+pub fn detector(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
+    let idx = match find_node(m, node) {
+        .Some(i) => i,
+        .None => return .Err("unknown node: ${node}"),
+    }
+    let n = check_block(block, "detector")?
+    establish_block(mut m, n)?
+    if !m.nodes[idx].det_src {
+        return .Err("node ${node} is not a detector source")
+    }
+    m.nodes[idx].det_l = copy_f32(block.left)
+    m.nodes[idx].det_r = copy_f32(block.right)
+    m.nodes[idx].det_seq = m.seq
+    .Ok(())
+}
+
+pub fn sidechain(mut m: Mixer, device: str, frames: u64) -> Result<Option<signal.Block>, str> {
+    if !vec_has(m.known_devices, device) {
+        return .Err("unknown device: ${device}")
+    }
+    establish_block(mut m, frames)?
+    let edge_idx: u64 = NO_STAMP
+    for ei in 0..m.edges.len() {
+        if m.edges[ei].via == VIA_SIDECHAIN {
+            match m.edges[ei].device {
+                .Some(d) => if d == device { edge_idx = ei },
+                .None => {},
+            }
+        }
+    }
+    if edge_idx == NO_STAMP {
+        return .Ok(.None)
+    }
+    if m.edges[edge_idx].sc_seq == m.seq {
+        let cached = signal.Block {
+            left: copy_f32(m.edges[edge_idx].sc_l),
+            right: copy_f32(m.edges[edge_idx].sc_r),
+        }
+        return .Ok(.Some(cached))
+    }
+    if !m.edges[edge_idx].active {
+        let out_l = zeros_f32(frames)
+        let out_r = zeros_f32(frames)
+        let ret = signal.Block { left: copy_f32(out_l), right: copy_f32(out_r) }
+        m.edges[edge_idx].sc_l = out_l
+        m.edges[edge_idx].sc_r = out_r
+        m.edges[edge_idx].sc_seq = m.seq
+        return .Ok(.Some(ret))
+    }
+    let key_idx = m.edges[edge_idx].from_idx
+    let post_insert = m.edges[edge_idx].tap_post_insert
+    let key_det = m.nodes[key_idx].det_src
+    let base_l: Vec<f32> = Vec.with_capacity(frames)
+    let base_r: Vec<f32> = Vec.with_capacity(frames)
+    if key_det {
+        if m.nodes[key_idx].det_seq != m.seq {
+            return .Err("node ${m.nodes[key_idx].id} detector input missing for this block")
+        }
+        if post_insert {
+            for i in 0..frames {
+                base_l.push(m.nodes[key_idx].det_l[i])
+                base_r.push(m.nodes[key_idx].det_r[i])
+            }
+        } else {
+            let key_path = m.nodes[key_idx].path_frames
+            for i in 0..frames {
+                let probe = m.frame.to_f64() + i.to_f64() - key_path.to_f64()
+                let (fl, fr) = node_fader(m, key_idx, probe)
+                base_l.push((m.nodes[key_idx].det_l[i].to_f64() * fl).to_f32())
+                base_r.push((m.nodes[key_idx].det_r[i].to_f64() * fr).to_f32())
+            }
+        }
+    } else if post_insert {
+        if m.nodes[key_idx].buf_seq != m.seq {
+            return .Err("node ${m.nodes[key_idx].id} has not been posted for this block")
+        }
+        for i in 0..frames {
+            base_l.push(m.nodes[key_idx].buf_l[i])
+            base_r.push(m.nodes[key_idx].buf_r[i])
+        }
+    } else {
+        if m.nodes[key_idx].post_seq != m.seq {
+            return .Err("node ${m.nodes[key_idx].id} has not been posted for this block")
+        }
+        for i in 0..frames {
+            base_l.push(m.nodes[key_idx].post_l[i])
+            base_r.push(m.nodes[key_idx].post_r[i])
+        }
+    }
+    let out_l: Vec<f32> = Vec.with_capacity(frames)
+    let out_r: Vec<f32> = Vec.with_capacity(frames)
+    if m.edges[edge_idx].alignment_frames > 0 {
+        for i in 0..frames {
+            let (ox, oy) = delay_step(mut m.edges[edge_idx].delay, base_l[i].to_f64(), base_r[i].to_f64())
+            out_l.push(ox.to_f32())
+            out_r.push(oy.to_f32())
+        }
+    } else {
+        for i in 0..frames {
+            out_l.push(base_l[i])
+            out_r.push(base_r[i])
+        }
+    }
+    let ret = signal.Block { left: copy_f32(out_l), right: copy_f32(out_r) }
+    m.edges[edge_idx].sc_l = out_l
+    m.edges[edge_idx].sc_r = out_r
+    m.edges[edge_idx].sc_seq = m.seq
+    .Ok(.Some(ret))
+}
+
+priv fn valid_stamp(m: Mixer, stamp: u64) -> bool {
+    if stamp == m.seq {
+        return true
+    }
+    if stamp == NO_STAMP {
+        return false
+    }
+    match m.block_frames {
+        .None => m.seq > 0 && stamp == m.seq - 1,
+        .Some(_) => false,
+    }
+}
+
+pub fn output(m: Mixer, node: str) -> Result<signal.Block, str> {
+    let idx = match find_node(m, node) {
+        .Some(i) => i,
+        .None => return .Err("unknown node: ${node}"),
+    }
+    if !valid_stamp(m, m.nodes[idx].post_seq) {
+        return .Err("node ${node} has not been posted for this block")
+    }
+    .Ok(signal.Block { left: copy_f32(m.nodes[idx].post_l), right: copy_f32(m.nodes[idx].post_r) })
+}
+
+pub fn post_insert(m: Mixer, node: str) -> Result<signal.Block, str> {
+    let idx = match find_node(m, node) {
+        .Some(i) => i,
+        .None => return .Err("unknown node: ${node}"),
+    }
+    if !valid_stamp(m, m.nodes[idx].buf_seq) {
+        return .Err("node ${node} has not been posted for this block")
+    }
+    .Ok(signal.Block { left: copy_f32(m.nodes[idx].buf_l), right: copy_f32(m.nodes[idx].buf_r) })
+}
+
+pub fn position(m: Mixer) -> u64 {
+    m.frame
+}
+
+pub fn rate(m: Mixer) -> u64 {
+    m.rate
+}
+
+pub fn nodes(m: Mixer) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(m.nodes.len())
+    for i in 0..m.nodes.len() {
+        out.push(m.nodes[i].id.clone())
+    }
+    out
+}
+
+pub fn order(m: Mixer) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(m.order.len())
+    for i in 0..m.order.len() {
+        out.push(m.order[i].clone())
+    }
+    out
+}
