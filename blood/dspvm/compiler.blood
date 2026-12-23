@@ -1,0 +1,1134 @@
+namespace dspvm
+
+priv const MATH_FUNCS: [str; 15] = ["sin", "cos", "tan", "tanh", "exp", "log", "pow", "sqrt", "abs", "sign", "floor", "ceil", "round", "min", "max"]
+priv const BUILTINS: [str; 14] = ["fract", "clamp", "saw", "square", "tri", "noise", "whiteNoise", "adsr", "expAdsr", "pinkNoise", "readDelay", "writeDelay", "readTable", "readTable2D"]
+priv const PI: f64 = 3.141592653589793
+priv const MODEL_RESONATE: u64 = 0
+priv const MODEL_WAVEGUIDE: u64 = 1
+priv const MODEL_SVF: u64 = 2
+priv const MODEL_LADDER: u64 = 3
+priv const MODEL_COUPLED_BODY: u64 = 4
+priv const MODEL_REFLECT: u64 = 5
+priv const BUILTIN_TABLE_NAMES: [str; 3] = ["analog_morph", "vocal_formant", "glass_bell"]
+priv const MODEL_LIBRARY_SOURCE: str = r####"
+function contactForce(compression,speed,stiffness,loss) {
+  const x=Math.max(0,compression)
+  return Math.max(0,stiffness)*x*Math.sqrt(x)*Math.max(0,1+Math.max(0,loss)*speed)
+}
+function frictionMemory(previous,slipSpeed,travel,sr) {
+  const target=slipSpeed<0?-1:1
+  const retained=Math.exp(-Math.abs(slipSpeed)/(Math.max(0.00000001,travel)*sr))
+  return target+(clamp(previous,-1,1)-target)*retained
+}
+function bridgeVelocity(inA,inB,impedanceA,impedanceB) {
+  const a=Math.max(0.000001,impedanceA)
+  const b=Math.max(0.000001,impedanceB)
+  return 2*(a*inA+b*inB)/(a+b)
+}
+function disperse(input,previousInput,previousOutput,coefficient) {
+  const k=clamp(coefficient,-0.999,0.999)
+  return previousInput+k*(input-previousOutput)
+}
+function stiffPartial(hz,partial,stiffness) {
+  const b=Math.max(0,stiffness)
+  return hz*partial*Math.sqrt((1+b*partial*partial)/(1+b))
+}
+function tune(hz,cents) { return hz*Math.pow(2,cents/1200) }
+function bowForce(relativeSpeed,pressure,grip) {
+  const u=relativeSpeed*Math.max(0,grip)
+  return Math.max(0,pressure)*2*u/(1+u*u)
+}
+function reedFlow(delta,opening,stiffness) {
+  const gap=clamp(opening-delta/Math.max(0.0001,stiffness),0,1)
+  return gap*(delta<0?-1:1)*Math.sqrt(Math.abs(delta))
+}
+function lipFlow(delta,aperture) {
+  return clamp(aperture,0,1)*(delta<0?-1:1)*Math.sqrt(Math.abs(delta))
+}
+function slew(previous,target,riseS,fallS,sr) {
+  const seconds=target>previous?riseS:fallS
+  if(seconds<=0) return target
+  return previous+(target-previous)*(1-Math.exp(-1/(seconds*sr)))
+}
+function dcBlock(input,previousInput,previousOutput,hz,sr) {
+  const r=Math.exp(-2*Math.PI*clamp(hz/sr,0.000001,0.49))
+  return (1+r)*0.5*(input-previousInput)+r*previousOutput
+}
+function panL(position) { return Math.cos((clamp(position,-1,1)+1)*Math.PI/4) }
+function panR(position) { return Math.sin((clamp(position,-1,1)+1)*Math.PI/4) }
+"####
+priv fn model_id(name: str) -> Option<u64> {
+    if name == "resonate" { return .Some(MODEL_RESONATE) }
+    if name == "waveguide" { return .Some(MODEL_WAVEGUIDE) }
+    if name == "svf" { return .Some(MODEL_SVF) }
+    if name == "ladder" { return .Some(MODEL_LADDER) }
+    if name == "coupledBody" { return .Some(MODEL_COUPLED_BODY) }
+    if name == "reflect" { return .Some(MODEL_REFLECT) }
+    .None
+}
+priv fn model_arity(name: str) -> u64 {
+    if name == "coupledBody" { return 8 }
+    if name == "reflect" { return 3 }
+    if name == "resonate" { return 4 }
+    5
+}
+priv fn model_min_delay(name: str) -> u64 {
+    if name == "coupledBody" { return 5 }
+    if name == "waveguide" { return 4 }
+    if name == "reflect" { return 2 }
+    if name == "ladder" { return 5 }
+    if name == "svf" { return 4 }
+    3
+}
+priv fn builtin_table_frames(name: str) -> u64 {
+    if name == "analog_morph" { return 16 }
+    if name == "vocal_formant" { return 8 }
+    if name == "glass_bell" { return 8 }
+    0
+}
+priv fn is_lower_hex(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+priv struct TableRef {
+    kind: TableKind,
+    ref_text: str,
+    builtin_name: str,
+}
+priv fn parse_table_ref_text(text: str) -> Option<TableRef> {
+    if text.starts_with("builtin:") {
+        let name = text[8..].clone()
+        if builtin_table_frames(name) > 0 {
+            return .Some(TableRef { kind: TableKind.Builtin, ref_text: text.clone(), builtin_name: name })
+        }
+        return .None
+    }
+    if text.starts_with("asset:") {
+        let hash = text[6..].clone()
+        if hash.len() == 64 && is_lower_hex(hash) {
+            return .Some(TableRef { kind: TableKind.Asset, ref_text: "asset:${hash}", builtin_name: "" })
+        }
+        return .None
+    }
+    if text.len() == 64 && is_lower_hex(text) {
+        return .Some(TableRef { kind: TableKind.Asset, ref_text: "asset:${text}", builtin_name: "" })
+    }
+    .None
+}
+priv fn lerp_f(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+priv fn analog_shape(i: u64, h: u64) -> f64 {
+    let odd = h % 2 == 1
+    if i == 0 { return if h == 1 { 1.0 } else { 0.0 } }
+    if i == 1 {
+        if odd { return (if h % 4 == 1 { 1.0 } else { -1.0 }) * 8.0 / (PI * PI * h.to_f64() * h.to_f64()) }
+        return 0.0
+    }
+    if i == 2 { return 2.0 / (PI * h.to_f64()) * (if odd { 1.0 } else { -1.0 }) }
+    if odd { return 4.0 / (PI * h.to_f64()) }
+    0.0
+}
+priv fn vowel_freq(vi: u64, j: u64) -> f64 {
+    let vs: [f64; 15] = [800.0, 1150.0, 2900.0, 400.0, 1600.0, 2700.0, 270.0, 2140.0, 2950.0, 450.0, 800.0, 2830.0, 325.0, 700.0, 2700.0]
+    vs[vi * 3 + j]
+}
+priv fn fill_bank(name: str, k: u64, frames: u64, mut amps: Vec<f64>) {
+    if name == "analog_morph" {
+        let s = (k.to_f64() / (frames - 1).to_f64()) * 3.0
+        let seg_raw = std.f64.floor(s)
+        let seg: u64 = if seg_raw > 2.0 { 2 } else { seg_raw.to_u64() }
+        let t = s - seg.to_f64()
+        for h in 1..amps.len() {
+            amps[h] = lerp_f(analog_shape(seg, h), analog_shape(seg + 1, h), t)
+        }
+    } else if name == "vocal_formant" {
+        let s = (k.to_f64() / (frames - 1).to_f64()) * 4.0
+        let i_raw = std.f64.floor(s)
+        let vi: u64 = if i_raw > 3.0 { 3 } else { i_raw.to_u64() }
+        let t = s - vi.to_f64()
+        let gains: [f64; 3] = [1.0, 0.55, 0.25]
+        let bws: [f64; 3] = [90.0, 110.0, 160.0]
+        for h in 1..amps.len() {
+            let env: f64 = 0.0
+            for j in 0..3 {
+                let f = lerp_f(vowel_freq(vi, j), vowel_freq(vi + 1, j), t)
+                let z = (h.to_f64() * 110.0 - f) / bws[j]
+                env += gains[j] / (1.0 + z * z)
+            }
+            amps[h] = env / std.f64.pow(h.to_f64(), 0.7)
+        }
+    } else {
+        let decay = lerp_f(0.38, 0.05, k.to_f64() / (frames - 1).to_f64())
+        for h in 1..amps.len() {
+            let accent: f64 = if h == 4 || h == 7 || h == 11 || h == 16 { 1.8 } else { 1.0 }
+            amps[h] = accent * std.f64.exp(-(h.to_f64() * decay)) / std.f64.pow(h.to_f64(), 0.4)
+        }
+    }
+}
+priv fn synth_frame(amps: Vec<f64>, max_h: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(TABLE_FRAME_SAMPLES)
+    for n in 0..TABLE_FRAME_SAMPLES { out.push(0.0) }
+    let max_f = (max_h + 1).to_f64()
+    for h in 1..=max_h {
+        let hf = h.to_f64()
+        let a = amps[h] * std.f64.sin(PI * hf / max_f) / (PI * hf / max_f)
+        if a != 0.0 {
+            for n in 0..TABLE_FRAME_SAMPLES {
+                out[n] = out[n] + a * std.f64.sin(2.0 * PI * hf * n.to_f64() / TABLE_FRAME_SAMPLES.to_f64())
+            }
+        }
+    }
+    let sum: f64 = 0.0
+    let peak: f64 = 0.0
+    for n in 0..TABLE_FRAME_SAMPLES {
+        sum += out[n] * out[n]
+        let ab = std.f64.abs(out[n])
+        if ab > peak { peak = ab }
+    }
+    let g = std.f64.minimum(0.5 / std.f64.sqrt(sum / TABLE_FRAME_SAMPLES.to_f64()), 1.0 / peak)
+    for n in 0..TABLE_FRAME_SAMPLES { out[n] = out[n] * g }
+    out
+}
+priv fn build_builtin_data(bank: str) -> Vec<f64> {
+    let frames = builtin_table_frames(bank)
+    let max_h: u64 = if bank == "glass_bell" { 48 } else { 64 }
+    let data: Vec<f64> = Vec.with_capacity<f64>(frames * TABLE_FRAME_SAMPLES)
+    for k in 0..frames {
+        let amps: Vec<f64> = []
+        for h in 0..=max_h { amps.push(0.0) }
+        fill_bank(bank, k, frames, mut amps)
+        let frame = synth_frame(amps, max_h)
+        for n in 0..frame.len() { data.push(frame[n]) }
+    }
+    data
+}
+priv fn check_table_shape(name: str, length: u64, frames: u64) fails { Error } {
+    if frames < 1 || frames > MAX_TABLE_FRAMES {
+        fail mk_err(ErrorKind.Unsupported, 1, 1, "table \"${name}\" frames must be an integer in 1..${MAX_TABLE_FRAMES}")
+    }
+    if length > MAX_TABLE_SAMPLES {
+        fail mk_err(ErrorKind.Unsupported, 1, 1, "table \"${name}\" has ${length} samples, limit is ${MAX_TABLE_SAMPLES}")
+    }
+    if length % frames != 0 || length / frames < 2 {
+        let fw = if frames == 1 { "frame" } else { "frames" }
+        fail mk_err(ErrorKind.Unsupported, 1, 1, "table \"${name}\" ${length} samples do not split into ${frames} ${fw} of at least 2")
+    }
+}
+
+priv struct FnDecl {
+    name: str,
+    params: Vec<str>,
+    body: std.json.Value,
+    is_entry: bool,
+}
+
+priv struct PropEntry {
+    key: str,
+    key_node: std.json.Value,
+    value: std.json.Value,
+}
+
+priv fn mk_err(kind: ErrorKind, line: u64, col: u64, message: str) -> Error {
+    Error { kind: kind, line: line, col: col, message: message.clone() }
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    try { std.json.Value.get(v, key)? } catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+priv fn jat(v: std.json.Value, i: u64) -> std.json.Value {
+    try { std.json.Value.at(v, i)? } catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+priv fn jtype(v: std.json.Value) -> str {
+    match jget(v, "type") {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    match jget(v, key) {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    match jget(v, key) {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn jnum(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 },
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+priv fn jlist_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0,
+    }
+}
+
+priv fn jloc_line(v: std.json.Value) -> u64 {
+    let start = jget(jget(v, "loc"), "start")
+    match jget(start, "line") {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 1 },
+        _ => 1,
+    }
+}
+
+priv fn jloc_col(v: std.json.Value) -> u64 {
+    let start = jget(jget(v, "loc"), "start")
+    match jget(start, "column") {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() + 1 } catch { std.Malformed { .. } => 1 },
+        _ => 1,
+    }
+}
+
+priv fn node_err(node: std.json.Value, kind: ErrorKind, message: str) -> Error {
+    mk_err(kind, jloc_line(node), jloc_col(node), message)
+}
+
+priv fn ident_ok(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || (i > 0 && c >= '0' && c <= '9')
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_str(xs: Vec<str>, key: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == key { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn json_child_nodes(node: std.json.Value, mut out: Vec<std.json.Value>) {
+    match node {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items.get(i).clone()) }
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) != "loc" { out.push(values.get(i).clone()) }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+    }
+}
+
+priv fn parse_line_col(text: str) -> (u64, u64, str) {
+    let colon = text.find(":") ?? 0
+    if colon == 0 || colon + 1 >= text.len() { return (1, 1, text.clone()) }
+    let rest = text[colon + 1..].clone()
+    let sp = rest.find(" ") ?? rest.len()
+    let line = try { std.num.parse_u64(text[0..colon].clone())? } catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+    let col = try { std.num.parse_u64(rest[0..sp].clone())? } catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+    let msg = if sp < rest.len() { rest[sp + 1..].clone() } else { text.clone() }
+    (line, col, msg)
+}
+
+pub fn compile(source: str) -> Result<Program, Error> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return .Err(mk_err(ErrorKind.Limit, 1, 1, "DSP source is ${source.len()} bytes, limit is ${MAX_SOURCE_BYTES} bytes"))
+    }
+    match dsp.parse(source) {
+        .Ok(ast) => compile_ast(ast),
+        .Err(e) => {
+            let lc = parse_line_col(e)
+            .Err(mk_err(ErrorKind.Parse, lc.0, lc.1, lc.2))
+        },
+    }
+}
+
+pub fn compile_ast(ast: std.json.Value) -> Result<Program, Error> {
+    try { .Ok(compile_ast_inner(ast)?) } catch { e => .Err(e) }
+}
+
+priv fn const_num(node: std.json.Value) -> f64 fails { Error } {
+    let ty = jtype(node)
+    if ty == "Literal" {
+        let v = jget(node, "value")
+        match v {
+            .Number { .. } => {
+                let x = jnum(v)
+                if !std.f64.is_finite(x) { fail node_err(node, ErrorKind.Unsupported, "constant must be a finite number") }
+                return x
+            },
+            .Bool { value } => return if value { 1.0 } else { 0.0 },
+            .Str { .. } => fail node_err(node, ErrorKind.Unsupported, "constant must be a finite number"),
+            .Null | .List { .. } | .Object { .. } => fail node_err(node, ErrorKind.Unsupported, "constant must be a finite number"),
+        }
+    }
+    if ty == "UnaryExpression" {
+        let op = jstr(node, "operator")
+        if op != "-" && op != "+" { fail node_err(node, ErrorKind.Unsupported, "constant must be a finite number") }
+        let x = const_num(jget(node, "argument"))?
+        if op == "-" { return -x }
+        return x
+    }
+    if ty == "BinaryExpression" {
+        let a = const_num(jget(node, "left"))?
+        let b = const_num(jget(node, "right"))?
+        let op = jstr(node, "operator")
+        if op == "+" { return a + b }
+        if op == "-" { return a - b }
+        if op == "*" { return a * b }
+        if op == "/" { return a / b }
+        if op == "%" { return a % b }
+        if op == "**" { return std.f64.pow(a, b) }
+    }
+    if ty == "MemberExpression" {
+        if !jbool(node, "computed") {
+            let obj = jget(node, "object")
+            let prop = jget(node, "property")
+            if jtype(obj) == "Identifier" && jstr(obj, "name") == "Math" && jtype(prop) == "Identifier" {
+                let name = jstr(prop, "name")
+                if name == "PI" { return 3.141592653589793 }
+                if name == "E" { return 2.718281828459045 }
+            }
+        }
+    }
+    fail node_err(node, ErrorKind.Unsupported, "constant must be a compile-time constant number")
+}
+
+priv fn object_entries(node: std.json.Value, what: str) -> Vec<PropEntry> fails { Error } {
+    if jtype(node) != "ObjectExpression" {
+        fail node_err(node, ErrorKind.Unsupported, "${what} must be an object literal")
+    }
+    let props = jget(node, "properties")
+    let out: Vec<PropEntry> = []
+    for i in 0..jlist_len(props) {
+        let prop = jat(props, i)
+        if jtype(prop) != "Property" || jbool(prop, "computed") || jbool(prop, "method") || jbool(prop, "shorthand") {
+            fail node_err(prop, ErrorKind.Unsupported, "${what} entries must be plain key: value pairs")
+        }
+        let kind = jstr(prop, "kind")
+        if kind != "" && kind != "init" {
+            fail node_err(prop, ErrorKind.Unsupported, "${what} entries must be plain key: value pairs")
+        }
+        let key_node = jget(prop, "key")
+        let key: str = if jtype(key_node) == "Identifier" { jstr(key_node, "name") } else if jtype(key_node) == "Literal" { jstr(key_node, "value") } else { "" }
+        if !ident_ok(key) {
+            fail node_err(key_node, ErrorKind.Unsupported, "invalid key in ${what}")
+        }
+        for j in 0..out.len() {
+            if out[j].key == key {
+                fail node_err(key_node, ErrorKind.Unsupported, "duplicate key \"${key}\" in ${what}")
+            }
+        }
+        out.push(PropEntry { key: key, key_node: key_node, value: jget(prop, "value") })
+    }
+    out
+}
+
+priv fn parse_params(node: std.json.Value) -> Vec<ParamSpec> fails { Error } {
+    let entries = object_entries(node, "params")?
+    let out: Vec<ParamSpec> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let fields = object_entries(e.value, "params.${e.key}")?
+        let has_def: bool = false
+        let has_min: bool = false
+        let has_max: bool = false
+        let def: f64 = 0.0
+        let minv: f64 = 0.0
+        let maxv: f64 = 0.0
+        let unit: str = ""
+        for k in 0..fields.len() {
+            let f = fields[k]
+            if f.key == "default" { has_def = true; def = const_num(f.value)? }
+            else if f.key == "min" { has_min = true; minv = const_num(f.value)? }
+            else if f.key == "max" { has_max = true; maxv = const_num(f.value)? }
+            else if f.key == "unit" {
+                match jget(f.value, "value") {
+                    .Str { value } => unit = value.clone(),
+                    .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail node_err(f.value, ErrorKind.Unsupported, "param \"${f.key}\" unit must be a string"),
+                }
+            } else {
+                fail node_err(f.key_node, ErrorKind.Unsupported, "unknown param field \"${f.key}\"")
+            }
+        }
+        if !has_def || !has_min || !has_max {
+            fail node_err(e.value, ErrorKind.Unsupported, "param \"${e.key}\" needs default, min and max")
+        }
+        if !(minv <= maxv) {
+            fail node_err(e.value, ErrorKind.Unsupported, "param \"${e.key}\" min ${minv} exceeds max ${maxv}")
+        }
+        if !(def >= minv && def <= maxv) {
+            fail node_err(e.value, ErrorKind.Unsupported, "param \"${e.key}\" default ${def} is outside ${minv}..${maxv}")
+        }
+        out.push(ParamSpec { name: e.key.clone(), default_value: def, min: minv, max: maxv, unit: unit })
+    }
+    out
+}
+
+priv fn parse_state(node: std.json.Value, mut state: Vec<StateSpec>, mut arrays: Vec<StateArray>) fails { Error } {
+    let entries = object_entries(node, "state")?
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if jtype(e.value) == "ArrayExpression" {
+            let elems = jget(e.value, "elements")
+            let n = jlist_len(elems)
+            if n == 0 || n > 256 {
+                fail node_err(e.value, ErrorKind.Limit, "state.${e.key} needs 1..256 finite numeric entries")
+            }
+            let base = state.len()
+            for k in 0..n {
+                let initial = const_num(jat(elems, k))?
+                if !std.f64.is_finite(initial) {
+                    fail node_err(e.value, ErrorKind.Unsupported, "state.${e.key} must be finite")
+                }
+                state.push(StateSpec { name: "${e.key}[${k}]", initial: initial })
+            }
+            arrays.push(StateArray { name: e.key.clone(), base: base, len: n })
+        } else {
+            let initial = const_num(e.value)?
+            if !std.f64.is_finite(initial) {
+                fail node_err(e.value, ErrorKind.Unsupported, "state \"${e.key}\" initial value must be finite")
+            }
+            state.push(StateSpec { name: e.key.clone(), initial: initial })
+        }
+    }
+}
+
+priv fn parse_delays(node: std.json.Value) -> Vec<DelaySpec> fails { Error } {
+    let entries = object_entries(node, "delays")?
+    let out: Vec<DelaySpec> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let max = const_num(e.value)?
+        if !std.f64.is_finite(max) || max < 1.0 || max != std.f64.floor(max) {
+            fail node_err(e.value, ErrorKind.Unsupported, "delay \"${e.key}\" max samples must be a positive safe integer")
+        }
+        if max >= (MAX_MEMORY_BYTES / 8).to_f64() {
+            fail node_err(e.value, ErrorKind.Limit, "delay \"${e.key}\" (${max.to_u64()} samples) exceeds the 16 MB DSP memory budget")
+        }
+        out.push(DelaySpec { name: e.key.clone(), max_samples: max.to_u64() })
+    }
+    out
+}
+
+priv fn table_inline_data(elems: std.json.Value, table_name: str) -> Vec<f64> fails { Error } {
+    let n = jlist_len(elems)
+    if n > MAX_INLINE_SAMPLES {
+        fail node_err(elems, ErrorKind.Unsupported, "table \"${table_name}\" has ${n} literal samples, limit is ${MAX_INLINE_SAMPLES}")
+    }
+    let data: Vec<f64> = Vec.with_capacity<f64>(n)
+    for k in 0..n {
+        let x = const_num(jat(elems, k))?
+        if !std.f64.is_finite(x) { fail node_err(elems, ErrorKind.Unsupported, "table \"${table_name}\" samples must be finite") }
+        data.push(x)
+    }
+    data
+}
+
+priv fn table_ref_from_value(table_name: str, node: std.json.Value, builtin_only: bool) -> TableRef fails { Error } {
+    match jget(node, "value") {
+        .Str { value } => {
+            let text: str = if builtin_only && !value.contains(":") { "builtin:${value}" } else { value.clone() }
+            match parse_table_ref_text(text) {
+                .Some(r) => r,
+                .None => fail node_err(node, ErrorKind.Unsupported, "table \"${table_name}\": \"${value}\" is not a table reference"),
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail node_err(node, ErrorKind.Unsupported, "table \"${table_name}\" reference must be a string"),
+    }
+}
+
+priv fn parse_tables(node: std.json.Value) -> Vec<TableSpec> fails { Error } {
+    let entries = object_entries(node, "tables")?
+    let out: Vec<TableSpec> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let v = e.value
+        let vty = jtype(v)
+        if vty == "Literal" {
+            match jget(v, "value") {
+                .Str { value } => {
+                    match parse_table_ref_text(value) {
+                        .Some(r) => {
+                            if r.kind == TableKind.Builtin {
+                                let data = build_builtin_data(r.builtin_name)
+                                let frames = builtin_table_frames(r.builtin_name)
+                                out.push(TableSpec { name: e.key.clone(), frames: frames, length: data.len(), data: data, kind: TableKind.Builtin, ref_text: r.ref_text.clone() })
+                            } else {
+                                out.push(TableSpec { name: e.key.clone(), frames: 1, length: 8, data: [], kind: TableKind.Asset, ref_text: r.ref_text.clone() })
+                            }
+                        },
+                        .None => fail node_err(v, ErrorKind.Unsupported, "table \"${e.key}\": \"${value}\" is not a table reference"),
+                    }
+                },
+                .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail node_err(v, ErrorKind.Unsupported, "table \"${e.key}\" must be a reference string, a number array or an object"),
+            }
+        } else if vty == "ArrayExpression" {
+            let data = table_inline_data(jget(v, "elements"), e.key)?
+            let n = data.len()
+            check_table_shape(e.key, n, 1)?
+            out.push(TableSpec { name: e.key.clone(), frames: 1, length: n, data: data, kind: TableKind.Inline, ref_text: "" })
+        } else if vty == "ObjectExpression" {
+            let fields = object_entries(v, "tables.${e.key}")?
+            let ref_count: u64 = 0
+            for k in 0..fields.len() {
+                let fk = fields[k].key
+                if fk != "asset" && fk != "builtin" && fk != "data" && fk != "frames" {
+                    fail node_err(fields[k].key_node, ErrorKind.Unsupported, "unknown table field \"${fk}\"")
+                }
+                if fk == "asset" || fk == "builtin" || fk == "data" { ref_count += 1 }
+            }
+            if ref_count > 1 {
+                fail node_err(v, ErrorKind.Unsupported, "table \"${e.key}\" takes one of asset, builtin or data")
+            }
+            let kind = TableKind.Slot
+            let ref_text: str = ""
+            let builtin_name: str = ""
+            let data: Vec<f64> = []
+            let frames: u64 = 1
+            let saw_frames: bool = false
+            for k in 0..fields.len() {
+                let f = fields[k]
+                if f.key == "asset" || f.key == "builtin" {
+                    let rr = table_ref_from_value(e.key, f.value, f.key == "builtin")?
+                    kind = rr.kind
+                    ref_text = rr.ref_text.clone()
+                    builtin_name = rr.builtin_name.clone()
+                } else if f.key == "data" {
+                    if jtype(f.value) != "ArrayExpression" {
+                        fail node_err(f.value, ErrorKind.Unsupported, "table \"${e.key}\" data must be an array of numbers")
+                    }
+                    data = table_inline_data(jget(f.value, "elements"), e.key)?
+                    kind = TableKind.Inline
+                } else if f.key == "frames" {
+                    let fv = const_num(f.value)?
+                    if !std.f64.is_finite(fv) || fv < 1.0 || fv > MAX_TABLE_FRAMES.to_f64() || fv != std.f64.floor(fv) {
+                        fail node_err(f.value, ErrorKind.Unsupported, "table \"${e.key}\" frames must be an integer in 1..${MAX_TABLE_FRAMES}")
+                    }
+                    frames = fv.to_u64()
+                    saw_frames = true
+                }
+            }
+            if kind == TableKind.Builtin {
+                let bank_frames = builtin_table_frames(builtin_name)
+                if saw_frames && frames != bank_frames {
+                    fail node_err(v, ErrorKind.Unsupported, "table \"${e.key}\" ${ref_text} has ${bank_frames} frames, not ${frames}")
+                }
+                frames = bank_frames
+                let bdata = build_builtin_data(builtin_name)
+                out.push(TableSpec { name: e.key.clone(), frames: frames, length: bdata.len(), data: bdata, kind: TableKind.Builtin, ref_text: ref_text.clone() })
+            } else if kind == TableKind.Inline {
+                check_table_shape(e.key, data.len(), frames)?
+                let n = data.len()
+                out.push(TableSpec { name: e.key.clone(), frames: frames, length: n, data: data, kind: TableKind.Inline, ref_text: "" })
+            } else if kind == TableKind.Asset {
+                out.push(TableSpec { name: e.key.clone(), frames: frames, length: frames * 8, data: [], kind: TableKind.Asset, ref_text: ref_text.clone() })
+            } else {
+                out.push(TableSpec { name: e.key.clone(), frames: frames, length: frames * 8, data: [], kind: TableKind.Slot, ref_text: "" })
+            }
+        } else {
+            fail node_err(v, ErrorKind.Unsupported, "table \"${e.key}\" must be a reference string, a number array or an object")
+        }
+    }
+    out
+}
+
+priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
+    if jtype(ast) != "Program" {
+        fail mk_err(ErrorKind.Invalid, 1, 1, "expected dsp.parse Program AST")
+    }
+    let params: Vec<ParamSpec> = []
+    let state: Vec<StateSpec> = []
+    let arrays: Vec<StateArray> = []
+    let delays: Vec<DelaySpec> = []
+    let tables: Vec<TableSpec> = []
+    let polyphony: u64 = DEFAULT_POLYPHONY
+    let fns: Vec<FnDecl> = []
+    let top_names: Vec<str> = []
+    let saw_params: bool = false
+    let saw_state: bool = false
+    let saw_delays: bool = false
+    let saw_tables: bool = false
+    let saw_poly: bool = false
+    let voice_node: std.json.Value = .Null
+    let process_node: std.json.Value = .Null
+    let voice_params: Vec<str> = []
+    let process_params: Vec<str> = []
+    let body = jget(ast, "body")
+    for i in 0..jlist_len(body) {
+        let st = jat(body, i)
+        let ty = jtype(st)
+        if ty == "VariableDeclaration" {
+            if jstr(st, "kind") != "const" {
+                fail node_err(st, ErrorKind.Unsupported, "top-level declarations must use const (params, state, delays, tables, polyphony)")
+            }
+            let decls = jget(st, "declarations")
+            for di in 0..jlist_len(decls) {
+                let d = jat(decls, di)
+                let id = jget(d, "id")
+                if jtype(id) != "Identifier" {
+                    fail node_err(d, ErrorKind.Unsupported, "top-level declaration must bind a name")
+                }
+                let name = jstr(id, "name")
+                if find_str(top_names, name) {
+                    fail node_err(id, ErrorKind.Unsupported, "duplicate top-level declaration \"${name}\"")
+                }
+                top_names.push(name.clone())
+                let init = jget(d, "init")
+                if jtype(init) == "" {
+                    fail node_err(d, ErrorKind.Unsupported, "top-level const \"${name}\" needs a value")
+                }
+                if name == "params" {
+                    if saw_params { fail node_err(id, ErrorKind.Unsupported, "params declared twice") }
+                    saw_params = true
+                    params = parse_params(init)?
+                } else if name == "state" {
+                    if saw_state { fail node_err(id, ErrorKind.Unsupported, "state declared twice") }
+                    saw_state = true
+                    parse_state(init, mut state, mut arrays)?
+                } else if name == "delays" {
+                    if saw_delays { fail node_err(id, ErrorKind.Unsupported, "delays declared twice") }
+                    saw_delays = true
+                    delays = parse_delays(init)?
+                } else if name == "tables" {
+                    if saw_tables { fail node_err(id, ErrorKind.Unsupported, "tables declared twice") }
+                    saw_tables = true
+                    tables = parse_tables(init)?
+                } else if name == "polyphony" {
+                    if saw_poly { fail node_err(id, ErrorKind.Unsupported, "polyphony declared twice") }
+                    saw_poly = true
+                    let n = const_num(init)?
+                    if !std.f64.is_finite(n) || n != std.f64.floor(n) || n < 1.0 || n > MAX_VOICES.to_f64() {
+                        fail node_err(init, ErrorKind.Unsupported, "polyphony must be an integer in 1..${MAX_VOICES}")
+                    }
+                    polyphony = n.to_u64()
+                } else {
+                    fail node_err(id, ErrorKind.Unsupported, "unknown top-level const \"${name}\"")
+                }
+            }
+        } else if ty == "FunctionDeclaration" {
+            if jbool(st, "async") || jbool(st, "generator") {
+                fail node_err(st, ErrorKind.Unsupported, "async/generator functions are not allowed in DSP code")
+            }
+            let id = jget(st, "id")
+            if jtype(id) != "Identifier" {
+                fail node_err(st, ErrorKind.Unsupported, "function name must be an identifier")
+            }
+            let name = jstr(id, "name")
+            if !ident_ok(name) {
+                fail node_err(id, ErrorKind.Unsupported, "invalid function name \"${name}\"")
+            }
+            let pnodes = jget(st, "params")
+            let pnames: Vec<str> = []
+            for pi in 0..jlist_len(pnodes) {
+                let pn = jat(pnodes, pi)
+                if jtype(pn) != "Identifier" {
+                    fail node_err(pn, ErrorKind.Unsupported, "function parameters must be plain identifiers")
+                }
+                pnames.push(jstr(pn, "name"))
+            }
+            if name == "voice" || name == "process" {
+                let want: u64 = if name == "voice" { 4 } else { 6 }
+                if pnames.len() != want && pnames.len() != want + 1 {
+                    fail node_err(st, ErrorKind.Unsupported, "${name} must take ${want} parameters")
+                }
+                if name == "voice" {
+                    if jtype(voice_node) != "" { fail node_err(id, ErrorKind.Unsupported, "voice defined twice") }
+                    voice_node = st.clone()
+                    voice_params = pnames
+                } else {
+                    if jtype(process_node) != "" { fail node_err(id, ErrorKind.Unsupported, "process defined twice") }
+                    process_node = st.clone()
+                    process_params = pnames
+                }
+                for hi in 0..fns.len() {
+                    if fns[hi].name == name {
+                        fail node_err(id, ErrorKind.Unsupported, "function \"${name}\" defined twice")
+                    }
+                }
+            } else {
+                if pnames.len() > 8 {
+                    fail node_err(st, ErrorKind.Unsupported, "helper \"${name}\" has too many parameters")
+                }
+                if find_str(top_names, name) || find_str_helper(fns, name) {
+                    fail node_err(id, ErrorKind.Unsupported, "duplicate top-level declaration \"${name}\"")
+                }
+                if is_reserved_fn(name) {
+                    fail node_err(id, ErrorKind.Unsupported, "\"${name}\" is reserved and cannot be a helper function")
+                }
+                let fbody = jget(st, "body")
+                if jtype(fbody) != "BlockStatement" {
+                    fail node_err(st, ErrorKind.Unsupported, "function body must be a block")
+                }
+                fns.push(FnDecl { name: name, params: pnames, body: fbody, is_entry: false })
+            }
+        } else if ty == "EmptyStatement" {
+        } else {
+            fail node_err(st, ErrorKind.Unsupported, "unsupported top-level statement (${ty})")
+        }
+    }
+    if jtype(voice_node) != "" && jtype(process_node) != "" {
+        fail node_err(process_node, ErrorKind.Unsupported, "define either voice (instrument) or process (effect), not both")
+    }
+    if jtype(voice_node) == "" && jtype(process_node) == "" {
+        fail mk_err(ErrorKind.Unsupported, 1, 1, "missing entry point")
+    }
+    let is_instrument = jtype(voice_node) != ""
+    let mode: Mode = if is_instrument { .Instrument } else { .Effect }
+    let entry_name = if is_instrument { "voice" } else { "process" }
+    let entry_params = if is_instrument { voice_params } else { process_params }
+    let entry_node = if is_instrument { voice_node } else { process_node }
+    link_model_helpers(ast, mut fns, top_names)
+    fns.push(FnDecl { name: entry_name.clone(), params: entry_params, body: jget(entry_node, "body"), is_entry: true })
+    check_call_graph(fns)?
+    let per_frame_ops = compute_per_frame_ops(fns, mode, polyphony, state.len(), delays)?
+    let spawn_ops = voice_spawn_ops(polyphony, state.len(), delays, is_instrument)
+    let memory_bytes = compute_memory_bytes(is_instrument, polyphony, params.len(), state.len(), delays, tables)?
+    let stereo_voice = is_instrument && has_array_return(jget(entry_node, "body"))
+    validate_returns(entry_node, is_instrument)?
+    let functions: Vec<FunctionIr> = []
+    let helper_count = fns.len() - 1
+    let code_ops: u64 = 0
+    for fi in 0..fns.len() {
+        let f = fns[fi].clone()
+        let is_entry = f.is_entry
+        let ir = compile_function(f, is_entry, mode, helpers_only(fns), params, state, arrays, delays, tables)?
+        code_ops += ir.code.len()
+        functions.push(ir)
+    }
+    if code_ops > MAX_CODE_OPS {
+        fail mk_err(ErrorKind.Limit, 1, 1, "DSP code expands past the ${MAX_CODE_OPS}-operation compile limit")
+    }
+    Program {
+        mode: mode,
+        stereo_voice: stereo_voice,
+        params: params,
+        state: state,
+        state_arrays: arrays,
+        delays: delays,
+        tables: tables,
+        polyphony: polyphony,
+        code_ops: code_ops,
+        per_frame_ops: per_frame_ops,
+        spawn_ops: spawn_ops,
+        memory_bytes: memory_bytes,
+        helper_count: helper_count,
+        functions: functions,
+        entry: helper_count,
+    }
+}
+
+priv fn find_str_helper(fns: Vec<FnDecl>, key: str) -> bool {
+    for i in 0..fns.len() {
+        if fns[i].name == key && !fns[i].is_entry { return true }
+    }
+    false
+}
+
+priv fn is_reserved_fn(name: str) -> bool {
+    if name == "params" || name == "state" || name == "delays" || name == "tables" || name == "polyphony" || name == "Math" || name == "voice" || name == "process" { return true }
+    for i in 0..MATH_FUNCS.len() { if MATH_FUNCS[i] == name { return true } }
+    for i in 0..BUILTINS.len() { if BUILTINS[i] == name { return true } }
+    false
+}
+
+priv fn program_calls_name(node: std.json.Value, name: str) -> bool {
+    if jtype(node) == "CallExpression" {
+        let callee = jget(node, "callee")
+        if jtype(callee) == "Identifier" && jstr(callee, "name") == name { return true }
+    }
+    let kids: Vec<std.json.Value> = []
+    json_child_nodes(node, mut kids)
+    for i in 0..kids.len() {
+        if program_calls_name(kids[i].clone(), name) { return true }
+    }
+    false
+}
+
+priv fn link_model_helpers(ast: std.json.Value, mut fns: Vec<FnDecl>, top_names: Vec<str>) {
+    match dsp.parse(MODEL_LIBRARY_SOURCE) {
+        .Ok(lib) => {
+            let body = jget(lib, "body")
+            for i in 0..jlist_len(body) {
+                let st = jat(body, i)
+                if jtype(st) == "FunctionDeclaration" {
+                    let id = jget(st, "id")
+                    let name = jstr(id, "name")
+                    if !find_str(top_names, name) && !find_str_helper(fns, name) && program_calls_name(ast, name) {
+                        let pnodes = jget(st, "params")
+                        let pnames: Vec<str> = []
+                        for pi in 0..jlist_len(pnodes) {
+                            pnames.push(jstr(jat(pnodes, pi), "name"))
+                        }
+                        fns.push(FnDecl { name: name.clone(), params: pnames, body: jget(st, "body"), is_entry: false })
+                    }
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+}
+priv fn helpers_only(fns: Vec<FnDecl>) -> Vec<FnDecl> {
+    let out: Vec<FnDecl> = []
+    for i in 0..fns.len() {
+        if !fns[i].is_entry {
+            out.push(FnDecl { name: fns[i].name.clone(), params: fns[i].params.clone(), body: fns[i].body.clone(), is_entry: false })
+        }
+    }
+    out
+}
+
+priv fn helper_index(fns: Vec<FnDecl>, name: str) -> Option<u64> {
+    let idx: u64 = 0
+    for i in 0..fns.len() {
+        if fns[i].is_entry { continue }
+        if fns[i].name == name { return .Some(idx) }
+        idx += 1
+    }
+    .None
+}
+
+priv fn gather_helper_calls(node: std.json.Value, fns: Vec<FnDecl>, mut out: Vec<u64>) {
+    if jtype(node) == "CallExpression" {
+        let callee = jget(node, "callee")
+        if jtype(callee) == "Identifier" {
+            match helper_index(fns, jstr(callee, "name")) {
+                .Some(idx) => out.push(idx),
+                .None => {},
+            }
+        }
+    }
+    let kids: Vec<std.json.Value> = []
+    json_child_nodes(node, mut kids)
+    for i in 0..kids.len() { gather_helper_calls(kids[i].clone(), fns, mut out) }
+}
+
+priv fn visit_call_graph(edges: Vec<Vec<u64>>, names: Vec<str>, mut color: Vec<u64>, node: u64) fails { Error } {
+    color[node] = 1
+    let list = edges[node].clone()
+    for i in 0..list.len() {
+        let to = list[i]
+        if color[to] == 1 {
+            let msg: str = if to == node { "recursive call to helper \"${names[to]}\"" } else { "cyclic helper call: ${names[node]} -> ${names[to]}" }
+            fail mk_err(ErrorKind.Unsupported, 1, 1, msg)
+        }
+        if color[to] == 0 { visit_call_graph(edges, names, mut color, to)? }
+    }
+    color[node] = 2
+}
+
+priv fn check_call_graph(fns: Vec<FnDecl>) fails { Error } {
+    let helpers = helpers_only(fns)
+    let edges: Vec<Vec<u64>> = []
+    let names: Vec<str> = []
+    for i in 0..helpers.len() {
+        names.push(helpers[i].name.clone())
+        let calls: Vec<u64> = []
+        gather_helper_calls(helpers[i].body.clone(), helpers, mut calls)
+        edges.push(calls)
+    }
+    let color: Vec<u64> = []
+    for i in 0..helpers.len() { color.push(0) }
+    for i in 0..helpers.len() {
+        if color[i] == 0 { visit_call_graph(edges, names, mut color, i)? }
+    }
+}
+
+priv fn model_op_cost(name: str) -> u64 {
+    if name == "resonate" { return 96 }
+    if name == "waveguide" { return 100 }
+    if name == "reflect" { return 36 }
+    if name == "coupledBody" { return 360 }
+    if name == "svf" { return 64 }
+    if name == "ladder" { return 80 }
+    if name == "pinkNoise" { return 48 }
+    if name == "expAdsr" { return 40 }
+    if name == "readTable" { return 124 }
+    if name == "readTable2D" { return 244 }
+    0
+}
+
+priv fn memo_get(memo: Vec<(str, u64)>, key: str) -> Option<u64> {
+    for i in 0..memo.len() {
+        if memo[i].0 == key { return .Some(memo[i].1) }
+    }
+    .None
+}
+
+priv fn memo_set(mut memo: Vec<(str, u64)>, key: str, value: u64) {
+    for i in 0..memo.len() {
+        if memo[i].0 == key { memo[i] = (key.clone(), value); return }
+    }
+    memo.push((key.clone(), value))
+}
+
+priv fn work_of(node: std.json.Value, helpers: Vec<FnDecl>, mut memo: Vec<(str, u64)>) -> u64 fails { Error } {
+    let ty = jtype(node)
+    if ty == "" { return 0 }
+    if ty == "ForStatement" {
+        let info = normalize_loop(node)?
+        return 1 + info.count * work_of(jget(node, "body"), helpers, mut memo)?
+    }
+    if ty == "CallExpression" {
+        let n: u64 = 1
+        let callee = jget(node, "callee")
+        if jtype(callee) == "Identifier" {
+            let name = jstr(callee, "name")
+            match helper_index(helpers, name) {
+                .Some(idx) => {
+                    let cost: u64 = match memo_get(memo, name) {
+                        .Some(v) => v,
+                        .None => {
+                            let v = work_of(helpers[idx].body, helpers, mut memo)?
+                            memo_set(mut memo, name, v)
+                            v
+                        },
+                    }
+                    n += cost
+                },
+                .None => { n += model_op_cost(name) },
+            }
+        }
+        let args = jget(node, "arguments")
+        for i in 0..jlist_len(args) {
+            n += work_of(jat(args, i), helpers, mut memo)?
+        }
+        return n
+    }
+    if ty == "MemberExpression" {
+        if jbool(node, "computed") {
+            return 16 + work_of(jget(node, "property"), helpers, mut memo)?
+        }
+        return 1
+    }
+    if ty == "Identifier" || ty == "Literal" || ty == "ThisExpression" { return 1 }
+    let n: u64 = 1
+    let kids: Vec<std.json.Value> = []
+    json_child_nodes(node, mut kids)
+    for i in 0..kids.len() {
+        let k = kids[i].clone()
+        if jtype(k) != "" {
+            n += work_of(k, helpers, mut memo)?
+        }
+    }
+    n
+}
+
+priv fn compute_per_frame_ops(fns: Vec<FnDecl>, mode: Mode, polyphony: u64, state_count: u64, delays: Vec<DelaySpec>) -> u64 fails { Error } {
+    let helpers = helpers_only(fns)
+    let entry_fn = fns[fns.len() - 1].clone()
+    let memo: Vec<(str, u64)> = []
+    let body_ops = work_of(entry_fn.body, helpers, mut memo)?
+    let per_frame: u64 = if mode == .Instrument {
+        body_ops * polyphony + polyphony * 50 + 8
+    } else {
+        body_ops + 8
+    }
+    let spawn = voice_spawn_ops(polyphony, state_count, delays, mode == .Instrument)
+    let worst_chunk = per_frame * MAX_BLOCK + spawn * MAX_EVENTS
+    let per_sample = (worst_chunk + MAX_BLOCK - 1) / MAX_BLOCK
+    if per_sample > MAX_SAMPLE_OPS {
+        let where: str = if mode == .Instrument {
+        if polyphony == 1 { "${polyphony} voice" } else { "${polyphony} voices" }
+    } else {
+        "effect"
+    }
+        fail mk_err(ErrorKind.Limit, 1, 1, "DSP patch expands to ~${per_sample} operations per sample (${where}), limit is ${MAX_SAMPLE_OPS}")
+    }
+    per_frame
+}
+
+priv fn voice_spawn_ops(polyphony: u64, state_count: u64, delays: Vec<DelaySpec>, is_instrument: bool) -> u64 {
+    if !is_instrument { return 0 }
+    let ops: u64 = 64 + polyphony * 6 + state_count * 2 + 14
+    for i in 0..delays.len() { ops += 4 + delays[i].max_samples }
+    ops
+}
+
+priv fn align8(n: u64) -> u64 {
+    ((n + 7) / 8) * 8
+}
+
+priv fn compute_memory_bytes(is_instrument: bool, polyphony: u64, param_count: u64, state_count: u64, delays: Vec<DelaySpec>, tables: Vec<TableSpec>) -> u64 fails { Error } {
+    let state_base = align8(PARAMS_OFFSET + param_count * 8)
+    let noise_off = align8(state_count * 8)
+    let pink_off = align8(noise_off + 8)
+    let delays_start = align8(pink_off + 56)
+    let delay_bytes: u64 = 0
+    for i in 0..delays.len() {
+        delay_bytes += 8 + delays[i].max_samples * 8
+    }
+    let region_size = align8(delays_start + delay_bytes)
+    let voice_stride = if is_instrument { align8(VOICE_HEADER + region_size) } else { 0 }
+    let total0: u64 = if is_instrument { state_base + polyphony * voice_stride } else { state_base + region_size }
+    let total1 = align8(total0)
+    let buffers: u64 = if is_instrument { 2 * MAX_BLOCK * 8 } else { 6 * MAX_BLOCK * 8 }
+    let total = total1 + buffers
+    for i in 0..tables.len() { total += tables[i].length * 8 }
+    if total > MAX_MEMORY_BYTES {
+        fail mk_err(ErrorKind.Limit, 1, 1, "DSP memory layout (${total} bytes) exceeds the 16 MB limit")
+    }
+    total
+}
+
+priv fn has_array_return(node: std.json.Value) -> bool {
+    if jtype(node) == "ReturnStatement" && jtype(jget(node, "argument")) == "ArrayExpression" { return true }
+    let kids: Vec<std.json.Value> = []
+    json_child_nodes(node, mut kids)
+    for i in 0..kids.len() {
+        if has_array_return(kids[i].clone()) { return true }
+    }
+    false
+}
+
+priv fn missing_return(node: std.json.Value) -> bool {
+    let ty = jtype(node)
+    if ty == "ReturnStatement" { return false }
+    if ty == "BlockStatement" {
+        let body = jget(node, "body")
+        let n = jlist_len(body)
+        if n == 0 { return true }
+        for i in 0..n {
+            if !missing_return(jat(body, i)) { return false }
+        }
+        return true
+    }
+    if ty == "IfStatement" {
+        let alt = jget(node, "alternate")
+        if jtype(alt) == "" { return true }
+        return missing_return(jget(node, "consequent")) || missing_return(alt)
+    }
+    if ty == "ForStatement" {
+        let has_iters: bool = false
+        try { let info = normalize_loop(node)?; has_iters = info.count > 0 } catch { Error { .. } => has_iters = false }
+        if has_iters { return missing_return(jget(node, "body")) }
+        return true
+    }
+    true
+}
+
+priv fn validate_returns(entry: std.json.Value, is_instrument: bool) fails { Error } {
+    let body = jget(entry, "body")
+    if missing_return(body) {
+        let msg = if is_instrument { "voice() must return a number or [outL, outR] on every control path" } else { "process() must return [outL, outR] on every control path" }
+        fail node_err(entry, ErrorKind.Unsupported, msg)
+    }
+}

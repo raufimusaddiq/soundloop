@@ -55,6 +55,9 @@ priv struct InsertDef {
     id: str,
     kind: str,
     params: std.json.Value,
+    source: Option<str>,
+    patch: Option<str>,
+    tables: Option<std.json.Value>,
     keyed: bool,
     latency_ms: f64,
 }
@@ -119,6 +122,13 @@ priv fn get_str(v: view std.json.Value, key: str, fallback: str) -> str {
             .None => fallback.clone(),
         },
         .None => fallback.clone(),
+    }
+}
+
+priv fn opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
     }
 }
 
@@ -602,7 +612,10 @@ priv fn validate_device_kind(kind: str, ins: view std.json.Value, id: str) -> Re
     if kind == "plugin" || ins.get_view("plugin").is_some() {
         return .Err("UNSUPPORTED: plugin device ${id} is not supported")
     }
-    if kind == "dsl" || ins.get_view("source").is_some() || ins.get_view("patch").is_some() {
+    if kind == "dsl" {
+        return .Ok(())
+    }
+    if ins.get_view("source").is_some() || ins.get_view("patch").is_some() {
         return .Err("UNSUPPORTED: custom DSL device ${id} is not supported")
     }
     if !kind.starts_with("stock.") {
@@ -632,6 +645,24 @@ priv fn validate_score_devices(score: view std.json.Value) -> Result<(), str> {
     .Ok(())
 }
 
+priv fn score_device_type(score: view std.json.Value, id: str) -> Option<str> {
+    match score.get_view("devices") {
+        .Some(dv) => match dv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let d = items.slice(i, i + 1)[0]
+                    if get_str(d, "id", "") == id {
+                        return .Some(get_str(d, "type", ""))
+                    }
+                }
+                .None
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
 priv fn validate_automation(score: view std.json.Value) -> Result<(), str> {
     match score.get_view("automation") {
         .Some(av) => match av {
@@ -641,7 +672,14 @@ priv fn validate_automation(score: view std.json.Value) -> Result<(), str> {
                     match row.get_view("device") {
                         .Some(_) => {
                             if get_str(row, "unit", "") == "normalized" {
-                                return .Err("UNSUPPORTED: normalized device automation on ${get_str(row, "id", "${i}")} requires parameter metadata")
+                                let did = get_str(row, "device", "")
+                                let is_dsl = match score_device_type(score, did) {
+                                    .Some(t) => t == "dsl",
+                                    .None => false,
+                                }
+                                if !is_dsl {
+                                    return .Err("UNSUPPORTED: normalized device automation on ${get_str(row, "id", "${i}")} requires parameter metadata")
+                                }
                             }
                         },
                         .None => {},
@@ -757,10 +795,20 @@ priv fn parse_inserts(node: view std.json.Value) -> Result<Vec<InsertDef>, str> 
                         .None => empty_object(),
                     }
                     let keyed = match ins.get_view("key") { .Some(_) => true, .None => false }
+                    let tables: Option<std.json.Value> = match ins.get_view("tables") {
+                        .Some(t) => match t {
+                            .Null => .None,
+                            _ => .Some(t.to_owned()),
+                        },
+                        .None => .None,
+                    }
                     out.push(InsertDef {
                         id: id,
                         kind: kind,
                         params: params,
+                        source: opt_str(ins, "source"),
+                        patch: opt_str(ins, "patch"),
+                        tables: tables,
                         keyed: keyed,
                         latency_ms: get_f64(ins, "latencyMs", 0.0),
                     })
@@ -783,17 +831,236 @@ priv fn default_regions(name: str) -> std.json.Value {
     .List { items: items }
 }
 
-priv fn open_device(kind: str, params: std.json.Value, rate: u64, id: str, inputs: Inputs, latency: u64) -> Result<rack.Device, str> {
-    let dev = rack.open_with_latency(kind, params, rate, latency)?
-    let mdev = dev
-    if kind == "stock.sampler" || kind == "stock.multisampler" {
-        let si = match find_sample(inputs, id) {
-            .Some(x) => x,
-            .None => return .Err("MISSING_INPUT: device ${id} has no decoded sample bound"),
+priv fn normalize_newlines(s: str) -> str {
+    s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn is_patch_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn dsl_source(ins: InsertDef) -> Result<str, str> {
+    match ins.patch {
+        .Some(name) => match catalog.patch_source(name) {
+            .Some(src) => return .Ok(normalize_newlines(src)),
+            .None => return .Err("device ${ins.id}: unknown built-in patch \"${name}\"; see patches"),
+        },
+        .None => {},
+    }
+    match ins.source {
+        .Some(raw) => {
+            if raw.starts_with("patch:") {
+                let name = raw[6..].clone()
+                match catalog.patch_source(name) {
+                    .Some(src) => return .Ok(normalize_newlines(src)),
+                    .None => return .Err("device ${ins.id}: unknown built-in patch \"${name}\"; see patches"),
+                }
+            }
+            if is_patch_name(raw) {
+                match catalog.patch_source(raw) {
+                    .Some(src) => return .Ok(normalize_newlines(src)),
+                    .None => {},
+                }
+            }
+            .Ok(normalize_newlines(raw))
+        },
+        .None => .Err("device ${ins.id}: dsl requires source (non-empty PsychoScript DSP) or patch (built-in patch name, e.g. \"rhodes_tine\")"),
+    }
+}
+
+priv fn asset_index(inputs: Inputs, key: str) -> Option<u64> {
+    for i in 0..inputs.assets.len() {
+        if inputs.assets[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn decode_table_asset(inputs: Inputs, score: view std.json.Value, hash: str) -> Result<Vec<f64>, str> {
+    let mut_idx: Option<u64> = asset_index(inputs, hash)
+    if mut_idx is .None {
+        mut_idx = asset_index(inputs, "asset:${hash}")
+    }
+    if mut_idx is .None {
+        match score.get_view("assets") {
+            .Some(av) => match av {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let item = items.slice(i, i + 1)[0]
+                        if get_str(item, "hash", "") == hash {
+                            let id = get_str(item, "id", "")
+                            if !id.is_empty() {
+                                match asset_index(inputs, id) {
+                                    .Some(k) => mut_idx = .Some(k),
+                                    .None => {},
+                                }
+                            }
+                            break
+                        }
+                    }
+                },
+                _ => {},
+            },
+            .None => {},
         }
-        if kind == "stock.sampler" {
+    }
+    match mut_idx {
+        .Some(k) => {
+            let bytes = inputs.assets[k].bytes
+            let audio = match wav.decode(bytes.view_of()) {
+                .Ok(a) => a,
+                .Err(e) => return .Err("table asset ${hash}: ${e}"),
+            }
+            if audio.channels.len() == 0 {
+                return .Err("table asset ${hash} has no channels")
+            }
+            let data: Vec<f64> = Vec.with_capacity<f64>(audio.channels[0].len())
+            for i in 0..audio.channels[0].len() {
+                data.push(audio.channels[0][i].to_f64())
+            }
+            .Ok(data)
+        },
+        .None => .Err("table asset ${hash} is missing"),
+    }
+}
+
+priv fn json_f64_list(data: Vec<f64>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..data.len() {
+        items.push(std.json.Value.from_f64(data[i]))
+    }
+    .List { items: items }
+}
+
+priv fn table_ref_hash(text: str) -> Option<str> {
+    if text.starts_with("asset:") {
+        let h = text[6..].clone()
+        if h.len() == 64 { return .Some(h) }
+        return .None
+    }
+    if text.len() == 64 { return .Some(text.clone()) }
+    .None
+}
+
+priv fn resolve_table_binding(name: str, b: std.json.Value, inputs: Inputs, score: view std.json.Value) -> Result<std.json.Value, str> {
+    match b {
+        .Str { value } => {
+            match table_ref_hash(value) {
+                .Some(hash) => {
+                    let data = decode_table_asset(inputs, score, hash)?
+                    let o = std.json.object()
+                    o.push("data", json_f64_list(data))
+                    return .Ok(o.finish())
+                },
+                .None => return .Ok(.Str { value: value.clone() }),
+            }
+        },
+        .Object { keys, values } => {
+            let ref_text: Option<str> = match b.get_view("ref") {
+                .Some(x) => x.as_str(),
+                .None => .None,
+            }
+            match ref_text {
+                .Some(text) => match table_ref_hash(text) {
+                    .Some(hash) => {
+                        let data = decode_table_asset(inputs, score, hash)?
+                        let o = std.json.object()
+                        let n = std.num.min<u64>(keys.len(), values.len())
+                        for i in 0..n {
+                            let k = keys.get(i).clone()
+                            if k != "ref" {
+                                o.push(k, values.get(i).clone())
+                            }
+                        }
+                        o.push("data", json_f64_list(data))
+                        return .Ok(o.finish())
+                    },
+                    .None => return .Ok(b.clone()),
+                },
+                .None => return .Ok(b.clone()),
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } => return .Ok(b.clone()),
+    }
+}
+
+priv fn vec_has_str(xs: Vec<str>, s: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == s { return true }
+    }
+    false
+}
+
+priv fn resolve_tables(ins: InsertDef, prog: dspvm.Program, inputs: Inputs, score: view std.json.Value) -> Result<std.json.Value, str> {
+    let builder = std.json.object()
+    let bound: Vec<str> = Vec.new<str>()
+    match ins.tables {
+        .Some(tv) => match tv {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let name = keys.get(i).clone()
+                    let resolved = resolve_table_binding(name, values.get(i).clone(), inputs, score)?
+                    builder.push(name, resolved)
+                    bound.push(name)
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                return .Err("dsl: tables must be an object")
+            },
+        },
+        .None => {},
+    }
+    for ti in 0..prog.tables.len() {
+        let t = prog.tables[ti]
+        if vec_has_str(bound, t.name) { continue }
+        if t.kind == dspvm.TableKind.Asset {
+            match table_ref_hash(t.ref_text) {
+                .Some(hash) => {
+                    let data = decode_table_asset(inputs, score, hash)?
+                    let o = std.json.object()
+                    o.push("data", json_f64_list(data))
+                    builder.push(t.name, o.finish())
+                },
+                .None => return .Err("dsl: table \"${t.name}\" has an invalid asset reference"),
+            }
+        }
+    }
+    .Ok(builder.finish())
+}
+
+priv fn resolve_dsl_device(ins: InsertDef, rate: u64, inputs: Inputs, score: view std.json.Value) -> Result<rack.Device, str> {
+    let src = dsl_source(ins)?
+    if src.trim().is_empty() {
+        return .Err("device ${ins.id}: dsl requires source (non-empty PsychoScript DSP) or patch (built-in patch name, e.g. \"rhodes_tine\")")
+    }
+    let prog = match dspvm.compile(src) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("device ${ins.id}: dsl compile error: ${dspvm.Error.text(e)}"),
+    }
+    let tables = resolve_tables(ins, prog, inputs, score)?
+    rack.open_dsl(prog, ins.params, tables, rate)
+}
+
+priv fn open_device(ins: InsertDef, rate: u64, inputs: Inputs, score: view std.json.Value, latency: u64) -> Result<rack.Device, str> {
+    if ins.kind == "dsl" {
+        return resolve_dsl_device(ins, rate, inputs, score)
+    }
+    let dev = rack.open_with_latency(ins.kind, ins.params, rate, latency)?
+    let mdev = dev
+    if ins.kind == "stock.sampler" || ins.kind == "stock.multisampler" {
+        let si = match find_sample(inputs, ins.id) {
+            .Some(x) => x,
+            .None => return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound"),
+        }
+        if ins.kind == "stock.sampler" {
             if inputs.samples[si].rate != rate {
-                return .Err("UNSUPPORTED: stock.sampler ${id} sample rate must match session rate")
+                return .Err("UNSUPPORTED: stock.sampler ${ins.id} sample rate must match session rate")
             }
             let left = clone_f32(inputs.samples[si].left)
             let right = clone_f32(inputs.samples[si].right)
@@ -811,10 +1078,10 @@ priv fn open_device(kind: str, params: std.json.Value, rate: u64, id: str, input
             rack.set_regions_json(mut mdev, regions)?
         }
     }
-    if kind == "stock.convolver" {
-        let ii = match find_ir(inputs, id) {
+    if ins.kind == "stock.convolver" {
+        let ii = match find_ir(inputs, ins.id) {
             .Some(x) => x,
-            .None => return .Err("MISSING_INPUT: convolver device ${id} has no decoded impulse response bound"),
+            .None => return .Err("MISSING_INPUT: convolver device ${ins.id} has no decoded impulse response bound"),
         }
         if !inputs.irs[ii].builtin {
             let left = clone_f32(inputs.irs[ii].left)
@@ -823,6 +1090,19 @@ priv fn open_device(kind: str, params: std.json.Value, rate: u64, id: str, input
         }
     }
     .Ok(mdev)
+}
+
+priv fn stock_insert(kind: str, params: std.json.Value, id: str) -> InsertDef {
+    InsertDef {
+        id: id.clone(),
+        kind: kind.clone(),
+        params: params.clone(),
+        source: .None,
+        patch: .None,
+        tables: .None,
+        keyed: false,
+        latency_ms: 0.0,
+    }
 }
 
 priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: Inputs) -> Result<NodeState, str> {
@@ -872,16 +1152,19 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         }
     }
     let inserts = parse_inserts(node)?
+    let opened: Vec<Option<rack.Device>> = Vec.with_capacity<Option<rack.Device>>(inserts.len())
     let mut_has_instrument = false
     for i in 0..inserts.len() {
-        if rack.is_instrument(inserts[i].kind) { mut_has_instrument = true }
+        let dev = open_device(inserts[i], rate, inputs, score, ms_to_frames(inserts[i].latency_ms, rate))?
+        if rack.is_device_instrument(dev) { mut_has_instrument = true }
+        opened.push(.Some(dev))
     }
     let runs_source2 = mut_note_count > 0 && (!silent || det_src)
     let slots: Vec<Slot> = Vec.new<Slot>()
     let mut_source_assigned = false
     if runs_source2 && !mut_has_instrument {
         let ikind = default_instrument(id)
-        let dev = open_device(ikind, empty_object(), rate, "${id}:default", inputs, 0)?
+        let dev = open_device(stock_insert(ikind, empty_object(), "${id}:default"), rate, inputs, score, 0)?
         slots.push(Slot {
             id: "${id}:default",
             kind: ikind,
@@ -897,11 +1180,14 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     let mut_cum_latency: f64 = 0.0
     for i in 0..inserts.len() {
         let ins = inserts[i]
-        let is_src = runs_source2 && !mut_source_assigned && rack.is_instrument(ins.kind)
+        let dev = match std.mem.replace<Option<rack.Device>>(mut opened[i], .None) {
+            .Some(x) => x,
+            .None => return .Err("renderer: missing device state for ${ins.id}"),
+        }
+        let is_src = runs_source2 && !mut_source_assigned && rack.is_device_instrument(dev)
         if is_src { mut_source_assigned = true }
-        let dev = open_device(ins.kind, ins.params, rate, ins.id, inputs, ms_to_frames(ins.latency_ms, rate))?
-        let det_dev: Option<rack.Device> = if det_src && !rack.is_instrument(ins.kind) {
-            .Some(open_device(ins.kind, ins.params, rate, ins.id, inputs, ms_to_frames(ins.latency_ms, rate))?)
+        let det_dev: Option<rack.Device> = if det_src && !rack.is_device_instrument(dev) {
+            .Some(open_device(ins, rate, inputs, score, ms_to_frames(ins.latency_ms, rate))?)
         } else {
             .None
         }
@@ -941,6 +1227,141 @@ priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Valu
         out.push(node)
     }
     .Ok(out)
+}
+
+priv fn has_dsl_slot(nodes: Vec<NodeState>, device_id: str) -> bool {
+    for ni in 0..nodes.len() {
+        for si in 0..nodes[ni].slots.len() {
+            if nodes[ni].slots[si].id == device_id && nodes[ni].slots[si].kind == "dsl" { return true }
+        }
+    }
+    false
+}
+
+priv fn find_dsl_param(nodes: Vec<NodeState>, device_id: str, parameter: str) -> Option<rack.ParamInfo> {
+    for ni in 0..nodes.len() {
+        for si in 0..nodes[ni].slots.len() {
+            if nodes[ni].slots[si].id == device_id && nodes[ni].slots[si].kind == "dsl" {
+                let specs = rack.params_info(nodes[ni].slots[si].dev)
+                for pi in 0..specs.len() {
+                    if specs[pi].name == parameter { return .Some(specs[pi].clone()) }
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn map_normalized_value(p: rack.ParamInfo, raw: f64) -> f64 {
+    if p.unit.contains("|") && p.min == 0.0 && p.max == 0.0 {
+        let count = p.unit.split("|").len()
+        if count <= 1 { return 0.0 }
+        return js_round(raw * (count - 1).to_f64())
+    }
+    p.min + raw * (p.max - p.min)
+}
+
+priv fn map_automation_points(points: view std.json.Value, p: rack.ParamInfo) -> Result<std.json.Value, str> {
+    match points {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let item = items.slice(i, i + 1)[0]
+                match item {
+                    .Object { keys, values } => {
+                        let ob = std.json.object()
+                        let n = std.num.min<u64>(keys.len(), values.len())
+                        for j in 0..n {
+                            let k = keys.get(j).clone()
+                            if k == "value" {
+                                let raw = match values.get(j).as_f64() {
+                                    .Some(x) => x,
+                                    .None => return .Err("automation point value must be a number"),
+                                }
+                                ob.push(k, std.json.Value.from_f64(map_normalized_value(p, raw)))
+                            } else {
+                                ob.push(k, values.get(j).clone())
+                            }
+                        }
+                        out.push(ob.finish())
+                    },
+                    _ => out.push(item.clone()),
+                }
+            }
+            .Ok(.List { items: out })
+        },
+        _ => .Ok(points.to_owned()),
+    }
+}
+
+priv fn mapped_automation_row(row: view std.json.Value, p: rack.ParamInfo) -> Result<std.json.Value, str> {
+    match row {
+        .Object { keys, values } => {
+            let ob = std.json.object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                if k == "points" {
+                    let pts = map_automation_points(values.get(i), p)?
+                    ob.push(k, pts)
+                } else if k == "unit" {
+                    ob.push(k, .Str { value: "native" })
+                } else {
+                    ob.push(k, values.get(i).clone())
+                }
+            }
+            .Ok(ob.finish())
+        },
+        _ => .Ok(row.to_owned()),
+    }
+}
+
+priv fn map_dsl_automation(score: view std.json.Value, nodes: Vec<NodeState>) -> Result<std.json.Value, str> {
+    match score {
+        .Object { keys, values } => {
+            let ob = std.json.object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                if k == "automation" {
+                    match values.get(i) {
+                        .List { items } => {
+                            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                            for ai in 0..items.len() {
+                                let row = items.slice(ai, ai + 1)[0]
+                                let mut_row: std.json.Value = row.clone()
+                                match row.get_view("device") {
+                                    .Some(_) => {
+                                        let did = get_str(row, "device", "")
+                                        if has_dsl_slot(nodes, did) {
+                                            let param_name = get_str(row, "parameter", "")
+                                            let pid = get_str(row, "id", "${ai}")
+                                            let spec = match find_dsl_param(nodes, did, param_name) {
+                                                .Some(x) => x,
+                                                .None => return .Err("automation ${pid}: unknown parameter ${param_name} on dsl"),
+                                            }
+                                            if get_str(row, "unit", "") == "normalized" {
+                                                mut_row = mapped_automation_row(row, spec)?
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                out.push(mut_row)
+                            }
+                            ob.push(k, .List { items: out })
+                        },
+                        _ => ob.push(k, values.get(i).clone()),
+                    }
+                } else {
+                    ob.push(k, values.get(i).clone())
+                }
+            }
+            .Ok(ob.finish())
+        },
+        _ => .Ok(score.to_owned()),
+    }
 }
 
 priv fn add_track_audio(mut block: signal.Block, streamer: audioinput.AudioTrackStreamer, block_start: u64, n: u64, delay: u64) -> Result<(), str> {
@@ -1082,10 +1503,6 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
         .Err(e) => return .Err("MIX: ${e}"),
     }
     let mut_m = m
-    let mut_ev = match schedule.compile_events(tm, score_value, rate) {
-        .Ok(v) => v,
-        .Err(e) => return .Err("SCHEDULE: ${e}"),
-    }
     match graph.get_view("nodes") {
         .Some(nv) => match find_item_by_id(nv, pl.tap) {
             .Some(_) => {},
@@ -1104,6 +1521,11 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, args: std.json.
     let tap_latency = ms_to_frames(tap_path_ms, rate)
     let order = mixgraph.order(mut_m)
     let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs)?
+    let schedule_score = map_dsl_automation(score_value, nodes)?
+    let mut_ev = match schedule.compile_events(tm, schedule_score, rate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("SCHEDULE: ${e}"),
+    }
     let plan_notes: Vec<NodeNotes> = Vec.new<NodeNotes>()
     match graph.get_view("nodes") {
         .Some(nv) => match nv {

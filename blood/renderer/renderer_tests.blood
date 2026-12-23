@@ -179,8 +179,14 @@ test "native-empty-project-renders-silence" {
 test "native-refusals-and-memory-guard" {
     let plugin = render_err("{\"devices\":[{\"id\":\"d\",\"type\":\"plugin\",\"params\":{},\"plugin\":\"p\"}]}", plan_json(0, 256), "{}")
     assert plugin.contains("plugin")
-    let dsl = render_err("{\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"source\":\"0\"}]}", plan_json(0, 256), "{}")
-    assert dsl.contains("custom DSL")
+    let dsl_prefix = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{}"
+    let dsl_suffix = "}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    let missing = render_err("${dsl_prefix}${dsl_suffix}", plan_json(0, 256), "{}")
+    assert missing.contains("dsl requires source")
+    let badpatch = render_err("${dsl_prefix},\"patch\":\"nope\"${dsl_suffix}", plan_json(0, 256), "{}")
+    assert badpatch.contains("unknown built-in patch")
+    let badsrc = render_err("${dsl_prefix},\"source\":\"0\"${dsl_suffix}", plan_json(0, 256), "{}")
+    assert badsrc.contains("dsl compile error")
     let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}]}"
     let unbound = render_err(score, plan_json(0, 256), "{}")
     assert unbound.contains("unbound")
@@ -251,6 +257,57 @@ test "native-audio-clip-base64-asset" {
     let out3 = render_ok(score, plan_json(0, 2), args3)
     assert out3.channels[0][1] == -0.5f32
     assert out3.channels[1][0] == -0.25f32
+}
+
+test "native-dsl-render-matches-reference-cli" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/dsl_render.json") ?? ""
+        assert text.len() > 1000u64
+        let data = std.json.Value.parse(text)?
+        let rows = data.get("rows")?
+        assert rows.len() == 40u64
+        let errors: Vec<str> = []
+        for index in 0..rows.len() {
+            let row = rows.at(index)?
+            let name = row.get("name")?.as_str() ?? ""
+            let plan = row.get("plan")?
+            let frames = plan.get("frames")?.as_u64() ?? 0
+            let args = row.get("args")?
+            let audio = match render(row.get("score")?, plan, args) {
+                .Ok(output) => output,
+                .Err(reason) => {
+                    errors.push("${name}: ${reason}")
+                    continue
+                },
+            }
+            assert audio.channels.len() == 2
+            assert audio.rate == 48000
+            let reference = row.get("pcm")?
+            for ch in 0..2 {
+                let expected = std.enc.base64_decode_vec(reference.at(ch)?.as_str() ?? "", .Standard)?
+                assert frames > 0 && expected.len() == frames * 4 && audio.channels[ch].len() == frames
+                let peak: f64 = 0.0
+                let first = frames
+                for i in 0..frames {
+                    let sample = audio.channels[ch][i]
+                    assert std.f32.is_finite(sample)
+                    let actual = sample.to_f64()
+                    let target = std.f32.from_bits(std.bytes.load_u32_le(expected.view_of(), i * 4)).to_f64()
+                    let delta = std.f64.abs(target - actual)
+                    if delta > peak { peak = delta }
+                    if delta != 0.0 && first == frames { first = i }
+                }
+                if peak > 0.000001 {
+                    errors.push("${name} channel=${ch} first=${first} peak=${peak}")
+                }
+            }
+        }
+        if !errors.is_empty() {
+            for fault in errors {
+                std.test.fail_msg(fault)
+            }
+        }
+    }
 }
 
 test "native-memory-guard-covers-inputs" {

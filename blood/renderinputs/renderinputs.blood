@@ -475,8 +475,9 @@ priv fn preset_sfz(preset: str) -> Result<str, str> {
         s.push("<region> sample=gen/key_release.wav lokey=26 hikey=127 pitch_keycenter=60 pitch_keytrack=0 loop_mode=one_shot")
         return .Ok(s)
     }
-    if preset == "stock.strings" || preset == "stock.winds" || preset == "stock.brass" {
-        return .Err("UNSUPPORTED: stock.multisampler preset ${preset} is not supported")
+    match orchestra_preset_sfz(preset) {
+        .Some(sfz_text) => return .Ok(sfz_text),
+        .None => {},
     }
     .Err("UNSUPPORTED: unknown multisampler preset ${std.json.encode(preset)}; built-ins: stock.keys, stock.kit, stock.strings, stock.winds, stock.brass")
 }
@@ -508,6 +509,10 @@ priv fn builtin_sample(name: str) -> Result<wav.Audio, str> {
             }
             return .Ok(piano_note(center, li))
         }
+    }
+    match orchestra_sample(name) {
+        .Some(audio) => return .Ok(audio),
+        .None => {},
     }
     let kinds: [str; 4] = ["kick", "snare", "closedhat", "openhat"]
     for k in 0..4u64 {

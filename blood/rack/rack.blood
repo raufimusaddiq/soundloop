@@ -5,6 +5,7 @@ const DY: u8 = 2
 const SFX: u8 = 3
 const SMP: u8 = 4
 const VC: u8 = 5
+const DSL: u8 = 6
 const MAX_RATE: u64 = 384000
 
 pub struct Device {
@@ -15,6 +16,7 @@ pub struct Device {
     priv sfx: Option<spacefx.Device>
     priv smp: Option<sampler.Device>
     priv vc: Option<voices.Device>
+    priv dsl: Option<dspvm.Instance>
 }
 
 pub fn kind(d: Device) -> str {
@@ -27,6 +29,72 @@ pub fn is_instrument(kind: str) -> bool {
 
 pub fn supports_sidechain(kind: str) -> bool {
     kind == "stock.eq" || kind == "stock.compressor" || kind == "stock.gate"
+}
+
+pub struct ParamInfo {
+    pub name: str,
+    pub default_value: f64,
+    pub min: f64,
+    pub max: f64,
+    pub unit: str,
+}
+
+pub fn is_device_instrument(d: Device) -> bool {
+    if d.tag == DSL {
+        return match d.dsl {
+            .Some(inst) => dspvm.Instance.mode(inst) == dspvm.Mode.Instrument,
+            .None => false,
+        }
+    }
+    is_instrument(d.kind)
+}
+
+pub fn supports_sidechain_device(d: Device) -> bool {
+    if d.tag == DSL {
+        return match d.dsl {
+            .Some(inst) => dspvm.Instance.mode(inst) == dspvm.Mode.Effect,
+            .None => false,
+        }
+    }
+    supports_sidechain(d.kind)
+}
+
+pub fn params_info(d: Device) -> Vec<ParamInfo> {
+    let out: Vec<ParamInfo> = Vec.new<ParamInfo>()
+    if d.tag == DSL {
+        match d.dsl {
+            .Some(inst) => {
+                let specs = dspvm.Instance.param_specs(inst)
+                for i in 0..specs.len() {
+                    out.push(ParamInfo {
+                        name: specs[i].name.clone(),
+                        default_value: specs[i].default_value,
+                        min: specs[i].min,
+                        max: specs[i].max,
+                        unit: specs[i].unit.clone(),
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn open_dsl(prog: dspvm.Program, params: std.json.Value, tables: std.json.Value, rate: u64) -> Result<Device, str> {
+    if rate < 1u64 || rate > MAX_RATE {
+        return .Err("rack.open: sample rate must be between 1 and 384000 Hz")
+    }
+    let inst = match dspvm.Program.instantiate_with_tables(prog, params, tables) {
+        .Ok(x) => x,
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    let mut_inst = inst
+    match dspvm.Instance.set_sample_rate(mut mut_inst, rate.to_f64()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst) })
 }
 
 priv fn family(kind: str) -> Result<u8, str> {
@@ -198,22 +266,22 @@ priv fn open_inner(kind: str, params: std.json.Value, rate: u64, max_latency_ms:
             .Some(ms) => effects.open_with_latency(kind, params, rate, ms)?,
             .None => effects.open(kind, params, rate)?,
         }
-        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None })
+        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None })
     }
     if fam == DY {
         let dev = dynamics.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None })
+        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None, dsl: .None })
     }
     if fam == SFX {
         let dev = spacefx.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None })
+        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None, dsl: .None })
     }
     if fam == SMP {
         let dev = sampler.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None })
+        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None, dsl: .None })
     }
     let dev = voices.open(kind, params, rate)?
-    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev) })
+    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev), dsl: .None })
 }
 
 pub fn validate_block(block: signal.Block) -> Result<(), str> {
@@ -226,15 +294,15 @@ pub fn validate_block(block: signal.Block) -> Result<(), str> {
     .Ok(())
 }
 
-priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Result<(), str> {
+priv fn check_context(d: Device, ctx: view signal.Context, frames: u64) -> Result<(), str> {
     if !std.f64.is_finite(ctx.bpm) || ctx.bpm <= 0.0 {
         return .Err("rack.process: bpm must be finite and positive")
     }
     if !std.f64.is_finite(ctx.bpm_end) || ctx.bpm_end <= 0.0 {
         return .Err("rack.process: bpm_end must be finite and positive")
     }
-    if !is_instrument(kind) && (!ctx.notes.is_empty() || !ctx.controls.is_empty()) {
-        return .Err("rack.process: note input is unsupported for ${kind}")
+    if !is_device_instrument(d) && (!ctx.notes.is_empty() || !ctx.controls.is_empty()) {
+        return .Err("rack.process: note input is unsupported for ${d.kind}")
     }
     for i in 0..ctx.controls.len() {
         let control = ctx.controls[i]
@@ -260,8 +328,8 @@ priv fn check_context(kind: str, ctx: view signal.Context, frames: u64) -> Resul
         }
     }
     if ctx.sidechain is .Some(sc) {
-        if !supports_sidechain(kind) {
-            return .Err("rack.process: sidechain is unsupported for ${kind}")
+        if !supports_sidechain_device(d) {
+            return .Err("rack.process: sidechain is unsupported for ${d.kind}")
         }
         if sc.left.len() != frames || sc.right.len() != frames {
             return .Err("rack.process: sidechain length must match the audio block")
@@ -345,9 +413,102 @@ priv fn check_output(kind: str, block: signal.Block) -> Result<(), str> {
     .Ok(())
 }
 
+priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view signal.Context, instrument: bool) -> Result<(), str> {
+    let n = block.left.len()
+    match dspvm.Instance.set_bpm(mut inst, ctx.bpm) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    let left: Vec<f64> = Vec.with_capacity<f64>(n)
+    let right: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        left.push(block.left[i].to_f64())
+        right.push(block.right[i].to_f64())
+    }
+    let side_left: Vec<f64> = Vec.new<f64>()
+    let side_right: Vec<f64> = Vec.new<f64>()
+    match ctx.sidechain {
+        .Some(sc) => {
+            for i in 0..n {
+                side_left.push(sc.left[i].to_f64())
+                side_right.push(sc.right[i].to_f64())
+            }
+        },
+        .None => {},
+    }
+    let note_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
+    if instrument {
+        for i in 0..ctx.notes.len() {
+            let off = ctx.notes[i].offset
+            let pitch = ctx.notes[i].pitch.to_f64()
+            let vel = ctx.notes[i].velocity.to_f64()
+            let dur = ctx.notes[i].duration
+            if ctx.notes[i].legato {
+                note_events.push(dspvm.Event.note_legato(off, pitch, vel, dur))
+            } else {
+                note_events.push(dspvm.Event.note(off, pitch, vel, dur))
+            }
+        }
+    }
+    let ctrl_events: Vec<dspvm.Event> = Vec.new<dspvm.Event>()
+    let param_events: Vec<dspvm.ParamEvent> = Vec.new<dspvm.ParamEvent>()
+    for i in 0..ctx.events.len() {
+        let par = ctx.events[i].parameter.clone()
+        let off = ctx.events[i].offset
+        let val = ctx.events[i].value
+        if instrument && par == "pitchBend" {
+            ctrl_events.push(dspvm.Event.pitch_bend(off, val))
+        } else if instrument && (par == "cc1" || par == "modWheel") {
+            ctrl_events.push(dspvm.Event.cc(off, 1.0, val))
+        } else if instrument && par == "cc11" {
+            ctrl_events.push(dspvm.Event.cc(off, 11.0, val))
+        } else if instrument && (par == "cc64" || par == "sustain") {
+            ctrl_events.push(dspvm.Event.cc(off, 64.0, val))
+        } else {
+            param_events.push(dspvm.ParamEvent { offset: off.to_f64(), parameter: par.clone(), value: val })
+        }
+    }
+    let events: Vec<dspvm.Event> = Vec.with_capacity<dspvm.Event>(note_events.len() + ctrl_events.len())
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < note_events.len() || ib < ctrl_events.len() {
+        let take_note = if ia >= note_events.len() { false } else if ib >= ctrl_events.len() { true } else { note_events[ia].offset <= ctrl_events[ib].offset }
+        if take_note {
+            events.push(note_events[ia])
+            ia += 1
+        } else {
+            events.push(ctrl_events[ib])
+            ib += 1
+        }
+    }
+    let audio = match dspvm.Instance.process_with_sidechain(mut inst, left, right, side_left, side_right, events, param_events) {
+        .Ok(x) => x,
+        .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
+    }
+    if audio.left.len() != n || audio.right.len() != n {
+        return .Err("dsl: output length mismatch")
+    }
+    for i in 0..n {
+        block.left[i] = audio.left[i].to_f32()
+        block.right[i] = audio.right[i].to_f32()
+    }
+    .Ok(())
+}
+
 pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
     validate_block(block)?
-    check_context(d.kind, ctx, block.left.len())?
+    check_context(d, ctx, block.left.len())?
+    if d.tag == DSL {
+        let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.process: missing dsl device state"),
+        }
+        let instrument = dspvm.Instance.mode(inst) == dspvm.Mode.Instrument
+        let res = dsl_process(mut inst, mut block, ctx, instrument)
+        d.dsl = .Some(inst)
+        if res.is_ok() { check_output(d.kind, block)? }
+        return res
+    }
     if d.tag == FX {
         let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
             .Some(x) => x,
@@ -399,6 +560,16 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
 }
 
 pub fn reset(mut d: Device) {
+    if d.tag == DSL {
+        let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
+            .Some(x) => x,
+            .None => return,
+        }
+        let mut_inst = inst
+        dspvm.Instance.reset(mut mut_inst)
+        d.dsl = .Some(mut_inst)
+        return
+    }
     if d.tag == FX {
         let dev = match std.mem.replace<std.Option<effects.Device>>(mut d.fx, .None) {
             .Some(x) => x,
@@ -453,6 +624,16 @@ pub fn latency(d: Device) -> u64 {
 }
 
 pub fn telemetry(d: Device) -> std.json.Value {
+    if d.tag == DSL {
+        match d.dsl {
+            .Some(inst) => {
+                let o = std.json.object()
+                o.push("voices", std.json.Value.from_u64(dspvm.Instance.active_voices(inst)))
+                return o.finish()
+            },
+            .None => return std.json.Value.Null,
+        }
+    }
     if d.fx is .Some(dev) { return effects.telemetry(dev) }
     if d.dy is .Some(dev) { return dynamics.telemetry(dev) }
     if d.sfx is .Some(dev) { return spacefx.telemetry(dev) }
@@ -462,9 +643,22 @@ pub fn telemetry(d: Device) -> std.json.Value {
 }
 
 pub fn set_param(mut d: Device, name: str, value: f64) -> Result<(), str> {
+    if d.tag == DSL {
+        let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
+            .Some(x) => x,
+            .None => return .Err("rack.set_param: missing dsl device state"),
+        }
+        let mut_inst = inst
+        let res = dspvm.Instance.set_param(mut mut_inst, name, value)
+        d.dsl = .Some(mut_inst)
+        return match res {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err("dsl: ${dspvm.Error.text(e)}"),
+        }
+    }
     if d.tag == VC {
         let dev = match std.mem.replace<Option<voices.Device>>(mut d.vc, .None) {
-            .Some(value) => value,
+            .Some(voice_dev) => voice_dev,
             .None => return .Err("rack.set_param: missing voice device state"),
         }
         let status = voices.set_param(mut dev, name, value)

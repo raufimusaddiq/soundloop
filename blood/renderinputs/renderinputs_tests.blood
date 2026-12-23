@@ -129,11 +129,94 @@ test "native-renderinputs-builtin-preset-generators" {
             .Err(e) => e.contains("UNSUPPORTED: built-in sample"),
         }
         assert unknown
-        let orchestra = match preset_sfz("stock.strings") {
-            .Ok(_) => false,
-            .Err(e) => e.contains("UNSUPPORTED: stock.multisampler preset"),
+        let strings = match preset_sfz("stock.strings") {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
         }
-        assert orchestra
+        assert strings.contains("sample=gen/strings_36_soft.wav")
+        assert strings.contains("sample=gen/strings_84_hard.wav")
+        assert strings.contains("loop_mode=loop_sustain")
+        let winds = match preset_sfz("stock.winds") {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+        assert winds.contains("sample=gen/winds_48_soft.wav")
+        assert winds.contains("sample=gen/winds_84_hard.wav")
+        let brass = match preset_sfz("stock.brass") {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); "" },
+        }
+        assert brass.contains("sample=gen/brass_36_soft.wav")
+        assert brass.contains("sample=gen/brass_84_hard.wav")
+        let bad_sample = match builtin_sample("gen/strings_99_soft.wav") {
+            .Ok(_) => false,
+            .Err(e) => e.contains("UNSUPPORTED: built-in sample"),
+        }
+        assert bad_sample
+        let bad_preset = match preset_sfz("stock.nope") {
+            .Ok(_) => false,
+            .Err(e) => e.contains("UNSUPPORTED: unknown multisampler preset"),
+        }
+        assert bad_preset
+    }
+}
+
+test "native-renderinputs-orchestra-samples-match-legacy" {
+    provide { std.sys.SystemFs } {
+        for preset: str in ["stock.strings", "stock.winds", "stock.brass"] {
+            let text = match preset_sfz(preset) {
+                .Ok(v) => v,
+                .Err(e) => { std.test.fail_msg(e); return },
+            }
+            let parsed = match sfz.parse(text) {
+                .Ok(v) => v,
+                .Err(e) => { std.test.fail_msg(e); return },
+            }
+            let expected_regions: u64 = if preset == "stock.winds" { 12u64 } else { 15u64 }
+            assert parsed.regions.len() == expected_regions
+        }
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/sfz_generated.json")?)?
+        let samples = fixture.get("samples")?
+        let count: u64 = match samples {
+            .Object { keys, values: _ } => keys.len(),
+            _ => 0u64,
+        }
+        let checked: u64 = 0u64
+        for ki in 0..count {
+            let name: str = match samples {
+                .Object { keys, values: _ } => keys.get(ki).clone(),
+                _ => "",
+            }
+            if name.contains("strings") || name.contains("winds") || name.contains("brass") {
+                let expected: std.json.Value = match samples {
+                    .Object { keys: _, values } => values.get(ki).clone(),
+                    _ => .Null,
+                }
+                let audio = match builtin_sample(name) {
+                    .Ok(a) => a,
+                    .Err(reason) => {
+                        std.test.fail_msg(reason)
+                        wav.Audio { rate: 0u64, channels: Vec.new<Vec<f32>>() }
+                    },
+                }
+                assert audio.rate == (expected.get("rate")?.as_u64() ?? 0u64)
+                assert audio.channels.len() == (expected.get("channels")?.as_u64() ?? 0u64)
+                assert audio.channels[0].len() == (expected.get("frames")?.as_u64() ?? 0u64)
+                let expected_samples = expected.get("samples")?
+                for ci in 0..audio.channels.len() {
+                    let list = expected_samples.at(ci)?
+                    for si in 0..list.len() {
+                        let row = list.at(si)?
+                        let index = row.get("index")?.as_u64() ?? 0u64
+                        let want = row.get("value")?.as_f64() ?? 0.0
+                        let got = audio.channels[ci][index].to_f64()
+                        assert std.f64.abs(got - want) <= 1e-6
+                    }
+                }
+                checked += 1u64
+            }
+        }
+        assert checked == 3u64
     }
 }
 

@@ -1,0 +1,625 @@
+namespace dspvm_tests
+
+priv fn json_or_null(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn patch_text(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("../studio/dsp/patches/${name}.js") ?? ""
+}
+
+priv fn close(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { d = -d }
+    d <= 1e-12
+}
+
+priv fn jtxt2(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+priv fn jnum2(v: std.json.Value) -> u64 {
+    v.as_u64() ?? 0
+}
+
+priv fn jlen2(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()),
+        _ => 0,
+    }
+}
+
+priv fn jkey(v: std.json.Value, i: u64) -> str {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            if i < n { keys.get(i).clone() } else { "" }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => "",
+    }
+}
+
+priv fn jval(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            if i < n { values.get(i).clone() } else { .Null }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .Null,
+    }
+}
+
+priv fn b64hex(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    try { std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => [] }
+}
+
+priv fn f32_at(bytes: Vec<u8>, at: u64) -> f64 {
+    let bits = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8u32) | (bytes[at + 2].to_u32() << 16u32) | (bytes[at + 3].to_u32() << 24u32)
+    std.f32.from_bits(bits).to_f64()
+}
+
+priv fn sample_input(i: u64) -> f64 {
+    ((i % 7).to_f64() - 3.0) / 8.0
+}
+
+priv fn sample_input_r(i: u64) -> f64 {
+    (((i * 3) % 5).to_f64() - 2.0) / 8.0
+}
+
+
+test "native-dspvm-effect-bitcrush-equivalent-on-scalar-vector" {
+    let src = "const params = { bits: { default: 2, min: 1, max: 16 }, downsample: { default: 2, min: 1, max: 40 }, mix: { default: 1, min: 0, max: 1 }, outputGain: { default: 1, min: 0, max: 4 } }\nconst state = { count: 0, holdL: 0, holdR: 0, gain: 1 }\nfunction process(inL, inR, p, s, d, ctx) {\n  s.count = s.count + 1\n  if (s.count >= p.downsample) {\n    s.count = 0\n    s.gain = Math.pow(2, Math.max(1, p.bits) - 1)\n    s.holdL = Math.round(inL * s.gain) / s.gain\n    s.holdR = Math.round(inR * s.gain) / s.gain\n  }\n  return [(inL * (1 - p.mix) + s.holdL * p.mix) * p.outputGain, (inR * (1 - p.mix) + s.holdR * p.mix) * p.outputGain]\n}\n"
+    match dspvm.compile(src) {
+        .Ok(prog) => {
+            assert prog.mode == dspvm.Mode.Effect
+            assert prog.params.len() == 4u64
+            assert prog.state.len() == 4u64
+            assert prog.code_ops > 0u64
+            assert prog.memory_bytes > 0u64 && prog.memory_bytes <= dspvm.MAX_MEMORY_BYTES
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [0.3, 0.7, 0.1, 0.9]
+                    let right: Vec<f64> = [-0.4, 0.2, -0.8, 0.6]
+                    let ev: Vec<dspvm.Event> = []
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(audio) => {
+                            assert audio.left.len() == 4u64
+                            assert audio.right.len() == 4u64
+                            assert close(audio.left[0], 0.0)
+                            assert close(audio.right[0], 0.0)
+                            assert close(audio.left[1], 0.5)
+                            assert close(audio.right[1], 0.0)
+                            assert close(audio.left[2], 0.5)
+                            assert close(audio.right[2], 0.0)
+                            assert close(audio.left[3], 1.0)
+                            assert close(audio.right[3], 0.5)
+                            match dspvm.Instance.state_value(inst, 0) {
+                                .Some(v) => assert v == 0.0,
+                                .None => assert false,
+                            }
+                        },
+                        .Err(e) => { std.test.fail_msg("process failed: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("instantiate failed: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("compile failed: ${dspvm.Error.text(e)}"); assert false },
+    }
+}
+
+test "native-dspvm-real-bitcrush-patch-text" {
+    provide { std.sys.SystemFs } {
+        let src = patch_text("bitcrush")
+        assert src.len() > 100u64
+        match dspvm.compile(src) {
+            .Ok(prog) => {
+                assert prog.mode == dspvm.Mode.Effect
+                assert prog.params.len() == 4u64
+                match dspvm.Program.instantiate(prog, .Null) {
+                    .Ok(inst) => {
+                        let left: Vec<f64> = [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25]
+                        let right: Vec<f64> = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+                        let ev: Vec<dspvm.Event> = []
+                        match dspvm.Instance.process(mut inst, left, right, ev) {
+                            .Ok(audio) => {
+                                assert audio.left.len() == 8u64
+                                assert close(audio.left[0], 0.0)
+                                assert close(audio.left[3], 0.0)
+                                assert close(audio.left[4], 0.25)
+                                assert close(audio.left[7], 0.25)
+                                assert close(audio.right[4], 0.5)
+                                assert close(audio.right[7], 0.5)
+                            },
+                            .Err(e) => { std.test.fail_msg("bitcrush process failed: ${dspvm.Error.text(e)}"); assert false },
+                        }
+                    },
+                    .Err(e) => { std.test.fail_msg("bitcrush instantiate failed: ${dspvm.Error.text(e)}"); assert false },
+                }
+            },
+            .Err(e) => { std.test.fail_msg("bitcrush compile failed: ${dspvm.Error.text(e)}"); assert false },
+        }
+    }
+}
+
+test "native-dspvm-real-fm-ep-patch-text" {
+    provide { std.sys.SystemFs } {
+        let src = patch_text("fm_ep")
+        assert src.len() > 100u64
+        match dspvm.compile(src) {
+            .Ok(prog) => {
+                assert prog.mode == dspvm.Mode.Instrument
+                assert prog.polyphony == 8u64
+                assert prog.params.len() == 5u64
+                match dspvm.Program.instantiate(prog, .Null) {
+                    .Ok(inst) => {
+                        let left: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                        let right: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                        let ev: Vec<dspvm.Event> = [dspvm.Event.note(0, 69.0, 127.0, 64)]
+                        match dspvm.Instance.process(mut inst, left, right, ev) {
+                            .Ok(audio) => {
+                                assert audio.left.len() == 8u64
+                                assert audio.left[0] == 0.0
+                                assert close(audio.left[1], 0.0018895506913942659)
+                                assert close(audio.left[2], 0.006474960614925621)
+                                assert close(audio.left[3], 0.012140640620073808)
+                                assert audio.right[3] == audio.left[3]
+                                assert dspvm.Instance.active_voices(inst) == 1u64
+                            },
+                            .Err(e) => { std.test.fail_msg("fm_ep process failed: ${dspvm.Error.text(e)}"); assert false },
+                        }
+                    },
+                    .Err(e) => { std.test.fail_msg("fm_ep instantiate failed: ${dspvm.Error.text(e)}"); assert false },
+                }
+            },
+            .Err(e) => { std.test.fail_msg("fm_ep compile failed: ${dspvm.Error.text(e)}"); assert false },
+        }
+    }
+}
+
+test "native-dspvm-authoring-helpers-loops-stereo-voice-state" {
+    let effect = "const params = { g: { default: 2, min: 0, max: 3 } }\nfunction add(a, b) { return a + b }\nfunction process(inL, inR, p, s, d, ctx) {\n  let sum = 0\n  for (let i = 0; i < 4; i++) { sum = add(sum, i) }\n  return [sum * p.g + inL, sum * p.g + inR]\n}\n"
+    match dspvm.compile(effect) {
+        .Ok(prog) => {
+            match dspvm.Program.instantiate(prog, json_or_null("{\"g\": 5}")) {
+                .Ok(inst) => {
+                    match dspvm.Instance.get_param(inst, "g") {
+                        .Some(v) => assert v == 3.0,
+                        .None => assert false,
+                    }
+                    let left: Vec<f64> = [1.0]
+                    let right: Vec<f64> = [2.0]
+                    let ev: Vec<dspvm.Event> = []
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(audio) => {
+                            assert close(audio.left[0], 19.0)
+                            assert close(audio.right[0], 20.0)
+                        },
+                        .Err(e) => { std.test.fail_msg("helper effect process failed: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("helper effect instantiate failed: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("helper effect compile failed: ${dspvm.Error.text(e)}"); assert false },
+    }
+    let voice = "const state = { n: 0 }\nfunction voice(v, p, s, d) { s.n = s.n + 1; return s.n }\n"
+    match dspvm.compile(voice) {
+        .Ok(prog) => {
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [0.0, 0.0, 0.0]
+                    let right: Vec<f64> = [0.0, 0.0, 0.0]
+                    let ev: Vec<dspvm.Event> = [dspvm.Event.note(0, 69.0, 127.0, 16), dspvm.Event.note(1, 60.0, 127.0, 16)]
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(audio) => {
+                            assert close(audio.left[0], 1.0)
+                            assert close(audio.left[1], 3.0)
+                            assert close(audio.left[2], 5.0)
+                            assert close(audio.right[2], 5.0)
+                        },
+                        .Err(e) => { std.test.fail_msg("voice state process failed: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("voice state instantiate failed: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("voice state compile failed: ${dspvm.Error.text(e)}"); assert false },
+    }
+}
+
+test "native-dspvm-state-arrays-tables-and-delays" {
+    let src = "const params = {}\nconst state = { bank: [1, 2] }\nconst delays = { echo: 4 }\nconst tables = { wt: [0, 1] }\nfunction process(inL, inR, p, s, d, ctx, t) {\n  s.bank[1] = s.bank[1] + inL\n  let x = readTable(t.wt, 0.25)\n  let y = readDelay(d.echo, 1) + writeDelay(d.echo, inR)\n  return [s.bank[1] + x, y]\n}\n"
+    match dspvm.compile(src) {
+        .Ok(prog) => {
+            assert prog.state_arrays.len() == 1u64
+            assert prog.tables.len() == 1u64
+            assert prog.delays.len() == 1u64
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [1.0, 5.0]
+                    let right: Vec<f64> = [2.0, 4.0]
+                    let ev: Vec<dspvm.Event> = []
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(audio) => {
+                            assert close(audio.left[0], 3.5)
+                            assert close(audio.right[0], 2.0)
+                            assert close(audio.left[1], 8.5)
+                            assert close(audio.right[1], 6.0)
+                        },
+                        .Err(e) => { std.test.fail_msg("table/delay process failed: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("table/delay instantiate failed: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("table/delay compile failed: ${dspvm.Error.text(e)}"); assert false },
+    }
+}
+
+test "native-dspvm-typed-errors-and-limits" {
+    match dspvm.compile("function voice(v,p,s,d){ return 1 + }") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == dspvm.ErrorKind.Parse,
+    }
+    match dspvm.compile("function f(x) { return f(x) }\nfunction voice(v,p,s,d) { return f(1) }") {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            if e.kind != dspvm.ErrorKind.Unsupported || !e.message.contains("recursive call to helper") {
+                std.test.fail_msg("recursion error: ${dspvm.Error.text(e)}")
+            }
+        },
+    }
+    match dspvm.compile("function voice(v,p,s,d) { p.x = 2; return 0 }") {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            if e.kind != dspvm.ErrorKind.Unsupported { std.test.fail_msg("assign param error: ${dspvm.Error.text(e)}") }
+        },
+    }
+    match dspvm.compile("const delays = { d: 2097152 }\nfunction process(inL,inR,p,s,d,ctx){ return [inL, inR] }") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == dspvm.ErrorKind.Limit,
+    }
+    match dspvm.compile("const polyphony = 40\nfunction voice(v,p,s,d){ return 0 }") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == dspvm.ErrorKind.Unsupported,
+    }
+    match dspvm.compile("const params = { a: { default: 0, min: 0, max: 1 } }\nfunction process(inL,inR,p,s,d,ctx){ return [p.a, inR] }") {
+        .Ok(prog) => {
+            match dspvm.Program.instantiate(prog, json_or_null("{\"zzz\": 1}")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == dspvm.ErrorKind.Invalid,
+            }
+            match dspvm.Program.instantiate(prog, json_or_null("{\"a\": 0.5}")) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [0.0]
+                    let right: Vec<f64> = [0.0]
+                    let bad_ev: Vec<dspvm.Event> = [dspvm.Event.note(4, 60.0, 100.0, 4)]
+                    match dspvm.Instance.process(mut inst, left, right, bad_ev) {
+                        .Ok(_) => assert false,
+                        .Err(e) => assert e.kind == dspvm.ErrorKind.Invalid,
+                    }
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    let array_bad = "const state = { bank: [1, 2] }\nfunction process(inL,inR,p,s,d,ctx){ s.bank[inL] = 3; return [s.bank[0], inR] }"
+    match dspvm.compile(array_bad) {
+        .Ok(prog) => {
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [5.0]
+                    let right: Vec<f64> = [0.0]
+                    let ev: Vec<dspvm.Event> = []
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(_) => assert false,
+                        .Err(e) => assert e.kind == dspvm.ErrorKind.Runtime && e.message.contains("state array index"),
+                    }
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "native-dspvm-fixture-all-26-patches-within-1e-6" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../fixtures/blood/dspvm_models.json") ?? ""
+        assert text.len() > 1000u64
+        let fixture = json_or_null(text)
+        let frames = jnum2(fixture.get("frames") ?? .Null)
+        assert frames == 256u64
+        let patches = fixture.get("patches") ?? .Null
+        let count = jlen2(patches)
+        assert count == 26u64
+        for pi in 0..count {
+            let name = jkey(patches, pi)
+            if name == "" { std.test.fail_msg("fixture patch ${pi} has no name"); assert false }
+            let row = jval(patches, pi)
+            let kind = jtxt2(row.get("kind") ?? .Null)
+            let src = patch_text(name)
+            if src.len() == 0 { std.test.fail_msg("patch ${name} source missing"); assert false }
+            match dspvm.compile(src) {
+                .Ok(prog) => {
+                    let expect_mode = if kind == "instrument" { dspvm.Mode.Instrument } else { dspvm.Mode.Effect }
+                    if prog.mode != expect_mode { std.test.fail_msg("patch ${name} mode mismatch"); assert false }
+                    match dspvm.Program.instantiate_with_tables(prog, .Null, .Null) {
+                        .Ok(inst) => {
+                            let left: Vec<f64> = Vec.with_capacity<f64>(frames)
+                            let right: Vec<f64> = Vec.with_capacity<f64>(frames)
+                            for i in 0..frames {
+                                left.push(sample_input(i))
+                                right.push(sample_input_r(i))
+                            }
+                            let ev: Vec<dspvm.Event> = if kind == "instrument" {
+                                [dspvm.Event.note(0, 60.0, 100.0, 200), dspvm.Event.note(16, 67.0, 80.0, 120)]
+                            } else {
+                                []
+                            }
+                            match dspvm.Instance.process(mut inst, left, right, ev) {
+                                .Ok(audio) => {
+                                    let want_l = b64hex(jtxt2(row.get("left") ?? .Null))
+                                    let want_r = b64hex(jtxt2(row.get("right") ?? .Null))
+                                    if want_l.len() != frames * 4u64 || want_r.len() != frames * 4u64 {
+                                        std.test.fail_msg("patch ${name} fixture sample bytes wrong"); assert false
+                                    }
+                                    for i in 0..frames {
+                                        let el = f32_at(want_l, i * 4)
+                                        let er = f32_at(want_r, i * 4)
+                                        let dl = audio.left[i] - el
+                                        let dr = audio.right[i] - er
+                                        let al = if dl < 0.0 { -dl } else { dl }
+                                        let ar = if dr < 0.0 { -dr } else { dr }
+                                        if al > 1e-6 || ar > 1e-6 {
+                                            std.test.fail_msg("patch ${name} frame ${i}: got (${audio.left[i]}, ${audio.right[i]}) want (${el}, ${er})")
+                                        }
+                                    }
+                                },
+                                .Err(e) => { std.test.fail_msg("patch ${name} process failed: ${dspvm.Error.text(e)}"); assert false },
+                            }
+                        },
+                        .Err(e) => { std.test.fail_msg("patch ${name} instantiate failed: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("patch ${name} compile failed: ${dspvm.Error.text(e)}"); assert false },
+            }
+        }
+    }
+}
+
+
+test "native-dspvm-host-bound-tables" {
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let asset_src = "const tables = { w: \"asset:${hash}\" }\nfunction voice(v, p, s, d, t) { return readTable(t.w, 0.25) }"
+    match dspvm.compile(asset_src) {
+        .Ok(prog) => {
+            assert prog.tables.len() == 1u64
+            assert prog.tables[0].frames == 1u64
+            assert prog.tables[0].kind == dspvm.TableKind.Asset
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(_) => { std.test.fail_msg("missing asset table must fail"); assert false },
+                .Err(e) => {
+                    if e.kind != dspvm.ErrorKind.Invalid || !e.message.contains("needs asset") {
+                        std.test.fail_msg("missing asset error: ${dspvm.Error.text(e)}")
+                    }
+                },
+            }
+            match dspvm.Program.instantiate_with_tables(prog, .Null, json_or_null("{\"w\": [0, 1]}")) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [0.0]
+                    let right: Vec<f64> = [0.0]
+                    let ev: Vec<dspvm.Event> = [dspvm.Event.note(0, 69.0, 127.0, 8)]
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(audio) => assert close(audio.left[0], 0.5) && close(audio.right[0], 0.5),
+                        .Err(e) => { std.test.fail_msg("asset table process: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("asset table bind: ${dspvm.Error.text(e)}"); assert false },
+            }
+            match dspvm.Program.instantiate_with_tables(prog, .Null, json_or_null("{\"zz\": [0, 1]}")) {
+                .Ok(_) => { std.test.fail_msg("unknown table binding must fail"); assert false },
+                .Err(e) => assert e.kind == dspvm.ErrorKind.Invalid && e.message.contains("unknown table"),
+            }
+        },
+        .Err(e) => { std.test.fail_msg("asset compile: ${dspvm.Error.text(e)}"); assert false },
+    }
+    let slot_src = "const tables = { w: { frames: 2 } }\nfunction voice(v, p, s, d, t) { return readTable(t.w, 0.25) }"
+    match dspvm.compile(slot_src) {
+        .Ok(prog) => {
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(_) => { std.test.fail_msg("unbound slot must fail"); assert false },
+                .Err(e) => assert e.kind == dspvm.ErrorKind.Invalid && e.message.contains("is not bound"),
+            }
+            match dspvm.Program.instantiate_with_tables(prog, .Null, json_or_null("{\"w\": {\"data\": [0, 1, 0, -1], \"frames\": 2}}")) {
+                .Ok(_) => {},
+                .Err(e) => { std.test.fail_msg("slot bind: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("slot compile: ${dspvm.Error.text(e)}"); assert false },
+    }
+    let builtin_src = "const tables = { w: \"builtin:glass_bell\" }\nfunction voice(v, p, s, d, t) { return readTable2D(t.w, 0.5, 0.25) }"
+    match dspvm.compile(builtin_src) {
+        .Ok(prog) => {
+            assert prog.tables.len() == 1u64
+            assert prog.tables[0].kind == dspvm.TableKind.Builtin
+            assert prog.tables[0].frames == 8u64
+            assert prog.tables[0].length == 16384u64
+            assert prog.tables[0].data.len() == 16384u64
+            assert std.f64.is_finite(prog.tables[0].data[0])
+            assert std.f64.is_finite(prog.tables[0].data[1])
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [0.0]
+                    let right: Vec<f64> = [0.0]
+                    let ev: Vec<dspvm.Event> = [dspvm.Event.note(0, 69.0, 127.0, 8)]
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(audio) => assert std.f64.is_finite(audio.left[0]),
+                        .Err(e) => { std.test.fail_msg("builtin process: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("builtin instantiate: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("builtin compile: ${dspvm.Error.text(e)}"); assert false },
+    }
+    let bad_frames = "const tables = { w: { data: [0, 1], frames: 1025 } }\nfunction voice(v, p, s, d) { return 0 }"
+    match dspvm.compile(bad_frames) {
+        .Ok(_) => { std.test.fail_msg("bad frames must fail"); assert false },
+        .Err(e) => {
+            if e.kind != dspvm.ErrorKind.Unsupported || !e.message.contains("frames must be an integer in 1..1024") {
+                std.test.fail_msg("bad frames error: ${dspvm.Error.text(e)}")
+            }
+        },
+    }
+}
+
+test "native-dspvm-mid-block-param-automation" {
+    let src = "const params = { g: { default: 1, min: 0, max: 2 } }\nfunction process(inL, inR, p, s, d, ctx) { return [inL * p.g, inR * p.g] }"
+    match dspvm.compile(src) {
+        .Ok(prog) => {
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [1.0, 1.0, 1.0, 1.0]
+                    let right: Vec<f64> = [2.0, 2.0, 2.0, 2.0]
+                    let ev: Vec<dspvm.Event> = []
+                    let auto: Vec<dspvm.ParamEvent> = [
+                        dspvm.ParamEvent { offset: 2.0, parameter: "g", value: 0.5 },
+                        dspvm.ParamEvent { offset: 4.0, parameter: "g", value: 2.0 },
+                        dspvm.ParamEvent { offset: -2.0, parameter: "g", value: 1.5 },
+                    ]
+                    match dspvm.Instance.process_auto(mut inst, left, right, ev, auto) {
+                        .Ok(audio) => {
+                            assert close(audio.left[0], 1.5)
+                            assert close(audio.left[1], 1.5)
+                            assert close(audio.left[2], 0.5)
+                            assert close(audio.left[3], 0.5)
+                            assert close(audio.right[0], 3.0)
+                            assert close(audio.right[3], 1.0)
+                            match dspvm.Instance.get_param(inst, "g") {
+                                .Some(v) => assert close(v, 0.5),
+                                .None => assert false,
+                            }
+                        },
+                        .Err(e) => { std.test.fail_msg("automation process: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                    let left2: Vec<f64> = [1.0, 1.0]
+                    let right2: Vec<f64> = [1.0, 1.0]
+                    let auto2: Vec<dspvm.ParamEvent> = [dspvm.ParamEvent { offset: 0.0, parameter: "g", value: 5.0 }]
+                    match dspvm.Instance.process_auto(mut inst, left2, right2, ev, auto2) {
+                        .Ok(audio) => {
+                            assert close(audio.left[0], 2.0)
+                            assert close(audio.left[1], 2.0)
+                            match dspvm.Instance.get_param(inst, "g") {
+                                .Some(v) => assert close(v, 2.0),
+                                .None => assert false,
+                            }
+                        },
+                        .Err(e) => { std.test.fail_msg("automation clamp: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                    let bad: Vec<dspvm.ParamEvent> = [dspvm.ParamEvent { offset: 0.0, parameter: "zzz", value: 1.0 }]
+                    match dspvm.Instance.process_auto(mut inst, left2, right2, ev, bad) {
+                        .Ok(_) => { std.test.fail_msg("unknown automation param must fail"); assert false },
+                        .Err(e) => assert e.kind == dspvm.ErrorKind.Invalid && e.message.contains("unknown param"),
+                    }
+                    let bad_off: Vec<dspvm.ParamEvent> = [dspvm.ParamEvent { offset: std.f64.NAN, parameter: "g", value: 1.0 }]
+                    match dspvm.Instance.process_auto(mut inst, left2, right2, ev, bad_off) {
+                        .Ok(_) => { std.test.fail_msg("non-finite automation offset must fail"); assert false },
+                        .Err(e) => assert e.kind == dspvm.ErrorKind.Invalid && e.message.contains("offset must be a finite number"),
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("automation instantiate: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("automation compile: ${dspvm.Error.text(e)}"); assert false },
+    }
+}
+
+test "native-dspvm-models-and-limit-errors" {
+    let svf_src = "const delays = { l: 3 }\nfunction process(l, r, p, s, d, ctx) { return [svf(d.l, l, 1000, 0.5, 0), r] }"
+    match dspvm.compile(svf_src) {
+        .Ok(_) => { std.test.fail_msg("svf short delay must fail"); assert false },
+        .Err(e) => {
+            if e.kind != dspvm.ErrorKind.Unsupported || e.message != "svf needs a delay line of at least 4 samples" {
+                std.test.fail_msg("svf delay error: ${dspvm.Error.text(e)}")
+            }
+        },
+    }
+    let arity_src = "const delays = { l: 3 }\nfunction process(l, r, p, s, d, ctx) { return [resonate(d.l, l, 440), r] }"
+    match dspvm.compile(arity_src) {
+        .Ok(_) => { std.test.fail_msg("resonate arity must fail"); assert false },
+        .Err(e) => {
+            if e.kind != dspvm.ErrorKind.Unsupported || e.message != "resonate() expects 4 arguments: see lab for resonate parameters" {
+                std.test.fail_msg("resonate arity error: ${dspvm.Error.text(e)}")
+            }
+        },
+    }
+    let helper_src = "function f(l, r, p, s, d, ctx) { return svf(d.l, l, 1000, 0.5, 0) }\nconst delays = { l: 4 }\nfunction process(l, r, p, s, d, ctx) { return [f(l, r, p, s, d, ctx), r] }"
+    match dspvm.compile(helper_src) {
+        .Ok(_) => { std.test.fail_msg("svf in helper must fail"); assert false },
+        .Err(e) => assert e.kind == dspvm.ErrorKind.Unsupported && e.message == "svf requires voice or process state",
+    }
+    let mem_src = "const polyphony = 32\nconst delays = { d: 70000 }\nfunction voice(v, p, s, d) { return 0 }"
+    match dspvm.compile(mem_src) {
+        .Ok(_) => { std.test.fail_msg("memory layout limit must fail"); assert false },
+        .Err(e) => assert e.kind == dspvm.ErrorKind.Limit && e.message.contains("DSP memory layout") && e.message.contains("16 MB"),
+    }
+    let delay_src = "const delays = { d: 2097152 }\nfunction process(l, r, p, s, d, ctx) { return [l, r] }"
+    match dspvm.compile(delay_src) {
+        .Ok(_) => { std.test.fail_msg("delay limit must fail"); assert false },
+        .Err(e) => assert e.kind == dspvm.ErrorKind.Limit && e.message == "delay \"d\" (2097152 samples) exceeds the 16 MB DSP memory budget",
+    }
+    let reflect_src = "const delays = { p: 4800 }\nfunction process(l, r, p, s, d, ctx) { const x = reflect(d.p, 6.86, 0.7); writeDelay(d.p, l); return [x, r] }"
+    match dspvm.compile(reflect_src) {
+        .Ok(prog) => {
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = []
+                    let right: Vec<f64> = []
+                    for i in 0..1100 {
+                        left.push(if i == 0 { 1.0 } else { 0.0 })
+                        right.push(0.0)
+                    }
+                    let ev: Vec<dspvm.Event> = []
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(audio) => {
+                            assert close(audio.left[959], 0.0)
+                            assert close(audio.left[960], 0.7 / 6.86)
+                            assert close(audio.left[961], 0.0)
+                        },
+                        .Err(e) => { std.test.fail_msg("reflect process: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("reflect instantiate: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("reflect compile: ${dspvm.Error.text(e)}"); assert false },
+    }
+    let resonate_src = "const delays = { m: 3 }\nfunction process(l, r, p, s, d, ctx) { return [resonate(d.m, l, 100, 1), r] }"
+    match dspvm.compile(resonate_src) {
+        .Ok(prog) => {
+            match dspvm.Program.instantiate(prog, .Null) {
+                .Ok(inst) => {
+                    let left: Vec<f64> = [1.0, 0.0, 0.0]
+                    let right: Vec<f64> = [0.0, 0.0, 0.0]
+                    let ev: Vec<dspvm.Event> = []
+                    match dspvm.Instance.process(mut inst, left, right, ev) {
+                        .Ok(audio) => {
+                            let radius = std.f64.exp(-std.f64.ln(1000.0) / 48000.0)
+                            let expected = std.f64.sin(2.0 * 3.141592653589793 * 100.0 / 48000.0) * radius
+                            assert close(audio.left[0], 0.0)
+                            assert audio.left[1] > 0.0 && (audio.left[1] - expected).abs() < 1e-12
+                        },
+                        .Err(e) => { std.test.fail_msg("resonate process: ${dspvm.Error.text(e)}"); assert false },
+                    }
+                },
+                .Err(e) => { std.test.fail_msg("resonate instantiate: ${dspvm.Error.text(e)}"); assert false },
+            }
+        },
+        .Err(e) => { std.test.fail_msg("resonate compile: ${dspvm.Error.text(e)}"); assert false },
+    }
+}
