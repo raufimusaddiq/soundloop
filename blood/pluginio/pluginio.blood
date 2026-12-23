@@ -1,0 +1,711 @@
+namespace pluginio
+
+pub const CTRL_WORDS: u64 = 24
+pub const CTRL_BYTES: u64 = CTRL_WORDS * 4
+pub const STATE_MAX_BYTES: u64 = 64 * 1024 * 1024
+pub const STATE_INLINE_MAX: u64 = 256 * 1024
+pub const STATE_B64_MAX: u64 = 4 * ((STATE_INLINE_MAX + 2) / 3)
+pub const TRANSPORT_MAX: u64 = STATE_B64_MAX + 64 * 1024
+pub const REQ_MAX: u64 = TRANSPORT_MAX
+pub const RESP_MAX: u64 = TRANSPORT_MAX
+pub const ERR_MAX: u64 = 4096
+pub const MAX_BLOCK_FRAMES: u64 = 4096
+pub const MAX_OUT_BUSES: u64 = 8
+pub const OFFSET_REQ: u64 = CTRL_BYTES
+pub const OFFSET_RESP: u64 = OFFSET_REQ
+pub const OFFSET_ERR: u64 = ((OFFSET_REQ + (if REQ_MAX > RESP_MAX { REQ_MAX } else { RESP_MAX }) + 7) / 8) * 8
+pub const OFFSET_AUDIO: u64 = ((OFFSET_ERR + ERR_MAX + 7) / 8) * 8
+pub const MAX_AUDIO_PAIRS: u64 = MAX_OUT_BUSES
+pub const PAIR_BYTES: u64 = MAX_BLOCK_FRAMES * 4
+pub const SAB_BYTES: u64 = OFFSET_AUDIO + MAX_AUDIO_PAIRS * 2 * PAIR_BYTES
+pub const SHM_MAGIC: u32 = 0x316d6853u32
+pub const SHM_VERSION: u32 = 1u32
+pub const SHM_PAIR_FRAMES: u64 = MAX_BLOCK_FRAMES
+pub const SHM_MAX_PAIRS: u64 = 10
+pub const SHM_HEADER_BYTES: u64 = 65536
+pub const SHM_PAIR_BYTES: u64 = SHM_PAIR_FRAMES * 4
+pub const SHM_BYTES: u64 = SHM_HEADER_BYTES + SHM_MAX_PAIRS * 2 * SHM_PAIR_BYTES
+pub const C_STATUS: u64 = 0
+pub const C_REQ_LEN: u64 = 2
+pub const C_RESP_LEN: u64 = 3
+pub const C_SENT_AT: u64 = 4
+pub const C_CHILD_PID: u64 = 5
+pub const C_PHASE: u64 = 6
+pub const C_PHASE_AT: u64 = 7
+pub const C_PHASE_AT_BASE: u64 = 8
+pub const C_WORKER_STATE: u64 = 16
+pub const C_HEARTBEAT: u64 = 17
+pub const C_EXIT_CODE: u64 = 18
+pub const C_SHM_ACTIVE: u64 = 19
+pub const WS_BOOTING: i32 = 0
+pub const WS_READY: i32 = 1
+pub const WS_EXITED: i32 = 2
+pub const WORKER_HEARTBEAT_MS: u64 = 100
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30000
+pub const DEFAULT_WORKER_BOOT_MS: u64 = 10000
+pub const DEFAULT_WORKER_STALL_MS: u64 = 5000
+pub const LIVENESS_SLICE_MS: u64 = 100
+pub const DEFAULT_TIMEOUT_MS: u64 = 2000
+pub const CLIENT_GRACE_MS: u64 = 2000
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    BadRequest,
+    Crashed,
+    Timeout,
+    Protocol,
+    StateTooLarge,
+    StateFailed,
+    Unsupported,
+    Missing,
+    NotLoaded,
+    Io,
+}
+
+@derive(Eq)
+pub struct PluginError {
+    pub kind: ErrorKind,
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub enum StateTransport {
+    Inline,
+    File,
+}
+
+pub fn PluginError.code_of(kind: ErrorKind) -> str {
+    match kind {
+        .BadRequest => "BAD_REQUEST",
+        .Crashed => "PLUGIN_CRASHED",
+        .Timeout => "PLUGIN_TIMEOUT",
+        .Protocol => "PLUGIN_PROTOCOL_ERROR",
+        .StateTooLarge => "STATE_TOO_LARGE",
+        .StateFailed => "STATE_FAILED",
+        .Unsupported => "UNSUPPORTED",
+        .Missing => "PLUGIN_MISSING",
+        .NotLoaded => "NOT_LOADED",
+        .Io => "PLUGIN_CRASHED",
+    }
+}
+
+pub fn PluginError.make(kind: ErrorKind, message: str) -> PluginError {
+    PluginError { kind, code: PluginError.code_of(kind), message: sanitize_paths(message) }
+}
+
+pub fn error_clone(e: PluginError) -> PluginError {
+    PluginError { kind: e.kind, code: e.code.clone(), message: e.message.clone() }
+}
+
+impl std.Show for PluginError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.code);
+        s.push(": ");
+        s.push(x.message);
+    }
+}
+
+priv fn path_stop(c: u8, slash_rule: bool) -> bool {
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0b || c == 0x0c { return true }
+    if c == '"' || c == '\'' || c == ',' || c == ';' || c == ')' || c == ']' { return true }
+    if slash_rule && (c == ':' || c == '`') { return true }
+    false
+}
+
+pub fn sanitize_paths(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    let n: u64 = text.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = text.byte(i)
+        let is_alpha: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let drive: bool = is_alpha && i + 2 < n && text.byte(i + 1) == ':' && (text.byte(i + 2) == '/' || text.byte(i + 2) == '\\')
+        let unc: bool = b == '\\' && i + 1 < n && text.byte(i + 1) == '\\'
+        if b == '/' || drive || unc {
+            let slash_rule: bool = b == '/'
+            let j: u64 = i
+            let stop: bool = false
+            while j < n && !stop {
+                let c: u8 = text.byte(j)
+                if j == i {
+                    if slash_rule {
+                        j += 1
+                    } else if drive {
+                        j += 3
+                    } else {
+                        j += 1
+                    }
+                } else if path_stop(c, slash_rule) {
+                    stop = true
+                } else {
+                    j += 1
+                }
+            }
+            out.push_str("<path>")
+            i = j
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str() ?? ""
+}
+
+pub fn validate_request_size(bytes: [u8]) -> Result<(), PluginError> {
+    if bytes.len() > REQ_MAX {
+        .Err(PluginError.make(.BadRequest, "request too large (${bytes.len()} > ${REQ_MAX})"))
+    } else {
+        .Ok(())
+    }
+}
+
+pub fn validate_response_size(bytes: [u8]) -> Result<(), PluginError> {
+    if bytes.len() > RESP_MAX {
+        .Err(PluginError.make(.BadRequest, "response too large"))
+    } else {
+        .Ok(())
+    }
+}
+
+pub fn validate_frames(frames: u64) -> Result<(), PluginError> {
+    if frames < 1 || frames > MAX_BLOCK_FRAMES {
+        .Err(PluginError.make(.BadRequest, "invalid frames ${frames}"))
+    } else {
+        .Ok(())
+    }
+}
+
+pub fn validate_out_buses(out_buses: u64) -> Result<(), PluginError> {
+    if out_buses < 1 || out_buses > MAX_OUT_BUSES {
+        .Err(PluginError.make(.BadRequest, "invalid outBuses ${out_buses}"))
+    } else {
+        .Ok(())
+    }
+}
+
+pub fn input_buses(has_sidechain: bool) -> u64 {
+    if has_sidechain { 2 } else { 1 }
+}
+
+pub fn expected_audio_bytes(frames: u64, buses: u64) -> Result<u64, PluginError> {
+    match validate_frames(frames) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    if buses < 1 || buses > MAX_OUT_BUSES {
+        return .Err(PluginError.make(.BadRequest, "invalid bus count ${buses}"))
+    }
+    .Ok(frames * buses * 8)
+}
+
+pub fn validate_audio_byte_len(byte_len: u64, frames: u64, buses: u64) -> Result<(), PluginError> {
+    let want: u64 = match expected_audio_bytes(frames, buses) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if byte_len != want {
+        .Err(PluginError.make(.BadRequest, "invalid audio frame length ${byte_len}, expected ${want}"))
+    } else {
+        .Ok(())
+    }
+}
+
+pub fn validate_request_audio(frames: u64, has_sidechain: bool, byte_len: u64) -> Result<(), PluginError> {
+    validate_audio_byte_len(byte_len, frames, input_buses(has_sidechain))
+}
+
+pub fn validate_response_audio(frames: u64, out_buses: u64, byte_len: u64) -> Result<(), PluginError> {
+    match validate_out_buses(out_buses) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    validate_audio_byte_len(byte_len, frames, out_buses)
+}
+
+@derive(Eq)
+pub struct StereoFrames {
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+}
+
+pub fn encode_u32_le(v: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_le(v)
+    out.into_vec()
+}
+
+pub fn decode_u32_le(bytes: [u8], at: u64) -> Result<u32, PluginError> {
+    if at + 4 > bytes.len() {
+        .Err(PluginError.make(.Protocol, "truncated number"))
+    } else {
+        .Ok(std.bytes.load_u32_le(bytes, at))
+    }
+}
+
+pub fn encode_audio(buses: [StereoFrames], frames: u64) -> Result<Vec<u8>, PluginError> {
+    match validate_frames(frames) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    if buses.len() < 1 || buses.len() > MAX_OUT_BUSES {
+        return .Err(PluginError.make(.BadRequest, "invalid bus count ${buses.len()}"))
+    }
+    let i: u64 = 0
+    while i < buses.len() {
+        if buses[i].left.len() < frames || buses[i].right.len() < frames {
+            return .Err(PluginError.make(.BadRequest, "audio buffer too small"))
+        }
+        i += 1
+    }
+    let total: u64 = match expected_audio_bytes(frames, buses.len()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let b: u64 = 0
+    while b < buses.len() {
+        let k: u64 = 0
+        while k < frames {
+            out.push_u32_le(buses[b].left[k].to_bits())
+            k += 1
+        }
+        let k2: u64 = 0
+        while k2 < frames {
+            out.push_u32_le(buses[b].right[k2].to_bits())
+            k2 += 1
+        }
+        b += 1
+    }
+    .Ok(out.into_vec())
+}
+
+pub fn decode_audio(bytes: [u8], frames: u64, buses: u64) -> Result<Vec<StereoFrames>, PluginError> {
+    match validate_audio_byte_len(bytes.len(), frames, buses) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    let out: Vec<StereoFrames> = Vec.with_capacity<StereoFrames>(buses)
+    let ch: u64 = frames * 4
+    let b: u64 = 0
+    while b < buses {
+        let left: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let right: Vec<f32> = Vec.with_capacity<f32>(frames)
+        let lbase: u64 = b * 2 * ch
+        let rbase: u64 = lbase + ch
+        let k: u64 = 0
+        while k < frames {
+            left.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, lbase + k * 4)))
+            right.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, rbase + k * 4)))
+            k += 1
+        }
+        out.push(StereoFrames { left, right })
+        b += 1
+    }
+    .Ok(out)
+}
+
+pub fn decode_channel_f32(bytes: [u8], frames: u64, buses: u64) -> Result<Vec<f32>, PluginError> {
+    let stereo: Vec<StereoFrames> = match decode_audio(bytes, frames, buses) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames * buses * 2)
+    let b: u64 = 0
+    while b < stereo.len() {
+        let i: u64 = 0
+        while i < frames {
+            out.push(stereo[b].left[i])
+            out.push(stereo[b].right[i])
+            i += 1
+        }
+        b += 1
+    }
+    .Ok(out)
+}
+
+pub struct LineFrame {
+    pub bytes: Vec<u8>,
+    pub consumed: u64,
+}
+
+pub fn take_line(input: [u8], limit: u64) -> Result<Option<LineFrame>, PluginError> {
+    let n: u64 = input.len()
+    let nl: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if input[i] == 10u8 {
+            nl = .Some(i)
+            break
+        }
+        i += 1
+    }
+    match nl {
+        .Some(idx) => {
+            if idx > limit {
+                return .Err(PluginError.make(.Protocol, "line too long"))
+            }
+            let end: u64 = if idx > 0 && input[idx - 1] == 13u8 { idx - 1 } else { idx }
+            let line: Vec<u8> = Vec.with_capacity<u8>(end)
+            let k: u64 = 0
+            while k < end {
+                line.push(input[k])
+                k += 1
+            }
+            .Ok(.Some(LineFrame { bytes: line, consumed: idx + 1 }))
+        },
+        .None => {
+            if n > limit {
+                .Err(PluginError.make(.Protocol, "line too long"))
+            } else {
+                .Ok(.None)
+            }
+        },
+    }
+}
+
+pub fn has_line_break(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 10u8 || bytes[i] == 13u8 { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn encode_request_line(json: [u8]) -> Result<Vec<u8>, PluginError> {
+    match validate_request_size(json) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    if has_line_break(json) {
+        return .Err(PluginError.make(.BadRequest, "request line contains newline"))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(json.len() + 1)
+    out.push_bytes(json)
+    out.push(10u8)
+    .Ok(out)
+}
+
+pub fn encode_response_line(json: [u8]) -> Result<Vec<u8>, PluginError> {
+    match validate_response_size(json) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    if has_line_break(json) {
+        return .Err(PluginError.make(.BadRequest, "response line contains newline"))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(json.len() + 1)
+    out.push_bytes(json)
+    out.push(10u8)
+    .Ok(out)
+}
+
+pub struct RequestMeta {
+    pub op: str,
+    pub frames: u64,
+    pub out_buses: u64,
+    pub has_sidechain: bool,
+    pub is_process: bool,
+}
+
+pub fn json_get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+pub fn json_uint_bound(v: std.json.Value, lo: u64, hi: u64) -> Option<u64> {
+    match v.as_f64() {
+        .Some(f) => {
+            if !std.f64.is_finite(f) || f < lo.to_f64() || f > hi.to_f64() || f != std.f64.trunc(f) {
+                .None
+            } else {
+                .Some(f.to_u64())
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn parse_request(line: [u8]) -> Result<RequestMeta, PluginError> {
+    match validate_request_size(line) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    if has_line_break(line) {
+        return .Err(PluginError.make(.BadRequest, "request line contains newline"))
+    }
+    let value: std.json.Value = try {
+        std.json.Value.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => return .Err(PluginError.make(.BadRequest, "bad request JSON")),
+    }
+    if !value.is_object() {
+        return .Err(PluginError.make(.BadRequest, "request must be an object"))
+    }
+    let op_val: std.json.Value = json_get(value, "op")
+    let op: str = match op_val.as_str() {
+        .Some(s) => s,
+        .None => {
+            if op_val.is_null() { "" } else { return .Err(PluginError.make(.BadRequest, "op must be a string")) }
+        },
+    }
+    if op == "init" {
+        let p: std.json.Value = json_get(value, "path")
+        match p.as_str() {
+            .Some(s) => if s.len() == 0 { return .Err(PluginError.make(.BadRequest, "missing path")) },
+            .None => return .Err(PluginError.make(.BadRequest, "missing path")),
+        }
+    }
+    if op != "process" {
+        return .Ok(RequestMeta { op: op.clone(), frames: 0, out_buses: 1, has_sidechain: false, is_process: false })
+    }
+    let frames_val: std.json.Value = json_get(value, "frames")
+    let frames: u64 = match json_uint_bound(frames_val, 1, MAX_BLOCK_FRAMES) {
+        .Some(n) => n,
+        .None => return .Err(PluginError.make(.BadRequest, "invalid frames")),
+    }
+    let out_val: std.json.Value = json_get(value, "outBuses")
+    let out_buses: u64 = if out_val.is_null() {
+        1
+    } else {
+        match json_uint_bound(out_val, 1, MAX_OUT_BUSES) {
+            .Some(n) => n,
+            .None => return .Err(PluginError.make(.BadRequest, "invalid outBuses")),
+        }
+    }
+    let sc_val: std.json.Value = json_get(value, "sc")
+    let has_sidechain: bool = if sc_val.is_null() {
+        false
+    } else {
+        match sc_val.as_bool() {
+            .Some(b) => b,
+            .None => return .Err(PluginError.make(.BadRequest, "invalid sc")),
+        }
+    }
+    .Ok(RequestMeta { op: "process", frames, out_buses, has_sidechain, is_process: true })
+}
+
+pub struct ReplyMeta {
+    pub ok: bool,
+    pub code: Option<str>,
+    pub error: Option<str>,
+    pub value: std.json.Value,
+}
+
+pub fn parse_reply(line: [u8]) -> Result<ReplyMeta, PluginError> {
+    match validate_response_size(line) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    let value: std.json.Value = try {
+        std.json.Value.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => return .Err(PluginError.make(.Protocol, "invalid host response")),
+    }
+    if !value.is_object() {
+        return .Err(PluginError.make(.Protocol, "invalid host response"))
+    }
+    let ok: bool = match json_get(value, "ok").as_bool() {
+        .Some(b) => b,
+        .None => false,
+    }
+    let code: Option<str> = match json_get(value, "code").as_str() {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+    let error: Option<str> = match json_get(value, "error").as_str() {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+    .Ok(ReplyMeta { ok, code, error, value })
+}
+
+pub fn kind_from_code(code: str) -> ErrorKind {
+    if code == "BAD_REQUEST" { .BadRequest }
+    else if code == "PLUGIN_CRASHED" { .Crashed }
+    else if code == "PLUGIN_TIMEOUT" { .Timeout }
+    else if code == "PLUGIN_PROTOCOL_ERROR" { .Protocol }
+    else if code == "STATE_TOO_LARGE" { .StateTooLarge }
+    else if code == "STATE_FAILED" { .StateFailed }
+    else if code == "UNSUPPORTED" { .Unsupported }
+    else if code == "PLUGIN_MISSING" { .Missing }
+    else if code == "NOT_LOADED" { .NotLoaded }
+    else { .Io }
+}
+
+pub fn reply_error(meta: ReplyMeta) -> PluginError {
+    let raw_code: str = match meta.code {
+        .Some(c) => c.clone(),
+        .None => "PLUGIN_CRASHED",
+    }
+    let raw_msg: str = match meta.error {
+        .Some(m) => m.clone(),
+        .None => "plugin host failed",
+    }
+    PluginError { kind: kind_from_code(raw_code), code: raw_code, message: sanitize_paths(raw_msg) }
+}
+
+pub fn error_reply_json(err: PluginError) -> str {
+    let o = std.json.object()
+    o.push("ok", .Bool { value: false })
+    o.push("code", .Str { value: err.code.clone() })
+    o.push("error", .Str { value: sanitize_paths(err.message) })
+    let text: str = o.finish().encode()
+    if text.len > RESP_MAX { too_large_reply_json() } else { text }
+}
+
+pub fn too_large_reply_json() -> str {
+    "{\"ok\":false,\"code\":\"BAD_REQUEST\",\"error\":\"response too large\"}"
+}
+
+pub fn validate_state_name(name: str) -> bool {
+    let n: u64 = name.len
+    if n == 0 || n > 64 { return false }
+    if name.byte(0) == '.' { return false }
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_state_name_result(name: str) -> Result<(), PluginError> {
+    if !validate_state_name(name) {
+        .Err(PluginError.make(.StateFailed, "invalid state file name"))
+    } else {
+        .Ok(())
+    }
+}
+
+pub fn state_transport(decoded_len: u64) -> Result<StateTransport, PluginError> {
+    if decoded_len > STATE_MAX_BYTES {
+        return .Err(PluginError.make(.StateTooLarge, "plugin state ${decoded_len} bytes exceeds ${STATE_MAX_BYTES}"))
+    }
+    if decoded_len <= STATE_INLINE_MAX {
+        .Ok(.Inline)
+    } else {
+        .Ok(.File)
+    }
+}
+
+pub fn decode_state(text: str) -> Result<Vec<u8>, PluginError> {
+    let max_b64: u64 = std.enc.base64_encoded_len(STATE_MAX_BYTES, std.enc.Base64.Standard)
+    if text.len > max_b64 {
+        return .Err(PluginError.make(.StateTooLarge, "plugin state exceeds ${STATE_MAX_BYTES} bytes"))
+    }
+    let raw: Vec<u8> = try {
+        std.enc.base64_decode_vec(text, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return .Err(PluginError.make(.StateFailed, "plugin state is not valid base64")),
+    }
+    if raw.len() > STATE_MAX_BYTES {
+        return .Err(PluginError.make(.StateTooLarge, "plugin state ${raw.len()} bytes exceeds ${STATE_MAX_BYTES}"))
+    }
+    .Ok(raw)
+}
+
+pub fn encode_state(bytes: [u8]) -> Result<str, PluginError> {
+    match state_transport(bytes.len()) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    .Ok(std.enc.base64_str(bytes, std.enc.Base64.Standard))
+}
+
+pub fn validate_state_bytes(bytes: [u8]) -> Result<(), PluginError> {
+    match state_transport(bytes.len()) {
+        .Err(e) => .Err(e),
+        .Ok(_) => .Ok(()),
+    }
+}
+
+pub fn shm_header_bytes() -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_le(SHM_MAGIC)
+    out.push_u32_le(SHM_VERSION)
+    out.push_u32_le(MAX_BLOCK_FRAMES.to_u32())
+    out.push_u32_le(SHM_MAX_PAIRS.to_u32())
+    out.into_vec()
+}
+
+pub fn validate_shm_header(bytes: [u8]) -> Result<(), PluginError> {
+    if bytes.len() < 16 {
+        .Err(PluginError.make(.Protocol, "truncated shm header"))
+    } else if std.bytes.load_u32_le(bytes, 0) != SHM_MAGIC {
+        .Err(PluginError.make(.Protocol, "bad shm magic"))
+    } else if std.bytes.load_u32_le(bytes, 4) != SHM_VERSION {
+        .Err(PluginError.make(.Protocol, "bad shm version"))
+    } else if std.bytes.load_u32_le(bytes, 8).to_u64() != SHM_PAIR_FRAMES {
+        .Err(PluginError.make(.Protocol, "bad shm frame count"))
+    } else if std.bytes.load_u32_le(bytes, 12).to_u64() != SHM_MAX_PAIRS {
+        .Err(PluginError.make(.Protocol, "bad shm pair count"))
+    } else {
+        .Ok(())
+    }
+}
+
+pub fn shm_pair_offset(pair: u64, channel: u64, frames: u64) -> Result<u64, PluginError> {
+    if pair >= SHM_MAX_PAIRS {
+        return .Err(PluginError.make(.BadRequest, "shm pair ${pair} out of range"))
+    }
+    if channel > 1 {
+        return .Err(PluginError.make(.BadRequest, "shm channel ${channel} out of range"))
+    }
+    match validate_frames(frames) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    let off: u64 = SHM_HEADER_BYTES + (pair * 2 + channel) * SHM_PAIR_BYTES
+    if off + frames * 4 > SHM_BYTES {
+        return .Err(PluginError.make(.Protocol, "shm slice out of range"))
+    }
+    .Ok(off)
+}
+
+@derive(Copy)
+pub struct Deadline {
+    pub start_ns: u64,
+    pub budget_ns: u64,
+}
+
+pub fn worker_request_timeout_ms(base_timeout_ms: u64, elapsed_ms: u64) -> u64 {
+    let base: u64 = if base_timeout_ms < 1 { 1 } else { base_timeout_ms }
+    let used: u64 = if elapsed_ms < base - 1 { elapsed_ms } else { base - 1 }
+    base - used
+}
+
+pub fn Deadline.new(now_ns: u64, budget_ms: u64) -> Deadline {
+    let ms: u64 = if budget_ms == 0 { 1 } else { budget_ms }
+    let ns: u64 = if ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { ms * 1_000_000u64 }
+    Deadline { start_ns: now_ns, budget_ns: ns }
+}
+
+pub fn Deadline.client(now_ns: u64, timeout_ms: u64) -> Deadline {
+    let with_grace: u64 = if timeout_ms > std.u64.MAX - CLIENT_GRACE_MS { std.u64.MAX } else { timeout_ms + CLIENT_GRACE_MS }
+    Deadline.new(now_ns, with_grace)
+}
+
+pub fn Deadline.remaining_ns(d: Deadline, now_ns: u64) -> u64 {
+    let elapsed: u64 = if now_ns > d.start_ns { now_ns - d.start_ns } else { 0 }
+    if elapsed >= d.budget_ns { 0 } else { d.budget_ns - elapsed }
+}
+
+pub fn Deadline.expired(d: Deadline, now_ns: u64) -> bool {
+    d.remaining_ns(now_ns) == 0
+}
+
+pub fn Deadline.remaining_ms(d: Deadline, now_ns: u64) -> u64 {
+    let rem: u64 = d.remaining_ns(now_ns)
+    if rem == 0 { 0 } else { (rem + 999_999) / 1_000_000 }
+}
+
+pub fn path_join(dir: str, name: str) -> Result<str, PluginError> {
+    match validate_state_name_result(name) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    .Ok(std.path.join(dir, name))
+}

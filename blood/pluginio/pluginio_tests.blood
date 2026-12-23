@@ -1,0 +1,361 @@
+namespace pluginio
+
+priv fn rcode<T>(r: Result<T, PluginError>) -> str {
+    match r {
+        .Ok(_) => "OK",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn stereo(l: [f32], r: [f32]) -> StereoFrames {
+    let lv: Vec<f32> = Vec.with_capacity<f32>(l.len())
+    for x in l { lv.push(x) }
+    let rv: Vec<f32> = Vec.with_capacity<f32>(r.len())
+    for x in r { rv.push(x) }
+    StereoFrames { left: lv, right: rv }
+}
+
+priv fn one_frame(kind: ErrorKind, code: str) -> bool {
+    let e: PluginError = PluginError.make(kind, "x")
+    e.code == code && e.kind == kind
+}
+
+test "native-protocol-constants-and-layout" {
+    assert CTRL_WORDS == 24u64
+    assert CTRL_BYTES == 96u64
+    assert STATE_MAX_BYTES == 67108864u64
+    assert STATE_INLINE_MAX == 262144u64
+    assert STATE_B64_MAX == 349528u64
+    assert TRANSPORT_MAX == 415064u64
+    assert REQ_MAX == 415064u64
+    assert RESP_MAX == 415064u64
+    assert ERR_MAX == 4096u64
+    assert OFFSET_REQ == 96u64
+    assert OFFSET_RESP == 96u64
+    assert OFFSET_ERR == 415160u64
+    assert OFFSET_AUDIO == 419256u64
+    assert PAIR_BYTES == 16384u64
+    assert SAB_BYTES == 681400u64
+    assert SHM_MAGIC == 0x316d6853u32
+    assert SHM_VERSION == 1u32
+    assert SHM_HEADER_BYTES == 65536u64
+    assert SHM_PAIR_BYTES == 16384u64
+    assert SHM_BYTES == 393216u64
+    assert C_STATUS == 0u64 && C_REQ_LEN == 2u64 && C_RESP_LEN == 3u64
+    assert C_PHASE_AT_BASE == 8u64 && C_WORKER_STATE == 16u64 && C_SHM_ACTIVE == 19u64
+}
+
+test "native-line-framing-bounded-and-crlf" {
+    match take_line(b"abc\r\nxy", 8u64) {
+        .Ok(.Some(f)) => {
+            assert bytes_eq(f.bytes.view_of(), b"abc")
+            assert f.consumed == 5u64
+        },
+        _ => assert false,
+    }
+    match take_line(b"abc", 8u64) {
+        .Ok(.None) => assert true,
+        _ => assert false,
+    }
+    match take_line(b"abc\n", 3u64) {
+        .Ok(.Some(f)) => {
+            assert bytes_eq(f.bytes.view_of(), b"abc")
+            assert f.consumed == 4u64
+        },
+        _ => assert false,
+    }
+    assert rcode(take_line(b"abcd\n", 3u64)) == "PLUGIN_PROTOCOL_ERROR"
+    assert rcode(take_line(b"abcd", 3u64)) == "PLUGIN_PROTOCOL_ERROR"
+    match take_line(b"\n", 0u64) {
+        .Ok(.Some(f)) => assert f.consumed == 1u64 && f.bytes.len() == 0u64,
+        _ => assert false,
+    }
+}
+
+test "native-line-encoding-size-limits" {
+    match encode_request_line(b"{\"op\":\"quit\"}") {
+        .Ok(v) => {
+            assert v.len() == 14u64
+            assert v[13] == 10u8
+        },
+        .Err(_) => assert false,
+    }
+    let nl: Vec<u8> = str_to_vec("bad\nline")
+    assert rcode(encode_request_line(nl.view_of())) == "BAD_REQUEST"
+    let big: str = std.text.repeat("a", REQ_MAX + 1u64)
+    let bigb: Vec<u8> = str_to_vec(big)
+    assert rcode(encode_request_line(bigb.view_of())) == "BAD_REQUEST"
+    assert rcode(encode_response_line(bigb.view_of())) == "BAD_REQUEST"
+    assert validate_response_size(bigb.view_of()).is_err()
+    let exact: Vec<u8> = str_to_vec(std.text.repeat("a", REQ_MAX))
+    assert validate_request_size(exact.view_of()).is_ok()
+    assert validate_response_size(exact.view_of()).is_ok()
+}
+
+test "native-parse-request-process-validation" {
+    match parse_request(b"{\"op\":\"process\",\"frames\":128,\"outBuses\":3,\"sc\":true}") {
+        .Ok(m) => {
+            assert m.op == "process"
+            assert m.frames == 128u64
+            assert m.out_buses == 3u64
+            assert m.has_sidechain
+            assert m.is_process
+        },
+        .Err(_) => assert false,
+    }
+    match parse_request(b"{\"op\":\"process\",\"frames\":1e2,\"outBuses\":1.0}") {
+        .Ok(m) => {
+            assert m.frames == 100u64
+            assert m.out_buses == 1u64
+            assert !m.has_sidechain
+        },
+        .Err(_) => assert false,
+    }
+    match parse_request(b"{\"op\":\"process\",\"frames\":8}") {
+        .Ok(m) => {
+            assert m.out_buses == 1u64
+            assert !m.has_sidechain
+        },
+        .Err(_) => assert false,
+    }
+    assert rcode(parse_request(b"{\"op\":\"process\"}")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{\"op\":\"process\",\"frames\":0}")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{\"op\":\"process\",\"frames\":4097}")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{\"op\":\"process\",\"frames\":1.5}")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{\"op\":\"process\",\"frames\":\"8\"}")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{\"op\":\"process\",\"frames\":8,\"outBuses\":0}")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{\"op\":\"process\",\"frames\":8,\"outBuses\":9}")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{\"op\":\"process\",\"frames\":8,\"sc\":\"yes\"}")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"[]")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{")) == "BAD_REQUEST"
+    assert rcode(parse_request(b"{\"op\":\"init\"}")) == "BAD_REQUEST"
+    assert parse_request(b"{\"op\":\"init\",\"path\":\"plug.clap\"}").is_ok()
+    assert parse_request(b"{\"op\":\"quit\"}").is_ok()
+    assert parse_request(b"{}").is_ok()
+    assert one_frame(.BadRequest, "BAD_REQUEST")
+}
+
+test "native-audio-little-endian-stereo-and-bus-layout" {
+    let nan: f32 = std.f32.from_bits(0x7fc00001u32)
+    let negzero: f32 = std.f32.from_bits(0x80000000u32)
+    let bus0: StereoFrames = stereo([1.0f32, negzero], [-2.0f32, nan])
+    let bus1: StereoFrames = stereo([0.5f32, 0.25f32], [0.125f32, -0.5f32])
+    let buses: [StereoFrames; 2] = [bus0, bus1]
+    let encoded = match encode_audio(buses, 2u64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.with_capacity<u8>(0) },
+    }
+    assert encoded.len() == 32u64
+    assert encoded[0] == 0x00u8 && encoded[1] == 0x00u8 && encoded[2] == 0x80u8 && encoded[3] == 0x3fu8
+    assert encoded[4] == 0x00u8 && encoded[5] == 0x00u8 && encoded[6] == 0x00u8 && encoded[7] == 0x80u8
+    let decoded = match decode_audio(encoded.view_of(), 2u64, 2u64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.with_capacity<StereoFrames>(0) },
+    }
+    assert decoded.len() == 2u64
+    assert decoded[0].left[0].to_bits() == 0x3f800000u32
+    assert decoded[0].left[1].to_bits() == 0x80000000u32
+    assert decoded[0].right[0].to_bits() == (-2.0f32).to_bits()
+    assert decoded[0].right[1].to_bits() == 0x7fc00001u32
+    assert decoded[1].left[0].to_bits() == (0.5f32).to_bits()
+    assert decoded[1].right[1].to_bits() == (-0.5f32).to_bits()
+    let flat = match decode_channel_f32(encoded.view_of(), 2u64, 2u64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.with_capacity<f32>(0) },
+    }
+    assert flat.len() == 8u64
+    assert flat[0] == 1.0f32 && flat[1] == -2.0f32 && flat[2] == 0.0f32 && flat[3].to_bits() == 0x7fc00001u32
+    assert flat[4] == 0.5f32 && flat[5] == 0.125f32
+}
+
+test "native-audio-frame-and-bus-bounds" {
+    assert validate_request_audio(2u64, false, 16u64).is_ok()
+    assert validate_request_audio(2u64, true, 32u64).is_ok()
+    assert validate_request_audio(2u64, true, 16u64).is_err()
+    assert validate_response_audio(2u64, 1u64, 16u64).is_ok()
+    assert validate_response_audio(2u64, 3u64, 48u64).is_ok()
+    assert validate_response_audio(2u64, 8u64, 128u64).is_ok()
+    assert validate_response_audio(2u64, 8u64, 64u64).is_err()
+    assert rcode(validate_response_audio(2u64, 0u64, 16u64)) == "BAD_REQUEST"
+    assert rcode(validate_response_audio(2u64, 9u64, 16u64)) == "BAD_REQUEST"
+    assert rcode(validate_request_audio(0u64, false, 0u64)) == "BAD_REQUEST"
+    assert rcode(validate_request_audio(4097u64, false, 32776u64)) == "BAD_REQUEST"
+    assert rcode(expected_audio_bytes(4096u64, 8u64)) == "OK"
+    let big: [u8] = []
+    assert rcode(decode_audio(big, 1u64, 1u64)) == "BAD_REQUEST"
+    let too_many: Vec<StereoFrames> = Vec.with_capacity<StereoFrames>(9)
+    for _ in 0..9u64 {
+        too_many.push(stereo([0.0f32], [0.0f32]))
+    }
+    assert rcode(encode_audio(too_many.view_of(), 1u64)) == "BAD_REQUEST"
+    let short: [StereoFrames; 1] = [stereo([1.0f32], [1.0f32])]
+    assert rcode(encode_audio(short, 2u64)) == "BAD_REQUEST"
+}
+
+test "native-reply-parsing-and-error-sanitization" {
+    match parse_reply(b"{\"ok\":true,\"latency\":5}") {
+        .Ok(r) => {
+            assert r.ok
+            assert json_get(r.value, "latency").as_u64() == .Some(5u64)
+        },
+        .Err(_) => assert false,
+    }
+    match parse_reply(b"{\"ok\":false,\"code\":\"STATE_FAILED\",\"error\":\"failed /tmp/secret/file.txt\"}") {
+        .Ok(r) => {
+            assert !r.ok
+            let e: PluginError = reply_error(r)
+            assert e.kind is ErrorKind.StateFailed
+            assert e.code == "STATE_FAILED"
+            assert e.message == "failed <path>"
+            assert !e.message.contains("/tmp")
+        },
+        .Err(_) => assert false,
+    }
+    assert one_frame(.Protocol, "PLUGIN_PROTOCOL_ERROR")
+    let bad_reply = parse_reply(b"not json")
+    match bad_reply {
+        .Err(e) => {
+            assert e.kind is ErrorKind.Protocol
+            assert e.code == "PLUGIN_PROTOCOL_ERROR"
+        },
+        .Ok(_) => assert false,
+    }
+    let e: PluginError = PluginError.make(.Timeout, "host failed at C:\\Users\\Alice\\plug.clap and \\\\server\\share\\x")
+    assert e.code == "PLUGIN_TIMEOUT"
+    assert !e.message.contains("Alice")
+    assert !e.message.contains("server")
+    assert sanitize_paths("plain words okay") == "plain words okay"
+    assert sanitize_paths("/a/b and /c/d") == "<path> and <path>"
+    assert sanitize_paths("ok") == "ok"
+    let r: ReplyMeta = ReplyMeta { ok: false, code: .None, error: .None, value: .Null }
+    let re: PluginError = reply_error(r)
+    assert re.kind is ErrorKind.Crashed && re.code == "PLUGIN_CRASHED"
+}
+
+test "native-state-limits-and-path-validation" {
+    assert validate_state_name("save-0.bin")
+    assert validate_state_name("load_12.bin")
+    assert validate_state_name("a-b_c.d")
+    assert !validate_state_name("")
+    assert !validate_state_name(".hidden")
+    assert !validate_state_name("a/b")
+    assert !validate_state_name("a b")
+    assert !validate_state_name("a\\b")
+    let sixtyfive: str = std.text.repeat("a", 65u64)
+    assert !validate_state_name(sixtyfive)
+    let sixtyfour: str = std.text.repeat("a", 64u64)
+    assert validate_state_name(sixtyfour)
+    assert state_transport(0u64) == .Ok(.Inline)
+    assert state_transport(STATE_INLINE_MAX) == .Ok(.Inline)
+    assert state_transport(STATE_INLINE_MAX + 1u64) == .Ok(.File)
+    assert state_transport(STATE_MAX_BYTES) == .Ok(.File)
+    let over = state_transport(STATE_MAX_BYTES + 1u64)
+    match over {
+        .Err(e) => {
+            assert e.kind is ErrorKind.StateTooLarge
+            assert e.code == "STATE_TOO_LARGE"
+        },
+        .Ok(_) => assert false,
+    }
+    let raw: [u8; 5] = [0u8, 1u8, 2u8, 253u8, 255u8]
+    let text = match encode_state(raw) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; "" },
+    }
+    let back = match decode_state(text) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Vec.with_capacity<u8>(0) },
+    }
+    assert bytes_eq(back.view_of(), raw)
+    assert decode_state("***not-base64***").is_err()
+    let p = match path_join("/tmp/private", "save-0.bin") {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert p == "/tmp/private/save-0.bin"
+    assert rcode(path_join("/tmp/private", "../escape")) == "STATE_FAILED"
+    assert !str_has_nul("a")
+}
+
+test "native-shm-header-and-pair-bounds" {
+    let h: Vec<u8> = shm_header_bytes()
+    assert h.len() == 16u64
+    assert h[0] == 0x53u8 && h[1] == 0x68u8 && h[2] == 0x6du8 && h[3] == 0x31u8
+    assert validate_shm_header(h.view_of()).is_ok()
+    assert validate_shm_header(h.view_of()[0..15]).is_err()
+    let bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    bad.push_bytes(h.view_of())
+    bad.set(0, 0u8)
+    assert validate_shm_header(bad.view_of()).is_err()
+    let bad2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    bad2.push_bytes(h.view_of())
+    bad2.set(4, 2u8)
+    assert validate_shm_header(bad2.view_of()).is_err()
+    assert shm_pair_offset(0u64, 0u64, 4096u64) == .Ok(65536u64)
+    assert shm_pair_offset(0u64, 1u64, 4096u64) == .Ok(81920u64)
+    assert shm_pair_offset(1u64, 0u64, 4096u64) == .Ok(98304u64)
+    assert shm_pair_offset(9u64, 1u64, 4096u64) == .Ok(376832u64)
+    assert shm_pair_offset(10u64, 0u64, 1u64).is_err()
+    assert shm_pair_offset(0u64, 2u64, 1u64).is_err()
+    assert shm_pair_offset(0u64, 0u64, 4097u64).is_err()
+    assert shm_pair_offset(0u64, 0u64, 0u64).is_err()
+}
+
+test "native-deadline-arithmetic" {
+    assert worker_request_timeout_ms(2000u64, 0u64) == 2000u64
+    assert worker_request_timeout_ms(2000u64, 500u64) == 1500u64
+    assert worker_request_timeout_ms(2000u64, 1999u64) == 1u64
+    assert worker_request_timeout_ms(2000u64, 9999u64) == 1u64
+    assert worker_request_timeout_ms(0u64, 0u64) == 1u64
+    let d: Deadline = Deadline.new(1000u64, 2000u64)
+    assert d.start_ns == 1000u64 && d.budget_ns == 2_000_000_000u64
+    assert d.remaining_ns(1000u64) == 2_000_000_000u64
+    assert d.remaining_ns(1000u64 + 500_000_000u64) == 1_500_000_000u64
+    assert d.remaining_ns(3_000_000_000u64) == 0u64
+    assert !d.expired(2_000_000_000u64)
+    assert d.expired(2_000_001_000u64)
+    assert d.remaining_ms(1000u64 + 1_000_001u64) == 1999u64
+    let c: Deadline = Deadline.client(0u64, 2000u64)
+    assert c.budget_ns == 4_000_000_000u64
+    assert Deadline.new(10u64, 0u64).budget_ns == 1_000_000u64
+    let z: Deadline = Deadline.new(0u64, 5u64)
+    assert z.remaining_ns(0u64) == 5_000_000u64
+    assert z.remaining_ms(4_000_001u64) == 1u64
+}
+
+test "native-private-state-dir-under-memfs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let sd: StateDir = match StateDir.create("/") {
+            .Ok(s) => s,
+            .Err(_) => { assert false; StateDir { dir: "" } },
+        }
+        let d: str = sd.dir()
+        assert d.starts_with("/soundloop-state-")
+        let data: [u8; 3] = [1u8, 2u8, 254u8]
+        match sd.write("save-0.bin", data) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match sd.read("save-0.bin") {
+            .Ok(v) => assert bytes_eq(v.view_of(), data),
+            .Err(_) => assert false,
+        }
+        assert rcode(sd.read("missing.bin")) == "STATE_FAILED"
+        assert sd.write("../escape", data).is_err()
+        let _ = sd.remove_file("save-0.bin")
+        assert rcode(sd.read("save-0.bin")) == "STATE_FAILED"
+        let _ = sd.remove()
+        let gone = sd.dir()
+        assert gone.len() > 0u64
+    }
+}

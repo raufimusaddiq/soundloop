@@ -1,0 +1,421 @@
+namespace cache.native_cache_tests
+
+priv fn fbytes(vals: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..vals.len() { out.push(vals[i]) }
+    out
+}
+
+priv fn vecf(vals: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new<f32>()
+    for i in 0..vals.len() { out.push(vals[i]) }
+    out
+}
+
+priv fn stereo(left: [f32], right: [f32]) -> signal.Block {
+    signal.Block { left: vecf(left), right: vecf(right) }
+}
+
+priv fn block_entry(left: [f32], right: [f32]) -> cache.BlockOutputEntry {
+    cache.BlockOutputEntry { pair: stereo(left, right), window_key: "w" }
+}
+
+priv fn state_entry(value: f64) -> cache.BlockStateEntry {
+    let snap: Vec<f64> = Vec.new<f64>()
+    snap.push(value)
+    let all: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    all.push(snap)
+    cache.BlockStateEntry { snapshots: all }
+}
+
+priv fn state_many(count: u64) -> cache.BlockStateEntry {
+    let snap: Vec<f64> = Vec.new<f64>()
+    for _ in 0..count { snap.push(1.0) }
+    let all: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    all.push(snap)
+    cache.BlockStateEntry { snapshots: all }
+}
+
+priv fn bytes_equal(got: Vec<u8>, want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn str_vec(values: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..values.len() { out.push(values[i].clone()) }
+    out
+}
+
+priv fn f64_row(values: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new<f64>()
+    for i in 0..values.len() { out.push(values[i]) }
+    out
+}
+
+test "native-block-identities" {
+    let c1: std.json.Value = std.json.Value.parse("{\"b\":2,\"a\":1}")?
+    let c2: std.json.Value = std.json.Value.parse("{\"a\":1,\"b\":2}")?
+    let c3: std.json.Value = std.json.Value.parse("{\"a\":1,\"b\":3}")?
+    assert cache.block_config_digest(c1) == cache.block_config_digest(c2)
+    assert cache.block_config_digest(c1) != cache.block_config_digest(c3)
+    assert cache.block_config_digest(c1) == identity.digest("block-cache-v1\n${identity.canonical(c1)}")
+    assert cache.next_block_prefix("root", "block-0") == identity.digest("root\nblock-0")
+    assert cache.next_block_prefix("root", "block-0") != cache.next_block_prefix("root", "block-1")
+    assert cache.block_source_digest_silent(0, 4) == cache.block_source_digest_silent(0, 4)
+    assert cache.block_source_digest_silent(0, 4) != cache.block_source_digest_silent(0, 5)
+    let left: [f32] = [0.0, 1.0, 2.0]
+    let right: [f32] = [0.0, -1.0, -2.0]
+    let changed_right: [f32] = [0.0, 1.0, -2.0]
+    let a: str = cache.block_source_digest(0, left, right, 0, 2)
+    assert a == cache.block_source_digest(0, left, right, 0, 2)
+    assert a != cache.block_source_digest_silent(0, 2)
+    assert a != cache.block_source_digest(0, left, right, 1, 2)
+    assert a != cache.block_source_digest(0, left, changed_right, 0, 2)
+    assert a != cache.block_source_digest(0, left, right, 0, 1)
+    assert cache.block_effect_supported("stock.gain")
+    assert cache.block_effect_supported("stock.gate")
+    assert !cache.block_effect_supported("stock.delay")
+}
+
+priv fn budget_tag(value: f64) -> str {
+    try {
+        let _c: cache.BlockCache = cache.BlockCache.new(value)?
+        "OK"
+    } catch {
+        cache.Error.InvalidBudget { .. } => "INVALID_BUDGET",
+        cache.Error.EmptyKey => "OTHER",
+        cache.Error.EmptyRevision => "OTHER",
+        cache.Error.MissingJob { .. } => "OTHER",
+        cache.Error.InvalidTransition { .. } => "OTHER",
+        cache.Error.Unsupported { .. } => "OTHER",
+    }
+}
+
+test "native-block-cache-errors" {
+    assert budget_tag(-1.0) == "INVALID_BUDGET"
+    assert budget_tag(0.0 / 0.0) == "INVALID_BUDGET"
+    assert budget_tag(1.0 / 0.0) == "INVALID_BUDGET"
+    assert budget_tag(0.0) == "OK"
+    let c: cache.BlockCache = cache.BlockCache.new(0.0)?
+    assert !c.put_block("p", block_entry([0.0, 0.0], [0.0, 0.0]))
+    assert !c.put_state("p", state_entry(1.0))
+    let s: cache.BlockCacheStats = c.stats()
+    assert s.resident_bytes == 0 && s.cached_blocks == 0 && s.cached_states == 0
+}
+
+test "native-block-cache-lru-state-and-block-namespaces" {
+    let probe: cache.BlockCache = cache.BlockCache.new(4096.0)?
+    assert probe.put_state("a", state_entry(1.0))
+    assert probe.resident_bytes() == 175
+    assert probe.put_block("a", block_entry([0.0, 0.0], [0.0, 0.0]))
+    assert probe.resident_bytes() == 175 + 152
+    assert probe.stats().cached_blocks == 1 && probe.stats().cached_states == 1
+
+    let lru: cache.BlockCache = cache.BlockCache.new(350.0)?
+    assert lru.put_state("a", state_entry(1.0))
+    assert lru.put_state("b", state_entry(2.0))
+    assert lru.resident_bytes() == 350
+    match lru.get_state("a") {
+        .Some(v) => assert v.snapshots.len() == 1 && v.snapshots[0][0] == 1.0,
+        .None => assert false,
+    }
+    assert lru.put_state("c", state_entry(3.0))
+    assert lru.peek_state("a") is .Some(_)
+    assert lru.peek_state("c") is .Some(_)
+    assert lru.peek_state("b") is .None
+    assert lru.resident_bytes() == 350
+    assert lru.stats().evictions == 1
+    assert lru.put_state("a", state_entry(9.0))
+    assert lru.resident_bytes() == 350
+    assert lru.stats().evictions == 1
+    assert lru.stats().cached_states == 2
+    assert !lru.put_state("huge", state_many(100))
+    assert lru.resident_bytes() == 350
+
+    let blru: cache.BlockCache = cache.BlockCache.new(304.0)?
+    assert blru.put_block("a", block_entry([0.0, 0.0], [0.0, 0.0]))
+    assert blru.put_block("b", block_entry([0.0, 0.0], [0.0, 0.0]))
+    assert blru.get_block("a") is .Some(_)
+    assert blru.put_block("c", block_entry([0.0, 0.0], [0.0, 0.0]))
+    assert blru.peek_block("a") is .Some(_)
+    assert blru.peek_block("c") is .Some(_)
+    assert blru.peek_block("b") is .None
+    assert blru.resident_bytes() == 304
+    assert blru.stats().evictions == 1
+}
+
+test "native-block-cache-telemetry-accounting" {
+    let bare: cache.BlockCache = cache.BlockCache.new(4096.0)?
+    assert bare.put_block("p", block_entry([0.0, 0.0], [0.0, 0.0]))
+    let bare_bytes: u64 = bare.resident_bytes()
+    let keys: Vec<str> = str_vec(["k1", "k2"])
+    let cols: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    cols.push(f64_row([1.0, 2.0, 3.0]))
+    cols.push(f64_row([4.0, 5.0]))
+    let tracks: Vec<cache.BlockTelemetryTrack> = Vec.new<cache.BlockTelemetryTrack>()
+    tracks.push(cache.BlockTelemetryTrack { device_id: "d1", kind: "stock.gain", keys: keys, columns: cols, blocks: 2 })
+    let tv: std.json.Value = std.json.Value.parse("{\"hits\":1}")?
+    let rich: cache.BlockCache = cache.BlockCache.new(4096.0)?
+    assert rich.put_block("p", cache.BlockOutputEntry {
+        pair: stereo([0.0, 0.0], [0.0, 0.0]),
+        window_key: "w",
+        tracks: tracks,
+        telemetry: .Some(tv),
+    })
+    let rich_bytes: u64 = rich.resident_bytes()
+    assert rich_bytes > bare_bytes + 200
+    assert rich.stats().cached_blocks == 1
+    assert rich.peek_block("p") is .Some(_)
+}
+
+test "native-block-cache-invalidation-and-stats" {
+    let c: cache.BlockCache = cache.BlockCache.new(8192.0)?
+    assert c.put_block("root/a", block_entry([1.0], [1.0]))
+    assert c.put_state("root/a", state_entry(1.0))
+    assert c.put_block("root/b", block_entry([2.0], [2.0]))
+    assert c.put_block("other", block_entry([3.0], [3.0]))
+    assert c.invalidate("root/a") == 2
+    assert c.peek_block("root/a") is .None
+    assert c.peek_state("root/a") is .None
+    assert c.stats().cached_blocks == 2 && c.stats().cached_states == 0
+    let bytes_before: u64 = c.resident_bytes()
+    assert c.invalidate_prefix("root/") == 1
+    assert c.peek_block("root/b") is .None
+    assert c.peek_block("other") is .Some(_)
+    assert c.resident_bytes() < bytes_before
+    c.note_hit(3)
+    c.note_hit(5)
+    c.note_miss()
+    c.note_restore()
+    c.note_fallback()
+    c.note_unsupported()
+    c.note_bypass()
+    let s: cache.BlockCacheStats = c.stats()
+    assert s.block_hits == 2 && s.hit_frames == 8 && s.block_misses == 1
+    assert s.state_restores == 1 && s.state_fallbacks == 1
+    assert s.unsupported == 1 && s.bypasses == 1
+    c.reset_stats()
+    let r: cache.BlockCacheStats = c.stats()
+    assert r.block_hits == 0 && r.hit_frames == 0 && r.cached_blocks == 1
+    assert c.resident_bytes() == 148
+    c.clear()
+    assert c.resident_bytes() == 0 && c.stats().cached_blocks == 0
+    assert c.stats().block_misses == 0
+}
+
+test "native-jobs-errors-and-transitions" {
+    let jobs: cache.Jobs = cache.Jobs.default()
+    match jobs.submit("", "r", 0, false) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.tag() == "EMPTY_KEY",
+    }
+    match jobs.submit("k", "", 0, false) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.tag() == "EMPTY_REVISION",
+    }
+    let a: cache.JobHandle = jobs.submit("a", "ra", 12, false)?
+    assert jobs.status(a.id) == .Some(.Running)
+    assert jobs.running_count() == 1
+    let refs: Vec<cache.JobRef> = jobs.running()
+    assert refs.len() == 1 && refs[0].key == "a" && refs[0].revision == "ra" && refs[0].frames == 12
+    let done: cache.Artifact = jobs.complete(a.id, fbytes([1, 2, 3]))?
+    assert done.key == "a" && done.revision == "ra" && done.frames == 12 && bytes_equal(done.data, [1, 2, 3])
+    assert jobs.status(a.id) == .Some(.Done)
+    assert jobs.has("a")
+    assert jobs.running_count() == 0
+    match jobs.get("a") {
+        .Some(v) => assert bytes_equal(v.data, [1, 2, 3]),
+        .None => assert false,
+    }
+    match jobs.complete(a.id, fbytes([9])) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.tag() == "INVALID_TRANSITION",
+    }
+    match jobs.complete("job-999", fbytes([9])) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.tag() == "MISSING_JOB",
+    }
+    match jobs.fail_job("job-999") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.tag() == "MISSING_JOB",
+    }
+    assert jobs.resume(a.id) is .None
+    assert !jobs.cancel(a)
+}
+
+test "native-jobs-coalescing-cancel-and-resume" {
+    let jobs: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions { max_concurrent: .Some(1) })
+    let h1: cache.JobHandle = jobs.submit("a", "ra", 4, false)?
+    let h2: cache.JobHandle = jobs.submit("a", "ra", 4, false)?
+    assert h1.id == h2.id
+    assert jobs.running_count() == 1
+    assert jobs.cancel(h1)
+    assert !jobs.cancel(h1)
+    assert jobs.status(h1.id) == .Some(.Running)
+    let q1: cache.JobHandle = jobs.submit("b", "rb", 5, false)?
+    let q2: cache.JobHandle = jobs.submit("b", "rb", 5, false)?
+    assert q1.id == q2.id && q1.id != h1.id
+    assert jobs.status(q1.id) == .Some(.Queued)
+    assert jobs.cancel(q1)
+    assert jobs.status(q1.id) == .Some(.Queued)
+    assert jobs.cancel(q2)
+    assert jobs.status(q1.id) == .Some(.Cancelled)
+    let r: cache.JobHandle = match jobs.resume(q1.id) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert r.id == q1.id && jobs.status(q1.id) == .Some(.Queued)
+    assert jobs.cancel(h2)
+    assert jobs.status(h1.id) == .Some(.Running)
+    let ar: cache.Artifact = jobs.complete(h1.id, fbytes([7]))?
+    assert bytes_equal(ar.data, [7])
+    assert jobs.has("a")
+    assert jobs.status(q1.id) == .Some(.Running)
+    let _ = jobs.fail_job(r.id)?
+    assert jobs.status(r.id) == .Some(.Failed)
+    assert !jobs.has("b")
+    let rr: cache.JobHandle = match jobs.resume(r.id) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert rr.id == r.id && jobs.status(r.id) == .Some(.Running)
+    let _ = jobs.complete(rr.id, fbytes([8]))?
+    assert jobs.has("b")
+    let c: cache.JobHandle = jobs.submit("c", "rc", 6, false)?
+    let live_fail = jobs.fail_job(c.id)
+    assert live_fail is .Ok(_)
+    assert jobs.status(c.id) == .Some(.Failed)
+    let n: cache.JobHandle = jobs.submit("c", "rc", 6, false)?
+    assert n.id != c.id && jobs.status(n.id) == .Some(.Running)
+    let other = jobs.resume(c.id)
+    match other {
+        .Some(v) => assert v.id == n.id && jobs.status(v.id) == .Some(.Running),
+        .None => assert false,
+    }
+}
+
+test "native-jobs-pinned-eviction-and-lru" {
+    let jobs: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .Some(1),
+        max_bytes: .Some(4),
+        max_history: 16,
+    })
+    let a: cache.JobHandle = jobs.submit("a", "ra", 1, true)?
+    let _ = jobs.complete(a.id, fbytes([1, 2, 3, 4]))?
+    assert jobs.has("a") && jobs.resident_bytes() == 4
+    let b: cache.JobHandle = jobs.submit("b", "rb", 1, false)?
+    let bdone: cache.Artifact = jobs.complete(b.id, fbytes([5, 6, 7, 8]))?
+    assert bytes_equal(bdone.data, [5, 6, 7, 8])
+    assert !jobs.has("b")
+    assert jobs.status(b.id) == .Some(.Done)
+    assert jobs.get("b") is .None
+    assert jobs.has("a") && jobs.resident_bytes() == 4
+    let c: cache.JobHandle = jobs.submit("c", "rc", 1, false)?
+    let cdone: cache.Artifact = jobs.complete(c.id, fbytes([9, 10, 11, 12]))?
+    assert bytes_equal(cdone.data, [9, 10, 11, 12])
+    assert !jobs.has("c") && jobs.has("a") && jobs.resident_bytes() == 4
+    let p: cache.JobHandle = jobs.submit("p", "rp", 1, true)?
+    let _ = jobs.complete(p.id, fbytes([13, 14, 15, 16]))?
+    assert jobs.has("p") && jobs.has("a")
+    assert jobs.resident_bytes() == 8
+    let d: cache.JobHandle = jobs.submit("d", "rd", 1, false)?
+    let _ = jobs.complete(d.id, fbytes([17, 18, 19, 20]))?
+    assert !jobs.has("d") && jobs.has("a") && jobs.has("p") && jobs.resident_bytes() == 8
+
+    let lru: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(8),
+        max_history: 16,
+    })
+    let la: cache.JobHandle = lru.submit("a", "ra", 1, false)?
+    let _ = lru.complete(la.id, fbytes([1, 2, 3, 4]))?
+    let lb: cache.JobHandle = lru.submit("b", "rb", 1, false)?
+    let _ = lru.complete(lb.id, fbytes([5, 6, 7, 8]))?
+    let _ = lru.get("a")
+    let lc: cache.JobHandle = lru.submit("c", "rc", 1, false)?
+    let _ = lru.complete(lc.id, fbytes([9, 10, 11, 12]))?
+    assert lru.has("a") && lru.has("c") && !lru.has("b")
+    assert lru.resident_bytes() == 8
+}
+
+test "native-jobs-history-bound" {
+    let jobs: cache.Jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .None,
+        max_history: 2,
+    })
+    let f1: cache.JobHandle = jobs.submit("f1", "r1", 1, false)?
+    let _ = jobs.fail_job(f1.id)?
+    let f2: cache.JobHandle = jobs.submit("f2", "r2", 1, false)?
+    let _ = jobs.fail_job(f2.id)?
+    let f3: cache.JobHandle = jobs.submit("f3", "r3", 1, false)?
+    let _ = jobs.fail_job(f3.id)?
+    assert jobs.status(f1.id) is .None
+    assert jobs.status(f2.id) == .Some(.Failed)
+    assert jobs.status(f3.id) == .Some(.Failed)
+    let live: cache.JobHandle = jobs.submit("live", "rl", 1, false)?
+    let f4: cache.JobHandle = jobs.submit("f4", "r4", 1, false)?
+    let _ = jobs.fail_job(f4.id)?
+    assert jobs.status(live.id) == .Some(.Running)
+    assert jobs.status(f2.id) is .None
+    assert jobs.status(f3.id) is .None
+    let cached: cache.JobHandle = jobs.submit("cached", "rc", 1, false)?
+    let _ = jobs.complete(cached.id, fbytes([4]))?
+    let f5: cache.JobHandle = jobs.submit("f5", "r5", 1, false)?
+    let _ = jobs.fail_job(f5.id)?
+    assert jobs.status(live.id) == .Some(.Running)
+    assert jobs.status(cached.id) == .Some(.Done)
+    assert jobs.has("cached")
+    assert jobs.get("cached") is .Some(_)
+    assert jobs.status(f3.id) is .None
+}
+
+test "native-stem-cache-lru-telemetry-and-invalidate" {
+    let c: cache.StemCache = cache.StemCache.new(32)
+    assert c.budget() == 32
+    assert c.put("a", stereo([1.0, 2.0], [3.0, 4.0]), .None)
+    assert c.put("b", stereo([5.0, 6.0], [7.0, 8.0]), .None)
+    assert c.resident_bytes() == 32
+    match c.get("a") {
+        .Some(v) => assert v.left.len() == 2 && v.left[0] == 1.0 && v.right[1] == 4.0,
+        .None => assert false,
+    }
+    assert c.put("c", stereo([9.0, 10.0], [11.0, 12.0]), .None)
+    assert c.resident_bytes() == 32
+    assert c.peek("a") is .Some(_)
+    assert c.peek("c") is .Some(_)
+    assert c.peek("b") is .None
+    assert !c.put("a", stereo([99.0, 100.0], [101.0, 102.0]), .None)
+    match c.peek("a") {
+        .Some(v) => assert v.left[0] == 1.0,
+        .None => assert false,
+    }
+    assert c.resident_bytes() == 32
+    let tv: std.json.Value = std.json.Value.parse("{\"blocks\":4}")?
+    assert c.put("d", stereo([13.0, 14.0], [15.0, 16.0]), .Some(tv))
+    assert c.resident_bytes() == 32
+    match c.get_telemetry("d") {
+        .Some(v) => {
+            match v.get_view("blocks") {
+                .Some(n) => assert (n.as_u64() ?? 0u64) == 4u64,
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    assert c.get_telemetry("a") is .None
+    assert !c.put("big", stereo([1.0, 2.0, 3.0, 4.0, 5.0], [1.0, 2.0, 3.0, 4.0, 5.0]), .None)
+    assert c.resident_bytes() == 32
+    assert c.invalidate("d")
+    assert !c.invalidate("d")
+    assert c.resident_bytes() == 16
+    c.clear()
+    assert c.resident_bytes() == 0 && c.peek("c") is .None
+    let zero: cache.StemCache = cache.StemCache.new(0)
+    assert !zero.put("x", stereo([1.0], [1.0]), .None)
+    assert zero.put("empty", stereo([], []), .None)
+}
