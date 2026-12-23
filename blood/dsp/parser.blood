@@ -88,9 +88,18 @@ priv fn tok_unexpected(p: Parser) -> DslFail {
         .Eof => "Unexpected end of input",
         .Number => "Unexpected number",
         .Str => "Unexpected string",
-        .Punct | .Ident | .Keyword => if p.tok.text.is_empty() { "Unexpected token" } else { "Unexpected token '${p.tok.text}'" },
+        .Ident => "Unexpected identifier '${p.tok.text}'",
+        .Keyword => if p.tok.text == "let" || p.tok.text == "await" || p.tok.text == "async" || p.tok.text == "of" { "Unexpected identifier '${p.tok.text}'" } else { "Unexpected token '${p.tok.text}'" },
+        .Punct => if p.tok.text.is_empty() { "Unexpected token" } else { "Unexpected token '${p.tok.text}'" },
     }
     mk_fail(p.tok.line, p.tok.col + 1, msg, "")
+}
+
+priv fn binding_fail(p: Parser, message: str, hint: str) -> DslFail {
+    let pattern = tok_is_punct(p, "{") || tok_is_punct(p, "[") || tok_is_punct(p, "...")
+    if pattern && !message.is_empty() { return mk_fail(p.tok.line, p.tok.col + 1, message, hint) }
+    if p.tok.kind is TokKind.Keyword { return mk_fail(p.tok.line, p.tok.col + 1, "Unexpected keyword '${p.tok.text}'", "") }
+    tok_unexpected(p)
 }
 
 priv fn expect_punct(mut p: Parser, s: str) fails { DslFail } {
@@ -231,8 +240,7 @@ priv fn parse_var_decl(mut p: Parser, consume_end: bool) -> std.json.Value fails
         let id_end_line = p.tok.end_line
         let id_end_col = p.tok.end_col
         if !(p.tok.kind is TokKind.Ident) {
-            if !tok_is_punct(p, "{") && !tok_is_punct(p, "[") { fail tok_unexpected(p) }
-            fail mk_fail(p.tok.line, p.tok.col + 1, "declaration must bind a plain identifier", "destructuring is not allowed")
+            fail binding_fail(p, "declaration must bind a plain identifier", "destructuring is not allowed")
         }
         let nm = p.tok.text.clone()
         p.bump()?
@@ -281,8 +289,7 @@ priv fn parse_params(mut p: Parser) -> buf<std.json.Value> fails { DslFail } {
     let more: bool = true
     while more {
         if !(p.tok.kind is TokKind.Ident) {
-            if !tok_is_punct(p, "{") && !tok_is_punct(p, "[") && !tok_is_punct(p, "...") { fail tok_unexpected(p) }
-            fail mk_fail(p.tok.line, p.tok.col + 1, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
+            fail binding_fail(p, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
         }
         let st = p.tok.start
         let ln = p.tok.line
@@ -315,7 +322,7 @@ priv fn parse_function_decl(mut p: Parser) -> std.json.Value fails { DslFail } {
         fail mk_fail(line, col + 1, "async/generator functions are not allowed in DSP code", "")
     }
     if !(p.tok.kind is TokKind.Ident) {
-        fail mk_fail(p.tok.line, p.tok.col + 1, "function name must be an identifier", "")
+        fail binding_fail(p, "", "")
     }
     let id_st = p.tok.start
     let id_ln = p.tok.line
@@ -649,6 +656,7 @@ priv fn parse_object_literal(mut p: Parser) -> std.json.Value fails { DslFail } 
         let kc = p.tok.col
         let key = parse_property_key(mut p)?
         if !tok_is_punct(p, ":") {
+            if !tok_is_punct(p, ",") && !tok_is_punct(p, "}") && !tok_is_punct(p, "(") && !tok_is_punct(p, "=") { fail tok_unexpected(p) }
             fail mk_fail(p.tok.line, p.tok.col + 1, "object entries must be plain key: value pairs", "computed keys, methods and shorthand are not allowed")
         }
         p.bump()?

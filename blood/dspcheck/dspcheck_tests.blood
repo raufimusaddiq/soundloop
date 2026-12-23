@@ -284,14 +284,19 @@ test "native-dspcheck-non-executable-metadata-only" {
 }
 
 test "native-dspcheck-syntax-errors-match-recorded-legacy" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
         let cases = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/dsp_syntax.json")?)?.get("cases")?
-        assert cases.len() == 20
+        assert cases.len() == 57
+        let mismatches = ""
         for i in 0..cases.len() {
             let item = cases.at(i)?
             let actual = err_of(jtxt(item.get("source")?)).encode()
             let expected = item.get("error")?.encode()
-            if actual != expected { std.test.fail_msg("GOT $actual WANT $expected") }
+            if actual != expected {
+                std.sys.Stdio.eprintln("GOT $actual WANT $expected")
+                mismatches.push("$i ")
+            }
         }
+        if !mismatches.is_empty() { std.test.fail_msg("mismatched cases $mismatches") }
     }
 }
