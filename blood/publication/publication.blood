@@ -1,0 +1,128 @@
+namespace publication
+
+pub service Render {
+    fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value) -> Result<wav.Audio, str>
+}
+
+pub struct Host {
+    priv jobs: cache.Jobs
+}
+
+pub fn Host.new() -> Host {
+    Host { jobs: cache.Jobs.with_options(cache.JobsOptions { max_concurrent: .Some(1), max_bytes: .Some(67_108_864) }) }
+}
+
+priv fn text(value: std.json.Value, key: str) -> str {
+    (value.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn number(value: std.json.Value, key: str) -> Result<u64, str> {
+    let .Some(n) = (value.get(key) ?? .Null).as_u64() else { return .Err("Invalid render plan: $key") }
+    .Ok(n)
+}
+
+priv fn render(score: std.json.Value, plan: std.json.Value, args: std.json.Value, format: str) -> Result<Vec<u8>, str> needs { Render } {
+    let audio = Render.run(score, plan, args)?
+    let frames = number(plan, "frames")?
+    if audio.rate != number(plan, "sampleRate")? || audio.channels.len() != 2 {
+        return .Err("RENDER_MISMATCH: Expected stereo audio at the planned sample rate")
+    }
+    for channel in audio.channels {
+        if channel.len() != frames { return .Err("RENDER_MISMATCH: Expected $frames frames per channel") }
+        for i in 0..frames {
+            if !std.f32.is_finite(channel[i]) { return .Err("NON_FINITE: Non-finite output at frame $i") }
+        }
+    }
+    wav.encode(audio, format)
+}
+
+priv fn render_job(mut host: Host, key: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, format: str) -> Result<(str, Vec<u8>), str> needs { Render } {
+    let frames = number(plan, "frames")?
+    let handle = match host.jobs.submit(key, revision, frames, false) {
+        .Ok(ticket) => ticket,
+        .Err(err) => return .Err("RENDER_JOB: ${err.tag()}"),
+    }
+    if host.jobs.claim(handle) is .Some(artifact) { return .Ok((handle.id, artifact.data)) }
+    let _ = host.jobs.release(handle)
+    let bytes = match render(score, plan, args, format) {
+        .Ok(data) => data,
+        .Err(reason) => {
+            let _ = host.jobs.fail_job(handle.id)
+            return .Err(reason)
+        },
+    }
+    match host.jobs.complete(handle.id, move bytes) {
+        .Ok(artifact) => .Ok((handle.id, artifact.data)),
+        .Err(err) => {
+            let _ = host.jobs.fail_job(handle.id)
+            .Err("RENDER_JOB: ${err.tag()}")
+        },
+    }
+}
+
+priv fn record(project: str, revision: str, id: str, plan: std.json.Value, format: str, full: bool, checked: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let frames = number(plan, "frames")?
+    if full {
+        return progress.master(project, revision, id, frames, format, checked)
+    }
+    if text(plan, "tap") == "master" && number(plan, "fromFrame")? == 0 && frames > 0 {
+        let marker = std.json.object()
+        marker.push("audio", .Str { value: id.clone() })
+        marker.push("frames", std.json.Value.from_u64(frames))
+        marker.push("scoreEndFrame", std.json.Value.from_u64(number(plan, "scoreEndFrame")?))
+        progress.record(project, revision, .None, "partialBounce", marker.finish())?
+    }
+    .Ok(())
+}
+
+pub fn Host.bounce(mut host: Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, Render } {
+    let format = (args.get("format") ?? .Null).as_str() ?? "float32"
+    if format != "pcm24" && format != "float32" { return .Err("Expected pcm24 or float32") }
+    let frames = number(plan, "frames")?
+    let rate = number(plan, "sampleRate")?
+    let start = number(plan, "fromFrame")?
+    let end = number(plan, "untilFrame")?
+    let score_end = number(plan, "scoreEndFrame")?
+    let tail = number(plan, "tailFrames")?
+    let tap = text(plan, "tap")
+    if tap.is_empty() || rate == 0 || end < start || end - start != frames {
+        return .Err("Invalid render plan")
+    }
+    let checked = match progress.read(project, revision, .None, "preflight")? {
+        .Some(report) => (report.get("blocked") ?? .Null).as_bool() == .Some(false),
+        .None => false,
+    }
+    let parts: Vec<str> = [project.clone(), revision.clone(), identity.hash(score), identity.hash(plan), format.clone(), text(args, "onNonFinite")]
+    let key = identity.digest(std.json.encode(parts))
+    let (job, data) = render_job(mut host, key, revision, score, plan, args, format)?
+    let out = std.json.object()
+    out.push("revision", .Str { value: revision.clone() })
+    out.push("job", .Str { value: job })
+    out.push("frames", std.json.Value.from_u64(frames))
+    out.push("kernels", .Str { value: "blood" })
+    if (args.get("verifyCache") ?? .Null).as_bool() == .Some(true) {
+        let cold = render(score, plan, args, format)?
+        let cold_id = identity.digest(cold.view_of())
+        let warm_id = identity.digest(data.view_of())
+        if cold_id != warm_id { return .Err("RENDER_MISMATCH: Cached and fresh WAVs disagree; export withheld.") }
+        let verification = std.json.object()
+        verification.push("identical", .Bool { value: true })
+        verification.push("coldId", .Str { value: cold_id })
+        verification.push("warmId", .Str { value: warm_id })
+        out.push("verification", verification.finish())
+    }
+    let full = tap == "master" && start == 0 && frames > 0 && end >= score_end
+    let artifact = libraries.publish(project, data.view_of(), "wav")?
+    let id = text(artifact, "id")
+    record(project, revision, id, plan, format, full, checked)?
+    out.push("fullMaster", .Bool { value: full })
+    let next = if !full { "sheet" } else if !checked { "Run preflight, then bounce again before delivery" } else { "review" }
+    out.push("next", .Str { value: next })
+    out.push("durationMs", std.json.Value.from_u64(std.f64.floor(frames.to_f64() / rate.to_f64() * 1000.0 + 0.5).to_u64()))
+    out.push("tailFrames", std.json.Value.from_u64(tail))
+    out.push("tailNote", .Str { value: "Estimated release/effect allowance after the last scheduled note. frames already includes any rendered tail; untilFrame sets an explicit end." })
+    if plan.get_view("warning").is_some() { out.push("warning", plan.get("warning") ?? .Null) }
+    out.push("id", .Str { value: id })
+    out.push("name", .Str { value: text(artifact, "name") })
+    .Ok(out.finish())
+}
