@@ -6,6 +6,7 @@ pub const BLOCK_CACHE_TRANSIENT_BYTES: u64 = 204800
 pub const BLOCK_CACHE_MIN_BLOCK_BYTES: u64 = 196736
 pub const BLOCK_CACHE_SAMPLE_BYTES: u64 = 128
 pub const DEFAULT_HISTORY: u64 = 256
+pub const DEFAULT_MAX_PENDING_BYTES: u64 = 67108864
 pub const DEFAULT_STEM_BUDGET: u64 = 33554432
 pub const DEFAULT_BLOCK_BUDGET: f64 = 16777216.0
 
@@ -25,6 +26,7 @@ pub enum Error {
     InvalidBudget { value: f64 }
     MissingJob { id: str }
     InvalidTransition { id: str, from: JobStatus, action: str }
+    PendingBytesExceeded { pending: u64, limit: u64 }
     Unsupported { what: str }
 }
 
@@ -36,6 +38,7 @@ pub fn Error.tag(err: Error) -> str {
         .InvalidBudget { .. } => "INVALID_BUDGET",
         .MissingJob { .. } => "MISSING_JOB",
         .InvalidTransition { .. } => "INVALID_TRANSITION",
+        .PendingBytesExceeded { .. } => "PENDING_BYTES_EXCEEDED",
         .Unsupported { .. } => "UNSUPPORTED",
     }
 }
@@ -45,6 +48,7 @@ pub struct JobsOptions {
     pub max_concurrent: Option<u64> = .None
     pub max_bytes: Option<u64> = .None
     pub max_pending: u64 = 256
+    pub max_pending_bytes: u64 = DEFAULT_MAX_PENDING_BYTES
     pub max_history: u64 = DEFAULT_HISTORY
 }
 
@@ -85,6 +89,7 @@ pub struct Jobs {
     priv max_concurrent: Option<u64>
     priv max_bytes: Option<u64>
     priv max_pending: u64
+    priv max_pending_bytes: u64
     priv max_history: u64
     priv entries: Vec<JobEntry>
     priv queue: Vec<str>
@@ -136,6 +141,7 @@ pub fn Jobs.with_options(options: JobsOptions) -> Jobs {
         max_bytes: options.max_bytes,
         max_history: options.max_history,
         max_pending: options.max_pending,
+        max_pending_bytes: options.max_pending_bytes,
         entries: Vec.new<JobEntry>(),
         queue: Vec.new<str>(),
         running_count: 0,
@@ -181,6 +187,14 @@ priv fn can_subscribe(jobs: Jobs) -> bool {
         if pending >= jobs.max_pending { return false }
     }
     pending < jobs.max_pending
+}
+
+priv fn pending_entry_bytes(jobs: Jobs, i: u64) -> u64 {
+    if jobs.entries[i].status is .Done && jobs.entries[i].slots.len() > 0 {
+        data_len(jobs.entries[i])
+    } else {
+        0
+    }
 }
 
 priv fn new_slot(mut jobs: Jobs, i: u64) -> u64 {
@@ -324,6 +338,12 @@ pub fn Jobs.submit(mut jobs: Jobs, key: str, revision: str, frames: u64, pinned:
     if !can_subscribe(jobs) { return .Err(.TooManySubscribers) }
     match cached_index(jobs, key) {
         .Some(i) => {
+            if jobs.entries[i].slots.len() == 0 {
+                let next_pending: u64 = Jobs.pending_bytes(jobs) + data_len(jobs.entries[i])
+                if next_pending > jobs.max_pending_bytes {
+                    return .Err(.PendingBytesExceeded { pending: next_pending, limit: jobs.max_pending_bytes })
+                }
+            }
             touch_entry(mut jobs, i)
             let slot = new_slot(mut jobs, i)
             return .Ok(JobHandle { id: jobs.entries[i].id.clone(), slot })
@@ -390,6 +410,14 @@ pub fn Jobs.resident_bytes(jobs: Jobs) -> u64 {
     jobs.total_bytes
 }
 
+pub fn Jobs.pending_bytes(jobs: Jobs) -> u64 {
+    let total: u64 = 0
+    for i in 0..jobs.entries.len() {
+        total += pending_entry_bytes(jobs, i)
+    }
+    total
+}
+
 pub fn Jobs.running_count(jobs: Jobs) -> u64 {
     jobs.running_count
 }
@@ -418,27 +446,7 @@ priv fn slot_pos(jobs: Jobs, idx: u64, slot: u64) -> Option<u64> {
     .None
 }
 
-pub fn Jobs.cancel(mut jobs: Jobs, handle: JobHandle) -> bool {
-    if handle.slot == 0 { return false }
-    let idx: u64 = match index_by_id(jobs, handle.id) {
-        .Some(i) => i,
-        .None => return false,
-    }
-    if !status_live(jobs.entries[idx].status) { return false }
-    let pos: u64 = match slot_pos(jobs, idx, handle.slot) {
-        .Some(p) => p,
-        .None => return false,
-    }
-    let _ = std.Vec.try_remove(mut jobs.entries[idx].slots, pos)
-    if jobs.entries[idx].status is .Queued && jobs.entries[idx].slots.len() == 0 {
-        jobs.entries[idx].status = .Cancelled
-        remove_queued(mut jobs, handle.id)
-        trim_history(mut jobs)
-    }
-    true
-}
-
-pub fn Jobs.release(mut jobs: Jobs, handle: JobHandle) -> bool {
+priv fn release_slot(mut jobs: Jobs, handle: JobHandle) -> bool {
     if handle.slot == 0 { return false }
     let idx: u64 = match index_by_id(jobs, handle.id) {
         .Some(i) => i,
@@ -459,6 +467,14 @@ pub fn Jobs.release(mut jobs: Jobs, handle: JobHandle) -> bool {
         trim_history(mut jobs)
     }
     true
+}
+
+pub fn Jobs.cancel(mut jobs: Jobs, handle: JobHandle) -> bool {
+    release_slot(mut jobs, handle)
+}
+
+pub fn Jobs.release(mut jobs: Jobs, handle: JobHandle) -> bool {
+    release_slot(mut jobs, handle)
 }
 
 pub fn Jobs.claim(mut jobs: Jobs, handle: JobHandle) -> Option<Artifact> {
@@ -499,6 +515,10 @@ pub fn Jobs.resume(mut jobs: Jobs, id: str) -> Option<JobHandle> {
     }
     match cached_index(jobs, key) {
         .Some(j) => {
+            if jobs.entries[j].slots.len() == 0 {
+                let next_pending: u64 = Jobs.pending_bytes(jobs) + data_len(jobs.entries[j])
+                if next_pending > jobs.max_pending_bytes { return .None }
+            }
             touch_entry(mut jobs, j)
             let slot = new_slot(mut jobs, j)
             return .Some(JobHandle { id: jobs.entries[j].id.clone(), slot })
@@ -520,6 +540,11 @@ pub fn Jobs.complete(mut jobs: Jobs, id: str, move data: Vec<u8>) -> Result<Arti
     }
     if !(jobs.entries[idx].status is .Running) {
         return .Err(.InvalidTransition { id: id.clone(), from: jobs.entries[idx].status, action: "complete" })
+    }
+    let added: u64 = if jobs.entries[idx].slots.len() > 0 { data.len() } else { 0 }
+    let next_pending: u64 = Jobs.pending_bytes(jobs) + added
+    if next_pending > jobs.max_pending_bytes {
+        return .Err(.PendingBytesExceeded { pending: next_pending, limit: jobs.max_pending_bytes })
     }
     let artifact: Artifact = Artifact {
         key: jobs.entries[idx].key.clone(),

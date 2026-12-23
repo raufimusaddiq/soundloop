@@ -93,6 +93,7 @@ priv fn budget_tag(value: f64) -> str {
         cache.Error.InvalidTransition { .. } => "OTHER",
         cache.Error.Unsupported { .. } => "OTHER",
         cache.Error.TooManySubscribers => "OTHER",
+        cache.Error.PendingBytesExceeded { .. } => "OTHER",
     }
 }
 
@@ -245,7 +246,9 @@ test "native-jobs-errors-and-transitions" {
         .Err(e) => assert e.tag() == "MISSING_JOB",
     }
     assert jobs.resume(a.id) is .None
+    assert jobs.cancel(a)
     assert !jobs.cancel(a)
+    assert !jobs.release(a)
 }
 
 test "native-jobs-coalescing-cancel-and-resume" {
@@ -465,8 +468,8 @@ test "native-jobs-coalesced-release-and-done-cancel" {
     let h1: cache.JobHandle = jobs.submit("x", "rx", 1, false)?
     let h2: cache.JobHandle = jobs.submit("x", "rx", 1, false)?
     let _ = jobs.complete(h1.id, fbytes([7, 8, 9]))?
+    assert jobs.cancel(h1)
     assert !jobs.cancel(h1)
-    assert jobs.release(h1)
     assert !jobs.release(h1)
     assert jobs.claim(h1) is .None
     match jobs.claim(h2) {
@@ -591,4 +594,144 @@ test "native-jobs-handle-limit-releases-on-delivery" {
     let c = jobs.submit("c", "rev", 1, false)?
     let _ = jobs.fail_job(c.id)?
     assert jobs.submit("d", "rev", 1, false).is_ok()
+}
+test "native-jobs-pending-byte-pressure-and-retry" {
+    let jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(64),
+        max_pending_bytes: 4,
+        max_history: 16,
+    })
+    let a1 = jobs.submit("a", "ra", 1, false)?
+    let a2 = jobs.submit("a", "ra", 1, false)?
+    assert a1.id == a2.id
+    let done = jobs.complete(a1.id, fbytes([1, 2, 3, 4]))?
+    assert bytes_equal(done.data, [1, 2, 3, 4])
+    assert jobs.pending_bytes() == 4
+    assert jobs.resident_bytes() == 4
+    let b = jobs.submit("b", "rb", 1, false)?
+    match jobs.complete(b.id, fbytes([5])) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.tag() == "PENDING_BYTES_EXCEEDED"
+            match e {
+                cache.Error.PendingBytesExceeded { pending: p, limit: l } => assert p == 5 && l == 4,
+                _ => assert false,
+            }
+        },
+    }
+    assert jobs.status(b.id) == .Some(.Running)
+    assert jobs.running_count() == 1
+    assert jobs.pending_bytes() == 4
+    assert jobs.has("a")
+    assert !jobs.has("b")
+    let .Some(first) = jobs.claim(a2) else { assert false; return }
+    assert bytes_equal(first.data, [1, 2, 3, 4])
+    assert jobs.pending_bytes() == 4
+    assert jobs.release(a1)
+    assert jobs.pending_bytes() == 0
+    let retried = jobs.complete(b.id, fbytes([5, 6, 7, 8]))?
+    assert bytes_equal(retried.data, [5, 6, 7, 8])
+    assert jobs.status(b.id) == .Some(.Done)
+    assert jobs.pending_bytes() == 4
+    let .Some(second) = jobs.claim(b) else { assert false; return }
+    assert bytes_equal(second.data, [5, 6, 7, 8])
+    assert jobs.claim(b) is .None
+    assert jobs.pending_bytes() == 0
+    assert jobs.has("b")
+}
+
+test "native-jobs-pending-cache-hit-reservation" {
+    let jobs = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(64),
+        max_pending_bytes: 5,
+        max_history: 16,
+    })
+    let ha = jobs.submit("a", "ra", 1, false)?
+    let _ = jobs.complete(ha.id, fbytes([1, 2, 3, 4]))?
+    let .Some(a_data) = jobs.claim(ha) else { assert false; return }
+    assert bytes_equal(a_data.data, [1, 2, 3, 4])
+    assert jobs.pending_bytes() == 0
+    assert jobs.has("a")
+    let hb = jobs.submit("b", "rb", 1, false)?
+    let _ = jobs.complete(hb.id, fbytes([9]))?
+    assert jobs.pending_bytes() == 1
+    let hc = jobs.submit("c", "rc", 1, false)?
+    let _ = jobs.complete(hc.id, fbytes([7]))?
+    assert jobs.pending_bytes() == 2
+    match jobs.submit("a", "ra", 1, false) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.tag() == "PENDING_BYTES_EXCEEDED"
+            match e {
+                cache.Error.PendingBytesExceeded { pending: p, limit: l } => assert p == 6 && l == 5,
+                _ => assert false,
+            }
+        },
+    }
+    assert jobs.pending_bytes() == 2
+    assert jobs.release(hc)
+    assert jobs.pending_bytes() == 1
+    let hit1 = jobs.submit("a", "ra", 1, false)?
+    assert hit1.id == ha.id
+    assert jobs.pending_bytes() == 5
+    let hit2 = jobs.submit("a", "ra", 1, false)?
+    assert hit2.id == ha.id
+    assert jobs.pending_bytes() == 5
+    let .Some(v1) = jobs.claim(hit1) else { assert false; return }
+    assert bytes_equal(v1.data, [1, 2, 3, 4])
+    assert jobs.pending_bytes() == 5
+    let .Some(v2) = jobs.claim(hit2) else { assert false; return }
+    assert bytes_equal(v2.data, [1, 2, 3, 4])
+    assert jobs.pending_bytes() == 1
+    assert jobs.has("a")
+    assert jobs.release(hb)
+    assert jobs.pending_bytes() == 0
+}
+
+test "native-jobs-done-cancel-releases-like-release" {
+    let uncached = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(0),
+        max_pending_bytes: 4,
+        max_history: 8,
+    })
+    let h1 = uncached.submit("a", "ra", 1, false)?
+    let h2 = uncached.submit("a", "ra", 1, false)?
+    let _ = uncached.complete(h1.id, fbytes([1, 2, 3]))?
+    assert uncached.pending_bytes() == 3
+    assert uncached.cancel(h1)
+    assert !uncached.cancel(h1)
+    assert !uncached.release(h1)
+    assert uncached.claim(h1) is .None
+    assert uncached.pending_bytes() == 3
+    match uncached.claim(h2) {
+        .Some(v) => assert bytes_equal(v.data, [1, 2, 3]),
+        .None => assert false,
+    }
+    assert uncached.pending_bytes() == 0
+    assert uncached.claim(h2) is .None
+    assert !uncached.has("a")
+
+    let cached = cache.Jobs.with_options(cache.JobsOptions {
+        max_concurrent: .None,
+        max_bytes: .Some(64),
+        max_pending_bytes: 4,
+        max_history: 8,
+    })
+    let c1 = cached.submit("k", "rk", 1, false)?
+    let _ = cached.complete(c1.id, fbytes([4, 5]))?
+    assert cached.pending_bytes() == 2
+    assert cached.has("k")
+    assert cached.cancel(c1)
+    assert !cached.cancel(c1)
+    assert cached.pending_bytes() == 0
+    assert cached.has("k")
+    assert cached.resident_bytes() == 2
+    assert cached.claim(c1) is .None
+    match cached.get("k") {
+        .Some(v) => assert bytes_equal(v.data, [4, 5]),
+        .None => assert false,
+    }
 }
