@@ -1,0 +1,109 @@
+namespace rollback
+
+priv fn launch(bin: str, home: str, operation: str, input: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(bin)
+    command.env = .Some(["HOME=$home", "TMPDIR=$home", "SOUNDLOOP_HOME=$home", "PATH="])
+    command.cwd = home.clone()
+    command.timeout_ns = 15_000_000_000
+    std.sys.arg(mut command, operation)
+    if !input.is_empty() { std.sys.arg(mut command, input) }
+    std.sys.spawn_stdin(command)?
+}
+
+priv fn call(bin: str, home: str, operation: str, input: str) -> std.json.Value needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let process = launch(bin, home, operation, input)?
+    let response = std.sys.PipeChild.close(move process)?
+    assert response.stderr.is_empty()
+    assert response.status == std.sys.Exit.Code { code: 0 }
+    std.json.Value.parse(response.stdout)?
+}
+
+priv fn programs() -> (str, str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } fails { std.sys.IoError } {
+    let native = std.sys.Env.var("SOUNDLOOP_BIN") ?? ""
+    let peer = std.sys.Env.var("SOUNDLOOP_PEER") ?? ""
+    if native.is_empty() || peer.is_empty() {
+        std.test.fail_msg("Set SOUNDLOOP_BIN and SOUNDLOOP_PEER to two independent executables")
+    }
+    let current = std.sys.Fs.resolve(native)?
+    let previous = std.sys.Fs.resolve(peer)?
+    assert current != previous
+    (current, previous)
+}
+
+test "native-rollback-bidirectional-projects-and-midi" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (current, previous) = programs()?
+        let projects = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/projects.json")?)?.get("projects")?
+        assert projects.len() == 2
+        let pairs: [(str, str); 2] = [(current.clone(), previous.clone()), (previous, current)]
+        for i in 0..projects.len() {
+            let project = projects.at(i)?
+            for (a, b) in pairs {
+                let created = call(a, home, "create", project.get("source")?.as_str() ?? "")?
+                assert created.get("revision")? == project.get("revision")?
+                let initial = created.get("revision")?.encode()
+                let id = created.get("session")?.as_str() ?? ""
+                let session = std.json.encode(id)
+                let query = "{\"session\":$session}"
+                let read = call(b, home, "read", query)?
+                assert read.get("revision")? == project.get("revision")?
+                let first = call(a, home, "read", query)?
+                assert first.get("score")? == read.get("score")?
+                let snapshot = call(b, home, "snapshot", "{\"session\":$session,\"name\":\"original\"}")?
+                assert snapshot.get("revision")? == created.get("revision")?
+                let edit = "{\"session\":$session,\"base\":$initial,\"requestId\":\"interop\",\"bpm\":107}"
+                let changed = call(b, home, "edit", edit)?
+                assert changed.get("revision")? == project.get("next")?
+                let path = "$home/sessions/$id/project.json"
+                let manifest = std.sys.Fs.read_text(path)?
+                assert call(a, home, "edit", edit)? == changed
+                assert std.sys.Fs.read_text(path)? == manifest
+                let next = changed.get("revision")?.encode()
+                let revert = "{\"session\":$session,\"base\":$next,\"requestId\":\"undo\",\"name\":\"original\"}"
+                let restored = call(a, home, "restore", revert)?
+                assert restored.get("revision")? == project.get("restored")?
+                assert call(b, home, "read", query)?.get("score")? == read.get("score")?
+                assert call(a, home, "midi", query)?.get("id")? == project.get("midiHash")?
+                assert call(b, home, "midi", query)?.get("id")? == project.get("midiHash")?
+                assert !std.sys.Fs.exists("$home/sessions/$id/.lock")?
+            }
+        }
+    }
+}
+
+test "native-rollback-competing-writers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (current, previous) = programs()?
+        for i in 0..5 {
+            let created = call(current, home, "create", "")?
+            let session = created.get("session")?.encode()
+            let base = created.get("revision")?.encode()
+            let first = "{\"session\":$session,\"base\":$base,\"requestId\":\"a\",\"bpm\":111}"
+            let second = "{\"session\":$session,\"base\":$base,\"requestId\":\"b\",\"bpm\":117}"
+            let a = launch(current, home, "edit", first)?
+            let b = try { launch(previous, home, "edit", second)? } catch {
+                e => { std.sys.PipeChild.abort(move a); fail e },
+            }
+            let left = try { std.sys.PipeChild.close(move a)? } catch {
+                e => { std.sys.PipeChild.abort(move b); fail e },
+            }
+            let right = std.sys.PipeChild.close(move b)?
+            let won = left.status == std.sys.Exit.Code { code: 0 }
+            assert won != (right.status == std.sys.Exit.Code { code: 0 })
+            let success = if won { left.stdout } else { right.stdout }
+            let failure = if won { right.stderr } else { left.stderr }
+            let code = std.json.Value.parse(failure)?.get("code")?.as_str() ?? ""
+            assert code == "LOCKED" || code == "STALE_REVISION"
+            let request = "{\"session\":$session}"
+            let now = call(current, home, "read", request)?
+            assert now == call(previous, home, "read", request)?
+            assert now.get("revision")? == std.json.Value.parse(success)?.get("revision")?
+        }
+    }
+}

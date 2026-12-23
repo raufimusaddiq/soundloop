@@ -489,3 +489,42 @@ test "native-legacy-lock-ownership-and-recovery" {
         assert std.sys.Fs.read_text(manifest)? != before
     }
 }
+
+priv fn packet(id: u64, name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}\n"
+}
+
+test "native-mcp-script-retry-conflict-and-cli-reattach" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = run(home, ["create"])?
+        let session = initial.get("session")?.encode()
+        let base = initial.get("revision")?.encode()
+        let query = "{\"session\":$session}"
+        let edit = "{\"session\":$session,\"base\":$base,\"requestId\":\"first\",\"source\":\"return {bpm:score.bpm+1}\"}"
+        let input = packet(1, "script", edit)
+        input.push(packet(2, "script", edit))
+        input.push(packet(3, "script", edit.replace("bpm+1", "bpm+2")))
+        input.push(packet(4, "read", query))
+        let out = command(home, ["mcp"], input)?
+        assert out.status == std.sys.Exit.Code { code: 0 }
+        assert out.stderr.is_empty()
+        let lines = out.stdout.trim().lines()
+        assert lines.len() == 4
+        let replies: Vec<std.json.Value> = []
+        for i in 0..lines.len() {
+            let packet = std.json.Value.parse(lines[i])?
+            assert packet.get("id")?.as_u64() == .Some(i + 1)
+            replies.push(packet.get("result")?)
+        }
+        assert replies[0] == replies[1]
+        assert replies[2].get("isError")?.as_bool() == .Some(true)
+        assert replies[2].encode().contains("CONFLICT")
+        let read = run(home, ["read", query])?
+        assert read.get("score")?.get("bpm")?.as_u64() == .Some(129)
+        assert replies[0].get("structuredContent")?.get("revision")? == read.get("revision")?
+        assert replies[3].get("structuredContent")? == read
+    }
+}
