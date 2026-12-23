@@ -33,6 +33,7 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 
 - No comments in new `.blood` files.
 - Pass audio as typed `f32` buffers. Never turn samples into JSON numbers or base64.
+- Render a song once per tool call and collect every needed track, bus and return in that pass. Never call the renderer in a loop over nodes.
 - Do not decode audio when only its length or sample rate is needed, and keep one copy of identical audio.
 - Unsupported or missing input returns a typed error. Never fill in a made-up zero, null or empty result.
 
