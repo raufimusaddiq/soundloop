@@ -21,6 +21,19 @@ priv struct AssetPublish {
     data: Vec<u8>,
 }
 
+@derive(Copy)
+priv enum WriteOutcome {
+    Synced
+    PublishedUnsynced { kind: std.sys.IoKind }
+}
+
+@derive(Copy)
+priv enum CasWrite {
+    Existing
+    Created
+    CreatedUnsynced { kind: std.sys.IoKind }
+}
+
 priv fn has_nul(s: str) -> bool {
     for i in 0..s.len {
         if s.byte(i) == 0u8 { return true }
@@ -70,13 +83,58 @@ priv fn read_regular_text(path: str, label: str, max_bytes: u64) -> Result<Optio
     .Ok(.Some(text))
 }
 
-priv fn write_durable_text(path: str, content: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
-    if content.len > MAX_OBJECT_BYTES { return .Err("TOO_LARGE: ${label} exceeds the size limit") }
-    try {
-        std.sys.Fs.write_durable(path, std.bytes.of_str(content), std.os.SyncMode.Stable)?;
-        .Ok(())
+priv fn write_durable_bytes(path: str, bytes: [u8], label: str) -> Result<WriteOutcome, str> needs { std.sys.Fs } {
+    if bytes.len > 134_217_728 { return .Err("TOO_LARGE: ${label} exceeds the size limit") }
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 420u32)?
     } catch {
-        std.sys.IoError { kind, .. } => .Err(io_msg("IO_ERROR: could not write ${label}", kind)),
+        std.sys.IoError { kind, .. } => return .Err(io_msg("IO_ERROR: could not write ${label}", kind)),
+    };
+    let write_error: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?
+        .None
+    } catch {
+        e => .Some { value: e },
+    };
+    if write_error is .Some(err) {
+        std.sys.AtomicFile.abort(move staged)
+        return .Err(io_msg("IO_ERROR: could not write ${label}", err.kind))
+    }
+    let commit_error: Option<std.sys.AtomicCommitError> = try {
+        std.sys.AtomicFile.commit_durable_staged(move staged, std.os.SyncMode.Stable)?
+        .None
+    } catch {
+        e => .Some { value: e },
+    };
+    match commit_error {
+        .None => .Ok(WriteOutcome.Synced),
+        .Some(err) => match err {
+            std.sys.AtomicCommitError.Sync { error } => .Err(io_msg("IO_ERROR: could not write ${label}", error.kind)),
+            std.sys.AtomicCommitError.Close { error } => .Err(io_msg("IO_ERROR: could not write ${label}", error.kind)),
+            std.sys.AtomicCommitError.Rename { error } => .Err(io_msg("IO_ERROR: could not write ${label}", error.kind)),
+            std.sys.AtomicCommitError.SyncDir { error } => {
+                let parent: str = std.path.parent(path) ?? ".";
+                try {
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+                } catch {
+                    e => return .Ok(WriteOutcome.PublishedUnsynced { kind: e.kind }),
+                };
+                .Ok(WriteOutcome.Synced)
+            },
+        },
+    }
+}
+
+priv fn write_durable_text(path: str, content: str, label: str) -> Result<WriteOutcome, str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    write_durable_bytes(path, bytes.view_of(), label)
+}
+
+priv fn manifest_visible(path: str) -> bool needs { std.sys.Fs } {
+    match lstat_opt(path) {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(_) => true,
     }
 }
 
@@ -183,7 +241,14 @@ priv fn claim_lock(dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clo
         remove_file(lock_path, "project lock")?
     };
     let token: str = make_lock_token()
-    write_durable_text(lock_path, token, "project lock")?
+    let outcome: WriteOutcome = write_durable_text(lock_path, token, "project lock")?
+    match outcome {
+        WriteOutcome.Synced => {},
+        WriteOutcome.PublishedUnsynced { kind } => {
+            release_lock(dir, token)
+            return .Err(io_msg("IO_ERROR: could not write project lock", kind))
+        },
+    }
     .Ok(token)
 }
 
@@ -474,26 +539,40 @@ priv fn load_manifest(dir: str) -> Result<Manifest, str> needs { std.sys.Fs } {
     parse_manifest(raw)
 }
 
-priv fn save_manifest(dir: str, m: Manifest) -> Result<(), str> needs { std.sys.Fs } {
+priv fn save_manifest_outcome(dir: str, m: Manifest) -> Result<WriteOutcome, str> needs { std.sys.Fs } {
     let path: str = std.path.join(dir, "project.json")
     let text: str = manifest_text(m)
     if text.len > MAX_MANIFEST_BYTES { return .Err("TOO_LARGE: project manifest exceeds the size limit") }
     let existing: Option<str> = read_regular_text(path, "project manifest", MAX_MANIFEST_BYTES)?
     if existing is .Some(old) {
-        if old == text { return .Ok(()) }
+        if old == text { return .Ok(WriteOutcome.Synced) }
     }
     write_durable_text(path, text, "project manifest")
 }
 
-priv fn write_cas(path: str, content: str, label: str, max_bytes: u64) -> Result<bool, str> needs { std.sys.Fs } {
+priv fn save_manifest(dir: str, m: Manifest) -> Result<(), str> needs { std.sys.Fs } {
+    let _outcome: WriteOutcome = save_manifest_outcome(dir, m)?
+    .Ok(())
+}
+
+priv fn write_cas(path: str, content: str, label: str, max_bytes: u64) -> Result<CasWrite, str> needs { std.sys.Fs } {
     if content.len > max_bytes { return .Err("TOO_LARGE: ${label} exceeds the size limit") }
     let existing: Option<str> = read_regular_text(path, label, max_bytes)?
     if existing is .Some(old) {
         if old != content { return .Err("CORRUPT: ${label} does not match its digest") }
-        return .Ok(false)
+        return .Ok(CasWrite.Existing)
     }
-    write_durable_text(path, content, label)?
-    .Ok(true)
+    match write_durable_text(path, content, label)? {
+        WriteOutcome.Synced => .Ok(CasWrite.Created),
+        WriteOutcome.PublishedUnsynced { kind } => .Ok(CasWrite.CreatedUnsynced { kind }),
+    }
+}
+
+priv fn manifest_needs_revision(dir: str, revision: str) -> bool needs { std.sys.Fs } {
+    match load_manifest(dir) {
+        .Ok(m) => m.head == revision,
+        .Err(e) => !e.starts_with("NO_PROJECT:"),
+    }
 }
 
 priv fn contains_exact_hash(v: std.json.Value, hash: str) -> bool {
@@ -564,13 +643,10 @@ priv fn publish_asset(dir: str, hash: str, data: [u8]) -> Result<bool, str> need
     let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed(hash)
     let tmp: str = std.path.join(assets_dir, ".${hash}.${pid}-${nonce}.tmp")
     defer remove_quiet(tmp)
-    let write_kind: Option<std.sys.IoKind> = try {
-        std.sys.Fs.write_durable(tmp, data, std.os.SyncMode.Stable)?
-        .None
-    } catch {
-        std.sys.IoError { kind, .. } => .Some { value: kind },
-    };
-    if write_kind is .Some(kind) { return .Err(io_msg("IO_ERROR: could not write asset", kind)) }
+    match write_durable_bytes(tmp, data, "asset") {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e.clone()),
+    }
     let link_kind: Option<std.sys.IoKind> = try {
         std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(target))?
         .None
@@ -872,19 +948,21 @@ pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str
     defer { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock); }
     let token: str = claim_lock(dir)?
     defer release_lock(dir, token)
+    let manifest_path: str = std.path.join(dir, "project.json")
     let obj_path_created: str = ""
     let obj_was_created: bool = false
     let rev_path_created: str = ""
     let rev_was_created: bool = false
     defer {
         if !keep {
-            if rev_was_created { remove_quiet(rev_path_created) }
-            if obj_was_created { remove_quiet(obj_path_created) }
-            remove_quiet(std.path.join(dir, "revisions"))
-            remove_quiet(std.path.join(dir, "objects"))
+            if !manifest_visible(manifest_path) {
+                if rev_was_created { remove_quiet(rev_path_created) }
+                if obj_was_created { remove_quiet(obj_path_created) }
+                remove_quiet(std.path.join(dir, "revisions"))
+                remove_quiet(std.path.join(dir, "objects"))
+            }
         }
     }
-    let manifest_path: str = std.path.join(dir, "project.json")
     if lstat_opt(manifest_path)? is .Some(_) {
         keep = true
         return .Err("EXISTS: session ${session} already exists")
@@ -898,9 +976,25 @@ pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str
     let obj_path: str = std.path.join(objects_dir, object_hash)
     let rev_path: str = std.path.join(revisions_dir, "${revision}.json")
     obj_path_created = obj_path.clone()
-    obj_was_created = write_cas(obj_path, canonical_score, "object", MAX_OBJECT_BYTES)?
+    match write_cas(obj_path, canonical_score, "object", MAX_OBJECT_BYTES) {
+        .Ok(CasWrite.Existing) => {},
+        .Ok(CasWrite.Created) => obj_was_created = true,
+        .Ok(CasWrite.CreatedUnsynced { kind }) => {
+            obj_was_created = true
+            return .Err(io_msg("IO_ERROR: could not write object", kind))
+        },
+        .Err(e) => return .Err(e.clone()),
+    }
     rev_path_created = rev_path.clone()
-    rev_was_created = write_cas(rev_path, rev_text, "revision", MAX_RECORD_BYTES)?
+    match write_cas(rev_path, rev_text, "revision", MAX_RECORD_BYTES) {
+        .Ok(CasWrite.Existing) => {},
+        .Ok(CasWrite.Created) => rev_was_created = true,
+        .Ok(CasWrite.CreatedUnsynced { kind }) => {
+            rev_was_created = true
+            return .Err(io_msg("IO_ERROR: could not write revision", kind))
+        },
+        .Err(e) => return .Err(e.clone()),
+    }
     let initial: Manifest = Manifest {
         head: revision.clone(),
         snap_keys: Vec.new<str>(),
@@ -909,23 +1003,12 @@ pub fn create(root: str, session: str, score: std.json.Value) -> Result<str, str
         req_hashes: Vec.new<str>(),
         req_revs: Vec.new<str>(),
     };
-    match save_manifest(dir, initial) {
-        .Ok(()) => {
+    match save_manifest_outcome(dir, initial) {
+        .Ok(_) => {
             keep = true
             .Ok(revision)
         },
-        .Err(e) => {
-            match load_manifest(dir) {
-                .Ok(check) => {
-                    if check.head == revision {
-                        keep = true
-                        return .Ok(revision)
-                    }
-                },
-                .Err(_) => {},
-            }
-            .Err(e)
-        },
+        .Err(e) => .Err(e.clone()),
     }
 }
 
@@ -1142,51 +1225,40 @@ priv fn commit_update(
     let obj_path: str = std.path.join(objects_dir, object_hash)
     let rev_path: str = std.path.join(revisions_dir, "${revision}.json")
     let obj_created: bool = match write_cas(obj_path, canonical_next, "object", MAX_OBJECT_BYTES) {
-        .Ok(v) => v,
+        .Ok(CasWrite.Existing) => false,
+        .Ok(CasWrite.Created) => true,
+        .Ok(CasWrite.CreatedUnsynced { kind }) => {
+            return .Err(io_msg("IO_ERROR: could not write object", kind))
+        },
         .Err(e) => {
             cleanup_new_asset(dir, created_asset)
-            return .Err(e)
+            return .Err(e.clone())
         },
     }
     let rev_created: bool = match write_cas(rev_path, rev_text, "revision", MAX_RECORD_BYTES) {
-        .Ok(v) => v,
+        .Ok(CasWrite.Existing) => false,
+        .Ok(CasWrite.Created) => true,
+        .Ok(CasWrite.CreatedUnsynced { kind }) => {
+            return .Err(io_msg("IO_ERROR: could not write revision", kind))
+        },
         .Err(e) => {
             if obj_created { remove_quiet(obj_path) }
             cleanup_new_asset(dir, created_asset)
-            return .Err(e)
+            return .Err(e.clone())
         },
     };
     m.head = revision.clone()
     req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, request_id, hash, revision)
     prune_requests(mut m)
-    let save_failed: bool = false
-    let save_error: str = ""
-    let saved: bool = match save_manifest(dir, m) {
-        .Ok(()) => true,
+    match save_manifest_outcome(dir, m) {
+        .Ok(_) => .Ok(revision),
         .Err(e) => {
-            save_failed = true
-            save_error = e
-            false
+            if !manifest_needs_revision(dir, revision) {
+                if rev_created { remove_quiet(rev_path) }
+                if obj_created { remove_quiet(obj_path) }
+                cleanup_new_asset(dir, created_asset)
+            }
+            .Err(e.clone())
         },
-    };
-    if !saved || save_failed {
-        let landed: bool = false
-        let verified: bool = false
-        match load_manifest(dir) {
-            .Ok(check) => {
-                verified = true
-                landed = check.head == revision
-            },
-            .Err(_) => {},
-        }
-        if landed { return .Ok(revision) }
-        if verified {
-            if rev_created { remove_quiet(rev_path) }
-            if obj_created { remove_quiet(obj_path) }
-        }
-        cleanup_new_asset(dir, created_asset)
-        if save_error.len > 0u64 { return .Err(save_error) }
-        return .Err("IO_ERROR: could not save project manifest")
     }
-    .Ok(revision)
 }

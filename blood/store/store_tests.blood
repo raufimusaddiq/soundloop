@@ -87,6 +87,54 @@ priv fn make_root() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fail
     std.r#test.TempDir.with_prefix("store")?
 }
 
+priv struct StoreFaultCfg {
+    target: str,
+    skip: u64,
+    remaining: u64,
+}
+
+priv shareable service StoreFaultCtrl {
+    fn reset(target: str, skip: u64, remaining: u64);
+    fn should_fail(path: str) -> bool;
+}
+
+priv layer StoreFaultCtrlLive: StoreFaultCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<StoreFaultCfg>> =
+        std.sync.Shared.new_mutex<StoreFaultCfg>(StoreFaultCfg { target: "", skip: 0u64, remaining: 0u64 })
+    fn reset(target: str, skip: u64, remaining: u64) {
+        state.with_mutex(|mut s: StoreFaultCfg| {
+            s = StoreFaultCfg { target: target.clone(), skip: skip, remaining: remaining }
+        })
+    }
+    fn should_fail(path: str) -> bool {
+        state.with_mutex(|mut s: StoreFaultCfg| -> bool {
+            let matches: bool = s.remaining > 0u64 && s.target == path
+            if matches && s.skip > 0u64 {
+                s.skip = s.skip - 1u64
+                false
+            } else if matches {
+                s.remaining = s.remaining - 1u64
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+priv layer StoreFaultFs: std.sys.Fs needs { std.sys.Fs, StoreFaultCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> {
+        std.Option.None
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if StoreFaultCtrl.should_fail(dir.display_safe()) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, dir.display_safe())
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
 test "native-fixture-create-snapshot-edit-noop-restore-exact-manifests" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let td: std.r#test.TempDir = make_root()?
@@ -463,6 +511,98 @@ test "native-session-symlinks-are-refused" {
             let asset_err: str = errstr(store.commit_asset(root, "real", rev, "sym-asset", payload, next, data))
             assert asset_err.starts_with("SYMLINK:")
             assert !std.sys.Fs.exists(std.path.join(td.path(), "outside"))?
+        }
+    }
+}
+
+test "native-lock-sync-dir-failure-does-not-strand-lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, StoreFaultCtrlLive } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        provide { StoreFaultFs } {
+            let score: std.json.Value = synthetic_score()
+            let rev: str = okstr(store.create(root, "lock-sync", score))
+            let dir: str = session_path(root, "lock-sync")
+            let before: str = manifest_at(root, "lock-sync")
+            let next: std.json.Value = jv("{\"bpm\":121,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}]}")
+            let payload: std.json.Value = jv("{\"base\":\"${rev}\",\"bpm\":121}")
+            StoreFaultCtrl.reset(dir, 0u64, 2u64)
+            let failed: str = errstr(store.commit(root, "lock-sync", rev, "lock-sync-fail", payload, next))
+            assert failed.starts_with("IO_ERROR:")
+            assert !std.sys.Fs.exists(std.path.join(dir, ".lock"))?
+            assert manifest_at(root, "lock-sync") == before
+            assert okstr(store.head(root, "lock-sync")) == rev
+            StoreFaultCtrl.reset("", 0u64, 0u64)
+            let committed: str = okstr(store.commit(root, "lock-sync", rev, "lock-sync-fail", payload, next))
+            assert committed != rev
+            assert okstr(store.head(root, "lock-sync")) == committed
+            assert !std.sys.Fs.exists(std.path.join(dir, ".lock"))?
+        }
+    }
+}
+
+test "native-commit-revision-sync-dir-failure-keeps-object-and-revision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, StoreFaultCtrlLive } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        provide { StoreFaultFs } {
+            let score: std.json.Value = synthetic_score()
+            let rev0: str = okstr(store.create(root, "rev-sync", score))
+            let dir: str = session_path(root, "rev-sync")
+            let before: str = manifest_at(root, "rev-sync")
+            let next: std.json.Value = jv("{\"bpm\":121,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}]}")
+            let payload: std.json.Value = jv("{\"base\":\"${rev0}\",\"bpm\":121}")
+            let canonical: str = identity.canonical(next)
+            let object_hash: str = identity.digest(canonical)
+            let rev_text: str = revision_record(.Some(rev0.clone()), object_hash)
+            let rev1: str = identity.digest(rev_text)
+            let obj_path: str = std.path.join(std.path.join(dir, "objects"), object_hash)
+            let rev_path: str = std.path.join(std.path.join(dir, "revisions"), "${rev1}.json")
+            assert !std.sys.Fs.exists(obj_path)?
+            assert !std.sys.Fs.exists(rev_path)?
+            StoreFaultCtrl.reset(std.path.join(dir, "revisions"), 0u64, 2u64)
+            let failed: str = errstr(store.commit(root, "rev-sync", rev0, "rev-sync-fail", payload, next))
+            assert failed.starts_with("IO_ERROR:")
+            assert manifest_at(root, "rev-sync") == before
+            assert okstr(store.head(root, "rev-sync")) == rev0
+            assert std.sys.Fs.exists(obj_path)?
+            assert std.sys.Fs.exists(rev_path)?
+            assert std.sys.Fs.read_text(obj_path)? == canonical
+            StoreFaultCtrl.reset("", 0u64, 0u64)
+            let committed: str = okstr(store.commit(root, "rev-sync", rev0, "rev-sync-fail", payload, next))
+            assert committed == rev1
+            assert okstr(store.head(root, "rev-sync")) == rev1
+            assert !std.sys.Fs.exists(std.path.join(dir, ".lock"))?
+        }
+    }
+}
+
+test "native-create-manifest-sync-dir-failure-keeps-committed-objects" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, StoreFaultCtrlLive } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = td.path()
+        provide { StoreFaultFs } {
+            let score: std.json.Value = synthetic_score()
+            let canonical: str = identity.canonical(score)
+            let object_hash: str = identity.digest(canonical)
+            let rev_text: str = revision_record(.None, object_hash)
+            let revision: str = identity.digest(rev_text)
+            let dir: str = session_path(root, "create-sync")
+            StoreFaultCtrl.reset(dir, 1u64, 2u64)
+            let created: str = okstr(store.create(root, "create-sync", score))
+            assert created == revision
+            assert okstr(store.head(root, "create-sync")) == revision
+            assert std.sys.Fs.exists(std.path.join(std.path.join(dir, "objects"), object_hash))?
+            assert std.sys.Fs.exists(std.path.join(std.path.join(dir, "revisions"), "${revision}.json"))?
+            assert !std.sys.Fs.exists(std.path.join(dir, ".lock"))?
+            let loaded: std.json.Value = match store.read(root, "create-sync", "") {
+                .Ok(v) => v,
+                .Err(e) => { std.test.fail_msg(e); .Null },
+            };
+            assert identity.canonical(loaded) == canonical
         }
     }
 }
