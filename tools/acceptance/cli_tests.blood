@@ -382,3 +382,50 @@ test "native-adopt-and-portable-bundle-survive-restarts" {
         assert run(home, ["list"])? == before
     }
 }
+
+test "native-open-legacy-project-without-rewriting-manifest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/storage.json")?)?
+        let bundle = fixture.get("goodBundle")?
+        let versions = fixture.get("versions")?
+        let manifest = versions.at(5)?.get("manifest")?.as_str() ?? ""
+        let project = std.path.join(home, "sessions/source")
+        for folder in ["objects", "revisions"] {
+            let target = std.path.join(project, folder)
+            std.sys.Fs.make_dir_all(target)?
+            let .Object { keys, values } = bundle.get(folder)? else { assert false; return }
+            for i in 0..keys.len() {
+                let value = values[i].as_str() ?? ""
+                assert std.enc.hex_32(std.crypto.sha256(value)) == keys[i]
+                let suffix = if folder == "revisions" { ".json" } else { "" }
+                std.sys.write_text("$target/${keys[i]}$suffix", value)?
+            }
+        }
+        std.sys.write_text("$project/project.json", manifest)?
+        assert run(home, ["list"])?.encode() == "[\"source\"]"
+        let head = run(home, ["read", "{\"session\":\"source\"}"])?
+        assert head.get("revision")? == bundle.get("head")?
+        let initial = run(home, ["read", "{\"session\":\"source\",\"snapshot\":\"original\"}"])?
+        assert initial.get("revision")? == versions.at(0)?.get("revision")?
+        assert initial.get("score")? == head.get("score")?
+        let next = versions.at(2)?.get("revision")?.encode()
+        let edited = run(home, ["read", "{\"session\":\"source\",\"revision\":$next}"])?
+        assert edited.get("score")?.get("bpm")?.as_u64() == .Some(107)
+        let transcript = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/boundaries.json")?)?.get("rpc")?.at(6)?
+        let packet = transcript.get("line")?.as_str() ?? ""
+        let reply = command(home, ["mcp"], "$packet\n")?
+        assert std.json.Value.parse(reply.stdout)? == transcript.get("response")?
+        assert std.sys.Fs.read_text("$project/project.json")? == manifest
+        let digest = bundle.get("head")?.as_str() ?? ""
+        let record = std.json.Value.parse(bundle.get("revisions")?.get(digest)?.as_str() ?? "")?
+        let object = record.get("score")?.as_str() ?? ""
+        std.sys.write_text("$project/objects/$object", "{}")?
+        let corrupted = command(home, ["read", "{\"session\":\"source\"}"], "")?
+        assert corrupted.status == std.sys.Exit.Code { code: 1 }
+        assert corrupted.stdout.is_empty()
+        assert std.sys.Fs.read_text("$project/project.json")? == manifest
+    }
+}
