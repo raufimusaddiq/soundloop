@@ -454,3 +454,38 @@ test "native-release-entire-tool-catalog" {
         }
     }
 }
+
+test "native-legacy-lock-ownership-and-recovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = run(home, ["create"])?
+        let session = initial.get("session")?.as_str() ?? ""
+        let base = initial.get("revision")?.encode()
+        let lock = "$home/sessions/$session/.lock"
+        let manifest = "$home/sessions/$session/project.json"
+        let before = std.sys.Fs.read_text(manifest)?
+        let mutation = "{\"session\":\"$session\",\"base\":$base,\"requestId\":\"locked\",\"bpm\":107}"
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: 0 } }
+        let live = "${std.os.current_pid()}-0-1"
+        std.sys.write_text(lock, live)?
+        std.sys.Fs.set_times(lock, .Omit, old)?
+        let blocked = command(home, ["edit", mutation.clone()], "")?
+        assert blocked.status == std.sys.Exit.Code { code: 1 }
+        assert std.json.Value.parse(blocked.stderr)?.get("code")?.as_str() == .Some("LOCKED")
+        assert std.sys.Fs.read_text(lock)? == live
+        assert std.sys.Fs.read_text(manifest)? == before
+        std.sys.write_text(lock, "incomplete-owner")?
+        let held = command(home, ["edit", mutation.clone()], "")?
+        assert held.status == std.sys.Exit.Code { code: 1 }
+        assert std.json.Value.parse(held.stderr)?.get("code")?.as_str() == .Some("LOCKED")
+        assert std.sys.Fs.read_text(manifest)? == before
+        assert std.sys.Fs.read_text(lock)? == "incomplete-owner"
+        std.sys.Fs.set_times(lock, .Omit, old)?
+        let committed = run(home, ["edit", mutation])?
+        assert committed.get("revision")?.encode() != base
+        assert !std.sys.Fs.exists(lock)?
+        assert std.sys.Fs.read_text(manifest)? != before
+    }
+}
