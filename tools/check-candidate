@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tools/build-blood
+export SOUNDLOOP_BIN="$PWD/artifacts/soundloop-blood"
+[[ -x "$SOUNDLOOP_BIN" && ! -L "$SOUNDLOOP_BIN" ]]
+export BLOOD_NO_VERDICT_CACHE=1
+digest=$(sha256sum "$SOUNDLOOP_BIN")
+echo "$digest"
+[[ $(PATH= "$SOUNDLOOP_BIN" --build-info) == '{"engine":"blood","toolchain":"0.0.19"}' ]]
+(cd tools/acceptance && blood test --engine native && blood check && blood lint)
+if [[ -n ${SOUNDLOOP_PEER:-} ]]; then
+  export SOUNDLOOP_PEER
+  SOUNDLOOP_PEER=$(realpath "$SOUNDLOOP_PEER")
+  [[ -x "$SOUNDLOOP_PEER" && "$SOUNDLOOP_PEER" != "$SOUNDLOOP_BIN" ]]
+  sha256sum "$SOUNDLOOP_PEER"
+  (cd tools/rollback && blood test --engine native)
+fi
+printf '%s\n' "$digest" | sha256sum -c -

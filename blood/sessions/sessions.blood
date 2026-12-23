@@ -1,0 +1,79 @@
+namespace sessions
+
+pub fn handles(name: str) -> bool {
+    name == "pack" || name == "unpack" || name == "import" || name == "asset.adopt" || name == "create" || name == "edit" || name == "script" || name == "restore"
+}
+
+priv fn field(value: std.json.Value, name: str) -> str {
+    (value.get(name) ?? .Null).as_str() ?? ""
+}
+
+priv fn evaluate(source: str, score: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Clock } {
+    match scripting.execute(source, score, .Null) {
+        .Ok(value) => .Ok(value),
+        .Err(reason) => .Err(errors.project(reason, "")),
+    }
+}
+
+priv fn create(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let supplied = args.get_view("source").is_some()
+    let score = if supplied {
+        evaluate(field(args, "source"), .Null)?
+    } else {
+        std.json.Value.parse("{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[]}") ?? .Null
+    }
+    if !score.is_object() { return .Err(errors.project("Expected score object", "")) }
+    let session = match paths.new_id() {
+        .Ok(id) => id,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let revision = transaction.create(home, session, score)?
+    let result = std.json.object()
+    result.push("session", .Str { value: session })
+    result.push("revision", .Str { value: revision })
+    if supplied {
+        result.push("next", .Str { value: "Run preflight with a PsychoScript check for the brief. Follow workflow; status tracks progress." })
+    }
+    .Ok(result.finish())
+}
+
+priv fn script_edit(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let session = field(args, "session")
+    let base = field(args, "base")
+    if base.is_empty() { return .Err(errors.project("BAD_REVISION: revision is not a 64-character lowercase sha256 digest", "")) }
+    let current = match store.read(home, session, base) {
+        .Ok(score) => score,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let candidate = evaluate(field(args, "source"), current)?
+    let .Object { keys, values } = candidate else {
+        return .Err(errors.project("Expected edit object", ""))
+    }
+    let edit = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != "session" && key != "base" && key != "requestId" {
+            edit.push(key, values[i])
+        }
+    }
+    edit.push("session", .Str { value: session })
+    edit.push("base", .Str { value: base })
+    edit.push("requestId", args.get("requestId") ?? .Null)
+    protocol.validate("edit", edit.finish(), catalog.describe().get("tools") ?? .Null)
+}
+
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if name == "create" { return create(home, args) }
+    if name == "pack" { return pack(home, args) }
+    if name == "unpack" { return unpack(home, field(args, "path")) }
+    if name == "import" || name == "asset.adopt" { return import_media(home, args, name == "import") }
+    let revision = match name {
+        "restore" => transaction.restore(home, args)?,
+        "edit" => transaction.edit(home, args)?,
+        "script" => transaction.edit(home, script_edit(home, args)?)?,
+        _ => return .Err(errors.project("UNKNOWN_COMMAND: Unknown command $name", "")),
+    }
+    let result = std.json.object()
+    result.push("revision", .Str { value: revision })
+    .Ok(result.finish())
+}

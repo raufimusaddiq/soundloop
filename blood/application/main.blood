@@ -1,0 +1,81 @@
+namespace application
+
+priv fn builtin(name: str) -> bool {
+    match name {
+        "guide" | "schema" | "device" | "workflow" | "rules" | "patch" | "patches" => true,
+        _ => false,
+    }
+}
+
+priv fn accepts(name: str) -> bool {
+    builtin(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
+}
+
+priv fn dispatch(home: str, name: str, args: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+    if cataloghost.handles(name) {
+        return match cataloghost.call(home, name, args, .Null, blocks) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if sessions.handles(name) { return sessions.call(home, name, args) }
+    if notation.handles(name) { return notation.call(home, name, args) }
+    if name == "encode" { return encodehost.call(home, args) }
+    if mediahost.handles(name) { return mediahost.call(home, name, args) }
+    if builtin(name) {
+        return match catalog.query(name, args) {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    .Err(errors.project("UNKNOWN_COMMAND: Unknown command $name", ""))
+}
+
+priv fn add_root(mut roots: Vec<errors.Root>, path: str, label: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    roots.push(errors.root(path, label))
+    let real = std.sys.Fs.resolve(path) ?? ""
+    if !real.is_empty() && real != path { roots.push(errors.root(real, label)) }
+}
+
+priv fn safe_error(error: std.json.Value, home: str, cwd: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let roots: Vec<errors.Root> = []
+    add_root(mut roots, home, "<home>")
+    add_root(mut roots, cwd, "<repo>")
+    add_root(mut roots, std.sys.temp_dir(), "<tmp>")
+    errors.scrub(error, roots)
+}
+
+priv fn root(cwd: str, configured: str) -> str {
+    let raw = if configured.is_empty() { ".soundloop" } else { configured.clone() }
+    if std.path.OsPath.from_str(raw).is_absolute() { return std.path.normalize(raw) }
+    std.path.normalize(std.path.join(cwd, raw))
+}
+
+priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let blocks: cache.BlockCache = cache.BlockCache.default()
+    fn enabled(name: str) -> bool { accepts(name) }
+    fn home() -> str { root(std.sys.Fs.resolve(".") ?? "", std.sys.Env.var("SOUNDLOOP_HOME") ?? "") }
+    fn call(name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> {
+        let cwd = std.sys.Fs.resolve(".") ?? ""
+        if cwd.is_empty() { return .Err(errors.project("IO_ERROR: Cannot resolve the current directory", "")) }
+        let home = root(cwd, std.sys.Env.var("SOUNDLOOP_HOME") ?? "")
+        match dispatch(home, name, args, blocks) {
+            .Ok(result) => .Ok(result),
+            .Err(error) => .Err(safe_error(error, home, cwd)),
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
+        let argv = std.os.args()
+        if argv.len() == 1 && argv[0] == "--build-info" {
+            try { std.sys.Stdio.write_out("{\"engine\":\"blood\",\"toolchain\":\"0.0.19\"}\n")? } catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        provide { Operations } { entry.run() }
+    }
+}

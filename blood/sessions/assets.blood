@@ -1,0 +1,100 @@
+namespace sessions
+
+priv fn read_bytes(path: str) -> Result<std.bytes.Bytes, std.json.Value> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(path, libraries.MAX_MEDIA_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(errors.project("IO_ERROR: Cannot read a regular media file within the byte limit", "")),
+    }
+}
+
+priv fn asset_payload(base: str, digest: str, meta: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    row.push("kind", .Str { value: "asset" })
+    row.push("id", .Str { value: digest.clone() })
+    row.push("hash", .Str { value: digest.clone() })
+    row.push("meta", meta)
+    let replace: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    replace.push(row.finish())
+    let payload = std.json.object()
+    payload.push("base", .Str { value: base.clone() })
+    payload.push("replace", .List { items: replace })
+    payload.finish()
+}
+
+priv fn import_media(home: str, args: std.json.Value, local: bool) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    let session = field(args, "session")
+    let head = match store.head(home, session) {
+        .Ok(current) => current,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let base = if local { head.clone() } else { field(args, "base") }
+    if !paths.valid_digest(base) { return .Err(errors.project("BAD_REVISION: revision is not a 64-character lowercase sha256 digest", "")) }
+    let original = match store.read(home, session, base) {
+        .Ok(score) => score,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let request_id = if local {
+        match paths.new_id() {
+            .Ok(id) => id,
+            .Err(reason) => return .Err(errors.project(reason, "")),
+        }
+    } else { field(args, "requestId") }
+    let audio = field(args, "audio")
+    let path = if local {
+        try { std.sys.Fs.resolve(field(args, "path"))? } catch {
+            std.sys.IoError { .. } => return .Err(errors.project("NOT_FOUND: Cannot resolve local media file", "")),
+        }
+    } else {
+        if !paths.valid_digest(audio) { return .Err(errors.project("INVALID_AUDIO: Expected audio digest", "")) }
+        let dir = match paths.session_dir(std.path.join(home, "sessions"), session) {
+            .Ok(path) => path,
+            .Err(reason) => return .Err(errors.project(reason, "")),
+        }
+        let exported = match libraries.artifact_path(dir, audio) {
+            .Ok(path) => path,
+            .Err(reason) => return .Err(errors.project(reason, "")),
+        }
+        if !exported.ends_with(".wav") { return .Err(errors.project("Expected an exported WAV", "")) }
+        exported
+    }
+    let data = read_bytes(path)?
+    let digest = identity.digest(data.view_of())
+    if !local && digest != audio { return .Err(errors.project("CORRUPT: audio does not match its digest", "")) }
+    let info = match libraries.inspect(data.view_of()) {
+        .Ok(v) => v,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let meta = if local { std.json.object().finish() } else {
+        if field(info, "format") == "flac" { return .Err(errors.project("Expected an exported WAV", "")) }
+        let assets = original.get("assets") ?? .Null
+        if assets.is_array() {
+            for i in 0..assets.len() {
+                if field(assets.at(i) ?? .Null, "hash") == digest {
+                    return .Err(errors.project("This WAV is already in the library; use its existing asset ID", ""))
+                }
+            }
+        }
+        std.json.Value.parse(r#"{"source":"soundloop-export","tags":["rendered"]}"#) ?? .Null
+    }
+    let payload = asset_payload(base, digest, meta)
+    let candidate = match changes.apply(original, payload) {
+        .Ok(next) => next,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    transaction.validate(candidate)?
+    let revision = match store.commit_asset(home, session, base, request_id, payload, candidate, data.view_of()) {
+        .Ok(id) => id,
+        .Err(reason) => {
+            let current = if reason.starts_with("STALE_REVISION:") || reason.starts_with("CONFLICT:") {
+                match store.head(home, session) { .Ok(value) => value, .Err(_) => head }
+            } else { "" }
+            return .Err(errors.project(reason, current))
+        },
+    }
+    let result = std.json.object()
+    if !local { result.push("asset", .Str { value: digest.clone() }) }
+    result.push("revision", .Str { value: revision })
+    if local { result.push("audio", .Str { value: digest }) }
+    .Ok(result.finish())
+}

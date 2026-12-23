@@ -1,0 +1,100 @@
+namespace transaction
+
+priv fn text(value: std.json.Value, key: str) -> str {
+    (value.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn checked<T>(move result: Result<T, str>) -> Result<T, std.json.Value> {
+    match result {
+        .Ok(value) => .Ok(value),
+        .Err(reason) => .Err(errors.project(reason, "")),
+    }
+}
+
+priv fn invalid_mix(message: str) -> std.json.Value {
+    let issues = message.split("; ")
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..std.num.min(issues.len(), 20) { rows.push(.Str { value: issues[i].clone() }) }
+    let details = std.json.object()
+    details.push("entities", .List { items: rows })
+    details.push("total", std.json.Value.from_u64(issues.len()))
+    details.push("truncated", .Bool { value: issues.len() > 20 })
+    details.push("suggestions", std.json.Value.parse(r#"["Fix every listed problem in one edit; the commit is all-or-nothing and the head did not move.","Run device {type} for parameter ranges and graph for routing."]"#) ?? .Null)
+    errors.public_error("INVALID_MIX", message, "", details.finish())
+}
+
+pub fn validate(value: std.json.Value) -> Result<(), std.json.Value> {
+    if score.validate_detailed(value) is .Err((reason, details)) {
+        return .Err(errors.project_details(reason, "", details))
+    }
+    let _ = checked(timing.parse(value))?
+    let assets = value.get("assets") ?? .Null
+    if assets.is_array() {
+        for i in 0..assets.len() {
+            if !paths.valid_digest(text(assets.at(i) ?? .Null, "hash")) {
+                return .Err(errors.project("Invalid asset digest", ""))
+            }
+        }
+    }
+    match routing.graph(value) {
+        .Ok(_) => .Ok(()),
+        .Err(reason) => .Err(invalid_mix(reason)),
+    }
+}
+
+pub fn pin(value: std.json.Value) -> Result<std.json.Value, std.json.Value> {
+    checked(binder.pin_score(value))
+}
+
+pub fn create(home: str, session: str, value: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pinned = pin(value)?
+    validate(pinned)?
+    checked(store.create(home, session, pinned))
+}
+
+priv fn commit(home: str, args: std.json.Value, payload: std.json.Value, candidate: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    validate(candidate)?
+    let session = text(args, "session")
+    let base = text(args, "base")
+    let request_id = text(args, "requestId")
+    project_commit(home, session, store.commit(home, session, base, request_id, payload, candidate))
+}
+
+priv fn project_commit(home: str, session: str, move result: Result<str, str>) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    match result {
+        .Ok(revision) => .Ok(revision),
+        .Err(reason) => {
+            let head = if reason.starts_with("CONFLICT:") || reason.starts_with("STALE_REVISION:") {
+                match store.head(home, session) { .Ok(id) => id, .Err(_) => "" }
+            } else { "" }
+            .Err(errors.project(reason, head))
+        },
+    }
+}
+
+priv fn validate_request(args: std.json.Value) -> Result<(), std.json.Value> {
+    if text(args, "requestId").trim().is_empty() {
+        return .Err(errors.project("BAD_REQUEST_ID: requestId must be non-empty", ""))
+    }
+    if !paths.valid_digest(text(args, "base")) {
+        return .Err(errors.project("BAD_REVISION: revision is not a 64-character lowercase sha256 digest", ""))
+    }
+    .Ok(())
+}
+
+pub fn edit(home: str, args: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    validate_request(args)?
+    let before = checked(store.read(home, text(args, "session"), text(args, "base")))?
+    let changeset = checked(binder.pin_edit(args))?
+    let next = checked(changes.apply(before, changeset))?
+    commit(home, args, binder.request_payload(args), next)
+}
+
+pub fn restore(home: str, args: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    validate_request(args)?
+    let session = text(args, "session")
+    let name = text(args, "name")
+    let base = text(args, "base")
+    let request_id = text(args, "requestId")
+    project_commit(home, session, store.restore(home, session, base, request_id, name))
+}

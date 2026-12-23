@@ -1,0 +1,53 @@
+namespace sessions
+
+priv fn must<T>(move result: Result<T, str>) -> T {
+    match result {
+        .Ok(value) => value
+        .Err(_) => assert false
+    }
+}
+
+priv fn success(move result: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match result {
+        .Ok(item) => item,
+        .Err(err) => { std.test.fail_msg(err.encode()); .Null },
+    }
+}
+
+test "native-sessions-create-edit-retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let result = success(call(home, "create", std.json.object().finish()))
+        let session = result.get("session")?.encode()
+        let base = result.get("revision")?.encode()
+        let args = std.json.Value.parse("{\"session\":$session,\"base\":$base,\"requestId\":\"r1\",\"source\":\"return {bpm:score.bpm+2, session:'other'}\"}")?
+        let edited = success(call(home, "script", args))
+        assert edited.get("revision")?.as_str() == .Some("6ae02567236a0dded19c084f482107b7e308fc95ea900b57decf44ec63545fc1")
+        assert success(call(home, "script", args)) == edited
+        assert call(home, "create", std.json.Value.parse("{\"source\":\"return null\"}")?).is_err()
+        let ids = must(store.list(home))
+        assert ids.len() == 1
+    }
+}
+
+test "native-sessions-script-cannot-select-a-different-project" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let empty = std.json.object().finish()
+        let a = success(call(home, "create", empty))
+        let b = success(call(home, "create", empty))
+        let first = field(a, "session")
+        let other = field(b, "session")
+        let base = field(a, "revision")
+        let args = std.json.Value.parse("{\"session\":\"$first\",\"base\":\"$base\",\"requestId\":\"r2\",\"source\":\"return {session:'$other', base:'x', requestId:'r9', bpm:90}\"}")?
+        let edited = success(call(home, "script", args))
+        assert field(edited, "revision") != base
+        assert must(store.head(home, first)) == field(edited, "revision")
+        assert must(store.head(home, other)) == base
+        assert call(home, "delete", args).is_err()
+    }
+}

@@ -1,0 +1,30 @@
+namespace application
+
+test "native-application-session-home" {
+    assert root("/tmp/scores", "") == "/tmp/scores/.soundloop"
+    assert root("/tmp/scores", "alt/../home") == "/tmp/scores/home"
+    assert root("/tmp/scores", "/library") == "/library"
+}
+
+test "native-application-redacts-physical-and-configured-roots" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/data/store")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.symlink("/data/store", "/work/alternate")?
+        let reason = errors.project("could not open /work/alternate/session, /data/store/session or /work/copy", "")
+        let public = safe_error(reason, "/work/alternate", "/work")
+        assert public.get("message")?.as_str() == .Some("could not open <home>/session, <home>/session or <repo>/copy")
+    }
+}
+
+test "native-application-dispatch-matches-discovery" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let args = std.json.object().finish()
+        let blocks = cache.BlockCache.default()
+        assert !accepts("unknown")
+        assert dispatch("/absent", "unknown", args, blocks).is_err()
+        assert accepts("samples")
+        assert accepts("workflow")
+        assert dispatch("/absent", "workflow", args, blocks).is_ok()
+    }
+}

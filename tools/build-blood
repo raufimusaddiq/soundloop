@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mode=()
+case ${1:-} in
+  --dev) mode=(--dev); shift ;;
+  -h|--help) echo 'Usage: tools/build-blood [--dev]'; exit 0 ;;
+esac
+[[ $# == 0 ]] || { echo 'Usage: tools/build-blood [--dev]' >&2; exit 1; }
+tools/blood-deps --check
+tools/lint-blood
+out="$PWD/artifacts"
+mkdir -p "$out"
+stage=$(mktemp -d "$out/build.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+(cd blood && blood build application.main "${mode[@]}" -o "$stage/soundloop")
+"$stage/soundloop" version --json
+mv -f "$stage/soundloop" "$out/soundloop-blood"

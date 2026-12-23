@@ -1,0 +1,77 @@
+namespace sessions
+
+priv fn pack(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let id = field(args, "session")
+    let head = match store.head(home, id) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let score = match store.read(home, id, head) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let dir = match paths.session_dir(std.path.join(home, "sessions"), id) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let registry = match cataloghost.registry() {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let locks = score.get("packages") ?? std.json.Value.List { items: std.buf.new<std.json.Value>() }
+    let credits = match samplesets.attributions(registry, locks) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let (archive, included) = match bundle.pack_at(dir, head, credits) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let artifact = match libraries.publish(dir, archive, "json") {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let result = std.json.object()
+    result.push("id", artifact.get("id") ?? .Null)
+    result.push("name", artifact.get("name") ?? .Null)
+    result.push("attributions", included)
+    .Ok(result.finish())
+}
+
+priv fn ensure_directory(path: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        if !(std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Dir) {
+            return .Err(errors.project("INVALID_ROOT: Expected a session directory", ""))
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(errors.project("IO_ERROR: Cannot create session directory", "")),
+    }
+}
+
+priv fn unpack(home: str, path: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Random } {
+    let text = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, bundle.MAX_BUNDLE_BYTES)?
+        bytes.to_str()?
+    } catch {
+        std.sys.IoError { .. } => return .Err(errors.project("IO_ERROR: Cannot read project bundle within 512 MiB", "")),
+        std.Malformed { .. } => return .Err(errors.project("Invalid project bundle encoding", "")),
+    }
+    let id = match paths.new_id() {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let root = std.path.join(home, "sessions")
+    ensure_directory(home)?
+    ensure_directory(root)?
+    let dir = std.path.join(root, id)
+    let revision = match bundle.unpack(text, dir) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(errors.project(reason, "")),
+    }
+    let result = std.json.object()
+    result.push("session", .Str { value: id })
+    result.push("revision", .Str { value: revision })
+    .Ok(result.finish())
+}
