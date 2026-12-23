@@ -1007,6 +1007,10 @@ pub fn snapshot_revision(root: str, session: str, name: str) -> Result<str, str>
     if name.trim().len == 0u64 { return .Err("BAD_NAME: invalid snapshot name") }
     let dir: str = existing_session_dir(root, session)?
     let m: Manifest = load_manifest(dir)?
+    snapshot_id(m, name)
+}
+
+priv fn snapshot_id(m: Manifest, name: str) -> Result<str, str> {
     match record_index(m.snap_keys, name) {
         .Some(i) => .Ok(at_str(m.snap_vals, i)),
         .None => {
@@ -1014,6 +1018,19 @@ pub fn snapshot_revision(root: str, session: str, name: str) -> Result<str, str>
             else { .Err("UNKNOWN_SNAPSHOT: no snapshot ${name}") }
         },
     }
+}
+
+priv enum Update {
+    Edit { score: std.json.Value }
+    Restore { name: str }
+}
+
+pub fn restore(root: str, session: str, base: str, request_id: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if name.trim().is_empty() { return .Err("BAD_NAME: invalid snapshot name") }
+    let payload = std.json.object()
+    payload.push("base", .Str { value: base.clone() })
+    payload.push("snapshot", .Str { value: name.clone() })
+    commit_update(root, session, base, request_id, payload.finish(), .Restore { name: name.clone() }, .None)
 }
 
 pub fn commit(
@@ -1024,7 +1041,7 @@ pub fn commit(
     payload: std.json.Value,
     next: std.json.Value,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    commit_with_asset(root, session, base, request_id, payload, next, .None)
+    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, .None)
 }
 
 pub fn commit_asset(
@@ -1039,20 +1056,19 @@ pub fn commit_asset(
     let hash: str = identity.digest(data)
     let owned: Vec<u8> = Vec.new<u8>()
     owned.push_bytes(data)
-    commit_with_asset(root, session, base, request_id, payload, next, .Some(AssetPublish { hash: hash, data: owned }))
+    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, .Some(AssetPublish { hash: hash, data: owned }))
 }
 
-priv fn commit_with_asset(
+priv fn commit_update(
     root: str,
     session: str,
     base: str,
     request_id: str,
     payload: std.json.Value,
-    next: std.json.Value,
+    move update: Update,
     asset: Option<AssetPublish>,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if request_id.trim().len == 0u64 { return .Err("BAD_REQUEST_ID: requestId must be non-empty") }
-    if !(next is .Object { .. }) { return .Err("ERROR: score must be a JSON object") }
     let dir: str = existing_session_dir(root, session)?
     let fd: std.os.Fd = open_dir(dir)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -1077,6 +1093,11 @@ priv fn commit_with_asset(
         return .Err("STALE_REVISION: base ${base} is not head ${m.head}")
     }
     let current: std.json.Value = read_revision_in_dir(dir, base)?
+    let next = match update {
+        .Edit { score } => score,
+        .Restore { name } => read_revision_in_dir(dir, snapshot_id(m, name)?)?,
+    }
+    if !next.is_object() { return .Err("ERROR: score must be a JSON object") }
     let canonical_next: str = identity.canonical(next)
     let canonical_current: str = identity.canonical(current)
     let created_asset: Option<str> = .None
