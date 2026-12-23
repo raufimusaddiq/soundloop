@@ -6,6 +6,7 @@ priv const SLOTS: u64 = 8
 priv const MAX_TICK: i64 = 268435455
 priv const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
 priv const MAX_BAR_STARTS: u64 = 65536
+priv const MAX_ENTRIES: u64 = 256
 
 priv struct Entry {
     session_id: str
@@ -549,6 +550,9 @@ priv fn swap(mut session: Session, home: str, args: std.json.Value) -> Result<st
         .None => {
             let device: str = resolve_device(args)?
             let created: Entry = open_entry(id, tm, key, from_bar, until_bar, revision, device)?
+            if session.entries.len() >= MAX_ENTRIES {
+                let _old: Option<Entry> = session.entries.try_remove(0u64)
+            }
             session.entries.push(created)
         },
         .Some(_) => {},
@@ -610,6 +614,11 @@ priv fn seek(mut session: Session, args: std.json.Value) -> Result<std.json.Valu
     let tick: u64 = if has_frame {
         let frame_raw: i64 = opt_int(args, "frame") ?? 0i64
         let frame: u64 = if frame_raw < 0i64 { 0u64 } else { frame_raw.to_u64() }
+        let origin: u64 = origin_tick(tm, from_bar)
+        let origin_frame: u64 = timing.frame_at(tm, origin, SAMPLE_RATE)
+        if frame > timing.MAX_SAFE_INTEGER - origin_frame {
+            return .Err("frame must be an integer in 0..9007199254740991")
+        }
         tick_of(tm, from_bar, frame)
     } else if has_bar {
         let bar: u64 = (opt_int(args, "bar") ?? 0i64).to_u64()
@@ -649,9 +658,15 @@ priv fn set_loop(mut session: Session, args: std.json.Value) -> Result<std.json.
                 if start_raw < from_bar || end_raw <= start_raw {
                     return .Err("ERROR: loop bars must be integers with ${from_bar} (fromBar) <= startBar < endBar, got ${start_raw}..${end_raw}")
                 }
+                if start_raw < 1i64 || start_raw > MAX_TICK || end_raw < 1i64 || end_raw > MAX_TICK {
+                    return .Err("bar must be an integer in 1..268435455")
+                }
                 let tm: timing.Timing = session.entries[index].timing.clone()
                 let start_tick: u64 = timing.bar_start(tm, start_raw.to_u64())
                 let end_tick: u64 = timing.bar_start(tm, end_raw.to_u64())
+                if start_tick > timing.MAX_TICK || end_tick > timing.MAX_TICK {
+                    return .Err("tick must be an integer in 0..268435455")
+                }
                 match session.entries[index].transport.set_loop(start_tick, end_tick) {
                     .Ok(_) => {},
                     .Err(reason) => return .Err(with_code(reason)),

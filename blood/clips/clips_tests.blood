@@ -607,3 +607,35 @@ test "native-env-multiple-ops-and-duck-precedence" {
     }
     assert env_at(sp, 17).to_bits() == sp.gain.to_bits()
 }
+
+test "native-clips-warp-sums-and-markers-reject-overflow" {
+    let asset = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let tick_clip = AudioClip {
+        id: "c", asset: asset.clone(), anchor: Anchor.Tick { tick: 268435445 },
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, target_ticks: Option.Some(100), pitch_st: Option.None, formant_preserve: Option.None, warp_markers: [] }),
+    }
+    let r = clip_span(tick_clip, 48000, Option.Some(AudioSourceInfo { frames: 48000, rate: 48000 }), |t: i64| -> i64 { t * 25 }, f2t_linear)
+    assert span_err(r) == "tick must be an integer in 0..268435455"
+    let marker_clip = AudioClip {
+        id: "c", asset: asset.clone(), anchor: Anchor.Tick { tick: 0 },
+        warp: Option.Some(WarpSpec { mode: WarpMode.Beats, target_ticks: Option.Some(2000), pitch_st: Option.None, formant_preserve: Option.None, warp_markers: [
+            WarpMarker { source_sec: 0.1, beat: 500000000.0 },
+        ] }),
+    }
+    let span = must_span(clip_span(marker_clip, 48000, Option.Some(AudioSourceInfo { frames: 48000, rate: 48000 }), |t: i64| -> i64 { t * 25 }, f2t_linear))
+    assert span.out_frames == 50000
+    let wm = clip_warp_map_checked(marker_clip, 48000, span, |t: i64| -> i64 {
+        assert t >= 0 && t <= 268435455
+        t * 25
+    }, f2t_linear, [])
+    match wm {
+        .Err(e) => assert e == "tick must be an integer in 0..268435455",
+        .Ok(_) => assert false,
+    }
+    let frame_clip = AudioClip { id: "c", asset: asset.clone(), anchor: Anchor.Frame { frame: 9007199254739991 }, source_end_frame: Option.Some(2000) }
+    let end = must_end(audio_track_end([frame_clip], 48000, |_a: str| -> Option<AudioSourceInfo> { Option.None }, t2f_linear, f2t_linear))
+    assert end == 9007199254741991
+    let extreme = AudioClip { id: "c", asset: asset, anchor: Anchor.Frame { frame: 9223372036854775807 }, source_end_frame: Option.Some(100) }
+    let end2 = must_end(audio_track_end([extreme], 48000, |_a: str| -> Option<AudioSourceInfo> { Option.None }, t2f_linear, f2t_linear))
+    assert end2 == 9223372036854775807
+}

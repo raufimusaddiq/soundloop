@@ -327,7 +327,33 @@ priv fn restoration_report(report: std.json.Value, include_spectrum: bool) -> st
     }
 }
 
-priv fn reference_report(home: str, project_dir: str, audio_id: str, summary_only: bool, reference_id: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+priv fn reference_sections(home: str, session: str, revision: str, mix: wav.Audio) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let score: std.json.Value = match store.read(home, session, revision) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let sections = score.get("sections") ?? .Null
+    let raw: Option<std.json.Value> = if sections.is_array() && sections.len() > 0u64 {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..sections.len() {
+            let sec = sections.at(i) ?? .Null
+            match sec.get_view("startBar") {
+                .Some(sb) => items.push(sb.to_owned()),
+                .None => items.push(.Null),
+            }
+        }
+        .Some(.List { items })
+    } else { .None }
+    match perceptionhost.fingerprint_bars(score, mix, raw) {
+        .Ok(grid) => {
+            let secs: std.json.Value = grid.get("sections") ?? .Null
+            if secs.is_array() { .Some(secs) } else { .None }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn reference_report(home: str, session: str, revision: str, project_dir: str, audio_id: str, summary_only: bool, reference_id: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
     let loaded_mix: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, audio_id, MAX_ANALYSIS_BYTES)?
     let loaded_ref: (wav.Audio, std.json.Value) = load_project_audio(home, project_dir, reference_id, MAX_ANALYSIS_BYTES)?
     let mix: wav.Audio = loaded_mix.0
@@ -341,6 +367,10 @@ priv fn reference_report(home: str, project_dir: str, audio_id: str, summary_onl
     let opts = std.json.object()
     opts.push("sampleRate", std.json.Value.from_u64(mix.rate))
     opts.push("summaryOnly", std.json.Value.Bool { value: summary_only })
+    match reference_sections(home, session, revision, mix) {
+        .Some(secs) => opts.push("sections", secs),
+        .None => {},
+    }
     match reference.compare(mix, ref_audio, opts.finish()) {
         .Ok(v) => .Ok(v),
         .Err(e) => .Err(err_value(home, e)),
@@ -446,7 +476,7 @@ priv fn tool_compare(home: str, args: std.json.Value) -> Result<std.json.Value, 
                     .Some(v) => v.as_bool() ?? false,
                     .None => false,
                 }
-                return reference_report(home, project_dir, audio_id, summary_only, other_id)
+                return reference_report(home, session.clone(), revision, project_dir, audio_id, summary_only, other_id)
             }
             return .Err(err_code(home, "INVALID_ARGUMENT", "Unknown compare mode (expected reference)"))
         },
@@ -493,9 +523,10 @@ priv fn tool_reference(home: str, args: std.json.Value) -> Result<std.json.Value
     let summary_only: bool = bool_or_false(home, args, "summaryOnly")?
     let resolved: (str, str) = session_project(home, session)?
     let project_dir: str = resolved.0
+    let revision: str = resolved.1
     check_digest(home, reference_id, "reference")?
     check_digest(home, audio_id, "audio")?
-    reference_report(home, project_dir, audio_id, summary_only, reference_id)
+    reference_report(home, session, revision, project_dir, audio_id, summary_only, reference_id)
 }
 
 priv fn tool_vocal(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {

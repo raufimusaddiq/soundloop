@@ -17,8 +17,7 @@ priv fn approx_equal(a: std.json.Value, b: std.json.Value) -> bool {
                 let y: f64 = b.as_f64() ?? 0.0
                 if x == y { return true }
                 let diff: f64 = if x > y { x - y } else { y - x }
-                let scale: f64 = std.f64.max(if x < 0.0 { -x } else { x }, if y < 0.0 { -y } else { y })
-                diff <= scale * 1e-6
+                diff <= 1e-6
             },
             _ => false,
         },
@@ -268,8 +267,14 @@ test "native-transporthost-swap-with-audio-clip-and-close" {
         let files = row.get("files")?
         if files is .Object { keys, values } {
             for i in 0..keys.len() {
-                let bytes = std.enc.base64_decode_vec(values[i].as_str() ?? "", .Standard)?
-                std.sys.Fs.write(std.path.join(assets_dir, keys[i].clone()), bytes)?
+                let key: str = keys[i].clone()
+                let xs: Vec<f32> = Vec.with_capacity(48000u64)
+                for j in 0..48000u64 { xs.push(if j % 2u64 == 0u64 { 0.5f32 } else { -0.5f32 }) }
+                let ch: Vec<Vec<f32>> = [xs]
+                let bytes: Vec<u8> = match wav.encode(wav.Audio { rate: 48000u64, channels: ch }, "float32") { .Ok(b) => b, .Err(e) => { std.test.fail_msg(e); Vec.new<u8>() } }
+                let h: str = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+                if h != key { std.test.fail_msg("audio generator hash mismatch: ${h}") }
+                std.sys.Fs.write(std.path.join(assets_dir, key), bytes)?
             }
         }
         let session: Session = Session.new()
@@ -279,5 +284,39 @@ test "native-transporthost-swap-with-audio-clip-and-close" {
         assert (open_status.get("open") ?? .Null).as_bool() == .Some(true)
         close(mut session, name)
         check(mut session, home, "transport.status", parse_json("{\"session\":\"${name}\"}"), parse_json("{\"open\":false}"))
+    }
+}
+
+test "native-transporthost-close-releases-and-caps-entries" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let score = parse_json("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")
+        match store.create(home, "new", score) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let tm = match timing.parse(score) { .Ok(v) => v, .Err(e) => { std.test.fail_msg(e); return } }
+        let key = timing.timing_key(tm)
+        let session: Session = Session.new()
+        for i in 0..256u64 {
+            let entry = match open_entry("old${i}", tm, key, 1u64, 2u64, "rev", "offline") {
+                .Ok(e) => e,
+                .Err(e) => { std.test.fail_msg(e); return },
+            }
+            session.entries.push(entry)
+        }
+        assert session.entries.len() == 256u64
+        let swap_args = parse_json("{\"session\":\"new\",\"fromBar\":1,\"untilBar\":2,\"device\":\"offline\"}")
+        let _ = ok_call(mut session, home, "transport.swap", swap_args)
+        assert session.entries.len() == 256u64
+        assert session.entries[0u64].session_id == "old1"
+        let old0 = ok_call(mut session, home, "transport.status", parse_json("{\"session\":\"old0\"}"))
+        assert (old0.get("open") ?? .Null).as_bool() == .Some(false)
+        close(mut session, "new")
+        assert session.entries.len() == 255u64
+        let closed = ok_call(mut session, home, "transport.status", parse_json("{\"session\":\"new\"}"))
+        assert (closed.get("open") ?? .Null).as_bool() == .Some(false)
     }
 }

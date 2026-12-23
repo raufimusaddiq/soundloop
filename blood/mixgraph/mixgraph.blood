@@ -784,14 +784,24 @@ pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> 
     .Ok(signal.Block { left: left, right: right })
 }
 
-pub fn post(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
+pub struct PostFault {
+    pub frame: u64,
+    pub left: bool,
+    pub input: bool,
+}
+
+priv fn post_impl(mut m: Mixer, node: str, block: signal.Block, contain: bool) -> Result<Option<PostFault>, str> {
     let idx = match find_node(m, node) {
         .Some(i) => i,
         .None => return .Err("unknown node: ${node}"),
     }
     let n = check_block(block, "post")?
-    if signal.first_invalid(block) is .Some(fi) {
-        return .Err("node ${node}: non-finite sample at frame ${fi}")
+    let input_fault = signal.first_fault(block)
+    if !contain {
+        match input_fault {
+            .Some(f) => return .Ok(.Some(PostFault { frame: f.frame, left: f.left, input: true })),
+            .None => {},
+        }
     }
     establish_block(mut m, n)?
     if m.nodes[idx].post_seq == m.seq {
@@ -801,13 +811,18 @@ pub fn post(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
     let lane_count = m.nodes[idx].lane_ids.len()
     let post_l: Vec<f32> = Vec.with_capacity(n)
     let post_r: Vec<f32> = Vec.with_capacity(n)
+    let fault: Option<PostFault> = .None
     if lane_count == 0 {
         let (fl, fr) = node_fader(m, idx, 0.0)
         for i in 0..n {
             let pl = (block.left[i].to_f64() * fl).to_f32()
             let pr = (block.right[i].to_f64() * fr).to_f32()
-            if !std.f32.is_finite(pl) || !std.f32.is_finite(pr) {
-                return .Err("node ${node}: post-fader overflow (non-finite sample) at frame ${i}")
+            if fault is .None && (!std.f32.is_finite(pl) || !std.f32.is_finite(pr)) {
+                fault = .Some(PostFault { frame: i, left: !std.f32.is_finite(pl), input: false })
+            }
+            if fault is .Some(_) {
+                if !contain { break }
+                continue
             }
             post_l.push(pl)
             post_r.push(pr)
@@ -818,12 +833,21 @@ pub fn post(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
             let (fl, fr) = node_fader(m, idx, probe)
             let pl = (block.left[i].to_f64() * fl).to_f32()
             let pr = (block.right[i].to_f64() * fr).to_f32()
-            if !std.f32.is_finite(pl) || !std.f32.is_finite(pr) {
-                return .Err("node ${node}: post-fader overflow (non-finite sample) at frame ${i}")
+            if fault is .None && (!std.f32.is_finite(pl) || !std.f32.is_finite(pr)) {
+                fault = .Some(PostFault { frame: i, left: !std.f32.is_finite(pl), input: false })
+            }
+            if fault is .Some(_) {
+                if !contain { break }
+                continue
             }
             post_l.push(pl)
             post_r.push(pr)
         }
+    }
+    if fault is .Some(f) {
+        if !contain { return .Ok(.Some(f)) }
+        post_l = Vec.filled(n, 0.0)
+        post_r = Vec.filled(n, 0.0)
     }
     if m.nodes[idx].det_src && m.nodes[idx].det_seq != m.seq {
         m.nodes[idx].det_l = copy_f32(block.left)
@@ -841,7 +865,28 @@ pub fn post(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
         m.seq += 1
         m.block_frames = .None
     }
-    .Ok(())
+    .Ok(fault)
+}
+
+pub fn post(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {
+    match post_impl(mut m, node, block, false)? {
+        .Some(f) => {
+            if f.input {
+                .Err("node ${node}: non-finite sample at frame ${f.frame}")
+            } else {
+                .Err("node ${node}: post-fader overflow (non-finite sample) at frame ${f.frame}")
+            }
+        },
+        .None => .Ok(()),
+    }
+}
+
+pub fn post_result(mut m: Mixer, node: str, block: signal.Block, contain: bool) -> Result<Option<PostFault>, str> {
+    post_impl(mut m, node, block, contain)
+}
+
+pub fn post_contained(mut m: Mixer, node: str, block: signal.Block) -> Result<Option<PostFault>, str> {
+    post_impl(mut m, node, block, true)
 }
 
 pub fn detector(mut m: Mixer, node: str, block: signal.Block) -> Result<(), str> {

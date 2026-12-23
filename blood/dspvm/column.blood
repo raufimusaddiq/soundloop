@@ -32,16 +32,22 @@ priv struct Sources {
 }
 
 @overflow(wrap)
-priv fn col_fill(mut regs: Vec<f64>, d: u64, len: u64, x: f64) {
-    for f in 0..len { regs[d + f] = x }
+priv fn col_fill(mut regs: Vec<f64>, d: u64, from: u64, to: u64, x: f64) {
+    let wide = std.simd.f64x4.splat(x)
+    let f = from
+    while f + 4 <= to {
+        std.simd.f64x4.store_slice(wide, mut regs, d + f)
+        f += 4
+    }
+    for g in f..to { regs[d + g] = x }
 }
 
 @overflow(wrap)
-priv fn col_copy(mut regs: Vec<f64>, d: u64, from: Vec<f64>, at: u64, len: u64) -> bool {
-    let first = from[at]
+priv fn col_copy(mut regs: Vec<f64>, d: u64, source: Vec<f64>, at: u64, from: u64, to: u64) -> bool {
+    let first = source[at + from]
     let same = true
-    for f in 0..len {
-        let x = from[at + f]
+    for f in from..to {
+        let x = source[at + f]
         regs[d + f] = x
         if x != first { same = false }
     }
@@ -59,105 +65,188 @@ priv fn frame_index(field: u64) -> u64 {
     NONE
 }
 
+@derive(Copy)
+priv struct Power {
+    x: u64,
+    y: u64,
+    value: f64,
+}
+
 @overflow(wrap)
-priv fn col_binary(mut regs: Vec<f64>, ins: Inst, len: u64) {
+priv fn col_power(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64, math: bool) {
+    let last = Power { x: regs[a + from].to_bits(), y: regs[b + from].to_bits(), value: if math { math_apply(MATH_POW, regs[a + from], regs[b + from]) } else { std.f64.pow(regs[a + from], regs[b + from]) } }
+    for f in from..to {
+        let x = regs[a + f]
+        let y = regs[b + f]
+        if x.to_bits() != last.x || y.to_bits() != last.y {
+            last = Power { x: x.to_bits(), y: y.to_bits(), value: if math { math_apply(MATH_POW, x, y) } else { std.f64.pow(x, y) } }
+        }
+        regs[d + f] = last.value
+    }
+}
+
+@overflow(wrap)
+priv fn col_add(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
+    let f = from
+    while f + 4 <= to {
+        let v = std.simd.f64x4.load_slice(regs, a + f) + std.simd.f64x4.load_slice(regs, b + f)
+        std.simd.f64x4.store_slice(v, mut regs, d + f)
+        f += 4
+    }
+    for g in f..to { regs[d + g] = regs[a + g] + regs[b + g] }
+}
+
+@overflow(wrap)
+priv fn col_sub(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
+    let f = from
+    while f + 4 <= to {
+        let v = std.simd.f64x4.load_slice(regs, a + f) - std.simd.f64x4.load_slice(regs, b + f)
+        std.simd.f64x4.store_slice(v, mut regs, d + f)
+        f += 4
+    }
+    for g in f..to { regs[d + g] = regs[a + g] - regs[b + g] }
+}
+
+@overflow(wrap)
+priv fn col_mul(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
+    let f = from
+    while f + 4 <= to {
+        let v = std.simd.f64x4.load_slice(regs, a + f) * std.simd.f64x4.load_slice(regs, b + f)
+        std.simd.f64x4.store_slice(v, mut regs, d + f)
+        f += 4
+    }
+    for g in f..to { regs[d + g] = regs[a + g] * regs[b + g] }
+}
+
+@overflow(wrap)
+priv fn col_div(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
+    let f = from
+    while f + 4 <= to {
+        let v = std.simd.f64x4.load_slice(regs, a + f) / std.simd.f64x4.load_slice(regs, b + f)
+        std.simd.f64x4.store_slice(v, mut regs, d + f)
+        f += 4
+    }
+    for g in f..to { regs[d + g] = regs[a + g] / regs[b + g] }
+}
+
+@overflow(wrap)
+priv fn col_binary(mut regs: Vec<f64>, ins: Inst, from: u64, to: u64) {
     let d = ins.d
     let a = ins.a
     let b = ins.b
     let c = ins.c
     match ins.op {
-        .Add => for f in 0..len { regs[d + f] = regs[a + f] + regs[b + f] },
-        .Sub => for f in 0..len { regs[d + f] = regs[a + f] - regs[b + f] },
-        .Mul => for f in 0..len { regs[d + f] = regs[a + f] * regs[b + f] },
-        .Div => for f in 0..len { regs[d + f] = regs[a + f] / regs[b + f] },
-        .Mod => for f in 0..len { regs[d + f] = regs[a + f] % regs[b + f] },
-        .Pow => for f in 0..len { regs[d + f] = std.f64.pow(regs[a + f], regs[b + f]) },
-        .Lt => for f in 0..len { regs[d + f] = if regs[a + f] < regs[b + f] { 1.0 } else { 0.0 } },
-        .Le => for f in 0..len { regs[d + f] = if regs[a + f] <= regs[b + f] { 1.0 } else { 0.0 } },
-        .Gt => for f in 0..len { regs[d + f] = if regs[a + f] > regs[b + f] { 1.0 } else { 0.0 } },
-        .Ge => for f in 0..len { regs[d + f] = if regs[a + f] >= regs[b + f] { 1.0 } else { 0.0 } },
-        .Eq => for f in 0..len { regs[d + f] = if regs[a + f] == regs[b + f] { 1.0 } else { 0.0 } },
-        .Ne => for f in 0..len { regs[d + f] = if regs[a + f] != regs[b + f] { 1.0 } else { 0.0 } },
-        .Neg => for f in 0..len { regs[d + f] = -regs[a + f] },
-        .Not => for f in 0..len { regs[d + f] = if regs[a + f] == 0.0 { 1.0 } else { 0.0 } },
-        .Select => for f in 0..len { regs[d + f] = if regs[a + f] != 0.0 { regs[b + f] } else { regs[c + f] } },
-        .Fract => for f in 0..len {
+        .Add => col_add(mut regs, d, a, b, from, to),
+        .Sub => col_sub(mut regs, d, a, b, from, to),
+        .Mul => col_mul(mut regs, d, a, b, from, to),
+        .Div => col_div(mut regs, d, a, b, from, to),
+        .Mod => for f in from..to { regs[d + f] = regs[a + f] % regs[b + f] },
+        .Pow => col_power(mut regs, d, a, b, from, to, false),
+        .Lt => for f in from..to { regs[d + f] = if regs[a + f] < regs[b + f] { 1.0 } else { 0.0 } },
+        .Le => for f in from..to { regs[d + f] = if regs[a + f] <= regs[b + f] { 1.0 } else { 0.0 } },
+        .Gt => for f in from..to { regs[d + f] = if regs[a + f] > regs[b + f] { 1.0 } else { 0.0 } },
+        .Ge => for f in from..to { regs[d + f] = if regs[a + f] >= regs[b + f] { 1.0 } else { 0.0 } },
+        .Eq => for f in from..to { regs[d + f] = if regs[a + f] == regs[b + f] { 1.0 } else { 0.0 } },
+        .Ne => for f in from..to { regs[d + f] = if regs[a + f] != regs[b + f] { 1.0 } else { 0.0 } },
+        .Neg => for f in from..to { regs[d + f] = -regs[a + f] },
+        .Not => for f in from..to { regs[d + f] = if regs[a + f] == 0.0 { 1.0 } else { 0.0 } },
+        .Select => for f in from..to { regs[d + f] = if regs[a + f] != 0.0 { regs[b + f] } else { regs[c + f] } },
+        .Fract => for f in from..to {
             let x = regs[a + f]
             regs[d + f] = x - std.f64.floor(x)
         },
-        .Clamp => for f in 0..len { regs[d + f] = std.f64.minimum(std.f64.maximum(regs[a + f], regs[b + f]), regs[c + f]) },
-        .Saw => for f in 0..len { regs[d + f] = osc_apply(BUILTIN_SAW, regs[a + f], regs[b + f]) },
-        .Square => for f in 0..len { regs[d + f] = osc_apply(BUILTIN_SQUARE, regs[a + f], regs[b + f]) },
-        .Tri => for f in 0..len { regs[d + f] = osc_apply(BUILTIN_TRI, regs[a + f], regs[b + f]) },
-        .Math => col_math(mut regs, ins.aux, d, a, b, len),
-        .Const | .Param | .Voice | .Ctx | .InL | .InR | .Prev | .Table | .Table2 | .Noise | .White | .Pink | .Adsr | .ExpAdsr | .Read | .Write | .Model => {},
+        .Clamp => for f in from..to { regs[d + f] = std.f64.minimum(std.f64.maximum(regs[a + f], regs[b + f]), regs[c + f]) },
+        .Saw => for f in from..to { regs[d + f] = osc_apply(BUILTIN_SAW, regs[a + f], regs[b + f]) },
+        .Square => for f in from..to { regs[d + f] = osc_apply(BUILTIN_SQUARE, regs[a + f], regs[b + f]) },
+        .Tri => for f in from..to { regs[d + f] = osc_apply(BUILTIN_TRI, regs[a + f], regs[b + f]) },
+        .Math => col_math(mut regs, ins.aux, d, a, b, from, to),
+        .Const | .Param | .Voice | .Ctx | .InL | .InR | .Prev | .Table | .Table2 | .Noise | .White | .Pink | .Adsr | .ExpAdsr | .Read | .Write | .Model | .Index | .Pick | .Tap | .Put => {},
     }
 }
 
 @overflow(wrap)
-priv fn col_math(mut regs: Vec<f64>, id: u64, d: u64, a: u64, b: u64, len: u64) {
+priv fn col_math(mut regs: Vec<f64>, id: u64, d: u64, a: u64, b: u64, from: u64, to: u64) {
     if id == MATH_SIN {
-        for f in 0..len { regs[d + f] = std.f64.sin(regs[a + f]) }
+        for f in from..to { regs[d + f] = std.f64.sin(regs[a + f]) }
         return
     }
     if id == MATH_EXP {
-        for f in 0..len { regs[d + f] = std.f64.exp(regs[a + f]) }
+        for f in from..to { regs[d + f] = std.f64.exp(regs[a + f]) }
         return
     }
     if id == MATH_TANH {
-        for f in 0..len { regs[d + f] = std.f64.tanh(regs[a + f]) }
+        for f in from..to { regs[d + f] = std.f64.tanh(regs[a + f]) }
         return
     }
     if id == MATH_COS {
-        for f in 0..len { regs[d + f] = std.f64.cos(regs[a + f]) }
+        for f in from..to { regs[d + f] = std.f64.cos(regs[a + f]) }
         return
     }
-    for f in 0..len { regs[d + f] = math_apply(id, regs[a + f], regs[b + f]) }
+    if id == MATH_POW {
+        col_power(mut regs, d, a, b, from, to, true)
+        return
+    }
+    for f in from..to { regs[d + f] = math_apply(id, regs[a + f], regs[b + f]) }
 }
 
 priv fn arity(op: Cop, aux: u64) -> u64 {
     match op {
         .Math => if aux == MATH_POW || aux == MATH_MIN || aux == MATH_MAX { 2 } else { 1 },
-        .Neg | .Not | .Fract => 1,
+        .Neg | .Not | .Fract | .Index | .Pick | .Tap | .Put => 1,
         .Select | .Clamp => 3,
         .Const | .Param | .Voice | .Ctx | .InL | .InR | .Prev | .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .Saw | .Square | .Tri | .Table | .Table2 | .Noise | .White | .Pink | .Adsr | .ExpAdsr | .Read | .Write | .Model => 2,
     }
 }
 
 @overflow(wrap)
-priv fn col_pure(program: Program, ins: Inst, len: u64, mut cols: Columns, src: Sources, params: Vec<f64>, voice: VoiceState, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>) {
+priv fn col_pick(args: Vec<u64>, ins: Inst, f: u64, mut regs: Vec<f64>) {
+    let x = regs[ins.a + f]
+    regs[ins.d + f] = if x >= 0.0 && x < ins.aux.to_f64() && x == std.f64.floor(x) { regs[args[ins.first + 1 + x.to_u64()] + f] } else { 0.0 }
+}
+
+@overflow(wrap)
+priv fn col_check(ins: Inst, f: u64, regs: Vec<f64>) fails { Error } {
+    if ins.pred != NONE && regs[ins.pred + f] == 0.0 { return }
+    let x = regs[ins.a + f]
+    if !std.f64.is_finite(x) || x != std.f64.floor(x) || x < 0.0 || x >= ins.aux.to_f64() {
+        fail rt_err("DSP state array index out of bounds")
+    }
+}
+
+@overflow(wrap)
+priv fn col_pure(program: Program, ins: Inst, from: u64, to: u64, section: bool, mut cols: Columns, src: Sources, params: Vec<f64>, voice: VoiceState, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>) {
     let d = ins.d
     let slot = d / BLOCK
     match ins.op {
         .Param => {
-            col_fill(mut cols.regs, d, len, params[ins.aux])
+            col_fill(mut cols.regs, d, from, to, params[ins.aux])
             cols.uni[slot] = true
         },
         .Prev => {
-            col_fill(mut cols.regs, d, len, voice.state[ins.aux])
+            col_fill(mut cols.regs, d, from, to, voice.state[ins.aux])
             cols.uni[slot] = true
         },
         .Voice => {
             let at = frame_index(ins.aux)
             if at == NONE {
-                col_fill(mut cols.regs, d, len, voice_field(voice, ins.aux, src.sr, src.bpm, src.controls))
+                col_fill(mut cols.regs, d, from, to, voice_field(voice, ins.aux, src.sr, src.bpm, src.controls))
                 cols.uni[slot] = true
             } else {
-                cols.uni[slot] = col_copy(mut cols.regs, d, cols.frame, at * BLOCK, len)
+                cols.uni[slot] = col_copy(mut cols.regs, d, cols.frame, at * BLOCK, from, to)
             }
         },
         .Ctx => {
             if ins.aux == CTX_SIDECHAIN_L && side_left.len() == left.len() {
-                cols.uni[slot] = col_copy(mut cols.regs, d, side_left, src.start, len)
+                cols.uni[slot] = col_copy(mut cols.regs, d, side_left, src.start, from, to)
             } else if ins.aux == CTX_SIDECHAIN_R && side_right.len() == left.len() {
-                cols.uni[slot] = col_copy(mut cols.regs, d, side_right, src.start, len)
+                cols.uni[slot] = col_copy(mut cols.regs, d, side_right, src.start, from, to)
             } else {
-                col_fill(mut cols.regs, d, len, if ins.aux == CTX_SR { src.sr } else if ins.aux == CTX_BPM { src.bpm } else { 0.0 })
+                col_fill(mut cols.regs, d, from, to, if ins.aux == CTX_SR { src.sr } else if ins.aux == CTX_BPM { src.bpm } else { 0.0 })
                 cols.uni[slot] = true
             }
         },
-        .InL => cols.uni[slot] = col_copy(mut cols.regs, d, left, src.start, len),
-        .InR => cols.uni[slot] = col_copy(mut cols.regs, d, right, src.start, len),
+        .InL => cols.uni[slot] = col_copy(mut cols.regs, d, left, src.start, from, to),
+        .InR => cols.uni[slot] = col_copy(mut cols.regs, d, right, src.start, from, to),
         .Adsr | .ExpAdsr => {
             cols.uni[slot] = false
             let exponential = ins.op == Cop.ExpAdsr
@@ -166,7 +255,7 @@ priv fn col_pure(program: Program, ins: Inst, len: u64, mut cols: Columns, src: 
             let decay = ins.b
             let sustain = ins.c
             let rel = src_arg(program, ins, 3)
-            for f in 0..len {
+            for f in from..to {
                 let age = dd[F_AGE * BLOCK + f]
                 let dur = dd[F_DUR * BLOCK + f]
                 cols.regs[d + f] = if exponential {
@@ -178,30 +267,34 @@ priv fn col_pure(program: Program, ins: Inst, len: u64, mut cols: Columns, src: 
         },
         .Table | .Table2 => {
             let two = ins.op == Cop.Table2
-            if cols.uni[ins.a / BLOCK] && cols.uni[ins.b / BLOCK] {
+            if !section && cols.uni[ins.a / BLOCK] && cols.uni[ins.b / BLOCK] {
                 let x = if two { read_table(program.tables[ins.aux], cols.regs[ins.a], cols.regs[ins.b]) } else { read_table(program.tables[ins.aux], -1.0, cols.regs[ins.a]) }
-                col_fill(mut cols.regs, d, len, x)
+                col_fill(mut cols.regs, d, from, to, x)
                 cols.uni[slot] = true
                 return
             }
             cols.uni[slot] = false
             if two {
-                for f in 0..len { cols.regs[d + f] = read_table(program.tables[ins.aux], cols.regs[ins.a + f], cols.regs[ins.b + f]) }
+                for f in from..to { cols.regs[d + f] = read_table(program.tables[ins.aux], cols.regs[ins.a + f], cols.regs[ins.b + f]) }
             } else {
-                for f in 0..len { cols.regs[d + f] = read_table(program.tables[ins.aux], -1.0, cols.regs[ins.a + f]) }
+                for f in from..to { cols.regs[d + f] = read_table(program.tables[ins.aux], -1.0, cols.regs[ins.a + f]) }
             }
+        },
+        .Pick => {
+            cols.uni[slot] = false
+            for f in from..to { col_pick(program.plan.args, ins, f, mut cols.regs) }
         },
         .Add | .Sub | .Mul | .Div | .Mod | .Pow | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .Neg | .Not | .Select | .Math | .Fract | .Clamp | .Saw | .Square | .Tri => {
             let n = arity(ins.op, ins.aux)
-            if cols.uni[ins.a / BLOCK] && (n < 2 || cols.uni[ins.b / BLOCK]) && (n < 3 || cols.uni[ins.c / BLOCK]) {
-                col_fill(mut cols.regs, d, len, pure_value(ins.op, ins.aux, cols.regs[ins.a], cols.regs[ins.b], cols.regs[ins.c]))
+            if !section && cols.uni[ins.a / BLOCK] && (n < 2 || cols.uni[ins.b / BLOCK]) && (n < 3 || cols.uni[ins.c / BLOCK]) {
+                col_fill(mut cols.regs, d, from, to, pure_value(ins.op, ins.aux, cols.regs[ins.a], cols.regs[ins.b], cols.regs[ins.c]))
                 cols.uni[slot] = true
                 return
             }
             cols.uni[slot] = false
-            col_binary(mut cols.regs, ins, len)
+            col_binary(mut cols.regs, ins, from, to)
         },
-        .Const | .Noise | .White | .Pink | .Read | .Write | .Model => {},
+        .Const | .Noise | .White | .Pink | .Read | .Write | .Model | .Index | .Tap | .Put => {},
     }
 }
 
@@ -210,12 +303,12 @@ priv fn src_arg(program: Program, ins: Inst, i: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn col_cluster(program: Program, step: Step, len: u64, mut cols: Columns, src: Sources, mut voice: VoiceState) fails { Error } {
+priv fn col_cluster(program: Program, step: Step, from: u64, to: u64, mut cols: Columns, src: Sources, mut voice: VoiceState) fails { Error } {
     let first = step.first
     let end = first + step.count
     for k in first..end { cols.uni[program.plan.insts[k].d / BLOCK] = false }
     let code: [Inst] = program.plan.insts[first..end]
-    for f in 0..len {
+    for f in from..to {
         for ins in code {
             let d = ins.d + f
             match ins.op {
@@ -231,7 +324,7 @@ priv fn col_cluster(program: Program, step: Step, len: u64, mut cols: Columns, s
                 .Select => cols.regs[d] = if cols.regs[ins.a + f] != 0.0 { cols.regs[ins.b + f] } else { cols.regs[ins.c + f] },
                 .Read => {
                     let on = ins.pred == NONE || cols.regs[ins.pred + f] != 0.0
-                    cols.regs[d] = if on { tap_delay(voice, ins.aux2, cols.regs[ins.a + f])? } else { 0.0 }
+                    cols.regs[d] = if on { tap_at(voice, ins.aux2, voice.delay_ptrs[ins.aux2], cols.regs[ins.a + f])? } else { 0.0 }
                 },
                 .Write => {
                     if ins.pred == NONE || cols.regs[ins.pred + f] != 0.0 {
@@ -274,22 +367,24 @@ priv fn col_cluster(program: Program, step: Step, len: u64, mut cols: Columns, s
                     let fall = cols.regs[program.plan.args[ins.first + 3] + f]
                     cols.regs[d] = if ins.op == Cop.Adsr { adsr_env(age, dur, attack, decay, sustain, fall) } else { exp_adsr_env(age, dur, attack, decay, sustain, fall) }
                 },
-                .Const | .Param | .Voice | .Ctx | .InL | .InR => {},
+                .Pick => col_pick(program.plan.args, ins, f, mut cols.regs),
+                .Index => col_check(ins, f, cols.regs)?,
+                .Const | .Param | .Voice | .Ctx | .InL | .InR | .Tap | .Put => {},
             }
         }
     }
 }
 
 @overflow(wrap)
-priv fn col_recurrence(plan_insts: Vec<Inst>, step: Step, len: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, voice: VoiceState) {
+priv fn col_recurrence(plan_insts: Vec<Inst>, step: Step, from: u64, to: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, voice: VoiceState) {
     let p = plan_insts[step.first]
     let q = plan_insts[step.first + 1]
     for k in step.first..step.first + step.count { uni[plan_insts[k].d / BLOCK] = false }
     let x = step.x
-    let held = voice.state[p.aux]
+    let held = if from == 0 { voice.state[p.aux] } else { regs[p.a + from - 1] }
     if step.kind == STEP_PHASE {
         let out = plan_insts[step.first + 2].d
-        for f in 0..len {
+        for f in from..to {
             let sum = held + regs[x + f]
             let next = sum - std.f64.floor(sum)
             regs[p.d + f] = held
@@ -300,7 +395,7 @@ priv fn col_recurrence(plan_insts: Vec<Inst>, step: Step, len: u64, mut regs: Ve
         return
     }
     if step.kind == STEP_ACCUM {
-        for f in 0..len {
+        for f in from..to {
             let next = held + regs[x + f]
             regs[p.d + f] = held
             regs[q.d + f] = next
@@ -308,35 +403,192 @@ priv fn col_recurrence(plan_insts: Vec<Inst>, step: Step, len: u64, mut regs: Ve
         }
         return
     }
-    let m = plan_insts[step.first + 2].d
-    let out = plan_insts[step.first + 3].d
-    let gain = step.k
-    for f in 0..len {
-        let diff = regs[x + f] - held
-        let move_by = regs[gain + f] * diff
-        let next = held + move_by
+    if step.kind == STEP_LEAKY {
+        let out = plan_insts[step.first + 2].d
+        for f in from..to {
+            let kept = held * regs[step.k + f]
+            let next = regs[x + f] + kept
+            regs[p.d + f] = held
+            regs[q.d + f] = kept
+            regs[out + f] = next
+            held = next
+        }
+        return
+    }
+    let stages = (step.count - 1) / 3
+    for f in from..to {
         regs[p.d + f] = held
-        regs[q.d + f] = diff
-        regs[m + f] = move_by
-        regs[out + f] = next
-        held = next
+        for i in 0..stages {
+            let at = step.first + 1 + i * 3
+            let sub = plan_insts[at]
+            let mul = plan_insts[at + 1]
+            let gain = if mul.a == sub.d { mul.b } else { mul.a }
+            let diff = regs[sub.a + f] - held
+            let step_by = regs[gain + f] * diff
+            held += step_by
+            regs[sub.d + f] = diff
+            regs[mul.d + f] = step_by
+            regs[plan_insts[at + 2].d + f] = held
+        }
     }
 }
 
-priv fn run_steps(program: Program, from: u64, to: u64, len: u64, mut cols: Columns, src: Sources, params: Vec<f64>, mut voice: VoiceState, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>) fails { Error } {
-    for s in from..to {
-        let step = program.plan.steps[s]
-        if step.kind == STEP_PURE {
-            col_pure(program, program.plan.insts[step.first], len, mut cols, src, params, voice, left, right, side_left, side_right)
-        } else if step.kind == STEP_CLUSTER {
-            col_cluster(program, step, len, mut cols, src, mut voice)?
-        } else if step.kind == STEP_BODY {
-            col_body(program.plan.insts[step.first], program.plan.args, len, mut cols.regs, mut cols.uni, mut voice, src.sr)
-        } else if step.kind == STEP_LADDER {
-            col_ladder(program.plan.insts[step.first], program.plan.args, len, mut cols.regs, mut cols.uni, mut voice, src.sr)
-        } else {
-            col_recurrence(program.plan.insts, step, len, mut cols.regs, mut cols.uni, voice)
+@overflow(wrap)
+priv fn col_svf(s: Svf, from: u64, to: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, voice: VoiceState) {
+    uni[s.held_low / BLOCK] = false
+    uni[s.held_band / BLOCK] = false
+    uni[s.pull / BLOCK] = false
+    uni[s.t / BLOCK] = false
+    uni[s.hp / BLOCK] = false
+    uni[s.m1 / BLOCK] = false
+    uni[s.band / BLOCK] = false
+    uni[s.m2 / BLOCK] = false
+    uni[s.low / BLOCK] = false
+    let low = if from == 0 { voice.state[s.pl] } else { regs[s.low + from - 1] }
+    let band = if from == 0 { voice.state[s.pb] } else { regs[s.band + from - 1] }
+    if s.low_first {
+        for f in from..to {
+            let gain = regs[s.gain + f]
+            let m2 = gain * band
+            regs[s.held_low + f] = low
+            low += m2
+            let t = regs[s.source + f] - low
+            let pull = if s.divide { band / regs[s.damp + f] } else { band * regs[s.damp + f] }
+            let hp = t - pull
+            let m1 = gain * hp
+            regs[s.held_band + f] = band
+            band += m1
+            regs[s.pull + f] = pull
+            regs[s.t + f] = t
+            regs[s.hp + f] = hp
+            regs[s.m1 + f] = m1
+            regs[s.band + f] = band
+            regs[s.m2 + f] = m2
+            regs[s.low + f] = low
         }
+        return
+    }
+    for f in from..to {
+        let t = regs[s.source + f] - low
+        let pull = if s.divide { band / regs[s.damp + f] } else { band * regs[s.damp + f] }
+        let hp = t - pull
+        let gain = regs[s.gain + f]
+        let m1 = gain * hp
+        regs[s.held_band + f] = band
+        band += m1
+        let m2 = gain * band
+        regs[s.held_low + f] = low
+        low += m2
+        regs[s.pull + f] = pull
+        regs[s.t + f] = t
+        regs[s.hp + f] = hp
+        regs[s.m1 + f] = m1
+        regs[s.band + f] = band
+        regs[s.m2 + f] = m2
+        regs[s.low + f] = low
+    }
+}
+
+@overflow(wrap)
+priv fn col_shift(ins: Inst, from: u64, to: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, voice: VoiceState) {
+    uni[ins.d / BLOCK] = false
+    let f = from
+    if f == 0 && to > 0 {
+        regs[ins.d] = voice.state[ins.aux]
+        f = 1
+    }
+    for g in f..to { regs[ins.d + g] = regs[ins.a + g - 1] }
+}
+
+@overflow(wrap)
+priv fn col_tap(ins: Inst, from: u64, to: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, voice: VoiceState) fails { Error } {
+    uni[ins.d / BLOCK] = false
+    let line = ins.aux2
+    let size = voice.delay_bufs[line].len()
+    let ptr = voice.delay_ptrs[line]
+    if ptr >= size { ptr = 0 }
+    for f in from..to {
+        let on = ins.pred == NONE || regs[ins.pred + f] != 0.0
+        regs[ins.d + f] = if on { tap_at(voice, line, ptr, regs[ins.a + f])? } else { 0.0 }
+        ptr += ins.aux
+        if ptr >= size { ptr = ptr % size }
+    }
+}
+
+@overflow(wrap)
+priv fn col_put(ins: Inst, from: u64, to: u64, regs: Vec<f64>, mut voice: VoiceState) {
+    let line = ins.aux2
+    let size = voice.delay_bufs[line].len()
+    let ptr = (voice.delay_ptrs[line] + ins.b) % size
+    for f in from..to {
+        voice.delay_bufs[line][ptr] = regs[ins.a + f]
+        ptr += ins.aux
+        if ptr >= size { ptr = ptr % size }
+    }
+}
+
+@overflow(wrap)
+priv fn chunk_end(taps: Vec<TapRef>, from: u64, to: u64, regs: Vec<f64>, voice: VoiceState) -> u64 {
+    let n = to - from
+    for t in taps {
+        let limit = voice.delay_bufs[t.line].len().to_f64() - 1.0
+        for i in 0..n {
+            if t.pred != NONE && regs[t.pred + from + i] == 0.0 { continue }
+            let reach = (i * t.width + 1).to_f64()
+            if !(regs[t.at + from + i] > reach && limit > reach) {
+                n = std.num.max<u64>(i, 1)
+                break
+            }
+        }
+    }
+    from + n
+}
+
+priv fn run_steps(program: Program, first: u64, end: u64, from: u64, to: u64, section: bool, mut cols: Columns, src: Sources, params: Vec<f64>, mut voice: VoiceState, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>) fails { Error } {
+    for s in first..end {
+        let step = program.plan.steps[s]
+        let head = program.plan.insts[step.first]
+        if step.kind == STEP_PURE {
+            col_pure(program, head, from, to, section, mut cols, src, params, voice, left, right, side_left, side_right)
+        } else if step.kind == STEP_CLUSTER {
+            col_cluster(program, step, from, to, mut cols, src, mut voice)?
+        } else if step.kind == STEP_BODY {
+            col_body(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr)
+        } else if step.kind == STEP_LADDER {
+            col_ladder(head, program.plan.args, from, to, mut cols.regs, mut cols.uni, mut voice, src.sr)
+        } else if step.kind == STEP_SHIFT {
+            col_shift(head, from, to, mut cols.regs, mut cols.uni, voice)
+        } else if step.kind == STEP_SVF {
+            col_svf(program.plan.svfs[step.x], from, to, mut cols.regs, mut cols.uni, voice)
+        } else if step.kind == STEP_TAP {
+            col_tap(head, from, to, mut cols.regs, mut cols.uni, voice)?
+        } else if step.kind == STEP_PUT {
+            col_put(head, from, to, cols.regs, mut voice)
+        } else if step.kind == STEP_INDEX {
+            for f in from..to { col_check(head, f, cols.regs)? }
+        } else {
+            col_recurrence(program.plan.insts, step, from, to, mut cols.regs, mut cols.uni, voice)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn run_rest(program: Program, len: u64, mut cols: Columns, src: Sources, params: Vec<f64>, mut voice: VoiceState, left: Vec<f64>, right: Vec<f64>, side_left: Vec<f64>, side_right: Vec<f64>) fails { Error } {
+    let section = program.plan.section
+    let end = program.plan.steps.len()
+    run_steps(program, program.plan.prelude, section, 0, len, false, mut cols, src, params, mut voice, left, right, side_left, side_right)?
+    if section == end { return }
+    let from: u64 = 0
+    while from < len {
+        let to = chunk_end(program.plan.taps, from, len, cols.regs, voice)
+        run_steps(program, section, end, from, to, true, mut cols, src, params, mut voice, left, right, side_left, side_right)?
+        for l in program.plan.lines {
+            let size = voice.delay_bufs[l.a].len()
+            let ptr = voice.delay_ptrs[l.a]
+            if ptr >= size { ptr = 0 }
+            voice.delay_ptrs[l.a] = (ptr + (to - from) * l.b) % size
+        }
+        from = to
     }
 }
 
@@ -373,7 +625,7 @@ priv fn column_voice(program: Program, mut voice: VoiceState, mut cols: Columns,
         age += inv_sr
     }
     let none: Vec<f64> = []
-    run_steps(program, 0, program.plan.prelude, len, mut cols, src, params, mut voice, left, right, none, none)?
+    run_steps(program, 0, program.plan.prelude, 0, len, false, mut cols, src, params, mut voice, left, right, none, none)?
     let held = voice.release
     let count: u64 = 0
     for f in 0..len {
@@ -385,7 +637,7 @@ priv fn column_voice(program: Program, mut voice: VoiceState, mut cols: Columns,
     }
     if count < len { voice.active = false }
     if count == 0 { return }
-    run_steps(program, program.plan.prelude, program.plan.steps.len(), count, mut cols, src, params, mut voice, left, right, none, none)?
+    run_rest(program, count, mut cols, src, params, mut voice, left, right, none, none)?
     let last = count - 1
     voice.age = cols.frame[F_AGE * BLOCK + last] + inv_sr
     voice.duration = cols.frame[F_DUR * BLOCK + last]
@@ -433,7 +685,7 @@ priv fn column_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_l
         let len = next - pos
         let src = Sources { sr: sr, bpm: bpm, controls: inst.controls, start: pos }
         if effect {
-            run_steps(inst.program, 0, inst.program.plan.steps.len(), len, mut inst.columns, src, inst.params, mut inst.main, left, right, side_left, side_right)?
+            run_rest(inst.program, len, mut inst.columns, src, inst.params, mut inst.main, left, right, side_left, side_right)?
             store_state(inst.program.plan, len, inst.columns.regs, mut inst.main)
             let l = inst.program.plan.left
             let r = inst.program.plan.right
@@ -463,14 +715,14 @@ priv fn column_block(mut inst: Instance, left: Vec<f64>, right: Vec<f64>, side_l
 
 @overflow(wrap)
 @inline(always)
-priv fn tap_delay(v: VoiceState, idx: u64, s: f64) -> f64 fails { Error } {
+priv fn tap_at(v: VoiceState, idx: u64, ptr: u64, s: f64) -> f64 fails { Error } {
     let max = v.delay_bufs[idx].len()
     if max == 0 { fail rt_err("delay line has zero length") }
     let max_f = max.to_f64()
     let samples = s
     if !(samples >= 0.0) { samples = 0.0 }
     if samples > max_f - 1.0 { samples = max_f - 1.0 }
-    let pos = v.delay_ptrs[idx].to_f64() - samples
+    let pos = ptr.to_f64() - samples
     if pos < 0.0 { pos = pos + max_f }
     if pos >= max_f || !(pos >= 0.0) { pos = 0.0 }
     let i0 = pos.to_u64()
@@ -523,7 +775,7 @@ priv fn pole_turn(x: f64, y: f64, frequency: f64, material: f64, sr: f64) -> Tur
 }
 
 @overflow(wrap)
-priv fn col_body(ins: Inst, args: Vec<u64>, len: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, mut voice: VoiceState, sr: f64) {
+priv fn col_body(ins: Inst, args: Vec<u64>, from: u64, to: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, mut voice: VoiceState, sr: f64) {
     uni[ins.d / BLOCK] = false
     let idx = ins.aux2
     let drive = args[ins.first]
@@ -533,33 +785,45 @@ priv fn col_body(ins: Inst, args: Vec<u64>, len: u64, mut regs: Vec<f64>, mut un
     let body_decay = args[ins.first + 4]
     let coupling_hz = args[ins.first + 5]
     let material = args[ins.first + 6]
-    let steady_source = uni[source_decay / BLOCK]
-    let steady_body = uni[body_decay / BLOCK]
-    let steady_coupling = uni[coupling_hz / BLOCK]
-    let source_radius = pole_radius(regs[source_decay], sr)
-    let body_radius = pole_radius(regs[body_decay], sr)
-    let coupling = turn_of(clampf(regs[coupling_hz] / sr, -0.25, 0.25))
+    let seen_source = regs[source_decay + from].to_bits()
+    let source_radius = pole_radius(regs[source_decay + from], sr)
+    let seen_body = regs[body_decay + from].to_bits()
+    let body_radius = pole_radius(regs[body_decay + from], sr)
+    let seen_coupling = regs[coupling_hz + from].to_bits()
+    let coupling = turn_of(clampf(regs[coupling_hz + from] / sr, -0.25, 0.25))
     let ptr = voice.delay_ptrs[idx]
     if ptr >= voice.delay_bufs[idx].len() { ptr = 0 }
-    for f in 0..len {
+    for f in from..to {
         let ax = ring_back(voice, idx, ptr, 4)
         let ay = ring_back(voice, idx, ptr, 3)
         let bx = ring_back(voice, idx, ptr, 2)
         let by = ring_back(voice, idx, ptr, 1)
         let kind = regs[material + f]
         let at = pole_turn(ax, ay, regs[source_hz + f], kind, sr)
-        let ar = if steady_source { source_radius } else { pole_radius(regs[source_decay + f], sr) }
-        let a_real = (ax * at.cos - ay * at.sin) * ar + regs[drive + f]
-        let a_imag = (ax * at.sin + ay * at.cos) * ar
+        let now_source = regs[source_decay + f]
+        if now_source.to_bits() != seen_source {
+            seen_source = now_source.to_bits()
+            source_radius = pole_radius(now_source, sr)
+        }
+        let a_real = (ax * at.cos - ay * at.sin) * source_radius + regs[drive + f]
+        let a_imag = (ax * at.sin + ay * at.cos) * source_radius
         let bt = pole_turn(bx, by, regs[body_hz + f], kind, sr)
-        let br = if steady_body { body_radius } else { pole_radius(regs[body_decay + f], sr) }
-        let b_real = (bx * bt.cos - by * bt.sin) * br + 0.0
-        let b_imag = (bx * bt.sin + by * bt.cos) * br
-        let link = if steady_coupling { coupling } else { turn_of(clampf(regs[coupling_hz + f] / sr, -0.25, 0.25)) }
-        let x1 = a_real * link.cos - b_real * link.sin
-        let x2 = a_real * link.sin + b_real * link.cos
-        let y1 = a_imag * link.cos - b_imag * link.sin
-        let y2 = a_imag * link.sin + b_imag * link.cos
+        let now_body = regs[body_decay + f]
+        if now_body.to_bits() != seen_body {
+            seen_body = now_body.to_bits()
+            body_radius = pole_radius(now_body, sr)
+        }
+        let b_real = (bx * bt.cos - by * bt.sin) * body_radius + 0.0
+        let b_imag = (bx * bt.sin + by * bt.cos) * body_radius
+        let now_coupling = regs[coupling_hz + f]
+        if now_coupling.to_bits() != seen_coupling {
+            seen_coupling = now_coupling.to_bits()
+            coupling = turn_of(clampf(now_coupling / sr, -0.25, 0.25))
+        }
+        let x1 = a_real * coupling.cos - b_real * coupling.sin
+        let x2 = a_real * coupling.sin + b_real * coupling.cos
+        let y1 = a_imag * coupling.cos - b_imag * coupling.sin
+        let y2 = a_imag * coupling.sin + b_imag * coupling.cos
         ring_put(mut voice, idx, mut ptr, x1)
         ring_put(mut voice, idx, mut ptr, y1)
         ring_put(mut voice, idx, mut ptr, x2)
@@ -581,7 +845,7 @@ priv fn ladder_norm(g: f64) -> f64 {
 }
 
 @overflow(wrap)
-priv fn col_ladder(ins: Inst, args: Vec<u64>, len: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, mut voice: VoiceState, sr: f64) {
+priv fn col_ladder(ins: Inst, args: Vec<u64>, from: u64, to: u64, mut regs: Vec<f64>, mut uni: Vec<bool>, mut voice: VoiceState, sr: f64) {
     uni[ins.d / BLOCK] = false
     let idx = ins.aux2
     let input = args[ins.first]
@@ -590,12 +854,12 @@ priv fn col_ladder(ins: Inst, args: Vec<u64>, len: u64, mut regs: Vec<f64>, mut 
     let drive = args[ins.first + 3]
     let ptr = voice.delay_ptrs[idx]
     if ptr >= voice.delay_bufs[idx].len() { ptr = 0 }
-    let seen_hz = regs[hz].to_bits()
-    let pole = ladder_pole(regs[hz], sr)
-    let seen_drive = regs[drive].to_bits()
-    let g = clampf(regs[drive], 0.0, 8.0)
+    let seen_hz = regs[hz + from].to_bits()
+    let pole = ladder_pole(regs[hz + from], sr)
+    let seen_drive = regs[drive + from].to_bits()
+    let g = clampf(regs[drive + from], 0.0, 8.0)
     let norm = ladder_norm(g)
-    for f in 0..len {
+    for f in from..to {
         let now_hz = regs[hz + f]
         if now_hz.to_bits() != seen_hz {
             seen_hz = now_hz.to_bits()

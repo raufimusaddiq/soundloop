@@ -60,19 +60,69 @@ priv fn js_round(x: f64) -> f64 {
     std.f64.floor(x + 0.5)
 }
 
-priv fn ms_to_frames(ms: f64, rate: u64) -> u64 {
-    let raw = js_round((ms * rate.to_f64()) / 1000.0)
-    if raw <= 0.0 { 0u64 } else { raw.to_u64() }
+priv fn js_max(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) { return std.f64.NAN }
+    if a > b { a } else { b }
 }
 
-priv fn ceil_div(a: u64, b: u64) -> u64 {
-    if a == 0u64 { 0u64 } else { (a - 1u64) / b + 1u64 }
+priv fn js_min(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) { return std.f64.NAN }
+    if a < b { a } else { b }
+}
+
+priv fn js_number_str(s: str) -> f64 {
+    let t: str = s.trim()
+    if t.len() == 0u64 { return 0.0 }
+    if t == "Infinity" || t == "+Infinity" { return std.f64.INFINITY }
+    if t == "-Infinity" { return std.f64.NEG_INFINITY }
+    if t == "NaN" { return std.f64.NAN }
+    try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => std.f64.NAN,
+    }
+}
+
+priv fn js_number(v: std.json.Value) -> f64 {
+    match v {
+        .Number { .. } => v.as_f64() ?? std.f64.NAN,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Null => 0.0,
+        .Str { value } => js_number_str(value),
+        .List { items } => if items.len() == 0u64 {
+            0.0
+        } else if items.len() == 1u64 {
+            js_number(items.get(0).clone())
+        } else {
+            std.f64.NAN
+        },
+        .Object { .. } => std.f64.NAN,
+    }
+}
+
+priv fn ms_to_frames_f(ms: f64, rate: u64) -> f64 {
+    let raw = js_round((ms * rate.to_f64()) / 1000.0)
+    js_max(0.0, raw)
+}
+
+priv fn tick_to_i64(tm: timing.Timing, tick: i64, sr: u64) -> i64 {
+    if tick < 0 || tick > timing.MAX_TICK.to_i64() { return -1i64 }
+    let frame: u64 = timing.frame_at(tm, tick.to_u64(), sr)
+    if frame > std.i64.MAX.to_u64() { std.i64.MAX } else { frame.to_i64() }
+}
+
+priv fn frame_to_i64(tm: timing.Timing, frame: i64, sr: u64) -> i64 {
+    if frame < 0 || frame.to_f64() > MAX_SAFE_INTEGER { return std.i64.MAX }
+    let tick: u64 = timing.tick_at(tm, frame.to_u64(), sr)
+    if tick > std.i64.MAX.to_u64() { std.i64.MAX } else { tick.to_i64() }
 }
 
 priv fn u_val(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
 
 priv fn f_val(x: f64) -> std.json.Value {
-    if std.f64.is_finite(x) && x == std.f64.floor(x) && x >= -MAX_SAFE_INTEGER && x <= MAX_SAFE_INTEGER {
+    if !std.f64.is_finite(x) {
+        .Null
+    } else if x == std.f64.floor(x) && x >= -MAX_SAFE_INTEGER && x <= MAX_SAFE_INTEGER {
         .Number { value: std.json.Number { text: num_text(x) } }
     } else {
         std.json.Value.from_f64(x)
@@ -392,8 +442,9 @@ priv fn track_audio_end(clips_list: std.json.Value, track_id: str, sr: u64, tm: 
     let empty_markers: Vec<clips.WarpMarker> = Vec.new()
     let clip_tmpl = clips.AudioClip { id: "", asset: "", anchor: clips.Anchor.Frame { frame: 0 } }
     let vec: Vec<clips.AudioClip> = Vec.filled(clips_list.len(), clip_tmpl)
-    for i in 0..clips_list.len() {
-        let c = clips_list.at(i) ?? .Null
+    let ci: u64 = 0u64
+    while ci < clips_list.len() {
+        let c = clips_list.at(ci) ?? .Null
         if !bool_field(c, "muted") {
             let asset = str_field(c, "asset") ?? ""
             match info_map.lookup(asset) {
@@ -420,7 +471,7 @@ priv fn track_audio_end(clips_list: std.json.Value, track_id: str, sr: u64, tm: 
         } else {
             Option.None
         }
-        vec[i] = clips.AudioClip {
+        vec[ci] = clips.AudioClip {
             id: str_field(c, "id") ?? "",
             asset: str_field(c, "asset") ?? "",
             anchor: anchor,
@@ -429,6 +480,7 @@ priv fn track_audio_end(clips_list: std.json.Value, track_id: str, sr: u64, tm: 
             warp: warp,
             muted: bool_field(c, "muted"),
         }
+        ci += 1u64
     }
     let end_i64: i64 = clips.audio_track_end(vec.view_of(), sr.to_i64(), |asset: str| -> Option<clips.AudioSourceInfo> {
         match info_map.lookup(asset) {
@@ -436,35 +488,36 @@ priv fn track_audio_end(clips_list: std.json.Value, track_id: str, sr: u64, tm: 
             .None => .None,
         }
     }, |tick: i64| -> i64 {
-        timing.frame_at(tm, tick.to_u64(), sr).to_i64()
+        tick_to_i64(tm, tick, sr)
     }, |frame: i64| -> i64 {
-        timing.tick_at(tm, frame.to_u64(), sr).to_i64()
+        frame_to_i64(tm, frame, sr)
     })?
     if end_i64 <= 0i64 { return .Ok(0u64) }
+    if end_i64.to_u64() > 9007199254740991u64 { return .Err("frame must be an integer in 0..9007199254740991") }
     .Ok(end_i64.to_u64())
 }
 
-priv fn frozen_end_tick(raw_track: std.json.Value, patterns: std.json.Value, pattern_index: Map<str, u64>, clamp_tick: u64, frozen_pattern: str) -> u64 {
-    let end_tick: u64 = 0u64
+priv fn frozen_end_tick_f(raw_track: std.json.Value, patterns: std.json.Value, pattern_index: Map<str, u64>, clamp_tick: f64, frozen_pattern: str) -> f64 {
+    let end_tick: f64 = 0.0
     let clips_list = key(raw_track, "clips")
     for ci in 0..clips_list.len() {
         let c = clips_list.at(ci) ?? .Null
         let pid = str_field(c, "pattern") ?? ""
         let pidx = match pattern_index.lookup(pid) { .Some(x) => x, .None => continue }
         let pat = patterns.at(pidx) ?? .Null
-        let plen = (opt_int_field(pat, "length") ?? 0i64).to_u64()
-        let at = (opt_int_field(c, "at") ?? 0i64).to_u64()
-        let repeats = (opt_int_field(c, "repeats") ?? 1i64).to_u64()
-        let start = at + (if repeats > 0u64 { repeats - 1u64 } else { 0u64 }) * plen
+        let plen: f64 = (opt_int_field(pat, "length") ?? 0i64).to_f64()
+        let at: f64 = (opt_int_field(c, "at") ?? 0i64).to_f64()
+        let repeats: f64 = (opt_int_field(c, "repeats") ?? 1i64).to_f64()
+        let start: f64 = at + (if repeats > 1.0 { repeats - 1.0 } else { 0.0 }) * plen
         let notes = key(pat, "notes")
         for ni in 0..notes.len() {
             let n = notes.at(ni) ?? .Null
-            let nat = (opt_int_field(n, "at") ?? 0i64).to_u64()
-            let ndur = (opt_int_field(n, "duration") ?? 0i64).to_u64()
-            let ne = nat + ndur
-            let effective = if pid == frozen_pattern { if ne < clamp_tick { ne } else { clamp_tick } } else { ne }
-            let cand = start + effective
-            if cand > end_tick { end_tick = cand }
+            let nat: f64 = (opt_int_field(n, "at") ?? 0i64).to_f64()
+            let ndur: f64 = (opt_int_field(n, "duration") ?? 0i64).to_f64()
+            let ne: f64 = nat + ndur
+            let effective: f64 = if pid == frozen_pattern { js_min(ne, clamp_tick) } else { ne }
+            let cand: f64 = start + effective
+            end_tick = js_max(end_tick, cand)
         }
     }
     end_tick
@@ -526,26 +579,29 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
         let name = str_field(et, "name") ?? ""
         let raw_track = raw_tracks.at(ti) ?? .Null
         let frozen = key(raw_track, "frozen")
-        let frozen_end: Option<u64> = match opt_int_field(frozen, "endTick") {
-            .Some(x) => if x >= 0i64 { .Some(x.to_u64()) } else { .None },
-            .None => .None,
-        }
         let frozen_pattern = str_field(frozen, "pattern") ?? ""
-        let baked_ms: f64 = num_field(frozen, "bakedTailMs") ?? 0.0
+        let has_frozen_end: bool = frozen.get_view("endTick").is_some()
+        let frozen_clamp: f64 = match frozen.get_view("endTick") {
+            .Some(v) => js_number(v.to_owned()),
+            .None => 0.0,
+        }
+        let baked_ms: f64 = match frozen.get_view("bakedTailMs") {
+            .Some(v) => js_number(v.to_owned()),
+            .None => 0.0,
+        }
         baked_tail.insert(id.clone(), baked_ms)
         let notes = key(et, "notes")
-        let end_tick: u64 = match frozen_end {
-            .Some(clamp_tick) => frozen_end_tick(raw_track, patterns, pattern_index, clamp_tick, frozen_pattern),
-            .None => {
-                let e: u64 = 0u64
-                for ni in 0..notes.len() {
-                    let n = notes.at(ni) ?? .Null
-                    let nat = (opt_int_field(n, "at") ?? 0i64).to_u64()
-                    let ndur = (opt_int_field(n, "duration") ?? 0i64).to_u64()
-                    if nat + ndur > e { e = nat + ndur }
-                }
-                e
-            },
+        let end_tick: f64 = if has_frozen_end {
+            frozen_end_tick_f(raw_track, patterns, pattern_index, frozen_clamp, frozen_pattern)
+        } else {
+            let e: f64 = 0.0
+            for ni in 0..notes.len() {
+                let n = notes.at(ni) ?? .Null
+                let nat: f64 = (opt_int_field(n, "at") ?? 0i64).to_f64()
+                let ndur: f64 = (opt_int_field(n, "duration") ?? 0i64).to_f64()
+                e = js_max(e, nat + ndur)
+            }
+            e
         }
         let clips_list = key(raw_track, "audioClips")
         let audio_count: u64 = {
@@ -556,12 +612,16 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
             cnt
         }
         let audio_end: u64 = track_audio_end(clips_list, id, sr, tm, audio_info)?
-        let track_end_tick: u64 = if audio_end > 0u64 {
-            let audio_tick = timing.tick_at(tm, audio_end, sr)
-            if audio_tick > end_tick { audio_tick } else { end_tick }
+        let audio_tick_f: f64 = if audio_end > 0u64 {
+            timing.tick_at(tm, audio_end, sr).to_f64()
         } else {
-            end_tick
+            0.0
         }
+        let track_end_f: f64 = js_max(end_tick, audio_tick_f)
+        if !std.f64.is_finite(track_end_f) || track_end_f != std.f64.floor(track_end_f) || track_end_f < 0.0 || track_end_f > timing.MAX_TICK.to_f64() {
+            return .Err("tick must be an integer in 0..268435455")
+        }
+        let track_end_tick: u64 = track_end_f.to_u64()
         end_ticks.insert(id.clone(), track_end_tick)
         let end_frame = timing.frame_at(tm, track_end_tick, sr)
         if end_frame > score_end { score_end = end_frame }
@@ -614,10 +674,10 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
         let baked = baked_tail.lookup(id) ?? 0.0
         let upstream = tails.lookup(id) ?? 0.0
         let implicit = implicit_tail.lookup(id) ?? 0.0
-        let extra = if baked > upstream + implicit { baked } else { upstream + implicit }
-        let total = (num_field(n, "tailMs") ?? 0.0) + extra
+        let extra: f64 = js_max(baked, upstream + implicit)
+        let total: f64 = (num_field(n, "tailMs") ?? 0.0) + extra
         tails.insert(id.clone(), total)
-        if total > tail_ms { tail_ms = total }
+        tail_ms = js_max(tail_ms, total)
         let id_end = end_ticks.lookup(id) ?? 0u64
         for ei in 0..edges.len() {
             let e = edges.at(ei) ?? .Null
@@ -626,49 +686,44 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
             if !bool_field(e, "active") { continue }
             let to = str_field(e, "to") ?? ""
             let prev = tails.lookup(to) ?? 0.0
-            if total > prev { tails.insert(to.clone(), total) }
+            tails.insert(to.clone(), js_max(prev, total))
             let to_end = end_ticks.lookup(to) ?? 0u64
             if id_end > to_end { end_ticks.insert(to.clone(), id_end) }
         }
     }
-    let tail_frames: u64 = ms_to_frames(tail_ms, sr)
+    let tail_frames_f: f64 = ms_to_frames_f(tail_ms, sr)
     let tap_idx: u64 = match node_index.lookup(args.tap) { .Some(x) => x, .None => return .Err("tap: missing node ${args.tap}") }
     let tap_node = nodes.at(tap_idx) ?? .Null
-    let latency_frames: u64 = ms_to_frames(num_field(tap_node, "pathMs") ?? 0.0, sr)
+    let latency_frames_f: f64 = ms_to_frames_f(num_field(tap_node, "pathMs") ?? 0.0, sr)
     let from_frame: u64 = args.from_frame ?? 0u64
-    let default_until: u64 = score_end + tail_frames
-    let mut_until: u64 = match args.until_frame {
-        .Some(x) => x,
-        .None => default_until,
+    let until_f: f64 = match args.until_frame {
+        .Some(x) => x.to_f64(),
+        .None => {
+            let u: f64 = score_end.to_f64() + tail_frames_f
+            if args.verify_tails { u + 2.0 * sr.to_f64() } else { u }
+        },
     }
-    match args.until_frame {
-        .None => if args.verify_tails { mut_until += 2u64 * sr },
-        .Some(_) => {},
+    if !std.f64.is_finite(until_f) || until_f != std.f64.floor(until_f) || until_f < 0.0 {
+        return .Err("untilFrame must be a non-negative integer, got ${num_text(until_f)}")
     }
-    let until_frame: u64 = mut_until
-    if from_frame > until_frame { return .Err("fromFrame ${from_frame} exceeds untilFrame ${until_frame}") }
-    if until_frame.to_f64() > DEFAULT_MAX_SECONDS * sr.to_f64() {
-        return .Err("untilFrame ${until_frame} exceeds the 7200s maxSeconds bound")
+    if from_frame.to_f64() > until_f { return .Err("fromFrame ${from_frame} exceeds untilFrame ${num_text(until_f)}") }
+    if until_f > DEFAULT_MAX_SECONDS * sr.to_f64() {
+        return .Err("untilFrame ${num_text(until_f)} exceeds the 7200s maxSeconds bound")
     }
-    let bounded_until: u64 = match args.max_seconds {
+    let bounded_f: f64 = match args.max_seconds {
         .Some(ms) => {
             let cap_f: f64 = std.f64.floor(from_frame.to_f64() + ms * sr.to_f64())
-            if cap_f < 0.0 {
-                0u64
-            } else {
-                let cap: u64 = cap_f.to_u64()
-                if cap < until_frame { cap } else { until_frame }
-            }
+            if cap_f < 0.0 { 0.0 } else { js_min(cap_f, until_f) }
         },
-        .None => until_frame,
+        .None => until_f,
     }
-    let until_frame: u64 = bounded_until
-    if from_frame > until_frame { return .Err("fromFrame ${from_frame} exceeds untilFrame ${until_frame}") }
+    if from_frame.to_f64() > bounded_f { return .Err("fromFrame ${from_frame} exceeds untilFrame ${num_text(bounded_f)}") }
+    let until_frame: u64 = bounded_f.to_u64()
     let frames: u64 = until_frame - from_frame
     if frames > MAX_OUTPUT_BYTES / 8u64 && !args.stream_output {
         return .Err("RENDER_MEMORY: output ${frames} frames exceeds the 512 MB stereo budget")
     }
-    let block_count: u64 = ceil_div(until_frame + latency_frames, BLOCK_FRAMES)
+    let block_count_f: f64 = std.f64.ceil((until_frame.to_f64() + latency_frames_f) / BLOCK_FRAMES.to_f64())
     let history_blocks: u64 = from_frame / BLOCK_FRAMES
     let tap_end_tick: u64 = end_ticks.lookup(args.tap) ?? 0u64
     let tap_tail_ms: f64 = tails.lookup(args.tap) ?? 0.0
@@ -684,7 +739,7 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
         if tap_v.is_str() { eo.push("tap", tap_v) }
         let gain_v = key(e, "gainDb")
         if gain_v.is_number() { eo.push("gainDb", gain_v) }
-        eo.push("alignmentFrames", u_val(ms_to_frames(num_field(e, "alignmentMs") ?? 0.0, sr)))
+        eo.push("alignmentFrames", f_val(ms_to_frames_f(num_field(e, "alignmentMs") ?? 0.0, sr)))
         eo.push("active", b_val(bool_field(e, "active")))
         edges_out.push(eo.finish())
     }
@@ -695,14 +750,14 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
     out.push("untilFrame", u_val(until_frame))
     out.push("frames", u_val(frames))
     out.push("blockFrames", u_val(BLOCK_FRAMES))
-    out.push("blockCount", u_val(block_count))
+    out.push("blockCount", f_val(block_count_f))
     out.push("historyBlocks", u_val(history_blocks))
     out.push("tap", s_val(args.tap))
     out.push("tapEndTick", u_val(tap_end_tick))
     out.push("tapTailMs", f_val(tap_tail_ms))
     out.push("scoreEndFrame", u_val(score_end))
-    out.push("tailFrames", u_val(tail_frames))
-    out.push("latencyFrames", u_val(latency_frames))
+    out.push("tailFrames", f_val(tail_frames_f))
+    out.push("latencyFrames", f_val(latency_frames_f))
     out.push("tracks", .List { items: move tracks_out })
     out.push("edges", .List { items: move edges_out })
     if with_warning && args.until_frame is .None {

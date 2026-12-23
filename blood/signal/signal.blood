@@ -68,11 +68,27 @@ pub fn text(params: std.json.Value, key: str, fallback: str) -> str {
 
 pub fn db(value: f64) -> f64 { std.f64.pow(10.0, value / 20.0) }
 
-pub fn first_invalid(block: Block) -> Option<u64> {
+@derive(Copy)
+pub struct ChannelFault {
+    pub frame: u64,
+    pub left: bool,
+}
+
+pub fn first_fault(block: Block) -> Option<ChannelFault> {
     for i in 0..frames(block) {
-        if !std.f32.is_finite(block.left[i]) || !std.f32.is_finite(block.right[i]) {
-            return .Some(i)
+        if !std.f32.is_finite(block.left[i]) {
+            return .Some(ChannelFault { frame: i, left: true })
+        }
+        if !std.f32.is_finite(block.right[i]) {
+            return .Some(ChannelFault { frame: i, left: false })
         }
     }
     .None
+}
+
+pub fn first_invalid(block: Block) -> Option<u64> {
+    match first_fault(block) {
+        .Some(f) => .Some(f.frame),
+        .None => .None,
+    }
 }

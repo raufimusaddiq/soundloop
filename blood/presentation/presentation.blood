@@ -15,6 +15,37 @@ priv fn section_bars(score: std.json.Value) -> Option<std.json.Value> {
     .Some(.List { items: items })
 }
 
+priv fn render_stems(home: str, dir: str, score: std.json.Value, max_seconds: Option<std.json.Value>) -> Result<Vec<packaging.Stem>, str> needs { std.sys.Fs } {
+    let inputs = renderinputs.collect(home, dir, score, 48000u64)?
+    let pa: std.json.ObjectBuilder = std.json.object()
+    match max_seconds {
+        .Some(v) => pa.push("maxSeconds", v),
+        .None => {},
+    }
+    let plan = planner.plan(score, pa.finish(), inputs)?
+    let frames: u64 = (plan.get("frames") ?? .Null).as_u64() ?? 0u64
+    let sample_rate: u64 = (plan.get("sampleRate") ?? .Null).as_u64() ?? 48000u64
+    let tracks = score.get("tracks") ?? .Null
+    if tracks.len() * frames * 8u64 > 1024u64 * 1024u64 * 1024u64 {
+        return .Err("dawproject: stems exceed 1 GiB; pass a smaller maxSeconds")
+    }
+    let ids: Vec<str> = Vec.with_capacity<str>(tracks.len())
+    for i in 0..tracks.len() { ids.push(text(tracks.at(i) ?? .Null, "id")) }
+    let room = renderer.retention(plan, inputs)?
+    let stems: Vec<packaging.Stem> = Vec.with_capacity<packaging.Stem>(ids.len())
+    let at = 0u64
+    while at < ids.len() {
+        let stop = std.num.min<u64>(ids.len(), at + room)
+        let batch = renderer.collect(score, plan, ids[at..stop], inputs)?
+        for k in 0..batch.len() {
+            let encoded = wav.encode(batch[k], "float32")?
+            stems.push(packaging.Stem { track_id: ids[at + k].clone(), wav: encoded, frames: frames, sample_rate: sample_rate })
+        }
+        at = stop
+    }
+    .Ok(stems)
+}
+
 pub fn sheet(home: str, args: std.json.Value, mut attachment: Vec<u8>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     attachment.clear()
     let session = text(args, "session")
@@ -53,7 +84,7 @@ pub fn dawproject(home: str, args: std.json.Value) -> Result<std.json.Value, str
     let session = text(args, "session")
     let head = store.head(home, session)?
     let revision = (args.get("revision") ?? .Null).as_str() ?? head
-    if !paths.valid_digest(revision) { return .Err("BAD_REVISION: Expected a revision") }
+    if !paths.valid_digest(revision) { return .Err("ERROR: Invalid revision digest") }
     let dir = paths.session_dir(std.path.join(home, "sessions"), session)?
     let score = store.read(home, session, revision)?
     let locks = score.get("packages") ?? std.json.Value.List { items: std.buf.new<std.json.Value>() }
@@ -63,6 +94,18 @@ pub fn dawproject(home: str, args: std.json.Value) -> Result<std.json.Value, str
         let notice = text(credits.at(i) ?? .Null, "attribution")
         if !notice.is_empty() { notices.push(notice) }
     }
+    let include_stems: bool = (args.get("includeStems") ?? .Null).as_bool() == .Some(true)
+    let max_seconds: Option<std.json.Value> = .None
+    match args.get_view("maxSeconds") {
+        .Some(v) => {
+            let owned: std.json.Value = v.to_owned()
+            if !(owned is .Number { .. }) {
+                return .Err("INVALID_ARGUMENT: Invalid argument maxSeconds")
+            }
+            if include_stems { max_seconds = .Some(owned) }
+        },
+        .None => {},
+    }
     let opts = std.json.object()
     opts.push("revision", .Str { value: revision.clone() })
     opts.push("title", args.get("title") ?? .Str { value: session })
@@ -70,7 +113,12 @@ pub fn dawproject(home: str, args: std.json.Value) -> Result<std.json.Value, str
     for key in ["artist", "includeStems"] {
         if args.get_view(key).is_some() { opts.push(key, args.get(key) ?? .Null) }
     }
-    let (bytes, summary) = packaging.export(score, opts.finish())?
+    let (bytes, summary) = if include_stems {
+        let stems = render_stems(home, dir.clone(), score, max_seconds)?
+        packaging.export_with_stems(score, opts.finish(), move stems)?
+    } else {
+        packaging.export(score, opts.finish())?
+    }
     let check = summary.get("verification") ?? .Null
     if (check.get("valid") ?? .Null).as_bool() != .Some(true) { return .Err("DAWPROJECT_INVALID: archive verification failed") }
     let artifact = libraries.publish(dir, bytes.view_of(), "dawproject")?

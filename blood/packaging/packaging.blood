@@ -2,6 +2,13 @@ namespace packaging
 
 priv struct Bad { msg: str }
 
+pub struct Stem {
+    pub track_id: str,
+    pub wav: Vec<u8>,
+    pub frames: u64,
+    pub sample_rate: u64,
+}
+
 priv const PPQ: u64 = 960
 priv const CONTROL_STEP: u64 = 60
 priv const MAX_TICK: u64 = 0x0fff_ffff
@@ -1039,7 +1046,34 @@ priv fn node_lanes_el(mut c: Ctx, ni: u64) -> Option<str> fails { Bad } {
     .Some(el("Lanes", la, kids))
 }
 
-priv fn validate_args(args: std.json.Value) fails { Bad } {
+priv fn stem_file_id(id: str) -> str {
+    let out: str = ""
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' {
+            out.push_byte(b)
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+priv fn node_name_of(c: Ctx, id: str) -> str {
+    for i in 0..c.nodes.len() {
+        if c.nodes[i].id == id { return c.nodes[i].name.clone() }
+    }
+    id.clone()
+}
+
+priv fn node_exists(c: Ctx, id: str) -> bool {
+    for i in 0..c.nodes.len() {
+        if c.nodes[i].id == id { return true }
+    }
+    false
+}
+
+priv fn validate_args(args: std.json.Value, allow_stems: bool) fails { Bad } {
     match args {
         .Null => {},
         .Object { keys, values } => {
@@ -1048,7 +1082,7 @@ priv fn validate_args(args: std.json.Value) fails { Bad } {
                 let k = keys[i].clone()
                 if k == "includeStems" {
                     match values[i].as_bool() {
-                        .Some(b) => if b {
+                        .Some(b) => if b && !allow_stems {
                             fail Bad { msg: "STEMS_UNSUPPORTED: includeStems requires rendered audio and is not supported by native dawproject export" }
                         },
                         .None => fail Bad { msg: "INVALID_ARGUMENT: includeStems must be a boolean" },
@@ -1073,14 +1107,14 @@ priv fn validate_args(args: std.json.Value) fails { Bad } {
 
 pub fn dawproject(sc: std.json.Value, args: std.json.Value) -> Result<Vec<u8>, str> {
     try {
-        .Ok(dawproject_bytes(sc, args)?)
+        .Ok(dawproject_bytes(sc, args, Vec.new<Stem>(), false)?)
     } catch {
         Bad { msg } => .Err(msg),
     }
 }
 
-priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fails { Bad } {
-    validate_args(args)?
+priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value, move stems: Vec<Stem>, allow_stems: bool) -> Vec<u8> fails { Bad } {
+    validate_args(args, allow_stems)?
     let _expanded = match score.expand(sc) {
         .Ok(v) => v,
         .Err(e) => fail Bad { msg: "INVALID_SCORE: ${e}" },
@@ -1090,6 +1124,25 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fa
         .Err(e) => fail Bad { msg: "INVALID_SCORE: ${e}" },
     }
     let c = parse_ctx(sc)?
+    let kept: Vec<Stem> = Vec.new()
+    for s in move stems {
+        if node_exists(c, s.track_id) {
+            kept.push(s)
+        }
+    }
+    let stem_names: Vec<str> = Vec.new()
+    let used_stem_names: Vec<str> = Vec.new()
+    for i in 0..kept.len() {
+        let base: str = "audio/${stem_file_id(kept[i].track_id)}"
+        let name: str = "${base}.wav"
+        let k: u64 = 2u64
+        while used_stem_names.contains(name.clone()) {
+            name = "${base}_${k}.wav"
+            k += 1u64
+        }
+        used_stem_names.push(name.clone())
+        stem_names.push(name)
+    }
     let mt = nid(mut c)
     c.master_track = mt
     let mc = nid(mut c)
@@ -1127,6 +1180,51 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fa
         if root_of(c, ni) {
             structure.push(track_el(mut c, ni))
         }
+    }
+
+    let stem_track_ids: Vec<str> = Vec.new()
+    let stem_channel_ids: Vec<str> = Vec.new()
+    for _ in 0..kept.len() {
+        let tid: str = nid(mut c)
+        let cid: str = nid(mut c)
+        stem_track_ids.push(tid)
+        stem_channel_ids.push(cid)
+    }
+    let stem_track_els: Vec<str> = Vec.new()
+    for i in 0..kept.len() {
+        let tid: str = kept[i].track_id.clone()
+        let ta: str = ""
+        attr(mut ta, "id", stem_track_ids[i].clone())
+        attr(mut ta, "name", "${node_name_of(c, tid)} (stem)")
+        attr_bool(mut ta, "loaded", true)
+        attr(mut ta, "contentType", "audio")
+        attr(mut ta, "comment", "Rendered post-fader Soundloop stem; mute it when driving the MIDI track with your own instrument.")
+        let ca: str = ""
+        attr(mut ca, "id", stem_channel_ids[i].clone())
+        attr(mut ca, "role", "regular")
+        attr_u64(mut ca, "audioChannels", 2u64)
+        attr(mut ca, "destination", c.master_channel)
+        attr_bool(mut ca, "solo", false)
+        let mk: str = ""
+        attr_bool(mut mk, "value", false)
+        let pk: str = ""
+        attr(mut pk, "unit", "normalized")
+        attr_u64(mut pk, "min", 0u64)
+        attr_u64(mut pk, "max", 1u64)
+        attr_num(mut pk, "value", 0.5)
+        let vk: str = ""
+        attr(mut vk, "unit", "linear")
+        attr_u64(mut vk, "min", 0u64)
+        attr_u64(mut vk, "max", 4u64)
+        attr_num(mut vk, "value", 1.0)
+        let ch_kids: Vec<str> = []
+        ch_kids.push(el("Mute", mk, []))
+        ch_kids.push(el("Pan", pk, []))
+        ch_kids.push(el("Volume", vk, []))
+        let ch_el = el("Channel", ca, ch_kids)
+        let tr_kids: Vec<str> = []
+        tr_kids.push(ch_el)
+        stem_track_els.push(el("Track", ta, tr_kids))
     }
 
     let master_kids: Vec<str> = []
@@ -1200,6 +1298,42 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fa
             .None => {},
         }
     }
+    let stem_lane_els: Vec<str> = []
+    for i in 0..kept.len() {
+        let frames: u64 = kept[i].frames
+        let rate: u64 = kept[i].sample_rate
+        match timing.validate_frame(frames) {
+            .Ok(_) => {},
+            .Err(e) => fail Bad { msg: e },
+        }
+        match timing.validate_rate(rate) {
+            .Ok(_) => {},
+            .Err(e) => fail Bad { msg: e },
+        }
+        let secs: f64 = frames.to_f64() / rate.to_f64()
+        let dur_ticks: u64 = timing.tick_at(tm, frames, rate)
+        let ca: str = ""
+        attr_num(mut ca, "time", 0.0)
+        attr_num(mut ca, "duration", beats(dur_ticks))
+        attr(mut ca, "contentTimeUnit", "seconds")
+        attr_num(mut ca, "playStart", 0.0)
+        attr(mut ca, "name", "${kept[i].track_id.clone()} stem")
+        let aa: str = ""
+        attr_u64(mut aa, "sampleRate", rate)
+        attr_u64(mut aa, "channels", 2u64)
+        attr_num(mut aa, "duration", secs)
+        let fa: str = ""
+        attr(mut fa, "path", stem_names[i].clone())
+        let audio_el = el("Audio", aa, [el("File", fa, [])])
+        let clip_el = el("Clip", ca, [audio_el])
+        let clips_a: str = ""
+        attr(mut clips_a, "id", nid(mut c))
+        let clips_el = el("Clips", clips_a, [clip_el])
+        let la: str = ""
+        attr(mut la, "track", stem_track_ids[i].clone())
+        attr(mut la, "id", nid(mut c))
+        stem_lane_els.push(el("Lanes", la, [clips_el]))
+    }
 
     let arr_kids: Vec<str> = []
     arr_kids.push(tempo_auto)
@@ -1212,7 +1346,10 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fa
     let la: str = ""
     attr(mut la, "timeUnit", "beats")
     attr(mut la, "id", nid(mut c))
-    arr_kids.push(el("Lanes", la, lane_els))
+    let all_lane_els: Vec<str> = []
+    for i in 0..lane_els.len() { all_lane_els.push(lane_els[i].clone()) }
+    for i in 0..stem_lane_els.len() { all_lane_els.push(stem_lane_els[i].clone()) }
+    arr_kids.push(el("Lanes", la, all_lane_els))
     let aa: str = ""
     attr(mut aa, "id", nid(mut c))
     let arrangement = el("Arrangement", aa, arr_kids)
@@ -1241,6 +1378,9 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fa
     let structure_kids: Vec<str> = []
     for i in 0..structure.len() {
         structure_kids.push(structure[i].clone())
+    }
+    for i in 0..stem_track_els.len() {
+        structure_kids.push(stem_track_els[i].clone())
     }
     structure_kids.push(master_el)
     proj_kids.push(el("Structure", "", structure_kids))
@@ -1278,6 +1418,17 @@ priv fn dawproject_bytes(sc: std.json.Value, args: std.json.Value) -> Vec<u8> fa
     let entries: Vec<nativezip.Entry> = []
     entries.push(nativezip.Entry { name: "metadata.xml", data: std.bytes.of_str(xml_doc(metadata)) })
     entries.push(nativezip.Entry { name: "project.xml", data: std.bytes.of_str(xml_doc(project)) })
+    let stem_order: Vec<u64> = Vec.new()
+    for i in 0..kept.len() { stem_order.push(i) }
+    stem_order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let na: str = stem_names[a].clone()
+        let nb: str = stem_names[b].clone()
+        if na < nb { std.Ordering.Less } else if na > nb { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    for k in 0..stem_order.len() {
+        let idx: u64 = stem_order[k]
+        entries.push(nativezip.Entry { name: stem_names[idx].clone(), data: kept[idx].wav.clone() })
+    }
     match nativezip.encode(entries) {
         .Ok(v) => v,
         .Err(e) => fail Bad { msg: "ZIP_ENCODE_FAILED: ${e}" },
@@ -1840,14 +1991,22 @@ priv fn verification_errors_text(v: std.json.Value) -> str {
 
 pub fn export(sc: std.json.Value, args: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> {
     try {
-        .Ok(export_checked(sc, args)?)
+        .Ok(export_checked(sc, args, Vec.new<Stem>(), false)?)
     } catch {
         Bad { msg } => .Err(msg),
     }
 }
 
-priv fn export_checked(sc: std.json.Value, args: std.json.Value) -> (Vec<u8>, std.json.Value) fails { Bad } {
-    let bytes: Vec<u8> = dawproject_bytes(sc, args)?
+pub fn export_with_stems(sc: std.json.Value, args: std.json.Value, move stems: Vec<Stem>) -> Result<(Vec<u8>, std.json.Value), str> {
+    try {
+        .Ok(export_checked(sc, args, move stems, true)?)
+    } catch {
+        Bad { msg } => .Err(msg),
+    }
+}
+
+priv fn export_checked(sc: std.json.Value, args: std.json.Value, move stems: Vec<Stem>, allow_stems: bool) -> (Vec<u8>, std.json.Value) fails { Bad } {
+    let bytes: Vec<u8> = dawproject_bytes(sc, args, stems, allow_stems)?
     let verification: std.json.Value = verify(bytes.view_of())
     let valid: bool = (verification.get("valid") ?? .Null).as_bool() ?? false
     if !valid {
@@ -1862,10 +2021,16 @@ priv fn export_checked(sc: std.json.Value, args: std.json.Value) -> (Vec<u8>, st
     let meter_points: u64 = timing.meter_segments(tm).len()
     let skipped: Vec<str> = skipped_lane_ids(sc)?
     let audio_clips: Vec<str> = audio_clip_track_ids(sc)?
-    let entry_names: [str; 2] = ["metadata.xml", "project.xml"]
     let entry_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for i in 0..2u64 {
-        entry_items.push(.Str { value: entry_names[i].clone() })
+    match verification.get("entries") ?? .Null {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                let nm: str = (item.get("name") ?? .Null).as_str() ?? ""
+                entry_items.push(.Str { value: nm })
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
     }
     let out = std.json.object()
     out.push("bytes", std.json.Value.from_u64(bytes.len()))
@@ -1877,7 +2042,7 @@ priv fn export_checked(sc: std.json.Value, args: std.json.Value) -> (Vec<u8>, st
     out.push("automationLanes", verification.get("points") ?? .Null)
     out.push("tempoPoints", std.json.Value.from_u64(tempo_points))
     out.push("meterPoints", std.json.Value.from_u64(meter_points))
-    out.push("stems", std.json.Value.from_u64(0u64))
+    out.push("stems", verification.get("stems") ?? std.json.Value.from_u64(0u64))
     out.push("skippedLanes", j_str_list(skipped))
     out.push("audioClipTracks", j_str_list(audio_clips))
     out.push("verification", verification)

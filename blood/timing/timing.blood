@@ -166,7 +166,16 @@ pub fn tick_at(t: Timing, frame: u64, rate: u64) -> u64 requires frame <= MAX_SA
             } else {
                 within / frames_per_tick(seg_bpm, rate_f)
             }
-            break seg.at_tick + std.f64.round(tau).to_u64()
+            let tau_r: f64 = std.f64.round(tau)
+            let rounded: u64 = if !std.f64.is_finite(tau_r) || tau_r <= 0.0 {
+                0u64
+            } else if tau_r >= 18446744073709551615.0 {
+                std.u64.MAX
+            } else {
+                tau_r.to_u64()
+            }
+            let total: u64 = if rounded > std.u64.MAX - seg.at_tick { std.u64.MAX } else { seg.at_tick + rounded }
+            break total
         }
         continue(i + 1, start_frames + full)
     }

@@ -2,6 +2,9 @@ namespace clips
 
 pub const PPQ: i64 = 960
 
+priv const MAX_TICK: i64 = 268435455
+priv const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
 @derive(Eq, Show, Copy)
 pub enum FadeCurve {
     Linear
@@ -113,7 +116,11 @@ pub struct AudioPlan {
 }
 
 priv fn round_ties_pos(x: f64) -> i64 {
-    std.f64.floor(x + 0.5).to_i64()
+    let r: f64 = std.f64.floor(x + 0.5)
+    if std.f64.is_nan(r) { return 0i64 }
+    if r >= 9223372036854775808.0 { return std.i64.MAX }
+    if r < -9223372036854775808.0 { return std.i64.MIN }
+    r.to_i64()
 }
 
 priv fn tick_of(anchor: Anchor) -> Option<i64> {
@@ -161,7 +168,10 @@ pub fn clip_span(
         return .Err("audio clip ${clip.id}: empty source range")
     }
     let start_frame: i64 = match clip.anchor {
-        .Tick { tick } => tick_to_frame(tick),
+        .Tick { tick } => {
+            if tick < 0 || tick > MAX_TICK { return .Err("tick must be an integer in 0..268435455") }
+            tick_to_frame(tick)
+        },
         .Frame { frame } => frame,
     }
     let in_len: i64 = src_to - src_from
@@ -169,10 +179,22 @@ pub fn clip_span(
     if clip.warp is .Some(w) && w.mode != WarpMode.None {
         if w.target_ticks is .Some(target) {
             let t0: i64 = match tick_of(clip.anchor) {
-                .Some(t) => t,
-                .None => frame_to_tick(start_frame),
+                .Some(t) => {
+                    if t < 0 || t > MAX_TICK { return .Err("tick must be an integer in 0..268435455") }
+                    t
+                },
+                .None => {
+                    if start_frame < 0 || start_frame.to_f64() > MAX_SAFE_INTEGER {
+                        return .Err("frame must be an integer in 0..9007199254740991")
+                    }
+                    frame_to_tick(start_frame)
+                },
             }
-            out_frames = tick_to_frame(t0 + target) - tick_to_frame(t0)
+            if t0 < 0 || t0 > MAX_TICK { return .Err("tick must be an integer in 0..268435455") }
+            if target > MAX_TICK || target < -MAX_TICK { return .Err("tick must be an integer in 0..268435455") }
+            let sum_t: i64 = t0 + target
+            if sum_t < 0 || sum_t > MAX_TICK { return .Err("tick must be an integer in 0..268435455") }
+            out_frames = tick_to_frame(sum_t) - tick_to_frame(t0)
             if out_frames < 1 {
                 return .Err("audio clip ${clip.id}: targetTicks covers no frames")
             }
@@ -194,12 +216,26 @@ pub fn clip_warp_map(
     frame_to_tick: |i64| -> i64,
     break_ticks: [i64],
 ) -> Option<Vec<Knot>> {
+    match clip_warp_map_checked(clip, sr, span, tick_to_frame, frame_to_tick, break_ticks) {
+        .Ok(v) => v,
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn clip_warp_map_checked(
+    clip: AudioClip,
+    sr: i64,
+    span: ClipSpan,
+    tick_to_frame: |i64| -> i64,
+    frame_to_tick: |i64| -> i64,
+    break_ticks: [i64],
+) -> Result<Option<Vec<Knot>>, str> {
     let w: WarpSpec = match clip.warp {
         .Some(spec) => spec,
-        .None => return Option.None,
+        .None => return .Ok(Option.None),
     }
     if w.mode == WarpMode.None {
-        return Option.None
+        return .Ok(Option.None)
     }
     let in_len: i64 = span.src_to - span.src_from
     let out_frames: i64 = span.out_frames
@@ -226,7 +262,12 @@ pub fn clip_warp_map(
         }
         let tick0: i64 = match tick_of(clip.anchor) {
             .Some(t) => t,
-            .None => frame_to_tick(span.start_frame),
+            .None => {
+                if span.start_frame < 0 || span.start_frame.to_f64() > MAX_SAFE_INTEGER {
+                    return .Err("frame must be an integer in 0..9007199254740991")
+                }
+                frame_to_tick(span.start_frame)
+            },
         }
         for k in 0u64..n {
             let m: WarpMarker = markers[idx[k]]
@@ -234,8 +275,13 @@ pub fn clip_warp_map(
             if src <= 0 || src >= in_len {
                 continue
             }
-            let beat_ticks: i64 = round_ties_pos(m.beat * PPQ.to_f64())
-            let dst: i64 = tick_to_frame(tick0 + beat_ticks) - span.start_frame
+            let beat_f: f64 = std.f64.floor((m.beat * PPQ.to_f64()) + 0.5)
+            let dst_f: f64 = tick0.to_f64() + beat_f
+            if !std.f64.is_finite(dst_f) || dst_f != std.f64.floor(dst_f) || dst_f < 0.0 || dst_f > MAX_TICK.to_f64() {
+                return .Err("tick must be an integer in 0..268435455")
+            }
+            let dst_tick: i64 = dst_f.to_i64()
+            let dst: i64 = tick_to_frame(dst_tick) - span.start_frame
             let last: u64 = knots.len() - 1u64
             let prev: Knot = knots[last]
             if src > prev.src && dst > prev.dst && dst < out_frames {
@@ -244,19 +290,25 @@ pub fn clip_warp_map(
         }
         knots.push(Knot { src: in_len, dst: out_frames })
         if knots.len() > 2u64 {
-            return Option.Some(knots)
+            return .Ok(Option.Some(knots))
         }
-        return Option.None
+        return .Ok(Option.None)
     }
     let target: i64 = match w.target_ticks {
         .Some(t) => t,
-        .None => return Option.None,
+        .None => return .Ok(Option.None),
     }
     let tick0: i64 = match tick_of(clip.anchor) {
         .Some(t) => t,
-        .None => frame_to_tick(span.start_frame),
+        .None => {
+            if span.start_frame < 0 || span.start_frame.to_f64() > MAX_SAFE_INTEGER {
+                return .Err("frame must be an integer in 0..9007199254740991")
+            }
+            frame_to_tick(span.start_frame)
+        },
     }
-    let tick1: i64 = tick0 + target
+    if target <= 0 { return .Ok(Option.None) }
+    let tick1: i64 = if tick0 > std.i64.MAX - target { std.i64.MAX } else if tick0 < std.i64.MIN + target { std.i64.MIN } else { tick0 + target }
     let ticks: Vec<i64> = Vec.new()
     for raw in break_ticks {
         if raw > tick0 && raw < tick1 {
@@ -274,6 +326,7 @@ pub fn clip_warp_map(
     let knots: Vec<Knot> = Vec.new()
     knots.push(Knot { src: 0, dst: 0 })
     for tick in deduped.view_of() {
+        if tick < 0 || tick > MAX_TICK { return .Err("tick must be an integer in 0..268435455") }
         let dst: i64 = tick_to_frame(tick) - span.start_frame
         let src: i64 = round_ties_pos((in_len.to_f64() * (tick - tick0).to_f64()) / target.to_f64())
         let last: u64 = knots.len() - 1u64
@@ -285,9 +338,9 @@ pub fn clip_warp_map(
     }
     knots.push(Knot { src: in_len, dst: out_frames })
     if knots.len() > 2u64 {
-        Option.Some(knots)
+        .Ok(Option.Some(knots))
     } else {
-        Option.None
+        .Ok(Option.None)
     }
 }
 
@@ -433,7 +486,11 @@ pub fn audio_track_end(
             continue
         }
         let span: ClipSpan = clip_span(c, sr, lookup(c.asset), tick_to_frame, frame_to_tick)?
-        let clip_end: i64 = span.start_frame + span.out_frames
+        let clip_end: i64 = if span.out_frames > 0 && span.start_frame > std.i64.MAX - span.out_frames {
+            std.i64.MAX
+        } else {
+            span.start_frame + span.out_frames
+        }
         if clip_end > end {
             end = clip_end
         }
@@ -462,7 +519,7 @@ pub fn plan_audio_track(
             .None => return .Err("Missing audio asset ${clip.asset} for clip ${clip.id} on track ${track_id}"),
         }
         let span: ClipSpan = clip_span(clip, sr, Option.Some(src), tick_to_frame, frame_to_tick)?
-        let wmap: Option<Vec<Knot>> = clip_warp_map(clip, sr, span, tick_to_frame, frame_to_tick, break_ticks)
+        let wmap: Option<Vec<Knot>> = clip_warp_map_checked(clip, sr, span, tick_to_frame, frame_to_tick, break_ticks)?
         let gain_db: f64 = clip.gain_db ?? 0.0
         let gain: f32 = std.f64.pow(10.0, gain_db / 20.0).to_f32()
         let curve: FadeCurve = clip.fade_curve ?? FadeCurve.EqualPower
@@ -470,14 +527,25 @@ pub fn plan_audio_track(
         let raw_fo: i64 = clip.fade_out_frames ?? 0
         let fi: i64 = if raw_fi < span.out_frames { raw_fi } else { span.out_frames }
         let fo: i64 = if raw_fo < span.out_frames { raw_fo } else { span.out_frames }
-        let start: i64 = span.start_frame + delay
+        let start: i64 = if delay > 0 && span.start_frame > std.i64.MAX - delay {
+            std.i64.MAX
+        } else if delay < 0 && span.start_frame < std.i64.MIN - delay {
+            std.i64.MIN
+        } else {
+            span.start_frame + delay
+        }
+        let end: i64 = if span.out_frames > 0 && start > std.i64.MAX - span.out_frames {
+            std.i64.MAX
+        } else {
+            start + span.out_frames
+        }
         placed.push(Placed {
             id: clip.id.clone(),
             asset: clip.asset.clone(),
             order,
             lane: clip.lane ?? 0,
             start,
-            end: start + span.out_frames,
+            end,
             gain,
             curve,
             fi,

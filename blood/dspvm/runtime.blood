@@ -266,8 +266,9 @@ priv fn resolve_tables(p: Program, bindings: std.json.Value) -> Program fails { 
                     frames_locked = false
                 },
                 .Object { .. } => {
-                    let data_node = jget(b, "data")
-                    let ref_node = jget(b, "ref")
+                    let nil: std.json.Value = .Null
+                    let data_node = jget(b, "data", nil)
+                    let ref_node = jget(b, "ref", nil)
                     let has_source: bool = false
                     match data_node {
                         .List { items } => {
@@ -306,7 +307,7 @@ priv fn resolve_tables(p: Program, bindings: std.json.Value) -> Program fails { 
                             fail inv_err("table \"${t.name}\" is not bound; pass device tables: { ${t.name}: \"<sha256>\" | \"builtin:<name>\" | [samples] }")
                         }
                     }
-                    let frames_node = jget(b, "frames")
+                    let frames_node = jget(b, "frames", nil)
                     if !frames_node.is_null() {
                         match json_number(frames_node) {
                             .Some(fv) => {
@@ -476,14 +477,11 @@ pub fn Instance.set_bpm(mut inst: Instance, bpm: f64) -> Result<(), Error> {
 }
 
 pub fn Instance.reset(mut inst: Instance) {
-    let program = inst.program.clone()
-    reset_voice(mut inst.main, program, 12345)
+    reset_voice(mut inst.main, inst.program, 12345)
     inst.controls = default_controls()
     for i in 0..inst.voices.len() {
-        let v = inst.voices[i].clone()
-        inst.voices[i] = v
         inst.voices[i].active = false
-        reset_voice(mut inst.voices[i], program, ((i + 1) * 2654435761) % 4294967296)
+        reset_voice(mut inst.voices[i], inst.program, ((i + 1) * 2654435761) % 4294967296)
     }
 }
 

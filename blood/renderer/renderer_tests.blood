@@ -902,3 +902,65 @@ test "native-dsl-total-memory-limit" {
     let err = render_err(score, plan_json(0, 256), "{}")
     assert err.contains("RENDER_MEMORY")
 }
+priv fn nf_track_score(expr: str) -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":480,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":57,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"syn\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"bad\",\"type\":\"dsl\",\"params\":{},\"source\":\"const state={i:0,bad:0}; function process(inL,inR,p,s,d,ctx){ s.i=s.i+1; if(s.i===1001) s.bad=1; if(s.bad!==0) return [${expr}]; return [inL,inR] }\"}],\"chains\":[{\"id\":\"ct\",\"owner\":\"t\",\"order\":[\"syn\",\"bad\"]}]}"
+}
+
+priv fn nf_fader_score() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":480,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":57,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"gainDb\":60,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"syn\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"boost\",\"type\":\"dsl\",\"params\":{},\"source\":\"function process(inL,inR,p,s,d,ctx){ return [1e38,1e38] }\"}],\"chains\":[{\"id\":\"ct\",\"owner\":\"t\",\"order\":[\"syn\",\"boost\"]}]}"
+}
+
+priv fn nf_contained(score: str, plan: str) -> (wav.Audio, Vec<NonFinite>) needs { std.test.Asserts } {
+    match render_contained(parse(score), parse(plan), renderinputs.empty()) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg(e); (wav.Audio { rate: 48000u64, channels: Vec.new<Vec<f32>>() }, Vec.new<NonFinite>()) },
+    }
+}
+
+test "native-renderer-nonfinite-abort-and-contain-channels-devices" {
+    let plan = plan_json(0, 1536)
+    let left = nf_track_score("Math.sqrt(-1),inR")
+    let right = nf_track_score("inL,Math.sqrt(-1)")
+    let both = nf_track_score("Math.sqrt(-1),Math.sqrt(-1)")
+    assert render_err(left.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 1000 on node t, device bad"
+    assert render_err(right.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite right sample at frame 1000 on node t, device bad"
+    assert render_err(both.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 1000 on node t, device bad"
+    let lp = nf_contained(left.clone(), plan)
+    assert lp.1.len() == 1u64
+    assert lp.1[0].node == "t" && lp.1[0].device == "bad" && lp.1[0].frame == 1000u64
+    for ch in 0..2u64 {
+        assert lp.0.channels[ch].len() == 1536u64
+        for i in 0..768u64 { assert std.f32.is_finite(lp.0.channels[ch][i]) }
+        for i in 768u64..1024u64 { assert lp.0.channels[ch][i] == 0.0f32 }
+        for i in 1024u64..1536u64 { assert std.f32.is_finite(lp.0.channels[ch][i]) }
+    }
+    let rp = nf_contained(right, plan)
+    assert rp.1.len() == 1u64 && rp.1[0].device == "bad" && rp.1[0].frame == 1000u64
+    let bp = nf_contained(both, plan)
+    assert bp.1.len() == 1u64 && bp.1[0].device == "bad" && bp.1[0].frame == 1000u64
+    let fader = nf_fader_score()
+    assert render_err(fader.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 0 on node t, device fader"
+    let fp = nf_contained(fader, plan)
+    assert fp.1.len() == 1u64 && fp.1[0].node == "t" && fp.1[0].device == "fader" && fp.1[0].frame == 0u64
+    let before = nf_contained(left.clone(), plan_json(2000, 3000))
+    assert before.1.len() == 1u64 && before.1[0].frame == 1000u64
+    assert render_err(left, plan_json(2000, 3000), "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 1000 on node t, device bad"
+}
+
+test "native-renderer-nonfinite-bus-return-and-several-devices" {
+    let plan = plan_json(0, 1536)
+    let bus = r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"duration":480,"pitch":57,"velocity":100}]}],"tracks":[{"id":"t","name":"T","output":"b","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"buses":[{"id":"b","name":"B","output":"premaster"}],"devices":[{"id":"syn","type":"stock.synth","params":{}},{"id":"bbad","type":"dsl","params":{},"source":"function process(inL,inR,p,s,d,ctx){ return [Math.sqrt(-1),Math.sqrt(-1)] }"}],"chains":[{"id":"ct","owner":"t","order":["syn"]},{"id":"cb","owner":"b","order":["bbad"]}]}"#
+    assert render_err(bus.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 0 on node b, device bbad"
+    let bp = nf_contained(bus, plan)
+    assert bp.1.len() == 1u64 && bp.1[0].node == "b" && bp.1[0].device == "bbad" && bp.1[0].frame == 0u64
+    let ret = r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"duration":480,"pitch":57,"velocity":100}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"returns":[{"id":"r","output":"premaster"}],"sends":[{"id":"s","from":"t","to":"r","gainDb":0,"tap":"postFader"}],"devices":[{"id":"syn","type":"stock.synth","params":{}},{"id":"rbad","type":"dsl","params":{},"source":"function process(inL,inR,p,s,d,ctx){ return [Math.sqrt(-1),Math.sqrt(-1)] }"}],"chains":[{"id":"ct","owner":"t","order":["syn"]},{"id":"cr","owner":"r","order":["rbad"]}]}"#
+    assert render_err(ret.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 0 on node r, device rbad"
+    let rp = nf_contained(ret, plan)
+    assert rp.1.len() == 1u64 && rp.1[0].node == "r" && rp.1[0].device == "rbad" && rp.1[0].frame == 0u64
+    let two = r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"duration":480,"pitch":57,"velocity":100}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}],"devices":[{"id":"syn","type":"stock.synth","params":{}},{"id":"bad","type":"dsl","params":{},"source":"const state={i:0,bad:0}; function process(inL,inR,p,s,d,ctx){ s.i=s.i+1; if(s.i===1001) s.bad=1; if(s.bad!==0) return [Math.sqrt(-1),Math.sqrt(-1)]; return [inL,inR] }"},{"id":"bad2","type":"dsl","params":{},"source":"const state={i:0,bad:0}; function process(inL,inR,p,s,d,ctx){ s.i=s.i+1; if(s.i===1001) s.bad=1; if(s.bad!==0) return [Math.sqrt(-1),Math.sqrt(-1)]; return [inL,inR] }"}],"chains":[{"id":"ct","owner":"t","order":["syn","bad","bad2"]}]}"#
+    assert render_err(two.clone(), plan, "{}") == "NON_FINITE_AUDIO: Non-finite left sample at frame 1000 on node t, device bad"
+    let tp = nf_contained(two, plan)
+    assert tp.1.len() == 2u64
+    assert tp.1[0].node == "t" && tp.1[0].device == "bad" && tp.1[0].frame == 1000u64
+    assert tp.1[1].node == "t" && tp.1[1].device == "bad2" && tp.1[1].frame == 1000u64
+}

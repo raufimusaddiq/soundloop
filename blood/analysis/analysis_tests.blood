@@ -493,8 +493,21 @@ test "native-compare-validation-errors" {
     let x = tone_vec(sr, 1000.0, 0.5, 1000, 0.0)
     let a = pair_audio(sr, x.clone())
     let b = pair_audio(sr, x.clone())
+    let mono = mono_audio(sr, x.clone())
     assert compare_err(a, pair_audio(44100, x.clone()), jparse("{}")) == "Comparison requires matching sample rates"
-    assert compare_err(a, mono_audio(sr, x.clone()), jparse("{}")) == "Comparison requires matching channel counts"
+    assert compare_err(a, mono, jparse("{}")) == "Comparison requires b to have at least as many channels as a (a has 2, b has 1): swap a and b, or give both files the same channel count"
+    let mixed = match compare(mono, b, jparse("{}")) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert boolean(mixed, "matched")
+    let mixed_delta = field(mixed, "delta")
+    assert num(mixed_delta, "truePeakDbtp") == 0.0
+    assert num(mixed_delta, "rmsDbfs") == 0.0
+    let mixed_env = field(mixed, "envelope")
+    assert list_len(field(mixed_env, "frames")) == 1u64
+    let mixed_unknown = field(mixed, "unknown")
+    assert list_len(mixed_unknown) == 3u64
     assert (compare_err(a, b, jparse("[]"))).contains("options must be an object")
     assert (compare_err(a, b, jparse("{\"match\":\"bad\"}"))).contains("match must be")
     assert (compare_err(a, b, jparse("{\"alignMs\":\"x\"}"))).contains("alignMs must be a finite number")

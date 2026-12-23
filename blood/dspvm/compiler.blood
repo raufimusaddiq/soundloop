@@ -237,32 +237,41 @@ priv fn mk_err(kind: ErrorKind, line: u64, col: u64, message: str) -> Error {
     Error { kind: kind, line: line, col: col, message: message.clone() }
 }
 
-priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
-    try { std.json.Value.get(v, key)? } catch { std.NotFound { .. } => std.json.Value.Null }
-}
-
-priv fn jat(v: std.json.Value, i: u64) -> std.json.Value {
-    try { std.json.Value.at(v, i)? } catch { std.NotFound { .. } => std.json.Value.Null }
-}
-
-priv fn jtype(v: std.json.Value) -> str {
-    match jget(v, "type") {
-        .Str { value } => value.clone(),
-        _ => "",
+priv fn jget(v: std.json.Value, key: str, none: std.json.Value) -> view std.json.Value from { v, none } {
+    match std.json.Value.get_view(v, key) {
+        .Some(found) => found,
+        .None => none,
     }
 }
 
+priv fn jat(v: std.json.Value, i: u64, none: std.json.Value) -> view std.json.Value from { v, none } {
+    match std.json.Value.at_view(v, i) {
+        .Some(found) => found,
+        .None => none,
+    }
+}
+
+priv fn jtype(v: std.json.Value) -> str {
+    jstr(v, "type")
+}
+
 priv fn jstr(v: std.json.Value, key: str) -> str {
-    match jget(v, key) {
-        .Str { value } => value.clone(),
-        _ => "",
+    match std.json.Value.get_view(v, key) {
+        .Some(found) => match found {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
     }
 }
 
 priv fn jbool(v: std.json.Value, key: str) -> bool {
-    match jget(v, key) {
-        .Bool { value } => value,
-        _ => false,
+    match std.json.Value.get_view(v, key) {
+        .Some(found) => match found {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
     }
 }
 
@@ -281,24 +290,16 @@ priv fn jlist_len(v: std.json.Value) -> u64 {
     }
 }
 
-priv fn jloc_line(v: std.json.Value) -> u64 {
-    let start = jget(jget(v, "loc"), "start")
-    match jget(start, "line") {
-        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() } catch { std.Malformed { .. } => 1 },
-        _ => 1,
-    }
-}
-
-priv fn jloc_col(v: std.json.Value) -> u64 {
-    let start = jget(jget(v, "loc"), "start")
-    match jget(start, "column") {
-        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() + 1 } catch { std.Malformed { .. } => 1 },
+priv fn jloc(v: std.json.Value, key: str, offset: u64) -> u64 {
+    let none: std.json.Value = .Null
+    match jget(jget(jget(v, "loc", none), "start", none), key, none) {
+        .Number { value } => try { std.num.parse_f64(value.text)?.to_u64() + offset } catch { std.Malformed { .. } => 1 },
         _ => 1,
     }
 }
 
 priv fn node_err(node: std.json.Value, kind: ErrorKind, message: str) -> Error {
-    mk_err(kind, jloc_line(node), jloc_col(node), message)
+    mk_err(kind, jloc(node, "line", 0), jloc(node, "column", 1), message)
 }
 
 priv fn ident_ok(s: str) -> bool {
@@ -322,18 +323,19 @@ priv fn find_str(xs: Vec<str>, key: str) -> bool {
     false
 }
 
-priv fn json_child_nodes(node: std.json.Value, mut out: Vec<std.json.Value>) {
+priv fn child_count(node: std.json.Value) -> u64 {
     match node {
-        .List { items } => {
-            for i in 0..items.len() { out.push(items.get(i).clone()) }
-        },
-        .Object { keys, values } => {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
-                if keys.get(i) != "loc" { out.push(values.get(i).clone()) }
-            }
-        },
-        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+        .List { items } => items.len(),
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => 0,
+    }
+}
+
+priv fn child_at(node: std.json.Value, i: u64, none: std.json.Value) -> view std.json.Value from { node, none } {
+    match node {
+        .List { .. } => jat(node, i, none),
+        .Object { keys, .. } => if keys.get(i) == "loc" { none } else { jget(node, keys.get(i), none) },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => none,
     }
 }
 
@@ -366,9 +368,10 @@ pub fn compile_ast(ast: std.json.Value) -> Result<Program, Error> {
 }
 
 priv fn const_num(node: std.json.Value) -> f64 fails { Error } {
+    let nil: std.json.Value = .Null
     let ty = jtype(node)
     if ty == "Literal" {
-        let v = jget(node, "value")
+        let v = jget(node, "value", nil)
         match v {
             .Number { .. } => {
                 let x = jnum(v)
@@ -383,13 +386,13 @@ priv fn const_num(node: std.json.Value) -> f64 fails { Error } {
     if ty == "UnaryExpression" {
         let op = jstr(node, "operator")
         if op != "-" && op != "+" { fail node_err(node, ErrorKind.Unsupported, "constant must be a finite number") }
-        let x = const_num(jget(node, "argument"))?
+        let x = const_num(jget(node, "argument", nil))?
         if op == "-" { return -x }
         return x
     }
     if ty == "BinaryExpression" {
-        let a = const_num(jget(node, "left"))?
-        let b = const_num(jget(node, "right"))?
+        let a = const_num(jget(node, "left", nil))?
+        let b = const_num(jget(node, "right", nil))?
         let op = jstr(node, "operator")
         if op == "+" { return a + b }
         if op == "-" { return a - b }
@@ -400,8 +403,8 @@ priv fn const_num(node: std.json.Value) -> f64 fails { Error } {
     }
     if ty == "MemberExpression" {
         if !jbool(node, "computed") {
-            let obj = jget(node, "object")
-            let prop = jget(node, "property")
+            let obj = jget(node, "object", nil)
+            let prop = jget(node, "property", nil)
             if jtype(obj) == "Identifier" && jstr(obj, "name") == "Math" && jtype(prop) == "Identifier" {
                 let name = jstr(prop, "name")
                 if name == "PI" { return 3.141592653589793 }
@@ -413,13 +416,14 @@ priv fn const_num(node: std.json.Value) -> f64 fails { Error } {
 }
 
 priv fn object_entries(node: std.json.Value, what: str) -> Vec<PropEntry> fails { Error } {
+    let nil: std.json.Value = .Null
     if jtype(node) != "ObjectExpression" {
         fail node_err(node, ErrorKind.Unsupported, "${what} must be an object literal")
     }
-    let props = jget(node, "properties")
+    let props = jget(node, "properties", nil)
     let out: Vec<PropEntry> = []
     for i in 0..jlist_len(props) {
-        let prop = jat(props, i)
+        let prop = jat(props, i, nil)
         if jtype(prop) != "Property" || jbool(prop, "computed") || jbool(prop, "method") || jbool(prop, "shorthand") {
             fail node_err(prop, ErrorKind.Unsupported, "${what} entries must be plain key: value pairs")
         }
@@ -427,7 +431,7 @@ priv fn object_entries(node: std.json.Value, what: str) -> Vec<PropEntry> fails 
         if kind != "" && kind != "init" {
             fail node_err(prop, ErrorKind.Unsupported, "${what} entries must be plain key: value pairs")
         }
-        let key_node = jget(prop, "key")
+        let key_node = jget(prop, "key", nil)
         let key: str = if jtype(key_node) == "Identifier" { jstr(key_node, "name") } else if jtype(key_node) == "Literal" { jstr(key_node, "value") } else { "" }
         if !ident_ok(key) {
             fail node_err(key_node, ErrorKind.Unsupported, "invalid key in ${what}")
@@ -437,12 +441,13 @@ priv fn object_entries(node: std.json.Value, what: str) -> Vec<PropEntry> fails 
                 fail node_err(key_node, ErrorKind.Unsupported, "duplicate key \"${key}\" in ${what}")
             }
         }
-        out.push(PropEntry { key: key, key_node: key_node, value: jget(prop, "value") })
+        out.push(PropEntry { key: key, key_node: key_node.to_owned(), value: jget(prop, "value", nil).to_owned() })
     }
     out
 }
 
 priv fn parse_params(node: std.json.Value) -> Vec<ParamSpec> fails { Error } {
+    let nil: std.json.Value = .Null
     let entries = object_entries(node, "params")?
     let out: Vec<ParamSpec> = []
     for i in 0..entries.len() {
@@ -461,7 +466,7 @@ priv fn parse_params(node: std.json.Value) -> Vec<ParamSpec> fails { Error } {
             else if f.key == "min" { has_min = true; minv = const_num(f.value)? }
             else if f.key == "max" { has_max = true; maxv = const_num(f.value)? }
             else if f.key == "unit" {
-                match jget(f.value, "value") {
+                match jget(f.value, "value", nil) {
                     .Str { value } => unit = value.clone(),
                     .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail node_err(f.value, ErrorKind.Unsupported, "param \"${f.key}\" unit must be a string"),
                 }
@@ -484,18 +489,19 @@ priv fn parse_params(node: std.json.Value) -> Vec<ParamSpec> fails { Error } {
 }
 
 priv fn parse_state(node: std.json.Value, mut state: Vec<StateSpec>, mut arrays: Vec<StateArray>) fails { Error } {
+    let nil: std.json.Value = .Null
     let entries = object_entries(node, "state")?
     for i in 0..entries.len() {
         let e = entries[i]
         if jtype(e.value) == "ArrayExpression" {
-            let elems = jget(e.value, "elements")
+            let elems = jget(e.value, "elements", nil)
             let n = jlist_len(elems)
             if n == 0 || n > 256 {
                 fail node_err(e.value, ErrorKind.Limit, "state.${e.key} needs 1..256 finite numeric entries")
             }
             let base = state.len()
             for k in 0..n {
-                let initial = const_num(jat(elems, k))?
+                let initial = const_num(jat(elems, k, nil))?
                 if !std.f64.is_finite(initial) {
                     fail node_err(e.value, ErrorKind.Unsupported, "state.${e.key} must be finite")
                 }
@@ -530,13 +536,14 @@ priv fn parse_delays(node: std.json.Value) -> Vec<DelaySpec> fails { Error } {
 }
 
 priv fn table_inline_data(elems: std.json.Value, table_name: str) -> Vec<f64> fails { Error } {
+    let nil: std.json.Value = .Null
     let n = jlist_len(elems)
     if n > MAX_INLINE_SAMPLES {
         fail node_err(elems, ErrorKind.Unsupported, "table \"${table_name}\" has ${n} literal samples, limit is ${MAX_INLINE_SAMPLES}")
     }
     let data: Vec<f64> = Vec.with_capacity<f64>(n)
     for k in 0..n {
-        let x = const_num(jat(elems, k))?
+        let x = const_num(jat(elems, k, nil))?
         if !std.f64.is_finite(x) { fail node_err(elems, ErrorKind.Unsupported, "table \"${table_name}\" samples must be finite") }
         data.push(x)
     }
@@ -544,7 +551,8 @@ priv fn table_inline_data(elems: std.json.Value, table_name: str) -> Vec<f64> fa
 }
 
 priv fn table_ref_from_value(table_name: str, node: std.json.Value, builtin_only: bool) -> TableRef fails { Error } {
-    match jget(node, "value") {
+    let nil: std.json.Value = .Null
+    match jget(node, "value", nil) {
         .Str { value } => {
             let text: str = if builtin_only && !value.contains(":") { "builtin:${value}" } else { value.clone() }
             match parse_table_ref_text(text) {
@@ -557,6 +565,7 @@ priv fn table_ref_from_value(table_name: str, node: std.json.Value, builtin_only
 }
 
 priv fn parse_tables(node: std.json.Value) -> Vec<TableSpec> fails { Error } {
+    let nil: std.json.Value = .Null
     let entries = object_entries(node, "tables")?
     let out: Vec<TableSpec> = []
     for i in 0..entries.len() {
@@ -564,9 +573,10 @@ priv fn parse_tables(node: std.json.Value) -> Vec<TableSpec> fails { Error } {
         let v = e.value
         let vty = jtype(v)
         if vty == "Literal" {
-            match jget(v, "value") {
+            match jget(v, "value", nil) {
                 .Str { value } => {
-                    match parse_table_ref_text(value) {
+                    let text = value.clone()
+                    match parse_table_ref_text(text) {
                         .Some(r) => {
                             if r.kind == TableKind.Builtin {
                                 let data = build_builtin_data(r.builtin_name)
@@ -582,7 +592,7 @@ priv fn parse_tables(node: std.json.Value) -> Vec<TableSpec> fails { Error } {
                 .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail node_err(v, ErrorKind.Unsupported, "table \"${e.key}\" must be a reference string, a number array or an object"),
             }
         } else if vty == "ArrayExpression" {
-            let data = table_inline_data(jget(v, "elements"), e.key)?
+            let data = table_inline_data(jget(v, "elements", nil), e.key)?
             let n = data.len()
             check_table_shape(e.key, n, 1)?
             out.push(TableSpec { name: e.key.clone(), frames: 1, length: n, data: data, kind: TableKind.Inline, ref_text: "" })
@@ -616,7 +626,7 @@ priv fn parse_tables(node: std.json.Value) -> Vec<TableSpec> fails { Error } {
                     if jtype(f.value) != "ArrayExpression" {
                         fail node_err(f.value, ErrorKind.Unsupported, "table \"${e.key}\" data must be an array of numbers")
                     }
-                    data = table_inline_data(jget(f.value, "elements"), e.key)?
+                    data = table_inline_data(jget(f.value, "elements", nil), e.key)?
                     kind = TableKind.Inline
                 } else if f.key == "frames" {
                     let fv = const_num(f.value)?
@@ -652,6 +662,7 @@ priv fn parse_tables(node: std.json.Value) -> Vec<TableSpec> fails { Error } {
 }
 
 priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
+    let nil: std.json.Value = .Null
     if jtype(ast) != "Program" {
         fail mk_err(ErrorKind.Invalid, 1, 1, "expected dsp.parse Program AST")
     }
@@ -672,18 +683,18 @@ priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
     let process_node: std.json.Value = .Null
     let voice_params: Vec<str> = []
     let process_params: Vec<str> = []
-    let body = jget(ast, "body")
+    let body = jget(ast, "body", nil)
     for i in 0..jlist_len(body) {
-        let st = jat(body, i)
+        let st = jat(body, i, nil)
         let ty = jtype(st)
         if ty == "VariableDeclaration" {
             if jstr(st, "kind") != "const" {
                 fail node_err(st, ErrorKind.Unsupported, "top-level declarations must use const (params, state, delays, tables, polyphony)")
             }
-            let decls = jget(st, "declarations")
+            let decls = jget(st, "declarations", nil)
             for di in 0..jlist_len(decls) {
-                let d = jat(decls, di)
-                let id = jget(d, "id")
+                let d = jat(decls, di, nil)
+                let id = jget(d, "id", nil)
                 if jtype(id) != "Identifier" {
                     fail node_err(d, ErrorKind.Unsupported, "top-level declaration must bind a name")
                 }
@@ -692,7 +703,7 @@ priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
                     fail node_err(id, ErrorKind.Unsupported, "duplicate top-level declaration \"${name}\"")
                 }
                 top_names.push(name.clone())
-                let init = jget(d, "init")
+                let init = jget(d, "init", nil)
                 if jtype(init) == "" {
                     fail node_err(d, ErrorKind.Unsupported, "top-level const \"${name}\" needs a value")
                 }
@@ -728,7 +739,7 @@ priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
             if jbool(st, "async") || jbool(st, "generator") {
                 fail node_err(st, ErrorKind.Unsupported, "async/generator functions are not allowed in DSP code")
             }
-            let id = jget(st, "id")
+            let id = jget(st, "id", nil)
             if jtype(id) != "Identifier" {
                 fail node_err(st, ErrorKind.Unsupported, "function name must be an identifier")
             }
@@ -736,10 +747,10 @@ priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
             if !ident_ok(name) {
                 fail node_err(id, ErrorKind.Unsupported, "invalid function name \"${name}\"")
             }
-            let pnodes = jget(st, "params")
+            let pnodes = jget(st, "params", nil)
             let pnames: Vec<str> = []
             for pi in 0..jlist_len(pnodes) {
-                let pn = jat(pnodes, pi)
+                let pn = jat(pnodes, pi, nil)
                 if jtype(pn) != "Identifier" {
                     fail node_err(pn, ErrorKind.Unsupported, "function parameters must be plain identifiers")
                 }
@@ -752,11 +763,11 @@ priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
                 }
                 if name == "voice" {
                     if jtype(voice_node) != "" { fail node_err(id, ErrorKind.Unsupported, "voice defined twice") }
-                    voice_node = st.clone()
+                    voice_node = st.to_owned()
                     voice_params = pnames
                 } else {
                     if jtype(process_node) != "" { fail node_err(id, ErrorKind.Unsupported, "process defined twice") }
-                    process_node = st.clone()
+                    process_node = st.to_owned()
                     process_params = pnames
                 }
                 for hi in 0..fns.len() {
@@ -774,11 +785,11 @@ priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
                 if is_reserved_fn(name) {
                     fail node_err(id, ErrorKind.Unsupported, "\"${name}\" is reserved and cannot be a helper function")
                 }
-                let fbody = jget(st, "body")
+                let fbody = jget(st, "body", nil)
                 if jtype(fbody) != "BlockStatement" {
                     fail node_err(st, ErrorKind.Unsupported, "function body must be a block")
                 }
-                fns.push(FnDecl { name: name, params: pnames, body: fbody, is_entry: false })
+                fns.push(FnDecl { name: name, params: pnames, body: fbody.to_owned(), is_entry: false })
             }
         } else if ty == "EmptyStatement" {
         } else {
@@ -797,27 +808,27 @@ priv fn compile_ast_inner(ast: std.json.Value) -> Program fails { Error } {
     let entry_params = if is_instrument { voice_params } else { process_params }
     let entry_node = if is_instrument { voice_node } else { process_node }
     link_model_helpers(ast, mut fns, top_names)
-    fns.push(FnDecl { name: entry_name.clone(), params: entry_params, body: jget(entry_node, "body"), is_entry: true })
+    fns.push(FnDecl { name: entry_name.clone(), params: entry_params, body: jget(entry_node, "body", nil).to_owned(), is_entry: true })
     check_call_graph(fns)?
     let per_frame_ops = compute_per_frame_ops(fns, mode, polyphony, state.len(), delays)?
     let spawn_ops = voice_spawn_ops(polyphony, state.len(), delays, is_instrument)
     let memory_bytes = compute_memory_bytes(is_instrument, polyphony, params.len(), state.len(), delays, tables)?
-    let stereo_voice = is_instrument && has_array_return(jget(entry_node, "body"))
+    let stereo_voice = is_instrument && has_array_return(jget(entry_node, "body", nil))
     validate_returns(entry_node, is_instrument)?
     let functions: Vec<FunctionIr> = []
     let helper_count = fns.len() - 1
     let code_ops: u64 = 0
+    let signatures = helper_signatures(fns)
     for fi in 0..fns.len() {
-        let f = fns[fi].clone()
-        let is_entry = f.is_entry
-        let ir = compile_function(f, is_entry, mode, helpers_only(fns), params, state, arrays, delays, tables)?
+        let is_entry = fns[fi].is_entry
+        let ir = compile_function(fns[fi], is_entry, mode, signatures, params, state, arrays, delays, tables)?
         code_ops += ir.code.len()
         functions.push(ir)
     }
     if code_ops > MAX_CODE_OPS {
         fail mk_err(ErrorKind.Limit, 1, 1, "DSP code expands past the ${MAX_CODE_OPS}-operation compile limit")
     }
-    let plan = build_plan(functions, helper_count, mode, state.len(), tables.len(), delays)
+    let plan = build_plan(functions, helper_count, mode, state.len(), tables.len(), delays, params)
     Program {
         plan: plan,
         mode: mode,
@@ -853,34 +864,36 @@ priv fn is_reserved_fn(name: str) -> bool {
 }
 
 priv fn program_calls_name(node: std.json.Value, name: str) -> bool {
+    let nil: std.json.Value = .Null
     if jtype(node) == "CallExpression" {
-        let callee = jget(node, "callee")
+        let callee = jget(node, "callee", nil)
         if jtype(callee) == "Identifier" && jstr(callee, "name") == name { return true }
     }
-    let kids: Vec<std.json.Value> = []
-    json_child_nodes(node, mut kids)
-    for i in 0..kids.len() {
-        if program_calls_name(kids[i].clone(), name) { return true }
+    let absent: std.json.Value = .Null
+    for i in 0..child_count(node) {
+        let k = child_at(node, i, absent)
+        if program_calls_name(k, name) { return true }
     }
     false
 }
 
 priv fn link_model_helpers(ast: std.json.Value, mut fns: Vec<FnDecl>, top_names: Vec<str>) {
+    let nil: std.json.Value = .Null
     match dsp.parse(MODEL_LIBRARY_SOURCE) {
         .Ok(lib) => {
-            let body = jget(lib, "body")
+            let body = jget(lib, "body", nil)
             for i in 0..jlist_len(body) {
-                let st = jat(body, i)
+                let st = jat(body, i, nil)
                 if jtype(st) == "FunctionDeclaration" {
-                    let id = jget(st, "id")
+                    let id = jget(st, "id", nil)
                     let name = jstr(id, "name")
                     if !find_str(top_names, name) && !find_str_helper(fns, name) && program_calls_name(ast, name) {
-                        let pnodes = jget(st, "params")
+                        let pnodes = jget(st, "params", nil)
                         let pnames: Vec<str> = []
                         for pi in 0..jlist_len(pnodes) {
-                            pnames.push(jstr(jat(pnodes, pi), "name"))
+                            pnames.push(jstr(jat(pnodes, pi, nil), "name"))
                         }
-                        fns.push(FnDecl { name: name.clone(), params: pnames, body: jget(st, "body"), is_entry: false })
+                        fns.push(FnDecl { name: name.clone(), params: pnames, body: jget(st, "body", nil).to_owned(), is_entry: false })
                     }
                 }
             }
@@ -888,6 +901,16 @@ priv fn link_model_helpers(ast: std.json.Value, mut fns: Vec<FnDecl>, top_names:
         .Err(_) => {},
     }
 }
+priv fn helper_signatures(fns: Vec<FnDecl>) -> Vec<FnDecl> {
+    let out: Vec<FnDecl> = []
+    for i in 0..fns.len() {
+        if !fns[i].is_entry {
+            out.push(FnDecl { name: fns[i].name.clone(), params: fns[i].params.clone(), body: std.json.Value.Null, is_entry: false })
+        }
+    }
+    out
+}
+
 priv fn helpers_only(fns: Vec<FnDecl>) -> Vec<FnDecl> {
     let out: Vec<FnDecl> = []
     for i in 0..fns.len() {
@@ -909,8 +932,9 @@ priv fn helper_index(fns: Vec<FnDecl>, name: str) -> Option<u64> {
 }
 
 priv fn gather_helper_calls(node: std.json.Value, fns: Vec<FnDecl>, mut out: Vec<u64>) {
+    let nil: std.json.Value = .Null
     if jtype(node) == "CallExpression" {
-        let callee = jget(node, "callee")
+        let callee = jget(node, "callee", nil)
         if jtype(callee) == "Identifier" {
             match helper_index(fns, jstr(callee, "name")) {
                 .Some(idx) => out.push(idx),
@@ -918,9 +942,8 @@ priv fn gather_helper_calls(node: std.json.Value, fns: Vec<FnDecl>, mut out: Vec
             }
         }
     }
-    let kids: Vec<std.json.Value> = []
-    json_child_nodes(node, mut kids)
-    for i in 0..kids.len() { gather_helper_calls(kids[i].clone(), fns, mut out) }
+    let absent: std.json.Value = .Null
+    for i in 0..child_count(node) { gather_helper_calls(child_at(node, i, absent), fns, mut out) }
 }
 
 priv fn visit_call_graph(edges: Vec<Vec<u64>>, names: Vec<str>, mut color: Vec<u64>, node: u64) fails { Error } {
@@ -944,7 +967,7 @@ priv fn check_call_graph(fns: Vec<FnDecl>) fails { Error } {
     for i in 0..helpers.len() {
         names.push(helpers[i].name.clone())
         let calls: Vec<u64> = []
-        gather_helper_calls(helpers[i].body.clone(), helpers, mut calls)
+        gather_helper_calls(helpers[i].body, helpers, mut calls)
         edges.push(calls)
     }
     let color: Vec<u64> = []
@@ -983,15 +1006,16 @@ priv fn memo_set(mut memo: Vec<(str, u64)>, key: str, value: u64) {
 }
 
 priv fn work_of(node: std.json.Value, helpers: Vec<FnDecl>, mut memo: Vec<(str, u64)>) -> u64 fails { Error } {
+    let nil: std.json.Value = .Null
     let ty = jtype(node)
     if ty == "" { return 0 }
     if ty == "ForStatement" {
         let info = normalize_loop(node)?
-        return 1 + info.count * work_of(jget(node, "body"), helpers, mut memo)?
+        return 1 + info.count * work_of(jget(node, "body", nil), helpers, mut memo)?
     }
     if ty == "CallExpression" {
         let n: u64 = 1
-        let callee = jget(node, "callee")
+        let callee = jget(node, "callee", nil)
         if jtype(callee) == "Identifier" {
             let name = jstr(callee, "name")
             match helper_index(helpers, name) {
@@ -1009,24 +1033,23 @@ priv fn work_of(node: std.json.Value, helpers: Vec<FnDecl>, mut memo: Vec<(str, 
                 .None => { n += model_op_cost(name) },
             }
         }
-        let args = jget(node, "arguments")
+        let args = jget(node, "arguments", nil)
         for i in 0..jlist_len(args) {
-            n += work_of(jat(args, i), helpers, mut memo)?
+            n += work_of(jat(args, i, nil), helpers, mut memo)?
         }
         return n
     }
     if ty == "MemberExpression" {
         if jbool(node, "computed") {
-            return 16 + work_of(jget(node, "property"), helpers, mut memo)?
+            return 16 + work_of(jget(node, "property", nil), helpers, mut memo)?
         }
         return 1
     }
     if ty == "Identifier" || ty == "Literal" || ty == "ThisExpression" { return 1 }
     let n: u64 = 1
-    let kids: Vec<std.json.Value> = []
-    json_child_nodes(node, mut kids)
-    for i in 0..kids.len() {
-        let k = kids[i].clone()
+    let absent: std.json.Value = .Null
+    for i in 0..child_count(node) {
+        let k = child_at(node, i, absent)
         if jtype(k) != "" {
             n += work_of(k, helpers, mut memo)?
         }
@@ -1036,9 +1059,8 @@ priv fn work_of(node: std.json.Value, helpers: Vec<FnDecl>, mut memo: Vec<(str, 
 
 priv fn compute_per_frame_ops(fns: Vec<FnDecl>, mode: Mode, polyphony: u64, state_count: u64, delays: Vec<DelaySpec>) -> u64 fails { Error } {
     let helpers = helpers_only(fns)
-    let entry_fn = fns[fns.len() - 1].clone()
     let memo: Vec<(str, u64)> = []
-    let body_ops = work_of(entry_fn.body, helpers, mut memo)?
+    let body_ops = work_of(fns[fns.len() - 1].body, helpers, mut memo)?
     let per_frame: u64 = if mode == .Instrument {
         body_ops * polyphony + polyphony * 50 + 8
     } else {
@@ -1092,43 +1114,46 @@ priv fn compute_memory_bytes(is_instrument: bool, polyphony: u64, param_count: u
 }
 
 priv fn has_array_return(node: std.json.Value) -> bool {
-    if jtype(node) == "ReturnStatement" && jtype(jget(node, "argument")) == "ArrayExpression" { return true }
-    let kids: Vec<std.json.Value> = []
-    json_child_nodes(node, mut kids)
-    for i in 0..kids.len() {
-        if has_array_return(kids[i].clone()) { return true }
+    let nil: std.json.Value = .Null
+    if jtype(node) == "ReturnStatement" && jtype(jget(node, "argument", nil)) == "ArrayExpression" { return true }
+    let absent: std.json.Value = .Null
+    for i in 0..child_count(node) {
+        let k = child_at(node, i, absent)
+        if has_array_return(k) { return true }
     }
     false
 }
 
 priv fn missing_return(node: std.json.Value) -> bool {
+    let nil: std.json.Value = .Null
     let ty = jtype(node)
     if ty == "ReturnStatement" { return false }
     if ty == "BlockStatement" {
-        let body = jget(node, "body")
+        let body = jget(node, "body", nil)
         let n = jlist_len(body)
         if n == 0 { return true }
         for i in 0..n {
-            if !missing_return(jat(body, i)) { return false }
+            if !missing_return(jat(body, i, nil)) { return false }
         }
         return true
     }
     if ty == "IfStatement" {
-        let alt = jget(node, "alternate")
+        let alt = jget(node, "alternate", nil)
         if jtype(alt) == "" { return true }
-        return missing_return(jget(node, "consequent")) || missing_return(alt)
+        return missing_return(jget(node, "consequent", nil)) || missing_return(alt)
     }
     if ty == "ForStatement" {
         let has_iters: bool = false
         try { let info = normalize_loop(node)?; has_iters = info.count > 0 } catch { Error { .. } => has_iters = false }
-        if has_iters { return missing_return(jget(node, "body")) }
+        if has_iters { return missing_return(jget(node, "body", nil)) }
         return true
     }
     true
 }
 
 priv fn validate_returns(entry: std.json.Value, is_instrument: bool) fails { Error } {
-    let body = jget(entry, "body")
+    let nil: std.json.Value = .Null
+    let body = jget(entry, "body", nil)
     if missing_return(body) {
         let msg = if is_instrument { "voice() must return a number or [outL, outR] on every control path" } else { "process() must return [outL, outR] on every control path" }
         fail node_err(entry, ErrorKind.Unsupported, msg)

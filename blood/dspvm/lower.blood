@@ -40,6 +40,10 @@ priv enum Cop {
     Read,
     Write,
     Model,
+    Index,
+    Pick,
+    Tap,
+    Put,
 }
 
 priv const NONE: u64 = 18446744073709551615
@@ -174,6 +178,10 @@ priv fn cop_index(op: Cop) -> u64 {
         .Read => 35,
         .Write => 36,
         .Model => 37,
+        .Index => 38,
+        .Pick => 39,
+        .Tap => 40,
+        .Put => 41,
     }
 }
 
@@ -201,7 +209,7 @@ priv fn pure_value(op: Cop, aux: u64, x: f64, y: f64, z: f64) -> f64 {
         .Saw => osc_apply(BUILTIN_SAW, x, y),
         .Square => osc_apply(BUILTIN_SQUARE, x, y),
         .Tri => osc_apply(BUILTIN_TRI, x, y),
-        .Const | .Param | .Voice | .Ctx | .InL | .InR | .Prev | .Table | .Table2 | .Noise | .White | .Pink | .Adsr | .ExpAdsr | .Read | .Write | .Model => 0.0,
+        .Const | .Param | .Voice | .Ctx | .InL | .InR | .Prev | .Table | .Table2 | .Noise | .White | .Pink | .Adsr | .ExpAdsr | .Read | .Write | .Model | .Index | .Pick | .Tap | .Put => 0.0,
     }
 }
 
@@ -388,6 +396,21 @@ priv fn state_slot(g: Graph, f: Flow, base: u64, len: u64, index: u64) -> u64 fa
     i
 }
 
+priv const MAX_PICK: u64 = 64
+
+priv fn g_check_index(mut g: Graph, base: u64, len: u64, index: u64, guard: u64, states: u64) fails { Error } {
+    if len == 0 || len > MAX_PICK || base + len > states { fail refuse() }
+    let a: [u64; 1] = [index]
+    let _ = g_emit(mut g, Cop.Index, len, 0, 0.0, a[0..1], guard)?
+}
+
+priv fn g_pick(mut g: Graph, f: Flow, base: u64, len: u64, index: u64, guard: u64) -> u64 fails { Error } {
+    g_check_index(mut g, base, len, index, guard, f.state.len())?
+    let args: Vec<u64> = [index]
+    for k in 0..len { args.push(f.state[base + k]) }
+    g_emit(mut g, Cop.Pick, len, 0, 0.0, args.view_of(), NONE)?
+}
+
 priv fn add_edge(mut g: Graph, mut pending: Vec<Edge>, at: u64, flow: Flow) fails { Error } {
     for i in 0..pending.len() {
         if pending[i].at == at {
@@ -481,14 +504,29 @@ priv fn lower_function(
             },
             .LoadStateAt(base, len) => {
                 let index = f_pop(mut cur)?
-                let i = state_slot(g, cur, base, len, index)?
-                cur.stack.push(cur.state[i])
+                if g_is_const(g, index) {
+                    let i = state_slot(g, cur, base, len, index)?
+                    cur.stack.push(cur.state[i])
+                } else {
+                    let guard = pred_node(mut g, cur.cubes)?
+                    cur.stack.push(g_pick(mut g, cur, base, len, index, guard)?)
+                }
             },
             .StoreStateAt(base, len) => {
                 let value = f_pop(mut cur)?
                 let index = f_pop(mut cur)?
-                let i = state_slot(g, cur, base, len, index)?
-                cur.state[i] = value
+                if g_is_const(g, index) {
+                    let i = state_slot(g, cur, base, len, index)?
+                    cur.state[i] = value
+                } else {
+                    let guard = pred_node(mut g, cur.cubes)?
+                    g_check_index(mut g, base, len, index, guard, cur.state.len())?
+                    for k in 0..len {
+                        let slot = g_const(mut g, k.to_f64())?
+                        let hit = g_bin(mut g, Cop.Eq, 0, index, slot)?
+                        cur.state[base + k] = g_select(mut g, hit, value, cur.state[base + k])?
+                    }
+                }
             },
             .LoadParam(idx) => cur.stack.push(g_leaf(mut g, Cop.Param, idx)?),
             .LoadVoice(field) => cur.stack.push(g_leaf(mut g, Cop.Voice, field)?),

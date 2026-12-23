@@ -73,6 +73,74 @@ priv struct Plan {
     tap: str,
 }
 
+pub struct NonFinite {
+    pub node: str,
+    pub device: str,
+    pub frame: u64,
+}
+
+priv struct Contain {
+    enabled: bool,
+    findings: Vec<NonFinite>,
+    seen: Set<str>,
+}
+
+priv const MAX_NON_FINITE_FINDINGS: u64 = 256
+
+priv fn contain_record(mut c: Contain, node: str, device: str, frame: u64) {
+    let key: str = "${node}\u{1f}${device}"
+    if c.seen.contains(key) || c.findings.len() >= MAX_NON_FINITE_FINDINGS { return }
+    c.seen.insert(key)
+    c.findings.push(NonFinite { node: node.clone(), device: device.clone(), frame })
+}
+
+priv fn zero_block(mut block: signal.Block) {
+    for i in 0..block.left.len() {
+        block.left[i] = 0.0f32
+        block.right[i] = 0.0f32
+    }
+}
+
+priv fn fault_text(node: str, device: str, left: bool, frame: u64) -> str {
+    let channel: str = if left { "left" } else { "right" }
+    "NON_FINITE_AUDIO: Non-finite ${channel} sample at frame ${frame} on node ${node}, device ${device}"
+}
+
+priv fn new_contain(enabled: bool) -> Contain {
+    Contain { enabled: enabled, findings: Vec.new(), seen: Set.new() }
+}
+
+priv fn handle_fault_at(mut c: Contain, node: str, device: str, left: bool, frame: u64) -> Result<(), str> {
+    if c.enabled {
+        contain_record(mut c, node, device, frame)
+        return .Ok(())
+    }
+    .Err(fault_text(node, device, left, frame))
+}
+
+priv fn handle_fault(mut c: Contain, node: str, device: str, f: signal.ChannelFault, start: u64) -> Result<(), str> {
+    handle_fault_at(mut c, node, device, f.left, start + f.frame)
+}
+
+priv fn guard_block(mut c: Contain, mut block: signal.Block, node: str, device: str, start: u64) -> Result<(), str> {
+    match signal.first_fault(block) {
+        .Some(f) => {
+            if c.enabled {
+                zero_block(mut block)
+                contain_record(mut c, node, device, start + f.frame)
+            } else {
+                return .Err(fault_text(node, device, f.left, start + f.frame))
+            }
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+priv fn device_error(e: str) -> str {
+    if e.starts_with("NON_FINITE_AUDIO:") { e.clone() } else { "DEVICE: ${e}" }
+}
+
 priv struct NodeNote {
     start: u64,
     end: u64,
@@ -1829,6 +1897,8 @@ priv fn process_slot(
     mut accs: Vec<TelAcc>,
     mut lim_states: Vec<Option<LimState>>,
     slot_idx: u64,
+    node_id: str,
+    mut contain: Contain,
 ) -> Result<(), str> {
     let n = block.left.len()
     let meter_from = 0u64
@@ -1846,7 +1916,7 @@ priv fn process_slot(
             .None => {},
         }
     }
-    let split = mc.want && !is_source && is_dynamics_kind(kind) && (meter_active || kind == "stock.limiter")
+    let split = mc.want && !contain.enabled && !is_source && is_dynamics_kind(kind) && (meter_active || kind == "stock.limiter")
     if split {
         let acc_idx = 0u64
         if meter_active {
@@ -1894,7 +1964,14 @@ priv fn process_slot(
                 events: events_at(ctx.events, i),
                 sidechain: sidechain_at(ctx.sidechain, i),
             }
-            rack.process(mut dev, mut bl, sub_ctx)?
+            let faults = rack.process_faulted(mut dev, mut bl, sub_ctx, contain.enabled)?
+            if faults.input is .Some(f) {
+                handle_fault(mut contain, node_id, "input", f, mc.block_start + i)?
+            }
+            if faults.output is .Some(f) {
+                handle_fault(mut contain, node_id, slot_id, f, mc.block_start + i)?
+                if kind == "stock.limiter" { lim_obs = lim_open(params, mc.rate) }
+            }
             block.left[i] = bl.left[0]
             block.right[i] = bl.right[0]
             if in_meter {
@@ -1972,7 +2049,14 @@ priv fn process_slot(
     if meter_active && kind == "stock.gain" {
         gain_peak = gain_peak_range(block, params, meter_from, meter_until)
     }
-    rack.process(mut dev, mut block, ctx)?
+    let outcome = rack.process_faulted(mut dev, mut block, ctx, contain.enabled)?
+    if outcome.input is .Some(f) {
+        handle_fault(mut contain, node_id, "input", f, mc.block_start)?
+    }
+    if outcome.output is .Some(f) {
+        handle_fault(mut contain, node_id, slot_id, f, mc.block_start)?
+        if kind == "stock.limiter" && slot_idx < lim_states.len() { lim_states[slot_idx] = .None }
+    }
     if mc.want && !is_source && meter_active {
         let acc_idx = tel_acc_index(mut accs, slot_id, kind)
         let tv_final = rack.telemetry(dev)
@@ -2007,6 +2091,28 @@ pub fn render(score_value: std.json.Value, plan: std.json.Value, inputs: renderi
         .Ok(pair) => .Ok(pair.0),
         .Err(e) => .Err(e),
     }
+}
+
+pub fn render_contained(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<(wav.Audio, Vec<NonFinite>), str> {
+    let tap = get_str(plan, "tap", "master")
+    let ready = prepare(score_value, plan, [tap], [], inputs, false)?
+    let frames = ready.base.plan_frames
+    let rate = ready.base.rate
+    let limits = trims(ready.graph, ready.windows, rate)
+    let left = buffers(1u64, frames)
+    let right = buffers(1u64, frames)
+    let contain = new_contain(true)
+    let (_, findings) = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+        append(mut left[w], l)
+        append(mut right[w], r)
+    }, mut contain)?
+    trim_held(limits, mut left, mut right, rate)?
+    let out = audios(mut left, mut right, rate, frames)?
+    let audio = match (try out.pop()).ok() {
+        .Some(a) => a,
+        .None => return .Err("renderer: output length mismatch"),
+    }
+    .Ok((audio, findings))
 }
 
 priv const MAX_THREADS: u64 = 8
@@ -2047,6 +2153,7 @@ priv fn node_block(
     mut accs: Vec<TelAcc>,
     mut lim_states: Vec<Option<LimState>>,
     slot_base: u64,
+    mut contain: Contain,
 ) -> Result<(), str> {
     let n = block.left.len()
     let rate = mc.rate
@@ -2055,6 +2162,7 @@ priv fn node_block(
     let node_id = node.id.clone()
     let det_src = node.det_src
     if det_src {
+        guard_block(mut contain, mut block, node_id, "input", block_start)?
         for i in 0..n {
             det_block.left[i] = block.left[i]
             det_block.right[i] = block.right[i]
@@ -2078,6 +2186,11 @@ priv fn node_block(
             },
             .None => {},
         }
+    }
+    if det_src {
+        guard_block(mut contain, mut det_block, node_id, "input", block_start)?
+    } else {
+        guard_block(mut contain, mut block, node_id, "input", block_start)?
     }
     let note_ctx = signal.Context {}
     if node.has_notes {
@@ -2152,9 +2265,9 @@ priv fn node_block(
                 events: slot_events,
                 sidechain: clone_option_block(mut_sc),
             }
-            match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx) {
+            match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain) {
                 .Ok(_) => {},
-                .Err(e) => return .Err("DEVICE: ${e}"),
+                .Err(e) => return .Err(device_error(e)),
             }
         } else {
             if is_source {
@@ -2167,9 +2280,16 @@ priv fn node_block(
                     events: slot_events,
                     sidechain: clone_option_block(mut_sc),
                 }
-                match rack.process(mut node.slots[si].dev, mut det_block, ctx) {
-                    .Ok(_) => {},
-                    .Err(e) => return .Err("DEVICE: ${e}"),
+                match rack.process_faulted(mut node.slots[si].dev, mut det_block, ctx, contain.enabled) {
+                    .Ok(outcome) => {
+                        if outcome.input is .Some(f) {
+                            handle_fault(mut contain, node_id, "input", f, block_start)?
+                        }
+                        if outcome.output is .Some(f) {
+                            handle_fault(mut contain, node_id, slot_id, f, block_start)?
+                        }
+                    },
+                    .Err(e) => return .Err(device_error(e)),
                 }
             } else {
                 let det_opt = std.mem.replace<Option<rack.Device>>(mut node.slots[si].det_dev, .None)
@@ -2183,11 +2303,18 @@ priv fn node_block(
                             events: clone_automations(slot_events),
                             sidechain: clone_option_block(mut_sc),
                         }
-                        let dres = rack.process(mut ddev, mut det_block, det_ctx)
+                        let dres = rack.process_faulted(mut ddev, mut det_block, det_ctx, contain.enabled)
                         node.slots[si].det_dev = .Some(ddev)
                         match dres {
-                            .Ok(_) => {},
-                            .Err(e) => return .Err("DEVICE: ${e}"),
+                            .Ok(outcome) => {
+                                if outcome.input is .Some(f) {
+                                    handle_fault(mut contain, node_id, "input", f, block_start)?
+                                }
+                                if outcome.output is .Some(f) {
+                                    handle_fault(mut contain, node_id, slot_id, f, block_start)?
+                                }
+                            },
+                            .Err(e) => return .Err(device_error(e)),
                         }
                     },
                     .None => {},
@@ -2200,9 +2327,9 @@ priv fn node_block(
                     events: slot_events,
                     sidechain: mut_sc,
                 }
-                match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx) {
+                match process_slot(mut node.slots[si].dev, mut block, ctx, slot_id.clone(), slot_kind.clone(), slot_params.clone(), slot_key_node.clone(), slot_key_active, is_source, offset_frames, mc, mut accs, mut lim_states, slot_idx, node_id, mut contain) {
                     .Ok(_) => {},
-                    .Err(e) => return .Err("DEVICE: ${e}"),
+                    .Err(e) => return .Err(device_error(e)),
                 }
             }
         }
@@ -2217,16 +2344,6 @@ priv fn node_block(
                     push_block(mut node.probes[p].left, mut node.probes[p].right, block)
                 }
             }
-        }
-    }
-    match signal.first_invalid(block) {
-        .Some(fi) => return .Err("renderer: non-finite output in node ${node_id} at frame ${block_start + fi}"),
-        .None => {},
-    }
-    if det_src {
-        match signal.first_invalid(det_block) {
-            .Some(fi) => return .Err("renderer: non-finite detector output in node ${node_id} at frame ${block_start + fi}"),
-            .None => {},
         }
     }
     .Ok(())
@@ -2285,7 +2402,8 @@ priv fn mix_serial(
     windows: Vec<Window>,
     end: u64,
     sink: (u64, [f32], [f32]) -> (),
-) -> Result<Vec<TelAcc>, str> {
+    mut contain: Contain,
+) -> Result<(Vec<TelAcc>, Vec<NonFinite>), str> {
     let frames = base.plan_frames
     let tel_accs: Vec<TelAcc> = Vec.new<TelAcc>()
     let lim_states: Vec<Option<LimState>> = Vec.new<Option<LimState>>()
@@ -2311,7 +2429,7 @@ priv fn mix_serial(
             }
             let det_block = signal.silence(n)
             let sidechains = node_sidechains(mut mixer, nodes[ni], n)
-            node_block(mut nodes[ni], mut block, mut det_block, mut events, mut sidechains, tm, mc, mut tel_accs, mut lim_states, slot_linear)?
+            node_block(mut nodes[ni], mut block, mut det_block, mut events, mut sidechains, tm, mc, mut tel_accs, mut lim_states, slot_linear, mut contain)?
             slot_linear += nodes[ni].slots.len()
             if nodes[ni].det_src {
                 match mixgraph.detector(mut mixer, node_id, det_block) {
@@ -2319,8 +2437,21 @@ priv fn mix_serial(
                     .Err(e) => return .Err("MIX: ${e}"),
                 }
             }
-            match mixgraph.post(mut mixer, node_id, block) {
-                .Ok(_) => {},
+            match mixgraph.post_result(mut mixer, node_id, block, contain.enabled) {
+                .Ok(found) => {
+                    match found {
+                        .Some(pf) => {
+                            if pf.input {
+                                handle_fault_at(mut contain, node_id, "input", pf.left, block_start + pf.frame)?
+                            } else if contain.enabled {
+                                contain_record(mut contain, node_id, "fader", block_start + pf.frame)
+                            } else {
+                                return .Err(fault_text(node_id, "fader", pf.left, block_start + pf.frame))
+                            }
+                        },
+                        .None => {},
+                    }
+                },
                 .Err(e) => return .Err("MIX: ${e}"),
             }
             drain_probes(mut nodes[ni], windows, block_start, { w, l, r => sink(w, l, r) })
@@ -2334,7 +2465,8 @@ priv fn mix_serial(
         }
         block_start += n
     }
-    .Ok(tel_accs)
+    let findings = std.mem.replace<Vec<NonFinite>>(mut contain.findings, [])
+    .Ok((tel_accs, findings))
 }
 
 priv fn slice_f32(src: [f32], from: u64, n: u64) -> Vec<f32> {
@@ -2361,7 +2493,8 @@ priv fn run_job(mut job: Job, tm: timing.Timing, base: MeterCtx, start: u64, fra
             rate: base.rate, block_start: start + pos, plan_from: base.plan_from,
             plan_until: base.plan_until, plan_frames: base.plan_frames, want: base.want,
         }
-        let res = node_block(mut job.node, mut block, mut det_block, mut job.events, mut sidechains, tm, mc, mut job.accs, mut job.lim_states, 0)
+        let contain = new_contain(false)
+        let res = node_block(mut job.node, mut block, mut det_block, mut job.events, mut sidechains, tm, mc, mut job.accs, mut job.lim_states, 0, mut contain)
         if res.is_err() { return false }
         while job.firsts.len() < job.accs.len() { job.firsts.push(mc.block_start) }
         for i in 0..n {
@@ -2807,14 +2940,15 @@ priv fn run_serial(mut ready: Prepared, sink: (u64, [f32], [f32]) -> ()) -> Resu
     let limits = trims(ready.graph, ready.windows, rate)
     let left = held(limits, ready.base.plan_frames)
     let right = held(limits, ready.base.plan_frames)
-    let accs = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+    let contain = new_contain(false)
+    let (accs, _) = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
         if limits[w].is_some() {
             append(mut left[w], l)
             append(mut right[w], r)
         } else {
             sink(w, l, r)
         }
-    })?
+    }, mut contain)?
     trim_held(limits, mut left, mut right, rate)?
     for i in 0..limits.len() {
         if limits[i].is_none() { continue }
@@ -2868,10 +3002,11 @@ priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [
     let limits = trims(ready.graph, ready.windows, rate)
     let left = buffers(taps.len(), frames)
     let right = buffers(taps.len(), frames)
-    let accs = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+    let contain = new_contain(false)
+    let (accs, _) = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    })?
+    }, mut contain)?
     trim_held(limits, mut left, mut right, rate)?
     .Ok((audios(mut left, mut right, rate, frames)?, telemetry_json(mut accs)))
 }

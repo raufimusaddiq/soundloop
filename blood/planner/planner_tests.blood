@@ -237,3 +237,180 @@ test "native-plan-unsupported-devices-and-frozen-clamp" {
     assert f.get("tapEndTick")?.as_u64() == .Some(200)
     assert num(f, "tapTailMs") == 500.0
 }
+
+priv fn frozen_score(frozen: std.json.Value) -> std.json.Value {
+    let text = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}],\"frozen\":${frozen.encode()}}]}"
+    parse(text)
+}
+
+priv fn frozen_args(key: str) -> std.json.Value {
+    if key == "baked_1e308_until" || key == "baked_str_until" {
+        parse("{\"untilFrame\":2000}")
+    } else { .Null }
+}
+
+priv fn same_field(actual: std.json.Value, expected: std.json.Value, key: str) -> bool {
+    let a = actual.get(key) ?? .Null
+    let e = expected.get(key) ?? .Null
+    if e.is_null() { return a.is_null() }
+    match e.as_f64() {
+        .Some(ev) => match a.as_f64() {
+            .Some(av) => av == ev,
+            .None => false,
+        },
+        .None => a.encode() == e.encode(),
+    }
+}
+
+test "native-plan-frozen-fields-match-legacy" {
+    provide { std.sys.SystemFs } {
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/safety.json")?)?
+        let frozen = fixture.get("frozen")?
+        if frozen is .Object { keys, .. } {
+        assert keys.len() > 0u64
+        for ki in 0..keys.len() {
+            let name: str = keys.get(ki).clone()
+            let expected = frozen.get(name) ?? .Null
+            let sc = frozen_score(frozen_value(name))
+            assert expected.get("create")?.as_str() == .Some("ok")
+            assert score.validate(sc).is_ok()
+            let args = frozen_args(name)
+            let plan_res = plan(sc, args, renderinputs.empty())
+            let bounce_res = bounce_plan(sc, args, renderinputs.empty())
+            let plan_exp = expected.get("plan") ?? .Null
+            let bounce_exp = expected.get("bounce") ?? .Null
+            let plan_err: Option<str> = match plan_res { .Err(e) => .Some(e.clone()), .Ok(_) => .None }
+            let bounce_err: Option<str> = match bounce_res { .Err(e) => .Some(e.clone()), .Ok(_) => .None }
+            match plan_exp.get_view("error") {
+                .Some(e) => {
+                    assert plan_err == e.as_str()
+                    assert bounce_err == (bounce_exp.get_view("error") ?? e).as_str()
+                },
+                .None => {
+                    let p = match plan_res {
+                        .Ok(v) => v,
+                        .Err(e) => { std.test.fail_msg("${name}: ${e}"); return },
+                    }
+                    let b = match bounce_res {
+                        .Ok(v) => v,
+                        .Err(e) => { std.test.fail_msg("${name} bounce: ${e}"); return },
+                    }
+                    for key in ["untilFrame", "frames", "tapEndTick", "tapTailMs", "scoreEndFrame", "tailFrames", "latencyFrames", "blockCount"] {
+                        if !same_field(p, plan_exp, key) {
+                            std.test.fail_msg("${name}.plan.${key}: ${(p.get(key) ?? .Null).encode()} != ${(plan_exp.get(key) ?? .Null).encode()}")
+                        }
+                        if !same_field(b, plan_exp, key) {
+                            std.test.fail_msg("${name}.bounce.${key}: ${(b.get(key) ?? .Null).encode()} != ${(plan_exp.get(key) ?? .Null).encode()}")
+                        }
+                    }
+                    if !same_field(b, bounce_exp, "frames") {
+                        std.test.fail_msg("${name}.bounce.frames mismatch")
+                    }
+                },
+            }
+        }
+        }
+    }
+}
+
+priv fn frozen_value(name: str) -> std.json.Value {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    match name {
+        "frozen_null" => .Null,
+        "frozen_str" => .Str { value: "x" },
+        "frozen_empty" => parse("{}"),
+        "baked_1e308" | "baked_1e308_until" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":1e308,\"clips\":[]}"),
+        "baked_neg1e308" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":-1e308,\"clips\":[]}"),
+        "baked_neg" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":-500,\"clips\":[]}"),
+        "baked_str" | "baked_str_until" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":\"abc\",\"clips\":[]}"),
+        "baked_null" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":null,\"clips\":[]}"),
+        "baked_500_str" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":\"500\",\"clips\":[]}"),
+        "baked_true" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":true,\"clips\":[]}"),
+        "baked_list" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":[100],\"clips\":[]}"),
+        "baked_1e9" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100,\"bakedTailMs\":1000000000,\"clips\":[]}"),
+        "endTick_1e308" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":1e308,\"bakedTailMs\":0,\"clips\":[]}"),
+        "endTick_str_x" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":\"x\",\"bakedTailMs\":0,\"clips\":[]}"),
+        "endTick_str_100" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":\"100\",\"bakedTailMs\":0,\"clips\":[]}"),
+        "endTick_neg" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":-5,\"bakedTailMs\":0,\"clips\":[]}"),
+        "endTick_true" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":true,\"bakedTailMs\":0,\"clips\":[]}"),
+        "endTick_null" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":null,\"bakedTailMs\":0,\"clips\":[]}"),
+        "endTick_float" => parse("{\"pattern\":\"p\",\"sampler\":\"s\",\"asset\":\"${a}\",\"endTick\":100.5,\"bakedTailMs\":0,\"clips\":[]}"),
+        _ => .Null,
+    }
+}
+
+priv fn edge_score(assets: str, clips: str) -> std.json.Value {
+    parse("${assets}[${clips}]}]}")
+}
+
+test "native-plan-sum-overflow-errors-match-legacy" {
+    provide { std.sys.SystemFs } {
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/safety.json")?)?
+        let edges = fixture.get("edges")?
+        let assets = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"assets\":[{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"meta\":{\"frames\":48000,\"sampleRate\":48000}}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":"
+        let anchor_target = edge_score(assets, "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":268435355},\"warp\":{\"mode\":\"beats\",\"targetTicks\":200}}")
+        assert score.validate(anchor_target).is_ok()
+        assert err_plan(anchor_target, .Null) == "tick must be an integer in 0..268435455"
+        let marker = edge_score(assets, "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"beats\",\"targetTicks\":2000,\"warpMarkers\":[{\"sourceSec\":0.1,\"beat\":500000000}]}}")
+        assert score.validate(marker).is_ok()
+        let mp = ok_plan(marker, .Null)
+        assert mp.get("untilFrame")?.as_u64() == .Some(50000)
+        assert mp.get("tapEndTick")?.as_u64() == .Some(2000)
+        let over = edge_score(assets, "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"frame\":9007199254739991},\"sourceEndFrame\":2000}")
+        assert score.validate(over).is_ok()
+        assert err_plan(over, parse("{\"untilFrame\":1000}")) == "frame must be an integer in 0..9007199254740991"
+        let exact = edge_score(assets, "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"frame\":9007199254692991},\"sourceEndFrame\":48000}")
+        assert score.validate(exact).is_ok()
+        assert err_plan(exact, parse("{\"untilFrame\":1000}")) == "tick must be an integer in 0..268435455"
+        let neg = edge_score(assets, "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"frame\":0}}")
+        assert err_plan(neg, parse("{\"untilFrame\":-5}")) == "untilFrame must be a non-negative integer, got -5"
+        let mem = err_plan(parse(synth_score()), parse("{\"untilFrame\":345600000}"))
+        assert mem.contains("exceeds the 512 MB stereo budget")
+        let huge = ok_plan(parse(synth_score()), parse("{\"untilFrame\":345600000,\"streamOutput\":true}"))
+        assert huge.get("frames")?.as_u64() == .Some(345600000)
+        assert edges.is_object()
+    }
+}
+
+test "native-plan-generated-odd-scores-never-trap" (seed: u64, mut t: std.Tape) {
+    let bpm = t.uint_span(30u64, 300u64)
+    let plen = t.uint_span(1u64, 3840u64)
+    let at_pick = t.uint_span(0u64, 4u64)
+    let max_at = 268435455u64 - plen
+    let at = if at_pick == 0u64 { 0u64 } else if at_pick == 1u64 { max_at } else { t.uint_span(0u64, max_at) }
+    let frozen_pick = t.uint_span(0u64, 5u64)
+    let frozen = if frozen_pick == 0u64 {
+        "null"
+    } else if frozen_pick == 1u64 {
+        "{}"
+    } else if frozen_pick == 2u64 {
+        "{\"pattern\":\"p\",\"endTick\":100.5,\"bakedTailMs\":1e308}"
+    } else if frozen_pick == 3u64 {
+        "{\"pattern\":\"p\",\"endTick\":1e308,\"bakedTailMs\":\"abc\"}"
+    } else if frozen_pick == 4u64 {
+        "{\"pattern\":\"p\",\"endTick\":null,\"bakedTailMs\":[100]}"
+    } else {
+        "\"x\""
+    }
+    let clip_pick = t.uint_span(0u64, 5u64)
+    let clips = if clip_pick == 0u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"sourceEndFrame\":4800}"
+    } else if clip_pick == 1u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":268435455},\"warp\":{\"mode\":\"beats\",\"targetTicks\":268435455}}"
+    } else if clip_pick == 2u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"frame\":9007199254740991},\"sourceEndFrame\":1}"
+    } else if clip_pick == 3u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"frame\":9007199254739991},\"sourceEndFrame\":2000}"
+    } else if clip_pick == 4u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"beats\",\"targetTicks\":2000,\"warpMarkers\":[{\"sourceSec\":0.1,\"beat\":500000000}]}}"
+    } else {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"repitch\",\"pitchSt\":-12}}"
+    }
+    let text = "{\"version\":1,\"bpm\":${bpm},\"tempoMap\":[{\"atTick\":0,\"bpm\":${bpm}},{\"atTick\":3840,\"bpm\":${bpm},\"curve\":\"linear\"}],\"patterns\":[{\"id\":\"p\",\"length\":${plen},\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":${plen},\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":${at},\"repeats\":1,\"transpose\":0}],\"audioClips\":[${clips}],\"frozen\":${frozen}}]}"
+    let sc = parse(text)
+    assert score.validate(sc).is_ok()
+    let _ = plan(sc, parse("{\"untilFrame\":1024}"), renderinputs.empty())
+    let _ = plan(sc, .Null, renderinputs.empty())
+    let _ = bounce_plan(sc, parse("{\"untilFrame\":1024}"), renderinputs.empty())
+    let _ = bounce_plan(sc, .Null, renderinputs.empty())
+}

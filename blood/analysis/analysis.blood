@@ -1797,7 +1797,6 @@ pub fn compare(a: wav.Audio, b: wav.Audio, args: std.json.Value) -> Result<std.j
     if a.rate == 0 || a.rate > MAX_RATE {
         return .Err("sampleRate must be a finite number > 0")
     }
-    if a.channels.len() != b.channels.len() { return .Err("Comparison requires matching channel counts") }
     let opts = match args_parse(args, a.rate) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -1850,6 +1849,9 @@ pub fn compare(a: wav.Audio, b: wav.Audio, args: std.json.Value) -> Result<std.j
     let env: EnvelopeData = EnvelopeData { window_ms: opts.window_ms, frames: Vec.new(), max_abs: .None, correlation: .None }
     let unknown: Vec<str> = Vec.new()
     if span > 0 {
+        if track_a.chans.len() > track_b.chans.len() {
+            return .Err("Comparison requires b to have at least as many channels as a (a has ${track_a.chans.len()}, b has ${track_b.chans.len()}): swap a and b, or give both files the same channel count")
+        }
         let ao_track = sliced(track_a, lo_i.to_u64(), span)
         let bo_track = sliced(track_b, (lo_i - off).to_u64(), span)
         let oa: CoreData = if a_whole { raw_a } else { core_measures(ao_track, sr, false) }

@@ -365,3 +365,63 @@ test "native-notation-midi-track-limit" {
         assert !e.encode().contains(home)
     }
 }
+
+test "native-notation-generated-odd-scores-never-trap" (seed: u64, mut t: std.Tape) {
+    let bpm = t.uint_span(30u64, 300u64)
+    let plen = t.uint_span(1u64, 960u64)
+    let at_pick = t.uint_span(0u64, 4u64)
+    let max_at = 268435455u64 - plen
+    let at = if at_pick == 0u64 { 0u64 } else if at_pick == 1u64 { max_at } else { t.uint_span(0u64, max_at) }
+    let frozen_pick = t.uint_span(0u64, 4u64)
+    let frozen = if frozen_pick == 0u64 {
+        "null"
+    } else if frozen_pick == 1u64 {
+        "{\"pattern\":\"p\",\"endTick\":100.5,\"bakedTailMs\":1e308}"
+    } else if frozen_pick == 2u64 {
+        "{\"pattern\":\"p\",\"endTick\":1e308,\"bakedTailMs\":\"abc\"}"
+    } else if frozen_pick == 3u64 {
+        "{\"pattern\":\"p\",\"endTick\":null,\"bakedTailMs\":[100]}"
+    } else {
+        "\"x\""
+    }
+    let clip_pick = t.uint_span(0u64, 4u64)
+    let clips = if clip_pick == 0u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"sourceEndFrame\":4800}"
+    } else if clip_pick == 1u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":268435455},\"warp\":{\"mode\":\"beats\",\"targetTicks\":268435455}}"
+    } else if clip_pick == 2u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"frame\":9007199254739991},\"sourceEndFrame\":2000}"
+    } else if clip_pick == 3u64 {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"beats\",\"targetTicks\":2000,\"warpMarkers\":[{\"sourceSec\":0.1,\"beat\":500000000}]}}"
+    } else {
+        "{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":0},\"warp\":{\"mode\":\"repitch\",\"pitchSt\":-12}}"
+    }
+    let text = "{\"version\":1,\"bpm\":${bpm},\"tempoMap\":[{\"atTick\":0,\"bpm\":${bpm}},{\"atTick\":3840,\"bpm\":${bpm},\"curve\":\"linear\"}],\"patterns\":[{\"id\":\"p\",\"length\":${plen},\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":${plen},\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":${at},\"repeats\":1,\"transpose\":0}],\"audioClips\":[${clips}],\"frozen\":${frozen}}]}"
+    let sc: std.json.Value = std.json.Value.parse(text) ?? .Null
+    assert score.validate(sc).is_ok()
+    let _ = routing.graph(sc)
+    match score.expand(sc) {
+        .Ok(expanded) => {
+            let _ = midi.encode(sc, expanded)
+        },
+        .Err(_) => {},
+    }
+}
+
+test "native-notation-edge-score-read-graph-midi-never-trap" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = td.path()
+        let sc: std.json.Value = jparse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":480,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":240,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}],\"audioClips\":[{\"id\":\"c\",\"asset\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"anchor\":{\"tick\":268435445},\"warp\":{\"mode\":\"beats\",\"targetTicks\":100}}],\"frozen\":{\"pattern\":\"p\",\"endTick\":100.5,\"bakedTailMs\":1e308}}]}")
+        match store.create(home, "edge", sc) {
+            .Ok(_) => {},
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let args = args1("session", "edge")
+        let rd: std.json.Value = ok(call(home, "read", args))
+        assert txt(rd, "revision").len() == 64u64
+        let _ = call(home, "graph", args1("session", "edge"))
+        let _ = call(home, "midi", args1("session", "edge"))
+    }
+}

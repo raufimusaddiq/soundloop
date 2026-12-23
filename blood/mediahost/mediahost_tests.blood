@@ -562,6 +562,40 @@ test "native-mediahost-local-vocal-file-and-reference-files" {
     }
 }
 
+test "native-mediahost-reference-mix-sections-match-legacy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = make_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let score = "{\"version\":1,\"bpm\":240,\"patterns\":[{\"id\":\"p\",\"length\":480,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":57,\"velocity\":100}]}],\"tracks\":[{\"id\":\"k\",\"name\":\"K\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"sections\":[{\"startBar\":1,\"role\":\"verse\"},{\"startBar\":2,\"role\":\"chorus\"}]}"
+        let _ = create_session(home, "s1", score)
+        let dir: str = session_dir(home, "s1")
+        let samples: Vec<u16> = Vec.new<u16>()
+        for i in 0..8000u64 {
+            if (i % 40u64) < 20u64 { samples.push(4000u16) } else { samples.push(61536u16) }
+        }
+        for i in 0..4000u64 {
+            if (i % 40u64) < 20u64 { samples.push(22000u16) } else { samples.push(43536u16) }
+        }
+        let bytes: Vec<u8> = mono_wav(8000u64, samples.view_of())
+        let id: str = identity.digest(bytes.view_of())
+        mkdir(std.path.join(dir, "exports"))
+        mkdir(std.path.join(dir, "assets"))
+        write_bytes(std.path.join(std.path.join(dir, "exports"), "${id}.wav"), bytes.view_of())
+        let report: std.json.Value = ok(mediahost.call(home, "reference", json("{\"session\":\"s1\",\"audio\":\"${id}\",\"reference\":\"${id}\"}")))
+        let secs: std.json.Value = field(field(report, "arc"), "mixSections")
+        let loud: std.json.Value = field(secs, "loudest")
+        let quiet: std.json.Value = field(secs, "quietest")
+        assert txt(loud, "role") == "chorus"
+        assert std.f64.abs(((field(loud, "fromMs")).as_f64() ?? 0.0) - 1000.0) <= 0.001
+        assert std.f64.abs(((field(loud, "lufs")).as_f64() ?? 0.0) + 3.846) <= 0.001
+        assert txt(quiet, "role") == "verse"
+        assert std.f64.abs(((field(quiet, "fromMs")).as_f64() ?? 0.0)) <= 0.001
+        assert std.f64.abs(((field(quiet, "lufs")).as_f64() ?? 0.0) + 18.65) <= 0.001
+        assert std.f64.abs(((field(secs, "deltaDb")).as_f64() ?? 0.0) - 14.8) <= 0.001
+    }
+}
+
 test "native-listening-uses-saved-meter-origin-and-validates-bounds" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = make_root()?

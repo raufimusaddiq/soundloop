@@ -535,6 +535,53 @@ priv fn dsl_process(mut inst: dspvm.Instance, mut block: signal.Block, ctx: view
 pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
     validate_block(block)?
     check_context(d, ctx, block.left.len())?
+    let res = device_apply(mut d, mut block, ctx)
+    if res.is_ok() { check_output(d.kind, block)? }
+    res
+}
+
+pub struct ProcessFaults {
+    pub input: Option<signal.ChannelFault>,
+    pub output: Option<signal.ChannelFault>,
+}
+
+priv fn zero_block(mut block: signal.Block) {
+    for i in 0..block.left.len() {
+        block.left[i] = 0.0f32
+        block.right[i] = 0.0f32
+    }
+}
+
+pub fn process_faulted(mut d: Device, mut block: signal.Block, ctx: signal.Context, contain: bool) -> Result<ProcessFaults, str> {
+    if block.left.len() != block.right.len() {
+        return .Err("rack.process: stereo block channel lengths differ")
+    }
+    let input_fault = signal.first_fault(block)
+    if !contain {
+        if input_fault is .Some(_) {
+            return .Ok(ProcessFaults { input: input_fault, output: .None })
+        }
+    } else {
+        if input_fault is .Some(_) { zero_block(mut block) }
+    }
+    check_context(d, ctx, block.left.len())?
+    match device_apply(mut d, mut block, ctx) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match signal.first_fault(block) {
+        .Some(f) => {
+            if contain {
+                zero_block(mut block)
+                reset(mut d)
+            }
+            .Ok(ProcessFaults { input: input_fault, output: .Some(f) })
+        },
+        .None => .Ok(ProcessFaults { input: input_fault, output: .None }),
+    }
+}
+
+priv fn device_apply(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> Result<(), str> {
     if d.tag == DSL {
         let inst = match std.mem.replace<Option<dspvm.Instance>>(mut d.dsl, .None) {
             .Some(x) => x,
@@ -543,7 +590,6 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
         let instrument = dspvm.Instance.mode(inst) == dspvm.Mode.Instrument
         let res = dsl_process(mut inst, mut block, ctx, instrument)
         d.dsl = .Some(inst)
-        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     if d.tag == FX {
@@ -553,7 +599,6 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
         }
         let res = effects.process(mut dev, mut block, ctx)
         d.fx = .Some(dev)
-        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     if d.tag == DY {
@@ -563,7 +608,6 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
         }
         let res = if ctx.events.is_empty() { dynamics.process(mut dev, mut block, ctx) } else { process_dynamics_events(mut dev, mut block, ctx) }
         d.dy = .Some(dev)
-        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     if d.tag == SFX {
@@ -573,7 +617,6 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
         }
         let res = if ctx.events.is_empty() { spacefx.process(mut dev, mut block, ctx) } else { process_spacefx_events(mut dev, mut block, ctx) }
         d.sfx = .Some(dev)
-        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     if d.tag == SMP {
@@ -583,7 +626,6 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
         }
         let res = sampler.process(mut dev, mut block, ctx)
         d.smp = .Some(dev)
-        if res.is_ok() { check_output(d.kind, block)? }
         return res
     }
     let dev = match std.mem.replace<std.Option<voices.Device>>(mut d.vc, .None) {
@@ -592,7 +634,6 @@ pub fn process(mut d: Device, mut block: signal.Block, ctx: signal.Context) -> R
     }
     let res = voices.process(mut dev, mut block, ctx)
     d.vc = .Some(dev)
-    if res.is_ok() { check_output(d.kind, block)? }
     res
 }
 
