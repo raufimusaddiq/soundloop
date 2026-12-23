@@ -1,0 +1,40 @@
+namespace cataloghost
+
+test "native-cataloghost-offline-and-corrupt-registry" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let empty = std.json.object().finish()
+        let blocks = cache.BlockCache.default()
+        let .Ok(lab) = call("/h", "lab", empty, .Null, blocks) else { assert false; return }
+        assert lab.get("blockCache")?.get("budget")?.as_u64() == .Some(16777216)
+        assert lab.get("plugins")?.get("nativeHostInstalled")?.as_bool() == .Some(false)
+        let .Ok(caps) = call("/h", "capabilities", empty, .Null, blocks) else { assert false; return }
+        assert caps.get("builtins")?.get("patches")?.len() == 26
+        let bad = std.json.Value.parse("{\"revision\":\"without-session\"}")?
+        assert call("/h", "capabilities", bad, .Null, blocks).is_err()
+        std.sys.Env.Test.set("SOUNDLOOP_REGISTRY", "/private-file")
+        std.sys.write_text("/private-file", "[1,2]")?
+        assert call("/h", "packages", empty, .Null, blocks).is_err()
+        std.sys.write_text("/private-file", "{\"test-pack\":[{\"version\":\"1.0.0\",\"kind\":\"instrument-pack\"}]}")?
+        let .Ok(rows) = call("/h", "packages", empty, .Null, blocks) else { assert false; return }
+        assert rows.at(0)?.get("id")?.as_str() == .Some("test-pack")
+    }
+}
+
+test "native-cataloghost-sfz-checks-digest-and-rejects-links" {
+    provide { std.sys.MemFs } {
+        let data = "test mapping"
+        let hash = identity.digest(data)
+        let path = "/project/assets/$hash"
+        std.sys.Fs.make_dir_all("/project/assets")?
+        assert !available("/project", hash)
+        std.sys.write_text(path, data)?
+        assert available("/project", hash)
+        std.sys.write_text(path, "corrupt")?
+        assert !available("/project", hash)
+        std.sys.Fs.remove(path)?
+        std.sys.write_text("/other", data)?
+        std.sys.Fs.symlink("/other", path)?
+        assert !available("/project", hash)
+        assert !available("/project", "../../other")
+    }
+}
