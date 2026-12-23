@@ -1,3 +1,4 @@
+import {parseProgram} from "psychoscript"
 import {Soundloop} from "../../studio/host.ts"
 import {canonical} from "../../studio/project.ts"
 import {listPatches,getPatch} from "../../studio/dsp/patches.ts"
@@ -7,8 +8,28 @@ const head={source:"381f247d5531446839d8bae8982cc57468af4630",bun:Bun.version}
 const host=new Soundloop(process.env.SOUNDLOOP_HOME)
 const sha=s=>createHash("sha256").update(s).digest("hex")
 const patches=[]
+const trees=[]
+const offsets=source=>{
+ const parsed=parseProgram(source)
+ if (!parsed.ok) return {error:parsed.error.location}
+ const nodes=[]
+ const visit=node=>{
+  if(Array.isArray(node)){for(const item of node)visit(item);return}
+  if(node===null||typeof node!=="object")return
+  if(node.loc&&node.type){
+   const {start,end}=node.loc
+   nodes.push([node.type,node.start,node.end,start.line,start.column,end.line,end.column])
+  }
+  for(const key of Object.keys(node).sort())if(!["loc","range"].includes(key))visit(node[key])
+ }
+ visit(parsed.program)
+ return {nodes}
+}
 for(const {name} of listPatches()){
  const {source}=getPatch(name)
+ const {nodes}=offsets(source)
+ if(!nodes)throw Error("cannot parse "+name)
+ trees.push({name,nodeCount:nodes.length,spanHash:sha(JSON.stringify(nodes))})
  const {ok,work,memoryBytes,...meta}=await host.call("dsl",{source})
  if(!ok) throw new Error(name)
  patches.push({name,sourceHash:sha(source),descriptionHash:sha(canonical(meta)),work,memoryBytes})
@@ -53,3 +74,5 @@ for (const value of [
 await Bun.write("fixtures/blood/dsp.json",JSON.stringify({...head,patches,invalid},null,2)+"\n")
 await Bun.write("fixtures/blood/identity.json",JSON.stringify({...head,identity,raw},null,2)+"\n")
 console.log({compiled:patches.length,invalid:invalid.length,identity:identity.length})
+const examples=["a + b;","let a = 1\nlet b = 2;","(a + b) * c;","let a = -2 ** 2","let a = 1 ?? 2 || 3","const x;","1_000","0b101","(a ?? b) && c;","(-2) ** 2","const label='🎵';"].map(source=>({source,...offsets(source)}))
+await Bun.write("fixtures/blood/positions.json",JSON.stringify({...head,trees,examples},null,2)+"\n")
