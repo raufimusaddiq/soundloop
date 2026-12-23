@@ -38,3 +38,18 @@ test "native-cataloghost-sfz-checks-digest-and-rejects-links" {
         assert !available("/project", "../../other")
     }
 }
+
+test "native-cataloghost-engine-missing-and-present-on-path" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let args = std.json.object().finish()
+        let blocks = cache.BlockCache.default()
+        std.sys.Env.Test.set("PATH", "/bin")
+        std.sys.Fs.make_dir_all("/bin")?
+        let .Ok(absent) = call("/home", "engine", args, .Null, blocks) else { assert false; return }
+        assert absent.encode() == r#"{"apply":false,"scan":false,"app":false}"#
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/bin/uapmd-apply"), .CreateNew, 493)?
+        std.sys.Fs.close(move file)?
+        let .Ok(found) = call("/home", "engine", args, .Null, blocks) else { assert false; return }
+        assert found.encode() == r#"{"apply":true,"scan":false,"app":false}"#
+    }
+}

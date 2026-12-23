@@ -1,7 +1,7 @@
 namespace cataloghost
 
 pub fn handles(name: str) -> bool {
-    name == "capabilities" || name == "lab" || name == "packages" || name == "install"
+    name == "engine" || name == "capabilities" || name == "lab" || name == "packages" || name == "install"
 }
 
 pub fn registry() -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env } {
@@ -84,6 +84,14 @@ priv fn project(home: str, args: std.json.Value) -> Result<std.json.Value, str> 
 }
 
 pub fn call(home: str, name: str, args: std.json.Value, plugins: std.json.Value, blocks: cache.BlockCache) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs } {
+    if name == "engine" {
+        let result = std.json.object()
+        for tool in ["apply", "scan", "app"] {
+            let available = std.sys.which("uapmd-$tool", .BinaryOnly).is_some()
+            result.push(tool, .Bool { value: available })
+        }
+        return .Ok(result.finish())
+    }
     if name == "lab" {
         let availability = std.json.object()
         availability.push("plugins", plugins)
