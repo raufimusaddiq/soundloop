@@ -323,3 +323,95 @@ test "native-true-peak-streaming-short-end-boundaries" {
         assert close(stereo_whole, if mono_whole > right_whole { mono_whole } else { right_whole }, 1e-12)
     }
 }
+
+priv fn bits(value: Option<f64>) -> u64 {
+    std.f64.to_bits(value ?? 1.0)
+}
+
+priv fn metered(shape: Vec<u64>) -> u64 {
+    let x = drawn_signal(shape)
+    let meter = LoudnessMeter.new(shape[5])
+    let at = 0u64
+    let step = 1u64 + shape[4] * 3u64
+    while at < x.len() {
+        let end = std.num.min(x.len(), at + step)
+        meter.push(x[at..end], x[at..end])
+        at = end
+    }
+    bits(meter.finish())
+}
+
+priv fn whole(shape: Vec<u64>) -> u64 {
+    let x = drawn_signal(shape)
+    bits(lufs(x.view_of(), x.view_of(), shape[5]))
+}
+
+priv fn draw_loud(mut t: std.Tape) -> Vec<u64> {
+    let n = t.uint_span(1, 60000)
+    let rates: [u64; 3] = [48000, 44100, 11025]
+    let head = t.uint_span(0, n)
+    let first = t.uint_span(0, 100)
+    let second = t.uint_span(0, 100)
+    let pitch = t.uint_span(1, 320)
+    [n, head, first, second, pitch, rates[t.pick(3)]]
+}
+
+test "native-loudness-meter-equals-whole-buffer-lufs" {
+    verify.compare(verify.TrialOptions { trials: 40 }, { t => draw_loud(mut t) }, { shape => metered(shape) }, { shape => whole(shape) })
+}
+
+priv fn direct_true_peak(x: [f32]) -> f64 {
+    let n = x.len()
+    let peak = 0.0
+    for i in 0..n {
+        let a = std.f64.abs(x[i].to_f64())
+        if a > peak { peak = a }
+    }
+    let phases = true_peak_phases()
+    for p in 1..4u64 {
+        for c in 0..=n {
+            let y = 0.0
+            for j in 0..32u64 {
+                if c + j >= TRUE_PEAK_BEHIND && c + j - TRUE_PEAK_BEHIND < n { y += phases[p * 32u64 + j] * x[c + j - TRUE_PEAK_BEHIND].to_f64() }
+            }
+            let a = std.f64.abs(y)
+            if a > peak { peak = a }
+        }
+    }
+    peak
+}
+
+priv fn drawn_signal(shape: Vec<u64>) -> Vec<f32> {
+    let n = shape[0]
+    let x: Vec<f32> = []
+    for i in 0..n {
+        let t = i.to_f64()
+        let level = if i < shape[1] { shape[2].to_f64() / 100.0 } else { shape[3].to_f64() / 1000.0 }
+        x.push((std.f64.sin(t * (shape[4].to_f64() / 100.0) + 0.7) * std.f64.cos(t * 0.013) * level).to_f32())
+    }
+    x
+}
+
+priv fn draw_shape(mut t: std.Tape) -> Vec<u64> {
+    let n = t.uint_span(1, 9000)
+    [n, t.uint_span(0, n), t.uint_span(0, 200), t.uint_span(0, 200), t.uint_span(1, 320)]
+}
+
+test "native-true-peak-kernel-equals-direct-sum" {
+    verify.compare(verify.TrialOptions { trials: 60 }, { t => draw_shape(mut t) }, { shape =>
+        let x = drawn_signal(shape)
+        let empty: [f32] = []
+        std.f64.to_bits(true_peak(x.view_of(), empty))
+    }, { shape =>
+        let x = drawn_signal(shape)
+        std.f64.to_bits(direct_true_peak(x.view_of()))
+    })
+    verify.compare(verify.TrialOptions { trials: 60 }, { t => draw_shape(mut t) }, { shape =>
+        let x = drawn_signal(shape)
+        let empty: [f32] = []
+        std.f64.to_bits(true_peak_stream_chunks(x.view_of(), empty, shape[4]))
+    }, { shape =>
+        let x = drawn_signal(shape)
+        std.f64.to_bits(direct_true_peak(x.view_of()))
+    })
+}

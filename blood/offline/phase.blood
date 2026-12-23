@@ -9,13 +9,13 @@ priv fn track_exists(score: std.json.Value, id: str) -> bool {
     false
 }
 
-priv fn render_window(score: std.json.Value, inputs: renderinputs.Inputs, tap: str, from: u64, until: u64) -> Result<wav.Audio, str> {
+priv fn render_pair(score: std.json.Value, inputs: renderinputs.Inputs, a: str, b: str, from: u64, until: u64) -> Result<Vec<wav.Audio>, str> {
     let window = std.json.object()
     window.push("sampleRate", std.json.Value.from_u64(48000))
     window.push("fromFrame", std.json.Value.from_u64(from))
     window.push("untilFrame", std.json.Value.from_u64(until))
-    window.push("tap", .Str { value: tap.clone() })
-    renderer.render(score, window.finish(), inputs)
+    window.push("tap", .Str { value: a.clone() })
+    renderer.collect(score, window.finish(), [a.clone(), b.clone()], inputs)
 }
 
 pub fn phase(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, a: str, b: str, bar: u64) -> Result<std.json.Value, str> {
@@ -28,9 +28,8 @@ pub fn phase(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, 
     let at = location.from_frame
     let from = if at > 14400 { at - 14400 } else { 0u64 }
     let until = at + 4800
-    let first = render_window(score, inputs, a, from, until)?
-    let second = render_window(score, inputs, b, from, until)?
-    let report = levels.phase(first.channels.view_of(), second.channels.view_of(), 48000, at - from)?
+    let pair = render_pair(score, inputs, a, b, from, until)?
+    let report = levels.phase(pair[0].channels.view_of(), pair[1].channels.view_of(), 48000, at - from)?
     let result = std.json.object()
     result.push("revision", .Str { value: revision.clone() })
     result.push("bar", std.json.Value.from_u64(bar))

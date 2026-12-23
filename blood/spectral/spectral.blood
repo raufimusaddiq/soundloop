@@ -45,6 +45,22 @@ priv fn valid_rate(rate: u64) -> Result<f64, str> {
     .Ok(rate.to_f64())
 }
 
+priv fn all_finite(x: [f32]) -> bool {
+    let n = x.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(x, i)
+        if std.simd.boolx8.bitmask((v - v) == zero) != 255 { return false }
+        i += 8
+    }
+    while i < n {
+        if !std.f32.is_finite(x[i]) { return false }
+        i += 1
+    }
+    true
+}
+
 priv fn check_block(block: signal.Block) -> Result<u64, str> {
     let n = block.left.len()
     if block.right.len() != n {
@@ -53,10 +69,8 @@ priv fn check_block(block: signal.Block) -> Result<u64, str> {
     if n > MAX_FRAMES {
         return .Err("block exceeds maximum frame count")
     }
-    for i in 0..n {
-        if !std.f32.is_finite(block.left[i]) || !std.f32.is_finite(block.right[i]) {
-            return .Err("audio samples must be finite")
-        }
+    if !all_finite(block.left.view_of()) || !all_finite(block.right.view_of()) {
+        return .Err("audio samples must be finite")
     }
     .Ok(n)
 }
@@ -260,6 +274,31 @@ pub fn magnitudes(block: signal.Block, start: u64, win: u64) -> Result<Vec<f64>,
         .Err(e) => return .Err(e),
     }
     .Ok(magnitudes_with(block, start, win, w, plan_m, plan_n))
+}
+
+pub struct Stft {
+    priv win: u64
+    priv w: Vec<f64>
+    priv plan_m: FftPlan
+    priv plan_n: FftPlan
+}
+
+pub fn Stft.new(win: u64) -> Result<Stft, str> {
+    if win < 2 || win > MAX_FFT || (win & (win - 1)) != 0 {
+        return .Err("window must be a power of two in 2..=262144")
+    }
+    let w: Vec<f64> = hann(win)?
+    let plan_m: FftPlan = fft_plan(win >> 1)?
+    let plan_n: FftPlan = fft_plan(win)?
+    .Ok(Stft { win, w, plan_m, plan_n })
+}
+
+pub fn Stft.magnitudes(s: Stft, block: signal.Block, start: u64) -> Result<Vec<f64>, str> {
+    let n: u64 = check_block(block)?
+    if start > n {
+        return .Err("start exceeds channel length")
+    }
+    .Ok(magnitudes_with(block, start, s.win, s.w, s.plan_m, s.plan_n))
 }
 
 priv fn power_db(p: f64) -> Option<f64> {

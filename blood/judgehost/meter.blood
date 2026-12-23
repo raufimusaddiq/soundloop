@@ -1,0 +1,208 @@
+namespace judgehost
+
+priv struct BandAcc {
+    bins: Vec<f64>,
+    powers: Vec<f64>,
+    sr: u64,
+}
+
+priv fn band_acc_new(sr: u64) -> BandAcc {
+    let bins: Vec<f64> = Vec.new()
+    for i in 0..4 {
+        if BAND_EDGES[i] < sr.to_f64() / 2.0 { bins.push(BAND_EDGES[i]) }
+    }
+    let powers: Vec<f64> = Vec.filled(bins.len() + 1u64, 0.0)
+    BandAcc { bins: bins, powers: powers, sr: sr }
+}
+
+priv fn band_acc_frame(mut acc: BandAcc, stft: spectral.Stft, block: signal.Block) -> Result<(), str> {
+    let mag: Vec<f64> = stft.magnitudes(block, 0u64)?
+    let sr_f: f64 = acc.sr.to_f64()
+    for k in 0..mag.len() {
+        let mut_band: u64 = 0u64
+        while mut_band < acc.bins.len() && k.to_f64() * sr_f / 4096.0 >= acc.bins[mut_band] {
+            mut_band += 1u64
+        }
+        let weight: f64 = if k == 0u64 || k + 1u64 == mag.len() { 1.0 } else { 2.0 }
+        let p: f64 = acc.powers[mut_band]
+        acc.powers[mut_band] = p + mag[k] * mag[k] * weight
+    }
+    .Ok(())
+}
+
+priv struct BandMeter {
+    acc: BandAcc,
+    stft: spectral.Stft,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    cursor: u64,
+    energy: f64,
+    frames: u64,
+}
+
+priv fn band_new(sr: u64) -> Result<BandMeter, str> {
+    let stft = spectral.Stft.new(4096)?
+    .Ok(BandMeter { acc: band_acc_new(sr), stft, left: Vec.filled(4096u64, 0.0f32), right: Vec.filled(4096u64, 0.0f32), cursor: 2048, energy: 0.0, frames: 0 })
+}
+
+priv fn band_hop(mut m: BandMeter) {
+    for j in 0..2048u64 {
+        m.left[j] = m.left[2048u64 + j]
+        m.right[j] = m.right[2048u64 + j]
+    }
+    for j in 2048u64..4096u64 {
+        m.left[j] = 0.0f32
+        m.right[j] = 0.0f32
+    }
+    m.cursor = 2048
+}
+
+priv fn band_block(mut m: BandMeter) -> Result<(), str> {
+    let block = signal.Block { left: m.left.clone(), right: m.right.clone() }
+    band_acc_frame(mut m.acc, m.stft, block)
+}
+
+priv fn band_push(mut m: BandMeter, left: [f32], right: [f32]) -> Result<(), str> {
+    let n = left.len()
+    let i = 0u64
+    while i < n {
+        let take = std.num.min<u64>(4096u64 - m.cursor, n - i)
+        for j in 0..take {
+            let lv = left[i + j]
+            let rv = right[i + j]
+            m.left[m.cursor + j] = lv
+            m.right[m.cursor + j] = rv
+            let lf = lv.to_f64()
+            let rf = rv.to_f64()
+            m.energy = m.energy + lf * lf + rf * rf
+        }
+        m.frames += take
+        i += take
+        m.cursor += take
+        if m.cursor == 4096 {
+            band_block(mut m)?
+            band_hop(mut m)
+        }
+    }
+    .Ok(())
+}
+
+priv fn band_finish(mut m: BandMeter) -> Result<Vec<std.json.Value>, str> {
+    let partial = m.cursor > 2048
+    for j in m.cursor..4096u64 {
+        m.left[j] = 0.0f32
+        m.right[j] = 0.0f32
+    }
+    band_block(mut m)?
+    if partial {
+        band_hop(mut m)
+        band_block(mut m)?
+    }
+    let total: f64 = {
+        let s = 0.0
+        for i in 0..m.acc.powers.len() { s = s + m.acc.powers[i] }
+        s
+    }
+    let sr = m.acc.sr
+    let out: Vec<std.json.Value> = Vec.with_capacity(m.acc.powers.len())
+    for i in 0..m.acc.powers.len() {
+        let o = std.json.object()
+        let lo: f64 = if i == 0u64 { 0.0 } else { m.acc.bins[i - 1u64] }
+        let hi: f64 = if i < m.acc.bins.len() { m.acc.bins[i] } else { sr.to_f64() / 2.0 }
+        o.push("loHz", fval(lo))
+        o.push("hiHz", fval(hi))
+        if total > 0.0 {
+            let p: f64 = m.acc.powers[i]
+            o.push("share", fval(r5(p / total)))
+            if m.frames > 0u64 {
+                let rms_power: f64 = m.energy / (2.0 * m.frames.to_f64()) * p / total
+                match power_db(rms_power) {
+                    .Some(db) => o.push("rmsDbfs", fval(db)),
+                    .None => o.push("rmsDbfs", .Null),
+                }
+            } else {
+                o.push("rmsDbfs", .Null)
+            }
+        } else {
+            o.push("share", .Null)
+            o.push("rmsDbfs", .Null)
+        }
+        out.push(o.finish())
+    }
+    .Ok(out)
+}
+
+priv struct TapMeter {
+    loud: levels.LoudnessMeter,
+    peak_left: levels.TruePeakMeter,
+    peak_right: levels.TruePeakMeter,
+    bands: BandMeter,
+    tones: Option<mastering.ToneStream>,
+    frames: u64,
+    sum_left: f64,
+    sum_right: f64,
+    peak: f64,
+    clips: u64,
+}
+
+priv fn tap_new(sr: u64, origin: u64, want_tones: bool) -> Result<TapMeter, str> {
+    let tones: Option<mastering.ToneStream> = if want_tones { .Some(mastering.ToneStream.new(sr, origin)?) } else { .None }
+    .Ok(TapMeter {
+        loud: levels.LoudnessMeter.new(sr), peak_left: levels.TruePeakMeter.new(), peak_right: levels.TruePeakMeter.new(),
+        bands: band_new(sr)?, tones, frames: 0, sum_left: 0.0, sum_right: 0.0, peak: 0.0, clips: 0,
+    })
+}
+
+priv fn tap_push(mut m: TapMeter, left: [f32], right: [f32]) -> Result<(), str> {
+    let n = left.len()
+    for i in 0..n {
+        let l = left[i].to_f64()
+        let r = right[i].to_f64()
+        m.sum_left += l * l
+        m.sum_right += r * r
+        let al = absf(l)
+        let ar = absf(r)
+        if al > m.peak { m.peak = al }
+        if ar > m.peak { m.peak = ar }
+        if al > 1.0 { m.clips += 1 }
+        if ar > 1.0 { m.clips += 1 }
+    }
+    m.frames += n
+    m.loud.push(left, right)
+    let _ = m.peak_left.push(left) ?? ()
+    let _ = m.peak_right.push(right) ?? ()
+    if m.tones is .Some { push_tones(mut m, left, right)? }
+    band_push(mut m.bands, left, right)
+}
+
+priv fn push_tones(mut m: TapMeter, left: [f32], right: [f32]) -> Result<(), str> {
+    let taken = std.mem.replace<Option<mastering.ToneStream>>(mut m.tones, .None)
+    let .Some(stream) = taken else { return .Ok(()) }
+    let done = stream.push(left, right)
+    m.tones = .Some(stream)
+    done
+}
+
+priv fn tap_finish(mut m: TapMeter) -> Result<std.json.Value, str> {
+    let left_peak = m.peak_left.finish()
+    let right_peak = m.peak_right.finish()
+    let true_peak = if right_peak > left_peak { right_peak } else { left_peak }
+    let count = m.frames * 2
+    let acc = m.sum_left + m.sum_right
+    let rms: Option<f64> = if count > 0 && acc > 0.0 { .Some(r3(10.0 * std.f64.log10(acc / count.to_f64()))) } else { .None }
+    let crest: Option<f64> = match rms {
+        .Some(v) => if m.peak > 0.0 { .Some(r3(20.0 * std.f64.log10(m.peak) - v)) } else { .None },
+        .None => .None,
+    }
+    let o = std.json.object()
+    o.push("lufs", opt_json(m.loud.finish()))
+    o.push("peakDbfs", opt_json(if m.peak > 0.0 { .Some(r3(20.0 * std.f64.log10(m.peak))) } else { .None }))
+    o.push("truePeakDbtp", opt_json(if m.frames > 0 && true_peak > 0.0 { .Some(r3(20.0 * std.f64.log10(true_peak))) } else { .None }))
+    o.push("crestDb", opt_json(crest))
+    o.push("rmsDbfs", opt_json(rms))
+    o.push("clip", bval(m.clips > 0u64))
+    o.push("clipCount", uval(m.clips))
+    o.push("bands", push_value_list(band_finish(mut m.bands)?))
+    if m.tones is .Some(stream) { o.push("monoTones", stream.finish()) }
+    .Ok(o.finish())
+}

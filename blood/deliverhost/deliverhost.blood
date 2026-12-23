@@ -371,18 +371,16 @@ priv fn film_archive(home: str, args: std.json.Value) -> Result<std.json.Value, 
         return .Err("ERROR: film needs nonempty audio up to 256 MiB; select fewer tracks or reduce maxSeconds")
     }
     let until: u64 = value(plan0, "untilFrame").as_u64() ?? 0
-    let stems: Vec<wav.Audio> = Vec.new<wav.Audio>()
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    pa.push("tap", .Str { value: ids[0].clone() })
+    pa.push("untilFrame", std.json.Value.from_u64(until))
+    let pl: std.json.Value = planner.plan(score, pa.finish(), inputs)?
+    let stems: Vec<wav.Audio> = renderer.collect(score, pl, ids.view_of(), inputs)?
     for i in 0..ids.len() {
-        let pa: std.json.ObjectBuilder = std.json.object()
-        pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
-        pa.push("tap", .Str { value: ids[i].clone() })
-        pa.push("untilFrame", std.json.Value.from_u64(until))
-        let pl: std.json.Value = planner.plan(score, pa.finish(), inputs)?
-        let stem: wav.Audio = renderer.render(score, pl, inputs)?
-        if stem.channels.len() != 2 || stem.channels[0].len() != frames {
+        if stems[i].channels.len() != 2 || stems[i].channels[0].len() != frames {
             return .Err("ERROR: film: stem ${ids[i]} length differs from the planned window")
         }
-        stems.push(stem)
     }
     let film_args: std.json.ObjectBuilder = std.json.object()
     film_args.push("revision", .Str { value: revision.clone() })
@@ -1438,8 +1436,16 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
         mut_final = measure(source_score, inputs, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)?
     }
     let final_score: std.json.Value = master_score(source_score, stage_devices, lim_id, base_params, final_gain, ceiling, chain_id, order)
-    let master_audio: wav.Audio = render_tap(final_score, inputs, "master")?
-    let premaster_audio: wav.Audio = render_tap(final_score, inputs, "premaster")?
+    let both: Vec<wav.Audio> = render_taps(final_score, inputs, ["master", "premaster"])?
+    both.reverse()
+    let master_audio: wav.Audio = match (try both.pop()).ok() {
+        .Some(a) => a,
+        .None => return .Err("ERROR: master: no render"),
+    }
+    let premaster_audio: wav.Audio = match (try both.pop()).ok() {
+        .Some(a) => a,
+        .None => return .Err("ERROR: master: no render"),
+    }
     let lufs: Option<f64> = lufs_of(master_audio)
     let lra: f64 = lra_of(master_audio)
     let tp: Option<f64> = true_peak_dbtp_of(master_audio)
@@ -1731,12 +1737,12 @@ priv fn master_chain_list(score: std.json.Value) -> std.json.Value {
     .List { items: out }
 }
 
-priv fn render_tap(score: std.json.Value, inputs: renderinputs.Inputs, tap: str) -> Result<wav.Audio, str> {
+priv fn render_taps(score: std.json.Value, inputs: renderinputs.Inputs, taps: [str]) -> Result<Vec<wav.Audio>, str> {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
-    pa.push("tap", .Str { value: tap.clone() })
+    pa.push("tap", .Str { value: taps[0].clone() })
     let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
-    renderer.render(score, plan, inputs)
+    renderer.collect(score, plan, taps, inputs)
 }
 
 priv fn master_nodes(score: std.json.Value) -> std.json.Value {

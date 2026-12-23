@@ -185,6 +185,130 @@ pub fn lufs(left: [f32], right: [f32], rate: u64) -> Option<f64> {
     .Some(r3(value))
 }
 
+@derive(Copy)
+priv struct KState {
+    sx1: f64
+    sx2: f64
+    sy1: f64
+    sy2: f64
+    hx1: f64
+    hx2: f64
+    hy1: f64
+    hy2: f64
+}
+
+priv fn k_state() -> KState {
+    KState { sx1: 0.0, sx2: 0.0, sy1: 0.0, sy2: 0.0, hx1: 0.0, hx2: 0.0, hy1: 0.0, hy2: 0.0 }
+}
+
+priv fn k_step(mut st: KState, x: f32, shelf: KWeightingStage, hp: KWeightingStage) -> f64 {
+    let v = x.to_f64()
+    let s = shelf.b0 * v + shelf.b1 * st.sx1 + shelf.b2 * st.sx2 - shelf.a1 * st.sy1 - shelf.a2 * st.sy2
+    st.sx2 = st.sx1
+    st.sx1 = v
+    st.sy2 = st.sy1
+    st.sy1 = s
+    let h = hp.b0 * s + hp.b1 * st.hx1 + hp.b2 * st.hx2 - hp.a1 * st.hy1 - hp.a2 * st.hy2
+    st.hx2 = st.hx1
+    st.hx1 = s
+    st.hy2 = st.hy1
+    st.hy1 = h
+    h * h
+}
+
+@derive(Copy)
+priv struct Mark {
+    at: u64
+    left: f64
+    right: f64
+}
+
+pub struct LoudnessMeter {
+    kw: Option<KWeightingCoefficients>
+    block: u64
+    hop: u64
+    count: u64
+    next: u64
+    head: u64
+    marks: Vec<Mark>
+    powers: Vec<f64>
+    left: KState
+    right: KState
+    left_sum: f64
+    right_sum: f64
+}
+
+pub fn LoudnessMeter.new(rate: u64) -> LoudnessMeter {
+    let raw = std.f64.floor(0.4 * rate.to_f64()).to_u64()
+    let block = if raw < 1 { 1 } else { raw }
+    let hop = if block / 4 < 1 { 1 } else { block / 4 }
+    let marks: Vec<Mark> = [Mark { at: 0, left: 0.0, right: 0.0 }]
+    LoudnessMeter { kw: k_weighting_coefficients(rate), block, hop, count: 0, next: hop, head: 0, marks, powers: [], left: k_state(), right: k_state(), left_sum: 0.0, right_sum: 0.0 }
+}
+
+pub fn LoudnessMeter.push(mut m: LoudnessMeter, left: [f32], right: [f32]) {
+    let (shelf, hp) = match m.kw {
+        .Some(kw) => (kw.shelf, kw.hp),
+        .None => return,
+    }
+    let n = std.num.min(left.len(), right.len())
+    let l = m.left
+    let r = m.right
+    let left_sum = m.left_sum
+    let right_sum = m.right_sum
+    let block_f = m.block.to_f64()
+    for i in 0..n {
+        left_sum += k_step(mut l, left[i], shelf, hp)
+        right_sum += k_step(mut r, right[i], shelf, hp)
+        m.count += 1
+        if m.head < m.marks.len() && m.count == m.marks[m.head].at + m.block {
+            let mark = m.marks[m.head]
+            m.powers.push((left_sum - mark.left) / block_f + (right_sum - mark.right) / block_f)
+            m.head += 1
+        }
+        if m.count == m.next {
+            if m.head > 0 && m.head == m.marks.len() {
+                m.marks.clear()
+                m.head = 0
+            }
+            m.marks.push(Mark { at: m.count, left: left_sum, right: right_sum })
+            m.next += m.hop
+        }
+    }
+    m.left = l
+    m.right = r
+    m.left_sum = left_sum
+    m.right_sum = right_sum
+}
+
+pub fn LoudnessMeter.finish(m: LoudnessMeter) -> Option<f64> {
+    let z_abs = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let kept_count: u64 = 0
+    let kept_sum: f64 = 0.0
+    for i in 0..m.powers.len() {
+        let p = m.powers[i]
+        if p >= z_abs {
+            kept_count += 1
+            kept_sum += p
+        }
+    }
+    if kept_count == 0 { return .None }
+    let z_rel = std.f64.pow(10.0, (to_l(kept_sum / kept_count.to_f64()) - 10.0 + 0.691) / 10.0)
+    let gated_count: u64 = 0
+    let gated_sum: f64 = 0.0
+    for i in 0..m.powers.len() {
+        let p = m.powers[i]
+        if p >= z_abs && p >= z_rel {
+            gated_count += 1
+            gated_sum += p
+        }
+    }
+    if gated_count == 0 { return .None }
+    let value = to_l(gated_sum / gated_count.to_f64())
+    if !std.f64.is_finite(value) { return .None }
+    .Some(r3(value))
+}
+
 pub fn lra_from_powers(powers: [f64]) -> f64 {
     let z_abs = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
     let abs_vals: Vec<f64> = Vec.with_capacity(powers.len())
@@ -305,30 +429,14 @@ priv fn true_peak_phases() -> Vec<f64> {
 
 priv fn true_peak_channel(x: [f32], n: u64) -> f64 {
     if n == 0 { return 0.0 }
-    let peak: f64 = 0.0
-    for i in 0..n {
-        let a = abs_f64(x[i].to_f64())
-        if a > peak { peak = a }
+    let meter = TruePeakMeter.new()
+    let at = 0u64
+    while at < n {
+        let end = std.num.min<u64>(n, at + 4096u64)
+        meter_run(mut meter, x[at..end], true)
+        at = end
     }
-    let phases = true_peak_phases()
-    for p in 1..4u64 {
-        let base = p * 32
-        let c: u64 = 0
-        while c <= n {
-            let y: f64 = 0.0
-            for j in 0..32u64 {
-                let cj = c + j
-                if cj >= TRUE_PEAK_BEHIND {
-                    let idx = cj - TRUE_PEAK_BEHIND
-                    if idx < n { y += phases[base + j] * x[idx].to_f64() }
-                }
-            }
-            let a = abs_f64(y)
-            if a > peak { peak = a }
-            c += 1
-        }
-    }
-    peak
+    meter.finish()
 }
 
 pub fn true_peak(left: [f32], right: [f32]) -> f64 {
@@ -418,21 +526,30 @@ pub enum MeterError { Finished }
 
 pub struct TruePeakMeter {
     pub peak: f64,
-    hist: Vec<f32>,
+    work: Vec<f64>,
     count: u64,
     next_center: u64,
     finished: bool,
     phases: Vec<f64>,
+    bound: f64,
 }
 
 pub fn TruePeakMeter.new() -> TruePeakMeter {
+    let phases = true_peak_phases()
+    let bound = 0.0
+    for p in 1..4u64 {
+        let sum = 0.0
+        for j in 0..32u64 { sum += abs_f64(phases[p * 32u64 + j]) }
+        if sum > bound { bound = sum }
+    }
     TruePeakMeter {
         peak: 0.0,
-        hist: Vec.filled(31, 0.0f32),
+        work: Vec.filled(31, 0.0),
         count: 0,
         next_center: 0,
         finished: false,
-        phases: true_peak_phases(),
+        phases,
+        bound: bound + 1e-9,
     }
 }
 
@@ -455,49 +572,77 @@ pub fn TruePeakMeter.finish(mut m: TruePeakMeter) -> f64 {
     m.peak
 }
 
+priv const PEAK_SPAN: u64 = 64
+
+priv fn scan_peak(work: [f64], phases: [f64], bound: f64, from: u64, until: u64, floor: f64) -> f64 {
+    let peak = floor
+    let start = from
+    while start < until {
+        let stop = std.num.min<u64>(until, start + PEAK_SPAN)
+        let loudest = 0.0
+        for i in start..stop + 31u64 {
+            let a = abs_f64(work[i])
+            if a > loudest { loudest = a }
+        }
+        if loudest * bound <= peak {
+            start = stop
+            continue
+        }
+        let c = start
+        while c + 4u64 <= stop {
+            let first = std.simd.f64x4.splat(0.0)
+            let second = std.simd.f64x4.splat(0.0)
+            let third = std.simd.f64x4.splat(0.0)
+            for j in 0..32u64 {
+                let v = std.simd.f64x4.load_slice(work, c + j)
+                first = std.simd.f64x4.add(first, std.simd.f64x4.mul(std.simd.f64x4.splat(phases[32u64 + j]), v))
+                second = std.simd.f64x4.add(second, std.simd.f64x4.mul(std.simd.f64x4.splat(phases[64u64 + j]), v))
+                third = std.simd.f64x4.add(third, std.simd.f64x4.mul(std.simd.f64x4.splat(phases[96u64 + j]), v))
+            }
+            let zero = std.simd.f64x4.splat(0.0)
+            let high = std.simd.f64x4.max(first, std.simd.f64x4.max(second, third))
+            let low = std.simd.f64x4.min(first, std.simd.f64x4.min(second, third))
+            let tops = std.simd.f64x4.to_array(std.simd.f64x4.max(high, zero - low))
+            for k in 0..4u64 { if tops[k] > peak { peak = tops[k] } }
+            c += 4
+        }
+        while c < stop {
+            for p in 1..4u64 {
+                let y = 0.0
+                for j in 0..32u64 { y += phases[p * 32u64 + j] * work[c + j] }
+                let a = abs_f64(y)
+                if a > peak { peak = a }
+            }
+            c += 1
+        }
+        start = stop
+    }
+    peak
+}
+
 priv fn meter_run(mut m: TruePeakMeter, x: [f32], real: bool) {
     let h: u64 = 31
     let n = x.len()
-    let total = h + n
-    let w: Vec<f32> = Vec.with_capacity(total)
-    for j in 0..h { w.push(m.hist[j]) }
-    for j in 0..n { w.push(x[j]) }
+    for j in 0..n {
+        let v = x[j].to_f64()
+        m.work.push(v)
+        if real {
+            let a = abs_f64(v)
+            if a > m.peak { m.peak = a }
+        }
+    }
     let after = m.count + n
     let stop = if after > TRUE_PEAK_AHEAD { after - TRUE_PEAK_AHEAD } else { 0 }
-    let phases = m.phases
-    let c = m.next_center
-    while c < stop {
-        for p in 1..4u64 {
-            let base = p * 32
-            let y: f64 = 0.0
-            for j in 0..32u64 {
-                let cj = c + j
-                if cj >= TRUE_PEAK_BEHIND {
-                    let idx = cj - TRUE_PEAK_BEHIND
-                    if idx < after {
-                        let wi = idx + h - m.count
-                        y += phases[base + j] * w[wi].to_f64()
-                    }
-                }
-            }
-            let a = abs_f64(y)
-            if a > m.peak { m.peak = a }
-        }
-        c += 1
-    }
-    if after > TRUE_PEAK_AHEAD {
-        let next = after - TRUE_PEAK_AHEAD
-        if next > m.next_center { m.next_center = next }
+    if stop > m.next_center {
+        let base = m.next_center + h - TRUE_PEAK_BEHIND - m.count
+        m.peak = scan_peak(m.work.view_of(), m.phases.view_of(), m.bound, base, base + (stop - m.next_center), m.peak)
+        m.next_center = stop
     }
     if real {
-        for j in 0..n {
-            let a = abs_f64(x[j].to_f64())
-            if a > m.peak { m.peak = a }
-        }
         m.count = after
-        m.hist.clear()
-        for j in 0..h { m.hist.push(w[n + j]) }
+        for j in 0..h { m.work[j] = m.work[n + j] }
     }
+    m.work.truncate(h)
 }
 
 pub fn true_peak_stream_chunks(left: [f32], right: [f32], chunk: u64) -> f64 {

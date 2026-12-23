@@ -18,7 +18,30 @@ priv struct Slot {
     key_active: bool,
 }
 
+pub struct Insert {
+    pub node: str
+    pub device: str
+    pub from: u64
+    pub until: u64
+}
+
+priv struct Probe {
+    window: u64,
+    slot: u64,
+    det: bool,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+priv struct Window {
+    node: str,
+    probe: bool,
+    first_raw: u64,
+    frames: u64,
+}
+
 priv struct NodeState {
+    probes: Vec<Probe>,
     id: str,
     kind: str,
     silent: bool,
@@ -999,6 +1022,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         silent: silent,
         det_src: det_src,
         upstream_frames: upstream_frames,
+        probes: [],
         has_notes: runs_source2,
         notes: mut_notes,
         has_controls: has_controls,
@@ -1684,14 +1708,14 @@ priv fn lim_centred_peak(obs: view LimState, i: u64, floor: f64) -> f64 {
     let size = obs.size
     for ch in 0..2u64 {
         let wmax = 0.0
-        let win: Vec<f64> = Vec.with_capacity<f64>(33)
+        let win: [f64; 32] = [0.0; 32]
         for j in 0..32u64 {
             let idx = ii + j.to_i64() - 16i64
             let v = if idx < 0i64 { 0.0 } else {
                 let q = idx.to_u64() % size
                 if ch == 0u64 { obs.ring_l[q] } else { obs.ring_r[q] }
             }
-            win.push(v)
+            win[j] = v
             let a = std.f64.abs(v)
             if a > wmax { wmax = a }
         }
@@ -1842,6 +1866,7 @@ priv fn process_slot(
         let max_tr_red = 0.0
         let key_peak = -1.0
         let key_at = 0i64
+        let bl = single_block(0.0f32, 0.0f32)
         for i in 0..n {
             let orig_l = block.left[i]
             let orig_r = block.right[i]
@@ -1858,7 +1883,8 @@ priv fn process_slot(
                     key_at = i.to_i64()
                 }
             }
-            let bl = single_block(orig_l, orig_r)
+            bl.left[0] = orig_l
+            bl.right[0] = orig_r
             let sub_ctx = signal.Context {
                 frame: ctx.frame + i,
                 bpm: ctx.bpm,
@@ -1993,8 +2019,7 @@ priv struct Prepared {
     events: schedule.EventSchedule,
     tm: timing.Timing,
     base: MeterCtx,
-    tap: str,
-    first_raw: u64,
+    windows: Vec<Window>,
     end: u64,
     graph: std.json.Value,
 }
@@ -2009,12 +2034,6 @@ priv struct Job {
     det: signal.Block,
     keys: Vec<Option<signal.Block>>,
     failed: bool,
-}
-
-priv struct Mixed {
-    left: Vec<f32>,
-    right: Vec<f32>,
-    accs: Vec<TelAcc>,
 }
 
 priv fn node_block(
@@ -2187,6 +2206,18 @@ priv fn node_block(
                 }
             }
         }
+        if node.probes.len() > 0 {
+            let detected = det_src && (is_source || node.slots[si].det_dev.is_some())
+            let audible = !(det_src && is_source)
+            for p in 0..node.probes.len() {
+                if node.probes[p].slot != si { continue }
+                if node.probes[p].det {
+                    if detected { push_block(mut node.probes[p].left, mut node.probes[p].right, det_block) }
+                } else if audible {
+                    push_block(mut node.probes[p].left, mut node.probes[p].right, block)
+                }
+            }
+        }
     }
     match signal.first_invalid(block) {
         .Some(fi) => return .Err("renderer: non-finite output in node ${node_id} at frame ${block_start + fi}"),
@@ -2220,17 +2251,28 @@ priv fn node_sidechains(mut mixer: mixgraph.Mixer, node: NodeState, frames: u64)
     out
 }
 
-priv fn append_tap(mut left: Vec<f32>, mut right: Vec<f32>, tb: signal.Block, block_start: u64, n: u64, first_raw: u64, frames: u64) {
-    let win_hi_limit = first_raw + frames
-    let win_lo = if block_start > first_raw { block_start } else { first_raw }
-    let win_hi = if block_start + n < win_hi_limit { block_start + n } else { win_hi_limit }
-    if win_lo < win_hi {
-        let start_i = win_lo - block_start
-        let count = win_hi - win_lo
-        for k in 0..count {
-            left.push(tb.left[start_i + k])
-            right.push(tb.right[start_i + k])
-        }
+priv fn push_block(mut left: Vec<f32>, mut right: Vec<f32>, block: signal.Block) {
+    for i in 0..block.left.len() {
+        left.push(block.left[i])
+        right.push(block.right[i])
+    }
+}
+
+priv fn deliver(window: u64, left: [f32], right: [f32], block_start: u64, windows: Vec<Window>, sink: (u64, [f32], [f32]) -> ()) {
+    let first_raw = windows[window].first_raw
+    let limit = first_raw + windows[window].frames
+    let lo = if block_start > first_raw { block_start } else { first_raw }
+    let hi = if block_start + left.len() < limit { block_start + left.len() } else { limit }
+    if lo < hi { sink(window, left[lo - block_start..hi - block_start], right[lo - block_start..hi - block_start]) }
+}
+
+priv fn drain_probes(mut node: NodeState, windows: Vec<Window>, block_start: u64, sink: (u64, [f32], [f32]) -> ()) {
+    for p in 0..node.probes.len() {
+        if node.probes[p].left.len() == 0 { continue }
+        let at = node.probes[p].window
+        deliver(at, node.probes[p].left.view_of(), node.probes[p].right.view_of(), block_start, windows, { w, l, r => sink(w, l, r) })
+        node.probes[p].left.clear()
+        node.probes[p].right.clear()
     }
 }
 
@@ -2240,13 +2282,11 @@ priv fn mix_serial(
     mut events: schedule.EventSchedule,
     tm: timing.Timing,
     base: MeterCtx,
-    tap: str,
-    first_raw: u64,
+    windows: Vec<Window>,
     end: u64,
-) -> Result<Mixed, str> {
+    sink: (u64, [f32], [f32]) -> (),
+) -> Result<Vec<TelAcc>, str> {
     let frames = base.plan_frames
-    let out_l: Vec<f32> = Vec.with_capacity<f32>(frames)
-    let out_r: Vec<f32> = Vec.with_capacity<f32>(frames)
     let tel_accs: Vec<TelAcc> = Vec.new<TelAcc>()
     let lim_states: Vec<Option<LimState>> = Vec.new<Option<LimState>>()
     if base.want {
@@ -2263,8 +2303,6 @@ priv fn mix_serial(
             plan_until: base.plan_until, plan_frames: frames, want: base.want,
         }
         let slot_linear = 0u64
-        let tap_block: Option<signal.Block> = .None
-        let mut_tap = tap_block
         for ni in 0..nodes.len() {
             let node_id = nodes[ni].id.clone()
             let block = match mixgraph.input(mut mixer, node_id, n) {
@@ -2285,23 +2323,18 @@ priv fn mix_serial(
                 .Ok(_) => {},
                 .Err(e) => return .Err("MIX: ${e}"),
             }
-            if node_id == tap {
+            drain_probes(mut nodes[ni], windows, block_start, { w, l, r => sink(w, l, r) })
+            for w in 0..windows.len() {
+                if windows[w].probe || windows[w].node != node_id { continue }
                 match mixgraph.output(mixer, node_id) {
-                    .Ok(ob) => {
-                        mut_tap = .Some(ob)
-                    },
+                    .Ok(ob) => deliver(w, ob.left.view_of(), ob.right.view_of(), block_start, windows, { i, l, r => sink(i, l, r) }),
                     .Err(e) => return .Err("MIX: ${e}"),
                 }
             }
         }
-        let tb = match mut_tap {
-            .Some(x) => x,
-            .None => return .Err("renderer: tap ${tap} was not posted"),
-        }
-        append_tap(mut out_l, mut out_r, tb, block_start, n, first_raw, frames)
         block_start += n
     }
-    .Ok(Mixed { left: out_l, right: out_r, accs: tel_accs })
+    .Ok(tel_accs)
 }
 
 priv fn slice_f32(src: [f32], from: u64, n: u64) -> Vec<f32> {
@@ -2389,12 +2422,11 @@ priv fn mix_parallel(
     events: schedule.EventSchedule,
     tm: timing.Timing,
     base: MeterCtx,
-    tap: str,
-    first_raw: u64,
+    windows: Vec<Window>,
     end: u64,
     threads: u64,
-) -> Option<Mixed> needs { std.tasks.Tasks } {
-    let frames = base.plan_frames
+    sink: (u64, [f32], [f32]) -> (),
+) -> Option<Vec<TelAcc>> needs { std.tasks.Tasks } {
     let depth = 0u64
     for i in 0..levels.len() { if levels[i] + 1 > depth { depth = levels[i] + 1 } }
     let groups: Vec<Vec<Job>> = []
@@ -2429,13 +2461,10 @@ priv fn mix_parallel(
         })
         group_nodes[levels[ni]].push(ni)
     }
-    let out_l: Vec<f32> = Vec.with_capacity<f32>(frames)
-    let out_r: Vec<f32> = Vec.with_capacity<f32>(frames)
     let start = 0u64
     while start < end {
         let rem = end - start
         let count = if rem > WINDOW_FRAMES { WINDOW_FRAMES } else { rem }
-        let mut_tap: Option<signal.Block> = .None
         for level in 0..depth {
             for j in 0..groups[level].len() {
                 let id = groups[level][j].node.id.clone()
@@ -2466,21 +2495,19 @@ priv fn mix_parallel(
                     if mixgraph.detector(mut mixer, id, groups[level][j].det).is_err() { return .None }
                 }
                 if mixgraph.post(mut mixer, id, groups[level][j].block).is_err() { return .None }
-                if id == tap {
-                    mut_tap = match mixgraph.output(mixer, id) {
-                        .Ok(ob) => .Some(ob),
+                drain_probes(mut groups[level][j].node, windows, start, { w, l, r => sink(w, l, r) })
+                for w in 0..windows.len() {
+                    if windows[w].probe || windows[w].node != id { continue }
+                    match mixgraph.output(mixer, id) {
+                        .Ok(ob) => deliver(w, ob.left.view_of(), ob.right.view_of(), start, windows, { i, l, r => sink(i, l, r) }),
                         .Err(_) => return .None,
                     }
                 }
             }
         }
-        match mut_tap {
-            .Some(tb) => append_tap(mut out_l, mut out_r, tb, start, count, first_raw, frames),
-            .None => return .None,
-        }
         start += count
     }
-    .Some(Mixed { left: out_l, right: out_r, accs: ordered_accs(mut groups, group_nodes) })
+    .Some(ordered_accs(mut groups, group_nodes))
 }
 
 priv fn empty_acc() -> TelAcc {
@@ -2524,7 +2551,7 @@ priv fn ordered_accs(mut groups: Vec<Vec<Job>>, group_nodes: Vec<Vec<u64>>) -> V
     out
 }
 
-priv fn prepare(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool) -> Result<Prepared, str> {
+priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool) -> Result<Prepared, str> {
     let pl = parse_plan(plan)?
     let rate = pl.rate
     let frames = pl.frames
@@ -2551,22 +2578,17 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, inputs: rende
         .Err(e) => return .Err("MIX: ${e}"),
     }
     let mut_m = m
-    match graph.get_view("nodes") {
-        .Some(nv) => match find_item_by_id(nv, pl.tap) {
-            .Some(_) => {},
-            .None => return .Err("INVALID_PLAN: plan.tap ${pl.tap} is not a graph node"),
-        },
-        .None => return .Err("renderer: graph has no nodes"),
+    let windows: Vec<Window> = Vec.with_capacity<Window>(taps.len() + inserts.len())
+    for i in 0..taps.len() {
+        let latency = match graph.get_view("nodes") {
+            .Some(nv) => match find_item_by_id(nv, taps[i]) {
+                .Some(node) => ms_to_frames(get_f64(node, "pathMs", 0.0), rate),
+                .None => return .Err("INVALID_PLAN: plan.tap ${taps[i]} is not a graph node"),
+            },
+            .None => return .Err("renderer: graph has no nodes"),
+        }
+        windows.push(Window { node: taps[i].clone(), probe: false, first_raw: pl.from + latency, frames })
     }
-    let tap_node = match graph.get_view("nodes") {
-        .Some(nv) => match find_item_by_id(nv, pl.tap) {
-            .Some(x) => x,
-            .None => return .Err("INVALID_PLAN: plan.tap ${pl.tap} is not a graph node"),
-        },
-        .None => return .Err("renderer: graph has no nodes"),
-    }
-    let tap_path_ms = get_f64(tap_node, "pathMs", 0.0)
-    let tap_latency = ms_to_frames(tap_path_ms, rate)
     let order = mixgraph.order(mut_m)
     let dsl_bytes = graph_dsl_bytes(graph)?
     if mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes) > MAX_OUTPUT_BYTES {
@@ -2701,8 +2723,29 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, inputs: rende
             rack.schedule_choke(mut nodes[node_i].slots[slot_i].dev, mk.frame, mk.group)?
         }
     }
-    let first_raw = pl.from + tap_latency
-    let end = pl.until + tap_latency
+    for i in 0..inserts.len() {
+        let found = false
+        for ni in 0..nodes.len() {
+            if nodes[ni].id != inserts[i].node { continue }
+            for si in 0..nodes[ni].slots.len() {
+                if nodes[ni].slots[si].id != inserts[i].device { continue }
+                let first_raw = inserts[i].from + nodes[ni].slots[si].offset_frames + rack.latency(nodes[ni].slots[si].dev)
+                let length = if inserts[i].until > inserts[i].from { inserts[i].until - inserts[i].from } else { 0u64 }
+                let at = windows.len()
+                windows.push(Window { node: inserts[i].node.clone(), probe: true, first_raw, frames: length })
+                nodes[ni].probes.push(Probe { window: at, slot: si, det: false, left: [], right: [] })
+                if nodes[ni].det_src { nodes[ni].probes.push(Probe { window: at, slot: si, det: true, left: [], right: [] }) }
+                found = true
+                break
+            }
+            break
+        }
+        if !found { return .Err("renderer: insert ${inserts[i].device} is not on node ${inserts[i].node}") }
+    }
+    let end = 0u64
+    for w in 0..windows.len() {
+        if windows[w].first_raw + windows[w].frames > end { end = windows[w].first_raw + windows[w].frames }
+    }
     let base = MeterCtx { rate: rate, block_start: 0u64, plan_from: pl.from, plan_until: pl.until, plan_frames: frames, want: want_tel }
     .Ok(Prepared {
         mixer: mut_m,
@@ -2710,48 +2753,185 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, inputs: rende
         events: mut_ev,
         tm: tm,
         base: base,
-        tap: pl.tap.clone(),
-        first_raw: first_raw,
+        windows: windows,
         end: end,
         graph: graph,
     })
 }
 
-priv fn render_inner(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool) -> Result<(wav.Audio, std.json.Value), str> {
-    let ready = prepare(score_value, plan, inputs, want_tel)?
-    let mixed = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.tap, ready.first_raw, ready.end)?
-    finish_render(mixed, ready.graph, ready.tap, ready.base.rate, ready.base.plan_frames)
+priv fn trims(graph: std.json.Value, windows: Vec<Window>, rate: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(windows.len())
+    for i in 0..windows.len() {
+        out.push(if windows[i].probe { .None } else { ceiling.retained_at(graph, windows[i].node, rate) })
+    }
+    out
 }
 
-priv fn render_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(wav.Audio, std.json.Value), str> needs { std.tasks.Tasks } {
-    let ready = prepare(score_value, plan, inputs, want_tel)?
+priv fn trim_held(limits: Vec<Option<f64>>, mut left: Vec<Vec<f32>>, mut right: Vec<Vec<f32>>, rate: u64) -> Result<(), str> {
+    for i in 0..limits.len() {
+        let .Some(limit) = limits[i] else { continue }
+        let channels: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2)
+        channels.push(std.mem.replace<Vec<f32>>(mut left[i], []))
+        channels.push(std.mem.replace<Vec<f32>>(mut right[i], []))
+        let audio = wav.Audio { rate, channels }
+        ceiling.trim(mut audio, limit)?
+        left[i] = std.mem.replace<Vec<f32>>(mut audio.channels[0], [])
+        right[i] = std.mem.replace<Vec<f32>>(mut audio.channels[1], [])
+    }
+    .Ok(())
+}
+
+priv fn held(limits: Vec<Option<f64>>, frames: u64) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(limits.len())
+    for i in 0..limits.len() {
+        out.push(if limits[i].is_some() { Vec.with_capacity<f32>(frames) } else { [] })
+    }
+    out
+}
+
+priv fn append(mut out: Vec<f32>, data: [f32]) {
+    for i in 0..data.len() { out.push(data[i]) }
+}
+
+priv fn telemetry_json(mut accs: Vec<TelAcc>) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    for slot in mut accs {
+        let acc = std.mem.replace<TelAcc>(mut slot, empty_acc())
+        out.push(acc.id, finish_tel(acc))
+    }
+    out.finish()
+}
+
+priv fn run_serial(mut ready: Prepared, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> {
+    let rate = ready.base.rate
+    let limits = trims(ready.graph, ready.windows, rate)
+    let left = held(limits, ready.base.plan_frames)
+    let right = held(limits, ready.base.plan_frames)
+    let accs = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+        if limits[w].is_some() {
+            append(mut left[w], l)
+            append(mut right[w], r)
+        } else {
+            sink(w, l, r)
+        }
+    })?
+    trim_held(limits, mut left, mut right, rate)?
+    for i in 0..limits.len() {
+        if limits[i].is_none() { continue }
+        let l = std.mem.replace<Vec<f32>>(mut left[i], [])
+        let r = std.mem.replace<Vec<f32>>(mut right[i], [])
+        let at = 0u64
+        while at < l.len() {
+            let stop = std.num.min<u64>(l.len(), at + BLOCK_FRAMES)
+            sink(i, l[at..stop], r[at..stop])
+            at = stop
+        }
+    }
+    .Ok(telemetry_json(mut accs))
+}
+
+pub fn stream(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> {
+    let ready = prepare(score_value, plan, taps, inserts, inputs, want_tel)?
+    run_serial(mut ready, { w, l, r => sink(w, l, r) })
+}
+
+priv fn buffers(count: u64, frames: u64) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(count)
+    for _ in 0..count { out.push(Vec.with_capacity<f32>(frames)) }
+    out
+}
+
+priv fn prepare_retained(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool) -> Result<Prepared, str> {
+    let ready = prepare(score_value, plan, taps, [], inputs, want_tel)?
+    if mem_add(mem_mul(ready.base.plan_frames * 8u64, taps.len()), inputs.memory_bytes) > MAX_OUTPUT_BYTES {
+        return .Err(mem_error("retained nodes"))
+    }
+    .Ok(ready)
+}
+
+priv fn audios(mut left: Vec<Vec<f32>>, mut right: Vec<Vec<f32>>, rate: u64, frames: u64) -> Result<Vec<wav.Audio>, str> {
+    let out: Vec<wav.Audio> = Vec.with_capacity<wav.Audio>(left.len())
+    for i in 0..left.len() {
+        if left[i].len() != frames { return .Err("renderer: output length mismatch") }
+        let channels: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2)
+        channels.push(std.mem.replace<Vec<f32>>(mut left[i], []))
+        channels.push(std.mem.replace<Vec<f32>>(mut right[i], []))
+        out.push(wav.Audio { rate, channels })
+    }
+    .Ok(out)
+}
+
+priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool) -> Result<(Vec<wav.Audio>, std.json.Value), str> {
+    let ready = prepare_retained(score_value, plan, taps, inputs, want_tel)?
+    let frames = ready.base.plan_frames
+    let rate = ready.base.rate
+    let limits = trims(ready.graph, ready.windows, rate)
+    let left = buffers(taps.len(), frames)
+    let right = buffers(taps.len(), frames)
+    let accs = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
+        append(mut left[w], l)
+        append(mut right[w], r)
+    })?
+    trim_held(limits, mut left, mut right, rate)?
+    .Ok((audios(mut left, mut right, rate, frames)?, telemetry_json(mut accs)))
+}
+
+priv fn collect_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks } {
+    let ready = prepare_retained(score_value, plan, taps, inputs, want_tel)?
     let levels = mixgraph.levels(ready.mixer)
     let width = if threads == 0 { std.num.min<u64>(std.tasks.Tasks.width(), MAX_THREADS) } else { threads }
     let count = thread_count(width, threads == 0, ready.nodes, levels, ready.end)
-    if count < 2 { return render_inner(score_value, plan, inputs, want_tel) }
+    if count < 2 { return collect_inner(score_value, plan, taps, inputs, want_tel) }
+    let frames = ready.base.plan_frames
+    let rate = ready.base.rate
+    let limits = trims(ready.graph, ready.windows, rate)
+    let left = buffers(taps.len(), frames)
+    let right = buffers(taps.len(), frames)
     let nodes = std.mem.replace<Vec<NodeState>>(mut ready.nodes, [])
-    match mix_parallel(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.tap, ready.first_raw, ready.end, count) {
-        .Some(mixed) => finish_render(mixed, ready.graph, ready.tap, ready.base.rate, ready.base.plan_frames),
-        .None => render_inner(score_value, plan, inputs, want_tel),
+    let mixed = mix_parallel(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, count, { w, l, r =>
+        append(mut left[w], l)
+        append(mut right[w], r)
+    })
+    let accs = match move mixed {
+        .Some(found) => found,
+        .None => return collect_inner(score_value, plan, taps, inputs, want_tel),
     }
+    trim_held(limits, mut left, mut right, rate)?
+    .Ok((audios(mut left, mut right, rate, frames)?, telemetry_json(mut accs)))
 }
 
-priv fn finish_render(move mixed: Mixed, graph: std.json.Value, tap: str, rate: u64, frames: u64) -> Result<(wav.Audio, std.json.Value), str> {
-    if mixed.left.len() != frames {
-        return .Err("renderer: output length mismatch")
+pub fn retention(plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<u64, str> {
+    let pl = parse_plan(plan)?
+    let room = if MAX_OUTPUT_BYTES > inputs.memory_bytes { MAX_OUTPUT_BYTES - inputs.memory_bytes } else { 0u64 }
+    let each = std.num.max<u64>(1u64, pl.frames * 8u64)
+    .Ok(std.num.max<u64>(1u64, room / each))
+}
+
+pub fn collect(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs) -> Result<Vec<wav.Audio>, str> {
+    let (out, _) = collect_inner(score_value, plan, taps, inputs, false)?
+    .Ok(out)
+}
+
+pub fn collect_parallel(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs) -> Result<Vec<wav.Audio>, str> needs { std.tasks.Tasks } {
+    let (out, _) = collect_threads(score_value, plan, taps, inputs, false, 0)?
+    .Ok(out)
+}
+
+priv fn single(move found: (Vec<wav.Audio>, std.json.Value)) -> Result<(wav.Audio, std.json.Value), str> {
+    let (out, telemetry) = found
+    let audio = match (try out.pop()).ok() {
+        .Some(a) => a,
+        .None => return .Err("renderer: output length mismatch"),
     }
-    let tel_accs: Vec<TelAcc> = std.mem.replace<Vec<TelAcc>>(mut mixed.accs, [])
-    let channels: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(2)
-    channels.push(std.mem.replace<Vec<f32>>(mut mixed.left, []))
-    channels.push(std.mem.replace<Vec<f32>>(mut mixed.right, []))
-    let audio = wav.Audio { rate, channels }
-    if ceiling.retained_at(graph, tap, rate) is .Some(limit) {
-        ceiling.trim(mut audio, limit)?
-    }
-    let tel_out: std.json.ObjectBuilder = std.json.object()
-    for i in 0..tel_accs.len() {
-        let acc = std.mem.replace<TelAcc>(mut tel_accs[i], empty_acc())
-        tel_out.push(acc.id, finish_tel(acc))
-    }
-    .Ok((audio, tel_out.finish()))
+    .Ok((audio, telemetry))
+}
+
+priv fn render_inner(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool) -> Result<(wav.Audio, std.json.Value), str> {
+    let tap = get_str(plan, "tap", "master")
+    single(collect_inner(score_value, plan, [tap], inputs, want_tel)?)
+}
+
+priv fn render_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(wav.Audio, std.json.Value), str> needs { std.tasks.Tasks } {
+    let tap = get_str(plan, "tap", "master")
+    single(collect_threads(score_value, plan, [tap], inputs, want_tel, threads)?)
 }

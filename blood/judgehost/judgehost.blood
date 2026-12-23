@@ -12,12 +12,6 @@ priv const DYNAMICS_FIELDS: [str; 4] = ["startMs", "grDb", "atMs", "triggerMs"]
 priv const DYNAMICS_METHOD: str = "Windows partition the selection (<=64, >=100 ms). grDb is the strongest reduction in the window, atMs the output moment that carried it and triggerMs the input moment that demanded it (limiter: the inter-sample peak centre; compressor: loudest detector sample in that block), all latency-aligned to the score timeline relative to the selection start. Only windows above 0.1 dB are listed."
 priv const BAND_METHOD: str = "Estimated post-fader band RMS from 4096-sample Hann power shares. Taps are not additive. Check overlap with masking and master impact with contribution."
 
-priv struct BandAcc {
-    bins: Vec<f64>,
-    powers: Vec<f64>,
-    sr: u64,
-}
-
 priv fn sval(s: str) -> std.json.Value {
     .Str { value: s.clone() }
 }
@@ -280,148 +274,6 @@ priv fn measure_num(v: std.json.Value) -> std.json.Value {
         .Some(_) => jget(v, "value"),
         .None => .Null,
     }
-}
-
-priv fn band_acc_new(sr: u64) -> BandAcc {
-    let bins: Vec<f64> = Vec.new()
-    for i in 0..4 {
-        if BAND_EDGES[i] < sr.to_f64() / 2.0 { bins.push(BAND_EDGES[i]) }
-    }
-    let powers: Vec<f64> = Vec.filled(bins.len() + 1u64, 0.0)
-    BandAcc { bins: bins, powers: powers, sr: sr }
-}
-
-priv fn band_acc_frame(mut acc: BandAcc, block: signal.Block) -> Result<(), str> {
-    let mag: Vec<f64> = spectral.magnitudes(block, 0u64, 4096u64)?
-    let sr_f: f64 = acc.sr.to_f64()
-    for k in 0..mag.len() {
-        let mut_band: u64 = 0u64
-        while mut_band < acc.bins.len() && k.to_f64() * sr_f / 4096.0 >= acc.bins[mut_band] {
-            mut_band += 1u64
-        }
-        let weight: f64 = if k == 0u64 || k + 1u64 == mag.len() { 1.0 } else { 2.0 }
-        let p: f64 = acc.powers[mut_band]
-        acc.powers[mut_band] = p + mag[k] * mag[k] * weight
-    }
-    .Ok(())
-}
-
-priv fn band_meter(audio: wav.Audio) -> Result<Vec<std.json.Value>, str> {
-    let sr: u64 = audio.rate
-    let n: u64 = if audio.channels.len() > 0u64 { audio.channels[0].len() } else { 0u64 }
-    let mut_left: Vec<f32> = Vec.filled(4096u64, 0.0f32)
-    let mut_right: Vec<f32> = Vec.filled(4096u64, 0.0f32)
-    let left_ch: [f32] = audio.channels[0]
-    let right_ch: [f32] = if audio.channels.len() > 1u64 { audio.channels[1] } else { audio.channels[0] }
-    let mut_cursor: u64 = 2048u64
-    let mut_energy: f64 = 0.0
-    let mut_frames: u64 = 0u64
-    let mut_i: u64 = 0u64
-    let mut_acc: BandAcc = band_acc_new(sr)
-    while mut_i < n {
-        let take: u64 = std.num.min<u64>(4096u64 - mut_cursor, n - mut_i)
-        for j in 0..take {
-            let lv: f32 = left_ch[mut_i + j]
-            let rv: f32 = right_ch[mut_i + j]
-            mut_left[mut_cursor + j] = lv
-            mut_right[mut_cursor + j] = rv
-            let lf: f64 = lv.to_f64()
-            let rf: f64 = rv.to_f64()
-            mut_energy = mut_energy + lf * lf + rf * rf
-        }
-        mut_frames += take
-        mut_i += take
-        mut_cursor += take
-        if mut_cursor == 4096u64 {
-            let block: signal.Block = signal.Block { left: mut_left.clone(), right: mut_right.clone() }
-            band_acc_frame(mut mut_acc, block)?
-            for j in 0..2048u64 {
-                mut_left[j] = mut_left[2048u64 + j]
-                mut_right[j] = mut_right[2048u64 + j]
-            }
-            for j in 2048u64..4096u64 {
-                mut_left[j] = 0.0f32
-                mut_right[j] = 0.0f32
-            }
-            mut_cursor = 2048u64
-        }
-    }
-    let partial: bool = mut_cursor > 2048u64
-    if mut_cursor < 4096u64 {
-        for j in mut_cursor..4096u64 {
-            mut_left[j] = 0.0f32
-            mut_right[j] = 0.0f32
-        }
-    }
-    let block1: signal.Block = signal.Block { left: mut_left.clone(), right: mut_right.clone() }
-    band_acc_frame(mut mut_acc, block1)?
-    if partial {
-        for j in 0..2048u64 {
-            mut_left[j] = mut_left[2048u64 + j]
-            mut_right[j] = mut_right[2048u64 + j]
-        }
-        for j in 2048u64..4096u64 {
-            mut_left[j] = 0.0f32
-            mut_right[j] = 0.0f32
-        }
-        let block2: signal.Block = signal.Block { left: mut_left.clone(), right: mut_right.clone() }
-        band_acc_frame(mut mut_acc, block2)?
-    }
-    let total: f64 = {
-        let s = 0.0
-        for i in 0..mut_acc.powers.len() { s = s + mut_acc.powers[i] }
-        s
-    }
-    let out: Vec<std.json.Value> = Vec.with_capacity(mut_acc.powers.len())
-    for i in 0..mut_acc.powers.len() {
-        let o = std.json.object()
-        let lo: f64 = if i == 0u64 { 0.0 } else { mut_acc.bins[i - 1u64] }
-        let hi: f64 = if i < mut_acc.bins.len() { mut_acc.bins[i] } else { sr.to_f64() / 2.0 }
-        o.push("loHz", fval(lo))
-        o.push("hiHz", fval(hi))
-        if total > 0.0 {
-            let p: f64 = mut_acc.powers[i]
-            o.push("share", fval(r5(p / total)))
-            if mut_frames > 0u64 {
-                let rms_power: f64 = mut_energy / (2.0 * mut_frames.to_f64()) * p / total
-                match power_db(rms_power) {
-                    .Some(db) => o.push("rmsDbfs", fval(db)),
-                    .None => o.push("rmsDbfs", .Null),
-                }
-            } else {
-                o.push("rmsDbfs", .Null)
-            }
-        } else {
-            o.push("share", .Null)
-            o.push("rmsDbfs", .Null)
-        }
-        out.push(o.finish())
-    }
-    .Ok(out)
-}
-
-priv fn node_metrics(audio: wav.Audio) -> Result<std.json.Value, str> {
-    let inspected: std.json.Value = analysis.inspect(audio)
-    let levels_obj: std.json.Value = jget(inspected, "levels")
-    let lufs: std.json.Value = measure_num(jget(levels_obj, "lufs"))
-    let tp: std.json.Value = measure_num(jget(levels_obj, "truePeakDbtp"))
-    let crest: std.json.Value = measure_num(jget(levels_obj, "crestDb"))
-    let rms: std.json.Value = measure_num(jget(levels_obj, "rmsDbfs"))
-    let left: [f32] = if audio.channels.len() > 0u64 { audio.channels[0] } else { Vec.new<f32>() }
-    let right: [f32] = if audio.channels.len() > 1u64 { audio.channels[1] } else { left }
-    let peak_v: Option<f64> = if audio.channels.len() > 0u64 { levels.sample_peak_dbfs(left, right) } else { .None }
-    let clip_count: u64 = if audio.channels.len() > 0u64 { levels.clip_count(left, right) } else { 0u64 }
-    let bands_v: std.json.Value = push_value_list(band_meter(audio)?)
-    let o = std.json.object()
-    o.push("lufs", lufs)
-    o.push("peakDbfs", opt_json(peak_v))
-    o.push("truePeakDbtp", tp)
-    o.push("crestDb", crest)
-    o.push("rmsDbfs", rms)
-    o.push("clip", bval(clip_count > 0u64))
-    o.push("clipCount", uval(clip_count))
-    o.push("bands", bands_v)
-    .Ok(o.finish())
 }
 
 priv struct DynDev {
@@ -746,78 +598,20 @@ priv fn with_key(v: std.json.Value, key: str, val: std.json.Value) -> std.json.V
     o.finish()
 }
 
-priv fn fader_lane(lane: std.json.Value, node_id: str) -> bool {
-    let t: std.json.Value = jget(lane, "target")
-    if jtext(t, "id") != node_id { return false }
-    let p: str = jtext(t, "parameter")
-    p == "gainDb" || p == "pan"
+priv struct Residual {
+    node: str,
+    device: str,
+    declared_s: f64,
+    peak: f64,
+    sumsq: f64,
+    count: u64,
 }
 
-priv fn tail_score(score: std.json.Value, node_id: str, keep: u64) -> std.json.Value {
-    let o = std.json.object()
-    match score {
-        .Object { keys, values } => {
-            let n: u64 = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
-                let k: str = keys.get(i).clone()
-                let v: std.json.Value = values.get(i).clone()
-                if k == "chains" {
-                    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-                    for c in 0..v.len() {
-                        let chain: std.json.Value = v.at(c) ?? .Null
-                        if jtext(chain, "owner") == node_id {
-                            let src: std.json.Value = jget(chain, "order")
-                            let order: buf<std.json.Value> = std.buf.new<std.json.Value>()
-                            for x in 0..keep { order.push(src.at(x) ?? .Null) }
-                            out.push(with_key(chain, "order", .List { items: order }))
-                        } else {
-                            out.push(chain)
-                        }
-                    }
-                    o.push(k, .List { items: out })
-                } else if k == "tracks" || k == "buses" || k == "returns" {
-                    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-                    for c in 0..v.len() {
-                        let item: std.json.Value = v.at(c) ?? .Null
-                        if jtext(item, "id") == node_id {
-                            out.push(with_key(with_key(item, "gainDb", fval(0.0)), "pan", fval(0.0)))
-                        } else {
-                            out.push(item)
-                        }
-                    }
-                    o.push(k, .List { items: out })
-                } else if k == "automation" {
-                    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-                    for c in 0..v.len() {
-                        let lane: std.json.Value = v.at(c) ?? .Null
-                        if fader_lane(lane, node_id) { continue }
-                        out.push(lane)
-                    }
-                    o.push(k, .List { items: out })
-                } else {
-                    o.push(k, v)
-                }
-            }
-        },
-        _ => {},
-    }
-    o.finish()
-}
-
-priv fn tail_plan_args(node_id: str, until: u64) -> std.json.Value {
-    let o = std.json.object()
-    o.push("tap", sval(node_id))
-    o.push("fromFrame", uval(0u64))
-    o.push("untilFrame", uval(until))
-    o.finish()
-}
-
-priv fn tail_findings(score: std.json.Value, graph: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> {
+priv fn tail_probes(graph: std.json.Value, plan: std.json.Value, mut inserts: Vec<renderer.Insert>, mut residuals: Vec<Residual>) {
     let sr: u64 = jget(plan, "sampleRate").as_u64() ?? 48000u64
     let start: u64 = (jget(plan, "scoreEndFrame").as_u64() ?? 0u64) + (jget(plan, "tailFrames").as_u64() ?? 0u64)
-    let until: u64 = jget(plan, "untilFrame").as_u64() ?? 0u64
-    let window_end: u64 = start + 2u64 * sr
-    let findings: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let until: u64 = std.num.min<u64>(start + 2u64 * sr, jget(plan, "untilFrame").as_u64() ?? 0u64)
+    if start >= until { return }
     let nodes: std.json.Value = jget(graph, "nodes")
     for ni in 0..nodes.len() {
         let node: std.json.Value = nodes.at(ni) ?? .Null
@@ -827,40 +621,46 @@ priv fn tail_findings(score: std.json.Value, graph: std.json.Value, plan: std.js
             let dev: std.json.Value = ins.at(di) ?? .Null
             let device: str = jtext(dev, "id")
             let declared_s: f64 = (jget(dev, "tailMs").as_f64() ?? 0.0) / 1000.0
-            let cloned: std.json.Value = tail_score(score, nid, di + 1u64)
-            let mplan: std.json.Value = planner.plan(cloned, tail_plan_args(nid, until), inputs)?
-            let audio: wav.Audio = renderer.render(cloned, mplan, inputs)?
-            let len: u64 = if audio.channels.len() > 0u64 { audio.channels[0].len() } else { 0u64 }
-            let hi: u64 = std.num.min<u64>(window_end, len)
-            if start >= hi { continue }
-            let l: [f32] = audio.channels[0]
-            let r: [f32] = if audio.channels.len() > 1u64 { audio.channels[1] } else { audio.channels[0] }
-            let peak: f64 = 0.0
-            let sumsq: f64 = 0.0
-            for i in start..hi {
-                let x: f64 = l[i].to_f64()
-                let y: f64 = r[i].to_f64()
-                let ax: f64 = absf(x)
-                let ay: f64 = absf(y)
-                if ax > peak { peak = ax }
-                if ay > peak { peak = ay }
-                sumsq = sumsq + x * x + y * y
-            }
-            if peak <= 0.0 { continue }
-            let peak_db: f64 = 20.0 * std.f64.log10(peak)
-            if peak_db <= -80.0 { continue }
-            let count: u64 = hi - start
-            let rms: f64 = std.f64.sqrt(sumsq / (2.0 * count.to_f64()))
-            let o = std.json.object()
-            o.push("node", sval(nid))
-            o.push("device", sval(device))
-            o.push("declaredTailS", fval(declared_s))
-            o.push("residualPeakDbfs", fval(r3(peak_db)))
-            o.push("residualRmsDbfs", fval(r3(20.0 * std.f64.log10(rms))))
-            findings.push(o.finish())
+            inserts.push(renderer.Insert { node: nid.clone(), device: device.clone(), from: start, until })
+            residuals.push(Residual { node: nid.clone(), device, declared_s, peak: 0.0, sumsq: 0.0, count: 0 })
         }
     }
-    .Ok(push_value_list(findings))
+}
+
+priv fn residual_push(mut a: Residual, left: [f32], right: [f32]) {
+    let peak = a.peak
+    let sumsq = a.sumsq
+    for i in 0..left.len() {
+        let x: f64 = left[i].to_f64()
+        let y: f64 = right[i].to_f64()
+        let ax: f64 = absf(x)
+        let ay: f64 = absf(y)
+        if ax > peak { peak = ax }
+        if ay > peak { peak = ay }
+        sumsq = sumsq + x * x + y * y
+    }
+    a.peak = peak
+    a.sumsq = sumsq
+    a.count += left.len()
+}
+
+priv fn tail_findings(residuals: Vec<Residual>) -> std.json.Value {
+    let findings: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..residuals.len() {
+        let peak = residuals[i].peak
+        if peak <= 0.0 { continue }
+        let peak_db: f64 = 20.0 * std.f64.log10(peak)
+        if peak_db <= -80.0 { continue }
+        let rms: f64 = std.f64.sqrt(residuals[i].sumsq / (2.0 * residuals[i].count.to_f64()))
+        let o = std.json.object()
+        o.push("node", sval(residuals[i].node.clone()))
+        o.push("device", sval(residuals[i].device.clone()))
+        o.push("declaredTailS", fval(residuals[i].declared_s))
+        o.push("residualPeakDbfs", fval(r3(peak_db)))
+        o.push("residualRmsDbfs", fval(r3(20.0 * std.f64.log10(rms))))
+        findings.push(o.finish())
+    }
+    push_value_list(findings)
 }
 
 priv fn node_devices(node: std.json.Value, telemetry: std.json.Value) -> std.json.Value {
@@ -1003,25 +803,39 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
     let master_plan: std.json.Value = planner.plan(score, plan_args("master", args), inputs)?
     let sr: u64 = jget(master_plan, "sampleRate").as_u64() ?? 48000u64
     let frames: u64 = jget(master_plan, "frames").as_u64() ?? 0u64
-    let master_result = renderer.render_with_telemetry(score, master_plan, inputs)?
-    let master_audio: wav.Audio = master_result.0
-    let telemetry: std.json.Value = master_result.1
+    let origin: u64 = jget(master_plan, "fromFrame").as_u64() ?? 0u64
+    let taps: Vec<str> = ["master"]
+    let meters: Vec<TapMeter> = Vec.with_capacity<TapMeter>(ids.len() + 1u64)
+    meters.push(tap_new(sr, origin, want_tones)?)
+    for i in 0..ids.len() {
+        taps.push(ids[i].clone())
+        meters.push(tap_new(sr, origin, want_tones)?)
+    }
+    let inserts: Vec<renderer.Insert> = []
+    let residuals: Vec<Residual> = []
+    if want_tails { tail_probes(graph, master_plan, mut inserts, mut residuals) }
+    let failed: str = ""
+    let telemetry: std.json.Value = renderer.stream(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, { w, l, r =>
+        if w < meters.len() {
+            match tap_push(mut meters[w], l, r) {
+                .Ok(_) => {},
+                .Err(e) => failed = e,
+            }
+        } else {
+            residual_push(mut residuals[w - meters.len()], l, r)
+        }
+    })?
+    if !failed.is_empty() { return .Err(failed) }
     let nodes_out: Vec<std.json.Value> = Vec.with_capacity(ids.len())
     let node_bands: Vec<std.json.Value> = Vec.with_capacity(ids.len())
     for i in 0..ids.len() {
-        let plan: std.json.Value = planner.plan(score, plan_args(ids[i], args), inputs)?
-        let origin: u64 = jget(plan, "fromFrame").as_u64() ?? 0u64
-        let audio: wav.Audio = renderer.render(score, plan, inputs)?
-        let metrics: std.json.Value = node_metrics(audio)?
+        let metrics: std.json.Value = tap_finish(mut meters[i + 1u64])?
         let gnode: std.json.Value = find_graph_node(graph_nodes, ids[i])
         let o = std.json.object()
         o.push("id", sval(ids[i].clone()))
         o.push("kind", sval(kinds[i].clone()))
         o.push("bands", jget(metrics, "bands"))
-        if want_tones {
-            let tones: std.json.Value = mastering.mono_tones(audio, origin)?
-            o.push("monoTones", tones)
-        }
+        if want_tones { o.push("monoTones", jget(metrics, "monoTones")) }
         o.push("lufs", jget(metrics, "lufs"))
         o.push("peakDbfs", jget(metrics, "peakDbfs"))
         o.push("truePeakDbtp", jget(metrics, "truePeakDbtp"))
@@ -1033,7 +847,7 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
         nodes_out.push(o.finish())
         node_bands.push(jget(metrics, "bands"))
     }
-    let master_metrics: std.json.Value = node_metrics(master_audio)?
+    let master_metrics: std.json.Value = tap_finish(mut meters[0])?
     let master_bands: std.json.Value = jget(master_metrics, "bands")
     let leaders: Vec<std.json.Value> = Vec.with_capacity(master_bands.len())
     for bi in 0..master_bands.len() {
@@ -1072,10 +886,9 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
         o.push("tracks", push_value_list(top))
         leaders.push(o.finish())
     }
-    let master_origin: u64 = jget(master_plan, "fromFrame").as_u64() ?? 0u64
-    let master_tones: Option<std.json.Value> = if want_tones { .Some(mastering.mono_tones(master_audio, master_origin)?) } else { .None }
+    let master_tones: Option<std.json.Value> = if want_tones { .Some(jget(master_metrics, "monoTones")) } else { .None }
     let dynamics: Option<std.json.Value> = build_dynamics(telemetry, graph)?
-    let tails: std.json.Value = if want_tails { tail_findings(score, graph, master_plan, inputs)? } else { .Null }
+    let tails: std.json.Value = if want_tails { tail_findings(residuals) } else { .Null }
     progress.record(dir, revision, .None, "mix", bval(true))?
     let out = std.json.object()
     out.push("revision", sval(revision))

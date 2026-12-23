@@ -313,7 +313,12 @@ priv fn plan_args(args: std.json.Value) -> std.json.Value {
     options.finish()
 }
 
-priv fn render_window(home: str, dir: str, score: std.json.Value, tap: str, from: Option<u64>, until: Option<u64>) -> Result<wav.Audio, str> needs { std.sys.Fs } {
+priv struct Window {
+    inputs: renderinputs.Inputs,
+    plan: std.json.Value,
+}
+
+priv fn open_window(home: str, dir: str, score: std.json.Value, tap: str, from: Option<u64>, until: Option<u64>) -> Result<Window, str> needs { std.sys.Fs } {
     let opts = std.json.object()
     opts.push("sampleRate", uv(SAMPLE_RATE))
     opts.push("tap", sv(tap))
@@ -321,7 +326,7 @@ priv fn render_window(home: str, dir: str, score: std.json.Value, tap: str, from
     match until { .Some(v) => opts.push("untilFrame", uv(v)), .None => {} }
     let inputs: renderinputs.Inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
     let plan = planner.plan(score, plan_args(opts.finish()), inputs)?
-    renderer.render(score, plan, inputs)
+    .Ok(Window { inputs, plan })
 }
 
 priv fn track_ids(score: std.json.Value) -> Vec<str> {
@@ -1222,9 +1227,30 @@ pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio, 
     .Ok(o.finish())
 }
 
-priv fn track_fingerprint(home: str, dir: str, score: std.json.Value, id: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
-    let audio = render_window(home, dir, score, id, .None, .None)?
-    timbre.fingerprint(audio, .Null)
+priv fn batch_of(ids: [str], at: u64, size: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in at..std.num.min<u64>(ids.len(), at + size) { out.push(ids[i].clone()) }
+    out
+}
+
+priv fn fingerprint_rows(mut rows: buf<std.json.Value>, home: str, dir: str, score: std.json.Value, ids: [str], prefix: str) -> Result<(), str> needs { std.sys.Fs } {
+    if ids.len() == 0 { return .Ok(()) }
+    let window = open_window(home, dir, score, ids[0], .None, .None)?
+    let size = renderer.retention(window.plan, window.inputs)?
+    let at = 0u64
+    while at < ids.len() {
+        let batch = batch_of(ids, at, size)
+        let audios = renderer.collect(score, window.plan, batch.view_of(), window.inputs)?
+        for i in 0..batch.len() {
+            let fp = timbre.fingerprint(audios[i], .Null)?
+            let row = std.json.object()
+            row.push("id", sv("${prefix}${batch[i]}"))
+            row.push("fingerprint", fp)
+            rows.push(row.finish())
+        }
+        at += batch.len()
+    }
+    .Ok(())
 }
 
 priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
@@ -1253,18 +1279,27 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
         if !contains_str(all, ids[i]) { return .Err("ERROR: timbre: missing track ${ids[i]}") }
     }
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for i in 0..ids.len() {
-        let id = ids[i]
-        let audio = render_window(home, dir, score, id, .None, .None)?
-        let fp = timbre.fingerprint(audio, .Null)?
-        let cues = hearing.hearing(audio)?
-        let harmonics: std.json.Value = if track_frozen(score, id) { .Null } else { harmonic_profile(score, id, audio, 4)? }
-        let row = std.json.object()
-        row.push("id", sv(id))
-        row.push("fingerprint", fp)
-        row.push("harmonics", harmonics)
-        row.push("hearing", cues)
-        rows.push(row.finish())
+    if ids.len() > 0 {
+        let window = open_window(home, dir, score, ids[0], .None, .None)?
+        let size = renderer.retention(window.plan, window.inputs)?
+        let at = 0u64
+        while at < ids.len() {
+            let batch = batch_of(ids.view_of(), at, size)
+            let audios = renderer.collect(score, window.plan, batch.view_of(), window.inputs)?
+            for i in 0..batch.len() {
+                let id = batch[i]
+                let fp = timbre.fingerprint(audios[i], .Null)?
+                let cues = hearing.hearing(audios[i])?
+                let harmonics: std.json.Value = if track_frozen(score, id) { .Null } else { harmonic_profile(score, id, audios[i], 4)? }
+                let row = std.json.object()
+                row.push("id", sv(id))
+                row.push("fingerprint", fp)
+                row.push("harmonics", harmonics)
+                row.push("hearing", cues)
+                rows.push(row.finish())
+            }
+            at += batch.len()
+        }
     }
     let o = std.json.object()
     o.push("revision", sv(revision))
@@ -1278,13 +1313,7 @@ priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value
     let (score, revision, dir) = open_session(home, args)?
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let all = track_ids(score)
-    for i in 0..all.len() {
-        let fp = track_fingerprint(home, dir, score, all[i])?
-        let row = std.json.object()
-        row.push("id", sv(all[i]))
-        row.push("fingerprint", fp)
-        rows.push(row.finish())
-    }
+    fingerprint_rows(mut rows, home, dir, score, all.view_of(), "")?
     let compare = args.get("compareSessions") ?? .Null
     if compare.is_array() {
         for i in 0..compare.len() {
@@ -1296,13 +1325,7 @@ priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value
             let other_score = store.read(home, sid, other_head)?
             let other_dir = session_dir(home, sid)?
             let other_ids = track_ids(other_score)
-            for k in 0..other_ids.len() {
-                let fp = track_fingerprint(home, other_dir, other_score, other_ids[k])?
-                let row = std.json.object()
-                row.push("id", sv("${sid}:${other_ids[k]}"))
-                row.push("fingerprint", fp)
-                rows.push(row.finish())
-            }
+            fingerprint_rows(mut rows, home, other_dir, other_score, other_ids.view_of(), "${sid}:")?
         }
     }
     let listed: std.json.Value = .List { items: rows }
@@ -1429,11 +1452,8 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
     if ids.len() < 2 || ids.len() > 16 {
         return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs")
     }
-    let taps: Vec<wav.Audio> = Vec.with_capacity(ids.len())
-    for i in 0..ids.len() {
-        let audio = render_window(home, dir, score, ids[i], .Some(from_frame.to_u64()), .Some(until_frame.to_u64()))?
-        taps.push(audio)
-    }
+    let window = open_window(home, dir, score, ids[0], .Some(from_frame.to_u64()), .Some(until_frame.to_u64()))?
+    let taps: Vec<wav.Audio> = renderer.collect(score, window.plan, ids.view_of(), window.inputs)?
     let report = hearing.masking(taps, ids)?
     let o = std.json.object()
     o.push("revision", sv(revision))

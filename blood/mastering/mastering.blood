@@ -1070,6 +1070,31 @@ pub fn mono_tones(audio: wav.Audio, origin: u64) -> Result<std.json.Value, str> 
     .Ok(tone_report_json(report, .None))
 }
 
+pub struct ToneStream {
+    priv meter: MonoMeter
+}
+
+pub fn ToneStream.new(rate: u64, origin: u64) -> Result<ToneStream, str> {
+    if rate < MIN_TONE_RATE || rate > MAX_TONE_RATE {
+        return .Err("Mono tone analysis requires 8–192 kHz")
+    }
+    .Ok(ToneStream { meter: mono_tone_new(rate, origin) })
+}
+
+pub fn ToneStream.push(mut s: ToneStream, left: [f32], right: [f32]) -> Result<(), str> {
+    for i in 0..left.len() {
+        if !std.f32.is_finite(left[i]) || !std.f32.is_finite(right[i]) {
+            return .Err("audio samples must be finite")
+        }
+    }
+    mono_tone_push(mut s.meter, left, right, true)
+    .Ok(())
+}
+
+pub fn ToneStream.finish(s: ToneStream) -> std.json.Value {
+    tone_report_json(tone_report(s.meter), .None)
+}
+
 priv fn crest_db(channels: [Vec<f32>]) -> Option<f64> {
     let peak = 0.0
     let power = 0.0
