@@ -220,12 +220,25 @@ priv fn check_devices(score_value: std.json.Value) -> Result<(), str> {
                 if (str_field(d, "id") ?? "") == did {
                     let typ = str_field(d, "type") ?? ""
                     if typ == "plugin" { return .Err("UNSUPPORTED: plugin device ${did} is not supported") }
-                    if typ == "dsl" { return .Err("UNSUPPORTED: custom DSL device ${did} is not supported") }
                 }
             }
         }
     }
     .Ok(())
+}
+
+priv fn dsl_instrument(d: std.json.Value) -> bool {
+    let source = match str_field(d, "patch") {
+        .Some(name) => catalog.patch_source(name) ?? "",
+        .None => match dspcheck.resolve(str_field(d, "source") ?? "") {
+            .Ok(text) => text,
+            .Err(_) => "",
+        },
+    }
+    match dspcheck.describe(source) {
+        .Ok(description) => (str_field(description, "kind") ?? "") == "instrument",
+        .Err(_) => false,
+    }
 }
 
 priv fn chain_instrument(score_value: std.json.Value, track_id: str) -> Option<str> {
@@ -241,7 +254,7 @@ priv fn chain_instrument(score_value: std.json.Value, track_id: str) -> Option<s
                 let d = devices.at(di) ?? .Null
                 if (str_field(d, "id") ?? "") == did {
                     let typ = str_field(d, "type") ?? ""
-                    if instrument_type(typ) { return .Some(typ) }
+                    if instrument_type(typ) || (typ == "dsl" && dsl_instrument(d)) { return .Some(typ) }
                 }
             }
         }
