@@ -70,6 +70,16 @@ priv fn utf16_span(src: str, from: u64, to: u64) -> u64 {
     n
 }
 
+priv fn ident_width(src: str, at: u64, first: bool) -> u64 {
+    if at >= src.len() { return 0 }
+    let b = src.byte(at)
+    if b < 128 { return if is_ident_char(b, first) { 1 } else { 0 } }
+    if !src.is_char_boundary(at) { return 0 }
+    let decoded = std.text.decode_char(src, at)
+    let letter = std.text.is_alphabetic(decoded.c) || (!first && std.text.is_alphanumeric(decoded.c))
+    if letter { decoded.len } else { 0 }
+}
+
 priv fn is_keyword(s: str) -> bool {
     if s == "const" || s == "let" || s == "var" || s == "function" || s == "return" { return true }
     if s == "if" || s == "else" || s == "for" || s == "while" || s == "do" { return true }
@@ -154,12 +164,15 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64, u_at: u64) -> Tok fai
         }
     }
     let b: u8 = src.byte(pos)
-    if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '$' {
-        pos += 1
-        cl += 1
-        while pos < src.len() && is_ident_char(src.byte(pos), false) {
-            pos += 1
-            cl += 1
+    let head = ident_width(src, pos, true)
+    if head > 0 {
+        cl += utf16_span(src, pos, pos + head)
+        pos += head
+        while true {
+            let step = ident_width(src, pos, false)
+            if step == 0 { break }
+            cl += utf16_span(src, pos, pos + step)
+            pos += step
         }
         let text = src[tstart..pos].clone()
         let kind: TokKind = if is_keyword(text) { TokKind.Keyword } else { TokKind.Ident }
@@ -455,6 +468,7 @@ priv fn next_token(src: str, at: u64, line: u64, col: u64, u_at: u64) -> Tok fai
         if single.byte(j) == b { found = true; break }
         j += 1
     }
+    if b == 64 { fail mk_fail(tline, tcol + 1, "Decorators are not supported.", "") }
     if !found { fail mk_fail(tline, tcol + 1, "Unexpected character", "") }
     pos += 1
     cl += 1

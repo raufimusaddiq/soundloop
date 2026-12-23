@@ -1,0 +1,475 @@
+namespace dspcheck
+
+priv fn expect_arity(name: str, args: Vec<std.json.Value>, n: u64, sig: str, node: std.json.Value) fails { DslError } {
+    if args.len() != n {
+        let plural: str = if n == 1 { "" } else { "s" }
+        fail err_at(node, "${name}() expects ${n} argument${plural}: ${sig}", "")
+    }
+}
+
+priv fn validate_math_call(mut c: Checker, name: str, args: Vec<std.json.Value>, node: std.json.Value) fails { DslError } {
+    if name == "sin" || name == "cos" || name == "tan" || name == "tanh" || name == "exp" || name == "log" {
+        expect_arity("Math.${name}", args, 1, "Math.${name}(x)", node)?
+        validate_expr(mut c, args[0])?
+        return
+    }
+    if name == "pow" {
+        expect_arity("Math.${name}", args, 2, "Math.pow(x, y)", node)?
+        validate_expr(mut c, args[0])?
+        validate_expr(mut c, args[1])?
+        return
+    }
+    if name == "sqrt" || name == "abs" || name == "sign" || name == "floor" || name == "ceil" || name == "round" {
+        expect_arity("Math.${name}", args, 1, "Math.${name}(x)", node)?
+        validate_expr(mut c, args[0])?
+        return
+    }
+    if name == "min" || name == "max" {
+        if args.len() < 1 {
+            fail err_at(node, "Math.${name}() needs at least one argument", "")
+        }
+        for i in 0..args.len() {
+            validate_expr(mut c, args[i])?
+        }
+        return
+    }
+    fail err_at(node, "unsupported Math.${name} in DSP code", "supported: ${join_names(math_funcs(), ", ")}")
+}
+
+priv fn delay_max_of(c: Checker, node: std.json.Value) -> u64 fails { DslError } {
+    if jtype(node) != "MemberExpression" || jbool(jget(node, "computed")) || jtype(jget(node, "object")) != "Identifier" || jtype(jget(node, "property")) != "Identifier" {
+        fail err_at(node, "delay argument must be d.<delayName>", "example: readDelay(d.echo, 1200)")
+    }
+    let obj = jget(node, "object")
+    let prop_node = jget(node, "property")
+    if jstr(jget(obj, "name")) != c.sp.d {
+        fail err_at(node, "delay argument must reference the d parameter", "example: readDelay(d.echo, 1200)")
+    }
+    let prop = jstr(jget(prop_node, "name"))
+    for i in 0..c.delays.len() {
+        if c.delays[i].name == prop {
+            return c.delays[i].max
+        }
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0..c.delays.len() { names.push(c.delays[i].name.clone()) }
+    let hint = closest(prop, names)
+    if hint.len() > 0 {
+        fail err_at(prop_node, "unknown delay \"${prop}\"", "did you mean \"${hint}\"?")
+    }
+    fail err_at(prop_node, "unknown delay \"${prop}\"", "declare it in the top-level delays object")
+}
+
+priv fn validate_read_table(mut c: Checker, name: str, args: Vec<std.json.Value>, node: std.json.Value) fails { DslError } {
+    let is2d = name == "readTable2D"
+    if c.kind == "helper" {
+        fail err_at(node, "${name}() is only available in voice or process mode", "tables are reached through the t parameter; compute the phase in a helper and call readTable in voice/process")
+    }
+    let tnode = args[0].clone()
+    let example: str = if is2d { "example: ${name}(t.wt, morph, phase)" } else { "example: ${name}(t.wt, phase)" }
+    if jtype(tnode) != "MemberExpression" || jbool(jget(tnode, "computed")) || jtype(jget(tnode, "object")) != "Identifier" || jtype(jget(tnode, "property")) != "Identifier" {
+        fail err_at(tnode, "table argument must be t.<tableName>", example)
+    }
+    if c.sp.t.len() == 0 {
+        fail err_at(tnode, "${name}() needs the table parameter", "add t as the last parameter: function voice(v, p, s, d, t) / function process(inL, inR, p, s, d, ctx, t)")
+    }
+    if jstr(jget(jget(tnode, "object"), "name")) != c.sp.t {
+        fail err_at(tnode, "table argument must reference the t parameter", example)
+    }
+    let _rf = member_ref(mut c, tnode, false)?
+    if is2d {
+        validate_expr(mut c, args[1])?
+        validate_expr(mut c, args[2])?
+    } else {
+        validate_expr(mut c, args[1])?
+    }
+}
+
+priv fn validate_delay_call(mut c: Checker, name: str, args: Vec<std.json.Value>, node: std.json.Value) fails { DslError } {
+    if c.kind == "helper" {
+        fail err_at(node, "${name}() is only available in voice or process mode", "pass delay lines through the function arguments")
+    }
+    let _mx = delay_max_of(c, args[0])?
+    validate_expr(mut c, args[1])?
+}
+
+priv fn validate_model_call(mut c: Checker, name: str, args: Vec<std.json.Value>, node: std.json.Value) fails { DslError } {
+    if c.kind == "helper" {
+        fail err_at(node, "${name} requires voice or process state", "")
+    }
+    let mx = delay_max_of(c, args[0])?
+    if name == "svf" {
+        if mx < 4 { fail err_at(node, "svf needs a delay line of at least 4 samples", "") }
+        for i in 1..args.len() { validate_expr(mut c, args[i])? }
+        return
+    }
+    if name == "ladder" {
+        if mx < 5 { fail err_at(node, "ladder needs a delay line of at least 5 samples", "") }
+        for i in 1..args.len() { validate_expr(mut c, args[i])? }
+        return
+    }
+    let min: u64 = 3
+    if name == "coupledBody" { min = 5 }
+    else if name == "waveguide" { min = 4 }
+    else if name == "reflect" { min = 2 }
+    if mx < min {
+        fail err_at(node, "${name} needs a delay line of at least ${min} samples", "")
+    }
+    for i in 1..args.len() {
+        validate_expr(mut c, args[i])?
+    }
+}
+
+priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
+    if jbool(jget(node, "optional")) {
+        fail err_at(node, "optional calls are not allowed in DSP code", "")
+    }
+    let args = jlist(jget(node, "arguments"))
+    for i in 0..args.len() {
+        if jtype(args[i]) == "SpreadElement" {
+            fail err_at(node, "spread arguments are not allowed in DSP code", "")
+        }
+    }
+    let callee = jget(node, "callee")
+    let ct = jtype(callee)
+    if ct == "MemberExpression" {
+        let obj = jget(callee, "object")
+        let propn = jget(callee, "property")
+        if jtype(obj) == "Identifier" && jstr(jget(obj, "name")) == "Math" && !jbool(jget(callee, "computed")) && jtype(propn) == "Identifier" {
+            validate_math_call(mut c, jstr(jget(propn, "name")), args, node)?
+            return
+        }
+        if jtype(obj) == "Identifier" && jstr(jget(obj, "name")) == "console" {
+            fail err_at(node, "console is not available in DSP code", "")
+        }
+        fail err_at(node, "only Math.* and built-in DSP functions can be called with property syntax", "methods on objects are not available")
+    }
+    if ct != "Identifier" {
+        fail err_at(node, "closures are not allowed in DSP code", "closures are not allowed in DSP code — call Math.*, a built-in, or a top-level helper function")
+    }
+    let name = jstr(jget(callee, "name"))
+    if name == "fract" {
+        expect_arity(name, args, 1, "fract(x)", node)?
+        validate_expr(mut c, args[0])?
+        return
+    }
+    if name == "clamp" {
+        expect_arity(name, args, 3, "clamp(x, lo, hi)", node)?
+        validate_expr(mut c, args[0])?
+        validate_expr(mut c, args[1])?
+        validate_expr(mut c, args[2])?
+        return
+    }
+    if name == "saw" || name == "square" || name == "tri" {
+        expect_arity(name, args, 2, "${name}(phase, dt)", node)?
+        validate_expr(mut c, args[0])?
+        validate_expr(mut c, args[1])?
+        return
+    }
+    if name == "whiteNoise" || name == "noise" {
+        if name == "whiteNoise" && has_u64(c.helper_idx.lookup(name)) {
+            let idx = or_u64(c.helper_idx.lookup(name), 0)
+            let hp = c.helpers[idx].params
+            if args.len() != hp.len() {
+                let plural: str = if hp.len() == 1 { "" } else { "s" }
+                fail err_at(node, "${name}() expects ${hp.len()} argument${plural}", "${name}(${join_names(hp, ", ")})")
+            }
+            for i in 0..args.len() { validate_expr(mut c, args[i])? }
+            return
+        }
+        expect_arity(name, args, 0, "${name}()", node)?
+        if c.kind == "helper" {
+            fail err_at(node, "${name}() is only available in voice or process mode", "pass a noise sample as a helper argument instead")
+        }
+        return
+    }
+    if name == "adsr" {
+        expect_arity(name, args, 5, "adsr(v, attackS, decayS, sustain, releaseS) in voice mode", node)?
+        if c.kind != "voice" {
+            fail err_at(node, "adsr() is only available in voice mode", "instrument patches use function voice(v, p, s, d)")
+        }
+        if jtype(args[0]) != "Identifier" || jstr(jget(args[0], "name")) != c.sp.v {
+            fail err_at(args[0], "adsr() first argument must be v", "usage: adsr(v, 0.005, 0.2, 0.6, 0.3)")
+        }
+        for i in 1..5 { validate_expr(mut c, args[i])? }
+        return
+    }
+    if name == "expAdsr" {
+        expect_arity(name, args, 5, "expAdsr(v, attackS, decayS, sustain, releaseS) in voice mode", node)?
+        if c.kind != "voice" {
+            fail err_at(node, "expAdsr() is only available in voice mode", "instrument patches use function voice(v, p, s, d)")
+        }
+        if jtype(args[0]) != "Identifier" || jstr(jget(args[0], "name")) != c.sp.v {
+            fail err_at(args[0], "expAdsr() first argument must be v", "usage: expAdsr(v, 0.005, 0.2, 0.6, 0.3)")
+        }
+        for i in 1..5 { validate_expr(mut c, args[i])? }
+        return
+    }
+    if name == "pinkNoise" {
+        expect_arity(name, args, 0, "pinkNoise()", node)?
+        if c.kind == "helper" {
+            fail err_at(node, "pinkNoise() is only available in voice or process mode", "pass a noise sample as a helper argument instead")
+        }
+        return
+    }
+    if name == "readTable" {
+        expect_arity(name, args, 2, "readTable(t.name, phase)", node)?
+        validate_read_table(mut c, name, args, node)?
+        return
+    }
+    if name == "readTable2D" {
+        expect_arity(name, args, 3, "readTable2D(t.name, morph, phase)", node)?
+        validate_read_table(mut c, name, args, node)?
+        return
+    }
+    if name == "readDelay" || name == "writeDelay" {
+        let sig: str = if name == "readDelay" { "readDelay(d.delayName, samples)" } else { "writeDelay(d.delayName, x)" }
+        expect_arity(name, args, 2, sig, node)?
+        validate_delay_call(mut c, name, args, node)?
+        return
+    }
+    let hidx = c.helper_idx.lookup(name)
+    match hidx {
+        .Some(index) => {
+            let hp = c.helpers[index].params
+            if args.len() != hp.len() {
+                let plural: str = if hp.len() == 1 { "" } else { "s" }
+                fail err_at(node, "${name}() expects ${hp.len()} argument${plural}", "${name}(${join_names(hp, ", ")})")
+            }
+            for i in 0..args.len() { validate_expr(mut c, args[i])? }
+            return
+        },
+        .None => {}
+    }
+    let mops = model_op_names()
+    if mops.contains(name) {
+        let n: u64 = 5
+        if name == "coupledBody" { n = 8 }
+        else if name == "reflect" { n = 3 }
+        else if name == "resonate" { n = 4 }
+        expect_arity(name, args, n, "see lab for ${name} parameters", node)?
+        validate_model_call(mut c, name, args, node)?
+        return
+    }
+    if is_math_func(name) || is_builtin(name) {
+        fail err_at(node, "${name} is not callable as a plain global", "use Math.${name}(...) for math functions or check its DSP built-in spelling")
+    }
+    let opts: Vec<str> = math_funcs()
+    let bi = builtins()
+    for i in 0..bi.len() { opts.push(bi[i].clone()) }
+    let mh = model_helper_names()
+    for i in 0..mh.len() { opts.push(mh[i].clone()) }
+    let mo = model_op_names()
+    for i in 0..mo.len() { opts.push(mo[i].clone()) }
+    for i in 0..c.helpers.len() { opts.push(c.helpers[i].name.clone()) }
+    let hint = closest(name, opts)
+    let h: str = if hint.len() > 0 { "did you mean \"${hint}\"?" } else { "use Math.*, a DSP built-in, or a top-level helper function" }
+    fail err_at(node, "unknown function \"${name}\"", h)
+}
+
+priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslError } {
+    let op = jstr(jget(node, "operator"))
+    if op != "=" && op != "+=" && op != "-=" && op != "*=" && op != "/=" && op != "%=" && op != "**=" {
+        fail err_at(node, "unsupported assignment operator ${op}", "allowed: = += -= *= /= %= **=")
+    }
+    let left = jget(node, "left")
+    let lt = jtype(left)
+    if lt == "Identifier" {
+        let name = jstr(jget(left, "name"))
+        let found = lookup_local(c, name)
+        match found {
+            .Some(local) => {
+                if !local.mutable {
+                    fail err_at(left, "cannot assign to const \"${name}\"", "declare it with let")
+                }
+                if local.loop_counter {
+                    fail err_at(left, "for loop counter \"${name}\" cannot be assigned inside the loop body", "")
+                }
+                validate_expr(mut c, jget(node, "right"))?
+                return
+            },
+            .None => {
+                if is_special_name(c, name) {
+                    fail err_at(left, "cannot assign to \"${name}\"", "parameters and voice/context fields are read-only; assign to state s.<name> or a local")
+                }
+                let names = all_local_names(c)
+                let hint = closest(name, names)
+                if hint.len() > 0 {
+                    fail err_at(left, "unknown variable \"${name}\"", "did you mean \"${hint}\"? declare it with const/let")
+                }
+                fail err_at(left, "unknown variable \"${name}\"", "declare it with const/let first")
+            },
+        }
+    }
+    if lt == "MemberExpression" {
+        let rf = member_ref(mut c, left, true)?
+        if rf.kind == "state" {
+            validate_expr(mut c, jget(node, "right"))?
+            return
+        }
+        fail err_at(left, "only state properties (s.<name>) and local variables are assignable", "parameters p.*, voice fields v.* and ctx.* are read-only")
+    }
+    fail err_at(left, "unsupported assignment target", "assign to a local or s.<stateName>")
+}
+
+priv fn validate_update(mut c: Checker, node: std.json.Value) fails { DslError } {
+    let arg = jget(node, "argument")
+    let at = jtype(arg)
+    if at == "Identifier" {
+        let name = jstr(jget(arg, "name"))
+        let found = lookup_local(c, name)
+        match found {
+            .Some(local) => {
+                if !local.mutable {
+                    fail err_at(arg, "cannot modify const \"${name}\"", "declare it with let")
+                }
+                if local.loop_counter {
+                    fail err_at(arg, "for loop counters cannot be modified inside the loop body", "")
+                }
+                return
+            },
+            .None => {
+                fail err_at(arg, "unknown variable \"${name}\"", "declare it with const/let first")
+            },
+        }
+    }
+    if at == "MemberExpression" {
+        let rf = member_ref(mut c, arg, true)?
+        if rf.kind != "state" {
+            fail err_at(arg, "only state properties (s.<name>) can be incremented", "parameters are read-only")
+        }
+        return
+    }
+    fail err_at(node, "unsupported ++/-- target", "")
+}
+
+priv fn validate_return(mut c: Checker, node: std.json.Value) fails { DslError } {
+    let arg = jget(node, "argument")
+    let at = jtype(arg)
+    if c.kind == "helper" || (c.kind == "voice" && !c.stereo_voice) {
+        if at == "" {
+            fail err_at(node, "return needs a numeric expression", "")
+        }
+        validate_expr(mut c, arg)?
+        return
+    }
+    if c.kind == "voice" {
+        if at == "" {
+            fail err_at(node, "return needs a numeric expression or [outL, outR]", "")
+        }
+        if at == "ArrayExpression" {
+            let elems = jlist(jget(arg, "elements"))
+            if elems.len() != 2 {
+                fail err_at(arg, "stereo voice must return [outL, outR]", "example: return [x * 0.8, x * 0.3]")
+            }
+            for i in 0..elems.len() {
+                if jtype(elems[i]) == "" {
+                    fail err_at(arg, "stereo voice must return [outL, outR]", "example: return [x * 0.8, x * 0.3]")
+                }
+            }
+            validate_expr(mut c, elems[0])?
+            validate_expr(mut c, elems[1])?
+            return
+        }
+        if at == "ConditionalExpression" {
+            fail err_at(arg, "split a ternary into if/else branches returning [outL, outR]", "the stereo return shape must be visible at each branch")
+        }
+        validate_expr(mut c, arg)?
+        return
+    }
+    if at != "ArrayExpression" {
+        fail err_at(arg, "process must return [outL, outR]", "example: return [inL, inR]")
+    }
+    let elems = jlist(jget(arg, "elements"))
+    if elems.len() != 2 {
+        fail err_at(arg, "process must return [outL, outR]", "example: return [inL, inR]")
+    }
+    for i in 0..elems.len() {
+        if jtype(elems[i]) == "" {
+            fail err_at(arg, "process must return [outL, outR]", "example: return [inL, inR]")
+        }
+    }
+    validate_expr(mut c, elems[0])?
+    validate_expr(mut c, elems[1])?
+}
+
+priv fn expansion_ops(c: Checker, node: std.json.Value) -> u64 fails { DslError } {
+    let t = jtype(node)
+    if t == "" { return 0 }
+    if t == "ForStatement" {
+        let lp = normalize_loop(node)?
+        let body_cost = expansion_ops(c, jget(node, "body"))?
+        return 1 + lp.iterations * body_cost
+    }
+    let n: u64 = 1
+    match node {
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let k = keys.get(i).clone()
+                if k == "loc" || k == "type" || k == "start" || k == "end" { continue }
+                if t == "ForStatement" && (k == "init" || k == "test" || k == "update") { continue }
+                let v = values.get(i).clone()
+                match v {
+                    .Object { .. } => {
+                        if jtype(v) != "" {
+                            n += expansion_ops(c, v)?
+                        }
+                    },
+                    .List { .. } => {
+                        n += expansion_ops(c, v)?
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    n
+}
+
+priv fn validate_bodies(mut c: Checker) fails { DslError } {
+    for i in 0..c.helpers.len() {
+        if c.helpers[i].is_model { continue }
+        let hp = c.helpers[i].params.clone()
+        let hb = c.helpers[i].body.clone()
+        c.kind = "helper"
+        c.sp = Specials { v: "", p: "", s: "", d: "", ctx: "", in_l: "", in_r: "", t: "" }
+        c.locals.truncate(0)
+        c.scope_starts.truncate(0)
+        push_scope(mut c)
+        for pi in 0..hp.len() {
+            c.locals.push(LocalInfo { name: hp[pi].clone(), mutable: true, loop_counter: false })
+        }
+        validate_block(mut c, hb, false)?
+        let _ = expansion_ops(c, hb)?
+    }
+    if c.mode == "instrument" {
+        c.kind = "voice"
+        c.sp = Specials { v: c.mode_params[0].clone(), p: c.mode_params[1].clone(), s: c.mode_params[2].clone(), d: c.mode_params[3].clone(), ctx: "", in_l: "", in_r: "", t: "" }
+        if c.mode_params.len() >= 5 {
+            c.sp.t = c.mode_params[4].clone()
+        }
+    } else {
+        c.kind = "effect"
+        c.sp = Specials { v: "", p: c.mode_params[2].clone(), s: c.mode_params[3].clone(), d: c.mode_params[4].clone(), ctx: c.mode_params[5].clone(), in_l: c.mode_params[0].clone(), in_r: c.mode_params[1].clone(), t: "" }
+        if c.mode_params.len() >= 7 {
+            c.sp.t = c.mode_params[6].clone()
+        }
+    }
+    c.locals.truncate(0)
+    c.scope_starts.truncate(0)
+    push_scope(mut c)
+    validate_block(mut c, jget(c.mode_fn, "body"), false)?
+    let _ = expansion_ops(c, jget(c.mode_fn, "body"))?
+}
+
+priv fn validate_entry_returns(c: Checker) fails { DslError } {
+    let missing = missing_return(c, jget(c.mode_fn, "body"))?
+    if !missing.found { return }
+    let is_voice = c.mode == "instrument"
+    let what: str = if is_voice { "voice()" } else { "process()" }
+    let value: str = if is_voice { "a number or [outL, outR]" } else { "[outL, outR]" }
+    let h: str = if missing.hint.len() > 0 { missing.hint.clone() } else { "add a return statement at the end of ${what}" }
+    fail err_at(missing.node, "${what} must return ${value} on every control path", h)
+}

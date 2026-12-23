@@ -1,0 +1,2093 @@
+namespace perceptionhost
+
+priv const SAMPLE_RATE: u64 = 48000
+priv const MAX_MASK_SECONDS: u64 = 16
+priv const BAND_EDGES: [f64; 4] = [60.0, 250.0, 2000.0, 6000.0]
+priv const PROFILE_LIST: str = "original, mono, phone, laptop, bassLight"
+priv const INTENT_LIST: str = "lift, contrast, reduction, sustain, release, breakdown"
+priv const LAYERS_GUIDE: str = "synthesis"
+
+priv fn sv(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn uv(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn iv(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn fv(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+priv fn bv(b: bool) -> std.json.Value { .Bool { value: b } }
+priv fn ov(x: Option<f64>) -> std.json.Value { match x { .Some(v) => fv(v), .None => .Null } }
+
+priv fn js_round(x: f64) -> f64 { std.f64.floor(x + 0.5) }
+
+priv fn r2(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    js_round(x * 100.0) / 100.0
+}
+
+priv fn r3(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    std.f64.round(x * 1000.0) / 1000.0
+}
+
+priv fn r5(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if x == 0.0 { return 0.0 }
+    std.f64.round(x * 100000.0) / 100000.0
+}
+
+priv fn absf(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+priv fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+priv fn contains_str(xs: [str], want: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == want { return true }
+    }
+    false
+}
+
+priv fn arg_kind(tool: str, key: str) -> str {
+    if key == "session" || key == "revision" { return "string" }
+    if tool == "layers" {
+        if key == "fromBar" || key == "untilBar" { return "integer" }
+        if key == "tracks" { return "array" }
+    } else if tool == "arrangement" {
+        if key == "fromBar" || key == "untilBar" || key == "againstBar" { return "integer" }
+        if key == "intent" { return "string" }
+    } else if tool == "masking" {
+        if key == "fromBar" || key == "untilBar" { return "integer" }
+        if key == "tracks" { return "array" }
+    } else if tool == "impact" {
+        if key == "audio" || key == "profile" || key == "intent" || key == "role" { return "string" }
+        if key == "bar" || key == "baselineBars" || key == "audioStartBar" { return "integer" }
+        if key == "quietSection" { return "boolean" }
+    } else if tool == "transients" {
+        if key == "fromBar" || key == "untilBar" || key == "audioStartBar" { return "integer" }
+        if key == "audio" || key == "track" || key == "profile" { return "string" }
+        if key == "excludeEntry" || key == "skipGaps" || key == "summaryOnly" { return "boolean" }
+    } else if tool == "audition" {
+        if key == "fromBar" || key == "untilBar" || key == "audioStartBar" { return "integer" }
+        if key == "audio" || key == "profile" { return "string" }
+        if key == "textOnly" { return "boolean" }
+    } else if tool == "fingerprint" {
+        if key == "audio" { return "string" }
+        if key == "sectionBars" { return "array" }
+        if key == "summaryOnly" { return "boolean" }
+    } else if tool == "timbre" {
+        if key == "tracks" { return "array" }
+    } else if tool == "palette" {
+        if key == "compareSessions" || key == "intentionalPairs" { return "array" }
+    }
+    ""
+}
+
+priv fn first_missing(tool: str, args: std.json.Value) -> Option<str> {
+    if args.get_view("session").is_none() { return .Some("session") }
+    if tool == "arrangement" {
+        if args.get_view("fromBar").is_none() { return .Some("fromBar") }
+        if args.get_view("untilBar").is_none() { return .Some("untilBar") }
+        if args.get_view("againstBar").is_none() { return .Some("againstBar") }
+    } else if tool == "masking" {
+        if args.get_view("fromBar").is_none() { return .Some("fromBar") }
+        if args.get_view("untilBar").is_none() { return .Some("untilBar") }
+    } else if tool == "impact" {
+        if args.get_view("audio").is_none() { return .Some("audio") }
+        if args.get_view("bar").is_none() { return .Some("bar") }
+    } else if tool == "transients" {
+        if args.get_view("fromBar").is_none() { return .Some("fromBar") }
+        if args.get_view("untilBar").is_none() { return .Some("untilBar") }
+        if args.get_view("audio").is_none() { return .Some("audio") }
+        if args.get_view("track").is_none() { return .Some("track") }
+    } else if tool == "audition" {
+        if args.get_view("fromBar").is_none() { return .Some("fromBar") }
+        if args.get_view("untilBar").is_none() { return .Some("untilBar") }
+        if args.get_view("audio").is_none() { return .Some("audio") }
+    } else if tool == "fingerprint" {
+        if args.get_view("audio").is_none() { return .Some("audio") }
+    }
+    .None
+}
+
+priv fn validate_args(tool: str, args: std.json.Value) -> Result<(), str> {
+    if !args.is_object() { return .Err("BAD_ARGUMENTS: Expected a JSON object") }
+    match first_missing(tool, args) {
+        .Some(missing) => return .Err("MISSING_ARGUMENT: Missing ${missing}"),
+        .None => {},
+    }
+    match args {
+        .Object { keys: ks, values: vs } => {
+            let n: u64 = std.num.min<u64>(ks.len(), vs.len())
+            for i in 0..n {
+                let k: str = ks.get(i).clone()
+                let v: std.json.Value = vs.get(i).clone()
+                let kind: str = arg_kind(tool, k)
+                if kind == "" {
+                    if tool == "masking" && k == "audio" {
+                        return .Err("INVALID_ARGUMENT: masking requires separate track taps, not a WAV ID. Omit audio; supply session and track IDs.")
+                    }
+                    return .Err("UNKNOWN_ARGUMENT: Invalid argument ${k}")
+                }
+                let ok: bool = if kind == "string" {
+                    v.is_str()
+                } else if kind == "integer" {
+                    match v.as_f64() {
+                        .Some(x) => std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= -9007199254740991.0 && x <= 9007199254740991.0,
+                        .None => false,
+                    }
+                } else if kind == "boolean" {
+                    v.is_bool()
+                } else {
+                    v.is_array()
+                }
+                if !ok { return .Err("INVALID_ARGUMENT: Invalid argument ${k}") }
+            }
+        },
+        _ => return .Err("BAD_ARGUMENTS: Expected a JSON object"),
+    }
+    .Ok(())
+}
+
+priv fn has(args: std.json.Value, key: str) -> bool {
+    match args.get_view(key) {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+}
+
+priv fn str_arg(args: std.json.Value, key: str) -> Option<str> {
+    match args.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn bool_arg(args: std.json.Value, key: str) -> bool {
+    match args.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn int_opt(args: std.json.Value, key: str) -> Result<Option<i64>, str> {
+    match args.get_view(key) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            match v.as_f64() {
+                .Some(x) => {
+                    if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= -9007199254740991.0 && x <= 9007199254740991.0 {
+                        .Ok(.Some(x.to_i64()))
+                    } else {
+                        .Err("INVALID_ARGUMENT: Invalid argument ${key}")
+                    }
+                },
+                .None => .Err("INVALID_ARGUMENT: Invalid argument ${key}"),
+            }
+        },
+    }
+}
+
+priv fn int_req(args: std.json.Value, key: str) -> Result<i64, str> {
+    match int_opt(args, key)? {
+        .Some(v) => .Ok(v),
+        .None => .Err("MISSING_ARGUMENT: Missing ${key}"),
+    }
+}
+
+priv fn ensure_code(e: str) -> str {
+    let prefixes: [str; 11] = ["BAD_", "ERROR:", "INVALID_", "MISSING_", "UNKNOWN_", "TOO_", "IO_", "NOT_", "SYMLINK", "CORRUPT", "NO_PROJECT"]
+    for i in 0..prefixes.len() {
+        if e.starts_with(prefixes[i]) { return e.clone() }
+    }
+    "ERROR: ${e}"
+}
+
+pub fn handles(name: str) -> bool {
+    name == "layers" || name == "arrangement" || name == "masking" || name == "impact"
+        || name == "transients" || name == "audition" || name == "fingerprint"
+        || name == "timbre" || name == "palette"
+}
+
+priv fn open_session(home: str, args: std.json.Value) -> Result<(std.json.Value, str, str), str> needs { std.sys.Fs } {
+    let session = match (args.get("session") ?? .Null).as_str() {
+        .Some(s) => s,
+        .None => return .Err("MISSING_ARGUMENT: Missing session"),
+    }
+    let head = store.head(home, session)?
+    let revision = match args.get_view("revision") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("INVALID_ARGUMENT: Invalid argument revision"),
+        },
+        .None => head.clone(),
+    }
+    if !paths.valid_digest(revision) {
+        return .Err("BAD_REVISION: revision ${revision} is not a digest")
+    }
+    let score = store.read(home, session, revision)?
+    let dir = paths.session_dir(std.path.join(home, "sessions"), session)?
+    .Ok((score, revision, dir))
+}
+
+priv fn session_dir(home: str, sid: str) -> Result<str, str> needs { std.sys.Fs } {
+    paths.session_dir(std.path.join(home, "sessions"), sid)
+}
+
+priv fn read_audio_arg(dir: str, args: std.json.Value) -> Result<(wav.Audio, str), str> needs { std.sys.Fs } {
+    let id = match (args.get("audio") ?? .Null).as_str() {
+        .Some(s) => s,
+        .None => return .Err("MISSING_ARGUMENT: Missing audio"),
+    }
+    if !paths.valid_digest(id) {
+        return .Err("BAD_AUDIO_ID: Expected audio digest")
+    }
+    let audio = match libraries.read_audio(dir, id) {
+        .Ok(a) => a,
+        .Err(e) => {
+            if e.starts_with("MISSING:") || e.starts_with("CORRUPT:") {
+                return .Err("ERROR: Audio digest mismatch")
+            }
+            return .Err(e)
+        },
+    }
+    .Ok((audio, id))
+}
+
+priv fn merge_revision(revision: str, result: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("revision", sv(revision))
+    if result is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "revision" { out.push(keys[i], values[i]) }
+        }
+    }
+    out.finish()
+}
+
+priv fn asset_digest(score: std.json.Value, id: str) -> Result<str, str> {
+    let assets = score.get("assets") ?? .Null
+    if assets.is_array() {
+        for i in 0..assets.len() {
+            let item = assets.at(i) ?? .Null
+            let hash = ((item.get("hash") ?? .Null).as_str()) ?? ""
+            let aid = ((item.get("id") ?? .Null).as_str()) ?? ""
+            if aid == id || hash == id {
+                if paths.valid_digest(hash) { return .Ok(hash) }
+                return .Err("ERROR: Invalid asset digest")
+            }
+        }
+    }
+    .Err("MISSING: Missing audio asset ${id}")
+}
+
+priv fn render_inputs(dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let tracks = score.get("tracks") ?? .Null
+    let remaining: u64 = 134_217_728
+    let assets = std.json.object()
+    for i in 0..tracks.len() {
+        let clips = ((tracks.at(i) ?? .Null).get("audioClips") ?? .Null)
+        if !clips.is_array() { continue }
+        for j in 0..clips.len() {
+            let id = (((clips.at(j) ?? .Null).get("asset") ?? .Null).as_str()) ?? ""
+            let hash = asset_digest(score, id)?
+            if seen.contains(hash) { continue }
+            let bytes = libraries.read_asset(dir, hash, remaining)?
+            remaining -= bytes.len()
+            let _ = seen.insert(hash.clone())
+            assets.push(hash, sv(std.enc.base64_str(bytes.view_of(), .Standard)))
+        }
+    }
+    let out = std.json.object()
+    if seen.len() > 0 { out.push("assets", assets.finish()) }
+    .Ok(out.finish())
+}
+
+priv fn render_window(dir: str, score: std.json.Value, tap: str, from: Option<u64>, until: Option<u64>) -> Result<wav.Audio, str> needs { std.sys.Fs } {
+    let opts = std.json.object()
+    opts.push("sampleRate", uv(SAMPLE_RATE))
+    opts.push("tap", sv(tap))
+    match from { .Some(v) => opts.push("fromFrame", uv(v)), .None => {} }
+    match until { .Some(v) => opts.push("untilFrame", uv(v)), .None => {} }
+    let plan = planner.plan(score, opts.finish())?
+    let inputs = render_inputs(dir, score)?
+    renderer.render(score, plan, inputs)
+}
+
+priv fn track_ids(score: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let tracks = score.get("tracks") ?? .Null
+    for i in 0..tracks.len() {
+        out.push((((tracks.at(i) ?? .Null).get("id") ?? .Null).as_str()) ?? "")
+    }
+    out
+}
+
+priv fn track_index(score: std.json.Value, id: str) -> Option<u64> {
+    let tracks = score.get("tracks") ?? .Null
+    for i in 0..tracks.len() {
+        if (((tracks.at(i) ?? .Null).get("id") ?? .Null).as_str()) == .Some(id.clone()) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn track_frozen(score: std.json.Value, id: str) -> bool {
+    match track_index(score, id) {
+        .Some(i) => {
+            let raw = ((score.get("tracks") ?? .Null).at(i) ?? .Null).get("frozen") ?? .Null
+            match raw {
+                .Null => false,
+                .Bool { value } => value,
+                _ => true,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn bar_range(score: std.json.Value, sr: u64, from_bar: i64, until_bar: i64, origin: i64) -> Result<(i64, i64), str> {
+    if from_bar < 1 || until_bar <= from_bar || from_bar > 268435455 || until_bar > 268435455 {
+        return .Err("BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)")
+    }
+    let tm = timing.parse(score)?
+    let from_f = timing.frame_at(tm, timing.bar_start(tm, from_bar.to_u64()), sr).to_i64() - origin
+    let until_f = timing.frame_at(tm, timing.bar_start(tm, until_bar.to_u64()), sr).to_i64() - origin
+    if from_f < 0 {
+        return .Err("BAD_BAR_RANGE: Requested bars precede the start of the WAV")
+    }
+    .Ok((from_f, until_f))
+}
+
+priv fn expand_score(s: std.json.Value) -> Result<std.json.Value, str> {
+    score.expand(s)
+}
+
+priv fn filter_channel(c: [f32], sr: u64, hz: f64, high: bool) -> Vec<f32> {
+    let w = 2.0 * std.f64.PI * hz / sr.to_f64()
+    let cw = std.f64.cos(w)
+    let alpha = std.f64.sin(w) / std.f64.sqrt(2.0)
+    let b = (1.0 + (if high { cw } else { -cw })) / (2.0 * (1.0 + alpha))
+    let a1 = -2.0 * cw / (1.0 + alpha)
+    let a2 = (1.0 - alpha) / (1.0 + alpha)
+    let out: Vec<f32> = Vec.with_capacity(c.len())
+    let x1: f64 = 0.0
+    let x2: f64 = 0.0
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    for i in 0..c.len() {
+        let x = c[i].to_f64()
+        let mid = if high { -2.0 * x1 } else { 2.0 * x1 }
+        let y = b * (x + mid + x2) - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = x
+        y2 = y1
+        y1 = y
+        out.push(y.to_f32())
+    }
+    out
+}
+
+priv struct ProfileSpec {
+    name: str
+    mono: bool
+    hp_hz: f64
+    lp_hz: f64
+}
+
+priv fn profile_spec(name: str) -> Option<ProfileSpec> {
+    if name == "original" { return .Some(ProfileSpec { name: "original", mono: false, hp_hz: 0.0, lp_hz: 0.0 }) }
+    if name == "mono" { return .Some(ProfileSpec { name: "mono", mono: true, hp_hz: 0.0, lp_hz: 0.0 }) }
+    if name == "phone" { return .Some(ProfileSpec { name: "phone", mono: true, hp_hz: 250.0, lp_hz: 8000.0 }) }
+    if name == "laptop" { return .Some(ProfileSpec { name: "laptop", mono: false, hp_hz: 150.0, lp_hz: 12000.0 }) }
+    if name == "bassLight" { return .Some(ProfileSpec { name: "bassLight", mono: false, hp_hz: 100.0, lp_hz: 0.0 }) }
+    .None
+}
+
+priv struct ListenWindow {
+    signal: Vec<Vec<f32>>
+    offset: u64
+    start: u64
+}
+
+priv fn listen_window(chans: Vec<Vec<f32>>, sr: u64, from_frame: u64, until_frame: u64, profile: str) -> Result<ListenWindow, str> {
+    let spec = match profile_spec(profile) {
+        .Some(s) => s,
+        .None => return .Err("BAD_PROFILE: Expected profile: ${PROFILE_LIST}"),
+    }
+    if chans.len() < 1 || chans.len() > 2 || sr < 8000 || sr > 192000 {
+        return .Err("Listening checks require mono or stereo at 8–192 kHz")
+    }
+    let n = chans[0].len()
+    for ci in 1..chans.len() {
+        if chans[ci].len() != n { return .Err("Listening checks require equal channel lengths") }
+    }
+    if until_frame <= from_frame || until_frame > n {
+        return .Err("BAD_BAR_RANGE: Requested bars must fit the WAV; use a full, timeline-aligned bounce")
+    }
+    if until_frame - from_frame > sr * 32 {
+        return .Err("Select at most 32 seconds per check")
+    }
+    let lead = js_round(sr.to_f64() / 5.0).to_u64()
+    let start = if from_frame > lead { from_frame - lead } else { 0 }
+    let signal: Vec<Vec<f32>> = Vec.with_capacity(chans.len())
+    for ci in 0..chans.len() {
+        let c: [f32] = chans[ci]
+        signal.push(c[start..until_frame].to_vec())
+    }
+    if spec.mono && chans.len() == 2 {
+        let l: [f32] = signal[0]
+        let r: [f32] = signal[1]
+        let sum: Vec<f32> = Vec.with_capacity(l.len())
+        for i in 0..l.len() { sum.push(((l[i].to_f64() + r[i].to_f64()) / 2.0).to_f32()) }
+        let one: Vec<Vec<f32>> = Vec.with_capacity(1)
+        one.push(sum)
+        signal = one
+    }
+    if spec.hp_hz != 0.0 {
+        for c in mut signal { c = filter_channel(c, sr, spec.hp_hz, true) }
+    }
+    if spec.lp_hz != 0.0 && spec.lp_hz < sr.to_f64() / 2.0 {
+        for c in mut signal { c = filter_channel(c, sr, spec.lp_hz, false) }
+    }
+    .Ok(ListenWindow { signal, offset: from_frame - start, start })
+}
+
+priv fn rms_db(ch: Vec<Vec<f32>>, start: i64, end: i64) -> Option<f64> {
+    if ch.len() == 0 { return .None }
+    let n: i64 = ch[0].len().to_i64()
+    if start < 0 || end > n || end <= start { return .None }
+    let power: f64 = 0.0
+    for ci in 0..ch.len() {
+        let c: [f32] = ch[ci]
+        for i in start.to_u64()..end.to_u64() {
+            let v = c[i].to_f64()
+            power += v * v
+        }
+    }
+    let denom = (end - start).to_f64() * ch.len().to_f64()
+    let p = power / denom
+    if p > 0.0 { .Some(r2(10.0 * std.f64.log10(p))) } else { .None }
+}
+
+priv fn db_level(power: f64) -> Option<f64> {
+    if power > 0.0 { .Some(r2(10.0 * std.f64.log10(power))) } else { .None }
+}
+
+priv fn delta_db(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a { .Some(av) => match b { .Some(bv) => .Some(r2(bv - av)), .None => .None }, .None => .None }
+}
+
+priv struct Bands {
+    full: Vec<Vec<f32>>,
+    low: Vec<Vec<f32>>,
+    mid: Vec<Vec<f32>>,
+    high: Vec<Vec<f32>>,
+}
+
+priv fn make_bands(signal: Vec<Vec<f32>>, sr: u64) -> Bands {
+    let low: Vec<Vec<f32>> = Vec.with_capacity(signal.len())
+    let mid: Vec<Vec<f32>> = Vec.with_capacity(signal.len())
+    let high: Vec<Vec<f32>> = Vec.with_capacity(signal.len())
+    for ci in 0..signal.len() {
+        let c: [f32] = signal[ci]
+        low.push(filter_channel(c, sr, 120.0, false))
+        let hp = filter_channel(c, sr, 120.0, true)
+        mid.push(filter_channel(hp.view_of(), sr, 2500.0, false))
+        high.push(filter_channel(c, sr, 2500.0, true))
+    }
+    Bands { full: signal.clone(), low, mid, high }
+}
+
+priv fn bands_full(b: Bands) -> Vec<Vec<f32>> { b.full.clone() }
+priv fn bands_low(b: Bands) -> Vec<Vec<f32>> { b.low.clone() }
+priv fn bands_mid(b: Bands) -> Vec<Vec<f32>> { b.mid.clone() }
+priv fn bands_high(b: Bands) -> Vec<Vec<f32>> { b.high.clone() }
+
+@derive(Copy)
+priv struct BandWindow {
+    before: Option<f64>,
+    after: Option<f64>,
+    delta: Option<f64>,
+}
+
+priv fn make_window(ch: Vec<Vec<f32>>, from: i64, split: i64, until: i64) -> BandWindow {
+    let before = rms_db(ch, from, split)
+    let after = rms_db(ch, split, until)
+    BandWindow { before, after, delta: delta_db(before, after) }
+}
+
+priv fn window_json(w: BandWindow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("before", ov(w.before))
+    o.push("after", ov(w.after))
+    o.push("deltaDb", ov(w.delta))
+    o.finish()
+}
+
+priv struct Windows {
+    full: BandWindow,
+    low: BandWindow,
+    mid: BandWindow,
+    high: BandWindow,
+}
+
+priv fn windows_json(w: Windows) -> std.json.Value {
+    let o = std.json.object()
+    o.push("full", window_json(w.full))
+    o.push("low", window_json(w.low))
+    o.push("mid", window_json(w.mid))
+    o.push("high", window_json(w.high))
+    o.finish()
+}
+
+priv fn compare_windows(b: Bands, from: i64, split: i64, until: i64) -> Windows {
+    Windows {
+        full: make_window(b.full, from, split, until),
+        low: make_window(b.low, from, split, until),
+        mid: make_window(b.mid, from, split, until),
+        high: make_window(b.high, from, split, until),
+    }
+}
+
+priv fn attack_windows(b: Bands, sr: u64, at: i64) -> Windows {
+    let before = js_round(0.055 * sr.to_f64()).to_i64()
+    let after = js_round(0.030 * sr.to_f64()).to_i64()
+    compare_windows(b, at - before, at, at + after)
+}
+
+priv fn gap_start(ch: Vec<Vec<f32>>, sr: u64, lo: i64, end: i64, threshold: f64) -> i64 {
+    let step_raw = js_round(sr.to_f64() * 0.005).to_i64()
+    let step: i64 = if step_raw < 1 { 1 } else { step_raw }
+    let i: i64 = end
+    while i > lo {
+        let prev: i64 = if i - step > lo { i - step } else { lo }
+        let level = match rms_db(ch, prev, i) { .Some(v) => v, .None => -1.0e300 }
+        if level >= threshold { break }
+        i = prev
+    }
+    let quiet = end - i
+    if quiet >= (sr.to_f64() * 0.05).to_i64() { i } else { end }
+}
+
+priv fn meta_add(mut o: std.json.ObjectBuilder, score: std.json.Value, revision: str, audio_id: str, sample_rate: u64, audio_start_bar: u64) {
+    o.push("revision", sv(revision))
+    o.push("audio", sv(audio_id))
+    o.push("bpm", score.get("bpm") ?? .Null)
+    o.push("sampleRate", uv(sample_rate))
+    o.push("audioStartBar", uv(audio_start_bar))
+}
+
+priv fn intent_rules(id: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if id == "lift" {
+        out.push("impact.gap"); out.push("impact.noBaseline"); out.push("impact.silentDestination")
+        out.push("impact.liftExpected"); out.push("impact.liftAttackExpected"); out.push("impact.noBassAttackLift")
+    } else if id == "contrast" {
+        out.push("impact.gap"); out.push("impact.noBaseline"); out.push("impact.contrastExpected")
+    } else if id == "reduction" {
+        out.push("impact.noBaseline"); out.push("impact.reductionExpected")
+    } else if id == "sustain" {
+        out.push("impact.gap"); out.push("impact.noBaseline"); out.push("impact.silentDestination"); out.push("impact.sustainExpected")
+    } else if id == "release" {
+        out.push("impact.noBaseline"); out.push("impact.releaseExpected")
+    }
+    out
+}
+
+priv fn legacy_impact_ids() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("impact.gap"); out.push("impact.noBaseline"); out.push("impact.silentDestination")
+    out.push("impact.noBarLift"); out.push("impact.noAttackLift"); out.push("impact.noBassAttackLift")
+    out
+}
+
+priv fn legacy_impact_text(rule: str, gap_ms: f64) -> str {
+    if rule == "impact.gap" { return "Downbeat follows a ${num_text(gap_ms)} ms gap. Judge sustained lift using baseline, not the raw downbeat delta." }
+    if rule == "impact.noBaseline" { return "No active baseline. Include more build bars." }
+    if rule == "impact.silentDestination" { return "Silent destination bar" }
+    if rule == "impact.noBarLift" { return "Destination bar is no louder than the preceding bar" }
+    if rule == "impact.noAttackLift" { return "No full-band attack lift at the downbeat" }
+    "No bass attack lift; check the buildup and tails"
+}
+
+priv fn num_text(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == std.f64.NEG_INFINITY { return "-Infinity" }
+    if x == 0.0 { return "0" }
+    if x == std.f64.trunc(x) && x >= -9007199254740991.0 && x <= 9007199254740991.0 {
+        let s: str = ""
+        s.push_i64(x.to_i64())
+        return s
+    }
+    std.json.encode(x)
+}
+
+priv fn rule_value(rule: str, gap_ms: f64, baseline_full: Option<f64>, bars_full_after: Option<f64>, bars_full_delta: Option<f64>, downbeat_full_delta: Option<f64>, downbeat_low_delta: Option<f64>, baseline_full_barlift: Option<f64>, baseline_full_attacklift: Option<f64>, max_band_change: Option<f64>) -> Option<f64> {
+    let v: Option<f64> = .None
+    if rule == "impact.gap" { v = .Some(gap_ms) }
+    else if rule == "impact.noBaseline" { v = baseline_full }
+    else if rule == "impact.silentDestination" { v = bars_full_after }
+    else if rule == "impact.noBarLift" { v = bars_full_delta }
+    else if rule == "impact.noAttackLift" { v = downbeat_full_delta }
+    else if rule == "impact.noBassAttackLift" { v = downbeat_low_delta }
+    else if rule == "impact.liftExpected" { v = baseline_full_barlift }
+    else if rule == "impact.liftAttackExpected" { v = baseline_full_attacklift }
+    else if rule == "impact.contrastExpected" { v = max_band_change }
+    else if rule == "impact.reductionExpected" { v = baseline_full_barlift }
+    else if rule == "impact.sustainExpected" { v = baseline_full_barlift }
+    else if rule == "impact.releaseExpected" { v = baseline_full_barlift }
+    v
+}
+
+priv fn judge_rule(rule: str, value: Option<f64>) -> Result<std.json.Value, str> {
+    let null_triggers = rule == "impact.noBaseline" || rule == "impact.silentDestination"
+    let vj: std.json.Value = match value { .Some(v) => fv(v), .None => .Null }
+    rules.judge(rule, vj, null_triggers, .Null)
+}
+
+priv fn force_pass(e: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if e is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "status" { o.push("status", sv("pass")) } else { o.push(keys[i], values[i]) }
+        }
+    }
+    o.finish()
+}
+
+priv fn force_pass_note(e: std.json.Value, note: str) -> std.json.Value {
+    let o = std.json.object()
+    if e is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "status" { o.push("status", sv("pass")) } else { o.push(keys[i], values[i]) }
+        }
+    }
+    o.push("note", sv(note))
+    o.finish()
+}
+
+priv struct ImpactBase {
+    before_full: Option<f64>,
+    before_low: Option<f64>,
+    before_mid: Option<f64>,
+    before_high: Option<f64>,
+    lift_full: Option<f64>,
+    lift_low: Option<f64>,
+    lift_mid: Option<f64>,
+    lift_high: Option<f64>,
+    atk_full: Option<f64>,
+    atk_low: Option<f64>,
+    atk_mid: Option<f64>,
+    atk_high: Option<f64>,
+    max_band_change: Option<f64>,
+}
+
+priv fn baseline_item(before: Option<f64>, bar_lift: Option<f64>, attack_lift: Option<f64>) -> std.json.Value {
+    let b = std.json.object()
+    b.push("before", ov(before))
+    b.push("barLiftDb", ov(bar_lift))
+    b.push("attackLiftDb", ov(attack_lift))
+    b.finish()
+}
+
+priv fn eval_impact_rule(rule: str, gap_ms: f64, bars: Windows, downbeat: Windows, base: ImpactBase) -> Result<std.json.Value, str> {
+    let val = rule_value(rule, gap_ms, base.before_full, bars.full.after, bars.full.delta, downbeat.full.delta, downbeat.low.delta, base.lift_full, base.atk_full, base.max_band_change)
+    let e = judge_rule(rule, val)?
+    let result = e
+    let null_rule = rule == "impact.noBaseline" || rule == "impact.silentDestination"
+    let nonnull = match val { .Some(_) => true, .None => false }
+    if null_rule && nonnull { result = force_pass(result) }
+    if (rule == "impact.reductionExpected" || rule == "impact.releaseExpected") && bars.full.after is .None && base.before_full is .Some(_) {
+        result = force_pass_note(result, "destination bar is silent")
+    }
+    .Ok(result)
+}
+
+priv fn impact_result(score: std.json.Value, audio: wav.Audio, revision: str, audio_id: str, args: std.json.Value) -> Result<std.json.Value, str> {
+    let sr: u64 = audio.rate
+    let audio_start_bar = match int_opt(args, "audioStartBar")? { .Some(v) => v, .None => 1i64 }
+    let origin = match bar_range(score, sr, audio_start_bar, audio_start_bar + 1, 0) {
+        .Ok(v) => v.0,
+        .Err(e) => return .Err(e),
+    }
+    let resolved_intent: Option<str> = match args.get_view("intent") {
+        .Some(v) => match rules.parse_intent(v, "intent") { .Ok(s) => .Some(s), .Err(e) => return .Err(e) },
+        .None => .None,
+    }
+    let raw_intent: str = str_arg(args, "intent") ?? ""
+    let bar = int_req(args, "bar")?
+    if bar < 2 { return .Err("ERROR: impact requires bar >= 2 for a preceding bar") }
+    let baseline_bars = match int_opt(args, "baselineBars")? { .Some(v) => v, .None => 1i64 }
+    if baseline_bars < 1 { return .Err("ERROR: baselineBars must be positive") }
+    let profile = str_arg(args, "profile") ?? "original"
+    let role: Option<str> = match args.get_view("role") {
+        .Some(v) => match v.as_str() { .Some(s) => if s.len() > 0 { .Some(s) } else { .None }, .None => .None },
+        .None => .None,
+    }
+    let quiet = bool_arg(args, "quietSection") || rules.is_quiet_section(score, bar, role)
+    let range = bar_range(score, sr, bar - baseline_bars, bar + 1, origin)?
+    let from_frame = range.0
+    let until_frame = range.1
+    if from_frame < 0 { return .Err("BAD_BAR_RANGE: Requested bars precede the start of the WAV") }
+    let win = listen_window(audio.channels, sr, from_frame.to_u64(), until_frame.to_u64(), profile)?
+    let signal = win.signal
+    let start = win.start.to_i64()
+    let offset = win.offset.to_i64()
+    let tm = timing.parse(score)?
+    let boundary = timing.frame_at(tm, timing.bar_start(tm, bar.to_u64()), sr).to_i64()
+    let split = boundary - origin - start
+    let filtered = make_bands(signal, sr)
+    let previous = timing.frame_at(tm, timing.bar_start(tm, (bar - 1).to_u64()), sr).to_i64() - origin - start
+    let bars = compare_windows(filtered, previous, split, until_frame - start)
+    let downbeat = attack_windows(filtered, sr, split)
+    let active_level = match rms_db(signal, offset, split) { .Some(v) => v, .None => -1.0e300 }
+    let threshold = std.f64.max(-60.0, active_level - 20.0)
+    let active_end = gap_start(signal, sr, offset, split, threshold)
+    let gap_ms = r2((split - active_end).to_f64() * 1000.0 / sr.to_f64())
+    let baseline = std.json.object()
+    let b_before_full = rms_db(filtered.full, offset, active_end)
+    let b_before_low = rms_db(filtered.low, offset, active_end)
+    let b_before_mid = rms_db(filtered.mid, offset, active_end)
+    let b_before_high = rms_db(filtered.high, offset, active_end)
+    let lift_full = delta_db(b_before_full, bars.full.after)
+    let lift_low = delta_db(b_before_low, bars.low.after)
+    let lift_mid = delta_db(b_before_mid, bars.mid.after)
+    let lift_high = delta_db(b_before_high, bars.high.after)
+    let atk_full = delta_db(b_before_full, downbeat.full.after)
+    let atk_low = delta_db(b_before_low, downbeat.low.after)
+    let atk_mid = delta_db(b_before_mid, downbeat.mid.after)
+    let atk_high = delta_db(b_before_high, downbeat.high.after)
+    baseline.push("full", baseline_item(b_before_full, lift_full, atk_full))
+    baseline.push("low", baseline_item(b_before_low, lift_low, atk_low))
+    baseline.push("mid", baseline_item(b_before_mid, lift_mid, atk_mid))
+    baseline.push("high", baseline_item(b_before_high, lift_high, atk_high))
+    let changes: Vec<f64> = Vec.new()
+    match lift_full { .Some(v) => changes.push(v), .None => {} }
+    match lift_low { .Some(v) => changes.push(v), .None => {} }
+    match lift_mid { .Some(v) => changes.push(v), .None => {} }
+    match lift_high { .Some(v) => changes.push(v), .None => {} }
+    let max_band_change: Option<f64> = if changes.len() > 0 {
+        let m: f64 = 0.0
+        for i in 0..changes.len() { if absf(changes[i]) > absf(m) { m = changes[i] } }
+        .Some(m)
+    } else { .None }
+    let warnings: Vec<str> = Vec.new()
+    let rules_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let suppressed: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let base = ImpactBase {
+        before_full: b_before_full, before_low: b_before_low, before_mid: b_before_mid, before_high: b_before_high,
+        lift_full, lift_low, lift_mid, lift_high, atk_full, atk_low, atk_mid, atk_high, max_band_change,
+    }
+    match resolved_intent {
+        .None => {
+            let quiet_now = quiet || rules.is_quiet_section(score, bar, .None)
+            let legacy = legacy_impact_ids()
+            for i in 0..legacy.len() {
+                let rule = legacy[i]
+                let suppress = quiet_now && (rule == "impact.noBarLift" || rule == "impact.noAttackLift" || rule == "impact.noBassAttackLift")
+                if suppress {
+                    let o = std.json.object()
+                    o.push("rule", sv(rule))
+                    o.push("reason", sv("This section does not request a lift."))
+                    suppressed.push(o.finish())
+                    continue
+                }
+                let e = eval_impact_rule(rule, gap_ms, bars, downbeat, base)?
+                let status = ((e.get("status") ?? .Null).as_str()) ?? ""
+                if status == "warn" { warnings.push(legacy_impact_text(rule, gap_ms)) }
+                rules_list.push(e)
+            }
+        },
+        .Some(intent) => {
+            let ids = intent_rules(intent)
+            for i in 0..ids.len() {
+                let e = eval_impact_rule(ids[i], gap_ms, bars, downbeat, base)?
+                let status = ((e.get("status") ?? .Null).as_str()) ?? ""
+                if status == "warn" {
+                    if ids[i] == "impact.gap" { warnings.push(legacy_impact_text("impact.gap", gap_ms)) }
+                    else { warnings.push(rules.warning_text(e)) }
+                }
+                rules_list.push(e)
+            }
+            let help = rules.intent_help()
+            let help_text = ((help.get(intent) ?? .Null).as_str()) ?? ""
+            let legacy = legacy_impact_ids()
+            for i in 0..legacy.len() {
+                if !contains_str(ids, legacy[i]) {
+                    let o = std.json.object()
+                    o.push("rule", sv(legacy[i]))
+                    o.push("reason", sv("Not evaluated for intent ${intent}: ${help_text}"))
+                    suppressed.push(o.finish())
+                }
+            }
+        },
+    }
+    let o = std.json.object()
+    o.push("revision", sv(revision))
+    o.push("audio", sv(audio_id))
+    o.push("bpm", score.get("bpm") ?? .Null)
+    o.push("sampleRate", uv(sr))
+    o.push("audioStartBar", uv(audio_start_bar.to_u64()))
+    match role { .Some(r) => o.push("role", sv(r)), .None => {} }
+    o.push("bar", iv(bar))
+    o.push("atMs", iv(js_round(boundary.to_f64() * 1000.0 / sr.to_f64()).to_i64()))
+    o.push("profile", sv(profile))
+    o.push("unit", sv("RMS dBFS"))
+    let cross: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    cross.push(uv(120))
+    cross.push(uv(2500))
+    o.push("crossoverHz", .List { items: cross })
+    o.push("beforeMs", uv(55))
+    o.push("attackMs", uv(30))
+    o.push("bars", windows_json(bars))
+    o.push("downbeat", windows_json(downbeat))
+    let sec = rules.section_at_bar(score, bar)
+    o.push("sectionRole", (sec.get("role") ?? .Null))
+    o.push("baselineBars", iv(baseline_bars))
+    o.push("gapMs", fv(gap_ms))
+    o.push("gapThresholdDbfs", fv(r2(threshold)))
+    o.push("baseline", baseline.finish())
+    o.push("maxBandChangeDb", ov(max_band_change))
+    o.push("warnings", str_list(warnings))
+    if suppressed.len() > 0 { o.push("suppressed", .List { items: suppressed }) }
+    match resolved_intent {
+        .Some(intent) => {
+            o.push("intent", sv(intent))
+            if raw_intent != intent { o.push("intentAlias", sv(raw_intent)) }
+            let help = rules.intent_help()
+            o.push("expectation", help.get(intent) ?? .Null)
+        },
+        .None => {}
+    }
+    o.push("rules", .List { items: rules_list })
+    .Ok(o.finish())
+}
+
+priv fn str_list(xs: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() { out.push(sv(xs[i])) }
+    .List { items: out }
+}
+
+priv const TRANSIENTS_METHOD: str = "WAV contrast at scheduled onsets, including other simultaneous sounds. Null means silence or incomplete context."
+
+priv fn crossover_json() -> std.json.Value {
+    let cross: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    cross.push(uv(120))
+    cross.push(uv(2500))
+    .List { items: cross }
+}
+
+priv fn transients_result(score: std.json.Value, audio: wav.Audio, revision: str, audio_id: str, args: std.json.Value) -> Result<std.json.Value, str> {
+    let sr: u64 = audio.rate
+    let track = match str_arg(args, "track") {
+        .Some(s) => s,
+        .None => return .Err("MISSING_ARGUMENT: Missing track"),
+    }
+    let from_bar = int_req(args, "fromBar")?
+    let until_bar = int_req(args, "untilBar")?
+    let profile = str_arg(args, "profile") ?? "original"
+    let audio_start_bar = match int_opt(args, "audioStartBar")? { .Some(v) => v, .None => 1i64 }
+    let origin = match bar_range(score, sr, audio_start_bar, audio_start_bar + 1, 0) {
+        .Ok(v) => v.0,
+        .Err(e) => return .Err(e),
+    }
+    let range = bar_range(score, sr, from_bar, until_bar, origin)?
+    let from_frame = range.0
+    let until_frame = range.1
+    if from_frame < 0 { return .Err("BAD_BAR_RANGE: Requested bars precede the start of the WAV") }
+    let win = listen_window(audio.channels, sr, from_frame.to_u64(), until_frame.to_u64(), profile)?
+    let signal = win.signal
+    let start = win.start.to_i64()
+    let tm = timing.parse(score)?
+    let expanded = expand_score(score)?
+    let mut_part: std.json.Value = .Null
+    for i in 0..expanded.len() {
+        let item = expanded.at(i) ?? .Null
+        if ((item.get("id") ?? .Null).as_str()) == .Some(track.clone()) { mut_part = item.clone() }
+    }
+    if mut_part is .Null { return .Err("BAD_TRACKS: Unknown track: ${track}") }
+    if track_frozen(score, track) { return .Err("ERROR: Use the pre-freeze revision for original note timings") }
+    let threshold = {
+        let base = match rms_db(signal, from_frame - start, signal[0].len().to_i64()) { .Some(v) => v, .None => -1.0e300 }
+        std.f64.max(-60.0, base - 20.0)
+    }
+    let filtered = make_bands(signal, sr)
+    let notes = mut_part.get("notes") ?? .Null
+    let ticks: Vec<i64> = Vec.new()
+    let vels: Vec<i64> = Vec.new()
+    for i in 0..notes.len() {
+        let n = notes.at(i) ?? .Null
+        let tick = (n.get("at") ?? .Null).as_i64() ?? 0
+        let vel = (n.get("velocity") ?? .Null).as_i64() ?? 0
+        let frame = timing.frame_at(tm, tick.to_u64(), sr).to_i64() - origin
+        if frame >= from_frame && frame < until_frame {
+            let mut_found = false
+            for k in 0..ticks.len() {
+                if ticks[k] == tick {
+                    if vel > vels[k] { vels[k] = vel }
+                    mut_found = true
+                }
+            }
+            if !mut_found { ticks.push(tick); vels.push(vel) }
+        }
+    }
+    let summary_only = bool_arg(args, "summaryOnly")
+    let limit: u64 = if summary_only { 2048 } else { 256 }
+    if ticks.len() > limit { return .Err("ERROR: Select a shorter range or request summaryOnly") }
+    let exclude_entry = bool_arg(args, "excludeEntry")
+    let skip_gaps = bool_arg(args, "skipGaps")
+    let hit_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let deltas_full: Vec<f64> = Vec.new()
+    let deltas_low: Vec<f64> = Vec.new()
+    let deltas_mid: Vec<f64> = Vec.new()
+    let deltas_high: Vec<f64> = Vec.new()
+    let skipped: u64 = 0
+    let included: u64 = 0
+    for i in 0..ticks.len() {
+        let tick = ticks[i]
+        let frame = timing.frame_at(tm, tick.to_u64(), sr).to_i64()
+        let bar = timing.bar_at(tm, tick.to_u64()).to_i64()
+        let measured = attack_windows(filtered, sr, frame - origin - start)
+        let after_gap = match measured.full.before { .Some(v) => v < threshold, .None => false }
+        if (exclude_entry && bar == from_bar) || (skip_gaps && after_gap) {
+            skipped += 1
+            continue
+        }
+        included += 1
+        match measured.full.delta { .Some(v) => deltas_full.push(v), .None => {} }
+        match measured.low.delta { .Some(v) => deltas_low.push(v), .None => {} }
+        match measured.mid.delta { .Some(v) => deltas_mid.push(v), .None => {} }
+        match measured.high.delta { .Some(v) => deltas_high.push(v), .None => {} }
+        let hit = std.json.object()
+        hit.push("tick", iv(tick))
+        hit.push("velocity", iv(vels[i]))
+        hit.push("bar", iv(bar))
+        hit.push("atMs", fv(r2(frame.to_f64() * 1000.0 / sr.to_f64())))
+        hit.push("afterGap", bv(after_gap))
+        hit.push("attack", windows_json(measured))
+        hit_items.push(hit.finish())
+    }
+    let summary = std.json.object()
+    summary.push("full", summary_item(mut deltas_full))
+    summary.push("low", summary_item(mut deltas_low))
+    summary.push("mid", summary_item(mut deltas_mid))
+    summary.push("high", summary_item(mut deltas_high))
+    let o = std.json.object()
+    o.push("revision", sv(revision))
+    o.push("audio", sv(audio_id))
+    o.push("bpm", score.get("bpm") ?? .Null)
+    o.push("sampleRate", uv(sr))
+    o.push("audioStartBar", uv(audio_start_bar.to_u64()))
+    o.push("track", sv(track))
+    o.push("profile", sv(profile))
+    o.push("fromBar", iv(from_bar))
+    o.push("untilBar", iv(until_bar))
+    o.push("unit", sv("RMS dBFS"))
+    o.push("crossoverHz", crossover_json())
+    o.push("beforeMs", uv(55))
+    o.push("attackMs", uv(30))
+    o.push("included", uv(included))
+    o.push("skipped", uv(skipped))
+    o.push("summary", summary.finish())
+    if !summary_only { o.push("hits", .List { items: hit_items }) }
+    o.push("method", sv(TRANSIENTS_METHOD))
+    .Ok(o.finish())
+}
+
+
+priv const HARMONIC_INTERPRETATION: str = "Peaks shared across pitches may be body modes or common harmonics. Confirm with an impulse. Compare velocity and early/late energy before changing excitation."
+priv const HARMONIC_METHOD: str = "Hann windows within isolated gates; MIDI pitch (A4=440) adjusted for bendCents at each window center. H1..12 are energy near multiples. Tails, fast bends, noise and inharmonic modes can overlap. Null means insufficient evidence."
+priv const TIMBRE_INTERPRETATION: str = "Fingerprint fundamentalHz is a dominant-bin reference (fallback 200 Hz), not a pitch tracker. Use isolated harmonics for pitch-relative comparisons; frozen tracks have no written gates."
+
+priv fn audio_block(channels: Vec<Vec<f32>>) -> signal.Block {
+    let left: Vec<f32> = channels[0].clone()
+    let right: Vec<f32> = if channels.len() > 1 { channels[1].clone() } else { Vec.filled(left.len(), 0.0f32) }
+    signal.Block { left, right }
+}
+
+priv fn power_db(p: f64) -> Option<f64> {
+    if p > 0.0 { .Some(r2(10.0 * std.f64.log10(p))) } else { .None }
+}
+
+priv fn ratio_db(x: f64, reference: f64) -> Option<f64> {
+    if reference > 0.0 { power_db(x / reference) } else { .None }
+}
+
+priv fn partials_json(block: signal.Block, sr: u64, start: u64, win: u64, hz: f64) -> Result<std.json.Value, str> {
+    let mags = spectral.magnitudes(block, start, win)?
+    let power: Vec<f64> = Vec.with_capacity(mags.len())
+    for k in 0..mags.len() { power.push(mags[k] * mags[k]) }
+    let bin = sr.to_f64() / win.to_f64()
+    let total: f64 = {
+        let acc: f64 = 0.0
+        for k in 1..power.len() { acc += power[k] }
+        acc
+    }
+    let energy: Vec<f64> = Vec.new()
+    for h in 1..=12u64 {
+        if h.to_f64() * hz >= sr.to_f64() / 2.0 { break }
+        let width = std.f64.min(hz * 0.45, std.f64.max(bin * 2.0, h.to_f64() * hz * 0.025))
+        let lo_raw = js_round(std.f64.ceil((h.to_f64() * hz - width) / bin)).to_i64()
+        let lo = std.num.max<i64>(1, lo_raw)
+        let hi = std.num.min<i64>((power.len() - 1).to_i64(), std.f64.floor((h.to_f64() * hz + width) / bin).to_i64())
+        let sum: f64 = 0.0
+        if lo <= hi {
+            for k in lo.to_u64()..=(hi.to_u64()) { sum += power[k] }
+        }
+        energy.push(sum)
+    }
+    let f: f64 = if energy.len() > 0 { energy[0] } else { 0.0 }
+    let overtones: f64 = {
+        let acc: f64 = 0.0
+        for k in 1..energy.len() { acc += energy[k] }
+        acc
+    }
+    let o = std.json.object()
+    o.push("atMs", iv(js_round(start.to_f64() * 1000.0 / sr.to_f64()).to_i64()))
+    o.push("windowMs", iv(js_round(win.to_f64() * 1000.0 / sr.to_f64()).to_i64()))
+    o.push("expectedHz", fv(r5(hz)))
+    o.push("fundamentalShare", if total > 0.0 { fv(r5(f / total)) } else { .Null })
+    o.push("upperPartialShare", if total > 0.0 { fv(r5(overtones / total)) } else { .Null })
+    if total > 0.0 && f / total >= 0.01 {
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for k in 0..energy.len() { arr.push(ov(ratio_db(energy[k], f))) }
+        o.push("harmonicDbRelativeToFundamental", .List { items: arr })
+    } else {
+        o.push("harmonicDbRelativeToFundamental", .Null)
+    }
+    let peaks = spectral.spectral_peaks(power.view_of(), sr, 3)?
+    let peak_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for k in 0..peaks.len() {
+        let po = std.json.object()
+        po.push("hz", fv(peaks[k].hz))
+        po.push("relativeDb", match peaks[k].relative_db { .Some(v) => fv(v), .None => .Null })
+        peak_items.push(po.finish())
+    }
+    o.push("peaks", .List { items: peak_items })
+    .Ok(o.finish())
+}
+
+priv struct HarmonicCandidate {
+    pitch: i64,
+    velocity: i64,
+    hz: f64,
+    start: i64,
+    end: i64,
+    win: u64,
+    has_bend: bool,
+    bend_from: f64,
+    bend_to: f64,
+    bend_at: i64,
+    bend_ticks: i64,
+    note_at: i64,
+}
+
+priv fn harmonic_hz_at(c: HarmonicCandidate, sr: u64, tm: timing.Timing, frame_start: i64, frame: i64) -> f64 {
+    if !c.has_bend { return c.hz }
+    let first = timing.frame_at(tm, (c.note_at + c.bend_at).to_u64(), sr).to_i64() - frame_start
+    let last = timing.frame_at(tm, (c.note_at + c.bend_at + c.bend_ticks).to_u64(), sr).to_i64() - frame_start
+    let denom = std.num.max<i64>(1, last - first).to_f64()
+    let t = clampf((frame - frame_start + (c.win.to_i64() / 2)).to_f64() / denom, 0.0, 1.0)
+    c.hz * std.f64.pow(2.0, (c.bend_from + t * (c.bend_to - c.bend_from)) / 1200.0)
+}
+
+priv fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio) -> Result<std.json.Value, str> {
+    let sr = audio.rate
+    let tm = timing.parse(score)?
+    let expanded = expand_score(score)?
+    let mut_part: std.json.Value = .Null
+    for i in 0..expanded.len() {
+        let item = expanded.at(i) ?? .Null
+        if ((item.get("id") ?? .Null).as_str()) == .Some(track_id.clone()) { mut_part = item.clone() }
+    }
+    let notes: std.json.Value = if mut_part is .Object { mut_part.get("notes") ?? .Null } else { .Null }
+    let n_frames: i64 = if audio.channels.len() > 0 { audio.channels[0].len().to_i64() } else { 0i64 }
+    let candidates: Vec<HarmonicCandidate> = Vec.new()
+    let held_until: i64 = 0
+    let overlapping: u64 = 0
+    let short: u64 = 0
+    for i in 0..notes.len() {
+        let n = notes.at(i) ?? .Null
+        let at = (n.get("at") ?? .Null).as_i64() ?? 0
+        let duration = (n.get("duration") ?? .Null).as_i64() ?? 0
+        let pitch = (n.get("pitch") ?? .Null).as_i64() ?? 0
+        let velocity = (n.get("velocity") ?? .Null).as_i64() ?? 0
+        let end_tick = at + duration
+        let next_at: Option<i64> = if i + 1 < notes.len() { ((notes.at(i + 1) ?? .Null).get("at") ?? .Null).as_i64() } else { .None }
+        let chord = at < held_until || match next_at { .Some(nx) => nx < end_tick, .None => false }
+        if end_tick > held_until { held_until = end_tick }
+        if chord { overlapping += 1; continue }
+        let start = timing.frame_at(tm, at.to_u64(), sr).to_i64()
+        let end = std.num.min<i64>(n_frames, timing.frame_at(tm, end_tick.to_u64(), sr).to_i64())
+        let hz = 440.0 * std.f64.pow(2.0, (pitch.to_f64() - 69.0) / 12.0)
+        let bend = n.get("bendCents") ?? .Null
+        let has_bend = bend.is_object()
+        let bend_from: f64 = if has_bend { (bend.get("from") ?? .Null).as_f64() ?? 0.0 } else { 0.0 }
+        let bend_to: f64 = if has_bend { (bend.get("to") ?? .Null).as_f64() ?? 0.0 } else { 0.0 }
+        let bend_at: i64 = if has_bend { (bend.get("at") ?? .Null).as_i64() ?? 0 } else { 0 }
+        let bend_ticks: i64 = if has_bend { (bend.get("ticks") ?? .Null).as_i64() ?? 0 } else { 0 }
+        let min_cents = std.f64.min(bend_from, bend_to)
+        let max_cents = std.f64.max(bend_from, bend_to)
+        let min_hz = hz * std.f64.pow(2.0, min_cents / 1200.0)
+        let max_hz = hz * std.f64.pow(2.0, max_cents / 1200.0)
+        let raw = std.f64.max(1024.0, std.f64.max(6.0 * sr.to_f64() / min_hz, std.f64.min(4096.0, (end - start).to_f64() / 2.0)))
+        let exponent = std.f64.ceil(std.f64.log2(raw))
+        let win = std.f64.pow(2.0, exponent).to_u64()
+        if win > 16384 || win > (end - start).to_u64() || max_hz >= sr.to_f64() / 2.0 {
+            short += 1
+            continue
+        }
+        candidates.push(HarmonicCandidate { pitch, velocity, hz, start, end, win, has_bend, bend_from, bend_to, bend_at, bend_ticks, note_at: at })
+    }
+    let eligible = candidates.len()
+    let count = std.num.min<u64>(4, eligible)
+    let block = audio_block(audio.channels)
+    let observations: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seed_hz: Vec<f64> = Vec.new()
+    let seed_pitch: Vec<i64> = Vec.new()
+    for i in 0..count {
+        let denom: i64 = std.num.max<i64>(1, count.to_i64() - 1)
+        let ci = js_round(i.to_f64() * (eligible.to_f64() - 1.0) / denom.to_f64()).to_u64()
+        let c = candidates[ci]
+        let early_hz = harmonic_hz_at(c, sr, tm, c.start, c.start)
+        let early = partials_json(block, sr, c.start.to_u64(), c.win, early_hz)?
+        let late: std.json.Value = if c.end - c.start >= (2 * c.win).to_i64() {
+            let lstart = c.end - c.win.to_i64()
+            let late_hz = harmonic_hz_at(c, sr, tm, c.start, lstart)
+            partials_json(block, sr, lstart.to_u64(), c.win, late_hz)?
+        } else { .Null }
+        let obs = std.json.object()
+        obs.push("pitch", iv(c.pitch))
+        obs.push("velocity", iv(c.velocity))
+        obs.push("expectedHz", fv(r5(c.hz)))
+        obs.push("early", early)
+        obs.push("late", late)
+        observations.push(obs.finish())
+        let src = if late is .Null { early } else { late }
+        let pks = src.get("peaks") ?? .Null
+        for k in 0..pks.len() {
+            let p = pks.at(k) ?? .Null
+            seed_hz.push((p.get("hz") ?? .Null).as_f64() ?? 0.0)
+            seed_pitch.push(c.pitch)
+        }
+    }
+    let recurring: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let rec_hz: Vec<f64> = Vec.new()
+    for i in 0..seed_hz.len() {
+        let hz = seed_hz[i]
+        let tol = std.f64.max(3.0, hz * 0.015)
+        let already = false
+        for k in 0..rec_hz.len() {
+            if absf(rec_hz[k] - hz) <= std.f64.max(3.0, rec_hz[k] * 0.015) { already = true }
+        }
+        if already { continue }
+        let pitches: Vec<i64> = Vec.new()
+        for k in 0..seed_hz.len() {
+            if absf(seed_hz[k] - hz) <= tol {
+                let seen = false
+                for m in 0..pitches.len() { if pitches[m] == seed_pitch[k] { seen = true } }
+                if !seen { pitches.push(seed_pitch[k]) }
+            }
+        }
+        if pitches.len() >= 2 {
+            rec_hz.push(hz)
+            let ro = std.json.object()
+            ro.push("hz", fv(hz))
+            let pv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for m in 0..pitches.len() { pv.push(iv(pitches[m])) }
+            ro.push("pitches", .List { items: pv })
+            recurring.push(ro.finish())
+        }
+    }
+    let o = std.json.object()
+    o.push("observations", .List { items: observations })
+    o.push("overlapping", uv(overlapping))
+    o.push("short", uv(short))
+    o.push("eligible", uv(eligible))
+    o.push("recurringPeaks", .List { items: recurring })
+    o.push("interpretation", sv(HARMONIC_INTERPRETATION))
+    o.push("method", sv(HARMONIC_METHOD))
+    .Ok(o.finish())
+}
+
+priv fn track_fingerprint(dir: str, score: std.json.Value, id: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let audio = render_window(dir, score, id, .None, .None)?
+    timbre.fingerprint(audio, .Null)
+}
+
+priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let (score, revision, dir) = open_session(home, args)?
+    let all = track_ids(score)
+    let ids: Vec<str> = Vec.new()
+    match args.get_view("tracks") {
+        .Some(v) => {
+            match v {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        match items.get(i).clone().as_str() {
+                            .Some(s) => ids.push(s.clone()),
+                            .None => return .Err("INVALID_ARGUMENT: Invalid argument tracks"),
+                        }
+                    }
+                },
+                _ => return .Err("INVALID_ARGUMENT: Invalid argument tracks"),
+            }
+        },
+        .None => {
+            for i in 0..all.len() { ids.push(all[i].clone()) }
+        },
+    }
+    for i in 0..ids.len() {
+        if !contains_str(all, ids[i]) { return .Err("ERROR: timbre: missing track ${ids[i]}") }
+    }
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let audio = render_window(dir, score, id, .None, .None)?
+        let fp = timbre.fingerprint(audio, .Null)?
+        let cues = hearing.hearing(audio)?
+        let harmonics: std.json.Value = if track_frozen(score, id) { .Null } else { harmonic_profile(score, id, audio)? }
+        let row = std.json.object()
+        row.push("id", sv(id))
+        row.push("fingerprint", fp)
+        row.push("harmonics", harmonics)
+        row.push("hearing", cues)
+        rows.push(row.finish())
+    }
+    let o = std.json.object()
+    o.push("revision", sv(revision))
+    o.push("tracks", .List { items: rows })
+    o.push("guide", sv(LAYERS_GUIDE))
+    o.push("interpretation", sv(TIMBRE_INTERPRETATION))
+    .Ok(o.finish())
+}
+
+priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let (score, revision, dir) = open_session(home, args)?
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let all = track_ids(score)
+    for i in 0..all.len() {
+        let fp = track_fingerprint(dir, score, all[i])?
+        let row = std.json.object()
+        row.push("id", sv(all[i]))
+        row.push("fingerprint", fp)
+        rows.push(row.finish())
+    }
+    let compare = args.get("compareSessions") ?? .Null
+    if compare.is_array() {
+        for i in 0..compare.len() {
+            let sid = match (compare.at(i) ?? .Null).as_str() {
+                .Some(s) => s,
+                .None => return .Err("INVALID_ARGUMENT: Invalid argument compareSessions"),
+            }
+            let other_head = store.head(home, sid)?
+            let other_score = store.read(home, sid, other_head)?
+            let other_dir = session_dir(home, sid)?
+            let other_ids = track_ids(other_score)
+            for k in 0..other_ids.len() {
+                let fp = track_fingerprint(other_dir, other_score, other_ids[k])?
+                let row = std.json.object()
+                row.push("id", sv("${sid}:${other_ids[k]}"))
+                row.push("fingerprint", fp)
+                rows.push(row.finish())
+            }
+        }
+    }
+    let listed: std.json.Value = .List { items: rows }
+    let report = timbre.palette(listed, args)?
+    .Ok(merge_revision(revision, report))
+}
+
+
+priv fn sounding_tracks_in_frames(score: std.json.Value, from_frame: u64, until_frame: u64, sr: u64) -> Result<Vec<str>, str> {
+    let tm = timing.parse(score)?
+    let expanded = expand_score(score)?
+    let raw_tracks = score.get("tracks") ?? .Null
+    let any_solo: bool = {
+        let found = false
+        for i in 0..raw_tracks.len() {
+            if (((raw_tracks.at(i) ?? .Null).get("solo") ?? .Null).as_bool()) == .Some(true) { found = true }
+        }
+        found
+    }
+    let from_tick = timing.tick_at(tm, from_frame, sr)
+    let until_tick = timing.tick_at(tm, until_frame, sr)
+    let out: Vec<str> = Vec.new()
+    for i in 0..expanded.len() {
+        let et = expanded.at(i) ?? .Null
+        let raw = raw_tracks.at(i) ?? .Null
+        let id = ((raw.get("id") ?? .Null).as_str()) ?? ""
+        let mute = ((raw.get("mute") ?? .Null).as_bool()) == .Some(true)
+        let solo = ((raw.get("solo") ?? .Null).as_bool()) == .Some(true)
+        if mute || (any_solo && !solo) { continue }
+        let note_hit: bool = {
+            let found = false
+            let notes = et.get("notes") ?? .Null
+            for k in 0..notes.len() {
+                let n = notes.at(k) ?? .Null
+                let at = (n.get("at") ?? .Null).as_i64() ?? 0
+                let dur = (n.get("duration") ?? .Null).as_i64() ?? 0
+                if at <= until_tick.to_i64() && at + dur >= from_tick.to_i64() {
+                    let f0 = timing.frame_at(tm, at.to_u64(), sr)
+                    let f1 = timing.frame_at(tm, (at + dur).to_u64(), sr)
+                    if f0 < until_frame && f1 > from_frame { found = true }
+                }
+            }
+            found
+        }
+        let audio_hit: bool = {
+            let found = false
+            let clips = raw.get("audioClips") ?? .Null
+            for k in 0..clips.len() {
+                let c = clips.at(k) ?? .Null
+                if ((c.get("muted") ?? .Null).as_bool()) == .Some(true) { continue }
+                let anchor = c.get("anchor") ?? .Null
+                let start: u64 = match (anchor.get("tick") ?? .Null).as_u64() {
+                    .Some(t) => timing.frame_at(tm, t, sr),
+                    .None => (anchor.get("frame") ?? .Null).as_u64() ?? 0u64,
+                }
+                let s0 = (c.get("sourceStartFrame") ?? .Null).as_u64() ?? 0u64
+                let end: u64 = match (c.get("sourceEndFrame") ?? .Null).as_u64() {
+                    .Some(e) => if e > s0 { start + (e - s0) } else { start },
+                    .None => 9007199254740991u64,
+                }
+                if start < until_frame && end > from_frame { found = true }
+            }
+            found
+        }
+        if note_hit || audio_hit { out.push(id) }
+    }
+    .Ok(out)
+}
+
+priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let (score, revision, dir) = open_session(home, args)?
+    let from_bar = int_req(args, "fromBar")?
+    let until_bar = int_req(args, "untilBar")?
+    let range = bar_range(score, 48000, from_bar, until_bar, 0)?
+    let from_frame = range.0
+    let until_frame = range.1
+    if until_frame - from_frame > (MAX_MASK_SECONDS * 48000).to_i64() {
+        return .Err("ERROR: Select at most 16 seconds for masking")
+    }
+    let all = track_ids(score)
+    let ids: Vec<str> = Vec.new()
+    let source: str = "all"
+    let considered: u64 = all.len()
+    let explicit: bool = match args.get_view("tracks") {
+        .Some(v) => {
+            match v {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        match items.get(i).clone().as_str() {
+                            .Some(s) => ids.push(s.clone()),
+                            .None => return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs"),
+                        }
+                    }
+                },
+                _ => return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs"),
+            }
+            true
+        },
+        .None => false,
+    }
+    if explicit {
+        if ids.len() < 2 || ids.len() > 16u64 {
+            return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs")
+        }
+        for i in 0..ids.len() {
+            if !contains_str(all, ids[i]) { return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs") }
+            for j in (i + 1)..ids.len() {
+                if ids[i] == ids[j] { return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs") }
+            }
+        }
+    } else {
+        if all.len() <= 16 {
+            for i in 0..all.len() { ids.push(all[i].clone()) }
+            source = "all"
+        } else {
+            let sounding = sounding_tracks_in_frames(score, from_frame.to_u64(), until_frame.to_u64(), 48000)?
+            if sounding.len() < 2 || sounding.len() > 16 {
+                return .Err("TOO_MANY_TRACKS: masking compares at most 16 tracks per call; the score has ${all.len()} and ${sounding.len()} sound in this range")
+            }
+            for i in 0..sounding.len() { ids.push(sounding[i].clone()) }
+            source = "sounding"
+        }
+    }
+    if ids.len() < 2 || ids.len() > 16 {
+        return .Err("BAD_TRACKS: masking requires 2–16 distinct track IDs")
+    }
+    let taps: Vec<wav.Audio> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let audio = render_window(dir, score, ids[i], .Some(from_frame.to_u64()), .Some(until_frame.to_u64()))?
+        taps.push(audio)
+    }
+    let report = hearing.masking(taps, ids)?
+    let o = std.json.object()
+    o.push("revision", sv(revision))
+    o.push("fromFrame", iv(from_frame))
+    o.push("untilFrame", iv(until_frame))
+    if source != "all" {
+        let sel = std.json.object()
+        sel.push("source", sv(source))
+        let tv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..ids.len() { tv.push(sv(ids[i])) }
+        sel.push("tracks", .List { items: tv })
+        sel.push("considered", uv(considered))
+        o.push("selection", sel.finish())
+    }
+    o.push("kind", report.get("kind") ?? .Null)
+    o.push("pairs", report.get("pairs") ?? .Null)
+    o.push("rules", report.get("rules") ?? .Null)
+    o.push("method", report.get("method") ?? .Null)
+    progress.record(dir, revision, .None, "masking", bv(true))?
+    .Ok(o.finish())
+}
+
+
+priv fn audition_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let (score, revision, dir) = open_session(home, args)?
+    let (audio, audio_id) = read_audio_arg(dir, args)?
+    let sr = audio.rate
+    let from_bar = int_req(args, "fromBar")?
+    let until_bar = int_req(args, "untilBar")?
+    let profile = str_arg(args, "profile") ?? "original"
+    let audio_start_bar = match int_opt(args, "audioStartBar")? { .Some(v) => v, .None => 1i64 }
+    let origin = match bar_range(score, sr, audio_start_bar, audio_start_bar + 1, 0) {
+        .Ok(v) => v.0,
+        .Err(e) => return .Err(e),
+    }
+    let range = bar_range(score, sr, from_bar, until_bar, origin)?
+    if range.1 - range.0 > (sr * 12).to_i64() {
+        return .Err("ERROR: Select at most 12 seconds for audition")
+    }
+    let win = listen_window(audio.channels, sr, range.0.to_u64(), range.1.to_u64(), profile)?
+    let clip: Vec<Vec<f32>> = Vec.with_capacity(win.signal.len())
+    for ci in 0..win.signal.len() {
+        clip.push(win.signal[ci][win.offset..].to_vec())
+    }
+    let report = analysis.inspect(wav.Audio { rate: sr, channels: clip.clone() })
+    if report.get_view("error").is_some() {
+        return .Err("ERROR: ${(report.get("error") ?? .Null).as_str() ?? "analysis failed"}")
+    }
+    let levels_v = report.get("levels") ?? .Null
+    let bands_v = (report.get("tone") ?? .Null).get("bands") ?? .Null
+    let stereo_v = report.get("stereo") ?? .Null
+    let cues = hearing.hearing(wav.Audio { rate: sr, channels: clip.clone() })?
+    let empty: Vec<f32> = Vec.new()
+    let peak = if clip.len() > 1 { levels.true_peak(clip[0], clip[1]) } else { levels.true_peak(clip[0], empty) }
+    let gain = if peak > 0.99 { 0.99 / peak } else { 1.0 }
+    let gain_db = 20.0 * std.f64.log10(gain)
+    if gain < 1.0 {
+        for ci in 0..clip.len() {
+            for i in 0..clip[ci].len() {
+                clip[ci][i] = (clip[ci][i].to_f64() * gain).to_f32()
+            }
+        }
+    }
+    let bytes = wav.encode(wav.Audio { rate: sr, channels: clip }, "pcm24")?
+    let artifact = libraries.publish(dir, bytes.view_of(), "wav")?
+    progress.record(dir, revision, .Some(audio_id.clone()), "audition", bv(true))?
+    let o = std.json.object()
+    o.push("revision", sv(revision))
+    o.push("audio", sv(audio_id))
+    o.push("bpm", score.get("bpm") ?? .Null)
+    o.push("sampleRate", uv(sr))
+    o.push("audioStartBar", uv(audio_start_bar.to_u64()))
+    o.push("id", artifact.get("id") ?? .Null)
+    o.push("name", artifact.get("name") ?? .Null)
+    o.push("profile", sv(profile))
+    o.push("fromFrame", iv(range.0))
+    o.push("untilFrame", iv(range.1))
+    o.push("gainDb", fv(gain_db))
+    let before = std.json.object()
+    before.push("levels", levels_v)
+    before.push("bands", bands_v)
+    before.push("stereo", stereo_v)
+    before.push("hearing", cues)
+    o.push("beforePreviewGain", before.finish())
+    o.push("durationMs", fv((range.1 - range.0).to_f64() * 1000.0 / sr.to_f64()))
+    .Ok(o.finish())
+}
+
+priv fn biquad_f32(x: [f32], b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Vec<f64> {
+    let y: Vec<f64> = Vec.with_capacity(x.len())
+    let x1: f64 = 0.0
+    let x2: f64 = 0.0
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    for i in 0..x.len() {
+        let xi = x[i].to_f64()
+        let v = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        y.push(v)
+        x2 = x1
+        x1 = xi
+        y2 = y1
+        y1 = v
+    }
+    y
+}
+
+priv fn biquad_f64(x: [f64], b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Vec<f64> {
+    let y: Vec<f64> = Vec.with_capacity(x.len())
+    let x1: f64 = 0.0
+    let x2: f64 = 0.0
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    for i in 0..x.len() {
+        let xi = x[i]
+        let v = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        y.push(v)
+        x2 = x1
+        x1 = xi
+        y2 = y1
+        y1 = v
+    }
+    y
+}
+
+priv fn k_weighted_channel(c: [f32], kw: levels.KWeightingCoefficients) -> Vec<f64> {
+    let s = kw.shelf
+    let h = kw.hp
+    let first = biquad_f32(c, s.b0, s.b1, s.b2, s.a1, s.a2)
+    biquad_f64(first.view_of(), h.b0, h.b1, h.b2, h.a1, h.a2)
+}
+
+priv fn score_bar_start_frames(score: std.json.Value, tm: timing.Timing, sr: u64, total_frames: u64) -> Option<Vec<u64>> {
+    let tempo_map = score.get("tempoMap") ?? .Null
+    let meter_map = score.get("meterMap") ?? .Null
+    let has_tempo = tempo_map.is_array() && tempo_map.len() > 0
+    let has_meter = meter_map.is_array() && meter_map.len() > 0
+    if !has_tempo && !has_meter { return .None }
+    let out: Vec<u64> = Vec.new()
+    let bar: u64 = 1
+    let last: u64 = 0
+    while (bar == 1 || last < total_frames) && out.len() < 4096 {
+        let fr = timing.frame_at(tm, timing.bar_start(tm, bar), sr)
+        out.push(fr)
+        last = fr
+        bar += 1
+    }
+    .Some(out)
+}
+
+priv fn bar_start_at(b: u64, bar_samples: u64, grid: Option<Vec<u64>>) -> u64 {
+    match grid {
+        .Some(g) => {
+            if b < g.len() { return g[b] }
+            let last = if g.len() > 1 { g[g.len() - 1] - g[g.len() - 2] } else { bar_samples }
+            g[g.len() - 1] + (b - g.len() + 1) * last
+        },
+        .None => b * bar_samples,
+    }
+}
+
+priv fn bar_start_ms_at(b: u64, sr: u64, bar_ms: f64, bar_samples: u64, grid: Option<Vec<u64>>) -> f64 {
+    match grid {
+        .Some(_) => bar_start_at(b, bar_samples, grid).to_f64() * 1000.0 / sr.to_f64(),
+        .None => b.to_f64() * bar_ms,
+    }
+}
+
+priv fn band_index(fr: f64) -> u64 {
+    for i in 0..BAND_EDGES.len() {
+        if fr < BAND_EDGES[i] { return i }
+    }
+    BAND_EDGES.len()
+}
+
+priv fn bands_values(sums: Vec<f64>, total: f64, sr: u64) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..sums.len() {
+        let o = std.json.object()
+        o.push("loHz", fv(if i == 0 { 0.0 } else { BAND_EDGES[i - 1] }))
+        o.push("hiHz", fv(if i == BAND_EDGES.len() { sr.to_f64() / 2.0 } else { BAND_EDGES[i] }))
+        o.push("fraction", if total > 0.0 { fv(r3(sums[i] / total)) } else { .Null })
+        items.push(o.finish())
+    }
+    .List { items: items }
+}
+
+priv fn audio_k_weighted(audio: wav.Audio) -> Option<Vec<Vec<f64>>> {
+    if audio.channels.len() > 2 { return .None }
+    match levels.k_weighting_coefficients(audio.rate) {
+        .Some(kw) => {
+            let out: Vec<Vec<f64>> = Vec.with_capacity(audio.channels.len())
+            for ci in 0..audio.channels.len() {
+                out.push(k_weighted_channel(audio.channels[ci], kw))
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+priv fn fingerprint_bars(score: std.json.Value, audio: wav.Audio, section_bars_raw: Option<std.json.Value>) -> Result<std.json.Value, str> {
+    let sr = audio.rate
+    let sr_f = sr.to_f64()
+    let tm = timing.parse(score)?
+    let bpm = ((score.get("bpm") ?? .Null).as_f64()) ?? 0.0
+    if !std.f64.is_finite(bpm) || bpm <= 0.0 {
+        return .Err("ERROR: bpm must be a finite number > 0")
+    }
+    let meter = timing.meter_at_tick(tm, 0)
+    let beats_per_bar = meter.numerator.to_f64() * 4.0 / meter.denominator.to_f64()
+    let bar_ms = (60000.0 / bpm) * beats_per_bar
+    let bar_samples = std.num.max<u64>(1, js_round((bar_ms * sr_f) / 1000.0).to_u64())
+    let n: u64 = {
+        let m = audio.channels[0].len()
+        let x = m
+        for ci in 1..audio.channels.len() {
+            if audio.channels[ci].len() < x { x = audio.channels[ci].len() }
+        }
+        x
+    }
+    let grid: Option<Vec<u64>> = score_bar_start_frames(score, tm, sr, n)
+    let bar_count: u64 = match grid {
+        .Some(_) => {
+            let b: u64 = 1
+            while bar_start_at(b, bar_samples, grid) < n && b < 100000u64 { b += 1 }
+            b
+        },
+        .None => std.num.max<u64>(1, std.f64.ceil(n.to_f64() / bar_samples.to_f64()).to_u64()),
+    }
+    let duration_ms = n.to_f64() * 1000.0 / sr_f
+    let k_weighted = audio_k_weighted(audio)
+    let bar_energy: Vec<f64> = Vec.filled(bar_count, 0.0)
+    let bar_samples_n: Vec<f64> = Vec.filled(bar_count, 0.0)
+    let bar_k_energy: Vec<f64> = Vec.filled(bar_count, 0.0)
+    let bar_power: Vec<f64> = Vec.filled(bar_count, 0.0)
+    let bar_cent_num: Vec<f64> = Vec.filled(bar_count, 0.0)
+    let bar_band_power: Vec<Vec<f64>> = Vec.with_capacity(bar_count)
+    for _ in 0..bar_count {
+        let row: Vec<f64> = Vec.filled(BAND_EDGES.len() + 1, 0.0)
+        bar_band_power.push(row)
+    }
+    let bar_chroma: Vec<Vec<f64>> = Vec.with_capacity(bar_count)
+    for _ in 0..bar_count { bar_chroma.push(Vec.filled(12, 0.0)) }
+    for ci in 0..audio.channels.len() {
+        let c: [f32] = audio.channels[ci]
+        let kw: Vec<f64> = match k_weighted { .Some(x) => x[ci].clone(), .None => Vec.new() }
+        let has_kw = k_weighted is .Some(_)
+        for b in 0..bar_count {
+            let from = bar_start_at(b, bar_samples, grid)
+            let to = std.num.min<u64>(n, bar_start_at(b + 1, bar_samples, grid))
+            if from >= n { break }
+            let acc: f64 = 0.0
+            let kacc: f64 = 0.0
+            for i in from..to {
+                let v = c[i].to_f64()
+                acc += v * v
+                if has_kw {
+                    let kv = kw[i]
+                    kacc += kv * kv
+                }
+            }
+            bar_energy[b] += acc
+            bar_samples_n[b] += (to - from).to_f64()
+            if has_kw { bar_k_energy[b] += kacc }
+        }
+    }
+    let total_energy: f64 = {
+        let acc: f64 = 0.0
+        for b in 0..bar_count { acc += bar_energy[b] }
+        acc
+    }
+    let block = audio_block(audio.channels)
+    if n >= 4096 {
+        let frames_count = (n - 4096) / 1024 + 1
+        for fi in 0..frames_count {
+            let s = fi * 1024
+            let center = s + 2048
+            let b: u64 = match grid {
+                .Some(_) => {
+                    let bb: u64 = 0
+                    while bb + 1 < bar_count && bar_start_at(bb + 1, bar_samples, grid) <= center { bb += 1 }
+                    bb
+                },
+                .None => std.num.min<u64>(bar_count - 1, center / bar_samples),
+            }
+            let mags = spectral.magnitudes(block, s, 4096)?
+            let mut_bp: Vec<f64> = bar_band_power[b].clone()
+            for k in 0..mags.len() {
+                let p = mags[k] * mags[k]
+                if p <= 0.0 { continue }
+                let fr = k.to_f64() * sr_f / 4096.0
+                bar_power[b] += p
+                bar_cent_num[b] += fr * p
+                mut_bp[band_index(fr)] += p
+            }
+            bar_band_power[b] = mut_bp
+            add_frame_chroma(mags, sr, 4096, mut bar_chroma[b])
+        }
+    }
+    let lufs_offset: f64 = if k_weighted is .Some(_) { std.f64.pow(10.0, (-70.0 + 0.691) / 10.0) } else { 0.0 }
+    let bars_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let feats: Vec<Vec<f64>> = Vec.with_capacity(bar_count)
+    for b in 0..bar_count {
+        let from_ms = bar_start_ms_at(b, sr, bar_ms, bar_samples, grid)
+        let to_ms = std.f64.min(duration_ms, bar_start_ms_at(b + 1, sr, bar_ms, bar_samples, grid))
+        let cnt = bar_samples_n[b]
+        let rms_opt: Option<f64> = if cnt > 0.0 && bar_energy[b] > 0.0 { .Some(r3(10.0 * std.f64.log10(bar_energy[b] / cnt))) } else { .None }
+        let lufs_opt: Option<f64> = if k_weighted is .Some(_) && cnt > 0.0 {
+            let mean_p = bar_k_energy[b] / cnt
+            if mean_p > 0.0 && mean_p >= lufs_offset { .Some(r3(-0.691 + 10.0 * std.f64.log10(std.f64.max(mean_p, 1e-30)))) } else { .None }
+        } else { .None }
+        let centroid_opt: Option<f64> = if bar_power[b] > 0.0 { .Some(r3(bar_cent_num[b] / bar_power[b])) } else { .None }
+        let band_sums: Vec<f64> = bar_band_power[b]
+        let bs: f64 = {
+            let acc: f64 = 0.0
+            for i in 0..band_sums.len() { acc += band_sums[i] }
+            acc
+        }
+        let bar_o = std.json.object()
+        bar_o.push("bar", uv(b + 1))
+        bar_o.push("fromMs", fv(r3(from_ms)))
+        bar_o.push("toMs", fv(r3(to_ms)))
+        bar_o.push("rmsDbfs", ov(rms_opt))
+        bar_o.push("lufs", ov(lufs_opt))
+        bar_o.push("centroidHz", ov(centroid_opt))
+        bar_o.push("energyShare", fv(if total_energy > 0.0 { r3(bar_energy[b] / total_energy) } else { 0.0 }))
+        bar_o.push("bands", bands_values(band_sums, bs, sr))
+        bars_items.push(bar_o.finish())
+        let feat: Vec<f64> = Vec.with_capacity(18)
+        for i in 0..band_sums.len() {
+            let frac = if bs > 0.0 { r3(band_sums[i] / bs) } else { 0.0 }
+            feat.push(frac * 2.0)
+        }
+        let chroma = bar_chroma[b]
+        let cmax: f64 = {
+            let m: f64 = 0.0
+            for i in 0..chroma.len() { if chroma[i] > m { m = chroma[i] } }
+            m
+        }
+        for i in 0..chroma.len() {
+            let nv = if cmax > 0.0 { chroma[i] / cmax } else { 0.0 }
+            feat.push(nv * 0.5)
+        }
+        let loud = match rms_opt { .Some(v) => clampf((v + 60.0) / 60.0, 0.0, 1.0) * 0.5, .None => 0.0 }
+        feat.push(loud)
+        feats.push(feat)
+    }
+    let novelty: Vec<f64> = Vec.filled(bar_count, 0.0)
+    for i in 1..bar_count {
+        let d: f64 = 0.0
+        for j in 0..feats[i].len() {
+            let x = feats[i][j] - feats[i - 1][j]
+            d += x * x
+        }
+        novelty[i] = std.f64.sqrt(d)
+    }
+    let mean_nz: f64 = {
+        let acc: f64 = 0.0
+        let count: u64 = if bar_count > 1 { bar_count - 1 } else { 1 }
+        for i in 1..bar_count { acc += novelty[i] }
+        acc / count.to_f64()
+    }
+    let var_nz: f64 = {
+        let acc: f64 = 0.0
+        let count: u64 = if bar_count > 1 { bar_count - 1 } else { 1 }
+        for i in 1..bar_count {
+            let dv = novelty[i] - mean_nz
+            acc += dv * dv
+        }
+        acc / count.to_f64()
+    }
+    let threshold_nz = std.f64.max(0.25, mean_nz + 1.5 * std.f64.sqrt(var_nz))
+    let bounds: Vec<u64> = Vec.new()
+    for i in 1..bar_count {
+        if novelty[i] < threshold_nz { continue }
+        if bounds.len() > 0 && i - bounds[bounds.len() - 1] < 4 { continue }
+        if i + 1 < bar_count && novelty[i + 1] > novelty[i] { continue }
+        bounds.push(i)
+    }
+    let starts: Vec<u64> = Vec.new()
+    let role_bar: Option<Vec<rules.SectionStart>> = match section_bars_raw {
+        .Some(raw) => {
+            if raw.is_array() && raw.len() == 0 {
+                starts.push(0)
+                for i in 0..bounds.len() { starts.push(bounds[i]) }
+                .None
+            } else {
+                let normalized = rules.normalize_section_bars(raw, bar_count.to_i64())?
+                let bars_v: Vec<u64> = Vec.with_capacity(normalized.len())
+                for i in 0..normalized.len() { bars_v.push(normalized[i].bar.to_u64() - 1) }
+                starts = bars_v
+                .Some(normalized)
+            }
+        },
+        .None => {
+            starts.push(0)
+            for i in 0..bounds.len() { starts.push(bounds[i]) }
+            .None
+        },
+    }
+    let authored_sections = score.get("sections") ?? .Null
+    let sections_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for si in 0..starts.len() {
+        let bar_from = starts[si]
+        let bar_to: u64 = if si + 1 < starts.len() { starts[si + 1] } else { bar_count }
+        let from_ms = bar_start_ms_at(bar_from, sr, bar_ms, bar_samples, grid)
+        let to_ms = std.f64.min(duration_ms, bar_start_ms_at(bar_to, sr, bar_ms, bar_samples, grid))
+        let from_s = std.num.max<i64>(0, std.f64.floor(from_ms * sr_f / 1000.0).to_i64())
+        let to_s = std.num.min<i64>(n.to_i64(), std.f64.ceil(to_ms * sr_f / 1000.0).to_i64())
+        let acc: f64 = 0.0
+        let cnt: f64 = 0.0
+        let p: f64 = 0.0
+        let cn: f64 = 0.0
+        let band_acc: Vec<f64> = Vec.filled(BAND_EDGES.len() + 1, 0.0)
+        for b in bar_from..bar_to {
+            acc += bar_energy[b]
+            cnt += bar_samples_n[b]
+            p += bar_power[b]
+            cn += bar_cent_num[b]
+            for j in 0..band_acc.len() { band_acc[j] += bar_band_power[b][j] }
+        }
+        let bs: f64 = {
+            let s: f64 = 0.0
+            for j in 0..band_acc.len() { s += band_acc[j] }
+            s
+        }
+        let lufs_opt: Option<f64> = if from_s < to_s {
+            let left_slice: Vec<f32> = audio.channels[0][from_s.to_u64()..to_s.to_u64()].to_vec()
+            if audio.channels.len() > 1 {
+                let right_slice: Vec<f32> = audio.channels[1][from_s.to_u64()..to_s.to_u64()].to_vec()
+                levels.lufs(left_slice, right_slice, sr)
+            } else {
+                let none: Vec<f32> = Vec.new()
+                levels.lufs(left_slice, none, sr)
+            }
+        } else { .None }
+        let so = std.json.object()
+        so.push("fromMs", fv(r3(from_ms)))
+        so.push("toMs", fv(r3(to_ms)))
+        so.push("rmsDbfs", if cnt > 0.0 && acc > 0.0 { fv(r3(10.0 * std.f64.log10(acc / cnt))) } else { .Null })
+        so.push("centroidHz", if p > 0.0 { fv(r3(cn / p)) } else { .Null })
+        so.push("energyShare", fv(if total_energy > 0.0 { r3(acc / total_energy) } else { 0.0 }))
+        so.push("lufs", ov(lufs_opt))
+        so.push("bands", bands_values(band_acc, bs, sr))
+        so.push("fromBar", uv(bar_from + 1))
+        so.push("toBar", uv(bar_to))
+        let mut_role: Option<str> = .None
+        let mut_name: Option<str> = .None
+        let mut_id: Option<str> = .None
+        let mut_energy: Option<std.json.Value> = .None
+        for k in 0..authored_sections.len() {
+            let sec = authored_sections.at(k) ?? .Null
+            if ((sec.get("startBar") ?? .Null).as_u64()) == .Some(bar_from + 1) {
+                mut_role = (sec.get("role") ?? .Null).as_str()
+                mut_name = (sec.get("name") ?? .Null).as_str()
+                mut_id = (sec.get("id") ?? .Null).as_str()
+                match sec.get_view("energyTarget") { .Some(v) => mut_energy = .Some(v.to_owned()), .None => {} }
+            }
+        }
+        match role_bar {
+            .Some(normalized) => {
+                if mut_role is .None && si < normalized.len() {
+                    mut_role = normalized[si].role.clone()
+                }
+            },
+            .None => {},
+        }
+        match mut_role { .Some(v) => so.push("role", sv(v)), .None => {} }
+        match mut_name { .Some(v) => so.push("name", sv(v)), .None => {} }
+        match mut_id { .Some(v) => so.push("id", sv(v)), .None => {} }
+        match mut_energy { .Some(v) => so.push("energyTarget", v), .None => {} }
+        sections_items.push(so.finish())
+    }
+    let o = std.json.object()
+    o.push("bpm", fv(r3(bpm)))
+    o.push("beatsPerBar", fv(beats_per_bar))
+    o.push("barMs", fv(r3(bar_ms)))
+    o.push("bars", .List { items: bars_items })
+    o.push("sections", .List { items: sections_items })
+    .Ok(o.finish())
+}
+
+priv fn add_frame_chroma(mags: [f64], sr: u64, win: u64, mut out: Vec<f64>) {
+    let max_mag: f64 = {
+        let m: f64 = 0.0
+        for k in 0..mags.len() { if mags[k] > m { m = mags[k] } }
+        m
+    }
+    if max_mag <= 0.0 { return }
+    let half = mags.len() - 1
+    let win_f = win.to_f64()
+    for k in 1..half {
+        let mag = mags[k]
+        if mag <= 0.0 || mag * mag < max_mag * max_mag * 0.002 || mag < mags[k - 1] || mag < mags[k + 1] { continue }
+        let fr0 = k.to_f64() * sr.to_f64() / win_f
+        if fr0 <= 30.0 { continue }
+        let a = std.f64.ln(std.f64.max(mags[k - 1] * mags[k - 1], 1e-30))
+        let b = std.f64.ln(mag * mag)
+        let cc = std.f64.ln(std.f64.max(mags[k + 1] * mags[k + 1], 1e-30))
+        let den = a - 2.0 * b + cc
+        let mut_delta: f64 = if den != 0.0 { (0.5 * (a - cc)) / den } else { 0.0 }
+        if !std.f64.is_finite(mut_delta) || absf(mut_delta) > 0.5 { mut_delta = 0.0 }
+        let fr = (k.to_f64() + mut_delta) * sr.to_f64() / win_f
+        let w = std.f64.log1p((100.0 * mag) / max_mag)
+        let pos_raw = 12.0 * std.f64.log2(fr / 440.0)
+        let pos = ((pos_raw % 12.0) + 12.0) % 12.0
+        let lo = std.f64.floor(pos).to_u64()
+        let frac = pos - lo.to_f64()
+        let hi = (lo + 1u64) % 12u64
+        if fr > 60.0 {
+            out[lo] += w * (1.0 - frac)
+            out[hi] += w * frac
+        }
+    }
+}
+
+priv fn fingerprint_result(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let (score, revision, dir) = open_session(home, args)?
+    let (audio, audio_id) = read_audio_arg(dir, args)?
+    let section_bars_raw: Option<std.json.Value> = match args.get_view("sectionBars") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => {
+            let sections = score.get("sections") ?? .Null
+            if sections.is_array() && sections.len() > 0 {
+                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0..sections.len() {
+                    let sec = sections.at(i) ?? .Null
+                    match sec.get_view("startBar") {
+                        .Some(sb) => items.push(sb.to_owned()),
+                        .None => items.push(.Null),
+                    }
+                }
+                .Some(.List { items })
+            } else { .None }
+        },
+    }
+    let boundaries = if section_bars_raw is .Some(_) { "provided" } else { "estimated" }
+    let grid = fingerprint_bars(score, audio, section_bars_raw)?
+    progress.record(dir, revision, .Some(audio_id), "fingerprint", bv(true))?
+    let o = std.json.object()
+    o.push("revision", sv(revision))
+    o.push("bpm", grid.get("bpm") ?? .Null)
+    o.push("beatsPerBar", grid.get("beatsPerBar") ?? .Null)
+    o.push("barMs", grid.get("barMs") ?? .Null)
+    if bool_arg(args, "summaryOnly") {
+        o.push("sections", grid.get("sections") ?? .Null)
+    } else {
+        o.push("bars", grid.get("bars") ?? .Null)
+        o.push("sections", grid.get("sections") ?? .Null)
+    }
+    o.push("boundaries", sv(boundaries))
+    .Ok(o.finish())
+}
+
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
+    validate_args(name, args)?
+    let result: Result<std.json.Value, str> = if name == "layers" {
+        match open_session(home, args) {
+            .Ok(session) => {
+                let (score, revision, dir) = session
+                match structure.layers(score, args) {
+                    .Ok(v) => {
+                        match progress.record(dir, revision, .None, "layers", bv(true)) {
+                            .Ok(_) => .Ok(merge_revision(revision, v)),
+                            .Err(e) => .Err(e),
+                        }
+                    },
+                    .Err(e) => .Err(e),
+                }
+            },
+            .Err(e) => .Err(e),
+        }
+    } else if name == "arrangement" {
+        match open_session(home, args) {
+            .Ok(session) => {
+                let (score, revision, dir) = session
+                match structure.arrangement(score, args) {
+                    .Ok(v) => {
+                        match progress.record(dir, revision, .None, "arrangement", bv(true)) {
+                            .Ok(_) => .Ok(merge_revision(revision, v)),
+                            .Err(e) => .Err(e),
+                        }
+                    },
+                    .Err(e) => .Err(e),
+                }
+            },
+            .Err(e) => .Err(e),
+        }
+    } else if name == "masking" {
+        masking_result(home, args)
+    } else if name == "impact" {
+        match open_session(home, args) {
+            .Ok(session) => {
+                let (score, revision, dir) = session
+                match read_audio_arg(dir, args) {
+                    .Ok(pair) => {
+                        let (audio, audio_id) = pair
+                        match impact_result(score, audio, revision, audio_id, args) {
+                            .Ok(v) => {
+                                match progress.record(dir, revision, .Some(audio_id), "impact", bv(true)) {
+                                    .Ok(_) => .Ok(v),
+                                    .Err(e) => .Err(e),
+                                }
+                            },
+                            .Err(e) => .Err(e),
+                        }
+                    },
+                    .Err(e) => .Err(e),
+                }
+            },
+            .Err(e) => .Err(e),
+        }
+    } else if name == "transients" {
+        match open_session(home, args) {
+            .Ok(session) => {
+                let (score, revision, dir) = session
+                match read_audio_arg(dir, args) {
+                    .Ok(pair) => {
+                        let (audio, audio_id) = pair
+                        match transients_result(score, audio, revision, audio_id, args) {
+                            .Ok(v) => {
+                                match progress.record(dir, revision, .Some(audio_id), "transients", bv(true)) {
+                                    .Ok(_) => .Ok(v),
+                                    .Err(e) => .Err(e),
+                                }
+                            },
+                            .Err(e) => .Err(e),
+                        }
+                    },
+                    .Err(e) => .Err(e),
+                }
+            },
+            .Err(e) => .Err(e),
+        }
+    } else if name == "audition" {
+        audition_result(home, args)
+    } else if name == "fingerprint" {
+        fingerprint_result(home, args)
+    } else if name == "timbre" {
+        timbre_result(home, args)
+    } else {
+        palette_result(home, args)
+    }
+    match result {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ensure_code(e)),
+    }
+}
+
+priv fn summary_item(mut xs: Vec<f64>) -> std.json.Value {
+    xs.sort_by(|a: f64, b: f64| -> Ordering { a.cmp(b) })
+    let n = xs.len()
+    let no_lift: u64 = 0
+    for i in 0..n { if xs[i] <= 0.0 { no_lift += 1 } }
+    let o = std.json.object()
+    o.push("measured", uv(n))
+    o.push("noLift", uv(no_lift))
+    if n > 0 {
+        let mid = n / 2
+        o.push("medianDb", fv(r2((xs[mid] + xs[n - 1 - mid]) / 2.0)))
+    } else {
+        o.push("medianDb", .Null)
+    }
+    o.finish()
+}

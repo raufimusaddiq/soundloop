@@ -1,0 +1,1304 @@
+namespace rules
+
+@derive(Copy)
+priv struct ChordNote {
+    at: i64,
+    pitch: i64,
+    duration: i64,
+}
+
+priv fn empty_obj() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn checker_str(id: str, status: str, evidence: str, suggestion: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("id", .Str { value: id.clone() })
+    o.push("status", .Str { value: status.clone() })
+    o.push("evidence", .Str { value: evidence.clone() })
+    o.push("suggestion", .Str { value: suggestion.clone() })
+    o.finish()
+}
+
+priv fn mod12(p: i64) -> i64 {
+    let r: i64 = p - (p / 12) * 12
+    if r < 0 { r + 12 } else { r }
+}
+
+priv fn is_quantized(at: i64) -> bool {
+    at == 0 || at % 60 == 0 || at % 80 == 0 || at % 120 == 0 || at % 160 == 0 || at % 240 == 0
+}
+
+priv fn unique_count(xs: Vec<i64>) -> u64 {
+    let seen: Vec<i64> = Vec.new()
+    for i in 0..xs.len() {
+        let v: i64 = xs[i]
+        let found: bool = {
+            let hit: bool = false
+            for k in 0..seen.len() { if seen[k] == v { hit = true } }
+            hit
+        }
+        if !found { seen.push(v) }
+    }
+    seen.len()
+}
+
+priv fn unique_pcs(xs: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    for i in 0..xs.len() {
+        let v: i64 = mod12(xs[i])
+        let found: bool = {
+            let hit: bool = false
+            for k in 0..out.len() { if out[k] == v { hit = true } }
+            hit
+        }
+        if !found { out.push(v) }
+    }
+    out
+}
+
+priv fn is_root_position_block_triad(notes: Vec<ChordNote>) -> bool {
+    let pitches: Vec<i64> = Vec.new()
+    for i in 0..notes.len() { pitches.push(notes[i].pitch) }
+    let pcs: Vec<i64> = unique_pcs(pitches.clone())
+    if pcs.len() != 3 { return false }
+    let lo: i64 = pitches[0]
+    let mut_hi: i64 = pitches[0]
+    let mut_lo: i64 = pitches[0]
+    for i in 0..pitches.len() {
+        if pitches[i] < mut_lo { mut_lo = pitches[i] }
+        if pitches[i] > mut_hi { mut_hi = pitches[i] }
+    }
+    lo = mut_lo
+    if mut_hi - lo > 12 { return false }
+    for r in 0..pcs.len() {
+        let root: i64 = pcs[r]
+        let rel: Vec<i64> = Vec.new()
+        for k in 0..pcs.len() { rel.push(mod12(pcs[k] - root)) }
+        let has0: bool = {
+            let hit: bool = false
+            for k in 0..rel.len() { if rel[k] == 0 { hit = true } }
+            hit
+        }
+        let has4: bool = {
+            let hit: bool = false
+            for k in 0..rel.len() { if rel[k] == 4 { hit = true } }
+            hit
+        }
+        let has3: bool = {
+            let hit: bool = false
+            for k in 0..rel.len() { if rel[k] == 3 { hit = true } }
+            hit
+        }
+        let has7: bool = {
+            let hit: bool = false
+            for k in 0..rel.len() { if rel[k] == 7 { hit = true } }
+            hit
+        }
+        let major: bool = has0 && has4 && has7 && rel.len() == 3
+        let minor: bool = has0 && has3 && has7 && rel.len() == 3
+        if major || minor {
+            return mod12(lo) == root
+        }
+    }
+    false
+}
+
+priv fn strummed(offsets: Vec<i64>, from: i64, to: i64, score: std.json.Value) -> bool {
+    if offsets.len() == 0 {
+        return clamped_seconds(to, score.clone()) - clamped_seconds(from, score.clone()) <= STRUM_WINDOW_SECONDS + 1e-9
+    }
+    for i in 0..offsets.len() {
+        let o: i64 = offsets[i]
+        if clamped_seconds(o + to, score) - clamped_seconds(o + from, score) > STRUM_WINDOW_SECONDS + 1e-9 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_unique_int(mut xs: Vec<i64>, v: i64) {
+    for i in 0..xs.len() { if xs[i] == v { return } }
+    xs.push(v)
+}
+
+priv fn compare_bar_rows(a: BarRow, b: BarRow) -> std.Ordering {
+    if a.bar < b.bar { std.Ordering.Less } else if a.bar > b.bar { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn bar_row_copy(x: BarRow) -> BarRow {
+    x.clone()
+}
+
+priv fn row_has_track(row: BarRow, id: str) -> bool {
+    has_str(row.tracks.clone(), id)
+}
+
+priv fn row_track_hits(row: BarRow, id: str) -> Vec<i64> {
+    match index_of(row.tracks.clone(), id) {
+        .Some(i) => row.hits[i].clone(),
+        .None => Vec.new(),
+    }
+}
+
+priv fn ends_early(row_opt: Option<BarRow>) -> bool {
+    match row_opt {
+        .None => true,
+        .Some(row) => {
+            if row.tracks.len() == 0 { return true }
+            for t in 0..row.tracks.len() {
+                for h in 0..row.hits[t].len() {
+                    if row.hits[t][h] >= 28 { return false }
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn add_bar_hit(mut rows: Vec<BarRow>, bar: i64, track: str, hit: i64) {
+    let ri: i64 = {
+        let found: i64 = -1
+        for i in 0..rows.len() { if rows[i].bar == bar { found = i.to_i64() } }
+        found
+    }
+    if ri < 0 {
+        let tracks: Vec<str> = Vec.new()
+        tracks.push(track.clone())
+        let hits: Vec<Vec<i64>> = Vec.new()
+        let hh: Vec<i64> = Vec.new()
+        hh.push(hit)
+        hits.push(hh)
+        rows.push(BarRow { bar: bar, tracks: tracks, hits: hits })
+        return
+    }
+    let idx: u64 = ri.to_u64()
+    match index_of(rows[idx].tracks.clone(), track.clone()) {
+        .Some(ti) => push_unique_int(mut rows[idx].hits[ti], hit),
+        .None => {
+            rows[idx].tracks.push(track.clone())
+            let hh: Vec<i64> = Vec.new()
+            hh.push(hit)
+            rows[idx].hits.push(hh)
+        },
+    }
+}
+
+priv fn find_row(rows: Vec<BarRow>, bar: i64) -> Option<BarRow> {
+    for i in 0..rows.len() {
+        if rows[i].bar == bar {
+            return .Some(BarRow { bar: rows[i].bar, tracks: rows[i].tracks.clone(), hits: rows[i].hits.clone() })
+        }
+    }
+    .None
+}
+
+priv fn raw_num_value(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) { return .Null }
+    if x == 0.0 { return std.json.Value.from_i64(0) }
+    if std.f64.trunc(x) == x && x >= -9007199254740991.0 && x <= 9007199254740991.0 {
+        return std.json.Value.from_i64(x.to_i64())
+    }
+    std.json.Value.from_f64(x)
+}
+
+priv fn is_character_param(name: str) -> bool {
+    for i in 0..CHARACTER_PARAMS.len() {
+        if CHARACTER_PARAMS[i] == name { return true }
+    }
+    false
+}
+
+priv fn const_num(node: std.json.Value) -> Option<f64> {
+    let ty: str = jtext(jget(node, "type"))
+    if ty == "Literal" {
+        match jget(node, "value").as_f64() {
+            .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+            .None => .None,
+        }
+    } else if ty == "UnaryExpression" {
+        let op: str = jtext(jget(node, "operator"))
+        match const_num(jget(node, "argument")) {
+            .Some(x) => if op == "-" { .Some(-x) } else if op == "+" { .Some(x) } else { .None },
+            .None => .None,
+        }
+    } else if ty == "BinaryExpression" {
+        let op: str = jtext(jget(node, "operator"))
+        let a: Option<f64> = const_num(jget(node, "left"))
+        let b: Option<f64> = const_num(jget(node, "right"))
+        match (a, b) {
+            (.Some(x), .Some(y)) => {
+                if op == "+" { .Some(x + y) }
+                else if op == "-" { .Some(x - y) }
+                else if op == "*" { .Some(x * y) }
+                else if op == "/" { .Some(x / y) }
+                else if op == "%" { .Some(x - std.f64.trunc(x / y) * y) }
+                else if op == "**" { .Some(std.f64.pow(x, y)) }
+                else { .None }
+            },
+            _ => .None,
+        }
+    } else if ty == "MemberExpression" {
+        let obj: str = jtext(jget(jget(node, "object"), "name"))
+        let prop: str = jtext(jget(jget(node, "property"), "name"))
+        if obj == "Math" && prop == "PI" { return .Some(std.f64.PI) }
+        if obj == "Math" && prop == "E" { return .Some(std.f64.E) }
+        .None
+    } else {
+        .None
+    }
+}
+
+priv fn ast_prop_key(prop: std.json.Value) -> str {
+    let k: std.json.Value = jget(prop, "key")
+    match k {
+        .Str { value } => value.clone(),
+        _ => {
+            let n: str = jtext(jget(k.clone(), "name"))
+            if n.len() > 0 { n } else { jtext(jget(k, "value")) }
+        },
+    }
+}
+
+priv fn describe_source(source: str) -> Result<DslDesc, str> {
+    let program: std.json.Value = dsp.parse(source)?
+    let names: Vec<str> = Vec.new()
+    let defs: Vec<f64> = Vec.new()
+    let mut_kind: str = ""
+    let body: Vec<std.json.Value> = json_rows(jget(program, "body"))
+    for i in 0..body.len() {
+        let st: std.json.Value = body[i].clone()
+        let ty: str = jtext(jget(st, "type"))
+        if ty == "VariableDeclaration" {
+            if jtext(jget(st, "kind")) != "const" { return .Err("unsupported top-level statement") }
+            for d in json_rows(jget(st, "declarations")) {
+                let name: str = jtext(jget(jget(d, "id"), "name"))
+                if name != "params" && name != "state" && name != "delays" && name != "tables" && name != "polyphony" {
+                    return .Err("unknown top-level const ${name}")
+                }
+                if name == "params" {
+                    for prop in json_rows(jget(jget(d, "init"), "properties")) {
+                        let pname: str = ast_prop_key(prop.clone())
+                        let def: Option<f64> = .None
+                        for f in json_rows(jget(jget(prop, "value"), "properties")) {
+                            let fk: str = ast_prop_key(f.clone())
+                            if fk == "default" { def = const_num(jget(f, "value")) }
+                        }
+                        match def {
+                            .Some(v) => { names.push(pname.clone()); defs.push(v) },
+                            .None => return .Err("param ${pname} needs default, min and max"),
+                        }
+                    }
+                }
+            }
+        } else if ty == "FunctionDeclaration" {
+            let name: str = jtext(jget(jget(st, "id"), "name"))
+            if name == "voice" || name == "process" {
+                if mut_kind != "" { return .Err("define either voice (instrument) or process (effect), not both") }
+                mut_kind = if name == "voice" { "instrument" } else { "effect" }
+            }
+        } else {
+            return .Err("unsupported top-level statement")
+        }
+    }
+    if mut_kind == "" { return .Err("missing entry point") }
+    .Ok(DslDesc { kind: mut_kind, names: names, defaults: defs })
+}
+
+priv fn defaults_from_desc(desc: DslDesc) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    for i in 0..desc.names.len() {
+        o.push(desc.names[i].clone(), raw_num_value(desc.defaults[i]))
+    }
+    o.finish()
+}
+
+priv fn list_patches() -> Vec<PatchRow> {
+    let out: Vec<PatchRow> = Vec.new()
+    let mut_args: std.json.Value = empty_obj()
+    match catalog.query("patches", mut_args) {
+        .Ok(v) => {
+            for p in json_rows(v) {
+                let name: str = jtext(jget(p, "name"))
+                match catalog.patch_source(name.clone()) {
+                    .Some(source) => out.push(PatchRow { name: name, source: source }),
+                    .None => {}
+                }
+            }
+        },
+        .Err(_) => {}
+    }
+    out
+}
+
+priv fn normalize_newlines(source: str) -> str {
+    source.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn library_patch_of(source: str, patches: Vec<PatchRow>) -> Option<PatchRow> {
+    let norm: str = normalize_newlines(source.clone()).trim()
+    for i in 0..patches.len() {
+        let p: PatchRow = patches[i].clone()
+        if normalize_newlines(p.source.clone()).trim() == norm {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn bare_patch_name(source: str) -> bool {
+    if source.len() == 0 { return false }
+    for i in 0..source.len() {
+        let c: u8 = source.byte(i)
+        let letter: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let digit: bool = c >= 48u8 && c <= 57u8
+        if !letter && !digit && c != 95u8 && c != 45u8 { return false }
+    }
+    true
+}
+
+priv fn resolve_dsl_source(d: std.json.Value) -> str {
+    let source: str = match jget(d, "source") {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+    match jget(d, "patch") {
+        .Str { value } => {
+            match catalog.patch_source(value.clone()) {
+                .Some(s) => s,
+                .None => source,
+            }
+        },
+        _ => {
+            if source.starts_with("patch:") {
+                let name: str = source[6..source.len()].clone()
+                match catalog.patch_source(name) {
+                    .Some(s) => s,
+                    .None => source,
+                }
+            } else if bare_patch_name(source) {
+                match catalog.patch_source(source.clone()) {
+                    .Some(s) => s,
+                    .None => source,
+                }
+            } else {
+                source
+            }
+        },
+    }
+}
+
+priv fn diff_params(params: std.json.Value, defaults: std.json.Value) -> ParamDiff {
+    let changed: Vec<str> = Vec.new()
+    let character: Vec<str> = Vec.new()
+    match params {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let v: std.json.Value = values.get(i).clone()
+                let has_default: bool = match defaults {
+                    .Object { .. } => jhas(defaults, k.clone()),
+                    _ => false,
+                }
+                if has_default && json_equal(v, jget(defaults, k.clone())) { continue }
+                changed.push(k.clone())
+                if is_character_param(k.clone()) { character.push(k.clone()) }
+            }
+        },
+        _ => {}
+    }
+    let mut_c: Vec<str> = changed.clone()
+    mut_c.sort_by(|a: str, b: str| -> std.Ordering { cmp_str(a, b) })
+    let mut_ch: Vec<str> = character.clone()
+    mut_ch.sort_by(|a: str, b: str| -> std.Ordering { cmp_str(a, b) })
+    ParamDiff { changed: mut_c, character: mut_ch }
+}
+
+priv fn format_diff(diff: ParamDiff, params: std.json.Value) -> str {
+    if diff.changed.len() == 0 { return "no param changes" }
+    let parts: Vec<str> = Vec.new()
+    for i in 0..diff.changed.len() {
+        let k: str = diff.changed[i].clone()
+        let v_text: str = match params {
+            .Object { .. } => if jhas(params, k.clone()) { jget(params, k.clone()).encode() } else { "undefined" },
+            _ => "undefined",
+        }
+        parts.push("${k}=${v_text}")
+    }
+    let mut_c: str = ""
+    mut_c.push_i64(diff.changed.len().to_i64())
+    let out: str = "${mut_c} changed: ${join_strings(parts, ", ")}"
+    if diff.character.len() > 0 {
+        return "${out} (character: ${join_strings(diff.character, ", ")})"
+    }
+    out
+}
+
+priv fn is_meaningful(diff: ParamDiff) -> bool {
+    diff.changed.len() >= 3 || diff.character.len() > 0
+}
+
+priv fn has_authored_sfz(sfz_text: str) -> bool {
+    let inspected: std.json.Value = match sfz.inspect(sfz_text) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    for r in json_rows(jget(inspected, "regions")) {
+        let sample: str = jtext(jget(r, "sample"))
+        if !sample.starts_with("gen/") { return true }
+    }
+    false
+}
+
+priv fn catalog_device_defaults(type_name: str) -> Option<std.json.Value> {
+    let args_o: std.json.ObjectBuilder = std.json.object()
+    args_o.push("type", .Str { value: type_name.clone() })
+    let res: Result<std.json.Value, str> = catalog.query("device", args_o.finish())
+    match res {
+        .Ok(v) => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            for p in json_rows(jget(v, "params")) {
+                let name: str = jtext(jget(p, "name"))
+                let val: std.json.Value = match jget(p, "default") {
+                    .Number { .. } => jget(p, "default"),
+                    _ => jget(p, "def"),
+                }
+                o.push(name, val)
+            }
+            .Some(o.finish())
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    if !(score is .Object { .. }) { return .Err("INVALID_ARGUMENT: score must be a JSON object") }
+    let opts: std.json.Value = match args {
+        .Null => empty_obj(),
+        .Object { .. } => args.clone(),
+        _ => return .Err("INVALID_ARGUMENT: args must be a JSON object"),
+    }
+    let max_repeats: i64 = 4
+    let mut_max: i64 = 4
+    if jhas(opts.clone(), "maxRepeats") {
+        match jget(opts.clone(), "maxRepeats").as_f64() {
+            .Some(x) => {
+                if !std.f64.is_finite(x) || x != std.f64.trunc(x) || x < 1.0 {
+                    return .Err("INVALID_ARGUMENT: maxRepeats must be an integer >= 1")
+                }
+                mut_max = x.to_i64()
+            },
+            .None => return .Err("INVALID_ARGUMENT: maxRepeats must be an integer >= 1"),
+        }
+    }
+    max_repeats = mut_max
+    let intents: std.json.Value = if jhas(opts.clone(), "sectionIntents") {
+        parse_section_intents(jget(opts.clone(), "sectionIntents"))?
+    } else {
+        empty_obj()
+    }
+    let tracks: Vec<TrackRow> = build_tracks(score)
+    let patterns: Vec<PatternRow> = build_patterns(score)
+    let aud: Audibility = analyse_audibility(score)
+    let audible_tracks: Vec<str> = if jhas(opts.clone(), "audibleTracks") {
+        let out: Vec<str> = Vec.new()
+        for x in json_rows(jget(opts.clone(), "audibleTracks")) {
+            match x {
+                .Str { value } => out.push(value.clone()),
+                _ => return .Err("INVALID_ARGUMENT: audibleTracks must be an array of strings"),
+            }
+        }
+        out
+    } else {
+        aud.tracks.clone()
+    }
+    let has_audible_override: bool = jhas(opts.clone(), "audibleDevices")
+    let audible_devices: Vec<str> = if has_audible_override {
+        let out: Vec<str> = Vec.new()
+        for x in json_rows(jget(opts.clone(), "audibleDevices")) {
+            match x {
+                .Str { value } => out.push(value.clone()),
+                _ => return .Err("INVALID_ARGUMENT: audibleDevices must be an array of strings"),
+            }
+        }
+        out
+    } else {
+        aud.devices.clone()
+    }
+    let evs: Vec<Ev> = expand_events(score, audible_tracks.clone(), patterns.clone())
+    let runs: Vec<MeterRun> = meter_runs(score.clone())
+    let checks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+
+    {
+        let ids: Vec<str> = Vec.new()
+        let vels: Vec<Vec<i64>> = Vec.new()
+        for i in 0..evs.len() {
+            let e: Ev = evs[i].clone()
+            match index_of(ids.clone(), e.track.clone()) {
+                .Some(k) => vels[k].push(e.velocity),
+                .None => {
+                    ids.push(e.track.clone())
+                    let a: Vec<i64> = Vec.new()
+                    a.push(e.velocity)
+                    vels.push(a)
+                },
+            }
+        }
+        let flat: Vec<str> = Vec.new()
+        let varied: Vec<str> = Vec.new()
+        for i in 0..ids.len() {
+            if vels[i].len() < 2 { continue }
+            let u: u64 = unique_count(vels[i].clone())
+            if u == 1 {
+                let s: str = "${ids[i]}(${vels[i][0]})"
+                flat.push(s)
+            } else {
+                let s: str = "${ids[i]}(${u} levels)"
+                varied.push(s)
+            }
+        }
+        let measured: u64 = flat.len() + varied.len()
+        if measured == 0 {
+            push_check(mut checks, "velocityVariation", "warn", "no track has two or more notes", "Write a real part with at least a phrase of notes and shape it dynamically.")
+        } else if flat.len() == measured {
+            push_check(mut checks, "velocityVariation", "fail", "every track has a single velocity: ${join_strings(flat.clone(), ", ")}", "Accent downbeats, soften ghost notes and let offbeats sit back: vary velocities by 15–25% instead of a flat line.")
+        } else if flat.len() > 0 {
+            let names: Vec<str> = Vec.new()
+            for k in 0..flat.len() {
+                let s: str = flat[k].clone()
+                let cut: u64 = match std.text.find_sub_in(s.clone(), 0u64, s.len(), "(") {
+                    .Some(p) => p,
+                    .None => s.len(),
+                }
+                names.push(s[0..cut].clone())
+            }
+            push_check(mut checks, "velocityVariation", "warn", "flat velocity on ${join_strings(flat.clone(), ", ")}; varied on ${join_strings(varied.clone(), ", ")}", "Give ${join_strings(names, ", ")} its own dynamics — push the main hits and pull back the in-between notes.")
+        } else {
+            push_check(mut checks, "velocityVariation", "pass", "velocity varies on every track: ${join_strings(varied.clone(), ", ")}", "Keep shaping phrases dynamically; velocity is your cheapest humanizing tool.")
+        }
+    }
+    {
+        let off_grid: Vec<i64> = Vec.new()
+        for i in 0..evs.len() {
+            if !is_quantized(evs[i].at) { off_grid.push(evs[i].at) }
+        }
+        if evs.len() == 0 {
+            push_check(mut checks, "microTiming", "warn", "no notes to check for humanization", "Add a groove first, then nudge it off the grid so it breathes.")
+        } else if off_grid.len() == 0 {
+            let total: str = ""
+            total.push_i64(evs.len().to_i64())
+            push_check(mut checks, "microTiming", "fail", "all ${total} note starts sit dead on a quantized grid", "Nudge hats and keys 5–15 ticks late (or swing the offbeats) so the groove sits behind the beat instead of sounding robotic.")
+        } else {
+            let off_s: str = ""
+            off_s.push_i64(off_grid.len().to_i64())
+            let tot_s: str = ""
+            tot_s.push_i64(evs.len().to_i64())
+            let tick_s: str = ""
+            tick_s.push_i64(off_grid[0])
+            push_check(mut checks, "microTiming", "pass", "${off_s}/${tot_s} notes are off the strict grid (e.g. tick ${tick_s})", "Keep the micro-timing subtle and consistent per instrument; too much random jitter sounds sloppy.")
+        }
+    }
+    {
+        let audible_patterns: Vec<str> = Vec.new()
+        for tidx in 0..tracks.len() {
+            if !has_str(audible_tracks, tracks[tidx].id.clone()) { continue }
+            for c in json_rows(tracks[tidx].clips.clone()) {
+                add_unique(mut audible_patterns, jtext(jget(c, "pattern")))
+            }
+        }
+        let pids: Vec<str> = Vec.new()
+        let placements: Vec<Vec<i64>> = Vec.new()
+        for tidx in 0..tracks.len() {
+            if !has_str(audible_tracks, tracks[tidx].id.clone()) { continue }
+            for c in json_rows(tracks[tidx].clips.clone()) {
+                let pid: str = jtext(jget(c, "pattern"))
+                let plen: i64 = match find_pattern(patterns, pid.clone()) {
+                    .Some(p) => p.length,
+                    .None => 0,
+                }
+                let repeats_raw: f64 = jnum(jget(c, "repeats"))
+                let repeats: i64 = if repeats_raw > 0.0 { std.f64.floor(repeats_raw).to_i64() } else { 0 }
+                let at: i64 = jint(jget(c, "at"))
+                let pi: u64 = match index_of(pids.clone(), pid.clone()) {
+                    .Some(k) => k,
+                    .None => {
+                        pids.push(pid.clone())
+                        placements.push(Vec.new())
+                        pids.len() - 1
+                    },
+                }
+                let r: i64 = 0
+                while r < repeats && placements[pi].len() < STRUM_PLACEMENTS {
+                    placements[pi].push(at + r * plen)
+                    r += 1
+                }
+            }
+        }
+        let chords: i64 = 0
+        let bad: i64 = 0
+        let inversions: i64 = 0
+        let extensions: i64 = 0
+        let spread: i64 = 0
+        for pi in 0..patterns.len() {
+            let p: PatternRow = patterns[pi].clone()
+            if !has_str(audible_patterns.clone(), p.id.clone()) { continue }
+            let offsets: Vec<i64> = match index_of(pids.clone(), p.id.clone()) {
+                .Some(k) => placements[k].clone(),
+                .None => Vec.new(),
+            }
+            let notes: Vec<std.json.Value> = json_rows(p.notes.clone())
+            let rows: Vec<ChordNote> = Vec.new()
+            for n in 0..notes.len() {
+                let x: std.json.Value = notes[n].clone()
+                rows.push(ChordNote { at: jint(jget(x, "at")), pitch: jint(jget(x, "pitch")), duration: jint(jget(x, "duration")) })
+            }
+            if rows.len() > 1 {
+                for i in 1..rows.len() {
+                    let cur: ChordNote = rows[i]
+                    let j: i64 = i.to_i64() - 1
+                    while j >= 0 && rows[j.to_u64()].at > cur.at {
+                        rows[j.to_u64() + 1] = rows[j.to_u64()]
+                        j = j - 1
+                    }
+                    let at_j: u64 = if j < 0 { 0 } else { j.to_u64() + 1 }
+                    rows[at_j] = cur
+                }
+            }
+            let groups: Vec<Vec<ChordNote>> = Vec.new()
+            let mut_end: i64 = -1
+            for i in 0..rows.len() {
+                let n: ChordNote = rows[i]
+                let attached: bool = {
+                    let ok: bool = false
+                    if groups.len() > 0 {
+                        let cur: Vec<ChordNote> = groups[groups.len() - 1].clone()
+                        if !(n.at >= mut_end) && strummed(offsets, cur[0].at, n.at, score) {
+                            ok = true
+                        }
+                    }
+                    ok
+                }
+                if attached {
+                    let gi: u64 = groups.len() - 1
+                    groups[gi].push(n)
+                    let new_end: i64 = n.at + n.duration
+                    if new_end < mut_end { mut_end = new_end }
+                } else {
+                    let g: Vec<ChordNote> = Vec.new()
+                    g.push(n)
+                    groups.push(g)
+                    mut_end = n.at + n.duration
+                }
+            }
+            for gi in 0..groups.len() {
+                let notes_g: Vec<ChordNote> = groups[gi].clone()
+                if notes_g.len() < 3 { continue }
+                chords += 1
+                let pitches: Vec<i64> = Vec.new()
+                for k in 0..notes_g.len() { pitches.push(notes_g[k].pitch) }
+                let pcs: Vec<i64> = unique_pcs(pitches.clone())
+                let mut_hi: i64 = pitches[0]
+                let mut_lo: i64 = pitches[0]
+                for k in 0..pitches.len() {
+                    if pitches[k] < mut_lo { mut_lo = pitches[k] }
+                    if pitches[k] > mut_hi { mut_hi = pitches[k] }
+                }
+                let range: i64 = mut_hi - mut_lo
+                if is_root_position_block_triad(notes_g.clone()) {
+                    bad += 1
+                } else if pcs.len() <= 3 {
+                    if range > 12 { spread += 1 } else { inversions += 1 }
+                } else {
+                    extensions += 1
+                }
+            }
+        }
+        if chords == 0 {
+            push_check(mut checks, "chordVoicing", "pass", "no overlapping chord onsets within 45 ms in a single pattern", "If harmony is implied by arpeggios, still try an inversion or an added 7th/9th for colour.")
+        } else if bad == chords {
+            let cs: str = ""
+            cs.push_i64(chords)
+            push_check(mut checks, "chordVoicing", "fail", "all ${cs} chord event(s) are root-position block triads", "Move the third or fifth into the bass, spread the chord over two octaves, or add 7ths/9ths so the harmony stops sounding like a textbook exercise.")
+        } else {
+            let cs: str = ""
+            cs.push_i64(chords)
+            let bs: str = ""
+            bs.push_i64(bad)
+            let inv_s: str = ""
+            inv_s.push_i64(inversions)
+            let es: str = ""
+            es.push_i64(extensions)
+            let ss: str = ""
+            ss.push_i64(spread)
+            push_check(mut checks, "chordVoicing", "pass", "${cs} chords: ${bs} root-position block triad(s), ${inv_s} inversion(s)/open, ${es} extension(s), ${ss} spread voicing(s)", "Mix inversions and extensions deliberately; let the inner voices move by step between chords.")
+        }
+    }
+    let total_bars: i64 = 0
+    let bar_sets: Vec<Vec<str>> = Vec.new()
+    for i in 0..evs.len() {
+        let e: Ev = evs[i].clone()
+        let last_tick: i64 = e.at + (if e.duration > 1 { e.duration } else { 1 }) - 1
+        let end_bar: i64 = bar_at_tick(if last_tick > MAX_TICK { MAX_TICK } else { last_tick }, runs)
+        if end_bar > total_bars { total_bars = end_bar }
+        let b0: i64 = bar_at_tick(e.at, runs)
+        let b1: i64 = end_bar
+        let mut_b: i64 = b0
+        while mut_b <= b1 {
+            while bar_sets.len().to_i64() < mut_b {
+                bar_sets.push(Vec.new())
+            }
+            let bi: u64 = (mut_b - 1).to_u64()
+            add_unique(mut bar_sets[bi], e.track)
+            mut_b += 1
+        }
+    }
+    let runs_list: Vec<RunRow> = Vec.new()
+    let mut_b: i64 = 1
+    while mut_b <= total_bars {
+        let bi: u64 = (mut_b - 1).to_u64()
+        let tracks_here: Vec<str> = if bi < bar_sets.len() { bar_sets[bi].clone() } else { Vec.new() }
+        let sorted: Vec<str> = tracks_here.clone()
+        let mut_s: Vec<str> = sorted
+        mut_s.sort_by(|a: str, b: str| -> std.Ordering { cmp_str(a, b) })
+        let key: str = if mut_s.len() > 0 { join_strings(mut_s, "+") } else { "(none)" }
+        if runs_list.len() > 0 && runs_list[runs_list.len() - 1].key == key {
+            let li: u64 = runs_list.len() - 1
+            runs_list[li].end = mut_b
+        } else {
+            runs_list.push(RunRow { start: mut_b, end: mut_b, key: key })
+        }
+        mut_b += 1
+    }
+    {
+        if evs.len() == 0 {
+            push_check(mut checks, "arrangementContrast", "fail", "no notes to arrange", "Build at least two contrasting sections (for example a sparse intro, then a full drop).")
+        } else {
+            let change_bars: Vec<i64> = Vec.new()
+            for i in 1..runs_list.len() { change_bars.push(runs_list[i].start) }
+            let mut_longest: i64 = 0
+            for i in 0..runs_list.len() {
+                let l: i64 = runs_list[i].end - runs_list[i].start + 1
+                if l > mut_longest { mut_longest = l }
+            }
+            if runs_list.len() <= 1 {
+                let key: str = if runs_list.len() > 0 { runs_list[0].key.clone() } else { "none" }
+                let tb: str = ""
+                tb.push_i64(total_bars)
+                push_check(mut checks, "arrangementContrast", "fail", "the same track set (${key}) plays for all ${tb} bars", "Bring an instrument in or strip the drums out every 4–8 bars so each section has its own density and colour.")
+            } else if mut_longest > 8 {
+                let rc: str = ""
+                rc.push_i64(runs_list.len().to_i64())
+                let tb: str = ""
+                tb.push_i64(total_bars)
+                let ls: str = ""
+                ls.push_i64(mut_longest)
+                push_check(mut checks, "arrangementContrast", "warn", "${rc} arrangements over ${tb} bars, but one stretches ${ls} bars (changes at bars ${join_ints(change_bars.clone(), ", ")})", "Add a contrast move inside the ${ls}-bar block — drop the bass for 2 bars, double a hat, or open the filter.")
+            } else {
+                let rc: str = ""
+                rc.push_i64(runs_list.len().to_i64())
+                let tb: str = ""
+                tb.push_i64(total_bars)
+                let ls: str = ""
+                ls.push_i64(mut_longest)
+                push_check(mut checks, "arrangementContrast", "pass", "${rc} arrangements over ${tb} bars, changes at bars ${join_ints(change_bars.clone(), ", ")} (longest run ${ls} bars)", "Keep contrasting density between sections; make sure each change serves the story of the track.")
+            }
+        }
+    }
+    {
+        let bass: i64 = 0
+        let mid: i64 = 0
+        let high: i64 = 0
+        for i in 0..evs.len() {
+            let p: i64 = evs[i].pitch
+            if p < 48 { bass += 1 } else if p < 72 { mid += 1 } else { high += 1 }
+        }
+        let count: i64 = (if bass > 0 { 1 } else { 0 }) + (if mid > 0 { 1 } else { 0 }) + (if high > 0 { 1 } else { 0 })
+        let missing: Vec<str> = Vec.new()
+        if bass == 0 { missing.push("bass (<C3)") }
+        if mid == 0 { missing.push("mid (C3–B4)") }
+        if high == 0 { missing.push("high (>=C5)") }
+        let bs: str = ""
+        bs.push_i64(bass)
+        let ms: str = ""
+        ms.push_i64(mid)
+        let hs: str = ""
+        hs.push_i64(high)
+        if count == 3 {
+            push_check(mut checks, "registerSpread", "pass", "bass ${bs}, mid ${ms}, high ${hs} note events occupy all three register slots", "Keep the low end reserved for bass/kick and let the high slot carry air and sparkle.")
+        } else {
+            let status: str = if count == 2 { "warn" } else { "fail" }
+            let suggestion: str = if missing.len() == 1 && missing[0].starts_with("high") {
+                "Add an airy top layer — a high pluck, shaker or shimmer pad above C5 — so the mix has something to breathe up top."
+            } else if missing.len() == 1 && missing[0].starts_with("bass") {
+                "Anchor the track with a sub/bass part below C3 so the low end feels grounded."
+            } else {
+                "Fill out the empty register slot with a part that stays out of the way of the existing voices."
+            }
+            checks.push(checker_str("registerSpread", status, "bass ${bs}, mid ${ms}, high ${hs} note events; missing ${join_strings(missing.clone(), " and ")}", suggestion))
+        }
+    }
+
+    {
+        let provided_norm: Vec<SectionStart> = Vec.new()
+        let has_provided: bool = jhas(opts.clone(), "sectionBars")
+        if has_provided {
+            provided_norm = normalize_section_bars(jget(opts.clone(), "sectionBars"), total_bars)?
+        }
+        let authored: Vec<i64> = Vec.new()
+        for s in json_rows(jget(score.clone(), "sections")) {
+            authored.push(jint(jget(s, "startBar")))
+        }
+        let starts: Vec<i64> = Vec.new()
+        if has_provided {
+            for i in 1..provided_norm.len() { starts.push(provided_norm[i].bar) }
+        } else if authored.len() > 0 {
+            for i in 1..authored.len() { starts.push(authored[i]) }
+        } else {
+            let count: i64 = (total_bars - 1) / 4
+            if count > 0 {
+                for i in 0..count.to_u64() { starts.push(5 + i.to_i64() * 4) }
+            }
+        }
+        let intent_bars: Vec<i64> = Vec.new()
+        match intents.clone() {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let n: f64 = std.num.parse_f64(keys.get(i).clone()) ?? -1.0
+                    if n >= 2.0 && n <= total_bars.to_f64() { intent_bars.push(n.to_i64()) }
+                }
+            },
+            _ => {}
+        }
+        for i in 0..intent_bars.len() { push_unique_int(mut starts, intent_bars[i]) }
+        if starts.len() > 1 {
+            for i in 1..starts.len() {
+                let x: i64 = starts[i]
+                let j: i64 = i.to_i64() - 1
+                while j >= 0 && starts[j.to_u64()] > x {
+                    starts[j.to_u64() + 1] = starts[j.to_u64()]
+                    j = j - 1
+                }
+                let at_j: u64 = if j < 0 { 0 } else { j.to_u64() + 1 }
+                starts[at_j] = x
+            }
+        }
+        let rows: Vec<BarRow> = Vec.new()
+        for i in 0..evs.len() {
+            let e: Ev = evs[i].clone()
+            let bar: i64 = bar_at_tick(e.at, runs)
+            let bar_len: i64 = bar_start_tick(bar + 1, runs) - bar_start_tick(bar, runs)
+            let unit: f64 = bar_len.to_f64() / 32.0
+            let off: f64 = (e.at - bar_start_tick(bar, runs)).to_f64() / unit
+            add_bar_hit(mut rows, bar, e.track.clone(), round_i(off))
+        }
+        let marked: Vec<str> = Vec.new()
+        let unmarked: Vec<i64> = Vec.new()
+        let continued: Vec<i64> = Vec.new()
+        let quiet_suppressed: Vec<i64> = Vec.new()
+        let lookup = std.json.object()
+        lookup.push("intents", intents.clone())
+        let intent_opts = lookup.finish()
+        for i in 0..starts.len() {
+            let start: i64 = starts[i]
+            let prev: Option<BarRow> = find_row(rows.clone(), start - 2)
+            let last: Option<BarRow> = find_row(rows.clone(), start - 1)
+            let next: Option<BarRow> = find_row(rows.clone(), start)
+            let cues: Vec<str> = Vec.new()
+            match last {
+                .Some(lrow) => {
+                    let mut_cue: bool = false
+                    for t in 0..lrow.tracks.len() {
+                        if mut_cue { break }
+                        let tid: str = lrow.tracks[t].clone()
+                        let hits: Vec<i64> = lrow.hits[t].clone()
+                        let prior_hits: Vec<i64> = match prev {
+                            .Some(pr) => row_track_hits(pr.clone(), tid.clone()),
+                            .None => Vec.new(),
+                        }
+                        let has_prior: bool = match prev {
+                            .Some(pr) => row_has_track(pr.clone(), tid.clone()),
+                            .None => false,
+                        }
+                        let prior_n: i64 = if has_prior { prior_hits.len().to_i64() } else { 0 }
+                        if hits.len().to_i64() >= prior_n + 2 {
+                            cues.push("fill")
+                            mut_cue = true
+                            break
+                        }
+                        if has_prior {
+                            for k in 0..hits.len() {
+                                let h: i64 = hits[k]
+                                if h >= 24 && !has_int(prior_hits, h) {
+                                    cues.push("turnaround")
+                                    mut_cue = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                },
+                .None => {}
+            }
+            let next_nonempty: bool = match next {
+                .Some(nrow) => nrow.tracks.len() > 0,
+                .None => false,
+            }
+            if next_nonempty && ends_early(last.clone()) && !ends_early(prev.clone()) {
+                cues.push("onset gap")
+            }
+            match next {
+                .Some(nrow) => {
+                    for k in 0..nrow.tracks.len() {
+                        let present: bool = match last {
+                            .Some(lrow) => row_has_track(lrow.clone(), nrow.tracks[k].clone()),
+                            .None => false,
+                        }
+                        if !present {
+                            cues.push("entry")
+                            break
+                        }
+                    }
+                },
+                .None => {}
+            }
+            match last {
+                .Some(lrow) => {
+                    for k in 0..lrow.tracks.len() {
+                        let present: bool = match next {
+                            .Some(nrow) => row_has_track(nrow.clone(), lrow.tracks[k].clone()),
+                            .None => false,
+                        }
+                        if !present {
+                            cues.push("exit")
+                            break
+                        }
+                    }
+                },
+                .None => {}
+            }
+            let intent_opt: Option<str> = intent_lookup(intent_opts, start)
+            if cues.len() > 0 {
+                let ps: str = ""
+                ps.push_i64(start)
+                let mut_s: str = ""
+                mut_s.push(ps)
+                mut_s.push(": ")
+                mut_s.push(join_strings(cues.clone(), "+"))
+                match intent_opt.clone() {
+                    .Some(iv) => {
+                        mut_s.push(" (")
+                        mut_s.push(iv)
+                        mut_s.push(")")
+                    },
+                    .None => {}
+                }
+                marked.push(mut_s)
+            } else {
+                let intent: str = match intent_opt.clone() {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                if intent == "sustain" {
+                    continued.push(start)
+                } else {
+                    let mut_quiet: bool = false
+                    if intent == "release" || intent == "reduction" {
+                        mut_quiet = true
+                    } else if intent.len() == 0 {
+                        let mut_role: Option<str> = .None
+                        if has_provided {
+                            for k in 0..provided_norm.len() {
+                                if provided_norm[k].bar == start {
+                                    mut_role = provided_norm[k].role.clone()
+                                }
+                            }
+                        }
+                        if is_quiet_section(score, start, mut_role) { mut_quiet = true }
+                    }
+                    if mut_quiet { quiet_suppressed.push(start) } else { unmarked.push(start) }
+                }
+            }
+        }
+        let basis: str = if has_provided || authored.len() > 0 { "authored sections" } else { "estimated four-bar phrases" }
+        let status: str = if starts.len() == 0 { "unknown" } else if unmarked.len() > 0 { "warn" } else { "pass" }
+        let ms: str = ""
+        ms.push_i64(marked.len().to_i64())
+        let ss: str = ""
+        ss.push_i64(starts.len().to_i64())
+        let mut_e: str = "${ms}/${ss} ${basis} with onset cues"
+        if marked.len() > 0 {
+            let cap: u64 = if marked.len() < 24 { marked.len() } else { 24 }
+            let mut_slice: Vec<str> = Vec.new()
+            for k in 0..cap { mut_slice.push(marked[k].clone()) }
+            mut_e.push(" (")
+            mut_e.push(join_strings(mut_slice, "; "))
+            mut_e.push(")")
+        }
+        if continued.len() > 0 {
+            let cap: u64 = if continued.len() < 24 { continued.len() } else { 24 }
+            let mut_slice: Vec<i64> = Vec.new()
+            for k in 0..cap { mut_slice.push(continued[k]) }
+            mut_e.push("; intended continuation at bars ")
+            mut_e.push(join_ints(mut_slice, ", "))
+        }
+        if unmarked.len() > 0 {
+            let cap: u64 = if unmarked.len() < 24 { unmarked.len() } else { 24 }
+            let mut_slice: Vec<i64> = Vec.new()
+            for k in 0..cap { mut_slice.push(unmarked[k]) }
+            mut_e.push("; no cue at bars ")
+            mut_e.push(join_ints(mut_slice, ", "))
+        }
+        if quiet_suppressed.len() > 0 {
+            let cap: u64 = if quiet_suppressed.len() < 24 { quiet_suppressed.len() } else { 24 }
+            let mut_slice: Vec<i64> = Vec.new()
+            for k in 0..cap { mut_slice.push(quiet_suppressed[k]) }
+            mut_e.push("; quiet-role sections (intro/breakdown/outro/interlude/bridge, expectLift:false, or lower energyTarget) not penalized at bars ")
+            mut_e.push(join_ints(mut_slice, ", "))
+        }
+        checks.push(checker_str("transitions", status, mut_e, "Check these entrances with impact or audition. Onset gaps are not proof of silence. Supply sectionBars to follow the intended form."))
+    }
+    {
+        if evs.len() == 0 || total_bars < 8 {
+            let tb: str = ""
+            tb.push_i64(total_bars)
+            push_check(mut checks, "repetition", "pass", "only ${tb} bar(s); too short to repeat 4-bar blocks", "Reuse motifs, but vary them every few bars.")
+        } else {
+            let sigs: Vec<BarSig> = Vec.new()
+            for i in 0..evs.len() {
+                let e: Ev = evs[i].clone()
+                let b: i64 = bar_at_tick(e.at, runs)
+                let rel: i64 = e.at - bar_start_tick(b, runs)
+                let s: str = "${e.track}|${rel}|${e.pitch}|${e.velocity}|${e.duration}|${e.pattern}"
+                let bi: i64 = {
+                    let found: i64 = -1
+                    for k in 0..sigs.len() { if sigs[k].bar == b { found = k.to_i64() } }
+                    found
+                }
+                if bi < 0 {
+                    let items: Vec<str> = Vec.new()
+                    items.push(s)
+                    sigs.push(BarSig { bar: b, items: items })
+                } else {
+                    sigs[bi.to_u64()].items.push(s)
+                }
+            }
+            for k in 0..sigs.len() {
+                let copy: Vec<str> = sigs[k].items.clone()
+                let mut_c: Vec<str> = copy
+                mut_c.sort_by(|a: str, b: str| -> std.Ordering { cmp_str(a, b) })
+                sigs[k].items = mut_c
+            }
+            let blocks: Vec<BlockCount> = Vec.new()
+            let mut_start: i64 = 1
+            while mut_start + 3 <= total_bars {
+                let mut_parts: Vec<str> = Vec.new()
+                let mut_b: i64 = mut_start
+                while mut_b < mut_start + 4 {
+                    let mut_bar_items: Vec<str> = Vec.new()
+                    for k in 0..sigs.len() {
+                        if sigs[k].bar == mut_b { mut_bar_items = sigs[k].items.clone() }
+                    }
+                    mut_parts.push(join_strings(mut_bar_items, ";"))
+                    mut_b += 1
+                }
+                let key: str = join_strings(mut_parts, "||")
+                let bi: i64 = {
+                    let found: i64 = -1
+                    for k in 0..blocks.len() { if blocks[k].key == key { found = k.to_i64() } }
+                    found
+                }
+                if bi < 0 {
+                    let at: Vec<i64> = Vec.new()
+                    at.push(mut_start)
+                    blocks.push(BlockCount { key: key, starts: at })
+                } else {
+                    blocks[bi.to_u64()].starts.push(mut_start)
+                }
+                mut_start += 4
+            }
+            let worst: Vec<i64> = Vec.new()
+            for k in 0..blocks.len() {
+                if blocks[k].starts.len() > worst.len() {
+                    worst = blocks[k].starts.clone()
+                }
+            }
+            let wl: str = ""
+            wl.push_i64(worst.len().to_i64())
+            let mr: str = ""
+            mr.push_i64(max_repeats)
+            if worst.len().to_i64() > max_repeats {
+                push_check(mut checks, "repetition", "fail", "the same 4-bar block appears ${wl} times (starting bars ${join_ints(worst.clone(), ", ")}; max ${mr})", "Vary the repeated block: open the filter on the last pass, drop the hats for a bar, change the chord voicing or add an ear-candy fill.")
+            } else {
+                push_check(mut checks, "repetition", "pass", "max identical 4-bar block occurrence is ${wl} (limit ${mr})", "Repetition is fine as long as each return adds a small twist.")
+            }
+        }
+    }
+    {
+        let devices: Vec<std.json.Value> = json_rows(jget(score.clone(), "devices"))
+        if devices.len() == 0 {
+            push_check(mut checks, "signatureSound", "fail", "no devices defined", "Design at least one signature instrument or effect instead of relying on bare composition.")
+        } else {
+            let patches: Vec<PatchRow> = list_patches()
+            let authored: Vec<str> = Vec.new()
+            let details: Vec<str> = Vec.new()
+            let unknown: Vec<str> = Vec.new()
+            let stock_tweaks: Vec<str> = Vec.new()
+            let has_defaults_override: bool = jhas(opts.clone(), "defaults")
+            for di in 0..devices.len() {
+                let d: std.json.Value = devices[di].clone()
+                let did: str = jtext(jget(d, "id"))
+                let dtype: str = jtext(jget(d, "type"))
+                if !has_str(audible_devices, did.clone()) {
+                    let why: str = if has_audible_override {
+                        "not in an audible chain"
+                    } else {
+                        let mut_r: str = "not in an audible chain"
+                        for k in 0..aud.reasons.len() {
+                            if aud.reasons[k].id == did { mut_r = aud.reasons[k].owner.clone() }
+                        }
+                        mut_r
+                    }
+                    details.push("${did}(${dtype}): ${why}")
+                    continue
+                }
+                let params: std.json.Value = match jget(d, "params") {
+                    .Object { .. } => jget(d, "params"),
+                    _ => empty_obj(),
+                }
+                if dtype == "dsl" {
+                    let source: str = resolve_dsl_source(d.clone())
+                    match library_patch_of(source.clone(), patches) {
+                        .None => {
+                            match describe_source(source.clone()) {
+                                .Err(_) => details.push("${did}(dsl): invalid or uncompilable source"),
+                                .Ok(desc) => {
+                                    let diff: ParamDiff = diff_params(params.clone(), empty_obj())
+                                    let extra: str = if diff.changed.len() > 0 { "; ${format_diff(diff.clone(), params.clone())}" } else { "" }
+                                    authored.push("${did}(dsl custom ${desc.kind} source${extra})")
+                                },
+                            }
+                        },
+                        .Some(patch) => {
+                            let defaults: std.json.Value = match describe_source(patch.source.clone()) {
+                                .Ok(desc) => defaults_from_desc(desc),
+                                .Err(_) => empty_obj(),
+                            }
+                            let diff: ParamDiff = diff_params(params.clone(), defaults.clone())
+                            if is_meaningful(diff.clone()) {
+                                authored.push("${did}(dsl library patch ${patch.name}: ${format_diff(diff.clone(), params.clone())})")
+                            } else {
+                                details.push("${did}(dsl): library patch ${patch.name} at defaults")
+                            }
+                        },
+                    }
+                    continue
+                }
+                if dtype == "plugin" {
+                    let plugin: str = match jget(d, "plugin") {
+                        .Str { value } => value.clone(),
+                        _ => "?",
+                    }
+                    let has_state: bool = match jget(d, "state") {
+                        .Str { value } => value.len() > 0,
+                        _ => false,
+                    }
+                    if has_state {
+                        authored.push("${did}(plugin ${plugin}: saved state)")
+                        continue
+                    }
+                    let mut_defs: Option<std.json.Value> = .None
+                    if jhas(opts, "pluginDefaults") {
+                        let pd: std.json.Value = jget(opts, "pluginDefaults")
+                        if jhas(pd.clone(), plugin.clone()) {
+                            match jget(pd.clone(), plugin.clone()) {
+                                .Object { .. } => mut_defs = .Some(jget(pd.clone(), plugin.clone())),
+                                _ => {}
+                            }
+                        }
+                    }
+                    match mut_defs {
+                        .None => unknown.push("${did}(plugin ${plugin}): defaults unavailable; authorship unknown"),
+                        .Some(defs) => {
+                            let diff: ParamDiff = diff_params(params.clone(), defs.clone())
+                            if diff.changed.len() > 0 {
+                                authored.push("${did}(plugin ${plugin}: ${format_diff(diff.clone(), params.clone())})")
+                            } else {
+                                details.push("${did}(plugin ${plugin}): defaults, no saved state")
+                            }
+                        },
+                    }
+                    continue
+                }
+                if dtype == "stock.sampler" && nonempty_text(jget(d, "asset")) {
+                    authored.push("${did}(stock.sampler: project asset ${text_trim(jget(d, "asset"))})")
+                    continue
+                }
+                if dtype == "stock.multisampler" && !nonempty_text(jget(d, "preset")) {
+                    let mut_handled: bool = false
+                    if nonempty_text(jget(d, "sfz")) {
+                        if has_authored_sfz(jtext(jget(d, "sfz"))) {
+                            authored.push("${did}(stock.multisampler: custom sfz)")
+                            mut_handled = true
+                        }
+                    } else if nonempty_text(jget(d, "pack")) {
+                        authored.push("${did}(stock.multisampler: imported pack ${text_trim(jget(d, "pack"))})")
+                        mut_handled = true
+                    } else if nonempty_text(jget(d, "asset")) {
+                        authored.push("${did}(stock.multisampler: custom sfz asset ${text_trim(jget(d, "asset"))})")
+                        mut_handled = true
+                    }
+                    if mut_handled { continue }
+                }
+                let mut_defs: Option<std.json.Value> = .None
+                if has_defaults_override {
+                    let dm: std.json.Value = jget(opts, "defaults")
+                    if jhas(dm.clone(), dtype.clone()) {
+                        match jget(dm.clone(), dtype.clone()) {
+                            .Object { .. } => mut_defs = .Some(jget(dm.clone(), dtype.clone())),
+                            _ => {}
+                        }
+                    }
+                } else {
+                    mut_defs = catalog_device_defaults(dtype.clone())
+                }
+                match mut_defs {
+                    .None => {
+                        if has_defaults_override {
+                            details.push("${did}(${dtype}): unknown stock type")
+                        } else {
+                            details.push("${did}(${dtype}): no defaults lookup")
+                        }
+                    },
+                    .Some(def) => {
+                        let diff: ParamDiff = diff_params(params.clone(), def.clone())
+                        if diff.changed.len() > 0 {
+                            let fd: str = format_diff(diff.clone(), params.clone())
+                            stock_tweaks.push("${did}(${dtype}: ${fd})")
+                            details.push("${did}(${dtype}): stock parameter tweaks, not an authored sound (${fd})")
+                        } else {
+                            details.push("${did}(${dtype}): at defaults")
+                        }
+                    },
+                }
+            }
+            let unknown_note: str = if unknown.len() > 0 { " | unknown: ${join_strings(unknown.clone(), "; ")}" } else { "" }
+            let not_counted: str = if details.len() > 0 { " | not counted: ${join_strings(details.clone(), "; ")}" } else { "" }
+            if authored.len() > 0 {
+                push_check(mut checks, "signatureSound", "pass", "audible authored sounds: ${join_strings(authored.clone(), "; ")}${not_counted}${unknown_note}", "Keep at least one from-scratch signature sound per track and reuse it as a motif across the project; make sure the device sits in an audible chain.")
+            } else if unknown.len() > 0 {
+                push_check(mut checks, "signatureSound", "unknown", "cannot establish plugin defaults: ${join_strings(unknown.clone(), "; ")}${not_counted}", "Scan/describe the installed plugins so param defaults are known, or save plugin state / supply verified defaults before re-running critique.")
+            } else if stock_tweaks.len() > 0 {
+                push_check(mut checks, "signatureSound", "warn", "no authored signature sound: stock device tweaks only, not counted as authored (${join_strings(stock_tweaks.clone(), "; ")})${not_counted}", "Preset tweaks alone are not a signature sound. Write a custom dsl voice or adapt/retune a library patch, or give a plugin saved state or non-default params in an audible, routed chain.")
+            } else {
+                push_check(mut checks, "signatureSound", "fail", "no audible authored device (${join_strings(details.clone(), "; ")})", "Put an authored sound in a chain on an audible, routed track: write custom dsl, adapt/retune a library patch, or give a plugin saved state/non-default params. Stock device presets at defaults or with tweaked params do not count.")
+            }
+        }
+    }
+    .Ok(.List { items: checks })
+}
+
+priv fn has_int(xs: Vec<i64>, v: i64) -> bool {
+    for i in 0..xs.len() { if xs[i] == v { return true } }
+    false
+}

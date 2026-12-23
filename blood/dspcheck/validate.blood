@@ -1,0 +1,481 @@
+namespace dspcheck
+
+priv fn push_scope(mut c: Checker) {
+    c.scope_starts.push(c.locals.len())
+}
+
+priv fn pop_scope(mut c: Checker) {
+    if c.scope_starts.len() > 0 {
+        let idx = c.scope_starts.len() - 1
+        let base = c.scope_starts[idx]
+        c.scope_starts.truncate(idx)
+        c.locals.truncate(base)
+    }
+}
+
+priv fn scope_base(c: Checker) -> u64 {
+    if c.scope_starts.len() == 0 { return 0 }
+    c.scope_starts[c.scope_starts.len() - 1]
+}
+
+priv fn lookup_local(c: Checker, name: str) -> Option<LocalInfo> {
+    let i: u64 = c.locals.len()
+    while i > 0 {
+        i -= 1
+        if c.locals[i].name == name {
+            return .Some(LocalInfo { name: c.locals[i].name.clone(), mutable: c.locals[i].mutable, loop_counter: c.locals[i].loop_counter })
+        }
+    }
+    .None
+}
+
+priv fn in_current_scope(c: Checker, name: str) -> bool {
+    let base = scope_base(c)
+    for i in base..c.locals.len() {
+        if c.locals[i].name == name { return true }
+    }
+    false
+}
+
+priv fn all_local_names(c: Checker) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..c.locals.len() {
+        out.push(c.locals[i].name.clone())
+    }
+    out
+}
+
+priv fn is_special_name(c: Checker, name: str) -> bool {
+    if c.sp.v.len() > 0 && c.sp.v == name { return true }
+    if c.sp.p.len() > 0 && c.sp.p == name { return true }
+    if c.sp.s.len() > 0 && c.sp.s == name { return true }
+    if c.sp.d.len() > 0 && c.sp.d == name { return true }
+    if c.sp.ctx.len() > 0 && c.sp.ctx == name { return true }
+    if c.sp.in_l.len() > 0 && c.sp.in_l == name { return true }
+    if c.sp.in_r.len() > 0 && c.sp.in_r == name { return true }
+    if c.sp.t.len() > 0 && c.sp.t == name { return true }
+    false
+}
+
+priv fn bump_op(mut c: Checker, node: std.json.Value) fails { DslError } {
+    c.ops += 1
+    if c.ops > MAX_OPS {
+        fail err_at(node, "DSP code expands past the ${MAX_OPS}-operation compile limit", "reduce repeat/for counts or factor with a helper function")
+    }
+}
+
+priv fn validate_block(mut c: Checker, node: std.json.Value, scoped: bool) fails { DslError } {
+    if jtype(node) != "BlockStatement" {
+        fail err_at(node, "expected a block", "")
+    }
+    if scoped { push_scope(mut c) }
+    let body = jlist(jget(node, "body"))
+    for i in 0..body.len() {
+        validate_stmt(mut c, body[i])?
+    }
+    if scoped { pop_scope(mut c) }
+}
+
+priv fn validate_sub_stmt(mut c: Checker, node: std.json.Value) fails { DslError } {
+    if jtype(node) == "BlockStatement" {
+        validate_block(mut c, node, true)?
+    } else {
+        push_scope(mut c)
+        validate_stmt(mut c, node)?
+        pop_scope(mut c)
+    }
+}
+
+priv fn validate_stmt(mut c: Checker, node: std.json.Value) fails { DslError } {
+    if jtype(node) == "" { return }
+    bump_op(mut c, node)?
+    let t = jtype(node)
+    if t == "EmptyStatement" { return }
+    if t == "VariableDeclaration" {
+        validate_var_decl(mut c, node)?
+        return
+    }
+    if t == "BlockStatement" {
+        validate_block(mut c, node, true)?
+        return
+    }
+    if t == "ExpressionStatement" {
+        let e = jget(node, "expression")
+        let et = jtype(e)
+        if et == "AssignmentExpression" {
+            validate_assignment(mut c, e)?
+            return
+        }
+        if et == "UpdateExpression" {
+            validate_update(mut c, e)?
+            return
+        }
+        if et == "CallExpression" {
+            validate_expr(mut c, e)?
+            return
+        }
+        fail err_at(e, "unsupported expression statement (${et})", "statements may be assignments, ++/--, or built-in calls like writeDelay")
+    }
+    if t == "IfStatement" {
+        validate_expr(mut c, jget(node, "test"))?
+        validate_sub_stmt(mut c, jget(node, "consequent"))?
+        let alt = jget(node, "alternate")
+        if jtype(alt) != "" {
+            validate_sub_stmt(mut c, alt)?
+        }
+        return
+    }
+    if t == "ForStatement" {
+        let lp = normalize_loop(node)?
+        push_scope(mut c)
+        c.locals.push(LocalInfo { name: lp.var.clone(), mutable: true, loop_counter: true })
+        validate_sub_stmt(mut c, jget(node, "body"))?
+        pop_scope(mut c)
+        return
+    }
+    if t == "ReturnStatement" {
+        validate_return(mut c, node)?
+        return
+    }
+    if t == "FunctionDeclaration" {
+        fail err_at(node, "nested functions are not allowed in DSP code", "declare helpers at top level")
+    }
+    if t == "WhileStatement" || t == "DoWhileStatement" {
+        fail err_at(node, "while loops are not allowed in DSP code", "use a fixed small for loop: for (let i = 0; i < N; i++) with N <= 64")
+    }
+    if t == "SwitchStatement" {
+        fail err_at(node, "switch is not allowed in DSP code", "use if / else if / else")
+    }
+    if t == "BreakStatement" || t == "ContinueStatement" {
+        let word: str = if t == "BreakStatement" { "break" } else { "continue" }
+        fail err_at(node, "${word} is not allowed in DSP code", "for loops are unrolled; write an if or a helper")
+    }
+    if t == "ThrowStatement" || t == "TryStatement" {
+        fail err_at(node, "exceptions are not allowed in DSP code", "")
+    }
+    fail err_at(node, "unsupported statement (${t})", "")
+}
+
+priv fn validate_var_decl(mut c: Checker, node: std.json.Value) fails { DslError } {
+    let kind = jstr(jget(node, "kind"))
+    if kind != "const" && kind != "let" {
+        fail err_at(node, "only const and let declarations are allowed in DSP code", "")
+    }
+    let decls = jlist(jget(node, "declarations"))
+    for i in 0..decls.len() {
+        let d = decls[i]
+        let id = jget(d, "id")
+        if jtype(id) != "Identifier" {
+            fail err_at(id, "declaration must bind a plain identifier", "destructuring is not allowed")
+        }
+        let name = jstr(jget(id, "name"))
+        if is_special_name(c, name) {
+            fail err_at(id, "cannot redeclare DSP object name \"${name}\"", "pick another local name")
+        }
+        let init = jget(d, "init")
+        if jtype(init) == "" {
+            fail err_at(d, "local \"${name}\" needs an initializer", "const/let declarations require a value")
+        }
+        if in_current_scope(c, name) {
+            fail err_at(id, "duplicate local \"${name}\"", "")
+        }
+        validate_expr(mut c, init)?
+        c.locals.push(LocalInfo { name: name.clone(), mutable: kind == "let", loop_counter: false })
+    }
+}
+
+priv fn validate_truthy(mut c: Checker, node: std.json.Value) fails { DslError } {
+    validate_expr(mut c, node)?
+}
+
+priv fn validate_expr(mut c: Checker, node: std.json.Value) fails { DslError } {
+    bump_op(mut c, node)?
+    let t = jtype(node)
+    if t == "Literal" {
+        let val = jget(node, "value")
+        match val {
+            .Number { .. } => {
+                if !std.f64.is_finite(jnum(val)) {
+                    fail err_at(node, "numeric literal must be finite", "")
+                }
+            },
+            .Bool { .. } => {},
+            .Str { .. } => {
+                fail err_at(node, "strings are not allowed in DSP expressions", "strings are only for param unit metadata")
+            },
+            _ => { fail err_at(node, "unsupported literal (null)", "") },
+        }
+        return
+    }
+    if t == "Identifier" {
+        let name = jstr(jget(node, "name"))
+        if has_local(c, name) { return }
+        if c.kind == "effect" && (name == c.sp.in_l || name == c.sp.in_r) { return }
+        if is_special_name(c, name) {
+            fail err_at(node, "\"${name}\" is a DSP object, not a number", "read properties such as v.freq, p.cutoff, s.phase, ctx.sr, or pass v to adsr(v, ...)")
+        }
+        if name == "undefined" || name == "null" {
+            fail err_at(node, "\"${name}\" is not allowed in DSP code", "use numbers; there are no objects or strings at runtime")
+        }
+        let opts: Vec<str> = all_local_names(c)
+        let mf = math_funcs()
+        for i in 0..mf.len() { opts.push(mf[i].clone()) }
+        let bi = builtins()
+        for i in 0..bi.len() { opts.push(bi[i].clone()) }
+        let hint = closest(name, opts)
+        let h: str = if hint.len() > 0 { "did you mean \"${hint}\"?" } else { "declare locals with const/let and access state via s.*, params via p.*" }
+        fail err_at(node, "unknown variable \"${name}\"", h)
+    }
+    if t == "UnaryExpression" {
+        let op = jstr(jget(node, "operator"))
+        if op == "-" || op == "+" || op == "!" {
+            validate_expr(mut c, jget(node, "argument"))?
+            return
+        }
+        fail err_at(node, "unsupported unary operator ${op} in DSP code", "")
+    }
+    if t == "BinaryExpression" {
+        let op = jstr(jget(node, "operator"))
+        if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**" || op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "===" || op == "!=" || op == "!==" {
+            validate_expr(mut c, jget(node, "left"))?
+            validate_expr(mut c, jget(node, "right"))?
+            return
+        }
+        if op == "in" || op == "instanceof" {
+            fail err_at(node, "operator \"${op}\" is not allowed in DSP code", "")
+        }
+        fail err_at(node, "unsupported operator ${op} in DSP code", "")
+    }
+    if t == "LogicalExpression" {
+        validate_truthy(mut c, jget(node, "left"))?
+        validate_truthy(mut c, jget(node, "right"))?
+        return
+    }
+    if t == "ConditionalExpression" {
+        validate_truthy(mut c, jget(node, "test"))?
+        validate_expr(mut c, jget(node, "consequent"))?
+        validate_expr(mut c, jget(node, "alternate"))?
+        return
+    }
+    if t == "MemberExpression" {
+        let rf = member_ref(mut c, node, false)?
+        if rf.kind == "table" {
+            fail err_at(node, "tables cannot be read as values", "use readTable(t.name, phase) or readTable2D(t.name, morph, phase)")
+        }
+        if rf.kind == "delay" {
+            fail err_at(node, "delay lines cannot be read as values", "use readDelay(d.name, samples) to read and writeDelay(d.name, x) to write")
+        }
+        return
+    }
+    if t == "CallExpression" {
+        validate_call(mut c, node)?
+        return
+    }
+    if t == "AssignmentExpression" {
+        validate_assignment(mut c, node)?
+        return
+    }
+    if t == "UpdateExpression" {
+        validate_update(mut c, node)?
+        return
+    }
+    if t == "ArrayExpression" {
+        fail err_at(node, "arrays are not allowed in DSP expressions", "arrays are not allowed in DSP code except process returning [outL, outR]")
+    }
+    if t == "ObjectExpression" {
+        fail err_at(node, "objects cannot be created in DSP code", "no objects at runtime — declare params/state/delays at top level only")
+    }
+    if t == "ArrowFunctionExpression" || t == "FunctionExpression" {
+        fail err_at(node, "closures are not allowed in DSP code", "closures are not allowed in DSP code — use a top-level helper function with numeric parameters")
+    }
+    if t == "TemplateLiteral" {
+        fail err_at(node, "template strings are not allowed in DSP code", "use numeric expressions only")
+    }
+    if t == "SequenceExpression" {
+        fail err_at(node, "comma expressions are not allowed in DSP code", "")
+    }
+    if t == "NewExpression" || t == "ThisExpression" || t == "ClassExpression" {
+        fail err_at(node, "${t} is not allowed in DSP code", "")
+    }
+    fail err_at(node, "unsupported expression (${t}) in DSP code", "")
+}
+
+priv fn has_local(c: Checker, name: str) -> bool {
+    match lookup_local(c, name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn member_ref(mut c: Checker, node: std.json.Value, for_write: bool) -> MemberRef fails { DslError } {
+    let obj = jget(node, "object")
+    if c.sp.s.len() > 0 && jtype(obj) == "MemberExpression" && !jbool(jget(obj, "computed")) && jtype(jget(obj, "object")) == "Identifier" && jstr(jget(jget(obj, "object"), "name")) == c.sp.s {
+        let prop_node = jget(obj, "property")
+        let name = jstr(jget(prop_node, "name"))
+        let found: bool = false
+        let arr_len: u64 = 0
+        for i in 0..c.arrays.len() {
+            if c.arrays[i].name == name {
+                found = true
+                arr_len = c.arrays[i].length
+            }
+        }
+        if !found || !jbool(jget(node, "computed")) {
+            fail err_at(node, "expected indexed state array s.${name}[i]", "")
+        }
+        let prop = jget(node, "property")
+        if jtype(prop) == "Literal" {
+            let pv = jget(prop, "value")
+            match pv {
+                .Number { .. } => {
+                    let x = jnum(pv)
+                    if x < 0.0 || x >= arr_len.to_f64() || x.trunc() != x || !std.f64.is_finite(x) {
+                        fail err_at(node, "s.${name} index must be an integer in 0..${arr_len - 1}", "")
+                    }
+                },
+                _ => {
+                    fail err_at(node, "s.${name} index must be an integer in 0..${arr_len - 1}", "")
+                },
+            }
+        } else {
+            validate_expr(mut c, prop)?
+        }
+        return MemberRef { kind: "state", prop: name.clone() }
+    }
+    if jbool(jget(node, "computed")) {
+        fail err_at(node, "computed property access is not allowed in DSP code", "use dot access like p.cutoff or s.phase")
+    }
+    if jtype(obj) != "Identifier" {
+        fail err_at(node, "unsupported property access in DSP code", "access fields on p (params), s (state), v (voice), d (delays), ctx (effect context) or Math")
+    }
+    let obj_name = jstr(jget(obj, "name"))
+    let prop_node = jget(node, "property")
+    if jtype(prop_node) != "Identifier" {
+        fail err_at(prop_node, "property name must be an identifier", "")
+    }
+    let prop = jstr(jget(prop_node, "name"))
+    if obj_name == "Math" {
+        if prop == "PI" || prop == "E" {
+            return MemberRef { kind: "mathconst", prop: prop.clone() }
+        }
+        fail err_at(prop_node, "Math.${prop} must be called with arguments", "e.g. Math.sin(x), Math.pow(x, y)")
+    }
+    if c.kind == "voice" && obj_name == c.sp.v {
+        let vf = voice_fields()
+        if vf.contains(prop) {
+            return MemberRef { kind: "voice", prop: prop.clone() }
+        }
+        let hint = closest(prop, vf)
+        if hint.len() > 0 {
+            fail err_at(prop_node, "unknown voice field v.${prop}", "did you mean v.${hint}?")
+        }
+        fail err_at(prop_node, "unknown voice field v.${prop}", "voice fields: ${join_names(vf, ", ")}")
+    }
+    if c.kind == "effect" && obj_name == c.sp.ctx {
+        if prop == "sr" || prop == "bpm" || prop == "sidechainL" || prop == "sidechainR" {
+            return MemberRef { kind: "ctx", prop: prop.clone() }
+        }
+        let cf: Vec<str> = Vec.new<str>()
+        cf.push("sr")
+        cf.push("bpm")
+        cf.push("sidechainL")
+        cf.push("sidechainR")
+        let hint = closest(prop, cf)
+        if hint.len() > 0 {
+            fail err_at(prop_node, "unknown context field ctx.${prop}", "did you mean ctx.${hint}?")
+        }
+        fail err_at(prop_node, "unknown context field ctx.${prop}", "ctx fields: sr, bpm, sidechainL, sidechainR")
+    }
+    if c.sp.p.len() > 0 && obj_name == c.sp.p {
+        let found: bool = false
+        for i in 0..c.params.len() {
+            if c.params[i].name == prop { found = true }
+        }
+        if !found {
+            let names: Vec<str> = Vec.new<str>()
+            for i in 0..c.params.len() { names.push(c.params[i].name.clone()) }
+            let hint = closest(prop, names)
+            let h: str = if hint.len() > 0 { "did you mean \"${hint}\"?" } else { "declare params in the top-level params object" }
+            fail err_at(prop_node, "unknown param \"${prop}\"", h)
+        }
+        if for_write {
+            fail err_at(node, "cannot assign to param p.${prop}", "parameters are read-only; use a state variable s.<name>")
+        }
+        return MemberRef { kind: "param", prop: prop.clone() }
+    }
+    if c.sp.s.len() > 0 && obj_name == c.sp.s {
+        for i in 0..c.arrays.len() {
+            if c.arrays[i].name == prop {
+                fail err_at(node, "use s.${prop}[i] to access a numeric entry", "")
+            }
+        }
+        let found: bool = false
+        for i in 0..c.state.len() {
+            if c.state[i].name == prop { found = true }
+        }
+        if !found {
+            let names: Vec<str> = Vec.new<str>()
+            for i in 0..c.state.len() { names.push(c.state[i].name.clone()) }
+            let hint = closest(prop, names)
+            let h: str = if hint.len() > 0 { "did you mean \"${hint}\"?" } else { "declare state variables in the top-level state object" }
+            fail err_at(prop_node, "unknown state \"${prop}\"", h)
+        }
+        return MemberRef { kind: "state", prop: prop.clone() }
+    }
+    if c.sp.t.len() > 0 && obj_name == c.sp.t {
+        let found: bool = false
+        for i in 0..c.tables.len() {
+            if c.tables[i].name == prop { found = true }
+        }
+        if !found {
+            let names: Vec<str> = Vec.new<str>()
+            for i in 0..c.tables.len() { names.push(c.tables[i].name.clone()) }
+            let hint = closest(prop, names)
+            let h: str = if hint.len() > 0 { "did you mean \"${hint}\"?" } else { "declare wavetables in the top-level tables object" }
+            fail err_at(prop_node, "unknown table \"${prop}\"", h)
+        }
+        if for_write {
+            fail err_at(node, "cannot assign to table t.${prop}", "tables are read-only")
+        }
+        return MemberRef { kind: "table", prop: prop.clone() }
+    }
+    if c.sp.d.len() > 0 && obj_name == c.sp.d {
+        let found: bool = false
+        for i in 0..c.delays.len() {
+            if c.delays[i].name == prop { found = true }
+        }
+        if !found {
+            let names: Vec<str> = Vec.new<str>()
+            for i in 0..c.delays.len() { names.push(c.delays[i].name.clone()) }
+            let hint = closest(prop, names)
+            let h: str = if hint.len() > 0 { "did you mean \"${hint}\"?" } else { "declare delay lines in the top-level delays object" }
+            fail err_at(prop_node, "unknown delay \"${prop}\"", h)
+        }
+        return MemberRef { kind: "delay", prop: prop.clone() }
+    }
+    if has_local(c, obj_name) {
+        fail err_at(node, "cannot access properties of local \"${obj_name}\"", "locals are numbers; objects are not allowed in DSP code")
+    }
+    if obj_name == "params" || obj_name == "state" || obj_name == "delays" || obj_name == "tables" {
+        let h: str = if obj_name == "tables" {
+            "add t as the last parameter of voice/process and use readTable(t.name, phase)"
+        } else if obj_name == "params" {
+            "use the function parameter p instead"
+        } else if obj_name == "state" {
+            "use the function parameter s instead"
+        } else {
+            "use the function parameter d instead"
+        }
+        fail err_at(node, "top-level \"${obj_name}\" cannot be read inside DSP functions", h)
+    }
+    let opts: Vec<str> = Vec.new<str>()
+    if c.sp.p.len() > 0 { opts.push(c.sp.p.clone()) }
+    if c.sp.s.len() > 0 { opts.push(c.sp.s.clone()) }
+    if c.sp.v.len() > 0 { opts.push(c.sp.v.clone()) }
+    if c.sp.d.len() > 0 { opts.push(c.sp.d.clone()) }
+    if c.sp.ctx.len() > 0 { opts.push(c.sp.ctx.clone()) }
+    if c.sp.t.len() > 0 { opts.push(c.sp.t.clone()) }
+    let hint = closest(obj_name, opts)
+    let h: str = if hint.len() > 0 { "did you mean \"${hint}.${prop}\"?" } else { "access fields on p, s, v, d, ctx or Math" }
+    fail err_at(node, "unknown object \"${obj_name}\" in property access", h)
+}

@@ -84,7 +84,12 @@ priv fn tok_is_kw(p: Parser, s: str) -> bool {
 }
 
 priv fn tok_unexpected(p: Parser) -> DslFail {
-    let msg: str = if p.tok.kind is TokKind.Eof { "Unexpected end of input" } else if p.tok.text.is_empty() { "Unexpected token" } else { "Unexpected token ${p.tok.text}" }
+    let msg: str = match p.tok.kind {
+        .Eof => "Unexpected end of input",
+        .Number => "Unexpected number",
+        .Str => "Unexpected string",
+        .Punct | .Ident | .Keyword => if p.tok.text.is_empty() { "Unexpected token" } else { "Unexpected token '${p.tok.text}'" },
+    }
     mk_fail(p.tok.line, p.tok.col + 1, msg, "")
 }
 
@@ -154,10 +159,22 @@ priv fn make_literal_null(raw: str, start: u64, end: u64, line: u64, col: u64, e
     o.finish()
 }
 
+priv fn declaration_kind(p: Parser) -> str {
+    if tok_is_kw(p, "class") { return "ClassDeclaration" }
+    if tok_is_kw(p, "import") { return "ImportDeclaration" }
+    if tok_is_kw(p, "debugger") { return "DebuggerStatement" }
+    if tok_is_kw(p, "with") { return "WithStatement" }
+    ""
+}
+
 priv fn parse_program(mut p: Parser) -> std.json.Value fails { DslFail } {
     let src_end = utf16_span(p.src, 0, p.src.len())
     let body: buf<std.json.Value> = jlist_start()
     while !(p.tok.kind is TokKind.Eof) {
+        let kind = declaration_kind(p)
+        if !kind.is_empty() {
+            fail mk_fail(p.tok.line, p.tok.col + 1, "unsupported top-level statement ($kind)", "top-level allows only const params/state/delays/tables/polyphony and function declarations")
+        }
         let st = parse_stmt(mut p)?
         body.push(st)
     }
@@ -214,6 +231,7 @@ priv fn parse_var_decl(mut p: Parser, consume_end: bool) -> std.json.Value fails
         let id_end_line = p.tok.end_line
         let id_end_col = p.tok.end_col
         if !(p.tok.kind is TokKind.Ident) {
+            if !tok_is_punct(p, "{") && !tok_is_punct(p, "[") { fail tok_unexpected(p) }
             fail mk_fail(p.tok.line, p.tok.col + 1, "declaration must bind a plain identifier", "destructuring is not allowed")
         }
         let nm = p.tok.text.clone()
@@ -263,6 +281,7 @@ priv fn parse_params(mut p: Parser) -> buf<std.json.Value> fails { DslFail } {
     let more: bool = true
     while more {
         if !(p.tok.kind is TokKind.Ident) {
+            if !tok_is_punct(p, "{") && !tok_is_punct(p, "[") && !tok_is_punct(p, "...") { fail tok_unexpected(p) }
             fail mk_fail(p.tok.line, p.tok.col + 1, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
         }
         let st = p.tok.start
@@ -451,9 +470,11 @@ priv fn parse_stmt_inner(mut p: Parser) -> std.json.Value fails { DslFail } {
     if tok_is_kw(p, "async") {
         fail mk_fail(p.tok.line, p.tok.col + 1, "async/generator functions are not allowed in DSP code", "")
     }
-    if tok_is_kw(p, "class") || tok_is_kw(p, "import") || tok_is_kw(p, "export") || tok_is_kw(p, "with") || tok_is_kw(p, "debugger") {
-        fail mk_fail(p.tok.line, p.tok.col + 1, "unsupported statement", "")
+    if tok_is_kw(p, "export") {
+        fail mk_fail(p.tok.line, p.tok.col + 1, "Exports aren't available. Return the result instead.", "")
     }
+    let kind = declaration_kind(p)
+    if !kind.is_empty() { fail mk_fail(p.tok.line, p.tok.col + 1, "unsupported statement ($kind)", "") }
     let start = p.tok.start
     let line = p.tok.line
     let col = p.tok.col
@@ -853,7 +874,8 @@ priv fn parse_primary(mut p: Parser) -> std.json.Value fails { DslFail } {
     }
     if tok_is_punct(p, "[") { return parse_array_literal(mut p)? }
     if tok_is_punct(p, "{") { return parse_object_literal(mut p)? }
-    if tok_is_kw(p, "function") || tok_is_kw(p, "class") { fail closure_fail(p) }
+    if tok_is_kw(p, "class") { fail mk_fail(p.tok.line, p.tok.col + 1, "ClassExpression is not allowed in DSP code", "") }
+    if tok_is_kw(p, "function") { fail closure_fail(p) }
     if tok_is_kw(p, "new") { fail mk_fail(p.tok.line, p.tok.col + 1, "NewExpression is not allowed in DSP code", "") }
     if tok_is_kw(p, "this") { fail mk_fail(p.tok.line, p.tok.col + 1, "ThisExpression is not allowed in DSP code", "") }
     fail tok_unexpected(p)

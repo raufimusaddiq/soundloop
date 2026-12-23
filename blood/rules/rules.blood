@@ -1,0 +1,841 @@
+namespace rules
+
+pub const INTENTS: [str; 5] = ["lift", "contrast", "reduction", "sustain", "release"]
+pub const MAX_SECTIONS: u64 = 1024
+pub const MAX_INTENTS: u64 = 256
+pub const MAX_TICK: i64 = 268435455
+pub const PPQ: i64 = 960
+
+priv const QUIET_ROLES: [str; 5] = ["intro", "breakdown", "outro", "interlude", "bridge"]
+priv const PEAK_ROLES: [str; 2] = ["chorus", "drop"]
+priv const ROLE_PATTERN: str = "^[a-z][a-z0-9-]{0,63}$"
+priv const QUIET_ROLES_TEXT: str = "intro/breakdown/outro/interlude/bridge"
+priv const INTENT_LIST: str = "lift, contrast, reduction, sustain, release, breakdown"
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+pub fn js_number_text(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == std.f64.NEG_INFINITY { return "-Infinity" }
+    if x == 0.0 { return "0" }
+    let t: f64 = std.f64.trunc(x)
+    if t == x && x >= -9007199254740991.0 && x <= 9007199254740991.0 {
+        let s: str = ""
+        s.push_i64(x.to_i64())
+        return s
+    }
+    std.json.encode(x)
+}
+
+pub fn num_value(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) { return .Null }
+    if x == 0.0 { return std.json.Value.from_i64(0) }
+    let r: f64 = js_round(x * 1000.0) / 1000.0
+    if r == 0.0 { return std.json.Value.from_i64(0) }
+    if std.f64.trunc(r) == r && r >= -9007199254740991.0 && r <= 9007199254740991.0 {
+        return std.json.Value.from_i64(r.to_i64())
+    }
+    std.json.Value.from_f64(r)
+}
+
+priv fn json_str(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn json_str_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(json_str(items[i].clone()))
+    }
+    .List { items: out }
+}
+
+pub fn json_quote(s: str) -> str {
+    let v: std.json.Value = .Str { value: s.clone() }
+    v.encode()
+}
+
+pub fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { .. } => v.get(key) ?? .Null,
+        _ => .Null,
+    }
+}
+
+pub fn jhas(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { .. } => !((v.get(key) ?? .Null) is .Null),
+        _ => false,
+    }
+}
+
+pub fn jtext(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+pub fn jbool(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+pub fn jint(v: std.json.Value) -> i64 {
+    match v.as_f64() {
+        .Some(x) => x.to_i64(),
+        .None => 0,
+    }
+}
+
+pub fn jnum(v: std.json.Value) -> f64 {
+    match v.as_f64() {
+        .Some(x) => x,
+        .None => 0.0,
+    }
+}
+
+pub fn joptnum(v: std.json.Value) -> Option<f64> {
+    match v.as_f64() {
+        .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+pub fn list_at(v: std.json.Value, index: u64) -> std.json.Value {
+    match v {
+        .List { items } => if index < items.len() { items.get(index).clone() } else { .Null },
+        _ => .Null,
+    }
+}
+
+pub fn contains_str(xs: Vec<str>, s: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == s { return true }
+    }
+    false
+}
+
+pub fn join_strings(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(sep) }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+pub fn join_ints(items: Vec<i64>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(sep) }
+        out.push_i64(items[i])
+    }
+    out
+}
+
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value } => match b {
+            .Bool { value: bv } => value == bv,
+            _ => false,
+        },
+        .Number { .. } => match b {
+            .Number { .. } => a.as_f64() == b.as_f64(),
+            _ => false,
+        },
+        .Str { value } => match b {
+            .Str { value: bv } => value == bv,
+            _ => false,
+        },
+        .List { .. } => match b {
+            .List { .. } => a.encode() == b.encode(),
+            _ => false,
+        },
+        .Object { .. } => match b {
+            .Object { .. } => a.encode() == b.encode(),
+            _ => false,
+        },
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub fn book() -> Result<std.json.Value, str> {
+    catalog.query("rules", empty_object())
+}
+
+priv fn find_rule(book_value: std.json.Value, id: str) -> Option<std.json.Value> {
+    let rows: std.json.Value = jget(book_value, "rules")
+    match rows {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row: std.json.Value = items.get(i).clone()
+                if (jget(row, "id").as_str() ?? "") == id {
+                    return .Some(row)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn trigger_cmp(comparison: str, value: f64, threshold: f64) -> bool {
+    if comparison == "<" { return value < threshold }
+    if comparison == "<=" { return value <= threshold }
+    if comparison == ">" { return value > threshold }
+    if comparison == ">=" { return value >= threshold }
+    if comparison == "|x|<" { return abs_f64(value) < threshold }
+    if comparison == "|x|>=" { return abs_f64(value) >= threshold }
+    false
+}
+
+pub fn triggers(comparison: str, value: f64, threshold: f64) -> bool {
+    trigger_cmp(comparison, value, threshold)
+}
+
+priv fn judge_rule(book_value: std.json.Value, id: str, value: Option<f64>, null_triggers: bool, custom: Option<f64>) -> Result<std.json.Value, str> {
+    let rule: std.json.Value = match find_rule(book_value, id) {
+        .Some(r) => r,
+        .None => return .Err("UNKNOWN_RULE: unknown rule ${id}"),
+    }
+    let base_has: bool = match jget(rule, "threshold") {
+        .Number { .. } => true,
+        _ => false,
+    }
+    let base_thr: f64 = if base_has { jnum(jget(rule, "threshold")) } else { std.f64.NEG_INFINITY }
+    let comparison: str = jtext(jget(rule, "comparison"))
+    let custom_applied: bool = false
+    let threshold: f64 = base_thr
+    match custom {
+        .Some(t) => {
+            if std.f64.is_finite(t) && t != base_thr {
+                custom_applied = true
+                threshold = t
+            }
+        },
+        .None => {}
+    }
+    let finite_threshold: bool = custom_applied || base_has
+    let normalized: Option<f64> = match value {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let status: str = match normalized {
+        .Some(v) => if trigger_cmp(comparison, v, threshold) { "warn" } else { "pass" },
+        .None => if null_triggers { "warn" } else { "unknown" },
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("rule", json_str(id))
+    o.push("metric", json_str(jtext(jget(rule, "metric"))))
+    match normalized {
+        .Some(v) => {
+            let rounded: f64 = js_round(v * 1000.0) / 1000.0
+            if rounded == 0.0 {
+                o.push("value", std.json.Value.from_i64(0))
+            } else if std.f64.trunc(rounded) == rounded && rounded >= -9007199254740991.0 && rounded <= 9007199254740991.0 {
+                o.push("value", std.json.Value.from_i64(rounded.to_i64()))
+            } else {
+                o.push("value", std.json.Value.from_f64(rounded))
+            }
+        },
+        .None => o.push("value", .Null),
+    }
+    o.push("comparison", json_str(comparison))
+    if finite_threshold {
+        o.push("threshold", num_value(threshold))
+    } else {
+        o.push("threshold", .Null)
+        o.push("condition", json_str("no measurable signal"))
+    }
+    o.push("unit", json_str(jtext(jget(rule, "unit"))))
+    o.push("status", json_str(status))
+    o.push("reason", json_str(jtext(jget(rule, "reason"))))
+    o.push("check", json_str(jtext(jget(rule, "check"))))
+    if custom_applied {
+        o.push("note", json_str("caller threshold ${js_number_text(threshold)} replaces default ${js_number_text(base_thr)}"))
+    }
+    .Ok(o.finish())
+}
+
+pub fn judge(rule_id: str, value: std.json.Value, null_triggers: bool, threshold: std.json.Value) -> Result<std.json.Value, str> {
+    let b: std.json.Value = book()?
+    let v: Option<f64> = joptnum(value)
+    let t: Option<f64> = match threshold {
+        .Null => .None,
+        _ => joptnum(threshold),
+    }
+    judge_rule(b, rule_id, v, null_triggers, t)
+}
+
+priv fn status_is(evidence: std.json.Value, status: str) -> bool {
+    match jget(evidence, "status") {
+        .Str { value } => value == status,
+        _ => false,
+    }
+}
+
+pub fn all_warn(evidence: std.json.Value) -> str {
+    match evidence {
+        .List { items } => {
+            let any_warn: bool = false
+            for i in 0..items.len() {
+                let e: std.json.Value = items.get(i).clone()
+                if status_is(e, "pass") { return "pass" }
+                if status_is(e, "warn") { any_warn = true }
+            }
+            if any_warn { "warn" } else { "unknown" }
+        },
+        _ => "unknown",
+    }
+}
+
+pub fn warning_text(e: std.json.Value) -> str {
+    let reason: str = jtext(jget(e, "reason"))
+    let metric: str = jtext(jget(e, "metric"))
+    let unit: str = jtext(jget(e, "unit"))
+    let comparison: str = jtext(jget(e, "comparison"))
+    let shown: str = "unmeasurable"
+    match jget(e, "value") {
+        .Number { .. } => shown = "${js_number_text(jnum(jget(e, "value")))} ${unit}",
+        _ => shown = "unmeasurable",
+    }
+    let limit: str = ""
+    match jget(e, "threshold") {
+        .Number { .. } => {
+            limit = "; rule ${metric} ${comparison} ${js_number_text(jnum(jget(e, "threshold")))}"
+        },
+        _ => limit = "",
+    }
+    let out: str = ""
+    out.push(reason)
+    out.push(" (${metric} = ${shown}${limit})")
+    out
+}
+
+pub fn disclose(rules_value: std.json.Value) -> std.json.Value {
+    match rules_value {
+        .List { .. } => rules_value.clone(),
+        .Object { .. } => match jget(rules_value, "rules") {
+            .List { .. } => jget(rules_value, "rules"),
+            _ => rules_value.clone(),
+        },
+        _ => rules_value.clone(),
+    }
+}
+
+pub fn rubric(args: std.json.Value) -> Result<std.json.Value, str> {
+    let effective: std.json.Value = match args {
+        .Null => empty_object(),
+        _ => args.clone(),
+    }
+    let b: std.json.Value = book()?
+    let tool_present: bool = jhas(effective, "tool")
+    if !tool_present {
+        return .Ok(b)
+    }
+    let tool: str = match jget(effective, "tool") {
+        .Str { value } => value.clone(),
+        _ => return .Err("INVALID_ARGUMENT: Invalid argument tool"),
+    }
+    match find_tool_rules(b, tool) {
+        .Some(filtered) => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            o.push("rules", filtered)
+            o.push("intents", jget(b, "intents"))
+            o.push("comparisons", jget(b, "comparisons"))
+            o.push("advisory", jget(b, "advisory"))
+            .Ok(o.finish())
+        },
+        .None => .Err("UNKNOWN_RULE_TOOL: No rules for tool ${tool}"),
+    }
+}
+
+pub fn rules_rubric(args: std.json.Value) -> Result<std.json.Value, str> {
+    rubric(args)
+}
+
+priv fn rule_has_tool(rule: std.json.Value, tool: str) -> bool {
+    match jget(rule, "tools") {
+        .List { items } => {
+            for i in 0..items.len() {
+                if (items.get(i).clone().as_str() ?? "") == tool { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn find_tool_rules(book_value: std.json.Value, tool: str) -> Option<std.json.Value> {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match jget(book_value, "rules") {
+        .List { items } => {
+            for i in 0..items.len() {
+                let r: std.json.Value = items.get(i).clone()
+                if rule_has_tool(r, tool) { out.push(r) }
+            }
+        },
+        _ => {}
+    }
+    if out.len() == 0 { return .None }
+    .Some(.List { items: out })
+}
+
+pub fn intent_help() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("lift", json_str("Expect the destination bar and its attack to exceed the active baseline."))
+    o.push("contrast", json_str("Expect at least one band (full, low, mid, high) to change by 1.5 dB or more, in either direction."))
+    o.push("reduction", json_str("Expect the destination bar to be at least 1 dB quieter than the active baseline. Lift warnings are suppressed."))
+    o.push("breakdown", json_str("Alias of reduction."))
+    o.push("sustain", json_str("Expect continuity: |bar lift| below 3 dB. Lift and onset-cue warnings are suppressed."))
+    o.push("release", json_str("Expect energy to ease or hold: bar lift at most 1.5 dB. Lift and gap warnings are suppressed."))
+    o.finish()
+}
+
+pub fn parse_intent(value: std.json.Value, where: str) -> Result<str, str> {
+    match value {
+        .Str { value: text } => {
+            let key: str = text.trim().lower()
+            if key == "lift" || key == "contrast" || key == "reduction" || key == "sustain" || key == "release" {
+                return .Ok(key)
+            }
+            if key == "breakdown" { return .Ok("reduction") }
+            .Err("BAD_INTENT: ${where} must be one of ${INTENT_LIST}; got ${value.encode()}")
+        },
+        _ => .Err("BAD_INTENT: ${where} must be one of ${INTENT_LIST}; got ${value.encode()}"),
+    }
+}
+
+pub fn parse_section_intents(value: std.json.Value) -> Result<std.json.Value, str> {
+    let bars: Vec<i64> = Vec.new()
+    let intents: Vec<str> = Vec.new()
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row: std.json.Value = items.get(i).clone()
+                let bar_v: std.json.Value = match row {
+                    .Object { .. } => jget(row, "bar"),
+                    _ => .Null,
+                }
+                let intent_v: std.json.Value = match row {
+                    .Object { .. } => jget(row, "intent"),
+                    _ => .Null,
+                }
+                let bar: Option<i64> = parse_bar_key(bar_v)
+                let bar_num: i64 = match bar {
+                    .Some(n) => n,
+                    .None => {
+                        return .Err("BAD_INTENT: sectionIntents bar ${bar_v.encode()} must be an integer >= 2 (a transition into that bar)")
+                    }
+                }
+                if bar_num < 2 {
+                    return .Err("BAD_INTENT: sectionIntents bar ${bar_v.encode()} must be an integer >= 2 (a transition into that bar)")
+                }
+                let intent: str = parse_intent(intent_v, "sectionIntents[${bar_num}]")?
+                set_pair(mut bars, mut intents, bar_num, intent)
+            }
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key: str = keys.get(i).clone()
+                let val: std.json.Value = values.get(i).clone()
+                let bar: Option<i64> = parse_bar_text(key)
+                let bar_num: i64 = match bar {
+                    .Some(x) => x,
+                    .None => return .Err("BAD_INTENT: sectionIntents bar ${json_quote(key)} must be an integer >= 2 (a transition into that bar)"),
+                }
+                if bar_num < 2 {
+                    return .Err("BAD_INTENT: sectionIntents bar ${json_quote(key)} must be an integer >= 2 (a transition into that bar)")
+                }
+                let intent: str = parse_intent(val, "sectionIntents[${bar_num}]")?
+                set_pair(mut bars, mut intents, bar_num, intent)
+            }
+        },
+        _ => return .Err("BAD_INTENT: sectionIntents must be an object like {\"21\":\"breakdown\"}"),
+    }
+    if bars.len() > MAX_INTENTS {
+        return .Err("BAD_INTENT: sectionIntents accepts at most 256 bars")
+    }
+    sort_pairs(mut bars, mut intents)
+    let o: std.json.ObjectBuilder = std.json.object()
+    for i in 0..bars.len() {
+        let k: str = ""
+        k.push_i64(bars[i])
+        o.push(k, json_str(intents[i].clone()))
+    }
+    .Ok(o.finish())
+}
+
+pub fn intents_map(value: std.json.Value) -> Result<std.json.Value, str> {
+    let canonical: std.json.Value = parse_section_intents(value)?
+    let o: std.json.ObjectBuilder = std.json.object()
+    match canonical {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                o.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        },
+        _ => {}
+    }
+    .Ok(o.finish())
+}
+
+priv fn parse_bar_key(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { .. } => match v.as_f64() {
+            .Some(x) => {
+                if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= 2.0 && x <= 9007199254740991.0 {
+                    .Some(x.to_i64())
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        .Str { value } => parse_bar_text(value),
+        _ => .None,
+    }
+}
+
+priv fn parse_bar_text(text: str) -> Option<i64> {
+    if text.len() == 0 { return .None }
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+    }
+    let n: f64 = std.num.parse_f64(text) ?? -1.0
+    if !std.f64.is_finite(n) || n < 2.0 || n > 9007199254740991.0 { return .None }
+    .Some(n.to_i64())
+}
+
+priv fn set_pair(mut bars: Vec<i64>, mut intents: Vec<str>, bar: i64, intent: str) {
+    for i in 0..bars.len() {
+        if bars[i] == bar {
+            intents[i] = intent.clone()
+            return
+        }
+    }
+    bars.push(bar)
+    intents.push(intent.clone())
+}
+
+priv fn sort_pairs(mut bars: Vec<i64>, mut intents: Vec<str>) {
+    for i in 1..bars.len() {
+        let b: i64 = bars[i]
+        let s: str = intents[i].clone()
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && bars[j.to_u64()] > b {
+            bars[j.to_u64() + 1] = bars[j.to_u64()]
+            intents[j.to_u64() + 1] = intents[j.to_u64()].clone()
+            j = j - 1
+        }
+        let at_j: u64 = if j < 0 { 0 } else { j.to_u64() + 1 }
+        bars[at_j] = b
+        intents[at_j] = s
+    }
+}
+
+priv fn valid_role(role: str) -> bool {
+    if role.len() == 0 || role.len() > 64 { return false }
+    let c0: u8 = role.byte(0)
+    if c0 < 97u8 || c0 > 122u8 { return false }
+    for i in 1..role.len() {
+        let c: u8 = role.byte(i)
+        let lower: bool = c >= 97u8 && c <= 122u8
+        let digit: bool = c >= 48u8 && c <= 57u8
+        if !lower && !digit && c != 45u8 { return false }
+    }
+    true
+}
+
+pub struct SectionStart {
+    pub bar: i64,
+    pub role: Option<str>,
+}
+
+pub fn normalize_section_bars(value: std.json.Value, total_bars: i64) -> Result<Vec<SectionStart>, str> {
+    let out: Vec<SectionStart> = Vec.with_capacity(MAX_SECTIONS)
+    match value {
+        .List { items } => {
+            if items.len() == 0 || items.len() > MAX_SECTIONS {
+                return .Err("sectionBars must start at 1 and increase through bar ${total_bars} (max 1024 starts)")
+            }
+            for i in 0..items.len() {
+                let raw: std.json.Value = items.get(i).clone()
+                let bar: Option<i64> = match raw {
+                    .Number { .. } => match raw.as_f64() {
+                        .Some(x) => if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= 1.0 && x <= 9007199254740991.0 { .Some(x.to_i64()) } else { .None },
+                        .None => .None,
+                    },
+                    .Object { .. } => match jget(raw, "bar") {
+                        .Number { .. } => match jget(raw, "bar").as_f64() {
+                            .Some(x) => if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= 1.0 && x <= 9007199254740991.0 { .Some(x.to_i64()) } else { .None },
+                            .None => .None,
+                        },
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+                let bar_num: i64 = match bar {
+                    .Some(n) => n,
+                    .None => return .Err("sectionBars must start at 1 and increase through bar ${total_bars} (max 1024 starts)"),
+                }
+                if bar_num < 1 || bar_num > total_bars || (i > 0 && bar_num <= out[out.len() - 1].bar) {
+                    return .Err("sectionBars must start at 1 and increase through bar ${total_bars} (max 1024 starts)")
+                }
+                let role: Option<str> = match raw {
+                    .Object { .. } => match jget(raw, "role") {
+                        .Str { value } => .Some(value.clone()),
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+                match role {
+                    .Some(r) => if !valid_role(r) {
+                        return .Err("sectionBars role must match ${ROLE_PATTERN}, got ${raw.encode()}")
+                    },
+                    .None => {}
+                }
+                out.push(SectionStart { bar: bar_num, role: role })
+            }
+            if out.len() == 0 || out[0].bar != 1 {
+                return .Err("sectionBars must start at 1 and increase through bar ${total_bars} (max 1024 starts)")
+            }
+            .Ok(out)
+        },
+        _ => .Err("sectionBars must start at 1 and increase through bar ${total_bars} (max 1024 starts)"),
+    }
+}
+
+pub fn section_bars_json(starts: Vec<SectionStart>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..starts.len() {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("bar", std.json.Value.from_i64(starts[i].bar))
+        match starts[i].role {
+            .Some(r) => o.push("role", json_str(r)),
+            .None => {}
+        }
+        out.push(o.finish())
+    }
+    .List { items: out }
+}
+
+pub fn parse_section_bars(value: std.json.Value, total_bars: i64) -> Result<std.json.Value, str> {
+    let starts: Vec<SectionStart> = normalize_section_bars(value, total_bars)?
+    .Ok(section_bars_json(starts))
+}
+
+pub fn is_quiet_role(role: str) -> bool {
+    for i in 0..QUIET_ROLES.len() { if QUIET_ROLES[i] == role { return true } }
+    false
+}
+
+pub fn is_peak_role(role: str) -> bool {
+    for i in 0..PEAK_ROLES.len() { if PEAK_ROLES[i] == role { return true } }
+    false
+}
+
+pub fn intent_lookup(opts: std.json.Value, bar: i64) -> Option<str> {
+    let intents: std.json.Value = jget(opts, "intents")
+    match intents {
+        .Object { keys, values } => {
+            let key: str = ""
+            key.push_i64(bar)
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i).clone() == key {
+                    return .Some((values.get(i).clone().as_str() ?? "").clone())
+                }
+            }
+            .None
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let row: std.json.Value = items.get(i).clone()
+                if jint(jget(row, "bar")) == bar {
+                    return .Some((jget(row, "intent").as_str() ?? "").clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn section_expectation(section: std.json.Value, prev: std.json.Value, opts: std.json.Value) -> std.json.Value {
+    let bar: Option<i64> = match jget(section, "fromBar") {
+        .Number { .. } => .Some(jint(jget(section, "fromBar"))),
+        _ => .None,
+    }
+    let role: str = jtext(jget(section, "role"))
+    let mut_intent: Option<str> = .None
+    match bar {
+        .Some(b) => mut_intent = intent_lookup(opts, b),
+        .None => {}
+    }
+    let expect: str = "none"
+    let source: str = "default"
+    let decided: bool = false
+    match mut_intent {
+        .Some(raw) => {
+            let canonical: str = if raw == "breakdown" { "reduction" } else { raw.lower().trim() }
+            if canonical == "lift" {
+                expect = "lift"
+                source = "intent"
+                decided = true
+            } else if canonical == "reduction" || canonical == "release" {
+                expect = "setup"
+                source = "intent"
+                decided = true
+            } else if canonical == "sustain" || canonical == "contrast" {
+                expect = "none"
+                source = "intent"
+                decided = true
+            }
+        },
+        .None => {}
+    }
+    if !decided {
+        let lift_opt: Option<bool> = match jget(section, "expectLift") {
+            .Bool { value } => .Some(value),
+            _ => {
+                match bar {
+                    .Some(b) => {
+                        let no_lift: bool = list_has_int(jget(opts, "noLiftBars"), b)
+                        let lift: bool = list_has_int(jget(opts, "liftBars"), b)
+                        if no_lift { .Some(false) } else if lift { .Some(true) } else { .None }
+                    },
+                    .None => .None,
+                }
+            },
+        }
+        match lift_opt {
+            .Some(lv) => {
+                if !lv {
+                    expect = if is_quiet_role(role) { "setup" } else { "none" }
+                    source = "expectLift"
+                    decided = true
+                } else {
+                    expect = "lift"
+                    source = "expectLift"
+                    decided = true
+                }
+            },
+            .None => {}
+        }
+    }
+    if !decided {
+        let cur: Option<f64> = joptnum(jget(section, "energyTarget"))
+        let prev_v: Option<f64> = joptnum(jget(prev, "energyTarget"))
+        match (cur, prev_v) {
+            (.Some(a), .Some(b)) => {
+                if a != b {
+                    expect = if a > b { "lift" } else { "setup" }
+                    source = "energyTarget"
+                    decided = true
+                }
+            },
+            _ => {}
+        }
+    }
+    if !decided {
+        if is_peak_role(role) {
+            expect = "lift"
+            source = "role"
+        } else if is_quiet_role(role) {
+            expect = "setup"
+            source = "role"
+        } else {
+            expect = "none"
+            source = "default"
+        }
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("expect", json_str(expect))
+    o.push("source", json_str(source))
+    o.finish()
+}
+
+priv fn list_has_int(v: std.json.Value, n: i64) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if jint(items.get(i).clone()) == n { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn section_at_bar(score: std.json.Value, bar: i64) -> std.json.Value {
+    let found: std.json.Value = .Null
+    let sections: std.json.Value = jget(score, "sections")
+    match sections {
+        .List { items } => {
+            for i in 0..items.len() {
+                let s: std.json.Value = items.get(i).clone()
+                if jint(jget(s, "startBar")) > bar { break }
+                found = s
+            }
+        },
+        _ => {}
+    }
+    found
+}
+
+pub fn is_quiet_section(score: std.json.Value, bar: i64, role: Option<str>) -> bool {
+    let sec: std.json.Value = section_at_bar(score, bar)
+    let given_role: str = match role {
+        .Some(r) => r.clone(),
+        .None => "",
+    }
+    if sec is .Null {
+        if role is .None { return false }
+        return is_quiet_role(given_role)
+    }
+    if jhas(sec, "expectLift") && jget(sec, "expectLift") is .Bool { return !jbool(jget(sec, "expectLift")) }
+    let prev: std.json.Value = .Null
+    match jget(score, "sections") {
+        .List { items } => {
+            let start: i64 = jint(jget(sec, "startBar"))
+            for i in 0..items.len() {
+                let s: std.json.Value = items.get(i).clone()
+                if jint(jget(s, "startBar")) < start { prev = s }
+            }
+        },
+        _ => {}
+    }
+    let cur_e: Option<f64> = joptnum(jget(sec, "energyTarget"))
+    let prev_e: Option<f64> = joptnum(jget(prev, "energyTarget"))
+    match (cur_e, prev_e) {
+        (.Some(a), .Some(b)) => if a != b { return a < b },
+        _ => {}
+    }
+    if role is .Some { return is_quiet_role(given_role) }
+    is_quiet_role(jtext(jget(sec, "role")))
+}

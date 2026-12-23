@@ -151,6 +151,26 @@ priv fn audio_details(args: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
+priv fn device_details(message: str, args: std.json.Value) -> std.json.Value {
+    let kind = (args.get("type") ?? .Null).as_str() ?? ""
+    let valid: Vec<str> = []
+    let parts = message.split("valid types: ")
+    if parts.len() == 2 { for name in parts[1].split(", ") { valid.push(name.clone()) } }
+    let entity = std.json.object()
+    entity.push("kind", text("device type"))
+    entity.push("id", text(kind))
+    let out = std.json.object()
+    out.push("entity", entity.finish())
+    out.push("expected", texts(valid, 64))
+    let direct = protocol.closest(kind, valid)
+    let hint = if direct.is_some() { direct } else { protocol.closest("stock.$kind", valid) }
+    out.push("suggestions", texts([match hint {
+        .Some(name) => "Use $name.",
+        .None => "Run device with no type for the catalog.",
+    }], 1))
+    out.finish()
+}
+
 pub fn needs_score(error: std.json.Value) -> bool {
     error.get_view("suggestions").is_none() && (error.get("code") ?? .Null).as_str() == .Some("BAD_TRACKS")
 }
@@ -164,6 +184,7 @@ pub fn enrich(error: std.json.Value, name: str, args: std.json.Value, score: std
         "BAD_BAR_RANGE" => bar_details(name, message, args),
         "BAD_PROFILE" => profile_details(args),
         "BAD_AUDIO_ID" => audio_details(args),
+        "UNKNOWN_DEVICE" => return errors.public_error(code, "UNKNOWN_DEVICE: $message", "", device_details(message, args)),
         _ => return error.clone(),
     }
     errors.public_error(code, message, (error.get("head") ?? .Null).as_str() ?? "", details)

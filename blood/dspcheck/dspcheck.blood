@@ -1,0 +1,217 @@
+namespace dspcheck
+
+priv fn patch_name(source: str) -> bool {
+    if source.is_empty() { return false }
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+        if !word { return false }
+    }
+    true
+}
+
+pub fn resolve(source: str) -> Result<str, str> {
+    let explicit = source.starts_with("patch:")
+    let name = if explicit { source[6..source.len()].clone() } else { source.clone() }
+    if explicit || patch_name(source) {
+        if catalog.patch_source(name) is .Some(text) { return .Ok(text) }
+        if explicit { return .Err("unknown built-in patch ${std.json.encode(name)}; see patches") }
+    }
+    .Ok(source.clone())
+}
+
+pub fn check(args: std.json.Value) -> Result<std.json.Value, str> {
+    let source = (args.get("source") ?? .Null).as_str() ?? ""
+    match resolve(source) {
+        .Ok(text) => describe(text),
+        .Err(reason) => .Ok(error_value(mk_err(1, 1, reason, ""))),
+    }
+}
+
+pub fn describe(source: str) -> Result<std.json.Value, str> {
+    match run_check(source) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Ok(error_value(e)),
+    }
+}
+
+priv fn run_check(source: str) -> Result<std.json.Value, DslError> {
+    try {
+        .Ok(check_source(source)?)
+    } catch { e => .Err(e) }
+}
+
+priv fn jnum_out(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) {
+        return std.json.Value.Null
+    }
+    let text = identity.canonical(std.json.Value.from_f64(x))
+    std.json.Value.Number { value: std.json.Number { text: text } }
+}
+
+priv fn error_value(e: DslError) -> std.json.Value {
+    let err = std.json.object()
+    err.push("line", std.json.Value.from_u64(e.line))
+    err.push("col", std.json.Value.from_u64(e.col))
+    err.push("message", std.json.Value.Str { value: e.message.clone() })
+    if e.hint.len() > 0 {
+        err.push("hint", std.json.Value.Str { value: e.hint.clone() })
+    }
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: false })
+    o.push("error", err.finish())
+    o.finish()
+}
+
+priv fn find_byte(s: str, from: u64, target: u8) -> u64 {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == target { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn parse_u64_span(s: str, start: u64, end: u64) -> u64 {
+    let out: u64 = 0
+    for i in start..end {
+        let ch = s.byte(i)
+        if ch >= 48 && ch <= 57 {
+            out = out * 10 + (ch - 48).to_u64()
+        }
+    }
+    out
+}
+
+priv fn parse_dsp_err(msg: str) -> DslError {
+    let p1 = find_byte(msg, 0, 58)
+    if p1 >= msg.len() {
+        return mk_err(1, 1, msg.clone(), "check the syntax (PsychoScript JavaScript subset)")
+    }
+    let sp = find_byte(msg, p1 + 1, 32)
+    let line = parse_u64_span(msg, 0, p1)
+    let col = parse_u64_span(msg, p1 + 1, sp)
+    let rest: str = ""
+    if sp < msg.len() {
+        rest = msg[sp + 1..msg.len()].clone()
+    }
+    let message = rest.clone()
+    let hint = "check the syntax (PsychoScript JavaScript subset)"
+    let i: u64 = 0
+    while i + 5 <= rest.len() {
+        if rest.byte(i) == 32 && rest.byte(i + 1) == 226 && rest.byte(i + 2) == 128 && rest.byte(i + 3) == 148 && rest.byte(i + 4) == 32 {
+            message = rest[0..i].clone()
+            hint = rest[i + 5..rest.len()].clone()
+            break
+        }
+        i += 1
+    }
+    if message.starts_with("Unexpected ") || message.starts_with("Unterminated ") {
+        message = "$message. Code must be plain JavaScript written as a program body."
+    }
+    if message.starts_with("unsupported statement (") || message.starts_with("ClassExpression ") { hint = "" }
+    mk_err(line, col, message, hint)
+}
+
+priv fn check_source(source: str) -> std.json.Value fails { DslError } {
+    let src = source.replace("\r\n", "\n").replace("\r", "\n")
+    if src.len() > MAX_SOURCE_BYTES {
+        fail mk_err(1, 1, "DSP source is ${src.len()} bytes, limit is ${MAX_SOURCE_BYTES} bytes", "keep patches under 32 KB")
+    }
+    let parsed = dsp.parse(src)
+    let program: std.json.Value = match parsed {
+        .Ok(p) => p,
+        .Err(msg) => { fail parse_dsp_err(msg) },
+    }
+    let c = new_checker()
+    read_top_level(mut c, program)?
+    resolve_table_shapes(mut c)
+    if c.mode == "instrument" && has_stereo_return(jget(c.mode_fn, "body")) {
+        c.stereo_voice = true
+    }
+    check_call_graph(mut c)?
+    check_work_bound(mut c)?
+    compute_layout(mut c)?
+    validate_bodies(mut c)?
+    validate_entry_returns(c)?
+    describe_value(c)
+}
+
+priv fn describe_value(c: Checker) -> std.json.Value {
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: true })
+    o.push("kind", std.json.Value.Str { value: c.mode.clone() })
+    o.push("stereoVoice", std.json.Value.Bool { value: c.stereo_voice })
+    o.push("polyphony", std.json.Value.from_u64(c.polyphony))
+    let params: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..c.params.len() {
+        let p = c.params[i].clone()
+        let po = std.json.object()
+        po.push("name", std.json.Value.Str { value: p.name.clone() })
+        po.push("min", jnum_out(p.min))
+        po.push("max", jnum_out(p.max))
+        po.push("default", jnum_out(p.default))
+        po.push("unit", std.json.Value.Str { value: p.unit.clone() })
+        params.push(po.finish())
+    }
+    o.push("params", std.json.Value.List { items: params })
+    let state_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..c.state.len() {
+        state_list.push(std.json.Value.Str { value: c.state[i].name.clone() })
+    }
+    o.push("state", std.json.Value.List { items: state_list })
+    let arrays = std.json.object()
+    for i in 0..c.arrays.len() {
+        let a = c.arrays[i].clone()
+        arrays.push(a.name.clone(), std.json.Value.from_u64(a.length))
+    }
+    o.push("stateArrays", arrays.finish())
+    let delays = std.json.object()
+    for i in 0..c.delays.len() {
+        let d = c.delays[i].clone()
+        delays.push(d.name.clone(), std.json.Value.from_u64(d.max))
+    }
+    o.push("delays", delays.finish())
+    if c.tables.len() > 0 {
+        let tables: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..c.tables.len() {
+            let t = c.tables[i].clone()
+            let to = std.json.object()
+            to.push("name", std.json.Value.Str { value: t.name.clone() })
+            to.push("kind", std.json.Value.Str { value: t.kind.clone() })
+            if t.ref.len() > 0 {
+                to.push("ref", std.json.Value.Str { value: t.ref.clone() })
+            }
+            to.push("frames", std.json.Value.from_u64(t.frames))
+            if t.resolved {
+                to.push("length", std.json.Value.from_u64(t.length))
+            }
+            tables.push(to.finish())
+        }
+        o.push("tables", std.json.Value.List { items: tables })
+    }
+    let usage: f64 = c.per_frame_ops.to_f64() / MAX_SAMPLE_OPS.to_f64()
+    let warning: str = ""
+    if usage >= 0.8 {
+        let tenths: u64 = (usage * 1000.0).round().to_u64()
+        let whole: u64 = tenths / 10
+        let frac: u64 = tenths % 10
+        warning = "perFrameOps ${c.per_frame_ops} uses ${whole}.${frac}% of the ${MAX_SAMPLE_OPS} ops/sample limit"
+    }
+    if c.spawn_ops > 0 && c.per_frame_ops + c.spawn_ops > MAX_SAMPLE_OPS {
+        let w2 = "spawnOps ${c.spawn_ops} can exceed the ${MAX_SAMPLE_OPS} ops/sample limit in short chunks (few frames with note events)"
+        if warning.len() > 0 { warning.push("; ") }
+        warning.push(w2)
+    }
+    let work = std.json.object()
+    work.push("perFrameOps", std.json.Value.from_u64(c.per_frame_ops))
+    work.push("spawnOps", std.json.Value.from_u64(c.spawn_ops))
+    work.push("limit", std.json.Value.from_u64(MAX_SAMPLE_OPS))
+    work.push("usage", jnum_out(usage))
+    if warning.len() > 0 {
+        work.push("warning", std.json.Value.Str { value: warning.clone() })
+    }
+    o.push("work", work.finish())
+    o.push("memoryBytes", std.json.Value.from_u64(c.memory_bytes))
+    o.finish()
+}
