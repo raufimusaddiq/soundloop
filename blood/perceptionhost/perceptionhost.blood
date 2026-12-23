@@ -281,37 +281,52 @@ priv fn asset_digest(score: std.json.Value, id: str) -> Result<str, str> {
     .Err("MISSING: Missing audio asset ${id}")
 }
 
-priv fn render_inputs(dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
-    let seen: Set<str> = Set.new()
-    let tracks = score.get("tracks") ?? .Null
-    let remaining: u64 = 134_217_728
-    let assets = std.json.object()
-    for i in 0..tracks.len() {
-        let clips = ((tracks.at(i) ?? .Null).get("audioClips") ?? .Null)
-        if !clips.is_array() { continue }
-        for j in 0..clips.len() {
-            let id = (((clips.at(j) ?? .Null).get("asset") ?? .Null).as_str()) ?? ""
-            let hash = asset_digest(score, id)?
-            if seen.contains(hash) { continue }
-            let bytes = libraries.read_asset(dir, hash, remaining)?
-            remaining -= bytes.len()
-            let _ = seen.insert(hash.clone())
-            assets.push(hash, sv(std.enc.base64_str(bytes.view_of(), .Standard)))
-        }
-    }
+pub fn layer_assets(dir: str, score: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
     let out = std.json.object()
-    if seen.len() > 0 { out.push("assets", assets.finish()) }
-    .Ok(out.finish())
+    let assets = score.get("assets") ?? .Null
+    if !assets.is_array() { return out.finish() }
+    for i in 0..assets.len() {
+        let asset = assets.at(i) ?? .Null
+        let hash = (asset.get("hash") ?? .Null).as_str() ?? ""
+        let single = std.json.object()
+        let one: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        one.push(asset)
+        single.push("assets", .List { items: one })
+        let info = match renderinputs.asset_info(dir, single.finish()) {
+            .Ok(found) => ((found.get("assets") ?? .Null).get(hash)) ?? .Null,
+            .Err(_) => std.json.Value.Null,
+        }
+        if !info.is_object() { continue }
+        let entry = std.json.object()
+        entry.push("frames", info.get("frames") ?? .Null)
+        entry.push("sampleRate", info.get("rate") ?? .Null)
+        out.push(hash, entry.finish())
+    }
+    out.finish()
 }
 
-priv fn render_window(dir: str, score: std.json.Value, tap: str, from: Option<u64>, until: Option<u64>) -> Result<wav.Audio, str> needs { std.sys.Fs } {
+priv fn plan_args(args: std.json.Value, inputs: std.json.Value) -> std.json.Value {
+    let options = std.json.object()
+    for key in ["sampleRate", "tap", "fromFrame", "untilFrame", "maxSeconds"] {
+        if args.get_view(key).is_some() { options.push(key, (args.get(key) ?? .Null)) }
+    }
+    let assets = (inputs.get("assets") ?? .Null)
+    if !assets.is_null() { options.push("assets", assets) }
+    let samples = (inputs.get("samples") ?? .Null)
+    if !samples.is_null() { options.push("samples", samples) }
+    let ir = (inputs.get("ir") ?? .Null)
+    if !ir.is_null() { options.push("ir", ir) }
+    options.finish()
+}
+
+priv fn render_window(home: str, dir: str, score: std.json.Value, tap: str, from: Option<u64>, until: Option<u64>) -> Result<wav.Audio, str> needs { std.sys.Fs } {
     let opts = std.json.object()
     opts.push("sampleRate", uv(SAMPLE_RATE))
     opts.push("tap", sv(tap))
     match from { .Some(v) => opts.push("fromFrame", uv(v)), .None => {} }
     match until { .Some(v) => opts.push("untilFrame", uv(v)), .None => {} }
-    let plan = planner.plan(score, opts.finish())?
-    let inputs = render_inputs(dir, score)?
+    let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
+    let plan = planner.plan(score, plan_args(opts.finish(), inputs))?
     renderer.render(score, plan, inputs)
 }
 
@@ -705,7 +720,7 @@ priv fn eval_impact_rule(rule: str, gap_ms: f64, bars: Windows, downbeat: Window
     .Ok(result)
 }
 
-priv fn impact_result(score: std.json.Value, audio: wav.Audio, revision: str, audio_id: str, args: std.json.Value) -> Result<std.json.Value, str> {
+pub fn impact_result(score: std.json.Value, audio: wav.Audio, revision: str, audio_id: str, args: std.json.Value) -> Result<std.json.Value, str> {
     let sr: u64 = audio.rate
     let audio_start_bar = match int_opt(args, "audioStartBar")? { .Some(v) => v, .None => 1i64 }
     let origin = match bar_range(score, sr, audio_start_bar, audio_start_bar + 1, 0) {
@@ -1094,7 +1109,7 @@ priv fn harmonic_hz_at(c: HarmonicCandidate, sr: u64, tm: timing.Timing, frame_s
     c.hz * std.f64.pow(2.0, (c.bend_from + t * (c.bend_to - c.bend_from)) / 1200.0)
 }
 
-priv fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio) -> Result<std.json.Value, str> {
+pub fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio) -> Result<std.json.Value, str> {
     let sr = audio.rate
     let tm = timing.parse(score)?
     let expanded = expand_score(score)?
@@ -1213,8 +1228,8 @@ priv fn harmonic_profile(score: std.json.Value, track_id: str, audio: wav.Audio)
     .Ok(o.finish())
 }
 
-priv fn track_fingerprint(dir: str, score: std.json.Value, id: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
-    let audio = render_window(dir, score, id, .None, .None)?
+priv fn track_fingerprint(home: str, dir: str, score: std.json.Value, id: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let audio = render_window(home, dir, score, id, .None, .None)?
     timbre.fingerprint(audio, .Null)
 }
 
@@ -1246,7 +1261,7 @@ priv fn timbre_result(home: str, args: std.json.Value) -> Result<std.json.Value,
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..ids.len() {
         let id = ids[i]
-        let audio = render_window(dir, score, id, .None, .None)?
+        let audio = render_window(home, dir, score, id, .None, .None)?
         let fp = timbre.fingerprint(audio, .Null)?
         let cues = hearing.hearing(audio)?
         let harmonics: std.json.Value = if track_frozen(score, id) { .Null } else { harmonic_profile(score, id, audio)? }
@@ -1270,7 +1285,7 @@ priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value
     let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let all = track_ids(score)
     for i in 0..all.len() {
-        let fp = track_fingerprint(dir, score, all[i])?
+        let fp = track_fingerprint(home, dir, score, all[i])?
         let row = std.json.object()
         row.push("id", sv(all[i]))
         row.push("fingerprint", fp)
@@ -1288,7 +1303,7 @@ priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value
             let other_dir = session_dir(home, sid)?
             let other_ids = track_ids(other_score)
             for k in 0..other_ids.len() {
-                let fp = track_fingerprint(other_dir, other_score, other_ids[k])?
+                let fp = track_fingerprint(home, other_dir, other_score, other_ids[k])?
                 let row = std.json.object()
                 row.push("id", sv("${sid}:${other_ids[k]}"))
                 row.push("fingerprint", fp)
@@ -1422,7 +1437,7 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
     }
     let taps: Vec<wav.Audio> = Vec.with_capacity(ids.len())
     for i in 0..ids.len() {
-        let audio = render_window(dir, score, ids[i], .Some(from_frame.to_u64()), .Some(until_frame.to_u64()))?
+        let audio = render_window(home, dir, score, ids[i], .Some(from_frame.to_u64()), .Some(until_frame.to_u64()))?
         taps.push(audio)
     }
     let report = hearing.masking(taps, ids)?
@@ -1986,7 +2001,7 @@ pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value
         match open_session(home, args) {
             .Ok(session) => {
                 let (score, revision, dir) = session
-                match structure.layers(score, args) {
+                match structure.layers_with(score, args, layer_assets(dir, score)) {
                     .Ok(v) => {
                         match progress.record(dir, revision, .None, "layers", bv(true)) {
                             .Ok(_) => .Ok(merge_revision(revision, v)),

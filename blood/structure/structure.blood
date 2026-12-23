@@ -247,7 +247,55 @@ priv fn warp_mode_of(name: str) -> clips.WarpMode {
     clips.WarpMode.None
 }
 
-priv fn clip_window(raw: std.json.Value, tm: timing.Timing) -> (i64, i64, bool) {
+priv fn parse_asset_info(v: std.json.Value) -> Option<clips.AudioSourceInfo> {
+    let frames = match json_int(fld(v, "frames")) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let rate = match json_int(fld(v, "sampleRate")) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    .Some(clips.AudioSourceInfo { frames: frames, rate: rate })
+}
+
+priv fn asset_entry(assets: std.json.Value, key: str) -> Option<clips.AudioSourceInfo> {
+    if key.len() == 0 || !assets.is_object() {
+        return .None
+    }
+    match assets.get_view(key) {
+        .Some(v) => parse_asset_info(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn asset_info(score: std.json.Value, assets: std.json.Value, asset: str) -> Option<clips.AudioSourceInfo> {
+    match asset_entry(assets, asset) {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    let rows = fld(score, "assets")
+    if rows.is_array() {
+        for i in 0..rows.len() {
+            let row = rows.at(i) ?? .Null
+            let id = str_fld(row, "id", "")
+            let hash = str_fld(row, "hash", "")
+            if id == asset || hash == asset {
+                match asset_entry(assets, id) {
+                    .Some(v) => return .Some(v),
+                    .None => {},
+                }
+                match asset_entry(assets, hash) {
+                    .Some(v) => return .Some(v),
+                    .None => {},
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn clip_window(raw: std.json.Value, tm: timing.Timing, info: Option<clips.AudioSourceInfo>) -> (i64, i64, bool) {
     let anchor_raw = fld(raw, "anchor")
     let anchor_tick: Option<i64> = opt_int_fld(anchor_raw, "tick")
     let anchor_frame: Option<i64> = opt_int_fld(anchor_raw, "frame")
@@ -290,7 +338,7 @@ priv fn clip_window(raw: std.json.Value, tm: timing.Timing) -> (i64, i64, bool) 
         }
     }
     if ok_range {
-        let span = clips.clip_span(clip, RATE.to_i64(), .None, |tick: i64| -> i64 { tick_to_frame(tm, tick) }, |frame: i64| -> i64 { frame_to_tick(tm, frame) })
+        let span = clips.clip_span(clip, RATE.to_i64(), info, |tick: i64| -> i64 { tick_to_frame(tm, tick) }, |frame: i64| -> i64 { frame_to_tick(tm, frame) })
         match span {
             .Ok(sp) => {
                 let on = frame_to_tick(tm, sp.start_frame)
@@ -447,6 +495,53 @@ priv fn find_device(score: std.json.Value, track_id: str) -> Option<std.json.Val
     first_device(score, track_id)
 }
 
+priv fn patch_name_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+priv fn patch_name_ok(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !patch_name_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dsl_source_of(dev: std.json.Value) -> Option<str> {
+    if dev.get_view("patch").is_some() {
+        match opt_str_fld(dev, "patch") {
+            .Some(name) => match catalog.patch_source(name) {
+                .Some(src) => return .Some(src),
+                .None => return opt_str_fld(dev, "source"),
+            },
+            .None => return opt_str_fld(dev, "source"),
+        }
+    }
+    match opt_str_fld(dev, "source") {
+        .Some(src) => {
+            if src.starts_with("patch:") {
+                let rest: str = if src.len() >= 6u64 { src[6u64..src.len()].clone() } else { "" }
+                match catalog.patch_source(rest) {
+                    .Some(patched) => return .Some(patched),
+                    .None => return .Some(src),
+                }
+            }
+            if patch_name_ok(src) {
+                match catalog.patch_source(src) {
+                    .Some(patched) => return .Some(patched),
+                    .None => return .Some(src),
+                }
+            }
+            .Some(src)
+        },
+        .None => .None,
+    }
+}
+
 priv fn first_insert_of(score: std.json.Value, track_id: str) -> (Option<str>, std.json.Value) {
     match find_device(score, track_id) {
         .Some(d) => {
@@ -492,6 +587,10 @@ pub fn bar_range(tm: timing.Timing, from_bar: i64, until_bar: i64, origin: i64) 
 }
 
 pub fn layers(score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    layers_with(score, args, .Null)
+}
+
+pub fn layers_with(score: std.json.Value, args: std.json.Value, assets: std.json.Value) -> Result<std.json.Value, str> {
     let tm = parse_score(score)?
     let from_raw = arg_int_opt(args, "fromBar")?
     let until_raw = arg_int_opt(args, "untilBar")?
@@ -612,7 +711,8 @@ pub fn layers(score: std.json.Value, args: std.json.Value) -> Result<std.json.Va
                 if bool_fld(c, "muted", false) {
                     continue
                 }
-                let (on, off, known) = clip_window(c, tm)
+                let info = asset_info(score, assets, str_fld(c, "asset", ""))
+                let (on, off, known) = clip_window(c, tm, info)
                 if on < end && off > start {
                     audio.push(AudioSpan { asset: str_fld(c, "asset", ""), on: on, off: off, known: known })
                 }
@@ -721,7 +821,7 @@ pub fn layers(score: std.json.Value, args: std.json.Value) -> Result<std.json.Va
                         }
                     }
                 } else if ty == "dsl" {
-                    match opt_str_fld(dev, "source") {
+                    match dsl_source_of(dev) {
                         .Some(sv) => source = .Some(sv),
                         .None => {},
                     }

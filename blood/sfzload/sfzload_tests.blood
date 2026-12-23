@@ -64,3 +64,95 @@ test "native-sfz-instrument-applies-region-filter" {
     assert signal.first_invalid(block).is_none()
     assert block.left[3] > 0.0 && block.left[3] < 0.01
 }
+
+priv fn generated_fixture() -> std.json.Value needs { std.sys.Fs } {
+    std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/sfz_generated.json") ?? "") ?? .Null
+}
+
+priv fn fixture_at(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn fixture_index(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+test "native-sfzload-generated-names-fixture" {
+    provide { std.sys.SystemFs } {
+        let data = generated_fixture()
+        let known = fixture_at(data, "known")
+        let unknown = fixture_at(data, "unknown")
+        assert known.len() > 0u64
+        assert unknown.len() > 0u64
+        for i in 0..known.len() {
+            let name = fixture_index(known, i).as_str() ?? ""
+            assert is_generated_sample(name)
+        }
+        for i in 0..unknown.len() {
+            let name = fixture_index(unknown, i).as_str() ?? ""
+            assert !is_generated_sample(name)
+        }
+    }
+}
+
+test "native-sfzload-generated-sample-data-matches-legacy" {
+    provide { std.sys.SystemFs } {
+        let data = generated_fixture()
+        let samples = fixture_at(data, "samples")
+        let count: u64 = match samples {
+            .Object { keys, values: _ } => keys.len(),
+            _ => 0u64,
+        }
+        assert count > 0u64
+        for ki in 0..count {
+            let name: str = match samples {
+                .Object { keys, values: _ } => keys.get(ki).clone(),
+                _ => "",
+            }
+            let expected: std.json.Value = match samples {
+                .Object { keys: _, values } => values.get(ki).clone(),
+                _ => .Null,
+            }
+            let audio = match generated_audio(name) {
+                .Ok(a) => a,
+                .Err(reason) => {
+                    std.test.fail_msg(reason)
+                    wav.Audio { rate: 0u64, channels: Vec.new<Vec<f32>>() }
+                },
+            }
+            assert audio.rate == (fixture_at(expected, "rate").as_u64() ?? 0u64)
+            assert audio.channels.len() == (fixture_at(expected, "channels").as_u64() ?? 0u64)
+            assert audio.channels[0].len() == (fixture_at(expected, "frames").as_u64() ?? 0u64)
+            let expected_samples = fixture_at(expected, "samples")
+            for ci in 0..audio.channels.len() {
+                let list = fixture_index(expected_samples, ci)
+                for si in 0..list.len() {
+                    let row = fixture_index(list, si)
+                    let index = fixture_at(row, "index").as_u64() ?? 0u64
+                    let want = fixture_at(row, "value").as_f64() ?? 0.0
+                    let got = audio.channels[ci][index].to_f64()
+                    assert std.f64.abs(got - want) <= 1e-6
+                }
+            }
+        }
+    }
+}
+
+test "native-sfzload-loads-generated-sample-without-files" {
+    let device = fixture()
+    let files: Map<str, Vec<u8>> = Map.new()
+    let source = "<region> sample=gen/key_60_soft.wav key=60 ampeg_attack=0 ampeg_release=0"
+    if load_bytes(mut device, source, files, 48000) is .Err(reason) { std.test.fail_msg(reason) }
+    let active = strike(mut device, 60)
+    assert signal.first_invalid(active).is_none()
+    let unknown = match load_bytes(mut device, "<region> sample=gen/unknown.wav key=60", Map.new<str, Vec<u8>>(), 48000) {
+        .Err(reason) => reason,
+        .Ok(_) => "",
+    }
+    assert unknown == "sfzload: unknown generated sample gen/unknown.wav"
+    let device2 = fixture()
+    let empty = std.json.object().finish()
+    if load(mut device2, source, empty, 48000) is .Err(reason) { std.test.fail_msg(reason) }
+    let loaded = strike(mut device2, 60)
+    assert signal.first_invalid(loaded).is_none()
+}

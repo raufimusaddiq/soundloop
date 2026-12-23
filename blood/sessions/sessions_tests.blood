@@ -80,3 +80,28 @@ test "native-sessions-generated-asset-and-verified-sfz-mapping" {
         assert must(store.head(home, session)) == next
     }
 }
+
+test "native-sessions-sfz-import-generated-samples" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let initial = success(call(home, "create", std.json.object().finish()))
+        let session = field(initial, "session")
+        let base = field(initial, "revision")
+        let source = "<region> sample=gen/key_60_soft.wav key=60\n<region> sample=gen/strings_60_mid.wav key=62"
+        let request = std.json.Value.parse("{\"session\":\"$session\",\"base\":\"$base\",\"requestId\":\"gen\",\"sfz\":${std.json.encode(source)}}")?
+        let result = success(call(home, "sfz.import", request))
+        let asset = field(result, "asset")
+        assert asset == identity.digest(source)
+        assert result.get("regions")?.as_u64() == .Some(2u64)
+        assert std.sys.Fs.read_text("$home/sessions/$session/assets/$asset")? == source
+        let next = field(result, "revision")
+        let bad = std.json.Value.parse("{\"session\":\"$session\",\"base\":\"$next\",\"requestId\":\"bad\",\"sfz\":\"<region> sample=gen/unknown.wav key=60\"}")?
+        match call(home, "sfz.import", bad) {
+            .Err(e) => assert e.encode().contains("unknown generated sample"),
+            .Ok(_) => assert false,
+        }
+        assert must(store.head(home, session)) == next
+    }
+}

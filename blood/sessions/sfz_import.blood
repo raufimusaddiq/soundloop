@@ -1,7 +1,7 @@
 namespace sessions
 
 priv fn resolve_sample(assets: std.json.Value, name: str) -> Option<str> {
-    if name.starts_with("gen/") || !assets.is_array() { return .None }
+    if !assets.is_array() { return .None }
     let lower = std.text.lower(name)
     let suffix: u64 = if lower.ends_with(".wav") { 4 } else if lower.ends_with(".flac") { 5 } else { 0 }
     for n in 0..2 {
@@ -27,6 +27,8 @@ priv fn mapping_files(dir: str, source: str, score: std.json.Value) -> Result<sf
     for zone in parsed.regions {
         let name = zone.sample
         if files.contains(name) { continue }
+        if sfzload.is_generated_sample(name) { continue }
+        if name.starts_with("gen/") { return .Err("SFZ: unknown generated sample ${name}") }
         let .Some(id) = resolve_sample(assets, name) else { return .Err("SFZ: missing sample $name") }
         let file = libraries.read_asset(dir, id, remaining)?
         remaining -= file.len()
