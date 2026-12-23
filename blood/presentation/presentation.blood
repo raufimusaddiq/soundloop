@@ -4,31 +4,15 @@ priv fn text(item: std.json.Value, key: str) -> str {
     (item.get(key) ?? .Null).as_str() ?? ""
 }
 
-priv fn section_options(score: std.json.Value, rate: u64, frames: u64) -> Result<std.json.Value, str> {
+priv fn section_bars(score: std.json.Value) -> Option<std.json.Value> {
     let sections = score.get("sections") ?? .Null
-    if !sections.is_array() || sections.len() == 0 { return .Ok(.Null) }
-    let grid = timing.parse(score)?
-    let labels: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if !sections.is_array() || sections.len() == 0 { return .None }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..sections.len() {
         let section = sections.at(i) ?? .Null
-        let from = (section.get("startBar") ?? .Null).as_u64() ?? 0
-        let begin = timing.bar_to_frame(grid, from, rate)?
-        if begin >= frames { continue }
-        let next = sections.at(i + 1) ?? .Null
-        let until = (section.get("endBar") ?? .Null).as_u64() ?? ((next.get("startBar") ?? .Null).as_u64() ?? 0)
-        let end = if until == 0 { frames } else { std.num.min(frames, timing.bar_to_frame(grid, until, rate)?) }
-        if end <= begin { continue }
-        let item = std.json.object()
-        item.push("fromBar", std.json.Value.from_u64(from))
-        item.push("fromMs", std.json.Value.from_f64(begin.to_f64() * 1000.0 / rate.to_f64()))
-        item.push("toMs", std.json.Value.from_f64(end.to_f64() * 1000.0 / rate.to_f64()))
-        let name = text(section, "role")
-        if !name.is_empty() { item.push("label", .Str { value: name }) }
-        labels.push(item.finish())
+        items.push(section.get("startBar") ?? .Null)
     }
-    let opts = std.json.object()
-    opts.push("sections", .List { items: labels })
-    .Ok(opts.finish())
+    .Some(.List { items: items })
 }
 
 pub fn sheet(home: str, args: std.json.Value, mut attachment: Vec<u8>) -> Result<std.json.Value, str> needs { std.sys.Fs } {
@@ -43,9 +27,11 @@ pub fn sheet(home: str, args: std.json.Value, mut attachment: Vec<u8>) -> Result
         return .Err("Review requires nonempty mono or stereo audio")
     }
     let score = store.read(home, session, revision)?
-    let opts = section_options(score, audio.rate, audio.channels[0].len())?
-    let report = visual.report(audio, opts)?
-    let (svg, png) = visual.sheet(audio, opts)?
+    let grid = perceptionhost.fingerprint_bars(score, audio, section_bars(score))?
+    let options = std.json.object()
+    options.push("sections", grid.get("sections") ?? .Null)
+    let opts = options.finish()
+    let (report, svg, png) = visual.report_and_sheet(audio, opts)?
     let vector = libraries.publish(dir, svg, "svg")?
     let image = libraries.publish(dir, png.view_of(), "png")?
     let marker = std.json.object()

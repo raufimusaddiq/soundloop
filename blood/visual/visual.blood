@@ -549,7 +549,7 @@ priv fn panel_sections(from: f64, to: f64, secs: [SectionBand], log: bool) -> st
         let x: f64 = xf(from, to, s.start)
         let w: f64 = std.f64.max(0.0, xf(from, to, s.end) - x)
         let op: f64 = 0.15 + 0.6 * (s.energy / denom)
-        out.push("<rect x=\"${fixed(x, 1u64)}\" y=\"${fixed(PLOT_Y, 1u64)}\" width=\"${fixed(w, 1u64)}\" height=\"${fixed(PLOT_H, 1u64)}\" fill=\"#4a7\" opacity=\"${fixed(op, 2u64)}\"/>")
+        out.push("<rect x=\"${fixed(x, 1u64)}\" y=\"${jnum(PLOT_Y)}\" width=\"${fixed(w, 1u64)}\" height=\"${jnum(PLOT_H)}\" fill=\"#4a7\" opacity=\"${fixed(op, 2u64)}\"/>")
         if log {
             if w > s.label.len().to_f64() * 6.0 + 3.0 {
                 out.push(svg_label(x + 2.0, PLOT_Y + 4.0, s.label, "#253647"))
@@ -961,19 +961,10 @@ priv fn section_json(s: SectionBand, rate: f64) -> std.json.Value {
     o.finish()
 }
 
-pub fn report(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
-    if !(args is .Null) && !(args is .Object { .. }) {
-        return .Err("args: expected an object")
-    }
-    let rate: f64 = check_audio(audio, "Report")?
-    let frames: u64 = audio.channels[0].len()
-    let stereo: bool = audio.channels.len() == 2u64
-    let env: Envelope = envelope(audio, stereo)
-    let spec: LogSpectrum = log_spectrum(audio)?
-    let sections: Vec<SectionBand> = parse_sections(args, rate)?
+priv fn report_from(env: Envelope, spec: LogSpectrum, sections: [SectionBand], frames: u64, rate: f64, sample_rate: u64) -> std.json.Value {
     let waveform: std.json.ObjectBuilder = std.json.object()
     waveform.push("frames", jval_u(frames))
-    waveform.push("sampleRate", jval_u(audio.rate))
+    waveform.push("sampleRate", jval_u(sample_rate))
     waveform.push("unit", jval_s("linear amplitude"))
     waveform.push("binMs", jval_f(env.binMs))
     waveform.push("peaks", jval_list(env.peaks))
@@ -986,10 +977,28 @@ pub fn report(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, 
     out.push("waveform", waveform.finish())
     out.push("spectrogram", log_axis_json(spec, frames, rate))
     out.push("sections", .List { items: section_list })
-    .Ok(out.finish())
+    out.finish()
+}
+
+pub fn report(audio: wav.Audio, args: std.json.Value) -> Result<std.json.Value, str> {
+    if !(args is .Null) && !(args is .Object { .. }) {
+        return .Err("args: expected an object")
+    }
+    let rate: f64 = check_audio(audio, "Report")?
+    let frames: u64 = audio.channels[0].len()
+    let stereo: bool = audio.channels.len() == 2u64
+    let env: Envelope = envelope(audio, stereo)
+    let spec: LogSpectrum = log_spectrum(audio)?
+    let sections: Vec<SectionBand> = parse_sections(args, rate)?
+    .Ok(report_from(env, spec, sections, frames, rate, audio.rate))
 }
 
 pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), str> {
+    let (_, svg, png) = report_and_sheet(audio, args)?
+    .Ok((svg, png))
+}
+
+pub fn report_and_sheet(audio: wav.Audio, args: std.json.Value) -> Result<(std.json.Value, str, Vec<u8>), str> {
     if !(args is .Null) && !(args is .Object { .. }) {
         return .Err("args: expected an object")
     }
@@ -1011,6 +1020,7 @@ pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), s
     }
     let sections: Vec<SectionBand> = parse_sections(args, rate)?
     let notes: Vec<ScoreNote> = parse_notes(args)?
+    let report: std.json.Value = report_from(env, spec, sections, frames, rate, audio.rate)
     let data: ContactSheetData = ContactSheetData {
         title: .Some(title),
         from: 0.0,
@@ -1023,5 +1033,5 @@ pub fn sheet(audio: wav.Audio, args: std.json.Value) -> Result<(str, Vec<u8>), s
     }
     let svg: str = contact_sheet(data)?
     let png: Vec<u8> = image.renderSvg(svg)?
-    .Ok((svg, png))
+    .Ok((report, svg, png))
 }
