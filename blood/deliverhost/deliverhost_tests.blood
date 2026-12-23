@@ -134,6 +134,31 @@ priv fn compare_value(actual: std.json.Value, expected: std.json.Value, path: st
     }
 }
 
+priv fn assert_multisampler_position(result: std.json.Value) needs { std.test.Asserts } {
+    match result {
+        .Object { keys, .. } => {
+            let i_integrity: i64 = -1
+            let i_ms: i64 = -1
+            let i_warn: i64 = -1
+            for i in 0..keys.len() {
+                let k: str = keys.get(i)
+                if k == "integrity" { i_integrity = i.to_i64() }
+                if k == "multisampler" { i_ms = i.to_i64() }
+                if k == "warnings" { i_warn = i.to_i64() }
+            }
+            assert i_integrity >= 0 && i_ms == i_integrity + 1 && i_warn == i_ms + 1
+        }
+        _ => std.test.fail_msg("probe result is not an object"),
+    }
+}
+
+priv fn compare_multisampler(result: std.json.Value, expected: std.json.Value, path: str) needs { std.test.Asserts } {
+    let ms: std.json.Value = result.get("multisampler") ?? .Null
+    if ms is .Null { std.test.fail_msg("probe omitted the multisampler report at ${path}") }
+    compare_value(ms, expected, path)
+    assert_multisampler_position(result)
+}
+
 priv fn max_diff(a: wav.Audio, b: wav.Audio) -> f64 {
     let maxd: f64 = 0.0
     let nch: u64 = std.num.min<u64>(a.channels.len(), b.channels.len())
@@ -517,6 +542,87 @@ test "native-deliverhost-film-stem-audio-matches-oracle" {
     }
 }
 
+test "native-deliverhost-probe-sampler-preset-keys-six-notes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let score: std.json.Value = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let _ = create_score(home, score)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"seconds\":2,\"chain\":[{\"id\":\"keys\",\"type\":\"stock.multisampler\",\"preset\":\"stock.keys\",\"params\":{}}],\"notes\":[{\"id\":\"n1\",\"at\":0,\"pitch\":36,\"velocity\":20,\"duration\":240},{\"id\":\"n2\",\"at\":240,\"pitch\":48,\"velocity\":60,\"duration\":360},{\"id\":\"n3\",\"at\":600,\"pitch\":60,\"velocity\":100,\"duration\":480},{\"id\":\"n4\",\"at\":1080,\"pitch\":72,\"velocity\":127,\"duration\":300},{\"id\":\"n5\",\"at\":1440,\"pitch\":84,\"velocity\":50,\"duration\":240},{\"id\":\"n6\",\"at\":1800,\"pitch\":96,\"velocity\":90,\"duration\":360}]}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
+        compare_multisampler(result, fx.get("probeSamplerKeys") ?? .Null, "probeSamplerKeys")
+    }
+}
+
+test "native-deliverhost-probe-sampler-keyswitch-articulation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let score: std.json.Value = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let _ = create_score(home, score)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"seconds\":2,\"chain\":[{\"id\":\"keyswitch\",\"type\":\"stock.multisampler\",\"preset\":\"stock.keys\",\"params\":{}}],\"notes\":[{\"id\":\"ks\",\"at\":0,\"pitch\":25,\"velocity\":100,\"duration\":120},{\"id\":\"st\",\"at\":240,\"pitch\":60,\"velocity\":100,\"duration\":240},{\"id\":\"sus\",\"at\":720,\"pitch\":64,\"velocity\":80,\"duration\":240,\"articulation\":\"sustain\"},{\"id\":\"rel\",\"at\":1200,\"pitch\":67,\"velocity\":20,\"duration\":240}]}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
+        compare_multisampler(result, fx.get("probeSamplerKeyswitch") ?? .Null, "probeSamplerKeyswitch")
+    }
+}
+
+test "native-deliverhost-probe-sampler-inline-round-robin-release" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let score: std.json.Value = std.json.Value.parse("{\"version\":1,\"bpm\":100,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let _ = create_score(home, score)
+        let rr: str = "<region> sample=gen/key_60_hard.wav lokey=60 hikey=60 lovel=1 hivel=127 seq_length=2 seq_position=1 <region> sample=gen/key_60_mid.wav lokey=60 hikey=60 lovel=1 hivel=127 seq_length=2 seq_position=2 <group> trigger=release rt_decay=6 volume=-14 <region> sample=gen/key_release.wav lokey=26 hikey=127 pitch_keycenter=60 pitch_keytrack=0 loop_mode=one_shot"
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"seconds\":2,\"chain\":[{\"id\":\"rr\",\"type\":\"stock.multisampler\",\"sfz\":\"${rr}\",\"params\":{}}],\"notes\":[{\"id\":\"a\",\"at\":0,\"pitch\":60,\"velocity\":100,\"duration\":240},{\"id\":\"b\",\"at\":240,\"pitch\":60,\"velocity\":100,\"duration\":360},{\"id\":\"c\",\"at\":720,\"pitch\":60,\"velocity\":100,\"duration\":480}]}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
+        compare_multisampler(result, fx.get("probeSamplerRoundRobin") ?? .Null, "probeSamplerRoundRobin")
+    }
+}
+
+test "native-deliverhost-probe-sampler-inline-unsupported-opcode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let score: std.json.Value = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let _ = create_score(home, score)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"seconds\":1,\"chain\":[{\"id\":\"bad\",\"type\":\"stock.multisampler\",\"sfz\":\"<region> sample=gen/key_60_soft.wav lokey=60 hikey=60 foo_bar=1\",\"params\":{}}],\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"velocity\":100,\"duration\":240}]}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
+        compare_multisampler(result, fx.get("probeSamplerOpcode") ?? .Null, "probeSamplerOpcode")
+    }
+}
+
+test "native-deliverhost-probe-sampler-sfz-asset" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let sfz_text: str = "<region> sample=gen/key_60_soft.wav lokey=48 hikey=72 lovel=1 hivel=60 <region> sample=gen/key_60_hard.wav lokey=48 hikey=72 lovel=61 hivel=127"
+        let hash: str = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(sfz_text).view_of()))
+        let score: std.json.Value = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"sfzmap\",\"hash\":\"${hash}\",\"meta\":{\"role\":\"sfz\"}}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}]}")?
+        let _ = create_score(home, score)
+        let dir: str = "${home}/sessions/test"
+        std.sys.Fs.make_dir_all("${dir}/assets")?
+        std.sys.Fs.write(std.path.join("${dir}/assets", hash), std.bytes.of_str(sfz_text))?
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"seconds\":2,\"chain\":[{\"id\":\"map\",\"type\":\"stock.multisampler\",\"asset\":\"sfzmap\",\"params\":{}}],\"notes\":[{\"id\":\"soft\",\"at\":0,\"pitch\":55,\"velocity\":50,\"duration\":240},{\"id\":\"hard\",\"at\":240,\"pitch\":67,\"velocity\":100,\"duration\":240}]}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
+        compare_multisampler(result, fx.get("probeSamplerAsset") ?? .Null, "probeSamplerAsset")
+    }
+}
+
 test "native-deliverhost-sampler-asset-cases" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
@@ -549,6 +655,48 @@ test "native-deliverhost-sampler-asset-cases" {
     }
 }
 
+test "native-deliverhost-film-sampler-fixture" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let smp: std.json.Value = fx.get("sampler") ?? .Null
+        let _ = create_score(home.clone(), smp.get("score") ?? .Null)
+        let dir: str = "${home}/sessions/test"
+        std.sys.Fs.make_dir_all("${dir}/assets")?
+        let asset_bytes = std.enc.base64_decode_vec(strf(smp, "assetWavB64"), std.enc.Base64.Standard)?
+        std.sys.Fs.write(std.path.join("${dir}/assets", strf(smp, "assetHash")), asset_bytes)?
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"tracks\":[\"lead\"]}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "film", args))
+        let expected: std.json.Value = fx.get("filmSampler") ?? .Null
+        let projection_keys: [str] = ["revision", "frames", "sampleRate", "next"]
+        let ap: std.json.ObjectBuilder = std.json.object()
+        for key in projection_keys { ap.push(key, result.get(key) ?? .Null) }
+        let ep: std.json.ObjectBuilder = std.json.object()
+        for key in projection_keys { ep.push(key, expected.get(key) ?? .Null) }
+        compare_value(ap.finish(), ep.finish(), "filmSampler")
+        let stem_keys: [str] = ["id", "tap", "role", "at", "sourceIn", "samples", "pictureFrames", "timecode"]
+        let stems: std.json.Value = result.get("stems") ?? .Null
+        let exp_stems: std.json.Value = expected.get("stems") ?? .Null
+        assert stems.len() == 1u64 && exp_stems.len() == 1u64
+        let s0: std.json.Value = stems.at(0) ?? .Null
+        let e0: std.json.Value = exp_stems.at(0) ?? .Null
+        let sp: std.json.ObjectBuilder = std.json.object()
+        for key in stem_keys { sp.push(key, s0.get(key) ?? .Null) }
+        let sep: std.json.ObjectBuilder = std.json.object()
+        for key in stem_keys { sep.push(key, e0.get(key) ?? .Null) }
+        compare_value(sp.finish(), sep.finish(), "filmSampler.stems[0]")
+        let files: std.json.Value = result.get("files") ?? .Null
+        assert files.len() == 1u64
+        assert ((result.get("size") ?? .Null).as_u64() ?? 0u64) > 0u64
+        let archive_id: str = strf(result, "id")
+        assert archive_id.len() == 64u64
+        let bytes = std.sys.Fs.read(std.path.join("${home}/sessions/test", strf(result, "name")))?
+        assert identity.digest(bytes.view_of()) == archive_id
+    }
+}
 test "native-deliverhost-film-without-tracks-exports-the-master" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?

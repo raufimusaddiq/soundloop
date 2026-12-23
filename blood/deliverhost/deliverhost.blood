@@ -434,6 +434,115 @@ priv fn device_kind(d: std.json.Value) -> str {
     }
 }
 
+priv fn multisampler_instrument_name(score: std.json.Value, dev: std.json.Value) -> str {
+    if value(dev, "pack").as_str() is .Some(p) { return p }
+    if value(dev, "asset").as_str() is .Some(a) {
+        let assets: Vec<std.json.Value> = items_of(value(score, "assets"))
+        for i in 0..assets.len() {
+            if text(assets[i], "id") == a || text(assets[i], "hash") == a { return text(assets[i], "id") }
+        }
+        return a
+    }
+    if value(dev, "sfz").as_str() is .Some(_) { return text(dev, "id") }
+    match value(dev, "preset").as_str() {
+        .Some(p) => p,
+        .None => "stock.keys",
+    }
+}
+
+priv fn multisampler_ordered_notes(notes: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = notes.clone()
+    for i in 1..out.len() {
+        let cur: std.json.Value = out[i].clone()
+        let cur_at: u64 = value(cur, "at").as_u64() ?? 0u64
+        let j: u64 = i
+        while j > 0u64 && (value(out[j - 1u64], "at").as_u64() ?? 0u64) > cur_at {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+    }
+    out
+}
+
+priv fn multisampler_report(home: str, dir: str, score: std.json.Value, temp_score: std.json.Value, devices: Vec<std.json.Value>, notes: Vec<std.json.Value>, bpm: f64) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let picked: Option<std.json.Value> = .None
+    for i in 0..devices.len() {
+        if text(devices[i], "type") == "stock.multisampler" {
+            picked = .Some(devices[i].clone())
+            break
+        }
+    }
+    let d: std.json.Value = match picked {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let sfz_text: str = renderinputs.sfz_source_text(home, dir, temp_score, d)?
+    let inst = match sfz.parse(sfz_text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("SFZ: ${e}"),
+    }
+    let region_count: u64 = inst.regions.len()
+    let warnings: Vec<str> = inst.warnings.clone()
+    let regions: Vec<sfz.Region> = inst.regions.clone()
+    let sec_per_tick: f64 = 60.0 / (bpm * 960.0)
+    let rate: f64 = 1.0 / sec_per_tick
+    let ordered: Vec<std.json.Value> = multisampler_ordered_notes(notes)
+    let plans: Vec<sfz.PlanNote> = Vec.with_capacity<sfz.PlanNote>(ordered.len())
+    let ids: Vec<str> = Vec.with_capacity<str>(ordered.len())
+    for i in 0..ordered.len() {
+        let n: std.json.Value = ordered[i].clone()
+        plans.push(sfz.PlanNote {
+            start: value(n, "at").as_u64() ?? 0u64,
+            dur: value(n, "duration").as_u64() ?? 0u64,
+            pitch: value(n, "pitch").as_u64() ?? 0u64,
+            velocity: value(n, "velocity").as_u64() ?? 0u64,
+            articulation: value(n, "articulation").as_str(),
+        })
+        ids.push(text(n, "id"))
+    }
+    let events: Vec<sfz.TriggerEvent> = sfz.replay_triggers_rate(regions, plans, rate)
+    let triggers_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for ei in 0..events.len() {
+        let e: sfz.TriggerEvent = events[ei].clone()
+        let tr: std.json.ObjectBuilder = std.json.object()
+        tr.push("note", .Str { value: ids[e.note].clone() })
+        tr.push("at", std.json.Value.from_u64(e.frame))
+        tr.push("on", .Bool { value: e.on })
+        tr.push("pitch", std.json.Value.from_u64(e.pitch))
+        tr.push("velocity", std.json.Value.from_u64(e.velocity))
+        match e.sw_last {
+            .Some(v) => tr.push("keyswitch", std.json.Value.from_u64(v)),
+            .None => tr.push("keyswitch", .Null),
+        }
+        let hits_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for hi in 0..e.hits.len() {
+            let h: sfz.Hit = e.hits[hi].clone()
+            let reg: sfz.Region = h.r#region
+            let ho: std.json.ObjectBuilder = std.json.object()
+            ho.push("sample", .Str { value: reg.sample.clone() })
+            let vr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            vr.push(std.json.Value.from_u64(reg.lovel))
+            vr.push(std.json.Value.from_u64(reg.hivel))
+            ho.push("velRange", .List { items: vr })
+            ho.push("seqPosition", std.json.Value.from_u64(reg.seq_position))
+            ho.push("seqLength", std.json.Value.from_u64(reg.seq_length))
+            ho.push("trigger", .Str { value: reg.trigger.as_str() })
+            ho.push("gain", num_value(round3(h.gain)))
+            hits_out.push(ho.finish())
+        }
+        tr.push("regions", .List { items: hits_out })
+        triggers_out.push(tr.finish())
+    }
+    let ms: std.json.ObjectBuilder = std.json.object()
+    ms.push("device", .Str { value: text(d, "id") })
+    ms.push("instrument", .Str { value: multisampler_instrument_name(score, d) })
+    ms.push("regions", std.json.Value.from_u64(region_count))
+    ms.push("unsupportedOpcodes", str_list(warnings))
+    ms.push("triggers", .List { items: triggers_out })
+    .Ok(.Some(ms.finish()))
+}
+
 priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let (session, revision, dir, score_head) = session_context(home, args)?
     let _ = session
@@ -587,9 +696,16 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     temp.push("tracks", .List { items: tracks })
     temp.push("devices", json_list(devices))
     temp.push("chains", .List { items: chains })
+    if value(score_head, "assets").is_array() { temp.push("assets", value(score_head, "assets")) }
+    if args.get_view("packages").is_some() {
+        temp.push("packages", value(args, "packages"))
+    } else if value(score_head, "packages").is_array() {
+        temp.push("packages", value(score_head, "packages"))
+    }
     let temp_score: std.json.Value = temp.finish()
     score.validate(temp_score)?
     let inputs = renderinputs.collect(home, dir, temp_score, SAMPLE_RATE)?
+    let multisampler_opt: Option<std.json.Value> = multisampler_report(home, dir, score_head, temp_score, devices, note_items, bpm)?
     let until: u64 = std.f64.floor(seconds * SAMPLE_RATE.to_f64()).to_u64()
     let audio: wav.Audio = render_window(temp_score, inputs, 0, until, "master")?
     let info: std.json.Value = analysis.inspect(audio)
@@ -657,6 +773,10 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     out.push("harmonics", harmonics)
     out.push("peaks", value(fp, "peaks"))
     out.push("integrity", sig)
+    match multisampler_opt {
+        .Some(ms) => out.push("multisampler", ms),
+        .None => {},
+    }
     out.push("warnings", str_list(warnings))
     out.push("measurements", .Str { value: "Before preview gain" })
     out.push("guide", .Str { value: "synthesis" })
