@@ -142,3 +142,84 @@ test "native-mcp-malformed-line-and-recovery" {
         }
     }
 }
+
+priv fn with_session(request: std.json.Value, session: std.json.Value) -> str {
+    let fields = std.json.object()
+    fields.push("session", session)
+    if request is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push(keys[i], values[i]) }
+    }
+    fields.finish().encode()
+}
+
+test "native-manifest-identity-and-rejected-writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/storage.json")?)?
+        let versions = fixture.get("versions")?
+        assert versions.len() == 6
+        let created = run(home, ["create", "return ${versions.at(0)?.get("request")?.encode()}"])?
+        let session = created.get("session")?
+        let id = session.as_str() ?? ""
+        assert !id.is_empty()
+        let manifest = std.path.join(home, "sessions/$id/project.json")
+        assert std.sys.Fs.read_text(manifest)? == (versions.at(0)?.get("manifest")?.as_str() ?? "")
+        for i in 1..versions.len() {
+            let row = versions.at(i)?
+            let op = row.get("op")?.as_str() ?? ""
+            let request = row.get("request")?
+            let args = if op == "snapshot" {
+                "{\"session\":${session.encode()},\"name\":${request.encode()}}"
+            } else { with_session(request, session) }
+            let result = run(home, [op, args])?
+            assert result.get("revision")? == row.get("revision")?
+            assert std.sys.Fs.read_text(manifest)? == (row.get("manifest")?.as_str() ?? "")
+        }
+        let before = std.sys.Fs.read_text(manifest)?
+        let rejected = fixture.get("rejected")?
+        assert rejected.len() == 10
+        for i in 0..rejected.len() {
+            let row = rejected.at(i)?
+            let args = with_session(row.get("input")?, session)
+            let out = command(home, ["edit", args], "")?
+            assert out.status == std.sys.Exit.Code { code: 1 }
+            assert out.stdout.is_empty()
+            let err = std.json.Value.parse(out.stderr)?
+            let name = row.get("name")?.as_str() ?? ""
+            let expected = if name == "badOrder" { "UNKNOWN_ARGUMENT" } else { row.get("error")?.get("code")?.as_str() ?? "" }
+            std.test.assert_eq(name, err.get("code")?.as_str() ?? "", expected)
+            assert std.sys.Fs.read_text(manifest)? == before
+        }
+    }
+}
+
+test "native-pinned-patch-identity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/storage.json")?)?
+        let base = fixture.get("versions")?.at(0)?.get("request")?.encode()
+        let pins = fixture.get("pin")?
+        assert pins.len() == 3
+        for i in 0..pins.len() {
+            let pin = pins.at(i)?
+            let device = pin.get("device")?.encode()
+            let created = run(home, ["create", "const s = $base; s.devices = [$device]; return s"])?
+            assert created.get("revision")? == pin.get("created")?
+            let initial = run(home, ["create", "return $base"])?
+            let session = initial.get("session")?.encode()
+            let rev = initial.get("revision")?.encode()
+            let request = "{\"session\":$session,\"base\":$rev,\"requestId\":\"pin\",\"replace\":[{\"kind\":\"device\",${device[1..device.len()]}]}"
+            let edited = run(home, ["edit", request])?
+            assert edited.get("revision")? == pin.get("edited")?
+            let result = run(home, ["read", "{\"session\":$session}"])?
+            let committed = result.get("score")?.get("devices")?.at(0)?
+            assert committed.get_view("patch").is_none()
+            let code = committed.get("source")?.as_str() ?? ""
+            assert std.enc.hex_32(std.crypto.sha256(code)) == (pin.get("sourceHash")?.as_str() ?? "")
+        }
+    }
+}
