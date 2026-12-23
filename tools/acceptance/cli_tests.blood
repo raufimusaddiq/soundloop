@@ -83,3 +83,62 @@ test "native-two-scores-survive-process-restart-edit-retry-and-restore" {
         }
     }
 }
+
+test "native-cli-transcripts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/boundaries.json")?)?
+        let query = cases.get("request")?.as_str() ?? ""
+        std.sys.write_text(std.path.join(home, "query.json"), query)?
+        let rows = cases.get("cli")?
+        assert rows.len() == 11
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let args = row.get("args")?
+            let argv: Vec<str> = []
+            for j in 0..args.len() { argv.push(args.at(j)?.as_str() ?? "") }
+            let out = if argv.contains("--stdin") { command(home, argv, query)? } else { command(home, argv, "")? }
+            let expected = row.get("exitCode")?.as_u64() ?? 255
+            let stdout = row.get("stdout")?.as_str() ?? ""
+            let stderr = row.get("stderr")?.as_str() ?? ""
+            assert out.status == std.sys.Exit.Code { code: expected.to_u8() }
+            assert out.stdout == stdout
+            assert out.stderr == stderr
+        }
+    }
+}
+
+test "native-mcp-malformed-line-and-recovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../../fixtures/blood/boundaries.json")?)?
+        let lines = data.get("rpc")?
+        let requests = ""
+        let expected: Vec<std.json.Value> = []
+        for i in 0..lines.len() {
+            let row = lines.at(i)?
+            let line = row.get("line")?.as_str() ?? ""
+            let response = row.get("response")?
+            let message = std.json.Value.parse(line) ?? .Null
+            let tool = (message.get("params") ?? .Null).get("name") ?? .Null
+            if tool.as_str() == .Some("list") { continue }
+            requests.push(line)
+            requests.push("\n")
+            if !response.is_null() { expected.push(move response) }
+        }
+        assert expected.len() >= 10
+        let output = command(home, ["mcp"], requests)?
+        assert output.status == std.sys.Exit.Code { code: 0 }
+        assert output.stderr == ""
+        let replies = output.stdout.trim().lines()
+        assert replies.len() == expected.len()
+        for i in 0..expected.len() {
+            let response = std.json.Value.parse(replies[i])?
+            assert response == expected[i]
+        }
+    }
+}
