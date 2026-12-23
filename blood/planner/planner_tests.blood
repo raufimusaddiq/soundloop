@@ -1,0 +1,215 @@
+namespace planner
+
+priv fn parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn strip_revision(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "revision" {
+                o.push(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn ok_plan(score: std.json.Value, args: std.json.Value) -> std.json.Value needs { std.test.Asserts } {
+    match plan(score, args) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.test.fail_msg(e)
+            .Null
+        },
+    }
+}
+
+priv fn err_plan(score: std.json.Value, args: std.json.Value) -> str needs { std.test.Asserts } {
+    match plan(score, args) {
+        .Ok(_) => {
+            assert false
+            ""
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn synth_score() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":48,\"velocity\":100}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+}
+
+priv fn num(v: std.json.Value, key: str) -> f64 {
+    (v.get(key) ?? .Null).as_f64() ?? -1.0
+}
+
+test "native-plan-matches-pinned-projects" {
+    provide { std.sys.SystemFs } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/projects.json")?)?
+        let projects = data.get("projects")?
+        assert projects.len() == 2
+        for i in 0..projects.len() {
+            let row = projects.at(i)?
+            let name = row.get("name")?.as_str() ?? ""
+            let expected = strip_revision(row.get("plan")?)
+            let actual = ok_plan(row.get("score")?, .Null)
+            if actual.encode() != expected.encode() {
+                std.test.fail_msg("${name} plan mismatch: ${actual.encode()}")
+            }
+            let tracks = actual.get("tracks")?
+            let edges = actual.get("edges")?
+            let frames = actual.get("frames")?.as_u64() ?? 0
+            let blocks = actual.get("blockFrames")?.as_u64() ?? 0
+            assert blocks == 256
+            assert frames > 0
+            assert tracks.len() >= 1
+            assert edges.len() >= 1
+        }
+    }
+}
+
+test "native-plan-matches-render-goldens" {
+    provide { std.sys.SystemFs } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?
+        let rows = data.get("rows")?
+        assert rows.len() == 10
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let name = row.get("name")?.as_str() ?? ""
+            let expected = strip_revision(row.get("plan")?)
+            let actual = ok_plan(row.get("score")?, row.get("args")?)
+            if actual.encode() != expected.encode() {
+                std.test.fail_msg("${name} plan mismatch: ${actual.encode()}")
+            }
+            let latency = actual.get("latencyFrames")?.as_u64() ?? 0
+            let until = actual.get("untilFrame")?.as_u64() ?? 0
+            let block = actual.get("blockFrames")?.as_u64() ?? 0
+            assert actual.get("blockCount")?.as_u64() == .Some((until + latency + block - 1u64) / block)
+        }
+    }
+}
+
+test "native-plan-window-history-latency-and-defaults" {
+    let score = parse(synth_score())
+    let base = ok_plan(score, .Null)
+    assert base.get("sampleRate")?.as_u64() == .Some(48000)
+    assert num(base, "bpm") == 120.0
+    assert base.get("fromFrame")?.as_u64() == .Some(0)
+    assert base.get("untilFrame")?.as_u64() == .Some(15600)
+    assert base.get("frames")?.as_u64() == .Some(15600)
+    assert base.get("blockCount")?.as_u64() == .Some(61)
+    assert base.get("historyBlocks")?.as_u64() == .Some(0)
+    assert base.get("tap")?.as_str() == .Some("master")
+    assert base.get("tapEndTick")?.as_u64() == .Some(48)
+    assert num(base, "tapTailMs") == 300.0
+    assert base.get("scoreEndFrame")?.as_u64() == .Some(1200)
+    assert base.get("tailFrames")?.as_u64() == .Some(14400)
+    assert base.get("latencyFrames")?.as_u64() == .Some(0)
+    let seek = ok_plan(score, parse("{\"fromFrame\":257,\"untilFrame\":1031}"))
+    assert seek.get("frames")?.as_u64() == .Some(774)
+    assert seek.get("historyBlocks")?.as_u64() == .Some(1)
+    assert seek.get("blockCount")?.as_u64() == .Some(5)
+    let zero = ok_plan(score, parse("{\"fromFrame\":512,\"untilFrame\":512}"))
+    assert zero.get("frames")?.as_u64() == .Some(0)
+    assert zero.get("historyBlocks")?.as_u64() == .Some(2)
+    let tails = ok_plan(score, parse("{\"verifyTails\":true}"))
+    assert tails.get("untilFrame")?.as_u64() == .Some(15600 + 96000)
+    let explicit = ok_plan(score, parse("{\"verifyTails\":true,\"untilFrame\":1031}"))
+    assert explicit.get("untilFrame")?.as_u64() == .Some(1031)
+    let tap = ok_plan(score, parse("{\"tap\":\"lead\"}"))
+    assert tap.get("tap")?.as_str() == .Some("lead")
+    assert tap.get("tapEndTick")?.as_u64() == .Some(48)
+}
+
+test "native-plan-kick-default-tail-and-instrument-chain" {
+    let kick = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":36,\"duration\":48,\"velocity\":100}]}],\"tracks\":[{\"id\":\"kick\",\"name\":\"kick\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}")
+    let p = ok_plan(kick, parse("{\"untilFrame\":1031}"))
+    assert num(p, "tapTailMs") == 240.0
+    assert p.get("tailFrames")?.as_u64() == .Some(11520)
+    let chained = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":48,\"velocity\":100}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"empty\",\"name\":\"Empty\",\"clips\":[]}]}")
+    let c = ok_plan(chained, parse("{\"untilFrame\":1031}"))
+    assert c.get("tracks")?.at(0)?.get("instrument")?.as_str() == .Some("stock.synth")
+    assert c.get("tracks")?.at(1)?.get("instrument")?.is_null() == true
+    let drum = parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":48,\"velocity\":100}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"Lead\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"kit\",\"type\":\"stock.drum\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"kit\"]}]}")
+    let d = ok_plan(drum, parse("{\"untilFrame\":1031}"))
+    assert d.get("tracks")?.at(0)?.get("instrument")?.as_str() == .Some("stock.drum")
+    assert num(d, "tapTailMs") == 240.0
+}
+
+test "native-plan-tail-propagation-through-send-return" {
+    let text = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":48,\"velocity\":100}]}],\"tracks\":[{\"id\":\"keys\",\"name\":\"Keys\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"kick\",\"name\":\"Kick\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"echo\",\"type\":\"stock.delay\",\"params\":{\"time\":6,\"mix\":1}}],\"chains\":[{\"id\":\"r\",\"owner\":\"space\",\"order\":[\"echo\"]}],\"sends\":[{\"id\":\"amb\",\"from\":\"keys\",\"to\":\"space\",\"gainDb\":-14,\"tap\":\"postFader\"}],\"returns\":[{\"id\":\"space\",\"output\":\"premaster\"}]}"
+    let p = ok_plan(parse(text), .Null)
+    assert p.get("tapEndTick")?.as_u64() == .Some(48)
+    let space_tail = num(p, "tapTailMs")
+    assert space_tail > 300.0
+    let edges = p.get("edges")?
+    let active_send = false
+    for i in 0..edges.len() {
+        let e = edges.at(i)?
+        if e.get("via")?.as_str() == .Some("send") {
+            assert e.get("active")?.as_bool() == .Some(true)
+            assert e.get("gainDb")?.as_f64() == .Some(-14.0)
+            active_send = true
+        }
+    }
+    assert active_send
+    let tap_space = ok_plan(parse(text), parse("{\"tap\":\"space\"}"))
+    assert num(tap_space, "tapTailMs") == space_tail
+}
+
+test "native-plan-maxseconds-and-memory-gates" {
+    let score = parse(synth_score())
+    let bound = err_plan(score, parse("{\"untilFrame\":2000,\"maxSeconds\":0.01}"))
+    assert bound == "untilFrame 2000 exceeds the 0.01s maxSeconds bound"
+    assert err_plan(score, parse("{\"maxSeconds\":0}")).contains("finite number > 0")
+    assert err_plan(score, parse("{\"maxSeconds\":-5}")).contains("finite number > 0")
+    let ok_cap = ok_plan(score, parse("{\"untilFrame\":480,\"maxSeconds\":0.01}"))
+    assert ok_cap.get("frames")?.as_u64() == .Some(480)
+    let over_default = err_plan(score, parse("{\"untilFrame\":345600001}"))
+    assert over_default.contains("7200s maxSeconds bound")
+    let huge = err_plan(score, parse("{\"untilFrame\":67108865,\"maxSeconds\":2000}"))
+    assert huge == "RENDER_MEMORY: output 67108865 frames exceeds the 512 MB stereo budget"
+    let streamed = ok_plan(score, parse("{\"untilFrame\":67108865,\"maxSeconds\":2000,\"streamOutput\":true}"))
+    assert streamed.get("frames")?.as_u64() == .Some(67108865)
+    assert err_plan(score, parse("{\"tap\":\"missing\"}")) == "tap: missing node missing"
+    assert err_plan(score, parse("{\"fromFrame\":200,\"untilFrame\":100}")) == "fromFrame 200 exceeds untilFrame 100"
+    assert err_plan(score, parse("{\"fromFrame\":-1}")).contains("fromFrame must be a non-negative integer")
+    assert err_plan(score, parse("{\"sampleRate\":0}")).contains("sampleRate must be an integer in 1..384000")
+    assert err_plan(score, parse("{\"sampleRate\":48000.5}")).contains("got 48000.5")
+    assert err_plan(score, parse("[]")).contains("args must be a JSON object")
+}
+
+test "native-plan-audio-clip-extent-and-errors" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let with_end = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${a}\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":4800}]}]}"
+    let p = ok_plan(parse(with_end), .Null)
+    assert p.get("tracks")?.at(0)?.get("audioClips")?.as_u64() == .Some(1)
+    assert p.get("scoreEndFrame")?.as_u64() == .Some(4800)
+    assert p.get("tapEndTick")?.as_u64() == .Some(192)
+    let muted = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${a}\",\"anchor\":{\"frame\":0},\"sourceEndFrame\":4800,\"muted\":true}]}]}"
+    let pm = ok_plan(parse(muted), parse("{\"untilFrame\":256}"))
+    assert pm.get("tracks")?.at(0)?.get("audioClips")?.as_u64() == .Some(0)
+    assert pm.get("scoreEndFrame")?.as_u64() == .Some(0)
+    let missing = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${a}\",\"anchor\":{\"frame\":0}}]}]}"
+    assert err_plan(parse(missing), .Null) == "Missing audio asset ${a} on track t"
+    let meta = "{\"version\":1,\"bpm\":120,\"assets\":[{\"id\":\"a1\",\"hash\":\"${a}\",\"meta\":{\"frames\":9600,\"sampleRate\":48000}}],\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${a}\",\"anchor\":{\"tick\":0}}]}]}"
+    let pmeta = ok_plan(parse(meta), .Null)
+    assert pmeta.get("scoreEndFrame")?.as_u64() == .Some(9600)
+    assert pmeta.get("tapEndTick")?.as_u64() == .Some(384)
+    let supplied = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${a}\",\"anchor\":{\"tick\":0},\"sourceEndFrame\":4800}]}]}"
+    let pargs = ok_plan(parse(supplied), parse("{\"assets\":{\"${a}\":{\"frames\":9600,\"sourceRate\":48000}}}"))
+    assert pargs.get("scoreEndFrame")?.as_u64() == .Some(4800)
+}
+
+test "native-plan-unsupported-devices-and-frozen-clamp" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let plugin = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"plugin\",\"params\":{},\"plugin\":\"p\"}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    assert err_plan(parse(plugin), .Null).contains("plugin device d is not supported")
+    let dsl = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"source\":\"0\"}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}"
+    assert err_plan(parse(dsl), .Null).contains("custom DSL device d is not supported")
+    let frozen = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"pitch\":60,\"duration\":480,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}],\"frozen\":{\"chain\":null,\"sampler\":\"s\",\"asset\":\"${a}\",\"pattern\":\"p\",\"endTick\":200,\"bakedTailMs\":500,\"clips\":[]}}]}"
+    let f = ok_plan(parse(frozen), .Null)
+    assert f.get("tapEndTick")?.as_u64() == .Some(200)
+    assert num(f, "tapTailMs") == 500.0
+}

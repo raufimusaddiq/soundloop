@@ -9,15 +9,20 @@ priv fn builtin(name: str) -> bool {
 
 priv struct Studio {
     blocks: cache.BlockCache
+    jobs: publication.Host
     image: Vec<u8>
 }
 
 priv fn new_runtime() -> Studio {
-    Studio { blocks: cache.BlockCache.default(), image: [] }
+    Studio { blocks: cache.BlockCache.default(), jobs: publication.Host.new(), image: [] }
+}
+
+priv fn renders(name: str) -> bool {
+    match name { "plan" | "bounce" | "phase" => true, _ => false }
 }
 
 priv fn accepts(name: str) -> bool {
-    builtin(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
+    builtin(name) || renders(name) || name == "sheet" || name == "dawproject" || presets.handles(name) || name == "encode" || cataloghost.handles(name) || sessions.handles(name) || notation.handles(name) || mediahost.handles(name)
 }
 
 priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
@@ -27,6 +32,12 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
             presentation.sheet(home, args, mut runtime.image)
         } else { presentation.dawproject(home, args) }
         return match result {
+            .Ok(value) => .Ok(value),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    }
+    if renders(name) {
+        return match renderhost.call(mut runtime.jobs, home, name, args, runtime.blocks) {
             .Ok(value) => .Ok(value),
             .Err(reason) => .Err(errors.project(reason, "")),
         }
