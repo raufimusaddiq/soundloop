@@ -1,0 +1,218 @@
+namespace binder.native_binder_tests;
+
+priv fn jv(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? .Null
+}
+
+priv fn txt(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+priv fn okv(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg(e)
+            .Null
+        },
+    }
+}
+
+priv fn errv(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => "unexpected Ok",
+    }
+}
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            loop (i: u64 = n) {
+                if i == 0 { break .None }
+                else if keys.get(i - 1).clone() == key { break .Some(values.get(i - 1).clone()) }
+                else { continue(i - 1) }
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn list1(v: std.json.Value) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    b.push(v.clone())
+    .List { items: move b }
+}
+
+priv fn replace_member(v: std.json.Value, key: str, new_value: std.json.Value) -> std.json.Value {
+    let ks: buf<str> = std.buf.new<str>()
+    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let wrote: bool = false
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    if !wrote {
+                        ks.push(k)
+                        vs.push(new_value.clone())
+                        wrote = true
+                    }
+                } else {
+                    ks.push(k)
+                    vs.push(values.get(i).clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    if !wrote {
+        ks.push(key.clone())
+        vs.push(new_value.clone())
+    }
+    .Object { keys: move ks, values: move vs }
+}
+
+priv fn drop_key(v: std.json.Value, key: str) -> std.json.Value {
+    let ks: buf<str> = std.buf.new<str>()
+    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k != key {
+                    ks.push(k)
+                    vs.push(values.get(i).clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    .Object { keys: move ks, values: move vs }
+}
+
+test "native-binder-fixture-spellings-create-edit" {
+    provide { std.sys.SystemFs } {
+        let storage: std.json.Value = jv(std.sys.Fs.read_text("../fixtures/blood/storage.json")?)
+        let versions: std.json.Value = get(storage, "versions")
+        let original: std.json.Value = get(at(versions, 0), "request")
+        let base_rev: str = txt(get(at(versions, 0), "revision"))
+        let pins: std.json.Value = get(storage, "pin")
+        let source: str = catalog.patch_source("fm_ep") ?? ""
+        assert source.len() > 0
+        let hashes: Vec<str> = Vec.new<str>()
+        for i in 0..3 {
+            let row: std.json.Value = at(pins, i)
+            let device: std.json.Value = get(row, "device")
+            assert identity.digest(source) == txt(get(row, "sourceHash"))
+            let created_score: std.json.Value = replace_member(original, "devices", list1(device))
+            let created: std.json.Value = okv(binder.pin_score(created_score))
+            let cd: std.json.Value = at(get(created, "devices"), 0)
+            assert txt(get(cd, "source")) == source
+            assert (member(cd, "patch") ?? .Null) is .Null
+            assert identity.revision(.None, identity.hash(created)) == txt(get(row, "created"))
+            let entity: std.json.Value = replace_member(device, "kind", .Str { value: "device" })
+            let edit_args: std.json.Value = jv("{\"base\":\"x\",\"requestId\":\"pin\"}")
+            let edit_with_replace: std.json.Value = replace_member(edit_args, "replace", list1(entity))
+            let edited: std.json.Value = okv(binder.pin_edit(edit_with_replace))
+            let pe: std.json.Value = at(get(edited, "replace"), 0)
+            assert txt(get(pe, "kind")) == "device"
+            assert txt(get(pe, "source")) == source
+            assert (member(pe, "patch") ?? .Null) is .Null
+            let stored: std.json.Value = drop_key(pe, "kind")
+            let score: std.json.Value = replace_member(original, "devices", list1(stored))
+            assert identity.revision(.Some(base_rev.clone()), identity.hash(score)) == txt(get(row, "edited"))
+            hashes.push(identity.hash(pe))
+        }
+        assert hashes[0] == hashes[1] && hashes[1] == hashes[2]
+    }
+}
+
+test "native-binder-preserve-inline-tables-patch-precedence" {
+    let inline: str = "function voice(v,p,s,d){return 0.25*v.gate}"
+    let score: std.json.Value = jv("{\"version\":1,\"devices\":[{\"id\":\"i\",\"type\":\"dsl\",\"params\":{\"g\":0.5},\"source\":\"function voice(v,p,s,d){return 0.25*v.gate}\",\"tables\":{\"wt\":\"builtin:analog_morph\"}},{\"id\":\"s\",\"type\":\"stock.gain\",\"params\":{\"trimDb\":-3}},{\"id\":\"b\",\"type\":\"dsl\",\"params\":{},\"patch\":\"organ\",\"source\":\"inline\"}]}")
+    let out: std.json.Value = okv(binder.pin_score(score))
+    let i0: std.json.Value = at(get(out, "devices"), 0)
+    assert txt(get(i0, "source")) == inline
+    assert txt(get(get(i0, "tables"), "wt")) == "builtin:analog_morph"
+    assert get(get(i0, "params"), "g").as_f64() == .Some(0.5)
+    let s1: std.json.Value = at(get(out, "devices"), 1)
+    assert txt(get(s1, "type")) == "stock.gain"
+    assert (member(s1, "source") ?? .Null) is .Null
+    let b2: std.json.Value = at(get(out, "devices"), 2)
+    assert txt(get(b2, "source")) == (catalog.patch_source("organ") ?? "")
+    assert (member(b2, "patch") ?? .Null) is .Null
+    let input_inline: std.json.Value = jv("{\"version\":1,\"devices\":[{\"id\":\"i\",\"type\":\"dsl\",\"params\":{},\"source\":\"inline\"}]}")
+    let unchanged: std.json.Value = okv(binder.pin_score(input_inline))
+    assert identity.canonical(unchanged) == identity.canonical(input_inline)
+}
+
+test "native-binder-unknown-patches-preserved" {
+    let score: std.json.Value = jv("{\"version\":1,\"devices\":[{\"id\":\"a\",\"type\":\"dsl\",\"params\":{},\"patch\":\"nope_nope\"},{\"id\":\"b\",\"type\":\"dsl\",\"params\":{},\"source\":\"patch:nope_nope\"},{\"id\":\"c\",\"type\":\"dsl\",\"params\":{},\"source\":\"nope_nope\"}]}")
+    let out: std.json.Value = okv(binder.pin_score(score))
+    assert identity.canonical(out) == identity.canonical(score)
+    let edit: std.json.Value = jv("{\"base\":\"b\",\"replace\":[{\"kind\":\"device\",\"id\":\"a\",\"type\":\"dsl\",\"params\":{},\"patch\":\"nope_nope\"}]}")
+    let eout: std.json.Value = okv(binder.pin_edit(edit))
+    assert identity.canonical(eout) == identity.canonical(edit)
+}
+
+test "native-binder-pin-edit-only-replacement-devices" {
+    let edit: std.json.Value = jv("{\"base\":\"b\",\"requestId\":\"r\",\"bpm\":107,\"devices\":[{\"id\":\"legacy\",\"type\":\"dsl\",\"params\":{},\"patch\":\"fm_ep\"}],\"remove\":[{\"kind\":\"device\",\"id\":\"old\",\"patch\":\"fm_ep\"},{\"kind\":\"track\",\"id\":\"gone\"}],\"replace\":[{\"kind\":\"track\",\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"patch\":\"fm_ep\"},{\"kind\":\"device\",\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"source\":\"patch:fm_ep\"}]}")
+    let out: std.json.Value = okv(binder.pin_edit(edit))
+    assert get(out, "bpm").as_u64() == .Some(107u64)
+    assert identity.canonical(get(out, "devices")) == identity.canonical(get(edit, "devices"))
+    assert identity.canonical(get(out, "remove")) == identity.canonical(get(edit, "remove"))
+    assert txt(get(at(get(out, "replace"), 0), "patch")) == "fm_ep"
+    let d: std.json.Value = at(get(out, "replace"), 1)
+    assert txt(get(d, "source")) == (catalog.patch_source("fm_ep") ?? "")
+    assert (member(d, "patch") ?? .Null) is .Null
+    let no_replace: std.json.Value = jv("{\"base\":\"b\",\"requestId\":\"r\"}")
+    assert identity.canonical(okv(binder.pin_edit(no_replace))) == identity.canonical(no_replace)
+}
+
+test "native-binder-request-payload-shape-order-and-fixture-hash" {
+    provide { std.sys.SystemFs } {
+        let storage: std.json.Value = jv(std.sys.Fs.read_text("../fixtures/blood/storage.json")?)
+        let versions: std.json.Value = get(storage, "versions")
+        let req2: std.json.Value = get(at(versions, 2), "request")
+        let payload: std.json.Value = binder.request_payload(req2)
+        assert payload.encode() == "{\"base\":\"b0528dcc3180658d99fa2a5d25d2bef087fb9958be3ebabf5f1319793f5cfdc8\",\"bpm\":107}"
+        let manifest2: std.json.Value = jv(txt(get(at(versions, 2), "manifest")))
+        assert identity.hash(payload) == txt(get(get(get(manifest2, "requests"), "x"), "hash"))
+        let req5: std.json.Value = get(at(versions, 5), "request")
+        let restore_payload: std.json.Value = binder.request_payload(req5)
+        assert restore_payload.encode() == "{\"base\":\"4f09abedffdd2ced82434f4efb22bd3bba47ed88251a5a2b2a44009a2c9049e2\",\"snapshot\":\"original\"}"
+        let manifest5: std.json.Value = jv(txt(get(at(versions, 5), "manifest")))
+        assert identity.hash(restore_payload) == txt(get(get(get(manifest5, "requests"), "return"), "hash"))
+    }
+    let full: std.json.Value = jv("{\"session\":\"s\",\"requestId\":\"r\",\"order\":{\"track\":[\"a\"]},\"unset\":[\"devices\"],\"sections\":[],\"meterMap\":[],\"tempoMap\":[],\"bpm\":107,\"remove\":[{\"kind\":\"track\",\"id\":\"x\"}],\"replace\":[{\"kind\":\"device\",\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"patch\":\"fm_ep\"}],\"base\":\"b\"}")
+    let out: std.json.Value = binder.request_payload(full)
+    assert out.encode() == "{\"base\":\"b\",\"replace\":[{\"kind\":\"device\",\"id\":\"d\",\"type\":\"dsl\",\"params\":{},\"patch\":\"fm_ep\"}],\"remove\":[{\"kind\":\"track\",\"id\":\"x\"}],\"bpm\":107,\"tempoMap\":[],\"meterMap\":[],\"sections\":[],\"unset\":[\"devices\"],\"order\":{\"track\":[\"a\"]}}"
+    assert (member(at(get(out, "replace"), 0), "source") ?? .Null) is .Null
+    let snapshot_form: std.json.Value = binder.request_payload(jv("{\"session\":\"s\",\"requestId\":\"r\",\"snapshot\":\"original\",\"base\":\"b\"}"))
+    assert snapshot_form.encode() == "{\"base\":\"b\",\"snapshot\":\"original\"}"
+}
+
+test "native-binder-invalid-inputs-typed-errors" {
+    let e1: str = errv(binder.pin_score(.Null))
+    assert e1.starts_with("INVALID_SCORE:")
+    let e2: str = errv(binder.pin_score(jv("{\"version\":1,\"devices\":\"bad\"}")))
+    assert e2.starts_with("INVALID_SCORE:")
+    let e3: str = errv(binder.pin_edit(.Str { value: "x" }))
+    assert e3.starts_with("INVALID_EDIT:")
+    let e4: str = errv(binder.pin_edit(jv("{\"base\":\"b\",\"replace\":{}}")))
+    assert e4.starts_with("INVALID_EDIT:")
+    let empty: std.json.Value = binder.request_payload(.Null)
+    assert empty is .Null
+}

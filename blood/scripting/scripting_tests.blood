@@ -1,0 +1,250 @@
+namespace scripting
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn jitem(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn jparse(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { assert false; .Null } }
+}
+
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => return b.is_null(),
+        .Bool { value } => match b {
+            .Bool { value: bv } => return value == bv,
+            .Null | .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => return false,
+        },
+        .Number { .. } => match b {
+            .Number { .. } => return a.as_f64() == b.as_f64(),
+            .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => return false,
+        },
+        .Str { value } => match b {
+            .Str { value: bv } => return value == bv,
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return false,
+        },
+        .List { .. } => {
+            if !b.is_array() || a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                let av: std.json.Value = match a.at_view(i) { .Some(x) => x.to_owned(), .None => .Null }
+                if !json_eq(av, jitem(b, i)) { return false }
+            }
+            return true
+        },
+        .Object { keys, .. } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let k: str = keys[i].clone()
+                let bv: Option<view std.json.Value> = b.get_view(k)
+                match bv {
+                    .Some(x) => {
+                        let av: std.json.Value = a.get(k) ?? .Null
+                        if !json_eq(av, x.to_owned()) { return false }
+                    },
+                    .None => return false,
+                }
+            }
+            return true
+        },
+    }
+    false
+}
+
+priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } {
+    let path: str = "../fixtures/blood/${name}.json"
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => { assert false; "" }, std.Malformed { .. } => { assert false; "" }, }
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { assert false; .Null } }
+}
+
+priv fn ok_value(r: Result<std.json.Value, str>) -> std.json.Value needs { std.test.Asserts } {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(e) => {
+            std.test.fail_msg("unexpected failure: ${e}")
+            .Null
+        }
+    }
+}
+
+priv fn err_text(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Err(e) => e.clone(),
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn run_ok(source: str) -> std.json.Value needs { std.sys.Clock, std.test.Asserts } {
+    ok_value(execute(source, .Null, .Null))
+}
+
+test "native-scripting-house-and-drop-sources-match-reference-scores" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let root = fixture("projects")
+        let project_list = jget(root, "projects")
+        for i in 0..project_list.len() {
+            let p = jitem(project_list, i)
+            let source = (jget(p, "source").as_str() ?? "").clone()
+            let expected = jget(p, "score")
+            let got = run_ok(source)
+            assert json_eq(got, expected)
+        }
+    }
+}
+
+test "native-scripting-boundaries-script-surfaces" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let bounds = fixture("boundaries")
+        let scripts = jget(bounds, "scripts")
+        assert scripts.len() == 10
+        let checked: u64 = 0
+        for i in 0..scripts.len() {
+            let row = jitem(scripts, i)
+            let code = (jget(row, "code").as_str() ?? "").clone()
+            let expected_value = jget(row, "value")
+            let expected_error = jget(row, "error")
+            let result = execute(code, .Null, .Null)
+            if !expected_value.is_null() {
+                let got = ok_value(result)
+                assert got.encode() == expected_value.encode()
+            } else {
+                let text = err_text(result)
+                let got_error = jparse(text)
+                assert json_eq(got_error, expected_error)
+            }
+            checked += 1
+        }
+        assert checked == 10
+    }
+}
+
+test "native-scripting-music-and-timing-helpers-through-global-object" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let root = fixture("music")
+        let cases = jget(root, "cases")
+        let replayed: u64 = 0
+        for i in 0..cases.len() {
+            let row = jitem(cases, i)
+            let fn_name = (jget(row, "fn").as_str() ?? "").clone()
+            let args = jget(row, "args")
+            let expected = jget(row, "result")
+            let arg_items = match args {
+                .List { items } => {
+                    let vs: Vec<std.json.Value> = []
+                    for k in 0..items.len() { vs.push(items[k].clone()) }
+                    vs
+                }
+                _ => [],
+            }
+            let code: str = "return music.${fn_name}("
+            for k in 0..arg_items.len() {
+                if k > 0u64 { code.push(",") }
+                code.push(arg_items[k].clone().encode())
+            }
+            code.push(")")
+            let got = run_ok(code)
+            assert json_eq(got, expected)
+            replayed += 1
+        }
+        assert replayed == 23
+
+        let key_count: u64 = (run_ok("return Object.keys(music).length")).as_u64() ?? 0u64
+        assert key_count == 18u64
+        let missing_type: str = (run_ok("return typeof music.missing")).as_str() ?? ""
+        assert missing_type == "undefined"
+        assert (run_ok("return [typeof music.note, typeof music.barTick]")).encode() == "[\"function\",\"function\"]"
+        let scaled = run_ok("return music.scale(60, 'major').length")
+        let scale_len: u64 = scaled.as_u64() ?? 0u64
+        assert scale_len == 15u64
+        let bad = err_text(execute("return music.nope(1)", .Null, .Null))
+        assert bad.contains("not a function")
+        assert bad.contains("ExecutionFailure")
+    }
+}
+
+test "native-scripting-bindings-escapes-numbers-and-rejections" {
+    provide { std.sys.Clock.Live } {
+        let score = jparse("{\"bpm\":128,\"tracks\":[{\"id\":\"k\"}]}")
+        let review = jparse("{\"ok\":true}")
+        let out = ok_value(execute("return [score.bpm, review.ok, typeof globalThis.review]", score, review))
+        assert out.encode() == "[128,true,\"object\"]"
+        let without_review = ok_value(execute("return typeof review", score, .Null))
+        assert (without_review.as_str() ?? "").clone() == "undefined"
+        let false_review = ok_value(execute("return typeof review", score, .Bool { value: false }))
+        assert (false_review.as_str() ?? "").clone() == "undefined"
+        let object_review = ok_value(execute("return typeof review", score, jparse("{}")))
+        assert (object_review.as_str() ?? "").clone() == "object"
+        let escapes = ok_value(execute("return [\"a\\u0041\\n\\t\\\"\", 1/3, 1e21, -0, 0.000001, 1e-7, 2**53]", .Null, .Null))
+        assert escapes.encode() == "[\"aA\\n\\t\\\"\",0.3333333333333333,1e+21,0,0.000001,1e-7,9007199254740992]"
+        let sparse = ok_value(execute("const a = [1,,3]; const o = {x:1, y:undefined, z:NaN, w:Infinity}; return [a, o, typeof missing]", .Null, .Null))
+        assert sparse.encode() == "[[1,null,3],{\"x\":1,\"z\":null,\"w\":null},\"undefined\"]"
+        let no_io = ok_value(execute("return [typeof process, typeof Deno, typeof Bun, typeof fetch]", .Null, .Null))
+        assert no_io.encode() == "[\"undefined\",\"undefined\",\"undefined\",\"undefined\"]"
+        let syntax = err_text(execute("return (", .Null, .Null))
+        let parsed_syntax = jparse(syntax)
+        let syntax_kind: str = jget(parsed_syntax, "kind").as_str() ?? ""
+        assert syntax_kind == "ParseError"
+        assert jget(parsed_syntax, "location").is_object()
+        let crlf = ok_value(execute("const x = 2\r\nreturn x + 1", .Null, .Null))
+        assert (crlf.as_u64() ?? 0u64) == 3u64
+        let crlf_err = err_text(execute("const x = 2\r\nreturn music.note('H4')", .Null, .Null))
+        let parsed_crlf = jparse(crlf_err)
+        let error_line: u64 = jget(jget(parsed_crlf, "location"), "line").as_u64() ?? 0u64
+        assert error_line == 2u64
+        let coerced = ok_value(execute("return [music.bar('2'), music.bar(true), music.bar([3])]", .Null, .Null))
+        assert coerced.encode() == "[3840,0,7680]"
+        let bad_bar = err_text(execute("return music.bar(null)", .Null, .Null))
+        assert bad_bar.contains("bar must be an integer in 1..268435455")
+    }
+}
+
+test "native-scripting-caps-and-timeouts" {
+    provide { std.sys.Clock.Live } {
+        let small_ok = ok_value(execute("return 'ok'", .Null, .Null))
+        assert (small_ok.as_str() ?? "") == "ok"
+        let big_source: str = "return 1 //"
+        big_source.push(std.text.repeat("x", 2097152u64))
+        assert err_text(execute(big_source, .Null, .Null)) == "Expected up to 2 MiB of PsychoScript"
+        let big_result = err_text(execute("return 'x'.repeat(2100000)", .Null, .Null))
+        let parsed_limit = jparse(big_result)
+        let limit_kind: str = jget(parsed_limit, "kind").as_str() ?? ""
+        assert limit_kind == "ResultLimitExceeded"
+        let timed = err_text(execute("while (true) {}", .Null, .Null))
+        let parsed_timeout = jparse(timed)
+        let timeout_kind: str = jget(parsed_timeout, "kind").as_str() ?? ""
+        assert timeout_kind == "TimeoutExceeded"
+    }
+}
+
+test "native-scripting-generate-length-rate-and-limits" {
+    provide { std.sys.Clock.Live } {
+        let samples = ok_value(generate("return [0, length(), sampleRate(), length() / sampleRate()]", 240000u64, 48000u64))
+        assert samples.encode() == "[0,240000,48000,5]"
+        let length_only = ok_value(generate("return length()", 240000u64, 48000u64))
+        let length_value: u64 = length_only.as_u64() ?? 0u64
+        assert length_value == 240000u64
+        assert err_text(generate("", 1u64, 48000u64)) == "generateAsset: source must be a non-empty string"
+        assert err_text(generate("return 1", 1u64, 0u64)) == "generateAsset: bad sampleRate 0"
+        let huge_src: str = "const a=[]; for (let i=0;i<20;i++) a.push('x'.repeat(900000)); return a"
+        let huge = err_text(generate(huge_src, 1u64, 48000u64))
+        let parsed_huge = jparse(huge)
+        let huge_kind: str = jget(parsed_huge, "kind").as_str() ?? ""
+        assert huge_kind == "ResultLimitExceeded"
+        let timeout = err_text(generate("while (true) {}", 1u64, 48000u64))
+        let parsed_timeout = jparse(timeout)
+        let timeout_kind: str = jget(parsed_timeout, "kind").as_str() ?? ""
+        assert timeout_kind == "TimeoutExceeded"
+    }
+}

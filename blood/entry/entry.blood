@@ -1,0 +1,1190 @@
+namespace entry
+
+pub const VERSION: str = "0.1.0"
+pub const MAX_INPUT_BYTES: u64 = 8388608
+
+pub enum Attachment {
+    None
+    Audio { bytes: Vec<u8> }
+    Image { bytes: Vec<u8> }
+}
+
+pub service Operations {
+    fn call(name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value>
+    fn enabled(name: str) -> bool
+    fn home() -> str { ".soundloop" }
+    fn attachment() -> Attachment { Attachment.None }
+}
+
+priv const OVERSIZED_REPLY: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request line exceeds 8388608 bytes\"}}"
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn member_or(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn has_member(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn str_member(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn str_or(v: std.json.Value, key: str) -> str {
+    match str_member(v, key) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn vstr(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn error_value(code: str, message: str, details: std.json.Value) -> std.json.Value {
+    errors.public_error(code, message, "", details)
+}
+
+priv fn usage_error(message: str) -> std.json.Value {
+    error_value("USAGE", message, .Null)
+}
+
+priv fn usage_with(message: str, details: std.json.Value) -> std.json.Value {
+    error_value("USAGE", message, details)
+}
+
+priv fn file_not_found(path: str) -> std.json.Value {
+    let ent = std.json.object()
+    ent.push("kind", vstr("file"))
+    ent.push("id", vstr(path))
+    let det = std.json.object()
+    det.push("entity", ent.finish())
+    usage_with("File not found: ${path}", det.finish())
+}
+
+priv fn project_value(v: std.json.Value) -> std.json.Value {
+    match v.as_str() {
+        .Some(s) => errors.project(s, ""),
+        .None => v,
+    }
+}
+
+priv fn write_line(text: str) -> bool needs { std.sys.Stdio } {
+    let out: str = text.clone()
+    out.push("\n")
+    let bytes: Vec<u8> = std.bytes.of_str(out)
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_raw(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn emit_error(e: std.json.Value) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(e.encode())
+}
+
+priv fn str_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(vstr(items[i].clone()))
+    }
+    .List { items: out }
+}
+
+priv fn digits_u64(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+priv fn ends_soundfont(path: str) -> bool {
+    if path.len() < 4u64 { return false }
+    let n: u64 = path.len()
+    if path.byte(n - 4u64) != 46u8 { return false }
+    let c1: u8 = path.byte(n - 3u64)
+    let c2: u8 = path.byte(n - 2u64)
+    let c3: u8 = path.byte(n - 1u64)
+    let s_ok: bool = c1 == 115u8 || c1 == 83u8
+    let f_ok: bool = c2 == 102u8 || c2 == 70u8
+    let n_ok: bool = c3 == 50u8 || c3 == 51u8
+    s_ok && f_ok && n_ok
+}
+
+priv fn source_command(command: str) -> bool {
+    command == "dsl" || command == "create"
+}
+
+priv fn static_command(name: str) -> bool {
+    name == "guide" || name == "device" || name == "schema" || name == "workflow" || name == "patch" || name == "rules" || name == "patches"
+}
+
+priv fn bare_field(command: str, tools: std.json.Value) -> Option<str> {
+    if command == "capabilities" { return .Some("query") }
+    if command == "device" { return .Some("type") }
+    if command == "patch" { return .Some("name") }
+    if command == "patches" { return .Some("query") }
+    if command == "packages" { return .Some("query") }
+    if command == "plugins.describe" { return .Some("id") }
+    if command == "preset.list" { return .Some("query") }
+    if command == "guide" { return .Some("topic") }
+    if command == "rules" { return .Some("tool") }
+    if !has_member(tools, command) { return .None }
+    let tool: std.json.Value = member_or(tools, command)
+    let schema: std.json.Value = member_or(tool, "inputSchema")
+    if has_member(schema, "allOf") { return .None }
+    match member(schema, "required") {
+        .Some(r) => match r {
+            .List { items } => {
+                if items.len() == 1u64 {
+                    match items.get(0u64).as_str() {
+                        .Some(s) => if s == "session" { .Some("session") } else { .None },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn bare_word_ok(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            return false
+        }
+        if b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 || b == 34u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bare_query_ok(s: str) -> bool {
+    let first: bool = true
+    for c: u32 in s.chars() {
+        let is_alnum: bool = std.text.is_alphanumeric(std.text.Char(c))
+        if first {
+            if !is_alnum { return false }
+            first = false
+        } else {
+            let allowed: bool = is_alnum || c == 32u32 || c == 46u32 || c == 95u32 || c == 43u32 || c == 38u32 || c == 44u32 || c == 8217u32 || c == 39u32 || c == 45u32
+            if !allowed { return false }
+        }
+    }
+    !first
+}
+
+priv fn bad_json_error(command: str, text: str, detail: str, tools: std.json.Value) -> std.json.Value {
+    let actual: str = if text.len() > 80u64 {
+        let cut: u64 = std.text.floor_char_boundary(text, 77u64)
+        "${text[0..cut].clone()}..."
+    } else {
+        text.clone()
+    }
+    let suggestions: Vec<str> = Vec.new<str>()
+    suggestions.push("Quote the request: soundloop ${command} '{\"key\":\"value\"}', or use @request.json, --file request.json or --stdin.")
+    match bare_field(command, tools) {
+        .Some(field) => suggestions.push("${command} also accepts one bare ${field}: soundloop ${command} <${field}>."),
+        .None => {},
+    }
+    if source_command(command) {
+        suggestions.push("${command} also accepts raw PsychoScript inline, from a file, @file, --file or stdin.")
+    }
+    let det = std.json.object()
+    det.push("expected", vstr("JSON object"))
+    det.push("actual", vstr(actual))
+    det.push("suggestions", str_list(suggestions))
+    error_value("BAD_JSON", "Invalid JSON request for ${command}: ${detail}", det.finish())
+}
+
+priv fn parse_json_object(text: str, command: str, tools: std.json.Value) -> Result<std.json.Value, std.json.Value> {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(bad_json_error(command, text, "unexpected token", tools)),
+    }
+    if parsed.is_object() {
+        .Ok(parsed)
+    } else {
+        .Err(bad_json_error(command, text, "expected a JSON object", tools))
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_file_text(path: str) -> Result<str, std.json.Value> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(error_value("IO_ERROR", "could not read input file", .Null)),
+    }
+    if st.len > MAX_INPUT_BYTES {
+        return .Err(usage_error("Input exceeds 8 MiB"))
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(error_value("IO_ERROR", "could not read input file", .Null)),
+    }
+    match paths.local_input_text(bytes.view_of(), MAX_INPUT_BYTES) {
+        .Ok(text) => .Ok(text),
+        .Err(reason) => .Err(errors.project(reason, "")),
+    }
+}
+
+priv fn read_stdin_text() -> Result<str, std.json.Value> needs { std.sys.Stdio } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.Invalid {
+                return .Err(usage_error("Input exceeds 8 MiB"))
+            }
+            return .Err(error_value("IO_ERROR", "could not read standard input", .Null))
+        },
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move bytes))
+}
+
+@derive(Copy)
+priv enum InputFrom {
+    Inline
+    File
+    Stdin
+}
+
+priv struct InputText {
+    text: str
+    from: InputFrom
+}
+
+priv fn request_text(arg: str, file: Option<str>) -> Result<InputText, std.json.Value> needs { std.sys.Fs, std.sys.Stdio } {
+    if arg == "--file" {
+        match file {
+            .None => return .Err(usage_error("Expected --file <request.json>")),
+            .Some(f) => {
+                if !is_file(f) { return .Err(file_not_found(f)) }
+                match read_file_text(f) {
+                    .Ok(text) => return .Ok(InputText { text, from: InputFrom.File }),
+                    .Err(e) => return .Err(e),
+                }
+            },
+        }
+    }
+    if arg == "-" || arg == "--stdin" {
+        match read_stdin_text() {
+            .Ok(text) => return .Ok(InputText { text, from: InputFrom.Stdin }),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if arg.starts_with("@") {
+        let f: str = arg[1u64..arg.len()].clone()
+        if !is_file(f) { return .Err(file_not_found(f)) }
+        match read_file_text(f) {
+            .Ok(text) => return .Ok(InputText { text, from: InputFrom.File }),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(InputText { text: arg.clone(), from: InputFrom.Inline })
+}
+
+priv fn json_input(arg: Option<str>, file: Option<str>, command: str, tools: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Stdio } {
+    let arg_s: str = match arg {
+        .None => return .Ok(empty_object()),
+        .Some(s) => s,
+    }
+    let plain: bool = source_command(command) && !arg_s.starts_with("@") && !arg_s.starts_with("{")
+        && arg_s != "-" && arg_s != "--stdin" && arg_s != "--file"
+        && !arg_s.contains("\n") && is_file(arg_s)
+    let input: InputText = if plain {
+        match read_file_text(arg_s) {
+            .Ok(text) => InputText { text, from: InputFrom.File },
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        match request_text(arg_s, file) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let trimmed: str = input.text.trim()
+    if trimmed.len() == 0u64 { return .Err(usage_error("Empty JSON request")) }
+    if trimmed.starts_with("{") {
+        match parse_json_object(trimmed, command, tools) {
+            .Ok(v) => return .Ok(v),
+            .Err(e) => if !source_command(command) { return .Err(e) },
+        }
+    }
+    if source_command(command) {
+        let obj = std.json.object()
+        obj.push("source", vstr(input.text))
+        return .Ok(obj.finish())
+    }
+    let inline: bool = input.from is InputFrom.Inline
+    if inline && (command == "capabilities" || command == "patches") && bare_query_ok(trimmed) {
+        let obj = std.json.object()
+        obj.push("query", vstr(trimmed))
+        return .Ok(obj.finish())
+    }
+    match bare_field(command, tools) {
+        .Some(field) => if inline && bare_word_ok(trimmed) {
+            let obj = std.json.object()
+            obj.push(field, vstr(trimmed))
+            return .Ok(obj.finish())
+        },
+        .None => {},
+    }
+    parse_json_object(trimmed, command, tools)
+}
+
+priv fn filtered_tools_of(desc: std.json.Value) -> std.json.Value needs { entry.Operations } {
+    let raw: std.json.Value = member_or(desc, "tools")
+    let out = std.json.object()
+    match raw {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if entry.Operations.enabled(k) {
+                    out.push(k, values.get(i).clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    out.finish()
+}
+
+priv fn filtered_tools() -> std.json.Value needs { entry.Operations } {
+    filtered_tools_of(catalog.describe())
+}
+
+priv fn first_word(s: str) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) == 32u8 { return s[0..i].clone() }
+    }
+    s.clone()
+}
+
+priv fn filtered_local_of(desc: std.json.Value) -> std.json.Value needs { entry.Operations } {
+    let local: std.json.Value = member_or(desc, "local")
+    let items_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match local {
+        .List { items } => {
+            for i in 0..items.len() {
+                let line: str = items.get(i).as_str() ?? ""
+                let word: str = first_word(line)
+                let active: bool = if word == "version" || word == "mcp" {
+                    true
+                } else if word == "new" {
+                    entry.Operations.enabled("new") || entry.Operations.enabled("create")
+                } else {
+                    entry.Operations.enabled(word)
+                }
+                if active { items_out.push(vstr(line)) }
+            }
+        },
+        _ => {},
+    }
+    .List { items: items_out }
+}
+
+priv fn filtered_local() -> std.json.Value needs { entry.Operations } {
+    filtered_local_of(catalog.describe())
+}
+
+priv fn local_usage_line(name: str) -> Option<str> {
+    let desc: std.json.Value = catalog.describe()
+    match member(desc, "local") {
+        .Some(local) => match local {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let line: str = items.get(i).as_str() ?? ""
+                    if first_word(line) == name { return .Some(line) }
+                }
+                .None
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn local_usage_error(command: str) -> std.json.Value {
+    match local_usage_line(command) {
+        .Some(line) => usage_error("Usage: soundloop ${line}"),
+        .None => usage_error("Usage: soundloop ${command}"),
+    }
+}
+
+priv fn object_keys(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn join_strings(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn help_text() -> str needs { entry.Operations } {
+    let desc: std.json.Value = catalog.describe()
+    let stages: Vec<str> = Vec.new<str>()
+    match member(desc, "workflow") {
+        .Some(wf) => match wf {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row: std.json.Value = items.get(i).clone()
+                    if has_member(row, "tool") { stages.push(str_or(row, "tool")) }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let local_lines: Vec<str> = Vec.new<str>()
+    match filtered_local_of(desc) {
+        .List { items } => {
+            for i in 0..items.len() {
+                local_lines.push(items.get(i).as_str() ?? "")
+            }
+        },
+        _ => {},
+    }
+    let tools: std.json.Value = filtered_tools_of(desc)
+    let names: str = join_strings(object_keys(tools), ", ")
+    let locals: str = join_strings(local_lines, "\n  ")
+    let stage_text: str = join_strings(stages, " → ")
+    "soundloop <command> [JSON | @file.json | --file file.json | - | --stdin | bare-word]\nAll session tools take the same request forms: inline JSON, @file, --file file, - or --stdin.\ndsl and new also take raw PsychoScript (inline, file, @file, --file, stdin). One-word forms:\ndevice stock.eq, patch <name>, patches <query>, and session-only tools such as status <session>.\nUse soundloop help <command> for a schema; describe lists all schemas.\nStart with guide for production decisions. Use guide synthesis, guide layering or guide evaluation.\nInstrument design: capabilities → guide instruments / guide design → dsl / device / patches → probe. Check layering with layers and A/B the mix with contribution.\nProduction: new → ${stage_text}. Run status to resume.\nnew always starts a separate session. Use script or edit to revise an existing one.\nReview includes sheet (waveform + spectrogram). Use --stdout for PNG.\nVersion: soundloop --version, soundloop -V or soundloop version prints ${VERSION} (add --json for JSON).\nLocal commands:\n  ${locals}\nSession tools:\n  ${names}"
+}
+
+priv fn describe_value() -> std.json.Value needs { entry.Operations } {
+    let desc: std.json.Value = catalog.describe()
+    let tools: std.json.Value = filtered_tools_of(desc)
+    let local: std.json.Value = filtered_local_of(desc)
+    let out = std.json.object()
+    out.push("guide", member_or(desc, "guide"))
+    out.push("workflow", member_or(desc, "workflow"))
+    out.push("tools", tools)
+    out.push("music", member_or(desc, "music"))
+    out.push("local", local)
+    out.finish()
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    out.into_str() ?? ""
+}
+
+priv fn closest_name(name: str, options: Vec<str>) -> Option<str> {
+    if name.len() > 128u64 { return .None }
+    let best: Option<str> = .None
+    let best_d: u64 = 0u64
+    let found: bool = false
+    let a: str = lower_ascii(name)
+    for oi in 0..options.len() {
+        let cand: str = options[oi].clone()
+        if cand.len() > 128u64 { continue }
+        let b: str = lower_ascii(cand)
+        let m: u64 = b.len()
+        let dp: buf<u64> = std.buf.new<u64>()
+        let j: u64 = 0u64
+        while j <= m {
+            dp.push(j)
+            j += 1u64
+        }
+        let i: u64 = 1u64
+        while i <= a.len() {
+            let prev: u64 = dp[0u64]
+            dp[0u64] = i
+            let jj: u64 = 1u64
+            while jj <= m {
+                let tmp: u64 = dp[jj]
+                let cost: u64 = if a.byte(i - 1u64) == b.byte(jj - 1u64) { 0u64 } else { 1u64 }
+                let v1: u64 = dp[jj] + 1u64
+                let v2: u64 = dp[jj - 1u64] + 1u64
+                let v3: u64 = prev + cost
+                let mut_best: u64 = std.num.min<u64>(v1, v2)
+                let cell: u64 = std.num.min<u64>(mut_best, v3)
+                dp[jj] = cell
+                prev = tmp
+                jj += 1u64
+            }
+            i += 1u64
+        }
+        let d: u64 = dp[m]
+        let longest: u64 = std.num.max<u64>(a.len(), b.len())
+        let cap: u64 = std.num.max<u64>(1u64, longest / 2u64)
+        if (!found || d < best_d) && d <= cap {
+            best_d = d
+            found = true
+            best = .Some(cand)
+        }
+    }
+    best
+}
+
+priv fn unknown_command_error(command: str, tools: std.json.Value) -> std.json.Value {
+    let known: Vec<str> = Vec.new<str>()
+    for k in object_keys(tools) { known.push(k.clone()) }
+    let desc: std.json.Value = catalog.describe()
+    match member(desc, "local") {
+        .Some(local) => match local {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let line: str = items.get(i).as_str() ?? ""
+                    known.push(first_word(line))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let suggestion: str = match closest_name(command, known) {
+        .Some(h) => "Did you mean ${h}?",
+        .None => "Run soundloop help.",
+    }
+    let ent = std.json.object()
+    ent.push("kind", vstr("command"))
+    ent.push("id", vstr(command))
+    let suggestions: Vec<str> = Vec.new<str>()
+    suggestions.push(suggestion)
+    let det = std.json.object()
+    det.push("entity", ent.finish())
+    det.push("suggestions", str_list(suggestions))
+    usage_with("Unknown command ${command}. Run soundloop help", det.finish())
+}
+
+priv fn sanitize_error(e: std.json.Value) -> std.json.Value needs { entry.Operations, std.sys.Env } {
+    let home: str = entry.Operations.home()
+    let cwd: str = std.sys.Env.var("PWD") ?? ""
+    let temp: str = std.sys.Env.var("TMPDIR") ?? ""
+    errors.sanitize(e, home, cwd, temp)
+}
+
+priv fn invoke_tool(name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { entry.Operations } {
+    if static_command(name) {
+        match catalog.query(name, args) {
+            .Ok(v) => .Ok(v),
+            .Err(reason) => .Err(errors.project(reason, "")),
+        }
+    } else {
+        match entry.Operations.call(name, args) {
+            .Ok(v) => .Ok(v),
+            .Err(e) => .Err(project_value(e)),
+        }
+    }
+}
+
+priv fn media_command(name: str) -> bool {
+    name == "sheet" || name == "review" || name == "audition" || name == "probe" || name == "contribution"
+}
+
+priv fn allowed_mode(command: str, mode: str) -> bool {
+    if command == "audition" || command == "probe" || command == "contribution" {
+        mode == "--play" || mode == "--stdout"
+    } else if command == "sheet" || command == "review" {
+        mode == "--stdout"
+    } else {
+        false
+    }
+}
+
+priv fn text_only_of(args: std.json.Value) -> bool {
+    match member(args, "textOnly") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn number_value(text: str) -> Option<std.json.Value> {
+    let t: str = text.trim()
+    if t.len() == 0u64 { return .None }
+    let f: f64 = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(f) { return .None }
+    if std.f64.floor(f) == f && f >= -9007199254740991.0 && f <= 9007199254740991.0 {
+        .Some(std.json.Value.from_i64(std.f64.to_i64(f)))
+    } else {
+        .Some(std.json.Value.from_f64(f))
+    }
+}
+
+priv fn run_local_op(name: str, args: std.json.Value) -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio } {
+    match entry.Operations.call(name, args) {
+        .Ok(v) => if write_line(v.encode()) { 0u8 } else { 1u8 },
+        .Err(e) => {
+            emit_error(sanitize_error(project_value(e)))
+            1u8
+        },
+    }
+}
+
+priv fn dispatch_mcp_call(id: std.json.Value, name: str, args: std.json.Value, modern: bool, tools: std.json.Value) -> str needs { entry.Operations, std.sys.Env } {
+    match protocol.validate(name, args, tools) {
+        .Err(err) => protocol.respond(id, modern, .Err(err)),
+        .Ok(valid) => {
+            let text_only: bool = text_only_of(valid)
+            match invoke_tool(name, valid) {
+                .Err(e) => protocol.respond(id, modern, .Err(sanitize_error(e))),
+                .Ok(v) => {
+                    if media_command(name) {
+                        match entry.Operations.attachment() {
+                            .Audio { bytes } => protocol.respond_media(id, modern, .Ok(v), "audio/wav", std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard), text_only),
+                            .Image { bytes } => protocol.respond_media(id, modern, .Ok(v), "image/png", std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard), text_only),
+                            .None => protocol.respond(id, modern, .Ok(v)),
+                        }
+                    } else {
+                        protocol.respond(id, modern, .Ok(v))
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn mcp_handle_line(text: str, tools: std.json.Value) -> Option<str> needs { entry.Operations, std.sys.Env } {
+    match protocol.request(text, tools, VERSION) {
+        .Silent => .None,
+        .Reply { text: reply } => .Some(reply),
+        .Call { id, name, args, modern } => .Some(dispatch_mcp_call(id, name, args, modern, tools)),
+    }
+}
+
+priv fn mcp_serve() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio } {
+    let tools: std.json.Value = filtered_tools()
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let overflow: bool = false
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        if n == 0u64 {
+            if overflow {
+                if !write_line(OVERSIZED_REPLY) { return 1u8 }
+            } else if line.len() > 0u64 {
+                let text: str = std.text.from_utf8_lossy(line.view_of())
+                match mcp_handle_line(text, tools) {
+                    .Some(reply) => if !write_line(reply) { return 1u8 },
+                    .None => {},
+                }
+            }
+            return 0u8
+        }
+        let bytes: [u8] = chunk.view_of()
+        for i in 0..bytes.len() {
+            let b: u8 = bytes[i]
+            if overflow {
+                if b == 10u8 {
+                    overflow = false
+                    if !write_line(OVERSIZED_REPLY) { return 1u8 }
+                }
+            } else if b == 10u8 {
+                let text: str = std.text.from_utf8_lossy(line.view_of())
+                line.clear()
+                match mcp_handle_line(text, tools) {
+                    .Some(reply) => if !write_line(reply) { return 1u8 },
+                    .None => {},
+                }
+            } else {
+                line.push_byte(b)
+                if line.len() > protocol.MAX_LINE_BYTES {
+                    overflow = true
+                    line.clear()
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn dispatch_tool_cli(command: str, valid: std.json.Value, mode: Option<str>) -> u8 needs { entry.Operations, std.sys.Env, std.sys.Stdio } {
+    match invoke_tool(command, valid) {
+        .Err(e) => {
+            emit_error(sanitize_error(project_value(e)))
+            1u8
+        },
+        .Ok(v) => {
+            if media_command(command) {
+                match entry.Operations.attachment() {
+                    .Audio { bytes } => {
+                        match mode {
+                            .Some("--stdout") => {
+                                if !write_raw(bytes.view_of()) { return 1u8 }
+                                return 0u8
+                            },
+                            .Some("--play") => {
+                                let play_args = std.json.object()
+                                let sess: std.json.Value = member_or(valid, "session")
+                                play_args.push("session", sess)
+                                play_args.push("name", vstr(str_or(v, "name")))
+                                match entry.Operations.call("play", play_args.finish()) {
+                                    .Ok(_) => return 0u8,
+                                    .Err(e) => {
+                                        emit_error(sanitize_error(project_value(e)))
+                                        return 1u8
+                                    },
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    .Image { bytes } => {
+                        match mode {
+                            .Some("--stdout") => {
+                                if !write_raw(bytes.view_of()) { return 1u8 }
+                                return 0u8
+                            },
+                            _ => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if write_line(v.encode()) { 0u8 } else { 1u8 }
+        },
+    }
+}
+
+priv fn run_tool(command: str, arg: Option<str>, path: Option<str>, end: Option<str>, tools: std.json.Value) -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !has_member(tools, command) {
+        emit_error(unknown_command_error(command, tools))
+        return 1u8
+    }
+    let parsed: std.json.Value = match json_input(arg, path, command, tools) {
+        .Ok(v) => v,
+        .Err(e) => {
+            emit_error(e)
+            return 1u8
+        },
+    }
+    let mode: Option<str> = match arg {
+        .Some(a) => if a == "--file" { end.clone() } else { path.clone() },
+        .None => .None,
+    }
+    match mode {
+        .Some(m) => if !allowed_mode(command, m) {
+            emit_error(usage_error("Unexpected argument ${m}"))
+            return 1u8
+        },
+        .None => {},
+    }
+    match protocol.validate(command, parsed, tools) {
+        .Err(e) => {
+            emit_error(e)
+            return 1u8
+        },
+        .Ok(valid) => dispatch_tool_cli(command, valid, mode),
+    }
+}
+
+pub fn run() -> u8 needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let argv: Vec<str> = std.os.args()
+    let command: str = if argv.len() > 0u64 { argv[0].clone() } else { "describe" }
+    let arg: Option<str> = if argv.len() > 1u64 { .Some(argv[1].clone()) } else { .None }
+    let path: Option<str> = if argv.len() > 2u64 { .Some(argv[2].clone()) } else { .None }
+    let end: Option<str> = if argv.len() > 3u64 { .Some(argv[3].clone()) } else { .None }
+
+    if command == "--version" || command == "-V" || command == "version" {
+        if arg is .Some(a) && a == "--help" {
+            if write_line("soundloop version [--json]") { return 0u8 } else { return 1u8 }
+        }
+        if arg is .Some(a) && a == "--json" && path.is_none() {
+            if write_line("{\"name\":\"soundloop\",\"version\":\"${VERSION}\"}") { return 0u8 } else { return 1u8 }
+        }
+        if arg.is_some() {
+            emit_error(usage_error("Usage: soundloop version [--json]"))
+            return 1u8
+        }
+        if write_line("soundloop ${VERSION}") { return 0u8 } else { return 1u8 }
+    }
+
+    let arg_is_help: bool = match arg {
+        .Some(a) => a == "--help",
+        .None => false,
+    }
+    if command == "help" || command == "--help" || command == "-h" || arg_is_help {
+        let name: Option<str> = if arg_is_help { .Some(command.clone()) } else { arg.clone() }
+        match name {
+            .None => if write_line(help_text()) { return 0u8 } else { return 1u8 },
+            .Some(nm) => {
+                let tools: std.json.Value = filtered_tools()
+                if has_member(tools, nm) {
+                    if write_line(member_or(tools, nm).encode()) { return 0u8 } else { return 1u8 }
+                }
+                match filtered_local() {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            let line: str = items.get(i).as_str() ?? ""
+                            if first_word(line) == nm {
+                                if write_line("soundloop ${line}") { return 0u8 } else { return 1u8 }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                emit_error(usage_error("Unknown command ${nm}. Run soundloop help"))
+                return 1u8
+            },
+        }
+    }
+
+    if command == "describe" {
+        if write_line(describe_value().encode()) { return 0u8 } else { return 1u8 }
+    }
+
+    if command == "inspect-file" {
+        match arg {
+            .None => {
+                emit_error(local_usage_error(command))
+                return 1u8
+            },
+            .Some(a) => {
+                let o = std.json.object()
+                o.push("path", vstr(a))
+                return run_local_op(command, o.finish())
+            },
+        }
+    }
+
+    if command == "verify-file" {
+        match (arg, path) {
+            (.Some(a), .Some(p)) => {
+                match json_input(.Some(p), end, "", empty_object()) {
+                    .Err(e) => {
+                        emit_error(e)
+                        return 1u8
+                    },
+                    .Ok(limits) => {
+                        let o = std.json.object()
+                        o.push("path", vstr(a))
+                        o.push("limits", limits)
+                        return run_local_op(command, o.finish())
+                    },
+                }
+            },
+            _ => {
+                emit_error(local_usage_error(command))
+                return 1u8
+            },
+        }
+    }
+
+    if command == "compare-files" {
+        match (arg, path) {
+            (.Some(a), .Some(b)) => {
+                let o = std.json.object()
+                o.push("a", vstr(a))
+                o.push("b", vstr(b))
+                return run_local_op(command, o.finish())
+            },
+            _ => {
+                emit_error(local_usage_error(command))
+                return 1u8
+            },
+        }
+    }
+
+    if command == "reference-file" || command == "vocal-file" {
+        let a_opt: Option<str> = arg.clone()
+        let p_opt: Option<str> = path.clone()
+        match a_opt {
+            .None => {
+                emit_error(local_usage_error(command))
+                return 1u8
+            },
+            .Some(a) => {
+                if command == "reference-file" {
+                    match p_opt {
+                        .None => {
+                            emit_error(local_usage_error(command))
+                            return 1u8
+                        },
+                        .Some(ref_path) => {
+                            let o = std.json.object()
+                            o.push("mix", vstr(a))
+                            o.push("reference", vstr(ref_path))
+                            o.push("summary", .Bool { value: end == .Some("--summary") })
+                            return run_local_op(command, o.finish())
+                        },
+                    }
+                } else {
+                    let o = std.json.object()
+                    o.push("vocal", vstr(a))
+                    match p_opt {
+                        .Some(bed_path) => if bed_path != "--summary" { o.push("bed", vstr(bed_path)) },
+                        .None => {},
+                    }
+                    return run_local_op(command, o.finish())
+                }
+            },
+        }
+    }
+
+    if command == "mcp" {
+        return mcp_serve()
+    }
+
+    if command == "scan-plugins" {
+        if argv.len() <= 1u64 {
+            emit_error(usage_error("Usage: soundloop scan-plugins <dir...>"))
+            return 1u8
+        }
+        let dirs: Vec<str> = Vec.new<str>()
+        for i in 1..argv.len() { dirs.push(argv[i].clone()) }
+        let o = std.json.object()
+        o.push("dirs", str_list(dirs))
+        return run_local_op(command, o.finish())
+    }
+
+    if command == "new" {
+        let has_extra: bool = match arg {
+            .None => true,
+            .Some(a) => if a == "--file" { end.is_some() } else { path.is_some() },
+        }
+        if has_extra {
+            emit_error(local_usage_error(command))
+            return 1u8
+        }
+        let tools: std.json.Value = filtered_tools()
+        let args: std.json.Value = match json_input(arg, path, "create", tools) {
+            .Err(e) => {
+                emit_error(e)
+                return 1u8
+            },
+            .Ok(v) => v,
+        }
+        let src_ok: bool = match member(args, "source") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.trim().len() > 0u64,
+                .None => false,
+            },
+            .None => false,
+        }
+        if !src_ok {
+            emit_error(usage_error("new requires PsychoScript source; use create for an empty session"))
+            return 1u8
+        }
+        return run_local_op("create", args)
+    }
+
+    if command == "unpack" {
+        match arg {
+            .None => {
+                emit_error(local_usage_error(command))
+                return 1u8
+            },
+            .Some(a) => {
+                let o = std.json.object()
+                o.push("path", vstr(a))
+                return run_local_op(command, o.finish())
+            },
+        }
+    }
+
+    if command == "soundfont-list" {
+        if arg.is_none() || path.is_some() {
+            emit_error(local_usage_error(command))
+            return 1u8
+        }
+        let o = std.json.object()
+        o.push("path", vstr(arg ?? ""))
+        return run_local_op(command, o.finish())
+    }
+
+    if command == "soundfont-import" {
+        let valid_args: bool = arg.is_some() && path.is_some() && end.is_some() && argv.len() == 5u64
+        let bank_num: Option<u64> = .None
+        let prog_num: Option<u64> = .None
+        if valid_args {
+            let bank_s: str = end ?? ""
+            let prog_s: str = argv[4].clone()
+            if !all_digits(bank_s) || !all_digits(prog_s) {
+                valid_args = false
+            } else {
+                match digits_u64(bank_s) {
+                    .Some(n) => bank_num = .Some(n),
+                    .None => valid_args = false,
+                }
+                match digits_u64(prog_s) {
+                    .Some(n) => prog_num = .Some(n),
+                    .None => valid_args = false,
+                }
+            }
+        }
+        if !valid_args || bank_num.is_none() || prog_num.is_none() {
+            emit_error(usage_error("Usage: soundloop soundfont-import <session> <bank.sf2|bank.sf3> <bank> <program>"))
+            return 1u8
+        }
+        let o = std.json.object()
+        o.push("session", vstr(arg ?? ""))
+        o.push("path", vstr(path ?? ""))
+        o.push("bank", std.json.Value.from_u64(bank_num ?? 0u64))
+        o.push("program", std.json.Value.from_u64(prog_num ?? 0u64))
+        return run_local_op(command, o.finish())
+    }
+
+    if command == "import" {
+        match path {
+            .Some(p) => if ends_soundfont(p) {
+                emit_error(usage_error("Use soundfont-list <file> and soundfont-import <session> <file> <bank> <program> for SoundFonts"))
+                return 1u8
+            },
+            .None => {},
+        }
+        match (arg, path) {
+            (.Some(a), .Some(p)) => {
+                let o = std.json.object()
+                o.push("session", vstr(a))
+                o.push("path", vstr(p))
+                return run_local_op(command, o.finish())
+            },
+            _ => {
+                emit_error(local_usage_error(command))
+                return 1u8
+            },
+        }
+    }
+
+    if command == "artifact-path" {
+        let ok: bool = arg.is_some() && path.is_some()
+        if ok {
+            ok = paths.valid_digest(path ?? "")
+            match end {
+                .Some(e) => if e != "--raw" { ok = false },
+                .None => {},
+            }
+        }
+        if !ok {
+            emit_error(local_usage_error(command))
+            return 1u8
+        }
+        let o = std.json.object()
+        o.push("session", vstr(arg ?? ""))
+        o.push("artifact", vstr(path ?? ""))
+        let raw: bool = end == .Some("--raw")
+        match entry.Operations.call(command, o.finish()) {
+            .Ok(v) => {
+                if raw {
+                    match v.as_str() {
+                        .Some(s) => if write_line(s) { return 0u8 } else { return 1u8 },
+                        .None => if write_line(v.encode()) { return 0u8 } else { return 1u8 },
+                    }
+                } else {
+                    if write_line(v.encode()) { return 0u8 } else { return 1u8 }
+                }
+            },
+            .Err(e) => {
+                emit_error(sanitize_error(project_value(e)))
+                return 1u8
+            },
+        }
+    }
+
+    if command == "monitor" {
+        match (arg, path, end) {
+            (.Some(a), .Some(from_s), .Some(until_s)) => {
+                let ok_nums: bool = true
+                let from_v: std.json.Value = .Null
+                let until_v: std.json.Value = .Null
+                match number_value(from_s) {
+                    .Some(v) => from_v = v,
+                    .None => ok_nums = false,
+                }
+                match number_value(until_s) {
+                    .Some(v) => until_v = v,
+                    .None => ok_nums = false,
+                }
+                if !ok_nums {
+                    emit_error(local_usage_error(command))
+                    return 1u8
+                }
+                let o = std.json.object()
+                o.push("session", vstr(a))
+                o.push("fromBar", from_v)
+                o.push("untilBar", until_v)
+                return run_local_op(command, o.finish())
+            },
+            _ => {
+                emit_error(local_usage_error(command))
+                return 1u8
+            },
+        }
+    }
+
+    let tools: std.json.Value = filtered_tools()
+    run_tool(command, arg, path, end, tools)
+}
