@@ -309,3 +309,29 @@ test "native-denoise-stereo-linked-and-tonal-guard" {
     let loss_db = 10.0 * std.f64.log10(before_sq / after_sq)
     assert loss_db < 0.5 && loss_db > -0.5
 }
+
+test "native-denoise-stereo-of-equal-channels-equals-mono" {
+    let sr: u64 = 16000
+    let n: u64 = 12000
+    let noise: u64 = 7
+    let samples: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        noise = (noise * 1103515245 + 12345) % 2147483648
+        let hiss = (noise.to_f64() / 2147483648.0 - 0.5) * 0.02
+        let tone = if i > 5000 && i < 9000 { 0.4 * std.f64.sin(i.to_f64() * 0.17) } else { 0.0 }
+        samples.push((hiss + tone + 0.01).to_f32())
+    }
+    let pair: Vec<Vec<f32>> = Vec.new()
+    pair.push(samples.clone())
+    pair.push(samples.clone())
+    let (single, _) = expect_denoise(denoise(mono(sr, samples), .Null))?
+    let (double, _) = expect_denoise(denoise(wav.Audio { rate: sr, channels: pair }, .Null))?
+    let energy: f64 = 0.0
+    for i in 0..n {
+        let want = single.channels[0][i].to_f64()
+        energy += want * want
+        assert close(double.channels[0][i].to_f64(), want, 1e-6)
+        assert close(double.channels[1][i].to_f64(), want, 1e-6)
+    }
+    assert energy > 1.0
+}
