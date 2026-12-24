@@ -19,11 +19,14 @@ two-bar preview.
 1. Open/attach the session; read the score and head revision with `read` (omit
    `revision` for head; it returns `{revision, score}`).
 2. Design sound before arranging. Run `capabilities`, `guide design`,
-   `guide instruments`, `lab`, `patches` and `device {}`. Author or adapt at
-   least one brief-specific `dsl` voice for the signature sound (usually the
-   hook, low end or drums) from the [sound design starter](sound-design.md),
-   compile it with `dsl` and probe it across register and velocity before
-   arranging. Built-in `patches` are reading references for synthesis
+   `guide instruments`, `lab`, `patches` and `device {}`. For realistic
+   acoustic instruments prefer recordings when the user allows external material
+   (check the licence, ask before large downloads); use `dsl` for synths,
+   textures, effects and special colours, or when no recordings are allowed.
+   Offer the user the choice. Start a brief-specific `dsl` voice from the
+   [sound design starter](sound-design.md) and compile it with `dsl`. Probe the
+   signature sound (usually the hook, low end or drums) across register and
+   velocity before arranging. Built-in `patches` are reading references for synthesis
    techniques to adapt, not defaults to leave unchanged; use stock FX
    (`stock.eq`, `stock.compressor`, `stock.saturation`, `stock.reverb`,
    `stock.delay`, ...) for mix and master; `generate` makes original material.
@@ -117,7 +120,7 @@ Use the local `soundfont-list` and `soundfont-import` commands for SF2/SF3.
 
 ## Outputs
 
-- Instrument choice, the brief-specific `dsl` voice authored or adapted, and
+- Instrument choice, the brief-specific `dsl` voice or recordings used, and
   why any placeholder or external source was chosen or explicitly authorized.
 - Editable pattern/clip IDs and the motif's musical description in ticks and
   bars (e.g. "bar 9 starts at frame 720000 at 128 BPM/48 kHz").

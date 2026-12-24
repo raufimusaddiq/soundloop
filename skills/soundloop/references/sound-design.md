@@ -1,7 +1,20 @@
 # Sound design
 
-Design a brief-specific voice first, then inspect parameters, snapshot the
+Choose the source of each sound first, then inspect parameters, snapshot the
 patch, vary exactly one control, and compare level-matched previews.
+
+## Recordings or PsychoScript
+
+For realistic acoustic instruments, prefer recordings when the user allows
+external material: check the licence and ask before large downloads. Use `dsl`
+(PsychoScript) for synths, textures, effects and special colours, or when no
+recordings are allowed. Offer the user the choice; `guide acoustic` has the
+details. Never ship an untouched default preset either way.
+
+The guide topics `resonance`, `envelopes`, `budget`, `acoustic` and `sections`
+give measured behaviour with tested examples; [DSP
+primitives](../../../docs/dsp.md#measured-behaviour-and-tested-examples) has the
+full tables.
 
 ## Starter voice
 
@@ -34,8 +47,8 @@ function voice(v, p, s, d) {
   `query?` and required `session` fields), `guide`, `guide design` and
   `guide instruments`, `workflow`, `lab`, `patches` and `device {}`.
 
-Quality bar for every sound: intentional, layered design (crafted synthesis and
-expressive articulation, never a raw default); purposeful, gain-staged,
+Quality bar for every sound: intentional, layered design (crafted synthesis or
+well-chosen recordings with expressive articulation, never a raw default); purposeful, gain-staged,
 musically timed FX (saturation, modulation, EQ, dynamics) with no mud, clicks,
 ringing or aliasing. Test nonlinear stages at oversampled settings when needed
 and keep the mix headroom intact.
@@ -44,9 +57,9 @@ and keep the mix headroom intact.
 
 1. Cold start with `capabilities`, `guide design`, `guide instruments`,
    `lab`, `patches`/`patch`, `device {}` and `device {type}`. Design from
-   the brief: every project authors or adapts at least one brief-specific
-   `dsl` voice for its signature sound (hook, low end or drums), starting
-   from the starter above, and probes it before arranging. Built-in
+   the brief: choose recordings or `dsl` as described above, give the signature
+   sound (hook, low end or drums) a brief-specific design, starting a `dsl`
+   voice from the starter above, and probe it before arranging. Built-in
    `patches` are reading references for synthesis techniques to adapt, not
    defaults to drop in; use stock FX (`stock.eq`, `stock.compressor`,
    `stock.saturation`, `stock.reverb`, `stock.delay`, ...) for mix and
@@ -169,7 +182,8 @@ and keep the mix headroom intact.
 
 ## Outputs
 
-- Chosen instrument or device, which `dsl` voice was authored or adapted, and
+- Chosen instrument or device, which `dsl` voice was authored or adapted or
+  which recordings were used (with licence), and
   whether any preset was a brief-requested placeholder or authorized external;
   availability vs probed/tested behavior stated plainly.
 - Changed parameter ID with old → new value and unit.
