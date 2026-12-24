@@ -854,6 +854,15 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
     let sr: u64 = jget(master_plan, "sampleRate").as_u64() ?? 48000u64
     let frames: u64 = jget(master_plan, "frames").as_u64() ?? 0u64
     let origin: u64 = jget(master_plan, "fromFrame").as_u64() ?? 0u64
+    let disk = renderer.Disk.open(home)
+    let answer_key: str = if only_built_in(score) { renderer.Disk.answer_key(disk, [revision.clone(), args.encode()]) } else { "" }
+    if renderer.Disk.answer(disk, answer_key) is .Some(stored) {
+        let kept: std.json.Value = try { std.json.Value.parse(stored)? } catch { std.json.Bad { .. } => .Null }
+        if jtext(kept, "revision") == revision {
+            progress.record(dir, revision, .None, "mix", bval(true))?
+            return .Ok(with_mix_warnings(home, score, kept))
+        }
+    }
     let taps: Vec<str> = ["master"]
     for i in 0..ids.len() { taps.push(ids[i].clone()) }
     let inserts: Vec<renderer.Insert> = []
@@ -865,7 +874,7 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
     for _ in 0..taps.len() { hisses.push(faults.Hiss.new(sr)) }
     let stolen: Vec<faults.Stolen> = []
     let failed: str = ""
-    let shared: Option<std.json.Value> = renderer.stream_stored(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, renderer.Disk.open(home), mut stolen, { w, l, r =>
+    let shared: Option<std.json.Value> = renderer.stream_stored(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, disk, mut stolen, { w, l, r =>
         if w < meters.len() {
             faults.Hiss.push(mut hisses[w], l, r)
             match tap_push(mut meters[w], l, r) {
@@ -1000,13 +1009,35 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
     let limited = faults.warned(faults.limiter_findings(telemetry, grid, sr, origin))
     if !limited.is_empty() { out.push("limiter", push_value_list(limited)) }
     out.push("bandMethod", sval(BAND_METHOD))
-    let mix_warns: Vec<str> = mix_warnings(home, score)
-    if mix_warns.len() > 0u64 {
-        let warn_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
-        for i in 0..mix_warns.len() { warn_items.push(sval(mix_warns[i].clone())) }
-        out.push("warnings", .List { items: warn_items })
+    let body = out.finish()
+    let _ = renderer.Disk.keep_answer(disk, answer_key, body.encode())
+    .Ok(with_mix_warnings(home, score, body))
+}
+
+priv fn recorded_faults(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn only_built_in(score: std.json.Value) -> bool {
+    let devices: std.json.Value = jget(score, "devices")
+    for i in 0..devices.len() {
+        let kind: str = jtext(devices.at(i) ?? .Null, "type")
+        if kind != "dsl" && !kind.starts_with("stock.") { return false }
     }
-    .Ok(out.finish())
+    true
+}
+
+priv fn with_mix_warnings(home: str, score: std.json.Value, body: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let found: Vec<str> = mix_warnings(home, score)
+    if found.len() == 0u64 { return body.clone() }
+    let .Object { keys, values } = body.clone() else { return body.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys.get(i).clone(), values.get(i).clone()) }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..found.len() { items.push(sval(found[i].clone())) }
+    out.push("warnings", .List { items: items })
+    out.finish()
 }
 
 priv fn rule_evidence(rule_id: str, value: Option<f64>, null_triggers: bool) -> std.json.Value {
@@ -1592,11 +1623,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     let warnings_value: std.json.Value = push_value_list(mut_warnings)
     let voices: std.json.Value = .Null
     let faults_path: str = std.path.join(std.path.join(dir, "faults"), "${audio_id}.json")
-    let has_faults = try { std.sys.Fs.exists(faults_path)? } catch { std.sys.IoError { .. } => return .Err("IO_ERROR: Cannot read the render faults") }
-    if has_faults {
-        let recorded: str = try { std.sys.Fs.read_text(faults_path)? } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => return .Err("IO_ERROR: Cannot read the render faults"),
-        }
+    if recorded_faults(faults_path) is .Some(recorded) {
         let held: std.json.Value = try { std.json.Value.parse(recorded)? } catch { std.json.Bad { .. } => .Null }
         voices = jget(held, "findings")
     }
