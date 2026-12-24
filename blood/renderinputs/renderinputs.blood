@@ -218,7 +218,11 @@ priv fn read_hash(dir: str, hash: str, limit: u64) -> Result<std.bytes.Bytes, st
     if !paths.valid_digest(hash) { return .Err("BAD_ASSET: invalid asset digest") }
     match libraries.read_asset(dir, hash, limit) {
         .Ok(bytes) => .Ok(bytes),
-        .Err(e) => .Err(e),
+        .Err(e) => {
+            if e.starts_with("CORRUPT:") { return .Err("ERROR: asset ${hash} does not match its bytes") }
+            if e.starts_with("MISSING:") { return .Err("ERROR: missing asset ${hash}") }
+            .Err(e)
+        },
     }
 }
 
@@ -243,6 +247,36 @@ priv fn audio_header(bytes: [u8]) -> Result<(u64, u64), str> {
         return .Ok((total, rate))
     }
     .Err("unsupported audio container (expected WAV or FLAC)")
+}
+
+pub fn clip_info(dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let wanted: Set<str> = Set.new<str>()
+    let tracks = key(score, "tracks")
+    if tracks.is_array() {
+        for i in 0..tracks.len() {
+            let track = tracks.at(i) ?? .Null
+            if key(track, "mute").as_bool() == .Some(true) { continue }
+            let clips = key(track, "audioClips")
+            if !clips.is_array() { continue }
+            for k in 0..clips.len() {
+                let clip = clips.at(k) ?? .Null
+                if key(clip, "muted").as_bool() != .Some(true) { let _ = wanted.insert(text(clip, "asset")) }
+            }
+        }
+    }
+    let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let assets = key(score, "assets")
+    if assets.is_array() {
+        for i in 0..assets.len() {
+            let asset = assets.at(i) ?? .Null
+            let hash = text(asset, "hash")
+            if !wanted.contains(hash) && !wanted.contains(text(asset, "id")) { continue }
+            if !(file_stamp(std.path.join(std.path.join(dir, "assets"), hash)) is .Null) { kept.push(asset) }
+        }
+    }
+    let part = std.json.object()
+    part.push("assets", .List { items: kept })
+    asset_info(dir, part.finish())
 }
 
 pub fn asset_info(dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
@@ -1438,6 +1472,36 @@ pub fn material(home: str, dir: str, score: std.json.Value, rate: u64) -> std.js
             let track = tracks.at(i) ?? .Null
             out.push(key(track, "id"))
             out.push(key(track, "audioClips"))
+        }
+    }
+    .List { items: out }
+}
+
+priv fn file_stamp(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match found {
+        .Some(stat) => .Str { value: "${stat.len}:${stat.modified.ns}:${stat.changed.ns}:${stat.inode}" },
+        .None => .Null,
+    }
+}
+
+pub fn stamps(home: str, dir: str, score: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let assets = key(score, "assets")
+    if assets.is_array() {
+        for i in 0..assets.len() {
+            let hash = text(assets.at(i) ?? .Null, "hash")
+            if paths.valid_digest(hash) { out.push(file_stamp(std.path.join(std.path.join(dir, "assets"), hash))) }
+        }
+    }
+    let packages = key(score, "packages")
+    if packages.is_array() {
+        for i in 0..packages.len() {
+            if samplesets.artifact_path(home, packages.at(i) ?? .Null) is .Some(path) { out.push(file_stamp(path)) }
         }
     }
     .List { items: out }

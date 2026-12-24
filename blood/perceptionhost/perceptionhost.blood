@@ -283,28 +283,18 @@ priv fn asset_digest(score: std.json.Value, id: str) -> Result<str, str> {
     .Err("MISSING: Missing audio asset ${id}")
 }
 
-pub fn layer_assets(dir: str, score: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+pub fn layer_assets(dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let out = std.json.object()
-    let assets = score.get("assets") ?? .Null
-    if !assets.is_array() { return out.finish() }
-    for i in 0..assets.len() {
-        let asset = assets.at(i) ?? .Null
-        let hash = (asset.get("hash") ?? .Null).as_str() ?? ""
-        let single = std.json.object()
-        let one: buf<std.json.Value> = std.buf.new<std.json.Value>()
-        one.push(asset)
-        single.push("assets", .List { items: one })
-        let info = match renderinputs.asset_info(dir, single.finish()) {
-            .Ok(found) => ((found.get("assets") ?? .Null).get(hash)) ?? .Null,
-            .Err(_) => std.json.Value.Null,
+    let info = renderinputs.clip_info(dir, score)?
+    if (info.get("assets") ?? .Null) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let entry = std.json.object()
+            entry.push("frames", values[i].get("frames") ?? .Null)
+            entry.push("sampleRate", values[i].get("rate") ?? .Null)
+            out.push(keys[i], entry.finish())
         }
-        if !info.is_object() { continue }
-        let entry = std.json.object()
-        entry.push("frames", info.get("frames") ?? .Null)
-        entry.push("sampleRate", info.get("rate") ?? .Null)
-        out.push(hash, entry.finish())
     }
-    out.finish()
+    .Ok(out.finish())
 }
 
 priv fn plan_args(args: std.json.Value) -> std.json.Value {
@@ -2050,7 +2040,8 @@ pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value
         match open_session(home, args) {
             .Ok(session) => {
                 let (score, revision, dir) = session
-                match structure.layers_with(score, args, layer_assets(dir, score)) {
+                let sources = layer_assets(dir, score)?
+                match structure.layers_with(score, args, sources) {
                     .Ok(v) => {
                         match progress.record(dir, revision, .None, "layers", bv(true)) {
                             .Ok(_) => .Ok(merge_revision(revision, v)),

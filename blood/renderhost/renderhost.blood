@@ -30,7 +30,10 @@ priv fn merge(key: str, first: std.json.Value, object: std.json.Value) -> std.js
 priv const MEMO_BYTES: u64 = 64 * 1024 * 1024
 
 priv fn inputs_of(mut host: publication.Host, home: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<(str, renderinputs.Inputs), str> needs { std.sys.Fs } {
-    let material = identity.hash(renderinputs.material(home, dir, score, 48000))
+    let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    parts.push(renderinputs.material(home, dir, score, 48000))
+    parts.push(renderinputs.stamps(home, dir, score))
+    let material = identity.hash(.List { items: parts })
     let held = std.mem.replace<Option<renderinputs.Inputs>>(mut host.memo, .None)
     if material == host.memo_key && value(args, "verifyCache").as_bool() != .Some(true) {
         if held is .Some(inputs) { return .Ok((material, inputs)) }

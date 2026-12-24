@@ -49,9 +49,15 @@ pub fn local_input_text(bytes: [u8], cap: u64) -> Result<str, str> {
     .Ok(std.text.from_utf8_lossy(bytes))
 }
 
-pub fn clip_utf8(text: str, cap: u64) -> str {
-    let at: u64 = std.text.floor_char_boundary(text, cap)
-    text[0..at].clone()
+pub fn utf16_cut(text: str, units: u64) -> u64 {
+    let used: u64 = 0
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 0x80 && b < 0xC0 { continue }
+        used += if b >= 0xF0 { 2u64 } else { 1u64 }
+        if used > units { return i }
+    }
+    text.len()
 }
 
 pub fn session_dir(root: str, id: str) -> Result<str, str> needs { std.sys.Fs } {

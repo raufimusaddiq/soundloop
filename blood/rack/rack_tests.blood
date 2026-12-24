@@ -5,7 +5,7 @@ priv fn close(a: f64, b: f64, eps: f64) -> bool {
 }
 
 priv fn empty_device() -> Device {
-    Device { kind: "", tag: 0, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None }
+    Device { kind: "", tag: 0, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 }
 }
 
 priv fn open_ok(kind: str, params: str, rate: u64) -> Device {
@@ -127,7 +127,7 @@ test "native-rack-open-validation-and-unknown-controls" {
     eg.left[0] = 1.0
     eg.right[0] = 1.0
     assert process(mut d, mut eg, ev).is_ok()
-    assert close(eg.left[0].to_f64(), 0.501187, 1e-5)
+    assert close(eg.left[0].to_f64(), 0.501187, 1e-6)
     let bad_ev = signal.Context { events: [signal.Automation { offset: 0, parameter: "bogus", value: 1.0 }] }
     assert process(mut d, mut signal.silence(4), bad_ev).is_err()
     let comp = open_ok("stock.compressor", "{}", 48000)
@@ -310,7 +310,7 @@ test "native-rack-set-param-dispatch" {
     b.left[0] = 1.0
     b.right[0] = 1.0
     assert process(mut g, mut b, signal.Context {}).is_ok()
-    assert close(b.left[0].to_f64(), 0.501187, 1e-5)
+    assert close(b.left[0].to_f64(), 0.501187, 1e-6)
     assert set_param(mut g, "bogus", 1.0).is_err()
     let c = open_ok("stock.compressor", "{}", 48000)
     assert set_param(mut c, "thresholdDbfs", -20.0).is_ok()
@@ -402,4 +402,31 @@ test "native-rack-schedule-choke-delegates-to-multisampler" {
     assert schedule_choke(mut d, 4, 0).is_err()
     let g = open_ok("stock.gain", "{}", 48000)
     assert schedule_choke(mut g, 4, 1).is_err()
+}
+
+priv fn meter(d: Device, key: str) -> Option<f64> {
+    match telemetry(d).get_view(key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+test "native-rack-dsl-telemetry-counts-blocks-and-holds-the-peak" {
+    let prog = match dspvm.compile("function process(l, r, p, s, d, ctx) {\n return [l * 2, r]\n}") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let .Ok(d) = open_dsl(prog, .Null, .Null, 48000) else { assert false; return }
+    let silent = signal.Block { left: mono([0.0, 0.0]), right: mono([0.0, 0.0]) }
+    assert process(mut d, mut silent, signal.Context {}).is_ok()
+    assert meter(d, "peak") == .Some(0.0)
+    assert meter(d, "calls") == .Some(1.0)
+    let loud = signal.Block { left: mono([0.25, -0.375]), right: mono([0.5, 0.0]) }
+    assert process(mut d, mut loud, signal.Context {}).is_ok()
+    assert process(mut d, mut silent, signal.Context {}).is_ok()
+    assert meter(d, "peak") == .Some(0.75)
+    assert meter(d, "calls") == .Some(3.0)
+    reset(mut d)
+    assert meter(d, "peak") == .Some(0.0)
+    assert meter(d, "calls") == .Some(0.0)
 }

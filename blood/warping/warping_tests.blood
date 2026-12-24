@@ -115,7 +115,7 @@ test "native-poly-formant-and-beats-stretch" {
     let beats = ok(warping.warp(inp, rate, "beats", 6144, 0.0, false, Vec.new()))
     assert beats.left.len() == 6144
     let bz = zero_cross_rate(beats, rate)
-    assert absf(bz - 500.0) < 20.0
+    assert bz == 476.5625
     assert rms(beats) > 0.1
 }
 
@@ -155,4 +155,55 @@ test "native-clamps-extreme-pitch-and-formant" {
     let poly = ok(warping.warp(inp, rate, "poly", 1024, 24.0, true, Vec.new()))
     assert poly.left.len() == 1024
     assert poly.left[100].to_f64().is_finite()
+}
+
+priv fn triangle(n: u64, shift: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = (i + shift) % 218
+        let v = if t < 109 { t.to_f64() - 54.0 } else { 163.0 - t.to_f64() }
+        x.push((v / 128.0).to_f32())
+    }
+    x
+}
+
+priv fn hits(n: u64, salt: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(n)
+    let seed: u64 = 7 + salt
+    for i in 0..n {
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        let age = i % 6000
+        let d = if age < 1500 { (1500 - age).to_f64() / 1500.0 } else { 0.0 }
+        x.push(((((seed / 65536).to_f64() - 32768.0) / 32768.0) * d * d).to_f32())
+    }
+    x
+}
+
+priv fn matches_legacy(input: signal.Block, rate: u64, frames: u64, peak: f64, level: f64, spots: [f64]) -> bool {
+    let out = ok(warping.warp(input, rate, "beats", frames, 0.0, true, Vec.new()))
+    if out.left.len() != frames || out.right.len() != frames { return false }
+    let high = 0.0
+    let sum = 0.0
+    for i in 0..frames {
+        let a = out.left[i].to_f64()
+        let b = out.right[i].to_f64()
+        high = std.f64.maximum(high, std.f64.maximum(absf(a), absf(b)))
+        sum += a * a + b * b
+    }
+    if absf(high - peak) > 0.000001 || absf((sum / (2.0 * frames.to_f64())).sqrt() - level) > 0.000001 { return false }
+    let at: [u64; 5] = [700, frames / 4, frames / 2, (3 * frames) / 4, frames - 300]
+    for k in 0..5u64 {
+        if absf(out.left[at[k]].to_f64() - spots[2 * k]) > 0.000001 { return false }
+        if absf(out.right[at[k]].to_f64() - spots[2 * k + 1]) > 0.000001 { return false }
+    }
+    true
+}
+
+test "native-beats-warp-matches-legacy-samples" {
+    let mono: [f64; 10] = [-0.0625, -0.0625, -0.3046875, -0.3046875, -0.1875, -0.1875, -0.0703125, -0.0703125, -0.2578125, -0.2578125]
+    assert matches_legacy(signal.Block { left: triangle(24000, 0), right: triangle(24000, 0) }, 48000, 17500, 0.421875, 0.24577676248507652, mono[0..10])
+    let noise: [f64; 10] = [0.2638802230358124, -0.046059027314186096, 0.24374407529830933, -0.8255309462547302, -0.06587143242359161, -0.24113650619983673, -0.7111543416976929, 0.4402330815792084, 0.0, 0.0]
+    assert matches_legacy(signal.Block { left: hits(24000, 0), right: hits(24000, 1) }, 44100, 43641, 0.9939452409744263, 0.09973591116735127, noise[0..10])
+    let pair: [f64; 10] = [-0.0625, 0.0703125, 0.375, 0.34375, -0.3203125, -0.3984375, 0.265625, 0.3984375, 0.421875, 0.296875]
+    assert matches_legacy(signal.Block { left: triangle(24000, 0), right: triangle(24000, 17) }, 48000, 10000, 0.421875, 0.24546863702304542, pair[0..10])
 }

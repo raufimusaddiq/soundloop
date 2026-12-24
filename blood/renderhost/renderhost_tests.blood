@@ -371,3 +371,40 @@ test "native-renderhost-warm-bounce-after-a-preset-edit-matches-a-fresh-host" {
         warm_matches_fresh(temp.path(), [edit_score(60, "stock.kit", 1), edit_score(60, "stock.winds", 1)], 1)
     }
 }
+
+priv fn refused(mut host: publication.Host, home: str) -> str needs { std.sys.Fs } {
+    let args = std.json.object()
+    args.push("session", .Str { value: "clip" })
+    match call(mut host, home, "bounce", args.finish(), cache.BlockCache.default()) {
+        .Ok(_) => "",
+        .Err(why) => why,
+    }
+}
+
+test "native-renderhost-warm-bounce-notices-a-damaged-or-missing-sample" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let good = gen_audio("sine-clip44")
+        let hash = identity.digest(good.view_of())
+        let score = std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[],\"assets\":[{\"id\":\"$hash\",\"hash\":\"$hash\"}],\"tracks\":[{\"id\":\"a\",\"name\":\"a\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"$hash\",\"anchor\":{\"tick\":0}}]}]}")?
+        if store.create(home, "clip", score) is .Err(why) { std.test.fail_msg(why) }
+        let folder = std.path.join(std.path.join(std.path.join(home, "sessions"), "clip"), "assets")
+        std.sys.Fs.make_dir_all(folder)?
+        let path = std.path.join(folder, hash)
+        std.sys.Fs.write_atomic(path, good.view_of())?
+        let host = publication.Host.new()
+        let first = bounced(mut host, home, "clip", false)
+        assert first != ""
+        assert bounced(mut host, home, "clip", false) == first
+        let bad = good.clone()
+        bad[good.len() - 1] = bad[good.len() - 1] ^ 1u8
+        std.sys.Fs.write_atomic(path, bad.view_of())?
+        assert refused(mut host, home) != ""
+        std.sys.Fs.remove(path)?
+        assert refused(mut host, home) != ""
+        std.sys.Fs.write_atomic(path, good.view_of())?
+        assert bounced(mut host, home, "clip", false) == first
+    }
+}

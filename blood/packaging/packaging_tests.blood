@@ -317,6 +317,22 @@ priv fn tiny_wav() -> Vec<u8> {
     out
 }
 
+test "native-dawproject-stem-names-replace-utf16-units" {
+    let score = parse(r####"
+{"version":1,"bpm":120,
+ "patterns":[{"id":"p","length":480,"notes":[{"id":"n","at":0,"pitch":60,"duration":240,"velocity":100}]}],
+ "tracks":[{"id":"t 1/é€😀","name":"Lead","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}
+"####)
+    let stems: Vec<packaging.Stem> = [packaging.Stem { track_id: "t 1/é€😀", wav: tiny_wav(), frames: 4800u64, sample_rate: 48000u64 }]
+    let result = match packaging.export_with_stems(score, parse("{}"), move stems) {
+        .Ok(v) => v,
+        .Err(e) => { std.test.fail_msg(e); (Vec.new<u8>(), std.json.Value.Null) }
+    }
+    let entries = entries_of(result.0)
+    assert entries.len() == 3u64
+    assert entries[2].name == "audio/t_1_____.wav"
+}
+
 test "native-dawproject-stems-tracks-lanes-and-files" {
     let score = parse(r####"
 {"version":1,"bpm":120,

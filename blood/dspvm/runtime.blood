@@ -822,6 +822,29 @@ priv fn voice_field(v: VoiceState, field: u64, sr: f64, bpm: f64, controls: Cont
     0.0
 }
 
+@inline(always)
+priv fn js_rem(a: f64, b: f64) -> f64 { a - std.f64.trunc(a / b) * b }
+
+@inline(always)
+priv fn js_pow(a: f64, b: f64) -> f64 {
+    if std.f64.is_finite(b) {
+        if b >= 0.0 && b <= 1000.0 && std.f64.floor(b) == b {
+            let result = 1.0
+            let base = a
+            let left = b.to_u64()
+            while left > 0 {
+                if (left & 1) == 1 { result *= base }
+                base *= base
+                left = left >> 1
+            }
+            return result
+        }
+        return std.f64.pow(a, b)
+    }
+    if std.f64.abs(a) == 1.0 || b != b { return 0.0 / 0.0 }
+    std.f64.pow(a, b)
+}
+
 @overflow(wrap)
 @inline(always)
 priv fn math_apply(id: u64, a: f64, b: f64) -> f64 {
@@ -831,7 +854,7 @@ priv fn math_apply(id: u64, a: f64, b: f64) -> f64 {
     if id == MATH_TANH { return std.f64.tanh(a) }
     if id == MATH_EXP { return std.f64.exp(a) }
     if id == MATH_LOG { return std.f64.ln(a) }
-    if id == MATH_POW { return std.f64.pow(a, b) }
+    if id == MATH_POW { return js_pow(a, b) }
     if id == MATH_SQRT { return std.f64.sqrt(a) }
     if id == MATH_ABS { return std.f64.abs(a) }
     if id == MATH_SIGN {
@@ -857,7 +880,7 @@ priv fn polyblep(p: f64, d: f64) -> f64 {
             res = t + t - t * t - 1.0
         } else if p > 1.0 - d {
             let t = (p - 1.0) / d
-            res = t * t + t + t + 1.0
+            res = t * t + t * 2.0 + 1.0
         }
     }
     res
@@ -1326,14 +1349,14 @@ priv fn eval_function(
                 sp -= 1
                 let b = stack[sbase + sp]
                 sp -= 1
-                stack[sbase + sp] = stack[sbase + sp] % b
+                stack[sbase + sp] = js_rem(stack[sbase + sp], b)
                 sp += 1
             },
             .Pow => {
                 sp -= 1
                 let b = stack[sbase + sp]
                 sp -= 1
-                stack[sbase + sp] = std.f64.pow(stack[sbase + sp], b)
+                stack[sbase + sp] = js_pow(stack[sbase + sp], b)
                 sp += 1
             },
             .Neg => {

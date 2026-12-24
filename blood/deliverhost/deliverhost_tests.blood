@@ -838,3 +838,17 @@ test "native-probe-rejects-mixed-chain-and-reports-note-range-fields" {
         assert (tips.at(0) ?? .Null).as_str() == .Some("Set duration to 192 or less, or lengthen pattern \"probe-pattern\" to 240.")
     }
 }
+
+test "native-deliverhost-master-refuses-an-oversized-song-before-rendering" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let score = std.json.Value.parse(r####"{"version":1,"bpm":120,"patterns":[{"id":"p","length":3840,"notes":[{"id":"n","at":0,"duration":300,"pitch":60,"velocity":90}]}],"tracks":[{"id":"t","name":"T","clips":[{"pattern":"p","at":0,"repeats":360,"transpose":0}]}],"devices":[{"id":"d","type":"stock.synth","params":{}}],"chains":[{"id":"c","owner":"t","order":["d"]}]}"####)?
+        let revision: str = create_score(home, score)
+        let host: publication.Host = publication.Host.new()
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"base\":\"${revision}\",\"requestId\":\"big\",\"targetLufs\":-14}")?
+        let message: str = err_of(deliverhost.call(mut host, home, "master", args))
+        assert message.starts_with("RENDER_MEMORY: render memory budget exceeded: retained outputs for 2 taps need ")
+    }
+}

@@ -152,7 +152,7 @@ test "native-limiter-causal-lookahead-reset" {
         assert silent.left[mut_i] == 0.0f32
         mut_i += 1u64
     }
-    assert near(silent.left[58].to_f64(), 0.8881779889031589, 1e-5)
+    assert near(silent.left[58].to_f64(), 0.8881779889031589, 1e-6)
     assert near(silent.left[58].to_f64(), silent.right[58].to_f64(), 1e-7)
     let ltel = telemetry(ld)
     assert tf(ltel, "peakGainReductionDb") > 1.0
@@ -218,19 +218,19 @@ test "native-deesser-listen-split-wide-reset" {
     let .Ok(_) = process(mut ld, mut b, signal.Context {}) else { assert false; return }
     let ir: [f64] = [0.15822078141094903, 0.17563253697395784, -0.07141352382291892, -0.19932748536957118, -0.1724476022789714]
     for i in 0..5u64 {
-        assert near(b.left[i].to_f64(), ir[i], 1e-5)
-        assert near(b.right[i].to_f64(), ir[i], 1e-5)
+        assert near(b.left[i].to_f64(), ir[i], 1e-6)
+        assert near(b.right[i].to_f64(), ir[i], 1e-6)
     }
     reset(mut ld)
     let b2 = stereo([1.0f32, 0.0, 0.0, 0.0, 0.0], [1.0f32, 0.0, 0.0, 0.0, 0.0])
     let .Ok(_) = process(mut ld, mut b2, signal.Context {}) else { assert false; return }
-    assert near(b2.left[0].to_f64(), ir[0], 1e-5)
+    assert near(b2.left[0].to_f64(), ir[0], 1e-6)
 
     let ps = std.json.Value.parse("{\"thresholdDb\":-30,\"ratio\":4,\"maxReductionDb\":12,\"attackMs\":0.05,\"releaseMs\":1,\"mode\":\"split\"}")?
     let .Ok(sd) = open("stock.deesser", ps, 48000u64) else { assert false; return }
     let bs = stereo([1.0f32], [1.0f32])
     let .Ok(_) = process(mut sd, mut bs, signal.Context {}) else { assert false; return }
-    assert near(bs.left[0].to_f64(), 0.9478217363357544, 1e-5)
+    assert near(bs.left[0].to_f64(), 0.9478217363357544, 1e-6)
     assert near(tf(telemetry(sd), "gainReductionDb"), 3.4756699715649617, 1e-4)
     reset(mut sd)
     assert tf(telemetry(sd), "gainReductionDb") == 0.0
@@ -238,7 +238,7 @@ test "native-deesser-listen-split-wide-reset" {
     let .Ok(wd) = open("stock.deesser", pw, 48000u64) else { assert false; return }
     let bw = stereo([1.0f32], [1.0f32])
     let .Ok(_) = process(mut wd, mut bw, signal.Context {}) else { assert false; return }
-    assert near(bw.left[0].to_f64(), 0.6702186465263367, 1e-5)
+    assert near(bw.left[0].to_f64(), 0.6702186465263367, 1e-6)
 }
 
 test "native-transient-envelope-reset" {
@@ -246,16 +246,16 @@ test "native-transient-envelope-reset" {
     let .Ok(d) = open("stock.transient", params, 48000u64) else { assert false; return }
     let block = stereo([1.0f32, 0.5, 0.25, 0.125], [1.0f32, 0.5, 0.25, 0.125])
     let .Ok(_) = process(mut d, mut block, signal.Context {}) else { assert false; return }
-    assert near(block.left[0].to_f64(), 1.040617195392696, 1e-5)
-    assert near(block.left[1].to_f64(), 0.5397883904953559, 1e-5)
-    assert near(block.left[2].to_f64(), 0.2792366011874174, 1e-5)
-    assert near(block.right[3].to_f64(), 0.1440988692344246, 1e-5)
+    assert near(block.left[0].to_f64(), 1.040617195392696, 1e-6)
+    assert near(block.left[1].to_f64(), 0.5397883904953559, 1e-6)
+    assert near(block.left[2].to_f64(), 0.2792366011874174, 1e-6)
+    assert near(block.right[3].to_f64(), 0.1440988692344246, 1e-6)
     assert near(tf(telemetry(d), "gainDb"), 6.0, 1e-4)
     reset(mut d)
     assert tf(telemetry(d), "gainDb") == 0.0
     let again = stereo([1.0f32, 0.5], [1.0f32, 0.5])
     let .Ok(_) = process(mut d, mut again, signal.Context {}) else { assert false; return }
-    assert near(again.left[0].to_f64(), 1.040617195392696, 1e-5)
+    assert near(again.left[0].to_f64(), 1.040617195392696, 1e-6)
 }
 
 
@@ -297,7 +297,7 @@ test "native-param-fallback-validation" {
     let .Ok(dd) = open("stock.deesser", dn, 48000u64) else { assert false; return }
     let db = stereo([1.0f32], [1.0f32])
     let .Ok(_) = process(mut dd, mut db, signal.Context {}) else { assert false; return }
-    assert near(db.left[0].to_f64(), 0.9478217363357544, 1e-5)
+    assert near(db.left[0].to_f64(), 0.9478217363357544, 1e-6)
     assert near(tf(telemetry(dd), "gainReductionDb"), 3.4756699715649617, 1e-4)
 
     let mn = std.json.Value.parse("{\"bands\":\"3\",\"lowHz\":100,\"highHz\":300,\"band1ThresholdDb\":-30,\"band1Ratio\":2,\"band1AttackMs\":0,\"band1ReleaseMs\":1,\"band1Bypass\":1,\"band2Bypass\":true,\"band3Bypass\":true}")?
@@ -510,7 +510,7 @@ test "native-set-param-multiband-deesser-transient-boundary" {
     assert set_param(mut ldev, "listen", 1.0).is_ok()
     let listen_out = stereo([1.0f32], [1.0f32])
     let .Ok(_) = process(mut ldev, mut listen_out, signal.Context {}) else { assert false; return }
-    assert near(listen_out.left[0].to_f64(), 0.15822078141094903, 1e-5)
+    assert near(listen_out.left[0].to_f64(), 0.15822078141094903, 1e-6)
     assert set_param(mut da, "listen", 2.0).is_err()
     assert set_param(mut da, "mode", 0.5).is_err()
     assert set_param(mut da, "thresholdDb", 1.0).is_err()

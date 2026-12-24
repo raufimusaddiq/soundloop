@@ -73,13 +73,13 @@ priv struct Power {
 }
 
 @overflow(wrap)
-priv fn col_power(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64, math: bool) {
-    let last = Power { x: regs[a + from].to_bits(), y: regs[b + from].to_bits(), value: if math { math_apply(MATH_POW, regs[a + from], regs[b + from]) } else { std.f64.pow(regs[a + from], regs[b + from]) } }
+priv fn col_power(mut regs: Vec<f64>, d: u64, a: u64, b: u64, from: u64, to: u64) {
+    let last = Power { x: regs[a + from].to_bits(), y: regs[b + from].to_bits(), value: js_pow(regs[a + from], regs[b + from]) }
     for f in from..to {
         let x = regs[a + f]
         let y = regs[b + f]
         if x.to_bits() != last.x || y.to_bits() != last.y {
-            last = Power { x: x.to_bits(), y: y.to_bits(), value: if math { math_apply(MATH_POW, x, y) } else { std.f64.pow(x, y) } }
+            last = Power { x: x.to_bits(), y: y.to_bits(), value: js_pow(x, y) }
         }
         regs[d + f] = last.value
     }
@@ -140,8 +140,8 @@ priv fn col_binary(mut regs: Vec<f64>, ins: Inst, from: u64, to: u64) {
         .Sub => col_sub(mut regs, d, a, b, from, to),
         .Mul => col_mul(mut regs, d, a, b, from, to),
         .Div => col_div(mut regs, d, a, b, from, to),
-        .Mod => for f in from..to { regs[d + f] = regs[a + f] % regs[b + f] },
-        .Pow => col_power(mut regs, d, a, b, from, to, false),
+        .Mod => for f in from..to { regs[d + f] = js_rem(regs[a + f], regs[b + f]) },
+        .Pow => col_power(mut regs, d, a, b, from, to),
         .Lt => for f in from..to { regs[d + f] = if regs[a + f] < regs[b + f] { 1.0 } else { 0.0 } },
         .Le => for f in from..to { regs[d + f] = if regs[a + f] <= regs[b + f] { 1.0 } else { 0.0 } },
         .Gt => for f in from..to { regs[d + f] = if regs[a + f] > regs[b + f] { 1.0 } else { 0.0 } },
@@ -183,7 +183,7 @@ priv fn col_math(mut regs: Vec<f64>, id: u64, d: u64, a: u64, b: u64, from: u64,
         return
     }
     if id == MATH_POW {
-        col_power(mut regs, d, a, b, from, to, true)
+        col_power(mut regs, d, a, b, from, to)
         return
     }
     for f in from..to { regs[d + f] = math_apply(id, regs[a + f], regs[b + f]) }

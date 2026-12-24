@@ -1,0 +1,124 @@
+namespace dspvm_tests
+
+@derive(Copy, std.Show)
+priv struct Operands {
+    a: f64,
+    b: f64,
+    phase: f64,
+    step: f64,
+}
+
+priv fn pick_value(mut t: std.Tape) -> f64 {
+    let special: [f64; 20] = [0.0, -0.0, 1.0, -1.0, 2.0, -3.0, 0.5, -8.0, 1000.0, 1001.0, 1e308, -1e308, 5e-324, 1.1, 0.3, 7.3, 5.5, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0]
+    if t.pick(2) == 0 { return special[t.pick(20)] }
+    (t.pick(400000).to_f64() - 200000.0) / (t.pick(4000) + 1).to_f64()
+}
+
+priv fn operands(mut t: std.Tape) -> Operands {
+    let a = pick_value(mut t)
+    let b = if t.pick(3) == 0 { t.pick(40).to_f64() - 10.0 } else { pick_value(mut t) }
+    let phase = t.pick(1001).to_f64() / 1000.0
+    let step = t.pick(1000).to_f64() / 3000.0
+    Operands { a, b, phase, step }
+}
+
+priv fn near_the_wrap(mut t: std.Tape) -> Operands {
+    let step = (t.pick(1000000) + 1).to_f64() / 3000017.0
+    let phase = 1.0 - step * (t.pick(999983).to_f64() / 999983.0)
+    Operands { a: 0.0, b: 0.0, phase, step }
+}
+
+priv fn bits(v: f64) -> str {
+    if v != v { "nan" } else { "${v.to_bits()}" }
+}
+
+priv fn run_source(body: str, a: f64, b: f64, reference: bool) -> str {
+    let source = "function process(l, r, p, s, d, ctx) {\n $body\n}"
+    let prog = match dspvm.compile(source) {
+        .Ok(v) => v,
+        .Err(e) => return dspvm.Error.text(e),
+    }
+    let inst = match dspvm.Program.instantiate(prog, .Null) {
+        .Ok(v) => v,
+        .Err(e) => return dspvm.Error.text(e),
+    }
+    if reference { dspvm.Instance.use_reference(mut inst) }
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    for _ in 0..7 {
+        left.push(a)
+        right.push(b)
+    }
+    match dspvm.Instance.process(mut inst, left, right, []) {
+        .Ok(out) => "${bits(out.left[6])} ${bits(out.right[6])}",
+        .Err(e) => dspvm.Error.text(e),
+    }
+}
+
+priv fn plain_rem(a: f64, b: f64) -> f64 { a - std.f64.trunc(a / b) * b }
+
+priv fn squares(a: f64, n: u64) -> f64 {
+    let result = 1.0
+    let base = a
+    for k in 0..10u32 {
+        if (n >> k) % 2 == 1 { result *= base }
+        base *= base
+    }
+    result
+}
+
+priv fn plain_pow(a: f64, b: f64) -> f64 {
+    if b != b || (std.f64.abs(a) == 1.0 && !std.f64.is_finite(b)) { return 0.0 / 0.0 }
+    if std.f64.floor(b) == b && b >= 0.0 && b <= 1000.0 { return squares(a, b.to_u64()) }
+    std.f64.pow(a, b)
+}
+
+priv fn plain_blep(p: f64, d: f64) -> f64 {
+    if !(d > 0.0) { return 0.0 }
+    if p < d { return (p / d) * 2.0 - (p / d) * (p / d) - 1.0 }
+    if p > 1.0 - d {
+        let t = (p - 1.0) / d
+        return t * t + t * 2.0 + 1.0
+    }
+    0.0
+}
+
+test "native-dsl-remainder-and-power-follow-the-legacy-formulas" {
+    let bodies: [str; 3] = ["return [l % r, Math.pow(l, r)]", "let a = l\n a %= r\n let b = l\n b **= r\n return [a, b]", "return [l % r, l ** r]"]
+    for i in 0..3u64 {
+        let body = bodies[i]
+        for way in 0..2u64 {
+            verify.compare(
+                verify.TrialOptions { seed: 7 + i, trials: 150 },
+                { mut t => operands(mut t) },
+                { o => run_source(body, o.a, o.b, way == 1) },
+                { o => "${bits(plain_rem(o.a, o.b))} ${bits(plain_pow(o.a, o.b))}" },
+            )
+        }
+    }
+}
+
+test "native-dsl-oscillators-follow-the-legacy-term-order" {
+    for way in 0..2u64 {
+        verify.compare(
+            verify.TrialOptions { seed: 11, trials: 300 },
+            { mut t => near_the_wrap(mut t) },
+            { o => run_source("return [saw(l, r), square(l, r)]", o.phase, o.step, way == 1) },
+            { o =>
+                let base = if o.phase < 0.5 { 1.0 } else { -1.0 }
+                let half = o.phase + 0.5 - std.f64.floor(o.phase + 0.5)
+                "${bits(2.0 * o.phase - 1.0 - plain_blep(o.phase, o.step))} ${bits(base + plain_blep(o.phase, o.step) - plain_blep(half, o.step))}"
+            },
+        )
+    }
+}
+
+test "native-dsl-constant-math-matches-values-recorded-from-legacy" {
+    for way in 0..2u64 {
+        let reference = way == 1
+        assert run_source("return [Math.pow(1.1, 7), Math.pow(-2.8878000508993864, 28)]", 0.0, 0.0, reference) == "4611455060778057431 4799887113814846655"
+        assert run_source("return [l % r, Math.pow(l, r)]", 5.5, 0.3, reference).starts_with("4591870180066957760 ")
+        assert run_source("const q = Math.pow(1, 0 / 0)\n return [q, (-1) ** (1 / 0)]", 0.0, 0.0, reference) == "nan nan"
+        assert run_source("return [5 % (1 / 0), -7 % 0]", 0.0, 0.0, reference) == "nan nan"
+    }
+}

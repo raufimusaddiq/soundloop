@@ -342,3 +342,30 @@ test "native-renderinputs-dsl-table-assets-collected" {
         assert collected2.tables.len() == 1u64
     }
 }
+
+test "native-renderinputs-clip-info-skips-missing-and-refuses-damaged-samples" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let xs: Vec<f32> = Vec.filled<f32>(64, 0.25f32)
+        let good = match wav.encode(wav.Audio { rate: 48000, channels: [xs] }, "float32") {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let hash = std.enc.hex_32(std.crypto.sha256(good.view_of()))
+        let folder = std.path.join(dir, "assets")
+        std.sys.Fs.make_dir_all(folder)?
+        let path = std.path.join(folder, hash)
+        let heard = std.json.Value.parse("{\"assets\":[{\"id\":\"$hash\",\"hash\":\"$hash\"}],\"tracks\":[{\"id\":\"a\",\"audioClips\":[{\"id\":\"c\",\"asset\":\"$hash\"}]}]}")?
+        let silent = std.json.Value.parse("{\"assets\":[{\"id\":\"$hash\",\"hash\":\"$hash\"}],\"tracks\":[{\"id\":\"a\",\"mute\":true,\"audioClips\":[{\"id\":\"c\",\"asset\":\"$hash\"}]}]}")?
+        assert clip_info(dir, heard) is .Ok(none) && (none.get("assets")?).len() == 0
+        std.sys.Fs.write_atomic(path, good.view_of())?
+        assert clip_info(dir, heard) is .Ok(found) && ((found.get("assets")?).get(hash)?).get("frames")?.as_u64() == .Some(64)
+        let bad = good.clone()
+        bad[60] = bad[60] ^ 1u8
+        std.sys.Fs.write_atomic(path, bad.view_of())?
+        assert clip_info(dir, heard) is .Err(why) && why == "ERROR: asset $hash does not match its bytes"
+        assert clip_info(dir, silent) is .Ok(_)
+    }
+}

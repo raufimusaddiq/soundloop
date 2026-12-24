@@ -17,6 +17,8 @@ pub struct Device {
     priv smp: Option<sampler.Device>
     priv vc: Option<voices.Device>
     priv dsl: Option<dspvm.Instance>
+    priv dsl_peak: f32
+    priv dsl_calls: u64
 }
 
 pub fn kind(d: Device) -> str {
@@ -94,7 +96,7 @@ pub fn open_dsl(prog: dspvm.Program, params: std.json.Value, tables: std.json.Va
         .Ok(_) => {},
         .Err(e) => return .Err("dsl: ${dspvm.Error.text(e)}"),
     }
-    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst) })
+    .Ok(Device { kind: "dsl", tag: DSL, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .Some(mut_inst), dsl_peak: 0.0, dsl_calls: 0 })
 }
 
 priv fn family(kind: str) -> Result<u8, str> {
@@ -266,22 +268,22 @@ priv fn open_inner(kind: str, params: std.json.Value, rate: u64, max_latency_ms:
             .Some(ms) => effects.open_with_latency(kind, params, rate, ms)?,
             .None => effects.open(kind, params, rate)?,
         }
-        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None })
+        return .Ok(Device { kind: kind.clone(), tag: FX, fx: .Some(dev), dy: .None, sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
     }
     if fam == DY {
         let dev = dynamics.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None, dsl: .None })
+        return .Ok(Device { kind: kind.clone(), tag: DY, fx: .None, dy: .Some(dev), sfx: .None, smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
     }
     if fam == SFX {
         let dev = spacefx.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None, dsl: .None })
+        return .Ok(Device { kind: kind.clone(), tag: SFX, fx: .None, dy: .None, sfx: .Some(dev), smp: .None, vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
     }
     if fam == SMP {
         let dev = sampler.open(kind, params, rate)?
-        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None, dsl: .None })
+        return .Ok(Device { kind: kind.clone(), tag: SMP, fx: .None, dy: .None, sfx: .None, smp: .Some(dev), vc: .None, dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
     }
     let dev = voices.open(kind, params, rate)?
-    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev), dsl: .None })
+    .Ok(Device { kind: kind.clone(), tag: VC, fx: .None, dy: .None, sfx: .None, smp: .None, vc: .Some(dev), dsl: .None, dsl_peak: 0.0, dsl_calls: 0 })
 }
 
 pub fn validate_block(block: signal.Block) -> Result<(), str> {
@@ -604,6 +606,13 @@ priv fn device_apply(mut d: Device, mut block: signal.Block, ctx: signal.Context
         let instrument = dspvm.Instance.mode(inst) == dspvm.Mode.Instrument
         let res = dsl_process(mut inst, mut block, ctx, instrument)
         d.dsl = .Some(inst)
+        let n = block.left.len()
+        if n > 0 {
+            let peak = d.dsl_peak
+            for i in 0..n { peak = std.f32.maximum(peak, std.f32.maximum(std.f32.abs(block.left[i]), std.f32.abs(block.right[i]))) }
+            d.dsl_peak = peak
+            d.dsl_calls += 1
+        }
         return res
     }
     if d.tag == FX {
@@ -660,6 +669,8 @@ pub fn reset(mut d: Device) {
         let mut_inst = inst
         dspvm.Instance.reset(mut mut_inst)
         d.dsl = .Some(mut_inst)
+        d.dsl_peak = 0.0
+        d.dsl_calls = 0
         return
     }
     if d.tag == FX {
@@ -721,6 +732,8 @@ pub fn telemetry(d: Device) -> std.json.Value {
             .Some(inst) => {
                 let o = std.json.object()
                 o.push("voices", std.json.Value.from_u64(dspvm.Instance.active_voices(inst)))
+                o.push("peak", std.json.Value.from_f64(d.dsl_peak.to_f64()))
+                o.push("calls", std.json.Value.from_u64(d.dsl_calls))
                 return o.finish()
             },
             .None => return std.json.Value.Null,

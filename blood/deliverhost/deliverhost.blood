@@ -1450,6 +1450,11 @@ priv fn master(home: str, args: std.json.Value) -> Result<std.json.Value, str> n
     }
     let initial_gain_raw: f64 = value(base_params, "inputGainDb").as_f64() ?? 0.0
     let initial_gain: f64 = round3(std.num.max<f64>(-24.0, std.num.min<f64>(24.0, initial_gain_raw)))
+    let sizing: std.json.ObjectBuilder = std.json.object()
+    sizing.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    sizing.push("tap", .Str { value: "master" })
+    let sized: std.json.Value = planner.plan(master_score(source_score, stage_devices, lim_id, base_params, initial_gain, ceiling, chain_id, order), sizing.finish(), inputs)?
+    if renderer.retention(sized, inputs)? < 2 { return .Err("RENDER_MEMORY: render memory budget exceeded: retained outputs for 2 taps need ${(value(sized, "frames").as_u64() ?? 0) * 16} bytes > ${renderer.MAX_OUTPUT_BYTES} bytes") }
     let predicted: Vec<M> = Vec.new<M>()
     let cached: Cached = Cached { capture: .None, premaster: Vec.new<wav.Audio>(), telemetry: .Null, last_gain: 0.0, last: Vec.new<wav.Audio>() }
     let cache_reason: Option<str> = if max_iterations == 1 { .Some("single pass") } else { .None }
