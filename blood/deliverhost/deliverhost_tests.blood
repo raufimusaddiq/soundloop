@@ -968,3 +968,32 @@ test "native-contribution-drops-only-the-node-audio-like-legacy" {
     }
     }
 }
+
+test "native-deliverhost-probe-test-range-reports-tuning-and-stillness" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let fx: std.json.Value = fixture()
+        let _ = create_score(home.clone(), fx.get("score") ?? .Null)
+        let host: publication.Host = publication.Host.new()
+        let source = "function voice(v,p,s,d){ s.p = (s.p + v.freq*1.0116/v.sr) % 1; return Math.sin(2*Math.PI*s.p)*0.3*adsr(v,0.01,0.05,1,0.05) }\nconst state = {p:0}"
+        let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"source\":${std.json.encode(source)},\"test\":{\"pitches\":[\"C3\",\"C4\"],\"velocities\":[100],\"seconds\":0.8,\"tail\":0.4}}")?
+        let result: std.json.Value = ok_of(deliverhost.call(mut host, home, "probe", args))
+        assert result.get("notes")?.len() == 2
+        let findings = result.get("findings")?.encode()
+        assert findings.contains("inst.tuning")
+        assert !findings.contains("inst.otherPitch")
+        assert !findings.contains("inst.silentNote")
+        assert result.get("observations")?.encode().contains("no level or pitch movement")
+        assert result.get("polyphony")?.len() == 3
+        let unclear: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"test\":{\"pitches\":[\"C4\"]}}")?
+        assert err_of(deliverhost.call(mut host, home, "probe", unclear)).contains("test needs an instrument")
+        let many: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"source\":\"rhodes_tine\",\"test\":{\"from\":\"C1\",\"to\":\"C7\",\"step\":1}}")?
+        assert err_of(deliverhost.call(mut host, home, "probe", many)).contains("at most 96")
+    }
+    }
+    }
+}

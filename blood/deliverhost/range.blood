@@ -1,0 +1,357 @@
+namespace deliverhost
+
+priv const MOST_TEST_NOTES: u64 = 96
+priv const MOST_TEST_SECONDS: f64 = 600.0
+
+priv struct Plan {
+    pitches: Vec<u64>
+    velocities: Vec<u64>
+    expression: Vec<f64>
+    seconds: f64
+    tail: f64
+    articulation: str
+}
+
+priv struct Sheet {
+    notes: Vec<std.json.Value>
+    points: Vec<std.json.Value>
+    cases: Vec<insttest.Case>
+    joins: Vec<insttest.Join>
+    sections: Vec<(str, u64, u64)>
+    at: u64
+}
+
+priv fn pitch_of(v: std.json.Value) -> Result<u64, str> {
+    if v.as_u64() is .Some(n) && n <= 127 { return .Ok(n) }
+    if v.as_str() is .Some(s) && sfz.note_number(std.text.lower(s)) is .Ok(n) { return .Ok(n) }
+    .Err("test: a pitch is a note name such as E1 or F#4, or a MIDI number 0..127, got ${v.encode()}")
+}
+
+priv fn numbers(spec: std.json.Value, key: str, low: f64, high: f64, fallback: [f64]) -> Result<Vec<f64>, str> {
+    let out: Vec<f64> = []
+    let given = value(spec, key)
+    if given is .Null {
+        for i in 0..fallback.len() { out.push(fallback[i]) }
+        return .Ok(out)
+    }
+    let items = items_of(given)
+    if items.len() == 0 || items.len() > 8 { return .Err("test.$key must list 1..8 numbers") }
+    for i in 0..items.len() {
+        let x = items[i].as_f64() ?? (low - 1.0)
+        if x < low || x > high { return .Err("test.$key values must be ${fmt(low)}..${fmt(high)}") }
+        out.push(x)
+    }
+    .Ok(out)
+}
+
+priv fn single(spec: std.json.Value, key: str, low: f64, high: f64, fallback: f64) -> Result<f64, str> {
+    let given = value(spec, key)
+    if given is .Null { return .Ok(fallback) }
+    let x = given.as_f64() ?? (low - 1.0)
+    if x < low || x > high { return .Err("test.$key must be ${fmt(low)}..${fmt(high)}") }
+    .Ok(x)
+}
+
+priv fn plan_of(spec: std.json.Value) -> Result<Plan, str> {
+    if !spec.is_object() { return .Err("test must be an object such as {\"from\":\"C2\",\"to\":\"C6\",\"step\":6}") }
+    let pitches: Vec<u64> = []
+    let listed = value(spec, "pitches")
+    if !(listed is .Null) {
+        let items = items_of(listed)
+        for i in 0..items.len() { pitches.push(pitch_of(items[i])?) }
+    } else {
+        if value(spec, "from") is .Null || value(spec, "to") is .Null { return .Err("test needs pitches, or from and to with an optional step in semitones") }
+        let low = pitch_of(value(spec, "from"))?
+        let high = pitch_of(value(spec, "to"))?
+        if high < low { return .Err("test.to is below test.from") }
+        let step = std.f64.floor(single(spec, "step", 1.0, 24.0, 6.0)?).to_u64()
+        let at = low
+        while at <= high {
+            pitches.push(at)
+            at += step
+        }
+        if !pitches.is_empty() && pitches[pitches.len() - 1] != high { pitches.push(high) }
+    }
+    if pitches.is_empty() { return .Err("test has no pitches") }
+    let raw: [f64] = [40.0, 80.0, 120.0]
+    let velocities: Vec<u64> = []
+    let given = numbers(spec, "velocities", 1.0, 127.0, raw)?
+    for i in 0..given.len() { velocities.push(std.f64.floor(given[i]).to_u64()) }
+    let full: [f64] = [1.0]
+    let expression = numbers(spec, "expression", 0.0, 1.0, full)?
+    let count = pitches.len() * velocities.len() * expression.len()
+    if count > MOST_TEST_NOTES { return .Err("test has $count notes (pitches times velocities times expression); at most $MOST_TEST_NOTES: use a larger step or fewer levels") }
+    .Ok(Plan {
+        pitches,
+        velocities,
+        expression,
+        seconds: single(spec, "seconds", 0.03, 8.0, 1.5)?,
+        tail: single(spec, "tail", 0.2, 8.0, 1.0)?,
+        articulation: value(spec, "articulation").as_str() ?? "",
+    })
+}
+
+priv fn ticks(seconds: f64, bpm: f64) -> u64 { std.f64.floor(seconds * bpm / 60.0 * 960.0 + 0.5).to_u64() }
+
+priv fn add_note(mut sheet: Sheet, at: u64, duration: u64, pitch: u64, velocity: u64, articulation: str, legato: bool) {
+    let note = std.json.object()
+    note.push("id", .Str { value: "t${sheet.notes.len()}" })
+    note.push("at", std.json.Value.from_u64(at))
+    note.push("duration", std.json.Value.from_u64(std.num.max<u64>(1, duration)))
+    note.push("pitch", std.json.Value.from_u64(pitch))
+    note.push("velocity", std.json.Value.from_u64(velocity))
+    if !articulation.is_empty() { note.push("articulation", .Str { value: articulation.clone() }) }
+    if legato { note.push("legato", .Bool { value: true }) }
+    sheet.notes.push(note.finish())
+}
+
+priv fn add_point(mut sheet: Sheet, tick: u64, expression: f64) {
+    let point = std.json.object()
+    point.push("tick", std.json.Value.from_u64(tick))
+    point.push("value", num_value(round2(expression * 127.0)))
+    sheet.points.push(point.finish())
+}
+
+priv fn spread(pitches: [u64], count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let have = std.num.min<u64>(pitches.len(), count)
+    for i in 0..have {
+        let at = if have < 2 { 0 } else { i * (pitches.len() - 1) / (have - 1) }
+        if !out.contains(pitches[at]) { out.push(pitches[at]) }
+    }
+    let steps: [u64] = [7, 4, 12, 3, 16, 19, 24, 10]
+    let base = out[0]
+    for i in 0..steps.len() {
+        if out.len() >= count { break }
+        let next = base + steps[i]
+        if next <= 127 && !out.contains(next) { out.push(next) }
+    }
+    out
+}
+
+priv fn sheet_of(plan: Plan, bpm: f64) -> Sheet {
+    let sheet = Sheet { notes: [], points: [], cases: [], joins: [], sections: [], at: 0 }
+    let lead = ticks(0.1, bpm)
+    let hold = std.num.max<u64>(1, ticks(plan.seconds, bpm))
+    let rest = ticks(plan.tail, bpm)
+    for p in 0..plan.pitches.len() {
+        for v in 0..plan.velocities.len() {
+            for e in 0..plan.expression.len() {
+                add_point(mut sheet, sheet.at, plan.expression[e])
+                let start = sheet.at + lead
+                add_note(mut sheet, start, hold, plan.pitches[p], plan.velocities[v], plan.articulation, false)
+                sheet.cases.push(insttest.Case {
+                    name: insttest.note_name(plan.pitches[p]),
+                    midi: plan.pitches[p],
+                    velocity: plan.velocities[v],
+                    expression: plan.expression[e],
+                    slot: insttest.Slot { start, off: start + hold, end: start + hold + rest, expected_hz: insttest.midi_hz(plan.pitches[p].to_f64()) },
+                })
+                sheet.at = start + hold + rest
+            }
+        }
+    }
+    add_point(mut sheet, sheet.at, 1.0)
+    let strong = plan.velocities[plan.velocities.len() - 1]
+    let chord = spread(plan.pitches.view_of(), 6)
+    let begin = sheet.at + lead
+    let long = ticks(1.5, bpm)
+    for i in 0..chord.len() { add_note(mut sheet, begin, long, chord[i], strong, plan.articulation, false) }
+    sheet.at = begin + long + rest
+    sheet.sections.push(("chord of ${chord.len()}", begin, sheet.at))
+    let quick = ticks(0.12, bpm)
+    let first = sheet.at
+    for i in 0..24u64 {
+        add_note(mut sheet, first + i * quick, quick, chord[i % chord.len()], strong, plan.articulation, false)
+    }
+    sheet.at = first + quick * 24 + rest
+    sheet.sections.push(("phrase of 24 fast notes", first, sheet.at))
+    let middle = plan.velocities[plan.velocities.len() / 2]
+    let places = spread(plan.pitches.view_of(), 3)
+    let slur = ticks(0.6, bpm)
+    for i in 0..std.num.min<u64>(places.len(), 3) {
+        let low = std.num.min<u64>(125, places[i])
+        let start = sheet.at + lead
+        add_note(mut sheet, start, slur, low, middle, plan.articulation, false)
+        add_note(mut sheet, start + slur, slur, low + 2, middle, plan.articulation, true)
+        sheet.joins.push(insttest.Join { name: "${insttest.note_name(low)} into ${insttest.note_name(low + 2)}", start, join: start + slur, end: start + slur * 2 })
+        sheet.at = start + slur * 2 + rest
+    }
+    sheet
+}
+
+priv fn track_devices(score: std.json.Value, track: str) -> Result<Vec<std.json.Value>, str> {
+    let tracks = items_of(value(score, "tracks"))
+    if find_index(tracks, "id", track) is .None { return .Err("NOT_FOUND: the project has no track ${track}") }
+    let chains = items_of(value(score, "chains"))
+    let devices = items_of(value(score, "devices"))
+    let out: Vec<std.json.Value> = []
+    for i in 0..chains.len() {
+        if text(chains[i], "owner") != track { continue }
+        let order = items_of(value(chains[i], "order"))
+        for j in 0..order.len() {
+            if find_index(devices, "id", order[j].as_str() ?? "") is .Some(k) { out.push(devices[k].clone()) }
+        }
+    }
+    if out.is_empty() { return .Err("track $track has no devices to test") }
+    .Ok(out)
+}
+
+priv fn instrument_devices(args: std.json.Value, head: std.json.Value) -> Result<(Vec<std.json.Value>, str), str> {
+    let source = value(args, "source").as_str()
+    let chain = items_of(value(args, "chain"))
+    if value(args, "track").as_str() is .Some(track) {
+        if source.is_some() || chain.len() > 0 { return .Err("test takes one instrument: track, source or chain") }
+        let found = track_devices(head, track)?
+        return .Ok((found, "track $track"))
+    }
+    let devices: Vec<std.json.Value> = []
+    let label = "chain"
+    if source is .Some(written) {
+        let resolved = dspcheck.resolve(written.replace("\r\n", "\n"))?
+        let device = std.json.object()
+        device.push("id", .Str { value: "probe-source" })
+        device.push("type", .Str { value: "dsl" })
+        device.push("source", .Str { value: resolved })
+        let params = value(args, "params")
+        device.push("params", if params is .Null { std.json.object().finish() } else { params })
+        if probe_truthy(value(args, "tables")) { device.push("tables", value(args, "tables")) }
+        devices.push(device.finish())
+        label = "source"
+    }
+    for i in 0..chain.len() {
+        if value(chain[i], "id").as_str() is .None || value(chain[i], "type").as_str() is .None { return .Err("Each chain device needs id and type") }
+        devices.push(if value(chain[i], "params") is .Null { with_key(chain[i], "params", std.json.object().finish()) } else { chain[i].clone() })
+    }
+    if devices.is_empty() { return .Err("test needs an instrument: source (DSL or patch:name), chain (stock, plugin or stock.multisampler with asset) or track") }
+    if devices.len() > 16 { return .Err("At most 16 chain devices") }
+    .Ok((devices, label))
+}
+
+priv fn object_of(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..pairs.len() { out.push(pairs[i].0.clone(), pairs[i].1.clone()) }
+    out.finish()
+}
+
+priv fn one(item: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.push(item.clone())
+    .List { items: out }
+}
+
+priv fn test_score(head: std.json.Value, devices: Vec<std.json.Value>, sheet: Sheet, automate: bool) -> std.json.Value {
+    let order: Vec<str> = []
+    for i in 0..devices.len() { order.push(text(devices[i], "id")) }
+    let pattern = object_of([("id", .Str { value: "test-pattern" }), ("length", std.json.Value.from_u64(sheet.at)), ("notes", json_list(sheet.notes)), ("allowOverlap", .Bool { value: true })])
+    let clip = object_of([("pattern", .Str { value: "test-pattern" }), ("at", std.json.Value.from_u64(0)), ("repeats", std.json.Value.from_u64(1)), ("transpose", std.json.Value.from_u64(0))])
+    let track = object_of([("id", .Str { value: "test-track" }), ("name", .Str { value: "Test" }), ("clips", one(clip))])
+    let chain = object_of([("id", .Str { value: "test-chain" }), ("owner", .Str { value: "test-track" }), ("order", str_list(order))])
+    let out = std.json.object()
+    out.push("version", std.json.Value.from_u64(1))
+    out.push("bpm", value(head, "bpm"))
+    out.push("patterns", one(pattern))
+    out.push("tracks", one(track))
+    out.push("devices", json_list(devices))
+    out.push("chains", one(chain))
+    if automate {
+        let target = object_of([("kind", .Str { value: "track" }), ("id", .Str { value: "test-track" }), ("parameter", .Str { value: "cc11" })])
+        out.push("automation", one(object_of([("id", .Str { value: "test-expression" }), ("target", target), ("unit", .Str { value: "cc" }), ("curve", .Str { value: "step" }), ("points", json_list(sheet.points))])))
+    }
+    if value(head, "assets").is_array() { out.push("assets", value(head, "assets")) }
+    if value(head, "packages").is_array() { out.push("packages", value(head, "packages")) }
+    out.finish()
+}
+
+priv fn instrument_test(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
+    let (_, revision, dir, head) = session_context(home, args)?
+    if args.get_view("notes").is_some() { return .Err("test builds its own notes; leave notes out") }
+    let plan = plan_of(value(args, "test"))?
+    let bpm = value(head, "bpm").as_f64() ?? 120.0
+    let (devices, label) = instrument_devices(args, head)?
+    let sheet = sheet_of(plan, bpm)
+    let total = sheet.at.to_f64() / 960.0 * 60.0 / bpm
+    if total > MOST_TEST_SECONDS { return .Err("the test would last ${fmt(std.f64.floor(total))} s; at most ${fmt(MOST_TEST_SECONDS)}: fewer notes, or shorter seconds or tail") }
+    let automate = false
+    for i in 0..plan.expression.len() { if plan.expression[i] < 1.0 { automate = true } }
+    let score_value = test_score(head, devices, sheet, automate)
+    match score.validate_detailed(score_value) {
+        .Ok(_) => {},
+        .Err((reason, details)) => return .Err("${reason}\u{1f}${details.encode()}"),
+    }
+    let mix_errors = guardmix.mix_messages(score_value)
+    if mix_errors.len() > 0 { return .Err(std.text.join(mix_errors, "; ")) }
+    let inputs = renderinputs.collect(home, dir, score_value, SAMPLE_RATE)?
+    let grid = timing.parse(score_value)?
+    let until = timing.frame_at(grid, sheet.at, SAMPLE_RATE)
+    let stolen: Vec<faults.Stolen> = []
+    let started = std.perf.now_ns()
+    let audio = render_probe(score_value, inputs, until, mut stolen)?
+    let spent = (std.perf.now_ns() - started).to_f64() / 1.0e9
+    let last = audio.channels.len() - 1
+    let frames = audio.channels[0].len()
+    let cases: Vec<insttest.Case> = []
+    let measured: Vec<insttest.Note> = []
+    for i in 0..sheet.cases.len() {
+        let case = sheet.cases[i].clone()
+        let slot = insttest.Slot {
+            start: std.num.min<u64>(frames, timing.frame_at(grid, case.slot.start, SAMPLE_RATE)),
+            off: std.num.min<u64>(frames, timing.frame_at(grid, case.slot.off, SAMPLE_RATE)),
+            end: std.num.min<u64>(frames, timing.frame_at(grid, case.slot.end, SAMPLE_RATE)),
+            expected_hz: case.slot.expected_hz,
+        }
+        measured.push(insttest.measure(audio.channels[0].view_of(), audio.channels[last].view_of(), SAMPLE_RATE, slot))
+        cases.push(case)
+    }
+    let summary = insttest.summarise(cases.view_of(), measured.view_of())
+    let findings = summary.findings.clone()
+    let joins: Vec<insttest.Join> = []
+    for i in 0..sheet.joins.len() {
+        let j = sheet.joins[i].clone()
+        joins.push(insttest.Join { name: j.name.clone(), start: timing.frame_at(grid, j.start, SAMPLE_RATE), join: timing.frame_at(grid, j.join, SAMPLE_RATE), end: std.num.min<u64>(frames, timing.frame_at(grid, j.end, SAMPLE_RATE)) })
+    }
+    if insttest.join_findings(audio.channels[0].view_of(), audio.channels[last].view_of(), SAMPLE_RATE, joins.view_of()) is .Some(found) { findings.push(found) }
+    let polyphony: Vec<str> = []
+    let range_end = if sheet.sections.is_empty() { until } else { timing.frame_at(grid, sheet.sections[0].1, SAMPLE_RATE) }
+    let sections: Vec<(str, u64, u64)> = [("single notes", 0u64, range_end)]
+    for i in 0..sheet.sections.len() {
+        sections.push((sheet.sections[i].0.clone(), timing.frame_at(grid, sheet.sections[i].1, SAMPLE_RATE), timing.frame_at(grid, sheet.sections[i].2, SAMPLE_RATE)))
+    }
+    for i in 0..sections.len() {
+        let found = faults.stolen_findings(stolen, grid, SAMPLE_RATE, sections[i].1, sections[i].2)
+        if found.is_empty() {
+            polyphony.push("${sections[i].0}: no voice stolen")
+            continue
+        }
+        for j in 0..found.len() {
+            polyphony.push("${sections[i].0}: ${value(found[j], "value").encode()} voices stolen")
+            findings.push(with_key(found[j], "during", .Str { value: sections[i].0.clone() }))
+        }
+    }
+    let share = if total > 0.0 { spent / total } else { 0.0 }
+    if insttest.cost_finding(share) is .Some(found) { findings.push(found) }
+    let preview = preview_publish(dir, audio.channels)?
+    let tried = std.json.object()
+    tried.push("instrument", .Str { value: label })
+    tried.push("notes", std.json.Value.from_u64(cases.len()))
+    tried.push("noteSeconds", num_value(plan.seconds))
+    tried.push("tailSeconds", num_value(plan.tail))
+    let cost = std.json.object()
+    cost.push("renderSeconds", num_value(round2(spent)))
+    cost.push("audioSeconds", num_value(round2(total)))
+    cost.push("secondsPerSecond", num_value(round3(share)))
+    let out = std.json.object()
+    out.push("revision", .Str { value: revision.clone() })
+    out.push("test", tried.finish())
+    out.push("findings", json_list(findings))
+    out.push("observations", str_list(summary.observations))
+    out.push("across", summary.across)
+    out.push("polyphony", str_list(polyphony))
+    out.push("cost", cost.finish())
+    out.push("columns", .Str { value: insttest.COLUMNS })
+    out.push("notes", summary.rows)
+    out.push("method", .Str { value: insttest.METHOD })
+    out.push("audio", preview.get("artifact") ?? .Null)
+    out.push("next", .Str { value: "change the instrument and run the same test again; hear a single note or a phrase with probe notes" })
+    .Ok(out.finish())
+}

@@ -176,3 +176,15 @@ and keep the mix headroom intact.
 - Solo and in-context previews, loudness-matched, same revision pair.
 - Measurement deltas (level, tone bands, timing) between the two variants.
 - Snapshot ID to restore the previous patch.
+
+## Judge an instrument over its range
+
+`probe` with `test` renders every pitch and level in one pass and measures each note: tuning, level, attack, partials, noise, movement, decay, release and clicks, then evenness, a chord, a fast phrase, slurs and cost.
+
+```json
+{"session":"ID","source":"patch:rhodes_tine","test":{"from":"C2","to":"C6","step":6,"velocities":[40,80,120]}}
+```
+
+- Instrument: `source` (DSL or `patch:name`), `chain` (stock device, or `stock.multisampler` with `asset`) or `track`.
+- Short notes: `"seconds":0.1`. Struck sounds: `"tail":3`.
+- Findings are measurements with a threshold and what to check, not grades. Do not tune all players of a section alike to clear them.

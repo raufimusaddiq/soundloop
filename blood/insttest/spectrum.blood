@@ -1,0 +1,104 @@
+namespace insttest
+
+pub struct Spectrum {
+    pub power: Vec<f64>
+    pub bin_hz: f64
+    pub resolution_hz: f64
+}
+
+priv const MOST_FFT: u64 = 65536
+
+pub fn spectrum(left: [f32], right: [f32], rate: u64) -> Option<Spectrum> {
+    let n = std.num.min<u64>(left.len(), MOST_FFT)
+    if n < 64 { return .None }
+    let size = 1024u64
+    while size < n * 2 && size < MOST_FFT * 2 { size *= 2 }
+    let plan = spectral.fft_plan_pow2(size)
+    let re: Vec<f64> = Vec.filled<f64>(size, 0.0)
+    let im: Vec<f64> = Vec.filled<f64>(size, 0.0)
+    let power: Vec<f64> = Vec.filled<f64>(size / 2, 0.0)
+    let turn = 2.0 * std.f64.PI / (n - 1).to_f64()
+    for i in 0..n {
+        let angle = turn * i.to_f64()
+        let weight = 0.35875 - 0.48829 * std.f64.cos(angle) + 0.14128 * std.f64.cos(2.0 * angle) - 0.01168 * std.f64.cos(3.0 * angle)
+        re[i] = left[i].to_f64() * weight
+        im[i] = right[i].to_f64() * weight
+    }
+    spectral.fft_exec(mut re, mut im, plan, false)
+    for k in 0..size / 2 {
+        let mirror = if k == 0 { 0 } else { size - k }
+        power[k] = 0.5 * (re[k] * re[k] + im[k] * im[k] + re[mirror] * re[mirror] + im[mirror] * im[mirror])
+    }
+    .Some(Spectrum { power, bin_hz: rate.to_f64() / size.to_f64(), resolution_hz: rate.to_f64() / n.to_f64() })
+}
+
+pub struct Partials {
+    pub levels_db: Vec<f64>
+    pub centroid_hz: f64
+    pub between_db: Option<f64>
+}
+
+pub fn partials(found: Spectrum, f0: f64, count: u64) -> Partials {
+    let top = found.power.len()
+    let reach = std.f64.max(f0 * 0.035, 4.0 * found.resolution_hz)
+    let half = std.f64.min(reach, f0 * 0.45)
+    let energies: Vec<f64> = []
+    let inside = 0.0
+    let covered: Vec<bool> = Vec.filled<bool>(top, false)
+    let k = 1u64
+    while k <= 40 && f0 * k.to_f64() < found.bin_hz * (top - 1).to_f64() {
+        let centre = f0 * k.to_f64()
+        let wide = std.f64.min(std.f64.max(half, centre * 0.012), f0 * 0.45)
+        let low = std.f64.max(1.0, std.f64.floor((centre - wide) / found.bin_hz)).to_u64()
+        let high = std.num.min<u64>(top - 1, std.f64.ceil((centre + wide) / found.bin_hz).to_u64())
+        let sum = 0.0
+        for i in low..=high {
+            sum += found.power[i]
+            if !covered[i] {
+                covered[i] = true
+                inside += found.power[i]
+            }
+        }
+        energies.push(sum)
+        k += 1
+    }
+    let outside = 0.0
+    let weighted = 0.0
+    let total = 0.0
+    let first = std.f64.ceil(20.0 / found.bin_hz).to_u64()
+    for i in first..top {
+        let size = std.f64.sqrt(found.power[i])
+        weighted += size * i.to_f64() * found.bin_hz
+        total += size
+        if !covered[i] && i.to_f64() * found.bin_hz > f0 * 0.5 { outside += found.power[i] }
+    }
+    let strongest = 0.0
+    for i in 0..energies.len() { strongest = std.f64.max(strongest, energies[i]) }
+    let levels: Vec<f64> = []
+    for i in 0..std.num.min<u64>(count, energies.len()) {
+        levels.push(10.0 * std.f64.log10(std.f64.max(energies[i], 1.0e-20) / std.f64.max(strongest, 1.0e-20)))
+    }
+    let separable = f0 > 10.0 * found.resolution_hz
+    Partials {
+        levels_db: levels,
+        centroid_hz: if total > 0.0 { weighted / total } else { 0.0 },
+        between_db: if separable && inside > 0.0 { .Some(10.0 * std.f64.log10(std.f64.max(outside, 1.0e-20) / inside)) } else { .None },
+    }
+}
+
+pub fn strongest_hz(found: Spectrum, low_hz: f64, high_hz: f64) -> Option<f64> {
+    let low = std.num.max<u64>(1, std.f64.floor(low_hz / found.bin_hz).to_u64())
+    let high = std.num.min<u64>(found.power.len() - 2, std.f64.ceil(high_hz / found.bin_hz).to_u64())
+    if high <= low { return .None }
+    let best = low
+    for i in low..=high {
+        if found.power[i] > found.power[best] { best = i }
+    }
+    if found.power[best] <= 0.0 { return .None }
+    let a = std.f64.ln(found.power[best - 1] + 1.0e-20)
+    let b = std.f64.ln(found.power[best] + 1.0e-20)
+    let c = std.f64.ln(found.power[best + 1] + 1.0e-20)
+    let curve = a - 2.0 * b + c
+    let shift = if curve < 0.0 { std.f64.max(-0.5, std.f64.min(0.5, 0.5 * (a - c) / curve)) } else { 0.0 }
+    .Some((best.to_f64() + shift) * found.bin_hz)
+}

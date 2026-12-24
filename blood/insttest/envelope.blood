@@ -1,0 +1,75 @@
+namespace insttest
+
+pub struct Envelope {
+    pub rms: Vec<f64>
+    pub hop: u64
+    pub width: u64
+}
+
+pub fn envelope(left: [f32], right: [f32], rate: u64, window_s: f64) -> Envelope {
+    let n = left.len()
+    let hop = std.num.max<u64>(1, rate / 1000)
+    let width = std.num.max<u64>(hop, std.f64.floor(window_s * rate.to_f64()).to_u64())
+    let sums: Vec<f64> = Vec.with_capacity<f64>(n + 1)
+    let acc = 0.0
+    sums.push(0.0)
+    for i in 0..n {
+        let l = left[i].to_f64()
+        let r = right[i].to_f64()
+        acc += (l * l + r * r) * 0.5
+        sums.push(acc)
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(n / hop + 1)
+    let at = 0u64
+    let half = width / 2
+    while at < n {
+        let low = if at > half { at - half } else { 0 }
+        let high = std.num.min<u64>(n, at + half + 1)
+        out.push(std.f64.sqrt(std.f64.max(sums[high] - sums[low], 0.0) / (high - low + (if at < half { half - at } else { 0 })).to_f64()))
+        at += hop
+    }
+    Envelope { rms: out, hop, width }
+}
+
+pub fn highest(values: [f64], from: u64, until: u64) -> f64 {
+    let top = 0.0
+    for i in from..std.num.min<u64>(until, values.len()) { top = std.f64.max(top, values[i]) }
+    top
+}
+
+pub fn first_at_least(values: [f64], from: u64, level: f64) -> Option<u64> {
+    for i in from..values.len() {
+        if values[i] >= level { return .Some(i) }
+    }
+    .None
+}
+
+pub fn largest_step(left: [f32], right: [f32], from: u64, until: u64) -> f64 {
+    let top = 0.0
+    let end = std.num.min<u64>(until, left.len())
+    let at = from
+    while at < end {
+        let pl = if at > 0 { left[at - 1].to_f64() } else { 0.0 }
+        let pr = if at > 0 { right[at - 1].to_f64() } else { 0.0 }
+        top = std.f64.max(top, std.f64.abs(left[at].to_f64() - pl))
+        top = std.f64.max(top, std.f64.abs(right[at].to_f64() - pr))
+        at += 1
+    }
+    top
+}
+
+pub fn peak(left: [f32], right: [f32], from: u64, until: u64) -> f64 {
+    let top = 0.0
+    for i in from..std.num.min<u64>(until, left.len()) {
+        top = std.f64.max(top, std.f64.max(std.f64.abs(left[i].to_f64()), std.f64.abs(right[i].to_f64())))
+    }
+    top
+}
+
+pub fn rms(left: [f32], right: [f32], from: u64, until: u64) -> f64 {
+    let end = std.num.min<u64>(until, left.len())
+    if end <= from { return 0.0 }
+    let sum = 0.0
+    for i in from..end { sum += left[i].to_f64() * left[i].to_f64() + right[i].to_f64() * right[i].to_f64() }
+    std.f64.sqrt(sum / (2.0 * (end - from).to_f64()))
+}

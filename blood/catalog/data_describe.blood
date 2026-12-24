@@ -324,7 +324,7 @@ priv const DESCRIBE_JSON: str = r####"{
       }
     },
     "probe": {
-      "description": "Read-only device test at the session base BPM. Use capabilities for SFZ and modeled instrument examples. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC. Also reports stolenVoices (audible voices cut off at the polyphony limit) and, for notes, hiss (steady noise between tones; a measurement, not a verdict) when present.",
+      "description": "Read-only device test at the session base BPM. Use capabilities for SFZ and modeled instrument examples. PsychoScript source + params or ordered stock/DSL/CLAP/VST3 chain. Compare isolated notes (ticks) or default A4. Effects alone get an impulse with arrival, C80 clarity, D50 and decay estimates. Returns audio, timbre, partials and DC. With test it instead returns a per-note table and findings over pitches and levels for one instrument; use it to judge an instrument. Also reports stolenVoices (audible voices cut off at the polyphony limit) and, for notes, hiss (steady noise between tones; a measurement, not a verdict) when present.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -400,6 +400,26 @@ priv const DESCRIBE_JSON: str = r####"{
                   }
                 }
               ]
+            }
+          },
+          "track": {
+            "type": "string",
+            "description": "with test: test this project track's own instrument and effects"
+          },
+          "test": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "instrument test over a range in one render: tuning, level, attack, partials, noise, movement, decay, release and clicks per note, then evenness, a chord, a fast phrase, slurs and cost. Instrument from source (DSL or patch:name), chain (stock, plugin, or stock.multisampler with asset) or track",
+            "properties": {
+              "pitches": { "type": "array", "minItems": 1, "maxItems": 96, "description": "note names such as E1 or F#4, or MIDI numbers", "items": {} },
+              "from": { "description": "lowest note when pitches is left out" },
+              "to": { "description": "highest note" },
+              "step": { "type": "integer", "minimum": 1, "maximum": 24, "description": "semitones between tested notes, default 6" },
+              "velocities": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "integer", "minimum": 1, "maximum": 127 }, "description": "default 40, 80, 120" },
+              "expression": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "number", "minimum": 0, "maximum": 1 }, "description": "CC11 levels 0..1, default 1" },
+              "seconds": { "type": "number", "minimum": 0.03, "maximum": 8, "description": "length of each note, default 1.5" },
+              "tail": { "type": "number", "minimum": 0.2, "maximum": 8, "description": "time after note-off, default 1; use 2.5 or more for struck sounds" },
+              "articulation": { "type": "string", "description": "articulation on every note, for example staccato" }
             }
           },
           "textOnly": {
