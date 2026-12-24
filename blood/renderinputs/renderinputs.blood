@@ -203,7 +203,6 @@ priv struct SfzSource {
 }
 
 priv struct LoadedSample {
-    name: str,
     source_rate: u64,
     left: Vec<f32>,
     right: Vec<f32>,
@@ -840,12 +839,12 @@ priv fn load_sample(dir: str, score: std.json.Value, source: SfzSource, name: st
         }
         let pair = resample_pair(left, right, source_rate, rate)
         let r2: Vec<f32> = if pair.1.len() == 0u64 { pair.0.clone() } else { pair.1 }
-        return .Ok(LoadedSample { name: name.clone(), source_rate: source_rate, left: pair.0, right: r2 })
+        return .Ok(LoadedSample { source_rate: source_rate, left: pair.0, right: r2 })
     }
     if source.pack_files.is_object() {
         let bytes = pack_bytes(source.pack_files, name)?
         let res = decode_and_resample(bytes.view_of(), name, rate)?
-        return .Ok(LoadedSample { name: name.clone(), source_rate: res.0, left: res.2, right: res.3 })
+        return .Ok(LoadedSample { source_rate: res.0, left: res.2, right: res.3 })
     }
     let hash = match hash_of(score, name, source.skip_hash) {
         .Some(h) => h,
@@ -853,7 +852,7 @@ priv fn load_sample(dir: str, score: std.json.Value, source: SfzSource, name: st
     }
     let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
     let res = decode_and_resample(bytes.view_of(), name, rate)?
-    .Ok(LoadedSample { name: name.clone(), source_rate: res.0, left: res.2, right: res.3 })
+    .Ok(LoadedSample { source_rate: res.0, left: res.2, right: res.3 })
 }
 
 priv struct Reach {
@@ -1062,42 +1061,42 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
         }
     }
     let wanted = if all { every(names.len(), true) } else { needed_names(source, names, notes) }
-    let loaded: Vec<LoadedSample> = Vec.new<LoadedSample>()
     let placements: Vec<Placement> = Vec.new<Placement>()
     let total: u64 = 0u64
     let full: u64 = 0u64
+    let joined: u64 = 0u64
     for i in 0..names.len() {
+        let frames = probe_sample(dir, score, source, names[i], rate)?
         if i > 0u64 { full += 16u64 }
+        full += frames
         if !wanted[i] {
-            let frames = probe_sample(dir, score, source, names[i], rate)?
-            full += frames
             placements.push(Placement { unloaded: true, name: names[i].clone(), base: 0u64, frames: std.num.max<u64>(frames, 1u64), scale: 1.0 })
             continue
         }
-        let sample = load_sample(dir, score, source, names[i].clone(), rate)?
-        let base = if loaded.len() == 0u64 { 0u64 } else { total + 16u64 }
-        let n = sample.left.len()
-        full += n
-        placements.push(Placement { unloaded: false, name: sample.name.clone(), base: base, frames: n, scale: rate.to_f64() / sample.source_rate.to_f64() })
-        total = base + n
+        let base = if joined == 0u64 { 0u64 } else { total + 16u64 }
+        total = std.u64.saturating_add(base, frames)
         if total > MAX_INPUT_BYTES / 8u64 || inputs.memory_bytes > MAX_INPUT_BYTES - total * 8u64 {
             return .Err(budget_error())
         }
-        loaded.push(sample)
+        joined += 1u64
+        placements.push(Placement { unloaded: false, name: names[i].clone(), base: base, frames: frames, scale: 1.0 })
     }
     let common_name = names[0].clone()
     let comb_l: Vec<f32> = Vec.with_capacity<f32>(total)
     let comb_r: Vec<f32> = Vec.with_capacity<f32>(total)
-    let first = true
-    for sample in move loaded {
-        if !first {
+    for i in 0..names.len() {
+        if !wanted[i] { continue }
+        let sample = load_sample(dir, score, source, names[i].clone(), rate)?
+        let LoadedSample { source_rate, left, right } = move sample
+        if comb_l.len() > 0u64 {
             for _ in 0..16u64 {
                 comb_l.push(0.0f32)
                 comb_r.push(0.0f32)
             }
         }
-        first = false
-        let LoadedSample { name, source_rate, left, right } = move sample
+        placements[i].base = comb_l.len()
+        placements[i].frames = left.len()
+        placements[i].scale = rate.to_f64() / source_rate.to_f64()
         std.Vec.append_move(mut comb_l, move left)
         std.Vec.append_move(mut comb_r, move right)
     }
