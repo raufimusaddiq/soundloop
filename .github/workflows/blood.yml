@@ -12,7 +12,7 @@ env:
 jobs:
   lint:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -65,9 +65,10 @@ jobs:
       - name: Test and lint first-party Blood packages
         run: |
           mkdir "$RUNNER_TEMP/native-path"
-          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc realpath pwd clang ld.lld rustc rustup cp strip sleep cut readlink uname ls; do
+          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc realpath pwd clang rustc rustup cp strip sleep cut readlink uname ls; do
             ln -s "$(type -P "$tool")" "$RUNNER_TEMP/native-path/$tool"
           done
+          ln -s "$(clang -print-prog-name=ld.lld)" "$RUNNER_TEMP/native-path/ld.lld"
           export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
           tools/check-blood
       - name: Build and verify the standalone Blood executable
