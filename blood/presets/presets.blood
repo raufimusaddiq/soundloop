@@ -584,7 +584,7 @@ priv fn tool_save(home: str, args: std.json.Value) -> Result<std.json.Value, std
         .None => return .Err(err_code(home, "NO_ENTITY", "no device ${device_id}")),
     }
     let objects: str = session_objects(home, session)?
-    check_live(home, objects.clone(), score.clone())?
+    plugcheck.check(home, score.clone(), mut dspcheck.Memo.new())?
     let payload: std.json.Value = extract(home, objects, device)?
     transaction.validate(score.clone())?
     let digest: str = identity.hash(payload.clone())
@@ -895,7 +895,7 @@ priv fn tool_apply(home: str, args: std.json.Value) -> Result<std.json.Value, st
     transaction.validate(candidate.clone())?
     verify_dependencies(home, session.clone(), candidate.clone(), shaped.clone())?
     let objects: str = session_objects(home, session.clone())?
-    check_live(home, objects.clone(), candidate.clone())?
+    plugcheck.check(home, candidate.clone(), mut dspcheck.Memo.new())?
     restore_state(home, objects, name.clone(), payload)?
     let edit: std.json.Value = edit_args(session, base, request_id, merged)
     let revision: str = match transaction.edit(home, edit) {

@@ -15,6 +15,10 @@ pub fn validate(value: std.json.Value) -> Result<(), std.json.Value> {
     guardmix.validate(value)
 }
 
+pub fn validate_shape(value: std.json.Value) -> Result<(), std.json.Value> {
+    guardmix.validate_shape(value)
+}
+
 pub fn pin(value: std.json.Value) -> Result<std.json.Value, std.json.Value> {
     checked(binder.pin_score(value))
 }
@@ -63,12 +67,27 @@ pub fn edit(home: str, args: std.json.Value) -> Result<str, std.json.Value> need
     edit_memo(home, args, mut memo)
 }
 
-pub fn edit_memo(home: str, args: std.json.Value, mut memo: dspcheck.Memo) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub struct Pending {
+    pub args: std.json.Value,
+    pub candidate: std.json.Value,
+}
+
+pub fn prepare(home: str, args: std.json.Value) -> Result<Pending, std.json.Value> needs { std.sys.Fs } {
     validate_request(args)?
     let before = checked(store.read(home, text(args, "session"), text(args, "base")))?
     let changeset = checked(binder.pin_edit(args))?
-    let next = checked(changes.apply(before, changeset))?
-    commit(home, args, binder.request_payload(args), next, mut memo)
+    let candidate = checked(changes.apply(before, changeset))?
+    .Ok(Pending { args: args.clone(), candidate })
+}
+
+pub fn finish(home: str, move pending: Pending, mut memo: dspcheck.Memo) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let Pending { args, candidate } = move pending
+    commit(home, args, binder.request_payload(args), candidate, mut memo)
+}
+
+pub fn edit_memo(home: str, args: std.json.Value, mut memo: dspcheck.Memo) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pending: Pending = prepare(home, args)?
+    finish(home, move pending, mut memo)
 }
 
 pub fn stale_base(home: str, session: str, base: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {

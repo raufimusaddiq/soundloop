@@ -1,0 +1,314 @@
+namespace plugcheck
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn has_member(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    match member(v, key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn refused(home: str, reason: str) -> std.json.Value needs { std.sys.Fs } {
+    let roots: Vec<errors.Root> = Vec.new<errors.Root>()
+    if home.len() > 0u64 {
+        roots.push(errors.root(home, "<home>"))
+        let resolved: str = try {
+            std.sys.Fs.resolve(home)?
+        } catch {
+            std.sys.IoError { .. } => home.clone(),
+        }
+        if resolved != home { roots.push(errors.root(resolved, "<home>")) }
+    }
+    errors.scrub(errors.project(reason, ""), roots)
+}
+
+pub fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match member(v, key) {
+        .Some(.List { items }) => for i in 0..items.len() { out.push(items.get(i).clone()) },
+        _ => {},
+    }
+    out
+}
+
+pub fn row(rows: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    for i in 0..rows.len() {
+        if text_of(rows[i].clone(), "id") == id { return .Some(rows[i].clone()) }
+    }
+    .None
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    match member(v, key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+pub fn inventory_rows(home: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Vec.new<std.json.Value>(),
+    }
+    items(std.json.Value.parse(text) ?? .Null, "plugins")
+}
+
+priv fn shown(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    if std.f64.trunc(x) == x && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        let s: str = ""
+        s.push_i64(x.to_i64())
+        return s
+    }
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+priv fn open_refusal(home: str, plugin: str, reason: str) -> std.json.Value needs { std.sys.Fs } {
+    if !reason.starts_with("PLUGIN_CRASHED: ") || !reason.ends_with("plugin crashed") { return refused(home, reason) }
+    let at: u64 = plugin.find(":") ?? plugin.len()
+    let bare: str = if at < plugin.len() { plugin[at + 1u64..plugin.len()].clone() } else { plugin.clone() }
+    let details = std.json.object()
+    details.push("device", .Str { value: "" })
+    details.push("plugin", .Str { value: bare.clone() })
+    errors.public_error("PLUGIN_CRASHED", "[plugin ${bare}] plugin crashed", "", details.finish())
+}
+
+priv fn open_params(home: str, device: std.json.Value) -> Result<Vec<plugrun.ParamSpec>, std.json.Value> needs { std.sys.Fs, plugrun.Plugins } {
+    let spec: plugrun.OpenSpec = plugrun.OpenSpec {
+        home: home.clone(),
+        objects_dir: "",
+        device: text_of(device, "id"),
+        plugin: text_of(device, "plugin"),
+        binary_digest: text_of(device, "binaryDigest"),
+        state: "",
+        sample_rate: 48000u64,
+        max_frames: 512u64,
+        params: Vec.new<plugrun.ParamValue>(),
+    }
+    let id: u64 = match plugrun.Plugins.open(spec) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(open_refusal(home, text_of(device, "plugin"), e)),
+    }
+    let info: Result<plugrun.Info, str> = plugrun.Plugins.info(id)
+    plugrun.Plugins.close(id)
+    match info {
+        .Ok(x) => {
+            let plugrun.Info { kind: _, latency: _, sidechain: _, out_buses: _, params } = move x
+            .Ok(params)
+        },
+        .Err(e) => .Err(refused(home, e)),
+    }
+}
+
+priv fn frozen_ids(score: std.json.Value) -> Set<str> {
+    let live: Set<str> = Set.new()
+    for chain in items(score, "chains") {
+        for id in items(chain, "order") {
+            let _ = live.insert(id.as_str() ?? "")
+        }
+    }
+    let frozen: Set<str> = Set.new()
+    for track in items(score, "tracks") {
+        let chain: std.json.Value = member(member(track, "frozen") ?? .Null, "chain") ?? .Null
+        for id in items(chain, "order") {
+            let device: str = id.as_str() ?? ""
+            if !live.contains(device) { let _ = frozen.insert(device.clone()) }
+        }
+    }
+    frozen
+}
+
+priv fn live_params(home: str, device: std.json.Value, entries: Vec<std.json.Value>, frozen: Set<str>, mut seen: Map<str, Vec<plugrun.ParamSpec>>) -> Result<Option<Vec<plugrun.ParamSpec>>, std.json.Value> needs { std.sys.Fs, std.sys.Env, plugrun.Plugins } {
+    let id: str = text_of(device, "id")
+    if frozen.contains(id) { return .Ok(.None) }
+    let entry: std.json.Value = match row(entries, text_of(device, "plugin")) {
+        .Some(e) => e,
+        .None => return .Ok(.None),
+    }
+    let format: str = text_of(entry, "format")
+    if text_of(entry, "status") != "ok" || (format != "clap" && format != "vst3") || text_of(entry, "path").is_empty() {
+        return .Ok(.None)
+    }
+    let pin: Option<str> = if has_member(device, "binaryDigest") { .Some(text_of(device, "binaryDigest")) } else { .None }
+    match pluginhost.verify_binary(home, entry, id, pin) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(refused(home, e)),
+    }
+    let plugin: str = text_of(device, "plugin")
+    match seen.lookup(plugin.clone()) {
+        .Some(specs) => .Ok(.Some(specs)),
+        .None => {
+            let specs: Vec<plugrun.ParamSpec> = open_params(home, device)?
+            seen.insert(plugin, specs.clone())
+            .Ok(.Some(specs))
+        },
+    }
+}
+
+priv fn param_of(specs: Vec<plugrun.ParamSpec>, name: str) -> Option<u64> {
+    for i in 0..specs.len() {
+        if specs[i].id == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn array_index(key: str) -> Option<u64> {
+    let n: u64 = key.len()
+    if n == 0u64 || n > 10u64 || (n > 1u64 && key.byte(0u64) == '0') { return .None }
+    let value: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = key.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10u64 + (b - '0').to_u64()
+    }
+    if value > 4294967294u64 { .None } else { .Some(value) }
+}
+
+priv fn key_order(keys: buf<str>) -> Vec<u64> {
+    let ranks: Vec<(u64, u64)> = Vec.new()
+    for i in 0..keys.len() { ranks.push((array_index(keys[i]) ?? std.u64.MAX, i)) }
+    ranks.sort()
+    let order: Vec<u64> = Vec.new()
+    for rank in ranks { order.push(rank.1) }
+    order
+}
+
+priv fn check_values(mut errs: Vec<str>, device: std.json.Value, specs: Vec<plugrun.ParamSpec>) {
+    let id: str = text_of(device, "id")
+    let plugin: str = text_of(device, "plugin")
+    match member(device, "params") {
+        .Some(.Object { keys, values }) => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in key_order(keys) {
+                if i >= n { continue }
+                let name: str = keys.get(i).clone()
+                let .Some(at) = param_of(specs, name) else {
+                    errs.push("device ${id}: unknown param ${name} on ${plugin}")
+                    continue
+                }
+                if specs[at].readonly {
+                    errs.push("device ${id}: param ${name} is readonly")
+                    continue
+                }
+                let .Some(x) = values.get(i).as_f64() else { continue }
+                if x < specs[at].min || x > specs[at].max {
+                    errs.push("device ${id}: ${name} ${shown(x)} out of ${shown(specs[at].min)}..${shown(specs[at].max)}")
+                } else if specs[at].stepped && std.f64.floor(x) != x {
+                    errs.push("device ${id}: ${name} ${shown(x)} must be an integer step")
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn check_lane(mut errs: Vec<str>, lane: std.json.Value, device: std.json.Value, specs: Vec<plugrun.ParamSpec>) -> Option<guardmix.Bounds> {
+    let id: str = text_of(lane, "id")
+    let parameter: str = text_of(lane, "parameter")
+    let .Some(at) = param_of(specs, parameter) else {
+        errs.push("automation ${id}: unknown parameter ${parameter} on ${text_of(device, "plugin")}")
+        return .None
+    }
+    if specs[at].readonly { errs.push("automation ${id}: parameter ${parameter} is readonly") }
+    if !specs[at].automatable { errs.push("automation ${id}: parameter ${parameter} is not automatable") }
+    let native: bool = text_of(lane, "unit") == "native"
+    let points: Vec<std.json.Value> = items(lane, "points")
+    if specs[at].stepped && native {
+        for point in points {
+            let .Some(x) = (member(point, "value") ?? .Null).as_f64() else { continue }
+            if std.f64.floor(x) != x { errs.push("automation ${id}: ${parameter} ${shown(x)} must be an integer step") }
+        }
+    }
+    if specs[at].stepped && text_of(lane, "curve") != "step" { errs.push("automation ${id}: requires step curve") }
+    if !native { return .Some(guardmix.Bounds { lo: 0.0, hi: 1.0 }) }
+    .Some(guardmix.Bounds { lo: specs[at].min, hi: specs[at].max })
+}
+priv fn inventory_path(home: str) -> str {
+    std.path.join(std.path.join(home, "plugins"), "inventory.json")
+}
+
+pub fn installed(home: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(inventory_path(home))?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn has_plugins(score: std.json.Value) -> bool {
+    let .Some(devices) = score.get_view("devices") else { return false }
+    let .List { items } = devices else { return false }
+    for i in 0..items.len() {
+        let .Some(kind) = items[i].get_view("type") else { continue }
+        if (kind.as_str() ?? "") == "plugin" { return true }
+    }
+    false
+}
+
+priv fn live(home: str, score: std.json.Value) -> Result<guardmix.Live, std.json.Value> needs { std.sys.Fs, std.sys.Env, plugrun.Plugins } {
+    let found: guardmix.Live = guardmix.Live.new()
+    if !has_plugins(score) { return .Ok(found) }
+    let devices: Vec<std.json.Value> = items(score, "devices")
+    let entries: Vec<std.json.Value> = inventory_rows(home)
+    let frozen: Set<str> = frozen_ids(score)
+    let seen: Map<str, Vec<plugrun.ParamSpec>> = Map.new()
+    for i in 0..devices.len() {
+        let device: std.json.Value = devices[i].clone()
+        if text_of(device, "type") != "plugin" { continue }
+        let id: str = text_of(device, "id")
+        match row(entries, text_of(device, "plugin")) {
+            .Some(entry) => {
+                if text_of(entry, "kind") == "instrument" { let _ = found.instruments.insert(id.clone()) }
+                let ports: std.json.Value = member(member(entry, "ports") ?? .Null, "audioInBuses") ?? .Null
+                if !flag(ports, "hasSidechain") { let _ = found.unkeyed.insert(id) }
+            },
+            .None => {},
+        }
+        match live_params(home, device, entries, frozen, mut seen)? {
+            .Some(specs) => {
+                let errs: Vec<str> = Vec.new<str>()
+                check_values(mut errs, device, specs)
+                found.devices.insert(i, errs)
+            },
+            .None => {},
+        }
+    }
+    let lanes: Vec<std.json.Value> = items(score, "automation")
+    for i in 0..lanes.len() {
+        let lane: std.json.Value = lanes[i].clone()
+        if has_member(lane, "target") || text_of(lane, "parameter").trim().is_empty() { continue }
+        let .Some(device) = row(devices, text_of(lane, "device")) else { continue }
+        if text_of(device, "type") != "plugin" { continue }
+        match live_params(home, device, entries, frozen, mut seen)? {
+            .Some(specs) => {
+                let errs: Vec<str> = Vec.new<str>()
+                let bounds: Option<guardmix.Bounds> = check_lane(mut errs, lane, device, specs)
+                found.lanes.insert(i, guardmix.Lane { errs, bounds })
+            },
+            .None => {},
+        }
+    }
+    .Ok(found)
+}
+
+pub fn check(home: str, score: std.json.Value, mut memo: dspcheck.Memo) -> Result<(), std.json.Value> needs { std.sys.Fs, std.sys.Env, plugrun.Plugins } {
+    if !installed(home) { return .Ok(()) }
+    let found: guardmix.Live = live(home, score)?
+    let errs: Vec<str> = guardmix.live_messages(score, found, mut memo)
+    if errs.is_empty() { return .Ok(()) }
+    .Err(refused(home, "ERROR: ${std.text.join(errs, "; ")}"))
+}

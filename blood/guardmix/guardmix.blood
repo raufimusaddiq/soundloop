@@ -440,7 +440,29 @@ priv fn device_kind(m: Model, d: std.json.Value) -> Option<str> {
     }
 }
 
-priv fn check_chains(mut errs: Vec<str>, m: Model, mut counts: Map<str, u64>, ids: Map<str, bool>) {
+@derive(Copy)
+pub struct Bounds {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+pub struct Lane {
+    pub errs: Vec<str>,
+    pub bounds: Option<Bounds>,
+}
+
+pub struct Live {
+    pub instruments: Set<str>,
+    pub unkeyed: Set<str>,
+    pub devices: Map<u64, Vec<str>>,
+    pub lanes: Map<u64, Lane>,
+}
+
+pub fn Live.new() -> Live {
+    Live { instruments: Set.new(), unkeyed: Set.new(), devices: Map.new(), lanes: Map.new() }
+}
+
+priv fn check_chains(mut errs: Vec<str>, m: Model, live: Live, mut counts: Map<str, u64>, ids: Map<str, bool>) {
     for i in 0..m.chains.len() {
         let c = m.chains[i].clone()
         let cid = id_of(c)
@@ -461,7 +483,7 @@ priv fn check_chains(mut errs: Vec<str>, m: Model, mut counts: Map<str, u64>, id
                 .Some(device) => {
                     let is_instrument = match device_kind(m, device) {
                         .Some(k) => k == "instrument",
-                        .None => false,
+                        .None => live.instruments.contains(did.clone()),
                     }
                     if is_instrument && (seen.len() > 0 || !row_exists_text(m.tracks, owner)) {
                         errs.push("chain ${cid}: an instrument must be the first insert on a track")
@@ -888,7 +910,7 @@ priv fn check_plugin(mut errs: Vec<str>, d: std.json.Value, id: str) {
     }
 }
 
-priv fn check_devices(mut errs: Vec<str>, m: Model, ids: Map<str, bool>) {
+priv fn check_devices(mut errs: Vec<str>, m: Model, live: Live, ids: Map<str, bool>) {
     for i in 0..m.devices.len() {
         let d = m.devices[i].clone()
         let id = id_of(d)
@@ -899,7 +921,11 @@ priv fn check_devices(mut errs: Vec<str>, m: Model, ids: Map<str, bool>) {
         }
         if typ == "plugin" {
             check_plugin(mut errs, d, id)
-            check_key(mut errs, m, d, id, true)
+            check_key(mut errs, m, d, id, !live.unkeyed.contains(id.clone()))
+            match live.devices.lookup(i) {
+                .Some(found) => for line in found { errs.push(line.clone()) },
+                .None => {},
+            }
             continue
         }
         let detail = match m.detail.lookup(typ.clone()) {
@@ -998,7 +1024,7 @@ priv fn check_points(mut errs: Vec<str>, id: str, points: Vec<std.json.Value>, l
     }
 }
 
-priv fn check_lanes(mut errs: Vec<str>, m: Model) {
+priv fn check_lanes(mut errs: Vec<str>, m: Model, live: Live) {
     for i in 0..m.lanes.len() {
         let lane = m.lanes[i].clone()
         let lid = id_of(lane)
@@ -1118,6 +1144,17 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model) {
             }
             let lo = if unit == "native" { -std.f64.INFINITY } else { 0.0 }
             let hi = if unit == "native" { std.f64.INFINITY } else { 1.0 }
+            match live.lanes.lookup(i) {
+                .Some(found) => {
+                    for line in found.errs { errs.push(line.clone()) }
+                    match found.bounds {
+                        .Some(b) => check_points(mut errs, lid.clone(), rows_of(lane, "points"), b.lo, b.hi),
+                        .None => {},
+                    }
+                    continue
+                },
+                .None => {},
+            }
             check_points(mut errs, lid.clone(), rows_of(lane, "points"), lo, hi)
             continue
         }
@@ -1166,7 +1203,7 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model) {
     }
 }
 
-priv fn mix_errors(score: std.json.Value, mut memo: dspcheck.Memo) -> Vec<str> {
+priv fn mix_errors(score: std.json.Value, live: Live, mut memo: dspcheck.Memo) -> Vec<str> {
     let errs: Vec<str> = []
     let m = parse_model(score, mut memo)
     check_dup_collection(mut errs, m.tracks, "track")
@@ -1199,7 +1236,7 @@ priv fn mix_errors(score: std.json.Value, mut memo: dspcheck.Memo) -> Vec<str> {
     check_buses(mut errs, m, ids, kinds)
     check_returns(mut errs, m, ids)
     let counts: Map<str, u64> = Map.new()
-    check_chains(mut errs, m, mut counts, ids)
+    check_chains(mut errs, m, live, mut counts, ids)
     for k in counts.keys_view() {
         match counts.lookup(k.clone()) {
             .Some(n) => if n > 1 {
@@ -1209,8 +1246,8 @@ priv fn mix_errors(score: std.json.Value, mut memo: dspcheck.Memo) -> Vec<str> {
         }
     }
     check_sends(mut errs, m, ids)
-    check_devices(mut errs, m, ids)
-    check_lanes(mut errs, m)
+    check_devices(mut errs, m, live, ids)
+    check_lanes(mut errs, m, live)
     match routing.graph(score) {
         .Err(e) => errs.push(e),
         .Ok(_) => {},
@@ -1240,7 +1277,11 @@ priv fn invalid_mix(errs: Vec<str>) -> std.json.Value {
 
 pub fn mix_messages(score_value: std.json.Value) -> Vec<str> {
     let memo = dspcheck.Memo.new()
-    mix_errors(score_value, mut memo)
+    mix_errors(score_value, Live.new(), mut memo)
+}
+
+pub fn live_messages(score_value: std.json.Value, live: Live, mut memo: dspcheck.Memo) -> Vec<str> {
+    mix_errors(score_value, live, mut memo)
 }
 
 pub fn validate(score_value: std.json.Value) -> Result<(), std.json.Value> {
@@ -1248,7 +1289,7 @@ pub fn validate(score_value: std.json.Value) -> Result<(), std.json.Value> {
     validate_memo(score_value, mut memo)
 }
 
-pub fn validate_memo(score_value: std.json.Value, mut memo: dspcheck.Memo) -> Result<(), std.json.Value> {
+pub fn validate_shape(score_value: std.json.Value) -> Result<(), std.json.Value> {
     match score.validate_detailed(score_value) {
         .Err((reason, details)) => return .Err(errors.project_details(reason, "", details)),
         .Ok(_) => {},
@@ -1265,7 +1306,12 @@ pub fn validate_memo(score_value: std.json.Value, mut memo: dspcheck.Memo) -> Re
             }
         }
     }
-    let errs = mix_errors(score_value, mut memo)
+    .Ok(())
+}
+
+pub fn validate_memo(score_value: std.json.Value, mut memo: dspcheck.Memo) -> Result<(), std.json.Value> {
+    validate_shape(score_value)?
+    let errs = mix_errors(score_value, Live.new(), mut memo)
     if errs.len() == 0 { return .Ok(()) }
     .Err(invalid_mix(errs))
 }

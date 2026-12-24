@@ -15,7 +15,7 @@ priv fn success(move result: Result<std.json.Value, std.json.Value>) -> std.json
 }
 
 test "native-sessions-create-edit-retry" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
         let dir = std.r#test.TempDir.new()?
         let home = dir.path()
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -33,7 +33,7 @@ test "native-sessions-create-edit-retry" {
 }
 
 test "native-sessions-script-cannot-select-a-different-project" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
         let dir = std.r#test.TempDir.new()?
         let home = dir.path()
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -53,7 +53,7 @@ test "native-sessions-script-cannot-select-a-different-project" {
 }
 
 test "native-sessions-generated-asset-and-verified-sfz-mapping" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
         let dir = std.r#test.TempDir.new()?
         let home = dir.path()
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -82,7 +82,7 @@ test "native-sessions-generated-asset-and-verified-sfz-mapping" {
 }
 
 test "native-sessions-sfz-import-generated-samples" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
         let dir = std.r#test.TempDir.new()?
         let home = dir.path()
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -107,7 +107,7 @@ test "native-sessions-sfz-import-generated-samples" {
 }
 
 test "native-sessions-bad-base-matches-legacy-revision-error" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
         let dir = std.r#test.TempDir.new()?
         let home = dir.path()
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -131,7 +131,7 @@ test "native-sessions-bad-base-matches-legacy-revision-error" {
 }
 
 test "native-sessions-generate-and-restore-with-a-bad-base-are-stale-like-legacy" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
         let dir = std.r#test.TempDir.new()?
         let home = dir.path()
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -149,5 +149,138 @@ test "native-sessions-generate-and-restore-with-a-bad-base-are-stale-like-legacy
                 .Ok(_) => assert false,
             }
         }
+    }
+}
+
+priv fn parsed(text: str) -> std.json.Value needs { std.test.Asserts } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg(text)
+            .Null
+        },
+    }
+}
+
+priv fn refusal(move result: Result<std.json.Value, std.json.Value>) -> std.json.Value needs { std.test.Asserts } {
+    match result {
+        .Ok(item) => {
+            std.test.fail_msg(item.encode())
+            .Null
+        },
+        .Err(err) => err,
+    }
+}
+
+priv fn rows(plugin: str, params: str, more: str) -> str {
+    "{\"kind\":\"track\",\"id\":\"main\",\"name\":\"Main\",\"clips\":[]},{\"kind\":\"device\",\"id\":\"g\",\"type\":\"plugin\",\"plugin\":\"${plugin}\",\"params\":${params}},{\"kind\":\"chain\",\"id\":\"c\",\"owner\":\"main\",\"order\":[\"g\"]}${more}"
+}
+
+priv fn source_of(plugin: str, params: str, extra: str) -> std.json.Value {
+    let score: str = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"devices\":[{\"id\":\"g\",\"type\":\"plugin\",\"plugin\":\"${plugin}\",\"params\":${params}}],\"chains\":[{\"id\":\"c\",\"owner\":\"main\",\"order\":[\"g\"]}]${extra}}"
+    let args = std.json.object()
+    args.push("source", .Str { value: "return ${score}" })
+    args.finish()
+}
+
+priv fn edit_args(made: std.json.Value, request: str, body: str) -> std.json.Value needs { std.test.Asserts } {
+    parsed("{\"session\":\"${field(made, "session")}\",\"base\":\"${field(made, "revision")}\",\"requestId\":\"${request}\",${body}}")
+}
+
+test "native-sessions-inventory-turns-mix-refusals-into-legacy-errors-and-warnings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, plugrun.Unavailable } {
+        let dir = std.r#test.TempDir.new()?
+        let home = dir.path()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let made = success(call(home, "create", std.json.object().finish()))
+        let bad = "\"replace\":[{\"kind\":\"device\",\"id\":\"x\",\"type\":\"stock.eq\",\"params\":{\"nope\":1}}]"
+        assert field(refusal(call(home, "edit", edit_args(made, "a", bad))), "code") == "INVALID_MIX"
+        std.sys.Fs.make_dir_all(std.path.join(home, "plugins"))?
+        std.sys.write_text(std.path.join(home, "plugins/inventory.json"), "{\"plugins\":[{\"id\":\"clap:synth\",\"format\":\"clap\",\"status\":\"ok\",\"kind\":\"instrument\"},{\"id\":\"clap:fx\",\"format\":\"clap\",\"status\":\"ok\",\"kind\":\"effect\"}]}")?
+        let plain = refusal(call(home, "edit", edit_args(made, "b", bad)))
+        assert plain == parsed("{\"code\":\"ERROR\",\"message\":\"device x: unknown param nope\"}")
+        let second = "\"replace\":[{\"kind\":\"track\",\"id\":\"k\",\"name\":\"K\",\"clips\":[]},{\"kind\":\"device\",\"id\":\"x\",\"type\":\"stock.eq\",\"params\":{}},{\"kind\":\"device\",\"id\":\"s\",\"type\":\"plugin\",\"plugin\":\"clap:synth\",\"params\":{},\"key\":{\"track\":\"k\",\"tap\":\"postFader\"}},{\"kind\":\"chain\",\"id\":\"c\",\"owner\":\"main\",\"order\":[\"x\",\"s\"]}]"
+        let want = "chain c: an instrument must be the first insert on a track; device s: unsupported sidechain"
+        assert field(refusal(call(home, "edit", edit_args(made, "c", second))), "message") == want
+        let scripted = edit_args(made, "d", "\"source\":\"return {replace:[{kind:'track',id:'k',name:'K',clips:[]},{kind:'device',id:'x',type:'stock.eq',params:{}},{kind:'device',id:'s',type:'plugin',plugin:'clap:synth',params:{},key:{track:'k',tap:'postFader'}},{kind:'chain',id:'c',owner:'main',order:['x','s']}]}\"")
+        assert field(refusal(call(home, "script", scripted)), "message") == want
+        assert must(store.head(home, field(made, "session"))) == field(made, "revision")
+        let kept = success(call(home, "create", source_of("clap:gone", "{\"9\":1}", "")))
+        assert (kept.get("warnings") ?? .Null) == parsed("[\"device g: plugin clap:gone unresolved; parameter constraints not verified\"]")
+        let edited = success(call(home, "edit", edit_args(kept, "e", "\"bpm\":121")))
+        assert (edited.get("warnings") ?? .Null) == (kept.get("warnings") ?? .Null)
+    }
+}
+
+priv fn plugin_assets() -> str needs { std.sys.Env, std.sys.Process, std.test.Asserts } {
+    let root: str = std.path.join(std.sys.temp_dir(), "soundloop-pluginhost-test-assets")
+    let cmd = std.sys.command("/bin/bash")
+    std.sys.arg(mut cmd, "pluginhost/prepare-assets.sh")
+    std.sys.arg(mut cmd, root)
+    let out = try {
+        std.sys.run_bytes(cmd, 65536u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("cannot build the test plugins")
+            return ""
+        },
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0u8 => root,
+        _ => {
+            if (std.sys.Env.var("SOUNDLOOP_ALLOW_PLUGIN_SKIP") ?? "") != "1" { std.test.fail_msg("cannot build the test plugins") }
+            ""
+        },
+    }
+}
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Process, std.test.Asserts } {
+    let cmd = std.sys.command("/bin/cp")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, from)
+    std.sys.arg(mut cmd, to)
+    try {
+        let _done = std.sys.run_bytes(cmd, 4096u64)?
+    } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("cannot copy a test binary"),
+    }
+}
+
+test "native-sessions-create-edit-script-refuse-bad-plugin-values-like-legacy" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, plugrun.Live } {
+        let assets = plugin_assets()
+        if assets.is_empty() { return }
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.path.join(dir.path(), "home")
+        let plugins = std.path.join(dir.path(), "plugins")
+        std.sys.Fs.make_dir_all(std.path.join(home, "plugins-build"))?
+        std.sys.Fs.make_dir_all(plugins)?
+        for host in ["clap-host", "vst3-host"] {
+            copy_file(std.path.join(std.path.join(assets, "build"), host), std.path.join(std.path.join(home, "plugins-build"), host))
+        }
+        copy_file(std.path.join(assets, "fixtures/clap-valid/testgain.clap"), std.path.join(plugins, "testgain.clap"))
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", plugins)
+        assert pluginhost.call(home, "plugins.scan", std.json.object().finish()).is_ok()
+        let gain = "clap:soundloop.testgain"
+        let lanes = ",\"automation\":[{\"id\":\"a\",\"device\":\"g\",\"parameter\":\"9\",\"unit\":\"native\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":1}]},{\"id\":\"b\",\"device\":\"g\",\"parameter\":\"1\",\"unit\":\"native\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":99}]},{\"id\":\"e\",\"device\":\"g\",\"parameter\":\"2\",\"unit\":\"native\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":1.5}]}]"
+        let many = "device g: 1 99 out of -60..24; device g: 2 1.5 must be an integer step; device g: unknown param 9 on clap:soundloop.testgain; automation a: unknown parameter 9 on clap:soundloop.testgain; automation b: value 99 out of -60..24; automation e: 2 1.5 must be an integer step; automation e: requires step curve"
+        let refused = refusal(call(home, "create", source_of(gain, "{\"9\":1,\"2\":1.5,\"1\":99}", lanes)))
+        assert refused == parsed("{\"code\":\"ERROR\",\"message\":\"${many}\"}")
+        assert must(store.list(home)).len() == 0
+        let made = success(call(home, "create", source_of(gain, "{\"1\":3}", "")))
+        let body = "\"replace\":[${rows(gain, "{\"1\":99}", "")}]"
+        let out_of_range = "device g: 1 99 out of -60..24"
+        assert field(refusal(call(home, "edit", edit_args(made, "a", body))), "message") == out_of_range
+        let script = edit_args(made, "b", "\"source\":\"return {replace:[{kind:'device',id:'g',type:'plugin',plugin:'${gain}',params:{'1':99}}]}\"")
+        assert field(refusal(call(home, "script", script)), "message") == out_of_range
+        let pinned = "\"replace\":[{\"kind\":\"device\",\"id\":\"g\",\"type\":\"plugin\",\"plugin\":\"${gain}\",\"params\":{},\"binaryDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]"
+        assert field(refusal(call(home, "edit", edit_args(made, "c", pinned))), "code") == "PLUGIN_MISMATCH"
+        assert must(store.head(home, field(made, "session"))) == field(made, "revision")
+        assert success(call(home, "edit", edit_args(made, "d", "\"bpm\":121"))).get_view("warnings").is_none()
+        std.sys.Fs.remove(std.path.join(home, "plugins-build/clap-host"))?
+        let lost = refusal(call(home, "create", source_of(gain, "{\"1\":3}", "")))
+        assert lost == parsed("{\"code\":\"PLUGIN_CRASHED\",\"message\":\"[plugin soundloop.testgain] plugin crashed\",\"device\":\"\",\"plugin\":\"soundloop.testgain\"}")
     }
 }
