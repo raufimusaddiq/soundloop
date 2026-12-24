@@ -27,7 +27,7 @@ bundle="$(find "$root" -mindepth 1 -maxdepth 1 -type d -name 'soundloop-*-linux-
 [[ -n $bundle ]] || { echo "release-smoke: archive has no soundloop-*-linux-x64 bundle" >&2; exit 1; }
 ( cd "$bundle" && sha256sum -c --quiet CHECKSUMS.sha256 )
 bin="$bundle/soundloop"
-for f in "$bin" "$bundle/clap-host" "$bundle/vst3-host" "$bundle/LICENSE" "$bundle/THIRD_PARTY.md" "$bundle/notices/blood-LICENSE.txt" "$bundle/notices/blood-THIRD-PARTY-NOTICES.md" "$bundle/notices/blood-UNICODE-LICENSE.txt" "$bundle/skills/soundloop/SKILL.md" "$bundle/skills/soundloop/references/sound-design.md"; do
+for f in "$bin" "$bundle/clap-host" "$bundle/vst3-host" "$bundle/LICENSE" "$bundle/THIRD_PARTY.md" "$bundle/README.md" "$bundle/REFERENCE.md" "$bundle/docs/dsp.md" "$bundle/examples/drop.js" "$bundle/notices/blood-LICENSE.txt" "$bundle/notices/blood-THIRD-PARTY-NOTICES.md" "$bundle/notices/blood-UNICODE-LICENSE.txt" "$bundle/skills/soundloop/SKILL.md" "$bundle/skills/soundloop/references/sound-design.md"; do
   [[ -x $f || -s $f ]] || { echo "release-smoke: missing $f" >&2; exit 1; }
   [[ -x $f ]] || [[ -s $f ]] || { echo "release-smoke: empty $f" >&2; exit 1; }
 done
@@ -58,6 +58,8 @@ run_app "$root/workflow.json" workflow
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert any(s["tool"]=="bounce" for s in d["stages"])' "$root/workflow.json"
 
 score='return {version:1,bpm:120,patterns:[{id:"p",length:960,notes:[{id:"n",at:0,duration:48,pitch:60,velocity:100}]}],tracks:[{id:"lead",name:"lead",clips:[{pattern:"p",at:0,repeats:1,transpose:0}]}]}'
+run_app "$root/example.json" new "$bundle/examples/drop.js"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["session"]' "$root/example.json"
 run_app "$root/create.json" create "$score"
 session="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["session"] and d["revision"]; print(d["session"])' "$root/create.json")"
 run_app "$root/plan.json" plan "{\"session\":\"${session}\"}"

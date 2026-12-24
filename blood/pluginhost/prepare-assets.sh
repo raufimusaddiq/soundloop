@@ -5,12 +5,12 @@ repo="${2:-}"
 here="$(cd "$(dirname "$0")" && pwd)"
 if [[ -z "${repo:-}" ]]; then
   repo="$(cd "$here/../.." && pwd)"
-  if [[ ! -d "$repo/blood/claphost" && -d "$repo/studio" ]]; then
-    real="$(readlink -f "$repo/studio")"
+  if [[ ! -d "$repo/blood/claphost" && -d "$repo/fixtures" ]]; then
+    real="$(readlink -f "$repo/fixtures")"
     repo="$(cd "$(dirname "$real")" && pwd)"
   fi
 fi
-want="$(cd "$repo" && find blood/claphost blood/vsthost blood/pluginhost/prepare-assets.sh blood/pluginhost/testdata/fixture-src studio/plugins/test-plugins -follow -type f -not -path '*/.blood/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+want="$(cd "$repo" && find blood/claphost blood/vsthost blood/pluginhost/prepare-assets.sh blood/pluginhost/testdata/fixture-src blood/pluginhost/testdata/plugins blood/pluginhost/testdata/abi -follow -type f -not -path '*/.blood/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
 if [[ -f "$out/.ready" && "$(cat "$out/.ready")" == "$want" && -x "$out/build/clap-host" && -x "$out/build/vst3-host" && -f "$out/fixtures/clap-valid/testsynth.clap" ]]; then
   exit 0
 fi
@@ -37,11 +37,11 @@ mkdir -p "$fx/clap-valid" "$fx/clap-multi-valid" "$fx/corrupt" "$fx/crash" "$fx/
 : > "$fx/empty/.keep"
 printf 'not a plugin\n' > "$fx/corrupt/text.clap"
 : > "$fx/corrupt/empty.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/studio/plugins/test-plugins/testsynth.rs" -o "$fx/clap-valid/testsynth.clap" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/studio/plugins/test-plugins/testgain.rs" -o "$fx/clap-valid/testgain.clap" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/studio/plugins/test-plugins/testmulti.rs" -o "$fx/clap-multi-valid/testmulti.clap" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/studio/plugins/test-plugins/scancrash.rs" -o "$fx/crash/scancrash.clap" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/studio/plugins/test-plugins/vst3/testgain.rs" -o "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so" 2>/dev/null
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testsynth.rs" -o "$fx/clap-valid/testsynth.clap" 2>/dev/null
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testgain.rs" -o "$fx/clap-valid/testgain.clap" 2>/dev/null
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testmulti.rs" -o "$fx/clap-multi-valid/testmulti.clap" 2>/dev/null
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/scancrash.rs" -o "$fx/crash/scancrash.clap" 2>/dev/null
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.rs" -o "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so" 2>/dev/null
 rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/vst3_multi.rs" -o "$fx/vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so" 2>/dev/null
 rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/hanginit.rs" -o "$fx/hang/hanginit.clap" 2>/dev/null
 for f in "$fx/clap-valid/testsynth.clap" "$fx/clap-valid/testgain.clap" "$fx/clap-multi-valid/testmulti.clap" "$fx/crash/scancrash.clap" "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so" "$fx/vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so" "$fx/hang/hanginit.clap"; do

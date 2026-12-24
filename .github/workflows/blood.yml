@@ -1,9 +1,7 @@
-name: Blood source checks
+name: Linux x86-64 checks
 
 on:
   workflow_call:
-  push:
-    branches: [feat/bloodysound]
 
 permissions:
   contents: read
@@ -19,9 +17,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Preserve shipped guidance and check temporary plans at cutover
+      - name: Preserve shipped guidance and refuse temporary plans
         run: tools/check-guidance
-      - name: Check the version pins match package.json and workspace.blood
+      - name: Refuse committed audio
+        run: tools/check-audio
+      - name: Check script syntax
+        run: |
+          for script in tools/* blood/pluginhost/*.sh; do
+            if [[ -f $script ]]; then bash -n "$script"; fi
+          done
+      - name: Check the version pins match entry.blood and workspace.blood
         run: tools/release-versions --check
       - name: Install pinned Rust compiler for plugin tests
         run: |
@@ -60,7 +65,7 @@ jobs:
       - name: Test and lint first-party Blood packages
         run: |
           mkdir "$RUNNER_TEMP/native-path"
-          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc realpath pwd clang ld.lld rustc rustup cp strip sleep; do
+          for tool in bash sh env git tar diff grep mkdir rm mktemp dirname find tr paste xargs chmod cat sort head sed ln file mv sha256sum ld as ar gcc realpath pwd clang ld.lld rustc rustup cp strip sleep cut readlink uname ls; do
             ln -s "$(type -P "$tool")" "$RUNNER_TEMP/native-path/$tool"
           done
           export PATH="$RUNNER_TEMP/blood:$RUNNER_TEMP/native-path"
@@ -78,3 +83,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap python3
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           tools/release-smoke "$RUNNER_TEMP/release/soundloop-$(tools/release-versions app)-linux-x64.tar.gz" --plugins "$RUNNER_TEMP/test-plugins"
+      - name: Upload the checked archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soundloop-linux-x64
+          path: |
+            ${{ runner.temp }}/release/soundloop-*-linux-x64.tar.gz
+            ${{ runner.temp }}/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7

@@ -128,19 +128,40 @@ priv fn differ(label: str, source: str, salt: u64, blocks: u64, must_columns: bo
     ""
 }
 
-priv fn patches_from(first: u64) -> str needs { std.sys.Fs } {
-    let dir = "../studio/dsp/patches"
-    let files = std.sys.Fs.list(dir) ?? []
-    let names: Vec<str> = []
-    for f in files {
-        if f.name.ends_with(".js") { names.push(f.name.clone()) }
-    }
-    names.sort()
-    if names.len() != 26 { return "${names.len()} patches" }
+priv fn patches_from(first: u64) -> str {
+    let names: Vec<str> = [
+        "808",
+        "bitcrush",
+        "blown_flute",
+        "bowed_string",
+        "clap",
+        "fm_ep",
+        "formant_vox",
+        "gated_reverb",
+        "granular_texture",
+        "ks_pluck",
+        "metallic_hat",
+        "morph_wavetable",
+        "noise_riser",
+        "nylon_guitar",
+        "organ",
+        "plucked_bell",
+        "pwm_brass",
+        "reese",
+        "reverse_swell",
+        "rhodes_tine",
+        "shimmer_pad",
+        "steel_marimba",
+        "sub_harm",
+        "supersaw_pad",
+        "tape_wobble",
+        "wavefold_bass",
+    ]
     let report = ""
     let i = first
     while i < names.len() {
-        let source = std.sys.Fs.read_text("$dir/${names[i]}") ?? ""
+        let source = catalog.patch_source(names[i]) ?? ""
+        if source.is_empty() { report.push("${names[i]}: no source\n") }
         for salt in 0..2 {
             report.push(differ("${names[i]} salt $salt", source, salt * 977 + 11, 6, true))
         }
@@ -150,39 +171,39 @@ priv fn patches_from(first: u64) -> str needs { std.sys.Fs } {
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-0" {
-    provide { std.sys.SystemFs } { assert patches_from(0) == "" }
+    assert patches_from(0) == ""
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-1" {
-    provide { std.sys.SystemFs } { assert patches_from(1) == "" }
+    assert patches_from(1) == ""
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-2" {
-    provide { std.sys.SystemFs } { assert patches_from(2) == "" }
+    assert patches_from(2) == ""
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-3" {
-    provide { std.sys.SystemFs } { assert patches_from(3) == "" }
+    assert patches_from(3) == ""
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-4" {
-    provide { std.sys.SystemFs } { assert patches_from(4) == "" }
+    assert patches_from(4) == ""
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-5" {
-    provide { std.sys.SystemFs } { assert patches_from(5) == "" }
+    assert patches_from(5) == ""
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-6" {
-    provide { std.sys.SystemFs } { assert patches_from(6) == "" }
+    assert patches_from(6) == ""
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-7" {
-    provide { std.sys.SystemFs } { assert patches_from(7) == "" }
+    assert patches_from(7) == ""
 }
 
 test "native-dspvm-columns-match-reference-on-patch-group-8" {
-    provide { std.sys.SystemFs } { assert patches_from(8) == "" }
+    assert patches_from(8) == ""
 }
 
 priv fn pick(mut seed: u64, names: Vec<str>) -> str {

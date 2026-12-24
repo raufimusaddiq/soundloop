@@ -18,16 +18,16 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 ## Use Blood first
 
 - Before writing code, look for it in Blood: the language, `std`, then the upstream packages at our pinned version. Search with `blood map --sig` and the package sources. Use what is there; write new code only for what is missing, and say what you searched.
-- Do not translate TypeScript line by line. The legacy app defines what the result must be, not how the code is built. Design for Blood: typed data, ownership and borrowing, reused buffers, whole-block processing, tasks and SIMD, with no JSON inside the engine.
+- The legacy TypeScript app (commit `381f247d5531446839d8bae8982cc57468af4630` in git history) defined the results the fixtures record. Do not translate its code line by line. Design for Blood: typed data, ownership and borrowing, reused buffers, whole-block processing, tasks and SIMD, with no JSON inside the engine.
 - Use an upstream part only when results stay within the audio tolerance and it is no slower. Otherwise keep ours and record the measured reason.
 - Take upstream code only from its default branch, unmodified. Improvements go in our packages.
 
 ## The product is native Blood
 
-- Everything the app ships or starts is written in Blood, including the CLAP and VST3 hosts. It never calls Bun, Node, TypeScript, Rust or Wasm.
+- Everything the app ships or starts is written in Blood, including the CLAP and VST3 hosts. It never calls Bun, Node, TypeScript, Rust or Wasm. Rust builds only the test plugins in `blood/pluginhost/testdata`.
 - PsychoScript is Blood too: scripts run on `blood/pkg/psychoscript`, and custom instruments and effects run on `blood/dspvm`.
 - Do not modify `blood/pkg`; it holds pinned upstream packages.
-- `studio/` is the legacy app. Use it to read behaviour and record expected results. Leave it unchanged until the cutover in `BLOODYSOUND.md`.
+- The legacy app was removed. Read its behaviour from git history when needed; do not restore it to the tree.
 
 ## Code
 
@@ -40,15 +40,13 @@ These rules apply to every agent and subagent. When you start a subagent, tell i
 ## Tests
 
 - Follow Blood's own testing instructions: run `blood guide testing` before writing tests. Use only `blood test` and Blood's `verify` package, never tear. Test names start with `native-`.
-- Do not port legacy or tear tests. Decide what must always hold for our code, and test that the way Blood's guide describes.
+- Decide what must always hold for our code, and test that the way Blood's guide describes.
 - Use `verify.property` for rules that hold for any input, `verify.compare` for a fast path beside a simple one, and `verify.spec` for state such as undo, locks and caches.
-- Record expected values from the legacy app. Never invent them or edit them to make a test pass.
-- Audio must match legacy within 1e-6 per sample. Do not loosen the tolerance.
+- Existing expected values were recorded from the legacy app. Never invent them or edit them to make a test pass.
+- Audio must match the recorded legacy values within 1e-6 per sample. Do not loosen the tolerance.
 - Compare images as pixels and audio as samples. A different file id is never accepted without comparing the content.
 - Test the hard case: audible audio, real note details, and the path a user takes through the tool, not only the inner function.
-- Measure time and peak memory beside legacy when you change rendering or loading.
-- Native must use no more CPU time and no more peak memory than legacy on the same work. Name every case that does; it is unfinished, not an accepted gap.
-- Check `origin/main` for new legacy changes before calling a feature complete, and port what changed.
+- Measure time and peak memory beside the previous release when you change rendering or loading, and name every case that got worse.
 - Never commit audio: no audio files, and no samples or encoded audio (base64, hex, number arrays) inside fixtures or source. Generate test audio in the test from a score or formula, and record only hashes, lengths, measurements and short spot values.
 - Keep test audio short and synthetic. Never play sound, and never load plugins installed on the machine.
 - Finish with `blood test`, `blood check` and `blood lint`, with no lint warnings.

@@ -7,7 +7,7 @@ description: Agent-native audio workstation playbooks. Use when working in this 
 
 A persistent, editable music project: the agent composes, renders, critiques,
 revises and hands it to a producer. The agent supplies the musical reasoning;
-the Bun host owns project history, jobs and measurements. CLI and MCP share
+the native `soundloop` host owns project history, jobs and measurements. CLI and MCP share
 the same operations. PsychoScript scripts see only bounded project operations
 and asset IDs — no shell, no plugin loading.
 
@@ -29,14 +29,14 @@ and asset IDs — no shell, no plugin loading.
   `vocalSpace` to compare central occupancy in verses and hooks. See
   `guide vocals` and `guide drums`. `help phase` and `help transients`
   include concrete request examples.
-  Capabilities: run `bun run soundloop describe` (machine-readable): `tools`
+  Capabilities: run `soundloop describe` (machine-readable): `tools`
   (operation names + input schemas), `music` (helper signatures and return
   shapes) and `local` CLI-only commands. Call `schema` for the exact score and
   `script` return JSON Schema; unknown fields are rejected. `device {}` lists
   stock device types, params and summaries; unknown types error with
   `UNKNOWN_DEVICE`. Never guess names.
-- Checks: `bun run typecheck` and `bun run test:tear`. Never bounce or monitor
-  a user's project without a request.
+- Checks when changing Soundloop itself: `tools/check-blood` and
+  `tools/check-candidate`. Never bounce a user's project without a request.
 - Musical time: bars start at 1; ranges exclude the end. Integer ticks, 960
   per quarter note; a note's `at` is relative to its pattern. `bpm` and
   4/4 are defaults. With `tempoMap` or `meterMap`, use the score-aware
@@ -78,9 +78,9 @@ and asset IDs — no shell, no plugin loading.
 - For recorded takes use `audioClips` (comp lanes, fades, warp) and
   `consolidate`. For SFZ instruments use `stock.multisampler` with exactly one
   of `preset`, inline `sfz`, locked `pack` or SFZ `asset`; see
-  [sound design](references/sound-design.md) for valid examples. For playback
-  use `transport.swap` then `transport.play` in a persistent MCP host; offline
-  rendering is independent.
+  [sound design](references/sound-design.md) for valid examples. There is no speaker
+  playback: `transport.*` works only with device `offline` or `null`; judge audio
+  from rendered files.
 - Use `reference` for a supplied mix and `vocal` for an isolated vocal
   with an optional bed. For DAW handoff use `dawproject` with `includeStems`
   if there are audio clips or non-portable processors. `pack` retains

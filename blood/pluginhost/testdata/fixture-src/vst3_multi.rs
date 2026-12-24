@@ -1,6 +1,6 @@
 #![allow(non_snake_case, unsafe_op_in_unsafe_fn)]
 
-#[path = "../../../../studio/plugins/host/vst3_abi.rs"]
+#[path = "../abi/vst3_abi.rs"]
 mod vst3_abi;
 use std::ffi::{c_char, c_void};
 use std::mem::offset_of;

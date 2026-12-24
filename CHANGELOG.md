@@ -5,6 +5,29 @@ All notable changes to Soundloop are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Soundloop is now one native program written in Blood.
+
+### Changed
+
+- The CLI, MCP server, renderer, analysis, CLAP and VST3 hosts are native. The
+  release archive needs no Bun, Node or Rust.
+- The first native release is **Linux x86-64 only**. **Windows and macOS users
+  stay on v0.1.0 for now.**
+- Projects and tool schemas are shared with v0.1.0. Audio matches it within
+  1e-6 per sample, except instruments that feed their output back, which may
+  differ more.
+
+### Removed
+
+- The TypeScript app, its Bun tooling and its tear tests. They stay in git
+  history at commit `381f247d5531446839d8bae8982cc57468af4630`.
+- Speaker playback: the `monitor` command, `--play` and the miniaudio daemon.
+  `transport.*` works only with the `offline` and `null` devices.
+- The `bun run render` demo (`examples/mix.js` is kept, but not runnable) and
+  the render speed benchmark gate.
+
 ## [0.1.0] - 2026-12-20
 
 First release of the Soundloop agent-native audio workstation.

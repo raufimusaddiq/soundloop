@@ -3,9 +3,9 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
 
-app="$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)".*/\1/p' package.json | head -n1)"
+app="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)".*/\1/p' blood/entry/entry.blood | head -n1)"
 blood="$(sed -n 's/^[[:space:]]*toolchain: "\([^"]*\)".*/\1/p' blood/workspace.blood | head -n1)"
-if [[ -z $app ]]; then echo 'release-versions: no version in package.json' >&2; exit 1; fi
+if [[ -z $app ]]; then echo 'release-versions: no VERSION in blood/entry/entry.blood' >&2; exit 1; fi
 if [[ -z $blood ]]; then echo 'release-versions: no toolchain in blood/workspace.blood' >&2; exit 1; fi
 
 blood_sha() {
@@ -15,14 +15,17 @@ blood_sha() {
   esac
 }
 
+blood_sha_macos() {
+  case "$1" in
+    0.0.22) echo 'c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4' ;;
+    *) echo "release-versions: no pinned macOS blood archive for $1" >&2; exit 1 ;;
+  esac
+}
+
 check() {
   local failed=0
   if ! grep -Fq '\"toolchain\":\"'$blood'\"' blood/application/main.blood; then
     echo "release-versions: blood/application/main.blood:186 must equal toolchain $blood (blood/workspace.blood)" >&2
-    failed=1
-  fi
-  if ! grep -Fq 'pub const VERSION: str = "'$app'"' blood/entry/entry.blood; then
-    echo "release-versions: blood/entry/entry.blood:3 must equal app version $app (package.json)" >&2
     failed=1
   fi
   return "$failed"
@@ -32,6 +35,13 @@ case "${1:---check}" in
   app) printf '%s\n' "$app" ;;
   blood) printf '%s\n' "$blood" ;;
   blood-sha256) blood_sha "$blood" ;;
+  blood-sha256-macos) blood_sha_macos "$blood" ;;
+  tag)
+    if [[ ${2:-} != "v$app" ]]; then
+      echo "release-versions: release tag '${2:-}' does not match v$app (blood/entry/entry.blood)" >&2
+      exit 1
+    fi
+    echo "tag ok: $2" ;;
   --check) check && echo "versions ok: app=$app blood=$blood" ;;
-  *) echo 'Usage: tools/release-versions [app|blood|blood-sha256|--check]' >&2; exit 1 ;;
+  *) echo 'Usage: tools/release-versions [app|blood|blood-sha256|blood-sha256-macos|tag TAG|--check]' >&2; exit 1 ;;
 esac

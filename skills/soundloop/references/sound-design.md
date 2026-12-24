@@ -7,7 +7,7 @@ patch, vary exactly one control, and compare level-matched previews.
 
 Copy, adapt to the brief and compile with `dsl`; probe across register and
 velocity before arranging. `lab` lists modeling primitives ([DSP
-primitives](../../../studio/dsp/README.md)); return `[left,right]` from
+primitives](../../../docs/dsp.md)); return `[left,right]` from
 `voice` for stereo.
 
 ```js

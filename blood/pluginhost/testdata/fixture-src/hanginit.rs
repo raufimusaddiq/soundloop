@@ -1,6 +1,6 @@
 #![allow(non_snake_case, unsafe_op_in_unsafe_fn)]
 
-#[path = "../../../../studio/plugins/host/clap_abi.rs"]
+#[path = "../abi/clap_abi.rs"]
 mod clap_abi;
 
 use clap_abi::*;
