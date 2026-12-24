@@ -58,7 +58,23 @@ priv struct VoiceState {
     expr_ramp: VoiceRamp,
 }
 
+pub const STEAL_AUDIBLE: f64 = 0.001
+pub const STEAL_RECORDS: u64 = 4096
+priv const STEAL_WINDOW: u64 = 480
+priv const STEAL_FOLLOWED: u64 = 32
+priv const STEAL_HORIZON: u64 = 192000
+
+@derive(Copy)
+pub struct Steal {
+    pub frame: u64
+    pub peak: f64
+    pub until: u64
+}
+
 pub struct Instance {
+    priv clock: u64,
+    priv steals: Vec<Steal>,
+    priv lasting: u64,
     pub sample_rate: f64,
     pub bpm: f64,
     program: Program,
@@ -412,6 +428,9 @@ priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails 
         }
     }
     Instance {
+        clock: 0,
+        steals: [],
+        lasting: 0,
         sample_rate: DEFAULT_SAMPLE_RATE,
         bpm: 120.0,
         program: p.clone(),
@@ -422,6 +441,18 @@ priv fn instantiate_inner(p: Program, params: std.json.Value) -> Instance fails 
         columns: columns_for(p.plan),
         reference: false,
     }
+}
+
+pub fn Instance.set_clock(mut inst: Instance, frame: u64) {
+    inst.clock = frame
+}
+
+pub fn Instance.steals(inst: Instance) -> Vec<Steal> {
+    inst.steals.clone()
+}
+
+pub fn Instance.polyphony(inst: Instance) -> u64 {
+    inst.program.polyphony
 }
 
 pub fn Instance.use_reference(mut inst: Instance) {
@@ -477,6 +508,8 @@ pub fn Instance.set_bpm(mut inst: Instance, bpm: f64) -> Result<(), Error> {
 }
 
 pub fn Instance.reset(mut inst: Instance) {
+    inst.steals.clear()
+    inst.lasting = 0
     reset_voice(mut inst.main, inst.program, 12345)
     inst.controls = default_controls()
     for i in 0..inst.voices.len() {
@@ -762,6 +795,7 @@ priv fn apply_event(mut inst: Instance, ev: Event, frame: u64) fails { Error } {
             }
         }
         chosen = oldest
+        note_steal(mut inst, chosen, ev.offset)
     }
     let seed = ((chosen + 1) * 2654435761) % 4294967296
     reset_voice(mut inst.voices[chosen], inst.program, seed)
@@ -786,6 +820,56 @@ priv fn apply_event(mut inst: Instance, ev: Event, frame: u64) fails { Error } {
     inst.voices[chosen].bend_ramp = voice_ramp(ev.bend_ramp)
     inst.voices[chosen].expr_ramp = voice_ramp(ev.expression_ramp)
     inst.voices[chosen].age = if frame > ev.offset { (frame - ev.offset).to_f64() / inst.sample_rate } else { 0.0 }
+}
+
+priv fn note_steal(mut inst: Instance, index: u64, offset: u64) {
+    if inst.steals.len() >= STEAL_RECORDS { return }
+    let victim = inst.voices[index].clone()
+    if !victim.active || victim.age >= victim.duration + victim.release { return }
+    let follow = inst.steals.len() < STEAL_FOLLOWED
+    let (peak, frames) = probe_voice(inst, move victim, follow)
+    if peak < STEAL_AUDIBLE { return }
+    if follow { inst.lasting = std.num.max<u64>(inst.lasting, frames) }
+    let frame = inst.clock + offset
+    inst.steals.push(Steal { frame, peak, until: frame + if follow { frames } else { inst.lasting } })
+}
+
+priv fn probe_voice(inst: Instance, move voice: VoiceState, follow: bool) -> (f64, u64) {
+    let program = inst.program.clone()
+    let params = inst.params.clone()
+    let count = program.functions.len()
+    let stack: Vec<f64> = Vec.filled<f64>(count * MAX_STACK + 1, 0.0)
+    let slots: Vec<f64> = Vec.filled<f64>(count * MAX_LOCALS, 0.0)
+    let inv_sr = 1.0 / inst.sample_rate
+    let first = 0.0
+    let window = 0.0
+    let frames = 0u64
+    let limit = if follow { STEAL_HORIZON } else { STEAL_WINDOW }
+    let budget = Budget { steps: 0, limit: MAX_SAMPLE_OPS * limit }
+    while frames < limit && voice.age < voice.duration + voice.release {
+        let age_frames = voice.age * inst.sample_rate
+        let cents = ramp_value(voice.bend_ramp, age_frames)
+        let gain = ramp_value(voice.expr_ramp, age_frames)
+        voice.bend_cents = cents
+        voice.freq = voice.unbent_hz * if cents != 0.0 { std.f64.pow(2.0, cents / 1200.0) } else { 1.0 }
+        voice.gain = gain
+        let found = try {
+            eval_function(program, program.entry, 0, params, mut voice, inst.sample_rate, inst.bpm, 0.0, 0.0, 0.0, 0.0, inst.controls, mut budget, mut stack, mut slots, 0)?
+        } catch { Error { .. } => break }
+        let level = if found.is_pair {
+            std.f64.max(std.f64.abs(found.left), std.f64.abs(found.right))
+        } else { std.f64.abs(found.value) }
+        window = std.f64.max(window, level * std.f64.abs(gain))
+        voice.age += inv_sr
+        frames += 1
+        if frames % STEAL_WINDOW == 0 {
+            if frames == STEAL_WINDOW { first = window }
+            if window < STEAL_AUDIBLE { break }
+            window = 0.0
+        }
+    }
+    if frames < STEAL_WINDOW { first = window }
+    (first, frames)
 }
 
 priv fn spop(mut stack: Vec<f64>) -> f64 fails { Error } {

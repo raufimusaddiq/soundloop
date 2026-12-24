@@ -3284,7 +3284,10 @@ priv fn mix_parallel(
     let lanes: Vec<Lane> = []
     let stems = cache.StemCache.new(0)
     let reels: Vec<Reel> = []
-    mix_lanes(mut mixer, move nodes, levels, events, tm, base, windows, end, threads, mut lanes, stems, mut reels, { w, l, r => sink(w, l, r) }, banks)
+    match mix_lanes(mut mixer, move nodes, levels, events, tm, base, windows, end, threads, mut lanes, stems, mut reels, { w, l, r => sink(w, l, r) }, banks) {
+        .Some(found) => .Some(found.0),
+        .None => .None,
+    }
 }
 
 priv fn mix_lanes(
@@ -3302,7 +3305,7 @@ priv fn mix_lanes(
     mut reels: Vec<Reel>,
     sink: (u64, [f32], [f32]) -> (),
     banks: [sampler.Bank],
-) -> Option<Vec<TelAcc>> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+) -> Option<(Vec<TelAcc>, Vec<faults.Stolen>)> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let depth = 0u64
     for i in 0..levels.len() { if levels[i] + 1 > depth { depth = levels[i] + 1 } }
     let groups: Vec<Vec<Job>> = []
@@ -3402,7 +3405,22 @@ priv fn mix_lanes(
         }
         start += count
     }
-.Some(ordered_accs(mut groups, group_nodes))
+    let stolen: Vec<faults.Stolen> = []
+    for level in 0..groups.len() {
+        for j in 0..groups[level].len() {
+            let at = group_nodes[level][j]
+            let found = node_stolen(groups[level][j].node)
+            if at < reels.len() && reels[at].hit {
+                for i in 0..reels[at].stolen.len() { stolen.push(reels[at].stolen[i].clone()) }
+                continue
+            }
+            if at < lanes.len() && !found.is_empty() { lanes[at].capture = false }
+            if at < reels.len() && reels[at].capture { reels[at].stolen = found.clone() }
+            for i in 0..found.len() { stolen.push(found[i].clone()) }
+        }
+    }
+    stolen.sort_by({ (a: faults.Stolen, b: faults.Stolen) -> std.Ordering => a.track.cmp(b.track) })
+    .Some((ordered_accs(mut groups, group_nodes), stolen))
 }
 
 priv fn empty_acc() -> TelAcc {
@@ -3792,7 +3810,7 @@ priv fn close_handles(handles: Vec<u64>) needs { plugrun.Plugins } {
     for i in 0..handles.len() { plugrun.Plugins.close(handles[i]) }
 }
 
-priv fn run_serial(mut ready: Prepared, inputs: renderinputs.Inputs, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+priv fn run_serial(mut ready: Prepared, inputs: renderinputs.Inputs, mut stolen: Vec<faults.Stolen>, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
     let left = held(limits, ready.base.plan_frames)
@@ -3806,6 +3824,8 @@ priv fn run_serial(mut ready: Prepared, inputs: renderinputs.Inputs, sink: (u64,
             sink(w, l, r)
         }
     }, mut contain, inputs.banks.view_of())?
+    gather(ready.nodes, mut stolen)
+    stolen.sort_by({ (a: faults.Stolen, b: faults.Stolen) -> std.Ordering => a.track.cmp(b.track) })
     trim_held(limits, mut left, mut right, rate)?
     release_held(limits, mut left, mut right, { w, l, r => sink(w, l, r) })
     .Ok(telemetry_json(mut accs))
@@ -3832,13 +3852,13 @@ priv fn stored(reels: Vec<Reel>) -> bool {
     false
 }
 
-priv fn run_threads(score_value: std.json.Value, mut ready: Prepared, inputs: renderinputs.Inputs, disk: Disk, sink: (u64, [f32], [f32]) -> ()) -> Result<Option<std.json.Value>, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+priv fn run_threads(score_value: std.json.Value, mut ready: Prepared, inputs: renderinputs.Inputs, disk: Disk, mut stolen: Vec<faults.Stolen>, sink: (u64, [f32], [f32]) -> ()) -> Result<Option<std.json.Value>, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let levels = mixgraph.levels(ready.mixer)
     let width = std.num.min<u64>(std.tasks.Tasks.width(), MAX_THREADS)
     let count = thread_count(width, true, ready.nodes, levels, ready.end)
     let reels: Vec<Reel> = if duplicate_slots(ready.nodes) { [] } else { plan_reels(score_value, ready, disk) }
     if count < 2 && !stored(reels) {
-        return match run_serial(mut ready, inputs, { w, l, r => sink(w, l, r) }) {
+        return match run_serial(mut ready, inputs, mut stolen, { w, l, r => sink(w, l, r) }) {
             .Ok(telemetry) => .Ok(.Some(telemetry)),
             .Err(e) => .Err(e),
         }
@@ -3860,7 +3880,8 @@ priv fn run_threads(score_value: std.json.Value, mut ready: Prepared, inputs: re
     }, inputs.banks.view_of())
     let accs = match move mixed {
         .Some(found) => {
-            found
+            for i in 0..found.1.len() { stolen.push(found.1[i].clone()) }
+            found.0
         },
         .None => {
             settle(mut reels, disk, false)
@@ -3873,37 +3894,48 @@ priv fn run_threads(score_value: std.json.Value, mut ready: Prepared, inputs: re
     .Ok(.Some(telemetry_json(mut accs)))
 }
 
-pub fn stream_stored(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, disk: Disk, sink: (u64, [f32], [f32]) -> ()) -> Result<Option<std.json.Value>, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+pub fn stream_stored(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, disk: Disk, mut stolen: Vec<faults.Stolen>, sink: (u64, [f32], [f32]) -> ()) -> Result<Option<std.json.Value>, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
     let ready = match prepare(score_value, plan, taps, inserts, inputs, want_tel, mut handles) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
-    let res = run_threads(score_value, mut ready, inputs, disk, { w, l, r => sink(w, l, r) })
+    let res = run_threads(score_value, mut ready, inputs, disk, mut stolen, { w, l, r => sink(w, l, r) })
     close_handles(handles)
     res
 }
 
 pub fn collect_stored(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, disk: Disk) -> Result<Vec<wav.Audio>, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let stems = cache.StemCache.new(0)
-    let (out, _) = collect_lanes_threads(score_value, plan, taps, inputs, false, 0, mut stems, disk)?
+    let stolen: Vec<faults.Stolen> = []
+    let (out, _) = collect_lanes_threads(score_value, plan, taps, inputs, false, 0, mut stems, disk, mut stolen)?
     .Ok(out)
 }
 
 pub fn render_stored(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, disk: Disk) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+    let stolen: Vec<faults.Stolen> = []
+    render_reporting(score_value, plan, inputs, disk, mut stolen)
+}
+
+pub fn render_reporting(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, disk: Disk, mut stolen: Vec<faults.Stolen>) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
     let stems = cache.StemCache.new(0)
-    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, 0, mut stems, disk)?)?
+    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, 0, mut stems, disk, mut stolen)?)?
     .Ok(audio)
 }
 
 pub fn stream(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+    let stolen: Vec<faults.Stolen> = []
+    stream_reporting(score_value, plan, taps, inserts, inputs, want_tel, mut stolen, { w, l, r => sink(w, l, r) })
+}
+
+pub fn stream_reporting(score_value: std.json.Value, plan: std.json.Value, taps: [str], inserts: [Insert], inputs: renderinputs.Inputs, want_tel: bool, mut stolen: Vec<faults.Stolen>, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
     let ready = match prepare(score_value, plan, taps, inserts, inputs, want_tel, mut handles) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
-    let res = run_serial(mut ready, inputs, { w, l, r => sink(w, l, r) })
+    let res = run_serial(mut ready, inputs, mut stolen, { w, l, r => sink(w, l, r) })
     close_handles(handles)
     res
 }
@@ -3937,21 +3969,22 @@ priv fn audios(mut left: Vec<Vec<f32>>, mut right: Vec<Vec<f32>>, rate: u64, fra
 
 priv fn collect_inner(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let stems = cache.StemCache.new(0)
-    collect_lanes(score_value, plan, taps, inputs, want_tel, mut stems)
+    let stolen: Vec<faults.Stolen> = []
+    collect_lanes(score_value, plan, taps, inputs, want_tel, mut stems, mut stolen)
 }
 
-priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
+priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
     let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles) {
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
-    let res = collect_ready(score_value, mut ready, inputs, taps.len(), mut stems)
+    let res = collect_ready(score_value, mut ready, inputs, taps.len(), mut stems, mut stolen)
     close_handles(handles)
     res
 }
 
-priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, inputs: renderinputs.Inputs, taps: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
+priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, inputs: renderinputs.Inputs, taps: u64, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
@@ -3964,16 +3997,22 @@ priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, inputs: 
         append(mut right[w], r)
     }, mut contain, inputs.banks.view_of())?
     trim_held(limits, mut left, mut right, rate)?
+    for i in 0..lanes.len() {
+        if !node_stolen(ready.nodes[i]).is_empty() { lanes[i].capture = false }
+    }
+    gather(ready.nodes, mut stolen)
+    stolen.sort_by({ (a: faults.Stolen, b: faults.Stolen) -> std.Ordering => a.track.cmp(b.track) })
     store_lanes(mut lanes, mut stems)
     .Ok((audios(mut left, mut right, rate, frames)?, telemetry_json(mut accs)))
 }
 
 priv fn collect_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let stems = cache.StemCache.new(0)
-    collect_lanes_threads(score_value, plan, taps, inputs, want_tel, threads, mut stems, Disk.off())
+    let stolen: Vec<faults.Stolen> = []
+    collect_lanes_threads(score_value, plan, taps, inputs, want_tel, threads, mut stems, Disk.off(), mut stolen)
 }
 
-priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64, mut stems: cache.StemCache, disk: Disk) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, threads: u64, mut stems: cache.StemCache, disk: Disk, mut stolen: Vec<faults.Stolen>) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let handles: Vec<u64> = Vec.new<u64>()
     let ready = match prepare_retained(score_value, plan, taps, inputs, want_tel, mut handles) {
         .Ok(r) => r,
@@ -3984,7 +4023,7 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
     let count = thread_count(width, threads == 0, ready.nodes, levels, ready.end)
     let reels: Vec<Reel> = if duplicate_slots(ready.nodes) { [] } else { plan_reels(score_value, ready, disk) }
     if count < 2 && !stored(reels) {
-        let res = collect_ready(score_value, mut ready, inputs, taps.len(), mut stems)
+        let res = collect_ready(score_value, mut ready, inputs, taps.len(), mut stems, mut stolen)
         close_handles(handles)
         return res
     }
@@ -4002,7 +4041,8 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
     let accs = match move mixed {
         .Some(found) => {
             close_handles(handles)
-            found
+            for i in 0..found.1.len() { stolen.push(found.1[i].clone()) }
+            found.0
         },
         .None => {
             close_handles(handles)
@@ -4426,19 +4466,25 @@ priv fn store_lanes(mut lanes: Vec<Lane>, mut stems: cache.StemCache) {
 }
 
 pub fn render_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
+    let stolen: Vec<faults.Stolen> = []
+    render_cached_reporting(score_value, plan, inputs, mut stems, mut stolen)
+}
+
+pub fn render_cached_reporting(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, mut stolen: Vec<faults.Stolen>) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
-    let (audio, _) = single(collect_lanes(score_value, plan, [tap], inputs, false, mut stems)?)?
+    let (audio, _) = single(collect_lanes(score_value, plan, [tap], inputs, false, mut stems, mut stolen)?)?
     .Ok(audio)
 }
 
-pub fn render_parallel_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, disk: Disk) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+pub fn render_parallel_cached(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, disk: Disk, mut stolen: Vec<faults.Stolen>) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
-    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, 0, mut stems, disk)?)?
+    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, 0, mut stems, disk, mut stolen)?)?
     .Ok(audio)
 }
 
 priv fn render_cached_threads(score_value: std.json.Value, plan: std.json.Value, inputs: renderinputs.Inputs, mut stems: cache.StemCache, threads: u64) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let tap = get_str(plan, "tap", "master")
-    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, threads, mut stems, Disk.off())?)?
+    let ignored: Vec<faults.Stolen> = []
+    let (audio, _) = single(collect_lanes_threads(score_value, plan, [tap], inputs, false, threads, mut stems, Disk.off(), mut ignored)?)?
     .Ok(audio)
 }

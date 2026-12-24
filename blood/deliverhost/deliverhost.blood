@@ -277,6 +277,16 @@ priv fn render_window(score: std.json.Value, inputs: renderinputs.Inputs, from: 
     renderer.render_stored(score, plan, inputs, disk)
 }
 
+priv fn render_probe(score: std.json.Value, inputs: renderinputs.Inputs, until: u64, mut stolen: Vec<faults.Stolen>) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    pa.push("fromFrame", std.json.Value.from_u64(0))
+    pa.push("untilFrame", std.json.Value.from_u64(until))
+    pa.push("tap", .Str { value: "master" })
+    let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
+    renderer.render_reporting(score, plan, inputs, renderer.Disk.off(), mut stolen)
+}
+
 priv fn render_omitting(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str, omitted: str, disk: renderer.Disk) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
@@ -741,7 +751,8 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     let inputs = renderinputs.collect(home, dir, temp_score, SAMPLE_RATE)?
     let multisampler_opt: Option<std.json.Value> = multisampler_report(home, dir, score_head, temp_score, devices, note_items, bpm)?
     let until: u64 = std.f64.floor(seconds * SAMPLE_RATE.to_f64()).to_u64()
-    let audio: wav.Audio = render_window(temp_score, inputs, 0, until, "master", renderer.Disk.off())?
+    let stolen: Vec<faults.Stolen> = []
+    let audio: wav.Audio = render_probe(temp_score, inputs, until, mut stolen)?
     let (info, measured) = analysis.inspect_probe(audio)
     let amp: f64 = match measured {
         .Some(x) => x,
@@ -813,6 +824,18 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     match multisampler_opt {
         .Some(ms) => out.push("multisampler", ms),
         .None => {},
+    }
+    let grid = timing.parse(temp_score)?
+    let voices = faults.stolen_findings(stolen, grid, SAMPLE_RATE, 0, until)
+    if !voices.is_empty() { out.push("stolenVoices", json_list(voices)) }
+    if !impulse {
+        let meter = faults.Hiss.new(audio.rate)
+        faults.Hiss.push(mut meter, audio.channels[0].view_of(), audio.channels[audio.channels.len() - 1].view_of())
+        let hiss = faults.hiss_findings(faults.Hiss.finish(mut meter), [], grid, audio.rate, 0)
+        if !hiss.is_empty() {
+            out.push("hiss", json_list(hiss))
+            out.push("hissMethod", .Str { value: faults.HISS_METHOD })
+        }
     }
     out.push("warnings", str_list(warnings))
     out.push("measurements", .Str { value: "Before preview gain" })

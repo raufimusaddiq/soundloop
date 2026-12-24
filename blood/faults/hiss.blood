@@ -1,0 +1,215 @@
+namespace faults
+
+priv const SIZE: u64 = 4096
+priv const FRAMES: u64 = 24
+priv const BIAS_DB: f64 = 4.3
+pub const HISS_FLAT_DB: f64 = 3.6
+priv const BANDS: [f64; 5] = [1500.0, 3000.0, 6000.0, 10000.0, 16000.0]
+pub const HISS_FLOOR_DBFS: f64 = -66.0
+pub const HISS_METHOD: str = "Per 2 s: median over 4096-point frames of each 12 Hz bin, then the 2nd percentile of the bins in a band, corrected by 4.3 dB and scaled to the band. A band counts only where the 25th percentile is within 3.6 dB of the 2nd, as steady noise is. Noise hidden under very dense material is missed; cymbals, breath and rain are noise on purpose."
+
+@derive(Copy)
+pub struct Noise {
+    pub segment: u64
+    pub band: u64
+    pub dbfs: f64
+    pub below_db: f64
+    pub spread_db: f64
+}
+
+pub struct Hiss {
+    priv plan: spectral.FftPlan
+    priv window: Vec<f64>
+    priv weight: f64
+    priv left: Vec<f64>
+    priv right: Vec<f64>
+    priv first: Vec<u64>
+    priv powers: Vec<Vec<f64>>
+    priv energy: f64
+    priv frames: u64
+    priv segment: u64
+    priv found: Vec<Noise>
+}
+
+pub fn Hiss.new(rate: u64) -> Hiss {
+    let window: Vec<f64> = Vec.with_capacity<f64>(SIZE)
+    let weight = 0.0
+    for i in 0..SIZE {
+        let w = 0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * i.to_f64() / SIZE.to_f64())
+        window.push(w)
+        weight += w * w
+    }
+    let first: Vec<u64> = []
+    for band in 0..BANDS.len() {
+        let bin = std.f64.floor(BANDS[band] * SIZE.to_f64() / rate.to_f64()).to_u64()
+        first.push(std.num.min<u64>(bin, SIZE / 2))
+    }
+    let powers: Vec<Vec<f64>> = []
+    for _ in 0..first[first.len() - 1] - first[0] { powers.push(Vec.with_capacity<f64>(FRAMES)) }
+    Hiss { plan: spectral.fft_plan_pow2(SIZE), window, weight, left: Vec.with_capacity<f64>(SIZE), right: Vec.with_capacity<f64>(SIZE), first, powers, energy: 0.0, frames: 0, segment: 0, found: [] }
+}
+
+pub fn Hiss.push(mut meter: Hiss, left: [f32], right: [f32]) {
+    for i in 0..left.len() {
+        meter.left.push(left[i].to_f64())
+        meter.right.push(right[i].to_f64())
+        if meter.left.len() == SIZE { analyze(mut meter) }
+    }
+}
+
+priv fn analyze(mut meter: Hiss) {
+    let re: Vec<f64> = Vec.with_capacity<f64>(SIZE)
+    let im: Vec<f64> = Vec.with_capacity<f64>(SIZE)
+    for i in 0..SIZE {
+        meter.energy += meter.left[i] * meter.left[i] + meter.right[i] * meter.right[i]
+        re.push(meter.left[i] * meter.window[i])
+        im.push(meter.right[i] * meter.window[i])
+    }
+    meter.left.clear()
+    meter.right.clear()
+    spectral.fft_exec(mut re, mut im, meter.plan, false)
+    let base = meter.first[0]
+    for g in 0..meter.powers.len() {
+        let k = base + g
+        let m = (SIZE - k) % SIZE
+        meter.powers[g].push((re[k] * re[k] + im[k] * im[k] + re[m] * re[m] + im[m] * im[m]) / 4.0)
+    }
+    meter.frames += 1
+    if meter.frames == FRAMES { close(mut meter) }
+}
+
+priv fn close(mut meter: Hiss) {
+    let music = meter.energy / (2.0 * (meter.frames * SIZE).to_f64())
+    let base = meter.first[0]
+    let middles: Vec<f64> = []
+    for g in 0..meter.powers.len() {
+        meter.powers[g].sort_by({ (a: f64, b: f64) -> std.Ordering => a.cmp(b) })
+        middles.push(meter.powers[g][meter.powers[g].len() / 2])
+        meter.powers[g].clear()
+    }
+    for band in 0..meter.first.len() - 1 {
+        let lo = meter.first[band] - base
+        let hi = std.num.min<u64>(meter.first[band + 1] - base, middles.len())
+        if hi <= lo + 16 { continue }
+        let held: Vec<f64> = []
+        for g in lo..hi { held.push(middles[g]) }
+        held.sort_by({ (a: f64, b: f64) -> std.Ordering => a.cmp(b) })
+        let bins = (meter.first[band + 1] - meter.first[band]).to_f64()
+        let low = held[held.len() / 50]
+        let square = 2.0 * low * bins / (SIZE.to_f64() * meter.weight)
+        if square <= 0.0 || music <= 0.0 { continue }
+        let dbfs = 10.0 * std.f64.log10(square) + BIAS_DB
+        let spread_db = 10.0 * std.f64.log10(held[held.len() / 4] / low)
+        meter.found.push(Noise { segment: meter.segment, band, dbfs, below_db: dbfs - 10.0 * std.f64.log10(music), spread_db })
+    }
+    meter.segment += 1
+    meter.frames = 0
+    meter.energy = 0.0
+}
+
+pub fn Hiss.finish(mut meter: Hiss) -> Vec<Noise> {
+    if meter.segment == 0 && meter.left.len() > 0 && meter.frames < 4 {
+        while meter.left.len() > 0 && meter.left.len() < SIZE {
+            meter.left.push(0.0)
+            meter.right.push(0.0)
+        }
+        if meter.left.len() == SIZE { analyze(mut meter) }
+    }
+    if meter.frames >= 4 { close(mut meter) }
+    meter.found.clone()
+}
+
+priv fn band_name(band: u64) -> str {
+    let lo = std.f64.floor(BANDS[band]).to_u64()
+    let hi = std.f64.floor(BANDS[band + 1]).to_u64()
+    "$lo-$hi Hz"
+}
+
+@derive(Copy)
+pub struct Run {
+    pub band: u64
+    pub from: u64
+    pub until: u64
+    pub dbfs: f64
+    pub below_db: f64
+    pub segments: u64
+}
+
+pub fn hiss_runs(found: Vec<Noise>, threshold: f64) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    for band in 0..BANDS.len() - 1 {
+        let open = false
+        for i in 0..found.len() {
+            if found[i].band != band { continue }
+            let loud = found[i].dbfs > HISS_FLOOR_DBFS && found[i].below_db > threshold && found[i].spread_db < HISS_FLAT_DB
+            if !loud {
+                open = false
+                continue
+            }
+            let last = runs.len()
+            if open && runs[last - 1].until == found[i].segment {
+                runs[last - 1].until = found[i].segment + 1
+                runs[last - 1].segments += 1
+                if found[i].below_db > runs[last - 1].below_db {
+                    runs[last - 1].below_db = found[i].below_db
+                    runs[last - 1].dbfs = found[i].dbfs
+                }
+            } else {
+                runs.push(Run { band, from: found[i].segment, until: found[i].segment + 1, dbfs: found[i].dbfs, below_db: found[i].below_db, segments: 1 })
+                open = true
+            }
+        }
+    }
+    runs.sort_by({ (a: Run, b: Run) -> std.Ordering =>
+        if a.segments > b.segments { .Less } else if a.segments < b.segments { .Greater }
+        else { b.below_db.cmp(a.below_db) }
+    })
+    runs
+}
+
+pub struct Source {
+    pub track: str
+    pub noise: Vec<Noise>
+}
+
+priv fn loudest_source(sources: Vec<Source>, run: Run) -> Option<(str, f64)> {
+    let best: Option<(str, f64)> = .None
+    let held = 0.0
+    for i in 0..sources.len() {
+        let power = 0.0
+        for j in 0..sources[i].noise.len() {
+            let item = sources[i].noise[j]
+            if item.band != run.band || item.segment < run.from || item.segment >= run.until { continue }
+            power += std.f64.pow(10.0, item.dbfs / 10.0)
+        }
+        if power > held {
+            held = power
+            best = .Some((sources[i].track.clone(), 10.0 * std.f64.log10(power / (run.until - run.from).to_f64())))
+        }
+    }
+    best
+}
+
+pub fn hiss_findings(found: Vec<Noise>, sources: Vec<Source>, grid: timing.Timing, rate: u64, origin: u64) -> Vec<std.json.Value> {
+    let threshold: f64 = match rules.judge("mix.hiss", std.json.Value.from_f64(0.0), false, .Null) {
+        .Ok(row) => (row.get("threshold") ?? .Null).as_f64() ?? 0.0,
+        .Err(_) => 0.0,
+    }
+    let runs = hiss_runs(found, threshold)
+    let out: Vec<std.json.Value> = []
+    let span = FRAMES * SIZE
+    for i in 0..std.num.min<u64>(runs.len(), 4) {
+        let run = runs[i]
+        let row = judged("mix.hiss", run.below_db)
+        row.push("band", text(band_name(run.band)))
+        row.push("levelDbfs", real(run.dbfs))
+        row.push("from", place_value(grid, origin + run.from * span, rate).finish())
+        row.push("until", place_value(grid, origin + run.until * span, rate).finish())
+        if loudest_source(sources, run) is .Some(source) && source.1 > run.dbfs - 12.0 {
+            row.push("loudestSource", text(source.0))
+            row.push("sourceDbfs", real(source.1))
+        }
+        out.push(row.finish())
+    }
+    out
+}

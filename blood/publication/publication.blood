@@ -16,6 +16,7 @@ pub struct Finding {
 pub struct Rendered {
     pub audio: wav.Audio
     pub non_finite: Vec<Finding> = []
+    pub stolen: Vec<faults.Stolen> = []
 }
 
 pub service Render {
@@ -24,6 +25,7 @@ pub service Render {
 
 pub struct Host {
     priv findings: Map<str, Vec<Finding>>
+    priv stolen: Map<str, Vec<faults.Stolen>>
     priv jobs: cache.Jobs
     pub stems: cache.StemCache
     pub memo_key: str
@@ -32,7 +34,7 @@ pub struct Host {
 }
 
 pub fn Host.new() -> Host {
-    Host { findings: Map.new(), jobs: cache.Jobs.with_options(cache.JobsOptions { max_concurrent: .Some(1), max_bytes: .Some(67_108_864) }), stems: cache.StemCache.default(), memo_key: "", memo: .None, dsl: dspcheck.Memo.new() }
+    Host { findings: Map.new(), stolen: Map.new(), jobs: cache.Jobs.with_options(cache.JobsOptions { max_concurrent: .Some(1), max_bytes: .Some(67_108_864) }), stems: cache.StemCache.default(), memo_key: "", memo: .None, dsl: dspcheck.Memo.new() }
 }
 
 priv fn text(value: std.json.Value, key: str) -> str {
@@ -44,7 +46,7 @@ priv fn number(value: std.json.Value, key: str) -> Result<u64, str> {
     .Ok(n)
 }
 
-priv fn render(score: std.json.Value, plan: std.json.Value, args: std.json.Value, format: str, pass: Pass, mut stems: cache.StemCache) -> Result<(Vec<u8>, Vec<Finding>), str> needs { Render } {
+priv fn render(score: std.json.Value, plan: std.json.Value, args: std.json.Value, format: str, pass: Pass, mut stems: cache.StemCache) -> Result<(Vec<u8>, Vec<Finding>, Vec<faults.Stolen>), str> needs { Render } {
     let result = Render.run(score, plan, args, pass, mut stems)?
     if !result.non_finite.is_empty() && text(args, "onNonFinite") != "contain" {
         return .Err("NON_FINITE: Render contained invalid samples without authorization")
@@ -60,20 +62,20 @@ priv fn render(score: std.json.Value, plan: std.json.Value, args: std.json.Value
             if !std.f32.is_finite(channel[i]) { return .Err("NON_FINITE: Non-finite output at frame $i") }
         }
     }
-    .Ok((wav.encode(audio, format)?, result.non_finite))
+    .Ok((wav.encode(audio, format)?, result.non_finite, result.stolen))
 }
 
-priv fn render_job(mut host: Host, key: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, format: str) -> Result<(str, Vec<u8>, Vec<Finding>), str> needs { Render } {
+priv fn render_job(mut host: Host, key: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, format: str) -> Result<(str, Vec<u8>, Vec<Finding>, Vec<faults.Stolen>), str> needs { Render } {
     let frames = number(plan, "frames")?
     let handle = match host.jobs.submit(key, revision, frames, false) {
         .Ok(ticket) => ticket,
         .Err(err) => return .Err("RENDER_JOB: ${err.tag()}"),
     }
     if host.jobs.claim(handle) is .Some(artifact) {
-        return .Ok((handle.id, artifact.data, host.findings.lookup(key) ?? []))
+        return .Ok((handle.id, artifact.data, host.findings.lookup(key) ?? [], host.stolen.lookup(key) ?? []))
     }
     let _ = host.jobs.release(handle)
-    let (bytes, findings) = match render(score, plan, args, format, .Cached, mut host.stems) {
+    let (bytes, findings, stolen) = match render(score, plan, args, format, .Cached, mut host.stems) {
         .Ok(data) => data,
         .Err(reason) => {
             let _ = host.jobs.fail_job(handle.id)
@@ -87,16 +89,48 @@ priv fn render_job(mut host: Host, key: str, revision: str, score: std.json.Valu
                 if !host.jobs.has(previous) { expired.push(previous.clone()) }
             }
             for previous in expired { let _ = host.findings.remove(previous) }
+            let gone: Vec<str> = []
+            for previous in host.stolen.keys_view() {
+                if !host.jobs.has(previous) { gone.push(previous.clone()) }
+            }
+            for previous in gone { let _ = host.stolen.remove(previous) }
+            if !stolen.is_empty() && host.jobs.has(key) {
+                host.stolen.insert(key.clone(), stolen.clone())
+            }
             if !findings.is_empty() && host.jobs.has(key) {
                 host.findings.insert(key.clone(), findings.clone())
             }
-            .Ok((handle.id, artifact.data, findings))
+            .Ok((handle.id, artifact.data, findings, stolen))
         },
         .Err(err) => {
             let _ = host.jobs.fail_job(handle.id)
             .Err("RENDER_JOB: ${err.tag()}")
         },
     }
+}
+
+priv fn report_stolen(project: str, id: str, score: std.json.Value, stolen: Vec<faults.Stolen>, rate: u64, start: u64, end: u64) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let dir = std.path.join(project, "faults")
+    let path = std.path.join(dir, "$id.json")
+    if stolen.is_empty() {
+        try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch { std.sys.IoError { .. } => return .Err("IO_ERROR: Cannot clear the recorded render faults") }
+        return .Ok([])
+    }
+    let grid = timing.parse(score)?
+    let found = faults.stolen_findings(stolen, grid, rate, start, end)
+    let notes = faults.stolen_warnings(stolen, grid, rate, start, end)
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..found.len() { rows.push(found[i].clone()) }
+    let held = std.json.object()
+    held.push("findings", .List { items: rows })
+    let lines: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..notes.len() { lines.push(.Str { value: notes[i].clone() }) }
+    held.push("warnings", .List { items: lines })
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, held.finish().encode())?
+    } catch { std.sys.IoError { .. } => return .Err("IO_ERROR: Cannot record the render faults") }
+    .Ok(notes)
 }
 
 priv fn record(project: str, revision: str, id: str, plan: std.json.Value, format: str, full: bool, checked: bool) -> Result<(), str> needs { std.sys.Fs } {
@@ -137,14 +171,14 @@ pub fn Host.bounce(mut host: Host, project: str, revision: str, score: std.json.
     }
     let parts: Vec<str> = [project.clone(), revision.clone(), identity.hash(score), identity.hash(plan), format.clone(), text(args, "onNonFinite")]
     let key = identity.digest(std.json.encode(parts))
-    let (job, data, findings) = render_job(mut host, key, revision, score, plan, args, format)?
+    let (job, data, findings, stolen) = render_job(mut host, key, revision, score, plan, args, format)?
     let out = std.json.object()
     out.push("revision", .Str { value: revision.clone() })
     out.push("job", .Str { value: job })
     out.push("frames", std.json.Value.from_u64(frames))
     out.push("kernels", .Str { value: "blood" })
     if (args.get("verifyCache") ?? .Null).as_bool() == .Some(true) {
-        let (cold, cold_findings) = render(score, plan, args, format, .Bypass, mut host.stems)?
+        let (cold, cold_findings, _) = render(score, plan, args, format, .Bypass, mut host.stems)?
         let cold_id = identity.digest(cold.view_of())
         let warm_id = identity.digest(data.view_of())
         if cold_id != warm_id || std.json.encode(findings) != std.json.encode(cold_findings) {
@@ -173,6 +207,12 @@ pub fn Host.bounce(mut host: Host, project: str, revision: str, score: std.json.
     out.push("tailFrames", std.json.Value.from_u64(tail))
     out.push("tailNote", .Str { value: "Estimated release/effect allowance after the last scheduled note. frames already includes any rendered tail; untilFrame sets an explicit end." })
     if plan.get_view("warning").is_some() { out.push("warning", plan.get("warning") ?? .Null) }
+    let notes = report_stolen(project, id, score, stolen, rate, start, end)?
+    if !notes.is_empty() {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..notes.len() { items.push(.Str { value: notes[i].clone() }) }
+        out.push("stolenVoices", .List { items: items })
+    }
     out.push("id", .Str { value: id })
     out.push("name", .Str { value: text(artifact, "name") })
     .Ok(out.finish())

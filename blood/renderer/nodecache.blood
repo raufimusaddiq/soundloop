@@ -18,6 +18,7 @@ struct Reel {
     loaded: u64,
     left: Vec<f32>,
     right: Vec<f32>,
+    stolen: Vec<faults.Stolen>,
 }
 
 pub fn Disk.off() -> Disk { Disk { root: "", engine: "", budget: 0 } }
@@ -31,7 +32,7 @@ pub fn Disk.open(home: str) -> Disk needs { std.sys.Fs } {
 }
 
 priv fn Reel.none() -> Reel {
-    Reel { path: "", temp: "", hit: false, capture: false, frames: 0, loaded: std.u64.MAX, left: [], right: [] }
+    Reel { path: "", temp: "", hit: false, capture: false, frames: 0, loaded: std.u64.MAX, left: [], right: [], stolen: [] }
 }
 
 priv fn chunk_name(dir: str, index: u64) -> str { std.path.join(dir, "$index.f32") }
@@ -45,6 +46,55 @@ priv fn stored_frames(dir: str) -> (u64, u64) needs { std.sys.Fs } {
     let frames = std.num.parse_u64(parts[0]) ?? 0
     let bytes = std.num.parse_u64(parts[1]) ?? 0
     (frames, bytes)
+}
+
+priv fn node_stolen(node: NodeState) -> Vec<faults.Stolen> {
+    let out: Vec<faults.Stolen> = []
+    for si in 0..node.slots.len() {
+        let (polyphony, voices) = rack.voice_steals(node.slots[si].dev)
+        if voices.is_empty() { continue }
+        out.push(faults.Stolen { track: node.id.clone(), device: node.slots[si].id.clone(), polyphony, voices })
+    }
+    out
+}
+
+priv fn gather(nodes: Vec<NodeState>, mut out: Vec<faults.Stolen>) {
+    for i in 0..nodes.len() {
+        let found = node_stolen(nodes[i])
+        for j in 0..found.len() { out.push(found[j].clone()) }
+    }
+}
+
+priv fn write_stolen(dir: str, stolen: Vec<faults.Stolen>) -> bool needs { std.sys.Fs } {
+    if stolen.is_empty() { return true }
+    let text: str = ""
+    for i in 0..stolen.len() {
+        let item = stolen[i]
+        text.push("device ${item.polyphony} ${item.track} ${item.device}\n")
+        for j in 0..item.voices.len() {
+            let voice = item.voices[j]
+            text.push("${voice.frame} ${std.f64.to_bits(voice.peak)} ${voice.until}\n")
+        }
+    }
+    try { std.sys.write_text(std.path.join(dir, "stolen"), text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_stolen(dir: str) -> Vec<faults.Stolen> needs { std.sys.Fs } {
+    let out: Vec<faults.Stolen> = []
+    let text = try { std.sys.Fs.read_text(std.path.join(dir, "stolen"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return out }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let parts = lines[i].split(" ")
+        if parts.len() == 4 && parts[0] == "device" {
+            out.push(faults.Stolen { polyphony: std.num.parse_u64(parts[1]) ?? 0, track: parts[2].clone(), device: parts[3].clone(), voices: [] })
+        } else if parts.len() == 3 && !out.is_empty() {
+            let frame = std.num.parse_u64(parts[0]) ?? 0
+            let peak = std.f64.from_bits(std.num.parse_u64(parts[1]) ?? 0)
+            let until = std.num.parse_u64(parts[2]) ?? 0
+            out[out.len() - 1].voices.push(dspvm.Steal { frame, peak, until })
+        }
+    }
+    out
 }
 
 priv fn complete(dir: str, frames: u64) -> bool needs { std.sys.Fs } {
@@ -96,6 +146,7 @@ priv fn plan_reels(score_value: std.json.Value, ready: Prepared, disk: Disk) -> 
             reels[i].path = path.clone()
             reels[i].hit = true
             reels[i].frames = held
+            reels[i].stolen = read_stolen(reels[i].path)
             continue
         }
         if held >= ready.end || pending + ready.end * 8 > disk.budget { continue }
@@ -197,7 +248,7 @@ priv fn settle(mut reels: Vec<Reel>, disk: Disk, done: bool) needs { std.sys.Fs 
             let _ = discard(reels[i].temp)
             continue
         }
-        if !mark(reels[i].temp, reels[i].frames, weigh(reels[i].temp)) {
+        if !write_stolen(reels[i].temp, reels[i].stolen) || !mark(reels[i].temp, reels[i].frames, weigh(reels[i].temp)) {
             let _ = discard(reels[i].temp)
             continue
         }

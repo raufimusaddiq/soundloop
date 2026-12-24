@@ -1,0 +1,59 @@
+namespace faults
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+priv fn whole(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+priv fn real(value: f64) -> std.json.Value { std.json.Value.from_f64(std.f64.floor(value * 100.0 + 0.5) / 100.0) }
+
+priv fn listed(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .List { items: out }
+}
+
+priv fn judged(rule: str, value: f64) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    match rules.judge(rule, std.json.Value.from_f64(value), false, .Null) {
+        .Ok(found) => {
+            if found is .Object { keys, values } {
+                for i in 0..keys.len() { out.push(keys[i], values[i]) }
+            }
+        },
+        .Err(reason) => out.push("rule", text("$rule: $reason")),
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Place {
+    pub bar: u64
+    pub beat: f64
+    pub seconds: f64
+}
+
+pub fn place(grid: timing.Timing, frame: u64, rate: u64) -> Place {
+    let tick = timing.tick_at(grid, frame, rate)
+    let bar = timing.bar_at(grid, tick)
+    let into = tick - std.num.min<u64>(tick, timing.bar_start(grid, bar))
+    Place { bar, beat: 1.0 + into.to_f64() / 960.0, seconds: frame.to_f64() / rate.to_f64() }
+}
+
+priv fn clock(seconds: f64) -> str {
+    let tenths = std.f64.floor(seconds * 10.0 + 0.5).to_u64()
+    let rest = tenths % 600
+    let pad = if rest < 100 { "0" } else { "" }
+    "${tenths / 600}:$pad${rest / 10}.${rest % 10}"
+}
+
+priv fn spot(grid: timing.Timing, frame: u64, rate: u64) -> str {
+    let found = place(grid, frame, rate)
+    "bar ${found.bar} (${clock(found.seconds)})"
+}
+
+priv fn place_value(grid: timing.Timing, frame: u64, rate: u64) -> std.json.ObjectBuilder {
+    let found = place(grid, frame, rate)
+    let out = std.json.object()
+    out.push("bar", whole(found.bar))
+    out.push("beat", real(found.beat))
+    out.push("timeS", real(found.seconds))
+    out
+}

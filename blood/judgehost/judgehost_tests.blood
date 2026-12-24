@@ -282,10 +282,10 @@ test "native-judgehost-handles-and-tools" {
         let preflight_v: std.json.Value = ok(judgehost.call(home.clone(), "preflight", std.json.Value.parse("{\"session\":\"s-judge\"}") ?? .Null))
         compare_value(preflight_v, fx.get("preflight") ?? .Null, "preflight")
         let mix_v: std.json.Value = ok(judgehost.call(home.clone(), "mix", std.json.Value.parse("{\"session\":\"s-judge\"}") ?? .Null))
-        compare_value(mix_v, fx.get("mix") ?? .Null, "mix")
+        compare_value(as_recorded(mix_v), fx.get("mix") ?? .Null, "mix")
         let review_req: str = "{\"session\":\"s-judge\",\"audio\":\"${audio_id}\",\"textOnly\":true}"
         let review_v: std.json.Value = ok(judgehost.call(home.clone(), "review", std.json.Value.parse(review_req) ?? .Null))
-        compare_review_allowing_1ulp_sheet_file_ids(review_v, fx.get("review") ?? .Null, "review")
+        compare_review_allowing_1ulp_sheet_file_ids(as_recorded(review_v), fx.get("review") ?? .Null, "review")
         let errors_v: std.json.Value = fx.get("errors") ?? .Null
         assert err_text(judgehost.call(home.clone(), "nope", std.json.Value.parse("{}") ?? .Null)) == (errors_v.get("unknownCommand")?.as_str() ?? "")
         assert err_text(judgehost.call(home.clone(), "critique", std.json.Value.parse("{}") ?? .Null)) == (errors_v.get("missingSession")?.as_str() ?? "")
@@ -342,6 +342,32 @@ priv fn cases_fixture() -> std.json.Value needs { std.sys.Fs, std.test.Asserts }
     }
 }
 
+priv fn added_after_recording(name: str) -> bool {
+    name == "stolenVoices" || name == "hiss" || name == "hissMethod" || name == "limiter"
+}
+
+priv fn as_recorded(value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = value.clone() else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        if added_after_recording(key) { continue }
+        if key == "rules" {
+            let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let all: std.json.Value = values.get(i).clone()
+            for j in 0..all.len() {
+                let row: std.json.Value = all.at(j) ?? .Null
+                let id: str = (row.get("id") ?? .Null).as_str() ?? ""
+                if id != "mix.stolenVoices" && id != "mix.hiss" && id != "mix.limiter" { kept.push(row) }
+            }
+            out.push(key, .List { items: kept })
+        } else {
+            out.push(key, values.get(i).clone())
+        }
+    }
+    out.finish()
+}
+
 priv fn run_recorded_case(c: std.json.Value) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } fails { std.sys.IoError } {
     let name: str = (c.get("name") ?? .Null).as_str() ?? ""
     let td: std.r#test.TempDir = setup_root()?
@@ -379,9 +405,9 @@ priv fn run_recorded_case(c: std.json.Value) needs { std.sys.Fs, std.sys.Env, st
     let cmd: str = if audio_id.len() > 0u64 { "review" } else { "mix" }
     let actual: std.json.Value = ok(judgehost.call(home, cmd, a))
     if cmd == "review" {
-        compare_review_allowing_1ulp_sheet_file_ids(actual, expected, name)
+        compare_review_allowing_1ulp_sheet_file_ids(as_recorded(actual), expected, name)
     } else {
-        compare_value(actual, expected, name)
+        compare_value(as_recorded(actual), expected, name)
     }
     let _ = rev
 }
@@ -469,6 +495,36 @@ test "native-judgehost-review-does-not-mark-fingerprint-as-run" {
         let marks: str = "${home}/sessions/s-judge/production/v1/${rev}/${audio_id}"
         assert std.sys.Fs.exists("${marks}/review.json")?
         assert !std.sys.Fs.exists("${marks}/fingerprint.json")?
+    }
+    }
+    }
+}
+
+test "native-judgehost-mix-reports-faults-that-cannot-be-heard" {
+    provide { std.tasks.PoolTasks } {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = setup_root()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home: str = td.path()
+        let source = "const polyphony = 1\\nfunction voice(v,p,s,d){ return (Math.sin(v.age*v.freq*6.28318)*0.2 + whiteNoise()*0.02)*(v.gate > 0 ? 1 : 0.5) }"
+        let notes = "{\"id\":\"a\",\"at\":0,\"duration\":960,\"pitch\":60,\"velocity\":100},{\"id\":\"b\",\"at\":1920,\"duration\":960,\"pitch\":67,\"velocity\":100}"
+        let text = "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":3840,\"notes\":[${notes}]}],\"tracks\":[{\"id\":\"lead\",\"name\":\"lead\",\"output\":\"premaster\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":2,\"transpose\":0}]}],\"buses\":[],\"returns\":[],\"sends\":[],\"devices\":[{\"id\":\"i\",\"type\":\"dsl\",\"params\":{},\"source\":\"${source}\"}],\"chains\":[{\"id\":\"c\",\"owner\":\"lead\",\"order\":[\"i\"]}],\"automation\":[]}"
+        let score: std.json.Value = std.json.Value.parse(text) ?? .Null
+        let rev: str = match transaction.create(home.clone(), "s-faults", score) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg("create failed: ${e.encode()}"); "" },
+        }
+        let request: str = "{\"session\":\"s-faults\",\"revision\":\"${rev}\",\"fromFrame\":0,\"untilFrame\":384000}"
+        let asked: std.json.Value = std.json.Value.parse(request) ?? .Null
+        for _ in 0..2u64 {
+            let mixed = ok(judgehost.call(home, "mix", asked))
+            let stolen: std.json.Value = mixed.get("stolenVoices") ?? .Null
+            assert stolen.len() == 1
+            let hiss: std.json.Value = mixed.get("hiss") ?? .Null
+            assert hiss.len() > 0
+            assert (mixed.get("hissMethod") ?? .Null).as_str().is_some()
+        }
     }
     }
     }

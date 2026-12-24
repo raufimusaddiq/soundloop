@@ -46,11 +46,12 @@ priv layer Engine(inputs: renderinputs.Inputs): publication.Render needs { plugr
             return Result.Ok(publication.Rendered { audio: pair.0, non_finite: findings_out(pair.1) })
         }
         let shown = window(plan)
+        let stolen: Vec<faults.Stolen> = []
         let audio = match pass {
-            .Cached => renderer.render_cached(score, shown, inputs, mut stems)?,
+            .Cached => renderer.render_cached_reporting(score, shown, inputs, mut stems, mut stolen)?,
             .Bypass => renderer.render(score, shown, inputs)?,
         }
-        .Ok(publication.Rendered { audio })
+        .Ok(publication.Rendered { audio, stolen })
     }
 }
 
@@ -61,11 +62,12 @@ priv layer ParallelEngine(inputs: renderinputs.Inputs, home: str): publication.R
             return Result.Ok(publication.Rendered { audio: pair.0, non_finite: findings_out(pair.1) })
         }
         let shown = window(plan)
+        let stolen: Vec<faults.Stolen> = []
         let audio = match pass {
-            .Cached => renderer.render_parallel_cached(score, shown, inputs, mut stems, renderer.Disk.open(home.clone()))?,
+            .Cached => renderer.render_parallel_cached(score, shown, inputs, mut stems, renderer.Disk.open(home.clone()), mut stolen)?,
             .Bypass => renderer.render_parallel(score, shown, inputs)?,
         }
-        .Ok(publication.Rendered { audio })
+        .Ok(publication.Rendered { audio, stolen })
     }
 }
 

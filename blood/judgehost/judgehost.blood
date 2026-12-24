@@ -861,9 +861,13 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
     if want_tails { tail_probes(graph, master_plan, mut inserts, mut residuals) }
     let meters: Vec<TapMeter> = Vec.with_capacity<TapMeter>(taps.len())
     for _ in 0..taps.len() { meters.push(tap_new(sr, origin, want_tones)?) }
+    let hisses: Vec<faults.Hiss> = []
+    for _ in 0..taps.len() { hisses.push(faults.Hiss.new(sr)) }
+    let stolen: Vec<faults.Stolen> = []
     let failed: str = ""
-    let shared: Option<std.json.Value> = renderer.stream_stored(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, renderer.Disk.open(home), { w, l, r =>
+    let shared: Option<std.json.Value> = renderer.stream_stored(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, renderer.Disk.open(home), mut stolen, { w, l, r =>
         if w < meters.len() {
+            faults.Hiss.push(mut hisses[w], l, r)
             match tap_push(mut meters[w], l, r) {
                 .Ok(_) => {},
                 .Err(e) => failed = e,
@@ -877,12 +881,16 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
         .None => {
             meters.clear()
             for _ in 0..taps.len() { meters.push(tap_new(sr, origin, want_tones)?) }
+            hisses.clear()
+            for _ in 0..taps.len() { hisses.push(faults.Hiss.new(sr)) }
+            stolen.clear()
             inserts.clear()
             residuals.clear()
             if want_tails { tail_probes(graph, master_plan, mut inserts, mut residuals) }
             failed = ""
-            renderer.stream(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, { w, l, r =>
+            renderer.stream_reporting(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, mut stolen, { w, l, r =>
                 if w < meters.len() {
+                    faults.Hiss.push(mut hisses[w], l, r)
                     match tap_push(mut meters[w], l, r) {
                         .Ok(_) => {},
                         .Err(e) => failed = e,
@@ -977,6 +985,20 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
         .None => {},
     }
     if want_tails { out.push("tailFindings", tails) }
+    let grid = timing.parse(score)?
+    let voices = faults.stolen_findings(stolen, grid, sr, origin, origin + frames)
+    if !voices.is_empty() { out.push("stolenVoices", push_value_list(voices)) }
+    let sources: Vec<faults.Source> = []
+    for i in 0..ids.len() {
+        if kinds[i] == "track" { sources.push(faults.Source { track: ids[i].clone(), noise: faults.Hiss.finish(mut hisses[i + 1u64]) }) }
+    }
+    let hiss = faults.hiss_findings(faults.Hiss.finish(mut hisses[0]), sources, grid, sr, origin)
+    if !hiss.is_empty() {
+        out.push("hiss", push_value_list(hiss))
+        out.push("hissMethod", sval(faults.HISS_METHOD))
+    }
+    let limited = faults.warned(faults.limiter_findings(telemetry, grid, sr, origin))
+    if !limited.is_empty() { out.push("limiter", push_value_list(limited)) }
     out.push("bandMethod", sval(BAND_METHOD))
     let mix_warns: Vec<str> = mix_warnings(home, score)
     if mix_warns.len() > 0u64 {
@@ -1568,6 +1590,19 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     let mut_warnings: Vec<std.json.Value> = Vec.new()
     for i in 0..warnings.len() { mut_warnings.push(sval(warnings[i].clone())) }
     let warnings_value: std.json.Value = push_value_list(mut_warnings)
+    let voices: std.json.Value = .Null
+    let faults_path: str = std.path.join(std.path.join(dir, "faults"), "${audio_id}.json")
+    let has_faults = try { std.sys.Fs.exists(faults_path)? } catch { std.sys.IoError { .. } => return .Err("IO_ERROR: Cannot read the render faults") }
+    if has_faults {
+        let recorded: str = try { std.sys.Fs.read_text(faults_path)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return .Err("IO_ERROR: Cannot read the render faults"),
+        }
+        let held: std.json.Value = try { std.json.Value.parse(recorded)? } catch { std.json.Bad { .. } => .Null }
+        voices = jget(held, "findings")
+    }
+    let meter = faults.Hiss.new(audio.rate)
+    faults.Hiss.push(mut meter, audio.channels[0].view_of(), audio.channels[audio.channels.len() - 1u64].view_of())
+    let hiss = faults.hiss_findings(faults.Hiss.finish(mut meter), [], tm, audio.rate, 0u64)
     let rargs = std.json.object()
     rargs.push("tool", sval("review"))
     let book: std.json.Value = rules.rules_rubric(rargs.finish())?
@@ -1648,6 +1683,11 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     base.push("layers", layers_v)
     base.push("integrity", signal_v)
     base.push("warnings", warnings_value)
+    if voices.is_array() && voices.len() > 0u64 { base.push("stolenVoices", voices) }
+    if !hiss.is_empty() {
+        base.push("hiss", push_value_list(hiss))
+        base.push("hissMethod", sval(faults.HISS_METHOD))
+    }
     if has_reference { base.push("reference", reference_v) }
     if has_vocal { base.push("vocal", vocal_v) }
     base.push("rules", review_rules)
