@@ -7,7 +7,7 @@ copyright notice, and the license that applies.
 ## Unicode License V3
 
 Unicode character data and property tables used by `std/unicode.blood`, `std/unicode_tests.blood`,
-and `pkg/regex/` are Copyright © 1991-2026 Unicode, Inc.
+`std/url/idna/data.blood`, and `pkg/regex/` are Copyright © 1991-2026 Unicode, Inc.
 Licensed under the Unicode License V3; the full text is in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt)
 (copied into each packaged tool release archive).
 
@@ -192,14 +192,15 @@ tests in `sourcegraph/zoekt/index/*_test.go` using fresh synthetic data.
 
 The generated Wayland protocol client stubs in `pkg/ui/linux/third_party/`
 (`xdg-shell-client-protocol.h`, `xdg-shell-protocol.c`,
-`xdg-decoration-unstable-v1-client-protocol.h`, and `xdg-decoration-unstable-v1-protocol.c`) are
-produced from upstream `wayland-protocols` XML definitions (`xdg-shell` and
-`xdg-decoration-unstable-v1`) and retain their upstream MIT headers.
+`xdg-decoration-unstable-v1-client-protocol.h`, `xdg-decoration-unstable-v1-protocol.c`,
+`cursor-shape-v1-client-protocol.h`, and `cursor-shape-v1-protocol.c`) are produced from
+upstream `wayland-protocols` XML definitions and retain their upstream MIT headers.
 
 - `xdg-shell`: Copyright © 2008-2013 Kristian Høgsberg; Copyright © 2013 Rafael Antognolli;
   Copyright © 2013 Jasper St. Pierre; Copyright © 2010-2013 Intel Corporation;
   Copyright © 2015-2017 Samsung Electronics Co., Ltd; Copyright © 2015-2017 Red Hat Inc.
 - `xdg-decoration-unstable-v1`: Copyright © 2018 Simon Ser
+- `cursor-shape-v1`: Copyright 2018 The Chromium Authors; Copyright 2023 Simon Ser
 - Licensed under the MIT License (text below)
 - Source: <https://gitlab.freedesktop.org/wayland/wayland-protocols>
 

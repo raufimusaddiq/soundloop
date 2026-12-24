@@ -1088,3 +1088,60 @@ test "native-sampler-runs-match-single-frames" {
         }
     }
 }
+
+priv fn release_render(detune: f64, pan: f64, pedal: bool) -> (Vec<f32>, Vec<f32>) needs { std.test.Asserts } {
+    let .Ok(d) = sampler.open("stock.multisampler", .Null, 1000) else { assert false; return (filled(32, 0.0f32), filled(32, 0.0f32)) }
+    let smp: Vec<f32> = Vec.new<f32>()
+    for i in 0..64u64 { smp.push(i.to_f64().to_f32() / 64.0f32) }
+    let .Ok(_) = sampler.add_sample(mut d, "r", move smp, [], 1000) else { assert false; return (filled(32, 0.0f32), filled(32, 0.0f32)) }
+    let regs = std.json.Value.parse(r#"[{"sample":"r","keycenter":60,"trigger":"release"}]"#) ?? .Null
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return (filled(32, 0.0f32), filled(32, 0.0f32)) }
+    let notes: Vec<signal.Note> = []
+    let n = note(0, 60, 100, 4)
+    n.detune = detune
+    n.pan = pan
+    notes.push(n)
+    let events: Vec<signal.Automation> = []
+    if pedal {
+        events.push(signal.Automation { offset: 0, parameter: "cc64", value: 127.0 })
+        events.push(signal.Automation { offset: 8, parameter: "cc64", value: 0.0 })
+    }
+    let block = signal.Block { left: filled(32, 0.0f32), right: filled(32, 0.0f32) }
+    let ctx = signal.Context { notes: notes, events: events }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return (filled(32, 0.0f32), filled(32, 0.0f32)) }
+    (block.left.clone(), block.right.clone())
+}
+
+test "native-multisampler-release-samples-ignore-note-detune-and-pan" {
+    for pedal in [false, true] {
+        let plain = release_render(0.0, 0.0, pedal)
+        let shifted = release_render(50.0, 1.0, pedal)
+        assert plain.0[20] > 0.0f32
+        for i in 0..32u64 {
+            assert plain.0[i] == shifted.0[i]
+            assert plain.1[i] == shifted.1[i]
+        }
+    }
+}
+
+priv fn joined_render(lead: u64) -> Vec<f32> needs { std.test.Asserts } {
+    let .Ok(d) = sampler.open("stock.multisampler", std.json.Value.parse(r#"{"quality":"sinc"}"#) ?? .Null, 48000) else { assert false; return [] }
+    let smp: Vec<f32> = filled(lead, 0.5f32)
+    for i in 0..40000u64 { smp.push(std.f64.sin(i.to_f64() * 0.71).to_f32()) }
+    let .Ok(_) = sampler.add_sample(mut d, "j", move smp, [], 48000) else { assert false; return [] }
+    let regs = std.json.Value.parse("[{\"sample\":\"j\",\"keycenter\":60,\"base\":${lead}}]") ?? .Null
+    let .Ok(_) = sampler.set_regions_json(mut d, regs) else { assert false; return [] }
+    let n = note(0, 57, 100, 40000)
+    n.detune = 50.0
+    let block = signal.Block { left: filled(40000, 0.0f32), right: filled(40000, 0.0f32) }
+    let ctx = signal.Context { notes: [n] }
+    let .Ok(_) = sampler.process(mut d, mut block, ctx) else { assert false; return [] }
+    block.left.clone()
+}
+
+test "native-multisampler-region-sounds-the-same-wherever-its-file-is-stored" {
+    let alone = joined_render(0)
+    let joined = joined_render(30016)
+    assert alone[100] != 0.0f32
+    for i in 0..40000u64 { assert alone[i] == joined[i] }
+}

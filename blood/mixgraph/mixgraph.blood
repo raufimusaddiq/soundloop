@@ -28,6 +28,7 @@ priv struct Node {
     path_frames: u64,
     silent: bool,
     det_src: bool,
+    omitted: bool,
     lane_ids: Vec<u64>,
     input_seq: u64,
     buf_seq: u64,
@@ -305,6 +306,7 @@ priv fn parse_node(item: view std.json.Value, idx: u64, rate: u64) -> Result<Nod
         path_frames: ms_to_frames(path_ms, rate),
         silent: silent,
         det_src: false,
+        omitted: false,
         lane_ids: Vec.new<u64>(),
         input_seq: NO_STAMP,
         buf_seq: NO_STAMP,
@@ -716,6 +718,12 @@ priv fn edge_gain(m: Mixer, ei: u64, i: u64) -> f64 {
     dbv(gain_db)
 }
 
+pub fn omit(mut m: Mixer, node: str) -> Result<(), str> {
+    let .Some(idx) = find_node(m, node) else { return .Err("unknown node: ${node}") }
+    m.nodes[idx].omitted = true
+    .Ok(())
+}
+
 pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> {
     let idx = match find_node(m, node) {
         .Some(i) => i,
@@ -746,6 +754,7 @@ pub fn input(mut m: Mixer, node: str, frames: u64) -> Result<signal.Block, str> 
             continue
         }
         let src_idx = m.edges[ei].from_idx
+        if m.nodes[src_idx].omitted { continue }
         let post_insert = m.edges[ei].tap_post_insert
         let local = copy_delay(m.edges[ei].delay)
         let automated = m.edges[ei].send_lane_ids.len() > 0

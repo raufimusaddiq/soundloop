@@ -495,7 +495,7 @@ pub fn notes(t: timing.Timing, expanded_track: std.json.Value, rate: u64, from: 
     }
 }
 
-priv fn curve_frames(points: Vec<GesturePoint>, from: u64, until: u64) -> Vec<u64> {
+priv fn curve_frames(points: Vec<GesturePoint>, shift: u64, from: u64, until: u64) -> Vec<u64> {
     let frames: Vec<u64> = []
     let base = (from / CONTROL_FRAMES) * CONTROL_FRAMES
     let mut_f = if base < from { base + CONTROL_FRAMES } else { base }
@@ -504,7 +504,7 @@ priv fn curve_frames(points: Vec<GesturePoint>, from: u64, until: u64) -> Vec<u6
         mut_f += CONTROL_FRAMES
     }
     for i in 0..points.len() {
-        let pf = points[i].frame
+        let pf = points[i].frame + shift
         if pf >= from && pf < until {
             frames.push(pf)
         }
@@ -529,34 +529,34 @@ priv fn first_gesture(index: Vec<GestureIndex>, frame: u64) -> u64 {
     low
 }
 
-priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<signal.NoteControl>, Fail> {
+priv fn query_controls_fail(s: NoteSchedule, shift: u64, from: u64, until: u64) -> Result<Vec<signal.NoteControl>, Fail> {
     validate_window(from, until)?
     let out: Vec<signal.NoteControl> = []
-    for index in first_gesture(s.gestures, from)..s.gestures.len() {
+    for index in first_gesture(s.gestures, if from > shift { from - shift } else { 0u64 })..s.gestures.len() {
         let ni = s.gestures[index].note
         if ni >= s.notes.len() { break }
         let note = s.notes[ni]
-        if note.start_frame >= until { break }
+        if note.start_frame + shift >= until { break }
         for ci in 0..note.curves.len() {
             let curve = note.curves[ci]
             let pts = curve.points
             let n = pts.len()
             if n == 0 { continue }
-            let first = pts[0].frame
-            let last = pts[n - 1].frame
+            let first = pts[0].frame + shift
+            let last = pts[n - 1].frame + shift
             let start = if from > first { from } else { first }
             let end = if until < last + 1 { until } else { last + 1 }
             if start >= end { continue }
-            let frames = curve_frames(pts, start, end)
+            let frames = curve_frames(pts, shift, start, end)
             let mut_k: u64 = 0
             for fi in 0..frames.len() {
                 let f = frames[fi]
-                while mut_k + 1 < n && pts[mut_k + 1].frame <= f { mut_k += 1 }
+                while mut_k + 1 < n && pts[mut_k + 1].frame + shift <= f { mut_k += 1 }
                 let a = pts[mut_k]
                 let value: f64 = if mut_k + 1 < n {
                     let b = pts[mut_k + 1]
                     if b.frame > a.frame {
-                        a.value + (b.value - a.value) * ((f - a.frame).to_f64() / (b.frame - a.frame).to_f64())
+                        a.value + (b.value - a.value) * ((f - a.frame - shift).to_f64() / (b.frame - a.frame).to_f64())
                     } else {
                         a.value
                     }
@@ -581,15 +581,28 @@ priv fn query_controls_fail(s: NoteSchedule, from: u64, until: u64) -> Result<Ve
 }
 
 pub fn NoteSchedule.attach(mut s: NoteSchedule, mut context: signal.Context, from: u64, until: u64) -> Result<(), str> {
-    let controls = s.query_controls(from, until)?
-    let notes = s.query(from, until)?
-    context.notes = notes
+    s.attach_shifted(mut context, 0, from, until)
+}
+
+pub fn NoteSchedule.attach_shifted(mut s: NoteSchedule, mut context: signal.Context, shift: u64, from: u64, until: u64) -> Result<(), str> {
+    let controls = s.query_controls_shifted(shift, from, until)?
+    let first = if from > shift { from - shift } else { 0u64 }
+    let last = if until > shift { until - shift } else { 0u64 }
+    if last > first {
+        let notes = s.query(first, last)?
+        for note in mut notes { note.offset += first + shift - from }
+        context.notes = notes
+    }
     context.controls = controls
     .Ok(())
 }
 
 pub fn NoteSchedule.query_controls(s: NoteSchedule, from: u64, until: u64) -> Result<Vec<signal.NoteControl>, str> {
-    match query_controls_fail(s, from, until) {
+    s.query_controls_shifted(0, from, until)
+}
+
+pub fn NoteSchedule.query_controls_shifted(s: NoteSchedule, shift: u64, from: u64, until: u64) -> Result<Vec<signal.NoteControl>, str> {
+    match query_controls_fail(s, shift, from, until) {
         .Ok(v) => .Ok(v),
         .Err(Fail.Msg { text }) => .Err(text),
     }
@@ -878,7 +891,7 @@ priv fn map_linear_value(lane: CompiledLane, raw: f64) -> f64 {
     raw
 }
 
-priv fn control_frames(points: Vec<LanePoint>, from: u64, until: u64) -> Vec<u64> {
+priv fn control_frames(points: Vec<LanePoint>, shift: u64, from: u64, until: u64) -> Vec<u64> {
     let frames: Vec<u64> = []
     let base = (from / CONTROL_FRAMES) * CONTROL_FRAMES
     let mut_f = if base < from { base + CONTROL_FRAMES } else { base }
@@ -887,7 +900,7 @@ priv fn control_frames(points: Vec<LanePoint>, from: u64, until: u64) -> Vec<u64
         mut_f += CONTROL_FRAMES
     }
     for i in 0..points.len() {
-        let pf = points[i].frame
+        let pf = points[i].frame + shift
         if pf >= from && pf < until {
             frames.push(pf)
         }
@@ -920,7 +933,7 @@ priv fn lane_in_scope(lane: CompiledLane, target_id: str, mode: str) -> bool {
     lane_matches(lane, target_id)
 }
 
-priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, from: u64, until: u64, mode: str) -> Result<Vec<signal.Automation>, Fail> {
+priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, shift: u64, from: u64, until: u64, mode: str) -> Result<Vec<signal.Automation>, Fail> {
     validate_window(from, until)?
     if target_id.is_empty() {
         return .Err(Fail.Msg { text: "target_id must not be empty" })
@@ -939,10 +952,11 @@ priv fn EventSchedule.query_fail(mut s: EventSchedule, target_id: str, from: u64
         if is_control_lane(lane) {
             let keep = s.cc_has_end[i] && from >= s.cc_end[i]
             let mut_last: Option<f64> = if keep { s.cc_last[i] } else { .None }
-            let frames = control_frames(lane.points, from, until)
+            let frames = control_frames(lane.points, shift, from, until)
             for fi in 0..frames.len() {
                 let f = frames[fi]
-                let res = eval_lane(lane, f, s.cursors[i])
+                if f < shift { continue }
+                let res = eval_lane(lane, f - shift, s.cursors[i])
                 let raw_opt = res.0
                 s.cursors[i] = res.1
                 if raw_opt is .Some(raw) {
@@ -1007,21 +1021,28 @@ pub fn compile_events(t: timing.Timing, score: std.json.Value, rate: u64) -> Res
 }
 
 pub fn EventSchedule.query(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
-    match s.query_fail(target_id, from, until, "all") {
+    match s.query_fail(target_id, 0, from, until, "all") {
         .Ok(v) => .Ok(v),
         .Err(Fail.Msg { text }) => .Err(text),
     }
 }
 
 pub fn EventSchedule.query_instrument(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
-    match s.query_fail(target_id, from, until, "instrument") {
+    match s.query_fail(target_id, 0, from, until, "instrument") {
+        .Ok(v) => .Ok(v),
+        .Err(Fail.Msg { text }) => .Err(text),
+    }
+}
+
+pub fn EventSchedule.query_instrument_shifted(mut s: EventSchedule, target_id: str, shift: u64, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
+    match s.query_fail(target_id, shift, from, until, "instrument") {
         .Ok(v) => .Ok(v),
         .Err(Fail.Msg { text }) => .Err(text),
     }
 }
 
 pub fn EventSchedule.query_device(mut s: EventSchedule, target_id: str, from: u64, until: u64) -> Result<Vec<signal.Automation>, str> {
-    match s.query_fail(target_id, from, until, "device") {
+    match s.query_fail(target_id, 0, from, until, "device") {
         .Ok(v) => .Ok(v),
         .Err(Fail.Msg { text }) => .Err(text),
     }

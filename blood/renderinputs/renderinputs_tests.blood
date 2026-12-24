@@ -369,3 +369,30 @@ test "native-renderinputs-clip-info-skips-missing-and-refuses-damaged-samples" {
         assert clip_info(dir, silent) is .Ok(_)
     }
 }
+
+test "native-renderinputs-joined-samples-end-at-their-own-file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let sfz_text = "<region> sample=gen/key_60_soft.wav key=60\\n<region> sample=gen/key_60_hard.wav key=61 loop_mode=loop_sustain\\n<region> sample=gen/key_60_soft.wav key=62 offset=100 loop_mode=loop_continuous"
+        let score = parse("{\"version\":1,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"sfz\":\"${sfz_text}\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"ms\"]}]}")
+        let collected: renderinputs.Inputs = match collect(dir, dir, score, 48000u64) {
+            .Ok(v) => v,
+            .Err(e) => { std.test.fail_msg(e); renderinputs.empty() },
+        }
+        let ms_i = sample_index(collected, "ms") ?? 999u64
+        assert ms_i < collected.samples.len()
+        let frames = collected.pcms[collected.samples[ms_i].pcm].left.len()
+        let regions = collected.samples[ms_i].regions ?? .Null
+        let end0 = regions.at(0)?.get("end")?.as_u64() ?? 999999999u64
+        let base1 = regions.at(1)?.get("base")?.as_u64() ?? 0u64
+        assert (regions.at(1)?.get("offset")?.as_u64() ?? 9u64) == 0u64
+        let end1 = regions.at(1)?.get("end")?.as_u64() ?? 999999999u64
+        let end2 = regions.at(2)?.get("end")?.as_u64() ?? 999999999u64
+        assert base1 > 0u64
+        assert end0 + 17u64 == base1
+        assert base1 + end1 + 1u64 == frames
+        assert end2 == end0
+    }
+}

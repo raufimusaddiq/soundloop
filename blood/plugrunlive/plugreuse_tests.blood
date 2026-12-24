@@ -1,0 +1,218 @@
+namespace plugrun
+
+@derive(Copy)
+priv struct ReuseEdit {
+    gain: u64,
+    param: u64,
+    lane: u64,
+    bpm: u64,
+    note: u64,
+    key: u64,
+    state: u64,
+}
+
+priv fn reuse_base() -> ReuseEdit {
+    ReuseEdit { gain: 0u64, param: 0u64, lane: 0u64, bpm: 0u64, note: 0u64, key: 0u64, state: 0u64 }
+}
+
+priv fn reuse_score(edit: ReuseEdit, states: Vec<str>) -> str {
+    let gain = edit.gain
+    let bpm = 120u64 + edit.bpm * 12u64
+    let pitch = 60u64 + edit.note
+    let key = 36u64 + edit.key
+    let param = 3u64 + edit.param
+    let lane = 5u64 + edit.lane
+    let state = states[edit.state].clone()
+    let p = "{\"id\":\"p\",\"length\":960,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":$pitch,\"velocity\":100}]}"
+    let k = "{\"id\":\"k\",\"length\":960,\"notes\":[{\"id\":\"k\",\"at\":0,\"duration\":240,\"pitch\":$key,\"velocity\":120}]}"
+    let tracks = "{\"id\":\"lead\",\"name\":\"L\",\"gainDb\":-$gain,\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"wet\",\"name\":\"W\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":7}]},{\"id\":\"duck\",\"name\":\"D\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":-5}]},{\"id\":\"key\",\"name\":\"K\",\"clips\":[{\"pattern\":\"k\",\"at\":0,\"repeats\":1,\"transpose\":0}]}"
+    let devices = "{\"id\":\"syn\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testsynth\",\"params\":{},\"state\":\"$state\"},{\"id\":\"w\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"g\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"params\":{\"1\":$param}},{\"id\":\"m\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testmulti\",\"params\":{\"1\":4},\"key\":{\"track\":\"key\",\"tap\":\"postInsert\"}},{\"id\":\"ks\",\"type\":\"stock.drum\",\"params\":{\"noise\":1,\"noiseDecayMs\":60}}"
+    let chains = "{\"id\":\"c0\",\"owner\":\"lead\",\"order\":[\"syn\"]},{\"id\":\"c1\",\"owner\":\"wet\",\"order\":[\"w\",\"g\"]},{\"id\":\"c2\",\"owner\":\"duck\",\"order\":[\"m\"]},{\"id\":\"c3\",\"owner\":\"key\",\"order\":[\"ks\"]}"
+    let automation = "{\"id\":\"a\",\"device\":\"g\",\"parameter\":\"1\",\"unit\":\"native\",\"curve\":\"linear\",\"points\":[{\"tick\":0,\"value\":0},{\"tick\":960,\"value\":$lane}]}"
+    "{\"version\":1,\"bpm\":$bpm,\"patterns\":[$p,$k],\"tracks\":[$tracks],\"devices\":[$devices],\"chains\":[$chains],\"automation\":[$automation]}"
+}
+
+priv fn reuse_inventory(home: str, from: str, to: str) -> bool needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(home, "plugins"), "inventory.json")
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, text.replace(from, to))?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false,
+    }
+}
+
+priv fn reuse_spec(home: str, value: f64) -> OpenSpec {
+    let params: Vec<ParamValue> = []
+    params.push(ParamValue { id: "1", value })
+    OpenSpec { home: home.clone(), objects_dir: "", device: "s", plugin: "clap:soundloop.testsynth", binary_digest: "", state: "", sample_rate: 48000u64, max_frames: 4096u64, params }
+}
+
+priv fn reuse_states(home: str, objects: str) -> Result<Vec<str>, str> needs { std.sys.Fs, plugrun.Plugins } {
+    let out: Vec<str> = []
+    try { std.sys.Fs.make_dir_all(objects)? } catch { std.sys.IoError { .. } => return .Err("mkdir objects") }
+    for i in 0..2u64 {
+        let id = Plugins.open(reuse_spec(home, 1500.0 + i.to_f64() * 3000.0))?
+        let text = Plugins.save_state(id)?
+        Plugins.close(id)
+        let bytes: Vec<u8> = try { std.enc.base64_decode_vec(text, .Standard)? } catch { std.Malformed { .. } => return .Err("state") }
+        let hash = identity.digest(bytes.view_of())
+        try { std.sys.Fs.write(std.path.join(objects, hash.clone()), bytes)? } catch { std.sys.IoError { .. } => return .Err("write state") }
+        out.push(hash)
+    }
+    .Ok(out)
+}
+
+priv fn reuse_render(home: str, dir: str, edit: ReuseEdit, states: Vec<str>, cached: bool, mut stems: cache.StemCache) -> Result<str, str> needs { std.sys.Fs, plugrun.Plugins } {
+    let score: std.json.Value = std.json.Value.parse(reuse_score(edit, states)) ?? std.json.Value.Null
+    let inputs: renderinputs.Inputs = renderinputs.metadata(home, dir, score.clone(), 48000u64)?
+    let tap = std.json.object()
+    tap.push("tap", .Str { value: "master" })
+    let plan: std.json.Value = planner.plan(score.clone(), tap.finish(), inputs)?
+    let audio: wav.Audio = if cached {
+        renderer.render_cached(score, plan, inputs, mut stems)?
+    } else {
+        renderer.render(score, plan, inputs)?
+    }
+    let out = std.bytes.Bytes.new()
+    for channel in 0..audio.channels.len() {
+        for i in 0..audio.channels[channel].len() { out.push_u32_le(audio.channels[channel][i].to_bits()) }
+    }
+    .Ok(identity.digest(out.view_of()))
+}
+
+priv fn reuse_write(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn reuse_read(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn reuse_changes() -> Vec<ReuseEdit> {
+    let out: Vec<ReuseEdit> = []
+    for i in 0..6u64 {
+        let edit = reuse_base()
+        if i == 0u64 { edit.param = 1u64 }
+        if i == 1u64 { edit.lane = 1u64 }
+        if i == 2u64 { edit.bpm = 1u64 }
+        if i == 3u64 { edit.note = 1u64 }
+        if i == 4u64 { edit.key = 2u64 }
+        if i == 5u64 { edit.state = 1u64 }
+        out.push(edit)
+    }
+    out
+}
+
+test "native-plugin-reuse-skips-the-start-and-every-change-renders-again" {
+    provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = match t_home_setup(temp, t_assets_root()) {
+            .Ok(h) => h,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let clap: str = std.path.join(home, "clap")
+        std.sys.Fs.make_dir_all(clap)?
+        for name in ["testgain.clap", "testsynth.clap"] {
+            let from = std.path.join(std.path.join(std.path.join(t_assets_root(), "fixtures"), "clap-valid"), name)
+            std.sys.Fs.copy_file(from, std.path.join(clap, name))?
+        }
+        if t_inventory(home, t_assets_root(), clap, std.path.join(std.path.join(t_assets_root(), "fixtures"), "vst3-valid")).is_err() { std.test.fail_msg("inventory"); return }
+        assert reuse_inventory(home, "\"vendor\":\"Soundloop\"", "\"vendor\":\"Soundloop\",\"deterministic\":true")
+        let dir: str = std.path.join(home, "case")
+        let states: Vec<str> = match reuse_states(home, std.path.join(dir, "objects")) {
+            .Ok(s) => s,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        let host: str = std.path.join(std.path.join(home, "plugins-build"), "clap-host")
+        let program: Vec<u8> = reuse_read(host)
+        let stems = cache.StemCache.default()
+        let base = reuse_base()
+        let first = reuse_render(home, dir, base, states, true, mut stems)
+        assert first.is_ok()
+        let louder = reuse_base()
+        louder.gain = 4u64
+        assert reuse_write(host, [0u8])
+        let reused = reuse_render(home, dir, louder, states, true, mut stems)
+        for edit in reuse_changes() {
+            assert reuse_render(home, dir, edit, states, true, mut stems).is_err()
+        }
+        let gain_file: str = std.path.join(clap, "testgain.clap")
+        let binary: Vec<u8> = reuse_read(gain_file.clone())
+        let changed: Vec<u8> = binary.clone()
+        changed.push(0u8)
+        assert reuse_write(gain_file.clone(), changed.clone())
+        assert reuse_render(home, dir, base, states, true, mut stems).is_err()
+        assert reuse_inventory(home, identity.digest(binary.view_of()), identity.digest(changed.view_of()))
+        assert reuse_render(home, dir, base, states, true, mut stems).is_err()
+        assert reuse_write(gain_file, binary.clone())
+        assert reuse_inventory(home, identity.digest(changed.view_of()), identity.digest(binary.view_of()))
+        assert reuse_render(home, dir, base, states, true, mut stems).is_ok()
+        assert reuse_inventory(home, "\"latency\":64", "\"latency\":96")
+        assert reuse_render(home, dir, base, states, true, mut stems).is_err()
+        assert reuse_inventory(home, "\"latency\":96", "\"latency\":64")
+        assert reuse_inventory(home, "\"deterministic\":true", "\"deterministic\":false")
+        assert reuse_render(home, dir, base, states, true, mut stems).is_err()
+        assert reuse_write(host, program)
+        assert reused.is_ok()
+        assert reused == reuse_render(home, dir, louder, states, false, mut stems)
+        assert reused != first
+    }
+}
+
+priv fn reuse_run(home: str, dir: str, plan: Vec<u64>, states: Vec<str>, cached: bool) -> str needs { std.sys.Fs, plugrun.Plugins } {
+    let stems = cache.StemCache.default()
+    let edit = reuse_base()
+    let out = ""
+    for step in 0..plan.len() {
+        let at = plan[step]
+        if at == 0u64 { edit.gain = 6u64 - edit.gain }
+        if at == 1u64 { edit.param = 1u64 - edit.param }
+        if at == 2u64 { edit.lane = 1u64 - edit.lane }
+        if at == 3u64 { edit.bpm = 1u64 - edit.bpm }
+        if at == 4u64 { edit.note = 1u64 - edit.note }
+        if at == 5u64 { edit.key = 2u64 - edit.key }
+        if at == 6u64 { edit.state = 1u64 - edit.state }
+        match reuse_render(home, dir, edit, states, cached, mut stems) {
+            .Ok(d) => out.push("$d "),
+            .Err(e) => out.push("err:$e "),
+        }
+    }
+    out
+}
+
+test "native-plugin-reuse-equals-a-fresh-render-after-any-edit" {
+    provide { plugrun.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !t_prepare() { std.test.fail_msg("prepare assets failed"); return }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = match t_home_setup(temp, t_assets_root()) {
+            .Ok(h) => h,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        assert reuse_inventory(home, "\"vendor\":\"Soundloop\"", "\"vendor\":\"Soundloop\",\"deterministic\":true")
+        let dir: str = std.path.join(home, "case")
+        let states: Vec<str> = match reuse_states(home, std.path.join(dir, "objects")) {
+            .Ok(s) => s,
+            .Err(e) => { std.test.fail_msg(e); return },
+        }
+        verify.compare<Vec<u64>, str>(
+            verify.TrialOptions { seed: 4117, trials: 3, name: "plugin_reuse_compare" },
+            { mut t: std.Tape =>
+                let plan: Vec<u64> = []
+                for _ in 0..4u64 { plan.push(t.pick(8)) }
+                plan
+            },
+            { plan => reuse_run(home, dir, plan, states, true) },
+            { plan => reuse_run(home, dir, plan, states, false) },
+        )
+    }
+}

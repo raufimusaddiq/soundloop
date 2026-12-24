@@ -277,6 +277,16 @@ priv fn render_window(score: std.json.Value, inputs: renderinputs.Inputs, from: 
     renderer.render(score, plan, inputs)
 }
 
+priv fn render_omitting(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str, omitted: str) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
+    let pa: std.json.ObjectBuilder = std.json.object()
+    pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
+    pa.push("fromFrame", std.json.Value.from_u64(from))
+    pa.push("untilFrame", std.json.Value.from_u64(until))
+    pa.push("tap", .Str { value: tap.clone() })
+    let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
+    renderer.render(score, with_key(plan, "omitAudioFrom", .Str { value: omitted.clone() }), inputs)
+}
+
 priv fn deliver(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env } {
     let session: str = text(args, "session")
     let head: str = store.head(home, session)?
@@ -336,7 +346,7 @@ priv fn track_exists(score: std.json.Value, id: str) -> bool {
     return find_index(tracks, "id", id).is_some()
 }
 
-priv fn film_archive(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+priv fn film_archive(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, plugrun.Plugins } {
     let (session, revision, dir, score) = session_context(home, args)?
     let _ = session
     let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
@@ -392,7 +402,9 @@ priv fn film_archive(home: str, args: std.json.Value) -> Result<std.json.Value, 
     if args.get_view("fps").is_some() { film_args.push("fps", value(args, "fps")) }
     if args.get_view("startTimecode").is_some() { film_args.push("startTimecode", value(args, "startTimecode")) }
     if args.get_view("roles").is_some() { film_args.push("roles", value(args, "roles")) }
-    let (archive, summary) = filmexport.export_zip(score, film_args.finish(), stems)?
+    let locks: std.json.Value = score.get("packages") ?? .List { items: std.buf.new<std.json.Value>() }
+    let credits: std.json.Value = samplesets.attributions(cataloghost.registry()?, locks)?
+    let (archive, summary) = filmexport.export_zip(score, film_args.finish(), stems, credits)?
     let art: std.json.Value = libraries.publish(dir, archive.view_of(), "zip")?
     let out: std.json.ObjectBuilder = std.json.object()
     out.push("revision", .Str { value: revision.clone() })
@@ -811,39 +823,14 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     .Ok(out.finish())
 }
 
-priv fn set_node_muted(score: std.json.Value, node: str) -> Result<(std.json.Value, bool), str> {
-    let found: bool = false
-    let is_return: bool = false
-    let out: std.json.ObjectBuilder = std.json.object()
-    match score {
-        .Object { keys, values } => {
-            let n: u64 = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
-                let k: str = keys.get(i).clone()
-                let v: std.json.Value = values.get(i).clone()
-                if k == "tracks" || k == "buses" || k == "returns" {
-                    let list: Vec<std.json.Value> = items_of(v)
-                    let items_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-                    for j in 0..list.len() {
-                        let item: std.json.Value = list[j].clone()
-                        if text(item, "id") == node {
-                            found = true
-                            if k == "returns" { is_return = true }
-                            items_out.push(with_key(item, "mute", .Bool { value: true }))
-                        } else {
-                            items_out.push(item)
-                        }
-                    }
-                    out.push(k, .List { items: items_out })
-                } else {
-                    out.push(k, v)
-                }
-            }
+priv fn mix_node(score: std.json.Value, node: str) -> Result<bool, str> {
+    for key in ["tracks", "buses", "returns"] {
+        let list: Vec<std.json.Value> = items_of(value(score, key))
+        for i in 0..list.len() {
+            if text(list[i], "id") == node { return .Ok(key == "returns") }
         }
-        _ => {}
     }
-    if !found { return .Err("ERROR: Expected a track, bus or return ID") }
-    .Ok((out.finish(), is_return))
+    .Err("ERROR: Expected a track, bus or return ID")
 }
 
 priv fn without_effect(score: std.json.Value, effect: str, home: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
@@ -973,12 +960,13 @@ priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Re
     }
     planner.assert_deterministic(home.clone(), score.clone())?
     let inputs = renderinputs.collect(home, dir, score, SAMPLE_RATE)?
+    let omitted: str = match node_opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let is_return: bool = if has_node { mix_node(score, omitted)? } else { false }
     let without: std.json.Value = if has_node {
-        let node_id: str = match node_opt {
-            .Some(s) => s.clone(),
-            .None => "",
-        }
-        set_node_muted(score, node_id)?.0
+        score.clone()
     } else {
         let effect_id: str = match effect_opt {
             .Some(s) => s.clone(),
@@ -987,16 +975,12 @@ priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Re
         without_effect(score, effect_id, home.clone())?
     }
     let full: wav.Audio = render_window(score, inputs, from, until, "master")?
-    let cut: wav.Audio = render_window(without, inputs, from, until, "master")?
+    let cut: wav.Audio = render_omitting(without, inputs, from, until, "master", omitted)?
     let metrics: std.json.Value = diff_metrics(full, cut)?
     let power: f64 = value(metrics, "power").as_f64() ?? 0.0
     let cut_power: f64 = value(metrics, "cutPower").as_f64() ?? 0.0
     let residual: f64 = value(metrics, "residual").as_f64() ?? 0.0
     let denom: f64 = value(metrics, "denom").as_f64() ?? 1.0
-    let is_return: bool = if has_node {
-        let nid: str = match node_opt { .Some(s) => s.clone(), .None => "" }
-        set_node_muted(score, nid)?.1
-    } else { false }
     let audibility_val: std.json.Value = compute_audibility(full, cut, profile)?
     let bands_val: std.json.Value = band_difference(full, cut, SAMPLE_RATE)?
     let hearing_full: std.json.Value = hearing.hearing(full)?

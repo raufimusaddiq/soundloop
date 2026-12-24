@@ -1338,7 +1338,7 @@ priv fn palette_result(home: str, args: std.json.Value) -> Result<std.json.Value
 }
 
 
-priv fn sounding_tracks_in_frames(score: std.json.Value, from_frame: u64, until_frame: u64, sr: u64) -> Result<Vec<str>, str> {
+priv fn sounding_tracks_in_frames(score: std.json.Value, assets: std.json.Value, from_frame: u64, until_frame: u64, sr: u64) -> Result<Vec<str>, str> {
     let tm = timing.parse(score)?
     let expanded = expand_score(score)?
     let raw_tracks = score.get("tracks") ?? .Null
@@ -1380,17 +1380,7 @@ priv fn sounding_tracks_in_frames(score: std.json.Value, from_frame: u64, until_
             for k in 0..clips.len() {
                 let c = clips.at(k) ?? .Null
                 if ((c.get("muted") ?? .Null).as_bool()) == .Some(true) { continue }
-                let anchor = c.get("anchor") ?? .Null
-                let start: u64 = match (anchor.get("tick") ?? .Null).as_u64() {
-                    .Some(t) => timing.frame_at(tm, t, sr),
-                    .None => (anchor.get("frame") ?? .Null).as_u64() ?? 0u64,
-                }
-                let s0 = (c.get("sourceStartFrame") ?? .Null).as_u64() ?? 0u64
-                let end: u64 = match (c.get("sourceEndFrame") ?? .Null).as_u64() {
-                    .Some(e) => if e > s0 { start + (e - s0) } else { start },
-                    .None => 9007199254740991u64,
-                }
-                if start < until_frame && end > from_frame { found = true }
+                if structure.audio_sounds(score, assets, c, from_frame.to_i64(), until_frame.to_i64())? { found = true }
             }
             found
         }
@@ -1445,7 +1435,7 @@ priv fn masking_result(home: str, args: std.json.Value) -> Result<std.json.Value
             for i in 0..all.len() { ids.push(all[i].clone()) }
             source = "all"
         } else {
-            let sounding = sounding_tracks_in_frames(score, from_frame.to_u64(), until_frame.to_u64(), 48000)?
+            let sounding = sounding_tracks_in_frames(score, layer_assets(dir, score)?, from_frame.to_u64(), until_frame.to_u64(), 48000)?
             if sounding.len() < 2 || sounding.len() > 16 {
                 return .Err("TOO_MANY_TRACKS: masking compares at most 16 tracks per call; the score has ${all.len()} and ${sounding.len()} sound in this range")
             }

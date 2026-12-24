@@ -265,7 +265,10 @@ priv fn parse_asset_info(v: std.json.Value) -> Option<clips.AudioSourceInfo> {
         .Some(n) => n,
         .None => return .None,
     }
-    .Some(clips.AudioSourceInfo { frames: frames, rate: rate })
+    if rate <= 0 {
+        return .None
+    }
+    .Some(clips.AudioSourceInfo { frames: std.f64.round(frames.to_f64() * RATE.to_f64() / rate.to_f64()).to_i64(), rate: rate })
 }
 
 priv fn asset_entry(assets: std.json.Value, key: str) -> Option<clips.AudioSourceInfo> {
@@ -304,13 +307,16 @@ priv fn asset_info(score: std.json.Value, assets: std.json.Value, asset: str) ->
     .None
 }
 
-priv fn clip_window(raw: std.json.Value, tm: timing.Timing, info: Option<clips.AudioSourceInfo>) -> (i64, i64, bool) {
+priv fn is_frozen(track: std.json.Value) -> bool {
+    let v = fld(track, "frozen", NIL)
+    !v.is_null() && v.as_bool() != .Some(false)
+}
+
+priv fn audio_clip(raw: std.json.Value, markers: [clips.WarpMarker]) -> clips.AudioClip from { markers } {
     let anchor_raw = fld(raw, "anchor", NIL)
-    let anchor_tick: Option<i64> = opt_int_fld(anchor_raw, "tick")
-    let anchor_frame: Option<i64> = opt_int_fld(anchor_raw, "frame")
-    let anchor: clips.Anchor = match anchor_tick {
+    let anchor: clips.Anchor = match opt_int_fld(anchor_raw, "tick") {
         .Some(t) => clips.Anchor.Tick { tick: t },
-        .None => clips.Anchor.Frame { frame: anchor_frame ?? 0 },
+        .None => clips.Anchor.Frame { frame: opt_int_fld(anchor_raw, "frame") ?? 0 },
     }
     let warp: Option<clips.WarpSpec> = match raw.get_view("warp") {
         .Some(wv) => {
@@ -319,12 +325,12 @@ priv fn clip_window(raw: std.json.Value, tm: timing.Timing, info: Option<clips.A
                 mode: warp_mode_of(str_fld(w, "mode", "none")),
                 target_ticks: opt_int_fld(w, "targetTicks"),
                 pitch_st: opt_num_fld(w, "pitchSt"),
-                warp_markers: [],
+                warp_markers: markers,
             })
         },
         .None => .None,
     }
-    let clip = clips.AudioClip {
+    clips.AudioClip {
         id: str_fld(raw, "id", ""),
         asset: str_fld(raw, "asset", ""),
         anchor: anchor,
@@ -332,13 +338,42 @@ priv fn clip_window(raw: std.json.Value, tm: timing.Timing, info: Option<clips.A
         source_end_frame: opt_int_fld(raw, "sourceEndFrame"),
         warp: warp,
     }
+}
+
+pub fn audio_sounds(score: std.json.Value, assets: std.json.Value, raw: std.json.Value, from_frame: i64, until_frame: i64) -> Result<bool, str> {
+    let tm = timing.parse(score)?
+    let markers: Vec<clips.WarpMarker> = []
+    let clip = audio_clip(raw, markers.view_of())
+    let info = asset_info(score, assets, clip.asset)
+    let anchor_raw = fld(raw, "anchor", NIL)
+    let anchor_tick: Option<i64> = opt_int_fld(anchor_raw, "tick")
+    let anchor_frame: i64 = opt_int_fld(anchor_raw, "frame") ?? 0
+    let span = clips.clip_span(clip, RATE.to_i64(), info, |tick: i64| -> i64 { tick_to_frame(tm, tick) }, |frame: i64| -> i64 { frame_to_tick(tm, frame) })
+    match span {
+        .Ok(sp) => .Ok(sp.start_frame < until_frame && sp.start_frame + sp.out_frames > from_frame),
+        .Err(_) => {
+            let start = match anchor_tick {
+                .Some(tick) => tick_to_frame(tm, tick),
+                .None => anchor_frame,
+            }
+            .Ok(start < until_frame)
+        },
+    }
+}
+
+priv fn clip_window(raw: std.json.Value, tm: timing.Timing, info: Option<clips.AudioSourceInfo>) -> (i64, i64, bool) {
+    let anchor_raw = fld(raw, "anchor", NIL)
+    let anchor_tick: Option<i64> = opt_int_fld(anchor_raw, "tick")
+    let anchor_frame: Option<i64> = opt_int_fld(anchor_raw, "frame")
+    let markers: Vec<clips.WarpMarker> = []
+    let clip = audio_clip(raw, markers.view_of())
     let anchor_t = match anchor_tick {
         .Some(t) => t,
         .None => frame_to_tick(tm, anchor_frame ?? 0),
     }
     let ok_range = anchor_t >= 0 && anchor_t <= timing.MAX_TICK.to_i64()
     if ok_range {
-        match warp {
+        match clip.warp {
             .Some(w) => match w.target_ticks {
                 .Some(target) => if anchor_t + target > timing.MAX_TICK.to_i64() { ok_range = false },
                 .None => {},
@@ -695,7 +730,7 @@ pub fn layers_with(score: std.json.Value, args: std.json.Value, assets: std.json
         if !selected {
             continue
         }
-        if bool_fld(track, "frozen", false) {
+        if is_frozen(track) {
             frozen_items.push(val_str(id))
             continue
         }
@@ -1142,7 +1177,7 @@ pub fn arrangement(score: std.json.Value, args: std.json.Value) -> Result<std.js
         if a.len() == 0 && b.len() == 0 {
             continue
         }
-        let frozen = bool_fld(track, "frozen", false)
+        let frozen = is_frozen(track)
         let change: str = if frozen {
             "unknown"
         } else if a.len() == 0 {

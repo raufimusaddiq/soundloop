@@ -11,6 +11,8 @@ priv struct Target {
     bare: str,
     program: str,
     roots: Vec<str>,
+    digest: str,
+    deterministic: bool,
 }
 
 priv struct Instance {
@@ -24,7 +26,25 @@ priv struct Instance {
     out_buses: u64,
     params: Vec<ParamSpec>,
     pending: Vec<ParamValue>,
+    key: str,
+    waiting: Option<Waiting>,
 }
+
+priv struct Waiting {
+    spec: OpenSpec,
+    target: Target,
+}
+
+priv struct Known {
+    key: str,
+    kind: str,
+    latency: u64,
+    sidechain: bool,
+    out_buses: u64,
+    params: Vec<ParamSpec>,
+}
+
+const MAX_KNOWN: u64 = 256u64
 
 priv fn copy_param(p: ParamSpec) -> ParamSpec {
     ParamSpec { id: p.id.clone(), name: p.name.clone(), min: p.min, max: p.max, default_value: p.default_value, stepped: p.stepped, automatable: p.automatable, readonly: p.readonly }
@@ -45,7 +65,7 @@ priv fn copy_event(e: Event) -> Event {
 }
 
 priv fn copy_target(t: Target) -> Target {
-    Target { path: t.path.clone(), format: t.format.clone(), bare: t.bare.clone(), program: t.program.clone(), roots: t.roots.clone() }
+    Target { path: t.path.clone(), format: t.format.clone(), bare: t.bare.clone(), program: t.program.clone(), roots: t.roots.clone(), digest: t.digest.clone(), deterministic: t.deterministic }
 }
 
 priv fn copy_entry(e: Entry) -> Entry {
@@ -65,6 +85,7 @@ priv fn copy_pvalues(xs: Vec<ParamValue>) -> Vec<ParamValue> {
 priv struct LiveState {
     next: u64,
     slots: Vec<Instance>,
+    known: Vec<Known>,
 }
 
 priv fn sv(s: str) -> std.json.Value { .Str { value: s.clone() } }
@@ -409,7 +430,8 @@ priv fn resolve_target(home: str, device: str, plugin: str, binary_digest: str, 
         return .Err(mismatch_error(device.clone(), plugin.clone(), binary_digest.clone(), actual))
     }
     let program: str = plugin_host_path(home, format.clone())
-    .Ok(Target { path: canonical, format, bare: bare_plugin_id(plugin.clone()), program, roots: roots })
+    let deterministic: bool = planner.determinism(entry) == "deterministic"
+    .Ok(Target { path: canonical, format, bare: bare_plugin_id(plugin.clone()), program, roots: roots, digest: actual, deterministic })
 }
 
 priv fn map_num_text(v: std.json.Value, key: str) -> f64 {
@@ -560,7 +582,82 @@ priv fn build_instance(move host_in: pluginio.PluginHost, spec: OpenSpec, target
         out_buses: out_buses,
         params: params,
         pending: pending,
+        key: "",
+        waiting: .None,
     })
+}
+
+priv fn copy_spec(s: OpenSpec) -> OpenSpec {
+    OpenSpec { home: s.home.clone(), objects_dir: s.objects_dir.clone(), device: s.device.clone(), plugin: s.plugin.clone(), binary_digest: s.binary_digest.clone(), state: s.state.clone(), sample_rate: s.sample_rate, max_frames: s.max_frames, params: copy_pvalues(s.params) }
+}
+
+priv fn open_key(spec: OpenSpec, target: Target) -> str {
+    let o = std.json.object()
+    o.push("digest", sv(target.digest.clone()))
+    o.push("path", sv(target.path.clone()))
+    o.push("format", sv(target.format.clone()))
+    o.push("plugin", sv(target.bare.clone()))
+    o.push("program", sv(target.program.clone()))
+    o.push("state", sv(spec.state.clone()))
+    o.push("rate", uv(spec.sample_rate))
+    o.push("maxFrames", uv(spec.max_frames))
+    for i in 0..spec.params.len() {
+        o.push("p${spec.params[i].id}", uv(std.f64.to_bits(spec.params[i].value)))
+    }
+    identity.hash(o.finish())
+}
+
+priv fn instance_identity(slot: Instance) -> str {
+    let o = std.json.object()
+    o.push("key", sv(slot.key.clone()))
+    o.push("kind", sv(slot.kind.clone()))
+    o.push("latency", uv(slot.latency))
+    o.push("sidechain", bv(slot.sidechain))
+    o.push("outBuses", uv(slot.out_buses))
+    for i in 0..slot.params.len() {
+        let p: ParamSpec = copy_param(slot.params[i])
+        o.push("p${p.id}", sv("${std.f64.to_bits(p.min)} ${std.f64.to_bits(p.max)} ${std.f64.to_bits(p.default_value)} ${p.stepped} ${p.automatable} ${p.readonly}"))
+    }
+    identity.hash(o.finish())
+}
+
+priv fn known_index(st: LiveState, key: str) -> Option<u64> {
+    for i in 0..st.known.len() {
+        if st.known[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remember(mut st: LiveState, slot: Instance) {
+    if known_index(st, slot.key.clone()) is .Some(_) { return }
+    if st.known.len() >= MAX_KNOWN { st.known.clear() }
+    st.known.push(Known { key: slot.key.clone(), kind: slot.kind.clone(), latency: slot.latency, sidechain: slot.sidechain, out_buses: slot.out_buses, params: copy_params(slot.params) })
+}
+
+priv fn start_instance(spec: OpenSpec, target: Target) -> Result<Instance, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let host: pluginio.PluginHost = start_plugin_host(copy_target(target), spec.device.clone(), spec.plugin.clone())?
+    build_instance(move host, spec, target)
+}
+
+priv fn wake(mut st: LiveState, id: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let .Some(i) = find_slot(st, id) else { return .Ok(()) }
+    let waiting: Option<Waiting> = std.mem.replace<Option<Waiting>>(mut st.slots[i].waiting, .None)
+    let .Some(held) = waiting else { return .Ok(()) }
+    let Waiting { spec, target } = move held
+    let inst: Instance = start_instance(spec, target)?
+    inst.id = id
+    inst.key = st.slots[i].key.clone()
+    let same: bool = instance_identity(inst) == instance_identity(st.slots[i])
+    let Instance { id: _, device, plugin, host, kind: _, latency: _, sidechain: _, out_buses: _, params: _, pending: _, key: _, waiting: _ } = move inst
+    match std.mem.replace<Option<pluginio.PluginHost>>(mut st.slots[i].host, move host) {
+        .Some(old_h) => pluginio.PluginHost.dispose(move old_h),
+        .None => {},
+    }
+    if !same {
+        st.known.clear()
+        return .Err("PLUGIN_PROTOCOL_ERROR: ${tag_prefix(device, plugin)}plugin reports a different layout than before; render again")
+    }
+    .Ok(())
 }
 
 priv fn start_plugin_host(target: Target, device: str, plugin: str) -> Result<pluginio.PluginHost, str> needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } {
@@ -576,8 +673,38 @@ priv fn start_plugin_host(target: Target, device: str, plugin: str) -> Result<pl
 
 priv fn open_live(mut st: LiveState, spec: OpenSpec) -> Result<u64, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let target: Target = resolve_target(spec.home.clone(), spec.device.clone(), spec.plugin.clone(), spec.binary_digest.clone(), true)?
-    let host: pluginio.PluginHost = start_plugin_host(copy_target(target), spec.device.clone(), spec.plugin.clone())?
-    let inst: Instance = build_instance(move host, spec, target)?
+    let key: str = open_key(spec, target)
+    let found: Option<u64> = if target.deterministic { known_index(st, key.clone()) } else { .None }
+    let inst: Instance = match found {
+        .Some(k) => {
+            if spec.state.len() > 0u64 {
+                match inventory.read_state(spec.objects_dir.clone(), spec.state.clone()) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+            Instance {
+                id: 0u64,
+                device: spec.device.clone(),
+                plugin: spec.plugin.clone(),
+                host: .None,
+                kind: st.known[k].kind.clone(),
+                latency: st.known[k].latency,
+                sidechain: st.known[k].sidechain,
+                out_buses: st.known[k].out_buses,
+                params: copy_params(st.known[k].params),
+                pending: Vec.new<ParamValue>(),
+                key: key,
+                waiting: .Some(Waiting { spec: copy_spec(spec), target }),
+            }
+        },
+        .None => {
+            let started: Instance = start_instance(spec, target)?
+            started.key = key
+            remember(mut st, started)
+            started
+        },
+    }
     let id: u64 = st.next
     st.next += 1u64
     inst.id = id
@@ -682,9 +809,9 @@ priv fn build_process_line(params: Vec<ParamSpec>, pending: Vec<ParamValue>, out
 
 priv fn dispose_live(move s: std.sync.Shared<std.sync.Mutex<LiveState>>) needs { std.sys.Process, std.sys.Fs } {
     std.sync.Shared.release_mutex_with<LiveState>(move s, |move v: LiveState| {
-        let LiveState { next: _, slots } = move v
+        let LiveState { next: _, slots, known: _ } = move v
         Vec.drain_with<Instance>(move slots, |move slot: Instance| {
-            let Instance { id: _, device: _, plugin: _, host, kind: _, latency: _, sidechain: _, out_buses: _, params: _, pending: _ } = move slot
+            let Instance { id: _, device: _, plugin: _, host, kind: _, latency: _, sidechain: _, out_buses: _, params: _, pending: _, key: _, waiting: _ } = move slot
             match host {
                 .Some(h) => pluginio.PluginHost.dispose(move h),
                 .None => {},
@@ -694,7 +821,7 @@ priv fn dispose_live(move s: std.sync.Shared<std.sync.Mutex<LiveState>>) needs {
 }
 
 pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let state: std.sync.Shared<std.sync.Mutex<LiveState>> = std.sync.Shared.new_mutex<LiveState>(LiveState { next: 1u64, slots: Vec.new<Instance>() })
+    let state: std.sync.Shared<std.sync.Mutex<LiveState>> = std.sync.Shared.new_mutex<LiveState>(LiveState { next: 1u64, slots: Vec.new<Instance>(), known: Vec.new<Known>() })
     defer dispose_live(move state)
     fn open(spec: OpenSpec) -> Result<u64, str> {
         state.with_mutex(|mut st: LiveState| -> Result<u64, str> { open_live(mut st, spec) })
@@ -702,13 +829,14 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     fn info(id: u64) -> Result<Info, str> {
         state.with_mutex(|mut st: LiveState| -> Result<Info, str> {
             match find_slot(st, id) {
-                .Some(i) => .Ok(Info { kind: st.slots[i].kind.clone(), latency: st.slots[i].latency, sidechain: st.slots[i].sidechain, out_buses: st.slots[i].out_buses, params: copy_params(st.slots[i].params) }),
+                .Some(i) => .Ok(Info { kind: st.slots[i].kind.clone(), latency: st.slots[i].latency, sidechain: st.slots[i].sidechain, out_buses: st.slots[i].out_buses, params: copy_params(st.slots[i].params), identity: instance_identity(st.slots[i]) }),
                 .None => .Err("NOT_LOADED: plugin not loaded"),
             }
         })
     }
     fn process(id: u64, block: signal.Block, sidechain: Option<signal.Block>, events: Vec<Event>, transport: Transport, mut output: signal.Block, mut aux: Vec<signal.Block>) -> Result<(), str> {
         state.with_mutex(|mut st: LiveState| -> Result<(), str> {
+            wake(mut st, id)?
             let idx: u64 = match find_slot(st, id) { .Some(i) => i, .None => return .Err("NOT_LOADED: plugin not loaded") }
             let device: str = st.slots[idx].device.clone()
             let plugin: str = st.slots[idx].plugin.clone()
@@ -784,6 +912,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     }
     fn reset(id: u64) -> Result<(), str> {
         state.with_mutex(|mut st: LiveState| -> Result<(), str> {
+            wake(mut st, id)?
             let idx: u64 = match find_slot(st, id) { .Some(i) => i, .None => return .Err("NOT_LOADED: plugin not loaded") }
             let device: str = st.slots[idx].device.clone()
             let plugin: str = st.slots[idx].plugin.clone()
@@ -803,6 +932,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     }
     fn save_state(id: u64) -> Result<str, str> {
         state.with_mutex(|mut st: LiveState| -> Result<str, str> {
+            wake(mut st, id)?
             let idx: u64 = match find_slot(st, id) { .Some(i) => i, .None => return .Err("NOT_LOADED: plugin not loaded") }
             let device: str = st.slots[idx].device.clone()
             let plugin: str = st.slots[idx].plugin.clone()
@@ -845,6 +975,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     }
     fn load_state(id: u64, state_b64: str) -> Result<(), str> {
         state.with_mutex(|mut st: LiveState| -> Result<(), str> {
+            wake(mut st, id)?
             let idx: u64 = match find_slot(st, id) { .Some(i) => i, .None => return .Err("NOT_LOADED: plugin not loaded") }
             let device: str = st.slots[idx].device.clone()
             let plugin: str = st.slots[idx].plugin.clone()
@@ -866,6 +997,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     }
     fn set_param(id: u64, name: str, value: f64) -> Result<(), str> {
         state.with_mutex(|mut st: LiveState| -> Result<(), str> {
+            wake(mut st, id)?
             let idx: u64 = match find_slot(st, id) { .Some(i) => i, .None => return .Err("NOT_LOADED: plugin not loaded") }
             let device: str = st.slots[idx].device.clone()
             let plugin: str = st.slots[idx].plugin.clone()
@@ -908,6 +1040,8 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
                     }
                     st.slots[i].id = 0u64
                     st.slots[i].pending.clear()
+                st.slots[i].waiting = .None
+                    st.slots[i].waiting = .None
                 },
                 .None => {},
             }
@@ -922,6 +1056,7 @@ pub layer Live: Plugins needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
                 }
                 st.slots[i].id = 0u64
                 st.slots[i].pending.clear()
+                st.slots[i].waiting = .None
             }
         })
     }

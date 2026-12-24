@@ -41,6 +41,9 @@ priv layer TestOps(home_path: str, names: Vec<str>, kind: u8): entry.Operations 
         if name == "list" {
             return .Ok(parse_raw(r####"["source"]"####))
         }
+        if name == "soundfont-list" && sfield(args, "path").starts_with("/secret/home/") {
+            return .Err(errors.public_error("ENOENT", "ENOENT: no such file or directory, stat '${sfield(args, "path")}'", "", .Null))
+        }
         if name == "read" {
             let session: str = sfield(args, "session")
             if session == "../invalid" {
@@ -500,5 +503,13 @@ test "native-minimal-operations-defaults" {
         assert field(value, "tools").is_object()
         let home: str = entry.Operations.home()
         assert home == ".soundloop"
+    }
+}
+
+test "native-cli-soundfont-list-shows-the-typed-path" {
+    provide { TestOps("/secret/home", ["soundfont-list"], 0u8), std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let missing = run_cli(["soundfont-list", "/secret/home/no.sf2"], "")
+        assert missing.0 == 1u8
+        assert missing.2 == "{\"code\":\"ENOENT\",\"message\":\"ENOENT: no such file or directory, stat '/secret/home/no.sf2'\"}\n"
     }
 }

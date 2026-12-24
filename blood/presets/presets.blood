@@ -237,13 +237,6 @@ priv fn inventory_offline(home: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn add_offline(mut out: std.json.ObjectBuilder) {
-    out.push("offline", .Bool { value: true })
-    let warnings: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    warnings.push(sval("offline: no plugin inventory; plugin metadata not verified"))
-    out.push("warnings", .List { items: warnings })
-}
-
 priv fn pinned(device: std.json.Value) -> std.json.Value {
     let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
     items.push(device.clone())
@@ -484,19 +477,10 @@ priv fn validate_selectors(home: str, id: str, typ: str, device: std.json.Value)
     .Ok(())
 }
 
-priv fn extract(home: str, device: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+priv fn extract(home: str, objects: str, device: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
     let id: str = text_of(device.clone(), "id")
     let typ: str = text_of(device.clone(), "type")
     if typ.is_empty() { return .Err(err_code(home, "INVALID_DEVICE", "device ${id} has no type")) }
-    if typ == "plugin" {
-        return .Err(err_code(home, "UNSUPPORTED", "plugin presets are pending integration: plugin state capture and binary verification require the native plugin host"))
-    }
-    if has_member(device.clone(), "state") || has_member(device.clone(), "stateBlob") {
-        return .Err(err_code(home, "UNSUPPORTED", "plugin state is pending integration with the native plugin host"))
-    }
-    if has_member(device.clone(), "binaryDigest") {
-        return .Err(err_code(home, "INVALID_PRESET", "binaryDigest is only valid for plugin devices"))
-    }
     let source_device: std.json.Value = pinned(device.clone())
     let params: std.json.Value = match member(source_device.clone(), "params") {
         .Some(p) => p,
@@ -508,7 +492,7 @@ priv fn extract(home: str, device: std.json.Value) -> Result<std.json.Value, std
     let out = std.json.object()
     out.push("type", sval(typ.clone()))
     out.push("params", params.clone())
-    let fields: [str] = ["asset", "preset", "pack", "sfz", "plugin", "version"]
+    let fields: [str] = ["asset", "preset", "pack", "sfz"]
     for key in fields {
         match member(source_device, key) {
             .Some(v) => match v {
@@ -533,6 +517,8 @@ priv fn extract(home: str, device: std.json.Value) -> Result<std.json.Value, std
         }
         out.push("source", sval(source))
         validate_dsl(home, id, source_device.clone())?
+    } else if typ == "plugin" {
+        plugin_fields(home, objects, source_device.clone(), mut out)?
     } else {
         validate_stock(home, id, typ.clone(), params.clone())?
     }
@@ -560,17 +546,23 @@ priv fn valid_record(home: str, v: std.json.Value) -> bool {
         if !paths.valid_digest(pin) { return false }
     }
     let digest: str = text_of(v.clone(), "digest")
+    if text_of(device.clone(), "type") == "plugin" { return true }
     if !paths.valid_digest(digest) { return false }
     identity.hash(device) == digest
 }
 
 priv fn record_text(value: std.json.Value) -> str {
-    let text: str = value.encode()
+    let compact: str = value.encode()
+    let text: str = try {
+        std.json.format_pretty(compact.clone())?
+    } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
     text.push("\n")
     text
 }
 
-priv fn tool_save(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs } {
+priv fn tool_save(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env, plugrun.Plugins } {
     let allowed: [str] = ["session", "device", "name"]
     check_keys(home, args.clone(), allowed)?
     let session: str = need_str(home, args.clone(), "session")?
@@ -591,8 +583,10 @@ priv fn tool_save(home: str, args: std.json.Value) -> Result<std.json.Value, std
         .Some(d) => d,
         .None => return .Err(err_code(home, "NO_ENTITY", "no device ${device_id}")),
     }
-    let payload: std.json.Value = extract(home, device)?
-    transaction.validate(score)?
+    let objects: str = session_objects(home, session)?
+    check_live(home, objects.clone(), score.clone())?
+    let payload: std.json.Value = extract(home, objects, device)?
+    transaction.validate(score.clone())?
     let digest: str = identity.hash(payload.clone())
     let record = std.json.object()
     record.push("format", std.json.Value.from_u64(1))
@@ -606,7 +600,7 @@ priv fn tool_save(home: str, args: std.json.Value) -> Result<std.json.Value, std
     out.push("digest", sval(digest))
     out.push("type", sval(text_of(payload, "type")))
     out.push("device", sval(device_id))
-    if inventory_offline(home) { add_offline(mut out) }
+    add_warnings(home, score, mut out)
     .Ok(out.finish())
 }
 
@@ -684,11 +678,11 @@ priv fn load_record(home: str, name: str) -> Result<std.json.Value, std.json.Val
     if has_member(device.clone(), "binaryDigest") {
         let pin: str = text_of(device.clone(), "binaryDigest")
         if !paths.valid_digest(pin) {
-            return .Err(err_code(home, "INVALID_PRESET", "invalid preset file for ${sval(name).encode()}: invalid binaryDigest"))
+            return .Err(err_code(home, "ERROR", "invalid preset file for ${sval(name).encode()}: invalid binaryDigest"))
         }
     }
     let digest: str = text_of(parsed.clone(), "digest")
-    if !paths.valid_digest(digest) || identity.hash(device.clone()) != digest {
+    if text_of(device.clone(), "type") != "plugin" && (!paths.valid_digest(digest) || identity.hash(device.clone()) != digest) {
         return .Err(err_code(home, "INVALID_PRESET", "preset ${sval(name).encode()} failed its content digest check"))
     }
     .Ok(parsed)
@@ -814,17 +808,21 @@ priv fn replace_device(score: std.json.Value, id: str, merged: std.json.Value) -
     .Object { keys: move ks, values: move vs }
 }
 
-priv fn merged_device(existing: std.json.Value, payload: std.json.Value) -> std.json.Value {
+priv fn merged_device(existing: std.json.Value, payload: std.json.Value, pin: Option<str>) -> std.json.Value {
     let out = std.json.object()
     out.push("id", sval(text_of(existing.clone(), "id")))
     out.push("type", sval(text_of(payload.clone(), "type")))
     out.push("params", member(payload.clone(), "params") ?? std.json.object().finish())
-    let fields: [str] = ["asset", "preset", "pack", "sfz", "source", "tables", "plugin", "version"]
+    let fields: [str] = ["asset", "preset", "pack", "sfz", "source", "tables", "plugin", "version", "state"]
     for key in fields {
         match member(payload, key) {
             .Some(v) => out.push(key, v),
             .None => {},
         }
+    }
+    match pin {
+        .Some(v) => out.push("binaryDigest", sval(v)),
+        .None => {},
     }
     match member(existing, "key") {
         .Some(k) => out.push("key", k),
@@ -854,7 +852,7 @@ priv fn edit_args(session: str, base: str, request_id: str, merged: std.json.Val
     args.finish()
 }
 
-priv fn tool_apply(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn tool_apply(home: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
     let allowed: [str] = ["session", "base", "requestId", "device", "name"]
     check_keys(home, args.clone(), allowed)?
     let session: str = need_str(home, args.clone(), "session")?
@@ -872,12 +870,6 @@ priv fn tool_apply(home: str, args: std.json.Value) -> Result<std.json.Value, st
     let record: std.json.Value = load_record(home, name.clone())?
     let payload: std.json.Value = member(record.clone(), "device") ?? .Null
     let typ: str = text_of(payload.clone(), "type")
-    if typ == "plugin" || has_member(payload.clone(), "state") || has_member(payload.clone(), "stateBlob") {
-        return .Err(err_code(home, "UNSUPPORTED", "plugin presets are pending integration: plugin state and binary verification require the native plugin host"))
-    }
-    if has_member(payload.clone(), "binaryDigest") {
-        return .Err(err_code(home, "INVALID_PRESET", "preset ${sval(name).encode()} pins a plugin binary and needs the native plugin host"))
-    }
     let score: std.json.Value = match store.read(home, session.clone(), base.clone()) {
         .Ok(s) => s,
         .Err(e) => return .Err(err_value(home, e)),
@@ -889,17 +881,22 @@ priv fn tool_apply(home: str, args: std.json.Value) -> Result<std.json.Value, st
     if typ.is_empty() {
         return .Err(err_code(home, "INVALID_PRESET", "preset ${sval(name).encode()} has no device type"))
     }
+    let pin: Option<str> = effective_pin(home, existing.clone(), payload.clone())?
     let shaped: std.json.Value = pinned(payload.clone())
-    if typ == "dsl" {
+    if typ == "plugin" {
+    } else if typ == "dsl" {
         validate_dsl(home, device_id.clone(), shaped.clone())?
     } else {
         validate_stock(home, device_id.clone(), typ.clone(), member(shaped.clone(), "params") ?? std.json.object().finish())?
     }
     validate_selectors(home, device_id.clone(), typ.clone(), shaped.clone())?
-    let merged: std.json.Value = merged_device(existing, shaped.clone())
+    let merged: std.json.Value = merged_device(existing, shaped.clone(), pin)
     let candidate: std.json.Value = replace_device(score.clone(), device_id.clone(), merged.clone())
     transaction.validate(candidate.clone())?
-    verify_dependencies(home, session.clone(), candidate, shaped.clone())?
+    verify_dependencies(home, session.clone(), candidate.clone(), shaped.clone())?
+    let objects: str = session_objects(home, session.clone())?
+    check_live(home, objects.clone(), candidate.clone())?
+    restore_state(home, objects, name.clone(), payload)?
     let edit: std.json.Value = edit_args(session, base, request_id, merged)
     let revision: str = match transaction.edit(home, edit) {
         .Ok(r) => r,
@@ -910,7 +907,7 @@ priv fn tool_apply(home: str, args: std.json.Value) -> Result<std.json.Value, st
     out.push("name", sval(name))
     out.push("digest", sval(text_of(record, "digest")))
     out.push("device", sval(device_id))
-    if inventory_offline(home) { add_offline(mut out) }
+    add_warnings(home, candidate, mut out)
     .Ok(out.finish())
 }
 
@@ -918,7 +915,7 @@ pub fn handles(name: str) -> bool {
     name == "preset.save" || name == "preset.list" || name == "preset.apply"
 }
 
-pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
     let result: Result<std.json.Value, std.json.Value> = match name {
         "preset.save" => tool_save(home, args.clone()),
         "preset.list" => tool_list(home, args.clone()),

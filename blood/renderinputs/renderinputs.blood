@@ -963,19 +963,19 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
                     if kk == "sample" {
                         out_r.push("sample", .Str { value: common_name.clone() })
                     } else if kk == "offset" {
-                        out_r.push("offset", std.json.Value.from_u64(pl.base + offset_f))
+                        out_r.push("offset", std.json.Value.from_u64(offset_f))
                     } else if kk == "end" {
-                        if raw_end.is_some() || pl.base > 0u64 {
-                            out_r.push("end", std.json.Value.from_u64(pl.base + end_f - 1u64))
+                        if raw_end.is_some() || loaded.len() > 1u64 {
+                            out_r.push("end", std.json.Value.from_u64(end_f - 1u64))
                         }
                     } else if kk == "loopStart" {
                         match raw_ls {
-                            .Some(_) => out_r.push("loopStart", std.json.Value.from_u64(pl.base + ls_f)),
+                            .Some(_) => out_r.push("loopStart", std.json.Value.from_u64(ls_f)),
                             .None => {},
                         }
                     } else if kk == "loopEnd" {
                         match raw_le {
-                            .Some(_) => out_r.push("loopEnd", std.json.Value.from_u64(pl.base + le_f - 1u64)),
+                            .Some(_) => out_r.push("loopEnd", std.json.Value.from_u64(le_f - 1u64)),
                             .None => {},
                         }
                     } else {
@@ -987,6 +987,9 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
                 }
             },
             _ => return .Err("SFZ: region must be an object"),
+        }
+        if pl.base > 0u64 {
+            out_r.push("base", std.json.Value.from_u64(pl.base))
         }
         regions_out.push(out_r.finish())
     }

@@ -47,3 +47,28 @@ test "native-replayed-limiter-matches-a-full-render" {
     }
     }
 }
+
+test "native-gain-peak-follows-automation" {
+    provide { plugrun.Unavailable } {
+    verify.property(seed: 23, trials: 10) { mut t =>
+        let first: u64 = t.pick(100)
+        let second: u64 = t.pick(100)
+        let curve: str = if t.pick(2) == 0 { "step" } else { "linear" }
+        let lane: str = "{\"id\":\"a\",\"device\":\"g\",\"parameter\":\"trimDb\",\"unit\":\"normalized\",\"curve\":\"${curve}\",\"points\":[{\"tick\":0,\"value\":${first.to_f64() / 100.0}},{\"tick\":600,\"value\":${second.to_f64() / 100.0}}]}"
+        let devices: str = pl_join([pl_stock("i0", "stock.synth", "{}", ""), pl_stock("g", "stock.gain", "{}", "")])
+        let chains: str = pl_join([pl_chain("t0", "\"i0\""), pl_chain("master", "\"g\"")])
+        let score: std.json.Value = parse(pl_score(pl_track("t0", "premaster", ""), "", "", "", devices, chains, lane))
+        match render_with_telemetry(score, parse(plan_json(0, 36000)), renderinputs.empty()) {
+            .Ok(out) => {
+                let heard: f64 = 0.0
+                for ch in out.0.channels {
+                    for x in ch { heard = std.f64.max(heard, std.f64.abs(x.to_f64())) }
+                }
+                let told: f64 = (out.1.get("g")?.get("max")?.get("peak")?).as_f64() ?? -1.0
+                heard > 0.0 && std.f64.abs(heard - told) < 0.0000001
+            },
+            .Err(e) => { dbg(e); false },
+        }
+    }
+    }
+}

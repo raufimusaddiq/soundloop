@@ -896,3 +896,31 @@ test "native-deliverhost-master-refuses-an-oversized-song-before-rendering" {
         assert message.starts_with("RENDER_MEMORY: render memory budget exceeded: retained outputs for 2 taps need ")
     }
 }
+
+priv fn routed_key_score() -> str {
+    "{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":1920,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":470,\"pitch\":50,\"velocity\":100},{\"id\":\"b\",\"at\":960,\"duration\":470,\"pitch\":57,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t0\",\"name\":\"A\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]},{\"id\":\"t2\",\"name\":\"M\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}],\"output\":\"b2\"}],\"devices\":[{\"id\":\"s\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"s2\",\"type\":\"stock.synth\",\"params\":{}},{\"id\":\"k\",\"type\":\"stock.compressor\",\"params\":{\"ratio\":10,\"thresholdDbfs\":-40},\"key\":{\"track\":\"t0\",\"tap\":\"postFader\"}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t0\",\"order\":[\"s\"]},{\"id\":\"c2\",\"owner\":\"t2\",\"order\":[\"s2\",\"k\"]}],\"buses\":[{\"id\":\"b2\",\"name\":\"B\",\"output\":\"premaster\"}],\"returns\":[{\"id\":\"r\",\"output\":\"premaster\"}],\"sends\":[{\"id\":\"q\",\"from\":\"t2\",\"to\":\"r\",\"tap\":\"postFader\",\"gainDb\":-6}]}"
+}
+
+test "native-contribution-drops-only-the-node-audio-like-legacy" {
+    provide { plugrun.Unavailable } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let _ = create_score(home.clone(), std.json.Value.parse(routed_key_score())?)
+        let host: publication.Host = publication.Host.new()
+        let nodes: [str] = ["t0", "b2", "r"]
+        let without: [f64] = [-37.87, -15.21, -15.03]
+        let change: [f64] = [-15.39, -41.4, -47.4]
+        for i in 0..3u64 {
+            let args: std.json.Value = std.json.Value.parse("{\"session\":\"test\",\"fromBar\":1,\"untilBar\":2,\"node\":\"${nodes[i]}\"}")?
+            for tool in ["contribution", "audibility"] {
+                let found: std.json.Value = ok_of(deliverhost.call(mut host, home, tool, args))
+                assert_num((found.get("fullRmsDbfs") ?? .Null).as_f64() ?? 0.0, -14.86, "full ${nodes[i]}")
+                assert_num((found.get("withoutRmsDbfs") ?? .Null).as_f64() ?? 0.0, without[i], "without ${nodes[i]}")
+                assert_num((found.get("differenceRmsDbfs") ?? .Null).as_f64() ?? 0.0, change[i], "change ${nodes[i]}")
+            }
+        }
+    }
+    }
+}

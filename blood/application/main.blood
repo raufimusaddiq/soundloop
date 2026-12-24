@@ -260,7 +260,11 @@ priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std
         })
         match outcome {
             .Ok(result) => .Ok(safe_error(move result, home, cwd)),
-            .Err(error) => .Err(safe_error(recover(home, name, args, error), home, cwd)),
+            .Err(error) => if name == "soundfont-list" {
+                .Err(error)
+            } else {
+                .Err(safe_error(recover(home, name, args, error), home, cwd))
+            },
         }
     }
 }
@@ -269,7 +273,7 @@ pub fn main() -> u8 {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live } {
         let argv = std.os.args()
         if argv.len() == 1 && argv[0] == "--build-info" {
-            try { std.sys.Stdio.write_out("{\"engine\":\"blood\",\"toolchain\":\"0.0.19\"}\n")? } catch {
+            try { std.sys.Stdio.write_out("{\"engine\":\"blood\",\"toolchain\":\"0.0.22\"}\n")? } catch {
                 std.sys.IoError { .. } => return 1,
             }
             return 0

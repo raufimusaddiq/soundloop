@@ -290,3 +290,16 @@ test "native-film-export-rejects-invalid-args-stems-and-unsafe-formats" {
     two_bad.push(wav.Audio { rate: 48_000u64, channels: two_ch })
     assert err_of(export_zip(score(), args("{\"revision\":\"r\",\"tracks\":[\"music\",\"dialogue\"]}"), two_bad)) == "film: stem dialogue length differs from the planned window"
 }
+
+test "native-film-export-lists-instrument-pack-credits" {
+    let credits = args("[{\"id\":\"pack\",\"version\":\"1.0.0\",\"kind\":\"instrument-pack\",\"license\":\"CC-BY-4.0\",\"attribution\":\"Someone\"}]")
+    let out: (Vec<u8>, std.json.Value) = match export_zip(score(), args("{\"revision\":\"rev1\"}"), one_stem(), credits) {
+        .Ok(v) => v,
+        .Err(why) => { std.test.fail_msg(why); return },
+    }
+    let entries = decode_zip(out.0.view_of())
+    let at = entry_index(entries, "cues.json")
+    assert at >= 0
+    let cues = parse_bytes(entries[at.to_u64()].data.view_of())
+    assert identity.canonical(cues.get("attributions") ?? .Null) == identity.canonical(credits)
+}

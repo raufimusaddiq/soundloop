@@ -92,9 +92,9 @@ SOFTWARE.
 
 ## Blood compiler runtime and standard library
 
-The native `soundloop` binary embeds the Blood 0.0.19 compiler runtime and standard
-library from [anomalyco/blood](https://github.com/anomalyco/blood/tree/v0.0.19)
-(commit `2d107f137191b2c89b36998034017627a48fbf34`, MIT License, Copyright (c)
+The native `soundloop` binary embeds the Blood 0.0.22 compiler runtime and standard
+library from [anomalyco/blood](https://github.com/anomalyco/blood/tree/v0.0.22)
+(commit `0d07ddcf89721ce27cff19f8a346029fc0f28937`, MIT License, Copyright (c)
 2026 Anomaly). Its notices are kept unmodified in `tools/notices/` and staged under
 `notices/` in the archive: `blood-LICENSE.txt`,
 `blood-THIRD-PARTY-NOTICES.md` and `blood-UNICODE-LICENSE.txt`. The vendored
@@ -114,8 +114,8 @@ commits and refuses to overwrite changed or extra files.
 | --- | --- | --- | --- |
 | `blood/pkg/psychoscript/src` | [anomalyco/psychoscript `02a954549d25e0fe9feaaa66fe1cdd1566300155`](https://github.com/anomalyco/psychoscript/tree/02a954549d25e0fe9feaaa66fe1cdd1566300155) | `blood/psychoscript/src` | tree `7db376474200e9414c8fe3cb35c36c0aefd713cd` |
 | `blood/pkg/psychoscript/package.blood` | same | `blood/psychoscript/package.blood` | blob `a5d2cca25e09b9a5eef96c026e5274cb234bc488` |
-| `blood/pkg/regex` | [anomalyco/blood `2d107f137191b2c89b36998034017627a48fbf34`](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34) | `pkg/regex` | tree `c87643b4f2772dbf4c928a82b9e4355684978153` |
-| `blood/pkg/verify` | same | `pkg/verify` | tree `8a8cd1ef41d54563e61b5dd858da4a4bfaa32afd` |
+| `blood/pkg/regex` | [anomalyco/blood `0d07ddcf89721ce27cff19f8a346029fc0f28937`](https://github.com/anomalyco/blood/tree/0d07ddcf89721ce27cff19f8a346029fc0f28937) | `pkg/regex` | tree `f5db4d97c64cea3018f5ee42e60629c58ab8310b` |
+| `blood/pkg/verify` | same | `pkg/verify` | tree `1b819405d81b4793aa7631f0d85ccca28b58be47` |
 
 Both upstream repositories license these files under MIT (Copyright (c) 2026
 Anomaly) via the same `LICENSE` blob

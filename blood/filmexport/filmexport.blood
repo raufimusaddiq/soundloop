@@ -130,6 +130,7 @@ pub fn export_zip(
     score: std.json.Value,
     args: std.json.Value,
     stems: Vec<wav.Audio>,
+    credits: std.json.Value = .Null,
 ) -> Result<(Vec<u8>, std.json.Value), str> {
     if !args.is_object() {
         return .Err("filmManifest: args must be an object")
@@ -427,7 +428,7 @@ pub fn export_zip(
     ro.push("files", .List { items: manifest_files.clone() })
     ro.push("cues", .List { items: cues_json })
     ro.push("markers", .List { items: markers_json })
-    ro.push("attributions", .List { items: std.buf.new<std.json.Value>() })
+    ro.push("attributions", if credits.is_array() { credits.clone() } else { .List { items: std.buf.new<std.json.Value>() } })
     let manifest: std.json.Value = ro.finish()
 
     let compact: str = std.json.encode(manifest.clone())

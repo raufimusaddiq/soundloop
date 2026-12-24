@@ -129,3 +129,26 @@ test "native-windows-and-profiles" {
         .Err(e) => assert e == "BAD_BAR_RANGE: Use 1-based bars with untilBar > fromBar (exclusive)",
     }
 }
+
+test "native-layers-audio-clip-length-follows-sample-rate" {
+    let score = j(r#"{"version":1,"bpm":120,"patterns":[],"tracks":[{"id":"t","name":"x","clips":[],"audioClips":[{"id":"a1","asset":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","anchor":{"tick":0}}]}]}"#)
+    let assets = j(r#"{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":{"frames":52000,"sampleRate":44100}}"#)
+    let report = okv(layers_with(score, j("{}"), assets))
+    assert report.encode().contains("\"occupiedTicks\":2264")
+    let clip = at(tf(at(tf(score, "tracks"), 0), "audioClips"), 0)
+    assert audio_sounds(score, assets, clip, 56000, 60000) is .Ok(true)
+    assert audio_sounds(score, assets, clip, 56600, 60000) is .Ok(false)
+    let cut = j(r#"{"id":"a2","asset":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","anchor":{"frame":0},"sourceStartFrame":0,"sourceEndFrame":44100}"#)
+    assert audio_sounds(score, assets, cut, 47999, 60000) is .Ok(true)
+    assert audio_sounds(score, assets, cut, 48000, 60000) is .Ok(false)
+}
+
+test "native-layers-frozen-object-is-not-a-written-part" {
+    let score = j(r#"{"version":1,"bpm":120,"patterns":[{"id":"p","length":3840,"notes":[{"id":"n","at":0,"duration":480,"pitch":60,"velocity":100}]}],"tracks":[{"id":"a","name":"A","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}],"frozen":{"asset":"x","chain":{"order":[]}}},{"id":"b","name":"B","clips":[{"pattern":"p","at":0,"repeats":1,"transpose":0}]}]}"#)
+    let report = okv(layers(score, j("{}")))
+    assert tf(report, "frozen").encode() == "[\"a\"]"
+    assert tf(report, "active").encode() == "1"
+    let changes = okv(arrangement(score, j(r#"{"fromBar":2,"untilBar":3,"againstBar":1}"#)))
+    assert tf(at(tf(changes, "tracks"), 0), "change").encode() == "\"unknown\""
+    assert tf(at(tf(changes, "tracks"), 1), "change").encode() == "\"left\""
+}

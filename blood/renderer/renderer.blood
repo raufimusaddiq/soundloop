@@ -10,6 +10,7 @@ priv struct Slot {
     kind: str,
     plugin_id: str,
     plugin_params: Vec<plugrun.ParamSpec>,
+    identity: str,
     is_source: bool,
     keyed: bool,
     has_auto: bool,
@@ -115,6 +116,7 @@ priv struct Plan {
     until: u64,
     frames: u64,
     tap: str,
+    omit: str,
 }
 
 pub struct NonFinite {
@@ -450,7 +452,8 @@ priv fn parse_plan(plan: std.json.Value) -> Result<Plan, str> {
     if until > MAX_SAFE / 2u64 {
         return .Err("INVALID_PLAN: render window is too large")
     }
-    .Ok(Plan { rate: rate, from: from, until: until, frames: frames, tap: tap })
+    let omit = get_str(plan, "omitAudioFrom", "")
+    .Ok(Plan { rate: rate, from: from, until: until, frames: frames, tap: tap, omit: omit })
 }
 
 priv fn validate_device_kind(kind: str, ins: view std.json.Value, id: str) -> Result<(), str> {
@@ -961,6 +964,7 @@ priv fn resolve_dsl_device(ins: InsertDef, rate: u64, inputs: renderinputs.Input
 priv struct OpenedDev {
     dev: rack.Device,
     plugin_params: Vec<plugrun.ParamSpec>,
+    identity: str,
 }
 
 priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut handles: Vec<u64>) -> Result<OpenedDev, str> needs { plugrun.Plugins } {
@@ -1001,13 +1005,13 @@ priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
     let info: plugrun.Info = plugrun.Plugins.info(handle)?
     let instrument: bool = info.kind == "instrument"
     let dev: rack.Device = rack.open_plugin(handle, info.latency, instrument, info.sidechain, info.out_buses, info.params.len())
-    .Ok(OpenedDev { dev: dev, plugin_params: info.params })
+    .Ok(OpenedDev { dev: dev, plugin_params: info.params, identity: info.identity })
 }
 
 priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64) -> Result<OpenedDev, str> {
     if ins.kind == "dsl" {
         let dev = resolve_dsl_device(ins, rate, inputs, score)?
-        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>() })
+        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "" })
     }
     let dev = rack.open_with_latency(ins.kind, ins.params, rate, latency)?
     let mdev = dev
@@ -1056,7 +1060,7 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             rack.set_ir(mut mdev, left, right)?
         }
     }
-    .Ok(OpenedDev { dev: mdev, plugin_params: Vec.new<plugrun.ParamSpec>() })
+    .Ok(OpenedDev { dev: mdev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "" })
 }
 
 priv fn stock_insert(kind: str, params: std.json.Value, id: str) -> InsertDef {
@@ -1110,7 +1114,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         }
     }
     let mut_audio: Option<audioinput.AudioTrackStreamer> = .None
-    if kind == "track" {
+    if kind == "track" && (!silent || det_src) {
         match score.get_view("tracks") {
             .Some(tracks_v) => match find_item_by_id(tracks_v, id) {
                 .Some(track) => {
@@ -1124,6 +1128,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     let inserts = parse_inserts(node)?
     let opened: Vec<Option<rack.Device>> = Vec.with_capacity<Option<rack.Device>>(inserts.len())
     let opened_params: Vec<Vec<plugrun.ParamSpec>> = Vec.with_capacity<Vec<plugrun.ParamSpec>>(inserts.len())
+    let identities: Vec<str> = Vec.with_capacity<str>(inserts.len())
     let mut_has_instrument = false
     let shared: Vec<u64> = Vec.with_capacity<u64>(inserts.len())
     for i in 0..inserts.len() {
@@ -1132,6 +1137,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         if rack.is_device_instrument(od.dev) { mut_has_instrument = true }
         opened.push(.Some(od.dev))
         opened_params.push(od.plugin_params)
+        identities.push(od.identity)
     }
     let runs_source2 = mut_note_count > 0 && (!silent || det_src)
     let slots: Vec<Slot> = Vec.new<Slot>()
@@ -1147,6 +1153,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
             kind: ikind,
             plugin_id: "",
             plugin_params: Vec.new<plugrun.ParamSpec>(),
+            identity: "",
             is_source: true,
             keyed: false,
             has_auto: false,
@@ -1188,6 +1195,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
             kind: ins.kind,
             plugin_id: ins.plugin.clone(),
             plugin_params: slot_params,
+            identity: identities[i].clone(),
             is_source: is_src,
             keyed: ins.keyed,
             has_auto: device_has_automation(score, ins.id),
@@ -1537,23 +1545,33 @@ priv fn merge_automations(a: Vec<signal.Automation>, b: Vec<signal.Automation>) 
     out
 }
 
-priv fn query_shifted_events(mut es: schedule.EventSchedule, target: str, shift: u64, block_start: u64, n: u64, controls_only: bool) -> Result<Vec<signal.Automation>, str> {
+priv fn query_voice_controls(mut es: schedule.EventSchedule, target: str, shift: u64, block_start: u64, n: u64) -> Result<Vec<signal.Automation>, str> {
+    let out: Vec<signal.Automation> = Vec.new<signal.Automation>()
+    match es.query_instrument_shifted(target, shift, block_start, block_start + n) {
+        .Ok(rows) => {
+            for i in 0..rows.len() {
+                if is_voice_control(rows[i].parameter) {
+                    out.push(signal.Automation { offset: rows[i].offset, parameter: rows[i].parameter.clone(), value: rows[i].value })
+                }
+            }
+        },
+        .Err(e) => return .Err("SCHEDULE: ${e}"),
+    }
+    .Ok(out)
+}
+
+priv fn query_shifted_events(mut es: schedule.EventSchedule, target: str, shift: u64, block_start: u64, n: u64) -> Result<Vec<signal.Automation>, str> {
     let out: Vec<signal.Automation> = Vec.new<signal.Automation>()
     let qfrom = if block_start > shift { block_start - shift } else { 0u64 }
     let raw_end = block_start + n
     let quntil = if raw_end > shift { raw_end - shift } else { 0u64 }
     let base = qfrom + shift - block_start
     if quntil > qfrom {
-        let events = if controls_only {
-            es.query_instrument(target, qfrom, quntil)
-        } else {
-            es.query_device(target, qfrom, quntil)
-        }
-        match events {
+        match es.query_device(target, qfrom, quntil) {
             .Ok(rows) => {
                 for i in 0..rows.len() {
                     let off = rows[i].offset + base
-                    if off < n && (!controls_only || is_voice_control(rows[i].parameter)) {
+                    if off < n {
                         out.push(signal.Automation { offset: off, parameter: rows[i].parameter.clone(), value: rows[i].value })
                     }
                 }
@@ -1810,16 +1828,6 @@ priv fn tel_param_num(params: view std.json.Value, key: str, lo: f64, hi: f64, d
     }
 }
 
-priv fn tel_param_flag(params: view std.json.Value, key: str, def: bool) -> bool {
-    match params.get_view(key) {
-        .Some(v) => match v.as_bool() {
-            .Some(b) => b,
-            .None => def,
-        },
-        .None => def,
-    }
-}
-
 priv fn tel_db(v: f64) -> f64 { std.f64.pow(10.0, v / 20.0) }
 
 priv fn tel_coef(ms: f64, sr: f64) -> f64 {
@@ -1831,23 +1839,10 @@ priv fn tel_clamp(v: f64, lo: f64, hi: f64) -> f64 {
     if x > hi { hi } else { x }
 }
 
-priv fn gain_peak_range(block: signal.Block, params: view std.json.Value, from: u64, until: u64) -> f64 {
-    let trim_db = tel_param_num(params, "trimDb", -24.0, 24.0, 0.0) + tel_param_num(params, "fadeDb", -96.0, 0.0, 0.0)
-    let trim = tel_db(trim_db)
-    let width = tel_param_num(params, "width", 0.0, 2.0, 1.0)
-    let mono = tel_param_flag(params, "mono", false)
-    let inv_l = tel_param_flag(params, "invertL", false)
-    let inv_r = tel_param_flag(params, "invertR", false)
+priv fn peak_range(block: view signal.Block, from: u64, until: u64) -> f64 {
     let peak = 0.0
     for i in from..until {
-        let x = block.left[i].to_f64()
-        let y = block.right[i].to_f64()
-        let ox = if mono { (x + y) / 2.0 } else if width != 1.0 { let m = (x + y) / 2.0; let s = ((x - y) / 2.0) * width; m + s } else { x }
-        let oy = if mono { (x + y) / 2.0 } else if width != 1.0 { let m = (x + y) / 2.0; let s = ((x - y) / 2.0) * width; m - s } else { y }
-        let lx = if inv_l { -ox } else { ox } * trim
-        let ly = if inv_r { -oy } else { oy } * trim
-        let a = std.f64.max(std.f64.abs(lx), std.f64.abs(ly))
-        if a > peak { peak = a }
+        peak = std.f64.max(peak, std.f64.max(std.f64.abs(block.left[i].to_f64()), std.f64.abs(block.right[i].to_f64())))
     }
     peak
 }
@@ -2430,10 +2425,6 @@ priv fn process_slot_core(
         }
         return .Ok(())
     }
-    let gain_peak = 0.0
-    if meter_active && kind == "stock.gain" {
-        gain_peak = gain_peak_range(block, params, meter_from, meter_until)
-    }
     let outcome = rack.process_faulted_banked(mut dev, mut block, ctx, contain.enabled, bank)?
     if outcome.input is .Some(f) {
         handle_fault(mut contain, node_id, "input", f, mc.block_start)?
@@ -2449,7 +2440,7 @@ priv fn process_slot_core(
         let keys = keys_raw
         let vals = vals_raw
         if kind == "stock.gain" {
-            tel_set(mut keys, mut vals, "peak", gain_peak)
+            tel_set(mut keys, mut vals, "peak", peak_range(block, meter_from, meter_until))
         }
         tel_add_block(mut accs[acc_idx], keys, vals)
     }
@@ -2521,6 +2512,7 @@ priv struct Prepared {
     graph: std.json.Value,
     banks: Vec<sampler.Bank>,
     expanded: std.json.Value,
+    omit: str,
 }
 
 priv struct Job {
@@ -2593,26 +2585,20 @@ priv fn node_block(
     let note_ctx = signal.Context {}
     if node.has_notes {
         let upstream = node.upstream_frames
-        let qfrom = if block_start > upstream { block_start - upstream } else { 0u64 }
-        let raw_end = block_start + n
-        let quntil = if raw_end > upstream { raw_end - upstream } else { 0u64 }
-        let base = qfrom + upstream - block_start
-        if quntil > qfrom {
+        if block_start + n > upstream {
             let ns_opt = std.mem.replace<Option<schedule.NoteSchedule>>(mut node.notes, .None)
             let ns = match ns_opt {
                 .Some(x) => x,
                 .None => return .Err("renderer: notes state missing for ${node_id}"),
             }
-            let result = ns.attach(mut note_ctx, qfrom, quntil)
+            let result = ns.attach_shifted(mut note_ctx, upstream, block_start, block_start + n)
             node.notes = .Some(ns)
             if result is .Err(reason) { return .Err("SCHEDULE: $reason") }
-            for note in mut note_ctx.notes { note.offset += base }
-            for ctrl in mut note_ctx.controls { ctrl.offset += base }
         }
     }
     let mut_controls: Vec<signal.Automation> = Vec.new<signal.Automation>()
     if node.has_notes && node.has_controls && node.kind == "track" {
-        match query_shifted_events(mut events, node_id, node.upstream_frames, block_start, n, true) {
+        match query_voice_controls(mut events, node_id, node.upstream_frames, block_start, n) {
             .Ok(res) => {
                 mut_controls = res
             },
@@ -2634,7 +2620,7 @@ priv fn node_block(
         let offset_frames = node.slots[si].offset_frames
         let mut_dev_events: Vec<signal.Automation> = Vec.new<signal.Automation>()
         if has_auto {
-            match query_shifted_events(mut events, slot_id, offset_frames, block_start, n, false) {
+            match query_shifted_events(mut events, slot_id, offset_frames, block_start, n) {
                 .Ok(res) => {
                     mut_dev_events = res
                 },
@@ -2857,26 +2843,20 @@ priv fn node_block_plain(
     let note_ctx = signal.Context {}
     if node.has_notes {
         let upstream = node.upstream_frames
-        let qfrom = if block_start > upstream { block_start - upstream } else { 0u64 }
-        let raw_end = block_start + n
-        let quntil = if raw_end > upstream { raw_end - upstream } else { 0u64 }
-        let base = qfrom + upstream - block_start
-        if quntil > qfrom {
+        if block_start + n > upstream {
             let ns_opt = std.mem.replace<Option<schedule.NoteSchedule>>(mut node.notes, .None)
             let ns = match ns_opt {
                 .Some(x) => x,
                 .None => return .Err("renderer: notes state missing for ${node_id}"),
             }
-            let result = ns.attach(mut note_ctx, qfrom, quntil)
+            let result = ns.attach_shifted(mut note_ctx, upstream, block_start, block_start + n)
             node.notes = .Some(ns)
             if result is .Err(reason) { return .Err("SCHEDULE: $reason") }
-            for note in mut note_ctx.notes { note.offset += base }
-            for ctrl in mut note_ctx.controls { ctrl.offset += base }
         }
     }
     let mut_controls: Vec<signal.Automation> = Vec.new<signal.Automation>()
     if node.has_notes && node.has_controls && node.kind == "track" {
-        match query_shifted_events(mut events, node_id, node.upstream_frames, block_start, n, true) {
+        match query_voice_controls(mut events, node_id, node.upstream_frames, block_start, n) {
             .Ok(res) => {
                 mut_controls = res
             },
@@ -2899,7 +2879,7 @@ priv fn node_block_plain(
         let offset_frames = node.slots[si].offset_frames
         let mut_dev_events: Vec<signal.Automation> = Vec.new<signal.Automation>()
         if has_auto {
-            match query_shifted_events(mut events, slot_id, offset_frames, block_start, n, false) {
+            match query_shifted_events(mut events, slot_id, offset_frames, block_start, n) {
                 .Ok(res) => {
                     mut_dev_events = res
                 },
@@ -3528,6 +3508,7 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         .Err(e) => return .Err("MIX: ${e}"),
     }
     let mut_m = m
+    if !pl.omit.is_empty() { mixgraph.omit(mut mut_m, pl.omit)? }
     let windows: Vec<Window> = Vec.with_capacity<Window>(taps.len() + inserts.len())
     let aux_taps: Vec<AuxTap> = Vec.new<AuxTap>()
     for i in 0..taps.len() {
@@ -3770,6 +3751,7 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         graph: graph,
         banks: std.mem.replace<Vec<sampler.Bank>>(mut banks.held, []),
         expanded: expanded,
+        omit: pl.omit.clone(),
     })
 }
 
@@ -4050,6 +4032,7 @@ pub fn replay(mut capture: Capture, score_value: std.json.Value, plan: std.json.
     let pl = parse_plan(plan)?
     let rate = pl.rate
     let base = capture.ready.base
+    if pl.omit != capture.ready.omit { return .Ok(.None) }
     if pl.rate != base.rate || pl.from != base.plan_from || pl.until != base.plan_until || pl.frames != base.plan_frames { return .Ok(.None) }
     validate_score_devices(score_value)?
     let options = routing_options(rate, inputs)
@@ -4226,7 +4209,7 @@ priv fn cacheable_inserts(node: std.json.Value) -> bool {
     if !inserts.is_array() { return true }
     for i in 0..inserts.len() {
         let kind = get_str(inserts.at(i) ?? .Null, "type", "")
-        if kind != "dsl" && !kind.starts_with("stock.") { return false }
+        if kind != "dsl" && kind != "plugin" && !kind.starts_with("stock.") { return false }
     }
     true
 }
@@ -4267,13 +4250,14 @@ priv fn stem_keys(score_value: std.json.Value, ready: Prepared) -> Vec<str> {
     for ni in 0..ready.nodes.len() {
         let id = ready.nodes[ni].id.clone()
         let node = row(ready.graph, "nodes", id)
-        if !cacheable_inserts(node) { continue }
+        if !cacheable_inserts(node) || ready.nodes[ni].probes.len() > 0 { continue }
         let inputs: Vec<std.json.Value> = []
         let known = true
         if edges.is_array() {
             for i in 0..edges.len() {
                 let edge = edges.at(i) ?? .Null
                 if get_str(edge, "to", "") != id || !get_bool(edge, "active", false) { continue }
+                if get_str(edge, "from", "") == ready.omit && get_str(edge, "via", "") != "sidechain" { continue }
                 match outputs.lookup(get_str(edge, "from", "")) {
                     .Some(source) => {
                         inputs.push(edge)
@@ -4296,6 +4280,7 @@ priv fn stem_keys(score_value: std.json.Value, ready: Prepared) -> Vec<str> {
         parts.push(word(choke))
         parts.push(node_material(score_value, ready.expanded, node, id))
         parts.push(list(inputs))
+        for si in 0..ready.nodes[ni].slots.len() { parts.push(word(ready.nodes[ni].slots[si].identity)) }
         let stem = identity.hash(list(parts))
         if !ready.nodes[ni].det_src && ready.nodes[ni].kind != "master" { keys[ni] = stem.clone() }
         let after: Vec<std.json.Value> = []
