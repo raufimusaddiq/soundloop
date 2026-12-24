@@ -1121,6 +1121,112 @@ pub fn parse(source: str) -> Result<Instrument, str> {
     try { .Ok(parse_impl(source)?) } catch { Fail.Msg { text } => .Err(text) }
 }
 
+pub fn has_include(source: str) -> bool {
+    let text: str = strip_comments(source).lower()
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(hit) = std.text.find_sub_in(text, at, text.len(), "#include") else { return false }
+        let after: u64 = hit + 8
+        if after == text.len() || !is_ident_cont(text.byte(after)) { return true }
+        at = after
+    }
+    false
+}
+
+priv fn canonical_number(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let digits: str = ""
+    std.text.push_f64_sci(mut digits, x, 11)
+    let rounded: f64 = try { std.num.parse_f64(digits)? } catch { std.Malformed { .. } => x }
+    identity.canonical(std.json.Value.from_f64(rounded))
+}
+
+priv fn put_text(mut out: str, name: str, value: str) {
+    out.push(" ")
+    out.push(name)
+    out.push("=")
+    out.push(value)
+}
+
+priv fn put_int(mut out: str, name: str, value: u64) {
+    put_text(mut out, name, "${value}")
+}
+
+priv fn put_num(mut out: str, name: str, value: f64) {
+    put_text(mut out, name, canonical_number(value))
+}
+
+priv fn put_opt(mut out: str, name: str, value: Option<u64>) {
+    if value is .Some(v) { put_int(mut out, name, v) }
+}
+
+priv fn region_text(r: Region, sample: str) -> str {
+    let out: str = "<region>"
+    put_text(mut out, "sample", sample)
+    put_int(mut out, "lokey", r.lokey)
+    put_int(mut out, "hikey", r.hikey)
+    put_int(mut out, "pitch_keycenter", r.keycenter)
+    put_num(mut out, "pitch_keytrack", r.keytrack)
+    put_num(mut out, "tune", r.tune)
+    put_num(mut out, "transpose", r.transpose)
+    put_int(mut out, "lovel", r.lovel)
+    put_int(mut out, "hivel", r.hivel)
+    put_num(mut out, "amp_veltrack", r.amp_veltrack * 100.0)
+    put_num(mut out, "volume", r.volume_db)
+    put_num(mut out, "pan", r.pan)
+    put_opt(mut out, "xfin_lokey", r.xfin_lokey)
+    put_opt(mut out, "xfin_hikey", r.xfin_hikey)
+    put_opt(mut out, "xfout_lokey", r.xfout_lokey)
+    put_opt(mut out, "xfout_hikey", r.xfout_hikey)
+    put_opt(mut out, "xfin_lovel", r.xfin_lovel)
+    put_opt(mut out, "xfin_hivel", r.xfin_hivel)
+    put_opt(mut out, "xfout_lovel", r.xfout_lovel)
+    put_opt(mut out, "xfout_hivel", r.xfout_hivel)
+    put_text(mut out, "xf_keycurve", r.xf_curve.as_str())
+    put_text(mut out, "xf_velcurve", r.xf_curve.as_str())
+    put_int(mut out, "seq_length", r.seq_length)
+    put_int(mut out, "seq_position", r.seq_position)
+    if r.trigger is .Release { put_text(mut out, "trigger", "release") }
+    put_num(mut out, "rt_decay", r.rt_decay)
+    put_int(mut out, "group", r.group)
+    put_int(mut out, "off_by", r.off_by)
+    put_num(mut out, "off_time", r.off_time)
+    put_opt(mut out, "sw_lokey", r.sw_lokey)
+    put_opt(mut out, "sw_hikey", r.sw_hikey)
+    put_opt(mut out, "sw_last", r.sw_last)
+    put_opt(mut out, "sw_default", r.sw_default)
+    if r.sw_label is .Some(label) { put_text(mut out, "sw_label", label) }
+    put_int(mut out, "offset", r.offset)
+    put_opt(mut out, "end", r.end)
+    put_text(mut out, "loop_mode", r.loop_mode.as_str())
+    put_opt(mut out, "loop_start", r.loop_start)
+    put_opt(mut out, "loop_end", r.loop_end)
+    put_num(mut out, "ampeg_delay", r.ampeg.delay)
+    put_num(mut out, "ampeg_attack", r.ampeg.attack)
+    put_num(mut out, "ampeg_hold", r.ampeg.hold)
+    put_num(mut out, "ampeg_decay", r.ampeg.decay)
+    put_num(mut out, "ampeg_sustain", r.ampeg.sustain * 100.0)
+    put_num(mut out, "ampeg_release", r.ampeg.release)
+    if r.cutoff is .Some(cutoff) { put_num(mut out, "cutoff", cutoff) }
+    put_num(mut out, "resonance", r.resonance_db)
+    put_text(mut out, "fil_type", r.fil_type.as_str())
+    out
+}
+
+pub fn canonical_text(instrument: Instrument, references: std.Map<str, str>) -> Result<str, str> {
+    let out: str = ""
+    for i in 0..instrument.regions.len() {
+        let name: str = instrument.regions[i].sample.clone()
+        let .Some(reference) = references.lookup_str(name) else { return .Err("SFZ: internal sample mapping missing for ${std.json.encode(name)}") }
+        out.push(region_text(instrument.regions[i].clone(), reference))
+        out.push("\n")
+    }
+    match parse(out) {
+        .Ok(_) => .Ok(out),
+        .Err(reason) => .Err(reason),
+    }
+}
+
 pub struct SfzTrigger {
     pub sw_last: Option<u64>,
     regions: Vec<Region>,

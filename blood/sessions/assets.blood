@@ -41,6 +41,9 @@ priv fn import_media(home: str, args: std.json.Value, local: bool) -> Result<std
         }
     } else { field(args, "requestId") }
     let audio = field(args, "audio")
+    if local && std.text.lower(field(args, "path")).ends_with(".sfz") {
+        return import_sfz_file(home, session, base, request_id, original, field(args, "path"))
+    }
     let path = if local {
         try { std.sys.Fs.resolve(field(args, "path"))? } catch {
             std.sys.IoError { .. } => return .Err(errors.project("NOT_FOUND: Cannot resolve local media file", "")),
@@ -86,13 +89,20 @@ priv fn import_media(home: str, args: std.json.Value, local: bool) -> Result<std
 }
 
 priv fn save_asset(home: str, session: str, base: str, request_id: str, original: std.json.Value, meta: std.json.Value, digest: str, bytes: [u8]) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let payload = asset_payload(base, digest, meta)
+    let file: Vec<u8> = []
+    file.push_bytes(bytes)
+    let files: Vec<Vec<u8>> = []
+    files.push(file)
+    save_assets(home, session, base, request_id, original, asset_payload(base, digest, meta), move files)
+}
+
+priv fn save_assets(home: str, session: str, base: str, request_id: str, original: std.json.Value, payload: std.json.Value, move files: Vec<Vec<u8>>) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let candidate = match changes.apply(original, payload) {
         .Ok(next) => next,
         .Err(reason) => return .Err(errors.project(reason, "")),
     }
     transaction.validate(candidate)?
-    let revision = match store.commit_asset(home, session, base, request_id, payload, candidate, bytes) {
+    let revision = match store.commit_assets(home, session, base, request_id, payload, candidate, move files) {
         .Ok(id) => id,
         .Err(reason) => {
             let current = if reason.starts_with("STALE_REVISION:") || reason.starts_with("CONFLICT:") {

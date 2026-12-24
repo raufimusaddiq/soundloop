@@ -728,14 +728,11 @@ priv fn asset_referenced_by_any_revision(dir: str, hash: str) -> bool needs { st
     false
 }
 
-priv fn cleanup_new_asset(dir: str, asset_hash: Option<str>) needs { std.sys.Fs } {
-    match asset_hash {
-        .Some(hash) => {
-            if !asset_referenced_by_any_revision(dir, hash) {
-                remove_quiet(std.path.join(std.path.join(dir, "assets"), hash))
-            }
-        },
-        .None => {},
+priv fn cleanup_new_assets(dir: str, hashes: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..hashes.len() {
+        if !asset_referenced_by_any_revision(dir, hashes[i]) {
+            remove_quiet(std.path.join(std.path.join(dir, "assets"), hashes[i]))
+        }
     }
 }
 
@@ -1121,7 +1118,7 @@ pub fn restore(root: str, session: str, base: str, request_id: str, name: str) -
     let payload = std.json.object()
     payload.push("base", .Str { value: base.clone() })
     payload.push("snapshot", .Str { value: name.clone() })
-    commit_update(root, session, base, request_id, payload.finish(), .Restore { name: name.clone() }, .None)
+    commit_update(root, session, base, request_id, payload.finish(), .Restore { name: name.clone() }, [])
 }
 
 pub fn commit(
@@ -1132,7 +1129,7 @@ pub fn commit(
     payload: std.json.Value,
     next: std.json.Value,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, .None)
+    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, [])
 }
 
 pub fn commit_asset(
@@ -1144,10 +1141,29 @@ pub fn commit_asset(
     next: std.json.Value,
     data: [u8],
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let hash: str = identity.digest(data)
     let owned: Vec<u8> = Vec.new<u8>()
     owned.push_bytes(data)
-    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, .Some(AssetPublish { hash: hash, data: owned }))
+    let files: Vec<Vec<u8>> = []
+    files.push(owned)
+    commit_assets(root, session, base, request_id, payload, next, move files)
+}
+
+pub fn commit_assets(
+    root: str,
+    session: str,
+    base: str,
+    request_id: str,
+    payload: std.json.Value,
+    next: std.json.Value,
+    move files: Vec<Vec<u8>>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let assets: Vec<AssetPublish> = []
+    while files.len() > 0 {
+        let .Some(data) = std.Vec.try_remove(mut files, 0) else { break }
+        let hash: str = identity.digest(data.view_of())
+        assets.push(AssetPublish { hash, data })
+    }
+    commit_update(root, session, base, request_id, payload, .Edit { score: next.clone() }, assets)
 }
 
 priv fn commit_update(
@@ -1157,7 +1173,7 @@ priv fn commit_update(
     request_id: str,
     payload: std.json.Value,
     move update: Update,
-    asset: Option<AssetPublish>,
+    assets: Vec<AssetPublish>,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if request_id.trim().len == 0u64 { return .Err("BAD_REQUEST_ID: requestId must be non-empty") }
     let dir: str = existing_session_dir(root, session)?
@@ -1192,16 +1208,20 @@ priv fn commit_update(
     if !next.is_object() { return .Err("ERROR: score must be a JSON object") }
     let canonical_next: str = identity.canonical(next)
     let canonical_current: str = identity.canonical(current)
-    let created_asset: Option<str> = .None
-    match asset {
-        .Some(a) => {
-            if !contains_exact_hash(next, a.hash) {
-                return .Err("BAD_ASSET: next score does not reference asset ${a.hash}")
-            };
-            let created: bool = publish_asset(dir, a.hash.clone(), a.data.view_of())?
-            if created { created_asset = .Some(a.hash.clone()) }
-        },
-        .None => {},
+    for i in 0..assets.len() {
+        if !contains_exact_hash(next, assets[i].hash) {
+            return .Err("BAD_ASSET: next score does not reference asset ${assets[i].hash}")
+        }
+    }
+    let created_assets: Vec<str> = []
+    for i in 0..assets.len() {
+        match publish_asset(dir, assets[i].hash.clone(), assets[i].data.view_of()) {
+            .Ok(created) => if created { created_assets.push(assets[i].hash.clone()) },
+            .Err(reason) => {
+                cleanup_new_assets(dir, created_assets)
+                return .Err(reason)
+            },
+        }
     }
     if canonical_next == canonical_current {
         req_set(mut m.req_keys, mut m.req_hashes, mut m.req_revs, request_id, hash, base)
@@ -1209,7 +1229,7 @@ priv fn commit_update(
         match save_manifest(dir, m) {
             .Ok(()) => return .Ok(base.clone()),
             .Err(e) => {
-                cleanup_new_asset(dir, created_asset)
+                cleanup_new_assets(dir, created_assets)
                 return .Err(e)
             },
         }
@@ -1217,14 +1237,14 @@ priv fn commit_update(
     let objects_dir: str = match ensure_child_dir(dir, "objects", "objects directory") {
         .Ok(v) => v,
         .Err(e) => {
-            cleanup_new_asset(dir, created_asset)
+            cleanup_new_assets(dir, created_assets)
             return .Err(e)
         },
     }
     let revisions_dir: str = match ensure_child_dir(dir, "revisions", "revisions directory") {
         .Ok(v) => v,
         .Err(e) => {
-            cleanup_new_asset(dir, created_asset)
+            cleanup_new_assets(dir, created_assets)
             return .Err(e)
         },
     }
@@ -1240,7 +1260,7 @@ priv fn commit_update(
             return .Err(io_msg("IO_ERROR: could not write object", kind))
         },
         .Err(e) => {
-            cleanup_new_asset(dir, created_asset)
+            cleanup_new_assets(dir, created_assets)
             return .Err(e.clone())
         },
     }
@@ -1252,7 +1272,7 @@ priv fn commit_update(
         },
         .Err(e) => {
             if obj_created { remove_quiet(obj_path) }
-            cleanup_new_asset(dir, created_asset)
+            cleanup_new_assets(dir, created_assets)
             return .Err(e.clone())
         },
     };
@@ -1265,7 +1285,7 @@ priv fn commit_update(
             if !manifest_needs_revision(dir, revision) {
                 if rev_created { remove_quiet(rev_path) }
                 if obj_created { remove_quiet(obj_path) }
-                cleanup_new_asset(dir, created_asset)
+                cleanup_new_assets(dir, created_assets)
             }
             .Err(e.clone())
         },
