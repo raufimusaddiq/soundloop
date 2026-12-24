@@ -33,7 +33,7 @@ priv fn write_canonical(v: std.json.Value, mut out: std.bytes.Bytes) {
     match v {
         .Null => out.push_str("null"),
         .Bool { value } => out.push_str(if value { "true" } else { "false" }),
-        .Number { value } => out.push_str(format_number(value.text)),
+        .Number { value } => write_number(value.text, mut out),
         .Str { value } => write_string(value, mut out),
         .List { items } => {
             out.push_byte('[')
@@ -47,6 +47,21 @@ priv fn write_canonical(v: std.json.Value, mut out: std.bytes.Bytes) {
         .Object { keys, values } => {
             out.push_byte('{')
             let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let sorted = for i in 1..n {
+                if !key_less(keys.get(i - 1), keys.get(i)) { break false }
+            } else {
+                true
+            }
+            if sorted {
+                for i in 0..n {
+                    if i > 0 { out.push_byte(',') }
+                    write_string(keys.get(i), mut out)
+                    out.push_byte(':')
+                    write_canonical(values.get(i), mut out)
+                }
+                out.push_byte('}')
+                return
+            }
             let last: Map<str, u64> = Map.new<str, u64>()
             for i in 0..n {
                 last.insert(keys.get(i).clone(), i)
@@ -192,6 +207,35 @@ priv fn layout_shortest(s: str) -> str {
     out.to_str() ?? "null"
 }
 
+priv fn plain_bytes(s: str) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) >= 0xeeu8 { return false }
+    }
+    true
+}
+
+priv fn short_integer(text: str) -> bool {
+    let n: u64 = text.len
+    if n == 0 || n > 16 { return false }
+    let start: u64 = if text.byte(0) == '-' { 1 } else { 0 }
+    let digits: u64 = n - start
+    if digits == 0 || digits > 15 { return false }
+    if text.byte(start) == '0' && (digits > 1 || start == 1) { return false }
+    for i in start..n {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn write_number(text: str, mut out: std.bytes.Bytes) {
+    if short_integer(text) {
+        out.push_str(text)
+    } else {
+        out.push_str(format_number(text))
+    }
+}
+
 priv fn key_less(a: str, b: str) -> bool {
     let ia: Option<u64> = raw_array_index_key(a)
     let ib: Option<u64> = raw_array_index_key(b)
@@ -202,6 +246,7 @@ priv fn key_less(a: str, b: str) -> bool {
         },
         .None => if ib is .Some(_) { return false },
     }
+    if plain_bytes(a) && plain_bytes(b) { return a < b }
     let ua: Vec<u16> = utf16_units(a)
     let ub: Vec<u16> = utf16_units(b)
     let n: u64 = std.num.min<u64>(ua.len(), ub.len())

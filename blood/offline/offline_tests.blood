@@ -83,3 +83,43 @@ test "native-offline-parallel-bounce-publishes-the-same-bytes" {
     }
     }
 }
+
+test "native-offline-empty-window-without-history-matches-a-full-render" {
+    provide { std.sys.SystemFs, plugrun.Unavailable } {
+        let rows = std.json.Value.parse(std.sys.Fs.read_text("../fixtures/blood/render.json")?)?.get("rows")?
+        let row = rows.at(5)?
+        let score = row.get("score")?
+        let plan = row.get("plan")?
+        verify.compare<u64, str>(
+            .{ name: "window", seed: 17u64, trials: 8u64 },
+            |mut t: std.Tape| -> u64 { t.uint_span(0, 4000) },
+            |at: u64| -> str { window_audio(score, window(empty_plan(plan, at))) },
+            |at: u64| -> str { window_audio(score, empty_plan(plan, at)) },
+        )
+    }
+}
+
+priv fn empty_plan(plan: std.json.Value, at: u64) -> std.json.Value {
+    let out = std.json.object()
+    if plan is .Object { keys, values } {
+        let held: [std.json.Value] = std.buf.view_of(values)
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "fromFrame" || key == "untilFrame" {
+                out.push(key, std.json.Value.from_u64(at))
+            } else if key == "frames" {
+                out.push(key, std.json.Value.from_u64(0))
+            } else if key != "blockCount" && key != "historyBlocks" {
+                out.push(key, held[i].clone())
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn window_audio(score: std.json.Value, plan: std.json.Value) -> str needs { plugrun.Plugins } {
+    match renderer.render(score, plan, renderinputs.empty()) {
+        .Ok(audio) => std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(audio.channels)).view_of())),
+        .Err(reason) => reason,
+    }
+}

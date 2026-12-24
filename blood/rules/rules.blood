@@ -69,6 +69,15 @@ pub fn jget(v: std.json.Value, key: str) -> std.json.Value {
     }
 }
 
+priv const NIL: std.json.Value = .Null
+
+priv fn jv(v: std.json.Value, name: str, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match v.get_view(name) {
+        .Some(x) => x,
+        .None => nil,
+    }
+}
+
 pub fn jhas(v: std.json.Value, key: str) -> bool {
     match v {
         .Object { .. } => !((v.get(key) ?? .Null) is .Null),
@@ -185,12 +194,12 @@ pub fn book() -> Result<std.json.Value, str> {
 }
 
 priv fn find_rule(book_value: std.json.Value, id: str) -> Option<std.json.Value> {
-    let rows: std.json.Value = jget(book_value, "rules")
+    let rows: view std.json.Value = jv(book_value, "rules", NIL)
     match rows {
         .List { items } => {
             for i in 0..items.len() {
                 let row: std.json.Value = items.get(i).clone()
-                if (jget(row, "id").as_str() ?? "") == id {
+                if (jv(row, "id", NIL).as_str() ?? "") == id {
                     return .Some(row)
                 }
             }
@@ -219,12 +228,12 @@ priv fn judge_rule(book_value: std.json.Value, id: str, value: Option<f64>, null
         .Some(r) => r,
         .None => return .Err("UNKNOWN_RULE: unknown rule ${id}"),
     }
-    let base_has: bool = match jget(rule, "threshold") {
+    let base_has: bool = match jv(rule, "threshold", NIL) {
         .Number { .. } => true,
         _ => false,
     }
-    let base_thr: f64 = if base_has { jnum(jget(rule, "threshold")) } else { std.f64.NEG_INFINITY }
-    let comparison: str = jtext(jget(rule, "comparison"))
+    let base_thr: f64 = if base_has { jnum(jv(rule, "threshold", NIL)) } else { std.f64.NEG_INFINITY }
+    let comparison: str = jtext(jv(rule, "comparison", NIL))
     let custom_applied: bool = false
     let threshold: f64 = base_thr
     match custom {
@@ -247,7 +256,7 @@ priv fn judge_rule(book_value: std.json.Value, id: str, value: Option<f64>, null
     }
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("rule", json_str(id))
-    o.push("metric", json_str(jtext(jget(rule, "metric"))))
+    o.push("metric", json_str(jtext(jv(rule, "metric", NIL))))
     match normalized {
         .Some(v) => {
             let rounded: f64 = js_round(v * 1000.0) / 1000.0
@@ -268,10 +277,10 @@ priv fn judge_rule(book_value: std.json.Value, id: str, value: Option<f64>, null
         o.push("threshold", .Null)
         o.push("condition", json_str("no measurable signal"))
     }
-    o.push("unit", json_str(jtext(jget(rule, "unit"))))
+    o.push("unit", json_str(jtext(jv(rule, "unit", NIL))))
     o.push("status", json_str(status))
-    o.push("reason", json_str(jtext(jget(rule, "reason"))))
-    o.push("check", json_str(jtext(jget(rule, "check"))))
+    o.push("reason", json_str(jtext(jv(rule, "reason", NIL))))
+    o.push("check", json_str(jtext(jv(rule, "check", NIL))))
     if custom_applied {
         o.push("note", json_str("caller threshold ${js_number_text(threshold)} replaces default ${js_number_text(base_thr)}"))
     }
@@ -289,7 +298,7 @@ pub fn judge(rule_id: str, value: std.json.Value, null_triggers: bool, threshold
 }
 
 priv fn status_is(evidence: std.json.Value, status: str) -> bool {
-    match jget(evidence, "status") {
+    match jv(evidence, "status", NIL) {
         .Str { value } => value == status,
         _ => false,
     }
@@ -311,19 +320,19 @@ pub fn all_warn(evidence: std.json.Value) -> str {
 }
 
 pub fn warning_text(e: std.json.Value) -> str {
-    let reason: str = jtext(jget(e, "reason"))
-    let metric: str = jtext(jget(e, "metric"))
-    let unit: str = jtext(jget(e, "unit"))
-    let comparison: str = jtext(jget(e, "comparison"))
+    let reason: str = jtext(jv(e, "reason", NIL))
+    let metric: str = jtext(jv(e, "metric", NIL))
+    let unit: str = jtext(jv(e, "unit", NIL))
+    let comparison: str = jtext(jv(e, "comparison", NIL))
     let shown: str = "unmeasurable"
-    match jget(e, "value") {
-        .Number { .. } => shown = "${js_number_text(jnum(jget(e, "value")))} ${unit}",
+    match jv(e, "value", NIL) {
+        .Number { .. } => shown = "${js_number_text(jnum(jv(e, "value", NIL)))} ${unit}",
         _ => shown = "unmeasurable",
     }
     let limit: str = ""
-    match jget(e, "threshold") {
+    match jv(e, "threshold", NIL) {
         .Number { .. } => {
-            limit = "; rule ${metric} ${comparison} ${js_number_text(jnum(jget(e, "threshold")))}"
+            limit = "; rule ${metric} ${comparison} ${js_number_text(jnum(jv(e, "threshold", NIL)))}"
         },
         _ => limit = "",
     }
@@ -336,8 +345,8 @@ pub fn warning_text(e: std.json.Value) -> str {
 pub fn disclose(rules_value: std.json.Value) -> std.json.Value {
     match rules_value {
         .List { .. } => rules_value.clone(),
-        .Object { .. } => match jget(rules_value, "rules") {
-            .List { .. } => jget(rules_value, "rules"),
+        .Object { .. } => match jv(rules_value, "rules", NIL) {
+            .List { .. } => jv(rules_value, "rules", NIL).to_owned(),
             _ => rules_value.clone(),
         },
         _ => rules_value.clone(),
@@ -354,7 +363,7 @@ pub fn rubric(args: std.json.Value) -> Result<std.json.Value, str> {
     if !tool_present {
         return .Ok(b)
     }
-    let tool: str = match jget(effective, "tool") {
+    let tool: str = match jv(effective, "tool", NIL) {
         .Str { value } => value.clone(),
         _ => return .Err("INVALID_ARGUMENT: Invalid argument tool"),
     }
@@ -362,9 +371,9 @@ pub fn rubric(args: std.json.Value) -> Result<std.json.Value, str> {
         .Some(filtered) => {
             let o: std.json.ObjectBuilder = std.json.object()
             o.push("rules", filtered)
-            o.push("intents", jget(b, "intents"))
-            o.push("comparisons", jget(b, "comparisons"))
-            o.push("advisory", jget(b, "advisory"))
+            o.push("intents", jv(b, "intents", NIL))
+            o.push("comparisons", jv(b, "comparisons", NIL))
+            o.push("advisory", jv(b, "advisory", NIL))
             .Ok(o.finish())
         },
         .None => .Err("UNKNOWN_RULE_TOOL: No rules for tool ${tool}"),
@@ -376,7 +385,7 @@ pub fn rules_rubric(args: std.json.Value) -> Result<std.json.Value, str> {
 }
 
 priv fn rule_has_tool(rule: std.json.Value, tool: str) -> bool {
-    match jget(rule, "tools") {
+    match jv(rule, "tools", NIL) {
         .List { items } => {
             for i in 0..items.len() {
                 if (items.get(i).clone().as_str() ?? "") == tool { return true }
@@ -389,7 +398,7 @@ priv fn rule_has_tool(rule: std.json.Value, tool: str) -> bool {
 
 pub fn find_tool_rules(book_value: std.json.Value, tool: str) -> Option<std.json.Value> {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    match jget(book_value, "rules") {
+    match jv(book_value, "rules", NIL) {
         .List { items } => {
             for i in 0..items.len() {
                 let r: std.json.Value = items.get(i).clone()
@@ -433,14 +442,14 @@ pub fn parse_section_intents(value: std.json.Value) -> Result<std.json.Value, st
     match value {
         .List { items } => {
             for i in 0..items.len() {
-                let row: std.json.Value = items.get(i).clone()
-                let bar_v: std.json.Value = match row {
-                    .Object { .. } => jget(row, "bar"),
-                    _ => .Null,
+                let row: view std.json.Value = items[i]
+                let bar_v: view std.json.Value = match row {
+                    .Object { .. } => jv(row, "bar", NIL),
+                    _ => NIL,
                 }
-                let intent_v: std.json.Value = match row {
-                    .Object { .. } => jget(row, "intent"),
-                    _ => .Null,
+                let intent_v: view std.json.Value = match row {
+                    .Object { .. } => jv(row, "intent", NIL),
+                    _ => NIL,
                 }
                 let bar: Option<i64> = parse_bar_key(bar_v)
                 let bar_num: i64 = match bar {
@@ -590,8 +599,8 @@ pub fn normalize_section_bars(value: std.json.Value, total_bars: i64) -> Result<
                         .Some(x) => if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= 1.0 && x <= 9007199254740991.0 { .Some(x.to_i64()) } else { .None },
                         .None => .None,
                     },
-                    .Object { .. } => match jget(raw, "bar") {
-                        .Number { .. } => match jget(raw, "bar").as_f64() {
+                    .Object { .. } => match jv(raw, "bar", NIL) {
+                        .Number { .. } => match jv(raw, "bar", NIL).as_f64() {
                             .Some(x) => if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= 1.0 && x <= 9007199254740991.0 { .Some(x.to_i64()) } else { .None },
                             .None => .None,
                         },
@@ -607,7 +616,7 @@ pub fn normalize_section_bars(value: std.json.Value, total_bars: i64) -> Result<
                     return .Err("sectionBars must start at 1 and increase through bar ${total_bars} (max 1024 starts)")
                 }
                 let role: Option<str> = match raw {
-                    .Object { .. } => match jget(raw, "role") {
+                    .Object { .. } => match jv(raw, "role", NIL) {
                         .Str { value } => .Some(value.clone()),
                         _ => .None,
                     },
@@ -660,7 +669,7 @@ pub fn is_peak_role(role: str) -> bool {
 }
 
 pub fn intent_lookup(opts: std.json.Value, bar: i64) -> Option<str> {
-    let intents: std.json.Value = jget(opts, "intents")
+    let intents: view std.json.Value = jv(opts, "intents", NIL)
     match intents {
         .Object { keys, values } => {
             let key: str = ""
@@ -676,8 +685,8 @@ pub fn intent_lookup(opts: std.json.Value, bar: i64) -> Option<str> {
         .List { items } => {
             for i in 0..items.len() {
                 let row: std.json.Value = items.get(i).clone()
-                if jint(jget(row, "bar")) == bar {
-                    return .Some((jget(row, "intent").as_str() ?? "").clone())
+                if jint(jv(row, "bar", NIL)) == bar {
+                    return .Some((jv(row, "intent", NIL).as_str() ?? "").clone())
                 }
             }
             .None
@@ -687,11 +696,11 @@ pub fn intent_lookup(opts: std.json.Value, bar: i64) -> Option<str> {
 }
 
 pub fn section_expectation(section: std.json.Value, prev: std.json.Value, opts: std.json.Value) -> std.json.Value {
-    let bar: Option<i64> = match jget(section, "fromBar") {
-        .Number { .. } => .Some(jint(jget(section, "fromBar"))),
+    let bar: Option<i64> = match jv(section, "fromBar", NIL) {
+        .Number { .. } => .Some(jint(jv(section, "fromBar", NIL))),
         _ => .None,
     }
-    let role: str = jtext(jget(section, "role"))
+    let role: str = jtext(jv(section, "role", NIL))
     let mut_intent: Option<str> = .None
     match bar {
         .Some(b) => mut_intent = intent_lookup(opts, b),
@@ -720,13 +729,13 @@ pub fn section_expectation(section: std.json.Value, prev: std.json.Value, opts: 
         .None => {}
     }
     if !decided {
-        let lift_opt: Option<bool> = match jget(section, "expectLift") {
+        let lift_opt: Option<bool> = match jv(section, "expectLift", NIL) {
             .Bool { value } => .Some(value),
             _ => {
                 match bar {
                     .Some(b) => {
-                        let no_lift: bool = list_has_int(jget(opts, "noLiftBars"), b)
-                        let lift: bool = list_has_int(jget(opts, "liftBars"), b)
+                        let no_lift: bool = list_has_int(jv(opts, "noLiftBars", NIL), b)
+                        let lift: bool = list_has_int(jv(opts, "liftBars", NIL), b)
                         if no_lift { .Some(false) } else if lift { .Some(true) } else { .None }
                     },
                     .None => .None,
@@ -749,8 +758,8 @@ pub fn section_expectation(section: std.json.Value, prev: std.json.Value, opts: 
         }
     }
     if !decided {
-        let cur: Option<f64> = joptnum(jget(section, "energyTarget"))
-        let prev_v: Option<f64> = joptnum(jget(prev, "energyTarget"))
+        let cur: Option<f64> = joptnum(jv(section, "energyTarget", NIL))
+        let prev_v: Option<f64> = joptnum(jv(prev, "energyTarget", NIL))
         match (cur, prev_v) {
             (.Some(a), .Some(b)) => {
                 if a != b {
@@ -794,12 +803,12 @@ priv fn list_has_int(v: std.json.Value, n: i64) -> bool {
 
 pub fn section_at_bar(score: std.json.Value, bar: i64) -> std.json.Value {
     let found: std.json.Value = .Null
-    let sections: std.json.Value = jget(score, "sections")
+    let sections: view std.json.Value = jv(score, "sections", NIL)
     match sections {
         .List { items } => {
             for i in 0..items.len() {
                 let s: std.json.Value = items.get(i).clone()
-                if jint(jget(s, "startBar")) > bar { break }
+                if jint(jv(s, "startBar", NIL)) > bar { break }
                 found = s
             }
         },
@@ -818,24 +827,24 @@ pub fn is_quiet_section(score: std.json.Value, bar: i64, role: Option<str>) -> b
         if role is .None { return false }
         return is_quiet_role(given_role)
     }
-    if jhas(sec, "expectLift") && jget(sec, "expectLift") is .Bool { return !jbool(jget(sec, "expectLift")) }
+    if jhas(sec, "expectLift") && jv(sec, "expectLift", NIL) is .Bool { return !jbool(jv(sec, "expectLift", NIL)) }
     let prev: std.json.Value = .Null
-    match jget(score, "sections") {
+    match jv(score, "sections", NIL) {
         .List { items } => {
-            let start: i64 = jint(jget(sec, "startBar"))
+            let start: i64 = jint(jv(sec, "startBar", NIL))
             for i in 0..items.len() {
                 let s: std.json.Value = items.get(i).clone()
-                if jint(jget(s, "startBar")) < start { prev = s }
+                if jint(jv(s, "startBar", NIL)) < start { prev = s }
             }
         },
         _ => {}
     }
-    let cur_e: Option<f64> = joptnum(jget(sec, "energyTarget"))
-    let prev_e: Option<f64> = joptnum(jget(prev, "energyTarget"))
+    let cur_e: Option<f64> = joptnum(jv(sec, "energyTarget", NIL))
+    let prev_e: Option<f64> = joptnum(jv(prev, "energyTarget", NIL))
     match (cur_e, prev_e) {
         (.Some(a), .Some(b)) => if a != b { return a < b },
         _ => {}
     }
     if role is .Some { return is_quiet_role(given_role) }
-    is_quiet_role(jtext(jget(sec, "role")))
+    is_quiet_role(jtext(jv(sec, "role", NIL)))
 }

@@ -26,8 +26,8 @@ pub fn create(home: str, session: str, value: std.json.Value) -> Result<str, std
     checked(store.create(home, session, pinned))
 }
 
-priv fn commit(home: str, args: std.json.Value, payload: std.json.Value, candidate: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    validate(candidate)?
+priv fn commit(home: str, args: std.json.Value, payload: std.json.Value, candidate: std.json.Value, mut memo: dspcheck.Memo) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    guardmix.validate_memo(candidate, mut memo)?
     checked(inventory.check_pins(home, candidate))?
     let session = text(args, "session")
     let base = text(args, "base")
@@ -59,11 +59,16 @@ priv fn validate_request(args: std.json.Value) -> Result<(), std.json.Value> {
 }
 
 pub fn edit(home: str, args: std.json.Value) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let memo = dspcheck.Memo.new()
+    edit_memo(home, args, mut memo)
+}
+
+pub fn edit_memo(home: str, args: std.json.Value, mut memo: dspcheck.Memo) -> Result<str, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     validate_request(args)?
     let before = checked(store.read(home, text(args, "session"), text(args, "base")))?
     let changeset = checked(binder.pin_edit(args))?
     let next = checked(changes.apply(before, changeset))?
-    commit(home, args, binder.request_payload(args), next)
+    commit(home, args, binder.request_payload(args), next, mut memo)
 }
 
 pub fn stale_base(home: str, session: str, base: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {

@@ -3,7 +3,7 @@ namespace dspcheck
 priv fn const_num(node: std.json.Value, what: str) -> f64 fails { DslError } {
     let t = jtype(node)
     if t == "Literal" {
-        let val = (node.get_view("value") ?? std.json.Value.Null)
+        let val = jf(node, "value", NIL)
         match val {
             .Number { .. } => {
                 let n = jnum(val)
@@ -16,18 +16,18 @@ priv fn const_num(node: std.json.Value, what: str) -> f64 fails { DslError } {
         }
     }
     if t == "UnaryExpression" {
-        let op = jstr((node.get_view("operator") ?? std.json.Value.Null))
+        let op = jstr(jf(node, "operator", NIL))
         if op == "-" || op == "+" {
-            let a = const_num((node.get_view("argument") ?? std.json.Value.Null), what)?
+            let a = const_num(jf(node, "argument", NIL), what)?
             if op == "-" { return -a }
             return a
         }
     }
     if t == "BinaryExpression" {
-        let op = jstr((node.get_view("operator") ?? std.json.Value.Null))
+        let op = jstr(jf(node, "operator", NIL))
         if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "**" {
-            let a = const_num((node.get_view("left") ?? std.json.Value.Null), what)?
-            let b = const_num((node.get_view("right") ?? std.json.Value.Null), what)?
+            let a = const_num(jf(node, "left", NIL), what)?
+            let b = const_num(jf(node, "right", NIL), what)?
             if op == "+" { return a + b }
             if op == "-" { return a - b }
             if op == "*" { return a * b }
@@ -37,11 +37,11 @@ priv fn const_num(node: std.json.Value, what: str) -> f64 fails { DslError } {
         }
     }
     if t == "MemberExpression" {
-        let computed = jbool((node.get_view("computed") ?? std.json.Value.Null))
-        let obj = (node.get_view("object") ?? std.json.Value.Null)
-        let prop = (node.get_view("property") ?? std.json.Value.Null)
-        if !computed && jtype(obj) == "Identifier" && jstr((obj.get_view("name") ?? std.json.Value.Null)) == "Math" && jtype(prop) == "Identifier" {
-            let pn = jstr((prop.get_view("name") ?? std.json.Value.Null))
+        let computed = jbool(jf(node, "computed", NIL))
+        let obj = jf(node, "object", NIL)
+        let prop = jf(node, "property", NIL)
+        if !computed && jtype(obj) == "Identifier" && jstr(jf(obj, "name", NIL)) == "Math" && jtype(prop) == "Identifier" {
+            let pn = jstr(jf(prop, "name", NIL))
             if pn == "PI" { return std.f64.PI }
             if pn == "E" { return std.f64.E }
         }
@@ -64,57 +64,57 @@ priv fn is_safe_int(x: f64) -> bool {
 }
 
 priv fn same_var(node: std.json.Value, name: str) -> bool {
-    jtype(node) == "Identifier" && jstr((node.get_view("name") ?? std.json.Value.Null)) == name
+    jtype(node) == "Identifier" && jstr(jf(node, "name", NIL)) == name
 }
 
 priv fn normalize_loop(node: std.json.Value) -> LoopInfo fails { DslError } {
-    let init = (node.get_view("init") ?? std.json.Value.Null)
+    let init = jf(node, "init", NIL)
     let decl: std.json.Value = std.json.Value.Null
     let has_decl: bool = false
     if jtype(init) == "VariableDeclaration" {
-        let decls = jlist((init.get_view("declarations") ?? std.json.Value.Null))
+        let decls = jlist(jf(init, "declarations", NIL))
         if decls.len() == 1 {
             decl = decls[0].to_owned()
             has_decl = true
         }
     }
-    if !has_decl || jtype((decl.get_view("id") ?? std.json.Value.Null)) != "Identifier" || jtype((decl.get_view("init") ?? std.json.Value.Null)) == "" {
+    if !has_decl || jtype(jf(decl, "id", NIL)) != "Identifier" || jtype(jf(decl, "init", NIL)) == "" {
         fail err_at(node, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64", "loop counter must be a let identifier with a constant integer initializer")
     }
-    if jstr((init.get_view("kind") ?? std.json.Value.Null)) != "let" {
+    if jstr(jf(init, "kind", NIL)) != "let" {
         fail err_at(init, "for loop counter must be declared with let", "")
     }
-    let name = jstr(((decl.get_view("id") ?? std.json.Value.Null).get_view("name") ?? std.json.Value.Null))
-    let start = const_num((decl.get_view("init") ?? std.json.Value.Null), "for loop start")?
+    let name = jstr(jf(jf(decl, "id", NIL), "name", NIL))
+    let start = const_num(jf(decl, "init", NIL), "for loop start")?
     if !is_safe_int(start) {
-        fail err_at((decl.get_view("init") ?? std.json.Value.Null), "for loop start must be an integer", "")
+        fail err_at(jf(decl, "init", NIL), "for loop start must be an integer", "")
     }
-    let test_node = (node.get_view("test") ?? std.json.Value.Null)
-    let top = jstr((test_node.get_view("operator") ?? std.json.Value.Null))
-    if jtype(test_node) != "BinaryExpression" || (top != "<" && top != "<=") || jtype((test_node.get_view("left") ?? std.json.Value.Null)) != "Identifier" || jstr(((test_node.get_view("left") ?? std.json.Value.Null).get_view("name") ?? std.json.Value.Null)) != name {
+    let test_node = jf(node, "test", NIL)
+    let top = jstr(jf(test_node, "operator", NIL))
+    if jtype(test_node) != "BinaryExpression" || (top != "<" && top != "<=") || jtype(jf(test_node, "left", NIL)) != "Identifier" || jstr(jf(jf(test_node, "left", NIL), "name", NIL)) != name {
         fail err_at(test_node, "for loops must use the fixed form for (let i = 0; i < N; i++) with N <= 64", "use for (let i = start; i < end; i++) (or ++i, i += 1, i = i + 1) with constant integer bounds")
     }
-    let bound = const_num((test_node.get_view("right") ?? std.json.Value.Null), "for loop bound")?
+    let bound = const_num(jf(test_node, "right", NIL), "for loop bound")?
     if !is_safe_int(bound) {
-        fail err_at((test_node.get_view("right") ?? std.json.Value.Null), "for loop bound must be a compile-time constant integer", "")
+        fail err_at(jf(test_node, "right", NIL), "for loop bound must be a compile-time constant integer", "")
     }
     let end: f64 = if top == "<" { bound } else { bound + 1.0 }
     if !is_safe_int(end) {
-        fail err_at((test_node.get_view("right") ?? std.json.Value.Null), "for loop bound overflows the safe integer range", "")
+        fail err_at(jf(test_node, "right", NIL), "for loop bound overflows the safe integer range", "")
     }
-    let upd = (node.get_view("update") ?? std.json.Value.Null)
+    let upd = jf(node, "update", NIL)
     let upd_ok: bool = false
     let bad_step: bool = false
-    if jtype(upd) == "UpdateExpression" && jstr((upd.get_view("operator") ?? std.json.Value.Null)) == "++" && same_var((upd.get_view("argument") ?? std.json.Value.Null), name) {
+    if jtype(upd) == "UpdateExpression" && jstr(jf(upd, "operator", NIL)) == "++" && same_var(jf(upd, "argument", NIL), name) {
         upd_ok = true
-    } else if jtype(upd) == "AssignmentExpression" && same_var((upd.get_view("left") ?? std.json.Value.Null), name) {
-        let uop = jstr((upd.get_view("operator") ?? std.json.Value.Null))
+    } else if jtype(upd) == "AssignmentExpression" && same_var(jf(upd, "left", NIL), name) {
+        let uop = jstr(jf(upd, "operator", NIL))
         if uop == "+=" {
-            if const_num((upd.get_view("right") ?? std.json.Value.Null), "for loop step")? == 1.0 { upd_ok = true } else { bad_step = true }
-        } else if uop == "=" && jtype((upd.get_view("right") ?? std.json.Value.Null)) == "BinaryExpression" && jstr(((upd.get_view("right") ?? std.json.Value.Null).get_view("operator") ?? std.json.Value.Null)) == "+" {
-            let r = (upd.get_view("right") ?? std.json.Value.Null)
-            let rl = (r.get_view("left") ?? std.json.Value.Null)
-            let rr = (r.get_view("right") ?? std.json.Value.Null)
+            if const_num(jf(upd, "right", NIL), "for loop step")? == 1.0 { upd_ok = true } else { bad_step = true }
+        } else if uop == "=" && jtype(jf(upd, "right", NIL)) == "BinaryExpression" && jstr(jf(jf(upd, "right", NIL), "operator", NIL)) == "+" {
+            let r = jf(upd, "right", NIL)
+            let rl = jf(r, "left", NIL)
+            let rr = jf(r, "right", NIL)
             if same_var(rl, name) && const_num(rr, "for loop step")? == 1.0 {
                 upd_ok = true
             } else if same_var(rr, name) && const_num(rl, "for loop step")? == 1.0 {
@@ -148,14 +148,12 @@ priv fn normalize_walk(node: std.json.Value) fails { DslError } {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0..n {
-                let k = keys.get(i).clone()
-                if k == "loc" || k == "type" || k == "start" || k == "end" { continue }
-                let v = values.get(i).clone()
-                match v {
-                    .Object { .. } => normalize_walk(v)?,
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
+                    .Object { .. } => normalize_walk(values[i])?,
                     .List { items } => {
                         for j in 0..items.len() {
-                            normalize_walk(items.get(j).clone())?
+                            normalize_walk(items[j])?
                         }
                     },
                     _ => {}
@@ -196,7 +194,7 @@ priv fn static_work(c: Checker, node: std.json.Value, mut memo: Map<str,f64>) ->
             .List { items } => {
                 let total: f64 = 0.0
                 for i in 0..items.len() {
-                    total += static_work(c, items.get(i).clone(), mut memo)?
+                    total += static_work(c, items[i], mut memo)?
                 }
                 return total
             },
@@ -205,29 +203,29 @@ priv fn static_work(c: Checker, node: std.json.Value, mut memo: Map<str,f64>) ->
     }
     if t == "ForStatement" {
         let lp = normalize_loop(node)?
-        let body_cost = static_work(c, (node.get_view("body") ?? std.json.Value.Null), mut memo)?
+        let body_cost = static_work(c, jf(node, "body", NIL), mut memo)?
         return 1.0 + lp.iterations.to_f64() * body_cost
     }
     if t == "CallExpression" {
         let n: f64 = 1.0
-        let callee = (node.get_view("callee") ?? std.json.Value.Null)
+        let callee = jf(node, "callee", NIL)
         if jtype(callee) == "Identifier" {
-            let nm = jstr((callee.get_view("name") ?? std.json.Value.Null))
+            let nm = jstr(jf(callee, "name", NIL))
             if c.helper_idx.lookup(nm) is .Some(_) {
                 n += helper_cost(c, nm, mut memo)?
             } else {
                 n += model_op_cost(nm).to_f64()
             }
         }
-        let args = jlist((node.get_view("arguments") ?? std.json.Value.Null))
+        let args = jlist(jf(node, "arguments", NIL))
         for i in 0..args.len() {
             n += static_work(c, args[i], mut memo)?
         }
         return n
     }
     if t == "MemberExpression" {
-        if jbool((node.get_view("computed") ?? std.json.Value.Null)) {
-            return 16.0 + static_work(c, (node.get_view("property") ?? std.json.Value.Null), mut memo)?
+        if jbool(jf(node, "computed", NIL)) {
+            return 16.0 + static_work(c, jf(node, "property", NIL), mut memo)?
         }
         return 1.0
     }
@@ -239,17 +237,15 @@ priv fn static_work(c: Checker, node: std.json.Value, mut memo: Map<str,f64>) ->
         .Object { keys, values } => {
             let count = std.num.min<u64>(keys.len(), values.len())
             for i in 0..count {
-                let k = keys.get(i).clone()
-                if k == "loc" || k == "type" || k == "start" || k == "end" { continue }
-                let v = values.get(i).clone()
-                match v {
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
                     .Object { .. } => {
-                        if jtype(v) != "" {
-                            n += static_work(c, v, mut memo)?
+                        if jtype(values[i]) != "" {
+                            n += static_work(c, values[i], mut memo)?
                         }
                     },
                     .List { .. } => {
-                        n += static_work(c, v, mut memo)?
+                        n += static_work(c, values[i], mut memo)?
                     },
                     _ => {}
                 }
@@ -281,7 +277,7 @@ priv fn fmt_js_num(x: f64) -> str {
 priv fn check_work_bound(mut c: Checker) fails { DslError } {
     normalize_all_loops(c)?
     let memo: Map<str,f64> = Map.new<str,f64>()
-    let body_ops = static_work(c, (c.mode_fn.get_view("body") ?? std.json.Value.Null), mut memo)?
+    let body_ops = static_work(c, jf(c.mode_fn, "body", NIL), mut memo)?
     let spawn_f: f64 = if c.mode == "instrument" { voice_spawn_ops(c).to_f64() } else { 0.0 }
     let poly_f: f64 = c.polyphony.to_f64()
     let per_frame_f: f64 = if c.mode == "instrument" {
@@ -365,32 +361,32 @@ priv fn compute_layout(mut c: Checker) fails { DslError } {
 priv fn missing_return(c: Checker, node: std.json.Value) -> MissingRes fails { DslError } {
     let t = jtype(node)
     if t == "" {
-        return MissingRes { found: true, node: c.mode_fn.clone(), hint: "" }
+        return MissingRes { found: true, line: jloc_line(c.mode_fn), col: jloc_col(c.mode_fn), hint: "" }
     }
     if t == "ReturnStatement" {
-        return MissingRes { found: false, node: node.clone(), hint: "" }
+        return MissingRes { found: false, line: jloc_line(node), col: jloc_col(node), hint: "" }
     }
     if t == "BlockStatement" {
-        let body = jlist((node.get_view("body") ?? std.json.Value.Null))
-        let last: MissingRes = MissingRes { found: true, node: node.clone(), hint: "" }
+        let body = jlist(jf(node, "body", NIL))
+        let last: MissingRes = MissingRes { found: true, line: jloc_line(node), col: jloc_col(node), hint: "" }
         for i in 0..body.len() {
             last = missing_return(c, body[i])?
             if !last.found {
-                return MissingRes { found: false, node: node.clone(), hint: "" }
+                return MissingRes { found: false, line: jloc_line(node), col: jloc_col(node), hint: "" }
             }
         }
         return last
     }
     if t == "IfStatement" {
-        let consequent = missing_return(c, (node.get_view("consequent") ?? std.json.Value.Null))?
-        let alt = (node.get_view("alternate") ?? std.json.Value.Null)
+        let consequent = missing_return(c, jf(node, "consequent", NIL))?
+        let alt = jf(node, "alternate", NIL)
         if jtype(alt) == "" {
             let h: str = if consequent.found { "add an else branch that returns, or a return after the if" } else { "add a return after the if" }
-            return MissingRes { found: true, node: node.clone(), hint: h }
+            return MissingRes { found: true, line: jloc_line(node), col: jloc_col(node), hint: h }
         }
         let alternate = missing_return(c, alt)?
         if !consequent.found && !alternate.found {
-            return MissingRes { found: false, node: node.clone(), hint: "" }
+            return MissingRes { found: false, line: jloc_line(node), col: jloc_col(node), hint: "" }
         }
         if consequent.found { return consequent }
         return alternate
@@ -398,12 +394,12 @@ priv fn missing_return(c: Checker, node: std.json.Value) -> MissingRes fails { D
     if t == "ForStatement" {
         let lp = normalize_loop(node)?
         if lp.iterations > 0 {
-            let body = missing_return(c, (node.get_view("body") ?? std.json.Value.Null))?
+            let body = missing_return(c, jf(node, "body", NIL))?
             if !body.found {
-                return MissingRes { found: false, node: node.clone(), hint: "" }
+                return MissingRes { found: false, line: jloc_line(node), col: jloc_col(node), hint: "" }
             }
         }
-        return MissingRes { found: true, node: node.clone(), hint: "a return inside a loop must be unconditional; add a return after the loop" }
+        return MissingRes { found: true, line: jloc_line(node), col: jloc_col(node), hint: "a return inside a loop must be unconditional; add a return after the loop" }
     }
-    MissingRes { found: true, node: node.clone(), hint: "" }
+    MissingRes { found: true, line: jloc_line(node), col: jloc_col(node), hint: "" }
 }

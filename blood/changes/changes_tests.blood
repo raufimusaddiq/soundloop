@@ -496,3 +496,62 @@ test "native-changes-invalidate-automation-and-empty-owners" {
     let empty_owner2 = set_row_field(graph_base()?, "chains", "c1", "owner", .Str { value: "" })
     assert affected_text(empty_owner2, empty_dev) == "[]"
 }
+
+test "native-changes-apply-batched-replaces-keep-order" {
+    let score = jp("{\"version\":1,\"tracks\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"patterns\":[{\"id\":\"p\",\"length\":1}]}")?
+    let edit = jp("{\"replace\":[{\"kind\":\"track\",\"id\":\"c\"},{\"kind\":\"bus\",\"id\":\"x\"},{\"kind\":\"track\",\"id\":\"a\",\"name\":\"one\"},{\"kind\":\"pattern\",\"id\":\"p\",\"length\":2},{\"kind\":\"track\",\"id\":\"c\",\"name\":\"two\"}]}")?
+    let got = val(apply(score, edit))?
+    let want = jp("{\"version\":1,\"tracks\":[{\"id\":\"a\",\"name\":\"one\"},{\"id\":\"b\"},{\"id\":\"c\",\"name\":\"two\"}],\"patterns\":[{\"id\":\"p\",\"length\":2}],\"buses\":[{\"id\":\"x\"}]}")?
+    assert std.json.encode(got) == std.json.encode(want)
+    assert err_of(apply(score, jp("{\"replace\":[{\"kind\":\"track\",\"id\":\"a\"},{\"kind\":\"nope\",\"id\":\"z\"}]}")?)) == "BAD_KIND: unknown entity kind: nope"
+}
+
+priv fn replace_row(mut t: std.Tape) -> str {
+    let kinds: [str; 4] = ["track", "pattern", "bus", "device"]
+    let ids: [str; 4] = ["a", "b", "c", "p"]
+    let kind = kinds[t.uint_span(0, 3)]
+    let id = ids[t.uint_span(0, 3)]
+    let level = t.uint_span(0, 9)
+    "{\"kind\":\"${kind}\",\"id\":\"${id}\",\"level\":${level}}"
+}
+
+priv fn applied(score: std.json.Value, rows: Vec<str>) -> str {
+    let list = std.text.join(rows, ",")
+    try {
+        match apply(score, std.json.Value.parse("{\"replace\":[${list}]}")?) {
+            .Ok(next) => next.encode(),
+            .Err(reason) => reason,
+        }
+    } catch {
+        std.json.Bad { .. } => "bad edit",
+    }
+}
+
+priv fn applied_one_by_one(score: std.json.Value, rows: Vec<str>) -> str {
+    let next: std.json.Value = score.clone()
+    for i in 0..rows.len() {
+        try {
+            match apply(next, std.json.Value.parse("{\"replace\":[${rows[i]}]}")?) {
+                .Ok(value) => next = value,
+                .Err(reason) => return reason,
+            }
+        } catch {
+            std.json.Bad { .. } => return "bad edit",
+        }
+    }
+    next.encode()
+}
+
+test "native-changes-batched-replaces-match-one-at-a-time" {
+    let score = std.json.Value.parse("{\"version\":1,\"tracks\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"patterns\":[{\"id\":\"p\",\"length\":1}]}")?
+    verify.compare<Vec<str>, str>(
+        .{ name: "replaces", seed: 11u64, trials: 200u64 },
+        |mut t: std.Tape| -> Vec<str> {
+            let rows: Vec<str> = []
+            for _ in 0..t.uint_span(0, 6) { rows.push(replace_row(mut t)) }
+            rows
+        },
+        |rows: Vec<str>| -> str { applied(score, rows) },
+        |rows: Vec<str>| -> str { applied_one_by_one(score, rows) },
+    )
+}

@@ -300,3 +300,33 @@ test "native-dspcheck-syntax-errors-match-recorded-legacy" {
         if !mismatches.is_empty() { std.test.fail_msg("mismatched cases $mismatches") }
     }
 }
+
+priv fn shown(result: Result<std.json.Value, str>) -> str {
+    match result {
+        .Ok(value) => value.encode(),
+        .Err(reason) => reason.clone(),
+    }
+}
+
+test "native-dspcheck-remembered-descriptions-match-fresh-ones" {
+    verify.compare<Vec<str>, Vec<str>>(
+        .{ name: "dsl-memo", seed: 13u64, trials: 40u64 },
+        |mut t: std.Tape| -> Vec<str> {
+            let sources: [str; 4] = ["return input", "const g = param(\"g\", 1, 0, 2)\nreturn input * g", "return nope", ""]
+            let out: Vec<str> = []
+            for _ in 0..t.uint_span(1, 6) { out.push(sources[t.uint_span(0, 3)].clone()) }
+            out
+        },
+        |sources: Vec<str>| -> Vec<str> {
+            let memo = dspcheck.Memo.new()
+            let out: Vec<str> = []
+            for i in 0..sources.len() { out.push(shown(dspcheck.describe_memo(mut memo, sources[i]))) }
+            out
+        },
+        |sources: Vec<str>| -> Vec<str> {
+            let out: Vec<str> = []
+            for i in 0..sources.len() { out.push(shown(dspcheck.describe(sources[i]))) }
+            out
+        },
+    )
+}

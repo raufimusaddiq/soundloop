@@ -112,7 +112,7 @@ priv fn join_strs(xs: Vec<str>, sep: str) -> str {
     std.text.join(xs, sep)
 }
 
-priv fn reply_text(id: std.json.Value, modern: bool, result: Result<std.json.Value, std.json.Value>, media: Media) -> str {
+priv fn reply_text(id: std.json.Value, modern: bool, move result: Result<std.json.Value, std.json.Value>, media: Media) -> str {
     let env = std.json.object()
     env.push("jsonrpc", vstr("2.0"))
     env.push("id", id)
@@ -125,7 +125,7 @@ priv fn reply_text(id: std.json.Value, modern: bool, result: Result<std.json.Val
                 .Str { value } => value.clone(),
                 _ => v.encode(),
             }
-            text_item.push("text", vstr(text))
+            text_item.push("text", .Str { value: text })
             content.push(text_item.finish())
             match media {
                 .Audio { mime_type, data, text_only } => {
@@ -210,17 +210,17 @@ priv fn reply_text(id: std.json.Value, modern: bool, result: Result<std.json.Val
     env.finish().encode()
 }
 
-pub fn respond(id: std.json.Value, modern: bool, result: Result<std.json.Value, std.json.Value>) -> str {
-    reply_text(id, modern, result, Media.None)
+pub fn respond(id: std.json.Value, modern: bool, move result: Result<std.json.Value, std.json.Value>) -> str {
+    reply_text(id, modern, move result, Media.None)
 }
 
-pub fn respond_media(id: std.json.Value, modern: bool, result: Result<std.json.Value, std.json.Value>, media_type: str, media_data: str, text_only: bool) -> str {
+pub fn respond_media(id: std.json.Value, modern: bool, move result: Result<std.json.Value, std.json.Value>, media_type: str, media_data: str, text_only: bool) -> str {
     let media: Media = if media_type.starts_with("image/") {
         Media.Image { mime_type: media_type.clone(), data: media_data.clone(), text_only }
     } else {
         Media.Audio { mime_type: media_type.clone(), data: media_data.clone(), text_only }
     }
-    reply_text(id, modern, result, media)
+    reply_text(id, modern, move result, media)
 }
 
 priv fn fail_text(id: std.json.Value, code: i64, message: str) -> str {

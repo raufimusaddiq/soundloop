@@ -451,6 +451,44 @@ priv fn row_label(kind: str, row: std.json.Value) -> str {
     }
 }
 
+priv const NOTE_KEYS: [str; 11] = ["id", "at", "duration", "pitch", "velocity", "articulation", "legato", "detuneCents", "pan", "bendCents", "expression"]
+
+priv fn key_allowed(key: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if key == a { return true }
+    }
+    false
+}
+
+priv fn keys_within(v: std.json.Value, allowed: [str]) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if !key_allowed(keys.get(i), allowed) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn note_label(where: str, n: std.json.Value) -> str {
+    "${where} ${row_label("note", n)}"
+}
+
+priv fn expressive(n: std.json.Value) -> bool {
+    match n {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if key == "articulation" || key == "legato" || key == "detuneCents" || key == "pan" || key == "expression" { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 priv fn check_known_keys(score: std.json.Value) fails { Bad } {
     check_keys(score, ["version", "bpm", "tempoMap", "meterMap", "sections", "patterns", "tracks", "devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"], "score")?
     match score.get_view("tempoMap") {
@@ -490,8 +528,9 @@ priv fn check_known_keys(score: std.json.Value) fails { Bad } {
                     .Some(.List { items: notes }) => {
                         for j in 0..notes.len() {
                             let n = notes.get(j)
+                            if keys_within(n, NOTE_KEYS) && n.get_view("expression") is .None { continue }
                             let nwhere = "${where} ${row_label("note", n)}"
-                            check_keys(n, ["id", "at", "duration", "pitch", "velocity", "articulation", "legato", "detuneCents", "pan", "bendCents", "expression"], nwhere)?
+                            check_keys(n, NOTE_KEYS, nwhere)?
                             match n.get_view("expression") {
                                 .Some(e) => {
                                     if is_note_ramp(e) {
@@ -873,8 +912,8 @@ priv fn validate_sections(score: std.json.Value) fails { Bad } {
     }
 }
 
-priv fn indexed_rows(value: std.json.Value, label: str) -> Vec<std.json.Value> fails { Bad } {
-    let rows: Vec<std.json.Value> = []
+priv fn indexed_rows(value: std.json.Value, label: str) -> Vec<view std.json.Value> fails { Bad } {
+    let rows: Vec<view std.json.Value> = []
     match value {
         .List { items } => {
             let ids: Set<str> = Set.new()
@@ -899,7 +938,10 @@ priv fn indexed_rows(value: std.json.Value, label: str) -> Vec<std.json.Value> f
                 if !id_ok || !fresh {
                     fail Bad { msg: "Invalid or duplicate ${label} ID: ${id_text}" }
                 }
-                rows.push(item.clone())
+                match value.at_view(i) {
+                    .Some(row) => rows.push(move row),
+                    .None => {},
+                }
             }
         },
         _ => fail Bad { msg: "Expected ${label} array" },
@@ -1033,7 +1075,7 @@ priv fn note_range_details(pattern_id: str, n: std.json.Value, key: str, expecte
     details.finish()
 }
 
-priv fn parse_patterns(rows: Vec<std.json.Value>) -> Vec<PatternData> fails { Bad } {
+priv fn parse_patterns(rows: Vec<view std.json.Value>) -> Vec<PatternData> fails { Bad } {
     let out: Vec<PatternData> = []
     for pi in 0..rows.len() {
         let p = rows[pi]
@@ -1049,21 +1091,20 @@ priv fn parse_patterns(rows: Vec<std.json.Value>) -> Vec<PatternData> fails { Ba
         for ni in 0..note_rows.len() {
             let n = note_rows[ni]
             let nid = field_str(n, "id") ?? ""
-            let at = "${where} ${row_label("note", n)}"
             let at_f: f64 = match n.get_view("at") {
                 .Some(x) => match num_opt(x) {
                     .Some(v) => if v >= 0.0 && std.f64.trunc(v) == v {
                         v
                     } else {
-                        fail Bad { msg: "${at}: note start must be an integer >= 0" }
+                        fail Bad { msg: "${note_label(where, n)}: note start must be an integer >= 0" }
                     },
-                    .None => fail Bad { msg: "${at}: note start must be an integer >= 0" },
+                    .None => fail Bad { msg: "${note_label(where, n)}: note start must be an integer >= 0" },
                 },
-                .None => fail Bad { msg: "${at}: note start must be an integer >= 0" },
+                .None => fail Bad { msg: "${note_label(where, n)}: note start must be an integer >= 0" },
             }
             if at_f >= length.to_f64() {
                 let tip = "Move the note inside the pattern, or set pattern ${std.json.encode(id.clone())} length to at least ${fnum(at_f + 1.0)}."
-                fail Bad { msg: "NOTE_RANGE: ${at}: starts at ${fnum(at_f)}, past pattern length ${length}", details: note_range_details(id, n, "at", "0..${length - 1}", .Some(tip)) }
+                fail Bad { msg: "NOTE_RANGE: ${note_label(where, n)}: starts at ${fnum(at_f)}, past pattern length ${length}", details: note_range_details(id, n, "at", "0..${length - 1}", .Some(tip)) }
             }
             let note_at = at_f.to_i64()
             let dur_f: f64 = match n.get_view("duration") {
@@ -1071,30 +1112,30 @@ priv fn parse_patterns(rows: Vec<std.json.Value>) -> Vec<PatternData> fails { Ba
                     .Some(v) => if v >= 1.0 && std.f64.trunc(v) == v {
                         v
                     } else {
-                        fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) }
+                        fail Bad { msg: "NOTE_RANGE: ${note_label(where, n)}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) }
                     },
-                    .None => fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) },
+                    .None => fail Bad { msg: "NOTE_RANGE: ${note_label(where, n)}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) },
                 },
-                .None => fail Bad { msg: "NOTE_RANGE: ${at}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) },
+                .None => fail Bad { msg: "NOTE_RANGE: ${note_label(where, n)}: duration must be an integer >= 1", details: note_range_details(id, n, "duration", "1..${length - note_at}", .None) },
             }
             if at_f + dur_f > length.to_f64() {
                 let tip = "Set duration to ${length - note_at} or less, or lengthen pattern ${std.json.encode(id.clone())} to ${fnum(at_f + dur_f)}."
-                fail Bad { msg: "NOTE_RANGE: ${at}: ends at ${fnum(at_f + dur_f)}, past pattern length ${length}", details: note_range_details(id, n, "duration", "1..${length - note_at}", .Some(tip)) }
+                fail Bad { msg: "NOTE_RANGE: ${note_label(where, n)}: ends at ${fnum(at_f + dur_f)}, past pattern length ${length}", details: note_range_details(id, n, "duration", "1..${length - note_at}", .Some(tip)) }
             }
             let dur = dur_f.to_i64()
-            integer_field(n, "pitch", 0, 127, "${at}: pitch")?
-            integer_field(n, "velocity", 1, 127, "${at}: velocity")?
+            if field_int(n, "pitch", 0, 127) is .None { integer_field(n, "pitch", 0, 127, "${note_label(where, n)}: pitch")? }
+            if field_int(n, "velocity", 1, 127) is .None { integer_field(n, "velocity", 1, 127, "${note_label(where, n)}: velocity")? }
             let pitch = field_int(n, "pitch", 0, 127) ?? 0
             let velocity = field_int(n, "velocity", 1, 127) ?? 1
-            check_expressive(n, at, dur)?
+            if expressive(n) { check_expressive(n, note_label(where, n), dur)? }
             match n.get_view("bendCents") {
-                .Some(ramp) => parse_ramp(ramp, "${at}: bendCents", -4800.0, 4800.0)?,
+                .Some(ramp) => parse_ramp(ramp, "${note_label(where, n)}: bendCents", -4800.0, 4800.0)?,
                 .None => {},
             }
             match n.get_view("expression") {
                 .Some(ramp) => {
                     if is_note_ramp(ramp) {
-                        parse_ramp(ramp, "${at}: expression", 0.0, 1.0)?
+                        parse_ramp(ramp, "${note_label(where, n)}: expression", 0.0, 1.0)?
                     }
                 },
                 .None => {},
@@ -1351,7 +1392,7 @@ priv fn f64_infinity() -> f64 {
     one / z
 }
 
-priv fn track_allows_overlap(track: std.json.Value, tid: str, automation: Vec<std.json.Value>) -> bool {
+priv fn track_allows_overlap(track: std.json.Value, tid: str, automation: Vec<view std.json.Value>) -> bool {
     if field_bool(track, "allowOverlap") is .Some(true) { return true }
     for li in 0..automation.len() {
         let l = automation[li]
@@ -1413,7 +1454,7 @@ priv fn validate_track(
     track: std.json.Value,
     patterns: Vec<PatternData>,
     pmap: Map<str, u64>,
-    automation: Vec<std.json.Value>,
+    automation: Vec<view std.json.Value>,
     mut lim: Limits,
 ) -> TrackData fails { Bad } {
     let tid = field_str(track, "id") ?? ""
@@ -1635,7 +1676,7 @@ priv fn validate_device(entity: std.json.Value) fails { Bad } {
     }
 }
 
-priv fn validate_aux_rows(key: str, rows: Vec<std.json.Value>) fails { Bad } {
+priv fn validate_aux_rows(key: str, rows: Vec<view std.json.Value>) fails { Bad } {
     if key == "devices" {
         for i in 0..rows.len() {
             validate_device(rows[i])?
@@ -1700,7 +1741,7 @@ priv fn inspect(score: std.json.Value) -> ScoreData fails { Bad } {
     let track_rows = indexed_rows(track_value, "track")?
     check_count(track_rows.len(), 1, MAX_TRACKS, "track count")?
 
-    let automation_rows: Vec<std.json.Value> = []
+    let automation_rows: Vec<view std.json.Value> = []
     let aux_keys: [str; 8] = ["devices", "chains", "sends", "returns", "buses", "automation", "assets", "packages"]
     for ki in 0..8 {
         let key = aux_keys[ki]
@@ -1760,9 +1801,25 @@ pub fn validate(score: std.json.Value) -> Result<(), str> {
     }
 }
 
-pub fn expand(score: std.json.Value) -> Result<std.json.Value, str> {
+pub struct Checked {
+    priv data: ScoreData
+}
+
+pub fn check(score: std.json.Value) -> Result<Checked, str> {
     try {
-        let data = inspect(score)?
+        Result.Ok(Checked { data: inspect(score)? })
+    } catch {
+        Bad { msg, .. } => Result.Err(msg),
+    }
+}
+
+pub fn expand(score: std.json.Value) -> Result<std.json.Value, str> {
+    let checked = check(score)?
+    Result.Ok(expand_checked(checked))
+}
+
+pub fn expand_checked(checked: Checked) -> std.json.Value {
+        let data = checked.data
         let out_tracks: buf<std.json.Value> = std.buf.new<std.json.Value>()
         for ti in 0..data.tracks.len() {
             match data.tracks.get_view(ti) {
@@ -1831,8 +1888,5 @@ pub fn expand(score: std.json.Value) -> Result<std.json.Value, str> {
                 .None => {},
             }
         }
-        Result.Ok(std.json.Value.List { items: out_tracks })
-    } catch {
-        Bad { msg, .. } => Result.Err(msg),
-    }
+        std.json.Value.List { items: out_tracks }
 }

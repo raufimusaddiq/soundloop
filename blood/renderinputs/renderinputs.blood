@@ -189,8 +189,20 @@ priv struct Placement {
     scale: f64,
 }
 
-priv fn key(v: std.json.Value, name: str) -> std.json.Value {
-    v.get(name) ?? .Null
+priv const NIL: std.json.Value = .Null
+
+priv fn key(v: std.json.Value, name: str, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match v.get_view(name) {
+        .Some(x) => x,
+        .None => nil,
+    }
+}
+
+priv fn row(v: std.json.Value, i: u64, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match v.at_view(i) {
+        .Some(x) => x,
+        .None => nil,
+    }
 }
 
 priv fn text(v: std.json.Value, name: str) -> str {
@@ -205,21 +217,21 @@ priv fn str_opt(v: std.json.Value, name: str) -> Option<str> {
 }
 
 priv fn find_asset(score: std.json.Value, ref: str) -> Option<std.json.Value> {
-    let assets = key(score, "assets")
+    let assets = key(score, "assets", NIL)
     if !assets.is_array() { return .None }
     for i in 0..assets.len() {
-        let a = assets.at(i) ?? .Null
-        if text(a, "id") == ref || text(a, "hash") == ref { return .Some(a.clone()) }
+        let a = row(assets, i, NIL)
+        if text(a, "id") == ref || text(a, "hash") == ref { return .Some(a.to_owned()) }
     }
     .None
 }
 
 priv fn find_asset_by_id(score: std.json.Value, ref: str) -> Option<std.json.Value> {
-    let assets = key(score, "assets")
+    let assets = key(score, "assets", NIL)
     if !assets.is_array() { return .None }
     for i in 0..assets.len() {
-        let a = assets.at(i) ?? .Null
-        if text(a, "id") == ref { return .Some(a.clone()) }
+        let a = row(assets, i, NIL)
+        if text(a, "id") == ref { return .Some(a.to_owned()) }
     }
     .None
 }
@@ -267,27 +279,27 @@ priv fn audio_header(bytes: [u8]) -> Result<(u64, u64), str> {
 
 pub fn clip_info(dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let wanted: Set<str> = Set.new<str>()
-    let tracks = key(score, "tracks")
+    let tracks = key(score, "tracks", NIL)
     if tracks.is_array() {
         for i in 0..tracks.len() {
-            let track = tracks.at(i) ?? .Null
-            if key(track, "mute").as_bool() == .Some(true) { continue }
-            let clips = key(track, "audioClips")
+            let track = row(tracks, i, NIL)
+            if key(track, "mute", NIL).as_bool() == .Some(true) { continue }
+            let clips = key(track, "audioClips", NIL)
             if !clips.is_array() { continue }
             for k in 0..clips.len() {
-                let clip = clips.at(k) ?? .Null
-                if key(clip, "muted").as_bool() != .Some(true) { let _ = wanted.insert(text(clip, "asset")) }
+                let clip = row(clips, k, NIL)
+                if key(clip, "muted", NIL).as_bool() != .Some(true) { let _ = wanted.insert(text(clip, "asset")) }
             }
         }
     }
     let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    let assets = key(score, "assets")
+    let assets = key(score, "assets", NIL)
     if assets.is_array() {
         for i in 0..assets.len() {
-            let asset = assets.at(i) ?? .Null
+            let asset = row(assets, i, NIL)
             let hash = text(asset, "hash")
             if !wanted.contains(hash) && !wanted.contains(text(asset, "id")) { continue }
-            if !(file_stamp(std.path.join(std.path.join(dir, "assets"), hash)) is .Null) { kept.push(asset) }
+            if !(file_stamp(std.path.join(std.path.join(dir, "assets"), hash)) is .Null) { kept.push(asset.to_owned()) }
         }
     }
     let part = std.json.object()
@@ -298,11 +310,11 @@ pub fn clip_info(dir: str, score: std.json.Value) -> Result<std.json.Value, str>
 pub fn asset_info(dir: str, score: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
     let assets_out = std.json.object()
     let remaining: u64 = MAX_INPUT_BYTES
-    let assets = key(score, "assets")
+    let assets = key(score, "assets", NIL)
     if assets.is_array() {
         for i in 0..assets.len() {
-            let a = assets.at(i) ?? .Null
-            let meta = key(a, "meta")
+            let a = row(assets, i, NIL)
+            let meta = key(a, "meta", NIL)
             if text(meta, "role") == "sfz" { continue }
             let hash = text(a, "hash")
             let bytes = read_hash(dir, hash, remaining)?
@@ -331,7 +343,7 @@ priv fn f32_list(xs: [f32]) -> std.json.Value {
 }
 
 priv fn hash_of(score: std.json.Value, name: str, skip_hash: str) -> Option<str> {
-    let assets = key(score, "assets")
+    let assets = key(score, "assets", NIL)
     if !assets.is_array() { return .None }
     for pass in 0..2u64 {
         let mut_key: str = name.clone()
@@ -348,14 +360,14 @@ priv fn hash_of(score: std.json.Value, name: str, skip_hash: str) -> Option<str>
             mut_key = name[0..name.len() - suffix].clone()
         }
         for i in 0..assets.len() {
-            let a = assets.at(i) ?? .Null
+            let a = row(assets, i, NIL)
             if text(a, "id") == mut_key {
                 let h = text(a, "hash")
                 if h.len() > 0 && h != skip_hash { return .Some(h) }
             }
         }
         for i in 0..assets.len() {
-            let a = assets.at(i) ?? .Null
+            let a = row(assets, i, NIL)
             let h = text(a, "hash")
             if h == mut_key && h != skip_hash && h.len() > 0 { return .Some(h) }
         }
@@ -378,13 +390,13 @@ priv fn pack_text(files: std.json.Value, name: str) -> Option<str> {
 priv fn read_pack(home: str, score: std.json.Value, dev: std.json.Value) -> Result<SfzSource, str> needs { std.sys.Fs } {
     let pack = text(dev, "pack")
     let id = text(dev, "id")
-    let packages = key(score, "packages")
+    let packages = key(score, "packages", NIL)
     let lock: Option<std.json.Value> = .None
     if packages.is_array() {
         for i in 0..packages.len() {
-            let item = packages.at(i) ?? .Null
+            let item = row(packages, i, NIL)
             if text(item, "id") == pack {
-                lock = .Some(item.clone())
+                lock = .Some(item.to_owned())
                 break
             }
         }
@@ -410,9 +422,9 @@ priv fn read_pack(home: str, score: std.json.Value, dev: std.json.Value) -> Resu
         .Some(s) => s,
         .None => return .Err("CORRUPT: pack artifact is missing sfz"),
     }
-    let files = key(raw, "files")
+    let files = key(raw, "files", NIL)
     if !files.is_object() { return .Err("CORRUPT: pack files must be an object") }
-    .Ok(SfzSource { sfz: sfz_text, pack_files: files, skip_hash: "", identity: "pack:${pack}:${lock_hash}" })
+    .Ok(SfzSource { sfz: sfz_text, pack_files: files.to_owned(), skip_hash: "", identity: "pack:${pack}:${lock_hash}" })
 }
 
 priv fn source_of(home: str, dir: str, score: std.json.Value, dev: std.json.Value) -> Result<SfzSource, str> needs { std.sys.Fs } {
@@ -907,13 +919,13 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
         .Ok(v) => v,
         .Err(e) => return .Err("SFZ: ${e}"),
     }
-    let raw_regions = key(inspected, "regions")
+    let raw_regions = key(inspected, "regions", NIL)
     if !raw_regions.is_array() {
         return .Err("MISSING: multisampler: SFZ has no regions")
     }
     let regions_out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for ri in 0..raw_regions.len() {
-        let regv = raw_regions.at(ri) ?? .Null
+        let regv = row(raw_regions, ri, NIL)
         let sname = text(regv, "sample")
         let pi = match find_placement(placements, sname) {
             .Some(v) => v,
@@ -1112,13 +1124,13 @@ priv fn f64_to_f32(xs: [f64]) -> Vec<f32> {
 
 priv fn live_device_ids(score: std.json.Value) -> Set<str> {
     let live: Set<str> = Set.new()
-    let chains = key(score, "chains")
+    let chains = key(score, "chains", NIL)
     if chains.is_array() {
         for i in 0..chains.len() {
-            let order = key(chains.at(i) ?? .Null, "order")
+            let order = key(row(chains, i, NIL), "order", NIL)
             if order.is_array() {
                 for j in 0..order.len() {
-                    match (order.at(j) ?? .Null).as_str() {
+                    match row(order, j, NIL).as_str() {
                         .Some(did) => { let _ = live.insert(did.clone()) },
                         .None => {},
                     }
@@ -1134,7 +1146,7 @@ priv fn convolver_hash(dev: std.json.Value) -> Option<str> {
         .Some(s) => if s.len() > 0u64 { return .Some(s) },
         .None => {},
     }
-    match str_opt(key(dev, "params"), "asset") {
+    match str_opt(key(dev, "params", NIL), "asset") {
         .Some(s) => if s.len() > 0u64 { return .Some(s) },
         .None => {},
     }
@@ -1221,15 +1233,15 @@ priv fn table_tree_refs(v: std.json.Value) -> Vec<str> {
 
 priv fn collect_table_refs(score: std.json.Value, live: Set<str>) -> Vec<str> {
     let refs: Vec<str> = Vec.new<str>()
-    let devices = key(score, "devices")
+    let devices = key(score, "devices", NIL)
     if devices.is_array() {
         for i in 0..devices.len() {
-            let dev = devices.at(i) ?? .Null
+            let dev = row(devices, i, NIL)
             let id = text(dev, "id")
             if !live.contains(id) { continue }
             if text(dev, "type") != "dsl" { continue }
             scan_source_refs(mut refs, text(dev, "source"))
-            let tv: Vec<str> = table_tree_refs(key(dev, "tables"))
+            let tv: Vec<str> = table_tree_refs(key(dev, "tables", NIL))
             for j in 0..tv.len() { push_ref(mut refs, tv[j].clone()) }
         }
     }
@@ -1357,11 +1369,11 @@ priv fn metadata_multisampler_frames(mut inputs: Inputs, dir: str, score: std.js
 }
 
 priv fn plugin_infos(home: str, score: std.json.Value) -> Result<Vec<PluginInfo>, str> needs { std.sys.Fs } {
-    let devices = key(score, "devices")
+    let devices = key(score, "devices", NIL)
     let any_plugin = false
     if devices.is_array() {
         for i in 0..devices.len() {
-            let d = devices.at(i) ?? .Null
+            let d = row(devices, i, NIL)
             if text(d, "type") == "plugin" { any_plugin = true }
         }
     }
@@ -1385,17 +1397,17 @@ priv fn plugin_infos(home: str, score: std.json.Value) -> Result<Vec<PluginInfo>
         std.json.Bad { .. } => return .Err("ERROR: invalid plugin inventory"),
     }
     if !parsed.is_object() { return .Err("ERROR: invalid plugin inventory") }
-    let ver: f64 = (key(parsed.clone(), "version")).as_f64() ?? 0.0
+    let ver: f64 = (key(parsed, "version", NIL)).as_f64() ?? 0.0
     if ver != 1.0 { return .Err("ERROR: invalid plugin inventory") }
-    let pv: std.json.Value = key(parsed.clone(), "plugins")
+    let pv = key(parsed, "plugins", NIL)
     if !pv.is_array() { return .Err("ERROR: invalid plugin inventory") }
     let out: Vec<PluginInfo> = Vec.new<PluginInfo>()
     for i in 0..pv.len() {
-        let e: std.json.Value = pv.at(i) ?? .Null
+        let e = row(pv, i, NIL)
         if !e.is_object() { continue }
         let id: str = text(e.clone(), "id")
         if id.is_empty() { continue }
-        let ports: std.json.Value = key(e.clone(), "ports")
+        let ports = key(e, "ports", NIL)
         let sc: bool = match ports.get_view("audioInBuses") {
             .Some(b) => match b.get_view("hasSidechain") {
                 .Some(x) => x.as_bool() ?? false,
@@ -1414,7 +1426,7 @@ priv fn plugin_infos(home: str, score: std.json.Value) -> Result<Vec<PluginInfo>
             id: id,
             kind: text(e.clone(), "kind"),
             status: text(e.clone(), "status"),
-            latency_frames: (key(e.clone(), "latency")).as_f64() ?? 0.0,
+            latency_frames: (key(e, "latency", NIL)).as_f64() ?? 0.0,
             sidechain: sc,
             out_buses: buses,
             binary_digest: text(e.clone(), "binaryDigest"),
@@ -1429,15 +1441,15 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
         return .Err("BAD_RATE: rate must be an integer 1..384000, got ${rate}")
     }
     let inputs: Inputs = empty()
-    let tracks = key(score, "tracks")
+    let tracks = key(score, "tracks", NIL)
     if tracks.is_array() {
         for ti in 0..tracks.len() {
-            let track = tracks.at(ti) ?? .Null
+            let track = row(tracks, ti, NIL)
             let track_id = text(track, "id")
-            let clips = key(track, "audioClips")
+            let clips = key(track, "audioClips", NIL)
             if !clips.is_array() { continue }
             for ci in 0..clips.len() {
-                let clip = clips.at(ci) ?? .Null
+                let clip = row(clips, ci, NIL)
                 let asset_ref = text(clip, "asset")
                 let asset = match find_asset(score, asset_ref) {
                     .Some(a) => a,
@@ -1450,10 +1462,10 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
         }
     }
     let live: Set<str> = live_device_ids(score)
-    let devices = key(score, "devices")
+    let devices = key(score, "devices", NIL)
     if devices.is_array() {
         for i in 0..devices.len() {
-            let dev = devices.at(i) ?? .Null
+            let dev = row(devices, i, NIL)
             let id = text(dev, "id")
             if !live.contains(id) { continue }
             let typ = text(dev, "type")
@@ -1506,7 +1518,7 @@ pub fn metadata(home: str, dir: str, score: std.json.Value, rate: u64) -> Result
                         }
                     },
                     .None => {
-                        let params = key(dev, "params")
+                        let params = key(dev, "params", NIL)
                         let preset = str_opt(params, "preset") ?? "studio_room"
                         let raw_trim = (params.get("decayTrimS") ?? .Null).as_f64() ?? 1.0
                         let trim = std.num.min<f64>(4.0, std.num.max<f64>(0.1, raw_trim))
@@ -1544,21 +1556,21 @@ pub fn material(home: str, dir: str, score: std.json.Value, rate: u64) -> std.js
     out.push(.Str { value: dir.clone() })
     out.push(std.json.Value.from_u64(rate))
     for name in ["chains", "assets", "packages"] {
-        out.push(key(score, name))
+        out.push(key(score, name, NIL).to_owned())
     }
-    let devices = key(score, "devices")
+    let devices = key(score, "devices", NIL)
     if devices.is_array() {
         for i in 0..devices.len() {
-            let device = devices.at(i) ?? .Null
-            if text(device, "type") == "plugin" { out.push(device) } else { out.push(sample_fields(device)) }
+            let device = row(devices, i, NIL)
+            if text(device, "type") == "plugin" { out.push(device.to_owned()) } else { out.push(sample_fields(device)) }
         }
     }
-    let tracks = key(score, "tracks")
+    let tracks = key(score, "tracks", NIL)
     if tracks.is_array() {
         for i in 0..tracks.len() {
-            let track = tracks.at(i) ?? .Null
-            out.push(key(track, "id"))
-            out.push(key(track, "audioClips"))
+            let track = row(tracks, i, NIL)
+            out.push(key(track, "id", NIL).to_owned())
+            out.push(key(track, "audioClips", NIL).to_owned())
         }
     }
     .List { items: out }
@@ -1578,17 +1590,17 @@ priv fn file_stamp(path: str) -> std.json.Value needs { std.sys.Fs } {
 
 pub fn stamps(home: str, dir: str, score: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    let assets = key(score, "assets")
+    let assets = key(score, "assets", NIL)
     if assets.is_array() {
         for i in 0..assets.len() {
-            let hash = text(assets.at(i) ?? .Null, "hash")
+            let hash = text(row(assets, i, NIL), "hash")
             if paths.valid_digest(hash) { out.push(file_stamp(std.path.join(std.path.join(dir, "assets"), hash))) }
         }
     }
-    let packages = key(score, "packages")
+    let packages = key(score, "packages", NIL)
     if packages.is_array() {
         for i in 0..packages.len() {
-            if samplesets.artifact_path(home, packages.at(i) ?? .Null) is .Some(path) { out.push(file_stamp(path)) }
+            if samplesets.artifact_path(home, row(packages, i, NIL)) is .Some(path) { out.push(file_stamp(path)) }
         }
     }
     .List { items: out }
@@ -1599,15 +1611,15 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
         return .Err("BAD_RATE: rate must be an integer 1..384000, got ${rate}")
     }
     let inputs: Inputs = empty()
-    let tracks = key(score, "tracks")
+    let tracks = key(score, "tracks", NIL)
     if tracks.is_array() {
         for ti in 0..tracks.len() {
-            let track = tracks.at(ti) ?? .Null
+            let track = row(tracks, ti, NIL)
             let track_id = text(track, "id")
-            let clips = key(track, "audioClips")
+            let clips = key(track, "audioClips", NIL)
             if !clips.is_array() { continue }
             for ci in 0..clips.len() {
-                let clip = clips.at(ci) ?? .Null
+                let clip = row(clips, ci, NIL)
                 let asset_ref = text(clip, "asset")
                 let asset = match find_asset(score, asset_ref) {
                     .Some(a) => a,
@@ -1693,10 +1705,10 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
         let pidx = add_pcm(mut inputs, pkey, left, right, native_rate, native_rate, native_frames, "", .None)?
         add_table(mut inputs, ahash, pidx)?
     }
-    let devices = key(score, "devices")
+    let devices = key(score, "devices", NIL)
     if devices.is_array() {
         for i in 0..devices.len() {
-            let dev = devices.at(i) ?? .Null
+            let dev = row(devices, i, NIL)
             let id = text(dev, "id")
             if !live.contains(id) { continue }
             let typ = text(dev, "type")
@@ -1805,7 +1817,7 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
                         inputs.irs.push(Ir { id: id.clone(), pcm: pidx, builtin: false })
                     },
                     .None => {
-                        let params = key(dev, "params")
+                        let params = key(dev, "params", NIL)
                         let preset = str_opt(params, "preset") ?? "studio_room"
                         let raw_trim = (params.get("decayTrimS") ?? .Null).as_f64() ?? 1.0
                         let trim = std.num.min<f64>(4.0, std.num.max<f64>(0.1, raw_trim))

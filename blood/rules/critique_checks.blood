@@ -104,13 +104,13 @@ priv fn is_root_position_block_triad(notes: Vec<ChordNote>) -> bool {
     false
 }
 
-priv fn strummed(offsets: Vec<i64>, from: i64, to: i64, score: std.json.Value) -> bool {
+priv fn strummed(offsets: Vec<i64>, from: i64, to: i64, segs: Vec<TempoPoint>) -> bool {
     if offsets.len() == 0 {
-        return clamped_seconds(to, score.clone()) - clamped_seconds(from, score.clone()) <= STRUM_WINDOW_SECONDS + 1e-9
+        return clamped_seconds(to, segs) - clamped_seconds(from, segs) <= STRUM_WINDOW_SECONDS + 1e-9
     }
     for i in 0..offsets.len() {
         let o: i64 = offsets[i]
-        if clamped_seconds(o + to, score) - clamped_seconds(o + from, score) > STRUM_WINDOW_SECONDS + 1e-9 {
+        if clamped_seconds(o + to, segs) - clamped_seconds(o + from, segs) > STRUM_WINDOW_SECONDS + 1e-9 {
             return false
         }
     }
@@ -210,22 +210,22 @@ priv fn is_character_param(name: str) -> bool {
 }
 
 priv fn const_num(node: std.json.Value) -> Option<f64> {
-    let ty: str = jtext(jget(node, "type"))
+    let ty: str = jtext(jv(node, "type", NIL))
     if ty == "Literal" {
-        match jget(node, "value").as_f64() {
+        match jv(node, "value", NIL).as_f64() {
             .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
             .None => .None,
         }
     } else if ty == "UnaryExpression" {
-        let op: str = jtext(jget(node, "operator"))
-        match const_num(jget(node, "argument")) {
+        let op: str = jtext(jv(node, "operator", NIL))
+        match const_num(jv(node, "argument", NIL)) {
             .Some(x) => if op == "-" { .Some(-x) } else if op == "+" { .Some(x) } else { .None },
             .None => .None,
         }
     } else if ty == "BinaryExpression" {
-        let op: str = jtext(jget(node, "operator"))
-        let a: Option<f64> = const_num(jget(node, "left"))
-        let b: Option<f64> = const_num(jget(node, "right"))
+        let op: str = jtext(jv(node, "operator", NIL))
+        let a: Option<f64> = const_num(jv(node, "left", NIL))
+        let b: Option<f64> = const_num(jv(node, "right", NIL))
         match (a, b) {
             (.Some(x), .Some(y)) => {
                 if op == "+" { .Some(x + y) }
@@ -239,8 +239,8 @@ priv fn const_num(node: std.json.Value) -> Option<f64> {
             _ => .None,
         }
     } else if ty == "MemberExpression" {
-        let obj: str = jtext(jget(jget(node, "object"), "name"))
-        let prop: str = jtext(jget(jget(node, "property"), "name"))
+        let obj: str = jtext(jv(jv(node, "object", NIL), "name", NIL))
+        let prop: str = jtext(jv(jv(node, "property", NIL), "name", NIL))
         if obj == "Math" && prop == "PI" { return .Some(std.f64.PI) }
         if obj == "Math" && prop == "E" { return .Some(std.f64.E) }
         .None
@@ -250,12 +250,12 @@ priv fn const_num(node: std.json.Value) -> Option<f64> {
 }
 
 priv fn ast_prop_key(prop: std.json.Value) -> str {
-    let k: std.json.Value = jget(prop, "key")
+    let k: view std.json.Value = jv(prop, "key", NIL)
     match k {
         .Str { value } => value.clone(),
         _ => {
-            let n: str = jtext(jget(k.clone(), "name"))
-            if n.len() > 0 { n } else { jtext(jget(k, "value")) }
+            let n: str = jtext(jv(k.clone(), "name", NIL))
+            if n.len() > 0 { n } else { jtext(jv(k, "value", NIL)) }
         },
     }
 }
@@ -265,24 +265,24 @@ priv fn describe_source(source: str) -> Result<DslDesc, str> {
     let names: Vec<str> = Vec.new()
     let defs: Vec<f64> = Vec.new()
     let mut_kind: str = ""
-    let body: Vec<std.json.Value> = json_rows(jget(program, "body"))
+    let body: Vec<view std.json.Value> = json_rows(jv(program, "body", NIL))
     for i in 0..body.len() {
-        let st: std.json.Value = body[i].clone()
-        let ty: str = jtext(jget(st, "type"))
+        let st: view std.json.Value = body[i]
+        let ty: str = jtext(jv(st, "type", NIL))
         if ty == "VariableDeclaration" {
-            if jtext(jget(st, "kind")) != "const" { return .Err("unsupported top-level statement") }
-            for d in json_rows(jget(st, "declarations")) {
-                let name: str = jtext(jget(jget(d, "id"), "name"))
+            if jtext(jv(st, "kind", NIL)) != "const" { return .Err("unsupported top-level statement") }
+            for d in json_rows(jv(st, "declarations", NIL)) {
+                let name: str = jtext(jv(jv(d, "id", NIL), "name", NIL))
                 if name != "params" && name != "state" && name != "delays" && name != "tables" && name != "polyphony" {
                     return .Err("unknown top-level const ${name}")
                 }
                 if name == "params" {
-                    for prop in json_rows(jget(jget(d, "init"), "properties")) {
+                    for prop in json_rows(jv(jv(d, "init", NIL), "properties", NIL)) {
                         let pname: str = ast_prop_key(prop.clone())
                         let def: Option<f64> = .None
-                        for f in json_rows(jget(jget(prop, "value"), "properties")) {
+                        for f in json_rows(jv(jv(prop, "value", NIL), "properties", NIL)) {
                             let fk: str = ast_prop_key(f.clone())
-                            if fk == "default" { def = const_num(jget(f, "value")) }
+                            if fk == "default" { def = const_num(jv(f, "value", NIL)) }
                         }
                         match def {
                             .Some(v) => { names.push(pname.clone()); defs.push(v) },
@@ -292,7 +292,7 @@ priv fn describe_source(source: str) -> Result<DslDesc, str> {
                 }
             }
         } else if ty == "FunctionDeclaration" {
-            let name: str = jtext(jget(jget(st, "id"), "name"))
+            let name: str = jtext(jv(jv(st, "id", NIL), "name", NIL))
             if name == "voice" || name == "process" {
                 if mut_kind != "" { return .Err("define either voice (instrument) or process (effect), not both") }
                 mut_kind = if name == "voice" { "instrument" } else { "effect" }
@@ -319,7 +319,7 @@ priv fn list_patches() -> Vec<PatchRow> {
     match catalog.query("patches", mut_args) {
         .Ok(v) => {
             for p in json_rows(v) {
-                let name: str = jtext(jget(p, "name"))
+                let name: str = jtext(jv(p, "name", NIL))
                 match catalog.patch_source(name.clone()) {
                     .Some(source) => out.push(PatchRow { name: name, source: source }),
                     .None => {}
@@ -357,12 +357,19 @@ priv fn bare_patch_name(source: str) -> bool {
     true
 }
 
+priv fn describe_once(mut seen: Map<str, DslDesc>, source: str) -> Result<DslDesc, str> {
+    if seen.get_view(source) is .Some(held) { return .Ok(held.to_owned()) }
+    let desc = describe_source(source)?
+    seen.insert(source.clone(), desc.clone())
+    .Ok(desc)
+}
+
 priv fn resolve_dsl_source(d: std.json.Value) -> str {
-    let source: str = match jget(d, "source") {
+    let source: str = match jv(d, "source", NIL) {
         .Str { value } => value.clone(),
         _ => "",
     }
-    match jget(d, "patch") {
+    match jv(d, "patch", NIL) {
         .Str { value } => {
             match catalog.patch_source(value.clone()) {
                 .Some(s) => s,
@@ -401,7 +408,7 @@ priv fn diff_params(params: std.json.Value, defaults: std.json.Value) -> ParamDi
                     .Object { .. } => jhas(defaults, k.clone()),
                     _ => false,
                 }
-                if has_default && json_equal(v, jget(defaults, k.clone())) { continue }
+                if has_default && json_equal(v, jv(defaults, k.clone(), NIL)) { continue }
                 changed.push(k.clone())
                 if is_character_param(k.clone()) { character.push(k.clone()) }
             }
@@ -421,7 +428,7 @@ priv fn format_diff(diff: ParamDiff, params: std.json.Value) -> str {
     for i in 0..diff.changed.len() {
         let k: str = diff.changed[i].clone()
         let v_text: str = match params {
-            .Object { .. } => if jhas(params, k.clone()) { jget(params, k.clone()).encode() } else { "undefined" },
+            .Object { .. } => if jhas(params, k.clone()) { jv(params, k.clone(), NIL).encode() } else { "undefined" },
             _ => "undefined",
         }
         parts.push("${k}=${v_text}")
@@ -444,8 +451,8 @@ priv fn has_authored_sfz(sfz_text: str) -> bool {
         .Ok(v) => v,
         .Err(_) => return false,
     }
-    for r in json_rows(jget(inspected, "regions")) {
-        let sample: str = jtext(jget(r, "sample"))
+    for r in json_rows(jv(inspected, "regions", NIL)) {
+        let sample: str = jtext(jv(r, "sample", NIL))
         if !sample.starts_with("gen/") { return true }
     }
     false
@@ -458,13 +465,13 @@ priv fn catalog_device_defaults(type_name: str) -> Option<std.json.Value> {
     match res {
         .Ok(v) => {
             let o: std.json.ObjectBuilder = std.json.object()
-            for p in json_rows(jget(v, "params")) {
-                let name: str = jtext(jget(p, "name"))
-                let val: std.json.Value = match jget(p, "default") {
-                    .Number { .. } => jget(p, "default"),
-                    _ => jget(p, "def"),
+            for p in json_rows(jv(v, "params", NIL)) {
+                let name: str = jtext(jv(p, "name", NIL))
+                let val: view std.json.Value = match jv(p, "default", NIL) {
+                    .Number { .. } => jv(p, "default", NIL),
+                    _ => jv(p, "def", NIL),
                 }
-                o.push(name, val)
+                o.push(name, val.to_owned())
             }
             .Some(o.finish())
         },
@@ -479,10 +486,11 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
         .Object { .. } => args.clone(),
         _ => return .Err("INVALID_ARGUMENT: args must be a JSON object"),
     }
+    let segs: Vec<TempoPoint> = tempo_points(score)
     let max_repeats: i64 = 4
     let mut_max: i64 = 4
-    if jhas(opts.clone(), "maxRepeats") {
-        match jget(opts.clone(), "maxRepeats").as_f64() {
+    if jhas(opts, "maxRepeats") {
+        match jv(opts, "maxRepeats", NIL).as_f64() {
             .Some(x) => {
                 if !std.f64.is_finite(x) || x != std.f64.trunc(x) || x < 1.0 {
                     return .Err("INVALID_ARGUMENT: maxRepeats must be an integer >= 1")
@@ -493,17 +501,17 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
         }
     }
     max_repeats = mut_max
-    let intents: std.json.Value = if jhas(opts.clone(), "sectionIntents") {
-        parse_section_intents(jget(opts.clone(), "sectionIntents"))?
+    let intents: std.json.Value = if jhas(opts, "sectionIntents") {
+        parse_section_intents(jv(opts, "sectionIntents", NIL))?
     } else {
         empty_obj()
     }
     let tracks: Vec<TrackRow> = build_tracks(score)
     let patterns: Vec<PatternRow> = build_patterns(score)
     let aud: Audibility = analyse_audibility(score)
-    let audible_tracks: Vec<str> = if jhas(opts.clone(), "audibleTracks") {
+    let audible_tracks: Vec<str> = if jhas(opts, "audibleTracks") {
         let out: Vec<str> = Vec.new()
-        for x in json_rows(jget(opts.clone(), "audibleTracks")) {
+        for x in json_rows(jv(opts, "audibleTracks", NIL)) {
             match x {
                 .Str { value } => out.push(value.clone()),
                 _ => return .Err("INVALID_ARGUMENT: audibleTracks must be an array of strings"),
@@ -513,10 +521,10 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
     } else {
         aud.tracks.clone()
     }
-    let has_audible_override: bool = jhas(opts.clone(), "audibleDevices")
+    let has_audible_override: bool = jhas(opts, "audibleDevices")
     let audible_devices: Vec<str> = if has_audible_override {
         let out: Vec<str> = Vec.new()
-        for x in json_rows(jget(opts.clone(), "audibleDevices")) {
+        for x in json_rows(jv(opts, "audibleDevices", NIL)) {
             match x {
                 .Str { value } => out.push(value.clone()),
                 _ => return .Err("INVALID_ARGUMENT: audibleDevices must be an array of strings"),
@@ -526,8 +534,8 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
     } else {
         aud.devices.clone()
     }
-    let evs: Vec<Ev> = expand_events(score, audible_tracks.clone(), patterns.clone())
-    let runs: Vec<MeterRun> = meter_runs(score.clone())
+    let evs: Vec<Ev> = expand_events(score, audible_tracks, patterns)
+    let runs: Vec<MeterRun> = meter_runs(score)
     let checks: buf<std.json.Value> = std.buf.new<std.json.Value>()
 
     {
@@ -535,7 +543,7 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
         let vels: Vec<Vec<i64>> = Vec.new()
         for i in 0..evs.len() {
             let e: Ev = evs[i].clone()
-            match index_of(ids.clone(), e.track.clone()) {
+            match index_of(ids, e.track.clone()) {
                 .Some(k) => vels[k].push(e.velocity),
                 .None => {
                     ids.push(e.track.clone())
@@ -562,7 +570,7 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
         if measured == 0 {
             push_check(mut checks, "velocityVariation", "warn", "no track has two or more notes", "Write a real part with at least a phrase of notes and shape it dynamically.")
         } else if flat.len() == measured {
-            push_check(mut checks, "velocityVariation", "fail", "every track has a single velocity: ${join_strings(flat.clone(), ", ")}", "Accent downbeats, soften ghost notes and let offbeats sit back: vary velocities by 15–25% instead of a flat line.")
+            push_check(mut checks, "velocityVariation", "fail", "every track has a single velocity: ${join_strings(flat, ", ")}", "Accent downbeats, soften ghost notes and let offbeats sit back: vary velocities by 15–25% instead of a flat line.")
         } else if flat.len() > 0 {
             let names: Vec<str> = Vec.new()
             for k in 0..flat.len() {
@@ -573,9 +581,9 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                 }
                 names.push(s[0..cut].clone())
             }
-            push_check(mut checks, "velocityVariation", "warn", "flat velocity on ${join_strings(flat.clone(), ", ")}; varied on ${join_strings(varied.clone(), ", ")}", "Give ${join_strings(names, ", ")} its own dynamics — push the main hits and pull back the in-between notes.")
+            push_check(mut checks, "velocityVariation", "warn", "flat velocity on ${join_strings(flat, ", ")}; varied on ${join_strings(varied, ", ")}", "Give ${join_strings(names, ", ")} its own dynamics — push the main hits and pull back the in-between notes.")
         } else {
-            push_check(mut checks, "velocityVariation", "pass", "velocity varies on every track: ${join_strings(varied.clone(), ", ")}", "Keep shaping phrases dynamically; velocity is your cheapest humanizing tool.")
+            push_check(mut checks, "velocityVariation", "pass", "velocity varies on every track: ${join_strings(varied, ", ")}", "Keep shaping phrases dynamically; velocity is your cheapest humanizing tool.")
         }
     }
     {
@@ -603,24 +611,24 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
         let audible_patterns: Vec<str> = Vec.new()
         for tidx in 0..tracks.len() {
             if !has_str(audible_tracks, tracks[tidx].id.clone()) { continue }
-            for c in json_rows(tracks[tidx].clips.clone()) {
-                add_unique(mut audible_patterns, jtext(jget(c, "pattern")))
+            for c in json_rows(tracks[tidx].clips) {
+                add_unique(mut audible_patterns, jtext(jv(c, "pattern", NIL)))
             }
         }
         let pids: Vec<str> = Vec.new()
         let placements: Vec<Vec<i64>> = Vec.new()
         for tidx in 0..tracks.len() {
             if !has_str(audible_tracks, tracks[tidx].id.clone()) { continue }
-            for c in json_rows(tracks[tidx].clips.clone()) {
-                let pid: str = jtext(jget(c, "pattern"))
+            for c in json_rows(tracks[tidx].clips) {
+                let pid: str = jtext(jv(c, "pattern", NIL))
                 let plen: i64 = match find_pattern(patterns, pid.clone()) {
                     .Some(p) => p.length,
                     .None => 0,
                 }
-                let repeats_raw: f64 = jnum(jget(c, "repeats"))
+                let repeats_raw: f64 = jnum(jv(c, "repeats", NIL))
                 let repeats: i64 = if repeats_raw > 0.0 { std.f64.floor(repeats_raw).to_i64() } else { 0 }
-                let at: i64 = jint(jget(c, "at"))
-                let pi: u64 = match index_of(pids.clone(), pid.clone()) {
+                let at: i64 = jint(jv(c, "at", NIL))
+                let pi: u64 = match index_of(pids, pid.clone()) {
                     .Some(k) => k,
                     .None => {
                         pids.push(pid.clone())
@@ -642,16 +650,16 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
         let spread: i64 = 0
         for pi in 0..patterns.len() {
             let p: PatternRow = patterns[pi].clone()
-            if !has_str(audible_patterns.clone(), p.id.clone()) { continue }
-            let offsets: Vec<i64> = match index_of(pids.clone(), p.id.clone()) {
+            if !has_str(audible_patterns, p.id.clone()) { continue }
+            let offsets: Vec<i64> = match index_of(pids, p.id.clone()) {
                 .Some(k) => placements[k].clone(),
                 .None => Vec.new(),
             }
-            let notes: Vec<std.json.Value> = json_rows(p.notes.clone())
+            let notes: Vec<view std.json.Value> = json_rows(pattern_notes(score, p.at))
             let rows: Vec<ChordNote> = Vec.new()
             for n in 0..notes.len() {
-                let x: std.json.Value = notes[n].clone()
-                rows.push(ChordNote { at: jint(jget(x, "at")), pitch: jint(jget(x, "pitch")), duration: jint(jget(x, "duration")) })
+                let x: view std.json.Value = notes[n]
+                rows.push(ChordNote { at: jint(jv(x, "at", NIL)), pitch: jint(jv(x, "pitch", NIL)), duration: jint(jv(x, "duration", NIL)) })
             }
             if rows.len() > 1 {
                 for i in 1..rows.len() {
@@ -672,8 +680,8 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                 let attached: bool = {
                     let ok: bool = false
                     if groups.len() > 0 {
-                        let cur: Vec<ChordNote> = groups[groups.len() - 1].clone()
-                        if !(n.at >= mut_end) && strummed(offsets, cur[0].at, n.at, score) {
+                        let first_at: i64 = groups[groups.len() - 1][0].at
+                        if !(n.at >= mut_end) && strummed(offsets, first_at, n.at, segs) {
                             ok = true
                         }
                     }
@@ -841,13 +849,13 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
 
     {
         let provided_norm: Vec<SectionStart> = Vec.new()
-        let has_provided: bool = jhas(opts.clone(), "sectionBars")
+        let has_provided: bool = jhas(opts, "sectionBars")
         if has_provided {
-            provided_norm = normalize_section_bars(jget(opts.clone(), "sectionBars"), total_bars)?
+            provided_norm = normalize_section_bars(jv(opts, "sectionBars", NIL), total_bars)?
         }
         let authored: Vec<i64> = Vec.new()
-        for s in json_rows(jget(score.clone(), "sections")) {
-            authored.push(jint(jget(s, "startBar")))
+        for s in json_rows(jv(score, "sections", NIL)) {
+            authored.push(jint(jv(s, "startBar", NIL)))
         }
         let starts: Vec<i64> = Vec.new()
         if has_provided {
@@ -1134,8 +1142,9 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
             }
         }
     }
+    let described: Map<str, DslDesc> = Map.new()
     {
-        let devices: Vec<std.json.Value> = json_rows(jget(score.clone(), "devices"))
+        let devices: Vec<view std.json.Value> = json_rows(jv(score, "devices", NIL))
         if devices.len() == 0 {
             push_check(mut checks, "signatureSound", "fail", "no devices defined", "Design at least one signature instrument or effect instead of relying on bare composition.")
         } else {
@@ -1144,11 +1153,11 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
             let details: Vec<str> = Vec.new()
             let unknown: Vec<str> = Vec.new()
             let stock_tweaks: Vec<str> = Vec.new()
-            let has_defaults_override: bool = jhas(opts.clone(), "defaults")
+            let has_defaults_override: bool = jhas(opts, "defaults")
             for di in 0..devices.len() {
-                let d: std.json.Value = devices[di].clone()
-                let did: str = jtext(jget(d, "id"))
-                let dtype: str = jtext(jget(d, "type"))
+                let d: view std.json.Value = devices[di]
+                let did: str = jtext(jv(d, "id", NIL))
+                let dtype: str = jtext(jv(d, "type", NIL))
                 if !has_str(audible_devices, did.clone()) {
                     let why: str = if has_audible_override {
                         "not in an audible chain"
@@ -1162,15 +1171,15 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                     details.push("${did}(${dtype}): ${why}")
                     continue
                 }
-                let params: std.json.Value = match jget(d, "params") {
-                    .Object { .. } => jget(d, "params"),
-                    _ => empty_obj(),
+                let params: view std.json.Value = match jv(d, "params", NIL) {
+                    .Object { .. } => jv(d, "params", NIL),
+                    _ => NIL,
                 }
                 if dtype == "dsl" {
                     let source: str = resolve_dsl_source(d.clone())
                     match library_patch_of(source.clone(), patches) {
                         .None => {
-                            match describe_source(source.clone()) {
+                            match describe_once(mut described, source) {
                                 .Err(_) => details.push("${did}(dsl): invalid or uncompilable source"),
                                 .Ok(desc) => {
                                     let diff: ParamDiff = diff_params(params.clone(), empty_obj())
@@ -1180,7 +1189,7 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                             }
                         },
                         .Some(patch) => {
-                            let defaults: std.json.Value = match describe_source(patch.source.clone()) {
+                            let defaults: std.json.Value = match describe_once(mut described, patch.source) {
                                 .Ok(desc) => defaults_from_desc(desc),
                                 .Err(_) => empty_obj(),
                             }
@@ -1195,11 +1204,11 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                     continue
                 }
                 if dtype == "plugin" {
-                    let plugin: str = match jget(d, "plugin") {
+                    let plugin: str = match jv(d, "plugin", NIL) {
                         .Str { value } => value.clone(),
                         _ => "?",
                     }
-                    let has_state: bool = match jget(d, "state") {
+                    let has_state: bool = match jv(d, "state", NIL) {
                         .Str { value } => value.len() > 0,
                         _ => false,
                     }
@@ -1209,10 +1218,10 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                     }
                     let mut_defs: Option<std.json.Value> = .None
                     if jhas(opts, "pluginDefaults") {
-                        let pd: std.json.Value = jget(opts, "pluginDefaults")
+                        let pd: view std.json.Value = jv(opts, "pluginDefaults", NIL)
                         if jhas(pd.clone(), plugin.clone()) {
-                            match jget(pd.clone(), plugin.clone()) {
-                                .Object { .. } => mut_defs = .Some(jget(pd.clone(), plugin.clone())),
+                            match jv(pd.clone(), plugin.clone(), NIL) {
+                                .Object { .. } => mut_defs = .Some(jv(pd.clone(), plugin.clone(), NIL).to_owned()),
                                 _ => {}
                             }
                         }
@@ -1230,32 +1239,32 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                     }
                     continue
                 }
-                if dtype == "stock.sampler" && nonempty_text(jget(d, "asset")) {
-                    authored.push("${did}(stock.sampler: project asset ${text_trim(jget(d, "asset"))})")
+                if dtype == "stock.sampler" && nonempty_text(jv(d, "asset", NIL)) {
+                    authored.push("${did}(stock.sampler: project asset ${text_trim(jv(d, "asset", NIL))})")
                     continue
                 }
-                if dtype == "stock.multisampler" && !nonempty_text(jget(d, "preset")) {
+                if dtype == "stock.multisampler" && !nonempty_text(jv(d, "preset", NIL)) {
                     let mut_handled: bool = false
-                    if nonempty_text(jget(d, "sfz")) {
-                        if has_authored_sfz(jtext(jget(d, "sfz"))) {
+                    if nonempty_text(jv(d, "sfz", NIL)) {
+                        if has_authored_sfz(jtext(jv(d, "sfz", NIL))) {
                             authored.push("${did}(stock.multisampler: custom sfz)")
                             mut_handled = true
                         }
-                    } else if nonempty_text(jget(d, "pack")) {
-                        authored.push("${did}(stock.multisampler: imported pack ${text_trim(jget(d, "pack"))})")
+                    } else if nonempty_text(jv(d, "pack", NIL)) {
+                        authored.push("${did}(stock.multisampler: imported pack ${text_trim(jv(d, "pack", NIL))})")
                         mut_handled = true
-                    } else if nonempty_text(jget(d, "asset")) {
-                        authored.push("${did}(stock.multisampler: custom sfz asset ${text_trim(jget(d, "asset"))})")
+                    } else if nonempty_text(jv(d, "asset", NIL)) {
+                        authored.push("${did}(stock.multisampler: custom sfz asset ${text_trim(jv(d, "asset", NIL))})")
                         mut_handled = true
                     }
                     if mut_handled { continue }
                 }
                 let mut_defs: Option<std.json.Value> = .None
                 if has_defaults_override {
-                    let dm: std.json.Value = jget(opts, "defaults")
+                    let dm: view std.json.Value = jv(opts, "defaults", NIL)
                     if jhas(dm.clone(), dtype.clone()) {
-                        match jget(dm.clone(), dtype.clone()) {
-                            .Object { .. } => mut_defs = .Some(jget(dm.clone(), dtype.clone())),
+                        match jv(dm.clone(), dtype.clone(), NIL) {
+                            .Object { .. } => mut_defs = .Some(jv(dm.clone(), dtype.clone(), NIL).to_owned()),
                             _ => {}
                         }
                     }

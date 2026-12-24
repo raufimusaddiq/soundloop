@@ -1,0 +1,45 @@
+namespace identity
+
+priv fn key_text(mut t: std.Tape) -> str {
+    let parts: [str; 8] = ["a", "B", "c", "-", "é", "\u{e000}", "\u{ffff}", "\u{1f600}"]
+    let out: str = ""
+    for _ in 0..t.uint_span(0, 3) { out.push(parts[t.uint_span(0, 7)]) }
+    out
+}
+
+priv fn utf16_less(a: str, b: str) -> bool {
+    let ua: Vec<u16> = utf16_units(a)
+    let ub: Vec<u16> = utf16_units(b)
+    for i in 0..std.num.min<u64>(ua.len(), ub.len()) {
+        if ua[i] != ub[i] { return ua[i] < ub[i] }
+    }
+    ua.len() < ub.len()
+}
+
+test "native-identity-byte-key-order-matches-utf16-order" {
+    verify.compare<(str, str), bool>(
+        .{ name: "key-order", seed: 3u64, trials: 2000u64 },
+        |mut t: std.Tape| -> (str, str) { (key_text(mut t), key_text(mut t)) },
+        |pair: (str, str)| -> bool { key_less(pair.0, pair.1) },
+        |pair: (str, str)| -> bool { utf16_less(pair.0, pair.1) },
+    )
+}
+
+test "native-identity-short-integers-match-number-formatting" {
+    verify.compare<str, str>(
+        .{ name: "numbers", seed: 5u64, trials: 2000u64 },
+        |mut t: std.Tape| -> str {
+            let parts: [str; 8] = ["-", "0", "1", "9", ".", "e", "5", "00000"]
+            let out: str = ""
+            for _ in 0..t.uint_span(0, 4) { out.push(parts[t.uint_span(0, 7)]) }
+            out.push_u64(t.uint_span(0, 1000000))
+            out
+        },
+        |text: str| -> str {
+            let out = std.bytes.Bytes.new()
+            write_number(text, mut out)
+            std.text.from_utf8_lossy(out.view_of())
+        },
+        |text: str| -> str { format_number(text) },
+    )
+}

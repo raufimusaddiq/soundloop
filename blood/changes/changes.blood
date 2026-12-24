@@ -283,41 +283,46 @@ priv fn find_first_by_id(rows: Vec<std.json.Value>, id: str) -> Option<std.json.
     }
 }
 
-priv fn apply_entity(score: std.json.Value, e: std.json.Value) -> Result<std.json.Value, str> {
+priv fn entity_field(e: std.json.Value) -> Result<str, str> {
     let kind = match as_kind_opt(field(e, "kind")) {
         .Ok(k) => k,
         .Err(err) => return .Err(err),
     }
-    let rest = delete_field(e, "kind")
-    let id = match as_id(field(rest, "id"), kind) {
-        .Ok(x) => x,
-        .Err(err) => return .Err(err),
+    match as_id(field(e, "id"), kind) {
+        .Ok(_) => .Ok(field_of_kind(kind) ?? "patterns"),
+        .Err(err) => .Err(err),
     }
-    let fname = field_of_kind(kind) ?? "patterns"
-    let rows = rows_of(score, fname)
-    let out: Vec<std.json.Value> = []
-    match find_index_by_id(rows, id) {
-        .Some(at) => {
-            let i: u64 = 0u64
-            while i < rows.len() {
-                if i == at {
-                    out.push(rest.clone())
-                } else {
-                    out.push(rows[i].clone())
+}
+
+priv fn apply_entities(move score: std.json.Value, entities: Vec<std.json.Value>) -> Result<std.json.Value, str> {
+    let names: Vec<str> = []
+    let targets: Vec<str> = []
+    for i in 0..entities.len() {
+        let name = match entity_field(entities[i]) {
+            .Ok(value) => value,
+            .Err(err) => return .Err(err),
+        }
+        if !names.contains(name.clone()) {
+            names.push(name.clone())
+        }
+        targets.push(name)
+    }
+    let next: std.json.Value = score
+    for n in 0..names.len() {
+        let rows = rows_of(next, names[n])
+        for i in 0..entities.len() {
+            if targets[i] != names[n] { continue }
+            let rest = delete_field(entities[i], "kind")
+            match find_index_by_id(rows, field_str(rest, "id") ?? "") {
+                .Some(at) => {
+                    let _ = rows.replace(at, rest) catch { std.NotFound { .. } => std.json.Value.Null }
                 }
-                i += 1u64
+                .None => rows.push(rest),
             }
         }
-        .None => {
-            let i: u64 = 0u64
-            while i < rows.len() {
-                out.push(rows[i].clone())
-                i += 1u64
-            }
-            out.push(rest)
-        }
+        next = set_field(next, names[n].clone(), list_value(rows))
     }
-    .Ok(set_field(score, fname, list_value(out)))
+    .Ok(next)
 }
 
 priv fn apply_removal(score: std.json.Value, rem: std.json.Value) -> Result<std.json.Value, str> {
@@ -610,13 +615,9 @@ pub fn apply(score: std.json.Value, edit: std.json.Value) -> Result<std.json.Val
         .Ok(v) => v,
         .Err(err) => return .Err(err),
     }
-    let j: u64 = 0u64
-    while j < replaces.len() {
-        match apply_entity(next, replaces[j]) {
-            .Ok(v) => next = v,
-            .Err(err) => return .Err(err),
-        }
-        j += 1u64
+    match apply_entities(std.mem.replace<std.json.Value>(mut next, .Null), replaces) {
+        .Ok(v) => next = v,
+        .Err(err) => return .Err(err),
     }
     match with_timeline(next, edit) {
         .Ok(v) => next = v,

@@ -201,7 +201,7 @@ priv fn dedup_roots(roots: Vec<Root>) -> Vec<Root> {
 priv fn text_has_root(text: view str, roots: [Root]) -> bool {
     for i in 0..roots.len() {
         let r: Root = roots[i]
-        if r.text.len() >= 2 && find_at(text, 0, r.text, r.mode).is_some() { return true }
+        if r.text.len() >= 2 && text.len() >= r.text.len() && find_at(text, 0, r.text, r.mode).is_some() { return true }
     }
     false
 }
@@ -210,16 +210,18 @@ priv fn needs_scrub(v: view std.json.Value, roots: [Root]) -> bool {
     match v {
         .Str { value } => text_has_root(value, roots),
         .List { items } => {
-            for i in 0..items.len() {
-                if needs_scrub(items.slice(i, i + 1)[0], roots) { return true }
+            let rows: [std.json.Value] = std.buf.view_of(items)
+            for i in 0..rows.len() {
+                if needs_scrub(rows[i], roots) { return true }
             }
             false
         },
         .Object { keys, values } => {
             let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let rows: [std.json.Value] = std.buf.view_of(values)
             for i in 0..n {
                 if text_has_root(keys.get(i), roots) { return true }
-                if needs_scrub(values.slice(i, i + 1)[0], roots) { return true }
+                if needs_scrub(rows[i], roots) { return true }
             }
             false
         },

@@ -52,8 +52,20 @@ priv fn value_text(v: std.json.Value) -> str {
     }
 }
 
-priv fn key(v: std.json.Value, name: str) -> std.json.Value {
-    v.get(name) ?? .Null
+priv const NIL: std.json.Value = .Null
+
+priv fn key(v: std.json.Value, name: str, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match v.get_view(name) {
+        .Some(x) => x,
+        .None => nil,
+    }
+}
+
+priv fn row(v: std.json.Value, i: u64, nil: std.json.Value) -> view std.json.Value from { v, nil } {
+    match v.at_view(i) {
+        .Some(x) => x,
+        .None => nil,
+    }
 }
 
 priv fn js_round(x: f64) -> f64 {
@@ -200,7 +212,7 @@ priv fn parse_args(args_value: std.json.Value) -> Result<PlanArgs, str> {
         return .Err("args must be a JSON object")
     }
     let sample_rate: u64 = DEFAULT_SAMPLE_RATE
-    let raw_rate = key(args_value, "sampleRate")
+    let raw_rate = key(args_value, "sampleRate", NIL)
     if !raw_rate.is_null() {
         match parse_frame_arg(raw_rate) {
             .Some(n) => if n >= 1u64 && n <= 384000u64 { sample_rate = n } else { return .Err("sampleRate must be an integer in 1..384000, got ${value_text(raw_rate)}") },
@@ -208,7 +220,7 @@ priv fn parse_args(args_value: std.json.Value) -> Result<PlanArgs, str> {
         }
     }
     let tap: str = "master"
-    let raw_tap = key(args_value, "tap")
+    let raw_tap = key(args_value, "tap", NIL)
     if !raw_tap.is_null() {
         tap = match raw_tap.as_str() {
             .Some(s) => s.clone(),
@@ -216,7 +228,7 @@ priv fn parse_args(args_value: std.json.Value) -> Result<PlanArgs, str> {
         }
     }
     let from_frame: Option<u64> = .None
-    let raw_from = key(args_value, "fromFrame")
+    let raw_from = key(args_value, "fromFrame", NIL)
     if !raw_from.is_null() {
         match parse_frame_arg(raw_from) {
             .Some(n) => from_frame = .Some(n),
@@ -224,7 +236,7 @@ priv fn parse_args(args_value: std.json.Value) -> Result<PlanArgs, str> {
         }
     }
     let until_frame: Option<u64> = .None
-    let raw_until = key(args_value, "untilFrame")
+    let raw_until = key(args_value, "untilFrame", NIL)
     if !raw_until.is_null() {
         match parse_frame_arg(raw_until) {
             .Some(n) => until_frame = .Some(n),
@@ -233,7 +245,7 @@ priv fn parse_args(args_value: std.json.Value) -> Result<PlanArgs, str> {
     }
     let max_seconds: Option<f64> = .None
     let max_seconds_text: str = "7200"
-    let raw_max = key(args_value, "maxSeconds")
+    let raw_max = key(args_value, "maxSeconds", NIL)
     if !raw_max.is_null() {
         match raw_max.as_f64() {
             .Some(x) => {
@@ -269,14 +281,14 @@ priv struct PluginRef {
 
 priv fn collect_plugins(score_value: std.json.Value, home: str) -> Result<Vec<PluginRef>, str> needs { plugrun.Plugins } {
     let out: Vec<PluginRef> = Vec.new<PluginRef>()
-    let chains = key(score_value, "chains")
-    let devices = key(score_value, "devices")
+    let chains = key(score_value, "chains", NIL)
+    let devices = key(score_value, "devices", NIL)
     for ci in 0..chains.len() {
-        let order = key(chains.at(ci) ?? .Null, "order")
+        let order = key(row(chains, ci, NIL), "order", NIL)
         for oi in 0..order.len() {
-            let did = (order.at(oi) ?? .Null).as_str() ?? ""
+            let did = row(order, oi, NIL).as_str() ?? ""
             for di in 0..devices.len() {
-                let d = devices.at(di) ?? .Null
+                let d = row(devices, di, NIL)
                 if (str_field(d, "id") ?? "") == did {
                     let typ = str_field(d, "type") ?? ""
                     if typ != "plugin" { continue }
@@ -291,7 +303,7 @@ priv fn collect_plugins(score_value: std.json.Value, home: str) -> Result<Vec<Pl
     .Ok(out)
 }
 
-priv fn dsl_instrument(d: std.json.Value) -> bool {
+priv fn dsl_instrument(d: std.json.Value, mut memo: dspcheck.Memo) -> bool {
     let source = match str_field(d, "patch") {
         .Some(name) => catalog.patch_source(name) ?? "",
         .None => match dspcheck.resolve(str_field(d, "source") ?? "") {
@@ -299,7 +311,7 @@ priv fn dsl_instrument(d: std.json.Value) -> bool {
             .Err(_) => "",
         },
     }
-    match dspcheck.describe(source) {
+    match dspcheck.describe_memo(mut memo, source) {
         .Ok(description) => (str_field(description, "kind") ?? "") == "instrument",
         .Err(_) => false,
     }
@@ -312,20 +324,20 @@ priv fn plugin_kind_of(plugins: Vec<PluginRef>, device_id: str) -> str {
     ""
 }
 
-priv fn chain_instrument(score_value: std.json.Value, track_id: str, plugins: Vec<PluginRef>) -> Option<str> {
-    let chains = key(score_value, "chains")
-    let devices = key(score_value, "devices")
+priv fn chain_instrument(score_value: std.json.Value, track_id: str, plugins: Vec<PluginRef>, mut memo: dspcheck.Memo) -> Option<str> {
+    let chains = key(score_value, "chains", NIL)
+    let devices = key(score_value, "devices", NIL)
     for ci in 0..chains.len() {
-        let ch = chains.at(ci) ?? .Null
+        let ch = row(chains, ci, NIL)
         if (str_field(ch, "owner") ?? "") != track_id { continue }
-        let order = key(ch, "order")
+        let order = key(ch, "order", NIL)
         for oi in 0..order.len() {
-            let did = (order.at(oi) ?? .Null).as_str() ?? ""
+            let did = row(order, oi, NIL).as_str() ?? ""
             for di in 0..devices.len() {
-                let d = devices.at(di) ?? .Null
+                let d = row(devices, di, NIL)
                 if (str_field(d, "id") ?? "") == did {
                     let typ = str_field(d, "type") ?? ""
-                    if instrument_type(typ) || (typ == "dsl" && dsl_instrument(d)) { return .Some(typ) }
+                    if instrument_type(typ) || (typ == "dsl" && dsl_instrument(d, mut memo)) { return .Some(typ) }
                     if typ == "plugin" && plugin_kind_of(plugins, did) == "instrument" { return .Some("plugin") }
                 }
             }
@@ -340,12 +352,12 @@ priv fn find_audio_frames(v: std.json.Value) -> Option<f64> {
         .Some(x) => return .Some(x),
         .None => {},
     }
-    let meta = key(v, "meta")
+    let meta = key(v, "meta", NIL)
     match num_field(meta, "frames") {
         .Some(x) => return .Some(x),
         .None => {},
     }
-    let left = key(v, "left")
+    let left = key(v, "left", NIL)
     if left.is_array() { return .Some(left.len().to_f64()) }
     .None
 }
@@ -363,7 +375,7 @@ priv fn find_audio_rate(v: std.json.Value) -> Option<f64> {
         .Some(x) => return .Some(x),
         .None => {},
     }
-    let meta = key(v, "meta")
+    let meta = key(v, "meta", NIL)
     match num_field(meta, "sampleRate") {
         .Some(x) => return .Some(x),
         .None => {},
@@ -395,9 +407,9 @@ priv fn make_info(frames: f64, rate: f64, sr: u64) -> Option<clips.AudioSourceIn
 
 priv fn collect_audio_info(score_value: std.json.Value, inputs: renderinputs.Inputs, sr: u64) -> Map<str, clips.AudioSourceInfo> {
     let out: Map<str, clips.AudioSourceInfo> = Map.new()
-    let assets = key(score_value, "assets")
+    let assets = key(score_value, "assets", NIL)
     for i in 0..assets.len() {
-        let a = assets.at(i) ?? .Null
+        let a = row(assets, i, NIL)
         match make_audio_info(a, sr) {
             .Some(info) => {
                 match str_field(a, "id") {
@@ -412,7 +424,7 @@ priv fn collect_audio_info(score_value: std.json.Value, inputs: renderinputs.Inp
             .None => {},
         }
     }
-    let score_assets = key(score_value, "assets")
+    let score_assets = key(score_value, "assets", NIL)
     for i in 0..inputs.asset_meta.len() {
         let meta = inputs.asset_meta[i]
         match make_info(meta.frames.to_f64(), meta.source_rate.to_f64(), sr) {
@@ -421,7 +433,7 @@ priv fn collect_audio_info(score_value: std.json.Value, inputs: renderinputs.Inp
                 out.insert(k.clone(), info)
                 if score_assets.is_array() {
                     for ai in 0..score_assets.len() {
-                        let a = score_assets.at(ai) ?? .Null
+                        let a = row(score_assets, ai, NIL)
                         let aid = str_field(a, "id") ?? ""
                         let ahash = str_field(a, "hash") ?? ""
                         if (aid.len() > 0 && aid == k) || (ahash.len() > 0 && ahash == k) {
@@ -466,7 +478,7 @@ priv fn track_audio_end(clips_list: std.json.Value, track_id: str, sr: u64, tm: 
     let vec: Vec<clips.AudioClip> = Vec.filled(clips_list.len(), clip_tmpl)
     let ci: u64 = 0u64
     while ci < clips_list.len() {
-        let c = clips_list.at(ci) ?? .Null
+        let c = row(clips_list, ci, NIL)
         if !bool_field(c, "muted") {
             let asset = str_field(c, "asset") ?? ""
             match info_map.lookup(asset) {
@@ -477,12 +489,12 @@ priv fn track_audio_end(clips_list: std.json.Value, track_id: str, sr: u64, tm: 
                 },
             }
         }
-        let anchor_v = key(c, "anchor")
+        let anchor_v = key(c, "anchor", NIL)
         let anchor: clips.Anchor = match opt_int_field(anchor_v, "tick") {
             .Some(t) => clips.Anchor.Tick { tick: t },
             .None => clips.Anchor.Frame { frame: opt_int_field(anchor_v, "frame") ?? 0i64 },
         }
-        let wv = key(c, "warp")
+        let wv = key(c, "warp", NIL)
         let warp: Option<clips.WarpSpec> = if wv.is_object() {
             Option.Some(clips.WarpSpec {
                 mode: warp_mode(str_field(wv, "mode") ?? "none"),
@@ -521,19 +533,19 @@ priv fn track_audio_end(clips_list: std.json.Value, track_id: str, sr: u64, tm: 
 
 priv fn frozen_end_tick_f(raw_track: std.json.Value, patterns: std.json.Value, pattern_index: Map<str, u64>, clamp_tick: f64, frozen_pattern: str) -> f64 {
     let end_tick: f64 = 0.0
-    let clips_list = key(raw_track, "clips")
+    let clips_list = key(raw_track, "clips", NIL)
     for ci in 0..clips_list.len() {
-        let c = clips_list.at(ci) ?? .Null
+        let c = row(clips_list, ci, NIL)
         let pid = str_field(c, "pattern") ?? ""
         let pidx = match pattern_index.lookup(pid) { .Some(x) => x, .None => continue }
-        let pat = patterns.at(pidx) ?? .Null
+        let pat = row(patterns, pidx, NIL)
         let plen: f64 = (opt_int_field(pat, "length") ?? 0i64).to_f64()
         let at: f64 = (opt_int_field(c, "at") ?? 0i64).to_f64()
         let repeats: f64 = (opt_int_field(c, "repeats") ?? 1i64).to_f64()
         let start: f64 = at + (if repeats > 1.0 { repeats - 1.0 } else { 0.0 }) * plen
-        let notes = key(pat, "notes")
+        let notes = key(pat, "notes", NIL)
         for ni in 0..notes.len() {
-            let n = notes.at(ni) ?? .Null
+            let n = row(notes, ni, NIL)
             let nat: f64 = (opt_int_field(n, "at") ?? 0i64).to_f64()
             let ndur: f64 = (opt_int_field(n, "duration") ?? 0i64).to_f64()
             let ne: f64 = nat + ndur
@@ -546,17 +558,27 @@ priv fn frozen_end_tick_f(raw_track: std.json.Value, patterns: std.json.Value, p
 }
 
 pub fn plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
-    build_plan(score_value, args_value, inputs, false)
+    let memo = dspcheck.Memo.new()
+    build_plan(score_value, args_value, inputs, false, mut memo)
+}
+
+pub fn plan_memo(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs, mut memo: dspcheck.Memo) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+    build_plan(score_value, args_value, inputs, false, mut memo)
 }
 
 pub fn bounce_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
-    build_plan(score_value, args_value, inputs, true)
+    let memo = dspcheck.Memo.new()
+    build_plan(score_value, args_value, inputs, true, mut memo)
 }
 
-priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs, with_warning: bool) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+pub fn bounce_plan_memo(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs, mut memo: dspcheck.Memo) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+    build_plan(score_value, args_value, inputs, true, mut memo)
+}
+
+priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inputs: renderinputs.Inputs, with_warning: bool, mut memo: dspcheck.Memo) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     let args: PlanArgs = parse_args(args_value)?
-    score.validate(score_value)?
-    let plugin_refs: Vec<PluginRef> = collect_plugins(score_value.clone(), inputs.home.clone())?
+    let checked = score.check(score_value)?
+    let plugin_refs: Vec<PluginRef> = collect_plugins(score_value, inputs.home)?
     let tm: timing.Timing = timing.parse(score_value)?
     let ir_frames: Vec<routing.IrFrames> = Vec.new<routing.IrFrames>()
     for i in 0..inputs.ir_meta.len() {
@@ -577,24 +599,24 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
     }
     let ropts = routing.Options { sample_rate: args.sample_rate.to_f64(), plugins: plugin_entries, ir_frames: ir_frames }
     let graph: std.json.Value = routing.graph_with(score_value, ropts)?
-    let nodes = key(graph, "nodes")
-    let edges = key(graph, "edges")
-    let graph_order = key(graph, "order")
+    let nodes = key(graph, "nodes", NIL)
+    let edges = key(graph, "edges", NIL)
+    let graph_order = key(graph, "order", NIL)
     let node_index: Map<str, u64> = Map.new()
     for i in 0..nodes.len() {
-        let n = nodes.at(i) ?? .Null
+        let n = row(nodes, i, NIL)
         node_index.insert(str_field(n, "id") ?? "", i)
     }
     match node_index.lookup(args.tap) {
         .Some(_) => {},
         .None => return .Err("tap: missing node ${args.tap}"),
     }
-    let expanded: std.json.Value = score.expand(score_value)?
-    let raw_tracks = key(score_value, "tracks")
-    let patterns = key(score_value, "patterns")
+    let expanded: std.json.Value = score.expand_checked(checked)
+    let raw_tracks = key(score_value, "tracks", NIL)
+    let patterns = key(score_value, "patterns", NIL)
     let pattern_index: Map<str, u64> = Map.new()
     for i in 0..patterns.len() {
-        let p = patterns.at(i) ?? .Null
+        let p = row(patterns, i, NIL)
         pattern_index.insert(str_field(p, "id") ?? "", i)
     }
     let audio_info = collect_audio_info(score_value, inputs, args.sample_rate)
@@ -605,11 +627,11 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
     let tracks_out = std.buf.new<std.json.Value>()
     let score_end: u64 = 0u64
     for ti in 0..expanded.len() {
-        let et = expanded.at(ti) ?? .Null
+        let et = row(expanded, ti, NIL)
         let id = str_field(et, "id") ?? ""
         let name = str_field(et, "name") ?? ""
-        let raw_track = raw_tracks.at(ti) ?? .Null
-        let frozen = key(raw_track, "frozen")
+        let raw_track = row(raw_tracks, ti, NIL)
+        let frozen = key(raw_track, "frozen", NIL)
         let frozen_pattern = str_field(frozen, "pattern") ?? ""
         let has_frozen_end: bool = frozen.get_view("endTick").is_some()
         let frozen_clamp: f64 = match frozen.get_view("endTick") {
@@ -621,24 +643,24 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
             .None => 0.0,
         }
         baked_tail.insert(id.clone(), baked_ms)
-        let notes = key(et, "notes")
+        let notes = key(et, "notes", NIL)
         let end_tick: f64 = if has_frozen_end {
             frozen_end_tick_f(raw_track, patterns, pattern_index, frozen_clamp, frozen_pattern)
         } else {
             let e: f64 = 0.0
             for ni in 0..notes.len() {
-                let n = notes.at(ni) ?? .Null
+                let n = row(notes, ni, NIL)
                 let nat: f64 = (opt_int_field(n, "at") ?? 0i64).to_f64()
                 let ndur: f64 = (opt_int_field(n, "duration") ?? 0i64).to_f64()
                 e = js_max(e, nat + ndur)
             }
             e
         }
-        let clips_list = key(raw_track, "audioClips")
+        let clips_list = key(raw_track, "audioClips", NIL)
         let audio_count: u64 = {
             let cnt: u64 = 0u64
             for ai in 0..clips_list.len() {
-                if !bool_field(clips_list.at(ai) ?? .Null, "muted") { cnt += 1u64 }
+                if !bool_field(row(clips_list, ai, NIL), "muted") { cnt += 1u64 }
             }
             cnt
         }
@@ -657,7 +679,7 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
         let end_frame = timing.frame_at(tm, track_end_tick, sr)
         if end_frame > score_end { score_end = end_frame }
         if audio_end > score_end { score_end = audio_end }
-        let chain_inst: Option<str> = chain_instrument(score_value, id, plugin_refs)
+        let chain_inst: Option<str> = chain_instrument(score_value, id, plugin_refs, mut memo)
         let instrument: Option<str> = match chain_inst {
             .Some(x) => .Some(x.clone()),
             .None => if notes.len() > 0u64 { .Some(default_instrument(id)) } else { .None },
@@ -676,7 +698,7 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
         let live: bool = false
         match node_index.lookup(id) {
             .Some(ni) => {
-                let n = nodes.at(ni) ?? .Null
+                let n = row(nodes, ni, NIL)
                 silent = bool_field(n, "silent")
                 live = bool_field(n, "live")
             },
@@ -698,9 +720,9 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
     let tails: Map<str, f64> = Map.new()
     let tail_ms: f64 = 0.0
     for oi in 0..graph_order.len() {
-        let id = (graph_order.at(oi) ?? .Null).as_str() ?? ""
+        let id = row(graph_order, oi, NIL).as_str() ?? ""
         let ni: u64 = match node_index.lookup(id) { .Some(x) => x, .None => continue }
-        let n = nodes.at(ni) ?? .Null
+        let n = row(nodes, ni, NIL)
         if !bool_field(n, "live") { continue }
         let baked = baked_tail.lookup(id) ?? 0.0
         let upstream = tails.lookup(id) ?? 0.0
@@ -711,7 +733,7 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
         tail_ms = js_max(tail_ms, total)
         let id_end = end_ticks.lookup(id) ?? 0u64
         for ei in 0..edges.len() {
-            let e = edges.at(ei) ?? .Null
+            let e = row(edges, ei, NIL)
             if (str_field(e, "from") ?? "") != id { continue }
             if (str_field(e, "via") ?? "") == "sidechain" { continue }
             if !bool_field(e, "active") { continue }
@@ -724,7 +746,7 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
     }
     let tail_frames_f: f64 = ms_to_frames_f(tail_ms, sr)
     let tap_idx: u64 = match node_index.lookup(args.tap) { .Some(x) => x, .None => return .Err("tap: missing node ${args.tap}") }
-    let tap_node = nodes.at(tap_idx) ?? .Null
+    let tap_node = row(nodes, tap_idx, NIL)
     let latency_frames_f: f64 = ms_to_frames_f(num_field(tap_node, "pathMs") ?? 0.0, sr)
     let from_frame: u64 = args.from_frame ?? 0u64
     let until_f: f64 = match args.until_frame {
@@ -761,14 +783,14 @@ priv fn build_plan(score_value: std.json.Value, args_value: std.json.Value, inpu
     let bpm: f64 = match num_field(score_value, "bpm") { .Some(x) => x, .None => 120.0 }
     let edges_out = std.buf.new<std.json.Value>()
     for ei in 0..edges.len() {
-        let e = edges.at(ei) ?? .Null
+        let e = row(edges, ei, NIL)
         let eo = std.json.object()
         eo.push("from", s_val(str_field(e, "from") ?? ""))
         eo.push("to", s_val(str_field(e, "to") ?? ""))
         eo.push("via", s_val(str_field(e, "via") ?? ""))
-        let tap_v = key(e, "tap")
+        let tap_v = key(e, "tap", NIL)
         if tap_v.is_str() { eo.push("tap", tap_v) }
-        let gain_v = key(e, "gainDb")
+        let gain_v = key(e, "gainDb", NIL)
         if gain_v.is_number() { eo.push("gainDb", gain_v) }
         eo.push("alignmentFrames", f_val(ms_to_frames_f(num_field(e, "alignmentMs") ?? 0.0, sr)))
         eo.push("active", b_val(bool_field(e, "active")))

@@ -45,15 +45,15 @@ priv fn int_str(x: i64) -> str {
 }
 
 priv fn sec_num(section: std.json.Value, key: str) -> Option<f64> {
-    match jget(section, key) {
-        .Number { .. } => jget(section, key).as_f64(),
+    match jv(section, key, NIL) {
+        .Number { .. } => jv(section, key, NIL).as_f64(),
         _ => .None,
     }
 }
 
 priv fn sec_int(section: std.json.Value, key: str) -> Option<i64> {
-    match jget(section, key) {
-        .Number { .. } => match jget(section, key).as_f64() {
+    match jv(section, key, NIL) {
+        .Number { .. } => match jv(section, key, NIL).as_f64() {
             .Some(x) => if std.f64.is_finite(x) && x == std.f64.trunc(x) { .Some(x.to_i64()) } else { .None },
             .None => .None,
         },
@@ -158,14 +158,14 @@ priv fn judge_local(book_value: std.json.Value, id: str, value: Option<f64>) -> 
 }
 
 priv fn rule_status(e: std.json.Value) -> str {
-    match jget(e, "status") {
+    match jv(e, "status", NIL) {
         .Str { value } => value.clone(),
         _ => "unknown",
     }
 }
 
 priv fn rule_id(e: std.json.Value) -> str {
-    jtext(jget(e, "rule"))
+    jtext(jv(e, "rule", NIL))
 }
 
 priv fn make_context(expect: str, source: str) -> std.json.Value {
@@ -184,7 +184,7 @@ priv fn make_expectation(expect: str, source: str) -> std.json.Value {
 pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: std.json.Value, opts: std.json.Value) -> Result<std.json.Value, str> {
     if !(sections_value is .List { .. }) { return .Err("INVALID_ARGUMENT: sections must be an array") }
     if !std.f64.is_finite(sr) || sr <= 0.0 { return .Err("INVALID_ARGUMENT: sample rate must be positive") }
-    let sections: Vec<std.json.Value> = json_rows(sections_value.clone())
+    let sections: Vec<view std.json.Value> = json_rows(sections_value.clone())
     let book_value: std.json.Value = book()?
     let stats: Vec<SecStats> = Vec.new()
     for i in 0..sections.len() {
@@ -192,16 +192,16 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
     }
     let expectations: Vec<std.json.Value> = Vec.new()
     for i in 0..sections.len() {
-        let prev: std.json.Value = if i > 0 { sections[i - 1].clone() } else { .Null }
+        let prev: std.json.Value = if i > 0 { sections[i - 1].to_owned() } else { .Null }
         expectations.push(section_expectation(sections[i].clone(), prev, opts))
     }
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..sections.len() {
-        let s: std.json.Value = sections[i].clone()
+        let s: view std.json.Value = sections[i]
         let st: SecStats = stats[i].clone()
-        let role: str = jtext(jget(s, "role"))
-        let expect: str = jtext(jget(expectations[i].clone(), "expect"))
-        let source: str = jtext(jget(expectations[i].clone(), "source"))
+        let role: str = jtext(jv(s, "role", NIL))
+        let expect: str = jtext(jv(expectations[i].clone(), "expect", NIL))
+        let source: str = jtext(jv(expectations[i].clone(), "source", NIL))
         if !st.valid || (role.len() == 0 && source == "default") { continue }
         let label: str = if role.len() > 0 { role.clone() } else { "section" }
         let from_bar: Option<i64> = sec_int(s.clone(), "fromBar")
@@ -257,7 +257,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
             let mut_k: i64 = k
             while mut_k >= 0 {
                 let ku: u64 = mut_k.to_u64()
-                let ex: str = jtext(jget(expectations[ku].clone(), "expect"))
+                let ex: str = jtext(jv(expectations[ku].clone(), "expect", NIL))
                 if ex != "lift" && stats[ku].valid {
                     found_opt = .Some(mut_k)
                     break
@@ -277,7 +277,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
                 },
                 .Some(j) => {
                     let ju: u64 = j.to_u64()
-                    let b: std.json.Value = sections[ju].clone()
+                    let b: view std.json.Value = sections[ju]
                     let bs: SecStats = stats[ju].clone()
                     let s_lufs: Option<f64> = sec_num(s.clone(), "lufs")
                     let b_lufs: Option<f64> = sec_num(b.clone(), "lufs")
@@ -309,7 +309,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
                         if rule_status(rules_vec[ai].clone()) == "pass" { lifts.push(axes[ai].clone()) }
                     }
                     let status: str = all_warn(.List { items: rules_arr.clone() })
-                    let b_role: str = jtext(jget(b.clone(), "role"))
+                    let b_role: str = jtext(jv(b.clone(), "role", NIL))
                     let b_label: str = if b_role.len() > 0 { b_role.clone() } else { "section" }
                     let b_bar: Option<i64> = sec_int(b.clone(), "fromBar")
                     let b_where: str = match b_bar {
@@ -359,7 +359,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
         } else if is_prep_role(role.clone()) {
             if i + 1 >= sections.len() { continue }
             let next: std.json.Value = expectations[i + 1].clone()
-            let next_expect: str = jtext(jget(next.clone(), "expect"))
+            let next_expect: str = jtext(jv(next.clone(), "expect", NIL))
             let build: f64 = st.last25 - st.first25
             let pull: f64 = st.last10 - st.whole
             let r0: std.json.Value = judge_local(book_value, "section.prepBuild", .Some(build))
@@ -376,7 +376,7 @@ pub fn critique_section_roles(channels: Vec<Vec<f32>>, sr: f64, sections_value: 
             o.push("id", .Str { value: id })
             if next_expect != "lift" {
                 o.push("status", .Str { value: "pass" })
-                o.push("evidence", .Str { value: "${mut_where}: next section is not expected to lift (${jtext(jget(next.clone(), "source"))}); preparation not judged; ${f1_str(build)} dB across the section".clone() })
+                o.push("evidence", .Str { value: "${mut_where}: next section is not expected to lift (${jtext(jv(next.clone(), "source", NIL))}); preparation not judged; ${f1_str(build)} dB across the section".clone() })
                 o.push("suggestion", .Str { value: "" })
             } else {
                 let status: str = all_warn(.List { items: rules_arr.clone() })

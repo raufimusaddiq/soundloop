@@ -37,15 +37,15 @@ priv fn validate_math_call(mut c: Checker, name: str, args: Vec<view std.json.Va
 }
 
 priv fn delay_max_of(c: Checker, node: std.json.Value) -> u64 fails { DslError } {
-    if jtype(node) != "MemberExpression" || jbool((node.get_view("computed") ?? std.json.Value.Null)) || jtype((node.get_view("object") ?? std.json.Value.Null)) != "Identifier" || jtype((node.get_view("property") ?? std.json.Value.Null)) != "Identifier" {
+    if jtype(node) != "MemberExpression" || jbool(jf(node, "computed", NIL)) || jtype(jf(node, "object", NIL)) != "Identifier" || jtype(jf(node, "property", NIL)) != "Identifier" {
         fail err_at(node, "delay argument must be d.<delayName>", "example: readDelay(d.echo, 1200)")
     }
-    let obj = (node.get_view("object") ?? std.json.Value.Null)
-    let prop_node = (node.get_view("property") ?? std.json.Value.Null)
-    if jstr((obj.get_view("name") ?? std.json.Value.Null)) != c.sp.d {
+    let obj = jf(node, "object", NIL)
+    let prop_node = jf(node, "property", NIL)
+    if jstr(jf(obj, "name", NIL)) != c.sp.d {
         fail err_at(node, "delay argument must reference the d parameter", "example: readDelay(d.echo, 1200)")
     }
-    let prop = jstr((prop_node.get_view("name") ?? std.json.Value.Null))
+    let prop = jstr(jf(prop_node, "name", NIL))
     for i in 0..c.delays.len() {
         if c.delays[i].name == prop {
             return c.delays[i].max
@@ -67,13 +67,13 @@ priv fn validate_read_table(mut c: Checker, name: str, args: Vec<view std.json.V
     }
     let tnode = args[0].clone()
     let example: str = if is2d { "example: ${name}(t.wt, morph, phase)" } else { "example: ${name}(t.wt, phase)" }
-    if jtype(tnode) != "MemberExpression" || jbool((tnode.get_view("computed") ?? std.json.Value.Null)) || jtype((tnode.get_view("object") ?? std.json.Value.Null)) != "Identifier" || jtype((tnode.get_view("property") ?? std.json.Value.Null)) != "Identifier" {
+    if jtype(tnode) != "MemberExpression" || jbool(jf(tnode, "computed", NIL)) || jtype(jf(tnode, "object", NIL)) != "Identifier" || jtype(jf(tnode, "property", NIL)) != "Identifier" {
         fail err_at(tnode, "table argument must be t.<tableName>", example)
     }
     if c.sp.t.len() == 0 {
         fail err_at(tnode, "${name}() needs the table parameter", "add t as the last parameter: function voice(v, p, s, d, t) / function process(inL, inR, p, s, d, ctx, t)")
     }
-    if jstr(((tnode.get_view("object") ?? std.json.Value.Null).get_view("name") ?? std.json.Value.Null)) != c.sp.t {
+    if jstr(jf(jf(tnode, "object", NIL), "name", NIL)) != c.sp.t {
         fail err_at(tnode, "table argument must reference the t parameter", example)
     }
     let _rf = member_ref(mut c, tnode, false)?
@@ -121,25 +121,25 @@ priv fn validate_model_call(mut c: Checker, name: str, args: Vec<view std.json.V
 }
 
 priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
-    if jbool((node.get_view("optional") ?? std.json.Value.Null)) {
+    if jbool(jf(node, "optional", NIL)) {
         fail err_at(node, "optional calls are not allowed in DSP code", "")
     }
-    let args = jlist((node.get_view("arguments") ?? std.json.Value.Null))
+    let args = jlist(jf(node, "arguments", NIL))
     for i in 0..args.len() {
         if jtype(args[i]) == "SpreadElement" {
             fail err_at(node, "spread arguments are not allowed in DSP code", "")
         }
     }
-    let callee = (node.get_view("callee") ?? std.json.Value.Null)
+    let callee = jf(node, "callee", NIL)
     let ct = jtype(callee)
     if ct == "MemberExpression" {
-        let obj = (callee.get_view("object") ?? std.json.Value.Null)
-        let propn = (callee.get_view("property") ?? std.json.Value.Null)
-        if jtype(obj) == "Identifier" && jstr((obj.get_view("name") ?? std.json.Value.Null)) == "Math" && !jbool((callee.get_view("computed") ?? std.json.Value.Null)) && jtype(propn) == "Identifier" {
-            validate_math_call(mut c, jstr((propn.get_view("name") ?? std.json.Value.Null)), args, node)?
+        let obj = jf(callee, "object", NIL)
+        let propn = jf(callee, "property", NIL)
+        if jtype(obj) == "Identifier" && jstr(jf(obj, "name", NIL)) == "Math" && !jbool(jf(callee, "computed", NIL)) && jtype(propn) == "Identifier" {
+            validate_math_call(mut c, jstr(jf(propn, "name", NIL)), args, node)?
             return
         }
-        if jtype(obj) == "Identifier" && jstr((obj.get_view("name") ?? std.json.Value.Null)) == "console" {
+        if jtype(obj) == "Identifier" && jstr(jf(obj, "name", NIL)) == "console" {
             fail err_at(node, "console is not available in DSP code", "")
         }
         fail err_at(node, "only Math.* and built-in DSP functions can be called with property syntax", "methods on objects are not available")
@@ -147,7 +147,7 @@ priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
     if ct != "Identifier" {
         fail err_at(node, "closures are not allowed in DSP code", "closures are not allowed in DSP code — call Math.*, a built-in, or a top-level helper function")
     }
-    let name = jstr((callee.get_view("name") ?? std.json.Value.Null))
+    let name = jstr(jf(callee, "name", NIL))
     if name == "fract" {
         expect_arity(name, args, 1, "fract(x)", node)?
         validate_expr(mut c, args[0])?
@@ -268,14 +268,14 @@ priv fn validate_call(mut c: Checker, node: std.json.Value) fails { DslError } {
 }
 
 priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslError } {
-    let op = jstr((node.get_view("operator") ?? std.json.Value.Null))
+    let op = jstr(jf(node, "operator", NIL))
     if op != "=" && op != "+=" && op != "-=" && op != "*=" && op != "/=" && op != "%=" && op != "**=" {
         fail err_at(node, "unsupported assignment operator ${op}", "allowed: = += -= *= /= %= **=")
     }
-    let left = (node.get_view("left") ?? std.json.Value.Null)
+    let left = jf(node, "left", NIL)
     let lt = jtype(left)
     if lt == "Identifier" {
-        let name = jstr((left.get_view("name") ?? std.json.Value.Null))
+        let name = jstr(jf(left, "name", NIL))
         let found = lookup_local(c, name)
         match found {
             .Some(local) => {
@@ -285,7 +285,7 @@ priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslErr
                 if local.loop_counter {
                     fail err_at(left, "for loop counter \"${name}\" cannot be assigned inside the loop body", "")
                 }
-                validate_expr(mut c, (node.get_view("right") ?? std.json.Value.Null))?
+                validate_expr(mut c, jf(node, "right", NIL))?
                 return
             },
             .None => {
@@ -304,7 +304,7 @@ priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslErr
     if lt == "MemberExpression" {
         let rf = member_ref(mut c, left, true)?
         if rf.kind == "state" {
-            validate_expr(mut c, (node.get_view("right") ?? std.json.Value.Null))?
+            validate_expr(mut c, jf(node, "right", NIL))?
             return
         }
         fail err_at(left, "only state properties (s.<name>) and local variables are assignable", "parameters p.*, voice fields v.* and ctx.* are read-only")
@@ -313,10 +313,10 @@ priv fn validate_assignment(mut c: Checker, node: std.json.Value) fails { DslErr
 }
 
 priv fn validate_update(mut c: Checker, node: std.json.Value) fails { DslError } {
-    let arg = (node.get_view("argument") ?? std.json.Value.Null)
+    let arg = jf(node, "argument", NIL)
     let at = jtype(arg)
     if at == "Identifier" {
-        let name = jstr((arg.get_view("name") ?? std.json.Value.Null))
+        let name = jstr(jf(arg, "name", NIL))
         let found = lookup_local(c, name)
         match found {
             .Some(local) => {
@@ -344,7 +344,7 @@ priv fn validate_update(mut c: Checker, node: std.json.Value) fails { DslError }
 }
 
 priv fn validate_return(mut c: Checker, node: std.json.Value) fails { DslError } {
-    let arg = (node.get_view("argument") ?? std.json.Value.Null)
+    let arg = jf(node, "argument", NIL)
     let at = jtype(arg)
     if c.kind == "helper" || (c.kind == "voice" && !c.stereo_voice) {
         if at == "" {
@@ -358,7 +358,7 @@ priv fn validate_return(mut c: Checker, node: std.json.Value) fails { DslError }
             fail err_at(node, "return needs a numeric expression or [outL, outR]", "")
         }
         if at == "ArrayExpression" {
-            let elems = jlist((arg.get_view("elements") ?? std.json.Value.Null))
+            let elems = jlist(jf(arg, "elements", NIL))
             if elems.len() != 2 {
                 fail err_at(arg, "stereo voice must return [outL, outR]", "example: return [x * 0.8, x * 0.3]")
             }
@@ -380,7 +380,7 @@ priv fn validate_return(mut c: Checker, node: std.json.Value) fails { DslError }
     if at != "ArrayExpression" {
         fail err_at(arg, "process must return [outL, outR]", "example: return [inL, inR]")
     }
-    let elems = jlist((arg.get_view("elements") ?? std.json.Value.Null))
+    let elems = jlist(jf(arg, "elements", NIL))
     if elems.len() != 2 {
         fail err_at(arg, "process must return [outL, outR]", "example: return [inL, inR]")
     }
@@ -398,7 +398,7 @@ priv fn expansion_ops(c: Checker, node: std.json.Value) -> u64 fails { DslError 
     if t == "" { return 0 }
     if t == "ForStatement" {
         let lp = normalize_loop(node)?
-        let body_cost = expansion_ops(c, (node.get_view("body") ?? std.json.Value.Null))?
+        let body_cost = expansion_ops(c, jf(node, "body", NIL))?
         return 1 + lp.iterations * body_cost
     }
     let n: u64 = 1
@@ -406,18 +406,16 @@ priv fn expansion_ops(c: Checker, node: std.json.Value) -> u64 fails { DslError 
         .Object { keys, values } => {
             let count = std.num.min<u64>(keys.len(), values.len())
             for i in 0..count {
-                let k = keys.get(i).clone()
-                if k == "loc" || k == "type" || k == "start" || k == "end" { continue }
-                if t == "ForStatement" && (k == "init" || k == "test" || k == "update") { continue }
-                let v = values.get(i).clone()
-                match v {
+                if skipped_key(keys[i]) { continue }
+                if t == "ForStatement" && (keys[i] == "init" || keys[i] == "test" || keys[i] == "update") { continue }
+                match values[i] {
                     .Object { .. } => {
-                        if jtype(v) != "" {
-                            n += expansion_ops(c, v)?
+                        if jtype(values[i]) != "" {
+                            n += expansion_ops(c, values[i])?
                         }
                     },
                     .List { .. } => {
-                        n += expansion_ops(c, v)?
+                        n += expansion_ops(c, values[i])?
                     },
                     _ => {}
                 }
@@ -460,16 +458,16 @@ priv fn validate_bodies(mut c: Checker) fails { DslError } {
     c.locals.truncate(0)
     c.scope_starts.truncate(0)
     push_scope(mut c)
-    validate_block(mut c, (c.mode_fn.get_view("body") ?? std.json.Value.Null), false)?
-    let _ = expansion_ops(c, (c.mode_fn.get_view("body") ?? std.json.Value.Null))?
+    validate_block(mut c, jf(c.mode_fn, "body", NIL), false)?
+    let _ = expansion_ops(c, jf(c.mode_fn, "body", NIL))?
 }
 
 priv fn validate_entry_returns(c: Checker) fails { DslError } {
-    let missing = missing_return(c, (c.mode_fn.get_view("body") ?? std.json.Value.Null))?
+    let missing = missing_return(c, jf(c.mode_fn, "body", NIL))?
     if !missing.found { return }
     let is_voice = c.mode == "instrument"
     let what: str = if is_voice { "voice()" } else { "process()" }
     let value: str = if is_voice { "a number or [outL, outR]" } else { "[outL, outR]" }
     let h: str = if missing.hint.len() > 0 { missing.hint.clone() } else { "add a return statement at the end of ${what}" }
-    fail err_at(missing.node, "${what} must return ${value} on every control path", h)
+    fail mk_err(missing.line, missing.col, "${what} must return ${value} on every control path", h)
 }

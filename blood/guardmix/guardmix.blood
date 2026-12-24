@@ -190,7 +190,7 @@ priv fn build_detail(devices: Vec<std.json.Value>) -> Map<str, std.json.Value> {
     map
 }
 
-priv fn describe_dsl(devices: Vec<std.json.Value>) -> Map<str, std.json.Value> {
+priv fn describe_dsl(devices: Vec<std.json.Value>, mut memo: dspcheck.Memo) -> Map<str, std.json.Value> {
     let out: Map<str, std.json.Value> = Map.new()
     for d in devices {
         if text(d, "type", "") != "dsl" { continue }
@@ -201,7 +201,7 @@ priv fn describe_dsl(devices: Vec<std.json.Value>) -> Map<str, std.json.Value> {
             }
         }
         if source.trim().is_empty() { continue }
-        match dspcheck.describe(source) {
+        match dspcheck.describe_memo(mut memo, source) {
             .Ok(description) => { let _ = out.insert(id_of(d), description) },
             .Err(_) => {},
         }
@@ -255,10 +255,10 @@ priv fn check_dsl_bindings(mut errs: Vec<str>, d: std.json.Value, id: str, descr
 
 priv const TABLE_BANKS: [str; 3] = ["analog_morph", "vocal_formant", "glass_bell"]
 
-priv fn parse_model(score: std.json.Value) -> Model {
+priv fn parse_model(score: std.json.Value, mut memo: dspcheck.Memo) -> Model {
     let devices = rows_of(score, "devices")
     Model {
-        dsl: describe_dsl(rows_of(score, "devices")),
+        dsl: describe_dsl(rows_of(score, "devices"), mut memo),
         bpm: num_of(score, "bpm", 0.0),
         tracks: rows_of(score, "tracks"),
         buses: rows_of(score, "buses"),
@@ -1166,9 +1166,9 @@ priv fn check_lanes(mut errs: Vec<str>, m: Model) {
     }
 }
 
-priv fn mix_errors(score: std.json.Value) -> Vec<str> {
+priv fn mix_errors(score: std.json.Value, mut memo: dspcheck.Memo) -> Vec<str> {
     let errs: Vec<str> = []
-    let m = parse_model(score)
+    let m = parse_model(score, mut memo)
     check_dup_collection(mut errs, m.tracks, "track")
     check_dup_collection(mut errs, m.buses, "bus")
     check_dup_collection(mut errs, m.returns, "return")
@@ -1239,10 +1239,16 @@ priv fn invalid_mix(errs: Vec<str>) -> std.json.Value {
 }
 
 pub fn mix_messages(score_value: std.json.Value) -> Vec<str> {
-    mix_errors(score_value)
+    let memo = dspcheck.Memo.new()
+    mix_errors(score_value, mut memo)
 }
 
 pub fn validate(score_value: std.json.Value) -> Result<(), std.json.Value> {
+    let memo = dspcheck.Memo.new()
+    validate_memo(score_value, mut memo)
+}
+
+pub fn validate_memo(score_value: std.json.Value, mut memo: dspcheck.Memo) -> Result<(), std.json.Value> {
     match score.validate_detailed(score_value) {
         .Err((reason, details)) => return .Err(errors.project_details(reason, "", details)),
         .Ok(_) => {},
@@ -1259,7 +1265,7 @@ pub fn validate(score_value: std.json.Value) -> Result<(), std.json.Value> {
             }
         }
     }
-    let errs = mix_errors(score_value)
+    let errs = mix_errors(score_value, mut memo)
     if errs.len() == 0 { return .Ok(()) }
     .Err(invalid_mix(errs))
 }

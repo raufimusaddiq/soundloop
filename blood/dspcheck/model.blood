@@ -84,7 +84,8 @@ priv struct RefInfo {
 
 priv struct MissingRes {
     found: bool,
-    node: std.json.Value,
+    line: u64,
+    col: u64,
     hint: str,
 }
 
@@ -166,18 +167,18 @@ priv fn object_entries(node: std.json.Value, what: str) -> Vec<ObjEntry> fails {
     }
     let out: Vec<ObjEntry> = Vec.new<ObjEntry>()
     let seen: Set<str> = Set.new<str>()
-    let props = jlist((node.get_view("properties") ?? std.json.Value.Null))
+    let props = jlist(jf(node, "properties", NIL))
     for i in 0..props.len() {
-        let prop = props[i].clone()
-        if jtype(prop) != "Property" || jbool((prop.get_view("computed") ?? std.json.Value.Null)) || jstr((prop.get_view("kind") ?? std.json.Value.Null)) != "init" || jbool((prop.get_view("method") ?? std.json.Value.Null)) || jbool((prop.get_view("shorthand") ?? std.json.Value.Null)) {
+        let prop = props[i]
+        if jtype(prop) != "Property" || jbool(jf(prop, "computed", NIL)) || jstr(jf(prop, "kind", NIL)) != "init" || jbool(jf(prop, "method", NIL)) || jbool(jf(prop, "shorthand", NIL)) {
             fail err_at(prop, "${what} entries must be plain key: value pairs", "")
         }
-        let key_node = (prop.get_view("key") ?? std.json.Value.Null)
+        let key_node = jf(prop, "key", NIL)
         let key: str = ""
         if jtype(key_node) == "Identifier" {
-            key = jstr((key_node.get_view("name") ?? std.json.Value.Null))
+            key = jstr(jf(key_node, "name", NIL))
         } else if jtype(key_node) == "Literal" {
-            match (key_node.get_view("value") ?? std.json.Value.Null) {
+            match jf(key_node, "value", NIL) {
                 .Str { value } => { key = value.clone() },
                 _ => { key = "" },
             }
@@ -189,7 +190,7 @@ priv fn object_entries(node: std.json.Value, what: str) -> Vec<ObjEntry> fails {
             fail err_at(key_node, "duplicate key \"${key}\" in ${what}", "each name must be unique")
         }
         seen.insert(key.clone())
-        out.push(ObjEntry { key: key.clone(), key_node: key_node.to_owned(), value: (prop.get_view("value") ?? std.json.Value.Null).to_owned() })
+        out.push(ObjEntry { key: key.clone(), key_node: key_node.to_owned(), value: jf(prop, "value", NIL).to_owned() })
     }
     out
 }
@@ -253,10 +254,10 @@ priv fn check_shape_message(name: str, length: u64, frames: u64) -> str {
 }
 
 priv fn read_ref_node(key: str, node: std.json.Value, builtin_only: bool) -> RefInfo fails { DslError } {
-    if jtype(node) != "Literal" || !is_str_value((node.get_view("value") ?? std.json.Value.Null)) {
+    if jtype(node) != "Literal" || !is_str_value(jf(node, "value", NIL)) {
         fail err_at(node, "table \"${key}\" reference must be a string", "e.g. \"builtin:analog_morph\" or \"asset:<sha256>\"")
     }
-    let raw: str = jstr((node.get_view("value") ?? std.json.Value.Null))
+    let raw: str = jstr(jf(node, "value", NIL))
     let text: str = raw.clone()
     if builtin_only && !text.contains(":") {
         text = "builtin:${raw}"
@@ -271,7 +272,7 @@ priv fn read_ref_node(key: str, node: std.json.Value, builtin_only: bool) -> Ref
 
 priv fn read_table(mut c: Checker, e: ObjEntry) fails { DslError } {
     let key = e.key.clone()
-    let v = e.value.clone()
+    let v = e.value
     let vt = jtype(v)
     let kind: str = "slot"
     let ref_txt: str = ""
@@ -293,7 +294,7 @@ priv fn read_table(mut c: Checker, e: ObjEntry) fails { DslError } {
             ref_txt = "asset:${r.hash}"
         }
     } else if vt == "ArrayExpression" {
-        let elems = jlist((v.get_view("elements") ?? std.json.Value.Null))
+        let elems = jlist(jf(v, "elements", NIL))
         if elems.len() > MAX_INLINE_SAMPLES {
             fail err_at(v, "table \"${key}\" has ${elems.len()} literal samples, limit is ${MAX_INLINE_SAMPLES}", "use an asset or built-in table for larger data")
         }
@@ -353,7 +354,7 @@ priv fn read_table(mut c: Checker, e: ObjEntry) fails { DslError } {
             if jtype(arr) != "ArrayExpression" {
                 fail err_at(arr, "table \"${key}\" data must be an array of numbers", "")
             }
-            let elems = jlist((arr.get_view("elements") ?? std.json.Value.Null))
+            let elems = jlist(jf(arr, "elements", NIL))
             if elems.len() > MAX_INLINE_SAMPLES {
                 fail err_at(arr, "table \"${key}\" has ${elems.len()} literal samples, limit is ${MAX_INLINE_SAMPLES}", "use an asset or built-in table for larger data")
             }
@@ -397,7 +398,7 @@ priv fn read_table(mut c: Checker, e: ObjEntry) fails { DslError } {
 }
 
 priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError } {
-    let body = jlist((program.get_view("body") ?? std.json.Value.Null))
+    let body = jlist(jf(program, "body", NIL))
     let voice_node: std.json.Value = std.json.Value.Null
     let process_node: std.json.Value = std.json.Value.Null
     let has_voice: bool = false
@@ -410,25 +411,25 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
     let saw_poly: bool = false
     let top_names: Set<str> = Set.new<str>()
     for i in 0..body.len() {
-        let st = body[i].clone()
+        let st = body[i]
         let stt = jtype(st)
         if stt == "VariableDeclaration" {
-            if jstr((st.get_view("kind") ?? std.json.Value.Null)) != "const" {
+            if jstr(jf(st, "kind", NIL)) != "const" {
                 fail err_at(st, "top-level declarations must use const (params, state, delays, tables, polyphony)", "only local variables inside functions may use let")
             }
-            let decls = jlist((st.get_view("declarations") ?? std.json.Value.Null))
+            let decls = jlist(jf(st, "declarations", NIL))
             for j in 0..decls.len() {
-                let d = decls[j].clone()
-                if jtype((d.get_view("id") ?? std.json.Value.Null)) != "Identifier" {
+                let d = decls[j]
+                if jtype(jf(d, "id", NIL)) != "Identifier" {
                     fail err_at(d, "top-level declaration must bind a name", "")
                 }
-                let id = (d.get_view("id") ?? std.json.Value.Null)
-                let name: str = jstr((id.get_view("name") ?? std.json.Value.Null))
+                let id = jf(d, "id", NIL)
+                let name: str = jstr(jf(id, "name", NIL))
                 if top_names.contains(name) {
                     fail err_at(id, "duplicate top-level declaration \"${name}\"", "")
                 }
                 top_names.insert(name.clone())
-                let init = (d.get_view("init") ?? std.json.Value.Null)
+                let init = jf(d, "init", NIL)
                 if jtype(init) == "" {
                     fail err_at(d, "top-level const \"${name}\" needs a value", "")
                 }
@@ -437,7 +438,7 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                     saw_params = true
                     let entries = object_entries(init, "params")?
                     for k in 0..entries.len() {
-                        let e = entries[k].clone()
+                        let e = entries[k]
                         if has_u64(c.param_idx.lookup(e.key)) {
                             fail err_at(e.key_node, "duplicate param \"${e.key}\"", "")
                         }
@@ -468,10 +469,10 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                                 mx = const_num(fields[fi].value, "param max")?
                             } else if fk == "unit" {
                                 let u = fields[fi].value.clone()
-                                if jtype(u) != "Literal" || !is_str_value((u.get_view("value") ?? std.json.Value.Null)) {
+                                if jtype(u) != "Literal" || !is_str_value(jf(u, "value", NIL)) {
                                     fail err_at(u, "param \"${e.key}\" unit must be a string", "")
                                 }
-                                unit = jstr((u.get_view("value") ?? std.json.Value.Null))
+                                unit = jstr(jf(u, "value", NIL))
                             }
                         }
                         if !has_def || !has_min || !has_max {
@@ -493,12 +494,12 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                     saw_state = true
                     let entries = object_entries(init, "state")?
                     for k in 0..entries.len() {
-                        let e = entries[k].clone()
+                        let e = entries[k]
                         if has_u64(c.state_idx.lookup(e.key)) {
                             fail err_at(e.key_node, "duplicate state \"${e.key}\"", "")
                         }
                         if jtype(e.value) == "ArrayExpression" {
-                            let elems = jlist((e.value.get_view("elements") ?? std.json.Value.Null))
+                            let elems = jlist(jf(e.value, "elements", NIL))
                             if elems.len() == 0 || elems.len() > 256 {
                                 fail err_at(e.value, "state.${e.key} needs 1..256 finite numeric entries", "")
                             }
@@ -527,7 +528,7 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                     saw_delays = true
                     let entries = object_entries(init, "delays")?
                     for k in 0..entries.len() {
-                        let e = entries[k].clone()
+                        let e = entries[k]
                         if has_u64(c.delay_idx.lookup(e.key)) {
                             fail err_at(e.key_node, "duplicate delay \"${e.key}\"", "")
                         }
@@ -548,7 +549,7 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                     saw_tables = true
                     let entries = object_entries(init, "tables")?
                     for k in 0..entries.len() {
-                        read_table(mut c, entries[k].clone())?
+                        read_table(mut c, entries[k])?
                     }
                 } else if name == "polyphony" {
                     if saw_poly { fail err_at(id, "polyphony declared twice", "") }
@@ -563,28 +564,28 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                 }
             }
         } else if stt == "FunctionDeclaration" {
-            if jbool((st.get_view("async") ?? std.json.Value.Null)) || jbool((st.get_view("generator") ?? std.json.Value.Null)) {
+            if jbool(jf(st, "async", NIL)) || jbool(jf(st, "generator", NIL)) {
                 fail err_at(st, "async/generator functions are not allowed in DSP code", "")
             }
-            let id = (st.get_view("id") ?? std.json.Value.Null)
+            let id = jf(st, "id", NIL)
             if jtype(id) != "Identifier" {
                 fail err_at(id, "function name must be an identifier", "")
             }
-            let name: str = jstr((id.get_view("name") ?? std.json.Value.Null))
+            let name: str = jstr(jf(id, "name", NIL))
             if !same_ident(name) {
                 fail err_at(id, "invalid function name \"${name}\"", "")
             }
-            let params = jlist((st.get_view("params") ?? std.json.Value.Null))
+            let params = jlist(jf(st, "params", NIL))
             if params.len() > 8 {
                 fail err_at(st, "helper \"${name}\" has too many parameters", "helpers take at most 8 numeric arguments")
             }
             let pnames: Vec<str> = Vec.new<str>()
             for pi in 0..params.len() {
-                let p = params[pi].clone()
+                let p = params[pi]
                 if jtype(p) != "Identifier" {
                     fail err_at(p, "function parameters must be plain identifiers", "defaults, destructuring and rest are not allowed")
                 }
-                pnames.push(jstr((p.get_view("name") ?? std.json.Value.Null)))
+                pnames.push(jstr(jf(p, "name", NIL)))
             }
             if name == "voice" || name == "process" {
                 let want: u64 = if name == "voice" { 4 } else { 6 }
@@ -611,7 +612,7 @@ priv fn read_top_level(mut c: Checker, program: std.json.Value) fails { DslError
                 }
                 let hi = c.helpers.len()
                 c.helper_idx.insert(name.clone(), hi)
-                c.helpers.push(HelperInfo { name: name.clone(), params: move pnames, body: (st.get_view("body") ?? std.json.Value.Null).to_owned(), is_model: false })
+                c.helpers.push(HelperInfo { name: name.clone(), params: move pnames, body: jf(st, "body", NIL).to_owned(), is_model: false })
                 helper_nodes.push(st.to_owned())
             }
         } else {
@@ -651,29 +652,28 @@ priv fn link_model_helpers(mut c: Checker, program: std.json.Value) fails { DslE
 priv fn link_walk(mut c: Checker, node: std.json.Value) fails { DslError } {
     let t = jtype(node)
     if t == "CallExpression" {
-        let callee = (node.get_view("callee") ?? std.json.Value.Null)
-        if jtype(callee) == "Identifier" {
-            let nm = jstr((callee.get_view("name") ?? std.json.Value.Null))
-            if is_model_helper(nm) && !has_u64(c.helper_idx.lookup(nm)) {
-                let hi = c.helpers.len()
-                c.helper_idx.insert(nm.clone(), hi)
-                c.helpers.push(HelperInfo { name: nm.clone(), params: model_helper_params(nm), body: node.clone(), is_model: true })
-            }
+        match node.get_view("callee") {
+            .Some(callee) => if jtype(callee) == "Identifier" {
+                let nm = jstr_field(callee, "name")
+                if is_model_helper(nm) && !has_u64(c.helper_idx.lookup(nm)) {
+                    let hi = c.helpers.len()
+                    c.helper_idx.insert(nm.clone(), hi)
+                    c.helpers.push(HelperInfo { name: nm.clone(), params: model_helper_params(nm), body: node.clone(), is_model: true })
+                }
+            },
+            .None => {},
         }
     }
     match node {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0..n {
-                let k = keys.get(i).clone()
-                if k == "loc" || k == "type" || k == "start" || k == "end" { continue }
-                let v = values.get(i).clone()
-                match v {
-                    .Object { .. } => link_walk(mut c, v)?,
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
+                    .Object { .. } => link_walk(mut c, values[i])?,
                     .List { items } => {
                         for j in 0..items.len() {
-                            let item = items.get(j).clone()
-                            if jtype(item) != "" { link_walk(mut c, item)? }
+                            if jtype(items[j]) != "" { link_walk(mut c, items[j])? }
                         }
                     },
                     _ => {}
@@ -694,22 +694,19 @@ priv fn resolve_table_shapes(mut c: Checker) {
 }
 
 priv fn contains_array(node: std.json.Value) -> bool {
-    let t = jtype(node)
-    if t == "ArrayExpression" { return true }
+    if jtype(node) == "ArrayExpression" { return true }
     match node {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0..n {
-                let k = keys.get(i).clone()
-                if k == "loc" || k == "type" || k == "start" || k == "end" { continue }
-                let v = values.get(i).clone()
-                match v {
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
                     .Object { .. } => {
-                        if contains_array(v) { return true }
+                        if contains_array(values[i]) { return true }
                     },
                     .List { items } => {
                         for j in 0..items.len() {
-                            if contains_array(items.get(j).clone()) { return true }
+                            if contains_array(items[j]) { return true }
                         }
                     },
                     _ => {}
@@ -722,25 +719,24 @@ priv fn contains_array(node: std.json.Value) -> bool {
 }
 
 priv fn has_stereo_return(node: std.json.Value) -> bool {
-    let t = jtype(node)
-    if t == "ReturnStatement" {
-        let arg = (node.get_view("argument") ?? std.json.Value.Null)
-        if jtype(arg) != "" && contains_array(arg) { return true }
+    if jtype(node) == "ReturnStatement" {
+        match node.get_view("argument") {
+            .Some(arg) => if jtype(arg) != "" && contains_array(arg) { return true },
+            .None => {},
+        }
     }
     match node {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0..n {
-                let k = keys.get(i).clone()
-                if k == "loc" || k == "type" || k == "start" || k == "end" { continue }
-                let v = values.get(i).clone()
-                match v {
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
                     .Object { .. } => {
-                        if has_stereo_return(v) { return true }
+                        if has_stereo_return(values[i]) { return true }
                     },
                     .List { items } => {
                         for j in 0..items.len() {
-                            if has_stereo_return(items.get(j).clone()) { return true }
+                            if has_stereo_return(items[j]) { return true }
                         }
                     },
                     _ => {}
@@ -753,28 +749,26 @@ priv fn has_stereo_return(node: std.json.Value) -> bool {
 }
 
 priv fn collect_helper_calls(c: Checker, node: std.json.Value, mut out: Vec<std.json.Value>) {
-    let t = jtype(node)
-    if t == "CallExpression" {
-        let callee = (node.get_view("callee") ?? std.json.Value.Null)
-        if jtype(callee) == "Identifier" {
-            let nm = jstr((callee.get_view("name") ?? std.json.Value.Null))
-            if has_u64(c.helper_idx.lookup(nm)) {
-                out.push(node.clone())
-            }
+    if jtype(node) == "CallExpression" {
+        match node.get_view("callee") {
+            .Some(callee) => if jtype(callee) == "Identifier" {
+                if has_u64(c.helper_idx.lookup(jstr_field(callee, "name"))) {
+                    out.push(node.clone())
+                }
+            },
+            .None => {},
         }
     }
     match node {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0..n {
-                let k = keys.get(i).clone()
-                if k == "loc" || k == "type" || k == "start" || k == "end" { continue }
-                let v = values.get(i).clone()
-                match v {
-                    .Object { .. } => collect_helper_calls(c, v, mut out),
+                if skipped_key(keys[i]) { continue }
+                match values[i] {
+                    .Object { .. } => collect_helper_calls(c, values[i], mut out),
                     .List { items } => {
                         for j in 0..items.len() {
-                            collect_helper_calls(c, items.get(j).clone(), mut out)
+                            collect_helper_calls(c, items[j], mut out)
                         }
                     },
                     _ => {}
@@ -795,8 +789,8 @@ priv fn call_graph_visit(mut c: Checker, name: str, mut state: Map<str,u64>) fai
     }
     for i in 0..calls.len() {
         let node = calls[i].clone()
-        let callee = (node.get_view("callee") ?? std.json.Value.Null)
-        let to = jstr((callee.get_view("name") ?? std.json.Value.Null))
+        let callee = jf(node, "callee", NIL)
+        let to = jstr(jf(callee, "name", NIL))
         let st_to = or_u64(state.lookup(to), 0)
         if st_to == 1 {
             let msg: str = if to == name { "recursive call to helper \"${to}\"" } else { "cyclic helper call: ${name} -> ${to}" }
