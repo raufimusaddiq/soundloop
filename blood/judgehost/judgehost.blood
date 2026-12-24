@@ -834,7 +834,7 @@ priv fn mix_warnings(home: str, score: std.json.Value) -> Vec<str> needs { std.s
     warnings
 }
 
-priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     let want_tails: bool = has(args, "verifyTails") && (jget(args, "verifyTails").as_bool() ?? false)
     let want_tones: bool = has(args, "monoTones") && (jget(args, "monoTones").as_bool() ?? false)
     let graph: std.json.Value = routing.graph_with(score, routing.Options { sample_rate: 48000.0, plugins: [], ir_frames: [] })?
@@ -855,17 +855,14 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
     let frames: u64 = jget(master_plan, "frames").as_u64() ?? 0u64
     let origin: u64 = jget(master_plan, "fromFrame").as_u64() ?? 0u64
     let taps: Vec<str> = ["master"]
-    let meters: Vec<TapMeter> = Vec.with_capacity<TapMeter>(ids.len() + 1u64)
-    meters.push(tap_new(sr, origin, want_tones)?)
-    for i in 0..ids.len() {
-        taps.push(ids[i].clone())
-        meters.push(tap_new(sr, origin, want_tones)?)
-    }
+    for i in 0..ids.len() { taps.push(ids[i].clone()) }
     let inserts: Vec<renderer.Insert> = []
     let residuals: Vec<Residual> = []
     if want_tails { tail_probes(graph, master_plan, mut inserts, mut residuals) }
+    let meters: Vec<TapMeter> = Vec.with_capacity<TapMeter>(taps.len())
+    for _ in 0..taps.len() { meters.push(tap_new(sr, origin, want_tones)?) }
     let failed: str = ""
-    let telemetry: std.json.Value = renderer.stream(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, { w, l, r =>
+    let shared: Option<std.json.Value> = renderer.stream_stored(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, renderer.Disk.open(home), { w, l, r =>
         if w < meters.len() {
             match tap_push(mut meters[w], l, r) {
                 .Ok(_) => {},
@@ -875,6 +872,27 @@ priv fn run_mix(home: str, revision: str, dir: str, score: std.json.Value, args:
             residual_push(mut residuals[w - meters.len()], l, r)
         }
     })?
+    let telemetry: std.json.Value = match shared {
+        .Some(found) => found,
+        .None => {
+            meters.clear()
+            for _ in 0..taps.len() { meters.push(tap_new(sr, origin, want_tones)?) }
+            inserts.clear()
+            residuals.clear()
+            if want_tails { tail_probes(graph, master_plan, mut inserts, mut residuals) }
+            failed = ""
+            renderer.stream(score, master_plan, taps.view_of(), inserts.view_of(), inputs, true, { w, l, r =>
+                if w < meters.len() {
+                    match tap_push(mut meters[w], l, r) {
+                        .Ok(_) => {},
+                        .Err(e) => failed = e,
+                    }
+                } else {
+                    residual_push(mut residuals[w - meters.len()], l, r)
+                }
+            })?
+        },
+    }
     if !failed.is_empty() { return .Err(failed) }
     let nodes_out: Vec<std.json.Value> = Vec.with_capacity(ids.len())
     let node_bands: Vec<std.json.Value> = Vec.with_capacity(ids.len())
@@ -1671,12 +1689,12 @@ pub fn handles(name: str) -> bool {
     name == "critique" || name == "preflight" || name == "review" || name == "mix"
 }
 
-pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
+pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, plugrun.Plugins } {
     let kept = rules.Kept.new()
     call_kept(home, name, args, mut kept)
 }
 
-pub fn call_kept(home: str, name: str, args: std.json.Value, mut kept: rules.Kept) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
+pub fn call_kept(home: str, name: str, args: std.json.Value, mut kept: rules.Kept) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, plugrun.Plugins } {
     if !handles(name) {
         return .Err("UNKNOWN_COMMAND: Unknown command ${name}")
     }

@@ -9,16 +9,16 @@ priv fn track_exists(score: std.json.Value, id: str) -> bool {
     false
 }
 
-priv fn render_pair(score: std.json.Value, inputs: renderinputs.Inputs, a: str, b: str, from: u64, until: u64) -> Result<Vec<wav.Audio>, str> needs { plugrun.Plugins } {
+priv fn render_pair(score: std.json.Value, inputs: renderinputs.Inputs, a: str, b: str, from: u64, until: u64, home: str) -> Result<Vec<wav.Audio>, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let window = std.json.object()
     window.push("sampleRate", std.json.Value.from_u64(48000))
     window.push("fromFrame", std.json.Value.from_u64(from))
     window.push("untilFrame", std.json.Value.from_u64(until))
     window.push("tap", .Str { value: a.clone() })
-    renderer.collect(score, window.finish(), [a.clone(), b.clone()], inputs)
+    renderer.collect_stored(score, window.finish(), [a.clone(), b.clone()], inputs, renderer.Disk.open(home))
 }
 
-pub fn phase(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, a: str, b: str, bar: u64) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+pub fn phase(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, a: str, b: str, bar: u64, home: str) -> Result<std.json.Value, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     if a == b || !track_exists(score, a) || !track_exists(score, b) {
         return .Err("BAD_TRACKS: phase requires two distinct track IDs")
     }
@@ -28,7 +28,7 @@ pub fn phase(score: std.json.Value, revision: str, inputs: renderinputs.Inputs, 
     let at = location.from_frame
     let from = if at > 14400 { at - 14400 } else { 0u64 }
     let until = at + 4800
-    let pair = render_pair(score, inputs, a, b, from, until)?
+    let pair = render_pair(score, inputs, a, b, from, until, home)?
     let report = levels.phase(pair[0].channels.view_of(), pair[1].channels.view_of(), 48000, at - from)?
     let result = std.json.object()
     result.push("revision", .Str { value: revision.clone() })

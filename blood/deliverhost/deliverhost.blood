@@ -267,24 +267,24 @@ priv fn preview_publish_peak(dir: str, channels: Vec<Vec<f32>>, peak: f64) -> Re
     .Ok(out.finish())
 }
 
-priv fn render_window(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
+priv fn render_window(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str, disk: renderer.Disk) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
     pa.push("fromFrame", std.json.Value.from_u64(from))
     pa.push("untilFrame", std.json.Value.from_u64(until))
     pa.push("tap", .Str { value: tap.clone() })
     let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
-    renderer.render(score, plan, inputs)
+    renderer.render_stored(score, plan, inputs, disk)
 }
 
-priv fn render_omitting(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str, omitted: str) -> Result<wav.Audio, str> needs { plugrun.Plugins } {
+priv fn render_omitting(score: std.json.Value, inputs: renderinputs.Inputs, from: u64, until: u64, tap: str, omitted: str, disk: renderer.Disk) -> Result<wav.Audio, str> needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     let pa: std.json.ObjectBuilder = std.json.object()
     pa.push("sampleRate", std.json.Value.from_u64(SAMPLE_RATE))
     pa.push("fromFrame", std.json.Value.from_u64(from))
     pa.push("untilFrame", std.json.Value.from_u64(until))
     pa.push("tap", .Str { value: tap.clone() })
     let plan: std.json.Value = planner.plan(score, pa.finish(), inputs)?
-    renderer.render(score, with_key(plan, "omitAudioFrom", .Str { value: omitted.clone() }), inputs)
+    renderer.render_stored(score, with_key(plan, "omitAudioFrom", .Str { value: omitted.clone() }), inputs, disk)
 }
 
 priv fn deliver(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env } {
@@ -577,7 +577,7 @@ priv fn multisampler_report(home: str, dir: str, score: std.json.Value, temp_sco
     .Ok(.Some(ms.finish()))
 }
 
-priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     let (session, revision, dir, score_head) = session_context(home, args)?
     let _ = session
     let bpm_val: std.json.Value = score_head.get("bpm") ?? .Null
@@ -741,7 +741,7 @@ priv fn probe(home: str, args: std.json.Value) -> Result<std.json.Value, str> ne
     let inputs = renderinputs.collect(home, dir, temp_score, SAMPLE_RATE)?
     let multisampler_opt: Option<std.json.Value> = multisampler_report(home, dir, score_head, temp_score, devices, note_items, bpm)?
     let until: u64 = std.f64.floor(seconds * SAMPLE_RATE.to_f64()).to_u64()
-    let audio: wav.Audio = render_window(temp_score, inputs, 0, until, "master")?
+    let audio: wav.Audio = render_window(temp_score, inputs, 0, until, "master", renderer.Disk.off())?
     let (info, measured) = analysis.inspect_probe(audio)
     let amp: f64 = match measured {
         .Some(x) => x,
@@ -920,7 +920,7 @@ priv fn db_power(power: f64, denom: f64) -> Option<f64> {
     .Some(round2(10.0 * std.f64.log10(power / denom)))
 }
 
-priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins, std.tasks.Tasks } {
     let (session, revision, dir, score) = session_context(home, args)?
     let _ = session
     let node_opt: Option<str> = match args.get_view("node") {
@@ -974,8 +974,8 @@ priv fn contribution(home: str, args: std.json.Value, metadata_only: bool) -> Re
         }
         without_effect(score, effect_id, home.clone())?
     }
-    let full: wav.Audio = render_window(score, inputs, from, until, "master")?
-    let cut: wav.Audio = render_omitting(without, inputs, from, until, "master", omitted)?
+    let full: wav.Audio = render_window(score, inputs, from, until, "master", renderer.Disk.open(home))?
+    let cut: wav.Audio = render_omitting(without, inputs, from, until, "master", omitted, renderer.Disk.open(home))?
     let metrics: std.json.Value = diff_metrics(full, cut)?
     let power: f64 = value(metrics, "power").as_f64() ?? 0.0
     let cut_power: f64 = value(metrics, "cutPower").as_f64() ?? 0.0
@@ -1886,7 +1886,7 @@ priv fn ensure_code(e: str) -> str {
     "ERROR: ${e}"
 }
 
-pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins } {
+pub fn call(mut host: publication.Host, home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, plugrun.Plugins, std.tasks.Tasks } {
     let _ = host
     if !handles(name) { return .Err("UNKNOWN_COMMAND: Unknown command ${name}") }
     let result: Result<std.json.Value, str> = if name == "master" {

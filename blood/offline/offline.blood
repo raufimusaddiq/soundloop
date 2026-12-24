@@ -54,7 +54,7 @@ priv layer Engine(inputs: renderinputs.Inputs): publication.Render needs { plugr
     }
 }
 
-priv layer ParallelEngine(inputs: renderinputs.Inputs): publication.Render needs { std.tasks.Tasks, plugrun.Plugins } {
+priv layer ParallelEngine(inputs: renderinputs.Inputs, home: str): publication.Render needs { std.tasks.Tasks, std.sys.Fs, plugrun.Plugins } {
     fn run(score: std.json.Value, plan: std.json.Value, args: std.json.Value, pass: publication.Pass, mut stems: cache.StemCache) -> Result<publication.Rendered, str> {
         if (args.get("onNonFinite") ?? .Null).as_str() == .Some("contain") {
             let pair = renderer.render_contained(score, plan, inputs)?
@@ -62,7 +62,7 @@ priv layer ParallelEngine(inputs: renderinputs.Inputs): publication.Render needs
         }
         let shown = window(plan)
         let audio = match pass {
-            .Cached => renderer.render_parallel_cached(score, shown, inputs, mut stems)?,
+            .Cached => renderer.render_parallel_cached(score, shown, inputs, mut stems, renderer.Disk.open(home.clone()))?,
             .Bypass => renderer.render_parallel(score, shown, inputs)?,
         }
         .Ok(publication.Rendered { audio })
@@ -86,9 +86,9 @@ pub fn bounce(mut jobs: publication.Host, project: str, revision: str, score: st
     }
 }
 
-pub fn bounce_parallel(mut jobs: publication.Host, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
+pub fn bounce_parallel(mut jobs: publication.Host, home: str, project: str, revision: str, score: std.json.Value, plan: std.json.Value, args: std.json.Value, inputs: renderinputs.Inputs) -> Result<std.json.Value, str> needs { std.sys.Fs, std.tasks.Tasks, plugrun.Plugins } {
     admit(revision, plan, args)?
-    provide { ParallelEngine(inputs) } {
+    provide { ParallelEngine(inputs, home.clone()) } {
         jobs.bounce(project, revision, score, plan, args)
     }
 }

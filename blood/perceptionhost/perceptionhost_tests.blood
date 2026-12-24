@@ -46,7 +46,7 @@ priv fn approx_equal(a: std.json.Value, b: std.json.Value) -> bool {
     }
 }
 
-priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins } {
+priv fn check_tool(home: str, tool: str, args: std.json.Value, expected: std.json.Value) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     match call(home, tool, args) {
         .Ok(value) => {
             if !approx_equal(value, expected) {
@@ -68,7 +68,7 @@ priv fn norm_session(text: str) -> str {
     out
 }
 
-priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins } {
+priv fn check_error(home: str, tool: str, args: std.json.Value, expected: str) needs { std.sys.Fs, std.test.Asserts, plugrun.Plugins, std.tasks.Tasks } {
     match call(home, tool, args) {
         .Ok(value) => std.test.fail_msg("${tool} unexpectedly succeeded: ${value.encode()}"),
         .Err(e) => {
@@ -113,6 +113,7 @@ priv fn formula_wav() -> Vec<u8> needs { std.test.Asserts } {
 }
 
 test "native-perceptionhost-fixture" {
+    provide { std.tasks.PoolTasks } {
     provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let temp = std.r#test.TempDir.new()?
@@ -168,9 +169,11 @@ test "native-perceptionhost-fixture" {
         }
     }
     }
+    }
 }
 
 test "native-perceptionhost-validation" {
+    provide { std.tasks.PoolTasks } {
     provide { plugrun.Unavailable } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let home = std.r#test.TempDir.new()?
@@ -189,6 +192,7 @@ test "native-perceptionhost-validation" {
         let no_track = std.json.Value.parse("{\"session\":\"s\",\"audio\":\"x\",\"fromBar\":1,\"untilBar\":2}")?
         check_error(home.path(), "transients", no_track, "MISSING_ARGUMENT: Missing track")
         check_error(home.path(), "nope", empty, "UNKNOWN_COMMAND: Unknown command nope")
+    }
     }
     }
 }
