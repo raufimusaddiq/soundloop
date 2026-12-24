@@ -584,6 +584,10 @@ pub fn vst3_module(bundle: str) -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(std.path.join(bundle, "Contents"), std.path.join("${arch}-linux", "${stem}.so"))
 }
 
+pub fn clap_module(bundle: str) -> str {
+    std.path.join(std.path.join(bundle, "Contents"), std.path.join("MacOS", bundle_stem(bundle.clone(), ".clap")))
+}
+
 pub fn unsupported_vst3(bundle: str) -> std.json.Value {
     let base: str = bundle_stem(bundle.clone(), ".vst3")
     let o: std.json.ObjectBuilder = std.json.object()
@@ -1287,6 +1291,23 @@ pub fn scan_roots(home: str, roots_spec: ScanRoots) -> Result<std.json.Value, st
         let found: Found = find_files(clap_roots[i].clone(), clap_roots, ".clap", MAX_DEPTH_CLAP)
         for j in 0..found.rejected.len() {
             rejects.push(found.rejected[j].clone())
+        }
+        if std.os.macos() {
+            let bundles: Found = find_bundles(clap_roots[i].clone(), clap_roots, ".clap", MAX_DEPTH_BUNDLE)
+            for j in 0..bundles.paths.len() {
+                let bundle: str = bundles.paths[j].clone()
+                let is_bundle: bool = try {
+                    std.sys.Fs.stat(bundle.clone())?.kind is std.sys.FileKind.Dir
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !is_bundle { continue }
+                let module: str = clap_module(bundle.clone())
+                match trusted_binary(module, probe_roots.clone()) {
+                    .Ok(binary) => found.paths.push(binary),
+                    .Err(reason) => rejects.push(Reject { path: bundle, reason, format: "clap" }),
+                }
+            }
         }
         for j in 0..found.paths.len() {
             let file: str = found.paths[j].clone()

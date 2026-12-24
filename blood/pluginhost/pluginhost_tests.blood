@@ -22,11 +22,20 @@ priv fn fix_base() -> str needs { std.sys.Env } {
 
 priv const RECORDED_FIXTURE_ROOT: str = "/home/ubuntu/soundloop/artifacts/blood-rewrite/tmp/pluginhost-fixtures"
 
-priv fn rebase_fixtures(v: std.json.Value) -> std.json.Value needs { std.sys.Env, std.test.Asserts } {
+priv fn rebase_fixtures(v: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
     let recorded: str = RECORDED_FIXTURE_ROOT
-    let actual: str = fix_base()
-    if actual == recorded { return v.clone() }
-    let text: str = v.encode().replace(actual, recorded)
+    let named: str = fix_base()
+    let real: str = try {
+        std.sys.Fs.resolve(named.clone())?
+    } catch {
+        std.sys.IoError { .. } => named.clone(),
+    }
+    let text: str = v.encode()
+    if real != recorded { text = text.replace(real, recorded) }
+    if named != recorded { text = text.replace(named, recorded) }
+    if std.os.macos() {
+        text = text.replace("testgain.vst3/Contents/MacOS/testgain\"", "testgain.vst3/Contents/x86_64-linux/testgain.so\"")
+    }
     json(text)
 }
 
@@ -629,6 +638,30 @@ test "native-pluginhost-scan-hanging-plugin-timeout" {
         compare_no_field(actual, record("hang/scan.out"), "updatedAt", "scan")
         let inv_actual: std.json.Value = read_inventory_json(home.clone())
         compare_no_field(inv_actual, record("hang/inventory.json"), "updatedAt", "inventory")
+    }
+}
+
+test "native-pluginhost-clap-bundle-folder-loads-only-on-macos" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        if !prepare_assets() { return }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home: str = temp.path()
+        setup_hosts(home.clone())
+        let roots: str = std.path.join(home.clone(), "roots")
+        let binaries: str = std.path.join(roots.clone(), "testgain.clap/Contents/MacOS")
+        std.sys.Fs.make_dir_all(binaries.clone())?
+        std.sys.Fs.write(std.path.join(binaries, "testgain"), std.sys.Fs.read(std.path.join(fix_base(), "clap-valid/testgain.clap"))?)?
+        std.sys.Env.Test.set("SOUNDLOOP_PLUGIN_PATH", std.sys.Fs.resolve(roots)?)
+        let scanned: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.scan", json("{}")))
+        let found: f64 = if std.os.macos() { 1.0 } else { 0.0 }
+        assert field(scanned, "total").as_f64() == .Some(found)
+        if std.os.macos() {
+            let score: str = "{\"version\":1,\"bpm\":128,\"tracks\":[{\"id\":\"main\",\"name\":\"Main\",\"clips\":[]}],\"patterns\":[],\"devices\":[{\"id\":\"gain\",\"type\":\"plugin\",\"plugin\":\"clap:soundloop.testgain\",\"params\":{\"1\":6}}]}"
+            create_session(home.clone(), "s", json(score))
+            let state: std.json.Value = ok_json(pluginhost.call(home.clone(), "plugins.state", json("{\"session\":\"s\",\"device\":\"gain\"}")))
+            compare_value(state, record("state/state1.out"), "state1")
+        }
     }
 }
 
