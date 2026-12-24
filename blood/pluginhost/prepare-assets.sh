@@ -37,13 +37,13 @@ mkdir -p "$fx/clap-valid" "$fx/clap-multi-valid" "$fx/corrupt" "$fx/crash" "$fx/
 : > "$fx/empty/.keep"
 printf 'not a plugin\n' > "$fx/corrupt/text.clap"
 : > "$fx/corrupt/empty.clap"
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testsynth.rs" -o "$fx/clap-valid/testsynth.clap" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testgain.rs" -o "$fx/clap-valid/testgain.clap" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testmulti.rs" -o "$fx/clap-multi-valid/testmulti.clap" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/scancrash.rs" -o "$fx/crash/scancrash.clap" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.rs" -o "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/vst3_multi.rs" -o "$fx/vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so" 2>/dev/null
-rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/hanginit.rs" -o "$fx/hang/hanginit.clap" 2>/dev/null
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testsynth.rs" -o "$fx/clap-valid/testsynth.clap"
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testgain.rs" -o "$fx/clap-valid/testgain.clap"
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/testmulti.rs" -o "$fx/clap-multi-valid/testmulti.clap"
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/scancrash.rs" -o "$fx/crash/scancrash.clap"
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/plugins/vst3/testgain.rs" -o "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so"
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/vst3_multi.rs" -o "$fx/vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so"
+rustc --edition 2024 -O --crate-type cdylib "$repo/blood/pluginhost/testdata/fixture-src/hanginit.rs" -o "$fx/hang/hanginit.clap"
 for f in "$fx/clap-valid/testsynth.clap" "$fx/clap-valid/testgain.clap" "$fx/clap-multi-valid/testmulti.clap" "$fx/crash/scancrash.clap" "$fx/vst3-valid/testgain.vst3/Contents/x86_64-linux/testgain.so" "$fx/vst3-multi-valid/testmulti.vst3/Contents/x86_64-linux/testmulti.so" "$fx/hang/hanginit.clap"; do
   strip "$f" 2>/dev/null || true
 done
