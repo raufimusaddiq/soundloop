@@ -395,3 +395,27 @@ test "native-critique-repeat-limit-option" {
     assert check_status(ok(critique(score.clone(), j("{\"maxRepeats\":20}"))), "repetition") == "pass"
     assert err_text(critique(score, j("{\"maxRepeats\":0}"))).starts_with("INVALID_ARGUMENT: maxRepeats")
 }
+
+priv fn kept_score(source: str, gain: u64) -> std.json.Value {
+    std.json.Value.parse("{\"version\":1,\"bpm\":120,\"patterns\":[{\"id\":\"p\",\"length\":1920,\"notes\":[{\"id\":\"n\",\"at\":0,\"duration\":480,\"pitch\":60,\"velocity\":100}]}],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":4,\"transpose\":0}]}],\"devices\":[{\"id\":\"d\",\"type\":\"dsl\",\"source\":${std.json.encode(source)},\"params\":{\"gain\":$gain}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"d\"]}]}") ?? .Null
+}
+
+priv fn checks_text(result: Result<std.json.Value, str>) -> str {
+    match result {
+        .Ok(checks) => std.json.encode(checks),
+        .Err(why) => "refused $why",
+    }
+}
+
+test "native-critique-with-kept-instruments-matches-a-fresh-critique" {
+    let kept = rules.Kept.new()
+    let most = 0u64
+    for i in 0..150u64 {
+        let k = (i * 37) % 71
+        let source = if k % 9 == 0 { "function voice(v" } else if k % 5 == 0 { "const params = { gain: { default: $k, min: 0, max: 99 } }\nfunction process(l, r, p, s, d, ctx) { return [l * p.gain, r] }" } else { "const params = { gain: { default: $k, min: 0, max: 99 } }\nfunction voice(v, p, s, d, t) { return p.gain * v.vel }" }
+        let score = kept_score(source, i % 4)
+        assert checks_text(rules.critique_kept(score, .Null, mut kept)) == checks_text(rules.critique(score, .Null))
+        most = std.num.max<u64>(most, rules.Kept.len(kept))
+    }
+    assert most > 1 && most <= 64
+}

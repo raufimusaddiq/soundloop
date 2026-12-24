@@ -214,8 +214,8 @@ priv fn critique_options(home: str, dir: str, score: std.json.Value, args: std.j
     o.finish()
 }
 
-priv fn run_critique(home: str, dir: str, revision: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
-    let checks: std.json.Value = rules.critique(score, critique_options(home, dir, score, args))?
+priv fn run_critique(home: str, dir: str, revision: str, score: std.json.Value, args: std.json.Value, mut kept: rules.Kept) -> Result<std.json.Value, str> needs { std.sys.Fs, plugrun.Plugins } {
+    let checks: std.json.Value = rules.critique_kept(score, critique_options(home, dir, score, args), mut kept)?
     progress.record(dir, revision, .None, "critique", bval(true))?
     .Ok(checks)
 }
@@ -240,8 +240,8 @@ priv fn layer_assets(dir: str, score: std.json.Value) -> Result<std.json.Value, 
     .Ok(out.finish())
 }
 
-priv fn run_preflight(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
-    let checks: std.json.Value = run_critique(home, dir, revision, score.clone(), args)?
+priv fn run_preflight(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value, mut kept: rules.Kept) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
+    let checks: std.json.Value = run_critique(home, dir, revision, score.clone(), args, mut kept)?
     let has_from: bool = has(args, "fromBar")
     let has_until: bool = has(args, "untilBar")
     let has_against: bool = has(args, "againstBar")
@@ -1427,7 +1427,7 @@ priv fn normalize_section_checks(checks: Vec<std.json.Value>) -> Vec<std.json.Va
     out
 }
 
-priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
+priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, args: std.json.Value, mut kept: rules.Kept) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
     let audio_id: str = jtext(args, "audio")
     let audio: wav.Audio = read_audio(dir, audio_id)?
     if audio.channels.len() == 0u64 || audio.channels[0].len() == 0u64 || audio.channels.len() > 2u64 {
@@ -1439,7 +1439,7 @@ priv fn run_review(home: str, revision: str, dir: str, score: std.json.Value, ar
     }
     let tm: timing.Timing = timing.parse(score)?
     let sections_value: std.json.Value = review_sections(home, revision, args, audio)?
-    let checks_base: std.json.Value = run_critique(home, dir, revision, score.clone(), args)?
+    let checks_base: std.json.Value = run_critique(home, dir, revision, score.clone(), args, mut kept)?
     let role_opts = std.json.object()
     let no_lift: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let lift: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1672,18 +1672,23 @@ pub fn handles(name: str) -> bool {
 }
 
 pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
+    let kept = rules.Kept.new()
+    call_kept(home, name, args, mut kept)
+}
+
+pub fn call_kept(home: str, name: str, args: std.json.Value, mut kept: rules.Kept) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, plugrun.Plugins } {
     if !handles(name) {
         return .Err("UNKNOWN_COMMAND: Unknown command ${name}")
     }
     if name == "critique" {
         validate_args(args, CRITIQUE_KEYS, false)?
         let opened = open_score(home, args)?
-        return run_critique(home, opened.2, opened.1, opened.3, args)
+        return run_critique(home, opened.2, opened.1, opened.3, args, mut kept)
     }
     if name == "preflight" {
         validate_args(args, PREFLIGHT_KEYS, false)?
         let opened = open_score(home, args)?
-        return run_preflight(home, opened.1, opened.2, opened.3, args)
+        return run_preflight(home, opened.1, opened.2, opened.3, args, mut kept)
     }
     if name == "mix" {
         validate_args(args, MIX_KEYS, false)?
@@ -1692,5 +1697,5 @@ pub fn call(home: str, name: str, args: std.json.Value) -> Result<std.json.Value
     }
     validate_args(args, REVIEW_KEYS, true)?
     let opened = open_score(home, args)?
-    run_review(home, opened.1, opened.2, opened.3, args)
+    run_review(home, opened.1, opened.2, opened.3, args, mut kept)
 }

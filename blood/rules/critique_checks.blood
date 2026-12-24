@@ -321,7 +321,10 @@ priv fn list_patches() -> Vec<PatchRow> {
             for p in json_rows(v) {
                 let name: str = jtext(jv(p, "name", NIL))
                 match catalog.patch_source(name.clone()) {
-                    .Some(source) => out.push(PatchRow { name: name, source: source }),
+                    .Some(source) => {
+                        let norm = normalize_newlines(source).trim()
+                        out.push(PatchRow { name: name, source: source, norm: norm })
+                    },
                     .None => {}
                 }
             }
@@ -336,12 +339,9 @@ priv fn normalize_newlines(source: str) -> str {
 }
 
 priv fn library_patch_of(source: str, patches: Vec<PatchRow>) -> Option<PatchRow> {
-    let norm: str = normalize_newlines(source.clone()).trim()
+    let norm: str = normalize_newlines(source).trim()
     for i in 0..patches.len() {
-        let p: PatchRow = patches[i].clone()
-        if normalize_newlines(p.source.clone()).trim() == norm {
-            return .Some(p)
-        }
+        if patches[i].norm == norm { return .Some(patches[i].clone()) }
     }
     .None
 }
@@ -357,10 +357,34 @@ priv fn bare_patch_name(source: str) -> bool {
     true
 }
 
-priv fn describe_once(mut seen: Map<str, DslDesc>, source: str) -> Result<DslDesc, str> {
-    if seen.get_view(source) is .Some(held) { return .Ok(held.to_owned()) }
+priv const KEPT_ENTRIES: u64 = 64
+priv const KEPT_BYTES: u64 = 512 * 1024
+
+pub struct Kept {
+    priv rows: Map<str, DslDesc>
+    priv bytes: u64
+    priv patches: Vec<PatchRow>
+}
+
+pub fn Kept.new() -> Kept {
+    Kept { rows: Map.new(), bytes: 0, patches: [] }
+}
+
+pub fn Kept.len(kept: Kept) -> u64 {
+    kept.rows.len()
+}
+
+priv fn describe_once(mut kept: Kept, source: str) -> Result<DslDesc, str> {
+    if kept.rows.get_view(source) is .Some(held) { return .Ok(held.to_owned()) }
     let desc = describe_source(source)?
-    seen.insert(source.clone(), desc.clone())
+    if source.len() <= KEPT_BYTES {
+        if kept.rows.len() >= KEPT_ENTRIES || kept.bytes + source.len() > KEPT_BYTES {
+            kept.rows = Map.new()
+            kept.bytes = 0
+        }
+        kept.bytes += source.len()
+        kept.rows.insert(source.clone(), desc.clone())
+    }
     .Ok(desc)
 }
 
@@ -480,6 +504,11 @@ priv fn catalog_device_defaults(type_name: str) -> Option<std.json.Value> {
 }
 
 pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let kept = Kept.new()
+    critique_kept(score, args, mut kept)
+}
+
+pub fn critique_kept(score: std.json.Value, args: std.json.Value, mut kept: Kept) -> Result<std.json.Value, str> {
     if !(score is .Object { .. }) { return .Err("INVALID_ARGUMENT: score must be a JSON object") }
     let opts: std.json.Value = match args {
         .Null => empty_obj(),
@@ -1142,13 +1171,12 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
             }
         }
     }
-    let described: Map<str, DslDesc> = Map.new()
     {
         let devices: Vec<view std.json.Value> = json_rows(jv(score, "devices", NIL))
         if devices.len() == 0 {
             push_check(mut checks, "signatureSound", "fail", "no devices defined", "Design at least one signature instrument or effect instead of relying on bare composition.")
         } else {
-            let patches: Vec<PatchRow> = list_patches()
+            if kept.patches.is_empty() { kept.patches = list_patches() }
             let authored: Vec<str> = Vec.new()
             let details: Vec<str> = Vec.new()
             let unknown: Vec<str> = Vec.new()
@@ -1177,9 +1205,9 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                 }
                 if dtype == "dsl" {
                     let source: str = resolve_dsl_source(d.clone())
-                    match library_patch_of(source.clone(), patches) {
+                    match library_patch_of(source, kept.patches) {
                         .None => {
-                            match describe_once(mut described, source) {
+                            match describe_once(mut kept, source) {
                                 .Err(_) => details.push("${did}(dsl): invalid or uncompilable source"),
                                 .Ok(desc) => {
                                     let diff: ParamDiff = diff_params(params.clone(), empty_obj())
@@ -1189,7 +1217,7 @@ pub fn critique(score: std.json.Value, args: std.json.Value) -> Result<std.json.
                             }
                         },
                         .Some(patch) => {
-                            let defaults: std.json.Value = match describe_once(mut described, patch.source) {
+                            let defaults: std.json.Value = match describe_once(mut kept, patch.source) {
                                 .Ok(desc) => defaults_from_desc(desc),
                                 .Err(_) => empty_obj(),
                             }

@@ -10,13 +10,14 @@ priv fn builtin(name: str) -> bool {
 priv struct Studio {
     blocks: cache.BlockCache
     jobs: publication.Host
+    kept: rules.Kept
     image: Vec<u8>
     audio: Vec<u8>
     transport: transporthost.Session
 }
 
 priv fn new_runtime() -> Studio {
-    Studio { blocks: cache.BlockCache.default(), jobs: publication.Host.new(), image: [], audio: [], transport: transporthost.Session.new() }
+    Studio { blocks: cache.BlockCache.default(), jobs: publication.Host.new(), kept: rules.Kept.new(), image: [], audio: [], transport: transporthost.Session.new() }
 }
 
 priv fn renders(name: str) -> bool {
@@ -90,7 +91,7 @@ priv fn dispatch(home: str, name: str, args: std.json.Value, mut runtime: Studio
         }
     }
     if judgehost.handles(name) {
-        return match judgehost.call(home, name, args) {
+        return match judgehost.call_kept(home, name, args, mut runtime.kept) {
             .Ok(value) => .Ok(value),
             .Err(reason) => .Err(errors.project(reason, "")),
         }
