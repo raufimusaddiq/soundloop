@@ -1,0 +1,308 @@
+namespace sessions
+
+priv const SFZ_TEXT_BYTES: u64 = 262_144
+priv const SFZ_SAMPLE_BYTES: u64 = 134_217_728
+priv const SFZ_TOTAL_BYTES: u64 = 1_073_741_824
+priv const SFZ_SAMPLE_FILES: u64 = 256
+priv const SFZ_MAPPED_BYTES: u64 = 4_194_304
+priv const SFZ_CONVERTED_VALUES: u64 = 268_435_456
+
+priv struct SfzSamples {
+    files: std.Map<str, Vec<u8>>
+    references: std.Map<str, str>
+    paths: std.Map<str, str>
+    bytes: u64
+    values: u64
+}
+
+priv fn sfz_refusal(message: str) -> std.json.Value {
+    errors.public_error("ERROR", message, "", .Null)
+}
+
+priv fn absolute_from(cwd: str, path: str) -> str {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn inside_directory(root: str, target: str) -> bool {
+    let prefix: str = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    target.len() > prefix.len() && target.starts_with(prefix)
+}
+
+priv fn parent_of(path: str) -> str {
+    let at: u64 = path.len()
+    while at > 1 && path.byte(at - 1) != '/' { at -= 1 }
+    if at <= 1 { return "/" }
+    path[0..at - 1].clone()
+}
+
+priv fn existing_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let real: str = std.sys.Fs.resolve(path)?
+        if std.sys.Fs.exists(real)? { .Some(real) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn read_limited(path: str, limit: u64, label: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try {
+        let entry: std.sys.Stat = std.sys.Fs.lstat(path)?
+        if !(entry.kind is std.sys.FileKind.File) { return .Err("${label} is not a regular file") }
+        if entry.len > limit { return .Err("${label} exceeds ${limit} bytes") }
+        let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+        .Ok(std.bytes.Bytes.into_vec(move data))
+    } catch {
+        std.sys.IoError { .. } => .Err("IO_ERROR: Cannot read ${label}"),
+    }
+}
+
+priv fn unsafe_name(name: str) -> Option<str> {
+    if name.is_empty() || name.contains("\0") { return .Some("SFZ: invalid empty sample reference") }
+    let quoted: str = std.json.encode(name)
+    if name.contains("\\") { return .Some("SFZ: unsafe sample path ${quoted}") }
+    let drive: bool = name.len() >= 2 && name.byte(1) == ':' && ((name.byte(0) >= 'a' && name.byte(0) <= 'z') || (name.byte(0) >= 'A' && name.byte(0) <= 'Z'))
+    if name.starts_with("/") || drive { return .Some("SFZ: absolute sample path is not allowed: ${quoted}") }
+    for part in name.split("/") {
+        if part == ".." { return .Some("SFZ: sample path escapes the SFZ directory: ${quoted}") }
+    }
+    .None
+}
+
+priv fn converted_values(data: [u8]) -> Result<u64, str> {
+    let info: std.json.Value = libraries.inspect(data)?
+    let frames: u64 = (info.get("frames") ?? .Null).as_u64() ?? 0
+    let rate: u64 = (info.get("sampleRate") ?? .Null).as_u64() ?? 0
+    let channels: u64 = (info.get("channels") ?? .Null).as_u64() ?? 0
+    if rate == 0 || frames > SFZ_CONVERTED_VALUES * 16 { return .Err("converted samples exceed 1 GiB") }
+    .Ok((frames * 48000 + rate - 1) / rate * std.num.min(channels, 2))
+}
+
+priv fn gather_sample(mut samples: SfzSamples, parent: str, name: str) -> Result<(), str> needs { std.sys.Fs } {
+    if unsafe_name(name) is .Some(reason) { return .Err(reason) }
+    if name.starts_with("gen/") {
+        if !sfzload.is_generated_sample(name) { return .Err("SFZ: unknown generated sample ${name}") }
+        samples.references.insert(name.clone(), name.clone())
+        return .Ok(())
+    }
+    let quoted: str = std.json.encode(name)
+    let candidate: str = std.path.normalize(std.path.join(parent, name))
+    if !inside_directory(parent, candidate) { return .Err("SFZ: sample path escapes the SFZ directory: ${quoted}") }
+    let real: str = match existing_path(candidate) {
+        .Some(found) => found,
+        .None => return .Err("SFZ: missing sample file ${quoted}"),
+    }
+    if !inside_directory(parent, real) { return .Err("SFZ: sample symlink escapes the SFZ directory: ${quoted}") }
+    if name.ends_with("/") { return .Err("SFZ: sample path is a directory: ${quoted}") }
+    let digest: str = match samples.paths.lookup_str(real) {
+        .Some(known) => known,
+        .None => {
+            if samples.paths.len() >= SFZ_SAMPLE_FILES { return .Err("SFZ import exceeds ${SFZ_SAMPLE_FILES} sample files") }
+            let data: Vec<u8> = read_limited(real, SFZ_SAMPLE_BYTES, "sample ${name}")?
+            samples.bytes += data.len()
+            if samples.bytes > SFZ_TOTAL_BYTES { return .Err("SFZ sample bytes exceed ${SFZ_TOTAL_BYTES}") }
+            let values: u64 = match converted_values(data.view_of()) {
+                .Ok(count) => count,
+                .Err(reason) => return .Err("SFZ sample ${quoted} is not valid WAV/FLAC: ${reason}"),
+            }
+            if values > SFZ_CONVERTED_VALUES - samples.values { return .Err("SFZ sample ${quoted} is not valid WAV/FLAC: converted samples exceed 1 GiB") }
+            samples.values += values
+            let hash: str = identity.digest(data.view_of())
+            if !samples.files.contains(hash) {
+                samples.files.insert(hash.clone(), data)
+            }
+            samples.paths.insert(real, hash.clone())
+            hash
+        },
+    }
+    samples.references.insert(name.clone(), digest)
+    .Ok(())
+}
+
+priv struct SfzIds {
+    existing: std.Map<str, str>
+    occupant: std.Map<str, str>
+    used: std.Set<str>
+    chosen: std.Map<str, str>
+}
+
+priv fn SfzIds.of(score: std.json.Value) -> SfzIds {
+    let ids: SfzIds = SfzIds { existing: std.Map.new<str, str>(), occupant: std.Map.new<str, str>(), used: std.Set.new<str>(), chosen: std.Map.new<str, str>() }
+    let assets: std.json.Value = score.get("assets") ?? .Null
+    let count: u64 = if assets.is_array() { assets.len() } else { 0 }
+    for i in 0..count {
+        let row: std.json.Value = assets.at(i) ?? .Null
+        let id: str = field(row, "id")
+        let hash: str = field(row, "hash")
+        ids.used.insert(id.clone())
+        ids.occupant.insert(id.clone(), hash.clone())
+        if !ids.existing.contains(hash) { ids.existing.insert(hash, id) }
+    }
+    ids
+}
+
+priv fn SfzIds.id(mut ids: SfzIds, hash: str) -> str {
+    if ids.chosen.lookup_str(hash) is .Some(id) { return id }
+    let id: str = match ids.existing.lookup_str(hash) {
+        .Some(known) => known,
+        .None => {
+            let free: str = hash.clone()
+            let n: u64 = 1
+            while ids.used.contains(free) {
+                free = "${hash}-${n}"
+                n += 1
+            }
+            ids.used.insert(free.clone())
+            free
+        },
+    }
+    ids.chosen.insert(hash.clone(), id.clone())
+    id
+}
+
+priv fn SfzIds.reference(mut ids: SfzIds, hash: str) -> Result<str, str> {
+    let row: str = ids.id(hash)
+    match ids.occupant.lookup_str(hash) {
+        .None => .Ok(hash.clone()),
+        .Some(held) => {
+            if held == hash { return .Ok(hash.clone()) }
+            if row != hash && paths.valid_id(row) { return .Ok(row) }
+            .Err("SFZ: cannot reference sample ${hash}: asset id collision requires a safe identifier")
+        },
+    }
+}
+
+priv fn import_row(id: str, hash: str, role: str) -> std.json.Value {
+    let tags: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    tags.push(.Str { value: "sfz" })
+    let meta = std.json.object()
+    meta.push("source", .Str { value: "sfz-import" })
+    meta.push("role", .Str { value: role.clone() })
+    meta.push("tags", .List { items: tags })
+    let row = std.json.object()
+    row.push("kind", .Str { value: "asset" })
+    row.push("id", .Str { value: id.clone() })
+    row.push("hash", .Str { value: hash.clone() })
+    row.push("meta", meta.finish())
+    row.finish()
+}
+
+priv struct SfzBundle {
+    asset: str
+    bytes: u64
+    warnings: Vec<str>
+    rows: buf<std.json.Value>
+    files: Vec<Vec<u8>>
+    samples: buf<std.json.Value>
+}
+
+priv fn bundle_sfz(score: std.json.Value, path: str) -> Result<SfzBundle, str> needs { std.sys.Fs } {
+    let cwd: str = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return .Err("IO_ERROR: Cannot resolve the current directory") }
+    let requested: str = absolute_from(cwd, path)
+    let .Some(parent) = existing_path(parent_of(requested)) else { return .Err("NOT_FOUND: Cannot resolve local media file") }
+    let .Some(real) = existing_path(requested) else { return .Err("NOT_FOUND: Cannot resolve local media file") }
+    if !inside_directory(parent, real) { return .Err("SFZ: file symlink escapes its explicit parent directory") }
+    let encoded: Vec<u8> = read_limited(real, SFZ_TEXT_BYTES, "SFZ file")?
+    let text: str = try { std.text.from_utf8_slice(encoded.view_of())? } catch {
+        std.Malformed { .. } => return .Err("SFZ file is not valid UTF-8"),
+    }
+    if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+    if sfz.has_include(text) { return .Err("SFZ: #include is not supported (inline the file)") }
+    let instrument: sfz.Instrument = sfz.parse(text)?
+    let samples: SfzSamples = SfzSamples {
+        files: std.Map.new<str, Vec<u8>>(),
+        references: std.Map.new<str, str>(),
+        paths: std.Map.new<str, str>(),
+        bytes: 0,
+        values: 0,
+    }
+    let order: Vec<str> = []
+    for i in 0..instrument.regions.len() {
+        let name: str = instrument.regions[i].sample.clone()
+        if samples.references.contains(name) { continue }
+        gather_sample(mut samples, parent, name)?
+        order.push(name)
+    }
+    let hashes: Vec<str> = []
+    for name in samples.references.keys_view() {
+        let hash: str = samples.references.lookup_str(name) ?? ""
+        if samples.files.contains(hash) && !hashes.contains(hash) { hashes.push(hash) }
+    }
+    hashes.sort()
+    let ids: SfzIds = SfzIds.of(score)
+    for i in 0..hashes.len() { let _ = ids.id(hashes[i]) }
+    let mapped_names: std.Map<str, str> = std.Map.new<str, str>()
+    for i in 0..order.len() {
+        let name: str = order[i].clone()
+        let target: str = samples.references.lookup_str(name) ?? ""
+        let reference: str = if samples.files.contains(target) { ids.reference(target)? } else { target }
+        mapped_names.insert(name, reference)
+    }
+    let mapped: str = sfz.canonical_text(instrument, mapped_names)?
+    if mapped.len() > SFZ_MAPPED_BYTES { return .Err("Rewritten SFZ exceeds ${SFZ_MAPPED_BYTES} bytes") }
+    let playable: std.Map<str, Vec<u8>> = std.Map.new<str, Vec<u8>>()
+    let owners: std.Map<str, str> = std.Map.new<str, str>()
+    for i in 0..order.len() {
+        let name: str = order[i].clone()
+        let target: str = samples.references.lookup_str(name) ?? ""
+        let reference: str = mapped_names.lookup_str(name) ?? ""
+        if samples.files.remove(target) is .Some(data) {
+            playable.insert(reference.clone(), data)
+            owners.insert(target, reference)
+        }
+    }
+    if check_mapping(mapped, playable) is .Err(reason) {
+        let named: str = reason.clone()
+        for i in 0..order.len() {
+            let reference: str = mapped_names.lookup_str(order[i]) ?? ""
+            if !reference.starts_with("gen/") { named = named.replace(reference, order[i]) }
+        }
+        return .Err("SFZ: ${named}")
+    }
+    let asset_hash: str = identity.digest(mapped)
+    let asset: str = ids.id(asset_hash)
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let files: Vec<Vec<u8>> = []
+    if !ids.existing.contains(asset_hash) { rows.push(import_row(asset, asset_hash, "sfz")) }
+    let mapping_bytes: u64 = mapped.len()
+    files.push(std.bytes.of_str(mapped))
+    for i in 0..hashes.len() {
+        let hash: str = hashes[i].clone()
+        if !ids.existing.contains(hash) { rows.push(import_row(ids.id(hash), hash, "sample")) }
+        let reference: str = owners.lookup_str(hash) ?? ""
+        if playable.remove(reference) is .Some(data) { files.push(data) }
+    }
+    let listed: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..order.len() {
+        let name: str = order[i].clone()
+        let target: str = samples.references.lookup_str(name) ?? ""
+        let row = std.json.object()
+        row.push("name", .Str { value: name.clone() })
+        row.push("asset", .Str { value: ids.id(target) })
+        listed.push(row.finish())
+    }
+    .Ok(SfzBundle { asset, bytes: mapping_bytes, warnings: instrument.warnings.clone(), rows, files, samples: listed })
+}
+
+priv fn import_sfz_file(home: str, session: str, base: str, request_id: str, original: std.json.Value, path: str) -> Result<std.json.Value, std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let found: SfzBundle = match bundle_sfz(original, path) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(if reason.starts_with("SFZ") { sfz_refusal(reason) } else { errors.project(reason, "") }),
+    }
+    let payload = std.json.object()
+    payload.push("base", .Str { value: base.clone() })
+    payload.push("replace", .List { items: found.rows })
+    let revision = save_assets(home, session, base, request_id, original, payload.finish(), move found.files)?
+    let warnings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for warning in found.warnings { warnings.push(.Str { value: warning.clone() }) }
+    let summary = std.json.object()
+    summary.push("asset", .Str { value: found.asset.clone() })
+    summary.push("bytes", std.json.Value.from_u64(found.bytes))
+    summary.push("warnings", .List { items: warnings })
+    let result = std.json.object()
+    result.push("revision", .Str { value: revision })
+    result.push("asset", .Str { value: found.asset })
+    result.push("sfz", summary.finish())
+    result.push("samples", .List { items: found.samples })
+    .Ok(result.finish())
+}

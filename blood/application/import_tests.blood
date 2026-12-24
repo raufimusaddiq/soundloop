@@ -1,0 +1,231 @@
+namespace application
+
+priv fn cli(args: Vec<str>) -> (u8, str, str) needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
+    std.sys.Env.Test.clear_args()
+    for i in 0..args.len() { std.sys.Env.Test.push_arg(args[i].clone()) }
+    let code: u8 = entry.run()
+    let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    (code, out, err)
+}
+
+priv fn ok(args: Vec<str>) -> std.json.Value needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    let (code, out, err) = cli(args)
+    if code != 0 { std.test.fail_msg(err) }
+    std.json.Value.parse(out.trim()) ?? .Null
+}
+
+priv fn refused(args: Vec<str>) -> str needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
+    let (code, out, err) = cli(args)
+    assert code == 1 && out.is_empty()
+    let value: std.json.Value = std.json.Value.parse(err.trim()) ?? .Null
+    "${text_at(value, "code")}: ${text_at(value, "message")}"
+}
+
+priv fn text_at(value: std.json.Value, key: str) -> str {
+    (value.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn tone(step: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for i in 0..4800u64 {
+        let value: u64 = ((i * step) % 200) * 120 + 65536 - 12000
+        sf_put16(mut data, value % 65536)
+    }
+    let format: Vec<u8> = []
+    sf_put16(mut format, 1)
+    sf_put16(mut format, 1)
+    sf_put32(mut format, 48000)
+    sf_put32(mut format, 96000)
+    sf_put16(mut format, 2)
+    sf_put16(mut format, 16)
+    let parts: Vec<Vec<u8>> = []
+    parts.push(std.bytes.of_str("WAVE"))
+    parts.push(sf_chunk("fmt ", format.view_of()))
+    parts.push(sf_chunk("data", data.view_of()))
+    sf_chunk("RIFF", sf_cat(parts).view_of())
+}
+
+priv fn put(root: str, name: str, data: Vec<u8>) -> str needs { std.sys.Fs } {
+    let path: str = std.path.join(root, name)
+    try { std.sys.Fs.write(path, data)? } catch { std.sys.IoError { .. } => assert false }
+    path
+}
+
+priv fn folder(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => assert false }
+}
+
+priv const KIT: str = "<control> default_path=samples/\n<group> ampeg_release=0.05\n<region> sample=low tone #1.wav lokey=0 hikey=59 pitch_keycenter=48\n<region> sample=high.wav lokey=60 hikey=127 pitch_keycenter=72\n"
+
+priv fn kit(root: str) -> str needs { std.sys.Fs } {
+    folder(std.path.join(root, "samples"))
+    let _ = put(root, "samples/low tone #1.wav", tone(1))
+    let _ = put(root, "samples/high.wav", tone(3))
+    put(root, "kit.sfz", std.bytes.of_str(KIT))
+}
+
+priv fn render(session: str, base: str, asset: str) -> Vec<u8> needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    let edit: str = "{\"session\":\"${session}\",\"base\":\"${base}\",\"requestId\":\"score\",\"replace\":[{\"kind\":\"device\",\"id\":\"instrument\",\"type\":\"stock.multisampler\",\"asset\":\"${asset}\",\"params\":{}},{\"kind\":\"chain\",\"id\":\"c\",\"owner\":\"main\",\"order\":[\"instrument\"]},{\"kind\":\"pattern\",\"id\":\"p\",\"length\":1920,\"notes\":[{\"id\":\"a\",\"at\":0,\"duration\":240,\"pitch\":50,\"velocity\":100},{\"id\":\"b\",\"at\":480,\"duration\":240,\"pitch\":74,\"velocity\":100}]},{\"kind\":\"track\",\"id\":\"main\",\"name\":\"Main\",\"clips\":[{\"pattern\":\"p\",\"at\":0,\"repeats\":1,\"transpose\":0}]}]}"
+    let _ = ok(["edit", edit])
+    let bounced: std.json.Value = ok(["bounce", "{\"session\":\"${session}\"}"])
+    let id: str = text_at(bounced, "id")
+    let (code, out, _) = cli(["artifact-path", session.clone(), id.clone(), "--raw"])
+    assert code == 0
+    let path: str = out.trim()
+    assert path.starts_with("/") && !path.contains("<") && out == "${path}\n"
+    let quoted: std.json.Value = ok(["artifact-path", session.clone(), id.clone()])
+    assert (quoted.as_str() ?? "").starts_with("<home>/sessions/${session}/exports/")
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+        assert false
+        Vec.new<u8>()
+    } }
+}
+
+priv fn audible(wave: Vec<u8>) -> bool {
+    let loud: u64 = 0
+    for i in 100..wave.len() {
+        if wave[i] != 0 { loud += 1 }
+    }
+    loud > 4000
+}
+
+test "native-application-sfz-file-import-renders-like-separate-imports" {
+    provide { plugrun.Unavailable } {
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.Tasks.Deterministic } {
+            provide { Operations } {
+                let dir = std.r#test.TempDir.new()?
+                let temporary: str = dir.path()
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let root: str = std.sys.Fs.resolve(temporary)?
+                std.sys.Env.Test.set("SOUNDLOOP_HOME", std.path.join(root, "home"))
+                let file: str = kit(root)
+                let first: std.json.Value = ok(["create", "{}"])
+                let session: str = text_at(first, "session")
+                let imported: std.json.Value = ok(["import", session.clone(), file.clone()])
+                let revision: str = text_at(imported, "revision")
+                let asset: str = text_at(imported, "asset")
+                assert asset == "10bb9e19bed18e54ffb0ec80a89d886a065563feb3fb3b2c46736560c7711274"
+                assert revision != text_at(first, "revision")
+                let summary: std.json.Value = imported.get("sfz") ?? .Null
+                assert text_at(summary, "asset") == asset && (summary.get("bytes") ?? .Null).as_u64() == .Some(922)
+                let samples: std.json.Value = imported.get("samples") ?? .Null
+                assert samples.len() == 2
+                let low: str = text_at(samples.at(0) ?? .Null, "asset")
+                let high: str = text_at(samples.at(1) ?? .Null, "asset")
+                assert text_at(samples.at(0) ?? .Null, "name") == "samples/low tone #1.wav"
+                assert low == "869dd15b5bbf9ccec02894deff10c3f0c877abbbf63273ae8e6f5365997b0693"
+                assert high == "ddf2da963285ecade09ef4010c311008781a38d08383c7ad4a76f0bcc7b10a09"
+                assert ok(["import", session.clone(), file.clone()]) == imported
+                let whole: Vec<u8> = render(session, revision, asset)
+
+                let second: std.json.Value = ok(["create", "{}"])
+                let other: str = text_at(second, "session")
+                let _ = ok(["import", other.clone(), std.path.join(root, "samples/low tone #1.wav")])
+                let added: std.json.Value = ok(["import", other.clone(), std.path.join(root, "samples/high.wav")])
+                let mapping: str = "<group> ampeg_release=0.05\\n<region> sample=${low} lokey=0 hikey=59 pitch_keycenter=48\\n<region> sample=${high} lokey=60 hikey=127 pitch_keycenter=72"
+                let made: std.json.Value = ok(["sfz.import", "{\"session\":\"${other}\",\"base\":\"${text_at(added, "revision")}\",\"requestId\":\"map\",\"sfz\":\"${mapping}\"}"])
+                let parts: Vec<u8> = render(other, text_at(made, "revision"), text_at(made, "asset"))
+                assert audible(whole)
+                assert whole == parts
+            }
+        }
+    }
+}
+
+priv fn attempt(session: str, root: str, name: str, body: str) -> str needs { entry.Operations, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
+    refused(["import", session.clone(), put(root, name, std.bytes.of_str(body))])
+}
+
+test "native-application-sfz-file-import-refusals-leave-the-project-alone" {
+    provide { plugrun.Unavailable } {
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.Tasks.Deterministic } {
+            provide { Operations } {
+                let dir = std.r#test.TempDir.new()?
+                let temporary: str = dir.path()
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let root: str = std.sys.Fs.resolve(temporary)?
+                let home: str = std.path.join(root, "home")
+                std.sys.Env.Test.set("SOUNDLOOP_HOME", home)
+                let inner: str = std.path.join(root, "inner")
+                folder(std.path.join(inner, "sub"))
+                let _ = put(inner, "ok.wav", tone(1))
+                let _ = put(root, "outside.wav", tone(2))
+                let _ = put(inner, "noise.wav", std.bytes.of_str("not audio at all"))
+                std.sys.Fs.symlink(std.path.join(root, "outside.wav"), std.path.join(inner, "link.wav"))?
+                let _ = put(root, "away.sfz", std.bytes.of_str("<region> sample=ok.wav"))
+                std.sys.Fs.symlink(std.path.join(root, "away.sfz"), std.path.join(inner, "away.sfz"))?
+                let session: str = text_at(ok(["create", "{}"]), "session")
+                let project: str = std.path.join(home, "sessions/${session}")
+                let before: str = std.sys.Fs.read_text(std.path.join(project, "project.json"))?
+                let good: str = "<region> sample=ok.wav\n<region> sample="
+                assert attempt(session, inner, "a.sfz", "${good}missing.wav") == "ERROR: SFZ: missing sample file \"missing.wav\""
+                assert attempt(session, inner, "a.sfz", "${good}${root}/outside.wav") == "ERROR: SFZ: absolute sample path is not allowed: \"<tmp>\"" || attempt(session, inner, "a.sfz", "${good}/etc/x.wav") == "ERROR: SFZ: absolute sample path is not allowed: \"/etc/x.wav\""
+                assert attempt(session, inner, "a.sfz", "${good}C:/x.wav") == "ERROR: SFZ: absolute sample path is not allowed: \"C:/x.wav\""
+                assert attempt(session, inner, "a.sfz", "${good}../outside.wav") == "ERROR: SFZ: sample path escapes the SFZ directory: \"../outside.wav\""
+                assert attempt(session, inner, "a.sfz", "${good}..\\outside.wav") == "ERROR: SFZ: sample path escapes the SFZ directory: \"../outside.wav\""
+                assert attempt(session, inner, "a.sfz", "${good}link.wav") == "ERROR: SFZ: sample symlink escapes the SFZ directory: \"link.wav\""
+                assert attempt(session, inner, "a.sfz", "${good}sub/") == "ERROR: SFZ: sample path is a directory: \"sub/\""
+                assert attempt(session, inner, "a.sfz", "${good}sub") == "ERROR: sample sub is not a regular file"
+                assert attempt(session, inner, "a.sfz", "${good}noise.wav").starts_with("ERROR: SFZ sample \"noise.wav\" is not valid WAV/FLAC: ")
+                assert attempt(session, inner, "a.sfz", "${good}gen/nothing.wav") == "ERROR: SFZ: unknown generated sample gen/nothing.wav"
+                assert attempt(session, inner, "a.sfz", "<region> sample=ok.wav #include \"b.sfz\"") == "ERROR: SFZ: #include is not supported (inline the file)"
+                assert attempt(session, inner, "a.sfz", "<group> volume=1") == "ERROR: SFZ: no playable <region> found"
+                let latin: Vec<u8> = [60u8, 255u8, 254u8]
+                assert refused(["import", session.clone(), put(inner, "b.sfz", latin)]) == "ERROR: SFZ file is not valid UTF-8"
+                let large: str = std.text.repeat("/", 262145)
+                assert attempt(session, inner, "c.sfz", large) == "ERROR: SFZ file exceeds 262144 bytes"
+                assert refused(["import", session.clone(), std.path.join(inner, "away.sfz")]) == "ERROR: SFZ: file symlink escapes its explicit parent directory"
+                assert refused(["import", session.clone(), std.path.join(inner, "none.sfz")]).starts_with("NOT_FOUND: ")
+                let many: str = ""
+                for i in 0..257u64 {
+                    let _ = put(inner, "sub/${i}.wav", std.bytes.of_str("RIFF"))
+                    many.push("<region> sample=sub/${i}.wav\n")
+                }
+                assert attempt(session, inner, "d.sfz", many).starts_with("ERROR: SFZ sample \"sub/0.wav\" is not valid WAV/FLAC")
+                for i in 0..257u64 {
+                    let data: Vec<u8> = tone(1)
+                    let at: u64 = data.len() - 2
+                    data[at] = (i % 256).to_u8()
+                    data[at + 1] = (i / 256).to_u8()
+                    let _ = put(inner, "sub/${i}.wav", data)
+                }
+                assert attempt(session, inner, "d.sfz", many) == "ERROR: SFZ import exceeds 256 sample files"
+                assert std.sys.Fs.read_text(std.path.join(project, "project.json"))? == before
+                assert !(std.sys.Fs.exists(std.path.join(project, "assets"))?)
+            }
+        }
+    }
+}
+
+test "native-application-sfz-import-steps-around-a-taken-asset-id-and-unpacks-through-a-link" {
+    provide { plugrun.Unavailable } {
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.Tasks.Deterministic } {
+            provide { Operations } {
+                let dir = std.r#test.TempDir.new()?
+                let temporary: str = dir.path()
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let root: str = std.sys.Fs.resolve(temporary)?
+                std.sys.Env.Test.set("SOUNDLOOP_HOME", std.path.join(root, "home"))
+                let _ = put(root, "one.wav", tone(1))
+                let _ = put(root, "two.wav", tone(3))
+                let file: str = put(root, "one.sfz", std.bytes.of_str("<region> sample=one.wav"))
+                let session: str = text_at(ok(["create", "{}"]), "session")
+                let two: std.json.Value = ok(["import", session.clone(), std.path.join(root, "two.wav")])
+                let one: str = identity.digest(tone(1).view_of())
+                let edit: str = "{\"session\":\"${session}\",\"base\":\"${text_at(two, "revision")}\",\"requestId\":\"r\",\"replace\":[{\"kind\":\"asset\",\"id\":\"${one}\",\"hash\":\"${text_at(two, "audio")}\",\"meta\":{}}]}"
+                let _ = ok(["edit", edit])
+                let imported: std.json.Value = ok(["import", session.clone(), file.clone()])
+                let samples: std.json.Value = imported.get("samples") ?? .Null
+                assert text_at(samples.at(0) ?? .Null, "asset") == "${one}-1"
+                let packed: std.json.Value = ok(["pack", session.clone()])
+                let (_, out, _) = cli(["artifact-path", session.clone(), text_at(packed, "id"), "--raw"])
+                std.sys.Fs.symlink(out.trim(), std.path.join(root, "bundle.json"))?
+                let restored: std.json.Value = ok(["unpack", std.path.join(root, "bundle.json")])
+                assert text_at(restored, "revision") == text_at(imported, "revision")
+            }
+        }
+    }
+}

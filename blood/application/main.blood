@@ -178,6 +178,10 @@ priv fn safe_error(move error: std.json.Value, home: str, cwd: str) -> std.json.
     errors.scrub_owned(error, roots)
 }
 
+priv fn typed_path(name: str, args: std.json.Value) -> bool {
+    name == "artifact-path" && ((args.get("raw") ?? .Null).as_bool() ?? false)
+}
+
 priv fn media_path(home: str, args: std.json.Value, rel: str) -> Option<str> {
     let session: str = (args.get("session") ?? .Null).as_str() ?? ""
     if session.len() == 0u64 || rel.len() == 0u64 || rel.contains("..") { return .None }
@@ -259,7 +263,7 @@ priv layer Operations: entry.Operations needs { std.sys.Process, std.sys.Fs, std
             }
         })
         match outcome {
-            .Ok(result) => .Ok(safe_error(move result, home, cwd)),
+            .Ok(result) => .Ok(if typed_path(name, args) { result } else { safe_error(move result, home, cwd) }),
             .Err(error) => if name == "soundfont-list" {
                 .Err(error)
             } else {

@@ -607,6 +607,7 @@ priv fn read_trimmed(path: str) -> Result<str, str> needs { std.sys.Fs } {
     .Ok(text.trim())
 }
 
+
 priv fn sf_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
@@ -1251,41 +1252,18 @@ pub fn soundfont_import(home: str, args: std.json.Value) -> Result<std.json.Valu
             return .Err("${code}: ${message}")
         },
     }
-    let dir: str = match paths.session_dir(std.path.join(home, "sessions"), session.clone()) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
-    let assets_dir: str = std.path.join(dir, "assets")
-    try { std.sys.Fs.make_dir_all(assets_dir)? } catch { std.sys.IoError { .. } => return .Err("IO_ERROR: could not create asset directory") }
-    let created: Vec<str> = Vec.new<str>()
+    let contents: Vec<Vec<u8>> = []
     for i in 0..mut_added.len() {
-        let hash: str = mut_added[i].0.clone()
-        if hash == asset { continue }
-        let target: str = std.path.join(assets_dir, hash)
-        let exists: bool = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
-        if exists {
-            let same: bool = try { sf_digest(std.sys.Fs.read(target.clone())?.view_of()) == hash } catch { std.sys.IoError { .. } => false }
-            if !same { return .Err("CORRUPT: asset ${hash} exists with different bytes") }
-            continue
-        }
-        try { std.sys.Fs.write_atomic(target.clone(), mut_added[i].1.view_of())? } catch {
-            std.sys.IoError { .. } => {
-                for j in 0..created.len() { let _ = sf_remove_quiet(created[j]) }
-                return .Err("IO_ERROR: could not publish asset")
-            },
-        }
-        created.push(target)
+        if mut_added[i].0 != asset { contents.push(mut_added[i].1.clone()) }
     }
+    contents.push(mapping)
     let request_id: str = match paths.new_id() {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let revision: str = match store.commit_asset(home, session, head, request_id, payload_v, next, mapping.view_of()) {
+    let revision: str = match store.commit_assets(home, session, head, request_id, payload_v, next, move contents) {
         .Ok(v) => v,
-        .Err(e) => {
-            for j in 0..created.len() { let _ = sf_remove_quiet(created[j]) }
-            return .Err(e)
-        },
+        .Err(e) => return .Err(e),
     }
     let warning_list: Vec<str> = Vec.new<str>()
     for i in 0..inst.warnings.len() { if !warning_list.contains(inst.warnings[i].clone()) { warning_list.push(inst.warnings[i].clone()) } }

@@ -59,6 +59,7 @@ priv fn addr_pcm(mut inputs: renderinputs.Inputs, move left: Vec<f32>, move righ
 
 priv fn args_inputs(args: std.json.Value, rate: u64) -> renderinputs.Inputs {
     let inputs: renderinputs.Inputs = renderinputs.empty()
+    inputs.memory_bytes += (args.get("memoryBytes") ?? .Null).as_u64() ?? 0u64
     let assets = args.get("assets") ?? .Null
     match assets {
         .Object { keys, values } => {
@@ -163,7 +164,7 @@ priv fn args_inputs(args: std.json.Value, rate: u64) -> renderinputs.Inputs {
                     .None => .None,
                 }
                 let pidx = addr_pcm(mut inputs, move left, move right, srate)
-                inputs.samples.push(renderinputs.Sample { id: key, pcm: pidx, name: name, rate: srate, regions: regions })
+                inputs.samples.push(renderinputs.Sample { id: key, pcm: pidx, bank: 0, name: name, rate: srate, regions: regions })
             }
         },
         _ => {},
@@ -552,15 +553,18 @@ test "native-dsl-render-matches-reference-cli" {
     }
 }
 
-test "native-memory-guard-covers-inputs" {
+test "native-memory-guard-covers-inputs-and-output-together" {
     provide { plugrun.Unavailable } {
     let score = "{\"version\":1,\"bpm\":120,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[],\"audioClips\":[{\"id\":\"c\",\"asset\":\"${A64}\",\"anchor\":{\"frame\":0}}]}]}"
     let near = "{\"sampleRate\":48000,\"fromFrame\":0,\"untilFrame\":67108863,\"frames\":67108863,\"blockFrames\":256,\"tap\":\"master\"}"
-    let asset_mem = render_err(score, near, "{\"assets\":{\"${A64}\":{\"left\":[1.0]}}}")
+    let full = "\"memoryBytes\":1073741824"
+    let within = render_err("{}", plan_json(0, 256), "{${full}}")
+    assert !within.contains("RENDER_MEMORY")
+    let asset_mem = render_err(score, near, "{${full},\"assets\":{\"${A64}\":{\"left\":[1.0]}}}")
     assert asset_mem.contains("RENDER_MEMORY")
-    let sample_mem = render_err("{}", near, "{\"samples\":{\"s\":{\"left\":[1.0]}}}")
+    let sample_mem = render_err("{}", near, "{${full},\"samples\":{\"s\":{\"left\":[1.0]}}}")
     assert sample_mem.contains("RENDER_MEMORY")
-    let ir_mem = render_err("{}", near, "{\"ir\":{\"d\":{\"left\":[1.0]}}}")
+    let ir_mem = render_err("{}", near, "{${full},\"ir\":{\"d\":{\"left\":[1.0]}}}")
     assert ir_mem.contains("RENDER_MEMORY")
     }
 }

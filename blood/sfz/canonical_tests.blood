@@ -1,0 +1,58 @@
+namespace sfz_tests
+
+priv const EVERY_OPCODE: str = "<control> default_path=kit/\n<region> sample=a b #1.wav tune=0.1 volume=-3.3333333333333333 pan=33.333333333333336 ampeg_attack=1e-7 ampeg_release=0.000001234567890123 transpose=1e22 rt_decay=123456.7890125 cutoff=22000.5 amp_veltrack=33.3 ampeg_sustain=7 resonance=-0 pitch_keytrack=0x10\n<region> sample=a b #1.wav volume=1.0000000000005 tune=100000000000050 ampeg_delay=0.25 ampeg_hold=0.30000000000000004 ampeg_decay=2.675 offset=3 end=900 loop_mode=loop_sustain loop_start=4 loop_end=800 trigger=release_key sw_label= My Label  sw_last=c1 sw_lokey=c1 sw_hikey=d1 sw_default=c1 xfin_lovel=1 xfin_hivel=9 xfout_lovel=100 xfout_hivel=120 xfin_lokey=c2 xfin_hikey=d2 xfout_lokey=c6 xfout_hikey=d6 lovel=1 hivel=126 xf_velcurve=gain group=2 off_by=3 off_time=0.5 seq_length=2 seq_position=2 wobble=3\n<region> sample=gen/kick_v0_rr1.wav key=c#4 fil_type=hpf_1p\n"
+
+priv const LEGACY_TEXT: str = "<region> sample=one lokey=0 hikey=127 pitch_keycenter=60 pitch_keytrack=16 tune=0.1 transpose=1e+22 lovel=0 hivel=127 amp_veltrack=33.3 volume=-3.33333333333 pan=33.3333333333 xf_keycurve=power xf_velcurve=power seq_length=1 seq_position=1 rt_decay=123456.789012 group=0 off_by=0 off_time=0.006 offset=0 loop_mode=no_loop ampeg_delay=0 ampeg_attack=1e-7 ampeg_hold=0 ampeg_decay=0 ampeg_sustain=7 ampeg_release=0.00000123456789012 cutoff=22000.5 resonance=0 fil_type=lpf_2p\n"
+
+priv fn rewritten(source: str) -> str {
+    let instrument: sfz.Instrument = parse_ok(source)
+    let references: std.Map<str, str> = std.Map.new<str, str>()
+    for i in 0..instrument.regions.len() {
+        let name: str = instrument.regions[i].sample.clone()
+        let reference: str = if name.starts_with("gen/") { name.clone() } else { "one" }
+        references.insert(name, reference)
+    }
+    match sfz.canonical_text(instrument, references) {
+        .Ok(text) => text,
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn inspected(source: str) -> str {
+    match sfz.inspect(source) {
+        .Ok(value) => value.encode(),
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+test "native-sfz-canonical-text-carries-every-region-field" {
+    let text: str = rewritten(EVERY_OPCODE)
+    let again: str = rewritten(text)
+    assert again == text
+    for field in [" xfin_lokey=36", " xfout_hikey=86", " xfout_lovel=100", " sw_label=my label", " trigger=release", " loop_end=800", " end=900", " cutoff=22000.5", " fil_type=hpf_1p", " ampeg_delay=0.25", " group=2", " off_by=3"] {
+        assert text.contains(field)
+    }
+    let first: str = text[0..text.find("\n") ?? 0].clone()
+    let want_first: str = LEGACY_TEXT.trim()
+    assert first == want_first
+}
+
+test "native-sfz-canonical-text-reparses-to-the-same-regions" {
+    verify.property(seed: 61, trials: 200) { mut t =>
+        let low: u64 = t.pick(100)
+        let source: str = "<region> sample=one lokey=${low} hikey=${low + t.pick(27)} lovel=${t.pick(60)} hivel=${60 + t.pick(68)} pitch_keycenter=${t.pick(128)} pitch_keytrack=${t.pick(200)} tune=${(t.pick(100000).to_i64() - 50000).to_f64() / 1000.0} volume=${(t.pick(4800).to_i64() - 2400).to_f64() / 100.0} pan=${t.pick(200).to_f64() - 100.0} amp_veltrack=${t.pick(1001).to_f64() / 10.0} ampeg_sustain=${t.pick(1001).to_f64() / 10.0} ampeg_attack=${t.pick(1000000).to_f64() / 1000000.0} off_time=${(1 + t.pick(1000)).to_f64() / 1000.0} offset=${t.pick(100)} group=${t.pick(4)} off_by=${t.pick(4)} seq_length=4 seq_position=${1 + t.pick(4)}"
+        inspected(rewritten(source)) == inspected(source)
+    }
+}
+
+test "native-sfz-include-is-found-anywhere-outside-comments" {
+    assert sfz.has_include("<region> sample=a.wav #INCLUDE \"b.sfz\"")
+    assert sfz.has_include("#include")
+    assert !sfz.has_include("// #include \"b.sfz\"\n/* #include */ <region> sample=#included.wav")
+}

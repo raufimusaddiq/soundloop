@@ -70,7 +70,7 @@ test "native-renderinputs-collect-and-asset-info" {
         let meta = info.get("assets")?.get("${clip_hash}")?
         assert meta.get("frames")?.as_u64() == .Some(4u64)
         assert meta.get("rate")?.as_u64() == .Some(44100u64)
-        let collected: renderinputs.Inputs = match collect(dir, dir, score, 48000u64) {
+        let collected: renderinputs.Inputs = match collect_all(dir, dir, score, 48000u64) {
             .Ok(v) => v,
             .Err(e) => { std.test.fail_msg(e); renderinputs.empty() },
         }
@@ -94,7 +94,7 @@ test "native-renderinputs-collect-and-asset-info" {
         let ms_regions = collected.samples[ms_i].regions ?? .Null
         assert ms_regions.len() == 1u64
         assert ms_regions.at(0)?.get("sample")?.as_str() == .Some(sample_hash.clone())
-        assert collected.pcms[collected.samples[ms_i].pcm].left.len() == 4u64
+        assert sampler.Bank.frames(collected.banks[collected.samples[ms_i].bank]) == 4u64
         let conv_i = ir_index(collected, "conv") ?? 999u64
         assert conv_i < collected.irs.len()
         assert collected.pcms[collected.irs[conv_i].pcm].left.len() == 4u64
@@ -268,9 +268,11 @@ test "native-renderinputs-inline-gen-sample-and-regions" {
         assert ms_i < collected.samples.len()
         assert collected.samples[ms_i].name == "gen/key_60_hard.wav"
         assert collected.samples[ms_i].rate == 48000u64
-        let mspcm = collected.pcms[collected.samples[ms_i].pcm]
-        assert mspcm.left.len() == 105600u64
-        assert mspcm.right.len() == 105600u64
+        let bank = collected.samples[ms_i].bank
+        assert bank > 0u64
+        assert sampler.Bank.frames(collected.banks[bank]) == 105600u64
+        assert sampler.Bank.copy_right(collected.banks[bank]).len() == 105600u64
+        assert collected.memory_bytes == 105600u64 * 8u64
         let reg = (collected.samples[ms_i].regions ?? .Null).at(0)?
         assert reg.get("sample")?.as_str() == .Some("gen/key_60_hard.wav")
         assert reg.get("loopStart")?.as_u64() == .Some(11u64)
@@ -306,7 +308,7 @@ test "native-renderinputs-typed-metadata-and-unique-budget" {
         assert full.samples.len() == 2u64
         assert full.samples[0].pcm == full.samples[1].pcm
         assert full.memory_bytes == 32u64
-        assert MAX_INPUT_BYTES == 536870912u64
+        assert MAX_INPUT_BYTES == 1073741824u64
         let keys_score = parse("{\"version\":1,\"patterns\":[],\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"clips\":[]}],\"devices\":[{\"id\":\"ms\",\"type\":\"stock.multisampler\",\"params\":{}}],\"chains\":[{\"id\":\"c\",\"owner\":\"t\",\"order\":[\"ms\"]}]}")
         let keys_meta: Inputs = match metadata(dir, dir, keys_score, 48000u64) {
             .Ok(v) => v,
@@ -383,7 +385,7 @@ test "native-renderinputs-joined-samples-end-at-their-own-file" {
         }
         let ms_i = sample_index(collected, "ms") ?? 999u64
         assert ms_i < collected.samples.len()
-        let frames = collected.pcms[collected.samples[ms_i].pcm].left.len()
+        let frames = sampler.Bank.frames(collected.banks[collected.samples[ms_i].bank])
         let regions = collected.samples[ms_i].regions ?? .Null
         let end0 = regions.at(0)?.get("end")?.as_u64() ?? 999999999u64
         let base1 = regions.at(1)?.get("base")?.as_u64() ?? 0u64
