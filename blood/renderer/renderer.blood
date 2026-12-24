@@ -2,6 +2,7 @@ namespace renderer
 
 pub const BLOCK_FRAMES: u64 = 256
 pub const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024
+pub const MAX_RENDER_BYTES: u64 = MAX_OUTPUT_BYTES + renderinputs.MAX_INPUT_BYTES
 const PLUGIN_INSTANCE_BYTES: u64 = 681400u64
 const MAX_SAFE: u64 = 9007199254740991
 
@@ -68,32 +69,6 @@ priv struct NodeState {
     hold_at: u64,
     held_left: Vec<f32>,
     held_right: Vec<f32>,
-}
-
-priv struct Banks {
-    keys: Vec<str>,
-    held: Vec<sampler.Bank>,
-}
-
-priv fn new_banks() -> Banks {
-    let held: Vec<sampler.Bank> = [sampler.Bank.empty()]
-    Banks { keys: [""], held }
-}
-
-priv fn share_bank(mut banks: Banks, mut dev: rack.Device, ins: InsertDef, inputs: renderinputs.Inputs) -> u64 {
-    if ins.kind != "stock.multisampler" { return 0 }
-    let si = match find_sample(inputs, ins.id) {
-        .Some(x) => x,
-        .None => return 0,
-    }
-    let key = "${inputs.samples[si].pcm}@${inputs.samples[si].rate}:${inputs.samples[si].name}"
-    let bank = rack.take_bank(mut dev)
-    for i in 0..banks.keys.len() {
-        if banks.keys[i] == key { return i }
-    }
-    banks.keys.push(key)
-    banks.held.push(move bank)
-    banks.held.len() - 1
 }
 
 priv struct InsertDef {
@@ -965,6 +940,7 @@ priv struct OpenedDev {
     dev: rack.Device,
     plugin_params: Vec<plugrun.ParamSpec>,
     identity: str,
+    bank: u64,
 }
 
 priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64, mut handles: Vec<u64>) -> Result<OpenedDev, str> needs { plugrun.Plugins } {
@@ -1005,16 +981,17 @@ priv fn open_device(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
     let info: plugrun.Info = plugrun.Plugins.info(handle)?
     let instrument: bool = info.kind == "instrument"
     let dev: rack.Device = rack.open_plugin(handle, info.latency, instrument, info.sidechain, info.out_buses, info.params.len())
-    .Ok(OpenedDev { dev: dev, plugin_params: info.params, identity: info.identity })
+    .Ok(OpenedDev { dev: dev, plugin_params: info.params, identity: info.identity, bank: 0 })
 }
 
 priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, score: view std.json.Value, latency: u64) -> Result<OpenedDev, str> {
     if ins.kind == "dsl" {
         let dev = resolve_dsl_device(ins, rate, inputs, score)?
-        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "" })
+        return .Ok(OpenedDev { dev: dev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: 0 })
     }
     let dev = rack.open_with_latency(ins.kind, ins.params, rate, latency)?
     let mdev = dev
+    let shared: u64 = 0
     if ins.kind == "stock.sampler" || ins.kind == "stock.multisampler" {
         let si = match find_sample(inputs, ins.id) {
             .Some(x) => x,
@@ -1034,10 +1011,21 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             rack.set_sample(mut mdev, move left, move right)?
         } else {
             let name = if sample.name.is_empty() { "sample" } else { sample.name.clone() }
-            let left = clone_f32(pcm.left)
-            let right = clone_f32(pcm.right)
             let srate = sample.rate
-            rack.add_sample(mut mdev, name, move left, move right, srate)?
+            if sample.bank == 0 {
+                let left = clone_f32(pcm.left)
+                let right = clone_f32(pcm.right)
+                rack.add_sample(mut mdev, name, move left, move right, srate)?
+            } else if sample.bank >= inputs.banks.len() {
+                return .Err("MISSING_INPUT: device ${ins.id} has no decoded sample bound")
+            } else if srate == rate {
+                rack.bind_sample(mut mdev, name, inputs.banks[sample.bank])?
+                shared = sample.bank
+            } else {
+                let left = sampler.Bank.copy_left(inputs.banks[sample.bank])
+                let right = sampler.Bank.copy_right(inputs.banks[sample.bank])
+                rack.add_sample(mut mdev, name, move left, move right, srate)?
+            }
             let regions = match sample.regions {
                 .Some(v) => v.clone(),
                 .None => default_regions(name),
@@ -1060,7 +1048,7 @@ priv fn open_native(ins: InsertDef, rate: u64, inputs: renderinputs.Inputs, scor
             rack.set_ir(mut mdev, left, right)?
         }
     }
-    .Ok(OpenedDev { dev: mdev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "" })
+    .Ok(OpenedDev { dev: mdev, plugin_params: Vec.new<plugrun.ParamSpec>(), identity: "", bank: shared })
 }
 
 priv fn stock_insert(kind: str, params: std.json.Value, id: str) -> InsertDef {
@@ -1079,7 +1067,7 @@ priv fn stock_insert(kind: str, params: std.json.Value, id: str) -> InsertDef {
     }
 }
 
-priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut banks: Banks, mut handles: Vec<u64>) -> Result<NodeState, str> needs { plugrun.Plugins } {
+priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, expanded: view std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut handles: Vec<u64>) -> Result<NodeState, str> needs { plugrun.Plugins } {
     let nodes_v = match graph.get_view("nodes") { .Some(x) => x, .None => return .Err("renderer: graph has no nodes") }
     let node = match find_item_by_id(nodes_v, id) {
         .Some(x) => x,
@@ -1133,7 +1121,7 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     let shared: Vec<u64> = Vec.with_capacity<u64>(inserts.len())
     for i in 0..inserts.len() {
         let od = open_device(inserts[i], rate, inputs, score, ms_to_frames(inserts[i].latency_ms, rate), mut handles)?
-        shared.push(share_bank(mut banks, mut od.dev, inserts[i], inputs))
+        shared.push(od.bank)
         if rack.is_device_instrument(od.dev) { mut_has_instrument = true }
         opened.push(.Some(od.dev))
         opened_params.push(od.plugin_params)
@@ -1146,9 +1134,8 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
         let ikind = default_instrument(id)
         let fallback = stock_insert(ikind, empty_object(), "${id}:default")
         let dev = open_device(fallback, rate, inputs, score, 0, mut handles)?.dev
-        let bank = share_bank(mut banks, mut dev, fallback, inputs)
         slots.push(Slot {
-            bank,
+            bank: 0,
             id: "${id}:default",
             kind: ikind,
             plugin_id: "",
@@ -1239,10 +1226,10 @@ priv fn build_node(id: str, graph: view std.json.Value, score: std.json.Value, e
     })
 }
 
-priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut banks: Banks, mut handles: Vec<u64>) -> Result<Vec<NodeState>, str> needs { plugrun.Plugins } {
+priv fn build_nodes(order: Vec<str>, graph: std.json.Value, score: std.json.Value, expanded: std.json.Value, tm: timing.Timing, rate: u64, inputs: renderinputs.Inputs, mut handles: Vec<u64>) -> Result<Vec<NodeState>, str> needs { plugrun.Plugins } {
     let out: Vec<NodeState> = Vec.with_capacity<NodeState>(order.len())
     for i in 0..order.len() {
-        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs, mut banks, mut handles)?
+        let node = build_node(order[i].clone(), graph, score, expanded, tm, rate, inputs, mut handles)?
         out.push(node)
     }
     .Ok(out)
@@ -2485,7 +2472,7 @@ pub fn render_contained(score_value: std.json.Value, plan: std.json.Value, input
     let mixed_res = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    }, mut contain, ready.banks.view_of())
+    }, mut contain, inputs.banks.view_of())
     close_handles(handles)
     let (_, findings) = mixed_res?
     trim_held(limits, mut left, mut right, rate)?
@@ -2510,7 +2497,6 @@ priv struct Prepared {
     windows: Vec<Window>,
     end: u64,
     graph: std.json.Value,
-    banks: Vec<sampler.Bank>,
     expanded: std.json.Value,
     omit: str,
 }
@@ -3486,7 +3472,7 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
     let rate = pl.rate
     let frames = pl.frames
     let output_bytes = frames * 8u64
-    if mem_add(output_bytes, inputs.memory_bytes) > MAX_OUTPUT_BYTES {
+    if output_bytes > MAX_OUTPUT_BYTES || mem_add(output_bytes, inputs.memory_bytes) > MAX_RENDER_BYTES {
         return .Err(mem_error("render"))
     }
     validate_score_devices(score_value)?
@@ -3561,13 +3547,12 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
     }
     let order = mixgraph.order(mut_m)
     let dsl_bytes = graph_dsl_bytes(graph)?
-    if mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes) > MAX_OUTPUT_BYTES {
+    if mem_add(output_bytes, dsl_bytes) > MAX_OUTPUT_BYTES || mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes) > MAX_RENDER_BYTES {
         return .Err(mem_error("dsl devices"))
     }
-    let banks = new_banks()
-    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs, mut banks, mut handles)?
+    let nodes = build_nodes(order, graph, score_value, expanded, tm, rate, inputs, mut handles)?
     let plugin_bytes = mem_mul(handles.len(), PLUGIN_INSTANCE_BYTES)
-    if mem_add(mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes), plugin_bytes) > MAX_OUTPUT_BYTES {
+    if mem_add(mem_add(output_bytes, dsl_bytes), plugin_bytes) > MAX_OUTPUT_BYTES || mem_add(mem_add(mem_add(output_bytes, inputs.memory_bytes), dsl_bytes), plugin_bytes) > MAX_RENDER_BYTES {
         return .Err(mem_error("plugin devices"))
     }
     for ai in 0..aux_taps.len() {
@@ -3749,7 +3734,6 @@ priv fn prepare(score_value: std.json.Value, plan: std.json.Value, taps: [str], 
         windows: windows,
         end: end,
         graph: graph,
-        banks: std.mem.replace<Vec<sampler.Bank>>(mut banks.held, []),
         expanded: expanded,
         omit: pl.omit.clone(),
     })
@@ -3802,7 +3786,7 @@ priv fn close_handles(handles: Vec<u64>) needs { plugrun.Plugins } {
     for i in 0..handles.len() { plugrun.Plugins.close(handles[i]) }
 }
 
-priv fn run_serial(mut ready: Prepared, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
+priv fn run_serial(mut ready: Prepared, inputs: renderinputs.Inputs, sink: (u64, [f32], [f32]) -> ()) -> Result<std.json.Value, str> needs { plugrun.Plugins } {
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
     let left = held(limits, ready.base.plan_frames)
@@ -3815,7 +3799,7 @@ priv fn run_serial(mut ready: Prepared, sink: (u64, [f32], [f32]) -> ()) -> Resu
         } else {
             sink(w, l, r)
         }
-    }, mut contain, ready.banks.view_of())?
+    }, mut contain, inputs.banks.view_of())?
     trim_held(limits, mut left, mut right, rate)?
     for i in 0..limits.len() {
         if limits[i].is_none() { continue }
@@ -3837,7 +3821,7 @@ pub fn stream(score_value: std.json.Value, plan: std.json.Value, taps: [str], in
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
-    let res = run_serial(mut ready, { w, l, r => sink(w, l, r) })
+    let res = run_serial(mut ready, inputs, { w, l, r => sink(w, l, r) })
     close_handles(handles)
     res
 }
@@ -3850,7 +3834,8 @@ priv fn buffers(count: u64, frames: u64) -> Vec<Vec<f32>> {
 
 priv fn prepare_retained(score_value: std.json.Value, plan: std.json.Value, taps: [str], inputs: renderinputs.Inputs, want_tel: bool, mut handles: Vec<u64>) -> Result<Prepared, str> needs { plugrun.Plugins } {
     let ready = prepare(score_value, plan, taps, [], inputs, want_tel, mut handles)?
-    if mem_add(mem_mul(ready.base.plan_frames * 8u64, taps.len()), inputs.memory_bytes) > MAX_OUTPUT_BYTES {
+    let retained = mem_mul(ready.base.plan_frames * 8u64, taps.len())
+    if retained > MAX_OUTPUT_BYTES || mem_add(retained, inputs.memory_bytes) > MAX_RENDER_BYTES {
         return .Err(mem_error("retained nodes"))
     }
     .Ok(ready)
@@ -3879,12 +3864,12 @@ priv fn collect_lanes(score_value: std.json.Value, plan: std.json.Value, taps: [
         .Ok(r) => r,
         .Err(e) => { close_handles(handles); return .Err(e) },
     }
-    let res = collect_ready(score_value, mut ready, taps.len(), mut stems)
+    let res = collect_ready(score_value, mut ready, inputs, taps.len(), mut stems)
     close_handles(handles)
     res
 }
 
-priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, taps: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
+priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, inputs: renderinputs.Inputs, taps: u64, mut stems: cache.StemCache) -> Result<(Vec<wav.Audio>, std.json.Value), str> needs { plugrun.Plugins } {
     let frames = ready.base.plan_frames
     let rate = ready.base.rate
     let limits = trims(ready.graph, ready.windows, rate)
@@ -3895,7 +3880,7 @@ priv fn collect_ready(score_value: std.json.Value, mut ready: Prepared, taps: u6
     let (accs, _) = mix_serial_lanes(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, mut lanes, stems, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    }, mut contain, ready.banks.view_of())?
+    }, mut contain, inputs.banks.view_of())?
     trim_held(limits, mut left, mut right, rate)?
     store_lanes(mut lanes, mut stems)
     .Ok((audios(mut left, mut right, rate, frames)?, telemetry_json(mut accs)))
@@ -3916,7 +3901,7 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
     let width = if threads == 0 { std.num.min<u64>(std.tasks.Tasks.width(), MAX_THREADS) } else { threads }
     let count = thread_count(width, threads == 0, ready.nodes, levels, ready.end)
     if count < 2 {
-        let res = collect_ready(score_value, mut ready, taps.len(), mut stems)
+        let res = collect_ready(score_value, mut ready, inputs, taps.len(), mut stems)
         close_handles(handles)
         return res
     }
@@ -3930,7 +3915,7 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
     let mixed = mix_lanes(mut ready.mixer, move nodes, levels, ready.events, ready.tm, ready.base, ready.windows, ready.end, count, mut lanes, stems, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    }, ready.banks.view_of())
+    }, inputs.banks.view_of())
     let accs = match move mixed {
         .Some(found) => { close_handles(handles); found },
         .None => { close_handles(handles); return collect_inner(score_value, plan, taps, inputs, want_tel) },
@@ -3942,7 +3927,8 @@ priv fn collect_lanes_threads(score_value: std.json.Value, plan: std.json.Value,
 
 pub fn retention(plan: std.json.Value, inputs: renderinputs.Inputs) -> Result<u64, str> {
     let pl = parse_plan(plan)?
-    let room = if MAX_OUTPUT_BYTES > inputs.memory_bytes { MAX_OUTPUT_BYTES - inputs.memory_bytes } else { 0u64 }
+    let spare = if MAX_RENDER_BYTES > inputs.memory_bytes { MAX_RENDER_BYTES - inputs.memory_bytes } else { 0u64 }
+    let room = std.num.min<u64>(MAX_OUTPUT_BYTES, spare)
     let each = std.num.max<u64>(1u64, pl.frames * 8u64)
     .Ok(std.num.max<u64>(1u64, room / each))
 }
@@ -4004,7 +3990,7 @@ pub fn capture(score_value: std.json.Value, plan: std.json.Value, taps: [str], d
     let mixed = mix_serial(mut ready.mixer, mut ready.nodes, mut ready.events, ready.tm, ready.base, ready.windows, ready.end, { w, l, r =>
         append(mut left[w], l)
         append(mut right[w], r)
-    }, mut contain, ready.banks.view_of())
+    }, mut contain, inputs.banks.view_of())
     close_handles(handles)
     let (accs, _) = mixed?
     trim_held(limits, mut left, mut right, rate)?

@@ -1,6 +1,6 @@
 namespace renderinputs
 
-pub const MAX_INPUT_BYTES: u64 = 536_870_912u64
+pub const MAX_INPUT_BYTES: u64 = 1_073_741_824u64
 priv const GEN_RATE: u64 = 44100u64
 priv const PI: f64 = 3.141592653589793
 priv const SRC_HALF: u64 = 16u64
@@ -32,6 +32,7 @@ pub struct AssetMeta {
 }
 
 pub struct Sample {
+    pub bank: u64,
     pub id: str,
     pub pcm: u64,
     pub name: str,
@@ -86,6 +87,8 @@ pub struct Inputs {
     pub home: str,
     pub objects_dir: str,
     pub plugins: Vec<PluginInfo>,
+    pub banks: Vec<sampler.Bank>,
+    pub bank_pcms: Vec<u64>,
 }
 
 pub fn empty() -> Inputs {
@@ -102,11 +105,13 @@ pub fn empty() -> Inputs {
         home: "",
         objects_dir: "",
         plugins: Vec.new<PluginInfo>(),
+        banks: [sampler.Bank.empty()],
+        bank_pcms: [std.u64.MAX],
     }
 }
 
 priv fn budget_error() -> str {
-    "TOO_LARGE: render inputs exceed the ${MAX_INPUT_BYTES} byte budget"
+    "TOO_LARGE: render inputs exceed the ${MAX_INPUT_BYTES} byte budget of decoded audio; use shorter or fewer recordings"
 }
 
 priv fn pcm_index(inputs: Inputs, key: str) -> Option<u64> {
@@ -121,11 +126,7 @@ priv fn add_pcm(mut inputs: Inputs, key: str, move left: Vec<f32>, move right: V
         .Some(i) => return .Ok(i),
         .None => {},
     }
-    let bytes: u64 = (left.len() + right.len()) * 4u64
-    if bytes > MAX_INPUT_BYTES || inputs.memory_bytes > MAX_INPUT_BYTES - bytes {
-        return .Err(budget_error())
-    }
-    inputs.memory_bytes += bytes
+    charge(mut inputs, (left.len() + right.len()) * 4u64)?
     let idx: u64 = inputs.pcms.len()
     inputs.pcms.push(Pcm {
         key: key.clone(),
@@ -138,6 +139,31 @@ priv fn add_pcm(mut inputs: Inputs, key: str, move left: Vec<f32>, move right: V
         regions: regions.clone(),
     })
     .Ok(idx)
+}
+
+priv fn add_bank(mut inputs: Inputs, key: str, move left: Vec<f32>, move right: Vec<f32>, rate: u64, name: str, move regions: std.json.Value) -> Result<u64, str> {
+    let frames = left.len()
+    charge(mut inputs, (frames + right.len()) * 4u64)?
+    let idx: u64 = inputs.pcms.len()
+    inputs.pcms.push(Pcm { key: key.clone(), left: [], right: [], rate: rate, source_rate: rate, source_frames: frames, name: name.clone(), regions: .Some(regions) })
+    inputs.banks.push(sampler.Bank.single(left, right))
+    inputs.bank_pcms.push(idx)
+    .Ok(idx)
+}
+
+priv fn pcm_bank(inputs: Inputs, pcm: u64) -> u64 {
+    for i in 0..inputs.bank_pcms.len() {
+        if inputs.bank_pcms[i] == pcm { return i }
+    }
+    0
+}
+
+priv fn charge(mut inputs: Inputs, bytes: u64) -> Result<(), str> {
+    if bytes > MAX_INPUT_BYTES || inputs.memory_bytes > MAX_INPUT_BYTES - bytes {
+        return .Err(budget_error())
+    }
+    inputs.memory_bytes += bytes
+    .Ok(())
 }
 
 priv fn add_table(mut inputs: Inputs, hash: str, pcm: u64) -> Result<(), str> {
@@ -179,7 +205,8 @@ priv struct SfzSource {
 priv struct LoadedSample {
     name: str,
     source_rate: u64,
-    pcm: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
 }
 
 priv struct Placement {
@@ -780,19 +807,23 @@ priv fn decode_and_resample(bytes: [u8], name: str, rate: u64) -> Result<(u64, u
     .Ok((source_rate, source_frames, pair.0, r2))
 }
 
-priv fn load_sample(mut inputs: Inputs, dir: str, score: std.json.Value, source: SfzSource, name: str, rate: u64) -> Result<LoadedSample, str> needs { std.sys.Fs } {
+priv fn pack_bytes(files: std.json.Value, name: str) -> Result<Vec<u8>, str> {
+    let b64 = match pack_text(files, name) {
+        .Some(s) => s,
+        .None => return .Err("multisampler: missing sample ${name}"),
+    }
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(b64, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
+    } catch {
+        std.Malformed { .. } => return .Err("CORRUPT: pack file ${name} is not valid base64"),
+    }
+    .Ok(bytes)
+}
+
+priv fn load_sample(dir: str, score: std.json.Value, source: SfzSource, name: str, rate: u64) -> Result<LoadedSample, str> needs { std.sys.Fs } {
     if name.starts_with("gen/") {
-        let key: str = "gen:${name}@${rate}"
-        match pcm_index(inputs, key) {
-            .Some(idx) => {
-                let source_rate: u64 = inputs.pcms[idx].source_rate
-                return .Ok(LoadedSample { name: name.clone(), source_rate: source_rate, pcm: idx })
-            },
-            .None => {},
-        }
         let audio = builtin_sample(name)?
         let source_rate = audio.rate
-        let source_frames: u64 = if audio.channels.len() > 0u64 { audio.channels[0].len() } else { 0u64 }
         let channels = audio.channels
         let left = match std.Vec.try_remove(mut channels, 0u64) {
             .Some(v) => v,
@@ -808,47 +839,20 @@ priv fn load_sample(mut inputs: Inputs, dir: str, score: std.json.Value, source:
         }
         let pair = resample_pair(left, right, source_rate, rate)
         let r2: Vec<f32> = if pair.1.len() == 0u64 { pair.0.clone() } else { pair.1 }
-        let idx = add_pcm(mut inputs, key, pair.0, r2, rate, source_rate, source_frames, "", .None)?
-        return .Ok(LoadedSample { name: name.clone(), source_rate: source_rate, pcm: idx })
+        return .Ok(LoadedSample { name: name.clone(), source_rate: source_rate, left: pair.0, right: r2 })
     }
     if source.pack_files.is_object() {
-        let key: str = "${source.identity}:${name}@${rate}"
-        match pcm_index(inputs, key) {
-            .Some(idx) => {
-                let source_rate: u64 = inputs.pcms[idx].source_rate
-                return .Ok(LoadedSample { name: name.clone(), source_rate: source_rate, pcm: idx })
-            },
-            .None => {},
-        }
-        let b64 = match pack_text(source.pack_files, name) {
-            .Some(s) => s,
-            .None => return .Err("multisampler: missing sample ${name}"),
-        }
-        let bytes: Vec<u8> = try {
-            std.enc.base64_decode_vec_with(b64, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
-        } catch {
-            std.Malformed { .. } => return .Err("CORRUPT: pack file ${name} is not valid base64"),
-        }
+        let bytes = pack_bytes(source.pack_files, name)?
         let res = decode_and_resample(bytes.view_of(), name, rate)?
-        let idx = add_pcm(mut inputs, key, res.2, res.3, rate, res.0, res.1, "", .None)?
-        return .Ok(LoadedSample { name: name.clone(), source_rate: res.0, pcm: idx })
+        return .Ok(LoadedSample { name: name.clone(), source_rate: res.0, left: res.2, right: res.3 })
     }
     let hash = match hash_of(score, name, source.skip_hash) {
         .Some(h) => h,
         .None => return .Err("multisampler: missing sample ${name}"),
     }
-    let key: str = "asset:${hash}@${rate}"
-    match pcm_index(inputs, key) {
-        .Some(idx) => {
-            let source_rate: u64 = inputs.pcms[idx].source_rate
-            return .Ok(LoadedSample { name: name.clone(), source_rate: source_rate, pcm: idx })
-        },
-        .None => {},
-    }
     let bytes = read_hash(dir, hash, MAX_INPUT_BYTES)?
     let res = decode_and_resample(bytes.view_of(), name, rate)?
-    let idx = add_pcm(mut inputs, key, res.2, res.3, rate, res.0, res.1, "", .None)?
-    .Ok(LoadedSample { name: name.clone(), source_rate: res.0, pcm: idx })
+    .Ok(LoadedSample { name: name.clone(), source_rate: res.0, left: res.2, right: res.3 })
 }
 
 priv fn find_placement(placements: Vec<Placement>, name: str) -> Option<u64> {
@@ -886,34 +890,34 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
         }
     }
     let loaded: Vec<LoadedSample> = Vec.new<LoadedSample>()
-    for i in 0..names.len() {
-        let sample = load_sample(mut inputs, dir, score, source, names[i].clone(), rate)?
-        loaded.push(sample)
-    }
     let placements: Vec<Placement> = Vec.new<Placement>()
     let total: u64 = 0u64
-    for i in 0..loaded.len() {
+    for i in 0..names.len() {
+        let sample = load_sample(dir, score, source, names[i].clone(), rate)?
         let base = if i == 0u64 { 0u64 } else { total + 16u64 }
-        let n = inputs.pcms[loaded[i].pcm].left.len()
-        placements.push(Placement { name: loaded[i].name.clone(), base: base, frames: n, scale: rate.to_f64() / loaded[i].source_rate.to_f64() })
+        let n = sample.left.len()
+        placements.push(Placement { name: sample.name.clone(), base: base, frames: n, scale: rate.to_f64() / sample.source_rate.to_f64() })
         total = base + n
+        if total > MAX_INPUT_BYTES / 8u64 || inputs.memory_bytes > MAX_INPUT_BYTES - total * 8u64 {
+            return .Err(budget_error())
+        }
+        loaded.push(sample)
     }
-    let common_name = loaded[0].name.clone()
+    let common_name = names[0].clone()
     let comb_l: Vec<f32> = Vec.with_capacity<f32>(total)
     let comb_r: Vec<f32> = Vec.with_capacity<f32>(total)
-    for i in 0..loaded.len() {
-        if i > 0u64 {
+    let first = true
+    for sample in move loaded {
+        if !first {
             for _ in 0..16u64 {
                 comb_l.push(0.0f32)
                 comb_r.push(0.0f32)
             }
         }
-        let src = inputs.pcms[loaded[i].pcm]
-        let n = src.left.len()
-        for j in 0..n {
-            comb_l.push(src.left[j])
-            comb_r.push(src.right[j])
-        }
+        first = false
+        let LoadedSample { name, source_rate, left, right } = move sample
+        std.Vec.append_move(mut comb_l, move left)
+        std.Vec.append_move(mut comb_r, move right)
     }
     let inspected = match sfz.inspect(source.sfz) {
         .Ok(v) => v,
@@ -965,7 +969,7 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
                     } else if kk == "offset" {
                         out_r.push("offset", std.json.Value.from_u64(offset_f))
                     } else if kk == "end" {
-                        if raw_end.is_some() || loaded.len() > 1u64 {
+                        if raw_end.is_some() || names.len() > 1u64 {
                             out_r.push("end", std.json.Value.from_u64(end_f - 1u64))
                         }
                     } else if kk == "loopStart" {
@@ -993,8 +997,7 @@ priv fn load_multisampler(mut inputs: Inputs, dir: str, score: std.json.Value, s
         }
         regions_out.push(out_r.finish())
     }
-    let idx = add_pcm(mut inputs, combined_key, comb_l, comb_r, rate, rate, total, common_name, .Some(.List { items: regions_out }))?
-    .Ok(idx)
+    add_bank(mut inputs, combined_key, comb_l, comb_r, rate, common_name, move .List { items: regions_out })
 }
 
 priv struct IrSpec {
@@ -1759,7 +1762,7 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
                 let prate: u64 = inputs.pcms[pidx].source_rate
                 add_asset_meta(mut inputs, hash, pframes, prate)
                 let s_frames: u64 = inputs.pcms[pidx].left.len()
-                inputs.samples.push(Sample { id: id.clone(), pcm: pidx, name: "", rate: rate, regions: .None })
+                inputs.samples.push(Sample { id: id.clone(), pcm: pidx, bank: 0, name: "", rate: rate, regions: .None })
                 add_sample_meta(mut inputs, id, "", rate, s_frames)
             } else if typ == "stock.multisampler" {
                 let source = source_of(home, dir, score, dev)?
@@ -1769,8 +1772,9 @@ pub fn collect(home: str, dir: str, score: std.json.Value, rate: u64) -> Result<
                     .Some(v) => .Some(v.clone()),
                     .None => .None,
                 }
-                let s_frames: u64 = inputs.pcms[pidx].left.len()
-                inputs.samples.push(Sample { id: id.clone(), pcm: pidx, name: name.clone(), rate: rate, regions: regions })
+                let bank = pcm_bank(inputs, pidx)
+                let s_frames: u64 = sampler.Bank.frames(inputs.banks[bank])
+                inputs.samples.push(Sample { id: id.clone(), pcm: pidx, bank, name: name.clone(), rate: rate, regions: regions })
                 add_sample_meta(mut inputs, id, name, rate, s_frames)
             } else if typ == "stock.convolver" {
                 match convolver_hash(dev) {

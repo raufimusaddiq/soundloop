@@ -938,6 +938,40 @@ pub fn add_sample(mut d: Device, name: str, move left: Vec<f32>, move right: Vec
     .Ok(())
 }
 
+pub fn bind_sample(mut d: Device, name: str, bank: Bank) -> Result<(), str> {
+    if d.kind != KIND_MULTISAMPLER {
+        return .Err("sampler.bind_sample: device is not stock.multisampler")
+    }
+    if name.len() == 0 {
+        return .Err("sampler.add_sample: sample name is empty")
+    }
+    if bank.left.len() == 0 || bank.right.len() == 0 {
+        return .Err("sampler.add_sample: sample is empty")
+    }
+    let left: [f32] = bank.left[0].view_of()
+    let right: [f32] = bank.right[0].view_of()
+    if left.len() == 0 {
+        return .Err("sampler.add_sample: sample is empty")
+    }
+    if right.len() != 0 && right.len() != left.len() {
+        return .Err("sampler.add_sample: stereo channels differ in length")
+    }
+    for i in 0..left.len() {
+        if !std.f32.is_finite(left[i]) {
+            return .Err("sampler.add_sample: sample contains a non-finite value")
+        }
+        if right.len() != 0 && !std.f32.is_finite(right[i]) {
+            return .Err("sampler.add_sample: sample contains a non-finite value")
+        }
+    }
+    let stereo = right.len() != 0 && !same_bits(left, right)
+    d.sample_names = [name.clone()]
+    d.sample_metas = [SampleMeta { rate: d.rate, stereo: stereo, frames: left.len(), scale: 1.0 }]
+    d.samples_l = []
+    d.samples_r = []
+    .Ok(())
+}
+
 pub fn schedule_choke(mut d: Device, frame: u64, group: u64) -> Result<(), str> {
     if d.kind != KIND_MULTISAMPLER {
         return .Err("sampler.schedule_choke: device is not stock.multisampler")
@@ -2671,6 +2705,22 @@ pub struct Bank {
 
 pub fn Bank.empty() -> Bank {
     Bank { left: [], right: [] }
+}
+
+pub fn Bank.single(move left: Vec<f32>, move right: Vec<f32>) -> Bank {
+    Bank { left: [left], right: [right] }
+}
+
+pub fn Bank.frames(b: Bank) -> u64 {
+    if b.left.len() == 0 { 0 } else { b.left[0].len() }
+}
+
+pub fn Bank.copy_left(b: Bank) -> Vec<f32> {
+    if b.left.len() == 0 { [] } else { b.left[0].clone() }
+}
+
+pub fn Bank.copy_right(b: Bank) -> Vec<f32> {
+    if b.right.len() == 0 { [] } else { b.right[0].clone() }
 }
 
 pub fn take_bank(mut d: Device) -> Bank {

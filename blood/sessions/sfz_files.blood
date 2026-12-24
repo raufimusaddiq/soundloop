@@ -2,10 +2,10 @@ namespace sessions
 
 priv const SFZ_TEXT_BYTES: u64 = 262_144
 priv const SFZ_SAMPLE_BYTES: u64 = 134_217_728
-priv const SFZ_TOTAL_BYTES: u64 = 268_435_456
+priv const SFZ_TOTAL_BYTES: u64 = 1_073_741_824
 priv const SFZ_SAMPLE_FILES: u64 = 256
 priv const SFZ_MAPPED_BYTES: u64 = 4_194_304
-priv const SFZ_CONVERTED_VALUES: u64 = 67_108_864
+priv const SFZ_CONVERTED_VALUES: u64 = 268_435_456
 
 priv struct SfzSamples {
     files: std.Map<str, Vec<u8>>
@@ -74,7 +74,7 @@ priv fn converted_values(data: [u8]) -> Result<u64, str> {
     let frames: u64 = (info.get("frames") ?? .Null).as_u64() ?? 0
     let rate: u64 = (info.get("sampleRate") ?? .Null).as_u64() ?? 0
     let channels: u64 = (info.get("channels") ?? .Null).as_u64() ?? 0
-    if rate == 0 || frames > SFZ_CONVERTED_VALUES * 16 { return .Err("converted samples exceed 256 MiB") }
+    if rate == 0 || frames > SFZ_CONVERTED_VALUES * 16 { return .Err("converted samples exceed 1 GiB") }
     .Ok((frames * 48000 + rate - 1) / rate * std.num.min(channels, 2))
 }
 
@@ -105,7 +105,7 @@ priv fn gather_sample(mut samples: SfzSamples, parent: str, name: str) -> Result
                 .Ok(count) => count,
                 .Err(reason) => return .Err("SFZ sample ${quoted} is not valid WAV/FLAC: ${reason}"),
             }
-            if values > SFZ_CONVERTED_VALUES - samples.values { return .Err("SFZ sample ${quoted} is not valid WAV/FLAC: converted samples exceed 256 MiB") }
+            if values > SFZ_CONVERTED_VALUES - samples.values { return .Err("SFZ sample ${quoted} is not valid WAV/FLAC: converted samples exceed 1 GiB") }
             samples.values += values
             let hash: str = identity.digest(data.view_of())
             if !samples.files.contains(hash) {

@@ -3,7 +3,7 @@ namespace sfzload
 priv const RESAMPLE_PHASES: u64 = 2048u64
 priv const RESAMPLE_HALF: u64 = 16u64
 priv const RESAMPLE_TAPS: u64 = 32u64
-priv const SAMPLE_BUDGET: u64 = 64u64 * 1024u64 * 1024u64
+priv const SAMPLE_BUDGET: u64 = 256u64 * 1024u64 * 1024u64
 priv const GEN_RATE: u64 = 44100u64
 priv const GEN_PI: f64 = 3.141592653589793
 priv const GEN_TAU: f64 = 6.283185307179586
@@ -900,7 +900,7 @@ pub fn load_bytes(mut device: sampler.Device, source: str, files: std.Map<str, V
             let frames: u64 = frames_f.to_u64()
             let ch: u64 = if decoded.channels > 1u64 { 2u64 } else { 1u64 }
             if frames > remaining / ch {
-                return .Err("sfzload: converted samples exceed 256 MiB")
+                return .Err("sfzload: converted samples exceed 1 GiB")
             }
             remaining -= frames * ch
             let scale: f64 = rate_f / src_f
@@ -951,13 +951,13 @@ pub fn load(mut device: sampler.Device, source: str, files: std.json.Value, rate
                     .Str { value } => value,
                     _ => return .Err("sfzload: files.${k} must be base64"),
                 }
-                if s.len() > (remaining + 2) / 3 * 4 { return .Err("sfzload: files exceed 256 MiB") }
+                if s.len() > (remaining + 2) / 3 * 4 { return .Err("sfzload: files exceed 1 GiB") }
                 let bytes: Vec<u8> = try {
                     std.enc.base64_decode_vec_with(s, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
                 } catch {
                     std.Malformed { .. } => return .Err("sfzload: files.${k} is not valid base64"),
                 }
-                if bytes.len() > remaining { return .Err("sfzload: files exceed 256 MiB") }
+                if bytes.len() > remaining { return .Err("sfzload: files exceed 1 GiB") }
                 remaining -= bytes.len()
                 out.insert(k, bytes)
             }
