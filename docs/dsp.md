@@ -679,8 +679,8 @@ or functions.
   (event velocity / 127), `age` in seconds since note start, `duration` scheduled gate length
   in seconds, `releaseAge` seconds since gate-off (zero while held), `voiceId` the voice's
   deterministic slot index (0..polyphony-1), `sr` sample rate, `bpm` context
-  tempo. Voice slots allocate the first free slot or steal the oldest active voice.
-  Cutting a voice that is still audible can click; `mix`, `review`, `probe` and `bounce` report it as
+  tempo. Voice slots allocate the first free slot or steal the oldest active voice,
+  which clicks if that voice still sounds. `mix`, `review`, `probe` and `bounce` report it as
   `stolenVoices` with the polyphony that would be enough.
 - **Expression fields** (voice mode, from note fields and track MIDI lanes): `v.bend`
   semitones (note `detuneCents/100` + `expression.bend` + the track `pitchBend` lane),
