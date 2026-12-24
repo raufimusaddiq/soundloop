@@ -5,6 +5,10 @@ and effects, mix, and export audio using **PsychoScript** through the CLI or
 MCP. Projects are editable and versioned. Analysis runs locally without an
 AI service, and text-only clients get the same measurements.
 
+**Written in [Blood](https://github.com/anomalyco/blood).** The app, its audio engine and its
+CLAP and VST3 hosts are all Blood, compiled to native programs. PsychoScript
+runs on Blood too.
+
 ## Install
 
 Soundloop runs natively on **Linux x86-64**. The first native release is for
